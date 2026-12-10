@@ -91,8 +91,8 @@ fn load_bundle(app: &AndroidApp) -> Result<LoadedBundle> {
         loader.mount(idx as i32, Box::new(mount));
     }
 
-    let scene_uid = first_scene_uid
-        .ok_or_else(|| Error("no scene entry found in APK .fpak assets".into()))?;
+    let scene_uid =
+        first_scene_uid.ok_or_else(|| Error("no scene entry found in APK .fpak assets".into()))?;
     let mut loaded = ready(loader.load_with_deps(scene_uid))?;
     let entry_scene = loaded
         .iter()
@@ -339,8 +339,9 @@ fn render_loop(app: &AndroidApp, workers: &Workers, library: &ShaderLibrary) -> 
 }
 
 fn run(app: &AndroidApp) -> Result<()> {
-    let bytes = RENDER_SHADERS
-        .ok_or_else(|| Error("missing embedded SPIR-V library. Build through falx-cli export".into()))?;
+    let bytes = RENDER_SHADERS.ok_or_else(|| {
+        Error("missing embedded SPIR-V library. Build through falx-cli export".into())
+    })?;
     let library = ShaderLibrary::decode(bytes)?;
     let bundle = load_bundle(app)?;
     let workers = Workers::start(bundle)?;

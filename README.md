@@ -1,6 +1,6 @@
 # FalxEngine
 
-FalxEngine 是浏览器优先的 Rust 游戏引擎框架。浏览器编辑器可以创建、编辑、保存和重开基础场景，并把同一个工程导出为 WebGPU 游戏、Windows x64 游戏（DX12 或 Vulkan）、Android ARM64 Vulkan APK。编辑器和各平台启动器依赖同一个 `falx-runtime` 库，复用 Game、Render、ECS 和 RHI。 [运行库](engine/runtime/Cargo.toml) · [平台启动器](engine/launchers)
+FalxEngine 是浏览器优先的 Rust 跨平台 3D 游戏引擎框架。浏览器编辑器提供四区工作台（场景层级、多标签视口/独立资产编辑器、底部资源浏览器与日志、右侧上下文 Inspector），可直接操作目录式工程，并将同一工程按平台懒压缩后打包为多 `.fpak` v3 发布至 WebGPU、Windows x64（DX12 / Vulkan）与 Android ARM64 Vulkan APK。编辑器与各端启动器共用 `falx-runtime`。 [运行库](engine/runtime/Cargo.toml) · [平台启动器](engine/launchers)
 
 ## 启动编辑器
 
@@ -11,69 +11,74 @@ rustup target add wasm32-unknown-unknown
 cargo run
 ```
 
-打开 `http://127.0.0.1:8810/`。编辑器显示默认立方体和平面。拖动视口旋转相机，滚轮缩放。使用 `cargo run -- editor --port 8811` 可以指定端口。
+打开 `http://127.0.0.1:8810/`。拖动视口旋转相机，滚轮缩放；使用 `cargo run -- editor --port 8811` 指定端口。
 
-`cargo run -- build` 生成 `dist/editor/` 中的编辑器文件。通过 `cargo run` 或 `cargo run -- editor` 启动的本地服务同时提供导出 API。
+`cargo run -- build` 构建 `dist/editor/`（含编辑器 Wasm、模块化原生 ESM UI 与内置 Web `shaders.fshader`）。通过 `cargo run` 或 `cargo run -- editor` 启动的本地服务同时提供同源导出 API（`/api/export/<web|dx12|vulkan|android>`）。
 
-在编辑器中点击 **保存**，选择目录写入 `project.falx`。用 **打开目录** 或 **打开文件** 重开工程。**下载工程** 可以取得当前工程快照。
+### 目录工程与持久化
 
-**HTTP 工程** 从所填目录读取 `project.falx`。服务端需要提供 HEAD 和 Content-Length，文件版本通过 ETag 或 Last-Modified 检查。启用 HTTP 保存时，服务端还需支持 PUT 和条件写入。跨域访问时需要配置 CORS，并暴露 ETag 和 Content-Range。
+工程采用类 Unity 的目录结构，旧单文件 `project.falx`（v1/v2）已彻底移除：
 
-## 预览 PBR 材质
-
-将 [PBR 样例](examples/pbr/project.toml) 打包为工程快照，并检查编译的变体。
-
-```powershell
-cargo run -- pack --directory examples/pbr --output dist/pbr.falx
-cargo run -- inspect --project dist/pbr.falx --platform vulkan
+```text
+<project>/
+  project.toml              # 工程名称、引擎版本、入口场景 UID、默认环境 UID
+  settings/render.toml      # 阴影分辨率、多 .fpak 分组规则（pak_groups）
+  scripts/                  # 未来脚本占位目录（扫描与打包默认忽略）
+  assets/                   # 工程自由目录：原生 TOML 内嵌 uid；原始资源使用 source + .meta
+  .falx/                    # 派生缓存与索引（registry.json、manifest.json、cache/<platform>/，纳入 .gitignore）
 ```
 
-在编辑器中用 **打开文件** 载入 `dist/pbr.falx`。修改样例材质的 `roughness`，重新打包并打开工程，即可在预览中看到变化。 [光滑铜材质](examples/pbr/materials/polished-copper.material.toml)
+- **原生 TOML 资产**（`.scene.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`）直接内嵌 `uid`，不生成 `.meta`。
+- **外部原始资源**（`.png`/`.jpg`/`.hdr`/`.glb`/`.gltf`）采用 `source + .meta`，`.meta` 中声明稳定 `uid`、子资产列表（点号路径如 `/assets/models/pavilion.pedestal`）及按平台区分的纹理压缩规则（PC `bc7`/`bc5`/`bc4`/`bc3`/`bc1`，Android `astc_4x4`/`astc_6x6`，Web `rgba8`/`rgba16f`）。
+- **引用与加载规则**：文件内引用一律记录 `uid`（移动/重命名不断链）；运行时和编辑器视口一律通过 Package Path 经 `AssetRegistry` 从 `.falx/cache/<platform>/` 或多 `.fpak` v3 加载 Cooked 资产，不直接触碰原始源文件。
+- **编辑器保存模式**：支持浏览器本地授权目录（File System Access API / OPFS，按文件增量写回并做外部修改冲突检查）、HTTP 目录工程（读取 `.falx/manifest.json` 并在服务端开启时支持单文件条件 `PUT`）及工程 ZIP 导入导出。
 
-内置 Shader 位于 `engine/assets/shaders/`。材质文件可引用内置 Shader 或工程里的 `.shader.toml`，其中 `source` 指向 `.wesl` 文件。`package::` 从工程目录解析同包模块，`falx::` 从引擎包导入标记为 `public` 的声明。 [内置 Lit Shader 描述](engine/assets/shaders/lit.shader.toml)
+## 基准样例与资源流水线
 
-在 Zed 中打开仓库根目录后，WGSL/WESL 扩展会为 `.wesl` 文件选择语法高亮。根目录的 `wesl.toml` 将引擎 Shader 的 `package::` 指向 `engine/assets/shaders/`，供语言服务解析模块。 [Zed 扩展](https://zed.dev/extensions/wgsl-wesl) · [WESL 配置](wesl.toml)
+仓库提供两个目录式样例工程：
 
-项目有自定义 Shader 时，可以在项目的 `wesl.toml` 中把 `root` 设为 `.`，再在 `[dependencies]` 中添加 `falx` 本地依赖。路径指向引擎的 `wesl.toml` 所在目录。例如从 `examples/pbr/` 引用本仓库时，写 `falx = { path = "../.." }`。 [WESL 依赖配置](https://wesl-lang.dev/spec/WeslToml#dependencies-entry)
+- [小型 3D 展示场景](examples/small-scene/project.toml)：包含多网格 glTF 模型（`pavilion.glb` + TRS 转盘动画）、5 通道 PBR 贴图（Albedo/Normal/MR/AO/Emissive）、工作室 HDRI/IBL 天空盒、方向光 3x3 PCF 软阴影、点光与聚光灯，并配置了多 `.fpak` 分包（`shared.fpak` + `game.fpak`）。
+- [PBR 材质对比样例](examples/pbr/project.toml)：展示金属度、粗糙度与贴图材质差异。
+
+使用 CLI 执行按平台懒压缩、检查变体或打多 `.fpak` 包：
+
+```powershell
+cargo run -- cook --directory examples/small-scene --platform vulkan
+cargo run -- inspect --project examples/small-scene --platform vulkan
+cargo run -- inspect --project examples/small-scene --platform android
+cargo run -- pack --directory examples/small-scene --output dist/small-scene-paks --platform web
+```
+
+内置 Shader 位于 `engine/assets/shaders/`（`lit`、`shadow`、`skybox`、`tone-map` 与公共模块 `pbr_lighting`），由 WESL 链接并通过 Naga 反射。 [内置 Lit Shader](engine/assets/shaders/lit.shader.toml) · [WESL 配置](wesl.toml)
 
 ## 导出游戏
 
-在本地编辑器点击 **导出 Web**、**导出 DX12**、**导出 Vulkan** 或 **导出 APK**，下载当前工程快照的发布包。已有 `project.falx` 时，可以直接用命令行构建同样的发布包。
+在本地编辑器点击 **导出 Web**、**导出 DX12**、**导出 Vulkan** 或 **导出 APK**，或直接对目录工程 / 工程 ZIP 运行 CLI：
 
 ```powershell
-cargo run -- export --platform web --project path/to/project.falx --output dist/game-web.zip
-cargo run -- export --platform dx12 --project path/to/project.falx --output dist/game-dx12.zip
-cargo run -- export --platform vulkan --project path/to/project.falx --output dist/game-vulkan.zip
-cargo run -- export --platform android --project path/to/project.falx --output dist/game-android.apk
+cargo run -- export --platform web --project examples/small-scene --output dist/small-scene-web.zip
+cargo run -- export --platform dx12 --project examples/small-scene --output dist/small-scene-dx12.zip
+cargo run -- export --platform vulkan --project examples/small-scene --output dist/small-scene-vulkan.zip
+cargo run -- export --platform android --project examples/small-scene --output dist/small-scene-android.apk
 ```
 
-| 目标 | 构建环境 | 启动方式 |
+| 目标 | 构建环境 | 打包产物与启动方式 |
 | --- | --- | --- |
-| Web | Rust 的 `wasm32-unknown-unknown` 目标 | 解压到 HTTPS 静态站点或本地静态服务，在支持 WebGPU 和 Wasm SIMD128 的浏览器中打开 |
-| DX12 | Windows x64、Rust MSVC 工具链、Windows SDK 中的 DXC | 完整解压后双击 `FalxGame.exe`，在支持 Shader Model 6 的 DX12 适配器上打开原生窗口 |
-| PC Vulkan | Windows x64、Rust MSVC 工具链 | 完整解压后在安装 Vulkan 驱动的 Windows 上双击 `FalxGame.exe` |
-| Android | Rust 的 `aarch64-linux-android` 目标、JDK、Android SDK Platform 35、Build-Tools 35 和 NDK | 在支持 Vulkan 的 ARM64 Android 7.0 或更新设备上安装调试签名 APK |
+| Web | Rust `wasm32-unknown-unknown` | 静态宿主、播放器 Wasm、`paks.json` 与 `.fpak` v3 集合（内含 Web Shader 库）；通过 `cargo run -- serve --directory DIR` 或 HTTPS 站点打开 |
+| DX12 | Windows x64、Rust MSVC、Windows SDK DXC | `FalxGame.exe`（内嵌离线 SM6 DXIL `shaders.fshader`）、`paks.json` 与 `.fpak` v3 集合（BC 压缩贴图） |
+| PC Vulkan | Windows x64、Rust MSVC | `FalxGame.exe`（内嵌离线 SPIR-V `shaders.fshader`）、`paks.json` 与 `.fpak` v3 集合（BC 压缩贴图） |
+| Android | Rust `aarch64-linux-android`、JDK、Android SDK Platform 35、Build-Tools 35、NDK | 16 KiB 对齐与调试签名 APK（内嵌 ARM64 `libfalx_android.so` 离线 SPIR-V、`assets/paks.json` 与非压缩 ASTC `.fpak` v3 集合） |
 
-iOS Metal 已列入原生发布计划，宿主、Xcode 打包和设备验证待完成。 [实施阶段](docs/wiki/engine/roadmap.md)
-
-在本机预览已解压的 Web 包：
-
-```powershell
-cargo run -- serve --directory path/to/web-game --port 8811
-```
-
-Web 包包含静态页面、宿主和绑定 JS、播放器 Wasm、WGSL 与 `game.fpak`。Windows 包包含 `FalxGame.exe` 和 `game.fpak`。DX12 播放器嵌入离线 SM6 DXIL，Vulkan 播放器嵌入离线 SPIR-V。DXC 默认从 Windows SDK 或 PATH 查找，也可用 `FALX_DXC` 指定 `dxc.exe`。各目标通过 FileLoader 从对应的 `game.fpak` 读取场景。
+iOS Metal 已列入后续发布计划。 [实施阶段](docs/wiki/engine/roadmap.md)
 
 ### 安装 Android APK
 
-安装 Rust Android 目标，构建后使用 ADB 安装 APK。
-
 ```powershell
 rustup target add aarch64-linux-android
-adb install -r dist/game-android.apk
+adb install -r dist/small-scene-android.apk
 ```
 
-CLI 在 Windows 上也会查找本机默认 Android SDK 目录。可用 `ANDROID_HOME` 和 `ANDROID_NDK_HOME` 指定工具链。APK 内置 ARM64 原生库、离线 SPIR-V 和 `assets/game.fpak`，调试签名密钥保存在 `build/android-signing/`。同名工程从同一工作区导出时，应用标识和签名一致。
+CLI 会自动查找 `ANDROID_HOME`、`ANDROID_NDK_HOME` 或本机默认 Android SDK 目录；调试签名密钥位于 `build/android-signing/`。
 
 ## 运行检查
 
@@ -91,14 +96,8 @@ npm run test:vulkan
 npm run test:android
 ```
 
-浏览器自动化默认使用本机 Edge。可通过 `FALX_BROWSER_CHANNEL` 选择已安装的 Playwright 浏览器通道。Web 与 DX12 测试验证纹理采样、计算回读、文本材质和首帧 PSO。PC Vulkan 测试验证离线 SPIR-V、计算回读、PBR 场景呈现和 PSO 预热。两套 Windows 测试都检查窗口缩放和退出。截图、ZIP 和结果保存在 `build/verification/`。
-
-`npm run test:web-simd` 在同一浏览器运行标量版和 SIMD128 版的数学测试。测试校验两版的计算结果，并报告矩阵运算、渲染矩阵准备的中位耗时和测试模块体积。
-
-Android 导出测试核对 CLI 和编辑器的 APK、调试签名、ARM64 ELF、离线 SPIR-V 和 16 KiB 对齐。安装、启动和前后台切换可通过连接的 ARM64 Vulkan 设备验证。
-
-本地保存自动化使用实际 OPFS 文件句柄，并替换目录选择入口。系统目录授权和生产 HTTPS 部署需要在相应环境验证。
+浏览器自动化默认使用本机 Edge（可通过 `FALX_BROWSER_CHANNEL` 覆盖）。各端测试覆盖目录工程与 HTTP 清单读写、资源导入/移动 UID 不断链、贴图/模型独立标签页、BC/ASTC 分平台压缩、多 `.fpak` v3 挂载、WebGPU/DX12/PC Vulkan 渲染与动画差分、以及 Android APK 16 KiB 对齐与 v2 签名校验。
 
 ## 查阅架构
 
-[公共架构与数据流](docs/wiki/engine/architecture.md) · [实施阶段](docs/wiki/engine/roadmap.md) · [图形接口和双端发布规格](docs/scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 规格](docs/scope/2026-11-12-android-apk-export.md)
+[公共架构与数据流](docs/wiki/engine/architecture.md) · [实施阶段](docs/wiki/engine/roadmap.md) · [小型场景架构规格](docs/scope/2026-12-10-small-scene-architecture.md) · [图形接口和双端发布规格](docs/scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 规格](docs/scope/2026-11-12-android-apk-export.md)

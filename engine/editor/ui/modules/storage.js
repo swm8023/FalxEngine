@@ -121,8 +121,9 @@ export class ProjectStorage {
 
   downloadZip() {
     this.engine.call("editor_zip_bytes");
+    const bytes = this.engine.output();
     const state = this.engine.state();
     const safe = (state.name || "project").replace(/[^\w.-]+/g, "_");
-    download(this.engine.output(), `${safe}.zip`, "application/zip");
+    download(bytes, `${safe}.zip`, "application/zip");
   }
 }

@@ -76,7 +76,10 @@ pub fn build_paks_v3(
 
 fn select_pak_name(package_path: &str, groups: &BTreeMap<String, Vec<String>>) -> String {
     for (pak, prefixes) in groups {
-        if prefixes.iter().any(|p| package_path.starts_with(p.as_str())) {
+        if prefixes
+            .iter()
+            .any(|p| package_path.starts_with(p.as_str()))
+        {
             return if pak.ends_with(".fpak") {
                 pak.clone()
             } else {
@@ -263,9 +266,15 @@ mod tests {
         files.insert("assets/moved/brick_albedo.png.meta".into(), meta_bytes);
 
         let (reg2, created2) = scan_workspace(&mut files).unwrap();
-        assert!(created2.is_empty(), "native TOML and moved asset must not create extra metas");
+        assert!(
+            created2.is_empty(),
+            "native TOML and moved asset must not create extra metas"
+        );
         assert!(!files.contains_key("assets/looks/copper.material.toml.meta"));
-        assert_eq!(reg2.resolve_path("/assets/moved/brick_albedo"), Some(albedo_uid));
+        assert_eq!(
+            reg2.resolve_path("/assets/moved/brick_albedo"),
+            Some(albedo_uid)
+        );
         assert_eq!(
             find_referencers(&files, albedo_uid),
             vec!["assets/looks/copper.material.toml".to_owned()]
@@ -324,9 +333,10 @@ mod tests {
 
         // Split into 2 .fpak files (shared.fpak + game.fpak) and verify MultiMountLoader loads via PackagePath.
         let mut settings = RenderSettings::default();
-        settings
-            .pak_groups
-            .insert("shared".into(), vec!["/assets/moved/".into(), "/assets/arts/".into()]);
+        settings.pak_groups.insert(
+            "shared".into(),
+            vec!["/assets/moved/".into(), "/assets/arts/".into()],
+        );
         let paks = build_paks_v3(
             &mut files,
             &reg2,

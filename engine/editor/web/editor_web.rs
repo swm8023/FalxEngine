@@ -407,7 +407,12 @@ pub fn editor_inspect_texture(uid_str: String, platform_str: String, mip_level: 
     let platform = parse_platform(&platform_str);
     let res = AssetUid::parse(&uid_str).and_then(|uid| {
         EDITOR.with(|e| {
-            asset_ops::inspect_texture(&mut e.borrow_mut().project, uid, platform, mip_level as usize)
+            asset_ops::inspect_texture(
+                &mut e.borrow_mut().project,
+                uid,
+                platform,
+                mip_level as usize,
+            )
         })
     });
     match res {
@@ -441,7 +446,8 @@ pub fn editor_update_texture_meta(uid_str: String, platform_str: String) -> i32 
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_inspect_model(uid_str: String) -> i32 {
     let res = AssetUid::parse(&uid_str).and_then(|uid| {
-        EDITOR.with(|e| asset_ops::inspect_model(&mut e.borrow_mut().project, uid, CookPlatform::Web))
+        EDITOR
+            .with(|e| asset_ops::inspect_model(&mut e.borrow_mut().project, uid, CookPlatform::Web))
     });
     match res {
         Ok(insp) => {
@@ -474,7 +480,10 @@ pub fn editor_override_model_slot(model_uid: String, slot_key: String, mat_uid: 
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_extract_model_sub(model_uid: String, sub_name: String, folder: String) -> i32 {
     let res = AssetUid::parse(&model_uid).and_then(|muid| {
-        EDITOR.with(|e| e.borrow_mut().extract_model_sub_asset(muid, &sub_name, &folder))
+        EDITOR.with(|e| {
+            e.borrow_mut()
+                .extract_model_sub_asset(muid, &sub_name, &folder)
+        })
     });
     match res {
         Ok(uid) => {
@@ -488,7 +497,12 @@ pub fn editor_extract_model_sub(model_uid: String, sub_name: String, folder: Str
 /// Switches the shared WebGPU viewport to Main Scene (`kind = "scene"`), Model Preview (`"model"`),
 /// or Material Preview (`"material"`).
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_activate_preview(kind: String, uid_str: String, shape: String, anim_uid_str: String) -> i32 {
+pub fn editor_activate_preview(
+    kind: String,
+    uid_str: String,
+    shape: String,
+    anim_uid_str: String,
+) -> i32 {
     let res = (|| -> Result<()> {
         match kind.as_str() {
             "scene" => runtime::activate_world(WORLD_MAIN),
@@ -506,10 +520,8 @@ pub fn editor_activate_preview(kind: String, uid_str: String, shape: String, ani
                 let batch = EDITOR.with(|e| -> Result<Vec<(AssetUid, Arc<CookedAsset>)>> {
                     let mut ed = e.borrow_mut();
                     let proj = &mut ed.project;
-                    let mut cooker = falx_build::cook::LazyCooker::new(
-                        &mut proj.files,
-                        &proj.registry,
-                    );
+                    let mut cooker =
+                        falx_build::cook::LazyCooker::new(&mut proj.files, &proj.registry);
                     let map = cooker.cook_closure(&roots, CookPlatform::Web)?;
                     Ok(map.into_iter().map(|(u, a)| (u, Arc::new(a))).collect())
                 })?;
@@ -526,10 +538,8 @@ pub fn editor_activate_preview(kind: String, uid_str: String, shape: String, ani
                 let batch = EDITOR.with(|e| -> Result<Vec<(AssetUid, Arc<CookedAsset>)>> {
                     let mut ed = e.borrow_mut();
                     let proj = &mut ed.project;
-                    let mut cooker = falx_build::cook::LazyCooker::new(
-                        &mut proj.files,
-                        &proj.registry,
-                    );
+                    let mut cooker =
+                        falx_build::cook::LazyCooker::new(&mut proj.files, &proj.registry);
                     let map = cooker.cook_closure(&[mat_uid], CookPlatform::Web)?;
                     Ok(map.into_iter().map(|(u, a)| (u, Arc::new(a))).collect())
                 })?;

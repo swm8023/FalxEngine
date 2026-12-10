@@ -279,7 +279,7 @@ receive_shadow = true
 
 [[entities]]
 id = 10
-parent = 8
+parent = 9
 name = "Beacon Crown"
 position = [
     0.85,

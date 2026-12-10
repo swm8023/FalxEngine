@@ -145,7 +145,10 @@ impl MeshAsset {
         )?;
         let mut r = Reader::new(bytes);
         ensure(r.bytes(8)? == MESH_MAGIC, "invalid mesh signature")?;
-        ensure(r.u32()? == COOKED_FORMAT_VERSION, "unsupported mesh version")?;
+        ensure(
+            r.u32()? == COOKED_FORMAT_VERSION,
+            "unsupported mesh version",
+        )?;
         let aabb_min = [r.f32()?, r.f32()?, r.f32()?];
         let aabb_max = [r.f32()?, r.f32()?, r.f32()?];
         let vcount = r.u32()? as usize;
@@ -166,7 +169,10 @@ impl MeshAsset {
             indices.push(r.u32()?);
         }
         let scount = r.u32()? as usize;
-        ensure(scount > 0 && scount <= MAX_SUBMESHES, "invalid submesh count")?;
+        ensure(
+            scount > 0 && scount <= MAX_SUBMESHES,
+            "invalid submesh count",
+        )?;
         let mut submeshes = Vec::with_capacity(scount);
         for _ in 0..scount {
             let name = r.string(256)?;
@@ -283,10 +289,7 @@ impl CookedPixelFormat {
     pub fn block_byte_size(self) -> u32 {
         match self {
             Self::Rgba8Unorm | Self::Rgba8UnormSrgb => 4,
-            Self::Rgba16Float
-            | Self::Bc1RgbaUnorm
-            | Self::Bc1RgbaUnormSrgb
-            | Self::Bc4RUnorm => 8,
+            Self::Rgba16Float | Self::Bc1RgbaUnorm | Self::Bc1RgbaUnormSrgb | Self::Bc4RUnorm => 8,
             Self::Bc3RgbaUnorm
             | Self::Bc3RgbaUnormSrgb
             | Self::Bc5RgUnorm
@@ -336,7 +339,10 @@ impl CookedPixelFormat {
     }
 
     pub fn layer_byte_len(self, width: u32, height: u32) -> Result<usize> {
-        ensure(width > 0 && height > 0 && width <= 8192 && height <= 8192, "invalid texture mip size")?;
+        ensure(
+            width > 0 && height > 0 && width <= 8192 && height <= 8192,
+            "invalid texture mip size",
+        )?;
         let (bw, bh) = self.block_dimensions();
         let blocks_x = width.div_ceil(bw) as u64;
         let blocks_y = height.div_ceil(bh) as u64;
@@ -440,7 +446,10 @@ impl TextureAsset {
         if self.dimension == CookedTextureDimension::Cube {
             ensure(self.width == self.height, "cubemap faces must be square")?;
         }
-        ensure(!self.mips.is_empty() && self.mips.len() <= 16, "invalid mip count")?;
+        ensure(
+            !self.mips.is_empty() && self.mips.len() <= 16,
+            "invalid mip count",
+        )?;
         for (i, mip) in self.mips.iter().enumerate() {
             let ew = (self.width >> i).max(1);
             let eh = (self.height >> i).max(1);
@@ -660,7 +669,12 @@ impl MaterialAsset {
         ensure(
             self.base_color
                 .into_iter()
-                .chain([self.metallic, self.roughness, self.occlusion_strength, self.alpha_cutoff])
+                .chain([
+                    self.metallic,
+                    self.roughness,
+                    self.occlusion_strength,
+                    self.alpha_cutoff,
+                ])
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(&v)),
             "material scalar/color parameter out of [0, 1]",
         )?;
@@ -1035,7 +1049,10 @@ impl SceneAsset {
             ensure(e.transform.valid(), "invalid entity transform")?;
             if let Some(cam) = &e.camera {
                 ensure(cam.pose.valid(), "invalid camera pose")?;
-                ensure(cam.exposure.is_finite() && cam.exposure > 0.0, "invalid exposure")?;
+                ensure(
+                    cam.exposure.is_finite() && cam.exposure > 0.0,
+                    "invalid exposure",
+                )?;
             }
             if let Some(light) = &e.light {
                 ensure(
@@ -1049,7 +1066,10 @@ impl SceneAsset {
         }
         for e in &self.entities {
             if let Some(parent) = e.parent {
-                ensure(parent != e.id && ids.contains(&parent), "invalid entity parent")?;
+                ensure(
+                    parent != e.id && ids.contains(&parent),
+                    "invalid entity parent",
+                )?;
             }
         }
         Ok(())
@@ -1312,10 +1332,9 @@ impl CookedAsset {
             Self::Scene(s) => s.dependencies(),
             Self::Mesh(m) => m.dependencies(),
             Self::Material(m) => m.dependencies(),
-            Self::Texture(_)
-            | Self::Ibl(_)
-            | Self::ShaderLibrary(_)
-            | Self::AnimationClip(_) => Vec::new(),
+            Self::Texture(_) | Self::Ibl(_) | Self::ShaderLibrary(_) | Self::AnimationClip(_) => {
+                Vec::new()
+            }
         }
     }
 

@@ -115,12 +115,7 @@ pub fn editor(root: &Path) -> Result<()> {
         "modules/asset-tabs.js",
         "modules/inspector.js",
     ] {
-        copy(
-            root,
-            &output,
-            module,
-            &format!("engine/editor/ui/{module}"),
-        )?;
+        copy(root, &output, module, &format!("engine/editor/ui/{module}"))?;
     }
     let shader_lib = project_assets::editor_shader_library(root)?;
     fs::write(output.join("shaders.fshader"), shader_lib.encode()?)?;

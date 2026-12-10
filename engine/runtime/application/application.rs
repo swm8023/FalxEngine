@@ -37,23 +37,11 @@ impl Default for Application {
 }
 
 impl Application {
-    pub fn load_scene_asset(
-        &mut self,
-        scene: &SceneAsset,
-        width: u32,
-        height: u32,
-    ) -> Result<()> {
+    pub fn load_scene_asset(&mut self, scene: &SceneAsset, width: u32, height: u32) -> Result<()> {
         let id = WorldId(1);
         let target = TargetId(1);
-        let world = World::from_scene_asset(
-            id,
-            scene,
-            &self.assets,
-            width,
-            height,
-            target,
-            ViewId(1),
-        )?;
+        let world =
+            World::from_scene_asset(id, scene, &self.assets, width, height, target, ViewId(1))?;
         self.worlds.clear();
         self.render_scenes.clear();
         self.targets.clear();
@@ -90,7 +78,8 @@ impl Application {
             ViewId(world_id.0),
         )?;
         self.worlds.insert(world_id, world);
-        self.render_scenes.insert(world_id, RenderScene::new(world_id));
+        self.render_scenes
+            .insert(world_id, RenderScene::new(world_id));
         self.targets.entry(target).or_insert(RenderTarget {
             id: target,
             width: width.max(1),
@@ -126,7 +115,9 @@ impl Application {
     }
 
     pub fn camera_pose(&self) -> Option<CameraPose> {
-        let wid = self.active_world.or_else(|| self.worlds.keys().next().copied())?;
+        let wid = self
+            .active_world
+            .or_else(|| self.worlds.keys().next().copied())?;
         let w = self.worlds.get(&wid)?;
         w.views
             .first()
@@ -135,7 +126,9 @@ impl Application {
 
     pub fn set_camera(&mut self, pose: CameraPose) -> Result<()> {
         ensure(pose.valid(), "invalid camera")?;
-        let wid = self.active_world.or_else(|| self.worlds.keys().next().copied());
+        let wid = self
+            .active_world
+            .or_else(|| self.worlds.keys().next().copied());
         if let Some(wid) = wid
             && let Some(w) = self.worlds.get_mut(&wid)
         {

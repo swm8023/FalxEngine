@@ -151,7 +151,8 @@ impl Options {
         }
         if !result.help && action == Action::Inspect && project_path().is_none() {
             return Err(
-                "inspect requires --project <dir|zip> [--platform <web|dx12|vulkan|android>]".into(),
+                "inspect requires --project <dir|zip> [--platform <web|dx12|vulkan|android>]"
+                    .into(),
             );
         }
         Ok(result)
@@ -188,7 +189,8 @@ fn run() -> Result<()> {
             let source = options.project_source();
             let target = options.platform.unwrap_or(Target::Web);
             let mut project = project_assets::load_project(&source)?;
-            let (cooked, stats) = project_assets::cook_project(&mut project, target.cook_platform())?;
+            let (cooked, stats) =
+                project_assets::cook_project(&mut project, target.cook_platform())?;
             project_assets::sync_derived_to_disk(&source, &project)?;
             println!(
                 "Cooked {} assets for {} (cache hits: {}, misses: {})",
@@ -230,14 +232,11 @@ fn run() -> Result<()> {
             let source = options.project_source();
             let target = options.platform.unwrap_or(Target::Web);
             let mut project = project_assets::load_project(&source)?;
-            let (cooked, stats) = project_assets::cook_project(&mut project, target.cook_platform())?;
+            let (cooked, stats) =
+                project_assets::cook_project(&mut project, target.cook_platform())?;
             let library =
                 project_assets::project_shader_library(&root, &project, target.shader_target())?;
-            println!(
-                "Project: {} ({})",
-                project.manifest.name,
-                target.name()
-            );
+            println!("Project: {} ({})", project.manifest.name, target.name());
             println!(
                 "Assets: {} registered, {} cooked (hits: {}, misses: {})",
                 project.registry.records.len(),
@@ -339,7 +338,14 @@ mod tests {
 
     #[test]
     fn cook_pack_inspect_and_export_arguments_validate() {
-        let cook = args(&["cook", "--directory", "examples/small-scene", "--platform", "vulkan"]).unwrap();
+        let cook = args(&[
+            "cook",
+            "--directory",
+            "examples/small-scene",
+            "--platform",
+            "vulkan",
+        ])
+        .unwrap();
         assert_eq!(cook.action, Action::Cook);
         assert_eq!(cook.platform, Some(Target::Vulkan));
 
@@ -356,7 +362,14 @@ mod tests {
         assert_eq!(pack.action, Action::Pack);
         assert_eq!(pack.platform, Some(Target::Dx12));
 
-        let inspect = args(&["inspect", "--project", "examples/small-scene", "--platform", "android"]).unwrap();
+        let inspect = args(&[
+            "inspect",
+            "--project",
+            "examples/small-scene",
+            "--platform",
+            "android",
+        ])
+        .unwrap();
         assert_eq!(inspect.action, Action::Inspect);
         assert_eq!(inspect.platform, Some(Target::Android));
 
@@ -404,7 +417,11 @@ mod tests {
         out
     }
 
-    fn make_octa_pillar_mesh(name: &str, radius: f32, height: f32) -> falx_runtime::fileloader::cooked::MeshAsset {
+    fn make_octa_pillar_mesh(
+        name: &str,
+        radius: f32,
+        height: f32,
+    ) -> falx_runtime::fileloader::cooked::MeshAsset {
         use falx_runtime::fileloader::cooked::{MeshAsset, MeshVertex, SubMesh};
         let segs = 12_u32;
         let half_h = height * 0.5;
@@ -423,10 +440,30 @@ mod tests {
             let n1 = [c1, 0.0, s1];
             let t0 = [-s0, 0.0, c0, 1.0];
             let t1 = [-s1, 0.0, c1, 1.0];
-            vertices.push(MeshVertex { position: [c0 * radius, -half_h, s0 * radius], normal: n0, tangent: t0, uv: [u0, 1.0] });
-            vertices.push(MeshVertex { position: [c1 * radius, -half_h, s1 * radius], normal: n1, tangent: t1, uv: [u1, 1.0] });
-            vertices.push(MeshVertex { position: [c1 * radius, half_h, s1 * radius], normal: n1, tangent: t1, uv: [u1, 0.0] });
-            vertices.push(MeshVertex { position: [c0 * radius, half_h, s0 * radius], normal: n0, tangent: t0, uv: [u0, 0.0] });
+            vertices.push(MeshVertex {
+                position: [c0 * radius, -half_h, s0 * radius],
+                normal: n0,
+                tangent: t0,
+                uv: [u0, 1.0],
+            });
+            vertices.push(MeshVertex {
+                position: [c1 * radius, -half_h, s1 * radius],
+                normal: n1,
+                tangent: t1,
+                uv: [u1, 1.0],
+            });
+            vertices.push(MeshVertex {
+                position: [c1 * radius, half_h, s1 * radius],
+                normal: n1,
+                tangent: t1,
+                uv: [u1, 0.0],
+            });
+            vertices.push(MeshVertex {
+                position: [c0 * radius, half_h, s0 * radius],
+                normal: n0,
+                tangent: t0,
+                uv: [u0, 0.0],
+            });
             indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
         }
         // Top & bottom caps
@@ -562,31 +599,36 @@ mod tests {
             let (reg, _) = scan_workspace(&mut files).unwrap();
             let tiles_uid = reg.resolve_path("/assets/textures/tiles").unwrap();
 
-            let mat_polished = AssetUid::deterministic("falx.example.pbr", "/assets/materials/polished_copper");
-            let mat_rough = AssetUid::deterministic("falx.example.pbr", "/assets/materials/rough_copper");
-            let mat_ceramic = AssetUid::deterministic("falx.example.pbr", "/assets/materials/ceramic");
+            let mat_polished =
+                AssetUid::deterministic("falx.example.pbr", "/assets/materials/polished_copper");
+            let mat_rough =
+                AssetUid::deterministic("falx.example.pbr", "/assets/materials/rough_copper");
+            let mat_ceramic =
+                AssetUid::deterministic("falx.example.pbr", "/assets/materials/ceramic");
             let mat_tiles = AssetUid::deterministic("falx.example.pbr", "/assets/materials/tiles");
-            let mat_ground = AssetUid::deterministic("falx.example.pbr", "/assets/materials/ground");
+            let mat_ground =
+                AssetUid::deterministic("falx.example.pbr", "/assets/materials/ground");
             let scene_uid = AssetUid::deterministic("falx.example.pbr", "/assets/scenes/main");
 
-            let make_mat = |uid, base_color, metallic, roughness, base_color_texture| MaterialToml {
-                uid,
-                shader: builtin_uids::lit_shader(),
-                base_color,
-                emissive_factor: [0.0; 3],
-                metallic,
-                roughness,
-                normal_scale: 1.0,
-                occlusion_strength: 1.0,
-                alpha_mode: AlphaMode::Opaque,
-                alpha_cutoff: 0.5,
-                double_sided: false,
-                base_color_texture,
-                normal_texture: None,
-                metallic_roughness_texture: None,
-                occlusion_texture: None,
-                emissive_texture: None,
-            };
+            let make_mat =
+                |uid, base_color, metallic, roughness, base_color_texture| MaterialToml {
+                    uid,
+                    shader: builtin_uids::lit_shader(),
+                    base_color,
+                    emissive_factor: [0.0; 3],
+                    metallic,
+                    roughness,
+                    normal_scale: 1.0,
+                    occlusion_strength: 1.0,
+                    alpha_mode: AlphaMode::Opaque,
+                    alpha_cutoff: 0.5,
+                    double_sided: false,
+                    base_color_texture,
+                    normal_texture: None,
+                    metallic_roughness_texture: None,
+                    occlusion_texture: None,
+                    emissive_texture: None,
+                };
 
             files.insert(
                 "assets/materials/polished-copper.material.toml".into(),
@@ -822,8 +864,20 @@ mod tests {
             let stone_normal = make_png(64, 64, |x, y| {
                 let bx = x % 16;
                 let by = y % 16;
-                let nx: f32 = if bx == 1 { 0.35 } else if bx == 15 { -0.35 } else { 0.0 };
-                let ny: f32 = if by == 1 { 0.35 } else if by == 15 { -0.35 } else { 0.0 };
+                let nx: f32 = if bx == 1 {
+                    0.35
+                } else if bx == 15 {
+                    -0.35
+                } else {
+                    0.0
+                };
+                let ny: f32 = if by == 1 {
+                    0.35
+                } else if by == 15 {
+                    -0.35
+                } else {
+                    0.0
+                };
                 let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
                 [
                     ((nx * 0.5 + 0.5) * 255.0) as u8,
@@ -859,7 +913,10 @@ mod tests {
             files.insert("assets/textures/stone_normal.png".into(), stone_normal);
             files.insert("assets/textures/stone_mr.png".into(), stone_mr);
             files.insert("assets/textures/stone_ao.png".into(), stone_ao);
-            files.insert("assets/textures/accent_emissive.png".into(), accent_emissive);
+            files.insert(
+                "assets/textures/accent_emissive.png".into(),
+                accent_emissive,
+            );
 
             // Studio HDRI environment
             files.insert("assets/env/studio.hdr".into(), generate_studio_hdr(64, 32));
@@ -891,18 +948,30 @@ mod tests {
             let normal_uid = reg.resolve_path("/assets/textures/stone_normal").unwrap();
             let mr_uid = reg.resolve_path("/assets/textures/stone_mr").unwrap();
             let ao_uid = reg.resolve_path("/assets/textures/stone_ao").unwrap();
-            let emissive_uid = reg.resolve_path("/assets/textures/accent_emissive").unwrap();
+            let emissive_uid = reg
+                .resolve_path("/assets/textures/accent_emissive")
+                .unwrap();
             let env_uid = reg.resolve_path("/assets/env/studio").unwrap();
-            let pedestal_uid = reg.resolve_path("/assets/models/pavilion.pedestal").unwrap();
-            let sculpture_uid = reg.resolve_path("/assets/models/pavilion.sculpture").unwrap();
+            let pedestal_uid = reg
+                .resolve_path("/assets/models/pavilion.pedestal")
+                .unwrap();
+            let sculpture_uid = reg
+                .resolve_path("/assets/models/pavilion.sculpture")
+                .unwrap();
             let beacon_uid = reg.resolve_path("/assets/models/pavilion.beacon").unwrap();
-            let anim_uid = reg.resolve_path("/assets/models/pavilion.turntable").unwrap();
+            let anim_uid = reg
+                .resolve_path("/assets/models/pavilion.turntable")
+                .unwrap();
 
             // Materials referencing textures by UID ONLY
-            let mat_stone = AssetUid::deterministic("falx.example.small", "/assets/materials/carved_stone");
-            let mat_gold = AssetUid::deterministic("falx.example.small", "/assets/materials/polished_gold");
-            let mat_emissive = AssetUid::deterministic("falx.example.small", "/assets/materials/emissive_beacon");
-            let mat_floor = AssetUid::deterministic("falx.example.small", "/assets/materials/floor_slate");
+            let mat_stone =
+                AssetUid::deterministic("falx.example.small", "/assets/materials/carved_stone");
+            let mat_gold =
+                AssetUid::deterministic("falx.example.small", "/assets/materials/polished_gold");
+            let mat_emissive =
+                AssetUid::deterministic("falx.example.small", "/assets/materials/emissive_beacon");
+            let mat_floor =
+                AssetUid::deterministic("falx.example.small", "/assets/materials/floor_slate");
 
             files.insert(
                 "assets/materials/carved_stone.material.toml".into(),
@@ -1191,7 +1260,7 @@ mod tests {
                     },
                     SceneEntityToml {
                         id: 10,
-                        parent: Some(8),
+                        parent: Some(9),
                         name: "Beacon Crown".into(),
                         position: [0.85, 0.35, 0.0],
                         rotation: [0.0, 0.4, 0.35],

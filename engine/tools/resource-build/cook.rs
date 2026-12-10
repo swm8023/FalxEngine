@@ -1,7 +1,5 @@
 use crate::ibl::cook_hdri_to_ibl;
-use crate::import_gltf::{
-    builtin_cube_mesh, builtin_plane_mesh, builtin_sphere_mesh, import_gltf,
-};
+use crate::import_gltf::{builtin_cube_mesh, builtin_plane_mesh, builtin_sphere_mesh, import_gltf};
 use crate::import_texture::cook_texture_2d;
 use crate::meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta};
 use crate::project::{AnimationToml, MaterialToml, SceneToml};
@@ -129,11 +127,7 @@ impl<'a> LazyCooker<'a> {
         Ok(cooked_map)
     }
 
-    fn cook_uncached(
-        &self,
-        record: &AssetRecord,
-        platform: CookPlatform,
-    ) -> Result<CookedAsset> {
+    fn cook_uncached(&self, record: &AssetRecord, platform: CookPlatform) -> Result<CookedAsset> {
         let src_bytes = self
             .files
             .get(&record.source_file)

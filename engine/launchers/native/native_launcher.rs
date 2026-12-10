@@ -413,6 +413,82 @@ mod windows_player {
         Ok(())
     }
 
+    fn verify_offscreen(path: &Path, out_ppm: &Path) -> Result<()> {
+        use falx_runtime::render::{RenderTarget, TargetKind};
+        let bundle = load_bundle(path)?;
+        let bytes = RENDER_SHADERS.ok_or_else(|| {
+            Error(format!(
+                "missing embedded {BACKEND} shader library. Build through falx-cli export"
+            ))
+        })?;
+        let library = ShaderLibrary::decode(bytes)?;
+        let mut device = unsafe { open_device(None) }?;
+        log::info!(target: "falx::rhi", "Native graphics adapter: {}", device.adapter_name());
+        let mut app = Application::default();
+        app.assets.load_cooked_batch(&bundle.assets);
+        app.load_scene_asset(&bundle.entry_scene, 320, 240)?;
+        for target in app.targets.values_mut() {
+            *target = RenderTarget {
+                id: target.id,
+                width: 320,
+                height: 240,
+                kind: TargetKind::Texture,
+            };
+        }
+        let mut pbr = PbrRenderer::default();
+        let frame0 = app.frame(0.0)?;
+        let drawn0 = pbr.draw(
+            &mut device,
+            unsafe { PbrShaders::embedded_native(&library) },
+            &frame0,
+        )?;
+        let target_id = frame0
+            .first_target()
+            .ok_or_else(|| Error("no render target in frame".into()))?
+            .id;
+        let tex0 = pbr
+            .output(target_id)
+            .ok_or_else(|| Error("missing offscreen output texture".into()))?;
+        let rgba0 = pollster::block_on(falx_runtime::rhi::gpu::Device::read_rgba(&device, tex0))?;
+
+        let frame1 = app.frame(0.75)?;
+        let drawn1 = pbr.draw(
+            &mut device,
+            unsafe { PbrShaders::embedded_native(&library) },
+            &frame1,
+        )?;
+        let tex1 = pbr
+            .output(target_id)
+            .ok_or_else(|| Error("missing offscreen output texture".into()))?;
+        let rgba1 = pollster::block_on(falx_runtime::rhi::gpu::Device::read_rgba(&device, tex1))?;
+
+        let mut unique = std::collections::HashSet::new();
+        for &px in rgba0.as_chunks::<4>().0 {
+            unique.insert(px);
+        }
+        if !drawn0 || !drawn1 || unique.len() < 16 {
+            return Err(Error(format!(
+                "{BACKEND} offscreen verification rendered insufficient content (drawn={drawn0}/{drawn1}, unique_colors={})",
+                unique.len()
+            )));
+        }
+        let frames_differ = rgba0 != rgba1;
+        let mut ppm = "P6\n320 240\n255\n".as_bytes().to_vec();
+        for px in rgba0.as_chunks::<4>().0 {
+            ppm.extend_from_slice(&px[..3]);
+        }
+        fs::write(out_ppm, ppm)?;
+        log::info!(target: "falx::render", "{BACKEND} presented 320x240");
+        log::info!(target: "falx::render", "PBR required PSOs warmed: {}", pbr.last_frame_prewarmed());
+        println!(
+            "{BACKEND} offscreen verified unique_colors={} frames_differ={} warmed={}",
+            unique.len(),
+            frames_differ,
+            pbr.last_frame_prewarmed()
+        );
+        Ok(())
+    }
+
     pub fn run() -> Result<()> {
         let mut arguments = std::env::args_os().skip(1);
         let path = match arguments.next() {
@@ -426,6 +502,19 @@ mod windows_player {
                     device.adapter_name()
                 );
                 return Ok(());
+            }
+            Some(flag) if flag == "--verify-offscreen" => {
+                let pkg = PathBuf::from(
+                    arguments
+                        .next()
+                        .ok_or_else(|| Error("missing package path".into()))?,
+                );
+                let out = PathBuf::from(
+                    arguments
+                        .next()
+                        .ok_or_else(|| Error("missing output ppm path".into()))?,
+                );
+                return verify_offscreen(&pkg, &out);
             }
             Some(flag) if flag == "--package" => PathBuf::from(
                 arguments

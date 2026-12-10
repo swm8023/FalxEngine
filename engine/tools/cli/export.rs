@@ -243,7 +243,10 @@ pub fn request(root: &Path, route: &str, bytes: &[u8]) -> PostResponse {
     let mut project = match DirectoryProject::from_zip_bytes(bytes) {
         Ok(project) => project,
         Err(error) => {
-            return diagnostic(400, format!("invalid {} project zip: {error}", target.name()));
+            return diagnostic(
+                400,
+                format!("invalid {} project zip: {error}", target.name()),
+            );
         }
     };
     static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());

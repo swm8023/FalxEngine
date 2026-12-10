@@ -234,7 +234,9 @@ fn radical_inverse_vdc(mut bits: u32) -> f32 {
 fn importance_sample_ggx(xi_x: f32, xi_y: f32, n: Vec3, roughness: f32) -> Vec3 {
     let a = roughness * roughness;
     let phi = TAU * xi_x;
-    let cos_theta = ((1.0 - xi_y) / (1.0 + (a * a - 1.0) * xi_y)).clamp(0.0, 1.0).sqrt();
+    let cos_theta = ((1.0 - xi_y) / (1.0 + (a * a - 1.0) * xi_y))
+        .clamp(0.0, 1.0)
+        .sqrt();
     let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
     let (right, up) = tangent_basis(n);
     (right * (phi.cos() * sin_theta) + up * (phi.sin() * sin_theta) + n * cos_theta).normalize()

@@ -89,8 +89,7 @@ impl Editor {
 
     pub fn undo(&mut self) {
         if let Some(prev) = self.undo.pop_back() {
-            self.redo
-                .push(std::mem::replace(&mut self.project, prev));
+            self.redo.push(std::mem::replace(&mut self.project, prev));
         }
     }
 
@@ -170,7 +169,8 @@ impl Editor {
                     });
                 }
                 "mesh" => {
-                    let uid = asset_uid.ok_or_else(|| Error("mesh entity requires asset uid".into()))?;
+                    let uid =
+                        asset_uid.ok_or_else(|| Error("mesh entity requires asset uid".into()))?;
                     let rec = p
                         .registry
                         .get(uid)
@@ -307,7 +307,10 @@ impl Editor {
 
     pub fn rename_entity(&mut self, id: u32, name: String) -> Result<()> {
         self.transaction(|p| {
-            ensure(!name.trim().is_empty() && name.len() <= 128, "invalid entity name")?;
+            ensure(
+                !name.trim().is_empty() && name.len() <= 128,
+                "invalid entity name",
+            )?;
             let mut scene = p.active_scene_toml()?;
             scene
                 .entities
@@ -511,11 +514,7 @@ impl Editor {
         self.transaction(|p| asset_ops::delete_asset(p, uid, force))
     }
 
-    pub fn update_material(
-        &mut self,
-        uid: AssetUid,
-        updated: MaterialToml,
-    ) -> Result<CookedAsset> {
+    pub fn update_material(&mut self, uid: AssetUid, updated: MaterialToml) -> Result<CookedAsset> {
         self.transaction(|p| asset_ops::update_material_asset(p, uid, updated))
     }
 
@@ -660,7 +659,12 @@ mod tests {
         );
 
         let mat_uid = editor.create_material("looks", "brick_mat").unwrap();
-        assert!(!editor.project.files.contains_key("assets/looks/brick_mat.material.toml.meta"));
+        assert!(
+            !editor
+                .project
+                .files
+                .contains_key("assets/looks/brick_mat.material.toml.meta")
+        );
         let mut mat = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
         mat.base_color_texture = Some(tex_uid);
         mat.roughness = 0.72;
@@ -671,13 +675,22 @@ mod tests {
             .move_asset(tex_uid, "assets/env/moved_brick.png")
             .unwrap();
         assert_eq!(new_pkg, "/assets/env/moved_brick");
-        assert!(editor.project.files.contains_key("assets/env/moved_brick.png.meta"));
+        assert!(
+            editor
+                .project
+                .files
+                .contains_key("assets/env/moved_brick.png.meta")
+        );
         // Delete without force is blocked and reports referencing material.
         let refs = editor.delete_asset(tex_uid, false).unwrap();
-        assert_eq!(refs, vec!["assets/looks/brick_mat.material.toml".to_owned()]);
+        assert_eq!(
+            refs,
+            vec!["assets/looks/brick_mat.material.toml".to_owned()]
+        );
 
         // Texture editor inspection & per-platform rule update
-        let insp = asset_ops::inspect_texture(&mut editor.project, tex_uid, CookPlatform::Pc, 0).unwrap();
+        let insp =
+            asset_ops::inspect_texture(&mut editor.project, tex_uid, CookPlatform::Pc, 0).unwrap();
         assert_eq!(insp.cooked_format, CookedPixelFormat::Bc7RgbaUnormSrgb);
         let mut new_meta = insp.meta;
         new_meta.platforms.get_mut("pc").unwrap().format = CookedPixelFormat::Bc3RgbaUnormSrgb;
@@ -697,7 +710,8 @@ mod tests {
             Some(0),
         );
         let model_uid = editor.import_asset("props", "turret.glb", glb).unwrap();
-        let minsp = asset_ops::inspect_model(&mut editor.project, model_uid, CookPlatform::Web).unwrap();
+        let minsp =
+            asset_ops::inspect_model(&mut editor.project, model_uid, CookPlatform::Web).unwrap();
         assert_eq!(minsp.animations.len(), 1);
         editor
             .override_model_slot(model_uid, "turret:0", Some(mat_uid), CookPlatform::Web)
@@ -709,7 +723,9 @@ mod tests {
 
         // Hierarchy reparent + cycle guard + undo/redo
         let e1 = editor.add_entity("empty", None, None).unwrap();
-        let e2 = editor.add_entity("mesh", Some(e1), Some(model_uid)).unwrap();
+        let e2 = editor
+            .add_entity("mesh", Some(e1), Some(model_uid))
+            .unwrap();
         assert!(editor.reparent_entity(e1, Some(e2)).is_err());
 
         // ZIP roundtrip

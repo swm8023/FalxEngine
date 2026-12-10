@@ -1,9 +1,7 @@
 use crate::compress::compress_rgba8;
 use crate::meta::{ColorSpace, CookPlatform, TextureMeta};
 use falx_runtime::{
-    fileloader::cooked::{
-        CookedPixelFormat, CookedTextureDimension, TextureAsset, TextureMip,
-    },
+    fileloader::cooked::{CookedPixelFormat, CookedTextureDimension, TextureAsset, TextureMip},
     foundation::{Error, Result, ensure},
 };
 use std::io::Cursor;
@@ -35,7 +33,10 @@ pub fn decode_png_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         .map_err(|e| Error(format!("PNG decode error: {e}")))?;
     let info = reader.info();
     let (w, h) = (info.width, info.height);
-    ensure(w > 0 && h > 0 && w <= 8192 && h <= 8192, "invalid PNG dimensions")?;
+    ensure(
+        w > 0 && h > 0 && w <= 8192 && h <= 8192,
+        "invalid PNG dimensions",
+    )?;
     let mut buffer = vec![
         0;
         reader
@@ -71,7 +72,10 @@ pub fn decode_png_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
 
 /// Pure-Rust baseline DCT JPEG decoder (SOF0, 1 or 3 components, 4:4:4 / 4:2:2 / 4:2:0).
 pub fn decode_jpeg_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    ensure(bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8, "invalid JPEG header")?;
+    ensure(
+        bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8,
+        "invalid JPEG header",
+    )?;
     let mut pos = 2_usize;
     let mut qtables = [[0_u16; 64]; 4];
     let mut dc_tables: [Option<HuffTable>; 4] = [None, None, None, None];
@@ -101,7 +105,10 @@ pub fn decode_jpeg_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         }
         ensure(pos + 2 <= bytes.len(), "truncated JPEG segment")?;
         let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-        ensure(seg_len >= 2 && pos + seg_len <= bytes.len(), "invalid JPEG segment length")?;
+        ensure(
+            seg_len >= 2 && pos + seg_len <= bytes.len(),
+            "invalid JPEG segment length",
+        )?;
         let seg = &bytes[pos + 2..pos + seg_len];
         pos += seg_len;
 
@@ -123,7 +130,8 @@ pub fn decode_jpeg_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
                     } else {
                         ensure(i + 128 <= seg.len(), "truncated JPEG 16-bit DQT")?;
                         for k in 0..64 {
-                            qtables[id][ZIGZAG[k]] = u16::from_be_bytes([seg[i + k * 2], seg[i + k * 2 + 1]]);
+                            qtables[id][ZIGZAG[k]] =
+                                u16::from_be_bytes([seg[i + k * 2], seg[i + k * 2 + 1]]);
                         }
                         i += 128;
                     }
@@ -157,7 +165,10 @@ pub fn decode_jpeg_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
                 height = u16::from_be_bytes([seg[1], seg[2]]) as u32;
                 width = u16::from_be_bytes([seg[3], seg[4]]) as u32;
                 let nc = seg[5] as usize;
-                ensure(matches!(nc, 1 | 3) && seg.len() >= 6 + nc * 3, "unsupported JPEG component count")?;
+                ensure(
+                    matches!(nc, 1 | 3) && seg.len() >= 6 + nc * 3,
+                    "unsupported JPEG component count",
+                )?;
                 comps.clear();
                 for c in 0..nc {
                     let id = seg[6 + c * 3];
@@ -180,7 +191,10 @@ pub fn decode_jpeg_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
                 restart_interval = u16::from_be_bytes([seg[0], seg[1]]);
             }
             0xDA => {
-                ensure(!comps.is_empty() && width > 0 && height > 0, "JPEG SOS before SOF0")?;
+                ensure(
+                    !comps.is_empty() && width > 0 && height > 0,
+                    "JPEG SOS before SOF0",
+                )?;
                 let ns = seg[0] as usize;
                 ensure(ns == comps.len() && seg.len() > ns * 2, "invalid JPEG SOS")?;
                 for i in 0..ns {
@@ -287,9 +301,12 @@ pub fn decode_jpeg_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
                                     let cb = sample(1) - 128.0;
                                     let cr = sample(2) - 128.0;
                                     rgba[dst] = (yv + 1.402 * cr).clamp(0.0, 255.0).round() as u8;
-                                    rgba[dst + 1] =
-                                        (yv - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 255.0).round() as u8;
-                                    rgba[dst + 2] = (yv + 1.772 * cb).clamp(0.0, 255.0).round() as u8;
+                                    rgba[dst + 1] = (yv - 0.344136 * cb - 0.714136 * cr)
+                                        .clamp(0.0, 255.0)
+                                        .round()
+                                        as u8;
+                                    rgba[dst + 2] =
+                                        (yv + 1.772 * cb).clamp(0.0, 255.0).round() as u8;
                                 }
                                 rgba[dst + 3] = 255;
                             }
@@ -414,9 +431,9 @@ impl<'a> JpegBitReader<'a> {
 }
 
 const ZIGZAG: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
-    20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
-    59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 fn idct_8x8(c: &[i32; 64]) -> [u8; 64] {
@@ -485,15 +502,25 @@ pub fn decode_hdr_rgba32f(bytes: &[u8]) -> Result<(u32, u32, Vec<[f32; 4]>)> {
     let res = read_line(&mut pos)?;
     let parts: Vec<&str> = res.split_whitespace().collect();
     ensure(parts.len() == 4, "invalid HDR resolution line")?;
-    let height: u32 = parts[1].parse().map_err(|_| Error("invalid HDR height".into()))?;
-    let width: u32 = parts[3].parse().map_err(|_| Error("invalid HDR width".into()))?;
-    ensure(width > 0 && height > 0 && width <= 8192 && height <= 4096, "HDR size out of bounds")?;
+    let height: u32 = parts[1]
+        .parse()
+        .map_err(|_| Error("invalid HDR height".into()))?;
+    let width: u32 = parts[3]
+        .parse()
+        .map_err(|_| Error("invalid HDR width".into()))?;
+    ensure(
+        width > 0 && height > 0 && width <= 8192 && height <= 4096,
+        "HDR size out of bounds",
+    )?;
 
     let mut pixels = vec![[0.0_f32; 4]; width as usize * height as usize];
     let mut scanline = vec![0_u8; width as usize * 4];
     for y in 0..height as usize {
         ensure(pos + 4 <= bytes.len(), "truncated HDR scanline")?;
-        if bytes[pos] == 2 && bytes[pos + 1] == 2 && ((bytes[pos + 2] as u32) << 8 | bytes[pos + 3] as u32) == width {
+        if bytes[pos] == 2
+            && bytes[pos + 1] == 2
+            && ((bytes[pos + 2] as u32) << 8 | bytes[pos + 3] as u32) == width
+        {
             pos += 4;
             for ch in 0..4 {
                 let mut x = 0_usize;
@@ -503,7 +530,10 @@ pub fn decode_hdr_rgba32f(bytes: &[u8]) -> Result<(u32, u32, Vec<[f32; 4]>)> {
                     pos += 1;
                     if code > 128 {
                         let count = (code - 128) as usize;
-                        ensure(pos < bytes.len() && x + count <= width as usize, "invalid HDR RLE run")?;
+                        ensure(
+                            pos < bytes.len() && x + count <= width as usize,
+                            "invalid HDR RLE run",
+                        )?;
                         let val = bytes[pos];
                         pos += 1;
                         for k in 0..count {
@@ -512,7 +542,10 @@ pub fn decode_hdr_rgba32f(bytes: &[u8]) -> Result<(u32, u32, Vec<[f32; 4]>)> {
                         x += count;
                     } else {
                         let count = code as usize;
-                        ensure(pos + count <= bytes.len() && x + count <= width as usize, "invalid HDR RLE literal")?;
+                        ensure(
+                            pos + count <= bytes.len() && x + count <= width as usize,
+                            "invalid HDR RLE literal",
+                        )?;
                         for k in 0..count {
                             scanline[(x + k) * 4 + ch] = bytes[pos + k];
                         }
@@ -523,7 +556,10 @@ pub fn decode_hdr_rgba32f(bytes: &[u8]) -> Result<(u32, u32, Vec<[f32; 4]>)> {
             }
         } else {
             let need = width as usize * 4;
-            ensure(pos + need <= bytes.len(), "truncated uncompressed HDR scanline")?;
+            ensure(
+                pos + need <= bytes.len(),
+                "truncated uncompressed HDR scanline",
+            )?;
             scanline.copy_from_slice(&bytes[pos..pos + need]);
             pos += need;
         }
@@ -550,7 +586,8 @@ pub fn decode_hdr_rgba32f(bytes: &[u8]) -> Result<(u32, u32, Vec<[f32; 4]>)> {
 
 /// Encodes linear RGBA32F pixels into a Radiance RGBE `.hdr` byte stream.
 pub fn encode_hdr_rgba32f(width: u32, height: u32, pixels: &[[f32; 4]]) -> Vec<u8> {
-    let mut out = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {height} +X {width}\n").into_bytes();
+    let mut out =
+        format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {height} +X {width}\n").into_bytes();
     out.reserve(pixels.len() * 4);
     for p in pixels {
         let max_v = p[0].max(p[1]).max(p[2]);
@@ -587,14 +624,7 @@ fn linear_to_srgb(v: f32) -> u8 {
     (s * 255.0).round() as u8
 }
 
-pub fn downsample_rgba8(
-    src: &[u8],
-    sw: u32,
-    sh: u32,
-    dw: u32,
-    dh: u32,
-    srgb: bool,
-) -> Vec<u8> {
+pub fn downsample_rgba8(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, srgb: bool) -> Vec<u8> {
     let mut dst = vec![0_u8; dw as usize * dh as usize * 4];
     for y in 0..dh as usize {
         let sy0 = (y * sh as usize / dh as usize).min(sh as usize - 1);
@@ -695,15 +725,25 @@ fn align_format_color_space(fmt: CookedPixelFormat, cs: ColorSpace) -> CookedPix
         (CookedPixelFormat::Rgba8Unorm, ColorSpace::Srgb) => CookedPixelFormat::Rgba8UnormSrgb,
         (CookedPixelFormat::Rgba8UnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Rgba8Unorm,
         (CookedPixelFormat::Bc1RgbaUnorm, ColorSpace::Srgb) => CookedPixelFormat::Bc1RgbaUnormSrgb,
-        (CookedPixelFormat::Bc1RgbaUnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Bc1RgbaUnorm,
+        (CookedPixelFormat::Bc1RgbaUnormSrgb, ColorSpace::Linear) => {
+            CookedPixelFormat::Bc1RgbaUnorm
+        }
         (CookedPixelFormat::Bc3RgbaUnorm, ColorSpace::Srgb) => CookedPixelFormat::Bc3RgbaUnormSrgb,
-        (CookedPixelFormat::Bc3RgbaUnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Bc3RgbaUnorm,
+        (CookedPixelFormat::Bc3RgbaUnormSrgb, ColorSpace::Linear) => {
+            CookedPixelFormat::Bc3RgbaUnorm
+        }
         (CookedPixelFormat::Bc7RgbaUnorm, ColorSpace::Srgb) => CookedPixelFormat::Bc7RgbaUnormSrgb,
-        (CookedPixelFormat::Bc7RgbaUnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Bc7RgbaUnorm,
+        (CookedPixelFormat::Bc7RgbaUnormSrgb, ColorSpace::Linear) => {
+            CookedPixelFormat::Bc7RgbaUnorm
+        }
         (CookedPixelFormat::Astc4x4Unorm, ColorSpace::Srgb) => CookedPixelFormat::Astc4x4UnormSrgb,
-        (CookedPixelFormat::Astc4x4UnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Astc4x4Unorm,
+        (CookedPixelFormat::Astc4x4UnormSrgb, ColorSpace::Linear) => {
+            CookedPixelFormat::Astc4x4Unorm
+        }
         (CookedPixelFormat::Astc6x6Unorm, ColorSpace::Srgb) => CookedPixelFormat::Astc6x6UnormSrgb,
-        (CookedPixelFormat::Astc6x6UnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Astc6x6Unorm,
+        (CookedPixelFormat::Astc6x6UnormSrgb, ColorSpace::Linear) => {
+            CookedPixelFormat::Astc6x6Unorm
+        }
         (other, _) => other,
     }
 }

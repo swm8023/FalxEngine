@@ -597,7 +597,10 @@ impl gpu::Device for WgpuDevice {
         let blocks_y = height.div_ceil(bh);
         let bytes_per_row = blocks_x * bsize;
         let expected = bytes_per_row as usize * blocks_y as usize;
-        ensure(bytes.len() == expected, "texture mip upload byte length mismatch")?;
+        ensure(
+            bytes.len() == expected,
+            "texture mip upload byte length mismatch",
+        )?;
         // Physical copy extent must be a multiple of block dimensions for compressed formats.
         let copy_w = blocks_x * bw;
         let copy_h = blocks_y * bh;

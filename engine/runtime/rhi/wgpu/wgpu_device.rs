@@ -154,12 +154,12 @@ impl WgpuDevice {
         let info = adapter.get_info();
         ensure(info.backend == backend, "unexpected graphics backend")?;
         let adapter_features = adapter.features();
-        let mut required_features = if matches!(backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan)
-        {
-            wgpu::Features::PASSTHROUGH_SHADERS
-        } else {
-            wgpu::Features::empty()
-        };
+        let mut required_features =
+            if matches!(backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan) {
+                wgpu::Features::PASSTHROUGH_SHADERS
+            } else {
+                wgpu::Features::empty()
+            };
         if adapter_features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
             required_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
         }

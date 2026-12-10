@@ -43,7 +43,11 @@ mod tests {
         assert_eq!(mount.entries().len(), 1);
 
         // Wrong target rejected.
-        for wrong in [WEB_PACKAGE_TARGET, DX12_PACKAGE_TARGET, PC_VULKAN_PACKAGE_TARGET] {
+        for wrong in [
+            WEB_PACKAGE_TARGET,
+            DX12_PACKAGE_TARGET,
+            PC_VULKAN_PACKAGE_TARGET,
+        ] {
             let fs = MemoryFileSystem::from_file("game.fpak", bytes.clone());
             assert!(ready(PakMount::open(fs, "game.fpak", wrong)).is_err());
         }

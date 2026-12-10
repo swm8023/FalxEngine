@@ -154,11 +154,13 @@ impl Format {
 
     pub fn block_byte_size(self) -> u32 {
         match self {
-            Self::Rgba8 | Self::Rgba8Srgb | Self::Bgra8 | Self::Bgra8Srgb | Self::Depth24 | Self::Depth32Float => 4,
-            Self::Rgba16Float
-            | Self::Bc1RgbaUnorm
-            | Self::Bc1RgbaUnormSrgb
-            | Self::Bc4RUnorm => 8,
+            Self::Rgba8
+            | Self::Rgba8Srgb
+            | Self::Bgra8
+            | Self::Bgra8Srgb
+            | Self::Depth24
+            | Self::Depth32Float => 4,
+            Self::Rgba16Float | Self::Bc1RgbaUnorm | Self::Bc1RgbaUnormSrgb | Self::Bc4RUnorm => 8,
             Self::Bc3RgbaUnorm
             | Self::Bc3RgbaUnormSrgb
             | Self::Bc5RgUnorm

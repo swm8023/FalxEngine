@@ -114,6 +114,9 @@ mod tests {
             ..Default::default()
         };
         let (m, _) = t.matrices();
-        near(mul_uploaded_matrix(m, [0.0, 0.0, 0.0, 1.0]), [1.0, 2.0, 3.0, 1.0]);
+        near(
+            mul_uploaded_matrix(m, [0.0, 0.0, 0.0, 1.0]),
+            [1.0, 2.0, 3.0, 1.0],
+        );
     }
 }

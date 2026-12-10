@@ -15,13 +15,7 @@ pub fn propagate_transforms(ecs: &mut Ecs, since_tick: u64) {
     }
 }
 
-fn visit(
-    ecs: &mut Ecs,
-    entity: Entity,
-    parent_model: Mat4,
-    parent_dirty: bool,
-    since_tick: u64,
-) {
+fn visit(ecs: &mut Ecs, entity: Entity, parent_model: Mat4, parent_dirty: bool, since_tick: u64) {
     let Some(&local) = ecs.get::<LocalTransform>(entity) else {
         return;
     };

@@ -123,10 +123,7 @@ pub trait CookedMount {
     fn name(&self) -> &str;
     fn paths(&self) -> &BTreeMap<String, AssetUid>;
     fn entry_meta(&self, uid: AssetUid) -> Option<&PakV3EntryMeta>;
-    fn read_entry_bytes<'a>(
-        &'a self,
-        uid: AssetUid,
-    ) -> crate::filesystem::IoFuture<'a, Vec<u8>>;
+    fn read_entry_bytes<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, Vec<u8>>;
 }
 
 /// Mounted `.fpak` v3 container backed by any `FileSystem` (Local, HTTP, Memory, Android Asset).
@@ -153,7 +150,8 @@ impl<F: FileSystem> PakMount<F> {
         ensure(r.u32()? == PAK_V3_VERSION, "unsupported package version")?;
         let target = r.u32()?;
         ensure(
-            target <= PC_VULKAN_PACKAGE_TARGET && (target == 0 || expected_target == 0 || target == expected_target),
+            target <= PC_VULKAN_PACKAGE_TARGET
+                && (target == 0 || expected_target == 0 || target == expected_target),
             "package target mismatch",
         )?;
         let path_count = r.u32()? as usize;
@@ -165,7 +163,9 @@ impl<F: FileSystem> PakMount<F> {
         )?;
         let data_start = PAK_V3_HEADER_SIZE + index_length as u64;
         ensure(data_start <= metadata.length, "truncated pak v3 index")?;
-        let index_bytes = fs.read_range(path, PAK_V3_HEADER_SIZE, index_length).await?;
+        let index_bytes = fs
+            .read_range(path, PAK_V3_HEADER_SIZE, index_length)
+            .await?;
         let mut ir = Reader::new(&index_bytes);
         let mut paths = BTreeMap::new();
         for _ in 0..path_count {
@@ -253,10 +253,7 @@ impl<F: FileSystem> CookedMount for PakMount<F> {
         self.entries.get(&uid)
     }
 
-    fn read_entry_bytes<'a>(
-        &'a self,
-        uid: AssetUid,
-    ) -> crate::filesystem::IoFuture<'a, Vec<u8>> {
+    fn read_entry_bytes<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, Vec<u8>> {
         Box::pin(async move {
             let meta = self
                 .entries
@@ -339,10 +336,7 @@ impl CookedMount for MemoryCookedMount {
         self.entries.get(&uid).map(|(m, _)| m)
     }
 
-    fn read_entry_bytes<'a>(
-        &'a self,
-        uid: AssetUid,
-    ) -> crate::filesystem::IoFuture<'a, Vec<u8>> {
+    fn read_entry_bytes<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, Vec<u8>> {
         Box::pin(async move {
             self.entries
                 .get(&uid)
@@ -438,7 +432,10 @@ impl MultiMountLoader {
         Ok(out)
     }
 
-    pub async fn load_by_path(&mut self, path: &str) -> Result<(AssetUid, Vec<(AssetUid, Arc<CookedAsset>)>)> {
+    pub async fn load_by_path(
+        &mut self,
+        path: &str,
+    ) -> Result<(AssetUid, Vec<(AssetUid, Arc<CookedAsset>)>)> {
         let parsed = PackagePath::parse(path)?;
         let uid = self
             .resolve_path(parsed.as_str())
@@ -447,7 +444,10 @@ impl MultiMountLoader {
         Ok((uid, loaded))
     }
 
-    pub async fn load_with_deps(&mut self, root: AssetUid) -> Result<Vec<(AssetUid, Arc<CookedAsset>)>> {
+    pub async fn load_with_deps(
+        &mut self,
+        root: AssetUid,
+    ) -> Result<Vec<(AssetUid, Arc<CookedAsset>)>> {
         let order = self.topo_order(root)?;
         let mut result = Vec::with_capacity(order.len());
         for uid in order {

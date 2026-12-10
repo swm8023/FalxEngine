@@ -115,7 +115,7 @@
 
 **Acceptance:** 所有自动化测试升级至新目录式工程、多 `.fpak`、分平台压缩与 `examples/small-scene/` 基准并全量通过；浏览器、Windows DX12、Windows PC Vulkan 实测渲染均呈现阴影、IBL 反射、贴图材质与动画，Android APK 通过 16 KiB 对齐与签名校验；`docs/wiki/engine/` 与 `README.md` 同步反映最终实现并通过 `git-workflow finalize`。
 
-- [ ] **Step 1:** 更新 `cli.test.mjs`、`host.test.mjs`、`browser.test.mjs`、`pc-vulkan.test.mjs`、`android.test.mjs`、`native-window-test.ps1`，覆盖目录工程/HTTP 清单读写、资产浏览器导入/移动不断链、贴图/模型/材质独立标签页编辑与热更新、分平台 BC/ASTC 压缩核查、多 `.fpak` 挂载与 `examples/small-scene/` 四端导出运行。
-- [ ] **Step 2:** 运行全量验证套件：`cargo test --workspace --locked`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --locked -- -D warnings`、`cargo run -- build`、`npm run test:host`、`npm run test:web-simd`、`npm run test:browser`、`npm run test:vulkan`、`npm run test:android`；修复所有暴露问题直至全绿。
-- [ ] **Step 3:** 对照最终实现更新 `docs/wiki/engine/architecture.md`、`docs/wiki/engine/roadmap.md`、`docs/wiki/engine/engine.md` 与 `README.md`，记录逐项验收结果与证据。
-- [ ] **Step 4:** 提交 Task 7 的 `git-workflow checkpoint` 并在全部验收通过后执行 `git-workflow finalize`。
+- [x] **Step 1:** 更新 `cli.test.mjs`、`host.test.mjs`、`browser.test.mjs`、`pc-vulkan.test.mjs`、`android.test.mjs`、`native-window-test.ps1`，覆盖目录工程/HTTP 清单读写、资产浏览器导入/移动不断链、贴图/模型/材质独立标签页编辑与热更新、分平台 BC/ASTC 压缩核查、多 `.fpak` 挂载与 `examples/small-scene/` 四端导出运行。
+- [x] **Step 2:** 运行全量验证套件：`cargo test --workspace --locked`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --locked -- -D warnings`、`cargo run -- build`、`npm run test:host`、`npm run test:web-simd`、`npm run test:browser`、`npm run test:vulkan`、`npm run test:android`；修复所有暴露问题直至全绿。
+- [x] **Step 3:** 对照最终实现更新 `docs/wiki/engine/architecture.md`、`docs/wiki/engine/roadmap.md`、`docs/wiki/engine/engine.md` 与 `README.md`，记录逐项验收结果与证据。
+- [x] **Step 4:** 提交 Task 7 的 `git-workflow checkpoint` 并在全部验收通过后执行 `git-workflow finalize`。

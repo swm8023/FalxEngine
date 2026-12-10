@@ -349,7 +349,8 @@ fn upload_texture(
             let start = layer as usize * per_layer_src;
             let slice = &mip.data[start..start + per_layer_src];
             if decode_fallback {
-                let decoded = decode_compressed_fallback(slice, mip.width, mip.height, asset.format);
+                let decoded =
+                    decode_compressed_fallback(slice, mip.width, mip.height, asset.format);
                 device.upload_texture_mip(
                     &texture,
                     mip_idx as u32,
