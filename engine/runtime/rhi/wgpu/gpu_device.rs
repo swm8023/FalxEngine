@@ -198,6 +198,19 @@ fn binding_layout(entry: gpu::BindingLayoutEntry) -> wgpu::BindGroupLayoutEntry 
         gpu::BindingKind::Sampler => {
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
         }
+        gpu::BindingKind::ComparisonSampler => {
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)
+        }
+        gpu::BindingKind::DepthTexture2D => wgpu::BindingType::Texture {
+            view_dimension: wgpu::TextureViewDimension::D2,
+            sample_type: wgpu::TextureSampleType::Depth,
+            multisampled: false,
+        },
+        gpu::BindingKind::TextureCube => wgpu::BindingType::Texture {
+            view_dimension: wgpu::TextureViewDimension::Cube,
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            multisampled: false,
+        },
         kind => wgpu::BindingType::Texture {
             view_dimension: if kind == gpu::BindingKind::Texture2D {
                 wgpu::TextureViewDimension::D2
@@ -400,12 +413,15 @@ impl gpu::Device for WgpuDevice {
 
     fn capabilities(&self) -> gpu::Capabilities {
         let limits = self.device.limits();
+        let features = self.device.features();
         gpu::Capabilities {
             max_buffer_size: limits.max_buffer_size,
             max_texture_size_2d: limits.max_texture_dimension_2d,
             max_texture_size_3d: limits.max_texture_dimension_3d,
             max_bind_groups: limits.max_bind_groups,
             max_color_attachments: limits.max_color_attachments,
+            compressed_bc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+            compressed_astc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
         }
     }
 
@@ -452,7 +468,7 @@ impl gpu::Device for WgpuDevice {
         self.check()?;
         let limits = self.device.limits();
         let (dimension, max_size, max_depth) = match desc.dimension {
-            gfx::Dimension::D2 => (
+            gfx::Dimension::D2 | gfx::Dimension::Cube => (
                 wgpu::TextureDimension::D2,
                 limits.max_texture_dimension_2d,
                 limits.max_texture_array_layers,
@@ -463,6 +479,12 @@ impl gpu::Device for WgpuDevice {
                 limits.max_texture_dimension_3d,
             ),
         };
+        if desc.dimension == gfx::Dimension::Cube {
+            ensure(
+                desc.size[2] == 6 && desc.size[0] == desc.size[1],
+                "cubemap texture must have 6 square layers",
+            )?;
+        }
         let [width, height, depth] = desc.size;
         ensure(
             width > 0
@@ -497,7 +519,13 @@ impl gpu::Device for WgpuDevice {
     fn view_as(&self, texture: &gfx::Texture, desc: gpu::ViewDesc) -> Result<gfx::TextureView> {
         self.check()?;
         let texture = texture.get::<wgpu::Texture>(self.id)?;
+        let dimension = desc.dimension.map(|d| match d {
+            gpu::ViewDimension::D2 => wgpu::TextureViewDimension::D2,
+            gpu::ViewDimension::D3 => wgpu::TextureViewDimension::D3,
+            gpu::ViewDimension::Cube => wgpu::TextureViewDimension::Cube,
+        });
         let raw = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension,
             base_mip_level: desc.base_mip,
             mip_level_count: desc.mip_count,
             base_array_layer: desc.base_layer,
@@ -542,12 +570,103 @@ impl gpu::Device for WgpuDevice {
         self.check()
     }
 
-    fn sampler(&self) -> Result<gfx::Sampler> {
+    fn upload_texture_mip(
+        &self,
+        texture: &gfx::Texture,
+        mip_level: u32,
+        array_layer: u32,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> Result<()> {
         self.check()?;
+        let texture = texture.get::<wgpu::Texture>(self.id)?;
+        ensure(
+            texture.usage().contains(wgpu::TextureUsages::COPY_DST)
+                && texture.sample_count() == 1
+                && mip_level < texture.mip_level_count()
+                && array_layer < texture.depth_or_array_layers(),
+            "invalid texture mip upload target",
+        )?;
+        let (bw, bh) = texture.format().block_dimensions();
+        let bsize = texture
+            .format()
+            .block_copy_size(None)
+            .ok_or_else(|| error("format cannot be uploaded directly"))?;
+        let blocks_x = width.div_ceil(bw);
+        let blocks_y = height.div_ceil(bh);
+        let bytes_per_row = blocks_x * bsize;
+        let expected = bytes_per_row as usize * blocks_y as usize;
+        ensure(bytes.len() == expected, "texture mip upload byte length mismatch")?;
+        // Physical copy extent must be a multiple of block dimensions for compressed formats.
+        let copy_w = blocks_x * bw;
+        let copy_h = blocks_y * bh;
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: array_layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(blocks_y),
+            },
+            wgpu::Extent3d {
+                width: copy_w,
+                height: copy_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.check()
+    }
+
+    fn sampler(&self) -> Result<gfx::Sampler> {
+        self.sampler_with(gfx::SamplerDesc {
+            address_u: gfx::AddressMode::ClampToEdge,
+            address_v: gfx::AddressMode::ClampToEdge,
+            address_w: gfx::AddressMode::ClampToEdge,
+            mag_filter: gfx::FilterMode::Linear,
+            min_filter: gfx::FilterMode::Linear,
+            mipmap_filter: gfx::FilterMode::Nearest,
+            compare: None,
+        })
+    }
+
+    fn sampler_with(&self, desc: gfx::SamplerDesc) -> Result<gfx::Sampler> {
+        self.check()?;
+        let addr = |m: gfx::AddressMode| match m {
+            gfx::AddressMode::Repeat => wgpu::AddressMode::Repeat,
+            gfx::AddressMode::ClampToEdge => wgpu::AddressMode::ClampToEdge,
+            gfx::AddressMode::MirrorRepeat => wgpu::AddressMode::MirrorRepeat,
+        };
+        let filt = |f: gfx::FilterMode| match f {
+            gfx::FilterMode::Nearest => wgpu::FilterMode::Nearest,
+            gfx::FilterMode::Linear => wgpu::FilterMode::Linear,
+        };
+        let mip_filt = |f: gfx::FilterMode| match f {
+            gfx::FilterMode::Nearest => wgpu::MipmapFilterMode::Nearest,
+            gfx::FilterMode::Linear => wgpu::MipmapFilterMode::Linear,
+        };
         let raw = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Falx linear sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            label: Some("Falx sampler"),
+            address_mode_u: addr(desc.address_u),
+            address_mode_v: addr(desc.address_v),
+            address_mode_w: addr(desc.address_w),
+            mag_filter: filt(desc.mag_filter),
+            min_filter: filt(desc.min_filter),
+            mipmap_filter: mip_filt(desc.mipmap_filter),
+            compare: desc.compare.map(|c| match c {
+                gfx::DepthCompare::Less => wgpu::CompareFunction::Less,
+                gfx::DepthCompare::LessEqual => wgpu::CompareFunction::LessEqual,
+                gfx::DepthCompare::Always => wgpu::CompareFunction::Always,
+            }),
             ..Default::default()
         });
         self.check()?;
@@ -746,6 +865,7 @@ impl gpu::Device for WgpuDevice {
                     cull_mode: match desc.cull {
                         gfx::CullMode::None => None,
                         gfx::CullMode::Back => Some(wgpu::Face::Back),
+                        gfx::CullMode::Front => Some(wgpu::Face::Front),
                     },
                     ..Default::default()
                 },

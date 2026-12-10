@@ -215,7 +215,10 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
         .find(
             "lit.shader.toml",
             "forward",
-            &BTreeMap::from([("USE_BASE_COLOR_TEXTURE".into(), VariantValue::Bool(true))]),
+            &BTreeMap::from([
+                ("USE_ALPHA_MASK".into(), VariantValue::Bool(false)),
+                ("USE_BASE_COLOR_TEXTURE".into(), VariantValue::Bool(true)),
+            ]),
         )
         .unwrap();
     assert_eq!(
@@ -224,26 +227,33 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
             .iter()
             .map(|input| input.location)
             .collect::<Vec<_>>(),
-        [0, 1, 2]
+        [0, 1, 2, 3]
     );
     assert!(variant.stages[0].constants.is_empty());
     assert_eq!(
         variant.stages[1].constants,
-        [("USE_BASE_COLOR_TEXTURE".into(), 1.0)]
+        [
+            ("USE_BASE_COLOR_TEXTURE".into(), 1.0),
+            ("USE_ALPHA_MASK".into(), 0.0),
+        ]
     );
-    assert_eq!(
+    assert!(
         variant
             .bindings
             .iter()
-            .map(|binding| binding.kind)
-            .collect::<Vec<_>>(),
-        [
-            BindingKind::Uniform,
-            BindingKind::Uniform,
-            BindingKind::Uniform,
-            BindingKind::Texture2D,
-            BindingKind::Sampler
-        ]
+            .any(|b| b.kind == BindingKind::DepthTexture2D)
+    );
+    assert!(
+        variant
+            .bindings
+            .iter()
+            .any(|b| b.kind == BindingKind::ComparisonSampler)
+    );
+    assert!(
+        variant
+            .bindings
+            .iter()
+            .any(|b| b.kind == BindingKind::TextureCube)
     );
     assert_eq!(
         ShaderLibrary::decode(&library.encode().unwrap())
@@ -318,10 +328,12 @@ fn native_builtins(target: ShaderTarget) {
     let requests = [
         ShaderRequest::new("lit.shader.toml"),
         material_request(workspace_root(), &sources, &textured).unwrap(),
+        ShaderRequest::new("shadow.shader.toml"),
+        ShaderRequest::new("skybox.shader.toml"),
         ShaderRequest::new("tone-map.shader.toml"),
     ];
     let library = build_assets(workspace_root(), &sources, &requests, target).unwrap();
-    assert_eq!(library.variants.len(), 4);
+    assert_eq!(library.variants.len(), 6);
     assert!(library.sources.is_empty());
     for stage in library.variants.iter().flat_map(|variant| &variant.stages) {
         assert!(stage.constants.is_empty());

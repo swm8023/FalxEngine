@@ -1,0 +1,9 @@
+name = "Skybox"
+source = "skybox.wesl"
+
+[passes.skybox]
+role = "skybox"
+vertex = "vertex_main"
+fragment = "fragment_main"
+cull = "none"
+depth_write = false

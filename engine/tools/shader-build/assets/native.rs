@@ -32,13 +32,19 @@ pub(super) fn dx12_options(bindings: &[Binding]) -> Options {
     for group in bindings.chunk_by(|a, b| a.group == b.group) {
         let mut sampler = 0;
         for binding in group {
+            let is_sampler = matches!(
+                binding.kind,
+                BindingKind::Sampler | BindingKind::ComparisonSampler
+            );
             let counter = match binding.kind {
                 BindingKind::Uniform => &mut cbv,
                 BindingKind::Storage { read_only: false } => &mut uav,
                 BindingKind::Storage { read_only: true }
                 | BindingKind::Texture2D
-                | BindingKind::Texture3D => &mut srv,
-                BindingKind::Sampler => &mut sampler,
+                | BindingKind::Texture3D
+                | BindingKind::TextureCube
+                | BindingKind::DepthTexture2D => &mut srv,
+                BindingKind::Sampler | BindingKind::ComparisonSampler => &mut sampler,
             };
             options.binding_map.insert(
                 ResourceBinding {
@@ -47,12 +53,8 @@ pub(super) fn dx12_options(bindings: &[Binding]) -> Options {
                 },
                 BindTarget {
                     register: *counter,
-                    space: if binding.kind == BindingKind::Sampler {
-                        255
-                    } else {
-                        0
-                    },
-                    restrict_indexing: binding.kind != BindingKind::Sampler,
+                    space: if is_sampler { 255 } else { 0 },
+                    restrict_indexing: !is_sampler,
                     ..Default::default()
                 },
             );

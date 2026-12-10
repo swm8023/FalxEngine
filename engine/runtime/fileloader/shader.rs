@@ -41,7 +41,10 @@ pub enum BindingKind {
     Storage { read_only: bool },
     Texture2D,
     Texture3D,
+    TextureCube,
+    DepthTexture2D,
     Sampler,
+    ComparisonSampler,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

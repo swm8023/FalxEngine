@@ -54,6 +54,8 @@ pub struct Capabilities {
     pub max_texture_size_3d: u32,
     pub max_bind_groups: u32,
     pub max_color_attachments: u32,
+    pub compressed_bc: bool,
+    pub compressed_astc: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +68,13 @@ pub struct TextureDesc {
     pub samples: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViewDimension {
+    D2,
+    D3,
+    Cube,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ViewDesc {
     pub base_mip: u32,
@@ -73,6 +82,7 @@ pub struct ViewDesc {
     pub base_layer: u32,
     pub layer_count: Option<u32>,
     pub aspect: TextureAspect,
+    pub dimension: Option<ViewDimension>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -88,7 +98,10 @@ pub enum BindingKind {
     Storage { read_only: bool },
     Texture2D,
     Texture3D,
+    TextureCube,
+    DepthTexture2D,
     Sampler,
+    ComparisonSampler,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -533,7 +546,17 @@ pub trait Device {
         self.view_as(texture, ViewDesc::default())
     }
     fn upload_texture(&self, texture: &Texture, rgba: &[u8]) -> Result<()>;
+    fn upload_texture_mip(
+        &self,
+        texture: &Texture,
+        mip_level: u32,
+        array_layer: u32,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> Result<()>;
     fn sampler(&self) -> Result<Sampler>;
+    fn sampler_with(&self, desc: super::gfx::SamplerDesc) -> Result<Sampler>;
     fn bind_group_layout(&self, entries: &[BindingLayoutEntry]) -> Result<BindGroupLayout>;
     fn bind_group(
         &self,
