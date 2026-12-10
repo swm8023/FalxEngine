@@ -272,9 +272,11 @@ impl FileSystem for LocalFileSystem {
 mod browser {
     use super::*;
     use crate::foundation::binary::Reader;
+    #[derive(Clone, Copy)]
     pub struct HttpFileSystem {
         pub mount: u32,
     }
+    #[derive(Clone, Copy)]
     pub struct LocalFileSystem {
         pub mount: u32,
     }

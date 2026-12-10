@@ -68,10 +68,10 @@
 
 **Acceptance:** `SparseSet<T>` 在 `insert`/`get_mut` 自动更新 `changed_tick` 并记录组件移除；`World` 支持 `Name`、`LocalTransform`/`WorldTransform`、`Hierarchy`、`MeshRenderer`、`Light`（方向/点/聚光）、`Camera`、`Environment`、`TransformAnimator`，完全移除 `Application` 外挂材质表与 `Legacy` 管线；`World -> RenderScene` 仅通过 `Transform` 与 `RenderState` 两桶 `SceneDelta` 同步；`AssetStore` 与 `GpuResourceCache` 支持间接句柄原地热替换而不标脏任何场景实体；`RenderGraph` 完整调度 `ShadowMapPass -> ForwardOpaquePass -> SkyboxPass -> ToneMapPass`。
 
-- [ ] **Step 1:** 在 `ecs.rs`、`scene.rs`、`render.rs`、`application.rs` 编写失败单测：验证 `SparseSet` 自动 tick 与移除事件、父子层级脏子树传播、TRS 关键帧动画采样、仅动变换时 `SceneDelta` 只含 Transform 桶而无 RenderState 桶、原地替换材质/贴图句柄内容后零场景脏事件且渲染代理读取最新资产，以及 `RenderGraph` 四 Pass 拓扑顺序；运行 `cargo test -p falx-runtime` 确认 RED。
-- [ ] **Step 2:** 实现 `ecs.rs` 自动变更检测与移除记录；实现 `scene/assets.rs`（`AssetHandle<T>`、`AssetStore` 原地热替换）、`scene/hierarchy.rs`、`scene/animation.rs` 与组件化 `World`；清理 `Legacy` 管线与 `Application` 外部材质表。
-- [ ] **Step 3:** 实现 `render/sync.rs`（两桶 `SceneDelta` 与持久 `RenderScene` 代理）、`render/cache.rs`（按间接句柄槽位常驻与原地热替换的 `GpuMesh`/`GpuTexture`/`GpuIbl`/`GpuMaterial` 池，含适配器压缩格式回退）、重构 `pbr_renderer.rs` 支持 `ShadowMapPass`、`ForwardOpaquePass`（多光源 + 5 通道 PBR + PCF 阴影 + IBL）、`SkyboxPass`、`ToneMapPass` 及多活跃 `GameView` 预览目标。
-- [ ] **Step 4:** 运行 `cargo test -p falx-runtime --locked` 和 `cargo clippy --target wasm32-unknown-unknown -p falx-runtime --features wgpu-backend --locked -- -D warnings` 确认 GREEN，提交 Task 4 的 `git-workflow checkpoint`。
+- [x] **Step 1:** 在 `ecs.rs`、`scene.rs`、`render.rs`、`application.rs` 编写失败单测：验证 `SparseSet` 自动 tick 与移除事件、父子层级脏子树传播、TRS 关键帧动画采样、仅动变换时 `SceneDelta` 只含 Transform 桶而无 RenderState 桶、原地替换材质/贴图句柄内容后零场景脏事件且渲染代理读取最新资产，以及 `RenderGraph` 四 Pass 拓扑顺序；运行 `cargo test -p falx-runtime` 确认 RED。
+- [x] **Step 2:** 实现 `ecs.rs` 自动变更检测与移除记录；实现 `scene/assets.rs`（`AssetHandle<T>`、`AssetStore` 原地热替换）、`scene/hierarchy.rs`、`scene/animation.rs` 与组件化 `World`；清理 `Legacy` 管线与 `Application` 外部材质表。
+- [x] **Step 3:** 实现 `render/sync.rs`（两桶 `SceneDelta` 与持久 `RenderScene` 代理）、`render/cache.rs`（按间接句柄槽位常驻与原地热替换的 `GpuMesh`/`GpuTexture`/`GpuIbl`/`GpuMaterial` 池，含适配器压缩格式回退）、重构 `pbr_renderer.rs` 支持 `ShadowMapPass`、`ForwardOpaquePass`（多光源 + 5 通道 PBR + PCF 阴影 + IBL）、`SkyboxPass`、`ToneMapPass` 及多活跃 `GameView` 预览目标。
+- [x] **Step 4:** 运行 `cargo test -p falx-runtime --locked` 和 `cargo clippy --target wasm32-unknown-unknown -p falx-runtime --features wgpu-backend --locked -- -D warnings` 确认 GREEN，提交 Task 4 的 `git-workflow checkpoint`。
 
 ---
 

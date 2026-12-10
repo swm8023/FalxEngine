@@ -1,9 +1,14 @@
 use super::Application;
-use crate::fileloader::{FileLoader, SceneData, shader::ShaderLibrary};
+use crate::fileloader::{
+    cooked::{CookedAsset, SceneAsset},
+    mount::{MultiMountLoader, PakMount},
+    shader::ShaderLibrary,
+    uid::{AssetUid, ResourceKind},
+};
 use crate::filesystem::{FileSystem, HttpFileSystem, LocalFileSystem};
-use crate::foundation::{Error, Result, ensure, log};
+use crate::foundation::{Error, Result, WorldId, ensure, log};
 use crate::render::{
-    graphics::{SceneRenderer, verify_compute, verify_textures},
+    graphics::{verify_compute, verify_textures},
     pbr::{PbrRenderer, PbrShaders},
 };
 use crate::rhi::gfx::ShaderCode;
@@ -18,7 +23,15 @@ use std::{
 };
 use wasm_bindgen::JsValue;
 use web_sys::HtmlCanvasElement;
-type LoadJob = Pin<Box<dyn Future<Output = Result<SceneData>>>>;
+
+pub struct LoadedBundle {
+    pub entry_scene: SceneAsset,
+    pub assets: Vec<(AssetUid, Arc<CookedAsset>)>,
+    pub web_shaders: ShaderLibrary,
+}
+
+type LoadJob = Pin<Box<dyn Future<Output = Result<LoadedBundle>>>>;
+
 pub struct BrowserState {
     pub app: Application,
     pub input: Vec<u8>,
@@ -29,13 +42,11 @@ pub struct BrowserState {
     pub status: i32,
     pending: Option<LoadJob>,
     device: Option<WgpuDevice>,
-    renderer: SceneRenderer,
     pbr: PbrRenderer,
-    pbr_shader_bytes: Arc<[u8]>,
     pbr_shaders: ShaderLibrary,
-    shader: String,
     pub frames: u32,
 }
+
 impl Default for BrowserState {
     fn default() -> Self {
         Self {
@@ -48,53 +59,44 @@ impl Default for BrowserState {
             status: 0,
             pending: None,
             device: None,
-            renderer: SceneRenderer::default(),
             pbr: PbrRenderer::default(),
-            pbr_shader_bytes: Arc::default(),
             pbr_shaders: ShaderLibrary::default(),
-            shader: String::new(),
             frames: 0,
         }
     }
 }
 
 impl BrowserState {
-    fn load_scene(&mut self, scene: &SceneData) -> Result<()> {
-        let bytes = scene
-            .assets
-            .as_ref()
-            .map(|assets| assets.web_shaders.clone())
-            .unwrap_or_default();
-        if scene.assets.is_some() && bytes.is_empty() {
-            return Err(Error("missing Web shader library in PBR project".into()));
-        }
-        if self.pbr_shader_bytes != bytes {
-            let shaders = if bytes.is_empty() {
-                ShaderLibrary::default()
-            } else {
-                ShaderLibrary::decode(&bytes)?
-            };
-            self.app.load_scene(scene, self.width, self.height)?;
-            self.pbr_shader_bytes = bytes;
-            self.pbr_shaders = shaders;
+    pub fn apply_bundle(&mut self, bundle: LoadedBundle) -> Result<()> {
+        self.app.assets.load_cooked_batch(&bundle.assets);
+        self.app
+            .load_scene_asset(&bundle.entry_scene, self.width, self.height)?;
+        if !bundle.web_shaders.variants.is_empty() {
+            self.pbr_shaders = bundle.web_shaders;
             self.pbr = PbrRenderer::default();
-        } else {
-            self.app.load_scene(scene, self.width, self.height)?;
         }
         Ok(())
+    }
+
+    pub fn set_shaders(&mut self, shaders: ShaderLibrary) {
+        self.pbr_shaders = shaders;
+        self.pbr = PbrRenderer::default();
     }
 
     pub fn pso_warm(&self) -> bool {
         self.pbr.last_frame_prewarmed()
     }
 }
-thread_local! { static STATE:RefCell<BrowserState>=RefCell::new(BrowserState::default()); }
+
+thread_local! { static STATE: RefCell<BrowserState> = RefCell::new(BrowserState::default()); }
+
 pub fn with<T>(f: impl FnOnce(&mut BrowserState) -> T) -> T {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
+
 pub async fn init(
     canvas: HtmlCanvasElement,
-    shader: String,
+    _shader: String,
     verification: Option<String>,
     compute_verification: Option<String>,
 ) -> std::result::Result<String, JsValue> {
@@ -128,7 +130,6 @@ pub async fn init(
             width,
             height,
             device: Some(device),
-            shader,
             ..Default::default()
         };
     });
@@ -144,195 +145,284 @@ pub fn result(result: Result<()>) -> i32 {
         }
     })
 }
+
 pub fn input() -> Vec<u8> {
     with(|s| s.input.clone())
 }
+
 pub fn output(bytes: Vec<u8>) {
     with(|s| s.output = bytes);
 }
-pub fn preview(scene: &SceneData) -> Result<()> {
+
+pub fn preview_scene(
+    world_id: WorldId,
+    scene: &SceneAsset,
+    assets: &[(AssetUid, Arc<CookedAsset>)],
+    shaders: Option<ShaderLibrary>,
+) -> Result<()> {
     with(|s| {
-        s.load_scene(scene)?;
+        s.app.assets.load_cooked_batch(assets);
+        s.app
+            .load_world_in_slot(world_id, scene, s.width, s.height)?;
+        s.app.set_active_world(world_id)?;
+        if let Some(lib) = shaders {
+            s.set_shaders(lib);
+        }
         s.pending = None;
         s.status = 2;
         s.error.clear();
         Ok(())
     })
 }
-async fn load<F: FileSystem>(fs: F, path: String) -> Result<SceneData> {
-    let mut loader = FileLoader::open(fs, &path, 1).await?;
-    Ok((*loader.scene(1).await?).clone())
+
+pub fn hot_swap_asset(uid: AssetUid, cooked: &CookedAsset) {
+    with(|s| {
+        s.app.assets.upsert_cooked(uid, cooked);
+    });
 }
+
+pub fn activate_world(world_id: WorldId) -> Result<()> {
+    with(|s| s.app.set_active_world(world_id))
+}
+
+async fn load_paks<F: FileSystem + Clone + 'static>(
+    fs: F,
+    spec: String,
+) -> Result<LoadedBundle> {
+    // Support comma-separated multi-pak list (e.g. "engine.fpak,game.fpak") or single "game.fpak".
+    let pak_paths: Vec<&str> = spec
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    ensure(!pak_paths.is_empty(), "empty pak list")?;
+
+    let mut loader = MultiMountLoader::default();
+    let mut first_scene_uid = None;
+    let mut shader_uid = None;
+    for (idx, p) in pak_paths.iter().enumerate() {
+        let mount = PakMount::open(fs.clone(), p, 1).await?;
+        for (uid, meta) in mount.entries() {
+            if meta.kind == ResourceKind::Scene && first_scene_uid.is_none() {
+                first_scene_uid = Some(*uid);
+            }
+            if meta.kind == ResourceKind::ShaderLibrary {
+                shader_uid = Some(*uid);
+            }
+        }
+        loader.mount(idx as i32, Box::new(mount));
+    }
+
+    let scene_uid = first_scene_uid
+        .ok_or_else(|| Error("no scene entry found in mounted .fpak files".into()))?;
+    let mut loaded = loader.load_with_deps(scene_uid).await?;
+    let web_shaders = if let Some(suid) = shader_uid {
+        let s_items = loader.load_with_deps(suid).await?;
+        s_items
+            .into_iter()
+            .find_map(|(_, a)| match a.as_ref() {
+                CookedAsset::ShaderLibrary(lib) => Some(lib.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    } else {
+        ShaderLibrary::default()
+    };
+
+    let entry_scene = loaded
+        .iter()
+        .find_map(|(u, a)| {
+            if *u == scene_uid
+                && let CookedAsset::Scene(sc) = a.as_ref()
+            {
+                return Some(sc.clone());
+            }
+            None
+        })
+        .ok_or_else(|| Error("failed to decode entry scene from pak".into()))?;
+    loaded.retain(|(u, _)| *u != scene_uid);
+
+    Ok(LoadedBundle {
+        entry_scene,
+        assets: loaded,
+        web_shaders,
+    })
+}
+
 pub fn request(mount: u32, local: u32) -> Result<()> {
     let path = String::from_utf8(input()).map_err(|_| Error("invalid load path".into()))?;
     with(|s| {
         s.pending = Some(if local != 0 {
-            Box::pin(load(LocalFileSystem { mount }, path))
+            Box::pin(load_paks(LocalFileSystem { mount }, path))
         } else {
-            Box::pin(load(HttpFileSystem { mount }, path))
+            Box::pin(load_paks(HttpFileSystem { mount }, path))
         });
         s.status = 1;
         s.error.clear();
     });
     Ok(())
 }
+
 pub fn tick(width: u32, height: u32) -> Result<()> {
     with(|s| {
         s.width = width.clamp(1, 8192);
         s.height = height.clamp(1, 8192);
-        if let Some(job) = &mut s.pending {
-            match job.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-                Poll::Pending => {}
-                Poll::Ready(loaded) => {
-                    s.pending = None;
-                    match loaded {
-                        Ok(scene) => {
-                            if let Err(error) = s.load_scene(&scene) {
-                                s.status = -1;
-                                return Err(error);
-                            }
-                            s.status = 2;
-                        }
-                        Err(error) => {
-                            s.status = -1;
-                            return Err(error);
-                        }
-                    }
-                }
-            }
-        }
-        if s.status == 2 {
-            s.app.resize(s.width, s.height);
-            let frame = s.app.frame(1. / 60.)?;
-            let device = s
-                .device
+        if let Some(job) = s.pending.as_mut()
+            && let Poll::Ready(result) = job
                 .as_mut()
-                .ok_or_else(|| Error("missing WebGPU device".into()))?;
-            let drawn = if frame.pbr_passes.is_empty() {
-                s.renderer.draw(device, ShaderCode::Wgsl(&s.shader), &frame)
-            } else {
-                s.pbr.draw(device, PbrShaders::web(&s.pbr_shaders), &frame)
-            };
-            match drawn {
-                Ok(true) => s.frames = s.frames.wrapping_add(1),
-                Ok(false) => {}
+                .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            s.pending = None;
+            match result {
+                Ok(bundle) => {
+                    s.apply_bundle(bundle)?;
+                    s.status = 2;
+                    s.error.clear();
+                }
                 Err(error) => {
                     s.status = -1;
-                    return Err(error);
+                    s.error = error.0;
+                    return Err(Error(s.error.clone()));
                 }
+            }
+        }
+        s.app.resize(s.width, s.height);
+        if s.app.worlds.is_empty() || s.pbr_shaders.variants.is_empty() {
+            return Ok(());
+        }
+        let frame = s.app.frame(1.0 / 60.0)?;
+        let Some(device) = s.device.as_mut() else {
+            return Ok(());
+        };
+        if !frame.pbr_passes.is_empty() {
+            let shaders = PbrShaders::web(&s.pbr_shaders);
+            if s.pbr.draw(device, shaders, &frame)? {
+                s.frames = s.frames.saturating_add(1);
             }
         }
         Ok(())
     })
 }
-pub fn orbit(yaw: f32, pitch: f32, distance: f32) -> Result<()> {
-    ensure(
-        yaw.is_finite() && pitch.is_finite() && distance.is_finite(),
-        "invalid camera input",
-    )?;
+
+pub fn orbit(yaw: f32, pitch: f32, zoom: f32) -> Result<()> {
     with(|s| {
-        if let Some(mut pose) = s.app.camera_pose() {
-            let pitch = pitch.clamp(-1.4, 1.4);
-            let d = distance.clamp(0.2, 500.);
-            pose.eye = [
-                pose.look_at[0] + d * pitch.cos() * yaw.sin(),
-                pose.look_at[1] + d * pitch.sin(),
-                pose.look_at[2] + d * pitch.cos() * yaw.cos(),
-            ];
-            s.app.set_camera(pose)?;
-        }
-        Ok(())
+        let Some(mut c) = s.app.camera_pose() else {
+            return Ok(());
+        };
+        let d = [
+            c.eye[0] - c.look_at[0],
+            c.eye[1] - c.look_at[1],
+            c.eye[2] - c.look_at[2],
+        ];
+        let r = ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() * zoom).clamp(0.5, 100.0);
+        let az = d[0].atan2(d[2]) + yaw;
+        let el = ((d[1] / r.max(0.001)).clamp(-0.99, 0.99).asin() + pitch).clamp(-1.45, 1.45);
+        c.eye = [
+            c.look_at[0] + r * el.cos() * az.sin(),
+            c.look_at[1] + r * el.sin(),
+            c.look_at[2] + r * el.cos() * az.cos(),
+        ];
+        s.app.set_camera(c)
     })
 }
-pub fn camera() -> Result<()> {
+
+pub fn camera() -> Result<Vec<u8>> {
     with(|s| {
-        let pose = s
+        let c = s
             .app
             .camera_pose()
-            .ok_or_else(|| Error("camera missing".into()))?;
-        s.output = pose
-            .eye
+            .ok_or_else(|| Error("no active camera".into()))?;
+        Ok(c.eye
             .into_iter()
-            .chain(pose.look_at)
+            .chain(c.look_at)
+            .chain([c.fov_y, c.near, c.far])
             .flat_map(f32::to_le_bytes)
-            .collect();
-        Ok(())
+            .collect())
     })
 }
+
+pub fn dispose() {
+    with(|s| *s = BrowserState::default());
+}
+
 #[macro_export]
 macro_rules! export_browser_runtime {
     () => {
+        use $crate::{application::browser, platform};
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub async fn engine_init(
             canvas: web_sys::HtmlCanvasElement,
             shader: String,
             verification: Option<String>,
             compute_verification: Option<String>,
-        ) -> std::result::Result<String, wasm_bindgen::JsValue> {
-            $crate::application::browser::init(canvas, shader, verification, compute_verification)
-                .await
+        ) -> Result<String, wasm_bindgen::JsValue> {
+            browser::init(canvas, shader, verification, compute_verification).await
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_dispose() {
-            $crate::application::browser::with(|s| *s = Default::default());
+            browser::dispose();
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_frames() -> u32 {
-            $crate::application::browser::with(|s| s.frames)
+            browser::with(|s| s.frames)
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_pso_warm() -> bool {
-            $crate::application::browser::with(|s| s.pso_warm())
+            browser::with(|s| s.pso_warm())
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
-        pub fn engine_input(length: u32) -> *mut u8 {
-            if length > 16 * 1024 * 1024 {
-                return std::ptr::null_mut();
-            }
-            $crate::application::browser::with(|s| {
-                s.input.resize(length as usize, 0);
+        pub fn engine_input(length: usize) -> *mut u8 {
+            browser::with(|s| {
+                s.input.resize(length, 0);
                 s.input.as_mut_ptr()
             })
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_output_ptr() -> *const u8 {
-            $crate::application::browser::with(|s| s.output.as_ptr())
+            browser::with(|s| s.output.as_ptr())
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
-        pub fn engine_output_len() -> u32 {
-            $crate::application::browser::with(|s| s.output.len() as u32)
+        pub fn engine_output_len() -> usize {
+            browser::with(|s| s.output.len())
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_error_ptr() -> *const u8 {
-            $crate::application::browser::with(|s| s.error.as_ptr())
+            browser::with(|s| s.error.as_ptr())
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
-        pub fn engine_error_len() -> u32 {
-            $crate::application::browser::with(|s| s.error.len() as u32)
+        pub fn engine_error_len() -> usize {
+            browser::with(|s| s.error.len())
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_status() -> i32 {
-            $crate::application::browser::with(|s| s.status)
+            browser::with(|s| s.status)
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_request_load(mount: u32, local: u32) -> i32 {
-            $crate::application::browser::result($crate::application::browser::request(
-                mount, local,
-            ))
+            browser::result(browser::request(mount, local))
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_tick(width: u32, height: u32) -> i32 {
-            $crate::application::browser::result($crate::application::browser::tick(width, height))
+            browser::result(browser::tick(width, height))
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
-        pub fn engine_orbit(yaw: f32, pitch: f32, distance: f32) -> i32 {
-            $crate::application::browser::result($crate::application::browser::orbit(
-                yaw, pitch, distance,
-            ))
+        pub fn engine_orbit(yaw: f32, pitch: f32, zoom: f32) -> i32 {
+            browser::result(browser::orbit(yaw, pitch, zoom))
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_camera() -> i32 {
-            $crate::application::browser::result($crate::application::browser::camera())
+            match browser::camera() {
+                Ok(b) => {
+                    browser::output(b);
+                    0
+                }
+                Err(e) => browser::result(Err(e)),
+            }
+        }
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn host_io_complete(id: u32, ok: u32) {
+            let bytes = browser::input();
+            platform::browser::complete(id, ok != 0, bytes);
         }
     };
 }
