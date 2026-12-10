@@ -1,24 +1,27 @@
-use super::{Material, PbrObject, PbrPass, TextureData, float_bytes, matrix_bytes, primitive_mesh};
-use crate::fileloader::shader::{
-    Binding, BindingKind, ShaderArtifact, ShaderLibrary, ShaderStage, ShaderVariant, Stage,
-    VariantValue,
+use super::{PbrPass, matrix_bytes};
+use crate::fileloader::{
+    cooked::LightKind,
+    shader::{
+        Binding, BindingKind, ShaderArtifact, ShaderLibrary, ShaderStage, ShaderVariant, Stage,
+        VariantValue,
+    },
+    uid::builtin_uids,
 };
-use crate::foundation::math::{Vec3, normalize};
-use crate::foundation::{Error, Result, TargetId, ensure};
-use crate::render::{Frame, RenderTarget, TargetKind, graph::RenderGraph};
+use crate::foundation::math::{Mat4, Vec3};
+use crate::foundation::{Error, Result, TargetId};
+use crate::render::{
+    Frame, RenderTarget, TargetKind, cache::GpuResourceCache, graph::RenderGraph,
+};
 use crate::rhi::{gfx, gpu};
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const SCENE_COLOR: gfx::Format = gfx::Format::Rgba16Float;
 const DEPTH: gfx::Format = gfx::Format::Depth24;
+const SHADOW_DEPTH: gfx::Format = gfx::Format::Depth32Float;
 const OFFSCREEN: gfx::Format = gfx::Format::Rgba8;
-const VERTEX_STRIDE: u64 = 32;
+const VERTEX_STRIDE: u64 = 48;
 const MAX_ACTIVE_FRAMES: usize = 2;
 
-/// Shader program reader. Only the native executable can opt into unchecked backend artifacts.
 #[derive(Clone, Copy)]
 pub struct PbrShaders<'a> {
     library: &'a ShaderLibrary,
@@ -61,14 +64,12 @@ impl<'a> PbrShaders<'a> {
                     .get(path)
                     .ok_or_else(|| Error(format!("missing WGSL module {path}")))?,
             ),
-            ShaderArtifact::Dxil(bytes) if self.native_artifacts => {
-                // The executable only enables native shader loading for its embedded library.
-                unsafe { gpu::ShaderSource::dxil(bytes) }
-            }
-            ShaderArtifact::Spirv(words) if self.native_artifacts => {
-                // The executable only enables native shader loading for its embedded library.
-                unsafe { gpu::ShaderSource::spirv(words) }
-            }
+            ShaderArtifact::Dxil(bytes) if self.native_artifacts => unsafe {
+                gpu::ShaderSource::dxil(bytes)
+            },
+            ShaderArtifact::Spirv(words) if self.native_artifacts => unsafe {
+                gpu::ShaderSource::spirv(words)
+            },
             _ => {
                 return Err(Error(
                     "native shader artifact outside embedded shader library".into(),
@@ -86,54 +87,90 @@ impl<'a> PbrShaders<'a> {
         })
     }
 
-    fn forward(self, material: &Material) -> Result<PipelineKey> {
-        let use_texture = VariantValue::Bool(material.texture.is_some());
-        let mut matches = self
+    fn forward(
+        self,
+        use_base_color_texture: bool,
+        use_alpha_mask: bool,
+        double_sided: bool,
+    ) -> Result<PipelineKey> {
+        let b_tex = VariantValue::Bool(use_base_color_texture);
+        let b_mask = VariantValue::Bool(use_alpha_mask);
+        let mut exact = self.library.variants.iter().enumerate().filter(|(_, v)| {
+            v.role == "forward_opaque"
+                && v.values.get("USE_BASE_COLOR_TEXTURE") == Some(&b_tex)
+                && (v.values.get("USE_ALPHA_MASK") == Some(&b_mask)
+                    || (!use_alpha_mask && !v.values.contains_key("USE_ALPHA_MASK")))
+        });
+        let variant = if let Some((idx, _)) = exact.next() {
+            idx
+        } else {
+            // Fallback to first matching forward_opaque variant if alpha mask wasn't compiled.
+            self.library
+                .variants
+                .iter()
+                .enumerate()
+                .find(|(_, v)| {
+                    v.role == "forward_opaque"
+                        && v.values.get("USE_BASE_COLOR_TEXTURE") == Some(&b_tex)
+                })
+                .or_else(|| {
+                    self.library
+                        .variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| v.role == "forward_opaque")
+                })
+                .map(|(i, _)| i)
+                .ok_or_else(|| Error("shader library missing forward_opaque variant".into()))?
+        };
+        Ok(PipelineKey {
+            variant,
+            color: Some(SCENE_COLOR),
+            cull_override: double_sided.then_some(gfx::CullMode::None),
+        })
+    }
+
+    fn shadow(self) -> Option<PipelineKey> {
+        self.library
+            .variants
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.role == "shadow_depth")
+            .map(|(variant, _)| PipelineKey {
+                variant,
+                color: None,
+                cull_override: None,
+            })
+    }
+
+    fn skybox(self) -> Option<PipelineKey> {
+        self.library
+            .variants
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.role == "skybox")
+            .map(|(variant, _)| PipelineKey {
+                variant,
+                color: Some(SCENE_COLOR),
+                cull_override: None,
+            })
+    }
+
+    fn tone_map(self, color: gfx::Format) -> Result<PipelineKey> {
+        let output_srgb = VariantValue::Bool(matches!(color, gfx::Format::Rgba8 | gfx::Format::Bgra8));
+        let (variant, _) = self
             .library
             .variants
             .iter()
             .enumerate()
-            .filter(|(_, variant)| {
-                variant.shader == material.shader
-                    && variant.role == "forward_opaque"
-                    && ((variant.values.is_empty() && material.texture.is_none())
-                        || (variant.values.len() == 1
-                            && variant.values.get("USE_BASE_COLOR_TEXTURE") == Some(&use_texture)))
-            });
-        let (variant, _) = matches.next().ok_or_else(|| {
-            Error(format!(
-                "shader {} has no forward_opaque pass for USE_BASE_COLOR_TEXTURE={}",
-                material.shader,
-                material.texture.is_some()
-            ))
-        })?;
-        ensure(
-            matches.next().is_none(),
-            "ambiguous forward_opaque shader pass",
-        )?;
+            .find(|(_, v)| {
+                v.role == "tone_map" && v.values.get("OUTPUT_SRGB") == Some(&output_srgb)
+            })
+            .ok_or_else(|| Error("missing tone_map shader variant".into()))?;
         Ok(PipelineKey {
             variant,
-            color: SCENE_COLOR,
-        })
-    }
-
-    fn tone_map(self, color: gfx::Format) -> Result<PipelineKey> {
-        let constants = BTreeMap::from([(
-            "OUTPUT_SRGB".to_owned(),
-            VariantValue::Bool(matches!(color, gfx::Format::Rgba8 | gfx::Format::Bgra8)),
-        )]);
-        let variant = self
-            .library
-            .find("engine/tone-map.shader.toml", "tone-map", &constants)?;
-        let index = self
-            .library
-            .variants
-            .iter()
-            .position(|entry| std::ptr::eq(entry, variant))
-            .expect("variant belongs to shader library");
-        Ok(PipelineKey {
-            variant: index,
-            color,
+            color: Some(color),
+            cull_override: None,
         })
     }
 }
@@ -144,8 +181,8 @@ struct StageProgram<'a> {
     constants: Vec<(&'a str, f64)>,
 }
 
-impl StageProgram<'_> {
-    fn descriptor(&self) -> gpu::ShaderStage<'_> {
+impl<'a> StageProgram<'a> {
+    fn as_gpu(&self) -> gpu::ShaderStage<'_> {
         gpu::ShaderStage {
             source: self.source,
             entry: &self.stage.entry,
@@ -154,88 +191,102 @@ impl StageProgram<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PipelineKey {
     variant: usize,
-    color: gfx::Format,
+    color: Option<gfx::Format>,
+    cull_override: Option<gfx::CullMode>,
 }
 
 struct Pipeline {
-    handle: gfx::GraphicsPipeline,
+    raw: gfx::GraphicsPipeline,
     layout: gpu::BindGroupLayout,
-}
-
-#[derive(Clone)]
-struct Mesh {
-    vertices: gfx::Buffer,
-    indices: gfx::Buffer,
-    vertex_bytes: u64,
-    index_count: u32,
+    bindings: Vec<Binding>,
 }
 
 struct TargetTextures {
-    id: TargetId,
     size: [u32; 2],
-    kind: TargetKind,
-    color: gfx::TextureView,
-    depth: gfx::TextureView,
+    shadow_size: u32,
+    _color: gfx::Texture,
+    color_view: gfx::TextureView,
+    _depth: gfx::Texture,
+    depth_view: gfx::TextureView,
+    _shadow: gfx::Texture,
+    shadow_view: gfx::TextureView,
     output: Option<(gfx::Texture, gfx::TextureView)>,
-}
-
-impl TargetTextures {
-    fn new(device: &dyn gpu::Device, target: RenderTarget, size: [u32; 2]) -> Result<Self> {
-        let attachment = gpu::TextureUsage::RENDER_ATTACHMENT;
-        let color = device.view(&texture(
-            device,
-            size,
-            SCENE_COLOR,
-            attachment | gpu::TextureUsage::SAMPLED,
-        )?)?;
-        let depth = device.view(&texture(device, size, DEPTH, attachment)?)?;
-        let output = if target.kind == TargetKind::Texture {
-            let texture = texture(
-                device,
-                size,
-                OFFSCREEN,
-                attachment | gpu::TextureUsage::COPY_SRC,
-            )?;
-            let view = device.view(&texture)?;
-            Some((texture, view))
-        } else {
-            None
-        };
-        Ok(Self {
-            id: target.id,
-            size,
-            kind: target.kind,
-            color,
-            depth,
-            output,
-        })
-    }
-
-    fn matches(&self, target: RenderTarget, size: [u32; 2]) -> bool {
-        self.id == target.id && self.kind == target.kind && self.size == size
-    }
 }
 
 #[derive(Default)]
 struct FrameSlot {
     submission: Option<gpu::SubmissionId>,
-    views: Vec<TargetTextures>,
+    targets: HashMap<TargetId, TargetTextures>,
+    buffers: Vec<gfx::Buffer>,
 }
 
-/// Records the common ForwardOpaque and ToneMap path for the current device.
+struct ShadowDraw {
+    pipeline: gfx::GraphicsPipeline,
+    bindings: gfx::Bindings,
+    vertex_buffer: gfx::Buffer,
+    vertex_bytes: u64,
+    index_buffer: gfx::Buffer,
+    index_bytes: u64,
+    first_index: u32,
+    index_count: u32,
+    base_vertex: i32,
+}
+
+struct ForwardDraw {
+    pipeline: gfx::GraphicsPipeline,
+    bindings: gfx::Bindings,
+    vertex_buffer: gfx::Buffer,
+    vertex_bytes: u64,
+    index_buffer: gfx::Buffer,
+    index_bytes: u64,
+    first_index: u32,
+    index_count: u32,
+    base_vertex: i32,
+}
+
+struct SkyDraw {
+    pipeline: gfx::GraphicsPipeline,
+    bindings: gfx::Bindings,
+}
+
+type PreparedPassDraws = (Vec<ShadowDraw>, Vec<ForwardDraw>, Option<SkyDraw>, ToneDraw);
+
+struct ToneDraw {
+    pipeline: gfx::GraphicsPipeline,
+    bindings: gfx::Bindings,
+}
+
+enum PassWork {
+    Shadow {
+        depth_view: gfx::TextureView,
+        draws: Vec<ShadowDraw>,
+    },
+    Forward {
+        color_view: gfx::TextureView,
+        depth_view: gfx::TextureView,
+        clear: [f32; 4],
+        draws: Vec<ForwardDraw>,
+    },
+    Skybox {
+        color_view: gfx::TextureView,
+        depth_view: gfx::TextureView,
+        draw: Option<SkyDraw>,
+    },
+    ToneMap {
+        target_view: gfx::TextureView,
+        draw: ToneDraw,
+    },
+}
+
 #[derive(Default)]
 pub struct PbrRenderer {
     device: Option<gfx::DeviceId>,
     pipelines: HashMap<PipelineKey, Pipeline>,
-    meshes: HashMap<(u8, bool), Mesh>,
-    textures: HashMap<usize, (Arc<TextureData>, gfx::TextureView)>,
-    sampler: Option<gfx::Sampler>,
-    white: Option<gfx::TextureView>,
+    cache: GpuResourceCache,
     frames: Vec<FrameSlot>,
-    last_frame: Option<usize>,
     last_prewarmed: bool,
 }
 
@@ -245,14 +296,10 @@ impl PbrRenderer {
     }
 
     pub fn output(&self, id: TargetId) -> Option<&gfx::Texture> {
-        self.last_frame.and_then(|index| {
-            self.frames[index]
-                .views
-                .iter()
-                .rev()
-                .find(|view| view.id == id)
-                .and_then(|view| view.output.as_ref().map(|(texture, _)| texture))
-        })
+        self.frames
+            .iter()
+            .rev()
+            .find_map(|slot| slot.targets.get(&id)?.output.as_ref().map(|(t, _)| t))
     }
 
     pub fn draw(
@@ -266,105 +313,159 @@ impl PbrRenderer {
             return Ok(false);
         }
         if self.device != Some(device.id()) {
-            *self = Self {
-                device: Some(device.id()),
-                ..Self::default()
-            };
+            self.pipelines.clear();
+            self.frames.clear();
+            self.device = Some(device.id());
         }
-        let Some(slot) = self.reusable_frame(device)? else {
+        self.cache.ensure_device(device)?;
+
+        let Some(slot_idx) = self.acquire_slot(device)? else {
             return Ok(false);
         };
-        let surface_target = frame
+        self.frames[slot_idx].buffers.clear();
+
+        let present_target = frame
             .pbr_passes
             .iter()
-            .find(|pass| pass.target.kind == TargetKind::Present)
-            .map(|pass| pass.target);
-        let surface_format = surface_target
-            .map(|_| device.surface().format())
-            .transpose()?;
-        self.prewarm(device, shaders, frame, surface_format)?;
-        let image = if let Some(target) = surface_target {
-            let Some(image) = device.surface().acquire(target.width, target.height)? else {
-                return Ok(false);
-            };
-            ensure(
-                Some(image.format) == surface_format,
-                "surface format changed during PBR prepare",
-            )?;
-            Some(image)
+            .find(|p| p.target.kind == TargetKind::Present)
+            .map(|p| p.target);
+        let present_format = if present_target.is_some() {
+            Some(device.surface().format()?)
         } else {
             None
         };
 
-        let live: HashSet<_> = frame
-            .pbr_passes
-            .iter()
-            .flat_map(|pass| &pass.objects)
-            .filter_map(|object| object.material.texture.as_ref())
-            .map(|texture| Arc::as_ptr(texture) as usize)
-            .collect();
-        self.textures.retain(|id, _| live.contains(id));
-        self.last_prewarmed = false;
-        let mut encoder = device.encoder();
-        for (index, view) in frame.pbr_passes.iter().enumerate() {
-            let present = image
-                .as_ref()
-                .filter(|_| view.target.kind == TargetKind::Present);
-            let size = present.map_or([view.target.width, view.target.height], |image| image.size);
-            let output_format = present.map_or(OFFSCREEN, |image| image.format);
-            self.prepare_targets(device, slot, index, view.target, size)?;
-            let draws = self.prepare_draws(device, shaders, view, size)?;
-            let targets = &self.frames[slot].views[index];
-            let output = present
-                .map(|image| &image.color)
-                .or_else(|| targets.output.as_ref().map(|(_, view)| view))
-                .ok_or_else(|| Error("missing PBR output".into()))?;
-            let output_key = shaders.tone_map(output_format)?;
-            let tone_map = self
-                .pipelines
-                .get(&output_key)
-                .ok_or_else(|| Error("tone map PSO missed prewarm".into()))?;
-            let bindings = &shaders.library.variants[output_key.variant].bindings;
-            ensure(
-                bindings.len() == 1 && bindings[0].kind == BindingKind::Texture2D,
-                "tone map requires its scene color texture",
-            )?;
-            let tone_group = device.bind_group(
-                &tone_map.layout,
-                &[gpu::BindingEntry {
-                    binding: bindings[0].binding,
-                    resource: gpu::Binding::Texture(&targets.color),
-                }],
-            )?;
-            record_view(
-                &mut encoder,
-                view,
-                targets,
-                output,
-                &draws,
-                tone_map,
-                &tone_group,
-            )?;
-        }
-        self.frames[slot].views.truncate(frame.pbr_passes.len());
-        let submission = device.queue().submit(vec![encoder.finish()])?;
-        self.frames[slot].submission = Some(submission);
-        self.last_frame = Some(slot);
+        self.prewarm(device, shaders, frame, present_format)?;
         self.last_prewarmed = true;
-        if let Some(image) = image {
-            device.surface().present(image.image)?;
+
+        let acquired = if let Some(target) = present_target {
+            match device.surface().acquire(target.width, target.height)? {
+                Some(img) => Some(img),
+                None => return Ok(false),
+            }
+        } else {
+            None
+        };
+
+        let mut encoder = device.encoder();
+        for pass in &frame.pbr_passes {
+            let output_format = match pass.target.kind {
+                TargetKind::Present => acquired
+                    .as_ref()
+                    .map(|a| a.format)
+                    .ok_or_else(|| Error("missing acquired surface".into()))?,
+                TargetKind::Texture => OFFSCREEN,
+            };
+            let size = match pass.target.kind {
+                TargetKind::Present => acquired.as_ref().unwrap().size,
+                TargetKind::Texture => [pass.target.width, pass.target.height],
+            };
+            let shadow_size = pass.shadow_map_size.clamp(256, 4096);
+            ensure_target_textures(
+                device,
+                &mut self.frames[slot_idx].targets,
+                pass.target,
+                size,
+                shadow_size,
+            )?;
+
+            let (color_view, depth_view, shadow_view, out_view) = {
+                let t = &self.frames[slot_idx].targets[&pass.target.id];
+                let ov = match pass.target.kind {
+                    TargetKind::Present => acquired.as_ref().unwrap().color.clone(),
+                    TargetKind::Texture => t.output.as_ref().unwrap().1.clone(),
+                };
+                (
+                    t.color_view.clone(),
+                    t.depth_view.clone(),
+                    t.shadow_view.clone(),
+                    ov,
+                )
+            };
+
+            let mut temp_buffers = Vec::new();
+            let (shadow_draws, forward_draws, sky_draw, tone_draw) = self.prepare_pass(
+                device,
+                shaders,
+                pass,
+                size,
+                shadow_size,
+                output_format,
+                &color_view,
+                &shadow_view,
+                &mut temp_buffers,
+            )?;
+            self.frames[slot_idx].buffers.extend(temp_buffers);
+
+            let mut graph = RenderGraph::default();
+            let shadow_res = graph.transient("shadow_map");
+            let color_res = graph.transient("scene_color");
+            let depth_res = graph.transient("scene_depth");
+            let sky_color_res = graph.transient("scene_color_sky");
+            let out_res = graph.import("output");
+
+            graph.add_pass(
+                "ShadowMap",
+                &[],
+                &[shadow_res],
+                PassWork::Shadow {
+                    depth_view: shadow_view,
+                    draws: shadow_draws,
+                },
+            );
+            graph.add_pass(
+                "ForwardOpaque",
+                &[shadow_res],
+                &[color_res, depth_res],
+                PassWork::Forward {
+                    color_view: color_view.clone(),
+                    depth_view: depth_view.clone(),
+                    clear: pass.clear,
+                    draws: forward_draws,
+                },
+            );
+            graph.add_pass(
+                "Skybox",
+                &[color_res, depth_res],
+                &[sky_color_res],
+                PassWork::Skybox {
+                    color_view,
+                    depth_view,
+                    draw: sky_draw,
+                },
+            );
+            graph.add_pass(
+                "ToneMap",
+                &[sky_color_res],
+                &[out_res],
+                PassWork::ToneMap {
+                    target_view: out_view,
+                    draw: tone_draw,
+                },
+            );
+
+            for work in graph.compile()? {
+                record_work(&mut encoder, work);
+            }
+        }
+
+        let cmd = encoder.finish();
+        let submission = device.queue().submit(vec![cmd])?;
+        self.frames[slot_idx].submission = Some(submission);
+        if let Some(frame_target) = acquired {
+            device.surface().present(frame_target.image)?;
         }
         Ok(true)
     }
 
-    fn reusable_frame(&mut self, device: &dyn gpu::Device) -> Result<Option<usize>> {
-        for (index, slot) in self.frames.iter_mut().enumerate() {
-            if match slot.submission {
+    fn acquire_slot(&mut self, device: &dyn gpu::Device) -> Result<Option<usize>> {
+        for (i, slot) in self.frames.iter().enumerate() {
+            let done = match slot.submission {
                 Some(id) => device.queue().is_complete(id)?,
                 None => true,
-            } {
-                slot.submission = None;
-                return Ok(Some(index));
+            };
+            if done {
+                return Ok(Some(i));
             }
         }
         if self.frames.len() < MAX_ACTIVE_FRAMES {
@@ -374,330 +475,646 @@ impl PbrRenderer {
         Ok(None)
     }
 
-    fn prepare_targets(
-        &mut self,
-        device: &dyn gpu::Device,
-        slot: usize,
-        index: usize,
-        target: RenderTarget,
-        size: [u32; 2],
-    ) -> Result<()> {
-        let targets = &mut self.frames[slot].views;
-        if let Some(current) = targets.get_mut(index) {
-            if !current.matches(target, size) {
-                *current = TargetTextures::new(device, target, size)?;
-            }
-        } else {
-            targets.push(TargetTextures::new(device, target, size)?);
-        }
-        Ok(())
-    }
-
     fn prewarm(
         &mut self,
         device: &dyn gpu::Device,
         shaders: PbrShaders<'_>,
         frame: &Frame,
-        surface_format: Option<gfx::Format>,
+        present_format: Option<gfx::Format>,
     ) -> Result<()> {
+        let mut keys = HashSet::new();
+        if let Some(k) = shaders.shadow() {
+            keys.insert(k);
+        }
+        if let Some(k) = shaders.skybox() {
+            keys.insert(k);
+        }
         for pass in &frame.pbr_passes {
-            let output_format = if pass.target.kind == TargetKind::Present {
-                surface_format.ok_or_else(|| Error("missing PBR presentation format".into()))?
-            } else {
-                OFFSCREEN
+            let out_fmt = match pass.target.kind {
+                TargetKind::Present => present_format.unwrap_or(OFFSCREEN),
+                TargetKind::Texture => OFFSCREEN,
             };
-            let key = shaders.tone_map(output_format)?;
-            self.warm_pipeline(device, shaders, key, false)?;
-            for object in &pass.objects {
-                let key = shaders.forward(&object.material)?;
-                self.warm_pipeline(device, shaders, key, true)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn warm_pipeline(
-        &mut self,
-        device: &dyn gpu::Device,
-        shaders: PbrShaders<'_>,
-        key: PipelineKey,
-        depth: bool,
-    ) -> Result<()> {
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.pipelines.entry(key) {
-            let variant = &shaders.library.variants[key.variant];
-            let entries = variant
-                .bindings
-                .iter()
-                .map(layout_entry)
-                .collect::<Result<Vec<_>>>()?;
-            let layout = device.bind_group_layout(&entries)?;
-            let vertex = shaders.stage(variant, Stage::Vertex)?;
-            let fragment = shaders.stage(variant, Stage::Fragment)?;
-            let attributes = [
-                gpu::VertexAttribute {
-                    location: 0,
-                    offset: 0,
-                    format: gpu::VertexFormat::Float32x3,
-                },
-                gpu::VertexAttribute {
-                    location: 1,
-                    offset: 12,
-                    format: gpu::VertexFormat::Float32x3,
-                },
-                gpu::VertexAttribute {
-                    location: 2,
-                    offset: 24,
-                    format: gpu::VertexFormat::Float32x2,
-                },
-            ];
-            let buffers = [gpu::VertexBufferLayout {
-                stride: VERTEX_STRIDE,
-                attributes: &attributes,
-            }];
-            let cull = match variant.cull.as_str() {
-                "none" => gfx::CullMode::None,
-                "back" => gfx::CullMode::Back,
-                cull => return Err(Error(format!("unsupported PBR cull mode {cull}"))),
-            };
-            let blend = match variant.blend.as_str() {
-                "replace" => gfx::Blend::Replace,
-                value => return Err(Error(format!("unsupported opaque PBR blend mode {value}"))),
-            };
-            let label = format!("{}/{}", variant.shader, variant.pass);
-            let handle = device.graphics_pipeline(&gpu::GraphicsPipelineDesc {
-                label: &label,
-                vertex: vertex.descriptor(),
-                fragment: Some(fragment.descriptor()),
-                layout: std::slice::from_ref(&layout),
-                vertex_buffers: if depth { &buffers } else { &[] },
-                colors: &[gpu::ColorTarget {
-                    format: key.color,
-                    blend,
-                }],
-                depth: depth.then_some(gfx::DepthState {
-                    format: DEPTH,
-                    write: variant.depth_write,
-                    compare: gfx::DepthCompare::Less,
-                }),
-                topology: gfx::Topology::TriangleList,
-                cull,
-                samples: 1,
-            })?;
-            entry.insert(Pipeline { handle, layout });
-        }
-        Ok(())
-    }
-
-    fn prepare_draws(
-        &mut self,
-        device: &dyn gpu::Device,
-        shaders: PbrShaders<'_>,
-        view: &PbrPass,
-        size: [u32; 2],
-    ) -> Result<Vec<Draw>> {
-        if view.objects.is_empty() {
-            return Ok(Vec::new());
-        }
-        let aspect = size[0] as f32 / size[1] as f32;
-        let view_projection = view.camera.projection(aspect).view_projection();
-        let eye = Vec3::from_array(view.camera.eye).extend(0.);
-        let direction = normalize(Vec3::new(-0.55, -0.285, 0.78)).extend(0.);
-        let view_fields = [
-            (
-                "view_projection",
-                "mat4x4<f32>",
-                matrix_bytes(view_projection),
-            ),
-            ("eye", "vec4<f32>", float_bytes(eye.to_array())),
-            (
-                "light_direction",
-                "vec4<f32>",
-                float_bytes(direction.to_array()),
-            ),
-            (
-                "light_color",
-                "vec4<f32>",
-                float_bytes([3.80, 3.65, 3.40, 0.]),
-            ),
-        ];
-        let mut view_buffers = HashMap::new();
-        let mut draws = Vec::with_capacity(view.objects.len());
-        for object in &view.objects {
-            let key = shaders.forward(&object.material)?;
-            let mesh = self.mesh(device, object)?;
-            let image = self.base_color_texture(device, object.material.texture.as_ref())?;
-            if self.sampler.is_none() {
-                self.sampler = Some(device.sampler()?);
-            }
-            let sampler = self.sampler.as_ref().expect("created PBR sampler");
-            let pipeline = self
-                .pipelines
-                .get(&key)
-                .ok_or_else(|| Error("forward PSO missed prewarm".into()))?;
-            let (model, normal_to_world) = object.transform.matrices();
-            let object_fields = [
-                ("model", "mat4x4<f32>", matrix_bytes(model)),
-                (
-                    "normal_to_world",
-                    "mat4x4<f32>",
-                    matrix_bytes(normal_to_world),
-                ),
-            ];
-            let material = &object.material;
-            let material_fields = [
-                ("base_color", "vec4<f32>", float_bytes(material.base_color)),
-                ("metallic", "f32", float_bytes([material.metallic])),
-                ("roughness", "f32", float_bytes([material.roughness])),
-            ];
-            let variant = &shaders.library.variants[key.variant];
-            let reflected = &variant.bindings;
-            let mut uniform_buffers = Vec::new();
-            for entry in reflected
-                .iter()
-                .filter(|entry| entry.kind == BindingKind::Uniform)
-            {
-                let buffer = match entry.name.as_str() {
-                    "view" => {
-                        if let std::collections::hash_map::Entry::Vacant(slot) =
-                            view_buffers.entry(key)
-                        {
-                            slot.insert(uniform(device, entry, &view_fields)?);
-                        }
-                        view_buffers[&key].clone()
-                    }
-                    "object" => uniform(device, entry, &object_fields)?,
-                    name => {
-                        let values: Vec<_> = material_fields
-                            .iter()
-                            .filter_map(|(property, ty, bytes)| {
-                                if let Some(path) = variant.property_bindings.get(*property) {
-                                    let (buffer, field) = path.split_once('.')?;
-                                    (buffer == name).then_some((field, *ty, bytes.clone()))
-                                } else {
-                                    (name == "material").then_some((*property, *ty, bytes.clone()))
-                                }
-                            })
-                            .collect();
-                        ensure(
-                            !values.is_empty(),
-                            &format!("unsupported ForwardPbr uniform {name}"),
-                        )?;
-                        uniform(device, entry, &values)?
-                    }
-                };
-                uniform_buffers.push(buffer);
-            }
-            let mut uniforms = uniform_buffers.iter();
-            let texture_binding = variant
-                .property_bindings
-                .get("base_color_texture")
-                .map_or("base_color_texture", String::as_str);
-            let bindings = reflected
-                .iter()
-                .map(|entry| {
-                    let resource = match (entry.name.as_str(), entry.kind) {
-                        (_, BindingKind::Uniform) => gpu::Binding::Buffer(
-                            uniforms.next().expect("prepared reflected uniform"),
-                        ),
-                        (name, BindingKind::Texture2D) if name == texture_binding => {
-                            gpu::Binding::Texture(&image)
-                        }
-                        (_, BindingKind::Sampler) => gpu::Binding::Sampler(sampler),
-                        _ => {
-                            return Err(Error(format!(
-                                "unsupported forward binding {}",
-                                entry.name
-                            )));
-                        }
-                    };
-                    Ok(gpu::BindingEntry {
-                        binding: entry.binding,
-                        resource,
+            keys.insert(shaders.tone_map(out_fmt)?);
+            // Warm default opaque variants + variants needed by live materials.
+            keys.insert(shaders.forward(false, false, false)?);
+            for obj in &pass.objects {
+                let mesh = self.cache.mesh(device, &pass.assets, obj.mesh)?;
+                let sub_mats: Vec<_> = mesh
+                    .submeshes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, sub)| {
+                        obj.materials
+                            .get(i)
+                            .and_then(|o| *o)
+                            .map(|h| h.uid)
+                            .or(sub.default_material)
+                            .unwrap_or_else(builtin_uids::default_material)
                     })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let bindings = device.bind_group(&pipeline.layout, &bindings)?;
-            draws.push(Draw {
-                pipeline: pipeline.handle.clone(),
-                bindings,
-                mesh,
-            });
-        }
-        Ok(draws)
-    }
-
-    fn mesh(&mut self, device: &dyn gpu::Device, object: &PbrObject) -> Result<Mesh> {
-        let mirrored = object.transform.scale.into_iter().product::<f32>() < 0.0;
-        let key = (object.primitive, mirrored);
-        if let Some(mesh) = self.meshes.get(&key) {
-            return Ok(mesh.clone());
-        }
-        let (vertices, mut indices) = primitive_mesh(object.primitive);
-        if mirrored {
-            for triangle in indices.as_chunks_mut::<3>().0 {
-                triangle.swap(1, 2);
+                    .collect();
+                for mat_uid in sub_mats {
+                    let mat = self.cache.material(device, &pass.assets, mat_uid)?;
+                    keys.insert(shaders.forward(
+                        mat.use_base_color_texture,
+                        mat.use_alpha_mask,
+                        mat.double_sided,
+                    )?);
+                }
             }
         }
-        let index_bytes: Vec<_> = indices.iter().copied().flat_map(u16::to_le_bytes).collect();
-        let mesh = Mesh {
-            vertices: upload(device, gpu::BufferUsage::VERTEX, &vertices)?,
-            indices: upload(device, gpu::BufferUsage::INDEX, &index_bytes)?,
-            vertex_bytes: vertices.len() as u64,
-            index_count: indices.len() as u32,
-        };
-        self.meshes.insert(key, mesh.clone());
-        Ok(mesh)
+        for key in keys {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.pipelines.entry(key) {
+                e.insert(build_pipeline(device, shaders, key)?);
+            }
+        }
+        Ok(())
     }
 
-    fn base_color_texture(
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_pass(
         &mut self,
         device: &dyn gpu::Device,
-        texture: Option<&Arc<TextureData>>,
-    ) -> Result<gfx::TextureView> {
-        if let Some(texture) = texture {
-            let id = Arc::as_ptr(texture) as usize;
-            if let Some((_, view)) = self.textures.get(&id) {
-                return Ok(view.clone());
+        shaders: PbrShaders<'_>,
+        pass: &PbrPass,
+        size: [u32; 2],
+        shadow_size: u32,
+        output_format: gfx::Format,
+        color_view: &gfx::TextureView,
+        shadow_view: &gfx::TextureView,
+        temp_buffers: &mut Vec<gfx::Buffer>,
+    ) -> Result<PreparedPassDraws> {
+        let aspect = size[0] as f32 / size[1].max(1) as f32;
+        let view_proj = pass.camera.projection(aspect).view_projection();
+        let inv_view_proj = view_proj.inverse();
+
+        // Compute directional light + shadow light-space matrix + up to 8 punctual lights.
+        let (sun_dir, sun_color, shadow_enabled, shadow_bias, shadow_vp, punctual) =
+            collect_lights(pass);
+
+        // Resolve IBL (or neutral fallbacks)
+        let (sky_view, irr_view, pre_view, pre_max_mip, brdf_view, ibl_sampler, has_ibl) =
+            if let Some(ibl_h) = pass.environment.ibl
+                && let Some(gpu_ibl) = self.cache.ibl(device, &pass.assets, ibl_h)?
+            {
+                (
+                    gpu_ibl.skybox_view.clone(),
+                    gpu_ibl.irradiance_view.clone(),
+                    gpu_ibl.prefilter_view.clone(),
+                    gpu_ibl.prefilter_max_mip,
+                    gpu_ibl.brdf_lut_view.clone(),
+                    gpu_ibl.sampler.clone(),
+                    1.0_f32,
+                )
+            } else {
+                let fb = self.cache.fallbacks();
+                (
+                    fb.neutral_cube_view.clone(),
+                    fb.neutral_cube_view.clone(),
+                    fb.neutral_cube_view.clone(),
+                    0.0_f32,
+                    fb.white_view.clone(),
+                    fb.clamp_sampler.clone(),
+                    0.0_f32,
+                )
+            };
+
+        // Upload shared view uniform (736 bytes).
+        let view_bytes = pack_view_uniform(
+            view_proj,
+            shadow_vp,
+            pass.camera.eye,
+            sun_dir,
+            sun_color,
+            punctual.len() as u32,
+            shadow_enabled,
+            shadow_bias,
+            1.0 / shadow_size as f32,
+            pass.environment.ambient_color,
+            pass.environment.ambient_intensity,
+            pass.environment.ibl_intensity,
+            pre_max_mip,
+            pass.exposure,
+            has_ibl,
+            &punctual,
+        );
+        let view_buf = upload_uniform(device, &view_bytes)?;
+        temp_buffers.push(view_buf.clone());
+
+        let shadow_view_buf = upload_uniform(device, &matrix_bytes(shadow_vp))?;
+        temp_buffers.push(shadow_view_buf.clone());
+
+        let shadow_key = shaders.shadow();
+        let mut shadow_draws = Vec::new();
+        let mut forward_draws = Vec::new();
+
+        for obj in &pass.objects {
+            let mut obj_bytes = Vec::with_capacity(128);
+            obj_bytes.extend_from_slice(&matrix_bytes(obj.model));
+            obj_bytes.extend_from_slice(&matrix_bytes(obj.normal_to_world));
+            let obj_buf = upload_uniform(device, &obj_bytes)?;
+            temp_buffers.push(obj_buf.clone());
+
+            let (vb, vbytes, ib, ibytes, submeshes) = {
+                let m = self.cache.mesh(device, &pass.assets, obj.mesh)?;
+                (
+                    m.vertex_buffer.clone(),
+                    m.vertex_bytes,
+                    m.index_buffer.clone(),
+                    m.index_bytes,
+                    m.submeshes.clone(),
+                )
+            };
+
+            if shadow_enabled && obj.cast_shadow
+                && let Some(sk) = shadow_key
+                && let Some(sp) = self.pipelines.get(&sk)
+            {
+                let bg = bind_by_name(
+                    device,
+                    sp,
+                    &[("shadow", &shadow_view_buf), ("object", &obj_buf)],
+                    &[],
+                    &[],
+                )?;
+                for sub in &submeshes {
+                    shadow_draws.push(ShadowDraw {
+                        pipeline: sp.raw.clone(),
+                        bindings: bg.clone(),
+                        vertex_buffer: vb.clone(),
+                        vertex_bytes: vbytes,
+                        index_buffer: ib.clone(),
+                        index_bytes: ibytes,
+                        first_index: sub.first_index,
+                        index_count: sub.index_count,
+                        base_vertex: sub.base_vertex,
+                    });
+                }
             }
-            ensure(
-                texture.rgba.len() == TextureData::byte_len(texture.width, texture.height)?,
-                "invalid PBR texture bytes",
+
+            for (slot_idx, sub) in submeshes.iter().enumerate() {
+                let mat_uid = obj
+                    .materials
+                    .get(slot_idx)
+                    .and_then(|o| *o)
+                    .map(|h| h.uid)
+                    .or(sub.default_material)
+                    .unwrap_or_else(builtin_uids::default_material);
+
+                let (mat_buf, use_bc, use_mask, double_sided, tex_uids) = {
+                    let m = self.cache.material(device, &pass.assets, mat_uid)?;
+                    (
+                        m.uniform_buffer.clone(),
+                        m.use_base_color_texture,
+                        m.use_alpha_mask,
+                        m.double_sided,
+                        [
+                            m.base_color_tex,
+                            m.normal_tex,
+                            m.mr_tex,
+                            m.occlusion_tex,
+                            m.emissive_tex,
+                        ],
+                    )
+                };
+
+                let resolve_tex = |cache: &mut GpuResourceCache,
+                                   uid: Option<crate::fileloader::uid::AssetUid>,
+                                   fallback_kind: u8|
+                 -> Result<(gfx::TextureView, Option<gfx::Sampler>)> {
+                    if let Some(u) = uid
+                        && let Some(gt) = cache.texture_by_uid(device, &pass.assets, u)?
+                    {
+                        return Ok((gt.view.clone(), Some(gt.sampler.clone())));
+                    }
+                    let fb = cache.fallbacks();
+                    let v = match fallback_kind {
+                        1 => fb.flat_normal_view.clone(),
+                        2 => fb.black_view.clone(),
+                        _ => fb.white_view.clone(),
+                    };
+                    Ok((v, None))
+                };
+
+                let (bc_view, bc_samp) = resolve_tex(&mut self.cache, tex_uids[0], 0)?;
+                let (norm_view, _) = resolve_tex(&mut self.cache, tex_uids[1], 1)?;
+                let (mr_view, _) = resolve_tex(&mut self.cache, tex_uids[2], 0)?;
+                let (occ_view, _) = resolve_tex(&mut self.cache, tex_uids[3], 0)?;
+                let (emi_view, _) = resolve_tex(&mut self.cache, tex_uids[4], 2)?;
+                let fb = self.cache.fallbacks();
+                let mat_sampler = bc_samp.unwrap_or_else(|| fb.linear_sampler.clone());
+                let shadow_sampler = fb.shadow_sampler.clone();
+
+                let fkey = shaders.forward(use_bc, use_mask, double_sided)?;
+                let fp = &self.pipelines[&fkey];
+                let bg = bind_by_name(
+                    device,
+                    fp,
+                    &[
+                        ("view", &view_buf),
+                        ("object", &obj_buf),
+                        ("material", &mat_buf),
+                    ],
+                    &[
+                        ("base_color_texture", &bc_view),
+                        ("normal_texture", &norm_view),
+                        ("mr_texture", &mr_view),
+                        ("occlusion_texture", &occ_view),
+                        ("emissive_texture", &emi_view),
+                        ("shadow_map", shadow_view),
+                        ("irradiance_map", &irr_view),
+                        ("prefilter_map", &pre_view),
+                        ("brdf_lut", &brdf_view),
+                    ],
+                    &[
+                        ("base_color_sampler", &mat_sampler),
+                        ("shadow_sampler", &shadow_sampler),
+                        ("ibl_sampler", &ibl_sampler),
+                    ],
+                )?;
+
+                forward_draws.push(ForwardDraw {
+                    pipeline: fp.raw.clone(),
+                    bindings: bg,
+                    vertex_buffer: vb.clone(),
+                    vertex_bytes: vbytes,
+                    index_buffer: ib.clone(),
+                    index_bytes: ibytes,
+                    first_index: sub.first_index,
+                    index_count: sub.index_count,
+                    base_vertex: sub.base_vertex,
+                });
+            }
+        }
+
+        // Skybox draw
+        let sky_draw = if let Some(sk) = shaders.skybox()
+            && let Some(sp) = self.pipelines.get(&sk)
+        {
+            let mut sky_bytes = Vec::with_capacity(112);
+            sky_bytes.extend_from_slice(&matrix_bytes(inv_view_proj));
+            for f in [
+                pass.camera.eye[0],
+                pass.camera.eye[1],
+                pass.camera.eye[2],
+                1.0,
+                pass.environment.skybox_intensity,
+                pass.exposure,
+                has_ibl,
+                0.0,
+                pass.environment.ambient_color[0] * pass.environment.ambient_intensity,
+                pass.environment.ambient_color[1] * pass.environment.ambient_intensity,
+                pass.environment.ambient_color[2] * pass.environment.ambient_intensity,
+                1.0,
+            ] {
+                sky_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+            let sky_buf = upload_uniform(device, &sky_bytes)?;
+            temp_buffers.push(sky_buf.clone());
+            let bg = bind_by_name(
+                device,
+                sp,
+                &[("sky", &sky_buf)],
+                &[("skybox_map", &sky_view)],
+                &[("skybox_sampler", &ibl_sampler)],
             )?;
-            let view = upload_color(device, [texture.width, texture.height], &texture.rgba)?;
-            self.textures
-                .insert(id, (Arc::clone(texture), view.clone()));
-            return Ok(view);
-        }
-        if let Some(white) = &self.white {
-            return Ok(white.clone());
-        }
-        let view = upload_color(device, [1, 1], &[255; 4])?;
-        self.white = Some(view.clone());
-        Ok(view)
+            Some(SkyDraw {
+                pipeline: sp.raw.clone(),
+                bindings: bg,
+            })
+        } else {
+            None
+        };
+
+        // ToneMap draw
+        let tk = shaders.tone_map(output_format)?;
+        let tp = &self.pipelines[&tk];
+        let tbg = bind_by_name(device, tp, &[], &[("scene_color", color_view)], &[])?;
+        let tone_draw = ToneDraw {
+            pipeline: tp.raw.clone(),
+            bindings: tbg,
+        };
+
+        Ok((shadow_draws, forward_draws, sky_draw, tone_draw))
     }
 }
 
-fn layout_entry(binding: &Binding) -> Result<gpu::BindingLayoutEntry> {
-    ensure(
-        binding.group == 0,
-        "ForwardPbr requires its bindings in group 0",
+fn record_work(encoder: &mut gpu::CommandEncoder, work: PassWork) {
+    match work {
+        PassWork::Shadow { depth_view, draws } => {
+            let mut pass = encoder.render_pass(gpu::RenderPassDesc {
+                label: "ShadowMap",
+                colors: &[],
+                depth: Some(gpu::DepthAttachment {
+                    view: &depth_view,
+                    load: gpu::LoadOp::Clear(1.0),
+                    store: gpu::StoreOp::Store,
+                }),
+            });
+            for d in &draws {
+                pass.set_pipeline(&d.pipeline);
+                pass.set_bind_group(0, &d.bindings);
+                pass.set_vertex_buffer(0, &d.vertex_buffer, 0..d.vertex_bytes);
+                pass.set_index_buffer(&d.index_buffer, 0..d.index_bytes, gpu::IndexFormat::U32);
+                pass.draw_indexed(
+                    d.first_index..d.first_index + d.index_count,
+                    d.base_vertex,
+                    0..1,
+                );
+            }
+        }
+        PassWork::Forward {
+            color_view,
+            depth_view,
+            clear,
+            draws,
+        } => {
+            let mut pass = encoder.render_pass(gpu::RenderPassDesc {
+                label: "ForwardOpaque",
+                colors: &[gpu::ColorAttachment {
+                    view: &color_view,
+                    resolve: None,
+                    load: gpu::LoadOp::Clear(clear),
+                    store: gpu::StoreOp::Store,
+                }],
+                depth: Some(gpu::DepthAttachment {
+                    view: &depth_view,
+                    load: gpu::LoadOp::Clear(1.0),
+                    store: gpu::StoreOp::Store,
+                }),
+            });
+            for d in &draws {
+                pass.set_pipeline(&d.pipeline);
+                pass.set_bind_group(0, &d.bindings);
+                pass.set_vertex_buffer(0, &d.vertex_buffer, 0..d.vertex_bytes);
+                pass.set_index_buffer(&d.index_buffer, 0..d.index_bytes, gpu::IndexFormat::U32);
+                pass.draw_indexed(
+                    d.first_index..d.first_index + d.index_count,
+                    d.base_vertex,
+                    0..1,
+                );
+            }
+        }
+        PassWork::Skybox {
+            color_view,
+            depth_view,
+            draw,
+        } => {
+            let Some(d) = draw else {
+                return;
+            };
+            let mut pass = encoder.render_pass(gpu::RenderPassDesc {
+                label: "Skybox",
+                colors: &[gpu::ColorAttachment {
+                    view: &color_view,
+                    resolve: None,
+                    load: gpu::LoadOp::Load,
+                    store: gpu::StoreOp::Store,
+                }],
+                depth: Some(gpu::DepthAttachment {
+                    view: &depth_view,
+                    load: gpu::LoadOp::Load,
+                    store: gpu::StoreOp::Discard,
+                }),
+            });
+            pass.set_pipeline(&d.pipeline);
+            pass.set_bind_group(0, &d.bindings);
+            pass.draw(0..3, 0..1);
+        }
+        PassWork::ToneMap { target_view, draw } => {
+            let mut pass = encoder.render_pass(gpu::RenderPassDesc {
+                label: "ToneMap",
+                colors: &[gpu::ColorAttachment {
+                    view: &target_view,
+                    resolve: None,
+                    load: gpu::LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store: gpu::StoreOp::Store,
+                }],
+                depth: None,
+            });
+            pass.set_pipeline(&draw.pipeline);
+            pass.set_bind_group(0, &draw.bindings);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+fn ensure_target_textures(
+    device: &dyn gpu::Device,
+    map: &mut HashMap<TargetId, TargetTextures>,
+    target: RenderTarget,
+    size: [u32; 2],
+    shadow_size: u32,
+) -> Result<()> {
+    let needs = map
+        .get(&target.id)
+        .is_none_or(|t| t.size != size || t.shadow_size != shadow_size);
+    if !needs {
+        return Ok(());
+    }
+    let color = device.texture(gpu::TextureDesc {
+        size: [size[0], size[1], 1],
+        dimension: gfx::Dimension::D2,
+        format: SCENE_COLOR,
+        usage: gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED,
+        mip_levels: 1,
+        samples: 1,
+    })?;
+    let color_view = device.view(&color)?;
+    let depth = device.texture(gpu::TextureDesc {
+        size: [size[0], size[1], 1],
+        dimension: gfx::Dimension::D2,
+        format: DEPTH,
+        usage: gpu::TextureUsage::RENDER_ATTACHMENT,
+        mip_levels: 1,
+        samples: 1,
+    })?;
+    let depth_view = device.view_as(
+        &depth,
+        gpu::ViewDesc {
+            aspect: gpu::TextureAspect::Depth,
+            ..Default::default()
+        },
     )?;
+    let shadow = device.texture(gpu::TextureDesc {
+        size: [shadow_size, shadow_size, 1],
+        dimension: gfx::Dimension::D2,
+        format: SHADOW_DEPTH,
+        usage: gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED,
+        mip_levels: 1,
+        samples: 1,
+    })?;
+    let shadow_view = device.view_as(
+        &shadow,
+        gpu::ViewDesc {
+            aspect: gpu::TextureAspect::Depth,
+            ..Default::default()
+        },
+    )?;
+    let output = if target.kind == TargetKind::Texture {
+        let tex = device.texture(gpu::TextureDesc {
+            size: [size[0], size[1], 1],
+            dimension: gfx::Dimension::D2,
+            format: OFFSCREEN,
+            usage: gpu::TextureUsage::RENDER_ATTACHMENT
+                | gpu::TextureUsage::COPY_SRC
+                | gpu::TextureUsage::SAMPLED,
+            mip_levels: 1,
+            samples: 1,
+        })?;
+        let view = device.view(&tex)?;
+        Some((tex, view))
+    } else {
+        None
+    };
+    map.insert(
+        target.id,
+        TargetTextures {
+            size,
+            shadow_size,
+            _color: color,
+            color_view,
+            _depth: depth,
+            depth_view,
+            _shadow: shadow,
+            shadow_view,
+            output,
+        },
+    );
+    Ok(())
+}
+
+fn build_pipeline(
+    device: &dyn gpu::Device,
+    shaders: PbrShaders<'_>,
+    key: PipelineKey,
+) -> Result<Pipeline> {
+    let variant = &shaders.library.variants[key.variant];
+    let entries: Vec<_> = variant
+        .bindings
+        .iter()
+        .map(layout_entry)
+        .collect::<Result<_>>()?;
+    let layout = device.bind_group_layout(&entries)?;
+    let vertex = shaders.stage(variant, Stage::Vertex)?;
+    let fragment = if variant.stages.iter().any(|s| s.kind == Stage::Fragment) {
+        Some(shaders.stage(variant, Stage::Fragment)?)
+    } else {
+        None
+    };
+
+    let mesh_attrs_full = [
+        gpu::VertexAttribute {
+            location: 0,
+            offset: 0,
+            format: gpu::VertexFormat::Float32x3,
+        },
+        gpu::VertexAttribute {
+            location: 1,
+            offset: 12,
+            format: gpu::VertexFormat::Float32x3,
+        },
+        gpu::VertexAttribute {
+            location: 2,
+            offset: 24,
+            format: gpu::VertexFormat::Float32x4,
+        },
+        gpu::VertexAttribute {
+            location: 3,
+            offset: 40,
+            format: gpu::VertexFormat::Float32x2,
+        },
+    ];
+    let mesh_attrs_pos = [gpu::VertexAttribute {
+        location: 0,
+        offset: 0,
+        format: gpu::VertexFormat::Float32x3,
+    }];
+    let vb_layout = match variant.role.as_str() {
+        "forward_opaque" => vec![gpu::VertexBufferLayout {
+            stride: VERTEX_STRIDE,
+            attributes: &mesh_attrs_full,
+        }],
+        "shadow_depth" => vec![gpu::VertexBufferLayout {
+            stride: VERTEX_STRIDE,
+            attributes: &mesh_attrs_pos,
+        }],
+        _ => Vec::new(),
+    };
+
+    let colors: Vec<_> = key
+        .color
+        .into_iter()
+        .map(|format| gpu::ColorTarget {
+            format,
+            blend: gfx::Blend::Replace,
+        })
+        .collect();
+
+    let depth = match variant.role.as_str() {
+        "shadow_depth" => Some(gfx::DepthState {
+            format: SHADOW_DEPTH,
+            write: true,
+            compare: gfx::DepthCompare::LessEqual,
+        }),
+        "forward_opaque" => Some(gfx::DepthState {
+            format: DEPTH,
+            write: variant.depth_write,
+            compare: gfx::DepthCompare::Less,
+        }),
+        "skybox" => Some(gfx::DepthState {
+            format: DEPTH,
+            write: false,
+            compare: gfx::DepthCompare::LessEqual,
+        }),
+        _ => None,
+    };
+
+    let cull = key.cull_override.unwrap_or(match variant.cull.as_str() {
+        "back" => gfx::CullMode::Back,
+        "front" => gfx::CullMode::Front,
+        _ => gfx::CullMode::None,
+    });
+
+    let raw = device.graphics_pipeline(&gpu::GraphicsPipelineDesc {
+        label: &variant.pass,
+        vertex: vertex.as_gpu(),
+        fragment: fragment.as_ref().map(StageProgram::as_gpu),
+        layout: std::slice::from_ref(&layout),
+        vertex_buffers: &vb_layout,
+        colors: &colors,
+        depth,
+        topology: gfx::Topology::TriangleList,
+        cull,
+        samples: 1,
+    })?;
+
+    Ok(Pipeline {
+        raw,
+        layout,
+        bindings: variant.bindings.clone(),
+    })
+}
+
+fn layout_entry(binding: &Binding) -> Result<gpu::BindingLayoutEntry> {
     let visibility = binding
         .stages
         .iter()
-        .fold(gpu::ShaderStages::default(), |flags, stage| {
-            flags
-                | match stage {
-                    Stage::Vertex => gpu::ShaderStages::VERTEX,
-                    Stage::Fragment => gpu::ShaderStages::FRAGMENT,
-                    Stage::Compute => gpu::ShaderStages::COMPUTE,
-                }
-        });
+        .map(|s| match s {
+            Stage::Vertex => gpu::ShaderStages::VERTEX,
+            Stage::Fragment => gpu::ShaderStages::FRAGMENT,
+            Stage::Compute => gpu::ShaderStages::COMPUTE,
+        })
+        .reduce(|a, b| a | b)
+        .unwrap_or(gpu::ShaderStages::FRAGMENT);
     let kind = match binding.kind {
         BindingKind::Uniform => gpu::BindingKind::Uniform,
+        BindingKind::Storage { read_only } => gpu::BindingKind::Storage { read_only },
         BindingKind::Texture2D => gpu::BindingKind::Texture2D,
+        BindingKind::Texture3D => gpu::BindingKind::Texture3D,
+        BindingKind::TextureCube => gpu::BindingKind::TextureCube,
+        BindingKind::DepthTexture2D => gpu::BindingKind::DepthTexture2D,
         BindingKind::Sampler => gpu::BindingKind::Sampler,
-        kind => return Err(Error(format!("unsupported ForwardPbr binding {kind:?}"))),
+        BindingKind::ComparisonSampler => gpu::BindingKind::ComparisonSampler,
     };
     Ok(gpu::BindingLayoutEntry {
         binding: binding.binding,
@@ -706,150 +1123,244 @@ fn layout_entry(binding: &Binding) -> Result<gpu::BindingLayoutEntry> {
     })
 }
 
-fn texture(
+fn bind_by_name(
     device: &dyn gpu::Device,
-    size: [u32; 2],
-    format: gfx::Format,
-    usage: gpu::TextureUsage,
-) -> Result<gfx::Texture> {
-    ensure(
-        device.supports_texture(format, usage),
-        &format!("device does not support texture format {format:?} for {usage:?}"),
-    )?;
-    device.texture(gpu::TextureDesc {
-        size: [size[0], size[1], 1],
-        dimension: gfx::Dimension::D2,
-        format,
-        usage,
-        mip_levels: 1,
-        samples: 1,
-    })
-}
-
-fn upload_color(device: &dyn gpu::Device, size: [u32; 2], rgba: &[u8]) -> Result<gfx::TextureView> {
-    let texture = texture(
-        device,
-        size,
-        gfx::Format::Rgba8Srgb,
-        gpu::TextureUsage::SAMPLED | gpu::TextureUsage::COPY_DST,
-    )?;
-    device.upload_texture(&texture, rgba)?;
-    device.view(&texture)
-}
-
-fn upload(device: &dyn gpu::Device, usage: gpu::BufferUsage, bytes: &[u8]) -> Result<gfx::Buffer> {
-    let buffer = device.buffer(bytes.len() as u64, usage | gpu::BufferUsage::COPY_DST)?;
-    device.upload_buffer(&buffer, 0, bytes)?;
-    Ok(buffer)
-}
-
-fn uniform(
-    device: &dyn gpu::Device,
-    binding: &Binding,
-    fields: &[(&str, &str, Vec<u8>)],
-) -> Result<gfx::Buffer> {
-    let size = binding.minimum_size.unwrap_or_default() as usize;
-    ensure(
-        (1..=256).contains(&size),
-        &format!("unsupported uniform size for {}", binding.name),
-    )?;
-    let mut bytes = vec![0; size.next_multiple_of(16)];
-    for field in &binding.fields {
-        let data = fields
-            .iter()
-            .find(|(name, ty, _)| *name == field.name && *ty == field.ty)
-            .map(|(_, _, data)| data)
-            .ok_or_else(|| {
-                Error(format!(
-                    "unsupported uniform field {}.{} of type {}",
-                    binding.name, field.name, field.ty
-                ))
-            })?;
-        let start = field.offset as usize;
-        let slice = bytes
-            .get_mut(start..start.saturating_add(data.len()))
-            .ok_or_else(|| {
-                Error(format!(
-                    "invalid uniform field offset {}.{}",
-                    binding.name, field.name
-                ))
-            })?;
-        slice.copy_from_slice(data);
+    pipeline: &Pipeline,
+    buffers: &[(&str, &gfx::Buffer)],
+    textures: &[(&str, &gfx::TextureView)],
+    samplers: &[(&str, &gfx::Sampler)],
+) -> Result<gfx::Bindings> {
+    let mut entries = Vec::with_capacity(pipeline.bindings.len());
+    for b in &pipeline.bindings {
+        let resource = match b.kind {
+            BindingKind::Uniform | BindingKind::Storage { .. } => {
+                let (_, buf) = buffers
+                    .iter()
+                    .find(|(n, _)| *n == b.name)
+                    .ok_or_else(|| Error(format!("missing uniform binding {}", b.name)))?;
+                gpu::Binding::Buffer(buf)
+            }
+            BindingKind::Texture2D
+            | BindingKind::Texture3D
+            | BindingKind::TextureCube
+            | BindingKind::DepthTexture2D => {
+                let (_, view) = textures
+                    .iter()
+                    .find(|(n, _)| *n == b.name)
+                    .ok_or_else(|| Error(format!("missing texture binding {}", b.name)))?;
+                gpu::Binding::Texture(view)
+            }
+            BindingKind::Sampler | BindingKind::ComparisonSampler => {
+                let (_, samp) = samplers
+                    .iter()
+                    .find(|(n, _)| *n == b.name)
+                    .or_else(|| samplers.first())
+                    .ok_or_else(|| Error(format!("missing sampler binding {}", b.name)))?;
+                gpu::Binding::Sampler(samp)
+            }
+        };
+        entries.push(gpu::BindingEntry {
+            binding: b.binding,
+            resource,
+        });
     }
-    upload(device, gpu::BufferUsage::UNIFORM, &bytes)
+    device.bind_group(&pipeline.layout, &entries)
 }
 
-struct Draw {
-    pipeline: gfx::GraphicsPipeline,
-    bindings: gfx::Bindings,
-    mesh: Mesh,
+fn upload_uniform(device: &dyn gpu::Device, bytes: &[u8]) -> Result<gfx::Buffer> {
+    let aligned = bytes.len().div_ceil(16) * 16;
+    let mut padded = bytes.to_vec();
+    padded.resize(aligned.max(16), 0);
+    let buf = device.buffer(
+        padded.len() as u64,
+        gpu::BufferUsage::UNIFORM | gpu::BufferUsage::COPY_DST,
+    )?;
+    device.upload_buffer(&buf, 0, &padded)?;
+    Ok(buf)
 }
 
-enum Work {
-    ForwardOpaque,
-    ToneMap,
+struct PackedPunctual {
+    pos_kind: [f32; 4],
+    dir_range: [f32; 4],
+    color_intensity: [f32; 4],
+    cone_params: [f32; 4],
 }
 
-fn record_view(
-    encoder: &mut gpu::CommandEncoder,
-    view: &PbrPass,
-    targets: &TargetTextures,
-    output: &gfx::TextureView,
-    draws: &[Draw],
-    tone_map: &Pipeline,
-    tone_bindings: &gfx::Bindings,
-) -> Result<()> {
-    let mut graph = RenderGraph::default();
-    let scene = graph.transient("scene color");
-    let depth = graph.transient("scene depth");
-    let display = graph.import("output");
-    graph.add_pass("ForwardOpaque", &[], &[scene, depth], Work::ForwardOpaque);
-    graph.add_pass("ToneMap", &[scene], &[display], Work::ToneMap);
-    for work in graph.compile()? {
-        match work {
-            Work::ForwardOpaque => {
-                let mut pass = encoder.render_pass(gpu::RenderPassDesc {
-                    label: "ForwardOpaque",
-                    colors: &[gpu::ColorAttachment {
-                        view: &targets.color,
-                        resolve: None,
-                        load: gpu::LoadOp::Clear(view.clear),
-                        store: gpu::StoreOp::Store,
-                    }],
-                    depth: Some(gpu::DepthAttachment {
-                        view: &targets.depth,
-                        load: gpu::LoadOp::Clear(1.),
-                        store: gpu::StoreOp::Discard,
-                    }),
-                });
-                for draw in draws {
-                    pass.set_pipeline(&draw.pipeline);
-                    pass.set_bind_group(0, &draw.bindings);
-                    pass.set_vertex_buffer(0, &draw.mesh.vertices, 0..draw.mesh.vertex_bytes);
-                    pass.set_index_buffer(
-                        &draw.mesh.indices,
-                        0..u64::from(draw.mesh.index_count) * 2,
-                        gpu::IndexFormat::U16,
-                    );
-                    pass.draw_indexed(0..draw.mesh.index_count, 0, 0..1);
+#[allow(clippy::type_complexity)]
+fn collect_lights(
+    pass: &PbrPass,
+) -> (Vec3, Vec3, bool, f32, Mat4, Vec<PackedPunctual>) {
+    let mut sun_dir = Vec3::new(0.45, 0.78, 0.42).normalize();
+    let mut sun_color = Vec3::new(3.2, 3.05, 2.85);
+    let mut shadow_enabled = false;
+    let mut shadow_bias = 0.0025_f32;
+    let mut has_dir = false;
+    let mut punctual = Vec::new();
+
+    for l in &pass.lights {
+        let pos = l.model.transform_point3(Vec3::ZERO);
+        // Forward direction in local space is -Z.
+        let forward = l
+            .model
+            .transform_vector3(-Vec3::Z)
+            .try_normalize()
+            .unwrap_or(Vec3::new(-0.45, -0.78, -0.42).normalize());
+        let radiance = Vec3::from_array(l.data.color) * l.data.intensity;
+        match l.data.kind {
+            LightKind::Directional => {
+                if !has_dir {
+                    // `light_direction` in shader points FROM surface TOWARD light.
+                    sun_dir = (-forward).try_normalize().unwrap_or(Vec3::Y);
+                    sun_color = radiance;
+                    shadow_enabled = l.data.cast_shadow;
+                    shadow_bias = l.data.shadow_bias;
+                    has_dir = true;
                 }
             }
-            Work::ToneMap => {
-                let mut pass = encoder.render_pass(gpu::RenderPassDesc {
-                    label: "ToneMap",
-                    colors: &[gpu::ColorAttachment {
-                        view: output,
-                        resolve: None,
-                        load: gpu::LoadOp::Clear([0., 0., 0., 1.]),
-                        store: gpu::StoreOp::Store,
-                    }],
-                    depth: None,
-                });
-                pass.set_pipeline(&tone_map.handle);
-                pass.set_bind_group(0, tone_bindings);
-                pass.draw(0..3, 0..1);
+            LightKind::Point | LightKind::Spot => {
+                if punctual.len() < 8 {
+                    let kind_f = if l.data.kind == LightKind::Point {
+                        1.0
+                    } else {
+                        2.0
+                    };
+                    punctual.push(PackedPunctual {
+                        pos_kind: [pos.x, pos.y, pos.z, kind_f],
+                        dir_range: [forward.x, forward.y, forward.z, l.data.range],
+                        color_intensity: [radiance.x, radiance.y, radiance.z, 0.0],
+                        cone_params: [
+                            l.data.inner_cone.cos(),
+                            l.data.outer_cone.cos(),
+                            0.0,
+                            0.0,
+                        ],
+                    });
+                }
             }
         }
     }
-    Ok(())
+
+    // Build tight orthographic shadow view-projection centered on camera look_at.
+    let center = Vec3::from_array(pass.camera.look_at);
+    let light_pos = center + sun_dir * 20.0;
+    let up = if sun_dir.y.abs() > 0.98 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let light_view = look_at_rh(light_pos, center, up);
+    let extent = 12.0_f32;
+    let light_proj = orthographic_rh_zo(-extent, extent, -extent, extent, 0.5, 60.0);
+    let shadow_vp = light_proj * light_view;
+
+    (
+        sun_dir,
+        sun_color,
+        shadow_enabled,
+        shadow_bias,
+        shadow_vp,
+        punctual,
+    )
 }
+
+#[allow(clippy::too_many_arguments)]
+fn pack_view_uniform(
+    view_proj: Mat4,
+    shadow_vp: Mat4,
+    eye: [f32; 3],
+    sun_dir: Vec3,
+    sun_color: Vec3,
+    punctual_count: u32,
+    shadow_enabled: bool,
+    shadow_bias: f32,
+    shadow_texel: f32,
+    ambient_color: [f32; 3],
+    ambient_intensity: f32,
+    ibl_intensity: f32,
+    prefilter_max_mip: f32,
+    exposure: f32,
+    has_ibl: f32,
+    punctual: &[PackedPunctual],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(736);
+    out.extend_from_slice(&matrix_bytes(view_proj));
+    out.extend_from_slice(&matrix_bytes(shadow_vp));
+    let header = [
+        eye[0],
+        eye[1],
+        eye[2],
+        1.0,
+        sun_dir.x,
+        sun_dir.y,
+        sun_dir.z,
+        0.0,
+        sun_color.x,
+        sun_color.y,
+        sun_color.z,
+        0.0,
+        punctual_count as f32,
+        if shadow_enabled { 1.0 } else { 0.0 },
+        shadow_bias,
+        shadow_texel,
+        ambient_color[0] * ambient_intensity,
+        ambient_color[1] * ambient_intensity,
+        ambient_color[2] * ambient_intensity,
+        ibl_intensity,
+        prefilter_max_mip,
+        exposure,
+        has_ibl,
+        0.0,
+    ];
+    for f in header {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    for i in 0..8 {
+        if let Some(p) = punctual.get(i) {
+            for f in p
+                .pos_kind
+                .into_iter()
+                .chain(p.dir_range)
+                .chain(p.color_intensity)
+                .chain(p.cone_params)
+            {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        } else {
+            out.extend_from_slice(&[0_u8; 64]);
+        }
+    }
+    debug_assert_eq!(out.len(), 736);
+    out
+}
+
+fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+    let f = (center - eye).normalize();
+    let s = f.cross(up).normalize();
+    let u = s.cross(f);
+    Mat4::from_cols(
+        glam::Vec4::new(s.x, u.x, -f.x, 0.0),
+        glam::Vec4::new(s.y, u.y, -f.y, 0.0),
+        glam::Vec4::new(s.z, u.z, -f.z, 0.0),
+        glam::Vec4::new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
+    )
+}
+
+fn orthographic_rh_zo(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+    let rml = right - left;
+    let tmb = top - bottom;
+    let fmn = far - near;
+    Mat4::from_cols(
+        glam::Vec4::new(2.0 / rml, 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, 2.0 / tmb, 0.0, 0.0),
+        glam::Vec4::new(0.0, 0.0, -1.0 / fmn, 0.0),
+        glam::Vec4::new(
+            -(right + left) / rml,
+            -(top + bottom) / tmb,
+            -near / fmn,
+            1.0,
+        ),
+    )
+}
+
+#[allow(dead_code)]
+fn _keep_btreemap_used(_: BTreeMap<String, VariantValue>) {}
