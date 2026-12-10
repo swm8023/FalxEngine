@@ -1,0 +1,68 @@
+*{box-sizing:border-box}
+:root{color-scheme:dark;font-family:Inter,"Microsoft YaHei",system-ui,sans-serif;font-size:13px;background:#12161e;color:#ccd4e0}
+body{margin:0;height:100dvh;min-width:860px;display:flex;flex-direction:column}
+button,input{font:inherit}
+button{border:1px solid #353e4d;background:#232a36;color:#d5dce7;border-radius:4px;padding:6px 10px;cursor:pointer;white-space:nowrap}
+button:hover{background:#303b4b;border-color:#52647d}
+button:disabled{opacity:.4;cursor:default}
+button.primary{background:#427ee4;border-color:#528bf0;color:white}
+button:focus-visible,input:focus-visible{outline:2px solid #7daeff;outline-offset:2px}
+header{height:57px;padding:0 16px;display:flex;align-items:center;gap:7px;border-bottom:1px solid #303745;background:#1a202b;flex-shrink:0}
+.brand{font-weight:800;letter-spacing:2px;color:#f0f4ff;margin-right:18px;font-size:18px}
+.brand span{font-weight:400;letter-spacing:0;font-size:12px;color:#9da8bb;margin-left:4px}
+.project-title{display:flex;flex:1;min-width:120px;gap:10px;align-items:center}
+.project-title strong{font-weight:500}
+#saved-state{color:#91a0b5;font-size:11px}
+main{display:flex;flex:1;min-height:0}
+aside{background:#1a202a;display:flex;flex-direction:column}
+.hierarchy{width:220px;border-right:1px solid #303745;flex-shrink:0}
+.inspector{width:270px;border-left:1px solid #303745;flex-shrink:0}
+.panel-heading{height:42px;display:flex;justify-content:space-between;align-items:center;padding:0 13px;border-bottom:1px solid #2a323f}
+h2{font-size:12px;font-weight:600;margin:0}
+.panel-heading span{font-size:11px;color:#8291a7}
+.panel-heading button{font-size:11px;padding:3px 7px;background:transparent}
+.object-actions{padding:12px;display:flex;gap:7px}
+.object-actions button{font-size:12px;flex:1;padding:6px}
+#objects{overflow-y:auto;flex:1;padding:0 6px}
+.object{display:block;width:100%;text-align:left;margin-bottom:3px;border-color:transparent;background:transparent;padding:9px 10px}
+.object.selected{background:#2d4467;border-color:#385d8c;color:#e3eeff}
+.object .object-icon{display:inline-block;width:22px;color:#7a9bc7}
+.storage{margin-top:auto;border-top:1px solid #2c3441;padding:13px;display:flex;flex-direction:column;gap:7px}
+.storage span{font-size:11px;color:#8290a5}
+.storage strong{font-size:11px;font-weight:400;overflow-wrap:anywhere;color:#b6c3d8}
+.workspace{flex:1;min-width:0;display:flex;flex-direction:column}
+.viewport-bar{height:37px;background:#1d2530;display:flex;justify-content:space-between;align-items:center;padding:0 13px;font-size:12px;flex-shrink:0}
+.viewport-bar button{font-size:11px;padding:3px 8px;margin-left:4px}
+.viewport{position:relative;flex:1;min-height:180px;background:#0e121a}
+canvas{display:block;width:100%;height:100%;position:absolute;touch-action:none}
+#loading{position:absolute;inset:0;display:grid;place-content:center;white-space:pre-wrap;text-align:center;padding:30px;color:#acbbd0;background:#0e121ae8}
+#loading[hidden]{display:none}
+.viewport-footer{height:26px;background:#1a222d;font-size:11px;color:#8695ab;padding:5px 12px;display:flex;justify-content:space-between;flex-shrink:0}
+.console{height:142px;flex-shrink:0;background:#151b24;border-top:1px solid #303745}
+.console .panel-heading{height:31px}
+#logs{height:108px;overflow:auto;padding:6px 12px;font:11px/1.8 "Cascadia Code",Consolas,monospace}
+.log{white-space:pre-wrap;overflow-wrap:anywhere;color:#a3b5cb}
+.log.error{color:#f6a7a0}
+.log time{color:#65758c;margin-right:10px}
+fieldset{border:0;margin:0;padding:16px 14px;min-width:0}
+legend{float:left;width:100%;font-weight:600;padding:0 0 15px}
+fieldset h3{clear:both}
+h3{font-size:11px;color:#95a4ba;margin:17px 0 9px;font-weight:500}
+.triple{display:flex;gap:7px}
+.triple label{width:33.33%;color:#8b9bb2;font-size:11px}
+input{background:#131a24;border:1px solid #364153;border-radius:3px;color:#dae4f4;padding:7px}
+.triple input{display:block;width:100%;padding:6px;margin-top:5px;font-size:12px}
+.color-field{display:flex;align-items:center;justify-content:space-between;font-size:12px}
+input[type=color]{width:75px;height:31px;padding:3px}
+#empty-selection{padding:25px 14px;font-size:12px;color:#8493aa}
+.camera-info{padding:0 14px;margin-top:auto;padding-bottom:15px;border-top:1px solid #303745}
+.camera-info p{font:11px/1.8 Consolas,monospace;color:#7e90ab;white-space:pre-wrap}
+footer{height:25px;background:#1c2737;color:#a2b3cb;display:flex;justify-content:space-between;padding:5px 13px;font-size:11px;flex-shrink:0}
+dialog{background:#1c2532;border:1px solid #475570;color:#dce4f1;border-radius:8px;padding:24px;width:420px;box-shadow:0 20px 80px #0008}
+dialog::backdrop{background:#0008}
+dialog h2{font-size:17px;margin-bottom:22px}
+dialog label{display:block;margin:16px 0;font-size:12px;color:#afbdd1}
+dialog input:not([type=checkbox]){width:100%;margin-top:8px}
+dialog .check{display:flex;gap:8px;align-items:center}
+.dialog-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:24px}
+@media(max-width:1100px){.hierarchy{width:180px}.inspector{width:235px}.brand{margin-right:0}.brand span{display:none}header{gap:5px;padding:0 9px}header button{padding:6px 7px}.project-title{min-width:80px;gap:4px;flex-direction:column;align-items:flex-start}}

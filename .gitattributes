@@ -1,0 +1,2 @@
+docs/design/after-the-rain/*.webm filter=lfs diff=lfs merge=lfs -text
+docs/design/after-the-rain/*.webp filter=lfs diff=lfs merge=lfs -text

@@ -1,0 +1,24 @@
+#[path = "application/application.rs"]
+pub mod application;
+#[path = "ecs/ecs.rs"]
+pub mod ecs;
+#[path = "fileloader/fileloader.rs"]
+pub mod fileloader;
+#[path = "filesystem/filesystem.rs"]
+pub mod filesystem;
+#[path = "foundation/foundation.rs"]
+pub mod foundation;
+#[path = "platform/platform.rs"]
+pub mod platform;
+#[path = "render/render.rs"]
+pub mod render;
+#[path = "rhi/api/rhi.rs"]
+pub mod rhi;
+#[path = "scene/scene.rs"]
+pub mod scene;
+#[cfg(all(
+    feature = "wgpu-backend",
+    any(windows, target_os = "android", target_arch = "wasm32")
+))]
+#[path = "rhi/wgpu/wgpu_device.rs"]
+pub mod wgpu_backend;

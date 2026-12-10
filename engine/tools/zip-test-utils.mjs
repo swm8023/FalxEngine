@@ -1,0 +1,86 @@
+import assert from "node:assert/strict";
+import { readFile, mkdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+
+const files = {
+  web: ["index.html", "runtime.js", "runtime_bg.wasm", "engine.js", "file-system.js", "primitive.wgsl", "texture-check.wgsl", "compute-check.wgsl", "game.fpak"],
+  dx12: ["FalxGame.exe", "game.fpak"],
+  vulkan: ["FalxGame.exe", "game.fpak"],
+};
+const crcTable = Array.from({ length: 256 }, (_, value) => {
+  for (let bit = 0; bit < 8; bit++) value = (value & 1) ? (value >>> 1) ^ 0xedb88320 : value >>> 1;
+  return value >>> 0;
+});
+export function crc32(bytes) {
+  let value = 0xffffffff;
+  for (const byte of bytes) value = (value >>> 8) ^ crcTable[(value ^ byte) & 255];
+  return (value ^ 0xffffffff) >>> 0;
+}
+export function validateExport(bytes, target) {
+  const expected = new Set(files[target]);
+  assert.ok(expected.size, "unknown export target");
+  assert.ok(bytes.length >= 22, "ZIP footer missing");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const end = bytes.length - 22;
+  assert.equal(view.getUint32(end, true), 0x06054b50, "ZIP footer signature");
+  assert.equal(view.getUint16(end + 4, true), 0, "ZIP disk");
+  assert.equal(view.getUint16(end + 6, true), 0, "ZIP directory disk");
+  assert.equal(view.getUint16(end + 20, true), 0, "ZIP comment");
+  const count = view.getUint16(end + 10, true);
+  assert.equal(view.getUint16(end + 8, true), count);
+  assert.ok(count >= expected.size, "bundle is missing files");
+  const directorySize = view.getUint32(end + 12, true);
+  const directoryOffset = view.getUint32(end + 16, true);
+  assert.equal(directoryOffset + directorySize, end, "ZIP directory bounds");
+  let position = directoryOffset;
+  const entries = new Map();
+  for (let index = 0; index < count; index++) {
+    assert.ok(position + 46 <= end, "ZIP central header truncated");
+    assert.equal(view.getUint32(position, true), 0x02014b50, "ZIP central signature");
+    assert.equal(view.getUint16(position + 8, true) & ~0x800, 0, "ZIP flags");
+    assert.equal(view.getUint16(position + 10, true), 0, "ZIP stored method");
+    const checksum = view.getUint32(position + 16, true);
+    const size = view.getUint32(position + 24, true);
+    assert.equal(view.getUint32(position + 20, true), size, "ZIP stored size");
+    const nameLength = view.getUint16(position + 28, true);
+    const next = position + 46 + nameLength + view.getUint16(position + 30, true) + view.getUint16(position + 32, true);
+    assert.ok(next <= end, "ZIP central entry truncated");
+    const name = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(position + 46, position + 46 + nameLength));
+    const snippet = target === "web" && /^snippets\/(?:[\w.-]+\/)*[\w.-]+\.js$/.test(name)
+      && !name.split("/").some(part => part === "." || part === "..");
+    assert.ok((expected.has(name) || snippet) && !entries.has(name), "unexpected or duplicate ZIP path: " + name);
+    const local = view.getUint32(position + 42, true);
+    assert.ok(local + 30 <= directoryOffset, "ZIP local header bounds");
+    assert.equal(view.getUint32(local, true), 0x04034b50, "ZIP local signature");
+    assert.equal(view.getUint16(local + 6, true) & ~0x800, 0, "ZIP local flags");
+    assert.equal(view.getUint16(local + 8, true), 0, "ZIP local method");
+    assert.equal(view.getUint32(local + 14, true), checksum, "ZIP local CRC");
+    assert.equal(view.getUint32(local + 18, true), size, "ZIP local stored size");
+    assert.equal(view.getUint32(local + 22, true), size, "ZIP local size");
+    assert.equal(view.getUint16(local + 26, true), nameLength, "ZIP local name size");
+    const localName = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(local + 30, local + 30 + nameLength));
+    assert.equal(localName, name, "ZIP local name");
+    const dataOffset = local + 30 + nameLength + view.getUint16(local + 28, true);
+    assert.ok(dataOffset + size <= directoryOffset, "ZIP entry data bounds");
+    const data = bytes.subarray(dataOffset, dataOffset + size);
+    assert.equal(crc32(data), checksum, "ZIP payload CRC");
+    entries.set(name, data);
+    position = next;
+  }
+  assert.equal(position, end, "ZIP central directory size");
+  for (const name of expected) assert.ok(entries.has(name), "missing ZIP path: " + name);
+  const pack = entries.get("game.fpak");
+  assert.equal(new TextDecoder().decode(pack.subarray(0, 8)), "FLXPACK1");
+  assert.equal(new DataView(pack.buffer, pack.byteOffset, pack.byteLength).getUint32(12, true), { web: 1, dx12: 2, vulkan: 4 }[target]);
+  if (target !== "web") assert.equal(new TextDecoder().decode(entries.get("FalxGame.exe").subarray(0, 2)), "MZ");
+  return entries;
+}
+export async function extractExport(archive, directory, target) {
+  const entries = validateExport(await readFile(archive), target);
+  for (const [name, bytes] of entries) {
+    const path = join(directory, name);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, bytes);
+  }
+  return entries;
+}

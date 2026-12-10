@@ -1,0 +1,20 @@
+[package]
+name = "falx-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "falx-native"
+path = "native_launcher.rs"
+
+[dependencies]
+falx-runtime = { path = "../../runtime" }
+
+[features]
+pc-vulkan = ["falx-runtime/pc-vulkan"]
+
+[target.'cfg(windows)'.dependencies]
+falx-runtime = { path = "../../runtime", features = ["wgpu-backend"] }
+pollster = "0.4.0"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }

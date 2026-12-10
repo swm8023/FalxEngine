@@ -1,0 +1,365 @@
+use crate::{Result, shader_build};
+use falx_editor::project::Project;
+use falx_runtime::fileloader::ANDROID_PACKAGE_TARGET;
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::Command,
+};
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+const RUST_TARGET: &str = "aarch64-linux-android";
+const MIN_SDK: &str = "24";
+const TARGET_SDK: &str = "35";
+const LIB_NAME: &str = "falx_android";
+
+struct Sdk {
+    android_jar: PathBuf,
+    tools: PathBuf,
+    clang: PathBuf,
+}
+
+impl Sdk {
+    fn find() -> Result<Self> {
+        let sdk = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+            .into_iter()
+            .filter_map(env::var_os)
+            .map(PathBuf::from)
+            .chain(env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join("Android/Sdk")))
+            .find(|path| path.is_dir())
+            .ok_or("Android SDK not found. Set ANDROID_HOME to the installed SDK")?;
+        let android_jar = sdk
+            .join("platforms")
+            .join(format!("android-{TARGET_SDK}"))
+            .join("android.jar");
+        if !android_jar.is_file() {
+            return Err(format!(
+                "Android SDK Platform {TARGET_SDK} is missing from {}",
+                sdk.display()
+            )
+            .into());
+        }
+        let tools = newest_matching(&sdk.join("build-tools"), |dir| {
+            dir.join(executable("aapt2")).is_file()
+                && dir.join(executable("zipalign")).is_file()
+                && dir.join("lib/apksigner.jar").is_file()
+        })
+        .ok_or("Android SDK Build-Tools with aapt2, zipalign and apksigner are required")?;
+        let host = if cfg!(windows) {
+            "windows-x86_64"
+        } else if cfg!(target_os = "macos") {
+            "darwin-x86_64"
+        } else {
+            "linux-x86_64"
+        };
+        let clang_path = |ndk: &Path| {
+            ndk.join("toolchains/llvm/prebuilt")
+                .join(host)
+                .join("bin")
+                .join(executable("clang"))
+        };
+        let clang = if let Some(path) = env::var_os("ANDROID_NDK_HOME") {
+            clang_path(&PathBuf::from(path))
+        } else {
+            let ndk = newest_matching(&sdk.join("ndk"), |path| clang_path(path).is_file())
+                .ok_or("Android NDK not found. Install it in the SDK or set ANDROID_NDK_HOME")?;
+            clang_path(&ndk)
+        };
+        if !clang.is_file() {
+            return Err(format!("Android NDK linker missing: {}", clang.display()).into());
+        }
+        Ok(Self {
+            android_jar,
+            tools,
+            clang,
+        })
+    }
+
+    fn build_player(&self, root: &Path, shaders: &Path) -> Result<PathBuf> {
+        let mut flags = env::var_os("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+        if !flags.is_empty() {
+            flags.push("\u{1f}");
+        }
+        flags.push(format!(
+            "-Clink-arg=--target={RUST_TARGET}{MIN_SDK}\u{1f}-Clink-arg=-Wl,-z,max-page-size=16384"
+        ));
+        let target = root.join("target");
+        command(
+            "building ARM64 Android player",
+            Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+                .current_dir(root)
+                .args([
+                    "build",
+                    "--locked",
+                    "--release",
+                    "--target",
+                    RUST_TARGET,
+                    "-p",
+                    "falx-android",
+                    "--target-dir",
+                ])
+                .arg(&target)
+                .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &self.clang)
+                .env("CARGO_ENCODED_RUSTFLAGS", flags)
+                .env("FALX_SPIRV_DIR", shaders),
+        )?;
+        Ok(target
+            .join(RUST_TARGET)
+            .join("release")
+            .join(format!("lib{LIB_NAME}.so")))
+    }
+}
+
+fn newest_matching(parent: &Path, suitable: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    fs::read_dir(parent)
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| suitable(path))
+        .max_by_key(|path| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .split('.')
+                .map(|part| part.parse::<u32>().unwrap_or_default())
+                .collect::<Vec<_>>()
+        })
+}
+
+fn executable(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn command(stage: &str, process: &mut Command) -> Result<()> {
+    let output = process.output().map_err(|e| format!("{stage}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{stage} ({}): {}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn app_id(name: &str) -> String {
+    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("org.falxengine.game.p{hash:016x}")
+}
+
+fn label_resource(name: &str) -> String {
+    // Escape XML, then quote the AAPT string so punctuation and leading @ are literal.
+    let label = name
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    format!("<resources><string name=\"falx_app_name\">&quot;{label}&quot;</string></resources>")
+}
+
+fn manifest(name: &str) -> String {
+    let id = app_id(name);
+    format!(
+        r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="{id}" android:versionCode="1" android:versionName="1.0">
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="4194304" android:required="true"/>
+    <application android:label="@string/falx_app_name" android:hasCode="false" android:debuggable="true" android:extractNativeLibs="false">
+        <activity android:name="android.app.NativeActivity" android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|density">
+            <meta-data android:name="android.app.lib_name" android:value="{LIB_NAME}"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+"#
+    )
+}
+
+fn debug_key(root: &Path, stage: &Path) -> Result<PathBuf> {
+    let keys = root.join("build/android-signing");
+    fs::create_dir_all(&keys)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(keys.join("key.lock"))?;
+    lock.lock()?;
+    let key = keys.join("debug.keystore");
+    if !key.is_file() {
+        let pending = stage.join("debug.keystore");
+        command(
+            "creating Android debug signing key",
+            Command::new(executable("keytool"))
+                .args(["-genkeypair", "-keystore"])
+                .arg(&pending)
+                .args([
+                    "-storetype",
+                    "PKCS12",
+                    "-storepass",
+                    "android",
+                    "-keypass",
+                    "android",
+                    "-alias",
+                    "androiddebugkey",
+                    "-keyalg",
+                    "RSA",
+                    "-keysize",
+                    "2048",
+                    "-validity",
+                    "10000",
+                    "-dname",
+                    "CN=Android Debug,O=Android,C=US",
+                ]),
+        )?;
+        fs::rename(pending, &key)?;
+    }
+    Ok(key)
+}
+
+fn assemble_apk(base: &Path, output: &Path, library: &Path, assets: &[u8]) -> Result<()> {
+    let mut resources = ZipArchive::new(File::open(base)?)?;
+    let mut apk = ZipWriter::new(File::create(output)?);
+    for index in 0..resources.len() {
+        apk.raw_copy_file(resources.by_index_raw(index)?)?;
+    }
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    apk.start_file(format!("lib/arm64-v8a/lib{LIB_NAME}.so"), stored)?;
+    io::copy(&mut File::open(library)?, &mut apk)?;
+    apk.start_file("assets/game.fpak", stored)?;
+    apk.write_all(assets)?;
+    apk.finish()?;
+    Ok(())
+}
+
+pub fn bundle(root: &Path, stage: &Path, project: &Project) -> Result<Vec<u8>> {
+    let sdk = Sdk::find()?;
+    let shaders = stage.join("spirv");
+    shader_build::compile_android(root, &shaders)?;
+    if project.scene.assets.is_some() {
+        let library =
+            crate::project_assets::library(root, project, shader_build::ShaderTarget::Vulkan)?;
+        fs::write(shaders.join("shaders.fshader"), library.encode()?)?;
+    }
+    let library = sdk.build_player(root, &shaders)?;
+    let scene = crate::project_assets::platform_scene(project, None)?;
+    let assets = falx_build::build_package(&scene, ANDROID_PACKAGE_TARGET)?;
+    let manifest_file = stage.join("AndroidManifest.xml");
+    let base = stage.join("base.apk");
+    let raw = stage.join("raw.apk");
+    let aligned = stage.join("aligned.apk");
+    let signed = stage.join("signed.apk");
+    let resources = stage.join("res");
+    let compiled_resources = stage.join("resources.zip");
+    fs::create_dir_all(resources.join("values"))?;
+    fs::write(
+        resources.join("values/strings.xml"),
+        label_resource(&project.name),
+    )?;
+    fs::write(&manifest_file, manifest(&project.name))?;
+    let aapt2 = sdk.tools.join(executable("aapt2"));
+    command(
+        "compiling Android resources",
+        Command::new(&aapt2)
+            .arg("compile")
+            .arg("--dir")
+            .arg(&resources)
+            .arg("-o")
+            .arg(&compiled_resources),
+    )?;
+    command(
+        "linking Android manifest",
+        Command::new(&aapt2)
+            .args(["link", "-o"])
+            .arg(&base)
+            .arg("--manifest")
+            .arg(&manifest_file)
+            .arg("-I")
+            .arg(&sdk.android_jar)
+            .args([
+                "--min-sdk-version",
+                MIN_SDK,
+                "--target-sdk-version",
+                TARGET_SDK,
+            ])
+            .arg(&compiled_resources),
+    )?;
+    assemble_apk(&base, &raw, &library, &assets)?;
+    let zipalign = sdk.tools.join(executable("zipalign"));
+    command(
+        "aligning Android APK",
+        Command::new(&zipalign)
+            .args(["-P", "16", "4"])
+            .arg(&raw)
+            .arg(&aligned),
+    )?;
+    let key = debug_key(root, stage)?;
+    let signer = sdk.tools.join("lib/apksigner.jar");
+    command(
+        "signing Android APK",
+        Command::new(executable("java"))
+            .arg("-jar")
+            .arg(&signer)
+            .args(["sign", "--ks"])
+            .arg(&key)
+            .args([
+                "--ks-key-alias",
+                "androiddebugkey",
+                "--ks-pass",
+                "pass:android",
+                "--key-pass",
+                "pass:android",
+                "--out",
+            ])
+            .arg(&signed)
+            .arg(&aligned),
+    )?;
+    command(
+        "verifying Android APK signature",
+        Command::new(executable("java"))
+            .arg("-jar")
+            .arg(&signer)
+            .arg("verify")
+            .arg(&signed),
+    )?;
+    command(
+        "verifying Android APK alignment",
+        Command::new(&zipalign)
+            .args(["-c", "-P", "16", "4"])
+            .arg(&signed),
+    )?;
+    Ok(fs::read(signed)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_uses_a_stable_package_id_and_escapes_labels() {
+        let name = "场景 <A> & \"demo\"";
+        let xml = manifest(name);
+        assert!(xml.contains(&app_id(name)));
+        assert!(label_resource(name).contains("场景 &lt;A&gt; &amp;"));
+        assert!(xml.contains("@string/falx_app_name"));
+        assert_ne!(app_id(name), app_id("another scene"));
+        assert!(xml.contains("android.app.NativeActivity"));
+    }
+}

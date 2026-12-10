@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+default-members = ["engine/tools/cli"]
+exclude = ["engine/third_party/glam"]
+members = [
+  "engine/runtime",
+  "engine/launchers/web", "engine/launchers/native", "engine/launchers/android",
+  "engine/editor",
+  "engine/tools/cli", "engine/tools/resource-build", "engine/tools/shader-build",
+]
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+glam = { path = "engine/third_party/glam", version = "=0.34.3", default-features = false, features = ["std", "i32", "u32"] }
+wgpu = { version = "=30.0.1", default-features = false }
+wasm-bindgen = "=0.2.127"
+wasm-bindgen-futures = "=0.4.77"
+web-sys = "=0.3.104"
+[profile.release]
+lto = true
+opt-level = "s"
+panic = "abort"

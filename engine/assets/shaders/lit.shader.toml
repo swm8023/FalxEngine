@@ -1,0 +1,34 @@
+name = "Lit"
+source = "lit.wesl"
+
+[properties.base_color]
+type = "color"
+default = [1.0, 1.0, 1.0, 1.0]
+binding = "material.base_color"
+
+[properties.metallic]
+type = "float"
+default = 0.0
+binding = "material.metallic"
+
+[properties.roughness]
+type = "float"
+default = 0.5
+binding = "material.roughness"
+
+[properties.base_color_texture]
+type = "texture2d"
+binding = "base_color_texture"
+
+[variants.USE_BASE_COLOR_TEXTURE]
+source = "material"
+values = [false, true]
+default = false
+
+[passes.forward]
+role = "forward_opaque"
+vertex = "vertex_main"
+fragment = "fragment_main"
+variants = ["USE_BASE_COLOR_TEXTURE"]
+cull = "back"
+depth_write = true

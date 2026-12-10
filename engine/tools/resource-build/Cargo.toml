@@ -1,0 +1,10 @@
+[package]
+name = "falx-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[lib]
+path = "resource_build.rs"
+
+[dependencies]
+falx-runtime = { path = "../../runtime" }

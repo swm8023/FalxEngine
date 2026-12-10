@@ -1,0 +1,14 @@
+[package]
+name = "falx-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "android_launcher.rs"
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "=0.6.1", features = ["native-activity"] }
+falx-runtime = { path = "../../runtime", features = ["wgpu-backend"] }
+pollster = "0.4.0"
