@@ -17,6 +17,20 @@ pub trait FileSystem {
         bytes: &'a [u8],
         expected: Option<&'a str>,
     ) -> IoFuture<'a, ()>;
+    fn list<'a>(&'a self, _prefix: &'a str) -> IoFuture<'a, Vec<String>> {
+        Box::pin(async { Err(Error("directory listing unsupported".into())) })
+    }
+    fn remove<'a>(&'a self, _path: &'a str) -> IoFuture<'a, ()> {
+        Box::pin(async { Err(Error("file deletion unsupported".into())) })
+    }
+    fn read_all<'a>(&'a self, path: &'a str) -> IoFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            let meta = self.metadata(path).await?;
+            let len = u32::try_from(meta.length)
+                .map_err(|_| Error("file exceeds single read limit".into()))?;
+            self.read_range(path, 0, len).await
+        })
+    }
 }
 pub fn validate_path(path: &str) -> Result<()> {
     ensure(
@@ -38,6 +52,9 @@ impl MemoryFileSystem {
         Self {
             files: Mutex::new(HashMap::from([(path.to_owned(), bytes)])),
         }
+    }
+    pub fn insert(&self, path: &str, bytes: Vec<u8>) {
+        self.files.lock().unwrap().insert(path.to_owned(), bytes);
     }
 }
 impl FileSystem for MemoryFileSystem {
@@ -85,6 +102,33 @@ impl FileSystem for MemoryFileSystem {
                 )?;
             }
             files.insert(path.to_owned(), bytes.to_vec());
+            Ok(())
+        })
+    }
+    fn list<'a>(&'a self, prefix: &'a str) -> IoFuture<'a, Vec<String>> {
+        Box::pin(async move {
+            let files = self.files.lock().unwrap();
+            let mut out: Vec<_> = files
+                .keys()
+                .filter(|k| {
+                    prefix.is_empty()
+                        || k.as_str() == prefix
+                        || k.starts_with(&format!("{prefix}/"))
+                })
+                .cloned()
+                .collect();
+            out.sort();
+            Ok(out)
+        })
+    }
+    fn remove<'a>(&'a self, path: &'a str) -> IoFuture<'a, ()> {
+        Box::pin(async move {
+            validate_path(path)?;
+            self.files
+                .lock()
+                .unwrap()
+                .remove(path)
+                .ok_or_else(|| Error("file not found".into()))?;
             Ok(())
         })
     }
@@ -164,10 +208,61 @@ impl FileSystem for LocalFileSystem {
             };
             let parent = destination
                 .parent()
-                .ok_or_else(|| Error("missing parent".into()))?
-                .canonicalize()?;
+                .ok_or_else(|| Error("missing parent".into()))?;
+            if !parent.exists() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let parent = parent.canonicalize()?;
             ensure(parent.starts_with(&self.root), "file outside local root")?;
             std::fs::write(destination, bytes)?;
+            Ok(())
+        })
+    }
+    fn list<'a>(&'a self, prefix: &'a str) -> IoFuture<'a, Vec<String>> {
+        Box::pin(async move {
+            let start = if prefix.is_empty() {
+                self.root.clone()
+            } else {
+                validate_path(prefix)?;
+                let p = self.root.join(prefix);
+                if !p.exists() {
+                    return Ok(Vec::new());
+                }
+                let p = p.canonicalize()?;
+                ensure(p.starts_with(&self.root), "directory outside local root")?;
+                p
+            };
+            let mut pending = vec![start];
+            let mut out = Vec::new();
+            while let Some(dir) = pending.pop() {
+                for entry in std::fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let ft = entry.file_type()?;
+                    let path = entry.path();
+                    if ft.is_dir() {
+                        let canonical = path.canonicalize()?;
+                        if canonical.starts_with(&self.root) {
+                            pending.push(canonical);
+                        }
+                    } else if ft.is_file() {
+                        let rel = path
+                            .strip_prefix(&self.root)
+                            .map_err(|e| Error(e.to_string()))?
+                            .to_str()
+                            .ok_or_else(|| Error("non-UTF8 path".into()))?
+                            .replace('\\', "/");
+                        out.push(rel);
+                    }
+                }
+            }
+            out.sort();
+            Ok(out)
+        })
+    }
+    fn remove<'a>(&'a self, path: &'a str) -> IoFuture<'a, ()> {
+        Box::pin(async move {
+            let resolved = self.path(path)?;
+            std::fs::remove_file(resolved)?;
             Ok(())
         })
     }
