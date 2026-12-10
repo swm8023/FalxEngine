@@ -25,10 +25,15 @@ source = "material"
 values = [false, true]
 default = false
 
+[variants.USE_ALPHA_MASK]
+source = "material"
+values = [false, true]
+default = false
+
 [passes.forward]
 role = "forward_opaque"
 vertex = "vertex_main"
 fragment = "fragment_main"
-variants = ["USE_BASE_COLOR_TEXTURE"]
+variants = ["USE_BASE_COLOR_TEXTURE", "USE_ALPHA_MASK"]
 cull = "back"
 depth_write = true

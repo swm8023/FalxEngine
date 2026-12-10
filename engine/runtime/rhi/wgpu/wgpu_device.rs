@@ -37,7 +37,32 @@ fn format(value: gfx::Format) -> wgpu::TextureFormat {
         gfx::Format::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
         gfx::Format::Bgra8Srgb => wgpu::TextureFormat::Bgra8UnormSrgb,
         gfx::Format::Depth24 => wgpu::TextureFormat::Depth24Plus,
+        gfx::Format::Depth32Float => wgpu::TextureFormat::Depth32Float,
         gfx::Format::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+        gfx::Format::Bc1RgbaUnorm => wgpu::TextureFormat::Bc1RgbaUnorm,
+        gfx::Format::Bc1RgbaUnormSrgb => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+        gfx::Format::Bc3RgbaUnorm => wgpu::TextureFormat::Bc3RgbaUnorm,
+        gfx::Format::Bc3RgbaUnormSrgb => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+        gfx::Format::Bc4RUnorm => wgpu::TextureFormat::Bc4RUnorm,
+        gfx::Format::Bc5RgUnorm => wgpu::TextureFormat::Bc5RgUnorm,
+        gfx::Format::Bc7RgbaUnorm => wgpu::TextureFormat::Bc7RgbaUnorm,
+        gfx::Format::Bc7RgbaUnormSrgb => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+        gfx::Format::Astc4x4Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        gfx::Format::Astc4x4UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        gfx::Format::Astc6x6Unorm => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x6,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        gfx::Format::Astc6x6UnormSrgb => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B6x6,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
     }
 }
 
@@ -128,15 +153,23 @@ impl WgpuDevice {
             .map_err(|e| error(format!("{backend:?} adapter: {e}")))?;
         let info = adapter.get_info();
         ensure(info.backend == backend, "unexpected graphics backend")?;
+        let adapter_features = adapter.features();
+        let mut required_features = if matches!(backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan)
+        {
+            wgpu::Features::PASSTHROUGH_SHADERS
+        } else {
+            wgpu::Features::empty()
+        };
+        if adapter_features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
+            required_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+        }
+        if adapter_features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC) {
+            required_features |= wgpu::Features::TEXTURE_COMPRESSION_ASTC;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Falx device"),
-                required_features: if matches!(backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan)
-                {
-                    wgpu::Features::PASSTHROUGH_SHADERS
-                } else {
-                    wgpu::Features::empty()
-                },
+                required_features,
                 ..Default::default()
             })
             .await

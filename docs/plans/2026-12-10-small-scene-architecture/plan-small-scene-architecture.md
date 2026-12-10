@@ -52,10 +52,10 @@
 
 **Acceptance:** RHI 支持 BC1/BC3/BC4/BC5/BC7 与 ASTC 4×4/6×6 压缩纹理格式、`Depth32Float`、CubeMap 纹理与视图、`SamplerDesc`（Wrap/Filter/Mipmap/Comparison）、`DepthTexture2D`、`ComparisonSampler`、`TextureCube`、按 Mip/Layer 分块上传、深度专用管线（空颜色附件）及适配器压缩特性查询与启用；内置 `lit`、`shadow`、`skybox`、`tone-map` WESL 着色器可为 Web（WGSL）、DX12（SM6 DXIL）和 Vulkan/Android（SPIR-V）通过编译与反射校验。
 
-- [ ] **Step 1:** 在 `engine/tools/shader-build/assets/tests.rs` 与 `engine/runtime/rhi/` 补充失败测试，验证新压缩格式字节步长与块尺寸校验、`SamplerDesc` 与 Cube/Depth 绑定布局、以及 `lit`（48B 含切线顶点、5 PBR 贴图 + 多光源 + 阴影 + IBL）、`shadow`、`skybox`、`tone-map` 在 Web/SPIR-V/DXIL 下的反射与编译；运行 `cargo test -p falx-shader-build -p falx-runtime rhi` 确认 RED。
-- [ ] **Step 2:** 扩展 `gfx.rs`、`gpu.rs`、`wgpu_device.rs` 与 `gpu_device.rs`，实现压缩纹理格式映射、设备按适配器能力请求 `TEXTURE_COMPRESSION_BC` / `TEXTURE_COMPRESSION_ASTC`、CubeMap 与深度采样绑定、自定义采样器、Mip/Layer 上传及深度专用 PSO 缓存。
-- [ ] **Step 3:** 升级 `lit.wesl`、`pbr_lighting.wesl`、`tone_map.wesl` 并新增 `shadow.wesl`、`skybox.wesl` 及其 `.shader.toml` 清单；同步更新 `falx-shader-build` 对 `texture_cube`、`texture_depth_2d`、`sampler_comparison`、`shadow_depth` 与 `skybox` Pass 角色以及 48B 顶点布局的反射校验。
-- [ ] **Step 4:** 运行 `cargo test -p falx-shader-build -p falx-runtime --locked`（并在有 DXC 时运行 ignored DX12 测试）确认 GREEN，提交 Task 3 的 `git-workflow checkpoint`。
+- [x] **Step 1:** 在 `engine/tools/shader-build/assets/tests.rs` 与 `engine/runtime/rhi/` 补充失败测试，验证新压缩格式字节步长与块尺寸校验、`SamplerDesc` 与 Cube/Depth 绑定布局、以及 `lit`（48B 含切线顶点、5 PBR 贴图 + 多光源 + 阴影 + IBL）、`shadow`、`skybox`、`tone-map` 在 Web/SPIR-V/DXIL 下的反射与编译；运行 `cargo test -p falx-shader-build -p falx-runtime rhi` 确认 RED。
+- [x] **Step 2:** 扩展 `gfx.rs`、`gpu.rs`、`wgpu_device.rs` 与 `gpu_device.rs`，实现压缩纹理格式映射、设备按适配器能力请求 `TEXTURE_COMPRESSION_BC` / `TEXTURE_COMPRESSION_ASTC`、CubeMap 与深度采样绑定、自定义采样器、Mip/Layer 上传及深度专用 PSO 缓存。
+- [x] **Step 3:** 升级 `lit.wesl`、`pbr_lighting.wesl`、`tone_map.wesl` 并新增 `shadow.wesl`、`skybox.wesl` 及其 `.shader.toml` 清单；同步更新 `falx-shader-build` 对 `texture_cube`、`texture_depth_2d`、`sampler_comparison`、`shadow_depth` 与 `skybox` Pass 角色以及 48B 顶点布局的反射校验。
+- [x] **Step 4:** 运行 `cargo test -p falx-shader-build -p falx-runtime --locked`（并在有 DXC 时运行 ignored DX12 测试）确认 GREEN，提交 Task 3 的 `git-workflow checkpoint`。
 
 ---
 

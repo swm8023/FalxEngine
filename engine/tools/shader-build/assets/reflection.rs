@@ -105,6 +105,29 @@ impl Specialized {
                 (AddressSpace::Handle, TypeInner::Sampler { comparison: false }) => {
                     BindingKind::Sampler
                 }
+                (AddressSpace::Handle, TypeInner::Sampler { comparison: true }) => {
+                    BindingKind::ComparisonSampler
+                }
+                (
+                    AddressSpace::Handle,
+                    TypeInner::Image {
+                        dim: ImageDimension::D2,
+                        arrayed: false,
+                        class: ImageClass::Depth { multi: false },
+                    },
+                ) => BindingKind::DepthTexture2D,
+                (
+                    AddressSpace::Handle,
+                    TypeInner::Image {
+                        dim: ImageDimension::Cube,
+                        arrayed: false,
+                        class:
+                            ImageClass::Sampled {
+                                kind: ScalarKind::Float,
+                                multi: false,
+                            },
+                    },
+                ) => BindingKind::TextureCube,
                 (
                     AddressSpace::Handle,
                     TypeInner::Image {
@@ -236,6 +259,10 @@ fn type_name(module: &naga::Module, ty: naga::Handle<naga::Type>) -> String {
             rows as u8,
             scalar_name(scalar)
         ),
+        TypeInner::Array { base, size, .. } => match size {
+            naga::ArraySize::Constant(n) => format!("array<{}, {}>", type_name(module, base), n),
+            _ => format!("array<{}>", type_name(module, base)),
+        },
         _ => module.types[ty]
             .name
             .clone()

@@ -320,13 +320,13 @@ pub fn build_assets(
 fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
     let error = |why| format!("{path}: ForwardPbr {why}");
     if variant.blend != "replace"
-        || variant.values.len() > 1
         || variant.values.iter().any(|(name, value)| {
-            name != "USE_BASE_COLOR_TEXTURE" || !matches!(value, VariantValue::Bool(_))
+            !matches!(name.as_str(), "USE_BASE_COLOR_TEXTURE" | "USE_ALPHA_MASK")
+                || !matches!(value, VariantValue::Bool(_))
         })
     {
         return Err(error(
-            "requires opaque blending and supports only the USE_BASE_COLOR_TEXTURE boolean variant",
+            "requires opaque blending and supports only USE_BASE_COLOR_TEXTURE / USE_ALPHA_MASK boolean variants",
         )
         .into());
     }
@@ -342,15 +342,16 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
     {
         return Err(error("requires a fragment stage").into());
     }
-    let mesh_types = ["vec3<f32>", "vec3<f32>", "vec2<f32>"];
-    for input in &vertex.inputs {
-        if mesh_types.get(input.location as usize).copied() != Some(input.ty.as_str()) {
-            return Err(format!(
-                "{path}: ForwardPbr does not provide vertex @location({}) type {}",
-                input.location, input.ty
-            )
-            .into());
-        }
+    let mesh_types_v2 = ["vec3<f32>", "vec3<f32>", "vec4<f32>", "vec2<f32>"];
+    let mesh_types_legacy = ["vec3<f32>", "vec3<f32>", "vec2<f32>"];
+    let matches_v2 = vertex.inputs.iter().all(|input| {
+        mesh_types_v2.get(input.location as usize).copied() == Some(input.ty.as_str())
+    });
+    let matches_legacy = vertex.inputs.iter().all(|input| {
+        mesh_types_legacy.get(input.location as usize).copied() == Some(input.ty.as_str())
+    });
+    if !matches_v2 && !matches_legacy {
+        return Err(format!("{path}: ForwardPbr has unsupported vertex inputs").into());
     }
     for binding in &variant.bindings {
         let invalid = || {
@@ -363,42 +364,74 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
             return Err(invalid().into());
         }
         match binding.kind {
-            BindingKind::Sampler => {}
+            BindingKind::Sampler | BindingKind::ComparisonSampler => {}
+            BindingKind::DepthTexture2D if binding.name == "shadow_map" => {}
+            BindingKind::TextureCube
+                if matches!(binding.name.as_str(), "irradiance_map" | "prefilter_map") => {}
             BindingKind::Texture2D
-                if variant.property_bindings.get("base_color_texture") == Some(&binding.name) => {}
+                if variant.property_bindings.get("base_color_texture") == Some(&binding.name)
+                    || matches!(
+                        binding.name.as_str(),
+                        "base_color_texture"
+                            | "normal_texture"
+                            | "mr_texture"
+                            | "occlusion_texture"
+                            | "emissive_texture"
+                            | "brdf_lut"
+                    ) => {}
             BindingKind::Uniform => {
                 if !binding
                     .minimum_size
-                    .is_some_and(|size| (1..=256).contains(&size))
+                    .is_some_and(|size| (1..=2048).contains(&size))
                 {
                     return Err(invalid().into());
                 }
                 for field in &binding.fields {
-                    let ty = match binding.name.as_str() {
-                        "view" => match field.name.as_str() {
-                            "view_projection" => Some("mat4x4<f32>"),
-                            "eye" | "light_direction" | "light_color" => Some("vec4<f32>"),
-                            _ => None,
-                        },
-                        "object" if matches!(field.name.as_str(), "model" | "normal_to_world") => {
-                            Some("mat4x4<f32>")
+                    let ok = match binding.name.as_str() {
+                        "view" => {
+                            matches!(
+                                (field.name.as_str(), field.ty.as_str()),
+                                ("view_projection", "mat4x4<f32>")
+                                    | ("shadow_view_projection", "mat4x4<f32>")
+                                    | ("eye", "vec4<f32>")
+                                    | ("light_direction", "vec4<f32>")
+                                    | ("light_color", "vec4<f32>")
+                                    | ("shadow_params", "vec4<f32>")
+                                    | ("ibl_ambient", "vec4<f32>")
+                                    | ("env_params", "vec4<f32>")
+                            ) || field.name == "lights"
                         }
-                        "object" => None,
+                        "object" => {
+                            matches!(field.name.as_str(), "model" | "normal_to_world")
+                                && field.ty == "mat4x4<f32>"
+                        }
                         name => {
                             let reflected = format!("{name}.{}", field.name);
-                            [
+                            matches!(
+                                (field.name.as_str(), field.ty.as_str()),
+                                ("base_color", "vec4<f32>")
+                                    | ("emissive_factor", "vec4<f32>")
+                                    | ("metallic", "f32")
+                                    | ("roughness", "f32")
+                                    | ("normal_scale", "f32")
+                                    | ("occlusion_strength", "f32")
+                                    | ("alpha_cutoff", "f32")
+                                    | ("texture_flags", "u32")
+                                    | ("pad0", "f32")
+                                    | ("pad1", "f32")
+                            ) || [
                                 ("base_color", "vec4<f32>"),
                                 ("metallic", "f32"),
                                 ("roughness", "f32"),
                             ]
                             .into_iter()
-                            .find(|(property, _)| {
-                                variant.property_bindings.get(*property) == Some(&reflected)
+                            .any(|(property, ty)| {
+                                variant.property_bindings.get(property) == Some(&reflected)
+                                    && field.ty == ty
                             })
-                            .map(|(_, ty)| ty)
                         }
                     };
-                    if ty != Some(field.ty.as_str()) {
+                    if !ok {
                         return Err(format!(
                             "{path}: ForwardPbr does not supply uniform {}.{} of type {}",
                             binding.name, field.name, field.ty
@@ -503,7 +536,10 @@ impl Property {
 impl Pass {
     fn entries(&self, path: &str) -> Result<Vec<(Stage, &str)>> {
         if self.role.trim().is_empty()
-            || !matches!(self.cull.as_deref().unwrap_or("none"), "none" | "back")
+            || !matches!(
+                self.cull.as_deref().unwrap_or("none"),
+                "none" | "back" | "front"
+            )
             || !matches!(
                 self.blend.as_deref().unwrap_or("replace"),
                 "replace" | "alpha"
@@ -515,9 +551,10 @@ impl Pass {
             (Some(vertex), Some(fragment), None) => {
                 Ok(vec![(Stage::Vertex, vertex), (Stage::Fragment, fragment)])
             }
+            (Some(vertex), None, None) => Ok(vec![(Stage::Vertex, vertex)]),
             (None, None, Some(compute)) => Ok(vec![(Stage::Compute, compute)]),
             _ => Err(
-                format!("{path}: declare vertex and fragment entries or one compute entry").into(),
+                format!("{path}: declare vertex(+optional fragment) or one compute entry").into(),
             ),
         }
     }

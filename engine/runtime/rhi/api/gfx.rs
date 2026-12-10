@@ -108,13 +108,134 @@ pub enum Format {
     Bgra8,
     Bgra8Srgb,
     Depth24,
+    Depth32Float,
     Rgba16Float,
+    Bc1RgbaUnorm,
+    Bc1RgbaUnormSrgb,
+    Bc3RgbaUnorm,
+    Bc3RgbaUnormSrgb,
+    Bc4RUnorm,
+    Bc5RgUnorm,
+    Bc7RgbaUnorm,
+    Bc7RgbaUnormSrgb,
+    Astc4x4Unorm,
+    Astc4x4UnormSrgb,
+    Astc6x6Unorm,
+    Astc6x6UnormSrgb,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl Format {
+    pub fn is_depth(self) -> bool {
+        matches!(self, Self::Depth24 | Self::Depth32Float)
+    }
+
+    pub fn block_dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Rgba8
+            | Self::Rgba8Srgb
+            | Self::Bgra8
+            | Self::Bgra8Srgb
+            | Self::Depth24
+            | Self::Depth32Float
+            | Self::Rgba16Float => (1, 1),
+            Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaUnormSrgb
+            | Self::Bc3RgbaUnorm
+            | Self::Bc3RgbaUnormSrgb
+            | Self::Bc4RUnorm
+            | Self::Bc5RgUnorm
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaUnormSrgb
+            | Self::Astc4x4Unorm
+            | Self::Astc4x4UnormSrgb => (4, 4),
+            Self::Astc6x6Unorm | Self::Astc6x6UnormSrgb => (6, 6),
+        }
+    }
+
+    pub fn block_byte_size(self) -> u32 {
+        match self {
+            Self::Rgba8 | Self::Rgba8Srgb | Self::Bgra8 | Self::Bgra8Srgb | Self::Depth24 | Self::Depth32Float => 4,
+            Self::Rgba16Float
+            | Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaUnormSrgb
+            | Self::Bc4RUnorm => 8,
+            Self::Bc3RgbaUnorm
+            | Self::Bc3RgbaUnormSrgb
+            | Self::Bc5RgUnorm
+            | Self::Bc7RgbaUnorm
+            | Self::Bc7RgbaUnormSrgb
+            | Self::Astc4x4Unorm
+            | Self::Astc4x4UnormSrgb
+            | Self::Astc6x6Unorm
+            | Self::Astc6x6UnormSrgb => 16,
+        }
+    }
+
+    pub fn from_cooked(f: crate::fileloader::cooked::CookedPixelFormat) -> Self {
+        use crate::fileloader::cooked::CookedPixelFormat as C;
+        match f {
+            C::Rgba8Unorm => Self::Rgba8,
+            C::Rgba8UnormSrgb => Self::Rgba8Srgb,
+            C::Rgba16Float => Self::Rgba16Float,
+            C::Bc1RgbaUnorm => Self::Bc1RgbaUnorm,
+            C::Bc1RgbaUnormSrgb => Self::Bc1RgbaUnormSrgb,
+            C::Bc3RgbaUnorm => Self::Bc3RgbaUnorm,
+            C::Bc3RgbaUnormSrgb => Self::Bc3RgbaUnormSrgb,
+            C::Bc4RUnorm => Self::Bc4RUnorm,
+            C::Bc5RgUnorm => Self::Bc5RgUnorm,
+            C::Bc7RgbaUnorm => Self::Bc7RgbaUnorm,
+            C::Bc7RgbaUnormSrgb => Self::Bc7RgbaUnormSrgb,
+            C::Astc4x4Unorm => Self::Astc4x4Unorm,
+            C::Astc4x4UnormSrgb => Self::Astc4x4UnormSrgb,
+            C::Astc6x6Unorm => Self::Astc6x6Unorm,
+            C::Astc6x6UnormSrgb => Self::Astc6x6UnormSrgb,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dimension {
     D2,
     D3,
+    Cube,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AddressMode {
+    Repeat,
+    ClampToEdge,
+    MirrorRepeat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FilterMode {
+    Nearest,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SamplerDesc {
+    pub address_u: AddressMode,
+    pub address_v: AddressMode,
+    pub address_w: AddressMode,
+    pub mag_filter: FilterMode,
+    pub min_filter: FilterMode,
+    pub mipmap_filter: FilterMode,
+    pub compare: Option<DepthCompare>,
+}
+
+impl Default for SamplerDesc {
+    fn default() -> Self {
+        Self {
+            address_u: AddressMode::Repeat,
+            address_v: AddressMode::Repeat,
+            address_w: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Linear,
+            compare: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,15 +266,19 @@ impl TextureDescription {
             "empty texture",
         )?;
         ensure(
-            self.dimension == Dimension::D3 || self.depth == 1,
-            "2D texture must have one layer",
+            match self.dimension {
+                Dimension::D2 => self.depth == 1,
+                Dimension::Cube => self.depth == 6,
+                Dimension::D3 => true,
+            },
+            "texture depth does not match dimension",
         )?;
         ensure(
             self.usage == TextureUsage::Sampled || self.dimension == Dimension::D2,
             "render attachments must be 2D",
         )?;
         ensure(
-            (self.format == Format::Depth24) == (self.usage == TextureUsage::DepthTarget),
+            self.format.is_depth() == (self.usage == TextureUsage::DepthTarget),
             "depth texture format and usage must agree",
         )
     }
@@ -278,6 +403,7 @@ pub enum VertexLayout {
 pub enum CullMode {
     None,
     Back,
+    Front,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

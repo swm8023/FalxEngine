@@ -1,3 +1,5 @@
+import package::pbr_lighting::aces_filmic;
+
 override OUTPUT_SRGB: bool = false;
 
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
@@ -19,7 +21,7 @@ fn linear_to_srgb(linear: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fragment_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let color = max(textureLoad(scene_color, vec2<i32>(position.xy), 0).rgb, vec3<f32>(0.0));
-    var display = color / (1.0 + color);
+    var display = aces_filmic(color);
     if (OUTPUT_SRGB) {
         display = linear_to_srgb(display);
     }
