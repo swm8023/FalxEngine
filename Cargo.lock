@@ -447,6 +447,9 @@ version = "0.1.0"
 dependencies = [
  "falx-build",
  "falx-runtime",
+ "serde",
+ "serde_json",
+ "toml 0.9.8",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

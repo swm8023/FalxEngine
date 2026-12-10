@@ -1,76 +1,155 @@
-use crate::{Editor, project::Project};
+use crate::{Editor, asset_ops, project::DirectoryProject};
+use falx_build::{
+    meta::{CookPlatform, TextureMeta},
+    project::{AnimatorToml, EnvironmentToml, LightToml, MaterialToml},
+};
 use falx_runtime::{
     application::browser as runtime,
-    fileloader::FileLoader,
-    filesystem::{MemoryFileSystem, ready},
-    foundation::{Error, Result, Transform},
+    fileloader::{
+        cooked::{
+            AnimatorData, CameraData, CookedAsset, EnvironmentData, LightData, LightKind,
+            MeshRendererData, SceneAsset, SceneEntityData,
+        },
+        uid::{AssetUid, builtin_uids},
+    },
+    foundation::{CameraPose, Error, Result, Transform, WorldId},
 };
-use std::cell::RefCell;
-thread_local! { static EDITOR:RefCell<Editor>=RefCell::new(Editor::new(Project::new("Untitled"))); }
-fn preview() -> Result<()> {
-    let package = EDITOR.with(|e| falx_build::build_package(&e.borrow().project.scene, 1))?;
-    let mut loader = ready(FileLoader::open(
-        MemoryFileSystem::from_file("preview.fpak", package),
-        "preview.fpak",
-        1,
-    ))?;
-    let scene = ready(loader.scene(1))?;
-    runtime::preview(&scene)
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+
+const WORLD_MAIN: WorldId = WorldId(1);
+const WORLD_MODEL_PREVIEW: WorldId = WorldId(2);
+const WORLD_MATERIAL_PREVIEW: WorldId = WorldId(3);
+
+thread_local! {
+    static EDITOR: RefCell<Editor> = RefCell::new(Editor::new(DirectoryProject::new("Untitled")));
 }
-fn execute(f: impl FnOnce(&mut Editor) -> Result<()>) -> i32 {
+
+fn sync_main_preview() -> Result<()> {
+    let (scene, cooked_map) = EDITOR.with(|e| {
+        asset_ops::cook_active_scene_closure(&mut e.borrow_mut().project, CookPlatform::Web)
+    })?;
+    let batch: Vec<(AssetUid, Arc<CookedAsset>)> = cooked_map
+        .into_iter()
+        .map(|(u, a)| (u, Arc::new(a)))
+        .collect();
+    runtime::preview_scene(WORLD_MAIN, &scene, &batch, None)
+}
+
+fn execute<T>(f: impl FnOnce(&mut Editor) -> Result<T>) -> i32 {
     let result = EDITOR
         .with(|e| f(&mut e.borrow_mut()))
-        .and_then(|()| preview());
+        .and_then(|_| sync_main_preview());
     runtime::result(result)
 }
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_load_shaders() -> i32 {
+    let bytes = runtime::input();
+    runtime::result(runtime::load_web_shaders(&bytes))
+}
+
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_new() -> i32 {
     let name = String::from_utf8_lossy(&runtime::input()).to_string();
-    let project = Project::new(if name.is_empty() { "Untitled" } else { &name });
-    if let Err(e) = project.encode() {
-        return runtime::result(Err(e));
-    }
+    let project = DirectoryProject::new(if name.is_empty() { "MyGame" } else { &name });
     EDITOR.with(|e| *e.borrow_mut() = Editor::new(project));
-    runtime::result(preview())
+    runtime::result(sync_main_preview())
 }
+
+/// Opens a directory project from a JSON-encoded map of `{ path: base64_bytes }` or a stored ZIP archive.
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_open() -> i32 {
+pub fn editor_open_zip() -> i32 {
     let bytes = runtime::input();
-    let result = Project::decode(&bytes).and_then(|p| {
+    let result = DirectoryProject::from_zip_bytes(&bytes).and_then(|p| {
         let mut editor = Editor::new(p);
-        editor.acknowledge_save(bytes)?;
+        editor.acknowledge_save();
         EDITOR.with(|e| *e.borrow_mut() = editor);
-        preview()
+        sync_main_preview()
     });
     runtime::result(result)
 }
+
+// Begins loading a directory project file-by-file from the JS host (`editor_stage_file` + `editor_finish_open`).
+thread_local! {
+    static STAGING: RefCell<BTreeMap<String, Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_begin_open() {
+    STAGING.with(|s| s.borrow_mut().clear());
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_stage_file(path: String) {
+    let bytes = runtime::input();
+    STAGING.with(|s| {
+        s.borrow_mut().insert(path, bytes);
+    });
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_finish_open() -> i32 {
+    let files = STAGING.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    let result = DirectoryProject::from_files(files).and_then(|p| {
+        let mut editor = Editor::new(p);
+        editor.acknowledge_save();
+        EDITOR.with(|e| *e.borrow_mut() = editor);
+        sync_main_preview()
+    });
+    runtime::result(result)
+}
+
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_state() {
     runtime::output(EDITOR.with(|e| e.borrow().state_json().into_bytes()));
 }
+
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_save_bytes() -> i32 {
-    match EDITOR.with(|e| e.borrow().project.encode()) {
+pub fn editor_read_file(path: String) -> i32 {
+    let res = EDITOR.with(|e| {
+        e.borrow()
+            .project
+            .files
+            .get(&path)
+            .cloned()
+            .ok_or_else(|| Error(format!("file not found: {path}")))
+    });
+    match res {
         Ok(b) => {
             runtime::output(b);
             0
         }
-        Err(e) => runtime::result(Err(e)),
+        Err(err) => runtime::result(Err(err)),
     }
 }
+
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_ack_save() -> i32 {
-    let bytes = runtime::input();
-    runtime::result(EDITOR.with(|e| e.borrow_mut().acknowledge_save(bytes)))
+pub fn editor_manifest_json() -> i32 {
+    match EDITOR.with(|e| e.borrow().project.http_manifest_json()) {
+        Ok(b) => {
+            runtime::output(b);
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
 }
+
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_add(primitive: u32) -> i32 {
-    execute(|e| e.add(primitive))
+pub fn editor_zip_bytes() -> i32 {
+    match EDITOR.with(|e| e.borrow().project.to_zip_bytes()) {
+        Ok(b) => {
+            runtime::output(b);
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
 }
+
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_delete(id: u32) -> i32 {
-    execute(|e| e.remove(id))
+pub fn editor_ack_save() {
+    EDITOR.with(|e| e.borrow_mut().acknowledge_save());
 }
+
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_undo() -> i32 {
     execute(|e| {
@@ -78,6 +157,7 @@ pub fn editor_undo() -> i32 {
         Ok(())
     })
 }
+
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_redo() -> i32 {
     execute(|e| {
@@ -85,6 +165,36 @@ pub fn editor_redo() -> i32 {
         Ok(())
     })
 }
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_add_entity(kind: String, parent_id: u32, asset_uid: String) -> i32 {
+    let parent = (parent_id != 0).then_some(parent_id);
+    let uid = if asset_uid.is_empty() {
+        None
+    } else {
+        match AssetUid::parse(&asset_uid) {
+            Ok(u) => Some(u),
+            Err(e) => return runtime::result(Err(e)),
+        }
+    };
+    execute(|e| e.add_entity(&kind, parent, uid).map(|_| ()))
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_delete_entity(id: u32) -> i32 {
+    execute(|e| e.remove_entity(id))
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_reparent_entity(id: u32, parent_id: u32) -> i32 {
+    execute(|e| e.reparent_entity(id, (parent_id != 0).then_some(parent_id)))
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_rename_entity(id: u32, name: String) -> i32 {
+    execute(|e| e.rename_entity(id, name))
+}
+
 #[wasm_bindgen::prelude::wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn editor_transform(
@@ -100,7 +210,7 @@ pub fn editor_transform(
     sz: f32,
 ) -> i32 {
     execute(|e| {
-        e.transform(
+        e.set_transform(
             id,
             Transform {
                 translation: [x, y, z],
@@ -110,14 +220,450 @@ pub fn editor_transform(
         )
     })
 }
+
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_color(id: u32, r: f32, g: f32, b: f32) -> i32 {
-    execute(|e| e.color(id, [r, g, b, 1.]))
+pub fn editor_set_visibility(id: u32, visible: bool) -> i32 {
+    execute(|e| e.set_visibility(id, visible))
 }
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_set_entity_material(id: u32, slot: u32, mat_uid: String) -> i32 {
+    let uid = if mat_uid.is_empty() {
+        None
+    } else {
+        match AssetUid::parse(&mat_uid) {
+            Ok(u) => Some(u),
+            Err(e) => return runtime::result(Err(e)),
+        }
+    };
+    execute(|e| e.set_entity_material(id, slot as usize, uid))
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_set_entity_shadows(id: u32, cast: bool, receive: bool) -> i32 {
+    execute(|e| e.set_entity_shadows(id, cast, receive))
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_set_entity_light(id: u32) -> i32 {
+    let bytes = runtime::input();
+    let res = serde_json::from_slice::<LightToml>(&bytes)
+        .map_err(|e| Error(format!("invalid light JSON: {e}")));
+    match res {
+        Ok(light) => execute(|e| e.set_entity_light(id, light)),
+        Err(e) => runtime::result(Err(e)),
+    }
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_set_entity_environment(id: u32) -> i32 {
+    let bytes = runtime::input();
+    let res = serde_json::from_slice::<EnvironmentToml>(&bytes)
+        .map_err(|e| Error(format!("invalid environment JSON: {e}")));
+    match res {
+        Ok(env) => execute(|e| e.set_entity_environment(id, env)),
+        Err(e) => runtime::result(Err(e)),
+    }
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_set_entity_animator(id: u32) -> i32 {
+    let bytes = runtime::input();
+    if bytes.is_empty() {
+        return execute(|e| e.set_entity_animator(id, None));
+    }
+    let res = serde_json::from_slice::<AnimatorToml>(&bytes)
+        .map_err(|e| Error(format!("invalid animator JSON: {e}")));
+    match res {
+        Ok(anim) => execute(|e| e.set_entity_animator(id, Some(anim))),
+        Err(e) => runtime::result(Err(e)),
+    }
+}
+
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_commit_camera() -> i32 {
     match runtime::with(|s| s.app.camera_pose()) {
-        Some(pose) => execute(|e| e.camera(pose)),
+        Some(pose) => execute(|e| e.set_main_camera(pose)),
         None => runtime::result(Err(Error("camera missing".into()))),
+    }
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_switch_scene(scene_uid: String) -> i32 {
+    match AssetUid::parse(&scene_uid) {
+        Ok(uid) => execute(|e| e.switch_scene(uid)),
+        Err(e) => runtime::result(Err(e)),
+    }
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_import_asset(folder: String, filename: String) -> i32 {
+    let bytes = runtime::input();
+    let res = EDITOR.with(|e| e.borrow_mut().import_asset(&folder, &filename, bytes));
+    match res {
+        Ok(uid) => {
+            runtime::output(uid.to_canonical().into_bytes());
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_create_material(folder: String, name: String) -> i32 {
+    let res = EDITOR.with(|e| e.borrow_mut().create_material(&folder, &name));
+    match res {
+        Ok(uid) => {
+            runtime::output(uid.to_canonical().into_bytes());
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_create_scene(folder: String, name: String) -> i32 {
+    let res = EDITOR.with(|e| e.borrow_mut().create_scene(&folder, &name));
+    match res {
+        Ok(uid) => {
+            runtime::output(uid.to_canonical().into_bytes());
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_move_asset(uid_str: String, new_rel_path: String) -> i32 {
+    let res = AssetUid::parse(&uid_str)
+        .and_then(|uid| EDITOR.with(|e| e.borrow_mut().move_asset(uid, &new_rel_path)));
+    match res {
+        Ok(pkg) => {
+            runtime::output(pkg.into_bytes());
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_delete_asset(uid_str: String, force: bool) -> i32 {
+    let res = AssetUid::parse(&uid_str)
+        .and_then(|uid| EDITOR.with(|e| e.borrow_mut().delete_asset(uid, force)));
+    match res {
+        Ok(refs) => {
+            runtime::output(serde_json::to_vec(&refs).unwrap_or_default());
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_get_material(uid_str: String) -> i32 {
+    let res = AssetUid::parse(&uid_str)
+        .and_then(|uid| EDITOR.with(|e| asset_ops::read_material_toml(&e.borrow().project, uid)));
+    match res {
+        Ok(mat) => {
+            runtime::output(serde_json::to_vec(&mat).unwrap_or_default());
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
+}
+
+/// Updates a `.material.toml` AND hot-swaps the cooked `MaterialAsset` in place inside `AssetStore`
+/// (zero entity dirties in World/RenderScene!).
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_update_material(uid_str: String) -> i32 {
+    let bytes = runtime::input();
+    let res = (|| -> Result<()> {
+        let uid = AssetUid::parse(&uid_str)?;
+        let updated: MaterialToml = serde_json::from_slice(&bytes)
+            .map_err(|e| Error(format!("invalid material JSON: {e}")))?;
+        let cooked = EDITOR.with(|e| e.borrow_mut().update_material(uid, updated))?;
+        runtime::hot_swap_asset(uid, &cooked);
+        // Ensure any newly referenced texture is cooked and resident in AssetStore.
+        if let CookedAsset::Material(ref m) = cooked {
+            let deps = m.dependencies();
+            EDITOR.with(|e| -> Result<()> {
+                let mut ed = e.borrow_mut();
+                let proj = &mut ed.project;
+                let mut cooker = falx_build::cook::LazyCooker::new(&mut proj.files, &proj.registry);
+                for dep in deps {
+                    let c = cooker.cook_uid(dep, CookPlatform::Web)?;
+                    runtime::hot_swap_asset(dep, &c);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })();
+    runtime::result(res)
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_inspect_texture(uid_str: String, platform_str: String, mip_level: u32) -> i32 {
+    let platform = parse_platform(&platform_str);
+    let res = AssetUid::parse(&uid_str).and_then(|uid| {
+        EDITOR.with(|e| {
+            asset_ops::inspect_texture(&mut e.borrow_mut().project, uid, platform, mip_level as usize)
+        })
+    });
+    match res {
+        Ok(insp) => {
+            runtime::output(serde_json::to_vec(&insp).unwrap_or_default());
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
+}
+
+/// Updates a texture's `.meta` compression/sampler rules, triggers Lazy Re-cook, and hot-swaps the
+/// GPU texture in place inside `AssetStore`.
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_update_texture_meta(uid_str: String, platform_str: String) -> i32 {
+    let bytes = runtime::input();
+    let platform = parse_platform(&platform_str);
+    let res = (|| -> Result<()> {
+        let uid = AssetUid::parse(&uid_str)?;
+        let meta: TextureMeta = serde_json::from_slice(&bytes)
+            .map_err(|e| Error(format!("invalid texture meta JSON: {e}")))?;
+        let cooked = EDITOR.with(|e| e.borrow_mut().update_texture_meta(uid, meta, platform))?;
+        if platform == CookPlatform::Web {
+            runtime::hot_swap_asset(uid, &cooked);
+        }
+        Ok(())
+    })();
+    runtime::result(res)
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_inspect_model(uid_str: String) -> i32 {
+    let res = AssetUid::parse(&uid_str).and_then(|uid| {
+        EDITOR.with(|e| asset_ops::inspect_model(&mut e.borrow_mut().project, uid, CookPlatform::Web))
+    });
+    match res {
+        Ok(insp) => {
+            runtime::output(serde_json::to_vec(&insp).unwrap_or_default());
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_override_model_slot(model_uid: String, slot_key: String, mat_uid: String) -> i32 {
+    let res = (|| -> Result<()> {
+        let muid = AssetUid::parse(&model_uid)?;
+        let mat = if mat_uid.is_empty() {
+            None
+        } else {
+            Some(AssetUid::parse(&mat_uid)?)
+        };
+        let cooked = EDITOR.with(|e| {
+            e.borrow_mut()
+                .override_model_slot(muid, &slot_key, mat, CookPlatform::Web)
+        })?;
+        runtime::hot_swap_asset(muid, &cooked);
+        Ok(())
+    })();
+    runtime::result(res)
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_extract_model_sub(model_uid: String, sub_name: String, folder: String) -> i32 {
+    let res = AssetUid::parse(&model_uid).and_then(|muid| {
+        EDITOR.with(|e| e.borrow_mut().extract_model_sub_asset(muid, &sub_name, &folder))
+    });
+    match res {
+        Ok(uid) => {
+            runtime::output(uid.to_canonical().into_bytes());
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
+}
+
+/// Switches the shared WebGPU viewport to Main Scene (`kind = "scene"`), Model Preview (`"model"`),
+/// or Material Preview (`"material"`).
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_activate_preview(kind: String, uid_str: String, shape: String, anim_uid_str: String) -> i32 {
+    let res = (|| -> Result<()> {
+        match kind.as_str() {
+            "scene" => runtime::activate_world(WORLD_MAIN),
+            "model" => {
+                let uid = AssetUid::parse(&uid_str)?;
+                let anim_uid = if anim_uid_str.is_empty() {
+                    None
+                } else {
+                    Some(AssetUid::parse(&anim_uid_str)?)
+                };
+                let mut roots = vec![uid];
+                if let Some(a) = anim_uid {
+                    roots.push(a);
+                }
+                let batch = EDITOR.with(|e| -> Result<Vec<(AssetUid, Arc<CookedAsset>)>> {
+                    let mut ed = e.borrow_mut();
+                    let proj = &mut ed.project;
+                    let mut cooker = falx_build::cook::LazyCooker::new(
+                        &mut proj.files,
+                        &proj.registry,
+                    );
+                    let map = cooker.cook_closure(&roots, CookPlatform::Web)?;
+                    Ok(map.into_iter().map(|(u, a)| (u, Arc::new(a))).collect())
+                })?;
+                let preview = build_asset_preview_scene(uid, None, anim_uid);
+                runtime::preview_scene(WORLD_MODEL_PREVIEW, &preview, &batch, None)
+            }
+            "material" => {
+                let mat_uid = AssetUid::parse(&uid_str)?;
+                let mesh_uid = if shape == "cube" {
+                    builtin_uids::cube_mesh()
+                } else {
+                    builtin_uids::sphere_mesh()
+                };
+                let batch = EDITOR.with(|e| -> Result<Vec<(AssetUid, Arc<CookedAsset>)>> {
+                    let mut ed = e.borrow_mut();
+                    let proj = &mut ed.project;
+                    let mut cooker = falx_build::cook::LazyCooker::new(
+                        &mut proj.files,
+                        &proj.registry,
+                    );
+                    let map = cooker.cook_closure(&[mat_uid], CookPlatform::Web)?;
+                    Ok(map.into_iter().map(|(u, a)| (u, Arc::new(a))).collect())
+                })?;
+                let preview = build_asset_preview_scene(mesh_uid, Some(mat_uid), None);
+                runtime::preview_scene(WORLD_MATERIAL_PREVIEW, &preview, &batch, None)
+            }
+            other => Err(Error(format!("unknown preview tab kind {other}"))),
+        }
+    })();
+    runtime::result(res)
+}
+
+fn build_asset_preview_scene(
+    mesh: AssetUid,
+    material_override: Option<AssetUid>,
+    anim: Option<AssetUid>,
+) -> SceneAsset {
+    SceneAsset {
+        name: "AssetPreview".into(),
+        entities: vec![
+            SceneEntityData {
+                id: 1,
+                parent: None,
+                name: "KeyLight".into(),
+                transform: Transform {
+                    translation: [0.0, 4.0, 0.0],
+                    rotation: [-0.7, 0.6, 0.0],
+                    scale: [1.0; 3],
+                },
+                visible: true,
+                mesh_renderer: None,
+                light: Some(LightData {
+                    kind: LightKind::Directional,
+                    color: [1.0, 0.97, 0.92],
+                    intensity: 3.4,
+                    range: 20.0,
+                    inner_cone: 0.4,
+                    outer_cone: 0.6,
+                    cast_shadow: false,
+                    shadow_bias: 0.002,
+                }),
+                camera: None,
+                environment: None,
+                animator: None,
+            },
+            SceneEntityData {
+                id: 2,
+                parent: None,
+                name: "FillLight".into(),
+                transform: Transform {
+                    translation: [-3.0, 1.5, -2.0],
+                    rotation: [0.0; 3],
+                    scale: [1.0; 3],
+                },
+                visible: true,
+                mesh_renderer: None,
+                light: Some(LightData {
+                    kind: LightKind::Point,
+                    color: [0.6, 0.78, 1.0],
+                    intensity: 6.0,
+                    range: 15.0,
+                    inner_cone: 0.4,
+                    outer_cone: 0.6,
+                    cast_shadow: false,
+                    shadow_bias: 0.002,
+                }),
+                camera: None,
+                environment: None,
+                animator: None,
+            },
+            SceneEntityData {
+                id: 3,
+                parent: None,
+                name: "PreviewEnv".into(),
+                transform: Transform::default(),
+                visible: true,
+                mesh_renderer: None,
+                light: None,
+                camera: None,
+                environment: Some(EnvironmentData::default()),
+                animator: None,
+            },
+            SceneEntityData {
+                id: 4,
+                parent: None,
+                name: "PreviewCamera".into(),
+                transform: Transform::default(),
+                visible: true,
+                mesh_renderer: None,
+                light: None,
+                camera: Some(CameraData {
+                    pose: CameraPose {
+                        eye: [0.0, 0.8, 2.6],
+                        look_at: [0.0, 0.0, 0.0],
+                        fov_y: std::f32::consts::FRAC_PI_4,
+                        near: 0.05,
+                        far: 100.0,
+                    },
+                    is_main: true,
+                    exposure: 1.0,
+                }),
+                environment: None,
+                animator: None,
+            },
+            SceneEntityData {
+                id: 5,
+                parent: None,
+                name: "PreviewSubject".into(),
+                transform: Transform::default(),
+                visible: true,
+                mesh_renderer: Some(MeshRendererData {
+                    mesh,
+                    materials: material_override.map(|m| vec![Some(m)]).unwrap_or_default(),
+                    cast_shadow: false,
+                    receive_shadow: false,
+                }),
+                light: None,
+                camera: None,
+                environment: None,
+                animator: anim.map(|clip| AnimatorData {
+                    clip,
+                    speed: 1.0,
+                    playing: true,
+                    looping: true,
+                }),
+            },
+        ],
+    }
+}
+
+fn parse_platform(s: &str) -> CookPlatform {
+    match s {
+        "pc" => CookPlatform::Pc,
+        "android" => CookPlatform::Android,
+        _ => CookPlatform::Web,
     }
 }

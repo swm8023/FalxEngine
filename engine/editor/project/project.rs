@@ -1,161 +1,436 @@
+use falx_build::{
+    project::{
+        CameraToml, EnvironmentToml, LightToml, MaterialToml, MeshRendererToml, ProjectManifest,
+        RenderSettings, SceneEntityToml, SceneToml,
+    },
+    registry::{AssetRegistry, scan_workspace},
+};
 use falx_runtime::{
     fileloader::{
-        ObjectData, SceneData, VERSION,
-        assets::{MAX_FILES, MAX_PATH, valid_asset_path},
+        cooked::LightKind,
+        uid::{AssetUid, builtin_uids},
     },
     foundation::{
-        Result, Transform,
-        binary::{Reader, Writer},
+        Error, Result,
+        binary::{content_version, hex_encode, sha256},
         ensure,
     },
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
-const PROJECT_ASSETS_VERSION: u32 = 2;
-pub const MAX_PROJECT_BYTES: usize = 16 * 1024 * 1024;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Project {
-    pub name: String,
-    pub scene: SceneData,
-    pub sources: Arc<BTreeMap<String, Vec<u8>>>,
+/// Directory-based Falx authoring project (`project.toml` + free `assets/` + `scripts/` + `settings/` + `.falx/`).
+/// Replaces legacy single-file `project.falx` snapshots.
+#[derive(Clone, Debug)]
+pub struct DirectoryProject {
+    pub manifest: ProjectManifest,
+    pub settings: RenderSettings,
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub registry: AssetRegistry,
+    pub active_scene: AssetUid,
 }
-impl Project {
+
+impl DirectoryProject {
     pub fn new(name: &str) -> Self {
-        let mut scene = SceneData::default();
-        scene.objects.push(ObjectData {
-            id: 1,
-            name: "Cube".into(),
-            primitive: 0,
-            transform: Transform {
-                translation: [0., 0.5, 0.],
-                ..Default::default()
-            },
-            color: [0.33, 0.66, 0.87, 1.],
-        });
-        scene.objects.push(ObjectData {
-            id: 2,
-            name: "Ground".into(),
-            primitive: 1,
-            transform: Transform {
-                scale: [12., 1., 12.],
-                ..Default::default()
-            },
-            color: [0.28, 0.31, 0.36, 1.],
-        });
-        Self {
-            name: name.into(),
-            scene,
-            sources: Arc::default(),
-        }
-    }
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        ensure(
-            !self.name.trim().is_empty() && self.name.len() <= 256,
-            "invalid project name",
-        )?;
-        let scene = falx_build::encode_scene(&self.scene)?;
-        let mut w = Writer::default();
-        w.bytes(b"FLXPRJ01");
-        w.u32(if self.sources.is_empty() {
-            VERSION
+        let name = if name.trim().is_empty() {
+            "MyGame"
         } else {
-            PROJECT_ASSETS_VERSION
-        });
-        w.string(&self.name);
-        w.u32(scene.len() as u32);
-        w.bytes(&scene);
-        if !self.sources.is_empty() {
-            ensure(self.sources.len() <= MAX_FILES, "too many project sources")?;
-            w.u32(self.sources.len() as u32);
-            for (path, bytes) in self.sources.iter() {
-                ensure(
-                    valid_asset_path(path),
-                    &format!("invalid project source path {path}"),
-                )?;
-                ensure(
-                    bytes.len() <= MAX_PROJECT_BYTES.saturating_sub(w.0.len()),
-                    "project too large",
-                )?;
-                w.string(path);
-                w.u32(bytes.len() as u32);
-                w.bytes(bytes);
-            }
-        }
-        ensure(w.0.len() <= MAX_PROJECT_BYTES, "project too large")?;
-        Ok(w.0)
-    }
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        ensure(bytes.len() <= MAX_PROJECT_BYTES, "project too large")?;
-        let mut r = Reader::new(bytes);
-        ensure(r.bytes(8)? == b"FLXPRJ01", "invalid project signature")?;
-        let version = r.u32()?;
-        ensure(
-            matches!(version, VERSION | PROJECT_ASSETS_VERSION),
-            "unsupported project version",
-        )?;
-        let name = r.string(256)?;
-        let len = r.u32()? as usize;
-        let scene = SceneData::decode(r.bytes(len)?)?;
-        let mut sources = BTreeMap::new();
-        if version == PROJECT_ASSETS_VERSION {
-            let count = r.u32()? as usize;
-            ensure(count <= MAX_FILES, "too many project sources")?;
-            for _ in 0..count {
-                let path = r.string(MAX_PATH)?;
-                ensure(
-                    valid_asset_path(&path),
-                    &format!("invalid project source path {path}"),
-                )?;
-                let size = r.u32()? as usize;
-                ensure(
-                    sources.insert(path, r.bytes(size)?.to_vec()).is_none(),
-                    "duplicate project source",
-                )?;
-            }
-        }
-        r.done()?;
-        let result = Self {
-            name,
-            scene,
-            sources: Arc::new(sources),
+            name.trim()
         };
-        result.encode()?;
-        Ok(result)
+        let scene_uid = AssetUid::deterministic("falx.default", "/assets/scenes/main");
+        let mat_cube_uid = AssetUid::deterministic("falx.default", "/assets/materials/accent");
+        let mat_ground_uid = AssetUid::deterministic("falx.default", "/assets/materials/ground");
+
+        let mat_cube = MaterialToml {
+            uid: mat_cube_uid,
+            shader: builtin_uids::lit_shader(),
+            base_color: [0.33, 0.66, 0.87, 1.0],
+            emissive_factor: [0.0; 3],
+            metallic: 0.15,
+            roughness: 0.35,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            alpha_mode: Default::default(),
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            base_color_texture: None,
+            normal_texture: None,
+            metallic_roughness_texture: None,
+            occlusion_texture: None,
+            emissive_texture: None,
+        };
+        let mat_ground = MaterialToml {
+            uid: mat_ground_uid,
+            shader: builtin_uids::lit_shader(),
+            base_color: [0.28, 0.31, 0.36, 1.0],
+            emissive_factor: [0.0; 3],
+            metallic: 0.0,
+            roughness: 0.78,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            alpha_mode: Default::default(),
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            base_color_texture: None,
+            normal_texture: None,
+            metallic_roughness_texture: None,
+            occlusion_texture: None,
+            emissive_texture: None,
+        };
+        let scene = SceneToml {
+            uid: scene_uid,
+            name: "Main Scene".into(),
+            entities: vec![
+                SceneEntityToml {
+                    id: 1,
+                    parent: None,
+                    name: "Sun Light".into(),
+                    position: [0.0, 6.0, 0.0],
+                    rotation: [-0.85, 0.55, 0.0],
+                    scale: [1.0; 3],
+                    visible: true,
+                    mesh_renderer: None,
+                    light: Some(LightToml {
+                        kind: LightKind::Directional,
+                        color: [1.0, 0.96, 0.9],
+                        intensity: 3.4,
+                        range: 30.0,
+                        inner_cone: 0.4,
+                        outer_cone: 0.6,
+                        cast_shadow: true,
+                        shadow_bias: 0.0025,
+                    }),
+                    camera: None,
+                    environment: None,
+                    animator: None,
+                },
+                SceneEntityToml {
+                    id: 2,
+                    parent: None,
+                    name: "Environment".into(),
+                    position: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: [1.0; 3],
+                    visible: true,
+                    mesh_renderer: None,
+                    light: None,
+                    camera: None,
+                    environment: Some(EnvironmentToml {
+                        ibl: None,
+                        skybox_intensity: 1.0,
+                        ibl_intensity: 1.0,
+                        ambient_color: [0.18, 0.22, 0.28],
+                        ambient_intensity: 0.35,
+                    }),
+                    animator: None,
+                },
+                SceneEntityToml {
+                    id: 3,
+                    parent: None,
+                    name: "MainCamera".into(),
+                    position: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: [1.0; 3],
+                    visible: true,
+                    mesh_renderer: None,
+                    light: None,
+                    camera: Some(CameraToml {
+                        eye: [4.2, 3.1, 6.4],
+                        look_at: [0.0, 0.5, 0.0],
+                        fov_y: std::f32::consts::FRAC_PI_4,
+                        near: 0.1,
+                        far: 200.0,
+                        is_main: true,
+                        exposure: 1.0,
+                    }),
+                    environment: None,
+                    animator: None,
+                },
+                SceneEntityToml {
+                    id: 4,
+                    parent: None,
+                    name: "Cube".into(),
+                    position: [0.0, 0.5, 0.0],
+                    rotation: [0.0; 3],
+                    scale: [1.0; 3],
+                    visible: true,
+                    mesh_renderer: Some(MeshRendererToml {
+                        mesh: builtin_uids::cube_mesh(),
+                        materials: vec![Some(mat_cube_uid)],
+                        cast_shadow: true,
+                        receive_shadow: true,
+                    }),
+                    light: None,
+                    camera: None,
+                    environment: None,
+                    animator: None,
+                },
+                SceneEntityToml {
+                    id: 5,
+                    parent: None,
+                    name: "Ground".into(),
+                    position: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: [12.0, 1.0, 12.0],
+                    visible: true,
+                    mesh_renderer: Some(MeshRendererToml {
+                        mesh: builtin_uids::plane_mesh(),
+                        materials: vec![Some(mat_ground_uid)],
+                        cast_shadow: false,
+                        receive_shadow: true,
+                    }),
+                    light: None,
+                    camera: None,
+                    environment: None,
+                    animator: None,
+                },
+            ],
+        };
+        let manifest = ProjectManifest {
+            name: name.to_owned(),
+            engine_version: falx_build::project::ENGINE_PROJECT_VERSION.into(),
+            entry_scene: scene_uid,
+            default_environment: None,
+        };
+        let settings = RenderSettings::default();
+        let mut files = BTreeMap::new();
+        files.insert("project.toml".into(), manifest.to_toml_bytes().unwrap());
+        files.insert(
+            "settings/render.toml".into(),
+            settings.to_toml_bytes().unwrap(),
+        );
+        files.insert(
+            "scripts/.gitkeep".into(),
+            b"# Place future gameplay scripts here.\n".to_vec(),
+        );
+        files.insert(
+            "assets/materials/accent.material.toml".into(),
+            mat_cube.to_toml_bytes().unwrap(),
+        );
+        files.insert(
+            "assets/materials/ground.material.toml".into(),
+            mat_ground.to_toml_bytes().unwrap(),
+        );
+        files.insert(
+            "assets/scenes/main.scene.toml".into(),
+            scene.to_toml_bytes().unwrap(),
+        );
+        Self::from_files(files).expect("default project valid")
+    }
+
+    pub fn from_files(mut files: BTreeMap<String, Vec<u8>>) -> Result<Self> {
+        let manifest_bytes = files
+            .get("project.toml")
+            .ok_or_else(|| Error("project directory missing project.toml".into()))?;
+        let manifest = ProjectManifest::parse(manifest_bytes)?;
+        let settings = if let Some(sb) = files.get("settings/render.toml") {
+            RenderSettings::parse(sb)?
+        } else {
+            RenderSettings::default()
+        };
+        let (registry, _) = scan_workspace(&mut files)?;
+        ensure(
+            registry.get(manifest.entry_scene).is_some(),
+            &format!(
+                "project.toml entry_scene {} not found under assets/",
+                manifest.entry_scene
+            ),
+        )?;
+        let active_scene = manifest.entry_scene;
+        let mut proj = Self {
+            manifest,
+            settings,
+            files,
+            registry,
+            active_scene,
+        };
+        proj.refresh_registry_file()?;
+        Ok(proj)
+    }
+
+    pub fn rescan(&mut self) -> Result<Vec<String>> {
+        let (registry, created) = scan_workspace(&mut self.files)?;
+        self.registry = registry;
+        self.refresh_registry_file()?;
+        Ok(created)
+    }
+
+    pub fn refresh_registry_file(&mut self) -> Result<()> {
+        let bytes = self.registry.to_json_bytes()?;
+        self.files.insert(".falx/registry.json".into(), bytes);
+        Ok(())
+    }
+
+    pub fn active_scene_path(&self) -> Result<String> {
+        self.registry
+            .get(self.active_scene)
+            .map(|r| r.source_file.clone())
+            .ok_or_else(|| Error(format!("active scene {} missing from registry", self.active_scene)))
+    }
+
+    pub fn active_scene_toml(&self) -> Result<SceneToml> {
+        let path = self.active_scene_path()?;
+        let bytes = self
+            .files
+            .get(&path)
+            .ok_or_else(|| Error(format!("missing scene file {path}")))?;
+        SceneToml::parse(&path, bytes)
+    }
+
+    pub fn write_active_scene(&mut self, scene: &SceneToml) -> Result<()> {
+        let path = self.active_scene_path()?;
+        let bytes = scene.to_toml_bytes()?;
+        self.files.insert(path, bytes);
+        self.rescan()?;
+        Ok(())
+    }
+
+    /// Authoring file content hashes (excluding `.falx/cache/` derived artifacts) used for dirty tracking
+    /// and incremental Local/OPFS/HTTP persistence.
+    pub fn authoring_hashes(&self) -> BTreeMap<String, String> {
+        self.files
+            .iter()
+            .filter(|(k, _)| !k.starts_with(".falx/"))
+            .map(|(k, v)| (k.clone(), hex_encode(&sha256(v)[..16])))
+            .collect()
+    }
+
+    /// Generates an HTTP directory manifest JSON listing all authoring files and their hashes.
+    pub fn http_manifest_json(&self) -> Result<Vec<u8>> {
+        let entries: BTreeMap<String, String> = self
+            .files
+            .iter()
+            .filter(|(k, _)| !k.starts_with(".falx/cache/"))
+            .map(|(k, v)| (k.clone(), content_version(v)))
+            .collect();
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "name": self.manifest.name,
+            "engine_version": self.manifest.engine_version,
+            "files": entries,
+        }))
+        .map_err(|e| Error(format!("serialize manifest: {e}")))
+    }
+
+    /// Encodes all authoring files (excluding `.falx/cache/`) into a standard stored-ZIP archive.
+    pub fn to_zip_bytes(&self) -> Result<Vec<u8>> {
+        let files: Vec<(&str, &[u8])> = self
+            .files
+            .iter()
+            .filter(|(k, _)| !k.starts_with(".falx/cache/"))
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        Ok(encode_stored_zip(&files))
+    }
+
+    /// Imports a directory project from a standard stored-ZIP archive.
+    pub fn from_zip_bytes(bytes: &[u8]) -> Result<Self> {
+        let files = decode_stored_zip(bytes)?;
+        Self::from_files(files)
     }
 }
+
 pub fn json_string(s: &str) -> String {
-    let mut result = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => result.push_str("\\\""),
-            '\\' => result.push_str("\\\\"),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
-            c if c < ' ' => result.push_str(&format!("\\u{:04x}", c as u32)),
-            c => result.push(c),
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// Pure-Rust zero-dependency ZIP writer (Store method 0) compatible with native and Wasm32.
+pub fn encode_stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for &(name, data) in files {
+        let offset = out.len() as u32;
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+        let name_b = name.as_bytes();
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8
+        out.extend_from_slice(&0_u16.to_le_bytes()); // Stored
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(data);
+        // Central directory header
+        central.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        central.extend_from_slice(&20_u16.to_le_bytes());
+        central.extend_from_slice(&20_u16.to_le_bytes());
+        central.extend_from_slice(&0x0800_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u16.to_le_bytes());
+        central.extend_from_slice(&0_u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_b);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    // EOCD
+    out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out
+}
+
+pub fn decode_stored_zip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    let mut pos = 0_usize;
+    while pos + 4 <= bytes.len() {
+        let sig = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        if sig == 0x0201_4b50 || sig == 0x0605_4b50 {
+            break;
+        }
+        ensure(sig == 0x0403_4b50 && pos + 30 <= bytes.len(), "invalid zip archive")?;
+        let method = u16::from_le_bytes(bytes[pos + 8..pos + 10].try_into().unwrap());
+        ensure(method == 0, "project zip must use stored entries")?;
+        let size = u32::from_le_bytes(bytes[pos + 18..pos + 22].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes(bytes[pos + 26..pos + 28].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
+        let name_start = pos + 30;
+        let data_start = name_start + name_len + extra_len;
+        let data_end = data_start
+            .checked_add(size)
+            .ok_or_else(|| Error("zip entry overflow".into()))?;
+        ensure(data_end <= bytes.len(), "truncated zip entry")?;
+        let name = std::str::from_utf8(&bytes[name_start..name_start + name_len])
+            .map_err(|_| Error("invalid UTF-8 zip path".into()))?
+            .replace('\\', "/");
+        if !name.ends_with('/') {
+            falx_runtime::filesystem::validate_path(&name)?;
+            files.insert(name, bytes[data_start..data_end].to_vec());
+        }
+        pos = data_end;
+    }
+    ensure(!files.is_empty(), "empty zip archive")?;
+    Ok(files)
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
         }
     }
-    result.push('"');
-    result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn project_snapshot_retains_authoring_sources() {
-        let mut bytes = Project::new("Assets").encode().unwrap();
-        bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
-        let mut payload = Writer::default();
-        payload.u32(1);
-        payload.string("materials/metal.material.toml");
-        payload.u32(3);
-        payload.bytes(b"abc");
-        bytes.extend(payload.0);
-        let decoded = Project::decode(&bytes).unwrap();
-        assert_eq!(decoded.encode().unwrap(), bytes);
-    }
+    !crc
 }

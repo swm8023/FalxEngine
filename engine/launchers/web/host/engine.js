@@ -56,6 +56,13 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
   const engine = {
     exports, mounts, call, input, output, decoder,
     state() { exports.editor_state(); return JSON.parse(decoder.decode(output())); },
+    async loadEditorShaders(url = "./shaders.fshader") {
+      if (!exports.editor_load_shaders) return;
+      const response = await fetch(new URL(url, import.meta.url));
+      if (!response.ok) throw new Error("编辑器内置 Shader 库加载失败 · HTTP " + response.status);
+      input(new Uint8Array(await response.arrayBuffer()));
+      call("editor_load_shaders");
+    },
     camera() {
       call("engine_camera");
       const bytes = output(), view = new DataView(bytes.buffer);

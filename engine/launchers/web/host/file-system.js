@@ -1,4 +1,4 @@
-export const MAX_READ = 16 * 1024 * 1024;
+export const MAX_READ = 128 * 1024 * 1024;
 const encoder = new TextEncoder();
 export function validPath(path) {
   if (!path || /[\\:\0]/.test(path) || path.startsWith("/") || path.split("/").some(p => !p || p === "." || p === ".."))
@@ -67,6 +67,17 @@ export class HttpFileSystem {
     }
     return boundedBody(response, offset, length);
   }
+  async readAll(path, signal) {
+    const response = await fetch(this.url(path), { signal, credentials: this.credentials, cache: "no-store" });
+    if (!response.ok) throw new Error("文件读取失败 · " + path + " · HTTP " + response.status);
+    const version = versionOf(response);
+    this.versions.set(path, version);
+    return new Uint8Array(await response.arrayBuffer());
+  }
+  async readManifest(signal) {
+    const bytes = await this.readAll(".falx/manifest.json", signal);
+    return JSON.parse(new TextDecoder().decode(bytes));
+  }
   async write(path, bytes, expected, signal) {
     if (!this.writable) throw new Error("HTTP 存储为只读");
     const headers = { "Content-Type": "application/octet-stream" };
@@ -78,6 +89,14 @@ export class HttpFileSystem {
     const response = await fetch(this.url(path), { method: "PUT", body: bytes, headers, signal, credentials: this.credentials });
     if (response.status === 412 || response.status === 409) throw new Error("保存冲突，远端文件已变化");
     if (!response.ok) throw new Error("保存失败 · HTTP " + response.status);
+    const v = versionOf(response);
+    if (v) this.versions.set(path, v);
+  }
+  async remove(path, signal) {
+    if (!this.writable) throw new Error("HTTP 存储为只读");
+    const response = await fetch(this.url(path), { method: "DELETE", signal, credentials: this.credentials });
+    if (!response.ok && response.status !== 404) throw new Error("删除失败 · HTTP " + response.status);
+    this.versions.delete(path);
   }
 }
 export class LocalFileSystem {
@@ -98,9 +117,31 @@ export class LocalFileSystem {
     if (offset + length > file.size) throw new Error("文件读取越界");
     return new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
   }
-  async write(path, bytes, expected) {
+  async listFiles() {
+    const out = [];
+    async function walk(dir, prefix) {
+      for await (const [name, handle] of dir.entries()) {
+        const rel = prefix ? prefix + "/" + name : name;
+        if (rel === ".falx/cache" || rel.startsWith(".falx/cache/")) continue;
+        if (handle.kind === "directory") {
+          if (name.startsWith(".") && name !== ".falx") continue;
+          await walk(handle, rel);
+        } else if (handle.kind === "file") {
+          out.push(rel);
+        }
+      }
+    }
+    await walk(this.directory, "");
+    out.sort();
+    return out;
+  }
+  async readAll(path) {
+    const file = await (await this.handle(path)).getFile();
+    return new Uint8Array(await file.arrayBuffer());
+  }
+  async write(path, bytes, expected, allowOverwrite = false) {
     if (expected && (await this.metadata(path)).version !== expected) throw new Error("保存冲突，本地文件已变化");
-    if (!expected) {
+    if (!expected && !allowOverwrite) {
       let exists = true;
       try { await this.handle(path); } catch (error) { if (error.name === "NotFoundError") exists = false; else throw error; }
       if (exists) throw new Error("目录中已有工程，请先打开工程或选择空目录");
@@ -109,6 +150,12 @@ export class LocalFileSystem {
     const stream = await handle.createWritable();
     try { await stream.write(bytes); await stream.close(); }
     catch (error) { try { await stream.abort(); } catch {} throw error; }
+  }
+  async remove(path) {
+    const parts = validPath(path).split("/");
+    let parent = this.directory;
+    for (const part of parts.slice(0, -1)) parent = await parent.getDirectoryHandle(part, { create: false });
+    await parent.removeEntry(parts.at(-1));
   }
 }
 export function metadataBytes(metadata) {

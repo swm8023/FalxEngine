@@ -84,10 +84,10 @@
 
 **Acceptance:** 彻底移除旧单文件 `project.falx`（v1/v2），实现目录式工程服务（本地授权目录 / OPFS 临时工程 / HTTP 清单与条件 PUT 单文件写回 / 工程 ZIP 导入导出）；浏览器编辑器呈现四区工作台，底部资源浏览器仅浏览 `assets/` 自由目录树、支持导入 `.glb`/`.png`/`.jpg`/`.hdr`、创建/移动/重命名/删除（移动不断链）与拖拽装配；中间多标签区复用共享 WebGPU 后端提供主场景视口与贴图（通道/Mip/分平台 `.meta` 规则编辑并 Lazy Re-cook）、模型（3D/线框/法线/包围盒/动画预览/子资产/材质槽重定向与提取）、材质（3D 球/立方体预览与 PBR 实时联动）独立标签页。
 
-- [ ] **Step 1:** 在 `engine/editor/` 编写失败单测，覆盖目录式工程打开/保存/未保存脏状态、外部资源导入生成 `.meta` 与注册、移动/重命名资产保持 UID 不断链、模型子资产材质槽重定向与提取、贴图 `.meta` 平台规则修改触发 Lazy Re-cook 与句柄原地刷新、以及场景层级/光源/环境/动画事务与撤销重做；运行 `cargo test -p falx-editor` 确认 RED。
-- [ ] **Step 2:** 实现 `engine/editor/workspace/`、`project.rs`、`service/editor_service.rs`、`preview/preview.rs`（管理主场景与贴图/模型/材质预览 `World`/`GameView` 共享 `AssetStore`/`GpuResourceCache`）及 `editor_web.rs` Wasm 导出接口；更新 `file-system.js` 与 `engine.js` 支持目录树枚举/单文件读写、OPFS、HTTP 目录清单与条件 PUT、ZIP 导入导出。
-- [ ] **Step 3:** 重构 `engine/editor/ui/` 为零打包模块化原生 ESM 四区工作台（`index.html`、`editor.css`、`editor.js` 与 `modules/` 下的存储、场景树、资源浏览器、上下文 Inspector、多标签资产编辑器模块），实现拖拽导入、拖拽挂载场景/材质/贴图与贴图通道/Mip、模型线框/动画、材质实时预览交互。
-- [ ] **Step 4:** 运行 `cargo test -p falx-editor --locked` 与 `cargo clippy --target wasm32-unknown-unknown -p falx-editor --locked -- -D warnings` 确认 GREEN，提交 Task 5 的 `git-workflow checkpoint`。
+- [x] **Step 1:** 在 `engine/editor/` 编写失败单测，覆盖目录式工程打开/保存/未保存脏状态、外部资源导入生成 `.meta` 与注册、移动/重命名资产保持 UID 不断链、模型子资产材质槽重定向与提取、贴图 `.meta` 平台规则修改触发 Lazy Re-cook 与句柄原地刷新、以及场景层级/光源/环境/动画事务与撤销重做；运行 `cargo test -p falx-editor` 确认 RED。
+- [x] **Step 2:** 实现 `engine/editor/workspace/`、`project.rs`、`service/editor_service.rs`、`preview/preview.rs`（管理主场景与贴图/模型/材质预览 `World`/`GameView` 共享 `AssetStore`/`GpuResourceCache`）及 `editor_web.rs` Wasm 导出接口；更新 `file-system.js` 与 `engine.js` 支持目录树枚举/单文件读写、OPFS、HTTP 目录清单与条件 PUT、ZIP 导入导出。
+- [x] **Step 3:** 重构 `engine/editor/ui/` 为零打包模块化原生 ESM 四区工作台（`index.html`、`editor.css`、`editor.js` 与 `modules/` 下的存储、场景树、资源浏览器、上下文 Inspector、多标签资产编辑器模块），实现拖拽导入、拖拽挂载场景/材质/贴图与贴图通道/Mip、模型线框/动画、材质实时预览交互。
+- [x] **Step 4:** 运行 `cargo test -p falx-editor --locked` 与 `cargo clippy --target wasm32-unknown-unknown -p falx-editor --locked -- -D warnings` 确认 GREEN，提交 Task 5 的 `git-workflow checkpoint`。
 
 ---
 
