@@ -1,3 +1,13 @@
+pub mod compress;
+pub mod cook;
+pub mod ibl;
+pub mod import_gltf;
+pub mod import_texture;
+pub mod meta;
+pub mod pak;
+pub mod project;
+pub mod registry;
+
 use falx_runtime::{
     fileloader::{
         HEADER_SIZE, MAX_ENTRY, PACKAGE_MAGIC, PC_VULKAN_PACKAGE_TARGET, SCENE_ASSETS_VERSION,

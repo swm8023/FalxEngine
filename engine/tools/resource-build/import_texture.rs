@@ -1,0 +1,709 @@
+use crate::compress::compress_rgba8;
+use crate::meta::{ColorSpace, CookPlatform, TextureMeta};
+use falx_runtime::{
+    fileloader::cooked::{
+        CookedPixelFormat, CookedTextureDimension, TextureAsset, TextureMip,
+    },
+    foundation::{Error, Result, ensure},
+};
+use std::io::Cursor;
+
+pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+pub fn decode_image_rgba8(path: &str, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".png") || bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        decode_png_rgba8(bytes)
+    } else if lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || bytes.starts_with(&[0xFF, 0xD8])
+    {
+        decode_jpeg_rgba8(bytes)
+    } else {
+        Err(Error(format!("unsupported 2D image format for {path}")))
+    }
+}
+
+pub fn decode_png_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    decoder.set_limits(png::Limits {
+        bytes: MAX_IMAGE_BYTES,
+    });
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| Error(format!("PNG decode error: {e}")))?;
+    let info = reader.info();
+    let (w, h) = (info.width, info.height);
+    ensure(w > 0 && h > 0 && w <= 8192 && h <= 8192, "invalid PNG dimensions")?;
+    let mut buffer = vec![
+        0;
+        reader
+            .output_buffer_size()
+            .ok_or_else(|| Error("invalid PNG buffer size".into()))?
+    ];
+    let frame = reader
+        .next_frame(&mut buffer)
+        .map_err(|e| Error(format!("PNG frame error: {e}")))?;
+    let raw = &buffer[..frame.buffer_size()];
+    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    match frame.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(raw),
+        png::ColorType::Rgb => {
+            for px in raw.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in raw {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in raw.as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        png::ColorType::Indexed => return Err(Error("indexed PNG could not be normalized".into())),
+    }
+    Ok((w, h, rgba))
+}
+
+/// Pure-Rust baseline DCT JPEG decoder (SOF0, 1 or 3 components, 4:4:4 / 4:2:2 / 4:2:0).
+pub fn decode_jpeg_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    ensure(bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8, "invalid JPEG header")?;
+    let mut pos = 2_usize;
+    let mut qtables = [[0_u16; 64]; 4];
+    let mut dc_tables: [Option<HuffTable>; 4] = [None, None, None, None];
+    let mut ac_tables: [Option<HuffTable>; 4] = [None, None, None, None];
+    let mut width = 0_u32;
+    let mut height = 0_u32;
+    let mut comps = Vec::<JpegComp>::new();
+    let mut restart_interval = 0_u16;
+
+    while pos + 2 <= bytes.len() {
+        while pos < bytes.len() && bytes[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xD9 {
+            break;
+        }
+        if marker == 0x00 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        ensure(pos + 2 <= bytes.len(), "truncated JPEG segment")?;
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        ensure(seg_len >= 2 && pos + seg_len <= bytes.len(), "invalid JPEG segment length")?;
+        let seg = &bytes[pos + 2..pos + seg_len];
+        pos += seg_len;
+
+        match marker {
+            0xDB => {
+                let mut i = 0;
+                while i < seg.len() {
+                    let info = seg[i];
+                    i += 1;
+                    let prec = info >> 4;
+                    let id = (info & 0x0F) as usize;
+                    ensure(id < 4, "invalid JPEG DQT id")?;
+                    if prec == 0 {
+                        ensure(i + 64 <= seg.len(), "truncated JPEG DQT")?;
+                        for k in 0..64 {
+                            qtables[id][ZIGZAG[k]] = seg[i + k] as u16;
+                        }
+                        i += 64;
+                    } else {
+                        ensure(i + 128 <= seg.len(), "truncated JPEG 16-bit DQT")?;
+                        for k in 0..64 {
+                            qtables[id][ZIGZAG[k]] = u16::from_be_bytes([seg[i + k * 2], seg[i + k * 2 + 1]]);
+                        }
+                        i += 128;
+                    }
+                }
+            }
+            0xC4 => {
+                let mut i = 0;
+                while i < seg.len() {
+                    let info = seg[i];
+                    i += 1;
+                    let class = info >> 4;
+                    let id = (info & 0x0F) as usize;
+                    ensure(id < 4 && i + 16 <= seg.len(), "invalid JPEG DHT")?;
+                    let counts = &seg[i..i + 16];
+                    i += 16;
+                    let total: usize = counts.iter().map(|&c| c as usize).sum();
+                    ensure(i + total <= seg.len(), "truncated JPEG DHT symbols")?;
+                    let syms = &seg[i..i + total];
+                    i += total;
+                    let table = HuffTable::build(counts, syms)?;
+                    if class == 0 {
+                        dc_tables[id] = Some(table);
+                    } else {
+                        ac_tables[id] = Some(table);
+                    }
+                }
+            }
+            0xC0 => {
+                ensure(seg.len() >= 6, "truncated JPEG SOF0")?;
+                ensure(seg[0] == 8, "only 8-bit baseline JPEG is supported")?;
+                height = u16::from_be_bytes([seg[1], seg[2]]) as u32;
+                width = u16::from_be_bytes([seg[3], seg[4]]) as u32;
+                let nc = seg[5] as usize;
+                ensure(matches!(nc, 1 | 3) && seg.len() >= 6 + nc * 3, "unsupported JPEG component count")?;
+                comps.clear();
+                for c in 0..nc {
+                    let id = seg[6 + c * 3];
+                    let sf = seg[7 + c * 3];
+                    let qt = seg[8 + c * 3] as usize;
+                    ensure(qt < 4, "invalid JPEG component DQT")?;
+                    comps.push(JpegComp {
+                        id,
+                        h: (sf >> 4).max(1),
+                        v: (sf & 0x0F).max(1),
+                        qt,
+                        dc_id: 0,
+                        ac_id: 0,
+                        dc_pred: 0,
+                    });
+                }
+            }
+            0xDD => {
+                ensure(seg.len() >= 2, "truncated JPEG DRI")?;
+                restart_interval = u16::from_be_bytes([seg[0], seg[1]]);
+            }
+            0xDA => {
+                ensure(!comps.is_empty() && width > 0 && height > 0, "JPEG SOS before SOF0")?;
+                let ns = seg[0] as usize;
+                ensure(ns == comps.len() && seg.len() > ns * 2, "invalid JPEG SOS")?;
+                for i in 0..ns {
+                    let cid = seg[1 + i * 2];
+                    let td_ta = seg[2 + i * 2];
+                    if let Some(comp) = comps.iter_mut().find(|c| c.id == cid) {
+                        comp.dc_id = (td_ta >> 4) as usize;
+                        comp.ac_id = (td_ta & 0x0F) as usize;
+                    }
+                }
+                let max_h = comps.iter().map(|c| c.h).max().unwrap_or(1) as usize;
+                let max_v = comps.iter().map(|c| c.v).max().unwrap_or(1) as usize;
+                let mcu_w = max_h * 8;
+                let mcu_h = max_v * 8;
+                let mcus_x = (width as usize).div_ceil(mcu_w);
+                let mcus_y = (height as usize).div_ceil(mcu_h);
+                let mut reader = JpegBitReader::new(&bytes[pos..]);
+                let mut rgba = vec![255_u8; width as usize * height as usize * 4];
+                let mut mcu_idx = 0_usize;
+
+                for my in 0..mcus_y {
+                    for mx in 0..mcus_x {
+                        if restart_interval > 0
+                            && mcu_idx > 0
+                            && mcu_idx.is_multiple_of(restart_interval as usize)
+                        {
+                            reader.align_restart();
+                            for c in &mut comps {
+                                c.dc_pred = 0;
+                            }
+                        }
+                        mcu_idx += 1;
+                        let mut planes = Vec::with_capacity(comps.len());
+                        for c in &mut comps {
+                            let dc = dc_tables[c.dc_id]
+                                .as_ref()
+                                .ok_or_else(|| Error("missing JPEG DC table".into()))?;
+                            let ac = ac_tables[c.ac_id]
+                                .as_ref()
+                                .ok_or_else(|| Error("missing JPEG AC table".into()))?;
+                            let qt = &qtables[c.qt];
+                            let mut blocks = Vec::with_capacity((c.h * c.v) as usize);
+                            for _ in 0..(c.h * c.v) {
+                                let mut coeff = [0_i32; 64];
+                                let s = dc.decode(&mut reader)?;
+                                let diff = reader.receive_extend(s)?;
+                                c.dc_pred += diff;
+                                coeff[0] = c.dc_pred * qt[0] as i32;
+                                let mut k = 1_usize;
+                                while k < 64 {
+                                    let rs = ac.decode(&mut reader)?;
+                                    if rs == 0 {
+                                        break;
+                                    }
+                                    let run = (rs >> 4) as usize;
+                                    let size = rs & 0x0F;
+                                    if size == 0 {
+                                        if run == 15 {
+                                            k += 16;
+                                        } else {
+                                            break;
+                                        }
+                                    } else {
+                                        k += run;
+                                        if k >= 64 {
+                                            break;
+                                        }
+                                        let v = reader.receive_extend(size)?;
+                                        let zz = ZIGZAG[k];
+                                        coeff[zz] = v * qt[zz] as i32;
+                                        k += 1;
+                                    }
+                                }
+                                blocks.push(idct_8x8(&coeff));
+                            }
+                            planes.push((c.h as usize, c.v as usize, blocks));
+                        }
+                        for py in 0..mcu_h {
+                            let dy = my * mcu_h + py;
+                            if dy >= height as usize {
+                                continue;
+                            }
+                            for px in 0..mcu_w {
+                                let dx = mx * mcu_w + px;
+                                if dx >= width as usize {
+                                    continue;
+                                }
+                                let sample = |plane_idx: usize| -> f32 {
+                                    let (ch, cv, ref blks) = planes[plane_idx];
+                                    let sx = px * ch / max_h;
+                                    let sy = py * cv / max_v;
+                                    let bx = sx / 8;
+                                    let by = sy / 8;
+                                    blks[by * ch + bx][(sy % 8) * 8 + (sx % 8)] as f32
+                                };
+                                let dst = (dy * width as usize + dx) * 4;
+                                if comps.len() == 1 {
+                                    let yv = sample(0).clamp(0.0, 255.0) as u8;
+                                    rgba[dst] = yv;
+                                    rgba[dst + 1] = yv;
+                                    rgba[dst + 2] = yv;
+                                } else {
+                                    let yv = sample(0);
+                                    let cb = sample(1) - 128.0;
+                                    let cr = sample(2) - 128.0;
+                                    rgba[dst] = (yv + 1.402 * cr).clamp(0.0, 255.0).round() as u8;
+                                    rgba[dst + 1] =
+                                        (yv - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 255.0).round() as u8;
+                                    rgba[dst + 2] = (yv + 1.772 * cb).clamp(0.0, 255.0).round() as u8;
+                                }
+                                rgba[dst + 3] = 255;
+                            }
+                        }
+                    }
+                }
+                return Ok((width, height, rgba));
+            }
+            _ => {}
+        }
+    }
+    Err(Error("JPEG image missing scan data".into()))
+}
+
+struct JpegComp {
+    id: u8,
+    h: u8,
+    v: u8,
+    qt: usize,
+    dc_id: usize,
+    ac_id: usize,
+    dc_pred: i32,
+}
+
+#[derive(Clone)]
+struct HuffTable {
+    codes: Vec<(u32, u8, u8)>, // (code, len, symbol)
+}
+
+impl HuffTable {
+    fn build(counts: &[u8], syms: &[u8]) -> Result<Self> {
+        let mut codes = Vec::with_capacity(syms.len());
+        let mut code = 0_u32;
+        let mut idx = 0_usize;
+        for (len_minus_1, &count) in counts.iter().enumerate() {
+            let len = (len_minus_1 + 1) as u8;
+            for _ in 0..count {
+                codes.push((code, len, syms[idx]));
+                code += 1;
+                idx += 1;
+            }
+            code <<= 1;
+        }
+        Ok(Self { codes })
+    }
+
+    fn decode(&self, r: &mut JpegBitReader<'_>) -> Result<u8> {
+        let mut code = 0_u32;
+        for len in 1..=16_u8 {
+            code = (code << 1) | r.read_bit()?;
+            for &(c, l, sym) in &self.codes {
+                if l == len && c == code {
+                    return Ok(sym);
+                }
+            }
+        }
+        Err(Error("invalid JPEG Huffman code".into()))
+    }
+}
+
+struct JpegBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u32,
+    bits: u8,
+}
+
+impl<'a> JpegBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    fn read_bit(&mut self) -> Result<u32> {
+        if self.bits == 0 {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let b = self.data[self.pos];
+            self.pos += 1;
+            if b == 0xFF && self.pos < self.data.len() {
+                let next = self.data[self.pos];
+                if next == 0x00 {
+                    self.pos += 1;
+                }
+            }
+            self.buf = b as u32;
+            self.bits = 8;
+        }
+        self.bits -= 1;
+        Ok((self.buf >> self.bits) & 1)
+    }
+
+    fn receive_extend(&mut self, n: u8) -> Result<i32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        let mut v = 0_i32;
+        for _ in 0..n {
+            v = (v << 1) | (self.read_bit()? as i32);
+        }
+        let half = 1 << (n - 1);
+        if v < half {
+            v -= (1 << n) - 1;
+        }
+        Ok(v)
+    }
+
+    fn align_restart(&mut self) {
+        self.bits = 0;
+        if self.pos + 1 < self.data.len() && self.data[self.pos] == 0xFF {
+            let m = self.data[self.pos + 1];
+            if (0xD0..=0xD7).contains(&m) {
+                self.pos += 2;
+            }
+        }
+    }
+}
+
+const ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+    20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
+    59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+fn idct_8x8(c: &[i32; 64]) -> [u8; 64] {
+    const PI_16: f32 = std::f32::consts::PI / 16.0;
+    let mut cos_tbl = [[0.0_f32; 8]; 8];
+    for (x, row) in cos_tbl.iter_mut().enumerate() {
+        for (u, slot) in row.iter_mut().enumerate() {
+            let cu = if u == 0 {
+                std::f32::consts::FRAC_1_SQRT_2
+            } else {
+                1.0
+            };
+            *slot = cu * (((2 * x + 1) * u) as f32 * PI_16).cos();
+        }
+    }
+    let mut tmp = [0.0_f32; 64];
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut sum = 0.0_f32;
+            for u in 0..8 {
+                sum += c[y * 8 + u] as f32 * cos_tbl[x][u];
+            }
+            tmp[y * 8 + x] = sum;
+        }
+    }
+    let mut out = [0_u8; 64];
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut sum = 0.0_f32;
+            for v in 0..8 {
+                sum += tmp[v * 8 + x] * cos_tbl[y][v];
+            }
+            out[y * 8 + x] = (sum * 0.25 + 128.0).clamp(0.0, 255.0).round() as u8;
+        }
+    }
+    out
+}
+
+/// Decodes a Radiance RGBE `.hdr` image into linear RGBA32F pixels.
+pub fn decode_hdr_rgba32f(bytes: &[u8]) -> Result<(u32, u32, Vec<[f32; 4]>)> {
+    let mut pos = 0_usize;
+    let read_line = |pos: &mut usize| -> Result<String> {
+        let start = *pos;
+        while *pos < bytes.len() && bytes[*pos] != b'\n' {
+            *pos += 1;
+        }
+        ensure(*pos < bytes.len(), "truncated HDR header")?;
+        let line = std::str::from_utf8(&bytes[start..*pos])
+            .map_err(|_| Error("invalid UTF-8 in HDR header".into()))?
+            .trim_end_matches('\r')
+            .to_owned();
+        *pos += 1;
+        Ok(line)
+    };
+    let magic = read_line(&mut pos)?;
+    ensure(
+        magic.starts_with("#?RADIANCE") || magic.starts_with("#?RGBE"),
+        "invalid HDR signature",
+    )?;
+    loop {
+        let line = read_line(&mut pos)?;
+        if line.is_empty() {
+            break;
+        }
+    }
+    let res = read_line(&mut pos)?;
+    let parts: Vec<&str> = res.split_whitespace().collect();
+    ensure(parts.len() == 4, "invalid HDR resolution line")?;
+    let height: u32 = parts[1].parse().map_err(|_| Error("invalid HDR height".into()))?;
+    let width: u32 = parts[3].parse().map_err(|_| Error("invalid HDR width".into()))?;
+    ensure(width > 0 && height > 0 && width <= 8192 && height <= 4096, "HDR size out of bounds")?;
+
+    let mut pixels = vec![[0.0_f32; 4]; width as usize * height as usize];
+    let mut scanline = vec![0_u8; width as usize * 4];
+    for y in 0..height as usize {
+        ensure(pos + 4 <= bytes.len(), "truncated HDR scanline")?;
+        if bytes[pos] == 2 && bytes[pos + 1] == 2 && ((bytes[pos + 2] as u32) << 8 | bytes[pos + 3] as u32) == width {
+            pos += 4;
+            for ch in 0..4 {
+                let mut x = 0_usize;
+                while x < width as usize {
+                    ensure(pos < bytes.len(), "truncated HDR RLE")?;
+                    let code = bytes[pos];
+                    pos += 1;
+                    if code > 128 {
+                        let count = (code - 128) as usize;
+                        ensure(pos < bytes.len() && x + count <= width as usize, "invalid HDR RLE run")?;
+                        let val = bytes[pos];
+                        pos += 1;
+                        for k in 0..count {
+                            scanline[(x + k) * 4 + ch] = val;
+                        }
+                        x += count;
+                    } else {
+                        let count = code as usize;
+                        ensure(pos + count <= bytes.len() && x + count <= width as usize, "invalid HDR RLE literal")?;
+                        for k in 0..count {
+                            scanline[(x + k) * 4 + ch] = bytes[pos + k];
+                        }
+                        pos += count;
+                        x += count;
+                    }
+                }
+            }
+        } else {
+            let need = width as usize * 4;
+            ensure(pos + need <= bytes.len(), "truncated uncompressed HDR scanline")?;
+            scanline.copy_from_slice(&bytes[pos..pos + need]);
+            pos += need;
+        }
+        for x in 0..width as usize {
+            let r = scanline[x * 4];
+            let g = scanline[x * 4 + 1];
+            let b = scanline[x * 4 + 2];
+            let e = scanline[x * 4 + 3];
+            let rgb = if e == 0 {
+                [0.0, 0.0, 0.0]
+            } else {
+                let scale = 2.0_f32.powi(e as i32 - 128 - 8);
+                [
+                    (r as f32 + 0.5) * scale,
+                    (g as f32 + 0.5) * scale,
+                    (b as f32 + 0.5) * scale,
+                ]
+            };
+            pixels[y * width as usize + x] = [rgb[0], rgb[1], rgb[2], 1.0];
+        }
+    }
+    Ok((width, height, pixels))
+}
+
+/// Encodes linear RGBA32F pixels into a Radiance RGBE `.hdr` byte stream.
+pub fn encode_hdr_rgba32f(width: u32, height: u32, pixels: &[[f32; 4]]) -> Vec<u8> {
+    let mut out = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {height} +X {width}\n").into_bytes();
+    out.reserve(pixels.len() * 4);
+    for p in pixels {
+        let max_v = p[0].max(p[1]).max(p[2]);
+        if max_v < 1e-32 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let exp = max_v.log2().floor() as i32 + 1;
+            let scale = 2.0_f32.powi(8 - exp);
+            out.push((p[0] * scale).clamp(0.0, 255.0) as u8);
+            out.push((p[1] * scale).clamp(0.0, 255.0) as u8);
+            out.push((p[2] * scale).clamp(0.0, 255.0) as u8);
+            out.push((exp + 128).clamp(0, 255) as u8);
+        }
+    }
+    out
+}
+
+fn srgb_to_linear(v: u8) -> f32 {
+    let x = v as f32 / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(v: f32) -> u8 {
+    let x = v.clamp(0.0, 1.0);
+    let s = if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round() as u8
+}
+
+pub fn downsample_rgba8(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    srgb: bool,
+) -> Vec<u8> {
+    let mut dst = vec![0_u8; dw as usize * dh as usize * 4];
+    for y in 0..dh as usize {
+        let sy0 = (y * sh as usize / dh as usize).min(sh as usize - 1);
+        let sy1 = (((y + 1) * sh as usize).div_ceil(dh as usize)).min(sh as usize);
+        let sy1 = sy1.max(sy0 + 1);
+        for x in 0..dw as usize {
+            let sx0 = (x * sw as usize / dw as usize).min(sw as usize - 1);
+            let sx1 = (((x + 1) * sw as usize).div_ceil(dw as usize)).min(sw as usize);
+            let sx1 = sx1.max(sx0 + 1);
+            let mut acc = [0.0_f32; 4];
+            let mut cnt = 0.0_f32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let i = (sy * sw as usize + sx) * 4;
+                    if srgb {
+                        acc[0] += srgb_to_linear(src[i]);
+                        acc[1] += srgb_to_linear(src[i + 1]);
+                        acc[2] += srgb_to_linear(src[i + 2]);
+                    } else {
+                        acc[0] += src[i] as f32 / 255.0;
+                        acc[1] += src[i + 1] as f32 / 255.0;
+                        acc[2] += src[i + 2] as f32 / 255.0;
+                    }
+                    acc[3] += src[i + 3] as f32 / 255.0;
+                    cnt += 1.0;
+                }
+            }
+            let di = (y * dw as usize + x) * 4;
+            if srgb {
+                dst[di] = linear_to_srgb(acc[0] / cnt);
+                dst[di + 1] = linear_to_srgb(acc[1] / cnt);
+                dst[di + 2] = linear_to_srgb(acc[2] / cnt);
+            } else {
+                dst[di] = ((acc[0] / cnt).clamp(0.0, 1.0) * 255.0).round() as u8;
+                dst[di + 1] = ((acc[1] / cnt).clamp(0.0, 1.0) * 255.0).round() as u8;
+                dst[di + 2] = ((acc[2] / cnt).clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            dst[di + 3] = ((acc[3] / cnt).clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    dst
+}
+
+pub fn cook_texture_2d(
+    path: &str,
+    source_bytes: &[u8],
+    meta: &TextureMeta,
+    platform: CookPlatform,
+) -> Result<TextureAsset> {
+    let (mut w, mut h, mut rgba) = decode_image_rgba8(path, source_bytes)?;
+    let (mut format, max_size) = meta.effective_rule(platform);
+    // Keep color space consistent with format's sRGB variant when user toggles color_space.
+    format = align_format_color_space(format, meta.color_space);
+    let srgb = meta.color_space == ColorSpace::Srgb;
+    if max_size > 0 && (w > max_size || h > max_size) {
+        let scale = (max_size as f32 / w.max(h) as f32).min(1.0);
+        let nw = ((w as f32 * scale).round() as u32).max(1);
+        let nh = ((h as f32 * scale).round() as u32).max(1);
+        rgba = downsample_rgba8(&rgba, w, h, nw, nh, srgb);
+        w = nw;
+        h = nh;
+    }
+    let mut mips = Vec::new();
+    let mut cw = w;
+    let mut ch = h;
+    let mut current = rgba;
+    loop {
+        let data = compress_rgba8(&current, cw, ch, format)?;
+        mips.push(TextureMip {
+            width: cw,
+            height: ch,
+            data,
+        });
+        if !meta.generate_mips || (cw == 1 && ch == 1) {
+            break;
+        }
+        let nw = (cw / 2).max(1);
+        let nh = (ch / 2).max(1);
+        current = downsample_rgba8(&current, cw, ch, nw, nh, srgb);
+        cw = nw;
+        ch = nh;
+    }
+    let tex = TextureAsset {
+        width: w,
+        height: h,
+        layers: 1,
+        dimension: CookedTextureDimension::D2,
+        format,
+        sampler: meta.sampler,
+        mips,
+    };
+    tex.validate()?;
+    Ok(tex)
+}
+
+fn align_format_color_space(fmt: CookedPixelFormat, cs: ColorSpace) -> CookedPixelFormat {
+    match (fmt, cs) {
+        (CookedPixelFormat::Rgba8Unorm, ColorSpace::Srgb) => CookedPixelFormat::Rgba8UnormSrgb,
+        (CookedPixelFormat::Rgba8UnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Rgba8Unorm,
+        (CookedPixelFormat::Bc1RgbaUnorm, ColorSpace::Srgb) => CookedPixelFormat::Bc1RgbaUnormSrgb,
+        (CookedPixelFormat::Bc1RgbaUnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Bc1RgbaUnorm,
+        (CookedPixelFormat::Bc3RgbaUnorm, ColorSpace::Srgb) => CookedPixelFormat::Bc3RgbaUnormSrgb,
+        (CookedPixelFormat::Bc3RgbaUnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Bc3RgbaUnorm,
+        (CookedPixelFormat::Bc7RgbaUnorm, ColorSpace::Srgb) => CookedPixelFormat::Bc7RgbaUnormSrgb,
+        (CookedPixelFormat::Bc7RgbaUnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Bc7RgbaUnorm,
+        (CookedPixelFormat::Astc4x4Unorm, ColorSpace::Srgb) => CookedPixelFormat::Astc4x4UnormSrgb,
+        (CookedPixelFormat::Astc4x4UnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Astc4x4Unorm,
+        (CookedPixelFormat::Astc6x6Unorm, ColorSpace::Srgb) => CookedPixelFormat::Astc6x6UnormSrgb,
+        (CookedPixelFormat::Astc6x6UnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Astc6x6Unorm,
+        (other, _) => other,
+    }
+}

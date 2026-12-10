@@ -1,0 +1,617 @@
+use falx_runtime::{
+    fileloader::{
+        cooked::{
+            AlphaMode, AnimationClipAsset, AnimatorData, CameraData, EnvironmentData, LightData,
+            LightKind, MaterialAsset, MeshRendererData, SceneAsset, SceneEntityData, TrackProperty,
+            TransformTrack,
+        },
+        uid::{AssetUid, builtin_uids},
+    },
+    foundation::{CameraPose, Error, Result, Transform, ensure},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const ENGINE_PROJECT_VERSION: &str = "0.2";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ProjectManifest {
+    pub name: String,
+    #[serde(default = "default_engine_version")]
+    pub engine_version: String,
+    pub entry_scene: AssetUid,
+    #[serde(default)]
+    pub default_environment: Option<AssetUid>,
+}
+
+fn default_engine_version() -> String {
+    ENGINE_PROJECT_VERSION.to_owned()
+}
+
+impl ProjectManifest {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes).map_err(|e| Error(format!("project.toml: {e}")))?;
+        let manifest: Self =
+            toml::from_str(text).map_err(|e| Error(format!("project.toml: {e}")))?;
+        ensure(
+            !manifest.name.trim().is_empty() && manifest.name.len() <= 128,
+            "invalid project name",
+        )?;
+        ensure(
+            !manifest.entry_scene.is_nil(),
+            "project.toml entry_scene cannot be nil",
+        )?;
+        Ok(manifest)
+    }
+
+    pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
+        toml::to_string_pretty(self)
+            .map(String::into_bytes)
+            .map_err(|e| Error(format!("serialize project.toml: {e}")))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RenderSettings {
+    #[serde(default = "default_shadow_map_size")]
+    pub shadow_map_size: u32,
+    #[serde(default = "default_max_lights")]
+    pub max_lights: u32,
+    #[serde(default = "default_exposure")]
+    pub default_exposure: f32,
+    #[serde(default)]
+    pub pak_groups: BTreeMap<String, Vec<String>>,
+}
+
+fn default_shadow_map_size() -> u32 {
+    2048
+}
+fn default_max_lights() -> u32 {
+    8
+}
+fn default_exposure() -> f32 {
+    1.0
+}
+
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self {
+            shadow_map_size: default_shadow_map_size(),
+            max_lights: default_max_lights(),
+            default_exposure: default_exposure(),
+            pak_groups: BTreeMap::new(),
+        }
+    }
+}
+
+impl RenderSettings {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let text =
+            std::str::from_utf8(bytes).map_err(|e| Error(format!("settings/render.toml: {e}")))?;
+        let settings: Self =
+            toml::from_str(text).map_err(|e| Error(format!("settings/render.toml: {e}")))?;
+        ensure(
+            matches!(settings.shadow_map_size, 256 | 512 | 1024 | 2048 | 4096),
+            "shadow_map_size must be a power of two in [256, 4096]",
+        )?;
+        ensure(
+            (1..=16).contains(&settings.max_lights),
+            "max_lights must be in [1, 16]",
+        )?;
+        Ok(settings)
+    }
+
+    pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
+        toml::to_string_pretty(self)
+            .map(String::into_bytes)
+            .map_err(|e| Error(format!("serialize settings/render.toml: {e}")))
+    }
+}
+
+/// Native `.material.toml` authoring schema (no `.meta`, UID-only cross-asset references).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct MaterialToml {
+    pub uid: AssetUid,
+    #[serde(default = "builtin_uids::lit_shader")]
+    pub shader: AssetUid,
+    #[serde(default = "default_base_color")]
+    pub base_color: [f32; 4],
+    #[serde(default)]
+    pub emissive_factor: [f32; 3],
+    #[serde(default)]
+    pub metallic: f32,
+    #[serde(default = "default_roughness")]
+    pub roughness: f32,
+    #[serde(default = "default_one")]
+    pub normal_scale: f32,
+    #[serde(default = "default_one")]
+    pub occlusion_strength: f32,
+    #[serde(default)]
+    pub alpha_mode: AlphaMode,
+    #[serde(default = "default_roughness")]
+    pub alpha_cutoff: f32,
+    #[serde(default)]
+    pub double_sided: bool,
+    #[serde(default)]
+    pub base_color_texture: Option<AssetUid>,
+    #[serde(default)]
+    pub normal_texture: Option<AssetUid>,
+    #[serde(default)]
+    pub metallic_roughness_texture: Option<AssetUid>,
+    #[serde(default)]
+    pub occlusion_texture: Option<AssetUid>,
+    #[serde(default)]
+    pub emissive_texture: Option<AssetUid>,
+}
+
+fn default_base_color() -> [f32; 4] {
+    [1.0, 1.0, 1.0, 1.0]
+}
+fn default_roughness() -> f32 {
+    0.5
+}
+fn default_one() -> f32 {
+    1.0
+}
+
+impl MaterialToml {
+    pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes).map_err(|e| Error(format!("{path}: {e}")))?;
+        let parsed: Self = toml::from_str(text).map_err(|e| Error(format!("{path}: {e}")))?;
+        ensure(!parsed.uid.is_nil(), &format!("{path}: uid cannot be nil"))?;
+        Ok(parsed)
+    }
+
+    pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
+        toml::to_string_pretty(self)
+            .map(String::into_bytes)
+            .map_err(|e| Error(format!("serialize material.toml: {e}")))
+    }
+
+    pub fn to_cooked(&self) -> Result<MaterialAsset> {
+        let asset = MaterialAsset {
+            shader: self.shader,
+            base_color: self.base_color,
+            emissive_factor: self.emissive_factor,
+            metallic: self.metallic,
+            roughness: self.roughness,
+            normal_scale: self.normal_scale,
+            occlusion_strength: self.occlusion_strength,
+            alpha_mode: self.alpha_mode,
+            alpha_cutoff: self.alpha_cutoff,
+            double_sided: self.double_sided,
+            base_color_texture: self.base_color_texture,
+            normal_texture: self.normal_texture,
+            metallic_roughness_texture: self.metallic_roughness_texture,
+            occlusion_texture: self.occlusion_texture,
+            emissive_texture: self.emissive_texture,
+        };
+        asset.validate()?;
+        Ok(asset)
+    }
+
+    pub fn from_cooked(uid: AssetUid, asset: &MaterialAsset) -> Self {
+        Self {
+            uid,
+            shader: asset.shader,
+            base_color: asset.base_color,
+            emissive_factor: asset.emissive_factor,
+            metallic: asset.metallic,
+            roughness: asset.roughness,
+            normal_scale: asset.normal_scale,
+            occlusion_strength: asset.occlusion_strength,
+            alpha_mode: asset.alpha_mode,
+            alpha_cutoff: asset.alpha_cutoff,
+            double_sided: asset.double_sided,
+            base_color_texture: asset.base_color_texture,
+            normal_texture: asset.normal_texture,
+            metallic_roughness_texture: asset.metallic_roughness_texture,
+            occlusion_texture: asset.occlusion_texture,
+            emissive_texture: asset.emissive_texture,
+        }
+    }
+
+    pub fn referenced_uids(&self) -> Vec<AssetUid> {
+        let mut out = vec![self.shader];
+        for uid in [
+            self.base_color_texture,
+            self.normal_texture,
+            self.metallic_roughness_texture,
+            self.occlusion_texture,
+            self.emissive_texture,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.push(uid);
+        }
+        out
+    }
+}
+
+/// Native `.anim.toml` authoring schema (no `.meta`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AnimationToml {
+    pub uid: AssetUid,
+    pub name: String,
+    pub duration: f32,
+    #[serde(default = "default_true")]
+    pub looping: bool,
+    #[serde(default)]
+    pub tracks: Vec<AnimationTrackToml>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AnimationTrackToml {
+    pub target_node: String,
+    pub property: TrackProperty,
+    pub times: Vec<f32>,
+    pub values: Vec<[f32; 4]>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl AnimationToml {
+    pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes).map_err(|e| Error(format!("{path}: {e}")))?;
+        let parsed: Self = toml::from_str(text).map_err(|e| Error(format!("{path}: {e}")))?;
+        ensure(!parsed.uid.is_nil(), &format!("{path}: uid cannot be nil"))?;
+        Ok(parsed)
+    }
+
+    pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
+        toml::to_string_pretty(self)
+            .map(String::into_bytes)
+            .map_err(|e| Error(format!("serialize anim.toml: {e}")))
+    }
+
+    pub fn to_cooked(&self) -> Result<AnimationClipAsset> {
+        let clip = AnimationClipAsset {
+            name: self.name.clone(),
+            duration: self.duration,
+            looping: self.looping,
+            tracks: self
+                .tracks
+                .iter()
+                .map(|t| TransformTrack {
+                    target_node: t.target_node.clone(),
+                    property: t.property,
+                    times: t.times.clone(),
+                    values: t.values.clone(),
+                })
+                .collect(),
+        };
+        clip.validate()?;
+        Ok(clip)
+    }
+
+    pub fn from_cooked(uid: AssetUid, clip: &AnimationClipAsset) -> Self {
+        Self {
+            uid,
+            name: clip.name.clone(),
+            duration: clip.duration,
+            looping: clip.looping,
+            tracks: clip
+                .tracks
+                .iter()
+                .map(|t| AnimationTrackToml {
+                    target_node: t.target_node.clone(),
+                    property: t.property,
+                    times: t.times.clone(),
+                    values: t.values.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Native `.scene.toml` authoring schema (no `.meta`, UID-only cross-asset references).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SceneToml {
+    pub uid: AssetUid,
+    pub name: String,
+    #[serde(default)]
+    pub entities: Vec<SceneEntityToml>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SceneEntityToml {
+    pub id: u32,
+    #[serde(default)]
+    pub parent: Option<u32>,
+    pub name: String,
+    #[serde(default)]
+    pub position: [f32; 3],
+    #[serde(default)]
+    pub rotation: [f32; 3],
+    #[serde(default = "default_scale")]
+    pub scale: [f32; 3],
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub mesh_renderer: Option<MeshRendererToml>,
+    #[serde(default)]
+    pub light: Option<LightToml>,
+    #[serde(default)]
+    pub camera: Option<CameraToml>,
+    #[serde(default)]
+    pub environment: Option<EnvironmentToml>,
+    #[serde(default)]
+    pub animator: Option<AnimatorToml>,
+}
+
+fn default_scale() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct MeshRendererToml {
+    pub mesh: AssetUid,
+    #[serde(default)]
+    pub materials: Vec<Option<AssetUid>>,
+    #[serde(default = "default_true")]
+    pub cast_shadow: bool,
+    #[serde(default = "default_true")]
+    pub receive_shadow: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LightToml {
+    pub kind: LightKind,
+    #[serde(default = "default_light_color")]
+    pub color: [f32; 3],
+    #[serde(default = "default_light_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_light_range")]
+    pub range: f32,
+    #[serde(default = "default_inner_cone")]
+    pub inner_cone: f32,
+    #[serde(default = "default_outer_cone")]
+    pub outer_cone: f32,
+    #[serde(default = "default_true")]
+    pub cast_shadow: bool,
+    #[serde(default = "default_shadow_bias")]
+    pub shadow_bias: f32,
+}
+
+fn default_light_color() -> [f32; 3] {
+    [1.0, 0.96, 0.9]
+}
+fn default_light_intensity() -> f32 {
+    3.0
+}
+fn default_light_range() -> f32 {
+    20.0
+}
+fn default_inner_cone() -> f32 {
+    0.4
+}
+fn default_outer_cone() -> f32 {
+    0.6
+}
+fn default_shadow_bias() -> f32 {
+    0.002
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CameraToml {
+    pub eye: [f32; 3],
+    pub look_at: [f32; 3],
+    #[serde(default = "default_fov")]
+    pub fov_y: f32,
+    #[serde(default = "default_near")]
+    pub near: f32,
+    #[serde(default = "default_far")]
+    pub far: f32,
+    #[serde(default = "default_true")]
+    pub is_main: bool,
+    #[serde(default = "default_one")]
+    pub exposure: f32,
+}
+
+fn default_fov() -> f32 {
+    std::f32::consts::FRAC_PI_4
+}
+fn default_near() -> f32 {
+    0.1
+}
+fn default_far() -> f32 {
+    200.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct EnvironmentToml {
+    #[serde(default)]
+    pub ibl: Option<AssetUid>,
+    #[serde(default = "default_one")]
+    pub skybox_intensity: f32,
+    #[serde(default = "default_one")]
+    pub ibl_intensity: f32,
+    #[serde(default = "default_ambient_color")]
+    pub ambient_color: [f32; 3],
+    #[serde(default = "default_ambient_intensity")]
+    pub ambient_intensity: f32,
+}
+
+fn default_ambient_color() -> [f32; 3] {
+    [0.15, 0.18, 0.24]
+}
+fn default_ambient_intensity() -> f32 {
+    0.25
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AnimatorToml {
+    pub clip: AssetUid,
+    #[serde(default = "default_one")]
+    pub speed: f32,
+    #[serde(default = "default_true")]
+    pub playing: bool,
+    #[serde(default = "default_true")]
+    pub looping: bool,
+}
+
+impl SceneToml {
+    pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes).map_err(|e| Error(format!("{path}: {e}")))?;
+        let parsed: Self = toml::from_str(text).map_err(|e| Error(format!("{path}: {e}")))?;
+        ensure(!parsed.uid.is_nil(), &format!("{path}: uid cannot be nil"))?;
+        Ok(parsed)
+    }
+
+    pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
+        toml::to_string_pretty(self)
+            .map(String::into_bytes)
+            .map_err(|e| Error(format!("serialize scene.toml: {e}")))
+    }
+
+    pub fn to_cooked(&self) -> Result<SceneAsset> {
+        let scene = SceneAsset {
+            name: self.name.clone(),
+            entities: self
+                .entities
+                .iter()
+                .map(|e| SceneEntityData {
+                    id: e.id,
+                    parent: e.parent,
+                    name: e.name.clone(),
+                    transform: Transform {
+                        translation: e.position,
+                        rotation: e.rotation,
+                        scale: e.scale,
+                    },
+                    visible: e.visible,
+                    mesh_renderer: e.mesh_renderer.as_ref().map(|mr| MeshRendererData {
+                        mesh: mr.mesh,
+                        materials: mr.materials.clone(),
+                        cast_shadow: mr.cast_shadow,
+                        receive_shadow: mr.receive_shadow,
+                    }),
+                    light: e.light.as_ref().map(|l| LightData {
+                        kind: l.kind,
+                        color: l.color,
+                        intensity: l.intensity,
+                        range: l.range,
+                        inner_cone: l.inner_cone,
+                        outer_cone: l.outer_cone,
+                        cast_shadow: l.cast_shadow,
+                        shadow_bias: l.shadow_bias,
+                    }),
+                    camera: e.camera.as_ref().map(|c| CameraData {
+                        pose: CameraPose {
+                            eye: c.eye,
+                            look_at: c.look_at,
+                            fov_y: c.fov_y,
+                            near: c.near,
+                            far: c.far,
+                        },
+                        is_main: c.is_main,
+                        exposure: c.exposure,
+                    }),
+                    environment: e.environment.as_ref().map(|env| EnvironmentData {
+                        ibl: env.ibl,
+                        skybox_intensity: env.skybox_intensity,
+                        ibl_intensity: env.ibl_intensity,
+                        ambient_color: env.ambient_color,
+                        ambient_intensity: env.ambient_intensity,
+                    }),
+                    animator: e.animator.as_ref().map(|a| AnimatorData {
+                        clip: a.clip,
+                        speed: a.speed,
+                        playing: a.playing,
+                        looping: a.looping,
+                    }),
+                })
+                .collect(),
+        };
+        scene.validate()?;
+        Ok(scene)
+    }
+
+    pub fn from_cooked(uid: AssetUid, scene: &SceneAsset) -> Self {
+        Self {
+            uid,
+            name: scene.name.clone(),
+            entities: scene
+                .entities
+                .iter()
+                .map(|e| SceneEntityToml {
+                    id: e.id,
+                    parent: e.parent,
+                    name: e.name.clone(),
+                    position: e.transform.translation,
+                    rotation: e.transform.rotation,
+                    scale: e.transform.scale,
+                    visible: e.visible,
+                    mesh_renderer: e.mesh_renderer.as_ref().map(|mr| MeshRendererToml {
+                        mesh: mr.mesh,
+                        materials: mr.materials.clone(),
+                        cast_shadow: mr.cast_shadow,
+                        receive_shadow: mr.receive_shadow,
+                    }),
+                    light: e.light.as_ref().map(|l| LightToml {
+                        kind: l.kind,
+                        color: l.color,
+                        intensity: l.intensity,
+                        range: l.range,
+                        inner_cone: l.inner_cone,
+                        outer_cone: l.outer_cone,
+                        cast_shadow: l.cast_shadow,
+                        shadow_bias: l.shadow_bias,
+                    }),
+                    camera: e.camera.as_ref().map(|c| CameraToml {
+                        eye: c.pose.eye,
+                        look_at: c.pose.look_at,
+                        fov_y: c.pose.fov_y,
+                        near: c.pose.near,
+                        far: c.pose.far,
+                        is_main: c.is_main,
+                        exposure: c.exposure,
+                    }),
+                    environment: e.environment.as_ref().map(|env| EnvironmentToml {
+                        ibl: env.ibl,
+                        skybox_intensity: env.skybox_intensity,
+                        ibl_intensity: env.ibl_intensity,
+                        ambient_color: env.ambient_color,
+                        ambient_intensity: env.ambient_intensity,
+                    }),
+                    animator: e.animator.as_ref().map(|a| AnimatorToml {
+                        clip: a.clip,
+                        speed: a.speed,
+                        playing: a.playing,
+                        looping: a.looping,
+                    }),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn referenced_uids(&self) -> Vec<AssetUid> {
+        let mut out = Vec::new();
+        for e in &self.entities {
+            if let Some(mr) = &e.mesh_renderer {
+                out.push(mr.mesh);
+                for m in mr.materials.iter().flatten() {
+                    out.push(*m);
+                }
+            }
+            if let Some(env) = &e.environment
+                && let Some(ibl) = env.ibl
+            {
+                out.push(ibl);
+            }
+            if let Some(a) = &e.animator {
+                out.push(a.clip);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShaderUidHeader {
+    #[serde(default)]
+    pub uid: Option<AssetUid>,
+}

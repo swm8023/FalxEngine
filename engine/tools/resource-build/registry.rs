@@ -1,0 +1,427 @@
+use crate::import_gltf::import_gltf;
+use crate::meta::{AssetMeta, MetaKind, SubAssetMeta};
+use crate::project::{AnimationToml, MaterialToml, SceneToml, ShaderUidHeader};
+use falx_runtime::{
+    fileloader::uid::{AssetIndex, AssetUid, PackagePath, ResourceKind, builtin_uids},
+    foundation::{
+        Error, Result,
+        binary::{hex_encode, sha256},
+        ensure,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AssetRecord {
+    pub uid: AssetUid,
+    pub package_path: PackagePath,
+    pub kind: ResourceKind,
+    pub source_file: String,
+    #[serde(default)]
+    pub meta_file: Option<String>,
+    #[serde(default)]
+    pub sub_name: Option<String>,
+    #[serde(default)]
+    pub sub_index: Option<u32>,
+    pub source_hash: String,
+    #[serde(default)]
+    pub is_builtin: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AssetRegistry {
+    pub records: BTreeMap<AssetUid, AssetRecord>,
+    pub path_to_uid: BTreeMap<String, AssetUid>,
+}
+
+impl AssetRegistry {
+    pub fn insert(&mut self, record: AssetRecord) -> Result<()> {
+        if let Some(existing) = self.path_to_uid.get(record.package_path.as_str()) {
+            ensure(
+                *existing == record.uid,
+                &format!(
+                    "package path collision: {} already bound to {}",
+                    record.package_path, existing
+                ),
+            )?;
+        }
+        if let Some(old) = self.records.insert(record.uid, record.clone())
+            && old.package_path != record.package_path
+        {
+            self.path_to_uid.remove(old.package_path.as_str());
+        }
+        self.path_to_uid
+            .insert(record.package_path.as_str().to_owned(), record.uid);
+        Ok(())
+    }
+
+    pub fn get(&self, uid: AssetUid) -> Option<&AssetRecord> {
+        self.records.get(&uid)
+    }
+
+    pub fn resolve_path(&self, path: &str) -> Option<AssetUid> {
+        self.path_to_uid.get(path).copied()
+    }
+
+    pub fn to_asset_index(&self) -> Result<AssetIndex> {
+        let mut idx = AssetIndex::default();
+        for rec in self.records.values() {
+            idx.insert(rec.package_path.clone(), rec.uid, rec.kind)?;
+        }
+        Ok(idx)
+    }
+
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec_pretty(self).map_err(|e| Error(format!("serialize registry.json: {e}")))
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice(bytes).map_err(|e| Error(format!("parse registry.json: {e}")))
+    }
+
+    pub fn register_builtins(&mut self) -> Result<()> {
+        let builtins = [
+            ("/engine/shaders/lit", builtin_uids::lit_shader(), ResourceKind::ShaderLibrary),
+            (
+                "/engine/shaders/shadow",
+                builtin_uids::shadow_shader(),
+                ResourceKind::ShaderLibrary,
+            ),
+            (
+                "/engine/shaders/skybox",
+                builtin_uids::skybox_shader(),
+                ResourceKind::ShaderLibrary,
+            ),
+            (
+                "/engine/shaders/tone-map",
+                builtin_uids::tone_map_shader(),
+                ResourceKind::ShaderLibrary,
+            ),
+            (
+                "/engine/materials/default",
+                builtin_uids::default_material(),
+                ResourceKind::Material,
+            ),
+            ("/engine/meshes/cube", builtin_uids::cube_mesh(), ResourceKind::Mesh),
+            ("/engine/meshes/plane", builtin_uids::plane_mesh(), ResourceKind::Mesh),
+            ("/engine/meshes/sphere", builtin_uids::sphere_mesh(), ResourceKind::Mesh),
+        ];
+        for (path, uid, kind) in builtins {
+            self.insert(AssetRecord {
+                uid,
+                package_path: PackagePath::parse(path)?,
+                kind,
+                source_file: path.to_owned(),
+                meta_file: None,
+                sub_name: None,
+                sub_index: None,
+                source_hash: "builtin-v1".into(),
+                is_builtin: true,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Scans a directory workspace (`files` map keyed by forward-slash relative path from `<ProjectRoot>`).
+/// - Freely traverses `assets/` (ignoring `scripts/`, `.falx/`, `settings/`, `project.toml`, dotfiles).
+/// - Native TOML assets (`.scene.toml`, `.material.toml`, `.shader.toml`, `.anim.toml`) never create `.meta`.
+/// - External raw sources (`.png`, `.jpg`, `.jpeg`, `.hdr`, `.glb`, `.gltf`) auto-generate `.meta` if absent.
+/// - Returns `(AssetRegistry, newly_generated_meta_paths)`.
+pub fn scan_workspace(files: &mut BTreeMap<String, Vec<u8>>) -> Result<(AssetRegistry, Vec<String>)> {
+    let mut registry = AssetRegistry::default();
+    registry.register_builtins()?;
+    let mut created_metas = Vec::new();
+
+    let asset_paths: Vec<String> = files
+        .keys()
+        .filter(|p| p.starts_with("assets/") && !p.ends_with(".meta") && !is_hidden_path(p))
+        .cloned()
+        .collect();
+
+    for rel_path in asset_paths {
+        let lower = rel_path.to_ascii_lowercase();
+        if lower.ends_with(".wesl") || lower.ends_with(".bin") {
+            // Shader module source or glTF external binary buffer — referenced by sibling manifest.
+            continue;
+        }
+        let source_bytes = files[&rel_path].clone();
+        let source_hash = hex_encode(&sha256(&source_bytes)[..16]);
+
+        if lower.ends_with(".scene.toml") {
+            let scene = SceneToml::parse(&rel_path, &source_bytes)?;
+            let pkg = source_to_package_path(&rel_path, ".scene.toml")?;
+            registry.insert(AssetRecord {
+                uid: scene.uid,
+                package_path: pkg,
+                kind: ResourceKind::Scene,
+                source_file: rel_path,
+                meta_file: None,
+                sub_name: None,
+                sub_index: None,
+                source_hash,
+                is_builtin: false,
+            })?;
+        } else if lower.ends_with(".material.toml") {
+            let mat = MaterialToml::parse(&rel_path, &source_bytes)?;
+            let pkg = source_to_package_path(&rel_path, ".material.toml")?;
+            registry.insert(AssetRecord {
+                uid: mat.uid,
+                package_path: pkg,
+                kind: ResourceKind::Material,
+                source_file: rel_path,
+                meta_file: None,
+                sub_name: None,
+                sub_index: None,
+                source_hash,
+                is_builtin: false,
+            })?;
+        } else if lower.ends_with(".anim.toml") {
+            let anim = AnimationToml::parse(&rel_path, &source_bytes)?;
+            let pkg = source_to_package_path(&rel_path, ".anim.toml")?;
+            registry.insert(AssetRecord {
+                uid: anim.uid,
+                package_path: pkg,
+                kind: ResourceKind::AnimationClip,
+                source_file: rel_path,
+                meta_file: None,
+                sub_name: None,
+                sub_index: None,
+                source_hash,
+                is_builtin: false,
+            })?;
+        } else if lower.ends_with(".shader.toml") {
+            let text = std::str::from_utf8(&source_bytes)
+                .map_err(|e| Error(format!("{rel_path}: {e}")))?;
+            let header: ShaderUidHeader =
+                toml::from_str(text).map_err(|e| Error(format!("{rel_path}: {e}")))?;
+            let pkg = source_to_package_path(&rel_path, ".shader.toml")?;
+            let uid = header
+                .uid
+                .unwrap_or_else(|| AssetUid::deterministic("falx.shader", pkg.as_str()));
+            registry.insert(AssetRecord {
+                uid,
+                package_path: pkg,
+                kind: ResourceKind::ShaderLibrary,
+                source_file: rel_path,
+                meta_file: None,
+                sub_name: None,
+                sub_index: None,
+                source_hash,
+                is_builtin: false,
+            })?;
+        } else if let Some((ext, meta_kind)) = classify_external_source(&lower) {
+            let pkg = source_to_package_path(&rel_path, ext)?;
+            let meta_path = format!("{rel_path}.meta");
+            let meta = if let Some(meta_bytes) = files.get(&meta_path) {
+                AssetMeta::parse(&meta_path, meta_bytes)?
+            } else {
+                let uid = AssetUid::deterministic("falx.asset", &format!("{rel_path}:{source_hash}"));
+                let generated = match meta_kind {
+                    MetaKind::Texture => AssetMeta::new_texture(uid, &rel_path),
+                    MetaKind::Hdri => AssetMeta::new_hdri(uid),
+                    MetaKind::Model => {
+                        let imported = import_gltf(
+                            &rel_path,
+                            &source_bytes,
+                            1.0,
+                            true,
+                            &|ext_path| files.get(ext_path).cloned(),
+                        )?;
+                        let subs = build_model_sub_assets(uid, &imported);
+                        AssetMeta::new_model(uid, subs)
+                    }
+                };
+                files.insert(meta_path.clone(), generated.to_toml_bytes()?);
+                created_metas.push(meta_path.clone());
+                generated
+            };
+
+            match meta.kind {
+                MetaKind::Texture => {
+                    registry.insert(AssetRecord {
+                        uid: meta.uid,
+                        package_path: pkg,
+                        kind: ResourceKind::Texture,
+                        source_file: rel_path,
+                        meta_file: Some(meta_path),
+                        sub_name: None,
+                        sub_index: None,
+                        source_hash,
+                        is_builtin: false,
+                    })?;
+                }
+                MetaKind::Hdri => {
+                    registry.insert(AssetRecord {
+                        uid: meta.uid,
+                        package_path: pkg,
+                        kind: ResourceKind::Ibl,
+                        source_file: rel_path,
+                        meta_file: Some(meta_path),
+                        sub_name: None,
+                        sub_index: None,
+                        source_hash,
+                        is_builtin: false,
+                    })?;
+                }
+                MetaKind::Model => {
+                    // Register main model UID as Mesh (primary mesh / model root) and every sub-asset as `/assets/.../model.sub`.
+                    registry.insert(AssetRecord {
+                        uid: meta.uid,
+                        package_path: pkg.clone(),
+                        kind: ResourceKind::Mesh,
+                        source_file: rel_path.clone(),
+                        meta_file: Some(meta_path.clone()),
+                        sub_name: None,
+                        sub_index: Some(0),
+                        source_hash: source_hash.clone(),
+                        is_builtin: false,
+                    })?;
+                    if let Some(model_meta) = &meta.model {
+                        for sub in &model_meta.sub_assets {
+                            let sub_pkg = pkg.with_sub(&sub.sub_name)?;
+                            registry.insert(AssetRecord {
+                                uid: sub.uid,
+                                package_path: sub_pkg,
+                                kind: sub.kind,
+                                source_file: rel_path.clone(),
+                                meta_file: Some(meta_path.clone()),
+                                sub_name: Some(sub.sub_name.clone()),
+                                sub_index: Some(sub.source_index),
+                                source_hash: source_hash.clone(),
+                                is_builtin: false,
+                            })?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((registry, created_metas))
+}
+
+/// Finds all authoring files in `files` that reference `target_uid` (for safe delete warnings).
+pub fn find_referencers(files: &BTreeMap<String, Vec<u8>>, target_uid: AssetUid) -> Vec<String> {
+    let mut out = Vec::new();
+    for (path, bytes) in files {
+        if !path.starts_with("assets/") && path != "project.toml" {
+            continue;
+        }
+        let lower = path.to_ascii_lowercase();
+        let matched = if path == "project.toml" {
+            crate::project::ProjectManifest::parse(bytes)
+                .is_ok_and(|m| m.entry_scene == target_uid || m.default_environment == Some(target_uid))
+        } else if lower.ends_with(".scene.toml") {
+            SceneToml::parse(path, bytes)
+                .is_ok_and(|s| s.referenced_uids().contains(&target_uid))
+        } else if lower.ends_with(".material.toml") {
+            MaterialToml::parse(path, bytes)
+                .is_ok_and(|m| m.referenced_uids().contains(&target_uid))
+        } else if lower.ends_with(".meta") {
+            AssetMeta::parse(path, bytes).is_ok_and(|m| {
+                m.model.as_ref().is_some_and(|mm| {
+                    mm.material_overrides.values().any(|u| *u == target_uid)
+                })
+            })
+        } else {
+            false
+        };
+        if matched {
+            out.push(path.clone());
+        }
+    }
+    out
+}
+
+fn build_model_sub_assets(
+    model_uid: AssetUid,
+    imported: &crate::import_gltf::ImportedGltf,
+) -> Vec<SubAssetMeta> {
+    let mut subs = Vec::new();
+    let mut used_names = BTreeSet::new();
+    let mut unique = |base: &str| -> String {
+        if used_names.insert(base.to_owned()) {
+            return base.to_owned();
+        }
+        for n in 1..1000 {
+            let cand = format!("{base}_{n}");
+            if used_names.insert(cand.clone()) {
+                return cand;
+            }
+        }
+        format!("{base}_x")
+    };
+    let ns = model_uid.to_canonical();
+    for (i, mesh) in imported.meshes.iter().enumerate() {
+        let sub_name = unique(&mesh.name);
+        subs.push(SubAssetMeta {
+            uid: AssetUid::deterministic(&ns, &format!("mesh:{i}:{sub_name}")),
+            sub_name,
+            kind: ResourceKind::Mesh,
+            source_index: i as u32,
+            extracted_to: None,
+        });
+    }
+    for (i, mat) in imported.materials.iter().enumerate() {
+        let sub_name = unique(&mat.name);
+        subs.push(SubAssetMeta {
+            uid: AssetUid::deterministic(&ns, &format!("mat:{i}:{sub_name}")),
+            sub_name,
+            kind: ResourceKind::Material,
+            source_index: i as u32,
+            extracted_to: None,
+        });
+    }
+    for (i, img) in imported.images.iter().enumerate() {
+        let sub_name = unique(&img.name);
+        subs.push(SubAssetMeta {
+            uid: AssetUid::deterministic(&ns, &format!("tex:{i}:{sub_name}")),
+            sub_name,
+            kind: ResourceKind::Texture,
+            source_index: i as u32,
+            extracted_to: None,
+        });
+    }
+    for (i, anim) in imported.animations.iter().enumerate() {
+        let sub_name = unique(&anim.name);
+        subs.push(SubAssetMeta {
+            uid: AssetUid::deterministic(&ns, &format!("anim:{i}:{sub_name}")),
+            sub_name,
+            kind: ResourceKind::AnimationClip,
+            source_index: i as u32,
+            extracted_to: None,
+        });
+    }
+    subs
+}
+
+fn classify_external_source(lower_path: &str) -> Option<(&'static str, MetaKind)> {
+    if lower_path.ends_with(".png") {
+        Some((".png", MetaKind::Texture))
+    } else if lower_path.ends_with(".jpg") {
+        Some((".jpg", MetaKind::Texture))
+    } else if lower_path.ends_with(".jpeg") {
+        Some((".jpeg", MetaKind::Texture))
+    } else if lower_path.ends_with(".hdr") {
+        Some((".hdr", MetaKind::Hdri))
+    } else if lower_path.ends_with(".glb") {
+        Some((".glb", MetaKind::Model))
+    } else if lower_path.ends_with(".gltf") {
+        Some((".gltf", MetaKind::Model))
+    } else {
+        None
+    }
+}
+
+pub fn source_to_package_path(rel_path: &str, suffix: &str) -> Result<PackagePath> {
+    let stripped = rel_path
+        .strip_suffix(suffix)
+        .ok_or_else(|| Error(format!("path {rel_path} missing suffix {suffix}")))?;
+    PackagePath::parse(&format!("/{stripped}"))
+}
+
+fn is_hidden_path(path: &str) -> bool {
+    path.split('/').any(|seg| seg.starts_with('.'))
+}

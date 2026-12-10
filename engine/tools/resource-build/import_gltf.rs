@@ -1,0 +1,1170 @@
+use base64::Engine as _;
+use falx_runtime::{
+    fileloader::{
+        cooked::{
+            AlphaMode, AnimationClipAsset, MaterialAsset, MeshAsset, MeshVertex, SubMesh,
+            TrackProperty, TransformTrack,
+        },
+        uid::{AssetUid, builtin_uids},
+    },
+    foundation::{Error, Result, Transform, ensure},
+};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug)]
+pub struct ImportedGltfMesh {
+    pub name: String,
+    pub mesh: MeshAsset,
+    pub material_slots: Vec<Option<usize>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportedGltfMaterial {
+    pub name: String,
+    pub material: MaterialAsset,
+    pub base_color_image: Option<usize>,
+    pub normal_image: Option<usize>,
+    pub metallic_roughness_image: Option<usize>,
+    pub occlusion_image: Option<usize>,
+    pub emissive_image: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportedGltfImage {
+    pub name: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportedGltfNode {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub transform: Transform,
+    pub mesh_index: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportedGltf {
+    pub meshes: Vec<ImportedGltfMesh>,
+    pub materials: Vec<ImportedGltfMaterial>,
+    pub images: Vec<ImportedGltfImage>,
+    pub animations: Vec<AnimationClipAsset>,
+    pub nodes: Vec<ImportedGltfNode>,
+}
+
+pub fn import_gltf(
+    source_path: &str,
+    bytes: &[u8],
+    scale: f32,
+    generate_tangents: bool,
+    resolve_external: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<ImportedGltf> {
+    let (json, glb_bin) = if bytes.len() >= 12 && &bytes[0..4] == b"glTF" {
+        parse_glb(bytes)?
+    } else {
+        let v: Value = serde_json::from_slice(bytes)
+            .map_err(|e| Error(format!("{source_path}: invalid glTF JSON: {e}")))?;
+        (v, None)
+    };
+
+    let parent_dir = source_path
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .unwrap_or("");
+
+    let buffers = load_buffers(&json, glb_bin.as_deref(), parent_dir, resolve_external)?;
+    let views = json["bufferViews"].as_array().cloned().unwrap_or_default();
+    let accessors = json["accessors"].as_array().cloned().unwrap_or_default();
+
+    // Load images
+    let mut images = Vec::new();
+    if let Some(img_arr) = json["images"].as_array() {
+        for (i, img) in img_arr.iter().enumerate() {
+            let name = sanitize_sub_name(
+                img["name"].as_str().unwrap_or(&format!("tex_{i}")),
+                &format!("tex_{i}"),
+            );
+            let mime = img["mimeType"].as_str().unwrap_or("image/png").to_owned();
+            let data = if let Some(bv_idx) = img["bufferView"].as_u64() {
+                slice_buffer_view(&buffers, &views, bv_idx as usize)?.to_vec()
+            } else if let Some(uri) = img["uri"].as_str() {
+                load_uri(uri, parent_dir, resolve_external)?
+            } else {
+                return Err(Error(format!("{source_path}: image {i} missing data")));
+            };
+            images.push(ImportedGltfImage {
+                name,
+                mime_type: mime,
+                bytes: data,
+            });
+        }
+    }
+
+    let textures = json["textures"].as_array().cloned().unwrap_or_default();
+    let texture_to_image = |tex_idx: Option<u64>| -> Option<usize> {
+        let idx = tex_idx? as usize;
+        textures.get(idx)?.get("source")?.as_u64().map(|v| v as usize)
+    };
+
+    // Load materials
+    let mut materials = Vec::new();
+    if let Some(mat_arr) = json["materials"].as_array() {
+        for (i, m) in mat_arr.iter().enumerate() {
+            let name = sanitize_sub_name(
+                m["name"].as_str().unwrap_or(&format!("mat_{i}")),
+                &format!("mat_{i}"),
+            );
+            let pbr = &m["pbrMetallicRoughness"];
+            let base_color = read_f32_array4(&pbr["baseColorFactor"]).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let metallic = pbr["metallicFactor"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+            let roughness = pbr["roughnessFactor"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+            let emissive_factor = read_f32_array3(&m["emissiveFactor"]).unwrap_or([0.0, 0.0, 0.0]);
+            let normal_scale = m["normalTexture"]["scale"].as_f64().unwrap_or(1.0).max(0.0) as f32;
+            let occlusion_strength = m["occlusionTexture"]["strength"]
+                .as_f64()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f32;
+            let alpha_mode = match m["alphaMode"].as_str().unwrap_or("OPAQUE") {
+                "MASK" => AlphaMode::Mask,
+                _ => AlphaMode::Opaque,
+            };
+            let alpha_cutoff = m["alphaCutoff"].as_f64().unwrap_or(0.5).clamp(0.0, 1.0) as f32;
+            let double_sided = m["doubleSided"].as_bool().unwrap_or(false);
+
+            let base_color_image = texture_to_image(pbr["baseColorTexture"]["index"].as_u64());
+            let metallic_roughness_image =
+                texture_to_image(pbr["metallicRoughnessTexture"]["index"].as_u64());
+            let normal_image = texture_to_image(m["normalTexture"]["index"].as_u64());
+            let occlusion_image = texture_to_image(m["occlusionTexture"]["index"].as_u64());
+            let emissive_image = texture_to_image(m["emissiveTexture"]["index"].as_u64());
+
+            materials.push(ImportedGltfMaterial {
+                name,
+                material: MaterialAsset {
+                    shader: builtin_uids::lit_shader(),
+                    base_color,
+                    emissive_factor,
+                    metallic,
+                    roughness,
+                    normal_scale,
+                    occlusion_strength,
+                    alpha_mode,
+                    alpha_cutoff,
+                    double_sided,
+                    base_color_texture: None,
+                    normal_texture: None,
+                    metallic_roughness_texture: None,
+                    occlusion_texture: None,
+                    emissive_texture: None,
+                },
+                base_color_image,
+                normal_image,
+                metallic_roughness_image,
+                occlusion_image,
+                emissive_image,
+            });
+        }
+    }
+
+    // Load meshes
+    let mut meshes = Vec::new();
+    if let Some(mesh_arr) = json["meshes"].as_array() {
+        for (mi, mesh_json) in mesh_arr.iter().enumerate() {
+            let mesh_name = sanitize_sub_name(
+                mesh_json["name"].as_str().unwrap_or(&format!("mesh_{mi}")),
+                &format!("mesh_{mi}"),
+            );
+            let prims = mesh_json["primitives"]
+                .as_array()
+                .ok_or_else(|| Error(format!("{source_path}: mesh {mi} missing primitives")))?;
+            let mut all_verts = Vec::new();
+            let mut all_indices = Vec::new();
+            let mut submeshes = Vec::new();
+            let mut material_slots = Vec::new();
+            let mut mesh_min = [f32::INFINITY; 3];
+            let mut mesh_max = [f32::NEG_INFINITY; 3];
+
+            for (pi, prim) in prims.iter().enumerate() {
+                let attrs = &prim["attributes"];
+                let pos_acc = attrs["POSITION"]
+                    .as_u64()
+                    .ok_or_else(|| Error(format!("{source_path}: primitive missing POSITION")))?
+                    as usize;
+                let mut positions = read_vec3_accessor(&buffers, &views, &accessors, pos_acc)?;
+                if (scale - 1.0).abs() > 1e-6 {
+                    for p in &mut positions {
+                        *p = [p[0] * scale, p[1] * scale, p[2] * scale];
+                    }
+                }
+                let vcount = positions.len();
+                let indices: Vec<u32> = if let Some(idx_acc) = prim["indices"].as_u64() {
+                    read_index_accessor(&buffers, &views, &accessors, idx_acc as usize)?
+                } else {
+                    (0..vcount as u32).collect()
+                };
+                let normals = if let Some(n_acc) = attrs["NORMAL"].as_u64() {
+                    read_vec3_accessor(&buffers, &views, &accessors, n_acc as usize)?
+                } else {
+                    compute_vertex_normals(&positions, &indices)
+                };
+                let uvs = if let Some(uv_acc) = attrs["TEXCOORD_0"].as_u64() {
+                    read_vec2_accessor(&buffers, &views, &accessors, uv_acc as usize)?
+                } else {
+                    vec![[0.0, 0.0]; vcount]
+                };
+                let tangents = if let Some(t_acc) = attrs["TANGENT"].as_u64() {
+                    read_vec4_accessor(&buffers, &views, &accessors, t_acc as usize)?
+                } else if generate_tangents {
+                    compute_vertex_tangents(&positions, &normals, &uvs, &indices)
+                } else {
+                    vec![[1.0, 0.0, 0.0, 1.0]; vcount]
+                };
+
+                let base_vertex = all_verts.len() as u32;
+                let first_index = all_indices.len() as u32;
+                let mut s_min = [f32::INFINITY; 3];
+                let mut s_max = [f32::NEG_INFINITY; 3];
+                for (i, &p) in positions.iter().enumerate() {
+                    for k in 0..3 {
+                        s_min[k] = s_min[k].min(p[k]);
+                        s_max[k] = s_max[k].max(p[k]);
+                        mesh_min[k] = mesh_min[k].min(p[k]);
+                        mesh_max[k] = mesh_max[k].max(p[k]);
+                    }
+                    all_verts.push(MeshVertex {
+                        position: p,
+                        normal: *normals.get(i).unwrap_or(&[0.0, 1.0, 0.0]),
+                        tangent: *tangents.get(i).unwrap_or(&[1.0, 0.0, 0.0, 1.0]),
+                        uv: *uvs.get(i).unwrap_or(&[0.0, 0.0]),
+                    });
+                }
+                for idx in &indices {
+                    all_indices.push(base_vertex + *idx);
+                }
+                let mat_slot = prim["material"].as_u64().map(|v| v as usize);
+                material_slots.push(mat_slot);
+                submeshes.push(SubMesh {
+                    name: format!("slot_{pi}"),
+                    first_index,
+                    index_count: indices.len() as u32,
+                    base_vertex: 0,
+                    default_material: None,
+                    aabb_min: s_min,
+                    aabb_max: s_max,
+                });
+            }
+
+            let mesh = MeshAsset {
+                vertices: all_verts,
+                indices: all_indices,
+                submeshes,
+                aabb_min: mesh_min,
+                aabb_max: mesh_max,
+            };
+            mesh.validate()?;
+            meshes.push(ImportedGltfMesh {
+                name: mesh_name,
+                mesh,
+                material_slots,
+            });
+        }
+    }
+
+    // Load nodes & parent links
+    let mut nodes = Vec::new();
+    let mut node_parents: BTreeMap<usize, usize> = BTreeMap::new();
+    if let Some(node_arr) = json["nodes"].as_array() {
+        for (i, n) in node_arr.iter().enumerate() {
+            if let Some(children) = n["children"].as_array() {
+                for ch in children {
+                    if let Some(ci) = ch.as_u64() {
+                        node_parents.insert(ci as usize, i);
+                    }
+                }
+            }
+        }
+        for (i, n) in node_arr.iter().enumerate() {
+            let name = n["name"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Node_{i}"));
+            let transform = read_node_transform(n, scale);
+            let mesh_index = n["mesh"].as_u64().map(|v| v as usize);
+            nodes.push(ImportedGltfNode {
+                name,
+                parent: node_parents.get(&i).copied(),
+                transform,
+                mesh_index,
+            });
+        }
+    }
+
+    // Load TRS node animations
+    let mut animations = Vec::new();
+    if let Some(anim_arr) = json["animations"].as_array() {
+        for (ai, anim) in anim_arr.iter().enumerate() {
+            let name = sanitize_sub_name(
+                anim["name"].as_str().unwrap_or(&format!("anim_{ai}")),
+                &format!("anim_{ai}"),
+            );
+            let samplers = anim["samplers"].as_array().cloned().unwrap_or_default();
+            let channels = anim["channels"].as_array().cloned().unwrap_or_default();
+            let mut tracks = Vec::new();
+            let mut duration = 0.0_f32;
+            for ch in &channels {
+                let Some(sampler_idx) = ch["sampler"].as_u64().map(|v| v as usize) else {
+                    continue;
+                };
+                let Some(target_node_idx) = ch["target"]["node"].as_u64().map(|v| v as usize)
+                else {
+                    continue;
+                };
+                let Some(path) = ch["target"]["path"].as_str() else {
+                    continue;
+                };
+                let Some(sampler) = samplers.get(sampler_idx) else {
+                    continue;
+                };
+                let Some(in_acc) = sampler["input"].as_u64().map(|v| v as usize) else {
+                    continue;
+                };
+                let Some(out_acc) = sampler["output"].as_u64().map(|v| v as usize) else {
+                    continue;
+                };
+                let times = read_f32_accessor(&buffers, &views, &accessors, in_acc)?;
+                if let Some(&max_t) = times.last() {
+                    duration = duration.max(max_t);
+                }
+                let node_name = nodes
+                    .get(target_node_idx)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| format!("Node_{target_node_idx}"));
+                let (property, values) = match path {
+                    "translation" => {
+                        let v3 = read_vec3_accessor(&buffers, &views, &accessors, out_acc)?;
+                        (
+                            TrackProperty::Translation,
+                            v3.into_iter()
+                                .map(|v| [v[0] * scale, v[1] * scale, v[2] * scale, 0.0])
+                                .collect(),
+                        )
+                    }
+                    "rotation" => {
+                        let v4 = read_vec4_accessor(&buffers, &views, &accessors, out_acc)?;
+                        (TrackProperty::RotationQuat, v4)
+                    }
+                    "scale" => {
+                        let v3 = read_vec3_accessor(&buffers, &views, &accessors, out_acc)?;
+                        (
+                            TrackProperty::Scale,
+                            v3.into_iter().map(|v| [v[0], v[1], v[2], 0.0]).collect(),
+                        )
+                    }
+                    _ => continue,
+                };
+                if !times.is_empty() && times.len() == values.len() {
+                    tracks.push(TransformTrack {
+                        target_node: node_name,
+                        property,
+                        times,
+                        values,
+                    });
+                }
+            }
+            if !tracks.is_empty() {
+                let clip = AnimationClipAsset {
+                    name,
+                    duration,
+                    looping: true,
+                    tracks,
+                };
+                clip.validate()?;
+                animations.push(clip);
+            }
+        }
+    }
+
+    Ok(ImportedGltf {
+        meshes,
+        materials,
+        images,
+        animations,
+        nodes,
+    })
+}
+
+pub fn sanitize_sub_name(raw: &str, fallback: &str) -> String {
+    let mut s = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            s.push(ch.to_ascii_lowercase());
+        } else if !s.ends_with('_') {
+            s.push('_');
+        }
+    }
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn parse_glb(bytes: &[u8]) -> Result<(Value, Option<Vec<u8>>)> {
+    ensure(bytes.len() >= 20, "truncated GLB header")?;
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    ensure(version == 2, "unsupported GLB version")?;
+    let total_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    ensure(total_len <= bytes.len(), "truncated GLB payload")?;
+    let mut pos = 12_usize;
+    let mut json_val: Option<Value> = None;
+    let mut bin_chunk: Option<Vec<u8>> = None;
+    while pos + 8 <= total_len {
+        let chunk_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let chunk_type = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+        pos += 8;
+        ensure(pos + chunk_len <= total_len, "truncated GLB chunk")?;
+        let data = &bytes[pos..pos + chunk_len];
+        pos += chunk_len;
+        if chunk_type == 0x4E4F_534A {
+            json_val = Some(
+                serde_json::from_slice(data)
+                    .map_err(|e| Error(format!("invalid GLB JSON chunk: {e}")))?,
+            );
+        } else if chunk_type == 0x004E_4942 {
+            bin_chunk = Some(data.to_vec());
+        }
+    }
+    let json = json_val.ok_or_else(|| Error("GLB missing JSON chunk".into()))?;
+    Ok((json, bin_chunk))
+}
+
+fn load_buffers(
+    json: &Value,
+    glb_bin: Option<&[u8]>,
+    parent_dir: &str,
+    resolve_external: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let Some(arr) = json["buffers"].as_array() else {
+        return Ok(out);
+    };
+    for (i, buf) in arr.iter().enumerate() {
+        if let Some(uri) = buf["uri"].as_str() {
+            out.push(load_uri(uri, parent_dir, resolve_external)?);
+        } else if i == 0
+            && let Some(bin) = glb_bin
+        {
+            out.push(bin.to_vec());
+        } else {
+            return Err(Error(format!("glTF buffer {i} has no uri or GLB bin chunk")));
+        }
+    }
+    Ok(out)
+}
+
+fn load_uri(
+    uri: &str,
+    parent_dir: &str,
+    resolve_external: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    if let Some(rest) = uri.strip_prefix("data:") {
+        let (_, b64) = rest
+            .split_once(";base64,")
+            .ok_or_else(|| Error("unsupported non-base64 data URI in glTF".into()))?;
+        return base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| Error(format!("invalid glTF base64 URI: {e}")));
+    }
+    let rel = if parent_dir.is_empty() {
+        uri.to_owned()
+    } else {
+        format!("{parent_dir}/{uri}")
+    };
+    resolve_external(&rel).ok_or_else(|| Error(format!("missing external glTF resource {rel}")))
+}
+
+fn slice_buffer_view<'a>(
+    buffers: &'a [Vec<u8>],
+    views: &[Value],
+    idx: usize,
+) -> Result<&'a [u8]> {
+    let view = views
+        .get(idx)
+        .ok_or_else(|| Error(format!("invalid bufferView {idx}")))?;
+    let buf_idx = view["buffer"].as_u64().unwrap_or(0) as usize;
+    let offset = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let length = view["byteLength"].as_u64().unwrap_or(0) as usize;
+    let buf = buffers
+        .get(buf_idx)
+        .ok_or_else(|| Error(format!("invalid buffer {buf_idx}")))?;
+    buf.get(offset..offset + length)
+        .ok_or_else(|| Error("bufferView range out of bounds".into()))
+}
+
+fn accessor_slice<'a>(
+    buffers: &'a [Vec<u8>],
+    views: &[Value],
+    accessors: &[Value],
+    idx: usize,
+) -> Result<(&'a [u8], usize, usize, u64)> {
+    let acc = accessors
+        .get(idx)
+        .ok_or_else(|| Error(format!("invalid accessor {idx}")))?;
+    let view_idx = acc["bufferView"]
+        .as_u64()
+        .ok_or_else(|| Error("accessor missing bufferView".into()))? as usize;
+    let view = &views[view_idx];
+    let base = slice_buffer_view(buffers, views, view_idx)?;
+    let acc_off = acc["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let count = acc["count"].as_u64().unwrap_or(0) as usize;
+    let comp_type = acc["componentType"].as_u64().unwrap_or(0);
+    let stride = view["byteStride"].as_u64().unwrap_or(0) as usize;
+    let data = base
+        .get(acc_off..)
+        .ok_or_else(|| Error("accessor byteOffset out of bounds".into()))?;
+    Ok((data, count, stride, comp_type))
+}
+
+fn read_f32_accessor(
+    buffers: &[Vec<u8>],
+    views: &[Value],
+    accessors: &[Value],
+    idx: usize,
+) -> Result<Vec<f32>> {
+    let (data, count, stride, comp) = accessor_slice(buffers, views, accessors, idx)?;
+    ensure(comp == 5126, "expected f32 accessor")?;
+    let step = if stride == 0 { 4 } else { stride };
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = i * step;
+        let b = data
+            .get(off..off + 4)
+            .ok_or_else(|| Error("truncated f32 accessor".into()))?;
+        out.push(f32::from_le_bytes(b.try_into().unwrap()));
+    }
+    Ok(out)
+}
+
+fn read_vec2_accessor(
+    buffers: &[Vec<u8>],
+    views: &[Value],
+    accessors: &[Value],
+    idx: usize,
+) -> Result<Vec<[f32; 2]>> {
+    let (data, count, stride, comp) = accessor_slice(buffers, views, accessors, idx)?;
+    ensure(comp == 5126, "expected vec2 f32 accessor")?;
+    let step = if stride == 0 { 8 } else { stride };
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = i * step;
+        let b = data
+            .get(off..off + 8)
+            .ok_or_else(|| Error("truncated vec2 accessor".into()))?;
+        out.push([
+            f32::from_le_bytes(b[0..4].try_into().unwrap()),
+            f32::from_le_bytes(b[4..8].try_into().unwrap()),
+        ]);
+    }
+    Ok(out)
+}
+
+fn read_vec3_accessor(
+    buffers: &[Vec<u8>],
+    views: &[Value],
+    accessors: &[Value],
+    idx: usize,
+) -> Result<Vec<[f32; 3]>> {
+    let (data, count, stride, comp) = accessor_slice(buffers, views, accessors, idx)?;
+    ensure(comp == 5126, "expected vec3 f32 accessor")?;
+    let step = if stride == 0 { 12 } else { stride };
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = i * step;
+        let b = data
+            .get(off..off + 12)
+            .ok_or_else(|| Error("truncated vec3 accessor".into()))?;
+        out.push([
+            f32::from_le_bytes(b[0..4].try_into().unwrap()),
+            f32::from_le_bytes(b[4..8].try_into().unwrap()),
+            f32::from_le_bytes(b[8..12].try_into().unwrap()),
+        ]);
+    }
+    Ok(out)
+}
+
+fn read_vec4_accessor(
+    buffers: &[Vec<u8>],
+    views: &[Value],
+    accessors: &[Value],
+    idx: usize,
+) -> Result<Vec<[f32; 4]>> {
+    let (data, count, stride, comp) = accessor_slice(buffers, views, accessors, idx)?;
+    ensure(comp == 5126, "expected vec4 f32 accessor")?;
+    let step = if stride == 0 { 16 } else { stride };
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = i * step;
+        let b = data
+            .get(off..off + 16)
+            .ok_or_else(|| Error("truncated vec4 accessor".into()))?;
+        out.push([
+            f32::from_le_bytes(b[0..4].try_into().unwrap()),
+            f32::from_le_bytes(b[4..8].try_into().unwrap()),
+            f32::from_le_bytes(b[8..12].try_into().unwrap()),
+            f32::from_le_bytes(b[12..16].try_into().unwrap()),
+        ]);
+    }
+    Ok(out)
+}
+
+fn read_index_accessor(
+    buffers: &[Vec<u8>],
+    views: &[Value],
+    accessors: &[Value],
+    idx: usize,
+) -> Result<Vec<u32>> {
+    let (data, count, stride, comp) = accessor_slice(buffers, views, accessors, idx)?;
+    let mut out = Vec::with_capacity(count);
+    match comp {
+        5121 => {
+            let step = if stride == 0 { 1 } else { stride };
+            for i in 0..count {
+                out.push(*data.get(i * step).ok_or_else(|| Error("truncated u8 index".into()))? as u32);
+            }
+        }
+        5123 => {
+            let step = if stride == 0 { 2 } else { stride };
+            for i in 0..count {
+                let off = i * step;
+                let b = data
+                    .get(off..off + 2)
+                    .ok_or_else(|| Error("truncated u16 index".into()))?;
+                out.push(u16::from_le_bytes(b.try_into().unwrap()) as u32);
+            }
+        }
+        5125 => {
+            let step = if stride == 0 { 4 } else { stride };
+            for i in 0..count {
+                let off = i * step;
+                let b = data
+                    .get(off..off + 4)
+                    .ok_or_else(|| Error("truncated u32 index".into()))?;
+                out.push(u32::from_le_bytes(b.try_into().unwrap()));
+            }
+        }
+        _ => return Err(Error(format!("unsupported index component type {comp}"))),
+    }
+    Ok(out)
+}
+
+fn read_f32_array3(v: &Value) -> Option<[f32; 3]> {
+    let a = v.as_array()?;
+    if a.len() < 3 {
+        return None;
+    }
+    Some([
+        a[0].as_f64()? as f32,
+        a[1].as_f64()? as f32,
+        a[2].as_f64()? as f32,
+    ])
+}
+
+fn read_f32_array4(v: &Value) -> Option<[f32; 4]> {
+    let a = v.as_array()?;
+    if a.len() < 4 {
+        return None;
+    }
+    Some([
+        a[0].as_f64()? as f32,
+        a[1].as_f64()? as f32,
+        a[2].as_f64()? as f32,
+        a[3].as_f64()? as f32,
+    ])
+}
+
+fn read_node_transform(node: &Value, scale_factor: f32) -> Transform {
+    if let Some(m) = node["matrix"].as_array()
+        && m.len() == 16
+    {
+        let cols: [f32; 16] = std::array::from_fn(|i| m[i].as_f64().unwrap_or(0.0) as f32);
+        let mat = Mat4::from_cols_array(&cols);
+        let (s, q, t) = mat.to_scale_rotation_translation();
+        let (rx, ry, rz) = q.to_euler(glam::EulerRot::ZYX);
+        return Transform {
+            translation: (t * scale_factor).to_array(),
+            rotation: [rz, ry, rx],
+            scale: s.to_array(),
+        };
+    }
+    let translation = read_f32_array3(&node["translation"]).unwrap_or([0.0, 0.0, 0.0]);
+    let rotation = if let Some(q) = read_f32_array4(&node["rotation"]) {
+        let quat = Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize();
+        let (rz, ry, rx) = quat.to_euler(glam::EulerRot::ZYX);
+        [rx, ry, rz]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let scale = read_f32_array3(&node["scale"]).unwrap_or([1.0, 1.0, 1.0]);
+    Transform {
+        translation: [
+            translation[0] * scale_factor,
+            translation[1] * scale_factor,
+            translation[2] * scale_factor,
+        ],
+        rotation,
+        scale,
+    }
+}
+
+fn compute_vertex_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+    let mut acc = vec![Vec3::ZERO; positions.len()];
+    for tri in indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+            continue;
+        }
+        let p0 = Vec3::from_array(positions[i0]);
+        let p1 = Vec3::from_array(positions[i1]);
+        let p2 = Vec3::from_array(positions[i2]);
+        let n = (p1 - p0).cross(p2 - p0);
+        acc[i0] += n;
+        acc[i1] += n;
+        acc[i2] += n;
+    }
+    acc.into_iter()
+        .map(|n| n.try_normalize().unwrap_or(Vec3::Y).to_array())
+        .collect()
+}
+
+pub fn compute_vertex_tangents(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+) -> Vec<[f32; 4]> {
+    let mut tan1 = vec![Vec3::ZERO; positions.len()];
+    let mut tan2 = vec![Vec3::ZERO; positions.len()];
+    for tri in indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+            continue;
+        }
+        let p0 = Vec3::from_array(positions[i0]);
+        let p1 = Vec3::from_array(positions[i1]);
+        let p2 = Vec3::from_array(positions[i2]);
+        let uv0 = Vec2::from_array(*uvs.get(i0).unwrap_or(&[0.0, 0.0]));
+        let uv1 = Vec2::from_array(*uvs.get(i1).unwrap_or(&[0.0, 0.0]));
+        let uv2 = Vec2::from_array(*uvs.get(i2).unwrap_or(&[0.0, 0.0]));
+        let e1 = p1 - p0;
+        let e2 = p2 - p0;
+        let duv1 = uv1 - uv0;
+        let duv2 = uv2 - uv0;
+        let det = duv1.x * duv2.y - duv2.x * duv1.y;
+        if det.abs() < 1e-8 {
+            continue;
+        }
+        let r = 1.0 / det;
+        let sdir = (e1 * duv2.y - e2 * duv1.y) * r;
+        let tdir = (e2 * duv1.x - e1 * duv2.x) * r;
+        for i in [i0, i1, i2] {
+            tan1[i] += sdir;
+            tan2[i] += tdir;
+        }
+    }
+    let mut out = Vec::with_capacity(positions.len());
+    for i in 0..positions.len() {
+        let n = Vec3::from_array(*normals.get(i).unwrap_or(&[0.0, 1.0, 0.0]))
+            .try_normalize()
+            .unwrap_or(Vec3::Y);
+        let t = tan1[i];
+        let ortho = (t - n * n.dot(t)).try_normalize().unwrap_or_else(|| {
+            let up = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
+            up.cross(n).normalize()
+        });
+        let handed = if n.cross(t).dot(tan2[i]) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        out.push(Vec4::new(ortho.x, ortho.y, ortho.z, handed).to_array());
+    }
+    out
+}
+
+/// Built-in procedural cube, plane, and UV sphere meshes (with tangents and AABBs).
+pub fn builtin_cube_mesh() -> MeshAsset {
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        (
+            [0., 0., 1.],
+            [
+                [-0.5, -0.5, 0.5],
+                [0.5, -0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+            ],
+        ),
+        (
+            [0., 0., -1.],
+            [
+                [0.5, -0.5, -0.5],
+                [-0.5, -0.5, -0.5],
+                [-0.5, 0.5, -0.5],
+                [0.5, 0.5, -0.5],
+            ],
+        ),
+        (
+            [1., 0., 0.],
+            [
+                [0.5, -0.5, 0.5],
+                [0.5, -0.5, -0.5],
+                [0.5, 0.5, -0.5],
+                [0.5, 0.5, 0.5],
+            ],
+        ),
+        (
+            [-1., 0., 0.],
+            [
+                [-0.5, -0.5, -0.5],
+                [-0.5, -0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+                [-0.5, 0.5, -0.5],
+            ],
+        ),
+        (
+            [0., 1., 0.],
+            [
+                [-0.5, 0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [0.5, 0.5, -0.5],
+                [-0.5, 0.5, -0.5],
+            ],
+        ),
+        (
+            [0., -1., 0.],
+            [
+                [-0.5, -0.5, -0.5],
+                [0.5, -0.5, -0.5],
+                [0.5, -0.5, 0.5],
+                [-0.5, -0.5, 0.5],
+            ],
+        ),
+    ];
+    build_quad_mesh("cube", &faces, [-0.5; 3], [0.5; 3], Some(builtin_uids::default_material()))
+}
+
+pub fn builtin_plane_mesh() -> MeshAsset {
+    let faces = [(
+        [0., 1., 0.],
+        [
+            [-0.5, 0., -0.5],
+            [-0.5, 0., 0.5],
+            [0.5, 0., 0.5],
+            [0.5, 0., -0.5],
+        ],
+    )];
+    build_quad_mesh(
+        "plane",
+        &faces,
+        [-0.5, 0.0, -0.5],
+        [0.5, 0.0, 0.5],
+        Some(builtin_uids::default_material()),
+    )
+}
+
+pub fn builtin_sphere_mesh(rings: u32, sectors: u32) -> MeshAsset {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+    for r in 0..=rings {
+        let v = r as f32 / rings as f32;
+        let theta = v * std::f32::consts::PI;
+        let (st, ct) = theta.sin_cos();
+        for s in 0..=sectors {
+            let u = s as f32 / sectors as f32;
+            let phi = u * std::f32::consts::TAU;
+            let (sp, cp) = phi.sin_cos();
+            let n = [st * cp, ct, st * sp];
+            positions.push([n[0] * 0.5, n[1] * 0.5, n[2] * 0.5]);
+            normals.push(n);
+            uvs.push([u, v]);
+        }
+    }
+    let stride = sectors + 1;
+    for r in 0..rings {
+        for s in 0..sectors {
+            let a = r * stride + s;
+            let b = (r + 1) * stride + s;
+            let c = b + 1;
+            let d = a + 1;
+            indices.extend_from_slice(&[a, b, d, d, b, c]);
+        }
+    }
+    let tangents = compute_vertex_tangents(&positions, &normals, &uvs, &indices);
+    let vertices = (0..positions.len())
+        .map(|i| MeshVertex {
+            position: positions[i],
+            normal: normals[i],
+            tangent: tangents[i],
+            uv: uvs[i],
+        })
+        .collect();
+    MeshAsset {
+        vertices,
+        indices: indices.clone(),
+        submeshes: vec![SubMesh {
+            name: "sphere".into(),
+            first_index: 0,
+            index_count: indices.len() as u32,
+            base_vertex: 0,
+            default_material: Some(builtin_uids::default_material()),
+            aabb_min: [-0.5; 3],
+            aabb_max: [0.5; 3],
+        }],
+        aabb_min: [-0.5; 3],
+        aabb_max: [0.5; 3],
+    }
+}
+
+fn build_quad_mesh(
+    name: &str,
+    faces: &[([f32; 3], [[f32; 3]; 4])],
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+    default_material: Option<AssetUid>,
+) -> MeshAsset {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+    let uv = [[0., 1.], [1., 1.], [1., 0.], [0., 0.]];
+    for (fi, (n, corners)) in faces.iter().enumerate() {
+        for (p, t) in corners.iter().zip(uv) {
+            positions.push(*p);
+            normals.push(*n);
+            uvs.push(t);
+        }
+        let base = fi as u32 * 4;
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    let tangents = compute_vertex_tangents(&positions, &normals, &uvs, &indices);
+    let vertices = (0..positions.len())
+        .map(|i| MeshVertex {
+            position: positions[i],
+            normal: normals[i],
+            tangent: tangents[i],
+            uv: uvs[i],
+        })
+        .collect();
+    MeshAsset {
+        vertices,
+        indices: indices.clone(),
+        submeshes: vec![SubMesh {
+            name: name.into(),
+            first_index: 0,
+            index_count: indices.len() as u32,
+            base_vertex: 0,
+            default_material,
+            aabb_min,
+            aabb_max,
+        }],
+        aabb_min,
+        aabb_max,
+    }
+}
+
+/// Helper to build a valid GLB binary with multiple meshes, materials, and a TRS spin animation
+/// (used for deterministic unit tests and generating `examples/small-scene/` models).
+pub fn build_sample_glb(
+    meshes: &[(&str, &MeshAsset, Option<usize>)],
+    materials: &[(&str, [f32; 4], f32, f32)],
+    spin_node_index: Option<usize>,
+) -> Vec<u8> {
+    let mut bin = Vec::<u8>::new();
+    let mut views = Vec::<Value>::new();
+    let mut accessors = Vec::<Value>::new();
+
+    let push_bytes = |bin: &mut Vec<u8>, views: &mut Vec<Value>, data: &[u8]| -> usize {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let offset = bin.len();
+        bin.extend_from_slice(data);
+        let idx = views.len();
+        views.push(serde_json::json!({
+            "buffer": 0,
+            "byteOffset": offset,
+            "byteLength": data.len()
+        }));
+        idx
+    };
+
+    let mut mesh_json = Vec::new();
+    let mut node_json = Vec::new();
+    for (mi, (name, mesh, mat_idx)) in meshes.iter().enumerate() {
+        let mut pos_bytes = Vec::new();
+        let mut norm_bytes = Vec::new();
+        let mut uv_bytes = Vec::new();
+        for v in &mesh.vertices {
+            for f in v.position {
+                pos_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in v.normal {
+                norm_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in v.uv {
+                uv_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let pos_bv = push_bytes(&mut bin, &mut views, &pos_bytes);
+        let norm_bv = push_bytes(&mut bin, &mut views, &norm_bytes);
+        let uv_bv = push_bytes(&mut bin, &mut views, &uv_bytes);
+
+        let pos_acc = accessors.len();
+        accessors.push(serde_json::json!({
+            "bufferView": pos_bv,
+            "componentType": 5126,
+            "count": mesh.vertices.len(),
+            "type": "VEC3",
+            "min": mesh.aabb_min,
+            "max": mesh.aabb_max
+        }));
+        let norm_acc = accessors.len();
+        accessors.push(serde_json::json!({
+            "bufferView": norm_bv,
+            "componentType": 5126,
+            "count": mesh.vertices.len(),
+            "type": "VEC3"
+        }));
+        let uv_acc = accessors.len();
+        accessors.push(serde_json::json!({
+            "bufferView": uv_bv,
+            "componentType": 5126,
+            "count": mesh.vertices.len(),
+            "type": "VEC2"
+        }));
+
+        let mut prims = Vec::new();
+        for sub in &mesh.submeshes {
+            let mut idx_bytes = Vec::new();
+            let start = sub.first_index as usize;
+            let end = start + sub.index_count as usize;
+            for &idx in &mesh.indices[start..end] {
+                idx_bytes.extend_from_slice(&idx.to_le_bytes());
+            }
+            let idx_bv = push_bytes(&mut bin, &mut views, &idx_bytes);
+            let idx_acc = accessors.len();
+            accessors.push(serde_json::json!({
+                "bufferView": idx_bv,
+                "componentType": 5125,
+                "count": sub.index_count,
+                "type": "SCALAR"
+            }));
+            let mut p = serde_json::json!({
+                "attributes": { "POSITION": pos_acc, "NORMAL": norm_acc, "TEXCOORD_0": uv_acc },
+                "indices": idx_acc
+            });
+            if let Some(m) = mat_idx {
+                p["material"] = serde_json::json!(m);
+            }
+            prims.push(p);
+        }
+        mesh_json.push(serde_json::json!({
+            "name": name,
+            "primitives": prims
+        }));
+        node_json.push(serde_json::json!({
+            "name": name,
+            "mesh": mi
+        }));
+    }
+
+    let mat_json: Vec<Value> = materials
+        .iter()
+        .map(|(name, color, metallic, roughness)| {
+            serde_json::json!({
+                "name": name,
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": color,
+                    "metallicFactor": metallic,
+                    "roughnessFactor": roughness
+                }
+            })
+        })
+        .collect();
+
+    let mut animations_json = Vec::new();
+    if let Some(target_node) = spin_node_index {
+        let times: [f32; 5] = [0.0, 1.5, 3.0, 4.5, 6.0];
+        let quats: [[f32; 4]; 5] = std::array::from_fn(|i| {
+            let angle = (i as f32) * std::f32::consts::FRAC_PI_2;
+            Quat::from_rotation_y(angle).to_array()
+        });
+        let t_bytes: Vec<u8> = times.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let q_bytes: Vec<u8> = quats
+            .iter()
+            .flat_map(|q| q.iter().flat_map(|v| v.to_le_bytes()))
+            .collect();
+        let t_bv = push_bytes(&mut bin, &mut views, &t_bytes);
+        let q_bv = push_bytes(&mut bin, &mut views, &q_bytes);
+        let t_acc = accessors.len();
+        accessors.push(serde_json::json!({
+            "bufferView": t_bv,
+            "componentType": 5126,
+            "count": 5,
+            "type": "SCALAR",
+            "min": [0.0],
+            "max": [6.0]
+        }));
+        let q_acc = accessors.len();
+        accessors.push(serde_json::json!({
+            "bufferView": q_bv,
+            "componentType": 5126,
+            "count": 5,
+            "type": "VEC4"
+        }));
+        animations_json.push(serde_json::json!({
+            "name": "turntable",
+            "samplers": [{ "input": t_acc, "output": q_acc, "interpolation": "LINEAR" }],
+            "channels": [{ "sampler": 0, "target": { "node": target_node, "path": "rotation" } }]
+        }));
+    }
+
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let mut root = serde_json::json!({
+        "asset": { "version": "2.0", "generator": "FalxEngine" },
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": views,
+        "accessors": accessors,
+        "meshes": mesh_json,
+        "nodes": node_json,
+        "materials": mat_json
+    });
+    if !animations_json.is_empty() {
+        root["animations"] = Value::Array(animations_json);
+    }
+    let mut json_bytes = serde_json::to_vec(&root).unwrap();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2_u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942_u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
