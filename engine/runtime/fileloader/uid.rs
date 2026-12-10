@@ -355,7 +355,11 @@ mod tests {
         assert_eq!(sub.main_path(), "/assets/arts/hero");
         assert_eq!(sub.sub_name(), Some("body"));
 
-        assert!(PackagePath::parse("/engine/shaders/lit").unwrap().is_engine());
+        assert!(
+            PackagePath::parse("/engine/shaders/lit")
+                .unwrap()
+                .is_engine()
+        );
         assert!(PackagePath::parse("assets/arts/hero").is_err());
         assert!(PackagePath::parse("/assets/a.b/hero").is_err());
         assert!(PackagePath::parse("/assets/arts/hero.a.b").is_err());

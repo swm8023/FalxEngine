@@ -123,7 +123,10 @@ impl AssetStore {
     fn install_builtins(&self) {
         self.upsert_mesh(builtin_uids::cube_mesh(), Arc::new(fallback_cube_mesh()));
         self.upsert_mesh(builtin_uids::plane_mesh(), Arc::new(fallback_plane_mesh()));
-        self.upsert_mesh(builtin_uids::sphere_mesh(), Arc::new(fallback_sphere_mesh()));
+        self.upsert_mesh(
+            builtin_uids::sphere_mesh(),
+            Arc::new(fallback_sphere_mesh()),
+        );
         self.upsert_material(
             builtin_uids::default_material(),
             Arc::new(MaterialAsset::default_pbr()),

@@ -77,7 +77,10 @@ pub fn decompress_to_rgba8(
     format: CookedPixelFormat,
 ) -> Result<Vec<u8>> {
     let expected = format.layer_byte_len(width, height)?;
-    ensure(data.len() == expected, "compressed mip byte length mismatch")?;
+    ensure(
+        data.len() == expected,
+        "compressed mip byte length mismatch",
+    )?;
     match format {
         CookedPixelFormat::Rgba8Unorm | CookedPixelFormat::Rgba8UnormSrgb => Ok(data.to_vec()),
         CookedPixelFormat::Rgba16Float => {
@@ -104,28 +107,24 @@ pub fn decompress_to_rgba8(
                 px
             }))
         }
-        CookedPixelFormat::Bc4RUnorm => {
-            Ok(decode_blocks_4x4(data, width, height, 8, |src| {
-                let r = decode_bc4_block(src);
-                std::array::from_fn(|i| [r[i], r[i], r[i], 255])
-            }))
-        }
-        CookedPixelFormat::Bc5RgUnorm => {
-            Ok(decode_blocks_4x4(data, width, height, 16, |src| {
-                let r = decode_bc4_block(&src[0..8]);
-                let g = decode_bc4_block(&src[8..16]);
-                std::array::from_fn(|i| {
-                    let nx = r[i] as f32 / 255.0 * 2.0 - 1.0;
-                    let ny = g[i] as f32 / 255.0 * 2.0 - 1.0;
-                    let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
-                    let b = ((nz * 0.5 + 0.5) * 255.0).round() as u8;
-                    [r[i], g[i], b, 255]
-                })
-            }))
-        }
-        CookedPixelFormat::Bc7RgbaUnorm | CookedPixelFormat::Bc7RgbaUnormSrgb => {
-            Ok(decode_blocks_4x4(data, width, height, 16, decode_bc7_mode6_block))
-        }
+        CookedPixelFormat::Bc4RUnorm => Ok(decode_blocks_4x4(data, width, height, 8, |src| {
+            let r = decode_bc4_block(src);
+            std::array::from_fn(|i| [r[i], r[i], r[i], 255])
+        })),
+        CookedPixelFormat::Bc5RgUnorm => Ok(decode_blocks_4x4(data, width, height, 16, |src| {
+            let r = decode_bc4_block(&src[0..8]);
+            let g = decode_bc4_block(&src[8..16]);
+            std::array::from_fn(|i| {
+                let nx = r[i] as f32 / 255.0 * 2.0 - 1.0;
+                let ny = g[i] as f32 / 255.0 * 2.0 - 1.0;
+                let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+                let b = ((nz * 0.5 + 0.5) * 255.0).round() as u8;
+                [r[i], g[i], b, 255]
+            })
+        })),
+        CookedPixelFormat::Bc7RgbaUnorm | CookedPixelFormat::Bc7RgbaUnormSrgb => Ok(
+            decode_blocks_4x4(data, width, height, 16, decode_bc7_mode6_block),
+        ),
         CookedPixelFormat::Astc4x4Unorm | CookedPixelFormat::Astc4x4UnormSrgb => {
             Ok(decode_astc_blocks(data, width, height, 4, 4))
         }

@@ -82,7 +82,11 @@ impl AssetRegistry {
 
     pub fn register_builtins(&mut self) -> Result<()> {
         let builtins = [
-            ("/engine/shaders/lit", builtin_uids::lit_shader(), ResourceKind::ShaderLibrary),
+            (
+                "/engine/shaders/lit",
+                builtin_uids::lit_shader(),
+                ResourceKind::ShaderLibrary,
+            ),
             (
                 "/engine/shaders/shadow",
                 builtin_uids::shadow_shader(),
@@ -103,9 +107,21 @@ impl AssetRegistry {
                 builtin_uids::default_material(),
                 ResourceKind::Material,
             ),
-            ("/engine/meshes/cube", builtin_uids::cube_mesh(), ResourceKind::Mesh),
-            ("/engine/meshes/plane", builtin_uids::plane_mesh(), ResourceKind::Mesh),
-            ("/engine/meshes/sphere", builtin_uids::sphere_mesh(), ResourceKind::Mesh),
+            (
+                "/engine/meshes/cube",
+                builtin_uids::cube_mesh(),
+                ResourceKind::Mesh,
+            ),
+            (
+                "/engine/meshes/plane",
+                builtin_uids::plane_mesh(),
+                ResourceKind::Mesh,
+            ),
+            (
+                "/engine/meshes/sphere",
+                builtin_uids::sphere_mesh(),
+                ResourceKind::Mesh,
+            ),
         ];
         for (path, uid, kind) in builtins {
             self.insert(AssetRecord {
@@ -129,7 +145,9 @@ impl AssetRegistry {
 /// - Native TOML assets (`.scene.toml`, `.material.toml`, `.shader.toml`, `.anim.toml`) never create `.meta`.
 /// - External raw sources (`.png`, `.jpg`, `.jpeg`, `.hdr`, `.glb`, `.gltf`) auto-generate `.meta` if absent.
 /// - Returns `(AssetRegistry, newly_generated_meta_paths)`.
-pub fn scan_workspace(files: &mut BTreeMap<String, Vec<u8>>) -> Result<(AssetRegistry, Vec<String>)> {
+pub fn scan_workspace(
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(AssetRegistry, Vec<String>)> {
     let mut registry = AssetRegistry::default();
     registry.register_builtins()?;
     let mut created_metas = Vec::new();
@@ -217,18 +235,16 @@ pub fn scan_workspace(files: &mut BTreeMap<String, Vec<u8>>) -> Result<(AssetReg
             let meta = if let Some(meta_bytes) = files.get(&meta_path) {
                 AssetMeta::parse(&meta_path, meta_bytes)?
             } else {
-                let uid = AssetUid::deterministic("falx.asset", &format!("{rel_path}:{source_hash}"));
+                let uid =
+                    AssetUid::deterministic("falx.asset", &format!("{rel_path}:{source_hash}"));
                 let generated = match meta_kind {
                     MetaKind::Texture => AssetMeta::new_texture(uid, &rel_path),
                     MetaKind::Hdri => AssetMeta::new_hdri(uid),
                     MetaKind::Model => {
-                        let imported = import_gltf(
-                            &rel_path,
-                            &source_bytes,
-                            1.0,
-                            true,
-                            &|ext_path| files.get(ext_path).cloned(),
-                        )?;
+                        let imported =
+                            import_gltf(&rel_path, &source_bytes, 1.0, true, &|ext_path| {
+                                files.get(ext_path).cloned()
+                            })?;
                         let subs = build_model_sub_assets(uid, &imported);
                         AssetMeta::new_model(uid, subs)
                     }
@@ -311,19 +327,19 @@ pub fn find_referencers(files: &BTreeMap<String, Vec<u8>>, target_uid: AssetUid)
         }
         let lower = path.to_ascii_lowercase();
         let matched = if path == "project.toml" {
-            crate::project::ProjectManifest::parse(bytes)
-                .is_ok_and(|m| m.entry_scene == target_uid || m.default_environment == Some(target_uid))
+            crate::project::ProjectManifest::parse(bytes).is_ok_and(|m| {
+                m.entry_scene == target_uid || m.default_environment == Some(target_uid)
+            })
         } else if lower.ends_with(".scene.toml") {
-            SceneToml::parse(path, bytes)
-                .is_ok_and(|s| s.referenced_uids().contains(&target_uid))
+            SceneToml::parse(path, bytes).is_ok_and(|s| s.referenced_uids().contains(&target_uid))
         } else if lower.ends_with(".material.toml") {
             MaterialToml::parse(path, bytes)
                 .is_ok_and(|m| m.referenced_uids().contains(&target_uid))
         } else if lower.ends_with(".meta") {
             AssetMeta::parse(path, bytes).is_ok_and(|m| {
-                m.model.as_ref().is_some_and(|mm| {
-                    mm.material_overrides.values().any(|u| *u == target_uid)
-                })
+                m.model
+                    .as_ref()
+                    .is_some_and(|mm| mm.material_overrides.values().any(|u| *u == target_uid))
             })
         } else {
             false

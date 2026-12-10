@@ -12,10 +12,16 @@ async function server(handler) {
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   return { url: "http://127.0.0.1:" + server.address().port + "/", close: () => new Promise(resolve => server.close(resolve)) };
 }
-test("HTTP ranges, bounded fallback, versions, read-only and conditional write errors", async () => {
+test("HTTP ranges, manifest, bounded fallback, versions, read-only and conditional write errors", async () => {
   const payload = Buffer.from(Array.from({ length: 10000 }, (_, i) => i % 251));
+  const manifest = Buffer.from(JSON.stringify({ version: 1, files: { "project.toml": { size: 10, sha256: "abc" } } }));
   let etag = '"one"';
   const host = await server((request, response) => {
+    if (request.url === "/.falx/manifest.json") {
+      response.writeHead(200, { "Content-Type": "application/json", "Content-Length": manifest.length, ETag: etag });
+      response.end(manifest);
+      return;
+    }
     if (request.method === "PUT") {
       response.writeHead(request.headers["if-match"] === etag ? 204 : 412); response.end(); return;
     }
@@ -31,6 +37,8 @@ test("HTTP ranges, bounded fallback, versions, read-only and conditional write e
   });
   try {
     const fs = new HttpFileSystem(host.url);
+    const parsed = await fs.readManifest();
+    assert.ok(parsed.files["project.toml"]);
     await fs.metadata("range");
     assert.deepEqual(await fs.readRange("range", 230, 55), new Uint8Array(payload.subarray(230, 285)));
     assert.deepEqual(await fs.readRange("ignore", 500, 31), new Uint8Array(payload.subarray(500, 531)));
@@ -46,7 +54,7 @@ test("HTTP ranges, bounded fallback, versions, read-only and conditional write e
   } finally { await host.close(); }
 });
 
-test("editor Wasm bindings preserve the project format and edit history", async () => {
+test("editor Wasm bindings preserve directory project, UID move stability, asset editors, and ZIP roundtrip", async () => {
   const exports = await import(pathToFileURL(resolve("dist/editor/editor-runtime.js")));
   const wasm = await exports.default({ module_or_path: await readFile("dist/editor/editor-runtime_bg.wasm") });
   const input = data => {
@@ -55,26 +63,79 @@ test("editor Wasm bindings preserve the project format and edit history", async 
     new Uint8Array(wasm.memory.buffer, pointer, bytes.length).set(bytes);
   };
   const output = () => new Uint8Array(wasm.memory.buffer, exports.engine_output_ptr(), exports.engine_output_len()).slice();
-  const state = () => { exports.editor_state(); return JSON.parse(new TextDecoder().decode(output())); };
-  input("Roundtrip 中文"); assert.equal(exports.editor_new(), 0);
-  assert.equal(state().objects.length, 2);
-  assert.equal(exports.editor_save_bytes(), 0);
-  const source = output();
-  input(source); assert.equal(exports.editor_ack_save(), 0); assert.equal(state().dirty, false);
-  assert.equal(exports.editor_add(0), 0); assert.equal(state().objects.length, 3);
-  exports.editor_undo(); assert.equal(state().dirty, false);
-  exports.editor_redo(); assert.equal(state().objects.length, 3);
-  assert.equal(exports.editor_transform(1, 2, 0.5, 0, 0, 0, 0, 1, 1, 1), 0);
-  assert.equal(state().objects[0].position[0], 2);
-  const before = state();
-  assert.equal(exports.editor_transform(1, 0, 0, 0, 0, 0, 0, 0, 1, 1), -1);
-  assert.deepEqual(state(), before);
-  input(source); exports.editor_ack_save(); assert.equal(state().dirty, true);
-  exports.editor_save_bytes(); const changedSource = output();
-  input(source); assert.equal(exports.editor_open(), 0); assert.equal(state().objects.length, 2);
-  input(changedSource); assert.equal(exports.editor_open(), 0); assert.equal(state().objects.length, 3);
+  const textOut = () => new TextDecoder().decode(output());
+  const state = () => { exports.editor_state(); return JSON.parse(textOut()); };
+
+  input("Roundtrip 中文");
+  assert.equal(exports.editor_new(), 0);
+  const initialCount = state().scene.entities.length;
+  assert.ok(initialCount >= 3);
+  exports.editor_ack_save();
   assert.equal(state().dirty, false);
+
+  // Add entity, undo, redo, transform validation
+  assert.equal(exports.editor_add_entity("cube", 0, ""), 0);
+  assert.equal(state().scene.entities.length, initialCount + 1);
+  assert.equal(exports.editor_undo(), 0);
+  assert.equal(state().dirty, false);
+  assert.equal(exports.editor_redo(), 0);
+  const addedId = state().scene.entities.at(-1).id;
+  assert.equal(exports.editor_transform(addedId, 2, 0.5, 0, 0, 0, 0, 1, 1, 1), 0);
+  assert.equal(state().scene.entities.find(e => e.id === addedId).position[0], 2);
+  const before = state();
+  assert.equal(exports.editor_transform(addedId, 0, 0, 0, 0, 0, 0, 0, 1, 1), -1);
+  assert.deepEqual(state(), before);
+
+  // Import external PNG, create material referencing UID, move PNG, confirm UID link stays intact
+  const tilesPng = await readFile("examples/pbr/assets/textures/tiles.png");
+  input(tilesPng);
+  assert.equal(exports.editor_import_asset("assets/textures", "tiles.png"), 0);
+  const texUid = textOut();
+  assert.equal(exports.editor_create_material("assets/materials", "brick"), 0);
+  const matUid = textOut();
+  input(JSON.stringify({
+    uid: matUid,
+    baseColor: [1, 1, 1, 1],
+    emissiveFactor: [0, 0, 0],
+    metallic: 0.1,
+    roughness: 0.5,
+    normalScale: 1.0,
+    occlusionStrength: 1.0,
+    alphaMode: "Opaque",
+    alphaCutoff: 0.5,
+    doubleSided: false,
+    baseColorTexture: texUid,
+    normalTexture: null,
+    metallicRoughnessTexture: null,
+    occlusionTexture: null,
+    emissiveTexture: null,
+  }));
+  assert.equal(exports.editor_update_material(matUid), 0);
+  assert.equal(exports.editor_move_asset(texUid, "assets/moved/brick_tiles.png"), 0);
+  const movedAsset = state().assets.find(a => a.uid === texUid);
+  assert.equal(movedAsset.packagePath, "/assets/moved/brick_tiles");
+
+  // Inspect texture for PC & Android compressed formats
+  assert.equal(exports.editor_inspect_texture(texUid, "pc", 0), 0);
+  const pcInsp = JSON.parse(textOut());
+  assert.match(pcInsp.cooked_format, /bc7/i);
+
+  // ZIP roundtrip + manifest generation
+  assert.equal(exports.editor_manifest_json(), 0);
+  const manifest = JSON.parse(textOut());
+  assert.ok(manifest.files["project.toml"]);
+  assert.equal(exports.editor_zip_bytes(), 0);
+  const zipBytes = output();
+  assert.equal(zipBytes[0], 0x50);
+  assert.equal(zipBytes[1], 0x4b);
+
+  input(zipBytes);
+  assert.equal(exports.editor_open_zip(), 0);
+  assert.equal(state().dirty, false);
+  assert.equal(state().scene.entities.length, initialCount + 1);
+  assert.equal(state().assets.find(a => a.uid === texUid).packagePath, "/assets/moved/brick_tiles");
+
   const root = "build/verification";
   await mkdir(root, { recursive: true });
-  await writeFile(root + "/project.falx", changedSource);
+  await writeFile(root + "/project.zip", zipBytes);
 });

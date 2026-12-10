@@ -92,7 +92,11 @@ pub fn import_external_asset(
         .values()
         .find(|r| r.source_file == rel && r.sub_name.is_none())
         .map(|r| r.uid)
-        .ok_or_else(|| Error(format!("imported file {rel} was not recognized as an asset")))
+        .ok_or_else(|| {
+            Error(format!(
+                "imported file {rel} was not recognized as an asset"
+            ))
+        })
 }
 
 /// Creates a native `.material.toml` asset (no `.meta`) inside `assets/`.
@@ -103,7 +107,10 @@ pub fn create_material_asset(
 ) -> Result<AssetUid> {
     let clean_name = sanitize_file_stem(name, "new_material");
     let rel = asset_rel_path(folder, &format!("{clean_name}.material.toml"))?;
-    ensure(!project.files.contains_key(&rel), "material file already exists")?;
+    ensure(
+        !project.files.contains_key(&rel),
+        "material file already exists",
+    )?;
     let uid = AssetUid::generate(project.files.len() as u64 + 1, hash_str(&rel));
     let mat = MaterialToml {
         uid,
@@ -136,7 +143,10 @@ pub fn create_scene_asset(
 ) -> Result<AssetUid> {
     let clean_name = sanitize_file_stem(name, "new_scene");
     let rel = asset_rel_path(folder, &format!("{clean_name}.scene.toml"))?;
-    ensure(!project.files.contains_key(&rel), "scene file already exists")?;
+    ensure(
+        !project.files.contains_key(&rel),
+        "scene file already exists",
+    )?;
     let uid = AssetUid::generate(project.files.len() as u64 + 17, hash_str(&rel));
     let scene = SceneToml {
         uid,
@@ -160,7 +170,10 @@ pub fn move_or_rename_asset(
         .get(uid)
         .ok_or_else(|| Error("asset not found".into()))?
         .clone();
-    ensure(!rec.is_builtin && rec.sub_name.is_none(), "cannot move builtin or sub-asset")?;
+    ensure(
+        !rec.is_builtin && rec.sub_name.is_none(),
+        "cannot move builtin or sub-asset",
+    )?;
     ensure(
         new_rel_path.starts_with("assets/"),
         "target path must stay inside assets/",
@@ -201,7 +214,10 @@ pub fn delete_asset(
         .get(uid)
         .ok_or_else(|| Error("asset not found".into()))?
         .clone();
-    ensure(!rec.is_builtin && rec.sub_name.is_none(), "cannot delete builtin or sub-asset")?;
+    ensure(
+        !rec.is_builtin && rec.sub_name.is_none(),
+        "cannot delete builtin or sub-asset",
+    )?;
     let refs = find_referencers(&project.files, uid);
     if !refs.is_empty() && !force {
         return Ok(refs);
@@ -230,7 +246,9 @@ pub fn update_material_asset(
         "only native .material.toml assets can be edited directly",
     )?;
     let cooked = updated.to_cooked()?;
-    project.files.insert(rec.source_file, updated.to_toml_bytes()?);
+    project
+        .files
+        .insert(rec.source_file, updated.to_toml_bytes()?);
     project.rescan()?;
     Ok(CookedAsset::Material(cooked))
 }
@@ -510,7 +528,10 @@ pub fn read_material_toml(project: &DirectoryProject, uid: AssetUid) -> Result<M
 pub fn cook_active_scene_closure(
     project: &mut DirectoryProject,
     platform: CookPlatform,
-) -> Result<(falx_runtime::fileloader::cooked::SceneAsset, BTreeMap<AssetUid, CookedAsset>)> {
+) -> Result<(
+    falx_runtime::fileloader::cooked::SceneAsset,
+    BTreeMap<AssetUid, CookedAsset>,
+)> {
     let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
     let mut closure = cooker.cook_closure(&[project.active_scene], platform)?;
     let scene = match closure.remove(&project.active_scene) {

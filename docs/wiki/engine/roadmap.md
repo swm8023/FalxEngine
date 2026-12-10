@@ -1,13 +1,21 @@
-> 摘要：本页记录 FalxEngine 已实现的框架能力与后续短中长期目标。
+> 摘要：本页记录 FalxEngine 已实现的小型场景架构能力与后续短中长期目标。
 
 # 实施阶段
 
-当前框架支持浏览器创建、编辑、保存、重开和预览工程。渲染包含兼容颜色材质与前向 PBR。文本 Shader 和材质可经 CLI 打包为工程快照。发布目标包括 WebGPU、Windows x64（DX12、Vulkan）、ARM64 Android（Vulkan）。各端复用 Render 和 RHI，DX12 使用离线 SM6 DXIL，Vulkan 使用离线 SPIR-V。 [公共架构](architecture.md)
+## 已完成里程碑
 
-后续工作包括扩展贴图与材质属性、增加渲染管线、完善资源驻留管理，以及覆盖更多平台和存储环境。原生端计划由多个工作线程并行录制命令，再由 RHI 线程按依赖顺序提交。
+1. **核心运行时与四端发布基础**：公共 `SparseSet` ECS、`glam` 数学与统一日志、跨平台 RHI（WebGPU / DX12 / PC Vulkan / Android Vulkan）、WESL + Naga Shader 反射与离线 SM6 DXIL / SPIR-V 编译、16 KiB 对齐签名 APK 导出。
+2. **小型场景与目录式资产架构（当前基线）**：
+   - 类 Unity 目录式工程（`project.toml`、`settings/`、`scripts/` 占位、`assets/` 自由目录、`.falx/` 懒构建派生缓存），彻底移除旧单文件 `project.falx`（v1/v2）与 `Legacy` 管线。
+   - 双标识资源管线（文件内 UID 引用防断链 + 运行时 Package Path 加载），支持 glTF/GLB（多子网格/材质槽/TRS 动画）、PNG/JPG/HDR 导入、按平台 BC/ASTC 懒压缩、IBL 预计算与多 `.fpak` v3 挂载。
+   - 组件化 `World`、自动变更追踪、严格两桶（`Transform` + `RenderState`）增量同步、正交间接句柄（`AssetHandle<T>`）GPU 缓存热更新，以及 4-Pass 前向 PBR（ShadowMap + 5 通道 PBR 多光源 + IBL Skybox + ACES ToneMap）。
+   - 浏览器四区编辑器工作台（场景层级、底部资源浏览器、上下文 Inspector、主场景与贴图/模型/材质多标签编辑器），支持本地目录/OPFS、HTTP 目录清单与条件 `PUT` 及 ZIP 导入导出。
+   - 基准样例 `examples/small-scene/` 与迁移后的 `examples/pbr/` 通过 WebGPU、Windows DX12、Windows PC Vulkan 与 Android ARM64 Vulkan APK 四端自动化验证。 [公共架构](architecture.md)
 
-iOS Metal 是 Apple 移动端的发布目标，仍需实现 iOS 宿主、完成 Xcode 打包与设备验证。中期继续推进 macOS、Android 设备兼容性、外部资源导入和原生构建服务。
+## 后续目标
 
-长期研究 GPU 驱动渲染、遮挡剔除、细粒度资源流送和 Nanite 类虚拟几何。支持范围依据可重复场景的画质、帧时间、内存与流送结果确定。
+- **短期**：完善透明/半透明混合排序、阴影级联（CSM）与多光源阴影、编辑器 Gizmo 与场景拾取交互、增量资源包热更工具链；在 Windows/Android 实机继续扩展设备与驱动兼容矩阵。
+- **中期**：引入玩法脚本运行时（承接根目录 `scripts/`）、骨骼蒙皮动画、基础物理与音频子系统、iOS Metal 宿主与 Xcode 打包、macOS 原生桌面支持、原生端多线程并行命令录制。
+- **长期**：探索 GPU 驱动渲染（Indirect Draw / Meshlet）、遮挡剔除、细粒度纹理/几何流送与虚拟几何方案。
 
-总体约束与阶段验收保存在设计规范中。[总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)
+详细设计约束与阶段验收参见设计规格。[小型场景架构](../../scope/2026-12-10-small-scene-architecture.md) · [总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)

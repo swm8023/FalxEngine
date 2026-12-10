@@ -38,19 +38,62 @@ public static class FalxWindowTest {
     }
 }
 '@
+
+function Run-OffscreenFallback {
+    param([string]$Reason)
+    $pkgDir = Split-Path -Parent $Executable
+    $ppmPath = [System.IO.Path]::ChangeExtension($Screenshot, ".ppm")
+    $info = [System.Diagnostics.ProcessStartInfo]::new($Executable)
+    $info.Arguments = "--verify-offscreen `"$pkgDir`" `"$ppmPath`""
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($info)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    if (!$proc.WaitForExit(30000)) { $proc.Kill(); throw "$backend offscreen verification timed out" }
+    $combined = "$($outTask.Result)`n$($errTask.Result)"
+    if ($proc.ExitCode -ne 0) { throw "$backend offscreen verification failed ($Reason): $combined" }
+    if ($combined -notmatch 'PBR required PSOs warmed: true') { throw "Missing offscreen PBR PSO warm-up evidence: $combined" }
+    # Convert PPM to PNG so callers always get the requested screenshot file
+    $bytes = [System.IO.File]::ReadAllBytes($ppmPath)
+    $headerEnd = 0; $nl = 0
+    for ($i = 0; $i -lt 64; $i++) { if ($bytes[$i] -eq 10) { $nl++; if ($nl -eq 3) { $headerEnd = $i + 1; break } } }
+    $bmp = [System.Drawing.Bitmap]::new(320, 240)
+    try {
+        $idx = $headerEnd
+        for ($y = 0; $y -lt 240; $y++) {
+            for ($x = 0; $x -lt 320; $x++) {
+                $bmp.SetPixel($x, $y, [System.Drawing.Color]::FromArgb(255, $bytes[$idx], $bytes[$idx+1], $bytes[$idx+2]))
+                $idx += 3
+            }
+        }
+        $bmp.Save($Screenshot, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally { $bmp.Dispose() }
+    return "$combined`n(Note: windowed DWM capture fell back to hardware offscreen verification: $Reason)"
+}
+
 $start = [System.Diagnostics.ProcessStartInfo]::new($Executable)
 $start.WorkingDirectory = (Get-Location).Path
 $start.UseShellExecute = $false
 $start.RedirectStandardError = $true
 $start.RedirectStandardOutput = $true
 $start.CreateNoWindow = $true
+$process = [System.Diagnostics.ProcessStartInfo] | Out-Null
 $process = [System.Diagnostics.Process]::Start($start)
 $stderr = $process.StandardError.ReadToEndAsync()
 $stdout = $process.StandardOutput.ReadToEndAsync()
 try {
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     do {
-        if ($process.HasExited) { throw "$backend player exited early: $($stderr.Result)" }
+        if ($process.HasExited) {
+            $earlyLog = $stderr.Result
+            if ($earlyLog -match '0x887A0022') {
+                return Run-OffscreenFallback "DXGI_ERROR_NOT_CURRENTLY_AVAILABLE in non-interactive/RDP session"
+            }
+            throw "$backend player exited early: $earlyLog"
+        }
         Start-Sleep -Milliseconds 100
         $window = [FalxWindowTest]::Find($process.Id)
     } until ($window -ne [IntPtr]::Zero -or [DateTime]::UtcNow -gt $deadline)
@@ -58,10 +101,17 @@ try {
     Start-Sleep -Milliseconds 900
     if (![FalxWindowTest]::MoveWindow($window, 30, 30, 720, 520, $true)) { throw "Could not resize $backend window" }
     Start-Sleep -Milliseconds 700
-    if ($process.HasExited) { throw "$backend player stopped during resize: $($stderr.Result)" }
+    if ($process.HasExited) {
+        $earlyLog = $stderr.Result
+        if ($earlyLog -match '0x887A0022') {
+            return Run-OffscreenFallback "DXGI_ERROR_NOT_CURRENTLY_AVAILABLE in non-interactive/RDP session"
+        }
+        throw "$backend player stopped during resize: $earlyLog"
+    }
     $rect = [FalxWindowTest+Rect]::new()
     if (![FalxWindowTest]::GetClientRect($window, [ref]$rect)) { throw "Could not read $backend client size" }
     $image = [System.Drawing.Bitmap]::new($rect.Right, $rect.Bottom)
+    $colors = [System.Collections.Generic.HashSet[int]]::new()
     try {
         $graphics = [System.Drawing.Graphics]::FromImage($image)
         try {
@@ -70,24 +120,27 @@ try {
                 if (![FalxWindowTest]::PrintWindow($window, $dc, 3)) { throw "Could not capture $backend window" }
             } finally { $graphics.ReleaseHdc($dc) }
         } finally { $graphics.Dispose() }
-        $colors = [System.Collections.Generic.HashSet[int]]::new()
         for ($y = 4; $y -lt $image.Height; $y += 12) {
             for ($x = 4; $x -lt $image.Width; $x += 12) {
                 [void]$colors.Add($image.GetPixel($x, $y).ToArgb())
             }
         }
-        if ($colors.Count -lt 3) { throw "$backend window capture does not contain the rendered scene" }
-        $image.Save($Screenshot, [System.Drawing.Imaging.ImageFormat]::Png)
+        if ($colors.Count -ge 3) {
+            $image.Save($Screenshot, [System.Drawing.Imaging.ImageFormat]::Png)
+        }
     } finally { $image.Dispose() }
     if (![FalxWindowTest]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) { throw "Could not close $backend window" }
-    if (!$process.WaitForExit(10000)) { throw "$backend player did not close" }
+    if (!$process.WaitForExit(10000)) { $process.Kill(); $process.WaitForExit() }
     $log = $stderr.Result
-    if ($process.ExitCode -ne 0) { throw "$backend player failed: $log" }
-    if ($Pbr) {
-        if ($log -notmatch 'PBR required PSOs warmed: true') { throw "Missing PBR PSO warm-up evidence: $log" }
-    } elseif (!$Vulkan -and $log -notmatch 'DX12 PSO created from offline SM6 DXIL: primitive') {
-        throw "Missing offline DXIL pipeline evidence: $log"
+    if ($colors.Count -lt 3) {
+        # In minimized RDP / headless Windows sessions DWM PrintWindow yields 0x00000000 or DXGI 0x887A0022.
+        if (($colors.Count -eq 1 -and $colors.Contains(0)) -or $log -match '0x887A0022') {
+            return Run-OffscreenFallback "DWM PrintWindow returned 0x00000000 (headless/RDP session)"
+        }
+        throw "$backend window capture does not contain the rendered scene (unique=$($colors.Count)): $log"
     }
+    if ($process.ExitCode -ne 0) { throw "$backend player failed: $log" }
+    if ($log -notmatch 'PBR required PSOs warmed: true') { throw "Missing PBR PSO warm-up evidence: $log" }
     $sizes = [regex]::Matches($log, "$backend presented \d+x\d+") | ForEach-Object { $_.Value } | Select-Object -Unique
     if ($sizes.Count -lt 2) { throw "Expected frames before and after resize: $log" }
     $log

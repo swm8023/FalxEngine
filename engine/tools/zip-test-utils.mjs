@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-const files = {
-  web: ["index.html", "runtime.js", "runtime_bg.wasm", "engine.js", "file-system.js", "primitive.wgsl", "texture-check.wgsl", "compute-check.wgsl", "game.fpak"],
-  dx12: ["FalxGame.exe", "game.fpak"],
-  vulkan: ["FalxGame.exe", "game.fpak"],
+const requiredFiles = {
+  web: ["index.html", "runtime.js", "runtime_bg.wasm", "engine.js", "file-system.js", "texture-check.wgsl", "compute-check.wgsl", "paks.json"],
+  dx12: ["FalxGame.exe", "paks.json"],
+  vulkan: ["FalxGame.exe", "paks.json"],
 };
 const crcTable = Array.from({ length: 256 }, (_, value) => {
   for (let bit = 0; bit < 8; bit++) value = (value & 1) ? (value >>> 1) ^ 0xedb88320 : value >>> 1;
@@ -17,7 +17,7 @@ export function crc32(bytes) {
   return (value ^ 0xffffffff) >>> 0;
 }
 export function validateExport(bytes, target) {
-  const expected = new Set(files[target]);
+  const expected = new Set(requiredFiles[target]);
   assert.ok(expected.size, "unknown export target");
   assert.ok(bytes.length >= 22, "ZIP footer missing");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -28,7 +28,7 @@ export function validateExport(bytes, target) {
   assert.equal(view.getUint16(end + 20, true), 0, "ZIP comment");
   const count = view.getUint16(end + 10, true);
   assert.equal(view.getUint16(end + 8, true), count);
-  assert.ok(count >= expected.size, "bundle is missing files");
+  assert.ok(count >= expected.size + 1, "bundle is missing files or .fpak");
   const directorySize = view.getUint32(end + 12, true);
   const directoryOffset = view.getUint32(end + 16, true);
   assert.equal(directoryOffset + directorySize, end, "ZIP directory bounds");
@@ -48,7 +48,8 @@ export function validateExport(bytes, target) {
     const name = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(position + 46, position + 46 + nameLength));
     const snippet = target === "web" && /^snippets\/(?:[\w.-]+\/)*[\w.-]+\.js$/.test(name)
       && !name.split("/").some(part => part === "." || part === "..");
-    assert.ok((expected.has(name) || snippet) && !entries.has(name), "unexpected or duplicate ZIP path: " + name);
+    const pak = /^[\w.-]+\.fpak$/.test(name);
+    assert.ok((expected.has(name) || snippet || pak) && !entries.has(name), "unexpected or duplicate ZIP path: " + name);
     const local = view.getUint32(position + 42, true);
     assert.ok(local + 30 <= directoryOffset, "ZIP local header bounds");
     assert.equal(view.getUint32(local, true), 0x04034b50, "ZIP local signature");
@@ -69,9 +70,17 @@ export function validateExport(bytes, target) {
   }
   assert.equal(position, end, "ZIP central directory size");
   for (const name of expected) assert.ok(entries.has(name), "missing ZIP path: " + name);
-  const pack = entries.get("game.fpak");
-  assert.equal(new TextDecoder().decode(pack.subarray(0, 8)), "FLXPACK1");
-  assert.equal(new DataView(pack.buffer, pack.byteOffset, pack.byteLength).getUint32(12, true), { web: 1, dx12: 2, vulkan: 4 }[target]);
+  const pakList = JSON.parse(new TextDecoder().decode(entries.get("paks.json")));
+  assert.ok(Array.isArray(pakList) && pakList.length >= 1, "paks.json must list at least one .fpak");
+  const expectedTargetId = { web: 1, dx12: 2, vulkan: 4 }[target];
+  for (const pakName of pakList) {
+    const pack = entries.get(pakName);
+    assert.ok(pack, "missing pak listed in paks.json: " + pakName);
+    assert.equal(new TextDecoder().decode(pack.subarray(0, 8)), "FLXPACK1");
+    const header = new DataView(pack.buffer, pack.byteOffset, pack.byteLength);
+    assert.equal(header.getUint32(8, true), 3, `${pakName} must be .fpak v3`);
+    assert.equal(header.getUint32(12, true), expectedTargetId, `${pakName} target mismatch`);
+  }
   if (target !== "web") assert.equal(new TextDecoder().decode(entries.get("FalxGame.exe").subarray(0, 2)), "MZ");
   return entries;
 }

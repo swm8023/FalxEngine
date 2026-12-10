@@ -264,7 +264,12 @@ impl DirectoryProject {
         self.registry
             .get(self.active_scene)
             .map(|r| r.source_file.clone())
-            .ok_or_else(|| Error(format!("active scene {} missing from registry", self.active_scene)))
+            .ok_or_else(|| {
+                Error(format!(
+                    "active scene {} missing from registry",
+                    self.active_scene
+                ))
+            })
     }
 
     pub fn active_scene_toml(&self) -> Result<SceneToml> {
@@ -398,7 +403,10 @@ pub fn decode_stored_zip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
         if sig == 0x0201_4b50 || sig == 0x0605_4b50 {
             break;
         }
-        ensure(sig == 0x0403_4b50 && pos + 30 <= bytes.len(), "invalid zip archive")?;
+        ensure(
+            sig == 0x0403_4b50 && pos + 30 <= bytes.len(),
+            "invalid zip archive",
+        )?;
         let method = u16::from_le_bytes(bytes[pos + 8..pos + 10].try_into().unwrap());
         ensure(method == 0, "project zip must use stored entries")?;
         let size = u32::from_le_bytes(bytes[pos + 18..pos + 22].try_into().unwrap()) as usize;

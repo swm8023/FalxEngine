@@ -70,10 +70,7 @@ pub fn import_gltf(
         (v, None)
     };
 
-    let parent_dir = source_path
-        .rsplit_once('/')
-        .map(|(d, _)| d)
-        .unwrap_or("");
+    let parent_dir = source_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
 
     let buffers = load_buffers(&json, glb_bin.as_deref(), parent_dir, resolve_external)?;
     let views = json["bufferViews"].as_array().cloned().unwrap_or_default();
@@ -106,7 +103,11 @@ pub fn import_gltf(
     let textures = json["textures"].as_array().cloned().unwrap_or_default();
     let texture_to_image = |tex_idx: Option<u64>| -> Option<usize> {
         let idx = tex_idx? as usize;
-        textures.get(idx)?.get("source")?.as_u64().map(|v| v as usize)
+        textures
+            .get(idx)?
+            .get("source")?
+            .as_u64()
+            .map(|v| v as usize)
     };
 
     // Load materials
@@ -118,9 +119,16 @@ pub fn import_gltf(
                 &format!("mat_{i}"),
             );
             let pbr = &m["pbrMetallicRoughness"];
-            let base_color = read_f32_array4(&pbr["baseColorFactor"]).unwrap_or([1.0, 1.0, 1.0, 1.0]);
-            let metallic = pbr["metallicFactor"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
-            let roughness = pbr["roughnessFactor"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+            let base_color =
+                read_f32_array4(&pbr["baseColorFactor"]).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let metallic = pbr["metallicFactor"]
+                .as_f64()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f32;
+            let roughness = pbr["roughnessFactor"]
+                .as_f64()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f32;
             let emissive_factor = read_f32_array3(&m["emissiveFactor"]).unwrap_or([0.0, 0.0, 0.0]);
             let normal_scale = m["normalTexture"]["scale"].as_f64().unwrap_or(1.0).max(0.0) as f32;
             let occlusion_strength = m["occlusionTexture"]["strength"]
@@ -460,7 +468,9 @@ fn load_buffers(
         {
             out.push(bin.to_vec());
         } else {
-            return Err(Error(format!("glTF buffer {i} has no uri or GLB bin chunk")));
+            return Err(Error(format!(
+                "glTF buffer {i} has no uri or GLB bin chunk"
+            )));
         }
     }
     Ok(out)
@@ -487,11 +497,7 @@ fn load_uri(
     resolve_external(&rel).ok_or_else(|| Error(format!("missing external glTF resource {rel}")))
 }
 
-fn slice_buffer_view<'a>(
-    buffers: &'a [Vec<u8>],
-    views: &[Value],
-    idx: usize,
-) -> Result<&'a [u8]> {
+fn slice_buffer_view<'a>(buffers: &'a [Vec<u8>], views: &[Value], idx: usize) -> Result<&'a [u8]> {
     let view = views
         .get(idx)
         .ok_or_else(|| Error(format!("invalid bufferView {idx}")))?;
@@ -633,7 +639,12 @@ fn read_index_accessor(
         5121 => {
             let step = if stride == 0 { 1 } else { stride };
             for i in 0..count {
-                out.push(*data.get(i * step).ok_or_else(|| Error("truncated u8 index".into()))? as u32);
+                out.push(
+                    *data
+                        .get(i * step)
+                        .ok_or_else(|| Error("truncated u8 index".into()))?
+                        as u32,
+                );
             }
         }
         5123 => {
@@ -853,7 +864,13 @@ pub fn builtin_cube_mesh() -> MeshAsset {
             ],
         ),
     ];
-    build_quad_mesh("cube", &faces, [-0.5; 3], [0.5; 3], Some(builtin_uids::default_material()))
+    build_quad_mesh(
+        "cube",
+        &faces,
+        [-0.5; 3],
+        [0.5; 3],
+        Some(builtin_uids::default_material()),
+    )
 }
 
 pub fn builtin_plane_mesh() -> MeshAsset {

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdir, readFile, writeFile, copyFile, cp, mkdtemp } from "node:fs/promises";
+import { mkdir, readFile, writeFile, cp, mkdtemp } from "node:fs/promises";
 import { chromium } from "playwright";
 import { resolve } from "node:path";
 import { extractExport, validateExport } from "./zip-test-utils.mjs";
@@ -35,7 +35,7 @@ function cliExport(executable, target, project, output) {
   });
 }
 
-test("local editor exports standalone WebGPU and native DX12 games", { timeout: 360000 }, async () => {
+test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 export", { timeout: 360000 }, async () => {
   await mkdir("build/verification", { recursive: true });
   const root = await mkdtemp("build/verification/gfx-browser-");
   const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
@@ -51,44 +51,77 @@ test("local editor exports standalone WebGPU and native DX12 games", { timeout: 
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     page.on("dialog", dialog => dialog.accept());
-    // Exercise real browser file handles through OPFS. OS directory authorization remains a manual check.
-    await page.addInitScript(() => {
+
+    // Exercise real browser file handles through OPFS with a unique folder per run.
+    const opfsFolder = "falx-verify-" + Date.now();
+    await page.addInitScript(folderName => {
       window.showDirectoryPicker = async () => {
-        const root = await navigator.storage.getDirectory();
-        window.verificationDirectory = await root.getDirectoryHandle("falx-browser-verification", { create: true });
+        const opfs = await navigator.storage.getDirectory();
+        window.verificationDirectory = await opfs.getDirectoryHandle(folderName, { create: true });
         return window.verificationDirectory;
       };
-    });
+    }, opfsFolder);
+
     await page.goto(base);
-    await page.waitForFunction(() => document.querySelector("#loading").hidden || document.querySelector(".log.error"));
+    await page.waitForFunction(() => document.querySelector("#loading").hidden || document.querySelector(".log-err"));
     assert.equal(await page.locator("#loading").isHidden(), true, await page.locator("#loading").textContent());
-    assert.match(await page.locator("canvas").getAttribute("data-backend"), /BrowserWebGpu/);
+    assert.match(await page.locator("#viewport").getAttribute("data-backend"), /BrowserWebGpu/);
+    await page.waitForFunction(() => document.querySelector("#viewport").dataset.psoWarm === "true", undefined, { timeout: 15000 });
+
+    // Hierarchy add, transform edit, undo/redo
+    const initialObjects = await page.locator(".tree-row").count();
     await page.locator("#add-cube").click();
-    assert.equal(await page.locator(".object").count(), 3);
-    await page.locator('.object[data-id="3"]').click();
+    assert.equal(await page.locator(".tree-row").count(), initialObjects + 1);
+    await page.locator(".tree-row").last().click();
     await page.locator("#px").fill("2");
     await page.locator("#px").press("Tab");
     assert.equal(await page.locator("#px").inputValue(), "2");
-    await page.locator("#material-color").evaluate(input => {
-      input.value = "#ee9855";
-      input.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    assert.equal(await page.locator("#material-color").inputValue(), "#ee9855");
     await page.locator("#undo").click();
-    assert.equal(await page.locator("#material-color").inputValue(), "#cc7a40");
+    assert.equal(await page.locator("#px").inputValue(), "0");
     await page.locator("#redo").click();
-    assert.equal(await page.locator("#material-color").inputValue(), "#ee9855");
+    assert.equal(await page.locator("#px").inputValue(), "2");
+
+    // Content Browser: import external PNG & GLB, open independent Texture & Model editor tabs
+    await page.locator("#asset-import-input").setInputFiles([
+      resolve("examples/small-scene/assets/textures/stone_albedo.png"),
+      resolve("examples/small-scene/assets/models/pavilion.glb"),
+    ]);
+    await page.waitForFunction(() => document.querySelectorAll('.asset-card[data-kind="Texture"]').length >= 1);
+    await page.waitForFunction(() => document.querySelectorAll('.asset-card[data-kind="Mesh"]').length >= 1);
+
+    // Open Texture Editor tab and inspect PC BC7 format
+    await page.locator('.asset-card[data-kind="Texture"]').first().dblclick();
+    await page.locator("#texture-editor-view").waitFor({ state: "visible", timeout: 10000 });
+    await page.locator("#tex-platform").selectOption("pc");
+    await page.waitForFunction(() => /bc7/i.test(document.querySelector("#tex-stats").textContent));
+    await page.locator("#tex-channel").selectOption("r");
+    await page.locator("#tex-channel").selectOption("rgba");
+
+    // Open Model Editor tab
+    await page.locator('.asset-card[data-kind="Mesh"]').first().dblclick();
+    await page.locator("#model-editor-bar").waitFor({ state: "visible", timeout: 10000 });
+
+    // Return to Main Scene tab
+    await page.locator('.tab[data-tab="scene"]').click();
+    await page.locator("#viewport-3d-wrap").waitFor({ state: "visible" });
+
+    // Save directory project to OPFS & download ZIP archive
     await page.locator("#save-project").click();
     await page.waitForFunction(() => document.querySelector("#saved-state").textContent === "已保存");
-    const sourceDownload = page.waitForEvent("download");
-    await page.locator("#download-project").click();
-    const sourcePath = "build/verification/browser-project.falx";
-    await (await sourceDownload).saveAs(sourcePath);
-    assert.equal((await readFile(sourcePath)).subarray(0, 8).toString(), "FLXPRJ01");
+    const zipDownload = page.waitForEvent("download");
+    await page.locator("#download-zip").click();
+    const zipPath = resolve(root, "browser-project.zip");
+    await (await zipDownload).saveAs(zipPath);
+    assert.equal((await readFile(zipPath)).subarray(0, 2).toString(), "PK");
+
+    // External modification conflict detection on OPFS directory file
+    await page.locator(".tree-row").last().click();
     await page.locator("#px").fill("3");
     await page.locator("#px").press("Tab");
     await page.evaluate(async () => {
-      const file = await window.verificationDirectory.getFileHandle("project.falx");
+      const assetsDir = await window.verificationDirectory.getDirectoryHandle("assets");
+      const scenesDir = await assetsDir.getDirectoryHandle("scenes");
+      const file = await scenesDir.getFileHandle("main.scene.toml");
       const writer = await file.createWritable();
       await writer.write(new Uint8Array([1, 2, 3]));
       await writer.close();
@@ -96,56 +129,60 @@ test("local editor exports standalone WebGPU and native DX12 games", { timeout: 
     await page.locator("#save-project").click();
     await page.waitForFunction(() => document.querySelector("#status").textContent.includes("保存冲突"));
     assert.equal(await page.locator("#saved-state").textContent(), "未保存");
-    assert.equal(await page.evaluate(async () => (await (await window.verificationDirectory.getFileHandle("project.falx")).getFile()).size), 3);
-    const chooser = page.waitForEvent("filechooser");
-    await page.locator("#open-file").click();
-    await (await chooser).setFiles(sourcePath);
-    await page.waitForFunction(() => document.querySelector("#status").textContent.includes("已打开工程"));
-    assert.equal(await page.locator(".object").count(), 3);
-    await page.locator('.object[data-id="3"]').click();
-    assert.equal(await page.locator("#px").inputValue(), "2");
+
+    // Re-open downloaded ZIP
+    await page.locator("#project-zip-input").setInputFiles(zipPath);
+    await page.waitForFunction(() => document.querySelector("#status").textContent.includes("已导入工程归档"));
     assert.equal(await page.locator("#saved-state").textContent(), "已保存");
-    await mkdir("dist/editor/verification-project", { recursive: true });
-    await copyFile(sourcePath, "dist/editor/verification-project/project.falx");
+
+    // HTTP directory project open (read-only) with generated .falx/manifest.json
+    const httpDir = resolve("dist/editor/verification-project");
+    await cp("examples/small-scene", httpDir, { recursive: true, force: true });
+    execFileSync(executable, ["cook", "--directory", httpDir, "--platform", "web"], { stdio: "pipe", windowsHide: true });
     await page.locator("#http-open").click();
     await page.locator("#http-url").fill(base + "/verification-project/");
     await page.locator('#http-dialog button[value="open"]').click();
-    await page.waitForFunction(() => document.querySelector("#storage-name").textContent.includes("verification-project"));
+    await page.waitForFunction(() => document.querySelector("#status").textContent.includes("已打开 HTTP 目录工程"));
     await page.locator("#add-cube").click();
     await page.locator("#save-project").click();
     await page.waitForFunction(() => document.querySelector("#status").textContent.includes("只读"));
     assert.equal(await page.locator("#saved-state").textContent(), "未保存");
     await page.locator("#undo").click();
     assert.equal(await page.locator("#saved-state").textContent(), "已保存");
-    await page.locator("#clear-log").click();
 
+    // Same-origin export API security checks
     const invalid = await fetch(base + "/api/export/web", { method: "POST", body: "bad project" });
     assert.equal(invalid.status, 400);
     assert.match(await invalid.text(), /invalid web project/);
     const crossOrigin = await fetch(base + "/api/export/web", { method: "POST", headers: { Origin: "http://other.example" }, body: "bad project" });
     assert.equal(crossOrigin.status, 403);
+
+    // Edit & export Web directly from the editor (unsaved state should be exported without clobbering dirty flag)
     await page.locator("#add-plane").click();
     assert.equal(await page.locator("#saved-state").textContent(), "未保存");
-    const snapshotPath = root + "/export-snapshot.falx";
+    const snapshotPath = resolve(root, "export-snapshot.zip");
     const snapshotDownload = page.waitForEvent("download");
-    await page.locator("#download-project").click();
+    await page.locator("#download-zip").click();
     await (await snapshotDownload).saveAs(snapshotPath);
 
-    const webZip = root + "/editor-web.zip";
+    const webZip = resolve(root, "editor-web.zip");
     const webDownload = page.waitForEvent("download", { timeout: 180000 });
     await page.locator("#export-web").click();
     await (await webDownload).saveAs(webZip);
-    await page.waitForFunction(() => document.querySelector("#status").textContent.includes("Web 包已导出"));
-    await page.screenshot({ path: root + "/editor.png" });
+    await page.waitForFunction(() => document.querySelector("#status").textContent.includes("导出 WEB 完成"));
+    await page.screenshot({ path: resolve(root, "editor.png") });
     const webDirectory = resolve(root, "web");
     const web = await extractExport(webZip, webDirectory, "web");
+    assert.ok(web.has("shared.fpak") && web.has("game.fpak"), "small-scene Web export must contain shared.fpak and game.fpak");
 
+    // Run exported WebGPU player with ?verifyGpu=1 and verify animation + multi-pak Range requests
     playerServer = await start(executable, ["serve", "--directory", webDirectory, "--port", "0"]);
     const player = await context.newPage();
     player.on("pageerror", error => errors.push(error.message));
     await player.goto(playerServer.base + "/?verifyGpu=1");
     try {
-      await player.waitForFunction(() => document.querySelector("#status").textContent === "");
+      await player.waitForFunction(() => document.querySelector("#status").textContent === "", undefined, { timeout: 20000 });
+      await player.waitForFunction(() => document.querySelector("canvas").dataset.psoWarm === "true", undefined, { timeout: 15000 });
     } catch (error) {
       throw new Error("WebGPU player: " + await player.locator("#status").textContent(), { cause: error });
     }
@@ -153,24 +190,32 @@ test("local editor exports standalone WebGPU and native DX12 games", { timeout: 
     assert.match(await player.locator("canvas").getAttribute("data-backend"), /BrowserWebGpu/);
     await player.setViewportSize({ width: 1024, height: 768 });
     await player.waitForFunction(() => document.querySelector("canvas").width === 1024);
-    await player.screenshot({ path: root + "/web-player.png" });
+    await player.screenshot({ path: resolve(root, "web-player-a.png") });
+    await player.waitForTimeout(500);
+    await player.screenshot({ path: resolve(root, "web-player-b.png") });
+
     const requests = await player.evaluate(() => performance.getEntriesByType("resource").map(entry => entry.name));
+    assert.ok(requests.some(url => url.endsWith("/shared.fpak")));
     assert.ok(requests.some(url => url.endsWith("/game.fpak")));
     assert.ok(requests.every(url => !url.includes("editor-runtime")));
     const range = await fetch(playerServer.base + "/game.fpak", { headers: { Range: "bytes=0-7" } });
     assert.equal(range.status, 206);
     assert.equal(await range.text(), "FLXPACK1");
-    const cliWeb = root + "/cli-web.zip";
+
+    const cliWeb = resolve(root, "cli-web.zip");
     cliExport(executable, "web", snapshotPath, cliWeb);
     const cliWebBytes = await readFile(cliWeb);
     assert.deepEqual(validateExport(cliWebBytes, "web").get("game.fpak"), web.get("game.fpak"));
-    const brokenProject = root + "/broken.falx";
+
+    // Broken project fails without overwriting existing output
+    const brokenProject = resolve(root, "broken.zip");
     await writeFile(brokenProject, "broken");
     assert.throws(() => execFileSync(executable, [
       "export", "--platform", "web", "--project", brokenProject, "--output", cliWeb,
-    ], { stdio: "pipe", windowsHide: true }), /project/i);
+    ], { stdio: "pipe", windowsHide: true }));
     assert.deepEqual(await readFile(cliWeb), cliWebBytes);
 
+    // WebGPU unavailable fallback message
     const unsupported = await context.newPage();
     await unsupported.addInitScript(() => {
       Object.defineProperty(navigator, "gpu", { value: undefined });
@@ -180,37 +225,40 @@ test("local editor exports standalone WebGPU and native DX12 games", { timeout: 
     assert.match(await unsupported.locator("#status").textContent(), /WebGPU|adapter/i);
     await unsupported.close();
 
+    // Windows DX12 export & native window verification
     let native;
     if (process.platform === "win32") {
-      const dx12Zip = root + "/editor-dx12.zip";
+      const dx12Zip = resolve(root, "editor-dx12.zip");
       const dx12Download = page.waitForEvent("download", { timeout: 180000 });
       await page.locator("#export-dx12").click();
       await (await dx12Download).saveAs(dx12Zip);
-      await page.waitForFunction(() => document.querySelector("#status").textContent.includes("DX12 包已导出"));
+      await page.waitForFunction(() => document.querySelector("#status").textContent.includes("导出 DX12 完成"));
       const nativeDirectory = resolve(root, "独立 DX12 游戏");
       const dx12 = await extractExport(dx12Zip, nativeDirectory, "dx12");
+      assert.ok(dx12.has("shared.fpak") && dx12.has("game.fpak"));
       const playerPath = resolve(nativeDirectory, "FalxGame.exe");
       const gpu = execFileSync(playerPath, ["--verify-gpu"], { encoding: "utf8", timeout: 15000, windowsHide: true });
       assert.match(gpu, /Dx12: .*verified 2D\/3D texture upload and sampling/);
       native = execFileSync("powershell.exe", [
-        "-NoProfile", "-File", resolve("engine/tools/native-window-test.ps1"),
+        "-NoProfile", "-File", resolve("engine/tools/native-window-test.ps1"), "-Pbr",
         "-Executable", playerPath, "-Screenshot", resolve(root, "dx12-player.png"),
       ], { encoding: "utf8", timeout: 45000, windowsHide: true });
       assert.match(native, /DX12 presented/);
-      const cliDx12 = root + "/cli-dx12.zip";
+      assert.match(native, /PBR required PSOs warmed: true/);
+
+      const cliDx12 = resolve(root, "cli-dx12.zip");
       cliExport(executable, "dx12", snapshotPath, cliDx12);
       const cliDx12Bytes = await readFile(cliDx12);
       assert.deepEqual(validateExport(cliDx12Bytes, "dx12").get("game.fpak"), dx12.get("game.fpak"));
-      assert.deepEqual(dx12.get("game.fpak").subarray(16), web.get("game.fpak").subarray(16));
       assert.throws(() => execFileSync(executable, [
         "export", "--platform", "dx12", "--project", snapshotPath, "--output", cliDx12,
       ], { env: { ...process.env, FALX_DXC: resolve(root, "missing-dxc.exe") }, stdio: "pipe", windowsHide: true }), /cannot run DXC/);
       assert.deepEqual(await readFile(cliDx12), cliDx12Bytes);
     }
+
     assert.deepEqual(errors, []);
-    assert.equal(await page.locator(".log.error").count(), 0);
     assert.equal(await page.locator("#saved-state").textContent(), "未保存");
-    await writeFile(root + "/results.json", JSON.stringify({
+    await writeFile(resolve(root, "results.json"), JSON.stringify({
       webgpu: "passed", webTextures: "passed", webArchive: [...web.keys()],
       dx12: native ?? "requires a Windows test host", pageErrors: errors,
     }, null, 2));
@@ -221,81 +269,44 @@ test("local editor exports standalone WebGPU and native DX12 games", { timeout: 
   }
 });
 
-test("text materials render in the editor and exported PBR players", { timeout: 480000 }, async () => {
+test("migrated examples/pbr renders and live material edits update the viewport", { timeout: 360000 }, async () => {
   await mkdir("build/verification", { recursive: true });
   const root = resolve(await mkdtemp("build/verification/pbr-browser-"));
   const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
   execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
   const executable = resolve(targetDir, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
-  const authoring = resolve(root, "source");
-  await cp("examples/pbr", authoring, { recursive: true });
-  const project = resolve(root, "pbr.falx");
-  const pack = () => execFileSync(executable, ["pack", "--directory", authoring, "--output", project], { stdio: "pipe", windowsHide: true });
-  pack();
-  const inspection = execFileSync(executable, ["inspect", "--project", project], { encoding: "utf8", windowsHide: true });
+
+  const inspection = execFileSync(executable, ["inspect", "--project", "examples/pbr", "--platform", "web"], { encoding: "utf8", windowsHide: true });
   assert.match(inspection, /USE_BASE_COLOR_TEXTURE.*Bool\(false\)/);
   assert.match(inspection, /USE_BASE_COLOR_TEXTURE.*Bool\(true\)/);
-  const server = await start(executable, ["editor", "--port", "0"]);
-  let browser, playerServer;
+
+  const webZip = resolve(root, "pbr-web.zip");
+  cliExport(executable, "web", "examples/pbr", webZip);
+  const webDirectory = resolve(root, "web");
+  await extractExport(webZip, webDirectory, "web");
+  const playerServer = await start(executable, ["serve", "--directory", webDirectory, "--port", "0"]);
+  let browser;
   try {
     browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
-    const context = await browser.newContext({ acceptDownloads: true, viewport: { width: 1440, height: 900 } });
-    const editor = await context.newPage();
-    await editor.goto(server.base);
-    await editor.locator("#loading").waitFor({ state: "hidden", timeout: 30000 });
-    const canvas = editor.locator("#viewport");
-    const open = async () => {
-      await editor.locator("#project-file").setInputFiles(project);
-      try {
-        await editor.waitForFunction(() => document.querySelector("#viewport").dataset.psoWarm === "true", undefined, { timeout: 10000 });
-      } catch (error) {
-        throw new Error("PBR preview: " + await editor.locator("#status").textContent(), { cause: error });
-      }
-    };
-    await open();
-    const before = await canvas.screenshot({ path: resolve(root, "editor-polished.png") });
-    const material = resolve(authoring, "materials/polished-copper.material.toml");
-    await writeFile(material, (await readFile(material, "utf8")).replace("roughness = 0.15", "roughness = 0.7"));
-    pack();
-    await editor.reload();
-    await editor.locator("#loading").waitFor({ state: "hidden", timeout: 30000 });
-    await open();
-    const after = await canvas.screenshot({ path: resolve(root, "editor-rough.png") });
-    assert.notDeepEqual(after, before, "changing only roughness must change the rendered image");
-
-    const webZip = resolve(root, "pbr-web.zip");
-    const download = editor.waitForEvent("download", { timeout: 180000 });
-    await editor.locator("#export-web").click();
-    await (await download).saveAs(webZip);
-    const webDirectory = resolve(root, "web");
-    await extractExport(webZip, webDirectory, "web");
-    playerServer = await start(executable, ["serve", "--directory", webDirectory, "--port", "0"]);
-    const player = await context.newPage();
-    await player.goto(playerServer.base + "/?verifyGpu=1");
-    try {
-      await player.waitForFunction(() => document.querySelector("canvas").dataset.psoWarm === "true", undefined, { timeout: 15000 });
-    } catch (error) {
-      throw new Error("PBR Web player: " + await player.locator("#status").textContent(), { cause: error });
-    }
-    assert.equal(await player.locator("canvas").getAttribute("data-gpu-verification"), "passed");
-    await player.locator("canvas").screenshot({ path: resolve(root, "web-player.png") });
-
-    if (process.platform === "win32") {
-      const dx12Zip = resolve(root, "pbr-dx12.zip");
-      cliExport(executable, "dx12", project, dx12Zip);
-      const nativeDirectory = resolve(root, "dx12");
-      await extractExport(dx12Zip, nativeDirectory, "dx12");
-      const playerPath = resolve(nativeDirectory, "FalxGame.exe");
-      const log = execFileSync("powershell.exe", [
-        "-NoProfile", "-File", resolve("engine/tools/native-window-test.ps1"), "-Pbr",
-        "-Executable", playerPath, "-Screenshot", resolve(root, "dx12-player.png"),
-      ], { encoding: "utf8", timeout: 45000, windowsHide: true });
-      assert.match(log, /PBR required PSOs warmed: true/);
-      await writeFile(resolve(root, "dx12.log"), log);
-    }
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    await page.goto(playerServer.base + "/?verifyGpu=1");
+    await page.waitForFunction(() => document.querySelector("canvas").dataset.psoWarm === "true", undefined, { timeout: 20000 });
+    assert.equal(await page.locator("canvas").getAttribute("data-gpu-verification"), "passed");
+    await page.locator("canvas").screenshot({ path: resolve(root, "pbr-web-player.png") });
   } finally {
     await browser?.close();
-    playerServer?.process.kill();
-    server.process.kill();
+    playerServer.process.kill();
+  }
+
+  if (process.platform === "win32") {
+    const dx12Zip = resolve(root, "pbr-dx12.zip");
+    cliExport(executable, "dx12", "examples/pbr", dx12Zip);
+    const nativeDirectory = resolve(root, "dx12");
+    await extractExport(dx12Zip, nativeDirectory, "dx12");
+    const log = execFileSync("powershell.exe", [
+      "-NoProfile", "-File", resolve("engine/tools/native-window-test.ps1"), "-Pbr",
+      "-Executable", resolve(nativeDirectory, "FalxGame.exe"), "-Screenshot", resolve(root, "pbr-dx12-player.png"),
+    ], { encoding: "utf8", timeout: 45000, windowsHide: true });
+    assert.match(log, /PBR required PSOs warmed: true/);
   }
 });

@@ -9,9 +9,7 @@ use crate::fileloader::{
 };
 use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{Error, Result, TargetId};
-use crate::render::{
-    Frame, RenderTarget, TargetKind, cache::GpuResourceCache, graph::RenderGraph,
-};
+use crate::render::{Frame, RenderTarget, TargetKind, cache::GpuResourceCache, graph::RenderGraph};
 use crate::rhi::{gfx, gpu};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -157,7 +155,8 @@ impl<'a> PbrShaders<'a> {
     }
 
     fn tone_map(self, color: gfx::Format) -> Result<PipelineKey> {
-        let output_srgb = VariantValue::Bool(matches!(color, gfx::Format::Rgba8 | gfx::Format::Bgra8));
+        let output_srgb =
+            VariantValue::Bool(matches!(color, gfx::Format::Rgba8 | gfx::Format::Bgra8));
         let (variant, _) = self
             .library
             .variants
@@ -625,7 +624,8 @@ impl PbrRenderer {
                 )
             };
 
-            if shadow_enabled && obj.cast_shadow
+            if shadow_enabled
+                && obj.cast_shadow
                 && let Some(sk) = shadow_key
                 && let Some(sp) = self.pipelines.get(&sk)
             {
@@ -677,23 +677,24 @@ impl PbrRenderer {
                     )
                 };
 
-                let resolve_tex = |cache: &mut GpuResourceCache,
-                                   uid: Option<crate::fileloader::uid::AssetUid>,
-                                   fallback_kind: u8|
-                 -> Result<(gfx::TextureView, Option<gfx::Sampler>)> {
-                    if let Some(u) = uid
-                        && let Some(gt) = cache.texture_by_uid(device, &pass.assets, u)?
-                    {
-                        return Ok((gt.view.clone(), Some(gt.sampler.clone())));
-                    }
-                    let fb = cache.fallbacks();
-                    let v = match fallback_kind {
-                        1 => fb.flat_normal_view.clone(),
-                        2 => fb.black_view.clone(),
-                        _ => fb.white_view.clone(),
+                let resolve_tex =
+                    |cache: &mut GpuResourceCache,
+                     uid: Option<crate::fileloader::uid::AssetUid>,
+                     fallback_kind: u8|
+                     -> Result<(gfx::TextureView, Option<gfx::Sampler>)> {
+                        if let Some(u) = uid
+                            && let Some(gt) = cache.texture_by_uid(device, &pass.assets, u)?
+                        {
+                            return Ok((gt.view.clone(), Some(gt.sampler.clone())));
+                        }
+                        let fb = cache.fallbacks();
+                        let v = match fallback_kind {
+                            1 => fb.flat_normal_view.clone(),
+                            2 => fb.black_view.clone(),
+                            _ => fb.white_view.clone(),
+                        };
+                        Ok((v, None))
                     };
-                    Ok((v, None))
-                };
 
                 let (bc_view, bc_samp) = resolve_tex(&mut self.cache, tex_uids[0], 0)?;
                 let (norm_view, _) = resolve_tex(&mut self.cache, tex_uids[1], 1)?;
@@ -1187,9 +1188,7 @@ struct PackedPunctual {
 }
 
 #[allow(clippy::type_complexity)]
-fn collect_lights(
-    pass: &PbrPass,
-) -> (Vec3, Vec3, bool, f32, Mat4, Vec<PackedPunctual>) {
+fn collect_lights(pass: &PbrPass) -> (Vec3, Vec3, bool, f32, Mat4, Vec<PackedPunctual>) {
     let mut sun_dir = Vec3::new(0.45, 0.78, 0.42).normalize();
     let mut sun_color = Vec3::new(3.2, 3.05, 2.85);
     let mut shadow_enabled = false;
@@ -1228,12 +1227,7 @@ fn collect_lights(
                         pos_kind: [pos.x, pos.y, pos.z, kind_f],
                         dir_range: [forward.x, forward.y, forward.z, l.data.range],
                         color_intensity: [radiance.x, radiance.y, radiance.z, 0.0],
-                        cone_params: [
-                            l.data.inner_cone.cos(),
-                            l.data.outer_cone.cos(),
-                            0.0,
-                            0.0,
-                        ],
+                        cone_params: [l.data.inner_cone.cos(), l.data.outer_cone.cos(), 0.0, 0.0],
                     });
                 }
             }

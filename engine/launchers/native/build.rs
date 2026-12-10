@@ -71,7 +71,8 @@ fn main() {
         || "None".into(),
         |path| {
             let vertex = stage(&path.join(format!("texture-check.vs.{extension}")));
-            let fragment = stage(&path.join(format!("texture-check.{fragment_suffix}.{extension}")));
+            let fragment =
+                stage(&path.join(format!("texture-check.{fragment_suffix}.{extension}")));
             format!("Some(({vertex}, {fragment}))")
         },
     );

@@ -2,12 +2,12 @@
 
 # FalxEngine 引擎知识
 
-FalxEngine 使用 Rust 实现跨平台运行时，浏览器承载编辑器与 Web 游戏。公共 ECS 为 Game 与 Render 提供实体、组件、查询和系统调度。编辑器通过运行时公共接口操作场景，独立游戏由薄启动入口装配运行时。
+FalxEngine 是使用 Rust 实现的跨平台 3D 引擎框架，浏览器承载四区编辑器工作台与 WebGPU 游戏，桌面端与移动端由薄启动器装配同一 `falx-runtime` 运行时。
 
-当前框架支持基础几何的 WebGPU 编辑预览、工程保存与重开，以及同一工程的 WebGPU、Windows DX12 和 Android APK 导出。播放器通过公共 Render 和 gfx 接口绘制，Windows 用离线 DXIL 创建 PSO，Android 用离线 SPIR-V。
+当前框架已完整支持目录式工程与双标识（UID + Package Path）资产管线、glTF/PNG/JPG/HDR 导入与按平台 BC/ASTC 懒压缩、多 `.fpak` v3 挂载、组件化 ECS 与双桶增量同步、间接句柄热更新、4-Pass 前向 PBR（阴影、多光源、IBL 天空盒与 ACES 色调映射），以及 WebGPU、Windows DX12、Windows PC Vulkan 和 Android ARM64 Vulkan APK 四端一致导出与验证。
 
-开发工具使用 Rust CLI，运行 `cargo run` 可以构建并启动浏览器编辑器。
+开发工具使用 Rust CLI，运行 `cargo run` 即可构建并启动浏览器编辑器；`examples/small-scene/` 作为全链路小型 3D 场景基准。
 
-架构页说明实际模块、数据所有权和格式。路线图区分当前能力与后续目标。[架构](architecture.md) · [路线图](roadmap.md)
+架构页说明模块边界、资产格式、同步模型与四端宿主；路线图区分已完成基线与后续目标。[架构](architecture.md) · [路线图](roadmap.md)
 
-构建、启动和验证命令以仓库 README 为入口。设计约束以批准后的 spec 为依据。[README](../../../README.md) · [总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)
+构建、启动和验证命令以仓库 README 为入口，设计约束以批准后的 spec 为依据。[README](../../../README.md) · [小型场景架构](../../scope/2026-12-10-small-scene-architecture.md) · [总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)

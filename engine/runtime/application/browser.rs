@@ -185,10 +185,7 @@ pub fn activate_world(world_id: WorldId) -> Result<()> {
     with(|s| s.app.set_active_world(world_id))
 }
 
-async fn load_paks<F: FileSystem + Clone + 'static>(
-    fs: F,
-    spec: String,
-) -> Result<LoadedBundle> {
+async fn load_paks<F: FileSystem + Clone + 'static>(fs: F, spec: String) -> Result<LoadedBundle> {
     // Support comma-separated multi-pak list (e.g. "engine.fpak,game.fpak") or single "game.fpak".
     let pak_paths: Vec<&str> = spec
         .split(',')
@@ -268,9 +265,7 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
         s.width = width.clamp(1, 8192);
         s.height = height.clamp(1, 8192);
         if let Some(job) = s.pending.as_mut()
-            && let Poll::Ready(result) = job
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
+            && let Poll::Ready(result) = job.as_mut().poll(&mut Context::from_waker(Waker::noop()))
         {
             s.pending = None;
             match result {

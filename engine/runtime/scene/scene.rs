@@ -372,22 +372,18 @@ mod tests {
                 },
             ],
         };
-        let mut world = World::from_scene_asset(
-            WorldId(1),
-            &scene,
-            &store,
-            640,
-            480,
-            TargetId(1),
-            ViewId(1),
-        )
-        .unwrap();
+        let mut world =
+            World::from_scene_asset(WorldId(1), &scene, &store, 640, 480, TargetId(1), ViewId(1))
+                .unwrap();
         world.last_sync_tick = world.ecs.tick();
         world.ecs.advance_tick();
         world.update(&store, 1.0);
         let child = world.source_id_to_entity[&2];
         let wt = world.ecs.get::<WorldTransform>(child).unwrap();
         let pos = wt.model.transform_point3(glam::Vec3::ZERO);
-        assert!((pos.x - 2.0).abs() < 1e-4 && (pos.y - 2.0).abs() < 1e-4, "{pos:?}");
+        assert!(
+            (pos.x - 2.0).abs() < 1e-4 && (pos.y - 2.0).abs() < 1e-4,
+            "{pos:?}"
+        );
     }
 }

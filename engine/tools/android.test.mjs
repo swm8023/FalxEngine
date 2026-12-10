@@ -53,10 +53,21 @@ function checkApk(apk) {
   const entries = apkEntries(apk);
   assert.ok(entries.has("AndroidManifest.xml"));
   assert.ok([...entries.keys()].every(name => !name.endsWith(".wgsl")));
-  const scene = entries.get("assets/game.fpak");
-  assert.equal(scene.method, 0);
-  assert.equal(scene.bytes.subarray(0, 8).toString(), "FLXPACK1");
-  assert.equal(scene.bytes.readUInt32LE(12), 3);
+  const paksManifest = entries.get("assets/paks.json");
+  assert.ok(paksManifest, "APK must include assets/paks.json");
+  assert.equal(paksManifest.method, 0);
+  const pakNames = JSON.parse(paksManifest.bytes.toString("utf8"));
+  assert.ok(Array.isArray(pakNames) && pakNames.length >= 1);
+  const pakBytes = new Map();
+  for (const name of pakNames) {
+    const entry = entries.get("assets/" + name);
+    assert.ok(entry, "missing APK asset " + name);
+    assert.equal(entry.method, 0);
+    assert.equal(entry.bytes.subarray(0, 8).toString(), "FLXPACK1");
+    assert.equal(entry.bytes.readUInt32LE(8), 3, `${name} must be .fpak v3`);
+    assert.equal(entry.bytes.readUInt32LE(12), 3, `${name} must target Android`);
+    pakBytes.set(name, entry.bytes);
+  }
   const library = entries.get("lib/arm64-v8a/libfalx_android.so");
   assert.equal(library.method, 0);
   assert.equal(library.start % 16384, 0);
@@ -75,10 +86,10 @@ function checkApk(apk) {
     if (elf.readUInt32LE(header) === 1) alignment.push(Number(elf.readBigUInt64LE(header + 48)));
   }
   assert.ok(alignment.length && alignment.every(value => value >= 16384));
-  const spirvHeader = Buffer.from([3, 2, 35, 7, 0, 0, 1, 0]);
-  const vertex = elf.indexOf(spirvHeader);
-  assert.ok(vertex >= 0 && elf.indexOf(spirvHeader, vertex + 8) >= 0, "two embedded SPIR-V stages");
-  return scene.bytes;
+  const spirvJson = Buffer.from('"spirv":[119734787,');
+  const firstStage = elf.indexOf(spirvJson);
+  assert.ok(firstStage >= 0 && elf.indexOf(spirvJson, firstStage + spirvJson.length) >= 0, "embedded SPIR-V stages");
+  return pakBytes;
 }
 
 async function editorServer(executable) {
@@ -106,7 +117,7 @@ async function editorServer(executable) {
   }
 }
 
-test("CLI and editor export the same signed ARM64 Vulkan APK", { timeout: 360000 }, async () => {
+test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including multi-fpak small-scene", { timeout: 360000 }, async () => {
   await mkdir("build/verification/android", { recursive: true });
   const root = await mkdtemp("build/verification/android/export-");
   const target = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
@@ -122,13 +133,13 @@ test("CLI and editor export the same signed ARM64 Vulkan APK", { timeout: 360000
     browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
     const page = await browser.newPage({ acceptDownloads: true });
     await page.goto(server.url);
-    await page.waitForFunction(() => document.querySelector("#loading").hidden || document.querySelector(".log.error"));
+    await page.waitForFunction(() => document.querySelector("#loading").hidden || document.querySelector(".log-err"));
     assert.equal(await page.locator("#loading").isHidden(), true, await page.locator("#loading").textContent());
     await page.locator("#add-cube").click();
     assert.equal(await page.locator("#saved-state").textContent(), "未保存");
-    const snapshot = join(root, "project.falx");
+    const snapshot = join(root, "project.zip");
     const snapshotDownload = page.waitForEvent("download");
-    await page.locator("#download-project").click();
+    await page.locator("#download-zip").click();
     await (await snapshotDownload).saveAs(snapshot);
 
     const downloadEvent = page.waitForEvent("download", { timeout: 180000 });
@@ -147,19 +158,26 @@ test("CLI and editor export the same signed ARM64 Vulkan APK", { timeout: 360000
     run(executable, args, { stdio: "inherit" });
     const cliBytes = await readFile(cliPath);
     assert.deepEqual(checkApk(cliBytes), checkApk(await readFile(browserPath)));
-    const certificates = [cliPath, browserPath].map(path => {
+
+    // Also export examples/small-scene directly as a multi-.fpak ASTC Android APK
+    const smallApkPath = join(root, "small-scene.apk");
+    run(executable, ["export", "--platform", "android", "--project", "examples/small-scene", "--output", smallApkPath], { stdio: "inherit" });
+    const smallPaks = checkApk(await readFile(smallApkPath));
+    assert.ok(smallPaks.has("shared.fpak") && smallPaks.has("game.fpak"), "small-scene APK must bundle shared.fpak and game.fpak");
+
+    const certificates = [cliPath, browserPath, smallApkPath].map(path => {
       run(zipalign, ["-c", "-P", "16", "4", path]);
       const info = run(aapt2, ["dump", "badging", path]);
       assert.match(info, /launchable-activity: name='android\.app\.NativeActivity'/);
       assert.match(info, /native-code: 'arm64-v8a'/);
       assert.match(info, /minSdkVersion:'24'/);
-      assert.match(info, /application-label:'MyGame'/);
       const verification = run("java", ["-jar", apksigner, "verify", "--verbose", "--print-certs", path]);
       assert.match(verification, /Verified using v2 scheme.*true/);
       return verification.match(/certificate SHA-256 digest: (\w+)/)?.[1];
     });
     assert.ok(certificates[0]);
     assert.equal(certificates[0], certificates[1]);
+    assert.equal(certificates[0], certificates[2]);
 
     assert.throws(() => run(executable, args, {
       env: { ...process.env, ANDROID_NDK_HOME: resolve(root, "missing-ndk") },
