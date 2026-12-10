@@ -1,0 +1,37 @@
+[package]
+name = "falx-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[[example]]
+name = "web_simd"
+crate-type = ["cdylib"]
+
+[features]
+wgpu-backend = ["dep:wgpu", "dep:wasm-bindgen-futures", "web-sys/HtmlCanvasElement"]
+pc-vulkan = ["wgpu-backend", "wgpu/vulkan"]
+
+[dependencies]
+glam.workspace = true
+log = { version = "0.4", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
+env_logger = { version = "0.11", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["std", "dx12"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["std", "vulkan"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["std", "wgsl", "webgpu"] }
+wasm-bindgen.workspace = true
+wasm-bindgen-futures = { workspace = true, optional = true }
+web-sys = { workspace = true, features = ["console"] }

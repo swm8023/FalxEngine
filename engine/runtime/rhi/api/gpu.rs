@@ -1,0 +1,609 @@
+use super::gfx::{
+    Bindings, Blend, Buffer, CullMode, DepthState, DeviceId, Dimension, Format, FrameTarget,
+    GraphicsPipeline, Readback, Resource, Sampler, SurfaceImage, Texture, TextureView, Topology,
+    resource,
+};
+use crate::foundation::{Error, Result, ensure};
+use std::{any::Any, future::Future, ops::Range, pin::Pin};
+
+#[cfg(target_arch = "wasm32")]
+use std::rc::Rc as Shared;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc as Shared;
+
+macro_rules! flags {
+    ($name:ident: $($flag:ident = $value:expr),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+        pub struct $name(u32);
+
+        impl $name {
+            $(pub const $flag: Self = Self($value);)+
+
+            pub fn contains(self, flags: Self) -> bool {
+                self.0 & flags.0 == flags.0
+            }
+
+            pub fn is_empty(self) -> bool {
+                self.0 == 0
+            }
+        }
+
+        impl std::ops::BitOr for $name {
+            type Output = Self;
+
+            fn bitor(self, rhs: Self) -> Self {
+                Self(self.0 | rhs.0)
+            }
+        }
+    };
+}
+
+flags!(BufferUsage:
+    VERTEX = 1, INDEX = 2, UNIFORM = 4, STORAGE = 8, COPY_SRC = 16, COPY_DST = 32,
+    MAP_READ = 64,
+);
+flags!(TextureUsage:
+    RENDER_ATTACHMENT = 1, SAMPLED = 2, COPY_SRC = 4, COPY_DST = 8, STORAGE = 16,
+);
+flags!(ShaderStages: VERTEX = 1, FRAGMENT = 2, COMPUTE = 4);
+
+#[derive(Clone, Copy, Debug)]
+pub struct Capabilities {
+    pub max_buffer_size: u64,
+    pub max_texture_size_2d: u32,
+    pub max_texture_size_3d: u32,
+    pub max_bind_groups: u32,
+    pub max_color_attachments: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TextureDesc {
+    pub size: [u32; 3],
+    pub dimension: Dimension,
+    pub format: Format,
+    pub usage: TextureUsage,
+    pub mip_levels: u32,
+    pub samples: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ViewDesc {
+    pub base_mip: u32,
+    pub mip_count: Option<u32>,
+    pub base_layer: u32,
+    pub layer_count: Option<u32>,
+    pub aspect: TextureAspect,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum TextureAspect {
+    #[default]
+    All,
+    Depth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BindingKind {
+    Uniform,
+    Storage { read_only: bool },
+    Texture2D,
+    Texture3D,
+    Sampler,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BindingLayoutEntry {
+    pub binding: u32,
+    pub visibility: ShaderStages,
+    pub kind: BindingKind,
+}
+
+pub enum Binding<'a> {
+    Buffer(&'a Buffer),
+    Texture(&'a TextureView),
+    Sampler(&'a Sampler),
+}
+
+pub struct BindingEntry<'a> {
+    pub binding: u32,
+    pub resource: Binding<'a>,
+}
+
+resource!(BindGroupLayout);
+resource!(ComputePipeline);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TrustedDxil<'a>(&'a [u8]);
+
+impl<'a> TrustedDxil<'a> {
+    pub fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TrustedSpirv<'a>(&'a [u32]);
+
+impl<'a> TrustedSpirv<'a> {
+    pub fn words(self) -> &'a [u32] {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShaderSource<'a> {
+    Wgsl(&'a str),
+    Dxil(TrustedDxil<'a>),
+    Spirv(TrustedSpirv<'a>),
+}
+
+impl<'a> ShaderSource<'a> {
+    /// # Safety
+    /// The DXIL must be valid and built for this backend's entry point and pipeline layout.
+    pub unsafe fn dxil(bytes: &'a [u8]) -> Self {
+        Self::Dxil(TrustedDxil(bytes))
+    }
+
+    /// # Safety
+    /// The SPIR-V must be valid and built for this backend's entry point and pipeline layout.
+    pub unsafe fn spirv(words: &'a [u32]) -> Self {
+        Self::Spirv(TrustedSpirv(words))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ShaderStage<'a> {
+    pub source: ShaderSource<'a>,
+    pub entry: &'a str,
+    pub constants: &'a [(&'a str, f64)],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VertexFormat {
+    Float32,
+    Float32x2,
+    Float32x3,
+    Float32x4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VertexAttribute {
+    pub location: u32,
+    pub offset: u64,
+    pub format: VertexFormat,
+}
+
+pub struct VertexBufferLayout<'a> {
+    pub stride: u64,
+    pub attributes: &'a [VertexAttribute],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ColorTarget {
+    pub format: Format,
+    pub blend: Blend,
+}
+
+pub struct GraphicsPipelineDesc<'a> {
+    pub label: &'a str,
+    pub vertex: ShaderStage<'a>,
+    pub fragment: Option<ShaderStage<'a>>,
+    pub layout: &'a [BindGroupLayout],
+    pub vertex_buffers: &'a [VertexBufferLayout<'a>],
+    pub colors: &'a [ColorTarget],
+    pub depth: Option<DepthState>,
+    pub topology: Topology,
+    pub cull: CullMode,
+    pub samples: u32,
+}
+
+pub struct ComputePipelineDesc<'a> {
+    pub label: &'a str,
+    pub shader: ShaderStage<'a>,
+    pub layout: &'a [BindGroupLayout],
+    pub workgroup_size: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum LoadOp<T> {
+    Load,
+    Clear(T),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum StoreOp {
+    Store,
+    Discard,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum IndexFormat {
+    U16,
+    U32,
+}
+
+pub struct ColorAttachment<'a> {
+    pub view: &'a TextureView,
+    pub resolve: Option<&'a TextureView>,
+    pub load: LoadOp<[f32; 4]>,
+    pub store: StoreOp,
+}
+
+pub struct DepthAttachment<'a> {
+    pub view: &'a TextureView,
+    pub load: LoadOp<f32>,
+    pub store: StoreOp,
+}
+
+pub struct RenderPassDesc<'a> {
+    pub label: &'a str,
+    pub colors: &'a [ColorAttachment<'a>],
+    pub depth: Option<DepthAttachment<'a>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TextureCopy {
+    pub origin: [u32; 3],
+    pub extent: [u32; 3],
+    pub mip_level: u32,
+    pub offset: u64,
+    pub bytes_per_row: u32,
+    pub rows_per_image: u32,
+}
+
+#[doc(hidden)]
+pub struct RecordedColor {
+    pub view: TextureView,
+    pub resolve: Option<TextureView>,
+    pub load: LoadOp<[f32; 4]>,
+    pub store: StoreOp,
+}
+
+#[doc(hidden)]
+pub struct RecordedDepth {
+    pub view: TextureView,
+    pub load: LoadOp<f32>,
+    pub store: StoreOp,
+}
+
+#[doc(hidden)]
+pub enum RenderCommand {
+    Pipeline(GraphicsPipeline),
+    Binding(u32, Bindings),
+    VertexBuffer(u32, Buffer, Range<u64>),
+    IndexBuffer(Buffer, Range<u64>, IndexFormat),
+    Scissor([u32; 4]),
+    Draw(Range<u32>, Range<u32>),
+    DrawIndexed(Range<u32>, i32, Range<u32>),
+}
+
+#[doc(hidden)]
+pub enum ComputeCommand {
+    Pipeline(ComputePipeline),
+    Binding(u32, Bindings),
+    Dispatch([u32; 3]),
+}
+
+#[doc(hidden)]
+pub enum Command {
+    Render {
+        label: String,
+        colors: Vec<RecordedColor>,
+        depth: Option<RecordedDepth>,
+        commands: Vec<RenderCommand>,
+    },
+    Compute {
+        label: String,
+        commands: Vec<ComputeCommand>,
+    },
+    CopyBuffer {
+        source: Buffer,
+        source_offset: u64,
+        destination: Buffer,
+        destination_offset: u64,
+        size: u64,
+    },
+    CopyTextureToBuffer {
+        source: Texture,
+        destination: Buffer,
+        copy: TextureCopy,
+    },
+    CopyBufferToTexture {
+        source: Buffer,
+        destination: Texture,
+        copy: TextureCopy,
+    },
+}
+
+/// Independently records an ordered list without holding a device or window borrow.
+pub struct CommandEncoder {
+    device: DeviceId,
+    commands: Vec<Command>,
+}
+
+impl CommandEncoder {
+    pub fn new(device: DeviceId) -> Self {
+        Self {
+            device,
+            commands: Vec::new(),
+        }
+    }
+
+    pub fn render_pass(&mut self, desc: RenderPassDesc<'_>) -> RenderPass<'_> {
+        self.commands.push(Command::Render {
+            label: desc.label.to_owned(),
+            colors: desc
+                .colors
+                .iter()
+                .map(|attachment| RecordedColor {
+                    view: attachment.view.clone(),
+                    resolve: attachment.resolve.cloned(),
+                    load: attachment.load,
+                    store: attachment.store,
+                })
+                .collect(),
+            depth: desc.depth.map(|attachment| RecordedDepth {
+                view: attachment.view.clone(),
+                load: attachment.load,
+                store: attachment.store,
+            }),
+            commands: Vec::new(),
+        });
+        let Some(Command::Render { commands, .. }) = self.commands.last_mut() else {
+            unreachable!()
+        };
+        RenderPass(commands)
+    }
+
+    pub fn compute_pass(&mut self, label: &str) -> ComputePass<'_> {
+        self.commands.push(Command::Compute {
+            label: label.to_owned(),
+            commands: Vec::new(),
+        });
+        let Some(Command::Compute { commands, .. }) = self.commands.last_mut() else {
+            unreachable!()
+        };
+        ComputePass(commands)
+    }
+
+    pub fn copy_buffer(
+        &mut self,
+        source: &Buffer,
+        source_offset: u64,
+        destination: &Buffer,
+        destination_offset: u64,
+        size: u64,
+    ) {
+        self.commands.push(Command::CopyBuffer {
+            source: source.clone(),
+            source_offset,
+            destination: destination.clone(),
+            destination_offset,
+            size,
+        });
+    }
+
+    pub fn copy_texture_to_buffer(
+        &mut self,
+        source: &Texture,
+        destination: &Buffer,
+        copy: TextureCopy,
+    ) {
+        self.commands.push(Command::CopyTextureToBuffer {
+            source: source.clone(),
+            destination: destination.clone(),
+            copy,
+        });
+    }
+
+    pub fn copy_buffer_to_texture(
+        &mut self,
+        source: &Buffer,
+        destination: &Texture,
+        copy: TextureCopy,
+    ) {
+        self.commands.push(Command::CopyBufferToTexture {
+            source: source.clone(),
+            destination: destination.clone(),
+            copy,
+        });
+    }
+
+    pub fn finish(self) -> CommandBuffer {
+        CommandBuffer {
+            device: self.device,
+            commands: self.commands,
+        }
+    }
+}
+
+pub struct RenderPass<'a>(&'a mut Vec<RenderCommand>);
+
+impl RenderPass<'_> {
+    pub fn set_pipeline(&mut self, pipeline: &GraphicsPipeline) {
+        self.0.push(RenderCommand::Pipeline(pipeline.clone()));
+    }
+
+    pub fn set_bind_group(&mut self, index: u32, bindings: &Bindings) {
+        self.0.push(RenderCommand::Binding(index, bindings.clone()));
+    }
+
+    pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Buffer, bytes: Range<u64>) {
+        self.0
+            .push(RenderCommand::VertexBuffer(slot, buffer.clone(), bytes));
+    }
+
+    pub fn set_index_buffer(&mut self, buffer: &Buffer, bytes: Range<u64>, format: IndexFormat) {
+        self.0
+            .push(RenderCommand::IndexBuffer(buffer.clone(), bytes, format));
+    }
+
+    pub fn set_scissor(&mut self, rect: [u32; 4]) {
+        self.0.push(RenderCommand::Scissor(rect));
+    }
+
+    pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
+        self.0.push(RenderCommand::Draw(vertices, instances));
+    }
+
+    pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
+        self.0
+            .push(RenderCommand::DrawIndexed(indices, base_vertex, instances));
+    }
+}
+
+pub struct ComputePass<'a>(&'a mut Vec<ComputeCommand>);
+
+impl ComputePass<'_> {
+    pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
+        self.0.push(ComputeCommand::Pipeline(pipeline.clone()));
+    }
+
+    pub fn set_bind_group(&mut self, index: u32, bindings: &Bindings) {
+        self.0
+            .push(ComputeCommand::Binding(index, bindings.clone()));
+    }
+
+    pub fn dispatch(&mut self, workgroups: [u32; 3]) {
+        self.0.push(ComputeCommand::Dispatch(workgroups));
+    }
+}
+
+/// Owns every recorded resource reference and can be submitted only once.
+pub struct CommandBuffer {
+    device: DeviceId,
+    commands: Vec<Command>,
+}
+
+impl CommandBuffer {
+    #[doc(hidden)]
+    pub fn into_commands(self, device: DeviceId) -> Result<Vec<Command>> {
+        ensure(
+            self.device == device,
+            "command buffer belongs to another device",
+        )?;
+        Ok(self.commands)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SubmissionId {
+    device: DeviceId,
+    serial: u64,
+}
+
+impl SubmissionId {
+    #[doc(hidden)]
+    pub fn new(device: DeviceId, serial: u64) -> Self {
+        Self { device, serial }
+    }
+
+    pub fn serial(self, device: DeviceId) -> Result<u64> {
+        ensure(
+            self.device == device,
+            "submission belongs to another device",
+        )?;
+        Ok(self.serial)
+    }
+}
+
+pub trait Queue {
+    /// Submits buffers in slice order. The returned ticket covers the complete batch.
+    fn submit(&self, batch: Vec<CommandBuffer>) -> Result<SubmissionId>;
+    fn is_complete(&self, submission: SubmissionId) -> Result<bool>;
+    fn wait(&self, submission: SubmissionId) -> Pin<Box<dyn Future<Output = Result<()>> + '_>>;
+}
+
+pub trait Surface {
+    fn format(&self) -> Result<Format>;
+    fn acquire(&mut self, width: u32, height: u32) -> Result<Option<FrameTarget>>;
+    fn present(&mut self, image: SurfaceImage) -> Result<()>;
+}
+
+pub trait Device {
+    fn id(&self) -> DeviceId;
+    fn capabilities(&self) -> Capabilities;
+    fn supports_texture(&self, format: Format, usage: TextureUsage) -> bool;
+    fn buffer(&self, size: u64, usage: BufferUsage) -> Result<Buffer>;
+    /// Schedules an upload before the next submission on this device's queue.
+    fn upload_buffer(&self, buffer: &Buffer, offset: u64, bytes: &[u8]) -> Result<()>;
+    fn texture(&self, desc: TextureDesc) -> Result<Texture>;
+    fn view_as(&self, texture: &Texture, desc: ViewDesc) -> Result<TextureView>;
+    fn view(&self, texture: &Texture) -> Result<TextureView> {
+        self.view_as(texture, ViewDesc::default())
+    }
+    fn upload_texture(&self, texture: &Texture, rgba: &[u8]) -> Result<()>;
+    fn sampler(&self) -> Result<Sampler>;
+    fn bind_group_layout(&self, entries: &[BindingLayoutEntry]) -> Result<BindGroupLayout>;
+    fn bind_group(
+        &self,
+        layout: &BindGroupLayout,
+        entries: &[BindingEntry<'_>],
+    ) -> Result<Bindings>;
+    fn graphics_pipeline(&self, desc: &GraphicsPipelineDesc<'_>) -> Result<GraphicsPipeline>;
+    fn compute_pipeline(&self, desc: &ComputePipelineDesc<'_>) -> Result<ComputePipeline>;
+    fn encoder(&self) -> CommandEncoder {
+        CommandEncoder::new(self.id())
+    }
+    fn queue(&self) -> &dyn Queue;
+    fn surface(&mut self) -> &mut dyn Surface;
+    fn read_rgba<'a>(&'a self, texture: &'a Texture) -> Readback<'a>;
+    /// Reads a staging range owned by the caller until the operation completes.
+    fn read_buffer<'a>(
+        &'a self,
+        buffer: &'a Buffer,
+        range: Range<u64>,
+        submission: SubmissionId,
+    ) -> Readback<'a>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_worker_can_record_and_transfer_its_own_buffer() {
+        let device = DeviceId::allocate();
+        let commands = std::thread::spawn(move || {
+            let source = Buffer::new(device, "source");
+            let destination = Buffer::new(device, "destination");
+            let mut encoder = CommandEncoder::new(device);
+            encoder.copy_buffer(&source, 0, &destination, 16, 8);
+            encoder.finish()
+        })
+        .join()
+        .unwrap()
+        .into_commands(device)
+        .unwrap();
+        let [
+            Command::CopyBuffer {
+                source,
+                destination,
+                destination_offset,
+                size,
+                ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("the worker did not record the copy");
+        };
+        assert_eq!(*source.get::<&str>(device).unwrap(), "source");
+        assert_eq!(*destination.get::<&str>(device).unwrap(), "destination");
+        assert_eq!((*destination_offset, *size), (16, 8));
+    }
+
+    #[test]
+    fn another_device_rejects_command_buffers_and_submission_tickets() {
+        let origin = DeviceId::allocate();
+        let other = DeviceId::allocate();
+        assert!(
+            CommandEncoder::new(origin)
+                .finish()
+                .into_commands(other)
+                .is_err()
+        );
+        assert_eq!(SubmissionId::new(origin, 7).serial(origin).unwrap(), 7);
+        assert!(SubmissionId::new(origin, 7).serial(other).is_err());
+    }
+}

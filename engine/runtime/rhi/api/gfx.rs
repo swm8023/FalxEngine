@@ -1,0 +1,401 @@
+use crate::foundation::{Error, Result, ensure};
+use std::{
+    any::Any,
+    future::Future,
+    pin::Pin,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+#[cfg(target_arch = "wasm32")]
+use std::rc::Rc as Shared;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc as Shared;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DeviceId(u64);
+
+impl DeviceId {
+    pub fn allocate() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub trait Resource: Any + Send + Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Any + Send + Sync> Resource for T {}
+#[cfg(target_arch = "wasm32")]
+pub trait Resource: Any {}
+#[cfg(target_arch = "wasm32")]
+impl<T: Any> Resource for T {}
+
+macro_rules! resource {
+    ($name:ident) => {
+        resource!(#[derive(Clone)] $name);
+    };
+    ($(#[$attribute:meta])* $name:ident) => {
+        $(#[$attribute])*
+        pub struct $name {
+            device: DeviceId,
+            raw: Shared<dyn Resource>,
+        }
+
+        impl $name {
+            pub fn new(device: DeviceId, raw: impl Resource) -> Self {
+                Self {
+                    device,
+                    raw: Shared::new(raw),
+                }
+            }
+
+            pub fn get<T: Resource>(&self, device: DeviceId) -> Result<&T> {
+                ensure(
+                    self.device == device,
+                    "graphics resource belongs to another device",
+                )?;
+                (self.raw.as_ref() as &dyn Any)
+                    .downcast_ref()
+                    .ok_or_else(|| Error("graphics resource has the wrong backend type".into()))
+            }
+        }
+    };
+}
+pub(crate) use resource;
+resource!(Buffer);
+resource!(Texture);
+resource!(TextureView);
+resource!(Sampler);
+resource!(Bindings);
+resource!(GraphicsPipeline);
+
+/// One acquired image, consumed by presentation or discarded on drop.
+pub struct SurfaceImage {
+    device: DeviceId,
+    raw: Box<dyn Resource>,
+}
+
+impl SurfaceImage {
+    pub fn new(device: DeviceId, raw: impl Resource) -> Self {
+        Self {
+            device,
+            raw: Box::new(raw),
+        }
+    }
+
+    pub fn into_raw<T: Resource>(self, device: DeviceId) -> Result<T> {
+        ensure(
+            self.device == device,
+            "surface image belongs to another device",
+        )?;
+        let raw: Box<dyn Any> = self.raw;
+        raw.downcast::<T>()
+            .map(|raw| *raw)
+            .map_err(|_| Error("surface image has the wrong backend type".into()))
+    }
+}
+
+impl GraphicsPipeline {
+    pub fn same_object(&self, other: &Self) -> bool {
+        Shared::ptr_eq(&self.raw, &other.raw)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Format {
+    Rgba8,
+    Rgba8Srgb,
+    Bgra8,
+    Bgra8Srgb,
+    Depth24,
+    Rgba16Float,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dimension {
+    D2,
+    D3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureUsage {
+    ColorTarget,
+    DepthTarget,
+    Sampled,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TextureDescription {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub dimension: Dimension,
+    pub format: Format,
+    pub usage: TextureUsage,
+}
+
+impl TextureDescription {
+    pub fn extent(self) -> [u32; 3] {
+        [self.width, self.height, self.depth]
+    }
+
+    pub fn validate(self) -> Result<()> {
+        ensure(
+            self.extent().into_iter().all(|size| size > 0),
+            "empty texture",
+        )?;
+        ensure(
+            self.dimension == Dimension::D3 || self.depth == 1,
+            "2D texture must have one layer",
+        )?;
+        ensure(
+            self.usage == TextureUsage::Sampled || self.dimension == Dimension::D2,
+            "render attachments must be 2D",
+        )?;
+        ensure(
+            (self.format == Format::Depth24) == (self.usage == TextureUsage::DepthTarget),
+            "depth texture format and usage must agree",
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Shader {
+    Primitive,
+    TextureCheck,
+}
+
+impl Shader {
+    pub const ALL: [Self; 2] = [Self::Primitive, Self::TextureCheck];
+
+    pub fn file_stem(self) -> &'static str {
+        match self {
+            Self::Primitive => "primitive",
+            Self::TextureCheck => "texture-check",
+        }
+    }
+
+    pub const VERTEX: &'static str = "vertex_main";
+    pub const FRAGMENT: &'static str = "fragment_main";
+}
+
+#[derive(Clone, Copy)]
+pub enum ShaderCode<'a> {
+    Wgsl(&'a str),
+    Dxil(TrustedDxil<'a>),
+    Spirv(TrustedSpirv<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub struct TrustedDxil<'a> {
+    shader: Shader,
+    vertex: &'a [u8],
+    fragment: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+pub struct TrustedSpirv<'a> {
+    shader: Shader,
+    vertex: &'a [u32],
+    fragment: &'a [u32],
+}
+
+impl<'a> TrustedSpirv<'a> {
+    /// # Safety
+    /// Both stages must be valid Vulkan SPIR-V for the corresponding Falx pipeline layout.
+    pub unsafe fn new(shader: Shader, vertex: &'a [u32], fragment: &'a [u32]) -> Self {
+        Self {
+            shader,
+            vertex,
+            fragment,
+        }
+    }
+
+    pub fn shader(self) -> Shader {
+        self.shader
+    }
+
+    pub fn stages(self) -> (&'a [u32], &'a [u32]) {
+        (self.vertex, self.fragment)
+    }
+}
+
+impl<'a> TrustedDxil<'a> {
+    /// # Safety
+    /// Both blobs must be valid DXIL stages built for the corresponding Falx pipeline layout.
+    pub unsafe fn new(shader: Shader, vertex: &'a [u8], fragment: &'a [u8]) -> Self {
+        Self {
+            shader,
+            vertex,
+            fragment,
+        }
+    }
+
+    pub fn shader(self) -> Shader {
+        self.shader
+    }
+
+    pub fn stages(self) -> (&'a [u8], &'a [u8]) {
+        (self.vertex, self.fragment)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BindingKind {
+    Texture2D,
+    Texture3D,
+    Sampler,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BindingLayout {
+    pub binding: u32,
+    pub kind: BindingKind,
+}
+
+const TEXTURE_CHECK_LAYOUT: &[BindingLayout] = &[
+    BindingLayout {
+        binding: 0,
+        kind: BindingKind::Texture2D,
+    },
+    BindingLayout {
+        binding: 1,
+        kind: BindingKind::Texture3D,
+    },
+    BindingLayout {
+        binding: 2,
+        kind: BindingKind::Sampler,
+    },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VertexLayout {
+    ClipColor,
+    Generated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CullMode {
+    None,
+    Back,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Blend {
+    Replace,
+    Alpha,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Topology {
+    TriangleList,
+    TriangleStrip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DepthCompare {
+    Less,
+    LessEqual,
+    Always,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DepthState {
+    pub format: Format,
+    pub write: bool,
+    pub compare: DepthCompare,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PipelineDescription {
+    pub shader: Shader,
+    pub vertex_layout: VertexLayout,
+    pub bindings: &'static [BindingLayout],
+    pub color: Format,
+    pub depth: Option<DepthState>,
+    pub topology: Topology,
+    pub cull: CullMode,
+    pub blend: Blend,
+    pub samples: u32,
+}
+
+impl PipelineDescription {
+    pub fn builtin(shader: Shader, color: Format) -> Self {
+        let (vertex_layout, bindings, depth) = match shader {
+            Shader::Primitive => (
+                VertexLayout::ClipColor,
+                &[][..],
+                Some(DepthState {
+                    format: Format::Depth24,
+                    write: true,
+                    compare: DepthCompare::Less,
+                }),
+            ),
+            Shader::TextureCheck => (VertexLayout::Generated, TEXTURE_CHECK_LAYOUT, None),
+        };
+        Self {
+            shader,
+            vertex_layout,
+            bindings,
+            color,
+            depth,
+            topology: Topology::TriangleList,
+            cull: CullMode::None,
+            blend: Blend::Replace,
+            samples: 1,
+        }
+    }
+}
+
+pub enum Binding<'a> {
+    Texture(&'a TextureView),
+    Sampler(&'a Sampler),
+}
+
+pub struct FrameTarget {
+    pub image: SurfaceImage,
+    pub color: TextureView,
+    pub format: Format,
+    pub size: [u32; 2],
+}
+
+pub type Readback<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + 'a>>;
+
+pub trait Device: super::gpu::Device {
+    fn create_buffer(&self, size: u64) -> Result<Buffer>;
+    fn write_buffer(&self, buffer: &Buffer, bytes: &[u8]) -> Result<()>;
+    fn create_texture(&self, description: TextureDescription) -> Result<Texture>;
+    fn create_view(&self, texture: &Texture) -> Result<TextureView>;
+    fn write_texture(&self, texture: &Texture, rgba: &[u8]) -> Result<()>;
+    fn create_sampler(&self) -> Result<Sampler>;
+    fn create_pipeline(
+        &self,
+        description: PipelineDescription,
+        shader: ShaderCode<'_>,
+    ) -> Result<GraphicsPipeline>;
+    fn create_bindings(
+        &self,
+        pipeline: &GraphicsPipeline,
+        bindings: &[Binding<'_>],
+    ) -> Result<Bindings>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_handles_check_device_before_unwrapping() {
+        let device = DeviceId::allocate();
+        let buffer = Buffer::new(device, [1_u32, 2]);
+        assert_eq!(*buffer.get::<[u32; 2]>(device).unwrap(), [1, 2]);
+        assert!(
+            buffer
+                .get::<[u32; 2]>(DeviceId::allocate())
+                .unwrap_err()
+                .0
+                .contains("another device")
+        );
+        assert!(buffer.get::<u32>(device).is_err());
+    }
+}

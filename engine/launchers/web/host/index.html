@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Falx Game</title>
+<style>
+  html,body { margin:0; width:100%; height:100%; background:#0e121a; color:#d6dde8; font:14px system-ui,sans-serif; }
+  canvas { display:block; width:100%; height:100%; touch-action:none; }
+  #status { position:fixed; bottom:20px; left:24px; white-space:pre-wrap; pointer-events:none; }
+</style>
+<canvas aria-label="游戏视口"></canvas>
+<div id="status" role="status">加载场景…</div>
+<script type="module">
+import { createEngine, orbitControls } from "./engine.js";
+const status = document.querySelector("#status");
+try {
+  const engine = await createEngine(document.querySelector("canvas"), "./runtime.js", (message, error) => {
+    status.textContent = message; status.style.color = error ? "#ffb4ac" : "#d6dde8";
+  });
+  orbitControls(document.querySelector("canvas"), engine);
+  engine.load(new URL("./", location.href).href);
+  const timer = setInterval(() => {
+    if (engine.exports.engine_status() === 2) { status.textContent = ""; clearInterval(timer); }
+    if (engine.exports.engine_status() === -1) clearInterval(timer);
+  }, 100);
+} catch (error) { status.textContent = error.message; }
+</script>
+</html>

@@ -1,0 +1,20 @@
+[package]
+name = "falx-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "falx-cli"
+path = "cli.rs"
+
+[dependencies]
+falx-runtime = { path = "../../runtime" }
+falx-editor = { path = "../../editor" }
+falx-build = { path = "../resource-build" }
+falx-shader-build = { path = "../shader-build" }
+png = "=0.18.0"
+serde = { version = "1", features = ["derive"] }
+toml = "=0.9.8"
+wasm-bindgen-cli-support = "=0.2.127"
+zip = { version = "4.6.1", default-features = false }

@@ -1,0 +1,6 @@
+name = "Compute Check"
+source = "compute_check.wesl"
+
+[passes.compute]
+role = "compute_check"
+compute = "compute_main"

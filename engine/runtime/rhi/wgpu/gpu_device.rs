@@ -1,0 +1,1473 @@
+use super::{WgpuDevice, error, format, surface_format};
+use crate::foundation::{Error, Result, ensure, log};
+use crate::rhi::{gfx, gpu};
+use gpu::{BufferUsage, Device as _, Queue as _, ShaderStages, TextureUsage};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    collections::HashMap,
+    future::Future,
+    ops::Range,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Poll, Waker},
+};
+
+#[derive(Default)]
+pub(super) struct Timeline {
+    last: Cell<u64>,
+    signal: Arc<Completion>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: std::cell::RefCell<std::collections::VecDeque<(u64, wgpu::SubmissionIndex)>>,
+}
+
+impl Timeline {
+    pub(super) fn signal(&self) -> Arc<Completion> {
+        Arc::clone(&self.signal)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Completion {
+    completed: AtomicU64,
+    waiters: Mutex<Vec<Waker>>,
+}
+
+impl Completion {
+    pub(super) fn wake(&self) {
+        let waiters = std::mem::take(&mut *self.waiters.lock().unwrap());
+        for waiter in waiters {
+            waiter.wake();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Cache {
+    layouts: HashMap<Vec<gpu::BindingLayoutEntry>, gpu::BindGroupLayout>,
+    shaders: Vec<ShaderModule>,
+    graphics: HashMap<GraphicsKey, gfx::GraphicsPipeline>,
+    compute: HashMap<ComputeKey, gpu::ComputePipeline>,
+}
+
+enum ShaderCode {
+    #[cfg(target_arch = "wasm32")]
+    Wgsl(String),
+    #[cfg(windows)]
+    Dxil(Vec<u8>),
+    #[cfg(any(target_os = "android", all(windows, feature = "pc-vulkan")))]
+    Spirv(Vec<u32>),
+}
+
+struct ShaderModule {
+    code: ShaderCode,
+    #[cfg(not(target_arch = "wasm32"))]
+    entry: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    workgroup_size: [u32; 3],
+    raw: wgpu::ShaderModule,
+}
+
+impl ShaderModule {
+    fn matches(&self, stage: gpu::ShaderStage<'_>, workgroup_size: [u32; 3]) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        let _ = workgroup_size;
+        match (&self.code, stage.source) {
+            #[cfg(target_arch = "wasm32")]
+            (ShaderCode::Wgsl(a), gpu::ShaderSource::Wgsl(b)) => a == b,
+            #[cfg(windows)]
+            (ShaderCode::Dxil(a), gpu::ShaderSource::Dxil(b)) => {
+                a == b.bytes() && self.entry == stage.entry && self.workgroup_size == workgroup_size
+            }
+            #[cfg(any(target_os = "android", all(windows, feature = "pc-vulkan")))]
+            (ShaderCode::Spirv(a), gpu::ShaderSource::Spirv(b)) => {
+                a == b.words() && self.entry == stage.entry && self.workgroup_size == workgroup_size
+            }
+            _ => false,
+        }
+    }
+}
+
+struct GroupLayout {
+    raw: wgpu::BindGroupLayout,
+    entries: Vec<gpu::BindingLayoutEntry>,
+}
+
+struct GraphicsPipeline {
+    raw: wgpu::RenderPipeline,
+    layouts: Vec<gpu::BindGroupLayout>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct StageKey {
+    module: wgpu::ShaderModule,
+    entry: String,
+    constants: Vec<(String, u64)>,
+}
+
+impl StageKey {
+    fn options(&self) -> Vec<(&str, f64)> {
+        self.constants
+            .iter()
+            .map(|(name, bits)| (name.as_str(), f64::from_bits(*bits)))
+            .collect()
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct GraphicsKey {
+    vertex: StageKey,
+    fragment: Option<StageKey>,
+    layouts: Vec<wgpu::BindGroupLayout>,
+    vertex_buffers: Vec<(u64, Vec<gpu::VertexAttribute>)>,
+    colors: Vec<gpu::ColorTarget>,
+    depth: Option<gfx::DepthState>,
+    topology: gfx::Topology,
+    cull: gfx::CullMode,
+    samples: u32,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct ComputeKey {
+    shader: StageKey,
+    layouts: Vec<wgpu::BindGroupLayout>,
+}
+
+fn buffer_usage(usage: BufferUsage) -> wgpu::BufferUsages {
+    let mut raw = wgpu::BufferUsages::empty();
+    for (flag, native) in [
+        (BufferUsage::VERTEX, wgpu::BufferUsages::VERTEX),
+        (BufferUsage::INDEX, wgpu::BufferUsages::INDEX),
+        (BufferUsage::UNIFORM, wgpu::BufferUsages::UNIFORM),
+        (BufferUsage::STORAGE, wgpu::BufferUsages::STORAGE),
+        (BufferUsage::COPY_SRC, wgpu::BufferUsages::COPY_SRC),
+        (BufferUsage::COPY_DST, wgpu::BufferUsages::COPY_DST),
+        (BufferUsage::MAP_READ, wgpu::BufferUsages::MAP_READ),
+    ] {
+        if usage.contains(flag) {
+            raw |= native;
+        }
+    }
+    raw
+}
+
+fn texture_usage(usage: TextureUsage) -> wgpu::TextureUsages {
+    let mut raw = wgpu::TextureUsages::empty();
+    for (flag, native) in [
+        (
+            TextureUsage::RENDER_ATTACHMENT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        ),
+        (TextureUsage::SAMPLED, wgpu::TextureUsages::TEXTURE_BINDING),
+        (TextureUsage::COPY_SRC, wgpu::TextureUsages::COPY_SRC),
+        (TextureUsage::COPY_DST, wgpu::TextureUsages::COPY_DST),
+        (TextureUsage::STORAGE, wgpu::TextureUsages::STORAGE_BINDING),
+    ] {
+        if usage.contains(flag) {
+            raw |= native;
+        }
+    }
+    raw
+}
+
+fn binding_layout(entry: gpu::BindingLayoutEntry) -> wgpu::BindGroupLayoutEntry {
+    let mut visibility = wgpu::ShaderStages::empty();
+    for (stage, native) in [
+        (ShaderStages::VERTEX, wgpu::ShaderStages::VERTEX),
+        (ShaderStages::FRAGMENT, wgpu::ShaderStages::FRAGMENT),
+        (ShaderStages::COMPUTE, wgpu::ShaderStages::COMPUTE),
+    ] {
+        if entry.visibility.contains(stage) {
+            visibility |= native;
+        }
+    }
+    let ty = match entry.kind {
+        gpu::BindingKind::Uniform => wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        gpu::BindingKind::Storage { read_only } => wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        gpu::BindingKind::Sampler => {
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
+        }
+        kind => wgpu::BindingType::Texture {
+            view_dimension: if kind == gpu::BindingKind::Texture2D {
+                wgpu::TextureViewDimension::D2
+            } else {
+                wgpu::TextureViewDimension::D3
+            },
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            multisampled: false,
+        },
+    };
+    wgpu::BindGroupLayoutEntry {
+        binding: entry.binding,
+        visibility,
+        ty,
+        count: None,
+    }
+}
+
+fn vertex_format(format: gpu::VertexFormat) -> wgpu::VertexFormat {
+    match format {
+        gpu::VertexFormat::Float32 => wgpu::VertexFormat::Float32,
+        gpu::VertexFormat::Float32x2 => wgpu::VertexFormat::Float32x2,
+        gpu::VertexFormat::Float32x3 => wgpu::VertexFormat::Float32x3,
+        gpu::VertexFormat::Float32x4 => wgpu::VertexFormat::Float32x4,
+    }
+}
+
+fn extent([width, height, depth_or_array_layers]: [u32; 3]) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers,
+    }
+}
+
+fn size_buffer_slice(buffer: &wgpu::Buffer, range: Range<u64>) -> Result<wgpu::BufferSlice<'_>> {
+    ensure(
+        range.start < range.end && range.end <= buffer.size(),
+        "invalid graphics buffer range",
+    )?;
+    Ok(buffer.slice(range))
+}
+
+impl WgpuDevice {
+    fn stage(
+        &self,
+        stage: gpu::ShaderStage<'_>,
+        label: &str,
+        workgroup_size: [u32; 3],
+    ) -> Result<StageKey> {
+        ensure(!stage.entry.is_empty(), "missing shader entry point")?;
+        ensure(
+            stage.constants.is_empty() || matches!(stage.source, gpu::ShaderSource::Wgsl(_)),
+            "offline shader constants must be specialized when building the shader",
+        )?;
+        let mut constants: Vec<_> = stage
+            .constants
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_bits()))
+            .collect();
+        constants.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        ensure(
+            constants.windows(2).all(|pair| pair[0].0 != pair[1].0),
+            "duplicate shader compilation constant",
+        )?;
+        ensure(
+            stage
+                .constants
+                .iter()
+                .all(|(name, value)| !name.is_empty() && value.is_finite()),
+            "invalid shader compilation constant",
+        )?;
+        let cached = self
+            .cache
+            .borrow()
+            .shaders
+            .iter()
+            .find(|module| module.matches(stage, workgroup_size))
+            .map(|module| module.raw.clone());
+        let module = match cached {
+            Some(module) => module,
+            None => {
+                let (module, code) = self.shader_module(stage, label, workgroup_size)?;
+                self.cache.borrow_mut().shaders.push(ShaderModule {
+                    code,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    entry: stage.entry.to_owned(),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    workgroup_size,
+                    raw: module.clone(),
+                });
+                module
+            }
+        };
+        Ok(StageKey {
+            module,
+            entry: stage.entry.to_owned(),
+            constants,
+        })
+    }
+
+    fn shader_module(
+        &self,
+        stage: gpu::ShaderStage<'_>,
+        label: &str,
+        [x, y, z]: [u32; 3],
+    ) -> Result<(wgpu::ShaderModule, ShaderCode)> {
+        #[cfg(all(windows, feature = "pc-vulkan"))]
+        ensure(
+            matches!(
+                (self.backend, stage.source),
+                (wgpu::Backend::Dx12, gpu::ShaderSource::Dxil(_))
+                    | (wgpu::Backend::Vulkan, gpu::ShaderSource::Spirv(_))
+            ),
+            "shader format does not match the selected graphics backend",
+        )?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let passthrough = || wgpu::ShaderModuleDescriptorPassthrough {
+            label: Some(label),
+            entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+                name: Cow::Borrowed(stage.entry),
+                workgroup_size: (x, y, z),
+            }]),
+            ..Default::default()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let _ = (x, y, z);
+        let pair = match stage.source {
+            #[cfg(target_arch = "wasm32")]
+            gpu::ShaderSource::Wgsl(source) => (
+                self.device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(label),
+                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
+                    }),
+                ShaderCode::Wgsl(source.to_owned()),
+            ),
+            #[cfg(windows)]
+            gpu::ShaderSource::Dxil(code) => (
+                // The offline builder verifies and specializes the shader against this layout.
+                unsafe {
+                    self.device.create_shader_module_passthrough(
+                        wgpu::ShaderModuleDescriptorPassthrough {
+                            dxil: Some(Cow::Borrowed(code.bytes())),
+                            ..passthrough()
+                        },
+                    )
+                },
+                ShaderCode::Dxil(code.bytes().to_vec()),
+            ),
+            #[cfg(any(target_os = "android", all(windows, feature = "pc-vulkan")))]
+            gpu::ShaderSource::Spirv(code) => (
+                // The offline builder verifies and specializes the shader against this layout.
+                unsafe {
+                    self.device.create_shader_module_passthrough(
+                        wgpu::ShaderModuleDescriptorPassthrough {
+                            spirv: Some(Cow::Borrowed(code.words())),
+                            ..passthrough()
+                        },
+                    )
+                },
+                ShaderCode::Spirv(code.words().to_vec()),
+            ),
+            _ => {
+                return Err(error(
+                    "shader format does not match the selected graphics backend",
+                ));
+            }
+        };
+        self.check()?;
+        Ok(pair)
+    }
+
+    fn layouts(&self, layouts: &[gpu::BindGroupLayout]) -> Result<Vec<wgpu::BindGroupLayout>> {
+        layouts
+            .iter()
+            .map(|layout| Ok(layout.get::<GroupLayout>(self.id)?.raw.clone()))
+            .collect()
+    }
+
+    fn pipeline_layout(
+        &self,
+        label: &str,
+        layouts: &[wgpu::BindGroupLayout],
+    ) -> wgpu::PipelineLayout {
+        let bind_group_layouts: Vec<_> = layouts.iter().map(Some).collect();
+        self.device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &bind_group_layouts,
+                immediate_size: 0,
+            })
+    }
+}
+
+impl gpu::Device for WgpuDevice {
+    fn id(&self) -> gfx::DeviceId {
+        self.id
+    }
+
+    fn capabilities(&self) -> gpu::Capabilities {
+        let limits = self.device.limits();
+        gpu::Capabilities {
+            max_buffer_size: limits.max_buffer_size,
+            max_texture_size_2d: limits.max_texture_dimension_2d,
+            max_texture_size_3d: limits.max_texture_dimension_3d,
+            max_bind_groups: limits.max_bind_groups,
+            max_color_attachments: limits.max_color_attachments,
+        }
+    }
+
+    fn supports_texture(&self, value: gfx::Format, usage: TextureUsage) -> bool {
+        format(value)
+            .guaranteed_format_features(self.device.features())
+            .allowed_usages
+            .contains(texture_usage(usage))
+    }
+
+    fn buffer(&self, size: u64, usage: BufferUsage) -> Result<gfx::Buffer> {
+        self.check()?;
+        ensure(
+            size > 0 && size <= self.device.limits().max_buffer_size && !usage.is_empty(),
+            "invalid graphics buffer descriptor",
+        )?;
+        let raw = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: buffer_usage(usage),
+            mapped_at_creation: false,
+        });
+        self.check()?;
+        Ok(gfx::Buffer::new(self.id, raw))
+    }
+
+    fn upload_buffer(&self, buffer: &gfx::Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.check()?;
+        let buffer = buffer.get::<wgpu::Buffer>(self.id)?;
+        ensure(
+            buffer.usage().contains(wgpu::BufferUsages::COPY_DST)
+                && offset.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+                && (bytes.len() as u64).is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+                && offset
+                    .checked_add(bytes.len() as u64)
+                    .is_some_and(|end| end <= buffer.size()),
+            "invalid graphics buffer upload",
+        )?;
+        self.queue.write_buffer(buffer, offset, bytes);
+        self.check()
+    }
+
+    fn texture(&self, desc: gpu::TextureDesc) -> Result<gfx::Texture> {
+        self.check()?;
+        let limits = self.device.limits();
+        let (dimension, max_size, max_depth) = match desc.dimension {
+            gfx::Dimension::D2 => (
+                wgpu::TextureDimension::D2,
+                limits.max_texture_dimension_2d,
+                limits.max_texture_array_layers,
+            ),
+            gfx::Dimension::D3 => (
+                wgpu::TextureDimension::D3,
+                limits.max_texture_dimension_3d,
+                limits.max_texture_dimension_3d,
+            ),
+        };
+        let [width, height, depth] = desc.size;
+        ensure(
+            width > 0
+                && width <= max_size
+                && height > 0
+                && height <= max_size
+                && depth > 0
+                && depth <= max_depth,
+            "invalid graphics texture dimensions",
+        )?;
+        ensure(
+            desc.mip_levels > 0
+                && desc.samples > 0
+                && !desc.usage.is_empty()
+                && self.supports_texture(desc.format, desc.usage),
+            "unsupported graphics texture descriptor",
+        )?;
+        let raw = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: extent(desc.size),
+            mip_level_count: desc.mip_levels,
+            sample_count: desc.samples,
+            dimension,
+            format: format(desc.format),
+            usage: texture_usage(desc.usage),
+            view_formats: &[],
+        });
+        self.check()?;
+        Ok(gfx::Texture::new(self.id, raw))
+    }
+
+    fn view_as(&self, texture: &gfx::Texture, desc: gpu::ViewDesc) -> Result<gfx::TextureView> {
+        self.check()?;
+        let texture = texture.get::<wgpu::Texture>(self.id)?;
+        let raw = texture.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: desc.base_mip,
+            mip_level_count: desc.mip_count,
+            base_array_layer: desc.base_layer,
+            array_layer_count: desc.layer_count,
+            aspect: match desc.aspect {
+                gpu::TextureAspect::All => wgpu::TextureAspect::All,
+                gpu::TextureAspect::Depth => wgpu::TextureAspect::DepthOnly,
+            },
+            ..Default::default()
+        });
+        self.check()?;
+        Ok(gfx::TextureView::new(self.id, raw))
+    }
+
+    fn upload_texture(&self, texture: &gfx::Texture, rgba: &[u8]) -> Result<()> {
+        self.check()?;
+        let texture = texture.get::<wgpu::Texture>(self.id)?;
+        let size = texture.size();
+        let bytes = u64::from(size.width)
+            * u64::from(size.height)
+            * u64::from(size.depth_or_array_layers)
+            * 4;
+        ensure(
+            matches!(
+                texture.format(),
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
+            ) && texture.usage().contains(wgpu::TextureUsages::COPY_DST)
+                && texture.sample_count() == 1
+                && rgba.len() as u64 == bytes,
+            "invalid RGBA texture upload",
+        )?;
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size.width * 4),
+                rows_per_image: Some(size.height),
+            },
+            size,
+        );
+        self.check()
+    }
+
+    fn sampler(&self) -> Result<gfx::Sampler> {
+        self.check()?;
+        let raw = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Falx linear sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        self.check()?;
+        Ok(gfx::Sampler::new(self.id, raw))
+    }
+
+    fn bind_group_layout(
+        &self,
+        entries: &[gpu::BindingLayoutEntry],
+    ) -> Result<gpu::BindGroupLayout> {
+        self.check()?;
+        let mut entries = entries.to_vec();
+        entries.sort_unstable_by_key(|entry| entry.binding);
+        ensure(
+            entries
+                .windows(2)
+                .all(|pair| pair[0].binding != pair[1].binding)
+                && entries.iter().all(|entry| !entry.visibility.is_empty()),
+            "invalid bind group layout",
+        )?;
+        if let Some(layout) = self.cache.borrow().layouts.get(&entries) {
+            return Ok(layout.clone());
+        }
+        let bindings: Vec<_> = entries.iter().copied().map(binding_layout).collect();
+        let raw = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &bindings,
+            });
+        self.check()?;
+        let layout = gpu::BindGroupLayout::new(
+            self.id,
+            GroupLayout {
+                raw,
+                entries: entries.clone(),
+            },
+        );
+        self.cache
+            .borrow_mut()
+            .layouts
+            .insert(entries, layout.clone());
+        Ok(layout)
+    }
+
+    fn bind_group(
+        &self,
+        layout: &gpu::BindGroupLayout,
+        entries: &[gpu::BindingEntry<'_>],
+    ) -> Result<gfx::Bindings> {
+        self.check()?;
+        let layout = layout.get::<GroupLayout>(self.id)?;
+        ensure(
+            entries.len() == layout.entries.len(),
+            "wrong graphics binding count",
+        )?;
+        let mut entries: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let resource = match entry.resource {
+                    gpu::Binding::Buffer(buffer) => {
+                        buffer.get::<wgpu::Buffer>(self.id)?.as_entire_binding()
+                    }
+                    gpu::Binding::Texture(view) => {
+                        wgpu::BindingResource::TextureView(view.get(self.id)?)
+                    }
+                    gpu::Binding::Sampler(sampler) => {
+                        wgpu::BindingResource::Sampler(sampler.get(self.id)?)
+                    }
+                };
+                Ok(wgpu::BindGroupEntry {
+                    binding: entry.binding,
+                    resource,
+                })
+            })
+            .collect::<Result<_>>()?;
+        entries.sort_unstable_by_key(|entry| entry.binding);
+        ensure(
+            entries
+                .iter()
+                .zip(&layout.entries)
+                .all(|(entry, slot)| entry.binding == slot.binding),
+            "bind group entries do not match the layout",
+        )?;
+        let raw = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout.raw,
+            entries: &entries,
+        });
+        self.check()?;
+        Ok(gfx::Bindings::new(self.id, raw))
+    }
+
+    fn graphics_pipeline(
+        &self,
+        desc: &gpu::GraphicsPipelineDesc<'_>,
+    ) -> Result<gfx::GraphicsPipeline> {
+        self.check()?;
+        let key = GraphicsKey {
+            vertex: self.stage(desc.vertex, desc.label, [0; 3])?,
+            fragment: desc
+                .fragment
+                .map(|stage| self.stage(stage, desc.label, [0; 3]))
+                .transpose()?,
+            layouts: self.layouts(desc.layout)?,
+            vertex_buffers: desc
+                .vertex_buffers
+                .iter()
+                .map(|layout| (layout.stride, layout.attributes.to_vec()))
+                .collect(),
+            colors: desc.colors.to_vec(),
+            depth: desc.depth,
+            topology: desc.topology,
+            cull: desc.cull,
+            samples: desc.samples,
+        };
+        if let Some(pipeline) = self.cache.borrow().graphics.get(&key) {
+            return Ok(pipeline.clone());
+        }
+        let layout = self.pipeline_layout(desc.label, &key.layouts);
+        let attributes: Vec<Vec<_>> = desc
+            .vertex_buffers
+            .iter()
+            .map(|layout| {
+                layout
+                    .attributes
+                    .iter()
+                    .map(|attr| wgpu::VertexAttribute {
+                        format: vertex_format(attr.format),
+                        offset: attr.offset,
+                        shader_location: attr.location,
+                    })
+                    .collect()
+            })
+            .collect();
+        let buffers: Vec<_> = desc
+            .vertex_buffers
+            .iter()
+            .zip(&attributes)
+            .map(|(layout, attributes)| {
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: layout.stride,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes,
+                })
+            })
+            .collect();
+        let targets: Vec<_> = desc
+            .colors
+            .iter()
+            .map(|color| {
+                Some(wgpu::ColorTargetState {
+                    format: format(color.format),
+                    blend: match color.blend {
+                        gfx::Blend::Replace => None,
+                        gfx::Blend::Alpha => Some(wgpu::BlendState::ALPHA_BLENDING),
+                    },
+                    write_mask: wgpu::ColorWrites::ALL,
+                })
+            })
+            .collect();
+        let vertex_constants = key.vertex.options();
+        let fragment_constants = key
+            .fragment
+            .as_ref()
+            .map(StageKey::options)
+            .unwrap_or_default();
+        let raw = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(desc.label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &key.vertex.module,
+                    entry_point: Some(&key.vertex.entry),
+                    buffers: &buffers,
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &vertex_constants,
+                        ..Default::default()
+                    },
+                },
+                fragment: key.fragment.as_ref().map(|stage| wgpu::FragmentState {
+                    module: &stage.module,
+                    entry_point: Some(&stage.entry),
+                    targets: &targets,
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &fragment_constants,
+                        ..Default::default()
+                    },
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: match desc.topology {
+                        gfx::Topology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
+                        gfx::Topology::TriangleStrip => wgpu::PrimitiveTopology::TriangleStrip,
+                    },
+                    cull_mode: match desc.cull {
+                        gfx::CullMode::None => None,
+                        gfx::CullMode::Back => Some(wgpu::Face::Back),
+                    },
+                    ..Default::default()
+                },
+                depth_stencil: desc.depth.map(|depth| wgpu::DepthStencilState {
+                    format: format(depth.format),
+                    depth_write_enabled: Some(depth.write),
+                    depth_compare: Some(match depth.compare {
+                        gfx::DepthCompare::Less => wgpu::CompareFunction::Less,
+                        gfx::DepthCompare::LessEqual => wgpu::CompareFunction::LessEqual,
+                        gfx::DepthCompare::Always => wgpu::CompareFunction::Always,
+                    }),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: desc.samples,
+                    ..Default::default()
+                },
+                multiview_mask: None,
+                cache: None,
+            });
+        self.check()?;
+        let pipeline = gfx::GraphicsPipeline::new(
+            self.id,
+            GraphicsPipeline {
+                raw,
+                layouts: desc.layout.to_vec(),
+            },
+        );
+        self.cache
+            .borrow_mut()
+            .graphics
+            .insert(key, pipeline.clone());
+        match desc.vertex.source {
+            gpu::ShaderSource::Dxil(_) => {
+                log::info!(target: "falx::rhi", "DX12 PSO created from offline SM6 DXIL: {}", desc.label);
+            }
+            gpu::ShaderSource::Spirv(_) => {
+                log::info!(target: "falx::rhi", "Vulkan PSO created from offline SPIR-V: {}", desc.label);
+            }
+            gpu::ShaderSource::Wgsl(_) => {}
+        }
+        Ok(pipeline)
+    }
+
+    fn compute_pipeline(
+        &self,
+        desc: &gpu::ComputePipelineDesc<'_>,
+    ) -> Result<gpu::ComputePipeline> {
+        self.check()?;
+        ensure(
+            desc.workgroup_size.into_iter().all(|size| size > 0),
+            "invalid compute workgroup size",
+        )?;
+        let key = ComputeKey {
+            shader: self.stage(desc.shader, desc.label, desc.workgroup_size)?,
+            layouts: self.layouts(desc.layout)?,
+        };
+        if let Some(pipeline) = self.cache.borrow().compute.get(&key) {
+            return Ok(pipeline.clone());
+        }
+        let layout = self.pipeline_layout(desc.label, &key.layouts);
+        let constants = key.shader.options();
+        let raw = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(desc.label),
+                layout: Some(&layout),
+                module: &key.shader.module,
+                entry_point: Some(&key.shader.entry),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    ..Default::default()
+                },
+                cache: None,
+            });
+        self.check()?;
+        let pipeline = gpu::ComputePipeline::new(self.id, raw);
+        self.cache
+            .borrow_mut()
+            .compute
+            .insert(key, pipeline.clone());
+        Ok(pipeline)
+    }
+
+    fn queue(&self) -> &dyn gpu::Queue {
+        self
+    }
+
+    fn surface(&mut self) -> &mut dyn gpu::Surface {
+        self
+    }
+
+    fn read_rgba<'a>(&'a self, texture: &'a gfx::Texture) -> gfx::Readback<'a> {
+        Box::pin(async move {
+            let raw = texture.get::<wgpu::Texture>(self.id)?;
+            let size = raw.size();
+            ensure(
+                raw.format() == wgpu::TextureFormat::Rgba8Unorm
+                    && size.depth_or_array_layers == 1
+                    && raw.usage().contains(wgpu::TextureUsages::COPY_SRC),
+                "readback requires a copyable 2D RGBA8 texture",
+            )?;
+            let row = size.width * 4;
+            let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let len = u64::from(padded) * u64::from(size.height);
+            let buffer = self.buffer(len, BufferUsage::COPY_DST | BufferUsage::MAP_READ)?;
+            let mut encoder = self.encoder();
+            encoder.copy_texture_to_buffer(
+                texture,
+                &buffer,
+                gpu::TextureCopy {
+                    origin: [0; 3],
+                    extent: [size.width, size.height, 1],
+                    mip_level: 0,
+                    offset: 0,
+                    bytes_per_row: padded,
+                    rows_per_image: size.height,
+                },
+            );
+            let submission = self.submit(vec![encoder.finish()])?;
+            let bytes = self.read_buffer(&buffer, 0..len, submission).await?;
+            Ok(bytes
+                .chunks_exact(padded as usize)
+                .flat_map(|chunk| chunk[..row as usize].iter().copied())
+                .collect())
+        })
+    }
+
+    fn read_buffer<'a>(
+        &'a self,
+        buffer: &'a gfx::Buffer,
+        range: Range<u64>,
+        submission: gpu::SubmissionId,
+    ) -> gfx::Readback<'a> {
+        Box::pin(async move {
+            self.check()?;
+            let serial = self.submitted_serial(submission)?;
+            let buffer = buffer.get::<wgpu::Buffer>(self.id)?;
+            ensure(
+                buffer.usage().contains(wgpu::BufferUsages::MAP_READ)
+                    && range.start.is_multiple_of(wgpu::MAP_ALIGNMENT)
+                    && range
+                        .end
+                        .saturating_sub(range.start)
+                        .is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+                "invalid graphics buffer readback",
+            )?;
+            let slice = size_buffer_slice(buffer, range)?;
+            let result = Arc::new(Mutex::new((None, None::<std::task::Waker>)));
+            let signal = Arc::clone(&result);
+            slice.map_async(wgpu::MapMode::Read, move |mapped| {
+                let waker = {
+                    let mut state = signal.lock().unwrap();
+                    state.0 = Some(mapped);
+                    state.1.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            self.poll_submission(serial)?;
+            #[cfg(target_arch = "wasm32")]
+            let _ = serial;
+            std::future::poll_fn(|cx| {
+                let mut state = result.lock().unwrap();
+                match state.0.take() {
+                    Some(result) => Poll::Ready(result),
+                    None => {
+                        state.1 = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                }
+            })
+            .await
+            .map_err(error)?;
+            let bytes = slice.get_mapped_range().map_err(error)?.to_vec();
+            buffer.unmap();
+            self.check()?;
+            Ok(bytes)
+        })
+    }
+}
+
+fn store(operation: gpu::StoreOp) -> wgpu::StoreOp {
+    match operation {
+        gpu::StoreOp::Store => wgpu::StoreOp::Store,
+        gpu::StoreOp::Discard => wgpu::StoreOp::Discard,
+    }
+}
+
+fn copy_texture(texture: &wgpu::Texture, copy: gpu::TextureCopy) -> wgpu::TexelCopyTextureInfo<'_> {
+    let [x, y, z] = copy.origin;
+    wgpu::TexelCopyTextureInfo {
+        texture,
+        mip_level: copy.mip_level,
+        origin: wgpu::Origin3d { x, y, z },
+        aspect: wgpu::TextureAspect::All,
+    }
+}
+
+fn copy_buffer(buffer: &wgpu::Buffer, copy: gpu::TextureCopy) -> wgpu::TexelCopyBufferInfo<'_> {
+    wgpu::TexelCopyBufferInfo {
+        buffer,
+        layout: wgpu::TexelCopyBufferLayout {
+            offset: copy.offset,
+            bytes_per_row: Some(copy.bytes_per_row),
+            rows_per_image: Some(copy.rows_per_image),
+        },
+    }
+}
+
+impl WgpuDevice {
+    fn record_render_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        label: &str,
+        colors: &[gpu::RecordedColor],
+        depth: Option<&gpu::RecordedDepth>,
+        commands: &[gpu::RenderCommand],
+    ) -> Result<()> {
+        let colors: Vec<_> = colors
+            .iter()
+            .map(|attachment| {
+                let view = attachment.view.get(self.id)?;
+                let resolve_target = attachment
+                    .resolve
+                    .as_ref()
+                    .map(|resolve| resolve.get(self.id))
+                    .transpose()?;
+                let load = match attachment.load {
+                    gpu::LoadOp::Load => wgpu::LoadOp::Load,
+                    gpu::LoadOp::Clear(color) => {
+                        let [r, g, b, a] = color.map(f64::from);
+                        wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
+                    }
+                };
+                Ok(Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target,
+                    ops: wgpu::Operations {
+                        load,
+                        store: store(attachment.store),
+                    },
+                }))
+            })
+            .collect::<Result<_>>()?;
+        let depth = depth
+            .map(|attachment| {
+                Ok::<_, Error>(wgpu::RenderPassDepthStencilAttachment {
+                    view: attachment.view.get(self.id)?,
+                    depth_ops: Some(wgpu::Operations {
+                        load: match attachment.load {
+                            gpu::LoadOp::Load => wgpu::LoadOp::Load,
+                            gpu::LoadOp::Clear(depth) => wgpu::LoadOp::Clear(depth),
+                        },
+                        store: store(attachment.store),
+                    }),
+                    stencil_ops: None,
+                })
+            })
+            .transpose()?;
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &colors,
+            depth_stencil_attachment: depth,
+            ..Default::default()
+        });
+        for command in commands {
+            match command {
+                gpu::RenderCommand::Pipeline(pipeline) => {
+                    pass.set_pipeline(&pipeline.get::<GraphicsPipeline>(self.id)?.raw)
+                }
+                gpu::RenderCommand::Binding(index, bindings) => {
+                    pass.set_bind_group(*index, bindings.get::<wgpu::BindGroup>(self.id)?, &[])
+                }
+                gpu::RenderCommand::VertexBuffer(slot, buffer, range) => pass.set_vertex_buffer(
+                    *slot,
+                    size_buffer_slice(buffer.get(self.id)?, range.clone())?,
+                ),
+                gpu::RenderCommand::IndexBuffer(buffer, range, format) => pass.set_index_buffer(
+                    size_buffer_slice(buffer.get(self.id)?, range.clone())?,
+                    match format {
+                        gpu::IndexFormat::U16 => wgpu::IndexFormat::Uint16,
+                        gpu::IndexFormat::U32 => wgpu::IndexFormat::Uint32,
+                    },
+                ),
+                gpu::RenderCommand::Scissor([x, y, width, height]) => {
+                    pass.set_scissor_rect(*x, *y, *width, *height)
+                }
+                gpu::RenderCommand::Draw(vertices, instances) => {
+                    pass.draw(vertices.clone(), instances.clone())
+                }
+                gpu::RenderCommand::DrawIndexed(indices, base_vertex, instances) => {
+                    pass.draw_indexed(indices.clone(), *base_vertex, instances.clone())
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn encode(&self, command_buffer: gpu::CommandBuffer) -> Result<wgpu::CommandBuffer> {
+        let commands = command_buffer.into_commands(self.id)?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Falx commands"),
+            });
+        for command in &commands {
+            match command {
+                gpu::Command::Render {
+                    label,
+                    colors,
+                    depth,
+                    commands,
+                } => {
+                    self.record_render_pass(&mut encoder, label, colors, depth.as_ref(), commands)?
+                }
+                gpu::Command::Compute { label, commands } => {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some(label),
+                        timestamp_writes: None,
+                    });
+                    for command in commands {
+                        match command {
+                            gpu::ComputeCommand::Pipeline(pipeline) => {
+                                pass.set_pipeline(pipeline.get(self.id)?)
+                            }
+                            gpu::ComputeCommand::Binding(index, group) => pass.set_bind_group(
+                                *index,
+                                group.get::<wgpu::BindGroup>(self.id)?,
+                                &[],
+                            ),
+                            gpu::ComputeCommand::Dispatch([x, y, z]) => {
+                                pass.dispatch_workgroups(*x, *y, *z)
+                            }
+                        }
+                    }
+                }
+                gpu::Command::CopyBuffer {
+                    source,
+                    source_offset,
+                    destination,
+                    destination_offset,
+                    size,
+                } => {
+                    let source = source.get::<wgpu::Buffer>(self.id)?;
+                    let destination = destination.get::<wgpu::Buffer>(self.id)?;
+                    ensure(
+                        source != destination
+                            && source_offset.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+                            && destination_offset.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+                            && size.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+                            && source_offset
+                                .checked_add(*size)
+                                .is_some_and(|end| end <= source.size())
+                            && destination_offset
+                                .checked_add(*size)
+                                .is_some_and(|end| end <= destination.size()),
+                        "invalid graphics buffer copy",
+                    )?;
+                    encoder.copy_buffer_to_buffer(
+                        source,
+                        *source_offset,
+                        destination,
+                        *destination_offset,
+                        *size,
+                    );
+                }
+                gpu::Command::CopyTextureToBuffer {
+                    source,
+                    destination,
+                    copy,
+                } => encoder.copy_texture_to_buffer(
+                    copy_texture(source.get(self.id)?, *copy),
+                    copy_buffer(destination.get(self.id)?, *copy),
+                    extent(copy.extent),
+                ),
+                gpu::Command::CopyBufferToTexture {
+                    source,
+                    destination,
+                    copy,
+                } => encoder.copy_buffer_to_texture(
+                    copy_buffer(source.get(self.id)?, *copy),
+                    copy_texture(destination.get(self.id)?, *copy),
+                    extent(copy.extent),
+                ),
+            }
+        }
+        let result = encoder.finish();
+        self.check()?;
+        Ok(result)
+    }
+
+    fn submitted_serial(&self, submission: gpu::SubmissionId) -> Result<u64> {
+        let serial = submission.serial(self.id)?;
+        ensure(
+            serial > 0 && serial <= self.timeline.last.get(),
+            "unknown graphics submission",
+        )?;
+        Ok(serial)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_submission(&self, serial: u64) -> Result<()> {
+        let index = self
+            .timeline
+            .pending
+            .borrow()
+            .iter()
+            .find(|(id, _)| *id == serial)
+            .map(|(_, index)| index.clone());
+        let wait = match index {
+            Some(index) => wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            },
+            None => wgpu::PollType::Poll,
+        };
+        self.device.poll(wait).map_err(error)?;
+        self.check()
+    }
+}
+
+impl gpu::Queue for WgpuDevice {
+    fn submit(&self, batch: Vec<gpu::CommandBuffer>) -> Result<gpu::SubmissionId> {
+        self.check()?;
+        let commands: Vec<_> = batch
+            .into_iter()
+            .map(|commands| self.encode(commands))
+            .collect::<Result<_>>()?;
+        let serial = self
+            .timeline
+            .last
+            .get()
+            .checked_add(1)
+            .ok_or_else(|| error("GPU submission timeline exhausted"))?;
+        let index = self.queue.submit(commands);
+        self.timeline.last.set(serial);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let completed = self.timeline.signal.completed.load(Ordering::Acquire);
+            let mut pending = self.timeline.pending.borrow_mut();
+            while pending.front().is_some_and(|(id, _)| *id <= completed) {
+                pending.pop_front();
+            }
+            pending.push_back((serial, index));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = index;
+        let signal = self.timeline.signal();
+        self.queue.on_submitted_work_done(move || {
+            signal.completed.fetch_max(serial, Ordering::Release);
+            signal.wake();
+        });
+        Ok(gpu::SubmissionId::new(self.id, serial))
+    }
+
+    fn is_complete(&self, submission: gpu::SubmissionId) -> Result<bool> {
+        let serial = self.submitted_serial(submission)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device.poll(wgpu::PollType::Poll).map_err(error)?;
+        self.check()?;
+        Ok(self.timeline.signal.completed.load(Ordering::Acquire) >= serial)
+    }
+
+    fn wait(
+        &self,
+        submission: gpu::SubmissionId,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + '_>> {
+        Box::pin(async move {
+            let serial = self.submitted_serial(submission)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.poll_submission(serial)?;
+            std::future::poll_fn(|cx| {
+                let signal = &self.timeline.signal;
+                let mut waiters = signal.waiters.lock().unwrap();
+                if let Err(error) = self.check() {
+                    return Poll::Ready(Err(error));
+                }
+                if signal.completed.load(Ordering::Acquire) >= serial {
+                    return Poll::Ready(Ok(()));
+                }
+                if !waiters.iter().any(|waker| waker.will_wake(cx.waker())) {
+                    waiters.push(cx.waker().clone());
+                }
+                Poll::Pending
+            })
+            .await
+        })
+    }
+}
+
+impl gpu::Surface for WgpuDevice {
+    fn format(&self) -> Result<gfx::Format> {
+        let surface = self
+            .surface
+            .as_ref()
+            .ok_or_else(|| error("missing presentation surface"))?;
+        surface_format(surface.config.format)
+    }
+
+    fn acquire(&mut self, width: u32, height: u32) -> Result<Option<gfx::FrameTarget>> {
+        self.check()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device.poll(wgpu::PollType::Poll).map_err(error)?;
+        let pending =
+            self.timeline.last.get() - self.timeline.signal.completed.load(Ordering::Acquire);
+        if width == 0 || height == 0 || pending >= 2 {
+            return Ok(None);
+        }
+        let limit = self.device.limits().max_texture_dimension_2d;
+        let size = [width.min(limit), height.min(limit)];
+        let surface = self
+            .surface
+            .as_mut()
+            .ok_or_else(|| error("missing presentation surface"))?;
+        if surface.size != Some(size) {
+            surface.config.width = size[0];
+            surface.config.height = size[1];
+            surface.raw.configure(&self.device, &surface.config);
+            surface.size = Some(size);
+        }
+        use wgpu::CurrentSurfaceTexture::*;
+        let texture = match surface.raw.get_current_texture() {
+            Success(texture) => texture,
+            Suboptimal(texture) => {
+                surface.size = None;
+                texture
+            }
+            Timeout | Occluded => return Ok(None),
+            Outdated => {
+                surface.size = None;
+                return Ok(None);
+            }
+            Lost => return Err(error("graphics surface lost")),
+            Validation => return Err(error("graphics surface validation failed")),
+        };
+        let view = texture.texture.create_view(&Default::default());
+        Ok(Some(gfx::FrameTarget {
+            image: gfx::SurfaceImage::new(self.id, texture),
+            color: gfx::TextureView::new(self.id, view),
+            format: surface_format(surface.config.format)?,
+            size,
+        }))
+    }
+
+    fn present(&mut self, image: gfx::SurfaceImage) -> Result<()> {
+        self.check()?;
+        let image = image.into_raw::<wgpu::SurfaceTexture>(self.id)?;
+        self.queue.present(image);
+        self.check()
+    }
+}
+
+impl gfx::Device for WgpuDevice {
+    fn create_buffer(&self, size: u64) -> Result<gfx::Buffer> {
+        ensure(size.is_multiple_of(4), "invalid vertex buffer size")?;
+        self.buffer(size, BufferUsage::VERTEX | BufferUsage::COPY_DST)
+    }
+
+    fn write_buffer(&self, buffer: &gfx::Buffer, bytes: &[u8]) -> Result<()> {
+        self.upload_buffer(buffer, 0, bytes)
+    }
+
+    fn create_texture(&self, desc: gfx::TextureDescription) -> Result<gfx::Texture> {
+        desc.validate()?;
+        let usage = match desc.usage {
+            gfx::TextureUsage::ColorTarget => {
+                TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED | TextureUsage::COPY_SRC
+            }
+            gfx::TextureUsage::DepthTarget => TextureUsage::RENDER_ATTACHMENT,
+            gfx::TextureUsage::Sampled => TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        };
+        self.texture(gpu::TextureDesc {
+            size: desc.extent(),
+            dimension: desc.dimension,
+            format: desc.format,
+            usage,
+            mip_levels: 1,
+            samples: 1,
+        })
+    }
+
+    fn create_view(&self, texture: &gfx::Texture) -> Result<gfx::TextureView> {
+        self.view(texture)
+    }
+
+    fn write_texture(&self, texture: &gfx::Texture, rgba: &[u8]) -> Result<()> {
+        self.upload_texture(texture, rgba)
+    }
+
+    fn create_sampler(&self) -> Result<gfx::Sampler> {
+        self.sampler()
+    }
+
+    fn create_pipeline(
+        &self,
+        desc: gfx::PipelineDescription,
+        shader: gfx::ShaderCode<'_>,
+    ) -> Result<gfx::GraphicsPipeline> {
+        let (compiled, vertex, fragment) = match shader {
+            gfx::ShaderCode::Wgsl(source) => (
+                None,
+                gpu::ShaderSource::Wgsl(source),
+                gpu::ShaderSource::Wgsl(source),
+            ),
+            gfx::ShaderCode::Dxil(shader) => {
+                let (vertex, fragment) = shader.stages();
+                (
+                    Some(shader.shader()),
+                    unsafe { gpu::ShaderSource::dxil(vertex) },
+                    unsafe { gpu::ShaderSource::dxil(fragment) },
+                )
+            }
+            gfx::ShaderCode::Spirv(shader) => {
+                let (vertex, fragment) = shader.stages();
+                (
+                    Some(shader.shader()),
+                    unsafe { gpu::ShaderSource::spirv(vertex) },
+                    unsafe { gpu::ShaderSource::spirv(fragment) },
+                )
+            }
+        };
+        if let Some(shader) = compiled {
+            let compiled = gfx::PipelineDescription::builtin(shader, desc.color);
+            ensure(
+                desc.shader == compiled.shader
+                    && desc.bindings == compiled.bindings
+                    && desc.vertex_layout == compiled.vertex_layout,
+                "offline shader does not match the PSO's shader interface",
+            )?;
+        }
+        let layout = if desc.bindings.is_empty() {
+            Vec::new()
+        } else {
+            let entries: Vec<_> = desc
+                .bindings
+                .iter()
+                .map(|binding| gpu::BindingLayoutEntry {
+                    binding: binding.binding,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: match binding.kind {
+                        gfx::BindingKind::Texture2D => gpu::BindingKind::Texture2D,
+                        gfx::BindingKind::Texture3D => gpu::BindingKind::Texture3D,
+                        gfx::BindingKind::Sampler => gpu::BindingKind::Sampler,
+                    },
+                })
+                .collect();
+            vec![self.bind_group_layout(&entries)?]
+        };
+        let vertex_buffers = [gpu::VertexBufferLayout {
+            stride: 32,
+            attributes: &[
+                gpu::VertexAttribute {
+                    location: 0,
+                    offset: 0,
+                    format: gpu::VertexFormat::Float32x4,
+                },
+                gpu::VertexAttribute {
+                    location: 1,
+                    offset: 16,
+                    format: gpu::VertexFormat::Float32x4,
+                },
+            ],
+        }];
+        self.graphics_pipeline(&gpu::GraphicsPipelineDesc {
+            label: desc.shader.file_stem(),
+            vertex: gpu::ShaderStage {
+                source: vertex,
+                entry: gfx::Shader::VERTEX,
+                constants: &[],
+            },
+            fragment: Some(gpu::ShaderStage {
+                source: fragment,
+                entry: gfx::Shader::FRAGMENT,
+                constants: &[],
+            }),
+            layout: &layout,
+            vertex_buffers: match desc.vertex_layout {
+                gfx::VertexLayout::ClipColor => &vertex_buffers,
+                gfx::VertexLayout::Generated => &[],
+            },
+            colors: &[gpu::ColorTarget {
+                format: desc.color,
+                blend: desc.blend,
+            }],
+            depth: desc.depth,
+            topology: desc.topology,
+            cull: desc.cull,
+            samples: desc.samples,
+        })
+    }
+
+    fn create_bindings(
+        &self,
+        pipeline: &gfx::GraphicsPipeline,
+        bindings: &[gfx::Binding<'_>],
+    ) -> Result<gfx::Bindings> {
+        let pipeline = pipeline.get::<GraphicsPipeline>(self.id)?;
+        let layout = pipeline
+            .layouts
+            .first()
+            .ok_or_else(|| error("pipeline has no bindings"))?;
+        let entries = &layout.get::<GroupLayout>(self.id)?.entries;
+        ensure(
+            bindings.len() == entries.len(),
+            "wrong graphics binding count",
+        )?;
+        let entries: Vec<_> = bindings
+            .iter()
+            .zip(entries)
+            .map(|(binding, slot)| gpu::BindingEntry {
+                binding: slot.binding,
+                resource: match binding {
+                    gfx::Binding::Texture(view) => gpu::Binding::Texture(view),
+                    gfx::Binding::Sampler(sampler) => gpu::Binding::Sampler(sampler),
+                },
+            })
+            .collect();
+        self.bind_group(layout, &entries)
+    }
+}

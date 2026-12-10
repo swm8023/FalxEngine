@@ -1,0 +1,155 @@
+use glam::{EulerRot, camera::rh::proj::directx};
+pub use glam::{IVec2, IVec3, IVec4, Mat3, Mat4, Quat, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4};
+
+/// Normalizes a direction, treating vectors shorter than 1e-6 as zero.
+pub fn normalize(v: Vec3) -> Vec3 {
+    let length = v.length();
+    if length < 1e-6 {
+        Vec3::ZERO
+    } else {
+        v / length
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform {
+    pub translation: [f32; 3],
+    /// Radians about the fixed X, Y, and Z axes, applied in that order.
+    pub rotation: [f32; 3],
+    pub scale: [f32; 3],
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self {
+            translation: [0.; 3],
+            rotation: [0.; 3],
+            scale: [1.; 3],
+        }
+    }
+}
+
+impl Transform {
+    pub fn valid(&self) -> bool {
+        self.translation
+            .iter()
+            .chain(&self.rotation)
+            .chain(&self.scale)
+            .all(|x| x.is_finite() && x.abs() <= 100_000.)
+            && self.scale.iter().all(|s| s.abs() > 0.0001)
+    }
+
+    fn rotation_basis(&self) -> Mat3 {
+        let [x, y, z] = self.rotation;
+        Mat3::from_euler(EulerRot::XYZEx, x, y, z)
+    }
+
+    pub fn rotate(&self, p: [f32; 3]) -> [f32; 3] {
+        (self.rotation_basis() * Vec3::from_array(p)).to_array()
+    }
+
+    pub fn point(&self, p: [f32; 3]) -> [f32; 3] {
+        let scaled = Vec3::from_array(p) * Vec3::from_array(self.scale);
+        (self.rotation_basis() * scaled + Vec3::from_array(self.translation)).to_array()
+    }
+
+    /// Returns the model and inverse-transpose normal transforms for a valid TRS.
+    pub fn matrices(&self) -> (Mat4, Mat4) {
+        let rotation = self.rotation_basis();
+        let [x, y, z] = self.scale;
+        let model = Mat4::from_cols(
+            (rotation.x_axis * x).extend(0.),
+            (rotation.y_axis * y).extend(0.),
+            (rotation.z_axis * z).extend(0.),
+            Vec3::from_array(self.translation).extend(1.),
+        );
+        let normal = Mat4::from_cols(
+            (rotation.x_axis * x.recip()).extend(0.),
+            (rotation.y_axis * y.recip()).extend(0.),
+            (rotation.z_axis * z.recip()).extend(0.),
+            Vec4::W,
+        );
+        (model, normal)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraPose {
+    pub eye: [f32; 3],
+    pub look_at: [f32; 3],
+    pub fov_y: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl Default for CameraPose {
+    fn default() -> Self {
+        Self {
+            eye: [6., 4., 8.],
+            look_at: [0., 0.5, 0.],
+            fov_y: 0.9,
+            near: 0.1,
+            far: 1000.,
+        }
+    }
+}
+
+impl CameraPose {
+    pub fn valid(&self) -> bool {
+        let direction = Vec3::from_array(self.look_at) - Vec3::from_array(self.eye);
+        self.eye
+            .iter()
+            .chain(&self.look_at)
+            .all(|v| v.is_finite() && v.abs() < 100_000.)
+            && self.fov_y.is_finite()
+            && self.fov_y > 0.05
+            && self.fov_y < 3.
+            && self.near.is_finite()
+            && self.far.is_finite()
+            && self.near > 0.
+            && self.far > self.near
+            && direction.length_squared() > 1e-5
+            && normalize(direction).y.abs() < 0.99999
+    }
+
+    /// Prepares a right-handed, Y-up camera with clip depth 0 to w.
+    pub fn projection(&self, aspect: f32) -> CameraProjection {
+        let eye = Vec3::from_array(self.eye);
+        let forward = normalize(Vec3::from_array(self.look_at) - eye);
+        let right = normalize(forward.cross(Vec3::Y));
+        let up = right.cross(forward);
+        CameraProjection {
+            eye,
+            view_rotation: Mat3::from_cols(right, up, -forward).transpose(),
+            projection: directx::perspective(self.fov_y, aspect, self.near, self.far),
+        }
+    }
+
+    pub fn project(&self, p: [f32; 3], aspect: f32) -> [f32; 4] {
+        self.projection(aspect)
+            .project(Vec3::from_array(p))
+            .to_array()
+    }
+}
+
+/// The camera transform for a single viewport aspect ratio.
+pub struct CameraProjection {
+    eye: Vec3,
+    view_rotation: Mat3,
+    projection: Mat4,
+}
+
+impl CameraProjection {
+    /// Projects camera-relative coordinates to preserve precision near the eye.
+    pub fn project(&self, point: Vec3) -> Vec4 {
+        let view_point = self.view_rotation * (point - self.eye);
+        self.projection * view_point.extend(1.)
+    }
+
+    /// Returns the world-to-clip matrix for shader uniform upload.
+    pub fn view_projection(&self) -> Mat4 {
+        let mut view = Mat4::from_mat3(self.view_rotation);
+        view.w_axis = (self.view_rotation * -self.eye).extend(1.);
+        self.projection * view
+    }
+}

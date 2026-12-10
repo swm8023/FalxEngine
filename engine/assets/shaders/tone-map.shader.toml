@@ -1,0 +1,15 @@
+name = "ToneMap"
+source = "tone_map.wesl"
+
+[variants.OUTPUT_SRGB]
+source = "render_pipeline"
+values = [false, true]
+default = false
+
+[passes.tone-map]
+role = "tone_map"
+vertex = "vertex_main"
+fragment = "fragment_main"
+variants = ["OUTPUT_SRGB"]
+cull = "none"
+depth_write = false

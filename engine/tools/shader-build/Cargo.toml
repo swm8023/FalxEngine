@@ -1,0 +1,15 @@
+[package]
+name = "falx-shader-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+falx-runtime = { path = "../../runtime" }
+naga = { version = "=30.0.0", features = ["wgsl-in", "hlsl-out", "spv-out"] }
+serde = { version = "1", features = ["derive"] }
+toml = "=0.9.8"
+wesl = "=0.6.0"

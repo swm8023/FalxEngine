@@ -1,0 +1,7 @@
+/target/
+/build/
+/dist/
+/node_modules/
+/.worktree/
+__pycache__/
+*.pyc
