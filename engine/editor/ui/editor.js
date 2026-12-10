@@ -1,176 +1,317 @@
 import { createEngine, orbitControls } from "./engine.js";
-import { HttpFileSystem, LocalFileSystem, MAX_READ } from "./file-system.js";
 import { download } from "./zip.js";
-const $ = selector => document.querySelector(selector);
-const logs = $("#logs"), loading = $("#loading");
-let engine, controls, state, selected = 1, storage = null, version = null, busy = false, revision = 0;
-function log(message, error = false) {
-  const line = document.createElement("div"); line.className = "log" + (error ? " error" : "");
-  const time = document.createElement("time"); time.textContent = new Date().toLocaleTimeString();
-  line.append(time, document.createTextNode(message)); logs.append(line);
-  while (logs.children.length > 64) logs.firstChild.remove();
-  logs.scrollTop = logs.scrollHeight; $("#status").textContent = message;
+import { ProjectStorage } from "./modules/storage.js";
+import { createContentBrowser } from "./modules/content-browser.js";
+import { createAssetTabs } from "./modules/asset-tabs.js";
+import { renderInspector } from "./modules/inspector.js";
+
+const $ = id => document.getElementById(id);
+const statusEl = $("status"), logsEl = $("logs"), canvas = $("viewport");
+
+function log(message, isError = false) {
+  statusEl.textContent = message;
+  const line = document.createElement("div");
+  if (isError) line.className = "log-err";
+  line.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
+  logsEl.appendChild(line);
+  logsEl.scrollTop = logsEl.scrollHeight;
 }
-function refresh(resetCamera = false) {
-  state = engine.state();
-  $("#project-name").textContent = state.name;
-  $("#saved-state").textContent = state.dirty ? "未保存" : "已保存";
-  document.title = (state.dirty ? "● " : "") + state.name + " · Falx Editor";
-  $("#object-count").textContent = state.objects.length;
-  $("#undo").disabled = !state.undo; $("#redo").disabled = !state.redo;
-  if (!state.objects.some(object => object.id === selected)) selected = state.objects[0]?.id ?? null;
-  const list = $("#objects"); list.replaceChildren();
-  for (const object of state.objects) {
-    const button = document.createElement("button");
-    button.className = "object" + (object.id === selected ? " selected" : "");
-    button.setAttribute("role", "option"); button.setAttribute("aria-selected", String(object.id === selected));
-    button.dataset.id = object.id;
-    const icon = document.createElement("span"); icon.className = "object-icon"; icon.textContent = object.primitive === 0 ? "◇" : "▱";
-    button.append(icon, document.createTextNode(object.name));
-    button.onclick = () => { selected = object.id; refresh(); };
-    list.append(button);
+
+let engine, storage, browser, tabs;
+let selectedEntityId = null;
+let selectedAsset = null;
+
+function renderHierarchy(state) {
+  const list = $("objects");
+  const sceneSelect = $("scene-select");
+  const scenes = (state.assets || []).filter(a => a.kind === "Scene" && !a.builtin);
+  sceneSelect.innerHTML = scenes
+    .map(s => `<option value="${s.uid}"${s.uid === state.activeScene ? " selected" : ""}>${s.packagePath.split("/").at(-1)}</option>`)
+    .join("");
+
+  const entities = state.scene?.entities || [];
+  const childrenByParent = new Map();
+  for (const e of entities) {
+    const key = e.parent || 0;
+    if (!childrenByParent.has(key)) childrenByParent.set(key, []);
+    childrenByParent.get(key).push(e);
   }
-  const object = state.objects.find(object => object.id === selected);
-  $("#properties").hidden = !object; $("#empty-selection").hidden = Boolean(object); $("#delete-object").disabled = !object;
-  if (object) {
-    $("#selection-name").textContent = object.name;
-    for (const [prefix, values] of [["p", object.position], ["r", object.rotation.map(v => v * 180 / Math.PI)], ["s", object.scale]]) {
-      values.forEach((value, index) => $("#" + prefix + "xyz"[index]).value = Number(value.toFixed(3)));
-    }
-    $("#material-color").value = "#" + object.color.slice(0, 3).map(v => Math.round(v * 255).toString(16).padStart(2, "0")).join("");
-  }
-  $("#camera-info").textContent = "Eye  " + state.eye.map(v => v.toFixed(2)).join("  ") + "\nLook " + state.lookAt.map(v => v.toFixed(2)).join("  ");
-  if (resetCamera) controls?.reset(state.eye, state.lookAt);
-}
-function edit(name, ...args) {
-  try { engine.call(name, ...args); revision++; refresh(); }
-  catch (error) { log(error.message, true); refresh(); }
-}
-async function operation(work) {
-  if (!engine || busy) return;
-  busy = true;
-  document.querySelectorAll("header button").forEach(button => button.disabled = true);
-  try { await work(); } catch (error) { if (error.name !== "AbortError") log(error.message, true); }
-  finally { busy = false; document.querySelectorAll("header button").forEach(button => button.disabled = false); }
-}
-function discardAllowed() { return !state.dirty || confirm("当前工程有未保存修改，继续打开其他工程？"); }
-function sourceBytes() { engine.call("editor_save_bytes"); return engine.output(); }
-function openSource(bytes, nextStorage, metadata, label, expectedRevision) {
-  if (revision !== expectedRevision) throw new Error("读取期间场景发生变化，请重新打开工程");
-  engine.input(bytes); engine.call("editor_open");
-  revision++; storage = nextStorage; version = metadata?.version ?? null;
-  $("#storage-name").textContent = label; refresh(true); log("已打开工程 · " + state.name);
-}
-$("#new-project").onclick = () => { if (engine) $("#new-dialog").showModal(); };
-$("#new-dialog").addEventListener("close", () => {
-  if ($("#new-dialog").returnValue !== "create" || !discardAllowed()) return;
-  operation(async () => {
-    engine.input($("#new-name").value); engine.call("editor_new"); revision++;
-    storage = null; version = null; $("#storage-name").textContent = "浏览器内存"; refresh(true); log("已创建工程 · " + state.name);
-  });
-});
-$("#open-file").onclick = () => { if (engine && discardAllowed()) $("#project-file").click(); };
-$("#project-file").onchange = event => operation(async () => {
-  const file = event.target.files[0]; if (!file) return;
-  if (file.size > MAX_READ) throw new Error("工程文件超过首版读取上限");
-  const before = revision;
-  openSource(new Uint8Array(await file.arrayBuffer()), null, null, file.name, before);
-  event.target.value = "";
-});
-$("#open-directory").onclick = () => operation(async () => {
-  if (!discardAllowed()) return;
-  if (!globalThis.showDirectoryPicker) throw new Error("当前浏览器不支持目录访问，可以使用打开文件和下载工程");
-  const directory = await showDirectoryPicker({ mode: "readwrite" });
-  const nextStorage = new LocalFileSystem(directory), before = revision;
-  const metadata = await nextStorage.metadata("project.falx");
-  if (metadata.length > MAX_READ) throw new Error("工程文件过大");
-  const bytes = await nextStorage.readRange("project.falx", 0, metadata.length);
-  openSource(bytes, nextStorage, metadata, directory.name, before);
-});
-$("#http-open").onclick = () => { if (engine) $("#http-dialog").showModal(); };
-$("#http-dialog").addEventListener("close", () => {
-  if ($("#http-dialog").returnValue !== "open") return;
-  operation(async () => {
-    if (!discardAllowed()) return;
-    const nextStorage = new HttpFileSystem($("#http-url").value, {
-      writable: $("#http-writable").checked,
-      credentials: $("#http-credentials").checked ? "include" : "same-origin",
-    });
-    const before = revision, metadata = await nextStorage.metadata("project.falx");
-    if (metadata.length > MAX_READ) throw new Error("工程文件过大");
-    const bytes = await nextStorage.readRange("project.falx", 0, metadata.length);
-    openSource(bytes, nextStorage, metadata, nextStorage.base.href, before);
-  });
-});
-$("#save-project").onclick = () => operation(async () => {
-  let destination = storage;
-  if (!destination) {
-    if (!globalThis.showDirectoryPicker) throw new Error("当前浏览器不支持目录写入，请使用下载工程");
-    destination = new LocalFileSystem(await showDirectoryPicker({ mode: "readwrite" }));
-  }
-  const bytes = sourceBytes();
-  await destination.write("project.falx", bytes, version);
-  const metadata = await destination.metadata("project.falx");
-  engine.input(bytes); engine.call("editor_ack_save");
-  storage = destination; version = metadata.version;
-  $("#storage-name").textContent = destination.directory?.name || destination.base.href;
-  refresh(); log("工程已写入 · " + state.name);
-});
-$("#download-project").onclick = () => operation(async () => {
-  download(sourceBytes(), "project.falx");
-  log("已生成工程下载 · project.falx");
-});
-function exportGame(target) {
-  return operation(async () => {
-    const snapshot = sourceBytes();
-    const name = state.name.replace(/[^\p{L}\p{N}_-]/gu, "_") || "Game";
-    const response = await fetch(new URL("api/export/" + target, location.href), {
-      method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
-      body: snapshot,
-    });
-    if (!response.ok) throw new Error(await response.text() || "导出失败 · HTTP " + response.status);
-    const suffix = target === "android" ? ".apk" : ".zip";
-    download(new Uint8Array(await response.arrayBuffer()), name + "-" + target + suffix, response.headers.get("Content-Type"));
-    const message = {
-      android: "APK 已导出 · 可安装到 ARM64 Android 设备",
-      dx12: "DX12 包已导出 · 解压后启动 FalxGame.exe",
-      vulkan: "Vulkan 包已导出 · 解压后启动 FalxGame.exe",
-      web: "Web 包已导出 · 解压后部署到静态服务器",
+
+  list.innerHTML = "";
+  function renderNode(e, depth) {
+    const row = document.createElement("div");
+    row.className = "tree-row" + (e.id === selectedEntityId ? " selected" : "");
+    row.style.paddingLeft = (6 + depth * 14) + "px";
+    row.dataset.id = String(e.id);
+    row.draggable = true;
+    const tag = e.light ? "Light" : e.camera ? "Cam" : e.environment ? "Env" : e.mesh_renderer ? "Mesh" : "Node";
+    row.innerHTML = `<button class="vis-btn" title="切换显隐">${e.visible ? "👁" : "·"}</button><span class="row-name"></span><span class="badge">${tag}</span>`;
+    row.querySelector(".row-name").textContent = e.name;
+    row.querySelector(".vis-btn").onclick = ev => {
+      ev.stopPropagation();
+      try { engine.call("editor_set_visibility", e.id, !e.visible); refresh(); }
+      catch (err) { log(err.message, true); }
     };
-    log(message[target]);
+    row.onclick = () => {
+      selectedEntityId = e.id;
+      selectedAsset = null;
+      browser.clearSelection();
+      refresh(false);
+    };
+    row.ondragstart = ev => ev.dataTransfer.setData("application/x-falx-entity", String(e.id));
+    row.ondragover = ev => ev.preventDefault();
+    row.ondrop = ev => {
+      ev.preventDefault();
+      const draggedId = Number(ev.dataTransfer.getData("application/x-falx-entity"));
+      if (draggedId && draggedId !== e.id) {
+        try { engine.call("editor_reparent_entity", draggedId, e.id); refresh(); }
+        catch (err) { log(err.message, true); }
+      }
+      const assetRaw = ev.dataTransfer.getData("application/x-falx-asset");
+      if (assetRaw) {
+        const asset = JSON.parse(assetRaw);
+        if (asset.kind === "Mesh") {
+          try { engine.call("editor_add_entity", "mesh", e.id, asset.uid); refresh(); }
+          catch (err) { log(err.message, true); }
+        } else if (asset.kind === "Material" && e.mesh_renderer) {
+          try { engine.call("editor_set_entity_material", e.id, 0, asset.uid); refresh(); }
+          catch (err) { log(err.message, true); }
+        }
+      }
+    };
+    list.appendChild(row);
+    for (const child of childrenByParent.get(e.id) || []) renderNode(child, depth + 1);
+  }
+  for (const root of childrenByParent.get(0) || []) renderNode(root, 0);
+}
+
+function refresh(updateTabs = true) {
+  const state = engine.state();
+  $("project-name").textContent = state.name;
+  $("saved-state").textContent = state.dirty ? "未保存" : "已保存";
+  $("storage-name").textContent = storage.label;
+  $("undo").disabled = !state.undo;
+  $("redo").disabled = !state.redo;
+  renderHierarchy(state);
+  browser.render(state);
+  renderInspector({
+    containerEl: $("inspector-body"),
+    deleteBtn: $("delete-object"),
+    state,
+    selectedEntityId,
+    selectedAsset,
+    engine,
+    onOpenAsset: a => tabs.openAssetTab(a),
+    onPlaceMesh: uid => {
+      try { engine.call("editor_add_entity", "mesh", 0, uid); refresh(); }
+      catch (err) { log(err.message, true); }
+    },
+    onStateChanged: u => refresh(u),
+    log,
   });
+  if (updateTabs && tabs.getActiveTab() === "scene") {
+    // Main scene already synced by Wasm service.
+  }
 }
-$("#export-web").onclick = () => exportGame("web");
-$("#export-dx12").onclick = () => exportGame("dx12");
-$("#export-vulkan").onclick = () => exportGame("vulkan");
-$("#export-android").onclick = () => exportGame("android");
-$("#add-cube").onclick = () => edit("editor_add", 0);
-$("#add-plane").onclick = () => edit("editor_add", 1);
-$("#delete-object").onclick = () => { if (selected !== null) edit("editor_delete", selected); };
-$("#undo").onclick = () => { edit("editor_undo"); controls.reset(state.eye, state.lookAt); };
-$("#redo").onclick = () => { edit("editor_redo"); controls.reset(state.eye, state.lookAt); };
-for (const input of document.querySelectorAll(".triple input")) input.onchange = () => {
-  const values = ["px", "py", "pz", "rx", "ry", "rz", "sx", "sy", "sz"].map(id => Number($("#" + id).value));
-  values.splice(3, 3, ...values.slice(3, 6).map(v => v * Math.PI / 180));
-  edit("editor_transform", selected, ...values);
-};
-$("#material-color").onchange = event => {
-  const value = event.target.value;
-  edit("editor_color", selected, ...[1, 3, 5].map(start => parseInt(value.slice(start, start + 2), 16) / 255));
-};
-$("#clear-log").onclick = () => logs.replaceChildren();
-addEventListener("beforeunload", event => { if (state?.dirty) { event.preventDefault(); event.returnValue = ""; } });
-try {
-  engine = await createEngine($("#viewport"), "./editor-runtime.js", log);
-  engine.input("MyGame"); engine.call("editor_new");
-  controls = orbitControls($("#viewport"), engine, () => edit("editor_commit_camera"));
-  refresh(true);
-  loading.hidden = true;
-  log("WebGPU 已就绪 · 工程可在当前浏览器编辑和导出");
-  let previous = engine.exports.engine_frames();
-  setInterval(() => { const current = engine.exports.engine_frames(); $("#frame-stats").textContent = "WebGPU · " + (current - previous) + " fps"; previous = current; }, 1000);
-} catch (error) {
-  loading.textContent = error.message; log(error.message, true);
-  document.querySelectorAll("button").forEach(button => button.disabled = true);
+
+async function exportTarget(target, ext) {
+  try {
+    log(`正在导出 ${target.toUpperCase()}…`);
+    engine.call("editor_zip_bytes");
+    const zipBytes = engine.output();
+    const response = await fetch(`/api/export/${target}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/zip" },
+      body: zipBytes,
+    });
+    if (!response.ok) throw new Error(await response.text() || `导出失败 HTTP ${response.status}`);
+    const blob = await response.blob();
+    const name = (engine.state().name || "game").replace(/[^\w.-]+/g, "_");
+    download(blob, `${name}-${target}.${ext}`, blob.type || "application/octet-stream");
+    log(`导出 ${target.toUpperCase()} 完成`);
+  } catch (err) {
+    log(`导出失败: ${err.message}`, true);
+  }
 }
+
+async function boot() {
+  try {
+    engine = await createEngine(canvas, "./editor-runtime.js", log);
+    await engine.loadEditorShaders("./shaders.fshader");
+    $("loading").hidden = true;
+    $("frame-stats").textContent = canvas.dataset.backend || "WebGPU";
+    storage = new ProjectStorage(engine, log);
+    tabs = createAssetTabs({
+      tabsEl: $("editor-tabs"),
+      viewportWrapEl: $("viewport-3d-wrap"),
+      textureViewEl: $("texture-editor-view"),
+      texTitleEl: $("tex-title"),
+      texPlatformEl: $("tex-platform"),
+      texChannelEl: $("tex-channel"),
+      texMipEl: $("tex-mip"),
+      texStatsEl: $("tex-stats"),
+      texCanvasEl: $("tex-canvas"),
+      texMetaFormEl: $("tex-meta-form"),
+      modelBarEl: $("model-editor-bar"),
+      materialBarEl: $("material-editor-bar"),
+      engine,
+      onStateChanged: u => refresh(u),
+      log,
+    });
+    browser = createContentBrowser({
+      foldersEl: $("cb-folders"),
+      assetsEl: $("cb-assets"),
+      searchEl: $("cb-search"),
+      filterEl: $("cb-filter"),
+      importBtn: $("cb-import"),
+      importInput: $("asset-import-input"),
+      newMatBtn: $("cb-new-material"),
+      newSceneBtn: $("cb-new-scene"),
+      engine,
+      onSelectAsset: a => { selectedAsset = a; selectedEntityId = null; refresh(false); },
+      onOpenAsset: a => tabs.openAssetTab(a),
+      onPlaceMesh: uid => { engine.call("editor_add_entity", "mesh", 0, uid); refresh(); },
+      onStateChanged: u => refresh(u),
+      log,
+    });
+
+    engine.input("MyGame");
+    engine.call("editor_new");
+    orbitControls(canvas, engine, () => {
+      if (tabs.getActiveTab() === "scene") {
+        try { engine.call("editor_commit_camera"); refresh(false); } catch {}
+      }
+    });
+
+    // Bottom dock switcher
+    document.querySelectorAll(".dock-tab").forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll(".dock-tab").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        const isBrowser = btn.dataset.dock === "browser";
+        $("content-browser").hidden = !isBrowser;
+        $("cb-actions").hidden = !isBrowser;
+        $("console-panel").hidden = isBrowser;
+        $("clear-log").hidden = isBrowser;
+      };
+    });
+    $("clear-log").onclick = () => { logsEl.innerHTML = ""; };
+
+    // Scene toolbar actions
+    $("scene-select").onchange = ev => {
+      try { engine.call("editor_switch_scene", ev.target.value); selectedEntityId = null; refresh(); }
+      catch (err) { log(err.message, true); }
+    };
+    const addBind = (id, kind) => {
+      $(id).onclick = () => {
+        try { engine.call("editor_add_entity", kind, selectedEntityId || 0, ""); refresh(); }
+        catch (err) { log(err.message, true); }
+      };
+    };
+    addBind("add-cube", "cube");
+    addBind("add-sphere", "sphere");
+    addBind("add-plane", "plane");
+    addBind("add-dir-light", "directional_light");
+    addBind("add-point-light", "point_light");
+    addBind("add-empty", "empty");
+
+    $("delete-object").onclick = () => {
+      if (!selectedEntityId) return;
+      try { engine.call("editor_delete_entity", selectedEntityId); selectedEntityId = null; refresh(); }
+      catch (err) { log(err.message, true); }
+    };
+    $("undo").onclick = () => { try { engine.call("editor_undo"); refresh(); } catch (err) { log(err.message, true); } };
+    $("redo").onclick = () => { try { engine.call("editor_redo"); refresh(); } catch (err) { log(err.message, true); } };
+
+    // Project persistence buttons
+    const newDialog = $("new-dialog");
+    $("new-project").onclick = () => newDialog.showModal();
+    newDialog.onclose = () => {
+      if (newDialog.returnValue !== "create") return;
+      engine.input($("new-name").value || "MyGame");
+      engine.call("editor_new");
+      storage.fs = null;
+      storage.kind = "memory";
+      storage.label = "OPFS / 内存";
+      selectedEntityId = null;
+      selectedAsset = null;
+      tabs.activateTab("scene");
+      refresh();
+      log("已新建目录工程");
+    };
+
+    $("open-directory").onclick = async () => {
+      try {
+        if (!window.showDirectoryPicker) throw new Error("当前浏览器不支持 File System Access API");
+        const dir = await window.showDirectoryPicker({ mode: "readwrite" });
+        await storage.openLocalDirectory(dir);
+        selectedEntityId = null;
+        selectedAsset = null;
+        tabs.activateTab("scene");
+        refresh();
+        log(`已打开本地目录工程 ${dir.name}`);
+      } catch (err) {
+        if (err.name !== "AbortError") log(err.message, true);
+      }
+    };
+
+    $("open-zip").onclick = () => $("project-zip-input").click();
+    $("project-zip-input").onchange = async () => {
+      const file = $("project-zip-input").files?.[0];
+      if (!file) return;
+      try {
+        await storage.openZip(await file.arrayBuffer(), file.name);
+        selectedEntityId = null;
+        selectedAsset = null;
+        tabs.activateTab("scene");
+        refresh();
+        log(`已导入工程归档 ${file.name}`);
+      } catch (err) { log(err.message, true); }
+      $("project-zip-input").value = "";
+    };
+
+    const httpDialog = $("http-dialog");
+    $("http-open").onclick = () => httpDialog.showModal();
+    httpDialog.onclose = async () => {
+      if (httpDialog.returnValue !== "open") return;
+      try {
+        await storage.openHttpDirectory($("http-url").value, {
+          writable: $("http-writable").checked,
+          credentials: $("http-credentials").checked ? "include" : "same-origin",
+        });
+        selectedEntityId = null;
+        selectedAsset = null;
+        tabs.activateTab("scene");
+        refresh();
+        log("已打开 HTTP 目录工程");
+      } catch (err) { log(err.message, true); }
+    };
+
+    $("save-project").onclick = async () => {
+      try {
+        await storage.save(window.showDirectoryPicker ? () => window.showDirectoryPicker({ mode: "readwrite" }) : null);
+        refresh(false);
+        log("工程已保存");
+      } catch (err) {
+        if (err.name !== "AbortError") log(err.message, true);
+      }
+    };
+    $("download-zip").onclick = () => {
+      try { storage.downloadZip(); log("已下载工程 ZIP 归档"); }
+      catch (err) { log(err.message, true); }
+    };
+
+    $("export-web").onclick = () => exportTarget("web", "zip");
+    $("export-dx12").onclick = () => exportTarget("dx12", "zip");
+    $("export-vulkan").onclick = () => exportTarget("vulkan", "zip");
+    $("export-android").onclick = () => exportTarget("android", "apk");
+
+    refresh();
+    log("FalxEditor 就绪");
+  } catch (err) {
+    $("loading").textContent = "初始化失败: " + err.message;
+    log("初始化失败: " + err.message, true);
+  }
+}
+
+boot();

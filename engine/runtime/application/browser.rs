@@ -304,26 +304,28 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
     })
 }
 
-pub fn orbit(yaw: f32, pitch: f32, zoom: f32) -> Result<()> {
+pub fn orbit(yaw: f32, pitch: f32, distance: f32) -> Result<()> {
     with(|s| {
         let Some(mut c) = s.app.camera_pose() else {
             return Ok(());
         };
-        let d = [
-            c.eye[0] - c.look_at[0],
-            c.eye[1] - c.look_at[1],
-            c.eye[2] - c.look_at[2],
-        ];
-        let r = ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() * zoom).clamp(0.5, 100.0);
-        let az = d[0].atan2(d[2]) + yaw;
-        let el = ((d[1] / r.max(0.001)).clamp(-0.99, 0.99).asin() + pitch).clamp(-1.45, 1.45);
+        let r = distance.clamp(0.3, 300.0);
+        let el = pitch.clamp(-1.45, 1.45);
         c.eye = [
-            c.look_at[0] + r * el.cos() * az.sin(),
+            c.look_at[0] + r * el.cos() * yaw.sin(),
             c.look_at[1] + r * el.sin(),
-            c.look_at[2] + r * el.cos() * az.cos(),
+            c.look_at[2] + r * el.cos() * yaw.cos(),
         ];
         s.app.set_camera(c)
     })
+}
+
+pub fn load_web_shaders(bytes: &[u8]) -> Result<()> {
+    let lib = ShaderLibrary::decode(bytes)?;
+    with(|s| {
+        s.set_shaders(lib);
+    });
+    Ok(())
 }
 
 pub fn camera() -> Result<Vec<u8>> {
@@ -418,11 +420,6 @@ macro_rules! export_browser_runtime {
                 }
                 Err(e) => browser::result(Err(e)),
             }
-        }
-        #[wasm_bindgen::prelude::wasm_bindgen]
-        pub fn host_io_complete(id: u32, ok: u32) {
-            let bytes = browser::input();
-            platform::browser::complete(id, ok != 0, bytes);
         }
     };
 }

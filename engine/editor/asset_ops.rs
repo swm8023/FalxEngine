@@ -1,0 +1,557 @@
+use crate::project::DirectoryProject;
+use falx_build::{
+    compress::decompress_to_rgba8,
+    cook::LazyCooker,
+    import_gltf::import_gltf,
+    meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta},
+    project::{AnimationToml, MaterialToml, SceneToml},
+    registry::find_referencers,
+};
+use falx_runtime::{
+    fileloader::{
+        cooked::{CookedAsset, CookedPixelFormat},
+        uid::{AssetUid, ResourceKind, builtin_uids},
+    },
+    filesystem::validate_path,
+    foundation::{Error, Result, ensure},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TextureInspection {
+    pub uid: AssetUid,
+    pub package_path: String,
+    pub source_file: String,
+    pub width: u32,
+    pub height: u32,
+    pub mip_count: usize,
+    pub cooked_format: CookedPixelFormat,
+    pub compressed_bytes: usize,
+    pub meta: TextureMeta,
+    pub preview_mip: usize,
+    pub preview_width: u32,
+    pub preview_height: u32,
+    pub preview_rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelSubAssetInfo {
+    pub sub_name: String,
+    pub package_path: String,
+    pub uid: AssetUid,
+    pub kind: ResourceKind,
+    pub source_index: u32,
+    pub extracted_to: Option<AssetUid>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelSlotInfo {
+    pub slot_key: String,
+    pub mesh_name: String,
+    pub submesh_name: String,
+    pub current_material: Option<AssetUid>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelInspection {
+    pub uid: AssetUid,
+    pub package_path: String,
+    pub source_file: String,
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub aabb_min: [f32; 3],
+    pub aabb_max: [f32; 3],
+    pub sub_assets: Vec<ModelSubAssetInfo>,
+    pub material_slots: Vec<ModelSlotInfo>,
+    pub animations: Vec<(String, AssetUid, f32)>,
+}
+
+/// Imports an external raw file (`.glb`/`.gltf`/`.png`/`.jpg`/`.hdr`) into `assets/<folder>/<filename>`,
+/// generates its `.meta`, and registers it (plus sub-assets) in `AssetRegistry`.
+pub fn import_external_asset(
+    project: &mut DirectoryProject,
+    folder: &str,
+    filename: &str,
+    bytes: Vec<u8>,
+) -> Result<AssetUid> {
+    let clean_folder = folder.trim_matches('/');
+    let rel = if clean_folder.is_empty() || clean_folder == "assets" {
+        format!("assets/{filename}")
+    } else if clean_folder.starts_with("assets/") {
+        format!("{clean_folder}/{filename}")
+    } else {
+        format!("assets/{clean_folder}/{filename}")
+    };
+    validate_path(&rel)?;
+    project.files.insert(rel.clone(), bytes);
+    project.rescan()?;
+    project
+        .registry
+        .records
+        .values()
+        .find(|r| r.source_file == rel && r.sub_name.is_none())
+        .map(|r| r.uid)
+        .ok_or_else(|| Error(format!("imported file {rel} was not recognized as an asset")))
+}
+
+/// Creates a native `.material.toml` asset (no `.meta`) inside `assets/`.
+pub fn create_material_asset(
+    project: &mut DirectoryProject,
+    folder: &str,
+    name: &str,
+) -> Result<AssetUid> {
+    let clean_name = sanitize_file_stem(name, "new_material");
+    let rel = asset_rel_path(folder, &format!("{clean_name}.material.toml"))?;
+    ensure(!project.files.contains_key(&rel), "material file already exists")?;
+    let uid = AssetUid::generate(project.files.len() as u64 + 1, hash_str(&rel));
+    let mat = MaterialToml {
+        uid,
+        shader: builtin_uids::lit_shader(),
+        base_color: [0.85, 0.85, 0.85, 1.0],
+        emissive_factor: [0.0; 3],
+        metallic: 0.0,
+        roughness: 0.5,
+        normal_scale: 1.0,
+        occlusion_strength: 1.0,
+        alpha_mode: Default::default(),
+        alpha_cutoff: 0.5,
+        double_sided: false,
+        base_color_texture: None,
+        normal_texture: None,
+        metallic_roughness_texture: None,
+        occlusion_texture: None,
+        emissive_texture: None,
+    };
+    project.files.insert(rel, mat.to_toml_bytes()?);
+    project.rescan()?;
+    Ok(uid)
+}
+
+/// Creates a native `.scene.toml` asset (no `.meta`) inside `assets/`.
+pub fn create_scene_asset(
+    project: &mut DirectoryProject,
+    folder: &str,
+    name: &str,
+) -> Result<AssetUid> {
+    let clean_name = sanitize_file_stem(name, "new_scene");
+    let rel = asset_rel_path(folder, &format!("{clean_name}.scene.toml"))?;
+    ensure(!project.files.contains_key(&rel), "scene file already exists")?;
+    let uid = AssetUid::generate(project.files.len() as u64 + 17, hash_str(&rel));
+    let scene = SceneToml {
+        uid,
+        name: name.to_owned(),
+        entities: Vec::new(),
+    };
+    project.files.insert(rel, scene.to_toml_bytes()?);
+    project.rescan()?;
+    Ok(uid)
+}
+
+/// Moves or renames an asset under `assets/`. Companion `.meta` moves with external sources;
+/// because all cross-asset links store `AssetUid`, referencing TOML files need zero edits.
+pub fn move_or_rename_asset(
+    project: &mut DirectoryProject,
+    uid: AssetUid,
+    new_rel_path: &str,
+) -> Result<String> {
+    let rec = project
+        .registry
+        .get(uid)
+        .ok_or_else(|| Error("asset not found".into()))?
+        .clone();
+    ensure(!rec.is_builtin && rec.sub_name.is_none(), "cannot move builtin or sub-asset")?;
+    ensure(
+        new_rel_path.starts_with("assets/"),
+        "target path must stay inside assets/",
+    )?;
+    validate_path(new_rel_path)?;
+    ensure(
+        !project.files.contains_key(new_rel_path),
+        "destination file already exists",
+    )?;
+    let bytes = project
+        .files
+        .remove(&rec.source_file)
+        .ok_or_else(|| Error("source file missing".into()))?;
+    project.files.insert(new_rel_path.to_owned(), bytes);
+    if let Some(old_meta) = &rec.meta_file
+        && let Some(meta_bytes) = project.files.remove(old_meta)
+    {
+        project
+            .files
+            .insert(format!("{new_rel_path}.meta"), meta_bytes);
+    }
+    project.rescan()?;
+    Ok(project
+        .registry
+        .get(uid)
+        .map(|r| r.package_path.as_str().to_owned())
+        .unwrap_or_default())
+}
+
+/// Deletes an asset; refuses if referenced unless `force == true` and returns referencing files.
+pub fn delete_asset(
+    project: &mut DirectoryProject,
+    uid: AssetUid,
+    force: bool,
+) -> Result<Vec<String>> {
+    let rec = project
+        .registry
+        .get(uid)
+        .ok_or_else(|| Error("asset not found".into()))?
+        .clone();
+    ensure(!rec.is_builtin && rec.sub_name.is_none(), "cannot delete builtin or sub-asset")?;
+    let refs = find_referencers(&project.files, uid);
+    if !refs.is_empty() && !force {
+        return Ok(refs);
+    }
+    project.files.remove(&rec.source_file);
+    if let Some(meta) = &rec.meta_file {
+        project.files.remove(meta);
+    }
+    project.rescan()?;
+    Ok(Vec::new())
+}
+
+/// Updates a native `.material.toml` and returns its newly cooked `MaterialAsset` for in-place hot-swap.
+pub fn update_material_asset(
+    project: &mut DirectoryProject,
+    uid: AssetUid,
+    updated: MaterialToml,
+) -> Result<CookedAsset> {
+    let rec = project
+        .registry
+        .get(uid)
+        .ok_or_else(|| Error("material not found".into()))?
+        .clone();
+    ensure(
+        rec.kind == ResourceKind::Material && rec.meta_file.is_none() && !rec.is_builtin,
+        "only native .material.toml assets can be edited directly",
+    )?;
+    let cooked = updated.to_cooked()?;
+    project.files.insert(rec.source_file, updated.to_toml_bytes()?);
+    project.rescan()?;
+    Ok(CookedAsset::Material(cooked))
+}
+
+/// Updates a texture's `.meta` (including per-platform compression rules) and lazily re-cooks for `platform`.
+pub fn update_texture_meta(
+    project: &mut DirectoryProject,
+    uid: AssetUid,
+    updated_tex_meta: TextureMeta,
+    platform: CookPlatform,
+) -> Result<CookedAsset> {
+    let rec = project
+        .registry
+        .get(uid)
+        .ok_or_else(|| Error("texture not found".into()))?
+        .clone();
+    let meta_path = rec
+        .meta_file
+        .clone()
+        .ok_or_else(|| Error("texture has no .meta file".into()))?;
+    let mut meta = AssetMeta::parse(&meta_path, &project.files[&meta_path])?;
+    ensure(meta.kind == MetaKind::Texture, "asset is not a texture")?;
+    meta.texture = Some(updated_tex_meta);
+    project.files.insert(meta_path, meta.to_toml_bytes()?);
+    project.rescan()?;
+    let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
+    cooker.cook_uid(uid, platform)
+}
+
+/// Inspects a cooked texture for `platform` and decodes `mip_level` to RGBA8 for the Texture Editor.
+pub fn inspect_texture(
+    project: &mut DirectoryProject,
+    uid: AssetUid,
+    platform: CookPlatform,
+    mip_level: usize,
+) -> Result<TextureInspection> {
+    let rec = project
+        .registry
+        .get(uid)
+        .ok_or_else(|| Error("texture not found".into()))?
+        .clone();
+    let meta_path = rec
+        .meta_file
+        .clone()
+        .ok_or_else(|| Error("texture has no .meta file".into()))?;
+    let meta = AssetMeta::parse(&meta_path, &project.files[&meta_path])?;
+    let tex_meta = meta
+        .texture
+        .ok_or_else(|| Error("missing [texture] section in .meta".into()))?;
+    let cooked = {
+        let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
+        cooker.cook_uid(uid, platform)?
+    };
+    let CookedAsset::Texture(tex) = cooked else {
+        return Err(Error("expected cooked TextureAsset".into()));
+    };
+    let mip_idx = mip_level.min(tex.mips.len().saturating_sub(1));
+    let mip = &tex.mips[mip_idx];
+    let preview_rgba = decompress_to_rgba8(&mip.data, mip.width, mip.height, tex.format)?;
+    let compressed_bytes = tex.mips.iter().map(|m| m.data.len()).sum();
+    Ok(TextureInspection {
+        uid,
+        package_path: rec.package_path.as_str().to_owned(),
+        source_file: rec.source_file,
+        width: tex.width,
+        height: tex.height,
+        mip_count: tex.mips.len(),
+        cooked_format: tex.format,
+        compressed_bytes,
+        meta: tex_meta,
+        preview_mip: mip_idx,
+        preview_width: mip.width,
+        preview_height: mip.height,
+        preview_rgba,
+    })
+}
+
+/// Redirects a material slot in a model's `.meta` to an external material `AssetUid` and re-cooks the mesh.
+pub fn override_model_material_slot(
+    project: &mut DirectoryProject,
+    model_uid: AssetUid,
+    slot_key: &str,
+    material_uid: Option<AssetUid>,
+    platform: CookPlatform,
+) -> Result<CookedAsset> {
+    let rec = project
+        .registry
+        .get(model_uid)
+        .ok_or_else(|| Error("model not found".into()))?
+        .clone();
+    let meta_path = rec
+        .meta_file
+        .clone()
+        .ok_or_else(|| Error("model has no .meta file".into()))?;
+    let mut meta = AssetMeta::parse(&meta_path, &project.files[&meta_path])?;
+    let model_meta = meta
+        .model
+        .as_mut()
+        .ok_or_else(|| Error("missing [model] section".into()))?;
+    if let Some(muid) = material_uid {
+        model_meta
+            .material_overrides
+            .insert(slot_key.to_owned(), muid);
+    } else {
+        model_meta.material_overrides.remove(slot_key);
+    }
+    project.files.insert(meta_path, meta.to_toml_bytes()?);
+    project.rescan()?;
+    let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
+    cooker.cook_uid(model_uid, platform)
+}
+
+/// Extracts an embedded material or animation sub-asset from a `.glb`/`.gltf` model into a standalone
+/// `.material.toml` or `.anim.toml` file and records `extracted_to` in the model's `.meta`.
+pub fn extract_model_sub_asset(
+    project: &mut DirectoryProject,
+    model_uid: AssetUid,
+    sub_name: &str,
+    target_folder: &str,
+) -> Result<AssetUid> {
+    let rec = project
+        .registry
+        .get(model_uid)
+        .ok_or_else(|| Error("model not found".into()))?
+        .clone();
+    let meta_path = rec
+        .meta_file
+        .clone()
+        .ok_or_else(|| Error("model has no .meta file".into()))?;
+    let mut meta = AssetMeta::parse(&meta_path, &project.files[&meta_path])?;
+    let sub = meta
+        .model
+        .as_ref()
+        .and_then(|m| m.sub_assets.iter().find(|s| s.sub_name == sub_name))
+        .cloned()
+        .ok_or_else(|| Error(format!("sub-asset {sub_name} not found")))?;
+
+    let cooked = {
+        let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
+        cooker.cook_uid(sub.uid, CookPlatform::Web)?
+    };
+    let stem = sanitize_file_stem(sub_name, "extracted");
+    let (rel, bytes, new_uid) = match cooked {
+        CookedAsset::Material(m) => {
+            let rel = asset_rel_path(target_folder, &format!("{stem}.material.toml"))?;
+            let new_uid = AssetUid::generate(project.files.len() as u64 + 31, hash_str(&rel));
+            let toml = MaterialToml::from_cooked(new_uid, &m);
+            (rel, toml.to_toml_bytes()?, new_uid)
+        }
+        CookedAsset::AnimationClip(a) => {
+            let rel = asset_rel_path(target_folder, &format!("{stem}.anim.toml"))?;
+            let new_uid = AssetUid::generate(project.files.len() as u64 + 47, hash_str(&rel));
+            let toml = AnimationToml::from_cooked(new_uid, &a);
+            (rel, toml.to_toml_bytes()?, new_uid)
+        }
+        other => {
+            return Err(Error(format!(
+                "sub-asset kind {:?} does not support standalone extraction",
+                other.kind()
+            )));
+        }
+    };
+
+    if let Some(m) = meta.model.as_mut()
+        && let Some(entry) = m.sub_assets.iter_mut().find(|s| s.sub_name == sub_name)
+    {
+        entry.extracted_to = Some(new_uid);
+    }
+    project.files.insert(rel, bytes);
+    project.files.insert(meta_path, meta.to_toml_bytes()?);
+    project.rescan()?;
+    Ok(new_uid)
+}
+
+pub fn inspect_model(
+    project: &mut DirectoryProject,
+    model_uid: AssetUid,
+    platform: CookPlatform,
+) -> Result<ModelInspection> {
+    let rec = project
+        .registry
+        .get(model_uid)
+        .ok_or_else(|| Error("model not found".into()))?
+        .clone();
+    let meta_path = rec
+        .meta_file
+        .clone()
+        .ok_or_else(|| Error("model has no .meta file".into()))?;
+    let meta = AssetMeta::parse(&meta_path, &project.files[&meta_path])?;
+    let model_meta = meta.model.unwrap_or_default();
+    let src_bytes = project.files[&rec.source_file].clone();
+    let imported = import_gltf(
+        &rec.source_file,
+        &src_bytes,
+        model_meta.scale,
+        model_meta.generate_tangents,
+        &|ext| project.files.get(ext).cloned(),
+    )?;
+    let cooked = {
+        let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
+        cooker.cook_uid(model_uid, platform)?
+    };
+    let CookedAsset::Mesh(mesh) = cooked else {
+        return Err(Error("expected cooked mesh".into()));
+    };
+
+    let mut sub_assets = Vec::new();
+    let mut animations = Vec::new();
+    for s in &model_meta.sub_assets {
+        let path = project
+            .registry
+            .get(s.uid)
+            .map(|r| r.package_path.as_str().to_owned())
+            .unwrap_or_else(|| format!("{}.{}", rec.package_path, s.sub_name));
+        if s.kind == ResourceKind::AnimationClip {
+            let dur = imported
+                .animations
+                .get(s.source_index as usize)
+                .map(|a| a.duration)
+                .unwrap_or(0.0);
+            animations.push((s.sub_name.clone(), s.uid, dur));
+        }
+        sub_assets.push(ModelSubAssetInfo {
+            sub_name: s.sub_name.clone(),
+            package_path: path,
+            uid: s.uid,
+            kind: s.kind,
+            source_index: s.source_index,
+            extracted_to: s.extracted_to,
+        });
+    }
+
+    let mesh_name = imported
+        .meshes
+        .get(rec.sub_index.unwrap_or(0) as usize)
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| "mesh_0".into());
+    let material_slots = mesh
+        .submeshes
+        .iter()
+        .enumerate()
+        .map(|(i, sm)| ModelSlotInfo {
+            slot_key: format!("{mesh_name}:{i}"),
+            mesh_name: mesh_name.clone(),
+            submesh_name: sm.name.clone(),
+            current_material: sm.default_material,
+        })
+        .collect();
+
+    Ok(ModelInspection {
+        uid: model_uid,
+        package_path: rec.package_path.as_str().to_owned(),
+        source_file: rec.source_file,
+        vertex_count: mesh.vertices.len(),
+        triangle_count: mesh.indices.len() / 3,
+        aabb_min: mesh.aabb_min,
+        aabb_max: mesh.aabb_max,
+        sub_assets,
+        material_slots,
+        animations,
+    })
+}
+
+pub fn read_material_toml(project: &DirectoryProject, uid: AssetUid) -> Result<MaterialToml> {
+    let rec = project
+        .registry
+        .get(uid)
+        .ok_or_else(|| Error("material not found".into()))?;
+    ensure(
+        rec.kind == ResourceKind::Material && rec.meta_file.is_none(),
+        "not a native .material.toml",
+    )?;
+    MaterialToml::parse(&rec.source_file, &project.files[&rec.source_file])
+}
+
+/// Cooks the entire active scene dependency closure for `platform` (for preview or export).
+pub fn cook_active_scene_closure(
+    project: &mut DirectoryProject,
+    platform: CookPlatform,
+) -> Result<(falx_runtime::fileloader::cooked::SceneAsset, BTreeMap<AssetUid, CookedAsset>)> {
+    let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
+    let mut closure = cooker.cook_closure(&[project.active_scene], platform)?;
+    let scene = match closure.remove(&project.active_scene) {
+        Some(CookedAsset::Scene(s)) => s,
+        _ => return Err(Error("active scene failed to cook".into())),
+    };
+    Ok((scene, closure))
+}
+
+fn asset_rel_path(folder: &str, file: &str) -> Result<String> {
+    let clean = folder.trim_matches('/');
+    let rel = if clean.is_empty() || clean == "assets" {
+        format!("assets/{file}")
+    } else if clean.starts_with("assets/") {
+        format!("{clean}/{file}")
+    } else {
+        format!("assets/{clean}/{file}")
+    };
+    validate_path(&rel)?;
+    Ok(rel)
+}
+
+fn sanitize_file_stem(raw: &str, fallback: &str) -> String {
+    let mut s = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            s.push(c.to_ascii_lowercase());
+        } else if !s.ends_with('_') {
+            s.push('_');
+        }
+    }
+    let t = s.trim_matches('_');
+    if t.is_empty() {
+        fallback.to_owned()
+    } else {
+        t.to_owned()
+    }
+}
+
+fn hash_str(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    })
+}
