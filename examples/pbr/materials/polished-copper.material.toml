@@ -1,4 +1,0 @@
-shader = "engine/lit.shader.toml"
-base_color = [0.95, 0.50, 0.32, 1.0]
-metallic = 1.0
-roughness = 0.15

@@ -1,0 +1,20 @@
+uid = "77763c90-114f-52bf-a641-8a0e26819005"
+shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
+base_color = [
+    0.95,
+    0.5,
+    0.32,
+    1.0,
+]
+emissive_factor = [
+    0.0,
+    0.0,
+    0.0,
+]
+metallic = 1.0
+roughness = 0.7
+normal_scale = 1.0
+occlusion_strength = 1.0
+alpha_mode = "opaque"
+alpha_cutoff = 0.5
+double_sided = false

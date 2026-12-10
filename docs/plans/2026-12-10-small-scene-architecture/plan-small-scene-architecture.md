@@ -100,10 +100,10 @@
 
 **Acceptance:** CLI 支持直接操作目录工程（`editor`、`build`、`serve`、`cook`、`pack` 多 `.fpak`、`inspect`、`export --platform <web|dx12|vulkan|android>`），编辑器同源导出 API 与 CLI 共用构建逻辑；Web、Windows DX12、Windows PC Vulkan 与 Android Vulkan 启动器均通过多 `.fpak` `FileLoader` 挂载并驱动新前向 PBR 管线；`examples/pbr/` 迁移为新目录格式，`examples/small-scene/` 包含静态多子网格 glTF 模型、完整 5 通道 PBR 贴图、方向光阴影、点/聚光灯、HDRI/IBL 天空盒与 TRS 变换动画并可在四端运行。
 
-- [ ] **Step 1:** 在 `engine/tools/cli/` 更新失败测试，验证目录工程 `inspect`、`pack` 多 `.fpak` 输出与 `export` 校验（含缺失目录与非法目标失败保护）；运行 `cargo test -p falx-cli` 确认 RED。
-- [ ] **Step 2:** 更新 `cli.rs`、`project_assets.rs`、`export.rs`、`web_build.rs`、`android_build.rs` 切换至目录工程、按平台 Lazy Cook、多 `.fpak` v3 与新内置 Shader（`lit`/`shadow`/`skybox`/`tone-map`）离线编译嵌入，同时移除旧 `project.falx` 逻辑与更新同源 HTTP 目录/ZIP 导出 API。
-- [ ] **Step 3:** 更新 `falx-web`、`falx-native`（DX12 + PC Vulkan 三线程）和 `falx-android`（ARM64 Vulkan）启动器以挂载 `.fpak` v3 集合并驱动新 `AssetStore` + `PbrRenderer`（保留 `--verify-gpu` / `?verifyGpu=1` 图形回归验证）。
-- [ ] **Step 4:** 迁移 `examples/pbr/` 并生成确定性、版权洁净的小型 3D 展示场景 `examples/small-scene/`（程序化构建包含多子网格/多材质/法线切线/UV 与 TRS 动画的 `.glb`、多通道 PBR `.png` 贴图与工作室 `.hdr` 环境图及对应 `.meta`/TOML 资产），运行 `cargo test --workspace --locked` 和 `cargo run -- build` 确认 GREEN，提交 Task 6 的 `git-workflow checkpoint`。
+- [x] **Step 1:** 在 `engine/tools/cli/` 更新失败测试，验证目录工程 `inspect`、`pack` 多 `.fpak` 输出与 `export` 校验（含缺失目录与非法目标失败保护）；运行 `cargo test -p falx-cli` 确认 RED。
+- [x] **Step 2:** 更新 `cli.rs`、`project_assets.rs`、`export.rs`、`web_build.rs`、`android_build.rs` 切换至目录工程、按平台 Lazy Cook、多 `.fpak` v3 与新内置 Shader（`lit`/`shadow`/`skybox`/`tone-map`）离线编译嵌入，同时移除旧 `project.falx` 逻辑与更新同源 HTTP 目录/ZIP 导出 API。
+- [x] **Step 3:** 更新 `falx-web`、`falx-native`（DX12 + PC Vulkan 三线程）和 `falx-android`（ARM64 Vulkan）启动器以挂载 `.fpak` v3 集合并驱动新 `AssetStore` + `PbrRenderer`（保留 `--verify-gpu` / `?verifyGpu=1` 图形回归验证）。
+- [x] **Step 4:** 迁移 `examples/pbr/` 并生成确定性、版权洁净的小型 3D 展示场景 `examples/small-scene/`（程序化构建包含多子网格/多材质/法线切线/UV 与 TRS 动画的 `.glb`、多通道 PBR `.png` 贴图与工作室 `.hdr` 环境图及对应 `.meta`/TOML 资产），运行 `cargo test --workspace --locked` 和 `cargo run -- build` 确认 GREEN，提交 Task 6 的 `git-workflow checkpoint`。
 
 ---
 

@@ -1,0 +1,357 @@
+uid = "66f6a102-569a-5a83-a8ec-7a50aeb9fc45"
+name = "Falx Small Scene Showcase"
+
+[[entities]]
+id = 1
+name = "Studio Environment"
+position = [
+    0.0,
+    0.0,
+    0.0,
+]
+rotation = [
+    0.0,
+    0.0,
+    0.0,
+]
+scale = [
+    1.0,
+    1.0,
+    1.0,
+]
+visible = true
+
+[entities.environment]
+ibl = "6d0f764c-22ae-5222-86f2-161dbd961e0a"
+skybox_intensity = 1.0
+ibl_intensity = 1.15
+ambient_color = [
+    0.12,
+    0.14,
+    0.18,
+]
+ambient_intensity = 0.18
+
+[[entities]]
+id = 2
+name = "Sun Key Light"
+position = [
+    0.0,
+    7.0,
+    0.0,
+]
+rotation = [
+    -0.95,
+    -0.58,
+    0.0,
+]
+scale = [
+    1.0,
+    1.0,
+    1.0,
+]
+visible = true
+
+[entities.light]
+kind = "directional"
+color = [
+    1.0,
+    0.95,
+    0.88,
+]
+intensity = 3.2
+range = 40.0
+inner_cone = 0.3
+outer_cone = 0.6
+cast_shadow = true
+shadow_bias = 0.002
+
+[[entities]]
+id = 3
+name = "Warm Point Accent"
+position = [
+    2.4,
+    2.1,
+    1.9,
+]
+rotation = [
+    0.0,
+    0.0,
+    0.0,
+]
+scale = [
+    1.0,
+    1.0,
+    1.0,
+]
+visible = true
+
+[entities.light]
+kind = "point"
+color = [
+    1.0,
+    0.62,
+    0.28,
+]
+intensity = 6.5
+range = 9.0
+inner_cone = 0.3
+outer_cone = 0.6
+cast_shadow = false
+shadow_bias = 0.002
+
+[[entities]]
+id = 4
+name = "Cool Spot Rim"
+position = [
+    -2.8,
+    3.2,
+    2.2,
+]
+rotation = [
+    -0.65,
+    0.72,
+    0.0,
+]
+scale = [
+    1.0,
+    1.0,
+    1.0,
+]
+visible = true
+
+[entities.light]
+kind = "spot"
+color = [
+    0.35,
+    0.74,
+    1.0,
+]
+intensity = 8.0
+range = 12.0
+inner_cone = 0.25
+outer_cone = 0.62
+cast_shadow = false
+shadow_bias = 0.002
+
+[[entities]]
+id = 5
+name = "Main Camera"
+position = [
+    4.2,
+    3.3,
+    6.4,
+]
+rotation = [
+    0.0,
+    0.0,
+    0.0,
+]
+scale = [
+    1.0,
+    1.0,
+    1.0,
+]
+visible = true
+
+[entities.camera]
+eye = [
+    4.2,
+    3.3,
+    6.4,
+]
+look_at = [
+    0.0,
+    1.1,
+    0.0,
+]
+fov_y = 0.72
+near = 0.1
+far = 150.0
+is_main = true
+exposure = 1.05
+
+[[entities]]
+id = 6
+name = "Courtyard Floor"
+position = [
+    0.0,
+    0.0,
+    0.0,
+]
+rotation = [
+    0.0,
+    0.0,
+    0.0,
+]
+scale = [
+    12.0,
+    1.0,
+    12.0,
+]
+visible = true
+
+[entities.mesh_renderer]
+mesh = "348872f9-be24-5367-b82f-097f98255ae6"
+materials = ["c18c4ab2-9eb2-56a5-936f-8ae9ccf44751"]
+cast_shadow = false
+receive_shadow = true
+
+[[entities]]
+id = 7
+name = "Stone Pedestal"
+position = [
+    0.0,
+    0.5,
+    0.0,
+]
+rotation = [
+    0.0,
+    0.0,
+    0.0,
+]
+scale = [
+    1.0,
+    1.0,
+    1.0,
+]
+visible = true
+
+[entities.mesh_renderer]
+mesh = "43283304-2681-5fde-a99b-582ff2877446"
+materials = ["e431e7a3-4f68-59dc-b1e1-d860d1624613"]
+cast_shadow = true
+receive_shadow = true
+
+[[entities]]
+id = 8
+parent = 7
+name = "Sculpture Pivot"
+position = [
+    0.0,
+    1.25,
+    0.0,
+]
+rotation = [
+    0.0,
+    0.0,
+    0.0,
+]
+scale = [
+    1.0,
+    1.0,
+    1.0,
+]
+visible = true
+
+[entities.animator]
+clip = "7683eb90-05c9-5e7b-ab65-6d173f14225b"
+speed = 1.0
+playing = true
+looping = true
+
+[[entities]]
+id = 9
+parent = 8
+name = "sculpture"
+position = [
+    0.0,
+    0.0,
+    0.0,
+]
+rotation = [
+    0.0,
+    0.0,
+    0.0,
+]
+scale = [
+    1.0,
+    1.0,
+    1.0,
+]
+visible = true
+
+[entities.mesh_renderer]
+mesh = "88d97275-e9e4-54c2-b648-1d651f54425c"
+materials = ["2a111695-6e0c-5835-83a9-acace804d8ba"]
+cast_shadow = true
+receive_shadow = true
+
+[[entities]]
+id = 10
+parent = 8
+name = "Beacon Crown"
+position = [
+    0.85,
+    0.35,
+    0.0,
+]
+rotation = [
+    0.0,
+    0.4,
+    0.35,
+]
+scale = [
+    0.36,
+    0.36,
+    0.36,
+]
+visible = true
+
+[entities.mesh_renderer]
+mesh = "9c788474-5448-51a2-bcf2-82f3c931576f"
+materials = ["de7e4123-8ab4-5f7a-90bb-d7352d6271fb"]
+cast_shadow = true
+receive_shadow = false
+
+[[entities]]
+id = 11
+name = "West Stone Column"
+position = [
+    -2.4,
+    0.9,
+    -1.1,
+]
+rotation = [
+    0.0,
+    0.25,
+    0.0,
+]
+scale = [
+    0.65,
+    1.8,
+    0.65,
+]
+visible = true
+
+[entities.mesh_renderer]
+mesh = "43283304-2681-5fde-a99b-582ff2877446"
+materials = ["e431e7a3-4f68-59dc-b1e1-d860d1624613"]
+cast_shadow = true
+receive_shadow = true
+
+[[entities]]
+id = 12
+name = "East Gold Column"
+position = [
+    2.4,
+    0.9,
+    -1.1,
+]
+rotation = [
+    0.0,
+    -0.25,
+    0.0,
+]
+scale = [
+    0.65,
+    1.8,
+    0.65,
+]
+visible = true
+
+[entities.mesh_renderer]
+mesh = "43283304-2681-5fde-a99b-582ff2877446"
+materials = ["2a111695-6e0c-5835-83a9-acace804d8ba"]
+cast_shadow = true
+receive_shadow = true

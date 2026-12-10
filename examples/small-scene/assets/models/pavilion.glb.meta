@@ -1,0 +1,51 @@
+uid = "5a506b2f-ab92-5475-b3a0-4429d93a7c1d"
+importer_version = 1
+kind = "model"
+
+[model]
+scale = 1.0
+generate_tangents = true
+
+[[model.sub_assets]]
+sub_name = "pedestal"
+kind = "Mesh"
+uid = "43283304-2681-5fde-a99b-582ff2877446"
+source_index = 0
+
+[[model.sub_assets]]
+sub_name = "sculpture"
+kind = "Mesh"
+uid = "88d97275-e9e4-54c2-b648-1d651f54425c"
+source_index = 1
+
+[[model.sub_assets]]
+sub_name = "beacon"
+kind = "Mesh"
+uid = "9c788474-5448-51a2-bcf2-82f3c931576f"
+source_index = 2
+
+[[model.sub_assets]]
+sub_name = "stone_slot"
+kind = "Material"
+uid = "25ec4a41-124e-5ea5-967a-7e088b0acdc8"
+source_index = 0
+
+[[model.sub_assets]]
+sub_name = "gold_slot"
+kind = "Material"
+uid = "072dda0e-720c-5019-a64d-79fe03918418"
+source_index = 1
+
+[[model.sub_assets]]
+sub_name = "beacon_slot"
+kind = "Material"
+uid = "d9b01028-bb03-5810-966e-40224d4d7a1a"
+source_index = 2
+
+[[model.sub_assets]]
+sub_name = "turntable"
+kind = "AnimationClip"
+uid = "7683eb90-05c9-5e7b-ab65-6d173f14225b"
+source_index = 0
+
+[model.material_overrides]

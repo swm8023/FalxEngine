@@ -6,12 +6,17 @@ mod windows_player {
     use falx_runtime::rhi::gfx::TrustedSpirv;
     use falx_runtime::{
         application::Application,
-        fileloader::{FileLoader, SceneData, shader::ShaderLibrary},
+        fileloader::{
+            cooked::{CookedAsset, SceneAsset},
+            mount::{MultiMountLoader, PakMount},
+            shader::ShaderLibrary,
+            uid::{AssetUid, ResourceKind},
+        },
         filesystem::{LocalFileSystem, ready},
         foundation::{Error, Result, log},
         render::{
             Frame,
-            graphics::{SceneRenderer, Shaders, verify_compute, verify_textures},
+            graphics::{verify_compute, verify_textures},
             pbr::{PbrRenderer, PbrShaders},
             render_frame,
         },
@@ -23,6 +28,7 @@ mod windows_player {
     };
     use std::{
         collections::HashMap,
+        fs,
         num::NonZeroIsize,
         path::{Path, PathBuf},
         ptr::null_mut,
@@ -49,7 +55,7 @@ mod windows_player {
     #[cfg(feature = "pc-vulkan")]
     const BACKEND: &str = "Vulkan";
     #[cfg(not(feature = "pc-vulkan"))]
-    const PACKAGE_TARGET: u32 = 2;
+    const PACKAGE_TARGET: u32 = falx_runtime::fileloader::DX12_PACKAGE_TARGET;
     #[cfg(feature = "pc-vulkan")]
     const PACKAGE_TARGET: u32 = falx_runtime::fileloader::PC_VULKAN_PACKAGE_TARGET;
 
@@ -64,7 +70,6 @@ mod windows_player {
                 "offline {BACKEND} shaders are missing. Build the player through falx-cli export"
             ))
         })?;
-        // The CLI compiles and validates these embedded stage blobs against the built-in layout.
         #[cfg(not(feature = "pc-vulkan"))]
         let code = ShaderCode::Dxil(unsafe { TrustedDxil::new(shader, vertex, fragment) });
         #[cfg(feature = "pc-vulkan")]
@@ -75,7 +80,6 @@ mod windows_player {
     fn compute_shader() -> Result<gpu::ShaderStage<'static>> {
         let compute = COMPUTE_CHECK
             .ok_or_else(|| Error("missing embedded compute verification shader".into()))?;
-        // The exporter compiles this shader for the verification shader's single storage binding.
         #[cfg(not(feature = "pc-vulkan"))]
         let source = unsafe { gpu::ShaderSource::dxil(compute) };
         #[cfg(feature = "pc-vulkan")]
@@ -87,7 +91,6 @@ mod windows_player {
         })
     }
 
-    // The caller retains the backing Win32 window for the device's lifetime.
     unsafe fn open_device(surface: Option<SurfaceTargetUnsafe>) -> Result<WgpuDevice> {
         #[cfg(not(feature = "pc-vulkan"))]
         let device = unsafe { WgpuDevice::dx12(surface) };
@@ -96,21 +99,105 @@ mod windows_player {
         pollster::block_on(device)
     }
 
-    fn load_scene(path: &Path) -> Result<SceneData> {
-        let path = path.canonicalize()?;
-        let directory = path
-            .parent()
-            .ok_or_else(|| Error("missing package directory".into()))?;
-        let name = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .ok_or_else(|| Error("invalid package filename".into()))?;
-        let mut loader = ready(FileLoader::open(
-            LocalFileSystem::new(directory)?,
-            name,
-            PACKAGE_TARGET,
-        ))?;
-        Ok((*ready(loader.scene(1))?).clone())
+    fn parse_paks_json(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let trimmed = text.trim();
+        if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            for part in inner.split(',') {
+                let s = part.trim();
+                if let Some(unquoted) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                    && !unquoted.is_empty()
+                {
+                    out.push(unquoted.replace("\\\"", "\"").replace("\\\\", "\\"));
+                }
+            }
+        }
+        out
+    }
+
+    fn discover_paks(path: &Path) -> Result<(PathBuf, Vec<String>)> {
+        if path.is_dir() {
+            let dir = path.canonicalize()?;
+            let manifest = dir.join("paks.json");
+            if manifest.is_file() {
+                let list = parse_paks_json(&fs::read_to_string(&manifest)?);
+                if !list.is_empty() {
+                    return Ok((dir, list));
+                }
+            }
+            let mut paks = Vec::new();
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if entry.file_type()?.is_file() && name.ends_with(".fpak") {
+                    paks.push(name);
+                }
+            }
+            paks.sort();
+            if paks.is_empty() {
+                return Err(Error(format!("no .fpak files found in {}", dir.display())));
+            }
+            Ok((dir, paks))
+        } else {
+            let file = path.canonicalize()?;
+            let dir = file
+                .parent()
+                .ok_or_else(|| Error("missing package directory".into()))?
+                .to_owned();
+            let manifest = dir.join("paks.json");
+            if manifest.is_file() {
+                let list = parse_paks_json(&fs::read_to_string(&manifest)?);
+                if !list.is_empty() {
+                    return Ok((dir, list));
+                }
+            }
+            let name = file
+                .file_name()
+                .and_then(|v| v.to_str())
+                .ok_or_else(|| Error("invalid package filename".into()))?
+                .to_owned();
+            Ok((dir, vec![name]))
+        }
+    }
+
+    struct LoadedBundle {
+        entry_scene: SceneAsset,
+        assets: Vec<(AssetUid, Arc<CookedAsset>)>,
+    }
+
+    fn load_bundle(path: &Path) -> Result<LoadedBundle> {
+        let (directory, pak_names) = discover_paks(path)?;
+        let mut loader = MultiMountLoader::default();
+        let mut first_scene_uid = None;
+        for (idx, name) in pak_names.iter().enumerate() {
+            let fs = LocalFileSystem::new(&directory)?;
+            let mount = ready(PakMount::open(fs, name, PACKAGE_TARGET))?;
+            for (uid, meta) in mount.entries() {
+                if meta.kind == ResourceKind::Scene && first_scene_uid.is_none() {
+                    first_scene_uid = Some(*uid);
+                }
+            }
+            loader.mount(idx as i32, Box::new(mount));
+        }
+        let scene_uid = first_scene_uid
+            .ok_or_else(|| Error("no scene entry found in mounted .fpak files".into()))?;
+        let mut loaded = ready(loader.load_with_deps(scene_uid))?;
+        let entry_scene = loaded
+            .iter()
+            .find_map(|(u, a)| {
+                if *u == scene_uid
+                    && let CookedAsset::Scene(sc) = a.as_ref()
+                {
+                    return Some(sc.clone());
+                }
+                None
+            })
+            .ok_or_else(|| Error("failed to decode entry scene from pak".into()))?;
+        loaded.retain(|(u, _)| *u != scene_uid);
+        Ok(LoadedBundle {
+            entry_scene,
+            assets: loaded,
+        })
     }
 
     fn win_error(action: &str) -> Error {
@@ -124,7 +211,6 @@ mod windows_player {
         lparam: LPARAM,
     ) -> LRESULT {
         if message == WM_CLOSE {
-            // The message loop releases the renderer before destroying its window.
             unsafe { PostQuitMessage(0) };
             return 0;
         }
@@ -206,18 +292,14 @@ mod windows_player {
         }
     }
 
-    fn play(path: &Path, shader: ShaderCode<'static>) -> Result<()> {
-        let scene = load_scene(path)?;
-        let library = if scene.assets.is_some() {
-            let bytes = RENDER_SHADERS.ok_or_else(|| {
-                Error(format!(
-                    "missing embedded {BACKEND} library for PBR project"
-                ))
-            })?;
-            Some(ShaderLibrary::decode(bytes)?)
-        } else {
-            None
-        };
+    fn play(path: &Path) -> Result<()> {
+        let bundle = load_bundle(path)?;
+        let bytes = RENDER_SHADERS.ok_or_else(|| {
+            Error(format!(
+                "missing embedded {BACKEND} shader library. Build through falx-cli export"
+            ))
+        })?;
+        let library = ShaderLibrary::decode(bytes)?;
         let window = Window::open()?;
         let hwnd = NonZeroIsize::new(window.0 as isize).expect("valid Win32 window");
         let size = Arc::new(AtomicU64::new(window.size()));
@@ -231,7 +313,8 @@ mod windows_player {
             .name("Game".into())
             .spawn(move || -> Result<()> {
                 let mut app = Application::default();
-                app.load_scene(&scene, 640, 480)?;
+                app.assets.load_cooked_batch(&bundle.assets);
+                app.load_scene_asset(&bundle.entry_scene, 640, 480)?;
                 while !game_stop.load(Ordering::Acquire) {
                     let dimensions = game_size.load(Ordering::Acquire);
                     if dimensions != 0 {
@@ -275,40 +358,32 @@ mod windows_player {
                     )),
                     raw_window_handle: rwh::RawWindowHandle::Win32(handle),
                 };
-                // The UI thread waits for this worker before destroying the window.
                 let mut device = unsafe { open_device(Some(target)) }?;
                 log::info!(target: "falx::rhi", "Native graphics adapter: {}", device.adapter_name());
-                let mut renderer = SceneRenderer::default();
                 let mut pbr = PbrRenderer::default();
                 let mut last_size = None;
                 for frame in render_rx {
                     if rhi_stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let drawn = if frame.pbr_passes.is_empty() {
-                        renderer.draw(&mut device, shader, &frame)?
-                    } else {
-                        let library = library
-                            .as_ref()
-                            .ok_or_else(|| Error("missing PBR shader library".into()))?;
-                        // The executable embeds only the shader library compiled by its exporter.
+                    let drawn = if !frame.pbr_passes.is_empty() {
                         pbr.draw(
                             &mut device,
-                            unsafe { PbrShaders::embedded_native(library) },
+                            unsafe { PbrShaders::embedded_native(&library) },
                             &frame,
                         )?
+                    } else {
+                        false
                     };
                     if drawn && let Some(target) = frame.first_target() {
                         let dimensions = (target.width, target.height);
                         if last_size != Some(dimensions) {
                             log::info!(target: "falx::render", "{BACKEND} presented {}x{}", dimensions.0, dimensions.1);
-                            if !frame.pbr_passes.is_empty() {
-                                log::info!(
-                                    target: "falx::render",
-                                    "PBR required PSOs warmed: {}",
-                                    pbr.last_frame_prewarmed()
-                                );
-                            }
+                            log::info!(
+                                target: "falx::render",
+                                "PBR required PSOs warmed: {}",
+                                pbr.last_frame_prewarmed()
+                            );
                             last_size = Some(dimensions);
                         }
                     }
@@ -339,15 +414,12 @@ mod windows_player {
     }
 
     pub fn run() -> Result<()> {
-        let shaders = Shaders {
-            primitive: built_shader(Shader::Primitive, PRIMITIVE)?,
-            texture_check: built_shader(Shader::TextureCheck, TEXTURE_CHECK)?,
-        };
         let mut arguments = std::env::args_os().skip(1);
         let path = match arguments.next() {
             Some(flag) if flag == "--verify-gpu" => {
+                let texture_check = built_shader(Shader::TextureCheck, TEXTURE_CHECK)?;
                 let device = unsafe { open_device(None) }?;
-                pollster::block_on(verify_textures(&device, shaders.texture_check))?;
+                pollster::block_on(verify_textures(&device, texture_check))?;
                 pollster::block_on(verify_compute(&device, compute_shader()?))?;
                 println!(
                     "{} verified 2D/3D texture upload and sampling and compute readback",
@@ -366,9 +438,12 @@ mod windows_player {
                     flag.to_string_lossy()
                 )));
             }
-            None => std::env::current_exe()?.with_file_name("game.fpak"),
+            None => std::env::current_exe()?
+                .parent()
+                .ok_or_else(|| Error("missing executable directory".into()))?
+                .to_owned(),
         };
-        play(&path, shaders.primitive)
+        play(&path)
     }
 }
 

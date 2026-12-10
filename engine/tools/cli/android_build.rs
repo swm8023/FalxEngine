@@ -1,7 +1,7 @@
-use crate::{Result, shader_build};
-use falx_editor::project::Project;
-use falx_runtime::fileloader::ANDROID_PACKAGE_TARGET;
+use crate::{Result, export::Target, project_assets};
+use falx_editor::project::DirectoryProject;
 use std::{
+    collections::BTreeMap,
     env,
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -158,7 +158,6 @@ fn app_id(name: &str) -> String {
 }
 
 fn label_resource(name: &str) -> String {
-    // Escape XML, then quote the AAPT string so punctuation and leading @ are literal.
     let label = name
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
@@ -234,7 +233,12 @@ fn debug_key(root: &Path, stage: &Path) -> Result<PathBuf> {
     Ok(key)
 }
 
-fn assemble_apk(base: &Path, output: &Path, library: &Path, assets: &[u8]) -> Result<()> {
+fn assemble_apk(
+    base: &Path,
+    output: &Path,
+    library: &Path,
+    paks: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
     let mut resources = ZipArchive::new(File::open(base)?)?;
     let mut apk = ZipWriter::new(File::create(output)?);
     for index in 0..resources.len() {
@@ -243,24 +247,23 @@ fn assemble_apk(base: &Path, output: &Path, library: &Path, assets: &[u8]) -> Re
     let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     apk.start_file(format!("lib/arm64-v8a/lib{LIB_NAME}.so"), stored)?;
     io::copy(&mut File::open(library)?, &mut apk)?;
-    apk.start_file("assets/game.fpak", stored)?;
-    apk.write_all(assets)?;
+    apk.start_file("assets/paks.json", stored)?;
+    apk.write_all(&project_assets::paks_manifest_json(paks))?;
+    for (pak_name, pak_bytes) in paks {
+        apk.start_file(format!("assets/{pak_name}"), stored)?;
+        apk.write_all(pak_bytes)?;
+    }
     apk.finish()?;
     Ok(())
 }
 
-pub fn bundle(root: &Path, stage: &Path, project: &Project) -> Result<Vec<u8>> {
+pub fn bundle(root: &Path, stage: &Path, project: &mut DirectoryProject) -> Result<Vec<u8>> {
     let sdk = Sdk::find()?;
     let shaders = stage.join("spirv");
-    shader_build::compile_android(root, &shaders)?;
-    if project.scene.assets.is_some() {
-        let library =
-            crate::project_assets::library(root, project, shader_build::ShaderTarget::Vulkan)?;
-        fs::write(shaders.join("shaders.fshader"), library.encode()?)?;
-    }
+    fs::create_dir_all(&shaders)?;
+    let (paks, shader_library) = project_assets::build_paks(root, project, Target::Android)?;
+    fs::write(shaders.join("shaders.fshader"), shader_library.encode()?)?;
     let library = sdk.build_player(root, &shaders)?;
-    let scene = crate::project_assets::platform_scene(project, None)?;
-    let assets = falx_build::build_package(&scene, ANDROID_PACKAGE_TARGET)?;
     let manifest_file = stage.join("AndroidManifest.xml");
     let base = stage.join("base.apk");
     let raw = stage.join("raw.apk");
@@ -271,9 +274,9 @@ pub fn bundle(root: &Path, stage: &Path, project: &Project) -> Result<Vec<u8>> {
     fs::create_dir_all(resources.join("values"))?;
     fs::write(
         resources.join("values/strings.xml"),
-        label_resource(&project.name),
+        label_resource(&project.manifest.name),
     )?;
-    fs::write(&manifest_file, manifest(&project.name))?;
+    fs::write(&manifest_file, manifest(&project.manifest.name))?;
     let aapt2 = sdk.tools.join(executable("aapt2"));
     command(
         "compiling Android resources",
@@ -301,7 +304,7 @@ pub fn bundle(root: &Path, stage: &Path, project: &Project) -> Result<Vec<u8>> {
             ])
             .arg(&compiled_resources),
     )?;
-    assemble_apk(&base, &raw, &library, &assets)?;
+    assemble_apk(&base, &raw, &library, &paks)?;
     let zipalign = sdk.tools.join(executable("zipalign"));
     command(
         "aligning Android APK",

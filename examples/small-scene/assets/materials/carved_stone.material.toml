@@ -1,0 +1,24 @@
+uid = "e431e7a3-4f68-59dc-b1e1-d860d1624613"
+shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
+base_color = [
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+]
+emissive_factor = [
+    0.0,
+    0.0,
+    0.0,
+]
+metallic = 1.0
+roughness = 1.0
+normal_scale = 1.0
+occlusion_strength = 1.0
+alpha_mode = "opaque"
+alpha_cutoff = 0.5
+double_sided = false
+base_color_texture = "923034cc-b7ae-5d89-856b-d0e809f878ee"
+normal_texture = "bd638c7c-08ed-523c-a135-0af35e41cbe5"
+metallic_roughness_texture = "e351c75c-3361-5168-81e4-103d5463fd43"
+occlusion_texture = "a0952b14-16ab-515b-801b-d8385eafef7a"

@@ -1,0 +1,5 @@
+shadow_map_size = 2048
+max_lights = 8
+default_exposure = 1.0
+
+[pak_groups]

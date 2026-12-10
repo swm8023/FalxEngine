@@ -1,0 +1,4 @@
+name = "Falx Small Scene"
+engine_version = "0.2"
+entry_scene = "66f6a102-569a-5a83-a8ec-7a50aeb9fc45"
+default_environment = "6d0f764c-22ae-5222-86f2-161dbd961e0a"

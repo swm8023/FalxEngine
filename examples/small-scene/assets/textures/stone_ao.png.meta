@@ -1,0 +1,24 @@
+uid = "a0952b14-16ab-515b-801b-d8385eafef7a"
+importer_version = 1
+kind = "texture"
+
+[texture]
+color_space = "linear"
+generate_mips = true
+max_size = 2048
+
+[texture.sampler]
+wrap_u = "repeat"
+wrap_v = "repeat"
+min_filter = "linear"
+mag_filter = "linear"
+mip_filter = "linear"
+
+[texture.platforms.android]
+format = "astc4x4_unorm"
+
+[texture.platforms.pc]
+format = "bc7_rgba_unorm"
+
+[texture.platforms.web]
+format = "bc3_rgba_unorm"

@@ -67,21 +67,17 @@ fn main() {
         "const COMPUTE_CHECK: Option<&EmbeddedStage> = {compute};\n"
     ));
 
-    for (name, shader) in [
-        ("PRIMITIVE", "primitive"),
-        ("TEXTURE_CHECK", "texture-check"),
-    ] {
-        let stages = directory.as_ref().map_or_else(
-            || "None".into(),
-            |path| {
-                let vertex = stage(&path.join(format!("{shader}.vs.{extension}")));
-                let fragment = stage(&path.join(format!("{shader}.{fragment_suffix}.{extension}")));
-                format!("Some(({vertex}, {fragment}))")
-            },
-        );
-        source.push_str(&format!(
-            "const {name}: Option<(&EmbeddedStage, &EmbeddedStage)> = {stages};\n"
-        ));
-    }
+    let texture_check = directory.as_ref().map_or_else(
+        || "None".into(),
+        |path| {
+            let vertex = stage(&path.join(format!("texture-check.vs.{extension}")));
+            let fragment = stage(&path.join(format!("texture-check.{fragment_suffix}.{extension}")));
+            format!("Some(({vertex}, {fragment}))")
+        },
+    );
+    source.push_str(&format!(
+        "const TEXTURE_CHECK: Option<(&EmbeddedStage, &EmbeddedStage)> = {texture_check};\n"
+    ));
+
     fs::write(out.join("built_shaders.rs"), source).expect("write shader stage includes");
 }

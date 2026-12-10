@@ -1,0 +1,203 @@
+uid = "1ec45a21-93d5-5fdb-b03a-4cbd2e1d0c55"
+name = "Falx PBR Materials"
+
+[[entities]]
+id = 1
+name = "Polished Copper"
+position = [
+    -2.2,
+    0.65,
+    0.0,
+]
+rotation = [
+    0.0,
+    0.32,
+    0.0,
+]
+scale = [
+    1.2,
+    1.2,
+    1.2,
+]
+visible = true
+
+[entities.mesh_renderer]
+mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49"
+materials = ["6dc7b61b-3877-5499-9748-48debe76c212"]
+cast_shadow = true
+receive_shadow = true
+
+[[entities]]
+id = 2
+name = "Rough Copper"
+position = [
+    -0.73,
+    0.65,
+    0.0,
+]
+rotation = [
+    0.0,
+    0.32,
+    0.0,
+]
+scale = [
+    1.2,
+    1.2,
+    1.2,
+]
+visible = true
+
+[entities.mesh_renderer]
+mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49"
+materials = ["77763c90-114f-52bf-a641-8a0e26819005"]
+cast_shadow = true
+receive_shadow = true
+
+[[entities]]
+id = 3
+name = "Blue Ceramic"
+position = [
+    0.73,
+    0.65,
+    0.0,
+]
+rotation = [
+    0.0,
+    0.32,
+    0.0,
+]
+scale = [
+    1.2,
+    1.2,
+    1.2,
+]
+visible = true
+
+[entities.mesh_renderer]
+mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49"
+materials = ["bd9c74c3-485f-512a-8f26-38d1a75fe770"]
+cast_shadow = true
+receive_shadow = true
+
+[[entities]]
+id = 4
+name = "Printed Tiles"
+position = [
+    2.2,
+    0.65,
+    0.0,
+]
+rotation = [
+    0.0,
+    0.32,
+    0.0,
+]
+scale = [
+    1.2,
+    1.2,
+    1.2,
+]
+visible = true
+
+[entities.mesh_renderer]
+mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49"
+materials = ["ecd81726-ce20-5d44-94c5-57a99c609296"]
+cast_shadow = true
+receive_shadow = true
+
+[[entities]]
+id = 5
+name = "Ground"
+position = [
+    0.0,
+    0.0,
+    0.0,
+]
+rotation = [
+    0.0,
+    0.0,
+    0.0,
+]
+scale = [
+    10.0,
+    1.0,
+    8.0,
+]
+visible = true
+
+[entities.mesh_renderer]
+mesh = "348872f9-be24-5367-b82f-097f98255ae6"
+materials = ["3347380a-41a5-5a0a-bf2f-e117c35263f7"]
+cast_shadow = false
+receive_shadow = true
+
+[[entities]]
+id = 6
+name = "Sun Light"
+position = [
+    0.0,
+    6.0,
+    0.0,
+]
+rotation = [
+    -0.85,
+    -0.5,
+    0.0,
+]
+scale = [
+    1.0,
+    1.0,
+    1.0,
+]
+visible = true
+
+[entities.light]
+kind = "directional"
+color = [
+    1.0,
+    0.96,
+    0.9,
+]
+intensity = 3.0
+range = 30.0
+inner_cone = 0.3
+outer_cone = 0.6
+cast_shadow = true
+shadow_bias = 0.002
+
+[[entities]]
+id = 7
+name = "Main Camera"
+position = [
+    3.6,
+    3.25,
+    8.0,
+]
+rotation = [
+    0.0,
+    0.0,
+    0.0,
+]
+scale = [
+    1.0,
+    1.0,
+    1.0,
+]
+visible = true
+
+[entities.camera]
+eye = [
+    3.6,
+    3.25,
+    8.0,
+]
+look_at = [
+    0.0,
+    0.5,
+    0.0,
+]
+fov_y = 0.72
+near = 0.1
+far = 120.0
+is_main = true
+exposure = 1.0

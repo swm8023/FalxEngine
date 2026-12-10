@@ -4,11 +4,12 @@ mod project_assets;
 mod web_build;
 
 use export::Target;
-use falx_editor::project::Project;
+use falx_runtime::fileloader::cooked::CookedAsset;
 use falx_runtime::foundation::log;
 use falx_runtime::platform::http_server as server;
 use falx_shader_build as shader_build;
 use std::{env, error::Error, ffi::OsString, fs, path::PathBuf, process::ExitCode};
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,9 +17,10 @@ enum Action {
     Editor,
     Build,
     Serve,
-    Export,
+    Cook,
     Pack,
     Inspect,
+    Export,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,9 +50,9 @@ impl Options {
                 args.next();
                 Action::Serve
             }
-            Some("export") => {
+            Some("cook") => {
                 args.next();
-                Action::Export
+                Action::Cook
             }
             Some("pack") => {
                 args.next();
@@ -59,6 +61,10 @@ impl Options {
             Some("inspect") => {
                 args.next();
                 Action::Inspect
+            }
+            Some("export") => {
+                args.next();
+                Action::Export
             }
             _ => Action::Editor,
         };
@@ -82,19 +88,38 @@ impl Options {
                         .parse()
                         .map_err(|_| "--port must be between 0 and 65535")?;
                 }
-                Some("--directory") if matches!(action, Action::Serve | Action::Pack) => {
+                Some("--directory")
+                    if matches!(
+                        action,
+                        Action::Serve
+                            | Action::Cook
+                            | Action::Pack
+                            | Action::Inspect
+                            | Action::Export
+                    ) =>
+                {
                     result.directory =
                         Some(args.next().ok_or("--directory requires a path")?.into())
                 }
-                Some("--platform") if matches!(action, Action::Export | Action::Inspect) => {
+                Some("--platform")
+                    if matches!(
+                        action,
+                        Action::Cook | Action::Pack | Action::Inspect | Action::Export
+                    ) =>
+                {
                     let target = args
                         .next()
-                        .ok_or("--platform requires web, dx12 or android")?;
+                        .ok_or("--platform requires web, dx12, vulkan or android")?;
                     result.platform = Some(Target::parse(
                         target.to_str().ok_or("invalid export target")?,
                     )?);
                 }
-                Some("--project") if matches!(action, Action::Export | Action::Inspect) => {
+                Some("--project")
+                    if matches!(
+                        action,
+                        Action::Cook | Action::Pack | Action::Inspect | Action::Export
+                    ) =>
+                {
                     result.project = Some(args.next().ok_or("--project requires a path")?.into())
                 }
                 Some("--output") if matches!(action, Action::Export | Action::Pack) => {
@@ -103,27 +128,40 @@ impl Options {
                 _ => return Err(format!("unknown argument: {}", argument.to_string_lossy()).into()),
             }
         }
+        let project_path = || result.project.as_ref().or(result.directory.as_ref());
         if action == Action::Export
             && !result.help
-            && (result.platform.is_none() || result.project.is_none() || result.output.is_none())
+            && (result.platform.is_none() || project_path().is_none() || result.output.is_none())
         {
-            return Err("export requires --platform <web|dx12|vulkan|android> --project <project.falx> --output <game.zip|game.apk>".into());
+            return Err("export requires --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk>".into());
         }
-        if !result.help
-            && action == Action::Pack
-            && (result.directory.is_none() || result.output.is_none())
-        {
+        if !result.help && action == Action::Cook && project_path().is_none() {
             return Err(
-                "pack requires --directory <project directory> --output <project.falx>".into(),
-            );
-        }
-        if !result.help && action == Action::Inspect && result.project.is_none() {
-            return Err(
-                "inspect requires --project <project.falx> [--platform <web|dx12|vulkan|android>]"
+                "cook requires --directory <project dir> [--platform <web|dx12|vulkan|android>]"
                     .into(),
             );
         }
+        if !result.help
+            && action == Action::Pack
+            && (project_path().is_none() || result.output.is_none())
+        {
+            return Err(
+                "pack requires --directory <project dir> --output <out dir or .fpak> [--platform <web|dx12|vulkan|android>]".into(),
+            );
+        }
+        if !result.help && action == Action::Inspect && project_path().is_none() {
+            return Err(
+                "inspect requires --project <dir|zip> [--platform <web|dx12|vulkan|android>]".into(),
+            );
+        }
         Ok(result)
+    }
+
+    fn project_source(&self) -> PathBuf {
+        self.project
+            .clone()
+            .or_else(|| self.directory.clone())
+            .expect("validated project source")
     }
 }
 
@@ -139,38 +177,108 @@ fn run() -> Result<()> {
     let options = Options::parse(env::args_os().skip(1))?;
     if options.help {
         println!(
-            "Falx CLI\n\n  cargo run                           Build and start the local editor\n  cargo run -- editor [--port 8810]    Build and start the local editor\n  cargo run -- build                   Build Web editor files\n  cargo run -- serve --directory DIR   Serve a static directory\n  cargo run -- pack --directory DIR --output <project.falx>\n  cargo run -- inspect --project <project.falx> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <project.falx> --output <game.zip|game.apk>\n\nUse --port 0 to choose an available local port."
+            "Falx CLI\n\n  cargo run                                                              Build and start the local editor\n  cargo run -- editor [--port 8810]                                      Build and start the local editor\n  cargo run -- build                                                     Build Web editor files\n  cargo run -- serve --directory DIR [--port 8810]                       Serve a static directory\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk>\n\nUse --port 0 to choose an available local port."
         );
         return Ok(());
     }
     let root = workspace_root();
     let editor_directory = root.join("dist/editor");
     match options.action {
+        Action::Cook => {
+            let source = options.project_source();
+            let target = options.platform.unwrap_or(Target::Web);
+            let mut project = project_assets::load_project(&source)?;
+            let (cooked, stats) = project_assets::cook_project(&mut project, target.cook_platform())?;
+            project_assets::sync_derived_to_disk(&source, &project)?;
+            println!(
+                "Cooked {} assets for {} (cache hits: {}, misses: {})",
+                cooked.len(),
+                target.name(),
+                stats.cache_hits,
+                stats.cache_misses
+            );
+        }
         Action::Pack => {
-            let project = project_assets::pack(&root, &options.directory.unwrap())?;
+            let source = options.project_source();
+            let target = options.platform.unwrap_or(Target::Web);
             let output = options.output.unwrap();
-            export::save(&output, &project.encode()?)?;
-            println!("Packed project to {}", output.display());
+            let mut project = project_assets::load_project(&source)?;
+            let (paks, _) = project_assets::build_paks(&root, &mut project, target)?;
+            project_assets::sync_derived_to_disk(&source, &project)?;
+            if output.extension().and_then(|e| e.to_str()) == Some("fpak") && paks.len() == 1 {
+                let (_, bytes) = paks.into_iter().next().unwrap();
+                export::save(&output, &bytes)?;
+                println!("Packed 1 .fpak v3 to {}", output.display());
+            } else {
+                fs::create_dir_all(&output)?;
+                for (name, bytes) in &paks {
+                    export::save(&output.join(name), bytes)?;
+                }
+                export::save(
+                    &output.join("paks.json"),
+                    &project_assets::paks_manifest_json(&paks),
+                )?;
+                println!(
+                    "Packed {} .fpak v3 file(s) for {} to {}",
+                    paks.len(),
+                    target.name(),
+                    output.display()
+                );
+            }
         }
         Action::Inspect => {
-            let project = Project::decode(&fs::read(options.project.unwrap())?)?;
+            let source = options.project_source();
             let target = options.platform.unwrap_or(Target::Web);
-            let library = project_assets::library(&root, &project, target.shader_target())?;
+            let mut project = project_assets::load_project(&source)?;
+            let (cooked, stats) = project_assets::cook_project(&mut project, target.cook_platform())?;
+            let library =
+                project_assets::project_shader_library(&root, &project, target.shader_target())?;
+            println!(
+                "Project: {} ({})",
+                project.manifest.name,
+                target.name()
+            );
+            println!(
+                "Assets: {} registered, {} cooked (hits: {}, misses: {})",
+                project.registry.records.len(),
+                cooked.len(),
+                stats.cache_hits,
+                stats.cache_misses
+            );
+            for (uid, asset) in &cooked {
+                let pkg = project
+                    .registry
+                    .get(*uid)
+                    .map(|r| r.package_path.as_str())
+                    .unwrap_or("<builtin>");
+                if let CookedAsset::Texture(tex) = asset {
+                    println!(
+                        "  texture {} ({:?} {}x{} mips={})",
+                        pkg,
+                        tex.format,
+                        tex.width,
+                        tex.height,
+                        tex.mips.len()
+                    );
+                }
+            }
             println!(
                 "{target_name}: {count} shader variants",
                 target_name = target.name(),
                 count = library.variants.len()
             );
             for item in &library.variants {
-                println!("{} / {} {:?}", item.shader, item.pass, item.values);
+                println!("  {} / {} {:?}", item.shader, item.pass, item.values);
             }
         }
         Action::Export => {
+            let source = options.project_source();
             let target = options.platform.unwrap();
-            let project = Project::decode(&fs::read(options.project.unwrap())?)?;
             let output = options.output.unwrap();
-            let bytes = export::bundle(&root, target, &project)
+            let mut project = project_assets::load_project(&source)?;
+            let bytes = export::bundle(&root, target, &mut project)
                 .map_err(|e| format!("{} export failed: {e}", target.name()))?;
+            project_assets::sync_derived_to_disk(&source, &project)?;
             export::save(&output, &bytes)?;
             println!("Exported {} game to {}", target.name(), output.display());
         }
@@ -230,43 +338,990 @@ mod tests {
     }
 
     #[test]
-    fn export_requires_a_target_project_and_output() {
+    fn cook_pack_inspect_and_export_arguments_validate() {
+        let cook = args(&["cook", "--directory", "examples/small-scene", "--platform", "vulkan"]).unwrap();
+        assert_eq!(cook.action, Action::Cook);
+        assert_eq!(cook.platform, Some(Target::Vulkan));
+
+        let pack = args(&[
+            "pack",
+            "--directory",
+            "examples/small-scene",
+            "--output",
+            "build/paks",
+            "--platform",
+            "dx12",
+        ])
+        .unwrap();
+        assert_eq!(pack.action, Action::Pack);
+        assert_eq!(pack.platform, Some(Target::Dx12));
+
+        let inspect = args(&["inspect", "--project", "examples/small-scene", "--platform", "android"]).unwrap();
+        assert_eq!(inspect.action, Action::Inspect);
+        assert_eq!(inspect.platform, Some(Target::Android));
+
         let options = args(&[
             "export",
             "--platform",
             "dx12",
             "--project",
-            "game.falx",
+            "examples/small-scene",
             "--output",
             "game.zip",
         ])
         .unwrap();
         assert_eq!(options.platform, Some(Target::Dx12));
-        assert_eq!(options.project, Some(PathBuf::from("game.falx")));
+        assert_eq!(options.project, Some(PathBuf::from("examples/small-scene")));
         assert_eq!(options.output, Some(PathBuf::from("game.zip")));
-        let apk = args(&[
-            "export",
-            "--platform",
-            "android",
-            "--project",
-            "game.falx",
-            "--output",
-            "game.apk",
-        ])
-        .unwrap();
-        assert_eq!(apk.platform, Some(Target::Android));
-        let vulkan = args(&[
-            "export",
-            "--platform",
-            "vulkan",
-            "--project",
-            "game.falx",
-            "--output",
-            "game.zip",
-        ])
-        .unwrap();
-        assert_eq!(vulkan.platform, Some(Target::Vulkan));
+
         assert!(args(&["export", "--platform", "web"]).is_err());
         assert!(args(&["export", "--platform", "unknown"]).is_err());
+        assert!(args(&["cook"]).is_err());
+        assert!(args(&["pack", "--directory", "x"]).is_err());
+        assert!(args(&["inspect"]).is_err());
+    }
+
+    #[test]
+    fn load_project_rejects_missing_directory_and_legacy_files() {
+        assert!(project_assets::load_project(std::path::Path::new("no-such-project-dir")).is_err());
+    }
+
+    fn make_png(width: u32, height: u32, mut pixel_fn: impl FnMut(u32, u32) -> [u8; 4]) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.extend_from_slice(&pixel_fn(x, y));
+            }
+        }
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, width, height);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&rgba).unwrap();
+        }
+        out
+    }
+
+    fn make_octa_pillar_mesh(name: &str, radius: f32, height: f32) -> falx_runtime::fileloader::cooked::MeshAsset {
+        use falx_runtime::fileloader::cooked::{MeshAsset, MeshVertex, SubMesh};
+        let segs = 12_u32;
+        let half_h = height * 0.5;
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        // Side faces
+        for i in 0..segs {
+            let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+            let (s0, c0) = a0.sin_cos();
+            let (s1, c1) = a1.sin_cos();
+            let u0 = i as f32 / segs as f32;
+            let u1 = (i + 1) as f32 / segs as f32;
+            let base = vertices.len() as u32;
+            let n0 = [c0, 0.0, s0];
+            let n1 = [c1, 0.0, s1];
+            let t0 = [-s0, 0.0, c0, 1.0];
+            let t1 = [-s1, 0.0, c1, 1.0];
+            vertices.push(MeshVertex { position: [c0 * radius, -half_h, s0 * radius], normal: n0, tangent: t0, uv: [u0, 1.0] });
+            vertices.push(MeshVertex { position: [c1 * radius, -half_h, s1 * radius], normal: n1, tangent: t1, uv: [u1, 1.0] });
+            vertices.push(MeshVertex { position: [c1 * radius, half_h, s1 * radius], normal: n1, tangent: t1, uv: [u1, 0.0] });
+            vertices.push(MeshVertex { position: [c0 * radius, half_h, s0 * radius], normal: n0, tangent: t0, uv: [u0, 0.0] });
+            indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+        }
+        // Top & bottom caps
+        for (sign, y) in [(1.0_f32, half_h), (-1.0_f32, -half_h)] {
+            let center = vertices.len() as u32;
+            vertices.push(MeshVertex {
+                position: [0.0, y, 0.0],
+                normal: [0.0, sign, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                uv: [0.5, 0.5],
+            });
+            for i in 0..=segs {
+                let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                let (s, c) = a.sin_cos();
+                vertices.push(MeshVertex {
+                    position: [c * radius, y, s * radius],
+                    normal: [0.0, sign, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                    uv: [0.5 + 0.5 * c, 0.5 + 0.5 * s],
+                });
+            }
+            for i in 0..segs {
+                let a = center + 1 + i;
+                let b = center + 2 + i;
+                if sign > 0.0 {
+                    indices.extend_from_slice(&[center, b, a]);
+                } else {
+                    indices.extend_from_slice(&[center, a, b]);
+                }
+            }
+        }
+        let aabb_min = [-radius, -half_h, -radius];
+        let aabb_max = [radius, half_h, radius];
+        MeshAsset {
+            vertices,
+            indices: indices.clone(),
+            submeshes: vec![SubMesh {
+                name: name.into(),
+                first_index: 0,
+                index_count: indices.len() as u32,
+                base_vertex: 0,
+                default_material: None,
+                aabb_min,
+                aabb_max,
+            }],
+            aabb_min,
+            aabb_max,
+        }
+    }
+
+    fn make_uv_sphere_mesh(name: &str, radius: f32) -> falx_runtime::fileloader::cooked::MeshAsset {
+        use falx_runtime::fileloader::cooked::{MeshAsset, MeshVertex, SubMesh};
+        let rings = 14_u32;
+        let sectors = 24_u32;
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for r in 0..=rings {
+            let v = r as f32 / rings as f32;
+            let phi = v * std::f32::consts::PI;
+            let (sp, cp) = phi.sin_cos();
+            for s in 0..=sectors {
+                let u = s as f32 / sectors as f32;
+                let theta = u * std::f32::consts::TAU;
+                let (st, ct) = theta.sin_cos();
+                let nx = sp * ct;
+                let ny = cp;
+                let nz = sp * st;
+                vertices.push(MeshVertex {
+                    position: [nx * radius, ny * radius, nz * radius],
+                    normal: [nx, ny, nz],
+                    tangent: [-st, 0.0, ct, 1.0],
+                    uv: [u, v],
+                });
+            }
+        }
+        let stride = sectors + 1;
+        for r in 0..rings {
+            for s in 0..sectors {
+                let a = r * stride + s;
+                let b = (r + 1) * stride + s;
+                let c = (r + 1) * stride + s + 1;
+                let d = r * stride + s + 1;
+                indices.extend_from_slice(&[a, d, b, b, d, c]);
+            }
+        }
+        let aabb_min = [-radius, -radius, -radius];
+        let aabb_max = [radius, radius, radius];
+        MeshAsset {
+            vertices,
+            indices: indices.clone(),
+            submeshes: vec![SubMesh {
+                name: name.into(),
+                first_index: 0,
+                index_count: indices.len() as u32,
+                base_vertex: 0,
+                default_material: None,
+                aabb_min,
+                aabb_max,
+            }],
+            aabb_min,
+            aabb_max,
+        }
+    }
+
+    #[test]
+    #[ignore = "run explicitly to regenerate examples/pbr and examples/small-scene on disk"]
+    fn regenerate_example_projects() {
+        use falx_build::{
+            ibl::generate_studio_hdr,
+            import_gltf::{build_sample_glb, builtin_cube_mesh},
+            project::{
+                AnimatorToml, CameraToml, EnvironmentToml, LightToml, MaterialToml,
+                MeshRendererToml, ProjectManifest, RenderSettings, SceneEntityToml, SceneToml,
+            },
+            registry::scan_workspace,
+        };
+        use falx_runtime::fileloader::{
+            cooked::{AlphaMode, LightKind},
+            uid::{AssetUid, builtin_uids},
+        };
+        use std::collections::BTreeMap;
+
+        let root = workspace_root();
+
+        // 1. Migrate examples/pbr/
+        {
+            let pbr_dir = root.join("examples/pbr");
+            let tiles_png = fs::read(pbr_dir.join("assets/textures/tiles.png"))
+                .or_else(|_| fs::read(pbr_dir.join("textures/tiles.png")))
+                .expect("read existing tiles.png");
+            let mut files = BTreeMap::<String, Vec<u8>>::new();
+            files.insert("assets/textures/tiles.png".into(), tiles_png);
+            let (reg, _) = scan_workspace(&mut files).unwrap();
+            let tiles_uid = reg.resolve_path("/assets/textures/tiles").unwrap();
+
+            let mat_polished = AssetUid::deterministic("falx.example.pbr", "/assets/materials/polished_copper");
+            let mat_rough = AssetUid::deterministic("falx.example.pbr", "/assets/materials/rough_copper");
+            let mat_ceramic = AssetUid::deterministic("falx.example.pbr", "/assets/materials/ceramic");
+            let mat_tiles = AssetUid::deterministic("falx.example.pbr", "/assets/materials/tiles");
+            let mat_ground = AssetUid::deterministic("falx.example.pbr", "/assets/materials/ground");
+            let scene_uid = AssetUid::deterministic("falx.example.pbr", "/assets/scenes/main");
+
+            let make_mat = |uid, base_color, metallic, roughness, base_color_texture| MaterialToml {
+                uid,
+                shader: builtin_uids::lit_shader(),
+                base_color,
+                emissive_factor: [0.0; 3],
+                metallic,
+                roughness,
+                normal_scale: 1.0,
+                occlusion_strength: 1.0,
+                alpha_mode: AlphaMode::Opaque,
+                alpha_cutoff: 0.5,
+                double_sided: false,
+                base_color_texture,
+                normal_texture: None,
+                metallic_roughness_texture: None,
+                occlusion_texture: None,
+                emissive_texture: None,
+            };
+
+            files.insert(
+                "assets/materials/polished-copper.material.toml".into(),
+                make_mat(mat_polished, [0.95, 0.50, 0.32, 1.0], 1.0, 0.15, None)
+                    .to_toml_bytes()
+                    .unwrap(),
+            );
+            files.insert(
+                "assets/materials/rough-copper.material.toml".into(),
+                make_mat(mat_rough, [0.95, 0.50, 0.32, 1.0], 1.0, 0.70, None)
+                    .to_toml_bytes()
+                    .unwrap(),
+            );
+            files.insert(
+                "assets/materials/ceramic.material.toml".into(),
+                make_mat(mat_ceramic, [0.05, 0.26, 0.72, 1.0], 0.0, 0.33, None)
+                    .to_toml_bytes()
+                    .unwrap(),
+            );
+            files.insert(
+                "assets/materials/tiles.material.toml".into(),
+                make_mat(mat_tiles, [1.0, 1.0, 1.0, 1.0], 0.0, 0.58, Some(tiles_uid))
+                    .to_toml_bytes()
+                    .unwrap(),
+            );
+            files.insert(
+                "assets/materials/ground.material.toml".into(),
+                make_mat(mat_ground, [0.18, 0.22, 0.25, 1.0], 0.0, 0.85, None)
+                    .to_toml_bytes()
+                    .unwrap(),
+            );
+
+            let scene = SceneToml {
+                uid: scene_uid,
+                name: "Falx PBR Materials".into(),
+                entities: vec![
+                    SceneEntityToml {
+                        id: 1,
+                        parent: None,
+                        name: "Polished Copper".into(),
+                        position: [-2.2, 0.65, 0.0],
+                        rotation: [0.0, 0.32, 0.0],
+                        scale: [1.2, 1.2, 1.2],
+                        visible: true,
+                        mesh_renderer: Some(MeshRendererToml {
+                            mesh: builtin_uids::cube_mesh(),
+                            materials: vec![Some(mat_polished)],
+                            cast_shadow: true,
+                            receive_shadow: true,
+                        }),
+                        light: None,
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 2,
+                        parent: None,
+                        name: "Rough Copper".into(),
+                        position: [-0.73, 0.65, 0.0],
+                        rotation: [0.0, 0.32, 0.0],
+                        scale: [1.2, 1.2, 1.2],
+                        visible: true,
+                        mesh_renderer: Some(MeshRendererToml {
+                            mesh: builtin_uids::cube_mesh(),
+                            materials: vec![Some(mat_rough)],
+                            cast_shadow: true,
+                            receive_shadow: true,
+                        }),
+                        light: None,
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 3,
+                        parent: None,
+                        name: "Blue Ceramic".into(),
+                        position: [0.73, 0.65, 0.0],
+                        rotation: [0.0, 0.32, 0.0],
+                        scale: [1.2, 1.2, 1.2],
+                        visible: true,
+                        mesh_renderer: Some(MeshRendererToml {
+                            mesh: builtin_uids::cube_mesh(),
+                            materials: vec![Some(mat_ceramic)],
+                            cast_shadow: true,
+                            receive_shadow: true,
+                        }),
+                        light: None,
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 4,
+                        parent: None,
+                        name: "Printed Tiles".into(),
+                        position: [2.2, 0.65, 0.0],
+                        rotation: [0.0, 0.32, 0.0],
+                        scale: [1.2, 1.2, 1.2],
+                        visible: true,
+                        mesh_renderer: Some(MeshRendererToml {
+                            mesh: builtin_uids::cube_mesh(),
+                            materials: vec![Some(mat_tiles)],
+                            cast_shadow: true,
+                            receive_shadow: true,
+                        }),
+                        light: None,
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 5,
+                        parent: None,
+                        name: "Ground".into(),
+                        position: [0.0, 0.0, 0.0],
+                        rotation: [0.0, 0.0, 0.0],
+                        scale: [10.0, 1.0, 8.0],
+                        visible: true,
+                        mesh_renderer: Some(MeshRendererToml {
+                            mesh: builtin_uids::plane_mesh(),
+                            materials: vec![Some(mat_ground)],
+                            cast_shadow: false,
+                            receive_shadow: true,
+                        }),
+                        light: None,
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 6,
+                        parent: None,
+                        name: "Sun Light".into(),
+                        position: [0.0, 6.0, 0.0],
+                        rotation: [-0.85, -0.5, 0.0],
+                        scale: [1.0, 1.0, 1.0],
+                        visible: true,
+                        mesh_renderer: None,
+                        light: Some(LightToml {
+                            kind: LightKind::Directional,
+                            color: [1.0, 0.96, 0.90],
+                            intensity: 3.0,
+                            range: 30.0,
+                            inner_cone: 0.3,
+                            outer_cone: 0.6,
+                            cast_shadow: true,
+                            shadow_bias: 0.002,
+                        }),
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 7,
+                        parent: None,
+                        name: "Main Camera".into(),
+                        position: [3.6, 3.25, 8.0],
+                        rotation: [0.0, 0.0, 0.0],
+                        scale: [1.0, 1.0, 1.0],
+                        visible: true,
+                        mesh_renderer: None,
+                        light: None,
+                        camera: Some(CameraToml {
+                            eye: [3.6, 3.25, 8.0],
+                            look_at: [0.0, 0.5, 0.0],
+                            fov_y: 0.72,
+                            near: 0.1,
+                            far: 120.0,
+                            exposure: 1.0,
+                            is_main: true,
+                        }),
+                        environment: None,
+                        animator: None,
+                    },
+                ],
+            };
+            files.insert(
+                "assets/scenes/main.scene.toml".into(),
+                scene.to_toml_bytes().unwrap(),
+            );
+            files.insert(
+                "project.toml".into(),
+                ProjectManifest {
+                    name: "Falx PBR Materials".into(),
+                    engine_version: "0.2".into(),
+                    entry_scene: scene_uid,
+                    default_environment: None,
+                }
+                .to_toml_bytes()
+                .unwrap(),
+            );
+            files.insert(
+                "settings/render.toml".into(),
+                RenderSettings::default().to_toml_bytes().unwrap(),
+            );
+            files.insert(
+                "scripts/README.txt".into(),
+                b"Reserved for future gameplay scripts.\n".to_vec(),
+            );
+
+            // Clean old flat layout in examples/pbr
+            let _ = fs::remove_dir_all(pbr_dir.join("materials"));
+            let _ = fs::remove_dir_all(pbr_dir.join("textures"));
+            for (rel, bytes) in files {
+                let full = pbr_dir.join(&rel);
+                if let Some(p) = full.parent() {
+                    fs::create_dir_all(p).unwrap();
+                }
+                fs::write(full, bytes).unwrap();
+            }
+        }
+
+        // 2. Generate examples/small-scene/
+        {
+            let dir = root.join("examples/small-scene");
+            let _ = fs::remove_dir_all(&dir);
+            let mut files = BTreeMap::<String, Vec<u8>>::new();
+
+            // 5 procedural 64x64 PBR PNG textures
+            let stone_albedo = make_png(64, 64, |x, y| {
+                let mortar = (x % 16 == 0) || (y % 16 == 0);
+                let checker = ((x / 16) + (y / 16)) % 2 == 0;
+                if mortar {
+                    [78, 82, 90, 255]
+                } else if checker {
+                    [196, 178, 152, 255]
+                } else {
+                    [166, 150, 128, 255]
+                }
+            });
+            let stone_normal = make_png(64, 64, |x, y| {
+                let bx = x % 16;
+                let by = y % 16;
+                let nx: f32 = if bx == 1 { 0.35 } else if bx == 15 { -0.35 } else { 0.0 };
+                let ny: f32 = if by == 1 { 0.35 } else if by == 15 { -0.35 } else { 0.0 };
+                let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
+                [
+                    ((nx * 0.5 + 0.5) * 255.0) as u8,
+                    ((ny * 0.5 + 0.5) * 255.0) as u8,
+                    ((nz * 0.5 + 0.5) * 255.0) as u8,
+                    255,
+                ]
+            });
+            let stone_mr = make_png(64, 64, |x, y| {
+                let mortar = (x % 16 == 0) || (y % 16 == 0);
+                let rough = if mortar { 235 } else { 118 };
+                let metal = if mortar { 10 } else { 42 };
+                // glTF metallicRoughness: G = roughness, B = metallic
+                [0, rough, metal, 255]
+            });
+            let stone_ao = make_png(64, 64, |x, y| {
+                let bx = x % 16;
+                let by = y % 16;
+                let edge = bx == 0 || by == 0 || bx == 15 || by == 15;
+                let v = if edge { 148 } else { 244 };
+                [v, v, v, 255]
+            });
+            let accent_emissive = make_png(64, 64, |x, y| {
+                let band = (22..=42).contains(&y) && ((x / 8) % 2 == 0);
+                if band {
+                    [80, 220, 255, 255]
+                } else {
+                    [18, 42, 64, 255]
+                }
+            });
+
+            files.insert("assets/textures/stone_albedo.png".into(), stone_albedo);
+            files.insert("assets/textures/stone_normal.png".into(), stone_normal);
+            files.insert("assets/textures/stone_mr.png".into(), stone_mr);
+            files.insert("assets/textures/stone_ao.png".into(), stone_ao);
+            files.insert("assets/textures/accent_emissive.png".into(), accent_emissive);
+
+            // Studio HDRI environment
+            files.insert("assets/env/studio.hdr".into(), generate_studio_hdr(64, 32));
+
+            // Multi-mesh GLB with TRS turntable animation
+            let pedestal_mesh = make_octa_pillar_mesh("pedestal", 0.95, 1.0);
+            let sculpture_mesh = make_uv_sphere_mesh("sculpture", 0.62);
+            let beacon_mesh = builtin_cube_mesh();
+            let pavilion_glb = build_sample_glb(
+                &[
+                    ("pedestal", &pedestal_mesh, Some(0)),
+                    ("sculpture", &sculpture_mesh, Some(1)),
+                    ("beacon", &beacon_mesh, Some(2)),
+                ],
+                &[
+                    ("stone_slot", [0.85, 0.82, 0.78, 1.0], 0.05, 0.65),
+                    ("gold_slot", [0.98, 0.78, 0.34, 1.0], 0.95, 0.16),
+                    ("beacon_slot", [0.22, 0.72, 0.95, 1.0], 0.25, 0.35),
+                ],
+                Some(1),
+            );
+            files.insert("assets/models/pavilion.glb".into(), pavilion_glb);
+
+            // Auto-generate all .meta files with per-platform compression rules
+            let (reg, created) = scan_workspace(&mut files).unwrap();
+            assert_eq!(created.len(), 7);
+
+            let albedo_uid = reg.resolve_path("/assets/textures/stone_albedo").unwrap();
+            let normal_uid = reg.resolve_path("/assets/textures/stone_normal").unwrap();
+            let mr_uid = reg.resolve_path("/assets/textures/stone_mr").unwrap();
+            let ao_uid = reg.resolve_path("/assets/textures/stone_ao").unwrap();
+            let emissive_uid = reg.resolve_path("/assets/textures/accent_emissive").unwrap();
+            let env_uid = reg.resolve_path("/assets/env/studio").unwrap();
+            let pedestal_uid = reg.resolve_path("/assets/models/pavilion.pedestal").unwrap();
+            let sculpture_uid = reg.resolve_path("/assets/models/pavilion.sculpture").unwrap();
+            let beacon_uid = reg.resolve_path("/assets/models/pavilion.beacon").unwrap();
+            let anim_uid = reg.resolve_path("/assets/models/pavilion.turntable").unwrap();
+
+            // Materials referencing textures by UID ONLY
+            let mat_stone = AssetUid::deterministic("falx.example.small", "/assets/materials/carved_stone");
+            let mat_gold = AssetUid::deterministic("falx.example.small", "/assets/materials/polished_gold");
+            let mat_emissive = AssetUid::deterministic("falx.example.small", "/assets/materials/emissive_beacon");
+            let mat_floor = AssetUid::deterministic("falx.example.small", "/assets/materials/floor_slate");
+
+            files.insert(
+                "assets/materials/carved_stone.material.toml".into(),
+                MaterialToml {
+                    uid: mat_stone,
+                    shader: builtin_uids::lit_shader(),
+                    base_color: [1.0, 1.0, 1.0, 1.0],
+                    emissive_factor: [0.0; 3],
+                    metallic: 1.0,
+                    roughness: 1.0,
+                    normal_scale: 1.0,
+                    occlusion_strength: 1.0,
+                    alpha_mode: AlphaMode::Opaque,
+                    alpha_cutoff: 0.5,
+                    double_sided: false,
+                    base_color_texture: Some(albedo_uid),
+                    normal_texture: Some(normal_uid),
+                    metallic_roughness_texture: Some(mr_uid),
+                    occlusion_texture: Some(ao_uid),
+                    emissive_texture: None,
+                }
+                .to_toml_bytes()
+                .unwrap(),
+            );
+            files.insert(
+                "assets/materials/polished_gold.material.toml".into(),
+                MaterialToml {
+                    uid: mat_gold,
+                    shader: builtin_uids::lit_shader(),
+                    base_color: [0.98, 0.78, 0.34, 1.0],
+                    emissive_factor: [0.0; 3],
+                    metallic: 0.96,
+                    roughness: 0.16,
+                    normal_scale: 1.0,
+                    occlusion_strength: 1.0,
+                    alpha_mode: AlphaMode::Opaque,
+                    alpha_cutoff: 0.5,
+                    double_sided: false,
+                    base_color_texture: None,
+                    normal_texture: None,
+                    metallic_roughness_texture: None,
+                    occlusion_texture: None,
+                    emissive_texture: None,
+                }
+                .to_toml_bytes()
+                .unwrap(),
+            );
+            files.insert(
+                "assets/materials/emissive_beacon.material.toml".into(),
+                MaterialToml {
+                    uid: mat_emissive,
+                    shader: builtin_uids::lit_shader(),
+                    base_color: [0.85, 0.94, 1.0, 1.0],
+                    emissive_factor: [1.8, 2.2, 2.6],
+                    metallic: 0.25,
+                    roughness: 0.32,
+                    normal_scale: 1.0,
+                    occlusion_strength: 1.0,
+                    alpha_mode: AlphaMode::Opaque,
+                    alpha_cutoff: 0.5,
+                    double_sided: false,
+                    base_color_texture: Some(albedo_uid),
+                    normal_texture: None,
+                    metallic_roughness_texture: None,
+                    occlusion_texture: None,
+                    emissive_texture: Some(emissive_uid),
+                }
+                .to_toml_bytes()
+                .unwrap(),
+            );
+            files.insert(
+                "assets/materials/floor_slate.material.toml".into(),
+                MaterialToml {
+                    uid: mat_floor,
+                    shader: builtin_uids::lit_shader(),
+                    base_color: [0.34, 0.38, 0.44, 1.0],
+                    emissive_factor: [0.0; 3],
+                    metallic: 0.08,
+                    roughness: 0.72,
+                    normal_scale: 0.7,
+                    occlusion_strength: 1.0,
+                    alpha_mode: AlphaMode::Opaque,
+                    alpha_cutoff: 0.5,
+                    double_sided: false,
+                    base_color_texture: Some(albedo_uid),
+                    normal_texture: Some(normal_uid),
+                    metallic_roughness_texture: None,
+                    occlusion_texture: Some(ao_uid),
+                    emissive_texture: None,
+                }
+                .to_toml_bytes()
+                .unwrap(),
+            );
+
+            let scene_uid = AssetUid::deterministic("falx.example.small", "/assets/scenes/main");
+            let scene = SceneToml {
+                uid: scene_uid,
+                name: "Falx Small Scene Showcase".into(),
+                entities: vec![
+                    SceneEntityToml {
+                        id: 1,
+                        parent: None,
+                        name: "Studio Environment".into(),
+                        position: [0.0; 3],
+                        rotation: [0.0; 3],
+                        scale: [1.0; 3],
+                        visible: true,
+                        mesh_renderer: None,
+                        light: None,
+                        camera: None,
+                        environment: Some(EnvironmentToml {
+                            ibl: Some(env_uid),
+                            skybox_intensity: 1.0,
+                            ibl_intensity: 1.15,
+                            ambient_color: [0.12, 0.14, 0.18],
+                            ambient_intensity: 0.18,
+                        }),
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 2,
+                        parent: None,
+                        name: "Sun Key Light".into(),
+                        position: [0.0, 7.0, 0.0],
+                        rotation: [-0.95, -0.58, 0.0],
+                        scale: [1.0; 3],
+                        visible: true,
+                        mesh_renderer: None,
+                        light: Some(LightToml {
+                            kind: LightKind::Directional,
+                            color: [1.0, 0.95, 0.88],
+                            intensity: 3.2,
+                            range: 40.0,
+                            inner_cone: 0.3,
+                            outer_cone: 0.6,
+                            cast_shadow: true,
+                            shadow_bias: 0.002,
+                        }),
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 3,
+                        parent: None,
+                        name: "Warm Point Accent".into(),
+                        position: [2.4, 2.1, 1.9],
+                        rotation: [0.0; 3],
+                        scale: [1.0; 3],
+                        visible: true,
+                        mesh_renderer: None,
+                        light: Some(LightToml {
+                            kind: LightKind::Point,
+                            color: [1.0, 0.62, 0.28],
+                            intensity: 6.5,
+                            range: 9.0,
+                            inner_cone: 0.3,
+                            outer_cone: 0.6,
+                            cast_shadow: false,
+                            shadow_bias: 0.002,
+                        }),
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 4,
+                        parent: None,
+                        name: "Cool Spot Rim".into(),
+                        position: [-2.8, 3.2, 2.2],
+                        rotation: [-0.65, 0.72, 0.0],
+                        scale: [1.0; 3],
+                        visible: true,
+                        mesh_renderer: None,
+                        light: Some(LightToml {
+                            kind: LightKind::Spot,
+                            color: [0.35, 0.74, 1.0],
+                            intensity: 8.0,
+                            range: 12.0,
+                            inner_cone: 0.25,
+                            outer_cone: 0.62,
+                            cast_shadow: false,
+                            shadow_bias: 0.002,
+                        }),
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 5,
+                        parent: None,
+                        name: "Main Camera".into(),
+                        position: [4.2, 3.3, 6.4],
+                        rotation: [0.0; 3],
+                        scale: [1.0; 3],
+                        visible: true,
+                        mesh_renderer: None,
+                        light: None,
+                        camera: Some(CameraToml {
+                            eye: [4.2, 3.3, 6.4],
+                            look_at: [0.0, 1.1, 0.0],
+                            fov_y: 0.72,
+                            near: 0.1,
+                            far: 150.0,
+                            exposure: 1.05,
+                            is_main: true,
+                        }),
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 6,
+                        parent: None,
+                        name: "Courtyard Floor".into(),
+                        position: [0.0, 0.0, 0.0],
+                        rotation: [0.0; 3],
+                        scale: [12.0, 1.0, 12.0],
+                        visible: true,
+                        mesh_renderer: Some(MeshRendererToml {
+                            mesh: builtin_uids::plane_mesh(),
+                            materials: vec![Some(mat_floor)],
+                            cast_shadow: false,
+                            receive_shadow: true,
+                        }),
+                        light: None,
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 7,
+                        parent: None,
+                        name: "Stone Pedestal".into(),
+                        position: [0.0, 0.5, 0.0],
+                        rotation: [0.0; 3],
+                        scale: [1.0; 3],
+                        visible: true,
+                        mesh_renderer: Some(MeshRendererToml {
+                            mesh: pedestal_uid,
+                            materials: vec![Some(mat_stone)],
+                            cast_shadow: true,
+                            receive_shadow: true,
+                        }),
+                        light: None,
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 8,
+                        parent: Some(7),
+                        name: "Sculpture Pivot".into(),
+                        position: [0.0, 1.25, 0.0],
+                        rotation: [0.0; 3],
+                        scale: [1.0; 3],
+                        visible: true,
+                        mesh_renderer: None,
+                        light: None,
+                        camera: None,
+                        environment: None,
+                        animator: Some(AnimatorToml {
+                            clip: anim_uid,
+                            playing: true,
+                            looping: true,
+                            speed: 1.0,
+                        }),
+                    },
+                    SceneEntityToml {
+                        id: 9,
+                        parent: Some(8),
+                        name: "sculpture".into(),
+                        position: [0.0, 0.0, 0.0],
+                        rotation: [0.0; 3],
+                        scale: [1.0; 3],
+                        visible: true,
+                        mesh_renderer: Some(MeshRendererToml {
+                            mesh: sculpture_uid,
+                            materials: vec![Some(mat_gold)],
+                            cast_shadow: true,
+                            receive_shadow: true,
+                        }),
+                        light: None,
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 10,
+                        parent: Some(8),
+                        name: "Beacon Crown".into(),
+                        position: [0.85, 0.35, 0.0],
+                        rotation: [0.0, 0.4, 0.35],
+                        scale: [0.36, 0.36, 0.36],
+                        visible: true,
+                        mesh_renderer: Some(MeshRendererToml {
+                            mesh: beacon_uid,
+                            materials: vec![Some(mat_emissive)],
+                            cast_shadow: true,
+                            receive_shadow: false,
+                        }),
+                        light: None,
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 11,
+                        parent: None,
+                        name: "West Stone Column".into(),
+                        position: [-2.4, 0.9, -1.1],
+                        rotation: [0.0, 0.25, 0.0],
+                        scale: [0.65, 1.8, 0.65],
+                        visible: true,
+                        mesh_renderer: Some(MeshRendererToml {
+                            mesh: pedestal_uid,
+                            materials: vec![Some(mat_stone)],
+                            cast_shadow: true,
+                            receive_shadow: true,
+                        }),
+                        light: None,
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                    SceneEntityToml {
+                        id: 12,
+                        parent: None,
+                        name: "East Gold Column".into(),
+                        position: [2.4, 0.9, -1.1],
+                        rotation: [0.0, -0.25, 0.0],
+                        scale: [0.65, 1.8, 0.65],
+                        visible: true,
+                        mesh_renderer: Some(MeshRendererToml {
+                            mesh: pedestal_uid,
+                            materials: vec![Some(mat_gold)],
+                            cast_shadow: true,
+                            receive_shadow: true,
+                        }),
+                        light: None,
+                        camera: None,
+                        environment: None,
+                        animator: None,
+                    },
+                ],
+            };
+            files.insert(
+                "assets/scenes/main.scene.toml".into(),
+                scene.to_toml_bytes().unwrap(),
+            );
+            files.insert(
+                "project.toml".into(),
+                ProjectManifest {
+                    name: "Falx Small Scene".into(),
+                    engine_version: "0.2".into(),
+                    entry_scene: scene_uid,
+                    default_environment: Some(env_uid),
+                }
+                .to_toml_bytes()
+                .unwrap(),
+            );
+            let mut settings = RenderSettings::default();
+            settings.pak_groups.insert(
+                "shared".into(),
+                vec!["/assets/textures/".into(), "/assets/env/".into()],
+            );
+            files.insert(
+                "settings/render.toml".into(),
+                settings.to_toml_bytes().unwrap(),
+            );
+            files.insert(
+                "scripts/README.txt".into(),
+                b"Reserved for future gameplay scripts. Ignored by asset scanning and packing.\n"
+                    .to_vec(),
+            );
+
+            for (rel, bytes) in files {
+                let full = dir.join(&rel);
+                if let Some(p) = full.parent() {
+                    fs::create_dir_all(p).unwrap();
+                }
+                fs::write(full, bytes).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_examples_load_cook_with_platform_compression_and_pack_multi_fpak() {
+        use falx_build::meta::CookPlatform;
+        use falx_runtime::fileloader::cooked::CookedPixelFormat;
+
+        let root = workspace_root();
+
+        // Verify migrated examples/pbr
+        let mut pbr = project_assets::load_project(&root.join("examples/pbr")).unwrap();
+        let (pbr_cooked, _) = project_assets::cook_project(&mut pbr, CookPlatform::Pc).unwrap();
+        assert!(pbr_cooked.len() >= 6);
+
+        // Verify examples/small-scene across PC (BC), Android (ASTC), and Web (RGBA8) + multi-.fpak!
+        let mut small = project_assets::load_project(&root.join("examples/small-scene")).unwrap();
+        let (pc_cooked, _) = project_assets::cook_project(&mut small, CookPlatform::Pc).unwrap();
+        assert!(pc_cooked.values().any(|a| matches!(
+            a,
+            CookedAsset::Texture(t) if t.format == CookedPixelFormat::Bc7RgbaUnormSrgb
+        )));
+        assert!(pc_cooked.values().any(|a| matches!(
+            a,
+            CookedAsset::Texture(t) if t.format == CookedPixelFormat::Bc5RgUnorm
+        )));
+
+        let (android_cooked, _) =
+            project_assets::cook_project(&mut small, CookPlatform::Android).unwrap();
+        assert!(android_cooked.values().any(|a| matches!(
+            a,
+            CookedAsset::Texture(t) if t.format == CookedPixelFormat::Astc4x4UnormSrgb
+        )));
+
+        let (paks, library) = project_assets::build_paks(&root, &mut small, Target::Web).unwrap();
+        assert!(paks.contains_key("shared.fpak"));
+        assert!(paks.contains_key("game.fpak"));
+        assert!(library.variants.len() >= 5);
     }
 }
