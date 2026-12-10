@@ -5,7 +5,10 @@ use std::{
     sync::Arc,
 };
 pub mod assets;
+pub mod cooked;
+pub mod mount;
 pub mod shader;
+pub mod uid;
 
 use assets::RenderAssets;
 pub const PACKAGE_MAGIC: &[u8; 8] = b"FLXPACK1";

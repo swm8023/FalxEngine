@@ -19,10 +19,10 @@
 
 **Acceptance:** `AssetUid` (128-bit UUID) 与逻辑 `PackagePath`（含复合资产点号子路径如 `/assets/arts/hero.body` 和 `/engine/...`）具备完整校验与编解码；Mesh/Texture/IBL/Material/ShaderLib/Animation/Scene 七类运行资源可独立二进制编码并携带依赖图；`FileLoader` 支持 `.fpak` v3 与按优先级挂载多个 `.fpak` 或内存/目录缓存源，按拓扑依赖顺序加载且高优先级覆盖低优先级条目。
 
-- [ ] **Step 1:** 在 `engine/runtime/fileloader/` 新增失败单测，覆盖 `AssetUid` 解析与确定性派生、`PackagePath` 合法性与子路径解析、七类运行资源编解码往返、`.fpak` v3 多条目依赖拓扑排序，以及双 `.fpak` 优先级挂载覆盖行为；运行 `cargo test -p falx-runtime fileloader` 确认 RED。
-- [ ] **Step 2:** 实现 `uid.rs`（`AssetUid`、`PackagePath`、`ResourceKind`、`AssetIndex`）与 `cooked.rs`（`MeshAsset`、`SubMesh`、`TextureAsset`、`CookedPixelFormat`、`SamplerConfig`、`IblAsset`、`MaterialAsset`、`AnimationClipAsset`、`SceneAsset`、`SceneEntityData`、`ComponentData`）。
-- [ ] **Step 3:** 升级 `fileloader.rs` 与 `mount.rs` 实现 `.fpak` v3 编解码（带 `PackagePath -> AssetUid` 清单区、每条目 `AssetUid`/`ResourceKind`/`content_hash`/`dependencies`、放宽单条目上限至 128 MiB）及多源优先挂载表 `MultiMountLoader`；在 `filesystem.rs` 扩展目录枚举/删除/写入支持。
-- [ ] **Step 4:** 运行 `cargo test -p falx-runtime --locked` 确认全部 GREEN 且无 clippy 警告，提交 Task 1 的 `git-workflow checkpoint`。
+- [x] **Step 1:** 在 `engine/runtime/fileloader/` 新增失败单测，覆盖 `AssetUid` 解析与确定性派生、`PackagePath` 合法性与子路径解析、七类运行资源编解码往返、`.fpak` v3 多条目依赖拓扑排序，以及双 `.fpak` 优先级挂载覆盖行为；运行 `cargo test -p falx-runtime fileloader` 确认 RED。
+- [x] **Step 2:** 实现 `uid.rs`（`AssetUid`、`PackagePath`、`ResourceKind`、`AssetIndex`）与 `cooked.rs`（`MeshAsset`、`SubMesh`、`TextureAsset`、`CookedPixelFormat`、`SamplerConfig`、`IblAsset`、`MaterialAsset`、`AnimationClipAsset`、`SceneAsset`、`SceneEntityData`、`ComponentData`）。
+- [x] **Step 3:** 升级 `fileloader.rs` 与 `mount.rs` 实现 `.fpak` v3 编解码（带 `PackagePath -> AssetUid` 清单区、每条目 `AssetUid`/`ResourceKind`/`content_hash`/`dependencies`、放宽单条目上限至 128 MiB）及多源优先挂载表 `MultiMountLoader`；在 `filesystem.rs` 扩展目录枚举/删除/写入支持。
+- [x] **Step 4:** 运行 `cargo test -p falx-runtime --locked` 确认全部 GREEN 且无 clippy 警告，提交 Task 1 的 `git-workflow checkpoint`。
 
 ---
 

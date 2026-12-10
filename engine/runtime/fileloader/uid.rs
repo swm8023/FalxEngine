@@ -1,0 +1,399 @@
+use crate::foundation::{Error, Result, binary::sha256, ensure};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::{collections::BTreeMap, fmt};
+
+pub const MAX_PACKAGE_PATH: usize = 512;
+
+/// 128-bit stable asset identifier stored inside TOML/.meta authoring files and `.fpak` v3 indices.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct AssetUid(pub [u8; 16]);
+
+impl AssetUid {
+    pub const NIL: Self = Self([0; 16]);
+
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    pub fn is_nil(&self) -> bool {
+        self.0 == [0; 16]
+    }
+
+    /// Deterministically derives an RFC-4122 v5-like UUID from a namespace and logical name.
+    pub fn deterministic(namespace: &str, name: &str) -> Self {
+        let mut input = Vec::with_capacity(namespace.len() + name.len() + 1);
+        input.extend_from_slice(namespace.as_bytes());
+        input.push(0);
+        input.extend_from_slice(name.as_bytes());
+        let digest = sha256(&input);
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        bytes[6] = (bytes[6] & 0x0f) | 0x50;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Self(bytes)
+    }
+
+    /// Generates an RFC-4122 v4-like UUID from caller-provided entropy.
+    pub fn generate(seed: u64, counter: u64) -> Self {
+        let mut input = [0_u8; 24];
+        input[..8].copy_from_slice(&seed.to_le_bytes());
+        input[8..16].copy_from_slice(&counter.to_le_bytes());
+        input[16..24].copy_from_slice(b"FLXUID04");
+        let digest = sha256(&input);
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Self(bytes)
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        let raw = s.as_bytes();
+        ensure(
+            raw.len() == 36
+                && raw[8] == b'-'
+                && raw[13] == b'-'
+                && raw[18] == b'-'
+                && raw[23] == b'-',
+            "invalid AssetUid format",
+        )?;
+        let hex_digit = |b: u8| -> Result<u8> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => Err(Error("invalid hex digit in AssetUid".into())),
+            }
+        };
+        let mut out = [0_u8; 16];
+        let mut byte_idx = 0;
+        let mut i = 0;
+        while i < 36 {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                i += 1;
+                continue;
+            }
+            let hi = hex_digit(raw[i])?;
+            let lo = hex_digit(raw[i + 1])?;
+            out[byte_idx] = (hi << 4) | lo;
+            byte_idx += 1;
+            i += 2;
+        }
+        Ok(Self(out))
+    }
+
+    pub fn to_canonical(&self) -> String {
+        format!("{self}")
+    }
+}
+
+impl fmt::Display for AssetUid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let b = &self.0;
+        write!(
+            f,
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            b[4],
+            b[5],
+            b[6],
+            b[7],
+            b[8],
+            b[9],
+            b[10],
+            b[11],
+            b[12],
+            b[13],
+            b[14],
+            b[15]
+        )
+    }
+}
+
+impl fmt::Debug for AssetUid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AssetUid({self})")
+    }
+}
+
+impl Serialize for AssetUid {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_canonical())
+    }
+}
+
+impl<'de> Deserialize<'de> for AssetUid {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        AssetUid::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Well-known deterministic UIDs for built-in `/engine/...` assets.
+pub mod builtin_uids {
+    use super::AssetUid;
+
+    pub fn lit_shader() -> AssetUid {
+        AssetUid::deterministic("falx.engine", "/engine/shaders/lit")
+    }
+    pub fn shadow_shader() -> AssetUid {
+        AssetUid::deterministic("falx.engine", "/engine/shaders/shadow")
+    }
+    pub fn skybox_shader() -> AssetUid {
+        AssetUid::deterministic("falx.engine", "/engine/shaders/skybox")
+    }
+    pub fn tone_map_shader() -> AssetUid {
+        AssetUid::deterministic("falx.engine", "/engine/shaders/tone-map")
+    }
+    pub fn default_material() -> AssetUid {
+        AssetUid::deterministic("falx.engine", "/engine/materials/default")
+    }
+    pub fn cube_mesh() -> AssetUid {
+        AssetUid::deterministic("falx.engine", "/engine/meshes/cube")
+    }
+    pub fn plane_mesh() -> AssetUid {
+        AssetUid::deterministic("falx.engine", "/engine/meshes/plane")
+    }
+    pub fn sphere_mesh() -> AssetUid {
+        AssetUid::deterministic("falx.engine", "/engine/meshes/sphere")
+    }
+}
+
+/// Validated logical package path: `/assets/arts/hero` or `/assets/arts/hero.body` or `/engine/...`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PackagePath(String);
+
+impl PackagePath {
+    pub fn parse(raw: &str) -> Result<Self> {
+        ensure(
+            !raw.is_empty() && raw.len() <= MAX_PACKAGE_PATH,
+            "invalid package path length",
+        )?;
+        ensure(
+            raw.starts_with("/assets/") || raw.starts_with("/engine/"),
+            "package path must start with /assets/ or /engine/",
+        )?;
+        ensure(
+            !raw.contains(['\\', ':', '\0', ' ', '\t', '\r', '\n']),
+            "package path contains illegal characters",
+        )?;
+        let rest = &raw[1..];
+        let segments: Vec<&str> = rest.split('/').collect();
+        ensure(segments.len() >= 2, "package path missing asset name")?;
+        for (idx, seg) in segments.iter().enumerate() {
+            ensure(
+                !seg.is_empty() && *seg != "." && *seg != "..",
+                "invalid package path segment",
+            )?;
+            let is_last = idx + 1 == segments.len();
+            if !is_last {
+                ensure(
+                    !seg.contains('.'),
+                    "directory segments in package path must not contain dots",
+                )?;
+            } else if let Some((main, sub)) = seg.split_once('.') {
+                ensure(
+                    !main.is_empty() && !sub.is_empty() && !sub.contains('.'),
+                    "invalid sub-asset syntax in package path",
+                )?;
+            }
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_engine(&self) -> bool {
+        self.0.starts_with("/engine/")
+    }
+
+    pub fn is_assets(&self) -> bool {
+        self.0.starts_with("/assets/")
+    }
+
+    pub fn main_path(&self) -> &str {
+        match self.0.rsplit_once('/') {
+            Some((prefix, last)) => match last.split_once('.') {
+                Some((main, _)) => &self.0[..prefix.len() + 1 + main.len()],
+                None => &self.0,
+            },
+            None => &self.0,
+        }
+    }
+
+    pub fn sub_name(&self) -> Option<&str> {
+        let (_, last) = self.0.rsplit_once('/')?;
+        let (_, sub) = last.split_once('.')?;
+        Some(sub)
+    }
+
+    pub fn with_sub(&self, sub: &str) -> Result<Self> {
+        ensure(
+            self.sub_name().is_none(),
+            "cannot append sub-asset to existing sub-asset path",
+        )?;
+        Self::parse(&format!("{}.{sub}", self.0))
+    }
+}
+
+impl fmt::Display for PackagePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Independent typed runtime resource kinds stored in `.falx/cache/` and `.fpak` v3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum ResourceKind {
+    Scene = 1,
+    Mesh = 2,
+    Texture = 3,
+    Ibl = 4,
+    Material = 5,
+    ShaderLibrary = 6,
+    AnimationClip = 7,
+}
+
+impl ResourceKind {
+    pub fn from_u32(v: u32) -> Result<Self> {
+        match v {
+            1 => Ok(Self::Scene),
+            2 => Ok(Self::Mesh),
+            3 => Ok(Self::Texture),
+            4 => Ok(Self::Ibl),
+            5 => Ok(Self::Material),
+            6 => Ok(Self::ShaderLibrary),
+            7 => Ok(Self::AnimationClip),
+            _ => Err(Error(format!("unknown resource kind {v}"))),
+        }
+    }
+}
+
+/// Bidirectional index between logical `PackagePath` and stable `AssetUid`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AssetIndex {
+    pub path_to_uid: BTreeMap<String, AssetUid>,
+    pub uid_to_path: BTreeMap<AssetUid, String>,
+    pub uid_to_kind: BTreeMap<AssetUid, ResourceKind>,
+}
+
+impl AssetIndex {
+    pub fn insert(&mut self, path: PackagePath, uid: AssetUid, kind: ResourceKind) -> Result<()> {
+        ensure(!uid.is_nil(), "AssetUid must not be nil")?;
+        if let Some(existing) = self.path_to_uid.get(path.as_str()) {
+            ensure(
+                *existing == uid,
+                &format!("package path collision at {path}"),
+            )?;
+        }
+        if let Some(old_path) = self.uid_to_path.insert(uid, path.as_str().to_owned())
+            && old_path != path.as_str()
+        {
+            self.path_to_uid.remove(&old_path);
+        }
+        self.path_to_uid.insert(path.as_str().to_owned(), uid);
+        self.uid_to_kind.insert(uid, kind);
+        Ok(())
+    }
+
+    pub fn resolve_path(&self, path: &str) -> Option<AssetUid> {
+        self.path_to_uid.get(path).copied()
+    }
+
+    pub fn resolve_uid(&self, uid: AssetUid) -> Option<&str> {
+        self.uid_to_path.get(&uid).map(String::as_str)
+    }
+
+    pub fn kind(&self, uid: AssetUid) -> Option<ResourceKind> {
+        self.uid_to_kind.get(&uid).copied()
+    }
+
+    pub fn remove_uid(&mut self, uid: AssetUid) {
+        if let Some(path) = self.uid_to_path.remove(&uid) {
+            self.path_to_uid.remove(&path);
+        }
+        self.uid_to_kind.remove(&uid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uid_roundtrip_and_deterministic_generation() {
+        let a = AssetUid::deterministic("falx.test", "/assets/arts/hero");
+        let b = AssetUid::deterministic("falx.test", "/assets/arts/hero");
+        let c = AssetUid::deterministic("falx.test", "/assets/arts/hero.body");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(!a.is_nil());
+        let parsed = AssetUid::parse(&a.to_canonical()).unwrap();
+        assert_eq!(parsed, a);
+        assert!(AssetUid::parse("not-a-uuid").is_err());
+    }
+
+    #[test]
+    fn package_path_validates_roots_and_dot_subassets() {
+        let main = PackagePath::parse("/assets/arts/hero").unwrap();
+        assert!(main.is_assets());
+        assert_eq!(main.main_path(), "/assets/arts/hero");
+        assert_eq!(main.sub_name(), None);
+
+        let sub = main.with_sub("body").unwrap();
+        assert_eq!(sub.as_str(), "/assets/arts/hero.body");
+        assert_eq!(sub.main_path(), "/assets/arts/hero");
+        assert_eq!(sub.sub_name(), Some("body"));
+
+        assert!(PackagePath::parse("/engine/shaders/lit").unwrap().is_engine());
+        assert!(PackagePath::parse("assets/arts/hero").is_err());
+        assert!(PackagePath::parse("/assets/a.b/hero").is_err());
+        assert!(PackagePath::parse("/assets/arts/hero.a.b").is_err());
+        assert!(PackagePath::parse("/assets/../secret").is_err());
+        assert!(sub.with_sub("nested").is_err());
+    }
+
+    #[test]
+    fn asset_index_detects_path_collisions_and_supports_rename() {
+        let mut index = AssetIndex::default();
+        let u1 = AssetUid::deterministic("t", "1");
+        let u2 = AssetUid::deterministic("t", "2");
+        index
+            .insert(
+                PackagePath::parse("/assets/arts/brick").unwrap(),
+                u1,
+                ResourceKind::Texture,
+            )
+            .unwrap();
+        assert!(
+            index
+                .insert(
+                    PackagePath::parse("/assets/arts/brick").unwrap(),
+                    u2,
+                    ResourceKind::Texture,
+                )
+                .is_err()
+        );
+        // Moving/renaming u1 updates reverse & forward maps cleanly.
+        index
+            .insert(
+                PackagePath::parse("/assets/env/brick_albedo").unwrap(),
+                u1,
+                ResourceKind::Texture,
+            )
+            .unwrap();
+        assert_eq!(index.resolve_path("/assets/arts/brick"), None);
+        assert_eq!(index.resolve_path("/assets/env/brick_albedo"), Some(u1));
+        assert_eq!(index.resolve_uid(u1), Some("/assets/env/brick_albedo"));
+    }
+}
