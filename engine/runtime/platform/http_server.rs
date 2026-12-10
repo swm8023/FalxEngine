@@ -15,7 +15,7 @@ use std::{
 };
 
 const MAX_HEADERS: usize = 16 * 1024;
-const MAX_POST_BODY: usize = 16 * 1024 * 1024;
+const MAX_POST_BODY: usize = 64 * 1024 * 1024;
 struct Request {
     method: String,
     target: String,

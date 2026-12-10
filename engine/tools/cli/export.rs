@@ -1,7 +1,10 @@
 use crate::{Result, android_build, project_assets, shader_build, web_build};
-use falx_editor::project::Project;
+use falx_build::meta::CookPlatform;
+use falx_editor::project::DirectoryProject;
 use falx_runtime::{
-    fileloader::{ANDROID_PACKAGE_TARGET, PC_VULKAN_PACKAGE_TARGET},
+    fileloader::{
+        ANDROID_PACKAGE_TARGET, DX12_PACKAGE_TARGET, PC_VULKAN_PACKAGE_TARGET, WEB_PACKAGE_TARGET,
+    },
     platform::http_server::PostResponse,
     rhi::gfx::Shader,
 };
@@ -51,10 +54,18 @@ impl Target {
         }
     }
 
-    fn package_id(self) -> u32 {
+    pub fn cook_platform(self) -> CookPlatform {
         match self {
-            Self::Web => 1,
-            Self::Dx12 => 2,
+            Self::Web => CookPlatform::Web,
+            Self::Dx12 | Self::Vulkan => CookPlatform::Pc,
+            Self::Android => CookPlatform::Android,
+        }
+    }
+
+    pub fn package_id(self) -> u32 {
+        match self {
+            Self::Web => WEB_PACKAGE_TARGET,
+            Self::Dx12 => DX12_PACKAGE_TARGET,
             Self::Vulkan => PC_VULKAN_PACKAGE_TARGET,
             Self::Android => ANDROID_PACKAGE_TARGET,
         }
@@ -84,8 +95,6 @@ impl Staging {
         let parent = root.join("target/falx-export");
         fs::create_dir_all(&parent)?;
         let canonical_parent = parent.canonicalize()?;
-        // Native Cargo targets are reused across exports. Hold the lock until the executable
-        // or library has been copied into its package, including when a CLI and the editor export.
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -140,14 +149,14 @@ fn add_files(zip: &mut ZipWriter<Cursor<Vec<u8>>>, root: &Path, directory: &Path
     Ok(())
 }
 
-pub fn bundle(root: &Path, target: Target, project: &Project) -> Result<Vec<u8>> {
+pub fn bundle(root: &Path, target: Target, project: &mut DirectoryProject) -> Result<Vec<u8>> {
     let staging = Staging::new(root)?;
     if target == Target::Android {
         return android_build::bundle(root, &staging.directory, project);
     }
     let player = staging.directory.join("player");
     fs::create_dir(&player)?;
-    let library = project_assets::library(root, project, target.shader_target())?;
+    let (paks, library) = project_assets::build_paks(root, project, target)?;
     match target {
         Target::Web => web_build::player(root, &player)?,
         Target::Dx12 | Target::Vulkan => {
@@ -165,27 +174,26 @@ pub fn bundle(root: &Path, target: Target, project: &Project) -> Result<Vec<u8>>
                 )?;
                 web_build::NativeShaders::Dxil(&directory)
             } else {
-                shader_build::compile_vulkan(root, &directory, &Shader::ALL)?;
+                shader_build::compile_vulkan(root, &directory, &[Shader::TextureCheck])?;
                 fs::write(
                     directory.join("compute-check.spv"),
                     project_assets::verification_shader(root, target.shader_target())?,
                 )?;
                 web_build::NativeShaders::Spirv(&directory)
             };
-            if project.scene.assets.is_some() {
-                fs::write(directory.join("shaders.fshader"), library.encode()?)?;
-            }
+            fs::write(directory.join("shaders.fshader"), library.encode()?)?;
             let path =
                 web_build::cargo(root, "falx-native", "x86_64-pc-windows-msvc", Some(natives))?;
             fs::copy(path.join("falx-native.exe"), player.join("FalxGame.exe"))?;
         }
         Target::Android => unreachable!("Android uses the APK bundler"),
     }
-    let scene =
-        project_assets::platform_scene(project, (target == Target::Web).then_some(&library))?;
+    for (pak_name, pak_bytes) in &paks {
+        fs::write(player.join(pak_name), pak_bytes)?;
+    }
     fs::write(
-        player.join("game.fpak"),
-        falx_build::build_package(&scene, target.package_id())?,
+        player.join("paks.json"),
+        project_assets::paks_manifest_json(&paks),
     )?;
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     add_files(&mut zip, &player, &player)?;
@@ -232,17 +240,17 @@ pub fn request(root: &Path, route: &str, bytes: &[u8]) -> PostResponse {
         Ok(target) => target,
         Err(error) => return diagnostic(400, error),
     };
-    let project = match Project::decode(bytes) {
+    let mut project = match DirectoryProject::from_zip_bytes(bytes) {
         Ok(project) => project,
         Err(error) => {
-            return diagnostic(400, format!("invalid {} project: {error}", target.name()));
+            return diagnostic(400, format!("invalid {} project zip: {error}", target.name()));
         }
     };
     static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Ok(_guard) = BUILD.try_lock() else {
         return diagnostic(503, "another export is in progress");
     };
-    match bundle(root, target, &project) {
+    match bundle(root, target, &mut project) {
         Ok(body) => PostResponse {
             status: 200,
             content_type: target.content_type(),

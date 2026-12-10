@@ -18,7 +18,15 @@ try {
     status.textContent = message; status.style.color = error ? "#ffb4ac" : "#d6dde8";
   });
   orbitControls(document.querySelector("canvas"), engine);
-  engine.load(new URL("./", location.href).href);
+  let paks = ["game.fpak"];
+  try {
+    const resp = await fetch(new URL("./paks.json", location.href));
+    if (resp.ok) {
+      const list = await resp.json();
+      if (Array.isArray(list) && list.length > 0) paks = list;
+    }
+  } catch {}
+  engine.load(new URL("./", location.href).href, paks.join(","));
   const timer = setInterval(() => {
     if (engine.exports.engine_status() === 2) { status.textContent = ""; clearInterval(timer); }
     if (engine.exports.engine_status() === -1) clearInterval(timer);

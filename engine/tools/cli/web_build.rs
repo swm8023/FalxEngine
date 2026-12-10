@@ -1,4 +1,4 @@
-use crate::{Result, shader_build};
+use crate::{Result, project_assets, shader_build};
 use falx_runtime::rhi::gfx::Shader;
 use std::{
     fs,
@@ -72,8 +72,11 @@ fn wasm(root: &Path, output: &Path, package: &str, name: &str) -> Result<()> {
 }
 
 fn copy(root: &Path, output: &Path, name: &str, from: &str) -> Result<()> {
-    fs::copy(root.join(from), output.join(name))
-        .map_err(|e| format!("could not assemble {name}: {e}"))?;
+    let dest = output.join(name);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(root.join(from), dest).map_err(|e| format!("could not assemble {name}: {e}"))?;
     Ok(())
 }
 
@@ -86,16 +89,14 @@ fn browser_host(root: &Path, output: &Path) -> Result<()> {
             &format!("engine/launchers/web/host/{name}"),
         )?;
     }
-    for shader in Shader::ALL {
-        let stem = shader.file_stem();
-        fs::write(
-            output.join(format!("{stem}.wgsl")),
-            shader_build::builtin_wgsl(root, stem)?,
-        )?;
-    }
+    let check_stem = Shader::TextureCheck.file_stem();
+    fs::write(
+        output.join(format!("{check_stem}.wgsl")),
+        shader_build::builtin_wgsl(root, check_stem)?,
+    )?;
     fs::write(
         output.join("compute-check.wgsl"),
-        crate::project_assets::verification_shader(root, shader_build::ShaderTarget::Web)?,
+        project_assets::verification_shader(root, shader_build::ShaderTarget::Web)?,
     )?;
     Ok(())
 }
@@ -108,6 +109,21 @@ pub fn editor(root: &Path) -> Result<()> {
     for name in ["index.html", "editor.css", "editor.js", "zip.js"] {
         copy(root, &output, name, &format!("engine/editor/ui/{name}"))?;
     }
+    for module in [
+        "modules/storage.js",
+        "modules/content-browser.js",
+        "modules/asset-tabs.js",
+        "modules/inspector.js",
+    ] {
+        copy(
+            root,
+            &output,
+            module,
+            &format!("engine/editor/ui/{module}"),
+        )?;
+    }
+    let shader_lib = project_assets::editor_shader_library(root)?;
+    fs::write(output.join("shaders.fshader"), shader_lib.encode()?)?;
     println!("Editor built at {}", output.display());
     Ok(())
 }

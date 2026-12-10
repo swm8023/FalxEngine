@@ -14,11 +14,10 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
   const wasmUrl = new URL(bindingsUrl.replace(/\.js$/, "_bg.wasm"), import.meta.url);
   wasm = await exports.default({ module_or_path: wasmUrl });
   const verify = new URL(location.href).searchParams.get("verifyGpu") === "1";
-  const primitive = await shader("primitive.wgsl");
   const verification = verify ? await shader("texture-check.wgsl") : undefined;
   const computeVerification = verify ? await shader("compute-check.wgsl") : undefined;
   try {
-    canvas.dataset.backend = await exports.engine_init(canvas, primitive, verification, computeVerification);
+    canvas.dataset.backend = await exports.engine_init(canvas, "", verification, computeVerification);
     if (verify) canvas.dataset.gpuVerification = "passed";
   } catch (error) {
     throw new Error(String(error));

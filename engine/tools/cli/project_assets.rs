@@ -1,82 +1,34 @@
 use crate::{
     Result,
+    export::Target,
     shader_build::{self, ShaderTarget},
 };
-use falx_editor::project::{MAX_PROJECT_BYTES, Project};
-use falx_runtime::{
-    fileloader::{
-        ObjectData, SceneData,
-        assets::{MAX_FILES, MaterialData, RenderAssets, TextureData, valid_asset_path},
-        shader::{ShaderArtifact, ShaderLibrary, ShaderRequest},
-    },
-    foundation::{CameraPose, Transform},
+use falx_build::{
+    cook::{CookStats, LazyCooker},
+    meta::CookPlatform,
+    pak::build_paks_v3,
+    project::MaterialToml,
 };
-use serde::Deserialize;
+use falx_editor::project::DirectoryProject;
+const MAX_PROJECT_BYTES: usize = 256 * 1024 * 1024;
+use falx_runtime::fileloader::{
+    cooked::{AlphaMode, CookedAsset},
+    shader::{ShaderArtifact, ShaderLibrary, ShaderRequest, VariantValue},
+    uid::{AssetUid, ResourceKind},
+};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
-    io::{Cursor, Read},
+    io::Read,
     path::Path,
-    sync::Arc,
 };
 
 pub const LIT: &str = "engine/lit.shader.toml";
-const TONE_MAP: &str = "engine/tone-map.shader.toml";
+pub const SHADOW: &str = "engine/shadow.shader.toml";
+pub const SKYBOX: &str = "engine/skybox.shader.toml";
+pub const TONE_MAP: &str = "engine/tone-map.shader.toml";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SceneSource {
-    name: String,
-    #[serde(default)]
-    camera: CameraSource,
-    #[serde(default)]
-    objects: Vec<ObjectSource>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CameraSource {
-    eye: Option<[f32; 3]>,
-    look_at: Option<[f32; 3]>,
-    fov_y: Option<f32>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Primitive {
-    Cube,
-    Plane,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ObjectSource {
-    id: u32,
-    name: String,
-    primitive: Primitive,
-    position: Option<[f32; 3]>,
-    rotation: Option<[f32; 3]>,
-    scale: Option<[f32; 3]>,
-    color: Option<[f32; 4]>,
-    material: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MaterialSource {
-    shader: String,
-    base_color: Option<[f32; 4]>,
-    metallic: Option<f32>,
-    roughness: Option<f32>,
-    base_color_texture: Option<String>,
-}
-
-fn parse<T: serde::de::DeserializeOwned>(path: &str, bytes: &[u8]) -> Result<T> {
-    let source = std::str::from_utf8(bytes).map_err(|e| format!("{path}: {e}"))?;
-    toml::from_str(source).map_err(|e| format!("{path}: {e}").into())
-}
-
-fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)?
         .take(limit as u64 + 1)
@@ -87,104 +39,221 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn sources(directory: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut pending = vec![directory.to_owned()];
-    let mut visited = HashSet::from([directory.to_owned()]);
+fn collect_directory_files(directory: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+    let root = directory.canonicalize()?;
+    let mut pending = vec![root.clone()];
+    let mut visited = HashSet::from([root.clone()]);
     let mut files = BTreeMap::new();
     let mut remaining = MAX_PROJECT_BYTES;
-    while let Some(path) = pending.pop() {
-        for item in fs::read_dir(path)? {
+    while let Some(dir) = pending.pop() {
+        for item in fs::read_dir(&dir)? {
             let item = item?;
-            let name = item.file_name();
-            if name.to_string_lossy().starts_with('.') {
+            let fname = item.file_name();
+            let name_lossy = fname.to_string_lossy();
+            let path = item.path();
+            let rel = path
+                .strip_prefix(&root)?
+                .to_str()
+                .ok_or("non UTF-8 project path")?
+                .replace('\\', "/");
+            // Ignore root scripts/ directory (reserved for future scripting) and hidden OS files other than .falx/.
+            if rel == "scripts" || rel.starts_with("scripts/") {
+                continue;
+            }
+            if name_lossy.starts_with('.') && rel != ".falx" && !rel.starts_with(".falx/") {
                 continue;
             }
             let kind = item.file_type()?;
-            let path = item.path();
             if kind.is_dir() {
-                // Junctions and symbolic links may point outside the project.
                 let canonical = path.canonicalize()?;
-                if canonical.starts_with(directory) && visited.insert(canonical) {
+                if canonical.starts_with(&root) && visited.insert(canonical) {
                     pending.push(path);
                 }
             } else if kind.is_file() {
-                let name = path
-                    .strip_prefix(directory)?
-                    .to_str()
-                    .ok_or("non UTF-8 asset path")?
-                    .replace('\\', "/");
-                if [".wesl", ".shader.toml", ".material.toml", ".png"]
-                    .iter()
-                    .any(|suffix| name.ends_with(suffix))
-                {
-                    if files.len() >= MAX_FILES || !valid_asset_path(&name) {
-                        return Err(format!("invalid or excessive project source {name}").into());
-                    }
-                    let bytes = read(&path, remaining)?;
-                    remaining -= bytes.len();
-                    files.insert(name, bytes);
-                }
+                let bytes = read_bounded(&path, remaining)?;
+                remaining -= bytes.len();
+                files.insert(rel, bytes);
             }
         }
     }
     Ok(files)
 }
 
-fn decode_png(bytes: &[u8]) -> Result<TextureData> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    decoder.set_limits(png::Limits {
-        bytes: MAX_PROJECT_BYTES,
-    });
-    let mut reader = decoder.read_info()?;
-    let length = TextureData::byte_len(reader.info().width, reader.info().height)?;
-    let mut buffer = vec![
-        0;
-        reader
-            .output_buffer_size()
-            .ok_or("invalid PNG output size")?
-    ];
-    let info = reader.next_frame(&mut buffer)?;
-    let bytes = &buffer[..info.buffer_size()];
-    let mut rgba = Vec::with_capacity(length);
-    match info.color_type {
-        png::ColorType::Rgba => rgba.extend_from_slice(bytes),
-        png::ColorType::Rgb => {
-            for pixel in bytes.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-            }
+/// Loads a `DirectoryProject` from either a project directory on disk (containing `project.toml`)
+/// or a project `.zip` archive.
+pub fn load_project(path: &Path) -> Result<DirectoryProject> {
+    if path.is_dir() {
+        if !path.join("project.toml").is_file() {
+            return Err(format!(
+                "project directory {} is missing project.toml",
+                path.display()
+            )
+            .into());
         }
-        png::ColorType::Grayscale => {
-            for gray in bytes {
-                rgba.extend_from_slice(&[*gray, *gray, *gray, 255]);
-            }
+        let files = collect_directory_files(path)?;
+        Ok(DirectoryProject::from_files(files)?)
+    } else if path.is_file() {
+        let bytes = read_bounded(path, MAX_PROJECT_BYTES)?;
+        if bytes.starts_with(b"PK\x03\x04") {
+            Ok(DirectoryProject::from_zip_bytes(&bytes)?)
+        } else {
+            Err(format!(
+                "{} is not a Falx directory project or ZIP archive (legacy project.falx was removed)",
+                path.display()
+            )
+            .into())
         }
-        png::ColorType::GrayscaleAlpha => {
-            for pixel in bytes.as_chunks::<2>().0 {
-                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
-            }
-        }
-        png::ColorType::Indexed => return Err("PNG palette could not be expanded".into()),
+    } else {
+        Err(format!("project path not found: {}", path.display()).into())
     }
-    Ok(TextureData {
-        width: info.width,
-        height: info.height,
-        rgba,
-    })
 }
 
-pub fn library(root: &Path, project: &Project, target: ShaderTarget) -> Result<ShaderLibrary> {
-    let Some(assets) = &project.scene.assets else {
-        return Ok(ShaderLibrary::default());
-    };
-    let mut requests = vec![ShaderRequest::new(LIT), ShaderRequest::new(TONE_MAP)];
-    for material in assets.object_materials.values() {
-        let data = &assets.materials[material];
-        let request = shader_build::material_request(root, &project.sources, data)
-            .map_err(|error| format!("{material}: {error}"))?;
-        requests.push(request);
+/// Flushes generated `.meta`, `.falx/registry.json`, `.falx/manifest.json`, and `.falx/cache/`
+/// files back to the on-disk project directory so subsequent runs hit the lazy derived cache.
+pub fn sync_derived_to_disk(directory: &Path, project: &DirectoryProject) -> Result<()> {
+    if !directory.is_dir() {
+        return Ok(());
     }
-    shader_build::build_assets(root, &project.sources, &requests, target)
+    for (rel, bytes) in &project.files {
+        if rel.starts_with(".falx/") || rel.ends_with(".meta") {
+            let full = directory.join(rel);
+            if full.is_file() && fs::read(&full).ok().as_deref() == Some(bytes.as_slice()) {
+                continue;
+            }
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(full, bytes)?;
+        }
+    }
+    let manifest_path = directory.join(".falx/manifest.json");
+    if let Some(parent) = manifest_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(manifest_path, project.http_manifest_json()?)?;
+    Ok(())
+}
+
+fn lit_request(use_base_color_texture: bool, use_alpha_mask: bool) -> ShaderRequest {
+    let mut req = ShaderRequest::new(LIT);
+    req.material.insert(
+        "USE_BASE_COLOR_TEXTURE".into(),
+        VariantValue::Bool(use_base_color_texture),
+    );
+    req.material
+        .insert("USE_ALPHA_MASK".into(), VariantValue::Bool(use_alpha_mask));
+    req
+}
+
+/// Builds the built-in Web shader library embedded alongside the browser editor (`dist/editor/shaders.fshader`).
+pub fn editor_shader_library(root: &Path) -> Result<ShaderLibrary> {
+    let requests = vec![
+        lit_request(false, false),
+        lit_request(true, false),
+        lit_request(false, true),
+        lit_request(true, true),
+        ShaderRequest::new(SHADOW),
+        ShaderRequest::new(SKYBOX),
+        ShaderRequest::new(TONE_MAP),
+    ];
+    shader_build::build_assets(root, &BTreeMap::new(), &requests, ShaderTarget::Web)
+}
+
+/// Builds the minimal shader library required by `project` for `target`.
+pub fn project_shader_library(
+    root: &Path,
+    project: &DirectoryProject,
+    target: ShaderTarget,
+) -> Result<ShaderLibrary> {
+    let mut combos = BTreeSet::new();
+    combos.insert((false, false));
+
+    for (path, bytes) in &project.files {
+        if path.starts_with("assets/") && path.ends_with(".material.toml") {
+            let mat = MaterialToml::parse(path, bytes)?;
+            combos.insert((
+                mat.base_color_texture.is_some(),
+                mat.alpha_mode == AlphaMode::Mask,
+            ));
+        }
+    }
+    // Embedded glTF model materials may also use base color textures.
+    if project
+        .registry
+        .records
+        .values()
+        .any(|r| r.kind == ResourceKind::Material && r.source_file.ends_with(".glb"))
+    {
+        combos.insert((true, false));
+    }
+
+    let mut requests = Vec::new();
+    for (tex, mask) in combos {
+        requests.push(lit_request(tex, mask));
+    }
+    requests.push(ShaderRequest::new(SHADOW));
+    requests.push(ShaderRequest::new(SKYBOX));
+    requests.push(ShaderRequest::new(TONE_MAP));
+
+    let shader_sources: BTreeMap<String, Vec<u8>> = project
+        .files
+        .iter()
+        .filter(|(k, _)| k.ends_with(".wesl") || k.ends_with(".shader.toml"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    shader_build::build_assets(root, &shader_sources, &requests, target)
+}
+
+pub fn cook_project(
+    project: &mut DirectoryProject,
+    platform: CookPlatform,
+) -> Result<(BTreeMap<AssetUid, CookedAsset>, CookStats)> {
+    let entry = project.manifest.entry_scene;
+    let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
+    let cooked = cooker.cook_closure(&[entry], platform)?;
+    let stats = cooker.stats;
+    Ok((cooked, stats))
+}
+
+pub fn build_paks(
+    root: &Path,
+    project: &mut DirectoryProject,
+    target: Target,
+) -> Result<(BTreeMap<String, Vec<u8>>, ShaderLibrary)> {
+    let library = project_shader_library(root, project, target.shader_target())?;
+    let entry = project.manifest.entry_scene;
+    let settings = project.settings.clone();
+    let web_lib = (target == Target::Web).then_some(&library);
+    let paks = build_paks_v3(
+        &mut project.files,
+        &project.registry,
+        &[entry],
+        target.package_id(),
+        &settings,
+        web_lib,
+    )?;
+    Ok((paks, library))
+}
+
+pub fn paks_manifest_json(paks: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+    let mut out = String::from("[");
+    for (idx, name) in paks.keys().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for ch in name.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                other => out.push(other),
+            }
+        }
+        out.push('"');
+    }
+    out.push(']');
+    out.into_bytes()
 }
 
 pub fn verification_shader(root: &Path, target: ShaderTarget) -> Result<Vec<u8>> {
@@ -206,87 +275,4 @@ pub fn verification_shader(root: &Path, target: ShaderTarget) -> Result<Vec<u8>>
             Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect())
         }
     }
-}
-
-pub fn pack(root: &Path, directory: &Path) -> Result<Project> {
-    let directory = directory.canonicalize()?;
-    let mut files = sources(&directory)?;
-    let manifest = read(&directory.join("project.toml"), MAX_PROJECT_BYTES)?;
-    let description: SceneSource = parse("project.toml", &manifest)?;
-    files.insert("project.toml".into(), manifest);
-    let mut assets = RenderAssets::default();
-    let mut objects = Vec::with_capacity(description.objects.len());
-    for object in description.objects {
-        if let Some(path) = object.material {
-            if !assets.materials.contains_key(&path) {
-                let bytes = files
-                    .get(&path)
-                    .ok_or_else(|| format!("object {}: missing material {path}", object.id))?;
-                let material: MaterialSource = parse(&path, bytes)?;
-                if let Some(texture) = &material.base_color_texture
-                    && !assets.textures.contains_key(texture)
-                {
-                    let bytes = files
-                        .get(texture)
-                        .ok_or_else(|| format!("{path}: missing base_color_texture {texture}"))?;
-                    let data = decode_png(bytes).map_err(|error| format!("{texture}: {error}"))?;
-                    assets.textures.insert(texture.clone(), Arc::new(data));
-                }
-                let defaults = shader_build::material_defaults(root, &files, &material.shader)
-                    .map_err(|error| format!("{path}: {error}"))?;
-                let data = MaterialData {
-                    shader: material.shader,
-                    base_color: material.base_color.unwrap_or(defaults.base_color),
-                    metallic: material.metallic.unwrap_or(defaults.metallic),
-                    roughness: material.roughness.unwrap_or(defaults.roughness),
-                    base_color_texture: material.base_color_texture,
-                };
-                assets.materials.insert(path.clone(), data);
-            }
-            assets.object_materials.insert(object.id, path);
-        }
-        objects.push(ObjectData {
-            id: object.id,
-            primitive: match object.primitive {
-                Primitive::Cube => 0,
-                Primitive::Plane => 1,
-            },
-            name: object.name,
-            transform: Transform {
-                translation: object.position.unwrap_or_default(),
-                rotation: object.rotation.unwrap_or_default(),
-                scale: object.scale.unwrap_or([1.0; 3]),
-            },
-            color: object.color.unwrap_or([1.0; 4]),
-        });
-    }
-    let mut camera = CameraPose::default();
-    camera.eye = description.camera.eye.unwrap_or(camera.eye);
-    camera.look_at = description.camera.look_at.unwrap_or(camera.look_at);
-    camera.fov_y = description.camera.fov_y.unwrap_or(camera.fov_y);
-    let mut project = Project {
-        name: description.name,
-        scene: SceneData {
-            objects,
-            camera,
-            assets: Some(Arc::new(assets)),
-        },
-        sources: Arc::new(files),
-    };
-    project.scene.validate()?;
-    let shaders = library(root, &project, ShaderTarget::Web)?;
-    Arc::make_mut(project.scene.assets.as_mut().unwrap()).web_shaders = shaders.encode()?.into();
-    project.encode()?;
-    Ok(project)
-}
-
-pub fn platform_scene(project: &Project, library: Option<&ShaderLibrary>) -> Result<SceneData> {
-    let mut scene = project.scene.clone();
-    if let Some(assets) = &mut scene.assets {
-        Arc::make_mut(assets).web_shaders = match library {
-            Some(library) => library.encode()?.into(),
-            None => Arc::default(),
-        };
-    }
-    Ok(scene)
 }

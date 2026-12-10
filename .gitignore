@@ -3,5 +3,6 @@
 /dist/
 /node_modules/
 /.worktree/
+.falx/
 __pycache__/
 *.pyc

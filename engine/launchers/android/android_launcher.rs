@@ -3,20 +3,25 @@
 use android_activity::{AndroidApp, MainEvent, PollEvent, ndk::native_window::NativeWindow};
 use falx_runtime::{
     application::Application,
-    fileloader::{ANDROID_PACKAGE_TARGET, FileLoader, SceneData, shader::ShaderLibrary},
+    fileloader::{
+        ANDROID_PACKAGE_TARGET,
+        cooked::{CookedAsset, SceneAsset},
+        mount::{MultiMountLoader, PakMount},
+        shader::ShaderLibrary,
+        uid::{AssetUid, ResourceKind},
+    },
     filesystem::{MemoryFileSystem, ready},
     foundation::{Error, Result, log},
     render::{
         Frame,
-        graphics::SceneRenderer,
         pbr::{PbrRenderer, PbrShaders},
         render_frame,
     },
-    rhi::gfx::{Shader, ShaderCode, TrustedSpirv},
     wgpu_backend::{SurfaceTargetUnsafe, WgpuDevice, rwh},
 };
 use std::{
     collections::HashMap,
+    ffi::CString,
     io::Read,
     sync::{
         Arc,
@@ -30,17 +35,82 @@ use std::{
 include!(concat!(env!("OUT_DIR"), "/built_shaders.rs"));
 const FRAME_TIME: Duration = Duration::from_millis(16);
 
-fn load_scene(app: &AndroidApp) -> Result<SceneData> {
-    let name = "game.fpak";
-    let mut asset = app
-        .asset_manager()
-        .open(c"game.fpak")
-        .ok_or_else(|| Error("missing APK asset game.fpak".into()))?;
-    let mut bytes = Vec::new();
-    asset.read_to_end(&mut bytes)?;
-    let filesystem = MemoryFileSystem::from_file(name, bytes);
-    let mut loader = ready(FileLoader::open(filesystem, name, ANDROID_PACKAGE_TARGET))?;
-    Ok((*ready(loader.scene(1))?).clone())
+struct LoadedBundle {
+    entry_scene: SceneAsset,
+    assets: Vec<(AssetUid, Arc<CookedAsset>)>,
+}
+
+fn parse_paks_json(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let trimmed = text.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        for part in inner.split(',') {
+            let s = part.trim();
+            if let Some(unquoted) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                && !unquoted.is_empty()
+            {
+                out.push(unquoted.replace("\\\"", "\"").replace("\\\\", "\\"));
+            }
+        }
+    }
+    out
+}
+
+fn load_bundle(app: &AndroidApp) -> Result<LoadedBundle> {
+    let pak_names = if let Some(mut manifest) = app.asset_manager().open(c"paks.json") {
+        let mut text = String::new();
+        let _ = manifest.read_to_string(&mut text);
+        let parsed = parse_paks_json(&text);
+        if parsed.is_empty() {
+            vec!["game.fpak".to_owned()]
+        } else {
+            parsed
+        }
+    } else {
+        vec!["game.fpak".to_owned()]
+    };
+
+    let mut loader = MultiMountLoader::default();
+    let mut first_scene_uid = None;
+    for (idx, name) in pak_names.iter().enumerate() {
+        let c_name = CString::new(name.as_str())
+            .map_err(|_| Error(format!("invalid APK asset name {name}")))?;
+        let mut asset = app
+            .asset_manager()
+            .open(&c_name)
+            .ok_or_else(|| Error(format!("missing APK asset {name}")))?;
+        let mut bytes = Vec::new();
+        asset.read_to_end(&mut bytes)?;
+        let filesystem = MemoryFileSystem::from_file(name, bytes);
+        let mount = ready(PakMount::open(filesystem, name, ANDROID_PACKAGE_TARGET))?;
+        for (uid, meta) in mount.entries() {
+            if meta.kind == ResourceKind::Scene && first_scene_uid.is_none() {
+                first_scene_uid = Some(*uid);
+            }
+        }
+        loader.mount(idx as i32, Box::new(mount));
+    }
+
+    let scene_uid = first_scene_uid
+        .ok_or_else(|| Error("no scene entry found in APK .fpak assets".into()))?;
+    let mut loaded = ready(loader.load_with_deps(scene_uid))?;
+    let entry_scene = loaded
+        .iter()
+        .find_map(|(u, a)| {
+            if *u == scene_uid
+                && let CookedAsset::Scene(sc) = a.as_ref()
+            {
+                return Some(sc.clone());
+            }
+            None
+        })
+        .ok_or_else(|| Error("failed to decode entry scene from APK pak".into()))?;
+    loaded.retain(|(u, _)| *u != scene_uid);
+
+    Ok(LoadedBundle {
+        entry_scene,
+        assets: loaded,
+    })
 }
 
 struct Workers {
@@ -52,7 +122,7 @@ struct Workers {
 }
 
 impl Workers {
-    fn start(scene: SceneData) -> Result<Self> {
+    fn start(bundle: LoadedBundle) -> Result<Self> {
         let size = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (game_tx, game_rx) = sync_channel(1);
@@ -64,7 +134,8 @@ impl Workers {
                 .name("Falx Game".into())
                 .spawn(move || -> Result<()> {
                     let mut app = Application::default();
-                    app.load_scene(&scene, 1, 1)?;
+                    app.assets.load_cooked_batch(&bundle.assets);
+                    app.load_scene_asset(&bundle.entry_scene, 1, 1)?;
                     while !game_stop.load(Ordering::Acquire) {
                         let dimensions = game_size.load(Ordering::Acquire);
                         if dimensions != 0 {
@@ -139,7 +210,6 @@ impl Workers {
 }
 
 struct Surface {
-    renderer: SceneRenderer,
     pbr: PbrRenderer,
     device: WgpuDevice,
     window: NativeWindow,
@@ -156,11 +226,9 @@ impl Surface {
                 window.ptr().cast(),
             )),
         };
-        // The NativeWindow reference is retained until after the Vulkan surface is dropped.
         let device = pollster::block_on(unsafe { WgpuDevice::vulkan(target) })?;
         log::info!(target: "falx::rhi", "Android graphics adapter: {}", device.adapter_name());
         Ok(Self {
-            renderer: SceneRenderer::default(),
             pbr: PbrRenderer::default(),
             device,
             window,
@@ -175,55 +243,36 @@ impl Surface {
         ]
     }
 
-    fn draw(
-        &mut self,
-        frame: Frame,
-        size: [u32; 2],
-        shader: ShaderCode<'_>,
-        library: Option<&ShaderLibrary>,
-    ) -> Result<()> {
+    fn draw(&mut self, frame: Frame, size: [u32; 2], library: &ShaderLibrary) -> Result<()> {
         let matching_target = frame
             .first_target()
             .is_some_and(|target| [target.width, target.height] == size);
-        if !matching_target {
+        if !matching_target || frame.pbr_passes.is_empty() {
             return Ok(());
         }
-        let drawn = if frame.pbr_passes.is_empty() {
-            self.renderer.draw(&mut self.device, shader, &frame)?
-        } else {
-            let library = library.ok_or_else(|| Error("missing PBR shader library".into()))?;
-            // The Android exporter compiles and embeds this library in the native player.
-            self.pbr.draw(
-                &mut self.device,
-                unsafe { PbrShaders::embedded_native(library) },
-                &frame,
-            )?
-        };
+        let drawn = self.pbr.draw(
+            &mut self.device,
+            unsafe { PbrShaders::embedded_native(library) },
+            &frame,
+        )?;
         if drawn && self.presented != Some(size) {
             log::info!(
                 target: "falx::render",
                 "Android Vulkan presented {}x{} using offline SPIR-V",
                 size[0], size[1]
             );
-            if !frame.pbr_passes.is_empty() {
-                log::info!(
-                    target: "falx::render",
-                    "PBR required PSOs warmed: {}",
-                    self.pbr.last_frame_prewarmed()
-                );
-            }
+            log::info!(
+                target: "falx::render",
+                "PBR required PSOs warmed: {}",
+                self.pbr.last_frame_prewarmed()
+            );
             self.presented = Some(size);
         }
         Ok(())
     }
 }
 
-fn render_loop(
-    app: &AndroidApp,
-    workers: &Workers,
-    shader: ShaderCode<'_>,
-    library: Option<&ShaderLibrary>,
-) -> Result<()> {
+fn render_loop(app: &AndroidApp, workers: &Workers, library: &ShaderLibrary) -> Result<()> {
     let mut resumed = false;
     let mut window_ready = false;
     let mut stopped = false;
@@ -278,7 +327,7 @@ fn render_loop(
                 continue;
             }
             if let Ok(frame) = workers.frames.try_recv() {
-                surface.draw(frame, size, shader, library)?;
+                surface.draw(frame, size, library)?;
             }
             surface.device.check()?;
         }
@@ -290,24 +339,12 @@ fn render_loop(
 }
 
 fn run(app: &AndroidApp) -> Result<()> {
-    let (Some(vertex), Some(fragment)) = (VERTEX, FRAGMENT) else {
-        return Err(Error(
-            "missing offline Vulkan shaders. Build through falx-cli export".into(),
-        ));
-    };
-    // Both stages are generated from the built-in PSO and embedded by the CLI.
-    let shader =
-        ShaderCode::Spirv(unsafe { TrustedSpirv::new(Shader::Primitive, vertex, fragment) });
-    let scene = load_scene(app)?;
-    let library = if scene.assets.is_some() {
-        let bytes = RENDER_SHADERS
-            .ok_or_else(|| Error("missing embedded SPIR-V library for PBR project".into()))?;
-        Some(ShaderLibrary::decode(bytes)?)
-    } else {
-        None
-    };
-    let workers = Workers::start(scene)?;
-    let rendered = render_loop(app, &workers, shader, library.as_ref());
+    let bytes = RENDER_SHADERS
+        .ok_or_else(|| Error("missing embedded SPIR-V library. Build through falx-cli export".into()))?;
+    let library = ShaderLibrary::decode(bytes)?;
+    let bundle = load_bundle(app)?;
+    let workers = Workers::start(bundle)?;
+    let rendered = render_loop(app, &workers, &library);
     let finished = workers.finish();
     rendered.and(finished)
 }
