@@ -35,10 +35,10 @@
 
 **Acceptance:** 支持 Unity 风格目录工程（`project.toml`、`assets/` 自由目录、`scripts/` 自动忽略、`settings/`、`.falx/`）；原生 TOML 资产不生成 `.meta`，外部源资源（`.png`/`.jpg`/`.hdr`/`.glb`/`.gltf`）自动生成含稳定 `AssetUid`、分平台压缩规则与多子资产（`hero.body` / `hero.idle`）的 `.meta`；纯 Rust 实现 PNG/JPG/HDR 解码、Mipmap 生成、BC1/BC3/BC4/BC5/BC7 与 ASTC 4×4/6×6 块压缩、IBL 离线预计算、glTF/GLB 导入与切线生成；按 `(source_hash, platform_rule_hash)` 在 `.falx/cache/<platform>/` 执行按平台 Lazy Cook 并可拆包写出单个或多个 `.fpak` v3；同时支持编译至 `wasm32-unknown-unknown`。
 
-- [ ] **Step 1:** 在 `engine/tools/resource-build/` 编写失败单测：目录扫描忽略 `scripts/` 与 `.falx/`、原生 TOML 不建 `.meta` 而外部源自动建 `.meta`、移动源文件+`.meta` 后 UID 引用不断链、BC1/BC3/BC4/BC5/BC7 与 ASTC 4×4/6×6 编码-解码精度校验、glTF/GLB 多子网格与 TRS 动画导入、HDR→IBL 预计算、按平台 Lazy Cook 命中与规则变更单平台失效、以及多 `.fpak` 写包与 `FileLoader` 联合加载；运行 `cargo test -p falx-build` 确认 RED。
-- [ ] **Step 2:** 更新 `engine/tools/resource-build/Cargo.toml` 引入纯 Rust 依赖（复用 `png`、`serde`、`serde_json`、`toml`、`glam`，按需引入纯 Rust JPEG 解码器 `zune-jpeg` 并锁定 `Cargo.lock`），实现 `project.rs`、`meta.rs` 与 `registry.rs`。
-- [ ] **Step 3:** 实现 `import_gltf.rs`（节点树、多子网格、切线计算、局部 AABB、内嵌材质/贴图、TRS 关键帧动画及子资产声明/提取/材质槽重定向）、`import_texture.rs`（PNG/JPG/HDR 解码与 Mipmap 生成）、`compress.rs`（BC1/BC3/BC4/BC5/BC7 & ASTC 4×4/6×6 纯 Rust 块编码器）和 `ibl.rs`（Equirectangular→Skybox CubeMap、Irradiance CubeMap、GGX Prefilter Mip 链、BRDF LUT）。
-- [ ] **Step 4:** 实现 `cook.rs`（`.falx/cache/<platform>/` 内容寻址按平台 Lazy Cooker）与 `pak.rs`（多 `.fpak` v3 分包写出器），运行 `cargo test -p falx-build` 和 `cargo check --target wasm32-unknown-unknown -p falx-build` 确认 GREEN，提交 Task 2 的 `git-workflow checkpoint`。
+- [x] **Step 1:** 在 `engine/tools/resource-build/` 编写失败单测：目录扫描忽略 `scripts/` 与 `.falx/`、原生 TOML 不建 `.meta` 而外部源自动建 `.meta`、移动源文件+`.meta` 后 UID 引用不断链、BC1/BC3/BC4/BC5/BC7 与 ASTC 4×4/6×6 编码-解码精度校验、glTF/GLB 多子网格与 TRS 动画导入、HDR→IBL 预计算、按平台 Lazy Cook 命中与规则变更单平台失效、以及多 `.fpak` 写包与 `FileLoader` 联合加载；运行 `cargo test -p falx-build` 确认 RED。
+- [x] **Step 2:** 更新 `engine/tools/resource-build/Cargo.toml` 引入纯 Rust 依赖（复用 `png`、`serde`、`serde_json`、`toml`、`glam`，按需引入纯 Rust JPEG 解码器 `zune-jpeg` 并锁定 `Cargo.lock`），实现 `project.rs`、`meta.rs` 与 `registry.rs`。
+- [x] **Step 3:** 实现 `import_gltf.rs`（节点树、多子网格、切线计算、局部 AABB、内嵌材质/贴图、TRS 关键帧动画及子资产声明/提取/材质槽重定向）、`import_texture.rs`（PNG/JPG/HDR 解码与 Mipmap 生成）、`compress.rs`（BC1/BC3/BC4/BC5/BC7 & ASTC 4×4/6×6 纯 Rust 块编码器）和 `ibl.rs`（Equirectangular→Skybox CubeMap、Irradiance CubeMap、GGX Prefilter Mip 链、BRDF LUT）。
+- [x] **Step 4:** 实现 `cook.rs`（`.falx/cache/<platform>/` 内容寻址按平台 Lazy Cooker）与 `pak.rs`（多 `.fpak` v3 分包写出器），运行 `cargo test -p falx-build` 和 `cargo check --target wasm32-unknown-unknown -p falx-build` 确认 GREEN，提交 Task 2 的 `git-workflow checkpoint`。
 
 ---
 

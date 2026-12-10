@@ -3,8 +3,15 @@ name = "falx-build"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
 [lib]
 path = "resource_build.rs"
 
 [dependencies]
+base64 = "0.22.1"
 falx-runtime = { path = "../../runtime" }
+glam.workspace = true
+png = "=0.18.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "=0.9.8"

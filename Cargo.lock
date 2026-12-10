@@ -417,7 +417,13 @@ dependencies = [
 name = "falx-build"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "falx-runtime",
+ "glam",
+ "png",
+ "serde",
+ "serde_json",
+ "toml 0.9.8",
 ]
 
 [[package]]
