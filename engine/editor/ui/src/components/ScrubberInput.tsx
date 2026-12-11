@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 
 interface ScrubberInputProps {
   id?: string;
@@ -15,18 +15,14 @@ export const ScrubberInput: React.FC<ScrubberInputProps> = ({
   step = 0.1,
   onChange,
 }) => {
-  const [draft, setDraft] = useState(() => String(Number(value.toFixed(2))));
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState("");
+  const formatted = String(Number(value.toFixed(2)));
 
-  useEffect(() => {
-    setDraft(String(Number(value.toFixed(2))));
-  }, [value]);
-
-  const commitDraft = () => {
-    const parsed = Number(draft);
+  const commitValue = (raw: string) => {
+    const parsed = Number(raw);
     if (Number.isFinite(parsed) && parsed !== value) {
       onChange(parsed);
-    } else {
-      setDraft(String(Number(value.toFixed(2))));
     }
   };
 
@@ -42,7 +38,6 @@ export const ScrubberInput: React.FC<ScrubberInputProps> = ({
       const next = Number((startVal + (e.clientX - startX) * step * 0.25).toFixed(2));
       if (next !== lastCommitted) {
         lastCommitted = next;
-        setDraft(String(next));
         onChange(next);
       }
     };
@@ -67,12 +62,23 @@ export const ScrubberInput: React.FC<ScrubberInputProps> = ({
         id={id}
         type="number"
         step={step}
-        value={draft}
+        value={focused ? draft : formatted}
+        onFocus={() => {
+          setFocused(true);
+          setDraft(formatted);
+        }}
         onChange={(e) => setDraft(e.target.value)}
-        onBlur={commitDraft}
+        onBlur={(e) => {
+          const current = e.target.value;
+          setFocused(false);
+          commitValue(current);
+        }}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
-            commitDraft();
+            commitValue((e.target as HTMLInputElement).value);
+            (e.target as HTMLInputElement).blur();
+          } else if (e.key === "Escape") {
+            setFocused(false);
             (e.target as HTMLInputElement).blur();
           }
         }}

@@ -113,9 +113,9 @@
 
 **Acceptance:** `falx-cli build` triggers the Vite production build and assembles `dist/editor/` with WASM + host scripts + `shaders.fshader`; all existing and newly added browser E2E scenarios in `engine/tools/browser.test.mjs` pass (including OPFS conflict detection, HTTP read-only open, ZIP roundtrip, `.falx/thumbnails/` cache hit without dirtying, hierarchy/browser/inspector/workbench interactions, and WebGPU/DX12 export verification); `docs/wiki/engine/architecture.md` reflects the new editor architecture and `.falx/thumbnails/` cache.
 
-- [ ] **Step 1:** Implement `projectStorage.ts` (preserving Local/OPFS/HTTP/ZIP workflows plus `.falx/thumbnails/` read/write helpers) and `wasmBridge.ts` connecting `engine.js` + `editor-runtime.js` + `orbitControls` to the React workbench.
-- [ ] **Step 2:** Update `engine/tools/cli/web_build.rs` to run the Vite build and recursively copy built UI assets into `dist/editor/` alongside WASM, host scripts, and `shaders.fshader`; remove superseded legacy JS/CSS files under `engine/editor/ui/`.
-- [ ] **Step 3:** Update and expand `engine/tools/browser.test.mjs` to test both existing persistence/asset-editor/export flows and new workbench/hierarchy/content-browser/thumbnail-cache assertions.
-- [ ] **Step 4:** Run full verification suite: `cargo test --workspace`, `npm run editor:typecheck`, `npm run editor:build`, `npm run test:host`, and `npm run test:browser`.
-- [ ] **Step 5:** Update `docs/wiki/engine/architecture.md` to document the Vite + React 19 + TypeScript + Zustand workbench and `.falx/thumbnails/` derived cache, and run `git-workflow` `checkpoint` committing Task 5 and wiki updates.
-- [ ] **Step 6:** Run `git-workflow` `finalize` (`complete`) after verifying clean git status, all checks green, and remote push/merge/cleanup per `docs/user/git-preferences.md`.
+- [x] **Step 1:** Implement `projectStorage.ts` (preserving Local/OPFS/HTTP/ZIP workflows plus `.falx/thumbnails/` read/write helpers) and `wasmBridge.ts` connecting `engine.js` + `editor-runtime.js` + `orbitControls` to the React workbench.
+- [x] **Step 2:** Update `engine/tools/cli/web_build.rs` to run the Vite build and recursively copy built UI assets into `dist/editor/` alongside WASM, host scripts, and `shaders.fshader`; remove superseded legacy JS/CSS files under `engine/editor/ui/`.
+- [x] **Step 3:** Update and expand `engine/tools/browser.test.mjs` to test both existing persistence/asset-editor/export flows and new workbench/hierarchy/content-browser/thumbnail-cache assertions.
+- [x] **Step 4:** Run full verification suite: `cargo test --workspace`, `npm run editor:typecheck`, `npm run editor:build`, `npm run test:host`, and `npm run test:browser`.
+- [x] **Step 5:** Update `docs/wiki/engine/architecture.md` to document the Vite + React 19 + TypeScript + Zustand workbench and `.falx/thumbnails/` derived cache, and run `git-workflow` `checkpoint` committing Task 5 and wiki updates.
+- [x] **Step 6:** Run `git-workflow` `finalize` (`complete`) after verifying clean git status, all checks green, and remote push/merge/cleanup per `docs/user/git-preferences.md`.

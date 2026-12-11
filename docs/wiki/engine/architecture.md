@@ -7,12 +7,12 @@
 - `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`、`platform`、`filesystem`、`fileloader`、`scene`、`render`、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml)
 - `engine/tools/resource-build/`（`falx-build`）：目录工程解析、`.meta` 规则管理、glTF/GLB 与 PNG/JPG/HDR 导入、纯 Rust BC1/3/4/5/7 与 ASTC 4x4/6x6 编码/解码、IBL 预计算、`.falx/cache/<platform>/` 懒构建器及多 `.fpak` v3 打包器。 [资源构建](../../../engine/tools/resource-build/Cargo.toml)
 - `engine/tools/shader-build/`（`falx-shader-build`）：WESL 模块链接、Naga 校验与反射、材质/管线变体笛卡尔积展开，以及 Web WGSL、DX12 SM6 DXIL（DXC）与 Vulkan SPIR-V 离线产物编译。 [Shader 构建](../../../engine/tools/shader-build/Cargo.toml)
-- `engine/editor/`（`falx-editor`）：目录式工程服务、撤销/重做事务、资源浏览器操作、贴图/模型/材质独立资产编辑器与多 World 预览管理，以及零打包原生 ESM 浏览器工作台。 [Editor 清单](../../../engine/editor/Cargo.toml)
+- `engine/editor/`（`falx-editor`）：目录式工程服务、撤销/重做事务、实体子树复制、资源浏览器操作、贴图/模型/材质独立资产编辑器与多 World 预览管理，以及基于 Vite + React 19 + TypeScript + Zustand 的可扩展浏览器工作台。 [Editor 清单](../../../engine/editor/Cargo.toml)
 - `engine/tools/cli/`（`falx-cli`）与 `engine/launchers/`：CLI 统一驱动本地编辑器服务、同源导出 API、`cook`/`pack`/`inspect`/`export`；Web、Windows（DX12/Vulkan）与 Android 启动器作为薄入口挂载 `.fpak` v3 集合并驱动 `Application` + `PbrRenderer`。 [CLI](../../../engine/tools/cli/Cargo.toml) · [平台启动器](../../../engine/launchers)
 
 ```mermaid
 flowchart LR
-    Editor["falx-editor (Wasm + ESM UI)"] --> Build["falx-build (Cook / .meta / .fpak v3)"]
+    Editor["falx-editor (Wasm + React 19 / Vite UI)"] --> Build["falx-build (Cook / .meta / .fpak v3)"]
     Editor --> App["Application"]
     CLI["falx-cli"] --> Build
     CLI --> ShaderBuild["falx-shader-build (WESL / DXIL / SPIR-V)"]
@@ -39,7 +39,7 @@ flowchart LR
 - `settings/render.toml`：阴影分辨率及多 `.fpak` 分包规则 `pak_groups`。
 - `scripts/`：根目录脚本占位目录，扫描与打包默认忽略。
 - `assets/`：工程自由目录树。原生 TOML 资产（`.scene.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`）直接内嵌 `uid`，不生成 `.meta`；外部原始资源（`.png`、`.jpg`、`.hdr`、`.glb`、`.gltf`）使用 `source + .meta` 伴生文件。
-- `.falx/`：完全可丢弃重建的派生目录（`registry.json`、`manifest.json` 与 `cache/<platform>/<uid>_<key>.fcook`），纳入 `.gitignore`。
+- `.falx/`：完全可丢弃重建的派生目录（`registry.json`、`manifest.json`、`cache/<platform>/<uid>_<key>.fcook` 与 `thumbnails/<uid>_<hash>.png` + `thumbnails/index.json`），纳入 `.gitignore`，且不参与 `authoring_hashes()` 脏追踪与源码 ZIP 打包。
 
 双标识与加载不变量：
 
@@ -77,7 +77,7 @@ RHI（`gpu::Device` / `WgpuDevice`）支持 BC1–BC7、ASTC 4x4/6x6、Cubemap�
 
 ## 浏览器编辑器工作台与四端宿主
 
-- **浏览器编辑器**：零打包原生 ESM 四区工作台（`index.html`、`editor.css`、`editor.js` + `modules/{storage,content-browser,asset-tabs,inspector}.js`）。底部资源浏览器仅浏览 `assets/` 自由目录树，支持外部文件导入、移动不断链与拖拽装配；中间多标签区复用同一 WebGPU 后端提供主场景视口及贴图（通道/Mip/分平台 `.meta` 编辑与懒重压缩）、模型（子网格/材质槽重定向/提取与动画预览）、材质（实时 3D 预览）独立标签页。 [编辑服务](../../../engine/editor/service/editor_service.rs) · [编辑器 UI](../../../engine/editor/ui/editor.js)
+- **浏览器编辑器**：基于 Vite + React 19 + TypeScript + Zustand 的深炭灰可扩展工作台（`engine/editor/ui/`），由 `falx-cli build` 触发前端构建并与 Wasm/宿主脚本装配至 `dist/editor/`；通过 `PanelRegistry`、`CommandRegistry` 与左右 Activity/Tool Rail、底部 Dock、可拖拽分割条、视口专注模式与 `localStorage` 持久化支持多窗口扩展。前端通过 `EngineBridge` 解耦真实 `WasmEngineBridge` 与 `?mock=1` `MockEngineBridge`（支持零 Wasm 编译毫秒级 HMR 预览），并通过分类型注册的 `ThumbnailPipeline` 为贴图、HDRI 与 PBR 材质生成缩略图并复用 Local/HTTP 文件通道缓存至 `.falx/thumbnails/`。 [编辑服务](../../../engine/editor/service/editor_service.rs) · [编辑器 UI 入口](../../../engine/editor/ui/src/App.tsx)
 - **Web 播放器**：加载 `paks.json` 指向的多 `.fpak` v3 与内嵌 WGSL `ShaderLibrary`，在 Wasm 内驱动 Game -> Render -> RHI。 [浏览器运行时](../../../engine/runtime/application/browser.rs)
 - **Windows DX12 / PC Vulkan 播放器**：Win32 窗口 + Game/Render/RHI 三线程有界通道，分别内嵌离线编译的 SM6 DXIL 与 SPIR-V `shaders.fshader`，挂载同目录多 `.fpak` v3，并支持 `--verify-gpu` 与 `--verify-offscreen` 硬件回归验证。 [原生启动器](../../../engine/launchers/native/native_launcher.rs)
 - **Android ARM64 Vulkan 播放器**：`NativeActivity` + Game/Render 工作线程，从 APK `assets/paks.json` 与非压缩 16 KiB 对齐 `.fpak` v3 加载 ASTC 资源，使用内嵌离线 SPIR-V `shaders.fshader` 渲染。 [Android 启动器](../../../engine/launchers/android/android_launcher.rs)

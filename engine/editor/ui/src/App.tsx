@@ -120,6 +120,7 @@ export const App: React.FC = () => {
         if (!st.bridge) return;
         try {
           await st.bridge.saveProject();
+          void thumbnailPipeline.flushPendingToDisk(st.bridge);
           st.syncFromBridge();
           useConsoleStore.getState().push("工程已保存", "info");
         } catch (err) {

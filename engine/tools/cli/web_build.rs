@@ -101,22 +101,58 @@ fn browser_host(root: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else {
+            fs::copy(&path, &target)
+                .map_err(|e| format!("could not copy {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn build_editor_ui(root: &Path, output: &Path) -> Result<()> {
+    let vite_bin = root.join("node_modules/vite/bin/vite.js");
+    let status = if vite_bin.is_file() {
+        Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
+            .current_dir(root)
+            .arg(&vite_bin)
+            .args(["build", "--config", "engine/editor/ui/vite.config.ts"])
+            .status()?
+    } else {
+        let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+        Command::new(npm)
+            .current_dir(root)
+            .args(["run", "editor:build"])
+            .status()?
+    };
+    if !status.success() {
+        return Err(format!("building editor frontend UI failed ({status}); run `npm install` first").into());
+    }
+    let staged = root.join("build/editor-ui");
+    if !staged.join("index.html").is_file() {
+        return Err(format!("editor UI build missing {}", staged.join("index.html").display()).into());
+    }
+    let old_assets = output.join("ui-assets");
+    if old_assets.is_dir() {
+        let _ = fs::remove_dir_all(&old_assets);
+    }
+    copy_dir_recursive(&staged, output)?;
+    Ok(())
+}
+
 pub fn editor(root: &Path) -> Result<()> {
     let output = root.join("dist/editor");
     fs::create_dir_all(&output)?;
     wasm(root, &output, "falx-editor", "editor-runtime")?;
     browser_host(root, &output)?;
-    for name in ["index.html", "editor.css", "editor.js", "zip.js"] {
-        copy(root, &output, name, &format!("engine/editor/ui/{name}"))?;
-    }
-    for module in [
-        "modules/storage.js",
-        "modules/content-browser.js",
-        "modules/asset-tabs.js",
-        "modules/inspector.js",
-    ] {
-        copy(root, &output, module, &format!("engine/editor/ui/{module}"))?;
-    }
+    build_editor_ui(root, &output)?;
     let shader_lib = project_assets::editor_shader_library(root)?;
     fs::write(output.join("shaders.fshader"), shader_lib.encode()?)?;
     println!("Editor built at {}", output.display());

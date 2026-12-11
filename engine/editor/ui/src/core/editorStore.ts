@@ -22,6 +22,7 @@ interface EditorStoreState {
   currentFolder: string;
   emptyFolders: string[];
   stateVersion: number;
+  projectEpoch: number;
 
   // Dialog states
   newProjectDialogOpen: boolean;
@@ -85,6 +86,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   currentFolder: "/assets",
   emptyFolders: [],
   stateVersion: 0,
+  projectEpoch: 1,
 
   newProjectDialogOpen: false,
   httpDialogOpen: false,
@@ -228,14 +230,15 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     })),
 
   resetForNewProject: () => {
-    set({
+    set((s) => ({
       selectedEntityId: null,
       selectedAssetUid: null,
       tabs: [MAIN_SCENE_TAB],
       activeTabId: "scene",
       currentFolder: "/assets",
       emptyFolders: [],
-    });
+      projectEpoch: s.projectEpoch + 1,
+    }));
     get().activateTab("scene");
     get().syncFromBridge();
   },

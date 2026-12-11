@@ -4,6 +4,7 @@ import { Dropdown } from "@/components/Dropdown";
 import { useEditorStore } from "@/core/editorStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
+import { thumbnailPipeline } from "@/core/thumbnailPipeline";
 import type { ExportPlatform } from "@/core/types";
 
 interface HeaderBarProps {
@@ -36,6 +37,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({ onOpenZipTrigger }) => {
     if (!bridge) return;
     try {
       await bridge.saveProject();
+      void thumbnailPipeline.flushPendingToDisk(bridge);
       syncFromBridge();
       pushLog("工程已保存", "info");
     } catch (err) {
@@ -50,6 +52,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({ onOpenZipTrigger }) => {
     try {
       const name = await bridge.openLocalDirectory();
       if (name) {
+        thumbnailPipeline.resetForProject();
         resetForNewProject();
         pushLog(`已打开本地目录工程 ${name}`, "info");
       }
