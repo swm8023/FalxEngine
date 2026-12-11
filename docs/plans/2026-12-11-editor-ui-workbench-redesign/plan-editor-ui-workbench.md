@@ -35,10 +35,10 @@
 
 **Acceptance:** `Editor::duplicate_entity(id)` recursively clones an entity and its descendants with unique IDs and undo/redo support; `editor_duplicate_entity(id)` is exported via `wasm_bindgen`; `state_json()` includes a deterministic `contentHash` on each asset entry (derived from source + `.meta` bytes) for thumbnail cache invalidation; `.falx/thumbnails/` remains excluded from `authoring_hashes()` and `to_zip_bytes()`, and `LocalFileSystem::listFiles()` skips `.falx/thumbnails/` during project open so thumbnail bytes are never staged into WASM memory.
 
-- [ ] **Step 1 (RED):** Add Rust unit tests in `engine/editor/service/editor_service.rs` covering `duplicate_entity` (subtree cloning, parent preservation, undo/redo, invalid id rejection) and `state_json()` `contentHash` presence and change upon material/meta edits; run `cargo test -p falx-editor` and confirm failure before implementation.
-- [ ] **Step 2 (GREEN):** Implement `Editor::duplicate_entity`, `editor_duplicate_entity` WASM export, `contentHash` in `state_json()`, and `.falx/thumbnails/` exclusions in `project.rs` and `file-system.js`.
-- [ ] **Step 3:** Run `cargo test -p falx-editor` and `cargo check --target wasm32-unknown-unknown -p falx-editor` and verify all tests pass with zero warnings.
-- [ ] **Step 4:** Run `git-workflow` `checkpoint` committing the Rust service & host filesystem changes.
+- [x] **Step 1 (RED):** Add Rust unit tests in `engine/editor/service/editor_service.rs` covering `duplicate_entity` (subtree cloning, parent preservation, undo/redo, invalid id rejection) and `state_json()` `contentHash` presence and change upon material/meta edits; run `cargo test -p falx-editor` and confirm failure before implementation.
+- [x] **Step 2 (GREEN):** Implement `Editor::duplicate_entity`, `editor_duplicate_entity` WASM export, `contentHash` in `state_json()`, and `.falx/thumbnails/` exclusions in `project.rs` and `file-system.js`.
+- [x] **Step 3:** Run `cargo test -p falx-editor` and `cargo check --target wasm32-unknown-unknown -p falx-editor` and verify all tests pass with zero warnings.
+- [x] **Step 4:** Run `git-workflow` `checkpoint` committing the Rust service & host filesystem changes.
 
 ---
 

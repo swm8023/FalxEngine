@@ -304,7 +304,9 @@ impl DirectoryProject {
         let entries: BTreeMap<String, String> = self
             .files
             .iter()
-            .filter(|(k, _)| !k.starts_with(".falx/cache/"))
+            .filter(|(k, _)| {
+                !k.starts_with(".falx/cache/") && !k.starts_with(".falx/thumbnails/")
+            })
             .map(|(k, v)| (k.clone(), content_version(v)))
             .collect();
         serde_json::to_vec_pretty(&serde_json::json!({
@@ -315,12 +317,14 @@ impl DirectoryProject {
         .map_err(|e| Error(format!("serialize manifest: {e}")))
     }
 
-    /// Encodes all authoring files (excluding `.falx/cache/`) into a standard stored-ZIP archive.
+    /// Encodes all authoring files (excluding `.falx/cache/` and `.falx/thumbnails/`) into a standard stored-ZIP archive.
     pub fn to_zip_bytes(&self) -> Result<Vec<u8>> {
         let files: Vec<(&str, &[u8])> = self
             .files
             .iter()
-            .filter(|(k, _)| !k.starts_with(".falx/cache/"))
+            .filter(|(k, _)| {
+                !k.starts_with(".falx/cache/") && !k.starts_with(".falx/thumbnails/")
+            })
             .map(|(k, v)| (k.as_str(), v.as_slice()))
             .collect();
         Ok(encode_stored_zip(&files))
