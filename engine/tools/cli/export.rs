@@ -233,6 +233,27 @@ fn diagnostic(status: u16, error: impl std::fmt::Display) -> PostResponse {
 }
 
 pub fn request(root: &Path, route: &str, bytes: &[u8]) -> PostResponse {
+    if route == "/api/shaders/compile" {
+        let project = match DirectoryProject::from_zip_bytes(bytes) {
+            Ok(project) => project,
+            Err(error) => return diagnostic(400, format!("invalid shader project zip: {error}")),
+        };
+        return match project_assets::project_shader_library(
+            root,
+            &project,
+            shader_build::ShaderTarget::Web,
+        )
+        .and_then(|lib| Ok(lib.encode()?))
+        {
+            Ok(body) => PostResponse {
+                status: 200,
+                content_type: "application/octet-stream",
+                body,
+            },
+            Err(error) => diagnostic(400, format!("shader compile failed: {error}")),
+        };
+    }
+
     let Some(name) = route.strip_prefix("/api/export/") else {
         return diagnostic(404, "export endpoint not found");
     };

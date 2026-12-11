@@ -1,14 +1,14 @@
 const PI: f32 = 3.14159265;
 
-fn unit_vector(v: vec3<f32>) -> vec3<f32> {
+public fn unit_vector(v: vec3<f32>) -> vec3<f32> {
     return v * inverseSqrt(max(dot(v, v), 0.00000001));
 }
 
-fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+public fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
     return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
-fn direct_lighting(
+public fn direct_lighting(
     base: vec3<f32>, metallic: f32, roughness: f32,
     normal: vec3<f32>, view_dir: vec3<f32>, light_dir: vec3<f32>,
     light: vec3<f32>,
@@ -34,7 +34,7 @@ fn direct_lighting(
     return (diffuse + specular) * light * no_l;
 }
 
-fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+public fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
     let a = 2.51;
     let b = 0.03;
     let c = 2.43;

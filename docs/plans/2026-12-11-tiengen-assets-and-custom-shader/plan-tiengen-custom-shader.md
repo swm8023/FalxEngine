@@ -35,10 +35,10 @@
 
 **Acceptance:** `project_shader_library()` discovers all custom `.shader.toml` assets referenced by `.material.toml` or registered in `AssetRegistry`, compiles their required variants for Web/DX12/Vulkan, and populates `library.shader_uids`; `falx-cli editor` serves same-origin `POST /api/shaders/compile` (400 on invalid ZIP, 403 on cross-origin, 200 with encoded Web `shaders.fshader` containing custom shader variants and `shader_uids`).
 
-- [ ] **Step 1 (RED):** Add Rust unit tests in `engine/tools/cli/cli.rs` verifying `project_shader_library()` compiles a project custom `.shader.toml` + `.wesl` (importing `engine::pbr_lighting`) for Web & Vulkan and populates `shader_uids`, and verifying `/api/shaders/compile` returns 200 `.fshader` / 400 on invalid input; run `cargo test -p falx-cli` and confirm failure.
-- [ ] **Step 2 (GREEN):** Implement custom shader discovery/variant expansion in `project_assets.rs`, add `"/api/shaders/compile"` handling in `export.rs` and `http_server.rs` (preserving same-origin security checks).
-- [ ] **Step 3:** Run `cargo test -p falx-cli -p falx-runtime` and verify all tests pass.
-- [ ] **Step 4:** Run `git-workflow` `checkpoint` committing Task 2.
+- [x] **Step 1 (RED):** Add Rust unit tests in `engine/tools/cli/cli.rs` verifying `project_shader_library()` compiles a project custom `.shader.toml` + `.wesl` (importing `engine::pbr_lighting`) for Web & Vulkan and populates `shader_uids`, and verifying `/api/shaders/compile` returns 200 `.fshader` / 400 on invalid input; run `cargo test -p falx-cli` and confirm failure.
+- [x] **Step 2 (GREEN):** Implement custom shader discovery/variant expansion in `project_assets.rs`, add `"/api/shaders/compile"` handling in `export.rs` and `http_server.rs` (preserving same-origin security checks).
+- [x] **Step 3:** Run `cargo test -p falx-cli -p falx-runtime` and verify all tests pass.
+- [x] **Step 4:** Run `git-workflow` `checkpoint` committing Task 2.
 
 ---
 
