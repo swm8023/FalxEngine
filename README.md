@@ -90,7 +90,6 @@ cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --locked
 cargo run -- build
 npm ci
 npm run test:host
-npm run test:web-simd
 npm run test:browser
 npm run test:vulkan
 npm run test:android

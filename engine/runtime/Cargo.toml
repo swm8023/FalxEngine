@@ -7,10 +7,6 @@ license.workspace = true
 [lib]
 path = "lib.rs"
 
-[[example]]
-name = "web_simd"
-crate-type = ["cdylib"]
-
 [features]
 wgpu-backend = ["dep:wgpu", "dep:wasm-bindgen-futures", "web-sys/HtmlCanvasElement"]
 pc-vulkan = ["wgpu-backend", "wgpu/vulkan"]
