@@ -186,6 +186,19 @@ pub fn editor_delete_entity(id: u32) -> i32 {
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_duplicate_entity(id: u32) -> i32 {
+    let mut created_id = 0_u32;
+    let code = execute(|e| {
+        created_id = e.duplicate_entity(id)?;
+        Ok(())
+    });
+    if code == 0 {
+        runtime::output(created_id.to_string().into_bytes());
+    }
+    code
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_reparent_entity(id: u32, parent_id: u32) -> i32 {
     execute(|e| e.reparent_entity(id, (parent_id != 0).then_some(parent_id)))
 }

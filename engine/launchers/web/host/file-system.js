@@ -122,7 +122,10 @@ export class LocalFileSystem {
     async function walk(dir, prefix) {
       for await (const [name, handle] of dir.entries()) {
         const rel = prefix ? prefix + "/" + name : name;
-        if (rel === ".falx/cache" || rel.startsWith(".falx/cache/")) continue;
+        if (
+          rel === ".falx/cache" || rel.startsWith(".falx/cache/") ||
+          rel === ".falx/thumbnails" || rel.startsWith(".falx/thumbnails/")
+        ) continue;
         if (handle.kind === "directory") {
           if (name.startsWith(".") && name !== ".falx") continue;
           await walk(handle, rel);

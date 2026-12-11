@@ -12,7 +12,11 @@ use falx_runtime::{
         cooked::{CookedAsset, LightKind},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
-    foundation::{CameraPose, Error, Result, Transform, ensure},
+    foundation::{
+        CameraPose, Error, Result, Transform,
+        binary::{hex_encode, sha256},
+        ensure,
+    },
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -268,6 +272,57 @@ impl Editor {
             }
             scene.entities.retain(|e| !to_remove.contains(&e.id));
             p.write_active_scene(&scene)
+        })
+    }
+
+    pub fn duplicate_entity(&mut self, id: u32) -> Result<u32> {
+        self.transaction(|p| {
+            let mut scene = p.active_scene_toml()?;
+            ensure(
+                scene.entities.iter().any(|e| e.id == id),
+                "entity not found",
+            )?;
+            // Collect subtree in parent-before-child BFS order
+            let mut order = vec![id];
+            let mut cursor = 0;
+            while cursor < order.len() {
+                let cur = order[cursor];
+                cursor += 1;
+                for e in &scene.entities {
+                    if e.parent == Some(cur) && !order.contains(&e.id) {
+                        order.push(e.id);
+                    }
+                }
+            }
+            let mut next_id = scene.entities.iter().map(|e| e.id).max().unwrap_or(0);
+            let mut id_map = BTreeMap::new();
+            for &old_id in &order {
+                next_id = next_id
+                    .checked_add(1)
+                    .ok_or_else(|| Error("entity id exhausted".into()))?;
+                id_map.insert(old_id, next_id);
+            }
+            let mut clones = Vec::with_capacity(order.len());
+            for &old_id in &order {
+                let mut cloned = scene
+                    .entities
+                    .iter()
+                    .find(|e| e.id == old_id)
+                    .cloned()
+                    .ok_or_else(|| Error("entity not found".into()))?;
+                cloned.id = id_map[&old_id];
+                if old_id == id {
+                    cloned.name = format!("{} (Copy)", cloned.name);
+                    cloned.position[0] += 0.5;
+                } else {
+                    cloned.parent = cloned.parent.and_then(|pid| id_map.get(&pid).copied());
+                }
+                clones.push(cloned);
+            }
+            let new_root_id = id_map[&id];
+            scene.entities.extend(clones);
+            p.write_active_scene(&scene)?;
+            Ok(new_root_id)
         })
     }
 
@@ -558,6 +613,25 @@ impl Editor {
             .records
             .values()
             .map(|r| {
+                let mut hash_input = Vec::new();
+                if let Some(src) = self.project.files.get(&r.source_file) {
+                    hash_input.extend_from_slice(src);
+                }
+                if let Some(meta_path) = &r.meta_file
+                    && let Some(meta_bytes) = self.project.files.get(meta_path)
+                {
+                    hash_input.push(0xff);
+                    hash_input.extend_from_slice(meta_bytes);
+                }
+                if let Some(sub) = &r.sub_name {
+                    hash_input.push(0xfe);
+                    hash_input.extend_from_slice(sub.as_bytes());
+                }
+                let content_hash = if hash_input.is_empty() {
+                    hex_encode(&sha256(r.uid.to_canonical().as_bytes())[..8])
+                } else {
+                    hex_encode(&sha256(&hash_input)[..8])
+                };
                 serde_json::json!({
                     "uid": r.uid.to_canonical(),
                     "packagePath": r.package_path.as_str(),
@@ -566,6 +640,7 @@ impl Editor {
                     "hasMeta": r.meta_file.is_some(),
                     "subName": r.sub_name,
                     "builtin": r.is_builtin,
+                    "contentHash": content_hash,
                 })
             })
             .collect();
@@ -733,5 +808,72 @@ mod tests {
         let reopened = DirectoryProject::from_zip_bytes(&zip_bytes).unwrap();
         assert_eq!(reopened.manifest.name, "SmallSceneTest");
         assert!(reopened.registry.resolve_path("/assets/env/moved_brick") == Some(tex_uid));
+    }
+
+    #[test]
+    fn duplicate_entity_clones_subtree_and_state_exposes_asset_content_hash() {
+        let mut editor = Editor::new(DirectoryProject::new("DupTest"));
+        editor.acknowledge_save();
+
+        let root = editor.add_entity("empty", None, None).unwrap();
+        editor.rename_entity(root, "PropRoot".into()).unwrap();
+        let child = editor.add_entity("cube", Some(root), None).unwrap();
+        editor.rename_entity(child, "PropCube".into()).unwrap();
+
+        let before_count = editor.project.active_scene_toml().unwrap().entities.len();
+        let dup_root = editor.duplicate_entity(root).unwrap();
+        assert_ne!(dup_root, root);
+        let scene = editor.project.active_scene_toml().unwrap();
+        assert_eq!(scene.entities.len(), before_count + 2);
+
+        let cloned_root = scene.entities.iter().find(|e| e.id == dup_root).unwrap();
+        assert!(cloned_root.name.contains("PropRoot"));
+        assert_eq!(cloned_root.parent, None);
+
+        let cloned_child = scene
+            .entities
+            .iter()
+            .find(|e| e.parent == Some(dup_root))
+            .expect("duplicated subtree must contain cloned child");
+        assert_ne!(cloned_child.id, child);
+        assert_eq!(cloned_child.name, "PropCube");
+
+        // Undo removes duplicated subtree, redo restores it
+        editor.undo();
+        assert_eq!(
+            editor.project.active_scene_toml().unwrap().entities.len(),
+            before_count
+        );
+        editor.redo();
+        assert_eq!(
+            editor.project.active_scene_toml().unwrap().entities.len(),
+            before_count + 2
+        );
+
+        // Missing entity returns error
+        assert!(editor.duplicate_entity(999_999).is_err());
+
+        // state_json includes deterministic contentHash per asset and updates on edit
+        let mat_uid = editor.create_material("materials", "hash_mat").unwrap();
+        let hash_of = |ed: &Editor| -> String {
+            let v: serde_json::Value = serde_json::from_str(&ed.state_json()).unwrap();
+            v["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["uid"].as_str() == Some(&mat_uid.to_canonical()))
+                .and_then(|a| a["contentHash"].as_str())
+                .unwrap_or("")
+                .to_owned()
+        };
+        let h1 = hash_of(&editor);
+        assert_eq!(h1.len(), 16, "contentHash should be 16-char hex digest");
+
+        let mut mat = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
+        mat.roughness = 0.12;
+        editor.update_material(mat_uid, mat).unwrap();
+        let h2 = hash_of(&editor);
+        assert_eq!(h2.len(), 16);
+        assert_ne!(h1, h2, "contentHash must change when material bytes change");
     }
 }
