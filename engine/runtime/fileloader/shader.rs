@@ -124,6 +124,8 @@ pub struct ShaderLibrary {
     pub sources: BTreeMap<String, String>,
     #[serde(default)]
     pub dependencies: BTreeMap<String, Vec<ShaderDependency>>,
+    #[serde(default)]
+    pub shader_uids: BTreeMap<String, String>,
     pub variants: Vec<ShaderVariant>,
 }
 
