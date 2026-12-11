@@ -51,6 +51,19 @@ function vectorSvgDataUrl(kind: ResourceKind): string {
       <circle cx="60" cy="34" r="4" fill="#fff" stroke="#f472b6" stroke-width="2"/>
       <circle cx="100" cy="78" r="4" fill="#f472b6"/>
     </svg>`;
+  } else if (kind === "Material") {
+    svg = `<svg viewBox="0 0 120 120" width="120" height="120" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <radialGradient id="gMat" cx="38%" cy="34%" r="58%">
+          <stop offset="0%" stop-color="#ddd6fe"/>
+          <stop offset="45%" stop-color="#8b5cf6"/>
+          <stop offset="100%" stop-color="#1e1b4b"/>
+        </radialGradient>
+      </defs>
+      <rect width="120" height="120" fill="#14161e"/>
+      <ellipse cx="60" cy="96" rx="28" ry="6" fill="rgba(0,0,0,0.45)"/>
+      <circle cx="60" cy="56" r="34" fill="url(#gMat)" stroke="rgba(167,139,250,0.5)" stroke-width="1.5"/>
+    </svg>`;
   } else {
     svg = `<svg viewBox="0 0 120 120" width="120" height="120" xmlns="http://www.w3.org/2000/svg">
       <rect width="120" height="120" fill="#151921"/>
@@ -275,11 +288,13 @@ async function decodeImageBytesToCanvas(bytes: Uint8Array, size = 128): Promise<
 export class ThumbnailPipeline {
   private readonly generators = new Map<ResourceKind, ThumbnailGenerator>();
   private readonly lru = new Map<string, ThumbnailResult>();
+  private readonly pendingPngs = new Map<string, { uid: string; hash: string; path: string; bytes: Uint8Array }>();
   private readonly inflight = new Map<string, Promise<ThumbnailResult>>();
   private readonly queue: Array<() => void> = [];
   private activeJobs = 0;
 
   private indexLoadedForBridge: EngineBridge | null = null;
+  private indexPromise: Promise<void> | null = null;
   private diskIndex: ThumbnailIndexMap = {};
   private indexFlushTimer: number | null = null;
   private cacheHits = 0;
@@ -316,8 +331,10 @@ export class ThumbnailPipeline {
       if (entry.url.startsWith("blob:")) URL.revokeObjectURL(entry.url);
     }
     this.lru.clear();
+    this.pendingPngs.clear();
     this.inflight.clear();
     this.indexLoadedForBridge = null;
+    this.indexPromise = null;
     this.diskIndex = {};
     this.cacheHits = 0;
     this.generatedCount = 0;
@@ -404,14 +421,20 @@ export class ThumbnailPipeline {
     }
   }
 
-  private async ensureIndex(bridge: EngineBridge): Promise<void> {
-    if (this.indexLoadedForBridge === bridge) return;
-    this.indexLoadedForBridge = bridge;
-    try {
-      this.diskIndex = await bridge.readThumbnailIndex();
-    } catch {
-      this.diskIndex = {};
+  private ensureIndex(bridge: EngineBridge): Promise<void> {
+    if (this.indexLoadedForBridge === bridge && this.indexPromise) {
+      return this.indexPromise;
     }
+    this.indexLoadedForBridge = bridge;
+    this.indexPromise = bridge
+      .readThumbnailIndex()
+      .then((idx) => {
+        this.diskIndex = idx || {};
+      })
+      .catch(() => {
+        this.diskIndex = {};
+      });
+    return this.indexPromise;
   }
 
   private scheduleIndexFlush(bridge: EngineBridge): void {
@@ -498,13 +521,15 @@ export class ThumbnailPipeline {
           this.putLru(key, res);
           this.generatedCount++;
 
+          const bytes = new Uint8Array(await produced.arrayBuffer());
           if (bridge.canWriteThumbnails) {
-            const bytes = new Uint8Array(await produced.arrayBuffer());
             const wrote = await bridge.writeThumbnailBytes(expectedPath, bytes).catch(() => false);
             if (wrote) {
               this.diskIndex[asset.uid] = { hash: asset.contentHash, path: expectedPath };
               this.scheduleIndexFlush(bridge);
             }
+          } else {
+            this.pendingPngs.set(key, { uid: asset.uid, hash: asset.contentHash, path: expectedPath, bytes });
           }
           this.emit();
           return res;
@@ -520,6 +545,23 @@ export class ThumbnailPipeline {
 
     this.inflight.set(key, job);
     return job;
+  }
+
+  async flushPendingToDisk(bridge: EngineBridge): Promise<void> {
+    if (!bridge.canWriteThumbnails || this.pendingPngs.size === 0) return;
+    let wroteAny = false;
+    for (const [key, item] of Array.from(this.pendingPngs.entries())) {
+      const ok = await bridge.writeThumbnailBytes(item.path, item.bytes).catch(() => false);
+      if (ok) {
+        this.diskIndex[item.uid] = { hash: item.hash, path: item.path };
+        this.pendingPngs.delete(key);
+        wroteAny = true;
+      }
+    }
+    if (wroteAny) {
+      await bridge.writeThumbnailIndex(this.diskIndex).catch(() => false);
+      this.emit();
+    }
   }
 }
 

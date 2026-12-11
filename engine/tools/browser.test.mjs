@@ -68,10 +68,40 @@ test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 ex
     assert.match(await page.locator("#viewport").getAttribute("data-backend"), /BrowserWebGpu/);
     await page.waitForFunction(() => document.querySelector("#viewport").dataset.psoWarm === "true", undefined, { timeout: 15000 });
 
-    // Hierarchy add, transform edit, undo/redo
+    // Workbench shell: rail collapse + localStorage persistence, splitter drag, focus mode
+    await page.locator('.rail-btn[data-panel="hierarchy"]').click();
+    assert.equal(await page.locator("#left-dock").evaluate(el => el.classList.contains("collapsed")), true);
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector("#loading").hidden || document.querySelector(".log-err"));
+    assert.equal(await page.locator("#viewport").getAttribute("data-backend") !== null, true);
+    await page.waitForFunction(() => document.querySelector("#viewport").dataset.psoWarm === "true", undefined, { timeout: 15000 });
+    assert.equal(await page.locator("#left-dock").evaluate(el => el.classList.contains("collapsed")), true);
+    await page.locator('.rail-btn[data-panel="hierarchy"]').click();
+    assert.equal(await page.locator("#left-dock").evaluate(el => el.classList.contains("collapsed")), false);
+
+    const splitBox = await page.locator("#split-left").boundingBox();
+    await page.mouse.move(splitBox.x + 2, splitBox.y + 120);
+    await page.mouse.down();
+    await page.mouse.move(splitBox.x + 60, splitBox.y + 120);
+    await page.mouse.up();
+    assert.ok((await page.locator("#left-dock").evaluate(el => el.getBoundingClientRect().width)) >= 300);
+    await page.locator("#split-left").dblclick();
+
+    await page.locator("#btn-focus-mode").click();
+    await page.locator("#btn-exit-focus").waitFor({ state: "visible" });
+    await page.locator("#btn-exit-focus").click();
+
+    // Hierarchy add, duplicate (Ctrl+D), transform edit, undo/redo
     const initialObjects = await page.locator(".tree-row").count();
+    await page.locator("#hier-add-btn").click();
     await page.locator("#add-cube").click();
     assert.equal(await page.locator(".tree-row").count(), initialObjects + 1);
+    await page.locator(".tree-row").last().click();
+    await page.keyboard.press("Control+d");
+    assert.equal(await page.locator(".tree-row").count(), initialObjects + 2);
+    await page.locator("#undo").click();
+    assert.equal(await page.locator(".tree-row").count(), initialObjects + 1);
+
     await page.locator(".tree-row").last().click();
     await page.locator("#px").fill("2");
     await page.locator("#px").press("Tab");
@@ -81,13 +111,38 @@ test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 ex
     await page.locator("#redo").click();
     assert.equal(await page.locator("#px").inputValue(), "2");
 
-    // Content Browser: import external PNG & GLB, open independent Texture & Model editor tabs
+    // Content Browser: import external PNG & GLB, grid/list view switch, thumbnails, independent Texture/Model/Material tabs
     await page.locator("#asset-import-input").setInputFiles([
       resolve("examples/small-scene/assets/textures/stone_albedo.png"),
       resolve("examples/small-scene/assets/models/pavilion.glb"),
     ]);
     await page.waitForFunction(() => document.querySelectorAll('.asset-card[data-kind="Texture"]').length >= 1);
     await page.waitForFunction(() => document.querySelectorAll('.asset-card[data-kind="Mesh"]').length >= 1);
+    await page.waitForFunction(() => {
+      const texImg = document.querySelector('.asset-card[data-kind="Texture"] img');
+      const matImg = document.querySelector('.asset-card[data-kind="Material"] img');
+      return Boolean(texImg?.getAttribute("src") && matImg?.getAttribute("src"));
+    });
+
+    await page.locator("#cb-view-list").click();
+    assert.ok((await page.locator(".cb-table tbody tr").count()) >= 3);
+    await page.locator("#cb-view-grid").click();
+
+    // Open Material Editor tab and verify live thumbnail refresh on color edit
+    const firstMatCard = page.locator('.asset-card[data-kind="Material"]').first();
+    const matThumbBefore = await firstMatCard.locator("img").getAttribute("src");
+    await firstMatCard.dblclick();
+    await page.locator("#material-editor-bar").waitFor({ state: "visible", timeout: 10000 });
+    await page.locator("#mat-color").fill("#d9534f");
+    await page.locator("#mat-color").dispatchEvent("change");
+    await page.waitForFunction(
+      prev => {
+        const cur = document.querySelector('.asset-card[data-kind="Material"] img')?.getAttribute("src");
+        return Boolean(cur && cur !== prev);
+      },
+      matThumbBefore,
+      { timeout: 10000 }
+    );
 
     // Open Texture Editor tab and inspect PC BC7 format
     await page.locator('.asset-card[data-kind="Texture"]').first().dblclick();
@@ -105,10 +160,31 @@ test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 ex
     await page.locator('.tab[data-tab="scene"]').click();
     await page.locator("#viewport-3d-wrap").waitFor({ state: "visible" });
 
-    // Save directory project to OPFS & download ZIP archive
+    // Save directory project to OPFS, verify .falx/thumbnails written without dirtying project, & download ZIP
     await page.locator("#save-project").click();
     await page.waitForFunction(() => document.querySelector("#saved-state").textContent === "已保存");
+    await page.waitForFunction(async () => {
+      try {
+        const falx = await window.verificationDirectory.getDirectoryHandle(".falx");
+        const thumbs = await falx.getDirectoryHandle("thumbnails");
+        const idx = await thumbs.getFileHandle("index.json");
+        const text = await (await idx.getFile()).text();
+        return Object.keys(JSON.parse(text)).length >= 2;
+      } catch {
+        return false;
+      }
+    }, undefined, { timeout: 10000 });
+    assert.equal(await page.locator("#saved-state").textContent(), "已保存");
+
+    // Re-open the same OPFS directory and verify thumbnail cache hits without marking project dirty
+    await page.locator("#menu-project-btn").click();
+    await page.locator("#open-directory").click();
+    await page.waitForFunction(() => document.querySelector("#status").textContent.includes("已打开本地目录工程"));
+    await page.waitForFunction(() => document.querySelectorAll('[data-cache-hit="true"]').length >= 2, undefined, { timeout: 10000 });
+    assert.equal(await page.locator("#saved-state").textContent(), "已保存");
+
     const zipDownload = page.waitForEvent("download");
+    await page.locator("#menu-project-btn").click();
     await page.locator("#download-zip").click();
     const zipPath = resolve(root, "browser-project.zip");
     await (await zipDownload).saveAs(zipPath);
@@ -139,10 +215,12 @@ test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 ex
     const httpDir = resolve("dist/editor/verification-project");
     await cp("examples/small-scene", httpDir, { recursive: true, force: true });
     execFileSync(executable, ["cook", "--directory", httpDir, "--platform", "web"], { stdio: "pipe", windowsHide: true });
+    await page.locator("#menu-project-btn").click();
     await page.locator("#http-open").click();
     await page.locator("#http-url").fill(base + "/verification-project/");
     await page.locator('#http-dialog button[value="open"]').click();
     await page.waitForFunction(() => document.querySelector("#status").textContent.includes("已打开 HTTP 目录工程"));
+    await page.locator("#hier-add-btn").click();
     await page.locator("#add-cube").click();
     await page.locator("#save-project").click();
     await page.waitForFunction(() => document.querySelector("#status").textContent.includes("只读"));
@@ -158,15 +236,18 @@ test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 ex
     assert.equal(crossOrigin.status, 403);
 
     // Edit & export Web directly from the editor (unsaved state should be exported without clobbering dirty flag)
+    await page.locator("#hier-add-btn").click();
     await page.locator("#add-plane").click();
     assert.equal(await page.locator("#saved-state").textContent(), "未保存");
     const snapshotPath = resolve(root, "export-snapshot.zip");
     const snapshotDownload = page.waitForEvent("download");
+    await page.locator("#menu-project-btn").click();
     await page.locator("#download-zip").click();
     await (await snapshotDownload).saveAs(snapshotPath);
 
     const webZip = resolve(root, "editor-web.zip");
     const webDownload = page.waitForEvent("download", { timeout: 180000 });
+    await page.locator("#menu-export-btn").click();
     await page.locator("#export-web").click();
     await (await webDownload).saveAs(webZip);
     await page.waitForFunction(() => document.querySelector("#status").textContent.includes("导出 WEB 完成"));
@@ -230,6 +311,7 @@ test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 ex
     if (process.platform === "win32") {
       const dx12Zip = resolve(root, "editor-dx12.zip");
       const dx12Download = page.waitForEvent("download", { timeout: 180000 });
+      await page.locator("#menu-export-btn").click();
       await page.locator("#export-dx12").click();
       await (await dx12Download).saveAs(dx12Zip);
       await page.waitForFunction(() => document.querySelector("#status").textContent.includes("导出 DX12 完成"));

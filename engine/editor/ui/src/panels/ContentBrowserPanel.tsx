@@ -11,6 +11,7 @@ import { KIND_STYLE, type AssetRecord } from "@/core/types";
 
 const AssetThumbnail: React.FC<{ asset: AssetRecord; mini?: boolean }> = ({ asset, mini = false }) => {
   const bridge = useEditorStore((s) => s.bridge);
+  const projectEpoch = useEditorStore((s) => s.projectEpoch);
   const [thumb, setThumb] = useState<ThumbnailResult | undefined>(() =>
     thumbnailPipeline.getCachedSync(asset)
   );
@@ -29,7 +30,7 @@ const AssetThumbnail: React.FC<{ asset: AssetRecord; mini?: boolean }> = ({ asse
     return () => {
       active = false;
     };
-  }, [asset.uid, asset.contentHash, bridge]);
+  }, [asset.uid, asset.contentHash, bridge, projectEpoch]);
 
   if (mini) {
     return (
