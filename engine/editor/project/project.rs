@@ -27,6 +27,7 @@ pub struct DirectoryProject {
     pub files: BTreeMap<String, Vec<u8>>,
     pub registry: AssetRegistry,
     pub active_scene: AssetUid,
+    file_hashes: BTreeMap<String, String>,
 }
 
 impl DirectoryProject {
@@ -242,7 +243,9 @@ impl DirectoryProject {
             files,
             registry,
             active_scene,
+            file_hashes: BTreeMap::new(),
         };
+        proj.refresh_file_hashes();
         proj.refresh_registry_file()?;
         Ok(proj)
     }
@@ -250,8 +253,54 @@ impl DirectoryProject {
     pub fn rescan(&mut self) -> Result<Vec<String>> {
         let (registry, created) = scan_workspace(&mut self.files)?;
         self.registry = registry;
+        self.refresh_file_hashes();
         self.refresh_registry_file()?;
         Ok(created)
+    }
+
+    pub fn refresh_file_hashes(&mut self) {
+        self.file_hashes = self
+            .files
+            .iter()
+            .filter(|(k, _)| !k.starts_with(".falx/"))
+            .map(|(k, v)| (k.clone(), hex_encode(&sha256(v)[..16])))
+            .collect();
+    }
+
+    pub fn set_file(&mut self, path: String, bytes: Vec<u8>) {
+        if !path.starts_with(".falx/") {
+            let hash = hex_encode(&sha256(&bytes)[..16]);
+            self.file_hashes.insert(path.clone(), hash);
+        }
+        self.files.insert(path, bytes);
+    }
+
+    pub fn remove_file(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.file_hashes.remove(path);
+        self.files.remove(path)
+    }
+
+    pub fn file_hash(&self, path: &str) -> Option<&str> {
+        self.file_hashes.get(path).map(String::as_str)
+    }
+
+    /// Updates a single native TOML asset file (`.scene.toml`, `.material.toml`, etc.) in place,
+    /// refreshing only its cached file hash and single `AssetRegistry` record without rescanning
+    /// the entire workspace.
+    pub fn update_native_asset_file(
+        &mut self,
+        uid: AssetUid,
+        path: String,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        let hash = hex_encode(&sha256(&bytes)[..16]);
+        self.file_hashes.insert(path.clone(), hash.clone());
+        self.files.insert(path, bytes);
+        if let Some(rec) = self.registry.records.get_mut(&uid) {
+            rec.source_hash = hash;
+        }
+        self.refresh_registry_file()?;
+        Ok(())
     }
 
     pub fn refresh_registry_file(&mut self) -> Result<()> {
@@ -284,19 +333,13 @@ impl DirectoryProject {
     pub fn write_active_scene(&mut self, scene: &SceneToml) -> Result<()> {
         let path = self.active_scene_path()?;
         let bytes = scene.to_toml_bytes()?;
-        self.files.insert(path, bytes);
-        self.rescan()?;
-        Ok(())
+        self.update_native_asset_file(self.active_scene, path, bytes)
     }
 
-    /// Authoring file content hashes (excluding `.falx/cache/` derived artifacts) used for dirty tracking
-    /// and incremental Local/OPFS/HTTP persistence.
+    /// Authoring file content hashes (excluding `.falx/` derived artifacts) used for dirty tracking
+    /// and incremental Local/OPFS/HTTP persistence. Backed by the incremental `file_hashes` cache.
     pub fn authoring_hashes(&self) -> BTreeMap<String, String> {
-        self.files
-            .iter()
-            .filter(|(k, _)| !k.starts_with(".falx/"))
-            .map(|(k, v)| (k.clone(), hex_encode(&sha256(v)[..16])))
-            .collect()
+        self.file_hashes.clone()
     }
 
     /// Generates an HTTP directory manifest JSON listing all authoring files and their hashes.

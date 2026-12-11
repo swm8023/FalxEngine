@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/Icon";
 import { ScrubberInput } from "@/components/ScrubberInput";
 import { useEditorStore } from "@/core/editorStore";
@@ -72,6 +72,17 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
     }
   }, [bridge, uid, pushLog]);
 
+  const pendingMatRef = useRef<MaterialData | null>(null);
+  const rafRef = useRef<number>(0);
+  const syncTimerRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+    };
+  }, [uid]);
+
   if (!mat) return <div className="empty-state">无法加载材质数据</div>;
 
   const textures = snapshot.assets.filter((a) => a.kind === "Texture");
@@ -80,14 +91,48 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
   );
   const asset = snapshot.assets.find((a) => a.uid === uid);
 
-  const commit = (next: MaterialData) => {
-    setMat(next);
+  const applyMaterial = (next: MaterialData, syncNow: boolean) => {
     if (!bridge) return;
     try {
       bridge.updateMaterial(uid, next);
-      syncFromBridge();
+      if (syncNow) {
+        if (syncTimerRef.current) {
+          window.clearTimeout(syncTimerRef.current);
+          syncTimerRef.current = 0;
+        }
+        syncFromBridge();
+      } else {
+        if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = window.setTimeout(() => {
+          syncTimerRef.current = 0;
+          syncFromBridge();
+        }, 150);
+      }
     } catch (err) {
       pushLog((err as Error).message, "error");
+    }
+  };
+
+  const commit = (next: MaterialData) => {
+    setMat(next);
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    }
+    pendingMatRef.current = null;
+    applyMaterial(next, true);
+  };
+
+  const commitCoalesced = (next: MaterialData) => {
+    setMat(next);
+    pendingMatRef.current = next;
+    if (!rafRef.current) {
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = 0;
+        const latest = pendingMatRef.current;
+        pendingMatRef.current = null;
+        if (latest) applyMaterial(latest, false);
+      });
     }
   };
 
@@ -157,7 +202,7 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
               max={1}
               step={0.02}
               value={mat.metallic}
-              onChange={(e) => commit({ ...mat, metallic: Number(e.target.value) })}
+              onChange={(e) => commitCoalesced({ ...mat, metallic: Number(e.target.value) })}
             />
             <span className="range-val">{mat.metallic.toFixed(2)}</span>
           </div>
@@ -172,7 +217,7 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
               max={1}
               step={0.02}
               value={mat.roughness}
-              onChange={(e) => commit({ ...mat, roughness: Number(e.target.value) })}
+              onChange={(e) => commitCoalesced({ ...mat, roughness: Number(e.target.value) })}
             />
             <span className="range-val">{mat.roughness.toFixed(2)}</span>
           </div>
@@ -187,7 +232,7 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
               max={2}
               step={0.05}
               value={mat.normal_scale}
-              onChange={(e) => commit({ ...mat, normal_scale: Number(e.target.value) })}
+              onChange={(e) => commitCoalesced({ ...mat, normal_scale: Number(e.target.value) })}
             />
             <span className="range-val">{mat.normal_scale.toFixed(2)}</span>
           </div>
