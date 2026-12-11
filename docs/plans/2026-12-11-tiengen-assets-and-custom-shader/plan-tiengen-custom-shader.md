@@ -57,10 +57,10 @@
 
 **Acceptance:** Opening a project containing non-builtin `.shader.toml` assets automatically triggers `POST /api/shaders/compile` and hot-loads the compiled `.fshader` into WebGPU via `editor_load_shaders` (gracefully falling back to builtin Lit if unavailable); `InspectorPanel` material editor exposes a `Shader` selector (builtin Lit + project `ShaderLibrary` assets); `ContentBrowserPanel` supports filtering/displaying `ShaderLibrary` assets; `npm run test:browser` verifies `/api/shaders/compile` security + live custom shader compilation and passes cleanly.
 
-- [ ] **Step 1:** Add `compileProjectShaders()` to `EngineBridge` / `WasmEngineBridge` / `MockEngineBridge` and trigger it automatically on project open/reset when project custom shaders exist.
-- [ ] **Step 2:** Add `Shader` dropdown in `InspectorPanel.tsx` material editor, add `ShaderLibrary` kind styling/filter in `types.ts`, `thumbnailPipeline.ts`, and `ContentBrowserPanel.tsx`.
-- [ ] **Step 3:** Extend `engine/tools/browser.test.mjs` with `/api/shaders/compile` security checks (400/403) and custom shader live compile test, then run `npm run editor:typecheck`, `falx-cli build`, `npm run test:host`, and `npm run test:browser`.
-- [ ] **Step 4:** Run `git-workflow` `checkpoint` committing Task 3.
+- [x] **Step 1:** Add `compileProjectShaders()` to `EngineBridge` / `WasmEngineBridge` / `MockEngineBridge` and trigger it automatically on project open/reset when project custom shaders exist.
+- [x] **Step 2:** Add `Shader` dropdown in `InspectorPanel.tsx` material editor, add `ShaderLibrary` kind styling/filter in `types.ts`, `thumbnailPipeline.ts`, and `ContentBrowserPanel.tsx`.
+- [x] **Step 3:** Extend `engine/tools/browser.test.mjs` with `/api/shaders/compile` security checks (400/403) and custom shader live compile test, then run `npm run editor:typecheck`, `falx-cli build`, `npm run test:host`, and `npm run test:browser`.
+- [x] **Step 4:** Run `git-workflow` `checkpoint` committing Task 3.
 
 ---
 

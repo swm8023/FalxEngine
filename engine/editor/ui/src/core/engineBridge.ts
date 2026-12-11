@@ -32,6 +32,7 @@ export interface EngineBridge {
   saveProject(): Promise<void>;
   downloadZip(): void;
   exportTarget(target: ExportPlatform): Promise<void>;
+  compileProjectShaders(): Promise<boolean>;
 
   // Undo / Redo & Scenes
   undo(): void;

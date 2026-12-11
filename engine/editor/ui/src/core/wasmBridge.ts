@@ -150,6 +150,46 @@ export class WasmEngineBridge implements EngineBridge {
     useConsoleStore.getState().push(`导出 ${target.toUpperCase()} 完成`, "info");
   }
 
+  async compileProjectShaders(): Promise<boolean> {
+    const engine = this.engine;
+    if (!engine) return false;
+    const state = this.getState();
+    const customShaders = (state.assets || []).filter(
+      (a) => a.kind === "ShaderLibrary" && !a.builtin
+    );
+    if (customShaders.length === 0) return false;
+    try {
+      engine.call("editor_zip_bytes");
+      const zipBytes = engine.output();
+      const copy = new Uint8Array(zipBytes.byteLength);
+      copy.set(zipBytes);
+      const response = await fetch("/api/shaders/compile", {
+        method: "POST",
+        headers: { "Content-Type": "application/zip" },
+        body: copy.buffer,
+      });
+      if (!response.ok) {
+        const errText = await response.text().catch(() => `HTTP ${response.status}`);
+        useConsoleStore
+          .getState()
+          .push(`工程自定义 Shader 编译未成功，已回退内置 Lit: ${errText}`, "warn");
+        return false;
+      }
+      const fshader = new Uint8Array(await response.arrayBuffer());
+      engine.input(fshader);
+      engine.call("editor_load_shaders");
+      useConsoleStore
+        .getState()
+        .push(`已热编译并加载工程自定义 Shader (${customShaders.length} 个)`, "info");
+      return true;
+    } catch (err) {
+      useConsoleStore
+        .getState()
+        .push(`自定义 Shader 热编译不可用，已回退内置 Lit: ${(err as Error).message}`, "warn");
+      return false;
+    }
+  }
+
   undo(): void {
     this.reqEngine().call("editor_undo");
   }

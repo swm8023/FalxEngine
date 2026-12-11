@@ -199,4 +199,5 @@ export const KIND_STYLE: Record<string, { color: string; label: string }> = {
   Texture: { color: "#34d399", label: "Texture" },
   Ibl: { color: "#fbbf24", label: "HDRI" },
   AnimationClip: { color: "#f472b6", label: "Anim" },
+  ShaderLibrary: { color: "#fb923c", label: "Shader" },
 };

@@ -75,6 +75,7 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
   if (!mat) return <div className="empty-state">无法加载材质数据</div>;
 
   const textures = snapshot.assets.filter((a) => a.kind === "Texture");
+  const shaders = snapshot.assets.filter((a) => a.kind === "ShaderLibrary");
   const asset = snapshot.assets.find((a) => a.uid === uid);
 
   const commit = (next: MaterialData) => {
@@ -101,6 +102,23 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
       </div>
 
       <PropCard title="PBR 表面参数" badge="Hot-Swap">
+        <div className="field-grid">
+          <span className="field-label">Shader</span>
+          <select
+            id="mat-shader"
+            value={mat.shader}
+            onChange={(e) => commit({ ...mat, shader: e.target.value })}
+          >
+            {shaders.map((s) => (
+              <option key={s.uid} value={s.uid}>
+                {s.builtin ? "内置 Lit (engine/lit)" : s.packagePath}
+              </option>
+            ))}
+            {!shaders.some((s) => s.uid === mat.shader) && (
+              <option value={mat.shader}>{mat.shader.slice(0, 12)}…</option>
+            )}
+          </select>
+        </div>
         <div className="field-grid">
           <span className="field-label">Base Color</span>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>

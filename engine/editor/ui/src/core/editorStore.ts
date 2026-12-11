@@ -241,6 +241,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     }));
     get().activateTab("scene");
     get().syncFromBridge();
+    const bridge = get().bridge;
+    if (bridge) void bridge.compileProjectShaders();
   },
 
   setNewProjectDialogOpen: (open) => set({ newProjectDialogOpen: open }),
