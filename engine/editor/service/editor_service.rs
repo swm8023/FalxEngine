@@ -4,8 +4,9 @@ use falx_build::{
     meta::{CookPlatform, TextureMeta},
     project::{
         AnimatorToml, CameraToml, EnvironmentToml, LightToml, MaterialToml, MeshRendererToml,
-        SceneEntityToml,
+        ProjectManifest, RenderSettings, SceneEntityToml,
     },
+    registry::{AssetRecord, AssetRegistry},
 };
 use falx_runtime::{
     fileloader::{
@@ -27,10 +28,19 @@ pub struct PendingFileSync {
     pub deletes: Vec<String>,
 }
 
+struct UndoDelta {
+    manifest: ProjectManifest,
+    settings: RenderSettings,
+    active_scene: AssetUid,
+    full_registry: Option<AssetRegistry>,
+    single_record: Option<(AssetUid, AssetRecord)>,
+    file_changes: Vec<(String, Option<Vec<u8>>)>,
+}
+
 pub struct Editor {
     pub project: DirectoryProject,
-    undo: VecDeque<DirectoryProject>,
-    redo: Vec<DirectoryProject>,
+    undo: VecDeque<UndoDelta>,
+    redo: Vec<UndoDelta>,
     saved_hashes: BTreeMap<String, String>,
 }
 
@@ -70,37 +80,185 @@ impl Editor {
         PendingFileSync { writes, deletes }
     }
 
+    fn push_undo(&mut self, delta: UndoDelta) {
+        if self.undo.len() == 64 {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(delta);
+        self.redo.clear();
+    }
+
+    fn apply_delta(&mut self, delta: UndoDelta) -> UndoDelta {
+        let prev_manifest = std::mem::replace(&mut self.project.manifest, delta.manifest);
+        let prev_settings = std::mem::replace(&mut self.project.settings, delta.settings);
+        let prev_active_scene =
+            std::mem::replace(&mut self.project.active_scene, delta.active_scene);
+
+        let mut inverse_files = Vec::with_capacity(delta.file_changes.len());
+        for (path, target_bytes) in delta.file_changes {
+            let cur = self.project.files.get(&path).cloned();
+            match target_bytes {
+                Some(bytes) => self.project.set_file(path.clone(), bytes),
+                None => {
+                    self.project.remove_file(&path);
+                }
+            }
+            inverse_files.push((path, cur));
+        }
+
+        let (inv_full_registry, inv_single_record) = if let Some(reg) = delta.full_registry {
+            let prev = std::mem::replace(&mut self.project.registry, reg);
+            (Some(prev), None)
+        } else if let Some((uid, rec)) = delta.single_record {
+            let prev = self
+                .project
+                .registry
+                .records
+                .insert(uid, rec)
+                .map(|old| (uid, old));
+            (None, prev)
+        } else {
+            (None, None)
+        };
+        let _ = self.project.refresh_registry_file();
+
+        UndoDelta {
+            manifest: prev_manifest,
+            settings: prev_settings,
+            active_scene: prev_active_scene,
+            full_registry: inv_full_registry,
+            single_record: inv_single_record,
+            file_changes: inverse_files,
+        }
+    }
+
+    /// Fast O(1)-memory transaction for operations that only mutate a single known authoring file
+    /// (and optionally its single `AssetRegistry` record), avoiding cloning large binary assets or
+    /// `.falx/cache/` entries.
+    fn transaction_single_file<T>(
+        &mut self,
+        target_path: String,
+        target_uid: Option<AssetUid>,
+        change: impl FnOnce(&mut DirectoryProject) -> Result<T>,
+    ) -> Result<T> {
+        let prev_bytes = self.project.files.get(&target_path).cloned();
+        let prev_hash = self.project.file_hash(&target_path).map(str::to_owned);
+        let prev_record = target_uid.and_then(|u| self.project.registry.get(u).cloned());
+        let prev_manifest = self.project.manifest.clone();
+        let prev_settings = self.project.settings.clone();
+        let prev_active_scene = self.project.active_scene;
+
+        let result = match change(&mut self.project) {
+            Ok(v) => v,
+            Err(err) => {
+                // Roll back the single file and record if partially mutated before error
+                match prev_bytes {
+                    Some(b) => self.project.set_file(target_path, b),
+                    None => {
+                        self.project.remove_file(&target_path);
+                    }
+                }
+                if let (Some(u), Some(rec)) = (target_uid, prev_record) {
+                    self.project.registry.records.insert(u, rec);
+                    let _ = self.project.refresh_registry_file();
+                }
+                return Err(err);
+            }
+        };
+
+        let after_hash = self.project.file_hash(&target_path).map(str::to_owned);
+        if prev_hash != after_hash || prev_active_scene != self.project.active_scene {
+            self.push_undo(UndoDelta {
+                manifest: prev_manifest,
+                settings: prev_settings,
+                active_scene: prev_active_scene,
+                full_registry: None,
+                single_record: target_uid.zip(prev_record),
+                file_changes: vec![(target_path, prev_bytes)],
+            });
+        }
+        Ok(result)
+    }
+
+    fn transaction_active_scene<T>(
+        &mut self,
+        change: impl FnOnce(&mut DirectoryProject) -> Result<T>,
+    ) -> Result<T> {
+        let path = self.project.active_scene_path()?;
+        let uid = self.project.active_scene;
+        self.transaction_single_file(path, Some(uid), change)
+    }
+
     pub fn transaction<T>(
         &mut self,
         change: impl FnOnce(&mut DirectoryProject) -> Result<T>,
     ) -> Result<T> {
-        let mut next = self.project.clone();
-        let result = change(&mut next)?;
+        // Snapshot only authoring files (never `.falx/cache/`), and record a minimal diff in UndoDelta.
         let before_hashes = self.project.authoring_hashes();
-        let after_hashes = next.authoring_hashes();
-        if before_hashes != after_hashes || self.project.active_scene != next.active_scene {
-            if self.undo.len() == 64 {
-                self.undo.pop_front();
+        let before_authoring: BTreeMap<String, Vec<u8>> = self
+            .project
+            .files
+            .iter()
+            .filter(|(k, _)| !k.starts_with(".falx/"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let prev_manifest = self.project.manifest.clone();
+        let prev_settings = self.project.settings.clone();
+        let prev_active_scene = self.project.active_scene;
+        let prev_registry = self.project.registry.clone();
+
+        let result = match change(&mut self.project) {
+            Ok(v) => v,
+            Err(err) => {
+                // Roll back authoring files & metadata while preserving `.falx/cache/`
+                self.project.files.retain(|k, _| k.starts_with(".falx/"));
+                self.project.files.extend(before_authoring);
+                self.project.manifest = prev_manifest;
+                self.project.settings = prev_settings;
+                self.project.active_scene = prev_active_scene;
+                self.project.registry = prev_registry;
+                self.project.refresh_file_hashes();
+                let _ = self.project.refresh_registry_file();
+                return Err(err);
             }
-            self.undo
-                .push_back(std::mem::replace(&mut self.project, next));
-            self.redo.clear();
-        } else {
-            self.project = next;
+        };
+
+        let after_hashes = self.project.authoring_hashes();
+        if before_hashes != after_hashes || prev_active_scene != self.project.active_scene {
+            let mut file_changes = Vec::new();
+            for (path, before_h) in &before_hashes {
+                if after_hashes.get(path) != Some(before_h) {
+                    file_changes.push((path.clone(), before_authoring.get(path).cloned()));
+                }
+            }
+            for path in after_hashes.keys() {
+                if !before_hashes.contains_key(path) {
+                    file_changes.push((path.clone(), None));
+                }
+            }
+            self.push_undo(UndoDelta {
+                manifest: prev_manifest,
+                settings: prev_settings,
+                active_scene: prev_active_scene,
+                full_registry: Some(prev_registry),
+                single_record: None,
+                file_changes,
+            });
         }
         Ok(result)
     }
 
     pub fn undo(&mut self) {
-        if let Some(prev) = self.undo.pop_back() {
-            self.redo.push(std::mem::replace(&mut self.project, prev));
+        if let Some(delta) = self.undo.pop_back() {
+            let inv = self.apply_delta(delta);
+            self.redo.push(inv);
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some(next) = self.redo.pop() {
-            self.undo
-                .push_back(std::mem::replace(&mut self.project, next));
+        if let Some(delta) = self.redo.pop() {
+            let inv = self.apply_delta(delta);
+            self.undo.push_back(inv);
         }
     }
 
@@ -110,7 +268,7 @@ impl Editor {
         parent: Option<u32>,
         asset_uid: Option<AssetUid>,
     ) -> Result<u32> {
-        self.transaction(|p| {
+        self.transaction_active_scene(|p| {
             let mut scene = p.active_scene_toml()?;
             if let Some(pid) = parent {
                 ensure(
@@ -252,7 +410,7 @@ impl Editor {
     }
 
     pub fn remove_entity(&mut self, id: u32) -> Result<()> {
-        self.transaction(|p| {
+        self.transaction_active_scene(|p| {
             let mut scene = p.active_scene_toml()?;
             ensure(
                 scene.entities.iter().any(|e| e.id == id),
@@ -276,7 +434,7 @@ impl Editor {
     }
 
     pub fn duplicate_entity(&mut self, id: u32) -> Result<u32> {
-        self.transaction(|p| {
+        self.transaction_active_scene(|p| {
             let mut scene = p.active_scene_toml()?;
             ensure(
                 scene.entities.iter().any(|e| e.id == id),
@@ -327,7 +485,7 @@ impl Editor {
     }
 
     pub fn reparent_entity(&mut self, id: u32, new_parent: Option<u32>) -> Result<()> {
-        self.transaction(|p| {
+        self.transaction_active_scene(|p| {
             let mut scene = p.active_scene_toml()?;
             ensure(
                 scene.entities.iter().any(|e| e.id == id),
@@ -361,7 +519,7 @@ impl Editor {
     }
 
     pub fn rename_entity(&mut self, id: u32, name: String) -> Result<()> {
-        self.transaction(|p| {
+        self.transaction_active_scene(|p| {
             ensure(
                 !name.trim().is_empty() && name.len() <= 128,
                 "invalid entity name",
@@ -378,7 +536,7 @@ impl Editor {
     }
 
     pub fn set_transform(&mut self, id: u32, transform: Transform) -> Result<()> {
-        self.transaction(|p| {
+        self.transaction_active_scene(|p| {
             ensure(transform.valid(), "invalid transform")?;
             let mut scene = p.active_scene_toml()?;
             let e = scene
@@ -394,7 +552,7 @@ impl Editor {
     }
 
     pub fn set_visibility(&mut self, id: u32, visible: bool) -> Result<()> {
-        self.transaction(|p| {
+        self.transaction_active_scene(|p| {
             let mut scene = p.active_scene_toml()?;
             scene
                 .entities
@@ -412,7 +570,7 @@ impl Editor {
         slot: usize,
         material: Option<AssetUid>,
     ) -> Result<()> {
-        self.transaction(|p| {
+        self.transaction_active_scene(|p| {
             let mut scene = p.active_scene_toml()?;
             let e = scene
                 .entities
@@ -432,7 +590,7 @@ impl Editor {
     }
 
     pub fn set_entity_shadows(&mut self, id: u32, cast: bool, receive: bool) -> Result<()> {
-        self.transaction(|p| {
+        self.transaction_active_scene(|p| {
             let mut scene = p.active_scene_toml()?;
             let e = scene
                 .entities
@@ -450,7 +608,7 @@ impl Editor {
     }
 
     pub fn set_entity_light(&mut self, id: u32, light: LightToml) -> Result<()> {
-        self.transaction(|p| {
+        self.transaction_active_scene(|p| {
             let mut scene = p.active_scene_toml()?;
             scene
                 .entities
@@ -463,7 +621,7 @@ impl Editor {
     }
 
     pub fn set_entity_environment(&mut self, id: u32, env: EnvironmentToml) -> Result<()> {
-        self.transaction(|p| {
+        self.transaction_active_scene(|p| {
             let mut scene = p.active_scene_toml()?;
             scene
                 .entities
@@ -476,7 +634,7 @@ impl Editor {
     }
 
     pub fn set_entity_animator(&mut self, id: u32, anim: Option<AnimatorToml>) -> Result<()> {
-        self.transaction(|p| {
+        self.transaction_active_scene(|p| {
             let mut scene = p.active_scene_toml()?;
             scene
                 .entities
@@ -489,7 +647,7 @@ impl Editor {
     }
 
     pub fn set_main_camera(&mut self, pose: CameraPose) -> Result<()> {
-        self.transaction(|p| {
+        self.transaction_active_scene(|p| {
             ensure(pose.valid(), "invalid camera pose")?;
             let mut scene = p.active_scene_toml()?;
             let cam_idx = scene
@@ -570,7 +728,16 @@ impl Editor {
     }
 
     pub fn update_material(&mut self, uid: AssetUid, updated: MaterialToml) -> Result<CookedAsset> {
-        self.transaction(|p| asset_ops::update_material_asset(p, uid, updated))
+        let path = self
+            .project
+            .registry
+            .get(uid)
+            .ok_or_else(|| Error("material not found".into()))?
+            .source_file
+            .clone();
+        self.transaction_single_file(path, Some(uid), |p| {
+            asset_ops::update_material_asset(p, uid, updated)
+        })
     }
 
     pub fn update_texture_meta(
@@ -579,7 +746,15 @@ impl Editor {
         updated: TextureMeta,
         platform: CookPlatform,
     ) -> Result<CookedAsset> {
-        self.transaction(|p| asset_ops::update_texture_meta(p, uid, updated, platform))
+        let meta_path = self
+            .project
+            .registry
+            .get(uid)
+            .and_then(|r| r.meta_file.clone())
+            .ok_or_else(|| Error("texture has no .meta file".into()))?;
+        self.transaction_single_file(meta_path, None, |p| {
+            asset_ops::update_texture_meta(p, uid, updated, platform)
+        })
     }
 
     pub fn override_model_slot(
@@ -613,24 +788,26 @@ impl Editor {
             .records
             .values()
             .map(|r| {
-                let mut hash_input = Vec::new();
-                if let Some(src) = self.project.files.get(&r.source_file) {
-                    hash_input.extend_from_slice(src);
-                }
-                if let Some(meta_path) = &r.meta_file
-                    && let Some(meta_bytes) = self.project.files.get(meta_path)
-                {
-                    hash_input.push(0xff);
-                    hash_input.extend_from_slice(meta_bytes);
-                }
-                if let Some(sub) = &r.sub_name {
-                    hash_input.push(0xfe);
-                    hash_input.extend_from_slice(sub.as_bytes());
-                }
-                let content_hash = if hash_input.is_empty() {
+                let content_hash = if r.is_builtin {
                     hex_encode(&sha256(r.uid.to_canonical().as_bytes())[..8])
                 } else {
-                    hex_encode(&sha256(&hash_input)[..8])
+                    let mut key = String::with_capacity(80);
+                    key.push_str(
+                        self.project
+                            .file_hash(&r.source_file)
+                            .unwrap_or(&r.source_hash),
+                    );
+                    if let Some(meta_path) = &r.meta_file
+                        && let Some(mh) = self.project.file_hash(meta_path)
+                    {
+                        key.push(':');
+                        key.push_str(mh);
+                    }
+                    if let Some(sub) = &r.sub_name {
+                        key.push('#');
+                        key.push_str(sub);
+                    }
+                    hex_encode(&sha256(key.as_bytes())[..8])
                 };
                 serde_json::json!({
                     "uid": r.uid.to_canonical(),
@@ -645,9 +822,10 @@ impl Editor {
             })
             .collect();
         let sync = self.pending_file_sync();
+        let dirty = !sync.writes.is_empty() || !sync.deletes.is_empty();
         let val = serde_json::json!({
             "name": self.project.manifest.name,
-            "dirty": self.dirty(),
+            "dirty": dirty,
             "undo": !self.undo.is_empty(),
             "redo": !self.redo.is_empty(),
             "activeScene": self.project.active_scene.to_canonical(),
@@ -875,5 +1053,135 @@ mod tests {
         let h2 = hash_of(&editor);
         assert_eq!(h2.len(), 16);
         assert_ne!(h1, h2, "contentHash must change when material bytes change");
+    }
+
+    #[test]
+    fn incremental_hashes_undo_and_selective_preview_cooking() {
+        let mut editor = Editor::new(DirectoryProject::new("PerfTest"));
+        let tex_uid = editor
+            .import_asset("textures", "albedo.png", tiny_png([200, 120, 60, 255]))
+            .unwrap();
+        let cube = builtin_cube_mesh();
+        let glb = build_sample_glb(
+            &[("prop", &cube, Some(0))],
+            &[("stone", [0.7, 0.7, 0.75, 1.0], 0.1, 0.7)],
+            None,
+        );
+        let model_uid = editor.import_asset("models", "prop.glb", glb).unwrap();
+        let mat_uid = editor.create_material("materials", "prop_mat").unwrap();
+        let mut mat = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
+        mat.base_color_texture = Some(tex_uid);
+        editor.update_material(mat_uid, mat).unwrap();
+        let ent = editor.add_entity("mesh", None, Some(model_uid)).unwrap();
+        editor
+            .set_entity_material(ent, 0, Some(mat_uid))
+            .unwrap();
+        editor.acknowledge_save();
+        assert!(!editor.dirty());
+
+        let assert_hashes_match_full = |proj: &DirectoryProject| {
+            let full: BTreeMap<String, String> = proj
+                .files
+                .iter()
+                .filter(|(k, _)| !k.starts_with(".falx/"))
+                .map(|(k, v)| (k.clone(), hex_encode(&sha256(v)[..16])))
+                .collect();
+            assert_eq!(
+                proj.authoring_hashes(),
+                full,
+                "cached authoring_hashes must exactly match full SHA-256 computation"
+            );
+        };
+        assert_hashes_match_full(&editor.project);
+
+        // First selective cook populates loaded_keys with all dependencies
+        let mut loaded_keys: BTreeMap<AssetUid, String> = BTreeMap::new();
+        let (_scene1, batch1) = asset_ops::cook_active_scene_delta(
+            &mut editor.project,
+            CookPlatform::Web,
+            &mut loaded_keys,
+        )
+        .unwrap();
+        assert!(batch1.contains_key(&model_uid));
+        assert!(batch1.contains_key(&mat_uid));
+        assert!(batch1.contains_key(&tex_uid));
+
+        // Transform + visibility edits must NOT re-cook any mesh/material/texture
+        editor
+            .set_transform(
+                ent,
+                Transform {
+                    translation: [3.0, 1.0, -2.0],
+                    rotation: [0.0; 3],
+                    scale: [1.0; 3],
+                },
+            )
+            .unwrap();
+        editor.set_visibility(ent, false).unwrap();
+        assert!(editor.dirty());
+        assert_hashes_match_full(&editor.project);
+
+        let (scene2, batch2) = asset_ops::cook_active_scene_delta(
+            &mut editor.project,
+            CookPlatform::Web,
+            &mut loaded_keys,
+        )
+        .unwrap();
+        assert!(
+            batch2.is_empty(),
+            "transform/visibility edits must not re-decode unchanged assets, got {:?}",
+            batch2.keys().collect::<Vec<_>>()
+        );
+        assert!(!scene2.entities.iter().find(|e| e.id == ent).unwrap().visible);
+
+        // Editing material roughness must ONLY re-cook that material, not its texture or mesh
+        let mut mat2 = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
+        mat2.roughness = 0.22;
+        editor.update_material(mat_uid, mat2).unwrap();
+        assert_hashes_match_full(&editor.project);
+
+        let (_scene3, batch3) = asset_ops::cook_active_scene_delta(
+            &mut editor.project,
+            CookPlatform::Web,
+            &mut loaded_keys,
+        )
+        .unwrap();
+        assert_eq!(batch3.len(), 1);
+        assert!(batch3.contains_key(&mat_uid));
+
+        // Undo material edit -> re-cooks only the reverted material and preserves .falx/cache/
+        let cache_count_before = editor
+            .project
+            .files
+            .keys()
+            .filter(|k| k.starts_with(".falx/cache/"))
+            .count();
+        assert!(cache_count_before > 0);
+        editor.undo();
+        assert_hashes_match_full(&editor.project);
+        let cache_count_after = editor
+            .project
+            .files
+            .keys()
+            .filter(|k| k.starts_with(".falx/cache/"))
+            .count();
+        assert_eq!(
+            cache_count_after, cache_count_before,
+            "undo must preserve derived .falx/cache/ entries"
+        );
+        let (_scene4, batch4) = asset_ops::cook_active_scene_delta(
+            &mut editor.project,
+            CookPlatform::Web,
+            &mut loaded_keys,
+        )
+        .unwrap();
+        assert_eq!(batch4.len(), 1);
+        assert!(batch4.contains_key(&mat_uid));
+
+        // Undo visibility + transform -> back to clean state
+        editor.undo();
+        editor.undo();
+        assert!(!editor.dirty());
+        assert_hashes_match_full(&editor.project);
     }
 }

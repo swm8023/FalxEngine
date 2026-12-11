@@ -22,11 +22,30 @@ const WORLD_MATERIAL_PREVIEW: WorldId = WorldId(3);
 
 thread_local! {
     static EDITOR: RefCell<Editor> = RefCell::new(Editor::new(DirectoryProject::new("Untitled")));
+    static LOADED_ASSET_KEYS: RefCell<BTreeMap<AssetUid, String>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+fn clear_loaded_assets() {
+    LOADED_ASSET_KEYS.with(|k| k.borrow_mut().clear());
+}
+
+fn record_loaded_asset(project: &DirectoryProject, uid: AssetUid) {
+    if let Some(key) = asset_ops::asset_residency_key(project, uid) {
+        LOADED_ASSET_KEYS.with(|k| {
+            k.borrow_mut().insert(uid, key);
+        });
+    }
 }
 
 fn sync_main_preview() -> Result<()> {
     let (scene, cooked_map) = EDITOR.with(|e| {
-        asset_ops::cook_active_scene_closure(&mut e.borrow_mut().project, CookPlatform::Web)
+        LOADED_ASSET_KEYS.with(|keys| {
+            asset_ops::cook_active_scene_delta(
+                &mut e.borrow_mut().project,
+                CookPlatform::Web,
+                &mut keys.borrow_mut(),
+            )
+        })
     })?;
     let batch: Vec<(AssetUid, Arc<CookedAsset>)> = cooked_map
         .into_iter()
@@ -53,6 +72,7 @@ pub fn editor_new() -> i32 {
     let name = String::from_utf8_lossy(&runtime::input()).to_string();
     let project = DirectoryProject::new(if name.is_empty() { "MyGame" } else { &name });
     EDITOR.with(|e| *e.borrow_mut() = Editor::new(project));
+    clear_loaded_assets();
     runtime::result(sync_main_preview())
 }
 
@@ -64,6 +84,7 @@ pub fn editor_open_zip() -> i32 {
         let mut editor = Editor::new(p);
         editor.acknowledge_save();
         EDITOR.with(|e| *e.borrow_mut() = editor);
+        clear_loaded_assets();
         sync_main_preview()
     });
     runtime::result(result)
@@ -94,6 +115,7 @@ pub fn editor_finish_open() -> i32 {
         let mut editor = Editor::new(p);
         editor.acknowledge_save();
         EDITOR.with(|e| *e.borrow_mut() = editor);
+        clear_loaded_assets();
         sync_main_preview()
     });
     runtime::result(result)
@@ -295,8 +317,10 @@ pub fn editor_set_entity_animator(id: u32) -> i32 {
 
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_commit_camera() -> i32 {
+    // Live World camera was already updated by `engine_orbit`; persist pose to SceneToml + Undo
+    // without rebuilding WORLD_MAIN or re-uploading GPU assets.
     match runtime::with(|s| s.app.camera_pose()) {
-        Some(pose) => execute(|e| e.set_main_camera(pose)),
+        Some(pose) => runtime::result(EDITOR.with(|e| e.borrow_mut().set_main_camera(pose))),
         None => runtime::result(Err(Error("camera missing".into()))),
     }
 }
@@ -394,21 +418,29 @@ pub fn editor_update_material(uid_str: String) -> i32 {
         let uid = AssetUid::parse(&uid_str)?;
         let updated: MaterialToml = serde_json::from_slice(&bytes)
             .map_err(|e| Error(format!("invalid material JSON: {e}")))?;
-        let cooked = EDITOR.with(|e| e.borrow_mut().update_material(uid, updated))?;
+        let cooked = EDITOR.with(|e| {
+            let mut ed = e.borrow_mut();
+            let c = ed.update_material(uid, updated)?;
+            record_loaded_asset(&ed.project, uid);
+            Ok::<_, Error>(c)
+        })?;
         runtime::hot_swap_asset(uid, &cooked);
-        // Ensure any newly referenced texture is cooked and resident in AssetStore.
+        // Ensure only newly referenced or modified textures are cooked and uploaded to AssetStore.
         if let CookedAsset::Material(ref m) = cooked {
             let deps = m.dependencies();
-            EDITOR.with(|e| -> Result<()> {
-                let mut ed = e.borrow_mut();
-                let proj = &mut ed.project;
-                let mut cooker = falx_build::cook::LazyCooker::new(&mut proj.files, &proj.registry);
-                for dep in deps {
-                    let c = cooker.cook_uid(dep, CookPlatform::Web)?;
-                    runtime::hot_swap_asset(dep, &c);
-                }
-                Ok(())
+            let missing = EDITOR.with(|e| {
+                LOADED_ASSET_KEYS.with(|keys| {
+                    asset_ops::cook_closure_delta(
+                        &mut e.borrow_mut().project,
+                        &deps,
+                        CookPlatform::Web,
+                        &mut keys.borrow_mut(),
+                    )
+                })
             })?;
+            for (dep, c) in missing {
+                runtime::hot_swap_asset(dep, &c);
+            }
         }
         Ok(())
     })();
@@ -447,7 +479,14 @@ pub fn editor_update_texture_meta(uid_str: String, platform_str: String) -> i32 
         let uid = AssetUid::parse(&uid_str)?;
         let meta: TextureMeta = serde_json::from_slice(&bytes)
             .map_err(|e| Error(format!("invalid texture meta JSON: {e}")))?;
-        let cooked = EDITOR.with(|e| e.borrow_mut().update_texture_meta(uid, meta, platform))?;
+        let cooked = EDITOR.with(|e| {
+            let mut ed = e.borrow_mut();
+            let c = ed.update_texture_meta(uid, meta, platform)?;
+            if platform == CookPlatform::Web {
+                record_loaded_asset(&ed.project, uid);
+            }
+            Ok::<_, Error>(c)
+        })?;
         if platform == CookPlatform::Web {
             runtime::hot_swap_asset(uid, &cooked);
         }
@@ -481,8 +520,10 @@ pub fn editor_override_model_slot(model_uid: String, slot_key: String, mat_uid: 
             Some(AssetUid::parse(&mat_uid)?)
         };
         let cooked = EDITOR.with(|e| {
-            e.borrow_mut()
-                .override_model_slot(muid, &slot_key, mat, CookPlatform::Web)
+            let mut ed = e.borrow_mut();
+            let c = ed.override_model_slot(muid, &slot_key, mat, CookPlatform::Web)?;
+            record_loaded_asset(&ed.project, muid);
+            Ok::<_, Error>(c)
         })?;
         runtime::hot_swap_asset(muid, &cooked);
         Ok(())
@@ -531,11 +572,14 @@ pub fn editor_activate_preview(
                     roots.push(a);
                 }
                 let batch = EDITOR.with(|e| -> Result<Vec<(AssetUid, Arc<CookedAsset>)>> {
-                    let mut ed = e.borrow_mut();
-                    let proj = &mut ed.project;
-                    let mut cooker =
-                        falx_build::cook::LazyCooker::new(&mut proj.files, &proj.registry);
-                    let map = cooker.cook_closure(&roots, CookPlatform::Web)?;
+                    let map = LOADED_ASSET_KEYS.with(|keys| {
+                        asset_ops::cook_closure_delta(
+                            &mut e.borrow_mut().project,
+                            &roots,
+                            CookPlatform::Web,
+                            &mut keys.borrow_mut(),
+                        )
+                    })?;
                     Ok(map.into_iter().map(|(u, a)| (u, Arc::new(a))).collect())
                 })?;
                 let preview = build_asset_preview_scene(uid, None, anim_uid);
@@ -549,11 +593,14 @@ pub fn editor_activate_preview(
                     builtin_uids::sphere_mesh()
                 };
                 let batch = EDITOR.with(|e| -> Result<Vec<(AssetUid, Arc<CookedAsset>)>> {
-                    let mut ed = e.borrow_mut();
-                    let proj = &mut ed.project;
-                    let mut cooker =
-                        falx_build::cook::LazyCooker::new(&mut proj.files, &proj.registry);
-                    let map = cooker.cook_closure(&[mat_uid], CookPlatform::Web)?;
+                    let map = LOADED_ASSET_KEYS.with(|keys| {
+                        asset_ops::cook_closure_delta(
+                            &mut e.borrow_mut().project,
+                            &[mat_uid],
+                            CookPlatform::Web,
+                            &mut keys.borrow_mut(),
+                        )
+                    })?;
                     Ok(map.into_iter().map(|(u, a)| (u, Arc::new(a))).collect())
                 })?;
                 let preview = build_asset_preview_scene(mesh_uid, Some(mat_uid), None);

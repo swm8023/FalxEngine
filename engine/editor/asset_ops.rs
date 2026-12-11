@@ -246,10 +246,7 @@ pub fn update_material_asset(
         "only native .material.toml assets can be edited directly",
     )?;
     let cooked = updated.to_cooked()?;
-    project
-        .files
-        .insert(rec.source_file, updated.to_toml_bytes()?);
-    project.rescan()?;
+    project.update_native_asset_file(uid, rec.source_file, updated.to_toml_bytes()?)?;
     Ok(CookedAsset::Material(cooked))
 }
 
@@ -272,8 +269,7 @@ pub fn update_texture_meta(
     let mut meta = AssetMeta::parse(&meta_path, &project.files[&meta_path])?;
     ensure(meta.kind == MetaKind::Texture, "asset is not a texture")?;
     meta.texture = Some(updated_tex_meta);
-    project.files.insert(meta_path, meta.to_toml_bytes()?);
-    project.rescan()?;
+    project.set_file(meta_path, meta.to_toml_bytes()?);
     let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
     cooker.cook_uid(uid, platform)
 }
@@ -522,6 +518,101 @@ pub fn read_material_toml(project: &DirectoryProject, uid: AssetUid) -> Result<M
         "not a native .material.toml",
     )?;
     MaterialToml::parse(&rec.source_file, &project.files[&rec.source_file])
+}
+
+/// Computes a fast O(1) residency key for an asset based on its cached `source_hash` and optional
+/// `.meta` cached hash (no raw file hashing or TOML parsing).
+pub fn asset_residency_key(project: &DirectoryProject, uid: AssetUid) -> Option<String> {
+    let rec = project.registry.get(uid)?;
+    if rec.is_builtin {
+        return Some("builtin-v1".to_owned());
+    }
+    let mut key = rec.source_hash.clone();
+    if let Some(meta_path) = &rec.meta_file
+        && let Some(mh) = project.file_hash(meta_path)
+    {
+        key.push(':');
+        key.push_str(mh);
+    }
+    Some(key)
+}
+
+/// Cooks only missing or changed dependency assets for `roots`, skipping any asset whose cached
+/// residency key already matches `loaded_keys` (preventing redundant `.fcook` decoding and GPU re-uploads).
+pub fn cook_closure_delta(
+    project: &mut DirectoryProject,
+    roots: &[AssetUid],
+    platform: CookPlatform,
+    loaded_keys: &mut BTreeMap<AssetUid, String>,
+) -> Result<BTreeMap<AssetUid, CookedAsset>> {
+    let mut queue: Vec<AssetUid> = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+
+    // Re-cook any previously resident asset whose source or .meta hash changed (e.g., via edit or undo/redo).
+    let stale: Vec<AssetUid> = loaded_keys
+        .iter()
+        .filter_map(|(&uid, loaded_key)| {
+            let cur = asset_residency_key(project, uid);
+            match cur {
+                Some(ref k) if k == loaded_key => None,
+                Some(_) => Some(uid),
+                None => None,
+            }
+        })
+        .collect();
+    for uid in stale {
+        queue.push(uid);
+    }
+    for &root in roots {
+        queue.push(root);
+    }
+
+    let mut delta = BTreeMap::new();
+    while let Some(uid) = queue.pop() {
+        if !visited.insert(uid) {
+            continue;
+        }
+        let Some(rec) = project.registry.get(uid) else {
+            continue;
+        };
+        if rec.kind == ResourceKind::ShaderLibrary {
+            continue;
+        }
+        let Some(cur_key) = asset_residency_key(project, uid) else {
+            continue;
+        };
+        if loaded_keys.get(&uid) == Some(&cur_key) {
+            continue;
+        }
+        let cooked = {
+            let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
+            cooker.cook_uid(uid, platform)?
+        };
+        for dep in cooked.dependencies() {
+            if !visited.contains(&dep) {
+                queue.push(dep);
+            }
+        }
+        loaded_keys.insert(uid, cur_key);
+        delta.insert(uid, cooked);
+    }
+    Ok(delta)
+}
+
+/// Cooks the active `SceneAsset` directly from its TOML and incrementally cooks ONLY missing or
+/// changed transitive dependencies relative to `loaded_keys`.
+pub fn cook_active_scene_delta(
+    project: &mut DirectoryProject,
+    platform: CookPlatform,
+    loaded_keys: &mut BTreeMap<AssetUid, String>,
+) -> Result<(
+    falx_runtime::fileloader::cooked::SceneAsset,
+    BTreeMap<AssetUid, CookedAsset>,
+)> {
+    let scene = project.active_scene_toml()?.to_cooked()?;
+    let roots = CookedAsset::Scene(scene.clone()).dependencies();
+    let delta = cook_closure_delta(project, &roots, platform, loaded_keys)?;
+    Ok((scene, delta))
 }
 
 /// Cooks the entire active scene dependency closure for `platform` (for preview or export).
