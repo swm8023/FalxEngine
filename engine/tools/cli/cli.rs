@@ -1393,4 +1393,109 @@ mod tests {
         assert!(paks.contains_key("game.fpak"));
         assert!(library.variants.len() >= 5);
     }
+
+    #[test]
+    fn project_custom_shader_compiles_for_web_vulkan_and_editor_compile_endpoint() {
+        let root = workspace_root();
+        let mut proj = falx_editor::project::DirectoryProject::new("CustomShaderTest");
+        let custom_uid =
+            falx_runtime::fileloader::uid::AssetUid::deterministic("falx.shader", "/assets/shaders/stylized");
+
+        let shader_toml = format!(
+            r#"uid = "{}"
+name = "TiengenStylized"
+source = "stylized.wesl"
+
+[properties.base_color]
+type = "color"
+default = [1.0, 1.0, 1.0, 1.0]
+binding = "material.base_color"
+
+[properties.metallic]
+type = "float"
+default = 0.0
+binding = "material.metallic"
+
+[properties.roughness]
+type = "float"
+default = 0.5
+binding = "material.roughness"
+
+[properties.base_color_texture]
+type = "texture2d"
+binding = "base_color_texture"
+
+[variants.USE_BASE_COLOR_TEXTURE]
+source = "material"
+values = [false, true]
+default = false
+
+[variants.USE_ALPHA_MASK]
+source = "material"
+values = [false, true]
+default = false
+
+[passes.forward]
+role = "forward_opaque"
+vertex = "vertex_main"
+fragment = "fragment_main"
+variants = ["USE_BASE_COLOR_TEXTURE", "USE_ALPHA_MASK"]
+cull = "back"
+depth_write = true
+"#,
+            custom_uid.to_canonical()
+        );
+        let lit_src = fs::read_to_string(root.join("engine/assets/shaders/lit.wesl")).unwrap();
+        let custom_wesl = lit_src.replace("import package::pbr_lighting::", "import falx::pbr_lighting::");
+
+        proj.files.insert(
+            "assets/shaders/stylized.shader.toml".into(),
+            shader_toml.into_bytes(),
+        );
+        proj.files.insert(
+            "assets/shaders/stylized.wesl".into(),
+            custom_wesl.into_bytes(),
+        );
+        proj.rescan().unwrap();
+
+        let mat_uid = falx_editor::asset_ops::create_material_asset(&mut proj, "materials", "custom_mat").unwrap();
+        let mut mat = falx_editor::asset_ops::read_material_toml(&proj, mat_uid).unwrap();
+        mat.shader = custom_uid;
+        falx_editor::asset_ops::update_material_asset(&mut proj, mat_uid, mat).unwrap();
+
+        let web_lib = project_assets::project_shader_library(&root, &proj, shader_build::ShaderTarget::Web).unwrap();
+        assert_eq!(
+            web_lib.shader_uids.get(&custom_uid.to_canonical()).map(String::as_str),
+            Some("assets/shaders/stylized.shader.toml")
+        );
+        assert!(
+            web_lib
+                .variants
+                .iter()
+                .any(|v| v.shader == "assets/shaders/stylized.shader.toml" && v.role == "forward_opaque"),
+            "compiled Web library must contain custom shader forward_opaque variants"
+        );
+
+        let vk_lib = project_assets::project_shader_library(&root, &proj, shader_build::ShaderTarget::Vulkan).unwrap();
+        assert!(
+            vk_lib
+                .variants
+                .iter()
+                .any(|v| v.shader == "assets/shaders/stylized.shader.toml" && v.role == "forward_opaque"),
+            "compiled Vulkan library must contain custom shader forward_opaque variants"
+        );
+
+        // /api/shaders/compile endpoint returns encoded ShaderLibrary for valid ZIP, 400 for invalid
+        let bad = export::request(&root, "/api/shaders/compile", b"not-a-zip");
+        assert_eq!(bad.status, 400);
+
+        let zip = proj.to_zip_bytes().unwrap();
+        let resp = export::request(&root, "/api/shaders/compile", &zip);
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let decoded = falx_runtime::fileloader::shader::ShaderLibrary::decode(&resp.body).unwrap();
+        assert_eq!(
+            decoded.shader_uids.get(&custom_uid.to_canonical()).map(String::as_str),
+            Some("assets/shaders/stylized.shader.toml")
+        );
+    }
 }

@@ -36,6 +36,8 @@ pub enum ShaderTarget {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
+    #[serde(default, rename = "uid")]
+    _uid: Option<String>,
     name: String,
     source: String,
     #[serde(default)]

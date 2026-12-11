@@ -14,7 +14,7 @@ const MAX_PROJECT_BYTES: usize = 256 * 1024 * 1024;
 use falx_runtime::fileloader::{
     cooked::{AlphaMode, CookedAsset},
     shader::{ShaderArtifact, ShaderLibrary, ShaderRequest, VariantValue},
-    uid::{AssetUid, ResourceKind},
+    uid::{AssetUid, ResourceKind, builtin_uids},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -156,25 +156,80 @@ pub fn editor_shader_library(root: &Path) -> Result<ShaderLibrary> {
         ShaderRequest::new(SKYBOX),
         ShaderRequest::new(TONE_MAP),
     ];
-    shader_build::build_assets(root, &BTreeMap::new(), &requests, ShaderTarget::Web)
+    let mut library =
+        shader_build::build_assets(root, &BTreeMap::new(), &requests, ShaderTarget::Web)?;
+    library
+        .shader_uids
+        .insert(builtin_uids::lit_shader().to_canonical(), LIT.into());
+    Ok(library)
 }
 
-/// Builds the minimal shader library required by `project` for `target`.
+fn shader_declared_variants(bytes: &[u8]) -> BTreeSet<String> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return BTreeSet::new();
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(text) else {
+        return BTreeSet::new();
+    };
+    val.get("variants")
+        .and_then(|v| v.as_table())
+        .map(|tbl| tbl.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn custom_shader_request(
+    shader_path: &str,
+    declared: &BTreeSet<String>,
+    use_base_color_texture: bool,
+    use_alpha_mask: bool,
+) -> ShaderRequest {
+    let mut req = ShaderRequest::new(shader_path);
+    if declared.contains("USE_BASE_COLOR_TEXTURE") {
+        req.material.insert(
+            "USE_BASE_COLOR_TEXTURE".into(),
+            VariantValue::Bool(use_base_color_texture),
+        );
+    }
+    if declared.contains("USE_ALPHA_MASK") {
+        req.material
+            .insert("USE_ALPHA_MASK".into(), VariantValue::Bool(use_alpha_mask));
+    }
+    req
+}
+
+/// Builds the minimal shader library required by `project` for `target`, including any
+/// project-owned `.shader.toml` + `.wesl` assets referenced by materials or registered in `assets/`.
 pub fn project_shader_library(
     root: &Path,
     project: &DirectoryProject,
     target: ShaderTarget,
 ) -> Result<ShaderLibrary> {
-    let mut combos = BTreeSet::new();
-    combos.insert((false, false));
+    let mut lit_combos = BTreeSet::new();
+    lit_combos.insert((false, false));
+
+    let mut custom_shaders: BTreeMap<AssetUid, String> = BTreeMap::new();
+    let mut custom_combos: BTreeMap<String, BTreeSet<(bool, bool)>> = BTreeMap::new();
+    for rec in project.registry.records.values() {
+        if rec.kind == ResourceKind::ShaderLibrary && !rec.is_builtin {
+            custom_shaders.insert(rec.uid, rec.source_file.clone());
+            let entry = custom_combos.entry(rec.source_file.clone()).or_default();
+            entry.insert((false, false));
+            entry.insert((true, false));
+        }
+    }
 
     for (path, bytes) in &project.files {
         if path.starts_with("assets/") && path.ends_with(".material.toml") {
             let mat = MaterialToml::parse(path, bytes)?;
-            combos.insert((
+            let combo = (
                 mat.base_color_texture.is_some(),
                 mat.alpha_mode == AlphaMode::Mask,
-            ));
+            );
+            if let Some(custom_path) = custom_shaders.get(&mat.shader) {
+                custom_combos.entry(custom_path.clone()).or_default().insert(combo);
+            } else {
+                lit_combos.insert(combo);
+            }
         }
     }
     // Embedded glTF model materials may also use base color textures.
@@ -184,12 +239,22 @@ pub fn project_shader_library(
         .values()
         .any(|r| r.kind == ResourceKind::Material && r.source_file.ends_with(".glb"))
     {
-        combos.insert((true, false));
+        lit_combos.insert((true, false));
     }
 
     let mut requests = Vec::new();
-    for (tex, mask) in combos {
+    for (tex, mask) in lit_combos {
         requests.push(lit_request(tex, mask));
+    }
+    for (shader_path, combos) in &custom_combos {
+        let declared = project
+            .files
+            .get(shader_path)
+            .map(|b| shader_declared_variants(b))
+            .unwrap_or_default();
+        for &(tex, mask) in combos {
+            requests.push(custom_shader_request(shader_path, &declared, tex, mask));
+        }
     }
     requests.push(ShaderRequest::new(SHADOW));
     requests.push(ShaderRequest::new(SKYBOX));
@@ -202,7 +267,14 @@ pub fn project_shader_library(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
-    shader_build::build_assets(root, &shader_sources, &requests, target)
+    let mut library = shader_build::build_assets(root, &shader_sources, &requests, target)?;
+    library
+        .shader_uids
+        .insert(builtin_uids::lit_shader().to_canonical(), LIT.into());
+    for (uid, path) in custom_shaders {
+        library.shader_uids.insert(uid.to_canonical(), path);
+    }
+    Ok(library)
 }
 
 pub fn cook_project(
