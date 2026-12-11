@@ -3,6 +3,7 @@
 /dist/
 /node_modules/
 /.worktree/
+/examples/tiengen-demo/
 .falx/
 __pycache__/
 *.pyc

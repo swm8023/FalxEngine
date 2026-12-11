@@ -75,7 +75,9 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
   if (!mat) return <div className="empty-state">无法加载材质数据</div>;
 
   const textures = snapshot.assets.filter((a) => a.kind === "Texture");
-  const shaders = snapshot.assets.filter((a) => a.kind === "ShaderLibrary");
+  const shaders = snapshot.assets.filter(
+    (a) => a.kind === "ShaderLibrary" && (!a.builtin || a.packagePath === "/engine/shaders/lit")
+  );
   const asset = snapshot.assets.find((a) => a.uid === uid);
 
   const commit = (next: MaterialData) => {
