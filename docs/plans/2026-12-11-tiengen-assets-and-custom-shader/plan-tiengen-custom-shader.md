@@ -18,10 +18,10 @@
 
 **Acceptance:** `ShaderLibrary` carries `#[serde(default)] pub shader_uids: BTreeMap<String, String>` while remaining 100% compatible with existing version-1 `.fshader` payloads; `PbrShaders::forward()` routes by `material.shader` UID to the matching `forward_opaque` variant and gracefully falls back to `engine/lit.shader.toml` when a custom shader is absent from the library.
 
-- [ ] **Step 1 (RED):** Add unit tests in `engine/runtime/render/pbr_renderer.rs` verifying that `PbrShaders::forward()` picks distinct variant indices for builtin Lit vs a custom shader UID registered in `shader_uids`, and falls back to builtin Lit when an unknown shader UID is requested; run `cargo test -p falx-runtime` and confirm failure.
-- [ ] **Step 2 (GREEN):** Add `shader_uids` to `ShaderLibrary` and update `PbrShaders::forward()` and its call sites in `pbr_renderer.rs` to pass `material.shader`.
-- [ ] **Step 3:** Run `cargo test -p falx-runtime` and verify all tests pass with zero warnings.
-- [ ] **Step 4:** Run `git-workflow` `checkpoint` committing Task 1.
+- [x] **Step 1 (RED):** Add unit tests in `engine/runtime/render/pbr_renderer.rs` verifying that `PbrShaders::forward()` picks distinct variant indices for builtin Lit vs a custom shader UID registered in `shader_uids`, and falls back to builtin Lit when an unknown shader UID is requested; run `cargo test -p falx-runtime` and confirm failure.
+- [x] **Step 2 (GREEN):** Add `shader_uids` to `ShaderLibrary` and update `PbrShaders::forward()` and its call sites in `pbr_renderer.rs` to pass `material.shader`.
+- [x] **Step 3:** Run `cargo test -p falx-runtime` and verify all tests pass with zero warnings.
+- [x] **Step 4:** Run `git-workflow` `checkpoint` committing Task 1.
 
 ---
 

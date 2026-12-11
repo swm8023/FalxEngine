@@ -87,40 +87,56 @@ impl<'a> PbrShaders<'a> {
 
     fn forward(
         self,
+        shader_uid: crate::fileloader::uid::AssetUid,
         use_base_color_texture: bool,
         use_alpha_mask: bool,
         double_sided: bool,
     ) -> Result<PipelineKey> {
         let b_tex = VariantValue::Bool(use_base_color_texture);
         let b_mask = VariantValue::Bool(use_alpha_mask);
-        let mut exact = self.library.variants.iter().enumerate().filter(|(_, v)| {
-            v.role == "forward_opaque"
-                && v.values.get("USE_BASE_COLOR_TEXTURE") == Some(&b_tex)
-                && (v.values.get("USE_ALPHA_MASK") == Some(&b_mask)
-                    || (!use_alpha_mask && !v.values.contains_key("USE_ALPHA_MASK")))
-        });
-        let variant = if let Some((idx, _)) = exact.next() {
-            idx
-        } else {
-            // Fallback to first matching forward_opaque variant if alpha mask wasn't compiled.
+        let find_for = |shader_name: Option<&str>| -> Option<usize> {
+            let match_shader = |v: &ShaderVariant| match shader_name {
+                Some(name) => v.shader == name,
+                None => true,
+            };
             self.library
                 .variants
                 .iter()
                 .enumerate()
                 .find(|(_, v)| {
                     v.role == "forward_opaque"
+                        && match_shader(v)
                         && v.values.get("USE_BASE_COLOR_TEXTURE") == Some(&b_tex)
+                        && (v.values.get("USE_ALPHA_MASK") == Some(&b_mask)
+                            || (!use_alpha_mask && !v.values.contains_key("USE_ALPHA_MASK")))
+                })
+                .or_else(|| {
+                    self.library.variants.iter().enumerate().find(|(_, v)| {
+                        v.role == "forward_opaque"
+                            && match_shader(v)
+                            && v.values.get("USE_BASE_COLOR_TEXTURE") == Some(&b_tex)
+                    })
                 })
                 .or_else(|| {
                     self.library
                         .variants
                         .iter()
                         .enumerate()
-                        .find(|(_, v)| v.role == "forward_opaque")
+                        .find(|(_, v)| v.role == "forward_opaque" && match_shader(v))
                 })
                 .map(|(i, _)| i)
-                .ok_or_else(|| Error("shader library missing forward_opaque variant".into()))?
         };
+
+        let requested_name = self
+            .library
+            .shader_uids
+            .get(&shader_uid.to_canonical())
+            .map(String::as_str);
+        let variant = requested_name
+            .and_then(|name| find_for(Some(name)))
+            .or_else(|| find_for(Some("engine/lit.shader.toml")))
+            .or_else(|| find_for(None))
+            .ok_or_else(|| Error("shader library missing forward_opaque variant".into()))?;
         Ok(PipelineKey {
             variant,
             color: Some(SCENE_COLOR),
@@ -495,7 +511,7 @@ impl PbrRenderer {
             };
             keys.insert(shaders.tone_map(out_fmt)?);
             // Warm default opaque variants + variants needed by live materials.
-            keys.insert(shaders.forward(false, false, false)?);
+            keys.insert(shaders.forward(builtin_uids::lit_shader(), false, false, false)?);
             for obj in &pass.objects {
                 let mesh = self.cache.mesh(device, &pass.assets, obj.mesh)?;
                 let sub_mats: Vec<_> = mesh
@@ -514,6 +530,7 @@ impl PbrRenderer {
                 for mat_uid in sub_mats {
                     let mat = self.cache.material(device, &pass.assets, mat_uid)?;
                     keys.insert(shaders.forward(
+                        mat.shader_uid,
                         mat.use_base_color_texture,
                         mat.use_alpha_mask,
                         mat.double_sided,
@@ -660,10 +677,11 @@ impl PbrRenderer {
                     .or(sub.default_material)
                     .unwrap_or_else(builtin_uids::default_material);
 
-                let (mat_buf, use_bc, use_mask, double_sided, tex_uids) = {
+                let (mat_buf, shader_uid, use_bc, use_mask, double_sided, tex_uids) = {
                     let m = self.cache.material(device, &pass.assets, mat_uid)?;
                     (
                         m.uniform_buffer.clone(),
+                        m.shader_uid,
                         m.use_base_color_texture,
                         m.use_alpha_mask,
                         m.double_sided,
@@ -705,7 +723,7 @@ impl PbrRenderer {
                 let mat_sampler = bc_samp.unwrap_or_else(|| fb.linear_sampler.clone());
                 let shadow_sampler = fb.shadow_sampler.clone();
 
-                let fkey = shaders.forward(use_bc, use_mask, double_sided)?;
+                let fkey = shaders.forward(shader_uid, use_bc, use_mask, double_sided)?;
                 let fp = &self.pipelines[&fkey];
                 let bg = bind_by_name(
                     device,
@@ -1358,3 +1376,75 @@ fn orthographic_rh_zo(left: f32, right: f32, bottom: f32, top: f32, near: f32, f
 
 #[allow(dead_code)]
 fn _keep_btreemap_used(_: BTreeMap<String, VariantValue>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fileloader::uid::AssetUid;
+
+    fn dummy_variant(shader: &str, use_tex: bool) -> ShaderVariant {
+        let mut values = BTreeMap::new();
+        values.insert("USE_BASE_COLOR_TEXTURE".into(), VariantValue::Bool(use_tex));
+        values.insert("USE_ALPHA_MASK".into(), VariantValue::Bool(false));
+        ShaderVariant {
+            shader: shader.into(),
+            pass: "forward".into(),
+            role: "forward_opaque".into(),
+            values,
+            property_bindings: BTreeMap::new(),
+            bindings: Vec::new(),
+            stages: Vec::new(),
+            cull: "back".into(),
+            depth_write: true,
+            blend: "opaque".into(),
+        }
+    }
+
+    #[test]
+    fn forward_shader_routes_by_material_uid_and_falls_back_to_builtin_lit() {
+        let lit_uid = builtin_uids::lit_shader();
+        let custom_uid = AssetUid::deterministic("falx.test", "/assets/shaders/custom_fx");
+        let missing_uid = AssetUid::deterministic("falx.test", "/assets/shaders/missing_fx");
+
+        let mut lib = ShaderLibrary::default();
+        lib.variants.push(dummy_variant("engine/lit.shader.toml", false));
+        lib.variants.push(dummy_variant("engine/lit.shader.toml", true));
+        lib.variants
+            .push(dummy_variant("assets/shaders/custom_fx.shader.toml", false));
+        lib.variants
+            .push(dummy_variant("assets/shaders/custom_fx.shader.toml", true));
+        lib.shader_uids
+            .insert(lit_uid.to_canonical(), "engine/lit.shader.toml".into());
+        lib.shader_uids.insert(
+            custom_uid.to_canonical(),
+            "assets/shaders/custom_fx.shader.toml".into(),
+        );
+
+        let shaders = PbrShaders::web(&lib);
+        let k_lit = shaders.forward(lit_uid, false, false, false).unwrap();
+        let k_custom = shaders.forward(custom_uid, false, false, false).unwrap();
+        let k_custom_tex = shaders.forward(custom_uid, true, false, false).unwrap();
+        let k_fallback = shaders.forward(missing_uid, true, false, false).unwrap();
+
+        assert_eq!(lib.variants[k_lit.variant].shader, "engine/lit.shader.toml");
+        assert_eq!(
+            lib.variants[k_custom.variant].shader,
+            "assets/shaders/custom_fx.shader.toml"
+        );
+        assert_ne!(k_lit.variant, k_custom.variant);
+        assert_eq!(
+            lib.variants[k_custom_tex.variant].shader,
+            "assets/shaders/custom_fx.shader.toml"
+        );
+        assert_eq!(
+            lib.variants[k_fallback.variant].shader,
+            "engine/lit.shader.toml"
+        );
+        assert_eq!(
+            lib.variants[k_fallback.variant]
+                .values
+                .get("USE_BASE_COLOR_TEXTURE"),
+            Some(&VariantValue::Bool(true))
+        );
+    }
+}
