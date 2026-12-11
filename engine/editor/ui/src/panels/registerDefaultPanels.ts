@@ -1,0 +1,67 @@
+import { panelRegistry } from "@/core/panelRegistry";
+import { HierarchyPanel } from "./HierarchyPanel";
+import { ContentBrowserPanel } from "./ContentBrowserPanel";
+import { InspectorPanel } from "./InspectorPanel";
+import { ConsolePanel } from "./ConsolePanel";
+import { RenderDiagnosticsPanel, WorldSettingsPanel } from "./ExtensionPanels";
+
+let registered = false;
+
+export function registerDefaultPanels(): void {
+  if (registered) return;
+  registered = true;
+
+  panelRegistry.register({
+    id: "hierarchy",
+    region: "left",
+    title: "场景层级",
+    icon: "hierarchy",
+    order: 10,
+    render: HierarchyPanel,
+  });
+
+  panelRegistry.register({
+    id: "world-settings",
+    region: "left",
+    title: "世界与工程概览",
+    icon: "globe",
+    order: 20,
+    render: WorldSettingsPanel,
+  });
+
+  panelRegistry.register({
+    id: "inspector",
+    region: "right",
+    title: "属性检查器",
+    icon: "sliders",
+    order: 10,
+    render: InspectorPanel,
+  });
+
+  panelRegistry.register({
+    id: "render-diag",
+    region: "right",
+    title: "渲染与缓存诊断",
+    icon: "chart",
+    order: 20,
+    render: RenderDiagnosticsPanel,
+  });
+
+  panelRegistry.register({
+    id: "browser",
+    region: "bottom",
+    title: "资源浏览器",
+    icon: "folder",
+    order: 10,
+    render: ContentBrowserPanel,
+  });
+
+  panelRegistry.register({
+    id: "console",
+    region: "bottom",
+    title: "控制台日志",
+    icon: "terminal",
+    order: 20,
+    render: ConsolePanel,
+  });
+}

@@ -71,11 +71,11 @@
 
 **Acceptance:** `npm install`, `npm run editor:typecheck`, and `npm run editor:build` succeed cleanly; launching `npm run editor:dev` and visiting `/?mock=1` renders the confirmed prototype visual system with working Activity/Tool Rails, collapsible/resizable docks, Focus Mode, layout presets, `localStorage` persistence, and zero console errors.
 
-- [ ] **Step 1:** Update root `package.json` with React 19, Zustand, Vite, TypeScript dependencies and `editor:dev` / `editor:build` / `editor:typecheck` scripts; run `npm install`.
-- [ ] **Step 2:** Configure `vite.config.ts` (dev proxy to local `falx-cli editor`, relative base `./`, build output to `dist/editor` or staging dir synced by `falx-cli build`) and `tsconfig.json`.
-- [ ] **Step 3:** Port confirmed Stage 1 CSS tokens and shared UI primitives (`Icon`, `Splitter`, `Dropdown`, `ContextMenu`, `ScrubberInput`) plus Zustand stores, `PanelRegistry`, `CommandRegistry`, `WorkbenchShell`, `HeaderBar`, and `MockEngineBridge`.
-- [ ] **Step 4:** Verify `npm run editor:typecheck` and `npm run editor:build`, plus Playwright smoke verification against `/?mock=1`.
-- [ ] **Step 5:** Run `git-workflow` `checkpoint` committing the workbench shell and core framework.
+- [x] **Step 1:** Update root `package.json` with React 19, Zustand, Vite, TypeScript dependencies and `editor:dev` / `editor:build` / `editor:typecheck` scripts; run `npm install`.
+- [x] **Step 2:** Configure `vite.config.ts` (dev proxy to local `falx-cli editor`, relative base `./`, build output to `dist/editor` or staging dir synced by `falx-cli build`) and `tsconfig.json`.
+- [x] **Step 3:** Port confirmed Stage 1 CSS tokens and shared UI primitives (`Icon`, `Splitter`, `Dropdown`, `ContextMenu`, `ScrubberInput`) plus Zustand stores, `PanelRegistry`, `CommandRegistry`, `WorkbenchShell`, `HeaderBar`, and `MockEngineBridge`.
+- [x] **Step 4:** Verify `npm run editor:typecheck` and `npm run editor:build`, plus Playwright smoke verification against `/?mock=1`.
+- [x] **Step 5:** Run `git-workflow` `checkpoint` committing the workbench shell and core framework.
 
 ---
 
@@ -94,10 +94,10 @@
 
 **Acceptance:** All five panels (Hierarchy, Content Browser, Inspector, Viewport/Asset Tabs, Console) match Stage 1 design and spec behaviors: hierarchy tree collapse/search/type-filter/inline-rename/drag-reparent-to-root/duplicate/context-menu; content browser folder tree + empty folders + breadcrumbs + grid/list toggle + thumbnail slider + drag-move + external drop import; type-registered `ThumbnailPipeline` rendering PNG/JPG, HDR RGBE tone-map, live Canvas PBR material sphere, and vector cards with `.falx/thumbnails/<uid>_<hash>.png` & `index.json` cache lookup and best-effort writeback without dirtying project state; unified inspector + model/material/texture tabs; filterable console with error badge.
 
-- [ ] **Step 1:** Implement `thumbnailPipeline.ts` with generator registry by `ResourceKind`, concurrency queue (limit 3), LRU ObjectURL cache, hash invalidation, RGBE HDR decoder, Canvas PBR material sphere renderer, and `.falx/thumbnails/` read/write adapter.
-- [ ] **Step 2:** Implement `HierarchyPanel.tsx`, `ContentBrowserPanel.tsx`, `InspectorPanel.tsx`, `ViewportStage.tsx`, `TextureEditorView.tsx`, `ConsolePanel.tsx`, `ProjectDialogs.tsx`, and `registerDefaultPanels.ts`.
-- [ ] **Step 3:** Verify `npm run editor:typecheck`, `npm run editor:build`, and Playwright verification against `/?mock=1` covering every panel interaction, thumbnail rendering, and layout persistence.
-- [ ] **Step 4:** Run `git-workflow` `checkpoint` committing the feature panels and thumbnail pipeline.
+- [x] **Step 1:** Implement `thumbnailPipeline.ts` with generator registry by `ResourceKind`, concurrency queue (limit 3), LRU ObjectURL cache, hash invalidation, RGBE HDR decoder, Canvas PBR material sphere renderer, and `.falx/thumbnails/` read/write adapter.
+- [x] **Step 2:** Implement `HierarchyPanel.tsx`, `ContentBrowserPanel.tsx`, `InspectorPanel.tsx`, `ViewportStage.tsx`, `TextureEditorView.tsx`, `ConsolePanel.tsx`, `ProjectDialogs.tsx`, and `registerDefaultPanels.ts`.
+- [x] **Step 3:** Verify `npm run editor:typecheck`, `npm run editor:build`, and Playwright verification against `/?mock=1` covering every panel interaction, thumbnail rendering, and layout persistence.
+- [x] **Step 4:** Run `git-workflow` `checkpoint` committing the feature panels and thumbnail pipeline.
 
 ---
 

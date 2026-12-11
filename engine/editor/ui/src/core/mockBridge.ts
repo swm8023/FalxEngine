@@ -1,0 +1,659 @@
+import type { EngineBridge, HttpOpenOptions } from "./engineBridge";
+import type {
+  AssetRecord,
+  EditorStateSnapshot,
+  ExportPlatform,
+  MaterialData,
+  ModelInspection,
+  SceneEntity,
+  TextureInspection,
+  TextureMetaData,
+  ThumbnailIndexMap,
+} from "./types";
+import { useConsoleStore } from "./consoleStore";
+
+function shortHash(seed: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0") + ((h ^ 0x9e3779b9) >>> 0).toString(16).padStart(8, "0");
+}
+
+function makeProceduralRgba(style: string, size: number): number[] {
+  const out = new Array<number>(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const v = y / size;
+      const bx = Math.floor(u * 4);
+      const by = Math.floor(v * 8);
+      const ox = (u * 4 + (by % 2) * 0.5) % 1;
+      const oy = (v * 8) % 1;
+      const mortar = ox < 0.07 || oy < 0.09;
+      let r = 128, g = 128, b = 128;
+      if (style === "stone_normal") {
+        r = mortar ? 96 : Math.round(128 + (ox - 0.5) * 44);
+        g = mortar ? 152 : Math.round(128 + (oy - 0.5) * 44);
+        b = 240;
+      } else if (style === "stone_mr") {
+        r = 24; g = mortar ? 232 : 165; b = 32;
+      } else if (style === "emissive") {
+        const d = Math.hypot(u - 0.5, v - 0.5);
+        const glow = Math.min(1, Math.exp(-Math.pow((d - 0.28) * 14, 2)) + Math.exp(-d * d * 16));
+        r = Math.round(16 + glow * 70);
+        g = Math.round(24 + glow * 190);
+        b = Math.round(36 + glow * 255);
+      } else {
+        const base = mortar ? 62 : 124 + ((bx * 17 + by * 31) % 24);
+        r = base; g = Math.round(base * 0.97); b = Math.round(base * 0.92);
+      }
+      const idx = (y * size + x) * 4;
+      out[idx] = r; out[idx + 1] = g; out[idx + 2] = b; out[idx + 3] = 255;
+    }
+  }
+  return out;
+}
+
+/**
+ * Zero-WASM interactive mock engine for instant Vite HMR preview (`?mock=1`).
+ */
+export class MockEngineBridge implements EngineBridge {
+  readonly mode = "mock" as const;
+  readonly backendLabel = "Mock Preview (HMR)";
+  storageLabel = "Mock · small-scene";
+  readonly canWriteThumbnails = true;
+
+  private canvas: HTMLCanvasElement | null = null;
+  private raf = 0;
+  private camYaw = 0.62;
+  private camPitch = 0.36;
+  private camDist = 7.4;
+  private previewKind: "scene" | "model" | "material" = "scene";
+  private previewUid = "";
+  private previewShape: "sphere" | "cube" = "sphere";
+
+  private projectName = "SmallSceneDemo";
+  private dirty = false;
+  private nextId = 10;
+  private activeSceneUid = "00000000-0000-4000-8000-000000000001";
+  private undoStack: SceneEntity[][] = [];
+  private redoStack: SceneEntity[][] = [];
+
+  private entities: SceneEntity[] = [
+    {
+      id: 1, parent: null, name: "Sun Light", visible: true,
+      position: [0, 6, 0], rotation: [-0.85, 0.55, 0], scale: [1, 1, 1],
+      mesh_renderer: null, camera: null, environment: null, animator: null,
+      light: { kind: "Directional", color: [1, 0.96, 0.9], intensity: 3.4, range: 30, inner_cone: 0.4, outer_cone: 0.6, cast_shadow: true, shadow_bias: 0.0025 },
+    },
+    {
+      id: 2, parent: null, name: "Environment", visible: true,
+      position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1],
+      mesh_renderer: null, light: null, camera: null, animator: null,
+      environment: { ibl: "00000000-0000-4000-8000-000000000011", skybox_intensity: 1.0, ibl_intensity: 1.1, ambient_color: [0.18, 0.22, 0.28], ambient_intensity: 0.35 },
+    },
+    {
+      id: 3, parent: null, name: "MainCamera", visible: true,
+      position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1],
+      mesh_renderer: null, light: null, environment: null, animator: null,
+      camera: { eye: [4.2, 3.1, 6.4], look_at: [0, 0.5, 0], fov_y: Math.PI / 4, near: 0.1, far: 200, is_main: true, exposure: 1.0 },
+    },
+    {
+      id: 4, parent: null, name: "PavilionRoot", visible: true,
+      position: [0, 0, 0], rotation: [0, 0.3, 0], scale: [1, 1, 1],
+      mesh_renderer: null, light: null, camera: null, environment: null, animator: null,
+    },
+    {
+      id: 5, parent: 4, name: "Pavilion_Body", visible: true,
+      position: [0, 0.8, 0], rotation: [0, 0, 0], scale: [1.3, 1.3, 1.3],
+      light: null, camera: null, environment: null, animator: null,
+      mesh_renderer: { mesh: "00000000-0000-4000-8000-000000000002", materials: ["00000000-0000-4000-8000-000000000003"], cast_shadow: true, receive_shadow: true },
+    },
+    {
+      id: 6, parent: 4, name: "Gold_Finial", visible: true,
+      position: [0, 2.2, 0], rotation: [0, 0, 0], scale: [0.55, 0.55, 0.55],
+      light: null, camera: null, environment: null, animator: null,
+      mesh_renderer: { mesh: "builtin-sphere", materials: ["00000000-0000-4000-8000-000000000004"], cast_shadow: true, receive_shadow: true },
+    },
+    {
+      id: 7, parent: null, name: "Ground", visible: true,
+      position: [0, 0, 0], rotation: [0, 0, 0], scale: [12, 1, 12],
+      light: null, camera: null, environment: null, animator: null,
+      mesh_renderer: { mesh: "builtin-plane", materials: ["00000000-0000-4000-8000-000000000005"], cast_shadow: false, receive_shadow: true },
+    },
+  ];
+
+  private assets: AssetRecord[] = [
+    { uid: "00000000-0000-4000-8000-000000000001", packagePath: "/assets/scenes/main", kind: "Scene", sourceFile: "assets/scenes/main.scene.toml", hasMeta: false, subName: null, builtin: false, contentHash: shortHash("scene-main") },
+    { uid: "00000000-0000-4000-8000-000000000002", packagePath: "/assets/models/pavilion", kind: "Mesh", sourceFile: "assets/models/pavilion.glb", hasMeta: true, subName: null, builtin: false, contentHash: shortHash("mesh-pavilion") },
+    { uid: "00000000-0000-4000-8000-000000000003", packagePath: "/assets/materials/carved_stone", kind: "Material", sourceFile: "assets/materials/carved_stone.material.toml", hasMeta: false, subName: null, builtin: false, contentHash: shortHash("mat-stone") },
+    { uid: "00000000-0000-4000-8000-000000000004", packagePath: "/assets/materials/polished_gold", kind: "Material", sourceFile: "assets/materials/polished_gold.material.toml", hasMeta: false, subName: null, builtin: false, contentHash: shortHash("mat-gold") },
+    { uid: "00000000-0000-4000-8000-000000000005", packagePath: "/assets/materials/floor_slate", kind: "Material", sourceFile: "assets/materials/floor_slate.material.toml", hasMeta: false, subName: null, builtin: false, contentHash: shortHash("mat-slate") },
+    { uid: "00000000-0000-4000-8000-000000000006", packagePath: "/assets/materials/emissive_beacon", kind: "Material", sourceFile: "assets/materials/emissive_beacon.material.toml", hasMeta: false, subName: null, builtin: false, contentHash: shortHash("mat-beacon") },
+    { uid: "00000000-0000-4000-8000-000000000007", packagePath: "/assets/textures/stone_albedo", kind: "Texture", sourceFile: "assets/textures/stone_albedo.png", hasMeta: true, subName: null, builtin: false, contentHash: shortHash("tex-albedo") },
+    { uid: "00000000-0000-4000-8000-000000000008", packagePath: "/assets/textures/stone_normal", kind: "Texture", sourceFile: "assets/textures/stone_normal.png", hasMeta: true, subName: null, builtin: false, contentHash: shortHash("tex-normal") },
+    { uid: "00000000-0000-4000-8000-000000000009", packagePath: "/assets/textures/stone_mr", kind: "Texture", sourceFile: "assets/textures/stone_mr.png", hasMeta: true, subName: null, builtin: false, contentHash: shortHash("tex-mr") },
+    { uid: "00000000-0000-4000-8000-000000000010", packagePath: "/assets/textures/accent_emissive", kind: "Texture", sourceFile: "assets/textures/accent_emissive.png", hasMeta: true, subName: null, builtin: false, contentHash: shortHash("tex-emissive") },
+    { uid: "00000000-0000-4000-8000-000000000011", packagePath: "/assets/env/studio", kind: "Ibl", sourceFile: "assets/env/studio.hdr", hasMeta: true, subName: null, builtin: false, contentHash: shortHash("ibl-studio") },
+    { uid: "00000000-0000-4000-8000-000000000012", packagePath: "/assets/models/pavilion.turntable", kind: "AnimationClip", sourceFile: "assets/models/pavilion.glb", hasMeta: false, subName: "turntable", builtin: false, contentHash: shortHash("anim-turn") },
+  ];
+
+  private materials = new Map<string, MaterialData>([
+    ["00000000-0000-4000-8000-000000000003", { uid: "00000000-0000-4000-8000-000000000003", shader: "lit", base_color: [0.55, 0.58, 0.62, 1], emissive_factor: [0, 0, 0], metallic: 0.08, roughness: 0.76, normal_scale: 1.0, occlusion_strength: 1.0, alpha_mode: "Opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: "00000000-0000-4000-8000-000000000007", normal_texture: "00000000-0000-4000-8000-000000000008", metallic_roughness_texture: "00000000-0000-4000-8000-000000000009", occlusion_texture: null, emissive_texture: null }],
+    ["00000000-0000-4000-8000-000000000004", { uid: "00000000-0000-4000-8000-000000000004", shader: "lit", base_color: [0.91, 0.72, 0.33, 1], emissive_factor: [0, 0, 0], metallic: 0.94, roughness: 0.18, normal_scale: 1.0, occlusion_strength: 1.0, alpha_mode: "Opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: null }],
+    ["00000000-0000-4000-8000-000000000005", { uid: "00000000-0000-4000-8000-000000000005", shader: "lit", base_color: [0.23, 0.26, 0.31, 1], emissive_factor: [0, 0, 0], metallic: 0.04, roughness: 0.82, normal_scale: 1.0, occlusion_strength: 1.0, alpha_mode: "Opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: null }],
+    ["00000000-0000-4000-8000-000000000006", { uid: "00000000-0000-4000-8000-000000000006", shader: "lit", base_color: [0.23, 0.51, 0.96, 1], emissive_factor: [0.22, 0.74, 0.97], metallic: 0.2, roughness: 0.26, normal_scale: 1.0, occlusion_strength: 1.0, alpha_mode: "Opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: "00000000-0000-4000-8000-000000000010" }],
+  ]);
+
+  private texMetas = new Map<string, TextureMetaData>();
+  private modelSlotOverride = new Map<string, string | null>();
+  private memThumbFiles = new Map<string, Uint8Array>();
+  private memThumbIndex: ThumbnailIndexMap = {};
+
+  async init(canvas: HTMLCanvasElement, _onStateSync: () => void): Promise<void> {
+    this.canvas = canvas;
+    canvas.dataset.backend = "MockPreview";
+    canvas.dataset.psoWarm = "true";
+
+    let drag: [number, number] | null = null;
+    canvas.onpointerdown = (ev) => {
+      drag = [ev.clientX, ev.clientY];
+      canvas.setPointerCapture(ev.pointerId);
+    };
+    canvas.onpointermove = (ev) => {
+      if (!drag) return;
+      this.camYaw += (ev.clientX - drag[0]) * 0.008;
+      this.camPitch = Math.max(-1.2, Math.min(1.2, this.camPitch + (ev.clientY - drag[1]) * 0.008));
+      drag = [ev.clientX, ev.clientY];
+    };
+    canvas.onpointerup = () => { drag = null; };
+    canvas.onwheel = (ev) => {
+      ev.preventDefault();
+      this.camDist = Math.max(2.0, Math.min(24, this.camDist * Math.exp(ev.deltaY * 0.001)));
+    };
+
+    const loop = () => {
+      this.drawFrame();
+      this.raf = requestAnimationFrame(loop);
+    };
+    this.raf = requestAnimationFrame(loop);
+    useConsoleStore.getState().push("Mock 快速预览模式就绪（无需 Rust/WASM，支持 Vite HMR）", "info");
+  }
+
+  dispose(): void {
+    cancelAnimationFrame(this.raf);
+  }
+
+  private drawFrame(): void {
+    const canvas = this.canvas;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.round(rect.width), h = Math.round(rect.height);
+    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const bg = ctx.createLinearGradient(0, 0, 0, h);
+    bg.addColorStop(0, "#151a24");
+    bg.addColorStop(0.55, "#11151d");
+    bg.addColorStop(1, "#0b0d12");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    if (this.previewKind === "material") {
+      const m = this.materials.get(this.previewUid);
+      const r = Math.min(w, h) * 0.25;
+      const col = m
+        ? `rgb(${Math.round(m.base_color[0] * 255)},${Math.round(m.base_color[1] * 255)},${Math.round(m.base_color[2] * 255)})`
+        : "#7c8798";
+      const grad = ctx.createRadialGradient(w * 0.44, h * 0.42, r * 0.1, w * 0.5, h * 0.5, r);
+      grad.addColorStop(0, "#ffffff");
+      grad.addColorStop(0.35, col);
+      grad.addColorStop(1, "#0f1218");
+      ctx.fillStyle = grad;
+      if (this.previewShape === "cube") {
+        ctx.fillRect(w * 0.5 - r * 0.85, h * 0.5 - r * 0.85, r * 1.7, r * 1.7);
+      } else {
+        ctx.beginPath();
+        ctx.arc(w * 0.5, h * 0.5, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      return;
+    }
+
+    const project = (x: number, y: number, z: number): [number, number, number] | null => {
+      const cy = Math.cos(this.camYaw), sy = Math.sin(this.camYaw);
+      const cp = Math.cos(this.camPitch), sp = Math.sin(this.camPitch);
+      const rx = x * cy - z * sy;
+      const rz0 = x * sy + z * cy;
+      const ry = y * cp - rz0 * sp;
+      const rz = y * sp + rz0 * cp + this.camDist;
+      if (rz < 0.2) return null;
+      const fov = Math.min(w, h) * 0.9;
+      return [w * 0.5 + (rx / rz) * fov, h * 0.52 - (ry / rz) * fov, rz];
+    };
+
+    ctx.lineWidth = 1;
+    for (let i = -8; i <= 8; i++) {
+      const a = project(i, 0, -8), b = project(i, 0, 8);
+      const c = project(-8, 0, i), d = project(8, 0, i);
+      if (a && b) {
+        ctx.strokeStyle = i === 0 ? "rgba(59,130,246,0.45)" : "rgba(255,255,255,0.05)";
+        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+      }
+      if (c && d) {
+        ctx.strokeStyle = i === 0 ? "rgba(239,68,68,0.45)" : "rgba(255,255,255,0.05)";
+        ctx.beginPath(); ctx.moveTo(c[0], c[1]); ctx.lineTo(d[0], d[1]); ctx.stroke();
+      }
+    }
+
+    for (const e of this.entities) {
+      if (!e.visible || !e.mesh_renderer || e.mesh_renderer.mesh === "builtin-plane") continue;
+      const p = project(e.position[0], e.position[1], e.position[2]);
+      if (!p) continue;
+      const rad = Math.max(14, (e.scale[0] * 140) / p[2]);
+      ctx.fillStyle = "rgba(59, 130, 246, 0.2)";
+      ctx.strokeStyle = "#60a5fa";
+      ctx.lineWidth = 1.4;
+      ctx.fillRect(p[0] - rad * 0.5, p[1] - rad * 0.5, rad, rad);
+      ctx.strokeRect(p[0] - rad * 0.5, p[1] - rad * 0.5, rad, rad);
+    }
+  }
+
+  private pushUndo(): void {
+    this.undoStack.push(JSON.parse(JSON.stringify(this.entities)));
+    this.redoStack = [];
+    this.dirty = true;
+  }
+
+  getState(): EditorStateSnapshot {
+    return {
+      name: this.projectName,
+      dirty: this.dirty,
+      undo: this.undoStack.length > 0,
+      redo: this.redoStack.length > 0,
+      activeScene: this.activeSceneUid,
+      entryScene: this.activeSceneUid,
+      scene: { uid: this.activeSceneUid, name: "Main Scene", entities: JSON.parse(JSON.stringify(this.entities)) },
+      assets: this.assets.map((a) => ({ ...a })),
+      pendingWrites: [],
+      pendingDeletes: [],
+    };
+  }
+
+  async newProject(name: string): Promise<void> {
+    this.projectName = name || "MyGame";
+    this.dirty = false;
+    this.undoStack = [];
+    this.redoStack = [];
+  }
+  async openLocalDirectory(): Promise<string | null> { return "mock-dir"; }
+  async openZip(_bytes: ArrayBuffer, name: string): Promise<void> { this.storageLabel = `ZIP · ${name}`; this.dirty = false; }
+  async openHttpDirectory(url: string, _opt: HttpOpenOptions): Promise<void> { this.storageLabel = `HTTP · ${url}`; this.dirty = false; }
+  async saveProject(): Promise<void> { this.dirty = false; }
+  downloadZip(): void { useConsoleStore.getState().push("Mock 模式：模拟下载工程 ZIP", "info"); }
+  async exportTarget(target: ExportPlatform): Promise<void> { useConsoleStore.getState().push(`Mock 模式：导出 ${target.toUpperCase()} 完成`, "info"); }
+
+  undo(): void {
+    const prev = this.undoStack.pop();
+    if (!prev) return;
+    this.redoStack.push(JSON.parse(JSON.stringify(this.entities)));
+    this.entities = prev;
+  }
+  redo(): void {
+    const next = this.redoStack.pop();
+    if (!next) return;
+    this.undoStack.push(JSON.parse(JSON.stringify(this.entities)));
+    this.entities = next;
+  }
+  switchScene(sceneUid: string): void { this.activeSceneUid = sceneUid; }
+
+  addEntity(kind: string, parentId: number, assetUid = ""): void {
+    this.pushUndo();
+    const id = ++this.nextId;
+    const entity: SceneEntity = {
+      id,
+      parent: parentId || null,
+      name: `${kind} ${id}`,
+      position: [0, 0.5, 0],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+      visible: true,
+      mesh_renderer: null,
+      light: null,
+      camera: null,
+      environment: null,
+      animator: null,
+    };
+    if (kind === "cube" || kind === "sphere" || kind === "plane" || kind === "mesh") {
+      entity.mesh_renderer = {
+        mesh: assetUid || `builtin-${kind}`,
+        materials: ["00000000-0000-4000-8000-000000000003"],
+        cast_shadow: kind !== "plane",
+        receive_shadow: true,
+      };
+    } else if (kind.endsWith("_light")) {
+      entity.light = {
+        kind: kind === "directional_light" ? "Directional" : kind === "spot_light" ? "Spot" : "Point",
+        color: [1, 0.94, 0.85],
+        intensity: 4,
+        range: 15,
+        inner_cone: 0.4,
+        outer_cone: 0.6,
+        cast_shadow: kind === "directional_light",
+        shadow_bias: 0.002,
+      };
+    }
+    this.entities.push(entity);
+  }
+
+  deleteEntity(id: number): void {
+    this.pushUndo();
+    const drop = new Set<number>([id]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const e of this.entities) {
+        if (e.parent !== null && drop.has(e.parent) && !drop.has(e.id)) {
+          drop.add(e.id);
+          changed = true;
+        }
+      }
+    }
+    this.entities = this.entities.filter((e) => !drop.has(e.id));
+  }
+
+  duplicateEntity(id: number): number {
+    const src = this.entities.find((e) => e.id === id);
+    if (!src) throw new Error("entity not found");
+    this.pushUndo();
+    const order: number[] = [id];
+    for (let i = 0; i < order.length; i++) {
+      for (const e of this.entities) {
+        if (e.parent === order[i] && !order.includes(e.id)) order.push(e.id);
+      }
+    }
+    const idMap = new Map<number, number>();
+    for (const oldId of order) idMap.set(oldId, ++this.nextId);
+    for (const oldId of order) {
+      const clone: SceneEntity = JSON.parse(JSON.stringify(this.entities.find((e) => e.id === oldId)));
+      clone.id = idMap.get(oldId)!;
+      if (oldId === id) {
+        clone.name = `${clone.name} (Copy)`;
+        clone.position[0] += 0.5;
+      } else if (clone.parent !== null) {
+        clone.parent = idMap.get(clone.parent) ?? null;
+      }
+      this.entities.push(clone);
+    }
+    return idMap.get(id)!;
+  }
+
+  reparentEntity(id: number, parentId: number): void {
+    const e = this.entities.find((x) => x.id === id);
+    if (!e) return;
+    this.pushUndo();
+    e.parent = parentId || null;
+  }
+
+  renameEntity(id: number, name: string): void {
+    const e = this.entities.find((x) => x.id === id);
+    if (!e || !name.trim()) return;
+    this.pushUndo();
+    e.name = name.trim();
+  }
+
+  setTransform(id: number, pos: [number, number, number], rotRad: [number, number, number], scale: [number, number, number]): void {
+    const e = this.entities.find((x) => x.id === id);
+    if (!e) return;
+    this.pushUndo();
+    e.position = pos;
+    e.rotation = rotRad;
+    e.scale = scale;
+  }
+
+  setVisibility(id: number, visible: boolean): void {
+    const e = this.entities.find((x) => x.id === id);
+    if (!e) return;
+    this.pushUndo();
+    e.visible = visible;
+  }
+
+  setEntityMaterial(id: number, slot: number, matUid: string): void {
+    const e = this.entities.find((x) => x.id === id);
+    if (!e?.mesh_renderer) return;
+    this.pushUndo();
+    e.mesh_renderer.materials[slot] = matUid || null;
+  }
+
+  setEntityShadows(id: number, cast: boolean, receive: boolean): void {
+    const e = this.entities.find((x) => x.id === id);
+    if (!e?.mesh_renderer) return;
+    this.pushUndo();
+    e.mesh_renderer.cast_shadow = cast;
+    e.mesh_renderer.receive_shadow = receive;
+  }
+
+  setEntityLight(id: number, light: unknown): void {
+    const e = this.entities.find((x) => x.id === id);
+    if (!e) return;
+    this.pushUndo();
+    e.light = light as SceneEntity["light"];
+  }
+
+  setEntityEnvironment(id: number, env: unknown): void {
+    const e = this.entities.find((x) => x.id === id);
+    if (!e) return;
+    this.pushUndo();
+    e.environment = env as SceneEntity["environment"];
+  }
+
+  setEntityAnimator(id: number, anim: unknown | null): void {
+    const e = this.entities.find((x) => x.id === id);
+    if (!e) return;
+    this.pushUndo();
+    e.animator = anim as SceneEntity["animator"];
+  }
+
+  importAsset(folder: string, filename: string, _bytes: Uint8Array): string {
+    const uid = `mock-${Date.now().toString(16)}`;
+    const ext = filename.split(".").at(-1)?.toLowerCase() || "";
+    const kind = ext === "glb" || ext === "gltf" ? "Mesh" : ext === "hdr" ? "Ibl" : "Texture";
+    const stem = filename.replace(/\.[^.]+$/, "");
+    const cleanFolder = folder.replace(/^\/+|\/+$/g, "") || "assets";
+    this.assets.push({
+      uid,
+      packagePath: `/${cleanFolder}/${stem}`,
+      kind,
+      sourceFile: `${cleanFolder}/${filename}`,
+      hasMeta: true,
+      subName: null,
+      builtin: false,
+      contentHash: shortHash(uid),
+    });
+    this.dirty = true;
+    return uid;
+  }
+
+  createMaterial(folder: string, name: string): string {
+    const uid = `mat-${Date.now().toString(16)}`;
+    const clean = folder.replace(/^\/+|\/+$/g, "") || "assets";
+    this.assets.push({
+      uid,
+      packagePath: `/${clean}/${name}`,
+      kind: "Material",
+      sourceFile: `${clean}/${name}.material.toml`,
+      hasMeta: false,
+      subName: null,
+      builtin: false,
+      contentHash: shortHash(uid),
+    });
+    this.materials.set(uid, {
+      uid, shader: "lit", base_color: [0.78, 0.52, 0.34, 1], emissive_factor: [0, 0, 0],
+      metallic: 0.75, roughness: 0.3, normal_scale: 1, occlusion_strength: 1,
+      alpha_mode: "Opaque", alpha_cutoff: 0.5, double_sided: false,
+      base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: null,
+    });
+    this.dirty = true;
+    return uid;
+  }
+
+  createScene(folder: string, name: string): string {
+    const uid = `scene-${Date.now().toString(16)}`;
+    const clean = folder.replace(/^\/+|\/+$/g, "") || "assets";
+    this.assets.push({
+      uid,
+      packagePath: `/${clean}/${name}`,
+      kind: "Scene",
+      sourceFile: `${clean}/${name}.scene.toml`,
+      hasMeta: false,
+      subName: null,
+      builtin: false,
+      contentHash: shortHash(uid),
+    });
+    this.dirty = true;
+    return uid;
+  }
+
+  moveAsset(uid: string, newRelPath: string): string {
+    const a = this.assets.find((x) => x.uid === uid);
+    if (!a) throw new Error("asset not found");
+    a.sourceFile = newRelPath;
+    a.packagePath = "/" + newRelPath.replace(/\.(material|scene|anim|shader)\.toml$|\.[^.]+$/, "");
+    this.dirty = true;
+    return a.packagePath;
+  }
+
+  deleteAsset(uid: string, _force: boolean): string[] {
+    this.assets = this.assets.filter((x) => x.uid !== uid);
+    this.dirty = true;
+    return [];
+  }
+
+  readProjectFile(_relPath: string): Uint8Array | null {
+    return null;
+  }
+
+  getMaterial(uid: string): MaterialData {
+    const m = this.materials.get(uid);
+    if (!m) throw new Error("material not found");
+    return JSON.parse(JSON.stringify(m));
+  }
+
+  updateMaterial(uid: string, mat: MaterialData): void {
+    this.materials.set(uid, JSON.parse(JSON.stringify(mat)));
+    const a = this.assets.find((x) => x.uid === uid);
+    if (a) a.contentHash = shortHash(JSON.stringify(mat));
+    this.dirty = true;
+  }
+
+  inspectTexture(uid: string, platform: string, mipLevel: number): TextureInspection {
+    const a = this.assets.find((x) => x.uid === uid);
+    const meta = this.texMetas.get(uid) || {
+      color_space: "srgb",
+      generate_mips: true,
+      max_size: 2048,
+      sampler: {},
+      platforms: {
+        pc: { format: "bc7_rgba_unorm_srgb", max_size: null },
+        android: { format: "astc4x4_unorm_srgb", max_size: null },
+        web: { format: "rgba8_unorm_srgb", max_size: null },
+      },
+    };
+    const dim = Math.max(16, 128 >> Math.min(3, mipLevel));
+    const style = a?.packagePath.includes("normal") ? "stone_normal" : a?.packagePath.includes("mr") ? "stone_mr" : a?.packagePath.includes("emissive") ? "emissive" : "stone_albedo";
+    const fmt = platform === "pc" ? meta.platforms.pc?.format || "bc7_rgba_unorm_srgb" : platform === "android" ? meta.platforms.android?.format || "astc4x4_unorm_srgb" : meta.platforms.web?.format || "rgba8_unorm_srgb";
+    return {
+      uid,
+      package_path: a?.packagePath || "/assets/textures/unknown",
+      source_file: a?.sourceFile || "",
+      width: 512,
+      height: 512,
+      mip_count: 4,
+      cooked_format: fmt,
+      compressed_bytes: platform === "web" ? 1048576 : 349525,
+      meta,
+      preview_mip: mipLevel,
+      preview_width: dim,
+      preview_height: dim,
+      preview_rgba: makeProceduralRgba(style, dim),
+    };
+  }
+
+  updateTextureMeta(uid: string, _platform: string, meta: TextureMetaData): void {
+    this.texMetas.set(uid, meta);
+    const a = this.assets.find((x) => x.uid === uid);
+    if (a) a.contentHash = shortHash(JSON.stringify(meta));
+    this.dirty = true;
+  }
+
+  inspectModel(uid: string): ModelInspection {
+    const a = this.assets.find((x) => x.uid === uid);
+    return {
+      uid,
+      package_path: a?.packagePath || "/assets/models/pavilion",
+      source_file: a?.sourceFile || "assets/models/pavilion.glb",
+      vertex_count: 924,
+      triangle_count: 1420,
+      aabb_min: [-1, 0, -1],
+      aabb_max: [1, 2.4, 1],
+      sub_assets: [
+        { sub_name: "turntable", package_path: `${a?.packagePath}.turntable`, uid: "00000000-0000-4000-8000-000000000012", kind: "AnimationClip", source_index: 0, extracted_to: null },
+      ],
+      material_slots: [
+        { slot_key: "pavilion:0", mesh_name: "pavilion", submesh_name: "body", current_material: this.modelSlotOverride.get(uid) ?? "00000000-0000-4000-8000-000000000003" },
+      ],
+      animations: [["turntable", "00000000-0000-4000-8000-000000000012", 4.0]],
+    };
+  }
+
+  overrideModelSlot(modelUid: string, _slotKey: string, matUid: string): void {
+    this.modelSlotOverride.set(modelUid, matUid || null);
+    this.dirty = true;
+  }
+
+  extractModelSub(_modelUid: string, subName: string, folder: string): string {
+    const uid = `ext-${Date.now().toString(16)}`;
+    this.assets.push({
+      uid,
+      packagePath: `/${folder}/${subName}`,
+      kind: "AnimationClip",
+      sourceFile: `${folder}/${subName}.anim.toml`,
+      hasMeta: false,
+      subName: null,
+      builtin: false,
+      contentHash: shortHash(uid),
+    });
+    this.dirty = true;
+    return uid;
+  }
+
+  activatePreview(kind: "scene" | "model" | "material", uid = "", shape: "sphere" | "cube" = "sphere"): void {
+    this.previewKind = kind;
+    this.previewUid = uid;
+    this.previewShape = shape;
+  }
+
+  async readThumbnailIndex(): Promise<ThumbnailIndexMap> {
+    return { ...this.memThumbIndex };
+  }
+  async readThumbnailBytes(relPath: string): Promise<Uint8Array | null> {
+    return this.memThumbFiles.get(relPath) ?? null;
+  }
+  async writeThumbnailBytes(relPath: string, bytes: Uint8Array): Promise<boolean> {
+    this.memThumbFiles.set(relPath, bytes);
+    return true;
+  }
+  async writeThumbnailIndex(index: ThumbnailIndexMap): Promise<boolean> {
+    this.memThumbIndex = { ...index };
+    return true;
+  }
+}
