@@ -380,6 +380,7 @@ export const ContentBrowserPanel: React.FC = () => {
           <option value="Material">材质</option>
           <option value="Texture">贴图</option>
           <option value="Ibl">IBL/HDRI</option>
+          <option value="ShaderLibrary">Shader</option>
           <option value="AnimationClip">动画</option>
         </select>
 

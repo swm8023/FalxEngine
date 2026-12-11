@@ -301,6 +301,7 @@ export class MockEngineBridge implements EngineBridge {
   async saveProject(): Promise<void> { this.dirty = false; }
   downloadZip(): void { useConsoleStore.getState().push("Mock 模式：模拟下载工程 ZIP", "info"); }
   async exportTarget(target: ExportPlatform): Promise<void> { useConsoleStore.getState().push(`Mock 模式：导出 ${target.toUpperCase()} 完成`, "info"); }
+  async compileProjectShaders(): Promise<boolean> { return false; }
 
   undo(): void {
     const prev = this.undoStack.pop();

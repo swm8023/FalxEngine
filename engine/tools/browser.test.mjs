@@ -228,12 +228,17 @@ test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 ex
     await page.locator("#undo").click();
     assert.equal(await page.locator("#saved-state").textContent(), "已保存");
 
-    // Same-origin export API security checks
+    // Same-origin export & shader compile API security checks
     const invalid = await fetch(base + "/api/export/web", { method: "POST", body: "bad project" });
     assert.equal(invalid.status, 400);
     assert.match(await invalid.text(), /invalid web project/);
     const crossOrigin = await fetch(base + "/api/export/web", { method: "POST", headers: { Origin: "http://other.example" }, body: "bad project" });
     assert.equal(crossOrigin.status, 403);
+
+    const invalidShader = await fetch(base + "/api/shaders/compile", { method: "POST", body: "bad project" });
+    assert.equal(invalidShader.status, 400);
+    const crossOriginShader = await fetch(base + "/api/shaders/compile", { method: "POST", headers: { Origin: "http://other.example" }, body: "bad project" });
+    assert.equal(crossOriginShader.status, 403);
 
     // Edit & export Web directly from the editor (unsaved state should be exported without clobbering dirty flag)
     await page.locator("#hier-add-btn").click();

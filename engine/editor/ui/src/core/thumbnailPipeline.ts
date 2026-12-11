@@ -51,6 +51,13 @@ function vectorSvgDataUrl(kind: ResourceKind): string {
       <circle cx="60" cy="34" r="4" fill="#fff" stroke="#f472b6" stroke-width="2"/>
       <circle cx="100" cy="78" r="4" fill="#f472b6"/>
     </svg>`;
+  } else if (kind === "ShaderLibrary") {
+    svg = `<svg viewBox="0 0 120 120" width="120" height="120" xmlns="http://www.w3.org/2000/svg">
+      <defs><linearGradient id="gSh" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#2b1d14"/><stop offset="100%" stop-color="#12141a"/></linearGradient></defs>
+      <rect width="120" height="120" fill="url(#gSh)"/>
+      <polygon points="60,22 92,42 92,78 60,98 28,78 28,42" fill="rgba(251,146,60,0.14)" stroke="#fb923c" stroke-width="1.8"/>
+      <path d="M44 52 L36 60 L44 68 M76 52 L84 60 L76 68 M64 46 L56 74" fill="none" stroke="#fdba74" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>`;
   } else if (kind === "Material") {
     svg = `<svg viewBox="0 0 120 120" width="120" height="120" xmlns="http://www.w3.org/2000/svg">
       <defs>
