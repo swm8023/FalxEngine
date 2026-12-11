@@ -1,0 +1,114 @@
+import React from "react";
+import { Icon } from "@/components/Icon";
+import { useEditorStore } from "@/core/editorStore";
+import { useWorkbenchStore } from "@/core/workbenchStore";
+
+export const WorldSettingsPanel: React.FC = () => {
+  const { snapshot, storageLabel } = useEditorStore();
+  const setRegionOpen = useWorkbenchStore((s) => s.setRegionOpen);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+      <div className="panel-header">
+        <div className="panel-title">世界与工程概览</div>
+        <div className="panel-header-spacer" />
+        <button
+          type="button"
+          className="btn ghost xs icon-only"
+          title="收起左侧面板"
+          onClick={() => setRegionOpen("left", false)}
+        >
+          <Icon name="chevronLeft" size="sm" />
+        </button>
+      </div>
+      <div className="inspector-scroll">
+        <div className="prop-card">
+          <div className="prop-card-head">
+            <span className="prop-card-title">工程信息</span>
+          </div>
+          <div className="prop-card-body">
+            <div className="field-grid">
+              <span className="field-label">工程名称</span>
+              <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>{snapshot.name}</span>
+            </div>
+            <div className="field-grid">
+              <span className="field-label">存储来源</span>
+              <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>{storageLabel}</span>
+            </div>
+            <div className="field-grid">
+              <span className="field-label">资产总数</span>
+              <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
+                {snapshot.assets.filter((a) => !a.builtin).length}
+              </span>
+            </div>
+            <div className="field-grid">
+              <span className="field-label">活动实体数</span>
+              <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
+                {snapshot.scene?.entities.length ?? 0}
+              </span>
+            </div>
+          </div>
+        </div>
+        <div className="prop-card">
+          <div className="prop-card-head">
+            <span className="prop-card-title">渲染管线</span>
+            <span className="prop-card-badge">4-Pass PBR</span>
+          </div>
+          <div className="prop-card-body" style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+            <div>1. ShadowMapPass (Depth32Float)</div>
+            <div>2. ForwardOpaquePass (Rgba16Float)</div>
+            <div>3. SkyboxPass (IBL Cubemap)</div>
+            <div>4. ToneMapPass (ACES Filmic)</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const RenderDiagnosticsPanel: React.FC = () => {
+  const { backendLabel, snapshot } = useEditorStore();
+  const setRegionOpen = useWorkbenchStore((s) => s.setRegionOpen);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+      <div className="panel-header">
+        <div className="panel-title">渲染与缓存诊断</div>
+        <div className="panel-header-spacer" />
+        <button
+          type="button"
+          className="btn ghost xs icon-only"
+          title="收起右侧面板"
+          onClick={() => setRegionOpen("right", false)}
+        >
+          <Icon name="chevronRight" size="sm" />
+        </button>
+      </div>
+      <div className="inspector-scroll">
+        <div className="metric-grid">
+          <div className="metric-tile">
+            <div className="metric-k">RHI Backend</div>
+            <div className="metric-v" style={{ fontSize: 11.5, color: "var(--ok)" }}>
+              {backendLabel}
+            </div>
+          </div>
+          <div className="metric-tile">
+            <div className="metric-k">待写入变更</div>
+            <div className="metric-v">{snapshot.pendingWrites.length}</div>
+          </div>
+        </div>
+        <div className="prop-card">
+          <div className="prop-card-head">
+            <span className="prop-card-title">派生目录约定 (.falx/)</span>
+          </div>
+          <div className="prop-card-body" style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-secondary)" }}>
+            <div>.falx/registry.json</div>
+            <div>.falx/manifest.json</div>
+            <div>.falx/cache/&lt;platform&gt;/</div>
+            <div>.falx/thumbnails/&lt;uid&gt;_&lt;hash&gt;.png</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

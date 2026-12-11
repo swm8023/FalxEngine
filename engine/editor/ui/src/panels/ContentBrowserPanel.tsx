@@ -1,0 +1,602 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "@/components/Icon";
+import { Splitter } from "@/components/Splitter";
+import { Dropdown } from "@/components/Dropdown";
+import { useContextMenuStore } from "@/components/ContextMenu";
+import { useEditorStore } from "@/core/editorStore";
+import { DEFAULT_WORKBENCH_LAYOUT, useWorkbenchStore } from "@/core/workbenchStore";
+import { useConsoleStore } from "@/core/consoleStore";
+import { thumbnailPipeline, type ThumbnailResult } from "@/core/thumbnailPipeline";
+import { KIND_STYLE, type AssetRecord } from "@/core/types";
+
+const AssetThumbnail: React.FC<{ asset: AssetRecord; mini?: boolean }> = ({ asset, mini = false }) => {
+  const bridge = useEditorStore((s) => s.bridge);
+  const [thumb, setThumb] = useState<ThumbnailResult | undefined>(() =>
+    thumbnailPipeline.getCachedSync(asset)
+  );
+
+  useEffect(() => {
+    if (!bridge) return;
+    let active = true;
+    const cached = thumbnailPipeline.getCachedSync(asset);
+    if (cached) {
+      setThumb(cached);
+      return;
+    }
+    void thumbnailPipeline.resolve(asset, bridge).then((res) => {
+      if (active) setThumb(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [asset.uid, asset.contentHash, bridge]);
+
+  if (mini) {
+    return (
+      <span className="list-mini-thumb">
+        {thumb && <img src={thumb.url} alt="" loading="lazy" />}
+      </span>
+    );
+  }
+
+  const style = KIND_STYLE[asset.kind] || { color: "#94a3b8", label: asset.kind };
+  return (
+    <div className="asset-thumb-box" style={{ "--kind-color": style.color } as React.CSSProperties}>
+      {thumb && <img src={thumb.url} alt={asset.packagePath} loading="lazy" />}
+      <span className="thumb-badge">
+        {style.label}
+        {asset.subName ? "·SUB" : ""}
+      </span>
+      {thumb?.source === "cache" && (
+        <span className="thumb-cache-dot" data-cache-hit="true" title={`命中 ${thumb.cachePath}`}>
+          .falx
+        </span>
+      )}
+    </div>
+  );
+};
+
+export const ContentBrowserPanel: React.FC = () => {
+  const {
+    bridge,
+    snapshot,
+    selectedAssetUid,
+    currentFolder,
+    emptyFolders,
+    selectAsset,
+    openAssetTab,
+    setCurrentFolder,
+    addEmptyFolder,
+    syncFromBridge,
+  } = useEditorStore();
+
+  const {
+    cbFoldersWidth,
+    cbViewMode,
+    cbThumbSize,
+    setSize,
+    setCbViewMode,
+    setCbThumbSize,
+  } = useWorkbenchStore();
+
+  const pushLog = useConsoleStore((s) => s.push);
+  const showContextMenu = useContextMenuStore((s) => s.show);
+  const importInputRef = useRef<HTMLInputElement>(null);
+
+  const [search, setSearch] = useState("");
+  const [kindFilter, setKindFilter] = useState("all");
+  const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
+  const [dragFolder, setDragFolder] = useState<string | null>(null);
+  const [fileDragOver, setFileDragOver] = useState(false);
+
+  const allAssets = useMemo(
+    () => (snapshot.assets || []).filter((a) => !a.builtin),
+    [snapshot.assets]
+  );
+
+  const folders = useMemo(() => {
+    const set = new Set<string>(["/assets", ...emptyFolders]);
+    for (const a of allAssets) {
+      if (a.subName) continue;
+      const parts = a.packagePath.split("/").slice(1, -1);
+      let acc = "";
+      for (const p of parts) {
+        acc += "/" + p;
+        set.add(acc);
+      }
+    }
+    return Array.from(set).sort();
+  }, [allAssets, emptyFolders]);
+
+  const effectiveFolder = folders.includes(currentFolder) ? currentFolder : "/assets";
+
+  const childrenByFolder = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const f of folders) {
+      const parent = f === "/assets" ? "" : f.slice(0, f.lastIndexOf("/")) || "/assets";
+      const list = map.get(parent);
+      if (list) list.push(f);
+      else map.set(parent, [f]);
+    }
+    return map;
+  }, [folders]);
+
+  const visibleAssets = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allAssets.filter((a) => {
+      if (kindFilter !== "all" && a.kind !== kindFilter) return false;
+      if (q) return a.packagePath.toLowerCase().includes(q) || a.uid.toLowerCase().includes(q);
+      if (effectiveFolder === "/assets") return true;
+      return a.packagePath.startsWith(effectiveFolder + "/");
+    });
+  }, [allAssets, kindFilter, search, effectiveFolder]);
+
+  const importFiles = async (files: FileList | File[]) => {
+    if (!bridge) return;
+    const relFolder = effectiveFolder.replace(/^\//, "");
+    for (const file of Array.from(files)) {
+      try {
+        const buf = new Uint8Array(await file.arrayBuffer());
+        const uid = bridge.importAsset(relFolder, file.name, buf);
+        pushLog(`已导入资产 ${file.name} (${uid.slice(0, 8)}…)`, "info");
+      } catch (err) {
+        pushLog(`导入失败 ${file.name}: ${(err as Error).message}`, "error");
+      }
+    }
+    syncFromBridge();
+  };
+
+  const createMaterial = () => {
+    if (!bridge) return;
+    const name = window.prompt("新建材质名称", "new_material");
+    if (!name) return;
+    try {
+      const uid = bridge.createMaterial(effectiveFolder.replace(/^\//, ""), name);
+      pushLog(`已创建材质 ${name} (${uid.slice(0, 8)}…)`, "info");
+      syncFromBridge();
+    } catch (err) {
+      pushLog((err as Error).message, "error");
+    }
+  };
+
+  const createScene = () => {
+    if (!bridge) return;
+    const name = window.prompt("新建场景名称", "level_02");
+    if (!name) return;
+    try {
+      bridge.createScene(effectiveFolder.replace(/^\//, ""), name);
+      pushLog(`已创建场景 ${name}`, "info");
+      syncFromBridge();
+    } catch (err) {
+      pushLog((err as Error).message, "error");
+    }
+  };
+
+  const createFolder = () => {
+    const name = window.prompt("新建文件夹名称", "props");
+    if (!name) return;
+    const safe = name.trim().replace(/[\\/\s]+/g, "_");
+    if (!safe) return;
+    const next = `${effectiveFolder}/${safe}`;
+    addEmptyFolder(next);
+    pushLog(`已新建文件夹 ${next}`, "info");
+  };
+
+  const moveAssetToFolder = (uid: string, targetFolder: string) => {
+    if (!bridge) return;
+    const asset = allAssets.find((a) => a.uid === uid);
+    if (!asset || asset.subName) return;
+    const fileName = asset.sourceFile.split("/").at(-1);
+    if (!fileName) return;
+    const targetRel = `${targetFolder.replace(/^\//, "")}/${fileName}`;
+    if (targetRel === asset.sourceFile) return;
+    try {
+      const newPkg = bridge.moveAsset(uid, targetRel);
+      pushLog(`已移动资产至 ${newPkg}（UID 引用保持不断链）`, "info");
+      syncFromBridge();
+    } catch (err) {
+      pushLog((err as Error).message, "error");
+    }
+  };
+
+  const openAssetContextMenu = (ev: React.MouseEvent, asset: AssetRecord) => {
+    ev.preventDefault();
+    selectAsset(asset.uid);
+    const items = [
+      { label: "打开编辑器", onClick: () => openAssetTab(asset) },
+      ...(asset.kind === "Mesh"
+        ? [
+            {
+              label: "放入主场景",
+              onClick: () => {
+                if (!bridge) return;
+                try {
+                  bridge.addEntity("mesh", 0, asset.uid);
+                  syncFromBridge();
+                } catch (err) {
+                  pushLog((err as Error).message, "error");
+                }
+              },
+            },
+          ]
+        : []),
+    ];
+    if (!asset.builtin && !asset.subName) {
+      items.push(
+        { divider: true } as never,
+        {
+          label: "移动 / 重命名…",
+          onClick: () => {
+            if (!bridge) return;
+            const next = window.prompt("输入新的工程相对路径 (assets/...)", asset.sourceFile);
+            if (!next || next === asset.sourceFile) return;
+            try {
+              const newPkg = bridge.moveAsset(asset.uid, next);
+              pushLog(`已移动资产至 ${newPkg}（UID 引用保持不断链）`, "info");
+              syncFromBridge();
+            } catch (err) {
+              pushLog((err as Error).message, "error");
+            }
+          },
+        },
+        {
+          label: "删除资产",
+          danger: true,
+          onClick: () => {
+            if (!bridge) return;
+            try {
+              const refs = bridge.deleteAsset(asset.uid, false);
+              if (refs.length > 0) {
+                if (!window.confirm(`该资产被 ${refs.join(", ")} 引用，确认强制删除？`)) return;
+                bridge.deleteAsset(asset.uid, true);
+              }
+              selectAsset(null);
+              pushLog(`已删除资产 ${asset.packagePath}`, "info");
+              syncFromBridge();
+            } catch (err) {
+              pushLog((err as Error).message, "error");
+            }
+          },
+        } as never
+      );
+    }
+    showContextMenu(ev.clientX, ev.clientY, items);
+  };
+
+  const renderFolderTree = (path: string, depth: number): React.ReactNode[] => {
+    const subs = childrenByFolder.get(path) || [];
+    const isCollapsed = collapsedFolders.has(path);
+    const count = allAssets.filter((a) =>
+      path === "/assets" ? true : a.packagePath.startsWith(path + "/")
+    ).length;
+
+    const rows: React.ReactNode[] = [
+      <div
+        key={path}
+        className={`folder-row${path === effectiveFolder ? " active" : ""}${
+          dragFolder === path ? " drag-over" : ""
+        }`}
+        style={{ paddingLeft: 4 + depth * 14 }}
+        data-folder={path}
+        onClick={() => setCurrentFolder(path)}
+        onDragOver={(ev) => {
+          if (ev.dataTransfer.types.includes("application/x-falx-asset")) {
+            ev.preventDefault();
+            if (dragFolder !== path) setDragFolder(path);
+          }
+        }}
+        onDragLeave={() => {
+          if (dragFolder === path) setDragFolder(null);
+        }}
+        onDrop={(ev) => {
+          ev.preventDefault();
+          setDragFolder(null);
+          const raw = ev.dataTransfer.getData("application/x-falx-asset");
+          if (!raw) return;
+          try {
+            const parsed = JSON.parse(raw) as { uid: string };
+            moveAssetToFolder(parsed.uid, path);
+          } catch {}
+        }}
+      >
+        <button
+          type="button"
+          className={`tree-caret${subs.length === 0 ? " leaf" : ""}${isCollapsed ? " collapsed" : ""}`}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            setCollapsedFolders((prev) => {
+              const next = new Set(prev);
+              if (next.has(path)) next.delete(path);
+              else next.add(path);
+              return next;
+            });
+          }}
+        >
+          <Icon name="chevronDown" size="sm" />
+        </button>
+        <Icon
+          name="folder"
+          size="sm"
+          style={{ color: path === effectiveFolder ? "var(--accent-hover)" : "var(--text-muted)" }}
+        />
+        <span className="folder-name">{path === "/assets" ? "assets" : path.split("/").at(-1)}</span>
+        <span className="folder-count">{count}</span>
+      </div>,
+    ];
+
+    if (!isCollapsed) {
+      for (const s of subs) rows.push(...renderFolderTree(s, depth + 1));
+    }
+    return rows;
+  };
+
+  const segments = effectiveFolder.split("/").filter(Boolean);
+
+  return (
+    <div id="content-browser" style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+      <div className="cb-topbar">
+        <div className="breadcrumbs" id="cb-breadcrumbs">
+          {segments.map((seg, i) => {
+            const target = "/" + segments.slice(0, i + 1).join("/");
+            const isLast = i === segments.length - 1;
+            return (
+              <React.Fragment key={target}>
+                {i > 0 && <span className="crumb-sep">›</span>}
+                <button
+                  type="button"
+                  className={`crumb${isLast ? " current" : ""}`}
+                  onClick={() => setCurrentFolder(target)}
+                >
+                  {seg}
+                </button>
+              </React.Fragment>
+            );
+          })}
+        </div>
+
+        <div className="panel-header-spacer" />
+
+        <div className="search-wrap" style={{ width: 170, flex: "none" }}>
+          <Icon name="search" size="sm" />
+          <input
+            id="cb-search"
+            type="search"
+            placeholder="搜索 Package Path…"
+            value={search}
+            onChange={(ev) => setSearch(ev.target.value)}
+          />
+        </div>
+
+        <select
+          id="cb-filter"
+          style={{ height: 24, fontSize: 11 }}
+          value={kindFilter}
+          onChange={(ev) => setKindFilter(ev.target.value)}
+        >
+          <option value="all">全部类型</option>
+          <option value="Scene">场景</option>
+          <option value="Mesh">模型/网格</option>
+          <option value="Material">材质</option>
+          <option value="Texture">贴图</option>
+          <option value="Ibl">IBL/HDRI</option>
+          <option value="AnimationClip">动画</option>
+        </select>
+
+        <div
+          style={{
+            display: "inline-flex",
+            border: "1px solid var(--border-default)",
+            borderRadius: "var(--radius-sm)",
+            overflow: "hidden",
+          }}
+        >
+          <button
+            id="cb-view-grid"
+            type="button"
+            className={`btn ghost xs icon-only${cbViewMode === "grid" ? " active" : ""}`}
+            style={{ borderRadius: 0 }}
+            title="网格视图"
+            onClick={() => setCbViewMode("grid")}
+          >
+            <Icon name="grid" size="sm" />
+          </button>
+          <button
+            id="cb-view-list"
+            type="button"
+            className={`btn ghost xs icon-only${cbViewMode === "list" ? " active" : ""}`}
+            style={{ borderRadius: 0 }}
+            title="列表视图"
+            onClick={() => setCbViewMode("list")}
+          >
+            <Icon name="list" size="sm" />
+          </button>
+        </div>
+
+        {cbViewMode === "grid" && (
+          <input
+            id="cb-thumb-size"
+            type="range"
+            min={84}
+            max={180}
+            value={cbThumbSize}
+            style={{ width: 68 }}
+            title="调整缩略图尺寸"
+            onChange={(ev) => setCbThumbSize(Number(ev.target.value))}
+          />
+        )}
+
+        <button
+          id="cb-import"
+          type="button"
+          className="btn xs"
+          onClick={() => importInputRef.current?.click()}
+        >
+          <Icon name="upload" size="sm" />
+          导入
+        </button>
+
+        <Dropdown
+          triggerId="cb-new-btn"
+          triggerClassName="btn primary xs"
+          triggerContent="＋新建 ▾"
+          items={[
+            { id: "cb-new-material", label: "新建材质 (.material.toml)", onClick: createMaterial },
+            { id: "cb-new-scene", label: "新建场景 (.scene.toml)", onClick: createScene },
+            { divider: true },
+            { id: "cb-new-folder", label: "新建文件夹", onClick: createFolder },
+          ]}
+        />
+      </div>
+
+      <div className="cb-split">
+        <div
+          id="cb-folders"
+          className="cb-folders"
+          style={{ width: cbFoldersWidth }}
+          role="tree"
+          aria-label="资产目录"
+        >
+          {renderFolderTree("/assets", 0)}
+        </div>
+
+        <Splitter
+          id="split-cb"
+          orientation="vertical"
+          value={cbFoldersWidth}
+          min={120}
+          max={320}
+          defaultValue={DEFAULT_WORKBENCH_LAYOUT.cbFoldersWidth}
+          onChange={(v) => setSize("cbFoldersWidth", v)}
+        />
+
+        <div
+          id="cb-assets"
+          className={`cb-content${fileDragOver ? " file-drag-over" : ""}`}
+          style={{ "--thumb-size": `${cbThumbSize}px` } as React.CSSProperties}
+          role="listbox"
+          aria-label="资产列表"
+          onDragOver={(ev) => {
+            if (ev.dataTransfer.types.includes("Files")) {
+              ev.preventDefault();
+              setFileDragOver(true);
+            }
+          }}
+          onDragLeave={() => setFileDragOver(false)}
+          onDrop={(ev) => {
+            setFileDragOver(false);
+            if (ev.dataTransfer.files?.length) {
+              ev.preventDefault();
+              void importFiles(ev.dataTransfer.files);
+            }
+          }}
+        >
+          {visibleAssets.length === 0 ? (
+            <div className="empty-state">
+              当前目录暂无匹配资产
+              <br />
+              可拖入 .glb / .png / .jpg / .hdr 文件，或点击右上角「＋新建」
+            </div>
+          ) : cbViewMode === "grid" ? (
+            <div className="cb-grid">
+              {visibleAssets.map((a) => {
+                const shortName = a.packagePath.split("/").at(-1) || a.uid;
+                return (
+                  <div
+                    key={a.uid}
+                    className={`asset-card${a.uid === selectedAssetUid ? " selected" : ""}`}
+                    draggable
+                    data-uid={a.uid}
+                    data-kind={a.kind}
+                    data-package-path={a.packagePath}
+                    onClick={() => selectAsset(a.uid)}
+                    onDoubleClick={() => openAssetTab(a)}
+                    onContextMenu={(ev) => openAssetContextMenu(ev, a)}
+                    onDragStart={(ev) => {
+                      ev.dataTransfer.setData(
+                        "application/x-falx-asset",
+                        JSON.stringify({ uid: a.uid, kind: a.kind, packagePath: a.packagePath })
+                      );
+                    }}
+                  >
+                    <AssetThumbnail asset={a} />
+                    <div className="asset-card-info">
+                      <div className="asset-card-name" title={a.packagePath}>
+                        {shortName}
+                      </div>
+                      <div className="asset-card-sub">{a.packagePath}</div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <table className="cb-table">
+              <thead>
+                <tr>
+                  <th style={{ width: 38 }} />
+                  <th>名称</th>
+                  <th style={{ width: 96 }}>类型</th>
+                  <th>Package Path</th>
+                  <th style={{ width: 88 }}>元数据</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleAssets.map((a) => {
+                  const st = KIND_STYLE[a.kind] || { color: "#94a3b8", label: a.kind };
+                  return (
+                    <tr
+                      key={a.uid}
+                      className={a.uid === selectedAssetUid ? "selected" : ""}
+                      draggable
+                      data-uid={a.uid}
+                      data-kind={a.kind}
+                      onClick={() => selectAsset(a.uid)}
+                      onDoubleClick={() => openAssetTab(a)}
+                      onContextMenu={(ev) => openAssetContextMenu(ev, a)}
+                      onDragStart={(ev) => {
+                        ev.dataTransfer.setData(
+                          "application/x-falx-asset",
+                          JSON.stringify({ uid: a.uid, kind: a.kind, packagePath: a.packagePath })
+                        );
+                      }}
+                    >
+                      <td>
+                        <AssetThumbnail asset={a} mini />
+                      </td>
+                      <td style={{ fontWeight: 500 }}>{a.packagePath.split("/").at(-1)}</td>
+                      <td>
+                        <span className="kind-pill">
+                          <span className="kind-dot" style={{ background: st.color }} />
+                          {st.label}
+                        </span>
+                      </td>
+                      <td style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+                        {a.packagePath}
+                      </td>
+                      <td style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-muted)" }}>
+                        {a.hasMeta ? ".meta" : "TOML"}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
+      <input
+        ref={importInputRef}
+        id="asset-import-input"
+        type="file"
+        accept=".glb,.gltf,.png,.jpg,.jpeg,.hdr"
+        multiple
+        hidden
+        onChange={(ev) => {
+          if (ev.target.files?.length) void importFiles(ev.target.files);
+          ev.target.value = "";
+        }}
+      />
+    </div>
+  );
+};

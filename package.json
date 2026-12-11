@@ -3,13 +3,26 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "editor:dev": "vite --config engine/editor/ui/vite.config.ts",
+    "editor:build": "vite build --config engine/editor/ui/vite.config.ts",
+    "editor:typecheck": "tsc --noEmit -p engine/editor/ui/tsconfig.json",
     "test:host": "node --test engine/tools/cli.test.mjs engine/tools/host.test.mjs",
     "test:browser": "node --test engine/tools/browser.test.mjs",
     "test:web-simd": "node --test engine/tools/web-simd.test.mjs",
     "test:vulkan": "node --test engine/tools/pc-vulkan.test.mjs",
     "test:android": "node --test engine/tools/android.test.mjs"
   },
+  "dependencies": {
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zustand": "^5.0.3"
+  },
   "devDependencies": {
-    "playwright": "1.65.0"
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "playwright": "1.65.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
   }
 }

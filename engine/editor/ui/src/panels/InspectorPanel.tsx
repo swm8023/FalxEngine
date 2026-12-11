@@ -1,0 +1,1035 @@
+import React, { useEffect, useState } from "react";
+import { Icon } from "@/components/Icon";
+import { ScrubberInput } from "@/components/ScrubberInput";
+import { useEditorStore } from "@/core/editorStore";
+import { useWorkbenchStore } from "@/core/workbenchStore";
+import { useConsoleStore } from "@/core/consoleStore";
+import { thumbnailPipeline } from "@/core/thumbnailPipeline";
+import { useTextureEditorStore } from "./TextureEditorView";
+import { KIND_STYLE, type MaterialData, type ModelInspection, type TextureMetaData } from "@/core/types";
+
+const TEXTURE_FORMATS = [
+  "bc7_rgba_unorm_srgb",
+  "bc7_rgba_unorm",
+  "bc3_rgba_unorm_srgb",
+  "bc3_rgba_unorm",
+  "bc1_rgba_unorm_srgb",
+  "bc1_rgba_unorm",
+  "bc5_rg_unorm",
+  "bc4_r_unorm",
+  "astc4x4_unorm_srgb",
+  "astc4x4_unorm",
+  "astc6x6_unorm_srgb",
+  "astc6x6_unorm",
+  "rgba8_unorm_srgb",
+  "rgba8_unorm",
+];
+
+const deg = (r: number) => Number(((r * 180) / Math.PI).toFixed(1));
+const rad = (d: number) => (d * Math.PI) / 180;
+const rgbToHex = (rgb: number[]) =>
+  "#" +
+  rgb
+    .slice(0, 3)
+    .map((v) => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, "0"))
+    .join("");
+const hexToRgb = (hex: string): [number, number, number] => [
+  parseInt(hex.slice(1, 3), 16) / 255,
+  parseInt(hex.slice(3, 5), 16) / 255,
+  parseInt(hex.slice(5, 7), 16) / 255,
+];
+
+const PropCard: React.FC<{
+  title: string;
+  badge?: string;
+  defaultCollapsed?: boolean;
+  children: React.ReactNode;
+}> = ({ title, badge, defaultCollapsed = false, children }) => {
+  const [collapsed, setCollapsed] = useState(defaultCollapsed);
+  return (
+    <div className={`prop-card${collapsed ? " collapsed" : ""}`}>
+      <div className="prop-card-head" onClick={() => setCollapsed((v) => !v)}>
+        <Icon name={collapsed ? "chevronRight" : "chevronDown"} size="sm" />
+        <span className="prop-card-title">{title}</span>
+        {badge && <span className="prop-card-badge">{badge}</span>}
+      </div>
+      {!collapsed && <div className="prop-card-body">{children}</div>}
+    </div>
+  );
+};
+
+const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
+  const { bridge, snapshot, syncFromBridge } = useEditorStore();
+  const pushLog = useConsoleStore((s) => s.push);
+  const [mat, setMat] = useState<MaterialData | null>(null);
+
+  useEffect(() => {
+    if (!bridge) return;
+    try {
+      setMat(bridge.getMaterial(uid));
+    } catch (err) {
+      pushLog((err as Error).message, "error");
+    }
+  }, [bridge, uid, pushLog]);
+
+  if (!mat) return <div className="empty-state">无法加载材质数据</div>;
+
+  const textures = snapshot.assets.filter((a) => a.kind === "Texture");
+  const asset = snapshot.assets.find((a) => a.uid === uid);
+
+  const commit = (next: MaterialData) => {
+    setMat(next);
+    if (!bridge) return;
+    try {
+      bridge.updateMaterial(uid, next);
+      syncFromBridge();
+    } catch (err) {
+      pushLog((err as Error).message, "error");
+    }
+  };
+
+  return (
+    <>
+      <div className="ins-hero">
+        <div className="ins-hero-icon" style={{ color: "var(--kind-material)" }}>
+          <Icon name="circle" />
+        </div>
+        <div className="ins-hero-main">
+          <strong>{asset?.packagePath.split("/").at(-1) || "材质"}</strong>
+          <span className="ins-hero-sub">{asset?.sourceFile || uid}</span>
+        </div>
+      </div>
+
+      <PropCard title="PBR 表面参数" badge="Hot-Swap">
+        <div className="field-grid">
+          <span className="field-label">Base Color</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <input
+              id="mat-color"
+              type="color"
+              value={rgbToHex(mat.base_color)}
+              onChange={(e) => {
+                const [r, g, b] = hexToRgb(e.target.value);
+                commit({ ...mat, base_color: [r, g, b, mat.base_color[3]] });
+              }}
+            />
+            <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-secondary)" }}>
+              {rgbToHex(mat.base_color)}
+            </span>
+          </div>
+        </div>
+        <div className="field-grid">
+          <span className="field-label">Emissive</span>
+          <input
+            id="mat-emissive"
+            type="color"
+            value={rgbToHex(mat.emissive_factor)}
+            onChange={(e) => commit({ ...mat, emissive_factor: hexToRgb(e.target.value) })}
+          />
+        </div>
+        <div className="field-grid">
+          <span className="field-label">金属度</span>
+          <div className="range-row">
+            <input
+              id="mat-metal"
+              type="range"
+              min={0}
+              max={1}
+              step={0.02}
+              value={mat.metallic}
+              onChange={(e) => commit({ ...mat, metallic: Number(e.target.value) })}
+            />
+            <span className="range-val">{mat.metallic.toFixed(2)}</span>
+          </div>
+        </div>
+        <div className="field-grid">
+          <span className="field-label">粗糙度</span>
+          <div className="range-row">
+            <input
+              id="mat-rough"
+              type="range"
+              min={0.04}
+              max={1}
+              step={0.02}
+              value={mat.roughness}
+              onChange={(e) => commit({ ...mat, roughness: Number(e.target.value) })}
+            />
+            <span className="range-val">{mat.roughness.toFixed(2)}</span>
+          </div>
+        </div>
+        <div className="field-grid">
+          <span className="field-label">法线强度</span>
+          <div className="range-row">
+            <input
+              id="mat-norm"
+              type="range"
+              min={0}
+              max={2}
+              step={0.05}
+              value={mat.normal_scale}
+              onChange={(e) => commit({ ...mat, normal_scale: Number(e.target.value) })}
+            />
+            <span className="range-val">{mat.normal_scale.toFixed(2)}</span>
+          </div>
+        </div>
+        <div className="field-grid">
+          <span className="field-label">双面渲染</span>
+          <input
+            id="mat-ds"
+            type="checkbox"
+            checked={mat.double_sided}
+            onChange={(e) => commit({ ...mat, double_sided: e.target.checked })}
+          />
+        </div>
+      </PropCard>
+
+      <PropCard title="贴图槽位 (5-Channel)" badge="UID Link">
+        {(
+          [
+            ["mat-t-base", "BaseColor", "base_color_texture"],
+            ["mat-t-norm", "Normal", "normal_texture"],
+            ["mat-t-mr", "Metal/Rough", "metallic_roughness_texture"],
+            ["mat-t-occ", "Occlusion", "occlusion_texture"],
+            ["mat-t-emi", "Emissive", "emissive_texture"],
+          ] as const
+        ).map(([id, lbl, key]) => (
+          <div key={key} className="field-grid">
+            <span className="field-label">{lbl}</span>
+            <select
+              id={id}
+              value={mat[key] || ""}
+              onChange={(e) => commit({ ...mat, [key]: e.target.value || null })}
+            >
+              <option value="">(无贴图)</option>
+              {textures.map((t) => (
+                <option key={t.uid} value={t.uid}>
+                  {t.packagePath}
+                </option>
+              ))}
+            </select>
+          </div>
+        ))}
+      </PropCard>
+    </>
+  );
+};
+
+const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
+  const { bridge, snapshot, stateVersion, syncFromBridge } = useEditorStore();
+  const pushLog = useConsoleStore((s) => s.push);
+  const [info, setInfo] = useState<ModelInspection | null>(null);
+
+  useEffect(() => {
+    if (!bridge) return;
+    try {
+      setInfo(bridge.inspectModel(uid));
+    } catch (err) {
+      pushLog((err as Error).message, "error");
+    }
+  }, [bridge, uid, stateVersion, pushLog]);
+
+  if (!info) return <div className="empty-state">无法加载模型元数据</div>;
+  const materials = snapshot.assets.filter((a) => a.kind === "Material");
+
+  return (
+    <>
+      <div className="ins-hero">
+        <div className="ins-hero-icon" style={{ color: "var(--kind-mesh)" }}>
+          <Icon name="cube" />
+        </div>
+        <div className="ins-hero-main">
+          <strong>{info.package_path.split("/").at(-1)}</strong>
+          <span className="ins-hero-sub">
+            顶点 {info.vertex_count} · 三角面 {info.triangle_count}
+          </span>
+        </div>
+      </div>
+
+      <PropCard title="材质槽重定向 (.meta)" badge={`${info.material_slots.length} slots`}>
+        {info.material_slots.map((slot, idx) => (
+          <div key={slot.slot_key} className="field-grid">
+            <span className="field-label" title={slot.slot_key}>
+              槽位 {idx} ({slot.submesh_name || slot.mesh_name})
+            </span>
+            <select
+              id={idx === 0 ? "me-slot-mat" : undefined}
+              value={slot.current_material || ""}
+              onChange={(e) => {
+                if (!bridge) return;
+                try {
+                  bridge.overrideModelSlot(uid, slot.slot_key, e.target.value);
+                  pushLog("已重定向模型材质槽并原地热更新", "info");
+                  syncFromBridge();
+                } catch (err) {
+                  pushLog((err as Error).message, "error");
+                }
+              }}
+            >
+              <option value="">使用默认材质</option>
+              {materials.map((m) => (
+                <option key={m.uid} value={m.uid}>
+                  {m.packagePath}
+                </option>
+              ))}
+            </select>
+          </div>
+        ))}
+      </PropCard>
+
+      <PropCard title="内嵌子资产" badge={`${info.sub_assets.length} items`}>
+        {info.sub_assets.length === 0 ? (
+          <div style={{ color: "var(--text-muted)", fontSize: 11 }}>无内嵌子资产</div>
+        ) : (
+          info.sub_assets.map((sub) => (
+            <div
+              key={sub.uid}
+              style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11 }}
+            >
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {sub.sub_name} ({sub.kind})
+              </span>
+              {(sub.kind === "Material" || sub.kind === "AnimationClip") && (
+                <button
+                  type="button"
+                  className="btn xs"
+                  onClick={() => {
+                    if (!bridge) return;
+                    try {
+                      bridge.extractModelSub(uid, sub.sub_name, "assets/extracted");
+                      pushLog(`已提取子资产 ${sub.sub_name} 到 assets/extracted/`, "info");
+                      syncFromBridge();
+                    } catch (err) {
+                      pushLog((err as Error).message, "error");
+                    }
+                  }}
+                >
+                  提取
+                </button>
+              )}
+            </div>
+          ))
+        )}
+      </PropCard>
+    </>
+  );
+};
+
+const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
+  const { bridge, syncFromBridge } = useEditorStore();
+  const pushLog = useConsoleStore((s) => s.push);
+  const { inspection, platform, bumpRevision } = useTextureEditorStore();
+  const [cs, setCs] = useState("srgb");
+  const [mips, setMips] = useState(true);
+  const [maxSize, setMaxSize] = useState(2048);
+  const [pcFmt, setPcFmt] = useState("bc7_rgba_unorm_srgb");
+  const [androidFmt, setAndroidFmt] = useState("astc4x4_unorm_srgb");
+  const [webFmt, setWebFmt] = useState("bc3_rgba_unorm_srgb");
+
+  useEffect(() => {
+    if (!inspection?.meta) return;
+    const m = inspection.meta;
+    setCs(m.color_space || "srgb");
+    setMips(Boolean(m.generate_mips));
+    setMaxSize(m.max_size || 2048);
+    setPcFmt(m.platforms?.pc?.format || "bc7_rgba_unorm_srgb");
+    setAndroidFmt(m.platforms?.android?.format || "astc4x4_unorm_srgb");
+    setWebFmt(m.platforms?.web?.format || "bc3_rgba_unorm_srgb");
+  }, [inspection]);
+
+  if (!inspection) return <div className="empty-state">加载贴图 .meta 规则…</div>;
+
+  const applyMeta = () => {
+    if (!bridge) return;
+    const nextMeta: TextureMetaData = {
+      color_space: cs,
+      generate_mips: mips,
+      max_size: maxSize || 2048,
+      sampler: inspection.meta.sampler,
+      platforms: {
+        pc: { format: pcFmt, max_size: null },
+        android: { format: androidFmt, max_size: null },
+        web: { format: webFmt, max_size: null },
+      },
+    };
+    try {
+      bridge.updateTextureMeta(uid, platform, nextMeta);
+      pushLog(`已更新贴图 .meta 并触发 ${platform} 平台 Lazy Re-cook`, "info");
+      bumpRevision();
+      syncFromBridge();
+    } catch (err) {
+      pushLog((err as Error).message, "error");
+    }
+  };
+
+  return (
+    <div id="tex-meta-form" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <PropCard title="通用导入规则 (.meta)" badge=".meta">
+        <div className="field-grid">
+          <span className="field-label">色彩空间</span>
+          <select id="tm-cs" value={cs} onChange={(e) => setCs(e.target.value)}>
+            <option value="srgb">sRGB</option>
+            <option value="linear">Linear</option>
+          </select>
+        </div>
+        <div className="field-grid">
+          <span className="field-label">生成 Mipmap</span>
+          <input id="tm-mips" type="checkbox" checked={mips} onChange={(e) => setMips(e.target.checked)} />
+        </div>
+        <div className="field-grid">
+          <span className="field-label">最大尺寸</span>
+          <input
+            id="tm-max"
+            type="number"
+            min={16}
+            max={8192}
+            step={16}
+            value={maxSize}
+            onChange={(e) => setMaxSize(Number(e.target.value))}
+          />
+        </div>
+      </PropCard>
+
+      <PropCard title="分平台压缩格式" badge="Lazy Re-cook">
+        <div className="field-grid">
+          <span className="field-label">PC (DX12/VK)</span>
+          <select id="tm-pc" value={pcFmt} onChange={(e) => setPcFmt(e.target.value)}>
+            {TEXTURE_FORMATS.map((f) => (
+              <option key={f} value={f}>{f}</option>
+            ))}
+          </select>
+        </div>
+        <div className="field-grid">
+          <span className="field-label">Android (VK)</span>
+          <select id="tm-android" value={androidFmt} onChange={(e) => setAndroidFmt(e.target.value)}>
+            {TEXTURE_FORMATS.map((f) => (
+              <option key={f} value={f}>{f}</option>
+            ))}
+          </select>
+        </div>
+        <div className="field-grid">
+          <span className="field-label">Web (WebGPU)</span>
+          <select id="tm-web" value={webFmt} onChange={(e) => setWebFmt(e.target.value)}>
+            {TEXTURE_FORMATS.map((f) => (
+              <option key={f} value={f}>{f}</option>
+            ))}
+          </select>
+        </div>
+        <button id="tm-apply" type="button" className="btn primary" style={{ width: "100%", marginTop: 4 }} onClick={applyMeta}>
+          应用并按平台 Lazy Re-cook
+        </button>
+      </PropCard>
+    </div>
+  );
+};
+
+export const InspectorPanel: React.FC = () => {
+  const {
+    bridge,
+    snapshot,
+    selectedEntityId,
+    selectedAssetUid,
+    tabs,
+    activeTabId,
+    selectEntity,
+    selectAsset,
+    openAssetTab,
+    syncFromBridge,
+  } = useEditorStore();
+  const setRegionOpen = useWorkbenchStore((s) => s.setRegionOpen);
+  const pushLog = useConsoleStore((s) => s.push);
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
+  const entities = snapshot.scene?.entities || [];
+  const entity = entities.find((e) => e.id === selectedEntityId) || null;
+  const asset = snapshot.assets.find((a) => a.uid === selectedAssetUid) || null;
+  const [assetPreviewUrl, setAssetPreviewUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!asset || !bridge) {
+      setAssetPreviewUrl(null);
+      return;
+    }
+    let alive = true;
+    void thumbnailPipeline.resolve(asset, bridge).then((res) => {
+      if (alive) setAssetPreviewUrl(res.url);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [asset?.uid, asset?.contentHash, bridge]);
+
+  const headerTitle =
+    activeTab.kind === "material"
+      ? "材质属性编辑器"
+      : activeTab.kind === "model"
+      ? "模型资产属性"
+      : activeTab.kind === "texture"
+      ? "贴图导入规则"
+      : "属性检查器";
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+      <div className="panel-header">
+        <div className="panel-title">{headerTitle}</div>
+        <div className="panel-header-spacer" />
+        <button
+          type="button"
+          className="btn ghost xs icon-only"
+          title="收起右侧面板"
+          onClick={() => setRegionOpen("right", false)}
+        >
+          <Icon name="chevronRight" size="sm" />
+        </button>
+      </div>
+
+      <div id="inspector-body" className="inspector-scroll">
+        {activeTab.kind === "material" ? (
+          <MaterialInspectorSection uid={activeTab.uid} />
+        ) : activeTab.kind === "model" ? (
+          <ModelInspectorSection uid={activeTab.uid} />
+        ) : activeTab.kind === "texture" ? (
+          <TextureMetaInspectorSection uid={activeTab.uid} />
+        ) : entity ? (
+          <>
+            <div className="ins-hero">
+              <div className="ins-hero-icon" style={{ color: "var(--kind-mesh)" }}>
+                <Icon
+                  name={
+                    entity.light
+                      ? "light"
+                      : entity.camera
+                      ? "camera"
+                      : entity.environment
+                      ? "globe"
+                      : entity.mesh_renderer
+                      ? "cube"
+                      : "folder"
+                  }
+                />
+              </div>
+              <div className="ins-hero-main">
+                <input
+                  id="ins-name"
+                  type="text"
+                  defaultValue={entity.name}
+                  key={`name-${entity.id}-${entity.name}`}
+                  style={{ fontWeight: 600, height: 22 }}
+                  onBlur={(ev) => {
+                    const next = ev.target.value.trim();
+                    if (!bridge || !next || next === entity.name) return;
+                    try {
+                      bridge.renameEntity(entity.id, next);
+                      syncFromBridge();
+                    } catch (err) {
+                      pushLog((err as Error).message, "error");
+                    }
+                  }}
+                />
+                <span className="ins-hero-sub">
+                  Entity #{entity.id} · {entity.parent ? `Parent #${entity.parent}` : "Root"}
+                </span>
+              </div>
+              <button
+                id="delete-object"
+                type="button"
+                className="btn danger xs icon-only"
+                title="删除节点"
+                onClick={() => {
+                  if (!bridge) return;
+                  try {
+                    bridge.deleteEntity(entity.id);
+                    selectEntity(null);
+                    syncFromBridge();
+                  } catch (err) {
+                    pushLog((err as Error).message, "error");
+                  }
+                }}
+              >
+                <Icon name="trash" size="sm" />
+              </button>
+            </div>
+
+            <PropCard title="节点层级与可见性">
+              <div className="field-grid">
+                <span className="field-label">父节点</span>
+                <select
+                  id="ins-parent"
+                  value={entity.parent ?? 0}
+                  onChange={(ev) => {
+                    if (!bridge) return;
+                    try {
+                      bridge.reparentEntity(entity.id, Number(ev.target.value));
+                      syncFromBridge();
+                    } catch (err) {
+                      pushLog((err as Error).message, "error");
+                    }
+                  }}
+                >
+                  <option value={0}>(根节点)</option>
+                  {entities
+                    .filter((o) => o.id !== entity.id)
+                    .map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div className="field-grid">
+                <span className="field-label">可见性</span>
+                <input
+                  id="ins-visible"
+                  type="checkbox"
+                  checked={entity.visible}
+                  onChange={(ev) => {
+                    if (!bridge) return;
+                    try {
+                      bridge.setVisibility(entity.id, ev.target.checked);
+                      syncFromBridge();
+                    } catch (err) {
+                      pushLog((err as Error).message, "error");
+                    }
+                  }}
+                />
+              </div>
+            </PropCard>
+
+            <PropCard title="Transform" badge="拖拽轴标签微调">
+              <div className="vec3-row">
+                <span className="field-label">位置</span>
+                {(["x", "y", "z"] as const).map((ax, i) => (
+                  <ScrubberInput
+                    key={`p-${ax}`}
+                    id={`p${ax}`}
+                    axis={ax}
+                    value={entity.position[i]}
+                    step={0.1}
+                    onChange={(val) => {
+                      if (!bridge) return;
+                      const pos: [number, number, number] = [...entity.position];
+                      pos[i] = val;
+                      try {
+                        bridge.setTransform(entity.id, pos, entity.rotation, entity.scale);
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  />
+                ))}
+              </div>
+              <div className="vec3-row">
+                <span className="field-label">旋转°</span>
+                {(["x", "y", "z"] as const).map((ax, i) => (
+                  <ScrubberInput
+                    key={`r-${ax}`}
+                    id={`r${ax}`}
+                    axis={ax}
+                    value={deg(entity.rotation[i])}
+                    step={5}
+                    onChange={(val) => {
+                      if (!bridge) return;
+                      const rot: [number, number, number] = [...entity.rotation];
+                      rot[i] = rad(val);
+                      try {
+                        bridge.setTransform(entity.id, entity.position, rot, entity.scale);
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  />
+                ))}
+              </div>
+              <div className="vec3-row">
+                <span className="field-label">缩放</span>
+                {(["x", "y", "z"] as const).map((ax, i) => (
+                  <ScrubberInput
+                    key={`s-${ax}`}
+                    id={`s${ax}`}
+                    axis={ax}
+                    value={entity.scale[i]}
+                    step={0.1}
+                    onChange={(val) => {
+                      if (!bridge) return;
+                      const scl: [number, number, number] = [...entity.scale];
+                      scl[i] = val;
+                      try {
+                        bridge.setTransform(entity.id, entity.position, entity.rotation, scl);
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  />
+                ))}
+              </div>
+            </PropCard>
+
+            {entity.mesh_renderer && (
+              <PropCard title="MeshRenderer" badge="PBR">
+                <div className="field-grid">
+                  <span className="field-label">Mesh UID</span>
+                  <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--kind-mesh)" }}>
+                    {entity.mesh_renderer.mesh.slice(0, 14)}…
+                  </span>
+                </div>
+                <div className="field-grid">
+                  <span className="field-label">材质槽 0</span>
+                  <select
+                    id="ins-mat0"
+                    value={entity.mesh_renderer.materials?.[0] || ""}
+                    onChange={(ev) => {
+                      if (!bridge) return;
+                      try {
+                        bridge.setEntityMaterial(entity.id, 0, ev.target.value);
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  >
+                    <option value="">使用模型默认材质</option>
+                    {snapshot.assets
+                      .filter((a) => a.kind === "Material")
+                      .map((m) => (
+                        <option key={m.uid} value={m.uid}>
+                          {m.packagePath}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div className="field-grid">
+                  <span className="field-label">投射阴影</span>
+                  <input
+                    id="ins-cast"
+                    type="checkbox"
+                    checked={entity.mesh_renderer.cast_shadow}
+                    onChange={(ev) => {
+                      if (!bridge || !entity.mesh_renderer) return;
+                      try {
+                        bridge.setEntityShadows(entity.id, ev.target.checked, entity.mesh_renderer.receive_shadow);
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  />
+                </div>
+                <div className="field-grid">
+                  <span className="field-label">接收阴影</span>
+                  <input
+                    id="ins-recv"
+                    type="checkbox"
+                    checked={entity.mesh_renderer.receive_shadow}
+                    onChange={(ev) => {
+                      if (!bridge || !entity.mesh_renderer) return;
+                      try {
+                        bridge.setEntityShadows(entity.id, entity.mesh_renderer.cast_shadow, ev.target.checked);
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  />
+                </div>
+              </PropCard>
+            )}
+
+            {entity.light && (
+              <PropCard title={`Light (${entity.light.kind})`} badge="Shadow">
+                <div className="field-grid">
+                  <span className="field-label">光照颜色</span>
+                  <input
+                    type="color"
+                    value={rgbToHex(entity.light.color)}
+                    onChange={(ev) => {
+                      if (!bridge || !entity.light) return;
+                      try {
+                        bridge.setEntityLight(entity.id, { ...entity.light, color: hexToRgb(ev.target.value) });
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  />
+                </div>
+                <div className="field-grid">
+                  <span className="field-label">光照强度</span>
+                  <input
+                    id="ins-lint"
+                    type="number"
+                    step={0.2}
+                    min={0}
+                    defaultValue={entity.light.intensity}
+                    key={`lint-${entity.id}-${entity.light.intensity}`}
+                    onBlur={(ev) => {
+                      if (!bridge || !entity.light) return;
+                      try {
+                        bridge.setEntityLight(entity.id, { ...entity.light, intensity: Number(ev.target.value) });
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  />
+                </div>
+                <div className="field-grid">
+                  <span className="field-label">影响范围</span>
+                  <input
+                    id="ins-lrange"
+                    type="number"
+                    step={1}
+                    min={0.5}
+                    defaultValue={entity.light.range}
+                    key={`lrange-${entity.id}-${entity.light.range}`}
+                    onBlur={(ev) => {
+                      if (!bridge || !entity.light) return;
+                      try {
+                        bridge.setEntityLight(entity.id, { ...entity.light, range: Number(ev.target.value) });
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  />
+                </div>
+                <div className="field-grid">
+                  <span className="field-label">投射阴影</span>
+                  <input
+                    id="ins-lshad"
+                    type="checkbox"
+                    checked={entity.light.cast_shadow}
+                    onChange={(ev) => {
+                      if (!bridge || !entity.light) return;
+                      try {
+                        bridge.setEntityLight(entity.id, { ...entity.light, cast_shadow: ev.target.checked });
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  />
+                </div>
+              </PropCard>
+            )}
+
+            {entity.environment && (
+              <PropCard title="Environment & IBL" badge="Cubemap">
+                <div className="field-grid">
+                  <span className="field-label">HDRI / IBL</span>
+                  <select
+                    id="ins-ibl"
+                    value={entity.environment.ibl || ""}
+                    onChange={(ev) => {
+                      if (!bridge || !entity.environment) return;
+                      try {
+                        bridge.setEntityEnvironment(entity.id, { ...entity.environment, ibl: ev.target.value || null });
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  >
+                    <option value="">无 (仅环境光)</option>
+                    {snapshot.assets
+                      .filter((a) => a.kind === "Ibl")
+                      .map((i) => (
+                        <option key={i.uid} value={i.uid}>
+                          {i.packagePath}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div className="field-grid">
+                  <span className="field-label">IBL 强度</span>
+                  <input
+                    id="ins-iblint"
+                    type="number"
+                    step={0.1}
+                    min={0}
+                    defaultValue={entity.environment.ibl_intensity}
+                    key={`ibl-${entity.id}-${entity.environment.ibl_intensity}`}
+                    onBlur={(ev) => {
+                      if (!bridge || !entity.environment) return;
+                      try {
+                        bridge.setEntityEnvironment(entity.id, {
+                          ...entity.environment,
+                          ibl_intensity: Number(ev.target.value),
+                        });
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  />
+                </div>
+                <div className="field-grid">
+                  <span className="field-label">天空盒亮度</span>
+                  <input
+                    id="ins-skyint"
+                    type="number"
+                    step={0.1}
+                    min={0}
+                    defaultValue={entity.environment.skybox_intensity}
+                    key={`sky-${entity.id}-${entity.environment.skybox_intensity}`}
+                    onBlur={(ev) => {
+                      if (!bridge || !entity.environment) return;
+                      try {
+                        bridge.setEntityEnvironment(entity.id, {
+                          ...entity.environment,
+                          skybox_intensity: Number(ev.target.value),
+                        });
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  />
+                </div>
+              </PropCard>
+            )}
+
+            <PropCard title="Transform Animator" defaultCollapsed={!entity.animator}>
+              <div className="field-grid">
+                <span className="field-label">动画片段</span>
+                <select
+                  id="ins-anim"
+                  value={entity.animator?.clip || ""}
+                  onChange={(ev) => {
+                    if (!bridge) return;
+                    const clip = ev.target.value;
+                    try {
+                      bridge.setEntityAnimator(
+                        entity.id,
+                        clip ? { clip, speed: 1.0, playing: true, looping: true } : null
+                      );
+                      syncFromBridge();
+                    } catch (err) {
+                      pushLog((err as Error).message, "error");
+                    }
+                  }}
+                >
+                  <option value="">无</option>
+                  {snapshot.assets
+                    .filter((a) => a.kind === "AnimationClip")
+                    .map((a) => (
+                      <option key={a.uid} value={a.uid}>
+                        {a.packagePath}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            </PropCard>
+          </>
+        ) : asset ? (
+          <>
+            {assetPreviewUrl && (
+              <div className="ins-asset-preview">
+                <img src={assetPreviewUrl} alt={asset.packagePath} />
+              </div>
+            )}
+            <PropCard title="资产信息" badge={KIND_STYLE[asset.kind]?.label || asset.kind}>
+              <div className="field-grid">
+                <span className="field-label">Package</span>
+                <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, wordBreak: "break-all" }}>
+                  {asset.packagePath}
+                </span>
+              </div>
+              <div className="field-grid">
+                <span className="field-label">UID</span>
+                <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-muted)", wordBreak: "break-all" }}>
+                  {asset.uid}
+                </span>
+              </div>
+              <div className="field-grid">
+                <span className="field-label">源文件</span>
+                <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-muted)", wordBreak: "break-all" }}>
+                  {asset.sourceFile}
+                </span>
+              </div>
+              <div className="field-grid">
+                <span className="field-label">伴生 .meta</span>
+                <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                  {asset.hasMeta ? "有" : "无 (原生 TOML)"}
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                <button id="ins-open-asset" type="button" className="btn primary" onClick={() => openAssetTab(asset)}>
+                  打开编辑器
+                </button>
+                {asset.kind === "Mesh" && (
+                  <button
+                    id="ins-place-mesh"
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      if (!bridge) return;
+                      try {
+                        bridge.addEntity("mesh", 0, asset.uid);
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  >
+                    放入场景
+                  </button>
+                )}
+                {!asset.builtin && !asset.subName && (
+                  <>
+                    <button
+                      id="ins-move-asset"
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        if (!bridge) return;
+                        const next = window.prompt("输入新的工程相对路径 (assets/...)", asset.sourceFile);
+                        if (!next || next === asset.sourceFile) return;
+                        try {
+                          const newPkg = bridge.moveAsset(asset.uid, next);
+                          pushLog(`已移动资产至 ${newPkg}（UID 引用保持不断链）`, "info");
+                          syncFromBridge();
+                        } catch (err) {
+                          pushLog((err as Error).message, "error");
+                        }
+                      }}
+                    >
+                      移动/重命名
+                    </button>
+                    <button
+                      id="ins-del-asset"
+                      type="button"
+                      className="btn danger"
+                      onClick={() => {
+                        if (!bridge) return;
+                        try {
+                          const refs = bridge.deleteAsset(asset.uid, false);
+                          if (refs.length > 0) {
+                            if (!window.confirm(`该资产被 ${refs.join(", ")} 引用，确认强制删除？`)) return;
+                            bridge.deleteAsset(asset.uid, true);
+                          }
+                          selectAsset(null);
+                          pushLog(`已删除资产 ${asset.packagePath}`, "info");
+                          syncFromBridge();
+                        } catch (err) {
+                          pushLog((err as Error).message, "error");
+                        }
+                      }}
+                    >
+                      删除资产
+                    </button>
+                  </>
+                )}
+              </div>
+            </PropCard>
+          </>
+        ) : (
+          <div id="empty-selection" className="empty-state">
+            在左侧场景层级中选择节点，或在底部资源浏览器中选择资产以查看与编辑属性
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

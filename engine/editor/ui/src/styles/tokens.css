@@ -1,0 +1,93 @@
+/* ==========================================================================
+   FalxEngine Design Tokens — Dark Charcoal High-Density Engine Theme
+   Confirmed from docs/design/editor-ui-prototype.html
+   ========================================================================== */
+:root {
+  --surface-0: #111317;
+  --surface-1: #181b20;
+  --surface-2: #1f232a;
+  --surface-3: #272c35;
+  --surface-4: #313744;
+  --surface-hover: rgba(255, 255, 255, 0.045);
+
+  --border-subtle: #232832;
+  --border-default: #2d333f;
+  --border-strong: #3e4756;
+
+  --text-primary: #e4e8ef;
+  --text-secondary: #a1abbc;
+  --text-muted: #6c7687;
+
+  --accent: #3b82f6;
+  --accent-hover: #5695ff;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --accent-border: rgba(59, 130, 246, 0.55);
+
+  --axis-x: #ef4444;
+  --axis-y: #22c55e;
+  --axis-z: #3b82f6;
+
+  --kind-scene: #60a5fa;
+  --kind-mesh: #38bdf8;
+  --kind-material: #a78bfa;
+  --kind-texture: #34d399;
+  --kind-ibl: #fbbf24;
+  --kind-anim: #f472b6;
+  --kind-light: #facc15;
+  --kind-camera: #94a3b8;
+
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.16);
+
+  --radius-xs: 3px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --shadow-pop: 0 10px 28px rgba(0, 0, 0, 0.52), 0 0 0 1px var(--border-strong);
+
+  --font-ui: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
+
+  --rail-w: 38px;
+  --header-h: 38px;
+  --footer-h: 24px;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body, #root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  background: var(--surface-0);
+  color: var(--text-primary);
+  font: 12px/1.4 var(--font-ui);
+  overflow: hidden;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+input, select, button, textarea { font: inherit; color: inherit; }
+input:not([type]), input[type="text"], input[type="search"], input[type="url"], input[type="number"], select {
+  background: var(--surface-0);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  padding: 3px 7px;
+  color: var(--text-primary);
+  outline: none;
+  min-width: 0;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+input:focus, select:focus { border-color: var(--accent); background: #0e1014; }
+input[type="number"] { font-variant-numeric: tabular-nums; font-family: var(--font-mono); font-size: 11px; }
+input[type="range"] { accent-color: var(--accent); cursor: pointer; }
+input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; margin: 0; }
+input[type="color"] {
+  padding: 0; border: 1px solid var(--border-default); border-radius: var(--radius-sm);
+  background: transparent; cursor: pointer; height: 22px; width: 34px;
+}
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #2c323e; border-radius: 99px; border: 2px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-thumb:hover { background: #414a5c; border: 2px solid transparent; background-clip: content-box; }

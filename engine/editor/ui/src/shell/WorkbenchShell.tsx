@@ -1,0 +1,229 @@
+import React from "react";
+import { Icon } from "@/components/Icon";
+import { Splitter } from "@/components/Splitter";
+import { panelRegistry } from "@/core/panelRegistry";
+import { DEFAULT_WORKBENCH_LAYOUT, useWorkbenchStore } from "@/core/workbenchStore";
+import { useConsoleStore } from "@/core/consoleStore";
+import { useEditorStore } from "@/core/editorStore";
+
+interface WorkbenchShellProps {
+  header: React.ReactNode;
+  centerStage: React.ReactNode;
+  thumbnailStatsLabel?: string;
+}
+
+export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
+  header,
+  centerStage,
+  thumbnailStatsLabel = "Thumbnails: .falx/thumbnails",
+}) => {
+  const wb = useWorkbenchStore();
+  const statusMessage = useConsoleStore((s) => s.statusMessage);
+  const unreadErrors = useConsoleStore((s) => s.unreadErrors);
+  const clearUnreadErrors = useConsoleStore((s) => s.clearUnreadErrors);
+  const mode = useEditorStore((s) => s.bridge?.mode || "wasm");
+
+  const leftPanels = panelRegistry.byRegion("left");
+  const rightPanels = panelRegistry.byRegion("right");
+  const bottomPanels = panelRegistry.byRegion("bottom");
+
+  const activeLeft = leftPanels.find((p) => p.id === wb.leftPanel) || leftPanels[0];
+  const activeRight = rightPanels.find((p) => p.id === wb.rightPanel) || rightPanels[0];
+  const activeBottom = bottomPanels.find((p) => p.id === wb.bottomPanel) || bottomPanels[0];
+
+  const showLeft = !wb.focusMode && wb.leftOpen && Boolean(activeLeft);
+  const showRight = !wb.focusMode && wb.rightOpen && Boolean(activeRight);
+  const showBottom = !wb.focusMode && wb.bottomOpen && Boolean(activeBottom);
+
+  const LeftComp = activeLeft?.render;
+  const RightComp = activeRight?.render;
+  const BottomComp = activeBottom?.render;
+
+  return (
+    <div className="app-shell">
+      {header}
+
+      <div className="workbench" id="workbench">
+        {/* Left Activity Rail */}
+        <nav className="rail rail-left" id="left-rail" aria-label="左侧工具栏">
+          {leftPanels.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              className={`rail-btn${showLeft && wb.leftPanel === p.id ? " active" : ""}`}
+              data-region="left"
+              data-panel={p.id}
+              title={`${p.title} (点击切换/收起)`}
+              onClick={() => wb.toggleRailPanel("left", p.id)}
+            >
+              <Icon name={p.icon} size="lg" />
+            </button>
+          ))}
+          <div className="rail-spacer" />
+          <button
+            id="rail-reset-layout"
+            type="button"
+            className="rail-btn"
+            title="重置默认工作区布局"
+            onClick={() => wb.resetLayout()}
+          >
+            <Icon name="layout" />
+          </button>
+        </nav>
+
+        {/* Left Dock */}
+        <aside
+          id="left-dock"
+          className={`dock-panel${showLeft ? "" : " collapsed"}`}
+          style={{ width: wb.leftWidth }}
+        >
+          {showLeft && LeftComp && <LeftComp />}
+        </aside>
+
+        {showLeft && (
+          <Splitter
+            id="split-left"
+            orientation="vertical"
+            value={wb.leftWidth}
+            min={180}
+            max={480}
+            defaultValue={DEFAULT_WORKBENCH_LAYOUT.leftWidth}
+            onChange={(v) => wb.setSize("leftWidth", v)}
+          />
+        )}
+
+        {/* Center Column */}
+        <main className="center-column">
+          <section
+            id="editor-stage-wrap"
+            className={`editor-stage-wrap${showBottom && wb.bottomMaximized ? " hidden" : ""}`}
+          >
+            {centerStage}
+          </section>
+
+          {showBottom && !wb.bottomMaximized && (
+            <Splitter
+              id="split-bottom"
+              orientation="horizontal"
+              value={wb.bottomHeight}
+              min={140}
+              max={520}
+              defaultValue={DEFAULT_WORKBENCH_LAYOUT.bottomHeight}
+              invert
+              onChange={(v) => wb.setSize("bottomHeight", v)}
+            />
+          )}
+
+          {!wb.focusMode && (
+            <section
+              id="bottom-dock"
+              className={`bottom-dock${!wb.bottomOpen ? " collapsed" : ""}${
+                showBottom && wb.bottomMaximized ? " maximized" : ""
+              }`}
+              style={showBottom && !wb.bottomMaximized ? { height: wb.bottomHeight } : undefined}
+            >
+              <div className="dock-tabbar">
+                {bottomPanels.map((p) => {
+                  const badge = p.id === "console" ? (unreadErrors > 0 ? unreadErrors : null) : p.badge?.();
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className={`dock-tab${wb.bottomPanel === p.id ? " active" : ""}`}
+                      data-dock={p.id}
+                      onClick={() => {
+                        wb.setBottomPanel(p.id);
+                        if (p.id === "console") clearUnreadErrors();
+                      }}
+                    >
+                      <Icon name={p.icon} size="sm" />
+                      <span>{p.title}</span>
+                      {badge !== null && badge !== undefined && <span className="err-pill">{badge}</span>}
+                    </button>
+                  );
+                })}
+                <div className="panel-header-spacer" />
+                <button
+                  id="btn-bottom-max"
+                  type="button"
+                  className="btn ghost xs icon-only"
+                  title="最大化/还原底部面板"
+                  onClick={() => wb.toggleBottomMaximized()}
+                >
+                  <Icon name={wb.bottomMaximized ? "chevronDown" : "chevronUp"} size="sm" />
+                </button>
+                <button
+                  id="btn-bottom-collapse"
+                  type="button"
+                  className="btn ghost xs icon-only"
+                  title="收起/展开底部面板"
+                  onClick={() => wb.setRegionOpen("bottom", !wb.bottomOpen)}
+                >
+                  <Icon name={wb.bottomOpen ? "chevronDown" : "chevronUp"} size="sm" />
+                </button>
+              </div>
+              {showBottom && BottomComp && (
+                <div className="dock-body">
+                  <BottomComp />
+                </div>
+              )}
+            </section>
+          )}
+        </main>
+
+        {showRight && (
+          <Splitter
+            id="split-right"
+            orientation="vertical"
+            value={wb.rightWidth}
+            min={240}
+            max={520}
+            defaultValue={DEFAULT_WORKBENCH_LAYOUT.rightWidth}
+            invert
+            onChange={(v) => wb.setSize("rightWidth", v)}
+          />
+        )}
+
+        {/* Right Dock */}
+        <aside
+          id="right-dock"
+          className={`dock-panel${showRight ? "" : " collapsed"}`}
+          style={{ width: wb.rightWidth }}
+        >
+          {showRight && RightComp && <RightComp />}
+        </aside>
+
+        {/* Right Tool Rail */}
+        <nav className="rail rail-right" id="right-rail" aria-label="右侧工具栏">
+          {rightPanels.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              className={`rail-btn${showRight && wb.rightPanel === p.id ? " active" : ""}`}
+              data-region="right"
+              data-panel={p.id}
+              title={`${p.title} (点击切换/收起)`}
+              onClick={() => wb.toggleRailPanel("right", p.id)}
+            >
+              <Icon name={p.icon} size="lg" />
+            </button>
+          ))}
+        </nav>
+      </div>
+
+      <footer className="status-bar">
+        <span id="status" className="status-msg">
+          {statusMessage}
+        </span>
+        <span className="status-spacer" />
+        <span id="thumb-cache-stat" className="status-chip">
+          {thumbnailStatsLabel}
+        </span>
+        <span className="pill-sep" />
+        <span className="status-chip">
+          FalxEngine 0.2{mode === "mock" ? " · Mock Preview" : ""}
+        </span>
+      </footer>
+    </div>
+  );
+};
