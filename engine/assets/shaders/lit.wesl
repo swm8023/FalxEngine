@@ -71,6 +71,7 @@ struct VertexOutput {
 @group(0) @binding(12) var prefilter_map: texture_cube<f32>;
 @group(0) @binding(13) var brdf_lut: texture_2d<f32>;
 @group(0) @binding(14) var ibl_sampler: sampler;
+@group(0) @binding(15) var screen_ao: texture_2d<f32>;
 
 @vertex
 fn vertex_main(
@@ -205,6 +206,12 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let ibl = (ibl_diff + ibl_spec) * view.ibl_ambient.w * view.env_params.z;
     let ambient = view.ibl_ambient.rgb * base * (1.0 - metallic);
 
-    let lit = color + (ibl + ambient) * occlusion + emissive;
+    // A one-texel white fallback keeps the legacy material ABI and needs no AO pass.
+    var visibility = occlusion;
+    if (textureDimensions(screen_ao).x > 1u) {
+        let contact = textureLoad(screen_ao, vec2<i32>(input.clip_position.xy), 0).r;
+        visibility = min(visibility, contact);
+    }
+    let lit = color + (ibl + ambient) * visibility + emissive;
     return vec4<f32>(lit * view.env_params.y, 1.0);
 }

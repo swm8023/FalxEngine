@@ -379,6 +379,7 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
                             | "mr_texture"
                             | "occlusion_texture"
                             | "emissive_texture"
+                            | "screen_ao"
                             | "brdf_lut"
                     ) => {}
             BindingKind::Uniform => {

@@ -348,3 +348,45 @@ fn native_builtins(target: ShaderTarget) {
         }
     }
 }
+
+#[test]
+fn post_processing_passes_compile_for_web_and_vulkan() {
+    post_processing_library(ShaderTarget::Web);
+    post_processing_library(ShaderTarget::Vulkan);
+}
+
+#[test]
+#[ignore = "requires DXC from the Windows SDK or FALX_DXC"]
+fn post_processing_passes_compile_for_dx12() {
+    post_processing_library(ShaderTarget::Dx12);
+}
+
+fn post_processing_library(target: ShaderTarget) {
+    let library = build_assets(
+        workspace_root(),
+        &Sources::new(),
+        &[ShaderRequest::new("post.shader.toml")],
+        target,
+    )
+    .unwrap();
+    for role in [
+        "post_ao",
+        "post_denoise",
+        "post_taa",
+        "post_histogram",
+        "post_adapt",
+        "post_dof",
+        "post_motion",
+        "post_bright",
+        "post_down",
+        "post_up",
+        "post_color",
+        "post_final",
+    ] {
+        let pass = library.variants.iter().find(|v| v.role == role).unwrap();
+        assert_eq!(pass.stages.len(), 2);
+        if let Some(params) = pass.bindings.iter().find(|b| b.name == "post") {
+            assert_eq!(params.minimum_size, Some(464), "{role} uniform layout");
+        }
+    }
+}

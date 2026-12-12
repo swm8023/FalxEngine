@@ -13,6 +13,8 @@ use crate::render::{Frame, RenderTarget, TargetKind, cache::GpuResourceCache, gr
 use crate::rhi::{gfx, gpu};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+#[path = "post.rs"]
+mod post;
 const SCENE_COLOR: gfx::Format = gfx::Format::Rgba16Float;
 const DEPTH: gfx::Format = gfx::Format::Depth24;
 const SHADOW_DEPTH: gfx::Format = gfx::Format::Depth32Float;
@@ -267,7 +269,13 @@ struct SkyDraw {
     bindings: gfx::Bindings,
 }
 
-type PreparedPassDraws = (Vec<ShadowDraw>, Vec<ForwardDraw>, Option<SkyDraw>, ToneDraw);
+type PreparedPassDraws = (
+    Vec<ShadowDraw>,
+    Vec<ForwardDraw>,
+    Vec<ForwardDraw>,
+    Option<SkyDraw>,
+    Option<ToneDraw>,
+);
 
 struct ToneDraw {
     pipeline: gfx::GraphicsPipeline,
@@ -280,7 +288,8 @@ enum PassWork {
         draws: Vec<ShadowDraw>,
     },
     Forward {
-        color_view: gfx::TextureView,
+        label: &'static str,
+        color_view: Option<gfx::TextureView>,
         depth_view: gfx::TextureView,
         clear: [f32; 4],
         draws: Vec<ForwardDraw>,
@@ -291,6 +300,7 @@ enum PassWork {
         draw: Option<SkyDraw>,
     },
     ToneMap {
+        label: &'static str,
         target_view: gfx::TextureView,
         draw: ToneDraw,
     },
@@ -303,9 +313,23 @@ pub struct PbrRenderer {
     cache: GpuResourceCache,
     frames: Vec<FrameSlot>,
     last_prewarmed: bool,
+    history: HashMap<u64, post::State>,
+    pass_count: usize,
+    warning: Option<&'static str>,
 }
 
 impl PbrRenderer {
+    pub fn last_pass_count(&self) -> usize {
+        self.pass_count
+    }
+    /// Bytes in live post-processing images, including both history banks.
+    pub fn transient_bytes(&self) -> u64 {
+        self.history.values().map(post::State::bytes).sum()
+    }
+    pub fn post_warning(&self) -> Option<&'static str> {
+        self.warning
+    }
+
     pub fn last_frame_prewarmed(&self) -> bool {
         self.last_prewarmed
     }
@@ -330,10 +354,37 @@ impl PbrRenderer {
         if self.device != Some(device.id()) {
             self.pipelines.clear();
             self.frames.clear();
+            self.history.clear();
             self.device = Some(device.id());
         }
         self.cache.ensure_device(device)?;
 
+        // Keep the authored settings untouched when the device cannot sample depth.
+        let fallback;
+        let frame = if frame.pbr_passes.iter().any(|p| p.post_process.enabled())
+            && !device.supports_texture(
+                SHADOW_DEPTH,
+                gpu::TextureUsage::SAMPLED | gpu::TextureUsage::RENDER_ATTACHMENT,
+            ) {
+            if self.warning.is_none() {
+                let reason = "Sampled depth unavailable: disabling TAA, AO, motion blur and DOF";
+                self.warning = Some(reason);
+                log::warn!("{reason}");
+            }
+            let mut compatible = frame.clone();
+            for p in &mut compatible.pbr_passes {
+                let s = &mut p.post_process;
+                s.taa = false;
+                s.ao = false;
+                s.motion_blur = false;
+                s.dof = false;
+            }
+            fallback = compatible;
+            &fallback
+        } else {
+            self.warning = None;
+            frame
+        };
         let Some(slot_idx) = self.acquire_slot(device)? else {
             return Ok(false);
         };
@@ -362,6 +413,8 @@ impl PbrRenderer {
             None
         };
 
+        let mut pending = HashMap::new();
+        let mut count = 0;
         let mut encoder = device.encoder();
         for pass in &frame.pbr_passes {
             let output_format = match pass.target.kind {
@@ -398,8 +451,30 @@ impl PbrRenderer {
                 )
             };
 
+            let mut graph = RenderGraph::default();
+            let shadow_res = graph.transient("shadow_map");
+            let color_res = graph.transient("scene_color");
+            let depth_res = graph.transient("scene_depth");
+            let sky_color_res = graph.transient("scene_color_sky");
+            let out_res = graph.import("output");
             let mut temp_buffers = Vec::new();
-            let (shadow_draws, forward_draws, sky_draw, tone_draw) = self.prepare_pass(
+            let effects = if pass.post_process.enabled() {
+                Some(post::prepare(
+                    device,
+                    shaders,
+                    self,
+                    pass,
+                    size,
+                    output_format,
+                    &mut graph,
+                    (sky_color_res, &color_view),
+                    (out_res, &out_view),
+                    &mut temp_buffers,
+                )?)
+            } else {
+                None
+            };
+            let (shadow_draws, pre_draws, forward_draws, sky_draw, tone_draw) = self.prepare_pass(
                 device,
                 shaders,
                 pass,
@@ -409,16 +484,30 @@ impl PbrRenderer {
                 &color_view,
                 &shadow_view,
                 &mut temp_buffers,
+                effects.as_ref(),
             )?;
             self.frames[slot_idx].buffers.extend(temp_buffers);
-
-            let mut graph = RenderGraph::default();
-            let shadow_res = graph.transient("shadow_map");
-            let color_res = graph.transient("scene_color");
-            let depth_res = graph.transient("scene_depth");
-            let sky_color_res = graph.transient("scene_color_sky");
-            let out_res = graph.import("output");
-
+            let mut forward_reads = vec![shadow_res];
+            if let Some(fx) = effects {
+                if let Some(pre) = fx.geometry {
+                    graph.add_pass(
+                        pre.role,
+                        &[],
+                        &pre.writes,
+                        PassWork::Forward {
+                            label: pre.role,
+                            color_view: pre.velocity,
+                            depth_view: pre.depth,
+                            clear: [0.; 4],
+                            draws: pre_draws,
+                        },
+                    );
+                }
+                if let Some((id, _)) = fx.ao {
+                    forward_reads.push(id);
+                }
+                pending.insert(pass.view_key, fx.next);
+            }
             graph.add_pass(
                 "ShadowMap",
                 &[],
@@ -430,10 +519,11 @@ impl PbrRenderer {
             );
             graph.add_pass(
                 "ForwardOpaque",
-                &[shadow_res],
+                &forward_reads,
                 &[color_res, depth_res],
                 PassWork::Forward {
-                    color_view: color_view.clone(),
+                    label: "ForwardOpaque",
+                    color_view: Some(color_view.clone()),
                     depth_view: depth_view.clone(),
                     clear: pass.clear,
                     draws: forward_draws,
@@ -449,17 +539,21 @@ impl PbrRenderer {
                     draw: sky_draw,
                 },
             );
-            graph.add_pass(
-                "ToneMap",
-                &[sky_color_res],
-                &[out_res],
-                PassWork::ToneMap {
-                    target_view: out_view,
-                    draw: tone_draw,
-                },
-            );
-
-            for work in graph.compile()? {
+            if let Some(tone_draw) = tone_draw {
+                graph.add_pass(
+                    "ToneMap",
+                    &[sky_color_res],
+                    &[out_res],
+                    PassWork::ToneMap {
+                        label: "ToneMap",
+                        target_view: out_view,
+                        draw: tone_draw,
+                    },
+                );
+            }
+            let ordered = graph.compile()?;
+            count += ordered.len();
+            for work in ordered {
                 record_work(&mut encoder, work);
             }
         }
@@ -467,6 +561,8 @@ impl PbrRenderer {
         let cmd = encoder.finish();
         let submission = device.queue().submit(vec![cmd])?;
         self.frames[slot_idx].submission = Some(submission);
+        self.history = pending;
+        self.pass_count = count;
         if let Some(frame_target) = acquired {
             device.surface().present(frame_target.image)?;
         }
@@ -509,7 +605,12 @@ impl PbrRenderer {
                 TargetKind::Present => present_format.unwrap_or(OFFSCREEN),
                 TargetKind::Texture => OFFSCREEN,
             };
-            keys.insert(shaders.tone_map(out_fmt)?);
+            if pass.post_process.enabled() {
+                post::Plan::new(&pass.post_process, [pass.target.width, pass.target.height])
+                    .warm(shaders, out_fmt, &mut keys)?;
+            } else {
+                keys.insert(shaders.tone_map(out_fmt)?);
+            }
             // Warm default opaque variants + variants needed by live materials.
             keys.insert(shaders.forward(builtin_uids::lit_shader(), false, false, false)?);
             for obj in &pass.objects {
@@ -558,9 +659,18 @@ impl PbrRenderer {
         color_view: &gfx::TextureView,
         shadow_view: &gfx::TextureView,
         temp_buffers: &mut Vec<gfx::Buffer>,
+        effects: Option<&post::Prepared>,
     ) -> Result<PreparedPassDraws> {
         let aspect = size[0] as f32 / size[1].max(1) as f32;
-        let view_proj = pass.camera.projection(aspect).view_projection();
+        let view_proj = effects
+            .map(post::Prepared::view_proj)
+            .unwrap_or_else(|| pass.camera.projection(aspect).view_projection());
+        let pre = effects.and_then(|p| p.geometry.as_ref());
+        let exposure = if effects.is_some() {
+            1.0
+        } else {
+            pass.exposure
+        };
         let inv_view_proj = view_proj.inverse();
 
         // Compute directional light + shadow light-space matrix + up to 8 punctual lights.
@@ -609,7 +719,7 @@ impl PbrRenderer {
             pass.environment.ambient_intensity,
             pass.environment.ibl_intensity,
             pre_max_mip,
-            pass.exposure,
+            exposure,
             has_ibl,
             &punctual,
         );
@@ -622,11 +732,21 @@ impl PbrRenderer {
         let shadow_key = shaders.shadow();
         let mut shadow_draws = Vec::new();
         let mut forward_draws = Vec::new();
+        let mut pre_draws = Vec::new();
 
         for obj in &pass.objects {
             let mut obj_bytes = Vec::with_capacity(128);
             obj_bytes.extend_from_slice(&matrix_bytes(obj.model));
             obj_bytes.extend_from_slice(&matrix_bytes(obj.normal_to_world));
+            if pre.is_some() {
+                post::append_previous(
+                    &mut obj_bytes,
+                    self.history.get(&pass.view_key),
+                    pass,
+                    size,
+                    obj,
+                );
+            }
             let obj_buf = upload_uniform(device, &obj_bytes)?;
             temp_buffers.push(obj_buf.clone());
 
@@ -723,6 +843,34 @@ impl PbrRenderer {
                 let mat_sampler = bc_samp.unwrap_or_else(|| fb.linear_sampler.clone());
                 let shadow_sampler = fb.shadow_sampler.clone();
 
+                if let Some(pre) = pre {
+                    let pipe = &self.pipelines[&pre.pipeline(shaders, double_sided)?];
+                    let flags = usize::from(use_mask)
+                        + 2 * usize::from(shader_uid == builtin_uids::lit_shader());
+                    let bindings = bind_by_name(
+                        device,
+                        pipe,
+                        &[
+                            ("geometry", &pre.uniform),
+                            ("instance", &obj_buf),
+                            ("surface", &mat_buf),
+                            ("mask", &pre.masks[flags]),
+                        ],
+                        &[("albedo", &bc_view)],
+                        &[("linear_sampler", &mat_sampler)],
+                    )?;
+                    pre_draws.push(ForwardDraw {
+                        pipeline: pipe.raw.clone(),
+                        bindings,
+                        vertex_buffer: vb.clone(),
+                        vertex_bytes: vbytes,
+                        index_buffer: ib.clone(),
+                        index_bytes: ibytes,
+                        first_index: sub.first_index,
+                        index_count: sub.index_count,
+                        base_vertex: sub.base_vertex,
+                    });
+                }
                 let fkey = shaders.forward(shader_uid, use_bc, use_mask, double_sided)?;
                 let fp = &self.pipelines[&fkey];
                 let bg = bind_by_name(
@@ -743,6 +891,12 @@ impl PbrRenderer {
                         ("irradiance_map", &irr_view),
                         ("prefilter_map", &pre_view),
                         ("brdf_lut", &brdf_view),
+                        (
+                            "screen_ao",
+                            effects
+                                .and_then(|p| p.ao.as_ref())
+                                .map_or(&fb.white_view, |a| &a.1),
+                        ),
                     ],
                     &[
                         ("base_color_sampler", &mat_sampler),
@@ -777,7 +931,7 @@ impl PbrRenderer {
                 pass.camera.eye[2],
                 1.0,
                 pass.environment.skybox_intensity,
-                pass.exposure,
+                exposure,
                 has_ibl,
                 0.0,
                 pass.environment.ambient_color[0] * pass.environment.ambient_intensity,
@@ -804,6 +958,9 @@ impl PbrRenderer {
             None
         };
 
+        if effects.is_some() {
+            return Ok((shadow_draws, pre_draws, forward_draws, sky_draw, None));
+        }
         // ToneMap draw
         let tk = shaders.tone_map(output_format)?;
         let tp = &self.pipelines[&tk];
@@ -813,7 +970,13 @@ impl PbrRenderer {
             bindings: tbg,
         };
 
-        Ok((shadow_draws, forward_draws, sky_draw, tone_draw))
+        Ok((
+            shadow_draws,
+            pre_draws,
+            forward_draws,
+            sky_draw,
+            Some(tone_draw),
+        ))
     }
 }
 
@@ -842,19 +1005,21 @@ fn record_work(encoder: &mut gpu::CommandEncoder, work: PassWork) {
             }
         }
         PassWork::Forward {
+            label,
             color_view,
             depth_view,
             clear,
             draws,
         } => {
+            let attachment = color_view.as_ref().map(|view| gpu::ColorAttachment {
+                view,
+                resolve: None,
+                load: gpu::LoadOp::Clear(clear),
+                store: gpu::StoreOp::Store,
+            });
             let mut pass = encoder.render_pass(gpu::RenderPassDesc {
-                label: "ForwardOpaque",
-                colors: &[gpu::ColorAttachment {
-                    view: &color_view,
-                    resolve: None,
-                    load: gpu::LoadOp::Clear(clear),
-                    store: gpu::StoreOp::Store,
-                }],
+                label,
+                colors: attachment.as_slice(),
                 depth: Some(gpu::DepthAttachment {
                     view: &depth_view,
                     load: gpu::LoadOp::Clear(1.0),
@@ -899,9 +1064,13 @@ fn record_work(encoder: &mut gpu::CommandEncoder, work: PassWork) {
             pass.set_bind_group(0, &d.bindings);
             pass.draw(0..3, 0..1);
         }
-        PassWork::ToneMap { target_view, draw } => {
+        PassWork::ToneMap {
+            label,
+            target_view,
+            draw,
+        } => {
             let mut pass = encoder.render_pass(gpu::RenderPassDesc {
-                label: "ToneMap",
+                label,
                 colors: &[gpu::ColorAttachment {
                     view: &target_view,
                     resolve: None,
@@ -1049,7 +1218,7 @@ fn build_pipeline(
         format: gpu::VertexFormat::Float32x3,
     }];
     let vb_layout = match variant.role.as_str() {
-        "forward_opaque" => vec![gpu::VertexBufferLayout {
+        "forward_opaque" | "velocity" | "pre_depth" => vec![gpu::VertexBufferLayout {
             stride: VERTEX_STRIDE,
             attributes: &mesh_attrs_full,
         }],
@@ -1070,7 +1239,7 @@ fn build_pipeline(
         .collect();
 
     let depth = match variant.role.as_str() {
-        "shadow_depth" => Some(gfx::DepthState {
+        "shadow_depth" | "velocity" | "pre_depth" => Some(gfx::DepthState {
             format: SHADOW_DEPTH,
             write: true,
             compare: gfx::DepthCompare::LessEqual,
@@ -1407,8 +1576,10 @@ mod tests {
         let missing_uid = AssetUid::deterministic("falx.test", "/assets/shaders/missing_fx");
 
         let mut lib = ShaderLibrary::default();
-        lib.variants.push(dummy_variant("engine/lit.shader.toml", false));
-        lib.variants.push(dummy_variant("engine/lit.shader.toml", true));
+        lib.variants
+            .push(dummy_variant("engine/lit.shader.toml", false));
+        lib.variants
+            .push(dummy_variant("engine/lit.shader.toml", true));
         lib.variants
             .push(dummy_variant("assets/shaders/custom_fx.shader.toml", false));
         lib.variants

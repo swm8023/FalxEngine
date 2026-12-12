@@ -16,8 +16,8 @@
 ### Task 2: 渲染
 **Files:** `engine/runtime/render/pbr_renderer.rs`、`engine/runtime/render/post.rs`、`engine/assets/shaders/{lit,velocity,post}.wesl` 与对应描述、`engine/tools/cli/project_assets.rs`、`engine/tools/shader-build/assets/tests.rs`。
 **Acceptance:** 独立开关、无反馈采样、四通道回退和历史重置均生效。
-- [ ] **Step 1:** 用开关依赖测试与 Shader 编译测试检查缺口。建立按需分配的渲染图和跨帧缓存，按通道接入几何预绘制、GTAO、TAA、曝光、镜头与输出。
-- [ ] **Step 2:** `cargo test -p falx-runtime -p falx-shader-build -p falx-cli` 检查依赖、绑定、各端编译与全关路径，checkpoint 渲染集成。
+- [x] **Step 1:** 用开关依赖测试与 Shader 编译测试检查缺口。建立按需分配的渲染图和跨帧缓存，按通道接入几何预绘制、GTAO、TAA、曝光、镜头与输出。
+- [x] **Step 2:** `cargo test -p falx-runtime -p falx-shader-build -p falx-cli` 检查依赖、绑定、各端编译与全关路径，checkpoint 渲染集成。
 ### Task 3: 面板
 **Files:** `engine/editor/service/editor_service.rs`、`engine/editor/web/editor_web.rs`、`engine/editor/ui/src/shell/HeaderBar.tsx`、`engine/editor/ui/src/core/types.ts` 和桥接实现。
 **Acceptance:** 主视口即时响应，保存、撤销、旁路、预览隔离正常。

@@ -1,0 +1,16 @@
+name = "GeometryPrepass"
+source = "velocity.wesl"
+
+[passes.velocity]
+role = "velocity"
+vertex = "vertex_main"
+fragment = "motion"
+cull = "back"
+depth_write = true
+
+[passes.pre-depth]
+role = "pre_depth"
+vertex = "vertex_main"
+fragment = "coverage"
+cull = "back"
+depth_write = true

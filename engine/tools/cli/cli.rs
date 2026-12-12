@@ -1395,6 +1395,16 @@ mod tests {
     }
 
     #[test]
+    fn post_graph_roles_are_in_the_editor_library() {
+        let lib = project_assets::editor_shader_library(&workspace_root()).unwrap();
+        for role in ["pre_depth", "velocity", "post_ao", "post_denoise", "post_taa",
+                     "post_histogram", "post_adapt", "post_dof", "post_motion",
+                     "post_bright", "post_down", "post_up", "post_color", "post_final"] {
+            assert!(lib.variants.iter().any(|v| v.role == role), "missing {role}");
+        }
+    }
+
+    #[test]
     fn project_custom_shader_compiles_for_web_vulkan_and_editor_compile_endpoint() {
         let root = workspace_root();
         let mut proj = falx_editor::project::DirectoryProject::new("CustomShaderTest");
