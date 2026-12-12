@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { EngineBridge } from "./engineBridge";
-import type { AssetRecord, EditorStateSnapshot, EditorTab } from "./types";
+import { EMPTY_POST_PROCESS, type AssetRecord, type EditorStateSnapshot, type EditorTab } from "./types";
 import { useConsoleStore } from "./consoleStore";
 import { useWorkbenchStore } from "./workbenchStore";
 
@@ -55,6 +55,9 @@ const EMPTY_SNAPSHOT: EditorStateSnapshot = {
   redo: false,
   activeScene: "",
   entryScene: "",
+  postProcess: EMPTY_POST_PROCESS,
+  postProcessDefaults: EMPTY_POST_PROCESS,
+  postProcessBypass: false,
   scene: null,
   assets: [],
   pendingWrites: [],

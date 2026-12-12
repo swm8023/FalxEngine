@@ -5,6 +5,7 @@ import type {
   ExportPlatform,
   MaterialData,
   ModelInspection,
+  PostProcessSettings,
   TextureInspection,
   TextureMetaData,
   ThumbnailIndexMap,
@@ -117,11 +118,11 @@ export class WasmEngineBridge implements EngineBridge {
     await this.reqStorage().openHttpDirectory(url, options);
   }
 
-  async saveProject(): Promise<void> {
+  async saveProject(saveAs = false): Promise<void> {
     const picker = window.showDirectoryPicker
       ? () => window.showDirectoryPicker!({ mode: "readwrite" })
       : null;
-    await this.reqStorage().save(picker);
+    await this.reqStorage().save(picker, saveAs);
   }
 
   downloadZip(): void {
@@ -198,6 +199,18 @@ export class WasmEngineBridge implements EngineBridge {
   }
   switchScene(sceneUid: string): void {
     this.reqEngine().call("editor_switch_scene", sceneUid);
+  }
+  setPostProcess(value: PostProcessSettings, commit: boolean): void {
+    const engine = this.reqEngine();
+    engine.input(JSON.stringify(value));
+    engine.call("editor_set_post_process", commit);
+  }
+  setPostProcessBypass(bypass: boolean): void {
+    this.reqEngine().call("editor_set_post_process_bypass", bypass);
+  }
+  postProcessWarning(): string | null {
+    const warning = this.reqEngine().exports.editor_post_warning();
+    return typeof warning === "string" ? warning : null;
   }
 
   addEntity(kind: string, parentId: number, assetUid = ""): void {

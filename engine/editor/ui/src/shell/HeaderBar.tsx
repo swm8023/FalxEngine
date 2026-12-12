@@ -33,10 +33,10 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({ onOpenZipTrigger }) => {
   } = useWorkbenchStore();
   const pushLog = useConsoleStore((s) => s.push);
 
-  const runSave = async () => {
+  const runSave = async (saveAs = false) => {
     if (!bridge) return;
     try {
-      await bridge.saveProject();
+      await bridge.saveProject(saveAs);
       void thumbnailPipeline.flushPendingToDisk(bridge);
       syncFromBridge();
       pushLog("工程已保存", "info");
@@ -139,6 +139,11 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({ onOpenZipTrigger }) => {
               onClick: () => void runSave(),
             },
             {
+              id: "menu-save-as",
+              label: "另存为本地目录…",
+              onClick: () => void runSave(true),
+            },
+            {
               id: "download-zip",
               label: "下载工程 ZIP",
               onClick: () => {
@@ -168,6 +173,22 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({ onOpenZipTrigger }) => {
             { id: "export-vulkan", label: "导出 PC Vulkan", onClick: () => void runExport("vulkan") },
             { id: "export-android", label: "导出 Android APK", onClick: () => void runExport("android") },
           ]}
+        />
+
+        <Dropdown
+          triggerId="menu-settings-btn"
+          triggerContent={
+            <>
+              项目设置 <Icon name="chevronDown" size="sm" />
+            </>
+          }
+          items={[{
+            id: "render-settings",
+            label: "渲染",
+            onClick: () => useWorkbenchStore.setState({
+              focusMode: false, rightOpen: true, rightPanel: "render-settings", bottomMaximized: false,
+            }),
+          }]}
         />
 
         <Dropdown

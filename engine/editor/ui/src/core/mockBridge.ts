@@ -11,6 +11,9 @@ import type {
   ThumbnailIndexMap,
 } from "./types";
 import { useConsoleStore } from "./consoleStore";
+import { EMPTY_POST_PROCESS, type PostProcessSettings } from "./types";
+
+type MockHistory = { entities: SceneEntity[]; postProcess: PostProcessSettings };
 
 function shortHash(seed: string): string {
   let h = 2166136261;
@@ -78,8 +81,10 @@ export class MockEngineBridge implements EngineBridge {
   private dirty = false;
   private nextId = 10;
   private activeSceneUid = "00000000-0000-4000-8000-000000000001";
-  private undoStack: SceneEntity[][] = [];
-  private redoStack: SceneEntity[][] = [];
+  private postProcess = EMPTY_POST_PROCESS;
+  private postProcessBypass = false;
+  private undoStack: MockHistory[] = [];
+  private redoStack: MockHistory[] = [];
 
   private entities: SceneEntity[] = [
     {
@@ -268,8 +273,12 @@ export class MockEngineBridge implements EngineBridge {
     }
   }
 
+  private historySnapshot(): MockHistory {
+    return structuredClone({ entities: this.entities, postProcess: this.postProcess });
+  }
+
   private pushUndo(): void {
-    this.undoStack.push(JSON.parse(JSON.stringify(this.entities)));
+    this.undoStack.push(this.historySnapshot());
     this.redoStack = [];
     this.dirty = true;
   }
@@ -282,6 +291,9 @@ export class MockEngineBridge implements EngineBridge {
       redo: this.redoStack.length > 0,
       activeScene: this.activeSceneUid,
       entryScene: this.activeSceneUid,
+      postProcess: this.postProcess,
+      postProcessDefaults: EMPTY_POST_PROCESS,
+      postProcessBypass: this.postProcessBypass,
       scene: { uid: this.activeSceneUid, name: "Main Scene", entities: JSON.parse(JSON.stringify(this.entities)) },
       assets: this.assets.map((a) => ({ ...a })),
       pendingWrites: [],
@@ -291,6 +303,8 @@ export class MockEngineBridge implements EngineBridge {
 
   async newProject(name: string): Promise<void> {
     this.projectName = name || "MyGame";
+    this.postProcess = EMPTY_POST_PROCESS;
+    this.postProcessBypass = false;
     this.dirty = false;
     this.undoStack = [];
     this.redoStack = [];
@@ -306,15 +320,24 @@ export class MockEngineBridge implements EngineBridge {
   undo(): void {
     const prev = this.undoStack.pop();
     if (!prev) return;
-    this.redoStack.push(JSON.parse(JSON.stringify(this.entities)));
-    this.entities = prev;
+    this.redoStack.push(this.historySnapshot());
+    this.entities = prev.entities;
+    this.postProcess = prev.postProcess;
   }
   redo(): void {
     const next = this.redoStack.pop();
     if (!next) return;
-    this.undoStack.push(JSON.parse(JSON.stringify(this.entities)));
-    this.entities = next;
+    this.undoStack.push(this.historySnapshot());
+    this.entities = next.entities;
+    this.postProcess = next.postProcess;
   }
+  setPostProcess(value: PostProcessSettings, commit: boolean): void {
+    if (!commit || JSON.stringify(value) === JSON.stringify(this.postProcess)) return;
+    this.pushUndo();
+    this.postProcess = value;
+  }
+  setPostProcessBypass(bypass: boolean): void { this.postProcessBypass = bypass; }
+  postProcessWarning(): string | null { return null; }
   switchScene(sceneUid: string): void { this.activeSceneUid = sceneUid; }
 
   addEntity(kind: string, parentId: number, assetUid = ""): void {

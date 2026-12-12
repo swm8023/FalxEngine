@@ -3,6 +3,7 @@ import type {
   ExportPlatform,
   MaterialData,
   ModelInspection,
+  PostProcessSettings,
   TextureInspection,
   TextureMetaData,
   ThumbnailIndexMap,
@@ -29,7 +30,7 @@ export interface EngineBridge {
   openLocalDirectory(): Promise<string | null>;
   openZip(bytes: ArrayBuffer, name: string): Promise<void>;
   openHttpDirectory(url: string, options: HttpOpenOptions): Promise<void>;
-  saveProject(): Promise<void>;
+  saveProject(saveAs?: boolean): Promise<void>;
   downloadZip(): void;
   exportTarget(target: ExportPlatform): Promise<void>;
   compileProjectShaders(): Promise<boolean>;
@@ -38,6 +39,9 @@ export interface EngineBridge {
   undo(): void;
   redo(): void;
   switchScene(sceneUid: string): void;
+  setPostProcess(value: PostProcessSettings, commit: boolean): void;
+  setPostProcessBypass(bypass: boolean): void;
+  postProcessWarning(): string | null;
 
   // Entities
   addEntity(kind: string, parentId: number, assetUid?: string): void;

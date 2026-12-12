@@ -191,6 +191,10 @@ pub fn activate_world(world_id: WorldId) -> Result<()> {
     with(|s| s.app.set_active_world(world_id))
 }
 
+pub fn post_warning() -> Option<&'static str> {
+    with(|s| s.pbr.post_warning())
+}
+
 pub fn set_post_process(
     world_id: WorldId,
     settings: crate::render::PostProcessSettings,
