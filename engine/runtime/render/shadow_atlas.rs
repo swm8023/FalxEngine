@@ -1,0 +1,262 @@
+//! A view's sunlight and local shadow cubes share one sampled depth atlas.
+//! The top square belongs to the sun. All local faces below it have the same
+//! pitch. This also works at WebGPU's baseline 16 sampled textures per stage.
+use super::*;
+use crate::fileloader::uid::AssetUid;
+use crate::foundation::math::Vec4;
+
+/// Exact inputs which can change depth. Camera jitter, radiance, flicker and
+/// the time of day within a flame animation do not invalidate static casters.
+#[derive(PartialEq)]
+pub(super) struct Caster {
+    pub model: Mat4,
+    pub mesh: AssetUid,
+    pub version: u64,
+    pub submesh: usize,
+    pub both: bool,
+    pub mask: Option<(AssetUid, u64, Option<u64>)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Page {
+    viewport: [u32; 4],
+    matrix: Mat4,
+}
+
+#[derive(PartialEq)]
+struct Layout {
+    size: [u32; 2],
+    pages: Vec<Page>,
+}
+
+fn grid(size: u32, cubes: u32) -> (u32, u32, u32) {
+    let faces = cubes * 6;
+    let columns = (faces as f32).sqrt().ceil().max(1.) as u32;
+    let pitch = size / columns;
+    (columns, pitch, size + faces.div_ceil(columns) * pitch)
+}
+
+impl Layout {
+    fn new(size: u32, lights: &mut PackedLights) -> Self {
+        let count = lights
+            .punctual
+            .iter()
+            .filter(|p| p.color_intensity[3] > 0.)
+            .count();
+        let (columns, pitch, height) = grid(size, count as u32);
+        let mut pages = Vec::with_capacity(count * 6 + 1);
+        if lights.shadow_enabled {
+            pages.push(Page {
+                viewport: [0, 0, size, size],
+                matrix: lights.shadow_vp,
+            });
+        }
+        let mut face = 0;
+        for light in &mut lights.punctual {
+            if light.color_intensity[3] <= 0. {
+                continue;
+            }
+            let pos = Vec3::from_slice(&light.pos_kind);
+            let far = light.dir_range[3].max(0.001);
+            // Start within the luminous volume, not at a singular point in a
+            // bulb or inside a flame's base. Reserve a border for PCSS taps.
+            let near = (light.cone_params[2] * 0.83)
+                .max(far * 0.002)
+                .min(far * 0.33);
+            let bias = light.area[0];
+            let scale: f32 = 0.82;
+            let proj = glam::camera::rh::proj::directx::perspective(
+                2. * (1. / scale).atan(),
+                1.,
+                near,
+                far,
+            );
+            // Positive, one-based tile index. These four words are used for
+            // dimensions only on rectangles, which have no shadow cube.
+            light.color_intensity[3] = (face + 1) as f32;
+            light.area = [pitch as f32, near, scale, bias];
+            for dir in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
+                let up = if dir.y == 0. { Vec3::Y } else { Vec3::Z };
+                let view = look_at_rh(Vec3::ZERO, dir, up) * Mat4::from_translation(-pos);
+                pages.push(Page {
+                    viewport: [
+                        (face % columns) * pitch,
+                        size + (face / columns) * pitch,
+                        pitch,
+                        pitch,
+                    ],
+                    matrix: proj * view,
+                });
+                face += 1;
+            }
+        }
+        Self {
+            size: [size, height],
+            pages,
+        }
+    }
+}
+
+/// Queue submissions are ordered. Share the atlas between frame slots just
+/// like TAA history, and only publish the new key after a successful submit.
+pub(super) struct Atlas {
+    texture: gfx::Texture,
+    pub view: gfx::TextureView,
+    layout: Layout,
+    casters: Vec<Caster>,
+}
+
+pub(super) struct Tile {
+    viewport: [u32; 4],
+    matrix: Mat4,
+    pub uniform: gfx::Buffer,
+    pub draws: Vec<ForwardDraw>,
+}
+
+pub(super) struct Update<'a> {
+    pub tiles: Vec<Tile>,
+    pub resources: &'a mut DrawResources,
+}
+
+impl Atlas {
+    pub fn prepare<'a>(
+        device: &dyn gpu::Device,
+        old: Option<&Self>,
+        size: u32,
+        lights: &mut PackedLights,
+        casters: Vec<Caster>,
+        resources: &'a mut DrawResources,
+    ) -> Result<(Self, Option<Update<'a>>)> {
+        let layout = Layout::new(size, lights);
+        let (texture, view, changed) =
+            if let Some(old) = old.filter(|a| a.layout.size == layout.size) {
+                (
+                    old.texture.clone(),
+                    old.view.clone(),
+                    old.layout != layout || old.casters != casters,
+                )
+            } else {
+                let texture = device.texture(gpu::TextureDesc {
+                    size: [layout.size[0], layout.size[1], 1],
+                    dimension: gfx::Dimension::D2,
+                    format: SHADOW_DEPTH,
+                    usage: gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED,
+                    mip_levels: 1,
+                    samples: 1,
+                })?;
+                let view = device.view_as(
+                    &texture,
+                    gpu::ViewDesc {
+                        aspect: gpu::TextureAspect::Depth,
+                        ..Default::default()
+                    },
+                )?;
+                (texture, view, true)
+            };
+        let atlas = Self {
+            texture,
+            view,
+            layout,
+            casters,
+        };
+        if !changed {
+            return Ok((atlas, None));
+        }
+        let mut tiles = Vec::with_capacity(atlas.layout.pages.len());
+        for page in &atlas.layout.pages {
+            let mut bytes = Vec::with_capacity(80);
+            bytes.extend_from_slice(&matrix_bytes(page.matrix));
+            for c in [0_f32, 0., 0., 1.] {
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+            tiles.push(Tile {
+                matrix: page.matrix,
+                viewport: page.viewport,
+                uniform: resources.uniform(device, &bytes)?,
+                draws: Vec::new(),
+            });
+        }
+        Ok((atlas, Some(Update { tiles, resources })))
+    }
+}
+
+impl Tile {
+    // Conservative local-space box test against all six clip planes. A
+    // chair near a face boundary can contribute to both adjacent faces.
+    pub fn visible(&self, model: Mat4, min: [f32; 3], max: [f32; 3]) -> bool {
+        let (lo, hi) = (Vec3::from_array(min), Vec3::from_array(max));
+        let center = ((lo + hi) * 0.5).extend(1.);
+        let extent = (hi - lo) * 0.5;
+        let clip = (self.matrix * model).transpose();
+        let [x, y, z, w] = [clip.x_axis, clip.y_axis, clip.z_axis, clip.w_axis];
+        [w + x, w - x, w + y, w - y, z, w - z]
+            .into_iter()
+            .all(|p: Vec4| p.dot(center) + p.truncate().abs().dot(extent) >= -0.0001)
+    }
+    pub fn record(&self, pass: &mut gpu::RenderPass<'_>) {
+        pass.set_viewport(self.viewport);
+        pass.set_scissor(self.viewport);
+        for draw in &self.draws {
+            draw.record(pass);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_tiles_never_shrink_the_sun_or_exceed_device_limits() {
+        for size in [256, 511, 2048, 4096] {
+            for count in 0..=MAX_PUNCTUAL_LIGHTS as u32 {
+                let (cols, pitch, height) = grid(size, count);
+                assert!(cols * pitch <= size && height <= 8192 && pitch > 0);
+                assert_eq!(height == size, count == 0);
+                assert!(cols * ((height - size) / pitch) >= count * 6);
+                // The shader derives columns from pitch.
+                assert_eq!(size / pitch, cols);
+            }
+        }
+    }
+
+    #[test]
+    fn cube_face_projection_matches_shadow_lookup_at_a_corner() {
+        let mut lights = PackedLights {
+            shadow_enabled: true,
+            shadow_vp: Mat4::IDENTITY,
+            shadow_bias: 0.,
+            sun_color: Vec3::ONE,
+            sun_radius: 0.,
+            sun_dir: Vec3::Y,
+            sun_baked: 0.,
+            punctual: vec![PackedPunctual {
+                pos_kind: [-3.5, 2.3, 7.5, 1.],
+                dir_range: [0., 0., -1., 10.],
+                color_intensity: [1.; 4],
+                cone_params: [0., 0., 0.13, 0.],
+                area: [0.; 4],
+            }],
+        };
+        let a = Layout::new(2048, &mut lights);
+        let p = &lights.punctual[0];
+        let [pitch, near, scale, _] = p.area;
+        let center = Vec3::from_slice(&p.pos_kind);
+        for (i, dir) in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z]
+            .into_iter()
+            .enumerate()
+        {
+            let up = if dir.y == 0. { Vec3::Y } else { Vec3::Z };
+            let point = center + dir * 3. + up * 2.95 + dir.cross(up) * 2.9;
+            let page = a.pages[i + 1];
+            let projected = page.matrix.project_point3(point);
+            let z = (1. - near / 3.) / (1. - near / 10.);
+            assert!(
+                projected.abs_diff_eq(Vec3::new(scale * 2.9 / 3., scale * 2.95 / 3., z), 1.0e-5)
+            );
+            assert_eq!(page.viewport[2], pitch as u32);
+            assert_eq!(page.viewport[0], (i as u32 % 3) * pitch as u32);
+            assert!(page.viewport[1] >= 2048);
+        }
+    }
+}

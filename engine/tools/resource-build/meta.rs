@@ -62,6 +62,9 @@ pub struct TextureMeta {
     pub color_space: ColorSpace,
     #[serde(default = "default_true")]
     pub generate_mips: bool,
+    /// Convert the source luminance to a tileable packed detail layer before mip generation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detail_from_height: bool,
     #[serde(default = "default_max_size")]
     pub max_size: u32,
     #[serde(default)]
@@ -164,6 +167,7 @@ impl TextureMeta {
         Self {
             color_space,
             generate_mips: true,
+            detail_from_height: false,
             max_size: 2048,
             sampler: SamplerConfig::default(),
             platforms,
@@ -352,6 +356,9 @@ impl AssetMeta {
                     buf.push(t.sampler.min_filter as u8);
                     buf.push(t.sampler.mag_filter as u8);
                     buf.push(t.sampler.mip_filter as u8);
+                    if t.detail_from_height {
+                        buf.extend_from_slice(b"detail1");
+                    }
                 }
             }
             MetaKind::Hdri => {

@@ -244,8 +244,8 @@ pub struct ColorAttachment<'a> {
 
 pub struct DepthAttachment<'a> {
     pub view: &'a TextureView,
-    pub load: LoadOp<f32>,
-    pub store: StoreOp,
+    /// None keeps the depth attachment read-only and permits sampling it in the same pass.
+    pub ops: Option<(LoadOp<f32>, StoreOp)>,
 }
 
 pub struct RenderPassDesc<'a> {
@@ -275,8 +275,7 @@ pub struct RecordedColor {
 #[doc(hidden)]
 pub struct RecordedDepth {
     pub view: TextureView,
-    pub load: LoadOp<f32>,
-    pub store: StoreOp,
+    pub ops: Option<(LoadOp<f32>, StoreOp)>,
 }
 
 #[doc(hidden)]
@@ -285,6 +284,7 @@ pub enum RenderCommand {
     Binding(u32, Bindings),
     VertexBuffer(u32, Buffer, Range<u64>),
     IndexBuffer(Buffer, Range<u64>, IndexFormat),
+    Viewport([u32; 4]),
     Scissor([u32; 4]),
     Draw(Range<u32>, Range<u32>),
     DrawIndexed(Range<u32>, i32, Range<u32>),
@@ -357,8 +357,7 @@ impl CommandEncoder {
                 .collect(),
             depth: desc.depth.map(|attachment| RecordedDepth {
                 view: attachment.view.clone(),
-                load: attachment.load,
-                store: attachment.store,
+                ops: attachment.ops,
             }),
             commands: Vec::new(),
         });
@@ -449,6 +448,11 @@ impl RenderPass<'_> {
     pub fn set_index_buffer(&mut self, buffer: &Buffer, bytes: Range<u64>, format: IndexFormat) {
         self.0
             .push(RenderCommand::IndexBuffer(buffer.clone(), bytes, format));
+    }
+
+    /// Top-left origin in physical pixels. Clip depth remains [0,1].
+    pub fn set_viewport(&mut self, rect: [u32; 4]) {
+        self.0.push(RenderCommand::Viewport(rect));
     }
 
     pub fn set_scissor(&mut self, rect: [u32; 4]) {

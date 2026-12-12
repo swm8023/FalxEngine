@@ -1,6 +1,6 @@
 use super::Application;
 use crate::fileloader::{
-    cooked::{CookedAsset, SceneAsset},
+    cooked::{CookedAsset, SceneAsset, TextureAsset},
     mount::{MultiMountLoader, PakMount},
     shader::ShaderLibrary,
     uid::{AssetUid, ResourceKind},
@@ -86,7 +86,7 @@ impl BrowserState {
 
     pub fn set_shaders(&mut self, shaders: ShaderLibrary) {
         self.pbr_shaders = shaders;
-        self.pbr = PbrRenderer::default();
+        self.pbr.reset_shaders();
     }
 
     pub fn pso_warm(&self) -> bool {
@@ -158,6 +158,49 @@ pub fn input() -> Vec<u8> {
 
 pub fn output(bytes: Vec<u8>) {
     with(|s| s.output = bytes);
+}
+
+pub fn gpu_ready() -> bool {
+    with(|s| s.device.is_some())
+}
+
+/// Keep the previous project live while a directory is being read. On error
+/// dropping this value releases all of the partially uploaded GPU resources.
+#[derive(Default)]
+pub struct PreviewUpload {
+    renderer: PbrRenderer,
+}
+
+impl PreviewUpload {
+    pub fn texture(&mut self, uid: AssetUid, texture: &TextureAsset) -> Result<()> {
+        with(|s| {
+            let device = s
+                .device
+                .as_ref()
+                .ok_or_else(|| Error("WebGPU is not initialized".into()))?;
+            self.renderer.stage_texture(device, uid, texture)
+        })
+    }
+
+    pub fn activate(
+        self,
+        world_id: WorldId,
+        scene: &SceneAsset,
+        assets: &[(AssetUid, Arc<CookedAsset>)],
+    ) -> Result<()> {
+        with(|s| {
+            let mut app = Application::default();
+            app.assets.load_cooked_batch(assets);
+            app.load_world_in_slot(world_id, scene, s.width, s.height)?;
+            app.set_active_world(world_id)?;
+            s.app = app;
+            s.pbr = self.renderer;
+            s.pending = None;
+            s.status = 2;
+            s.error.clear();
+            Ok(())
+        })
+    }
 }
 
 pub fn preview_scene(

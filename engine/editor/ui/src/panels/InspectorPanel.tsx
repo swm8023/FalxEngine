@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/Icon";
+import { EmitterControls, PlaneControls, ProbeControls, ScalarInput, SurfaceControls } from "./SurfaceControls";
 import { ScrubberInput } from "@/components/ScrubberInput";
 import { useEditorStore } from "@/core/editorStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
@@ -85,6 +86,7 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
 
   if (!mat) return <div className="empty-state">无法加载材质数据</div>;
 
+  const emission = Math.max(1, ...mat.emissive_factor);
   const textures = snapshot.assets.filter((a) => a.kind === "Texture");
   const shaders = snapshot.assets.filter(
     (a) => a.kind === "ShaderLibrary" && (!a.builtin || a.packagePath === "/engine/shaders/lit")
@@ -188,8 +190,11 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
           <input
             id="mat-emissive"
             type="color"
-            value={rgbToHex(mat.emissive_factor)}
-            onChange={(e) => commit({ ...mat, emissive_factor: hexToRgb(e.target.value) })}
+            value={rgbToHex(mat.emissive_factor.map(c => c / emission))}
+            onChange={(e) => {
+              const [r, g, b] = hexToRgb(e.target.value);
+              commit({ ...mat, emissive_factor: [r * emission, g * emission, b * emission] });
+            }}
           />
         </div>
         <div className="field-grid">
@@ -248,7 +253,37 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
         </div>
       </PropCard>
 
-      <PropCard title="贴图槽位 (5-Channel)" badge="UID Link">
+      <PropCard title="表面与透光" badge="Lit">
+        <SurfaceControls mat={mat} commit={commit} drag={commitCoalesced} />
+      </PropCard>
+
+      <PropCard title="表面细节" badge="Detail">
+        <label className="field-grid" title="可在贴图导入规则中将高度图转换为线性细节贴图。">
+          <span className="field-label">细节贴图</span>
+          <select id="mat-t-detail" value={mat.detail?.texture ?? ""}
+            onChange={ev => {
+              const texture = ev.currentTarget.value;
+              const current = mat.detail ?? { tiling: 4, albedo: 0.5, normal: 0.12, roughness: -0.1 };
+              commit({ ...mat, detail: texture ? { ...current, texture } : undefined });
+            }}>
+            <option value="">(无贴图)</option>
+            {textures.map(t => <option key={t.uid} value={t.uid}>{t.packagePath}</option>)}
+          </select>
+        </label>
+        {mat.detail && ([
+          ["tiling", "平铺次数", 0.001, 1024], ["albedo", "颜色对比", 0, 2],
+          ["normal", "凹凸强度", 0, 4], ["roughness", "粗糙度变化", -1, 1],
+        ] as const).map(([key, label, min, max]) => (
+          <label className="field-grid" key={key}>
+            <span className="field-label">{label}</span>
+            <ScalarInput id={"mat-detail-" + key} label={label} step={0.01}
+              min={min} max={max} value={mat.detail![key]} onCommit={v => {
+                if (mat.detail) commit({ ...mat, detail: { ...mat.detail, [key]: v } });
+              }} />
+          </label>
+        ))}
+      </PropCard>
+      <PropCard title="贴图槽位" badge="UID Link">
         {(
           [
             ["mat-t-base", "BaseColor", "base_color_texture"],
@@ -385,6 +420,7 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
   const { inspection, platform, bumpRevision } = useTextureEditorStore();
   const [cs, setCs] = useState("srgb");
   const [mips, setMips] = useState(true);
+  const [detail, setDetail] = useState(false);
   const [maxSize, setMaxSize] = useState(2048);
   const [pcFmt, setPcFmt] = useState("bc7_rgba_unorm_srgb");
   const [androidFmt, setAndroidFmt] = useState("astc4x4_unorm_srgb");
@@ -395,6 +431,7 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
     const m = inspection.meta;
     setCs(m.color_space || "srgb");
     setMips(Boolean(m.generate_mips));
+    setDetail(Boolean(m.detail_from_height));
     setMaxSize(m.max_size || 2048);
     setPcFmt(m.platforms?.pc?.format || "bc7_rgba_unorm_srgb");
     setAndroidFmt(m.platforms?.android?.format || "astc4x4_unorm_srgb");
@@ -408,12 +445,13 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
     const nextMeta: TextureMetaData = {
       color_space: cs,
       generate_mips: mips,
+      detail_from_height: detail,
       max_size: maxSize || 2048,
       sampler: inspection.meta.sampler,
       platforms: {
-        pc: { format: pcFmt, max_size: null },
-        android: { format: androidFmt, max_size: null },
-        web: { format: webFmt, max_size: null },
+        pc: { format: pcFmt, max_size: inspection.meta.platforms?.pc?.max_size ?? null },
+        android: { format: androidFmt, max_size: inspection.meta.platforms?.android?.max_size ?? null },
+        web: { format: webFmt, max_size: inspection.meta.platforms?.web?.max_size ?? null },
       },
     };
     try {
@@ -431,11 +469,25 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
       <PropCard title="通用导入规则 (.meta)" badge=".meta">
         <div className="field-grid">
           <span className="field-label">色彩空间</span>
-          <select id="tm-cs" value={cs} onChange={(e) => setCs(e.target.value)}>
+          <select id="tm-cs" disabled={detail} value={cs} onChange={(e) => setCs(e.target.value)}>
             <option value="srgb">sRGB</option>
             <option value="linear">Linear</option>
           </select>
         </div>
+        <label className="field-grid" title="使用亮度构建凹凸和表面明暗，用作材质细节贴图。">
+          <span className="field-label">从高度生成细节</span>
+          <input id="tm-detail" type="checkbox" checked={detail} onChange={ev => {
+            const enabled = ev.currentTarget.checked;
+            setDetail(enabled);
+            if (enabled) {
+              setCs("linear");
+              setMips(true);
+              setPcFmt("rgba8_unorm");
+              setWebFmt("rgba8_unorm");
+              setAndroidFmt("astc4x4_unorm");
+            }
+          }} />
+        </label>
         <div className="field-grid">
           <span className="field-label">生成 Mipmap</span>
           <input id="tm-mips" type="checkbox" checked={mips} onChange={(e) => setMips(e.target.checked)} />
@@ -732,7 +784,13 @@ export const InspectorPanel: React.FC = () => {
             </PropCard>
 
             {entity.mesh_renderer && (
-              <PropCard title="MeshRenderer" badge="PBR">
+              <PropCard title="MeshRenderer" badge={entity.mesh_renderer.lightmap ? "PBR + GI" : "PBR"}>
+                {entity.mesh_renderer.lightmap && (
+                  <div className="field-grid" title="移动、旋转或缩放后使用实时环境光，恢复烘焙姿态时重新启用。">
+                    <span className="field-label">静态光照图</span>
+                    <span>{entity.mesh_renderer.lightmap.texture.slice(0, 8)}… · UV1</span>
+                  </div>
+                )}
                 <div className="field-grid">
                   <span className="field-label">Mesh UID</span>
                   <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--kind-mesh)" }}>
@@ -798,11 +856,22 @@ export const InspectorPanel: React.FC = () => {
                     }}
                   />
                 </div>
+                <PlaneControls key={entity.id} value={entity.mesh_renderer.reflection_plane}
+                  commit={plane => {
+                    if (!bridge) return;
+                    try {
+                      bridge.setReflectionPlane(entity.id, plane);
+                      syncFromBridge();
+                    } catch (err) {
+                      pushLog((err as Error).message, "error");
+                    }
+                  }}
+                />
               </PropCard>
             )}
 
             {entity.light && (
-              <PropCard title={`Light (${entity.light.kind})`} badge="Shadow">
+              <PropCard title={`Light (${entity.light.kind})`} badge="Light">
                 <div className="field-grid">
                   <span className="field-label">光照颜色</span>
                   <input
@@ -839,43 +908,15 @@ export const InspectorPanel: React.FC = () => {
                     }}
                   />
                 </div>
-                <div className="field-grid">
-                  <span className="field-label">影响范围</span>
-                  <input
-                    id="ins-lrange"
-                    type="number"
-                    step={1}
-                    min={0.5}
-                    defaultValue={entity.light.range}
-                    key={`lrange-${entity.id}-${entity.light.range}`}
-                    onBlur={(ev) => {
-                      if (!bridge || !entity.light) return;
-                      try {
-                        bridge.setEntityLight(entity.id, { ...entity.light, range: Number(ev.target.value) });
-                        syncFromBridge();
-                      } catch (err) {
-                        pushLog((err as Error).message, "error");
-                      }
-                    }}
-                  />
-                </div>
-                <div className="field-grid">
-                  <span className="field-label">投射阴影</span>
-                  <input
-                    id="ins-lshad"
-                    type="checkbox"
-                    checked={entity.light.cast_shadow}
-                    onChange={(ev) => {
-                      if (!bridge || !entity.light) return;
-                      try {
-                        bridge.setEntityLight(entity.id, { ...entity.light, cast_shadow: ev.target.checked });
-                        syncFromBridge();
-                      } catch (err) {
-                        pushLog((err as Error).message, "error");
-                      }
-                    }}
-                  />
-                </div>
+                <EmitterControls light={entity.light} commit={next => {
+                  if (!bridge) return;
+                  try {
+                    bridge.setEntityLight(entity.id, next);
+                    syncFromBridge();
+                  } catch (err) {
+                    pushLog((err as Error).message, "error");
+                  }
+                }} />
               </PropCard>
             )}
 
@@ -952,6 +993,15 @@ export const InspectorPanel: React.FC = () => {
                     }}
                   />
                 </div>
+                <ProbeControls env={entity.environment} commit={next => {
+                  if (!bridge) return;
+                  try {
+                    bridge.setEntityEnvironment(entity.id, next);
+                    syncFromBridge();
+                  } catch (err) {
+                    pushLog((err as Error).message, "error");
+                  }
+                }} />
               </PropCard>
             )}
 

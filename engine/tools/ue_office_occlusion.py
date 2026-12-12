@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 
-def geometry(file):
+def geometry(file, uv_name="TEXCOORD_0"):
     b = file.read_bytes()
     length = int.from_bytes(b[12:16], "little")
     gltf = json.loads(b[20:20+length])
@@ -22,13 +22,15 @@ def geometry(file):
     def read(index, width):
         a = gltf["accessors"][index]
         view = gltf["bufferViews"][a["bufferView"]]
+        if width is None:
+            width = {"VEC2":2,"VEC3":3,"VEC4":4}[a["type"]]
         dt = np.dtype({5121: "u1", 5123: "<u2", 5125: "<u4", 5126: "<f4"}[a["componentType"]])
         offset = start + view.get("byteOffset", 0) + a.get("byteOffset", 0)
         return np.ndarray((a["count"], width), dt, b, offset,
                           (view.get("byteStride", dt.itemsize*width), dt.itemsize))
 
     return [(read(p["attributes"]["POSITION"], 3), read(p["indices"], 1).reshape(-1, 3),
-             read(p["attributes"]["TEXCOORD_0"], 2) if "TEXCOORD_0" in p["attributes"] else None)
+             read(p["attributes"][uv_name], None) if uv_name in p["attributes"] else None)
             for p in gltf["meshes"][0]["primitives"]]
 
 

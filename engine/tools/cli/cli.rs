@@ -188,7 +188,7 @@ fn run() -> Result<()> {
         Action::Cook => {
             let source = options.project_source();
             let target = options.platform.unwrap_or(Target::Web);
-            let mut project = project_assets::load_project(&source)?;
+            let mut project = project_assets::load_for_platform(&source, target.cook_platform())?;
             let (cooked, stats) =
                 project_assets::cook_project(&mut project, target.cook_platform())?;
             project_assets::sync_derived_to_disk(&source, &project)?;
@@ -204,7 +204,7 @@ fn run() -> Result<()> {
             let source = options.project_source();
             let target = options.platform.unwrap_or(Target::Web);
             let output = options.output.unwrap();
-            let mut project = project_assets::load_project(&source)?;
+            let mut project = project_assets::load_for_platform(&source, target.cook_platform())?;
             let (paks, _) = project_assets::build_paks(&root, &mut project, target)?;
             project_assets::sync_derived_to_disk(&source, &project)?;
             if output.extension().and_then(|e| e.to_str()) == Some("fpak") && paks.len() == 1 {
@@ -231,7 +231,7 @@ fn run() -> Result<()> {
         Action::Inspect => {
             let source = options.project_source();
             let target = options.platform.unwrap_or(Target::Web);
-            let mut project = project_assets::load_project(&source)?;
+            let mut project = project_assets::load_for_platform(&source, target.cook_platform())?;
             let (cooked, stats) =
                 project_assets::cook_project(&mut project, target.cook_platform())?;
             let library =
@@ -274,7 +274,7 @@ fn run() -> Result<()> {
             let source = options.project_source();
             let target = options.platform.unwrap();
             let output = options.output.unwrap();
-            let mut project = project_assets::load_project(&source)?;
+            let mut project = project_assets::load_for_platform(&source, target.cook_platform())?;
             let bytes = export::bundle(&root, target, &mut project)
                 .map_err(|e| format!("{} export failed: {e}", target.name()))?;
             project_assets::sync_derived_to_disk(&source, &project)?;
@@ -445,24 +445,28 @@ mod tests {
                 normal: n0,
                 tangent: t0,
                 uv: [u0, 1.0],
+                lightmap_uv: [0.; 2],
             });
             vertices.push(MeshVertex {
                 position: [c1 * radius, -half_h, s1 * radius],
                 normal: n1,
                 tangent: t1,
                 uv: [u1, 1.0],
+                lightmap_uv: [0.; 2],
             });
             vertices.push(MeshVertex {
                 position: [c1 * radius, half_h, s1 * radius],
                 normal: n1,
                 tangent: t1,
                 uv: [u1, 0.0],
+                lightmap_uv: [0.; 2],
             });
             vertices.push(MeshVertex {
                 position: [c0 * radius, half_h, s0 * radius],
                 normal: n0,
                 tangent: t0,
                 uv: [u0, 0.0],
+                lightmap_uv: [0.; 2],
             });
             indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
         }
@@ -474,6 +478,7 @@ mod tests {
                 normal: [0.0, sign, 0.0],
                 tangent: [1.0, 0.0, 0.0, 1.0],
                 uv: [0.5, 0.5],
+                lightmap_uv: [0.; 2],
             });
             for i in 0..=segs {
                 let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
@@ -483,6 +488,7 @@ mod tests {
                     normal: [0.0, sign, 0.0],
                     tangent: [1.0, 0.0, 0.0, 1.0],
                     uv: [0.5 + 0.5 * c, 0.5 + 0.5 * s],
+                    lightmap_uv: [0.; 2],
                 });
             }
             for i in 0..segs {
@@ -536,6 +542,7 @@ mod tests {
                     normal: [nx, ny, nz],
                     tangent: [-st, 0.0, ct, 1.0],
                     uv: [u, v],
+                    lightmap_uv: [0.; 2],
                 });
             }
         }
@@ -623,6 +630,14 @@ mod tests {
                     alpha_mode: AlphaMode::Opaque,
                     alpha_cutoff: 0.5,
                     double_sided: false,
+                    uv_transform: [1., 1., 0., 0.],
+                    sheen: 0.,
+                    translucency: 0.,
+                    clearcoat: 0.,
+                    coat_roughness: 0.22,
+                    emissive_animation: None,
+                    detail: None,
+                    transmission: None,
                     base_color_texture,
                     normal_texture: None,
                     metallic_roughness_texture: None,
@@ -678,6 +693,8 @@ mod tests {
                             materials: vec![Some(mat_polished)],
                             cast_shadow: true,
                             receive_shadow: true,
+                            lightmap: None,
+                            reflection_plane: None,
                         }),
                         light: None,
                         camera: None,
@@ -697,6 +714,8 @@ mod tests {
                             materials: vec![Some(mat_rough)],
                             cast_shadow: true,
                             receive_shadow: true,
+                            lightmap: None,
+                            reflection_plane: None,
                         }),
                         light: None,
                         camera: None,
@@ -716,6 +735,8 @@ mod tests {
                             materials: vec![Some(mat_ceramic)],
                             cast_shadow: true,
                             receive_shadow: true,
+                            lightmap: None,
+                            reflection_plane: None,
                         }),
                         light: None,
                         camera: None,
@@ -735,6 +756,8 @@ mod tests {
                             materials: vec![Some(mat_tiles)],
                             cast_shadow: true,
                             receive_shadow: true,
+                            lightmap: None,
+                            reflection_plane: None,
                         }),
                         light: None,
                         camera: None,
@@ -754,6 +777,8 @@ mod tests {
                             materials: vec![Some(mat_ground)],
                             cast_shadow: false,
                             receive_shadow: true,
+                            lightmap: None,
+                            reflection_plane: None,
                         }),
                         light: None,
                         camera: None,
@@ -778,6 +803,10 @@ mod tests {
                             outer_cone: 0.6,
                             cast_shadow: true,
                             shadow_bias: 0.002,
+                            source_radius: 0.,
+                            rect_size: [1., 1.],
+                            baked_diffuse: 0.,
+                            flicker: 0.,
                         }),
                         camera: None,
                         environment: None,
@@ -987,6 +1016,14 @@ mod tests {
                     alpha_mode: AlphaMode::Opaque,
                     alpha_cutoff: 0.5,
                     double_sided: false,
+                    uv_transform: [1., 1., 0., 0.],
+                    sheen: 0.,
+                    translucency: 0.,
+                    clearcoat: 0.,
+                    coat_roughness: 0.22,
+                    emissive_animation: None,
+                    detail: None,
+                    transmission: None,
                     base_color_texture: Some(albedo_uid),
                     normal_texture: Some(normal_uid),
                     metallic_roughness_texture: Some(mr_uid),
@@ -1010,6 +1047,14 @@ mod tests {
                     alpha_mode: AlphaMode::Opaque,
                     alpha_cutoff: 0.5,
                     double_sided: false,
+                    uv_transform: [1., 1., 0., 0.],
+                    sheen: 0.,
+                    translucency: 0.,
+                    clearcoat: 0.,
+                    coat_roughness: 0.22,
+                    emissive_animation: None,
+                    detail: None,
+                    transmission: None,
                     base_color_texture: None,
                     normal_texture: None,
                     metallic_roughness_texture: None,
@@ -1033,6 +1078,14 @@ mod tests {
                     alpha_mode: AlphaMode::Opaque,
                     alpha_cutoff: 0.5,
                     double_sided: false,
+                    uv_transform: [1., 1., 0., 0.],
+                    sheen: 0.,
+                    translucency: 0.,
+                    clearcoat: 0.,
+                    coat_roughness: 0.22,
+                    emissive_animation: None,
+                    detail: None,
+                    transmission: None,
                     base_color_texture: Some(albedo_uid),
                     normal_texture: None,
                     metallic_roughness_texture: None,
@@ -1056,6 +1109,14 @@ mod tests {
                     alpha_mode: AlphaMode::Opaque,
                     alpha_cutoff: 0.5,
                     double_sided: false,
+                    uv_transform: [1., 1., 0., 0.],
+                    sheen: 0.,
+                    translucency: 0.,
+                    clearcoat: 0.,
+                    coat_roughness: 0.22,
+                    emissive_animation: None,
+                    detail: None,
+                    transmission: None,
                     base_color_texture: Some(albedo_uid),
                     normal_texture: Some(normal_uid),
                     metallic_roughness_texture: None,
@@ -1088,6 +1149,7 @@ mod tests {
                             ibl_intensity: 1.15,
                             ambient_color: [0.12, 0.14, 0.18],
                             ambient_intensity: 0.18,
+                            probe: None,
                         }),
                         animator: None,
                     },
@@ -1109,6 +1171,10 @@ mod tests {
                             outer_cone: 0.6,
                             cast_shadow: true,
                             shadow_bias: 0.002,
+                            source_radius: 0.,
+                            rect_size: [1., 1.],
+                            baked_diffuse: 0.,
+                            flicker: 0.,
                         }),
                         camera: None,
                         environment: None,
@@ -1132,6 +1198,10 @@ mod tests {
                             outer_cone: 0.6,
                             cast_shadow: false,
                             shadow_bias: 0.002,
+                            source_radius: 0.,
+                            rect_size: [1., 1.],
+                            baked_diffuse: 0.,
+                            flicker: 0.,
                         }),
                         camera: None,
                         environment: None,
@@ -1155,6 +1225,10 @@ mod tests {
                             outer_cone: 0.62,
                             cast_shadow: false,
                             shadow_bias: 0.002,
+                            source_radius: 0.,
+                            rect_size: [1., 1.],
+                            baked_diffuse: 0.,
+                            flicker: 0.,
                         }),
                         camera: None,
                         environment: None,
@@ -1195,6 +1269,8 @@ mod tests {
                             materials: vec![Some(mat_floor)],
                             cast_shadow: false,
                             receive_shadow: true,
+                            lightmap: None,
+                            reflection_plane: None,
                         }),
                         light: None,
                         camera: None,
@@ -1214,6 +1290,8 @@ mod tests {
                             materials: vec![Some(mat_stone)],
                             cast_shadow: true,
                             receive_shadow: true,
+                            lightmap: None,
+                            reflection_plane: None,
                         }),
                         light: None,
                         camera: None,
@@ -1252,6 +1330,8 @@ mod tests {
                             materials: vec![Some(mat_gold)],
                             cast_shadow: true,
                             receive_shadow: true,
+                            lightmap: None,
+                            reflection_plane: None,
                         }),
                         light: None,
                         camera: None,
@@ -1271,6 +1351,8 @@ mod tests {
                             materials: vec![Some(mat_emissive)],
                             cast_shadow: true,
                             receive_shadow: false,
+                            lightmap: None,
+                            reflection_plane: None,
                         }),
                         light: None,
                         camera: None,
@@ -1290,6 +1372,8 @@ mod tests {
                             materials: vec![Some(mat_stone)],
                             cast_shadow: true,
                             receive_shadow: true,
+                            lightmap: None,
+                            reflection_plane: None,
                         }),
                         light: None,
                         camera: None,
@@ -1309,6 +1393,8 @@ mod tests {
                             materials: vec![Some(mat_gold)],
                             cast_shadow: true,
                             receive_shadow: true,
+                            lightmap: None,
+                            reflection_plane: None,
                         }),
                         light: None,
                         camera: None,
@@ -1397,10 +1483,30 @@ mod tests {
     #[test]
     fn post_graph_roles_are_in_the_editor_library() {
         let lib = project_assets::editor_shader_library(&workspace_root()).unwrap();
-        for role in ["pre_depth", "velocity", "post_ao", "post_denoise", "post_taa",
-                     "post_histogram", "post_adapt", "post_dof", "post_motion",
-                     "post_bright", "post_down", "post_up", "post_color", "post_final"] {
-            assert!(lib.variants.iter().any(|v| v.role == role), "missing {role}");
+        for role in [
+            "pre_depth",
+            "velocity",
+            "post_ao",
+            "post_denoise",
+            "post_scatter",
+            "post_fog",
+            "post_taa",
+            "post_histogram",
+            "post_adapt",
+            "post_lens",
+            "post_bokeh",
+            "post_dof",
+            "post_motion",
+            "post_bright",
+            "post_down",
+            "post_up",
+            "post_color",
+            "post_final",
+        ] {
+            assert!(
+                lib.variants.iter().any(|v| v.role == role),
+                "missing {role}"
+            );
         }
     }
 
@@ -1408,8 +1514,10 @@ mod tests {
     fn project_custom_shader_compiles_for_web_vulkan_and_editor_compile_endpoint() {
         let root = workspace_root();
         let mut proj = falx_editor::project::DirectoryProject::new("CustomShaderTest");
-        let custom_uid =
-            falx_runtime::fileloader::uid::AssetUid::deterministic("falx.shader", "/assets/shaders/stylized");
+        let custom_uid = falx_runtime::fileloader::uid::AssetUid::deterministic(
+            "falx.shader",
+            "/assets/shaders/stylized",
+        );
 
         let shader_toml = format!(
             r#"uid = "{}"
@@ -1456,7 +1564,10 @@ depth_write = true
             custom_uid.to_canonical()
         );
         let lit_src = fs::read_to_string(root.join("engine/assets/shaders/lit.wesl")).unwrap();
-        let custom_wesl = lit_src.replace("import package::pbr_lighting::", "import falx::pbr_lighting::");
+        let custom_wesl = lit_src.replace(
+            "import package::pbr_lighting::",
+            "import falx::pbr_lighting::",
+        );
 
         proj.files.insert(
             "assets/shaders/stylized.shader.toml".into(),
@@ -1468,30 +1579,44 @@ depth_write = true
         );
         proj.rescan().unwrap();
 
-        let mat_uid = falx_editor::asset_ops::create_material_asset(&mut proj, "materials", "custom_mat").unwrap();
+        let mat_uid =
+            falx_editor::asset_ops::create_material_asset(&mut proj, "materials", "custom_mat")
+                .unwrap();
         let mut mat = falx_editor::asset_ops::read_material_toml(&proj, mat_uid).unwrap();
         mat.shader = custom_uid;
         falx_editor::asset_ops::update_material_asset(&mut proj, mat_uid, mat).unwrap();
 
-        let web_lib = project_assets::project_shader_library(&root, &proj, shader_build::ShaderTarget::Web).unwrap();
+        let web_lib =
+            project_assets::project_shader_library(&root, &proj, shader_build::ShaderTarget::Web)
+                .unwrap();
         assert_eq!(
-            web_lib.shader_uids.get(&custom_uid.to_canonical()).map(String::as_str),
+            web_lib
+                .shader_uids
+                .get(&custom_uid.to_canonical())
+                .map(String::as_str),
             Some("assets/shaders/stylized.shader.toml")
         );
         assert!(
             web_lib
                 .variants
                 .iter()
-                .any(|v| v.shader == "assets/shaders/stylized.shader.toml" && v.role == "forward_opaque"),
+                .any(|v| v.shader == "assets/shaders/stylized.shader.toml"
+                    && v.role == "forward_opaque"),
             "compiled Web library must contain custom shader forward_opaque variants"
         );
 
-        let vk_lib = project_assets::project_shader_library(&root, &proj, shader_build::ShaderTarget::Vulkan).unwrap();
+        let vk_lib = project_assets::project_shader_library(
+            &root,
+            &proj,
+            shader_build::ShaderTarget::Vulkan,
+        )
+        .unwrap();
         assert!(
             vk_lib
                 .variants
                 .iter()
-                .any(|v| v.shader == "assets/shaders/stylized.shader.toml" && v.role == "forward_opaque"),
+                .any(|v| v.shader == "assets/shaders/stylized.shader.toml"
+                    && v.role == "forward_opaque"),
             "compiled Vulkan library must contain custom shader forward_opaque variants"
         );
 
@@ -1504,7 +1629,10 @@ depth_write = true
         assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
         let decoded = falx_runtime::fileloader::shader::ShaderLibrary::decode(&resp.body).unwrap();
         assert_eq!(
-            decoded.shader_uids.get(&custom_uid.to_canonical()).map(String::as_str),
+            decoded
+                .shader_uids
+                .get(&custom_uid.to_canonical())
+                .map(String::as_str),
             Some("assets/shaders/stylized.shader.toml")
         );
     }

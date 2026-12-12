@@ -344,7 +344,13 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
     {
         return Err(error("requires a fragment stage").into());
     }
-    let mesh_types_v2 = ["vec3<f32>", "vec3<f32>", "vec4<f32>", "vec2<f32>"];
+    let mesh_types_v2 = [
+        "vec3<f32>",
+        "vec3<f32>",
+        "vec4<f32>",
+        "vec2<f32>",
+        "vec2<f32>",
+    ];
     let mesh_types_legacy = ["vec3<f32>", "vec3<f32>", "vec2<f32>"];
     let matches_v2 = vertex.inputs.iter().all(|input| {
         mesh_types_v2.get(input.location as usize).copied() == Some(input.ty.as_str())
@@ -367,7 +373,8 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
         }
         match binding.kind {
             BindingKind::Sampler | BindingKind::ComparisonSampler => {}
-            BindingKind::DepthTexture2D if binding.name == "shadow_map" => {}
+            BindingKind::DepthTexture2D
+                if matches!(binding.name.as_str(), "shadow_map" | "reflection_depth") => {}
             BindingKind::TextureCube
                 if matches!(binding.name.as_str(), "irradiance_map" | "prefilter_map") => {}
             BindingKind::Texture2D
@@ -379,13 +386,23 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
                             | "mr_texture"
                             | "occlusion_texture"
                             | "emissive_texture"
+                            | "detail_texture"
+                            | "reflection_history"
+                            | "planar_color"
+                            | "reflection_velocity"
                             | "screen_ao"
+                            | "lightmap"
                             | "brdf_lut"
                     ) => {}
             BindingKind::Uniform => {
+                let limit = if binding.name == "view" {
+                    falx_runtime::render::pbr::VIEW_UNIFORM_BYTES as u32
+                } else {
+                    2048
+                };
                 if !binding
                     .minimum_size
-                    .is_some_and(|size| (1..=2048).contains(&size))
+                    .is_some_and(|size| (1..=limit).contains(&size))
                 {
                     return Err(invalid().into());
                 }
@@ -402,11 +419,19 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
                                     | ("shadow_params", "vec4<f32>")
                                     | ("ibl_ambient", "vec4<f32>")
                                     | ("env_params", "vec4<f32>")
-                            ) || field.name == "lights"
+                                    | (
+                                        "probe_position" | "probe_min" | "probe_max" | "reflection",
+                                        "vec4<f32>"
+                                    )
+                                    | ("planar_plane" | "planar_transform", "vec4<f32>")
+                            ) || matches!(field.name.as_str(), "lights" | "areas")
                         }
                         "object" => {
-                            matches!(field.name.as_str(), "model" | "normal_to_world")
-                                && field.ty == "mat4x4<f32>"
+                            matches!(
+                                (field.name.as_str(), field.ty.as_str()),
+                                ("model" | "normal_to_world", "mat4x4<f32>")
+                                    | ("lightmap_uv" | "lighting", "vec4<f32>")
+                            )
                         }
                         name => {
                             let reflected = format!("{name}.{}", field.name);
@@ -422,6 +447,12 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
                                     | ("texture_flags", "u32")
                                     | ("pad0", "f32")
                                     | ("pad1", "f32")
+                                    | ("sheen", "f32")
+                                    | ("translucency", "f32")
+                                    | (
+                                        "uv_transform" | "layers" | "detail" | "optics" | "lens",
+                                        "vec4<f32>"
+                                    )
                             ) || [
                                 ("base_color", "vec4<f32>"),
                                 ("metallic", "f32"),

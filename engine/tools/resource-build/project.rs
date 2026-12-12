@@ -2,9 +2,10 @@ use falx_runtime::render::PostProcessSettings;
 use falx_runtime::{
     fileloader::{
         cooked::{
-            AlphaMode, AnimationClipAsset, AnimatorData, CameraData, EnvironmentData, LightData,
-            LightKind, MaterialAsset, MeshRendererData, SceneAsset, SceneEntityData, TrackProperty,
-            TransformTrack,
+            AlphaMode, AnimationClipAsset, AnimatorData, CameraData, DetailLayer,
+            EmissiveAnimation, EnvironmentData, LightData, LightKind, Lightmap, MaterialAsset,
+            MeshRendererData, ReflectionProbe, SceneAsset, SceneEntityData, TrackProperty,
+            TransformTrack, Transmission,
         },
         uid::{AssetUid, builtin_uids},
     },
@@ -99,8 +100,9 @@ impl RenderSettings {
             "shadow_map_size must be a power of two in [256, 4096]",
         )?;
         ensure(
-            (1..=16).contains(&settings.max_lights),
-            "max_lights must be in [1, 16]",
+            (1..=falx_runtime::render::pbr::MAX_PUNCTUAL_LIGHTS as u32)
+                .contains(&settings.max_lights),
+            "max_lights must be in [1, 32]",
         )?;
         settings
             .post_process
@@ -157,6 +159,22 @@ pub struct MaterialToml {
     pub alpha_cutoff: f32,
     #[serde(default)]
     pub double_sided: bool,
+    #[serde(default = "default_uv_transform")]
+    pub uv_transform: [f32; 4],
+    #[serde(default)]
+    pub sheen: f32,
+    #[serde(default)]
+    pub translucency: f32,
+    #[serde(default)]
+    pub clearcoat: f32,
+    #[serde(default = "default_coat_roughness")]
+    pub coat_roughness: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive_animation: Option<EmissiveAnimation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<DetailLayer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transmission: Option<Transmission>,
     #[serde(default)]
     pub base_color_texture: Option<AssetUid>,
     #[serde(default)]
@@ -169,6 +187,12 @@ pub struct MaterialToml {
     pub emissive_texture: Option<AssetUid>,
 }
 
+fn default_coat_roughness() -> f32 {
+    0.22
+}
+fn default_uv_transform() -> [f32; 4] {
+    MaterialAsset::IDENTITY_UV
+}
 fn default_base_color() -> [f32; 4] {
     [1.0, 1.0, 1.0, 1.0]
 }
@@ -205,6 +229,14 @@ impl MaterialToml {
             alpha_mode: self.alpha_mode,
             alpha_cutoff: self.alpha_cutoff,
             double_sided: self.double_sided,
+            uv_transform: self.uv_transform,
+            sheen: self.sheen,
+            translucency: self.translucency,
+            clearcoat: self.clearcoat,
+            coat_roughness: self.coat_roughness,
+            emissive_animation: self.emissive_animation,
+            detail: self.detail,
+            transmission: self.transmission,
             base_color_texture: self.base_color_texture,
             normal_texture: self.normal_texture,
             metallic_roughness_texture: self.metallic_roughness_texture,
@@ -228,6 +260,14 @@ impl MaterialToml {
             alpha_mode: asset.alpha_mode,
             alpha_cutoff: asset.alpha_cutoff,
             double_sided: asset.double_sided,
+            uv_transform: asset.uv_transform,
+            sheen: asset.sheen,
+            translucency: asset.translucency,
+            clearcoat: asset.clearcoat,
+            coat_roughness: asset.coat_roughness,
+            emissive_animation: asset.emissive_animation,
+            detail: asset.detail,
+            transmission: asset.transmission,
             base_color_texture: asset.base_color_texture,
             normal_texture: asset.normal_texture,
             metallic_roughness_texture: asset.metallic_roughness_texture,
@@ -244,6 +284,7 @@ impl MaterialToml {
             self.metallic_roughness_texture,
             self.occlusion_texture,
             self.emissive_texture,
+            self.detail.map(|d| d.texture),
         ]
         .into_iter()
         .flatten()
@@ -380,6 +421,11 @@ pub struct MeshRendererToml {
     pub cast_shadow: bool,
     #[serde(default = "default_true")]
     pub receive_shadow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lightmap: Option<Lightmap>,
+    /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflection_plane: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -399,8 +445,19 @@ pub struct LightToml {
     pub cast_shadow: bool,
     #[serde(default = "default_shadow_bias")]
     pub shadow_bias: f32,
+    #[serde(default)]
+    pub source_radius: f32,
+    #[serde(default = "default_rect_size")]
+    pub rect_size: [f32; 2],
+    #[serde(default)]
+    pub baked_diffuse: f32,
+    #[serde(default)]
+    pub flicker: f32,
 }
 
+fn default_rect_size() -> [f32; 2] {
+    [1., 1.]
+}
 fn default_light_color() -> [f32; 3] {
     [1.0, 0.96, 0.9]
 }
@@ -458,6 +515,8 @@ pub struct EnvironmentToml {
     pub ambient_color: [f32; 3],
     #[serde(default = "default_ambient_intensity")]
     pub ambient_intensity: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<ReflectionProbe>,
 }
 
 fn default_ambient_color() -> [f32; 3] {
@@ -514,6 +573,8 @@ impl SceneToml {
                         materials: mr.materials.clone(),
                         cast_shadow: mr.cast_shadow,
                         receive_shadow: mr.receive_shadow,
+                        lightmap: mr.lightmap,
+                        reflection_plane: mr.reflection_plane,
                     }),
                     light: e.light.as_ref().map(|l| LightData {
                         kind: l.kind,
@@ -524,6 +585,10 @@ impl SceneToml {
                         outer_cone: l.outer_cone,
                         cast_shadow: l.cast_shadow,
                         shadow_bias: l.shadow_bias,
+                        source_radius: l.source_radius,
+                        rect_size: l.rect_size,
+                        baked_diffuse: l.baked_diffuse,
+                        flicker: l.flicker,
                     }),
                     camera: e.camera.as_ref().map(|c| CameraData {
                         pose: CameraPose {
@@ -542,6 +607,7 @@ impl SceneToml {
                         ibl_intensity: env.ibl_intensity,
                         ambient_color: env.ambient_color,
                         ambient_intensity: env.ambient_intensity,
+                        probe: env.probe,
                     }),
                     animator: e.animator.as_ref().map(|a| AnimatorData {
                         clip: a.clip,
@@ -576,6 +642,8 @@ impl SceneToml {
                         materials: mr.materials.clone(),
                         cast_shadow: mr.cast_shadow,
                         receive_shadow: mr.receive_shadow,
+                        lightmap: mr.lightmap,
+                        reflection_plane: mr.reflection_plane,
                     }),
                     light: e.light.as_ref().map(|l| LightToml {
                         kind: l.kind,
@@ -586,6 +654,10 @@ impl SceneToml {
                         outer_cone: l.outer_cone,
                         cast_shadow: l.cast_shadow,
                         shadow_bias: l.shadow_bias,
+                        source_radius: l.source_radius,
+                        rect_size: l.rect_size,
+                        baked_diffuse: l.baked_diffuse,
+                        flicker: l.flicker,
                     }),
                     camera: e.camera.as_ref().map(|c| CameraToml {
                         eye: c.pose.eye,
@@ -602,6 +674,7 @@ impl SceneToml {
                         ibl_intensity: env.ibl_intensity,
                         ambient_color: env.ambient_color,
                         ambient_intensity: env.ambient_intensity,
+                        probe: env.probe,
                     }),
                     animator: e.animator.as_ref().map(|a| AnimatorToml {
                         clip: a.clip,
@@ -619,6 +692,9 @@ impl SceneToml {
         for e in &self.entities {
             if let Some(mr) = &e.mesh_renderer {
                 out.push(mr.mesh);
+                if let Some(map) = mr.lightmap {
+                    out.push(map.texture);
+                }
                 for m in mr.materials.iter().flatten() {
                     out.push(*m);
                 }

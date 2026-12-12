@@ -1,6 +1,13 @@
 name = "PostProcess"
 source = "post.wesl"
 
+[passes.transmission]
+role = "opaque_snapshot"
+vertex = "vertex_main"
+fragment = "opaque_snapshot"
+cull = "none"
+depth_write = false
+
 [passes.ao]
 role = "post_ao"
 vertex = "vertex_main"
@@ -10,6 +17,30 @@ fragment = "post_ao"
 role = "post_denoise"
 vertex = "vertex_main"
 fragment = "post_denoise"
+
+[passes.exterior]
+role = "post_exterior"
+vertex = "vertex_main"
+fragment = "post_exterior"
+cull = "none"
+depth_write = false
+
+[passes.scatter]
+role = "post_scatter"
+vertex = "vertex_main"
+fragment = "post_scatter"
+
+[passes.fog]
+role = "post_fog"
+vertex = "vertex_main"
+fragment = "post_fog"
+
+[passes.dust]
+role = "post_dust"
+vertex = "dust_vertex"
+fragment = "post_dust"
+cull = "none"
+depth_write = false
 
 [passes.taa]
 role = "post_taa"
@@ -25,6 +56,16 @@ fragment = "post_histogram"
 role = "post_adapt"
 vertex = "vertex_main"
 fragment = "post_adapt"
+
+[passes.lens]
+role = "post_lens"
+vertex = "vertex_main"
+fragment = "post_lens"
+
+[passes.bokeh]
+role = "post_bokeh"
+vertex = "vertex_main"
+fragment = "post_bokeh"
 
 [passes.dof]
 role = "post_dof"
@@ -50,6 +91,16 @@ fragment = "post_down"
 role = "post_up"
 vertex = "vertex_main"
 fragment = "post_up"
+
+[passes.moments]
+role = "post_moments"
+vertex = "vertex_main"
+fragment = "post_moments"
+
+[passes.guided]
+role = "post_guided"
+vertex = "vertex_main"
+fragment = "post_guided"
 
 [passes.color]
 role = "post_color"

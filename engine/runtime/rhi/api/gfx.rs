@@ -229,6 +229,7 @@ pub struct SamplerDesc {
     pub min_filter: FilterMode,
     pub mipmap_filter: FilterMode,
     pub compare: Option<DepthCompare>,
+    pub anisotropy: u16,
 }
 
 impl Default for SamplerDesc {
@@ -241,6 +242,7 @@ impl Default for SamplerDesc {
             min_filter: FilterMode::Linear,
             mipmap_filter: FilterMode::Linear,
             compare: None,
+            anisotropy: 1,
         }
     }
 }
@@ -417,6 +419,7 @@ pub enum CullMode {
 pub enum Blend {
     Replace,
     Alpha,
+    Additive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

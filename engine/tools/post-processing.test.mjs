@@ -72,6 +72,7 @@ test("WebGPU post-processing pixel responses", { timeout: 90000 }, async (t) => 
   assert.equal(version, 1);
   const passes = Object.fromEntries(library.variants.filter(v => v.role.startsWith("post_"))
     .map(v => [v.role.slice(5), v]));
+  passes.snapshot = library.variants.find(v => v.role === "opaque_snapshot");
   const code = library.sources[passes.color.stages[0].artifact.wgsl];
   const browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
   try {
@@ -140,6 +141,28 @@ test("WebGPU post-processing pixel responses", { timeout: 90000 }, async (t) => 
       near(half, (same + 1) / 2);
       near(sky, 1);
     });
+    await t.test("transmission preserves linear radiance and encodes remaining depth", () => {
+      const [hdr, remaining] = result.snapshot;
+      near(hdr, 6.25);
+      near(remaining, 0.001, 0.00001);
+    });
+    await t.test("haze only travels outside the local volume, behind the glass pass", () => {
+      const [indoor, outdoor, disabled] = result.exterior;
+      near(indoor, 0);
+      near(outdoor, 1 - Math.exp(-0.5), 0.002);
+      near(disabled, 0);
+    });
+    await t.test("fog and floating dust respond to direct light, time, and blockers", () => {
+      const [lit, shadow, specks, hidden, occluded, off, moving, repeat] = result.sun;
+      assert.ok(lit > shadow + 0.005 && specks > 0.01 && moving > 0.01);
+      for (const v of [hidden, occluded, off, repeat]) near(v, 0);
+    });
+    await t.test("local exposure preserves mid-tones and separates highlight and shadow slopes", () => {
+      const [mid, low, raised, high, compressed, unchanged] = result.local;
+      near(mid, result.gray[0]);
+      assert.ok(raised > low && compressed < high);
+      near(high, unchanged);
+    });
     await t.test("grain evolves per frame, sharpening clips, sRGB is applied on demand", () => {
       const [change, repeated, sharpened, encoded] = result.finish;
       assert.ok(change > 0.01);
@@ -202,10 +225,13 @@ async function measure({ code, passes }) {
     if (!pipelines.has(name)) {
       const stage = kind => ({ module, entryPoint: stages.find(s => s.kind === kind).entry });
       pipelines.set(name, device.createRenderPipeline({ label: name, layout: "auto", vertex: stage("vertex"),
-        fragment: { ...stage("fragment"), targets: [{ format }] } }));
+        fragment: { ...stage("fragment"), targets: [{ format, blend: name === "dust" ? {
+          color: { srcFactor: "src-alpha", dstFactor: "one" },
+          alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" },
+        } : undefined }] } }));
     }
     const pipeline = pipelines.get(name);
-    const textures = { src, glow: black, auto_tex: white, ...inputs };
+    const textures = { src, glow: black, auto_tex: white, aux: black, ...inputs };
     const entries = bindings.map(({ name, binding, minimum_size, fields }) => {
       if (name === "post_sampler") return { binding, resource: sampler };
       if (name !== "post") return { binding, resource: textures[name].createView() };
@@ -221,7 +247,8 @@ async function measure({ code, passes }) {
       loadOp: "clear", clearValue: [0, 0, 0, 0], storeOp: "store" }] });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
-    pass.draw(3);
+    if (name === "dust") pass.draw(6, 8192);
+    else pass.draw(3);
     pass.end();
     queue.submit([encoder.finish()]);
     return result;
@@ -288,7 +315,13 @@ async function measure({ code, passes }) {
   const point = image((x, y) => x === 32 && y === 16 ? 1 : 0);
   const center = tex => red(tex, 32, 16);
   const depth_tex = depth(0);
-  const dof = (focus, d) => center(draw("dof", point, { dof: [150, focus, 0.5, 6] }, { depth_tex: d }));
+  const dof = (focus, d) => {
+    const options = { dof: [150, focus, 0.5, 6] };
+    const size = [Math.ceil(width / 2), Math.ceil(height / 2)];
+    const lens = draw("lens", point, options, { depth_tex: d }, ...size);
+    const aux = draw("bokeh", lens, options, {}, ...size);
+    return center(draw("dof", point, options, { depth_tex: d, aux }));
+  };
   const motion = speed => center(draw("motion", point, { motion: [1, 50], time: [1 / 60] },
     { depth_tex, velocity: image([speed, 0, 1, 1]) }));
   const taa = (valid, z) => center(draw("taa", point, { time: [1 / 60, 1, valid, 0.9] },
@@ -302,6 +335,45 @@ async function measure({ code, passes }) {
     center(draw("denoise", src, { ao: [strength, 1, 0] }, { depth_tex: d }));
   out.ao = [await smooth(raw), await smooth(neighborhood(1)), await smooth(neighborhood(3)),
     await smooth(neighborhood(1), 0.5), await smooth(neighborhood(1), 1, depth(1))];
+
+  const snapshot = await read(draw("snapshot", image(6.25), {}, { depth_tex: depth(0.999) }));
+  out.snapshot = [snapshot(), snapshot(0, 0, 3)];
+  // Orthographic light and camera looking along +Z, with the observer inside the test volume.
+  const vp = [0.2, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 0.1, 0, 0, 0, 0.5, 1];
+  const sun = { vp, sun_vp: vp, eye: [0, 0, 0, 1], sun_dir: [0, 0, 1, 1],
+    medium: [0, 0, 0, 0.4], air: [6, 0, 1, 0], sun_power: [6, 4, 2, 1] };
+  const open = depth(1);
+  const haze = async (d, enabled) => {
+    const sample = await read(draw("exterior", null, {
+      eye: [0, 0, 0, 1], room_min: [-1, -1, -0.5, enabled], room_max: [1, 1, 0.5, 1],
+      exterior: [1, 0.9, 0.75, 1],
+    }, { depth_tex: d }));
+    return sample(32, 16, 3);
+  };
+  out.exterior = [await haze(depth(0.25), 1), await haze(open, 1), await haze(open, 0)];
+  const fog = sun_depth => {
+    const aux = draw("scatter", null, sun, { depth_tex: open, sun_depth }, 32, 16);
+    return center(draw("fog", image(0), sun, { depth_tex: open, aux }));
+  };
+  const dust = async (sun_depth, d, seconds = 0, power = 1) => {
+    const sample = await read(draw("dust", null, { ...sun, air: [6, 0, power, seconds] },
+      { depth_tex: d, sun_depth }));
+    return Array.from({ length: width * height }, (_, i) => sample(i % width, Math.floor(i / width)));
+  };
+  const lit = await dust(open, open);
+  const diff = pixels => pixels.reduce((sum, v, i) => sum + Math.abs(v - lit[i]), 0);
+  out.sun = [await fog(open), await fog(depth_tex), Math.max(...lit),
+    Math.max(...await dust(depth_tex, open)), Math.max(...await dust(open, depth_tex)),
+    Math.max(...await dust(open, open, 2, 0)), diff(await dust(open, open, 2)), diff(await dust(open, open))];
+  const local = (value, high, low) => {
+    const src = image(value);
+    const opts = { local_ev: [high, low, 1, 5] };
+    const moments = draw("moments", src, opts, {}, 16, 8);
+    const aux = draw("guided", moments, opts, {}, 8, 4);
+    return center(color(opts, src, { aux }));
+  };
+  out.local = [await local(0.18, 0.5, 0.5), await local(0.015, 1, 1), await local(0.015, 1, 0.5),
+    await local(2, 1, 1), await local(2, 0.5, 1), await local(2, 1, 0.5)];
 
   const mid = image(0.5);
   const grain = frame => read(draw("final", mid, { finish: [1, 1], time: [0, frame] }));

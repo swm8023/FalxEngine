@@ -45,13 +45,15 @@ pub struct GpuMaterial {
     pub uniform_buffer: gfx::Buffer,
     pub shader_uid: AssetUid,
     pub use_base_color_texture: bool,
-    pub use_alpha_mask: bool,
+    pub alpha_mode: AlphaMode,
     pub double_sided: bool,
     pub base_color_tex: Option<AssetUid>,
     pub normal_tex: Option<AssetUid>,
     pub mr_tex: Option<AssetUid>,
     pub occlusion_tex: Option<AssetUid>,
     pub emissive_tex: Option<AssetUid>,
+    pub detail_tex: Option<AssetUid>,
+    pub transmissive: bool,
 }
 
 pub struct FallbackGpuResources {
@@ -119,6 +121,21 @@ impl GpuResourceCache {
         Ok(&self.meshes[&uid])
     }
 
+    /// The directory preview owns this texture directly on the GPU. Store
+    /// revisions start at one, so a normal hot swap always supersedes it.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn stage_texture(
+        &mut self,
+        device: &dyn gpu::Device,
+        uid: AssetUid,
+        texture: &TextureAsset,
+    ) -> Result<()> {
+        self.ensure_device(device)?;
+        self.textures
+            .insert(uid, upload_texture(device, 0, texture)?);
+        Ok(())
+    }
+
     pub fn texture_by_uid(
         &mut self,
         device: &dyn gpu::Device,
@@ -126,7 +143,7 @@ impl GpuResourceCache {
         uid: AssetUid,
     ) -> Result<Option<&GpuTexture>> {
         let Some((ver, asset)) = store.get_texture_by_uid(uid) else {
-            return Ok(None);
+            return Ok(self.textures.get(&uid).filter(|g| g.version == 0));
         };
         let needs_upload = self.textures.get(&uid).is_none_or(|g| g.version != ver);
         if needs_upload {
@@ -229,6 +246,7 @@ fn create_fallbacks(device: &dyn gpu::Device) -> Result<FallbackGpuResources> {
         mag_filter: gfx::FilterMode::Linear,
         min_filter: gfx::FilterMode::Linear,
         mipmap_filter: gfx::FilterMode::Linear,
+        anisotropy: 1,
         compare: None,
     })?;
     let shadow_sampler = device.sampler_with(gfx::SamplerDesc {
@@ -238,6 +256,7 @@ fn create_fallbacks(device: &dyn gpu::Device) -> Result<FallbackGpuResources> {
         mag_filter: gfx::FilterMode::Linear,
         min_filter: gfx::FilterMode::Linear,
         mipmap_filter: gfx::FilterMode::Nearest,
+        anisotropy: 1,
         compare: Some(gfx::DepthCompare::LessEqual),
     })?;
 
@@ -254,7 +273,8 @@ fn create_fallbacks(device: &dyn gpu::Device) -> Result<FallbackGpuResources> {
 }
 
 fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Result<GpuMesh> {
-    let mut vbytes = Vec::with_capacity(asset.vertices.len() * 48);
+    let mut vbytes =
+        Vec::with_capacity(asset.vertices.len() * crate::fileloader::cooked::MeshVertex::STRIDE);
     for v in &asset.vertices {
         v.write_bytes(&mut vbytes);
     }
@@ -406,6 +426,7 @@ fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Resul
         mag_filter: gfx::FilterMode::Linear,
         min_filter: gfx::FilterMode::Linear,
         mipmap_filter: gfx::FilterMode::Linear,
+        anisotropy: 1,
         compare: None,
     })?;
     Ok(GpuIbl {
@@ -441,7 +462,22 @@ fn upload_material(
     if asset.emissive_texture.is_some() {
         flags |= 1 << 4;
     }
-    let mut bytes = Vec::with_capacity(64);
+    // Keep the original 64-byte prefix for project shaders. New surface
+    // controls occupy the old padding and one trailing UV transform.
+    if asset.alpha_mode == AlphaMode::Blend {
+        flags |= 1 << 5;
+    }
+    if asset.alpha_mode == AlphaMode::Additive {
+        flags |= 1 << 6;
+    }
+    if asset.double_sided {
+        flags |= 1 << 7;
+    }
+    // The clipped reflection depth pass covers opaque and cutout materials.
+    if asset.alpha_mode == AlphaMode::Mask {
+        flags |= 1 << 8;
+    }
+    let mut bytes = Vec::with_capacity(144);
     for f in asset.base_color {
         bytes.extend_from_slice(&f.to_le_bytes());
     }
@@ -449,7 +485,7 @@ fn upload_material(
         asset.emissive_factor[0],
         asset.emissive_factor[1],
         asset.emissive_factor[2],
-        0.0,
+        asset.clearcoat,
     ] {
         bytes.extend_from_slice(&f.to_le_bytes());
     }
@@ -463,9 +499,37 @@ fn upload_material(
         bytes.extend_from_slice(&f.to_le_bytes());
     }
     bytes.extend_from_slice(&flags.to_le_bytes());
-    bytes.extend_from_slice(&0.0_f32.to_le_bytes());
-    bytes.extend_from_slice(&0.0_f32.to_le_bytes());
-    debug_assert_eq!(bytes.len(), 64);
+    for f in [asset.sheen, asset.translucency]
+        .into_iter()
+        .chain(asset.uv_transform)
+    {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    let atlas = asset.emissive_animation;
+    for f in [
+        asset.coat_roughness,
+        atlas.map_or(1., |a| a.columns as f32),
+        atlas.map_or(1., |a| a.rows as f32),
+        atlas.map_or(0., |a| a.fps),
+    ] {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in asset.detail.map_or([0.; 4], |layer| layer.parameters()) {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in asset
+        .transmission
+        .map_or([0.; 4], |layer| layer.parameters())
+    {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in asset
+        .transmission
+        .map_or([0.; 4], |t| [t.lens_radius, t.dispersion, 0., 0.])
+    {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    debug_assert_eq!(bytes.len(), 144);
 
     let uniform_buffer = device.buffer(
         bytes.len() as u64,
@@ -478,13 +542,15 @@ fn upload_material(
         uniform_buffer,
         shader_uid: asset.shader,
         use_base_color_texture: asset.base_color_texture.is_some(),
-        use_alpha_mask: asset.alpha_mode == AlphaMode::Mask,
+        alpha_mode: asset.alpha_mode,
         double_sided: asset.double_sided,
         base_color_tex: asset.base_color_texture,
         normal_tex: asset.normal_texture,
         mr_tex: asset.metallic_roughness_texture,
         occlusion_tex: asset.occlusion_texture,
         emissive_tex: asset.emissive_texture,
+        detail_tex: asset.detail.map(|layer| layer.texture),
+        transmissive: asset.transmission.is_some_and(|layer| layer.amount > 0.),
     })
 }
 
@@ -505,6 +571,16 @@ fn sampler_desc_from(cfg: SamplerConfig) -> gfx::SamplerDesc {
         mag_filter: filt(cfg.mag_filter),
         min_filter: filt(cfg.min_filter),
         mipmap_filter: filt(cfg.mip_filter),
+        // Preserve surface detail at grazing angles without changing nearest
+        // filtering, atlas point sampling, shadow samplers or screen passes.
+        anisotropy: if [cfg.mag_filter, cfg.min_filter, cfg.mip_filter]
+            .iter()
+            .all(|f| *f == FilterMode::Linear)
+        {
+            if cfg!(target_os = "android") { 4 } else { 8 }
+        } else {
+            1
+        },
         compare: None,
     }
 }

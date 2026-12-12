@@ -124,6 +124,14 @@ pub fn create_material_asset(
         alpha_mode: Default::default(),
         alpha_cutoff: 0.5,
         double_sided: false,
+        uv_transform: [1., 1., 0., 0.],
+        sheen: 0.,
+        translucency: 0.,
+        clearcoat: 0.,
+        coat_roughness: 0.22,
+        emissive_animation: None,
+        detail: None,
+        transmission: None,
         base_color_texture: None,
         normal_texture: None,
         metallic_roughness_texture: None,
@@ -294,13 +302,10 @@ pub fn inspect_texture(
     let tex_meta = meta
         .texture
         .ok_or_else(|| Error("missing [texture] section in .meta".into()))?;
-    let cooked = {
-        let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
-        cooker.cook_uid(uid, platform)?
-    };
-    let CookedAsset::Texture(tex) = cooked else {
-        return Err(Error("expected cooked TextureAsset".into()));
-    };
+    // Inspecting a thumbnail must not grow the in-memory directory cache
+    // by a complete uncompressed mip chain for every visited texture.
+    let tex =
+        LazyCooker::new(&mut project.files, &project.registry).preview_texture(uid, platform)?;
     let mip_idx = mip_level.min(tex.mips.len().saturating_sub(1));
     let mip = &tex.mips[mip_idx];
     let preview_rgba = decompress_to_rgba8(&mip.data, mip.width, mip.height, tex.format)?;
@@ -545,6 +550,18 @@ pub fn cook_closure_delta(
     platform: CookPlatform,
     loaded_keys: &mut BTreeMap<AssetUid, String>,
 ) -> Result<BTreeMap<AssetUid, CookedAsset>> {
+    cook_preview_delta(project, roots, platform, loaded_keys, None)
+}
+
+/// When opening a directory, queue leaf textures separately. Their decoded mip
+/// chains may exceed the entire Wasm address space even if the sources fit.
+pub fn cook_preview_delta(
+    project: &mut DirectoryProject,
+    roots: &[AssetUid],
+    platform: CookPlatform,
+    loaded_keys: &mut BTreeMap<AssetUid, String>,
+    mut pending: Option<&mut Vec<AssetUid>>,
+) -> Result<BTreeMap<AssetUid, CookedAsset>> {
     let mut queue: Vec<AssetUid> = Vec::new();
     let mut visited = std::collections::BTreeSet::new();
 
@@ -582,6 +599,14 @@ pub fn cook_closure_delta(
             continue;
         };
         if loaded_keys.get(&uid) == Some(&cur_key) {
+            continue;
+        }
+        if rec.kind == ResourceKind::Texture
+            && !rec.is_builtin
+            && let Some(textures) = pending.as_mut()
+        {
+            textures.push(uid);
+            loaded_keys.insert(uid, cur_key);
             continue;
         }
         let cooked = {

@@ -261,6 +261,7 @@ fn fallback_quad_mesh(
                 normal: *n,
                 tangent: *tan,
                 uv: t,
+                lightmap_uv: [0.; 2],
             });
         }
         let base = fi as u32 * 4;
@@ -382,6 +383,7 @@ pub fn fallback_sphere_mesh() -> MeshAsset {
                 normal: n,
                 tangent: [-sp, 0.0, cp, 1.0],
                 uv: [u, v],
+                lightmap_uv: [0.; 2],
             });
         }
     }

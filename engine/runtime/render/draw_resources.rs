@@ -7,13 +7,21 @@ use super::*;
 pub(super) struct DrawResources {
     uniforms: Vec<Uniform>,
     next_uniform: usize,
-    groups: Vec<Group>,
+    groups: Vec<BindingSlot>,
+    objects: Vec<Vec<BindingSlot>>,
+    next_object: usize,
     next_group: usize,
 }
 
 struct Uniform {
     buffer: gfx::Buffer,
     bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(super) struct BindingSlot {
+    last: Option<Box<Group>>,
+    alternate: Option<Box<Group>>,
 }
 
 struct Group {
@@ -38,6 +46,8 @@ impl DrawResources {
         self.next_uniform = 0;
         self.groups.truncate(self.next_group);
         self.next_group = 0;
+        self.objects.truncate(self.next_object);
+        self.next_object = 0;
     }
 
     pub(super) fn uniform(
@@ -79,17 +89,56 @@ impl DrawResources {
         textures: &[(&'static str, &gfx::TextureView)],
         samplers: &[(&'static str, &gfx::Sampler)],
     ) -> Result<gfx::Bindings> {
-        // A material reload can replace a texture without changing its asset UID.
-        // Compare actual handles (including the layout) and names, never UIDs.
         let i = self.next_group;
         self.next_group += 1;
-        if let Some(group) = self.groups.get(i)
-            && group.layout.same_resource(&pipeline.layout)
-            && same(&group.buffers, buffers, gfx::Buffer::same_resource)
-            && same(&group.views, textures, gfx::TextureView::same_resource)
-            && same(&group.samplers, samplers, gfx::Sampler::same_resource)
-        {
+        if i == self.groups.len() {
+            self.groups.push(BindingSlot::default());
+        }
+        self.groups[i].get(device, pipeline, buffers, textures, samplers)
+    }
+
+    // Reserve an independent row per camera and scene object, including
+    // culled objects. Otherwise every frustum change shifts all following
+    // bindings and creates thousands of descriptors during camera motion.
+    pub(super) fn begin_view(&mut self, count: usize) -> usize {
+        let start = self.next_object;
+        self.next_object += count;
+        if self.objects.len() < self.next_object {
+            self.objects.resize_with(self.next_object, Vec::new);
+        }
+        start
+    }
+
+    pub(super) fn object(&mut self, index: usize, count: usize) -> &mut [BindingSlot] {
+        let row = &mut self.objects[index];
+        row.resize_with(count * 2, BindingSlot::default);
+        row
+    }
+}
+
+impl BindingSlot {
+    pub(super) fn get(
+        &mut self,
+        device: &dyn gpu::Device,
+        pipeline: &Pipeline,
+        buffers: &[(&'static str, &gfx::Buffer)],
+        textures: &[(&'static str, &gfx::TextureView)],
+        samplers: &[(&'static str, &gfx::Sampler)],
+    ) -> Result<gfx::Bindings> {
+        // SSR alternates between two history images even with a still
+        // camera. Validate actual handles because reloads can reuse UIDs.
+        let matches = |group: &Group| {
+            group.layout.same_resource(&pipeline.layout)
+                && same(&group.buffers, buffers, gfx::Buffer::same_resource)
+                && same(&group.views, textures, gfx::TextureView::same_resource)
+                && same(&group.samplers, samplers, gfx::Sampler::same_resource)
+        };
+        if let Some(group) = self.last.as_deref().filter(|group| matches(group)) {
             return Ok(group.bindings.clone());
+        }
+        if self.alternate.as_deref().is_some_and(matches) {
+            std::mem::swap(&mut self.last, &mut self.alternate);
+            return Ok(self.last.as_ref().unwrap().bindings.clone());
         }
         let bindings = bind_by_name(device, pipeline, buffers, textures, samplers)?;
         let current = Group {
@@ -105,11 +154,7 @@ impl DrawResources {
                 .collect(),
             bindings: bindings.clone(),
         };
-        if i == self.groups.len() {
-            self.groups.push(current);
-        } else {
-            self.groups[i] = current;
-        }
+        self.alternate = self.last.replace(Box::new(current));
         Ok(bindings)
     }
 }
@@ -130,6 +175,23 @@ mod tests {
         assert!(!matches(&[("normal", &view)]));
         assert!(!matches(&[]));
         assert!(!matches(&[("albedo", &gfx::TextureView::new(id, 1u32))]));
+    }
+
+    #[test]
+    fn camera_culling_keeps_later_bindings_in_place() {
+        let mut s = DrawResources::default();
+        assert_eq!(s.begin_view(4), 0);
+        assert_eq!(s.begin_view(4), 4);
+        s.object(6, 3);
+        s.finish();
+        s.begin_view(4);
+        s.object(1, 1);
+        let second = s.begin_view(4);
+        assert_eq!(s.objects[second + 2].len(), 6);
+        s.finish();
+        s.begin_view(4);
+        s.finish();
+        assert_eq!(s.objects.len(), 4);
     }
 
     #[test]

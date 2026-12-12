@@ -8,6 +8,7 @@ interface EditorStoreState {
   bridge: EngineBridge | null;
   ready: boolean;
   bootError: string | null;
+  loadingProject: string | null;
   snapshot: EditorStateSnapshot;
   storageLabel: string;
   backendLabel: string;
@@ -75,6 +76,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   bridge: null,
   ready: false,
   bootError: null,
+  loadingProject: null,
   snapshot: EMPTY_SNAPSHOT,
   storageLabel: "OPFS / 内存",
   backendLabel: "WebGPU",

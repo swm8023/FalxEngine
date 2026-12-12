@@ -6,3 +6,10 @@ role = "shadow_depth"
 vertex = "vertex_main"
 cull = "back"
 depth_write = true
+
+[passes.cutout]
+role = "shadow_mask"
+vertex = "vertex_cutout"
+fragment = "cutout"
+cull = "back"
+depth_write = true

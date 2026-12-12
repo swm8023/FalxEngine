@@ -227,8 +227,16 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
             .iter()
             .map(|input| input.location)
             .collect::<Vec<_>>(),
-        [0, 1, 2, 3]
+        [0, 1, 2, 3, 4]
     );
+    for name in ["detail_texture", "lightmap", "screen_ao", "planar_color"] {
+        assert!(
+            variant
+                .bindings
+                .iter()
+                .any(|b| b.name == name && b.kind == BindingKind::Texture2D)
+        );
+    }
     assert!(variant.stages[0].constants.is_empty());
     assert_eq!(
         variant.stages[1].constants,
@@ -333,7 +341,8 @@ fn native_builtins(target: ShaderTarget) {
         ShaderRequest::new("tone-map.shader.toml"),
     ];
     let library = build_assets(workspace_root(), &sources, &requests, target).unwrap();
-    assert_eq!(library.variants.len(), 6);
+    // Both opaque and cutout shadow pipelines are required.
+    assert_eq!(library.variants.len(), 7);
     assert!(library.sources.is_empty());
     for stage in library.variants.iter().flat_map(|variant| &variant.stages) {
         assert!(stage.constants.is_empty());
@@ -370,23 +379,32 @@ fn post_processing_library(target: ShaderTarget) {
     )
     .unwrap();
     for role in [
+        "opaque_snapshot",
         "post_ao",
         "post_denoise",
+        "post_exterior",
+        "post_scatter",
+        "post_fog",
+        "post_dust",
         "post_taa",
         "post_histogram",
         "post_adapt",
+        "post_lens",
+        "post_bokeh",
         "post_dof",
         "post_motion",
         "post_bright",
         "post_down",
         "post_up",
+        "post_moments",
+        "post_guided",
         "post_color",
         "post_final",
     ] {
         let pass = library.variants.iter().find(|v| v.role == role).unwrap();
         assert_eq!(pass.stages.len(), 2);
         if let Some(params) = pass.bindings.iter().find(|b| b.name == "post") {
-            assert_eq!(params.minimum_size, Some(464), "{role} uniform layout");
+            assert_eq!(params.minimum_size, Some(720), "{role} uniform layout");
         }
     }
 }

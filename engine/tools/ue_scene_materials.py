@@ -72,21 +72,41 @@ def _normal(image):
     return Image.fromarray(np.rint((xyz + 1) * 127.5).astype(np.uint8))
 
 
-def _texture(raw, folder, rel, role, adjustment, repeat):
+def _texture(raw, folder, rel, role, adjustment, repeat, high_quality=False):
     source = raw / rel
     if not source.is_file():
         print(f"Missing UE texture: {rel}")
         return None
-    uid = _uid(f"texture/{role}/{rel}/{adjustment}/{repeat}")
+    key = f"texture/{role}/{rel}/{adjustment}/{repeat}"
+    if high_quality:
+        key += "/hq"
+    uid = _uid(key)
     path = folder / f"{_slug(source.stem)}_{role}_{uid[:8]}.png"
-    srgb = role in ("base", "emissive")
+    srgb = role in ("base", "emissive", "stained_glass", "pane")
     size = 512 if srgb else 256
     if re.search(r"floor|wall|ceiling|carpet|painting|painter|fireplace", source.stem, re.I):
         size *= 2
     with Image.open(source) as original:
         image = (original.getchannel("A").convert("RGB") if role == "emission_mask"
                  else original.convert("RGB"))
-        image.thumbnail((size // repeat, size // repeat), Image.Resampling.LANCZOS)
+        if high_quality:
+            size = max(original.size) * repeat
+        else:
+            image.thumbnail((size // repeat, size // repeat), Image.Resampling.LANCZOS)
+        if role == "stained_glass":
+            # The leaded dome occupies one quadrant of the shared lamp atlas.
+            # Keep emission off the metal foot, fabric and the shade's rim.
+            w, h = image.size
+            y, x = np.ogrid[:h, :w]
+            x, y = (x+.5)/w, (y+.5)/h
+            r = np.hypot(x-.88, y-.837)
+            keep = (r < .325) & (r > .102) & (y > .496) & (x < .977)
+            image = Image.fromarray(np.where(keep[:, :, None], np.asarray(image), np.uint8(0)))
+        if role == "pane":
+            # The normal glass parent stores its opacity variation in mix.B.
+            with Image.open(raw / adjustment) as mix:
+                alpha = mix.getchannel("B").resize(image.size, Image.Resampling.LANCZOS)
+                image.putalpha(alpha.point(lambda x: 43 + .54*x))
         if role == "base" and adjustment:
             # Falx clamps the uniform to one. Bake only the excess UE tint
             # in linear light so brighter variants keep their relative value.
@@ -114,8 +134,11 @@ def _texture(raw, folder, rel, role, adjustment, repeat):
         image = Image.fromarray(np.tile(np.asarray(image), (repeat, repeat, 1)))
     image.save(path, compress_level=2)
 
-    # Lit reads XYZ even on GPUs sampling BC directly. Keep blue for normals.
+    # Two independently compressed channels retain slopes better than a
+    # single shared line in RGB. Lit reconstructs the missing normal Z.
     suffix = "_srgb" if srgb else ""
+    pc = "bc5_rg_unorm" if high_quality and role == "normal" else f"bc7_rgba_unorm{suffix}"
+    web = f"rgba8_unorm{suffix}" if high_quality else f"bc3_rgba_unorm{suffix}"
     meta = f"""uid = "{uid}"
 importer_version = 1
 kind = "texture"
@@ -128,25 +151,25 @@ max_size = {size}
 [texture.platforms.android]
 format = "astc4x4_unorm{suffix}"
 [texture.platforms.pc]
-format = "bc7_rgba_unorm{suffix}"
+format = "{pc}"
 [texture.platforms.web]
-format = "bc3_rgba_unorm{suffix}"
+format = "{web}"
 """
-    path.with_suffix(".png.meta").write_text(meta, encoding="utf-8")
+    Path(str(path)+".meta").write_text(meta, encoding="utf-8")
     return uid
 
 
-def _material(uid, info, slots):
+def _material(uid, info, slots, properties=None):
     scalars = _params(info, "scalars")
     vectors = _params(info, "vectors")
     blend = str(info.get("blend", "")).lower()
     family = str(info.get("parent", "")).lower()
     mask = "masked" in blend or "masked" in family
-    # Lit has no alpha blending. Keep the slot and its data, avoiding opaque
-    # glass and additive billboard quads that would cover the room.
+    # Default to the original migration's cutouts. Profiles can opt in to
+    # real blending for glass or replace additive billboards with lights.
     transparent = any(term in blend for term in ("translucent", "additive", "modulate"))
     # Use the existing painted glass maps to approximate backlit frosted
-    # panes and lamp shades. Lit doesn't support blending or refraction.
+    # panes and lamp shades when no custom profile is supplied.
     pane = transparent and "glass_withnormal" in family and bool(slots.get("base"))
     shade = transparent and ("glasswithmatcap" in family or "glasswodistort" in family)
     transparent = transparent and not (shade or pane)
@@ -187,10 +210,21 @@ def _material(uid, info, slots):
         occlusion_texture=orm,
         emissive_texture=slots.get("base") if shade or pane else slots.get("emissive"),
     )
-    return "".join(f"{k} = {json.dumps(v, allow_nan=False)}\n" for k, v in fields.items() if v is not None)
+    if properties:
+        fields.update(properties)
+    # TOML tables must follow all top-level material fields.
+    def entries(values):
+        return "".join(
+            f"{k} = {json.dumps(v, allow_nan=False)}\n" for k, v in values.items()
+            if v is not None and not isinstance(v, dict)
+        )
+
+    return entries(fields) + "".join(
+        f"\n[{name}]\n{entries(values)}" for name, values in fields.items() if isinstance(values, dict)
+    )
 
 
-def convert_materials(raw: Path, assets: Path, materials: dict) -> dict[str, str]:
+def convert_materials(raw: Path, assets: Path, materials: dict, *, profiles=None) -> dict[str, str]:
     """Write the project's materials and textures. Return UE object path -> material UID."""
     folder = assets / "materials"
     textures = assets / "textures"
@@ -199,14 +233,17 @@ def convert_materials(raw: Path, assets: Path, materials: dict) -> dict[str, str
     recipes = {}
     for key, info in materials.items():
         slots = recipes[key] = {}
-        # Falx Lit only takes UV0. Bake simple integer tiling for shared
-        # geometry used with different material-instance UV scales.
+        profile = (profiles or {}).get(key, {})
+        # Preserve the legacy export when no runtime UV transform is requested.
         u, v, x, y = _params(info, "vectors").get("uvtransformparms", (1, 1, 0, 0))
         if "glass_withnormal" in info.get("parent", "").lower():
             params = _params(info, "scalars")
             u, v = params.get("repeatu", u), params.get("repeatv", v)
         repeat = int(u) if u == v == int(u) and 1 <= u <= 16 and x == y == 0 else 1
-        for role, rel in _texture_sources(info).items():
+        if "uv_transform" in profile.get("properties", {}):
+            repeat = 1
+        sources = _texture_sources(info)
+        for role, rel in sources.items():
             if not rel:
                 continue
             encoding, adjustment = role, None
@@ -221,10 +258,16 @@ def convert_materials(raw: Path, assets: Path, materials: dict) -> dict[str, str
                 params = _params(info, "scalars")
                 adjustment = (_unit(_get(params, "roughnessmin", "minroughness", default=0)),
                               _unit(_get(params, "roughnessmax", "maxroughness", default=1)))
-            slots[role] = (rel, encoding, adjustment, repeat)
+                adjustment = profile.get("roughness_range", adjustment)
+            if role == "base" and profile.get("pane") and sources["orm"]:
+                encoding, adjustment = "pane", sources["orm"]
+            slots[role] = (rel, encoding, adjustment, repeat, profile.get("high_quality", False))
+        if profile.get("stained_glass") and "base" in slots:
+            base = slots["base"]
+            slots["emissive"] = (base[0], "stained_glass", None, repeat, *base[4:])
         # The ceiling fixture stores its lamp mask in the ORM alpha channel.
         if info["name"] == "MI_Beckland_FlowerShop01a_Light01a" and "orm" in slots:
-            slots["emissive"] = (slots["orm"][0], "emission_mask", None, repeat)
+            slots["emissive"] = (slots["orm"][0], "emission_mask", None, repeat, *slots["orm"][4:])
     # Decode shared sources once per unique output. Bound concurrent full-size
     # images even on a build machine with dozens of cores.
     unique = dict.fromkeys(r for slots in recipes.values() for r in slots.values())
@@ -235,5 +278,6 @@ def convert_materials(raw: Path, assets: Path, materials: dict) -> dict[str, str
         uid = result[key] = _uid("material/" + key)
         slots = {role: futures[r].result() for role, r in recipes[key].items()}
         path = folder / f"{_slug(info['name'])}_{uid[:8]}.material.toml"
-        path.write_text(_material(uid, info, slots), encoding="utf-8")
+        props = (profiles or {}).get(key, {}).get("properties")
+        path.write_text(_material(uid, info, slots, props), encoding="utf-8")
     return result

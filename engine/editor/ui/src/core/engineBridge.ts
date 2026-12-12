@@ -7,6 +7,7 @@ import type {
   TextureInspection,
   TextureMetaData,
   ThumbnailIndexMap,
+  ViewPose,
 } from "./types";
 
 export interface HttpOpenOptions {
@@ -39,6 +40,7 @@ export interface EngineBridge {
   undo(): void;
   redo(): void;
   switchScene(sceneUid: string): void;
+  previewCamera?(pose: ViewPose, cut: boolean): void;
   setPostProcess(value: PostProcessSettings, commit: boolean): void;
   setPostProcessBypass(bypass: boolean): void;
   postProcessWarning(): string | null;
@@ -58,6 +60,7 @@ export interface EngineBridge {
   setVisibility(id: number, visible: boolean): void;
   setEntityMaterial(id: number, slot: number, matUid: string): void;
   setEntityShadows(id: number, cast: boolean, receive: boolean): void;
+  setReflectionPlane(id: number, plane: [number, number, number, number] | null): void;
   setEntityLight(id: number, light: unknown): void;
   setEntityEnvironment(id: number, env: unknown): void;
   setEntityAnimator(id: number, anim: unknown | null): void;

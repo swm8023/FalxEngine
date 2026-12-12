@@ -1,0 +1,12 @@
+{
+  "width": 4096,
+  "height": 2048,
+  "threads": 8,
+  "samples": 256,
+  "threshold": 0.005,
+  "lamps": 1.08,
+  "mantel": 63,
+  "curtain": 8.8,
+  "table": 25,
+  "skypower": 0.95
+}

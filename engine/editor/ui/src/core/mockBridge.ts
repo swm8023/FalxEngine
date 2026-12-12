@@ -91,7 +91,7 @@ export class MockEngineBridge implements EngineBridge {
       id: 1, parent: null, name: "Sun Light", visible: true,
       position: [0, 6, 0], rotation: [-0.85, 0.55, 0], scale: [1, 1, 1],
       mesh_renderer: null, camera: null, environment: null, animator: null,
-      light: { kind: "Directional", color: [1, 0.96, 0.9], intensity: 3.4, range: 30, inner_cone: 0.4, outer_cone: 0.6, cast_shadow: true, shadow_bias: 0.0025 },
+      light: { kind: "directional", color: [1, 0.96, 0.9], intensity: 3.4, range: 30, inner_cone: 0.4, outer_cone: 0.6, cast_shadow: true, source_radius: 0, rect_size: [1, 1], baked_diffuse: 0, flicker: 0, shadow_bias: 0.0025 },
     },
     {
       id: 2, parent: null, name: "Environment", visible: true,
@@ -146,10 +146,10 @@ export class MockEngineBridge implements EngineBridge {
   ];
 
   private materials = new Map<string, MaterialData>([
-    ["00000000-0000-4000-8000-000000000003", { uid: "00000000-0000-4000-8000-000000000003", shader: "lit", base_color: [0.55, 0.58, 0.62, 1], emissive_factor: [0, 0, 0], metallic: 0.08, roughness: 0.76, normal_scale: 1.0, occlusion_strength: 1.0, alpha_mode: "Opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: "00000000-0000-4000-8000-000000000007", normal_texture: "00000000-0000-4000-8000-000000000008", metallic_roughness_texture: "00000000-0000-4000-8000-000000000009", occlusion_texture: null, emissive_texture: null }],
-    ["00000000-0000-4000-8000-000000000004", { uid: "00000000-0000-4000-8000-000000000004", shader: "lit", base_color: [0.91, 0.72, 0.33, 1], emissive_factor: [0, 0, 0], metallic: 0.94, roughness: 0.18, normal_scale: 1.0, occlusion_strength: 1.0, alpha_mode: "Opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: null }],
-    ["00000000-0000-4000-8000-000000000005", { uid: "00000000-0000-4000-8000-000000000005", shader: "lit", base_color: [0.23, 0.26, 0.31, 1], emissive_factor: [0, 0, 0], metallic: 0.04, roughness: 0.82, normal_scale: 1.0, occlusion_strength: 1.0, alpha_mode: "Opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: null }],
-    ["00000000-0000-4000-8000-000000000006", { uid: "00000000-0000-4000-8000-000000000006", shader: "lit", base_color: [0.23, 0.51, 0.96, 1], emissive_factor: [0.22, 0.74, 0.97], metallic: 0.2, roughness: 0.26, normal_scale: 1.0, occlusion_strength: 1.0, alpha_mode: "Opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: "00000000-0000-4000-8000-000000000010" }],
+    ["00000000-0000-4000-8000-000000000003", { uid: "00000000-0000-4000-8000-000000000003", shader: "lit", base_color: [0.55, 0.58, 0.62, 1], emissive_factor: [0, 0, 0], metallic: 0.08, roughness: 0.76, normal_scale: 1.0, occlusion_strength: 1.0, uv_transform: [1, 1, 0, 0], sheen: 0, translucency: 0, clearcoat: 0, coat_roughness: 0.22, alpha_mode: "opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: "00000000-0000-4000-8000-000000000007", normal_texture: "00000000-0000-4000-8000-000000000008", metallic_roughness_texture: "00000000-0000-4000-8000-000000000009", occlusion_texture: null, emissive_texture: null }],
+    ["00000000-0000-4000-8000-000000000004", { uid: "00000000-0000-4000-8000-000000000004", shader: "lit", base_color: [0.91, 0.72, 0.33, 1], emissive_factor: [0, 0, 0], metallic: 0.94, roughness: 0.18, normal_scale: 1.0, occlusion_strength: 1.0, uv_transform: [1, 1, 0, 0], sheen: 0, translucency: 0, clearcoat: 0, coat_roughness: 0.22, alpha_mode: "opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: null }],
+    ["00000000-0000-4000-8000-000000000005", { uid: "00000000-0000-4000-8000-000000000005", shader: "lit", base_color: [0.23, 0.26, 0.31, 1], emissive_factor: [0, 0, 0], metallic: 0.04, roughness: 0.82, normal_scale: 1.0, occlusion_strength: 1.0, uv_transform: [1, 1, 0, 0], sheen: 0, translucency: 0, clearcoat: 0, coat_roughness: 0.22, alpha_mode: "opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: null }],
+    ["00000000-0000-4000-8000-000000000006", { uid: "00000000-0000-4000-8000-000000000006", shader: "lit", base_color: [0.23, 0.51, 0.96, 1], emissive_factor: [0.22, 0.74, 0.97], metallic: 0.2, roughness: 0.26, normal_scale: 1.0, occlusion_strength: 1.0, uv_transform: [1, 1, 0, 0], sheen: 0, translucency: 0, clearcoat: 0, coat_roughness: 0.22, alpha_mode: "opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: "00000000-0000-4000-8000-000000000010" }],
   ]);
 
   private texMetas = new Map<string, TextureMetaData>();
@@ -366,14 +366,14 @@ export class MockEngineBridge implements EngineBridge {
       };
     } else if (kind.endsWith("_light")) {
       entity.light = {
-        kind: kind === "directional_light" ? "Directional" : kind === "spot_light" ? "Spot" : "Point",
+        kind: kind === "directional_light" ? "directional" : kind === "spot_light" ? "spot" : "point",
         color: [1, 0.94, 0.85],
         intensity: 4,
         range: 15,
         inner_cone: 0.4,
         outer_cone: 0.6,
         cast_shadow: kind === "directional_light",
-        shadow_bias: 0.002,
+        source_radius: 0, rect_size: [1, 1], baked_diffuse: 0, flicker: 0, shadow_bias: 0.002,
       };
     }
     this.entities.push(entity);
@@ -466,6 +466,13 @@ export class MockEngineBridge implements EngineBridge {
     e.mesh_renderer.receive_shadow = receive;
   }
 
+  setReflectionPlane(id: number, plane: [number, number, number, number] | null): void {
+    const mesh = this.entities.find(e => e.id === id)?.mesh_renderer;
+    if (!mesh) return;
+    this.pushUndo();
+    mesh.reflection_plane = plane ?? undefined;
+  }
+
   setEntityLight(id: number, light: unknown): void {
     const e = this.entities.find((x) => x.id === id);
     if (!e) return;
@@ -523,7 +530,7 @@ export class MockEngineBridge implements EngineBridge {
     this.materials.set(uid, {
       uid, shader: "lit", base_color: [0.78, 0.52, 0.34, 1], emissive_factor: [0, 0, 0],
       metallic: 0.75, roughness: 0.3, normal_scale: 1, occlusion_strength: 1,
-      alpha_mode: "Opaque", alpha_cutoff: 0.5, double_sided: false,
+      uv_transform: [1, 1, 0, 0], sheen: 0, translucency: 0, clearcoat: 0, coat_roughness: 0.22, alpha_mode: "opaque", alpha_cutoff: 0.5, double_sided: false,
       base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: null,
     });
     this.dirty = true;

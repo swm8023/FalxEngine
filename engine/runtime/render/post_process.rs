@@ -20,6 +20,29 @@ pub struct PostProcessSettings {
     pub ao_strength: f32,
     pub ao_radius: f32,
     pub ao_full_res: bool,
+    /// Reflection ray length is in scene metres. Outside the current camera
+    /// the local probe and analytical emitters retain full weight.
+    pub ssr: bool,
+    pub ssr_strength: f32,
+    pub ssr_distance: f32,
+    /// Shadowed single scattering, computed before temporal reconstruction.
+    pub fog: bool,
+    pub fog_density: f32,
+    pub fog_color: [f32; 3],
+    pub fog_anisotropy: f32,
+    pub fog_sun: f32,
+    pub fog_distance: f32,
+    /// Scattered sunlight from individual airborne dust grains. Zero skips the draw.
+    pub dust_intensity: f32,
+    /// Extinction outdoors, starting at the local reflection volume boundary.
+    pub exterior_density: f32,
+    pub exterior_color: [f32; 3],
+    pub filmic: bool,
+    pub local_exposure: bool,
+    pub highlight_contrast: f32,
+    pub shadow_contrast: f32,
+    pub local_detail: f32,
+    pub local_radius: f32,
     pub exposure_mode: ExposureMode,
     pub exposure_ev: f32,
     pub low_percent: f32,
@@ -77,6 +100,24 @@ impl Default for PostProcessSettings {
             ao_strength: 0.65,
             ao_radius: 0.5,
             ao_full_res: false,
+            ssr: false,
+            ssr_strength: 1.,
+            ssr_distance: 5.,
+            fog: false,
+            fog_density: 0.01,
+            fog_color: [0.27, 0.30, 0.35],
+            fog_anisotropy: 0.4,
+            fog_sun: 1.0,
+            fog_distance: 40.0,
+            dust_intensity: 0.0,
+            exterior_density: 0.,
+            exterior_color: [0.75, 1.0, 1.35],
+            filmic: false,
+            local_exposure: false,
+            highlight_contrast: 0.8,
+            shadow_contrast: 0.85,
+            local_detail: 1.,
+            local_radius: 4.,
             exposure_mode: ExposureMode::Camera,
             exposure_ev: 0.,
             low_percent: 10.,
@@ -131,6 +172,10 @@ impl PostProcessSettings {
     pub fn enabled(&self) -> bool {
         self.taa
             || self.ao
+            || self.ssr
+            || self.fog
+            || self.filmic
+            || self.local_exposure
             || self.exposure_mode != ExposureMode::Camera
             || self.bloom
             || self.dof
@@ -162,7 +207,19 @@ impl PostProcessSettings {
         check!(history_weight, 0., 0.98);
         check!(ao_strength, 0., 1.);
         check!(ao_radius, 0.01, 10.);
+        check!(ssr_strength, 0., 1.);
+        check!(ssr_distance, 0.1, 50.);
+        check!(fog_density, 0., 1.);
+        check!(fog_anisotropy, -0.9, 0.9);
+        check!(fog_sun, 0., 10.);
+        check!(fog_distance, 0.1, 1000.);
+        check!(dust_intensity, 0., 10.);
+        check!(exterior_density, 0., 4.);
         check!(exposure_ev, -16., 16.);
+        check!(highlight_contrast, 0., 1.5);
+        check!(shadow_contrast, 0., 1.5);
+        check!(local_detail, 0., 2.);
+        check!(local_radius, 0.1, 25.);
         check!(low_percent, 0., 100.);
         check!(high_percent, 0., 100.);
         check!(min_ev, -16., 16.);
@@ -192,6 +249,8 @@ impl PostProcessSettings {
         check!(sharpen_strength, 0., 4.);
         check!(sharpen_limit, 0., 1.);
         for (field, values, lo, hi) in [
+            ("fog_color", &self.fog_color[..], 0., 16.),
+            ("exterior_color", &self.exterior_color[..], 0., 16.),
             ("flare_tint", &self.flare_tint[..], 0., 4.),
             ("saturation", &self.saturation[..], 0., 4.),
             ("contrast", &self.contrast[..], 0., 4.),
