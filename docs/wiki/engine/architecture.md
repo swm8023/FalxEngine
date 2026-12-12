@@ -47,6 +47,18 @@ flowchart LR
 2. **代码与运行时按 Package Path 加载**：如 `/assets/arts/hero.body`（点号标识多子资产）；`AssetRegistry` 将 Package Path 映射至 `AssetUid`，运行时仅从 Cooked 存储（`.falx/cache/<platform>/` 或 `.fpak` v3）加载，永不直接读取原始源文件。
 3. **按平台懒压缩**：`.meta` 维护 `pc` / `android` / `web` 三端压缩规则（如 PC Albedo 用 BC7、Normal 用 BC5、AO 用 BC4，Android 用 ASTC 4x4/6x6，Web 用 RGBA8/RGBA16F）。`LazyCooker` 以 `SHA-256(source + platform_rule + cook_version)` 为缓存键，修改某平台规则仅失效该平台缓存。
 
+### 从 UE 关卡生成大学办公室本地示例
+
+用与 C7 项目版本匹配的 `UnrealEditor-Cmd` 打开本地 `.uproject`，通过 `-run=pythonscript -script=<ue_export_office.py 的绝对路径> -nop4 -unattended -NullRHI` 运行[关卡导出脚本](../../../engine/tools/ue_export_office.py)。脚本读取主关卡和已加载的子关卡，将网格、组件世界变换、实例、材质覆盖、贴图和灯光导出到 `build/office-raw/`，不保存 UE 资产。
+
+导入需要 Python 3.11 及以上版本、Pillow 和 NumPy。在仓库根目录运行 `python engine/tools/ue_import_office.py`，然后用 Falx 编辑器打开 `examples/college-office/`。再次运行导入脚本会重建示例，手动编辑前请另存工程。Git 忽略这两个目录，美术资产只保留在本机。
+
+[导入脚本](../../../engine/tools/ue_import_office.py)按 glTF 坐标约定交换 Y、Z 轴，将 UE 的长度单位从厘米换算为米。脚本将静态网格和实例化组件展开为可编辑实体，实体共享网格资源，只使用 LOD0 对应的材质槽。若贴图导出失败，先核对 `scene.json` 中的错误和 LOD0 引用。导入器允许跳过未使用的远景替身贴图。若缺少当前使用的资源，导入会中止。
+
+[材质转换脚本](../../../engine/tools/ue_scene_materials.py)将常见 UE 参数映射到内置 Lit 的贴图和标量参数。窗玻璃使用不透明背光材质。场景沿用 UE 方向光的朝向和最多 8 盏局部灯的位置，用宽角聚光灯近似矩形灯。导入器用房间的 HDR 环境贴图和[地面静态遮蔽](../../../engine/tools/ue_office_occlusion.py)近似间接光。若未导出 HDR，脚本会生成简化的室内环境贴图。大幅移动家具后，应重新烘焙遮蔽，或移除地板和地毯的接触遮蔽贴图。场景未直接移植 Lumen、粒子系统、体积雾和后处理。
+
+`cameras.json` 保存四个对拍机位。导入时用 `--camera angle|fireplace|window|wide` 选择入口相机。对拍采用 16∶9 画幅和 80° 水平视场角。
+
 ## `.fpak` v3 容器与多包挂载
 
 `engine/runtime/fileloader/mount.rs` 定义统一的小端二进制 `.fpak` v3 容器（魔数 `FLXPACK1`，版本 `3`，目标标识 `1=Web / 2=DX12 / 3=Android / 4=PC Vulkan`），同时包含 Package Path -> `AssetUid` 表与 `AssetUid` -> 偏移/长度/类型/依赖表。
