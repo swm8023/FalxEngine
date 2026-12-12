@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { useEditorStore } from "@/core/editorStore";
 import { countEffects } from "@/core/postProcess";
 import { useWorkbenchStore } from "@/core/workbenchStore";
+import { PreviewViews } from "./PreviewViews";
 import { TextureEditorView } from "./TextureEditorView";
 import type { ModelInspection } from "@/core/types";
 
@@ -14,6 +15,8 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     bridge,
     ready,
     bootError,
+    loadingProject,
+    projectEpoch,
     snapshot,
     backendLabel,
     tabs,
@@ -43,6 +46,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
   }, [activeTab.kind, activeTab.uid, bridge]);
 
   const isMock = bridge?.mode === "mock";
+  const [renderScale, setRenderScale] = useState("auto");
 
   return (
     <>
@@ -73,6 +77,16 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           ))}
         </div>
         <div className="tabbar-meta">
+          {!isMock && activeTab.kind !== "texture" && (
+            <select id="viewport-scale" value={renderScale} aria-label="视口渲染比例"
+              title="自动采用项目推荐精度。更高比例会增加显存占用和渲染时间。"
+              onChange={e => setRenderScale(e.target.value)}>
+              <option value="auto">画质 · 自动</option>
+              <option value="1">原生 100%</option>
+              <option value="1.5">超采样 150%</option>
+              <option value="2">超采样 200%</option>
+            </select>
+          )}
           <span id="frame-stats" className={isMock ? "mock-badge" : "live-badge"}>
             {backendLabel}
           </span>
@@ -85,9 +99,10 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           className="viewport-wrap"
           hidden={activeTab.kind === "texture"}
         >
-          <canvas id="viewport" ref={canvasRef} className="viewport-canvas" aria-label="场景视口" />
-          <div id="loading" className="loading-overlay" role="status" hidden={ready && !bootError}>
-            {bootError ? `初始化失败: ${bootError}` : "正在初始化 WebGPU…"}
+          <canvas id="viewport" tabIndex={-1} ref={canvasRef} className="viewport-canvas"
+            data-render-scale={renderScale} aria-label="场景视口" />
+          <div id="loading" className="loading-overlay" role="status" hidden={ready && !bootError && !loadingProject}>
+            {bootError ? `初始化失败: ${bootError}` : loadingProject || "正在初始化 WebGPU…"}
           </div>
 
           <div className="vp-hud-tl">
@@ -163,6 +178,10 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           </div>
 
           <div className="vp-hud-tr">
+            {bridge && ready && activeTab.kind === "scene" && (
+              <PreviewViews key={projectEpoch + ":" + snapshot.activeScene} bridge={bridge}
+                scene={snapshot.activeScene} canvasRef={canvasRef} />
+            )}
             {focusMode && (
               <button
                 id="btn-exit-focus"

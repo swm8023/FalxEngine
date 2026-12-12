@@ -59,6 +59,23 @@ flowchart LR
 
 `cameras.json` 保存四个对拍机位。导入时用 `--camera angle|fireplace|window|wide` 选择入口相机。对拍采用 16∶9 画幅和 80° 水平视场角。
 
+### 大学办公室的高画质编辑器预览
+
+[高画质导入器](../../../engine/tools/ue_office_cinematic.py)使用相同的 UE 导出数据生成独立工程。通过“打开目录”选择包含 `project.toml` 的输出目录即可编辑。也可以将该目录置于编辑器静态站点下并命名为 `office`，访问 `/?preview=office&screen=1` 直接进入沉浸预览。HTTP 只读预览可另存，按 Esc 回到工作台。机位、镜头轨迹和画幅写入 `settings/views.json`，相机预览不改写场景。渲染设置保存在 `settings/render.toml`。
+
+项目使用烘焙间接光、室内 HDR 反射探针和实时直射光。平面反射、透明折射、太阳光束、点光源软阴影与后处理随视角更新。移动物体会使它自身的光照贴图失效，还原变换后恢复。其他表面上的间接光和反射探针保持静态，改变布局或主光照后需要重新烘焙。
+
+在具有源素材的工作树内，可按以下步骤重建。高清贴图目录 `build/office-film/detail` 和 UE 美术资源仅保存在本机。没有高清贴图时，去掉两处 `--detail`，只用全屋烘焙和探针。示例使用 Blender 5 的 Cycles，支持的 GPU 可追加 `--device OPTIX`。
+
+```powershell
+python -B engine/tools/ue_office_cinematic.py --prepare --work build/studio/input --heat build/studio/heat --detail build/office-film/detail
+blender --background --factory-startup --python-exit-code 1 --python engine/tools/ue_office_cycles.py -- bake --work build/studio/input --out build/studio/room --heat build/studio/heat --config engine/tools/ue_office_quality.json
+blender --background --factory-startup --python-exit-code 1 --python engine/tools/ue_office_cycles.py -- probe --work build/studio/input --out build/studio/probe --heat build/studio/heat --config engine/tools/ue_office_probe.json
+python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe build/studio/probe/room.hdr --heat build/studio/heat --detail build/office-film/detail --output build/studio/office
+```
+
+近景增强烘焙沿用同一个输入，分别以 `ue_office_close.json` 和 `ue_office_botany.json` 为配置执行 `bake`，每次指定不同的输出目录。最后一条命令追加两组 `--close-bake <目录>` 即可覆盖对应物件。要对拍离线渲染，使用同一脚本的 `reference --views room hearth`，并指定相同的输入和独立输出目录。
+
 ## `.fpak` v3 容器与多包挂载
 
 `engine/runtime/fileloader/mount.rs` 定义统一的小端二进制 `.fpak` v3 容器（魔数 `FLXPACK1`，版本 `3`，目标标识 `1=Web / 2=DX12 / 3=Android / 4=PC Vulkan`），同时包含 Package Path -> `AssetUid` 表与 `AssetUid` -> 偏移/长度/类型/依赖表。

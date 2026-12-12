@@ -10,6 +10,8 @@ type Size = [u32; 2];
 type Name = &'static str;
 const DEPTH_NAME: Name = "depth_tex";
 const VELOCITY: Name = "velocity";
+// Two samples per world cell in the 16³ neighbourhood in dust_vertex.
+pub(super) const DUST_INSTANCES: u32 = 2 * 16 * 16 * 16;
 
 struct Step {
     role: Name,
@@ -18,10 +20,28 @@ struct Step {
     inputs: Vec<(Name, Name)>,
 }
 
+impl Step {
+    // Physical slots shared only along strict dependency chains. Visibility
+    // and the filtered AO are consumed before the scene reaches fog/colour.
+    // The half-resolution chain runs in order: scatter -> fog -> lens ->
+    // bokeh -> DOF -> bright -> glow. Never alias a history texture.
+    fn slot(&self, view_size: Size) -> Name {
+        match self.dst {
+            "visibility" if self.size == view_size => "fog",
+            "screen_ao" => "display",
+            "scatter" | "lens" => "bright",
+            "bokeh" => "glow",
+            name => name,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Plan {
     steps: Vec<Step>,
     geometry: Option<Name>,
+    dust: bool,
+    exterior: bool,
 }
 
 fn half(size: Size) -> Size {
@@ -34,8 +54,8 @@ impl Plan {
         if !s.enabled() {
             return plan;
         }
-        let velocity = s.taa || s.motion_blur;
-        if velocity || s.ao || s.dof {
+        let velocity = s.taa || s.motion_blur || s.ssr;
+        if velocity || s.ao || s.dof || s.fog {
             plan.geometry = Some(if velocity { "velocity" } else { "pre_depth" });
         }
         let mut add = |role, dst, size, inputs: &[(Name, Name)]| {
@@ -63,7 +83,25 @@ impl Plan {
             );
         }
         let mut src = "scene";
-        if s.taa {
+        if s.fog {
+            add(
+                "post_scatter",
+                "scatter",
+                half(size),
+                &[depth, ("sun_depth", "shadow")],
+            );
+            plan.exterior = s.exterior_density > 0.;
+            plan.dust = s.dust_intensity > 0. && s.fog_sun > 0.;
+            let mut inputs = vec![("src", src), ("aux", "scatter"), depth];
+            if plan.dust {
+                inputs.push(("sun_depth", "shadow"));
+            }
+            add("post_fog", "fog", size, &inputs);
+            src = "fog";
+        }
+        // SSR also needs last frame's linear scene colour and matching
+        // linear depth. Without TAA the resolve only writes that pair.
+        if s.taa || s.ssr {
             add(
                 "post_taa",
                 "taa",
@@ -82,7 +120,14 @@ impl Plan {
             );
         }
         if s.dof {
-            add("post_dof", "focused", size, &[("src", src), depth]);
+            add("post_lens", "lens", half(size), &[("src", src), depth]);
+            add("post_bokeh", "bokeh", half(size), &[("src", "lens")]);
+            add(
+                "post_dof",
+                "focused",
+                size,
+                &[("src", src), ("aux", "bokeh"), depth],
+            );
             src = "focused";
         }
         if s.motion_blur {
@@ -99,11 +144,21 @@ impl Plan {
             add("post_up", "up", q, &[("src", "eighth"), ("aux", "quarter")]);
             add("post_up", "glow", h, &[("src", "up"), ("aux", "bright")]);
         }
+        if s.local_exposure {
+            let quarter = half(half(size));
+            add("post_moments", "moments", quarter, &[("src", src), gain]);
+            add(
+                "post_guided",
+                "guided",
+                half(quarter),
+                &[("src", "moments")],
+            );
+        }
         add(
             "post_color",
             "display",
             size,
-            &[("src", src), gain, ("glow", "glow")],
+            &[("src", src), gain, ("glow", "glow"), ("aux", "guided")],
         );
         add("post_final", "output", size, &[("src", "display")]);
         plan
@@ -118,6 +173,12 @@ impl Plan {
             for both in [false, true] {
                 keys.insert(key(shaders, role, SCENE_COLOR, both)?);
             }
+        }
+        if self.exterior {
+            keys.insert(key(shaders, "post_exterior", SCENE_COLOR, false)?);
+        }
+        if self.dust {
+            keys.insert(key(shaders, "post_dust", SCENE_COLOR, false)?);
         }
         for step in &self.steps {
             keys.insert(key(
@@ -149,8 +210,14 @@ fn key(
         .ok_or_else(|| Error(format!("missing built-in pass {role}")))?;
     Ok(PipelineKey {
         variant,
+        reuse_depth: false,
         color: (role != "pre_depth").then_some(format),
         cull_override: both.then_some(gfx::CullMode::None),
+        blend: match role {
+            "post_dust" => gfx::Blend::Additive,
+            "post_exterior" => gfx::Blend::Alpha,
+            _ => gfx::Blend::Replace,
+        },
     })
 }
 
@@ -172,6 +239,16 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Rotate finite sample patterns along with TAA rather than elapsed wall
+    /// time. A still view without temporal accumulation must remain stable.
+    pub(super) fn sample_phase(&self) -> f32 {
+        if self.jitter == [0.; 2] {
+            0.
+        } else {
+            ((self.number % 64) as f32 * 0.618_034).fract()
+        }
+    }
+
     pub(super) fn bytes(&self) -> u64 {
         self.images
             .iter()
@@ -187,6 +264,10 @@ impl State {
         name: Name,
         size: Size,
     ) -> Result<gfx::TextureView> {
+        if let Some(img) = self.images.get(name) {
+            debug_assert_eq!(img.size, size);
+            return Ok(img.view.clone());
+        }
         // Ping-pong the two persistent images. Other images have no cross-frame readers.
         let bank = match name {
             "taa" => "spare_taa",
@@ -273,6 +354,8 @@ fn uniforms(
     state: &State,
     old: Option<&State>,
     format: gfx::Format,
+    lights: &PackedLights,
+    seconds: f32,
 ) -> (Vec<u8>, Vec<u8>) {
     let s = &pass.post_process;
     let valid = |name| old.is_some_and(|s| s.images.contains_key(name)) as u8 as f32;
@@ -287,7 +370,7 @@ fn uniforms(
     geometry.extend_from_slice(&matrix_bytes(state.vp));
     geometry.extend_from_slice(&matrix_bytes(prev.vp));
     vec4(&mut geometry, j);
-    let mut buf = Vec::with_capacity(464);
+    let mut buf = Vec::with_capacity(720);
     buf.extend_from_slice(&matrix_bytes(state.vp.inverse()));
     buf.extend_from_slice(&matrix_bytes(prev.vp));
     let c = state.camera;
@@ -301,7 +384,7 @@ fn uniforms(
             pass.dt.min(0.25),
             (state.number % 65536) as f32,
             valid("taa"),
-            s.history_weight,
+            gain(s.taa, s.history_weight),
         ],
         j,
         [s.ao_strength, s.ao_radius, s.ao_full_res as u8 as f32, 0.0],
@@ -349,11 +432,42 @@ fn uniforms(
             gain(s.sharpen, s.sharpen_strength),
             s.sharpen_limit,
         ],
-        [srgb as u8 as f32, valid("adapt"), 0.0, 0.0],
+        [
+            srgb as u8 as f32,
+            valid("adapt"),
+            s.filmic as u8 as f32,
+            s.taa as u8 as f32,
+        ],
     ] {
         vec4(&mut buf, row);
     }
-    debug_assert_eq!(buf.len(), 464);
+    buf.extend_from_slice(&matrix_bytes(lights.shadow_vp));
+    let [r, g, b] = s.fog_color;
+    let [x, y, z] = s.exterior_color;
+    let probe = pass.environment.probe;
+    let [low, high] = probe.map_or([[0.; 3]; 2], |p| [p.min, p.max]);
+    for row in [
+        lights
+            .sun_dir
+            .extend(lights.shadow_enabled as u8 as f32)
+            .to_array(),
+        lights.sun_color.extend(s.fog_sun).to_array(),
+        [r, g, b, s.fog_density],
+        [s.fog_distance, s.fog_anisotropy, s.dust_intensity, seconds],
+        [x, y, z, s.exterior_density],
+        [low[0], low[1], low[2], probe.is_some() as u8 as f32],
+        [high[0], high[1], high[2], 0.],
+        [
+            s.highlight_contrast,
+            s.shadow_contrast,
+            s.local_detail,
+            gain(s.local_exposure, s.local_radius),
+        ],
+    ] {
+        vec4(&mut buf, row);
+    }
+    buf.extend_from_slice(&matrix_bytes(state.vp));
+    debug_assert_eq!(buf.len(), 720);
     (buf, geometry)
 }
 
@@ -370,6 +484,8 @@ pub(super) struct Prepared {
     pub next: State,
     pub geometry: Option<Geometry>,
     pub ao: Option<(ResourceId, gfx::TextureView)>,
+    pub reflection: Option<(ResourceId, gfx::TextureView)>,
+    pub exterior: Option<(ResourceId, ScreenDraw)>,
 }
 
 impl Prepared {
@@ -396,6 +512,8 @@ pub(super) fn prepare(
     format: gfx::Format,
     graph: &mut RenderGraph<PassWork>,
     scene: (ResourceId, &gfx::TextureView),
+    shadow: (ResourceId, &gfx::TextureView),
+    lights: &PackedLights,
     output: (ResourceId, &gfx::TextureView),
     resources: &mut DrawResources,
 ) -> Result<Prepared> {
@@ -421,9 +539,19 @@ pub(super) fn prepare(
         models: HashMap::new(),
         images: HashMap::new(),
     };
-    let (post, geom) = uniforms(pass, &next, old, format);
+    let (post, geom) = uniforms(
+        pass,
+        &next,
+        old,
+        format,
+        lights,
+        renderer.animation_seconds as f32,
+    );
     let buf = resources.uniform(device, &post)?;
-    let mut images = HashMap::from([("scene", (scene.0, scene.1.clone()))]);
+    let mut images = HashMap::from([
+        ("scene", (scene.0, scene.1.clone())),
+        ("shadow", (shadow.0, shadow.1.clone())),
+    ]);
     let mut geometry = None;
     if let Some(role) = plan.geometry {
         let depth = next.image(device, old, DEPTH_NAME, size)?;
@@ -464,14 +592,39 @@ pub(super) fn prepare(
             writes,
         });
     }
+    // Composite the outside segment once, over the opaque scene and sky.
+    // Sky uses a read-only depth attachment. Refraction now sees the same
+    // hazy exterior as alpha-blended and unobstructed rays.
+    let exterior = if plan.exterior && pass.environment.probe.is_some() {
+        let (id, depth) = &images[DEPTH_NAME];
+        let pipe = &renderer.pipelines[&key(shaders, "post_exterior", SCENE_COLOR, false)?];
+        Some((
+            *id,
+            ScreenDraw {
+                pipeline: pipe.raw.clone(),
+                bindings: bind_by_name(
+                    device,
+                    pipe,
+                    &[("post", &buf)],
+                    &[(DEPTH_NAME, depth)],
+                    &[],
+                )?,
+            },
+        ))
+    } else {
+        None
+    };
     let fb = renderer.cache.fallbacks();
+    let history = old
+        .and_then(|h| h.images.get("taa"))
+        .map(|t| (graph.import("old_taa"), t.view.clone()));
     for step in plan.steps {
         let target = if step.dst == "output" {
             (output.0, output.1.clone())
         } else {
             (
                 graph.transient(step.dst),
-                next.image(device, old, step.dst, step.size)?,
+                next.image(device, old, step.slot(size), step.size)?,
             )
         };
         let mut reads = Vec::new();
@@ -479,15 +632,15 @@ pub(super) fn prepare(
         for (name, input) in step.inputs {
             let (id, view) = if let Some((id, view)) = images.get(input) {
                 (*id, view)
+            } else if let ("old_taa", Some((id, view))) = (input, history.as_ref()) {
+                (*id, view)
             } else {
                 let view = match input {
-                    "old_taa" => old
-                        .and_then(|h| h.images.get("taa"))
-                        .map_or(&fb.black_view, |t| &t.view),
+                    "old_taa" => &fb.black_view,
                     "old_adapt" => old
                         .and_then(|h| h.images.get("adapt"))
                         .map_or(&fb.white_view, |t| &t.view),
-                    "glow" => &fb.black_view,
+                    "glow" | "guided" => &fb.black_view,
                     "adapt" => &fb.white_view,
                     _ => return Err(Error(format!("missing input {input} for {}", step.role))),
                 };
@@ -509,14 +662,24 @@ pub(super) fn prepare(
             &textures,
             &[("post_sampler", &fb.clamp_sampler)],
         )?;
+        let dust = if step.role == "post_fog" && plan.dust && lights.shadow_enabled {
+            let dust = &renderer.pipelines[&key(shaders, "post_dust", fmt, false)?];
+            Some(ScreenDraw {
+                pipeline: dust.raw.clone(),
+                bindings: bind_by_name(device, dust, &[("post", &buf)], &textures, &[])?,
+            })
+        } else {
+            None
+        };
         graph.add_pass(
             step.role,
             &reads,
             &[target.0],
             PassWork::ToneMap {
                 label: step.role,
+                dust,
                 target_view: target.1.clone(),
-                draw: ToneDraw {
+                draw: ScreenDraw {
                     pipeline: pipe.raw.clone(),
                     bindings,
                 },
@@ -528,6 +691,8 @@ pub(super) fn prepare(
         next,
         geometry,
         ao: images.remove("screen_ao"),
+        exterior,
+        reflection: if s.ssr { history } else { None },
     })
 }
 
@@ -577,9 +742,18 @@ mod tests {
         s.taa = true;
         s.flare = true;
         s.dof = true;
+        s.fog = true;
         s.exposure_mode = ExposureMode::Auto;
+        s.local_exposure = true;
         let plan = Plan::new(&s, [1, 1]);
-        let mut available = HashSet::from(["scene", "old_taa", "old_adapt", VELOCITY, DEPTH_NAME]);
+        let mut available = HashSet::from([
+            "scene",
+            "shadow",
+            "old_taa",
+            "old_adapt",
+            VELOCITY,
+            DEPTH_NAME,
+        ]);
         for op in plan.steps {
             for (_, src) in op.inputs {
                 assert!(available.contains(src), "{}", src);
@@ -591,8 +765,99 @@ mod tests {
             available.contains("output")
                 && available.contains("glow")
                 && available.contains("adapt")
+                && available.contains("bokeh")
+                && available.contains("fog")
+                && available.contains("guided")
         );
     }
+    #[test]
+    fn shared_targets_are_dead_before_reuse() {
+        // The graph may reorder independent passes. Every previous reader
+        // must be an ancestor (not just earlier in the list) of the new writer.
+        let size = [1631, 971];
+        for mask in 0..256 {
+            let s = Settings {
+                ao: mask & 1 != 0,
+                ao_full_res: mask & 2 != 0,
+                fog: mask & 4 != 0,
+                taa: mask & 8 != 0,
+                ssr: mask & 16 != 0,
+                dof: mask & 32 != 0,
+                bloom: mask & 64 != 0,
+                motion_blur: mask & 128 != 0,
+                local_exposure: true,
+                exposure_mode: ExposureMode::Auto,
+                ..Settings::default()
+            };
+            let plan = Plan::new(&s, size);
+            let mut deps = HashMap::new();
+            deps.insert("scene", vec!["screen_ao"]);
+            let mut writers: HashMap<_, &Step> = HashMap::new();
+            for step in &plan.steps {
+                deps.insert(step.dst, step.inputs.iter().map(|i| i.1).collect());
+            }
+            for step in &plan.steps {
+                if let Some(prior) = writers.insert(step.slot(size), step) {
+                    assert_eq!(prior.size, step.size);
+                    let mut pending = deps[step.dst].clone();
+                    let mut ancestors = HashSet::new();
+                    while let Some(name) = pending.pop() {
+                        if ancestors.insert(name)
+                            && let Some(sources) = deps.get(name)
+                        {
+                            pending.extend_from_slice(sources);
+                        }
+                    }
+                    for (&name, inputs) in &deps {
+                        if inputs.contains(&prior.dst) {
+                            assert!(
+                                ancestors.contains(name),
+                                "{} could still read {} when writing {}",
+                                name,
+                                prior.dst,
+                                step.dst
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dust_uses_fog_target_and_skips_disabled_shadow_reads() {
+        let mut s = Settings {
+            dust_intensity: 0.8,
+            ..Settings::default()
+        };
+        s.exterior_density = 0.03;
+        let disabled = Plan::new(&s, [1080, 540]);
+        assert!(!disabled.dust && !disabled.exterior);
+        s.fog = true;
+        let with = Plan::new(&s, [1080, 540]);
+        assert!(with.dust && with.exterior);
+        let fog = with
+            .steps
+            .iter()
+            .find(|step| step.role == "post_fog")
+            .unwrap();
+        assert!(fog.inputs.contains(&("sun_depth", "shadow")));
+        assert!(fog.inputs.contains(&(DEPTH_NAME, DEPTH_NAME)));
+        s.dust_intensity = 0.;
+        let without = Plan::new(&s, [1080, 540]);
+        assert!(!without.dust);
+        assert_eq!(with.steps.len(), without.steps.len());
+        assert!(
+            !without
+                .steps
+                .iter()
+                .find(|step| step.role == "post_fog")
+                .unwrap()
+                .inputs
+                .contains(&("sun_depth", "shadow"))
+        );
+    }
+
     #[test]
     fn camera_cut_and_subpixel_sampling() {
         let a = CameraPose::default();

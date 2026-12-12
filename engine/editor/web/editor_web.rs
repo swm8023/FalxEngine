@@ -1,6 +1,8 @@
 use crate::{Editor, asset_ops, project::DirectoryProject};
 use falx_build::{
-    meta::{CookPlatform, TextureMeta},
+    cook::LazyCooker,
+    import_texture::cook_texture_2d,
+    meta::{AssetMeta, CookPlatform, TextureMeta},
     project::{AnimatorToml, EnvironmentToml, LightToml, MaterialToml},
 };
 use falx_runtime::{
@@ -8,7 +10,7 @@ use falx_runtime::{
     fileloader::{
         cooked::{
             AnimatorData, CameraData, CookedAsset, EnvironmentData, LightData, LightKind,
-            MeshRendererData, SceneAsset, SceneEntityData,
+            MeshRendererData, SceneAsset, SceneEntityData, TextureAsset,
         },
         uid::{AssetUid, builtin_uids},
     },
@@ -24,10 +26,6 @@ const WORLD_MATERIAL_PREVIEW: WorldId = WorldId(3);
 thread_local! {
     static EDITOR: RefCell<Editor> = RefCell::new(Editor::new(DirectoryProject::new("Untitled")));
     static LOADED_ASSET_KEYS: RefCell<BTreeMap<AssetUid, String>> = const { RefCell::new(BTreeMap::new()) };
-}
-
-fn clear_loaded_assets() {
-    LOADED_ASSET_KEYS.with(|k| k.borrow_mut().clear());
 }
 
 fn record_loaded_asset(project: &DirectoryProject, uid: AssetUid) {
@@ -113,54 +111,213 @@ pub fn editor_load_shaders() -> i32 {
 pub fn editor_new() -> i32 {
     let name = String::from_utf8_lossy(&runtime::input()).to_string();
     let project = DirectoryProject::new(if name.is_empty() { "MyGame" } else { &name });
-    EDITOR.with(|e| *e.borrow_mut() = Editor::new(project));
-    clear_loaded_assets();
-    runtime::result(sync_main_preview())
+    runtime::result(PendingProject::prepare(Editor::new(project)).and_then(PendingProject::finish))
 }
 
-/// Opens a directory project from a JSON-encoded map of `{ path: base64_bytes }` or a stored ZIP archive.
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_open_zip() -> i32 {
-    let bytes = runtime::input();
-    let result = DirectoryProject::from_zip_bytes(&bytes).and_then(|p| {
-        let mut editor = Editor::new(p);
-        editor.acknowledge_save();
-        EDITOR.with(|e| *e.borrow_mut() = editor);
-        clear_loaded_assets();
-        sync_main_preview()
-    });
-    runtime::result(result)
+    runtime::result(
+        DirectoryProject::from_zip_bytes(&runtime::input())
+            .and_then(PendingProject::open)
+            .and_then(PendingProject::finish),
+    )
 }
 
-// Begins loading a directory project file-by-file from the JS host (`editor_stage_file` + `editor_finish_open`).
+/// Keep the active document and GPU cache intact until the new scene is ready.
+/// Only the source files need to stay in Wasm memory after a direct upload.
+struct PendingProject {
+    editor: Editor,
+    scene: SceneAsset,
+    batch: Vec<(AssetUid, Arc<CookedAsset>)>,
+    keys: BTreeMap<AssetUid, String>,
+    textures: Vec<AssetUid>,
+    upload: runtime::PreviewUpload,
+}
+
+impl PendingProject {
+    fn open(project: DirectoryProject) -> Result<Self> {
+        let mut editor = Editor::new(project);
+        editor.acknowledge_save();
+        Self::prepare(editor)
+    }
+
+    fn prepare(mut editor: Editor) -> Result<Self> {
+        let scene = editor.project.active_scene_toml()?.to_cooked()?;
+        let roots = CookedAsset::Scene(scene.clone()).dependencies();
+        let mut keys = BTreeMap::new();
+        let mut textures = Vec::new();
+        let cooked = asset_ops::cook_preview_delta(
+            &mut editor.project,
+            &roots,
+            CookPlatform::Web,
+            &mut keys,
+            runtime::gpu_ready().then_some(&mut textures),
+        )?;
+        let batch = cooked.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
+        Ok(Self {
+            editor,
+            scene,
+            batch,
+            keys,
+            textures,
+            upload: Default::default(),
+        })
+    }
+
+    fn upload_next(&mut self) -> Result<()> {
+        if let Some(&uid) = self.textures.last() {
+            let p = &mut self.editor.project;
+            let cooker = LazyCooker::new(&mut p.files, &p.registry);
+            let tex = cooker.preview_texture(uid, CookPlatform::Web)?;
+            self.upload.texture(uid, &tex)?;
+            self.textures.pop();
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        while !self.textures.is_empty() {
+            self.upload_next()?;
+        }
+        self.upload.activate(WORLD_MAIN, &self.scene, &self.batch)?;
+        runtime::with(|s| {
+            for pipeline in s.app.pipelines.values_mut() {
+                pipeline.shadow_map_size = self.editor.project.settings.shadow_map_size;
+            }
+        });
+        sync_post_process(&self.editor)?;
+        EDITOR.with(|e| *e.borrow_mut() = self.editor);
+        LOADED_ASSET_KEYS.with(|k| *k.borrow_mut() = self.keys);
+        Ok(())
+    }
+}
+
 thread_local! {
     static STAGING: RefCell<BTreeMap<String, Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
+    static PENDING: RefCell<Option<PendingProject>> = const { RefCell::new(None) };
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_begin_open() {
     STAGING.with(|s| s.borrow_mut().clear());
+    PENDING.with(|p| p.borrow_mut().take());
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_stage_file(path: String) {
-    let bytes = runtime::input();
+    let bytes = runtime::with(|s| std::mem::take(&mut s.input));
     STAGING.with(|s| {
         s.borrow_mut().insert(path, bytes);
     });
 }
 
+fn staged_project() -> Result<PendingProject> {
+    let files = STAGING.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    DirectoryProject::from_files(files).and_then(PendingProject::open)
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_prepare_open() -> i32 {
+    runtime::result(
+        staged_project().map(|project| PENDING.with(|p| *p.borrow_mut() = Some(project))),
+    )
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_pending_textures() -> usize {
+    PENDING.with(|p| p.borrow().as_ref().map_or(0, |s| s.textures.len()))
+}
+
+/// Only standalone images can be decoded independently. Embedded model
+/// textures keep using the shared importer on the main thread.
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_texture_jobs() -> String {
+    PENDING.with(|p| {
+        let pending = p.borrow();
+        let Some(project) = pending.as_ref() else {
+            return "[]".into();
+        };
+        let dir = &project.editor.project;
+        let jobs: Vec<_> = project
+            .textures
+            .iter()
+            .filter_map(|&uid| {
+                let rec = dir.registry.get(uid)?;
+                let meta = rec.meta_file.as_ref()?;
+                let settings = AssetMeta::parse(meta, dir.files.get(meta)?).ok()?.texture?;
+                let bytes = dir.files.get(&rec.source_file)?.len();
+                Some(serde_json::json!({
+                    "uid": uid.to_string(), "path": rec.source_file,
+                    "settings": settings, "size": bytes
+                }))
+            })
+            .collect();
+        serde_json::to_string(&jobs).unwrap_or_default()
+    })
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_texture_source(id: &str) -> Option<Vec<u8>> {
+    PENDING.with(|p| {
+        let pending = p.borrow();
+        let project = pending.as_ref()?;
+        let uid = AssetUid::parse(id).ok()?;
+        if !project.textures.contains(&uid) {
+            return None;
+        }
+        let dir = &project.editor.project;
+        dir.files.get(&dir.registry.get(uid)?.source_file).cloned()
+    })
+}
+
+/// The worker runs the same decoder and linear-space mip filter as the
+/// editor. It owns no GPU state, project directory or asset cache.
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_cook_web_texture(
+    path: &str,
+    settings: &str,
+    bytes: &[u8],
+) -> std::result::Result<Vec<u8>, wasm_bindgen::JsError> {
+    let meta: TextureMeta = serde_json::from_str(settings)?;
+    let tex = cook_texture_2d(path, bytes, &meta, CookPlatform::Web)?;
+    Ok(tex.encode()?)
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_upload_texture(id: &str, bytes: &[u8]) -> i32 {
+    runtime::result(PENDING.with(|p| {
+        let mut pending = p.borrow_mut();
+        let project = pending
+            .as_mut()
+            .ok_or_else(|| Error("missing preview project".into()))?;
+        let uid = AssetUid::parse(id)?;
+        let index = project
+            .textures
+            .iter()
+            .position(|v| *v == uid)
+            .ok_or_else(|| Error(format!("unexpected preview texture {uid}")))?;
+        project.upload.texture(uid, &TextureAsset::decode(bytes)?)?;
+        project.textures.swap_remove(index);
+        Ok(())
+    }))
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_upload_next() -> i32 {
+    runtime::result(PENDING.with(|p| {
+        p.borrow_mut()
+            .as_mut()
+            .ok_or_else(|| Error("missing preview project".into()))?
+            .upload_next()
+    }))
+}
+
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_finish_open() -> i32 {
-    let files = STAGING.with(|s| std::mem::take(&mut *s.borrow_mut()));
-    let result = DirectoryProject::from_files(files).and_then(|p| {
-        let mut editor = Editor::new(p);
-        editor.acknowledge_save();
-        EDITOR.with(|e| *e.borrow_mut() = editor);
-        clear_loaded_assets();
-        sync_main_preview()
-    });
-    runtime::result(result)
+    let project = PENDING
+        .with(|p| p.borrow_mut().take())
+        .map_or_else(staged_project, Ok);
+    runtime::result(project.and_then(PendingProject::finish))
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
@@ -330,6 +487,14 @@ pub fn editor_set_entity_shadows(id: u32, cast: bool, receive: bool) -> i32 {
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_set_reflection_plane(id: u32) -> i32 {
+    match serde_json::from_slice::<Option<[f32; 4]>>(&runtime::input()) {
+        Ok(plane) => execute(|e| e.set_reflection_plane(id, plane)),
+        Err(e) => runtime::result(Err(Error(format!("invalid plane JSON: {e}")))),
+    }
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_set_entity_light(id: u32) -> i32 {
     let bytes = runtime::input();
     let res = serde_json::from_slice::<LightToml>(&bytes)
@@ -363,6 +528,55 @@ pub fn editor_set_entity_animator(id: u32) -> i32 {
         Ok(anim) => execute(|e| e.set_entity_animator(id, Some(anim))),
         Err(e) => runtime::result(Err(e)),
     }
+}
+
+/// Apply a camera bookmark or a frame of a camera take without modifying the
+/// source scene or growing the undo stack. Lens overrides live only in this
+/// preview. An explicit edit in the post-process panel still wins.
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_preview_camera(cut: bool) -> i32 {
+    #[derive(serde::Deserialize)]
+    struct View {
+        #[serde(flatten)]
+        pose: falx_build::project::CameraToml,
+        lens: Option<f32>,
+        focus: Option<f32>,
+        f: Option<f32>,
+    }
+
+    runtime::result(EDITOR.with(|e| {
+        let editor = e.borrow();
+        let view: View = serde_json::from_slice(&runtime::input())
+            .map_err(|err| Error(format!("invalid preview camera: {err}")))?;
+        let mut post = editor.project.settings.post_process;
+        if let (Some(lens), Some(focus), Some(f)) = (view.lens, view.focus, view.f) {
+            post.dof = true;
+            post.focal_length = lens;
+            post.focus_distance = focus;
+            post.aperture = f;
+        }
+        post.validate()?;
+        let p = view.pose;
+        let camera = CameraPose {
+            eye: p.eye,
+            look_at: p.look_at,
+            fov_y: p.fov_y,
+            near: p.near,
+            far: p.far,
+        };
+        runtime::with(|s| {
+            if s.app.active_world != Some(WORLD_MAIN) {
+                return Err(Error("preview camera requires the scene tab".into()));
+            }
+            s.app.set_camera(camera)?;
+            s.app
+                .set_post_process(WORLD_MAIN, post, editor.post_process_bypass)?;
+            if cut {
+                s.app.camera_cut();
+            }
+            Ok(())
+        })
+    }))
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
@@ -691,6 +905,10 @@ fn build_asset_preview_scene(
                     outer_cone: 0.6,
                     cast_shadow: false,
                     shadow_bias: 0.002,
+                    source_radius: 0.,
+                    rect_size: [1., 1.],
+                    baked_diffuse: 0.,
+                    flicker: 0.,
                 }),
                 camera: None,
                 environment: None,
@@ -716,6 +934,10 @@ fn build_asset_preview_scene(
                     outer_cone: 0.6,
                     cast_shadow: false,
                     shadow_bias: 0.002,
+                    source_radius: 0.,
+                    rect_size: [1., 1.],
+                    baked_diffuse: 0.,
+                    flicker: 0.,
                 }),
                 camera: None,
                 environment: None,
@@ -766,6 +988,8 @@ fn build_asset_preview_scene(
                     materials: material_override.map(|m| vec![Some(m)]).unwrap_or_default(),
                     cast_shadow: false,
                     receive_shadow: false,
+                    lightmap: None,
+                    reflection_plane: None,
                 }),
                 light: None,
                 camera: None,

@@ -312,6 +312,8 @@ impl Editor {
                         materials: vec![Some(builtin_uids::default_material())],
                         cast_shadow: true,
                         receive_shadow: true,
+                        lightmap: None,
+                        reflection_plane: None,
                     });
                 }
                 "plane" => {
@@ -323,6 +325,8 @@ impl Editor {
                         materials: vec![Some(builtin_uids::default_material())],
                         cast_shadow: false,
                         receive_shadow: true,
+                        lightmap: None,
+                        reflection_plane: None,
                     });
                 }
                 "sphere" => {
@@ -332,6 +336,8 @@ impl Editor {
                         materials: vec![Some(builtin_uids::default_material())],
                         cast_shadow: true,
                         receive_shadow: true,
+                        lightmap: None,
+                        reflection_plane: None,
                     });
                 }
                 "mesh" => {
@@ -354,6 +360,8 @@ impl Editor {
                         materials: Vec::new(),
                         cast_shadow: true,
                         receive_shadow: true,
+                        lightmap: None,
+                        reflection_plane: None,
                     });
                 }
                 "directional_light" => {
@@ -369,6 +377,10 @@ impl Editor {
                         outer_cone: 0.6,
                         cast_shadow: true,
                         shadow_bias: 0.0025,
+                        source_radius: 0.,
+                        rect_size: [1., 1.],
+                        baked_diffuse: 0.,
+                        flicker: 0.,
                     });
                 }
                 "point_light" => {
@@ -383,6 +395,10 @@ impl Editor {
                         outer_cone: 0.6,
                         cast_shadow: false,
                         shadow_bias: 0.002,
+                        source_radius: 0.,
+                        rect_size: [1., 1.],
+                        baked_diffuse: 0.,
+                        flicker: 0.,
                     });
                 }
                 "spot_light" => {
@@ -398,6 +414,10 @@ impl Editor {
                         outer_cone: 0.65,
                         cast_shadow: false,
                         shadow_bias: 0.002,
+                        source_radius: 0.,
+                        rect_size: [1., 1.],
+                        baked_diffuse: 0.,
+                        flicker: 0.,
                     });
                 }
                 "empty" => {
@@ -623,6 +643,20 @@ impl Editor {
                 .ok_or_else(|| Error("entity has no MeshRenderer".into()))?;
             mr.cast_shadow = cast;
             mr.receive_shadow = receive;
+            p.write_active_scene(&scene)
+        })
+    }
+
+    pub fn set_reflection_plane(&mut self, id: u32, plane: Option<[f32; 4]>) -> Result<()> {
+        self.transaction_active_scene(|p| {
+            let mut scene = p.active_scene_toml()?;
+            let mesh = scene
+                .entities
+                .iter_mut()
+                .find(|e| e.id == id)
+                .and_then(|e| e.mesh_renderer.as_mut())
+                .ok_or_else(|| Error("entity has no MeshRenderer".into()))?;
+            mesh.reflection_plane = plane;
             p.write_active_scene(&scene)
         })
     }

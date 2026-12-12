@@ -53,6 +53,14 @@ impl DirectoryProject {
             alpha_mode: Default::default(),
             alpha_cutoff: 0.5,
             double_sided: false,
+            uv_transform: [1., 1., 0., 0.],
+            sheen: 0.,
+            translucency: 0.,
+            clearcoat: 0.,
+            coat_roughness: 0.22,
+            emissive_animation: None,
+            detail: None,
+            transmission: None,
             base_color_texture: None,
             normal_texture: None,
             metallic_roughness_texture: None,
@@ -71,6 +79,14 @@ impl DirectoryProject {
             alpha_mode: Default::default(),
             alpha_cutoff: 0.5,
             double_sided: false,
+            uv_transform: [1., 1., 0., 0.],
+            sheen: 0.,
+            translucency: 0.,
+            clearcoat: 0.,
+            coat_roughness: 0.22,
+            emissive_animation: None,
+            detail: None,
+            transmission: None,
             base_color_texture: None,
             normal_texture: None,
             metallic_roughness_texture: None,
@@ -99,6 +115,10 @@ impl DirectoryProject {
                         outer_cone: 0.6,
                         cast_shadow: true,
                         shadow_bias: 0.0025,
+                        source_radius: 0.,
+                        rect_size: [1., 1.],
+                        baked_diffuse: 0.,
+                        flicker: 0.,
                     }),
                     camera: None,
                     environment: None,
@@ -121,6 +141,7 @@ impl DirectoryProject {
                         ibl_intensity: 1.0,
                         ambient_color: [0.18, 0.22, 0.28],
                         ambient_intensity: 0.35,
+                        probe: None,
                     }),
                     animator: None,
                 },
@@ -159,6 +180,8 @@ impl DirectoryProject {
                         materials: vec![Some(mat_cube_uid)],
                         cast_shadow: true,
                         receive_shadow: true,
+                        lightmap: None,
+                        reflection_plane: None,
                     }),
                     light: None,
                     camera: None,
@@ -178,6 +201,8 @@ impl DirectoryProject {
                         materials: vec![Some(mat_ground_uid)],
                         cast_shadow: false,
                         receive_shadow: true,
+                        lightmap: None,
+                        reflection_plane: None,
                     }),
                     light: None,
                     camera: None,
@@ -245,7 +270,7 @@ impl DirectoryProject {
             active_scene,
             file_hashes: BTreeMap::new(),
         };
-        proj.refresh_file_hashes();
+        proj.collect_scan_hashes();
         proj.refresh_registry_file()?;
         Ok(proj)
     }
@@ -253,9 +278,32 @@ impl DirectoryProject {
     pub fn rescan(&mut self) -> Result<Vec<String>> {
         let (registry, created) = scan_workspace(&mut self.files)?;
         self.registry = registry;
-        self.refresh_file_hashes();
+        self.collect_scan_hashes();
         self.refresh_registry_file()?;
         Ok(created)
+    }
+
+    /// A fresh registry already contains the SHA-256 prefixes of the large
+    /// sources. Only sidecars and files outside the registry need hashing.
+    fn collect_scan_hashes(&mut self) {
+        let hashes: BTreeMap<_, _> = self
+            .registry
+            .records
+            .values()
+            .filter(|r| !r.is_builtin)
+            .map(|r| (r.source_file.as_str(), &r.source_hash))
+            .collect();
+        self.file_hashes = self
+            .files
+            .iter()
+            .filter(|(path, _)| !path.starts_with(".falx/"))
+            .map(|(path, bytes)| {
+                let digest = hashes
+                    .get(path.as_str())
+                    .map_or_else(|| hex_encode(&sha256(bytes)[..16]), |hash| (*hash).clone());
+                (path.clone(), digest)
+            })
+            .collect();
     }
 
     pub fn refresh_file_hashes(&mut self) {
@@ -347,9 +395,7 @@ impl DirectoryProject {
         let entries: BTreeMap<String, String> = self
             .files
             .iter()
-            .filter(|(k, _)| {
-                !k.starts_with(".falx/cache/") && !k.starts_with(".falx/thumbnails/")
-            })
+            .filter(|(k, _)| !k.starts_with(".falx/cache/") && !k.starts_with(".falx/thumbnails/"))
             .map(|(k, v)| (k.clone(), content_version(v)))
             .collect();
         serde_json::to_vec_pretty(&serde_json::json!({
@@ -365,9 +411,7 @@ impl DirectoryProject {
         let files: Vec<(&str, &[u8])> = self
             .files
             .iter()
-            .filter(|(k, _)| {
-                !k.starts_with(".falx/cache/") && !k.starts_with(".falx/thumbnails/")
-            })
+            .filter(|(k, _)| !k.starts_with(".falx/cache/") && !k.starts_with(".falx/thumbnails/"))
             .map(|(k, v)| (k.as_str(), v.as_slice()))
             .collect();
         Ok(encode_stored_zip(&files))

@@ -1,6 +1,7 @@
 use crate::ecs::{Ecs, Entity, Schedule};
 use crate::fileloader::cooked::{
-    AnimationClipAsset, IblAsset, LightData, MaterialAsset, MeshAsset, SceneAsset,
+    AnimationClipAsset, IblAsset, LightData, Lightmap, MaterialAsset, MeshAsset, ReflectionProbe,
+    SceneAsset,
 };
 use crate::foundation::math::Mat4;
 use crate::foundation::{
@@ -44,12 +45,15 @@ pub struct Children(pub Vec<Entity>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Visibility(pub bool);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MeshRenderer {
     pub mesh: AssetHandle<MeshAsset>,
     pub materials: Vec<Option<AssetHandle<MaterialAsset>>>,
     pub cast_shadow: bool,
     pub receive_shadow: bool,
+    pub lightmap: Option<Lightmap>,
+    /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
+    pub reflection_plane: Option<[f32; 4]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -62,6 +66,7 @@ pub struct Environment {
     pub ibl_intensity: f32,
     pub ambient_color: [f32; 3],
     pub ambient_intensity: f32,
+    pub probe: Option<ReflectionProbe>,
 }
 
 impl Default for Environment {
@@ -72,6 +77,7 @@ impl Default for Environment {
             ibl_intensity: 1.0,
             ambient_color: [0.15, 0.18, 0.24],
             ambient_intensity: 0.25,
+            probe: None,
         }
     }
 }
@@ -225,6 +231,8 @@ impl World {
                         materials,
                         cast_shadow: mr.cast_shadow,
                         receive_shadow: mr.receive_shadow,
+                        lightmap: mr.lightmap,
+                        reflection_plane: mr.reflection_plane,
                     },
                 )?;
             }
@@ -240,6 +248,7 @@ impl World {
                         ibl_intensity: env.ibl_intensity,
                         ambient_color: env.ambient_color,
                         ambient_intensity: env.ambient_intensity,
+                        probe: env.probe,
                     },
                 )?;
             }

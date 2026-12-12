@@ -59,7 +59,9 @@ fn collect_directory_files(directory: &Path) -> Result<BTreeMap<String, Vec<u8>>
                 .ok_or("non UTF-8 project path")?
                 .replace('\\', "/");
             // Ignore root scripts/ directory (reserved for future scripting) and hidden OS files other than .falx/.
-            if rel == "scripts" || rel.starts_with("scripts/") {
+            // Thumbnails and lazy cooker outputs are derived. Counting them
+            // as source makes a valid project fail on the second build.
+            if matches!(rel.as_str(), "scripts" | ".falx/cache" | ".falx/thumbnails") {
                 continue;
             }
             if name_lossy.starts_with('.') && rel != ".falx" && !rel.starts_with(".falx/") {
@@ -108,6 +110,35 @@ pub fn load_project(path: &Path) -> Result<DirectoryProject> {
     } else {
         Err(format!("project path not found: {}", path.display()).into())
     }
+}
+
+/// Retain only content-addressed hits for this target and this revision.
+/// Bound optional cache reads independently from the authoring files. If it
+/// doesn't all fit, the lazy cooker will regenerate any omitted entries.
+pub fn load_for_platform(path: &Path, platform: CookPlatform) -> Result<DirectoryProject> {
+    let mut project = load_project(path)?;
+    if path.is_dir() {
+        let root = path.canonicalize()?;
+        let mut remaining = MAX_PROJECT_BYTES;
+        let cooker = LazyCooker::new(&mut project.files, &project.registry);
+        for record in project.registry.records.values() {
+            let key = cooker.cache_path(record, platform)?;
+            let file = root.join(&key);
+            let Ok(actual) = file.canonicalize() else {
+                continue;
+            };
+            if !actual.starts_with(&root)
+                || !actual.is_file()
+                || actual.metadata()?.len() > remaining as u64
+            {
+                continue;
+            }
+            let bytes = read_bounded(&actual, remaining)?;
+            remaining -= bytes.len();
+            cooker.files.insert(key, bytes);
+        }
+    }
+    Ok(project)
 }
 
 /// Flushes generated `.meta`, `.falx/registry.json`, `.falx/manifest.json`, and `.falx/cache/`
@@ -230,7 +261,10 @@ pub fn project_shader_library(
                 mat.alpha_mode == AlphaMode::Mask,
             );
             if let Some(custom_path) = custom_shaders.get(&mat.shader) {
-                custom_combos.entry(custom_path.clone()).or_default().insert(combo);
+                custom_combos
+                    .entry(custom_path.clone())
+                    .or_default()
+                    .insert(combo);
             } else {
                 lit_combos.insert(combo);
             }

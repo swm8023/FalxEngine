@@ -1,7 +1,7 @@
 struct SkyView {
     inv_view_projection: mat4x4<f32>,
     eye: vec4<f32>,
-    // x = skybox_intensity, y = exposure, z = has_ibl (0/1), w = unused
+    // x = skybox_intensity, y = exposure, z = has_ibl (0/1), w = local interior probe
     params: vec4<f32>,
     ambient_color: vec4<f32>,
 };
@@ -32,6 +32,9 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let sampled = textureSample(skybox_map, skybox_sampler, dir).rgb * sky.params.x;
     let horizon = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
     let fallback = mix(sky.ambient_color.rgb * 0.5, sky.ambient_color.rgb * 2.0, horizon);
-    let hdr = select(fallback, sampled, sky.params.z > 0.5);
+    // A finite, local reflection capture is never an infinite sky.
+    let background = select(fallback, sampled, sky.params.z > 0.5);
+    let daylight = sky.ambient_color.rgb * sky.params.x * mix(1.6, 0.85, horizon);
+    let hdr = select(background, daylight, sky.params.w > 0.5);
     return vec4<f32>(hdr * sky.params.y, 1.0);
 }

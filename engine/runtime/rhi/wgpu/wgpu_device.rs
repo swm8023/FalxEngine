@@ -147,6 +147,11 @@ impl WgpuDevice {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 compatible_surface: surface.as_ref(),
+                // A browser may otherwise select the integrated GPU even on a
+                // workstation with a discrete adapter. This is a hint, not a
+                // requirement: WebGPU can still return its default device.
+                #[cfg(target_arch = "wasm32")]
+                power_preference: wgpu::PowerPreference::HighPerformance,
                 ..Default::default()
             })
             .await
@@ -231,7 +236,11 @@ impl WgpuDevice {
             cache: RefCell::default(),
             timeline,
             failure,
-            adapter: format!("{:?}: {}", info.backend, info.name),
+            adapter: if info.name.is_empty() {
+                format!("{:?}", info.backend)
+            } else {
+                format!("{:?}: {}", info.backend, info.name)
+            },
             #[cfg(all(windows, feature = "pc-vulkan"))]
             backend,
         })

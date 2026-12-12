@@ -379,6 +379,46 @@ fn decode_bc4_block(src: &[u8]) -> [u8; 16] {
     std::array::from_fn(|i| pal[((bits >> (i * 3)) & 7) as usize])
 }
 
+/// A BC7 mode 6 block represents one line in RGBA space. The component-wise
+/// min/max diagonal collapses complementary colours or independent ORM
+/// channels. Fit an axis through the centroid instead, starting with the
+/// channel of greatest variance. Only the encoder changes, so the same bit
+/// stream works on hardware and in the fallback decoder.
+fn fit_bc7_endpoints(block: &[[u8; 4]; 16]) -> ([u8; 4], [u8; 4]) {
+    use glam::Vec4;
+    let sample = |p: &[u8; 4]| Vec4::from_array(p.map(f32::from));
+    let centre = block.iter().map(sample).sum::<Vec4>() * (1.0 / 16.0);
+    let delta = block.map(|p| sample(&p) - centre);
+    let variance = delta.iter().map(|&d| d * d).sum::<Vec4>();
+    let mut channel = 0;
+    for i in 1..4 {
+        if variance[i] > variance[channel] {
+            channel = i;
+        }
+    }
+    if variance[channel] == 0. {
+        return (block[0], block[0]);
+    }
+    let mut axis = Vec4::ZERO;
+    axis[channel] = 1.;
+    for _ in 0..3 {
+        axis = delta
+            .iter()
+            .map(|&d| d * d.dot(axis))
+            .sum::<Vec4>()
+            .normalize_or_zero();
+    }
+    let mut lo = 0_f32;
+    let mut hi = 0_f32;
+    for d in delta {
+        let t = d.dot(axis);
+        lo = lo.min(t);
+        hi = hi.max(t);
+    }
+    let endpoint = |t: f32| (centre + axis * t).round().to_array().map(|c| c as u8);
+    (endpoint(lo), endpoint(hi))
+}
+
 /// Hardware-conformant BC7 Mode 6 encoder (1 subset, 7-bit RGBA endpoints + unique P-bits + 4-bit indices).
 /// Bit layout (128 bits total):
 /// - bits 0..=6: mode 6 (`0b1000000` = `0x40`)
@@ -388,58 +428,49 @@ fn decode_bc4_block(src: &[u8]) -> [u8; 16] {
 fn encode_bc7_mode6_block(block: &[[u8; 4]; 16], out: &mut [u8]) {
     const WEIGHTS4: [u16; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
 
-    let mut min_c = [255_u8; 4];
-    let mut max_c = [0_u8; 4];
-    for p in block {
-        for ch in 0..4 {
-            min_c[ch] = min_c[ch].min(p[ch]);
-            max_c[ch] = max_c[ch].max(p[ch]);
+    let (e0, e1) = fit_bc7_endpoints(block);
+    // A shared parity bit should not change a fully opaque/transparent alpha.
+    // Otherwise pick the parity requiring fewer rounded components.
+    let parity = |c: [u8; 4]| match c[3] {
+        0 => 0,
+        255 => 1,
+        _ => u8::from(c.iter().map(|v| v & 1).sum::<u8>() >= 2),
+    };
+    let mut p0 = parity(e0);
+    let mut p1 = parity(e1);
+    let mut r0 = e0.map(|v| v >> 1);
+    let mut r1 = e1.map(|v| v >> 1);
+    let a = r0.map(|v| ((v << 1) | p0) as i32);
+    let b = r1.map(|v| ((v << 1) | p1) as i32);
+    let d: [i32; 4] = std::array::from_fn(|ch| b[ch] - a[ch]);
+    let norm = d.iter().map(|v| v * v).sum::<i32>().max(1);
+    let mut indices = [0u8; 16];
+    for (i, p) in block.iter().enumerate() {
+        let projection = (0..4).map(|c| (i32::from(p[c]) - a[c]) * d[c]).sum::<i32>();
+        // Search either side of the projection. Account for the exact
+        // integer interpolation weights and rounding performed by the GPU.
+        let k = ((projection * 15 + norm / 2) / norm).clamp(0, 15) as usize;
+        let mut best_err = i32::MAX;
+        for j in k.saturating_sub(1)..=(k + 1).min(15) {
+            let w = i32::from(WEIGHTS4[j]);
+            let err = (0..4)
+                .map(|ch| {
+                    let diff = i32::from(p[ch]) - (a[ch] + ((d[ch] * w + 32) >> 6));
+                    diff * diff
+                })
+                .sum::<i32>();
+            if err < best_err {
+                best_err = err;
+                indices[i] = j as u8;
+            }
         }
     }
-    let mut e0 = min_c;
-    let mut e1 = max_c;
-    let mut p0 = e0[0] & 1;
-    let mut p1 = e1[0] & 1;
-    let mut r0 = [e0[0] >> 1, e0[1] >> 1, e0[2] >> 1, e0[3] >> 1];
-    let mut r1 = [e1[0] >> 1, e1[1] >> 1, e1[2] >> 1, e1[3] >> 1];
-
-    let recon = |ep: [u8; 4], p: u8| -> [u8; 4] { std::array::from_fn(|ch| (ep[ch] << 1) | p) };
-    let mut c0 = recon(r0, p0);
-    let mut c1 = recon(r1, p1);
-
-    let pick_indices = |a: [u8; 4], b: [u8; 4]| -> [u8; 16] {
-        let mut idx_arr = [0_u8; 16];
-        for (i, p) in block.iter().enumerate() {
-            let mut best = 0_u8;
-            let mut best_err = u32::MAX;
-            for (k, &w) in WEIGHTS4.iter().enumerate() {
-                let mut err = 0_u32;
-                for ch in 0..4 {
-                    let interp = (((64 - w) * a[ch] as u16 + w * b[ch] as u16 + 32) >> 6) as i32;
-                    let d = p[ch] as i32 - interp;
-                    err += (d * d) as u32;
-                }
-                if err < best_err {
-                    best_err = err;
-                    best = k as u8;
-                }
-            }
-            idx_arr[i] = best;
-        }
-        idx_arr
-    };
-
-    let mut indices = pick_indices(c0, c1);
-    // Anchor pixel 0 must have MSB = 0 (index <= 7). If > 7, swap endpoints and invert indices.
     if indices[0] >= 8 {
         std::mem::swap(&mut r0, &mut r1);
         std::mem::swap(&mut p0, &mut p1);
-        std::mem::swap(&mut e0, &mut e1);
-        c0 = recon(r0, p0);
-        c1 = recon(r1, p1);
-        indices = pick_indices(c0, c1);
-        if indices[0] >= 8 {
-            indices[0] = 7;
+        // The 16 weights are symmetric. Reverse exactly for the 3-bit anchor.
+        for index in &mut indices {
+            *index = 15 - *index;
         }
     }
 
@@ -716,6 +747,25 @@ pub fn f16_to_f32(h: u16) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode6_keeps_anticorrelated_channels_and_anchor() {
+        for reverse in [true, false] {
+            let input = std::array::from_fn(|i| {
+                let ramp = (if reverse { 15 - i } else { i }) as u8 * 17;
+                [ramp, 255 - ramp, 66, 255]
+            });
+            let mut bits = [0u8; 16];
+            encode_bc7_mode6_block(&input, &mut bits);
+            let decoded = decode_bc7_mode6_block(&bits);
+            for (a, b) in input.into_iter().zip(decoded) {
+                assert_eq!(b[3], 255);
+                for c in 0..3 {
+                    assert!(a[c].abs_diff(b[c]) <= 4, "{a:?} -> {b:?}");
+                }
+            }
+        }
+    }
 
     fn gradient_rgba(w: u32, h: u32) -> Vec<u8> {
         let mut out = Vec::with_capacity((w * h * 4) as usize);

@@ -47,10 +47,14 @@ pub fn decode_png_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         .next_frame(&mut buffer)
         .map_err(|e| Error(format!("PNG frame error: {e}")))?;
     let raw = &buffer[..frame.buffer_size()];
-    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    let mut rgba = Vec::new();
     match frame.color_type {
-        png::ColorType::Rgba => rgba.extend_from_slice(raw),
+        png::ColorType::Rgba => {
+            buffer.truncate(frame.buffer_size());
+            return Ok((w, h, buffer));
+        }
         png::ColorType::Rgb => {
+            rgba.reserve_exact(raw.len() / 3 * 4);
             for px in raw.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
@@ -605,27 +609,91 @@ pub fn encode_hdr_rgba32f(width: u32, height: u32, pixels: &[[f32; 4]]) -> Vec<u
     out
 }
 
-fn srgb_to_linear(v: u8) -> f32 {
-    let x = v as f32 / 255.0;
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
+// Decoding a 4K sRGB mip pyramid used to call powf more than 80 million
+// times. The coarse inverse lookup is at most one code value from the
+// answer. Test the exact sRGB half-code boundaries to retain 8-bit rounding.
+struct SrgbFilter {
+    linear: [f32; 256],
+    threshold: [f32; 256],
+    inverse: [u8; 4097],
+}
+
+impl SrgbFilter {
+    fn new() -> Self {
+        let decode = |x: f32| {
+            let v = x / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let threshold = std::array::from_fn(|i| decode(i as f32 + 0.5));
+        let inverse =
+            std::array::from_fn(|i| threshold.partition_point(|&t| t <= i as f32 / 4096.) as u8);
+        Self {
+            linear: std::array::from_fn(|i| decode(i as f32)),
+            threshold,
+            inverse,
+        }
+    }
+
+    #[inline]
+    fn encode(&self, v: f32) -> u8 {
+        let index = ((v * 4096.) as usize).min(4096);
+        let lo = self.inverse[index];
+        lo + u8::from(v >= self.threshold[lo as usize])
     }
 }
 
-fn linear_to_srgb(v: f32) -> u8 {
-    let x = v.clamp(0.0, 1.0);
-    let s = if x <= 0.0031308 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    };
-    (s * 255.0).round() as u8
+static SRGB_FILTER: std::sync::LazyLock<SrgbFilter> = std::sync::LazyLock::new(SrgbFilter::new);
+
+fn half_mip(src: &[u8], width: usize, dst: &mut [u8], srgb: bool) {
+    let lut = &*SRGB_FILTER;
+    for (rows, out) in src
+        .chunks_exact(8 * width)
+        .zip(dst.chunks_exact_mut(2 * width))
+    {
+        let (a, b) = rows.split_at(4 * width);
+        for ((top, bottom), result) in a
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<8>().0)
+            .zip(out.as_chunks_mut::<4>().0)
+        {
+            let average = |c| {
+                let s = u16::from(top[c])
+                    + u16::from(top[c + 4])
+                    + u16::from(bottom[c])
+                    + u16::from(bottom[c + 4]);
+                ((s + 2) >> 2) as u8
+            };
+            if srgb {
+                for c in 0..3 {
+                    let s = lut.linear[top[c] as usize]
+                        + lut.linear[top[c + 4] as usize]
+                        + lut.linear[bottom[c] as usize]
+                        + lut.linear[bottom[c + 4] as usize];
+                    result[c] = lut.encode(s * 0.25);
+                }
+            } else {
+                result[0] = average(0);
+                result[1] = average(1);
+                result[2] = average(2);
+            }
+            result[3] = average(3);
+        }
+    }
 }
 
 pub fn downsample_rgba8(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, srgb: bool) -> Vec<u8> {
     let mut dst = vec![0_u8; dw as usize * dh as usize * 4];
+    if dw > 0 && sw == 2 * dw && sh == 2 * dh {
+        half_mip(src, sw as usize, &mut dst, srgb);
+        return dst;
+    }
+    let lut = &*SRGB_FILTER;
     for y in 0..dh as usize {
         let sy0 = (y * sh as usize / dh as usize).min(sh as usize - 1);
         let sy1 = (((y + 1) * sh as usize).div_ceil(dh as usize)).min(sh as usize);
@@ -640,9 +708,9 @@ pub fn downsample_rgba8(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, srgb: bo
                 for sx in sx0..sx1 {
                     let i = (sy * sw as usize + sx) * 4;
                     if srgb {
-                        acc[0] += srgb_to_linear(src[i]);
-                        acc[1] += srgb_to_linear(src[i + 1]);
-                        acc[2] += srgb_to_linear(src[i + 2]);
+                        acc[0] += lut.linear[src[i] as usize];
+                        acc[1] += lut.linear[src[i + 1] as usize];
+                        acc[2] += lut.linear[src[i + 2] as usize];
                     } else {
                         acc[0] += src[i] as f32 / 255.0;
                         acc[1] += src[i + 1] as f32 / 255.0;
@@ -654,9 +722,9 @@ pub fn downsample_rgba8(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, srgb: bo
             }
             let di = (y * dw as usize + x) * 4;
             if srgb {
-                dst[di] = linear_to_srgb(acc[0] / cnt);
-                dst[di + 1] = linear_to_srgb(acc[1] / cnt);
-                dst[di + 2] = linear_to_srgb(acc[2] / cnt);
+                dst[di] = lut.encode(acc[0] / cnt);
+                dst[di + 1] = lut.encode(acc[1] / cnt);
+                dst[di + 2] = lut.encode(acc[2] / cnt);
             } else {
                 dst[di] = ((acc[0] / cnt).clamp(0.0, 1.0) * 255.0).round() as u8;
                 dst[di + 1] = ((acc[1] / cnt).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -666,6 +734,33 @@ pub fn downsample_rgba8(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, srgb: bo
         }
     }
     dst
+}
+
+/// Convert a grayscale height tile or a macro scan to tangent-space slopes
+/// and zero-mean contrast. Filter the signed values in linear space. This lets
+/// a single extra texture lookup drive grain, bump and roughness at any LOD.
+fn pack_detail(rgba: &mut [u8], width: usize, height: usize) {
+    let luma: Vec<u8> = rgba
+        .chunks_exact(4)
+        .map(|p| ((54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32 + 128) >> 8) as u8)
+        .collect();
+    let mean = luma.iter().map(|&c| u64::from(c)).sum::<u64>() as f32 / luma.len() as f32;
+    let encode = |delta: f32| (128.0 + 4.0 * delta).round().clamp(0.0, 255.0) as u8;
+    for (i, p) in rgba.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i % width, i / width);
+        let left = if x == 0 { width - 1 } else { x - 1 };
+        let up = if y == 0 { height - 1 } else { y - 1 };
+        let right = if x + 1 == width { 0 } else { x + 1 };
+        let down = if y + 1 == height { 0 } else { y + 1 };
+        let du = luma[y * width + left] as f32 - luma[y * width + right] as f32;
+        let dv = luma[up * width + x] as f32 - luma[down * width + x] as f32;
+        p.copy_from_slice(&[
+            encode(du * 0.5),
+            encode(dv * 0.5),
+            encode(luma[i] as f32 - mean),
+            255,
+        ]);
+    }
 }
 
 pub fn cook_texture_2d(
@@ -687,25 +782,38 @@ pub fn cook_texture_2d(
         w = nw;
         h = nh;
     }
+    if meta.detail_from_height {
+        ensure(
+            !srgb
+                && !matches!(
+                    format,
+                    CookedPixelFormat::Bc5RgUnorm | CookedPixelFormat::Bc4RUnorm
+                ),
+            "height detail requires a linear RGB or RGBA texture format",
+        )?;
+        pack_detail(&mut rgba, w as usize, h as usize);
+    }
     let mut mips = Vec::new();
-    let mut cw = w;
-    let mut ch = h;
+    let (mut cw, mut ch) = (w, h);
     let mut current = rgba;
     loop {
-        let data = compress_rgba8(&current, cw, ch, format)?;
+        let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
+        let next = (meta.generate_mips && (cw > 1 || ch > 1))
+            .then(|| downsample_rgba8(&current, cw, ch, nw, nh, srgb));
+        let data = match format {
+            CookedPixelFormat::Rgba8Unorm | CookedPixelFormat::Rgba8UnormSrgb => current,
+            _ => compress_rgba8(&current, cw, ch, format)?,
+        };
         mips.push(TextureMip {
             width: cw,
             height: ch,
             data,
         });
-        if !meta.generate_mips || (cw == 1 && ch == 1) {
+        let Some(level) = next else {
             break;
-        }
-        let nw = (cw / 2).max(1);
-        let nh = (ch / 2).max(1);
-        current = downsample_rgba8(&current, cw, ch, nw, nh, srgb);
-        cw = nw;
-        ch = nh;
+        };
+        current = level;
+        (cw, ch) = (nw, nh);
     }
     let tex = TextureAsset {
         width: w,
@@ -745,5 +853,54 @@ fn align_format_color_space(fmt: CookedPixelFormat, cs: ColorSpace) -> CookedPix
             CookedPixelFormat::Astc6x6Unorm
         }
         (other, _) => other,
+    }
+}
+
+#[cfg(test)]
+mod texture_filter_tests {
+    use super::*;
+
+    #[test]
+    fn srgb_lookup_retains_byte_rounding_and_linear_alpha() {
+        let lut = &*SRGB_FILTER;
+        for code in 0..=255u8 {
+            assert_eq!(lut.encode(lut.linear[usize::from(code)]), code);
+        }
+        for i in 0..=65536 {
+            let v = i as f32 / 65536.;
+            let direct = lut.threshold.partition_point(|&edge| edge <= v);
+            assert_eq!(usize::from(lut.encode(v)), direct);
+        }
+        let src = [
+            0, 255, 33, 0, 255, 255, 33, 255, 255, 255, 33, 0, 0, 255, 33, 255,
+        ];
+        assert_eq!(
+            downsample_rgba8(&src, 2, 2, 1, 1, true),
+            [188, 255, 33, 128]
+        );
+        assert_eq!(
+            downsample_rgba8(&src, 2, 2, 1, 1, false),
+            [128, 255, 33, 128]
+        );
+    }
+
+    #[test]
+    fn detail_has_a_neutral_flat_and_repeatable_slopes() {
+        let mut flat = [62, 91, 71, 35];
+        pack_detail(&mut flat, 1, 1);
+        assert_eq!(flat, [128, 128, 128, 255]);
+        let src = [100, 100, 100, 0, 110, 110, 110, 0, 120, 120, 120, 0];
+        let mut row = src;
+        pack_detail(&mut row, 3, 1);
+        assert_eq!(
+            row,
+            [148, 128, 88, 255, 88, 128, 128, 255, 148, 128, 168, 255]
+        );
+        let mut column = src;
+        pack_detail(&mut column, 1, 3);
+        assert_eq!(
+            column,
+            [128, 148, 88, 255, 128, 88, 128, 255, 128, 148, 168, 255]
+        );
     }
 }

@@ -639,6 +639,7 @@ impl gpu::Device for WgpuDevice {
             min_filter: gfx::FilterMode::Linear,
             mipmap_filter: gfx::FilterMode::Nearest,
             compare: None,
+            anisotropy: 1,
         })
     }
 
@@ -665,6 +666,7 @@ impl gpu::Device for WgpuDevice {
             mag_filter: filt(desc.mag_filter),
             min_filter: filt(desc.min_filter),
             mipmap_filter: mip_filt(desc.mipmap_filter),
+            anisotropy_clamp: desc.anisotropy,
             compare: desc.compare.map(|c| match c {
                 gfx::DepthCompare::Less => wgpu::CompareFunction::Less,
                 gfx::DepthCompare::LessEqual => wgpu::CompareFunction::LessEqual,
@@ -826,6 +828,14 @@ impl gpu::Device for WgpuDevice {
                     blend: match color.blend {
                         gfx::Blend::Replace => None,
                         gfx::Blend::Alpha => Some(wgpu::BlendState::ALPHA_BLENDING),
+                        gfx::Blend::Additive => Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::SrcAlpha,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent::OVER,
+                        }),
                     },
                     write_mask: wgpu::ColorWrites::ALL,
                 })
@@ -1122,12 +1132,12 @@ impl WgpuDevice {
             .map(|attachment| {
                 Ok::<_, Error>(wgpu::RenderPassDepthStencilAttachment {
                     view: attachment.view.get(self.id)?,
-                    depth_ops: Some(wgpu::Operations {
-                        load: match attachment.load {
+                    depth_ops: attachment.ops.map(|(load, op)| wgpu::Operations {
+                        load: match load {
                             gpu::LoadOp::Load => wgpu::LoadOp::Load,
                             gpu::LoadOp::Clear(depth) => wgpu::LoadOp::Clear(depth),
                         },
-                        store: store(attachment.store),
+                        store: store(op),
                     }),
                     stencil_ops: None,
                 })
@@ -1158,6 +1168,9 @@ impl WgpuDevice {
                         gpu::IndexFormat::U32 => wgpu::IndexFormat::Uint32,
                     },
                 ),
+                gpu::RenderCommand::Viewport([x, y, width, height]) => {
+                    pass.set_viewport(*x as f32, *y as f32, *width as f32, *height as f32, 0., 1.)
+                }
                 gpu::RenderCommand::Scissor([x, y, width, height]) => {
                     pass.set_scissor_rect(*x, *y, *width, *height)
                 }

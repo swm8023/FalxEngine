@@ -1,5 +1,7 @@
 use crate::ecs::Entity;
-use crate::fileloader::cooked::{IblAsset, LightData, MaterialAsset, MeshAsset};
+use crate::fileloader::cooked::{
+    IblAsset, LightData, Lightmap, MaterialAsset, MeshAsset, ReflectionProbe,
+};
 use crate::foundation::math::Mat4;
 use crate::foundation::{CameraPose, PipelineId, Result, TargetId, WorldId, ensure};
 use crate::scene::{
@@ -15,13 +17,16 @@ pub struct TransformDelta {
     pub normal_to_world: Mat4,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MeshProxyDesc {
     pub mesh: AssetHandle<MeshAsset>,
     pub materials: Vec<Option<AssetHandle<MaterialAsset>>>,
     pub visible: bool,
     pub cast_shadow: bool,
     pub receive_shadow: bool,
+    pub lightmap: Option<Lightmap>,
+    /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
+    pub reflection_plane: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,6 +36,7 @@ pub struct EnvironmentProxyDesc {
     pub ibl_intensity: f32,
     pub ambient_color: [f32; 3],
     pub ambient_intensity: f32,
+    pub probe: Option<ReflectionProbe>,
 }
 
 impl Default for EnvironmentProxyDesc {
@@ -41,6 +47,7 @@ impl Default for EnvironmentProxyDesc {
             ibl_intensity: 1.0,
             ambient_color: [0.15, 0.18, 0.24],
             ambient_intensity: 0.25,
+            probe: None,
         }
     }
 }
@@ -104,6 +111,8 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
                     visible,
                     cast_shadow: mr.cast_shadow,
                     receive_shadow: mr.receive_shadow,
+                    lightmap: mr.lightmap,
+                    reflection_plane: mr.reflection_plane,
                 },
             ));
         }
@@ -119,6 +128,7 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
                     ibl_intensity: env.ibl_intensity,
                     ambient_color: env.ambient_color,
                     ambient_intensity: env.ambient_intensity,
+                    probe: env.probe,
                 },
             ));
         }
@@ -161,6 +171,8 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
                         visible,
                         cast_shadow: mr.cast_shadow,
                         receive_shadow: mr.receive_shadow,
+                        lightmap: mr.lightmap,
+                        reflection_plane: mr.reflection_plane,
                     },
                 ));
             }
@@ -185,6 +197,7 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
                     ibl_intensity: env.ibl_intensity,
                     ambient_color: env.ambient_color,
                     ambient_intensity: env.ambient_intensity,
+                    probe: env.probe,
                 },
             ));
         }

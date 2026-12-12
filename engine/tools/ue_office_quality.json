@@ -1,0 +1,13 @@
+{
+  "bake": 8192,
+  "threads": 8,
+  "samples": 1152,
+  "direct_samples": 672,
+  "lamps": 1.08,
+  "mantel": 63,
+  "curtain": 8.8,
+  "table": 25,
+  "skypower": 0.95,
+  "contact_samples": 160,
+  "contact_radius": 0.142
+}

@@ -1,0 +1,18 @@
+{
+  "bake": 4096,
+  "threads": 8,
+  "samples": 608,
+  "direct_samples": 352,
+  "lamps": 1.08,
+  "mantel": 63,
+  "curtain": 8.8,
+  "table": 25,
+  "skypower": 0.95,
+  "contact_samples": 120,
+  "contact_radius": 0.116,
+  "receivers": {
+    "SM_Plant_Potted01_b_021": 50,
+    "SM_Plant_Potted01_b_21": 50,
+    "SM_BeckLand_TrainStationWC_PottedPlants002": 75
+  }
+}

@@ -164,11 +164,11 @@ pub fn scan_workspace(
             // Shader module source or glTF external binary buffer — referenced by sibling manifest.
             continue;
         }
-        let source_bytes = files[&rel_path].clone();
-        let source_hash = hex_encode(&sha256(&source_bytes)[..16]);
+        let source_bytes = &files[&rel_path];
+        let source_hash = hex_encode(&sha256(source_bytes)[..16]);
 
         if lower.ends_with(".scene.toml") {
-            let scene = SceneToml::parse(&rel_path, &source_bytes)?;
+            let scene = SceneToml::parse(&rel_path, source_bytes)?;
             let pkg = source_to_package_path(&rel_path, ".scene.toml")?;
             registry.insert(AssetRecord {
                 uid: scene.uid,
@@ -182,7 +182,7 @@ pub fn scan_workspace(
                 is_builtin: false,
             })?;
         } else if lower.ends_with(".material.toml") {
-            let mat = MaterialToml::parse(&rel_path, &source_bytes)?;
+            let mat = MaterialToml::parse(&rel_path, source_bytes)?;
             let pkg = source_to_package_path(&rel_path, ".material.toml")?;
             registry.insert(AssetRecord {
                 uid: mat.uid,
@@ -196,7 +196,7 @@ pub fn scan_workspace(
                 is_builtin: false,
             })?;
         } else if lower.ends_with(".anim.toml") {
-            let anim = AnimationToml::parse(&rel_path, &source_bytes)?;
+            let anim = AnimationToml::parse(&rel_path, source_bytes)?;
             let pkg = source_to_package_path(&rel_path, ".anim.toml")?;
             registry.insert(AssetRecord {
                 uid: anim.uid,
@@ -210,8 +210,8 @@ pub fn scan_workspace(
                 is_builtin: false,
             })?;
         } else if lower.ends_with(".shader.toml") {
-            let text = std::str::from_utf8(&source_bytes)
-                .map_err(|e| Error(format!("{rel_path}: {e}")))?;
+            let text =
+                std::str::from_utf8(source_bytes).map_err(|e| Error(format!("{rel_path}: {e}")))?;
             let header: ShaderUidHeader =
                 toml::from_str(text).map_err(|e| Error(format!("{rel_path}: {e}")))?;
             let pkg = source_to_package_path(&rel_path, ".shader.toml")?;
@@ -242,7 +242,7 @@ pub fn scan_workspace(
                     MetaKind::Hdri => AssetMeta::new_hdri(uid),
                     MetaKind::Model => {
                         let imported =
-                            import_gltf(&rel_path, &source_bytes, 1.0, true, &|ext_path| {
+                            import_gltf(&rel_path, source_bytes, 1.0, true, &|ext_path| {
                                 files.get(ext_path).cloned()
                             })?;
                         let subs = build_model_sub_assets(uid, &imported);

@@ -17,6 +17,14 @@ pub const ANIMATION_MAGIC: &[u8; 8] = b"FLXANM01";
 pub const SCENE_V3_MAGIC: &[u8; 8] = b"FLXSCN03";
 const SCENE_LEGACY_VERSION: u32 = 1;
 const SCENE_POST_PROCESS_VERSION: u32 = 2;
+const SCENE_LIGHTING_VERSION: u32 = 3;
+const SCENE_AREA_VERSION: u32 = 4;
+const MESH_LIGHTMAP_VERSION: u32 = 2;
+const MATERIAL_SURFACE_VERSION: u32 = 2;
+const MATERIAL_LAYER_VERSION: u32 = 3;
+const MATERIAL_DETAIL_VERSION: u32 = 4;
+const MATERIAL_TRANSMISSION_VERSION: u32 = 5;
+const MATERIAL_LENS_VERSION: u32 = 6;
 pub const COOKED_FORMAT_VERSION: u32 = 1;
 pub const MAX_COOKED_ENTRY: u64 = 128 * 1024 * 1024;
 pub const MAX_SCENE_ENTITIES: usize = 65_536;
@@ -29,10 +37,11 @@ pub struct MeshVertex {
     pub normal: [f32; 3],
     pub tangent: [f32; 4],
     pub uv: [f32; 2],
+    pub lightmap_uv: [f32; 2],
 }
 
 impl MeshVertex {
-    pub const STRIDE: usize = 48;
+    pub const STRIDE: usize = 56;
 
     pub fn write_bytes(&self, out: &mut Vec<u8>) {
         for v in self
@@ -41,6 +50,7 @@ impl MeshVertex {
             .chain(self.normal)
             .chain(self.tangent)
             .chain(self.uv)
+            .chain(self.lightmap_uv)
         {
             out.extend_from_slice(&v.to_le_bytes());
         }
@@ -71,6 +81,12 @@ impl MeshAsset {
     pub fn validate(&self) -> Result<()> {
         ensure(!self.vertices.is_empty(), "mesh has no vertices")?;
         ensure(!self.indices.is_empty(), "mesh has no indices")?;
+        ensure(
+            self.vertices
+                .iter()
+                .all(|v| v.lightmap_uv.into_iter().all(f32::is_finite)),
+            "invalid lightmap UV",
+        )?;
         ensure(
             !self.submeshes.is_empty() && self.submeshes.len() <= MAX_SUBMESHES,
             "invalid submesh count",
@@ -104,7 +120,12 @@ impl MeshAsset {
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(MESH_MAGIC);
-        w.u32(COOKED_FORMAT_VERSION);
+        let lightmap = self.vertices.iter().any(|v| v.lightmap_uv != [0.; 2]);
+        w.u32(if lightmap {
+            MESH_LIGHTMAP_VERSION
+        } else {
+            COOKED_FORMAT_VERSION
+        });
         for v in self.aabb_min.into_iter().chain(self.aabb_max) {
             w.f32(v);
         }
@@ -118,6 +139,11 @@ impl MeshAsset {
                 .chain(v.uv)
             {
                 w.f32(f);
+            }
+            if lightmap {
+                for f in v.lightmap_uv {
+                    w.f32(f);
+                }
             }
         }
         w.u32(self.indices.len() as u32);
@@ -148,8 +174,9 @@ impl MeshAsset {
         )?;
         let mut r = Reader::new(bytes);
         ensure(r.bytes(8)? == MESH_MAGIC, "invalid mesh signature")?;
+        let version = r.u32()?;
         ensure(
-            r.u32()? == COOKED_FORMAT_VERSION,
+            matches!(version, COOKED_FORMAT_VERSION | MESH_LIGHTMAP_VERSION),
             "unsupported mesh version",
         )?;
         let aabb_min = [r.f32()?, r.f32()?, r.f32()?];
@@ -163,6 +190,11 @@ impl MeshAsset {
                 normal: [r.f32()?, r.f32()?, r.f32()?],
                 tangent: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
                 uv: [r.f32()?, r.f32()?],
+                lightmap_uv: if version == MESH_LIGHTMAP_VERSION {
+                    [r.f32()?, r.f32()?]
+                } else {
+                    [0.; 2]
+                },
             });
         }
         let icount = r.u32()? as usize;
@@ -615,6 +647,8 @@ pub enum AlphaMode {
     #[default]
     Opaque = 0,
     Mask = 1,
+    Blend = 2,
+    Additive = 3,
 }
 
 impl AlphaMode {
@@ -622,8 +656,93 @@ impl AlphaMode {
         match v {
             0 => Ok(Self::Opaque),
             1 => Ok(Self::Mask),
+            2 => Ok(Self::Blend),
+            3 => Ok(Self::Additive),
             _ => Err(Error("invalid alpha mode".into())),
         }
+    }
+}
+
+/// Row-major atlas of equally sized emission frames. The shader blends
+/// consecutive cells in linear light and wraps the final cell to the first.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmissiveAnimation {
+    pub columns: u32,
+    pub rows: u32,
+    pub fps: f32,
+}
+
+/// Tiled high-frequency layer. The linear texture stores signed slopes in
+/// RG and signed surface contrast in B, all with 128 as the neutral value.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailLayer {
+    pub texture: AssetUid,
+    pub tiling: f32,
+    pub albedo: f32,
+    pub normal: f32,
+    pub roughness: f32,
+}
+
+impl DetailLayer {
+    pub fn parameters(self) -> [f32; 4] {
+        [self.tiling, self.albedo, self.normal, self.roughness]
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            !self.texture.is_nil()
+                && (0.001..=1024.).contains(&self.tiling)
+                && (0.0..=2.0).contains(&self.albedo)
+                && (0.0..=4.0).contains(&self.normal)
+                && (-1.0..=1.0).contains(&self.roughness),
+            "invalid material detail layer",
+        )
+    }
+}
+
+/// Dielectric sheet or symmetric biconvex lens. Distances are in world metres. Base colour
+/// is the transmitted fraction of white light at the attenuation distance.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transmission {
+    pub amount: f32,
+    pub ior: f32,
+    pub thickness: f32,
+    pub attenuation_distance: f32,
+    /// Curvature radius of both optical faces. Local Z is the optical axis.
+    /// Zero selects the thin sheet approximation.
+    #[serde(default)]
+    pub lens_radius: f32,
+    /// Difference between the blue and red indices of refraction.
+    #[serde(default)]
+    pub dispersion: f32,
+}
+
+impl Transmission {
+    pub fn parameters(self) -> [f32; 4] {
+        [
+            self.amount,
+            self.ior,
+            self.thickness,
+            self.attenuation_distance,
+        ]
+    }
+
+    fn validate(self, mode: AlphaMode) -> Result<()> {
+        ensure(
+            mode == AlphaMode::Blend
+                && (0.0..=1.0).contains(&self.amount)
+                && (1.0..=3.0).contains(&self.ior)
+                && (0.0..=100.).contains(&self.thickness)
+                && (0.0001..=10000.).contains(&self.attenuation_distance)
+                && (0.0..=1000.).contains(&self.lens_radius)
+                && (0.0..=0.2).contains(&self.dispersion)
+                && (self.lens_radius == 0.
+                    || (self.thickness > 0. && self.thickness <= 2. * self.lens_radius)),
+            "transmission requires alpha blending, a valid refractive index and distances in metres",
+        )
     }
 }
 
@@ -639,6 +758,17 @@ pub struct MaterialAsset {
     pub alpha_mode: AlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
+    /// Scale then translate UV0, shared by all maps including cutouts.
+    pub uv_transform: [f32; 4],
+    /// Grazing reflection of fibrous surfaces.
+    pub sheen: f32,
+    /// Diffuse backlighting through thin surfaces such as leaves.
+    pub translucency: f32,
+    pub clearcoat: f32,
+    pub coat_roughness: f32,
+    pub emissive_animation: Option<EmissiveAnimation>,
+    pub detail: Option<DetailLayer>,
+    pub transmission: Option<Transmission>,
     pub base_color_texture: Option<AssetUid>,
     pub normal_texture: Option<AssetUid>,
     pub metallic_roughness_texture: Option<AssetUid>,
@@ -647,6 +777,8 @@ pub struct MaterialAsset {
 }
 
 impl MaterialAsset {
+    pub const IDENTITY_UV: [f32; 4] = [1., 1., 0., 0.];
+
     pub fn default_pbr() -> Self {
         Self {
             shader: super::uid::builtin_uids::lit_shader(),
@@ -659,6 +791,14 @@ impl MaterialAsset {
             alpha_mode: AlphaMode::Opaque,
             alpha_cutoff: 0.5,
             double_sided: false,
+            uv_transform: Self::IDENTITY_UV,
+            sheen: 0.,
+            translucency: 0.,
+            clearcoat: 0.,
+            coat_roughness: 0.22,
+            emissive_animation: None,
+            detail: None,
+            transmission: None,
             base_color_texture: None,
             normal_texture: None,
             metallic_roughness_texture: None,
@@ -669,6 +809,26 @@ impl MaterialAsset {
 
     pub fn validate(&self) -> Result<()> {
         ensure(!self.shader.is_nil(), "material shader uid is nil")?;
+        if let Some(layer) = self.detail {
+            layer.validate()?;
+        }
+        if let Some(layer) = self.transmission {
+            layer.validate(self.alpha_mode)?;
+        }
+        if let Some(a) = self.emissive_animation {
+            ensure(
+                (1..=256).contains(&a.columns)
+                    && (1..=256).contains(&a.rows)
+                    && (0.0..=240.0).contains(&a.fps),
+                "invalid emissive atlas",
+            )?;
+        }
+        ensure(
+            self.uv_transform
+                .into_iter()
+                .all(|x| x.is_finite() && x.abs() <= 65536.),
+            "invalid UV transform",
+        )?;
         ensure(
             self.base_color
                 .into_iter()
@@ -677,6 +837,10 @@ impl MaterialAsset {
                     self.roughness,
                     self.occlusion_strength,
                     self.alpha_cutoff,
+                    self.sheen,
+                    self.translucency,
+                    self.clearcoat,
+                    self.coat_roughness,
                 ])
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(&v)),
             "material scalar/color parameter out of [0, 1]",
@@ -698,6 +862,7 @@ impl MaterialAsset {
             self.metallic_roughness_texture,
             self.occlusion_texture,
             self.emissive_texture,
+            self.detail.map(|d| d.texture),
         ]
         .into_iter()
         .flatten()
@@ -713,7 +878,32 @@ impl MaterialAsset {
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(MATERIAL_MAGIC);
-        w.u32(COOKED_FORMAT_VERSION);
+        let layered = self.transmission.is_some()
+            || self.detail.is_some()
+            || self.clearcoat != 0.
+            || self.coat_roughness != 0.22
+            || self.emissive_animation.is_some();
+        let extended = layered
+            || self.uv_transform != Self::IDENTITY_UV
+            || self.sheen != 0.
+            || self.translucency != 0.
+            || matches!(self.alpha_mode, AlphaMode::Blend | AlphaMode::Additive);
+        let optical = self
+            .transmission
+            .is_some_and(|t| t.lens_radius > 0. || t.dispersion > 0.);
+        w.u32(if optical {
+            MATERIAL_LENS_VERSION
+        } else if self.transmission.is_some() {
+            MATERIAL_TRANSMISSION_VERSION
+        } else if self.detail.is_some() {
+            MATERIAL_DETAIL_VERSION
+        } else if layered {
+            MATERIAL_LAYER_VERSION
+        } else if extended {
+            MATERIAL_SURFACE_VERSION
+        } else {
+            COOKED_FORMAT_VERSION
+        });
         w.bytes(self.shader.as_bytes());
         for f in self
             .base_color
@@ -740,14 +930,58 @@ impl MaterialAsset {
         ] {
             write_opt_uid(&mut w, slot);
         }
+        if extended {
+            for x in self
+                .uv_transform
+                .into_iter()
+                .chain([self.sheen, self.translucency])
+            {
+                w.f32(x);
+            }
+        }
+        if layered {
+            w.f32(self.clearcoat);
+            w.f32(self.coat_roughness);
+            w.bool(self.emissive_animation.is_some());
+            if let Some(a) = self.emissive_animation {
+                w.u32(a.columns);
+                w.u32(a.rows);
+                w.f32(a.fps);
+            }
+        }
+        if let Some(t) = self.transmission {
+            for p in t.parameters() {
+                w.f32(p);
+            }
+            if optical {
+                w.f32(t.lens_radius);
+                w.f32(t.dispersion);
+            }
+            w.bool(self.detail.is_some());
+        }
+        if let Some(d) = self.detail {
+            w.bytes(d.texture.as_bytes());
+            for p in d.parameters() {
+                w.f32(p);
+            }
+        }
         Ok(w.0)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(bytes);
         ensure(r.bytes(8)? == MATERIAL_MAGIC, "invalid material signature")?;
+        let version = r.u32()?;
         ensure(
-            r.u32()? == COOKED_FORMAT_VERSION,
+            matches!(
+                version,
+                COOKED_FORMAT_VERSION
+                    | MATERIAL_SURFACE_VERSION
+                    | MATERIAL_LAYER_VERSION
+                    | MATERIAL_DETAIL_VERSION
+                    | MATERIAL_TRANSMISSION_VERSION
+                    | MATERIAL_LENS_VERSION
+            ),
             "unsupported material version",
         )?;
         let shader = AssetUid::from_bytes(r.fixed::<16>()?);
@@ -765,6 +999,64 @@ impl MaterialAsset {
         let metallic_roughness_texture = read_opt_uid(&mut r)?;
         let occlusion_texture = read_opt_uid(&mut r)?;
         let emissive_texture = read_opt_uid(&mut r)?;
+        let (uv_transform, sheen, translucency) = if version >= MATERIAL_SURFACE_VERSION {
+            ([r.f32()?, r.f32()?, r.f32()?, r.f32()?], r.f32()?, r.f32()?)
+        } else {
+            ensure(
+                matches!(alpha_mode, AlphaMode::Opaque | AlphaMode::Mask),
+                "invalid legacy alpha mode",
+            )?;
+            (Self::IDENTITY_UV, 0., 0.)
+        };
+        let (clearcoat, coat_roughness, emissive_animation) = if version >= MATERIAL_LAYER_VERSION {
+            (
+                r.f32()?,
+                r.f32()?,
+                if r.bool()? {
+                    Some(EmissiveAnimation {
+                        columns: r.u32()?,
+                        rows: r.u32()?,
+                        fps: r.f32()?,
+                    })
+                } else {
+                    None
+                },
+            )
+        } else {
+            (0., 0.22, None)
+        };
+        let transmission = if version >= MATERIAL_TRANSMISSION_VERSION {
+            Some(Transmission {
+                amount: r.f32()?,
+                ior: r.f32()?,
+                thickness: r.f32()?,
+                attenuation_distance: r.f32()?,
+                lens_radius: if version >= MATERIAL_LENS_VERSION {
+                    r.f32()?
+                } else {
+                    0.
+                },
+                dispersion: if version >= MATERIAL_LENS_VERSION {
+                    r.f32()?
+                } else {
+                    0.
+                },
+            })
+        } else {
+            None
+        };
+        let detail =
+            if version == MATERIAL_DETAIL_VERSION || (transmission.is_some() && r.bool()?) {
+                Some(DetailLayer {
+                    texture: AssetUid::from_bytes(r.fixed::<16>()?),
+                    tiling: r.f32()?,
+                    albedo: r.f32()?,
+                    normal: r.f32()?,
+                    roughness: r.f32()?,
+                })
+            } else {
+                None
+            };
         r.done()?;
         let mat = Self {
             shader,
@@ -777,6 +1069,14 @@ impl MaterialAsset {
             alpha_mode,
             alpha_cutoff,
             double_sided,
+            uv_transform,
+            sheen,
+            translucency,
+            clearcoat,
+            coat_roughness,
+            emissive_animation,
+            detail,
+            transmission,
             base_color_texture,
             normal_texture,
             metallic_roughness_texture,
@@ -926,6 +1226,7 @@ pub enum LightKind {
     Directional = 0,
     Point = 1,
     Spot = 2,
+    Rect = 3,
 }
 
 impl LightKind {
@@ -934,8 +1235,77 @@ impl LightKind {
             0 => Ok(Self::Directional),
             1 => Ok(Self::Point),
             2 => Ok(Self::Spot),
+            3 => Ok(Self::Rect),
             _ => Err(Error("invalid light kind".into())),
         }
+    }
+}
+
+/// Baked, diffuse irradiance divided by pi. Atlas RGB stores sqrt(E/scale),
+/// independent of the surface albedo. UV1 selects the per-instance chart.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lightmap {
+    pub texture: AssetUid,
+    pub uv_transform: [f32; 4],
+    pub scale: f32,
+    /// Column-major world transform at bake time, for moved-object fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baked_model: Option<[f32; 16]>,
+}
+
+impl Lightmap {
+    pub fn validate(&self) -> Result<()> {
+        let [x, y, u, v] = self.uv_transform;
+        ensure(
+            !self.texture.is_nil()
+                && x > 0.
+                && y > 0.
+                && u >= 0.
+                && v >= 0.
+                && u + x <= 1.00001
+                && v + y <= 1.00001
+                && (0.0..=65504.).contains(&self.scale)
+                && self
+                    .baked_model
+                    .is_none_or(|m| m.into_iter().all(f32::is_finite)),
+            "invalid lightmap",
+        )
+    }
+
+    fn write(&self, w: &mut Writer) {
+        w.bytes(self.texture.as_bytes());
+        for f in self.uv_transform {
+            w.f32(f);
+        }
+        w.f32(self.scale);
+        w.bool(self.baked_model.is_some());
+        if let Some(model) = self.baked_model {
+            for f in model {
+                w.f32(f);
+            }
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        let texture = AssetUid::from_bytes(r.fixed::<16>()?);
+        let uv_transform = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+        let scale = r.f32()?;
+        let baked_model = if r.bool()? {
+            let mut model = [0.; 16];
+            for f in &mut model {
+                *f = r.f32()?;
+            }
+            Some(model)
+        } else {
+            None
+        };
+        Ok(Self {
+            texture,
+            uv_transform,
+            scale,
+            baked_model,
+        })
     }
 }
 
@@ -945,6 +1315,9 @@ pub struct MeshRendererData {
     pub materials: Vec<Option<AssetUid>>,
     pub cast_shadow: bool,
     pub receive_shadow: bool,
+    pub lightmap: Option<Lightmap>,
+    /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
+    pub reflection_plane: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -957,6 +1330,15 @@ pub struct LightData {
     pub outer_cone: f32,
     pub cast_shadow: bool,
     pub shadow_bias: f32,
+    /// Point/spot emitter radius in metres. For a directional light this
+    /// is the tangent of its angular half-width (radius at a distance of 1 m).
+    pub source_radius: f32,
+    /// Width and height of a local XY emitter, facing local -Z.
+    pub rect_size: [f32; 2],
+    /// Fraction of direct diffuse already present in a valid static bake.
+    pub baked_diffuse: f32,
+    /// Peak amplitude of deterministic temporal intensity modulation.
+    pub flicker: f32,
 }
 
 impl Default for LightData {
@@ -970,6 +1352,10 @@ impl Default for LightData {
             outer_cone: 0.6,
             cast_shadow: true,
             shadow_bias: 0.002,
+            source_radius: 0.,
+            rect_size: [1., 1.],
+            baked_diffuse: 0.,
+            flicker: 0.,
         }
     }
 }
@@ -991,6 +1377,30 @@ impl Default for CameraData {
     }
 }
 
+/// Parallax-correct a finite interior IBL. The capture need not lie at
+/// the centre of its proxy volume. All three positions are in world space.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReflectionProbe {
+    pub position: [f32; 3],
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl ReflectionProbe {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            (0..3).all(|i| {
+                self.min[i].is_finite()
+                    && self.max[i].is_finite()
+                    && self.min[i] < self.position[i]
+                    && self.position[i] < self.max[i]
+            }),
+            "invalid reflection probe bounds or capture position",
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EnvironmentData {
     pub ibl: Option<AssetUid>,
@@ -998,6 +1408,7 @@ pub struct EnvironmentData {
     pub ibl_intensity: f32,
     pub ambient_color: [f32; 3],
     pub ambient_intensity: f32,
+    pub probe: Option<ReflectionProbe>,
 }
 
 impl Default for EnvironmentData {
@@ -1008,6 +1419,7 @@ impl Default for EnvironmentData {
             ibl_intensity: 1.0,
             ambient_color: [0.15, 0.18, 0.24],
             ambient_intensity: 0.25,
+            probe: None,
         }
     }
 }
@@ -1059,12 +1471,31 @@ impl SceneAsset {
                     "invalid exposure",
                 )?;
             }
+            if let Some(probe) = e.environment.and_then(|e| e.probe) {
+                probe.validate()?;
+            }
+            if let Some(map) = e.mesh_renderer.as_ref().and_then(|m| m.lightmap) {
+                map.validate()?;
+            }
+            if let Some([x, y, z, d]) = e.mesh_renderer.as_ref().and_then(|m| m.reflection_plane) {
+                ensure(
+                    d.is_finite() && (x * x + y * y + z * z - 1.0).abs() < 0.001,
+                    "reflection plane needs a unit normal and a finite offset",
+                )?;
+            }
             if let Some(light) = &e.light {
                 ensure(
                     light.intensity.is_finite()
                         && light.intensity >= 0.0
                         && light.range.is_finite()
-                        && light.range > 0.0,
+                        && light.range > 0.0
+                        && (0.0..=10000.).contains(&light.source_radius)
+                        && light
+                            .rect_size
+                            .into_iter()
+                            .all(|v| (0.001..=10000.).contains(&v))
+                        && (0.0..=1.0).contains(&light.baked_diffuse)
+                        && (0.0..=1.0).contains(&light.flicker),
                     "invalid light parameters",
                 )?;
             }
@@ -1084,6 +1515,9 @@ impl SceneAsset {
         let mut deps = BTreeSet::new();
         for e in &self.entities {
             if let Some(mr) = &e.mesh_renderer {
+                if let Some(map) = mr.lightmap {
+                    deps.insert(map.texture);
+                }
                 if !mr.mesh.is_nil() {
                     deps.insert(mr.mesh);
                 }
@@ -1112,8 +1546,31 @@ impl SceneAsset {
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(SCENE_V3_MAGIC);
-        let with_settings = self.post_process != PostProcessSettings::default();
-        w.u32(if with_settings {
+        let with_area = self.entities.iter().any(|e| {
+            e.mesh_renderer
+                .as_ref()
+                .is_some_and(|m| m.reflection_plane.is_some())
+                || e.light.is_some_and(|l| {
+                    l.kind == LightKind::Rect
+                        || l.rect_size != [1., 1.]
+                        || l.baked_diffuse != 0.
+                        || l.flicker != 0.
+                })
+        });
+        let with_lighting = with_area
+            || self.entities.iter().any(|e| {
+                e.light.is_some_and(|l| l.source_radius != 0.)
+                    || e.environment.is_some_and(|env| env.probe.is_some())
+                    || e.mesh_renderer
+                        .as_ref()
+                        .is_some_and(|m| m.lightmap.is_some())
+            });
+        let with_settings = with_lighting || self.post_process != PostProcessSettings::default();
+        w.u32(if with_area {
+            SCENE_AREA_VERSION
+        } else if with_lighting {
+            SCENE_LIGHTING_VERSION
+        } else if with_settings {
             SCENE_POST_PROCESS_VERSION
         } else {
             SCENE_LEGACY_VERSION
@@ -1150,6 +1607,18 @@ impl SceneAsset {
             if e.animator.is_some() {
                 flags |= 1 << 4;
             }
+            if e.mesh_renderer
+                .as_ref()
+                .is_some_and(|m| m.lightmap.is_some())
+            {
+                flags |= 1 << 5;
+            }
+            if e.mesh_renderer
+                .as_ref()
+                .is_some_and(|m| m.reflection_plane.is_some())
+            {
+                flags |= 1 << 6;
+            }
             w.u8(flags);
             if let Some(mr) = &e.mesh_renderer {
                 w.bytes(mr.mesh.as_bytes());
@@ -1159,6 +1628,14 @@ impl SceneAsset {
                 }
                 w.bool(mr.cast_shadow);
                 w.bool(mr.receive_shadow);
+                if let Some(map) = &mr.lightmap {
+                    map.write(&mut w);
+                }
+                if let Some(plane) = mr.reflection_plane {
+                    for f in plane {
+                        w.f32(f);
+                    }
+                }
             }
             if let Some(l) = &e.light {
                 w.u8(l.kind as u8);
@@ -1171,6 +1648,14 @@ impl SceneAsset {
                 w.f32(l.outer_cone);
                 w.bool(l.cast_shadow);
                 w.f32(l.shadow_bias);
+                if with_lighting {
+                    w.f32(l.source_radius);
+                }
+                if with_area {
+                    for f in [l.rect_size[0], l.rect_size[1], l.baked_diffuse, l.flicker] {
+                        w.f32(f);
+                    }
+                }
             }
             if let Some(c) = &e.camera {
                 for f in c.pose.eye.into_iter().chain(c.pose.look_at) {
@@ -1190,6 +1675,14 @@ impl SceneAsset {
                     w.f32(f);
                 }
                 w.f32(env.ambient_intensity);
+                if with_lighting {
+                    w.bool(env.probe.is_some());
+                    if let Some(probe) = env.probe {
+                        for f in probe.position.into_iter().chain(probe.min).chain(probe.max) {
+                            w.f32(f);
+                        }
+                    }
+                }
             }
             if let Some(anim) = &e.animator {
                 w.bytes(anim.clip.as_bytes());
@@ -1212,7 +1705,13 @@ impl SceneAsset {
         let mut r = Reader::new(bytes);
         ensure(r.bytes(8)? == SCENE_V3_MAGIC, "invalid scene v3 signature")?;
         let version = r.u32()?;
-        if !matches!(version, SCENE_LEGACY_VERSION | SCENE_POST_PROCESS_VERSION) {
+        if !matches!(
+            version,
+            SCENE_LEGACY_VERSION
+                | SCENE_POST_PROCESS_VERSION
+                | SCENE_LIGHTING_VERSION
+                | SCENE_AREA_VERSION
+        ) {
             return Err(Error(format!(
                 "unsupported scene payload version {version}"
             )));
@@ -1233,6 +1732,17 @@ impl SceneAsset {
             };
             let visible = r.bool()?;
             let flags = r.u8()?;
+            ensure(flags & 0x80 == 0, "unsupported scene component")?;
+            let has_plane = flags & (1 << 6) != 0;
+            ensure(
+                !has_plane || (version >= SCENE_AREA_VERSION && flags & 1 != 0),
+                "unsupported reflection plane",
+            )?;
+            let has_lightmap = flags & (1 << 5) != 0;
+            ensure(
+                !has_lightmap || (version >= SCENE_LIGHTING_VERSION && flags & 1 != 0),
+                "unsupported lightmap component",
+            )?;
             let mesh_renderer = if flags & (1 << 0) != 0 {
                 let mesh = AssetUid::from_bytes(r.fixed::<16>()?);
                 let mcount = r.u32()? as usize;
@@ -1248,13 +1758,30 @@ impl SceneAsset {
                     materials,
                     cast_shadow,
                     receive_shadow,
+                    lightmap: if has_lightmap {
+                        Some(Lightmap::read(&mut r)?)
+                    } else {
+                        None
+                    },
+                    reflection_plane: if has_plane {
+                        Some([r.f32()?, r.f32()?, r.f32()?, r.f32()?])
+                    } else {
+                        None
+                    },
                 })
             } else {
                 None
             };
             let light = if flags & (1 << 1) != 0 {
                 Some(LightData {
-                    kind: LightKind::from_u8(r.u8()?)?,
+                    kind: {
+                        let kind = LightKind::from_u8(r.u8()?)?;
+                        ensure(
+                            version >= SCENE_AREA_VERSION || kind != LightKind::Rect,
+                            "invalid legacy light kind",
+                        )?;
+                        kind
+                    },
                     color: [r.f32()?, r.f32()?, r.f32()?],
                     intensity: r.f32()?,
                     range: r.f32()?,
@@ -1262,6 +1789,26 @@ impl SceneAsset {
                     outer_cone: r.f32()?,
                     cast_shadow: r.bool()?,
                     shadow_bias: r.f32()?,
+                    source_radius: if version >= SCENE_LIGHTING_VERSION {
+                        r.f32()?
+                    } else {
+                        0.
+                    },
+                    rect_size: if version >= SCENE_AREA_VERSION {
+                        [r.f32()?, r.f32()?]
+                    } else {
+                        [1., 1.]
+                    },
+                    baked_diffuse: if version >= SCENE_AREA_VERSION {
+                        r.f32()?
+                    } else {
+                        0.
+                    },
+                    flicker: if version >= SCENE_AREA_VERSION {
+                        r.f32()?
+                    } else {
+                        0.
+                    },
                 })
             } else {
                 None
@@ -1288,6 +1835,15 @@ impl SceneAsset {
                     ibl_intensity: r.f32()?,
                     ambient_color: [r.f32()?, r.f32()?, r.f32()?],
                     ambient_intensity: r.f32()?,
+                    probe: if version >= SCENE_LIGHTING_VERSION && r.bool()? {
+                        Some(ReflectionProbe {
+                            position: [r.f32()?, r.f32()?, r.f32()?],
+                            min: [r.f32()?, r.f32()?, r.f32()?],
+                            max: [r.f32()?, r.f32()?, r.f32()?],
+                        })
+                    } else {
+                        None
+                    },
                 })
             } else {
                 None
@@ -1315,7 +1871,7 @@ impl SceneAsset {
                 animator,
             });
         }
-        let post_process = if version == SCENE_POST_PROCESS_VERSION {
+        let post_process = if version >= SCENE_POST_PROCESS_VERSION {
             serde_json::from_str(&r.string(16 * 1024)?)
                 .map_err(|e| Error(format!("decode scene post_process: {e}")))?
         } else {
@@ -1439,6 +1995,169 @@ mod tests {
         );
     }
 
+    #[test]
+    fn surface_layers_use_the_earliest_compatible_material_format() {
+        let roundtrip = |mat: &MaterialAsset, version: u32| {
+            let bytes = mat.encode().unwrap();
+            assert_eq!(&bytes[8..12], &version.to_le_bytes());
+            assert_eq!(MaterialAsset::decode(&bytes).unwrap(), *mat);
+            assert!(MaterialAsset::decode(&bytes[..bytes.len() - 1]).is_err());
+        };
+        let mut mat = MaterialAsset::default_pbr();
+        roundtrip(&mat, COOKED_FORMAT_VERSION);
+        mat.uv_transform = [4., 1., 0., 0.25];
+        mat.sheen = 0.33;
+        mat.translucency = 0.41;
+        mat.alpha_mode = AlphaMode::Blend;
+        roundtrip(&mat, MATERIAL_SURFACE_VERSION);
+        mat.alpha_mode = AlphaMode::Additive;
+        mat.clearcoat = 0.3;
+        mat.coat_roughness = 0.16;
+        mat.emissive_animation = Some(EmissiveAnimation {
+            columns: 8,
+            rows: 8,
+            fps: 24.,
+        });
+        roundtrip(&mat, MATERIAL_LAYER_VERSION);
+        let texture = AssetUid::deterministic("test", "detail");
+        mat.detail = Some(DetailLayer {
+            texture,
+            tiling: 6.,
+            albedo: 0.29,
+            normal: 0.35,
+            roughness: -0.1,
+        });
+        assert_eq!(mat.dependencies(), vec![texture]);
+        mat.normal_texture = Some(texture);
+        assert_eq!(mat.dependencies(), vec![texture]);
+        roundtrip(&mat, MATERIAL_DETAIL_VERSION);
+        mat.transmission = Some(Transmission {
+            amount: 0.88,
+            ior: 1.52,
+            thickness: 0.03,
+            attenuation_distance: 0.1,
+            lens_radius: 0.,
+            dispersion: 0.,
+        });
+        assert!(mat.encode().is_err());
+        mat.alpha_mode = AlphaMode::Blend;
+        roundtrip(&mat, MATERIAL_TRANSMISSION_VERSION);
+        mat.detail.as_mut().unwrap().tiling = f32::NAN;
+        assert!(mat.encode().is_err());
+        mat.detail = None;
+        roundtrip(&mat, MATERIAL_TRANSMISSION_VERSION);
+        mat.transmission.as_mut().unwrap().lens_radius = 0.28;
+        mat.transmission.as_mut().unwrap().dispersion = 0.008;
+        roundtrip(&mat, MATERIAL_LENS_VERSION);
+        mat.transmission.as_mut().unwrap().lens_radius = 0.01;
+        assert!(mat.encode().is_err());
+        mat.transmission.as_mut().unwrap().lens_radius = 0.;
+        mat.transmission.as_mut().unwrap().dispersion = f32::NAN;
+        assert!(mat.encode().is_err());
+        mat.transmission.as_mut().unwrap().dispersion = 0.;
+        mat.transmission.as_mut().unwrap().attenuation_distance = 0.;
+        assert!(mat.encode().is_err());
+        mat.transmission = None;
+        mat.emissive_animation.as_mut().unwrap().columns = 0;
+        assert!(mat.encode().is_err());
+    }
+
+    #[test]
+    fn interior_lighting_roundtrip_and_invalid_placements() {
+        let tex = AssetUid::deterministic("test", "GI");
+        let renderer = MeshRendererData {
+            mesh: AssetUid::deterministic("test", "desk"),
+            materials: vec![None],
+            cast_shadow: true,
+            receive_shadow: true,
+            reflection_plane: None,
+            lightmap: Some(Lightmap {
+                texture: tex,
+                uv_transform: [0.25, 0.25, 0.5, 0.5],
+                scale: 13.6,
+                baked_model: Some([
+                    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+                ]),
+            }),
+        };
+        let mut scene = SceneAsset {
+            name: "Study".into(),
+            post_process: PostProcessSettings {
+                local_exposure: true,
+                ..Default::default()
+            },
+            entities: vec![SceneEntityData {
+                id: 1,
+                parent: None,
+                name: "Desk".into(),
+                transform: Default::default(),
+                visible: true,
+                mesh_renderer: Some(renderer),
+                camera: None,
+                animator: None,
+                light: Some(LightData {
+                    source_radius: 0.015,
+                    ..Default::default()
+                }),
+                environment: Some(EnvironmentData {
+                    probe: Some(ReflectionProbe {
+                        min: [-2.; 3],
+                        max: [2.; 3],
+                        position: [0., 1., 0.5],
+                    }),
+                    ..Default::default()
+                }),
+            }],
+        };
+        let verify = |scene: &SceneAsset, version: u32| {
+            let payload = scene.encode().unwrap();
+            assert_eq!(&payload[8..12], &version.to_le_bytes());
+            assert_eq!(SceneAsset::decode(&payload).unwrap(), *scene);
+            assert!(scene.dependencies().contains(&tex));
+        };
+        verify(&scene, SCENE_LIGHTING_VERSION);
+        scene.entities[0]
+            .mesh_renderer
+            .as_mut()
+            .unwrap()
+            .reflection_plane = Some([0., 1., 0., -0.78]);
+        verify(&scene, SCENE_AREA_VERSION);
+        let mut invalid = scene.encode().unwrap();
+        invalid[8..12].copy_from_slice(&SCENE_LIGHTING_VERSION.to_le_bytes());
+        assert!(SceneAsset::decode(&invalid).is_err());
+        scene.entities[0].light = Some(LightData {
+            kind: LightKind::Rect,
+            rect_size: [1.8, 2.9],
+            baked_diffuse: 0.75,
+            flicker: 0.04,
+            ..Default::default()
+        });
+        verify(&scene, SCENE_AREA_VERSION);
+        for plane in [[0., 2., 0., 0.], [0.; 4], [0., 1., 0., f32::NAN]] {
+            scene.entities[0]
+                .mesh_renderer
+                .as_mut()
+                .unwrap()
+                .reflection_plane = Some(plane);
+            assert!(scene.encode().is_err());
+        }
+        scene.entities[0]
+            .mesh_renderer
+            .as_mut()
+            .unwrap()
+            .reflection_plane = None;
+        verify(&scene, SCENE_AREA_VERSION);
+        scene.entities[0]
+            .mesh_renderer
+            .as_mut()
+            .unwrap()
+            .lightmap
+            .as_mut()
+            .unwrap()
+            .uv_transform[2] = 0.9;
+        assert!(scene.encode().is_err());
+    }
+
     fn sample_cube_tex(size: u32) -> TextureAsset {
         let len = CookedPixelFormat::Rgba16Float
             .layer_byte_len(size, size)
@@ -1474,18 +2193,21 @@ mod tests {
                     normal: [0.0, 1.0, 0.0],
                     tangent: [1.0, 0.0, 0.0, 1.0],
                     uv: [0.0, 0.0],
+                    lightmap_uv: [0.; 2],
                 },
                 MeshVertex {
                     position: [1.0, 0.0, 0.0],
                     normal: [0.0, 1.0, 0.0],
                     tangent: [1.0, 0.0, 0.0, 1.0],
                     uv: [1.0, 0.0],
+                    lightmap_uv: [0.; 2],
                 },
                 MeshVertex {
                     position: [0.0, 0.0, 1.0],
                     normal: [0.0, 1.0, 0.0],
                     tangent: [1.0, 0.0, 0.0, 1.0],
                     uv: [0.0, 1.0],
+                    lightmap_uv: [0.; 2],
                 },
             ],
             indices: vec![0, 1, 2],
@@ -1610,6 +2332,8 @@ mod tests {
                         materials: vec![Some(mat_uid)],
                         cast_shadow: true,
                         receive_shadow: true,
+                        lightmap: None,
+                        reflection_plane: None,
                     }),
                     light: None,
                     camera: None,

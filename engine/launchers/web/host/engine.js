@@ -6,6 +6,19 @@ async function shader(name) {
   return response.text();
 }
 
+// Match the maximum render target accepted by engine_tick. Apply a single
+// scale to both axes so that a wide or portrait canvas keeps its projection.
+export function viewportSize(cssWidth, cssHeight, dpr, scale, minimumDensity) {
+  const density = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const custom = scale === "1" || scale === "1.5" || scale === "2";
+  const preferred = Number(minimumDensity);
+  const automatic = preferred === 1.5 || preferred === 2
+    ? Math.max(density, preferred) : Math.min(density, 2);
+  const ratio = Math.min(custom ? density * Number(scale) : automatic,
+                         8192 / Math.max(1, cssWidth, cssHeight));
+  return [Math.max(1, Math.round(cssWidth * ratio)), Math.max(1, Math.round(cssHeight * ratio))];
+}
+
 export async function createEngine(canvas, bindingsUrl, report = console.log) {
   const exports = await import(new URL(bindingsUrl, import.meta.url));
   let wasm;
@@ -39,9 +52,8 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
   let running = true, lastError = "", raf;
   function frame() {
     if (!running) return;
-    const ratio = Math.min(devicePixelRatio || 1, 2);
-    const width = Math.max(1, Math.min(4096, Math.round(canvas.clientWidth * ratio)));
-    const height = Math.max(1, Math.min(4096, Math.round(canvas.clientHeight * ratio)));
+    const [width, height] = viewportSize(canvas.clientWidth, canvas.clientHeight, devicePixelRatio,
+                                         canvas.dataset.renderScale, canvas.dataset.minimumDensity);
     if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
     try {
       call("engine_tick", width, height);

@@ -1,13 +1,13 @@
 use super::RenderTarget;
 use super::sync::EnvironmentProxyDesc;
-use crate::fileloader::cooked::{LightData, MaterialAsset, MeshAsset};
+use crate::fileloader::cooked::{LightData, Lightmap, MaterialAsset, MeshAsset};
 use crate::foundation::math::Mat4;
 use crate::foundation::{CameraPose, Result, ensure};
 use crate::scene::{AssetHandle, AssetStore};
 
 #[path = "pbr_renderer.rs"]
 mod renderer;
-pub use renderer::{PbrRenderer, PbrShaders};
+pub use renderer::{MAX_PUNCTUAL_LIGHTS, PbrRenderer, PbrShaders, VIEW_UNIFORM_BYTES};
 
 #[derive(Clone)]
 pub struct PbrDrawItem {
@@ -19,6 +19,9 @@ pub struct PbrDrawItem {
     pub materials: Vec<Option<AssetHandle<MaterialAsset>>>,
     pub cast_shadow: bool,
     pub receive_shadow: bool,
+    pub lightmap: Option<Lightmap>,
+    /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
+    pub reflection_plane: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Copy)]

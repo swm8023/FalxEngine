@@ -4,8 +4,20 @@ import { createServer } from "node:http";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { once } from "node:events";
 import { HttpFileSystem } from "../launchers/web/host/file-system.js";
+import { viewportSize } from "../launchers/web/host/engine.js";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
+
+test("the editor scales the backing buffer uniformly at high density", () => {
+  assert.deepEqual(viewportSize(1200, 800, 1, "auto", "1.5"), [1800, 1200]);
+  assert.deepEqual(viewportSize(1200, 800, 2, "auto", "1.5"), [2400, 1600]);
+  assert.deepEqual(viewportSize(1200, 800, 1, "1", "2"), [1200, 800]);
+  assert.deepEqual(viewportSize(1280, 720, 1.5, "1.5"), [2880, 1620]);
+  assert.deepEqual(viewportSize(2880, 1440, 1, "2"), [5760, 2880]);
+  assert.deepEqual(viewportSize(5120, 1440, 2, "2"), [8192, 2304]);
+  assert.deepEqual(viewportSize(1440, 5120, 2, "2"), [2304, 8192]);
+  assert.deepEqual(viewportSize(0, 0, NaN), [1, 1]);
+});
 
 async function server(handler) {
   const server = createServer(handler);

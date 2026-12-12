@@ -6,14 +6,15 @@ use crate::project::{AnimationToml, MaterialToml, SceneToml};
 use crate::registry::{AssetRecord, AssetRegistry};
 use falx_runtime::{
     fileloader::{
-        cooked::{CookedAsset, MaterialAsset},
+        cooked::{CookedAsset, MaterialAsset, TextureAsset},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     foundation::{Error, Result},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const COOKER_VERSION: u32 = 1;
+// Mesh imports now retain glTF TEXCOORD_1 and BLEND materials.
+pub const COOKER_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CookStats {
@@ -69,6 +70,20 @@ impl<'a> LazyCooker<'a> {
             .ok_or_else(|| Error(format!("unregistered package path {package_path}")))?;
         let cooked = self.cook_uid(uid, platform)?;
         Ok((uid, cooked))
+    }
+
+    /// Decode one texture for direct GPU upload without persisting a second
+    /// copy of all mip levels in the in-memory authoring directory.
+    pub fn preview_texture(&self, uid: AssetUid, platform: CookPlatform) -> Result<TextureAsset> {
+        let record = self
+            .registry
+            .get(uid)
+            .filter(|r| r.kind == ResourceKind::Texture && !r.is_builtin)
+            .ok_or_else(|| Error(format!("unregistered preview texture {uid}")))?;
+        match self.cook_uncached(record, platform)? {
+            CookedAsset::Texture(tex) => Ok(tex),
+            _ => Err(Error(format!("invalid preview texture {uid}"))),
+        }
     }
 
     pub fn cook_uid(&mut self, uid: AssetUid, platform: CookPlatform) -> Result<CookedAsset> {

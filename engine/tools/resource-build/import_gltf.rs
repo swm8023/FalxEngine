@@ -137,6 +137,7 @@ pub fn import_gltf(
                 .clamp(0.0, 1.0) as f32;
             let alpha_mode = match m["alphaMode"].as_str().unwrap_or("OPAQUE") {
                 "MASK" => AlphaMode::Mask,
+                "BLEND" => AlphaMode::Blend,
                 _ => AlphaMode::Opaque,
             };
             let alpha_cutoff = m["alphaCutoff"].as_f64().unwrap_or(0.5).clamp(0.0, 1.0) as f32;
@@ -162,6 +163,25 @@ pub fn import_gltf(
                     alpha_mode,
                     alpha_cutoff,
                     double_sided,
+                    uv_transform: MaterialAsset::IDENTITY_UV,
+                    sheen: 0.,
+                    translucency: 0.,
+                    clearcoat: m["extensions"]["KHR_materials_clearcoat"]["clearcoatFactor"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0) as f32,
+                    coat_roughness:
+                        m["extensions"]["KHR_materials_clearcoat"]["clearcoatRoughnessFactor"]
+                            .as_f64()
+                            .unwrap_or(if m["extensions"]["KHR_materials_clearcoat"].is_object() {
+                                0.
+                            } else {
+                                0.22
+                            })
+                            .clamp(0.0, 1.0) as f32,
+                    emissive_animation: None,
+                    detail: None,
+                    transmission: None,
                     base_color_texture: None,
                     normal_texture: None,
                     metallic_roughness_texture: None,
@@ -223,6 +243,13 @@ pub fn import_gltf(
                 } else {
                     vec![[0.0, 0.0]; vcount]
                 };
+                let lightmap_uvs = if let Some(uv_acc) = attrs["TEXCOORD_1"].as_u64() {
+                    let values = read_vec2_accessor(&buffers, &views, &accessors, uv_acc as usize)?;
+                    ensure(values.len() == vcount, "TEXCOORD_1 count mismatch")?;
+                    values
+                } else {
+                    Vec::new()
+                };
                 let tangents = if let Some(t_acc) = attrs["TANGENT"].as_u64() {
                     read_vec4_accessor(&buffers, &views, &accessors, t_acc as usize)?
                 } else if generate_tangents {
@@ -247,6 +274,7 @@ pub fn import_gltf(
                         normal: *normals.get(i).unwrap_or(&[0.0, 1.0, 0.0]),
                         tangent: *tangents.get(i).unwrap_or(&[1.0, 0.0, 0.0, 1.0]),
                         uv: *uvs.get(i).unwrap_or(&[0.0, 0.0]),
+                        lightmap_uv: lightmap_uvs.get(i).copied().unwrap_or_default(),
                     });
                 }
                 for idx in &indices {
@@ -928,6 +956,7 @@ pub fn builtin_sphere_mesh(rings: u32, sectors: u32) -> MeshAsset {
             normal: normals[i],
             tangent: tangents[i],
             uv: uvs[i],
+            lightmap_uv: [0.; 2],
         })
         .collect();
     MeshAsset {
@@ -975,6 +1004,7 @@ fn build_quad_mesh(
             normal: normals[i],
             tangent: tangents[i],
             uv: uvs[i],
+            lightmap_uv: [0.; 2],
         })
         .collect();
     MeshAsset {

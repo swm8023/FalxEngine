@@ -9,6 +9,7 @@ import type {
   TextureInspection,
   TextureMetaData,
   ThumbnailIndexMap,
+  ViewPose,
 } from "./types";
 import { useConsoleStore } from "./consoleStore";
 import { useEditorStore } from "./editorStore";
@@ -66,7 +67,7 @@ export class WasmEngineBridge implements EngineBridge {
     await engine.loadEditorShaders("./shaders.fshader");
 
     this.engine = engine;
-    this.storage = new ProjectStorage(engine);
+    this.storage = new ProjectStorage(engine, loadingProject => useEditorStore.setState({ loadingProject }));
     this.backendLabel = canvas.dataset.backend || "WebGPU";
 
     engine.input("MyGame");
@@ -81,6 +82,13 @@ export class WasmEngineBridge implements EngineBridge {
       }
     });
 
+    // A same-origin subdirectory can be opened directly from a local preview
+    // link. Keep the document editable in memory; Save As writes a local copy.
+    const preview = new URLSearchParams(window.location.search).get("preview");
+    if (preview && /^[a-z0-9_-]+$/i.test(preview)) {
+      const url = new URL(`./${preview}/`, window.location.href);
+      await this.storage.openHttpDirectory(url.href);
+    }
     pushLog("FalxEditor 就绪", false);
   }
 
@@ -200,6 +208,11 @@ export class WasmEngineBridge implements EngineBridge {
   switchScene(sceneUid: string): void {
     this.reqEngine().call("editor_switch_scene", sceneUid);
   }
+  previewCamera(pose: ViewPose, cut: boolean): void {
+    const engine = this.reqEngine();
+    engine.input(JSON.stringify(pose));
+    engine.call("editor_preview_camera", cut);
+  }
   setPostProcess(value: PostProcessSettings, commit: boolean): void {
     const engine = this.reqEngine();
     engine.input(JSON.stringify(value));
@@ -258,6 +271,11 @@ export class WasmEngineBridge implements EngineBridge {
   }
   setEntityShadows(id: number, cast: boolean, receive: boolean): void {
     this.reqEngine().call("editor_set_entity_shadows", id, cast, receive);
+  }
+  setReflectionPlane(id: number, plane: [number, number, number, number] | null): void {
+    const engine = this.reqEngine();
+    engine.input(JSON.stringify(plane));
+    engine.call("editor_set_reflection_plane", id);
   }
   setEntityLight(id: number, light: unknown): void {
     const engine = this.reqEngine();

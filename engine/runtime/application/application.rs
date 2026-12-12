@@ -189,6 +189,11 @@ impl Application {
             .and_then(|v| w.ecs.get::<Camera>(v.main_camera).map(|c| c.pose))
     }
 
+    /// Invalidate temporal colour, motion and exposure histories across a hard cut.
+    pub fn camera_cut(&mut self) {
+        self.activation = self.activation.wrapping_add(1);
+    }
+
     pub fn set_camera(&mut self, pose: CameraPose) -> Result<()> {
         ensure(pose.valid(), "invalid camera")?;
         let wid = self
@@ -355,6 +360,8 @@ mod tests {
                     materials: vec![Some(mat_uid)],
                     cast_shadow: true,
                     receive_shadow: true,
+                    lightmap: None,
+                    reflection_plane: None,
                 }),
                 light: None,
                 camera: None,

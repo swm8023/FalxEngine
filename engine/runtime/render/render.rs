@@ -70,6 +70,8 @@ pub fn render_frame(
                     materials: proxy.desc.materials.clone(),
                     cast_shadow: proxy.desc.cast_shadow,
                     receive_shadow: proxy.desc.receive_shadow,
+                    lightmap: proxy.desc.lightmap,
+                    reflection_plane: proxy.desc.reflection_plane,
                 })
                 .collect();
 

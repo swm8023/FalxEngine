@@ -24,7 +24,9 @@ pub fn cook_hdri_to_ibl(hdr_bytes: &[u8], meta: &HdriMeta) -> Result<IblAsset> {
     };
 
     let sky_size = meta.skybox_size.clamp(16, 512);
-    let sky_data = render_cube_mip(sky_size, |dir| sample_equirect(&pixels, w, h, dir));
+    let sky_data = render_cube_mip(sky_size, |dir| {
+        sample_equirect(&pixels, w, h, equirect_uv(dir))
+    });
     let skybox = TextureAsset {
         width: sky_size,
         height: sky_size,
@@ -39,10 +41,9 @@ pub fn cook_hdri_to_ibl(hdr_bytes: &[u8], meta: &HdriMeta) -> Result<IblAsset> {
         }],
     };
 
+    let panorama = Panorama::new(w, h, pixels);
     let irr_size = meta.irradiance_size.clamp(8, 64);
-    let irr_data = render_cube_mip(irr_size, |normal| {
-        convolve_irradiance(&pixels, w, h, normal)
-    });
+    let irr_data = render_cube_mip(irr_size, |normal| convolve_irradiance(&panorama, normal));
     let irradiance = TextureAsset {
         width: irr_size,
         height: irr_size,
@@ -58,7 +59,7 @@ pub fn cook_hdri_to_ibl(hdr_bytes: &[u8], meta: &HdriMeta) -> Result<IblAsset> {
     };
 
     let pre_size = meta.prefilter_size.clamp(16, 256);
-    let mip_levels = 5_u32.min(pre_size.trailing_zeros() + 1).max(1);
+    let mip_levels = pre_size.ilog2() + 1;
     let mut pre_mips = Vec::with_capacity(mip_levels as usize);
     for mip in 0..mip_levels {
         let s = (pre_size >> mip).max(1);
@@ -67,7 +68,15 @@ pub fn cook_hdri_to_ibl(hdr_bytes: &[u8], meta: &HdriMeta) -> Result<IblAsset> {
         } else {
             0.0
         };
-        let data = render_cube_mip(s, |dir| prefilter_ggx(&pixels, w, h, dir, roughness));
+        let data = if mip == 0 {
+            // Integrate the texel footprint even for the sharpest mip.
+            let solid_angle = 4. * PI / (6 * s * s) as f32;
+            render_cube_mip(s, |dir| panorama.sample(dir, solid_angle))
+        } else {
+            let samples = (32_u32 << mip).min(1024);
+            let kernel = ggx_kernel(roughness, samples);
+            render_cube_mip(s, |dir| prefilter_ggx(&panorama, dir, &kernel))
+        };
         pre_mips.push(TextureMip {
             width: s,
             height: s,
@@ -156,13 +165,74 @@ fn cube_direction(face: usize, u: f32, v: f32) -> Vec3 {
     dir.normalize()
 }
 
-fn sample_equirect(pixels: &[[f32; 4]], w: u32, h: u32, dir: Vec3) -> Vec3 {
+// A GGX sample covers a finite solid angle. Fetch an appropriately blurred
+// panorama so small, bright windows or lamps cannot appear as a noisy grid
+// of point reflections on a rough surface. Build in linear radiance.
+struct Panorama {
+    levels: Vec<(u32, u32, Vec<[f32; 4]>)>,
+}
+
+impl Panorama {
+    fn new(w: u32, h: u32, pixels: Vec<[f32; 4]>) -> Self {
+        let mut levels = vec![(w, h, pixels)];
+        while let Some((width, height, src)) = levels.last() {
+            let (w, h) = (*width, *height);
+            if w <= 4 || h <= 2 {
+                break;
+            }
+            let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
+            let mut dst = Vec::with_capacity((nw * nh) as usize);
+            for row in 0..nh {
+                let y0 = 2 * row;
+                let y1 = (y0 + 1).min(h - 1);
+                let area = |y: u32| ((y as f32 + 0.5) * PI / h as f32).sin();
+                let weight = area(y1) / (area(y0) + area(y1));
+                for col in 0..nw {
+                    let x0 = 2 * col;
+                    let x1 = (x0 + 1).min(w - 1);
+                    let sample = |x, y| Vec3::from_slice(&src[(y * w + x) as usize]);
+                    let a = sample(x0, y0) + sample(x1, y0);
+                    let b = sample(x0, y1) + sample(x1, y1);
+                    dst.push((a.lerp(b, weight) * 0.5).extend(1.).to_array());
+                }
+            }
+            levels.push((nw, nh, dst));
+        }
+        Self { levels }
+    }
+
+    fn sample(&self, dir: Vec3, solid_angle: f32) -> Vec3 {
+        let (w, h, _) = self.levels[0];
+        let latitude = (1. - dir.y * dir.y).max(0.).sqrt().max(1. / h as f32);
+        let area = (TAU * PI) * latitude / (w as f32 * h as f32);
+        // A little overlap between taps controls the variance near light sources.
+        let mip = (0.5 * (solid_angle / area).max(1.).log2() - 0.35)
+            .clamp(0., (self.levels.len() - 1) as f32);
+        let uv = equirect_uv(dir);
+        let sample = |i: usize| {
+            let (w, h, pixels) = &self.levels[i];
+            sample_equirect(pixels, *w, *h, uv)
+        };
+        let index = mip as usize;
+        let a = sample(index);
+        if mip.fract() < 0.001 {
+            return a;
+        }
+        a.lerp(sample(index + 1), mip.fract())
+    }
+}
+
+fn equirect_uv(dir: Vec3) -> (f32, f32) {
     let phi = dir.z.atan2(dir.x);
     let theta = dir.y.clamp(-1.0, 1.0).acos();
     let u = (phi / TAU + 0.5).rem_euclid(1.0);
     let v = (theta / PI).clamp(0.0, 1.0);
-    let fx = u * (w - 1) as f32;
-    let fy = v * (h - 1) as f32;
+    (u, v)
+}
+
+fn sample_equirect(pixels: &[[f32; 4]], w: u32, h: u32, (u, v): (f32, f32)) -> Vec3 {
+    let fx = (u * w as f32 - 0.5).rem_euclid(w as f32);
+    let fy = (v * h as f32 - 0.5).clamp(0., (h - 1) as f32);
     let x0 = (fx.floor() as u32).min(w - 1);
     let y0 = (fy.floor() as u32).min(h - 1);
     let x1 = (x0 + 1) % w;
@@ -202,7 +272,7 @@ fn tangent_basis(n: Vec3) -> (Vec3, Vec3) {
     (right, forward)
 }
 
-fn convolve_irradiance(pixels: &[[f32; 4]], w: u32, h: u32, normal: Vec3) -> Vec3 {
+fn convolve_irradiance(panorama: &Panorama, normal: Vec3) -> Vec3 {
     let (right, up) = tangent_basis(normal);
     let mut sum = Vec3::ZERO;
     let mut count = 0.0_f32;
@@ -215,11 +285,12 @@ fn convolve_irradiance(pixels: &[[f32; 4]], w: u32, h: u32, normal: Vec3) -> Vec
             let theta = (it as f32 + 0.5) * FRAC_PI_2 / theta_steps as f32;
             let (st, ct) = theta.sin_cos();
             let sample_dir = (right * (st * cp) + up * (st * sp) + normal * ct).normalize();
-            sum += sample_equirect(pixels, w, h, sample_dir) * ct * st;
-            count += 1.0;
+            let footprint = TAU * FRAC_PI_2 * st / (theta_steps * phi_steps) as f32;
+            sum += panorama.sample(sample_dir, footprint) * ct * st;
+            count += ct * st;
         }
     }
-    PI * sum / count.max(1.0)
+    sum / count.max(1.0)
 }
 
 fn radical_inverse_vdc(mut bits: u32) -> f32 {
@@ -231,81 +302,134 @@ fn radical_inverse_vdc(mut bits: u32) -> f32 {
     bits as f32 * 2.3283064e-10
 }
 
-fn importance_sample_ggx(xi_x: f32, xi_y: f32, n: Vec3, roughness: f32) -> Vec3 {
-    let a = roughness * roughness;
-    let phi = TAU * xi_x;
-    let cos_theta = ((1.0 - xi_y) / (1.0 + (a * a - 1.0) * xi_y))
-        .clamp(0.0, 1.0)
-        .sqrt();
-    let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
-    let (right, up) = tangent_basis(n);
-    (right * (phi.cos() * sin_theta) + up * (phi.sin() * sin_theta) + n * cos_theta).normalize()
+/// GGX half-vector sampling with N = V. Generate the local light directions
+/// once per mip instead of evaluating trigonometry per sample per cube pixel.
+fn ggx_kernel(roughness: f32, samples: u32) -> Vec<(Vec3, f32)> {
+    let alpha2 = roughness.powi(4);
+    let mut kernel = Vec::with_capacity(samples as usize);
+    for i in 0..samples {
+        let (sp, cp) = (TAU * i as f32 / samples as f32).sin_cos();
+        let y = radical_inverse_vdc(i);
+        let nh2 = (1. - y) / (1. + (alpha2 - 1.) * y);
+        let nl = 2. * nh2 - 1.;
+        if nl <= 0. {
+            continue;
+        }
+        let r = (1. - nl * nl).max(0.).sqrt();
+        // In the split-sum approximation the reflected density is D(h)/4.
+        let denom = 1. + nh2 * (alpha2 - 1.);
+        let solid_angle = 4. * PI * denom * denom / (samples as f32 * alpha2);
+        kernel.push((Vec3::new(cp * r, sp * r, nl), solid_angle));
+    }
+    kernel
 }
 
-fn prefilter_ggx(pixels: &[[f32; 4]], w: u32, h: u32, r_dir: Vec3, roughness: f32) -> Vec3 {
-    if roughness < 0.01 {
-        return sample_equirect(pixels, w, h, r_dir);
-    }
-    let samples = 32_u32;
+fn prefilter_ggx(panorama: &Panorama, normal: Vec3, kernel: &[(Vec3, f32)]) -> Vec3 {
+    let (right, up) = tangent_basis(normal);
     let mut color = Vec3::ZERO;
-    let mut total_weight = 0.0_f32;
-    for i in 0..samples {
-        let xi_x = i as f32 / samples as f32;
-        let xi_y = radical_inverse_vdc(i);
-        let h_vec = importance_sample_ggx(xi_x, xi_y, r_dir, roughness);
-        let l = (2.0 * r_dir.dot(h_vec) * h_vec - r_dir).normalize();
-        let ndotl = r_dir.dot(l).max(0.0);
-        if ndotl > 0.0 {
-            color += sample_equirect(pixels, w, h, l) * ndotl;
-            total_weight += ndotl;
+    let mut total = 0.;
+    for &(local, footprint) in kernel {
+        let dir = local.x * right + local.y * up + local.z * normal;
+        color += panorama.sample(dir, footprint) * local.z;
+        total += local.z;
+    }
+    color / total.max(1.0e-6)
+}
+
+/// Uniform disk for visible-normal GGX sampling. All LUT cells use the same
+/// low-discrepancy sequence so bilinear filtering is continuous at grazing angles.
+fn brdf_disk() -> Vec<[f32; 2]> {
+    let count = 256;
+    (0..count)
+        .map(|i| {
+            let r = ((i as f32 + 0.5) / count as f32).sqrt();
+            let (sp, cp) = (TAU * radical_inverse_vdc(i)).sin_cos();
+            [r * cp, r * sp]
+        })
+        .collect()
+}
+
+/// Split-sum scale and bias using the same height-correlated Smith term as
+/// direct_weighted. Stretch the eye, sample visible normals on the projected
+/// disk, then unstretch. The remaining weight G2/G1 is bounded by one.
+fn integrate_brdf(nv: f32, roughness: f32, disk: &[[f32; 2]]) -> [f32; 2] {
+    let v = Vec3::new((1. - nv * nv).max(0.).sqrt(), 0., nv);
+    let alpha = roughness.max(0.045).powi(2);
+    let visibility = |c: f32| (c * c * (1. - alpha * alpha) + alpha * alpha).sqrt();
+    let gv = visibility(nv);
+    let vh = Vec3::new(alpha * v.x, 0., nv) / gv;
+    let s = 0.5 * (1. + vh.z);
+    let mut a = 0.;
+    let mut b = 0.;
+    for &[dx, dy] in disk {
+        let y = (1. - s) * (1. - dx * dx).max(0.).sqrt() + s * dy;
+        let z = (1. - dx * dx - y * y).max(0.).sqrt();
+        let h = Vec3::new(
+            alpha * (vh.x * z - vh.z * y),
+            alpha * dx,
+            (vh.z * z + vh.x * y).max(0.),
+        )
+        .normalize();
+        let vh_dot = v.dot(h).clamp(0., 1.);
+        let nl = 2. * vh_dot * h.z - nv;
+        if nl > 0. {
+            let weight = nl * (nv + gv) / (nl * gv + nv * visibility(nl));
+            let fc = (1. - vh_dot).powi(5);
+            a += (1. - fc) * weight;
+            b += fc * weight;
         }
     }
-    if total_weight > 0.0 {
-        color / total_weight
-    } else {
-        sample_equirect(pixels, w, h, r_dir)
-    }
-}
-
-fn geometry_schlick_ggx_ibl(ndotv: f32, roughness: f32) -> f32 {
-    let k = (roughness * roughness) * 0.5;
-    ndotv / (ndotv * (1.0 - k) + k).max(1e-5)
+    [a / disk.len() as f32, b / disk.len() as f32]
 }
 
 fn integrate_brdf_lut(size: u32) -> Vec<u8> {
-    let samples = 32_u32;
+    let disk = brdf_disk();
     let mut out = Vec::with_capacity(size as usize * size as usize * 8);
     for y in 0..size {
-        let roughness = ((y as f32 + 0.5) / size as f32).max(0.02);
+        let roughness = (y as f32 + 0.5) / size as f32;
         for x in 0..size {
-            let ndotv = ((x as f32 + 0.5) / size as f32).max(0.02);
-            let v = Vec3::new((1.0 - ndotv * ndotv).max(0.0).sqrt(), 0.0, ndotv);
-            let n = Vec3::Z;
-            let mut a = 0.0_f32;
-            let mut b = 0.0_f32;
-            for i in 0..samples {
-                let xi_x = i as f32 / samples as f32;
-                let xi_y = radical_inverse_vdc(i);
-                let h = importance_sample_ggx(xi_x, xi_y, n, roughness);
-                let l = (2.0 * v.dot(h) * h - v).normalize();
-                let ndotl = l.z.max(0.0);
-                let ndoth = h.z.max(0.0);
-                let vdoth = v.dot(h).max(0.0);
-                if ndotl > 0.0 {
-                    let g = geometry_schlick_ggx_ibl(ndotv, roughness)
-                        * geometry_schlick_ggx_ibl(ndotl, roughness);
-                    let g_vis = (g * vdoth) / (ndoth * ndotv).max(1e-5);
-                    let fc = (1.0 - vdoth).powi(5);
-                    a += (1.0 - fc) * g_vis;
-                    b += fc * g_vis;
-                }
-            }
-            let scale = a / samples as f32;
-            let bias = b / samples as f32;
+            let nv = (x as f32 + 0.5) / size as f32;
+            let [scale, bias] = integrate_brdf(nv, roughness, &disk);
             for val in [scale, bias, 0.0, 1.0] {
                 out.extend_from_slice(&f32_to_f16(val).to_le_bytes());
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn white_furnace_and_smooth_mirror() {
+        let disk = brdf_disk();
+        for nv in [0.001, 0.01, 0.2, 0.5, 0.8, 1.] {
+            for r in [0., 0.17, 0.25, 0.5, 0.75, 1.] {
+                let [a, b] = integrate_brdf(nv, r, &disk);
+                assert!(a >= 0. && b >= 0. && a + b <= 1.00001);
+                if r == 0. && nv >= 0.5 {
+                    assert!((a + b - 1.).abs() < 0.002);
+                    assert!((b - (1. - nv).powi(5)).abs() < 0.001);
+                }
+            }
+        }
+        let [a, b] = integrate_brdf(1., 1., &disk);
+        // N=V and alpha=1 integrate to 1-ln(2).
+        assert!((a + b - (1. - 2f32.ln())).abs() < 0.003);
+    }
+
+    #[test]
+    fn filtering_and_diffuse_convolution_preserve_uniform_radiance() {
+        let rgb = Vec3::new(2., 0.125, 3.);
+        let panorama = Panorama::new(30, 15, vec![rgb.extend(1.).to_array(); 450]);
+        for n in [Vec3::Y, Vec3::NEG_Y, Vec3::ONE.normalize(), Vec3::X] {
+            assert!(convolve_irradiance(&panorama, n).abs_diff_eq(rgb, 0.00001));
+            for r in [0.125, 0.3, 0.67, 1.] {
+                let kernel = ggx_kernel(r, 128);
+                assert!(prefilter_ggx(&panorama, n, &kernel).abs_diff_eq(rgb, 0.00001));
+            }
+        }
+    }
 }
