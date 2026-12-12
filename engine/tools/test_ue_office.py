@@ -1,4 +1,5 @@
 """Offline import invariants, no game data required."""
+import json
 import math
 from pathlib import Path
 import tempfile
@@ -14,6 +15,36 @@ import ue_office_occlusion as occlusion
 
 
 class OfficeTests(unittest.TestCase):
+    def test_office_profile_replaces_baked_contacts_only_when_requested(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp)
+            project = raw / "office"
+            scene = dict(source="sample", meshes={"desk": {}}, lights=[{}], effects=[])
+            (raw / "scene.json").write_text(json.dumps(scene), encoding="utf8")
+            settings = project / "settings/render.toml"
+            with (patch.object(office, "RAW", raw), patch.object(office, "PROJECT", project),
+                  patch.object(office, "model_slots", return_value=({}, {})),
+                  patch("ue_scene_materials.convert_materials", return_value={}) as remap,
+                  patch.object(office, "models"), patch.object(office, "room_probe"),
+                  patch.object(office, "lighting"), patch.object(office, "place"),
+                  patch.object(occlusion, "bake") as bake):
+                with patch("sys.argv", ["ue_import_office.py"]):
+                    office.main()
+                self.assertNotIn("post_process", tomllib.loads(settings.read_text()))
+                bake.assert_called_once()
+                with patch("sys.argv", ["ue_import_office.py", "--post-process"]):
+                    office.main()
+                profile = tomllib.loads(settings.read_text())["post_process"]
+                self.assertTrue(profile["ao"] and profile["taa"])
+                self.assertEqual(profile["exposure_mode"], "manual")
+                self.assertEqual(len(profile["contrast"]), 4)
+                self.assertEqual(remap.call_count, 2)
+                bake.assert_called_once()
+                with (patch("sys.argv", ["ue_import_office.py", "--scene-only", "--post-process"]),
+                      patch("sys.stderr"), self.assertRaises(SystemExit) as err):
+                    office.main()
+                self.assertEqual(err.exception.code, 2)
+
     def test_ue_cm_and_mirrored_scale(self):
         position, rotation, scale = office.to_falx(dict(
             p=[150, 100, 300], s=[-2, 3, 4], q=[0, 0, 2**-.5, 2**-.5]))
