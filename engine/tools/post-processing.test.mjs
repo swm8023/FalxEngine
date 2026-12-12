@@ -4,6 +4,68 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { chromium } from "playwright";
+import { preview } from "vite";
+
+test("render settings keep one undo per drag and save the authored values during bypass", { timeout: 90000 }, async () => {
+  const server = await preview({ configFile: false, build: { outDir: "dist/editor" },
+    preview: { host: "127.0.0.1", port: 0, open: false } });
+  let browser;
+  try {
+    browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const errors = [];
+    page.on("pageerror", e => errors.push(e.message));
+    await page.addInitScript(() => {
+      window.showDirectoryPicker = async () => {
+        const root = await navigator.storage.getDirectory();
+        return window.projectDir = await root.getDirectoryHandle("post", { create: true });
+      };
+    });
+    await page.goto(server.resolvedUrls.local[0]);
+    await page.waitForFunction(() => document.querySelector("#viewport")?.dataset.psoWarm === "true");
+    assert.match(await page.getAttribute("#viewport", "data-backend"), /BrowserWebGpu/);
+    await page.click("#menu-settings-btn");
+    await page.click("#render-settings");
+    const weight = async () => Number(await page.inputValue("#pp-history_weight-number"));
+    assert.equal(await page.isChecked("#pp-taa"), false);
+    await page.check("#pp-taa");
+    assert.equal(await weight(), 0.9);
+    const box = await page.locator("#pp-history_weight").boundingBox();
+    const y = box.y + box.height / 2;
+    await page.mouse.move(box.x + box.width * 0.9, y);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 0.4, y, { steps: 12 });
+    const dragged = await weight();
+    await page.mouse.up();
+    assert.ok(dragged > 0.3 && dragged < 0.5);
+    assert.equal(await weight(), dragged);
+    await page.keyboard.press("Control+z");
+    assert.equal(await weight(), 0.9);
+    await page.keyboard.press("Control+y");
+    assert.equal(await weight(), dragged);
+    await page.check("#pp-ao");
+    await page.selectOption("#pp-exposure_mode", "auto");
+    await page.click("#pp-bypass");
+    assert.equal(await page.getAttribute("#pp-bypass", "aria-pressed"), "true");
+    await page.click("#save-project");
+    await page.waitForFunction(() => document.querySelector("#saved-state").textContent === "已保存");
+    const toml = await page.evaluate(async () => {
+      const dir = await window.projectDir.getDirectoryHandle("settings");
+      const file = await dir.getFileHandle("render.toml");
+      return (await file.getFile()).text();
+    });
+    assert.match(toml, /\[post_process\]/);
+    assert.match(toml, /^taa = true$/m);
+    assert.match(toml, /^ao = true$/m);
+    assert.match(toml, /^exposure_mode = "auto"$/m);
+    assert.ok(Math.abs(Number(toml.match(/^history_weight = (.+)$/m)?.[1]) - dragged) < 1e-5);
+    assert.doesNotMatch(toml, /bypass/);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser?.close();
+    await server.close();
+  }
+});
 
 test("WebGPU post-processing pixel responses", { timeout: 90000 }, async (t) => {
   const [version, library] = JSON.parse(await readFile("dist/editor/shaders.fshader", "utf8"));

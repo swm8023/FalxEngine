@@ -14,6 +14,35 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 RAW = ROOT / "build/office-raw"
 PROJECT = ROOT / "examples/college-office"
+# Calibrated against a single set of four views. The texture values and
+# exposure units in UE and Falx are different, so this preset is opt-in.
+OFFICE_POST = """
+[post_process]
+taa = true
+history_weight = 0.9
+ao = true
+ao_full_res = true
+ao_strength = 0.7
+ao_radius = 0.48
+exposure_mode = "manual"
+exposure_ev = 0.08
+bloom = true
+bloom_threshold = 0.65
+bloom_intensity = 0.35
+bloom_radius = 1.4
+vignette = true
+vignette_strength = 0.16
+chromatic = true
+chromatic_strength = 0.16
+chromatic_start = 0.5
+grading = true
+saturation = [0.82, 0.85, 1.0, 0.93]
+contrast = [0.85, 0.85, 0.85, 0.85]
+gain = [1.0, 1.02, 0.98, 1.0]
+sharpen = true
+sharpen_strength = 0.28
+sharpen_limit = 0.055
+"""
 # UE viewport bookmarks 3, 7 and 4. Horizontal field of view is fixed for comparison.
 VIEWS = {
     "fireplace": ([-778.17, 207.20, 200.74], -4.0, 92.52),
@@ -297,8 +326,12 @@ def lighting(scene, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--camera", choices=VIEWS, default="angle")
+    parser.add_argument("--post-process", action="store_true",
+                        help="use the office post profile and real-time GTAO instead of baked contacts")
     parser.add_argument("--scene-only", action="store_true", help="reuse converted materials")
     args = parser.parse_args()
+    if args.post_process and args.scene_only:
+        parser.error("--post-process requires remapping original AO channels. Omit --scene-only.")
     data = json.loads((RAW/"scene.json").read_text(encoding="utf8"))
     if not data["meshes"] or not data["lights"]:
         raise ValueError(f"Incomplete UE export. Check {RAW}/scene.json")
@@ -315,8 +348,9 @@ def main():
         cache.write_text(json.dumps(materials, indent=2), encoding="utf8")
     models(data, assets, materials, orders)
     room_probe(assets)
-    from ue_office_occlusion import bake
-    bake(RAW, assets, data, materials, to_falx, uid)
+    if not args.post_process:
+        from ue_office_occlusion import bake
+        bake(RAW, assets, data, materials, to_falx, uid)
     scene = Scene()
     cameras = {name: camera(*view) for name, view in VIEWS.items()}
     cam = cameras[args.camera]
@@ -329,8 +363,9 @@ def main():
     (assets/"scenes/main.scene.toml").write_text("\n".join([header] + scene.rows), encoding="utf8")
     (PROJECT/"project.toml").write_text(fields(dict(name="College Office",
         engine_version="0.2", entry_scene=scene_id)), encoding="utf8")
-    (PROJECT/"settings/render.toml").write_text(fields(dict(shadow_map_size=2048,
-        max_lights=8, default_exposure=1.0)), encoding="utf8")
+    settings = fields(dict(shadow_map_size=2048, max_lights=8, default_exposure=1.0))
+    (PROJECT/"settings/render.toml").write_text(
+        settings + (OFFICE_POST if args.post_process else ""), encoding="utf8")
     (PROJECT/"cameras.json").write_text(json.dumps(cameras, indent=2), encoding="utf8")
     (RAW/"import-report.json").write_text(json.dumps(report, indent=2), encoding="utf8")
     print(f"{len(orders)} meshes, {len(materials)} materials, {len(report['instances'])} placements, "

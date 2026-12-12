@@ -8,6 +8,7 @@
     "editor:typecheck": "tsc --noEmit -p engine/editor/ui/tsconfig.json",
     "test:host": "node --test engine/tools/cli.test.mjs engine/tools/host.test.mjs",
     "test:browser": "node --test engine/tools/browser.test.mjs",
+    "test:post": "node --test engine/tools/post-processing.test.mjs",
     "test:vulkan": "node --test engine/tools/pc-vulkan.test.mjs",
     "test:android": "node --test engine/tools/android.test.mjs"
   },

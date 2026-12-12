@@ -135,15 +135,21 @@ test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including mu
     await page.goto(server.url);
     await page.waitForFunction(() => document.querySelector("#loading").hidden || document.querySelector(".log-err"));
     assert.equal(await page.locator("#loading").isHidden(), true, await page.locator("#loading").textContent());
+    await page.locator("#hier-add-btn").click();
     await page.locator("#add-cube").click();
+    await page.locator("#menu-settings-btn").click();
+    await page.locator("#render-settings").click();
+    await page.locator("#pp-taa").check();
     assert.equal(await page.locator("#saved-state").textContent(), "未保存");
     const snapshot = join(root, "project.zip");
     const snapshotDownload = page.waitForEvent("download");
+    await page.locator("#menu-project-btn").click();
     await page.locator("#download-zip").click();
     await (await snapshotDownload).saveAs(snapshot);
 
     const downloadEvent = page.waitForEvent("download", { timeout: 180000 });
     const responseEvent = page.waitForResponse(response => response.url().endsWith("/api/export/android"), { timeout: 180000 });
+    await page.locator("#menu-export-btn").click();
     await page.locator("#export-android").click();
     const response = await responseEvent;
     assert.equal(response.status(), 200, response.ok() ? undefined : await response.text());
@@ -157,7 +163,12 @@ test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including mu
     const args = ["export", "--platform", "android", "--project", snapshot, "--output", cliPath];
     run(executable, args, { stdio: "inherit" });
     const cliBytes = await readFile(cliPath);
-    assert.deepEqual(checkApk(cliBytes), checkApk(await readFile(browserPath)));
+    const cliPaks = checkApk(cliBytes);
+    assert.deepEqual(cliPaks, checkApk(await readFile(browserPath)));
+    // Android uses the legacy render path but must preserve the authored settings.
+    assert.ok([...cliPaks.values()].some(pak =>
+      pak.includes(Buffer.from("FLXSCN03\x02\x00\x00\x00")) && pak.includes(Buffer.from('"taa":true'))),
+      "expected scene v2 with TAA enabled in the Android package");
 
     // Also export examples/small-scene directly as a multi-.fpak ASTC Android APK
     const smallApkPath = join(root, "small-scene.apk");

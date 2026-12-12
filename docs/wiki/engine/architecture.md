@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线、组件化场景与双桶同步、间接句柄热更新、4-Pass 前向 PBR 管线、RHI 与四端宿主架构。
+> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线、组件化场景与双桶同步、间接句柄热更新、前向 PBR 管线、项目级后处理、RHI 与四端宿主架构。
 
 # 公共架构与数据流
 
@@ -21,7 +21,7 @@ flowchart LR
         App --> World["World (Component ECS)"]
         App --> Store["AssetStore (AssetHandle<T> + version)"]
         World -- "2-Bucket SceneDelta (Transform + RenderState)" --> RenderScene["RenderScene (Persistent Proxies)"]
-        RenderScene --> RenderGraph["4-Pass PBR RenderGraph"]
+        RenderScene --> RenderGraph["PBR RenderGraph + 按需后处理"]
         Store -. "Orthogonal Hot-Swap" .-> GpuCache["GpuResourceCache"]
         RenderGraph --> GpuCache
         RenderGraph --> RHI["RHI gpu::Device / Queue"]
@@ -36,7 +36,7 @@ flowchart LR
 项目采用类 Unity 目录布局，彻底移除旧单文件 `project.falx`（v1/v2）：
 
 - `project.toml`：工程元信息、入口场景 `entry_scene` UID 与可选默认环境 UID。
-- `settings/render.toml`：阴影分辨率及多 `.fpak` 分包规则 `pak_groups`。
+- `settings/render.toml`：阴影分辨率、项目级后处理及多 `.fpak` 分包规则 `pak_groups`。
 - `scripts/`：根目录脚本占位目录，扫描与打包默认忽略。
 - `assets/`：工程自由目录树。原生 TOML 资产（`.scene.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`）直接内嵌 `uid`，不生成 `.meta`；外部原始资源（`.png`、`.jpg`、`.hdr`、`.glb`、`.gltf`）使用 `source + .meta` 伴生文件。
 - `.falx/`：完全可丢弃重建的派生目录（`registry.json`、`manifest.json`、`cache/<platform>/<uid>_<key>.fcook` 与 `thumbnails/<uid>_<hash>.png` + `thumbnails/index.json`），纳入 `.gitignore`，且不参与 `authoring_hashes()` 脏追踪与源码 ZIP 打包。
@@ -55,7 +55,7 @@ flowchart LR
 
 [导入脚本](../../../engine/tools/ue_import_office.py)按 glTF 坐标约定交换 Y、Z 轴，将 UE 的长度单位从厘米换算为米。脚本将静态网格和实例化组件展开为可编辑实体，实体共享网格资源，只使用 LOD0 对应的材质槽。若贴图导出失败，先核对 `scene.json` 中的错误和 LOD0 引用。导入器允许跳过未使用的远景替身贴图。若缺少当前使用的资源，导入会中止。
 
-[材质转换脚本](../../../engine/tools/ue_scene_materials.py)将常见 UE 参数映射到内置 Lit 的贴图和标量参数。窗玻璃使用不透明背光材质。场景沿用 UE 方向光的朝向和最多 8 盏局部灯的位置，用宽角聚光灯近似矩形灯。导入器用房间的 HDR 环境贴图和[地面静态遮蔽](../../../engine/tools/ue_office_occlusion.py)近似间接光。若未导出 HDR，脚本会生成简化的室内环境贴图。大幅移动家具后，应重新烘焙遮蔽，或移除地板和地毯的接触遮蔽贴图。场景未直接移植 Lumen、粒子系统、体积雾和后处理。
+[材质转换脚本](../../../engine/tools/ue_scene_materials.py)将常见 UE 参数映射到内置 Lit 的贴图和标量参数。窗玻璃使用不透明背光材质。场景沿用 UE 方向光的朝向和最多 8 盏局部灯的位置，用宽角聚光灯近似矩形灯。默认导入时，导入器用房间的 HDR 环境贴图和[地面静态遮蔽](../../../engine/tools/ue_office_occlusion.py)近似间接光。若未导出 HDR，脚本会生成简化的室内环境贴图。大幅移动家具后，应重新烘焙遮蔽，或移除地板和地毯的接触遮蔽贴图。场景未直接移植 Lumen、粒子系统、体积雾和后处理。
 
 `cameras.json` 保存四个对拍机位。导入时用 `--camera angle|fireplace|window|wide` 选择入口相机。对拍采用 16∶9 画幅和 80° 水平视场角。
 
@@ -76,9 +76,9 @@ flowchart LR
 
 **正交的资产内容热更新**：实体与 `RenderProxy` 仅持有间接句柄 `AssetHandle<T>`（内含 `AssetUid`）。当编辑器修改材质参数、重压缩贴图或替换网格时，`AssetStore` 原地递增版本号并覆盖内容，`GpuResourceCache` 在下一帧绘制前按 `(AssetUid, version)` 自动重建 GPU 资源——整个过程**零场景实体标脏**。 [ECS](../../../engine/runtime/ecs/ecs.rs) · [场景](../../../engine/runtime/scene/scene.rs) · [双桶同步](../../../engine/runtime/render/sync.rs) · [GPU 缓存](../../../engine/runtime/render/cache.rs)
 
-## 4-Pass 前向 PBR 渲染管线与 RHI
+## 前向 PBR 渲染管线与 RHI
 
-旧版顶点色 `Legacy` 管线已彻底移除，四端统一运行前向 PBR 4-Pass `RenderGraph`：
+四端共用前向 PBR 渲染图。关闭所有新增效果时，渲染图只执行以下四个通道。
 
 1. **`ShadowMapPass`**：方向光正交深度图（`Depth32Float`），仅投射 `cast_shadow = true` 网格。
 2. **`ForwardOpaquePass`**：写入 `Rgba16Float` 线性场景色与 `Depth24`，48 字节标准顶点（`position / normal / tangent / uv`），支持 5 通道 PBR 贴图（Albedo、Tangent-Space Normal、Metallic-Roughness、Occlusion、Emissive）、1 盏主方向光（3x3 PCF 软阴影）+ 最多 8 盏点光/聚光灯，以及预计算 Cubemap IBL（Irradiance + GGX Prefilter + BRDF LUT）。
@@ -87,7 +87,25 @@ flowchart LR
 
 RHI（`gpu::Device` / `WgpuDevice`）支持 BC1–BC7、ASTC 4x4/6x6、Cubemap、Depth32Float、比较采样器与多级 Mip 上传；在硬件不支持某压缩格式时由 `GpuResourceCache` 自动透明软解回退至 RGBA8 保障预览可用。
 
-**项目自有 Shader 与按材质路由**：工程可在 `assets/**/*.shader.toml` + `.wesl` 中定义自定义前向着色器（通过 `import falx::pbr_lighting::...` 复用引擎公共 PBR 函数，并支持工程内跨 `.wesl` 模块链接），由 `.material.toml` 的 `shader = "<AssetUid>"` 引用。`falx-cli` 的 `project_shader_library()` 自动收集工程内自定义 `.shader.toml` 并按材质变体维编译为 Web WGSL / DX12 DXIL / Vulkan SPIR-V，同时在 `ShaderLibrary::shader_uids`（`#[serde(default)]` 向后兼容）中记录 `AssetUid -> manifest path` 映射；`PbrShaders::forward()` 按材质 `shader` UID 精准选择对应 `forward_opaque` 管线，当自定义变体缺失（如离线预览）时自动平滑回退至内置 `engine/lit.shader.toml`。 [Shader 库定义](../../../engine/runtime/fileloader/shader.rs) · [PBR 渲染器](../../../engine/runtime/render/pbr_renderer.rs) · [内置 Shader](../../../engine/assets/shaders/lit.wesl) · [项目 Shader 编译](../../../engine/tools/cli/project_assets.rs) · [RHI 实现](../../../engine/runtime/rhi/wgpu/gpu_device.rs)
+### 项目级后处理
+
+在编辑器的「项目设置 → 渲染」中调整主场景的后处理效果。拖动滑杆时可实时预览，松开后只记录一次撤销操作。临时旁路不改变工程设置。材质、模型和纹理预览不继承主视图的镜头效果。
+
+保存工程时，编辑器将设置写入 `settings/render.toml` 的 `[post_process]`。默认沿用相机曝光，关闭所有新增效果。[打包工具](../../../engine/tools/resource-build/pak.rs)从缓存中取出场景后，将当前设置写入待发布的场景副本。`.fpak` 容器仍为 v3，场景签名仍为 `FLXSCN03`。[场景解码器](../../../engine/runtime/fileloader/cooked.rs)读取 v1 载荷时采用默认值。非默认设置写入 v2 载荷，需使用支持该版本的播放器。Android Vulkan 保留工程配置，运行时沿用原有的四个渲染通道。
+
+[渲染图](../../../engine/runtime/render/post.rs)按需创建深度和速度资源。GTAO 从深度重建几何信息，经保边滤波后与材质遮蔽取较小值，只影响内置 Lit 的环境光和 IBL。TAA 与运动模糊共享运动向量。向量反映相机和刚体的运动，已扣除投影抖动。当前仅内置 Lit 材质提供有效的物体运动向量。自定义着色器对应的像素不复用 TAA 历史。
+
+渲染器为每个视图按需保存历史颜色、深度、物体变换和自动曝光增益。只有帧提交成功后，渲染器才更新历史数据。切换镜头、改变渲染目标尺寸、重建场景或设备时，渲染器会重置历史数据。
+
+TAA 在场景线性 HDR 空间中完成。启用新路径时，渲染器将前向材质和天空原有的曝光增益设为 1，改由[后处理着色器](../../../engine/assets/shaders/post.wesl)统一应用曝光。随后，着色器合成高光、调色，将画面映射到显示范围，再编码输出。
+
+先按[导出步骤](#从-ue-关卡生成大学办公室本地示例)准备本地 UE 资源并另存手动修改。重新导入会覆盖示例的场景和渲染设置。运行 `python engine/tools/ue_import_office.py --post-process` 可生成大学办公室的标定工程，使用实时 GTAO 和原材质遮蔽。省略该参数时，地面沿用静态接触遮蔽。
+
+构建编辑器后，运行 `npm run test:post` 可验证面板拖动、撤销、临时旁路和工程保存，并用合成纹理检查已发布的 WebGPU 着色器。
+
+### 项目自有 Shader 与按材质路由
+
+工程可在 `assets/**/*.shader.toml` + `.wesl` 中定义自定义前向着色器（通过 `import falx::pbr_lighting::...` 复用引擎公共 PBR 函数，并支持工程内跨 `.wesl` 模块链接），由 `.material.toml` 的 `shader = "<AssetUid>"` 引用。`falx-cli` 的 `project_shader_library()` 自动收集工程内自定义 `.shader.toml` 并按材质变体维编译为 Web WGSL / DX12 DXIL / Vulkan SPIR-V，同时在 `ShaderLibrary::shader_uids`（`#[serde(default)]` 向后兼容）中记录 `AssetUid -> manifest path` 映射；`PbrShaders::forward()` 按材质 `shader` UID 精准选择对应 `forward_opaque` 管线，当自定义变体缺失（如离线预览）时自动平滑回退至内置 `engine/lit.shader.toml`。 [Shader 库定义](../../../engine/runtime/fileloader/shader.rs) · [PBR 渲染器](../../../engine/runtime/render/pbr_renderer.rs) · [内置 Shader](../../../engine/assets/shaders/lit.wesl) · [项目 Shader 编译](../../../engine/tools/cli/project_assets.rs) · [RHI 实现](../../../engine/runtime/rhi/wgpu/gpu_device.rs)
 
 ## 浏览器编辑器工作台与四端宿主
 
