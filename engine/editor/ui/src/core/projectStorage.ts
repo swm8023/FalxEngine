@@ -131,55 +131,61 @@ export class ProjectStorage {
     this.versions.clear();
   }
 
-  async save(pickDirectory: (() => Promise<FileSystemDirectoryHandle>) | null): Promise<void> {
-    const state = this.engine.state();
-    if (!this.fs) {
+  async save(pickDirectory: (() => Promise<FileSystemDirectoryHandle>) | null, saveAs = false): Promise<void> {
+    const fullCopy = saveAs || !this.fs;
+    let { fs, kind, label, versions } = this;
+    let existing: Set<string> | undefined;
+    if (fullCopy) {
       if (!pickDirectory) throw new Error("当前浏览器不支持目录保存，请使用“下载 ZIP”");
-      const { LocalFileSystem } = await loadHostFs();
       const dir = await pickDirectory();
-      const fs = new LocalFileSystem(dir);
-      const existing = (await fs.listFiles?.()) || [];
-      if (existing.includes("project.toml")) {
-        throw new Error("目录中已有工程，请先打开工程或选择空目录");
-      }
-      this.fs = fs;
-      this.kind = "local";
-      this.label = "目录 · " + dir.name;
-      this.versions.clear();
+      const { LocalFileSystem } = await loadHostFs();
+      fs = new LocalFileSystem(dir);
+      existing = new Set(await fs.listFiles?.());
+      kind = "local";
+      label = "目录 · " + dir.name;
+      versions = new Map();
     }
+    if (!fs) throw new Error("尚未选择工程目录");
 
-    const writes = state.pendingWrites || [];
-    const deletes = state.pendingDeletes || [];
+    // A ZIP and a saved project can both have zero pending writes. A new
+    // destination needs every authoring file, including unchanged settings.
+    this.engine.call("editor_manifest_json");
+    const manifestBytes = this.engine.output();
+    const state = this.engine.state();
+    const writes = fullCopy
+      ? Object.keys(JSON.parse(this.engine.decoder.decode(manifestBytes)).files).filter((p) => !p.startsWith(".falx/"))
+      : state.pendingWrites || [];
+    const deletes = fullCopy ? [] : state.pendingDeletes || [];
+    if (existing) {
+      const conflict = [...writes, ".falx/manifest.json", ".falx/registry.json"].find((path) => existing.has(path));
+      if (conflict) throw new Error(`另存目录中已有 ${conflict}，请选择其他目录`);
+    }
     for (const rel of writes) {
       this.engine.call("editor_read_file", rel);
       const bytes = this.engine.output();
-      const expected = this.versions.get(rel) || null;
-      if (this.kind === "local") {
-        await this.fs.write(rel, bytes, expected, true);
-      } else if (this.kind === "http") {
-        await this.fs.write(rel, bytes, expected);
-      }
-      const meta = await this.fs.metadata(rel);
-      this.versions.set(rel, meta.version);
+      const expected = versions.get(rel) || null;
+      if (kind === "local") await fs.write(rel, bytes, expected, !fullCopy);
+      else await fs.write(rel, bytes, expected);
+      const meta = await fs.metadata(rel);
+      versions.set(rel, meta.version);
     }
     for (const rel of deletes) {
-      await this.fs.remove(rel);
-      this.versions.delete(rel);
+      await fs.remove(rel);
+      versions.delete(rel);
     }
 
-    this.engine.call("editor_manifest_json");
-    const manifestBytes = this.engine.output();
-    if (this.kind === "local") {
-      await this.fs.write(".falx/manifest.json", manifestBytes, null, true);
+    if (kind === "local") {
+      await fs.write(".falx/manifest.json", manifestBytes, null, true);
       try {
         this.engine.call("editor_read_file", ".falx/registry.json");
-        await this.fs.write(".falx/registry.json", this.engine.output(), null, true);
+        await fs.write(".falx/registry.json", this.engine.output(), null, true);
       } catch {}
-    } else if (this.kind === "http" && this.fs.writable) {
-      const mExpected = this.versions.get(".falx/manifest.json") || null;
-      await this.fs.write(".falx/manifest.json", manifestBytes, mExpected);
+    } else if (kind === "http" && fs.writable) {
+      const mExpected = versions.get(".falx/manifest.json") || null;
+      await fs.write(".falx/manifest.json", manifestBytes, mExpected);
     }
 
+    Object.assign(this, { fs, kind, label, versions });
     this.engine.exports.editor_ack_save();
   }
 

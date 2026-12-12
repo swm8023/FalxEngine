@@ -2,6 +2,7 @@ import { panelRegistry } from "@/core/panelRegistry";
 import { HierarchyPanel } from "./HierarchyPanel";
 import { ContentBrowserPanel } from "./ContentBrowserPanel";
 import { InspectorPanel } from "./InspectorPanel";
+import { RenderSettingsPanel } from "./RenderSettingsPanel";
 import { ConsolePanel } from "./ConsolePanel";
 import { RenderDiagnosticsPanel, WorldSettingsPanel } from "./ExtensionPanels";
 
@@ -36,6 +37,15 @@ export function registerDefaultPanels(): void {
     icon: "sliders",
     order: 10,
     render: InspectorPanel,
+  });
+
+  panelRegistry.register({
+    id: "render-settings",
+    region: "right",
+    title: "项目设置 · 渲染",
+    icon: "camera",
+    order: 15,
+    render: RenderSettingsPanel,
   });
 
   panelRegistry.register({

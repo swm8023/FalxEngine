@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useEditorStore } from "@/core/editorStore";
+import { countEffects } from "@/core/postProcess";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { TextureEditorView } from "./TextureEditorView";
 import type { ModelInspection } from "@/core/types";
@@ -95,7 +96,10 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
                 <div className="vp-pill">
                   <span>主场景</span>
                   <span className="pill-sep" />
-                  <span style={{ color: "var(--text-secondary)" }}>4-Pass PBR</span>
+                  <span style={{ color: snapshot.postProcessBypass ? "var(--kind-ibl)" : "var(--text-secondary)" }}>
+                    {snapshot.postProcessBypass ? "后处理已旁路"
+                      : countEffects(snapshot.postProcess) ? "PBR + 后处理" : "4-Pass PBR"}
+                  </span>
                 </div>
                 <div className="vp-pill" style={{ color: "var(--text-secondary)" }}>
                   实体 {snapshot.scene?.entities.length ?? 0}

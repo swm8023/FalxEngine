@@ -13,6 +13,7 @@ use falx_runtime::{
         uid::{AssetUid, builtin_uids},
     },
     foundation::{CameraPose, Error, Result, Transform, WorldId},
+    render::PostProcessSettings,
 };
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
@@ -51,7 +52,48 @@ fn sync_main_preview() -> Result<()> {
         .into_iter()
         .map(|(u, a)| (u, Arc::new(a)))
         .collect();
-    runtime::preview_scene(WORLD_MAIN, &scene, &batch, None)
+    runtime::preview_scene(WORLD_MAIN, &scene, &batch, None)?;
+    EDITOR.with(|e| sync_post_process(&e.borrow()))
+}
+
+fn sync_post_process(editor: &Editor) -> Result<()> {
+    runtime::set_post_process(
+        WORLD_MAIN,
+        editor.project.settings.post_process,
+        editor.post_process_bypass,
+    )
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_post_warning() -> Option<String> {
+    runtime::post_warning().map(str::to_owned)
+}
+
+/// A slider only writes a project transaction on release. While dragging,
+/// update the live scene in place and leave asset preview worlds alone.
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_set_post_process(commit: bool) -> i32 {
+    runtime::result(EDITOR.with(|e| {
+        let mut editor = e.borrow_mut();
+        let value: PostProcessSettings = serde_json::from_slice(&runtime::input())
+            .map_err(|err| Error(format!("invalid post_process JSON: {err}")))?;
+        if commit {
+            editor.set_post_process(value)?;
+        } else {
+            value.validate()?;
+        }
+        runtime::set_post_process(WORLD_MAIN, value, editor.post_process_bypass)
+    }))
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_set_post_process_bypass(bypass: bool) -> i32 {
+    runtime::result(EDITOR.with(|e| {
+        let mut editor = e.borrow_mut();
+        runtime::set_post_process(WORLD_MAIN, editor.project.settings.post_process, bypass)?;
+        editor.post_process_bypass = bypass;
+        Ok(())
+    }))
 }
 
 fn execute<T>(f: impl FnOnce(&mut Editor) -> Result<T>) -> i32 {
@@ -172,20 +214,29 @@ pub fn editor_ack_save() {
     EDITOR.with(|e| e.borrow_mut().acknowledge_save());
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_undo() -> i32 {
-    execute(|e| {
-        e.undo();
-        Ok(())
+fn apply_history(change: fn(&mut Editor)) -> i32 {
+    let settings_changed = EDITOR.with(|e| {
+        let mut editor = e.borrow_mut();
+        let before = editor.project.settings.post_process;
+        change(&mut editor);
+        before != editor.project.settings.post_process
+    });
+    // Settings transactions never mutate scene files or the asset registry.
+    runtime::result(if settings_changed {
+        EDITOR.with(|e| sync_post_process(&e.borrow()))
+    } else {
+        sync_main_preview()
     })
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_undo() -> i32 {
+    apply_history(Editor::undo)
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_redo() -> i32 {
-    execute(|e| {
-        e.redo();
-        Ok(())
-    })
+    apply_history(Editor::redo)
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
@@ -244,16 +295,15 @@ pub fn editor_transform(
     sy: f32,
     sz: f32,
 ) -> i32 {
-    execute(|e| {
-        e.set_transform(
-            id,
-            Transform {
-                translation: [x, y, z],
-                rotation: [rx, ry, rz],
-                scale: [sx, sy, sz],
-            },
-        )
-    })
+    let transform = Transform {
+        translation: [x, y, z],
+        rotation: [rx, ry, rz],
+        scale: [sx, sy, sz],
+    };
+    runtime::result(EDITOR.with(|e| {
+        e.borrow_mut().set_transform(id, transform)?;
+        runtime::update_transform(WORLD_MAIN, id, transform)
+    }))
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
@@ -618,6 +668,7 @@ fn build_asset_preview_scene(
     anim: Option<AssetUid>,
 ) -> SceneAsset {
     SceneAsset {
+        post_process: Default::default(),
         name: "AssetPreview".into(),
         entities: vec![
             SceneEntityData {

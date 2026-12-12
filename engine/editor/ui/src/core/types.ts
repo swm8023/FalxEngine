@@ -83,6 +83,27 @@ export interface SceneData {
   entities: SceneEntity[];
 }
 
+// Used only before engine initialization and by the UI mock. Live defaults
+// (including all per-effect resets) come from Rust alongside the settings.
+export const EMPTY_POST_PROCESS = {
+  taa: false, history_weight: 0.9,
+  ao: false, ao_strength: 0.65, ao_radius: 0.5, ao_full_res: false,
+  exposure_mode: "camera" as "camera" | "manual" | "auto",
+  exposure_ev: 0, low_percent: 10, high_percent: 90, min_ev: -4, max_ev: 4, speed_up: 3, speed_down: 1,
+  bloom: false, bloom_intensity: 0.6, bloom_threshold: 1, bloom_knee: 0.5, bloom_radius: 1,
+  dof: false, focal_length: 50, focus_distance: 4, aperture: 2.8, max_blur: 8,
+  motion_blur: false, shutter: 0.5, max_trail: 3,
+  flare: false, flare_threshold: 1, flare_intensity: 0.25, flare_size: 1, flare_tint: [1, 1, 1],
+  vignette: false, vignette_strength: 0.35,
+  chromatic: false, chromatic_strength: 0.3, chromatic_start: 0.4,
+  white_balance: false, temperature: 6500, tint: 0,
+  grading: false, saturation: [1, 1, 1, 1], contrast: [1, 1, 1, 1],
+  gamma: [1, 1, 1, 1], gain: [1, 1, 1, 1], offset: [0, 0, 0, 0],
+  grain: false, grain_strength: 0.1, grain_size: 1,
+  sharpen: false, sharpen_strength: 0.4, sharpen_limit: 0.1,
+};
+export type PostProcessSettings = typeof EMPTY_POST_PROCESS;
+
 export interface EditorStateSnapshot {
   name: string;
   dirty: boolean;
@@ -90,6 +111,9 @@ export interface EditorStateSnapshot {
   redo: boolean;
   activeScene: string;
   entryScene: string;
+  postProcess: PostProcessSettings;
+  postProcessDefaults: PostProcessSettings;
+  postProcessBypass: boolean;
   scene: SceneData | null;
   assets: AssetRecord[];
   pendingWrites: string[];

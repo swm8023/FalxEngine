@@ -1,6 +1,7 @@
 import React from "react";
 import { Icon } from "@/components/Icon";
 import { useEditorStore } from "@/core/editorStore";
+import { countEffects } from "@/core/postProcess";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 
 export const WorldSettingsPanel: React.FC = () => {
@@ -52,13 +53,14 @@ export const WorldSettingsPanel: React.FC = () => {
         <div className="prop-card">
           <div className="prop-card-head">
             <span className="prop-card-title">渲染管线</span>
-            <span className="prop-card-badge">4-Pass PBR</span>
+            <span className="prop-card-badge">PBR</span>
           </div>
           <div className="prop-card-body" style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.6 }}>
             <div>1. ShadowMapPass (Depth32Float)</div>
             <div>2. ForwardOpaquePass (Rgba16Float)</div>
             <div>3. SkyboxPass (IBL Cubemap)</div>
-            <div>4. ToneMapPass (ACES Filmic)</div>
+            <div>4. 色调映射与输出</div>
+            <div>后处理已配置 {countEffects(snapshot.postProcess)} 项{snapshot.postProcessBypass ? " · 预览旁路中" : ""}</div>
           </div>
         </div>
       </div>

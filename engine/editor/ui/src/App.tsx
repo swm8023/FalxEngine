@@ -134,7 +134,10 @@ export const App: React.FC = () => {
     const onKeyDown = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
-        return;
+        if (!target.closest("#render-settings-panel") || !(ev.ctrlKey || ev.metaKey)) return;
+        if (ev.key.toLowerCase() === "s") target.blur();
+        else if (target instanceof HTMLInputElement && target.type === "number") return;
+        else if (!["z", "y"].includes(ev.key.toLowerCase())) return;
       }
       if (ev.key === "Escape" && useWorkbenchStore.getState().focusMode) {
         useWorkbenchStore.getState().setFocusMode(false);

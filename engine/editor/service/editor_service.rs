@@ -18,6 +18,7 @@ use falx_runtime::{
         binary::{hex_encode, sha256},
         ensure,
     },
+    render::PostProcessSettings,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -39,6 +40,8 @@ struct UndoDelta {
 
 pub struct Editor {
     pub project: DirectoryProject,
+    /// Preview-only comparison state. Never written to a project, package or undo delta.
+    pub post_process_bypass: bool,
     undo: VecDeque<UndoDelta>,
     redo: Vec<UndoDelta>,
     saved_hashes: BTreeMap<String, String>,
@@ -48,6 +51,7 @@ impl Editor {
     pub fn new(project: DirectoryProject) -> Self {
         Self {
             project,
+            post_process_bypass: false,
             undo: VecDeque::new(),
             redo: Vec::new(),
             saved_hashes: BTreeMap::new(),
@@ -535,6 +539,22 @@ impl Editor {
         })
     }
 
+    pub fn set_post_process(&mut self, value: PostProcessSettings) -> Result<()> {
+        const PATH: &str = "settings/render.toml";
+        if self.project.settings.post_process == value {
+            return Ok(());
+        }
+        self.transaction_single_file(PATH.into(), None, |project| {
+            let mut settings = project.settings.clone();
+            settings.post_process = value;
+            let bytes =
+                settings.with_post_process_bytes(project.files.get(PATH).map(Vec::as_slice))?;
+            project.set_file(PATH.into(), bytes);
+            project.settings = settings;
+            Ok(())
+        })
+    }
+
     pub fn set_transform(&mut self, id: u32, transform: Transform) -> Result<()> {
         self.transaction_active_scene(|p| {
             ensure(transform.valid(), "invalid transform")?;
@@ -830,6 +850,9 @@ impl Editor {
             "redo": !self.redo.is_empty(),
             "activeScene": self.project.active_scene.to_canonical(),
             "entryScene": self.project.manifest.entry_scene.to_canonical(),
+            "postProcess": self.project.settings.post_process,
+            "postProcessDefaults": PostProcessSettings::default(),
+            "postProcessBypass": self.post_process_bypass,
             "scene": scene,
             "assets": assets,
             "pendingWrites": sync.writes,
@@ -844,6 +867,69 @@ mod tests {
     use super::*;
     use falx_build::import_gltf::{build_sample_glb, builtin_cube_mesh};
     use falx_runtime::fileloader::cooked::CookedPixelFormat;
+
+    #[test]
+    fn post_process_transaction_round_trips_and_bypass_stays_local() {
+        let mut project = DirectoryProject::new("Render test");
+        let path = "settings/render.toml";
+        let mut original = project.files[path].clone();
+        original.extend_from_slice(b"\n[plugin]\nquality = 42\n");
+        project.set_file(path.into(), original.clone());
+        let mut editor = Editor::new(project);
+        editor.acknowledge_save();
+        editor.post_process_bypass = true;
+        let mut value = editor.project.settings.post_process;
+        editor.set_post_process(value).unwrap();
+        assert!(!editor.dirty());
+        assert!(editor.undo.is_empty());
+        value.taa = true;
+        value.low_percent = value.high_percent;
+        assert!(editor.set_post_process(value).is_err());
+        assert!(!editor.dirty());
+        assert!(!editor.project.settings.post_process.taa);
+        value.low_percent = 15.0;
+        value.grading = true;
+        value.saturation = [0.82, 0.85, 1.0, 1.0];
+        editor.set_post_process(value).unwrap();
+        assert_eq!(editor.pending_file_sync().writes, [path]);
+        let snapshot: serde_json::Value = serde_json::from_str(&editor.state_json()).unwrap();
+        assert_eq!(snapshot["postProcessBypass"], true);
+        assert_eq!(snapshot["postProcess"]["taa"], true);
+        editor.undo();
+        assert_eq!(editor.project.files[path], original);
+        assert!(!editor.dirty());
+        assert!(editor.post_process_bypass);
+        editor.redo();
+        let archive = editor.project.to_zip_bytes().unwrap();
+        let reopened = Editor::new(DirectoryProject::from_zip_bytes(&archive).unwrap());
+        assert_eq!(reopened.project.settings.post_process, value);
+        assert!(!reopened.post_process_bypass);
+        let file: toml::Value = toml::from_slice(&reopened.project.files[path]).unwrap();
+        assert_eq!(file["plugin"]["quality"].as_integer(), Some(42));
+        assert!(file["post_process"].get("bypass").is_none());
+    }
+
+    #[test]
+    fn post_process_creates_missing_settings_and_undo_restores_absence() {
+        let mut files = DirectoryProject::new("Legacy").files;
+        let path = "settings/render.toml";
+        files.remove(path);
+        let mut editor = Editor::new(DirectoryProject::from_files(files).unwrap());
+        editor.acknowledge_save();
+        let settings = PostProcessSettings {
+            bloom: true,
+            ..Default::default()
+        };
+        editor.set_post_process(settings).unwrap();
+        assert_eq!(editor.pending_file_sync().writes, [path]);
+        editor.acknowledge_save();
+        editor.undo();
+        assert_eq!(editor.pending_file_sync().deletes, [path]);
+        assert!(!editor.project.files.contains_key(path));
+        editor.redo();
+        assert!(!editor.dirty());
+        assert_eq!(editor.project.settings.post_process, settings);
+    }
 
     fn tiny_png(rgba: [u8; 4]) -> Vec<u8> {
         // Build a valid 4x4 PNG using falx-build's texture test format or minimal PNG bytes.
@@ -1073,9 +1159,7 @@ mod tests {
         mat.base_color_texture = Some(tex_uid);
         editor.update_material(mat_uid, mat).unwrap();
         let ent = editor.add_entity("mesh", None, Some(model_uid)).unwrap();
-        editor
-            .set_entity_material(ent, 0, Some(mat_uid))
-            .unwrap();
+        editor.set_entity_material(ent, 0, Some(mat_uid)).unwrap();
         editor.acknowledge_save();
         assert!(!editor.dirty());
 
@@ -1132,7 +1216,14 @@ mod tests {
             "transform/visibility edits must not re-decode unchanged assets, got {:?}",
             batch2.keys().collect::<Vec<_>>()
         );
-        assert!(!scene2.entities.iter().find(|e| e.id == ent).unwrap().visible);
+        assert!(
+            !scene2
+                .entities
+                .iter()
+                .find(|e| e.id == ent)
+                .unwrap()
+                .visible
+        );
 
         // Editing material roughness must ONLY re-cook that material, not its texture or mesh
         let mut mat2 = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();

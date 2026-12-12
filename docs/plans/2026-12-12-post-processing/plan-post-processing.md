@@ -21,8 +21,8 @@
 ### Task 3: 面板
 **Files:** `engine/editor/service/editor_service.rs`、`engine/editor/web/editor_web.rs`、`engine/editor/ui/src/shell/HeaderBar.tsx`、`engine/editor/ui/src/core/types.ts` 和桥接实现。
 **Acceptance:** 主视口即时响应，保存、撤销、旁路、预览隔离正常。
-- [ ] **Step 1:** 基线没有设置入口。接入中文面板、设置命令和事务，区分实时预览和应用到工程。
-- [ ] **Step 2:** `cargo test -p falx-editor`、`npm run editor:typecheck` 和实际浏览器交互检查后 checkpoint 编辑器。
+- [x] **Step 1:** 基线没有设置入口。接入中文面板、设置命令和事务，区分实时预览和应用到工程。
+- [x] **Step 2:** `cargo test -p falx-editor`、`npm run editor:typecheck` 和实际浏览器交互检查后 checkpoint 编辑器。
 ### Task 4: 画面与平台验证
 **Files:** `engine/tools/ue_import_office.py`、`engine/tools/browser.test.mjs`、`engine/tools/pc-vulkan.test.mjs`、`engine/tools/android.test.mjs`、`docs/wiki/engine/{architecture,roadmap}.md`。
 **Acceptance:** 按规格第 4 节留存基线、画质与平台证据。私有资源只在本地生成。
