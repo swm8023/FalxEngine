@@ -397,7 +397,7 @@ pub(super) fn prepare(
     graph: &mut RenderGraph<PassWork>,
     scene: (ResourceId, &gfx::TextureView),
     output: (ResourceId, &gfx::TextureView),
-    buffers: &mut Vec<gfx::Buffer>,
+    resources: &mut DrawResources,
 ) -> Result<Prepared> {
     let s = &pass.post_process;
     let plan = Plan::new(s, size);
@@ -422,8 +422,7 @@ pub(super) fn prepare(
         images: HashMap::new(),
     };
     let (post, geom) = uniforms(pass, &next, old, format);
-    let buf = upload_uniform(device, &post)?;
-    buffers.push(buf.clone());
+    let buf = resources.uniform(device, &post)?;
     let mut images = HashMap::from([("scene", (scene.0, scene.1.clone()))]);
     let mut geometry = None;
     if let Some(role) = plan.geometry {
@@ -445,8 +444,7 @@ pub(super) fn prepare(
         } else {
             None
         };
-        let uniform = upload_uniform(device, &geom)?;
-        buffers.push(uniform.clone());
+        let uniform = resources.uniform(device, &geom)?;
         let mut masks = Vec::new();
         for flags in 0..4 {
             let mut bytes = Vec::new();
@@ -454,8 +452,7 @@ pub(super) fn prepare(
                 &mut bytes,
                 [(flags & 1) as f32, (flags >> 1) as f32, 0., 0.],
             );
-            let mask = upload_uniform(device, &bytes)?;
-            buffers.push(mask.clone());
+            let mask = resources.uniform(device, &bytes)?;
             masks.push(mask);
         }
         geometry = Some(Geometry {

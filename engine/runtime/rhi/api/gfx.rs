@@ -49,6 +49,11 @@ macro_rules! resource {
                 }
             }
 
+            /// True for clones of the same live backend allocation.
+            pub fn same_resource(&self, other: &Self) -> bool {
+                Shared::ptr_eq(&self.raw, &other.raw)
+            }
+
             pub fn get<T: Resource>(&self, device: DeviceId) -> Result<&T> {
                 ensure(
                     self.device == device,
