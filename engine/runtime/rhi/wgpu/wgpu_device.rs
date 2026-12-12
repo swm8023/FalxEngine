@@ -170,6 +170,13 @@ impl WgpuDevice {
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Falx device"),
                 required_features,
+                // On DX12, smaller heap blocks avoid severe GPU stalls when render
+                // targets are allocated after uploading the scene's mesh data.
+                memory_hints: if backend == wgpu::Backend::Dx12 {
+                    wgpu::MemoryHints::MemoryUsage
+                } else {
+                    wgpu::MemoryHints::default()
+                },
                 ..Default::default()
             })
             .await

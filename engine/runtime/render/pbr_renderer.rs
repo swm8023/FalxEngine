@@ -13,6 +13,10 @@ use crate::render::{Frame, RenderTarget, TargetKind, cache::GpuResourceCache, gr
 use crate::rhi::{gfx, gpu};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+#[path = "draw_resources.rs"]
+mod draw_resources;
+use draw_resources::DrawResources;
+
 #[path = "post.rs"]
 mod post;
 const SCENE_COLOR: gfx::Format = gfx::Format::Rgba16Float;
@@ -237,7 +241,7 @@ struct TargetTextures {
 struct FrameSlot {
     submission: Option<gpu::SubmissionId>,
     targets: HashMap<TargetId, TargetTextures>,
-    buffers: Vec<gfx::Buffer>,
+    resources: DrawResources,
 }
 
 struct ShadowDraw {
@@ -388,7 +392,6 @@ impl PbrRenderer {
         let Some(slot_idx) = self.acquire_slot(device)? else {
             return Ok(false);
         };
-        self.frames[slot_idx].buffers.clear();
 
         let present_target = frame
             .pbr_passes
@@ -413,6 +416,9 @@ impl PbrRenderer {
             None
         };
 
+        // acquire_slot guarantees the GPU is done reading these buffers.
+        // Keep one cursor across all views and discard partial state on error.
+        let mut resources = std::mem::take(&mut self.frames[slot_idx].resources);
         let mut pending = HashMap::new();
         let mut count = 0;
         let mut encoder = device.encoder();
@@ -457,7 +463,6 @@ impl PbrRenderer {
             let depth_res = graph.transient("scene_depth");
             let sky_color_res = graph.transient("scene_color_sky");
             let out_res = graph.import("output");
-            let mut temp_buffers = Vec::new();
             let effects = if pass.post_process.enabled() {
                 Some(post::prepare(
                     device,
@@ -469,7 +474,7 @@ impl PbrRenderer {
                     &mut graph,
                     (sky_color_res, &color_view),
                     (out_res, &out_view),
-                    &mut temp_buffers,
+                    &mut resources,
                 )?)
             } else {
                 None
@@ -483,10 +488,9 @@ impl PbrRenderer {
                 output_format,
                 &color_view,
                 &shadow_view,
-                &mut temp_buffers,
+                &mut resources,
                 effects.as_ref(),
             )?;
-            self.frames[slot_idx].buffers.extend(temp_buffers);
             let mut forward_reads = vec![shadow_res];
             if let Some(fx) = effects {
                 if let Some(pre) = fx.geometry {
@@ -560,6 +564,8 @@ impl PbrRenderer {
 
         let cmd = encoder.finish();
         let submission = device.queue().submit(vec![cmd])?;
+        resources.finish();
+        self.frames[slot_idx].resources = resources;
         self.frames[slot_idx].submission = Some(submission);
         self.history = pending;
         self.pass_count = count;
@@ -658,7 +664,7 @@ impl PbrRenderer {
         output_format: gfx::Format,
         color_view: &gfx::TextureView,
         shadow_view: &gfx::TextureView,
-        temp_buffers: &mut Vec<gfx::Buffer>,
+        resources: &mut DrawResources,
         effects: Option<&post::Prepared>,
     ) -> Result<PreparedPassDraws> {
         let aspect = size[0] as f32 / size[1].max(1) as f32;
@@ -723,11 +729,9 @@ impl PbrRenderer {
             has_ibl,
             &punctual,
         );
-        let view_buf = upload_uniform(device, &view_bytes)?;
-        temp_buffers.push(view_buf.clone());
+        let view_buf = resources.uniform(device, &view_bytes)?;
 
-        let shadow_view_buf = upload_uniform(device, &matrix_bytes(shadow_vp))?;
-        temp_buffers.push(shadow_view_buf.clone());
+        let shadow_view_buf = resources.uniform(device, &matrix_bytes(shadow_vp))?;
 
         let shadow_key = shaders.shadow();
         let mut shadow_draws = Vec::new();
@@ -747,8 +751,7 @@ impl PbrRenderer {
                     obj,
                 );
             }
-            let obj_buf = upload_uniform(device, &obj_bytes)?;
-            temp_buffers.push(obj_buf.clone());
+            let obj_buf = resources.uniform(device, &obj_bytes)?;
 
             let (vb, vbytes, ib, ibytes, submeshes) = {
                 let m = self.cache.mesh(device, &pass.assets, obj.mesh)?;
@@ -766,7 +769,7 @@ impl PbrRenderer {
                 && let Some(sk) = shadow_key
                 && let Some(sp) = self.pipelines.get(&sk)
             {
-                let bg = bind_by_name(
+                let bg = resources.bindings(
                     device,
                     sp,
                     &[("shadow", &shadow_view_buf), ("object", &obj_buf)],
@@ -847,7 +850,7 @@ impl PbrRenderer {
                     let pipe = &self.pipelines[&pre.pipeline(shaders, double_sided)?];
                     let flags = usize::from(use_mask)
                         + 2 * usize::from(shader_uid == builtin_uids::lit_shader());
-                    let bindings = bind_by_name(
+                    let bindings = resources.bindings(
                         device,
                         pipe,
                         &[
@@ -873,7 +876,7 @@ impl PbrRenderer {
                 }
                 let fkey = shaders.forward(shader_uid, use_bc, use_mask, double_sided)?;
                 let fp = &self.pipelines[&fkey];
-                let bg = bind_by_name(
+                let bg = resources.bindings(
                     device,
                     fp,
                     &[
@@ -941,9 +944,8 @@ impl PbrRenderer {
             ] {
                 sky_bytes.extend_from_slice(&f.to_le_bytes());
             }
-            let sky_buf = upload_uniform(device, &sky_bytes)?;
-            temp_buffers.push(sky_buf.clone());
-            let bg = bind_by_name(
+            let sky_buf = resources.uniform(device, &sky_bytes)?;
+            let bg = resources.bindings(
                 device,
                 sp,
                 &[("sky", &sky_buf)],
