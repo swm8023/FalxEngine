@@ -136,11 +136,13 @@ impl Workers {
                     let mut app = Application::default();
                     app.assets.load_cooked_batch(&bundle.assets);
                     app.load_scene_asset(&bundle.entry_scene, 1, 1)?;
+                    let origin = std::time::Instant::now();
                     while !game_stop.load(Ordering::Acquire) {
                         let dimensions = game_size.load(Ordering::Acquire);
                         if dimensions != 0 {
                             app.resize((dimensions >> 32) as u32, dimensions as u32);
-                            let extracted = app.game(1.0 / 60.0)?;
+                            let dt = app.elapsed_seconds(origin.elapsed().as_secs_f64());
+                            let extracted = app.game(dt)?;
                             if let Err(TrySendError::Disconnected(_)) = game_tx.try_send((
                                 extracted,
                                 app.pipelines.clone(),

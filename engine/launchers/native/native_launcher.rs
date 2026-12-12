@@ -315,11 +315,13 @@ mod windows_player {
                 let mut app = Application::default();
                 app.assets.load_cooked_batch(&bundle.assets);
                 app.load_scene_asset(&bundle.entry_scene, 640, 480)?;
+                let origin = std::time::Instant::now();
                 while !game_stop.load(Ordering::Acquire) {
                     let dimensions = game_size.load(Ordering::Acquire);
                     if dimensions != 0 {
                         app.resize((dimensions >> 32) as u32, dimensions as u32);
-                        let data = app.game(1. / 60.)?;
+                        let dt = app.elapsed_seconds(origin.elapsed().as_secs_f64());
+                        let data = app.game(dt)?;
                         if game_tx
                             .send((data, app.pipelines.clone(), app.targets.clone()))
                             .is_err()

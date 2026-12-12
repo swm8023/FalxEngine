@@ -1,3 +1,4 @@
+use falx_runtime::render::PostProcessSettings;
 use falx_runtime::{
     fileloader::{
         cooked::{
@@ -53,6 +54,8 @@ impl ProjectManifest {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RenderSettings {
+    #[serde(default)]
+    pub post_process: PostProcessSettings,
     #[serde(default = "default_shadow_map_size")]
     pub shadow_map_size: u32,
     #[serde(default = "default_max_lights")]
@@ -76,6 +79,7 @@ fn default_exposure() -> f32 {
 impl Default for RenderSettings {
     fn default() -> Self {
         Self {
+            post_process: PostProcessSettings::default(),
             shadow_map_size: default_shadow_map_size(),
             max_lights: default_max_lights(),
             default_exposure: default_exposure(),
@@ -98,10 +102,31 @@ impl RenderSettings {
             (1..=16).contains(&settings.max_lights),
             "max_lights must be in [1, 16]",
         )?;
+        settings
+            .post_process
+            .validate()
+            .map_err(|e| Error(format!("settings/render.toml: {e}")))?;
         Ok(settings)
     }
 
+    /// Preserve other settings (including unknown tool-specific tables).
+    pub fn with_post_process_bytes(&self, original: Option<&[u8]>) -> Result<Vec<u8>> {
+        let Some(bytes) = original else {
+            return self.to_toml_bytes();
+        };
+        self.post_process.validate()?;
+        let mut table: toml::Table =
+            toml::from_slice(bytes).map_err(|e| Error(format!("settings/render.toml: {e}")))?;
+        let value = toml::Value::try_from(self.post_process)
+            .map_err(|e| Error(format!("serialize post_process: {e}")))?;
+        table.insert("post_process".into(), value);
+        toml::to_string_pretty(&table)
+            .map(String::into_bytes)
+            .map_err(|e| Error(format!("serialize settings/render.toml: {e}")))
+    }
+
     pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
+        self.post_process.validate()?;
         toml::to_string_pretty(self)
             .map(String::into_bytes)
             .map_err(|e| Error(format!("serialize settings/render.toml: {e}")))
@@ -469,6 +494,7 @@ impl SceneToml {
 
     pub fn to_cooked(&self) -> Result<SceneAsset> {
         let scene = SceneAsset {
+            post_process: Default::default(),
             name: self.name.clone(),
             entities: self
                 .entities
@@ -614,4 +640,51 @@ impl SceneToml {
 pub struct ShaderUidHeader {
     #[serde(default)]
     pub uid: Option<AssetUid>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_post_process_preserves_unknown_sections_and_pak_groups() {
+        let old = b"shadow_map_size = 512\n[studio]\ngrid = true\n[pak_groups]\nprops = ['/assets/props/']";
+        let mut settings = RenderSettings::parse(old).unwrap();
+        assert!(!settings.post_process.enabled());
+        settings.post_process.taa = true;
+        settings.post_process.saturation = [0.82, 0.85, 1., 1.];
+        let saved = settings.with_post_process_bytes(Some(old)).unwrap();
+        let table: toml::Table = toml::from_slice(&saved).unwrap();
+        assert_eq!(table["studio"]["grid"].as_bool(), Some(true));
+        assert_eq!(RenderSettings::parse(&saved).unwrap(), settings);
+        let partial = RenderSettings::parse(b"[post_process]\nexposure_mode='manual'").unwrap();
+        assert_eq!(
+            partial.post_process.exposure_mode,
+            falx_runtime::render::ExposureMode::Manual
+        );
+        assert_eq!(partial.post_process.history_weight, 0.9);
+        assert!(partial.post_process.enabled());
+    }
+
+    #[test]
+    fn reject_bad_post_process_fields_even_when_disabled() {
+        for (params, field) in [
+            ("low_percent=80\nhigh_percent=80", "low_percent"),
+            ("min_ev=4\nmax_ev=-1", "min_ev"),
+            ("temperature=nan", "temperature"),
+            ("history_weight=0.99", "history_weight"),
+            ("aperture=0", "aperture"),
+            ("focal_length=-10", "focal_length"),
+            ("focus_distance=0.05\nfocal_length=50", "focus_distance"),
+            ("gamma=[1,1,1,0]", "gamma[3]"),
+            ("sharpen_limit=inf", "sharpen_limit"),
+        ] {
+            let source = format!("[post_process]\n{params}");
+            let error = RenderSettings::parse(source.as_bytes()).unwrap_err();
+            assert!(
+                error.0.contains(&format!("post_process.{field}")),
+                "{error}"
+            );
+        }
+    }
 }

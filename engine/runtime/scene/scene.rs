@@ -110,6 +110,8 @@ pub struct GameView {
 }
 
 pub struct World {
+    pub post_process: crate::render::PostProcessSettings,
+    pub bypass_post_process: bool,
     pub id: WorldId,
     pub ecs: Ecs,
     pub systems: Schedule,
@@ -122,6 +124,8 @@ pub struct World {
 impl World {
     pub fn new(id: WorldId) -> Self {
         Self {
+            post_process: Default::default(),
+            bypass_post_process: false,
             id,
             ecs: Ecs::default(),
             systems: Schedule::default(),
@@ -190,6 +194,12 @@ impl World {
     ) -> Result<Self> {
         scene.validate()?;
         let mut world = Self::new(id);
+        world.post_process = scene.post_process;
+        if cfg!(target_os = "android") && world.post_process.enabled() {
+            log::info!(
+                "Post-processing bypassed on Android Vulkan: compatibility mode. Project settings retained."
+            );
+        }
         let mut id_map = HashMap::with_capacity(scene.entities.len());
         let mut cameras = Vec::new();
         let mut main_camera = None;
@@ -336,6 +346,7 @@ mod tests {
             }),
         );
         let scene = SceneAsset {
+            post_process: Default::default(),
             name: "HierarchyTest".into(),
             entities: vec![
                 SceneEntityData {
