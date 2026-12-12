@@ -5,6 +5,7 @@ use crate::foundation::{
     binary::{Reader, Writer},
     ensure,
 };
+use crate::render::PostProcessSettings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -14,6 +15,8 @@ pub const IBL_MAGIC: &[u8; 8] = b"FLXIBL01";
 pub const MATERIAL_MAGIC: &[u8; 8] = b"FLXMAT01";
 pub const ANIMATION_MAGIC: &[u8; 8] = b"FLXANM01";
 pub const SCENE_V3_MAGIC: &[u8; 8] = b"FLXSCN03";
+const SCENE_LEGACY_VERSION: u32 = 1;
+const SCENE_POST_PROCESS_VERSION: u32 = 2;
 pub const COOKED_FORMAT_VERSION: u32 = 1;
 pub const MAX_COOKED_ENTRY: u64 = 128 * 1024 * 1024;
 pub const MAX_SCENE_ENTITIES: usize = 65_536;
@@ -1033,12 +1036,14 @@ pub struct SceneEntityData {
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SceneAsset {
+    pub post_process: PostProcessSettings,
     pub name: String,
     pub entities: Vec<SceneEntityData>,
 }
 
 impl SceneAsset {
     pub fn validate(&self) -> Result<()> {
+        self.post_process.validate()?;
         ensure(
             self.entities.len() <= MAX_SCENE_ENTITIES,
             "too many scene entities",
@@ -1107,7 +1112,12 @@ impl SceneAsset {
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(SCENE_V3_MAGIC);
-        w.u32(COOKED_FORMAT_VERSION);
+        let with_settings = self.post_process != PostProcessSettings::default();
+        w.u32(if with_settings {
+            SCENE_POST_PROCESS_VERSION
+        } else {
+            SCENE_LEGACY_VERSION
+        });
         w.string(&self.name);
         w.u32(self.entities.len() as u32);
         for e in &self.entities {
@@ -1188,16 +1198,25 @@ impl SceneAsset {
                 w.bool(anim.looping);
             }
         }
+        if with_settings {
+            // A bounded, named record keeps the scene payload independent of
+            // Rust field order and shares the editor's serialization schema.
+            let json = serde_json::to_string(&self.post_process)
+                .map_err(|e| Error(format!("encode scene post_process: {e}")))?;
+            w.string(&json);
+        }
         Ok(w.0)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(bytes);
         ensure(r.bytes(8)? == SCENE_V3_MAGIC, "invalid scene v3 signature")?;
-        ensure(
-            r.u32()? == COOKED_FORMAT_VERSION,
-            "unsupported scene v3 version",
-        )?;
+        let version = r.u32()?;
+        if !matches!(version, SCENE_LEGACY_VERSION | SCENE_POST_PROCESS_VERSION) {
+            return Err(Error(format!(
+                "unsupported scene payload version {version}"
+            )));
+        }
         let name = r.string(256)?;
         let count = r.u32()? as usize;
         ensure(count <= MAX_SCENE_ENTITIES, "too many scene entities")?;
@@ -1296,8 +1315,18 @@ impl SceneAsset {
                 animator,
             });
         }
+        let post_process = if version == SCENE_POST_PROCESS_VERSION {
+            serde_json::from_str(&r.string(16 * 1024)?)
+                .map_err(|e| Error(format!("decode scene post_process: {e}")))?
+        } else {
+            PostProcessSettings::default()
+        };
         r.done()?;
-        let scene = Self { name, entities };
+        let scene = Self {
+            name,
+            entities,
+            post_process,
+        };
         scene.validate()?;
         Ok(scene)
     }
@@ -1382,6 +1411,33 @@ fn read_opt_uid(r: &mut Reader<'_>) -> Result<Option<AssetUid>> {
 mod tests {
     use super::*;
     use crate::fileloader::uid::builtin_uids;
+
+    #[test]
+    fn scene_post_process_versioned_payload() {
+        // FLXSCN03, version 1, empty name, no entities.
+        let legacy = b"FLXSCN03\x01\0\0\0\0\0\0\0\0\0\0\0";
+        let mut scene = SceneAsset::decode(legacy).unwrap();
+        assert_eq!(scene.encode().unwrap(), legacy);
+        assert!(!scene.post_process.enabled());
+        // Even a disabled effect's parameters must round-trip.
+        scene.post_process.bloom_intensity = 1.35;
+        let mut payload = scene.encode().unwrap();
+        assert_eq!(&payload[8..12], &2u32.to_le_bytes());
+        assert_eq!(SceneAsset::decode(&payload).unwrap(), scene);
+        assert!(
+            SceneAsset::decode(&payload[..payload.len() - 1])
+                .unwrap_err()
+                .0
+                .contains("truncated")
+        );
+        payload[8] = 99;
+        assert!(
+            SceneAsset::decode(&payload)
+                .unwrap_err()
+                .0
+                .contains("unsupported")
+        );
+    }
 
     fn sample_cube_tex(size: u32) -> TextureAsset {
         let len = CookedPixelFormat::Rgba16Float
@@ -1517,6 +1573,7 @@ mod tests {
         );
 
         let scene = SceneAsset {
+            post_process: Default::default(),
             name: "SmallScene".into(),
             entities: vec![
                 SceneEntityData {

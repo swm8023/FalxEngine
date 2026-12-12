@@ -69,6 +69,9 @@ pub struct SceneDelta {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RenderCamera {
+    pub post_process: super::PostProcessSettings,
+    pub view_key: u64,
+    pub dt: f32,
     pub pose: CameraPose,
     pub pipeline: PipelineId,
     pub target: TargetId,

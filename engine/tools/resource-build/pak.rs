@@ -33,8 +33,16 @@ pub fn build_paks_v3(
     web_shader_library: Option<&ShaderLibrary>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let platform = CookPlatform::from_pak_target(pak_target)?;
+    settings.post_process.validate()?;
     let mut cooker = LazyCooker::new(files, registry);
     let mut cooked = cooker.cook_closure(roots, platform)?;
+    // The asset cache is independent of project settings. Overlay only the
+    // copies being packaged so changing settings never requires a re-cook.
+    for asset in cooked.values_mut() {
+        if let CookedAsset::Scene(scene) = asset {
+            scene.post_process = settings.post_process;
+        }
+    }
 
     if let Some(lib) = web_shader_library {
         cooked.insert(
@@ -134,6 +142,53 @@ mod tests {
             writer.write_image_data(&pixels).unwrap();
         }
         buf
+    }
+
+    #[test]
+    fn settings_only_change_overlays_every_scene_after_lazy_cache() {
+        let mut files = BTreeMap::new();
+        let roots = ["first", "second"].map(|name| {
+            let uid = AssetUid::deterministic("demo", name);
+            let scene = SceneToml {
+                uid,
+                name: name.into(),
+                entities: vec![],
+            };
+            files.insert(
+                format!("assets/{name}.scene.toml"),
+                scene.to_toml_bytes().unwrap(),
+            );
+            uid
+        });
+        let (registry, _) = scan_workspace(&mut files).unwrap();
+        let mut settings = RenderSettings::default();
+        for threshold in [1., -1., 2.] {
+            settings.post_process.bloom_threshold = threshold;
+            settings.post_process.bloom = threshold != 1.;
+            let target = PC_VULKAN_PACKAGE_TARGET;
+            let mut paks =
+                build_paks_v3(&mut files, &registry, &roots, target, &settings, None).unwrap();
+            let fs = MemoryFileSystem::from_file("game.fpak", paks.remove("game.fpak").unwrap());
+            let mut loader = MultiMountLoader::default();
+            loader.mount(
+                0,
+                Box::new(ready(PakMount::open(fs, "game.fpak", target)).unwrap()),
+            );
+            for uid in roots {
+                let loaded = ready(loader.load_with_deps(uid)).unwrap();
+                let CookedAsset::Scene(scene) = loaded[0].1.as_ref() else {
+                    panic!("scene expected")
+                };
+                assert_eq!(scene.post_process, settings.post_process);
+            }
+        }
+        let mut cooker = LazyCooker::new(&mut files, &registry);
+        let cached = cooker.cook_uid(roots[0], CookPlatform::Pc).unwrap();
+        assert_eq!(cooker.stats.cache_hits, 1);
+        let CookedAsset::Scene(scene) = cached else {
+            panic!("scene expected")
+        };
+        assert_eq!(scene.post_process, Default::default());
     }
 
     #[test]

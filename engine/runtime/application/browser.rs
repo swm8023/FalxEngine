@@ -24,6 +24,12 @@ use std::{
 use wasm_bindgen::JsValue;
 use web_sys::HtmlCanvasElement;
 
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn performance_now() -> f64;
+}
+
 pub struct LoadedBundle {
     pub entry_scene: SceneAsset,
     pub assets: Vec<(AssetUid, Arc<CookedAsset>)>,
@@ -185,6 +191,22 @@ pub fn activate_world(world_id: WorldId) -> Result<()> {
     with(|s| s.app.set_active_world(world_id))
 }
 
+pub fn set_post_process(
+    world_id: WorldId,
+    settings: crate::render::PostProcessSettings,
+    bypass: bool,
+) -> Result<()> {
+    with(|s| s.app.set_post_process(world_id, settings, bypass))
+}
+
+pub fn update_transform(
+    world_id: WorldId,
+    id: u32,
+    transform: crate::foundation::Transform,
+) -> Result<()> {
+    with(|s| s.app.update_transform(world_id, id, transform))
+}
+
 async fn load_paks<F: FileSystem + Clone + 'static>(fs: F, spec: String) -> Result<LoadedBundle> {
     // Support comma-separated multi-pak list (e.g. "engine.fpak,game.fpak") or single "game.fpak".
     let pak_paths: Vec<&str> = spec
@@ -285,7 +307,8 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
         if s.app.worlds.is_empty() || s.pbr_shaders.variants.is_empty() {
             return Ok(());
         }
-        let frame = s.app.frame(1.0 / 60.0)?;
+        let dt = s.app.elapsed_seconds(performance_now() * 0.001);
+        let frame = s.app.frame(dt)?;
         let Some(device) = s.device.as_mut() else {
             return Ok(());
         };

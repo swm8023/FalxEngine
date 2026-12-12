@@ -6,9 +6,11 @@ mod frame;
 mod graph;
 pub mod graphics;
 pub mod pbr;
+mod post_process;
 pub mod sync;
 
 pub use frame::{Frame, RenderTarget, TargetKind};
+pub use post_process::{ExposureMode, PostProcessSettings};
 pub use sync::{
     EnvironmentProxyDesc, LightProxy, MeshProxy, MeshProxyDesc, RenderCamera, RenderScene,
     RenderStateDelta, SceneDelta, TransformDelta, extract_world_delta,
@@ -58,9 +60,10 @@ pub fn render_frame(
 
             let objects = scene
                 .meshes
-                .values()
-                .filter(|proxy| proxy.desc.visible)
-                .map(|proxy| pbr::PbrDrawItem {
+                .iter()
+                .filter(|(_, proxy)| proxy.desc.visible)
+                .map(|(entity, proxy)| pbr::PbrDrawItem {
+                    object_key: (u64::from(entity.generation) << 32) | u64::from(entity.index),
                     model: proxy.model,
                     normal_to_world: proxy.normal_to_world,
                     mesh: proxy.desc.mesh,
@@ -80,6 +83,9 @@ pub fn render_frame(
                 .collect();
 
             frame.pbr_passes.push(pbr::PbrPass {
+                post_process: camera.post_process,
+                view_key: camera.view_key,
+                dt: camera.dt,
                 target,
                 clear: pipeline.clear,
                 camera: camera.pose,

@@ -1,11 +1,14 @@
 use crate::fileloader::cooked::SceneAsset;
-use crate::foundation::{CameraPose, PipelineId, Result, TargetId, ViewId, WorldId, ensure};
-use crate::render::{
-    Frame, RenderCamera, RenderPipeline, RenderScene, RenderTarget, SceneDelta, TargetKind,
-    extract_world_delta, render_frame,
+use crate::foundation::{
+    CameraPose, Error, PipelineId, Result, TargetId, Transform, ViewId, WorldId, ensure,
 };
-use crate::scene::{AssetStore, Camera, World};
+use crate::render::{
+    Frame, PostProcessSettings, RenderCamera, RenderPipeline, RenderScene, RenderTarget,
+    SceneDelta, TargetKind, extract_world_delta, render_frame,
+};
+use crate::scene::{AssetStore, Camera, LocalTransform, World};
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[cfg(all(target_arch = "wasm32", feature = "wgpu-backend"))]
 pub mod browser;
@@ -17,6 +20,8 @@ pub struct Application {
     pub pipelines: HashMap<PipelineId, RenderPipeline>,
     pub targets: HashMap<TargetId, RenderTarget>,
     pub active_world: Option<WorldId>,
+    activation: u64,
+    last_tick: Option<f64>,
     number: u64,
 }
 
@@ -31,6 +36,8 @@ impl Default for Application {
             pipelines,
             targets: HashMap::new(),
             active_world: None,
+            activation: 0,
+            last_tick: None,
             number: 0,
         }
     }
@@ -57,6 +64,7 @@ impl Application {
             },
         );
         self.active_world = Some(id);
+        self.last_tick = None;
         Ok(())
     }
 
@@ -91,8 +99,65 @@ impl Application {
 
     pub fn set_active_world(&mut self, id: WorldId) -> Result<()> {
         ensure(self.worlds.contains_key(&id), "world not found")?;
+        if self.active_world != Some(id) {
+            self.activation = self.activation.wrapping_add(1);
+            self.last_tick = None;
+        }
         self.active_world = Some(id);
         Ok(())
+    }
+
+    pub fn set_post_process(
+        &mut self,
+        id: WorldId,
+        settings: PostProcessSettings,
+        bypass: bool,
+    ) -> Result<()> {
+        settings.validate()?;
+        let world = self
+            .worlds
+            .get_mut(&id)
+            .ok_or_else(|| Error("world not found".into()))?;
+        if world.bypass_post_process != bypass && self.active_world == Some(id) {
+            self.activation = self.activation.wrapping_add(1);
+        }
+        world.post_process = settings;
+        world.bypass_post_process = bypass;
+        Ok(())
+    }
+
+    /// Keep ECS identity and animation state during interactive transforms.
+    pub fn update_transform(
+        &mut self,
+        id: WorldId,
+        source: u32,
+        transform: Transform,
+    ) -> Result<()> {
+        ensure(transform.valid(), "invalid transform")?;
+        let world = self
+            .worlds
+            .get_mut(&id)
+            .ok_or_else(|| Error("world not found".into()))?;
+        let entity = world
+            .source_id_to_entity
+            .get(&source)
+            .ok_or_else(|| Error(format!("entity {source} not found")))?;
+        world.ecs.insert(*entity, LocalTransform(transform))
+    }
+
+    /// Convert host monotonic seconds to a simulation step. Treat suspended
+    /// tabs, breakpoints and minimized windows as cuts, not giant motions.
+    pub fn elapsed_seconds(&mut self, now: f64) -> f32 {
+        let Some(previous) = self.last_tick.replace(now) else {
+            return 1. / 60.;
+        };
+        let elapsed = now - previous;
+        if elapsed > 0. && elapsed <= 0.5 {
+            elapsed as f32
+        } else {
+            self.activation = self.activation.wrapping_add(1);
+            1. / 60.
+        }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -143,6 +208,7 @@ impl Application {
     }
 
     pub fn game(&mut self, dt: f32) -> Result<Vec<(SceneDelta, Vec<RenderCamera>)>> {
+        ensure(dt.is_finite() && dt >= 0., "invalid frame interval")?;
         let mut extracted = Vec::new();
         let active = self.active_world;
         for (&wid, w) in self.worlds.iter_mut() {
@@ -162,14 +228,26 @@ impl Application {
                 )?;
                 for e in &v.cameras {
                     let c = w.ecs.get::<Camera>(*e).expect("validated camera");
+                    let target = if *e == v.main_camera {
+                        v.viewport.target
+                    } else {
+                        c.target
+                    };
+                    // Entity's Hash includes its unique ECS owner (the world instance)
+                    // as well as slot and generation. WorldId alone is reused on reload.
+                    let mut hash = DefaultHasher::new();
+                    (wid, self.activation, v.id, e, target).hash(&mut hash);
                     cameras.push(RenderCamera {
+                        post_process: if cfg!(target_os = "android") || w.bypass_post_process {
+                            PostProcessSettings::default()
+                        } else {
+                            w.post_process
+                        },
+                        view_key: hash.finish(),
+                        dt,
                         pose: c.pose,
                         pipeline: c.pipeline,
-                        target: if *e == v.main_camera {
-                            v.viewport.target
-                        } else {
-                            c.target
-                        },
+                        target,
                         exposure: c.exposure,
                     });
                 }
@@ -211,6 +289,52 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn per_view_settings_history_and_realtime_intervals() {
+        let mut app = Application::default();
+        let main = WorldId(1);
+        let preview = WorldId(2);
+        let mut scene = SceneAsset::default();
+        scene.post_process.taa = true;
+        app.load_scene_asset(&scene, 640, 480).unwrap();
+        let initial = app.frame(0.).unwrap().pbr_passes.remove(0);
+        assert_eq!(initial.post_process.taa, !cfg!(target_os = "android"));
+        let mut values = scene.post_process;
+        values.history_weight = 0.8;
+        app.set_post_process(main, values, false).unwrap();
+        let invalid = PostProcessSettings {
+            history_weight: f32::NAN,
+            ..values
+        };
+        assert!(app.set_post_process(main, invalid, false).is_err());
+        assert_eq!(app.worlds[&main].post_process, values);
+        assert_eq!(app.elapsed_seconds(11.0), 1. / 60.);
+        let dt = app.elapsed_seconds(11.025);
+        let next = app.frame(dt).unwrap().pbr_passes.remove(0);
+        assert_eq!(next.dt, 0.025);
+        assert_eq!(next.view_key, initial.view_key);
+        assert_eq!(app.elapsed_seconds(21.0), 1. / 60.);
+        let resumed = app.frame(0.).unwrap().pbr_passes.remove(0);
+        assert_ne!(resumed.view_key, next.view_key);
+        app.set_post_process(main, values, true).unwrap();
+        assert!(!app.frame(dt).unwrap().pbr_passes[0].post_process.enabled());
+        assert_eq!(app.worlds[&main].post_process, values);
+        app.set_post_process(main, values, false).unwrap();
+        let active = app.frame(dt).unwrap().pbr_passes.remove(0);
+        app.load_world_in_slot(preview, &SceneAsset::default(), 640, 480)
+            .unwrap();
+        app.set_active_world(preview).unwrap();
+        let asset = app.frame(dt).unwrap().pbr_passes.remove(0);
+        assert!(!asset.post_process.enabled());
+        assert_ne!(asset.view_key, active.view_key);
+        app.set_active_world(main).unwrap();
+        let back = app.frame(dt).unwrap().pbr_passes.remove(0);
+        assert_ne!(back.view_key, active.view_key);
+        assert_eq!(back.post_process, active.post_process);
+        app.load_scene_asset(&scene, 640, 480).unwrap();
+        assert_ne!(app.frame(dt).unwrap().pbr_passes[0].view_key, back.view_key);
+    }
+
+    #[test]
     fn two_bucket_sync_separates_transforms_renderstates_and_orthogonal_asset_hot_swap() {
         let mut app = Application::default();
         let mat_uid = AssetUid::deterministic("test", "/assets/mat/dynamic");
@@ -218,6 +342,7 @@ mod tests {
             .upsert_material(mat_uid, Arc::new(MaterialAsset::default_pbr()));
 
         let scene = SceneAsset {
+            post_process: Default::default(),
             name: "SyncTest".into(),
             entities: vec![SceneEntityData {
                 id: 1,
@@ -244,7 +369,7 @@ mod tests {
         assert!(d0[0].0.reset);
         assert_eq!(d0[0].0.transforms.len(), 2); // Cube + auto MainCamera
         assert_eq!(d0[0].0.render_states.len(), 1);
-        app.render(d0).unwrap();
+        let first = app.render(d0).unwrap().pbr_passes.remove(0);
 
         // Frame 1: nothing changed -> both buckets empty.
         let d1 = app.game(0.0).unwrap();
@@ -267,18 +392,18 @@ mod tests {
 
         // Frame 3: mutate ONLY LocalTransform -> ONLY Transform bucket fires, RenderState empty!
         let cube_entity = app.worlds[&WorldId(1)].source_id_to_entity[&1];
-        app.worlds
-            .get_mut(&WorldId(1))
-            .unwrap()
-            .ecs
-            .get_mut::<LocalTransform>(cube_entity)
-            .unwrap()
-            .0
-            .translation = [3.0, 0.0, 0.0];
+        let moved = Transform {
+            translation: [3.0, 0., 0.],
+            ..Default::default()
+        };
+        app.update_transform(WorldId(1), 1, moved).unwrap();
         let d3 = app.game(0.0).unwrap();
         assert_eq!(d3[0].0.transforms.len(), 1);
         assert!(d3[0].0.render_states.is_empty());
-        app.render(d3).unwrap();
+        let after = app.render(d3).unwrap().pbr_passes.remove(0);
+        assert_eq!(first.view_key, after.view_key);
+        assert_eq!(first.objects[0].object_key, after.objects[0].object_key);
+        assert_ne!(first.objects[0].model, after.objects[0].model);
 
         // Frame 4: mutate Visibility -> ONLY RenderState bucket fires, Transform empty!
         app.worlds
@@ -293,5 +418,20 @@ mod tests {
         assert_eq!(d4[0].0.render_states.len(), 1);
         let frame = app.render(d4).unwrap();
         assert!(frame.pbr_passes[0].objects.is_empty());
+
+        // A replacement in the same ECS slot has no matching previous transform.
+        let ecs = &mut app.worlds.get_mut(&WorldId(1)).unwrap().ecs;
+        let mesh = ecs
+            .get::<crate::scene::MeshRenderer>(cube_entity)
+            .unwrap()
+            .clone();
+        ecs.despawn(cube_entity).unwrap();
+        let replacement = ecs.spawn();
+        assert_eq!(replacement.index, cube_entity.index);
+        ecs.insert(replacement, LocalTransform(moved)).unwrap();
+        ecs.insert(replacement, mesh).unwrap();
+        let replaced = app.frame(0.).unwrap().pbr_passes.remove(0);
+        assert_eq!(first.view_key, replaced.view_key);
+        assert_ne!(first.objects[0].object_key, replaced.objects[0].object_key);
     }
 }

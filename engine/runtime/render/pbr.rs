@@ -11,6 +11,8 @@ pub use renderer::{PbrRenderer, PbrShaders};
 
 #[derive(Clone)]
 pub struct PbrDrawItem {
+    /// Entity index and generation within the world identified by view_key.
+    pub object_key: u64,
     pub model: Mat4,
     pub normal_to_world: Mat4,
     pub mesh: AssetHandle<MeshAsset>,
@@ -27,6 +29,9 @@ pub struct PbrLight {
 
 #[derive(Clone)]
 pub struct PbrPass {
+    pub post_process: super::PostProcessSettings,
+    pub view_key: u64,
+    pub dt: f32,
     pub target: RenderTarget,
     pub clear: [f32; 4],
     pub camera: CameraPose,
@@ -40,6 +45,11 @@ pub struct PbrPass {
 
 impl PbrPass {
     pub(crate) fn validate(&self) -> Result<()> {
+        self.post_process.validate()?;
+        ensure(
+            self.dt.is_finite() && self.dt >= 0.,
+            "invalid PBR delta time",
+        )?;
         ensure(self.camera.valid(), "invalid PBR camera")?;
         ensure(
             (1..=8192).contains(&self.target.width) && (1..=8192).contains(&self.target.height),
