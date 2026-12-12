@@ -1,0 +1,255 @@
+// Run after building the Web editor, with node --test engine/tools/post-processing.test.mjs.
+// Exercise the shipped WGSL and reflection on small, controlled HDR inputs.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { chromium } from "playwright";
+
+test("WebGPU post-processing pixel responses", { timeout: 90000 }, async (t) => {
+  const [version, library] = JSON.parse(await readFile("dist/editor/shaders.fshader", "utf8"));
+  assert.equal(version, 1);
+  const passes = Object.fromEntries(library.variants.filter(v => v.role.startsWith("post_"))
+    .map(v => [v.role.slice(5), v]));
+  const code = library.sources[passes.color.stages[0].artifact.wgsl];
+  const browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+  try {
+    const page = await browser.newPage();
+    // Supply a local secure context without an editor process or external network.
+    await page.route("http://localhost/**", route => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
+    await page.goto("http://localhost/");
+    const result = await page.evaluate(measure, { code, passes });
+    for (const [name, values] of Object.entries(result)) t.diagnostic(name + " " + JSON.stringify(values));
+    const near = (actual, expected, epsilon = 0.003) =>
+      assert.ok(Math.abs(actual - expected) < epsilon, actual + " should be near " + expected);
+
+    await t.test("one stop doubles scene light before tone mapping", () => {
+      const [gray, plusOne, twice, minusOne, adapted] = result.gray;
+      near(gray, 0.267);
+      assert.ok(plusOne > gray && minusOne < gray);
+      near(plusOne, twice);
+      near(plusOne, adapted);
+    });
+    await t.test("histogram trims outliers, preserves empty history, and respects EV bounds and rates", () => {
+      const [empty, keep, neutral, rising, falling, limited, floor, trimmed, untrimmed] = result.auto;
+      near(empty, 1);
+      near(keep, 2);
+      near(neutral, 1, 0.01);
+      near(rising, 0.75);
+      near(falling, -0.25);
+      near(limited, 2);
+      near(floor, -2);
+      // Trimming partially covered boundary bins introduces small quantization error.
+      near(trimmed, neutral, 0.03);
+      assert.ok(untrimmed < trimmed * 0.8);
+    });
+    await t.test("RGB and master controls affect the intended channels", () => {
+      for (const [key, [base, master, ...channels]] of Object.entries(result.grading)) {
+        for (let i = 0; i < 3; ++i) {
+          assert.ok(Math.abs(master[i] - base[i]) > 0.005, key + " channel " + i);
+          for (let j = 0; j < 3; ++j) near(channels[i][j], i === j ? master[j] : base[j]);
+        }
+      }
+      const [cold, warm, tint] = result.balance;
+      assert.ok(cold[0] < warm[0] && cold[2] > warm[2]);
+      assert.ok(Math.abs(tint[1] - result.gray[0]) > 0.01);
+    });
+    await t.test("vignette and chromatic aberration spare the image center", () => {
+      const [middle, corner, centerFringe, edgeFringe] = result.lens;
+      near(middle, result.gray[0]);
+      assert.ok(corner < middle * 0.6 && edgeFringe > 0.1);
+      near(centerFringe, 0);
+    });
+    await t.test("bloom spreads, high thresholds suppress highlights, ghosts reflect the source", () => {
+      const [light, suppressed, spread, dark, ghost, direct, masked] = result.glow;
+      assert.ok(light > 1 && spread > 0.01 && ghost > 0.03);
+      for (const off of [suppressed, dark, direct, masked]) near(off, 0);
+    });
+    await t.test("focus, shutter and temporal rejection respond to depth and motion", () => {
+      const [focused, nearBlur, farBlur, stationary, moving, reset, blended, rejected] = result.spatial;
+      for (const sharp of [focused, stationary, reset, rejected]) near(sharp, 1);
+      for (const blurred of [nearBlur, farBlur, moving]) assert.ok(blurred < 0.5);
+      assert.ok(blended > 0 && blended < 0.95);
+    });
+    await t.test("AO preserves a flat surface and rejects neighbors behind a depth break", () => {
+      const [flat, same, edge, half, sky] = result.ao;
+      near(flat, 1);
+      assert.ok(same > 0.1 && same < 0.8);
+      near(edge, 1);
+      near(half, (same + 1) / 2);
+      near(sky, 1);
+    });
+    await t.test("grain evolves per frame, sharpening clips, sRGB is applied on demand", () => {
+      const [change, repeated, sharpened, encoded] = result.finish;
+      assert.ok(change > 0.01);
+      near(repeated, 0);
+      near(sharpened, 0.55);
+      near(encoded, 0.735);
+    });
+  } finally {
+    await browser.close();
+  }
+});
+
+async function measure({ code, passes }) {
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) throw Error("WebGPU adapter required");
+  const device = await adapter.requestDevice();
+  const { queue } = device;
+  const format = "rgba16float";
+  const width = 64, height = 32;
+  const module = device.createShaderModule({ code });
+  const errors = (await module.getCompilationInfo()).messages.filter(m => m.type === "error");
+  if (errors.length) throw Error(errors.map(m => m.message).join("\n"));
+  device.pushErrorScope("validation");
+  const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
+  const pipelines = new Map();
+  const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  const unit = [1, 1, 1, 1];
+  const defaults = {
+    inv_vp: identity, prev_vp: identity, eye: [0, 0, 100, 1], size: [width, height, 1, 10],
+    time: [0.25, 0, 0, 0.9], exposure: [0, 10, 90, 0], adapt: [-2, 2, 3, 1],
+    saturation: unit, contrast: unit, gamma: unit, gain: unit, wb: [6500, 0], flare_tint: unit,
+  };
+  function texture(w, h) {
+    return device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.TEXTURE_BINDING |
+      GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT });
+  }
+  function image(value, w = width, h = height) {
+    const tex = texture(w, h);
+    const data = new Float16Array(w * h * 4);
+    for (let i = 0; i < w * h; ++i) {
+      const c = typeof value === "function" ? value(i % w, Math.floor(i / w)) : value;
+      data.set(typeof c === "number" ? [c, c, c, 1] : c, i * 4);
+    }
+    queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 8 }, [w, h]);
+    return tex;
+  }
+  function depth(value) {
+    const tex = device.createTexture({ size: [width, height], format: "depth32float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
+    const encoder = device.createCommandEncoder();
+    encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
+      view: tex.createView(), depthLoadOp: "clear", depthClearValue: value, depthStoreOp: "store",
+    } }).end();
+    queue.submit([encoder.finish()]);
+    return tex;
+  }
+  const black = image(0, 1, 1), white = image(1, 1, 1);
+  function draw(name, src, options = {}, inputs = {}, w = width, h = height) {
+    const { bindings, stages } = passes[name];
+    if (!pipelines.has(name)) {
+      const stage = kind => ({ module, entryPoint: stages.find(s => s.kind === kind).entry });
+      pipelines.set(name, device.createRenderPipeline({ label: name, layout: "auto", vertex: stage("vertex"),
+        fragment: { ...stage("fragment"), targets: [{ format }] } }));
+    }
+    const pipeline = pipelines.get(name);
+    const textures = { src, glow: black, auto_tex: white, ...inputs };
+    const entries = bindings.map(({ name, binding, minimum_size, fields }) => {
+      if (name === "post_sampler") return { binding, resource: sampler };
+      if (name !== "post") return { binding, resource: textures[name].createView() };
+      const buffer = device.createBuffer({ size: minimum_size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      const data = new Float32Array(minimum_size / 4);
+      for (const field of fields) data.set(options[field.name] ?? defaults[field.name] ?? [], field.offset / 4);
+      queue.writeBuffer(buffer, 0, data);
+      return { binding, resource: { buffer } };
+    });
+    const result = texture(w, h);
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: result.createView(),
+      loadOp: "clear", clearValue: [0, 0, 0, 0], storeOp: "store" }] });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
+    pass.draw(3);
+    pass.end();
+    queue.submit([encoder.finish()]);
+    return result;
+  }
+  async function read(tex) {
+    const bytesPerRow = Math.ceil(tex.width * 8 / 256) * 256;
+    const buffer = device.createBuffer({ size: bytesPerRow * tex.height, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer({ texture: tex }, { buffer, bytesPerRow }, [tex.width, tex.height]);
+    queue.submit([encoder.finish()]);
+    await buffer.mapAsync(GPUMapMode.READ);
+    const data = new Float16Array(buffer.getMappedRange().slice(0));
+    buffer.destroy();
+    return (x = 0, y = 0, channel = 0) => data[y * bytesPerRow / 2 + x * 4 + channel];
+  }
+  const rgb = async tex => {
+    const at = await read(tex);
+    return [at(), at(0, 0, 1), at(0, 0, 2)];
+  };
+  const red = async (tex, x = 0, y = 0) => (await read(tex))(x, y);
+  const out = {};
+  const gray = image(0.18);
+  const color = (opts, src = gray, inputs) => draw("color", src, opts, inputs);
+  out.gray = await Promise.all([color(), color({ exposure: [1] }), color({}, image(0.36)),
+    color({ exposure: [-1] }), color({ exposure: [0, 10, 90, 1] }, gray, { auto_tex: image(2, 1, 1) })].map(t => red(t)));
+  const adapt = async (source, old, low = 0, high = 100) => {
+    const histogram = draw("histogram", source, {}, {}, 64, 1);
+    const gain = draw("adapt", histogram, { exposure: [0, low, high, 1], options: [0, old ? 1 : 0] },
+      { aux: image(old ?? 0, 1, 1) }, 1, 1);
+    return Math.log2(await red(gain));
+  };
+  const dim = image(0.001), bright = image(100);
+  const outliers = image(x => x < 4 ? 100 : 0.18);
+  out.auto = [2 ** await adapt(black), 2 ** await adapt(black, 2), 2 ** await adapt(gray),
+    await adapt(dim, 1), await adapt(bright, 1), await adapt(dim), await adapt(bright),
+    2 ** await adapt(outliers, 0, 10, 90), 2 ** await adapt(outliers)];
+  out.grading = {};
+  const swatch = image([0.5, 0.09, 0.04, 1]);
+  const base = await rgb(color({}, swatch));
+  for (const key of ["saturation", "contrast", "gamma", "gain", "offset"]) {
+    const changed = await Promise.all([3, 0, 1, 2].map(i => {
+      const values = Array(4).fill(key === "offset" ? 0 : 1);
+      values[i] = key === "offset" ? 0.08 : 0.6;
+      return rgb(color({ [key]: values }, swatch));
+    }));
+    out.grading[key] = [base, ...changed];
+  }
+  out.balance = await Promise.all([[3200, 0], [9500, 0], [6500, 0.5]].map(wb => rgb(color({ wb }))));
+  const vignette = await read(color({ lens: [0.8] }));
+  const chromatic = await read(color({ lens: [0, 10, 0.25] }, image(x => x % 16 < 8 ? 1 : 0)));
+  const fringe = x => Math.abs(chromatic(x, 16) - chromatic(x, 16, 2));
+  out.lens = [vignette(32, 16), vignette(), fringe(32), fringe(7)];
+
+  const lamp = image((x, y) => x >= 12 && x < 20 && y >= 12 && y < 20 ? 8 : 0);
+  const extract = opts => draw("bright", lamp, opts, {}, 32, 16);
+  const light = extract({ bloom: [1, 1, 0, 1] });
+  const down = draw("down", light, {}, {}, 16, 8);
+  const spread = draw("up", down, { bloom: [1, 1, 0, 1] }, { aux: light }, 32, 16);
+  const ghosts = extract({ flare: [1, 1, 0.5], flare_tint: [1, 0, 0] });
+  out.glow = [await red(light, 8, 8), await red(extract({ bloom: [1, 9, 0, 1] }), 8, 8),
+    await red(spread, 10, 8), await red(light, 10, 8), await red(ghosts, 27, 8),
+    await red(ghosts, 8, 8), (await read(ghosts))(27, 8, 1)];
+
+  const point = image((x, y) => x === 32 && y === 16 ? 1 : 0);
+  const center = tex => red(tex, 32, 16);
+  const depth_tex = depth(0);
+  const dof = (focus, d) => center(draw("dof", point, { dof: [150, focus, 0.5, 6] }, { depth_tex: d }));
+  const motion = speed => center(draw("motion", point, { motion: [1, 50], time: [1 / 60] },
+    { depth_tex, velocity: image([speed, 0, 1, 1]) }));
+  const taa = (valid, z) => center(draw("taa", point, { time: [1 / 60, 1, valid, 0.9] },
+    { depth_tex, velocity: image([0, 0, 1, 1]), history: image([0.25, 0.25, 0.25, z]) }));
+  out.spatial = [await dof(1, depth_tex), await dof(3, depth_tex), await dof(1, depth(0.9)),
+    await motion(0), await motion(0.25), await taa(0, 1), await taa(1, 1), await taa(1, 3)];
+  const raw = draw("ao", null, { ao: [1, 1, 0] }, { depth_tex }, 32, 16);
+  // Synthetic half-resolution neighborhoods. Only the depth of the dark neighbors changes.
+  const neighborhood = z => image((x, y) => x === 16 && y === 8 ? [1, 1, 0, 0] : [0, z, 0, 0], 32, 16);
+  const smooth = (src, strength = 1, d = depth_tex) =>
+    center(draw("denoise", src, { ao: [strength, 1, 0] }, { depth_tex: d }));
+  out.ao = [await smooth(raw), await smooth(neighborhood(1)), await smooth(neighborhood(3)),
+    await smooth(neighborhood(1), 0.5), await smooth(neighborhood(1), 1, depth(1))];
+
+  const mid = image(0.5);
+  const grain = frame => read(draw("final", mid, { finish: [1, 1], time: [0, frame] }));
+  const a = await grain(1), b = await grain(2), c = await grain(1);
+  const delta = fn => Array.from({ length: width }, (_, x) => Math.abs(a(x) - fn(x))).reduce((s, d) => s + d) / width;
+  const edge = image(x => x === 32 ? 0.5 : 0);
+  out.finish = [delta(b), delta(c), await center(draw("final", edge, { finish: [0, 1, 3, 0.05] })),
+    await red(draw("final", mid, { options: [1] }))];
+  const error = await device.popErrorScope();
+  device.destroy();
+  if (error) throw Error(error.message);
+  return out;
+}

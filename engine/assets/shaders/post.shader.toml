@@ -1,0 +1,62 @@
+name = "PostProcess"
+source = "post.wesl"
+
+[passes.ao]
+role = "post_ao"
+vertex = "vertex_main"
+fragment = "post_ao"
+
+[passes.denoise]
+role = "post_denoise"
+vertex = "vertex_main"
+fragment = "post_denoise"
+
+[passes.taa]
+role = "post_taa"
+vertex = "vertex_main"
+fragment = "post_taa"
+
+[passes.histogram]
+role = "post_histogram"
+vertex = "vertex_main"
+fragment = "post_histogram"
+
+[passes.adapt]
+role = "post_adapt"
+vertex = "vertex_main"
+fragment = "post_adapt"
+
+[passes.dof]
+role = "post_dof"
+vertex = "vertex_main"
+fragment = "post_dof"
+
+[passes.motion]
+role = "post_motion"
+vertex = "vertex_main"
+fragment = "post_motion"
+
+[passes.bright]
+role = "post_bright"
+vertex = "vertex_main"
+fragment = "post_bright"
+
+[passes.down]
+role = "post_down"
+vertex = "vertex_main"
+fragment = "post_down"
+
+[passes.up]
+role = "post_up"
+vertex = "vertex_main"
+fragment = "post_up"
+
+[passes.color]
+role = "post_color"
+vertex = "vertex_main"
+fragment = "post_color"
+
+[passes.final]
+role = "post_final"
+vertex = "vertex_main"
+fragment = "post_final"

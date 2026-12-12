@@ -27,6 +27,8 @@ pub const LIT: &str = "engine/lit.shader.toml";
 pub const SHADOW: &str = "engine/shadow.shader.toml";
 pub const SKYBOX: &str = "engine/skybox.shader.toml";
 pub const TONE_MAP: &str = "engine/tone-map.shader.toml";
+const POST: &str = "engine/post.shader.toml";
+const VELOCITY: &str = "engine/velocity.shader.toml";
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -155,6 +157,8 @@ pub fn editor_shader_library(root: &Path) -> Result<ShaderLibrary> {
         ShaderRequest::new(SHADOW),
         ShaderRequest::new(SKYBOX),
         ShaderRequest::new(TONE_MAP),
+        ShaderRequest::new(POST),
+        ShaderRequest::new(VELOCITY),
     ];
     let mut library =
         shader_build::build_assets(root, &BTreeMap::new(), &requests, ShaderTarget::Web)?;
@@ -259,6 +263,8 @@ pub fn project_shader_library(
     requests.push(ShaderRequest::new(SHADOW));
     requests.push(ShaderRequest::new(SKYBOX));
     requests.push(ShaderRequest::new(TONE_MAP));
+    requests.push(ShaderRequest::new(POST));
+    requests.push(ShaderRequest::new(VELOCITY));
 
     let shader_sources: BTreeMap<String, Vec<u8>> = project
         .files
