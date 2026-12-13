@@ -67,6 +67,18 @@ pub fn editor_post_warning() -> Option<String> {
     runtime::post_warning().map(str::to_owned)
 }
 
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_rg_set_capture(mode: u8) -> i32 {
+    runtime::result(runtime::set_rg_capture_mode(mode))
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_rg_snapshot() -> i32 {
+    let bytes = runtime::rg_snapshot();
+    runtime::output(bytes);
+    0
+}
+
 /// A slider only writes a project transaction on release. While dragging,
 /// update the live scene in place and leave asset preview worlds alone.
 #[wasm_bindgen::prelude::wasm_bindgen]

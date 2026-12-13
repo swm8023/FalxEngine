@@ -93,11 +93,11 @@
 
 **Acceptance:** `RgCaptureMode::{Off, CaptureNextFrame, Live}` 正常工作（`Off` 模式零编码分配）；`FLXRG001` 56 B 8 字节对齐 Header + 去重 String Table + 全部 9 张平坦表（含 `Subpasses`、`is_memoryless`/`memoryless_eligible`、Load/Store 优化标记与预留 `gpu_time_ms: f32`）通过严格往返与异常截断单测；Wasm 侧导出 `editor_rg_set_capture` 与 `editor_rg_snapshot` 经 `BrowserState.output` 零 JSON 解析交付二进制负载。
 
-- [ ] **Step 1:** 在 `render/graph/tests.rs` 添加 `FLXRG001` 编码/解码往返、Header 56 B 校验、`Off` 模式零捕获、以及魔数错误/截断数据的负例测试（RED）。
-- [ ] **Step 2:** 实现 `render/graph/snapshot.rs`（复用 `foundation::binary::{Writer, Reader}`）并在 `graph.rs`/`execute.rs` 集成快照采集与 `CaptureNextFrame` 自动回落 `Off` 逻辑。
-- [ ] **Step 3:** 在 `engine/runtime/application/browser.rs` 与 `engine/editor/web/editor_web.rs` 增加 RenderGraph 捕获模式控制与二进制快照写入 `BrowserState.output` 的导出接口。
-- [ ] **Step 4:** 运行 `cargo test -p falx-runtime --lib` 与 `cargo check --target wasm32-unknown-unknown -p falx-editor` 确认编译与单测全绿。
-- [ ] **Step 5:** Git checkpoint via `git-workflow`; record commit hash and subject for Task 4.
+- [x] **Step 1:** 在 `render/graph/tests.rs` 编写 `FLXRG001` 编码/解码往返、Header 56 B 校验、`Off` 模式零捕获、以及魔数错误/截断数据的负例测试（RED）。
+- [x] **Step 2:** 实现 `render/graph/snapshot.rs`（复用 `foundation::binary::{Writer, Reader}`）并在 `graph.rs`/`execute.rs` 集成快照采集与 `CaptureNextFrame` 自动回落 `Off` 逻辑。
+- [x] **Step 3:** 在 `engine/runtime/application/browser.rs` 与 `engine/editor/web/editor_web.rs` 增加 RenderGraph 捕获模式控制与二进制快照写入 `BrowserState.output` 的导出接口。
+- [x] **Step 4:** 运行 `cargo test -p falx-runtime --lib` 与 `cargo check --target wasm32-unknown-unknown -p falx-editor` 确认编译与单测全绿。
+- [x] **Step 5:** Git checkpoint via `git-workflow`; record commit hash and subject for Task 4.
 
 ---
 

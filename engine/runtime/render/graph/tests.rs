@@ -822,6 +822,92 @@ fn depth_stencil_dual_aspect_split_and_refold_produces_independent_barriers() {
 }
 
 #[test]
+fn snapshot_flxrg001_encodes_decodes_and_skips_when_capture_off() {
+    let device = FakeDevice::mobile_tbdr();
+    let mut cache = RenderGraphCache::default();
+
+    // Off mode produces zero snapshot bytes.
+    assert_eq!(cache.capture_mode(), RgCaptureMode::Off);
+    {
+        let mut encoder = device.encoder();
+        let mut env = ();
+        let mut graph = cache.begin_frame::<()>();
+        let rt = graph.create_texture("Rt", RgTextureDesc::d2(64, 64, gfx::Format::Rgba8));
+        let mut p = graph.add_raster_pass("Solo");
+        p.never_cull();
+        p.use_color_target(0, rt, AttachmentAccess::WriteClear([0.0; 4]));
+        p.execute(|_| Ok(()));
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+    }
+    assert!(cache.last_snapshot_bytes().is_none());
+
+    // CaptureNextFrame encodes FLXRG001 and resets mode back to Off.
+    cache.set_capture_mode(RgCaptureMode::CaptureNextFrame);
+    {
+        let mut encoder = device.encoder();
+        let mut env = ();
+        let mut graph = cache.begin_frame::<()>();
+        let out = graph.import_texture(
+            "Backbuffer",
+            None,
+            gfx::TextureView::new(device.id(), "bb"),
+            RgTextureDesc::d2(128, 128, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        let depth = graph.create_texture(
+            "SceneDepth",
+            RgTextureDesc::d2(128, 128, gfx::Format::Depth32Float),
+        );
+        let dead = graph.create_texture("Unused", RgTextureDesc::d2(32, 32, gfx::Format::Rgba8));
+        graph.with_scope("MainCamera", |g| {
+            let mut p0 = g.add_raster_pass("DeadPass");
+            p0.use_color_target(0, dead, AttachmentAccess::WriteClear([0.0; 4]));
+            p0.execute(|_| Ok(()));
+
+            let mut p1 = g.add_raster_pass("BasePass");
+            p1.use_color_target(0, out, AttachmentAccess::WriteClear([0.0; 4]));
+            p1.use_depth_stencil(depth, AttachmentAccess::WriteClear(1.0));
+            p1.execute(|_| Ok(()));
+        });
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+    }
+
+    assert_eq!(cache.capture_mode(), RgCaptureMode::Off);
+    let bytes = cache
+        .last_snapshot_bytes()
+        .expect("CaptureNextFrame must produce FLXRG001 bytes");
+    assert_eq!(&bytes[0..8], b"FLXRG001");
+    assert!(bytes.len() >= 56);
+
+    let decoded = RgDebugSnapshot::decode_binary(bytes).unwrap();
+    assert_eq!(decoded.version, 1);
+    assert!(decoded.transient_attachments);
+    assert_eq!(decoded.scopes.len(), 2);
+    assert_eq!(decoded.passes.len(), 2);
+    assert!(decoded.passes[0].is_culled);
+    assert!(!decoded.passes[1].is_culled);
+    assert_eq!(decoded.passes[1].name, "BasePass");
+    let depth_res = decoded
+        .resources
+        .iter()
+        .find(|r| r.name == "SceneDepth")
+        .unwrap();
+    assert!(depth_res.is_memoryless);
+    assert!(depth_res.memoryless_eligible);
+
+    // Negative cases: bad magic and truncated payload must return Err.
+    let mut bad_magic = bytes.to_vec();
+    bad_magic[0] = b'X';
+    assert!(RgDebugSnapshot::decode_binary(&bad_magic).is_err());
+    assert!(RgDebugSnapshot::decode_binary(&bytes[..20]).is_err());
+}
+
+#[test]
 fn strict_validation_rejects_cross_pass_token_and_same_pass_conflict_and_immediate_mode_matches() {
     let device = FakeDevice::default_wgpu_like();
 

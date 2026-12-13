@@ -408,6 +408,18 @@ pub fn camera() -> Result<Vec<u8>> {
     })
 }
 
+pub fn set_rg_capture_mode(mode: u8) -> Result<()> {
+    let parsed = crate::render::graph::RgCaptureMode::from_u8(mode)?;
+    with(|s| {
+        s.pbr.set_rg_capture_mode(parsed);
+    });
+    Ok(())
+}
+
+pub fn rg_snapshot() -> Vec<u8> {
+    with(|s| s.pbr.last_rg_snapshot().unwrap_or(&[]).to_vec())
+}
+
 pub fn dispose() {
     with(|s| *s = BrowserState::default());
 }
