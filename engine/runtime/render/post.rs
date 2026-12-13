@@ -4,7 +4,7 @@
 use super::*;
 use crate::fileloader::uid::AssetUid;
 use crate::foundation::CameraPose;
-use crate::render::{ExposureMode, PostProcessSettings as Settings, graph::ResourceId};
+use crate::render::{ExposureMode, PostProcessSettings as Settings, graph::legacy::ResourceId};
 
 type Size = [u32; 2];
 type Name = &'static str;

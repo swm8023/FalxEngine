@@ -17,6 +17,10 @@ macro_rules! flags {
         pub struct $name(u32);
 
         impl $name {
+            pub const fn empty() -> Self {
+                Self(0)
+            }
+
             $(pub const $flag: Self = Self($value);)+
 
             pub fn contains(self, flags: Self) -> bool {

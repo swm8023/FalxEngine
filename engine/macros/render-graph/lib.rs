@@ -311,6 +311,7 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 declare_stmts.push(quote! {
                     #ident: {
+                        let _ = self.#ident;
                         let fetched = <#ty as #crate_path::RgBlackboardParam>::resolve(pass.blackboard())?;
                         <#ty as #crate_path::RgBlackboardParam>::declare_inner(fetched, pass)?
                     }

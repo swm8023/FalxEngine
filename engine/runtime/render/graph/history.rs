@@ -1,0 +1,187 @@
+use super::handle::{HistoryFallback, HistoryReuseMode, RgHistorySlot};
+use super::resource::{ResourceStateFlags, RgTextureDesc};
+use crate::foundation::Result;
+use crate::rhi::{gfx, gpu};
+use std::collections::HashMap;
+
+/// Persistent external texture wrapper that remembers its last known GPU synchronization state.
+#[derive(Clone)]
+pub struct RgPersistentTexture {
+    pub texture: gfx::Texture,
+    pub view: gfx::TextureView,
+    pub desc: RgTextureDesc,
+    pub last_state: ResourceStateFlags,
+}
+
+impl RgPersistentTexture {
+    pub fn new(
+        texture: gfx::Texture,
+        view: gfx::TextureView,
+        desc: RgTextureDesc,
+        initial_state: ResourceStateFlags,
+    ) -> Self {
+        Self {
+            texture,
+            view,
+            desc,
+            last_state: initial_state,
+        }
+    }
+
+    pub fn matches_expected(&self, expected: RgTextureDesc, mode: HistoryReuseMode) -> bool {
+        if self.desc.format != expected.format
+            || self.desc.dimension != expected.dimension
+            || self.desc.mip_levels != expected.mip_levels
+            || self.desc.samples != expected.samples
+            || self.desc.size[2] != expected.size[2]
+        {
+            return false;
+        }
+        match mode {
+            HistoryReuseMode::ExactMatch => {
+                self.desc.size[0] == expected.size[0] && self.desc.size[1] == expected.size[1]
+            }
+            HistoryReuseMode::OversizedReuse => {
+                self.desc.size[0] >= expected.size[0] && self.desc.size[1] >= expected.size[1]
+            }
+        }
+    }
+}
+
+struct HistoryEntry {
+    current: Option<RgPersistentTexture>,
+    mode: HistoryReuseMode,
+}
+
+struct FallbackTextures {
+    device: gfx::DeviceId,
+    black: (gfx::Texture, gfx::TextureView),
+    white: (gfx::Texture, gfx::TextureView),
+    zero: (gfx::Texture, gfx::TextureView),
+}
+
+/// Cross-frame history registry managed inside `RenderGraphCache`.
+/// Supports atomic commit after GPU submission and zero-lock rollback on failure.
+#[derive(Default)]
+pub struct HistoryRegistry {
+    next_id: u32,
+    entries: HashMap<u32, HistoryEntry>,
+    staged: Vec<(u32, RgPersistentTexture)>,
+    fallbacks: Option<FallbackTextures>,
+}
+
+impl HistoryRegistry {
+    pub fn allocate_slot(&mut self, mode: HistoryReuseMode) -> RgHistorySlot {
+        let slot_id = self.next_id;
+        self.next_id += 1;
+        self.entries.insert(
+            slot_id,
+            HistoryEntry {
+                current: None,
+                mode,
+            },
+        );
+        RgHistorySlot { slot_id, mode }
+    }
+
+    pub fn get(&self, slot: RgHistorySlot) -> Option<&RgPersistentTexture> {
+        self.entries.get(&slot.slot_id)?.current.as_ref()
+    }
+
+    pub fn invalidate(&mut self, slot: RgHistorySlot) -> Option<RgPersistentTexture> {
+        self.entries.get_mut(&slot.slot_id)?.current.take()
+    }
+
+    pub fn remove_slot(&mut self, slot: RgHistorySlot) -> Option<RgPersistentTexture> {
+        self.entries.remove(&slot.slot_id)?.current
+    }
+
+    pub fn clear_all_textures(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.current = None;
+        }
+        self.staged.clear();
+        self.fallbacks = None;
+    }
+
+    pub(crate) fn stage_update(&mut self, slot_id: u32, next: RgPersistentTexture) {
+        self.staged.push((slot_id, next));
+    }
+
+    pub(crate) fn update_state_only(&mut self, slot_id: u32, final_state: ResourceStateFlags) {
+        if let Some(entry) = self.entries.get_mut(&slot_id)
+            && let Some(tex) = entry.current.as_mut()
+        {
+            tex.last_state = final_state;
+        }
+    }
+
+    /// Atomically applies all staged history extractions, returning replaced textures for pool reuse.
+    pub(crate) fn commit_staged(&mut self) -> Vec<RgPersistentTexture> {
+        let mut retired = Vec::new();
+        for (slot_id, next) in self.staged.drain(..) {
+            let entry = self.entries.entry(slot_id).or_insert(HistoryEntry {
+                current: None,
+                mode: HistoryReuseMode::ExactMatch,
+            });
+            if let Some(old) = entry.current.replace(next) {
+                retired.push(old);
+            }
+        }
+        retired
+    }
+
+    /// Discards staged updates if frame recording or GPU submission fails.
+    pub(crate) fn discard_staged(&mut self) {
+        self.staged.clear();
+    }
+
+    pub(crate) fn fallback_texture(
+        &mut self,
+        device: &dyn gpu::Device,
+        kind: HistoryFallback,
+    ) -> Result<(gfx::Texture, gfx::TextureView)> {
+        let needs_init = self
+            .fallbacks
+            .as_ref()
+            .is_none_or(|fb| fb.device != device.id());
+        if needs_init {
+            let make = |label: &str, rgba: [u8; 4]| -> Result<(gfx::Texture, gfx::TextureView)> {
+                let tex = device.labeled_texture(
+                    label,
+                    gpu::TextureDesc {
+                        size: [1, 1, 1],
+                        dimension: gfx::Dimension::D2,
+                        format: gfx::Format::Rgba8,
+                        usage: gpu::TextureUsage::SAMPLED | gpu::TextureUsage::COPY_DST,
+                        mip_levels: 1,
+                        samples: 1,
+                    },
+                )?;
+                device.upload_texture(&tex, &rgba)?;
+                let view = device.view(&tex)?;
+                Ok((tex, view))
+            };
+            self.fallbacks = Some(FallbackTextures {
+                device: device.id(),
+                black: make("RG_Fallback_Black", [0, 0, 0, 255])?,
+                white: make("RG_Fallback_White", [255, 255, 255, 255])?,
+                zero: make("RG_Fallback_Zero", [0, 0, 0, 0])?,
+            });
+        }
+        let fb = self.fallbacks.as_ref().unwrap();
+        Ok(match kind {
+            HistoryFallback::Black => fb.black.clone(),
+            HistoryFallback::White => fb.white.clone(),
+            HistoryFallback::Zero => fb.zero.clone(),
+        })
+    }
+
+    pub fn live_bytes(&self) -> u64 {
+        self.entries
+            .values()
+            .filter_map(|e| e.current.as_ref())
+            .map(|t| t.desc.estimated_bytes())
+            .sum()
+    }
+}
