@@ -3,7 +3,8 @@ use std::collections::HashMap;
 
 pub mod cache;
 mod frame;
-mod graph;
+#[path = "graph/graph.rs"]
+pub mod graph;
 pub mod graphics;
 pub mod pbr;
 mod post_process;

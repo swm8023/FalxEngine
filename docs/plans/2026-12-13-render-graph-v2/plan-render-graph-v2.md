@@ -51,11 +51,11 @@
 
 **Acceptance:** `engine/runtime/render/graph/` 模块完整建立（平滑保留旧拓扑排序兼容导出直至 Task 5 移除），`RenderGraphCache` + `RenderGraph<'a, Env>` 平坦存储零 `unsafe` 复用、`RgHandle`/`RgRead`/`RgWrite`/`RgExported` 编译期权限隔离、`with_scope` 分层 `Blackboard`、`HistoryRegistry`/`RgHistorySlot` 自动状态接力与 Fallback、Builder 闭包与薄 Trait 适配器以及 `#[derive(RgPassParams)]` 集成单测全部通过。
 
-- [ ] **Step 1:** 迁移原 `engine/runtime/render/graph.rs` 过渡桥接到 `engine/runtime/render/graph/graph.rs` 并在 `render.rs` 挂载 `#[path = "graph/graph.rs"] pub mod graph;`，确保现有 PBR/Post 调用不中断。
-- [ ] **Step 2:** 实现 `handle.rs`（`RgHandle<T>`、`RgRead<T>`、`RgWrite<T>`、`RgExported<T>`、`SubresourceRange`、`RgTextureAspect`）、`resource.rs`（`ResourceBacking`、`TextureNode`、`BufferNode`、`RgBufferSlice`、`ResourceStateFlags`、`TextureLayoutGroup`、`AttachmentAccess`、`FetchKind`）与 `blackboard.rs`（分层栈 `Blackboard` 与 `RgFromBlackboard`）。
-- [ ] **Step 3:** 实现 `history.rs`（`HistoryRegistry`、`RgPersistentTexture`、`RgHistorySlot`、`HistoryReuseMode::{ExactMatch, OversizedReuse}`、`HistoryFallback` 与原子提交/回滚）、`pass.rs`（`PassKind`、`RenderPassGroup`、`SubpassNode`、Builder 消费式闭包内核含 `read_input_attachment`/`use_color_target_fetch`/`use_depth_*_from_blackboard` + 薄 `RgRasterPass`/`RgComputePass`/`RgCopyPass` Trait 适配器）与 `params.rs`（重导出 `RgPassParams` 宏、`RgParamBinder`、`FrameBindGroupCache` 对接按名绑定）。
-- [ ] **Step 4:** 编写针对分层 Blackboard、托管 History（首帧/Resize/提交失败回滚）、Builder/Trait 两种 Pass 写法及 `#[derive(RgPassParams)]`（含 `#[rg(from_blackboard)]`）的单元测试，运行 `cargo test -p falx-runtime --lib` 确认全绿。
-- [ ] **Step 5:** Git checkpoint via `git-workflow`; record commit hash and subject for Task 2.
+- [x] **Step 1:** 迁移原 `engine/runtime/render/graph.rs` 过渡桥接到 `engine/runtime/render/graph/graph.rs` 并在 `render.rs` 挂载 `#[path = "graph/graph.rs"] pub mod graph;`，确保现有 PBR/Post 调用不中断。
+- [x] **Step 2:** 实现 `handle.rs`（`RgHandle<T>`、`RgRead<T>`、`RgWrite<T>`、`RgExported<T>`、`SubresourceRange`、`RgTextureAspect`）、`resource.rs`（`ResourceBacking`、`TextureNode`、`BufferNode`、`RgBufferSlice`、`ResourceStateFlags`、`TextureLayoutGroup`、`AttachmentAccess`、`FetchKind`）与 `blackboard.rs`（分层栈 `Blackboard` 与 `RgFromBlackboard`）。
+- [x] **Step 3:** 实现 `history.rs`（`HistoryRegistry`、`RgPersistentTexture`、`RgHistorySlot`、`HistoryReuseMode::{ExactMatch, OversizedReuse}`、`HistoryFallback` 与原子提交/回滚）、`pass.rs`（`PassKind`、`RenderPassGroup`、`SubpassNode`、Builder 消费式闭包内核含 `read_input_attachment`/`use_color_target_fetch`/`use_depth_*_from_blackboard` + 薄 `RgRasterPass`/`RgComputePass`/`RgCopyPass` Trait 适配器）与 `params.rs`（重导出 `RgPassParams` 宏、`RgParamBinder`、`FrameBindGroupCache` 对接按名绑定）。
+- [x] **Step 4:** 编写针对分层 Blackboard、托管 History（首帧/Resize/提交失败回滚）、Builder/Trait 两种 Pass 写法及 `#[derive(RgPassParams)]`（含 `#[rg(from_blackboard)]`）的单元测试，运行 `cargo test -p falx-runtime --lib` 确认全绿。
+- [x] **Step 5:** Git checkpoint via `git-workflow`; record commit hash and subject for Task 2.
 
 ---
 

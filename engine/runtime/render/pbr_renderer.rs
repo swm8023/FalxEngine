@@ -9,7 +9,9 @@ use crate::fileloader::{
 };
 use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{Error, Result, TargetId};
-use crate::render::{Frame, RenderTarget, TargetKind, cache::GpuResourceCache, graph::RenderGraph};
+use crate::render::{
+    Frame, RenderTarget, TargetKind, cache::GpuResourceCache, graph::legacy::RenderGraph,
+};
 use crate::rhi::{gfx, gpu};
 use std::collections::{BTreeMap, HashMap, HashSet};
 

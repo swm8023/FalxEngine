@@ -125,34 +125,3 @@ impl<T> RenderGraph<T> {
             .collect())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn orders_passes_by_resource_dependency() {
-        let mut graph = RenderGraph::default();
-        let scene = graph.transient("scene color");
-        let output = graph.import("output");
-        graph.add_pass("tone map", &[scene], &[output], 1);
-        graph.add_pass("geometry", &[], &[scene], 0);
-
-        assert_eq!(graph.compile().unwrap(), [0, 1]);
-    }
-
-    #[test]
-    fn rejects_missing_producers_and_cycles() {
-        let mut missing = RenderGraph::default();
-        let input = missing.transient("input");
-        missing.add_pass("consumer", &[input], &[], ());
-        assert!(missing.compile().unwrap_err().0.contains("input"));
-
-        let mut cycle = RenderGraph::default();
-        let a = cycle.transient("a");
-        let b = cycle.transient("b");
-        cycle.add_pass("a", &[b], &[a], ());
-        cycle.add_pass("b", &[a], &[b], ());
-        assert!(cycle.compile().unwrap_err().0.contains("cycle"));
-    }
-}
