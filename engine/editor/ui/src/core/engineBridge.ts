@@ -1,3 +1,4 @@
+import type { RgCaptureMode, RgSnapshot } from "./renderGraphBinary";
 import type {
   EditorStateSnapshot,
   ExportPlatform,
@@ -92,4 +93,8 @@ export interface EngineBridge {
   readThumbnailBytes(relPath: string): Promise<Uint8Array | null>;
   writeThumbnailBytes(relPath: string, bytes: Uint8Array): Promise<boolean>;
   writeThumbnailIndex(index: ThumbnailIndexMap): Promise<boolean>;
+
+  // RenderGraph v2 binary debug snapshot (`FLXRG001`)
+  setRenderGraphCaptureMode(mode: RgCaptureMode): void;
+  readRenderGraphSnapshot(): RgSnapshot | null;
 }

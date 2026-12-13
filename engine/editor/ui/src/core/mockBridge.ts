@@ -1,4 +1,10 @@
 import type { EngineBridge, HttpOpenOptions } from "./engineBridge";
+import {
+  RgCaptureMode,
+  createMockRenderGraphBinary,
+  decodeRenderGraphBinary,
+  type RgSnapshot,
+} from "./renderGraphBinary";
 import type {
   AssetRecord,
   EditorStateSnapshot,
@@ -156,6 +162,9 @@ export class MockEngineBridge implements EngineBridge {
   private modelSlotOverride = new Map<string, string | null>();
   private memThumbFiles = new Map<string, Uint8Array>();
   private memThumbIndex: ThumbnailIndexMap = {};
+  private rgCaptureMode: RgCaptureMode = RgCaptureMode.Off;
+  private rgFrameCounter = 0;
+  private rgLastBinary: Uint8Array | null = null;
 
   async init(canvas: HTMLCanvasElement, _onStateSync: () => void): Promise<void> {
     this.canvas = canvas;
@@ -686,5 +695,28 @@ export class MockEngineBridge implements EngineBridge {
   async writeThumbnailIndex(index: ThumbnailIndexMap): Promise<boolean> {
     this.memThumbIndex = { ...index };
     return true;
+  }
+
+  setRenderGraphCaptureMode(mode: RgCaptureMode): void {
+    if (mode === RgCaptureMode.CaptureNextFrame) {
+      this.rgFrameCounter += 1;
+      this.rgLastBinary = createMockRenderGraphBinary(this.rgFrameCounter);
+      this.rgCaptureMode = RgCaptureMode.Off;
+      return;
+    }
+    this.rgCaptureMode = mode;
+    if (mode === RgCaptureMode.Live) {
+      this.rgFrameCounter += 1;
+      this.rgLastBinary = createMockRenderGraphBinary(this.rgFrameCounter);
+    }
+  }
+
+  readRenderGraphSnapshot(): RgSnapshot | null {
+    if (this.rgCaptureMode === RgCaptureMode.Live) {
+      this.rgFrameCounter += 1;
+      this.rgLastBinary = createMockRenderGraphBinary(this.rgFrameCounter);
+    }
+    if (!this.rgLastBinary) return null;
+    return decodeRenderGraphBinary(this.rgLastBinary);
   }
 }

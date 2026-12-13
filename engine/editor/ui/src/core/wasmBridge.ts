@@ -1,5 +1,10 @@
 import type { EngineBridge, HttpOpenOptions } from "./engineBridge";
 import { ProjectStorage, triggerDownload, type WasmEngineHandle } from "./projectStorage";
+import {
+  decodeRenderGraphBinary,
+  type RgCaptureMode,
+  type RgSnapshot,
+} from "./renderGraphBinary";
 import type {
   EditorStateSnapshot,
   ExportPlatform,
@@ -383,5 +388,20 @@ export class WasmEngineBridge implements EngineBridge {
   }
   writeThumbnailIndex(index: ThumbnailIndexMap): Promise<boolean> {
     return this.storage?.writeThumbnailIndex(index) ?? Promise.resolve(false);
+  }
+
+  setRenderGraphCaptureMode(mode: RgCaptureMode): void {
+    const engine = this.engine;
+    if (!engine) return;
+    engine.call("editor_rg_set_capture", mode);
+  }
+
+  readRenderGraphSnapshot(): RgSnapshot | null {
+    const engine = this.engine;
+    if (!engine) return null;
+    engine.call("editor_rg_snapshot");
+    const bytes = engine.output();
+    if (bytes.byteLength === 0) return null;
+    return decodeRenderGraphBinary(bytes);
   }
 }

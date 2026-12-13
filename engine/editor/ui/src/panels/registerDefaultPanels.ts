@@ -5,6 +5,7 @@ import { InspectorPanel } from "./InspectorPanel";
 import { RenderSettingsPanel } from "./RenderSettingsPanel";
 import { ConsolePanel } from "./ConsolePanel";
 import { RenderDiagnosticsPanel, WorldSettingsPanel } from "./ExtensionPanels";
+import { RenderGraphPanel } from "./renderGraph/RenderGraphPanel";
 
 let registered = false;
 
@@ -73,5 +74,14 @@ export function registerDefaultPanels(): void {
     icon: "terminal",
     order: 20,
     render: ConsolePanel,
+  });
+
+  panelRegistry.register({
+    id: "render-graph",
+    region: "bottom",
+    title: "RenderGraph",
+    icon: "activity",
+    order: 30,
+    render: RenderGraphPanel,
   });
 }
