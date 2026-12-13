@@ -958,6 +958,9 @@ fn compute_lifetimes_and_mobile_opts<Env>(
         let acc_range = graph.passes[pid as usize].accesses.clone();
         for a_idx in acc_range.start..acc_range.end {
             let acc = &mut graph.cache.accesses[a_idx as usize];
+            if !acc.is_attachment {
+                continue;
+            }
             let ResourceRef::Texture(t_idx) = acc.resource else {
                 continue;
             };

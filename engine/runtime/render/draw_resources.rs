@@ -1,10 +1,12 @@
 //! Per-frame-slot uniform and binding reuse for PBR draws.
-use super::*;
+use crate::foundation::Result;
+use crate::render::features::{Pipeline, bind_by_name, upload_uniform};
+use crate::rhi::{gfx, gpu};
 
 // Draw-order slots belong to a single, completed submission. A slot can be
 // reused by a different object: its actual contents are always compared.
 #[derive(Default)]
-pub(super) struct DrawResources {
+pub(crate) struct DrawResources {
     uniforms: Vec<Uniform>,
     next_uniform: usize,
     groups: Vec<BindingSlot>,
@@ -19,7 +21,7 @@ struct Uniform {
 }
 
 #[derive(Default)]
-pub(super) struct BindingSlot {
+pub(crate) struct BindingSlot {
     last: Option<Box<Group>>,
     alternate: Option<Box<Group>>,
 }
@@ -41,7 +43,7 @@ fn same<T>(old: &[(&str, T)], new: &[(&str, &T)], equal: fn(&T, &T) -> bool) -> 
 }
 
 impl DrawResources {
-    pub(super) fn finish(&mut self) {
+    pub(crate) fn finish(&mut self) {
         self.uniforms.truncate(self.next_uniform);
         self.next_uniform = 0;
         self.groups.truncate(self.next_group);
@@ -50,7 +52,7 @@ impl DrawResources {
         self.next_object = 0;
     }
 
-    pub(super) fn uniform(
+    pub(crate) fn uniform(
         &mut self,
         device: &dyn gpu::Device,
         bytes: &[u8],
@@ -81,7 +83,7 @@ impl DrawResources {
         Ok(buffer)
     }
 
-    pub(super) fn bindings(
+    pub(crate) fn bindings(
         &mut self,
         device: &dyn gpu::Device,
         pipeline: &Pipeline,
@@ -100,7 +102,7 @@ impl DrawResources {
     // Reserve an independent row per camera and scene object, including
     // culled objects. Otherwise every frustum change shifts all following
     // bindings and creates thousands of descriptors during camera motion.
-    pub(super) fn begin_view(&mut self, count: usize) -> usize {
+    pub(crate) fn begin_view(&mut self, count: usize) -> usize {
         let start = self.next_object;
         self.next_object += count;
         if self.objects.len() < self.next_object {
@@ -109,7 +111,7 @@ impl DrawResources {
         start
     }
 
-    pub(super) fn object(&mut self, index: usize, count: usize) -> &mut [BindingSlot] {
+    pub(crate) fn object(&mut self, index: usize, count: usize) -> &mut [BindingSlot] {
         let row = &mut self.objects[index];
         row.resize_with(count * 2, BindingSlot::default);
         row
@@ -117,7 +119,7 @@ impl DrawResources {
 }
 
 impl BindingSlot {
-    pub(super) fn get(
+    pub(crate) fn get(
         &mut self,
         device: &dyn gpu::Device,
         pipeline: &Pipeline,

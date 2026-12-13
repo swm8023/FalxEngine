@@ -5,13 +5,12 @@ pub mod compile;
 pub mod execute;
 pub mod handle;
 pub mod history;
-pub(crate) mod legacy;
 pub mod params;
 pub mod pass;
 pub mod resource;
 pub mod snapshot;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use allocator::{PoolSlotRecord, PooledResourceAllocator, RgTransientAllocator};
 pub use snapshot::{

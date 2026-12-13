@@ -124,11 +124,11 @@
 
 **Acceptance:** 现有 `pbr_renderer.rs`、`post.rs`、`shadow_atlas.rs`、`planar.rs`、`optics.rs` 完整迁移至 `render/{features, pipeline}` 并彻底移除旧 SSA 排序器、伪资源名与 `post.rs` 手工 `Step::slot()`；多 View 共用单帧单 `RenderGraph`（经 `with_scope` 隔离 `SceneTextures`），落地 `MainPbrPipeline`（连续同 RT `ForwardOpaque`/`Skybox`/`Transparent` 自动合并）与 `PreviewPipeline`（预览/精简路径 `SceneDepth` 自动 `StoreOp::Discard` + `Memoryless` 资格），全部现有 PBR/后处理/光学/平面反射/阴影测试及新增合并/迁移测试全绿。
 
-- [ ] **Step 1:** 跑现有全套渲染单测记录基线，随后在 `render/features/` 建立 `RenderFeature` trait、场景公共 Blackboard/Params（含 `SceneTextures`、`SceneDepthRead` 使用 `#[derive(RgPassParams)]` 与 `#[rg(from_blackboard)]`）及 `features/common/` 通用全屏/Blit Pass 辅助。
-- [ ] **Step 2:** 按特性拆分迁入 `features/shadow/`、`features/planar/`（含 `optics.rs`）、`features/forward/`、`features/skybox.rs`、`features/tonemap.rs` 与 `features/post/`（改用 RenderGraph 瞬态池与托管 `RgHistorySlot`，彻底移除手工 `Step::slot()` 与伪 SSA 资源名）。
-- [ ] **Step 3:** 实现 `render/pipeline/`（`pipeline.rs` 统一多 View 单帧单 Graph 调度与 `PbrRenderer` 兼容 Facade、`main_pbr.rs` 完整管线、`preview.rs` 轻量预览管线），移除旧 `render/graph.rs` 过渡代码与旧单文件 `pbr_renderer.rs` / `post.rs` / `shadow_atlas.rs` / `planar.rs` / `optics.rs`。
-- [ ] **Step 4:** 新增测试验证 `MainPbrPipeline` 合并同 RT 通道减少原生 `gpu::Command::Render` 计数、`PreviewPipeline` 跳过后处理并自动将末用深度推导为 `StoreOp::Discard`、`ImmediateMode` 与编译模式输出一致、以及多 View 同图隔离；运行 `cargo test --workspace` 与 `cargo check --target wasm32-unknown-unknown -p falx-web -p falx-editor` 验证全绿。
-- [ ] **Step 5:** Git checkpoint via `git-workflow`; record commit hash and subject for Task 5.
+- [x] **Step 1:** 跑现有全套渲染单测记录基线，随后在 `render/features/` 建立 `RenderFeature` trait、场景公共 Blackboard/Params（含 `SceneTextures`、`SceneDepthRead` 使用 `#[derive(RgPassParams)]` 与 `#[rg(from_blackboard)]`）及 `features/common/` 通用全屏/Blit Pass 辅助。
+- [x] **Step 2:** 按特性拆分迁入 `features/shadow/`、`features/planar/`（含 `optics.rs`）、`features/forward/`、`features/skybox.rs`、`features/tonemap.rs` 与 `features/post/`（改用 RenderGraph 瞬态池与托管 `RgHistorySlot`，彻底移除手工 `Step::slot()` 与伪 SSA 资源名）。
+- [x] **Step 3:** 实现 `render/pipeline/`（`pipeline.rs` 统一多 View 单帧单 Graph 调度与 `PbrRenderer` 兼容 Facade、`main_pbr.rs` 完整管线、`preview.rs` 轻量预览管线），移除旧 `render/graph.rs` 过渡代码与旧单文件 `pbr_renderer.rs` / `post.rs` / `shadow_atlas.rs` / `planar.rs` / `optics.rs`。
+- [x] **Step 4:** 新增测试验证 `MainPbrPipeline` 合并同 RT 通道减少原生 `gpu::Command::Render` 计数、`PreviewPipeline` 跳过后处理并自动将末用深度推导为 `StoreOp::Discard`、`ImmediateMode` 与编译模式输出一致、以及多 View 同图隔离；运行 `cargo test --workspace` 与 `cargo check --target wasm32-unknown-unknown -p falx-web -p falx-editor` 验证全绿。
+- [x] **Step 5:** Git checkpoint via `git-workflow`; record commit hash and subject for Task 5.
 
 ---
 

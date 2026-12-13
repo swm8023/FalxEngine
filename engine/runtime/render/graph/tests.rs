@@ -43,7 +43,7 @@ impl gpu::Surface for FakeSurface {
     }
 }
 
-struct FakeDevice {
+pub(crate) struct FakeDevice {
     id: gfx::DeviceId,
     caps: gpu::Capabilities,
     queue: FakeQueue,
@@ -53,7 +53,7 @@ struct FakeDevice {
 }
 
 impl FakeDevice {
-    fn new(caps: gpu::Capabilities) -> Self {
+    pub(crate) fn new(caps: gpu::Capabilities) -> Self {
         let id = gfx::DeviceId::allocate();
         Self {
             id,
@@ -65,7 +65,7 @@ impl FakeDevice {
         }
     }
 
-    fn default_wgpu_like() -> Self {
+    pub(crate) fn default_wgpu_like() -> Self {
         Self::new(gpu::Capabilities {
             max_buffer_size: 256 * 1024 * 1024,
             max_texture_size_2d: 8192,
@@ -81,7 +81,7 @@ impl FakeDevice {
         })
     }
 
-    fn mobile_tbdr() -> Self {
+    pub(crate) fn mobile_tbdr() -> Self {
         Self::new(gpu::Capabilities {
             max_buffer_size: 256 * 1024 * 1024,
             max_texture_size_2d: 8192,

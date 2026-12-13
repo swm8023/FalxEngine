@@ -1,14 +1,22 @@
 //! A view's sunlight and local shadow cubes share one sampled depth atlas.
 //! The top square belongs to the sun. All local faces below it have the same
 //! pitch. This also works at WebGPU's baseline 16 sampled textures per stage.
-use super::*;
 use crate::fileloader::uid::AssetUid;
-use crate::foundation::math::Vec4;
+use crate::foundation::Result;
+use crate::foundation::math::{Mat4, Vec3, Vec4};
+use crate::render::draw_resources::DrawResources;
+use crate::render::features::{
+    ForwardDraw, PackedLights, PipelineExecEnv, RenderFeature, SHADOW_DEPTH, SceneTextures,
+    ViewBuildContext, look_at_rh,
+};
+use crate::render::graph::{AttachmentAccess, RenderGraph};
+use crate::render::pbr::matrix_bytes;
+use crate::rhi::{gfx, gpu};
 
 /// Exact inputs which can change depth. Camera jitter, radiance, flicker and
 /// the time of day within a flame animation do not invalidate static casters.
 #[derive(PartialEq)]
-pub(super) struct Caster {
+pub struct Caster {
     pub model: Mat4,
     pub mesh: AssetUid,
     pub version: u64,
@@ -58,8 +66,6 @@ impl Layout {
             }
             let pos = Vec3::from_slice(&light.pos_kind);
             let far = light.dir_range[3].max(0.001);
-            // Start within the luminous volume, not at a singular point in a
-            // bulb or inside a flame's base. Reserve a border for PCSS taps.
             let near = (light.cone_params[2] * 0.83)
                 .max(far * 0.002)
                 .min(far * 0.33);
@@ -71,8 +77,6 @@ impl Layout {
                 near,
                 far,
             );
-            // Positive, one-based tile index. These four words are used for
-            // dimensions only on rectangles, which have no shadow cube.
             light.color_intensity[3] = (face + 1) as f32;
             light.area = [pitch as f32, near, scale, bias];
             for dir in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
@@ -99,27 +103,33 @@ impl Layout {
 
 /// Queue submissions are ordered. Share the atlas between frame slots just
 /// like TAA history, and only publish the new key after a successful submit.
-pub(super) struct Atlas {
-    texture: gfx::Texture,
+pub struct Atlas {
+    pub texture: gfx::Texture,
     pub view: gfx::TextureView,
     layout: Layout,
     casters: Vec<Caster>,
 }
 
-pub(super) struct Tile {
+impl Atlas {
+    pub fn size(&self) -> [u32; 2] {
+        self.layout.size
+    }
+}
+
+pub struct Tile {
     viewport: [u32; 4],
     matrix: Mat4,
     pub uniform: gfx::Buffer,
     pub draws: Vec<ForwardDraw>,
 }
 
-pub(super) struct Update<'a> {
+pub struct Update<'a> {
     pub tiles: Vec<Tile>,
-    pub resources: &'a mut DrawResources,
+    pub(crate) resources: &'a mut DrawResources,
 }
 
 impl Atlas {
-    pub fn prepare<'a>(
+    pub(crate) fn prepare<'a>(
         device: &dyn gpu::Device,
         old: Option<&Self>,
         size: u32,
@@ -136,14 +146,17 @@ impl Atlas {
                     old.layout != layout || old.casters != casters,
                 )
             } else {
-                let texture = device.texture(gpu::TextureDesc {
-                    size: [layout.size[0], layout.size[1], 1],
-                    dimension: gfx::Dimension::D2,
-                    format: SHADOW_DEPTH,
-                    usage: gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED,
-                    mip_levels: 1,
-                    samples: 1,
-                })?;
+                let texture = device.labeled_texture(
+                    "ShadowAtlas",
+                    gpu::TextureDesc {
+                        size: [layout.size[0], layout.size[1], 1],
+                        dimension: gfx::Dimension::D2,
+                        format: SHADOW_DEPTH,
+                        usage: gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED,
+                        mip_levels: 1,
+                        samples: 1,
+                    },
+                )?;
                 let view = device.view_as(
                     &texture,
                     gpu::ViewDesc {
@@ -181,8 +194,6 @@ impl Atlas {
 }
 
 impl Tile {
-    // Conservative local-space box test against all six clip planes. A
-    // chair near a face boundary can contribute to both adjacent faces.
     pub fn visible(&self, model: Mat4, min: [f32; 3], max: [f32; 3]) -> bool {
         let (lo, hi) = (Vec3::from_array(min), Vec3::from_array(max));
         let center = ((lo + hi) * 0.5).extend(1.);
@@ -193,6 +204,7 @@ impl Tile {
             .into_iter()
             .all(|p: Vec4| p.dot(center) + p.truncate().abs().dot(extent) >= -0.0001)
     }
+
     pub fn record(&self, pass: &mut gpu::RenderPass<'_>) {
         pass.set_viewport(self.viewport);
         pass.set_scissor(self.viewport);
@@ -202,9 +214,41 @@ impl Tile {
     }
 }
 
+/// RenderFeature that schedules the `ShadowMap` RasterPass onto RenderGraph when shadow tiles are dirty.
+pub struct ShadowFeature;
+
+impl RenderFeature for ShadowFeature {
+    fn name(&self) -> &'static str {
+        "ShadowFeature"
+    }
+
+    fn add_passes<'g, 'e, 'v>(
+        &self,
+        graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
+        view: &mut ViewBuildContext<'v>,
+    ) -> Result<()> {
+        let Some(update) = view.shadow_update.take() else {
+            return Ok(());
+        };
+        let scene = graph.blackboard().require::<SceneTextures>()?.clone();
+        let tiles = update.tiles;
+        let mut pass = graph.add_raster_pass("ShadowMap");
+        pass.use_depth_stencil(scene.shadow_atlas, AttachmentAccess::WriteClear(1.0));
+        pass.execute(move |ctx| {
+            let rp = ctx.render_pass()?;
+            for tile in &tiles {
+                tile.record(rp);
+            }
+            Ok(())
+        });
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::features::{MAX_PUNCTUAL_LIGHTS, PackedPunctual};
 
     #[test]
     fn local_tiles_never_shrink_the_sun_or_exceed_device_limits() {
@@ -214,7 +258,6 @@ mod tests {
                 assert!(cols * pitch <= size && height <= 8192 && pitch > 0);
                 assert_eq!(height == size, count == 0);
                 assert!(cols * ((height - size) / pitch) >= count * 6);
-                // The shader derives columns from pitch.
                 assert_eq!(size / pitch, cols);
             }
         }
