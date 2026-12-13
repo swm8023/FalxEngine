@@ -1,53 +1,22 @@
 //! Projective views for mirrors and lenses. Render visible apertures once in
-//! linear radiance. Captured draws never sample a capture recursively.
-use super::super::PbrDrawItem;
-use super::{DEPTH, PbrPass, SCENE_COLOR, gfx, gpu, optics};
-use crate::foundation::{
-    Result,
-    math::{Mat4, Vec2, Vec3, Vec4},
+//! linear radiance onto RenderGraph transient textures so unused captures are culled
+//! and their depth buffers become Memoryless automatically.
+pub mod optics;
+
+use crate::foundation::Result;
+use crate::foundation::math::{Mat4, Vec2, Vec3, Vec4};
+use crate::render::features::{
+    BackgroundDraws, DEPTH, DeferredForwardDraw, ForwardDraw, PipelineExecEnv, RenderFeature,
+    SCENE_COLOR, SceneTextures, ViewBuildContext,
 };
+use crate::render::graph::{
+    AttachmentAccess, RenderGraph, ResourceStateFlags, RgHandle, RgTextureDesc, TextureTag,
+};
+use crate::render::pbr::{PbrDrawItem, PbrPass};
 use std::collections::HashMap;
 
-pub(super) struct Target {
-    size: [u32; 2],
-    _color: gfx::Texture,
-    _depth: gfx::Texture,
-    color: gfx::TextureView,
-    depth: gfx::TextureView,
-}
-
-impl Target {
-    fn new(device: &dyn gpu::Device, size: [u32; 2]) -> Result<Self> {
-        let create = |format, usage| {
-            device.texture(gpu::TextureDesc {
-                size: [size[0], size[1], 1],
-                dimension: gfx::Dimension::D2,
-                format,
-                usage: gpu::TextureUsage::RENDER_ATTACHMENT | usage,
-                mip_levels: 1,
-                samples: 1,
-            })
-        };
-        let color = create(SCENE_COLOR, gpu::TextureUsage::SAMPLED)?;
-        let depth = create(DEPTH, gpu::TextureUsage::RENDER_ATTACHMENT)?;
-        Ok(Self {
-            size,
-            color: device.view(&color)?,
-            depth: device.view_as(
-                &depth,
-                gpu::ViewDesc {
-                    aspect: gpu::TextureAspect::Depth,
-                    ..Default::default()
-                },
-            )?,
-            _color: color,
-            _depth: depth,
-        })
-    }
-}
-
 #[derive(Clone)]
-pub(super) struct View {
+pub struct View {
     pub plane: Vec4,
     pub transform: Vec4,
     pub eye: Vec3,
@@ -57,8 +26,9 @@ pub(super) struct View {
     far_field: Option<Mat4>,
     pub excluded: Option<(u64, usize)>,
     pub view_proj: Mat4,
-    pub color: gfx::TextureView,
-    pub depth: gfx::TextureView,
+    pub resolution: [u32; 2],
+    pub color_handle: Option<RgHandle<TextureTag>>,
+    pub depth_handle: Option<RgHandle<TextureTag>>,
 }
 
 impl View {
@@ -68,6 +38,7 @@ impl View {
         far.capture.y = 1.;
         Some(far)
     }
+
     pub fn visible(&self, pass: &PbrPass, object: &PbrDrawItem) -> bool {
         let Some((_, mesh)) = pass.assets.get_mesh(object.mesh) else {
             return true;
@@ -81,7 +52,6 @@ impl View {
             return false;
         }
         let clip = (self.view_proj * object.model).transpose();
-        // WebGPU clip depth is [0, w].
         let [x, y, z, w] = [clip.x_axis, clip.y_axis, clip.z_axis, clip.w_axis];
         ![w + x, w - x, w + y, w - y, z, w - z]
             .into_iter()
@@ -90,20 +60,29 @@ impl View {
 }
 
 #[derive(Default)]
-pub(super) struct Captures {
+pub struct Captures {
     pub views: Vec<View>,
     pub surfaces: HashMap<u64, usize>,
     pub lenses: HashMap<(u64, usize), usize>,
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Camera<'a> {
+pub enum Camera<'a> {
     Primary(&'a Captures),
     Capture(&'a View),
 }
 
+pub struct PlanarPassBatch {
+    pub color: RgHandle<TextureTag>,
+    pub depth: RgHandle<TextureTag>,
+    pub clip_depth: bool,
+    pub clear: [f32; 4],
+    pub visibility: Vec<ForwardDraw>,
+    pub opaque: Vec<DeferredForwardDraw>,
+    pub background: BackgroundDraws,
+}
+
 fn to_world(model: Mat4, local: Vec4) -> Option<Vec4> {
-    // Unlike a transformed normal, a plane must include the translation.
     let p = model.inverse().transpose() * local;
     let p = p / p.truncate().length();
     p.is_finite().then_some(p)
@@ -114,8 +93,6 @@ fn reflection(p: Vec4) -> Mat4 {
     Mat4::IDENTITY - Mat4::from_cols(v * p.x, v * p.y, v * p.z, v * p.w)
 }
 
-/// Project the box/plane section instead of the whole object: the bulky
-/// cabinets under a desk should not expand the reflected view to full screen.
 fn footprint(local: Vec4, mvp: Mat4, lo: [f32; 3], hi: [f32; 3]) -> Option<(Vec2, Vec2)> {
     let corners: [Vec4; 8] = std::array::from_fn(|i| {
         Vec4::new(
@@ -137,7 +114,6 @@ fn footprint(local: Vec4, mvp: Mat4, lo: [f32; 3], hi: [f32; 3]) -> Option<(Vec2
             if (da - db).abs() > 1e-8 && da.min(db) <= 0.002 && da.max(db) >= -0.002 {
                 points.push(mvp * a.lerp(b, (da / (da - db)).clamp(0., 1.)));
             } else if da.abs().max(db.abs()) < 0.002 {
-                // A perfectly flat mesh has a zero extent along its normal.
                 points.extend([mvp * a, mvp * b]);
             }
         }
@@ -155,7 +131,6 @@ fn footprint(local: Vec4, mvp: Mat4, lo: [f32; 3], hi: [f32; 3]) -> Option<(Vec2
         }
         extend(a);
         for &b in &points {
-            // Include the near-plane intersections for floors under the eye.
             if b.z < 0. {
                 extend(a.lerp(b, a.z / (a.z - b.z)));
             }
@@ -166,8 +141,6 @@ fn footprint(local: Vec4, mvp: Mat4, lo: [f32; 3], hi: [f32; 3]) -> Option<(Vec2
     min.cmplt(max).all().then_some((min, max))
 }
 
-// Flip clip Y to restore winding after reflection. The equivalent lookup
-// on the receiver is uv = (ndc.xy*.5+.5) * transform.xy + transform.zw.
 fn crop(t: Vec4) -> Mat4 {
     Mat4::from_cols(
         Vec4::X * t.x,
@@ -177,14 +150,12 @@ fn crop(t: Vec4) -> Mat4 {
     )
 }
 
-pub(super) fn prepare(
-    device: &dyn gpu::Device,
+pub fn prepare_captures(
     pass: &PbrPass,
     vp: Mat4,
     size: [u32; 2],
     lenses: &[optics::Lens],
-    targets: &mut Vec<Target>,
-) -> Result<Captures> {
+) -> Captures {
     let mut result = Captures::default();
     let eye = Vec3::from_array(pass.camera.eye).extend(1.);
     let mut regions: Vec<(Vec4, Vec2, Vec2)> = Vec::new();
@@ -217,33 +188,20 @@ pub(super) fn prepare(
     }
     let pixels = Vec2::new(size[0] as f32, size[1] as f32);
     let forward = (Vec3::from_array(pass.camera.look_at) - eye.truncate()).normalize_or_zero();
-    let mut viewport = |i: usize,
-                        min: Vec2,
-                        max: Vec2,
-                        guard: Vec2|
-     -> Result<(Vec4, gfx::TextureView, gfx::TextureView)> {
-        // Room for bump offsets and glossy footprints beyond the viewport.
-        // Align to tiles so small movements reuse both allocation and texel grid.
+    let viewport = |min: Vec2, max: Vec2, guard: Vec2| -> (Vec4, [u32; 2]) {
         let start = ((min * pixels - guard) / 64.).floor() * 64.;
         let end = ((max * pixels + guard) / 64.).ceil() * 64.;
         let span = end - start;
-        let resolution = [size[0].min(span.x as u32), size[1].min(span.y as u32)];
-        if i == targets.len() {
-            targets.push(Target::new(device, resolution)?);
-        } else if targets[i].size != resolution {
-            targets[i] = Target::new(device, resolution)?;
-        }
+        let resolution = [
+            size[0].min(span.x.max(1.) as u32),
+            size[1].min(span.y.max(1.) as u32),
+        ];
         let scale = pixels / span;
         let shift = -start / span;
-        let transform = Vec4::new(scale.x, scale.y, shift.x, shift.y);
-        Ok((
-            transform,
-            targets[i].color.clone(),
-            targets[i].depth.clone(),
-        ))
+        (Vec4::new(scale.x, scale.y, shift.x, shift.y), resolution)
     };
-    for (i, (plane, min, max)) in regions.into_iter().enumerate() {
-        let (transform, color, depth) = viewport(i, min, max, Vec2::splat(0.14 * pixels.y))?;
+    for (plane, min, max) in regions {
+        let (transform, resolution) = viewport(min, max, Vec2::splat(0.14 * pixels.y));
         let reflected = reflection(plane);
         result.views.push(View {
             plane,
@@ -255,8 +213,9 @@ pub(super) fn prepare(
             excluded: None,
             far_field: None,
             view_proj: crop(transform) * vp * reflected,
-            color,
-            depth,
+            resolution,
+            color_handle: None,
+            depth_handle: None,
         });
     }
     for lens in lenses {
@@ -270,9 +229,7 @@ pub(super) fn prepare(
         let index = result.views.len();
         result.lenses.insert(lens.slot, index);
         let guard = (max - min) * pixels * 0.075 + Vec2::splat(4.);
-        let (transform, color, depth) = viewport(index, min, max, guard)?;
-        // A lens keeps winding on both sides of the focus. Undo the
-        // mirror convention's extra vertical flip.
+        let (transform, resolution) = viewport(min, max, guard);
         let upright = Mat4::from_scale(Vec3::new(1., -1., 1.)) * crop(transform);
         result.views.push(View {
             plane: image.plane,
@@ -289,12 +246,134 @@ pub(super) fn prepare(
             excluded: Some(lens.slot),
             view_proj: upright * image.near_field,
             far_field: image.far_field.map(|far| upright * far),
-            color,
-            depth,
+            resolution,
+            color_handle: None,
+            depth_handle: None,
         });
     }
-    targets.truncate(result.views.len());
-    Ok(result)
+    result
+}
+
+/// Allocates virtual transient color/depth handles for each planar capture in the active RenderGraph.
+pub fn allocate_planar_handles<'g, 'e>(
+    graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
+    captures: &mut Captures,
+) -> Vec<RgHandle<TextureTag>> {
+    let mut color_handles = Vec::with_capacity(captures.views.len());
+    for (idx, view) in captures.views.iter_mut().enumerate() {
+        let color = graph.create_texture(
+            format!("PlanarColor_{idx}"),
+            RgTextureDesc::d2(view.resolution[0], view.resolution[1], SCENE_COLOR),
+        );
+        let depth = graph.create_texture(
+            format!("PlanarDepth_{idx}"),
+            RgTextureDesc::d2(view.resolution[0], view.resolution[1], DEPTH),
+        );
+        view.color_handle = Some(color);
+        view.depth_handle = Some(depth);
+        color_handles.push(color);
+    }
+    color_handles
+}
+
+/// RenderFeature scheduling `PlanarDepth` / `PlanarOpaque` / `PlanarBackground` passes
+/// inside nested RenderGraph scopes.
+pub struct PlanarFeature;
+
+impl RenderFeature for PlanarFeature {
+    fn name(&self) -> &'static str {
+        "PlanarFeature"
+    }
+
+    fn add_passes<'g, 'e, 'v>(
+        &self,
+        graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
+        view: &mut ViewBuildContext<'v>,
+    ) -> Result<()> {
+        if view.planar_pass_batches.is_empty() {
+            return Ok(());
+        }
+        let scene = graph.blackboard().require::<SceneTextures>()?.clone();
+        let batches = std::mem::take(&mut view.planar_pass_batches);
+        graph.with_scope("PlanarCaptures", |g| -> Result<()> {
+            for (idx, batch) in batches.into_iter().enumerate() {
+                if batch.clip_depth {
+                    let vis = batch.visibility;
+                    let mut p = g.add_raster_pass(format!("PlanarDepth_{idx}"));
+                    p.use_depth_stencil(batch.depth, AttachmentAccess::WriteClear(1.0));
+                    p.execute(move |ctx| {
+                        let rp = ctx.render_pass()?;
+                        for d in &vis {
+                            d.record(rp);
+                        }
+                        Ok(())
+                    });
+                }
+                {
+                    let draws = batch.opaque;
+                    let mut p = g.add_raster_pass(format!("PlanarOpaque_{idx}"));
+                    let _shadow = p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
+                    p.use_color_target(0, batch.color, AttachmentAccess::WriteClear(batch.clear));
+                    if batch.clip_depth {
+                        p.use_depth_readonly(batch.depth);
+                    } else {
+                        p.use_depth_stencil(batch.depth, AttachmentAccess::WriteClear(1.0));
+                    }
+                    p.execute(move |ctx| {
+                        let device = ctx.device();
+                        let (rp, env) = ctx.split_raster_and_env()?;
+                        super::forward::record_deferred_draws(
+                            device,
+                            rp,
+                            env,
+                            &draws,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            &[],
+                        )
+                    });
+                }
+                if batch.background.sky.is_some() || !batch.background.transparent.is_empty() {
+                    let sky = batch.background.sky;
+                    let transparent: Vec<_> = batch
+                        .background
+                        .transparent
+                        .into_iter()
+                        .map(|(_, d)| d)
+                        .collect();
+                    let mut p = g.add_raster_pass(format!("PlanarBackground_{idx}"));
+                    let _shadow = p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
+                    p.use_color_target(0, batch.color, AttachmentAccess::ReadModifyWrite);
+                    p.use_depth_readonly(batch.depth);
+                    p.execute(move |ctx| {
+                        let device = ctx.device();
+                        let (rp, env) = ctx.split_raster_and_env()?;
+                        if let Some(d) = sky {
+                            rp.set_pipeline(&d.pipeline);
+                            rp.set_bind_group(0, &d.bindings);
+                            rp.draw(0..3, 0..1);
+                        }
+                        super::forward::record_deferred_draws(
+                            device,
+                            rp,
+                            env,
+                            &transparent,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            &[],
+                        )
+                    });
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]

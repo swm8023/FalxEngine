@@ -5,9 +5,8 @@ use crate::foundation::math::Mat4;
 use crate::foundation::{CameraPose, Result, ensure};
 use crate::scene::{AssetHandle, AssetStore};
 
-#[path = "pbr_renderer.rs"]
-mod renderer;
-pub use renderer::{MAX_PUNCTUAL_LIGHTS, PbrRenderer, PbrShaders, VIEW_UNIFORM_BYTES};
+pub use crate::render::features::{MAX_PUNCTUAL_LIGHTS, PbrShaders, VIEW_UNIFORM_BYTES};
+pub use crate::render::pipeline::{MainPbrPipeline, PbrRenderer, PipelineKind, PreviewPipeline};
 
 #[derive(Clone)]
 pub struct PbrDrawItem {

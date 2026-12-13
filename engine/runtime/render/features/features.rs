@@ -1,0 +1,1005 @@
+#[path = "common/common.rs"]
+pub mod common;
+#[path = "forward/forward.rs"]
+pub mod forward;
+#[path = "planar/planar.rs"]
+pub mod planar;
+#[path = "post/post.rs"]
+pub mod post;
+#[path = "shadow/shadow.rs"]
+pub mod shadow;
+pub mod skybox;
+pub mod tonemap;
+
+use crate::fileloader::{
+    cooked::{AlphaMode, LightKind},
+    shader::{
+        Binding, BindingKind, ShaderArtifact, ShaderLibrary, ShaderStage, ShaderVariant, Stage,
+        VariantValue,
+    },
+};
+use crate::foundation::math::{Mat4, Vec3};
+use crate::foundation::{Error, Result};
+use crate::render::cache::GpuResourceCache;
+use crate::render::draw_resources::DrawResources;
+use crate::render::graph::{
+    Blackboard, RenderGraph, RgDepthProvider, RgFromBlackboard, RgHandle, RgPassParams, TextureTag,
+};
+use crate::render::pbr::{PbrPass, matrix_bytes};
+use crate::rhi::{gfx, gpu};
+use std::collections::{BTreeMap, HashMap};
+
+pub const SCENE_COLOR: gfx::Format = gfx::Format::Rgba16Float;
+pub const DEPTH: gfx::Format = gfx::Format::Depth32Float;
+pub const SHADOW_DEPTH: gfx::Format = gfx::Format::Depth32Float;
+pub const OFFSCREEN: gfx::Format = gfx::Format::Rgba8;
+pub const VERTEX_STRIDE: u64 = crate::fileloader::cooked::MeshVertex::STRIDE as u64;
+pub const MAX_PUNCTUAL_LIGHTS: usize = 32;
+pub const VIEW_UNIFORM_BYTES: usize = 320 + 80 * MAX_PUNCTUAL_LIGHTS;
+
+/// Standard per-view virtual texture handles published into the scoped `Blackboard`.
+/// Features communicate strictly through this struct and never hard-couple to sibling features.
+#[derive(Clone)]
+pub struct SceneTextures {
+    pub size: [u32; 2],
+    pub output_format: gfx::Format,
+    pub scene_color: RgHandle<TextureTag>,
+    pub depth: RgHandle<TextureTag>,
+    /// Depth buffer written by `PrePassFeature`. Equals `depth` when `reuse_depth == true`,
+    /// or a dedicated transient depth when a scene contains custom vertex shaders.
+    pub prepass_depth: Option<RgHandle<TextureTag>>,
+    pub output: RgHandle<TextureTag>,
+    pub shadow_atlas: RgHandle<TextureTag>,
+    pub velocity: Option<RgHandle<TextureTag>>,
+    pub screen_ao: Option<RgHandle<TextureTag>>,
+    pub opaque_snapshot: Option<RgHandle<TextureTag>>,
+    pub ssr_history: Option<RgHandle<TextureTag>>,
+    pub planar_colors: Vec<RgHandle<TextureTag>>,
+    /// True when `PrePassFeature` wrote `depth` and `ForwardOpaque` should reuse it read-only.
+    pub reuse_depth: bool,
+}
+
+impl RgDepthProvider for SceneTextures {
+    fn depth_texture(&self) -> RgHandle<TextureTag> {
+        self.depth
+    }
+}
+
+/// Frame-level globals published into the root `Blackboard` across all views.
+#[derive(Clone)]
+pub struct FrameGlobals {
+    pub clamp_sampler: gfx::Sampler,
+    pub black_view: gfx::TextureView,
+    pub white_view: gfx::TextureView,
+    pub animation_seconds: f32,
+}
+
+/// Reusable `#[derive(RgPassParams)]` parameter block fetching the active view's depth texture
+/// directly from the scoped `Blackboard` without manual handle plumbing.
+#[derive(RgPassParams)]
+pub struct SceneDepthRead {
+    #[rg(read_ps, name = "depth_tex")]
+    pub depth: RgHandle<TextureTag>,
+}
+
+impl RgFromBlackboard for SceneDepthRead {
+    fn from_blackboard(bb: &Blackboard) -> Result<Self> {
+        let scene = bb.require::<SceneTextures>()?;
+        Ok(Self { depth: scene.depth })
+    }
+}
+
+/// Reusable `#[derive(RgPassParams)]` parameter block fetching the active view's HDR scene color.
+#[derive(RgPassParams)]
+pub struct SceneColorRead {
+    #[rg(read_ps, name = "scene_color")]
+    pub scene_color: RgHandle<TextureTag>,
+}
+
+impl RgFromBlackboard for SceneColorRead {
+    fn from_blackboard(bb: &Blackboard) -> Result<Self> {
+        let scene = bb.require::<SceneTextures>()?;
+        Ok(Self {
+            scene_color: scene.scene_color,
+        })
+    }
+}
+
+/// Shared mutable execution environment passed into every RenderGraph pass callback.
+pub struct PipelineExecEnv<'a> {
+    pub pipelines: &'a HashMap<PipelineKey, Pipeline>,
+    pub(crate) resources: &'a mut DrawResources,
+    pub black_view: gfx::TextureView,
+    pub white_view: gfx::TextureView,
+    pub clamp_sampler: gfx::Sampler,
+}
+
+/// Per-view staging context handed sequentially to each `RenderFeature` inside a Pipeline.
+pub struct ViewBuildContext<'a> {
+    pub device: &'a dyn gpu::Device,
+    pub shaders: PbrShaders<'a>,
+    pub pipelines: &'a HashMap<PipelineKey, Pipeline>,
+    pub cache: &'a mut GpuResourceCache,
+    #[allow(dead_code)]
+    pub(crate) resources: &'a mut DrawResources,
+    pub pass: &'a PbrPass,
+    pub size: [u32; 2],
+    pub output_format: gfx::Format,
+    pub shadow_size: u32,
+    pub lights: PackedLights,
+    pub shadow_view: gfx::TextureView,
+    pub shadow_update: Option<shadow::Update<'a>>,
+    pub has_transmitting: bool,
+    pub custom_vertices: bool,
+    pub lenses: Vec<planar::optics::Lens>,
+    pub animation_seconds: f32,
+    pub view_proj: Mat4,
+    pub prev_post_state: Option<&'a post::ViewPostState>,
+    pub post_prepared: Option<post::ViewPostPlan>,
+    pub planar_captures: planar::Captures,
+    pub planar_pass_batches: Vec<planar::PlanarPassBatch>,
+    pub forward_prepared: Option<forward::PreparedForward>,
+}
+
+/// Uniform feature contract composed by `MainPbrPipeline` and `PreviewPipeline`.
+pub trait RenderFeature {
+    fn name(&self) -> &'static str;
+
+    fn add_passes<'g, 'e, 'v>(
+        &self,
+        graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
+        view: &mut ViewBuildContext<'v>,
+    ) -> Result<()>;
+}
+
+#[derive(Clone, Copy)]
+pub struct PbrShaders<'a> {
+    pub(crate) library: &'a ShaderLibrary,
+    native_artifacts: bool,
+}
+
+impl<'a> PbrShaders<'a> {
+    pub fn web(library: &'a ShaderLibrary) -> Self {
+        Self {
+            library,
+            native_artifacts: false,
+        }
+    }
+
+    /// # Safety
+    /// The library must contain only native artifacts emitted by Falx's build for the running
+    /// executable. The bytecode must match its reflected bindings, stages and entry points.
+    pub unsafe fn embedded_native(library: &'a ShaderLibrary) -> Self {
+        Self {
+            library,
+            native_artifacts: true,
+        }
+    }
+
+    pub(crate) fn stage(self, variant: &'a ShaderVariant, kind: Stage) -> Result<StageProgram<'a>> {
+        let stage = variant
+            .stages
+            .iter()
+            .find(|stage| stage.kind == kind)
+            .ok_or_else(|| {
+                Error(format!(
+                    "shader {} pass {} has no {kind:?} stage",
+                    variant.shader, variant.pass
+                ))
+            })?;
+        let source = match &stage.artifact {
+            ShaderArtifact::Wgsl(path) => gpu::ShaderSource::Wgsl(
+                self.library
+                    .sources
+                    .get(path)
+                    .ok_or_else(|| Error(format!("missing WGSL module {path}")))?,
+            ),
+            ShaderArtifact::Dxil(bytes) if self.native_artifacts => unsafe {
+                gpu::ShaderSource::dxil(bytes)
+            },
+            ShaderArtifact::Spirv(words) if self.native_artifacts => unsafe {
+                gpu::ShaderSource::spirv(words)
+            },
+            _ => {
+                return Err(Error(
+                    "native shader artifact outside embedded shader library".into(),
+                ));
+            }
+        };
+        Ok(StageProgram {
+            source,
+            stage,
+            constants: stage
+                .constants
+                .iter()
+                .map(|(name, value)| (name.as_str(), *value))
+                .collect(),
+        })
+    }
+
+    pub(crate) fn forward(
+        self,
+        shader_uid: crate::fileloader::uid::AssetUid,
+        use_base_color_texture: bool,
+        alpha: AlphaMode,
+        double_sided: bool,
+    ) -> Result<PipelineKey> {
+        let b_tex = VariantValue::Bool(use_base_color_texture);
+        let use_alpha_mask = alpha == AlphaMode::Mask;
+        let b_mask = VariantValue::Bool(use_alpha_mask);
+        let find_for = |shader_name: Option<&str>| -> Option<usize> {
+            let match_shader = |v: &ShaderVariant| match shader_name {
+                Some(name) => v.shader == name,
+                None => true,
+            };
+            self.library
+                .variants
+                .iter()
+                .enumerate()
+                .find(|(_, v)| {
+                    v.role == "forward_opaque"
+                        && match_shader(v)
+                        && v.values.get("USE_BASE_COLOR_TEXTURE") == Some(&b_tex)
+                        && (v.values.get("USE_ALPHA_MASK") == Some(&b_mask)
+                            || (!use_alpha_mask && !v.values.contains_key("USE_ALPHA_MASK")))
+                })
+                .or_else(|| {
+                    self.library.variants.iter().enumerate().find(|(_, v)| {
+                        v.role == "forward_opaque"
+                            && match_shader(v)
+                            && v.values.get("USE_BASE_COLOR_TEXTURE") == Some(&b_tex)
+                    })
+                })
+                .or_else(|| {
+                    self.library
+                        .variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| v.role == "forward_opaque" && match_shader(v))
+                })
+                .map(|(i, _)| i)
+        };
+
+        let requested_name = self
+            .library
+            .shader_uids
+            .get(&shader_uid.to_canonical())
+            .map(String::as_str);
+        let variant = requested_name
+            .and_then(|name| find_for(Some(name)))
+            .or_else(|| find_for(Some("engine/lit.shader.toml")))
+            .or_else(|| find_for(None))
+            .ok_or_else(|| Error("shader library missing forward_opaque variant".into()))?;
+        Ok(PipelineKey {
+            reuse_depth: false,
+            variant,
+            color: Some(SCENE_COLOR),
+            cull_override: double_sided.then_some(gfx::CullMode::None),
+            blend: match alpha {
+                AlphaMode::Blend => gfx::Blend::Alpha,
+                AlphaMode::Additive => gfx::Blend::Additive,
+                _ => gfx::Blend::Replace,
+            },
+        })
+    }
+
+    pub(crate) fn shadow(self, mask: bool, both: bool) -> Option<PipelineKey> {
+        let role = if mask { "shadow_mask" } else { "shadow_depth" };
+        self.library
+            .variants
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.role == role)
+            .map(|(variant, _)| PipelineKey {
+                reuse_depth: false,
+                variant,
+                color: None,
+                cull_override: both.then_some(gfx::CullMode::None),
+                blend: gfx::Blend::Replace,
+            })
+    }
+
+    pub(crate) fn skybox(self) -> Option<PipelineKey> {
+        self.library
+            .variants
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.role == "skybox")
+            .map(|(variant, _)| PipelineKey {
+                reuse_depth: false,
+                variant,
+                color: Some(SCENE_COLOR),
+                cull_override: None,
+                blend: gfx::Blend::Replace,
+            })
+    }
+
+    pub(crate) fn opaque_snapshot(self) -> Result<PipelineKey> {
+        let variant = self
+            .library
+            .variants
+            .iter()
+            .position(|v| v.role == "opaque_snapshot")
+            .ok_or_else(|| Error("missing opaque_snapshot shader for glass".into()))?;
+        Ok(PipelineKey {
+            reuse_depth: false,
+            variant,
+            color: Some(SCENE_COLOR),
+            cull_override: None,
+            blend: gfx::Blend::Replace,
+        })
+    }
+
+    pub(crate) fn tone_map(self, color: gfx::Format) -> Result<PipelineKey> {
+        let output_srgb =
+            VariantValue::Bool(matches!(color, gfx::Format::Rgba8 | gfx::Format::Bgra8));
+        let (variant, _) = self
+            .library
+            .variants
+            .iter()
+            .enumerate()
+            .find(|(_, v)| {
+                v.role == "tone_map" && v.values.get("OUTPUT_SRGB") == Some(&output_srgb)
+            })
+            .ok_or_else(|| Error("missing tone_map shader variant".into()))?;
+        Ok(PipelineKey {
+            reuse_depth: false,
+            variant,
+            color: Some(color),
+            cull_override: None,
+            blend: gfx::Blend::Replace,
+        })
+    }
+}
+
+pub(crate) struct StageProgram<'a> {
+    source: gpu::ShaderSource<'a>,
+    stage: &'a ShaderStage,
+    constants: Vec<(&'a str, f64)>,
+}
+
+impl<'a> StageProgram<'a> {
+    fn as_gpu(&self) -> gpu::ShaderStage<'_> {
+        gpu::ShaderStage {
+            source: self.source,
+            entry: &self.stage.entry,
+            constants: &self.constants,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PipelineKey {
+    pub reuse_depth: bool,
+    pub variant: usize,
+    pub color: Option<gfx::Format>,
+    pub cull_override: Option<gfx::CullMode>,
+    pub blend: gfx::Blend,
+}
+
+pub struct Pipeline {
+    pub raw: gfx::GraphicsPipeline,
+    pub layout: gpu::BindGroupLayout,
+    pub bindings: Vec<Binding>,
+}
+
+pub struct ForwardDraw {
+    pub pipeline: gfx::GraphicsPipeline,
+    pub bindings: gfx::Bindings,
+    pub vertex_buffer: gfx::Buffer,
+    pub vertex_bytes: u64,
+    pub index_buffer: gfx::Buffer,
+    pub index_bytes: u64,
+    pub first_index: u32,
+    pub index_count: u32,
+    pub base_vertex: i32,
+}
+
+impl ForwardDraw {
+    pub fn record(&self, pass: &mut gpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bindings);
+        pass.set_vertex_buffer(0, &self.vertex_buffer, 0..self.vertex_bytes);
+        pass.set_index_buffer(
+            &self.index_buffer,
+            0..self.index_bytes,
+            gpu::IndexFormat::U32,
+        );
+        pass.draw_indexed(
+            self.first_index..self.first_index + self.index_count,
+            self.base_vertex,
+            0..1,
+        );
+    }
+}
+
+/// Draw item whose graph-managed textures (AO / SSR / Planar / Snapshot) resolve lazily
+/// inside the RenderGraph pass execute closure after transient pool allocation.
+pub struct DeferredForwardDraw {
+    pub pipeline_key: PipelineKey,
+    pub slot_row: usize,
+    pub slot_index: usize,
+    pub slot_count: usize,
+    pub view_buf: gfx::Buffer,
+    pub obj_buf: gfx::Buffer,
+    pub mat_buf: gfx::Buffer,
+    pub bc_view: gfx::TextureView,
+    pub norm_view: gfx::TextureView,
+    pub mr_view: gfx::TextureView,
+    pub occ_view: gfx::TextureView,
+    pub emi_view: gfx::TextureView,
+    pub detail_view: gfx::TextureView,
+    pub lightmap_view: gfx::TextureView,
+    pub shadow_view: gfx::TextureView,
+    pub irr_view: gfx::TextureView,
+    pub pre_view: gfx::TextureView,
+    pub brdf_view: gfx::TextureView,
+    pub mat_sampler: gfx::Sampler,
+    pub shadow_sampler: gfx::Sampler,
+    pub ibl_sampler: gfx::Sampler,
+    pub planar_index: Option<usize>,
+    pub transmissive: bool,
+    pub vertex_buffer: gfx::Buffer,
+    pub vertex_bytes: u64,
+    pub index_buffer: gfx::Buffer,
+    pub index_bytes: u64,
+    pub first_index: u32,
+    pub index_count: u32,
+    pub base_vertex: i32,
+}
+
+pub struct ScreenDraw {
+    pub pipeline: gfx::GraphicsPipeline,
+    pub bindings: gfx::Bindings,
+}
+
+#[derive(Default)]
+pub struct BackgroundDraws {
+    pub sky: Option<ScreenDraw>,
+    pub transparent: Vec<(f32, DeferredForwardDraw)>,
+}
+
+pub struct PackedPunctual {
+    pub pos_kind: [f32; 4],
+    pub dir_range: [f32; 4],
+    pub color_intensity: [f32; 4],
+    pub cone_params: [f32; 4],
+    pub area: [f32; 4],
+}
+
+pub struct PackedLights {
+    pub sun_dir: Vec3,
+    pub sun_color: Vec3,
+    pub sun_radius: f32,
+    pub sun_baked: f32,
+    pub shadow_enabled: bool,
+    pub shadow_bias: f32,
+    pub shadow_vp: Mat4,
+    pub punctual: Vec<PackedPunctual>,
+}
+
+pub(crate) fn build_pipeline(
+    device: &dyn gpu::Device,
+    shaders: PbrShaders<'_>,
+    key: PipelineKey,
+) -> Result<Pipeline> {
+    let variant = &shaders.library.variants[key.variant];
+    let entries: Vec<_> = variant
+        .bindings
+        .iter()
+        .map(layout_entry)
+        .collect::<Result<_>>()?;
+    let layout = device.bind_group_layout(&entries)?;
+    let vertex = shaders.stage(variant, Stage::Vertex)?;
+    let fragment = if variant.stages.iter().any(|s| s.kind == Stage::Fragment) {
+        Some(shaders.stage(variant, Stage::Fragment)?)
+    } else {
+        None
+    };
+
+    let mesh_attrs_full = [
+        gpu::VertexAttribute {
+            location: 0,
+            offset: 0,
+            format: gpu::VertexFormat::Float32x3,
+        },
+        gpu::VertexAttribute {
+            location: 1,
+            offset: 12,
+            format: gpu::VertexFormat::Float32x3,
+        },
+        gpu::VertexAttribute {
+            location: 2,
+            offset: 24,
+            format: gpu::VertexFormat::Float32x4,
+        },
+        gpu::VertexAttribute {
+            location: 3,
+            offset: 40,
+            format: gpu::VertexFormat::Float32x2,
+        },
+        gpu::VertexAttribute {
+            location: 4,
+            offset: 48,
+            format: gpu::VertexFormat::Float32x2,
+        },
+    ];
+    let mesh_attrs_pos = [gpu::VertexAttribute {
+        location: 0,
+        offset: 0,
+        format: gpu::VertexFormat::Float32x3,
+    }];
+    let vb_layout = match variant.role.as_str() {
+        "forward_opaque" | "velocity" | "pre_depth" | "shadow_mask" => {
+            vec![gpu::VertexBufferLayout {
+                stride: VERTEX_STRIDE,
+                attributes: &mesh_attrs_full,
+            }]
+        }
+        "shadow_depth" => vec![gpu::VertexBufferLayout {
+            stride: VERTEX_STRIDE,
+            attributes: &mesh_attrs_pos,
+        }],
+        _ => Vec::new(),
+    };
+
+    let colors: Vec<_> = key
+        .color
+        .into_iter()
+        .map(|format| gpu::ColorTarget {
+            format,
+            blend: key.blend,
+        })
+        .collect();
+
+    let depth = match variant.role.as_str() {
+        "shadow_depth" | "shadow_mask" | "velocity" | "pre_depth" => Some(gfx::DepthState {
+            format: SHADOW_DEPTH,
+            write: true,
+            compare: gfx::DepthCompare::LessEqual,
+        }),
+        "forward_opaque" => Some(gfx::DepthState {
+            format: DEPTH,
+            write: !key.reuse_depth && key.blend == gfx::Blend::Replace && variant.depth_write,
+            compare: if key.reuse_depth {
+                gfx::DepthCompare::LessEqual
+            } else {
+                gfx::DepthCompare::Less
+            },
+        }),
+        "skybox" | "post_exterior" => Some(gfx::DepthState {
+            format: DEPTH,
+            write: false,
+            compare: gfx::DepthCompare::LessEqual,
+        }),
+        _ => None,
+    };
+
+    let cull = key.cull_override.unwrap_or(match variant.cull.as_str() {
+        "back" => gfx::CullMode::Back,
+        "front" => gfx::CullMode::Front,
+        _ => gfx::CullMode::None,
+    });
+
+    let raw = device.graphics_pipeline(&gpu::GraphicsPipelineDesc {
+        label: &variant.pass,
+        vertex: vertex.as_gpu(),
+        fragment: fragment.as_ref().map(StageProgram::as_gpu),
+        layout: std::slice::from_ref(&layout),
+        vertex_buffers: &vb_layout,
+        colors: &colors,
+        depth,
+        topology: gfx::Topology::TriangleList,
+        cull,
+        samples: 1,
+    })?;
+
+    Ok(Pipeline {
+        raw,
+        layout,
+        bindings: variant.bindings.clone(),
+    })
+}
+
+fn layout_entry(binding: &Binding) -> Result<gpu::BindingLayoutEntry> {
+    let visibility = binding
+        .stages
+        .iter()
+        .map(|s| match s {
+            Stage::Vertex => gpu::ShaderStages::VERTEX,
+            Stage::Fragment => gpu::ShaderStages::FRAGMENT,
+            Stage::Compute => gpu::ShaderStages::COMPUTE,
+        })
+        .reduce(|a, b| a | b)
+        .unwrap_or(gpu::ShaderStages::FRAGMENT);
+    let kind = match binding.kind {
+        BindingKind::Uniform => gpu::BindingKind::Uniform,
+        BindingKind::Storage { read_only } => gpu::BindingKind::Storage { read_only },
+        BindingKind::Texture2D => gpu::BindingKind::Texture2D,
+        BindingKind::Texture3D => gpu::BindingKind::Texture3D,
+        BindingKind::TextureCube => gpu::BindingKind::TextureCube,
+        BindingKind::DepthTexture2D => gpu::BindingKind::DepthTexture2D,
+        BindingKind::Sampler => gpu::BindingKind::Sampler,
+        BindingKind::ComparisonSampler => gpu::BindingKind::ComparisonSampler,
+    };
+    Ok(gpu::BindingLayoutEntry {
+        binding: binding.binding,
+        visibility,
+        kind,
+    })
+}
+
+pub(crate) fn bind_by_name(
+    device: &dyn gpu::Device,
+    pipeline: &Pipeline,
+    buffers: &[(&str, &gfx::Buffer)],
+    textures: &[(&str, &gfx::TextureView)],
+    samplers: &[(&str, &gfx::Sampler)],
+) -> Result<gfx::Bindings> {
+    let mut entries = Vec::with_capacity(pipeline.bindings.len());
+    for b in &pipeline.bindings {
+        let resource = match b.kind {
+            BindingKind::Uniform | BindingKind::Storage { .. } => {
+                let (_, buf) = buffers
+                    .iter()
+                    .find(|(n, _)| *n == b.name)
+                    .ok_or_else(|| Error(format!("missing uniform binding {}", b.name)))?;
+                gpu::Binding::Buffer(buf)
+            }
+            BindingKind::Texture2D
+            | BindingKind::Texture3D
+            | BindingKind::TextureCube
+            | BindingKind::DepthTexture2D => {
+                let (_, view) = textures
+                    .iter()
+                    .find(|(n, _)| *n == b.name)
+                    .ok_or_else(|| Error(format!("missing texture binding {}", b.name)))?;
+                gpu::Binding::Texture(view)
+            }
+            BindingKind::Sampler | BindingKind::ComparisonSampler => {
+                let (_, samp) = samplers
+                    .iter()
+                    .find(|(n, _)| *n == b.name)
+                    .or_else(|| samplers.first())
+                    .ok_or_else(|| Error(format!("missing sampler binding {}", b.name)))?;
+                gpu::Binding::Sampler(samp)
+            }
+        };
+        entries.push(gpu::BindingEntry {
+            binding: b.binding,
+            resource,
+        });
+    }
+    device.bind_group(&pipeline.layout, &entries)
+}
+
+pub(crate) fn upload_uniform(device: &dyn gpu::Device, bytes: &[u8]) -> Result<gfx::Buffer> {
+    let aligned = bytes.len().div_ceil(16) * 16;
+    let mut padded = bytes.to_vec();
+    padded.resize(aligned.max(16), 0);
+    let buf = device.buffer(
+        padded.len() as u64,
+        gpu::BufferUsage::UNIFORM | gpu::BufferUsage::COPY_DST,
+    )?;
+    device.upload_buffer(&buf, 0, &padded)?;
+    Ok(buf)
+}
+
+pub(crate) fn collect_lights(pass: &PbrPass, seconds: f32) -> PackedLights {
+    let mut sun_radius = 0.;
+    let mut sun_baked = 0.;
+    let mut sun_dir = Vec3::new(0.45, 0.78, 0.42).normalize();
+    let mut sun_color = Vec3::new(3.2, 3.05, 2.85);
+    let mut shadow_enabled = false;
+    let mut shadow_bias = 0.0025_f32;
+    let mut has_dir = false;
+    let mut punctual = Vec::new();
+
+    for l in &pass.lights {
+        let pos = l.model.transform_point3(Vec3::ZERO);
+        let forward = l
+            .model
+            .transform_vector3(-Vec3::Z)
+            .try_normalize()
+            .unwrap_or(Vec3::new(-0.45, -0.78, -0.42).normalize());
+        let mut radiance = Vec3::from_array(l.data.color) * l.data.intensity;
+        if l.data.flicker > 0. {
+            let t = seconds + pos.x * 0.73 + pos.z * 0.38;
+            radiance *= 1.
+                + l.data.flicker
+                    * (0.49 * (t * 8.3).cos() + 0.30 * (t * 17.55).cos() + 0.21 * (t * 28.2).sin());
+        }
+        match l.data.kind {
+            LightKind::Directional => {
+                if !has_dir {
+                    sun_dir = (-forward).try_normalize().unwrap_or(Vec3::Y);
+                    sun_color = radiance;
+                    shadow_enabled = l.data.cast_shadow;
+                    shadow_bias = l.data.shadow_bias;
+                    sun_radius = l.data.source_radius;
+                    sun_baked = l.data.baked_diffuse;
+                    has_dir = true;
+                }
+            }
+            LightKind::Point | LightKind::Spot | LightKind::Rect => {
+                if punctual.len() < MAX_PUNCTUAL_LIGHTS {
+                    let kind_f = l.data.kind as u8 as f32;
+                    let axis = l.model.transform_vector3(Vec3::X);
+                    let right = (axis - forward * axis.dot(forward))
+                        .try_normalize()
+                        .unwrap_or(Vec3::X);
+                    let cube = l.data.cast_shadow && l.data.kind != LightKind::Rect;
+                    punctual.push(PackedPunctual {
+                        pos_kind: [pos.x, pos.y, pos.z, kind_f],
+                        dir_range: [forward.x, forward.y, forward.z, l.data.range],
+                        color_intensity: [radiance.x, radiance.y, radiance.z, f32::from(cube)],
+                        cone_params: [
+                            l.data.inner_cone.cos(),
+                            l.data.outer_cone.cos(),
+                            l.data.source_radius,
+                            l.data.baked_diffuse,
+                        ],
+                        area: if cube {
+                            [l.data.shadow_bias, 0., 0., 0.]
+                        } else {
+                            (right * (0.5 * l.data.rect_size[0]))
+                                .extend(0.5 * l.data.rect_size[1])
+                                .to_array()
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    let aim = Vec3::from_array(pass.camera.look_at);
+    let center = pass
+        .environment
+        .probe
+        .and_then(|probe| {
+            let lo = Vec3::from_array(probe.min);
+            let hi = Vec3::from_array(probe.max);
+            let eye = Vec3::from_array(pass.camera.eye);
+            ((hi - lo).length() < 23.5 && eye.cmpge(lo).all() && eye.cmple(hi).all())
+                .then_some((lo + hi) * 0.5)
+        })
+        .unwrap_or(aim);
+    let light_pos = center + sun_dir * 20.0;
+    let up = if sun_dir.y.abs() > 0.98 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let mut light_view = look_at_rh(light_pos, center, up);
+    let extent = 12.0_f32;
+    let step = 2. * extent / pass.shadow_map_size.clamp(256, 4096) as f32;
+    light_view.w_axis.x = (light_view.w_axis.x / step).round() * step;
+    light_view.w_axis.y = (light_view.w_axis.y / step).round() * step;
+    let light_proj = orthographic_rh_zo(-extent, extent, -extent, extent, 0.5, 60.0);
+    let shadow_vp = light_proj * light_view;
+
+    PackedLights {
+        sun_dir,
+        sun_color,
+        sun_radius,
+        sun_baked,
+        shadow_enabled,
+        shadow_bias,
+        shadow_vp,
+        punctual,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_view_uniform(
+    view_proj: Mat4,
+    shadow_vp: Mat4,
+    eye: [f32; 3],
+    sun_dir: Vec3,
+    sun_radius: f32,
+    sun_baked: f32,
+    sun_color: Vec3,
+    punctual_count: u32,
+    shadow_enabled: bool,
+    shadow_bias: f32,
+    shadow_texel: f32,
+    ambient_color: [f32; 3],
+    ambient_intensity: f32,
+    ibl_intensity: f32,
+    prefilter_max_mip: f32,
+    exposure: f32,
+    has_ibl: f32,
+    punctual: &[PackedPunctual],
+    seconds: f32,
+    sample_phase: f32,
+    probe: Option<crate::fileloader::cooked::ReflectionProbe>,
+    reflection: [f32; 4],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(VIEW_UNIFORM_BYTES);
+    out.extend_from_slice(&matrix_bytes(view_proj));
+    out.extend_from_slice(&matrix_bytes(shadow_vp));
+    let header = [
+        eye[0],
+        eye[1],
+        eye[2],
+        sample_phase,
+        sun_dir.x,
+        sun_dir.y,
+        sun_dir.z,
+        sun_radius,
+        sun_color.x,
+        sun_color.y,
+        sun_color.z,
+        sun_baked,
+        punctual_count as f32,
+        if shadow_enabled { 1.0 } else { 0.0 },
+        shadow_bias,
+        shadow_texel,
+        ambient_color[0] * ambient_intensity,
+        ambient_color[1] * ambient_intensity,
+        ambient_color[2] * ambient_intensity,
+        ibl_intensity,
+        prefilter_max_mip,
+        exposure,
+        has_ibl,
+        seconds,
+    ];
+    for f in header {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    for i in 0..MAX_PUNCTUAL_LIGHTS {
+        if let Some(p) = punctual.get(i) {
+            for f in p
+                .pos_kind
+                .into_iter()
+                .chain(p.dir_range)
+                .chain(p.color_intensity)
+                .chain(p.cone_params)
+            {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        } else {
+            out.extend_from_slice(&[0_u8; 64]);
+        }
+    }
+    if let Some(p) = probe {
+        for point in [p.position, p.min, p.max] {
+            for f in point.into_iter().chain([1.0]) {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+    } else {
+        out.extend_from_slice(&[0; 48]);
+    }
+    for i in 0..MAX_PUNCTUAL_LIGHTS {
+        for f in punctual.get(i).map_or([0.; 4], |p| p.area) {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    for f in reflection {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), VIEW_UNIFORM_BYTES - 32);
+    out
+}
+
+pub(crate) fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+    let f = (center - eye).normalize();
+    let s = f.cross(up).normalize();
+    let u = s.cross(f);
+    Mat4::from_cols(
+        glam::Vec4::new(s.x, u.x, -f.x, 0.0),
+        glam::Vec4::new(s.y, u.y, -f.y, 0.0),
+        glam::Vec4::new(s.z, u.z, -f.z, 0.0),
+        glam::Vec4::new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
+    )
+}
+
+pub(crate) fn orthographic_rh_zo(
+    left: f32,
+    right: f32,
+    bottom: f32,
+    top: f32,
+    near: f32,
+    far: f32,
+) -> Mat4 {
+    let rml = right - left;
+    let tmb = top - bottom;
+    let fmn = far - near;
+    Mat4::from_cols(
+        glam::Vec4::new(2.0 / rml, 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, 2.0 / tmb, 0.0, 0.0),
+        glam::Vec4::new(0.0, 0.0, -1.0 / fmn, 0.0),
+        glam::Vec4::new(
+            -(right + left) / rml,
+            -(top + bottom) / tmb,
+            -near / fmn,
+            1.0,
+        ),
+    )
+}
+
+#[allow(dead_code)]
+fn _keep_btreemap_used(_: BTreeMap<String, VariantValue>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fileloader::uid::{AssetUid, builtin_uids};
+
+    fn dummy_variant(shader: &str, use_tex: bool) -> ShaderVariant {
+        let mut values = BTreeMap::new();
+        values.insert("USE_BASE_COLOR_TEXTURE".into(), VariantValue::Bool(use_tex));
+        values.insert("USE_ALPHA_MASK".into(), VariantValue::Bool(false));
+        ShaderVariant {
+            shader: shader.into(),
+            pass: "forward".into(),
+            role: "forward_opaque".into(),
+            values,
+            property_bindings: BTreeMap::new(),
+            bindings: Vec::new(),
+            stages: Vec::new(),
+            cull: "back".into(),
+            depth_write: true,
+            blend: "opaque".into(),
+        }
+    }
+
+    #[test]
+    fn forward_shader_routes_by_material_uid_and_falls_back_to_builtin_lit() {
+        let lit_uid = builtin_uids::lit_shader();
+        let custom_uid = AssetUid::deterministic("falx.test", "/assets/shaders/custom_fx");
+        let missing_uid = AssetUid::deterministic("falx.test", "/assets/shaders/missing_fx");
+
+        let mut lib = ShaderLibrary::default();
+        lib.variants
+            .push(dummy_variant("engine/lit.shader.toml", false));
+        lib.variants
+            .push(dummy_variant("engine/lit.shader.toml", true));
+        lib.variants
+            .push(dummy_variant("assets/shaders/custom_fx.shader.toml", false));
+        lib.variants
+            .push(dummy_variant("assets/shaders/custom_fx.shader.toml", true));
+        lib.shader_uids
+            .insert(lit_uid.to_canonical(), "engine/lit.shader.toml".into());
+        lib.shader_uids.insert(
+            custom_uid.to_canonical(),
+            "assets/shaders/custom_fx.shader.toml".into(),
+        );
+
+        let shaders = PbrShaders::web(&lib);
+        let k_lit = shaders
+            .forward(lit_uid, false, AlphaMode::Opaque, false)
+            .unwrap();
+        let k_custom = shaders
+            .forward(custom_uid, false, AlphaMode::Opaque, false)
+            .unwrap();
+        let k_custom_tex = shaders
+            .forward(custom_uid, true, AlphaMode::Opaque, false)
+            .unwrap();
+        let k_fallback = shaders
+            .forward(missing_uid, true, AlphaMode::Opaque, false)
+            .unwrap();
+
+        assert_eq!(lib.variants[k_lit.variant].shader, "engine/lit.shader.toml");
+        assert_eq!(
+            lib.variants[k_custom.variant].shader,
+            "assets/shaders/custom_fx.shader.toml"
+        );
+        assert_ne!(k_lit.variant, k_custom.variant);
+        assert_eq!(
+            lib.variants[k_custom_tex.variant].shader,
+            "assets/shaders/custom_fx.shader.toml"
+        );
+        assert_eq!(
+            lib.variants[k_fallback.variant].shader,
+            "engine/lit.shader.toml"
+        );
+        assert_eq!(
+            lib.variants[k_fallback.variant]
+                .values
+                .get("USE_BASE_COLOR_TEXTURE"),
+            Some(&VariantValue::Bool(true))
+        );
+    }
+}

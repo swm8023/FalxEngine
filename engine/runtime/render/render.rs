@@ -2,11 +2,16 @@ use crate::foundation::{Error, PipelineId, Result, TargetId, WorldId, ensure};
 use std::collections::HashMap;
 
 pub mod cache;
+pub(crate) mod draw_resources;
+#[path = "features/features.rs"]
+pub mod features;
 mod frame;
 #[path = "graph/graph.rs"]
 pub mod graph;
 pub mod graphics;
 pub mod pbr;
+#[path = "pipeline/pipeline.rs"]
+pub mod pipeline;
 mod post_process;
 pub mod sync;
 

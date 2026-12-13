@@ -4,7 +4,8 @@
 use crate::fileloader::cooked::Transmission;
 use crate::foundation::math::{Mat4, Vec3, Vec4};
 
-pub(super) struct Lens {
+#[derive(Clone)]
+pub struct Lens {
     pub slot: (u64, usize),
     pub model: Mat4,
     pub min: [f32; 3],
@@ -12,7 +13,7 @@ pub(super) struct Lens {
     pub glass: Transmission,
 }
 
-pub(super) struct Conjugate {
+pub struct Conjugate {
     pub center: Vec3,
     pub plane: Vec4,
     pub focal_length: f32,
@@ -48,7 +49,6 @@ impl Lens {
         }
         let radius = self.glass.lens_radius;
         let n = self.glass.ior;
-        // Lensmaker's equation, including the centre thickness correction.
         let diopters = (n - 1.) * (2. - (n - 1.) * self.glass.thickness / (n * radius)) / radius;
         if !diopters.is_finite() || diopters < 1e-6 {
             return None;
@@ -56,9 +56,6 @@ impl Lens {
         let plane = axis.extend(-center.dot(axis));
         let power = 1. / distance - diopters;
         let real = power < 0.;
-        // For axial distance u behind the lens, map a world point P to
-        // (P - u*C/f, 1 - u/f) before the ordinary view-projection. The
-        // result projects onto the point where that ray crosses the lens.
         let v = center.extend(1.) * diopters;
         let bend =
             Mat4::IDENTITY - Mat4::from_cols(v * plane.x, v * plane.y, v * plane.z, v * plane.w);
@@ -67,10 +64,6 @@ impl Lens {
         let eye =
             center - delta * (if real { -1. } else { 1. }) / (distance * power.abs()).max(1e-5);
 
-        // When the observer is beyond the focal distance, rays meet at a
-        // real image. Homogeneous w changes sign there. The diverging part
-        // needs a second projection, inverted in both axes. Use the same
-        // depth buffer, with the converging part in front of the distant one.
         let far_field = if real && -power * far > 1. {
             let mut other = rows * -1.;
             other.z_axis = other.w_axis * 0.875 - Vec4::W * (depth * 0.001);

@@ -36,7 +36,7 @@ pub struct PassContext<'ctx, Env> {
 }
 
 impl<'ctx, Env> PassContext<'ctx, Env> {
-    pub fn device(&self) -> &dyn gpu::Device {
+    pub fn device(&self) -> &'ctx dyn gpu::Device {
         self.device
     }
 
