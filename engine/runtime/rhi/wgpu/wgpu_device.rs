@@ -16,6 +16,8 @@ pub struct WgpuDevice {
     timeline: gpu_device::Timeline,
     failure: Arc<Mutex<Option<String>>>,
     adapter: String,
+    transient_attachments: bool,
+    load_op_dont_care: bool,
     #[cfg(all(windows, feature = "pc-vulkan"))]
     backend: wgpu::Backend,
 }
@@ -241,6 +243,8 @@ impl WgpuDevice {
             } else {
                 format!("{:?}: {}", info.backend, info.name)
             },
+            transient_attachments: info.transient_saves_memory == Some(true),
+            load_op_dont_care: !cfg!(target_arch = "wasm32"),
             #[cfg(all(windows, feature = "pc-vulkan"))]
             backend,
         })

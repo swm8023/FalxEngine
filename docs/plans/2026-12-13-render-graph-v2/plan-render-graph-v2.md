@@ -28,11 +28,11 @@
 
 **Acceptance:** `gpu::Binding::BufferSlice`、`gpu::LoadOp::DontCare`、`gpu::TextureUsage::TRANSIENT` 与 `gpu::Capabilities` 移动端能力位在 RHI 抽象与 `wgpu 30.0.1` 后端正确映射；`falx-rg-macros` 提供 `#[derive(RgPassParams)]` 解析 `read_vs`/`read_ps`/`read_cs`/`read_input`/`uav_cs`/`uav_rw_cs`/`uniform`/`sampler`/`name`/`from_blackboard` 并通过编译与单元测试。
 
-- [ ] **Step 1:** 在 `engine/runtime/rhi/api/gpu.rs` 的测试模块补充失败单测覆盖 `Binding::BufferSlice`、`LoadOp::DontCare`、`TextureUsage::TRANSIENT` 与新增 `Capabilities` 字段，运行 `cargo test -p falx-runtime --lib rhi::gpu` 确认 RED。
-- [ ] **Step 2:** 在 `engine/runtime/rhi/api/gpu.rs`、`wgpu/wgpu_device.rs` 与 `wgpu/gpu_device.rs` 实现 `Binding::BufferSlice { buffer, offset, size }`、`LoadOp::DontCare`（映射 `wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })`）、`TextureUsage::TRANSIENT`（映射 `wgpu::TextureUsages::TRANSIENT_ATTACHMENT`）与 `Capabilities::{load_op_dont_care, transient_attachments, native_subpasses, framebuffer_fetch}`（依据 `adapter_info.transient_saves_memory == Some(true)` 安全探测）。
-- [ ] **Step 3:** 新增 `engine/macros/render-graph/Cargo.toml` 与 `lib.rs`（加入根 `Cargo.toml` workspace members 并在 `engine/runtime/Cargo.toml` 引入依赖），实现 `#[proc_macro_derive(RgPassParams, attributes(rg))]` 展开 `declare` 与 `write_bindings` 骨架并附带解析单元测试。
-- [ ] **Step 4:** 运行 `cargo test -p falx-rg-macros` 与 `cargo test -p falx-runtime --lib` 验证全绿并通过 `cargo check -p falx-runtime --features wgpu-backend`。
-- [ ] **Step 5:** Git checkpoint via `git-workflow`; record commit hash and subject for Task 1.
+- [x] **Step 1:** 在 `engine/runtime/rhi/api/gpu.rs` 的测试模块补充失败单测覆盖 `Binding::BufferSlice`、`LoadOp::DontCare`、`TextureUsage::TRANSIENT` 与新增 `Capabilities` 字段，运行 `cargo test -p falx-runtime --lib rhi::gpu` 确认 RED。
+- [x] **Step 2:** 在 `engine/runtime/rhi/api/gpu.rs`、`wgpu/wgpu_device.rs` 与 `wgpu/gpu_device.rs` 实现 `Binding::BufferSlice { buffer, offset, size }`、`LoadOp::DontCare`（映射 `wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })`）、`TextureUsage::TRANSIENT`（映射 `wgpu::TextureUsages::TRANSIENT_ATTACHMENT`）与 `Capabilities::{load_op_dont_care, transient_attachments, native_subpasses, framebuffer_fetch}`（依据 `adapter_info.transient_saves_memory == Some(true)` 安全探测）。
+- [x] **Step 3:** 新增 `engine/macros/render-graph/Cargo.toml` 与 `lib.rs`（加入根 `Cargo.toml` workspace members 并在 `engine/runtime/Cargo.toml` 引入依赖），实现 `#[proc_macro_derive(RgPassParams, attributes(rg))]` 展开 `declare` 与 `write_bindings` 骨架并附带解析单元测试。
+- [x] **Step 4:** 运行 `cargo test -p falx-rg-macros` 与 `cargo test -p falx-runtime --lib` 验证全绿并通过 `cargo check -p falx-runtime --features wgpu-backend`。
+- [x] **Step 5:** Git checkpoint via `git-workflow`; record commit hash and subject for Task 1.
 
 ---
 

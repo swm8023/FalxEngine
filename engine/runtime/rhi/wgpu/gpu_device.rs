@@ -146,6 +146,7 @@ fn buffer_usage(usage: BufferUsage) -> wgpu::BufferUsages {
         (BufferUsage::COPY_SRC, wgpu::BufferUsages::COPY_SRC),
         (BufferUsage::COPY_DST, wgpu::BufferUsages::COPY_DST),
         (BufferUsage::MAP_READ, wgpu::BufferUsages::MAP_READ),
+        (BufferUsage::INDIRECT, wgpu::BufferUsages::INDIRECT),
     ] {
         if usage.contains(flag) {
             raw |= native;
@@ -165,6 +166,10 @@ fn texture_usage(usage: TextureUsage) -> wgpu::TextureUsages {
         (TextureUsage::COPY_SRC, wgpu::TextureUsages::COPY_SRC),
         (TextureUsage::COPY_DST, wgpu::TextureUsages::COPY_DST),
         (TextureUsage::STORAGE, wgpu::TextureUsages::STORAGE_BINDING),
+        (
+            TextureUsage::TRANSIENT,
+            wgpu::TextureUsages::TRANSIENT_ATTACHMENT,
+        ),
     ] {
         if usage.contains(flag) {
             raw |= native;
@@ -255,6 +260,83 @@ fn size_buffer_slice(buffer: &wgpu::Buffer, range: Range<u64>) -> Result<wgpu::B
 }
 
 impl WgpuDevice {
+    fn create_buffer_with_label(
+        &self,
+        label: Option<&str>,
+        size: u64,
+        usage: BufferUsage,
+    ) -> Result<gfx::Buffer> {
+        self.check()?;
+        ensure(
+            size > 0 && size <= self.device.limits().max_buffer_size && !usage.is_empty(),
+            "invalid graphics buffer descriptor",
+        )?;
+        let raw = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label,
+            size,
+            usage: buffer_usage(usage),
+            mapped_at_creation: false,
+        });
+        self.check()?;
+        Ok(gfx::Buffer::new(self.id, raw))
+    }
+
+    fn create_texture_with_label(
+        &self,
+        label: Option<&str>,
+        desc: gpu::TextureDesc,
+    ) -> Result<gfx::Texture> {
+        self.check()?;
+        let limits = self.device.limits();
+        let (dimension, max_size, max_depth) = match desc.dimension {
+            gfx::Dimension::D2 | gfx::Dimension::Cube => (
+                wgpu::TextureDimension::D2,
+                limits.max_texture_dimension_2d,
+                limits.max_texture_array_layers,
+            ),
+            gfx::Dimension::D3 => (
+                wgpu::TextureDimension::D3,
+                limits.max_texture_dimension_3d,
+                limits.max_texture_dimension_3d,
+            ),
+        };
+        if desc.dimension == gfx::Dimension::Cube {
+            ensure(
+                desc.size[2] == 6 && desc.size[0] == desc.size[1],
+                "cubemap texture must have 6 square layers",
+            )?;
+        }
+        let [width, height, depth] = desc.size;
+        ensure(
+            width > 0
+                && width <= max_size
+                && height > 0
+                && height <= max_size
+                && depth > 0
+                && depth <= max_depth,
+            "invalid graphics texture dimensions",
+        )?;
+        ensure(
+            desc.mip_levels > 0
+                && desc.samples > 0
+                && !desc.usage.is_empty()
+                && self.supports_texture(desc.format, desc.usage),
+            "unsupported graphics texture descriptor",
+        )?;
+        let raw = self.device.create_texture(&wgpu::TextureDescriptor {
+            label,
+            size: extent(desc.size),
+            mip_level_count: desc.mip_levels,
+            sample_count: desc.samples,
+            dimension,
+            format: format(desc.format),
+            usage: texture_usage(desc.usage),
+            view_formats: &[],
+        });
+        self.check()?;
+        Ok(gfx::Texture::new(self.id, raw))
+    }
+
     fn stage(
         &self,
         stage: gpu::ShaderStage<'_>,
@@ -422,10 +504,20 @@ impl gpu::Device for WgpuDevice {
             max_color_attachments: limits.max_color_attachments,
             compressed_bc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
             compressed_astc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
+            load_op_dont_care: self.load_op_dont_care,
+            transient_attachments: self.transient_attachments,
+            native_subpasses: false,
+            framebuffer_fetch: false,
         }
     }
 
     fn supports_texture(&self, value: gfx::Format, usage: TextureUsage) -> bool {
+        if usage.contains(TextureUsage::TRANSIENT)
+            && (!self.transient_attachments
+                || usage != (TextureUsage::RENDER_ATTACHMENT | TextureUsage::TRANSIENT))
+        {
+            return false;
+        }
         format(value)
             .guaranteed_format_features(self.device.features())
             .allowed_usages
@@ -433,19 +525,11 @@ impl gpu::Device for WgpuDevice {
     }
 
     fn buffer(&self, size: u64, usage: BufferUsage) -> Result<gfx::Buffer> {
-        self.check()?;
-        ensure(
-            size > 0 && size <= self.device.limits().max_buffer_size && !usage.is_empty(),
-            "invalid graphics buffer descriptor",
-        )?;
-        let raw = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size,
-            usage: buffer_usage(usage),
-            mapped_at_creation: false,
-        });
-        self.check()?;
-        Ok(gfx::Buffer::new(self.id, raw))
+        self.create_buffer_with_label(None, size, usage)
+    }
+
+    fn labeled_buffer(&self, label: &str, size: u64, usage: BufferUsage) -> Result<gfx::Buffer> {
+        self.create_buffer_with_label(Some(label), size, usage)
     }
 
     fn upload_buffer(&self, buffer: &gfx::Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
@@ -465,55 +549,11 @@ impl gpu::Device for WgpuDevice {
     }
 
     fn texture(&self, desc: gpu::TextureDesc) -> Result<gfx::Texture> {
-        self.check()?;
-        let limits = self.device.limits();
-        let (dimension, max_size, max_depth) = match desc.dimension {
-            gfx::Dimension::D2 | gfx::Dimension::Cube => (
-                wgpu::TextureDimension::D2,
-                limits.max_texture_dimension_2d,
-                limits.max_texture_array_layers,
-            ),
-            gfx::Dimension::D3 => (
-                wgpu::TextureDimension::D3,
-                limits.max_texture_dimension_3d,
-                limits.max_texture_dimension_3d,
-            ),
-        };
-        if desc.dimension == gfx::Dimension::Cube {
-            ensure(
-                desc.size[2] == 6 && desc.size[0] == desc.size[1],
-                "cubemap texture must have 6 square layers",
-            )?;
-        }
-        let [width, height, depth] = desc.size;
-        ensure(
-            width > 0
-                && width <= max_size
-                && height > 0
-                && height <= max_size
-                && depth > 0
-                && depth <= max_depth,
-            "invalid graphics texture dimensions",
-        )?;
-        ensure(
-            desc.mip_levels > 0
-                && desc.samples > 0
-                && !desc.usage.is_empty()
-                && self.supports_texture(desc.format, desc.usage),
-            "unsupported graphics texture descriptor",
-        )?;
-        let raw = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: extent(desc.size),
-            mip_level_count: desc.mip_levels,
-            sample_count: desc.samples,
-            dimension,
-            format: format(desc.format),
-            usage: texture_usage(desc.usage),
-            view_formats: &[],
-        });
-        self.check()?;
-        Ok(gfx::Texture::new(self.id, raw))
+        self.create_texture_with_label(None, desc)
+    }
+
+    fn labeled_texture(&self, label: &str, desc: gpu::TextureDesc) -> Result<gfx::Texture> {
+        self.create_texture_with_label(Some(label), desc)
     }
 
     fn view_as(&self, texture: &gfx::Texture, desc: gpu::ViewDesc) -> Result<gfx::TextureView> {
@@ -734,6 +774,37 @@ impl gpu::Device for WgpuDevice {
                 let resource = match entry.resource {
                     gpu::Binding::Buffer(buffer) => {
                         buffer.get::<wgpu::Buffer>(self.id)?.as_entire_binding()
+                    }
+                    gpu::Binding::BufferSlice {
+                        buffer,
+                        offset,
+                        size,
+                    } => {
+                        let raw = buffer.get::<wgpu::Buffer>(self.id)?;
+                        let bound_size = match size {
+                            Some(len) => {
+                                ensure(
+                                    len > 0
+                                        && offset
+                                            .checked_add(len)
+                                            .is_some_and(|end| end <= raw.size()),
+                                    "invalid graphics buffer binding slice",
+                                )?;
+                                std::num::NonZeroU64::new(len)
+                            }
+                            None => {
+                                ensure(
+                                    offset < raw.size(),
+                                    "invalid graphics buffer binding offset",
+                                )?;
+                                None
+                            }
+                        };
+                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: raw,
+                            offset,
+                            size: bound_size,
+                        })
                     }
                     gpu::Binding::Texture(view) => {
                         wgpu::BindingResource::TextureView(view.get(self.id)?)
@@ -1116,6 +1187,11 @@ impl WgpuDevice {
                         let [r, g, b, a] = color.map(f64::from);
                         wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
                     }
+                    gpu::LoadOp::DontCare => {
+                        // SAFETY: RenderGraph guarantees DontCare is only emitted for
+                        // full-target overwrites or discarded transient attachments.
+                        wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+                    }
                 };
                 Ok(Some(wgpu::RenderPassColorAttachment {
                     view,
@@ -1136,6 +1212,11 @@ impl WgpuDevice {
                         load: match load {
                             gpu::LoadOp::Load => wgpu::LoadOp::Load,
                             gpu::LoadOp::Clear(depth) => wgpu::LoadOp::Clear(depth),
+                            gpu::LoadOp::DontCare => {
+                                // SAFETY: RenderGraph guarantees DontCare is only emitted for
+                                // full-target overwrites or discarded transient attachments.
+                                wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+                            }
                         },
                         store: store(op),
                     }),
