@@ -4,7 +4,8 @@
 
 ## Runtime、Editor 与 Tools 边界
 
-- `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`、`platform`、`filesystem`、`fileloader`、`scene`、`render`、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml)
+- `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`、`platform`、`filesystem`、`fileloader`、`scene`、`render`（按单向三层 `render/graph` ← `render/features` ← `render/pipeline` 组织）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml)
+- `engine/macros/render-graph/`（`falx-rg-macros`）：轻量独立过程宏 crate，向 `falx-runtime` 提供 `#[derive(RgPassParams)]`（含 `#[rg(from_blackboard)]` 与按名绑定展开），与渲染图内核解耦。 [RenderGraph 宏清单](../../../engine/macros/render-graph/Cargo.toml)
 - `engine/tools/resource-build/`（`falx-build`）：目录工程解析、`.meta` 规则管理、glTF/GLB 与 PNG/JPG/HDR 导入、纯 Rust BC1/3/4/5/7 与 ASTC 4x4/6x6 编码/解码、IBL 预计算、`.falx/cache/<platform>/` 懒构建器及多 `.fpak` v3 打包器。 [资源构建](../../../engine/tools/resource-build/Cargo.toml)
 - `engine/tools/shader-build/`（`falx-shader-build`）：WESL 模块链接、Naga 校验与反射、材质/管线变体笛卡尔积展开，以及 Web WGSL、DX12 SM6 DXIL（DXC）与 Vulkan SPIR-V 离线产物编译。 [Shader 构建](../../../engine/tools/shader-build/Cargo.toml)
 - `engine/editor/`（`falx-editor`）：目录式工程服务、撤销/重做事务、实体子树复制、资源浏览器操作、贴图/模型/材质独立资产编辑器与多 World 预览管理，以及基于 Vite + React 19 + TypeScript + Zustand 的可扩展浏览器工作台。 [Editor 清单](../../../engine/editor/Cargo.toml)
@@ -21,9 +22,11 @@ flowchart LR
         App --> World["World (Component ECS)"]
         App --> Store["AssetStore (AssetHandle<T> + version)"]
         World -- "2-Bucket SceneDelta (Transform + RenderState)" --> RenderScene["RenderScene (Persistent Proxies)"]
-        RenderScene --> RenderGraph["PBR RenderGraph + 按需后处理"]
+        RenderScene --> Pipeline["render/pipeline (MainPbr / Preview)"]
+        Pipeline --> Features["render/features (Shadow / Planar / Forward / Post)"]
+        Features --> RenderGraph["render/graph v2 (Compile / TBDR Opt / Pool / FLXRG001)"]
         Store -. "Orthogonal Hot-Swap" .-> GpuCache["GpuResourceCache"]
-        RenderGraph --> GpuCache
+        Features --> GpuCache
         RenderGraph --> RHI["RHI gpu::Device / Queue"]
         Wgpu["WgpuDevice"] --> RHI
         World --> ECS["SparseSet ECS (auto changed_tick)"]
@@ -93,16 +96,17 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 
 **正交的资产内容热更新**：实体与 `RenderProxy` 仅持有间接句柄 `AssetHandle<T>`（内含 `AssetUid`）。当编辑器修改材质参数、重压缩贴图或替换网格时，`AssetStore` 原地递增版本号并覆盖内容，`GpuResourceCache` 在下一帧绘制前按 `(AssetUid, version)` 自动重建 GPU 资源——整个过程**零场景实体标脏**。 [ECS](../../../engine/runtime/ecs/ecs.rs) · [场景](../../../engine/runtime/scene/scene.rs) · [双桶同步](../../../engine/runtime/render/sync.rs) · [GPU 缓存](../../../engine/runtime/render/cache.rs)
 
-## 前向 PBR 渲染管线与 RHI
+## RenderGraph v2、前向 PBR 管线与 RHI
 
-四端共用前向 PBR 渲染图。关闭所有新增效果时，渲染图只执行以下四个通道。
+渲染模块位于 `engine/runtime/render/`，采用严格单向三层架构 `rhi` ← `render/graph` ← `render/features` ← `render/pipeline`：
 
-1. **`ShadowMapPass`**：方向光正交深度图（`Depth32Float`），仅投射 `cast_shadow = true` 网格。
-2. **`ForwardOpaquePass`**：写入 `Rgba16Float` 线性场景色与 `Depth24`，48 字节标准顶点（`position / normal / tangent / uv`），支持 5 通道 PBR 贴图（Albedo、Tangent-Space Normal、Metallic-Roughness、Occlusion、Emissive）、1 盏主方向光（3x3 PCF 软阴影）+ 最多 8 盏点光/聚光灯，以及预计算 Cubemap IBL（Irradiance + GGX Prefilter + BRDF LUT）。
-3. **`SkyboxPass`**：全屏三角形于 `z = 1.0`、`DepthCompare::LessEqual` 且不写深度，采样 HDRI 天空盒（无环境时平滑退化至环境渐变）。
-4. **`ToneMapPass`**：ACES Filmic 色调映射并根据输出表面格式决定 `OUTPUT_SRGB` 编码。
+- **`render/graph/`（纯内核，零上层渲染耦合）**：基于跨帧平坦 `Vec` 容量复用的 `RenderGraphCache` 与单帧即建即用 `RenderGraph<'a, Env>`，以 `RgRead<T>`/`RgWrite<T>` 实现编译期读写权限隔离，提供消费式闭包 Builder 与薄 Trait 适配器，配合 `falx-rg-macros` 的 `#[derive(RgPassParams)]` + `#[rg(from_blackboard)]` 一键绑定场景深度等资源。编译期自动完成 RAW/WAR/WAW 依赖构建、反向 Flood-Fill 死节点裁剪、相邻同 RT RenderPass 合并（5 项条件含 Barrier Hoist）、多 Subpass 与 Framebuffer Fetch 编排及单套流程自动降级（`wgpu` 下自动展开顺序 RenderPass 或瞬态 Ping-Pong 重定向，不兼容的 `OrderedOverlap` 显式报错）、移动端 TBDR 自动 `LoadOp::DontCare` / `StoreOp::Discard` 与 5 条件 `Memoryless`（`TRANSIENT`）推导、Whole+Lazy Split 状态机与 Look-Ahead 只读合并、基于生命周期的纹理池与 `BufferSlice` 大块切片池（含闲置 GC）、托管 `HistoryRegistry`（`RgHistorySlot` 原子提交/回滚与首帧/Resize Fallback）、`ImmediateMode` 调试直通，以及零开销可关闭的紧凑二进制快照 `FLXRG001`（56 字节对齐 Header）。 [RenderGraph 内核](../../../engine/runtime/render/graph/graph.rs) · [编译与移动端优化](../../../engine/runtime/render/graph/compile.rs) · [快照编解码](../../../engine/runtime/render/graph/snapshot.rs)
+- **`render/features/`（独立渲染特性）**：通过 `RenderFeature` trait 与作用域 `Blackboard`（`SceneTextures`、`FrameGlobals`）解耦协作，涵盖 `common/`（通用全屏/Blit Pass）、`shadow/`（方向光与局部阴影图集）、`planar/`（平面反射与透镜光学）、`forward/`（`PrePass`、`ForwardOpaque`、`OpaqueSnapshot`、`Transparent`）、`skybox.rs`、`tonemap.rs` 与 `post/`（后处理栈完全使用 RenderGraph 瞬态池与 `RgHistorySlot`）。 [渲染特性入口](../../../engine/runtime/render/features/features.rs)
+- **`render/pipeline/`（管线编排）**：在单帧单 `RenderGraph` 内以 `with_scope` 隔离多 View 资源，提供完整生产管线 `MainPbrPipeline`（连续 `ForwardOpaque` + `Skybox` + `Transparent` 自动合并为单次原生 `RenderPass`）与轻量预览管线 `PreviewPipeline`（跳过后处理/反射并使 `SceneDepth` 自动推导为 `StoreOp::Discard` + `Memoryless`），并由 `PbrRenderer` 对外暴露兼容 Facade。 [管线编排](../../../engine/runtime/render/pipeline/pipeline.rs) · [主 PBR 管线](../../../engine/runtime/render/pipeline/main_pbr.rs) · [预览管线](../../../engine/runtime/render/pipeline/preview.rs)
 
-RHI（`gpu::Device` / `WgpuDevice`）支持 BC1–BC7、ASTC 4x4/6x6、Cubemap、Depth32Float、比较采样器与多级 Mip 上传；在硬件不支持某压缩格式时由 `GpuResourceCache` 自动透明软解回退至 RGBA8 保障预览可用。
+四端共用上述前向 PBR 管线。关闭所有新增效果时，核心执行通道为 `ShadowMap`（按需更新）、合并的 `ForwardOpaque + Skybox (+ Transparent)` 与 `ToneMap`；支持 5 通道 PBR 贴图、1 盏主方向光（3x3 PCF 软阴影）+ 最多 32 盏点/聚/面光以及预计算 Cubemap IBL。
+
+RHI（`gpu::Device` / `WgpuDevice`）支持 BC1–BC7、ASTC 4x4/6x6、Cubemap、Depth32Float、比较采样器与多级 Mip 上传，并扩展了 `Binding::BufferSlice { buffer, offset, size }`、`LoadOp::DontCare`、`TextureUsage::TRANSIENT`（对接 `wgpu::TextureUsages::TRANSIENT_ATTACHMENT`）及 `Capabilities::{load_op_dont_care, transient_attachments, native_subpasses, framebuffer_fetch}`；在硬件不支持某压缩格式时由 `GpuResourceCache` 自动透明软解回退至 RGBA8 保障预览可用。
 
 ### 项目级后处理
 
@@ -110,9 +114,7 @@ RHI（`gpu::Device` / `WgpuDevice`）支持 BC1–BC7、ASTC 4x4/6x6、Cubemap�
 
 保存工程时，编辑器将设置写入 `settings/render.toml` 的 `[post_process]`。默认沿用相机曝光，关闭所有新增效果。[打包工具](../../../engine/tools/resource-build/pak.rs)从缓存中取出场景后，将当前设置写入待发布的场景副本。`.fpak` 容器仍为 v3，场景签名仍为 `FLXSCN03`。[场景解码器](../../../engine/runtime/fileloader/cooked.rs)读取 v1 载荷时采用默认值。非默认设置写入 v2 载荷，需使用支持该版本的播放器。Android Vulkan 保留工程配置，运行时沿用原有的四个渲染通道。
 
-[渲染图](../../../engine/runtime/render/post.rs)按需创建深度和速度资源。GTAO 从深度重建几何信息，经保边滤波后与材质遮蔽取较小值，只影响内置 Lit 的环境光和 IBL。TAA 与运动模糊共享运动向量。向量反映相机和刚体的运动，已扣除投影抖动。当前仅内置 Lit 材质提供有效的物体运动向量。自定义着色器对应的像素不复用 TAA 历史。
-
-渲染器为每个视图按需保存历史颜色、深度、物体变换和自动曝光增益。只有帧提交成功后，渲染器才更新历史数据。切换镜头、改变渲染目标尺寸、重建场景或设备时，渲染器会重置历史数据。
+[后处理特性模块](../../../engine/runtime/render/features/post/post.rs)按需创建深度、速度与中间瞬态资源，全部交由 RenderGraph 瞬态资源池自动别名复用，并通过 `HistoryRegistry`（`RgHistorySlot`）托管跨帧 TAA 与自动曝光历史纹理（帧提交成功后原子提交、失败回滚，切换镜头/改变尺寸自动回退 Fallback）。GTAO 从深度重建几何信息，经保边滤波后与材质遮蔽取较小值，只影响内置 Lit 的环境光和 IBL。TAA 与运动模糊共享运动向量。向量反映相机和刚体的运动，已扣除投影抖动。当前仅内置 Lit 材质提供有效的物体运动向量。自定义着色器对应的像素不复用 TAA 历史。
 
 TAA 在场景线性 HDR 空间中完成。启用新路径时，渲染器将前向材质和天空原有的曝光增益设为 1，改由[后处理着色器](../../../engine/assets/shaders/post.wesl)统一应用曝光。随后，着色器合成高光、调色，将画面映射到显示范围，再编码输出。
 
@@ -122,11 +124,11 @@ TAA 在场景线性 HDR 空间中完成。启用新路径时，渲染器将前�
 
 ### 项目自有 Shader 与按材质路由
 
-工程可在 `assets/**/*.shader.toml` + `.wesl` 中定义自定义前向着色器（通过 `import falx::pbr_lighting::...` 复用引擎公共 PBR 函数，并支持工程内跨 `.wesl` 模块链接），由 `.material.toml` 的 `shader = "<AssetUid>"` 引用。`falx-cli` 的 `project_shader_library()` 自动收集工程内自定义 `.shader.toml` 并按材质变体维编译为 Web WGSL / DX12 DXIL / Vulkan SPIR-V，同时在 `ShaderLibrary::shader_uids`（`#[serde(default)]` 向后兼容）中记录 `AssetUid -> manifest path` 映射；`PbrShaders::forward()` 按材质 `shader` UID 精准选择对应 `forward_opaque` 管线，当自定义变体缺失（如离线预览）时自动平滑回退至内置 `engine/lit.shader.toml`。 [Shader 库定义](../../../engine/runtime/fileloader/shader.rs) · [PBR 渲染器](../../../engine/runtime/render/pbr_renderer.rs) · [内置 Shader](../../../engine/assets/shaders/lit.wesl) · [项目 Shader 编译](../../../engine/tools/cli/project_assets.rs) · [RHI 实现](../../../engine/runtime/rhi/wgpu/gpu_device.rs)
+工程可在 `assets/**/*.shader.toml` + `.wesl` 中定义自定义前向着色器（通过 `import falx::pbr_lighting::...` 复用引擎公共 PBR 函数，并支持工程内跨 `.wesl` 模块链接），由 `.material.toml` 的 `shader = "<AssetUid>"` 引用。`falx-cli` 的 `project_shader_library()` 自动收集工程内自定义 `.shader.toml` 并按材质变体维编译为 Web WGSL / DX12 DXIL / Vulkan SPIR-V，同时在 `ShaderLibrary::shader_uids`（`#[serde(default)]` 向后兼容）中记录 `AssetUid -> manifest path` 映射；`PbrShaders::forward()` 按材质 `shader` UID 精准选择对应 `forward_opaque` 管线，当自定义变体缺失（如离线预览）时自动平滑回退至内置 `engine/lit.shader.toml`。 [Shader 库定义](../../../engine/runtime/fileloader/shader.rs) · [PBR 渲染器](../../../engine/runtime/render/pipeline/pipeline.rs) · [内置 Shader](../../../engine/assets/shaders/lit.wesl) · [项目 Shader 编译](../../../engine/tools/cli/project_assets.rs) · [RHI 实现](../../../engine/runtime/rhi/wgpu/gpu_device.rs)
 
 ## 浏览器编辑器工作台与四端宿主
 
-- **浏览器编辑器**：基于 Vite + React 19 + TypeScript + Zustand 的深炭灰可扩展工作台（`engine/editor/ui/`），由 `falx-cli build` 触发前端构建并与 Wasm/宿主脚本装配至 `dist/editor/`；通过 `PanelRegistry`、`CommandRegistry` 与左右 Activity/Tool Rail、底部 Dock、可拖拽分割条、视口专注模式与 `localStorage` 持久化支持多窗口扩展。前端通过 `EngineBridge` 解耦真实 `WasmEngineBridge` 与 `?mock=1` `MockEngineBridge`（支持零 Wasm 编译毫秒级 HMR 预览），通过分类型注册的 `ThumbnailPipeline` 为贴图、HDRI 与 PBR 材质生成缩略图并复用 Local/HTTP 文件通道缓存至 `.falx/thumbnails/`；打开含自定义 `.shader.toml` 的工程时，自动向本地 `falx-cli editor` 同源端点 `POST /api/shaders/compile` 请求编译并通过 `editor_load_shaders` 热注入 WebGPU 视口（离线时平滑回退内置 `Lit`），材质检查器提供内置 `Lit` 与工程自定义 Shader 的实时切换。 [编辑服务](../../../engine/editor/service/editor_service.rs) · [编辑器编译接口](../../../engine/tools/cli/export.rs) · [编辑器 UI 入口](../../../engine/editor/ui/src/App.tsx)
+- **浏览器编辑器**：基于 Vite + React 19 + TypeScript + Zustand 的深炭灰可扩展工作台（`engine/editor/ui/`），由 `falx-cli build` 触发前端构建并与 Wasm/宿主脚本装配至 `dist/editor/`；通过 `PanelRegistry`、`CommandRegistry` 与左右 Activity/Tool Rail、底部 Dock、可拖拽分割条、视口专注模式与 `localStorage` 持久化支持多窗口扩展。底部工作台内置 **RenderGraph 可视化调试面板**（`panels/renderGraph/`），经 Wasm 线性内存直读 `FLXRG001` 紧凑二进制快照并通过 `renderGraphBinary.ts` 无损解码，支持单帧定格/实时跟随、DAG 节点图、双轴冻结 Pass × Resource 生命周期序列图（点击资源高亮所有读写 Pass，点击 Pass 高亮所有读写资源）与物理资源池槽位复用 2D 视图及 Inspector 联动。前端通过 `EngineBridge` 解耦真实 `WasmEngineBridge` 与 `?mock=1` `MockEngineBridge`（支持零 Wasm 编译毫秒级 HMR 预览），通过分类型注册的 `ThumbnailPipeline` 为贴图、HDRI 与 PBR 材质生成缩略图并复用 Local/HTTP 文件通道缓存至 `.falx/thumbnails/`；打开含自定义 `.shader.toml` 的工程时，自动向本地 `falx-cli editor` 同源端点 `POST /api/shaders/compile` 请求编译并通过 `editor_load_shaders` 热注入 WebGPU 视口（离线时平滑回退内置 `Lit`），材质检查器提供内置 `Lit` 与工程自定义 Shader 的实时切换。 [编辑服务](../../../engine/editor/service/editor_service.rs) · [编辑器编译接口](../../../engine/tools/cli/export.rs) · [编辑器 UI 入口](../../../engine/editor/ui/src/App.tsx) · [RenderGraph 面板](../../../engine/editor/ui/src/panels/renderGraph/RenderGraphPanel.tsx)
 - **Web 播放器**：加载 `paks.json` 指向的多 `.fpak` v3 与内嵌 WGSL `ShaderLibrary`，在 Wasm 内驱动 Game -> Render -> RHI。 [浏览器运行时](../../../engine/runtime/application/browser.rs)
 - **Windows DX12 / PC Vulkan 播放器**：Win32 窗口 + Game/Render/RHI 三线程有界通道，分别内嵌离线编译的 SM6 DXIL 与 SPIR-V `shaders.fshader`，挂载同目录多 `.fpak` v3，并支持 `--verify-gpu` 与 `--verify-offscreen` 硬件回归验证。 [原生启动器](../../../engine/launchers/native/native_launcher.rs)
 - **Android ARM64 Vulkan 播放器**：`NativeActivity` + Game/Render 工作线程，从 APK `assets/paks.json` 与非压缩 16 KiB 对齐 `.fpak` v3 加载 ASTC 资源，使用内嵌离线 SPIR-V `shaders.fshader` 渲染。 [Android 启动器](../../../engine/launchers/android/android_launcher.rs)
