@@ -12,6 +12,7 @@ wgpu-backend = ["dep:wgpu", "dep:wasm-bindgen-futures", "web-sys/HtmlCanvasEleme
 pc-vulkan = ["wgpu-backend", "wgpu/vulkan"]
 
 [dependencies]
+falx-rg-macros = { path = "../macros/render-graph" }
 glam.workspace = true
 log = { version = "0.4", features = ["std"] }
 serde = { version = "1", features = ["derive"] }

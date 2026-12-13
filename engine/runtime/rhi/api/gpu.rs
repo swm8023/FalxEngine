@@ -26,6 +26,10 @@ macro_rules! flags {
             pub fn is_empty(self) -> bool {
                 self.0 == 0
             }
+
+            pub const fn bits(self) -> u32 {
+                self.0
+            }
         }
 
         impl std::ops::BitOr for $name {
@@ -35,15 +39,22 @@ macro_rules! flags {
                 Self(self.0 | rhs.0)
             }
         }
+
+        impl std::ops::BitOrAssign for $name {
+            fn bitor_assign(&mut self, rhs: Self) {
+                self.0 |= rhs.0;
+            }
+        }
     };
 }
 
 flags!(BufferUsage:
     VERTEX = 1, INDEX = 2, UNIFORM = 4, STORAGE = 8, COPY_SRC = 16, COPY_DST = 32,
-    MAP_READ = 64,
+    MAP_READ = 64, INDIRECT = 128,
 );
 flags!(TextureUsage:
     RENDER_ATTACHMENT = 1, SAMPLED = 2, COPY_SRC = 4, COPY_DST = 8, STORAGE = 16,
+    TRANSIENT = 32,
 );
 flags!(ShaderStages: VERTEX = 1, FRAGMENT = 2, COMPUTE = 4);
 
@@ -56,9 +67,13 @@ pub struct Capabilities {
     pub max_color_attachments: u32,
     pub compressed_bc: bool,
     pub compressed_astc: bool,
+    pub load_op_dont_care: bool,
+    pub transient_attachments: bool,
+    pub native_subpasses: bool,
+    pub framebuffer_fetch: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureDesc {
     pub size: [u32; 3],
     pub dimension: Dimension,
@@ -75,7 +90,7 @@ pub enum ViewDimension {
     Cube,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ViewDesc {
     pub base_mip: u32,
     pub mip_count: Option<u32>,
@@ -85,7 +100,7 @@ pub struct ViewDesc {
     pub dimension: Option<ViewDimension>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextureAspect {
     #[default]
     All,
@@ -113,6 +128,11 @@ pub struct BindingLayoutEntry {
 
 pub enum Binding<'a> {
     Buffer(&'a Buffer),
+    BufferSlice {
+        buffer: &'a Buffer,
+        offset: u64,
+        size: Option<u64>,
+    },
     Texture(&'a TextureView),
     Sampler(&'a Sampler),
 }
@@ -217,13 +237,14 @@ pub struct ComputePipelineDesc<'a> {
     pub workgroup_size: [u32; 3],
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LoadOp<T> {
     Load,
     Clear(T),
+    DontCare,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreOp {
     Store,
     Discard,
@@ -542,9 +563,15 @@ pub trait Device {
     fn capabilities(&self) -> Capabilities;
     fn supports_texture(&self, format: Format, usage: TextureUsage) -> bool;
     fn buffer(&self, size: u64, usage: BufferUsage) -> Result<Buffer>;
+    fn labeled_buffer(&self, _label: &str, size: u64, usage: BufferUsage) -> Result<Buffer> {
+        self.buffer(size, usage)
+    }
     /// Schedules an upload before the next submission on this device's queue.
     fn upload_buffer(&self, buffer: &Buffer, offset: u64, bytes: &[u8]) -> Result<()>;
     fn texture(&self, desc: TextureDesc) -> Result<Texture>;
+    fn labeled_texture(&self, _label: &str, desc: TextureDesc) -> Result<Texture> {
+        self.texture(desc)
+    }
     fn view_as(&self, texture: &Texture, desc: ViewDesc) -> Result<TextureView>;
     fn view(&self, texture: &Texture) -> Result<TextureView> {
         self.view_as(texture, ViewDesc::default())
@@ -632,5 +659,71 @@ mod tests {
         );
         assert_eq!(SubmissionId::new(origin, 7).serial(origin).unwrap(), 7);
         assert!(SubmissionId::new(origin, 7).serial(other).is_err());
+    }
+
+    #[test]
+    fn mobile_and_buffer_slice_rhi_extensions_record_expected_descriptors() {
+        let device = DeviceId::allocate();
+        let buffer = Buffer::new(device, "slice_buf");
+        let slice = Binding::BufferSlice {
+            buffer: &buffer,
+            offset: 256,
+            size: Some(128),
+        };
+        match slice {
+            Binding::BufferSlice { offset, size, .. } => {
+                assert_eq!(offset, 256);
+                assert_eq!(size, Some(128));
+            }
+            _ => panic!("expected BufferSlice binding"),
+        }
+
+        let transient = TextureUsage::RENDER_ATTACHMENT | TextureUsage::TRANSIENT;
+        assert!(transient.contains(TextureUsage::TRANSIENT));
+        assert!(BufferUsage::INDIRECT.contains(BufferUsage::INDIRECT));
+
+        let view = TextureView::new(device, "rt");
+        let mut encoder = CommandEncoder::new(device);
+        {
+            let _pass = encoder.render_pass(RenderPassDesc {
+                label: "dont_care_pass",
+                colors: &[ColorAttachment {
+                    view: &view,
+                    resolve: None,
+                    load: LoadOp::DontCare,
+                    store: StoreOp::Discard,
+                }],
+                depth: Some(DepthAttachment {
+                    view: &view,
+                    ops: Some((LoadOp::DontCare, StoreOp::Discard)),
+                }),
+            });
+        }
+        let commands = encoder.finish().into_commands(device).unwrap();
+        let [Command::Render { colors, depth, .. }] = commands.as_slice() else {
+            panic!("expected single render pass");
+        };
+        assert_eq!(colors[0].load, LoadOp::DontCare);
+        assert_eq!(colors[0].store, StoreOp::Discard);
+        assert_eq!(
+            depth.as_ref().unwrap().ops,
+            Some((LoadOp::DontCare, StoreOp::Discard))
+        );
+
+        let caps = Capabilities {
+            max_buffer_size: 1024,
+            max_texture_size_2d: 2048,
+            max_texture_size_3d: 256,
+            max_bind_groups: 4,
+            max_color_attachments: 4,
+            compressed_bc: false,
+            compressed_astc: true,
+            load_op_dont_care: true,
+            transient_attachments: true,
+            native_subpasses: false,
+            framebuffer_fetch: false,
+        };
+        assert!(caps.load_op_dont_care && caps.transient_attachments);
+        assert!(!caps.native_subpasses && !caps.framebuffer_fetch);
     }
 }

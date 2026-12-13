@@ -465,10 +465,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "falx-rg-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "falx-runtime"
 version = "0.1.0"
 dependencies = [
  "env_logger",
+ "falx-rg-macros",
  "glam",
  "log",
  "serde",

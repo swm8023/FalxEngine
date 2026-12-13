@@ -3,6 +3,7 @@ resolver = "2"
 default-members = ["engine/tools/cli"]
 exclude = ["engine/third_party/glam"]
 members = [
+  "engine/macros/render-graph",
   "engine/runtime",
   "engine/launchers/web", "engine/launchers/native", "engine/launchers/android",
   "engine/editor",
