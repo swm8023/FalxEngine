@@ -152,11 +152,11 @@
 
 **Acceptance:** 前端 `renderGraphBinary.ts` 基于 `ArrayBuffer`/`DataView` 无损解码 Rust 生成的 `FLXRG001` 二进制流；编辑器注册 `RenderGraph` 工作台面板，支持单帧定格/实时跟随/关闭、三视图切换（DAG 节点图 + 双轴冻结表头 Pass×Resource 生命周期序列图 + 物理资源槽位复用 2D 视图）、Scope 折叠、显示裁剪项、点击资源高亮所有读写 Pass（区分读写）及点击 Pass 高亮所有读写资源与 Pre-Barriers/Load-Store/Memoryless 详情，`?mock=1` 与真实 Wasm 均工作正常。
 
-- [ ] **Step 1:** 编写 `renderGraphBinary.ts` 解码器与 `renderGraphBinary.test.mjs` 单元测试（覆盖真实 `FLXRG001` 56 B Header、String Table、Scopes、RpGroups/Subpasses、Passes、Resources、Accesses、Barriers、Edges、PoolSlots 与异常魔数/截断校验），运行 `node --test` 确认测试驱动通过。
-- [ ] **Step 2:** 扩展 `engineBridge.ts`、`wasmBridge.ts`（经 Wasm 线性内存 `output` 零拷贝读取二进制并解码）与 `mockBridge.ts`（用同一 `FLXRG001` 格式构造含多 View Scope、合并 RP、Subpass 降级、Memoryless 深度与裁剪 Pass 的模拟快照）。
-- [ ] **Step 3:** 实现 `layout.ts`（纯前端拓扑层级 + Scope 分组 + Barycenter 排序）与 `RenderGraphPanel.tsx`、`DagGraphView.tsx`、`TimelineMatrixView.tsx`、`ResourcePoolView.tsx`、`InspectorSidebar.tsx`、`renderGraph.css`，并在 `registerDefaultPanels.ts` 注册面板。
-- [ ] **Step 4:** 运行 `node --test engine/editor/ui/src/core/renderGraphBinary.test.mjs`、`npm run editor:typecheck` 与 `npm run editor:build`，验证零 TS 错误与构建产物完整。
-- [ ] **Step 5:** Git checkpoint via `git-workflow`; record commit hash and subject for Task 6.
+- [x] **Step 1:** 编写 `renderGraphBinary.ts` 解码器与 `renderGraphBinary.test.mjs` 单元测试（覆盖真实 `FLXRG001` 56 B Header、String Table、Scopes、RpGroups/Subpasses、Passes、Resources、Accesses、Barriers、Edges、PoolSlots 与异常魔数/截断校验），运行 `node --test` 确认测试驱动通过。
+- [x] **Step 2:** 扩展 `engineBridge.ts`、`wasmBridge.ts`（经 Wasm 线性内存 `output` 零拷贝读取二进制并解码）与 `mockBridge.ts`（用同一 `FLXRG001` 格式构造含多 View Scope、合并 RP、Subpass 降级、Memoryless 深度与裁剪 Pass 的模拟快照）。
+- [x] **Step 3:** 实现 `layout.ts`（纯前端拓扑层级 + Scope 分组 + Barycenter 排序）与 `RenderGraphPanel.tsx`、`DagGraphView.tsx`、`TimelineMatrixView.tsx`、`ResourcePoolView.tsx`、`InspectorSidebar.tsx`、`renderGraph.css`，并在 `registerDefaultPanels.ts` 注册面板。
+- [x] **Step 4:** 运行 `node --test engine/editor/ui/src/core/renderGraphBinary.test.mjs`、`npm run editor:typecheck` 与 `npm run editor:build`，验证零 TS 错误与构建产物完整。
+- [x] **Step 5:** Git checkpoint via `git-workflow`; record commit hash and subject for Task 6.
 
 ---
 
