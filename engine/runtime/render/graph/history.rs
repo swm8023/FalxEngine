@@ -50,7 +50,7 @@ impl RgPersistentTexture {
 
 struct HistoryEntry {
     current: Option<RgPersistentTexture>,
-    mode: HistoryReuseMode,
+    _mode: HistoryReuseMode,
 }
 
 struct FallbackTextures {
@@ -78,7 +78,7 @@ impl HistoryRegistry {
             slot_id,
             HistoryEntry {
                 current: None,
-                mode,
+                _mode: mode,
             },
         );
         RgHistorySlot { slot_id, mode }
@@ -122,7 +122,7 @@ impl HistoryRegistry {
         for (slot_id, next) in self.staged.drain(..) {
             let entry = self.entries.entry(slot_id).or_insert(HistoryEntry {
                 current: None,
-                mode: HistoryReuseMode::ExactMatch,
+                _mode: HistoryReuseMode::ExactMatch,
             });
             if let Some(old) = entry.current.replace(next) {
                 retired.push(old);

@@ -1,17 +1,21 @@
+use super::RenderGraph;
+use super::allocator::RgTransientAllocator;
+use super::barrier::synthesize_barriers;
+use super::compile::compile_graph;
 use super::handle::{BufferTag, RgExported, RgRead, RgWrite, SubresourceRange, TextureTag};
+use super::history::RgPersistentTexture;
 use super::params::{FrameBindGroupCache, NameBindCollector, RgPassParams};
-use super::resource::{BufferNode, RgBufferSlice, TextureNode};
+use super::pass::{PassKind, ResourceRef};
+use super::resource::{BufferNode, ExtractTarget, RgBufferSlice, TextureBacking, TextureNode};
 use crate::fileloader::shader::Binding;
 use crate::foundation::{Error, Result, ensure};
 use crate::rhi::{gfx, gpu};
 use std::collections::HashMap;
 
 pub(crate) enum PassCommandTarget<'cmd> {
-    Raster(&'cmd mut gpu::RenderPass<'cmd>),
-    Compute(&'cmd mut gpu::ComputePass<'cmd>),
+    Raster(gpu::RenderPass<'cmd>),
+    Compute(gpu::ComputePass<'cmd>),
     Copy(&'cmd mut gpu::CommandEncoder),
-    /// Used in unit tests and dry-run verification without an active GPU pass.
-    None,
 }
 
 /// Controlled execution context passed to every pass callback.
@@ -24,6 +28,7 @@ pub struct PassContext<'ctx, Env> {
     pub(crate) textures: &'ctx [TextureNode],
     pub(crate) buffers: &'ctx [BufferNode],
     pub(crate) subresource_views: &'ctx HashMap<(u16, SubresourceRange), gfx::TextureView>,
+    pub(crate) pass_texture_redirects: &'ctx HashMap<(u16, u16), u16>,
     pub(crate) bind_cache: &'ctx mut FrameBindGroupCache,
     pub(crate) collector: &'ctx mut NameBindCollector,
     pub(crate) command: PassCommandTarget<'ctx>,
@@ -49,14 +54,14 @@ impl<'ctx, Env> PassContext<'ctx, Env> {
 
     pub fn render_pass(&mut self) -> Result<&mut gpu::RenderPass<'ctx>> {
         match &mut self.command {
-            PassCommandTarget::Raster(rp) => Ok(*rp),
+            PassCommandTarget::Raster(rp) => Ok(rp),
             _ => Err(Error("current pass is not a Raster pass".into())),
         }
     }
 
     pub fn compute_pass(&mut self) -> Result<&mut gpu::ComputePass<'ctx>> {
         match &mut self.command {
-            PassCommandTarget::Compute(cp) => Ok(*cp),
+            PassCommandTarget::Compute(cp) => Ok(cp),
             _ => Err(Error("current pass is not a Compute pass".into())),
         }
     }
@@ -70,14 +75,14 @@ impl<'ctx, Env> PassContext<'ctx, Env> {
 
     pub fn split_raster_and_env(&mut self) -> Result<(&mut gpu::RenderPass<'ctx>, &mut Env)> {
         match &mut self.command {
-            PassCommandTarget::Raster(rp) => Ok((*rp, self.env)),
+            PassCommandTarget::Raster(rp) => Ok((rp, self.env)),
             _ => Err(Error("current pass is not a Raster pass".into())),
         }
     }
 
     pub fn split_compute_and_env(&mut self) -> Result<(&mut gpu::ComputePass<'ctx>, &mut Env)> {
         match &mut self.command {
-            PassCommandTarget::Compute(cp) => Ok((*cp, self.env)),
+            PassCommandTarget::Compute(cp) => Ok((cp, self.env)),
             _ => Err(Error("current pass is not a Compute pass".into())),
         }
     }
@@ -87,6 +92,13 @@ impl<'ctx, Env> PassContext<'ctx, Env> {
             PassCommandTarget::Copy(enc) => Ok((*enc, self.env)),
             _ => Err(Error("current pass is not a Copy pass".into())),
         }
+    }
+
+    fn resolve_tex_index(&self, orig_index: u16) -> u16 {
+        self.pass_texture_redirects
+            .get(&(self.pass_id, orig_index))
+            .copied()
+            .unwrap_or(orig_index)
     }
 
     fn check_token(&self, generation: u16, pass_id: u16, kind: &str) -> Result<()> {
@@ -108,16 +120,15 @@ impl<'ctx, Env> PassContext<'ctx, Env> {
 
     pub fn texture_srv(&self, token: RgRead<TextureTag>) -> Result<&gfx::TextureView> {
         self.check_token(token.handle.generation, token.pass_id, "texture read")?;
+        let idx = self.resolve_tex_index(token.handle.index);
         if !token.subresource.is_whole()
-            && let Some(view) = self
-                .subresource_views
-                .get(&(token.handle.index, token.subresource))
+            && let Some(view) = self.subresource_views.get(&(idx, token.subresource))
         {
             return Ok(view);
         }
         let node = self
             .textures
-            .get(usize::from(token.handle.index))
+            .get(usize::from(idx))
             .ok_or_else(|| Error("invalid texture handle index".into()))?;
         node.physical_view.as_ref().ok_or_else(|| {
             Error(format!(
@@ -129,16 +140,15 @@ impl<'ctx, Env> PassContext<'ctx, Env> {
 
     pub fn texture_uav(&self, token: RgWrite<TextureTag>) -> Result<&gfx::TextureView> {
         self.check_token(token.handle.generation, token.pass_id, "texture write")?;
+        let idx = self.resolve_tex_index(token.handle.index);
         if !token.subresource.is_whole()
-            && let Some(view) = self
-                .subresource_views
-                .get(&(token.handle.index, token.subresource))
+            && let Some(view) = self.subresource_views.get(&(idx, token.subresource))
         {
             return Ok(view);
         }
         let node = self
             .textures
-            .get(usize::from(token.handle.index))
+            .get(usize::from(idx))
             .ok_or_else(|| Error("invalid texture handle index".into()))?;
         node.physical_view.as_ref().ok_or_else(|| {
             Error(format!(
@@ -150,9 +160,10 @@ impl<'ctx, Env> PassContext<'ctx, Env> {
 
     pub fn texture_raw_read(&self, token: RgRead<TextureTag>) -> Result<&gfx::Texture> {
         self.check_token(token.handle.generation, token.pass_id, "texture read")?;
+        let idx = self.resolve_tex_index(token.handle.index);
         let node = self
             .textures
-            .get(usize::from(token.handle.index))
+            .get(usize::from(idx))
             .ok_or_else(|| Error("invalid texture handle index".into()))?;
         node.physical_texture.as_ref().ok_or_else(|| {
             Error(format!(
@@ -164,9 +175,10 @@ impl<'ctx, Env> PassContext<'ctx, Env> {
 
     pub fn texture_raw_write(&self, token: RgWrite<TextureTag>) -> Result<&gfx::Texture> {
         self.check_token(token.handle.generation, token.pass_id, "texture write")?;
+        let idx = self.resolve_tex_index(token.handle.index);
         let node = self
             .textures
-            .get(usize::from(token.handle.index))
+            .get(usize::from(idx))
             .ok_or_else(|| Error("invalid texture handle index".into()))?;
         node.physical_texture.as_ref().ok_or_else(|| {
             Error(format!(
@@ -231,6 +243,8 @@ pub struct RgOutputs {
     pub(crate) buffers: Vec<Option<RgBufferSlice>>,
     pub(crate) executed_pass_count: usize,
     pub(crate) render_pass_group_count: usize,
+    pub(crate) logical_memory_bytes: u64,
+    pub(crate) physical_memory_bytes: u64,
 }
 
 impl RgOutputs {
@@ -240,6 +254,14 @@ impl RgOutputs {
 
     pub fn render_pass_group_count(&self) -> usize {
         self.render_pass_group_count
+    }
+
+    pub fn logical_memory_bytes(&self) -> u64 {
+        self.logical_memory_bytes
+    }
+
+    pub fn physical_memory_bytes(&self) -> u64 {
+        self.physical_memory_bytes
     }
 
     pub fn take_texture(
@@ -266,4 +288,305 @@ impl RgOutputs {
             .and_then(Option::take)
             .ok_or_else(|| Error("exported buffer receipt already taken or missing".into()))
     }
+}
+
+impl<'a, Env> RenderGraph<'a, Env> {
+    /// Compiles dependencies, culling, RenderPass/Subpass merging, mobile Load/Store & Memoryless
+    /// optimizations, barriers, and physical pool allocations, then records all alive passes.
+    pub fn compile_and_execute(
+        mut self,
+        device: &dyn gpu::Device,
+        encoder: &mut gpu::CommandEncoder,
+        env: &mut Env,
+    ) -> Result<RgOutputs> {
+        let caps = device.capabilities();
+        let compiled = compile_graph(&mut self, &caps)?;
+        synthesize_barriers(&mut self, &compiled.alive_passes);
+
+        let disable_aliasing = self.cache.immediate_mode;
+        let (logical_bytes, physical_bytes) = self.cache.allocator.plan_allocations(
+            device,
+            &mut self.cache.textures,
+            &mut self.cache.buffers,
+            &mut self.cache.barriers,
+            disable_aliasing,
+        )?;
+        self.cache.last_logical_memory_bytes = logical_bytes;
+        self.cache.last_physical_memory_bytes = physical_bytes;
+
+        // Pre-acquire any partial subresource TextureViews needed by alive passes or attachments.
+        let mut subresource_views: HashMap<(u16, SubresourceRange), gfx::TextureView> =
+            HashMap::new();
+        for &pid in &compiled.alive_passes {
+            let range = self.passes[pid as usize].accesses.clone();
+            for acc in &self.cache.accesses[range.start as usize..range.end as usize] {
+                if let ResourceRef::Texture(t_idx) = acc.resource
+                    && !acc.subresource.is_whole()
+                    && !subresource_views.contains_key(&(t_idx, acc.subresource))
+                {
+                    let view = self.cache.allocator.acquire_subresource_view(
+                        device,
+                        t_idx,
+                        &self.cache.textures[t_idx as usize],
+                        acc.subresource,
+                    )?;
+                    subresource_views.insert((t_idx, acc.subresource), view);
+                }
+            }
+        }
+
+        // Execute alive passes, grouping merged Raster passes under one `encoder.render_pass(...)`.
+        let generation = self.cache.generation;
+        let strict_validation = self.cache.strict_validation;
+        let mut cursor = 0_usize;
+        while cursor < compiled.alive_passes.len() {
+            let pid = compiled.alive_passes[cursor];
+            if let Some(gid) = self.passes[pid as usize].rp_group_id {
+                let group = self.cache.rp_groups[gid as usize].clone();
+                let group_end = (cursor + group.pass_count as usize).min(compiled.alive_passes.len());
+                let group_pids = &compiled.alive_passes[cursor..group_end];
+
+                // Build RHI RenderPassDesc for this merged group.
+                let mut color_views: Vec<(
+                    gfx::TextureView,
+                    Option<gfx::TextureView>,
+                    gpu::LoadOp<[f32; 4]>,
+                    gpu::StoreOp,
+                )> = Vec::new();
+                for ct in &self.cache.color_targets
+                    [group.color_targets.start as usize..group.color_targets.end as usize]
+                {
+                    let view = resolve_attachment_view(
+                        &self.cache.textures,
+                        &subresource_views,
+                        ct.texture,
+                        ct.subresource,
+                    )?;
+                    let resolve = ct
+                        .resolve_target
+                        .map(|r_idx| {
+                            resolve_attachment_view(
+                                &self.cache.textures,
+                                &subresource_views,
+                                r_idx,
+                                SubresourceRange::ALL,
+                            )
+                        })
+                        .transpose()?;
+                    color_views.push((view, resolve, ct.resolved_load, ct.resolved_store));
+                }
+                let depth_view = group
+                    .depth_target
+                    .as_ref()
+                    .map(|dt| {
+                        Ok::<_, Error>((
+                            resolve_attachment_view(
+                                &self.cache.textures,
+                                &subresource_views,
+                                dt.texture,
+                                dt.subresource,
+                            )?,
+                            dt.resolved_ops,
+                        ))
+                    })
+                    .transpose()?;
+
+                let label = if group_pids.len() == 1 {
+                    self.passes[group_pids[0] as usize].name.clone()
+                } else {
+                    format!(
+                        "{}+{}passes",
+                        self.passes[group_pids[0] as usize].name,
+                        group_pids.len() - 1
+                    )
+                };
+
+                // Open single RHI RenderPass if attachments exist; otherwise run pass callbacks directly.
+                if !color_views.is_empty() || depth_view.is_some() {
+                    let color_attachments: Vec<gpu::ColorAttachment<'_>> = color_views
+                        .iter()
+                        .map(|(view, resolve, load, store)| gpu::ColorAttachment {
+                            view,
+                            resolve: resolve.as_ref(),
+                            load: *load,
+                            store: *store,
+                        })
+                        .collect();
+                    let depth_attachment = depth_view.as_ref().map(|(view, ops)| {
+                        gpu::DepthAttachment { view, ops: *ops }
+                    });
+                    let mut rp = encoder.render_pass(gpu::RenderPassDesc {
+                        label: &label,
+                        colors: &color_attachments,
+                        depth: depth_attachment,
+                    });
+                    for &member_pid in group_pids {
+                        if let Some(exec_fn) = self.passes[member_pid as usize].execute_fn.take() {
+                            let mut ctx = PassContext {
+                                device,
+                                pass_id: member_pid,
+                                generation,
+                                strict_validation,
+                                textures: &self.cache.textures,
+                                buffers: &self.cache.buffers,
+                                subresource_views: &subresource_views,
+                                pass_texture_redirects: &compiled.pass_texture_redirects,
+                                bind_cache: &mut self.cache.bind_cache,
+                                collector: &mut self.cache.collector,
+                                command: PassCommandTarget::Raster(rp.reborrow()),
+                                env,
+                            };
+                            exec_fn(&mut ctx)?;
+                        }
+                    }
+                } else {
+                    for &member_pid in group_pids {
+                        if let Some(exec_fn) = self.passes[member_pid as usize].execute_fn.take() {
+                            let mut ctx = PassContext {
+                                device,
+                                pass_id: member_pid,
+                                generation,
+                                strict_validation,
+                                textures: &self.cache.textures,
+                                buffers: &self.cache.buffers,
+                                subresource_views: &subresource_views,
+                                pass_texture_redirects: &compiled.pass_texture_redirects,
+                                bind_cache: &mut self.cache.bind_cache,
+                                collector: &mut self.cache.collector,
+                                command: PassCommandTarget::Copy(encoder),
+                                env,
+                            };
+                            exec_fn(&mut ctx)?;
+                        }
+                    }
+                }
+                cursor = group_end;
+            } else {
+                match self.passes[pid as usize].kind {
+                    PassKind::Compute => {
+                        let label = self.passes[pid as usize].name.clone();
+                        let mut cp = encoder.compute_pass(&label);
+                        if let Some(exec_fn) = self.passes[pid as usize].execute_fn.take() {
+                            let mut ctx = PassContext {
+                                device,
+                                pass_id: pid,
+                                generation,
+                                strict_validation,
+                                textures: &self.cache.textures,
+                                buffers: &self.cache.buffers,
+                                subresource_views: &subresource_views,
+                                pass_texture_redirects: &compiled.pass_texture_redirects,
+                                bind_cache: &mut self.cache.bind_cache,
+                                collector: &mut self.cache.collector,
+                                command: PassCommandTarget::Compute(cp.reborrow()),
+                                env,
+                            };
+                            exec_fn(&mut ctx)?;
+                        }
+                    }
+                    PassKind::Copy | PassKind::Raster { .. } => {
+                        if let Some(exec_fn) = self.passes[pid as usize].execute_fn.take() {
+                            let mut ctx = PassContext {
+                                device,
+                                pass_id: pid,
+                                generation,
+                                strict_validation,
+                                textures: &self.cache.textures,
+                                buffers: &self.cache.buffers,
+                                subresource_views: &subresource_views,
+                                pass_texture_redirects: &compiled.pass_texture_redirects,
+                                bind_cache: &mut self.cache.bind_cache,
+                                collector: &mut self.cache.collector,
+                                command: PassCommandTarget::Copy(encoder),
+                                env,
+                            };
+                            exec_fn(&mut ctx)?;
+                        }
+                    }
+                }
+                cursor += 1;
+            }
+        }
+
+        // Stage History extractions & update external history states.
+        for tex in &self.cache.textures {
+            if tex.is_culled {
+                continue;
+            }
+            match &tex.backing {
+                TextureBacking::Extracted {
+                    desc,
+                    final_state,
+                    target: ExtractTarget::History(slot_id),
+                    ..
+                } => {
+                    if let (Some(raw), Some(view)) = (&tex.physical_texture, &tex.physical_view) {
+                        self.cache.history.stage_update(
+                            *slot_id,
+                            RgPersistentTexture::new(
+                                raw.clone(),
+                                view.clone(),
+                                *desc,
+                                *final_state,
+                            ),
+                        );
+                    }
+                }
+                TextureBacking::External {
+                    final_state,
+                    history_slot: Some(slot_id),
+                    ..
+                } => {
+                    self.cache.history.update_state_only(*slot_id, *final_state);
+                }
+                _ => {}
+            }
+        }
+
+        // Collect one-shot Receipt exports.
+        let mut exported_textures = vec![None; self.texture_exports.len()];
+        for (export_idx, &actual_tex_idx) in compiled.texture_export_redirects.iter().enumerate() {
+            let tex = &self.cache.textures[actual_tex_idx as usize];
+            if let (Some(raw), Some(view)) = (&tex.physical_texture, &tex.physical_view) {
+                exported_textures[export_idx] = Some((raw.clone(), view.clone()));
+            }
+        }
+        let mut exported_buffers = vec![None; self.buffer_exports.len()];
+        for (export_idx, &(buf_idx, _)) in self.buffer_exports.iter().enumerate() {
+            let buf = &self.cache.buffers[buf_idx as usize];
+            if let Some(slice) = &buf.physical {
+                exported_buffers[export_idx] = Some(slice.clone());
+            }
+        }
+
+        Ok(RgOutputs {
+            generation,
+            textures: exported_textures,
+            buffers: exported_buffers,
+            executed_pass_count: compiled.alive_passes.len(),
+            render_pass_group_count: self.cache.rp_groups.len(),
+            logical_memory_bytes: logical_bytes,
+            physical_memory_bytes: physical_bytes,
+        })
+    }
+}
+
+fn resolve_attachment_view(
+    textures: &[TextureNode],
+    subresource_views: &HashMap<(u16, SubresourceRange), gfx::TextureView>,
+    tex_idx: u16,
+    subresource: SubresourceRange,
+) -> Result<gfx::TextureView> {
+    if !subresource.is_whole()
+        && let Some(view) = subresource_views.get(&(tex_idx, subresource))
+    {
+        return Ok(view.clone());
+    }
+    let node = &textures[tex_idx as usize];
+    node.physical_view.clone().ok_or_else(|| {
+        Error(format!(
+            "attachment texture '{}' missing physical view",
+            node.name
+        ))
+    })
 }

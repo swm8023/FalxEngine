@@ -72,11 +72,11 @@
 
 **Acceptance:** 编译管线完整实现 RAW/WAR/WAW 依赖构建、反向 Flood-Fill 裁剪、相邻同 RT 合并（5 条件含 Barrier Hoist）、多 Subpass 合并与 `Single-Pipeline Lowering`（`native_subpasses == false` 拆顺序 RP；`framebuffer_fetch == false` 对 `SingleLayer` 自动 Ping-Pong 重定向、`OrderedOverlap` 严格报错）、自动 `LoadOp::DontCare`/`StoreOp::Discard`（含 MSAA Resolve 原附件）、5 条件 `Memoryless` 推导、Whole+Lazy Split（Mip×Layer + Depth/Stencil 双 Aspect）状态机、Look-Ahead 连续只读合并、UAV Barrier & `AllowUavOverlap`、`PooledResourceAllocator`（Texture 桶 + Buffer 切片池 + 闲置 GC）及 `ImmediateMode` / Strict Validation，单元测试全绿。
 
-- [ ] **Step 1:** 在 `render/graph/tests.rs` 编写针对死节点裁剪、相邻同 RT 合并/断开边界、多 Subpass 合并与自动降级、`FetchReadWrite(SingleLayer / OrderedOverlap)` 回退与拒收、自动 Load/Store 与 MSAA Resolve Discard、5 条件 Memoryless 推导、Mip×Slice 与双 Aspect 状态机、Look-Ahead 只读合并、UAV Barrier、`PooledResourceAllocator` 复用与 GC、Strict Validation 负例及 `ImmediateMode` 等价性的失败单测（RED）。
-- [ ] **Step 2:** 实现 `compile.rs`（依赖构建、Reverse Flood-Fill 裁剪、同 RT 与 Subpass 编排、Single-Pipeline Lowering、生命周期/Usage/Load-Store/Memoryless 推导）与 `barrier.rs`（Whole+Lazy Split、邻接合并、自动折叠、Look-Ahead 连续只读合并、UAV/Aliasing/Epilogue Barriers）。
-- [ ] **Step 3:** 实现 `allocator.rs`（`RgTransientAllocator` trait + `PooledResourceAllocator` Texture 桶/ViewCache + Buffer 大块切片池 + GC）与 `execute.rs`（合并 RenderPass 录制循环、`PassContext::split_cmd_and_env`、Strict Validation、`ImmediateMode` 直通执行、History 原子提交/回滚）。
-- [ ] **Step 4:** 运行 `cargo test -p falx-runtime --lib render::graph` 与 `cargo test -p falx-runtime --lib` 确认全部测试通过（GREEN）。
-- [ ] **Step 5:** Git checkpoint via `git-workflow`; record commit hash and subject for Task 3.
+- [x] **Step 1:** 在 `render/graph/tests.rs` 编写针对死节点裁剪、相邻同 RT 合并/断开边界、多 Subpass 合并与自动降级、`FetchReadWrite(SingleLayer / OrderedOverlap)` 回退与拒收、自动 Load/Store 与 MSAA Resolve Discard、5 条件 Memoryless 推导、Mip×Slice 与双 Aspect 状态机、Look-Ahead 只读合并、UAV Barrier、`PooledResourceAllocator` 复用与 GC、Strict Validation 负例及 `ImmediateMode` 等价性的失败单测（RED）。
+- [x] **Step 2:** 实现 `compile.rs`（依赖构建、Reverse Flood-Fill 裁剪、同 RT 与 Subpass 编排、Single-Pipeline Lowering、生命周期/Usage/Load-Store/Memoryless 推导）与 `barrier.rs`（Whole+Lazy Split、邻接合并、自动折叠、Look-Ahead 连续只读合并、UAV/Aliasing/Epilogue Barriers）。
+- [x] **Step 3:** 实现 `allocator.rs`（`RgTransientAllocator` trait + `PooledResourceAllocator` Texture 桶/ViewCache + Buffer 大块切片池 + GC）与 `execute.rs`（合并 RenderPass 录制循环、`PassContext::split_cmd_and_env`、Strict Validation、`ImmediateMode` 直通执行、History 原子提交/回滚）。
+- [x] **Step 4:** 运行 `cargo test -p falx-runtime --lib render::graph` 与 `cargo test -p falx-runtime --lib` 确认全部测试通过（GREEN）。
+- [x] **Step 5:** Git checkpoint via `git-workflow`; record commit hash and subject for Task 3.
 
 ---
 
