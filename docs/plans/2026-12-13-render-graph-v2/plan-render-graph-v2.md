@@ -168,6 +168,6 @@
 
 **Acceptance:** Spec 全部 10 条验收条款均有实测命令与证据通过；`docs/wiki/engine/architecture.md` 准确同步新架构、新 crate、RHI 扩展与编辑器可视化面板；完成 `git-workflow finalize`（含 rebase/push/merge/cleanup 按 `docs/user/git-preferences.md`）。
 
-- [ ] **Step 1:** 执行全栈回归套件（`cargo test --workspace`、三端 `cargo check`、前端 `editor:typecheck` / `editor:build`、`renderGraphBinary.test.mjs` 以及适用硬件/离屏回归测试）并逐项核对 `docs/scope/2026-12-13-render-graph-v2.md` 全部验收条款。
-- [ ] **Step 2:** 复核并更新 `docs/wiki/engine/architecture.md`（同步 `falx-rg-macros`、`render/{graph, features, pipeline}` 三层架构、RHI `BufferSlice`/`LoadOp::DontCare`/`TRANSIENT` 扩展与编辑器 RenderGraph 三视图面板），验证文档链接与内容准确。
-- [ ] **Step 3:** Git checkpoint via `git-workflow` for wiki/final verification updates, then invoke `git-workflow finalize` with true status (`complete`) and verify remote SHA, merge and cleanup status.
+- [x] **Step 1:** 执行全栈回归套件（`cargo test --workspace`、三端 `cargo check`、前端 `editor:typecheck` / `editor:build`、`renderGraphBinary.test.mjs` 以及适用硬件/离屏回归测试）并逐项核对 `docs/scope/2026-12-13-render-graph-v2.md` 全部验收条款。
+- [x] **Step 2:** 复核并更新 `docs/wiki/engine/architecture.md`（同步 `falx-rg-macros`、`render/{graph, features, pipeline}` 三层架构、RHI `BufferSlice`/`LoadOp::DontCare`/`TRANSIENT` 扩展与编辑器 RenderGraph 三视图面板），验证文档链接与内容准确。
+- [x] **Step 3:** Git checkpoint via `git-workflow` for wiki/final verification updates, then invoke `git-workflow finalize` with true status (`complete`) and verify remote SHA, merge and cleanup status.
