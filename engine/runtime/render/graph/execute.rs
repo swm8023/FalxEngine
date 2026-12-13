@@ -559,6 +559,30 @@ impl<'a, Env> RenderGraph<'a, Env> {
             }
         }
 
+        // Optional compact binary debug snapshot capture (zero cost when RgCaptureMode::Off).
+        match self.cache.capture_mode {
+            super::snapshot::RgCaptureMode::Off => {}
+            super::snapshot::RgCaptureMode::CaptureNextFrame => {
+                let snap = super::snapshot::RgDebugSnapshot::capture_from_graph(
+                    &self,
+                    &caps,
+                    logical_bytes,
+                    physical_bytes,
+                );
+                self.cache.last_snapshot_bytes = Some(snap.encode_binary());
+                self.cache.capture_mode = super::snapshot::RgCaptureMode::Off;
+            }
+            super::snapshot::RgCaptureMode::Live => {
+                let snap = super::snapshot::RgDebugSnapshot::capture_from_graph(
+                    &self,
+                    &caps,
+                    logical_bytes,
+                    physical_bytes,
+                );
+                self.cache.last_snapshot_bytes = Some(snap.encode_binary());
+            }
+        }
+
         Ok(RgOutputs {
             generation,
             textures: exported_textures,

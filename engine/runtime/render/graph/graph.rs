@@ -9,10 +9,16 @@ pub(crate) mod legacy;
 pub mod params;
 pub mod pass;
 pub mod resource;
+pub mod snapshot;
 #[cfg(test)]
 mod tests;
 
 pub use allocator::{PoolSlotRecord, PooledResourceAllocator, RgTransientAllocator};
+pub use snapshot::{
+    RgCaptureMode, RgDebugAccess, RgDebugBarrier, RgDebugEdge, RgDebugPass, RgDebugPoolSlot,
+    RgDebugResource, RgDebugRpGroup, RgDebugScope, RgDebugSnapshot, RgDebugSubpass,
+    SNAPSHOT_HEADER_BYTES, SNAPSHOT_MAGIC, SNAPSHOT_VERSION,
+};
 
 pub use blackboard::{Blackboard, FromBlackboard, RgBlackboardParam, RgDepthProvider, RgFromBlackboard};
 pub use execute::{PassContext, RgOutputs};
@@ -68,6 +74,8 @@ pub struct RenderGraphCache {
     pub(crate) frame_index: u64,
     pub(crate) last_logical_memory_bytes: u64,
     pub(crate) last_physical_memory_bytes: u64,
+    pub(crate) capture_mode: RgCaptureMode,
+    pub(crate) last_snapshot_bytes: Option<Vec<u8>>,
     pub strict_validation: bool,
     pub immediate_mode: bool,
 }
@@ -97,6 +105,8 @@ impl Default for RenderGraphCache {
             frame_index: 0,
             last_logical_memory_bytes: 0,
             last_physical_memory_bytes: 0,
+            capture_mode: RgCaptureMode::Off,
+            last_snapshot_bytes: None,
             strict_validation: cfg!(debug_assertions),
             immediate_mode: false,
         }
@@ -104,6 +114,21 @@ impl Default for RenderGraphCache {
 }
 
 impl RenderGraphCache {
+    pub fn capture_mode(&self) -> RgCaptureMode {
+        self.capture_mode
+    }
+
+    pub fn set_capture_mode(&mut self, mode: RgCaptureMode) {
+        self.capture_mode = mode;
+    }
+
+    pub fn last_snapshot_bytes(&self) -> Option<&[u8]> {
+        self.last_snapshot_bytes.as_deref()
+    }
+
+    pub fn clear_snapshot(&mut self) {
+        self.last_snapshot_bytes = None;
+    }
     pub fn history(&self) -> &HistoryRegistry {
         &self.history
     }

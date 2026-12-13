@@ -363,6 +363,8 @@ pub struct PbrRenderer {
     // Advance once per frame so multiple views see the same phase.
     animation_seconds: f64,
     warning: Option<&'static str>,
+    rg_capture_mode: crate::render::graph::RgCaptureMode,
+    rg_last_snapshot: Option<Vec<u8>>,
 }
 
 impl PbrRenderer {
@@ -395,6 +397,18 @@ impl PbrRenderer {
     }
     pub fn post_warning(&self) -> Option<&'static str> {
         self.warning
+    }
+
+    pub fn set_rg_capture_mode(&mut self, mode: crate::render::graph::RgCaptureMode) {
+        self.rg_capture_mode = mode;
+    }
+
+    pub fn rg_capture_mode(&self) -> crate::render::graph::RgCaptureMode {
+        self.rg_capture_mode
+    }
+
+    pub fn last_rg_snapshot(&self) -> Option<&[u8]> {
+        self.rg_last_snapshot.as_deref()
     }
 
     pub fn last_frame_prewarmed(&self) -> bool {
