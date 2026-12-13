@@ -1,0 +1,915 @@
+use super::*;
+use crate::foundation::{Error, Result};
+use crate::rhi::{gfx, gpu, gpu::Device as _};
+use std::cell::RefCell;
+use std::future::Future;
+use std::ops::Range;
+use std::pin::Pin;
+
+struct FakeQueue {
+    device: gfx::DeviceId,
+}
+
+impl gpu::Queue for FakeQueue {
+    fn submit(&self, _batch: Vec<gpu::CommandBuffer>) -> Result<gpu::SubmissionId> {
+        Ok(gpu::SubmissionId::new(self.device, 1))
+    }
+
+    fn is_complete(&self, _submission: gpu::SubmissionId) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn wait(
+        &self,
+        _submission: gpu::SubmissionId,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct FakeSurface;
+
+impl gpu::Surface for FakeSurface {
+    fn format(&self) -> Result<gfx::Format> {
+        Ok(gfx::Format::Rgba8)
+    }
+
+    fn acquire(&mut self, _w: u32, _h: u32) -> Result<Option<gfx::FrameTarget>> {
+        Ok(None)
+    }
+
+    fn present(&mut self, _image: gfx::SurfaceImage) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct FakeDevice {
+    id: gfx::DeviceId,
+    caps: gpu::Capabilities,
+    queue: FakeQueue,
+    surface: FakeSurface,
+    created_textures: RefCell<Vec<(String, gpu::TextureDesc)>>,
+    created_buffers: RefCell<Vec<(String, u64, gpu::BufferUsage)>>,
+}
+
+impl FakeDevice {
+    fn new(caps: gpu::Capabilities) -> Self {
+        let id = gfx::DeviceId::allocate();
+        Self {
+            id,
+            caps,
+            queue: FakeQueue { device: id },
+            surface: FakeSurface,
+            created_textures: RefCell::new(Vec::new()),
+            created_buffers: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn default_wgpu_like() -> Self {
+        Self::new(gpu::Capabilities {
+            max_buffer_size: 256 * 1024 * 1024,
+            max_texture_size_2d: 8192,
+            max_texture_size_3d: 2048,
+            max_bind_groups: 4,
+            max_color_attachments: 8,
+            compressed_bc: true,
+            compressed_astc: false,
+            load_op_dont_care: true,
+            transient_attachments: false,
+            native_subpasses: false,
+            framebuffer_fetch: false,
+        })
+    }
+
+    fn mobile_tbdr() -> Self {
+        Self::new(gpu::Capabilities {
+            max_buffer_size: 256 * 1024 * 1024,
+            max_texture_size_2d: 8192,
+            max_texture_size_3d: 2048,
+            max_bind_groups: 4,
+            max_color_attachments: 8,
+            compressed_bc: false,
+            compressed_astc: true,
+            load_op_dont_care: true,
+            transient_attachments: true,
+            native_subpasses: true,
+            framebuffer_fetch: true,
+        })
+    }
+}
+
+impl gpu::Device for FakeDevice {
+    fn id(&self) -> gfx::DeviceId {
+        self.id
+    }
+
+    fn capabilities(&self) -> gpu::Capabilities {
+        self.caps
+    }
+
+    fn supports_texture(&self, _format: gfx::Format, usage: gpu::TextureUsage) -> bool {
+        if usage.contains(gpu::TextureUsage::TRANSIENT) {
+            return self.caps.transient_attachments
+                && usage == (gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::TRANSIENT);
+        }
+        true
+    }
+
+    fn buffer(&self, size: u64, usage: gpu::BufferUsage) -> Result<gfx::Buffer> {
+        self.labeled_buffer("", size, usage)
+    }
+
+    fn labeled_buffer(
+        &self,
+        label: &str,
+        size: u64,
+        usage: gpu::BufferUsage,
+    ) -> Result<gfx::Buffer> {
+        self.created_buffers
+            .borrow_mut()
+            .push((label.to_owned(), size, usage));
+        Ok(gfx::Buffer::new(self.id, (label.to_owned(), size)))
+    }
+
+    fn upload_buffer(&self, _buffer: &gfx::Buffer, _offset: u64, _bytes: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn texture(&self, desc: gpu::TextureDesc) -> Result<gfx::Texture> {
+        self.labeled_texture("", desc)
+    }
+
+    fn labeled_texture(&self, label: &str, desc: gpu::TextureDesc) -> Result<gfx::Texture> {
+        self.created_textures
+            .borrow_mut()
+            .push((label.to_owned(), desc));
+        Ok(gfx::Texture::new(self.id, (label.to_owned(), desc)))
+    }
+
+    fn view_as(&self, _texture: &gfx::Texture, desc: gpu::ViewDesc) -> Result<gfx::TextureView> {
+        Ok(gfx::TextureView::new(self.id, desc))
+    }
+
+    fn upload_texture(&self, _texture: &gfx::Texture, _rgba: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn upload_texture_mip(
+        &self,
+        _texture: &gfx::Texture,
+        _mip_level: u32,
+        _array_layer: u32,
+        _width: u32,
+        _height: u32,
+        _bytes: &[u8],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn sampler(&self) -> Result<gfx::Sampler> {
+        Ok(gfx::Sampler::new(self.id, ()))
+    }
+
+    fn sampler_with(&self, _desc: gfx::SamplerDesc) -> Result<gfx::Sampler> {
+        Ok(gfx::Sampler::new(self.id, ()))
+    }
+
+    fn bind_group_layout(&self, entries: &[gpu::BindingLayoutEntry]) -> Result<gpu::BindGroupLayout> {
+        Ok(gpu::BindGroupLayout::new(self.id, entries.to_vec()))
+    }
+
+    fn bind_group(
+        &self,
+        _layout: &gpu::BindGroupLayout,
+        _entries: &[gpu::BindingEntry<'_>],
+    ) -> Result<gfx::Bindings> {
+        Ok(gfx::Bindings::new(self.id, ()))
+    }
+
+    fn graphics_pipeline(&self, _desc: &gpu::GraphicsPipelineDesc<'_>) -> Result<gfx::GraphicsPipeline> {
+        Ok(gfx::GraphicsPipeline::new(self.id, ()))
+    }
+
+    fn compute_pipeline(&self, _desc: &gpu::ComputePipelineDesc<'_>) -> Result<gpu::ComputePipeline> {
+        Ok(gpu::ComputePipeline::new(self.id, ()))
+    }
+
+    fn queue(&self) -> &dyn gpu::Queue {
+        &self.queue
+    }
+
+    fn surface(&mut self) -> &mut dyn gpu::Surface {
+        &mut self.surface
+    }
+
+    fn read_rgba<'a>(&'a self, _texture: &'a gfx::Texture) -> gfx::Readback<'a> {
+        Box::pin(async { Err(Error("unused in fake device".into())) })
+    }
+
+    fn read_buffer<'a>(
+        &'a self,
+        _buffer: &'a gfx::Buffer,
+        _range: Range<u64>,
+        _submission: gpu::SubmissionId,
+    ) -> gfx::Readback<'a> {
+        Box::pin(async { Err(Error("unused in fake device".into())) })
+    }
+}
+
+#[test]
+fn culls_unconsumed_passes_and_allocates_zero_physical_textures_for_them() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let mut executed = Vec::new();
+    let mut encoder = device.encoder();
+
+    {
+        let mut graph = cache.begin_frame::<Vec<&'static str>>();
+        let backbuffer_view = gfx::TextureView::new(device.id(), "backbuffer");
+        let backbuffer = graph.import_texture(
+            "Backbuffer",
+            None,
+            backbuffer_view,
+            RgTextureDesc::d2(128, 128, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        let dead_rt = graph.create_texture("DeadRT", RgTextureDesc::d2(512, 512, gfx::Format::Rgba16Float));
+        let alive_rt = graph.create_texture("AliveRT", RgTextureDesc::d2(128, 128, gfx::Format::Rgba16Float));
+
+        // Dead branch: nobody reads DeadRT
+        {
+            let mut p = graph.add_raster_pass("DeadPass");
+            p.use_color_target(0, dead_rt, AttachmentAccess::WriteClear([0.0; 4]));
+            p.execute(|ctx| {
+                ctx.env_mut().push("DeadPass");
+                Ok(())
+            });
+        }
+        // Alive producer
+        {
+            let mut p = graph.add_raster_pass("ScenePass");
+            p.use_color_target(0, alive_rt, AttachmentAccess::WriteClear([0.0; 4]));
+            p.execute(|ctx| {
+                ctx.env_mut().push("ScenePass");
+                Ok(())
+            });
+        }
+        // Output consumer
+        {
+            let mut p = graph.add_raster_pass("PresentPass");
+            let _r = p.read_texture(alive_rt, ResourceStateFlags::SHADER_READ_PS);
+            p.use_color_target(0, backbuffer, AttachmentAccess::WriteOverwrite);
+            p.execute(|ctx| {
+                ctx.env_mut().push("PresentPass");
+                Ok(())
+            });
+        }
+
+        let outputs = graph
+            .compile_and_execute(&device, &mut encoder, &mut executed)
+            .unwrap();
+        assert_eq!(outputs.executed_pass_count(), 2);
+    }
+
+    assert_eq!(executed, vec!["ScenePass", "PresentPass"]);
+    // DeadRT (512x512) must never be allocated physically!
+    let created = device.created_textures.borrow();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].1.size, [128, 128, 1]);
+}
+
+#[test]
+fn merges_adjacent_same_rt_raster_passes_and_breaks_on_snapshot_read_or_clear() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let mut encoder = device.encoder();
+    let mut env = ();
+
+    {
+        let mut graph = cache.begin_frame::<()>();
+        let out_view = gfx::TextureView::new(device.id(), "out");
+        let out = graph.import_texture(
+            "Output",
+            None,
+            out_view,
+            RgTextureDesc::d2(128, 128, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        let color = graph.create_texture("SceneColor", RgTextureDesc::d2(128, 128, gfx::Format::Rgba16Float));
+        let depth = graph.create_texture("SceneDepth", RgTextureDesc::d2(128, 128, gfx::Format::Depth32Float));
+
+        // 3 consecutive passes targeting the exact same (color, depth) with no Clear on 2nd/3rd
+        {
+            let mut p = graph.add_raster_pass("ForwardOpaque");
+            p.use_color_target(0, color, AttachmentAccess::WriteClear([0.0; 4]));
+            p.use_depth_stencil(depth, AttachmentAccess::WriteClear(1.0));
+            p.execute(|_| Ok(()));
+        }
+        {
+            let mut p = graph.add_raster_pass("Skybox");
+            p.use_color_target(0, color, AttachmentAccess::ReadModifyWrite);
+            p.use_depth_readonly(depth);
+            p.execute(|_| Ok(()));
+        }
+        {
+            let mut p = graph.add_raster_pass("Transparent");
+            p.use_color_target(0, color, AttachmentAccess::ReadModifyWrite);
+            p.use_depth_readonly(depth);
+            p.execute(|_| Ok(()));
+        }
+        // ToneMap samples color -> breaks RP; depth is no longer used -> depth StoreOp::Discard!
+        {
+            let mut p = graph.add_raster_pass("ToneMap");
+            let _c = p.read_texture(color, ResourceStateFlags::SHADER_READ_PS);
+            p.use_color_target(0, out, AttachmentAccess::WriteOverwrite);
+            p.execute(|_| Ok(()));
+        }
+
+        let outputs = graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+        assert_eq!(outputs.executed_pass_count(), 4);
+        // ForwardOpaque + Skybox + Transparent merge into 1 RP + ToneMap = 2 native RenderPasses!
+        assert_eq!(outputs.render_pass_group_count(), 2);
+    }
+
+    let commands = encoder.finish().into_commands(device.id()).unwrap();
+    assert_eq!(commands.len(), 2);
+    if let gpu::Command::Render { colors, depth, .. } = &commands[0] {
+        assert_eq!(colors[0].load, gpu::LoadOp::Clear([0.0; 4]));
+        assert_eq!(colors[0].store, gpu::StoreOp::Store);
+        assert_eq!(
+            depth.as_ref().unwrap().ops,
+            Some((gpu::LoadOp::Clear(1.0), gpu::StoreOp::Discard))
+        );
+    } else {
+        panic!("expected first command to be merged RenderPass");
+    }
+    if let gpu::Command::Render { colors, .. } = &commands[1] {
+        assert_eq!(colors[0].load, gpu::LoadOp::DontCare);
+        assert_eq!(colors[0].store, gpu::StoreOp::Store);
+    } else {
+        panic!("expected second command to be ToneMap RenderPass");
+    }
+}
+
+#[test]
+fn derives_memoryless_and_msaa_resolve_discard_on_mobile_tbdr() {
+    let device = FakeDevice::mobile_tbdr();
+    let mut cache = RenderGraphCache::default();
+    let mut encoder = device.encoder();
+    let mut env = ();
+
+    {
+        let mut graph = cache.begin_frame::<()>();
+        let out_view = gfx::TextureView::new(device.id(), "out");
+        let out = graph.import_texture(
+            "Output",
+            None,
+            out_view,
+            RgTextureDesc::d2(256, 256, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        let msaa_color = graph.create_texture(
+            "MsaaColor",
+            RgTextureDesc::d2(256, 256, gfx::Format::Rgba8).with_samples(4),
+        );
+        let depth = graph.create_texture(
+            "PreviewDepth",
+            RgTextureDesc::d2(256, 256, gfx::Format::Depth32Float).with_samples(4),
+        );
+
+        let mut p = graph.add_raster_pass("MsaaForward");
+        p.use_color_target_resolve(0, msaa_color, out, AttachmentAccess::WriteClear([0.1; 4]));
+        p.use_depth_stencil(depth, AttachmentAccess::WriteClear(1.0));
+        p.execute(|_| Ok(()));
+
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+    }
+
+    // Both msaa_color and depth are enclosed in 1 RP, Clear + Discard, attachment-only -> Memoryless!
+    let created = device.created_textures.borrow();
+    assert_eq!(created.len(), 2);
+    for (_, desc) in created.iter() {
+        assert_eq!(
+            desc.usage,
+            gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::TRANSIENT
+        );
+    }
+    let commands = encoder.finish().into_commands(device.id()).unwrap();
+    if let gpu::Command::Render { colors, depth, .. } = &commands[0] {
+        assert_eq!(colors[0].store, gpu::StoreOp::Discard);
+        assert!(colors[0].resolve.is_some());
+        assert_eq!(
+            depth.as_ref().unwrap().ops,
+            Some((gpu::LoadOp::Clear(1.0), gpu::StoreOp::Discard))
+        );
+    } else {
+        panic!("expected RenderPass");
+    }
+}
+
+#[test]
+fn subpass_and_framebuffer_fetch_merge_on_native_and_auto_lower_on_wgpu() {
+    // Case 1: Native TBDR (native_subpasses = true, framebuffer_fetch = true)
+    {
+        let device = FakeDevice::mobile_tbdr();
+        let mut cache = RenderGraphCache::default();
+        let mut encoder = device.encoder();
+        let mut env = ();
+
+        let mut graph = cache.begin_frame::<()>();
+        let out = graph.import_texture(
+            "Out",
+            None,
+            gfx::TextureView::new(device.id(), "out"),
+            RgTextureDesc::d2(128, 128, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        let gbuffer = graph.create_texture("GBuffer", RgTextureDesc::d2(128, 128, gfx::Format::Rgba8));
+        let hdr = graph.create_texture("Hdr", RgTextureDesc::d2(128, 128, gfx::Format::Rgba16Float));
+
+        {
+            let mut p = graph.add_raster_pass("GBufferPass");
+            p.use_color_target(0, gbuffer, AttachmentAccess::WriteClear([0.0; 4]));
+            p.execute(|_| Ok(()));
+        }
+        {
+            let mut p = graph.add_raster_pass("SubpassLighting");
+            let _in_gb = p.read_input_attachment(gbuffer);
+            p.use_color_target(0, hdr, AttachmentAccess::WriteOverwrite);
+            p.execute(|_| Ok(()));
+        }
+        {
+            let mut p = graph.add_raster_pass("InPlaceFetchFog");
+            let (_r, _w) = p.use_color_target_fetch(0, hdr, FetchKind::SingleLayer);
+            p.execute(|_| Ok(()));
+        }
+        {
+            let mut p = graph.add_raster_pass("Present");
+            let _r = p.read_texture(hdr, ResourceStateFlags::SHADER_READ_PS);
+            p.use_color_target(0, out, AttachmentAccess::WriteOverwrite);
+            p.execute(|_| Ok(()));
+        }
+
+        let outputs = graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+        // GBufferPass (subpass 0) + SubpassLighting (subpass 1) share 1 RP group!
+        assert!(cache.textures[gbuffer.index() as usize].is_memoryless);
+        assert!(cache.rp_groups[0].subpasses.len() >= 2);
+        assert!(!cache.rp_groups[0].lowered_from_subpass);
+        assert_eq!(outputs.executed_pass_count(), 4);
+    }
+
+    // Case 2: wgpu (native_subpasses = false, framebuffer_fetch = false) -> auto lowers SingleLayer + Subpass!
+    {
+        let device = FakeDevice::default_wgpu_like();
+        let mut cache = RenderGraphCache::default();
+        let mut encoder = device.encoder();
+        let mut env = ();
+
+        let mut graph = cache.begin_frame::<()>();
+        let out = graph.import_texture(
+            "Out",
+            None,
+            gfx::TextureView::new(device.id(), "out"),
+            RgTextureDesc::d2(128, 128, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        let gbuffer = graph.create_texture("GBuffer", RgTextureDesc::d2(128, 128, gfx::Format::Rgba8));
+        let hdr = graph.create_texture("Hdr", RgTextureDesc::d2(128, 128, gfx::Format::Rgba16Float));
+
+        {
+            let mut p = graph.add_raster_pass("GBufferPass");
+            p.use_color_target(0, gbuffer, AttachmentAccess::WriteClear([0.0; 4]));
+            p.execute(|_| Ok(()));
+        }
+        {
+            let mut p = graph.add_raster_pass("SubpassLighting");
+            let in_gb = p.read_input_attachment(gbuffer);
+            p.use_color_target(0, hdr, AttachmentAccess::WriteOverwrite);
+            p.execute(move |ctx| {
+                // Must resolve valid SRV view even after lowering!
+                let _ = ctx.texture_srv(in_gb)?;
+                Ok(())
+            });
+        }
+        {
+            let mut p = graph.add_raster_pass("InPlaceFetchFog");
+            let (hdr_read, _w) = p.use_color_target_fetch(0, hdr, FetchKind::SingleLayer);
+            p.execute(move |ctx| {
+                // SingleLayer Fetch lowers to reading prior `hdr` while writing ping-pong `hdr_fetch_pp`!
+                let _ = ctx.texture_srv(hdr_read)?;
+                Ok(())
+            });
+        }
+        {
+            let mut p = graph.add_raster_pass("Present");
+            let r = p.read_texture(hdr, ResourceStateFlags::SHADER_READ_PS);
+            p.use_color_target(0, out, AttachmentAccess::WriteOverwrite);
+            p.execute(move |ctx| {
+                let _ = ctx.texture_srv(r)?;
+                Ok(())
+            });
+        }
+
+        let outputs = graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+        assert_eq!(outputs.executed_pass_count(), 4);
+        // GBuffer was split across physical RPs -> cannot be memoryless, must have SAMPLED!
+        assert!(!cache.textures[gbuffer.index() as usize].is_memoryless);
+        assert!(
+            cache.textures[gbuffer.index() as usize]
+                .deduced_usage()
+                .contains(gpu::TextureUsage::SAMPLED)
+        );
+        assert!(cache.rp_groups.iter().any(|g| g.lowered_from_subpass));
+        // Ping-pong node created for SingleLayer fetch
+        assert!(cache.textures.iter().any(|t| t.ping_pong_source.is_some()));
+    }
+
+    // Case 3: OrderedOverlap on wgpu (framebuffer_fetch = false) must explicitly error!
+    {
+        let device = FakeDevice::default_wgpu_like();
+        let mut cache = RenderGraphCache::default();
+        let mut encoder = device.encoder();
+        let mut env = ();
+        let mut graph = cache.begin_frame::<()>();
+        let out = graph.import_texture(
+            "Out",
+            None,
+            gfx::TextureView::new(device.id(), "out"),
+            RgTextureDesc::d2(64, 64, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        let mut p = graph.add_raster_pass("OverlapBlend");
+        p.use_color_target_fetch(0, out, FetchKind::OrderedOverlap);
+        p.execute(|_| Ok(()));
+        let err = graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .err()
+            .expect("OrderedOverlap must fail without framebuffer_fetch");
+        assert!(err.0.contains("OrderedOverlap"));
+    }
+}
+
+#[test]
+fn state_machine_handles_mip_chain_lookahead_read_merge_and_uav_overlap() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let mut encoder = device.encoder();
+    let mut env = ();
+
+    {
+        let mut graph = cache.begin_frame::<()>();
+        let mips = graph.create_texture(
+            "MipPyramid",
+            RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float).with_mips(3),
+        );
+        let buf = graph.create_buffer("WorkBuf", RgBufferDesc::new(512));
+
+        // Pass 0 writes mip 0 and UAV buffer
+        {
+            let mut p = graph.add_compute_pass("SeedMip0");
+            p.never_cull();
+            p.write_texture_subresource(
+                mips,
+                SubresourceRange::mip(0),
+                ResourceStateFlags::STORAGE_WRITE_CS,
+            );
+            p.write_buffer(buf, ResourceStateFlags::STORAGE_WRITE_CS);
+            p.execute(|_| Ok(()));
+        }
+        // Pass 1 reads mip 0 and writes mip 1 in the SAME pass (legal!) + writes UAV buffer (needs UAV barrier)
+        {
+            let mut p = graph.add_compute_pass("Downsample0To1");
+            p.never_cull();
+            let r0 = p.read_texture_subresource(
+                mips,
+                SubresourceRange::mip(0),
+                ResourceStateFlags::SHADER_READ_CS,
+            );
+            let w1 = p.write_texture_subresource(
+                mips,
+                SubresourceRange::mip(1),
+                ResourceStateFlags::STORAGE_WRITE_CS,
+            );
+            p.write_buffer(buf, ResourceStateFlags::STORAGE_WRITE_CS);
+            p.execute(move |ctx| {
+                let _ = ctx.texture_srv(r0)?;
+                let _ = ctx.texture_uav(w1)?;
+                Ok(())
+            });
+        }
+        // Pass 2 writes UAV buffer WITH AllowUavOverlap (no UAV barrier!)
+        {
+            let mut p = graph.add_compute_pass("OverlapUavWrite");
+            p.never_cull().allow_uav_overlap();
+            p.write_buffer(buf, ResourceStateFlags::STORAGE_WRITE_CS);
+            p.execute(|_| Ok(()));
+        }
+        // Pass 3 reads mip 1 in PS, Pass 4 reads mip 1 in CS -> Look-Ahead merges into 1 transition!
+        {
+            let mut p = graph.add_raster_pass("ReadMip1Ps");
+            p.never_cull();
+            p.read_texture_subresource(
+                mips,
+                SubresourceRange::mip(1),
+                ResourceStateFlags::SHADER_READ_PS,
+            );
+            p.execute(|_| Ok(()));
+        }
+        {
+            let mut p = graph.add_compute_pass("ReadMip1Cs");
+            p.never_cull();
+            p.read_texture_subresource(
+                mips,
+                SubresourceRange::mip(1),
+                ResourceStateFlags::SHADER_READ_CS,
+            );
+            p.execute(|_| Ok(()));
+        }
+
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+    }
+
+    // Pass 1 must have a UAV barrier for `buf`, Pass 2 must NOT!
+    let uav_pass1 = cache
+        .barriers
+        .iter()
+        .any(|b| b.pass_id == 1 && b.kind == BarrierKind::Uav);
+    let uav_pass2 = cache
+        .barriers
+        .iter()
+        .any(|b| b.pass_id == 2 && b.kind == BarrierKind::Uav);
+    assert!(uav_pass1, "expected UAV barrier on pass 1");
+    assert!(!uav_pass2, "AllowUavOverlap should suppress UAV barrier on pass 2");
+
+    // Look-Ahead read promotion: Pass 3 transitions mip 1 to SHADER_READ_PS | SHADER_READ_CS, Pass 4 needs 0 barriers!
+    let pass3_mip1 = cache.barriers.iter().find(|b| {
+        b.pass_id == 3 && matches!(b.resource, ResourceRef::Texture(_)) && b.subresource == SubresourceRange::mip(1)
+    });
+    assert!(
+        pass3_mip1.is_some_and(|b| {
+            b.new_state
+                .contains(ResourceStateFlags::SHADER_READ_PS | ResourceStateFlags::SHADER_READ_CS)
+        }),
+        "expected Look-Ahead combined read state on pass 3"
+    );
+    let pass4_mip1 = cache.barriers.iter().find(|b| {
+        b.pass_id == 4 && matches!(b.resource, ResourceRef::Texture(_))
+    });
+    assert!(pass4_mip1.is_none(), "pass 4 should need zero transition barriers");
+}
+
+#[test]
+fn transient_pool_reuses_non_overlapping_textures_and_suballocates_buffer_slices() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let mut encoder = device.encoder();
+    let mut slices: Vec<(u64, u64)> = Vec::new();
+
+    {
+        let mut graph = cache.begin_frame::<Vec<(u64, u64)>>();
+        let out = graph.import_texture(
+            "Out",
+            None,
+            gfx::TextureView::new(device.id(), "out"),
+            RgTextureDesc::d2(128, 128, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        // Chain A -> B -> C -> Out: A is dead after Pass 1, so C can reuse A's physical texture!
+        let a = graph.create_texture("A", RgTextureDesc::d2(128, 128, gfx::Format::Rgba16Float));
+        let b = graph.create_texture("B", RgTextureDesc::d2(128, 128, gfx::Format::Rgba16Float));
+        let c = graph.create_texture("C", RgTextureDesc::d2(128, 128, gfx::Format::Rgba16Float));
+
+        // Two overlapping transient buffers should sub-allocate distinct offsets from one backing slab!
+        let buf1 = graph.create_buffer("Buf1", RgBufferDesc::new(256));
+        let buf2 = graph.create_buffer("Buf2", RgBufferDesc::new(512));
+
+        {
+            let mut p = graph.add_raster_pass("Pass0");
+            p.use_color_target(0, a, AttachmentAccess::WriteOverwrite);
+            let w1 = p.write_buffer(buf1, ResourceStateFlags::STORAGE_WRITE_CS);
+            let w2 = p.write_buffer(buf2, ResourceStateFlags::STORAGE_WRITE_CS);
+            p.execute(move |ctx| {
+                let s1 = ctx.buffer_write(w1)?;
+                let s2 = ctx.buffer_write(w2)?;
+                assert!(s1.buffer.same_resource(&s2.buffer));
+                assert_ne!(s1.offset, s2.offset);
+                let (o1, l1) = (s1.offset, s1.size);
+                let (o2, l2) = (s2.offset, s2.size);
+                ctx.env_mut().push((o1, l1));
+                ctx.env_mut().push((o2, l2));
+                Ok(())
+            });
+        }
+        {
+            let mut p = graph.add_raster_pass("Pass1");
+            let _ra = p.read_texture(a, ResourceStateFlags::SHADER_READ_PS);
+            let _rb1 = p.read_buffer(buf1, ResourceStateFlags::SHADER_READ_CS);
+            let _rb2 = p.read_buffer(buf2, ResourceStateFlags::SHADER_READ_CS);
+            p.use_color_target(0, b, AttachmentAccess::WriteOverwrite);
+            p.execute(|_| Ok(()));
+        }
+        {
+            let mut p = graph.add_raster_pass("Pass2");
+            let _rb = p.read_texture(b, ResourceStateFlags::SHADER_READ_PS);
+            p.use_color_target(0, c, AttachmentAccess::WriteOverwrite);
+            p.execute(|_| Ok(()));
+        }
+        {
+            let mut p = graph.add_raster_pass("Pass3");
+            let _rc = p.read_texture(c, ResourceStateFlags::SHADER_READ_PS);
+            p.use_color_target(0, out, AttachmentAccess::WriteOverwrite);
+            p.execute(|_| Ok(()));
+        }
+
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut slices)
+            .unwrap();
+    }
+
+    assert_eq!(slices.len(), 2);
+    // 3 logical Rgba16Float textures (A, B, C) must reuse down to only 2 physical textures!
+    assert_eq!(device.created_textures.borrow().len(), 2);
+    assert_eq!(
+        cache.textures[1].pool_slot_id,
+        cache.textures[3].pool_slot_id
+    );
+    assert!(cache.textures[1].pool_slot_id.is_some());
+    // 2 transient buffers sub-allocated from 1 backing slab!
+    assert_eq!(device.created_buffers.borrow().len(), 1);
+
+    // Idle GC drops unused slots after max_idle_frames empty frames.
+    for _ in 0..3 {
+        let mut enc = device.encoder();
+        let mut empty_env = Vec::new();
+        let graph = cache.begin_frame::<Vec<(u64, u64)>>();
+        graph
+            .compile_and_execute(&device, &mut enc, &mut empty_env)
+            .unwrap();
+        cache.commit_frame_submission(2);
+    }
+    assert!(cache.allocator.debug_slot_records().is_empty());
+}
+
+#[test]
+fn depth_stencil_dual_aspect_split_and_refold_produces_independent_barriers() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let mut encoder = device.encoder();
+    let mut env = ();
+
+    {
+        let mut graph = cache.begin_frame::<()>();
+        let ds = graph.create_texture(
+            "DepthStencil",
+            RgTextureDesc::d2(64, 64, gfx::Format::Depth32Float),
+        );
+        // Pass 0 writes whole DepthStencil
+        {
+            let mut p = graph.add_raster_pass("PreDepth");
+            p.never_cull();
+            p.use_depth_stencil(ds, AttachmentAccess::WriteClear(1.0));
+            p.execute(|_| Ok(()));
+        }
+        // Pass 1 reads Depth aspect while writing Stencil aspect independently (no conflict!)
+        {
+            let mut p = graph.add_raster_pass("DecalStencil");
+            p.never_cull();
+            p.read_texture_subresource(
+                ds,
+                SubresourceRange::depth_only(),
+                ResourceStateFlags::DEPTH_STENCIL_READ | ResourceStateFlags::SHADER_READ_PS,
+            );
+            p.write_texture_subresource(
+                ds,
+                SubresourceRange::stencil_only(),
+                ResourceStateFlags::DEPTH_STENCIL_WRITE,
+            );
+            p.execute(|_| Ok(()));
+        }
+        // Pass 2 reads whole resource -> re-folds back to Whole state
+        {
+            let mut p = graph.add_compute_pass("SampleWhole");
+            p.never_cull();
+            p.read_texture(ds, ResourceStateFlags::SHADER_READ_CS);
+            p.execute(|_| Ok(()));
+        }
+
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+    }
+
+    assert!(cache.barriers.iter().any(|b| {
+        b.pass_id == 1 && b.subresource.aspect == RgTextureAspect::Depth
+    }));
+}
+
+#[test]
+fn strict_validation_rejects_cross_pass_token_and_same_pass_conflict_and_immediate_mode_matches() {
+    let device = FakeDevice::default_wgpu_like();
+
+    // 1. Cross-pass token misuse rejected
+    {
+        let mut cache = RenderGraphCache::default();
+        cache.strict_validation = true;
+        let mut encoder = device.encoder();
+        let mut env = ();
+        let mut graph = cache.begin_frame::<()>();
+        let tex = graph.create_texture("T", RgTextureDesc::d2(32, 32, gfx::Format::Rgba8));
+        let mut p0 = graph.add_raster_pass("P0");
+        p0.never_cull();
+        p0.use_color_target(0, tex, AttachmentAccess::WriteOverwrite);
+        p0.execute(|_| Ok(()));
+
+        let mut p1 = graph.add_compute_pass("P1");
+        p1.never_cull();
+        let p1_token = p1.read_texture(tex, ResourceStateFlags::SHADER_READ_CS);
+        p1.execute(|_| Ok(()));
+
+        let mut p2 = graph.add_compute_pass("P2");
+        p2.never_cull();
+        // Deliberately misuse p1_token inside P2!
+        p2.execute(move |ctx| {
+            let _ = ctx.texture_srv(p1_token)?;
+            Ok(())
+        });
+
+        let err = graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .err()
+            .expect("cross-pass token misuse must fail");
+        assert!(err.0.contains("cannot be used inside pass"));
+    }
+
+    // 2. Same-pass overlapping read+write conflict rejected
+    {
+        let mut cache = RenderGraphCache::default();
+        cache.strict_validation = true;
+        let mut encoder = device.encoder();
+        let mut env = ();
+        let mut graph = cache.begin_frame::<()>();
+        let tex = graph.create_texture("Conflict", RgTextureDesc::d2(32, 32, gfx::Format::Rgba8));
+        let mut p0 = graph.add_raster_pass("Init");
+        p0.use_color_target(0, tex, AttachmentAccess::WriteClear([0.0; 4]));
+        p0.execute(|_| Ok(()));
+
+        let mut p1 = graph.add_raster_pass("Bad");
+        p1.never_cull();
+        p1.read_texture(tex, ResourceStateFlags::SHADER_READ_PS);
+        p1.use_color_target(0, tex, AttachmentAccess::ReadModifyWrite);
+        p1.execute(|_| Ok(()));
+
+        let err = graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .err()
+            .expect("same-pass read+write conflict must fail");
+        assert!(err.0.contains("conflict") || err.0.contains("COLOR_ATTACHMENT_WRITE"));
+    }
+
+    // 3. ImmediateMode executes passes directly without merging and matches execution order
+    {
+        let mut cache = RenderGraphCache::default();
+        cache.immediate_mode = true;
+        let mut encoder = device.encoder();
+        let mut order = Vec::new();
+        let mut graph = cache.begin_frame::<Vec<&'static str>>();
+        let rt = graph.create_texture("ImmRt", RgTextureDesc::d2(64, 64, gfx::Format::Rgba8));
+        let mut p0 = graph.add_raster_pass("Imm0");
+        p0.never_cull();
+        p0.use_color_target(0, rt, AttachmentAccess::WriteClear([0.0; 4]));
+        p0.execute(|ctx| {
+            ctx.env_mut().push("Imm0");
+            Ok(())
+        });
+        let mut p1 = graph.add_raster_pass("Imm1");
+        p1.never_cull();
+        p1.use_color_target(0, rt, AttachmentAccess::ReadModifyWrite);
+        p1.execute(|ctx| {
+            ctx.env_mut().push("Imm1");
+            Ok(())
+        });
+        let outputs = graph
+            .compile_and_execute(&device, &mut encoder, &mut order)
+            .unwrap();
+        assert_eq!(order, vec!["Imm0", "Imm1"]);
+        // Immediate mode keeps passes unmerged (2 individual RenderPasses)
+        assert_eq!(outputs.render_pass_group_count(), 2);
+    }
+}

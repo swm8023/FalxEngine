@@ -457,6 +457,10 @@ impl CommandEncoder {
 pub struct RenderPass<'a>(&'a mut Vec<RenderCommand>);
 
 impl RenderPass<'_> {
+    pub fn reborrow(&mut self) -> RenderPass<'_> {
+        RenderPass(self.0)
+    }
+
     pub fn set_pipeline(&mut self, pipeline: &GraphicsPipeline) {
         self.0.push(RenderCommand::Pipeline(pipeline.clone()));
     }
@@ -497,6 +501,10 @@ impl RenderPass<'_> {
 pub struct ComputePass<'a>(&'a mut Vec<ComputeCommand>);
 
 impl ComputePass<'_> {
+    pub fn reborrow(&mut self) -> ComputePass<'_> {
+        ComputePass(self.0)
+    }
+
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
         self.0.push(ComputeCommand::Pipeline(pipeline.clone()));
     }

@@ -1,4 +1,7 @@
+pub mod allocator;
+pub mod barrier;
 pub mod blackboard;
+pub mod compile;
 pub mod execute;
 pub mod handle;
 pub mod history;
@@ -6,6 +9,10 @@ pub(crate) mod legacy;
 pub mod params;
 pub mod pass;
 pub mod resource;
+#[cfg(test)]
+mod tests;
+
+pub use allocator::{PoolSlotRecord, PooledResourceAllocator, RgTransientAllocator};
 
 pub use blackboard::{Blackboard, FromBlackboard, RgBlackboardParam, RgDepthProvider, RgFromBlackboard};
 pub use execute::{PassContext, RgOutputs};
@@ -54,10 +61,13 @@ pub struct RenderGraphCache {
     pub(crate) scope_stack: Vec<u16>,
     pub(crate) blackboard: Blackboard,
     pub(crate) history: HistoryRegistry,
+    pub(crate) allocator: PooledResourceAllocator,
     pub(crate) bind_cache: FrameBindGroupCache,
     pub(crate) collector: NameBindCollector,
     pub(crate) generation: u16,
     pub(crate) frame_index: u64,
+    pub(crate) last_logical_memory_bytes: u64,
+    pub(crate) last_physical_memory_bytes: u64,
     pub strict_validation: bool,
     pub immediate_mode: bool,
 }
@@ -80,10 +90,13 @@ impl Default for RenderGraphCache {
             scope_stack: Vec::new(),
             blackboard: Blackboard::default(),
             history: HistoryRegistry::default(),
+            allocator: PooledResourceAllocator::default(),
             bind_cache: FrameBindGroupCache::default(),
             collector: NameBindCollector::default(),
             generation: 0,
             frame_index: 0,
+            last_logical_memory_bytes: 0,
+            last_physical_memory_bytes: 0,
             strict_validation: cfg!(debug_assertions),
             immediate_mode: false,
         }
@@ -103,8 +116,36 @@ impl RenderGraphCache {
         self.history.allocate_slot(mode)
     }
 
+    /// Commits staged history updates after GPU queue submission succeeds and runs idle pool GC.
+    pub fn commit_frame_submission(&mut self, max_idle_frames: u32) {
+        let retired = self.history.commit_staged();
+        for old in retired {
+            let usage = old.desc.extra_usage
+                | gpu::TextureUsage::RENDER_ATTACHMENT
+                | gpu::TextureUsage::SAMPLED;
+            self.allocator
+                .return_retired_texture(old.desc, usage, old.texture, old.view);
+        }
+        self.allocator.end_frame_gc(max_idle_frames);
+    }
+
+    /// Discards staged history updates when frame submission fails.
+    pub fn rollback_frame_submission(&mut self) {
+        self.history.discard_staged();
+    }
+
+    pub fn transient_pool_bytes(&self) -> u64 {
+        self.allocator
+            .debug_slot_records()
+            .iter()
+            .filter(|s| !s.is_memoryless)
+            .map(|s| s.capacity_bytes)
+            .sum()
+    }
+
     pub fn reset_device_resources(&mut self) {
         self.history.clear_all_textures();
+        self.allocator.clear_device();
         self.bind_cache.clear();
     }
 
@@ -648,6 +689,12 @@ mod core_model_tests {
 
         // Reflection scope's SceneTextures must not leak to root or sibling views.
         assert!(graph.blackboard().get::<SceneTextures>().is_none());
+        assert_eq!(graph.blackboard().get::<u32>().copied(), Some(42));
+        let _ = core_model_tests::SceneTextures {
+            depth: RgHandle::new(0, 1),
+            albedo: RgHandle::new(0, 1),
+        }
+        .albedo;
 
         graph.with_scope("MainView", |g| {
             let depth = g.create_texture("MainDepth", RgTextureDesc::d2(256, 256, gfx::Format::Depth32Float));
