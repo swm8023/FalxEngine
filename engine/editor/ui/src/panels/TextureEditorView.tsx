@@ -1,116 +1,114 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { create } from "zustand";
 import { useEditorStore } from "@/core/editorStore";
 import { useConsoleStore } from "@/core/consoleStore";
-import type { TextureInspection } from "@/core/types";
+import type { TextureInspection, TexturePlatform } from "@/core/types";
+
+type Channel = "rgba" | "rgb" | "r" | "g" | "b" | "a";
 
 interface TextureEditorState {
-  platform: "web" | "pc" | "android";
-  channel: "rgba" | "r" | "g" | "b" | "a";
-  mipLevel: number;
+  platform: TexturePlatform;
   inspection: TextureInspection | null;
+  error: string;
   revision: number;
-  setPlatform: (p: "web" | "pc" | "android") => void;
-  setChannel: (c: "rgba" | "r" | "g" | "b" | "a") => void;
-  setMipLevel: (m: number) => void;
-  setInspection: (insp: TextureInspection | null) => void;
+  setPlatform: (platform: TexturePlatform) => void;
   bumpRevision: () => void;
 }
 
+const emptyPreview = { inspection: null, error: "" };
 export const useTextureEditorStore = create<TextureEditorState>((set) => ({
+  ...emptyPreview,
   platform: "web",
-  channel: "rgba",
-  mipLevel: 0,
-  inspection: null,
   revision: 0,
-  setPlatform: (platform) => set({ platform, mipLevel: 0 }),
-  setChannel: (channel) => set({ channel }),
-  setMipLevel: (mipLevel) => set({ mipLevel }),
-  setInspection: (inspection) => set({ inspection }),
-  bumpRevision: () => set((s) => ({ revision: s.revision + 1 })),
+  setPlatform: (platform) => set(s => s.platform === platform ? s : { platform, ...emptyPreview }),
+  bumpRevision: () => set((s) => ({ revision: s.revision + 1, ...emptyPreview })),
 }));
+
+function formatSize(bytes: number): string {
+  return bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(2)} MiB` : `${(bytes / 1024).toFixed(1)} KiB`;
+}
+
+function drawMip(canvas: HTMLCanvasElement, inspection: TextureInspection, channel: Channel) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const src = inspection.preview_rgba;
+  if (channel === "rgba" && src.buffer instanceof ArrayBuffer) {
+    const view = new Uint8ClampedArray(src.buffer, src.byteOffset, src.byteLength);
+    ctx.putImageData(new ImageData(view, canvas.width, canvas.height), 0, 0);
+    return;
+  }
+  const img = ctx.createImageData(canvas.width, canvas.height);
+  const dst = img.data;
+  if (channel === "rgba" || channel === "rgb") {
+    dst.set(src);
+    if (channel === "rgb") {
+      for (let i = 3; i < dst.length; i += 4) dst[i] = 255;
+    }
+  } else {
+    const component = "rgba".indexOf(channel);
+    for (let i = 0; i < dst.length; i += 4) {
+      dst[i] = dst[i + 1] = dst[i + 2] = src[i + component];
+      dst[i + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
 
 export const TextureEditorView: React.FC<{ uid: string }> = ({ uid }) => {
   const bridge = useEditorStore((s) => s.bridge);
   const pushLog = useConsoleStore((s) => s.push);
-  const { platform, channel, mipLevel, inspection, revision, setPlatform, setChannel, setMipLevel, setInspection } =
-    useTextureEditorStore();
+  const { platform, inspection, error, revision, setPlatform, bumpRevision } = useTextureEditorStore();
+  const [channel, setChannel] = useState<Channel>("rgba");
+  const [mipLevel, setMipLevel] = useState(0);
+  const [zoom, setZoom] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const current = inspection?.uid === uid ? inspection : null;
+
+  // Drop the decoded pixel buffer on tab close. The compressed chain stays resident.
+  useLayoutEffect(() => () => useTextureEditorStore.setState(emptyPreview), []);
 
   useEffect(() => {
     if (!bridge || !uid) return;
     let active = true;
-    void bridge
-      .inspectTexture(uid, platform, mipLevel)
-      .then((insp) => {
-        if (active) setInspection(insp);
-      })
-      .catch((err) => {
-        if (active) pushLog(`加载贴图预览失败: ${(err as Error).message}`, "error");
-      });
-    return () => {
-      active = false;
-    };
-  }, [bridge, uid, platform, mipLevel, revision, setInspection, pushLog]);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !inspection) return;
-    const w = inspection.preview_width;
-    const h = inspection.preview_height;
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const img = ctx.createImageData(w, h);
-    const src = inspection.preview_rgba;
-    for (let i = 0; i < w * h; i++) {
-      const r = src[i * 4];
-      const g = src[i * 4 + 1];
-      const b = src[i * 4 + 2];
-      const a = src[i * 4 + 3];
-      if (channel === "r") {
-        img.data[i * 4] = r; img.data[i * 4 + 1] = r; img.data[i * 4 + 2] = r; img.data[i * 4 + 3] = 255;
-      } else if (channel === "g") {
-        img.data[i * 4] = g; img.data[i * 4 + 1] = g; img.data[i * 4 + 2] = g; img.data[i * 4 + 3] = 255;
-      } else if (channel === "b") {
-        img.data[i * 4] = b; img.data[i * 4 + 1] = b; img.data[i * 4 + 2] = b; img.data[i * 4 + 3] = 255;
-      } else if (channel === "a") {
-        img.data[i * 4] = a; img.data[i * 4 + 1] = a; img.data[i * 4 + 2] = a; img.data[i * 4 + 3] = 255;
-      } else {
-        img.data[i * 4] = r; img.data[i * 4 + 1] = g; img.data[i * 4 + 2] = b; img.data[i * 4 + 3] = a;
+    async function load() {
+      // A superseded effect (including the StrictMode probe) need not decode a large mip.
+      await Promise.resolve();
+      if (!active || !bridge) return;
+      try {
+        const result = await bridge.inspectTexture(uid, platform, mipLevel);
+        if (active) useTextureEditorStore.setState({ inspection: result, error: "" });
+      } catch (err) {
+        if (!active) return;
+        const message = (err as Error).message;
+        useTextureEditorStore.setState({ inspection: null, error: message });
+        pushLog(`加载贴图预览失败: ${message}`, "error");
       }
     }
-    ctx.putImageData(img, 0, 0);
-  }, [inspection, channel]);
+    void load();
+    return () => { active = false; };
+  }, [bridge, uid, platform, mipLevel, revision, pushLog]);
+
+  useLayoutEffect(() => {
+    if (canvasRef.current && current) drawMip(canvasRef.current, current, channel);
+  }, [current, channel]);
 
   return (
     <div id="texture-editor-view" className="texture-stage">
       <div className="tex-toolbar">
-        <strong id="tex-title" style={{ fontSize: 12 }}>
-          {inspection?.package_path || "贴图预览"}
-        </strong>
-        <div className="v-sep" />
+        <strong id="tex-title" title={current?.package_path}>{current?.package_path.split("/").at(-1) || "贴图预览"}</strong>
         <label>
           平台
-          <select
-            id="tex-platform"
-            value={platform}
-            onChange={(ev) => setPlatform(ev.target.value as "web" | "pc" | "android")}
-          >
+          <select id="tex-platform" value={platform} onChange={(ev) => setPlatform(ev.target.value as TexturePlatform)}>
             <option value="web">Web</option>
-            <option value="pc">PC (BC)</option>
-            <option value="android">Android (ASTC)</option>
+            <option value="pc">PC</option>
+            <option value="android">Android</option>
           </select>
         </label>
         <label>
           通道
-          <select
-            id="tex-channel"
-            value={channel}
-            onChange={(ev) => setChannel(ev.target.value as "rgba" | "r" | "g" | "b" | "a")}
-          >
+          <select id="tex-channel" value={channel} onChange={(ev) => setChannel(ev.target.value as Channel)}>
             <option value="rgba">RGBA</option>
+            <option value="rgb">RGB</option>
             <option value="r">R</option>
             <option value="g">G</option>
             <option value="b">B</option>
@@ -119,32 +117,39 @@ export const TextureEditorView: React.FC<{ uid: string }> = ({ uid }) => {
         </label>
         <label>
           Mip
-          <select
-            id="tex-mip"
-            value={mipLevel}
-            onChange={(ev) => setMipLevel(Number(ev.target.value))}
-          >
-            {Array.from({ length: inspection?.mip_count || 1 }, (_, m) => (
+          <select id="tex-mip" disabled={!current} value={current?.preview_mip ?? 0}
+            onChange={(ev) => setMipLevel(Number(ev.target.value))}>
+            {Array.from({ length: current?.mip_count ?? 1 }, (_, m) => (
               <option key={m} value={m}>
-                Mip {m} ({Math.max(1, (inspection?.width || 1) >> m)}×
-                {Math.max(1, (inspection?.height || 1) >> m)})
+                {current ? `${m} (${Math.max(1, current.width >> m)}×${Math.max(1, current.height >> m)})` : "—"}
               </option>
             ))}
           </select>
         </label>
-        <span
-          id="tex-stats"
-          style={{ marginLeft: "auto", fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-muted)" }}
-        >
-          {inspection
-            ? `${inspection.width}×${inspection.height} · ${inspection.effective_format || inspection.cooked_format} (${
-                inspection.is_override ? "显式覆写" : "平台默认"
-              }) · ${inspection.mip_count} mips · ${(inspection.compressed_bytes / 1024).toFixed(1)} KiB`
-            : ""}
-        </span>
+        <label>
+          缩放
+          <select id="tex-zoom" value={zoom} onChange={(ev) => setZoom(Number(ev.target.value))}>
+            <option value={0}>适应窗口</option>
+            {[1, 2, 4, 8].map((scale) => <option key={scale} value={scale}>{scale * 100}%</option>)}
+          </select>
+        </label>
       </div>
       <div className="tex-workspace">
-        <canvas id="tex-canvas" ref={canvasRef} width={256} height={256} />
+        {current ? (
+          <canvas id="tex-canvas" ref={canvasRef} width={current.preview_width} height={current.preview_height}
+            style={{
+              width: zoom ? current.preview_width * zoom : `min(100cqw, ${100 * current.preview_width / current.preview_height}cqh)`,
+              imageRendering: zoom > 1 ? "pixelated" : "auto",
+            }} />
+        ) : error ? (
+          <div className="tex-message" role="alert">
+            贴图预览失败 · {error}
+            <button type="button" className="btn" onClick={bumpRevision}>重试</button>
+          </div>
+        ) : <div className="tex-message" role="status">加载贴图…</div>}
+      </div>
+      <div id="tex-stats">
+        {current && `${current.width}×${current.height} · ${current.cooked_format} (${current.is_override ? "显式覆写" : "平台默认"}) · ${current.mip_count} 级 Mip · ${formatSize(current.compressed_bytes)}`}
       </div>
     </div>
   );

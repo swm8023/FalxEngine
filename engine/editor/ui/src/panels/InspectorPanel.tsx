@@ -432,8 +432,9 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
 const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
   const { bridge, isReadOnly, syncFromBridge } = useEditorStore();
   const pushLog = useConsoleStore((s) => s.push);
-  const { inspection, platform, bumpRevision } = useTextureEditorStore();
+  const { inspection, platform, error, bumpRevision } = useTextureEditorStore();
   const [draft, setDraft] = useState<TextureMetaData | null>(null);
+  if (error) return <div className="empty-state">贴图加载失败，请在预览区重试</div>;
   if (!inspection || inspection.uid !== uid) return <div className="empty-state">加载贴图设置…</div>;
 
   const meta = draft ?? inspection.meta;

@@ -19,6 +19,7 @@ import type {
   PostProcessSettings,
   StreamProgress,
   TextureInspection,
+  TexturePlatform,
   TextureMetaData,
   ViewPose,
 } from "./types";
@@ -351,7 +352,7 @@ export class WasmEngineBridge implements EngineBridge {
     engine.call("editor_update_material", uid);
     this.client?.drainPendingDeps();
   }
-  async inspectTexture(uid: string, platform: string, mipLevel: number): Promise<TextureInspection> {
+  async inspectTexture(uid: string, platform: TexturePlatform, mipLevel: number): Promise<TextureInspection> {
     return this.reqClient().inspectTexture(uid, platform, mipLevel);
   }
   async updateTextureMeta(uid: string, _platform: string, meta: TextureMetaData): Promise<void> {

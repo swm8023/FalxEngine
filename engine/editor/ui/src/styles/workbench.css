@@ -243,6 +243,9 @@
   white-space: nowrap;
 }
 .editor-tab:hover { color: var(--text-primary); background: var(--surface-hover); }
+.editor-tab[data-tab^="texture:"] > span:first-child {
+  max-width: 220px; text-overflow: ellipsis; overflow: hidden;
+}
 .editor-tab.active { background: var(--surface-0); color: var(--text-primary); font-weight: 500; }
 .editor-tab.active::before {
   content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px; background: var(--accent);
@@ -394,17 +397,25 @@
   padding: 6px 10px;
   background: var(--surface-2); border-bottom: 1px solid var(--border-default);
 }
+#tex-title {
+  flex: 1 1 110px; min-width: 0; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; font-size: 12px;
+}
 .tex-toolbar label { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-secondary); }
 .tex-workspace {
-  flex: 1; display: grid; place-items: center; overflow: auto; padding: 18px;
+  flex: 1; min-height: 0; display: flex; container-type: size; overflow: auto; padding: 14px;
   background: repeating-conic-gradient(#1b2029 0% 25%, #13171e 0% 50%) 50% / 18px 18px;
 }
 .tex-workspace canvas {
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  box-shadow: 0 12px 32px rgba(0,0,0,0.45);
-  image-rendering: pixelated;
-  max-width: 100%; max-height: 100%;
+  flex: none; margin: auto; height: auto;
+  outline: 1px solid var(--border-strong);
+  box-shadow: 0 4px 12px rgba(0,0,0,0.45);
+}
+.tex-message { margin: auto; overflow-wrap: anywhere; color: var(--text-secondary); }
+.tex-message button { margin-left: 8px; }
+#tex-stats {
+  padding: 5px 10px; min-height: 25px; color: var(--text-secondary);
+  font: 11px var(--font-mono); border-top: 1px solid var(--border-default);
 }
 
 /* Hierarchy Panel */
@@ -565,7 +576,7 @@
   background: #12151a; display: grid; place-items: center;
   overflow: hidden; border-bottom: 2px solid var(--kind-color, var(--border-default));
 }
-.asset-thumb-box img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.asset-thumb-box img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .thumb-badge {
   position: absolute; top: 5px; left: 5px;
   padding: 1px 5px; border-radius: 3px;
@@ -602,7 +613,7 @@
   border: 1px solid var(--border-default); background: #12151a;
   display: inline-grid; place-items: center; vertical-align: middle;
 }
-.list-mini-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.list-mini-thumb img { width: 100%; height: 100%; object-fit: contain; }
 .kind-pill {
   display: inline-flex; align-items: center; gap: 4px;
   padding: 1px 6px; border-radius: 99px; font-size: 10px; font-weight: 500;

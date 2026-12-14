@@ -77,7 +77,23 @@ test("editor dev mode serves single-project backend, zero raw image exposure, sa
     page.on("pageerror", error => errors.push(error.message));
     page.on("request", req => requestedUrls.push(req.url()));
 
+    // Open a scene texture while its Web request is still outstanding.
+    const stone = page.locator('.asset-card[data-package-path="/assets/textures/stone_albedo"]');
+    const uid = (await readFile(resolve(projectDir, "assets/textures/stone_albedo.png.meta"), "utf8")).match(/uid = "([^"]+)"/)[1];
+    const path = `/.falx/cache/web/${uid}.fcook`;
+    let release;
+    const gate = new Promise(resolveGate => { release = resolveGate; });
+    await page.route("**" + path, async route => { await gate; await route.continue(); });
+    const loading = page.waitForRequest(req => req.url().endsWith(path));
     await page.goto(base);
+    await loading;
+    try {
+      await stone.dblclick();
+      await page.locator("#texture-editor-view").waitFor();
+    } finally {
+      release();
+    }
+    await page.locator("#tex-canvas").waitFor();
     await page.waitForFunction(() => document.querySelector("#loading")?.hidden &&
       document.querySelector("#viewport")?.dataset.psoWarm === "true" &&
       document.querySelector("#viewport")?.dataset.assetsSettled === "true", undefined, { timeout: 90000 });
@@ -94,6 +110,12 @@ test("editor dev mode serves single-project backend, zero raw image exposure, sa
       requestedUrls.every(u => !u.includes("/.falx/manifest.json")),
       "editor must never request /.falx/manifest.json"
     );
+
+    await page.locator('[data-tab="scene"]').click();
+    await stone.dblclick();
+    await page.locator("#tex-canvas").waitFor();
+    assert.equal(requestedUrls.filter(u => u.endsWith(path)).length, 1, "scene and both previews share the same request");
+    await verifyTexturePreview(page, requestedUrls);
 
     // Change an isolated stylesheet and verify HMR without reloading the document.
     const probe = `hmr-probe-${process.pid}.css`;
@@ -117,6 +139,79 @@ test("editor dev mode serves single-project backend, zero raw image exposure, sa
     server.process.kill();
   }
 });
+
+async function verifyTexturePreview(page, urls) {
+  // Unreferenced, non-square texture with nontrivial alpha. Import into the test copy only.
+  const png = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 128;
+    canvas.height = 64;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "rgba(200, 110, 45, 0.5)";
+    ctx.fillRect(0, 0, 128, 64);
+    return canvas.toDataURL().split(",")[1];
+  });
+  await page.locator("#asset-import-input").setInputFiles({
+    name: "preview_probe.png", mimeType: "image/png", buffer: Buffer.from(png, "base64"),
+  });
+  const card = page.locator('.asset-card[data-package-path="/assets/preview_probe"]');
+  await card.dblclick();
+  const uid = await card.getAttribute("data-uid");
+  const count = platform => urls.filter(u => u.endsWith(`/.falx/cache/${platform}/${uid}.fcook`)).length;
+  const canvas = page.locator("#tex-canvas");
+  const waitWidth = width => page.waitForFunction(w => document.querySelector("#tex-canvas")?.width === w, width);
+  const pixel = () => canvas.evaluate(el => [...el.getContext("2d").getImageData(0, 0, 1, 1).data]);
+  await waitWidth(128);
+  await card.locator("img").evaluate(img => img.decode());
+  assert.deepEqual(await card.locator("img").evaluate(img => [img.naturalWidth, img.naturalHeight]), [128, 64]);
+  const bounds = await canvas.boundingBox();
+  const workspace = await page.locator(".tex-workspace").boundingBox();
+  assert.ok(Math.abs(bounds.width - bounds.height * 2) < 1 && bounds.width <= workspace.width && bounds.height <= workspace.height);
+  const rgba = await pixel();
+  assert.ok(rgba[0] > rgba[1] && rgba[1] > rgba[2] && Math.abs(rgba[3] - 128) <= 1);
+  for (const [index, channel] of [..."rgba"].entries()) {
+    await page.selectOption("#tex-channel", channel);
+    const [r, g, b, a] = await pixel();
+    assert.ok(r === g && g === b && a === 255 && Math.abs(r - rgba[index]) <= 1);
+  }
+  await page.selectOption("#tex-channel", "rgb");
+  assert.equal((await pixel())[3], 255);
+  await page.selectOption("#tex-channel", "rgba");
+  assert.deepEqual(await pixel(), rgba);
+  await page.selectOption("#tex-zoom", "1");
+  assert.equal((await canvas.boundingBox()).width, 128);
+  await page.selectOption("#tex-zoom", "0");
+  for (const platform of ["web", "pc", "android", "pc", "web"]) {
+    await page.selectOption("#tex-platform", platform);
+    await canvas.waitFor();
+    await page.selectOption("#tex-mip", "3");
+    await waitWidth(16);
+    await page.selectOption("#tex-mip", "0");
+    await waitWidth(128);
+    assert.equal(count(platform), 1, `${platform} should fetch once per texture revision`);
+  }
+  await page.selectOption("#tex-mip", "3");
+  await waitWidth(16);
+  await page.selectOption("#tm-mips", "false");
+  await page.click("#tm-apply");
+  await waitWidth(128);
+  assert.equal(await page.locator("#tex-mip option").count(), 1);
+  assert.equal(count("web"), 2, "the hot swap and preview share a single new cook");
+  await page.selectOption("#tex-platform", "pc");
+  await waitWidth(128);
+  assert.equal(await page.locator("#tex-mip option").count(), 1);
+  assert.equal(count("pc"), 2, "old PC preview must be invalidated too");
+  await page.route(`**/.falx/cache/android/${uid}.fcook`,
+    route => route.fulfill({ status: 503, body: "test retry" }), { times: 1 });
+  await page.selectOption("#tex-platform", "android");
+  const failure = page.locator(".tex-workspace [role=alert]");
+  await failure.waitFor();
+  assert.equal(await canvas.count(), 0, "a failed preview must not show stale pixels");
+  await failure.locator("button").click();
+  await waitWidth(128);
+  assert.equal(count("android"), 3, "failure must clear the request so it can be retried");
+  assert.deepEqual(urls.filter(u => /^\/(api\/textures|assets)\//.test(new URL(u).pathname)), []);
+}
 
 test("single-project editor workbench, .meta default/override, read-only mode, standalone Web server & DX12 export", { timeout: 360000 }, async () => {
   await mkdir("build/verification", { recursive: true });

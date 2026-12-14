@@ -12,29 +12,34 @@ import { KIND_STYLE, type AssetRecord } from "@/core/types";
 const AssetThumbnail: React.FC<{ asset: AssetRecord; mini?: boolean }> = ({ asset, mini = false }) => {
   const bridge = useEditorStore((s) => s.bridge);
   const projectEpoch = useEditorStore((s) => s.projectEpoch);
+  const box = useRef<HTMLSpanElement>(null);
   const [thumb, setThumb] = useState<ThumbnailResult | undefined>(() =>
     thumbnailPipeline.getCachedSync(asset)
   );
 
   useEffect(() => {
-    if (!bridge) return;
-    let active = true;
-    const cached = thumbnailPipeline.getCachedSync(asset);
-    if (cached) {
+    if (!bridge || !box.current) return;
+    // Browser image lazy loading cannot defer the fetch that creates our blob URL.
+    let visible = false;
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      if (!visible) return;
+      const cached = thumbnailPipeline.getCachedSync(asset);
       setThumb(cached);
-      return;
-    }
-    void thumbnailPipeline.resolve(asset, bridge).then((res) => {
-      if (active) setThumb(res);
+      if (!cached) void thumbnailPipeline.resolve(asset, bridge).then((res) => {
+        if (visible) setThumb(res);
+      });
     });
+    observer.observe(box.current);
     return () => {
-      active = false;
+      visible = false;
+      observer.disconnect();
     };
-  }, [asset.uid, asset.contentHash, bridge, projectEpoch]);
+  }, [asset.uid, asset.contentHash, bridge, projectEpoch, mini]);
 
   if (mini) {
     return (
-      <span className="list-mini-thumb">
+      <span ref={box} className="list-mini-thumb">
         {thumb && <img src={thumb.url} alt="" loading="lazy" />}
       </span>
     );
@@ -42,7 +47,7 @@ const AssetThumbnail: React.FC<{ asset: AssetRecord; mini?: boolean }> = ({ asse
 
   const style = KIND_STYLE[asset.kind] || { color: "#94a3b8", label: asset.kind };
   return (
-    <div className="asset-thumb-box" style={{ "--kind-color": style.color } as React.CSSProperties}>
+    <span ref={box} className="asset-thumb-box" style={{ "--kind-color": style.color } as React.CSSProperties}>
       {thumb && <img src={thumb.url} alt={asset.packagePath} loading="lazy" />}
       <span className="thumb-badge">
         {style.label}
@@ -53,7 +58,7 @@ const AssetThumbnail: React.FC<{ asset: AssetRecord; mini?: boolean }> = ({ asse
           .falx
         </span>
       )}
-    </div>
+    </span>
   );
 };
 
