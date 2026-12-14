@@ -77,11 +77,11 @@
 
 **Acceptance:** `editor_apply_cooked_asset` uses `take_input()` and O(1) incremental `cook_new_deps_streaming` without rescanning all `loaded_keys`; `editor_texture_mip` cleanly falls back to on-demand single-texture fetch into the 4-slot active preview working buffer when scene CPU pixels were released; `ProjectClient` decompresses `.fcook` via the shared `ZstdWorkerPool` with `cache: "no-store"` and throttles `useStreamProgressStore` (~100ms); workbench panels trigger zero re-renders during streaming progress updates.
 
-- [ ] **Step 1:** Add Rust unit test (RED/baseline) in `engine/editor/service/editor_service.rs` confirming incremental `cook_new_deps_streaming` discovers new direct dependencies without re-checking already-loaded keys, and update `engine/editor/asset_ops.rs` + `engine/editor/web/editor_web.rs` (`take_input()`, `cook_new_deps_streaming`, and `editor_texture_mip` fallback when Web CPU pixels were released).
-- [ ] **Step 2:** Create `engine/editor/ui/src/core/streamProgressStore.ts`, remove `streamProgress` mutations from `useEditorStore` during streaming, throttle `ProjectClient.emitProgress()` (~100ms + immediate on settled), wire `ZstdWorkerPool` + `cache: "no-store"` + tuned streaming concurrency in `projectStorage.ts` (including on-demand single-texture fetch when Texture Editor inspects a GPU-released texture).
-- [ ] **Step 3:** Update `ExtensionPanels.tsx` (`StatusBar`) to subscribe to `useStreamProgressStore` and ensure workbench panels (`ContentBrowserPanel`, `HierarchyPanel`, `HeaderBar`, `ViewportStage`, `InspectorPanel`, `RenderSettingsPanel`) do not re-render on streaming progress changes.
-- [ ] **Step 4:** Run `cargo test -p falx-editor`, `cargo check --target wasm32-unknown-unknown -p falx-editor`, `tsc --noEmit`, and `cargo run -- build` (GREEN).
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 4.
+- [x] **Step 1:** Add Rust unit test (RED/baseline) in `engine/editor/service/editor_service.rs` confirming incremental `cook_new_deps_streaming` discovers new direct dependencies without re-checking already-loaded keys, and update `engine/editor/asset_ops.rs` + `engine/editor/web/editor_web.rs` (`take_input()`, `cook_new_deps_streaming`, and `editor_texture_mip` fallback when Web CPU pixels were released).
+- [x] **Step 2:** Create `engine/editor/ui/src/core/streamProgressStore.ts`, remove `streamProgress` mutations from `useEditorStore` during streaming, throttle `ProjectClient.emitProgress()` (~100ms + immediate on settled), wire `ZstdWorkerPool` + `cache: "no-store"` + tuned streaming concurrency in `projectStorage.ts` (including on-demand single-texture fetch when Texture Editor inspects a GPU-released texture).
+- [x] **Step 3:** Update `ExtensionPanels.tsx` (`StatusBar`) to subscribe to `useStreamProgressStore` and ensure workbench panels (`ContentBrowserPanel`, `HierarchyPanel`, `HeaderBar`, `ViewportStage`, `InspectorPanel`, `RenderSettingsPanel`) do not re-render on streaming progress changes.
+- [x] **Step 4:** Run `cargo test -p falx-editor`, `cargo check --target wasm32-unknown-unknown -p falx-editor`, `tsc --noEmit`, and `cargo run -- build` (GREEN).
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 4.
 
 ---
 

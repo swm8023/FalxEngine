@@ -25,6 +25,7 @@ import type {
 } from "./types";
 import { useConsoleStore } from "./consoleStore";
 import { useEditorStore } from "./editorStore";
+import { useStreamProgressStore } from "./streamProgressStore";
 import { attachNavigation, useViewState } from "./navigation";
 import { useViewportTools } from "./viewportTools";
 
@@ -79,15 +80,15 @@ export class WasmEngineBridge implements EngineBridge {
     this.client = new ProjectClient(
       engine,
       canvas,
-      (streamProgress) => useEditorStore.setState({ streamProgress }),
+      (streamProgress) => useStreamProgressStore.getState().setProgress(streamProgress),
       (msg, level) => useConsoleStore.getState().push(msg, level)
     );
 
     await this.client.bootstrap();
+    useStreamProgressStore.getState().setProgress(this.client.progress);
     useEditorStore.setState({
       storageLabel: this.client.label,
       isReadOnly: this.client.readOnly,
-      streamProgress: this.client.progress,
     });
 
     this.detachNavigation = attachNavigation(canvas, engine);
@@ -98,6 +99,7 @@ export class WasmEngineBridge implements EngineBridge {
   dispose(): void {
     this.client?.dispose();
     this.client = null;
+    useStreamProgressStore.getState().reset();
     this.detachNavigation?.();
     this.engine?.dispose();
     this.engine = null;
@@ -115,10 +117,10 @@ export class WasmEngineBridge implements EngineBridge {
   async rescanProject(): Promise<void> {
     const client = this.reqClient();
     await client.rescan();
+    useStreamProgressStore.getState().setProgress(client.progress);
     useEditorStore.setState({
       storageLabel: client.label,
       isReadOnly: client.readOnly,
-      streamProgress: client.progress,
     });
   }
 

@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "@/core/editorStore";
+import { useStreamProgressStore } from "@/core/streamProgressStore";
 import { ViewportOverlay } from "./ViewportOverlay";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { PreviewViews } from "./PreviewViews";
@@ -12,12 +14,22 @@ interface ViewportStageProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
 }
 
+const ViewportStreamBadge: React.FC<{ ready: boolean }> = ({ ready }) => {
+  const streamProgress = useStreamProgressStore((s) => s.progress);
+  if (!ready || streamProgress.settled) return null;
+  return (
+    <div id="viewport-stream-badge" className="vp-pill" style={{ color: "#93c5fd" }}>
+      异步流式加载 {streamProgress.loaded} /{" "}
+      {streamProgress.loaded + streamProgress.queued + streamProgress.loading}…
+    </div>
+  );
+};
+
 export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
   const {
     bridge,
     ready,
     bootError,
-    streamProgress,
     projectEpoch,
     snapshot,
     backendLabel,
@@ -29,7 +41,24 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     closeTab,
     setMaterialPreviewShape,
     setModelPreviewAnimUid,
-  } = useEditorStore();
+  } = useEditorStore(
+    useShallow((s) => ({
+      bridge: s.bridge,
+      ready: s.ready,
+      bootError: s.bootError,
+      projectEpoch: s.projectEpoch,
+      snapshot: s.snapshot,
+      backendLabel: s.backendLabel,
+      tabs: s.tabs,
+      activeTabId: s.activeTabId,
+      materialPreviewShape: s.materialPreviewShape,
+      modelPreviewAnimUid: s.modelPreviewAnimUid,
+      activateTab: s.activateTab,
+      closeTab: s.closeTab,
+      setMaterialPreviewShape: s.setMaterialPreviewShape,
+      setModelPreviewAnimUid: s.setModelPreviewAnimUid,
+    }))
+  );
   const { focusMode, setFocusMode } = useWorkbenchStore();
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
@@ -188,11 +217,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           </div>
 
           <div className="vp-hud-tr vp-focus-controls">
-            {ready && !streamProgress.settled && (
-              <div id="viewport-stream-badge" className="vp-pill" style={{ color: "#93c5fd" }}>
-                异步流式加载 {streamProgress.loaded} / {streamProgress.loaded + streamProgress.queued + streamProgress.loading}…
-              </div>
-            )}
+            <ViewportStreamBadge ready={ready} />
             {focusMode && (
               <button
                 id="btn-exit-focus"

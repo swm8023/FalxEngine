@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { Icon } from "@/components/Icon";
 import { Dropdown } from "@/components/Dropdown";
 import { useContextMenuStore } from "@/components/ContextMenu";
+import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "@/core/editorStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
@@ -32,7 +33,15 @@ export const HierarchyPanel: React.FC = () => {
     selectedEntityId,
     selectEntity,
     syncFromBridge,
-  } = useEditorStore();
+  } = useEditorStore(
+    useShallow((s) => ({
+      bridge: s.bridge,
+      snapshot: s.snapshot,
+      selectedEntityId: s.selectedEntityId,
+      selectEntity: s.selectEntity,
+      syncFromBridge: s.syncFromBridge,
+    }))
+  );
   const setRegionOpen = useWorkbenchStore((s) => s.setRegionOpen);
   const pushLog = useConsoleStore((s) => s.push);
   const showContextMenu = useContextMenuStore((s) => s.show);

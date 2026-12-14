@@ -1,12 +1,10 @@
 import { create } from "zustand";
 import type { EngineBridge } from "./engineBridge";
-import { EMPTY_STREAM_PROGRESS } from "./projectStorage";
 import {
   EMPTY_POST_PROCESS,
   type AssetRecord,
   type EditorStateSnapshot,
   type EditorTab,
-  type StreamProgress,
 } from "./types";
 import { useConsoleStore } from "./consoleStore";
 import { useWorkbenchStore } from "./workbenchStore";
@@ -16,7 +14,6 @@ interface EditorStoreState {
   ready: boolean;
   bootError: string | null;
   isReadOnly: boolean;
-  streamProgress: StreamProgress;
   snapshot: EditorStateSnapshot;
   storageLabel: string;
   backendLabel: string;
@@ -78,7 +75,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   ready: false,
   bootError: null,
   isReadOnly: false,
-  streamProgress: EMPTY_STREAM_PROGRESS,
   snapshot: EMPTY_SNAPSHOT,
   storageLabel: "连接后端…",
   backendLabel: "WebGPU",
@@ -101,7 +97,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       storageLabel: bridge.storageLabel,
       backendLabel: bridge.backendLabel,
       isReadOnly: bridge.isReadOnly,
-      streamProgress: bridge.streamProgress,
     }),
 
   markReady: (ready, bootError = null) => set({ ready, bootError }),
@@ -122,7 +117,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         storageLabel: bridge.storageLabel,
         backendLabel: bridge.backendLabel,
         isReadOnly: bridge.isReadOnly,
-        streamProgress: bridge.streamProgress,
         selectedEntityId: entityExists ? s.selectedEntityId : null,
         selectedAssetUid: assetExists ? s.selectedAssetUid : null,
         stateVersion: s.stateVersion + 1,

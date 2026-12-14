@@ -1585,5 +1585,24 @@ mod tests {
             !new_deps.is_empty(),
             "decoded mesh must surface its un-resident default material dependency"
         );
+
+        // Incremental cook_new_deps_streaming discovers only dependencies of `new_deps` without
+        // re-scanning unrelated already-loaded entries (even if a sentinel key is stale).
+        loaded_keys.insert(mat_uid, "stale-sentinel".to_owned());
+        let (inc_delta, inc_remote) = asset_ops::cook_new_deps_streaming(
+            &mut boot_proj,
+            &new_deps,
+            CookPlatform::Web,
+            &mut loaded_keys,
+        )
+        .unwrap();
+        assert!(
+            !inc_delta.contains_key(&mat_uid),
+            "incremental dep discovery must not re-scan unrelated loaded_keys"
+        );
+        assert!(
+            inc_remote.is_empty() || inc_remote.iter().all(|u| *u != mat_uid),
+            "unrelated material must not be re-enqueued"
+        );
     }
 }

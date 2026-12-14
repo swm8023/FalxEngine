@@ -3,6 +3,7 @@ import { Icon } from "@/components/Icon";
 import { Splitter } from "@/components/Splitter";
 import { Dropdown } from "@/components/Dropdown";
 import { useContextMenuStore } from "@/components/ContextMenu";
+import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "@/core/editorStore";
 import { DEFAULT_WORKBENCH_LAYOUT, useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
@@ -74,7 +75,20 @@ export const ContentBrowserPanel: React.FC = () => {
     setCurrentFolder,
     addEmptyFolder,
     syncFromBridge,
-  } = useEditorStore();
+  } = useEditorStore(
+    useShallow((s) => ({
+      bridge: s.bridge,
+      snapshot: s.snapshot,
+      selectedAssetUid: s.selectedAssetUid,
+      currentFolder: s.currentFolder,
+      emptyFolders: s.emptyFolders,
+      selectAsset: s.selectAsset,
+      openAssetTab: s.openAssetTab,
+      setCurrentFolder: s.setCurrentFolder,
+      addEmptyFolder: s.addEmptyFolder,
+      syncFromBridge: s.syncFromBridge,
+    }))
+  );
 
   const {
     cbFoldersWidth,

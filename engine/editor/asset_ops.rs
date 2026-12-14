@@ -775,38 +775,13 @@ fn can_cook_locally(project: &DirectoryProject, rec: &AssetRecord) -> bool {
     true
 }
 
-/// Streaming variant of `cook_closure_delta` for lightweight bootstrap projects where raw
-/// external binary sources (`.png`/`.jpg`/`.hdr`/`.glb`/`.gltf`) live exclusively on the backend.
-/// Locally cooks builtins and in-memory native TOML assets, and returns all un-resident external
-/// asset UIDs that must be streamed asynchronously from `/.falx/cache/<platform>/<uid>.fcook`.
-pub fn cook_closure_streaming(
+fn cook_streaming_queue(
     project: &mut DirectoryProject,
-    roots: &[AssetUid],
+    mut queue: Vec<AssetUid>,
     platform: CookPlatform,
     loaded_keys: &mut BTreeMap<AssetUid, String>,
 ) -> Result<(BTreeMap<AssetUid, CookedAsset>, Vec<AssetUid>)> {
-    let mut queue: Vec<AssetUid> = Vec::new();
     let mut visited = std::collections::BTreeSet::new();
-
-    let stale: Vec<AssetUid> = loaded_keys
-        .iter()
-        .filter_map(|(&uid, loaded_key)| {
-            let cur = asset_residency_key(project, uid);
-            match cur {
-                Some(ref k) if k == loaded_key => None,
-                Some(_) => Some(uid),
-                None => None,
-            }
-        })
-        .collect();
-    for uid in stale {
-        loaded_keys.remove(&uid);
-        queue.push(uid);
-    }
-    for &root in roots {
-        queue.push(root);
-    }
-
     let mut delta = BTreeMap::new();
     let mut pending_remote = Vec::new();
     let mut pending_seen = std::collections::BTreeSet::new();
@@ -847,6 +822,55 @@ pub fn cook_closure_streaming(
     }
 
     Ok((delta, pending_remote))
+}
+
+/// Streaming variant of `cook_closure_delta` for lightweight bootstrap projects where raw
+/// external binary sources (`.png`/`.jpg`/`.hdr`/`.glb`/`.gltf`) live exclusively on the backend.
+/// Locally cooks builtins and in-memory native TOML assets, and returns all un-resident external
+/// asset UIDs that must be streamed asynchronously from `/.falx/cache/<platform>/<uid>.fcook`.
+pub fn cook_closure_streaming(
+    project: &mut DirectoryProject,
+    roots: &[AssetUid],
+    platform: CookPlatform,
+    loaded_keys: &mut BTreeMap<AssetUid, String>,
+) -> Result<(BTreeMap<AssetUid, CookedAsset>, Vec<AssetUid>)> {
+    let mut queue: Vec<AssetUid> = Vec::new();
+
+    let stale: Vec<AssetUid> = loaded_keys
+        .iter()
+        .filter_map(|(&uid, loaded_key)| {
+            let cur = asset_residency_key(project, uid);
+            match cur {
+                Some(ref k) if k == loaded_key => None,
+                Some(_) => Some(uid),
+                None => None,
+            }
+        })
+        .collect();
+    for uid in stale {
+        loaded_keys.remove(&uid);
+        queue.push(uid);
+    }
+    for &root in roots {
+        queue.push(root);
+    }
+
+    cook_streaming_queue(project, queue, platform, loaded_keys)
+}
+
+/// Incremental O(1) streaming dependency discovery for newly arrived cooked assets.
+/// Inspects only `roots` and their transitive dependencies without re-scanning all previously
+/// resident `loaded_keys`.
+pub fn cook_new_deps_streaming(
+    project: &mut DirectoryProject,
+    roots: &[AssetUid],
+    platform: CookPlatform,
+    loaded_keys: &mut BTreeMap<AssetUid, String>,
+) -> Result<(BTreeMap<AssetUid, CookedAsset>, Vec<AssetUid>)> {
+    if roots.is_empty() {
+        return Ok((BTreeMap::new(), Vec::new()));
+    }
+    cook_streaming_queue(project, roots.to_vec(), platform, loaded_keys)
 }
 
 /// Cooks the active `SceneAsset` from its TOML plus locally-cookable native/builtin delta,

@@ -1,6 +1,7 @@
 import React from "react";
 import { Icon } from "@/components/Icon";
 import { Dropdown } from "@/components/Dropdown";
+import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "@/core/editorStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
@@ -15,7 +16,16 @@ export const HeaderBar: React.FC = () => {
     isReadOnly,
     syncFromBridge,
     resetForRescan,
-  } = useEditorStore();
+  } = useEditorStore(
+    useShallow((s) => ({
+      bridge: s.bridge,
+      snapshot: s.snapshot,
+      storageLabel: s.storageLabel,
+      isReadOnly: s.isReadOnly,
+      syncFromBridge: s.syncFromBridge,
+      resetForRescan: s.resetForRescan,
+    }))
+  );
   const {
     focusMode,
     leftOpen,
