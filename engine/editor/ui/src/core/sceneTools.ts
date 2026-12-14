@@ -235,44 +235,47 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     markers.clear();
     gizmo = null;
     if (!view.length) return;
+    // Keep the configured guides visible while the camera owns input.
+    if (t.clean) outlines.clear();
+    else {
+      screen = new Screen(view, w, h);
+      const entities = state.snapshot.scene?.entities ?? [];
+      selected = drag?.item.camera ? previewCamera(drag) : entities.find((e) => e.id === id);
+      matrix = data;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      if (t.grid) drawGrid(ctx, screen, t.projection);
+      if (t.outline) {
+        if (selected?.mesh_renderer) highlight(id, data, "#58abff", now);
+        if (hovered && entities.find((e) => e.id === hover)?.mesh_renderer)
+          highlight(hover, hovered, "#b9dfff", now);
+      } else outlines.clear();
+      for (const entity of entities) {
+        if (!((entity.light && t.lights) || (entity.camera && t.cameras))) continue;
+        const m = entity.id === id ? data : getGeometry(entity.id, w / h);
+        if (!m[41]) continue;
+        const at = drawGuide(
+          ctx,
+          screen,
+          entity.id === id && selected ? selected : entity,
+          m,
+          entity.id === id || entity.id === hover
+        );
+        if (at) markers.set(entity.id, at);
+      }
+      if (t.tool && selected && data[41])
+        gizmo = drawGizmo(ctx, screen, data, selected, t.tool, t.local, t.center, drag?.handle.index ?? handle);
+      if (t.axes) drawAxes(ctx, screen);
+    }
     if (fly) {
       ctx.fillStyle = "#fff";
       ctx.beginPath();
       ctx.arc(w / 2, h / 2, 2.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = "#17233888";
+      ctx.lineWidth = 1;
       ctx.stroke();
-      return;
     }
-    if (t.clean) return;
-    screen = new Screen(view, w, h);
-    const entities = state.snapshot.scene?.entities ?? [];
-    selected = drag?.item.camera ? previewCamera(drag) : entities.find((e) => e.id === id);
-    matrix = data;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    if (t.grid) drawGrid(ctx, screen, t.projection);
-    if (t.outline) {
-      if (selected?.mesh_renderer) highlight(id, data, "#58abff", now);
-      if (hovered && entities.find((e) => e.id === hover)?.mesh_renderer)
-        highlight(hover, hovered, "#b9dfff", now);
-    } else outlines.clear();
-    for (const entity of entities) {
-      if (!((entity.light && t.lights) || (entity.camera && t.cameras))) continue;
-      const m = entity.id === id ? data : getGeometry(entity.id, w / h);
-      if (!m[41]) continue;
-      const at = drawGuide(
-        ctx,
-        screen,
-        entity.id === id && selected ? selected : entity,
-        m,
-        entity.id === id || entity.id === hover
-      );
-      if (at) markers.set(entity.id, at);
-    }
-    if (t.tool && selected && data[41])
-      gizmo = drawGizmo(ctx, screen, data, selected, t.tool, t.local, t.center, drag?.handle.index ?? handle);
-    if (t.axes) drawAxes(ctx, screen);
   }
   const refresh = () => {
     redraw = true;
@@ -415,9 +418,14 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     { capture: true, signal }
   );
   const offTools = useViewportTools.subscribe(refresh);
-  const offView = useViewState.subscribe(() => {
+  const offView = useViewState.subscribe((state) => {
     pointer = null;
     hover = 0;
+    if (state.flying) {
+      start = null;
+      handle = null;
+      canvas.style.cursor = "";
+    }
     refresh();
   });
   const offEditor = useEditorStore.subscribe((next, prev) => {
