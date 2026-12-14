@@ -1,37 +1,36 @@
-//! Per-view geometry buffers and temporal inputs shared by the prepass and post effects.
+//! Explicit per-view post-processing preparation (jittered projection, geometry targets,
+//! and keyed cross-frame histories) invoked during `ViewPrepare` before `Recipe::build_view`.
 use super::*;
 
-impl ViewBuildContext<'_> {
-    pub(crate) fn prepare_post(
-        &mut self,
-        graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
-        scene: &mut SceneTextures,
-    ) -> Result<()> {
-        let Some(plan) = self.post_plan.take() else {
-            return Ok(());
-        };
-        let [w, h] = self.size;
-        if let Some(role) = plan.geometry {
-            scene.reuse_depth = !self.custom_vertices;
-            scene.prepass_depth = Some(if scene.reuse_depth {
-                scene.depth
-            } else {
-                graph.create_texture(
-                    "PrePassDepth",
-                    RgTextureDesc::d2(w, h, crate::render::features::DEPTH),
-                )
-            });
-            if role == VELOCITY {
-                scene.velocity =
-                    Some(graph.create_texture("Velocity", RgTextureDesc::d2(w, h, SCENE_COLOR)));
-            }
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_view(
+    graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+    view: &mut ViewBuildContext<'_>,
+    scene: &mut SceneTextures,
+    plan: Plan,
+    prev_post_state: Option<&ViewPostState>,
+) -> Result<()> {
+    let [w, h] = view.size;
+    if let Some(role) = plan.geometry {
+        scene.reuse_depth = !view.custom_vertices;
+        scene.prepass_depth = Some(if scene.reuse_depth {
+            scene.depth
+        } else {
+            graph.create_texture(
+                "PrePassDepth",
+                RgTextureDesc::d2(w, h, crate::render::features::DEPTH),
+            )
+        });
+        if role == VELOCITY {
+            scene.velocity =
+                Some(graph.create_texture("Velocity", RgTextureDesc::d2(w, h, SCENE_COLOR)));
         }
-        let prepared = prepare_view_post(graph, self, scene.prepass_depth, plan)?;
-        self.view_proj = prepared.view_proj();
-        scene.ssr_history = prepared.ssr_history;
-        self.post_prepared = Some(prepared);
-        Ok(())
     }
+    let prepared = prepare_view_post(graph, view, scene.prepass_depth, plan, prev_post_state)?;
+    view.view_proj = prepared.view_proj();
+    scene.ssr_history = prepared.ssr_history;
+    view.prepared.post = Some(prepared);
+    Ok(())
 }
 
 fn prepare_view_post(
@@ -39,15 +38,19 @@ fn prepare_view_post(
     view: &mut ViewBuildContext<'_>,
     prepass_depth: Option<RgHandle<TextureTag>>,
     plan: Plan,
+    prev_post_state: Option<&ViewPostState>,
 ) -> Result<ViewPostPlan> {
     let pass = view.pass;
     let s = &pass.post_process;
     let device = view.device;
     let size = view.size;
-    let (taa_slot, adapt_slot) = view.history_slots;
-    let continuous_prev = view
-        .prev_post_state
-        .filter(|last| last.size == size && continuous(last.camera, pass.camera));
+    let animation_seconds = graph.blackboard().require::<FrameGlobals>()?.animation_seconds;
+    let taa_slot = graph.history_slot(pass.view_key, TAA_HISTORY_KEY, HistoryReuseMode::ExactMatch);
+    let adapt_slot =
+        graph.history_slot(pass.view_key, ADAPT_HISTORY_KEY, HistoryReuseMode::ExactMatch);
+
+    let continuous_prev =
+        prev_post_state.filter(|last| last.size == size && continuous(last.camera, pass.camera));
     let number = continuous_prev.map_or(0, |h| h.number.wrapping_add(1));
     let j = if s.taa { jitter(number, size) } else { [0.; 2] };
     let base = view.view_proj;
@@ -110,7 +113,7 @@ fn prepare_view_post(
         valid_adapt,
         view.output_format,
         &view.lights,
-        view.animation_seconds,
+        animation_seconds,
     );
     let post_uniform = view.resources.uniform(device, &post_bytes)?;
 

@@ -15,12 +15,11 @@ use crate::render::cache::GpuResourceCache;
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
     DEPTH, FrameGlobals, OFFSCREEN, PbrShaders, Pipeline, PipelineExecEnv, PipelineKey,
-    SCENE_COLOR, SHADOW_DEPTH, SceneTextures, ViewBuildContext, build_pipeline, collect_lights,
-    forward, planar, post, shadow,
+    SCENE_COLOR, SHADOW_DEPTH, SceneTextures, ViewBuildContext, ViewPreparedData, build_pipeline,
+    collect_lights, forward, planar, post, shadow,
 };
 use crate::render::graph::{
-    HistoryReuseMode, RenderGraphCache, ResourceStateFlags, RgCaptureMode, RgHistorySlot,
-    RgTextureDesc,
+    RenderGraphCache, ResourceStateFlags, RgCaptureMode, RgTextureDesc,
 };
 use crate::render::{Frame, RenderTarget, TargetKind};
 use crate::rhi::{gfx, gpu};
@@ -51,7 +50,6 @@ pub struct PbrRenderer {
     frames: Vec<FrameSlot>,
     last_prewarmed: bool,
     post_states: HashMap<u64, post::ViewPostState>,
-    history_slots: HashMap<u64, (RgHistorySlot, RgHistorySlot)>,
     atlases: HashMap<u64, shadow::Atlas>,
     pass_count: usize,
     last_rp_group_count: usize,
@@ -230,24 +228,6 @@ impl PbrRenderer {
             None
         };
 
-        // Ensure persistent RenderGraph history slots exist for every view before opening begin_frame().
-        for pass in &frame.pbr_passes {
-            self.history_slots.entry(pass.view_key).or_insert_with(|| {
-                (
-                    self.rg_cache
-                        .allocate_history_slot(HistoryReuseMode::ExactMatch),
-                    self.rg_cache
-                        .allocate_history_slot(HistoryReuseMode::ExactMatch),
-                )
-            });
-        }
-
-        let mut resources = std::mem::take(&mut self.frames[slot_idx].resources);
-        let mut shadow_resources = std::mem::take(&mut self.frames[slot_idx].shadow_resources);
-        let mut offscreen_outputs = std::mem::take(&mut self.frames[slot_idx].offscreen_outputs);
-        let mut atlases = HashMap::new();
-        let mut pending_post_states = HashMap::new();
-
         let frame_globals = {
             let fb = self.cache.fallbacks();
             FrameGlobals {
@@ -262,178 +242,190 @@ impl PbrRenderer {
             PipelineKind::MainPbr => &MainPbrPipeline::RECIPE,
             PipelineKind::Preview => &PreviewPipeline::RECIPE,
         };
+        let enable_planar = recipe.has_feature("PlanarFeature");
 
-        // Single-frame, single-RenderGraph across all views!
-        let mut graph = self.rg_cache.begin_frame::<PipelineExecEnv<'_>>();
-        graph.blackboard_mut().insert(frame_globals.clone());
+        let frame_slot = &mut self.frames[slot_idx];
+        let mut atlases = HashMap::new();
+        let mut pending_post_states = HashMap::new();
 
-        for (view_idx, (pass, queued)) in frame.pbr_passes.iter().zip(features.views).enumerate() {
-            let output_format = match pass.target.kind {
-                TargetKind::Present => acquired
-                    .as_ref()
-                    .map(|a| a.format)
-                    .ok_or_else(|| Error("missing acquired surface".into()))?,
-                TargetKind::Texture => OFFSCREEN,
-            };
-            let size = match pass.target.kind {
-                TargetKind::Present => acquired.as_ref().unwrap().size,
-                TargetKind::Texture => [pass.target.width, pass.target.height],
-            };
-            let shadow_size = pass.shadow_map_size.clamp(256, 4096);
+        // Record, compile, execute, and submit while borrowing `frame_slot` in place so any
+        // error preserves cached offscreen outputs and uniform/binding pools cleanly.
+        let run_result: Result<(gpu::SubmissionId, usize, usize)> = (|| {
+            let mut graph = self.rg_cache.begin_frame::<PipelineExecEnv<'_>>();
+            graph.blackboard_mut().insert(frame_globals.clone());
 
-            let (out_tex_opt, out_view) = match pass.target.kind {
-                TargetKind::Present => (None, acquired.as_ref().unwrap().color.clone()),
-                TargetKind::Texture => {
-                    let entry =
-                        ensure_offscreen_output(device, &mut offscreen_outputs, pass.target, size)?;
-                    (Some(entry.0.clone()), entry.1.clone())
-                }
-            };
-
-            let mut lights = collect_lights(pass, animation_seconds);
-            let (atlas, shadow_update) = shadow::Atlas::prepare(
-                device,
-                self.atlases.get(&pass.view_key),
-                shadow_size,
-                &mut lights,
-                queued.casters,
-                &mut shadow_resources,
-            )?;
-            let scope_name = format!("View_{view_idx}_{}", pass.view_key);
-            let view_result: Result<()> = graph.with_scope(scope_name, |g| {
-                let shadow_atlas = atlas.import(g);
-                let output_handle = g.import_texture(
-                    "Output",
-                    out_tex_opt,
-                    out_view,
-                    RgTextureDesc::d2(size[0], size[1], output_format),
-                    ResourceStateFlags::UNDEFINED,
-                    if pass.target.kind == TargetKind::Present {
-                        ResourceStateFlags::PRESENT
-                    } else {
-                        ResourceStateFlags::SHADER_READ_PS
-                    },
-                );
-                let scene_color = g.create_texture(
-                    "SceneColor",
-                    RgTextureDesc::d2(size[0], size[1], SCENE_COLOR),
-                );
-                let depth =
-                    g.create_texture("SceneDepth", RgTextureDesc::d2(size[0], size[1], DEPTH));
-
-                let scene = SceneTextures {
-                    size,
-                    output_format,
-                    scene_color,
-                    depth,
-                    output: output_handle,
-                    shadow_atlas,
-                    prepass_depth: None,
-                    velocity: None,
-                    screen_ao: None,
-                    opaque_snapshot: None,
-                    ssr_history: None,
-                    planar_colors: Vec::new(),
-                    reuse_depth: false,
+            for (view_idx, (pass, queued)) in
+                frame.pbr_passes.iter().zip(features.views).enumerate()
+            {
+                let output_format = match pass.target.kind {
+                    TargetKind::Present => acquired
+                        .as_ref()
+                        .map(|a| a.format)
+                        .ok_or_else(|| Error("missing acquired surface".into()))?,
+                    TargetKind::Texture => OFFSCREEN,
                 };
-                let aspect = size[0] as f32 / size[1].max(1) as f32;
-                // Acquired surfaces can differ from the requested dimensions. Only attachment
-                // sizes change, so all shader keys warmed before acquire remain valid.
-                let post_plan = queued.post.map(|plan| {
-                    if size == [pass.target.width, pass.target.height] {
-                        plan
-                    } else {
-                        post::Plan::new(&pass.post_process, size)
+                let size = match pass.target.kind {
+                    TargetKind::Present => acquired.as_ref().unwrap().size,
+                    TargetKind::Texture => [pass.target.width, pass.target.height],
+                };
+                let shadow_size = pass.shadow_map_size.clamp(256, 4096);
+
+                let (out_tex_opt, out_view) = match pass.target.kind {
+                    TargetKind::Present => (None, acquired.as_ref().unwrap().color.clone()),
+                    TargetKind::Texture => {
+                        let entry = ensure_offscreen_output(
+                            device,
+                            &mut frame_slot.offscreen_outputs,
+                            pass.target,
+                            size,
+                        )?;
+                        (Some(entry.0.clone()), entry.1.clone())
                     }
-                });
-                let mut view_ctx = ViewBuildContext {
-                    device,
-                    shaders,
-                    pipelines: &self.pipelines,
-                    cache: &mut self.cache,
-                    resources: &mut resources,
-                    pass,
-                    size,
-                    output_format,
-                    shadow_size,
-                    lights,
-                    shadow_update,
-                    has_transmitting: queued.transmitting,
-                    custom_vertices: queued.custom_vertices,
-                    lenses: queued.lenses,
-                    animation_seconds,
-                    view_proj: pass.camera.projection(aspect).view_projection(),
-                    prev_post_state: self.post_states.get(&pass.view_key),
-                    history_slots: self.history_slots[&pass.view_key],
-                    meshes: &queued.meshes,
-                    forward_keys: &mut features.forward_keys,
-                    post_plan,
-                    post_prepared: None,
-                    planar_captures: planar::Captures::default(),
-                    planar_pass_batches: Vec::new(),
-                    forward_prepared: None,
                 };
-                recipe.build_view(g, &mut view_ctx, scene, &self.extensions)?;
-                if let Some(post) = view_ctx.post_prepared {
-                    pending_post_states.insert(pass.view_key, post.next);
-                }
-                atlases.insert(pass.view_key, atlas);
-                Ok(())
-            });
-            if let Err(err) = view_result {
-                drop(graph);
-                self.rg_cache.rollback_frame_submission();
-                return Err(err);
-            }
-        }
 
-        let mut exec_env = PipelineExecEnv {
-            pipelines: &self.pipelines,
-            resources: &mut resources,
-            globals: &frame_globals,
-        };
-        let mut encoder = device.encoder();
-        let outputs = match graph.compile_and_execute(device, &mut encoder, &mut exec_env) {
-            Ok(out) => out,
+                let mut lights = collect_lights(pass, animation_seconds);
+                let (atlas, shadow_update) = shadow::Atlas::prepare(
+                    device,
+                    self.atlases.get(&pass.view_key),
+                    shadow_size,
+                    &mut lights,
+                    queued.casters,
+                    &mut frame_slot.shadow_resources,
+                )?;
+                let scope_name = format!("View_{view_idx}_{}", pass.view_key);
+                graph.with_scope(scope_name, |g| -> Result<()> {
+                    let shadow_atlas = atlas.import(g);
+                    let output_handle = g.import_texture(
+                        "Output",
+                        out_tex_opt,
+                        out_view,
+                        RgTextureDesc::d2(size[0], size[1], output_format),
+                        ResourceStateFlags::UNDEFINED,
+                        if pass.target.kind == TargetKind::Present {
+                            ResourceStateFlags::PRESENT
+                        } else {
+                            ResourceStateFlags::SHADER_READ_PS
+                        },
+                    );
+                    let scene_color = g.create_texture(
+                        "SceneColor",
+                        RgTextureDesc::d2(size[0], size[1], SCENE_COLOR),
+                    );
+                    let depth =
+                        g.create_texture("SceneDepth", RgTextureDesc::d2(size[0], size[1], DEPTH));
+
+                    let mut scene = SceneTextures {
+                        size,
+                        output_format,
+                        scene_color,
+                        depth,
+                        output: output_handle,
+                        shadow_atlas,
+                        prepass_depth: None,
+                        velocity: None,
+                        screen_ao: None,
+                        opaque_snapshot: None,
+                        ssr_history: None,
+                        planar_colors: Vec::new(),
+                        reuse_depth: false,
+                    };
+                    let aspect = size[0] as f32 / size[1].max(1) as f32;
+                    // Acquired surfaces can differ from the requested dimensions. Only attachment
+                    // sizes change, so all shader keys warmed before acquire remain valid.
+                    let post_plan = queued.post.map(|plan| {
+                        if size == [pass.target.width, pass.target.height] {
+                            plan
+                        } else {
+                            post::Plan::new(&pass.post_process, size)
+                        }
+                    });
+                    let prev_post_state = self.post_states.get(&pass.view_key);
+                    let mut view_ctx = ViewBuildContext {
+                        device,
+                        shaders,
+                        pipelines: &self.pipelines,
+                        cache: &mut self.cache,
+                        resources: &mut frame_slot.resources,
+                        pass,
+                        size,
+                        output_format,
+                        shadow_size,
+                        lights,
+                        has_transmitting: queued.transmitting,
+                        custom_vertices: queued.custom_vertices,
+                        view_proj: pass.camera.projection(aspect).view_projection(),
+                        prepared: ViewPreparedData {
+                            shadow_update,
+                            ..Default::default()
+                        },
+                    };
+
+                    // Explicit ViewPrepare stage (linear, no hidden cross-feature mutations):
+                    // 1. Post plan, TAA jitter, and keyed cross-frame history import
+                    if let Some(plan) = post_plan {
+                        post::prepare_view(g, &mut view_ctx, &mut scene, plan, prev_post_state)?;
+                    }
+                    // 2. Planar mirror / lens capture culling & transient RG handles
+                    if enable_planar {
+                        planar::prepare_view_captures(g, &mut view_ctx, &mut scene, &queued.lenses);
+                    }
+                    // 3. Unified draw collection across primary, prepass, shadow, and planar captures
+                    forward::prepare_all_view_draws(
+                        g,
+                        &mut view_ctx,
+                        &queued.meshes,
+                        &mut features.forward_keys,
+                        prev_post_state,
+                        scene.reuse_depth,
+                    )?;
+
+                    recipe.build_view(g, &mut view_ctx, scene, &self.extensions)?;
+                    if let Some(post) = view_ctx.prepared.post {
+                        pending_post_states.insert(pass.view_key, post.next);
+                    }
+                    atlases.insert(pass.view_key, atlas);
+                    Ok(())
+                })?;
+            }
+
+            let mut exec_env = PipelineExecEnv {
+                pipelines: &self.pipelines,
+                resources: &mut frame_slot.resources,
+                globals: &frame_globals,
+            };
+            let mut encoder = device.encoder();
+            let outputs = graph.compile_and_execute(device, &mut encoder, &mut exec_env)?;
+            let cmd = encoder.finish();
+            let submission = device.queue().submit(vec![cmd])?;
+            Ok((
+                submission,
+                outputs.executed_pass_count(),
+                outputs.render_pass_group_count(),
+            ))
+        })();
+
+        let (submission, pass_count, rp_group_count) = match run_result {
+            Ok(done) => done,
             Err(err) => {
                 self.rg_cache.rollback_frame_submission();
-                return Err(err);
-            }
-        };
-
-        let cmd = encoder.finish();
-        let submission = match device.queue().submit(vec![cmd]) {
-            Ok(id) => id,
-            Err(err) => {
-                self.rg_cache.rollback_frame_submission();
+                frame_slot.resources.finish();
+                frame_slot.shadow_resources.finish();
                 return Err(err);
             }
         };
 
         // A cut changes the view key. Retire missing views only after submit
-        // succeeds, preserving every camera in this frame and any history
-        // owned by other graph clients. Each submitted view has one atlas.
-        if self.history_slots.len() > atlases.len() {
-            self.history_slots.retain(|key, slots| {
-                if atlases.contains_key(key) {
-                    return true;
-                }
-                self.rg_cache.retire_history_slot(slots.0);
-                self.rg_cache.retire_history_slot(slots.1);
-                false
-            });
-        }
+        // succeeds, preserving every active camera (built-in and extension histories alike).
+        let active_views: HashSet<u64> = atlases.keys().copied().collect();
+        self.rg_cache.retire_missing_view_histories(&active_views);
         self.rg_cache.commit_frame_submission(4);
-        resources.finish();
-        shadow_resources.finish();
+        frame_slot.resources.finish();
+        frame_slot.shadow_resources.finish();
+        frame_slot.submission = Some(submission);
         self.atlases = atlases;
-        self.frames[slot_idx].shadow_resources = shadow_resources;
-        self.frames[slot_idx].resources = resources;
-        self.frames[slot_idx].offscreen_outputs = offscreen_outputs;
-        self.frames[slot_idx].submission = Some(submission);
         self.post_states = pending_post_states;
-        self.pass_count = outputs.executed_pass_count();
-        self.last_rp_group_count = outputs.render_pass_group_count();
+        self.pass_count = pass_count;
+        self.last_rp_group_count = rp_group_count;
 
         if let Some(frame_target) = acquired {
             device.surface().present(frame_target.image)?;
@@ -868,9 +860,9 @@ mod tests {
         let mut allocations: Vec<gfx::TextureView> = Vec::new();
         for i in 0..12 {
             let old = renderer
-                .history_slots
+                .post_states
                 .get(&frame.pbr_passes[1].view_key)
-                .copied();
+                .map(|st| (st.taa_slot, st.adapt_slot));
             frame.number = i;
             frame.pbr_passes[1].view_key = 100 + i;
             assert!(
@@ -879,14 +871,15 @@ mod tests {
                     .unwrap()
             );
             let history = renderer.rg_cache.history();
-            assert_eq!(renderer.history_slots.len(), 2);
+            // 2 active views × 2 keyed post history slots (post_taa + post_adapt)
+            assert_eq!(history.keyed_slot_count(), 4);
             assert_eq!(renderer.post_states[&10].number, i as u32);
             assert_eq!(renderer.post_states[&(100 + i)].number, 0);
             if let Some((taa, adapt)) = old {
                 assert!(history.get(taa).is_none() && history.get(adapt).is_none());
             }
-            for &(taa, adapt) in renderer.history_slots.values() {
-                for slot in [taa, adapt] {
+            for st in renderer.post_states.values() {
+                for slot in [st.taa_slot, st.adapt_slot] {
                     let view = &history.get(slot).unwrap().view;
                     if !allocations.iter().any(|v| v.same_resource(view)) {
                         allocations.push(view.clone());

@@ -122,6 +122,9 @@ fn main_stack_preserves_pass_order_history_and_preview_isolation() {
             );
         }
     }
+    assert!(samples(&steady, "ForwardOpaque", "ShadowAtlas"));
+    assert!(samples(&steady, "Transparent", "ShadowAtlas"));
+    assert!(samples(&steady, "post_scatter", "ShadowAtlas"));
     assert!(samples(&steady, "ForwardOpaque", "ScreenAO"));
     assert!(samples(&steady, "ForwardOpaque", "OldTaaHistory"));
     assert!(samples(&steady, "Transparent", "OpaqueSnapshot"));

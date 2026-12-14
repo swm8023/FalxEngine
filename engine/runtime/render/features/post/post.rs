@@ -6,24 +6,27 @@ use crate::fileloader::uid::AssetUid;
 use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{CameraPose, Error, Result};
 use crate::render::features::{
-    PackedLights, PbrShaders, PipelineExecEnv, PipelineKey, RenderFeature, SCENE_COLOR,
-    SceneTextures, ViewBuildContext,
+    FrameGlobals, PackedLights, PbrShaders, PipelineExecEnv, PipelineKey, RenderFeature,
+    SCENE_COLOR, SceneTextures, ViewBuildContext,
 };
 use crate::render::graph::{
-    AttachmentAccess, HistoryFallback, RenderGraph, ResourceStateFlags, RgHandle, RgHistorySlot,
-    RgRead, RgTextureDesc, TextureTag,
+    AttachmentAccess, HistoryFallback, HistoryReuseMode, RenderGraph, ResourceStateFlags, RgHandle,
+    RgHistorySlot, RgRead, RgTextureDesc, TextureTag,
 };
 use crate::render::pbr::{PbrDrawItem, PbrPass, matrix_bytes};
 use crate::render::{ExposureMode, PostProcessSettings as Settings};
 use crate::rhi::gfx;
 use effects::Target;
 pub use effects::*;
+pub(crate) use setup::prepare_view;
 use std::collections::{HashMap, HashSet};
 
 type Size = [u32; 2];
 type Name = &'static str;
 const DEPTH_NAME: Name = "depth_tex";
 const VELOCITY: Name = "velocity";
+pub const TAA_HISTORY_KEY: &str = "post_taa";
+pub const ADAPT_HISTORY_KEY: &str = "post_adapt";
 // Two samples per world cell in the 16³ neighbourhood in dust_vertex.
 pub const DUST_INSTANCES: u32 = 2 * 16 * 16 * 16;
 

@@ -104,7 +104,7 @@ macro_rules! post_chain {
                 graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
                 view: &mut ViewBuildContext<'v>,
             ) -> Result<()> {
-                let Some(post) = view.post_prepared.as_mut() else { return Ok(()) };
+                let Some(post) = view.prepared.post.as_mut() else { return Ok(()) };
                 let range = post.plan.ranges.$field.clone();
                 if range.is_empty() { return Ok(()) }
                 graph.with_scope($label, |g| {
@@ -145,7 +145,8 @@ impl RenderFeature for PostPreAoFeature {
         scene: &mut SceneTextures,
     ) -> Result<()> {
         if view
-            .post_prepared
+            .prepared
+            .post
             .as_ref()
             .is_some_and(|post| !post.plan.ranges.ao.is_empty())
         {
@@ -162,7 +163,7 @@ impl RenderFeature for PostPreAoFeature {
         graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
-        let Some(post) = view.post_prepared.as_mut() else {
+        let Some(post) = view.prepared.post.as_mut() else {
             return Ok(());
         };
         let range = post.plan.ranges.ao.clone();

@@ -336,19 +336,20 @@ impl Captures {
     }
 }
 
-impl RenderFeature for PlanarFeature {
-    fn prepare(
-        &self,
-        graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
-        view: &mut ViewBuildContext<'_>,
-        scene: &mut SceneTextures,
-    ) -> Result<()> {
-        let mut captures = prepare_captures(view.pass, view.view_proj, view.size, &view.lenses);
-        scene.planar_colors = allocate_planar_handles(graph, &mut captures);
-        view.planar_captures = captures;
-        Ok(())
-    }
+/// Explicit per-view planar mirror & lens capture culling + RG handle allocation,
+/// invoked during `ViewPrepare` before unified draw collection.
+pub(crate) fn prepare_view_captures(
+    graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+    view: &mut ViewBuildContext<'_>,
+    scene: &mut SceneTextures,
+    lenses: &[optics::Lens],
+) {
+    let mut captures = prepare_captures(view.pass, view.view_proj, view.size, lenses);
+    scene.planar_colors = allocate_planar_handles(graph, &mut captures);
+    view.prepared.planar_captures = captures;
+}
 
+impl RenderFeature for PlanarFeature {
     fn name(&self) -> &'static str {
         "PlanarFeature"
     }
@@ -358,11 +359,11 @@ impl RenderFeature for PlanarFeature {
         graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
-        if view.planar_pass_batches.is_empty() {
+        if view.prepared.planar_batches.is_empty() {
             return Ok(());
         }
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
-        let batches = std::mem::take(&mut view.planar_pass_batches);
+        let batches = std::mem::take(&mut view.prepared.planar_batches);
         graph.with_scope("PlanarCaptures", |g| -> Result<()> {
             for (idx, batch) in batches.into_iter().enumerate() {
                 if batch.clip_depth {

@@ -113,7 +113,18 @@ pub struct PipelineExecEnv<'a> {
     pub globals: &'a FrameGlobals,
 }
 
-/// Per-view staging context handed sequentially to each `RenderFeature` inside a Pipeline.
+/// Pre-recipe prepared draw & capture data populated explicitly during `ViewPrepare`
+/// before `Recipe::build_view` executes, eliminating hidden cross-feature preparation coupling.
+#[derive(Default)]
+pub struct ViewPreparedData<'a> {
+    pub shadow_update: Option<shadow::Update<'a>>,
+    pub post: Option<post::ViewPostPlan>,
+    pub planar_captures: planar::Captures,
+    pub planar_batches: Vec<planar::PlanarPassBatch>,
+    pub forward: Option<forward::PreparedForward>,
+}
+
+/// Per-view context handed sequentially to each `RenderFeature` inside a Pipeline.
 pub struct ViewBuildContext<'a> {
     pub device: &'a dyn gpu::Device,
     pub shaders: PbrShaders<'a>,
@@ -125,24 +136,10 @@ pub struct ViewBuildContext<'a> {
     pub output_format: gfx::Format,
     pub shadow_size: u32,
     pub lights: PackedLights,
-    pub shadow_update: Option<shadow::Update<'a>>,
     pub has_transmitting: bool,
     pub custom_vertices: bool,
-    pub lenses: Vec<planar::optics::Lens>,
-    pub animation_seconds: f32,
     pub view_proj: Mat4,
-    pub prev_post_state: Option<&'a post::ViewPostState>,
-    pub(crate) post_plan: Option<post::Plan>,
-    pub(crate) history_slots: (
-        crate::render::graph::RgHistorySlot,
-        crate::render::graph::RgHistorySlot,
-    ),
-    pub(crate) meshes: &'a [forward::PreparedMesh],
-    pub(crate) forward_keys: &'a mut forward::ForwardKeys,
-    pub post_prepared: Option<post::ViewPostPlan>,
-    pub planar_captures: planar::Captures,
-    pub planar_pass_batches: Vec<planar::PlanarPassBatch>,
-    pub forward_prepared: Option<forward::PreparedForward>,
+    pub prepared: ViewPreparedData<'a>,
 }
 
 /// Uniform feature contract composed by `MainPbrPipeline` and `PreviewPipeline`.

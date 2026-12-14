@@ -158,3 +158,158 @@ fn views_sharing_a_target_only_capture_glass_where_needed() {
         .collect::<Vec<_>>();
     assert_eq!(glass_views, ["View_1_20"]);
 }
+
+#[test]
+fn extension_can_allocate_use_and_retire_its_own_keyed_history() {
+    use crate::render::graph::{
+        HistoryFallback, HistoryReuseMode, ResourceStateFlags, RgTextureDesc,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct TemporalExt {
+        seen_valid: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl RenderFeature for TemporalExt {
+        fn name(&self) -> &'static str {
+            "TemporalExt"
+        }
+
+        fn add_passes(
+            &self,
+            graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+            view: &mut ViewBuildContext<'_>,
+        ) -> Result<()> {
+            let slot = graph.history_slot(
+                view.pass.view_key,
+                "ext_temporal",
+                HistoryReuseMode::ExactMatch,
+            );
+            let desc = RgTextureDesc::d2(view.size[0], view.size[1], SCENE_COLOR);
+            let imp = graph.import_history(
+                view.device,
+                "ExtPrev",
+                slot,
+                desc,
+                HistoryFallback::Black,
+            )?;
+            self.seen_valid.lock().unwrap().push(imp.is_valid);
+            let next = graph.create_texture("ExtNext", desc);
+            let mut p = graph.add_raster_pass("TemporalExtPass");
+            p.read_texture(imp.handle, ResourceStateFlags::SHADER_READ_PS);
+            p.use_color_target(0, next, AttachmentAccess::WriteOverwrite);
+            p.execute(|_| Ok(()));
+            graph.extract_history(next, slot, ResourceStateFlags::SHADER_READ_PS)?;
+            Ok(())
+        }
+    }
+
+    let seen_valid = Arc::new(Mutex::new(Vec::new()));
+    let mut renderer = PbrRenderer::default();
+    let mut dev = FakeDevice::default_wgpu_like();
+    let lib = test_shader_library();
+    renderer
+        .extensions
+        .insert(
+            PipelineKind::MainPbr,
+            FeaturePoint::BeforePost,
+            TemporalExt {
+                seen_valid: seen_valid.clone(),
+            },
+        )
+        .unwrap();
+
+    // Frame 1 & Frame 2 on view_key=10 -> frame 1 invalid, frame 2 valid
+    for n in 1..=2 {
+        let frame = Frame {
+            number: n,
+            pbr_passes: vec![make_test_pass(1, 10, false, false)],
+        };
+        renderer
+            .draw(&mut dev, PbrShaders::web(&lib), &frame)
+            .unwrap();
+    }
+    assert_eq!(*seen_valid.lock().unwrap(), vec![false, true]);
+    assert_eq!(renderer.rg_cache().history().keyed_slot_count(), 1);
+
+    // Camera cut to view_key=20 -> view 10's extension history slot must be retired!
+    let frame3 = Frame {
+        number: 3,
+        pbr_passes: vec![make_test_pass(1, 20, false, false)],
+    };
+    renderer
+        .draw(&mut dev, PbrShaders::web(&lib), &frame3)
+        .unwrap();
+    assert_eq!(*seen_valid.lock().unwrap(), vec![false, true, false]);
+    assert_eq!(
+        renderer.rg_cache().history().keyed_slot_count(),
+        1,
+        "departed view's extension history slot must be retired after commit"
+    );
+}
+
+#[test]
+fn frame_slot_preserves_offscreen_outputs_on_mid_frame_error() {
+    struct FailOnce;
+    impl RenderFeature for FailOnce {
+        fn name(&self) -> &'static str {
+            "FailOnce"
+        }
+        fn add_passes(
+            &self,
+            _graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+            _view: &mut ViewBuildContext<'_>,
+        ) -> Result<()> {
+            Err(Error("injected mid-frame build error".into()))
+        }
+    }
+
+    let mut renderer = PbrRenderer::default();
+    let mut dev = FakeDevice::default_wgpu_like();
+    let lib = test_shader_library();
+    let frame1 = Frame {
+        number: 1,
+        pbr_passes: vec![make_test_pass(1, 10, false, false)],
+    };
+    renderer
+        .draw(&mut dev, PbrShaders::web(&lib), &frame1)
+        .unwrap();
+    let view_before = renderer
+        .output(TargetId(1))
+        .expect("offscreen output exists after frame 1")
+        .clone();
+
+    // Inject mid-frame failure in frame 2
+    renderer
+        .extensions
+        .insert(PipelineKind::MainPbr, FeaturePoint::BeforePost, FailOnce)
+        .unwrap();
+    let frame2 = Frame {
+        number: 2,
+        pbr_passes: vec![make_test_pass(1, 10, false, false)],
+    };
+    assert!(
+        renderer
+            .draw(&mut dev, PbrShaders::web(&lib), &frame2)
+            .is_err()
+    );
+    assert!(
+        renderer.output(TargetId(1)).is_some(),
+        "mid-frame error must not drop FrameSlot::offscreen_outputs"
+    );
+
+    // Remove failing extension and render frame 3 -> reuses exact same offscreen output view!
+    assert!(renderer.extensions.remove(PipelineKind::MainPbr, "FailOnce"));
+    let frame3 = Frame {
+        number: 3,
+        pbr_passes: vec![make_test_pass(1, 10, false, false)],
+    };
+    renderer
+        .draw(&mut dev, PbrShaders::web(&lib), &frame3)
+        .unwrap();
+    let view_after = renderer.output(TargetId(1)).unwrap();
+    assert!(
+        view_before.same_resource(view_after),
+        "FrameSlot offscreen texture view must survive a failed frame without reallocation"
+    );
+}

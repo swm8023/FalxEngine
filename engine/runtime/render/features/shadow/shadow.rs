@@ -248,7 +248,7 @@ impl RenderFeature for ShadowFeature {
         graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
-        let Some(update) = view.shadow_update.take() else {
+        let Some(update) = view.prepared.shadow_update.take() else {
             return Ok(());
         };
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();

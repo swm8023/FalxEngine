@@ -161,9 +161,9 @@ impl RenderGraphCache {
         }
     }
 
-    /// Drop the logical history of a departed view after successful submission.
+    /// Drop the logical history of a single slot after successful submission.
     /// Only the storage can be reused by a subsequent history write.
-    pub(crate) fn retire_history_slot(&mut self, slot: RgHistorySlot) {
+    pub fn retire_history_slot(&mut self, slot: RgHistorySlot) {
         if let Some((old, usage)) = self.history.remove_slot_with_usage(slot) {
             self.allocator
                 .return_retired_texture(old.desc, usage, old.texture, old.view);
