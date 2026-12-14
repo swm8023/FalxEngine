@@ -526,9 +526,14 @@ fn cull_dead_passes<Env>(graph: &mut RenderGraph<'_, Env>) -> Vec<u16> {
         }
     }
 
+    // Only true data dependencies (RAW) propagate liveness backwards.
+    // WAR and WAW are ordering constraints between live passes and must never resurrect
+    // unconsumed readers (such as an unused OpaqueSnapshot) or completely overwritten writers.
     let mut incoming: Vec<Vec<u16>> = vec![Vec::new(); pass_count];
     for edge in &graph.cache.edges {
-        incoming[edge.to_pass as usize].push(edge.from_pass);
+        if edge.kind == DependencyKind::Raw {
+            incoming[edge.to_pass as usize].push(edge.from_pass);
+        }
     }
 
     while let Some(cur) = queue.pop_front() {
@@ -1010,6 +1015,815 @@ fn compute_lifetimes_and_mobile_opts<Env>(
                     *deduced_usage |= gpu::TextureUsage::TRANSIENT;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod culling_tests {
+    use super::super::tests::FakeDevice;
+    use super::super::{
+        AttachmentAccess, FetchKind, HistoryReuseMode, RenderGraph, RenderGraphCache,
+        ResourceStateFlags, RgBufferDesc, RgCaptureMode, RgDebugSnapshot, RgHandle, RgTextureDesc,
+        SubresourceRange, TextureTag,
+    };
+    use crate::rhi::{gfx, gpu::Device as _};
+
+    fn import_backbuffer<Env>(
+        graph: &mut RenderGraph<'_, Env>,
+        device: &FakeDevice,
+    ) -> RgHandle<TextureTag> {
+        let view = gfx::TextureView::new(device.id(), "backbuffer");
+        graph.import_texture(
+            "Backbuffer",
+            None,
+            view,
+            RgTextureDesc::d2(128, 128, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        )
+    }
+
+    #[test]
+    fn war_edge_does_not_resurrect_dead_reader_and_allows_rp_merge() {
+        let device = FakeDevice::mobile_tbdr();
+        let mut cache = RenderGraphCache::default();
+        cache.set_capture_mode(RgCaptureMode::Live);
+        let mut executed = Vec::new();
+        let mut encoder = device.encoder();
+
+        {
+            let mut graph = cache.begin_frame::<Vec<&'static str>>();
+            let backbuffer = import_backbuffer(&mut graph, &device);
+            let scene_color = graph.create_texture(
+                "SceneColor",
+                RgTextureDesc::d2(128, 128, gfx::Format::Rgba16Float),
+            );
+            let scene_depth = graph.create_texture(
+                "SceneDepth",
+                RgTextureDesc::d2(128, 128, gfx::Format::Depth32Float),
+            );
+            let opaque_snapshot = graph.create_texture(
+                "OpaqueSnapshot",
+                RgTextureDesc::d2(128, 128, gfx::Format::Rgba16Float),
+            );
+
+            {
+                let mut p = graph.add_raster_pass("ForwardOpaque");
+                p.use_color_target(0, scene_color, AttachmentAccess::WriteClear([0.0; 4]));
+                p.use_depth_stencil(scene_depth, AttachmentAccess::WriteClear(1.0));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("ForwardOpaque");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("Skybox");
+                p.use_color_target(0, scene_color, AttachmentAccess::ReadModifyWrite);
+                p.use_depth_readonly(scene_depth);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("Skybox");
+                    Ok(())
+                });
+            }
+            // Reads SceneColor + SceneDepth and writes OpaqueSnapshot, which nobody consumes.
+            // Transparent's ReadModifyWrite on SceneColor emits a WAR edge from this pass.
+            {
+                let mut p = graph.add_raster_pass("OpaqueSnapshot");
+                let _c = p.read_texture(scene_color, ResourceStateFlags::SHADER_READ_PS);
+                let _d = p.read_texture(scene_depth, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, opaque_snapshot, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("OpaqueSnapshot");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("Transparent");
+                p.use_color_target(0, scene_color, AttachmentAccess::ReadModifyWrite);
+                p.use_depth_readonly(scene_depth);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("Transparent");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("ToneMap");
+                let _c = p.read_texture(scene_color, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, backbuffer, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("ToneMap");
+                    Ok(())
+                });
+            }
+
+            let out = graph
+                .compile_and_execute(&device, &mut encoder, &mut executed)
+                .unwrap();
+            assert_eq!(out.executed_pass_count(), 4);
+            // ForwardOpaque + Skybox + Transparent merge into 1 RP + ToneMap = 2 RPs!
+            assert_eq!(out.render_pass_group_count(), 2);
+        }
+
+        assert_eq!(executed, vec!["ForwardOpaque", "Skybox", "Transparent", "ToneMap"]);
+
+        let snap = RgDebugSnapshot::decode_binary(cache.last_snapshot_bytes().unwrap()).unwrap();
+        let os_pass = snap.passes.iter().find(|p| p.name == "OpaqueSnapshot").unwrap();
+        assert!(os_pass.is_culled);
+
+        let os_res = snap.resources.iter().find(|r| r.name == "OpaqueSnapshot").unwrap();
+        assert!(os_res.is_culled);
+        let os_node = cache.textures.iter().find(|t| t.name == "OpaqueSnapshot").unwrap();
+        assert!(os_node.physical_texture.is_none());
+
+        // Because OpaqueSnapshot was culled, nothing samples SceneDepth -> Memoryless!
+        let depth_res = snap.resources.iter().find(|r| r.name == "SceneDepth").unwrap();
+        assert!(depth_res.memoryless_eligible);
+        assert!(depth_res.is_memoryless);
+    }
+
+    #[test]
+    fn waw_edge_does_not_resurrect_completely_overwritten_dead_writer() {
+        let device = FakeDevice::default_wgpu_like();
+        let mut cache = RenderGraphCache::default();
+        let mut executed = Vec::new();
+        let mut encoder = device.encoder();
+
+        {
+            let mut graph = cache.begin_frame::<Vec<&'static str>>();
+            let backbuffer = import_backbuffer(&mut graph, &device);
+            let color = graph.create_texture(
+                "Color",
+                RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float),
+            );
+            let dead_input = graph.create_texture(
+                "DeadInput",
+                RgTextureDesc::d2(64, 64, gfx::Format::Rgba8),
+            );
+
+            {
+                let mut p = graph.add_raster_pass("DeadProducer");
+                p.use_color_target(0, dead_input, AttachmentAccess::WriteClear([0.0; 4]));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("DeadProducer");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("DeadFirstWrite");
+                let _r = p.read_texture(dead_input, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, color, AttachmentAccess::WriteClear([1.0; 4]));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("DeadFirstWrite");
+                    Ok(())
+                });
+            }
+            // Completely overwrites Color without reading DeadFirstWrite's output -> WAW edge only.
+            {
+                let mut p = graph.add_raster_pass("FullOverwrite");
+                p.use_color_target(0, color, AttachmentAccess::WriteClear([0.2; 4]));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("FullOverwrite");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("Present");
+                let _r = p.read_texture(color, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, backbuffer, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("Present");
+                    Ok(())
+                });
+            }
+
+            let out = graph
+                .compile_and_execute(&device, &mut encoder, &mut executed)
+                .unwrap();
+            assert_eq!(out.executed_pass_count(), 2);
+        }
+
+        assert_eq!(executed, vec!["FullOverwrite", "Present"]);
+        let dead_in = cache.textures.iter().find(|t| t.name == "DeadInput").unwrap();
+        assert!(dead_in.is_culled);
+        assert!(dead_in.physical_texture.is_none());
+    }
+
+    #[test]
+    fn cascading_dead_chain_attached_only_via_war_is_entirely_culled() {
+        let device = FakeDevice::default_wgpu_like();
+        let mut cache = RenderGraphCache::default();
+        let mut executed = Vec::new();
+        let mut encoder = device.encoder();
+
+        {
+            let mut graph = cache.begin_frame::<Vec<&'static str>>();
+            let backbuffer = import_backbuffer(&mut graph, &device);
+            let scene = graph.create_texture(
+                "Scene",
+                RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float),
+            );
+            let dead_a = graph.create_texture("DeadA", RgTextureDesc::d2(64, 64, gfx::Format::Rgba8));
+            let dead_b = graph.create_texture("DeadB", RgTextureDesc::d2(64, 64, gfx::Format::Rgba8));
+            let dead_c = graph.create_texture("DeadC", RgTextureDesc::d2(64, 64, gfx::Format::Rgba8));
+
+            {
+                let mut p = graph.add_raster_pass("SceneBase");
+                p.use_color_target(0, scene, AttachmentAccess::WriteClear([0.0; 4]));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("SceneBase");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("DeadStep1");
+                p.use_color_target(0, dead_a, AttachmentAccess::WriteClear([0.0; 4]));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("DeadStep1");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("DeadStep2");
+                let _a = p.read_texture(dead_a, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, dead_b, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("DeadStep2");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("DeadLeafWithWar");
+                let _b = p.read_texture(dead_b, ResourceStateFlags::SHADER_READ_PS);
+                let _s = p.read_texture(scene, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, dead_c, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("DeadLeafWithWar");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("SceneOverlay");
+                p.use_color_target(0, scene, AttachmentAccess::ReadModifyWrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("SceneOverlay");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("Present");
+                let _s = p.read_texture(scene, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, backbuffer, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("Present");
+                    Ok(())
+                });
+            }
+
+            let out = graph
+                .compile_and_execute(&device, &mut encoder, &mut executed)
+                .unwrap();
+            assert_eq!(out.executed_pass_count(), 3);
+        }
+
+        assert_eq!(executed, vec!["SceneBase", "SceneOverlay", "Present"]);
+        for name in ["DeadA", "DeadB", "DeadC"] {
+            let tex = cache.textures.iter().find(|t| t.name == name).unwrap();
+            assert!(tex.is_culled, "{name} should be culled");
+            assert!(tex.physical_texture.is_none(), "{name} should allocate zero memory");
+        }
+    }
+
+    #[test]
+    fn live_reader_between_writer_and_modifier_remains_alive_via_raw() {
+        let device = FakeDevice::default_wgpu_like();
+        let mut cache = RenderGraphCache::default();
+        let mut executed = Vec::new();
+        let mut encoder = device.encoder();
+
+        {
+            let mut graph = cache.begin_frame::<Vec<&'static str>>();
+            let backbuffer = import_backbuffer(&mut graph, &device);
+            let scene_color = graph.create_texture(
+                "SceneColor",
+                RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float),
+            );
+            let opaque_snapshot = graph.create_texture(
+                "OpaqueSnapshot",
+                RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float),
+            );
+
+            {
+                let mut p = graph.add_raster_pass("Forward");
+                p.use_color_target(0, scene_color, AttachmentAccess::WriteClear([0.0; 4]));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("Forward");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("OpaqueSnapshot");
+                let _c = p.read_texture(scene_color, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, opaque_snapshot, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("OpaqueSnapshot");
+                    Ok(())
+                });
+            }
+            // Transparent actually consumes OpaqueSnapshot via RAW!
+            {
+                let mut p = graph.add_raster_pass("Transparent");
+                let _s = p.read_texture(opaque_snapshot, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, scene_color, AttachmentAccess::ReadModifyWrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("Transparent");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("Present");
+                let _c = p.read_texture(scene_color, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, backbuffer, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("Present");
+                    Ok(())
+                });
+            }
+
+            let out = graph
+                .compile_and_execute(&device, &mut encoder, &mut executed)
+                .unwrap();
+            assert_eq!(out.executed_pass_count(), 4);
+        }
+
+        assert_eq!(
+            executed,
+            vec!["Forward", "OpaqueSnapshot", "Transparent", "Present"]
+        );
+        let snap_tex = cache
+            .textures
+            .iter()
+            .find(|t| t.name == "OpaqueSnapshot")
+            .unwrap();
+        assert!(!snap_tex.is_culled);
+        assert!(snap_tex.physical_texture.is_some());
+    }
+
+    #[test]
+    fn read_modify_write_chain_preserves_initial_writer_via_raw() {
+        let device = FakeDevice::default_wgpu_like();
+        let mut cache = RenderGraphCache::default();
+        let mut executed = Vec::new();
+        let mut encoder = device.encoder();
+
+        {
+            let mut graph = cache.begin_frame::<Vec<&'static str>>();
+            let backbuffer = import_backbuffer(&mut graph, &device);
+            let scene = graph.create_texture(
+                "Scene",
+                RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float),
+            );
+
+            {
+                let mut p = graph.add_raster_pass("Base");
+                p.use_color_target(0, scene, AttachmentAccess::WriteClear([0.0; 4]));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("Base");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("Overlay1");
+                p.use_color_target(0, scene, AttachmentAccess::ReadModifyWrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("Overlay1");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("Overlay2");
+                p.use_color_target(0, scene, AttachmentAccess::ReadModifyWrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("Overlay2");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("Present");
+                let _s = p.read_texture(scene, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, backbuffer, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("Present");
+                    Ok(())
+                });
+            }
+
+            let out = graph
+                .compile_and_execute(&device, &mut encoder, &mut executed)
+                .unwrap();
+            assert_eq!(out.executed_pass_count(), 4);
+            assert_eq!(out.render_pass_group_count(), 2);
+        }
+
+        assert_eq!(executed, vec!["Base", "Overlay1", "Overlay2", "Present"]);
+    }
+
+    #[test]
+    fn external_extracted_and_never_cull_roots_preserve_raw_producers_while_culling_war_reader() {
+        let device = FakeDevice::default_wgpu_like();
+        let mut cache = RenderGraphCache::default();
+        let hist_slot = cache.allocate_history_slot(HistoryReuseMode::ExactMatch);
+        let mut executed = Vec::new();
+        let mut encoder = device.encoder();
+
+        {
+            let mut graph = cache.begin_frame::<Vec<&'static str>>();
+            let ext_tex = import_backbuffer(&mut graph, &device);
+            let t_ext = graph.create_texture("ForExt", RgTextureDesc::d2(32, 32, gfx::Format::Rgba8));
+            let t_hist = graph.create_texture("ForHist", RgTextureDesc::d2(32, 32, gfx::Format::Rgba8));
+            let hist_out = graph.create_texture("HistOut", RgTextureDesc::d2(32, 32, gfx::Format::Rgba8));
+            let t_nc = graph.create_texture("ForNeverCull", RgTextureDesc::d2(32, 32, gfx::Format::Rgba8));
+            let dead_out = graph.create_texture("DeadExtOut", RgTextureDesc::d2(32, 32, gfx::Format::Rgba8));
+
+            {
+                let mut p = graph.add_raster_pass("ProdForExt");
+                p.use_color_target(0, t_ext, AttachmentAccess::WriteClear([0.0; 4]));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("ProdForExt");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("WriteExt1");
+                let _r = p.read_texture(t_ext, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, ext_tex, AttachmentAccess::WriteClear([0.0; 4]));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("WriteExt1");
+                    Ok(())
+                });
+            }
+            // Dead reader of External texture before WriteExt2 modifies it (WAR edge to root).
+            {
+                let mut p = graph.add_raster_pass("DeadExtReader");
+                let _r = p.read_texture(ext_tex, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, dead_out, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("DeadExtReader");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("WriteExt2");
+                p.use_color_target(0, ext_tex, AttachmentAccess::ReadModifyWrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("WriteExt2");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("ProdForHist");
+                p.use_color_target(0, t_hist, AttachmentAccess::WriteClear([0.0; 4]));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("ProdForHist");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("WriteHist");
+                let _r = p.read_texture(t_hist, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, hist_out, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("WriteHist");
+                    Ok(())
+                });
+            }
+            graph
+                .extract_history(hist_out, hist_slot, ResourceStateFlags::SHADER_READ_PS)
+                .unwrap();
+
+            {
+                let mut p = graph.add_raster_pass("ProdForNeverCull");
+                p.use_color_target(0, t_nc, AttachmentAccess::WriteClear([0.0; 4]));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("ProdForNeverCull");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_compute_pass("NeverCullSideEffect");
+                p.never_cull();
+                let _r = p.read_texture(t_nc, ResourceStateFlags::SHADER_READ_CS);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("NeverCullSideEffect");
+                    Ok(())
+                });
+            }
+
+            let out = graph
+                .compile_and_execute(&device, &mut encoder, &mut executed)
+                .unwrap();
+            assert_eq!(out.executed_pass_count(), 7);
+        }
+
+        assert_eq!(
+            executed,
+            vec![
+                "ProdForExt",
+                "WriteExt1",
+                "WriteExt2",
+                "ProdForHist",
+                "WriteHist",
+                "ProdForNeverCull",
+                "NeverCullSideEffect",
+            ]
+        );
+        let dead_tex = cache.textures.iter().find(|t| t.name == "DeadExtOut").unwrap();
+        assert!(dead_tex.is_culled);
+        assert!(dead_tex.physical_texture.is_none());
+    }
+
+    #[test]
+    fn subresource_dead_mip_pass_is_culled_while_all_mip_reader_keeps_all_writers() {
+        let device = FakeDevice::default_wgpu_like();
+        let mut cache = RenderGraphCache::default();
+
+        // Case A: Dead mip 1 downsample reads mip 0 before ModifyMip0 writes mip 0 (WAR on mip 0).
+        // Present only reads mip 0 -> DeadMip1 must be culled!
+        let mut executed_a = Vec::new();
+        let mut encoder_a = device.encoder();
+        {
+            let mut graph = cache.begin_frame::<Vec<&'static str>>();
+            let backbuffer = import_backbuffer(&mut graph, &device);
+            let pyr = graph.create_texture(
+                "Pyramid",
+                RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float).with_mips(2),
+            );
+            {
+                let mut p = graph.add_compute_pass("WriteMip0");
+                let _w = p.write_texture_subresource(
+                    pyr,
+                    SubresourceRange::mip(0),
+                    ResourceStateFlags::STORAGE_WRITE_CS,
+                );
+                p.execute(|ctx| {
+                    ctx.env_mut().push("WriteMip0");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_compute_pass("DeadMip1");
+                let _r = p.read_texture_subresource(
+                    pyr,
+                    SubresourceRange::mip(0),
+                    ResourceStateFlags::SHADER_READ_CS,
+                );
+                let _w = p.write_texture_subresource(
+                    pyr,
+                    SubresourceRange::mip(1),
+                    ResourceStateFlags::STORAGE_WRITE_CS,
+                );
+                p.execute(|ctx| {
+                    ctx.env_mut().push("DeadMip1");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_compute_pass("UpdateMip0");
+                let _rw = p.write_texture_subresource(
+                    pyr,
+                    SubresourceRange::mip(0),
+                    ResourceStateFlags::STORAGE_READ_WRITE_CS,
+                );
+                p.execute(|ctx| {
+                    ctx.env_mut().push("UpdateMip0");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("PresentMip0");
+                let _r = p.read_texture_subresource(
+                    pyr,
+                    SubresourceRange::mip(0),
+                    ResourceStateFlags::SHADER_READ_PS,
+                );
+                p.use_color_target(0, backbuffer, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("PresentMip0");
+                    Ok(())
+                });
+            }
+
+            let out = graph
+                .compile_and_execute(&device, &mut encoder_a, &mut executed_a)
+                .unwrap();
+            assert_eq!(out.executed_pass_count(), 3);
+        }
+        assert_eq!(executed_a, vec!["WriteMip0", "UpdateMip0", "PresentMip0"]);
+
+        // Case B: Present reads SubresourceRange::ALL -> both mip 0 and mip 1 writers stay alive!
+        let mut executed_b = Vec::new();
+        let mut encoder_b = device.encoder();
+        {
+            let mut graph = cache.begin_frame::<Vec<&'static str>>();
+            let backbuffer = import_backbuffer(&mut graph, &device);
+            let pyr = graph.create_texture(
+                "PyramidAll",
+                RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float).with_mips(2),
+            );
+            {
+                let mut p = graph.add_compute_pass("WriteMip0");
+                let _w = p.write_texture_subresource(
+                    pyr,
+                    SubresourceRange::mip(0),
+                    ResourceStateFlags::STORAGE_WRITE_CS,
+                );
+                p.execute(|ctx| {
+                    ctx.env_mut().push("WriteMip0");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_compute_pass("WriteMip1");
+                let _r = p.read_texture_subresource(
+                    pyr,
+                    SubresourceRange::mip(0),
+                    ResourceStateFlags::SHADER_READ_CS,
+                );
+                let _w = p.write_texture_subresource(
+                    pyr,
+                    SubresourceRange::mip(1),
+                    ResourceStateFlags::STORAGE_WRITE_CS,
+                );
+                p.execute(|ctx| {
+                    ctx.env_mut().push("WriteMip1");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("PresentAll");
+                let _r = p.read_texture(pyr, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, backbuffer, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("PresentAll");
+                    Ok(())
+                });
+            }
+
+            let out = graph
+                .compile_and_execute(&device, &mut encoder_b, &mut executed_b)
+                .unwrap();
+            assert_eq!(out.executed_pass_count(), 3);
+        }
+        assert_eq!(executed_b, vec!["WriteMip0", "WriteMip1", "PresentAll"]);
+    }
+
+    #[test]
+    fn buffer_war_and_waw_do_not_resurrect_dead_compute_passes() {
+        let device = FakeDevice::default_wgpu_like();
+        let mut cache = RenderGraphCache::default();
+        let mut executed = Vec::new();
+        let mut encoder = device.encoder();
+
+        {
+            let mut graph = cache.begin_frame::<Vec<&'static str>>();
+            let backbuffer = import_backbuffer(&mut graph, &device);
+            let shared_buf = graph.create_buffer("SharedBuf", RgBufferDesc::new(1024));
+            let dead_buf = graph.create_buffer("DeadBuf", RgBufferDesc::new(2048));
+
+            // Dead WAW writer overwritten by LiveInit
+            {
+                let mut p = graph.add_compute_pass("DeadBufInit");
+                let _w = p.write_buffer(shared_buf, ResourceStateFlags::STORAGE_WRITE_CS);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("DeadBufInit");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_compute_pass("LiveBufInit");
+                let _w = p.write_buffer(shared_buf, ResourceStateFlags::STORAGE_WRITE_CS);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("LiveBufInit");
+                    Ok(())
+                });
+            }
+            // Dead WAR reader of shared_buf before UpdateBuf modifies it
+            {
+                let mut p = graph.add_compute_pass("DeadBufInspect");
+                let _r = p.read_buffer(shared_buf, ResourceStateFlags::SHADER_READ_CS);
+                let _w = p.write_buffer(dead_buf, ResourceStateFlags::STORAGE_WRITE_CS);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("DeadBufInspect");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_compute_pass("UpdateBuf");
+                let _rw = p.write_buffer(shared_buf, ResourceStateFlags::STORAGE_READ_WRITE_CS);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("UpdateBuf");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("ConsumeBuf");
+                let _r = p.read_buffer(shared_buf, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, backbuffer, AttachmentAccess::WriteClear([0.0; 4]));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("ConsumeBuf");
+                    Ok(())
+                });
+            }
+
+            let out = graph
+                .compile_and_execute(&device, &mut encoder, &mut executed)
+                .unwrap();
+            assert_eq!(out.executed_pass_count(), 3);
+        }
+
+        assert_eq!(executed, vec!["LiveBufInit", "UpdateBuf", "ConsumeBuf"]);
+        let dead = cache.buffers.iter().find(|b| b.name == "DeadBuf").unwrap();
+        assert!(dead.is_culled);
+        assert!(dead.physical.is_none());
+    }
+
+    #[test]
+    fn copy_pass_war_and_fetch_lowered_dead_branch_are_culled() {
+        let device = FakeDevice::default_wgpu_like();
+        let mut cache = RenderGraphCache::default();
+        let mut executed = Vec::new();
+        let mut encoder = device.encoder();
+
+        {
+            let mut graph = cache.begin_frame::<Vec<&'static str>>();
+            let backbuffer = import_backbuffer(&mut graph, &device);
+            let scene = graph.create_texture(
+                "Scene",
+                RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float),
+            );
+            let dead_copy_dst = graph.create_texture(
+                "DeadCopyDst",
+                RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float),
+            );
+
+            {
+                let mut p = graph.add_raster_pass("SceneBase");
+                p.use_color_target(0, scene, AttachmentAccess::WriteClear([0.0; 4]));
+                p.execute(|ctx| {
+                    ctx.env_mut().push("SceneBase");
+                    Ok(())
+                });
+            }
+            // Dead Copy pass reading Scene before SceneOverlay modifies Scene (WAR),
+            // followed by a dead SingleLayer Framebuffer Fetch pass that lowers to Ping-Pong.
+            {
+                let mut p = graph.add_copy_pass("DeadCopySnapshot");
+                let _r = p.read_texture(scene, ResourceStateFlags::COPY_SRC);
+                let _w = p.write_texture(dead_copy_dst, ResourceStateFlags::COPY_DST);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("DeadCopySnapshot");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("DeadFetchOnCopy");
+                let _pair = p.use_color_target_fetch(0, dead_copy_dst, FetchKind::SingleLayer);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("DeadFetchOnCopy");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("SceneOverlay");
+                p.use_color_target(0, scene, AttachmentAccess::ReadModifyWrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("SceneOverlay");
+                    Ok(())
+                });
+            }
+            {
+                let mut p = graph.add_raster_pass("Present");
+                let _r = p.read_texture(scene, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, backbuffer, AttachmentAccess::WriteOverwrite);
+                p.execute(|ctx| {
+                    ctx.env_mut().push("Present");
+                    Ok(())
+                });
+            }
+
+            let out = graph
+                .compile_and_execute(&device, &mut encoder, &mut executed)
+                .unwrap();
+            assert_eq!(out.executed_pass_count(), 3);
+            // SceneBase + SceneOverlay merge into 1 RP + Present = 2 RPs
+            assert_eq!(out.render_pass_group_count(), 2);
+        }
+
+        assert_eq!(executed, vec!["SceneBase", "SceneOverlay", "Present"]);
+        for name in ["DeadCopyDst", "DeadCopyDst_fetch_pp"] {
+            let tex = cache.textures.iter().find(|t| t.name == name).unwrap();
+            assert!(tex.is_culled, "{name} should be culled");
+            assert!(tex.physical_texture.is_none(), "{name} should allocate zero memory");
         }
     }
 }
