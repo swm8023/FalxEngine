@@ -133,11 +133,18 @@ fn build_editor_ui(root: &Path, output: &Path) -> Result<()> {
             .status()?
     };
     if !status.success() {
-        return Err(format!("building editor frontend UI failed ({status}); run `npm install` first").into());
+        return Err(format!(
+            "building editor frontend UI failed ({status}); run `npm install` first"
+        )
+        .into());
     }
     let staged = root.join("build/editor-ui");
     if !staged.join("index.html").is_file() {
-        return Err(format!("editor UI build missing {}", staged.join("index.html").display()).into());
+        return Err(format!(
+            "editor UI build missing {}",
+            staged.join("index.html").display()
+        )
+        .into());
     }
     let old_assets = output.join("ui-assets");
     if old_assets.is_dir() {
@@ -147,14 +154,19 @@ fn build_editor_ui(root: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn editor(root: &Path) -> Result<()> {
-    let output = root.join("dist/editor");
-    fs::create_dir_all(&output)?;
-    wasm(root, &output, "falx-editor", "editor-runtime")?;
-    browser_host(root, &output)?;
-    build_editor_ui(root, &output)?;
+pub fn editor_runtime(root: &Path, output: &Path) -> Result<()> {
+    fs::create_dir_all(output)?;
+    wasm(root, output, "falx-editor", "editor-runtime")?;
+    browser_host(root, output)?;
     let shader_lib = project_assets::editor_shader_library(root)?;
     fs::write(output.join("shaders.fshader"), shader_lib.encode()?)?;
+    Ok(())
+}
+
+pub fn editor(root: &Path) -> Result<()> {
+    let output = root.join("dist/editor");
+    editor_runtime(root, &output)?;
+    build_editor_ui(root, &output)?;
     println!("Editor built at {}", output.display());
     Ok(())
 }

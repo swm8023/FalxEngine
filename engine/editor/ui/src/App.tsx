@@ -38,6 +38,10 @@ export const App: React.FC = () => {
     useEditorStore.getState().setBridge(bridge);
 
     (async () => {
+      // StrictMode replays effects on mount. Let its synchronous cleanup
+      // cancel the first run before starting the shared Wasm/WebGPU engine.
+      await Promise.resolve();
+      if (cancelled) return;
       try {
         await bridge.init(canvas, () => {
           if (!cancelled) useEditorStore.getState().syncFromBridge();
