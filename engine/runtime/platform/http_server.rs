@@ -255,7 +255,12 @@ fn open_file(root: &Path, relative: &Path) -> std::result::Result<PathBuf, u16> 
     }
     Ok(path)
 }
-fn handle(stream: &mut TcpStream, root: &Path, post: Option<&PostHandler>) -> io::Result<()> {
+fn handle(
+    stream: &mut TcpStream,
+    root: &Path,
+    mounts: &HashMap<PathBuf, PathBuf>,
+    post: Option<&PostHandler>,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let request = match Request::read(stream) {
@@ -281,7 +286,14 @@ fn handle(stream: &mut TcpStream, root: &Path, post: Option<&PostHandler>) -> io
         Ok(path) => path,
         Err(status) => return error(stream, status),
     };
-    let mut path = match open_file(root, &relative) {
+    // Resolve the virtual first component after decoding. Keep canonical file
+    // checks scoped to the selected directory, including directory indexes.
+    let mut parts = relative.iter();
+    let (root, relative) = match parts.next().and_then(|name| mounts.get(Path::new(name))) {
+        Some(directory) => (directory.as_path(), parts.as_path()),
+        None => (root, relative.as_path()),
+    };
+    let mut path = match open_file(root, relative) {
         Ok(path) => path,
         Err(status) => return error(stream, status),
     };
@@ -369,6 +381,7 @@ fn handle(stream: &mut TcpStream, root: &Path, post: Option<&PostHandler>) -> io
 }
 pub struct StaticServer {
     root: PathBuf,
+    mounts: HashMap<PathBuf, PathBuf>,
     listener: TcpListener,
     shutdown: Shutdown,
 }
@@ -401,9 +414,21 @@ impl StaticServer {
         };
         Ok(Self {
             root,
+            mounts: HashMap::new(),
             listener,
             shutdown,
         })
+    }
+    pub fn mount(&mut self, name: &str, directory: &Path) -> io::Result<()> {
+        let path = directory.canonicalize()?;
+        if !path.is_dir() || Path::new(name).file_name() != Some(name.as_ref()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid directory mount",
+            ));
+        }
+        self.mounts.insert(name.into(), path);
+        Ok(())
     }
     pub fn address(&self) -> SocketAddr {
         self.shutdown.address
@@ -425,6 +450,7 @@ impl StaticServer {
     fn run_with_post_handler(self, post: Option<Arc<PostHandler>>) -> io::Result<()> {
         let Self {
             root,
+            mounts,
             listener,
             shutdown,
         } = self;
@@ -434,6 +460,7 @@ impl StaticServer {
         for index in 0..4 {
             let receiver = receiver.clone();
             let root = root.clone();
+            let mounts = mounts.clone();
             let stopped = shutdown.stopped.clone();
             let post = post.clone();
             workers.push(
@@ -453,7 +480,8 @@ impl StaticServer {
                             if stopped.load(Ordering::Acquire) {
                                 return;
                             }
-                            if let Err(error) = handle(&mut stream, &root, post.as_deref()) {
+                            if let Err(error) = handle(&mut stream, &root, &mounts, post.as_deref())
+                            {
                                 log::warn!(target: "falx::platform", "HTTP connection: {error}");
                             }
                         }
@@ -527,6 +555,29 @@ mod tests {
         worker.join().unwrap().unwrap();
         assert!(TcpStream::connect(address).is_err());
     }
+    #[test]
+    fn mount_serves_only_the_named_directory() {
+        let root = Fixture::new();
+        let project = Fixture::new();
+        fs::write(project.0.join("project.toml"), b"office").unwrap();
+        let mut server = StaticServer::bind(&root.0, 0).unwrap();
+        server.mount("office", &project.0).unwrap();
+        let address = server.address();
+        let shutdown = server.shutdown_handle();
+        let worker = thread::spawn(move || server.run());
+        let get = |path: &str| {
+            let mut client = TcpStream::connect(address).unwrap();
+            write!(client, "GET {path} HTTP/1.1\r\n\r\n").unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
+        };
+        assert!(get("/office/project.toml").ends_with("office"));
+        assert!(get("/project.toml").starts_with("HTTP/1.1 404"));
+        assert!(get("/office/%2e%2e/index.html").starts_with("HTTP/1.1 403"));
+        shutdown.stop();
+        worker.join().unwrap().unwrap();
+    }
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
@@ -548,7 +599,7 @@ mod tests {
             let root = self.0.clone();
             let worker = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                handle(&mut stream, &root, None).unwrap();
+                handle(&mut stream, &root, &HashMap::new(), None).unwrap();
             });
             let mut client = TcpStream::connect(address).unwrap();
             client.write_all(request.as_bytes()).unwrap();

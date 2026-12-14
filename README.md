@@ -4,14 +4,28 @@ FalxEngine 是浏览器优先的 Rust 跨平台 3D 游戏引擎框架。浏览�
 
 ## 启动编辑器
 
-安装 Rust stable、Wasm 编译目标，以及支持 WebGPU 和 Wasm SIMD128 的浏览器。在仓库根目录运行：
+安装 Rust stable、Node.js（含 npm）和支持 WebGPU、Wasm SIMD128 的浏览器。首次使用时，在仓库根目录安装编译目标和前端依赖。
 
 ```powershell
 rustup target add wasm32-unknown-unknown
+npm ci
+```
+
+日常开发在仓库根目录运行一个命令。
+
+```powershell
 cargo run
 ```
 
-打开 `http://127.0.0.1:8810/`。使用 `cargo run -- editor --port 8811` 指定端口。
+终端显示 `Falx Editor (Vite HMR)` 后，打开 [本地编辑器](http://127.0.0.1:8810/)。`cargo run` 和 `cargo run -- editor` 都会启动 Vite 和 Rust 服务。保存 React、TypeScript 或 CSS 后，Vite 会自动更新页面。修改 Rust、内置 Shader 或宿主脚本后，按 Ctrl+C 停止服务，重新执行 `cargo run`。
+
+- 本机已有 `examples/college-office/.falx/manifest.json` 时，打开 [Office 场景](http://127.0.0.1:8810/?preview=office)。场景以只读方式加载，修改后可另存为本地工程。
+- 使用 `cargo run -- editor --port 8811` 指定端口，或传入 `--port 0` 自动选择空闲端口。以终端打印的地址为准。
+- 只调试界面时，运行 `npm run editor:dev`，在 Vite 打印的地址后加 `?mock=1`，可跳过 Wasm 编译。
+
+### 打包编辑器
+
+`cargo run -- build` 执行 Vite 生产构建，将前端、Wasm、宿主脚本和内置 Shader 库组装到 `dist/editor/`。开发服务使用独立的 `build/editor-dev/` 目录。静态预览可运行 `cargo run -- serve --directory dist/editor`，导出和工程 Shader 编译接口由开发服务提供。
 
 ### 场景视口导航
 
@@ -20,8 +34,6 @@ cargo run
 **Alt + 左键** 围绕观察点旋转，**中键** 平移，滚轮缩放。在场景层级选中对象后按 **F** 聚焦。模型、材质标签页仍可直接拖动旋转预览。
 
 视口标签栏的相机菜单可调整移速、鼠标灵敏度、加速时间、移动平滑和 Y 轴反转，偏好保存在当前浏览器。点击 **回到主相机** 恢复场景机位。自由视角只影响编辑器预览，不写入工程或撤销历史。
-
-`cargo run -- build` 构建 `dist/editor/`（含编辑器 Wasm、模块化原生 ESM UI 与内置 Web `shaders.fshader`）。通过 `cargo run` 或 `cargo run -- editor` 启动的本地服务同时提供同源导出 API（`/api/export/<web|dx12|vulkan|android>`）。
 
 ### 目录工程与持久化
 
@@ -95,8 +107,8 @@ cargo test --workspace --locked
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --locked -- -D warnings
-cargo run -- build
 npm ci
+cargo run -- build
 npm run test:host
 node --test engine/tools/navigation.test.mjs
 npm run test:browser

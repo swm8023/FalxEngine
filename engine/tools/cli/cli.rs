@@ -1,4 +1,5 @@
 mod android_build;
+mod editor_dev;
 mod export;
 mod project_assets;
 mod web_build;
@@ -178,7 +179,7 @@ fn run() -> Result<()> {
     let options = Options::parse(env::args_os().skip(1))?;
     if options.help {
         println!(
-            "Falx CLI\n\n  cargo run                                                              Build and start the local editor\n  cargo run -- editor [--port 8810]                                      Build and start the local editor\n  cargo run -- build                                                     Build Web editor files\n  cargo run -- serve --directory DIR [--port 8810]                       Serve a static directory\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk>\n\nUse --port 0 to choose an available local port."
+            "Falx CLI\n\n  cargo run                                                              Start the local editor with Vite HMR\n  cargo run -- editor [--port 8810]                                      Start the local editor with Vite HMR\n  cargo run -- build                                                     Build production editor files in dist/editor\n  cargo run -- serve --directory DIR [--port 8810]                       Serve a static directory\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk>\n\nUse --port 0 to choose an available local port."
         );
         return Ok(());
     }
@@ -285,16 +286,7 @@ fn run() -> Result<()> {
         Action::Serve => {
             server::serve(&options.directory.unwrap_or(editor_directory), options.port)?
         }
-        Action::Editor => {
-            web_build::editor(&root)?;
-            let server = server::StaticServer::bind(&editor_directory, options.port)?;
-            println!(
-                "Serving {} at http://{}",
-                editor_directory.display(),
-                server.address()
-            );
-            server.run_editor(move |route, bytes| export::request(&root, route, &bytes))?;
-        }
+        Action::Editor => editor_dev::run(root, options.port)?,
     }
     Ok(())
 }

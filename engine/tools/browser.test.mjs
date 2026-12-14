@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdir, readFile, writeFile, cp, mkdtemp } from "node:fs/promises";
+import { mkdir, readFile, writeFile, cp, mkdtemp, unlink } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { chromium } from "playwright";
 import { resolve } from "node:path";
 import { extractExport, validateExport } from "./zip-test-utils.mjs";
@@ -35,12 +36,61 @@ function cliExport(executable, target, project, output) {
   });
 }
 
+function buildCli() {
+  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
+  execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
+  return resolve(targetDir, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
+}
+
+test("editor dev mode serves Wasm, same-origin APIs and HMR", { timeout: 240000 }, async () => {
+  const server = await start(buildCli(), ["--port", "0"]);
+  const { base } = server;
+  let browser;
+  try {
+    assert.match(await (await fetch(base)).text(), /\/@vite\/client/);
+    for (const route of ["/api/export/web", "/api/shaders/compile"]) {
+      const post = origin => fetch(base + route, { method: "POST", headers: { Origin: origin }, body: "bad project" });
+      assert.equal((await post(base)).status, 400, "same-origin uploads reach the Rust handler");
+      assert.equal((await post("http://other.example")).status, 403);
+    }
+
+    browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+    const page = await browser.newPage();
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const office = existsSync("examples/college-office/.falx/manifest.json");
+    await page.goto(office ? base + "/?preview=office" : base);
+    await page.waitForFunction(() => document.querySelector("#loading")?.hidden &&
+      document.querySelector("#viewport")?.dataset.psoWarm === "true", undefined, { timeout: 90000 });
+    if (office) assert.match(await page.locator("body").innerText(), /HTTP 只读/);
+
+    // Change an isolated stylesheet and verify HMR without reloading the document.
+    const probe = `hmr-probe-${process.pid}.css`;
+    const file = resolve("engine/editor/ui", probe);
+    await writeFile(file, ":root { --falx-probe: before }", { flag: "wx" });
+    try {
+      await page.evaluate(async url => {
+        await import(url);
+        window.hmrProbe = true;
+      }, "/" + probe);
+      await writeFile(file, ":root { --falx-probe: after }");
+      await page.waitForFunction(() => window.hmrProbe &&
+        getComputedStyle(document.documentElement).getPropertyValue("--falx-probe").trim() === "after");
+    } finally {
+      await unlink(file);
+    }
+
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser?.close();
+    server.process.kill();
+  }
+});
+
 test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 export", { timeout: 360000 }, async () => {
   await mkdir("build/verification", { recursive: true });
   const root = await mkdtemp("build/verification/gfx-browser-");
-  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
-  execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
-  const executable = resolve(targetDir, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
+  const executable = buildCli();
   const server = await start(executable, ["editor", "--port", "0"]);
   const base = server.base;
   let browser, playerServer;
@@ -212,7 +262,7 @@ test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 ex
     assert.equal(await page.locator("#saved-state").textContent(), "已保存");
 
     // HTTP directory project open (read-only) with generated .falx/manifest.json
-    const httpDir = resolve("dist/editor/verification-project");
+    const httpDir = resolve("build/editor-dev/verification-project");
     await cp("examples/small-scene", httpDir, { recursive: true, force: true });
     execFileSync(executable, ["cook", "--directory", httpDir, "--platform", "web"], { stdio: "pipe", windowsHide: true });
     await page.locator("#menu-project-btn").click();
@@ -359,9 +409,7 @@ test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 ex
 test("migrated examples/pbr renders and live material edits update the viewport", { timeout: 360000 }, async () => {
   await mkdir("build/verification", { recursive: true });
   const root = resolve(await mkdtemp("build/verification/pbr-browser-"));
-  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
-  execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
-  const executable = resolve(targetDir, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
+  const executable = buildCli();
 
   const inspection = execFileSync(executable, ["inspect", "--project", "examples/pbr", "--platform", "web"], { encoding: "utf8", windowsHide: true });
   assert.match(inspection, /USE_BASE_COLOR_TEXTURE.*Bool\(false\)/);

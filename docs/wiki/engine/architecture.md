@@ -134,6 +134,10 @@ TAA 在场景线性 HDR 空间中完成。启用新路径时，渲染器将前�
 
 ## 浏览器编辑器工作台与四端宿主
 
+`cargo run` 和 `cargo run -- editor` 共用[开发入口](../../../engine/tools/cli/editor_dev.rs)。Vite 监听 `127.0.0.1:8810`（可用 `--port` 覆盖），提供前端源码和热更新。Rust 在本机空闲端口提供 `build/editor-dev/` 下的运行资源、`/api/export/*` 和 `/api/shaders/compile`。[Vite 代理](../../../engine/editor/ui/vite.config.ts)将同源请求转发给 Rust。若本机有 `examples/college-office/`，开发服务将它只读挂载到 `/office/`，可通过 `/?preview=office` 打开场景。
+
+开发启动跳过前端打包。`cargo run -- build` 调用[编辑器构建流程](../../../engine/tools/cli/web_build.rs)，将 Vite 生产构建从 `build/editor-ui/` 复制到 `dist/editor/`，与 Wasm、宿主脚本和 Shader 库一起发布。
+
 - **浏览器编辑器**：基于 Vite + React 19 + TypeScript + Zustand 的深炭灰可扩展工作台（`engine/editor/ui/`），由 `falx-cli build` 触发前端构建并与 Wasm/宿主脚本装配至 `dist/editor/`；通过 `PanelRegistry`、`CommandRegistry` 与左右 Activity/Tool Rail、底部 Dock、可拖拽分割条、视口专注模式与 `localStorage` 持久化支持多窗口扩展。底部工作台内置 **RenderGraph 可视化调试面板**（`panels/renderGraph/`），经 Wasm 线性内存直读 `FLXRG001` 紧凑二进制快照并通过 `renderGraphBinary.ts` 无损解码，支持单帧定格/实时跟随、DAG 节点图、双轴冻结 Pass × Resource 生命周期序列图（点击资源高亮所有读写 Pass，点击 Pass 高亮所有读写资源）与物理资源池槽位复用 2D 视图及 Inspector 联动。前端通过 `EngineBridge` 解耦真实 `WasmEngineBridge` 与 `?mock=1` `MockEngineBridge`（支持零 Wasm 编译毫秒级 HMR 预览），通过分类型注册的 `ThumbnailPipeline` 为贴图、HDRI 与 PBR 材质生成缩略图并复用 Local/HTTP 文件通道缓存至 `.falx/thumbnails/`；打开含自定义 `.shader.toml` 的工程时，自动向本地 `falx-cli editor` 同源端点 `POST /api/shaders/compile` 请求编译并通过 `editor_load_shaders` 热注入 WebGPU 视口（离线时平滑回退内置 `Lit`），材质检查器提供内置 `Lit` 与工程自定义 Shader 的实时切换。 [编辑服务](../../../engine/editor/service/editor_service.rs) · [编辑器编译接口](../../../engine/tools/cli/export.rs) · [编辑器 UI 入口](../../../engine/editor/ui/src/App.tsx) · [RenderGraph 面板](../../../engine/editor/ui/src/panels/renderGraph/RenderGraphPanel.tsx)
 - **Web 播放器**：加载 `paks.json` 指向的多 `.fpak` v3 与内嵌 WGSL `ShaderLibrary`，在 Wasm 内驱动 Game -> Render -> RHI。 [浏览器运行时](../../../engine/runtime/application/browser.rs)
 - **Windows DX12 / PC Vulkan 播放器**：Win32 窗口 + Game/Render/RHI 三线程有界通道，分别内嵌离线编译的 SM6 DXIL 与 SPIR-V `shaders.fshader`，挂载同目录多 `.fpak` v3，并支持 `--verify-gpu` 与 `--verify-offscreen` 硬件回归验证。 [原生启动器](../../../engine/launchers/native/native_launcher.rs)
