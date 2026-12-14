@@ -1,8 +1,10 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useEditorStore } from "@/core/editorStore";
 import { countEffects } from "@/core/postProcess";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { PreviewViews } from "./PreviewViews";
+import { NavigationSettings } from "./NavigationSettings";
+import { useViewState } from "@/core/navigation";
 import { TextureEditorView } from "./TextureEditorView";
 import type { ModelInspection } from "@/core/types";
 
@@ -46,6 +48,9 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
   }, [activeTab.kind, activeTab.uid, bridge]);
 
   const isMock = bridge?.mode === "mock";
+  const navigating = useViewState(s => s.flying);
+  const sceneNavigation = ready && !isMock && activeTab.kind === "scene";
+  const viewsRef = useRef<{ reset: () => void }>(null);
   const [renderScale, setRenderScale] = useState("auto");
 
   return (
@@ -77,6 +82,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           ))}
         </div>
         <div className="tabbar-meta">
+          {sceneNavigation && <NavigationSettings onReset={() => viewsRef.current?.reset()} />}
           {!isMock && activeTab.kind !== "texture" && (
             <select id="viewport-scale" value={renderScale} aria-label="视口渲染比例"
               title="自动采用项目推荐精度。更高比例会增加显存占用和渲染时间。"
@@ -100,6 +106,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           hidden={activeTab.kind === "texture"}
         >
           <canvas id="viewport" tabIndex={-1} ref={canvasRef} className="viewport-canvas"
+            data-flying={navigating} data-scene={sceneNavigation}
             data-render-scale={renderScale} aria-label="场景视口" />
           <div id="loading" className="loading-overlay" role="status" hidden={ready && !bootError && !loadingProject}>
             {bootError ? `初始化失败: ${bootError}` : loadingProject || "正在初始化 WebGPU…"}
@@ -179,7 +186,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
 
           <div className="vp-hud-tr">
             {bridge && ready && activeTab.kind === "scene" && (
-              <PreviewViews key={projectEpoch + ":" + snapshot.activeScene} bridge={bridge}
+              <PreviewViews key={projectEpoch + ":" + snapshot.activeScene} ref={viewsRef} bridge={bridge}
                 scene={snapshot.activeScene} canvasRef={canvasRef} />
             )}
             {focusMode && (
@@ -195,7 +202,10 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           </div>
 
           <div className="vp-hud-bl">
-            <span>拖动旋转视角 · 滚轮缩放 · 双击资源打开独立标签页</span>
+            <span>{sceneNavigation
+              ? navigating ? "WASD 移动 · Q/E 升降 · Shift 加速 · 滚轮调速 · Esc 取消"
+                : "右键 + WASD 漫游 · Alt + 左键环绕 · 中键平移 · F 聚焦"
+              : "拖动旋转视角 · 滚轮缩放 · 双击资源打开独立标签页"}</span>
           </div>
         </div>
 
