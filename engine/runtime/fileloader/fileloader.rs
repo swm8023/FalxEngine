@@ -2,6 +2,7 @@ pub mod assets;
 pub mod cooked;
 pub mod mount;
 pub mod shader;
+pub mod streamer;
 pub mod uid;
 
 pub const PACKAGE_MAGIC: &[u8; 8] = b"FLXPACK1";

@@ -15,7 +15,7 @@ use std::{
 };
 
 const MAX_HEADERS: usize = 16 * 1024;
-const MAX_POST_BODY: usize = 64 * 1024 * 1024;
+const MAX_POST_BODY: usize = 128 * 1024 * 1024;
 struct Request {
     method: String,
     target: String,
@@ -81,7 +81,197 @@ pub struct PostResponse {
     pub body: Vec<u8>,
 }
 
+/// Decoded HTTP request delivered to a custom `StaticServer::run_router` callback.
+pub struct HttpRequest {
+    pub method: String,
+    pub target: String,
+    pub path: String,
+    pub query: Option<String>,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+/// Complete HTTP response returned by a router callback.
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn bytes(status: u16, content_type: impl Into<String>, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: content_type.into(),
+            headers: Vec::new(),
+            body,
+        }
+    }
+
+    pub fn text(status: u16, text: impl Into<String>) -> Self {
+        Self::bytes(status, "text/plain; charset=utf-8", text.into().into_bytes())
+    }
+
+    pub fn json(status: u16, body: Vec<u8>) -> Self {
+        Self::bytes(status, "application/json", body)
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+/// Routing decision returned by `StaticServer::run_router`.
+pub enum RouteResult {
+    Handled(HttpResponse),
+    StaticFile(PathBuf),
+    NotHandled,
+}
+
 type PostHandler = dyn Fn(&str, Vec<u8>) -> PostResponse + Send + Sync;
+type RouterHandler = dyn Fn(HttpRequest) -> RouteResult + Send + Sync;
+
+fn same_origin_ok(headers: &HashMap<String, String>) -> bool {
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|value| value == "cross-site")
+    {
+        return false;
+    }
+    let Some(origin) = headers.get("origin") else {
+        return true;
+    };
+    let Some(host) = headers.get("host").map(String::as_str).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    origin == &format!("http://{host}") || origin == &format!("https://{host}")
+}
+
+fn read_request_body(
+    stream: &mut TcpStream,
+    headers: &HashMap<String, String>,
+    prefix_bytes: Vec<u8>,
+    require_content_length: bool,
+) -> std::result::Result<Vec<u8>, u16> {
+    if headers.contains_key("transfer-encoding") {
+        return Err(400);
+    }
+    let Some(raw_len) = headers.get("content-length") else {
+        return if require_content_length {
+            Err(400)
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let length = raw_len.parse::<usize>().map_err(|_| 400_u16)?;
+    if length > MAX_POST_BODY {
+        return Err(413);
+    }
+    let mut body = prefix_bytes;
+    if body.len() > length {
+        return Err(400);
+    }
+    let prefix = body.len();
+    body.resize(length, 0);
+    if length > prefix && stream.read_exact(&mut body[prefix..]).is_err() {
+        return Err(400);
+    }
+    Ok(body)
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    method: &str,
+    resp: HttpResponse,
+) -> io::Result<()> {
+    let mut headers: Vec<(&str, String)> = Vec::with_capacity(resp.headers.len() + 3);
+    let has_cache_control = resp
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
+    headers.push(("Content-Type", resp.content_type));
+    headers.push(("Content-Length", resp.body.len().to_string()));
+    if !has_cache_control {
+        headers.push(("Cache-Control", "no-store".into()));
+    }
+    for (k, v) in &resp.headers {
+        headers.push((k.as_str(), v.clone()));
+    }
+    response(stream, resp.status, &headers)?;
+    if method != "HEAD" && !resp.body.is_empty() {
+        stream.write_all(&resp.body)?;
+    }
+    Ok(())
+}
+
+fn serve_file(
+    stream: &mut TcpStream,
+    method: &str,
+    req_headers: &HashMap<String, String>,
+    path: &Path,
+) -> io::Result<()> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(_) => return error(stream, 404),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return error(stream, 404);
+    }
+    let length = metadata.len();
+    let modified = metadata
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let etag = format!("\"{modified:x}-{length:x}\"");
+    let requested = req_headers.get("range").filter(|_| {
+        req_headers
+            .get("if-range")
+            .is_none_or(|value| value == &etag)
+    });
+    let (start, count) = match requested {
+        Some(value) => match byte_range(value, length) {
+            Ok(range) => range,
+            Err(status) => {
+                return response(
+                    stream,
+                    status,
+                    &[
+                        ("Content-Length", "0".into()),
+                        ("Content-Range", format!("bytes */{length}")),
+                    ],
+                );
+            }
+        },
+        None => (0, length),
+    };
+    let mut headers = vec![
+        ("Content-Type", mime(path).to_owned()),
+        ("Content-Length", count.to_string()),
+        ("Accept-Ranges", "bytes".into()),
+        ("ETag", etag),
+        ("Cache-Control", "no-store".into()),
+    ];
+    if requested.is_some() {
+        headers.push((
+            "Content-Range",
+            format!("bytes {start}-{}/{length}", start + count - 1),
+        ));
+    }
+    response(
+        stream,
+        if requested.is_some() { 206 } else { 200 },
+        &headers,
+    )?;
+    if method == "GET" {
+        file.seek(SeekFrom::Start(start))?;
+        io::copy(&mut file.take(count), stream)?;
+    }
+    Ok(())
+}
 
 fn handle_post(stream: &mut TcpStream, request: Request, handler: &PostHandler) -> io::Result<()> {
     let port = stream.local_addr()?.port();
@@ -140,12 +330,16 @@ fn handle_post(stream: &mut TcpStream, request: Request, handler: &PostHandler) 
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         206 => "Partial Content",
         301 => "Moved Permanently",
+        304 => "Not Modified",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        412 => "Precondition Failed",
         413 => "Content Too Large",
         416 => "Range Not Satisfiable",
         431 => "Request Header Fields Too Large",
@@ -260,13 +454,112 @@ fn handle(
     root: &Path,
     mounts: &HashMap<PathBuf, PathBuf>,
     post: Option<&PostHandler>,
+    router: Option<&RouterHandler>,
 ) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let request = match Request::read(stream) {
         Ok(request) => request,
         Err(status) => return error(stream, status),
     };
+    if let Some(router) = router {
+        let is_mutating = matches!(request.method.as_str(), "POST" | "PUT" | "DELETE");
+        if (is_mutating || request.headers.contains_key("origin")) && !same_origin_ok(&request.headers)
+        {
+            return error(stream, 403);
+        }
+        let (rel_path, raw_path) = match decode_path(&request.target) {
+            Ok((p, r)) => (p, r.to_owned()),
+            Err(status) => return error(stream, status),
+        };
+        let query = request.target.split_once('?').map(|(_, q)| q.to_owned());
+        let decoded_path = format!(
+            "/{}",
+            rel_path
+                .iter()
+                .map(|part| part.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let body = match read_request_body(
+            stream,
+            &request.headers,
+            request.body_prefix,
+            matches!(request.method.as_str(), "POST" | "PUT"),
+        ) {
+            Ok(b) => b,
+            Err(status) => return error(stream, status),
+        };
+        let method = request.method.clone();
+        let req_headers = request.headers.clone();
+        let target = request.target.clone();
+        let raw_ends_slash = raw_path.ends_with('/');
+        match router(HttpRequest {
+            method: request.method,
+            target: request.target,
+            path: decoded_path,
+            query,
+            headers: request.headers,
+            body,
+        }) {
+            RouteResult::Handled(resp) => return write_http_response(stream, &method, resp),
+            RouteResult::StaticFile(file_path) => {
+                if !matches!(method.as_str(), "GET" | "HEAD") {
+                    return response(
+                        stream,
+                        405,
+                        &[
+                            ("Content-Length", "0".into()),
+                            ("Allow", "GET, HEAD".into()),
+                        ],
+                    );
+                }
+                return serve_file(stream, &method, &req_headers, &file_path);
+            }
+            RouteResult::NotHandled => {
+                if !matches!(method.as_str(), "GET" | "HEAD") {
+                    return response(
+                        stream,
+                        405,
+                        &[
+                            ("Content-Length", "0".into()),
+                            ("Allow", "GET, HEAD".into()),
+                        ],
+                    );
+                }
+                let mut parts = rel_path.iter();
+                let (root, relative) = match parts.next().and_then(|name| mounts.get(Path::new(name))) {
+                    Some(directory) => (directory.as_path(), parts.as_path()),
+                    None => (root, rel_path.as_path()),
+                };
+                let mut path = match open_file(root, relative) {
+                    Ok(path) => path,
+                    Err(status) => return error(stream, status),
+                };
+                if path.is_dir() {
+                    if !raw_ends_slash {
+                        let query_str = target
+                            .split_once('?')
+                            .map(|(_, q)| format!("?{q}"))
+                            .unwrap_or_default();
+                        return response(
+                            stream,
+                            301,
+                            &[
+                                ("Content-Length", "0".into()),
+                                ("Location", format!("{raw_path}/{query_str}")),
+                            ],
+                        );
+                    }
+                    path = match open_file(root, &relative.join("index.html")) {
+                        Ok(path) => path,
+                        Err(status) => return error(stream, status),
+                    };
+                }
+                return serve_file(stream, &method, &req_headers, &path);
+            }
+        }
+    }
     if request.method == "POST"
         && let Some(post) = post
     {
@@ -286,8 +579,6 @@ fn handle(
         Ok(path) => path,
         Err(status) => return error(stream, status),
     };
-    // Resolve the virtual first component after decoding. Keep canonical file
-    // checks scoped to the selected directory, including directory indexes.
     let mut parts = relative.iter();
     let (root, relative) = match parts.next().and_then(|name| mounts.get(Path::new(name))) {
         Some(directory) => (directory.as_path(), parts.as_path()),
@@ -318,66 +609,7 @@ fn handle(
             Err(status) => return error(stream, status),
         };
     }
-    let mut file = match File::open(&path) {
-        Ok(file) => file,
-        Err(_) => return error(stream, 404),
-    };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return error(stream, 404);
-    }
-    let length = metadata.len();
-    let modified = metadata
-        .modified()?
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let etag = format!("\"{modified:x}-{length:x}\"");
-    let requested = request.headers.get("range").filter(|_| {
-        request
-            .headers
-            .get("if-range")
-            .is_none_or(|value| value == &etag)
-    });
-    let (start, count) = match requested {
-        Some(value) => match byte_range(value, length) {
-            Ok(range) => range,
-            Err(status) => {
-                return response(
-                    stream,
-                    status,
-                    &[
-                        ("Content-Length", "0".into()),
-                        ("Content-Range", format!("bytes */{length}")),
-                    ],
-                );
-            }
-        },
-        None => (0, length),
-    };
-    let mut headers = vec![
-        ("Content-Type", mime(&path).to_owned()),
-        ("Content-Length", count.to_string()),
-        ("Accept-Ranges", "bytes".into()),
-        ("ETag", etag),
-        ("Cache-Control", "no-store".into()),
-    ];
-    if requested.is_some() {
-        headers.push((
-            "Content-Range",
-            format!("bytes {start}-{}/{length}", start + count - 1),
-        ));
-    }
-    response(
-        stream,
-        if requested.is_some() { 206 } else { 200 },
-        &headers,
-    )?;
-    if request.method == "GET" {
-        file.seek(SeekFrom::Start(start))?;
-        io::copy(&mut file.take(count), stream)?;
-    }
-    Ok(())
+    serve_file(stream, &request.method, &request.headers, &path)
 }
 pub struct StaticServer {
     root: PathBuf,
@@ -400,6 +632,10 @@ impl Shutdown {
 }
 impl StaticServer {
     pub fn bind(directory: &Path, port: u16) -> io::Result<Self> {
+        Self::bind_addr("127.0.0.1", port, directory)
+    }
+
+    pub fn bind_addr(host: &str, port: u16, directory: &Path) -> io::Result<Self> {
         let root = directory.canonicalize()?;
         if !root.is_dir() {
             return Err(io::Error::new(
@@ -407,10 +643,20 @@ impl StaticServer {
                 "serve directory is not a directory",
             ));
         }
-        let listener = TcpListener::bind(("127.0.0.1", port))?;
+        let listener = TcpListener::bind((host, port))?;
+        let local = listener.local_addr()?;
+        let wake_addr = if local.ip().is_unspecified() {
+            if local.is_ipv6() {
+                SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], local.port()))
+            } else {
+                SocketAddr::from(([127, 0, 0, 1], local.port()))
+            }
+        } else {
+            local
+        };
         let shutdown = Shutdown {
             stopped: Arc::new(AtomicBool::new(false)),
-            address: listener.local_addr()?,
+            address: wake_addr,
         };
         Ok(Self {
             root,
@@ -431,38 +677,50 @@ impl StaticServer {
         Ok(())
     }
     pub fn address(&self) -> SocketAddr {
-        self.shutdown.address
+        self.listener.local_addr().unwrap_or(self.shutdown.address)
     }
     pub fn shutdown_handle(&self) -> Shutdown {
         self.shutdown.clone()
     }
     pub fn run(self) -> io::Result<()> {
-        self.run_with_post_handler(None)
+        self.run_inner(None, None)
     }
 
     pub fn run_editor(
         self,
         handler: impl Fn(&str, Vec<u8>) -> PostResponse + Send + Sync + 'static,
     ) -> io::Result<()> {
-        self.run_with_post_handler(Some(Arc::new(handler)))
+        self.run_inner(Some(Arc::new(handler)), None)
     }
 
-    fn run_with_post_handler(self, post: Option<Arc<PostHandler>>) -> io::Result<()> {
+    pub fn run_router(
+        self,
+        handler: impl Fn(HttpRequest) -> RouteResult + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        self.run_inner(None, Some(Arc::new(handler)))
+    }
+
+    fn run_inner(
+        self,
+        post: Option<Arc<PostHandler>>,
+        router: Option<Arc<RouterHandler>>,
+    ) -> io::Result<()> {
         let Self {
             root,
             mounts,
             listener,
             shutdown,
         } = self;
-        let (sender, receiver) = sync_channel::<TcpStream>(32);
+        let (sender, receiver) = sync_channel::<TcpStream>(64);
         let receiver = Arc::new(Mutex::new(receiver));
         let mut workers = Vec::new();
-        for index in 0..4 {
+        for index in 0..8 {
             let receiver = receiver.clone();
             let root = root.clone();
             let mounts = mounts.clone();
             let stopped = shutdown.stopped.clone();
             let post = post.clone();
+            let router = router.clone();
             workers.push(
                 thread::Builder::new()
                     .name(format!("falx-http-{index}"))
@@ -480,8 +738,13 @@ impl StaticServer {
                             if stopped.load(Ordering::Acquire) {
                                 return;
                             }
-                            if let Err(error) = handle(&mut stream, &root, &mounts, post.as_deref())
-                            {
+                            if let Err(error) = handle(
+                                &mut stream,
+                                &root,
+                                &mounts,
+                                post.as_deref(),
+                                router.as_deref(),
+                            ) {
                                 log::warn!(target: "falx::platform", "HTTP connection: {error}");
                             }
                         }
@@ -599,7 +862,7 @@ mod tests {
             let root = self.0.clone();
             let worker = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                handle(&mut stream, &root, &HashMap::new(), None).unwrap();
+                handle(&mut stream, &root, &HashMap::new(), None, None).unwrap();
             });
             let mut client = TcpStream::connect(address).unwrap();
             client.write_all(request.as_bytes()).unwrap();
@@ -683,5 +946,39 @@ mod tests {
         let (headers, _) = fixture.request("PUT /index.html HTTP/1.1\r\n\r\n");
         assert!(headers.starts_with("HTTP/1.1 405"));
         assert!(headers.contains("Allow: GET, HEAD"));
+    }
+
+    #[test]
+    fn router_allows_same_origin_non_loopback_host_and_blocks_cross_origin() {
+        let fixture = Fixture::new();
+        let server = StaticServer::bind_addr("127.0.0.1", 0, &fixture.0).unwrap();
+        let address = server.address();
+        let shutdown = server.shutdown_handle();
+        let worker = thread::spawn(move || {
+            server.run_router(|req| {
+                if req.method == "PUT" && req.path == "/api/test" {
+                    RouteResult::Handled(HttpResponse::text(200, "ok"))
+                } else {
+                    RouteResult::NotHandled
+                }
+            })
+        });
+        let send = |raw: &str| {
+            let mut client = TcpStream::connect(address).unwrap();
+            client.write_all(raw.as_bytes()).unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            resp
+        };
+        let same_lan = send(
+            "PUT /api/test HTTP/1.1\r\nHost: 192.168.1.25:8810\r\nOrigin: http://192.168.1.25:8810\r\nContent-Length: 2\r\n\r\nhi",
+        );
+        assert!(same_lan.starts_with("HTTP/1.1 200"), "got: {same_lan}");
+        let cross = send(
+            "PUT /api/test HTTP/1.1\r\nHost: 192.168.1.25:8810\r\nOrigin: http://evil.example\r\nContent-Length: 2\r\n\r\nhi",
+        );
+        assert!(cross.starts_with("HTTP/1.1 403"), "got: {cross}");
+        shutdown.stop();
+        worker.join().unwrap().unwrap();
     }
 }

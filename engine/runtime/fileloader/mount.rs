@@ -126,6 +126,63 @@ pub trait CookedMount {
     fn read_entry_bytes<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, Vec<u8>>;
 }
 
+/// Unified asynchronous UID-addressed cooked asset source shared across cache-directory mounts
+/// (Web Editor & Web Release) and local `.fpak` mounts (Native / Android).
+pub trait CookedAssetSource {
+    fn resolve_path(&self, path: &str) -> Option<AssetUid>;
+    fn read_cooked_bytes<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, Vec<u8>>;
+    fn load_cooked<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, CookedAsset> {
+        Box::pin(async move {
+            let bytes = self.read_cooked_bytes(uid).await?;
+            CookedAsset::decode_auto(&bytes)
+        })
+    }
+}
+
+/// UID-addressed `.falx/cache/<platform>/<uid>.fcook` mount backed by any async `FileSystem`.
+/// Shared identically between Web Editor (backend `LazyCookVfs`) and Web Release (`PakSliceVfs`).
+pub struct CacheDirectoryMount<F: FileSystem> {
+    fs: F,
+    platform: String,
+    paths: BTreeMap<String, AssetUid>,
+}
+
+impl<F: FileSystem> CacheDirectoryMount<F> {
+    pub fn new(fs: F, platform: impl Into<String>) -> Self {
+        Self {
+            fs,
+            platform: platform.into(),
+            paths: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_paths(mut self, paths: BTreeMap<String, AssetUid>) -> Self {
+        self.paths = paths;
+        self
+    }
+
+    pub fn platform(&self) -> &str {
+        &self.platform
+    }
+
+    pub fn asset_rel_path(&self, uid: AssetUid) -> String {
+        format!(".falx/cache/{}/{}.fcook", self.platform, uid)
+    }
+}
+
+impl<F: FileSystem> CookedAssetSource for CacheDirectoryMount<F> {
+    fn resolve_path(&self, path: &str) -> Option<AssetUid> {
+        self.paths.get(path).copied()
+    }
+
+    fn read_cooked_bytes<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            let path = self.asset_rel_path(uid);
+            self.fs.read_all(&path).await
+        })
+    }
+}
+
 /// Mounted `.fpak` v3 container backed by any `FileSystem` (Local, HTTP, Memory, Android Asset).
 pub struct PakMount<F: FileSystem> {
     name: String,
@@ -273,6 +330,16 @@ impl<F: FileSystem> CookedMount for PakMount<F> {
             )?;
             Ok(bytes)
         })
+    }
+}
+
+impl<F: FileSystem> CookedAssetSource for PakMount<F> {
+    fn resolve_path(&self, path: &str) -> Option<AssetUid> {
+        self.paths.get(path).copied()
+    }
+
+    fn read_cooked_bytes<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, Vec<u8>> {
+        self.read_entry_bytes(uid)
     }
 }
 
@@ -475,6 +542,47 @@ impl MultiMountLoader {
         }
         Ok(result)
     }
+
+    /// Reads raw `.fcook` bytes for a single UID from the highest-priority mounted source.
+    pub fn read_uid_bytes<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            let (mount, _) = self
+                .find_entry(uid)
+                .ok_or_else(|| Error(format!("missing resource {uid}")))?;
+            mount.read_entry_bytes(uid).await
+        })
+    }
+
+    /// Loads and decodes a single UID without recursively blocking on its entire dependency tree.
+    pub fn load_single<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, CookedAsset> {
+        Box::pin(async move {
+            let (mount, meta) = self
+                .find_entry(uid)
+                .ok_or_else(|| Error(format!("missing resource {uid}")))?;
+            let kind = meta.kind;
+            let bytes = mount.read_entry_bytes(uid).await?;
+            CookedAsset::decode(kind, &bytes)
+        })
+    }
+
+    /// Returns entry metadata for `uid` from the highest-priority mount, if present.
+    pub fn entry_meta(&self, uid: AssetUid) -> Option<&PakV3EntryMeta> {
+        self.find_entry(uid).map(|(_, meta)| meta)
+    }
+}
+
+impl CookedAssetSource for MultiMountLoader {
+    fn resolve_path(&self, path: &str) -> Option<AssetUid> {
+        MultiMountLoader::resolve_path(self, path)
+    }
+
+    fn read_cooked_bytes<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, Vec<u8>> {
+        self.read_uid_bytes(uid)
+    }
+
+    fn load_cooked<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, CookedAsset> {
+        self.load_single(uid)
+    }
 }
 
 #[cfg(test)]
@@ -583,5 +691,32 @@ mod tests {
             CookedAsset::Texture(t) => assert_eq!(t.mips[0].data, vec![200, 210, 220, 255]),
             other => panic!("expected texture, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cache_directory_mount_loads_self_describing_fcook_by_uid() {
+        let tex_uid = AssetUid::deterministic("test", "/assets/tex/albedo");
+        let mat_uid = AssetUid::deterministic("test", "/assets/mat/body");
+        let tex = CookedAsset::Texture(solid_tex([10, 20, 30, 255]));
+        let mat = CookedAsset::Material(MaterialAsset {
+            base_color_texture: Some(tex_uid),
+            ..MaterialAsset::default_pbr()
+        });
+        let fs = MemoryFileSystem::default();
+        fs.insert(
+            &format!(".falx/cache/web/{tex_uid}.fcook"),
+            tex.encode().unwrap(),
+        );
+        fs.insert(
+            &format!(".falx/cache/web/{mat_uid}.fcook"),
+            mat.encode().unwrap(),
+        );
+
+        let mount = CacheDirectoryMount::new(fs, "web");
+        let loaded_mat = ready(mount.load_cooked(mat_uid)).unwrap();
+        assert_eq!(loaded_mat.kind(), ResourceKind::Material);
+        assert_eq!(loaded_mat.dependencies(), vec![tex_uid]);
+        let loaded_tex = ready(mount.load_cooked(tex_uid)).unwrap();
+        assert_eq!(loaded_tex.kind(), ResourceKind::Texture);
     }
 }

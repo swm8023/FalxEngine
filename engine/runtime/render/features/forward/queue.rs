@@ -12,7 +12,7 @@ pub(crate) struct ViewQueue {
     pub custom_vertices: bool,
     pub lenses: Vec<planar::optics::Lens>,
     pub casters: Vec<shadow::Caster>,
-    pub meshes: Vec<PreparedMesh>,
+    pub meshes: Vec<Option<PreparedMesh>>,
 }
 
 #[derive(Default)]
@@ -62,7 +62,10 @@ impl FrameQueue {
             )?);
             let mut meshes = Vec::with_capacity(pass.objects.len());
             for obj in &pass.objects {
-                let mesh = cache.shared_mesh(device, &pass.assets, obj.mesh)?.clone();
+                let Some(mesh) = cache.try_shared_mesh(device, &pass.assets, obj.mesh)?.cloned() else {
+                    meshes.push(None);
+                    continue;
+                };
                 let mut static_vertices = true;
                 for (i, sub) in mesh.submeshes.iter().enumerate() {
                     let mat_uid = obj
@@ -134,7 +137,7 @@ impl FrameQueue {
                         keys.insert(k);
                     }
                 }
-                meshes.push(PreparedMesh::new(mesh, obj.model, static_vertices));
+                meshes.push(Some(PreparedMesh::new(mesh, obj.model, static_vertices)));
             }
             view.meshes = meshes;
 

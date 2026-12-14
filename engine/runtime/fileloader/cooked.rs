@@ -1946,6 +1946,31 @@ impl CookedAsset {
             ResourceKind::AnimationClip => Self::AnimationClip(AnimationClipAsset::decode(bytes)?),
         })
     }
+
+    /// Detects the `ResourceKind` of a self-describing `.fcook` payload from its header bytes.
+    pub fn detect_kind(bytes: &[u8]) -> Result<ResourceKind> {
+        if bytes.len() >= 8 {
+            match &bytes[..8] {
+                b if b == SCENE_V3_MAGIC => return Ok(ResourceKind::Scene),
+                b if b == MESH_MAGIC => return Ok(ResourceKind::Mesh),
+                b if b == TEXTURE_MAGIC => return Ok(ResourceKind::Texture),
+                b if b == IBL_MAGIC => return Ok(ResourceKind::Ibl),
+                b if b == MATERIAL_MAGIC => return Ok(ResourceKind::Material),
+                b if b == ANIMATION_MAGIC => return Ok(ResourceKind::AnimationClip),
+                _ => {}
+            }
+        }
+        if bytes.first() == Some(&b'[') {
+            return Ok(ResourceKind::ShaderLibrary);
+        }
+        Err(Error("unrecognized cooked asset magic header".into()))
+    }
+
+    /// Self-describing decode of any `.fcook` payload using its magic header.
+    pub fn decode_auto(bytes: &[u8]) -> Result<Self> {
+        let kind = Self::detect_kind(bytes)?;
+        Self::decode(kind, bytes)
+    }
 }
 
 fn write_opt_uid(w: &mut Writer, uid: Option<AssetUid>) {
@@ -1967,6 +1992,42 @@ fn read_opt_uid(r: &mut Reader<'_>) -> Result<Option<AssetUid>> {
 mod tests {
     use super::*;
     use crate::fileloader::uid::builtin_uids;
+
+    #[test]
+    fn decode_auto_identifies_all_cooked_kinds_from_magic_headers() {
+        let samples = [
+            CookedAsset::Scene(SceneAsset::default()),
+            CookedAsset::Material(MaterialAsset::default_pbr()),
+            CookedAsset::Mesh(crate::scene::assets::fallback_cube_mesh()),
+            CookedAsset::Texture(TextureAsset {
+                width: 1,
+                height: 1,
+                layers: 1,
+                dimension: CookedTextureDimension::D2,
+                format: CookedPixelFormat::Rgba8UnormSrgb,
+                sampler: SamplerConfig::default(),
+                mips: vec![TextureMip {
+                    width: 1,
+                    height: 1,
+                    data: vec![255, 255, 255, 255],
+                }],
+            }),
+            CookedAsset::AnimationClip(AnimationClipAsset {
+                name: "idle".into(),
+                duration: 1.0,
+                looping: true,
+                tracks: vec![],
+            }),
+            CookedAsset::ShaderLibrary(ShaderLibrary::default()),
+        ];
+        for sample in samples {
+            let expected_kind = sample.kind();
+            let bytes = sample.encode().unwrap();
+            let decoded = CookedAsset::decode_auto(&bytes).unwrap();
+            assert_eq!(decoded.kind(), expected_kind);
+        }
+        assert!(CookedAsset::decode_auto(b"NOTFALX!").is_err());
+    }
 
     #[test]
     fn scene_post_process_versioned_payload() {
