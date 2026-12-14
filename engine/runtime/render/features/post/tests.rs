@@ -33,27 +33,27 @@ fn post_dependencies_and_odd_viewports() {
     s.local_exposure = true;
     let plan = Plan::new(&s, [1, 1]);
     let mut available = HashSet::from([
-        "scene",
-        "shadow",
-        "old_taa",
-        "old_adapt",
-        VELOCITY,
-        DEPTH_NAME,
+        PostSlot::Scene,
+        PostSlot::Shadow,
+        PostSlot::OldTaa,
+        PostSlot::OldAdapt,
+        PostSlot::Velocity,
+        PostSlot::Depth,
     ]);
     for op in plan.steps {
         for (_, src) in op.inputs {
-            assert!(available.contains(src), "{}", src);
+            assert!(available.contains(&src), "{:?}", src);
         }
         assert!(op.size.iter().all(|v| *v > 0));
         assert!(available.insert(op.dst));
     }
     assert!(
-        available.contains("output")
-            && available.contains("glow")
-            && available.contains("adapt")
-            && available.contains("bokeh")
-            && available.contains("fog")
-            && available.contains("guided")
+        available.contains(&PostSlot::Output)
+            && available.contains(&PostSlot::Glow)
+            && available.contains(&PostSlot::Adapt)
+            && available.contains(&PostSlot::Bokeh)
+            && available.contains(&PostSlot::Fog)
+            && available.contains(&PostSlot::Guided)
     );
 }
 
@@ -77,34 +77,37 @@ fn sparse_post_stacks_keep_the_color_chain_and_auxiliary_targets_distinct() {
         };
         let plan = Plan::new(&settings, [15, 7]);
         let source = if settings.motion_blur {
-            "motion"
+            PostSlot::Motion
         } else if settings.dof {
-            "focused"
+            PostSlot::Focused
         } else if settings.ssr {
-            "taa"
+            PostSlot::Taa
         } else if settings.fog {
-            "fog"
+            PostSlot::Fog
         } else {
-            "scene"
+            PostSlot::Scene
         };
         let find = |dst| plan.steps.iter().find(|step| step.dst == dst);
-        for dst in ["display", "moments", "bright"] {
+        for dst in [PostSlot::Display, PostSlot::Moments, PostSlot::Bright] {
             if let Some(step) = find(dst) {
-                assert!(step.inputs.contains(&("src", source)), "{mask}: {dst}");
+                assert!(step.inputs.contains(&("src", source)), "{mask}: {dst:?}");
             }
         }
-        assert_eq!(find("glow").is_some(), settings.flare);
-        assert_eq!(find("guided").is_some(), settings.local_exposure);
+        assert_eq!(find(PostSlot::Glow).is_some(), settings.flare);
+        assert_eq!(find(PostSlot::Guided).is_some(), settings.local_exposure);
         assert_eq!(
-            find("taa").map(|s| s.target),
+            find(PostSlot::Taa).map(|s| s.target),
             settings.ssr.then_some(Target::TaaHistory)
         );
         assert_eq!(
-            find("adapt").map(|s| s.target),
+            find(PostSlot::Adapt).map(|s| s.target),
             (settings.exposure_mode == ExposureMode::Auto).then_some(Target::ExposureHistory)
         );
-        assert_eq!(find("output").unwrap().target, Target::Output);
-        assert_eq!(find("output").unwrap().inputs, [("src", "display")]);
+        assert_eq!(find(PostSlot::Output).unwrap().target, Target::Output);
+        assert_eq!(
+            find(PostSlot::Output).unwrap().inputs,
+            [("src", PostSlot::Display)]
+        );
     }
 }
 
@@ -202,19 +205,19 @@ fn render_graph_pool_aliases_post_targets_safely_across_feature_combinations() {
             .handle;
 
         let mut map = HashMap::from([
-            ("scene", scene_tex),
-            ("shadow", shadow_tex),
-            (DEPTH_NAME, depth_tex),
-            (VELOCITY, vel_tex),
-            ("old_taa", old_taa),
-            ("old_adapt", old_adapt),
+            (PostSlot::Scene, scene_tex),
+            (PostSlot::Shadow, shadow_tex),
+            (PostSlot::Depth, depth_tex),
+            (PostSlot::Velocity, vel_tex),
+            (PostSlot::OldTaa, old_taa),
+            (PostSlot::OldAdapt, old_adapt),
         ]);
         for step in &plan.steps {
             let dst = if step.target == Target::Output {
                 out_tex
             } else {
                 graph.create_texture(
-                    step.dst,
+                    step.dst.debug_name(),
                     RgTextureDesc::d2(step.size[0], step.size[1], SCENE_COLOR),
                 )
             };
@@ -229,7 +232,7 @@ fn render_graph_pool_aliases_post_targets_safely_across_feature_combinations() {
             }
             let mut p = graph.add_raster_pass(step.role);
             for &(_, input) in &step.inputs {
-                if let Some(&h) = map.get(input) {
+                if let Some(&h) = map.get(&input) {
                     let _ = p.read_texture(h, ResourceStateFlags::SHADER_READ_PS);
                 }
             }
@@ -271,8 +274,8 @@ fn dust_uses_fog_target_and_skips_disabled_shadow_reads() {
         .iter()
         .find(|step| step.role == "post_fog")
         .unwrap();
-    assert!(fog.inputs.contains(&("sun_depth", "shadow")));
-    assert!(fog.inputs.contains(&(DEPTH_NAME, DEPTH_NAME)));
+    assert!(fog.inputs.contains(&("sun_depth", PostSlot::Shadow)));
+    assert!(fog.inputs.contains(&(DEPTH_NAME, PostSlot::Depth)));
     s.dust_intensity = 0.;
     let without = Plan::new(&s, [1080, 540]);
     assert!(!without.dust);
@@ -284,8 +287,20 @@ fn dust_uses_fog_target_and_skips_disabled_shadow_reads() {
             .find(|step| step.role == "post_fog")
             .unwrap()
             .inputs
-            .contains(&("sun_depth", "shadow"))
+            .contains(&("sun_depth", PostSlot::Shadow))
     );
+}
+
+#[test]
+fn post_slot_fallbacks_are_strongly_typed() {
+    assert_eq!(PostSlot::OldTaa.fallback(), Some(PostFallback::Black));
+    assert_eq!(PostSlot::Glow.fallback(), Some(PostFallback::Black));
+    assert_eq!(PostSlot::Guided.fallback(), Some(PostFallback::Black));
+    assert_eq!(PostSlot::OldAdapt.fallback(), Some(PostFallback::White));
+    assert_eq!(PostSlot::Adapt.fallback(), Some(PostFallback::White));
+    assert_eq!(PostSlot::Scene.fallback(), None);
+    assert_eq!(PostSlot::Depth.fallback(), None);
+    assert_eq!(PostSlot::Shadow.fallback(), None);
 }
 
 #[test]

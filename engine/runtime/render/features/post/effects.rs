@@ -2,15 +2,15 @@
 //! Each feature describes its own inputs and outputs. Only color transforms advance `src`;
 //! branches such as exposure, bloom, and local luminance leave the source untouched.
 use super::{
-    DEPTH_NAME, ExposureMode, Name, PipelineExecEnv, Plan, RenderFeature, RenderGraph, Result,
-    RgTextureDesc, SCENE_COLOR, SceneTextures, Settings, Size, Step, VELOCITY, ViewBuildContext,
-    schedule_feature,
+    DEPTH_NAME, ExposureMode, Name, PipelineExecEnv, Plan, PostSlot, RenderFeature, RenderGraph,
+    Result, RgTextureDesc, SCENE_COLOR, SceneTextures, Settings, Size, Step, VELOCITY,
+    ViewBuildContext, schedule_feature,
 };
 use std::ops::Range;
 
-const DEPTH: (Name, Name) = (DEPTH_NAME, DEPTH_NAME);
-const SPEED: (Name, Name) = (VELOCITY, VELOCITY);
-const GAIN: (Name, Name) = ("auto_tex", "adapt");
+const DEPTH: (Name, PostSlot) = (DEPTH_NAME, PostSlot::Depth);
+const SPEED: (Name, PostSlot) = (VELOCITY, PostSlot::Velocity);
+const GAIN: (Name, PostSlot) = ("auto_tex", PostSlot::Adapt);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -25,7 +25,7 @@ struct Builder<'a> {
     plan: &'a mut Plan,
     settings: &'a Settings,
     size: Size,
-    src: Name,
+    src: PostSlot,
 }
 
 impl Builder<'_> {
@@ -37,7 +37,13 @@ impl Builder<'_> {
         self.plan.geometry = Some(VELOCITY);
     }
 
-    fn add(&mut self, role: Name, dst: Name, size: Size, inputs: &[(Name, Name)]) -> &mut Step {
+    fn add(
+        &mut self,
+        role: Name,
+        dst: PostSlot,
+        size: Size,
+        inputs: &[(Name, PostSlot)],
+    ) -> &mut Step {
         self.plan.steps.push(Step {
             role,
             dst,
@@ -71,7 +77,12 @@ macro_rules! post_chain {
         pub(super) fn build(settings: &Settings, size: Size) -> Plan {
             let mut plan = Plan::default();
             if settings.enabled() {
-                let mut builder = Builder { plan: &mut plan, settings, size, src: "scene" };
+                let mut builder = Builder {
+                    plan: &mut plan,
+                    settings,
+                    size,
+                    src: PostSlot::Scene,
+                };
                 plan.ranges = Ranges {
                     ao: builder.record(PostPreAoFeature::declare),
                     $($field: builder.record($ty::declare),)+
@@ -173,12 +184,12 @@ impl PostPreAoFeature {
         } else {
             half(b.size)
         };
-        b.add("post_ao", "visibility", size, &[DEPTH]);
+        b.add("post_ao", PostSlot::Visibility, size, &[DEPTH]);
         b.add(
             "post_denoise",
-            "screen_ao",
+            PostSlot::ScreenAo,
             b.size,
-            &[("src", "visibility"), DEPTH],
+            &[("src", PostSlot::Visibility), DEPTH],
         )
         .target = Target::ScreenAo;
     }
@@ -193,24 +204,24 @@ impl FogFeature {
         b.depth();
         b.add(
             "post_scatter",
-            "scatter",
+            PostSlot::Scatter,
             half(b.size),
-            &[DEPTH, ("sun_depth", "shadow")],
+            &[DEPTH, ("sun_depth", PostSlot::Shadow)],
         );
         b.plan.exterior = s.exterior_density > 0.;
         let dust = s.dust_intensity > 0. && s.fog_sun > 0.;
         b.plan.dust = dust;
         let step = b.add(
             "post_fog",
-            "fog",
+            PostSlot::Fog,
             b.size,
-            &[("src", b.src), ("aux", "scatter"), DEPTH],
+            &[("src", b.src), ("aux", PostSlot::Scatter), DEPTH],
         );
         if dust {
-            step.inputs.push(("sun_depth", "shadow"));
+            step.inputs.push(("sun_depth", PostSlot::Shadow));
             step.draw_dust = true;
         }
-        b.src = "fog";
+        b.src = PostSlot::Fog;
     }
 }
 
@@ -223,12 +234,12 @@ impl TemporalFeature {
         b.velocity();
         b.add(
             "post_taa",
-            "taa",
+            PostSlot::Taa,
             b.size,
-            &[("src", b.src), SPEED, DEPTH, ("history", "old_taa")],
+            &[("src", b.src), SPEED, DEPTH, ("history", PostSlot::OldTaa)],
         )
         .target = Target::TaaHistory;
-        b.src = "taa";
+        b.src = PostSlot::Taa;
     }
 }
 
@@ -237,12 +248,12 @@ impl AutoExposureFeature {
         if b.settings.exposure_mode != ExposureMode::Auto {
             return;
         }
-        b.add("post_histogram", "bins", [64, 1], &[("src", b.src)]);
+        b.add("post_histogram", PostSlot::Bins, [64, 1], &[("src", b.src)]);
         b.add(
             "post_adapt",
-            "adapt",
+            PostSlot::Adapt,
             [1, 1],
-            &[("src", "bins"), ("aux", "old_adapt")],
+            &[("src", PostSlot::Bins), ("aux", PostSlot::OldAdapt)],
         )
         .target = Target::ExposureHistory;
     }
@@ -254,15 +265,25 @@ impl DepthOfFieldFeature {
             return;
         }
         b.depth();
-        b.add("post_lens", "lens", half(b.size), &[("src", b.src), DEPTH]);
-        b.add("post_bokeh", "bokeh", half(b.size), &[("src", "lens")]);
+        b.add(
+            "post_lens",
+            PostSlot::Lens,
+            half(b.size),
+            &[("src", b.src), DEPTH],
+        );
+        b.add(
+            "post_bokeh",
+            PostSlot::Bokeh,
+            half(b.size),
+            &[("src", PostSlot::Lens)],
+        );
         b.add(
             "post_dof",
-            "focused",
+            PostSlot::Focused,
             b.size,
-            &[("src", b.src), ("aux", "bokeh"), DEPTH],
+            &[("src", b.src), ("aux", PostSlot::Bokeh), DEPTH],
         );
-        b.src = "focused";
+        b.src = PostSlot::Focused;
     }
 }
 
@@ -274,11 +295,11 @@ impl MotionBlurFeature {
         b.velocity();
         b.add(
             "post_motion",
-            "motion",
+            PostSlot::Motion,
             b.size,
             &[("src", b.src), SPEED, DEPTH],
         );
-        b.src = "motion";
+        b.src = PostSlot::Motion;
     }
 }
 
@@ -289,11 +310,31 @@ impl BloomFeature {
         }
         let h = half(b.size);
         let q = half(h);
-        b.add("post_bright", "bright", h, &[("src", b.src), GAIN]);
-        b.add("post_down", "quarter", q, &[("src", "bright")]);
-        b.add("post_down", "eighth", half(q), &[("src", "quarter")]);
-        b.add("post_up", "up", q, &[("src", "eighth"), ("aux", "quarter")]);
-        b.add("post_up", "glow", h, &[("src", "up"), ("aux", "bright")]);
+        b.add("post_bright", PostSlot::Bright, h, &[("src", b.src), GAIN]);
+        b.add(
+            "post_down",
+            PostSlot::Quarter,
+            q,
+            &[("src", PostSlot::Bright)],
+        );
+        b.add(
+            "post_down",
+            PostSlot::Eighth,
+            half(q),
+            &[("src", PostSlot::Quarter)],
+        );
+        b.add(
+            "post_up",
+            PostSlot::Up,
+            q,
+            &[("src", PostSlot::Eighth), ("aux", PostSlot::Quarter)],
+        );
+        b.add(
+            "post_up",
+            PostSlot::Glow,
+            h,
+            &[("src", PostSlot::Up), ("aux", PostSlot::Bright)],
+        );
     }
 }
 
@@ -303,8 +344,18 @@ impl LocalExposureFeature {
             return;
         }
         let q = half(half(b.size));
-        b.add("post_moments", "moments", q, &[("src", b.src), GAIN]);
-        b.add("post_guided", "guided", half(q), &[("src", "moments")]);
+        b.add(
+            "post_moments",
+            PostSlot::Moments,
+            q,
+            &[("src", b.src), GAIN],
+        );
+        b.add(
+            "post_guided",
+            PostSlot::Guided,
+            half(q),
+            &[("src", PostSlot::Moments)],
+        );
     }
 }
 
@@ -312,17 +363,22 @@ impl ColorFeature {
     fn declare(b: &mut Builder<'_>) {
         b.add(
             "post_color",
-            "display",
+            PostSlot::Display,
             b.size,
-            &[("src", b.src), GAIN, ("glow", "glow"), ("aux", "guided")],
+            &[
+                ("src", b.src),
+                GAIN,
+                ("glow", PostSlot::Glow),
+                ("aux", PostSlot::Guided),
+            ],
         );
-        b.src = "display";
+        b.src = PostSlot::Display;
     }
 }
 
 impl FinalFeature {
     fn declare(b: &mut Builder<'_>) {
-        b.add("post_final", "output", b.size, &[("src", b.src)])
+        b.add("post_final", PostSlot::Output, b.size, &[("src", b.src)])
             .target = Target::Output;
     }
 }

@@ -1,6 +1,8 @@
 //! Skybox and distant exterior fog compositing over `SceneTextures::scene_color`.
 use crate::foundation::Result;
-use crate::render::features::{PipelineExecEnv, RenderFeature, SceneTextures, ViewBuildContext};
+use crate::render::features::{
+    PipelineExecEnv, RenderFeature, SceneTextures, ViewBuildContext, record_sky_draw,
+};
 use crate::render::graph::{AttachmentAccess, RenderGraph, ResourceStateFlags};
 
 pub struct SkyboxFeature;
@@ -37,29 +39,23 @@ impl RenderFeature for SkyboxFeature {
         pass.use_depth_readonly_from_blackboard::<SceneTextures>()?;
 
         pass.execute(move |ctx| {
-            let ext_resolved = if let Some((pipe_key, post_uniform, depth_tok)) = ext_info {
-                let depth_view = ctx.texture_srv(depth_tok)?.clone();
-                Some((pipe_key, post_uniform, depth_view))
-            } else {
-                None
-            };
-            let device = ctx.device();
-            let (rp, env) = ctx.split_raster_and_env()?;
-            if let Some(d) = sky {
-                rp.set_pipeline(&d.pipeline);
-                rp.set_bind_group(0, &d.bindings);
-                rp.draw(0..3, 0..1);
+            if let Some(d) = sky.as_ref() {
+                record_sky_draw(ctx, d)?;
             }
-            if let Some((pipe_key, post_uniform, depth_view)) = ext_resolved {
-                let pipe = &env.pipelines[&pipe_key];
-                let bindings = env.resources.bindings(
-                    device,
-                    pipe,
-                    &[("post", &post_uniform)],
-                    &[("depth_tex", &depth_view)],
-                    &[],
+            if let Some((pipe_key, post_uniform, depth_tok)) = ext_info {
+                let bindings = ctx.build_named_bind_group(
+                    |env| {
+                        let pipe = &env.pipelines[&pipe_key];
+                        Ok((&pipe.layout, &pipe.bindings))
+                    },
+                    |res, _env, binder| {
+                        binder.bind_external_buffer("post", &post_uniform);
+                        binder.bind_texture("depth_tex", res.texture_srv(depth_tok)?);
+                        Ok(())
+                    },
                 )?;
-                rp.set_pipeline(&pipe.raw);
+                let (rp, env) = ctx.split_raster_and_env()?;
+                rp.set_pipeline(&env.pipelines[&pipe_key].raw);
                 rp.set_bind_group(0, &bindings);
                 rp.draw(0..3, 0..1);
             }

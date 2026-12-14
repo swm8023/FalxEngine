@@ -1,5 +1,6 @@
+use super::execute::PassContext;
 use super::handle::{RgHandle, TextureTag};
-use super::params::RgPassParams;
+use super::params::{RgParamBinder, RgPassParams};
 use super::pass::PassBuilder;
 use crate::foundation::{Error, Result};
 use std::any::{Any, TypeId, type_name};
@@ -117,5 +118,21 @@ impl<T: RgFromBlackboard + RgPassParams> RgBlackboardParam for FromBlackboard<T>
 
     fn resolve(bb: &Blackboard) -> Result<Self::Inner> {
         T::from_blackboard(bb)
+    }
+}
+
+impl<T: RgFromBlackboard + RgPassParams> RgPassParams for FromBlackboard<T> {
+    type Bound = T::Bound;
+
+    fn declare<'g, 'a, Env>(self, pass: &mut PassBuilder<'g, 'a, Env>) -> Result<Self::Bound> {
+        T::from_blackboard(pass.blackboard())?.declare(pass)
+    }
+
+    fn write_bindings<Env>(
+        bound: &Self::Bound,
+        ctx: &PassContext<'_, Env>,
+        binder: &mut dyn RgParamBinder,
+    ) -> Result<()> {
+        T::write_bindings(bound, ctx, binder)
     }
 }

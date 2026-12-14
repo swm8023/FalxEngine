@@ -27,12 +27,90 @@ const VELOCITY: Name = "velocity";
 // Two samples per world cell in the 16³ neighbourhood in dust_vertex.
 pub const DUST_INSTANCES: u32 = 2 * 16 * 16 * 16;
 
+/// Strongly typed logical resource slots shared within the screen-space post-processing chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PostSlot {
+    Scene,
+    Shadow,
+    Depth,
+    Velocity,
+    OldTaa,
+    OldAdapt,
+    Visibility,
+    ScreenAo,
+    Scatter,
+    Fog,
+    Taa,
+    Bins,
+    Adapt,
+    Lens,
+    Bokeh,
+    Focused,
+    Motion,
+    Bright,
+    Quarter,
+    Eighth,
+    Up,
+    Glow,
+    Moments,
+    Guided,
+    Display,
+    Output,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostFallback {
+    Black,
+    White,
+}
+
+impl PostSlot {
+    pub fn debug_name(self) -> &'static str {
+        match self {
+            Self::Scene => "scene",
+            Self::Shadow => "shadow",
+            Self::Depth => DEPTH_NAME,
+            Self::Velocity => VELOCITY,
+            Self::OldTaa => "old_taa",
+            Self::OldAdapt => "old_adapt",
+            Self::Visibility => "visibility",
+            Self::ScreenAo => "screen_ao",
+            Self::Scatter => "scatter",
+            Self::Fog => "fog",
+            Self::Taa => "taa",
+            Self::Bins => "bins",
+            Self::Adapt => "adapt",
+            Self::Lens => "lens",
+            Self::Bokeh => "bokeh",
+            Self::Focused => "focused",
+            Self::Motion => "motion",
+            Self::Bright => "bright",
+            Self::Quarter => "quarter",
+            Self::Eighth => "eighth",
+            Self::Up => "up",
+            Self::Glow => "glow",
+            Self::Moments => "moments",
+            Self::Guided => "guided",
+            Self::Display => "display",
+            Self::Output => "output",
+        }
+    }
+
+    pub fn fallback(self) -> Option<PostFallback> {
+        match self {
+            Self::OldTaa | Self::Glow | Self::Guided => Some(PostFallback::Black),
+            Self::OldAdapt | Self::Adapt => Some(PostFallback::White),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Step {
     pub role: Name,
-    pub dst: Name,
+    pub dst: PostSlot,
     pub size: Size,
-    pub inputs: Vec<(Name, Name)>,
+    pub inputs: Vec<(Name, PostSlot)>,
     target: Target,
     draw_dust: bool,
 }
@@ -167,7 +245,7 @@ pub struct ViewPostPlan {
     pub old_adapt: Option<RgHandle<TextureTag>>,
     pub ssr_history: Option<RgHandle<TextureTag>>,
     pub has_shadow_sun: bool,
-    handles: Option<HashMap<Name, RgHandle<TextureTag>>>,
+    handles: Option<HashMap<PostSlot, RgHandle<TextureTag>>>,
 }
 
 impl ViewPostPlan {
@@ -351,15 +429,22 @@ pub fn append_previous(
 
 enum StepInput {
     Graph(Name, RgRead<TextureTag>),
-    FallbackBlack(Name),
-    FallbackWhite(Name),
+    Fallback(Name, PostFallback),
+}
+
+impl StepInput {
+    fn binding_name(&self) -> Name {
+        match self {
+            Self::Graph(name, _) | Self::Fallback(name, _) => *name,
+        }
+    }
 }
 
 fn schedule_post_step<'g, 'e>(
     graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
     shaders: PbrShaders<'_>,
     step: &Step,
-    handles: &mut HashMap<Name, RgHandle<TextureTag>>,
+    handles: &mut HashMap<PostSlot, RgHandle<TextureTag>>,
     dst_handle: RgHandle<TextureTag>,
     dst_format: gfx::Format,
     post_uniform: gfx::Buffer,
@@ -369,78 +454,76 @@ fn schedule_post_step<'g, 'e>(
     let mut pass = graph.add_raster_pass(step.role);
     let mut resolved_inputs = Vec::with_capacity(step.inputs.len());
     for &(binding_name, logical_input) in &step.inputs {
-        if let Some(&handle) = handles.get(logical_input) {
+        if let Some(&handle) = handles.get(&logical_input) {
             let tok = pass.read_texture(handle, ResourceStateFlags::SHADER_READ_PS);
             resolved_inputs.push(StepInput::Graph(binding_name, tok));
+        } else if let Some(fb) = logical_input.fallback() {
+            resolved_inputs.push(StepInput::Fallback(binding_name, fb));
         } else {
-            match logical_input {
-                "old_taa" | "glow" | "guided" => {
-                    resolved_inputs.push(StepInput::FallbackBlack(binding_name));
-                }
-                "old_adapt" | "adapt" => {
-                    resolved_inputs.push(StepInput::FallbackWhite(binding_name));
-                }
-                other => {
-                    return Err(Error(format!(
-                        "missing input '{other}' for post step '{}'",
-                        step.role
-                    )));
-                }
-            }
+            return Err(Error(format!(
+                "missing input '{}' for post step '{}'",
+                logical_input.debug_name(),
+                step.role
+            )));
         }
     }
     pass.use_color_target(0, dst_handle, AttachmentAccess::WriteOverwrite);
     pass.execute(move |ctx| {
-        let mut owned_views: Vec<(Name, Option<gfx::TextureView>, bool)> =
-            Vec::with_capacity(resolved_inputs.len());
-        for inp in resolved_inputs {
-            match inp {
-                StepInput::Graph(name, tok) => {
-                    owned_views.push((name, Some(ctx.texture_srv(tok)?.clone()), false));
+        let bindings = ctx.build_named_bind_group(
+            |env| {
+                let pipe = &env.pipelines[&pipe_key];
+                Ok((&pipe.layout, &pipe.bindings))
+            },
+            |res, env, binder| {
+                binder.bind_external_buffer("post", &post_uniform);
+                binder.bind_sampler("post_sampler", &env.globals.clamp_sampler);
+                for inp in &resolved_inputs {
+                    let view = match inp {
+                        StepInput::Graph(_, tok) => res.texture_srv(*tok)?,
+                        StepInput::Fallback(_, PostFallback::Black) => &env.globals.black_view,
+                        StepInput::Fallback(_, PostFallback::White) => &env.globals.white_view,
+                    };
+                    binder.bind_texture(inp.binding_name(), view);
                 }
-                StepInput::FallbackBlack(name) => {
-                    owned_views.push((name, None, false));
-                }
-                StepInput::FallbackWhite(name) => {
-                    owned_views.push((name, None, true));
-                }
-            }
-        }
-        let device = ctx.device();
-        let (rp, env) = ctx.split_raster_and_env()?;
-        let tex_refs: Vec<(Name, &gfx::TextureView)> = owned_views
-            .iter()
-            .map(|(name, view_opt, use_white)| {
-                let view = match view_opt {
-                    Some(v) => v,
-                    None if *use_white => &env.white_view,
-                    None => &env.black_view,
-                };
-                (*name, view)
-            })
-            .collect();
-        let pipe = &env.pipelines[&pipe_key];
-        let bindings = env.resources.bindings(
-            device,
-            pipe,
-            &[("post", &post_uniform)],
-            &tex_refs,
-            &[("post_sampler", &env.clamp_sampler)],
+                Ok(())
+            },
         )?;
-        rp.set_pipeline(&pipe.raw);
+        let dust_bindings = if let Some(dk) = dust_key {
+            Some((
+                dk,
+                ctx.build_named_bind_group(
+                    |env| {
+                        let pipe = &env.pipelines[&dk];
+                        Ok((&pipe.layout, &pipe.bindings))
+                    },
+                    |res, env, binder| {
+                        binder.bind_external_buffer("post", &post_uniform);
+                        for inp in &resolved_inputs {
+                            let view = match inp {
+                                StepInput::Graph(_, tok) => res.texture_srv(*tok)?,
+                                StepInput::Fallback(_, PostFallback::Black) => {
+                                    &env.globals.black_view
+                                }
+                                StepInput::Fallback(_, PostFallback::White) => {
+                                    &env.globals.white_view
+                                }
+                            };
+                            binder.bind_texture(inp.binding_name(), view);
+                        }
+                        Ok(())
+                    },
+                )?,
+            ))
+        } else {
+            None
+        };
+        let (rp, env) = ctx.split_raster_and_env()?;
+        rp.set_pipeline(&env.pipelines[&pipe_key].raw);
         rp.set_bind_group(0, &bindings);
         rp.draw(0..3, 0..1);
-        if let Some(dk) = dust_key {
-            let dust_pipe = &env.pipelines[&dk];
-            let dust_bindings = env.resources.bindings(
-                device,
-                dust_pipe,
-                &[("post", &post_uniform)],
-                &tex_refs,
-                &[],
-            )?;
-            rp.set_pipeline(&dust_pipe.raw);
-            rp.set_bind_group(0, &dust_bindings);
+        if let Some((dk, dust_bg)) = dust_bindings {
+            rp.set_pipeline(&env.pipelines[&dk].raw);
+            rp.set_bind_group(0, &dust_bg);
             rp.draw(0..6, 0..DUST_INSTANCES);
         }
         Ok(())
@@ -455,18 +538,18 @@ fn post_handles(
     scene: &SceneTextures,
     old_taa: Option<RgHandle<TextureTag>>,
     old_adapt: Option<RgHandle<TextureTag>>,
-) -> HashMap<Name, RgHandle<TextureTag>> {
+) -> HashMap<PostSlot, RgHandle<TextureTag>> {
     let mut handles = HashMap::with_capacity(24);
-    handles.insert("scene", scene.scene_color);
-    handles.insert("shadow", scene.shadow_atlas);
-    for (name, handle) in [
-        (DEPTH_NAME, scene.prepass_depth),
-        (VELOCITY, scene.velocity),
-        ("old_taa", old_taa),
-        ("old_adapt", old_adapt),
+    handles.insert(PostSlot::Scene, scene.scene_color);
+    handles.insert(PostSlot::Shadow, scene.shadow_atlas);
+    for (slot, handle) in [
+        (PostSlot::Depth, scene.prepass_depth),
+        (PostSlot::Velocity, scene.velocity),
+        (PostSlot::OldTaa, old_taa),
+        (PostSlot::OldAdapt, old_adapt),
     ] {
         if let Some(h) = handle {
-            handles.insert(name, h);
+            handles.insert(slot, h);
         }
     }
     handles
@@ -490,7 +573,7 @@ fn schedule_feature<'g, 'e>(
                 screen_ao.ok_or_else(|| Error("AO requires a prepared ScreenAO target".into()))?
             }
             _ => graph.create_texture(
-                format!("Post_{}", step.dst),
+                format!("Post_{}", step.dst.debug_name()),
                 RgTextureDesc::d2(step.size[0], step.size[1], SCENE_COLOR),
             ),
         };
