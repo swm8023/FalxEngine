@@ -2,27 +2,43 @@
 // Exercise the shipped WGSL and reflection on small, controlled HDR inputs.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { spawn, execFileSync } from "node:child_process";
+import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { resolve } from "node:path";
 import { chromium } from "playwright";
-import { preview } from "vite";
 
-test("render settings keep one undo per drag and save the authored values during bypass", { timeout: 90000 }, async () => {
-  const server = await preview({ configFile: false, build: { outDir: "dist/editor" },
-    preview: { host: "127.0.0.1", port: 0, open: false } });
+test("render settings keep one undo per drag and save the authored values during bypass", { timeout: 120000 }, async () => {
+  await mkdir("build/verification", { recursive: true });
+  const projectDir = await mkdtemp("build/verification/post-");
+  await cp("examples/small-scene", projectDir, { recursive: true, force: true });
+  await rm(resolve(projectDir, ".falx"), { recursive: true, force: true });
+  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
+  execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
+  const exe = resolve(targetDir, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
+  const child = spawn(exe, ["serve", "--project", projectDir, "--host", "127.0.0.1", "--port", "0"], {
+    stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+  });
+  let out = "", err = "";
+  child.stderr.on("data", b => { err += b; });
+  const base = await new Promise((ok, fail) => {
+    const timer = setTimeout(() => fail(new Error("server timeout: " + err)), 60000);
+    timer.unref();
+    child.once("exit", code => { clearTimeout(timer); fail(new Error("server exited " + code + ": " + err)); });
+    child.stdout.on("data", b => {
+      out += b;
+      const m = out.match(/http:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d+)/);
+      if (m) { clearTimeout(timer); ok("http://127.0.0.1:" + m[1]); }
+    });
+  });
   let browser;
   try {
     browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
-    await page.addInitScript(() => {
-      window.showDirectoryPicker = async () => {
-        const root = await navigator.storage.getDirectory();
-        return window.projectDir = await root.getDirectoryHandle("post", { create: true });
-      };
-    });
-    await page.goto(server.resolvedUrls.local[0]);
-    await page.waitForFunction(() => document.querySelector("#viewport")?.dataset.psoWarm === "true");
+    await page.goto(base);
+    await page.waitForFunction(() => document.querySelector("#viewport")?.dataset.psoWarm === "true" &&
+      document.querySelector("#viewport")?.dataset.assetsSettled === "true", undefined, { timeout: 30000 });
     assert.match(await page.getAttribute("#viewport", "data-backend"), /BrowserWebGpu/);
     await page.click("#menu-settings-btn");
     await page.click("#render-settings");
@@ -49,11 +65,7 @@ test("render settings keep one undo per drag and save the authored values during
     assert.equal(await page.getAttribute("#pp-bypass", "aria-pressed"), "true");
     await page.click("#save-project");
     await page.waitForFunction(() => document.querySelector("#saved-state").textContent === "已保存");
-    const toml = await page.evaluate(async () => {
-      const dir = await window.projectDir.getDirectoryHandle("settings");
-      const file = await dir.getFileHandle("render.toml");
-      return (await file.getFile()).text();
-    });
+    const toml = await readFile(resolve(projectDir, "settings/render.toml"), "utf8");
     assert.match(toml, /\[post_process\]/);
     assert.match(toml, /^taa = true$/m);
     assert.match(toml, /^ao = true$/m);
@@ -63,7 +75,7 @@ test("render settings keep one undo per drag and save the authored values during
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();
-    await server.close();
+    child.kill();
   }
 });
 

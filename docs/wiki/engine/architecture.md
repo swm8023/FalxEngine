@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线、组件化场景与双桶同步、间接句柄热更新、前向 PBR 管线、项目级后处理、RHI 与四端宿主架构。
+> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线与 VFS 懒 Cook 缓存、三端统一异步流式加载、组件化场景与双桶同步、间接句柄热更新、前向 PBR 管线、项目级后处理、RHI 与四端宿主架构。
 
 # 公共架构与数据流
 
@@ -6,19 +6,24 @@
 
 - `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`、`platform`、`filesystem`、`fileloader`、`scene`、`render`（按单向三层 `render/graph` ← `render/features` ← `render/pipeline` 组织）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml)
 - `engine/macros/render-graph/`（`falx-rg-macros`）：轻量独立过程宏 crate，向 `falx-runtime` 提供 `#[derive(RgPassParams)]`（含 `#[rg(from_blackboard)]` 与按名绑定展开），与渲染图内核解耦。 [RenderGraph 宏清单](../../../engine/macros/render-graph/Cargo.toml)
-- `engine/tools/resource-build/`（`falx-build`）：目录工程解析、`.meta` 规则管理、glTF/GLB 与 PNG/JPG/HDR 导入、纯 Rust BC1/3/4/5/7 与 ASTC 4x4/6x6 编码/解码、IBL 预计算、`.falx/cache/<platform>/` 懒构建器及多 `.fpak` v3 打包器。 [资源构建](../../../engine/tools/resource-build/Cargo.toml)
+- `engine/tools/resource-build/`（`falx-build`）：基于磁盘 `WorkspaceStore` / `DiskCooker` 的目录工程流式扫描、`.meta` 规则管理（平台默认与显式覆写分离、块压缩尺寸对齐）、glTF/GLB 与 PNG/JPG/HDR 导入、纯 Rust BC1/3/4/5/7 与 ASTC 4x4/6x6 编码/解码、IBL 预计算、`.falx/cache/<platform>/<uid>.fcook` + `index.json` 懒构建缓存及多 `.fpak` v3 打包器。 [资源构建](../../../engine/tools/resource-build/Cargo.toml)
 - `engine/tools/shader-build/`（`falx-shader-build`）：WESL 模块链接、Naga 校验与反射、材质/管线变体笛卡尔积展开，以及 Web WGSL、DX12 SM6 DXIL（DXC）与 Vulkan SPIR-V 离线产物编译。 [Shader 构建](../../../engine/tools/shader-build/Cargo.toml)
-- `engine/editor/`（`falx-editor`）：目录式工程服务、撤销/重做事务、实体子树复制、资源浏览器操作、贴图/模型/材质独立资产编辑器与多 World 预览管理，以及基于 Vite + React 19 + TypeScript + Zustand 的可扩展浏览器工作台。 [Editor 清单](../../../engine/editor/Cargo.toml)
-- `engine/tools/cli/`（`falx-cli`）与 `engine/launchers/`：CLI 统一驱动本地编辑器服务、同源导出 API、`cook`/`pack`/`inspect`/`export`；Web、Windows（DX12/Vulkan）与 Android 启动器作为薄入口挂载 `.fpak` v3 集合并驱动 `Application` + `PbrRenderer`。 [CLI](../../../engine/tools/cli/Cargo.toml) · [平台启动器](../../../engine/launchers)
+- `engine/editor/`（`falx-editor`）：轻量无原图引导（`DirectoryProject::from_bootstrap`）、Cooked 资产热更新与下游依赖发现、撤销/重做事务、实体子树复制、资源浏览器操作、贴图/模型/材质独立资产编辑器与多 World 预览管理，以及基于 Vite + React 19 + TypeScript + Zustand 的纯 Web 单工程工作台。 [Editor 清单](../../../engine/editor/Cargo.toml)
+- `engine/tools/cli/`（`falx-cli`）与 `engine/launchers/`：CLI 提供单工程纯 Web 编辑器后端（`editor` / `serve --project <dir>`，含 `LazyCookVfs`、`/.falx/cache/<platform>/<uid>.fcook`、`/.falx/thumbnails/<uid>.png` 与全套 `/api/*`）以及 `cook`/`pack`/`inspect`/`export`；独立 Web 发布服务端 `falx-web-server`（`PakSliceVfs`）挂载 `*.fpak` v3 并按与编辑器完全一致的 `/.falx/cache/web/<uid>.fcook` 协议对外提供资产；Web、Windows（DX12/Vulkan）与 Android 启动器作为薄入口通过 `AsyncAssetStreamer` 统一异步流式加载并驱动 `Application` + `PbrRenderer`。 [CLI](../../../engine/tools/cli/Cargo.toml) · [独立 Web 发布服务](../../../engine/launchers/web-server/Cargo.toml) · [平台启动器](../../../engine/launchers)
 
 ```mermaid
 flowchart LR
-    Editor["falx-editor (Wasm + React 19 / Vite UI)"] --> Build["falx-build (Cook / .meta / .fpak v3)"]
-    Editor --> App["Application"]
+    EditorUI["Web Editor UI (React 19 / Wasm)"] -- "GET /.falx/cache/web/<uid>.fcook + /api/*" --> ProjectSrv["falx-cli ProjectServer (LazyCookVfs)"]
+    ProjectSrv --> Build["falx-build (DiskCooker / .meta / .fpak v3)"]
     CLI["falx-cli"] --> Build
     CLI --> ShaderBuild["falx-shader-build (WESL / DXIL / SPIR-V)"]
-    Launcher["Web / DX12 / Vulkan / Android Launchers"] --> App
+    WebPlayer["Web Player (Wasm)"] -- "GET /.falx/cache/web/<uid>.fcook" --> WebSrv["falx-web-server (PakSliceVfs -> *.fpak v3)"]
+    Native["DX12 / Vulkan / Android Launchers"] -- "AssetIO Thread (PakMount)" --> Runtime
+    EditorUI --> Runtime
+    WebPlayer --> Runtime
     subgraph Runtime["falx-runtime"]
+        Streamer["AsyncAssetStreamer + LoadPolicy"] --> App["Application"]
+        Vfs["VfsRouter / CacheDirectoryMount / PakMount"] --> Streamer
         App --> World["World (Component ECS)"]
         App --> Store["AssetStore (AssetHandle<T> + version)"]
         World -- "2-Bucket SceneDelta (Transform + RenderState)" --> RenderScene["RenderScene (Persistent Proxies)"]
@@ -42,21 +47,27 @@ flowchart LR
 - `settings/render.toml`：阴影分辨率、项目级后处理及多 `.fpak` 分包规则 `pak_groups`。
 - `scripts/`：根目录脚本占位目录，扫描与打包默认忽略。
 - `assets/`：工程自由目录树。原生 TOML 资产（`.scene.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`）直接内嵌 `uid`，不生成 `.meta`；外部原始资源（`.png`、`.jpg`、`.hdr`、`.glb`、`.gltf`）使用 `source + .meta` 伴生文件。
-- `.falx/`：完全可丢弃重建的派生目录（`registry.json`、`manifest.json`、`cache/<platform>/<uid>_<key>.fcook` 与 `thumbnails/<uid>_<hash>.png` + `thumbnails/index.json`），纳入 `.gitignore`，且不参与 `authoring_hashes()` 脏追踪与源码 ZIP 打包。
+- `.falx/`：完全可丢弃重建的派生目录，纳入 `.gitignore` 且不参与 `authoring_hashes()` 脏追踪与源码 ZIP 打包。已彻底移除旧 `.falx/manifest.json`，仅保留：
+  - `registry.json`：后端启动时由磁盘流式扫描生成的资产注册表（不将超大工程全量读入内存，无 256 MiB 上限）。
+  - `cache/<platform>/<uid>.fcook` 与 `cache/<platform>/index.json`：按平台与 `AssetUid` 命中的磁盘级 Cooked 缓存与哈希校验索引（`<platform>` 为 `web` / `pc` / `android`）。
+  - `thumbnails/<uid>.png` 与 `thumbnails/index.json`：由后端直接从源资产或缓存生成并按 UID 路由的预览缩略图。
 
-双标识与加载不变量：
+双标识、零原图暴露与按平台懒 Cook 不变量：
 
 1. **文件内引用一律记录 `AssetUid`（128-bit）**：移动或重命名源文件（同步移动伴生 `.meta`）时，Package Path 自动更新而 `AssetUid` 保持不变，零断链。
-2. **代码与运行时按 Package Path 加载**：如 `/assets/arts/hero.body`（点号标识多子资产）；`AssetRegistry` 将 Package Path 映射至 `AssetUid`，运行时仅从 Cooked 存储（`.falx/cache/<platform>/` 或 `.fpak` v3）加载，永不直接读取原始源文件。
-3. **按平台懒压缩**。纹理 `.meta` 可分别配置 `pc`、`android` 和 `web`。每个平台独立继承贴图类型的默认值。例如，单独指定 Android 格式后，PC 和 Web 仍按类型选择格式。`LazyCooker` 以 `SHA-256(source + platform_rule + cook_version)` 为缓存键，修改某个平台的压缩规则只会使该平台的缓存失效。
+2. **零原始资源暴露与统一 Cooked 协议**：Web 编辑器与 Web 发布播放器**在任何情况下都不通过 HTTP 读取原始 `.png`/`.jpg`/`.hdr`/`.glb`/`.gltf` 或 `.fpak` 文件**（服务端对 `/assets/*`、`/project.toml`、`/settings/*` 与 `*.fpak` 返回 `403`，对 `/.falx/manifest.json` 返回 `404`）。所有运行时资产一律按 `AssetUid` 通过 `/.falx/cache/<platform>/<uid>.fcook`（Web 端）或本地/APK `.fpak` v3（Native/Android 端）获取自有二进制 Cooked 资产。
+3. **`.meta` 贴图类型、平台默认与显式覆写分离**：后端启动扫描为缺少伴生 `.meta` 的原始资源自动生成 `.meta`，优先按材质槽位与光照图引用、其次按文件名推断并持久化 `texture_type`（`color`/`normal`/`masks`/`grayscale`/`height`/`lightmap`/`ui`/`custom`），默认不写入 `[texture.platforms.<p>]` 表（`platforms` 为空时在 TOML 中省略）。编辑器与 `DiskCooker` 共用 `texture-defaults.json` 预设：每个平台独立继承贴图类型的默认值（例如 `color`/`masks` 在 PC 默认 `bc7`、Web 默认 `bc3`、Android 默认 `astc4x4`，`normal` 在 PC/Web 默认 `bc5`，`grayscale`/`height` 默认 `bc4`，`lightmap`/`ui` 与「高度转细节」默认 `rgba8`），且**绝不回写默认格式到 `.meta`**；若 `.meta` 显式覆写某平台格式（例如显式覆写 `rgba8_unorm`）或切换至 `custom`，后端严格按该规则 Cook 为 `.fcook` 落盘并从缓存提供。块压缩格式自动将基底尺寸对齐到块尺寸倍数（`4×4` / `6×6`）。`DiskCooker` 以 `SHA-256(source + effective_platform_rule + cook_version)` 校验缓存，修改单个平台仅失效该平台缓存，并结合服务端 Singleflight 去重并发请求。
 
-**贴图类型与默认值**
+## VFS 路由、`.fpak` v3 与三端统一异步流式加载
 
-首次导入时，引擎优先根据材质槽位和光照图引用确定用途，缺少引用时根据文件名推断。导入器把类型保存到纹理表的 texture_type 字段。移动或重命名贴图时要保留同名的元数据文件，避免再次推断类型。
+`engine/runtime/filesystem/vfs.rs` 提供统一前缀路由 `VfsRouter`，配合 `engine/runtime/fileloader/` 中的挂载与流式加载组件打通三种运行模式：
 
-编辑器和 Cook 共用类型预设。Color 和 UI 默认使用 sRGB。Normal、Masks、Grayscale、Height 和 Lightmap 默认使用线性空间。多通道 ORM 使用 Masks，单通道遮蔽图可以使用 Grayscale。高度图启用“高度转细节”后需要保存多个通道，格式单独配置。
-
-在贴图检查器中，Default 后的括号显示当前继承值。新贴图只需保存类型。已有的色彩空间、最大尺寸、Mip 设置和平台格式会继续生效。选择“恢复默认”再点“应用”可清除这些覆盖。切换到 Custom 会把当前生效的值填入各字段，用户可以逐项修改。Custom 需要指定色彩空间、最大尺寸、是否生成 Mip 和三个平台的格式。
+- **`.fpak` v3 容器**：`engine/runtime/fileloader/mount.rs` 定义小端二进制 `.fpak` v3 容器（魔数 `FLXPACK1`，版本 `3`，目标标识 `1=Web / 2=DX12 / 3=Android / 4=PC Vulkan`），同时包含 Package Path -> `AssetUid` 表与 `AssetUid` -> 偏移/长度/类型/依赖表；`MultiMountLoader` 与 `CacheDirectoryMount<F>` 共同实现 `CookedAssetSource`，`CookedAsset::decode_auto` 通过 8 字节魔数自动识别并解码任意 `.fcook` 载荷。 [VFS 路由](../../../engine/runtime/filesystem/vfs.rs) · [多包与缓存目录挂载](../../../engine/runtime/fileloader/mount.rs) · [Cooked 资产格式](../../../engine/runtime/fileloader/cooked.rs)
+- **统一异步流式加载器**：`engine/runtime/fileloader/stream.rs` 提供 `AsyncAssetStreamer<P: LoadPolicy>`（默认 `LoadAllAsyncPolicy`），采用依赖驱动队列与 `generation` 世代号管理。场景首帧仅需 `SceneAsset` 即可立即激活渲染，未到达的网格在 `RenderScene` 中自动跳过、未到达的贴图与材质平滑使用 `GpuResourceCache` 回退占位，其余资产随到达实时 `upsert_cooked` 热更新直至场景完整呈现。 [异步流式加载器](../../../engine/runtime/fileloader/stream.rs)
+- **三种运行模式协议统一**：
+  1. **纯 Web 单工程编辑器**：`falx-cli editor --project <dir>`（开发热更）与 `falx-cli serve --project <dir>`（生产，默认 `--host 0.0.0.0 --port 8810`，支持 `--read-only`）由后端 `ProjectServer` 挂载单工程 `LazyCookVfs`，支持跨机器按 `Host` 同源访问；前端仅拉取轻量 `/api/project/bootstrap`（纯文本 TOML/JSON 与 `AssetRegistry`，零二进制）后通过 `/.falx/cache/web/<uid>.fcook` 异步流式加载并渐进渲染。
+  2. **独立服务 Web 发布模式**：`falx-cli export --platform web` 产出独立包，内含可单独启动的轻量静态/切片服务端 `FalxWebServer.exe`（`engine/launchers/web-server`）、Web Player 静态文件、`boot.json`、`shaders.fshader`、`paks.json` 与 `*.fpak` v3。`FalxWebServer` 在后端以 `PakSliceVfs` 挂载所有 `.fpak` v3（拒绝直接下载 `.fpak`），并将 `GET /.falx/cache/web/<uid>.fcook` 零拷贝切片映射到对应 `.fpak` 载荷，使 Web 发布端与 Web 编辑器共用完全相同的加载协议。
+  3. **Native（Windows DX12 / PC Vulkan）与 Android 发布模式**：客户端启动时仅同步解码入口 `SceneAsset` 并立即启动渲染，独立后台 `AssetIO` 线程通过 `AsyncAssetStreamer` + `PakMount`（本地磁盘或 APK 资产）异步解码其余资产，经有界无锁通道逐帧投递至 `Application::assets`。
 
 ### 从 UE 关卡生成大学办公室本地示例
 
@@ -70,13 +81,13 @@ flowchart LR
 
 导入普通贴图时，脚本保留源图分辨率，根据材质槽写入贴图类型。脚本优先按材质参数识别法线贴图，再检查文件名后缀。转换时会翻转绿色通道、重建 Z 分量，并将输出标记为 Normal。GI 光照图使用 Lightmap，高度细节图使用 Height 并启用“高度转细节”。
 
-用 HTTP 目录预览办公室时，Web 编辑器按清单下载 PNG 源文件，再在浏览器内执行 Cook。引擎在这一步限制尺寸、生成 Mip 并按平台压缩纹理。修改压缩格式不会缩小下载的 PNG。
+通过单工程编辑器后端浏览办公室时，后端按 `.meta` 与平台默认规则在磁盘上懒 Cook 纹理并持久化至 `.falx/cache/web/<uid>.fcook`，浏览器仅按 UID 异步拉取 Cooked 资产，不再下载原始 PNG 文件。
 
 `cameras.json` 保存四个对拍机位。导入时用 `--camera angle|fireplace|window|wide` 选择入口相机。对拍采用 16∶9 画幅和 80° 水平视场角。
 
 ### 大学办公室的高画质编辑器预览
 
-[高画质导入器](../../../engine/tools/ue_office_cinematic.py)使用相同的 UE 导出数据生成独立工程。通过“打开目录”选择包含 `project.toml` 的输出目录即可编辑。也可以将该目录置于编辑器静态站点下并命名为 `office`，访问 `/?preview=office&screen=1` 直接进入沉浸预览。HTTP 只读预览可另存，按 Esc 回到工作台。机位、镜头轨迹和画幅写入 `settings/views.json`，相机预览不改写场景。渲染设置保存在 `settings/render.toml`。
+[高画质导入器](../../../engine/tools/ue_office_cinematic.py)使用相同的 UE 导出数据生成独立工程。通过 `falx-cli editor --project <输出目录>` 或 `falx-cli serve --project <输出目录>`（可加 `--read-only`）启动单工程后端即可跨机器在浏览器中编辑或预览，访问 `/?screen=1` 可直接进入沉浸机位预览，按 Esc 回到工作台。机位、镜头轨迹和画幅写入 `settings/views.json`，相机预览不改写场景。渲染设置保存在 `settings/render.toml`。
 
 项目使用烘焙间接光、室内 HDR 反射探针和实时直射光。平面反射、透明折射、太阳光束、点光源软阴影与后处理随视角更新。移动物体会使它自身的光照贴图失效，还原变换后恢复。其他表面上的间接光和反射探针保持静态，改变布局或主光照后需要重新烘焙。
 
@@ -90,12 +101,6 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 ```
 
 近景增强烘焙沿用同一个输入，分别以 `ue_office_close.json` 和 `ue_office_botany.json` 为配置执行 `bake`，每次指定不同的输出目录。最后一条命令追加两组 `--close-bake <目录>` 即可覆盖对应物件。要对拍离线渲染，使用同一脚本的 `reference --views room hearth`，并指定相同的输入和独立输出目录。
-
-## `.fpak` v3 容器与多包挂载
-
-`engine/runtime/fileloader/mount.rs` 定义统一的小端二进制 `.fpak` v3 容器（魔数 `FLXPACK1`，版本 `3`，目标标识 `1=Web / 2=DX12 / 3=Android / 4=PC Vulkan`），同时包含 Package Path -> `AssetUid` 表与 `AssetUid` -> 偏移/长度/类型/依赖表。
-
-`MultiMountLoader` 支持按优先级挂载多个 `.fpak` v3（由导出清单 `paks.json` 声明，如 `examples/small-scene/` 输出的 `shared.fpak` + `game.fpak`），透明解析跨包依赖与热更覆盖。 [多包挂载实现](../../../engine/runtime/fileloader/mount.rs) · [Cooked 资产格式](../../../engine/runtime/fileloader/cooked.rs)
 
 ## 组件化场景、双桶增量同步与间接句柄热更新
 
@@ -152,11 +157,11 @@ TAA 在场景线性 HDR 空间中完成。启用新路径时，渲染器将前�
 
 [拾取、轮廓绘制](../../../engine/editor/viewport.rs)和[视口辅助绘制](../../../engine/editor/ui/src/core/sceneTools.ts)共用无抖动的视图投影矩阵和运行时世界变换。拾取先用包围盒排除候选，再求最近的可见网格三角形交点。轮廓显示选中网格的投影，复杂度超出预算时退回包围盒。变换手柄和属性面板拖动都先预览，松手后才写入场景并记录一次撤销。
 
-`cargo run` 和 `cargo run -- editor` 共用[开发入口](../../../engine/tools/cli/editor_dev.rs)。Vite 监听 `127.0.0.1:8810`（可用 `--port` 覆盖），提供前端源码和热更新。Rust 在本机空闲端口提供 `build/editor-dev/` 下的运行资源、`/api/export/*` 和 `/api/shaders/compile`。[Vite 代理](../../../engine/editor/ui/vite.config.ts)将同源请求转发给 Rust。若本机有 `examples/college-office/`，开发服务将它只读挂载到 `/office/`，可通过 `/?preview=office` 打开场景。
+`cargo run` 和 `cargo run -- editor --project <dir>` 共用[开发入口](../../../engine/tools/cli/editor_dev.rs)（未传 `--project` 时默认指向 `examples/small-scene`），`falx-cli serve --project <dir>` 提供生产静态 UI 与后端服务，默认监听 `0.0.0.0:8810`（支持 `--host`、`--port`、`--read-only`）。开发模式下 Vite 监听外部端口提供前端源码与 HMR，Rust 后端监听内部端口提供单工程 `ProjectServer`（`/.falx/cache/<platform>/<uid>.fcook`、`/.falx/thumbnails/<uid>.png`、`/api/*` 与运行资源），[Vite 代理](../../../engine/editor/ui/vite.config.ts)保持 `Host`/`Origin` 原样转发，使局域网与远端浏览器均通过同源校验且永不暴露原始资产目录。
 
 开发启动跳过前端打包。`cargo run -- build` 调用[编辑器构建流程](../../../engine/tools/cli/web_build.rs)，将 Vite 生产构建从 `build/editor-ui/` 复制到 `dist/editor/`，与 Wasm、宿主脚本和 Shader 库一起发布。
 
-- **浏览器编辑器**：基于 Vite + React 19 + TypeScript + Zustand 的深炭灰可扩展工作台（`engine/editor/ui/`），由 `falx-cli build` 触发前端构建并与 Wasm/宿主脚本装配至 `dist/editor/`；通过 `PanelRegistry`、`CommandRegistry` 与左右 Activity/Tool Rail、底部 Dock、可拖拽分割条、视口专注模式与 `localStorage` 持久化支持多窗口扩展。底部工作台内置 **RenderGraph 可视化调试面板**（`panels/renderGraph/`），经 Wasm 线性内存直读 `FLXRG001` 紧凑二进制快照并通过 `renderGraphBinary.ts` 无损解码，支持单帧定格/实时跟随、DAG 节点图、双轴冻结 Pass × Resource 生命周期序列图（点击资源高亮所有读写 Pass，点击 Pass 高亮所有读写资源）与物理资源池槽位复用 2D 视图及 Inspector 联动。前端通过 `EngineBridge` 解耦真实 `WasmEngineBridge` 与 `?mock=1` `MockEngineBridge`（支持零 Wasm 编译毫秒级 HMR 预览），通过分类型注册的 `ThumbnailPipeline` 为贴图、HDRI 与 PBR 材质生成缩略图并复用 Local/HTTP 文件通道缓存至 `.falx/thumbnails/`；打开含自定义 `.shader.toml` 的工程时，自动向本地 `falx-cli editor` 同源端点 `POST /api/shaders/compile` 请求编译并通过 `editor_load_shaders` 热注入 WebGPU 视口（离线时平滑回退内置 `Lit`），材质检查器提供内置 `Lit` 与工程自定义 Shader 的实时切换。 [编辑服务](../../../engine/editor/service/editor_service.rs) · [编辑器编译接口](../../../engine/tools/cli/export.rs) · [编辑器 UI 入口](../../../engine/editor/ui/src/App.tsx) · [RenderGraph 面板](../../../engine/editor/ui/src/panels/renderGraph/RenderGraphPanel.tsx)
-- **Web 播放器**：加载 `paks.json` 指向的多 `.fpak` v3 与内嵌 WGSL `ShaderLibrary`，在 Wasm 内驱动 Game -> Render -> RHI。 [浏览器运行时](../../../engine/runtime/application/browser.rs)
-- **Windows DX12 / PC Vulkan 播放器**：Win32 窗口 + Game/Render/RHI 三线程有界通道，分别内嵌离线编译的 SM6 DXIL 与 SPIR-V `shaders.fshader`，挂载同目录多 `.fpak` v3，并支持 `--verify-gpu` 与 `--verify-offscreen` 硬件回归验证。 [原生启动器](../../../engine/launchers/native/native_launcher.rs)
-- **Android ARM64 Vulkan 播放器**：`NativeActivity` + Game/Render 工作线程，从 APK `assets/paks.json` 与非压缩 16 KiB 对齐 `.fpak` v3 加载 ASTC 资源，使用内嵌离线 SPIR-V `shaders.fshader` 渲染。 [Android 启动器](../../../engine/launchers/android/android_launcher.rs)
+- **纯 Web 单工程编辑器**：基于 Vite + React 19 + TypeScript + Zustand 的深炭灰可扩展工作台（`engine/editor/ui/`），已彻底移除浏览器本地目录（`showDirectoryPicker`）、本地另存、ZIP 打开、HTTP 目录打开、新建空白工程与浏览器端 Wasm 压缩 Worker；工程读写、资产导入/移动/删除、Shader 编译、缩略图生成、贴图/模型检查器、源码 ZIP 下载与四端导出全部托管于后端同源 `/api/*`，状态栏实时展示异步资产流式加载进度与只读态，贴图检查器明确区分「平台默认」与「显式覆写」并支持覆写后触发后端重压热更或一键恢复平台默认。底部工作台内置 **RenderGraph 可视化调试面板**（`panels/renderGraph/`），经 Wasm 线性内存直读 `FLXRG001` 紧凑二进制快照并支持单帧定格/实时跟随、DAG 节点图、双轴冻结 Pass × Resource 生命周期序列图与物理资源池槽位视图；前端仍保留 `?mock=1` `MockEngineBridge` 以便零 Wasm 毫秒级 UI 调试。 [单工程后端服务](../../../engine/tools/cli/project_server.rs) · [编辑服务](../../../engine/editor/service/editor_service.rs) · [编辑器 UI 入口](../../../engine/editor/ui/src/App.tsx) · [RenderGraph 面板](../../../engine/editor/ui/src/panels/renderGraph/RenderGraphPanel.tsx)
+- **Web 播放器与独立发布服务**：发布包内含可独立启动的 `falx-web-server`（`PakSliceVfs`）与浏览器 WebGPU 播放器。播放器读取 `boot.json` 与 `shaders.fshader` 后，经 `CacheDirectoryMount<HttpFileSystem>` + `AsyncAssetStreamer` 按 `AssetUid` 异步拉取 `/.falx/cache/web/<uid>.fcook`（服务端直接从 `*.fpak` v3 切片返回），实现与编辑器一致的零原图、零 `.fpak` 全量下载渐进渲染。 [独立 Web 发布服务](../../../engine/launchers/web-server/web_server.rs) · [浏览器运行时](../../../engine/runtime/application/browser.rs)
+- **Windows DX12 / PC Vulkan 播放器**：Win32 窗口 + Game/Render/RHI 三线程与独立后台 `AssetIO` 流式线程，内嵌离线 SM6 DXIL / SPIR-V `shaders.fshader`，首帧仅同步解码入口场景即激活渲染，后台从同目录多 `.fpak` v3 异步流式解码并热投递其余资产，并支持 `--verify-gpu` 与 `--verify-offscreen` 收敛后硬件回归验证。 [原生启动器](../../../engine/launchers/native/native_launcher.rs)
+- **Android ARM64 Vulkan 播放器**：`NativeActivity` + Game/Render 与后台 `AssetIO` 线程，从 APK `assets/paks.json` 与非压缩 16 KiB 对齐 `.fpak` v3 异步流式加载 ASTC 资源，使用内嵌离线 SPIR-V `shaders.fshader` 渲染。 [Android 启动器](../../../engine/launchers/android/android_launcher.rs)

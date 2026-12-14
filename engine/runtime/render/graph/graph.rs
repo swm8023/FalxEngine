@@ -177,6 +177,11 @@ impl RenderGraphCache {
             self.allocator
                 .return_retired_texture(old.desc, usage, old.texture, old.view);
         }
+        // Release per-frame imported/transient views (including swapchain outputs)
+        // before surface present/reconfigure while preserving Vec capacities.
+        self.textures.clear();
+        self.buffers.clear();
+        self.blackboard.clear();
         self.allocator.end_frame_gc(max_idle_frames);
         self.bind_cache.advance_frame_and_gc(max_idle_frames);
     }
@@ -184,6 +189,9 @@ impl RenderGraphCache {
     /// Discards staged history updates when frame submission fails.
     pub fn rollback_frame_submission(&mut self) {
         self.history.discard_staged();
+        self.textures.clear();
+        self.buffers.clear();
+        self.blackboard.clear();
     }
 
     pub fn transient_pool_bytes(&self) -> u64 {

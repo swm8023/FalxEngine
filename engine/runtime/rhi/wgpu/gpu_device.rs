@@ -1495,6 +1495,10 @@ impl gpu::Surface for WgpuDevice {
             .as_mut()
             .ok_or_else(|| error("missing presentation surface"))?;
         if surface.size != Some(size) {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(error)?;
             surface.config.width = size[0];
             surface.config.height = size[1];
             surface.raw.configure(&self.device, &surface.config);

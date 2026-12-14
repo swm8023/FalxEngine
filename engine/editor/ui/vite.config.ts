@@ -29,6 +29,8 @@ export default defineConfig({
     proxy: {
       "^/api/": backend,
       "^/\\.falx/": backend,
+      "^/assets/": backend,
+      "^/(project\\.toml|settings/)": backend,
       "^/(editor-runtime\\.js|editor-runtime_bg\\.wasm|engine\\.js|file-system\\.js|shaders\\.fshader|texture-check\\.wgsl|compute-check\\.wgsl)(\\?|$)": backend,
     },
   },

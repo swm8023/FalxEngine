@@ -64,7 +64,7 @@ export const PreviewViews: React.FC<{
   const free = useViewState(s => s.free);
   const cursor = useRef(0);
   const params = useMemo(() => new URLSearchParams(location.search), []);
-  const [immersive, setImmersive] = useState(() => params.has("preview") && params.get("screen") === "1");
+  const [immersive, setImmersive] = useState(() => params.get("screen") === "1");
   const initialView = useRef(false);
   const timeline = useRef<HTMLInputElement>(null);
   const readout = useRef<HTMLOutputElement>(null);
@@ -149,7 +149,7 @@ export const PreviewViews: React.FC<{
   };
 
   useEffect(() => {
-    if (initialView.current || !views || !params.has("preview")) return;
+    if (initialView.current || !views || !params.get("view")) return;
     initialView.current = true;
     const mark = views.bookmarks.find(b => b.id === params.get("view"));
     if (mark && show(mark.pose, true)) setSelected(mark.id);

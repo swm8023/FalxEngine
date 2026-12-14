@@ -982,25 +982,6 @@ def write_views(output, scene_id, cameras):
     (output / "settings/views.json").write_text(json.dumps(preview, ensure_ascii=False), encoding="utf8")
 
 
-def write_manifest(output):
-    """Make the loose project directly readable by the editor's HTTP filesystem."""
-    manifest = tomllib.loads((output / "project.toml").read_text(encoding="utf8"))
-    files = {}
-    for path in sorted(output.rglob("*")):
-        rel = path.relative_to(output).as_posix()
-        if rel.startswith(".") or not path.is_file() or path.is_symlink():
-            continue
-        files[rel] = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
-    manifest["files"] = files
-    # A fresh HTTP preview has no derived thumbnails yet. Keep an existing
-    # local cache intact, including any assets the user has previewed.
-    thumbs = output / ".falx/thumbnails/index.json"
-    if not thumbs.exists():
-        thumbs.parent.mkdir(parents=True, exist_ok=True)
-        thumbs.write_text("{}", encoding="utf8")
-    (output / ".falx/manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf8")
-
-
 def assemble(args, data, orders, used, items, cams):
     output = args.output
     assets = output / "assets"
@@ -1108,7 +1089,6 @@ def assemble(args, data, orders, used, items, cams):
     )
     (output / "cameras.json").write_text(json.dumps(cams, indent=2), encoding="utf8")
     write_views(output, scene_id, cams)
-    write_manifest(output)
     print(f"{count} lightmapped instances, {len(variants)} book variants, main camera {args.camera}")
 
 
