@@ -14,9 +14,13 @@ function ensureReady() {
 }
 
 self.onmessage = async (event) => {
-  const { id, buffer, byteOffset = 0, byteLength = buffer.byteLength } = event.data;
+  const { id, warm, buffer, byteOffset = 0, byteLength = buffer ? buffer.byteLength : 0 } = event.data;
   try {
     await ensureReady();
+    if (warm) {
+      self.postMessage({ id, ok: true, warmed: true });
+      return;
+    }
     const input = new Uint8Array(buffer, byteOffset, byteLength);
     const decoded = decode_zstd(input);
     const outBuffer = decoded.buffer;

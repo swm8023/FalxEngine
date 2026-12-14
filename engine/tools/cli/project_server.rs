@@ -175,7 +175,7 @@ impl ProjectServer {
     pub fn route(&self, req: HttpRequest) -> RouteResult {
         // 1. Unified VFS Cooked Cache Route: GET/HEAD /.falx/cache/<platform>/<uid>.fcook
         if let Some(rest) = req.path.strip_prefix("/.falx/cache/") {
-            return RouteResult::Handled(self.handle_cooked_route(&req, rest));
+            return self.handle_cooked_route(&req, rest);
         }
 
         // 2. Backend Thumbnail VFS Route: GET/HEAD /.falx/thumbnails/<uid>.png
@@ -205,22 +205,37 @@ impl ProjectServer {
         RouteResult::NotHandled
     }
 
-    fn handle_cooked_route(&self, req: &HttpRequest, rest: &str) -> HttpResponse {
+    fn handle_cooked_route(&self, req: &HttpRequest, rest: &str) -> RouteResult {
         if !matches!(req.method.as_str(), "GET" | "HEAD") {
-            return HttpResponse::text(405, "method not allowed").with_header("Allow", "GET, HEAD");
+            return RouteResult::Handled(
+                HttpResponse::text(405, "method not allowed").with_header("Allow", "GET, HEAD"),
+            );
         }
         let Some((platform_str, file)) = rest.split_once('/') else {
-            return HttpResponse::text(400, "invalid cooked asset path");
+            return RouteResult::Handled(HttpResponse::text(400, "invalid cooked asset path"));
         };
         let Some(uid_str) = file.strip_suffix(".fcook") else {
-            return HttpResponse::text(404, "not found");
+            return RouteResult::Handled(HttpResponse::text(404, "not found"));
         };
         let Ok(platform) = CookPlatform::parse(platform_str) else {
-            return HttpResponse::text(400, format!("invalid platform: {platform_str}"));
+            return RouteResult::Handled(HttpResponse::text(
+                400,
+                format!("invalid platform: {platform_str}"),
+            ));
         };
         let Ok(uid) = AssetUid::parse(uid_str) else {
-            return HttpResponse::text(400, format!("invalid asset uid: {uid_str}"));
+            return RouteResult::Handled(HttpResponse::text(
+                400,
+                format!("invalid asset uid: {uid_str}"),
+            ));
         };
+
+        // Zero-allocation streaming fast path when disk cache is already fresh and no conditional ETag check is sent.
+        if !req.headers.contains_key("if-none-match")
+            && let Some(path) = self.try_fresh_cache_file_path(platform, uid)
+        {
+            return RouteResult::StaticFile(path);
+        }
 
         match self.get_or_cook_fcook(platform, uid) {
             Ok(cooked) => {
@@ -229,17 +244,57 @@ impl ProjectServer {
                     .get("if-none-match")
                     .is_some_and(|v| v.trim() == cooked.etag)
                 {
-                    return HttpResponse::bytes(304, "application/octet-stream", Vec::new())
-                        .with_header("ETag", cooked.etag)
-                        .with_header("Cache-Control", "no-store");
+                    return RouteResult::Handled(
+                        HttpResponse::bytes(304, "application/octet-stream", Vec::new())
+                            .with_header("ETag", cooked.etag)
+                            .with_header("Cache-Control", "no-store"),
+                    );
                 }
-                HttpResponse::bytes(200, "application/octet-stream", cooked.bytes)
-                    .with_header("ETag", cooked.etag)
-                    .with_header("Cache-Control", "no-store")
+                RouteResult::Handled(
+                    HttpResponse::bytes(200, "application/octet-stream", cooked.bytes)
+                        .with_header("ETag", cooked.etag)
+                        .with_header("Cache-Control", "no-store"),
+                )
             }
-            Err(err) if err.contains("unregistered asset uid") => HttpResponse::text(404, err),
-            Err(err) => HttpResponse::text(500, format!("cook failed for {uid}: {err}")),
+            Err(err) if err.contains("unregistered asset uid") => {
+                RouteResult::Handled(HttpResponse::text(404, err))
+            }
+            Err(err) => RouteResult::Handled(HttpResponse::text(
+                500,
+                format!("cook failed for {uid}: {err}"),
+            )),
         }
+    }
+
+    fn try_fresh_cache_file_path(&self, platform: CookPlatform, uid: AssetUid) -> Option<PathBuf> {
+        let (record, entry) = {
+            let guard = self.state.read().unwrap();
+            let record = guard.registry.get(uid)?.clone();
+            if record.is_builtin {
+                return None;
+            }
+            let entry = guard
+                .cache_indices
+                .get(&platform)?
+                .entries
+                .get(&uid)
+                .filter(|e| {
+                    e.kind == record.kind
+                        && e.source_hash == record.source_hash
+                        && e.cooker_version == COOKER_VERSION
+                })
+                .cloned()?;
+            (record, entry)
+        };
+        let rule_hash = record_rule_hash(&self.store, &record, platform).ok()?;
+        if entry.rule_hash != rule_hash {
+            return None;
+        }
+        let cache_rel = cooked_cache_rel_path(platform, uid);
+        if self.store.file_len(&cache_rel).ok() != Some(entry.byte_len) {
+            return None;
+        }
+        Some(self.project_root.join(cache_rel))
     }
 
     fn get_or_cook_fcook(

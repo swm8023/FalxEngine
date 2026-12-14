@@ -312,9 +312,18 @@ pub fn editor_sync_backend() -> i32 {
 /// dependencies locally, and outputs JSON `Vec<String>` of remaining remote UIDs to fetch.
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_apply_cooked_asset(uid_str: String) -> i32 {
-    let bytes = runtime::take_input();
     let res = (|| -> Result<Vec<u8>> {
         let uid = AssetUid::parse(&uid_str)?;
+        // Fast zero-copy path for worker-decompressed FLXTEX01 textures: validate borrowed mip
+        // slices and upload directly to WebGPU without copying pixels into AssetStore.
+        if runtime::try_upload_input_texture_zero_copy(uid)? {
+            EDITOR.with(|e| {
+                record_loaded_asset(&e.borrow().project, uid);
+            });
+            PENDING_REMOTE_DEPS.with(|p| p.borrow_mut().retain(|u| *u != uid));
+            return Ok(b"[]".to_vec());
+        }
+        let bytes = runtime::take_input();
         let (cooked, raw_deps) = EDITOR.with(|e| {
             LOADED_ASSET_KEYS.with(|keys| {
                 asset_ops::decode_cooked_asset_for_project(

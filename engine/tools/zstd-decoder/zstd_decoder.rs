@@ -1,6 +1,7 @@
 use std::io::Read;
 use wasm_bindgen::prelude::*;
 
+const FCOOK_ZSTD_MAGIC: &[u8; 8] = b"FLXZ0001";
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const MAX_PREALLOC_BYTES: usize = 256 * 1024 * 1024;
 
@@ -50,13 +51,21 @@ fn zstd_frame_content_size(input: &[u8]) -> Option<usize> {
 }
 
 fn decode_zstd_bytes(input: &[u8]) -> Result<Vec<u8>, String> {
-    if input.len() < 4 || input[..4] != ZSTD_MAGIC {
+    let (zstd_slice, initial_cap) = if input.len() >= 16 && &input[..8] == FCOOK_ZSTD_MAGIC {
+        let len_bytes: [u8; 8] = input[8..16].try_into().unwrap();
+        let expected = usize::try_from(u64::from_le_bytes(len_bytes))
+            .unwrap_or(MAX_PREALLOC_BYTES)
+            .min(MAX_PREALLOC_BYTES);
+        (&input[16..], expected)
+    } else if input.len() >= 4 && input[..4] == ZSTD_MAGIC {
+        let cap = zstd_frame_content_size(input)
+            .unwrap_or_else(|| input.len().saturating_mul(2).min(MAX_PREALLOC_BYTES));
+        (input, cap)
+    } else {
         return Ok(input.to_vec());
-    }
-    let mut decoder = ruzstd::decoding::StreamingDecoder::new(input)
+    };
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new(zstd_slice)
         .map_err(|err| format!("zstd header decode failed: {err}"))?;
-    let initial_cap = zstd_frame_content_size(input)
-        .unwrap_or_else(|| input.len().saturating_mul(2).min(MAX_PREALLOC_BYTES));
     let mut out = Vec::with_capacity(initial_cap);
     decoder
         .read_to_end(&mut out)

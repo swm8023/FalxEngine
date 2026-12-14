@@ -585,6 +585,129 @@ impl TextureAsset {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TextureMipRef<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub data: &'a [u8],
+}
+
+#[derive(Clone, Debug)]
+pub struct TextureAssetRef<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub dimension: CookedTextureDimension,
+    pub format: CookedPixelFormat,
+    pub sampler: SamplerConfig,
+    pub mips: Vec<TextureMipRef<'a>>,
+}
+
+impl<'a> TextureAssetRef<'a> {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            self.width > 0 && self.height > 0 && self.width <= 8192 && self.height <= 8192,
+            "invalid texture dimensions",
+        )?;
+        match self.dimension {
+            CookedTextureDimension::D2 => ensure(self.layers == 1, "2D texture must have 1 layer")?,
+            CookedTextureDimension::Cube => {
+                ensure(self.layers == 6, "cubemap must have 6 layers")?;
+                ensure(self.width == self.height, "cubemap faces must be square")?;
+            }
+        }
+        ensure(
+            !self.mips.is_empty() && self.mips.len() <= 16,
+            "invalid mip count",
+        )?;
+        for (i, mip) in self.mips.iter().enumerate() {
+            let ew = (self.width >> i).max(1);
+            let eh = (self.height >> i).max(1);
+            ensure(mip.width == ew && mip.height == eh, "unexpected mip extent")?;
+            let per_layer = self.format.layer_byte_len(mip.width, mip.height)?;
+            ensure(
+                mip.data.len() == per_layer * self.layers as usize,
+                "texture mip byte length mismatch",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Zero-copy parser for uncompressed `FLXTEX01` payloads, borrowing mip slices directly from `bytes`.
+    pub fn decode(bytes: &'a [u8]) -> Result<Self> {
+        ensure(
+            bytes.len() as u64 <= MAX_COOKED_ENTRY,
+            "texture exceeds size limit",
+        )?;
+        let mut r = Reader::new(bytes);
+        ensure(r.bytes(8)? == TEXTURE_MAGIC, "invalid texture signature")?;
+        ensure(
+            r.u32()? == COOKED_FORMAT_VERSION,
+            "unsupported texture version",
+        )?;
+        let width = r.u32()?;
+        let height = r.u32()?;
+        let layers = r.u32()?;
+        let dimension = CookedTextureDimension::from_u8(r.u8()?)?;
+        let format = CookedPixelFormat::from_u8(r.u8()?)?;
+        let sampler = SamplerConfig {
+            wrap_u: WrapMode::from_u8(r.u8()?)?,
+            wrap_v: WrapMode::from_u8(r.u8()?)?,
+            min_filter: FilterMode::from_u8(r.u8()?)?,
+            mag_filter: FilterMode::from_u8(r.u8()?)?,
+            mip_filter: FilterMode::from_u8(r.u8()?)?,
+        };
+        let mip_count = r.u32()? as usize;
+        ensure(mip_count > 0 && mip_count <= 16, "invalid mip count")?;
+        let mut mips = Vec::with_capacity(mip_count);
+        for _ in 0..mip_count {
+            let mw = r.u32()?;
+            let mh = r.u32()?;
+            let len = r.u32()? as usize;
+            let data = r.bytes(len)?;
+            mips.push(TextureMipRef {
+                width: mw,
+                height: mh,
+                data,
+            });
+        }
+        r.done()?;
+        let tex = Self {
+            width,
+            height,
+            layers,
+            dimension,
+            format,
+            sampler,
+            mips,
+        };
+        tex.validate()?;
+        Ok(tex)
+    }
+}
+
+impl TextureAsset {
+    pub fn as_borrowed(&self) -> TextureAssetRef<'_> {
+        TextureAssetRef {
+            width: self.width,
+            height: self.height,
+            layers: self.layers,
+            dimension: self.dimension,
+            format: self.format,
+            sampler: self.sampler,
+            mips: self
+                .mips
+                .iter()
+                .map(|m| TextureMipRef {
+                    width: m.width,
+                    height: m.height,
+                    data: &m.data,
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IblAsset {
     pub skybox: TextureAsset,
@@ -1888,22 +2011,40 @@ impl SceneAsset {
     }
 }
 
+pub const FCOOK_ZSTD_MAGIC: &[u8; 8] = b"FLXZ0001";
 pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const MAX_ZSTD_PREALLOC: usize = 256 * 1024 * 1024;
 
 /// Returns `true` when `bytes` begins with an RFC 8878 standard zstd frame header.
 pub fn is_zstd_frame(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && bytes[..4] == ZSTD_MAGIC
 }
 
-/// Transparently decompresses a standard zstd `.fcook` payload using pure-Rust `ruzstd`,
-/// or borrows the slice untouched when the payload is already uncompressed.
+/// Returns `true` when `bytes` begins with Falx's `FLXZ0001` zstd envelope or a raw zstd frame.
+pub fn is_zstd_fcook(bytes: &[u8]) -> bool {
+    (bytes.len() >= 16 && &bytes[..8] == FCOOK_ZSTD_MAGIC) || is_zstd_frame(bytes)
+}
+
+/// Transparently decompresses a Falx `FLXZ0001`-wrapped or raw RFC 8878 zstd `.fcook` payload
+/// using pure-Rust `ruzstd`, or borrows the slice untouched when already uncompressed.
 pub fn decompress_fcook_if_zstd(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
-    if !is_zstd_frame(bytes) {
+    let (zstd_slice, initial_cap) = if bytes.len() >= 16 && &bytes[..8] == FCOOK_ZSTD_MAGIC {
+        let len_bytes: [u8; 8] = bytes[8..16].try_into().unwrap();
+        let expected = usize::try_from(u64::from_le_bytes(len_bytes))
+            .unwrap_or(MAX_ZSTD_PREALLOC)
+            .min(MAX_ZSTD_PREALLOC);
+        (&bytes[16..], expected)
+    } else if is_zstd_frame(bytes) {
+        (
+            bytes,
+            bytes.len().saturating_mul(2).min(MAX_ZSTD_PREALLOC),
+        )
+    } else {
         return Ok(std::borrow::Cow::Borrowed(bytes));
-    }
-    let mut decoder = ruzstd::decoding::StreamingDecoder::new(bytes)
+    };
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new(zstd_slice)
         .map_err(|e| Error(format!("invalid zstd fcook header: {e}")))?;
-    let mut out = Vec::with_capacity(bytes.len().saturating_mul(2));
+    let mut out = Vec::with_capacity(initial_cap);
     std::io::Read::read_to_end(&mut decoder, &mut out)
         .map_err(|e| Error(format!("zstd decompress fcook failed: {e}")))?;
     Ok(std::borrow::Cow::Owned(out))

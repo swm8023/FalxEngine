@@ -240,8 +240,22 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
       document.querySelector("#viewport").dataset.assetsSettled === "true", undefined, { timeout: 30000 });
 
     assert.ok(editorRequests.some(u => u.includes("/.falx/cache/web/") && u.endsWith(".fcook")));
+    assert.ok(
+      editorRequests.some(u => u.endsWith("/zstd-worker.js") || u.endsWith("/zstd-decoder_bg.wasm")),
+      "editor must load shared zstd-decoder Wasm worker"
+    );
     assert.ok(editorRequests.every(u => !/\/assets\/.*\.(png|jpg|jpeg|hdr|glb|gltf)(\?|$)/i.test(u)));
     assert.ok(editorRequests.every(u => !u.includes("/.falx/manifest.json")));
+
+    // Verify wire .fcook uses Falx FLXZ0001 zstd envelope with Keep-Alive and no-store.
+    const sampleFcookUrl = editorRequests.find(u => u.includes("/.falx/cache/web/") && u.endsWith(".fcook"));
+    const sampleResp = await fetch(sampleFcookUrl, { cache: "no-store" });
+    assert.equal(sampleResp.status, 200);
+    assert.match(sampleResp.headers.get("cache-control") || "", /no-store/i);
+    assert.match(sampleResp.headers.get("connection") || "", /keep-alive/i);
+    const sampleBuf = new Uint8Array(await sampleResp.arrayBuffer());
+    assert.equal(new TextDecoder().decode(sampleBuf.subarray(0, 8)), "FLXZ0001", ".fcook must start with FLXZ0001 envelope");
+    assert.deepEqual([...sampleBuf.subarray(16, 20)], [0x28, 0xb5, 0x2f, 0xfd], "FLXZ0001 payload must contain RFC 8878 zstd frame");
 
     // Workbench shell: rail collapse + localStorage persistence, splitter drag, focus mode
     await page.locator('.rail-btn[data-panel="hierarchy"]').click();

@@ -94,8 +94,8 @@
 
 **Acceptance:** All unit, cross-target, and Playwright E2E suites pass; `examples/college-office` warm-cache load achieves `< 5s` on localhost and `< 10s` under 1 Gbps bandwidth cap with `<= 780 MiB` total `.fcook` transfer, `< 450 MiB` Wasm RAM, zero frontend caching, and zero quality loss; `docs/wiki/engine/architecture.md` synced and validated; `git-workflow` `finalize` completed.
 
-- [ ] **Step 1:** Update `engine/tools/zip-test-utils.mjs`, `host.test.mjs`, and `browser.test.mjs` to validate `zstd-decoder` / `zstd-worker` assets in Web exports and verify zstd `.fcook` streaming + Keep-Alive + Texture Editor Mip preview after GPU pixel release.
-- [ ] **Step 2:** Run full build & automated test suite (`cargo test --workspace`, `wasm32`/`pc-vulkan`/`aarch64-linux-android` checks, `cargo run --release -- build`, `node --test engine/tools/{host,cli,browser,optics}.test.mjs`).
-- [ ] **Step 3:** Rebuild `examples/college-office` `.falx/cache/web/` as single-file zstd `.fcook` (`COOKER_VERSION = 4`) and run Playwright + CDP benchmarks on both localhost (`serve` + `editor`) and 1 Gbps throttled (`100 MiB/s`), verifying `< 5s` local, `< 10s` 1 Gbps, `<= 780 MiB` wire bytes, `< 450 MiB` Wasm RAM, 0 `.gz` sidecars, 0 raw/manifest requests, and 0 frontend storage writes.
-- [ ] **Step 4:** Update `docs/wiki/engine/architecture.md` following `wiki` skill rules and verify with `wiki-tool.mjs validate docs/wiki`.
-- [ ] **Step 5:** Commit Task 5 checkpoint and complete `git-workflow` `finalize` (rebase/push/merge/cleanup).
+- [x] **Step 1:** Update `engine/tools/zip-test-utils.mjs`, `host.test.mjs`, and `browser.test.mjs` to validate `zstd-decoder` / `zstd-worker` assets in Web exports and verify zstd `.fcook` streaming + Keep-Alive + Texture Editor Mip preview after GPU pixel release.
+- [x] **Step 2:** Run full build & automated test suite (`cargo test --workspace`, `wasm32`/`pc-vulkan`/`aarch64-linux-android` checks, `cargo run --release -- build`, `node --test engine/tools/{host,cli,browser,optics}.test.mjs`).
+- [x] **Step 3:** Rebuild `examples/college-office` `.falx/cache/web/` as single-file zstd `.fcook` (`COOKER_VERSION = 4`) and run Playwright + CDP benchmarks on both localhost (`serve` + `editor`) and 1 Gbps throttled (`100 MiB/s`), verifying `< 5s` local, `< 10s` 1 Gbps, `<= 780 MiB` wire bytes, `< 450 MiB` Wasm RAM, 0 `.gz` sidecars, 0 raw/manifest requests, and 0 frontend storage writes.
+- [x] **Step 4:** Update `docs/wiki/engine/architecture.md` following `wiki` skill rules and verify with `wiki-tool.mjs validate docs/wiki`.
+- [x] **Step 5:** Commit Task 5 checkpoint and complete `git-workflow` `finalize` (rebase/push/merge/cleanup).

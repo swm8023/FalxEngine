@@ -4,9 +4,22 @@ const ZSTD_MAGIC_2 = 0x2f;
 const ZSTD_MAGIC_3 = 0xfd;
 
 export function isZstdFrame(bytes) {
+  if (!bytes || bytes.byteLength < 4) return false;
+  // Falx FLXZ0001 compressed .fcook envelope (16-byte header + RFC 8878 zstd frame).
+  if (
+    bytes.byteLength >= 16 &&
+    bytes[0] === 0x46 &&
+    bytes[1] === 0x4c &&
+    bytes[2] === 0x58 &&
+    bytes[3] === 0x5a &&
+    bytes[4] === 0x30 &&
+    bytes[5] === 0x30 &&
+    bytes[6] === 0x30 &&
+    bytes[7] === 0x31
+  ) {
+    return true;
+  }
   return (
-    bytes &&
-    bytes.byteLength >= 4 &&
     bytes[0] === ZSTD_MAGIC_0 &&
     bytes[1] === ZSTD_MAGIC_1 &&
     bytes[2] === ZSTD_MAGIC_2 &&
@@ -39,6 +52,19 @@ export class ZstdWorkerPool {
     this.disposed = false;
     this.workerSupported = typeof Worker === "function";
     this.fallbackDecoderPromise = null;
+  }
+
+  prewarm() {
+    if (this.disposed || !this.workerSupported) return;
+    while (this.workers.length < this.maxWorkers) {
+      try {
+        const slot = this.spawnSlot();
+        this.idle.push(slot);
+        slot.worker.postMessage({ id: 0, warm: true });
+      } catch {
+        break;
+      }
+    }
   }
 
   async decode(input, signal) {
@@ -116,6 +142,8 @@ export class ZstdWorkerPool {
     const worker = new Worker(this.workerUrl, { type: "module" });
     const slot = { worker, active: null };
     worker.onmessage = (event) => {
+      const msg = event.data;
+      if (msg && msg.warmed) return;
       const job = slot.active;
       slot.active = null;
       if (job) {
@@ -123,7 +151,6 @@ export class ZstdWorkerPool {
           job.signal.removeEventListener("abort", job.onAbort);
         }
         if (!job.aborted) {
-          const msg = event.data;
           if (msg && msg.ok) {
             job.resolve(new Uint8Array(msg.buffer, msg.byteOffset || 0, msg.byteLength));
           } else {

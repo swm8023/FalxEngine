@@ -5,6 +5,8 @@ use crate::meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta, TextureType};
 use crate::project::{AnimationToml, MaterialToml, SceneToml};
 use crate::registry::{AssetRecord, AssetRegistry};
 use crate::store::WorkspaceStore;
+#[cfg(not(target_arch = "wasm32"))]
+use falx_runtime::fileloader::cooked::{FCOOK_ZSTD_MAGIC, is_zstd_fcook};
 use falx_runtime::{
     fileloader::{
         cooked::{CookedAsset, MaterialAsset, TextureAsset},
@@ -24,18 +26,23 @@ pub const COOKER_VERSION: u32 = 4;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
 
-/// Compresses raw `.fcook` bytes into a single lossless RFC 8878 zstd frame when compression
+/// Compresses raw `.fcook` bytes into Falx's single-file zstd envelope
+/// (`FLXZ0001` + `u64 LE` uncompressed byte length + RFC 8878 zstd frame) when compression
 /// shrinks the payload (native build/server hosts); passes through untouched on `wasm32`.
 pub fn compress_fcook_bytes(raw: Vec<u8>) -> Result<Vec<u8>> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if raw.len() < 128 {
+        if raw.len() < 128 || is_zstd_fcook(&raw) {
             return Ok(raw);
         }
         let compressed = zstd::bulk::compress(&raw, FCOOK_ZSTD_LEVEL)
             .map_err(|e| Error(format!("zstd compress fcook: {e}")))?;
-        if compressed.len() < raw.len() {
-            Ok(compressed)
+        if 16 + compressed.len() < raw.len() {
+            let mut out = Vec::with_capacity(16 + compressed.len());
+            out.extend_from_slice(FCOOK_ZSTD_MAGIC);
+            out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+            out.extend_from_slice(&compressed);
+            Ok(out)
         } else {
             Ok(raw)
         }
@@ -718,8 +725,12 @@ mod tests {
         assert_eq!(fcook_files.len(), 1, "atomic overwrite leaves only one .fcook per UID");
         let on_disk = store.read_file(&cache_rel).unwrap();
         assert!(
-            falx_runtime::fileloader::cooked::is_zstd_frame(&on_disk),
-            "cached .fcook must be stored as a single lossless zstd frame"
+            on_disk.starts_with(FCOOK_ZSTD_MAGIC),
+            "cached .fcook must be stored in Falx FLXZ0001 zstd envelope"
+        );
+        assert!(
+            falx_runtime::fileloader::cooked::is_zstd_frame(&on_disk[16..]),
+            "FLXZ0001 payload must contain an RFC 8878 zstd frame"
         );
         assert!(
             !store.exists(&format!("{cache_rel}.gz")),
@@ -733,7 +744,7 @@ mod tests {
     fn zstd_fcook_roundtrips_all_asset_kinds_losslessly() {
         use falx_runtime::fileloader::cooked::{
             AnimationClipAsset, CookedTextureDimension, SamplerConfig, SceneAsset, TextureMip,
-            decompress_fcook_if_zstd, is_zstd_frame,
+            decompress_fcook_if_zstd, is_zstd_fcook, is_zstd_frame,
         };
         let samples = vec![
             CookedAsset::Mesh(builtin_cube_mesh()),
@@ -766,7 +777,9 @@ mod tests {
             let raw = asset.encode().unwrap();
             let stored = encode_fcook_storage(&asset).unwrap();
             if raw.len() >= 128 {
-                assert!(is_zstd_frame(&stored), "expected zstd frame for {:?}", asset.kind());
+                assert!(stored.starts_with(FCOOK_ZSTD_MAGIC), "expected FLXZ0001 envelope for {:?}", asset.kind());
+                assert!(is_zstd_fcook(&stored));
+                assert!(is_zstd_frame(&stored[16..]), "expected inner zstd frame for {:?}", asset.kind());
                 assert!(stored.len() < raw.len(), "expected zstd shrinkage for {:?}", asset.kind());
             }
             let restored = decompress_fcook_if_zstd(&stored).unwrap();

@@ -1,6 +1,6 @@
 use super::Application;
 use crate::fileloader::{
-    cooked::{CookedAsset, SceneAsset},
+    cooked::{CookedAsset, SceneAsset, TEXTURE_MAGIC, TextureAssetRef},
     mount::{CacheDirectoryMount, CookedAssetSource},
     shader::ShaderLibrary,
     streamer::{AsyncAssetStreamer, LoadAllAsyncPolicy},
@@ -59,6 +59,7 @@ struct StreamSession {
 pub struct BrowserState {
     pub app: Application,
     pub input: Vec<u8>,
+    pub input_len: usize,
     pub output: Vec<u8>,
     pub error: String,
     pub width: u32,
@@ -78,6 +79,7 @@ impl Default for BrowserState {
         Self {
             app: Application::default(),
             input: Vec::new(),
+            input_len: 0,
             output: Vec::new(),
             error: String::new(),
             width: 1,
@@ -165,7 +167,19 @@ impl BrowserState {
                             .complete(generation, uid, &CookedAsset::Scene(scene));
                     } else {
                         stream.streamer.complete(generation, uid, &cooked);
+                        let kind = cooked.kind();
                         self.app.assets.upsert_cooked_owned(uid, cooked);
+                        if let Some(device) = self.device.as_ref() {
+                            match kind {
+                                ResourceKind::Texture => {
+                                    let _ = self.pbr.preupload_texture(device, &self.app.assets, uid);
+                                }
+                                ResourceKind::Ibl => {
+                                    let _ = self.pbr.preupload_ibl(device, &self.app.assets, uid);
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 Err(err) => {
@@ -244,13 +258,45 @@ pub fn result(result: Result<()>) -> i32 {
     })
 }
 
+const REUSABLE_INPUT_CAP_LIMIT: usize = 8 * 1024 * 1024;
+
 pub fn input() -> Vec<u8> {
-    with(|s| s.input.clone())
+    with(|s| s.input[..s.input_len].to_vec())
 }
 
 /// Takes ownership of the current input buffer without cloning large binary payloads.
 pub fn take_input() -> Vec<u8> {
-    with(|s| std::mem::take(&mut s.input))
+    with(|s| {
+        let len = s.input_len;
+        s.input_len = 0;
+        let mut buf = std::mem::take(&mut s.input);
+        buf.truncate(len);
+        buf
+    })
+}
+
+/// Fast zero-copy path for streaming `FLXTEX01` payloads: borrows the input slice, validates &
+/// uploads mip levels straight to WebGPU, bumps the AssetStore texture version without holding
+/// CPU pixels, and releases oversized (> 8 MiB) scratch input buffers immediately.
+/// Returns `Ok(true)` if handled directly on GPU, or `Ok(false)` to fall back to generic decoding.
+pub fn try_upload_input_texture_zero_copy(uid: AssetUid) -> Result<bool> {
+    with(|s| {
+        let Some(device) = s.device.as_ref() else {
+            return Ok(false);
+        };
+        let slice = &s.input[..s.input_len];
+        if slice.len() < 8 || &slice[..8] != TEXTURE_MAGIC {
+            return Ok(false);
+        }
+        let tex_ref = TextureAssetRef::decode(slice)?;
+        let version = s.app.assets.bump_texture_version_only(uid);
+        s.pbr.upload_texture_ref(device, uid, version, &tex_ref)?;
+        s.input_len = 0;
+        if s.input.capacity() > REUSABLE_INPUT_CAP_LIMIT {
+            s.input = Vec::new();
+        }
+        Ok(true)
+    })
 }
 
 pub fn output(bytes: Vec<u8>) {
@@ -312,7 +358,19 @@ pub fn hot_swap_asset(uid: AssetUid, cooked: &CookedAsset) {
 
 pub fn hot_swap_asset_owned(uid: AssetUid, cooked: CookedAsset) {
     with(|s| {
+        let kind = cooked.kind();
         s.app.assets.upsert_cooked_owned(uid, cooked);
+        if let Some(device) = s.device.as_ref() {
+            match kind {
+                ResourceKind::Texture => {
+                    let _ = s.pbr.preupload_texture(device, &s.app.assets, uid);
+                }
+                ResourceKind::Ibl => {
+                    let _ = s.pbr.preupload_ibl(device, &s.app.assets, uid);
+                }
+                _ => {}
+            }
+        }
     });
 }
 
@@ -479,7 +537,10 @@ macro_rules! export_browser_runtime {
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_input(length: usize) -> *mut u8 {
             browser::with(|s| {
-                s.input.resize(length, 0);
+                if length > s.input.len() {
+                    s.input.resize(length, 0);
+                }
+                s.input_len = length;
                 s.input.as_mut_ptr()
             })
         }

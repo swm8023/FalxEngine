@@ -81,6 +81,14 @@ impl<T> SlotTable<T> {
         h
     }
 
+    fn bump_version_without_payload(&mut self, uid: AssetUid) -> u64 {
+        let h = self.handle(uid);
+        let entry = &mut self.slots[h.slot as usize];
+        entry.1 = entry.1.wrapping_add(1).max(1);
+        entry.2 = None;
+        entry.1
+    }
+
     fn get(&self, handle: AssetHandle<T>) -> Option<(u64, Arc<T>)> {
         let (_, ver, data) = self.slots.get(handle.slot as usize)?;
         data.as_ref().map(|a| (*ver, Arc::clone(a)))
@@ -249,6 +257,13 @@ impl AssetStore {
     }
     pub fn texture_version(&self, uid: AssetUid) -> Option<u64> {
         self.inner.read().unwrap().textures.version_by_uid(uid)
+    }
+    pub fn bump_texture_version_only(&self, uid: AssetUid) -> u64 {
+        self.inner
+            .write()
+            .unwrap()
+            .textures
+            .bump_version_without_payload(uid)
     }
     pub fn release_texture_payload(&self, uid: AssetUid, expected_version: u64) {
         self.inner
