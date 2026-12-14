@@ -7,7 +7,7 @@ members = [
   "engine/runtime",
   "engine/launchers/web", "engine/launchers/web-server", "engine/launchers/native", "engine/launchers/android",
   "engine/editor",
-  "engine/tools/cli", "engine/tools/resource-build", "engine/tools/shader-build",
+  "engine/tools/cli", "engine/tools/resource-build", "engine/tools/shader-build", "engine/tools/zstd-decoder",
 ]
 [workspace.package]
 edition = "2024"

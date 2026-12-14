@@ -58,11 +58,11 @@
 
 **Acceptance:** `falx-zstd-decoder` compiles to a lightweight Wasm module (~50–100 KiB) packaged into dev editor, prod `dist/editor`, and `export --platform web`; `zstd-pool.js` decompresses zstd frames in 4–6 parallel Web Workers via Transferable `ArrayBuffer` (passing non-zstd payloads through untouched and falling back safely if Worker is unavailable); Web Player `file-system.js` (`op === 3`) uses the shared pool transparently.
 
-- [ ] **Step 1:** Create `engine/tools/zstd-decoder/` crate exporting `decode_zstd(input: &[u8]) -> Result<Vec<u8>, JsValue>` and register it in workspace `Cargo.toml`.
-- [ ] **Step 2:** Create `engine/launchers/web/host/zstd-worker.js` and `engine/launchers/web/host/zstd-pool.js`, and wire Web Player `engine/launchers/web/host/file-system.js` to decode zstd `.fcook` payloads through the pool.
-- [ ] **Step 3:** Update `engine/tools/cli/{web_build.rs, editor_dev.rs, export.rs}` and `engine/editor/ui/vite.config.ts` to build, copy, and proxy `zstd-decoder.js`, `zstd-decoder_bg.wasm`, `zstd-worker.js`, and `zstd-pool.js`.
-- [ ] **Step 4:** Run `cargo check --target wasm32-unknown-unknown -p falx-zstd-decoder`, `cargo test -p falx-cli -p falx-web-server`, and `cargo run -- build` (GREEN).
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 3.
+- [x] **Step 1:** Create `engine/tools/zstd-decoder/` crate exporting `decode_zstd(input: &[u8]) -> Result<Vec<u8>, JsValue>` and register it in workspace `Cargo.toml`.
+- [x] **Step 2:** Create `engine/launchers/web/host/zstd-worker.js` and `engine/launchers/web/host/zstd-pool.js`, and wire Web Player `engine/launchers/web/host/file-system.js` to decode zstd `.fcook` payloads through the pool.
+- [x] **Step 3:** Update `engine/tools/cli/{web_build.rs, editor_dev.rs, export.rs}` and `engine/editor/ui/vite.config.ts` to build, copy, and proxy `zstd-decoder.js`, `zstd-decoder_bg.wasm`, `zstd-worker.js`, and `zstd-pool.js`.
+- [x] **Step 4:** Run `cargo check --target wasm32-unknown-unknown -p falx-zstd-decoder`, `cargo test -p falx-cli -p falx-web-server`, and `cargo run -- build` (GREEN).
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 3.
 
 ---
 

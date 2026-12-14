@@ -351,7 +351,7 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
         HttpFileSystem { mount },
         boot.platform,
     ));
-    let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy::default());
+    let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy { max_in_flight: 10 });
     streamer.enqueue(entry_scene_uid, Some(ResourceKind::Scene));
 
     with(|s| {

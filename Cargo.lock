@@ -521,6 +521,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "falx-zstd-decoder"
+version = "0.1.0"
+dependencies = [
+ "ruzstd",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

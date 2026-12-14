@@ -1,0 +1,13 @@
+[package]
+name = "falx-zstd-decoder"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+path = "zstd_decoder.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ruzstd = "0.8"
+wasm-bindgen.workspace = true
