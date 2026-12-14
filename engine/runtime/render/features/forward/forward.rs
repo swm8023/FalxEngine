@@ -3,6 +3,7 @@
 mod queue;
 mod setup;
 pub(crate) use queue::FrameQueue;
+pub(crate) use setup::prepare_all_view_draws;
 
 use crate::fileloader::{
     cooked::AlphaMode,
@@ -849,15 +850,6 @@ fn schedule_forward_draw_pass<'g, 'e>(
 pub struct PrePassFeature;
 
 impl RenderFeature for PrePassFeature {
-    fn prepare(
-        &self,
-        graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
-        view: &mut ViewBuildContext<'_>,
-        scene: &mut SceneTextures,
-    ) -> Result<()> {
-        view.prepare_post(graph, scene)
-    }
-
     fn name(&self) -> &'static str {
         "PrePassFeature"
     }
@@ -868,7 +860,8 @@ impl RenderFeature for PrePassFeature {
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
         let Some(role) = view
-            .post_prepared
+            .prepared
+            .post
             .as_ref()
             .and_then(|p| p.geometry.as_ref())
             .map(|g| g.role)
@@ -877,7 +870,8 @@ impl RenderFeature for PrePassFeature {
         };
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
         let pre_draws = view
-            .forward_prepared
+            .prepared
+            .forward
             .as_mut()
             .map(|f| std::mem::take(&mut f.pre_draws))
             .unwrap_or_default();
@@ -904,15 +898,6 @@ impl RenderFeature for PrePassFeature {
 pub struct ForwardOpaqueFeature;
 
 impl RenderFeature for ForwardOpaqueFeature {
-    fn prepare(
-        &self,
-        _graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
-        view: &mut ViewBuildContext<'_>,
-        scene: &mut SceneTextures,
-    ) -> Result<()> {
-        self.prepare_draws(view, scene.reuse_depth)
-    }
-
     fn name(&self) -> &'static str {
         "ForwardOpaqueFeature"
     }
@@ -924,7 +909,8 @@ impl RenderFeature for ForwardOpaqueFeature {
     ) -> Result<()> {
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
         let draws = view
-            .forward_prepared
+            .prepared
+            .forward
             .as_mut()
             .map(|f| std::mem::take(&mut f.opaque_draws))
             .unwrap_or_default();
@@ -1016,7 +1002,8 @@ impl RenderFeature for TransparentFeature {
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
         let draws: Vec<DeferredForwardDraw> = view
-            .forward_prepared
+            .prepared
+            .forward
             .as_mut()
             .map(|f| {
                 std::mem::take(&mut f.background.transparent)

@@ -79,6 +79,12 @@ pub(super) struct Recipe {
 }
 
 impl Recipe {
+    pub fn has_feature(&self, name: &str) -> bool {
+        self.stages
+            .iter()
+            .any(|stage| matches!(stage, Stage::Builtin(f) if f.name() == name))
+    }
+
     fn visit(
         &self,
         extras: &FeatureExtensions,
@@ -109,9 +115,9 @@ impl Recipe {
         mut scene: SceneTextures,
         extras: &FeatureExtensions,
     ) -> Result<()> {
-        let post_enabled = view.post_plan.is_some();
-        // Forward preparation also produces shadow and prepass draws. Finish all setup
-        // before moving any draw lists into pass callbacks.
+        let post_enabled = view.prepared.post.is_some();
+        // Let each feature declare its own transient resources into `scene` (e.g. ScreenAO,
+        // OpaqueSnapshot, or extension targets) before publishing `SceneTextures` to Blackboard.
         self.visit(extras, post_enabled, |group, _| {
             for feature in group {
                 feature.prepare(graph, view, &mut scene)?;

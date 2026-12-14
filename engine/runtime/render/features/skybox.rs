@@ -18,11 +18,13 @@ impl RenderFeature for SkyboxFeature {
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
         let sky = view
-            .forward_prepared
+            .prepared
+            .forward
             .as_mut()
             .and_then(|f| f.background.sky.take());
         let exterior = view
-            .post_prepared
+            .prepared
+            .post
             .as_mut()
             .and_then(|p| p.exterior.take());
         if sky.is_none() && exterior.is_none() {
