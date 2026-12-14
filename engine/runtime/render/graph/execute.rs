@@ -301,14 +301,19 @@ impl<'a, Env> RenderGraph<'a, Env> {
     ) -> Result<RgOutputs> {
         let caps = device.capabilities();
         let compiled = compile_graph(&mut self, &caps)?;
-        synthesize_barriers(&mut self, &compiled.alive_passes);
+        let emit_barriers = self.cache.synthesize_barriers_always
+            || self.cache.capture_mode != super::snapshot::RgCaptureMode::Off;
+        if emit_barriers {
+            synthesize_barriers(&mut self, &compiled.alive_passes);
+        }
 
         let disable_aliasing = self.cache.immediate_mode;
         let (logical_bytes, physical_bytes) = self.cache.allocator.plan_allocations(
             device,
+            &compiled.alive_passes,
             &mut self.cache.textures,
             &mut self.cache.buffers,
-            &mut self.cache.barriers,
+            emit_barriers.then_some(&mut self.cache.barriers),
             disable_aliasing,
         )?;
         self.cache.last_logical_memory_bytes = logical_bytes;

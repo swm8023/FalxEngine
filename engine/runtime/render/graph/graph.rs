@@ -77,6 +77,7 @@ pub struct RenderGraphCache {
     pub(crate) last_snapshot_bytes: Option<Vec<u8>>,
     pub strict_validation: bool,
     pub immediate_mode: bool,
+    pub synthesize_barriers_always: bool,
 }
 
 impl Default for RenderGraphCache {
@@ -108,6 +109,7 @@ impl Default for RenderGraphCache {
             last_snapshot_bytes: None,
             strict_validation: cfg!(debug_assertions),
             immediate_mode: false,
+            synthesize_barriers_always: false,
         }
     }
 }
@@ -212,6 +214,7 @@ impl RenderGraphCache {
             passes: Vec::new(),
             texture_exports: Vec::new(),
             buffer_exports: Vec::new(),
+            declaration_error: None,
         }
     }
 }
@@ -222,9 +225,55 @@ pub struct RenderGraph<'a, Env> {
     pub(crate) passes: Vec<PassNode<'a, Env>>,
     pub(crate) texture_exports: Vec<(u16, ResourceStateFlags)>,
     pub(crate) buffer_exports: Vec<(u16, ResourceStateFlags)>,
+    pub(crate) declaration_error: Option<Error>,
 }
 
 impl<'a, Env> RenderGraph<'a, Env> {
+    pub(crate) fn record_declaration_error(&mut self, err: Error) {
+        if self.declaration_error.is_none() {
+            self.declaration_error = Some(err);
+        }
+    }
+
+    pub(crate) fn validate_texture_handle(
+        &mut self,
+        handle: RgHandle<TextureTag>,
+        role: &str,
+    ) -> bool {
+        if let Err(err) = pass::validate_generation(handle, self.cache.generation, role) {
+            self.record_declaration_error(err);
+            return false;
+        }
+        if usize::from(handle.index) >= self.cache.textures.len() {
+            self.record_declaration_error(Error(format!(
+                "invalid RenderGraph {role} handle index {} (texture count {})",
+                handle.index,
+                self.cache.textures.len()
+            )));
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn validate_buffer_handle(
+        &mut self,
+        handle: RgHandle<BufferTag>,
+        role: &str,
+    ) -> bool {
+        if let Err(err) = pass::validate_generation(handle, self.cache.generation, role) {
+            self.record_declaration_error(err);
+            return false;
+        }
+        if usize::from(handle.index) >= self.cache.buffers.len() {
+            self.record_declaration_error(Error(format!(
+                "invalid RenderGraph {role} handle index {} (buffer count {})",
+                handle.index,
+                self.cache.buffers.len()
+            )));
+            return false;
+        }
+        true
+    }
     pub fn generation(&self) -> u16 {
         self.cache.generation
     }

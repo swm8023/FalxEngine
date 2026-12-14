@@ -21,6 +21,10 @@ pub(crate) fn compile_graph<Env>(
     graph: &mut RenderGraph<'_, Env>,
     caps: &gpu::Capabilities,
 ) -> Result<CompileOutput> {
+    if let Some(err) = graph.declaration_error.take() {
+        return Err(err);
+    }
+
     let mut output = CompileOutput {
         alive_passes: Vec::new(),
         pass_texture_redirects: HashMap::new(),
@@ -830,6 +834,7 @@ fn compute_lifetimes_and_mobile_opts<Env>(
     let mut tex_att_discarded = vec![false; graph.cache.textures.len()];
 
     // 2. Auto-derive LoadOp & StoreOp on every physical RenderPassGroup (and multi-subpass internal attachments).
+    let allow_dont_care = caps.load_op_dont_care;
     let rp_count = graph.cache.rp_groups.len();
     for gid in 0..rp_count {
         let color_range = graph.cache.rp_groups[gid].color_targets.clone();
@@ -844,9 +849,15 @@ fn compute_lifetimes_and_mobile_opts<Env>(
             // LoadOp
             let (load, load_opt) = match ct.access {
                 AttachmentAccess::WriteClear(c) => (gpu::LoadOp::Clear(c), false),
-                AttachmentAccess::WriteOverwrite => (gpu::LoadOp::DontCare, true),
+                AttachmentAccess::WriteOverwrite => {
+                    if allow_dont_care {
+                        (gpu::LoadOp::DontCare, true)
+                    } else {
+                        (gpu::LoadOp::Load, false)
+                    }
+                }
                 AttachmentAccess::ReadModifyWrite | AttachmentAccess::FetchReadWrite(_) => {
-                    if is_transient && first_group {
+                    if is_transient && first_group && allow_dont_care {
                         (gpu::LoadOp::DontCare, true)
                     } else {
                         (gpu::LoadOp::Load, false)
@@ -880,9 +891,15 @@ fn compute_lifetimes_and_mobile_opts<Env>(
             if let Some(access) = dt.access {
                 let (load, load_opt) = match access {
                     AttachmentAccess::WriteClear(d) => (gpu::LoadOp::Clear(d), false),
-                    AttachmentAccess::WriteOverwrite => (gpu::LoadOp::DontCare, true),
+                    AttachmentAccess::WriteOverwrite => {
+                        if allow_dont_care {
+                            (gpu::LoadOp::DontCare, true)
+                        } else {
+                            (gpu::LoadOp::Load, false)
+                        }
+                    }
                     AttachmentAccess::ReadModifyWrite | AttachmentAccess::FetchReadWrite(_) => {
-                        if is_transient && first_group {
+                        if is_transient && first_group && allow_dont_care {
                             (gpu::LoadOp::DontCare, true)
                         } else {
                             (gpu::LoadOp::Load, false)
@@ -930,9 +947,15 @@ fn compute_lifetimes_and_mobile_opts<Env>(
             let last_group = tex.last_rp_group == gid && tex.last_use_pass < u32::MAX;
             let (load, load_opt) = match ct.access {
                 AttachmentAccess::WriteClear(c) => (gpu::LoadOp::Clear(c), false),
-                AttachmentAccess::WriteOverwrite => (gpu::LoadOp::DontCare, true),
+                AttachmentAccess::WriteOverwrite => {
+                    if allow_dont_care {
+                        (gpu::LoadOp::DontCare, true)
+                    } else {
+                        (gpu::LoadOp::Load, false)
+                    }
+                }
                 AttachmentAccess::ReadModifyWrite | AttachmentAccess::FetchReadWrite(_) => {
-                    if is_transient && first_group {
+                    if is_transient && first_group && allow_dont_care {
                         (gpu::LoadOp::DontCare, true)
                     } else {
                         (gpu::LoadOp::Load, false)

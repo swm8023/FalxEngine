@@ -54,9 +54,10 @@ pub trait RgTransientAllocator {
     fn plan_allocations(
         &mut self,
         device: &dyn gpu::Device,
+        alive_passes: &[u16],
         textures: &mut [TextureNode],
         buffers: &mut [BufferNode],
-        barriers: &mut Vec<RgBarrier>,
+        barriers: Option<&mut Vec<RgBarrier>>,
         disable_aliasing: bool,
     ) -> Result<(u64, u64)>;
 
@@ -158,9 +159,10 @@ impl RgTransientAllocator for PooledResourceAllocator {
     fn plan_allocations(
         &mut self,
         device: &dyn gpu::Device,
+        alive_passes: &[u16],
         textures: &mut [TextureNode],
         buffers: &mut [BufferNode],
-        barriers: &mut Vec<RgBarrier>,
+        mut barriers: Option<&mut Vec<RgBarrier>>,
         disable_aliasing: bool,
     ) -> Result<(u64, u64)> {
         self.ensure_device(device);
@@ -257,14 +259,19 @@ impl RgTransientAllocator for PooledResourceAllocator {
             let slot_idx = if let Some(si) = reuse_slot {
                 let slot = &mut self.texture_slots[si];
                 // Emit an Aliasing barrier record if this physical slot was already used earlier in the same frame!
-                if let Some(&(_, _, prev_tex_idx)) = slot
-                    .used_intervals
-                    .iter()
-                    .filter(|&&(_, end, _)| end < first)
-                    .max_by_key(|&&(_, end, _)| end)
+                if let Some(barriers_out) = barriers.as_deref_mut()
+                    && let Some(&(_, _, prev_tex_idx)) = slot
+                        .used_intervals
+                        .iter()
+                        .filter(|&&(_, end, _)| end < first)
+                        .max_by_key(|&&(_, end, _)| end)
                 {
-                    barriers.push(RgBarrier {
-                        pass_id: first as u16,
+                    let orig_pass_id = alive_passes
+                        .get(first as usize)
+                        .copied()
+                        .unwrap_or(first as u16);
+                    barriers_out.push(RgBarrier {
+                        pass_id: orig_pass_id,
                         resource: ResourceRef::Texture(idx as u16),
                         kind: BarrierKind::Aliasing,
                         old_state: ResourceStateFlags::UNDEFINED,

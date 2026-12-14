@@ -54,6 +54,11 @@ macro_rules! resource {
                 Shared::ptr_eq(&self.raw, &other.raw)
             }
 
+            /// Stable O(1) identity key for the live backend allocation (used for bind-group cache hashing).
+            pub fn resource_key(&self) -> usize {
+                Shared::as_ptr(&self.raw) as *const () as usize
+            }
+
             pub fn get<T: Resource>(&self, device: DeviceId) -> Result<&T> {
                 ensure(
                     self.device == device,

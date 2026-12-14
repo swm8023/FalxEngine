@@ -662,6 +662,7 @@ fn subpass_and_framebuffer_fetch_merge_on_native_and_auto_lower_on_wgpu() {
 fn state_machine_handles_mip_chain_lookahead_read_merge_and_uav_overlap() {
     let device = FakeDevice::default_wgpu_like();
     let mut cache = RenderGraphCache::default();
+    cache.synthesize_barriers_always = true;
     let mut encoder = device.encoder();
     let mut env = ();
 
@@ -866,6 +867,7 @@ fn transient_pool_reuses_non_overlapping_textures_and_suballocates_buffer_slices
 fn depth_stencil_dual_aspect_split_and_refold_produces_independent_barriers() {
     let device = FakeDevice::default_wgpu_like();
     let mut cache = RenderGraphCache::default();
+    cache.synthesize_barriers_always = true;
     let mut encoder = device.encoder();
     let mut env = ();
 
@@ -1092,5 +1094,211 @@ fn strict_validation_rejects_cross_pass_token_and_same_pass_conflict_and_immedia
         assert_eq!(order, vec!["Imm0", "Imm1"]);
         // Immediate mode keeps passes unmerged (2 individual RenderPasses)
         assert_eq!(outputs.render_pass_group_count(), 2);
+    }
+}
+
+#[test]
+fn aliasing_barrier_maps_to_original_pass_id_when_earlier_pass_is_culled() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    cache.set_capture_mode(RgCaptureMode::Live);
+    let mut encoder = device.encoder();
+    let mut env = ();
+
+    {
+        let mut graph = cache.begin_frame::<()>();
+        let desc = RgTextureDesc::d2(128, 128, gfx::Format::Rgba16Float);
+        let dead_tex = graph.create_texture("DeadTex", desc);
+        let tex_a = graph.create_texture("TexA", desc);
+        let tex_b = graph.create_texture("TexB", desc);
+        let out_tex = graph.create_texture("OutTex", RgTextureDesc::d2(64, 64, gfx::Format::Rgba8));
+
+        // Pass 0 (culled) -> shifts exec_order behind PassNode::id for all subsequent passes
+        {
+            let mut p = graph.add_raster_pass("DeadEarly");
+            p.use_color_target(0, dead_tex, AttachmentAccess::WriteClear([0.0; 4]));
+            p.execute(|_| Ok(()));
+        }
+        // Pass 1 (id=1, exec_order=0): writes TexA
+        {
+            let mut p = graph.add_raster_pass("WriteA");
+            p.use_color_target(0, tex_a, AttachmentAccess::WriteClear([0.0; 4]));
+            p.execute(|_| Ok(()));
+        }
+        // Pass 2 (id=2, exec_order=1): consumes TexA -> ends TexA lifetime at exec_order=1
+        {
+            let mut p = graph.add_raster_pass("ConsumeA");
+            p.read_texture(tex_a, ResourceStateFlags::SHADER_READ_PS);
+            p.use_color_target(0, out_tex, AttachmentAccess::WriteClear([0.0; 4]));
+            p.execute(|_| Ok(()));
+        }
+        // Pass 3 (id=3, exec_order=2): writes TexB, reusing TexA's pool slot!
+        {
+            let mut p = graph.add_raster_pass("WriteB");
+            p.use_color_target(0, tex_b, AttachmentAccess::WriteClear([0.0; 4]));
+            p.execute(|_| Ok(()));
+        }
+        // Pass 4 (id=4, exec_order=3): consumes TexB & keeps chain alive
+        {
+            let mut p = graph.add_raster_pass("ConsumeB");
+            p.never_cull();
+            p.read_texture(tex_b, ResourceStateFlags::SHADER_READ_PS);
+            p.use_color_target(0, out_tex, AttachmentAccess::ReadModifyWrite);
+            p.execute(|_| Ok(()));
+        }
+
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+    }
+
+    let bytes = cache.last_snapshot_bytes().expect("live snapshot expected");
+    let snap = RgDebugSnapshot::decode_binary(bytes).unwrap();
+    let alias_barriers: Vec<_> = snap.barriers.iter().filter(|b| b.kind == 2).collect();
+    assert!(
+        !alias_barriers.is_empty(),
+        "expected an Aliasing barrier when TexB reuses TexA's slot"
+    );
+    assert_eq!(
+        alias_barriers[0].pass_id,
+        Some(3),
+        "Aliasing barrier must attach to original PassNode::id (3 = WriteB), not exec_order (2 = ConsumeA)"
+    );
+    assert!(
+        snap.passes[3].barrier_count > 0,
+        "WriteB (id=3) must own the Aliasing barrier in decoded snapshot"
+    );
+}
+
+#[test]
+fn compile_respects_load_op_dont_care_capability() {
+    let run = |load_op_dont_care: bool| {
+        let mut caps = FakeDevice::default_wgpu_like().caps;
+        caps.load_op_dont_care = load_op_dont_care;
+        let device = FakeDevice::new(caps);
+        let mut cache = RenderGraphCache::default();
+        let mut encoder = device.encoder();
+        let mut env = ();
+        {
+            let mut graph = cache.begin_frame::<()>();
+            let color = graph.create_texture("Color", RgTextureDesc::d2(64, 64, gfx::Format::Rgba8));
+            let depth =
+                graph.create_texture("Depth", RgTextureDesc::d2(64, 64, gfx::Format::Depth32Float));
+            let mut p = graph.add_raster_pass("Overwrite");
+            p.never_cull();
+            p.use_color_target(0, color, AttachmentAccess::WriteOverwrite);
+            p.use_depth_stencil(depth, AttachmentAccess::WriteOverwrite);
+            p.execute(|_| Ok(()));
+            graph
+                .compile_and_execute(&device, &mut encoder, &mut env)
+                .unwrap();
+        }
+        let color_ct = cache.color_targets[0].clone();
+        let depth_dt = cache.rp_groups[0].depth_target.clone().unwrap();
+        (color_ct, depth_dt)
+    };
+
+    let (color_no, depth_no) = run(false);
+    assert_eq!(color_no.resolved_load, gpu::LoadOp::Load);
+    assert!(!color_no.load_opt_dont_care);
+    assert_eq!(depth_no.resolved_ops.unwrap().0, gpu::LoadOp::Load);
+    assert!(!depth_no.load_opt_dont_care);
+
+    let (color_yes, depth_yes) = run(true);
+    assert_eq!(color_yes.resolved_load, gpu::LoadOp::DontCare);
+    assert!(color_yes.load_opt_dont_care);
+    assert_eq!(depth_yes.resolved_ops.unwrap().0, gpu::LoadOp::DontCare);
+    assert!(depth_yes.load_opt_dont_care);
+}
+
+#[test]
+fn barriers_are_synthesized_only_when_capturing_or_explicitly_enabled() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let run_once = |cache: &mut RenderGraphCache| {
+        let mut encoder = device.encoder();
+        let mut env = ();
+        let mut graph = cache.begin_frame::<()>();
+        let tex = graph.create_texture("Tex", RgTextureDesc::d2(64, 64, gfx::Format::Rgba8));
+        {
+            let mut p = graph.add_raster_pass("Write");
+            p.use_color_target(0, tex, AttachmentAccess::WriteClear([0.0; 4]));
+            p.execute(|_| Ok(()));
+        }
+        {
+            let mut p = graph.add_compute_pass("Read");
+            p.never_cull();
+            p.read_texture(tex, ResourceStateFlags::SHADER_READ_CS);
+            p.execute(|_| Ok(()));
+        }
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+    };
+
+    assert_eq!(cache.capture_mode(), RgCaptureMode::Off);
+    run_once(&mut cache);
+    assert!(
+        cache.barriers.is_empty(),
+        "default Off capture mode on implicit-barrier backend should skip barrier synthesis"
+    );
+
+    cache.set_capture_mode(RgCaptureMode::Live);
+    run_once(&mut cache);
+    assert!(
+        !cache.barriers.is_empty(),
+        "Live capture mode must synthesize barriers for snapshot diagnostics"
+    );
+}
+
+#[test]
+fn pass_builder_rejects_stale_cross_frame_handle_at_declaration_even_as_attachment_only() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let (stale_tex, stale_buf) = {
+        let mut graph = cache.begin_frame::<()>();
+        let t = graph.create_texture("OldTex", RgTextureDesc::d2(32, 32, gfx::Format::Rgba8));
+        let b = graph.create_buffer("OldBuf", RgBufferDesc::new(256));
+        (t, b)
+    };
+
+    // Frame 2: stale texture used ONLY as color attachment (execute never touches any token)
+    {
+        let mut encoder = device.encoder();
+        let mut env = ();
+        let mut graph = cache.begin_frame::<()>();
+        let mut p = graph.add_raster_pass("StaleAttachment");
+        p.never_cull();
+        p.use_color_target(0, stale_tex, AttachmentAccess::WriteClear([0.0; 4]));
+        p.execute(|_| Ok(()));
+        let err = graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .err()
+            .expect("stale attachment handle must be rejected");
+        assert!(
+            err.0.contains("stale"),
+            "unexpected error message: {}",
+            err.0
+        );
+    }
+
+    // Frame 3: stale buffer used in read_buffer (execute never touches token)
+    {
+        let mut encoder = device.encoder();
+        let mut env = ();
+        let mut graph = cache.begin_frame::<()>();
+        let mut p = graph.add_compute_pass("StaleBufRead");
+        p.never_cull();
+        p.read_buffer(stale_buf, ResourceStateFlags::SHADER_READ_CS);
+        p.execute(|_| Ok(()));
+        let err = graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .err()
+            .expect("stale buffer handle must be rejected");
+        assert!(
+            err.0.contains("stale"),
+            "unexpected error message: {}",
+            err.0
+        );
     }
 }
