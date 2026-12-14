@@ -2,7 +2,7 @@ use super::handle::{HistoryFallback, HistoryReuseMode, RgHistorySlot};
 use super::resource::{ResourceStateFlags, RgTextureDesc};
 use crate::foundation::Result;
 use crate::rhi::{gfx, gpu};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Persistent external texture wrapper that remembers its last known GPU synchronization state.
 #[derive(Clone)]
@@ -67,6 +67,7 @@ struct FallbackTextures {
 pub struct HistoryRegistry {
     next_id: u32,
     entries: HashMap<u32, HistoryEntry>,
+    keyed: HashMap<(u64, &'static str), RgHistorySlot>,
     staged: Vec<(u32, RgPersistentTexture, gpu::TextureUsage)>,
     staged_states: Vec<(u32, ResourceStateFlags)>,
     fallbacks: Option<FallbackTextures>,
@@ -85,6 +86,51 @@ impl HistoryRegistry {
             },
         );
         RgHistorySlot { slot_id, mode }
+    }
+
+    /// Returns an existing per-view named history slot or allocates a new one on demand.
+    /// Allows any built-in feature or third-party `RenderFeature` extension to manage
+    /// cross-frame temporal textures without hardcoding slot tuples in `PbrRenderer`.
+    pub fn get_or_allocate_keyed(
+        &mut self,
+        view_key: u64,
+        slot_name: &'static str,
+        mode: HistoryReuseMode,
+    ) -> RgHistorySlot {
+        if let Some(&slot) = self.keyed.get(&(view_key, slot_name)) {
+            return slot;
+        }
+        let slot = self.allocate_slot(mode);
+        self.keyed.insert((view_key, slot_name), slot);
+        slot
+    }
+
+    pub fn keyed_slot_count(&self) -> usize {
+        self.keyed.len()
+    }
+
+    /// Retires all keyed history slots whose `view_key` is absent from `active_views`,
+    /// returning their textures for pool reuse. Anonymous slots allocated via `allocate_slot`
+    /// are left untouched.
+    pub(super) fn retire_missing_views(
+        &mut self,
+        active_views: &HashSet<u64>,
+    ) -> Vec<(RgPersistentTexture, gpu::TextureUsage)> {
+        let departed: Vec<(u64, &'static str)> = self
+            .keyed
+            .keys()
+            .copied()
+            .filter(|(vk, _)| !active_views.contains(vk))
+            .collect();
+        let mut retired = Vec::new();
+        for key in departed {
+            if let Some(slot) = self.keyed.remove(&key)
+                && let Some(item) = self.remove_slot_with_usage(slot)
+            {
+                retired.push(item);
+            }
+        }
+        retired
     }
 
     pub fn get(&self, slot: RgHistorySlot) -> Option<&RgPersistentTexture> {

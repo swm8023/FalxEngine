@@ -57,10 +57,10 @@
 
 **Acceptance:** `HistoryRegistry`, `RenderGraphCache`, and `RenderGraph` expose `history_slot(view_key, slot_name, mode)` and `retire_missing_view_histories(&active_views)`, allowing arbitrary built-in features and extensions to allocate/reuse per-view history slots and automatically return departed views' history textures to the pool after submission succeeds (without retiring on rollback).
 
-- [ ] **Step 1:** Add RED unit tests in `engine/runtime/render/graph/tests.rs` testing: (a) `graph.history_slot(view_key, "custom_temporal", ExactMatch)` returns the same `RgHistorySlot` across frames and isolates different `(view_key, slot_name)` pairs, (b) `retire_missing_view_histories` retires departed views' keyed slots back to the history texture pool while keeping active views intact, and (c) `rollback_frame_submission` preserves previously committed keyed histories. Run `cargo test -p falx-runtime` to confirm RED.
-- [ ] **Step 2:** Add `keyed: HashMap<(u64, &'static str), RgHistorySlot>` and `get_or_allocate_keyed` / `retire_missing_views` on `HistoryRegistry` in `history.rs`, and expose `history_slot` + `retire_missing_view_histories` on `RenderGraphCache` and `RenderGraph` in `graph.rs`.
-- [ ] **Step 3:** Run `cargo test -p falx-runtime` in `.worktree/rendergraph-hardening` and verify all Task 3 tests pass.
-- [ ] **Step 4:** Run `git-workflow checkpoint` in `.worktree/rendergraph-hardening` staging only Task 3 files.
+- [x] **Step 1:** Add RED unit tests in `engine/runtime/render/graph/tests.rs` testing: (a) `graph.history_slot(view_key, "custom_temporal", ExactMatch)` returns the same `RgHistorySlot` across frames and isolates different `(view_key, slot_name)` pairs, (b) `retire_missing_view_histories` retires departed views' keyed slots back to the history texture pool while keeping active views intact, and (c) `rollback_frame_submission` preserves previously committed keyed histories. Run `cargo test -p falx-runtime` to confirm RED.
+- [x] **Step 2:** Add `keyed: HashMap<(u64, &'static str), RgHistorySlot>` and `get_or_allocate_keyed` / `retire_missing_views` on `HistoryRegistry` in `history.rs`, and expose `history_slot` + `retire_missing_view_histories` on `RenderGraphCache` and `RenderGraph` in `graph.rs`.
+- [x] **Step 3:** Run `cargo test -p falx-runtime` in `.worktree/rendergraph-hardening` and verify all Task 3 tests pass.
+- [x] **Step 4:** Run `git-workflow checkpoint` in `.worktree/rendergraph-hardening` staging only Task 3 files.
 
 ---
 

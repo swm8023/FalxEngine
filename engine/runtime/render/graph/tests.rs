@@ -1504,3 +1504,73 @@ fn bind_group_cache_reuses_across_frames_and_distinguishes_resources() {
     assert_eq!(*device2.created_bind_groups.borrow(), 1);
     assert_eq!(cache.bind_cache.entry_count(), 1);
 }
+
+#[test]
+fn keyed_history_slots_isolate_views_and_retire_departed_views_to_pool() {
+    use std::collections::HashSet;
+
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let desc = RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float);
+    let read = ResourceStateFlags::SHADER_READ_PS;
+
+    let write_view_history = |cache: &mut RenderGraphCache,
+                              view_key: u64,
+                              slot_name: &'static str|
+     -> (RgHistorySlot, bool) {
+        let mut encoder = device.encoder();
+        let mut env = ();
+        let mut graph = cache.begin_frame::<()>();
+        let slot = graph.history_slot(view_key, slot_name, HistoryReuseMode::ExactMatch);
+        let imp = graph
+            .import_history(&device, "Prev", slot, desc, HistoryFallback::Black)
+            .unwrap();
+        let next = graph.create_texture("Next", desc);
+        {
+            let mut p = graph.add_raster_pass("Temporal");
+            p.read_texture(imp.handle, read);
+            p.use_color_target(0, next, AttachmentAccess::WriteOverwrite);
+            p.execute(|_| Ok(()));
+        }
+        graph.extract_history(next, slot, read).unwrap();
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+        (slot, imp.is_valid)
+    };
+
+    // Frame 1: view 10 & view 20 each allocate their own named slot (first frame invalid)
+    let (s10_a, valid10_1) = write_view_history(&mut cache, 10, "ext_temporal");
+    assert!(!valid10_1);
+    cache.commit_frame_submission(4);
+    let (s20_a, valid20_1) = write_view_history(&mut cache, 20, "ext_temporal");
+    assert!(!valid20_1);
+    assert_ne!(s10_a.slot_id(), s20_a.slot_id());
+    cache.commit_frame_submission(4);
+    assert_eq!(cache.history().keyed_slot_count(), 2);
+
+    // Frame 2: same (view_key, slot_name) returns identical slot and imports valid previous history
+    let (s10_b, valid10_2) = write_view_history(&mut cache, 10, "ext_temporal");
+    assert_eq!(s10_a.slot_id(), s10_b.slot_id());
+    assert!(valid10_2);
+    // Rollback must preserve committed history for view 10
+    cache.rollback_frame_submission();
+    assert!(cache.history().get(s10_a).is_some());
+
+    // Retire departed view 20 while keeping view 10 active -> retired storage returns to pool
+    let active: HashSet<u64> = [10].into_iter().collect();
+    cache.retire_missing_view_histories(&active);
+    assert_eq!(cache.history().keyed_slot_count(), 1);
+    assert!(cache.history().get(s10_a).is_some());
+    assert!(cache.history().get(s20_a).is_none());
+
+    // A brand-new view 30 reuses view 20's retired physical history texture (0 new allocations!)
+    let created_before = device.created_textures.borrow().len();
+    let (_s30, valid30) = write_view_history(&mut cache, 30, "ext_temporal");
+    assert!(!valid30);
+    assert_eq!(
+        device.created_textures.borrow().len(),
+        created_before,
+        "new view should reuse retired history storage from departed view 20"
+    );
+}
