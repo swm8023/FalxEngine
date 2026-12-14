@@ -62,6 +62,41 @@ test(
       await mouse.click(x, y);
       await wait();
       assert.equal(await page.locator(".tree-row.selected").getAttribute("data-id"), "4");
+      const overlay = page.locator(".scene-overlay");
+      // Sample the red X axis separately on the selected cube and the corner triad.
+      // A nonempty overlay alone could just be the flight reticle.
+      const guides = async () => {
+        await wait();
+        return overlay.evaluate((c) => {
+          const ctx = c.getContext("2d");
+          const hasRed = (x, y, size) => {
+            const pixels = ctx.getImageData(x, y, size, size).data;
+            for (let i = 0; i < pixels.length; i += 4)
+              if (pixels[i] > 220 && pixels[i + 1] < 165 && pixels[i + 2] < 165 && pixels[i + 3] > 160) return true;
+            return false;
+          };
+          return {
+            gizmo: hasRed(c.width / 2 - 100, c.height / 2 - 100, 200),
+            axes: hasRed(c.width - 100, 0, 100),
+          };
+        });
+      };
+      await keyboard.press("w");
+      const shown = { gizmo: true, axes: true };
+      assert.deepEqual(await guides(), shown);
+      await mouse.down({ button: "right" });
+      assert.deepEqual(await guides(), shown, "holding RMB keeps the tool and orientation axes visible");
+      await keyboard.press("g");
+      assert.deepEqual(await guides(), { gizmo: false, axes: false });
+      await mouse.up({ button: "right" });
+      await page.click("#vt-fly");
+      await page.waitForFunction(() => document.pointerLockElement?.id === "viewport");
+      assert.deepEqual(await guides(), { gizmo: false, axes: false }, "locked flight honors hidden guides");
+      await keyboard.press("g");
+      assert.deepEqual(await guides(), shown, "G restores the tool and axes during locked flight");
+      await keyboard.press("Escape");
+      await page.waitForFunction(() => !document.pointerLockElement);
+      assert.deepEqual(await read(), initial);
       await page.click("#vt-projection");
       await page.locator("#vt-projection-menu button").nth(1).click();
       await page.click("#vt-snap");
@@ -109,7 +144,6 @@ test(
       await keyboard.press("q");
       await keyboard.press("g");
       await wait();
-      const overlay = page.locator(".scene-overlay");
       assert.equal(await overlay.evaluate((c) => getComputedStyle(c).pointerEvents), "none");
       const visible = () =>
         overlay.evaluate((c) =>

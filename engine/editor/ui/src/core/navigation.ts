@@ -219,7 +219,15 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
     if (useViewportTools.getState().preview) return;
     // The browser can deliver W between granting the lock and firing pointerlockchange.
     if (pending && document.pointerLockElement === canvas) syncPointerLock();
-    if ((drag?.mode === "fly" || pending) && e.key === "Escape") {
+    const flying = drag?.mode === "fly" || pending;
+    const toolShortcut = !flying && !drag && /^Key[QWER]$/.test(e.code);
+    const guideShortcut = e.code === "KeyG" && (!drag || flying);
+    if ((guideShortcut || toolShortcut) && !e.altKey && !e.repeat && !e.shiftKey &&
+        !canvas.parentElement?.classList.contains("vp-immersive") && !document.querySelector(":popover-open")) {
+      e.preventDefault();
+      if (guideShortcut) useViewportTools.setState(s => ({ clean: !s.clean }));
+      else useViewportTools.setState({ tool: "QWER".indexOf(e.code[3]), clean: false });
+    } else if (flying && e.key === "Escape") {
       e.preventDefault();
       e.stopImmediatePropagation();
       finish();
@@ -230,7 +238,7 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
       finish();
       apply(start, true);
       useViewState.setState({ free });
-    } else if (drag?.mode === "fly" || pending) {
+    } else if (flying) {
       boosted = e.shiftKey;
       if (!/^Key[WASDQE]$/.test(e.code)) return;
       e.preventDefault();
@@ -240,11 +248,6 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
         last = performance.now();
         frame = requestAnimationFrame(tick);
       }
-    } else if (!drag && !e.altKey && !e.repeat && !e.shiftKey && !canvas.parentElement?.classList.contains("vp-immersive") &&
-        !document.querySelector(":popover-open") && /^Key[QWERG]$/.test(e.code)) {
-      e.preventDefault();
-      if (e.code === "KeyG") useViewportTools.setState(s => ({ clean: !s.clean }));
-      else useViewportTools.setState({ tool: "QWER".indexOf(e.code[3]), clean: false });
     } else if (!drag && !e.altKey && !e.shiftKey && !e.repeat && e.code === "KeyF") {
       const { bridge, selectedEntityId } = editor();
       if (selectedEntityId === null || !canvas.clientHeight || !canvas.clientWidth) return;
