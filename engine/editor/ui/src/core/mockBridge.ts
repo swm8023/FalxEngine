@@ -7,6 +7,7 @@ import {
 } from "./renderGraphBinary";
 import type {
   AssetRecord,
+  CameraData,
   EditorStateSnapshot,
   ExportPlatform,
   MaterialData,
@@ -107,7 +108,7 @@ export class MockEngineBridge implements EngineBridge {
     },
     {
       id: 3, parent: null, name: "MainCamera", visible: true,
-      position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1],
+      position: [4.2, 3.1, 6.4], rotation: [0, 0, 0], scale: [1, 1, 1],
       mesh_renderer: null, light: null, environment: null, animator: null,
       camera: { eye: [4.2, 3.1, 6.4], look_at: [0, 0.5, 0], fov_y: Math.PI / 4, near: 0.1, far: 200, is_main: true, exposure: 1.0 },
     },
@@ -373,6 +374,11 @@ export class MockEngineBridge implements EngineBridge {
         cast_shadow: kind !== "plane",
         receive_shadow: true,
       };
+    } else if (kind === "camera") {
+      entity.camera = {
+        eye: [...entity.position], look_at: [0, 0.5, -1], fov_y: Math.PI / 4,
+        near: 0.1, far: 200, is_main: false, exposure: 1,
+      };
     } else if (kind.endsWith("_light")) {
       entity.light = {
         kind: kind === "directional_light" ? "directional" : kind === "spot_light" ? "spot" : "point",
@@ -419,9 +425,14 @@ export class MockEngineBridge implements EngineBridge {
     for (const oldId of order) {
       const clone: SceneEntity = JSON.parse(JSON.stringify(this.entities.find((e) => e.id === oldId)));
       clone.id = idMap.get(oldId)!;
+      if (clone.camera) clone.camera.is_main = false;
       if (oldId === id) {
         clone.name = `${clone.name} (Copy)`;
         clone.position[0] += 0.5;
+        if (clone.camera) {
+          clone.camera.eye[0] += 0.5;
+          clone.camera.look_at[0] += 0.5;
+        }
       } else if (clone.parent !== null) {
         clone.parent = idMap.get(clone.parent) ?? null;
       }
@@ -448,6 +459,12 @@ export class MockEngineBridge implements EngineBridge {
     const e = this.entities.find((x) => x.id === id);
     if (!e) return;
     this.pushUndo();
+    if (e.camera) {
+      for (let i = 0; i < 3; i++) {
+        e.camera.look_at[i] += pos[i] - e.position[i];
+        e.camera.eye[i] += pos[i] - e.position[i];
+      }
+    }
     e.position = pos;
     e.rotation = rotRad;
     e.scale = scale;
@@ -487,6 +504,14 @@ export class MockEngineBridge implements EngineBridge {
     if (!e) return;
     this.pushUndo();
     e.light = light as SceneEntity["light"];
+  }
+
+  setEntityCamera(id: number, camera: CameraData): void {
+    const e = this.entities.find(x => x.id === id);
+    if (!e?.camera) throw new Error("entity has no camera");
+    this.pushUndo();
+    e.position = [...camera.eye];
+    e.camera = structuredClone(camera);
   }
 
   setEntityEnvironment(id: number, env: unknown): void {

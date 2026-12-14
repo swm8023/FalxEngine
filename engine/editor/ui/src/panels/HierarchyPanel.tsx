@@ -51,6 +51,22 @@ export const HierarchyPanel: React.FC = () => {
   );
 
   const entities = snapshot.scene?.entities || [];
+  React.useEffect(() => {
+    if (selectedEntityId === null || document.activeElement?.id !== "viewport") return;
+    setCollapsed(previous => {
+      if (!previous.size) return previous;
+      const next = new Set(previous);
+      let id = entities.find(e => e.id === selectedEntityId)?.parent;
+      while (id) {
+        next.delete(id);
+        id = entities.find(e => e.id === id)?.parent;
+      }
+      return next;
+    });
+    const frame = requestAnimationFrame(() =>
+      document.querySelector(`.tree-row[data-id="${selectedEntityId}"]`)?.scrollIntoView({ block: "nearest" }));
+    return () => cancelAnimationFrame(frame);
+  }, [selectedEntityId]);
   const childrenByParent = useMemo(() => {
     const map = new Map<number, SceneEntity[]>();
     for (const e of entities) {

@@ -134,6 +134,10 @@ TAA 在场景线性 HDR 空间中完成。启用新路径时，渲染器将前�
 
 ## 浏览器编辑器工作台与四端宿主
 
+[视口导航](../../../engine/editor/ui/src/core/navigation.ts)按标签页和鼠标锁定状态分配输入。场景漫游期间 WASD 和 Q/E 控制相机，退出漫游后 Q/W/E/R 切换编辑工具。[标准视图](../../../engine/editor/web/projection.rs)记录切换前的透视机位和临时正交高度。切换视图、缩放或聚焦均不修改场景相机。正交模式临时跳过景深、TAA、SSR、雾和运动模糊等效果，回到透视视图后沿用工程设置。
+
+[拾取、轮廓绘制](../../../engine/editor/viewport.rs)和[视口辅助绘制](../../../engine/editor/ui/src/core/sceneTools.ts)共用无抖动的视图投影矩阵和运行时世界变换。拾取先用包围盒排除候选，再求最近的可见网格三角形交点。轮廓显示选中网格的投影，复杂度超出预算时退回包围盒。变换手柄和属性面板拖动都先预览，松手后才写入场景并记录一次撤销。
+
 `cargo run` 和 `cargo run -- editor` 共用[开发入口](../../../engine/tools/cli/editor_dev.rs)。Vite 监听 `127.0.0.1:8810`（可用 `--port` 覆盖），提供前端源码和热更新。Rust 在本机空闲端口提供 `build/editor-dev/` 下的运行资源、`/api/export/*` 和 `/api/shaders/compile`。[Vite 代理](../../../engine/editor/ui/vite.config.ts)将同源请求转发给 Rust。若本机有 `examples/college-office/`，开发服务将它只读挂载到 `/office/`，可通过 `/?preview=office` 打开场景。
 
 开发启动跳过前端打包。`cargo run -- build` 调用[编辑器构建流程](../../../engine/tools/cli/web_build.rs)，将 Vite 生产构建从 `build/editor-ui/` 复制到 `dist/editor/`，与 Wasm、宿主脚本和 Shader 库一起发布。

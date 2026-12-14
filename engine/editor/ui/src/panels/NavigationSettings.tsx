@@ -5,7 +5,7 @@ import { Icon } from "@/components/Icon";
 
 export const NavigationSettings: React.FC<{ onReset: () => void }> = ({ onReset }) => {
   const prefs = useNavigation();
-  const { free, flying } = useViewState();
+  const flying = useViewState(v => v.flying);
   const panel = useRef<HTMLDivElement>(null);
   const hasCamera = useEditorStore(s => s.snapshot.scene?.entities.some(e => e.camera));
   const reset = () => {
@@ -15,14 +15,14 @@ export const NavigationSettings: React.FC<{ onReset: () => void }> = ({ onReset 
   return (
     <>
       <button id="nav-settings" type="button" className="btn xs" aria-label="视口相机设置"
-        title="视口相机设置 · 右键 + WASD 漫游" popoverTarget="nav-panel"
+        data-tip="漫游速度与设置" disabled={flying} popoverTarget="nav-panel"
         onClick={event => {
           const rect = event.currentTarget.getBoundingClientRect();
           const el = panel.current!;
           el.style.left = Math.max(4, Math.min(rect.left, window.innerWidth - 292)) + "px";
           el.style.top = Math.max(4, Math.min(rect.bottom + 5, window.innerHeight - 324)) + "px";
         }}>
-        <Icon name="camera" size="sm" />{flying ? "漫游" : free ? "自由视角" : "视口"} · {prefs.speed} m/s
+        {prefs.speed} m/s
         <Icon name="chevronDown" size="sm" />
       </button>
       <div ref={panel} id="nav-panel" popover="auto" role="dialog" aria-label="视口相机设置">
@@ -51,8 +51,8 @@ export const NavigationSettings: React.FC<{ onReset: () => void }> = ({ onReset 
             onChange={e => useNavigation.setState({ invert: e.target.checked })} />
         </label>
         <div className="nav-help">
-          右键 + WASD 漫游 · Q 下降 · E 上升<br />
-          Shift 三倍速 · 按住右键滚轮调速 · Esc 取消<br />
+          单击右键切换漫游 · WASD 移动 · Q 下降 · E 上升<br />
+          Shift 三倍速 · 滚轮调速 · Esc 退出<br />
           Alt + 左键环绕 · 中键平移 · F 聚焦选中项
         </div>
         <button id="nav-reset-view" className="btn xs" disabled={!hasCamera} onClick={reset}>

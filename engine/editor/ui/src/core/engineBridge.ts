@@ -1,5 +1,6 @@
 import type { RgCaptureMode, RgSnapshot } from "./renderGraphBinary";
 import type {
+  CameraData,
   EditorStateSnapshot,
   ExportPlatform,
   MaterialData,
@@ -43,6 +44,10 @@ export interface EngineBridge {
   switchScene(sceneUid: string): void;
   previewCamera?(pose: ViewPose, cut: boolean): void;
   focusEntity?(id: number, aspect: number): void;
+  setProjection?(axis: number, height?: number): void;
+  pick?(x: number, y: number, aspect: number): number;
+  geometry?(id: number, aspect: number): Float32Array;
+  outline?(id: number, aspect: number, width: number, height: number): Float32Array;
   setPostProcess(value: PostProcessSettings, commit: boolean): void;
   setPostProcessBypass(bypass: boolean): void;
   postProcessWarning(): string | null;
@@ -53,6 +58,8 @@ export interface EngineBridge {
   duplicateEntity(id: number): number;
   reparentEntity(id: number, parentId: number): void;
   renameEntity(id: number, name: string): void;
+  previewTransform?: EngineBridge["setTransform"];
+  setEntityCamera?(id: number, camera: CameraData): void;
   setTransform(
     id: number,
     pos: [number, number, number],

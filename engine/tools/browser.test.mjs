@@ -141,6 +141,14 @@ test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 ex
     await page.locator("#btn-exit-focus").waitFor({ state: "visible" });
     await page.locator("#btn-exit-focus").click();
 
+    for (const key of "WERQ") {
+      await page.keyboard.press(key.toLowerCase());
+      const button = page.locator("#tool-" + key);
+      assert.equal(await button.getAttribute("aria-pressed"), "true");
+      assert.equal(await button.textContent(), "", "transform buttons use icons only");
+      assert.ok(await button.getAttribute("aria-label"));
+    }
+
     // Hierarchy add, duplicate (Ctrl+D), transform edit, undo/redo
     const initialObjects = await page.locator(".tree-row").count();
     await page.locator("#hier-add-btn").click();
@@ -160,6 +168,47 @@ test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 ex
     assert.equal(await page.locator("#px").inputValue(), "0");
     await page.locator("#redo").click();
     assert.equal(await page.locator("#px").inputValue(), "2");
+
+    // Cancelling typed input or a live scrub must leave the undo stack untouched.
+    const px = page.locator("#px");
+    await px.fill("77");
+    await px.press("Escape");
+    assert.equal(await px.inputValue(), "2");
+    const axis = await px.locator("..").locator(".scrubber-axis").boundingBox();
+    const scrub = async () => {
+      const x = Math.round(axis.x + axis.width / 2), y = Math.round(axis.y + axis.height / 2);
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 80, y, { steps: 8 });
+      await page.waitForFunction(() => document.querySelector("#px").value === "4");
+    };
+    await scrub();
+    await page.keyboard.press("Escape");
+    await page.mouse.up();
+    assert.equal(await px.inputValue(), "2");
+    await page.locator("#undo").click();
+    assert.equal(await px.inputValue(), "0");
+    await page.locator("#redo").click();
+    await scrub();
+    await page.mouse.up();
+    assert.equal(await px.inputValue(), "4");
+    await page.locator("#undo").click();
+    assert.equal(await px.inputValue(), "2", "a completed scrub is one undo step");
+
+    // Editing an additional scene camera must not overwrite the main camera.
+    const mainCamera = page.locator('.tree-row[data-id="3"]');
+    await mainCamera.click();
+    const fov = page.locator("#ins-camera-fov_y");
+    assert.equal(await fov.inputValue(), "45");
+    await page.keyboard.press("Control+d");
+    await fov.fill("70");
+    await fov.press("Enter");
+    assert.equal(await fov.inputValue(), "70");
+    await mainCamera.click();
+    assert.equal(await fov.inputValue(), "45");
+    await page.locator("#undo").click();
+    await page.locator("#undo").click();
+    assert.equal(await page.locator(".tree-row").count(), initialObjects + 1);
 
     // Content Browser: import external PNG & GLB, grid/list view switch, thumbnails, independent Texture/Model/Material tabs
     await page.locator("#asset-import-input").setInputFiles([

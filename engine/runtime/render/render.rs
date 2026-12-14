@@ -91,6 +91,7 @@ pub fn render_frame(
                 .collect();
 
             frame.pbr_passes.push(pbr::PbrPass {
+                orthographic_height: camera.orthographic_height,
                 post_process: camera.post_process,
                 view_key: camera.view_key,
                 dt: camera.dt,

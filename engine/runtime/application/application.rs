@@ -194,6 +194,24 @@ impl Application {
         self.activation = self.activation.wrapping_add(1);
     }
 
+    pub fn set_orthographic_height(&mut self, height: Option<f32>) -> Result<()> {
+        ensure(
+            height.is_none_or(|h| h.is_finite() && h > 0.),
+            "invalid orthographic height",
+        )?;
+        let view = self
+            .active_world
+            .and_then(|id| self.worlds.get_mut(&id))
+            .and_then(|world| world.views.first_mut())
+            .ok_or_else(|| Error("active viewport missing".into()))?;
+        let cut = view.orthographic_height.is_some() != height.is_some();
+        view.orthographic_height = height;
+        if cut {
+            self.camera_cut();
+        }
+        Ok(())
+    }
+
     pub fn set_camera(&mut self, pose: CameraPose) -> Result<()> {
         ensure(pose.valid(), "invalid camera")?;
         let wid = self
@@ -242,12 +260,31 @@ impl Application {
                     // as well as slot and generation. WorldId alone is reused on reload.
                     let mut hash = DefaultHasher::new();
                     (wid, self.activation, v.id, e, target).hash(&mut hash);
+                    let orthographic_height = if *e == v.main_camera {
+                        v.orthographic_height
+                    } else {
+                        None
+                    };
+                    let mut post_process = if cfg!(target_os = "android") || w.bypass_post_process {
+                        PostProcessSettings::default()
+                    } else {
+                        w.post_process
+                    };
+                    if orthographic_height.is_some() {
+                        // A parallel projection has no finite lens or camera ray origin.
+                        // Skip perspective-only effects without altering the scene settings.
+                        post_process.dof = false;
+                        // Reprojection packs previous view depth as clip.w, constant in ortho.
+                        post_process.taa = false;
+                        post_process.ssr = false;
+                        post_process.fog = false;
+                        post_process.dust_intensity = 0.;
+                        post_process.exterior_density = 0.;
+                        post_process.motion_blur = false;
+                    }
                     cameras.push(RenderCamera {
-                        post_process: if cfg!(target_os = "android") || w.bypass_post_process {
-                            PostProcessSettings::default()
-                        } else {
-                            w.post_process
-                        },
+                        orthographic_height,
+                        post_process,
                         view_key: hash.finish(),
                         dt,
                         pose: c.pose,
@@ -292,6 +329,42 @@ mod tests {
     use crate::foundation::Transform;
     use crate::scene::{LocalTransform, Visibility};
     use std::sync::Arc;
+
+    #[test]
+    fn orthographic_height_is_temporary_and_local_to_a_view() {
+        let mut app = Application::default();
+        let mut scene = SceneAsset::default();
+        scene.post_process.taa = true;
+        scene.post_process.ao = true;
+        scene.post_process.dof = true;
+        app.load_scene_asset(&scene, 640, 480).unwrap();
+        let perspective = app.frame(0.).unwrap().pbr_passes.remove(0);
+        assert_eq!(perspective.orthographic_height, None);
+        assert!(app.set_orthographic_height(Some(f32::NAN)).is_err());
+        assert!(app.set_orthographic_height(Some(0.)).is_err());
+        app.set_orthographic_height(Some(4.)).unwrap();
+        let ortho = app.frame(0.).unwrap().pbr_passes.remove(0);
+        assert_eq!(ortho.orthographic_height, Some(4.));
+        assert!(!ortho.post_process.dof && !ortho.post_process.taa);
+        assert_eq!(ortho.post_process.ao, perspective.post_process.ao);
+        assert_ne!(ortho.view_key, perspective.view_key);
+        app.load_world_in_slot(WorldId(2), &scene, 640, 480)
+            .unwrap();
+        app.set_active_world(WorldId(2)).unwrap();
+        assert_eq!(
+            app.frame(0.).unwrap().pbr_passes[0].orthographic_height,
+            None
+        );
+        app.set_active_world(WorldId(1)).unwrap();
+        assert_eq!(
+            app.frame(0.).unwrap().pbr_passes[0].orthographic_height,
+            Some(4.)
+        );
+        app.set_orthographic_height(None).unwrap();
+        let restored = app.frame(0.).unwrap().pbr_passes.remove(0);
+        assert_eq!(restored.orthographic_height, None);
+        assert_eq!(restored.post_process, perspective.post_process);
+    }
 
     #[test]
     fn per_view_settings_history_and_realtime_intervals() {

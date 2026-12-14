@@ -17,11 +17,49 @@ use falx_runtime::{
         CameraPose, Error, Result, Transform,
         binary::{hex_encode, sha256},
         ensure,
+        math::{Mat4, Vec3},
     },
     render::PostProcessSettings,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
+
+// Camera poses are authored in world space, whereas gizmos edit a local TRS.
+fn parent_model(entities: &[SceneEntityToml], mut parent: Option<u32>) -> Result<Mat4> {
+    let mut model = Mat4::IDENTITY;
+    let mut depth = 0;
+    while let Some(id) = parent {
+        depth += 1;
+        ensure(depth <= entities.len(), "cycle in camera hierarchy")?;
+        let e = entities
+            .iter()
+            .find(|e| e.id == id)
+            .ok_or_else(|| Error("missing camera parent".into()))?;
+        let local = Transform {
+            translation: e.position,
+            rotation: e.rotation,
+            scale: e.scale,
+        };
+        model = local.matrices().0 * model;
+        parent = e.parent;
+    }
+    Ok(model)
+}
+
+fn validate_camera(camera: &CameraToml) -> Result<()> {
+    let pose = CameraPose {
+        eye: camera.eye,
+        look_at: camera.look_at,
+        fov_y: camera.fov_y,
+        near: camera.near,
+        far: camera.far,
+    };
+    ensure(pose.valid(), "invalid camera pose")?;
+    ensure(
+        camera.exposure.is_finite() && camera.exposure > 0.,
+        "invalid exposure",
+    )
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PendingFileSync {
@@ -493,9 +531,18 @@ impl Editor {
                     .cloned()
                     .ok_or_else(|| Error("entity not found".into()))?;
                 cloned.id = id_map[&old_id];
+                if let Some(camera) = &mut cloned.camera {
+                    camera.is_main = false;
+                }
                 if old_id == id {
                     cloned.name = format!("{} (Copy)", cloned.name);
                     cloned.position[0] += 0.5;
+                    if let Some(camera) = &mut cloned.camera {
+                        let delta = parent_model(&scene.entities, cloned.parent)?
+                            .transform_vector3(Vec3::X * 0.5);
+                        camera.eye = (Vec3::from_array(camera.eye) + delta).to_array();
+                        camera.look_at = (Vec3::from_array(camera.look_at) + delta).to_array();
+                    }
                 } else {
                     cloned.parent = cloned.parent.and_then(|pid| id_map.get(&pid).copied());
                 }
@@ -579,11 +626,38 @@ impl Editor {
         self.transaction_active_scene(|p| {
             ensure(transform.valid(), "invalid transform")?;
             let mut scene = p.active_scene_toml()?;
-            let e = scene
+            let index = scene
                 .entities
-                .iter_mut()
-                .find(|e| e.id == id)
+                .iter()
+                .position(|e| e.id == id)
                 .ok_or_else(|| Error("entity not found".into()))?;
+            let current = &scene.entities[index];
+            if let Some(mut camera) = current.camera.clone() {
+                let parent = parent_model(&scene.entities, current.parent)?;
+                let delta =
+                    Vec3::from_array(transform.translation) - Vec3::from_array(current.position);
+                let eye = Vec3::from_array(camera.eye);
+                let mut direction = Vec3::from_array(camera.look_at) - eye;
+                if current.rotation != transform.rotation {
+                    let basis = |rotation| {
+                        parent
+                            * Transform {
+                                rotation,
+                                ..Default::default()
+                            }
+                            .matrices()
+                            .0
+                    };
+                    let turn = basis(transform.rotation) * basis(current.rotation).inverse();
+                    direction = turn.transform_vector3(direction).normalize() * direction.length();
+                }
+                let eye = eye + parent.transform_vector3(delta);
+                camera.eye = eye.to_array();
+                camera.look_at = (eye + direction).to_array();
+                validate_camera(&camera)?;
+                scene.entities[index].camera = Some(camera);
+            }
+            let e = &mut scene.entities[index];
             e.position = transform.translation;
             e.rotation = transform.rotation;
             e.scale = transform.scale;
@@ -700,6 +774,27 @@ impl Editor {
         })
     }
 
+    pub fn set_entity_camera(&mut self, id: u32, mut camera: CameraToml) -> Result<()> {
+        validate_camera(&camera)?;
+        self.transaction_active_scene(|p| {
+            let mut scene = p.active_scene_toml()?;
+            let index = scene
+                .entities
+                .iter()
+                .position(|e| e.id == id && e.camera.is_some())
+                .ok_or_else(|| Error("camera not found".into()))?;
+            let parent = parent_model(&scene.entities, scene.entities[index].parent)?;
+            let e = &mut scene.entities[index];
+            camera.is_main = e.camera.as_ref().unwrap().is_main;
+            e.position = parent
+                .inverse()
+                .transform_point3(Vec3::from_array(camera.eye))
+                .to_array();
+            e.camera = Some(camera);
+            p.write_active_scene(&scene)
+        })
+    }
+
     pub fn set_main_camera(&mut self, pose: CameraPose) -> Result<()> {
         self.transaction_active_scene(|p| {
             ensure(pose.valid(), "invalid camera pose")?;
@@ -710,6 +805,11 @@ impl Editor {
                 .position(|e| e.camera.as_ref().is_some_and(|c| c.is_main))
                 .or_else(|| scene.entities.iter().position(|e| e.camera.is_some()));
             if let Some(idx) = cam_idx {
+                let parent = parent_model(&scene.entities, scene.entities[idx].parent)?;
+                scene.entities[idx].position = parent
+                    .inverse()
+                    .transform_point3(Vec3::from_array(pose.eye))
+                    .to_array();
                 let cam = scene.entities[idx].camera.as_mut().unwrap();
                 cam.eye = pose.eye;
                 cam.look_at = pose.look_at;
@@ -722,7 +822,7 @@ impl Editor {
                     id,
                     parent: None,
                     name: "MainCamera".into(),
-                    position: [0.0; 3],
+                    position: pose.eye,
                     rotation: [0.0; 3],
                     scale: [1.0; 3],
                     visible: true,
@@ -901,6 +1001,55 @@ mod tests {
     use super::*;
     use falx_build::import_gltf::{build_sample_glb, builtin_cube_mesh};
     use falx_runtime::fileloader::cooked::CookedPixelFormat;
+
+    #[test]
+    fn secondary_camera_edits_are_targeted_and_undo_in_one_step() {
+        let mut editor = Editor::new(DirectoryProject::new("Cameras"));
+        let camera = |e: &Editor, id| {
+            e.project
+                .active_scene_toml()
+                .unwrap()
+                .entities
+                .into_iter()
+                .find(|entry| entry.id == id)
+                .unwrap()
+                .camera
+                .unwrap()
+        };
+        let main = camera(&editor, 3);
+        let id = editor.duplicate_entity(3).unwrap();
+        let before = camera(&editor, id);
+        assert!(!before.is_main);
+        let mut shot = before.clone();
+        shot.eye = [1., 2., 3.];
+        shot.look_at = [1., 2., 2.];
+        shot.exposure = 1.5;
+        editor.set_entity_camera(id, shot.clone()).unwrap();
+        let mut invalid = shot.clone();
+        invalid.far = invalid.near;
+        assert!(editor.set_entity_camera(id, invalid).is_err());
+        assert_eq!(camera(&editor, 3), main);
+        assert_eq!(camera(&editor, id), shot);
+        editor
+            .set_transform(
+                id,
+                Transform {
+                    translation: [2., 2., 3.],
+                    rotation: [0., std::f32::consts::FRAC_PI_2, 0.],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let moved = camera(&editor, id);
+        assert_eq!(moved.eye, [2., 2., 3.]);
+        assert!((moved.look_at[0] - 1.).abs() < 1e-5);
+        assert!((moved.look_at[2] - 3.).abs() < 1e-5);
+        assert_eq!(camera(&editor, 3), main);
+        editor.undo();
+        assert_eq!(camera(&editor, id), shot);
+        editor.undo();
+        assert_eq!(camera(&editor, id), before);
+    }
 
     #[test]
     fn post_process_transaction_round_trips_and_bypass_stays_local() {

@@ -174,6 +174,7 @@ test("WebGPU glass resolves both focal regions and camera preview stays transien
     assert.ok(far.glass.center < -far.outside.center);
     await page.keyboard.press("Escape");
     assert.equal(await page.locator("#immersive-views").getAttribute("aria-pressed"), "false");
+    await page.locator("#vt-views").click();
     await page.locator("#reset-views").click();
     assert.equal(await views.inputValue(), "");
     assert.equal(await page.locator("#saved-state").textContent(), "已保存");

@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useEditorStore } from "@/core/editorStore";
-import { countEffects } from "@/core/postProcess";
+import { ViewportOverlay } from "./ViewportOverlay";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { PreviewViews } from "./PreviewViews";
-import { NavigationSettings } from "./NavigationSettings";
+import { SceneToolbar } from "./SceneToolbar";
 import { useViewState } from "@/core/navigation";
 import { TextureEditorView } from "./TextureEditorView";
 import type { ModelInspection } from "@/core/types";
@@ -53,6 +53,14 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
   const viewsRef = useRef<{ reset: () => void }>(null);
   const [renderScale, setRenderScale] = useState("auto");
 
+  const quality = <select id="viewport-scale" value={renderScale} aria-label="视口渲染比例"
+              title="自动采用项目推荐精度。更高比例会增加显存占用和渲染时间。"
+              onChange={e => setRenderScale(e.target.value)}>
+              <option value="auto">画质 · 自动</option>
+              <option value="1">原生 100%</option>
+              <option value="1.5">超采样 150%</option>
+              <option value="2">超采样 200%</option>
+            </select>;
   return (
     <>
       <div className="editor-tabbar">
@@ -82,23 +90,19 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           ))}
         </div>
         <div className="tabbar-meta">
-          {sceneNavigation && <NavigationSettings onReset={() => viewsRef.current?.reset()} />}
-          {!isMock && activeTab.kind !== "texture" && (
-            <select id="viewport-scale" value={renderScale} aria-label="视口渲染比例"
-              title="自动采用项目推荐精度。更高比例会增加显存占用和渲染时间。"
-              onChange={e => setRenderScale(e.target.value)}>
-              <option value="auto">画质 · 自动</option>
-              <option value="1">原生 100%</option>
-              <option value="1.5">超采样 150%</option>
-              <option value="2">超采样 200%</option>
-            </select>
-          )}
+          {!sceneNavigation && !isMock && activeTab.kind !== "texture" && quality}
           <span id="frame-stats" className={isMock ? "mock-badge" : "live-badge"}>
             {backendLabel}
           </span>
         </div>
       </div>
 
+      {sceneNavigation && bridge && (
+        <SceneToolbar canvasRef={canvasRef} quality={quality} reset={() => viewsRef.current?.reset()}>
+          <PreviewViews key={projectEpoch + ":" + snapshot.activeScene} ref={viewsRef} bridge={bridge}
+            scene={snapshot.activeScene} canvasRef={canvasRef} />
+        </SceneToolbar>
+      )}
       <div className="viewport-stage">
         <div
           id="viewport-3d-wrap"
@@ -108,27 +112,12 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           <canvas id="viewport" tabIndex={-1} ref={canvasRef} className="viewport-canvas"
             data-flying={navigating} data-scene={sceneNavigation}
             data-render-scale={renderScale} aria-label="场景视口" />
+          {sceneNavigation && bridge && !loadingProject && <ViewportOverlay canvasRef={canvasRef} bridge={bridge} />}
           <div id="loading" className="loading-overlay" role="status" hidden={ready && !bootError && !loadingProject}>
             {bootError ? `初始化失败: ${bootError}` : loadingProject || "正在初始化 WebGPU…"}
           </div>
 
           <div className="vp-hud-tl">
-            {activeTab.kind === "scene" && (
-              <>
-                <div className="vp-pill">
-                  <span>主场景</span>
-                  <span className="pill-sep" />
-                  <span style={{ color: snapshot.postProcessBypass ? "var(--kind-ibl)" : "var(--text-secondary)" }}>
-                    {snapshot.postProcessBypass ? "后处理已旁路"
-                      : countEffects(snapshot.postProcess) ? "PBR + 后处理" : "4-Pass PBR"}
-                  </span>
-                </div>
-                <div className="vp-pill" style={{ color: "var(--text-secondary)" }}>
-                  实体 {snapshot.scene?.entities.length ?? 0}
-                </div>
-              </>
-            )}
-
             {activeTab.kind === "model" && (
               <div id="model-editor-bar" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <div className="vp-pill">
@@ -184,11 +173,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
             )}
           </div>
 
-          <div className="vp-hud-tr">
-            {bridge && ready && activeTab.kind === "scene" && (
-              <PreviewViews key={projectEpoch + ":" + snapshot.activeScene} ref={viewsRef} bridge={bridge}
-                scene={snapshot.activeScene} canvasRef={canvasRef} />
-            )}
+          <div className="vp-hud-tr vp-focus-controls">
             {focusMode && (
               <button
                 id="btn-exit-focus"
@@ -203,8 +188,8 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
 
           <div className="vp-hud-bl">
             <span>{sceneNavigation
-              ? navigating ? "WASD 移动 · Q/E 升降 · Shift 加速 · 滚轮调速 · Esc 取消"
-                : "右键 + WASD 漫游 · Alt + 左键环绕 · 中键平移 · F 聚焦"
+              ? navigating ? "WASD 移动 · Q/E 升降 · 滚轮调速 · 右键或 Esc 退出"
+                : "右键漫游　F 聚焦　G 辅助"
               : "拖动旋转视角 · 滚轮缩放 · 双击资源打开独立标签页"}</span>
           </div>
         </div>

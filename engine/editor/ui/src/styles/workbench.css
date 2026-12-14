@@ -629,6 +629,7 @@
 
 /* Inspector */
 .inspector-scroll { flex: 1; overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+.inspector-scroll > .prop-card { flex-shrink: 0; }
 .ins-hero {
   display: flex; align-items: center; gap: 8px; padding: 8px;
   background: var(--surface-2); border: 1px solid var(--border-default); border-radius: var(--radius-md);
@@ -664,12 +665,13 @@
 .scrubber:focus-within { border-color: var(--accent); }
 .scrubber-axis {
   width: 18px; flex: none; display: grid; place-items: center;
-  font-size: 10px; font-weight: 700; color: #fff; cursor: ew-resize; user-select: none;
+  font-size: 10px; font-weight: 700; color: #fff; cursor: ew-resize; user-select: none; touch-action: none;
 }
 .scrubber-axis.x { background: rgba(239,68,68,.78); }
 .scrubber-axis.y { background: rgba(34,197,94,.72); }
 .scrubber-axis.z { background: rgba(59,130,246,.82); }
-.scrubber input { border: 0 !important; background: transparent !important; width: 100%; padding: 0 4px; font-size: 11px; }
+.scrubber input { border: 0 !important; background: transparent !important; width: 100%; min-width: 0; padding: 0 2px; font-size: 11px; appearance: textfield; }
+.scrubber input::-webkit-inner-spin-button { appearance: none; margin: 0; }
 .range-row { display: flex; align-items: center; gap: 6px; }
 .range-row input[type="range"] { flex: 1; }
 .range-val { width: 34px; text-align: right; font-family: var(--font-mono); font-size: 11px; color: var(--text-secondary); }

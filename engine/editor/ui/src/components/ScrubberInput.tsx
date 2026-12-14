@@ -1,99 +1,112 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 interface ScrubberInputProps {
   id?: string;
+  label?: string;
   axis: "x" | "y" | "z";
   value: number;
   step?: number;
+  /** A drag never writes history. Null restores the exact pre-drag value. */
+  onPreview?: (next: number | null) => void;
   onChange: (next: number) => void;
 }
 
 export const ScrubberInput: React.FC<ScrubberInputProps> = ({
   id,
+  label,
   axis,
   value,
   step = 0.1,
+  onPreview,
   onChange,
 }) => {
-  const [focused, setFocused] = useState(false);
-  const [draft, setDraft] = useState("");
-  const formatted = String(Number(value.toFixed(2)));
-
-  const commitValue = (raw: string) => {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed !== value) {
-      onChange(parsed);
-    }
-  };
+  const [draft, setDraft] = useState<string | null>(null);
+  const cancelDrag = useRef<(() => void) | null>(null);
+  const formatted = String(Number(value.toFixed(4)));
+  useEffect(() => () => cancelDrag.current?.(), []);
 
   const onAxisPointerDown = (ev: React.PointerEvent<HTMLSpanElement>) => {
+    if (ev.button !== 0 || !ev.isPrimary || cancelDrag.current) return;
     ev.preventDefault();
-    const target = ev.currentTarget;
-    target.setPointerCapture(ev.pointerId);
-    const startX = ev.clientX;
-    const startVal = value;
-    let lastCommitted = value;
-    let pending: number | null = null;
-    let rafId = 0;
-
-    const flush = () => {
-      rafId = 0;
-      if (pending !== null && pending !== lastCommitted) {
-        lastCommitted = pending;
-        onChange(pending);
-      }
-      pending = null;
+    const target: HTMLSpanElement = ev.currentTarget;
+    const { pointerId } = ev;
+    const active = document.activeElement;
+    // Dragging straight out of a typed edit commits it through blur first.
+    const start = active instanceof HTMLInputElement && target.parentElement?.contains(active)
+      && draft !== null && Number.isFinite(active.valueAsNumber) ? active.valueAsNumber : value;
+    if (active instanceof HTMLInputElement) active.blur();
+    target.setPointerCapture(pointerId);
+    const lifetime = new AbortController();
+    const { signal } = lifetime;
+    let lastX = ev.clientX, delta = 0, next = start, shown = start, frame = 0;
+    const move = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      delta += (e.clientX - lastX) * (e.shiftKey ? 0.1 : 1);
+      lastX = e.clientX;
+      next = Math.abs(delta) < 1e-8 ? start : Number((start + delta * step * 0.25).toFixed(6));
+      if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (shown === next) return;
+        shown = next;
+        setDraft(String(next));
+        onPreview?.(next === start ? null : next);
+      });
     };
-
-    const onMove = (e: PointerEvent) => {
-      const next = Number((startVal + (e.clientX - startX) * step * 0.25).toFixed(2));
-      if (next !== lastCommitted) {
-        pending = next;
-        if (!rafId) rafId = requestAnimationFrame(flush);
-      }
+    const finish = (commit: boolean) => {
+      lifetime.abort();
+      cancelDrag.current = null;
+      cancelAnimationFrame(frame);
+      if (target.hasPointerCapture(pointerId)) target.releasePointerCapture(pointerId);
+      setDraft(null);
+      if (commit && next !== start) onChange(next);
+      else if (shown !== start) onPreview?.(null);
     };
-    const onUp = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      if (rafId) cancelAnimationFrame(rafId);
-      flush();
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    const cancel = () => finish(false);
+    cancelDrag.current = cancel;
+    target.addEventListener("pointermove", move, { signal });
+    target.addEventListener("pointerup", e => {
+      if (e.pointerId === pointerId) finish(true);
+    }, { signal });
+    target.addEventListener("lostpointercapture", cancel, { signal });
+    target.addEventListener("pointercancel", cancel, { signal });
+    window.addEventListener("blur", cancel, { signal });
+    window.addEventListener("keydown", e => {
+      if (e.key !== "Escape" && !((e.ctrlKey || e.metaKey) && e.code === "KeyZ")) return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      cancel();
+    }, { signal, capture: true });
   };
 
   return (
     <div className="scrubber">
       <span
         className={`scrubber-axis ${axis}`}
-        title="按住左右拖动微调数值"
+        title="左右拖动 · Shift 微调 · Esc 取消"
         onPointerDown={onAxisPointerDown}
       >
         {axis.toUpperCase()}
       </span>
       <input
         id={id}
+        aria-label={label}
+        title={draft ?? String(Number(value.toPrecision(7)))}
         type="number"
         step={step}
-        value={focused ? draft : formatted}
-        onFocus={() => {
-          setFocused(true);
-          setDraft(formatted);
-        }}
+        value={draft ?? formatted}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={(e) => {
-          const current = e.target.value;
-          setFocused(false);
-          commitValue(current);
+          const input = e.currentTarget;
+          const next = input.valueAsNumber;
+          setDraft(null);
+          if (input.value !== formatted && Number.isFinite(next) && next !== value) onChange(next);
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            commitValue((e.target as HTMLInputElement).value);
-            (e.target as HTMLInputElement).blur();
-          } else if (e.key === "Escape") {
-            setFocused(false);
-            (e.target as HTMLInputElement).blur();
-          }
+          if (e.key !== "Enter" && e.key !== "Escape") return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.key === "Escape") e.currentTarget.value = formatted;
+          e.currentTarget.blur();
         }}
       />
     </div>

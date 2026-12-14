@@ -5,7 +5,7 @@ import type { EnvironmentData, LightData, MaterialData } from "@/core/types";
 /** Preserve unrounded engine values when a field merely receives focus. */
 export function ScalarInput({ id, value, min, max, step, label, onCommit }: {
   id: string; value: number; min: number; max: number; step: number; label: string;
-  onCommit: (v: number) => void;
+  onCommit: (v: number) => void | false;
 }) {
   return <input id={id} aria-label={label} type="number" key={value} min={min} max={max} step={step}
     defaultValue={value}
@@ -17,8 +17,8 @@ export function ScalarInput({ id, value, min, max, step, label, onCommit }: {
       const v = ev.currentTarget.valueAsNumber;
       if (!Number.isFinite(v) || v < min || v > max || (step === 1 && !Number.isInteger(v))) {
         ev.currentTarget.value = String(value);
-      } else if (v !== value) {
-        onCommit(v);
+      } else if (v !== value && onCommit(v) === false) {
+        ev.currentTarget.value = String(value);
       }
     }}
   />;
