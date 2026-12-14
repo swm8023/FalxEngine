@@ -238,7 +238,7 @@ pub(crate) fn prepare_view_draws(
     cache: &mut GpuResourceCache,
     resources: &mut DrawResources,
     pass: &PbrPass,
-    meshes: &[PreparedMesh],
+    meshes: &[Option<PreparedMesh>],
     size: [u32; 2],
     shadow_size: u32,
     lights: &PackedLights,
@@ -249,7 +249,7 @@ pub(crate) fn prepare_view_draws(
     camera: planar::Camera<'_>,
     animation_seconds: f32,
     mut update: Option<&mut shadow::Update<'_>>,
-    object_uniforms: &mut Vec<gfx::Buffer>,
+    object_uniforms: &mut Vec<Option<gfx::Buffer>>,
     materials: &mut ViewMaterials<'_>,
 ) -> Result<PreparedForward> {
     let mut eye = Vec3::from_array(pass.camera.eye);
@@ -389,7 +389,12 @@ pub(crate) fn prepare_view_draws(
 
     let row = resources.begin_view(pass.objects.len());
     for (object_index, obj) in pass.objects.iter().enumerate() {
-        let prepared = &meshes[object_index];
+        let Some(prepared) = meshes[object_index].as_ref() else {
+            if capture.is_none() {
+                object_uniforms.push(None);
+            }
+            continue;
+        };
         let m = &prepared.mesh;
         let clip = prepared
             .static_vertices
@@ -414,7 +419,10 @@ pub(crate) fn prepare_view_draws(
         }
         let scale = map.filter(|_| lightmap.is_some()).map_or(0., |m| m.scale);
         let obj_buf = if capture.is_some() {
-            object_uniforms[object_index].clone()
+            let Some(buf) = object_uniforms[object_index].clone() else {
+                continue;
+            };
+            buf
         } else {
             let mut obj_bytes = Vec::with_capacity(if pre.is_some() { 240 } else { 160 });
             obj_bytes.extend_from_slice(&matrix_bytes(obj.model));
@@ -436,7 +444,7 @@ pub(crate) fn prepare_view_draws(
                 post::append_previous(&mut obj_bytes, prev_post, pass, size, obj);
             }
             let obj_buf = resources.uniform(device, &obj_bytes)?;
-            object_uniforms.push(obj_buf.clone());
+            object_uniforms.push(Some(obj_buf.clone()));
             obj_buf
         };
 

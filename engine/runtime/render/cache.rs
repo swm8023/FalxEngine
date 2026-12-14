@@ -112,6 +112,26 @@ impl GpuResourceCache {
         self.shared_mesh(device, store, handle).map(AsRef::as_ref)
     }
 
+    /// Returns the GPU mesh if its `MeshAsset` is resident in `AssetStore`, or `Ok(None)`
+    /// while the mesh is still streaming in asynchronously (no fallback cube upload).
+    pub(crate) fn try_shared_mesh(
+        &mut self,
+        device: &dyn gpu::Device,
+        store: &AssetStore,
+        handle: AssetHandle<MeshAsset>,
+    ) -> Result<Option<&SharedGpuMesh>> {
+        let Some((ver, asset)) = store.get_mesh(handle) else {
+            return Ok(None);
+        };
+        let uid = handle.uid;
+        let needs_upload = self.meshes.get(&uid).is_none_or(|g| g.version != ver);
+        if needs_upload {
+            let gpu_mesh = upload_mesh(device, ver, &asset)?;
+            self.meshes.insert(uid, SharedGpuMesh::new(gpu_mesh));
+        }
+        Ok(self.meshes.get(&uid))
+    }
+
     pub(crate) fn shared_mesh(
         &mut self,
         device: &dyn gpu::Device,

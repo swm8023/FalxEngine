@@ -6,7 +6,7 @@ use crate::render::features::FrameGlobals;
 pub(crate) fn prepare_all_view_draws(
     graph: &RenderGraph<'_, PipelineExecEnv<'_>>,
     view: &mut ViewBuildContext<'_>,
-    meshes: &[PreparedMesh],
+    meshes: &[Option<PreparedMesh>],
     forward_keys: &mut ForwardKeys,
     prev_post_state: Option<&post::ViewPostState>,
     reuse_depth: bool,

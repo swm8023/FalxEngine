@@ -43,6 +43,86 @@ pub fn validate_path(path: &str) -> Result<()> {
         "invalid relative file path",
     )
 }
+
+/// Prefix-based virtual file system router dispatching logical relative paths to the
+/// longest matching mounted `FileSystem` backend.
+#[derive(Default)]
+pub struct VfsRouter {
+    mounts: Vec<(String, Box<dyn FileSystem + Send + Sync>)>,
+}
+
+impl VfsRouter {
+    pub fn mount(
+        &mut self,
+        prefix: impl Into<String>,
+        fs: Box<dyn FileSystem + Send + Sync>,
+    ) {
+        let normalized = prefix.into().trim_matches('/').to_owned();
+        self.mounts.retain(|(existing, _)| existing != &normalized);
+        self.mounts.push((normalized, fs));
+        // Longest prefix wins; empty root prefix ("") is always checked last.
+        self.mounts
+            .sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+    }
+
+    fn resolve<'a>(&'a self, path: &'a str) -> Result<(&'a dyn FileSystem, &'a str)> {
+        validate_path(path)?;
+        for (prefix, fs) in &self.mounts {
+            if prefix.is_empty() {
+                return Ok((fs.as_ref(), path));
+            }
+            if let Some(rest) = path.strip_prefix(prefix.as_str())
+                && let Some(stripped) = rest.strip_prefix('/')
+                && !stripped.is_empty()
+            {
+                return Ok((fs.as_ref(), stripped));
+            }
+        }
+        Err(Error(format!("no VFS mount matches path: {path}")))
+    }
+}
+
+impl FileSystem for VfsRouter {
+    fn metadata<'a>(&'a self, path: &'a str) -> IoFuture<'a, Metadata> {
+        Box::pin(async move {
+            let (fs, rel) = self.resolve(path)?;
+            fs.metadata(rel).await
+        })
+    }
+
+    fn read_range<'a>(&'a self, path: &'a str, offset: u64, length: u32) -> IoFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            let (fs, rel) = self.resolve(path)?;
+            fs.read_range(rel, offset, length).await
+        })
+    }
+
+    fn write<'a>(
+        &'a self,
+        path: &'a str,
+        bytes: &'a [u8],
+        expected: Option<&'a str>,
+    ) -> IoFuture<'a, ()> {
+        Box::pin(async move {
+            let (fs, rel) = self.resolve(path)?;
+            fs.write(rel, bytes, expected).await
+        })
+    }
+
+    fn remove<'a>(&'a self, path: &'a str) -> IoFuture<'a, ()> {
+        Box::pin(async move {
+            let (fs, rel) = self.resolve(path)?;
+            fs.remove(rel).await
+        })
+    }
+
+    fn read_all<'a>(&'a self, path: &'a str) -> IoFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            let (fs, rel) = self.resolve(path)?;
+            fs.read_all(rel).await
+        })
+    }
+}
 #[derive(Default)]
 pub struct MemoryFileSystem {
     files: Mutex<HashMap<String, Vec<u8>>>,
@@ -383,5 +463,25 @@ mod tests {
         );
         std::fs::remove_file(root.join("sample.bin")).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn vfs_router_routes_longest_prefix_and_rejects_invalid_paths() {
+        let mut router = VfsRouter::default();
+        router.mount(
+            "",
+            Box::new(MemoryFileSystem::from_file("index.html", b"root".to_vec())),
+        );
+        router.mount(
+            ".falx/cache/web",
+            Box::new(MemoryFileSystem::from_file("a.fcook", b"cooked".to_vec())),
+        );
+        assert_eq!(ready(router.read_all("index.html")).unwrap(), b"root");
+        assert_eq!(
+            ready(router.read_all(".falx/cache/web/a.fcook")).unwrap(),
+            b"cooked"
+        );
+        assert!(ready(router.read_all("../escape")).is_err());
+        assert!(ready(router.read_all(".falx/cache/web/missing.fcook")).is_err());
     }
 }

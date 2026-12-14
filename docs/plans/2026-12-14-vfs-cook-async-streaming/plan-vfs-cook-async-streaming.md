@@ -53,12 +53,12 @@
 
 **Acceptance:** `VfsRouter` 按最长前缀正确分发文件请求；`CookedAsset::decode_auto` 按 8 字节魔数准确识别全部 6 种二进制 Cooked 资产；`CacheDirectoryMount` 按 `.falx/cache/<platform>/<uid>.fcook` 读取；`AsyncAssetStreamer` + `LoadAllAsyncPolicy` 自动发现依赖并支持代际取消与收敛状态；未加载 `MeshAsset` 的实体跳过绘制不产生占位立方体；`StaticServer` 支持任意 `host:port` 绑定、多方法路由与基于实际 `Host` 的跨机同源校验。
 
-- [ ] **Step 1:** 在 `filesystem.rs`、`cooked.rs`、`mount.rs`、`streamer.rs`、`http_server.rs` 与渲染测试中新增失败测试（RED）：覆盖 `VfsRouter` 前缀路由与越界拦截、`decode_auto` 全资产类型魔数识别、`CacheDirectoryMount` 按 UID 拉取、`AsyncAssetStreamer` 依赖拓扑发现/优先级/代际取消/失败隔离、未驻留 Mesh 实体零绘制并在 `upsert_mesh` 后立即产出绘制、以及 `StaticServer` 非 loopback `Host` 同源校验与自定义 `GET/PUT/DELETE` 路由；运行 `cargo test -p falx-runtime` 确认失败。
-- [ ] **Step 2:** 实现 `VfsRouter`（`engine/runtime/filesystem/filesystem.rs`）、`CookedAsset::decode_auto`（`cooked.rs`）、`CacheDirectoryMount<F>`（`mount.rs`）与 `AsyncAssetStreamer` + `LoadPolicy` / `LoadAllAsyncPolicy`（`streamer.rs` & `fileloader.rs`）。
-- [ ] **Step 3:** 更新 `engine/runtime/render/cache.rs`（新增 `try_shared_mesh` 返回 `Option`）与 `queue.rs` / `forward.rs` / `setup.rs` / `pipeline.rs`（`ViewQueue::meshes` 改为 `Vec<Option<PreparedMesh>>`，未就绪 Mesh 跳过收集、阴影投射与前向绘制）。
-- [ ] **Step 4:** 升级 `engine/runtime/platform/http_server.rs`：支持 `bind_addr(host, port)`、`HttpRequest` / `HttpResponse` 通用路由处理器（`GET`/`HEAD`/`POST`/`PUT`/`DELETE`、自定义响应头/ETag/Cache-Control）、基于请求实际 `Host` 的跨机同源校验。
-- [ ] **Step 5:** 运行 `cargo test -p falx-runtime`，验证全部单元测试与渲染管线回归测试通过（GREEN）。
-- [ ] **Step 6:** Git checkpoint via `git-workflow`（仅提交 Task 2 文件）；记录 commit hash + subject。
+- [x] **Step 1:** 在 `filesystem.rs`、`cooked.rs`、`mount.rs`、`streamer.rs`、`http_server.rs` 与渲染测试中新增失败测试（RED）：覆盖 `VfsRouter` 前缀路由与越界拦截、`decode_auto` 全资产类型魔数识别、`CacheDirectoryMount` 按 UID 拉取、`AsyncAssetStreamer` 依赖拓扑发现/优先级/代际取消/失败隔离、未驻留 Mesh 实体零绘制并在 `upsert_mesh` 后立即产出绘制、以及 `StaticServer` 非 loopback `Host` 同源校验与自定义 `GET/PUT/DELETE` 路由；运行 `cargo test -p falx-runtime` 确认失败。
+- [x] **Step 2:** 实现 `VfsRouter`（`engine/runtime/filesystem/filesystem.rs`）、`CookedAsset::decode_auto`（`cooked.rs`）、`CacheDirectoryMount<F>`（`mount.rs`）与 `AsyncAssetStreamer` + `LoadPolicy` / `LoadAllAsyncPolicy`（`streamer.rs` & `fileloader.rs`）。
+- [x] **Step 3:** 更新 `engine/runtime/render/cache.rs`（新增 `try_shared_mesh` 返回 `Option`）与 `queue.rs` / `forward.rs` / `setup.rs` / `pipeline.rs`（`ViewQueue::meshes` 改为 `Vec<Option<PreparedMesh>>`，未就绪 Mesh 跳过收集、阴影投射与前向绘制）。
+- [x] **Step 4:** 升级 `engine/runtime/platform/http_server.rs`：支持 `bind_addr(host, port)`、`HttpRequest` / `HttpResponse` 通用路由处理器（`GET`/`HEAD`/`POST`/`PUT`/`DELETE`、自定义响应头/ETag/Cache-Control）、基于请求实际 `Host` 的跨机同源校验。
+- [x] **Step 5:** 运行 `cargo test -p falx-runtime`，验证全部单元测试与渲染管线回归测试通过（GREEN）。
+- [x] **Step 6:** Git checkpoint via `git-workflow`（仅提交 Task 2 文件）；记录 commit hash + subject。
 
 ### Task 3: 实现独立 Web 发布服务端 `falx-web-server` 与 `falx-cli` 单项目后端 Server 及新 Web 导出
 

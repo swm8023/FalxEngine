@@ -952,4 +952,52 @@ mod tests {
         assert_eq!(renderer.last_render_pass_group_count(), 6);
         assert!(renderer.last_render_pass_group_count() > normal_rp_count);
     }
+
+    #[test]
+    fn unloaded_mesh_is_skipped_until_upserted() {
+        let lib = test_shader_library();
+        let mut dev = FakeDevice::default_wgpu_like();
+        let mut renderer = PbrRenderer::default();
+        let pending_mesh_uid = AssetUid::deterministic("test", "/assets/meshes/pending_chair");
+
+        let mut pass = make_test_pass(1, 300, false, false);
+        pass.objects[0].mesh = pass.assets.mesh_handle(pending_mesh_uid);
+        let frame_missing = Frame {
+            number: 1,
+            pbr_passes: vec![pass.clone()],
+        };
+        assert!(
+            renderer
+                .draw(&mut dev, PbrShaders::web(&lib), &frame_missing)
+                .unwrap()
+        );
+        // Must not upload fallback cube for an unloaded custom mesh handle.
+        assert!(
+            renderer
+                .cache
+                .try_shared_mesh(&dev, &pass.assets, pass.objects[0].mesh)
+                .unwrap()
+                .is_none()
+        );
+
+        // Once the mesh arrives asynchronously, the next frame resolves and renders it.
+        pass.assets
+            .upsert_mesh(pending_mesh_uid, Arc::new(crate::scene::assets::fallback_cube_mesh()));
+        let frame_ready = Frame {
+            number: 2,
+            pbr_passes: vec![pass.clone()],
+        };
+        assert!(
+            renderer
+                .draw(&mut dev, PbrShaders::web(&lib), &frame_ready)
+                .unwrap()
+        );
+        assert!(
+            renderer
+                .cache
+                .try_shared_mesh(&dev, &pass.assets, pass.objects[0].mesh)
+                .unwrap()
+                .is_some()
+        );
+    }
 }
