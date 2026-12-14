@@ -268,9 +268,18 @@
 .rg-dag-edge.raw .rg-dag-edge-line { stroke: #38bdf8; }
 .rg-dag-edge.war .rg-dag-edge-line { stroke: #f59e0b; stroke-dasharray: 4 3; }
 .rg-dag-edge.waw .rg-dag-edge-line { stroke: #f43f5e; stroke-dasharray: 2 2; }
+.rg-dag-edge.culled .rg-dag-edge-line {
+  stroke: #64748b;
+  stroke-dasharray: 3 3;
+  opacity: 0.45;
+}
 .rg-dag-edge.hi .rg-dag-edge-line,
 .rg-dag-edge.selected .rg-dag-edge-line {
   stroke-width: 2.8;
+}
+.rg-dag-edge.culled.hi .rg-dag-edge-line,
+.rg-dag-edge.culled.selected .rg-dag-edge-line {
+  opacity: 0.9;
 }
 .rg-dag-edge.dim {
   opacity: 0.16;
@@ -517,8 +526,12 @@
   border-bottom-color: rgba(148, 163, 184, 0.5);
 }
 .rg-pass-th.culled .rg-pass-slant {
-  opacity: 0.48;
+  opacity: 0.5;
   font-style: italic;
+}
+.rg-pass-th.culled .rg-pass-name {
+  color: var(--text-muted);
+  text-decoration: line-through;
 }
 .rg-pass-th.dim .rg-pass-slant {
   opacity: 0.28;
@@ -607,12 +620,29 @@
   color: #fbbf24;
   border-bottom-color: rgba(245, 158, 11, 0.65);
 }
+.rg-rp-span.culled {
+  background-color: var(--surface-1);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(100, 116, 139, 0.1),
+    rgba(100, 116, 139, 0.1) 3px,
+    transparent 3px,
+    transparent 6px
+  );
+  color: var(--text-muted);
+  opacity: 0.7;
+}
 
 .rg-res-tr {
   transition: opacity 100ms ease;
 }
 .rg-res-tr.culled {
-  opacity: 0.45;
+  opacity: 0.52;
+}
+.rg-res-tr.culled .rg-res-name {
+  color: var(--text-muted);
+  font-style: italic;
+  text-decoration: line-through;
 }
 .rg-res-tr.dim {
   opacity: 0.28;
@@ -708,6 +738,19 @@
 .rg-cell.rp-boundary {
   border-left: 1px solid rgba(148, 163, 184, 0.18);
 }
+.rg-cell.culled-col {
+  background-color: rgba(15, 23, 42, 0.24);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(100, 116, 139, 0.08),
+    rgba(100, 116, 139, 0.08) 3px,
+    transparent 3px,
+    transparent 6px
+  );
+}
+.rg-cell.culled-col .rg-life-track {
+  opacity: 0.55;
+}
 .rg-cell.col-selected { background: rgba(59, 130, 246, 0.1); }
 .rg-cell.col-read { background: rgba(37, 99, 235, 0.14); }
 .rg-cell.col-write { background: rgba(234, 88, 12, 0.14); }
@@ -763,6 +806,12 @@
 .rg-cell-badge.mode-0 { background: #1d4ed8; color: #eff6ff; }
 .rg-cell-badge.mode-1 { background: #c2410c; color: #fff7ed; }
 .rg-cell-badge.mode-2 { background: #7e22ce; color: #faf5ff; }
+.rg-cell.culled-col .rg-cell-badge,
+.rg-res-tr.culled .rg-cell-badge {
+  background: rgba(100, 116, 139, 0.28);
+  color: #94a3b8;
+  border: 1px dashed rgba(148, 163, 184, 0.45);
+}
 
 .rg-barrier-dot {
   position: absolute;
