@@ -1,7 +1,7 @@
 use crate::ibl::cook_hdri_to_ibl;
 use crate::import_gltf::{builtin_cube_mesh, builtin_plane_mesh, builtin_sphere_mesh, import_gltf};
 use crate::import_texture::cook_texture_2d;
-use crate::meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta};
+use crate::meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta, TextureType};
 use crate::project::{AnimationToml, MaterialToml, SceneToml};
 use crate::registry::{AssetRecord, AssetRegistry};
 use falx_runtime::{
@@ -13,8 +13,8 @@ use falx_runtime::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-// Mesh imports now retain glTF TEXCOORD_1 and BLEND materials.
-pub const COOKER_VERSION: u32 = 2;
+// Embedded glTF textures now use material slots to choose a preset.
+pub const COOKER_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CookStats {
@@ -259,7 +259,26 @@ impl<'a> LazyCooker<'a> {
                                 record.source_file
                             ))
                         })?;
-                        let tex_meta = TextureMeta::default_for_name(&img.name);
+                        let materials = &imported.materials;
+                        let index = Some(sub_index);
+                        let usage = if materials.iter().any(|m| m.normal_image == index) {
+                            TextureType::Normal
+                        } else if materials
+                            .iter()
+                            .any(|m| m.metallic_roughness_image == index)
+                        {
+                            TextureType::Masks
+                        } else if materials
+                            .iter()
+                            .any(|m| m.base_color_image == index || m.emissive_image == index)
+                        {
+                            TextureType::Color
+                        } else if materials.iter().any(|m| m.occlusion_image == index) {
+                            TextureType::Grayscale
+                        } else {
+                            TextureType::infer(&img.name)
+                        };
+                        let tex_meta = TextureMeta::for_type(usage);
                         let ext_hint = if img.mime_type.contains("jpeg") {
                             format!("{}.jpg", img.name)
                         } else {

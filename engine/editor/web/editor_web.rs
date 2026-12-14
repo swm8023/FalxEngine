@@ -938,6 +938,10 @@ pub fn editor_update_texture_meta(uid_str: String, platform_str: String) -> i32 
         })?;
         if platform == CookPlatform::Web {
             runtime::hot_swap_asset(uid, &cooked);
+        } else if LOADED_ASSET_KEYS.with(|keys| keys.borrow().contains_key(&uid)) {
+            // A type or common setting edited in PC/Android preview can also
+            // change the Web texture used by the live scene.
+            sync_main_preview()?;
         }
         Ok(())
     })();

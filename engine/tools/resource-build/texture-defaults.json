@@ -1,0 +1,12 @@
+{
+  "types": {
+    "color": {"color_space": "srgb", "generate_mips": true, "max_size": 2048, "pc": "bc7_rgba_unorm", "web": "bc3_rgba_unorm", "android": "astc4x4_unorm"},
+    "normal": {"color_space": "linear", "generate_mips": true, "max_size": 2048, "pc": "bc5_rg_unorm", "web": "bc5_rg_unorm", "android": "astc4x4_unorm"},
+    "masks": {"color_space": "linear", "generate_mips": true, "max_size": 2048, "pc": "bc7_rgba_unorm", "web": "bc3_rgba_unorm", "android": "astc4x4_unorm"},
+    "grayscale": {"color_space": "linear", "generate_mips": true, "max_size": 2048, "pc": "bc4_r_unorm", "web": "bc4_r_unorm", "android": "astc4x4_unorm"},
+    "height": {"color_space": "linear", "generate_mips": true, "max_size": 2048, "pc": "bc4_r_unorm", "web": "bc4_r_unorm", "android": "astc4x4_unorm"},
+    "lightmap": {"color_space": "linear", "generate_mips": false, "max_size": 4096, "pc": "rgba8_unorm", "web": "rgba8_unorm", "android": "astc4x4_unorm"},
+    "ui": {"color_space": "srgb", "generate_mips": false, "max_size": 2048, "pc": "rgba8_unorm", "web": "rgba8_unorm", "android": "rgba8_unorm"}
+  },
+  "packed_detail": {"pc": "rgba8_unorm", "web": "rgba8_unorm", "android": "astc4x4_unorm"}
+}

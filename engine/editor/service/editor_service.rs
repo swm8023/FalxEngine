@@ -1215,7 +1215,7 @@ mod tests {
             asset_ops::inspect_texture(&mut editor.project, tex_uid, CookPlatform::Pc, 0).unwrap();
         assert_eq!(insp.cooked_format, CookedPixelFormat::Bc7RgbaUnormSrgb);
         let mut new_meta = insp.meta;
-        new_meta.platforms.get_mut("pc").unwrap().format = CookedPixelFormat::Bc3RgbaUnormSrgb;
+        new_meta.platforms.entry("pc".into()).or_default().format = Some(CookedPixelFormat::Bc3RgbaUnormSrgb);
         let recooked = editor
             .update_texture_meta(tex_uid, new_meta, CookPlatform::Pc)
             .unwrap();

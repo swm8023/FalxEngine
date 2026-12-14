@@ -7,13 +7,11 @@ this directory still use the original UE materials and paper prop.
 import math
 import shutil
 import tomllib
-from pathlib import Path
 
 import numpy as np
-from PIL import Image
 from ue_import_office import fields, uid
 from ue_office_mesh import glb
-from ue_scene_materials import texture_meta
+from ue_scene_materials import write_texture_meta
 
 PAINTINGS = {
     "MI_WYZY_Decoration_painting_01_e": ("promenade", [0.598, 0.68, 0.75]),
@@ -75,22 +73,9 @@ def install(assets, folder):
         path = assets / "textures" / source.name
         if source.resolve() != path.resolve():
             shutil.copyfile(source, path)
-        if key not in ("walnut", "calf", "wool", "catspaw"):
-            meta = texture_meta(uid("detail/" + key), srgb=True)
-            Path(str(path) + ".meta").write_text(meta, encoding="utf8")
-            continue
-        # These four height scans are packed into linear detail layers by the cooker.
-        with Image.open(source) as scan:
-            texture = {
-                "color_space": "linear",
-                "generate_mips": True,
-                "max_size": max(scan.size),
-                "detail_from_height": True,
-            }
-        meta = fields({"uid": uid("detail/" + key), "importer_version": 1, "kind": "texture"})
-        meta += "\n[texture]\n" + fields(texture)
-        meta += '\n[texture.platforms.android]\nformat = "astc4x4_unorm"\n'
-        Path(str(path) + ".meta").write_text(meta, encoding="utf8")
+        micro = key in ("walnut", "calf", "wool", "catspaw")
+        write_texture_meta(path, uid("detail/" + key), "height" if micro else "color",
+                           detail_from_height=micro)
 
 
 def layer(name):

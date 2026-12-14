@@ -1,5 +1,5 @@
 use crate::import_gltf::import_gltf;
-use crate::meta::{AssetMeta, MetaKind, SubAssetMeta};
+use crate::meta::{AssetMeta, MetaKind, SubAssetMeta, TextureMeta, TextureType};
 use crate::project::{AnimationToml, MaterialToml, SceneToml, ShaderUidHeader};
 use falx_runtime::{
     fileloader::uid::{AssetIndex, AssetUid, PackagePath, ResourceKind, builtin_uids},
@@ -152,12 +152,16 @@ pub fn scan_workspace(
     registry.register_builtins()?;
     let mut created_metas = Vec::new();
 
-    let asset_paths: Vec<String> = files
+    let mut asset_paths: Vec<String> = files
         .keys()
         .filter(|p| p.starts_with("assets/") && !p.ends_with(".meta") && !is_hidden_path(p))
         .cloned()
         .collect();
 
+    // Gather usage before creating any missing texture sidecars. Explicit
+    // types in existing sidecars always win, including after a move.
+    asset_paths.sort_by_cached_key(|p| !p.to_ascii_lowercase().ends_with(".toml"));
+    let mut usages = BTreeMap::new();
     for rel_path in asset_paths {
         let lower = rel_path.to_ascii_lowercase();
         if lower.ends_with(".wesl") || lower.ends_with(".bin") {
@@ -169,6 +173,13 @@ pub fn scan_workspace(
 
         if lower.ends_with(".scene.toml") {
             let scene = SceneToml::parse(&rel_path, source_bytes)?;
+            for lightmap in scene
+                .entities
+                .iter()
+                .filter_map(|e| e.mesh_renderer.as_ref()?.lightmap.as_ref())
+            {
+                usages.insert(lightmap.texture, TextureType::Lightmap);
+            }
             let pkg = source_to_package_path(&rel_path, ".scene.toml")?;
             registry.insert(AssetRecord {
                 uid: scene.uid,
@@ -183,6 +194,21 @@ pub fn scan_workspace(
             })?;
         } else if lower.ends_with(".material.toml") {
             let mat = MaterialToml::parse(&rel_path, source_bytes)?;
+            for (uid, usage) in [
+                (mat.normal_texture, TextureType::Normal),
+                (mat.metallic_roughness_texture, TextureType::Masks),
+                (mat.base_color_texture, TextureType::Color),
+                (mat.emissive_texture, TextureType::Color),
+                (mat.occlusion_texture, TextureType::Grayscale),
+            ] {
+                if let Some(uid) = uid {
+                    // A packed ORM can be referenced by both MR and AO.
+                    let existing = usages.entry(uid).or_insert(usage);
+                    if *existing == TextureType::Grayscale {
+                        *existing = usage;
+                    }
+                }
+            }
             let pkg = source_to_package_path(&rel_path, ".material.toml")?;
             registry.insert(AssetRecord {
                 uid: mat.uid,
@@ -238,7 +264,13 @@ pub fn scan_workspace(
                 let uid =
                     AssetUid::deterministic("falx.asset", &format!("{rel_path}:{source_hash}"));
                 let generated = match meta_kind {
-                    MetaKind::Texture => AssetMeta::new_texture(uid, &rel_path),
+                    MetaKind::Texture => {
+                        let mut meta = AssetMeta::new_texture(uid, &rel_path);
+                        if let Some(&usage) = usages.get(&uid) {
+                            meta.texture = Some(TextureMeta::for_type(usage));
+                        }
+                        meta
+                    }
                     MetaKind::Hdri => AssetMeta::new_hdri(uid),
                     MetaKind::Model => {
                         let imported =

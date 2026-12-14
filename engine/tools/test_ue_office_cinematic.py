@@ -262,8 +262,7 @@ class CinematicTests(unittest.TestCase):
             self.assertAlmostEqual(a["3"]["scale"], 2.0, places=3)
             self.assertAlmostEqual(a["4"]["scale"], 36.0, places=3)
             meta = tomllib.loads((root / "textures/room_gi.png.meta").read_text())
-            self.assertEqual(meta["texture"]["color_space"], "linear")
-            self.assertFalse(meta["texture"]["generate_mips"])
+            self.assertEqual(meta["texture"], {"texture_type": "lightmap"})
             with Image.open(root / "textures/room_gi.png") as im:
                 self.assertEqual(im.getpixel((3, 3)), (255, 255, 255))
                 self.assertEqual(im.getpixel((20, 4)), (255, 255, 255))

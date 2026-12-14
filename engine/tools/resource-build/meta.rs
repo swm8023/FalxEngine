@@ -50,151 +50,262 @@ pub enum ColorSpace {
     Linear,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TexturePlatformRule {
-    pub format: CookedPixelFormat,
-    #[serde(default)]
-    pub max_size: Option<u32>,
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum TextureType {
+    Color,
+    Normal,
+    Masks,
+    Grayscale,
+    Height,
+    Lightmap,
+    Ui,
+    Custom,
+    // Only used while reading pre-TextureType sidecars.
+    #[default]
+    #[serde(skip)]
+    Legacy,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TextureMeta {
-    pub color_space: ColorSpace,
-    #[serde(default = "default_true")]
-    pub generate_mips: bool,
-    /// Convert the source luminance to a tileable packed detail layer before mip generation.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub detail_from_height: bool,
-    #[serde(default = "default_max_size")]
-    pub max_size: u32,
-    #[serde(default)]
-    pub sampler: SamplerConfig,
-    #[serde(default)]
-    pub platforms: BTreeMap<String, TexturePlatformRule>,
+impl TextureType {
+    pub fn infer(path: &str) -> Self {
+        let lower = path.to_ascii_lowercase();
+        let file = lower
+            .trim_end_matches(".meta")
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+        let tokens: Vec<_> = stem.split(['_', '-', '.']).collect();
+        let has = |keys: &[&str]| tokens.iter().any(|s| keys.contains(s));
+        if has(&["normal", "normalmap", "nrm", "n", "nr", "nrh"]) || stem.ends_with("normal") {
+            Self::Normal
+        } else if has(&["lightmap", "gi"]) {
+            Self::Lightmap
+        } else if has(&["height", "displacement", "bump"]) {
+            Self::Height
+        } else if has(&[
+            "orm",
+            "mra",
+            "mrao",
+            "arm",
+            "mr",
+            "m",
+            "mask",
+            "masks",
+            "metallicroughness",
+        ]) {
+            Self::Masks
+        } else if has(&[
+            "ao",
+            "occlusion",
+            "roughness",
+            "rough",
+            "metallic",
+            "metal",
+            "gray",
+            "grayscale",
+        ]) {
+            Self::Grayscale
+        } else if lower.split('/').any(|s| s == "ui") || has(&["ui"]) {
+            Self::Ui
+        } else {
+            Self::Color
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TextureDefaults {
+    color_space: ColorSpace,
+    generate_mips: bool,
+    max_size: u32,
+    #[serde(flatten)]
+    formats: PlatformFormats,
+}
+
+#[derive(Deserialize)]
+struct TexturePresets {
+    types: BTreeMap<TextureType, TextureDefaults>,
+    packed_detail: PlatformFormats,
+}
+
+#[derive(Deserialize)]
+struct PlatformFormats {
+    pc: CookedPixelFormat,
+    web: CookedPixelFormat,
+    android: CookedPixelFormat,
+}
+
+// The inspector and cooker read the same presets. Formats are stored as
+// linear variants and combined with the resolved color space below.
+static PRESETS: std::sync::LazyLock<TexturePresets> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("texture-defaults.json")).expect("invalid texture defaults")
+});
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TexturePlatformRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<CookedPixelFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<u32>,
 }
 
 fn default_true() -> bool {
     true
 }
-fn default_max_size() -> u32 {
-    2048
+fn default_sampler(sampler: &SamplerConfig) -> bool {
+    *sampler == SamplerConfig::default()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TextureMeta {
+    #[serde(default)]
+    pub texture_type: TextureType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_space: Option<ColorSpace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate_mips: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detail_from_height: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "default_sampler")]
+    pub sampler: SamplerConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub platforms: BTreeMap<String, TexturePlatformRule>,
 }
 
 impl TextureMeta {
-    fn is_normal_name(lower: &str) -> bool {
-        lower.contains("normal") || lower.contains("_nrm") || lower.contains("_n.")
-    }
-
     pub fn default_for_name(file_name: &str) -> Self {
-        let lower = file_name.to_ascii_lowercase();
-        let is_normal = Self::is_normal_name(&lower);
-        let is_linear = is_normal
-            || lower.contains("rough")
-            || lower.contains("metal")
-            || lower.contains("_mr")
-            || lower.contains("_orm")
-            || lower.contains("ao")
-            || lower.contains("occl");
-        let color_space = if is_linear {
-            ColorSpace::Linear
-        } else {
-            ColorSpace::Srgb
-        };
+        Self::for_type(TextureType::infer(file_name))
+    }
+
+    pub fn for_type(texture_type: TextureType) -> Self {
         Self {
-            color_space,
-            generate_mips: true,
+            texture_type,
+            color_space: None,
+            generate_mips: None,
             detail_from_height: false,
-            max_size: default_max_size(),
+            max_size: None,
             sampler: SamplerConfig::default(),
-            platforms: Self::default_platforms(color_space, is_normal),
+            platforms: BTreeMap::new(),
         }
     }
 
-    fn default_platforms(
-        color_space: ColorSpace,
-        is_normal: bool,
-    ) -> BTreeMap<String, TexturePlatformRule> {
-        let mut platforms = BTreeMap::new();
-        if is_normal {
-            platforms.insert(
-                "pc".into(),
-                TexturePlatformRule {
-                    format: CookedPixelFormat::Bc5RgUnorm,
-                    max_size: None,
-                },
-            );
-            platforms.insert(
-                "android".into(),
-                TexturePlatformRule {
-                    format: CookedPixelFormat::Astc4x4Unorm,
-                    max_size: None,
-                },
-            );
-            platforms.insert(
-                "web".into(),
-                TexturePlatformRule {
-                    format: CookedPixelFormat::Bc5RgUnorm,
-                    max_size: None,
-                },
-            );
-        } else if color_space == ColorSpace::Srgb {
-            platforms.insert(
-                "pc".into(),
-                TexturePlatformRule {
-                    format: CookedPixelFormat::Bc7RgbaUnormSrgb,
-                    max_size: None,
-                },
-            );
-            platforms.insert(
-                "android".into(),
-                TexturePlatformRule {
-                    format: CookedPixelFormat::Astc4x4UnormSrgb,
-                    max_size: None,
-                },
-            );
-            platforms.insert(
-                "web".into(),
-                TexturePlatformRule {
-                    format: CookedPixelFormat::Bc3RgbaUnormSrgb,
-                    max_size: None,
-                },
-            );
-        } else {
-            platforms.insert(
-                "pc".into(),
-                TexturePlatformRule {
-                    format: CookedPixelFormat::Bc7RgbaUnorm,
-                    max_size: None,
-                },
-            );
-            platforms.insert(
-                "android".into(),
-                TexturePlatformRule {
-                    format: CookedPixelFormat::Astc4x4Unorm,
-                    max_size: None,
-                },
-            );
-            platforms.insert(
-                "web".into(),
-                TexturePlatformRule {
-                    format: CookedPixelFormat::Bc3RgbaUnorm,
-                    max_size: None,
-                },
-            );
-        }
-        platforms
+    fn defaults(&self) -> &TextureDefaults {
+        PRESETS
+            .types
+            .get(&self.texture_type)
+            .unwrap_or(&PRESETS.types[&TextureType::Color])
+    }
+
+    pub fn effective_color_space(&self) -> ColorSpace {
+        self.color_space.unwrap_or_else(|| {
+            if self.detail_from_height {
+                ColorSpace::Linear
+            } else {
+                self.defaults().color_space
+            }
+        })
+    }
+
+    pub fn effective_mips(&self) -> bool {
+        self.generate_mips.unwrap_or(self.defaults().generate_mips)
     }
 
     pub fn effective_rule(&self, platform: CookPlatform) -> (CookedPixelFormat, u32) {
-        if let Some(rule) = self.platforms.get(platform.as_str()) {
-            (rule.format, rule.max_size.unwrap_or(self.max_size))
-        } else {
-            let fallback = match self.color_space {
-                ColorSpace::Srgb => CookedPixelFormat::Rgba8UnormSrgb,
-                ColorSpace::Linear => CookedPixelFormat::Rgba8Unorm,
+        use CookedPixelFormat::*;
+        let rule = self.platforms.get(platform.as_str());
+        let cs = self.effective_color_space();
+        let format = rule.and_then(|r| r.format).unwrap_or_else(|| {
+            // Detail packing stores independent slopes and luminance in RGB.
+            let d = if self.detail_from_height {
+                &PRESETS.packed_detail
+            } else {
+                &self.defaults().formats
             };
-            (fallback, self.max_size)
+            let format = match platform {
+                CookPlatform::Pc => d.pc,
+                CookPlatform::Android => d.android,
+                CookPlatform::Web => d.web,
+            };
+            if cs == ColorSpace::Srgb && matches!(format, Bc4RUnorm | Bc5RgUnorm) {
+                Rgba8UnormSrgb
+            } else {
+                format
+            }
+        });
+        let size = rule
+            .and_then(|r| r.max_size)
+            .or(self.max_size)
+            .unwrap_or(self.defaults().max_size);
+        (align_format_color_space(format, cs), size)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        use CookedPixelFormat::*;
+        ensure(
+            self.texture_type != TextureType::Legacy,
+            "missing texture_type",
+        )?;
+        let cs = self.effective_color_space();
+        if self.texture_type == TextureType::Custom {
+            ensure(
+                self.color_space.is_some()
+                    && self.max_size.is_some()
+                    && self.generate_mips.is_some()
+                    && ["pc", "web", "android"]
+                        .iter()
+                        .all(|p| self.platforms.get(*p).and_then(|r| r.format).is_some()),
+                "custom requires color_space, max_size, generate_mips and formats for PC, Web and Android",
+            )?;
         }
+        ensure(
+            !self.detail_from_height || cs == ColorSpace::Linear,
+            "height detail requires linear color",
+        )?;
+        for rule in self.platforms.values() {
+            ensure(
+                rule.format != Some(Rgba16Float),
+                "RGBA16F requires an HDR source",
+            )?;
+            if matches!(rule.format, Some(Bc4RUnorm | Bc5RgUnorm)) {
+                ensure(
+                    cs == ColorSpace::Linear && !self.detail_from_height,
+                    "BC4 and BC5 require linear data without packed height detail",
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn align_format_color_space(fmt: CookedPixelFormat, cs: ColorSpace) -> CookedPixelFormat {
+    match (fmt, cs) {
+        (CookedPixelFormat::Rgba8Unorm, ColorSpace::Srgb) => CookedPixelFormat::Rgba8UnormSrgb,
+        (CookedPixelFormat::Rgba8UnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Rgba8Unorm,
+        (CookedPixelFormat::Bc1RgbaUnorm, ColorSpace::Srgb) => CookedPixelFormat::Bc1RgbaUnormSrgb,
+        (CookedPixelFormat::Bc1RgbaUnormSrgb, ColorSpace::Linear) => {
+            CookedPixelFormat::Bc1RgbaUnorm
+        }
+        (CookedPixelFormat::Bc3RgbaUnorm, ColorSpace::Srgb) => CookedPixelFormat::Bc3RgbaUnormSrgb,
+        (CookedPixelFormat::Bc3RgbaUnormSrgb, ColorSpace::Linear) => {
+            CookedPixelFormat::Bc3RgbaUnorm
+        }
+        (CookedPixelFormat::Bc7RgbaUnorm, ColorSpace::Srgb) => CookedPixelFormat::Bc7RgbaUnormSrgb,
+        (CookedPixelFormat::Bc7RgbaUnormSrgb, ColorSpace::Linear) => {
+            CookedPixelFormat::Bc7RgbaUnorm
+        }
+        (CookedPixelFormat::Astc4x4Unorm, ColorSpace::Srgb) => CookedPixelFormat::Astc4x4UnormSrgb,
+        (CookedPixelFormat::Astc4x4UnormSrgb, ColorSpace::Linear) => {
+            CookedPixelFormat::Astc4x4Unorm
+        }
+        (CookedPixelFormat::Astc6x6Unorm, ColorSpace::Srgb) => CookedPixelFormat::Astc6x6UnormSrgb,
+        (CookedPixelFormat::Astc6x6UnormSrgb, ColorSpace::Linear) => {
+            CookedPixelFormat::Astc6x6Unorm
+        }
+        (other, _) => other,
     }
 }
 
@@ -339,15 +450,17 @@ impl AssetMeta {
         let text = std::str::from_utf8(bytes).map_err(|e| Error(format!("{path}: {e}")))?;
         let mut meta: Self = toml::from_str(text).map_err(|e| Error(format!("{path}: {e}")))?;
         ensure(!meta.uid.is_nil(), &format!("{path}: uid cannot be nil"))?;
-        // A source importer may know the color space and UID but leave all
-        // platform choices to Falx. Preserve explicit and partial platform maps.
-        if let Some(texture) = &mut meta.texture
-            && texture.platforms.is_empty()
-        {
-            let normal = texture.color_space == ColorSpace::Linear
-                && !texture.detail_from_height
-                && TextureMeta::is_normal_name(&path.to_ascii_lowercase());
-            texture.platforms = TextureMeta::default_platforms(texture.color_space, normal);
+        if let Some(texture) = &mut meta.texture {
+            if texture.texture_type == TextureType::Legacy {
+                texture.texture_type = if texture.detail_from_height {
+                    TextureType::Height
+                } else {
+                    TextureType::infer(path)
+                };
+            }
+            texture
+                .validate()
+                .map_err(|e| Error(format!("{path}: {e}")))?;
         }
         Ok(meta)
     }
@@ -368,8 +481,9 @@ impl AssetMeta {
             MetaKind::Texture => {
                 if let Some(t) = &self.texture {
                     let (fmt, max_size) = t.effective_rule(platform);
-                    buf.push(t.color_space as u8);
-                    buf.push(u8::from(t.generate_mips));
+                    buf.push(t.texture_type as u8);
+                    buf.push(t.effective_color_space() as u8);
+                    buf.push(u8::from(t.effective_mips()));
                     buf.extend_from_slice(&max_size.to_le_bytes());
                     buf.push(fmt as u8);
                     buf.push(t.sampler.wrap_u as u8);

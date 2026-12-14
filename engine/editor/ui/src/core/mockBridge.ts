@@ -1,3 +1,4 @@
+import { textureSettings } from "./textureSettings";
 import type { EngineBridge, HttpOpenOptions } from "./engineBridge";
 import {
   RgCaptureMode,
@@ -622,27 +623,20 @@ export class MockEngineBridge implements EngineBridge {
 
   inspectTexture(uid: string, platform: string, mipLevel: number): TextureInspection {
     const a = this.assets.find((x) => x.uid === uid);
-    const meta = this.texMetas.get(uid) || {
-      color_space: "srgb",
-      generate_mips: true,
-      max_size: 2048,
-      sampler: {},
-      platforms: {
-        pc: { format: "bc7_rgba_unorm_srgb", max_size: null },
-        android: { format: "astc4x4_unorm_srgb", max_size: null },
-        web: { format: "rgba8_unorm_srgb", max_size: null },
-      },
+    const meta: TextureMetaData = this.texMetas.get(uid) ?? {
+      texture_type: a?.packagePath.includes("normal") ? "normal" : a?.packagePath.includes("mr") ? "masks" : "color",
     };
+    const settings = textureSettings(meta);
     const dim = Math.max(16, 128 >> Math.min(3, mipLevel));
     const style = a?.packagePath.includes("normal") ? "stone_normal" : a?.packagePath.includes("mr") ? "stone_mr" : a?.packagePath.includes("emissive") ? "emissive" : "stone_albedo";
-    const fmt = platform === "pc" ? meta.platforms.pc?.format || "bc7_rgba_unorm_srgb" : platform === "android" ? meta.platforms.android?.format || "astc4x4_unorm_srgb" : meta.platforms.web?.format || "rgba8_unorm_srgb";
+    const fmt = settings.format(platform === "pc" || platform === "android" ? platform : "web");
     return {
       uid,
       package_path: a?.packagePath || "/assets/textures/unknown",
       source_file: a?.sourceFile || "",
       width: 512,
       height: 512,
-      mip_count: 4,
+      mip_count: (meta.generate_mips ?? settings.defaults.generate_mips) ? 4 : 1,
       cooked_format: fmt,
       compressed_bytes: platform === "web" ? 1048576 : 349525,
       meta,

@@ -503,19 +503,10 @@ def filter_chart(rgb):
     return accum / total
 
 
-def write_texture(path, image, uid, size, srgb=False):
+def write_texture(path, image, uid, texture_type):
     path.parent.mkdir(exist_ok=True, parents=True)
     image.save(path, compress_level=3)
-    if srgb:
-        Path(str(path) + ".meta").write_text(materials.texture_meta(uid, srgb=True), encoding="utf8")
-        return
-    # Irradiance charts encode linear light and have their own atlas dimensions.
-    meta = office.fields({"uid": uid, "importer_version": 1, "kind": "texture"})
-    meta += "\n[texture]\n" + office.fields(
-        {"color_space": "linear", "generate_mips": False, "max_size": size}
-    )
-    meta += '\n[texture.platforms.android]\nformat = "astc4x4_unorm"\n'
-    Path(str(path) + ".meta").write_text(meta, encoding="utf8")
+    materials.write_texture_meta(path, uid, texture_type)
 
 
 def irradiance(src, assets, *, layer=0):
@@ -576,7 +567,7 @@ def irradiance(src, assets, *, layer=0):
                 "scale": peak**2,
             }
         path = assets / "textures" / f"room_gi{suffix}.png"
-        write_texture(path, Image.fromarray(pixels), uid, tile)
+        write_texture(path, Image.fromarray(pixels), uid, "lightmap")
     if charts.keys() != layout.keys():
         raise ValueError("Not all irradiance receivers were placed")
     return charts

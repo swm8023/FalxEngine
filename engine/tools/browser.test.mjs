@@ -248,6 +248,19 @@ test("directory editor workbench, asset editors, persistence, and WebGPU/DX12 ex
     await page.locator("#texture-editor-view").waitFor({ state: "visible", timeout: 10000 });
     await page.locator("#tex-platform").selectOption("pc");
     await page.waitForFunction(() => /bc7/i.test(document.querySelector("#tex-stats").textContent));
+    assert.equal(await page.locator("#tm-type").inputValue(), "color");
+    await page.locator("#tm-type").selectOption("normal");
+    assert.match(await page.locator("#tm-web option:checked").textContent(), /Default.*BC5/);
+    await page.locator("#tm-web").selectOption("rgba8_unorm");
+    await page.locator("#tm-apply").click();
+    await page.waitForFunction(() => /bc5/i.test(document.querySelector("#tex-stats").textContent));
+    assert.equal(await page.locator("#tm-pc").inputValue(), "");
+    assert.equal(await page.locator("#tm-web").inputValue(), "rgba8_unorm");
+    await page.locator("#tm-type").selectOption("custom");
+    assert.equal(await page.locator("#tm-pc").inputValue(), "bc5_rg_unorm");
+    await page.locator("#tm-reset").click();
+    await page.locator("#tm-apply").click();
+    await page.waitForFunction(() => /bc7/i.test(document.querySelector("#tex-stats").textContent));
     await page.locator("#tex-channel").selectOption("r");
     await page.locator("#tex-channel").selectOption("rgba");
 
