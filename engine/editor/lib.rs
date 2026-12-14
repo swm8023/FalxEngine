@@ -3,6 +3,8 @@ pub mod asset_ops;
 pub mod project;
 #[path = "service/editor_service.rs"]
 pub mod service;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod viewport;
 #[cfg(target_arch = "wasm32")]
 #[path = "web/editor_web.rs"]
 mod web;

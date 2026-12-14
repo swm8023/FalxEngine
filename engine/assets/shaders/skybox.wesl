@@ -28,7 +28,8 @@ fn vertex_main(@builtin(vertex_index) vertex: u32) -> VertexOutput {
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let world_far = sky.inv_view_projection * vec4<f32>(input.ndc, 1.0, 1.0);
-    let dir = normalize(world_far.xyz / max(abs(world_far.w), 0.0001) - sky.eye.xyz);
+    let dir = normalize(select(world_far.xyz / max(abs(world_far.w), 0.0001) - sky.eye.xyz,
+                               sky.inv_view_projection[2].xyz, sky.inv_view_projection[2].w == 0.0));
     let sampled = textureSample(skybox_map, skybox_sampler, dir).rgb * sky.params.x;
     let horizon = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
     let fallback = mix(sky.ambient_color.rgb * 0.5, sky.ambient_color.rgb * 2.0, horizon);

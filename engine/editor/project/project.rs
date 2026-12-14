@@ -149,7 +149,7 @@ impl DirectoryProject {
                     id: 3,
                     parent: None,
                     name: "MainCamera".into(),
-                    position: [0.0; 3],
+                    position: [4.2, 3.1, 6.4],
                     rotation: [0.0; 3],
                     scale: [1.0; 3],
                     visible: true,

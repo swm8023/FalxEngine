@@ -84,6 +84,8 @@ fn depth_at(p: vec2<i32>) -> f32 {
 }
 
 fn view_depth(d: f32) -> f32 {
+    // The inverse of an affine (orthographic) view-projection keeps w constant.
+    if (post.inv_vp[2].w == 0.0) { return mix(post.size.z, post.size.w, d); }
     return post.size.z * post.size.w / mix(post.size.w, post.size.z, d);
 }
 
@@ -134,7 +136,8 @@ fn post_ao(input: Screen) -> @location(0) vec4<f32> {
     let uv = (vec2<f32>(p) + 0.5) / post.size.xy;
     let center = post.inv_vp * vec4<f32>((uv - 0.5) * vec2<f32>(2.0, -2.0), d, 1.0);
     let origin = center.xyz / max(center.w, 1e-8);
-    let v = safe_unit(post.eye.xyz - origin);
+    let parallel = post.inv_vp[2].w == 0.0;
+    let v = safe_unit(select(post.eye.xyz - origin, -post.inv_vp[2].xyz, parallel));
     let grad = vec2<f32>(slope(p, vec2<i32>(1, 0), d), slope(p, vec2<i32>(0, 1), d));
     let ux = vec2<f32>(1.0 / post.size.x, 0.0);
     let uy = vec2<f32>(0.0, 1.0 / post.size.y);
@@ -184,7 +187,8 @@ fn post_ao(input: Screen) -> @location(0) vec4<f32> {
         visibility += ao_arc(horizon, proj);
     }
     // Store dz/dpixel to reject across edges without rejecting tilted surfaces.
-    let dz = grad * z * z * (1.0 / post.size.z - 1.0 / post.size.w);
+    let dz = grad * select(z * z * (1.0 / post.size.z - 1.0 / post.size.w),
+                           post.size.w - post.size.z, parallel);
     return vec4<f32>(clamp(visibility / f32(slices), 0.0, 1.0), min(z, 65504.0),
                      clamp(dz, vec2<f32>(-65504.0), vec2<f32>(65504.0)));
 }

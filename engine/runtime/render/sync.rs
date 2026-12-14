@@ -76,6 +76,7 @@ pub struct SceneDelta {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RenderCamera {
+    pub orthographic_height: Option<f32>,
     pub post_process: super::PostProcessSettings,
     pub view_key: u64,
     pub dt: f32,

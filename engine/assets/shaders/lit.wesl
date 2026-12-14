@@ -792,7 +792,11 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let base = tint * (1.-transmission);
     let surface_roughness = clamp(material.roughness * mr_sample.g + grain.z * material.detail.w, 0.04, 1.0);
 
-    let v = unit_vector(view.eye.xyz - input.world_position) * select(1., view.planar_transform.y, capture);
+    // Parallel rays use the projection's world-space depth axis, including
+    // reflected views. Perspective cameras still use the finite eye.
+    let rows = transpose(view.view_projection);
+    let ray_to_eye = select(view.eye.xyz - input.world_position, -rows[2].xyz, all(rows[3].xyz == vec3<f32>(0.)));
+    let v = unit_vector(ray_to_eye) * select(1., view.planar_transform.y, capture);
     let raw_n = unit_vector(input.normal);
     let geom_n = select(raw_n, -raw_n, (material.texture_flags & 128u) != 0u && dot(raw_n,v) < 0.0);
     let t = unit_vector(input.tangent.xyz - geom_n * dot(geom_n, input.tangent.xyz));

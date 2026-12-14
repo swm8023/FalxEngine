@@ -38,10 +38,15 @@ test("scene navigation changes the live camera only", { timeout: 90000 }, async 
       await page.waitForTimeout(200);
       await keyboard.up(key);
     };
-    await mouse.down(right);
+    const toggleFly = async active => {
+      await mouse.click(x, y, right);
+      await page.waitForFunction(locked => (document.pointerLockElement?.id === "viewport") === locked &&
+        document.querySelector("#viewport").dataset.flying === String(locked), active, { timeout: 3000 });
+    };
+    await toggleFly(true);
     await hold("w");
     const moved = await read();
-    assert.ok(moved.eye[2] < initial.eye[2], "RMB + W moves forward");
+    assert.ok(moved.eye[2] < initial.eye[2], "RMB click then W moves forward");
     assert.deepEqual(moved.document, initial.document);
     await mouse.move(x + 50, y + 20);
     const rotated = await read();
@@ -53,17 +58,19 @@ test("scene navigation changes the live camera only", { timeout: 90000 }, async 
     await page.waitForFunction(() => document.querySelector("#nav-settings")?.textContent.includes("4 m/s"));
     await keyboard.down("d");
     await page.waitForTimeout(150);
-    await mouse.up(right);
+    await toggleFly(false);
     const stopped = await read();
     await page.waitForTimeout(120);
     await keyboard.up("d");
     assert.deepEqual(await read(), stopped);
     assert.deepEqual(stopped.document, initial.document);
-    await mouse.down(right);
+    await toggleFly(true);
     await hold("q");
+    const descended = await read();
+    assert.ok(descended.eye[1] < stopped.eye[1]);
     await keyboard.press("Escape");
-    await mouse.up(right);
-    assert.deepEqual(await read(), stopped);
+    await page.waitForFunction(() => !document.pointerLockElement);
+    assert.deepEqual(await read(), descended, "Escape keeps the free camera");
     await mouse.down({ button: "middle" });
     await mouse.move(x - 15, y);
     await mouse.up({ button: "middle" });
@@ -108,7 +115,7 @@ test("scene navigation changes the live camera only", { timeout: 90000 }, async 
     assert.equal(await page.inputValue("#nav-speed"), "4");
     await page.keyboard.press("Escape");
     await mouse.move(x, y);
-    await mouse.down(right);
+    await toggleFly(true);
     await mouse.move(x, y + 20);
     assert.ok((await read()).target[1] > initial.target[1], "inverted mouse looks up");
     await keyboard.down("a");
@@ -119,7 +126,7 @@ test("scene navigation changes the live camera only", { timeout: 90000 }, async 
     await page.waitForTimeout(150);
     assert.deepEqual(await read(), blurred, "losing focus stops movement");
     await keyboard.up("a");
-    await mouse.up(right);
+    await page.waitForFunction(() => !document.pointerLockElement);
     await page.locator('.asset-card[data-kind="Material"]').first().dblclick();
     await page.waitForSelector("#material-editor-bar");
     const material = await read();

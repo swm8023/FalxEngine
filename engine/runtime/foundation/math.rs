@@ -109,19 +109,39 @@ impl CameraPose {
             && self.near > 0.
             && self.far > self.near
             && direction.length_squared() > 1e-5
-            && normalize(direction).y.abs() < 0.99999
     }
 
     /// Prepares a right-handed, Y-up camera with clip depth 0 to w.
     pub fn projection(&self, aspect: f32) -> CameraProjection {
+        self.viewport_projection(aspect, None)
+    }
+
+    /// A viewport may override perspective with a vertical span in world units.
+    /// The pose itself remains suitable for authored perspective cameras.
+    pub fn viewport_projection(&self, aspect: f32, height: Option<f32>) -> CameraProjection {
         let eye = Vec3::from_array(self.eye);
         let forward = normalize(Vec3::from_array(self.look_at) - eye);
-        let right = normalize(forward.cross(Vec3::Y));
+        let horizontal = forward.cross(Vec3::Y);
+        // Looking straight down/up has no Y-up basis. Keep +X on screen right
+        // in both views so the top and bottom grids agree along X.
+        let right = if horizontal.length_squared() < 1e-10 {
+            Vec3::X
+        } else {
+            normalize(horizontal)
+        };
         let up = right.cross(forward);
+        let projection = match height {
+            Some(h) => {
+                let y = h * 0.5;
+                let x = y * aspect;
+                directx::orthographic(-x, x, -y, y, self.near, self.far)
+            }
+            None => directx::perspective(self.fov_y, aspect, self.near, self.far),
+        };
         CameraProjection {
             eye,
             view_rotation: Mat3::from_cols(right, up, -forward).transpose(),
-            projection: directx::perspective(self.fov_y, aspect, self.near, self.far),
+            projection,
         }
     }
 
@@ -151,5 +171,41 @@ impl CameraProjection {
         let mut view = Mat4::from_mat3(self.view_rotation);
         view.w_axis = (self.view_rotation * -self.eye).extend(1.);
         self.projection * view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orthographic_views_have_parallel_rays_and_consistent_axes() {
+        for (back, right, up) in [
+            (Vec3::Y, Vec3::X, -Vec3::Z),
+            (-Vec3::Y, Vec3::X, Vec3::Z),
+            (Vec3::Z, Vec3::X, Vec3::Y),
+            (-Vec3::Z, -Vec3::X, Vec3::Y),
+            (-Vec3::X, Vec3::Z, Vec3::Y),
+            (Vec3::X, -Vec3::Z, Vec3::Y),
+        ] {
+            let eye = back * 5.;
+            let pose = CameraPose {
+                eye: eye.to_array(),
+                look_at: [0.; 3],
+                near: 1.,
+                far: 9.,
+                ..Default::default()
+            };
+            assert!(pose.valid());
+            let projection = pose.viewport_projection(2., Some(4.));
+            let corner = eye + right * 4. + up * 2.;
+            for (distance, depth) in [(1., 0.), (5., 0.5), (9., 1.)] {
+                let point = corner - back * distance;
+                let clip = Vec4::new(1., 1., depth, 1.);
+                assert!(projection.project(point).abs_diff_eq(clip, 1e-5));
+                let unprojected = projection.view_projection().inverse() * clip;
+                assert!(unprojected.truncate().abs_diff_eq(point, 1e-5));
+            }
+        }
     }
 }

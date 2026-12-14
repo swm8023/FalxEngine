@@ -353,7 +353,10 @@ impl PbrRenderer {
                         lights,
                         has_transmitting: queued.transmitting,
                         custom_vertices: queued.custom_vertices,
-                        view_proj: pass.camera.projection(aspect).view_projection(),
+                        view_proj: pass
+                            .camera
+                            .viewport_projection(aspect, pass.orthographic_height)
+                            .view_projection(),
                         prepared: ViewPreparedData {
                             shadow_update,
                             ..Default::default()
@@ -705,6 +708,7 @@ mod tests {
             },
             clear: [0.1, 0.1, 0.1, 1.0],
             camera: CameraPose::default(),
+            orthographic_height: None,
             exposure: 1.0,
             shadow_map_size: 256,
             environment: Default::default(),

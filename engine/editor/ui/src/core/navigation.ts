@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { useEditorStore } from "./editorStore";
 import { useConsoleStore } from "./consoleStore";
+import { useViewportTools } from "./viewportTools";
 import type { WasmEngineHandle } from "./projectStorage";
 
 export const speeds = [0.25, 0.5, 1, 2, 4, 8, 16];
@@ -47,15 +48,20 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
   const scene = () => editor().activeTabId === "scene";
   const enabled = () => editor().ready && !editor().loadingProject && !editor().newProjectDialogOpen && !editor().httpDialogOpen;
 
+  let pending = false;
+  let right: { x: number; y: number; time: number } | null = null;
   function finish() {
+    pending = false;
+    right = null;
+    keys.clear();
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
     if (!drag) return;
     const { id } = drag;
     drag = null;
-    if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    if (id >= 0 && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
     cancelAnimationFrame(frame);
     frame = elapsed = 0;
     velocity = [0, 0, 0];
-    keys.clear();
     useViewState.setState({ flying: false });
   }
 
@@ -95,32 +101,89 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
     if (drag && (keys.size || Math.hypot(...velocity) > 1e-4)) frame = requestAnimationFrame(tick);
   }
 
+  function perspective() {
+    if (useViewportTools.getState().projection) editor().bridge?.setProjection?.(0);
+  }
+
+  function lockFailed() {
+    if (!pending) return;
+    finish();
+    useConsoleStore.getState().push("无法锁定鼠标，请在视口内单击右键重试。", "warn");
+  }
+  function toggleFly() {
+    if (drag?.mode === "fly" || pending) return finish();
+    if (drag || !scene() || !enabled() || useViewportTools.getState().preview) return;
+    canvas.focus({ preventScroll: true });
+    pending = true;
+    try {
+      canvas.requestPointerLock()?.catch(lockFailed);
+    } catch { lockFailed(); }
+  }
+  canvas.addEventListener("falx-fly", toggleFly, { signal });
+  document.addEventListener("pointerlockerror", lockFailed, { signal });
+  function syncPointerLock() {
+    if (document.pointerLockElement !== canvas) {
+      if (drag?.mode === "fly") finish();
+      return;
+    }
+    if (drag?.mode === "fly") return;
+    if (!pending || !enabled() || !scene()) return finish();
+    pending = false;
+    perspective();
+    pose = engine.camera();
+    drag = { mode: "fly", id: -1, x: 0, y: 0, start: pose, free: useViewState.getState().free };
+    if (keys.size) {
+      last = performance.now();
+      frame = requestAnimationFrame(tick);
+    }
+    useViewState.setState({ flying: true, free: true });
+  }
+  document.addEventListener("pointerlockchange", syncPointerLock, { signal });
+
   canvas.addEventListener("contextmenu", e => e.preventDefault(), { signal });
   canvas.addEventListener("pointerdown", e => {
-    if (!enabled() || drag || !e.isPrimary || e.button > 2) return;
+    if (!enabled() || !e.isPrimary || e.button > 2 || useViewportTools.getState().preview) return;
+    if (scene() && e.button === 2 && (!drag || drag.mode === "fly")) {
+      e.preventDefault();
+      canvas.focus({ preventScroll: true });
+      right = { x: e.clientX, y: e.clientY, time: e.timeStamp };
+      return;
+    }
+    if (drag || pending) return;
     canvas.focus({ preventScroll: true });
     if (scene() && e.button === 0 && !e.altKey && e.pointerType === "mouse") return;
     e.preventDefault();
     canvas.setPointerCapture(e.pointerId);
+    const mode = scene() && e.button === 1 ? "pan" : "orbit";
+    if (scene() && mode === "orbit") perspective();
     pose = engine.camera();
-    const mode = !scene() ? "orbit" : e.button === 2 ? "fly" : e.button === 1 ? "pan" : "orbit";
     drag = { mode, id: e.pointerId, x: e.clientX, y: e.clientY, start: pose, free: useViewState.getState().free };
-    if (mode === "fly") {
-      boosted = e.shiftKey;
-      useViewState.setState({ flying: true });
-    }
+  }, { signal });
+
+  canvas.addEventListener("pointerup", e => {
+    const click = right;
+    right = null;
+    if (click && e.button === 2 && e.timeStamp - click.time < 650 &&
+        Math.hypot(e.clientX - click.x, e.clientY - click.y) <= 5) toggleFly();
   }, { signal });
 
   canvas.addEventListener("pointermove", e => {
-    if (!drag || drag.id !== e.pointerId) return;
-    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (pending && document.pointerLockElement === canvas) syncPointerLock();
+    if (right && Math.hypot(e.clientX - right.x, e.clientY - right.y) > 5) right = null;
+    if (!drag || (drag.mode !== "fly" && drag.id !== e.pointerId)) return;
+    const dx = drag.mode === "fly" ? e.movementX : e.clientX - drag.x;
+    const dy = drag.mode === "fly" ? e.movementY : e.clientY - drag.y;
     drag.x = e.clientX;
     drag.y = e.clientY;
     if (!dx && !dy) return;
-    const { yaw, pitch, right, up, distance } = axes(pose);
+    const { yaw, pitch, right: side, up, distance } = axes(pose);
     if (drag.mode === "pan") {
-      const scale = distance / Math.max(canvas.clientHeight, 1);
-      apply(shift(pose, add(scaled(right, -dx * scale), up, dy * scale)));
+      const view = useViewportTools.getState().projection;
+      const height = view ? Number(engine.exports.editor_ortho_height()) : distance;
+      const scale = height / Math.max(canvas.clientHeight, 1);
+      const horizontal: Vec = view === 1 || view === 2 ? [1, 0, 0] : side;
+      const vertical: Vec = view === 1 || view === 2 ? [0, 0, view === 1 ? -1 : 1] : up;
+      apply(shift(pose, add(scaled(horizontal, -dx * scale), vertical, dy * scale)));
       return;
     }
     const { sensitivity, invert } = useNavigation.getState();
@@ -134,7 +197,8 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
   }, { signal });
 
   canvas.addEventListener("wheel", e => {
-    if (!enabled() || !e.deltaY) return;
+    if (!enabled() || !e.deltaY || useViewportTools.getState().preview) return;
+    if (pending && document.pointerLockElement === canvas) syncPointerLock();
     e.preventDefault();
     if (drag?.mode === "fly") {
       const i = speeds.indexOf(useNavigation.getState().speed);
@@ -143,6 +207,12 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
       const current = engine.camera();
       const { yaw, pitch, distance } = axes(current);
       const units = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1;
+      const projection = useViewportTools.getState().projection;
+      if (scene() && projection) {
+        const height = Number(engine.exports.editor_ortho_height());
+        editor().bridge?.setProjection?.(projection, clamp(height * Math.exp(e.deltaY * units * 0.001), 0.01, 50000));
+        return;
+      }
       const zoom = clamp(distance * Math.exp(e.deltaY * units * 0.001), scene() ? 0.02 : 0.3, scene() ? 50000 : 300);
       apply({ ...current, eye: add(current.lookAt, offset(yaw, pitch, zoom)) });
     }
@@ -151,24 +221,36 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
   window.addEventListener("keydown", e => {
     if (!scene() || !enabled() || e.isComposing || e.ctrlKey || e.metaKey ||
         (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.matches("input, textarea, select")))) return;
-    if (drag && e.key === "Escape") {
+    if (useViewportTools.getState().preview) return;
+    // The browser can deliver W between granting the lock and firing pointerlockchange.
+    if (pending && document.pointerLockElement === canvas) syncPointerLock();
+    if ((drag?.mode === "fly" || pending) && e.key === "Escape") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      finish();
+    } else if (drag && e.key === "Escape") {
       e.preventDefault();
       e.stopImmediatePropagation();
       const { start, free } = drag;
       finish();
       apply(start, true);
       useViewState.setState({ free });
-    } else if (drag?.mode === "fly") {
+    } else if (drag?.mode === "fly" || pending) {
       boosted = e.shiftKey;
       if (!/^Key[WASDQE]$/.test(e.code)) return;
       e.preventDefault();
       e.stopImmediatePropagation();
       keys.add(e.code);
-      if (!frame) {
+      if (!frame && !pending) {
         last = performance.now();
         frame = requestAnimationFrame(tick);
       }
-    } else if (!drag && !e.altKey && !e.repeat && e.code === "KeyF") {
+    } else if (!drag && !e.altKey && !e.repeat && !e.shiftKey && !canvas.parentElement?.classList.contains("vp-immersive") &&
+        !document.querySelector(":popover-open") && /^Key[QWERG]$/.test(e.code)) {
+      e.preventDefault();
+      if (e.code === "KeyG") useViewportTools.setState(s => ({ clean: !s.clean }));
+      else useViewportTools.setState({ tool: "QWER".indexOf(e.code[3]), clean: false });
+    } else if (!drag && !e.altKey && !e.shiftKey && !e.repeat && e.code === "KeyF") {
       const { bridge, selectedEntityId } = editor();
       if (selectedEntityId === null || !canvas.clientHeight || !canvas.clientWidth) return;
       e.preventDefault();
@@ -188,7 +270,10 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
   const unsubscribe = useEditorStore.subscribe((state, prev) => {
     const changed = state.projectEpoch !== prev.projectEpoch || state.snapshot.activeScene !== prev.snapshot.activeScene;
     if (changed || state.activeTabId !== prev.activeTabId || !enabled()) finish();
-    if (changed) useViewState.setState({ free: false });
+    if (changed) {
+      useViewState.setState({ free: false });
+      useViewportTools.setState({ projection: 0, preview: null });
+    }
   });
   return () => { finish(); abort.abort(); unsubscribe(); };
 }

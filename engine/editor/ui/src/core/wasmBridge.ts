@@ -6,6 +6,7 @@ import {
   type RgSnapshot,
 } from "./renderGraphBinary";
 import type {
+  CameraData,
   EditorStateSnapshot,
   ExportPlatform,
   MaterialData,
@@ -19,6 +20,7 @@ import type {
 import { useConsoleStore } from "./consoleStore";
 import { useEditorStore } from "./editorStore";
 import { attachNavigation, useViewState } from "./navigation";
+import { useViewportTools } from "./viewportTools";
 
 interface HostEngineModule {
   createEngine: (
@@ -206,9 +208,32 @@ export class WasmEngineBridge implements EngineBridge {
   }
   previewCamera(pose: ViewPose, cut: boolean): void {
     const engine = this.reqEngine();
+    if (useViewportTools.getState().projection) this.setProjection(0);
     engine.input(JSON.stringify(pose));
     engine.call("editor_preview_camera", cut);
     if (useViewState.getState().free) useViewState.setState({ free: false });
+  }
+  setProjection(axis: number, height = 0) {
+    this.reqEngine().call("editor_projection", axis, height);
+    useViewportTools.setState({ projection: axis });
+    useViewState.setState({ free: true });
+  }
+  pick(x: number, y: number, aspect: number) {
+    return Number(this.reqEngine().exports.editor_pick(x, y, aspect));
+  }
+  geometry(id: number, aspect: number) {
+    return this.reqEngine().exports.editor_geometry(id, aspect) as Float32Array;
+  }
+  outline(id: number, aspect: number, width: number, height: number) {
+    return this.reqEngine().exports.editor_outline(id, aspect, width, height) as Float32Array;
+  }
+  previewTransform(...[id, pos, rot, scale]: Parameters<EngineBridge["setTransform"]>) {
+    this.reqEngine().call("editor_preview_transform", id, ...pos, ...rot, ...scale);
+  }
+  setEntityCamera(id: number, camera: CameraData) {
+    const engine = this.reqEngine();
+    engine.input(JSON.stringify(camera));
+    engine.call("editor_set_entity_camera", id);
   }
   focusEntity(id: number, aspect: number): void {
     try {

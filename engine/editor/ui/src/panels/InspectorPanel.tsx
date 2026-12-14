@@ -3,11 +3,12 @@ import { Icon } from "@/components/Icon";
 import { EmitterControls, PlaneControls, ProbeControls, ScalarInput, SurfaceControls } from "./SurfaceControls";
 import { ScrubberInput } from "@/components/ScrubberInput";
 import { useEditorStore } from "@/core/editorStore";
+import { useViewportTools } from "@/core/viewportTools";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import { thumbnailPipeline } from "@/core/thumbnailPipeline";
 import { useTextureEditorStore } from "./TextureEditorView";
-import { KIND_STYLE, type MaterialData, type ModelInspection, type TextureMetaData } from "@/core/types";
+import { KIND_STYLE, type CameraData, type MaterialData, type ModelInspection, type SceneEntity, type TextureMetaData } from "@/core/types";
 
 const TEXTURE_FORMATS = [
   "bc7_rgba_unorm_srgb",
@@ -539,6 +540,106 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
   );
 };
 
+const vectorAxes = ["x", "y", "z"] as const;
+const transformRows = [
+  ["position", "p", "位置", 0.1],
+  ["rotation", "r", "旋转°", 5],
+  ["scale", "s", "缩放", 0.1],
+] as const;
+
+function TransformControls({ entity }: { entity: SceneEntity }) {
+  const preview = useViewportTools(s => s.preview);
+  const pose = preview?.id === entity.id ? preview : entity;
+  const { projectEpoch, snapshot: { activeScene } } = useEditorStore.getState();
+  const edit = (key: typeof transformRows[number][0], i: number, value: number | null, commit: boolean) => {
+    // A blur may have committed a different field just before this drag.
+    // Always patch the current entity, including when restoring a preview.
+    const st = useEditorStore.getState();
+    if (st.projectEpoch !== projectEpoch || st.snapshot.activeScene !== activeScene) return;
+    const { bridge } = st;
+    const current = st.snapshot.scene?.entities.find(e => e.id === entity.id);
+    if (!bridge || !current) return;
+    const next = { position: current.position, rotation: current.rotation, scale: current.scale };
+    if (value !== null) {
+      next[key] = [...current[key]];
+      next[key][i] = key === "rotation" ? rad(value) : value;
+    }
+    try {
+      if (!commit) {
+        if (key !== "scale" || Math.abs(next.scale[i]) > 0.0001) {
+          bridge.previewTransform?.(entity.id, next.position, next.rotation, next.scale);
+        }
+        return;
+      }
+      if (Math.abs(next.scale[i]) <= 0.0001) throw new Error("缩放绝对值必须大于 0.0001");
+      bridge.setTransform(entity.id, next.position, next.rotation, next.scale);
+      st.syncFromBridge();
+    } catch (err) {
+      useConsoleStore.getState().push((err as Error).message, "error");
+      if (commit) {
+        bridge.previewTransform?.(current.id, current.position, current.rotation, current.scale);
+      }
+    }
+  };
+  return transformRows.map(([key, prefix, label, step]) =>
+    <div className="vec3-row" key={key}>
+      <span className="field-label">{label}</span>
+      {vectorAxes.map((axis, i) =>
+        <ScrubberInput key={axis} id={prefix + axis} label={label + " " + axis.toUpperCase()} axis={axis}
+          value={key === "rotation" ? deg(pose[key][i]) : pose[key][i]} step={step}
+          onPreview={v => edit(key, i, v, false)}
+          onChange={v => edit(key, i, v, true)} />
+      )}
+    </div>
+  );
+}
+
+function CameraControls({ id, camera }: { id: number; camera: CameraData }) {
+  const commit = (patch: Partial<CameraData>): void | false => {
+    const st = useEditorStore.getState();
+    const current = st.snapshot.scene?.entities.find(e => e.id === id)?.camera;
+    if (!current || !st.bridge?.setEntityCamera) return false;
+    const next = { ...current, ...patch };
+    try {
+      if (next.near >= next.far) throw new Error("近裁剪面必须小于远裁剪面");
+      const [dx, dy, dz] = next.look_at.map((n, i) => n - next.eye[i]);
+      if (dx * dx + dy * dy + dz * dz <= 1e-5) throw new Error("相机位置与目标点距离过近");
+      st.bridge.setEntityCamera(id, next);
+      st.syncFromBridge();
+    } catch (err) {
+      useConsoleStore.getState().push((err as Error).message, "error");
+      return false;
+    }
+  };
+
+  return <>
+    {([["eye", "眼位"], ["look_at", "目标点"]] as const).map(([key, label]) =>
+      <div className="vec3-row" key={key}>
+        <span className="field-label">{label}</span>
+        {vectorAxes.map((axis, i) =>
+          <ScrubberInput key={axis} id={`ins-camera-${key}-${axis}`} axis={axis}
+            label={label + " " + axis.toUpperCase()} value={camera[key][i]} step={0.1} onChange={v => {
+              const vector: CameraData["eye"] = [...camera[key]];
+              vector[i] = v;
+              commit({ [key]: vector });
+            }} />
+        )}
+      </div>)}
+    {([
+      ["fov_y", "垂直视野 °", 0.1, 0.05 * 180 / Math.PI, 3 * 180 / Math.PI],
+      ["near", "近裁剪面 m", 0.01, Number.MIN_VALUE, camera.far],
+      ["far", "远裁剪面 m", 0.1, camera.near, Number.MAX_VALUE],
+      ["exposure", "曝光", 0.05, Number.MIN_VALUE, Number.MAX_VALUE],
+    ] as const).map(([key, label, step, min, max]) =>
+      <label className="field-grid" key={key}>
+        <span className="field-label">{label}</span>
+        <ScalarInput id={`ins-camera-${key}`} label={label} step={step} min={min} max={max}
+          value={key === "fov_y" ? deg(camera[key]) : Number(camera[key].toPrecision(7))}
+          onCommit={v => commit({ [key]: key === "fov_y" ? rad(v) : v })} />
+      </label>)}
+  </>;
+}
+
 export const InspectorPanel: React.FC = () => {
   const {
     bridge,
@@ -712,76 +813,14 @@ export const InspectorPanel: React.FC = () => {
             </PropCard>
 
             <PropCard title="Transform" badge="拖拽轴标签微调">
-              <div className="vec3-row">
-                <span className="field-label">位置</span>
-                {(["x", "y", "z"] as const).map((ax, i) => (
-                  <ScrubberInput
-                    key={`p-${ax}`}
-                    id={`p${ax}`}
-                    axis={ax}
-                    value={entity.position[i]}
-                    step={0.1}
-                    onChange={(val) => {
-                      if (!bridge) return;
-                      const pos: [number, number, number] = [...entity.position];
-                      pos[i] = val;
-                      try {
-                        bridge.setTransform(entity.id, pos, entity.rotation, entity.scale);
-                        syncFromBridge();
-                      } catch (err) {
-                        pushLog((err as Error).message, "error");
-                      }
-                    }}
-                  />
-                ))}
-              </div>
-              <div className="vec3-row">
-                <span className="field-label">旋转°</span>
-                {(["x", "y", "z"] as const).map((ax, i) => (
-                  <ScrubberInput
-                    key={`r-${ax}`}
-                    id={`r${ax}`}
-                    axis={ax}
-                    value={deg(entity.rotation[i])}
-                    step={5}
-                    onChange={(val) => {
-                      if (!bridge) return;
-                      const rot: [number, number, number] = [...entity.rotation];
-                      rot[i] = rad(val);
-                      try {
-                        bridge.setTransform(entity.id, entity.position, rot, entity.scale);
-                        syncFromBridge();
-                      } catch (err) {
-                        pushLog((err as Error).message, "error");
-                      }
-                    }}
-                  />
-                ))}
-              </div>
-              <div className="vec3-row">
-                <span className="field-label">缩放</span>
-                {(["x", "y", "z"] as const).map((ax, i) => (
-                  <ScrubberInput
-                    key={`s-${ax}`}
-                    id={`s${ax}`}
-                    axis={ax}
-                    value={entity.scale[i]}
-                    step={0.1}
-                    onChange={(val) => {
-                      if (!bridge) return;
-                      const scl: [number, number, number] = [...entity.scale];
-                      scl[i] = val;
-                      try {
-                        bridge.setTransform(entity.id, entity.position, entity.rotation, scl);
-                        syncFromBridge();
-                      } catch (err) {
-                        pushLog((err as Error).message, "error");
-                      }
-                    }}
-                  />
-                ))}
-              </div>
+              <TransformControls key={`${snapshot.activeScene}-${entity.id}`} entity={entity} />
             </PropCard>
+
+            {entity.camera && (
+              <PropCard title="Camera" badge={entity.camera.is_main ? "主相机" : "相机"}>
+                <CameraControls key={`${snapshot.activeScene}-${entity.id}`} id={entity.id} camera={entity.camera} />
+              </PropCard>
+            )}
 
             {entity.mesh_renderer && (
               <PropCard title="MeshRenderer" badge={entity.mesh_renderer.lightmap ? "PBR + GI" : "PBR"}>

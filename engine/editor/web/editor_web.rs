@@ -24,6 +24,9 @@ use std::{
     sync::Arc,
 };
 
+#[path = "projection.rs"]
+mod projection;
+
 const WORLD_MAIN: WorldId = WorldId(1);
 const WORLD_MODEL_PREVIEW: WorldId = WorldId(2);
 const WORLD_MATERIAL_PREVIEW: WorldId = WorldId(3);
@@ -66,8 +69,10 @@ fn sync_main_preview() -> Result<()> {
                 runtime::with(|s| s.app.set_camera(pose))?;
             } else {
                 FREE_VIEW.set(None);
+                projection::clear();
             }
         }
+        projection::restore(editor.project.active_scene)?;
         sync_post_process(&editor)
     })
 }
@@ -217,6 +222,8 @@ impl PendingProject {
         });
         sync_post_process(&self.editor)?;
         FREE_VIEW.set(None);
+        projection::clear();
+        projection::restore(self.editor.project.active_scene)?;
         EDITOR.with(|e| *e.borrow_mut() = self.editor);
         LOADED_ASSET_KEYS.with(|k| *k.borrow_mut() = self.keys);
         Ok(())
@@ -488,10 +495,57 @@ pub fn editor_transform(
         rotation: [rx, ry, rz],
         scale: [sx, sy, sz],
     };
+    if runtime::with(|s| {
+        s.app.worlds.get(&WORLD_MAIN).is_some_and(|world| {
+            world.source_id_to_entity.get(&id).is_some_and(|&entity| {
+                world
+                    .ecs
+                    .get::<falx_runtime::scene::Camera>(entity)
+                    .is_some()
+            })
+        })
+    }) {
+        // A camera has its own authored pose in addition to the entity TRS.
+        return execute(|e| e.set_transform(id, transform));
+    }
     runtime::result(EDITOR.with(|e| {
         e.borrow_mut().set_transform(id, transform)?;
         runtime::update_transform(WORLD_MAIN, id, transform)
     }))
+}
+
+/// Preview and cancellation deliberately do not touch the project or undo stack.
+#[wasm_bindgen::prelude::wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn editor_preview_transform(
+    id: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+) -> i32 {
+    runtime::result(runtime::update_transform(
+        WORLD_MAIN,
+        id,
+        Transform {
+            translation: [x, y, z],
+            rotation: [rx, ry, rz],
+            scale: [sx, sy, sz],
+        },
+    ))
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_set_entity_camera(id: u32) -> i32 {
+    match serde_json::from_slice(&runtime::input()) {
+        Ok(camera) => execute(|e| e.set_entity_camera(id, camera)),
+        Err(e) => runtime::result(Err(Error(format!("invalid camera JSON: {e}")))),
+    }
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
@@ -599,8 +653,10 @@ pub fn editor_preview_camera(cut: bool) -> i32 {
             if s.app.active_world != Some(WORLD_MAIN) {
                 return Err(Error("preview camera requires the scene tab".into()));
             }
+            s.app.set_orthographic_height(None)?;
             s.app.set_camera(camera)?;
             FREE_VIEW.set(None);
+            projection::clear();
             s.app
                 .set_post_process(WORLD_MAIN, post, editor.post_process_bypass)?;
             if cut {
@@ -637,7 +693,9 @@ pub fn editor_navigate(x: f32, y: f32, z: f32, tx: f32, ty: f32, tz: f32, cut: b
             s.app.camera_cut();
         }
         let uid = EDITOR.with(|e| e.borrow().project.active_scene);
-        FREE_VIEW.set(Some((uid, pose)));
+        if !projection::remember_pan(pose) {
+            FREE_VIEW.set(Some((uid, pose)));
+        }
         Ok(())
     }))
 }
@@ -668,12 +726,52 @@ pub fn editor_focus_entity(id: u32, aspect: f32) -> i32 {
         let back = (Vec3::from_array(pose.eye) - Vec3::from_array(pose.look_at)).normalize();
         let half_angle = ((pose.fov_y * 0.5).tan() * aspect.min(1.0)).atan();
         let distance = (1.15 * radius / half_angle.sin()).max(radius + pose.near * 2.);
-        Some((center + back * distance, center))
+        Some((center + back * distance, center, radius))
     });
-    let Some((eye, target)) = bounds else {
+    let Some((eye, target, radius)) = bounds else {
         return runtime::result(Err(Error("focus target missing".into())));
     };
+    if projection::is_ortho() {
+        return projection::focus(target, radius, aspect);
+    }
     editor_navigate(eye.x, eye.y, eye.z, target.x, target.y, target.z, true)
+}
+
+fn with_viewport<T: Default>(
+    aspect: f32,
+    query: impl FnOnce(crate::viewport::Viewport<'_>) -> T,
+) -> T {
+    if !aspect.is_finite() || aspect <= 0.0 {
+        return T::default();
+    }
+    runtime::with(|s| {
+        if s.app.active_world != Some(WORLD_MAIN) {
+            return None;
+        }
+        let pose = s.app.camera_pose()?;
+        Some(query(crate::viewport::Viewport {
+            world: s.app.worlds.get(&WORLD_MAIN)?,
+            assets: &s.app.assets,
+            vp: projection::view_projection(pose, aspect),
+            eye: pose.eye,
+        }))
+    })
+    .unwrap_or_default()
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_pick(x: f32, y: f32, aspect: f32) -> u32 {
+    with_viewport(aspect, |view| view.pick(x, y))
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_geometry(id: u32, aspect: f32) -> Vec<f32> {
+    with_viewport(aspect, |view| view.geometry(id))
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_outline(id: u32, aspect: f32, width: u32, height: u32) -> Vec<f32> {
+    with_viewport(aspect, |view| view.outline(id, width, height))
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]

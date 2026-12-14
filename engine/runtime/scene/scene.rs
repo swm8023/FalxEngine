@@ -113,6 +113,8 @@ pub struct GameView {
     pub viewport: Viewport,
     pub cameras: Vec<Entity>,
     pub main_camera: Entity,
+    /// Temporary vertical viewing span for the main viewport, in world units.
+    pub orthographic_height: Option<f32>,
 }
 
 pub struct World {
@@ -319,6 +321,7 @@ impl World {
             },
             cameras,
             main_camera: main_cam,
+            orthographic_height: None,
         });
         world.source_id_to_entity = id_map;
         hierarchy::propagate_transforms(&mut world.ecs, 0);

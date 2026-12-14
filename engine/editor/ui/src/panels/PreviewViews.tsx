@@ -1,4 +1,6 @@
 import React, { useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { ToolMenu } from "./SceneToolbar";
 import type { EngineBridge } from "@/core/engineBridge";
 import type { ViewPose } from "@/core/types";
 import { useConsoleStore } from "@/core/consoleStore";
@@ -94,6 +96,7 @@ export const PreviewViews: React.FC<{
       timeout = window.setTimeout(() => wrap.classList.add("vp-quiet"), 2200);
     };
     const keyboard = (event: KeyboardEvent) => {
+      if (useViewState.getState().flying || event.defaultPrevented) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -208,7 +211,7 @@ export const PreviewViews: React.FC<{
     showTime(cursor.current);
     if (show(frame, true)) setSelected(frame.shot);
   };
-  return (
+  const controls = (
     <div className="vp-pill vp-views">
       <select id="view-bookmarks" aria-label="预览机位" value={free ? "__free" : selected} onChange={e => choose(e.target.value)}>
         {free && <option value="__free" disabled>自由视角</option>}
@@ -235,4 +238,9 @@ export const PreviewViews: React.FC<{
       </button>
     </div>
   );
+  const wrap = canvasRef.current?.parentElement;
+  return immersive && wrap ? createPortal(<div className="vp-hud-tr">{controls}</div>, wrap)
+    : <ToolMenu id="vt-views" label={"机位 · " + (free ? "自由视角" : views.bookmarks.find(b => b.id === selected)?.label ?? "主相机")} icon="camera">
+        {controls}
+      </ToolMenu>;
 };
