@@ -13,13 +13,20 @@ pub enum NativeShaders<'a> {
     Spirv(&'a Path),
 }
 
+fn cargo_target_dir(root: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"))
+}
+
 pub fn cargo(
     root: &Path,
     package: &str,
     target: &str,
     shaders: Option<NativeShaders<'_>>,
 ) -> Result<PathBuf> {
-    let target_dir = root.join("target");
+    let target_dir = cargo_target_dir(root);
     let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     command
         .current_dir(root)
@@ -61,7 +68,7 @@ pub fn cargo(
 
 /// Builds a host-native release binary in the workspace (e.g. `falx-web-server` for Web export).
 pub fn host_binary(root: &Path, package: &str) -> Result<PathBuf> {
-    let target_dir = root.join("target");
+    let target_dir = cargo_target_dir(root);
     let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .current_dir(root)
         .args(["build", "--locked", "--release", "-p", package, "--target-dir"])
@@ -137,8 +144,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn build_editor_ui(root: &Path, output: &Path) -> Result<()> {
-    let vite_bin = root.join("node_modules/vite/bin/vite.js");
-    let status = if vite_bin.is_file() {
+    let vite_bin = root
+        .ancestors()
+        .map(|dir| dir.join("node_modules/vite/bin/vite.js"))
+        .find(|p| p.is_file());
+    let status = if let Some(vite_bin) = vite_bin {
         Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
             .current_dir(root)
             .arg(&vite_bin)

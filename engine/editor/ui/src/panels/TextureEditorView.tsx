@@ -39,12 +39,18 @@ export const TextureEditorView: React.FC<{ uid: string }> = ({ uid }) => {
 
   useEffect(() => {
     if (!bridge || !uid) return;
-    try {
-      const insp = bridge.inspectTexture(uid, platform, mipLevel);
-      setInspection(insp);
-    } catch (err) {
-      pushLog(`加载贴图预览失败: ${(err as Error).message}`, "error");
-    }
+    let active = true;
+    void bridge
+      .inspectTexture(uid, platform, mipLevel)
+      .then((insp) => {
+        if (active) setInspection(insp);
+      })
+      .catch((err) => {
+        if (active) pushLog(`加载贴图预览失败: ${(err as Error).message}`, "error");
+      });
+    return () => {
+      active = false;
+    };
   }, [bridge, uid, platform, mipLevel, revision, setInspection, pushLog]);
 
   useEffect(() => {
@@ -131,9 +137,9 @@ export const TextureEditorView: React.FC<{ uid: string }> = ({ uid }) => {
           style={{ marginLeft: "auto", fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-muted)" }}
         >
           {inspection
-            ? `${inspection.width}×${inspection.height} · ${inspection.cooked_format} · ${inspection.mip_count} mips · ${(
-                inspection.compressed_bytes / 1024
-              ).toFixed(1)} KiB`
+            ? `${inspection.width}×${inspection.height} · ${inspection.effective_format || inspection.cooked_format} (${
+                inspection.is_override ? "显式覆写" : "平台默认"
+              }) · ${inspection.mip_count} mips · ${(inspection.compressed_bytes / 1024).toFixed(1)} KiB`
             : ""}
         </span>
       </div>

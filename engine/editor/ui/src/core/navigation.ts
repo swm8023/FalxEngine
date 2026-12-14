@@ -48,7 +48,7 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
   let velocity: Vec = [0, 0, 0];
   const editor = useEditorStore.getState;
   const scene = () => editor().activeTabId === "scene";
-  const enabled = () => editor().ready && !editor().loadingProject && !editor().newProjectDialogOpen && !editor().httpDialogOpen;
+  const enabled = () => editor().ready;
 
   let pending = false;
   function finish() {

@@ -1,5 +1,10 @@
-import type { EngineBridge, HttpOpenOptions } from "./engineBridge";
-import { ProjectStorage, triggerDownload, type WasmEngineHandle } from "./projectStorage";
+import type { EngineBridge } from "./engineBridge";
+import {
+  EMPTY_STREAM_PROGRESS,
+  ProjectClient,
+  triggerDownload,
+  type WasmEngineHandle,
+} from "./projectStorage";
 import {
   decodeRenderGraphBinary,
   type RgCaptureMode,
@@ -12,9 +17,9 @@ import type {
   MaterialData,
   ModelInspection,
   PostProcessSettings,
+  StreamProgress,
   TextureInspection,
   TextureMetaData,
-  ThumbnailIndexMap,
   ViewPose,
 } from "./types";
 import { useConsoleStore } from "./consoleStore";
@@ -30,25 +35,23 @@ interface HostEngineModule {
   ) => Promise<WasmEngineHandle>;
 }
 
-declare global {
-  interface Window {
-    showDirectoryPicker?: (options?: { mode?: "read" | "readwrite" }) => Promise<FileSystemDirectoryHandle>;
-  }
-}
-
 export class WasmEngineBridge implements EngineBridge {
   readonly mode = "wasm" as const;
   backendLabel = "WebGPU";
   private engine: WasmEngineHandle | null = null;
-  private storage: ProjectStorage | null = null;
+  private client: ProjectClient | null = null;
   private detachNavigation?: () => void;
 
   get storageLabel(): string {
-    return this.storage?.label || "OPFS / 内存";
+    return this.client?.label || "连接后端…";
   }
 
-  get canWriteThumbnails(): boolean {
-    return this.storage?.canWriteThumbnails ?? false;
+  get isReadOnly(): boolean {
+    return this.client?.readOnly ?? false;
+  }
+
+  get streamProgress(): StreamProgress {
+    return this.client?.progress ?? EMPTY_STREAM_PROGRESS;
   }
 
   private reqEngine(): WasmEngineHandle {
@@ -56,9 +59,9 @@ export class WasmEngineBridge implements EngineBridge {
     return this.engine;
   }
 
-  private reqStorage(): ProjectStorage {
-    if (!this.storage) throw new Error("存储服务尚未初始化");
-    return this.storage;
+  private reqClient(): ProjectClient {
+    if (!this.client) throw new Error("工程后端客户端尚未初始化");
+    return this.client;
   }
 
   async init(canvas: HTMLCanvasElement): Promise<void> {
@@ -71,25 +74,29 @@ export class WasmEngineBridge implements EngineBridge {
     await engine.loadEditorShaders("./shaders.fshader");
 
     this.engine = engine;
-    this.storage = new ProjectStorage(engine, loadingProject => useEditorStore.setState({ loadingProject }));
     this.backendLabel = canvas.dataset.backend || "WebGPU";
+    this.client = new ProjectClient(
+      engine,
+      canvas,
+      (streamProgress) => useEditorStore.setState({ streamProgress }),
+      (msg, level) => useConsoleStore.getState().push(msg, level)
+    );
 
-    engine.input("MyGame");
-    engine.call("editor_new");
+    await this.client.bootstrap();
+    useEditorStore.setState({
+      storageLabel: this.client.label,
+      isReadOnly: this.client.readOnly,
+      streamProgress: this.client.progress,
+    });
 
     this.detachNavigation = attachNavigation(canvas, engine);
-
-    // A same-origin subdirectory can be opened directly from a local preview
-    // link. Keep the document editable in memory; Save As writes a local copy.
-    const preview = new URLSearchParams(window.location.search).get("preview");
-    if (preview && /^[a-z0-9_-]+$/i.test(preview)) {
-      const url = new URL(`./${preview}/`, window.location.href);
-      await this.storage.openHttpDirectory(url.href);
-    }
-    pushLog("FalxEditor 就绪", false);
+    void this.compileProjectShaders();
+    pushLog("FalxEditor 就绪（异步资产流式加载中）", false);
   }
 
   dispose(): void {
+    this.client?.dispose();
+    this.client = null;
     this.detachNavigation?.();
     this.engine?.dispose();
     this.engine = null;
@@ -100,53 +107,31 @@ export class WasmEngineBridge implements EngineBridge {
     return engine.state() as unknown as EditorStateSnapshot;
   }
 
-  async newProject(name: string): Promise<void> {
-    const engine = this.reqEngine();
-    engine.input(name || "MyGame");
-    engine.call("editor_new");
-    this.reqStorage().resetMemory();
+  async saveProject(): Promise<void> {
+    await this.reqClient().saveFiles();
   }
 
-  async openLocalDirectory(): Promise<string | null> {
-    if (!window.showDirectoryPicker) {
-      throw new Error("当前浏览器不支持 File System Access API");
-    }
-    const dir = await window.showDirectoryPicker({ mode: "readwrite" });
-    await this.reqStorage().openLocalDirectory(dir);
-    return dir.name;
-  }
-
-  async openZip(bytes: ArrayBuffer, name: string): Promise<void> {
-    await this.reqStorage().openZip(bytes, name);
-  }
-
-  async openHttpDirectory(url: string, options: HttpOpenOptions): Promise<void> {
-    await this.reqStorage().openHttpDirectory(url, options);
-  }
-
-  async saveProject(saveAs = false): Promise<void> {
-    const picker = window.showDirectoryPicker
-      ? () => window.showDirectoryPicker!({ mode: "readwrite" })
-      : null;
-    await this.reqStorage().save(picker, saveAs);
+  async rescanProject(): Promise<void> {
+    const client = this.reqClient();
+    await client.rescan();
+    useEditorStore.setState({
+      storageLabel: client.label,
+      isReadOnly: client.readOnly,
+      streamProgress: client.progress,
+    });
   }
 
   downloadZip(): void {
-    this.reqStorage().downloadZip();
+    this.reqClient().downloadZip();
   }
 
   async exportTarget(target: ExportPlatform): Promise<void> {
     const engine = this.reqEngine();
     const ext = target === "android" ? "apk" : "zip";
     useConsoleStore.getState().push(`正在导出 ${target.toUpperCase()}…`, "info");
-    engine.call("editor_zip_bytes");
-    const zipBytes = engine.output();
-    const copy = new Uint8Array(zipBytes.byteLength);
-    copy.set(zipBytes);
     const response = await fetch(`/api/export/${target}`, {
       method: "POST",
-      headers: { "Content-Type": "application/zip" },
-      body: copy.buffer,
+      credentials: "same-origin",
     });
     if (!response.ok) {
       throw new Error((await response.text()) || `导出失败 HTTP ${response.status}`);
@@ -166,14 +151,9 @@ export class WasmEngineBridge implements EngineBridge {
     );
     if (customShaders.length === 0) return false;
     try {
-      engine.call("editor_zip_bytes");
-      const zipBytes = engine.output();
-      const copy = new Uint8Array(zipBytes.byteLength);
-      copy.set(zipBytes);
       const response = await fetch("/api/shaders/compile", {
         method: "POST",
-        headers: { "Content-Type": "application/zip" },
-        body: copy.buffer,
+        credentials: "same-origin",
       });
       if (!response.ok) {
         const errText = await response.text().catch(() => `HTTP ${response.status}`);
@@ -199,12 +179,15 @@ export class WasmEngineBridge implements EngineBridge {
 
   undo(): void {
     this.reqEngine().call("editor_undo");
+    this.client?.drainPendingDeps();
   }
   redo(): void {
     this.reqEngine().call("editor_redo");
+    this.client?.drainPendingDeps();
   }
   switchScene(sceneUid: string): void {
     this.reqEngine().call("editor_switch_scene", sceneUid);
+    this.client?.drainPendingDeps();
   }
   previewCamera(pose: ViewPose, cut: boolean): void {
     const engine = this.reqEngine();
@@ -258,6 +241,7 @@ export class WasmEngineBridge implements EngineBridge {
 
   addEntity(kind: string, parentId: number, assetUid = ""): void {
     this.reqEngine().call("editor_add_entity", kind, parentId, assetUid);
+    this.client?.drainPendingDeps();
   }
   deleteEntity(id: number): void {
     this.reqEngine().call("editor_delete_entity", id);
@@ -298,6 +282,7 @@ export class WasmEngineBridge implements EngineBridge {
   }
   setEntityMaterial(id: number, slot: number, matUid: string): void {
     this.reqEngine().call("editor_set_entity_material", id, slot, matUid);
+    this.client?.drainPendingDeps();
   }
   setEntityShadows(id: number, cast: boolean, receive: boolean): void {
     this.reqEngine().call("editor_set_entity_shadows", id, cast, receive);
@@ -316,18 +301,17 @@ export class WasmEngineBridge implements EngineBridge {
     const engine = this.reqEngine();
     engine.input(JSON.stringify(env));
     engine.call("editor_set_entity_environment", id);
+    this.client?.drainPendingDeps();
   }
   setEntityAnimator(id: number, anim: unknown | null): void {
     const engine = this.reqEngine();
     engine.input(anim ? JSON.stringify(anim) : "");
     engine.call("editor_set_entity_animator", id);
+    this.client?.drainPendingDeps();
   }
 
-  importAsset(folder: string, filename: string, bytes: Uint8Array): string {
-    const engine = this.reqEngine();
-    engine.input(bytes);
-    engine.call("editor_import_asset", folder, filename);
-    return engine.decoder.decode(engine.output());
+  async importAsset(folder: string, filename: string, bytes: Uint8Array): Promise<string> {
+    return this.reqClient().importAsset(folder, filename, bytes);
   }
   createMaterial(folder: string, name: string): string {
     const engine = this.reqEngine();
@@ -339,15 +323,11 @@ export class WasmEngineBridge implements EngineBridge {
     engine.call("editor_create_scene", folder, name);
     return engine.decoder.decode(engine.output());
   }
-  moveAsset(uid: string, newRelPath: string): string {
-    const engine = this.reqEngine();
-    engine.call("editor_move_asset", uid, newRelPath);
-    return engine.decoder.decode(engine.output());
+  async moveAsset(uid: string, newRelPath: string): Promise<string> {
+    return this.reqClient().moveAsset(uid, newRelPath);
   }
-  deleteAsset(uid: string, force: boolean): string[] {
-    const engine = this.reqEngine();
-    engine.call("editor_delete_asset", uid, force);
-    return JSON.parse(engine.decoder.decode(engine.output())) as string[];
+  async deleteAsset(uid: string, force: boolean): Promise<string[]> {
+    return this.reqClient().deleteAsset(uid, force);
   }
   readProjectFile(relPath: string): Uint8Array | null {
     const engine = this.engine;
@@ -369,29 +349,35 @@ export class WasmEngineBridge implements EngineBridge {
     const engine = this.reqEngine();
     engine.input(JSON.stringify(mat));
     engine.call("editor_update_material", uid);
+    this.client?.drainPendingDeps();
   }
-  inspectTexture(uid: string, platform: string, mipLevel: number): TextureInspection {
-    const engine = this.reqEngine();
-    engine.call("editor_inspect_texture", uid, platform, mipLevel);
-    return JSON.parse(engine.decoder.decode(engine.output())) as TextureInspection;
+  async inspectTexture(uid: string, platform: string, mipLevel: number): Promise<TextureInspection> {
+    return this.reqClient().inspectTexture(uid, platform, mipLevel);
   }
-  updateTextureMeta(uid: string, platform: string, meta: TextureMetaData): void {
+  async updateTextureMeta(uid: string, _platform: string, meta: TextureMetaData): Promise<void> {
     const engine = this.reqEngine();
     engine.input(JSON.stringify(meta));
-    engine.call("editor_update_texture_meta", uid, platform);
+    engine.call("editor_prepare_texture_meta_write", uid);
+    const { path, content } = JSON.parse(engine.decoder.decode(engine.output())) as {
+      path: string;
+      content: string;
+    };
+    await this.reqClient().persistMetaAndHotSwap(uid, path, content);
   }
-  inspectModel(uid: string): ModelInspection {
+  async inspectModel(uid: string): Promise<ModelInspection> {
+    return this.reqClient().inspectModel(uid);
+  }
+  async overrideModelSlot(modelUid: string, slotKey: string, matUid: string): Promise<void> {
     const engine = this.reqEngine();
-    engine.call("editor_inspect_model", uid);
-    return JSON.parse(engine.decoder.decode(engine.output())) as ModelInspection;
+    engine.call("editor_prepare_model_slot_write", modelUid, slotKey, matUid);
+    const { path, content } = JSON.parse(engine.decoder.decode(engine.output())) as {
+      path: string;
+      content: string;
+    };
+    await this.reqClient().persistMetaAndHotSwap(modelUid, path, content);
   }
-  overrideModelSlot(modelUid: string, slotKey: string, matUid: string): void {
-    this.reqEngine().call("editor_override_model_slot", modelUid, slotKey, matUid);
-  }
-  extractModelSub(modelUid: string, subName: string, folder: string): string {
-    const engine = this.reqEngine();
-    engine.call("editor_extract_model_sub", modelUid, subName, folder);
-    return engine.decoder.decode(engine.output());
+  async extractModelSub(modelUid: string, subName: string, folder: string): Promise<string> {
+    return this.reqClient().extractModelSub(modelUid, subName, folder);
   }
   activatePreview(
     kind: "scene" | "model" | "material",
@@ -400,19 +386,7 @@ export class WasmEngineBridge implements EngineBridge {
     animUid = ""
   ): void {
     this.reqEngine().call("editor_activate_preview", kind, uid, shape, animUid);
-  }
-
-  readThumbnailIndex(): Promise<ThumbnailIndexMap> {
-    return this.storage?.readThumbnailIndex() ?? Promise.resolve({});
-  }
-  readThumbnailBytes(relPath: string): Promise<Uint8Array | null> {
-    return this.storage?.readThumbnailBytes(relPath) ?? Promise.resolve(null);
-  }
-  writeThumbnailBytes(relPath: string, bytes: Uint8Array): Promise<boolean> {
-    return this.storage?.writeThumbnailBytes(relPath, bytes) ?? Promise.resolve(false);
-  }
-  writeThumbnailIndex(index: ThumbnailIndexMap): Promise<boolean> {
-    return this.storage?.writeThumbnailIndex(index) ?? Promise.resolve(false);
+    this.client?.drainPendingDeps();
   }
 
   setRenderGraphCaptureMode(mode: RgCaptureMode): void {

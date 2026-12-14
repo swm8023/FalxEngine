@@ -7,19 +7,14 @@ import { useConsoleStore } from "@/core/consoleStore";
 import { thumbnailPipeline } from "@/core/thumbnailPipeline";
 import type { ExportPlatform } from "@/core/types";
 
-interface HeaderBarProps {
-  onOpenZipTrigger: () => void;
-}
-
-export const HeaderBar: React.FC<HeaderBarProps> = ({ onOpenZipTrigger }) => {
+export const HeaderBar: React.FC = () => {
   const {
     bridge,
     snapshot,
     storageLabel,
+    isReadOnly,
     syncFromBridge,
-    resetForNewProject,
-    setNewProjectDialogOpen,
-    setHttpDialogOpen,
+    resetForRescan,
   } = useEditorStore();
   const {
     focusMode,
@@ -33,11 +28,14 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({ onOpenZipTrigger }) => {
   } = useWorkbenchStore();
   const pushLog = useConsoleStore((s) => s.push);
 
-  const runSave = async (saveAs = false) => {
+  const runSave = async () => {
     if (!bridge) return;
+    if (isReadOnly) {
+      pushLog("当前工程后端处于只读模式 (--read-only)，无法保存", "warn");
+      return;
+    }
     try {
-      await bridge.saveProject(saveAs);
-      void thumbnailPipeline.flushPendingToDisk(bridge);
+      await bridge.saveProject();
       syncFromBridge();
       pushLog("工程已保存", "info");
     } catch (err) {
@@ -47,19 +45,15 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({ onOpenZipTrigger }) => {
     }
   };
 
-  const runOpenDir = async () => {
+  const runRescan = async () => {
     if (!bridge) return;
     try {
-      const name = await bridge.openLocalDirectory();
-      if (name) {
-        thumbnailPipeline.resetForProject();
-        resetForNewProject();
-        pushLog(`已打开本地目录工程 ${name}`, "info");
-      }
+      await bridge.rescanProject();
+      thumbnailPipeline.resetForProject();
+      resetForRescan();
+      pushLog("已重新扫描工程目录并刷新资产库", "info");
     } catch (err) {
-      if ((err as Error).name !== "AbortError") {
-        pushLog((err as Error).message, "error");
-      }
+      pushLog(`重新扫描失败: ${(err as Error).message}`, "error");
     }
   };
 
@@ -111,38 +105,18 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({ onOpenZipTrigger }) => {
           }
           items={[
             {
-              id: "new-project",
-              label: "新建目录工程…",
-              shortcut: "Ctrl+N",
-              onClick: () => setNewProjectDialogOpen(true),
-            },
-            {
-              id: "open-directory",
-              label: "打开本地目录…",
-              onClick: () => void runOpenDir(),
-            },
-            {
-              id: "open-zip",
-              label: "打开 ZIP 归档…",
-              onClick: onOpenZipTrigger,
-            },
-            {
-              id: "http-open",
-              label: "打开 HTTP 目录工程…",
-              onClick: () => setHttpDialogOpen(true),
-            },
-            { divider: true },
-            {
               id: "menu-save-project",
-              label: "保存工程",
+              label: isReadOnly ? "保存工程（只读已禁用）" : "保存工程",
               shortcut: "Ctrl+S",
+              disabled: isReadOnly,
               onClick: () => void runSave(),
             },
             {
-              id: "menu-save-as",
-              label: "另存为本地目录…",
-              onClick: () => void runSave(true),
+              id: "menu-rescan-project",
+              label: "重新扫描工程",
+              onClick: () => void runRescan(),
             },
+            { divider: true },
             {
               id: "download-zip",
               label: "下载工程 ZIP",
@@ -150,7 +124,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({ onOpenZipTrigger }) => {
                 if (!bridge) return;
                 try {
                   bridge.downloadZip();
-                  pushLog("已下载工程 ZIP 归档", "info");
+                  pushLog("已开始下载工程 ZIP 归档", "info");
                 } catch (err) {
                   pushLog((err as Error).message, "error");
                 }
@@ -168,7 +142,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({ onOpenZipTrigger }) => {
           }
           items={[
             { section: "目标发布平台" },
-            { id: "export-web", label: "导出 Web (WebGPU ZIP)", onClick: () => void runExport("web") },
+            { id: "export-web", label: "导出 Web (独立服务端 + fpak ZIP)", onClick: () => void runExport("web") },
             { id: "export-dx12", label: "导出 Windows DX12", onClick: () => void runExport("dx12") },
             { id: "export-vulkan", label: "导出 PC Vulkan", onClick: () => void runExport("vulkan") },
             { id: "export-android", label: "导出 Android APK", onClick: () => void runExport("android") },
@@ -227,11 +201,11 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({ onOpenZipTrigger }) => {
 
       <div className="header-spacer" />
 
-      <div className="project-pill" title="当前打开的目录工程状态">
+      <div className="project-pill" title="当前后端托管的单项目工程状态">
         <span className={`save-dot${snapshot.dirty ? " dirty" : ""}`} />
         <strong id="project-name">{snapshot.name}</strong>
         <span id="saved-state" className="pill-meta">
-          {snapshot.dirty ? "未保存" : "已保存"}
+          {isReadOnly ? "只读" : snapshot.dirty ? "未保存" : "已保存"}
         </span>
         <span className="pill-sep" />
         <span id="storage-name" className="pill-meta">
@@ -242,7 +216,14 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({ onOpenZipTrigger }) => {
       <div className="header-spacer" />
 
       <div className="header-actions">
-        <button id="save-project" type="button" className="btn" title="保存工程 (Ctrl+S)" onClick={() => void runSave()}>
+        <button
+          id="save-project"
+          type="button"
+          className="btn"
+          title={isReadOnly ? "只读模式已禁用保存" : "保存工程 (Ctrl+S)"}
+          disabled={isReadOnly}
+          onClick={() => void runSave()}
+        >
           <Icon name="save" size="sm" />
           保存
         </button>

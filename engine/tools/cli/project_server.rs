@@ -1014,9 +1014,8 @@ impl ProjectServer {
         let material_slots: Vec<ModelSlotInfo> = mesh
             .submeshes
             .iter()
-            .enumerate()
-            .map(|(idx, sm)| ModelSlotInfo {
-                slot_key: format!("{}:{idx}", sm.name),
+            .map(|sm| ModelSlotInfo {
+                slot_key: sm.name.clone(),
                 mesh_name: record.package_path.as_str().to_owned(),
                 submesh_name: sm.name.clone(),
                 current_material: sm.default_material,

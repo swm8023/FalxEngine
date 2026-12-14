@@ -1,12 +1,13 @@
 use super::Application;
 use crate::fileloader::{
-    cooked::{CookedAsset, SceneAsset, TextureAsset},
-    mount::{MultiMountLoader, PakMount},
+    cooked::{CookedAsset, SceneAsset},
+    mount::{CacheDirectoryMount, CookedAssetSource},
     shader::ShaderLibrary,
+    streamer::{AsyncAssetStreamer, LoadAllAsyncPolicy},
     uid::{AssetUid, ResourceKind},
 };
-use crate::filesystem::{FileSystem, HttpFileSystem, LocalFileSystem};
-use crate::foundation::{Error, Result, WorldId, ensure, log};
+use crate::filesystem::HttpFileSystem;
+use crate::foundation::{Error, Result, WorldId, log};
 use crate::render::{
     graphics::{verify_compute, verify_textures},
     pbr::{PbrRenderer, PbrShaders},
@@ -14,6 +15,7 @@ use crate::render::{
 use crate::rhi::gfx::ShaderCode;
 use crate::rhi::gpu;
 use crate::wgpu_backend::WgpuDevice;
+use serde::Deserialize;
 use std::{
     cell::RefCell,
     future::Future,
@@ -30,13 +32,29 @@ extern "C" {
     fn performance_now() -> f64;
 }
 
-pub struct LoadedBundle {
-    pub entry_scene: SceneAsset,
-    pub assets: Vec<(AssetUid, Arc<CookedAsset>)>,
-    pub web_shaders: ShaderLibrary,
+#[derive(Deserialize)]
+struct WebBootManifest {
+    entry_scene: String,
+    #[serde(default = "default_platform")]
+    platform: String,
+    #[serde(default)]
+    shadow_map_size: Option<u32>,
 }
 
-type LoadJob = Pin<Box<dyn Future<Output = Result<LoadedBundle>>>>;
+fn default_platform() -> String {
+    "web".to_owned()
+}
+
+type AssetFetchJob = Pin<Box<dyn Future<Output = Result<CookedAsset>>>>;
+
+struct StreamSession {
+    source: Arc<CacheDirectoryMount<HttpFileSystem>>,
+    streamer: AsyncAssetStreamer<LoadAllAsyncPolicy>,
+    entry_scene_uid: AssetUid,
+    shadow_map_size: Option<u32>,
+    entry_scene_loaded: bool,
+    inflight: Vec<(u64, AssetUid, AssetFetchJob)>,
+}
 
 pub struct BrowserState {
     pub app: Application,
@@ -46,7 +64,7 @@ pub struct BrowserState {
     pub width: u32,
     pub height: u32,
     pub status: i32,
-    pending: Option<LoadJob>,
+    stream: Option<StreamSession>,
     device: Option<WgpuDevice>,
     pbr: PbrRenderer,
     pbr_shaders: ShaderLibrary,
@@ -63,7 +81,7 @@ impl Default for BrowserState {
             width: 1,
             height: 1,
             status: 0,
-            pending: None,
+            stream: None,
             device: None,
             pbr: PbrRenderer::default(),
             pbr_shaders: ShaderLibrary::default(),
@@ -73,17 +91,6 @@ impl Default for BrowserState {
 }
 
 impl BrowserState {
-    pub fn apply_bundle(&mut self, bundle: LoadedBundle) -> Result<()> {
-        self.app.assets.load_cooked_batch(&bundle.assets);
-        self.app
-            .load_scene_asset(&bundle.entry_scene, self.width, self.height)?;
-        if !bundle.web_shaders.variants.is_empty() {
-            self.pbr_shaders = bundle.web_shaders;
-            self.pbr = PbrRenderer::default();
-        }
-        Ok(())
-    }
-
     pub fn set_shaders(&mut self, shaders: ShaderLibrary) {
         self.pbr_shaders = shaders;
         self.pbr.reset_shaders();
@@ -91,6 +98,89 @@ impl BrowserState {
 
     pub fn pso_warm(&self) -> bool {
         self.pbr.last_frame_prewarmed()
+    }
+
+    pub fn pending_assets(&self) -> u32 {
+        match &self.stream {
+            Some(stream) => stream.streamer.progress().pending() as u32,
+            None => 0,
+        }
+    }
+
+    pub fn assets_settled(&self) -> bool {
+        match &self.stream {
+            Some(stream) => stream.entry_scene_loaded && stream.streamer.progress().is_settled(),
+            None => true,
+        }
+    }
+
+    fn spawn_stream_jobs(stream: &mut StreamSession) {
+        for (generation, uid) in stream.streamer.next_batch() {
+            let source = Arc::clone(&stream.source);
+            let job: AssetFetchJob = Box::pin(async move { source.load_cooked(uid).await });
+            stream.inflight.push((generation, uid, job));
+        }
+    }
+
+    fn pump_stream(&mut self) -> Result<()> {
+        let Some(mut stream) = self.stream.take() else {
+            return Ok(());
+        };
+        Self::spawn_stream_jobs(&mut stream);
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut still_running = Vec::with_capacity(stream.inflight.len());
+        let mut completed = Vec::new();
+        for (generation, uid, mut job) in stream.inflight.drain(..) {
+            match job.as_mut().poll(&mut cx) {
+                Poll::Ready(res) => completed.push((generation, uid, res)),
+                Poll::Pending => still_running.push((generation, uid, job)),
+            }
+        }
+        stream.inflight = still_running;
+
+        for (generation, uid, res) in completed {
+            match res {
+                Ok(cooked) => {
+                    if !stream.entry_scene_loaded && uid == stream.entry_scene_uid {
+                        let CookedAsset::Scene(scene) = cooked else {
+                            self.status = -1;
+                            self.error = format!("entry asset {uid} is not a scene");
+                            return Err(Error(self.error.clone()));
+                        };
+                        self.app.load_scene_asset(&scene, self.width, self.height)?;
+                        if let Some(shadow_size) = stream.shadow_map_size {
+                            for pipeline in self.app.pipelines.values_mut() {
+                                pipeline.shadow_map_size = shadow_size;
+                            }
+                        }
+                        stream.entry_scene_loaded = true;
+                        self.status = 2;
+                        self.error.clear();
+                        stream
+                            .streamer
+                            .complete(generation, uid, &CookedAsset::Scene(scene));
+                    } else {
+                        self.app.assets.upsert_cooked(uid, &cooked);
+                        stream.streamer.complete(generation, uid, &cooked);
+                    }
+                }
+                Err(err) => {
+                    if !stream.entry_scene_loaded && uid == stream.entry_scene_uid {
+                        self.status = -1;
+                        self.error = err.0;
+                        return Err(Error(self.error.clone()));
+                    }
+                    log::warn!(target: "falx::stream", "async asset {uid} failed: {}", err.0);
+                    stream.streamer.fail(generation, uid, err.0);
+                }
+            }
+        }
+
+        Self::spawn_stream_jobs(&mut stream);
+        self.stream = Some(stream);
+        Ok(())
     }
 }
 
@@ -164,43 +254,25 @@ pub fn gpu_ready() -> bool {
     with(|s| s.device.is_some())
 }
 
-/// Keep the previous project live while a directory is being read. On error
-/// dropping this value releases all of the partially uploaded GPU resources.
-#[derive(Default)]
-pub struct PreviewUpload {
-    renderer: PbrRenderer,
-}
-
-impl PreviewUpload {
-    pub fn texture(&mut self, uid: AssetUid, texture: &TextureAsset) -> Result<()> {
-        with(|s| {
-            let device = s
-                .device
-                .as_ref()
-                .ok_or_else(|| Error("WebGPU is not initialized".into()))?;
-            self.renderer.stage_texture(device, uid, texture)
-        })
-    }
-
-    pub fn activate(
-        self,
-        world_id: WorldId,
-        scene: &SceneAsset,
-        assets: &[(AssetUid, Arc<CookedAsset>)],
-    ) -> Result<()> {
-        with(|s| {
-            let mut app = Application::default();
-            app.assets.load_cooked_batch(assets);
-            app.load_world_in_slot(world_id, scene, s.width, s.height)?;
-            app.set_active_world(world_id)?;
-            s.app = app;
-            s.pbr = self.renderer;
-            s.pending = None;
-            s.status = 2;
-            s.error.clear();
-            Ok(())
-        })
-    }
+/// Resets the active runtime `Application` and GPU cache cleanly for a newly opened project,
+/// activating `scene` immediately while remaining assets stream in asynchronously via `hot_swap_asset`.
+pub fn reset_and_preview_scene(
+    world_id: WorldId,
+    scene: &SceneAsset,
+    assets: &[(AssetUid, Arc<CookedAsset>)],
+) -> Result<()> {
+    with(|s| {
+        let mut app = Application::default();
+        app.assets.load_cooked_batch(assets);
+        app.load_world_in_slot(world_id, scene, s.width, s.height)?;
+        app.set_active_world(world_id)?;
+        s.app = app;
+        s.pbr = PbrRenderer::default();
+        s.stream = None;
+        s.status = 2;
+        s.error.clear();
+        Ok(())
+    })
 }
 
 pub fn preview_scene(
@@ -217,7 +289,7 @@ pub fn preview_scene(
         if let Some(lib) = shaders {
             s.set_shaders(lib);
         }
-        s.pending = None;
+        s.stream = None;
         s.status = 2;
         s.error.clear();
         Ok(())
@@ -254,74 +326,30 @@ pub fn update_transform(
     with(|s| s.app.update_transform(world_id, id, transform))
 }
 
-async fn load_paks<F: FileSystem + Clone + 'static>(fs: F, spec: String) -> Result<LoadedBundle> {
-    // Support comma-separated multi-pak list (e.g. "engine.fpak,game.fpak") or single "game.fpak".
-    let pak_paths: Vec<&str> = spec
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    ensure(!pak_paths.is_empty(), "empty pak list")?;
+/// Starts unified UID-addressed async asset streaming over `/.falx/cache/<platform>/<uid>.fcook`
+/// driven by `boot.json` in `input()`.
+pub fn request(mount: u32, _local: u32) -> Result<()> {
+    let raw = input();
+    let boot: WebBootManifest = serde_json::from_slice(&raw)
+        .map_err(|e| Error(format!("invalid boot.json manifest: {e}")))?;
+    let entry_scene_uid = AssetUid::parse(&boot.entry_scene)?;
+    let source = Arc::new(CacheDirectoryMount::new(
+        HttpFileSystem { mount },
+        boot.platform,
+    ));
+    let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy::default());
+    streamer.enqueue(entry_scene_uid, Some(ResourceKind::Scene));
 
-    let mut loader = MultiMountLoader::default();
-    let mut first_scene_uid = None;
-    let mut shader_uid = None;
-    for (idx, p) in pak_paths.iter().enumerate() {
-        let mount = PakMount::open(fs.clone(), p, 1).await?;
-        for (uid, meta) in mount.entries() {
-            if meta.kind == ResourceKind::Scene && first_scene_uid.is_none() {
-                first_scene_uid = Some(*uid);
-            }
-            if meta.kind == ResourceKind::ShaderLibrary {
-                shader_uid = Some(*uid);
-            }
-        }
-        loader.mount(idx as i32, Box::new(mount));
-    }
-
-    let scene_uid = first_scene_uid
-        .ok_or_else(|| Error("no scene entry found in mounted .fpak files".into()))?;
-    let mut loaded = loader.load_with_deps(scene_uid).await?;
-    let web_shaders = if let Some(suid) = shader_uid {
-        let s_items = loader.load_with_deps(suid).await?;
-        s_items
-            .into_iter()
-            .find_map(|(_, a)| match a.as_ref() {
-                CookedAsset::ShaderLibrary(lib) => Some(lib.clone()),
-                _ => None,
-            })
-            .unwrap_or_default()
-    } else {
-        ShaderLibrary::default()
-    };
-
-    let entry_scene = loaded
-        .iter()
-        .find_map(|(u, a)| {
-            if *u == scene_uid
-                && let CookedAsset::Scene(sc) = a.as_ref()
-            {
-                return Some(sc.clone());
-            }
-            None
-        })
-        .ok_or_else(|| Error("failed to decode entry scene from pak".into()))?;
-    loaded.retain(|(u, _)| *u != scene_uid);
-
-    Ok(LoadedBundle {
-        entry_scene,
-        assets: loaded,
-        web_shaders,
-    })
-}
-
-pub fn request(mount: u32, local: u32) -> Result<()> {
-    let path = String::from_utf8(input()).map_err(|_| Error("invalid load path".into()))?;
     with(|s| {
-        s.pending = Some(if local != 0 {
-            Box::pin(load_paks(LocalFileSystem { mount }, path))
-        } else {
-            Box::pin(load_paks(HttpFileSystem { mount }, path))
+        s.app = Application::default();
+        s.pbr = PbrRenderer::default();
+        s.stream = Some(StreamSession {
+            source,
+            streamer,
+            entry_scene_uid,
+            shadow_map_size: boot.shadow_map_size,
+            entry_scene_loaded: false,
+            inflight: Vec::new(),
         });
         s.status = 1;
         s.error.clear();
@@ -333,23 +361,7 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
     with(|s| {
         s.width = width.clamp(1, 8192);
         s.height = height.clamp(1, 8192);
-        if let Some(job) = s.pending.as_mut()
-            && let Poll::Ready(result) = job.as_mut().poll(&mut Context::from_waker(Waker::noop()))
-        {
-            s.pending = None;
-            match result {
-                Ok(bundle) => {
-                    s.apply_bundle(bundle)?;
-                    s.status = 2;
-                    s.error.clear();
-                }
-                Err(error) => {
-                    s.status = -1;
-                    s.error = error.0;
-                    return Err(Error(s.error.clone()));
-                }
-            }
-        }
+        s.pump_stream()?;
         s.app.resize(s.width, s.height);
         if s.app.worlds.is_empty() || s.pbr_shaders.variants.is_empty() {
             return Ok(());
@@ -475,6 +487,19 @@ macro_rules! export_browser_runtime {
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_status() -> i32 {
             browser::with(|s| s.status)
+        }
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_load_shaders() -> i32 {
+            let bytes = browser::input();
+            browser::result(browser::load_web_shaders(&bytes))
+        }
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_pending_assets() -> u32 {
+            browser::with(|s| s.pending_assets())
+        }
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_assets_settled() -> bool {
+            browser::with(|s| s.assets_settled())
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_request_load(mount: u32, local: u32) -> i32 {

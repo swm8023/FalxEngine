@@ -22,6 +22,9 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   const unreadErrors = useConsoleStore((s) => s.unreadErrors);
   const clearUnreadErrors = useConsoleStore((s) => s.clearUnreadErrors);
   const mode = useEditorStore((s) => s.bridge?.mode || "wasm");
+  const isReadOnly = useEditorStore((s) => s.isReadOnly);
+  const streamProgress = useEditorStore((s) => s.streamProgress);
+  const streamTotal = streamProgress.loaded + streamProgress.queued + streamProgress.loading;
 
   const leftPanels = panelRegistry.byRegion("left");
   const rightPanels = panelRegistry.byRegion("right");
@@ -216,6 +219,22 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
           {statusMessage}
         </span>
         <span className="status-spacer" />
+        <span id="stream-progress" className="status-chip">
+          {streamProgress.settled
+            ? streamTotal > 0
+              ? `资产就绪 (${streamProgress.loaded}${streamProgress.failed > 0 ? ` · ${streamProgress.failed} 失败` : ""})`
+              : "资产就绪"
+            : `异步加载资产: ${streamProgress.loaded} / ${streamTotal}`}
+        </span>
+        {isReadOnly && (
+          <>
+            <span className="pill-sep" />
+            <span id="readonly-badge" className="status-chip" style={{ color: "#fbbf24" }}>
+              只读模式
+            </span>
+          </>
+        )}
+        <span className="pill-sep" />
         <span id="thumb-cache-stat" className="status-chip">
           {thumbnailStatsLabel}
         </span>

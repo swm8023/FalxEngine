@@ -12,7 +12,7 @@ use falx_runtime::{
     },
     foundation::{
         Error, Result,
-        binary::{content_version, hex_encode, sha256},
+        binary::{hex_encode, sha256},
         ensure,
     },
 };
@@ -275,6 +275,70 @@ impl DirectoryProject {
         Ok(proj)
     }
 
+    /// Lightweight bootstrap constructor used by the pure-Web editor: accepts the backend's
+    /// authoritative `AssetRegistry` plus lightweight text authoring files (`.toml`, `.meta`,
+    /// `settings/views.json`) with ZERO raw binary assets (`.png`/`.jpg`/`.hdr`/`.glb`).
+    pub fn from_bootstrap(
+        registry: AssetRegistry,
+        files: BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self> {
+        let manifest_bytes = files
+            .get("project.toml")
+            .ok_or_else(|| Error("project bootstrap missing project.toml".into()))?;
+        let manifest = ProjectManifest::parse(manifest_bytes)?;
+        let settings = if let Some(sb) = files.get("settings/render.toml") {
+            RenderSettings::parse(sb)?
+        } else {
+            RenderSettings::default()
+        };
+        ensure(
+            registry.get(manifest.entry_scene).is_some(),
+            &format!(
+                "project.toml entry_scene {} not found in registry",
+                manifest.entry_scene
+            ),
+        )?;
+        let active_scene = manifest.entry_scene;
+        let mut proj = Self {
+            manifest,
+            settings,
+            files,
+            registry,
+            active_scene,
+            file_hashes: BTreeMap::new(),
+        };
+        proj.refresh_file_hashes();
+        proj.refresh_registry_file()?;
+        Ok(proj)
+    }
+
+    /// Synchronizes the project's registry and optional lightweight text files from the backend
+    /// after server-side operations (rescan, upload import, move, delete, sub-asset extract).
+    pub fn sync_from_backend(
+        &mut self,
+        registry: AssetRegistry,
+        files: Option<BTreeMap<String, Vec<u8>>>,
+    ) -> Result<()> {
+        if let Some(next_files) = files {
+            if let Some(mb) = next_files.get("project.toml") {
+                self.manifest = ProjectManifest::parse(mb)?;
+            }
+            if let Some(sb) = next_files.get("settings/render.toml") {
+                self.settings = RenderSettings::parse(sb)?;
+            }
+            self.files = next_files;
+        }
+        self.registry = registry;
+        if self.registry.get(self.active_scene).is_none()
+            && self.registry.get(self.manifest.entry_scene).is_some()
+        {
+            self.active_scene = self.manifest.entry_scene;
+        }
+        self.refresh_file_hashes();
+        self.refresh_registry_file()?;
+        Ok(())
+    }
+
     pub fn rescan(&mut self) -> Result<Vec<String>> {
         let (registry, created) = scan_workspace(&mut self.files)?;
         self.registry = registry;
@@ -385,25 +449,9 @@ impl DirectoryProject {
     }
 
     /// Authoring file content hashes (excluding `.falx/` derived artifacts) used for dirty tracking
-    /// and incremental Local/OPFS/HTTP persistence. Backed by the incremental `file_hashes` cache.
+    /// and incremental backend persistence. Backed by the incremental `file_hashes` cache.
     pub fn authoring_hashes(&self) -> BTreeMap<String, String> {
         self.file_hashes.clone()
-    }
-
-    /// Generates an HTTP directory manifest JSON listing all authoring files and their hashes.
-    pub fn http_manifest_json(&self) -> Result<Vec<u8>> {
-        let entries: BTreeMap<String, String> = self
-            .files
-            .iter()
-            .filter(|(k, _)| !k.starts_with(".falx/cache/") && !k.starts_with(".falx/thumbnails/"))
-            .map(|(k, v)| (k.clone(), content_version(v)))
-            .collect();
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "name": self.manifest.name,
-            "engine_version": self.manifest.engine_version,
-            "files": entries,
-        }))
-        .map_err(|e| Error(format!("serialize manifest: {e}")))
     }
 
     /// Encodes all authoring files (excluding `.falx/cache/` and `.falx/thumbnails/`) into a standard stored-ZIP archive.

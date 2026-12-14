@@ -17,7 +17,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     bridge,
     ready,
     bootError,
-    loadingProject,
+    streamProgress,
     projectEpoch,
     snapshot,
     backendLabel,
@@ -40,11 +40,18 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
       setModelInfo(null);
       return;
     }
-    try {
-      setModelInfo(bridge.inspectModel(activeTab.uid));
-    } catch {
-      setModelInfo(null);
-    }
+    let active = true;
+    void bridge
+      .inspectModel(activeTab.uid)
+      .then((insp) => {
+        if (active) setModelInfo(insp);
+      })
+      .catch(() => {
+        if (active) setModelInfo(null);
+      });
+    return () => {
+      active = false;
+    };
   }, [activeTab.kind, activeTab.uid, bridge]);
 
   const isMock = bridge?.mode === "mock";
@@ -112,9 +119,9 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           <canvas id="viewport" tabIndex={-1} ref={canvasRef} className="viewport-canvas"
             data-flying={!!navigating} data-scene={sceneNavigation}
             data-render-scale={renderScale} aria-label="场景视口" />
-          {sceneNavigation && bridge && !loadingProject && <ViewportOverlay canvasRef={canvasRef} bridge={bridge} />}
-          <div id="loading" className="loading-overlay" role="status" hidden={ready && !bootError && !loadingProject}>
-            {bootError ? `初始化失败: ${bootError}` : loadingProject || "正在初始化 WebGPU…"}
+          {sceneNavigation && bridge && <ViewportOverlay canvasRef={canvasRef} bridge={bridge} />}
+          <div id="loading" className="loading-overlay" role="status" hidden={ready && !bootError}>
+            {bootError ? `初始化失败: ${bootError}` : "正在初始化 WebGPU…"}
           </div>
 
           <div className="vp-hud-tl">
@@ -174,6 +181,11 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           </div>
 
           <div className="vp-hud-tr vp-focus-controls">
+            {ready && !streamProgress.settled && (
+              <div id="viewport-stream-badge" className="vp-pill" style={{ color: "#93c5fd" }}>
+                异步流式加载 {streamProgress.loaded} / {streamProgress.loaded + streamProgress.queued + streamProgress.loading}…
+              </div>
+            )}
             {focusMode && (
               <button
                 id="btn-exit-focus"

@@ -104,6 +104,32 @@ impl Editor {
         self.saved_hashes = self.project.authoring_hashes();
     }
 
+    pub fn acknowledge_file(&mut self, path: &str) {
+        if let Some(hash) = self.project.file_hash(path) {
+            self.saved_hashes.insert(path.to_owned(), hash.to_owned());
+        } else {
+            self.saved_hashes.remove(path);
+        }
+    }
+
+    pub fn sync_from_backend(
+        &mut self,
+        registry: AssetRegistry,
+        files: Option<BTreeMap<String, Vec<u8>>>,
+        acknowledge_save: bool,
+    ) -> Result<()> {
+        let had_files = files.is_some();
+        self.project.sync_from_backend(registry, files)?;
+        if acknowledge_save {
+            self.acknowledge_save();
+            if had_files {
+                self.undo.clear();
+                self.redo.clear();
+            }
+        }
+        Ok(())
+    }
+
     /// Computes incremental file writes and deletes relative to last acknowledged save snapshot.
     pub fn pending_file_sync(&self) -> PendingFileSync {
         let current = self.project.authoring_hashes();
@@ -1215,7 +1241,12 @@ mod tests {
             asset_ops::inspect_texture(&mut editor.project, tex_uid, CookPlatform::Pc, 0).unwrap();
         assert_eq!(insp.cooked_format, CookedPixelFormat::Bc7RgbaUnormSrgb);
         let mut new_meta = insp.meta;
-        new_meta.platforms.entry("pc".into()).or_default().format = Some(CookedPixelFormat::Bc3RgbaUnormSrgb);
+        assert!(
+            new_meta.platforms.is_empty(),
+            "auto-generated texture .meta must keep platforms empty"
+        );
+        new_meta.platforms.entry("pc".into()).or_default().format =
+            Some(CookedPixelFormat::Bc3RgbaUnormSrgb);
         let recooked = editor
             .update_texture_meta(tex_uid, new_meta, CookPlatform::Pc)
             .unwrap();
@@ -1457,5 +1488,85 @@ mod tests {
         editor.undo();
         assert!(!editor.dirty());
         assert_hashes_match_full(&editor.project);
+    }
+
+    #[test]
+    fn bootstrap_project_streams_without_raw_binaries_and_discovers_transitive_deps() {
+        // Build a complete source project first, then strip all raw binary files (.png/.glb)
+        // to simulate the backend /api/project/bootstrap payload.
+        let mut full = Editor::new(DirectoryProject::new("BootstrapDemo"));
+        let tex_uid = full
+            .import_asset("textures", "albedo.png", tiny_png([180, 90, 60, 255]))
+            .unwrap();
+        let cube = builtin_cube_mesh();
+        let glb = build_sample_glb(
+            &[("prop", &cube, Some(0))],
+            &[("steel", [0.7, 0.7, 0.75, 1.0], 0.8, 0.25)],
+            None,
+        );
+        let model_uid = full.import_asset("models", "prop.glb", glb).unwrap();
+        let mat_uid = full.create_material("materials", "prop_mat").unwrap();
+        let mut mat = asset_ops::read_material_toml(&full.project, mat_uid).unwrap();
+        mat.base_color_texture = Some(tex_uid);
+        full.update_material(mat_uid, mat).unwrap();
+        let ent = full.add_entity("mesh", None, Some(model_uid)).unwrap();
+        full.set_entity_material(ent, 0, Some(mat_uid)).unwrap();
+
+        // Cook the mesh from full project so we have real .fcook bytes to stream in.
+        let mesh_fcook = {
+            let mut cooker = falx_build::cook::LazyCooker::new(
+                &mut full.project.files,
+                &full.project.registry,
+            );
+            cooker
+                .cook_uid(model_uid, CookPlatform::Web)
+                .unwrap()
+                .encode()
+                .unwrap()
+        };
+
+        // Strip all non-text files (.png, .glb) and .falx/* to form lightweight bootstrap files.
+        let text_files: BTreeMap<String, Vec<u8>> = full
+            .project
+            .files
+            .iter()
+            .filter(|(k, _)| {
+                !k.starts_with(".falx/")
+                    && (k.ends_with(".toml") || k.ends_with(".meta") || k.ends_with(".json"))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert!(!text_files.contains_key("assets/textures/albedo.png"));
+        assert!(!text_files.contains_key("assets/models/prop.glb"));
+
+        let mut boot_proj =
+            DirectoryProject::from_bootstrap(full.project.registry.clone(), text_files).unwrap();
+        assert_eq!(boot_proj.manifest.name, "BootstrapDemo");
+
+        let mut loaded_keys = BTreeMap::new();
+        let (_scene, native_delta, pending_remote) = asset_ops::cook_active_scene_streaming(
+            &mut boot_proj,
+            CookPlatform::Web,
+            &mut loaded_keys,
+        )
+        .unwrap();
+        // Native .material.toml cooks immediately; external mesh and texture are queued for remote .fcook fetch.
+        assert!(native_delta.contains_key(&mat_uid));
+        assert!(pending_remote.contains(&model_uid));
+        assert!(pending_remote.contains(&tex_uid));
+
+        // Applying streamed cooked mesh bytes via decode_auto discovers its embedded material dep.
+        let (decoded, new_deps) = asset_ops::decode_cooked_asset_for_project(
+            &boot_proj,
+            model_uid,
+            &mesh_fcook,
+            &mut loaded_keys,
+        )
+        .unwrap();
+        assert!(matches!(decoded, CookedAsset::Mesh(_)));
+        assert!(
+            !new_deps.is_empty(),
+            "decoded mesh must surface its un-resident default material dependency"
+        );
     }
 }

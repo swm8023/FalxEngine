@@ -463,4 +463,39 @@ mod tests {
             assert!(x < 0.24 && y < 0.13 && (x > 0.2 || y > 0.10), "{x} {y}");
         }
     }
+
+    #[test]
+    fn unresident_mesh_is_skipped_safely_by_pick_geometry_and_outline() {
+        let mut world = World::new(WorldId(1));
+        let assets = AssetStore::default();
+        let entity = world.ecs.spawn();
+        let pending_uid = AssetUid::deterministic("test", "pending_mesh");
+        world.source_id_to_entity.insert(9, entity);
+        world
+            .ecs
+            .insert(entity, LocalTransform(Transform::default()))
+            .unwrap();
+        world
+            .ecs
+            .insert(
+                entity,
+                MeshRenderer {
+                    mesh: assets.mesh_handle(pending_uid),
+                    materials: Vec::new(),
+                    cast_shadow: true,
+                    receive_shadow: true,
+                    lightmap: None,
+                    reflection_plane: None,
+                },
+            )
+            .unwrap();
+        propagate_transforms(&mut world.ecs, 0);
+
+        let v = view(&world, &assets);
+        assert_eq!(v.pick(0.0, 0.0), 0);
+        assert!(v.outline(9, 128, 128).is_empty());
+        let geom = v.geometry(9);
+        assert_eq!(geom.len(), 42);
+        assert_eq!(&geom[32..38], &[0.0; 6]);
+    }
 }
