@@ -2,9 +2,11 @@
 // The source directory and geometry exist only in this test. No UE content.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { spawn, execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 import { chromium } from "playwright";
-import { preview } from "vite";
 
 function chart() {
   // Put a narrow red stripe just to the right of centre on an emissive
@@ -112,11 +114,29 @@ mesh = "${model}"
 materials = ["${glass}", "${red}", "${green}"]
 `
   };
-  const hashes = Object.fromEntries(Object.entries(files).map(([k, v]) =>
-    [k, createHash("sha256").update(v).digest("hex").slice(0,16)]));
-  files[".falx/manifest.json"] = JSON.stringify({ name: "Lens", entry_scene: scene, engine_version: "0.2", files:hashes });
-  files[".falx/thumbnails/index.json"] = "{}";
   return files;
+}
+
+async function startServer(projectDir) {
+  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
+  execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
+  const exe = resolve(targetDir, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
+  const child = spawn(exe, ["serve", "--project", projectDir, "--host", "127.0.0.1", "--port", "0", "--read-only"], {
+    stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+  });
+  let out = "", err = "";
+  child.stderr.on("data", b => { err += b; });
+  const base = await new Promise((ok, fail) => {
+    const timer = setTimeout(() => fail(new Error("server timeout: " + err)), 60000);
+    timer.unref();
+    child.once("exit", code => { clearTimeout(timer); fail(new Error("server exited " + code + ": " + err)); });
+    child.stdout.on("data", b => {
+      out += b;
+      const m = out.match(/http:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d+)/);
+      if (m) { clearTimeout(timer); ok("http://127.0.0.1:" + m[1]); }
+    });
+  });
+  return { base, close: () => child.kill() };
 }
 
 async function captureStripe(canvas) {
@@ -140,25 +160,28 @@ async function captureStripe(canvas) {
 }
 
 test("WebGPU glass resolves both focal regions and camera preview stays transient", { timeout: 90000 }, async t => {
-  const server = await preview({ configFile: false, build: { outDir: "dist/editor" },
-    preview: { host: "127.0.0.1", port: 0, open: false } });
+  await mkdir("build/verification", { recursive: true });
+  const projectDir = await mkdtemp("build/verification/optics-");
+  const files = fixture();
+  for (const [rel, data] of Object.entries(files)) {
+    const full = resolve(projectDir, rel);
+    await mkdir(dirname(full), { recursive: true });
+    await writeFile(full, data);
+  }
+  const server = await startServer(projectDir);
   let browser;
   try {
-    const files = fixture();
     browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
     const page = await browser.newPage({viewport:{width:880, height:560}});
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
     page.on("console", e => { if (e.type() === "error") errors.push(e.text()); });
-    await page.route("**/lens/**", route => {
-      const name = new URL(route.request().url()).pathname.slice("/lens/".length);
-      return route.fulfill({ status: files[name] ? 200 : 404, body: files[name] || "" });
-    });
-    await page.goto(server.resolvedUrls.local[0] + "?preview=lens&screen=1&view=near");
+    await page.goto(server.base + "/?screen=1&view=near");
     const canvas = page.locator("#viewport"), views = page.locator("#view-bookmarks");
     await views.waitFor({timeout:25000}).catch(async err => {
       throw new Error(err.message + " " + errors.join(" ") + " " + (await page.locator("body").innerText()).slice(-800));
     });
+    await page.waitForFunction(() => document.querySelector("#viewport")?.dataset.assetsSettled === "true", undefined, { timeout: 25000 });
     assert.match(await canvas.getAttribute("data-backend"), /BrowserWebGpu/);
     assert.equal(await views.inputValue(), "near");
     const near = await captureStripe(canvas);
@@ -177,10 +200,9 @@ test("WebGPU glass resolves both focal regions and camera preview stays transien
     await page.locator("#vt-views").click();
     await page.locator("#reset-views").click();
     assert.equal(await views.inputValue(), "");
-    assert.equal(await page.locator("#saved-state").textContent(), "已保存");
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();
-    await server.close();
+    server.close();
   }
 });

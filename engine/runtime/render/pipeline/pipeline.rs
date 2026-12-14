@@ -420,6 +420,7 @@ impl PbrRenderer {
         self.last_rp_group_count = rp_group_count;
 
         if let Some(frame_target) = acquired {
+            drop(frame_target.color);
             device.surface().present(frame_target.image)?;
         }
         Ok(true)

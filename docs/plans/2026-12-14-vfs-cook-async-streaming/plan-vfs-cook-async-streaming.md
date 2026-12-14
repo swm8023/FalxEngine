@@ -150,7 +150,7 @@
 
 **Acceptance:** 所有自动化测试（Rust 全工作区单测 + host/browser Playwright E2E + Web 独立发布 Server 渲染 + Native 离线验证 + `examples/college-office` 超 256 MiB 零原图请求/懒 Cook 缓存命中实测）全部通过；`docs/wiki/engine/architecture.md` 同步反映最新架构；完成 `git-workflow` `finalize`。
 
-- [ ] **Step 1:** 更新 `engine/tools/zip-test-utils.mjs`、`host.test.mjs`、`browser.test.mjs`、`optics.test.mjs` 与 `ue_office_cinematic.py`：移除旧 `manifest.json` 写出与断言；补充端到端验证用例覆盖零原图请求、`/assets/*` 拒绝、`/.falx/cache/web/<uid>.fcook` 懒 Cook 与二次命中、异步渐进渲染、`.meta` 平台默认/显式覆写/恢复默认、只读模式、后端磁盘导出、以及启动独立 `falx-web-server` 的 Web 发布播放器 E2E 渲染。
-- [ ] **Step 2:** 运行全量验证：`cargo test --workspace`、`cargo check --target wasm32-unknown-unknown -p falx-editor -p falx-web-launcher`、`cargo run -- build`、`node --test engine/tools/host.test.mjs`、`node --test engine/tools/browser.test.mjs`；若本机存在 `examples/college-office`，启动单项目后端实测大工程（> 256 MiB）扫描、按 UID 懒 Cook 写入 `.falx/cache/web/<uid>.fcook`、二次命中与无头浏览器零 PNG 原图请求渲染。
-- [ ] **Step 3:** 按 `wiki` skill 规则更新 `docs/wiki/engine/architecture.md`，同步 `.falx/` 缓存布局、默认/覆写 `.meta` 规则、VFS 路由、单项目编辑器 Server、独立 Web 发布 Server 与三端异步流式加载架构。
-- [ ] **Step 4:** 核查全部 `docs/scope/2026-12-14-vfs-cook-async-streaming.md` 验收项与 `git status -sb`，先对 Task 6 执行 Git checkpoint，再按 `git-workflow` 执行 `finalize`（sync/rebase、push、视 `main` 干净状态合入与清理）。
+- [x] **Step 1:** 更新 `engine/tools/zip-test-utils.mjs`、`host.test.mjs`、`browser.test.mjs`、`optics.test.mjs` 与 `ue_office_cinematic.py`：移除旧 `manifest.json` 写出与断言；补充端到端验证用例覆盖零原图请求、`/assets/*` 拒绝、`/.falx/cache/web/<uid>.fcook` 懒 Cook 与二次命中、异步渐进渲染、`.meta` 平台默认/显式覆写/恢复默认、只读模式、后端磁盘导出、以及启动独立 `falx-web-server` 的 Web 发布播放器 E2E 渲染。
+- [x] **Step 2:** 运行全量验证：`cargo test --workspace`、`cargo check --target wasm32-unknown-unknown -p falx-editor -p falx-web-launcher`、`cargo run -- build`、`node --test engine/tools/host.test.mjs`、`node --test engine/tools/browser.test.mjs`；若本机存在 `examples/college-office`，启动单项目后端实测大工程（> 256 MiB）扫描、按 UID 懒 Cook 写入 `.falx/cache/web/<uid>.fcook`、二次命中与无头浏览器零 PNG 原图请求渲染。
+- [x] **Step 3:** 按 `wiki` skill 规则更新 `docs/wiki/engine/architecture.md`，同步 `.falx/` 缓存布局、默认/覆写 `.meta` 规则、VFS 路由、单项目编辑器 Server、独立 Web 发布 Server 与三端异步流式加载架构。
+- [x] **Step 4:** 核查全部 `docs/scope/2026-12-14-vfs-cook-async-streaming.md` 验收项与 `git status -sb`，先对 Task 6 执行 Git checkpoint，再按 `git-workflow` 执行 `finalize`（sync/rebase、push、视 `main` 干净状态合入与清理）。

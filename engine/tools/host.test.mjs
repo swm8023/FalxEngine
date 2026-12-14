@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { HttpFileSystem } from "../launchers/web/host/file-system.js";
 import { viewportSize } from "../launchers/web/host/engine.js";
@@ -24,14 +24,15 @@ async function server(handler) {
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   return { url: "http://127.0.0.1:" + server.address().port + "/", close: () => new Promise(resolve => server.close(resolve)) };
 }
-test("HTTP ranges, manifest, bounded fallback, versions, read-only and conditional write errors", async () => {
+
+test("HTTP readAll, ranges, bounded fallback, versions, read-only and conditional write errors (no readManifest)", async () => {
   const payload = Buffer.from(Array.from({ length: 10000 }, (_, i) => i % 251));
-  const manifest = Buffer.from(JSON.stringify({ version: 1, files: { "project.toml": { size: 10, sha256: "abc" } } }));
+  const fcookPayload = Buffer.from("FLXTEX01-cooked-payload");
   let etag = '"one"';
   const host = await server((request, response) => {
-    if (request.url === "/.falx/manifest.json") {
-      response.writeHead(200, { "Content-Type": "application/json", "Content-Length": manifest.length, ETag: etag });
-      response.end(manifest);
+    if (request.url === "/.falx/cache/web/test.fcook") {
+      response.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": fcookPayload.length, ETag: etag });
+      response.end(fcookPayload);
       return;
     }
     if (request.method === "PUT") {
@@ -49,8 +50,8 @@ test("HTTP ranges, manifest, bounded fallback, versions, read-only and condition
   });
   try {
     const fs = new HttpFileSystem(host.url);
-    const parsed = await fs.readManifest();
-    assert.ok(parsed.files["project.toml"]);
+    assert.equal(typeof fs.readManifest, "undefined", "HttpFileSystem must not expose legacy readManifest()");
+    assert.deepEqual(await fs.readAll(".falx/cache/web/test.fcook"), new Uint8Array(fcookPayload));
     await fs.metadata("range");
     assert.deepEqual(await fs.readRange("range", 230, 55), new Uint8Array(payload.subarray(230, 285)));
     assert.deepEqual(await fs.readRange("ignore", 500, 31), new Uint8Array(payload.subarray(500, 531)));
@@ -66,7 +67,7 @@ test("HTTP ranges, manifest, bounded fallback, versions, read-only and condition
   } finally { await host.close(); }
 });
 
-test("editor Wasm bindings preserve directory project, UID move stability, asset editors, and ZIP roundtrip", async () => {
+test("editor Wasm bindings support zero-raw-image bootstrap, async cooked streaming, and .meta default/override serialization", async () => {
   const exports = await import(pathToFileURL(resolve("dist/editor/editor-runtime.js")));
   const wasm = await exports.default({ module_or_path: await readFile("dist/editor/editor-runtime_bg.wasm") });
   const input = data => {
@@ -78,14 +79,88 @@ test("editor Wasm bindings preserve directory project, UID move stability, asset
   const textOut = () => new TextDecoder().decode(output());
   const state = () => { exports.editor_state(); return JSON.parse(textOut()); };
 
-  input("Roundtrip 中文");
-  assert.equal(exports.editor_new(), 0);
-  const initialCount = state().scene.entities.length;
-  assert.ok(initialCount >= 3);
-  exports.editor_ack_save();
+  // Legacy raw-texture / manifest / ZIP Wasm entrypoints must be completely absent.
+  for (const removed of [
+    "editor_new",
+    "editor_open_zip",
+    "editor_manifest_json",
+    "editor_texture_source",
+    "editor_cook_web_texture",
+  ]) {
+    assert.equal(exports[removed], undefined, `legacy Wasm export ${removed} must be removed`);
+  }
+
+  const sceneUid = "11111111-1111-4111-8111-111111111111";
+  const matUid = "22222222-2222-4222-8222-222222222222";
+  const texUid = "33333333-3333-4333-8333-333333333333";
+  const cubeUid = "00000000-0000-4000-8000-000000000001";
+  const litUid = "00000000-0000-4000-8000-000000000010";
+
+  // Lightweight bootstrap payload: zero raw PNG/GLB bytes in memory.
+  const bootstrap = {
+    registry: {
+      records: {
+        [sceneUid]: {
+          uid: sceneUid,
+          package_path: "/assets/scenes/main",
+          kind: "Scene",
+          source_file: "assets/scenes/main.scene.toml",
+          meta_file: null,
+          sub_name: null,
+          sub_index: null,
+          source_hash: "aaaaaaaaaaaaaaaa",
+          is_builtin: false,
+        },
+        [matUid]: {
+          uid: matUid,
+          package_path: "/assets/materials/brick",
+          kind: "Material",
+          source_file: "assets/materials/brick.material.toml",
+          meta_file: null,
+          sub_name: null,
+          sub_index: null,
+          source_hash: "bbbbbbbbbbbbbbbb",
+          is_builtin: false,
+        },
+        [texUid]: {
+          uid: texUid,
+          package_path: "/assets/textures/albedo",
+          kind: "Texture",
+          source_file: "assets/textures/albedo.png",
+          meta_file: "assets/textures/albedo.png.meta",
+          sub_name: null,
+          sub_index: null,
+          source_hash: "cccccccccccccccc",
+          is_builtin: false,
+        },
+      },
+      path_to_uid: {
+        "/assets/scenes/main": sceneUid,
+        "/assets/materials/brick": matUid,
+        "/assets/textures/albedo": texUid,
+      },
+    },
+    files: {
+      "project.toml": `name = "Bootstrap 中文"\nengine_version = "0.2"\nentry_scene = "${sceneUid}"\n`,
+      "settings/render.toml": "shadow_map_size = 1024\nmax_lights = 16\ndefault_exposure = 1.0\n",
+      "assets/textures/albedo.png.meta": `uid = "${texUid}"\nimporter_version = 1\nkind = "texture"\n\n[texture]\ncolor_space = "srgb"\ngenerate_mips = true\nmax_size = 2048\n`,
+      "assets/materials/brick.material.toml": `uid = "${matUid}"\nshader = "${litUid}"\nbase_color = [1.0, 1.0, 1.0, 1.0]\nmetallic = 0.1\nroughness = 0.5\nbase_color_texture = "${texUid}"\n`,
+      "assets/scenes/main.scene.toml": `uid = "${sceneUid}"\nname = "Main"\n[[entities]]\nid = 1\nname = "Cube"\nposition = [0.0, 0.5, 0.0]\n[entities.mesh_renderer]\nmesh = "${cubeUid}"\nmaterials = ["${matUid}"]\n`,
+    },
+  };
+
+  input(JSON.stringify(bootstrap));
+  assert.equal(exports.editor_open_bootstrap(), 0);
+  const initialPending = JSON.parse(textOut());
+  assert.ok(
+    initialPending.includes(texUid),
+    `bootstrap must queue un-resident external texture ${texUid} for async .fcook fetch, got ${JSON.stringify(initialPending)}`
+  );
   assert.equal(state().dirty, false);
+  assert.equal(state().name, "Bootstrap 中文");
 
   // Add entity, undo, redo, transform validation
+  const initialCount = state().scene.entities.length;
   assert.equal(exports.editor_add_entity("cube", 0, ""), 0);
   assert.equal(state().scene.entities.length, initialCount + 1);
   assert.equal(exports.editor_undo(), 0);
@@ -98,56 +173,30 @@ test("editor Wasm bindings preserve directory project, UID move stability, asset
   assert.equal(exports.editor_transform(addedId, 0, 0, 0, 0, 0, 0, 0, 1, 1), -1);
   assert.deepEqual(state(), before);
 
-  // Import external PNG, create material referencing UID, move PNG, confirm UID link stays intact
-  const tilesPng = await readFile("examples/pbr/assets/textures/tiles.png");
-  input(tilesPng);
-  assert.equal(exports.editor_import_asset("assets/textures", "tiles.png"), 0);
-  const texUid = textOut();
-  assert.equal(exports.editor_create_material("assets/materials", "brick"), 0);
-  const matUid = textOut();
+  // Creating a native material preserves external registry entries without rescanning raw binaries.
+  assert.equal(exports.editor_create_material("assets/materials", "extra"), 0);
+  const extraMatUid = textOut();
+  assert.ok(state().assets.some(a => a.uid === texUid), "external texture record must stay intact");
+  assert.ok(state().assets.some(a => a.uid === extraMatUid));
+
+  // Prepare texture .meta write: explicit override vs empty platforms (reset to default)
   input(JSON.stringify({
-    uid: matUid,
-    baseColor: [1, 1, 1, 1],
-    emissiveFactor: [0, 0, 0],
-    metallic: 0.1,
-    roughness: 0.5,
-    normalScale: 1.0,
-    occlusionStrength: 1.0,
-    alphaMode: "Opaque",
-    alphaCutoff: 0.5,
-    doubleSided: false,
-    baseColorTexture: texUid,
-    normalTexture: null,
-    metallicRoughnessTexture: null,
-    occlusionTexture: null,
-    emissiveTexture: null,
+    texture_type: "color",
+    color_space: "srgb",
+    generate_mips: true,
+    max_size: 2048,
+    platforms: { web: { format: "rgba8_unorm_srgb" } },
   }));
-  assert.equal(exports.editor_update_material(matUid), 0);
-  assert.equal(exports.editor_move_asset(texUid, "assets/moved/brick_tiles.png"), 0);
-  const movedAsset = state().assets.find(a => a.uid === texUid);
-  assert.equal(movedAsset.packagePath, "/assets/moved/brick_tiles");
+  assert.equal(exports.editor_prepare_texture_meta_write(texUid), 0);
+  const overrideWrite = JSON.parse(textOut());
+  assert.equal(overrideWrite.path, "assets/textures/albedo.png.meta");
+  assert.match(overrideWrite.content, /rgba8_unorm_srgb/);
 
-  // Inspect texture for PC & Android compressed formats
-  assert.equal(exports.editor_inspect_texture(texUid, "pc", 0), 0);
-  const pcInsp = JSON.parse(textOut());
-  assert.match(pcInsp.cooked_format, /bc7/i);
-
-  // ZIP roundtrip + manifest generation
-  assert.equal(exports.editor_manifest_json(), 0);
-  const manifest = JSON.parse(textOut());
-  assert.ok(manifest.files["project.toml"]);
-  assert.equal(exports.editor_zip_bytes(), 0);
-  const zipBytes = output();
-  assert.equal(zipBytes[0], 0x50);
-  assert.equal(zipBytes[1], 0x4b);
-
-  input(zipBytes);
-  assert.equal(exports.editor_open_zip(), 0);
-  assert.equal(state().dirty, false);
-  assert.equal(state().scene.entities.length, initialCount + 1);
-  assert.equal(state().assets.find(a => a.uid === texUid).packagePath, "/assets/moved/brick_tiles");
-
-  const root = "build/verification";
-  await mkdir(root, { recursive: true });
-  await writeFile(root + "/project.zip", zipBytes);
+  input(JSON.stringify({
+    texture_type: "color",
+    platforms: {},
+  }));
+  assert.equal(exports.editor_prepare_texture_meta_write(texUid), 0);
+  const defaultWrite = JSON.parse(textOut());
+  assert.doesNotMatch(defaultWrite.content, /\[texture\.platforms/);
 });

@@ -922,18 +922,10 @@ impl ProjectServer {
             Ok(CookedAsset::Texture(t)) => t,
             _ => return HttpResponse::text(500, "failed decoding cooked texture"),
         };
-        let eff = tex_meta.effective_rule_for(platform, &record.source_file);
+        let eff = tex_meta.effective_rule_detail(platform);
         let mut platform_defaults = BTreeMap::new();
         for p in [CookPlatform::Web, CookPlatform::Pc, CookPlatform::Android] {
-            platform_defaults.insert(
-                p.as_str().to_owned(),
-                TextureMeta::default_format_for(
-                    p,
-                    tex_meta.color_space,
-                    &record.source_file,
-                    tex_meta.detail_from_height,
-                ),
-            );
+            platform_defaults.insert(p.as_str().to_owned(), tex_meta.default_format(p));
         }
         let mip_idx = mip_level.min(tex.mips.len().saturating_sub(1));
         let mip = &tex.mips[mip_idx];
@@ -1548,7 +1540,7 @@ mod tests {
             let (hdr, body) = h.join().unwrap();
             assert!(hdr.starts_with("HTTP/1.1 200"), "hdr={hdr}");
             match CookedAsset::decode_auto(&body).unwrap() {
-                CookedAsset::Texture(t) => assert_eq!(t.format, CookedPixelFormat::Bc7RgbaUnormSrgb),
+                CookedAsset::Texture(t) => assert_eq!(t.format, CookedPixelFormat::Bc3RgbaUnormSrgb),
                 other => panic!("expected texture, got {other:?}"),
             }
         }
@@ -1580,7 +1572,7 @@ mod tests {
         assert!(insp_hdr.starts_with("HTTP/1.1 200"));
         let insp_json: serde_json::Value = serde_json::from_slice(&insp_body).unwrap();
         assert_eq!(insp_json["is_override"], false);
-        assert_eq!(insp_json["effective_format"], "bc7_rgba_unorm_srgb");
+        assert_eq!(insp_json["effective_format"], "bc3_rgba_unorm_srgb");
 
         shutdown.stop();
         worker.join().unwrap().unwrap();

@@ -2,8 +2,21 @@ import assert from "node:assert/strict";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
+const webServerBinary = process.platform === "win32" ? "FalxWebServer.exe" : "falx-web-server";
 const requiredFiles = {
-  web: ["index.html", "runtime.js", "runtime_bg.wasm", "engine.js", "file-system.js", "texture-check.wgsl", "compute-check.wgsl", "paks.json"],
+  web: [
+    "index.html",
+    "runtime.js",
+    "runtime_bg.wasm",
+    "engine.js",
+    "file-system.js",
+    "texture-check.wgsl",
+    "compute-check.wgsl",
+    "boot.json",
+    "shaders.fshader",
+    "paks.json",
+    webServerBinary,
+  ],
   dx12: ["FalxGame.exe", "paks.json"],
   vulkan: ["FalxGame.exe", "paks.json"],
 };
@@ -81,7 +94,11 @@ export function validateExport(bytes, target) {
     assert.equal(header.getUint32(8, true), 3, `${pakName} must be .fpak v3`);
     assert.equal(header.getUint32(12, true), expectedTargetId, `${pakName} target mismatch`);
   }
-  if (target !== "web") assert.equal(new TextDecoder().decode(entries.get("FalxGame.exe").subarray(0, 2)), "MZ");
+  if (target !== "web") {
+    assert.equal(new TextDecoder().decode(entries.get("FalxGame.exe").subarray(0, 2)), "MZ");
+  } else if (process.platform === "win32") {
+    assert.equal(new TextDecoder().decode(entries.get("FalxWebServer.exe").subarray(0, 2)), "MZ");
+  }
   return entries;
 }
 export async function extractExport(archive, directory, target) {

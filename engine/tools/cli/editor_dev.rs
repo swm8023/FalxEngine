@@ -15,7 +15,10 @@ pub fn run(
     port: u16,
     read_only: bool,
 ) -> Result<()> {
-    if !root.join("node_modules/vite/package.json").is_file() {
+    if !root
+        .ancestors()
+        .any(|dir| dir.join("node_modules/vite/package.json").is_file())
+    {
         return Err("Vite is missing. Run `npm ci` in the workspace root.".into());
     }
     let reserved = TcpListener::bind((host.as_str(), port))

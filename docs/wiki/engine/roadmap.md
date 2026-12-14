@@ -9,8 +9,12 @@
    - 类 Unity 目录式工程（`project.toml`、`settings/`、`scripts/` 占位、`assets/` 自由目录、`.falx/` 懒构建派生缓存），彻底移除旧单文件 `project.falx`（v1/v2）与 `Legacy` 管线。
    - 双标识资源管线（文件内 UID 引用防断链 + 运行时 Package Path 加载），支持 glTF/GLB（多子网格/材质槽/TRS 动画）、PNG/JPG/HDR 导入、按平台 BC/ASTC 懒压缩、IBL 预计算与多 `.fpak` v3 挂载。
    - 组件化 `World`、自动变更追踪、严格两桶（`Transform` + `RenderState`）增量同步、正交间接句柄（`AssetHandle<T>`）GPU 缓存热更新，以及 4-Pass 前向 PBR（ShadowMap + 5 通道 PBR 多光源 + IBL Skybox + ACES ToneMap）。
-   - 浏览器四区编辑器工作台（场景层级、底部资源浏览器、上下文 Inspector、主场景与贴图/模型/材质多标签编辑器），支持本地目录/OPFS、HTTP 目录清单与条件 `PUT` 及 ZIP 导入导出。
-   - 基准样例 `examples/small-scene/` 与迁移后的 `examples/pbr/` 通过 WebGPU、Windows DX12、Windows PC Vulkan 与 Android ARM64 Vulkan APK 四端自动化验证。 [公共架构](architecture.md)
+   - 纯 Web 单工程浏览器编辑器工作台（场景层级、底部资源浏览器、上下文 Inspector、主场景与贴图/模型/材质多标签编辑器、RenderGraph 可视化面板），全托管于项目后端 `/api/*` 与 `/.falx/cache/web/<uid>.fcook` 异步流式加载。
+   - 基准样例 `examples/small-scene/` 与迁移后的 `examples/pbr/` 通过 WebGPU（编辑器与独立 `falx-web-server` 发布包）、Windows DX12、Windows PC Vulkan 与 Android ARM64 Vulkan APK 四端自动化验证。 [公共架构](architecture.md)
+3. **VFS 路由、磁盘 Cook 缓存与三端统一异步流式加载**：
+   - 彻底移除 `.falx/manifest.json`、浏览器本地目录读取与前端 Wasm 压缩，磁盘流式扫描与 `DiskCooker` 解除 256 MiB 工程大小上限（已通过 1.05 GiB `examples/college-office` 实景验收）。
+   - `.meta` 平台默认与显式覆写分离（Web 默认 BC5/BC7 不回写 `.meta`，显式覆写如 `rgba8_unorm` 严格落盘至 `.falx/cache/<platform>/<uid>.fcook`），块压缩尺寸自动对齐。
+   - 独立 Web 发布服务端 `falx-web-server`（`PakSliceVfs`）将 `*.fpak` v3 切片映射为与编辑器一致的 `/.falx/cache/web/<uid>.fcook`；Web 编辑器、Web 发布端、Windows DX12/Vulkan 与 Android 统一使用 `AsyncAssetStreamer` + `LoadPolicy` 实现首帧即显示、其余资产渐进流式加载。 [设计规格](../../scope/2026-12-14-vfs-cook-async-streaming.md)
 
 ## 项目级后处理
 
@@ -22,4 +26,4 @@
 - **中期**：引入玩法脚本运行时（承接根目录 `scripts/`）、骨骼蒙皮动画、基础物理与音频子系统、iOS Metal 宿主与 Xcode 打包、macOS 原生桌面支持、原生端多线程并行命令录制。
 - **长期**：探索 GPU 驱动渲染（Indirect Draw / Meshlet）、遮挡剔除、细粒度纹理/几何流送与虚拟几何方案。
 
-详细设计约束与阶段验收参见设计规格。[小型场景架构](../../scope/2026-12-10-small-scene-architecture.md) · [总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)
+详细设计约束与阶段验收参见设计规格。[VFS/Cook/异步流式架构](../../scope/2026-12-14-vfs-cook-async-streaming.md) · [小型场景架构](../../scope/2026-12-10-small-scene-architecture.md) · [总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)
