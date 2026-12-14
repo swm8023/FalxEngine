@@ -322,7 +322,7 @@ mod tests {
 
         let get = |path: &str| -> (String, Vec<u8>) {
             let mut client = TcpStream::connect(addr).unwrap();
-            write!(client, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            write!(client, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
             let mut raw = Vec::new();
             client.read_to_end(&mut raw).unwrap();
             let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();

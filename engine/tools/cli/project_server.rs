@@ -1436,6 +1436,7 @@ mod tests {
     fn http_req(addr: std::net::SocketAddr, raw: &str) -> (String, Vec<u8>) {
         let mut s = TcpStream::connect(addr).unwrap();
         s.write_all(raw.as_bytes()).unwrap();
+        let _ = s.shutdown(std::net::Shutdown::Write);
         let mut out = Vec::new();
         s.read_to_end(&mut out).unwrap();
         let sep = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();

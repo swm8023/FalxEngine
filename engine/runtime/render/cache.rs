@@ -84,6 +84,7 @@ pub struct GpuResourceCache {
     ibls: HashMap<AssetUid, GpuIbl>,
     materials: HashMap<AssetUid, GpuMaterial>,
     fallbacks: Option<FallbackGpuResources>,
+    pub release_cpu_textures_after_upload: bool,
 }
 
 impl GpuResourceCache {
@@ -162,13 +163,19 @@ impl GpuResourceCache {
         store: &AssetStore,
         uid: AssetUid,
     ) -> Result<Option<&GpuTexture>> {
-        let Some((ver, asset)) = store.get_texture_by_uid(uid) else {
+        let Some(ver) = store.texture_version(uid) else {
             return Ok(None);
         };
         let needs_upload = self.textures.get(&uid).is_none_or(|g| g.version != ver);
         if needs_upload {
-            let gpu_tex = upload_texture(device, ver, &asset)?;
+            let Some((cur_ver, asset)) = store.get_texture_by_uid(uid) else {
+                return Ok(self.textures.get(&uid));
+            };
+            let gpu_tex = upload_texture(device, cur_ver, &asset)?;
             self.textures.insert(uid, gpu_tex);
+            if self.release_cpu_textures_after_upload {
+                store.release_texture_payload(uid, cur_ver);
+            }
         }
         Ok(self.textures.get(&uid))
     }
@@ -179,14 +186,20 @@ impl GpuResourceCache {
         store: &AssetStore,
         handle: AssetHandle<IblAsset>,
     ) -> Result<Option<&GpuIbl>> {
-        let Some((ver, asset)) = store.get_ibl(handle) else {
+        let Some(ver) = store.ibl_version(handle) else {
             return Ok(None);
         };
         let uid = handle.uid;
         let needs_upload = self.ibls.get(&uid).is_none_or(|g| g.version != ver);
         if needs_upload {
-            let gpu_ibl = upload_ibl(device, ver, &asset)?;
+            let Some((cur_ver, asset)) = store.get_ibl(handle) else {
+                return Ok(self.ibls.get(&uid));
+            };
+            let gpu_ibl = upload_ibl(device, cur_ver, &asset)?;
             self.ibls.insert(uid, gpu_ibl);
+            if self.release_cpu_textures_after_upload {
+                store.release_ibl_payload(uid, cur_ver);
+            }
         }
         Ok(self.ibls.get(&uid))
     }

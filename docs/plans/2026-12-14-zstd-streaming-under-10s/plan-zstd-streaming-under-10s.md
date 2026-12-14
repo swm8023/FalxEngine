@@ -39,11 +39,11 @@
 
 **Acceptance:** `StaticServer` serves multiple sequential HTTP/1.1 requests over one persistent Keep-Alive TCP socket with bounded high concurrency (64 slots, 5s idle timeout); `browser::take_input()` moves input without cloning; `AssetStore` retains `version` and releases Texture/IBL CPU pixel payloads immediately after WebGPU upload succeeds.
 
-- [ ] **Step 1:** Write unit tests (RED) in `engine/runtime/platform/http_server.rs` (two sequential HTTP/1.1 requests on a single `TcpStream` with `Connection: keep-alive`) and `engine/runtime/scene/assets.rs` (releasing Texture/IBL payload after GPU upload keeps `texture_version` intact and does not trigger re-upload).
-- [ ] **Step 2:** Upgrade `engine/runtime/platform/http_server.rs` with bounded 64-connection concurrency and HTTP/1.1 Keep-Alive loop (`5s` idle read timeout, explicit `Connection` response header, clean EOF/close handling).
-- [ ] **Step 3:** Update `engine/runtime/scene/assets.rs`, `engine/runtime/render/cache.rs`, `engine/runtime/render/pipeline/pipeline.rs`, `engine/runtime/render/features/forward/queue.rs`, and `engine/runtime/application/browser.rs` to add `take_input()`, `texture_version()`, and opt-in `release_cpu_textures_after_upload` (enabled on `browser.rs` Web runtime).
-- [ ] **Step 4:** Run `cargo test -p falx-runtime` and `cargo check --target wasm32-unknown-unknown -p falx-web` (GREEN).
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 2.
+- [x] **Step 1:** Write unit tests (RED) in `engine/runtime/platform/http_server.rs` (two sequential HTTP/1.1 requests on a single `TcpStream` with `Connection: keep-alive`) and `engine/runtime/scene/assets.rs` (releasing Texture/IBL payload after GPU upload keeps `texture_version` intact and does not trigger re-upload).
+- [x] **Step 2:** Upgrade `engine/runtime/platform/http_server.rs` with bounded 64-connection concurrency and HTTP/1.1 Keep-Alive loop (`5s` idle read timeout, explicit `Connection` response header, clean EOF/close handling).
+- [x] **Step 3:** Update `engine/runtime/scene/assets.rs`, `engine/runtime/render/cache.rs`, `engine/runtime/render/pipeline/pipeline.rs`, `engine/runtime/render/features/forward/queue.rs`, and `engine/runtime/application/browser.rs` to add `take_input()`, `texture_version()`, and opt-in `release_cpu_textures_after_upload` (enabled on `browser.rs` Web runtime).
+- [x] **Step 4:** Run `cargo test -p falx-runtime` and `cargo check --target wasm32-unknown-unknown -p falx-web` (GREEN).
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 2.
 
 ---
 

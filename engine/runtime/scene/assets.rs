@@ -91,6 +91,25 @@ impl<T> SlotTable<T> {
         let (_, ver, data) = self.slots.get(slot as usize)?;
         data.as_ref().map(|a| (*ver, Arc::clone(a)))
     }
+    fn version_by_uid(&self, uid: AssetUid) -> Option<u64> {
+        let &slot = self.uid_to_slot.get(&uid)?;
+        let (_, ver, _) = self.slots.get(slot as usize)?;
+        (*ver > 0).then_some(*ver)
+    }
+
+    fn version(&self, handle: AssetHandle<T>) -> Option<u64> {
+        let (_, ver, _) = self.slots.get(handle.slot as usize)?;
+        (*ver > 0).then_some(*ver)
+    }
+
+    fn release_payload_if_version(&mut self, uid: AssetUid, expected_version: u64) {
+        if let Some(&slot) = self.uid_to_slot.get(&uid)
+            && let Some(entry) = self.slots.get_mut(slot as usize)
+            && entry.1 == expected_version
+        {
+            entry.2 = None;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -182,24 +201,29 @@ impl AssetStore {
 
     /// Inserts or hot-swaps a cooked asset in place without dirtying any scene entities.
     pub fn upsert_cooked(&self, uid: AssetUid, cooked: &CookedAsset) {
+        self.upsert_cooked_owned(uid, cooked.clone());
+    }
+
+    /// Moves a cooked asset into `AssetStore` without cloning its pixel or mesh buffers.
+    pub fn upsert_cooked_owned(&self, uid: AssetUid, cooked: CookedAsset) {
         match cooked {
             CookedAsset::Mesh(m) => {
-                self.upsert_mesh(uid, Arc::new(m.clone()));
+                self.upsert_mesh(uid, Arc::new(m));
             }
             CookedAsset::Texture(t) => {
-                self.upsert_texture(uid, Arc::new(t.clone()));
+                self.upsert_texture(uid, Arc::new(t));
             }
             CookedAsset::Ibl(i) => {
-                self.upsert_ibl(uid, Arc::new(i.clone()));
+                self.upsert_ibl(uid, Arc::new(i));
             }
             CookedAsset::Material(m) => {
-                self.upsert_material(uid, Arc::new(m.clone()));
+                self.upsert_material(uid, Arc::new(m));
             }
             CookedAsset::AnimationClip(a) => {
-                self.upsert_animation(uid, Arc::new(a.clone()));
+                self.upsert_animation(uid, Arc::new(a));
             }
             CookedAsset::Scene(s) => {
-                self.upsert_scene(uid, Arc::new(s.clone()));
+                self.upsert_scene(uid, Arc::new(s));
             }
             CookedAsset::ShaderLibrary(_) => {}
         }
@@ -223,8 +247,28 @@ impl AssetStore {
     pub fn get_texture_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<TextureAsset>)> {
         self.inner.read().unwrap().textures.get_by_uid(uid)
     }
+    pub fn texture_version(&self, uid: AssetUid) -> Option<u64> {
+        self.inner.read().unwrap().textures.version_by_uid(uid)
+    }
+    pub fn release_texture_payload(&self, uid: AssetUid, expected_version: u64) {
+        self.inner
+            .write()
+            .unwrap()
+            .textures
+            .release_payload_if_version(uid, expected_version);
+    }
     pub fn get_ibl(&self, handle: AssetHandle<IblAsset>) -> Option<(u64, Arc<IblAsset>)> {
         self.inner.read().unwrap().ibls.get(handle)
+    }
+    pub fn ibl_version(&self, handle: AssetHandle<IblAsset>) -> Option<u64> {
+        self.inner.read().unwrap().ibls.version(handle)
+    }
+    pub fn release_ibl_payload(&self, uid: AssetUid, expected_version: u64) {
+        self.inner
+            .write()
+            .unwrap()
+            .ibls
+            .release_payload_if_version(uid, expected_version);
     }
     pub fn get_material(
         &self,
@@ -411,5 +455,56 @@ pub fn fallback_sphere_mesh() -> MeshAsset {
         }],
         aabb_min: [-0.5; 3],
         aabb_max: [0.5; 3],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fileloader::cooked::{
+        CookedPixelFormat, CookedTextureDimension, SamplerConfig, TextureMip,
+    };
+
+    fn make_texture(fill: u8) -> TextureAsset {
+        TextureAsset {
+            width: 4,
+            height: 4,
+            layers: 1,
+            dimension: CookedTextureDimension::D2,
+            format: CookedPixelFormat::Rgba8Unorm,
+            sampler: SamplerConfig::default(),
+            mips: vec![TextureMip {
+                width: 4,
+                height: 4,
+                data: vec![fill; 4 * 4 * 4],
+            }],
+        }
+    }
+
+    #[test]
+    fn release_texture_payload_preserves_version_until_hot_swap() {
+        let store = AssetStore::default();
+        let uid = AssetUid::deterministic("test", "tex");
+        store.upsert_cooked_owned(uid, CookedAsset::Texture(make_texture(0xAA)));
+        let (v1, tex1) = store.get_texture_by_uid(uid).expect("texture present");
+        assert_eq!(store.texture_version(uid), Some(v1));
+        assert_eq!(tex1.mips[0].data[0], 0xAA);
+        drop(tex1);
+
+        // Stale version release is a no-op.
+        store.release_texture_payload(uid, v1 + 99);
+        assert!(store.get_texture_by_uid(uid).is_some());
+
+        // Matching version releases CPU payload while preserving version for GPU cache hits.
+        store.release_texture_payload(uid, v1);
+        assert_eq!(store.texture_version(uid), Some(v1));
+        assert!(store.get_texture_by_uid(uid).is_none());
+
+        // Hot-swap bumps version and restores CPU payload for re-upload.
+        store.upsert_cooked_owned(uid, CookedAsset::Texture(make_texture(0xBB)));
+        let (v2, tex2) = store.get_texture_by_uid(uid).expect("hot-swapped texture present");
+        assert!(v2 > v1);
+        assert_eq!(store.texture_version(uid), Some(v2));
+        assert_eq!(tex2.mips[0].data[0], 0xBB);
     }
 }
