@@ -1,5 +1,9 @@
 use crate::{Result, export::Target, project_assets};
-use falx_editor::project::DirectoryProject;
+use falx_build::{
+    project::{ProjectManifest, RenderSettings},
+    registry::AssetRegistry,
+    store::WorkspaceStore,
+};
 use std::{
     collections::BTreeMap,
     env,
@@ -257,11 +261,25 @@ fn assemble_apk(
     Ok(())
 }
 
-pub fn bundle(root: &Path, stage: &Path, project: &mut DirectoryProject) -> Result<Vec<u8>> {
+pub fn bundle_from_store(
+    root: &Path,
+    stage: &Path,
+    store: &dyn WorkspaceStore,
+    manifest_info: &ProjectManifest,
+    settings: &RenderSettings,
+    registry: &AssetRegistry,
+) -> Result<Vec<u8>> {
     let sdk = Sdk::find()?;
     let shaders = stage.join("spirv");
     fs::create_dir_all(&shaders)?;
-    let (paks, shader_library) = project_assets::build_paks(root, project, Target::Android)?;
+    let (paks, shader_library) = project_assets::build_paks_from_store(
+        root,
+        store,
+        manifest_info,
+        settings,
+        registry,
+        Target::Android,
+    )?;
     fs::write(shaders.join("shaders.fshader"), shader_library.encode()?)?;
     let library = sdk.build_player(root, &shaders)?;
     let manifest_file = stage.join("AndroidManifest.xml");
@@ -274,9 +292,9 @@ pub fn bundle(root: &Path, stage: &Path, project: &mut DirectoryProject) -> Resu
     fs::create_dir_all(resources.join("values"))?;
     fs::write(
         resources.join("values/strings.xml"),
-        label_resource(&project.manifest.name),
+        label_resource(&manifest_info.name),
     )?;
-    fs::write(&manifest_file, manifest(&project.manifest.name))?;
+    fs::write(&manifest_file, manifest(&manifest_info.name))?;
     let aapt2 = sdk.tools.join(executable("aapt2"));
     command(
         "compiling Android resources",

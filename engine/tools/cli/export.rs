@@ -1,11 +1,14 @@
 use crate::{Result, android_build, project_assets, shader_build, web_build};
-use falx_build::meta::CookPlatform;
-use falx_editor::project::DirectoryProject;
+use falx_build::{
+    meta::CookPlatform,
+    project::{ProjectManifest, RenderSettings},
+    registry::AssetRegistry,
+    store::WorkspaceStore,
+};
 use falx_runtime::{
     fileloader::{
         ANDROID_PACKAGE_TARGET, DX12_PACKAGE_TARGET, PC_VULKAN_PACKAGE_TARGET, WEB_PACKAGE_TARGET,
     },
-    platform::http_server::PostResponse,
     rhi::gfx::Shader,
 };
 use std::{
@@ -71,7 +74,7 @@ impl Target {
         }
     }
 
-    fn content_type(self) -> &'static str {
+    pub fn content_type(self) -> &'static str {
         match self {
             Self::Android => "application/vnd.android.package-archive",
             Self::Web | Self::Dx12 | Self::Vulkan => "application/zip",
@@ -149,16 +152,45 @@ fn add_files(zip: &mut ZipWriter<Cursor<Vec<u8>>>, root: &Path, directory: &Path
     Ok(())
 }
 
-pub fn bundle(root: &Path, target: Target, project: &mut DirectoryProject) -> Result<Vec<u8>> {
+pub fn bundle_from_store(
+    root: &Path,
+    target: Target,
+    store: &dyn WorkspaceStore,
+    manifest: &ProjectManifest,
+    settings: &RenderSettings,
+    registry: &AssetRegistry,
+) -> Result<Vec<u8>> {
     let staging = Staging::new(root)?;
     if target == Target::Android {
-        return android_build::bundle(root, &staging.directory, project);
+        return android_build::bundle_from_store(
+            root,
+            &staging.directory,
+            store,
+            manifest,
+            settings,
+            registry,
+        );
     }
     let player = staging.directory.join("player");
     fs::create_dir(&player)?;
-    let (paks, library) = project_assets::build_paks(root, project, target)?;
+    let (paks, library) =
+        project_assets::build_paks_from_store(root, store, manifest, settings, registry, target)?;
     match target {
-        Target::Web => web_build::player(root, &player)?,
+        Target::Web => {
+            web_build::player(root, &player)?;
+            let server_bin = web_build::host_binary(root, "falx-web-server")?;
+            let out_bin = if cfg!(windows) {
+                "FalxWebServer.exe"
+            } else {
+                "falx-web-server"
+            };
+            fs::copy(&server_bin, player.join(out_bin))?;
+            fs::write(player.join("shaders.fshader"), library.encode()?)?;
+            fs::write(
+                player.join("boot.json"),
+                project_assets::web_boot_manifest_json(manifest, settings, registry)?,
+            )?;
+        }
         Target::Dx12 | Target::Vulkan => {
             if !cfg!(windows) {
                 return Err(
@@ -224,81 +256,16 @@ pub fn save(output: &Path, bytes: &[u8]) -> Result<()> {
     Ok(result?)
 }
 
-fn diagnostic(status: u16, error: impl std::fmt::Display) -> PostResponse {
-    PostResponse {
-        status,
-        content_type: "text/plain; charset=utf-8",
-        body: error.to_string().into_bytes(),
-    }
-}
-
-pub fn request(root: &Path, route: &str, bytes: &[u8]) -> PostResponse {
-    if route == "/api/shaders/compile" {
-        let project = match DirectoryProject::from_zip_bytes(bytes) {
-            Ok(project) => project,
-            Err(error) => return diagnostic(400, format!("invalid shader project zip: {error}")),
-        };
-        return match project_assets::project_shader_library(
-            root,
-            &project,
-            shader_build::ShaderTarget::Web,
-        )
-        .and_then(|lib| Ok(lib.encode()?))
-        {
-            Ok(body) => PostResponse {
-                status: 200,
-                content_type: "application/octet-stream",
-                body,
-            },
-            Err(error) => diagnostic(400, format!("shader compile failed: {error}")),
-        };
-    }
-
-    let Some(name) = route.strip_prefix("/api/export/") else {
-        return diagnostic(404, "export endpoint not found");
-    };
-    let target = match Target::parse(name) {
-        Ok(target) => target,
-        Err(error) => return diagnostic(400, error),
-    };
-    let mut project = match DirectoryProject::from_zip_bytes(bytes) {
-        Ok(project) => project,
-        Err(error) => {
-            return diagnostic(
-                400,
-                format!("invalid {} project zip: {error}", target.name()),
-            );
-        }
-    };
-    static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Ok(_guard) = BUILD.try_lock() else {
-        return diagnostic(503, "another export is in progress");
-    };
-    match bundle(root, target, &mut project) {
-        Ok(body) => PostResponse {
-            status: 200,
-            content_type: target.content_type(),
-            body,
-        },
-        Err(error) => diagnostic(500, format!("{} export failed: {error}", target.name())),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn rejects_invalid_projects_and_targets_before_building() {
-        let directory = Path::new("path-not-needed-for-validation");
-        assert_eq!(
-            request(directory, "/api/export/web", b"invalid").status,
-            400
-        );
-        assert_eq!(
-            request(directory, "/api/export/metal", b"invalid").status,
-            400
-        );
-        assert_eq!(request(directory, "/missing", b"invalid").status, 404);
+    fn target_parse_accepts_known_and_rejects_unknown_targets() {
+        assert_eq!(Target::parse("web").unwrap(), Target::Web);
+        assert_eq!(Target::parse("dx12").unwrap(), Target::Dx12);
+        assert_eq!(Target::parse("vulkan").unwrap(), Target::Vulkan);
+        assert_eq!(Target::parse("android").unwrap(), Target::Android);
+        assert!(Target::parse("metal").is_err());
     }
 }

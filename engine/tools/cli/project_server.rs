@@ -1,0 +1,1610 @@
+use crate::{Result, export, project_assets, shader_build};
+use falx_build::{
+    compress::decompress_to_rgba8,
+    cook::{
+        COOKER_VERSION, CacheIndex, CacheIndexEntry, cache_index_rel_path, cook_builtin,
+        cook_record_uncached, cooked_cache_rel_path, record_rule_hash,
+    },
+    import_gltf::import_gltf,
+    import_texture::{decode_hdr_rgba32f, downsample_rgba8},
+    meta::{AssetMeta, CookPlatform, TextureMeta},
+    project::{MaterialToml, ProjectManifest, RenderSettings},
+    registry::{
+        AssetRecord, AssetRegistry, find_referencers_in_store, scan_store_with_options,
+        source_to_package_path,
+    },
+    store::{DiskWorkspaceStore, WorkspaceStore},
+};
+use falx_editor::asset_ops::{ModelInspection, ModelSlotInfo, ModelSubAssetInfo};
+use falx_runtime::{
+    fileloader::{
+        cooked::{CookedAsset, CookedPixelFormat},
+        uid::{AssetUid, ResourceKind},
+    },
+    filesystem::validate_path,
+    foundation::binary::{hex_encode, sha256},
+    platform::http_server::{HttpRequest, HttpResponse, RouteResult},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::{Cursor, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, RwLock},
+};
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+type SingleflightEntry =
+    Arc<(Mutex<Option<std::result::Result<CookedBytes, String>>>, Condvar)>;
+
+#[derive(Clone)]
+struct CookedBytes {
+    bytes: Vec<u8>,
+    etag: String,
+}
+
+struct ProjectState {
+    manifest: ProjectManifest,
+    settings: RenderSettings,
+    registry: AssetRegistry,
+    cache_indices: BTreeMap<CookPlatform, CacheIndex>,
+    thumb_index: BTreeMap<String, String>,
+}
+
+/// Single-project backend server providing:
+/// - `LazyCookVfs` (`GET /.falx/cache/<platform>/<uid>.fcook`) with per-(platform, uid) singleflight
+/// - `GET /.falx/thumbnails/<uid>.png` cached backend thumbnail generation
+/// - Strict isolation forbidding direct HTTP reads of raw `/assets/*` source binaries
+/// - Full `/api/*` editing, inspection, import, shader compile, export & archive endpoints
+pub struct ProjectServer {
+    workspace_root: PathBuf,
+    project_root: PathBuf,
+    store: DiskWorkspaceStore,
+    read_only: bool,
+    state: RwLock<ProjectState>,
+    inflight_cook: Mutex<HashMap<(CookPlatform, AssetUid), SingleflightEntry>>,
+    export_lock: Mutex<()>,
+    #[cfg(test)]
+    cook_counter: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Serialize)]
+struct TextureInspectionResponse {
+    uid: AssetUid,
+    package_path: String,
+    source_file: String,
+    width: u32,
+    height: u32,
+    mip_count: usize,
+    cooked_format: CookedPixelFormat,
+    effective_format: CookedPixelFormat,
+    is_override: bool,
+    platform_defaults: BTreeMap<String, CookedPixelFormat>,
+    compressed_bytes: usize,
+    meta: TextureMeta,
+    preview_mip: usize,
+    preview_width: u32,
+    preview_height: u32,
+    preview_rgba: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct SaveFilesRequest {
+    #[serde(default)]
+    writes: BTreeMap<String, String>,
+    #[serde(default)]
+    deletes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct MoveAssetRequest {
+    uid: String,
+    new_path: String,
+}
+
+#[derive(Deserialize)]
+struct DeleteAssetRequest {
+    uid: String,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Deserialize)]
+struct ExtractSubRequest {
+    sub_name: String,
+    #[serde(default)]
+    folder: String,
+}
+
+impl ProjectServer {
+    pub fn open(workspace_root: PathBuf, project_root: PathBuf, read_only: bool) -> Result<Self> {
+        if !project_root.join("project.toml").is_file() {
+            return Err(format!(
+                "project directory {} is missing project.toml",
+                project_root.display()
+            )
+            .into());
+        }
+        let store = DiskWorkspaceStore::new(&project_root)?;
+        let project_root = store.root().to_owned();
+        let state = Self::load_state(&store, !read_only)?;
+        Ok(Self {
+            workspace_root,
+            project_root,
+            store,
+            read_only,
+            state: RwLock::new(state),
+            inflight_cook: Mutex::new(HashMap::new()),
+            export_lock: Mutex::new(()),
+            #[cfg(test)]
+            cook_counter: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn load_state(store: &DiskWorkspaceStore, write_missing_meta: bool) -> Result<ProjectState> {
+        let manifest = ProjectManifest::parse(&store.read_file("project.toml")?)?;
+        let settings = if store.exists("settings/render.toml") {
+            RenderSettings::parse(&store.read_file("settings/render.toml")?)?
+        } else {
+            RenderSettings::default()
+        };
+        let (registry, _) = scan_store_with_options(store, write_missing_meta, true)?;
+        if registry.get(manifest.entry_scene).is_none() {
+            return Err(format!(
+                "project.toml entry_scene {} not found under assets/",
+                manifest.entry_scene
+            )
+            .into());
+        }
+        let mut cache_indices = BTreeMap::new();
+        for platform in [CookPlatform::Web, CookPlatform::Pc, CookPlatform::Android] {
+            let idx = store
+                .read_file(&cache_index_rel_path(platform))
+                .ok()
+                .and_then(|b| CacheIndex::parse(&b))
+                .unwrap_or_default();
+            cache_indices.insert(platform, idx);
+        }
+        let thumb_index: BTreeMap<String, String> = store
+            .read_file(".falx/thumbnails/index.json")
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Ok(ProjectState {
+            manifest,
+            settings,
+            registry,
+            cache_indices,
+            thumb_index,
+        })
+    }
+
+    pub fn project_root(&self) -> &Path {
+        &self.project_root
+    }
+
+    #[allow(dead_code)]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn asset_count(&self) -> usize {
+        self.state.read().unwrap().registry.records.len()
+    }
+
+    pub fn route(&self, req: HttpRequest) -> RouteResult {
+        // 1. Unified VFS Cooked Cache Route: GET/HEAD /.falx/cache/<platform>/<uid>.fcook
+        if let Some(rest) = req.path.strip_prefix("/.falx/cache/") {
+            return RouteResult::Handled(self.handle_cooked_route(&req, rest));
+        }
+
+        // 2. Backend Thumbnail VFS Route: GET/HEAD /.falx/thumbnails/<uid>.png
+        if let Some(rest) = req.path.strip_prefix("/.falx/thumbnails/") {
+            return RouteResult::Handled(self.handle_thumbnail_route(&req, rest));
+        }
+
+        // 3. Block direct access to raw project sources & legacy manifest.
+        if req.path.starts_with("/assets/")
+            || req.path == "/project.toml"
+            || req.path.starts_with("/settings/")
+        {
+            return RouteResult::Handled(HttpResponse::text(
+                403,
+                "raw project files are not exposed; request cooked assets via /.falx/cache/<platform>/<uid>.fcook",
+            ));
+        }
+        if req.path == "/.falx/manifest.json" || req.path.starts_with("/.falx/") {
+            return RouteResult::Handled(HttpResponse::text(404, "not found"));
+        }
+
+        // 4. Project API endpoints.
+        if req.path.starts_with("/api/") {
+            return RouteResult::Handled(self.handle_api(req));
+        }
+
+        RouteResult::NotHandled
+    }
+
+    fn handle_cooked_route(&self, req: &HttpRequest, rest: &str) -> HttpResponse {
+        if !matches!(req.method.as_str(), "GET" | "HEAD") {
+            return HttpResponse::text(405, "method not allowed").with_header("Allow", "GET, HEAD");
+        }
+        let Some((platform_str, file)) = rest.split_once('/') else {
+            return HttpResponse::text(400, "invalid cooked asset path");
+        };
+        let Some(uid_str) = file.strip_suffix(".fcook") else {
+            return HttpResponse::text(404, "not found");
+        };
+        let Ok(platform) = CookPlatform::parse(platform_str) else {
+            return HttpResponse::text(400, format!("invalid platform: {platform_str}"));
+        };
+        let Ok(uid) = AssetUid::parse(uid_str) else {
+            return HttpResponse::text(400, format!("invalid asset uid: {uid_str}"));
+        };
+
+        match self.get_or_cook_fcook(platform, uid) {
+            Ok(cooked) => {
+                if req
+                    .headers
+                    .get("if-none-match")
+                    .is_some_and(|v| v.trim() == cooked.etag)
+                {
+                    return HttpResponse::bytes(304, "application/octet-stream", Vec::new())
+                        .with_header("ETag", cooked.etag)
+                        .with_header("Cache-Control", "no-store");
+                }
+                HttpResponse::bytes(200, "application/octet-stream", cooked.bytes)
+                    .with_header("ETag", cooked.etag)
+                    .with_header("Cache-Control", "no-store")
+            }
+            Err(err) if err.contains("unregistered asset uid") => HttpResponse::text(404, err),
+            Err(err) => HttpResponse::text(500, format!("cook failed for {uid}: {err}")),
+        }
+    }
+
+    fn get_or_cook_fcook(
+        &self,
+        platform: CookPlatform,
+        uid: AssetUid,
+    ) -> std::result::Result<CookedBytes, String> {
+        let record = {
+            let guard = self.state.read().unwrap();
+            guard
+                .registry
+                .get(uid)
+                .cloned()
+                .ok_or_else(|| format!("unregistered asset uid {uid}"))?
+        };
+
+        if record.is_builtin {
+            let cooked = cook_builtin(uid).map_err(|e| e.0)?;
+            let bytes = cooked.encode().map_err(|e| e.0)?;
+            let etag = format!("\"{}\"", hex_encode(&sha256(&bytes)));
+            return Ok(CookedBytes { bytes, etag });
+        }
+
+        let rule_hash = record_rule_hash(&self.store, &record, platform).map_err(|e| e.0)?;
+        let cache_rel = cooked_cache_rel_path(platform, uid);
+
+        // Fast path: check disk cache freshness without entering singleflight.
+        if let Some(hit) = self.try_read_fresh_cache(platform, &record, &rule_hash, &cache_rel) {
+            return Ok(hit);
+        }
+
+        // Singleflight deduplication per (platform, uid).
+        let (slot, is_leader) = {
+            let mut map = self.inflight_cook.lock().unwrap();
+            if let Some(existing) = map.get(&(platform, uid)) {
+                (Arc::clone(existing), false)
+            } else {
+                let entry: SingleflightEntry = Arc::new((Mutex::new(None), Condvar::new()));
+                map.insert((platform, uid), Arc::clone(&entry));
+                (entry, true)
+            }
+        };
+
+        if !is_leader {
+            let (lock, cv) = &*slot;
+            let mut result_guard = lock.lock().unwrap();
+            while result_guard.is_none() {
+                result_guard = cv.wait(result_guard).unwrap();
+            }
+            return result_guard
+                .clone()
+                .unwrap_or_else(|| Err("cook worker aborted".into()));
+        }
+
+        // Leader executes cook, persists atomically, updates cache index, and wakes waiters.
+        let outcome = (|| -> std::result::Result<CookedBytes, String> {
+            // Re-check cache in case another leader just finished right before us.
+            if let Some(hit) = self.try_read_fresh_cache(platform, &record, &rule_hash, &cache_rel)
+            {
+                return Ok(hit);
+            }
+            #[cfg(test)]
+            self.cook_counter
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+            let cooked = cook_record_uncached(&self.store, &record, platform).map_err(|e| e.0)?;
+            let bytes = cooked.encode().map_err(|e| e.0)?;
+            let content_hash = hex_encode(&sha256(&bytes));
+            let byte_len = bytes.len() as u64;
+            self.store
+                .write_file_atomic(&cache_rel, &bytes)
+                .map_err(|e| e.0)?;
+
+            {
+                let mut guard = self.state.write().unwrap();
+                let idx = guard.cache_indices.entry(platform).or_default();
+                idx.entries.insert(
+                    uid,
+                    CacheIndexEntry {
+                        kind: record.kind,
+                        source_hash: record.source_hash.clone(),
+                        rule_hash: rule_hash.clone(),
+                        cooker_version: COOKER_VERSION,
+                        content_hash: content_hash.clone(),
+                        byte_len,
+                    },
+                );
+                let idx_bytes = idx.to_json_bytes().map_err(|e| e.0)?;
+                let _ = self
+                    .store
+                    .write_file_atomic(&cache_index_rel_path(platform), &idx_bytes);
+            }
+
+            Ok(CookedBytes {
+                bytes,
+                etag: format!("\"{content_hash}\""),
+            })
+        })();
+
+        {
+            let mut map = self.inflight_cook.lock().unwrap();
+            map.remove(&(platform, uid));
+        }
+        {
+            let (lock, cv) = &*slot;
+            let mut res = lock.lock().unwrap();
+            *res = Some(outcome.clone());
+            cv.notify_all();
+        }
+        outcome
+    }
+
+    fn try_read_fresh_cache(
+        &self,
+        platform: CookPlatform,
+        record: &AssetRecord,
+        rule_hash: &str,
+        cache_rel: &str,
+    ) -> Option<CookedBytes> {
+        let entry = {
+            let guard = self.state.read().unwrap();
+            guard
+                .cache_indices
+                .get(&platform)?
+                .entries
+                .get(&record.uid)
+                .filter(|e| {
+                    e.kind == record.kind
+                        && e.source_hash == record.source_hash
+                        && e.rule_hash == rule_hash
+                        && e.cooker_version == COOKER_VERSION
+                })
+                .cloned()?
+        };
+        if self.store.file_len(cache_rel).ok() != Some(entry.byte_len) {
+            return None;
+        }
+        let bytes = self.store.read_file(cache_rel).ok()?;
+        if bytes.len() as u64 != entry.byte_len {
+            return None;
+        }
+        Some(CookedBytes {
+            bytes,
+            etag: format!("\"{}\"", entry.content_hash),
+        })
+    }
+
+    fn handle_thumbnail_route(&self, req: &HttpRequest, rest: &str) -> HttpResponse {
+        if !matches!(req.method.as_str(), "GET" | "HEAD") {
+            return HttpResponse::text(405, "method not allowed").with_header("Allow", "GET, HEAD");
+        }
+        let Some(uid_str) = rest.strip_suffix(".png") else {
+            return HttpResponse::text(404, "thumbnail not found");
+        };
+        let Ok(uid) = AssetUid::parse(uid_str) else {
+            return HttpResponse::text(400, "invalid thumbnail uid");
+        };
+        let record = {
+            let guard = self.state.read().unwrap();
+            match guard.registry.get(uid).cloned() {
+                Some(r) => r,
+                None => return HttpResponse::text(404, "asset not found"),
+            }
+        };
+        if !matches!(
+            record.kind,
+            ResourceKind::Texture | ResourceKind::Ibl | ResourceKind::Material
+        ) || record.is_builtin
+        {
+            return HttpResponse::text(404, "thumbnail uses client vector icon");
+        }
+
+        let thumb_key = format!(
+            "{}:{}",
+            record.source_hash,
+            record_rule_hash(&self.store, &record, CookPlatform::Web).unwrap_or_default()
+        );
+        let thumb_rel = format!(".falx/thumbnails/{uid}.png");
+        let cached_ok = {
+            let guard = self.state.read().unwrap();
+            guard.thumb_index.get(&uid.to_canonical()) == Some(&thumb_key)
+                && self.store.exists(&thumb_rel)
+        };
+        if cached_ok && let Ok(bytes) = self.store.read_file(&thumb_rel) {
+            return HttpResponse::bytes(200, "image/png", bytes)
+                .with_header("ETag", format!("\"{thumb_key}\""))
+                .with_header("Cache-Control", "no-store");
+        }
+
+        match self.generate_thumbnail_png(&record) {
+            Ok(png_bytes) => {
+                let _ = self.store.write_file_atomic(&thumb_rel, &png_bytes);
+                {
+                    let mut guard = self.state.write().unwrap();
+                    guard
+                        .thumb_index
+                        .insert(uid.to_canonical(), thumb_key.clone());
+                    if let Ok(idx_bytes) = serde_json::to_vec_pretty(&guard.thumb_index) {
+                        let _ = self
+                            .store
+                            .write_file_atomic(".falx/thumbnails/index.json", &idx_bytes);
+                    }
+                }
+                HttpResponse::bytes(200, "image/png", png_bytes)
+                    .with_header("ETag", format!("\"{thumb_key}\""))
+                    .with_header("Cache-Control", "no-store")
+            }
+            Err(err) => HttpResponse::text(500, format!("thumbnail generation failed: {err}")),
+        }
+    }
+
+    fn generate_thumbnail_png(&self, record: &AssetRecord) -> std::result::Result<Vec<u8>, String> {
+        const SIZE: u32 = 128;
+        match record.kind {
+            ResourceKind::Texture => {
+                let cooked = self.get_or_cook_fcook(CookPlatform::Web, record.uid)?;
+                let CookedAsset::Texture(tex) =
+                    CookedAsset::decode(ResourceKind::Texture, &cooked.bytes).map_err(|e| e.0)?
+                else {
+                    return Err("invalid cooked texture".into());
+                };
+                // Pick the smallest mip that still has at least 128px on its longer edge.
+                let mip_idx = tex
+                    .mips
+                    .iter()
+                    .rposition(|m| m.width.max(m.height) >= SIZE)
+                    .unwrap_or(0);
+                let mip = &tex.mips[mip_idx];
+                let rgba = decompress_to_rgba8(&mip.data, mip.width, mip.height, tex.format)
+                    .map_err(|e| e.0)?;
+                let thumb = if mip.width == SIZE && mip.height == SIZE {
+                    rgba
+                } else {
+                    downsample_rgba8(&rgba, mip.width, mip.height, SIZE, SIZE, tex.format.is_srgb())
+                };
+                encode_png_rgba8(&thumb, SIZE, SIZE)
+            }
+            ResourceKind::Ibl => {
+                let hdr_bytes = self.store.read_file(&record.source_file).map_err(|e| e.0)?;
+                let (w, h, pixels) = decode_hdr_rgba32f(&hdr_bytes).map_err(|e| e.0)?;
+                let mut out = vec![0_u8; (SIZE * SIZE * 4) as usize];
+                for dy in 0..SIZE {
+                    let sy = ((dy as usize * h as usize) / SIZE as usize).min(h as usize - 1);
+                    for dx in 0..SIZE {
+                        let sx = ((dx as usize * w as usize) / SIZE as usize).min(w as usize - 1);
+                        let p = pixels[sy * w as usize + sx];
+                        let tm = |v: f32| {
+                            let c = v.max(0.0);
+                            ((c / (1.0 + c)).powf(1.0 / 2.2).clamp(0.0, 1.0) * 255.0).round() as u8
+                        };
+                        let di = ((dy * SIZE + dx) * 4) as usize;
+                        out[di] = tm(p[0]);
+                        out[di + 1] = tm(p[1]);
+                        out[di + 2] = tm(p[2]);
+                        out[di + 3] = 255;
+                    }
+                }
+                encode_png_rgba8(&out, SIZE, SIZE)
+            }
+            ResourceKind::Material => {
+                let cooked = self.get_or_cook_fcook(CookPlatform::Web, record.uid)?;
+                let CookedAsset::Material(mat) =
+                    CookedAsset::decode(ResourceKind::Material, &cooked.bytes).map_err(|e| e.0)?
+                else {
+                    return Err("invalid cooked material".into());
+                };
+                let mut albedo: Option<(u32, u32, Vec<u8>)> = None;
+                if let Some(tex_uid) = mat.base_color_texture
+                    && let Ok(tc) = self.get_or_cook_fcook(CookPlatform::Web, tex_uid)
+                    && let Ok(CookedAsset::Texture(t)) =
+                        CookedAsset::decode(ResourceKind::Texture, &tc.bytes)
+                {
+                    let mip_idx = t
+                        .mips
+                        .iter()
+                        .rposition(|m| m.width.max(m.height) >= 64)
+                        .unwrap_or(0);
+                    let m = &t.mips[mip_idx];
+                    if let Ok(rgba) = decompress_to_rgba8(&m.data, m.width, m.height, t.format) {
+                        albedo = Some((m.width, m.height, rgba));
+                    }
+                }
+                let rgba = render_material_sphere_rgba8(&mat, albedo.as_ref(), SIZE);
+                encode_png_rgba8(&rgba, SIZE, SIZE)
+            }
+            _ => Err("unsupported thumbnail kind".into()),
+        }
+    }
+
+    fn handle_api(&self, req: HttpRequest) -> HttpResponse {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/project/bootstrap") => self.api_bootstrap(),
+            ("POST", "/api/project/rescan") => self.api_rescan(),
+            ("PUT", "/api/project/files") => self.api_save_files(&req.body),
+            ("POST", "/api/assets/import") => self.api_import_asset(&req),
+            ("POST", "/api/assets/move") => self.api_move_asset(&req.body),
+            ("POST", "/api/assets/delete") => self.api_delete_asset(&req.body),
+            ("POST", "/api/shaders/compile") => self.api_compile_shaders(),
+            ("GET", "/api/project/archive.zip") => self.api_download_archive(),
+            _ => {
+                if req.method == "GET"
+                    && let Some(rest) = req.path.strip_prefix("/api/textures/")
+                    && let Some(uid_str) = rest.strip_suffix("/inspect")
+                {
+                    return self.api_inspect_texture(uid_str, req.query.as_deref());
+                }
+                if req.method == "GET"
+                    && let Some(rest) = req.path.strip_prefix("/api/models/")
+                    && let Some(uid_str) = rest.strip_suffix("/inspect")
+                {
+                    return self.api_inspect_model(uid_str);
+                }
+                if req.method == "POST"
+                    && let Some(rest) = req.path.strip_prefix("/api/models/")
+                    && let Some(uid_str) = rest.strip_suffix("/extract")
+                {
+                    return self.api_extract_model_sub(uid_str, &req.body);
+                }
+                if req.method == "POST"
+                    && let Some(target_str) = req.path.strip_prefix("/api/export/")
+                {
+                    return self.api_export(target_str);
+                }
+                HttpResponse::text(404, "API endpoint not found")
+            }
+        }
+    }
+
+    fn collect_authoring_text_files(&self) -> std::result::Result<BTreeMap<String, String>, String> {
+        let mut out = BTreeMap::new();
+        let files = self.store.list_files().map_err(|e| e.0)?;
+        for rel in files {
+            if !is_lightweight_authoring_file(&rel) {
+                continue;
+            }
+            if let Ok(bytes) = self.store.read_file(&rel)
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                out.insert(rel, text);
+            }
+        }
+        Ok(out)
+    }
+
+    fn api_bootstrap(&self) -> HttpResponse {
+        let files = match self.collect_authoring_text_files() {
+            Ok(f) => f,
+            Err(e) => return HttpResponse::text(500, e),
+        };
+        let guard = self.state.read().unwrap();
+        let dir_name = self
+            .project_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("project");
+        let label = if self.read_only {
+            format!("后端只读 · {dir_name}")
+        } else {
+            format!("后端工程 · {dir_name}")
+        };
+        let payload = serde_json::json!({
+            "name": guard.manifest.name,
+            "engine_version": guard.manifest.engine_version,
+            "entry_scene": guard.manifest.entry_scene.to_canonical(),
+            "read_only": self.read_only,
+            "project_label": label,
+            "registry": &guard.registry,
+            "files": files,
+        });
+        match serde_json::to_vec(&payload) {
+            Ok(body) => HttpResponse::json(200, body),
+            Err(e) => HttpResponse::text(500, e.to_string()),
+        }
+    }
+
+    fn api_rescan(&self) -> HttpResponse {
+        match Self::load_state(&self.store, !self.read_only) {
+            Ok(next) => {
+                *self.state.write().unwrap() = next;
+                self.api_bootstrap()
+            }
+            Err(e) => HttpResponse::text(500, format!("rescan failed: {e}")),
+        }
+    }
+
+    fn api_save_files(&self, body: &[u8]) -> HttpResponse {
+        if self.read_only {
+            return HttpResponse::text(403, "server is running in read-only mode");
+        }
+        let req: SaveFilesRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::text(400, format!("invalid save payload: {e}")),
+        };
+        for path in req.writes.keys().chain(req.deletes.iter()) {
+            if validate_path(path).is_err() || !is_lightweight_authoring_file(path) {
+                return HttpResponse::text(
+                    400,
+                    format!("refusing to write non-authoring path: {path}"),
+                );
+            }
+        }
+
+        let mut invalidated_uids: Vec<AssetUid> = Vec::new();
+        {
+            let guard = self.state.read().unwrap();
+            for rec in guard.registry.records.values() {
+                if rec.is_builtin {
+                    continue;
+                }
+                let touched = req.writes.contains_key(&rec.source_file)
+                    || req.deletes.iter().any(|d| d == &rec.source_file)
+                    || rec
+                        .meta_file
+                        .as_ref()
+                        .is_some_and(|m| req.writes.contains_key(m) || req.deletes.iter().any(|d| d == m));
+                if touched {
+                    invalidated_uids.push(rec.uid);
+                }
+            }
+        }
+
+        for (path, text) in &req.writes {
+            if let Err(e) = self.store.write_file_atomic(path, text.as_bytes()) {
+                return HttpResponse::text(500, format!("write {path} failed: {e}"));
+            }
+        }
+        for path in &req.deletes {
+            if self.store.exists(path)
+                && let Err(e) = self.store.remove_file(path)
+            {
+                return HttpResponse::text(500, format!("delete {path} failed: {e}"));
+            }
+        }
+
+        match Self::load_state(&self.store, true) {
+            Ok(next) => {
+                let registry_json = next.registry.clone();
+                *self.state.write().unwrap() = next;
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "invalidated_uids": invalidated_uids.iter().map(|u| u.to_canonical()).collect::<Vec<_>>(),
+                    "registry": registry_json,
+                });
+                HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+            }
+            Err(e) => HttpResponse::text(400, format!("saved files failed validation: {e}")),
+        }
+    }
+
+    fn api_import_asset(&self, req: &HttpRequest) -> HttpResponse {
+        if self.read_only {
+            return HttpResponse::text(403, "server is running in read-only mode");
+        }
+        let params = parse_query(req.query.as_deref());
+        let folder = params.get("folder").map(String::as_str).unwrap_or("assets");
+        let Some(filename) = params.get("filename").map(String::as_str).filter(|s| !s.is_empty()) else {
+            return HttpResponse::text(400, "missing filename query parameter");
+        };
+        if filename.contains(['/', '\\', ':', '\0']) || filename == "." || filename == ".." {
+            return HttpResponse::text(400, "invalid filename");
+        }
+        let clean_folder = folder.trim_matches('/');
+        let rel = if clean_folder.is_empty() || clean_folder == "assets" {
+            format!("assets/{filename}")
+        } else if clean_folder.starts_with("assets/") {
+            format!("{clean_folder}/{filename}")
+        } else {
+            format!("assets/{clean_folder}/{filename}")
+        };
+        if validate_path(&rel).is_err() {
+            return HttpResponse::text(400, format!("invalid target path: {rel}"));
+        }
+        if let Err(e) = self.store.write_file_atomic(&rel, &req.body) {
+            return HttpResponse::text(500, format!("write imported file failed: {e}"));
+        }
+        let next = match Self::load_state(&self.store, true) {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::text(400, format!("import scan failed: {e}")),
+        };
+        let record = next
+            .registry
+            .records
+            .values()
+            .find(|r| r.source_file == rel && r.sub_name.is_none())
+            .cloned();
+        let Some(record) = record else {
+            return HttpResponse::text(400, format!("unsupported asset extension: {rel}"));
+        };
+        let meta_text = record
+            .meta_file
+            .as_ref()
+            .and_then(|m| self.store.read_file(m).ok())
+            .and_then(|b| String::from_utf8(b).ok());
+        let registry = next.registry.clone();
+        *self.state.write().unwrap() = next;
+        let payload = serde_json::json!({
+            "uid": record.uid.to_canonical(),
+            "record": record,
+            "meta_text": meta_text,
+            "registry": registry,
+        });
+        HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+    }
+
+    fn api_move_asset(&self, body: &[u8]) -> HttpResponse {
+        if self.read_only {
+            return HttpResponse::text(403, "server is running in read-only mode");
+        }
+        let req: MoveAssetRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::text(400, format!("invalid move request: {e}")),
+        };
+        let Ok(uid) = AssetUid::parse(&req.uid) else {
+            return HttpResponse::text(400, "invalid uid");
+        };
+        if !req.new_path.starts_with("assets/") || validate_path(&req.new_path).is_err() {
+            return HttpResponse::text(400, "destination must be a valid path under assets/");
+        }
+        let record = {
+            let guard = self.state.read().unwrap();
+            match guard.registry.get(uid).cloned() {
+                Some(r) if !r.is_builtin && r.sub_name.is_none() => r,
+                _ => return HttpResponse::text(404, "movable asset not found"),
+            }
+        };
+        if record.source_file != req.new_path {
+            if self.store.exists(&req.new_path) {
+                return HttpResponse::text(409, "target path already exists");
+            }
+            let src_bytes = match self.store.read_file(&record.source_file) {
+                Ok(b) => b,
+                Err(e) => return HttpResponse::text(500, e.0),
+            };
+            if let Err(e) = self.store.write_file_atomic(&req.new_path, &src_bytes) {
+                return HttpResponse::text(500, e.0);
+            }
+            let _ = self.store.remove_file(&record.source_file);
+            if let Some(old_meta) = &record.meta_file
+                && let Ok(meta_bytes) = self.store.read_file(old_meta)
+            {
+                let new_meta = format!("{}.meta", req.new_path);
+                let _ = self.store.write_file_atomic(&new_meta, &meta_bytes);
+                let _ = self.store.remove_file(old_meta);
+            }
+        }
+        match Self::load_state(&self.store, true) {
+            Ok(next) => {
+                let new_pkg = next
+                    .registry
+                    .get(uid)
+                    .map(|r| r.package_path.as_str().to_owned())
+                    .unwrap_or_default();
+                let registry = next.registry.clone();
+                *self.state.write().unwrap() = next;
+                let files = self.collect_authoring_text_files().unwrap_or_default();
+                let payload = serde_json::json!({
+                    "uid": uid.to_canonical(),
+                    "package_path": new_pkg,
+                    "registry": registry,
+                    "files": files,
+                });
+                HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+            }
+            Err(e) => HttpResponse::text(500, format!("rescan after move failed: {e}")),
+        }
+    }
+
+    fn api_delete_asset(&self, body: &[u8]) -> HttpResponse {
+        if self.read_only {
+            return HttpResponse::text(403, "server is running in read-only mode");
+        }
+        let req: DeleteAssetRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::text(400, format!("invalid delete request: {e}")),
+        };
+        let Ok(uid) = AssetUid::parse(&req.uid) else {
+            return HttpResponse::text(400, "invalid uid");
+        };
+        let record = {
+            let guard = self.state.read().unwrap();
+            match guard.registry.get(uid).cloned() {
+                Some(r) if !r.is_builtin && r.sub_name.is_none() => r,
+                _ => return HttpResponse::text(404, "deletable asset not found"),
+            }
+        };
+        let referencers = find_referencers_in_store(&self.store, uid).unwrap_or_default();
+        if !referencers.is_empty() && !req.force {
+            let payload = serde_json::json!({
+                "deleted": false,
+                "referencers": referencers,
+            });
+            return HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default());
+        }
+        let _ = self.store.remove_file(&record.source_file);
+        if let Some(meta) = &record.meta_file {
+            let _ = self.store.remove_file(meta);
+        }
+        for platform in [CookPlatform::Web, CookPlatform::Pc, CookPlatform::Android] {
+            let _ = self.store.remove_file(&cooked_cache_rel_path(platform, uid));
+        }
+        let _ = self.store.remove_file(&format!(".falx/thumbnails/{uid}.png"));
+        match Self::load_state(&self.store, true) {
+            Ok(next) => {
+                let registry = next.registry.clone();
+                *self.state.write().unwrap() = next;
+                let files = self.collect_authoring_text_files().unwrap_or_default();
+                let payload = serde_json::json!({
+                    "deleted": true,
+                    "referencers": Vec::<String>::new(),
+                    "registry": registry,
+                    "files": files,
+                });
+                HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+            }
+            Err(e) => HttpResponse::text(500, format!("rescan after delete failed: {e}")),
+        }
+    }
+
+    fn api_inspect_texture(&self, uid_str: &str, query: Option<&str>) -> HttpResponse {
+        let Ok(uid) = AssetUid::parse(uid_str) else {
+            return HttpResponse::text(400, "invalid texture uid");
+        };
+        let params = parse_query(query);
+        let platform = params
+            .get("platform")
+            .and_then(|p| CookPlatform::parse(p).ok())
+            .unwrap_or(CookPlatform::Web);
+        let mip_level: usize = params
+            .get("mip")
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(0);
+
+        let record = {
+            let guard = self.state.read().unwrap();
+            match guard.registry.get(uid).cloned() {
+                Some(r) if r.kind == ResourceKind::Texture && !r.is_builtin => r,
+                _ => return HttpResponse::text(404, "texture asset not found"),
+            }
+        };
+        let meta_path = match &record.meta_file {
+            Some(m) => m,
+            None => return HttpResponse::text(400, "texture has no .meta file"),
+        };
+        let tex_meta = match self
+            .store
+            .read_file(meta_path)
+            .and_then(|b| AssetMeta::parse(meta_path, &b))
+            .ok()
+            .and_then(|m| m.texture)
+        {
+            Some(t) => t,
+            None => return HttpResponse::text(500, "failed to parse texture .meta"),
+        };
+
+        let cooked = match self.get_or_cook_fcook(platform, uid) {
+            Ok(c) => c,
+            Err(e) => return HttpResponse::text(500, format!("cook texture failed: {e}")),
+        };
+        let tex = match CookedAsset::decode(ResourceKind::Texture, &cooked.bytes) {
+            Ok(CookedAsset::Texture(t)) => t,
+            _ => return HttpResponse::text(500, "failed decoding cooked texture"),
+        };
+        let eff = tex_meta.effective_rule_for(platform, &record.source_file);
+        let mut platform_defaults = BTreeMap::new();
+        for p in [CookPlatform::Web, CookPlatform::Pc, CookPlatform::Android] {
+            platform_defaults.insert(
+                p.as_str().to_owned(),
+                TextureMeta::default_format_for(
+                    p,
+                    tex_meta.color_space,
+                    &record.source_file,
+                    tex_meta.detail_from_height,
+                ),
+            );
+        }
+        let mip_idx = mip_level.min(tex.mips.len().saturating_sub(1));
+        let mip = &tex.mips[mip_idx];
+        let preview_rgba = match decompress_to_rgba8(&mip.data, mip.width, mip.height, tex.format) {
+            Ok(p) => p,
+            Err(e) => return HttpResponse::text(500, format!("decode mip failed: {e}")),
+        };
+        let compressed_bytes: usize = tex.mips.iter().map(|m| m.data.len()).sum();
+        let resp = TextureInspectionResponse {
+            uid,
+            package_path: record.package_path.as_str().to_owned(),
+            source_file: record.source_file,
+            width: tex.width,
+            height: tex.height,
+            mip_count: tex.mips.len(),
+            cooked_format: tex.format,
+            effective_format: tex.format,
+            is_override: eff.is_override,
+            platform_defaults,
+            compressed_bytes,
+            meta: tex_meta,
+            preview_mip: mip_idx,
+            preview_width: mip.width,
+            preview_height: mip.height,
+            preview_rgba,
+        };
+        match serde_json::to_vec(&resp) {
+            Ok(bytes) => HttpResponse::json(200, bytes),
+            Err(e) => HttpResponse::text(500, e.to_string()),
+        }
+    }
+
+    fn api_inspect_model(&self, uid_str: &str) -> HttpResponse {
+        let Ok(uid) = AssetUid::parse(uid_str) else {
+            return HttpResponse::text(400, "invalid model uid");
+        };
+        let record = {
+            let guard = self.state.read().unwrap();
+            match guard.registry.get(uid).cloned() {
+                Some(r) if r.kind == ResourceKind::Mesh && !r.is_builtin => r,
+                _ => return HttpResponse::text(404, "model asset not found"),
+            }
+        };
+        let meta_path = match &record.meta_file {
+            Some(m) => m,
+            None => return HttpResponse::text(400, "model has no .meta"),
+        };
+        let model_meta = match self
+            .store
+            .read_file(meta_path)
+            .and_then(|b| AssetMeta::parse(meta_path, &b))
+            .ok()
+            .and_then(|m| m.model)
+        {
+            Some(mm) => mm,
+            None => return HttpResponse::text(500, "invalid model .meta"),
+        };
+        let cooked = match self.get_or_cook_fcook(CookPlatform::Web, uid) {
+            Ok(c) => c,
+            Err(e) => return HttpResponse::text(500, format!("cook model failed: {e}")),
+        };
+        let mesh = match CookedAsset::decode(ResourceKind::Mesh, &cooked.bytes) {
+            Ok(CookedAsset::Mesh(m)) => m,
+            _ => return HttpResponse::text(500, "invalid cooked mesh"),
+        };
+        let sub_assets: Vec<ModelSubAssetInfo> = model_meta
+            .sub_assets
+            .iter()
+            .map(|s| ModelSubAssetInfo {
+                sub_name: s.sub_name.clone(),
+                package_path: format!("{}.{}", record.package_path, s.sub_name),
+                uid: s.uid,
+                kind: s.kind,
+                source_index: s.source_index,
+                extracted_to: s.extracted_to,
+            })
+            .collect();
+        let material_slots: Vec<ModelSlotInfo> = mesh
+            .submeshes
+            .iter()
+            .enumerate()
+            .map(|(idx, sm)| ModelSlotInfo {
+                slot_key: format!("{}:{idx}", sm.name),
+                mesh_name: record.package_path.as_str().to_owned(),
+                submesh_name: sm.name.clone(),
+                current_material: sm.default_material,
+            })
+            .collect();
+        let mut animations = Vec::new();
+        for sub in model_meta
+            .sub_assets
+            .iter()
+            .filter(|s| s.kind == ResourceKind::AnimationClip)
+        {
+            if let Ok(c) = self.get_or_cook_fcook(CookPlatform::Web, sub.uid)
+                && let Ok(CookedAsset::AnimationClip(clip)) =
+                    CookedAsset::decode(ResourceKind::AnimationClip, &c.bytes)
+            {
+                animations.push((sub.sub_name.clone(), sub.uid, clip.duration));
+            }
+        }
+        let insp = ModelInspection {
+            uid,
+            package_path: record.package_path.as_str().to_owned(),
+            source_file: record.source_file,
+            vertex_count: mesh.vertices.len(),
+            triangle_count: mesh.indices.len() / 3,
+            aabb_min: mesh.aabb_min,
+            aabb_max: mesh.aabb_max,
+            sub_assets,
+            material_slots,
+            animations,
+        };
+        match serde_json::to_vec(&insp) {
+            Ok(bytes) => HttpResponse::json(200, bytes),
+            Err(e) => HttpResponse::text(500, e.to_string()),
+        }
+    }
+
+    fn api_extract_model_sub(&self, uid_str: &str, body: &[u8]) -> HttpResponse {
+        if self.read_only {
+            return HttpResponse::text(403, "server is running in read-only mode");
+        }
+        let Ok(model_uid) = AssetUid::parse(uid_str) else {
+            return HttpResponse::text(400, "invalid model uid");
+        };
+        let req: ExtractSubRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::text(400, format!("invalid extract payload: {e}")),
+        };
+        let record = {
+            let guard = self.state.read().unwrap();
+            match guard.registry.get(model_uid).cloned() {
+                Some(r) if r.kind == ResourceKind::Mesh && !r.is_builtin => r,
+                _ => return HttpResponse::text(404, "model not found"),
+            }
+        };
+        let Some(meta_path) = record.meta_file.clone() else {
+            return HttpResponse::text(400, "model has no .meta");
+        };
+        let mut meta = match self
+            .store
+            .read_file(&meta_path)
+            .and_then(|b| AssetMeta::parse(&meta_path, &b))
+        {
+            Ok(m) => m,
+            Err(e) => return HttpResponse::text(500, e.0),
+        };
+        let Some(model_meta) = meta.model.as_mut() else {
+            return HttpResponse::text(400, "not a model meta");
+        };
+        let Some(sub_pos) = model_meta
+            .sub_assets
+            .iter()
+            .position(|s| s.sub_name == req.sub_name)
+        else {
+            return HttpResponse::text(404, format!("sub-asset {} not found", req.sub_name));
+        };
+        let sub = model_meta.sub_assets[sub_pos].clone();
+        let src_bytes = match self.store.read_file(&record.source_file) {
+            Ok(b) => b,
+            Err(e) => return HttpResponse::text(500, e.0),
+        };
+        let imported = match import_gltf(
+            &record.source_file,
+            &src_bytes,
+            model_meta.scale,
+            model_meta.generate_tangents,
+            &|ext| self.store.read_file(ext).ok(),
+        ) {
+            Ok(i) => i,
+            Err(e) => return HttpResponse::text(500, e.0),
+        };
+        let clean_folder = req.folder.trim_matches('/');
+        let base_dir = if clean_folder.is_empty() {
+            "assets/extracted".to_owned()
+        } else if clean_folder.starts_with("assets/") {
+            clean_folder.to_owned()
+        } else {
+            format!("assets/{clean_folder}")
+        };
+        let safe_name: String = sub
+            .sub_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let new_uid = match sub.kind {
+            ResourceKind::Material => {
+                let Some(mat_entry) = imported.materials.get(sub.source_index as usize) else {
+                    return HttpResponse::text(404, "material sub-asset index missing");
+                };
+                let rel = format!("{base_dir}/{safe_name}.material.toml");
+                let pkg = match source_to_package_path(&rel, ".material.toml") {
+                    Ok(p) => p,
+                    Err(e) => return HttpResponse::text(400, e.0),
+                };
+                let uid = AssetUid::deterministic("falx.extracted.mat", pkg.as_str());
+                let resolve_tex = |idx: Option<usize>| -> Option<AssetUid> {
+                    let i = idx? as u32;
+                    model_meta
+                        .sub_assets
+                        .iter()
+                        .find(|s| s.kind == ResourceKind::Texture && s.source_index == i)
+                        .map(|s| s.extracted_to.unwrap_or(s.uid))
+                };
+                let mut m = MaterialToml::from_cooked(uid, &mat_entry.material);
+                m.base_color_texture = resolve_tex(mat_entry.base_color_image);
+                m.normal_texture = resolve_tex(mat_entry.normal_image);
+                m.metallic_roughness_texture = resolve_tex(mat_entry.metallic_roughness_image);
+                m.occlusion_texture = resolve_tex(mat_entry.occlusion_image);
+                m.emissive_texture = resolve_tex(mat_entry.emissive_image);
+                let toml_bytes = match m.to_toml_bytes() {
+                    Ok(b) => b,
+                    Err(e) => return HttpResponse::text(500, e.0),
+                };
+                if let Err(e) = self.store.write_file_atomic(&rel, &toml_bytes) {
+                    return HttpResponse::text(500, e.0);
+                }
+                uid
+            }
+            ResourceKind::Texture => {
+                let Some(img) = imported.images.get(sub.source_index as usize) else {
+                    return HttpResponse::text(404, "texture sub-asset index missing");
+                };
+                let ext = if img.mime_type.contains("jpeg") {
+                    "jpg"
+                } else {
+                    "png"
+                };
+                let rel = format!("{base_dir}/{safe_name}.{ext}");
+                let uid = AssetUid::deterministic("falx.extracted.tex", &rel);
+                if let Err(e) = self.store.write_file_atomic(&rel, &img.bytes) {
+                    return HttpResponse::text(500, e.0);
+                }
+                let tex_meta = AssetMeta::new_texture(uid, &rel);
+                if let Ok(meta_bytes) = tex_meta.to_toml_bytes() {
+                    let _ = self
+                        .store
+                        .write_file_atomic(&format!("{rel}.meta"), &meta_bytes);
+                }
+                uid
+            }
+            _ => return HttpResponse::text(400, "extract only supports Material and Texture"),
+        };
+        model_meta.sub_assets[sub_pos].extracted_to = Some(new_uid);
+        if let Ok(meta_bytes) = meta.to_toml_bytes() {
+            let _ = self.store.write_file_atomic(&meta_path, &meta_bytes);
+        }
+        match Self::load_state(&self.store, true) {
+            Ok(next) => {
+                let registry = next.registry.clone();
+                *self.state.write().unwrap() = next;
+                let files = self.collect_authoring_text_files().unwrap_or_default();
+                let payload = serde_json::json!({
+                    "uid": new_uid.to_canonical(),
+                    "registry": registry,
+                    "files": files,
+                });
+                HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+            }
+            Err(e) => HttpResponse::text(500, format!("rescan after extract failed: {e}")),
+        }
+    }
+
+    fn api_compile_shaders(&self) -> HttpResponse {
+        let registry = self.state.read().unwrap().registry.clone();
+        match project_assets::project_shader_library_from_store(
+            &self.workspace_root,
+            &self.store,
+            &registry,
+            shader_build::ShaderTarget::Web,
+        )
+        .and_then(|lib| Ok(lib.encode()?))
+        {
+            Ok(body) => HttpResponse::bytes(200, "application/octet-stream", body),
+            Err(err) => HttpResponse::text(400, format!("shader compile failed: {err}")),
+        }
+    }
+
+    fn api_export(&self, target_str: &str) -> HttpResponse {
+        let target = match export::Target::parse(target_str) {
+            Ok(t) => t,
+            Err(err) => return HttpResponse::text(400, err.to_string()),
+        };
+        let Ok(_guard) = self.export_lock.try_lock() else {
+            return HttpResponse::text(503, "another export is in progress");
+        };
+        let (manifest, settings, registry) = {
+            let g = self.state.read().unwrap();
+            (g.manifest.clone(), g.settings.clone(), g.registry.clone())
+        };
+        match export::bundle_from_store(
+            &self.workspace_root,
+            target,
+            &self.store,
+            &manifest,
+            &settings,
+            &registry,
+        ) {
+            Ok(body) => HttpResponse::bytes(200, target.content_type(), body),
+            Err(err) => HttpResponse::text(500, format!("{} export failed: {err}", target.name())),
+        }
+    }
+
+    fn api_download_archive(&self) -> HttpResponse {
+        let files = match self.store.list_files() {
+            Ok(f) => f,
+            Err(e) => return HttpResponse::text(500, e.0),
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for rel in files {
+                if rel.starts_with(".falx/") {
+                    continue;
+                }
+                let Ok(bytes) = self.store.read_file(&rel) else {
+                    continue;
+                };
+                if zip.start_file(&rel, opts).is_err() || zip.write_all(&bytes).is_err() {
+                    return HttpResponse::text(500, format!("failed archiving {rel}"));
+                }
+            }
+            if zip.finish().is_err() {
+                return HttpResponse::text(500, "failed finishing archive");
+            }
+        }
+        let name = self
+            .state
+            .read()
+            .unwrap()
+            .manifest
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        HttpResponse::bytes(200, "application/zip", cursor.into_inner()).with_header(
+            "Content-Disposition",
+            format!("attachment; filename=\"{name}.zip\""),
+        )
+    }
+}
+
+fn is_lightweight_authoring_file(rel: &str) -> bool {
+    if rel.starts_with(".falx/") {
+        return false;
+    }
+    if matches!(
+        rel,
+        "project.toml" | "settings/render.toml" | "settings/views.json" | "cameras.json"
+    ) {
+        return true;
+    }
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".toml") || lower.ends_with(".meta") || lower.ends_with(".wesl")
+}
+
+fn parse_query(query: Option<&str>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(q) = query else {
+        return map;
+    };
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    map
+}
+
+fn percent_decode(input: &str) -> String {
+    let mut bytes = Vec::with_capacity(input.len());
+    let mut iter = input.as_bytes().iter().copied();
+    while let Some(b) = iter.next() {
+        if b == b'%' {
+            if let (Some(h), Some(l)) = (iter.next(), iter.next())
+                && let (Some(hv), Some(lv)) = ((h as char).to_digit(16), (l as char).to_digit(16))
+            {
+                bytes.push((hv * 16 + lv) as u8);
+                continue;
+            }
+        } else if b == b'+' {
+            bytes.push(b' ');
+            continue;
+        }
+        bytes.push(b);
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| input.to_owned())
+}
+
+fn encode_png_rgba8(rgba: &[u8], w: u32, h: u32) -> std::result::Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut buf, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc
+            .write_header()
+            .map_err(|e| format!("png header error: {e}"))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| format!("png write error: {e}"))?;
+    }
+    Ok(buf)
+}
+
+fn render_material_sphere_rgba8(
+    mat: &falx_runtime::fileloader::cooked::MaterialAsset,
+    albedo: Option<&(u32, u32, Vec<u8>)>,
+    size: u32,
+) -> Vec<u8> {
+    let s = size as usize;
+    let mut out = vec![0_u8; s * s * 4];
+    let cx = s as f32 * 0.5;
+    let cy = s as f32 * 0.47;
+    let r_sph = s as f32 * 0.36;
+    let lx = -0.45_f32;
+    let ly = -0.58_f32;
+    let lz = 0.68_f32;
+    let metal = mat.metallic.clamp(0.0, 1.0);
+    let rough = mat.roughness.clamp(0.05, 1.0);
+    let shininess = 2.0_f32.powf((1.0 - rough) * 8.0 + 1.5);
+    let (br0, bg0, bb0) = (
+        mat.base_color[0].clamp(0.0, 1.0) * 255.0,
+        mat.base_color[1].clamp(0.0, 1.0) * 255.0,
+        mat.base_color[2].clamp(0.0, 1.0) * 255.0,
+    );
+    let (er, eg, eb) = (
+        mat.emissive_factor[0].clamp(0.0, 1.0) * 255.0,
+        mat.emissive_factor[1].clamp(0.0, 1.0) * 255.0,
+        mat.emissive_factor[2].clamp(0.0, 1.0) * 255.0,
+    );
+    for y in 0..s {
+        for x in 0..s {
+            let idx = (y * s + x) * 4;
+            let dx = (x as f32 - cx) / r_sph;
+            let dy = (y as f32 - cy) / r_sph;
+            let r2 = dx * dx + dy * dy;
+            if r2 > 1.0 {
+                out[idx] = 18;
+                out[idx + 1] = 21;
+                out[idx + 2] = 28;
+                out[idx + 3] = 255;
+                continue;
+            }
+            let dz = (1.0 - r2).sqrt();
+            let (mut br, mut bg, mut bb) = (br0, bg0, bb0);
+            if let Some((aw, ah, data)) = albedo {
+                let u = 0.5 + dx.atan2(dz) / (2.0 * std::f32::consts::PI);
+                let v = 0.5 - dy.clamp(-1.0, 1.0).asin() / std::f32::consts::PI;
+                let tx = ((u * *aw as f32) as u32).min(aw.saturating_sub(1)) as usize;
+                let ty = ((v * *ah as f32) as u32).min(ah.saturating_sub(1)) as usize;
+                let ti = (ty * *aw as usize + tx) * 4;
+                br = br * data[ti] as f32 / 255.0;
+                bg = bg * data[ti + 1] as f32 / 255.0;
+                bb = bb * data[ti + 2] as f32 / 255.0;
+            }
+            let ndotl = (dx * lx + dy * ly + dz * lz).max(0.0);
+            let hx = lx;
+            let hy = ly;
+            let hz = lz + 1.0;
+            let hl = (hx * hx + hy * hy + hz * hz).sqrt();
+            let ndoth = ((dx * hx + dy * hy + dz * hz) / hl).max(0.0);
+            let spec = ndoth.powf(shininess) * (0.25 + (1.0 - rough) * 1.35);
+            let diff = (1.0 - metal * 0.82) * (0.22 + ndotl * 0.88);
+            let pr = (br * diff + (255.0 * (1.0 - metal) + br * metal) * spec + er * 0.85)
+                .clamp(0.0, 255.0) as u8;
+            let pg = (bg * diff + (255.0 * (1.0 - metal) + bg * metal) * spec + eg * 0.85)
+                .clamp(0.0, 255.0) as u8;
+            let pb = (bb * diff + (255.0 * (1.0 - metal) + bb * metal) * spec + eb * 0.85)
+                .clamp(0.0, 255.0) as u8;
+            out[idx] = pr;
+            out[idx + 1] = pg;
+            out[idx + 2] = pb;
+            out[idx + 3] = 255;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use falx_editor::project::DirectoryProject;
+    use falx_runtime::platform::http_server::StaticServer;
+    use std::{
+        fs,
+        io::Read,
+        net::TcpStream,
+        sync::atomic::Ordering,
+        thread,
+        time::UNIX_EPOCH,
+    };
+
+    fn make_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let pixels: Vec<u8> = std::iter::repeat_n(rgba, (w * h) as usize)
+            .flatten()
+            .collect();
+        encode_png_rgba8(&pixels, w, h).unwrap()
+    }
+
+    fn create_temp_project(name: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("falx-proj-srv-{name}-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let proj = DirectoryProject::new(name);
+        for (rel, bytes) in &proj.files {
+            if rel.starts_with(".falx/") {
+                continue;
+            }
+            let full = dir.join(rel);
+            if let Some(p) = full.parent() {
+                fs::create_dir_all(p).unwrap();
+            }
+            fs::write(full, bytes).unwrap();
+        }
+        fs::create_dir_all(dir.join("assets/textures")).unwrap();
+        fs::write(
+            dir.join("assets/textures/brick_albedo.png"),
+            make_png(16, 16, [220, 80, 60, 255]),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn http_req(addr: std::net::SocketAddr, raw: &str) -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        let sep = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (
+            String::from_utf8(out[..sep].to_vec()).unwrap(),
+            out[sep + 4..].to_vec(),
+        )
+    }
+
+    #[test]
+    fn lazy_cook_singleflight_cache_hit_blocks_raw_assets_and_respects_readonly() {
+        let proj_dir = create_temp_project("singleflight");
+        let static_dir = proj_dir.join("_static");
+        fs::create_dir_all(&static_dir).unwrap();
+        fs::write(static_dir.join("index.html"), b"editor").unwrap();
+
+        let ws_root = crate::workspace_root();
+        let srv = Arc::new(ProjectServer::open(ws_root.clone(), proj_dir.clone(), false).unwrap());
+        // Startup auto-generated `.meta` with empty `platforms` and `.falx/registry.json`, no `manifest.json`.
+        assert!(proj_dir.join("assets/textures/brick_albedo.png.meta").is_file());
+        assert!(proj_dir.join(".falx/registry.json").is_file());
+        assert!(!proj_dir.join(".falx/manifest.json").exists());
+        let meta_txt = fs::read_to_string(proj_dir.join("assets/textures/brick_albedo.png.meta")).unwrap();
+        assert!(!meta_txt.contains("[texture.platforms"));
+
+        let tex_uid = srv
+            .state
+            .read()
+            .unwrap()
+            .registry
+            .resolve_path("/assets/textures/brick_albedo")
+            .unwrap();
+
+        let http = StaticServer::bind_addr("127.0.0.1", 0, &static_dir).unwrap();
+        let addr = http.address();
+        let shutdown = http.shutdown_handle();
+        let srv_bg = Arc::clone(&srv);
+        let worker = thread::spawn(move || http.run_router(move |req| srv_bg.route(req)));
+
+        // Raw PNG source must be forbidden (403).
+        let (raw_hdr, _) = http_req(
+            addr,
+            "GET /assets/textures/brick_albedo.png HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert!(raw_hdr.starts_with("HTTP/1.1 403"), "raw_hdr={raw_hdr}");
+
+        // Bootstrap returns lightweight docs only (zero PNG bytes).
+        let (boot_hdr, boot_body) = http_req(
+            addr,
+            "GET /api/project/bootstrap HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert!(boot_hdr.starts_with("HTTP/1.1 200"));
+        let boot_json: serde_json::Value = serde_json::from_slice(&boot_body).unwrap();
+        let files_obj = boot_json["files"].as_object().unwrap();
+        assert!(!files_obj.contains_key("assets/textures/brick_albedo.png"));
+        assert!(files_obj.contains_key("assets/textures/brick_albedo.png.meta"));
+
+        // Fire 6 concurrent requests for the same uncached UID -> singleflight cooks EXACTLY ONCE.
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let path = format!("/.falx/cache/web/{tex_uid}.fcook");
+            handles.push(thread::spawn(move || {
+                http_req(addr, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))
+            }));
+        }
+        for h in handles {
+            let (hdr, body) = h.join().unwrap();
+            assert!(hdr.starts_with("HTTP/1.1 200"), "hdr={hdr}");
+            match CookedAsset::decode_auto(&body).unwrap() {
+                CookedAsset::Texture(t) => assert_eq!(t.format, CookedPixelFormat::Bc7RgbaUnormSrgb),
+                other => panic!("expected texture, got {other:?}"),
+            }
+        }
+        assert_eq!(srv.cook_counter.load(Ordering::SeqCst), 1, "singleflight must cook once");
+        assert!(proj_dir.join(format!(".falx/cache/web/{tex_uid}.fcook")).is_file());
+
+        // Subsequent request hits disk cache without re-cooking.
+        let (hdr2, _) = http_req(
+            addr,
+            &format!("GET /.falx/cache/web/{tex_uid}.fcook HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        );
+        assert!(hdr2.starts_with("HTTP/1.1 200"));
+        assert_eq!(srv.cook_counter.load(Ordering::SeqCst), 1);
+
+        // Backend thumbnail endpoint returns PNG and caches to `.falx/thumbnails/<uid>.png`.
+        let (th_hdr, th_body) = http_req(
+            addr,
+            &format!("GET /.falx/thumbnails/{tex_uid}.png HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        );
+        assert!(th_hdr.starts_with("HTTP/1.1 200"));
+        assert!(th_body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(proj_dir.join(format!(".falx/thumbnails/{tex_uid}.png")).is_file());
+
+        // Texture inspect reports `is_override: false` and default BC7.
+        let (insp_hdr, insp_body) = http_req(
+            addr,
+            &format!("GET /api/textures/{tex_uid}/inspect?platform=web&mip=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        );
+        assert!(insp_hdr.starts_with("HTTP/1.1 200"));
+        let insp_json: serde_json::Value = serde_json::from_slice(&insp_body).unwrap();
+        assert_eq!(insp_json["is_override"], false);
+        assert_eq!(insp_json["effective_format"], "bc7_rgba_unorm_srgb");
+
+        shutdown.stop();
+        worker.join().unwrap().unwrap();
+
+        // Verify `--read-only` rejects PUT /api/project/files with 403.
+        let ro_srv = Arc::new(ProjectServer::open(ws_root, proj_dir.clone(), true).unwrap());
+        let http_ro = StaticServer::bind_addr("127.0.0.1", 0, &static_dir).unwrap();
+        let ro_addr = http_ro.address();
+        let ro_stop = http_ro.shutdown_handle();
+        let ro_bg = Arc::clone(&ro_srv);
+        let ro_worker = thread::spawn(move || http_ro.run_router(move |req| ro_bg.route(req)));
+        let body = r#"{"writes":{"project.toml":"x"}}"#;
+        let (ro_hdr, _) = http_req(
+            ro_addr,
+            &format!(
+                "PUT /api/project/files HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(ro_hdr.starts_with("HTTP/1.1 403"), "ro_hdr={ro_hdr}");
+        ro_stop.stop();
+        ro_worker.join().unwrap().unwrap();
+
+        let _ = fs::remove_dir_all(&proj_dir);
+    }
+}

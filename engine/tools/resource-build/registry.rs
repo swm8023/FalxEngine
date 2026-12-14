@@ -355,6 +355,15 @@ pub fn scan_workspace(
 /// external binary files into RAM. Streaming SHA-256 hashes every asset, auto-generates missing
 /// `.meta` files (with empty `platforms`), and writes `.falx/registry.json`.
 pub fn scan_store(store: &dyn WorkspaceStore) -> Result<(AssetRegistry, Vec<String>)> {
+    scan_store_with_options(store, true, true)
+}
+
+/// Variant of `scan_store` that allows read-only mounts to scan without mutating `assets/*.meta`.
+pub fn scan_store_with_options(
+    store: &dyn WorkspaceStore,
+    write_missing_meta: bool,
+    write_registry: bool,
+) -> Result<(AssetRegistry, Vec<String>)> {
     let mut registry = AssetRegistry::default();
     registry.register_builtins()?;
     let mut created_metas = Vec::new();
@@ -490,7 +499,9 @@ pub fn scan_store(store: &dyn WorkspaceStore) -> Result<(AssetRegistry, Vec<Stri
                         AssetMeta::new_model(uid, subs)
                     }
                 };
-                store.write_file_atomic(&meta_path, &generated.to_toml_bytes()?)?;
+                if write_missing_meta {
+                    store.write_file_atomic(&meta_path, &generated.to_toml_bytes()?)?;
+                }
                 created_metas.push(meta_path.clone());
                 generated
             };
@@ -555,7 +566,9 @@ pub fn scan_store(store: &dyn WorkspaceStore) -> Result<(AssetRegistry, Vec<Stri
         }
     }
 
-    store.write_file_atomic(".falx/registry.json", &registry.to_json_bytes()?)?;
+    if write_registry {
+        store.write_file_atomic(".falx/registry.json", &registry.to_json_bytes()?)?;
+    }
     Ok((registry, created_metas))
 }
 
