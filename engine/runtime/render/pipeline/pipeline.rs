@@ -80,6 +80,10 @@ impl PbrRenderer {
         self.rg_cache.immediate_mode = enabled;
     }
 
+    pub fn set_release_cpu_textures_after_upload(&mut self, enabled: bool) {
+        self.cache.release_cpu_textures_after_upload = enabled;
+    }
+
     pub fn rg_cache(&self) -> &RenderGraphCache {
         &self.rg_cache
     }

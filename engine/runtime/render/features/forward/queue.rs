@@ -85,8 +85,7 @@ impl FrameQueue {
                                 mat_uid,
                                 mat.version,
                                 mat.base_color_tex
-                                    .and_then(|id| pass.assets.get_texture_by_uid(id))
-                                    .map(|a| a.0),
+                                    .and_then(|id| pass.assets.texture_version(id)),
                             )
                         });
                         view.casters.push(shadow::Caster {

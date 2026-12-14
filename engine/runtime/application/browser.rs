@@ -73,6 +73,8 @@ pub struct BrowserState {
 
 impl Default for BrowserState {
     fn default() -> Self {
+        let mut pbr = PbrRenderer::default();
+        pbr.set_release_cpu_textures_after_upload(true);
         Self {
             app: Application::default(),
             input: Vec::new(),
@@ -83,7 +85,7 @@ impl Default for BrowserState {
             status: 0,
             stream: None,
             device: None,
-            pbr: PbrRenderer::default(),
+            pbr,
             pbr_shaders: ShaderLibrary::default(),
             frames: 0,
         }
@@ -162,8 +164,8 @@ impl BrowserState {
                             .streamer
                             .complete(generation, uid, &CookedAsset::Scene(scene));
                     } else {
-                        self.app.assets.upsert_cooked(uid, &cooked);
                         stream.streamer.complete(generation, uid, &cooked);
+                        self.app.assets.upsert_cooked_owned(uid, cooked);
                     }
                 }
                 Err(err) => {
@@ -246,6 +248,11 @@ pub fn input() -> Vec<u8> {
     with(|s| s.input.clone())
 }
 
+/// Takes ownership of the current input buffer without cloning large binary payloads.
+pub fn take_input() -> Vec<u8> {
+    with(|s| std::mem::take(&mut s.input))
+}
+
 pub fn output(bytes: Vec<u8>) {
     with(|s| s.output = bytes);
 }
@@ -268,6 +275,7 @@ pub fn reset_and_preview_scene(
         app.set_active_world(world_id)?;
         s.app = app;
         s.pbr = PbrRenderer::default();
+        s.pbr.set_release_cpu_textures_after_upload(true);
         s.stream = None;
         s.status = 2;
         s.error.clear();
@@ -299,6 +307,12 @@ pub fn preview_scene(
 pub fn hot_swap_asset(uid: AssetUid, cooked: &CookedAsset) {
     with(|s| {
         s.app.assets.upsert_cooked(uid, cooked);
+    });
+}
+
+pub fn hot_swap_asset_owned(uid: AssetUid, cooked: CookedAsset) {
+    with(|s| {
+        s.app.assets.upsert_cooked_owned(uid, cooked);
     });
 }
 
@@ -343,6 +357,7 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
     with(|s| {
         s.app = Application::default();
         s.pbr = PbrRenderer::default();
+        s.pbr.set_release_cpu_textures_after_upload(true);
         s.stream = Some(StreamSession {
             source,
             streamer,

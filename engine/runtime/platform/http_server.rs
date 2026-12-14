@@ -1,59 +1,137 @@
 use crate::foundation::log;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{TrySendError, sync_channel},
     },
     thread,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_POST_BODY: usize = 128 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const MAX_KEEP_ALIVE_REQUESTS: usize = 512;
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const KEEP_ALIVE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const FILE_COPY_BUF_SIZE: usize = 64 * 1024;
+
 struct Request {
     method: String,
     target: String,
     headers: HashMap<String, String>,
-    body_prefix: Vec<u8>,
+    keep_alive: bool,
 }
+
+enum ReadRequest {
+    Ready(Request),
+    Eof,
+    Error(u16),
+}
+
+fn header_has_token(value: &str, token: &str) -> bool {
+    value
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+}
+
 impl Request {
-    fn read(stream: &mut TcpStream) -> std::result::Result<Self, u16> {
-        let mut bytes = Vec::new();
+    fn read(
+        stream: &mut TcpStream,
+        pending: &mut Vec<u8>,
+        stopped: &AtomicBool,
+    ) -> ReadRequest {
+        let idle_started = Instant::now();
+        let mut header_started: Option<Instant> = if pending.is_empty() {
+            None
+        } else {
+            Some(idle_started)
+        };
         let header_end = loop {
-            let mut chunk = [0; 1024];
-            let count = stream.read(&mut chunk).map_err(|_| 400_u16)?;
-            if count == 0 {
-                return Err(400);
-            }
-            bytes.extend_from_slice(&chunk[..count]);
-            if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+            if let Some(end) = pending.windows(4).position(|part| part == b"\r\n\r\n") {
                 if end > MAX_HEADERS {
-                    return Err(431);
+                    return ReadRequest::Error(431);
                 }
                 break end;
             }
-            if bytes.len() > MAX_HEADERS {
-                return Err(431);
+            if pending.len() > MAX_HEADERS {
+                return ReadRequest::Error(431);
+            }
+            if stopped.load(Ordering::Acquire) {
+                return ReadRequest::Eof;
+            }
+            let _ = stream.set_read_timeout(Some(KEEP_ALIVE_POLL_INTERVAL));
+            let mut chunk = [0_u8; 4096];
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    return if pending.is_empty() {
+                        ReadRequest::Eof
+                    } else {
+                        ReadRequest::Error(400)
+                    };
+                }
+                Ok(count) => {
+                    if header_started.is_none() {
+                        header_started = Some(Instant::now());
+                    }
+                    pending.extend_from_slice(&chunk[..count]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if stopped.load(Ordering::Acquire) {
+                        return ReadRequest::Eof;
+                    }
+                    match header_started {
+                        None if idle_started.elapsed() >= KEEP_ALIVE_IDLE_TIMEOUT => {
+                            return ReadRequest::Eof;
+                        }
+                        Some(started) if started.elapsed() >= REQUEST_HEADER_TIMEOUT => {
+                            return ReadRequest::Error(400);
+                        }
+                        _ => continue,
+                    }
+                }
+                Err(_) => {
+                    return if pending.is_empty() {
+                        ReadRequest::Eof
+                    } else {
+                        ReadRequest::Error(400)
+                    };
+                }
             }
         };
-        let text = std::str::from_utf8(&bytes[..header_end]).map_err(|_| 400_u16)?;
+        let text = match std::str::from_utf8(&pending[..header_end]) {
+            Ok(text) => text,
+            Err(_) => return ReadRequest::Error(400),
+        };
         let mut lines = text.split("\r\n");
-        let parts: Vec<_> = lines.next().ok_or(400_u16)?.split_whitespace().collect();
+        let Some(first_line) = lines.next() else {
+            return ReadRequest::Error(400);
+        };
+        let parts: Vec<_> = first_line.split_whitespace().collect();
         if parts.len() != 3 || !matches!(parts[2], "HTTP/1.0" | "HTTP/1.1") {
-            return Err(400);
+            return ReadRequest::Error(400);
         }
+        let http_11 = parts[2] == "HTTP/1.1";
         let mut headers = HashMap::new();
         for line in lines {
             if line.starts_with([' ', '\t']) {
-                return Err(400);
+                return ReadRequest::Error(400);
             }
-            let (name, value) = line.split_once(':').ok_or(400_u16)?;
+            let Some((name, value)) = line.split_once(':') else {
+                return ReadRequest::Error(400);
+            };
             let name = name.to_ascii_lowercase();
             if headers
                 .insert(name.clone(), value.trim().to_owned())
@@ -63,14 +141,22 @@ impl Request {
                     "range" | "if-range" | "content-length" | "host" | "origin"
                 )
             {
-                return Err(400);
+                return ReadRequest::Error(400);
             }
         }
-        Ok(Self {
-            method: parts[0].into(),
-            target: parts[1].into(),
+        let keep_alive = match headers.get("connection") {
+            Some(conn) if http_11 => !header_has_token(conn, "close"),
+            Some(conn) => header_has_token(conn, "keep-alive"),
+            None => http_11,
+        };
+        let method = parts[0].to_owned();
+        let target = parts[1].to_owned();
+        pending.drain(..header_end + 4);
+        ReadRequest::Ready(Self {
+            method,
+            target,
             headers,
-            body_prefix: bytes[header_end + 4..].to_vec(),
+            keep_alive,
         })
     }
 }
@@ -152,7 +238,7 @@ fn same_origin_ok(headers: &HashMap<String, String>) -> bool {
 fn read_request_body(
     stream: &mut TcpStream,
     headers: &HashMap<String, String>,
-    prefix_bytes: Vec<u8>,
+    pending: &mut Vec<u8>,
     require_content_length: bool,
 ) -> std::result::Result<Vec<u8>, u16> {
     if headers.contains_key("transfer-encoding") {
@@ -169,13 +255,14 @@ fn read_request_body(
     if length > MAX_POST_BODY {
         return Err(413);
     }
-    let mut body = prefix_bytes;
-    if body.len() > length {
-        return Err(400);
+    if pending.len() >= length {
+        return Ok(pending.drain(..length).collect());
     }
-    let prefix = body.len();
+    let prefix = pending.len();
+    let mut body = std::mem::take(pending);
     body.resize(length, 0);
-    if length > prefix && stream.read_exact(&mut body[prefix..]).is_err() {
+    let _ = stream.set_read_timeout(Some(REQUEST_HEADER_TIMEOUT));
+    if stream.read_exact(&mut body[prefix..]).is_err() {
         return Err(400);
     }
     Ok(body)
@@ -185,6 +272,7 @@ fn write_http_response(
     stream: &mut TcpStream,
     method: &str,
     resp: HttpResponse,
+    keep_alive: bool,
 ) -> io::Result<()> {
     let mut headers: Vec<(&str, String)> = Vec::with_capacity(resp.headers.len() + 3);
     let has_cache_control = resp
@@ -197,11 +285,30 @@ fn write_http_response(
         headers.push(("Cache-Control", "no-store".into()));
     }
     for (k, v) in &resp.headers {
-        headers.push((k.as_str(), v.clone()));
+        if !k.eq_ignore_ascii_case("connection") {
+            headers.push((k.as_str(), v.clone()));
+        }
     }
-    response(stream, resp.status, &headers)?;
+    response(stream, resp.status, &headers, keep_alive)?;
     if method != "HEAD" && !resp.body.is_empty() {
         stream.write_all(&resp.body)?;
+    }
+    Ok(())
+}
+
+fn copy_exact_buffered(file: &mut File, stream: &mut TcpStream, mut remaining: u64) -> io::Result<()> {
+    let mut buf = [0_u8; FILE_COPY_BUF_SIZE];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let read = file.read(&mut buf[..to_read])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "file truncated during HTTP transfer",
+            ));
+        }
+        stream.write_all(&buf[..read])?;
+        remaining -= read as u64;
     }
     Ok(())
 }
@@ -211,14 +318,19 @@ fn serve_file(
     method: &str,
     req_headers: &HashMap<String, String>,
     path: &Path,
-) -> io::Result<()> {
+    keep_alive: bool,
+) -> io::Result<bool> {
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(_) => return error(stream, 404),
+        Err(_) => {
+            error(stream, 404, keep_alive)?;
+            return Ok(keep_alive);
+        }
     };
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return error(stream, 404);
+        error(stream, 404, keep_alive)?;
+        return Ok(keep_alive);
     }
     let length = metadata.len();
     let modified = metadata
@@ -236,14 +348,16 @@ fn serve_file(
         Some(value) => match byte_range(value, length) {
             Ok(range) => range,
             Err(status) => {
-                return response(
+                response(
                     stream,
                     status,
                     &[
                         ("Content-Length", "0".into()),
                         ("Content-Range", format!("bytes */{length}")),
                     ],
-                );
+                    keep_alive,
+                )?;
+                return Ok(keep_alive);
             }
         },
         None => (0, length),
@@ -265,15 +379,22 @@ fn serve_file(
         stream,
         if requested.is_some() { 206 } else { 200 },
         &headers,
+        keep_alive,
     )?;
-    if method == "GET" {
+    if method == "GET" && count > 0 {
         file.seek(SeekFrom::Start(start))?;
-        io::copy(&mut file.take(count), stream)?;
+        copy_exact_buffered(&mut file, stream, count)?;
     }
-    Ok(())
+    Ok(keep_alive)
 }
 
-fn handle_post(stream: &mut TcpStream, request: Request, handler: &PostHandler) -> io::Result<()> {
+fn handle_post(
+    stream: &mut TcpStream,
+    request: Request,
+    pending: &mut Vec<u8>,
+    handler: &PostHandler,
+    keep_alive: bool,
+) -> io::Result<bool> {
     let port = stream.local_addr()?.port();
     let host = request
         .headers
@@ -290,30 +411,16 @@ fn handle_post(stream: &mut TcpStream, request: Request, handler: &PostHandler) 
             .get("sec-fetch-site")
             .is_some_and(|value| value == "cross-site")
     {
-        return error(stream, 403);
+        error(stream, 403, false)?;
+        return Ok(false);
     }
-    if request.headers.contains_key("transfer-encoding") {
-        return error(stream, 400);
-    }
-    let Some(length) = request
-        .headers
-        .get("content-length")
-        .and_then(|value| value.parse::<usize>().ok())
-    else {
-        return error(stream, 400);
+    let body = match read_request_body(stream, &request.headers, pending, true) {
+        Ok(body) => body,
+        Err(status) => {
+            error(stream, status, false)?;
+            return Ok(false);
+        }
     };
-    if length > MAX_POST_BODY {
-        return error(stream, 413);
-    }
-    let mut body = request.body_prefix;
-    if body.len() > length {
-        return error(stream, 400);
-    }
-    let prefix = body.len();
-    body.resize(length, 0);
-    if stream.read_exact(&mut body[prefix..]).is_err() {
-        return error(stream, 400);
-    }
     let result = handler(&request.target, body);
     response(
         stream,
@@ -323,8 +430,12 @@ fn handle_post(stream: &mut TcpStream, request: Request, handler: &PostHandler) 
             ("Content-Length", result.body.len().to_string()),
             ("Cache-Control", "no-store".into()),
         ],
+        keep_alive,
     )?;
-    stream.write_all(&result.body)
+    if !result.body.is_empty() {
+        stream.write_all(&result.body)?;
+    }
+    Ok(keep_alive)
 }
 
 fn reason(status: u16) -> &'static str {
@@ -347,19 +458,32 @@ fn reason(status: u16) -> &'static str {
         _ => "Internal Server Error",
     }
 }
-fn response(stream: &mut TcpStream, status: u16, headers: &[(&str, String)]) -> io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {status} {}\r\nConnection: close\r\n",
-        reason(status)
-    )?;
-    for (name, value) in headers {
-        write!(stream, "{name}: {value}\r\n")?;
+fn response(
+    stream: &mut TcpStream,
+    status: u16,
+    headers: &[(&str, String)],
+    keep_alive: bool,
+) -> io::Result<()> {
+    let mut head = Vec::with_capacity(256);
+    if keep_alive {
+        write!(
+            head,
+            "HTTP/1.1 {status} {}\r\nConnection: keep-alive\r\nKeep-Alive: timeout={}, max={}\r\n",
+            reason(status),
+            KEEP_ALIVE_IDLE_TIMEOUT.as_secs(),
+            MAX_KEEP_ALIVE_REQUESTS,
+        )?;
+    } else {
+        write!(head, "HTTP/1.1 {status} {}\r\nConnection: close\r\n", reason(status))?;
     }
-    write!(stream, "\r\n")
+    for (name, value) in headers {
+        write!(head, "{name}: {value}\r\n")?;
+    }
+    head.extend_from_slice(b"\r\n");
+    stream.write_all(&head)
 }
-fn error(stream: &mut TcpStream, status: u16) -> io::Result<()> {
-    response(stream, status, &[("Content-Length", "0".into())])
+fn error(stream: &mut TcpStream, status: u16, keep_alive: bool) -> io::Result<()> {
+    response(stream, status, &[("Content-Length", "0".into())], keep_alive)
 }
 fn decode_path(target: &str) -> std::result::Result<(PathBuf, &str), u16> {
     let raw = target.split('?').next().ok_or(400_u16)?;
@@ -449,28 +573,30 @@ fn open_file(root: &Path, relative: &Path) -> std::result::Result<PathBuf, u16> 
     }
     Ok(path)
 }
-fn handle(
+fn handle_request(
     stream: &mut TcpStream,
+    request: Request,
+    pending: &mut Vec<u8>,
     root: &Path,
     mounts: &HashMap<PathBuf, PathBuf>,
     post: Option<&PostHandler>,
     router: Option<&RouterHandler>,
-) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let request = match Request::read(stream) {
-        Ok(request) => request,
-        Err(status) => return error(stream, status),
-    };
+    allow_keep_alive: bool,
+) -> io::Result<bool> {
+    let keep_alive = allow_keep_alive && request.keep_alive;
     if let Some(router) = router {
         let is_mutating = matches!(request.method.as_str(), "POST" | "PUT" | "DELETE");
         if (is_mutating || request.headers.contains_key("origin")) && !same_origin_ok(&request.headers)
         {
-            return error(stream, 403);
+            error(stream, 403, false)?;
+            return Ok(false);
         }
         let (rel_path, raw_path) = match decode_path(&request.target) {
             Ok((p, r)) => (p, r.to_owned()),
-            Err(status) => return error(stream, status),
+            Err(status) => {
+                error(stream, status, false)?;
+                return Ok(false);
+            }
         };
         let query = request.target.split_once('?').map(|(_, q)| q.to_owned());
         let decoded_path = format!(
@@ -484,11 +610,14 @@ fn handle(
         let body = match read_request_body(
             stream,
             &request.headers,
-            request.body_prefix,
+            pending,
             matches!(request.method.as_str(), "POST" | "PUT"),
         ) {
             Ok(b) => b,
-            Err(status) => return error(stream, status),
+            Err(status) => {
+                error(stream, status, false)?;
+                return Ok(false);
+            }
         };
         let method = request.method.clone();
         let req_headers = request.headers.clone();
@@ -502,30 +631,37 @@ fn handle(
             headers: request.headers,
             body,
         }) {
-            RouteResult::Handled(resp) => return write_http_response(stream, &method, resp),
+            RouteResult::Handled(resp) => {
+                write_http_response(stream, &method, resp, keep_alive)?;
+                return Ok(keep_alive);
+            }
             RouteResult::StaticFile(file_path) => {
                 if !matches!(method.as_str(), "GET" | "HEAD") {
-                    return response(
+                    response(
                         stream,
                         405,
                         &[
                             ("Content-Length", "0".into()),
                             ("Allow", "GET, HEAD".into()),
                         ],
-                    );
+                        keep_alive,
+                    )?;
+                    return Ok(keep_alive);
                 }
-                return serve_file(stream, &method, &req_headers, &file_path);
+                return serve_file(stream, &method, &req_headers, &file_path, keep_alive);
             }
             RouteResult::NotHandled => {
                 if !matches!(method.as_str(), "GET" | "HEAD") {
-                    return response(
+                    response(
                         stream,
                         405,
                         &[
                             ("Content-Length", "0".into()),
                             ("Allow", "GET, HEAD".into()),
                         ],
-                    );
+                        keep_alive,
+                    )?;
+                    return Ok(keep_alive);
                 }
                 let mut parts = rel_path.iter();
                 let (root, relative) = match parts.next().and_then(|name| mounts.get(Path::new(name))) {
@@ -534,7 +670,10 @@ fn handle(
                 };
                 let mut path = match open_file(root, relative) {
                     Ok(path) => path,
-                    Err(status) => return error(stream, status),
+                    Err(status) => {
+                        error(stream, status, keep_alive)?;
+                        return Ok(keep_alive);
+                    }
                 };
                 if path.is_dir() {
                     if !raw_ends_slash {
@@ -542,42 +681,55 @@ fn handle(
                             .split_once('?')
                             .map(|(_, q)| format!("?{q}"))
                             .unwrap_or_default();
-                        return response(
+                        response(
                             stream,
                             301,
                             &[
                                 ("Content-Length", "0".into()),
                                 ("Location", format!("{raw_path}/{query_str}")),
                             ],
-                        );
+                            keep_alive,
+                        )?;
+                        return Ok(keep_alive);
                     }
                     path = match open_file(root, &relative.join("index.html")) {
                         Ok(path) => path,
-                        Err(status) => return error(stream, status),
+                        Err(status) => {
+                            error(stream, status, keep_alive)?;
+                            return Ok(keep_alive);
+                        }
                     };
                 }
-                return serve_file(stream, &method, &req_headers, &path);
+                return serve_file(stream, &method, &req_headers, &path, keep_alive);
             }
         }
     }
     if request.method == "POST"
         && let Some(post) = post
     {
-        return handle_post(stream, request, post);
+        return handle_post(stream, request, pending, post, keep_alive);
     }
+    let keep_alive = keep_alive
+        && !request.headers.contains_key("content-length")
+        && !request.headers.contains_key("transfer-encoding");
     if !matches!(request.method.as_str(), "GET" | "HEAD") {
-        return response(
+        response(
             stream,
             405,
             &[
                 ("Content-Length", "0".into()),
                 ("Allow", "GET, HEAD".into()),
             ],
-        );
+            keep_alive,
+        )?;
+        return Ok(keep_alive);
     }
     let (relative, raw) = match decode_path(&request.target) {
         Ok(path) => path,
-        Err(status) => return error(stream, status),
+        Err(status) => {
+            error(stream, status, false)?;
+            return Ok(false);
+        }
     };
     let mut parts = relative.iter();
     let (root, relative) = match parts.next().and_then(|name| mounts.get(Path::new(name))) {
@@ -586,7 +738,10 @@ fn handle(
     };
     let mut path = match open_file(root, relative) {
         Ok(path) => path,
-        Err(status) => return error(stream, status),
+        Err(status) => {
+            error(stream, status, keep_alive)?;
+            return Ok(keep_alive);
+        }
     };
     if path.is_dir() {
         if !raw.ends_with('/') {
@@ -595,21 +750,90 @@ fn handle(
                 .split_once('?')
                 .map(|(_, query)| format!("?{query}"))
                 .unwrap_or_default();
-            return response(
+            response(
                 stream,
                 301,
                 &[
                     ("Content-Length", "0".into()),
                     ("Location", format!("{raw}/{query}")),
                 ],
-            );
+                keep_alive,
+            )?;
+            return Ok(keep_alive);
         }
         path = match open_file(root, &relative.join("index.html")) {
             Ok(path) => path,
-            Err(status) => return error(stream, status),
+            Err(status) => {
+                error(stream, status, keep_alive)?;
+                return Ok(keep_alive);
+            }
         };
     }
-    serve_file(stream, &request.method, &request.headers, &path)
+    serve_file(stream, &request.method, &request.headers, &path, keep_alive)
+}
+
+fn handle_connection(
+    stream: &mut TcpStream,
+    root: &Path,
+    mounts: &HashMap<PathBuf, PathBuf>,
+    post: Option<&PostHandler>,
+    router: Option<&RouterHandler>,
+    stopped: &AtomicBool,
+) -> io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut pending = Vec::new();
+    for served in 0..MAX_KEEP_ALIVE_REQUESTS {
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let request = match Request::read(stream, &mut pending, stopped) {
+            ReadRequest::Ready(request) => request,
+            ReadRequest::Eof => break,
+            ReadRequest::Error(status) => {
+                let _ = error(stream, status, false);
+                break;
+            }
+        };
+        let allow_keep_alive =
+            served + 1 < MAX_KEEP_ALIVE_REQUESTS && !stopped.load(Ordering::Acquire);
+        let keep_open = handle_request(
+            stream,
+            request,
+            &mut pending,
+            root,
+            mounts,
+            post,
+            router,
+            allow_keep_alive,
+        )?;
+        if !keep_open {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn handle(
+    stream: &mut TcpStream,
+    root: &Path,
+    mounts: &HashMap<PathBuf, PathBuf>,
+    post: Option<&PostHandler>,
+    router: Option<&RouterHandler>,
+) -> io::Result<()> {
+    let stopped = AtomicBool::new(false);
+    let _ = stream.set_nodelay(true);
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut pending = Vec::new();
+    match Request::read(stream, &mut pending, &stopped) {
+        ReadRequest::Ready(request) => {
+            handle_request(stream, request, &mut pending, root, mounts, post, router, false)?;
+            Ok(())
+        }
+        ReadRequest::Eof => Ok(()),
+        ReadRequest::Error(status) => error(stream, status, false),
+    }
 }
 pub struct StaticServer {
     root: PathBuf,
@@ -705,52 +929,86 @@ impl StaticServer {
         post: Option<Arc<PostHandler>>,
         router: Option<Arc<RouterHandler>>,
     ) -> io::Result<()> {
+        struct ConnectionQueue {
+            pending: VecDeque<TcpStream>,
+            idle_workers: usize,
+            total_workers: usize,
+            closed: bool,
+        }
+
         let Self {
             root,
             mounts,
             listener,
             shutdown,
         } = self;
-        let (sender, receiver) = sync_channel::<TcpStream>(64);
-        let receiver = Arc::new(Mutex::new(receiver));
+        let root = Arc::new(root);
+        let mounts = Arc::new(mounts);
+        let pool = Arc::new((
+            Mutex::new(ConnectionQueue {
+                pending: VecDeque::new(),
+                idle_workers: 0,
+                total_workers: 0,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
         let mut workers = Vec::new();
-        for index in 0..8 {
-            let receiver = receiver.clone();
-            let root = root.clone();
-            let mounts = mounts.clone();
-            let stopped = shutdown.stopped.clone();
-            let post = post.clone();
-            let router = router.clone();
-            workers.push(
-                thread::Builder::new()
-                    .name(format!("falx-http-{index}"))
-                    .spawn(move || {
-                        loop {
-                            let mut stream = {
-                                let Ok(queue) = receiver.lock() else {
-                                    return;
-                                };
-                                let Ok(stream) = queue.recv() else {
-                                    return;
-                                };
-                                stream
-                            };
-                            if stopped.load(Ordering::Acquire) {
+        let spawn_worker = |index: usize,
+                            pool: Arc<(Mutex<ConnectionQueue>, Condvar)>,
+                            root: Arc<PathBuf>,
+                            mounts: Arc<HashMap<PathBuf, PathBuf>>,
+                            stopped: Arc<AtomicBool>,
+                            post: Option<Arc<PostHandler>>,
+                            router: Option<Arc<RouterHandler>>|
+         -> io::Result<thread::JoinHandle<()>> {
+            thread::Builder::new()
+                .name(format!("falx-http-{index}"))
+                .spawn(move || {
+                    let (lock, cvar) = &*pool;
+                    loop {
+                        let mut stream = {
+                            let Ok(mut state) = lock.lock() else {
                                 return;
+                            };
+                            loop {
+                                if let Some(stream) = state.pending.pop_front() {
+                                    break stream;
+                                }
+                                if state.closed || stopped.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                state.idle_workers += 1;
+                                let Ok(guard) = cvar.wait(state) else {
+                                    return;
+                                };
+                                state = guard;
+                                state.idle_workers = state.idle_workers.saturating_sub(1);
                             }
-                            if let Err(error) = handle(
-                                &mut stream,
-                                &root,
-                                &mounts,
-                                post.as_deref(),
-                                router.as_deref(),
+                        };
+                        if stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if let Err(error) = handle_connection(
+                            &mut stream,
+                            &root,
+                            &mounts,
+                            post.as_deref(),
+                            router.as_deref(),
+                            &stopped,
+                        ) {
+                            if !matches!(
+                                error.kind(),
+                                io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::ConnectionAborted
+                                    | io::ErrorKind::BrokenPipe
                             ) {
                                 log::warn!(target: "falx::platform", "HTTP connection: {error}");
                             }
                         }
-                    })?,
-            );
-        }
+                    }
+                })
+        };
         let result = (|| {
             while !shutdown.stopped.load(Ordering::Acquire) {
                 let (stream, _) = match listener.accept() {
@@ -761,27 +1019,66 @@ impl StaticServer {
                 if shutdown.stopped.load(Ordering::Acquire) {
                     break;
                 }
-                let mut pending = stream;
-                while !shutdown.stopped.load(Ordering::Acquire) {
-                    match sender.try_send(pending) {
-                        Ok(()) => break,
-                        Err(TrySendError::Full(stream)) => {
-                            pending = stream;
-                            thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(TrySendError::Disconnected(_)) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "HTTP workers stopped",
-                            ));
-                        }
+                let (lock, cvar) = &*pool;
+                let mut state = match lock.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "HTTP worker pool poisoned",
+                        ));
                     }
+                };
+                while state.pending.len() >= MAX_CONCURRENT_CONNECTIONS
+                    && !shutdown.stopped.load(Ordering::Acquire)
+                {
+                    let Ok((guard, _)) = cvar.wait_timeout(state, Duration::from_millis(50)) else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "HTTP worker pool poisoned",
+                        ));
+                    };
+                    state = guard;
+                }
+                if shutdown.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                state.pending.push_back(stream);
+                let spawn_index = if state.pending.len() > state.idle_workers
+                    && state.total_workers < MAX_CONCURRENT_CONNECTIONS
+                {
+                    let idx = state.total_workers;
+                    state.total_workers += 1;
+                    Some(idx)
+                } else {
+                    None
+                };
+                drop(state);
+                if let Some(index) = spawn_index {
+                    workers.push(spawn_worker(
+                        index,
+                        pool.clone(),
+                        root.clone(),
+                        mounts.clone(),
+                        shutdown.stopped.clone(),
+                        post.clone(),
+                        router.clone(),
+                    )?);
+                } else {
+                    cvar.notify_one();
                 }
             }
             Ok(())
         })();
         shutdown.stopped.store(true, Ordering::Release);
-        drop(sender);
+        {
+            let (lock, cvar) = &*pool;
+            if let Ok(mut state) = lock.lock() {
+                state.closed = true;
+                state.pending.clear();
+            }
+            cvar.notify_all();
+        }
         for worker in workers {
             let _ = worker.join();
         }
@@ -810,13 +1107,85 @@ mod tests {
         let shutdown = server.shutdown_handle();
         let worker = thread::spawn(move || server.run());
         let mut client = TcpStream::connect(address).unwrap();
-        client.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         assert!(response.ends_with("editor"));
         shutdown.stop();
         worker.join().unwrap().unwrap();
         assert!(TcpStream::connect(address).is_err());
+    }
+    #[test]
+    fn keep_alive_serves_multiple_sequential_requests_on_single_tcp_stream() {
+        let fixture = Fixture::new();
+        let server = StaticServer::bind(&fixture.0, 0).unwrap();
+        let address = server.address();
+        let shutdown = server.shutdown_handle();
+        let worker = thread::spawn(move || server.run());
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let read_one = |stream: &mut TcpStream, buf: &mut Vec<u8>| -> (String, Vec<u8>) {
+            let end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                let mut tmp = [0_u8; 1024];
+                let n = stream.read(&mut tmp).unwrap();
+                assert!(n > 0, "unexpected EOF while reading keep-alive headers");
+                buf.extend_from_slice(&tmp[..n]);
+            };
+            let head = String::from_utf8(buf[..end].to_vec()).unwrap();
+            buf.drain(..end + 4);
+            let content_len: usize = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap();
+            while buf.len() < content_len {
+                let mut tmp = [0_u8; 1024];
+                let n = stream.read(&mut tmp).unwrap();
+                assert!(n > 0, "unexpected EOF while reading keep-alive body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body: Vec<u8> = buf.drain(..content_len).collect();
+            (head, body)
+        };
+
+        let mut buf = Vec::new();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let (head1, body1) = read_one(&mut client, &mut buf);
+        assert!(head1.starts_with("HTTP/1.1 200"));
+        assert!(head1.contains("Connection: keep-alive"));
+        assert_eq!(body1, b"editor");
+
+        client
+            .write_all(b"GET /runtime.wasm HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let (head2, body2) = read_one(&mut client, &mut buf);
+        assert!(head2.starts_with("HTTP/1.1 200"));
+        assert!(head2.contains("Connection: keep-alive"));
+        assert_eq!(body2, b"0123456789");
+
+        // Verify Shutdown::stop() finishes promptly even while a keep-alive client stays connected.
+        let stop_started = Instant::now();
+        shutdown.stop();
+        worker.join().unwrap().unwrap();
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(2),
+            "shutdown stalled for {:?}",
+            stop_started.elapsed()
+        );
     }
     #[test]
     fn mount_serves_only_the_named_directory() {
@@ -830,7 +1199,7 @@ mod tests {
         let worker = thread::spawn(move || server.run());
         let get = |path: &str| {
             let mut client = TcpStream::connect(address).unwrap();
-            write!(client, "GET {path} HTTP/1.1\r\n\r\n").unwrap();
+            write!(client, "GET {path} HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
             let mut response = String::new();
             client.read_to_string(&mut response).unwrap();
             response
@@ -971,11 +1340,11 @@ mod tests {
             resp
         };
         let same_lan = send(
-            "PUT /api/test HTTP/1.1\r\nHost: 192.168.1.25:8810\r\nOrigin: http://192.168.1.25:8810\r\nContent-Length: 2\r\n\r\nhi",
+            "PUT /api/test HTTP/1.1\r\nHost: 192.168.1.25:8810\r\nOrigin: http://192.168.1.25:8810\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi",
         );
         assert!(same_lan.starts_with("HTTP/1.1 200"), "got: {same_lan}");
         let cross = send(
-            "PUT /api/test HTTP/1.1\r\nHost: 192.168.1.25:8810\r\nOrigin: http://evil.example\r\nContent-Length: 2\r\n\r\nhi",
+            "PUT /api/test HTTP/1.1\r\nHost: 192.168.1.25:8810\r\nOrigin: http://evil.example\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi",
         );
         assert!(cross.starts_with("HTTP/1.1 403"), "got: {cross}");
         shutdown.stop();
