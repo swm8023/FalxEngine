@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image
 from ue_import_office import fields, uid
 from ue_office_mesh import glb
+from ue_scene_materials import texture_meta
 
 PAINTINGS = {
     "MI_WYZY_Decoration_painting_01_e": ("promenade", [0.598, 0.68, 0.75]),
@@ -74,20 +75,21 @@ def install(assets, folder):
         path = assets / "textures" / source.name
         if source.resolve() != path.resolve():
             shutil.copyfile(source, path)
-        micro = key in ("walnut", "calf", "wool", "catspaw")
+        if key not in ("walnut", "calf", "wool", "catspaw"):
+            meta = texture_meta(uid("detail/" + key), srgb=True)
+            Path(str(path) + ".meta").write_text(meta, encoding="utf8")
+            continue
+        # These four height scans are packed into linear detail layers by the cooker.
         with Image.open(source) as scan:
             texture = {
-                "color_space": "linear" if micro else "srgb",
+                "color_space": "linear",
                 "generate_mips": True,
                 "max_size": max(scan.size),
-                "detail_from_height": micro,
+                "detail_from_height": True,
             }
         meta = fields({"uid": uid("detail/" + key), "importer_version": 1, "kind": "texture"})
         meta += "\n[texture]\n" + fields(texture)
-        suffix = "" if micro else "_srgb"
-        # Keep the uncorrelated normal and luminance channels independent.
-        # Keep newsprint sharp through all mips on desktop and web.
-        meta += f'\n[texture.platforms.android]\nformat = "astc4x4_unorm{suffix}"\n'
+        meta += '\n[texture.platforms.android]\nformat = "astc4x4_unorm"\n'
         Path(str(path) + ".meta").write_text(meta, encoding="utf8")
 
 

@@ -10,6 +10,26 @@ from ue_scene_materials import convert_materials
 
 
 class SceneMaterialTests(unittest.TestCase):
+    def test_native_resolution_and_no_platform_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp)
+            assets = raw / "assets"
+            Image.new("RGB", (2304, 64)).save(raw / "source.png")
+            source = (raw / "source.png").read_bytes()
+            info = dict(name="Desk", textures=dict.fromkeys(("Albedo", "Normal", "ORM"), "source.png"),
+                        vectors={"UVTransformParms": [2, 2, 0, 0]})
+            convert_materials(raw, assets, {"desk": info})
+            self.assertEqual((raw / "source.png").read_bytes(), source)
+            mat = tomllib.loads(next(assets.rglob("*.material.toml")).read_text())
+            for role, space in (("base", "srgb"), ("normal", "linear"), ("orm", "linear")):
+                with self.subTest(role=role):
+                    path = next(assets.rglob(f"*_{role}_*.png.meta"))
+                    tex = tomllib.loads(path.read_text())["texture"]
+                    with Image.open(path.with_suffix("")) as image:
+                        self.assertEqual(image.size, (2304, 64))
+                    self.assertEqual(tex, {"color_space": space})
+            self.assertEqual(mat["uv_transform"], [2, 2, 0, 0])
+
     def test_ceiling_lamp_uses_linear_orm_alpha_for_emission(self):
         with tempfile.TemporaryDirectory() as tmp:
             raw = Path(tmp)
@@ -27,6 +47,10 @@ class SceneMaterialTests(unittest.TestCase):
             self.assertEqual(meta["texture"]["color_space"], "linear")
             with Image.open(path.with_suffix("")) as image:
                 self.assertEqual(image.getpixel((0, 0)), (47, 47, 47))
+            protected = path.read_text() + '\n[texture.platforms.web]\nformat = "rgba8_unorm"\n'
+            path.write_text(protected)
+            convert_materials(raw, assets, {"lamp": material})
+            self.assertEqual(path.read_text(), protected)
 
     def test_material_identity_channels_and_sampling(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -59,7 +83,7 @@ class SceneMaterialTests(unittest.TestCase):
                 with Image.open(path.with_suffix("")) as image:
                     return image.getpixel((0, 0)), image.size
 
-            self.assertEqual(sample(a["base_color_texture"], "srgb"), ((40, 80, 120, 0), (512, 64)))
+            self.assertEqual(sample(a["base_color_texture"], "srgb"), ((40, 80, 120, 0), (1024, 128)))
             self.assertEqual(sample(a["normal_texture"], "linear")[0], (128, 85, 248))
             self.assertEqual(sample(a["metallic_roughness_texture"], "linear")[0], (7, 97, 215))
             self.assertEqual(sample(b["metallic_roughness_texture"], "linear")[0], (215, 109, 7))

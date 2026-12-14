@@ -53,7 +53,7 @@ def surface(info):
     """Interpret the source parent families and the masks on the featured props."""
     name = info["name"]
     cfg = {"uv_transform": uv_transform(info)}
-    profile = {"properties": cfg, "high_quality": True}
+    profile = {"properties": cfg}
     if name in DESKS | SOFAS | {
         BOOK,
         LAMP,
@@ -506,12 +506,15 @@ def filter_chart(rgb):
 def write_texture(path, image, uid, size, srgb=False):
     path.parent.mkdir(exist_ok=True, parents=True)
     image.save(path, compress_level=3)
+    if srgb:
+        Path(str(path) + ".meta").write_text(materials.texture_meta(uid, srgb=True), encoding="utf8")
+        return
+    # Irradiance charts encode linear light and have their own atlas dimensions.
     meta = office.fields({"uid": uid, "importer_version": 1, "kind": "texture"})
     meta += "\n[texture]\n" + office.fields(
-        {"color_space": "srgb" if srgb else "linear", "generate_mips": False, "max_size": size}
+        {"color_space": "linear", "generate_mips": False, "max_size": size}
     )
-    suffix = "_srgb" if srgb else ""
-    meta += f'\n[texture.platforms.android]\nformat = "astc4x4_unorm{suffix}"\n'
+    meta += '\n[texture.platforms.android]\nformat = "astc4x4_unorm"\n'
     Path(str(path) + ".meta").write_text(meta, encoding="utf8")
 
 
