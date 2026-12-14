@@ -59,6 +59,25 @@ pub fn cargo(
     Ok(target_dir.join(target).join("release"))
 }
 
+/// Builds a host-native release binary in the workspace (e.g. `falx-web-server` for Web export).
+pub fn host_binary(root: &Path, package: &str) -> Result<PathBuf> {
+    let target_dir = root.join("target");
+    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .current_dir(root)
+        .args(["build", "--locked", "--release", "-p", package, "--target-dir"])
+        .arg(&target_dir)
+        .status()?;
+    if !status.success() {
+        return Err(format!("building {package} failed ({status})").into());
+    }
+    let exe_name = if cfg!(windows) {
+        format!("{package}.exe")
+    } else {
+        package.to_owned()
+    };
+    Ok(target_dir.join("release").join(exe_name))
+}
+
 fn wasm(root: &Path, output: &Path, package: &str, name: &str) -> Result<()> {
     let built = cargo(root, package, WASM_TARGET, None)?;
     let input = built.join(format!("{}.wasm", package.replace('-', "_")));

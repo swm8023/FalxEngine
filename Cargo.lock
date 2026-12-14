@@ -436,6 +436,7 @@ dependencies = [
  "falx-shader-build",
  "png",
  "serde",
+ "serde_json",
  "toml 0.9.8",
  "wasm-bindgen-cli-support",
  "zip",
@@ -508,6 +509,13 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "falx-web-server"
+version = "0.1.0"
+dependencies = [
+ "falx-runtime",
 ]
 
 [[package]]

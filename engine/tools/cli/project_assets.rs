@@ -4,23 +4,23 @@ use crate::{
     shader_build::{self, ShaderTarget},
 };
 use falx_build::{
-    cook::{CookStats, LazyCooker},
+    cook::{CookStats, DiskCooker},
     meta::CookPlatform,
-    pak::build_paks_v3,
-    project::MaterialToml,
+    pak::build_paks_v3_from_store,
+    project::{MaterialToml, ProjectManifest, RenderSettings},
+    registry::{AssetRegistry, scan_store},
+    store::{DiskWorkspaceStore, MemoryWorkspaceStore, WorkspaceStore},
 };
 use falx_editor::project::DirectoryProject;
-const MAX_PROJECT_BYTES: usize = 256 * 1024 * 1024;
 use falx_runtime::fileloader::{
     cooked::{AlphaMode, CookedAsset},
     shader::{ShaderArtifact, ShaderLibrary, ShaderRequest, VariantValue},
     uid::{AssetUid, ResourceKind, builtin_uids},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     fs,
-    io::Read,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub const LIT: &str = "engine/lit.shader.toml";
@@ -30,141 +30,89 @@ pub const TONE_MAP: &str = "engine/tone-map.shader.toml";
 const POST: &str = "engine/post.shader.toml";
 const VELOCITY: &str = "engine/velocity.shader.toml";
 
-fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(format!("{} exceeds the project source limit", path.display()).into());
-    }
-    Ok(bytes)
+/// On-demand disk-backed project handle with zero whole-project memory cap.
+pub struct DiskProject {
+    #[allow(dead_code)]
+    pub root: PathBuf,
+    pub store: DiskWorkspaceStore,
+    pub manifest: ProjectManifest,
+    pub settings: RenderSettings,
+    pub registry: AssetRegistry,
 }
 
-fn collect_directory_files(directory: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
-    let root = directory.canonicalize()?;
-    let mut pending = vec![root.clone()];
-    let mut visited = HashSet::from([root.clone()]);
-    let mut files = BTreeMap::new();
-    let mut remaining = MAX_PROJECT_BYTES;
-    while let Some(dir) = pending.pop() {
-        for item in fs::read_dir(&dir)? {
-            let item = item?;
-            let fname = item.file_name();
-            let name_lossy = fname.to_string_lossy();
-            let path = item.path();
-            let rel = path
-                .strip_prefix(&root)?
-                .to_str()
-                .ok_or("non UTF-8 project path")?
-                .replace('\\', "/");
-            // Ignore root scripts/ directory (reserved for future scripting) and hidden OS files other than .falx/.
-            // Thumbnails and lazy cooker outputs are derived. Counting them
-            // as source makes a valid project fail on the second build.
-            if matches!(rel.as_str(), "scripts" | ".falx/cache" | ".falx/thumbnails") {
-                continue;
-            }
-            if name_lossy.starts_with('.') && rel != ".falx" && !rel.starts_with(".falx/") {
-                continue;
-            }
-            let kind = item.file_type()?;
-            if kind.is_dir() {
-                let canonical = path.canonicalize()?;
-                if canonical.starts_with(&root) && visited.insert(canonical) {
-                    pending.push(path);
-                }
-            } else if kind.is_file() {
-                let bytes = read_bounded(&path, remaining)?;
-                remaining -= bytes.len();
-                files.insert(rel, bytes);
-            }
-        }
+/// Opens a Falx directory project on disk, scanning with streaming SHA-256, auto-generating
+/// missing `.meta` files (empty `platforms`), and persisting `.falx/registry.json`.
+/// Never loads heavy raw binaries into memory and has no 256 MiB project limit.
+pub fn open_disk_project(path: &Path) -> Result<DiskProject> {
+    if !path.is_dir() {
+        return Err(format!("project directory not found: {}", path.display()).into());
     }
-    Ok(files)
+    if !path.join("project.toml").is_file() {
+        return Err(format!("project directory {} is missing project.toml", path.display()).into());
+    }
+    let store = DiskWorkspaceStore::new(path)?;
+    let manifest_bytes = store.read_file("project.toml")?;
+    let manifest = ProjectManifest::parse(&manifest_bytes)?;
+    let settings = if store.exists("settings/render.toml") {
+        RenderSettings::parse(&store.read_file("settings/render.toml")?)?
+    } else {
+        RenderSettings::default()
+    };
+    let (registry, _) = scan_store(&store)?;
+    if registry.get(manifest.entry_scene).is_none() {
+        return Err(format!(
+            "project.toml entry_scene {} not found under assets/",
+            manifest.entry_scene
+        )
+        .into());
+    }
+    Ok(DiskProject {
+        root: store.root().to_owned(),
+        store,
+        manifest,
+        settings,
+        registry,
+    })
 }
 
-/// Loads a `DirectoryProject` from either a project directory on disk (containing `project.toml`)
-/// or a project `.zip` archive.
-pub fn load_project(path: &Path) -> Result<DirectoryProject> {
+/// Loads either a disk directory project (streaming, unbounded) or a ZIP archive into a
+/// unified `WorkspaceStore` + metadata bundle for CLI `cook`/`pack`/`inspect`/`export`.
+pub struct LoadedProject {
+    pub store: Box<dyn WorkspaceStore>,
+    pub manifest: ProjectManifest,
+    pub settings: RenderSettings,
+    pub registry: AssetRegistry,
+}
+
+pub fn load_project_store(path: &Path) -> Result<LoadedProject> {
     if path.is_dir() {
-        if !path.join("project.toml").is_file() {
+        let disk = open_disk_project(path)?;
+        Ok(LoadedProject {
+            store: Box::new(disk.store),
+            manifest: disk.manifest,
+            settings: disk.settings,
+            registry: disk.registry,
+        })
+    } else if path.is_file() {
+        let bytes = fs::read(path)?;
+        if !bytes.starts_with(b"PK\x03\x04") {
             return Err(format!(
-                "project directory {} is missing project.toml",
+                "{} is not a Falx directory project or ZIP archive",
                 path.display()
             )
             .into());
         }
-        let files = collect_directory_files(path)?;
-        Ok(DirectoryProject::from_files(files)?)
-    } else if path.is_file() {
-        let bytes = read_bounded(path, MAX_PROJECT_BYTES)?;
-        if bytes.starts_with(b"PK\x03\x04") {
-            Ok(DirectoryProject::from_zip_bytes(&bytes)?)
-        } else {
-            Err(format!(
-                "{} is not a Falx directory project or ZIP archive (legacy project.falx was removed)",
-                path.display()
-            )
-            .into())
-        }
+        let dir_proj = DirectoryProject::from_zip_bytes(&bytes)?;
+        let store = MemoryWorkspaceStore::from_files(dir_proj.files);
+        Ok(LoadedProject {
+            store: Box::new(store),
+            manifest: dir_proj.manifest,
+            settings: dir_proj.settings,
+            registry: dir_proj.registry,
+        })
     } else {
         Err(format!("project path not found: {}", path.display()).into())
     }
-}
-
-/// Retain only content-addressed hits for this target and this revision.
-/// Bound optional cache reads independently from the authoring files. If it
-/// doesn't all fit, the lazy cooker will regenerate any omitted entries.
-pub fn load_for_platform(path: &Path, platform: CookPlatform) -> Result<DirectoryProject> {
-    let mut project = load_project(path)?;
-    if path.is_dir() {
-        let root = path.canonicalize()?;
-        let mut remaining = MAX_PROJECT_BYTES;
-        let cooker = LazyCooker::new(&mut project.files, &project.registry);
-        for record in project.registry.records.values() {
-            let key = cooker.cache_path(record, platform)?;
-            let file = root.join(&key);
-            let Ok(actual) = file.canonicalize() else {
-                continue;
-            };
-            if !actual.starts_with(&root)
-                || !actual.is_file()
-                || actual.metadata()?.len() > remaining as u64
-            {
-                continue;
-            }
-            let bytes = read_bounded(&actual, remaining)?;
-            remaining -= bytes.len();
-            cooker.files.insert(key, bytes);
-        }
-    }
-    Ok(project)
-}
-
-/// Flushes generated `.meta`, `.falx/registry.json`, `.falx/manifest.json`, and `.falx/cache/`
-/// files back to the on-disk project directory so subsequent runs hit the lazy derived cache.
-pub fn sync_derived_to_disk(directory: &Path, project: &DirectoryProject) -> Result<()> {
-    if !directory.is_dir() {
-        return Ok(());
-    }
-    for (rel, bytes) in &project.files {
-        if rel.starts_with(".falx/") || rel.ends_with(".meta") {
-            let full = directory.join(rel);
-            if full.is_file() && fs::read(&full).ok().as_deref() == Some(bytes.as_slice()) {
-                continue;
-            }
-            if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(full, bytes)?;
-        }
-    }
-    let manifest_path = directory.join(".falx/manifest.json");
-    if let Some(parent) = manifest_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(manifest_path, project.http_manifest_json()?)?;
-    Ok(())
 }
 
 fn lit_request(use_base_color_texture: bool, use_alpha_mask: bool) -> ShaderRequest {
@@ -232,11 +180,12 @@ fn custom_shader_request(
     req
 }
 
-/// Builds the minimal shader library required by `project` for `target`, including any
-/// project-owned `.shader.toml` + `.wesl` assets referenced by materials or registered in `assets/`.
-pub fn project_shader_library(
+/// Builds the minimal shader library required by a project stored in `store`, reading only
+/// lightweight `.material.toml`, `.shader.toml`, and `.wesl` files (zero image reads).
+pub fn project_shader_library_from_store(
     root: &Path,
-    project: &DirectoryProject,
+    store: &dyn WorkspaceStore,
+    registry: &AssetRegistry,
     target: ShaderTarget,
 ) -> Result<ShaderLibrary> {
     let mut lit_combos = BTreeSet::new();
@@ -244,7 +193,7 @@ pub fn project_shader_library(
 
     let mut custom_shaders: BTreeMap<AssetUid, String> = BTreeMap::new();
     let mut custom_combos: BTreeMap<String, BTreeSet<(bool, bool)>> = BTreeMap::new();
-    for rec in project.registry.records.values() {
+    for rec in registry.records.values() {
         if rec.kind == ResourceKind::ShaderLibrary && !rec.is_builtin {
             custom_shaders.insert(rec.uid, rec.source_file.clone());
             let entry = custom_combos.entry(rec.source_file.clone()).or_default();
@@ -253,9 +202,11 @@ pub fn project_shader_library(
         }
     }
 
-    for (path, bytes) in &project.files {
+    let mut shader_sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for path in store.list_files()? {
         if path.starts_with("assets/") && path.ends_with(".material.toml") {
-            let mat = MaterialToml::parse(path, bytes)?;
+            let bytes = store.read_file(&path)?;
+            let mat = MaterialToml::parse(&path, &bytes)?;
             let combo = (
                 mat.base_color_texture.is_some(),
                 mat.alpha_mode == AlphaMode::Mask,
@@ -268,11 +219,12 @@ pub fn project_shader_library(
             } else {
                 lit_combos.insert(combo);
             }
+        } else if path.ends_with(".wesl") || path.ends_with(".shader.toml") {
+            shader_sources.insert(path.clone(), store.read_file(&path)?);
         }
     }
-    // Embedded glTF model materials may also use base color textures.
-    if project
-        .registry
+
+    if registry
         .records
         .values()
         .any(|r| r.kind == ResourceKind::Material && r.source_file.ends_with(".glb"))
@@ -285,8 +237,7 @@ pub fn project_shader_library(
         requests.push(lit_request(tex, mask));
     }
     for (shader_path, combos) in &custom_combos {
-        let declared = project
-            .files
+        let declared = shader_sources
             .get(shader_path)
             .map(|b| shader_declared_variants(b))
             .unwrap_or_default();
@@ -300,13 +251,6 @@ pub fn project_shader_library(
     requests.push(ShaderRequest::new(POST));
     requests.push(ShaderRequest::new(VELOCITY));
 
-    let shader_sources: BTreeMap<String, Vec<u8>> = project
-        .files
-        .iter()
-        .filter(|(k, _)| k.ends_with(".wesl") || k.ends_with(".shader.toml"))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-
     let mut library = shader_build::build_assets(root, &shader_sources, &requests, target)?;
     library
         .shader_uids
@@ -317,55 +261,68 @@ pub fn project_shader_library(
     Ok(library)
 }
 
-pub fn cook_project(
-    project: &mut DirectoryProject,
+pub fn cook_store_project(
+    store: &dyn WorkspaceStore,
+    manifest: &ProjectManifest,
+    registry: &AssetRegistry,
     platform: CookPlatform,
 ) -> Result<(BTreeMap<AssetUid, CookedAsset>, CookStats)> {
-    let entry = project.manifest.entry_scene;
-    let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
-    let cooked = cooker.cook_closure(&[entry], platform)?;
+    let mut cooker = DiskCooker::new(store, registry);
+    let cooked = cooker.cook_closure(&[manifest.entry_scene], platform)?;
     let stats = cooker.stats;
     Ok((cooked, stats))
 }
 
-pub fn build_paks(
+pub fn build_paks_from_store(
     root: &Path,
-    project: &mut DirectoryProject,
+    store: &dyn WorkspaceStore,
+    manifest: &ProjectManifest,
+    settings: &RenderSettings,
+    registry: &AssetRegistry,
     target: Target,
 ) -> Result<(BTreeMap<String, Vec<u8>>, ShaderLibrary)> {
-    let library = project_shader_library(root, project, target.shader_target())?;
-    let entry = project.manifest.entry_scene;
-    let settings = project.settings.clone();
+    let library =
+        project_shader_library_from_store(root, store, registry, target.shader_target())?;
+    let entry = manifest.entry_scene;
     let web_lib = (target == Target::Web).then_some(&library);
-    let paks = build_paks_v3(
-        &mut project.files,
-        &project.registry,
+    let paks = build_paks_v3_from_store(
+        store,
+        registry,
         &[entry],
         target.package_id(),
-        &settings,
+        settings,
         web_lib,
     )?;
     Ok((paks, library))
 }
 
 pub fn paks_manifest_json(paks: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
-    let mut out = String::from("[");
-    for (idx, name) in paks.keys().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push('"');
-        for ch in name.chars() {
-            match ch {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
-                other => out.push(other),
-            }
-        }
-        out.push('"');
-    }
-    out.push(']');
-    out.into_bytes()
+    serde_json::to_vec(&paks.keys().collect::<Vec<_>>()).unwrap_or_else(|_| b"[]".to_vec())
+}
+
+/// Lightweight entry manifest written to Web Release bundles (`boot.json`).
+/// Allows the Web Player to fetch `shaders.fshader` + `/.falx/cache/web/<entry_scene>.fcook`
+/// immediately and stream all remaining assets asynchronously by UID.
+pub fn web_boot_manifest_json(
+    manifest: &ProjectManifest,
+    settings: &RenderSettings,
+    registry: &AssetRegistry,
+) -> Result<Vec<u8>> {
+    let paths: BTreeMap<&str, String> = registry
+        .path_to_uid
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.to_canonical()))
+        .collect();
+    let json = serde_json::json!({
+        "name": manifest.name,
+        "engine_version": manifest.engine_version,
+        "platform": "web",
+        "entry_scene": manifest.entry_scene.to_canonical(),
+        "shaders": "shaders.fshader",
+        "shadow_map_size": settings.shadow_map_size,
+        "paths": paths,
+    });
+    Ok(serde_json::to_vec_pretty(&json)?)
 }
 
 pub fn verification_shader(root: &Path, target: ShaderTarget) -> Result<Vec<u8>> {

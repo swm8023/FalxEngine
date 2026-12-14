@@ -78,12 +78,12 @@
 
 **Acceptance:** `falx-cli editor` 与 `falx-cli serve` 均支持单项目 `--project <dir>`、`--host`（默认 `0.0.0.0`）、`--port`、`--read-only`；启动自动扫描补齐空 `platforms` `.meta` 与 `.falx/registry.json`，彻底移除 `.falx/manifest.json` 写出与 256 MiB 限制；`LazyCookVfs` 按 `(platform, uid)` 单飞懒 Cook 落盘 `.falx/cache/<platform>/<uid>.fcook` 并拒绝访问 `/assets/*` 原文件；全套 `/api/*` 与 `/.falx/thumbnails/<uid>.png` 闭环可用；`export --platform web` 打包 `falx-web-server` + `*.fpak` v3 + `paks.json` + `boot.json` + `shaders.fshader` + 静态前端，独立启服后经 `PakSliceVfs` 透明提供 `/.falx/cache/web/<uid>.fcook`。
 
-- [ ] **Step 1:** 创建 `engine/launchers/web-server/` crate 并加入根 `Cargo.toml`；在 `web_server.rs` 与 `project_server.rs` 编写集成测试（RED），覆盖 `PakSliceVfs` 切片提供 `/.falx/cache/web/<uid>.fcook`、`LazyCookVfs` 单飞并发去重与二次命中磁盘缓存、拒绝 `/assets/*.png` 原图访问、`--read-only` 返回 `403`、`bootstrap`/`inspect`/`PUT files`/`import`/`rescan`/`export`/`archive.zip` 全接口以及单文件流式加载无 256 MiB 上限。
-- [ ] **Step 2:** 实现 `engine/launchers/web-server/web_server.rs`（仅依赖 `falx-runtime`：解析 `--directory`/`--host`/`--port`，挂载 `paks.json`/`*.fpak`，经 `PakSliceVfs` 响应 `/.falx/cache/web/<uid>.fcook`、`boot.json`、`shaders.fshader` 与静态前端）。
-- [ ] **Step 3:** 实现 `engine/tools/cli/project_server.rs`（`ProjectServer`、`CookService` 单飞去重、后端缩略图生成缓存 `.falx/thumbnails/<uid>.png`、贴图 Mip 检查与 `effective_format`/`is_override`、模型检查与子资产提取、增量保存与缓存失效、原图上传导入、磁盘直接 Shader 编译/导出/ZIP 打包，并禁止原图静态路由）。
-- [ ] **Step 4:** 重构 `project_assets.rs`（切换到 `DiskWorkspaceStore`/`DiskCooker` 并移除 `MAX_PROJECT_BYTES` 与 `.falx/manifest.json` 写出）、`export.rs`（Web 导出装配 `falx-web-server` + `*.fpak` + `paks.json` + `boot.json` + `shaders.fshader` + Web Player）、`editor_dev.rs`、`cli.rs`、`web_build.rs`、`vite.config.ts`、`dev.mjs`（支持 `--project`/`--host`/`--port`/`--read-only` 与 `/.falx/*` + `/api/*` 代理）。
-- [ ] **Step 5:** 运行 `cargo test -p falx-cli -p falx-web-server`，验证全部服务端与导出测试通过（GREEN）。
-- [ ] **Step 6:** Git checkpoint via `git-workflow`（仅提交 Task 3 文件）；记录 commit hash + subject。
+- [x] **Step 1:** 创建 `engine/launchers/web-server/` crate 并加入根 `Cargo.toml`；在 `web_server.rs` 与 `project_server.rs` 编写集成测试（RED），覆盖 `PakSliceVfs` 切片提供 `/.falx/cache/web/<uid>.fcook`、`LazyCookVfs` 单飞并发去重与二次命中磁盘缓存、拒绝 `/assets/*.png` 原图访问、`--read-only` 返回 `403`、`bootstrap`/`inspect`/`PUT files`/`import`/`rescan`/`export`/`archive.zip` 全接口以及单文件流式加载无 256 MiB 上限。
+- [x] **Step 2:** 实现 `engine/launchers/web-server/web_server.rs`（仅依赖 `falx-runtime`：解析 `--directory`/`--host`/`--port`，挂载 `paks.json`/`*.fpak`，经 `PakSliceVfs` 响应 `/.falx/cache/web/<uid>.fcook`、`boot.json`、`shaders.fshader` 与静态前端）。
+- [x] **Step 3:** 实现 `engine/tools/cli/project_server.rs`（`ProjectServer`、`CookService` 单飞去重、后端缩略图生成缓存 `.falx/thumbnails/<uid>.png`、贴图 Mip 检查与 `effective_format`/`is_override`、模型检查与子资产提取、增量保存与缓存失效、原图上传导入、磁盘直接 Shader 编译/导出/ZIP 打包，并禁止原图静态路由）。
+- [x] **Step 4:** 重构 `project_assets.rs`（切换到 `DiskWorkspaceStore`/`DiskCooker` 并移除 `MAX_PROJECT_BYTES` 与 `.falx/manifest.json` 写出）、`export.rs`（Web 导出装配 `falx-web-server` + `*.fpak` + `paks.json` + `boot.json` + `shaders.fshader` + Web Player）、`editor_dev.rs`、`cli.rs`、`web_build.rs`、`vite.config.ts`、`dev.mjs`（支持 `--project`/`--host`/`--port`/`--read-only` 与 `/.falx/*` + `/api/*` 代理）。
+- [x] **Step 5:** 运行 `cargo test -p falx-cli -p falx-web-server`，验证全部服务端与导出测试通过（GREEN）。
+- [x] **Step 6:** Git checkpoint via `git-workflow`（仅提交 Task 3 文件）；记录 commit hash + subject。
 
 ### Task 4: 重构 `falx-editor`、Web 编辑器 UI 与 Web Player 统一异步流式加载
 

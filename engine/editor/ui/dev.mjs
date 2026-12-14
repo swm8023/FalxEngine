@@ -4,10 +4,15 @@ import { createServer } from "vite";
 process.stdin.once("end", () => process.exit(0));
 process.stdin.resume();
 
+const port = Number(process.argv[2]);
+const host = process.argv[3] || "0.0.0.0";
+
 const server = await createServer({
   configFile: "engine/editor/ui/vite.config.ts",
-  server: { host: "127.0.0.1", port: Number(process.argv[2]), strictPort: true },
+  server: { host, port, strictPort: true },
 });
 await server.listen();
-const url = server.resolvedUrls.local[0];
-console.log(`Falx Editor (Vite HMR) at ${url}`);
+const localUrl = server.resolvedUrls?.local?.[0] || `http://127.0.0.1:${port}/`;
+const netUrls = server.resolvedUrls?.network || [];
+const suffix = netUrls.length ? ` (network: ${netUrls.join(", ")})` : "";
+console.log(`Falx Editor (Vite HMR) at ${localUrl}${suffix}`);

@@ -2,14 +2,24 @@ mod android_build;
 mod editor_dev;
 mod export;
 mod project_assets;
+mod project_server;
 mod web_build;
 
 use export::Target;
 use falx_runtime::fileloader::cooked::CookedAsset;
 use falx_runtime::foundation::log;
-use falx_runtime::platform::http_server as server;
+use falx_runtime::platform::http_server::StaticServer;
 use falx_shader_build as shader_build;
-use std::{env, error::Error, ffi::OsString, fs, path::PathBuf, process::ExitCode};
+use std::{
+    env,
+    error::Error,
+    ffi::OsString,
+    fs,
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -27,7 +37,9 @@ enum Action {
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
     action: Action,
+    host: String,
     port: u16,
+    read_only: bool,
     directory: Option<PathBuf>,
     platform: Option<Target>,
     project: Option<PathBuf>,
@@ -71,7 +83,9 @@ impl Options {
         };
         let mut result = Self {
             action,
+            host: "0.0.0.0".to_owned(),
             port: 8810,
+            read_only: false,
             directory: None,
             platform: None,
             project: None,
@@ -81,6 +95,10 @@ impl Options {
         while let Some(argument) = args.next() {
             match argument.to_str() {
                 Some("--help" | "-h" | "help") => result.help = true,
+                Some("--host") if matches!(action, Action::Editor | Action::Serve) => {
+                    let value = args.next().ok_or("--host requires an address")?;
+                    result.host = value.to_str().ok_or("invalid host")?.to_owned();
+                }
                 Some("--port") if matches!(action, Action::Editor | Action::Serve) => {
                     let value = args.next().ok_or("--port requires a number")?;
                     result.port = value
@@ -88,6 +106,9 @@ impl Options {
                         .ok_or("invalid port")?
                         .parse()
                         .map_err(|_| "--port must be between 0 and 65535")?;
+                }
+                Some("--read-only") if matches!(action, Action::Editor | Action::Serve) => {
+                    result.read_only = true;
                 }
                 Some("--directory")
                     if matches!(
@@ -118,7 +139,12 @@ impl Options {
                 Some("--project")
                     if matches!(
                         action,
-                        Action::Cook | Action::Pack | Action::Inspect | Action::Export
+                        Action::Editor
+                            | Action::Serve
+                            | Action::Cook
+                            | Action::Pack
+                            | Action::Inspect
+                            | Action::Export
                     ) =>
                 {
                     result.project = Some(args.next().ok_or("--project requires a path")?.into())
@@ -175,11 +201,27 @@ fn workspace_root() -> PathBuf {
         .to_owned()
 }
 
+fn resolve_editor_project(root: &PathBuf, explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(dir) = explicit {
+        return Ok(dir);
+    }
+    if let Ok(cwd) = env::current_dir()
+        && cwd.join("project.toml").is_file()
+    {
+        return Ok(cwd);
+    }
+    let sample = root.join("examples/small-scene");
+    if sample.join("project.toml").is_file() {
+        return Ok(sample);
+    }
+    Err("no project found: pass --project <dir> or run inside a directory containing project.toml".into())
+}
+
 fn run() -> Result<()> {
     let options = Options::parse(env::args_os().skip(1))?;
     if options.help {
         println!(
-            "Falx CLI\n\n  cargo run                                                              Start the local editor with Vite HMR\n  cargo run -- editor [--port 8810]                                      Start the local editor with Vite HMR\n  cargo run -- build                                                     Build production editor files in dist/editor\n  cargo run -- serve --directory DIR [--port 8810]                       Serve a static directory\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk>\n\nUse --port 0 to choose an available local port."
+            "Falx CLI\n\n  cargo run -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Start single-project editor with Vite HMR\n  cargo run -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build                                                           Build production editor files in dist/editor\n  cargo run -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk>\n\nUse --port 0 to choose an available local port."
         );
         return Ok(());
     }
@@ -189,10 +231,13 @@ fn run() -> Result<()> {
         Action::Cook => {
             let source = options.project_source();
             let target = options.platform.unwrap_or(Target::Web);
-            let mut project = project_assets::load_for_platform(&source, target.cook_platform())?;
-            let (cooked, stats) =
-                project_assets::cook_project(&mut project, target.cook_platform())?;
-            project_assets::sync_derived_to_disk(&source, &project)?;
+            let loaded = project_assets::load_project_store(&source)?;
+            let (cooked, stats) = project_assets::cook_store_project(
+                loaded.store.as_ref(),
+                &loaded.manifest,
+                &loaded.registry,
+                target.cook_platform(),
+            )?;
             println!(
                 "Cooked {} assets for {} (cache hits: {}, misses: {})",
                 cooked.len(),
@@ -205,9 +250,15 @@ fn run() -> Result<()> {
             let source = options.project_source();
             let target = options.platform.unwrap_or(Target::Web);
             let output = options.output.unwrap();
-            let mut project = project_assets::load_for_platform(&source, target.cook_platform())?;
-            let (paks, _) = project_assets::build_paks(&root, &mut project, target)?;
-            project_assets::sync_derived_to_disk(&source, &project)?;
+            let loaded = project_assets::load_project_store(&source)?;
+            let (paks, _) = project_assets::build_paks_from_store(
+                &root,
+                loaded.store.as_ref(),
+                &loaded.manifest,
+                &loaded.settings,
+                &loaded.registry,
+                target,
+            )?;
             if output.extension().and_then(|e| e.to_str()) == Some("fpak") && paks.len() == 1 {
                 let (_, bytes) = paks.into_iter().next().unwrap();
                 export::save(&output, &bytes)?;
@@ -232,21 +283,29 @@ fn run() -> Result<()> {
         Action::Inspect => {
             let source = options.project_source();
             let target = options.platform.unwrap_or(Target::Web);
-            let mut project = project_assets::load_for_platform(&source, target.cook_platform())?;
-            let (cooked, stats) =
-                project_assets::cook_project(&mut project, target.cook_platform())?;
-            let library =
-                project_assets::project_shader_library(&root, &project, target.shader_target())?;
-            println!("Project: {} ({})", project.manifest.name, target.name());
+            let loaded = project_assets::load_project_store(&source)?;
+            let (cooked, stats) = project_assets::cook_store_project(
+                loaded.store.as_ref(),
+                &loaded.manifest,
+                &loaded.registry,
+                target.cook_platform(),
+            )?;
+            let library = project_assets::project_shader_library_from_store(
+                &root,
+                loaded.store.as_ref(),
+                &loaded.registry,
+                target.shader_target(),
+            )?;
+            println!("Project: {} ({})", loaded.manifest.name, target.name());
             println!(
                 "Assets: {} registered, {} cooked (hits: {}, misses: {})",
-                project.registry.records.len(),
+                loaded.registry.records.len(),
                 cooked.len(),
                 stats.cache_hits,
                 stats.cache_misses
             );
             for (uid, asset) in &cooked {
-                let pkg = project
+                let pkg = loaded
                     .registry
                     .get(*uid)
                     .map(|r| r.package_path.as_str())
@@ -275,18 +334,70 @@ fn run() -> Result<()> {
             let source = options.project_source();
             let target = options.platform.unwrap();
             let output = options.output.unwrap();
-            let mut project = project_assets::load_for_platform(&source, target.cook_platform())?;
-            let bytes = export::bundle(&root, target, &mut project)
-                .map_err(|e| format!("{} export failed: {e}", target.name()))?;
-            project_assets::sync_derived_to_disk(&source, &project)?;
+            let loaded = project_assets::load_project_store(&source)?;
+            let bytes = export::bundle_from_store(
+                &root,
+                target,
+                loaded.store.as_ref(),
+                &loaded.manifest,
+                &loaded.settings,
+                &loaded.registry,
+            )
+            .map_err(|e| format!("{} export failed: {e}", target.name()))?;
             export::save(&output, &bytes)?;
             println!("Exported {} game to {}", target.name(), output.display());
         }
         Action::Build => web_build::editor(&root)?,
         Action::Serve => {
-            server::serve(&options.directory.unwrap_or(editor_directory), options.port)?
+            let static_dir = options.directory.clone().unwrap_or(editor_directory);
+            let project_opt = options.project.clone().or_else(|| {
+                if options.directory.is_none() {
+                    resolve_editor_project(&root, None).ok()
+                } else {
+                    None
+                }
+            });
+            let server = StaticServer::bind_addr(&options.host, options.port, &static_dir)?;
+            let addr = server.address();
+            let display_host = if addr.ip().is_unspecified() {
+                "127.0.0.1".to_owned()
+            } else {
+                addr.ip().to_string()
+            };
+            if let Some(proj_dir) = project_opt {
+                let proj_srv = Arc::new(project_server::ProjectServer::open(
+                    root,
+                    proj_dir,
+                    options.read_only,
+                )?);
+                println!(
+                    "Serving Falx Editor ({}, {} assets) at http://{display_host}:{} (bound {addr})",
+                    proj_srv.project_root().display(),
+                    proj_srv.asset_count(),
+                    addr.port()
+                );
+                io::stdout().flush()?;
+                server.run_router(move |req| proj_srv.route(req))?;
+            } else {
+                println!(
+                    "Serving {} at http://{display_host}:{} (bound {addr})",
+                    static_dir.display(),
+                    addr.port()
+                );
+                io::stdout().flush()?;
+                server.run()?;
+            }
         }
-        Action::Editor => editor_dev::run(root, options.port)?,
+        Action::Editor => {
+            let project_dir = resolve_editor_project(&root, options.project)?;
+            editor_dev::run(
+                root,
+                project_dir,
+                options.host,
+                options.port,
+                options.read_only,
+            )?;
+        }
     }
     Ok(())
 }
@@ -388,7 +499,7 @@ mod tests {
 
     #[test]
     fn load_project_rejects_missing_directory_and_legacy_files() {
-        assert!(project_assets::load_project(std::path::Path::new("no-such-project-dir")).is_err());
+        assert!(project_assets::load_project_store(std::path::Path::new("no-such-project-dir")).is_err());
     }
 
     fn make_png(width: u32, height: u32, mut pixel_fn: impl FnMut(u32, u32) -> [u8; 4]) -> Vec<u8> {
@@ -1443,13 +1554,25 @@ mod tests {
         let root = workspace_root();
 
         // Verify migrated examples/pbr
-        let mut pbr = project_assets::load_project(&root.join("examples/pbr")).unwrap();
-        let (pbr_cooked, _) = project_assets::cook_project(&mut pbr, CookPlatform::Pc).unwrap();
+        let pbr = project_assets::load_project_store(&root.join("examples/pbr")).unwrap();
+        let (pbr_cooked, _) = project_assets::cook_store_project(
+            pbr.store.as_ref(),
+            &pbr.manifest,
+            &pbr.registry,
+            CookPlatform::Pc,
+        )
+        .unwrap();
         assert!(pbr_cooked.len() >= 6);
 
-        // Verify examples/small-scene across PC (BC), Android (ASTC), and Web (RGBA8) + multi-.fpak!
-        let mut small = project_assets::load_project(&root.join("examples/small-scene")).unwrap();
-        let (pc_cooked, _) = project_assets::cook_project(&mut small, CookPlatform::Pc).unwrap();
+        // Verify examples/small-scene across PC (BC), Android (ASTC), and Web + multi-.fpak!
+        let small = project_assets::load_project_store(&root.join("examples/small-scene")).unwrap();
+        let (pc_cooked, _) = project_assets::cook_store_project(
+            small.store.as_ref(),
+            &small.manifest,
+            &small.registry,
+            CookPlatform::Pc,
+        )
+        .unwrap();
         assert!(pc_cooked.values().any(|a| matches!(
             a,
             CookedAsset::Texture(t) if t.format == CookedPixelFormat::Bc7RgbaUnormSrgb
@@ -1459,14 +1582,27 @@ mod tests {
             CookedAsset::Texture(t) if t.format == CookedPixelFormat::Bc5RgUnorm
         )));
 
-        let (android_cooked, _) =
-            project_assets::cook_project(&mut small, CookPlatform::Android).unwrap();
+        let (android_cooked, _) = project_assets::cook_store_project(
+            small.store.as_ref(),
+            &small.manifest,
+            &small.registry,
+            CookPlatform::Android,
+        )
+        .unwrap();
         assert!(android_cooked.values().any(|a| matches!(
             a,
             CookedAsset::Texture(t) if t.format == CookedPixelFormat::Astc4x4UnormSrgb
         )));
 
-        let (paks, library) = project_assets::build_paks(&root, &mut small, Target::Web).unwrap();
+        let (paks, library) = project_assets::build_paks_from_store(
+            &root,
+            small.store.as_ref(),
+            &small.manifest,
+            &small.settings,
+            &small.registry,
+            Target::Web,
+        )
+        .unwrap();
         assert!(paks.contains_key("shared.fpak"));
         assert!(paks.contains_key("game.fpak"));
         assert!(library.variants.len() >= 5);
@@ -1578,9 +1714,14 @@ depth_write = true
         mat.shader = custom_uid;
         falx_editor::asset_ops::update_material_asset(&mut proj, mat_uid, mat).unwrap();
 
-        let web_lib =
-            project_assets::project_shader_library(&root, &proj, shader_build::ShaderTarget::Web)
-                .unwrap();
+        let store = falx_build::store::MemoryWorkspaceStore::from_files(proj.files.clone());
+        let web_lib = project_assets::project_shader_library_from_store(
+            &root,
+            &store,
+            &proj.registry,
+            shader_build::ShaderTarget::Web,
+        )
+        .unwrap();
         assert_eq!(
             web_lib
                 .shader_uids
@@ -1597,9 +1738,10 @@ depth_write = true
             "compiled Web library must contain custom shader forward_opaque variants"
         );
 
-        let vk_lib = project_assets::project_shader_library(
+        let vk_lib = project_assets::project_shader_library_from_store(
             &root,
-            &proj,
+            &store,
+            &proj.registry,
             shader_build::ShaderTarget::Vulkan,
         )
         .unwrap();
@@ -1610,22 +1752,6 @@ depth_write = true
                 .any(|v| v.shader == "assets/shaders/stylized.shader.toml"
                     && v.role == "forward_opaque"),
             "compiled Vulkan library must contain custom shader forward_opaque variants"
-        );
-
-        // /api/shaders/compile endpoint returns encoded ShaderLibrary for valid ZIP, 400 for invalid
-        let bad = export::request(&root, "/api/shaders/compile", b"not-a-zip");
-        assert_eq!(bad.status, 400);
-
-        let zip = proj.to_zip_bytes().unwrap();
-        let resp = export::request(&root, "/api/shaders/compile", &zip);
-        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
-        let decoded = falx_runtime::fileloader::shader::ShaderLibrary::decode(&resp.body).unwrap();
-        assert_eq!(
-            decoded
-                .shader_uids
-                .get(&custom_uid.to_canonical())
-                .map(String::as_str),
-            Some("assets/shaders/stylized.shader.toml")
         );
     }
 }

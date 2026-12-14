@@ -1,0 +1,12 @@
+[package]
+name = "falx-web-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "falx-web-server"
+path = "web_server.rs"
+
+[dependencies]
+falx-runtime = { path = "../../runtime" }
