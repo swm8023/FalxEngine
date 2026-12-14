@@ -5,7 +5,7 @@ import { Icon } from "@/components/Icon";
 
 export const NavigationSettings: React.FC<{ onReset: () => void }> = ({ onReset }) => {
   const prefs = useNavigation();
-  const flying = useViewState(v => v.flying);
+  const flying = useViewState(v => !!v.flying);
   const panel = useRef<HTMLDivElement>(null);
   const hasCamera = useEditorStore(s => s.snapshot.scene?.entities.some(e => e.camera));
   const reset = () => {
@@ -51,8 +51,8 @@ export const NavigationSettings: React.FC<{ onReset: () => void }> = ({ onReset 
             onChange={e => useNavigation.setState({ invert: e.target.checked })} />
         </label>
         <div className="nav-help">
-          单击右键切换漫游 · WASD 移动 · Q 下降 · E 上升<br />
-          Shift 三倍速 · 滚轮调速 · Esc 退出<br />
+          按住右键漫游 · 点击纸飞机锁定 · Esc 退出<br />
+          WASD 移动 · Q/E 升降 · Shift 加速 · 滚轮调速<br />
           Alt + 左键环绕 · 中键平移 · F 聚焦选中项
         </div>
         <button id="nav-reset-view" className="btn xs" disabled={!hasCamera} onClick={reset}>

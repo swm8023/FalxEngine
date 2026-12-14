@@ -148,7 +148,9 @@ export function SceneToolbar({
   children: React.ReactNode;
 }) {
   const s = useViewportTools();
-  const flying = useViewState((v) => v.flying);
+  const flight = useViewState((v) => v.flying);
+  const flying = !!flight;
+  const locked = flight === "locked";
   const bridge = useEditorStore((v) => v.bridge);
   const selected = useEditorStore((v) => v.selectedEntityId);
   const choose = (tool: number) => set({ tool, clean: false });
@@ -226,13 +228,13 @@ export function SceneToolbar({
         <div className="vt-flight">
           <button
             id="vt-fly"
-            aria-label="漫游"
-            aria-pressed={flying}
-            data-tip="漫游 (单击右键)"
+            aria-label="锁定漫游"
+            aria-pressed={locked}
+            data-tip={locked ? "退出漫游 (Esc)" : "锁定漫游 · Esc 退出"}
             onClick={() => canvasRef.current?.dispatchEvent(new Event("falx-fly"))}
           >
-            <Glyph name={flying ? "lock" : "fly"} />
-            {flying && "漫游中"}
+            <Glyph name={locked ? "lock" : "fly"} />
+            {locked && "漫游中"}
           </button>
           <NavigationSettings onReset={reset} />
         </div>

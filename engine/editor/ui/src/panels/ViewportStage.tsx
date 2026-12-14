@@ -110,7 +110,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           hidden={activeTab.kind === "texture"}
         >
           <canvas id="viewport" tabIndex={-1} ref={canvasRef} className="viewport-canvas"
-            data-flying={navigating} data-scene={sceneNavigation}
+            data-flying={!!navigating} data-scene={sceneNavigation}
             data-render-scale={renderScale} aria-label="场景视口" />
           {sceneNavigation && bridge && !loadingProject && <ViewportOverlay canvasRef={canvasRef} bridge={bridge} />}
           <div id="loading" className="loading-overlay" role="status" hidden={ready && !bootError && !loadingProject}>
@@ -188,8 +188,8 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
 
           <div className="vp-hud-bl">
             <span>{sceneNavigation
-              ? navigating ? "WASD 移动 · Q/E 升降 · 滚轮调速 · 右键或 Esc 退出"
-                : "右键漫游　F 聚焦　G 辅助"
+              ? navigating ? `WASD 移动 · Q/E 升降 · 滚轮调速 · ${navigating === "held" ? "松开右键退出" : "Esc 退出"}`
+                : "按住右键漫游　F 聚焦　G 辅助"
               : "拖动旋转视角 · 滚轮缩放 · 双击资源打开独立标签页"}</span>
           </div>
         </div>

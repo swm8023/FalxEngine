@@ -38,15 +38,20 @@ test("scene navigation changes the live camera only", { timeout: 90000 }, async 
       await page.waitForTimeout(200);
       await keyboard.up(key);
     };
-    const toggleFly = async active => {
-      await mouse.click(x, y, right);
-      await page.waitForFunction(locked => (document.pointerLockElement?.id === "viewport") === locked &&
-        document.querySelector("#viewport").dataset.flying === String(locked), active, { timeout: 3000 });
+    const lockFly = async () => {
+      await page.click("#vt-fly");
+      await page.waitForFunction(() => document.pointerLockElement?.id === "viewport" &&
+        document.querySelector("#viewport").dataset.flying === "true", null, { timeout: 3000 });
     };
-    await toggleFly(true);
+    const flyState = () => page.evaluate(() => ({
+      flying: document.querySelector("#viewport").dataset.flying === "true",
+      locked: !!document.pointerLockElement,
+    }));
+    await mouse.down(right);
+    assert.deepEqual(await flyState(), { flying: true, locked: false }, "RMB starts temporary flight on press");
     await hold("w");
     const moved = await read();
-    assert.ok(moved.eye[2] < initial.eye[2], "RMB click then W moves forward");
+    assert.ok(moved.eye[2] < initial.eye[2], "holding RMB and W moves forward");
     assert.deepEqual(moved.document, initial.document);
     await mouse.move(x + 50, y + 20);
     const rotated = await read();
@@ -56,21 +61,29 @@ test("scene navigation changes the live camera only", { timeout: 90000 }, async 
     assert.ok((await read()).eye[1] > moved.eye[1]);
     await mouse.wheel(0, -100);
     await page.waitForFunction(() => document.querySelector("#nav-settings")?.textContent.includes("4 m/s"));
-    await keyboard.down("d");
+    await hold("d");
+    await keyboard.down("w");
     await page.waitForTimeout(150);
-    await toggleFly(false);
+    await mouse.up(right);
+    assert.deepEqual(await flyState(), { flying: false, locked: false });
     const stopped = await read();
     await page.waitForTimeout(120);
-    await keyboard.up("d");
-    assert.deepEqual(await read(), stopped);
+    await keyboard.up("w");
+    assert.deepEqual(await read(), stopped, "releasing RMB stops movement even with W held");
+    assert.equal(await page.getAttribute("#tool-Q", "aria-pressed"), "true", "flight keys leave the selected tool alone");
     assert.deepEqual(stopped.document, initial.document);
-    await toggleFly(true);
+    await mouse.click(x, y, right);
+    await mouse.move(x + 15, y);
+    assert.deepEqual(await flyState(), { flying: false, locked: false }, "tapping RMB never latches flight");
+    assert.deepEqual(await read(), stopped);
+    await lockFly();
     await hold("q");
     const descended = await read();
     assert.ok(descended.eye[1] < stopped.eye[1]);
     await keyboard.press("Escape");
     await page.waitForFunction(() => !document.pointerLockElement);
     assert.deepEqual(await read(), descended, "Escape keeps the free camera");
+    await mouse.move(x, y);
     await mouse.down({ button: "middle" });
     await mouse.move(x - 15, y);
     await mouse.up({ button: "middle" });
@@ -114,9 +127,9 @@ test("scene navigation changes the live camera only", { timeout: 90000 }, async 
     assert.equal(await page.isChecked("#nav-invert"), true);
     assert.equal(await page.inputValue("#nav-speed"), "4");
     await page.keyboard.press("Escape");
-    await mouse.move(x, y);
-    await toggleFly(true);
-    await mouse.move(x, y + 20);
+    const flyButton = await page.locator("#vt-fly").boundingBox();
+    await lockFly();
+    await mouse.move(flyButton.x + flyButton.width / 2, flyButton.y + flyButton.height / 2 + 20);
     assert.ok((await read()).target[1] > initial.target[1], "inverted mouse looks up");
     await keyboard.down("a");
     await page.waitForTimeout(150);
