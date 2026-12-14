@@ -119,7 +119,7 @@ impl PakV3Writer {
 }
 
 /// Abstract cooked asset source (either an `.fpak` v3 file or an in-memory/cache mount).
-pub trait CookedMount {
+pub trait CookedMount: Send {
     fn name(&self) -> &str;
     fn paths(&self) -> &BTreeMap<String, AssetUid>;
     fn entry_meta(&self, uid: AssetUid) -> Option<&PakV3EntryMeta>;
@@ -297,7 +297,7 @@ impl<F: FileSystem> PakMount<F> {
     }
 }
 
-impl<F: FileSystem> CookedMount for PakMount<F> {
+impl<F: FileSystem + Send> CookedMount for PakMount<F> {
     fn name(&self) -> &str {
         &self.name
     }
@@ -333,7 +333,7 @@ impl<F: FileSystem> CookedMount for PakMount<F> {
     }
 }
 
-impl<F: FileSystem> CookedAssetSource for PakMount<F> {
+impl<F: FileSystem + Send> CookedAssetSource for PakMount<F> {
     fn resolve_path(&self, path: &str) -> Option<AssetUid> {
         self.paths.get(path).copied()
     }

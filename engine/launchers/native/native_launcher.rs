@@ -10,6 +10,7 @@ mod windows_player {
             cooked::{CookedAsset, SceneAsset},
             mount::{MultiMountLoader, PakMount},
             shader::ShaderLibrary,
+            streamer::{AsyncAssetStreamer, LoadAllAsyncPolicy},
             uid::{AssetUid, ResourceKind},
         },
         filesystem::{LocalFileSystem, ready},
@@ -35,7 +36,7 @@ mod windows_player {
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicU64, Ordering},
-            mpsc::sync_channel,
+            mpsc::{Receiver, TryRecvError, sync_channel},
         },
         thread,
         time::Duration,
@@ -160,12 +161,17 @@ mod windows_player {
         }
     }
 
-    struct LoadedBundle {
-        entry_scene: SceneAsset,
-        assets: Vec<(AssetUid, Arc<CookedAsset>)>,
+    enum StreamMessage {
+        Asset(AssetUid, Arc<CookedAsset>),
+        Settled,
     }
 
-    fn load_bundle(path: &Path) -> Result<LoadedBundle> {
+    struct MountedScene {
+        entry_scene: SceneAsset,
+        loader: MultiMountLoader,
+    }
+
+    fn open_mounted_scene(path: &Path) -> Result<MountedScene> {
         let (directory, pak_names) = discover_paks(path)?;
         let mut loader = MultiMountLoader::default();
         let mut first_scene_uid = None;
@@ -181,23 +187,57 @@ mod windows_player {
         }
         let scene_uid = first_scene_uid
             .ok_or_else(|| Error("no scene entry found in mounted .fpak files".into()))?;
-        let mut loaded = ready(loader.load_with_deps(scene_uid))?;
-        let entry_scene = loaded
-            .iter()
-            .find_map(|(u, a)| {
-                if *u == scene_uid
-                    && let CookedAsset::Scene(sc) = a.as_ref()
-                {
-                    return Some(sc.clone());
-                }
-                None
-            })
-            .ok_or_else(|| Error("failed to decode entry scene from pak".into()))?;
-        loaded.retain(|(u, _)| *u != scene_uid);
-        Ok(LoadedBundle {
+        let scene_asset = ready(loader.load_single(scene_uid))?;
+        let CookedAsset::Scene(entry_scene) = scene_asset else {
+            return Err(Error("failed to decode entry scene from pak".into()));
+        };
+        Ok(MountedScene {
             entry_scene,
-            assets: loaded,
+            loader,
         })
+    }
+
+    fn spawn_asset_streamer(
+        entry_scene: SceneAsset,
+        loader: MultiMountLoader,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(Receiver<StreamMessage>, thread::JoinHandle<Result<()>>)> {
+        let (tx, rx) = sync_channel::<StreamMessage>(32);
+        let handle = thread::Builder::new()
+            .name("AssetIO".into())
+            .spawn(move || -> Result<()> {
+                let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy::default());
+                streamer.enqueue_dependencies(&CookedAsset::Scene(entry_scene));
+                while !stop.load(Ordering::Acquire) {
+                    let batch = streamer.next_batch();
+                    if batch.is_empty() {
+                        let _ = tx.send(StreamMessage::Settled);
+                        break;
+                    }
+                    for (generation, uid) in batch {
+                        if stop.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        match ready(loader.load_single(uid)) {
+                            Ok(asset) => {
+                                streamer.complete(generation, uid, &asset);
+                                if tx.send(StreamMessage::Asset(uid, Arc::new(asset))).is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    target: "falx::stream",
+                                    "native async asset {uid} failed: {err}"
+                                );
+                                streamer.fail(generation, uid, err.0);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        Ok((rx, handle))
     }
 
     fn win_error(action: &str) -> Error {
@@ -293,7 +333,7 @@ mod windows_player {
     }
 
     fn play(path: &Path) -> Result<()> {
-        let bundle = load_bundle(path)?;
+        let mounted = open_mounted_scene(path)?;
         let bytes = RENDER_SHADERS.ok_or_else(|| {
             Error(format!(
                 "missing embedded {BACKEND} shader library. Build through falx-cli export"
@@ -304,19 +344,44 @@ mod windows_player {
         let hwnd = NonZeroIsize::new(window.0 as isize).expect("valid Win32 window");
         let size = Arc::new(AtomicU64::new(window.size()));
         let stop = Arc::new(AtomicBool::new(false));
+        let (asset_rx, asset_io) = spawn_asset_streamer(
+            mounted.entry_scene.clone(),
+            mounted.loader,
+            Arc::clone(&stop),
+        )?;
         let (game_tx, game_rx) = sync_channel(1);
         let (render_tx, render_rx) = sync_channel::<Frame>(1);
 
+        let entry_scene = mounted.entry_scene;
         let game_size = Arc::clone(&size);
         let game_stop = Arc::clone(&stop);
         let game = thread::Builder::new()
             .name("Game".into())
             .spawn(move || -> Result<()> {
                 let mut app = Application::default();
-                app.assets.load_cooked_batch(&bundle.assets);
-                app.load_scene_asset(&bundle.entry_scene, 640, 480)?;
+                app.load_scene_asset(&entry_scene, 640, 480)?;
                 let origin = std::time::Instant::now();
+                let mut stream_settled = false;
                 while !game_stop.load(Ordering::Acquire) {
+                    if !stream_settled {
+                        loop {
+                            match asset_rx.try_recv() {
+                                Ok(StreamMessage::Asset(uid, asset)) => {
+                                    app.assets.upsert_cooked(uid, asset.as_ref());
+                                }
+                                Ok(StreamMessage::Settled) => {
+                                    stream_settled = true;
+                                    log::info!(target: "falx::stream", "Native async asset streaming settled");
+                                    break;
+                                }
+                                Err(TryRecvError::Empty) => break,
+                                Err(TryRecvError::Disconnected) => {
+                                    stream_settled = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     let dimensions = game_size.load(Ordering::Acquire);
                     if dimensions != 0 {
                         app.resize((dimensions >> 32) as u32, dimensions as u32);
@@ -405,10 +470,12 @@ mod windows_player {
         let rhi_result = rhi.join();
         let render_result = render.join();
         let game_result = game.join();
+        let asset_io_result = asset_io.join();
         for (name, result) in [
             ("RHI", rhi_result),
             ("Render", render_result),
             ("Game", game_result),
+            ("AssetIO", asset_io_result),
         ] {
             result.map_err(|_| Error(format!("{name} worker panicked")))??;
         }
@@ -417,7 +484,7 @@ mod windows_player {
 
     fn verify_offscreen(path: &Path, out_ppm: &Path) -> Result<()> {
         use falx_runtime::render::{RenderTarget, TargetKind};
-        let bundle = load_bundle(path)?;
+        let mounted = open_mounted_scene(path)?;
         let bytes = RENDER_SHADERS.ok_or_else(|| {
             Error(format!(
                 "missing embedded {BACKEND} shader library. Build through falx-cli export"
@@ -427,8 +494,7 @@ mod windows_player {
         let mut device = unsafe { open_device(None) }?;
         log::info!(target: "falx::rhi", "Native graphics adapter: {}", device.adapter_name());
         let mut app = Application::default();
-        app.assets.load_cooked_batch(&bundle.assets);
-        app.load_scene_asset(&bundle.entry_scene, 320, 240)?;
+        app.load_scene_asset(&mounted.entry_scene, 320, 240)?;
         for target in app.targets.values_mut() {
             *target = RenderTarget {
                 id: target.id,
@@ -437,7 +503,33 @@ mod windows_player {
                 kind: TargetKind::Texture,
             };
         }
+        // Step one skeleton frame before async assets arrive to verify progressive fallback safety.
         let mut pbr = PbrRenderer::default();
+        let skeleton_frame = app.frame(0.0)?;
+        let _ = pbr.draw(
+            &mut device,
+            unsafe { PbrShaders::embedded_native(&library) },
+            &skeleton_frame,
+        )?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (asset_rx, asset_io) = spawn_asset_streamer(
+            mounted.entry_scene,
+            mounted.loader,
+            Arc::clone(&stop),
+        )?;
+        for msg in asset_rx {
+            match msg {
+                StreamMessage::Asset(uid, asset) => {
+                    app.assets.upsert_cooked(uid, asset.as_ref());
+                }
+                StreamMessage::Settled => break,
+            }
+        }
+        asset_io
+            .join()
+            .map_err(|_| Error("AssetIO worker panicked".into()))??;
+
         let frame0 = app.frame(0.0)?;
         let drawn0 = pbr.draw(
             &mut device,

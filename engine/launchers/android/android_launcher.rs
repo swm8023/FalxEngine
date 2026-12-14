@@ -8,6 +8,7 @@ use falx_runtime::{
         cooked::{CookedAsset, SceneAsset},
         mount::{MultiMountLoader, PakMount},
         shader::ShaderLibrary,
+        streamer::{AsyncAssetStreamer, LoadAllAsyncPolicy},
         uid::{AssetUid, ResourceKind},
     },
     filesystem::{MemoryFileSystem, ready},
@@ -26,7 +27,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, TrySendError, sync_channel},
+        mpsc::{Receiver, TryRecvError, TrySendError, sync_channel},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -35,9 +36,14 @@ use std::{
 include!(concat!(env!("OUT_DIR"), "/built_shaders.rs"));
 const FRAME_TIME: Duration = Duration::from_millis(16);
 
-struct LoadedBundle {
+enum StreamMessage {
+    Asset(AssetUid, Arc<CookedAsset>),
+    Settled,
+}
+
+struct MountedScene {
     entry_scene: SceneAsset,
-    assets: Vec<(AssetUid, Arc<CookedAsset>)>,
+    loader: MultiMountLoader,
 }
 
 fn parse_paks_json(text: &str) -> Vec<String> {
@@ -56,7 +62,7 @@ fn parse_paks_json(text: &str) -> Vec<String> {
     out
 }
 
-fn load_bundle(app: &AndroidApp) -> Result<LoadedBundle> {
+fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
     let pak_names = if let Some(mut manifest) = app.asset_manager().open(c"paks.json") {
         let mut text = String::new();
         let _ = manifest.read_to_string(&mut text);
@@ -93,23 +99,14 @@ fn load_bundle(app: &AndroidApp) -> Result<LoadedBundle> {
 
     let scene_uid =
         first_scene_uid.ok_or_else(|| Error("no scene entry found in APK .fpak assets".into()))?;
-    let mut loaded = ready(loader.load_with_deps(scene_uid))?;
-    let entry_scene = loaded
-        .iter()
-        .find_map(|(u, a)| {
-            if *u == scene_uid
-                && let CookedAsset::Scene(sc) = a.as_ref()
-            {
-                return Some(sc.clone());
-            }
-            None
-        })
-        .ok_or_else(|| Error("failed to decode entry scene from APK pak".into()))?;
-    loaded.retain(|(u, _)| *u != scene_uid);
+    let scene_asset = ready(loader.load_single(scene_uid))?;
+    let CookedAsset::Scene(entry_scene) = scene_asset else {
+        return Err(Error("failed to decode entry scene from APK pak".into()));
+    };
 
-    Ok(LoadedBundle {
+    Ok(MountedScene {
         entry_scene,
-        assets: loaded,
+        loader,
     })
 }
 
@@ -117,16 +114,61 @@ struct Workers {
     size: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     frames: Receiver<Frame>,
+    asset_io: JoinHandle<Result<()>>,
     game: JoinHandle<Result<()>>,
     render: JoinHandle<Result<()>>,
 }
 
 impl Workers {
-    fn start(bundle: LoadedBundle) -> Result<Self> {
+    fn start(mounted: MountedScene) -> Result<Self> {
         let size = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let (asset_tx, asset_rx) = sync_channel::<StreamMessage>(32);
         let (game_tx, game_rx) = sync_channel(1);
         let (frame_tx, frames) = sync_channel(1);
+
+        let entry_for_io = mounted.entry_scene.clone();
+        let loader = mounted.loader;
+        let io_stop = Arc::clone(&stop);
+        let asset_io = thread::Builder::new()
+            .name("Falx AssetIO".into())
+            .spawn(move || -> Result<()> {
+                let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy::default());
+                streamer.enqueue_dependencies(&CookedAsset::Scene(entry_for_io));
+                while !io_stop.load(Ordering::Acquire) {
+                    let batch = streamer.next_batch();
+                    if batch.is_empty() {
+                        let _ = asset_tx.send(StreamMessage::Settled);
+                        break;
+                    }
+                    for (generation, uid) in batch {
+                        if io_stop.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        match ready(loader.load_single(uid)) {
+                            Ok(asset) => {
+                                streamer.complete(generation, uid, &asset);
+                                if asset_tx
+                                    .send(StreamMessage::Asset(uid, Arc::new(asset)))
+                                    .is_err()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    target: "falx::stream",
+                                    "Android async asset {uid} failed: {err}"
+                                );
+                                streamer.fail(generation, uid, err.0);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+
+        let entry_scene = mounted.entry_scene;
         let game_size = Arc::clone(&size);
         let game_stop = Arc::clone(&stop);
         let game =
@@ -134,10 +176,29 @@ impl Workers {
                 .name("Falx Game".into())
                 .spawn(move || -> Result<()> {
                     let mut app = Application::default();
-                    app.assets.load_cooked_batch(&bundle.assets);
-                    app.load_scene_asset(&bundle.entry_scene, 1, 1)?;
+                    app.load_scene_asset(&entry_scene, 1, 1)?;
                     let origin = std::time::Instant::now();
+                    let mut stream_settled = false;
                     while !game_stop.load(Ordering::Acquire) {
+                        if !stream_settled {
+                            loop {
+                                match asset_rx.try_recv() {
+                                    Ok(StreamMessage::Asset(uid, asset)) => {
+                                        app.assets.upsert_cooked(uid, asset.as_ref());
+                                    }
+                                    Ok(StreamMessage::Settled) => {
+                                        stream_settled = true;
+                                        log::info!(target: "falx::stream", "Android async asset streaming settled");
+                                        break;
+                                    }
+                                    Err(TryRecvError::Empty) => break,
+                                    Err(TryRecvError::Disconnected) => {
+                                        stream_settled = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         let dimensions = game_size.load(Ordering::Acquire);
                         if dimensions != 0 {
                             app.resize((dimensions >> 32) as u32, dimensions as u32);
@@ -180,6 +241,7 @@ impl Workers {
             Err(error) => {
                 stop.store(true, Ordering::Release);
                 let _ = game.join();
+                let _ = asset_io.join();
                 return Err(error.into());
             }
         };
@@ -187,6 +249,7 @@ impl Workers {
             size,
             stop,
             frames,
+            asset_io,
             game,
             render,
         })
@@ -205,8 +268,10 @@ impl Workers {
         drop(self.frames);
         let game = self.game.join();
         let render = self.render.join();
+        let asset_io = self.asset_io.join();
         game.map_err(|_| Error("Android Game worker panicked".into()))??;
         render.map_err(|_| Error("Android Render worker panicked".into()))??;
+        asset_io.map_err(|_| Error("Android AssetIO worker panicked".into()))??;
         Ok(())
     }
 }
@@ -345,8 +410,8 @@ fn run(app: &AndroidApp) -> Result<()> {
         Error("missing embedded SPIR-V library. Build through falx-cli export".into())
     })?;
     let library = ShaderLibrary::decode(bytes)?;
-    let bundle = load_bundle(app)?;
-    let workers = Workers::start(bundle)?;
+    let mounted = open_mounted_scene(app)?;
+    let workers = Workers::start(mounted)?;
     let rendered = render_loop(app, &workers, &library);
     let finished = workers.finish();
     rendered.and(finished)

@@ -131,11 +131,11 @@
 
 **Acceptance:** Windows DX12 / PC Vulkan 与 Android 启动器首帧仅同步载入入口场景即激活渲染，后台 I/O 线程经 `AsyncAssetStreamer` 从本地/APK `.fpak` v3 异步解码其余资产并通过无阻塞通道逐帧投递到 `Application::assets`；`--verify-offscreen` / `--verify-gpu` 等待全部异步资产收敛后再输出最终像素验证。
 
-- [ ] **Step 1:** 审阅 `engine/launchers/native/native_launcher.rs` 与 `android_launcher.rs` 的现有启动/线程通信逻辑，确认基线编译通过（`cargo check -p falx-native`）。
-- [ ] **Step 2:** 重构 `engine/launchers/native/native_launcher.rs`：入口仅同步读取 `SceneAsset` 并立即激活 `Application` 与渲染线程；启动独立资产流式 I/O 线程运行 `AsyncAssetStreamer`（`PakMount<LocalFileSystem>` + `LoadAllAsyncPolicy`），经有界通道将已解码 `(AssetUid, Arc<CookedAsset>)` 实时投递给 Game 线程 `app.assets.upsert_cooked`；`--verify-offscreen` 在收到收敛信号后再捕获帧验证。
-- [ ] **Step 3:** 对称重构 `engine/launchers/android/android_launcher.rs`：入口仅同步解码 `SceneAsset`，后台 I/O 线程从 APK 资产的 `.fpak` v3 挂载异步流式投递其余资产至 Game 线程。
-- [ ] **Step 4:** 运行 `cargo check -p falx-native`、`cargo check -p falx-native --features pc-vulkan`，以及在 `examples/small-scene` 上执行 `falx-cli export --platform dx12` 并运行导出的 `FalxGame.exe --verify-offscreen`，验证异步流式加载收敛渲染正常。
-- [ ] **Step 5:** Git checkpoint via `git-workflow`（仅提交 Task 5 文件）；记录 commit hash + subject。
+- [x] **Step 1:** 审阅 `engine/launchers/native/native_launcher.rs` 与 `android_launcher.rs` 的现有启动/线程通信逻辑，确认基线编译通过（`cargo check -p falx-native`）。
+- [x] **Step 2:** 重构 `engine/launchers/native/native_launcher.rs`：入口仅同步读取 `SceneAsset` 并立即激活 `Application` 与渲染线程；启动独立资产流式 I/O 线程运行 `AsyncAssetStreamer`（`PakMount<LocalFileSystem>` + `LoadAllAsyncPolicy`），经有界通道将已解码 `(AssetUid, Arc<CookedAsset>)` 实时投递给 Game 线程 `app.assets.upsert_cooked`；`--verify-offscreen` 在收到收敛信号后再捕获帧验证。
+- [x] **Step 3:** 对称重构 `engine/launchers/android/android_launcher.rs`：入口仅同步解码 `SceneAsset`，后台 I/O 线程从 APK 资产的 `.fpak` v3 挂载异步流式投递其余资产至 Game 线程。
+- [x] **Step 4:** 运行 `cargo check -p falx-native`、`cargo check -p falx-native --features pc-vulkan`，以及在 `examples/small-scene` 上执行 `falx-cli export --platform dx12` 并运行导出的 `FalxGame.exe --verify-offscreen`，验证异步流式加载收敛渲染正常。
+- [x] **Step 5:** Git checkpoint via `git-workflow`（仅提交 Task 5 文件）；记录 commit hash + subject。
 
 ### Task 6: 全链路自动化测试更新、大工程实景验证、Wiki 同步与 Git 收尾
 
