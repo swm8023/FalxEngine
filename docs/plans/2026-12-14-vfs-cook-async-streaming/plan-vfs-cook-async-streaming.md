@@ -28,12 +28,12 @@
 
 **Acceptance:** 自动生成的贴图 `.meta` 保持 `platforms` 为空；缺失目标平台规则时按平台默认压缩格式（Web 默认法线 `bc5_rg_unorm`、其余 `bc7_rgba_unorm(_srgb)`）Cook 且不回写 `.meta`；显式声明 `rgba8_unorm*` 的 `.meta` 严格按 `rgba8` Cook；块压缩贴图自动规整宽高为块尺寸整数倍；`DiskWorkspaceStore` + `DiskCooker` 不受 256 MiB 限制且按 `.falx/cache/<platform>/<uid>.fcook` + `index.json` 原子读写与精确失效。
 
-- [ ] **Step 1:** 在 `engine/tools/resource-build/meta.rs`、`import_texture.rs`、`cook.rs` 新增失败单元测试（RED）：覆盖空 `platforms` 默认 `.meta` 生成、Web 缺失规则默认 BC7/BC5 而不回写 `.meta`、显式 `rgba8_unorm` 严格保留、非 4×4 尺寸（如 1619×1003）块压缩自动对齐 4 的倍数、`DiskWorkspaceStore` 流式哈希与 `.falx/cache/<platform>/<uid>.fcook` + `index.json` 命中/失效行为；运行 `cargo test -p falx-build` 确认因新接口缺失而失败。
-- [ ] **Step 2:** 实现 `engine/tools/resource-build/store.rs`（`WorkspaceStore` trait、`DiskWorkspaceStore` 流式 SHA-256 与同目录临时文件原子写入、`MemoryWorkspaceStore`）并在 `resource_build.rs` 导出。
-- [ ] **Step 3:** 更新 `engine/tools/resource-build/meta.rs` 与 `import_texture.rs`：`TextureMeta::default_for_name` 返回空 `platforms`；新增 `EffectiveTextureRule { format, max_size, is_override }` 与 `effective_rule_for_source(platform, source_path)`（Web 默认 `bc5_rg_unorm` / `bc7_rgba_unorm(_srgb)`，PC `bc5`/`bc7`，Android `astc4x4`）；`platform_rule_hash` 基于生效规则计算；`cook_texture_2d` 对块压缩格式按 `(bw, bh)` 对齐基础宽高并保留显式 `rgba8` 路径。
-- [ ] **Step 4:** 重构 `engine/tools/resource-build/registry.rs`、`cook.rs`、`pak.rs`：新增 `scan_store`、`CacheIndex`（`.falx/cache/<platform>/index.json`）、`DiskCooker`（读写 `.falx/cache/<platform>/<uid>.fcook` 与新鲜度校验）及 `build_paks_v3_from_store`，同时保留内存版包装接口兼容既有单测。
-- [ ] **Step 5:** 运行 `cargo test -p falx-build`，验证全部新旧测试通过（GREEN）并无编译警告。
-- [ ] **Step 6:** Git checkpoint via `git-workflow`（仅提交 Task 1 文件）；记录 commit hash + subject。
+- [x] **Step 1:** 在 `engine/tools/resource-build/meta.rs`、`import_texture.rs`、`cook.rs` 新增失败单元测试（RED）：覆盖空 `platforms` 默认 `.meta` 生成、Web 缺失规则默认 BC7/BC5 而不回写 `.meta`、显式 `rgba8_unorm` 严格保留、非 4×4 尺寸（如 1619×1003）块压缩自动对齐 4 的倍数、`DiskWorkspaceStore` 流式哈希与 `.falx/cache/<platform>/<uid>.fcook` + `index.json` 命中/失效行为；运行 `cargo test -p falx-build` 确认因新接口缺失而失败。
+- [x] **Step 2:** 实现 `engine/tools/resource-build/store.rs`（`WorkspaceStore` trait、`DiskWorkspaceStore` 流式 SHA-256 与同目录临时文件原子写入、`MemoryWorkspaceStore`）并在 `resource_build.rs` 导出。
+- [x] **Step 3:** 更新 `engine/tools/resource-build/meta.rs` 与 `import_texture.rs`：`TextureMeta::default_for_name` 返回空 `platforms`；新增 `EffectiveTextureRule { format, max_size, is_override }` 与 `effective_rule_for_source(platform, source_path)`（Web 默认 `bc5_rg_unorm` / `bc7_rgba_unorm(_srgb)`，PC `bc5`/`bc7`，Android `astc4x4`）；`platform_rule_hash` 基于生效规则计算；`cook_texture_2d` 对块压缩格式按 `(bw, bh)` 对齐基础宽高并保留显式 `rgba8` 路径。
+- [x] **Step 4:** 重构 `engine/tools/resource-build/registry.rs`、`cook.rs`、`pak.rs`：新增 `scan_store`、`CacheIndex`（`.falx/cache/<platform>/index.json`）、`DiskCooker`（读写 `.falx/cache/<platform>/<uid>.fcook` 与新鲜度校验）及 `build_paks_v3_from_store`，同时保留内存版包装接口兼容既有单测。
+- [x] **Step 5:** 运行 `cargo test -p falx-build`，验证全部新旧测试通过（GREEN）并无编译警告。
+- [x] **Step 6:** Git checkpoint via `git-workflow`（仅提交 Task 1 文件）；记录 commit hash + subject。
 
 ### Task 2: 升级 `falx-runtime` — `VfsRouter`、自描述解码、统一异步流式加载器、跨机 HTTP 路由与缺 Mesh 跳过绘制
 

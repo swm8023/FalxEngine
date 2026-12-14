@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 pub const IMPORTER_VERSION: u32 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CookPlatform {
     Pc,
@@ -29,6 +29,15 @@ impl CookPlatform {
             Self::Pc => "pc",
             Self::Android => "android",
             Self::Web => "web",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "web" => Ok(Self::Web),
+            "pc" | "dx12" | "vulkan" => Ok(Self::Pc),
+            "android" => Ok(Self::Android),
+            other => Err(Error(format!("unknown cook platform {other}"))),
         }
     }
 
@@ -143,6 +152,15 @@ static PRESETS: std::sync::LazyLock<TexturePresets> = std::sync::LazyLock::new(|
     serde_json::from_str(include_str!("texture-defaults.json")).expect("invalid texture defaults")
 });
 
+/// Effective cook rule for a texture on a target platform, distinguishing inherited
+/// platform defaults from explicit `[texture.platforms.<platform>]` overrides in `.meta`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveTextureRule {
+    pub format: CookedPixelFormat,
+    pub max_size: u32,
+    pub is_override: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TexturePlatformRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,6 +195,12 @@ pub struct TextureMeta {
 }
 
 impl TextureMeta {
+    pub fn is_normal_name(file_name: &str) -> bool {
+        let lower = file_name.to_ascii_lowercase();
+        lower.contains("normal") || lower.contains("_nrm") || lower.contains("_n.")
+    }
+
+    /// Generates default `.meta` texture settings without writing platform overrides.
     pub fn default_for_name(file_name: &str) -> Self {
         Self::for_type(TextureType::infer(file_name))
     }
@@ -214,33 +238,50 @@ impl TextureMeta {
         self.generate_mips.unwrap_or(self.defaults().generate_mips)
     }
 
-    pub fn effective_rule(&self, platform: CookPlatform) -> (CookedPixelFormat, u32) {
+    pub fn default_format(&self, platform: CookPlatform) -> CookedPixelFormat {
         use CookedPixelFormat::*;
+        let cs = self.effective_color_space();
+        // Detail packing stores independent slopes and luminance in RGB.
+        let d = if self.detail_from_height {
+            &PRESETS.packed_detail
+        } else {
+            &self.defaults().formats
+        };
+        let format = match platform {
+            CookPlatform::Pc => d.pc,
+            CookPlatform::Android => d.android,
+            CookPlatform::Web => d.web,
+        };
+        let resolved = if cs == ColorSpace::Srgb && matches!(format, Bc4RUnorm | Bc5RgUnorm) {
+            Rgba8UnormSrgb
+        } else {
+            format
+        };
+        align_format_color_space(resolved, cs)
+    }
+
+    pub fn effective_rule_detail(&self, platform: CookPlatform) -> EffectiveTextureRule {
         let rule = self.platforms.get(platform.as_str());
         let cs = self.effective_color_space();
-        let format = rule.and_then(|r| r.format).unwrap_or_else(|| {
-            // Detail packing stores independent slopes and luminance in RGB.
-            let d = if self.detail_from_height {
-                &PRESETS.packed_detail
-            } else {
-                &self.defaults().formats
-            };
-            let format = match platform {
-                CookPlatform::Pc => d.pc,
-                CookPlatform::Android => d.android,
-                CookPlatform::Web => d.web,
-            };
-            if cs == ColorSpace::Srgb && matches!(format, Bc4RUnorm | Bc5RgUnorm) {
-                Rgba8UnormSrgb
-            } else {
-                format
-            }
-        });
-        let size = rule
+        let is_override = rule.and_then(|r| r.format).is_some();
+        let format = rule
+            .and_then(|r| r.format)
+            .map(|f| align_format_color_space(f, cs))
+            .unwrap_or_else(|| self.default_format(platform));
+        let max_size = rule
             .and_then(|r| r.max_size)
             .or(self.max_size)
             .unwrap_or(self.defaults().max_size);
-        (align_format_color_space(format, cs), size)
+        EffectiveTextureRule {
+            format,
+            max_size,
+            is_override,
+        }
+    }
+
+    pub fn effective_rule(&self, platform: CookPlatform) -> (CookedPixelFormat, u32) {
+        let eff = self.effective_rule_detail(platform);
+        (eff.format, eff.max_size)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -471,8 +512,8 @@ impl AssetMeta {
             .map_err(|e| Error(format!("serialize meta: {e}")))
     }
 
-    /// Computes a hash sensitive ONLY to this asset's common settings and the active platform's rule.
-    /// Editing Android compression settings will not invalidate PC or Web cache entries.
+    /// Computes a hash sensitive ONLY to this asset's common settings and the active platform's
+    /// effective rule (whether inherited from platform defaults or explicitly overridden).
     pub fn platform_rule_hash(&self, platform: CookPlatform) -> String {
         let mut buf = Vec::new();
         buf.extend_from_slice(&self.importer_version.to_le_bytes());
@@ -523,5 +564,54 @@ impl AssetMeta {
             }
         }
         hex_encode(&sha256(&buf)[..8])
+    }
+
+    pub fn platform_rule_hash_for(&self, platform: CookPlatform, _source_path: &str) -> String {
+        self.platform_rule_hash(platform)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_texture_meta_leaves_platforms_empty_and_resolves_defaults_without_writing() {
+        let uid = AssetUid::deterministic("test", "/assets/textures/brick_albedo");
+        let meta = AssetMeta::new_texture(uid, "assets/textures/brick_albedo.png");
+        let tex = meta.texture.as_ref().unwrap();
+        assert!(tex.platforms.is_empty(), "default meta must not prefill platforms");
+        let toml_text = String::from_utf8(meta.to_toml_bytes().unwrap()).unwrap();
+        assert!(
+            !toml_text.contains("[texture.platforms"),
+            "serialized default meta must omit platform overrides: {toml_text}"
+        );
+
+        let web_rule = tex.effective_rule_detail(CookPlatform::Web);
+        assert_eq!(web_rule.format, CookedPixelFormat::Bc3RgbaUnormSrgb);
+        assert!(!web_rule.is_override);
+        assert!(tex.platforms.is_empty(), "resolving default must not mutate meta");
+
+        let normal_meta = AssetMeta::new_texture(uid, "assets/textures/wall_normal.png");
+        let n_web = normal_meta
+            .texture
+            .as_ref()
+            .unwrap()
+            .effective_rule_detail(CookPlatform::Web);
+        assert_eq!(n_web.format, CookedPixelFormat::Bc5RgUnorm);
+        assert!(!n_web.is_override);
+
+        let mut explicit = tex.clone();
+        explicit.platforms.insert(
+            "web".into(),
+            TexturePlatformRule {
+                format: Some(CookedPixelFormat::Rgba8UnormSrgb),
+                max_size: Some(512),
+            },
+        );
+        let eff = explicit.effective_rule_detail(CookPlatform::Web);
+        assert_eq!(eff.format, CookedPixelFormat::Rgba8UnormSrgb);
+        assert_eq!(eff.max_size, 512);
+        assert!(eff.is_override);
     }
 }
