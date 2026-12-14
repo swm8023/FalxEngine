@@ -13,6 +13,7 @@ export interface DagNodeLayout {
 export interface DagEdgeLayout {
   index: number;
   edge: RgDebugEdge;
+  isCulled: boolean;
   x1: number;
   y1: number;
   x2: number;
@@ -123,12 +124,9 @@ export function computeDagLayout(
   }
 
   // Step 1: Longest-path topological layering (keeps DAG strictly left-to-right).
+  // Declaration order (`pass.id`) is a valid topological order for both alive and culled passes.
   const layerOf = new Map<number, number>();
-  const sorted = [...visiblePasses].sort((a, b) => {
-    const ao = a.execOrder ?? 10_000 + a.id;
-    const bo = b.execOrder ?? 10_000 + b.id;
-    return ao - bo;
-  });
+  const sorted = [...visiblePasses].sort((a, b) => a.id - b.id);
 
   for (const p of sorted) {
     const preds = incoming.get(p.id) ?? [];
@@ -241,6 +239,7 @@ export function computeDagLayout(
     edges.push({
       index,
       edge,
+      isCulled: src.pass.isCulled || dst.pass.isCulled,
       x1: src.x + src.w,
       y1: src.y + src.h * 0.5,
       x2: dst.x,

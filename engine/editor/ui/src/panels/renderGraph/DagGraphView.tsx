@@ -145,6 +145,9 @@ export const DagGraphView: React.FC<RgPanelContextProps> = ({
           <marker id="rg-arrow-waw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
             <path d="M 0 1 L 10 5 L 0 9 z" fill="#f43f5e" />
           </marker>
+          <marker id="rg-arrow-culled" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+          </marker>
         </defs>
 
         <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
@@ -193,11 +196,13 @@ export const DagGraphView: React.FC<RgPanelContextProps> = ({
             const depClass =
               el.edge.depKind === 1 ? "war" : el.edge.depKind === 2 ? "waw" : "raw";
             const marker =
-              el.edge.depKind === 1
-                ? "url(#rg-arrow-war)"
-                : el.edge.depKind === 2
-                  ? "url(#rg-arrow-waw)"
-                  : "url(#rg-arrow-raw)";
+              el.isCulled && !isSelected && !isHighlighted
+                ? "url(#rg-arrow-culled)"
+                : el.edge.depKind === 1
+                  ? "url(#rg-arrow-war)"
+                  : el.edge.depKind === 2
+                    ? "url(#rg-arrow-waw)"
+                    : "url(#rg-arrow-raw)";
             const resName =
               snapshot.resources.find((r) => r.id === el.edge.resourceId)?.name ??
               `#${el.edge.resourceId}`;
@@ -206,13 +211,14 @@ export const DagGraphView: React.FC<RgPanelContextProps> = ({
               <g
                 key={`edge-${el.index}`}
                 data-interactive="true"
-                className={`rg-dag-edge ${depClass} ${isSelected ? "selected" : ""} ${isHighlighted ? "hi" : ""} ${dimmed ? "dim" : ""}`}
+                className={`rg-dag-edge ${depClass} ${el.isCulled ? "culled" : ""} ${isSelected ? "selected" : ""} ${isHighlighted ? "hi" : ""} ${dimmed ? "dim" : ""}`}
                 onClick={() => onSelect({ kind: "edge", index: el.index })}
               >
                 <path className="rg-dag-edge-hit" d={path} />
                 <path className="rg-dag-edge-line" d={path} markerEnd={marker} />
                 <title>
                   {formatDepKind(el.edge.depKind)} · {resName}
+                  {el.isCulled ? " (已裁剪关联)" : ""}
                 </title>
               </g>
             );
@@ -248,7 +254,7 @@ export const DagGraphView: React.FC<RgPanelContextProps> = ({
                 <text x={12} y={37} className="rg-node-meta">
                   {formatPassKind(p.kind)}
                   {p.isCulled
-                    ? " · CULLED"
+                    ? ` · CULLED (原 #${p.id})`
                     : ` · #${p.execOrder}${p.barrierCount > 0 ? ` · ${p.barrierCount}B` : ""}`}
                 </text>
                 {p.gpuTimeMs !== null && (

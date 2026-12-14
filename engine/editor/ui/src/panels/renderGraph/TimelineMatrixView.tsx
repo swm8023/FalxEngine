@@ -9,12 +9,9 @@ import {
   formatStoreOp,
   type RgDebugAccess,
   type RgDebugBarrier,
-  type RgDebugPass,
-  type RgDebugResource,
 } from "@/core/renderGraphBinary";
+import { computeTimelineLayout, type ResourceSortMode } from "./timelineLayout";
 import type { RgPanelContextProps } from "./types";
-
-type ResourceSortMode = "lifetime" | "backing" | "size";
 
 function formatCompactBytes(bytes: number): string {
   if (bytes <= 0) return "0B";
@@ -35,93 +32,21 @@ export const TimelineMatrixView: React.FC<RgPanelContextProps> = ({
   const [sortMode, setSortMode] = useState<ResourceSortMode>("lifetime");
   const query = searchQuery.trim().toLowerCase();
 
-  // X-axis: passes in execution order (+ culled passes at tail if showCulled)
-  const passes = useMemo(() => {
-    const alive = snapshot.passes
-      .filter((p) => !p.isCulled)
-      .sort((a, b) => (a.execOrder ?? 0) - (b.execOrder ?? 0));
-    if (!showCulled) return alive;
-    const culled = snapshot.passes.filter((p) => p.isCulled);
-    return [...alive, ...culled];
-  }, [snapshot.passes, showCulled]);
-
-  // Compute merged RP spans aligned with X-axis columns + group boundary set
-  const { rpHeaderSpans, rpBoundaryPassIds } = useMemo(() => {
-    const spans: Array<{
-      key: string;
-      span: number;
-      label: string;
-      tooltip: string;
-      merged: boolean;
-      lowered: boolean;
-    }> = [];
-    const boundaries = new Set<number>();
-    let i = 0;
-    while (i < passes.length) {
-      const p = passes[i];
-      if (i > 0) boundaries.add(p.id);
-      if (p.rpGroupId === null) {
-        spans.push({
-          key: `none-${p.id}`,
-          span: 1,
-          label: p.isCulled ? "×" : p.kind === 1 ? "CS" : "CP",
-          tooltip: p.isCulled ? "Culled Pass" : p.kind === 1 ? "Compute Pass" : "Copy Pass",
-          merged: false,
-          lowered: false,
-        });
-        i += 1;
-        continue;
-      }
-      const gid = p.rpGroupId;
-      let j = i + 1;
-      while (j < passes.length && passes[j].rpGroupId === gid) j += 1;
-      const grp = snapshot.rpGroups[gid];
-      const count = j - i;
-      const lowered = grp?.loweredFromSubpass ?? false;
-      spans.push({
-        key: `rp-${gid}-${i}`,
-        span: count,
-        label:
-          count >= 3
-            ? `RP#${gid} ×${count}`
-            : count === 2
-              ? `RP${gid}×2`
-              : lowered
-                ? `L${gid}`
-                : `${gid}`,
-        tooltip:
-          count > 1
-            ? `RP #${gid} · 合并 ${count} Pass${lowered ? " (Subpass Lowered)" : ""}`
-            : lowered
-              ? `RP #${gid} (Subpass Lowered)`
-              : `RP #${gid}`,
-        merged: count > 1,
-        lowered,
-      });
-      i = j;
-    }
-    return { rpHeaderSpans: spans, rpBoundaryPassIds: boundaries };
-  }, [passes, snapshot.rpGroups]);
-
-  // Y-axis: resources filtered & sorted
-  const resources = useMemo(() => {
-    const list = snapshot.resources.filter((r) => {
-      if (r.isCulled && !showCulled) return false;
-      if (query.length > 0) {
-        const hit =
-          r.name.toLowerCase().includes(query) || r.format.toLowerCase().includes(query);
-        if (!hit) return false;
-      }
-      return true;
-    });
-    return [...list].sort((a, b) => {
-      if (sortMode === "size") return b.sizeBytes - a.sizeBytes || a.id - b.id;
-      if (sortMode === "backing") {
-        return a.backing - b.backing || (a.firstUse ?? 9999) - (b.firstUse ?? 9999);
-      }
-      return (a.firstUse ?? 9999) - (b.firstUse ?? 9999) || a.id - b.id;
-    });
-  }, [snapshot.resources, showCulled, query, sortMode]);
+  const {
+    passes,
+    rpHeaderSpans,
+    rpBoundaryPassIds,
+    resources,
+    getResourceLifetimeCols,
+  } = useMemo(
+    () =>
+      computeTimelineLayout(snapshot, {
+        showCulled,
+        sortMode,
+        searchQuery,
+      }),
+    [snapshot, showCulled, sortMode, searchQuery]
+  );
 
   // Index accesses & barriers by `${resourceId}:${passId}` for O(1) matrix lookup
   const { accessCellMap, barrierCellMap } = useMemo(() => {
@@ -173,11 +98,6 @@ export const TimelineMatrixView: React.FC<RgPanelContextProps> = ({
 
   const selectedResourceId = selection?.kind === "resource" ? selection.id : null;
   const selectedPassId = selection?.kind === "pass" ? selection.id : null;
-
-  const isInLifetime = (res: RgDebugResource, pass: RgDebugPass): boolean => {
-    if (pass.execOrder === null || res.firstUse === null || res.lastUse === null) return false;
-    return pass.execOrder >= res.firstUse && pass.execOrder <= res.lastUse;
-  };
 
   return (
     <div className="rg-matrix-wrap">
@@ -262,7 +182,7 @@ export const TimelineMatrixView: React.FC<RgPanelContextProps> = ({
                       onClick={() =>
                         onSelect(selectedPassId === p.id ? null : { kind: "pass", id: p.id })
                       }
-                      title={`${p.name}${p.execOrder !== null ? ` (Order #${p.execOrder})` : " (CULLED)"}${roleLabel}`}
+                      title={`${p.name}${p.execOrder !== null ? ` (Order #${p.execOrder})` : ` (原 #${p.id} · 已裁剪)`}${roleLabel}`}
                     >
                       <span className="rg-pass-order">
                         {p.execOrder !== null ? `#${p.execOrder}` : "×"}
@@ -282,7 +202,14 @@ export const TimelineMatrixView: React.FC<RgPanelContextProps> = ({
                   key={sp.key}
                   colSpan={sp.span}
                   title={sp.tooltip}
-                  className={`rg-rp-span ${sp.merged ? "merged" : ""} ${sp.lowered ? "lowered" : ""}`}
+                  className={[
+                    "rg-rp-span",
+                    sp.merged ? "merged" : "",
+                    sp.lowered ? "lowered" : "",
+                    sp.isCulled ? "culled" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
                 >
                   {sp.label}
                 </th>
@@ -342,13 +269,17 @@ export const TimelineMatrixView: React.FC<RgPanelContextProps> = ({
                     </div>
                   </th>
 
-                  {passes.map((p) => {
+                  {passes.map((p, colIdx) => {
                     const key = `${res.id}:${p.id}`;
                     const cellAccesses = accessCellMap.get(key);
                     const cellBarriers = barrierCellMap.get(key);
-                    const aliveSpan = isInLifetime(res, p);
-                    const isStart = p.execOrder !== null && res.firstUse === p.execOrder;
-                    const isEnd = p.execOrder !== null && res.lastUse === p.execOrder;
+                    const lifeCols = getResourceLifetimeCols(res);
+                    const aliveSpan =
+                      lifeCols !== null &&
+                      colIdx >= lifeCols.firstCol &&
+                      colIdx <= lifeCols.lastCol;
+                    const isStart = lifeCols !== null && colIdx === lifeCols.firstCol;
+                    const isEnd = lifeCols !== null && colIdx === lifeCols.lastCol;
                     const colRole = highlightedCols.get(p.id);
                     const dimmedCell =
                       (selectedResourceId !== null && !colRole && selectedResourceId !== res.id) ||
@@ -369,7 +300,7 @@ export const TimelineMatrixView: React.FC<RgPanelContextProps> = ({
                               a.isAttachment
                                 ? ` [Load:${formatLoadOp(a.loadOp)} Store:${formatStoreOp(a.storeOp)}]`
                                 : ""
-                            }`
+                            }${p.isCulled ? " (已裁剪 · 未执行)" : ""}`
                         )
                         .join("\n");
                     }
@@ -388,6 +319,7 @@ export const TimelineMatrixView: React.FC<RgPanelContextProps> = ({
                         className={[
                           "rg-cell",
                           rpBoundaryPassIds.has(p.id) ? "rp-boundary" : "",
+                          p.isCulled ? "culled-col" : "",
                           colRole ? `col-${colRole}` : "",
                           dimmedCell ? "dim" : "",
                         ]
