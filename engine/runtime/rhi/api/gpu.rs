@@ -11,6 +11,10 @@ use std::rc::Rc as Shared;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc as Shared;
 
+// Browser queue completion travels back through the JS event loop. Allow a
+// third frame while waiting for that callback, keeping native latency unchanged.
+pub(crate) const MAX_ACTIVE_FRAMES: usize = if cfg!(target_arch = "wasm32") { 3 } else { 2 };
+
 macro_rules! flags {
     ($name:ident: $($flag:ident = $value:expr),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -254,7 +258,7 @@ pub enum StoreOp {
     Discard,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexFormat {
     U16,
     U32,
@@ -357,6 +361,7 @@ pub enum Command {
 pub struct CommandEncoder {
     device: DeviceId,
     commands: Vec<Command>,
+    render_state: RenderState,
 }
 
 impl CommandEncoder {
@@ -364,6 +369,7 @@ impl CommandEncoder {
         Self {
             device,
             commands: Vec::new(),
+            render_state: RenderState::default(),
         }
     }
 
@@ -389,7 +395,8 @@ impl CommandEncoder {
         let Some(Command::Render { commands, .. }) = self.commands.last_mut() else {
             unreachable!()
         };
-        RenderPass(commands)
+        self.render_state = RenderState::default();
+        RenderPass(commands, &mut self.render_state)
     }
 
     pub fn compute_pass(&mut self, label: &str) -> ComputePass<'_> {
@@ -454,14 +461,30 @@ impl CommandEncoder {
     }
 }
 
-pub struct RenderPass<'a>(&'a mut Vec<RenderCommand>);
+// Indices into this pass' command list avoid retaining extra backend handles.
+// Reborrowed subpasses see the same state. A new render pass starts empty.
+#[derive(Default)]
+struct RenderState {
+    pipeline: Option<usize>,
+    vertex0: Option<usize>,
+    index: Option<usize>,
+}
+
+pub struct RenderPass<'a>(&'a mut Vec<RenderCommand>, &'a mut RenderState);
 
 impl RenderPass<'_> {
     pub fn reborrow(&mut self) -> RenderPass<'_> {
-        RenderPass(self.0)
+        RenderPass(self.0, self.1)
     }
 
     pub fn set_pipeline(&mut self, pipeline: &GraphicsPipeline) {
+        if let Some(i) = self.1.pipeline
+            && let RenderCommand::Pipeline(old) = &self.0[i]
+            && old.same_resource(pipeline)
+        {
+            return;
+        }
+        self.1.pipeline = Some(self.0.len());
         self.0.push(RenderCommand::Pipeline(pipeline.clone()));
     }
 
@@ -470,11 +493,30 @@ impl RenderPass<'_> {
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Buffer, bytes: Range<u64>) {
+        if slot == 0 {
+            if let Some(i) = self.1.vertex0
+                && let RenderCommand::VertexBuffer(_, old, range) = &self.0[i]
+                && *range == bytes
+                && old.same_resource(buffer)
+            {
+                return;
+            }
+            self.1.vertex0 = Some(self.0.len());
+        }
         self.0
             .push(RenderCommand::VertexBuffer(slot, buffer.clone(), bytes));
     }
 
     pub fn set_index_buffer(&mut self, buffer: &Buffer, bytes: Range<u64>, format: IndexFormat) {
+        if let Some(i) = self.1.index
+            && let RenderCommand::IndexBuffer(old, range, fmt) = &self.0[i]
+            && *range == bytes
+            && *fmt == format
+            && old.same_resource(buffer)
+        {
+            return;
+        }
+        self.1.index = Some(self.0.len());
         self.0
             .push(RenderCommand::IndexBuffer(buffer.clone(), bytes, format));
     }
@@ -626,6 +668,35 @@ pub trait Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pass_reuses_only_unchanged_draw_state_including_reborrows() {
+        let id = DeviceId::allocate();
+        let mut encoder = CommandEncoder::new(id);
+        let pipe = GraphicsPipeline::new(id, 0u32);
+        let other = GraphicsPipeline::new(id, 0u32);
+        let mesh = Buffer::new(id, 0u32);
+        for _ in 0..2 {
+            let mut pass = encoder.render_pass(RenderPassDesc {
+                label: "batch",
+                colors: &[],
+                depth: None,
+            });
+            for _ in 0..3 {
+                let mut child = pass.reborrow();
+                child.set_pipeline(&pipe);
+                child.set_vertex_buffer(0, &mesh, 0..32);
+                child.set_index_buffer(&mesh, 32..48, IndexFormat::U32);
+                child.draw_indexed(0..3, 0, 0..1);
+            }
+            assert_eq!(pass.0.len(), 6);
+            pass.set_pipeline(&other);
+            pass.set_vertex_buffer(0, &mesh, 16..32);
+            pass.set_index_buffer(&mesh, 32..48, IndexFormat::U16);
+            pass.set_index_buffer(&mesh, 32..40, IndexFormat::U16);
+            assert_eq!(pass.0.len(), 10);
+        }
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

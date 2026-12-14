@@ -433,6 +433,7 @@ pub enum DepthCompare {
     Less,
     LessEqual,
     Always,
+    Equal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

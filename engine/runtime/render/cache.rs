@@ -10,6 +10,12 @@ use crate::rhi::{gfx, gpu};
 use crate::scene::{AssetHandle, AssetStore};
 use std::collections::HashMap;
 
+// Match the ownership of the underlying RHI buffer handles.
+#[cfg(target_arch = "wasm32")]
+pub(crate) type SharedGpuMesh = std::rc::Rc<GpuMesh>;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type SharedGpuMesh = std::sync::Arc<GpuMesh>;
+
 pub struct GpuMesh {
     pub version: u64,
     pub vertex_buffer: gfx::Buffer,
@@ -73,7 +79,7 @@ pub struct FallbackGpuResources {
 #[derive(Default)]
 pub struct GpuResourceCache {
     device_id: Option<gfx::DeviceId>,
-    meshes: HashMap<AssetUid, GpuMesh>,
+    meshes: HashMap<AssetUid, SharedGpuMesh>,
     textures: HashMap<AssetUid, GpuTexture>,
     ibls: HashMap<AssetUid, GpuIbl>,
     materials: HashMap<AssetUid, GpuMaterial>,
@@ -103,6 +109,15 @@ impl GpuResourceCache {
         store: &AssetStore,
         handle: AssetHandle<MeshAsset>,
     ) -> Result<&GpuMesh> {
+        self.shared_mesh(device, store, handle).map(AsRef::as_ref)
+    }
+
+    pub(crate) fn shared_mesh(
+        &mut self,
+        device: &dyn gpu::Device,
+        store: &AssetStore,
+        handle: AssetHandle<MeshAsset>,
+    ) -> Result<&SharedGpuMesh> {
         let (uid, ver, asset) = match store.get_mesh(handle) {
             Some((v, a)) => (handle.uid, v, a),
             None => {
@@ -116,7 +131,7 @@ impl GpuResourceCache {
         let needs_upload = self.meshes.get(&uid).is_none_or(|g| g.version != ver);
         if needs_upload {
             let gpu_mesh = upload_mesh(device, ver, &asset)?;
-            self.meshes.insert(uid, gpu_mesh);
+            self.meshes.insert(uid, SharedGpuMesh::new(gpu_mesh));
         }
         Ok(&self.meshes[&uid])
     }
@@ -441,11 +456,7 @@ fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Resul
     })
 }
 
-fn upload_material(
-    device: &dyn gpu::Device,
-    version: u64,
-    asset: &MaterialAsset,
-) -> Result<GpuMaterial> {
+fn material_flags(asset: &MaterialAsset) -> u32 {
     let mut flags = 0_u32;
     if asset.base_color_texture.is_some() {
         flags |= 1 << 0;
@@ -477,6 +488,22 @@ fn upload_material(
     if asset.alpha_mode == AlphaMode::Mask {
         flags |= 1 << 8;
     }
+    // Both slots use the same UV transform and sampler. A packed ORM needs
+    // just one fetch, while independent AO and MR maps keep separate reads.
+    if asset.occlusion_texture.is_some()
+        && asset.occlusion_texture == asset.metallic_roughness_texture
+    {
+        flags |= 1 << 9;
+    }
+    flags
+}
+
+fn upload_material(
+    device: &dyn gpu::Device,
+    version: u64,
+    asset: &MaterialAsset,
+) -> Result<GpuMaterial> {
+    let flags = material_flags(asset);
     let mut bytes = Vec::with_capacity(144);
     for f in asset.base_color {
         bytes.extend_from_slice(&f.to_le_bytes());
@@ -818,4 +845,40 @@ fn decode_astc(data: &[u8], width: u32, height: u32, bw: u32, bh: u32) -> Vec<u8
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_orm_requires_both_slots_to_reference_the_same_image() {
+        let a = Some(AssetUid([1; 16]));
+        let b = Some(AssetUid([2; 16]));
+        for (mr, ao, expected) in [
+            (None, None, 0),
+            (a, None, 4),
+            (None, a, 8),
+            (a, b, 4 | 8),
+            (a, a, 4 | 8 | 512),
+        ] {
+            let material = MaterialAsset {
+                metallic_roughness_texture: mr,
+                occlusion_texture: ao,
+                ..MaterialAsset::default_pbr()
+            };
+            assert_eq!(material_flags(&material), expected);
+        }
+    }
+
+    #[test]
+    fn additive_keeps_base_alpha_and_emissive_map_flags() {
+        let material = MaterialAsset {
+            alpha_mode: AlphaMode::Additive,
+            base_color_texture: Some(AssetUid([1; 16])),
+            emissive_texture: Some(AssetUid([2; 16])),
+            ..MaterialAsset::default_pbr()
+        };
+        assert_eq!(material_flags(&material), 1 | 16 | 64);
+    }
 }

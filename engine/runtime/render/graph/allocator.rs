@@ -1,8 +1,8 @@
 use super::handle::SubresourceRange;
 use super::pass::{BarrierKind, ResourceRef, RgBarrier};
 use super::resource::{
-    BufferBacking, BufferNode, ResourceStateFlags, RgBufferSlice, RgTextureDesc, TextureBacking,
-    TextureNode,
+    BufferBacking, BufferNode, ExtractTarget, ResourceStateFlags, RgBufferSlice, RgTextureDesc,
+    TextureBacking, TextureNode,
 };
 use crate::foundation::Result;
 use crate::rhi::{gfx, gpu};
@@ -22,6 +22,9 @@ struct TexturePoolKey {
     desc: RgTextureDesc,
     usage: gpu::TextureUsage,
     is_memoryless: bool,
+    // Only committed and subsequently displaced history has this flag.
+    // Transients must never take the next frame's history destination.
+    history: bool,
 }
 
 struct PooledTextureSlot {
@@ -82,6 +85,7 @@ pub trait RgTransientAllocator {
 pub struct PooledResourceAllocator {
     device_id: Option<gfx::DeviceId>,
     next_slot_id: u32,
+    free_slot_ids: Vec<u32>,
     texture_slots: Vec<PooledTextureSlot>,
     buffer_slabs: Vec<PooledBufferSlab>,
     slot_records: Vec<PoolSlotRecord>,
@@ -90,6 +94,17 @@ pub struct PooledResourceAllocator {
 impl PooledResourceAllocator {
     const BUFFER_SLAB_ALIGN: u64 = 256;
     const MIN_BUFFER_SLAB_BYTES: u64 = 64 * 1024;
+
+    // Snapshot slot IDs are u16. A ping-pong history leaves the pool on
+    // every frame, so allocating a fresh ID on every return would wrap in
+    // minutes even when the set of physical allocations is constant.
+    fn allocate_slot_id(&mut self) -> u32 {
+        self.free_slot_ids.pop().unwrap_or_else(|| {
+            let id = self.next_slot_id;
+            self.next_slot_id += 1;
+            id
+        })
+    }
 
     fn ensure_device(&mut self, device: &dyn gpu::Device) {
         if self.device_id != Some(device.id()) {
@@ -186,29 +201,43 @@ impl RgTransientAllocator for PooledResourceAllocator {
         for idx in tex_order {
             let desc = textures[idx].desc();
             let is_extracted = matches!(textures[idx].backing, TextureBacking::Extracted { .. });
-            let mut usage = textures[idx].deduced_usage();
-            if usage.is_empty() {
-                usage = gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED;
-            }
+            let usage = textures[idx].allocation_usage();
             let is_memoryless = textures[idx].is_memoryless && !is_extracted;
             let bytes = desc.estimated_bytes();
             logical_bytes += bytes;
-
-            if is_extracted {
-                // Extracted textures own dedicated physical allocations so they can leave the graph safely.
-                let gpu_desc = desc.to_gpu_desc(usage);
-                let raw = device.labeled_texture(&textures[idx].name, gpu_desc)?;
-                let view = device.view(&raw)?;
-                textures[idx].physical_texture = Some(raw);
-                textures[idx].physical_view = Some(view);
-                continue;
-            }
 
             let key = TexturePoolKey {
                 desc,
                 usage,
                 is_memoryless,
+                history: matches!(
+                    textures[idx].backing,
+                    TextureBacking::Extracted {
+                        target: ExtractTarget::History(_),
+                        ..
+                    }
+                ),
             };
+            if is_extracted {
+                // Take ownership of a retired pair, never an interval alias.
+                // Keep the original view so bind groups survive the ping-pong.
+                let (raw, view) = if key.history
+                    && let Some(i) = self.texture_slots.iter().position(|s| s.key == key)
+                {
+                    let retired = self.texture_slots.remove(i);
+                    debug_assert!(retired.used_intervals.is_empty());
+                    self.free_slot_ids.push(retired.slot_id);
+                    (retired.texture, retired.default_view)
+                } else {
+                    let raw =
+                        device.labeled_texture(&textures[idx].name, desc.to_gpu_desc(usage))?;
+                    let view = device.view(&raw)?;
+                    (raw, view)
+                };
+                textures[idx].physical_texture = Some(raw);
+                textures[idx].physical_view = Some(view);
+                continue;
+            }
             let first = textures[idx].first_use_pass;
             let last = textures[idx].last_use_pass;
 
@@ -248,8 +277,7 @@ impl RgTransientAllocator for PooledResourceAllocator {
                 slot.idle_frames = 0;
                 si
             } else {
-                let slot_id = self.next_slot_id;
-                self.next_slot_id += 1;
+                let slot_id = self.allocate_slot_id();
                 let gpu_desc = desc.to_gpu_desc(usage);
                 let raw = device.labeled_texture(&textures[idx].name, gpu_desc)?;
                 let default_view = device.view(&raw)?;
@@ -346,8 +374,7 @@ impl RgTransientAllocator for PooledResourceAllocator {
             let (slab_idx, offset) = if let Some(hit) = placed {
                 hit
             } else {
-                let slot_id = self.next_slot_id;
-                self.next_slot_id += 1;
+                let slot_id = self.allocate_slot_id();
                 let capacity = aligned_size.max(Self::MIN_BUFFER_SLAB_BYTES);
                 let raw = device.labeled_buffer("RG_TransientBufferSlab", capacity, usage)?;
                 self.buffer_slabs.push(PooledBufferSlab {
@@ -440,8 +467,7 @@ impl RgTransientAllocator for PooledResourceAllocator {
         texture: gfx::Texture,
         view: gfx::TextureView,
     ) {
-        let slot_id = self.next_slot_id;
-        self.next_slot_id += 1;
+        let slot_id = self.allocate_slot_id();
         let bytes = desc.estimated_bytes();
         self.texture_slots.push(PooledTextureSlot {
             slot_id,
@@ -449,6 +475,7 @@ impl RgTransientAllocator for PooledResourceAllocator {
                 desc,
                 usage,
                 is_memoryless: false,
+                history: true,
             },
             texture,
             default_view: view,
@@ -465,16 +492,26 @@ impl RgTransientAllocator for PooledResourceAllocator {
                 slot.idle_frames += 1;
             }
         }
-        self.texture_slots
-            .retain(|slot| slot.idle_frames <= max_idle_frames);
+        self.texture_slots.retain(|slot| {
+            let keep = slot.idle_frames <= max_idle_frames;
+            if !keep {
+                self.free_slot_ids.push(slot.slot_id);
+            }
+            keep
+        });
 
         for slab in &mut self.buffer_slabs {
             if slab.allocations.is_empty() {
                 slab.idle_frames += 1;
             }
         }
-        self.buffer_slabs
-            .retain(|slab| slab.idle_frames <= max_idle_frames);
+        self.buffer_slabs.retain(|slab| {
+            let keep = slab.idle_frames <= max_idle_frames;
+            if !keep {
+                self.free_slot_ids.push(slab.slot_id);
+            }
+            keep
+        });
         self.rebuild_slot_records();
     }
 
@@ -484,6 +521,8 @@ impl RgTransientAllocator for PooledResourceAllocator {
 
     fn clear_device(&mut self) {
         self.device_id = None;
+        self.free_slot_ids.clear();
+        self.next_slot_id = 0;
         self.texture_slots.clear();
         self.buffer_slabs.clear();
         self.slot_records.clear();

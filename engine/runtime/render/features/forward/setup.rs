@@ -11,7 +11,7 @@ impl ForwardOpaqueFeature {
             && (view.pass.post_process.enabled() || !view.planar_captures.surfaces.is_empty())
             && view.shaders.shadow(true, false).is_some();
         let mut object_uniforms = Vec::with_capacity(view.pass.objects.len());
-
+        let mut materials = ViewMaterials::new(view.forward_keys);
         let mut prepare = |camera: planar::Camera<'_>| {
             let (vp, reuse, prev, post, update) = match camera {
                 planar::Camera::Primary(_) => (
@@ -30,6 +30,7 @@ impl ForwardOpaqueFeature {
                 view.cache,
                 view.resources,
                 view.pass,
+                view.meshes,
                 view.size,
                 view.shadow_size,
                 &view.lights,
@@ -42,6 +43,7 @@ impl ForwardOpaqueFeature {
                 view.animation_seconds,
                 update,
                 &mut object_uniforms,
+                &mut materials,
             )
         };
         view.forward_prepared = Some(prepare(planar::Camera::Primary(&view.planar_captures))?);

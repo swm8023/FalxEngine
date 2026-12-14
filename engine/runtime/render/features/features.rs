@@ -139,6 +139,8 @@ pub struct ViewBuildContext<'a> {
         crate::render::graph::RgHistorySlot,
         crate::render::graph::RgHistorySlot,
     ),
+    pub(crate) meshes: &'a [forward::PreparedMesh],
+    pub(crate) forward_keys: &'a mut forward::ForwardKeys,
     pub post_prepared: Option<post::ViewPostPlan>,
     pub planar_captures: planar::Captures,
     pub planar_pass_batches: Vec<planar::PlanarPassBatch>,
@@ -577,7 +579,9 @@ pub(crate) fn build_pipeline(
             format: DEPTH,
             write: !key.reuse_depth && key.blend == gfx::Blend::Replace && variant.depth_write,
             compare: if key.reuse_depth {
-                gfx::DepthCompare::LessEqual
+                // The invariant prepass already clipped the reflection plane
+                // and alpha masks. Reject nearer clipped fragments before PBR.
+                gfx::DepthCompare::Equal
             } else {
                 gfx::DepthCompare::Less
             },

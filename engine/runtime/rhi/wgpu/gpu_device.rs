@@ -710,6 +710,7 @@ impl gpu::Device for WgpuDevice {
             compare: desc.compare.map(|c| match c {
                 gfx::DepthCompare::Less => wgpu::CompareFunction::Less,
                 gfx::DepthCompare::LessEqual => wgpu::CompareFunction::LessEqual,
+                gfx::DepthCompare::Equal => wgpu::CompareFunction::Equal,
                 gfx::DepthCompare::Always => wgpu::CompareFunction::Always,
             }),
             ..Default::default()
@@ -959,6 +960,7 @@ impl gpu::Device for WgpuDevice {
                     depth_compare: Some(match depth.compare {
                         gfx::DepthCompare::Less => wgpu::CompareFunction::Less,
                         gfx::DepthCompare::LessEqual => wgpu::CompareFunction::LessEqual,
+                        gfx::DepthCompare::Equal => wgpu::CompareFunction::Equal,
                         gfx::DepthCompare::Always => wgpu::CompareFunction::Always,
                     }),
                     stencil: Default::default(),
@@ -1473,7 +1475,7 @@ impl gpu::Surface for WgpuDevice {
         self.device.poll(wgpu::PollType::Poll).map_err(error)?;
         let pending =
             self.timeline.last.get() - self.timeline.signal.completed.load(Ordering::Acquire);
-        if width == 0 || height == 0 || pending >= 2 {
+        if width == 0 || height == 0 || pending >= gpu::MAX_ACTIVE_FRAMES as u64 {
             return Ok(None);
         }
         let limit = self.device.limits().max_texture_dimension_2d;

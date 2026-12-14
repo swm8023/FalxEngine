@@ -26,8 +26,6 @@ use crate::render::{Frame, RenderTarget, TargetKind};
 use crate::rhi::{gfx, gpu};
 use std::collections::{HashMap, HashSet};
 
-const MAX_ACTIVE_FRAMES: usize = 2;
-
 /// Selects which high-level render pipeline `PbrRenderer` composes per view.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum PipelineKind {
@@ -220,7 +218,7 @@ impl PbrRenderer {
             None
         };
 
-        let features = self.prewarm(device, shaders, frame, present_format)?;
+        let mut features = self.prewarm(device, shaders, frame, present_format)?;
         self.last_prewarmed = true;
 
         let acquired = if let Some(target) = present_target {
@@ -372,7 +370,8 @@ impl PbrRenderer {
                     view_proj: pass.camera.projection(aspect).view_projection(),
                     prev_post_state: self.post_states.get(&pass.view_key),
                     history_slots: self.history_slots[&pass.view_key],
-
+                    meshes: &queued.meshes,
+                    forward_keys: &mut features.forward_keys,
                     post_plan,
                     post_prepared: None,
                     planar_captures: planar::Captures::default(),
@@ -418,6 +417,19 @@ impl PbrRenderer {
             }
         };
 
+        // A cut changes the view key. Retire missing views only after submit
+        // succeeds, preserving every camera in this frame and any history
+        // owned by other graph clients. Each submitted view has one atlas.
+        if self.history_slots.len() > atlases.len() {
+            self.history_slots.retain(|key, slots| {
+                if atlases.contains_key(key) {
+                    return true;
+                }
+                self.rg_cache.retire_history_slot(slots.0);
+                self.rg_cache.retire_history_slot(slots.1);
+                false
+            });
+        }
         self.rg_cache.commit_frame_submission(4);
         resources.finish();
         shadow_resources.finish();
@@ -446,7 +458,7 @@ impl PbrRenderer {
                 return Ok(Some(i));
             }
         }
-        if self.frames.len() < MAX_ACTIVE_FRAMES {
+        if self.frames.len() < gpu::MAX_ACTIVE_FRAMES {
             self.frames.push(FrameSlot::default());
             return Ok(Some(self.frames.len() - 1));
         }
@@ -828,6 +840,69 @@ mod tests {
             .unwrap();
         assert!(depth.is_memoryless);
         assert_eq!(renderer.rg_capture_mode(), RgCaptureMode::Off);
+    }
+
+    #[test]
+    fn history_camera_cuts_retire_only_the_departing_view() {
+        let mut lib = test_shader_library();
+        for role in [
+            "velocity",
+            "post_taa",
+            "post_histogram",
+            "post_adapt",
+            "post_color",
+            "post_final",
+        ] {
+            let mut variant = lib.variants[0].clone();
+            variant.role = role.into();
+            variant.pass = role.into();
+            variant.bindings.clear();
+            lib.variants.push(variant);
+        }
+        let mut device = FakeDevice::default_wgpu_like();
+        let mut renderer = PbrRenderer::default();
+        let mut frame = Frame {
+            number: 0,
+            pbr_passes: vec![
+                make_test_pass(1, 10, false, false),
+                make_test_pass(2, 100, false, false),
+            ],
+        };
+        for pass in &mut frame.pbr_passes {
+            pass.post_process.taa = true;
+            pass.post_process.exposure_mode = crate::render::ExposureMode::Auto;
+        }
+        let mut allocations: Vec<gfx::TextureView> = Vec::new();
+        for i in 0..12 {
+            let old = renderer
+                .history_slots
+                .get(&frame.pbr_passes[1].view_key)
+                .copied();
+            frame.number = i;
+            frame.pbr_passes[1].view_key = 100 + i;
+            assert!(
+                renderer
+                    .draw(&mut device, PbrShaders::web(&lib), &frame)
+                    .unwrap()
+            );
+            let history = renderer.rg_cache.history();
+            assert_eq!(renderer.history_slots.len(), 2);
+            assert_eq!(renderer.post_states[&10].number, i as u32);
+            assert_eq!(renderer.post_states[&(100 + i)].number, 0);
+            if let Some((taa, adapt)) = old {
+                assert!(history.get(taa).is_none() && history.get(adapt).is_none());
+            }
+            for &(taa, adapt) in renderer.history_slots.values() {
+                for slot in [taa, adapt] {
+                    let view = &history.get(slot).unwrap().view;
+                    if !allocations.iter().any(|v| v.same_resource(view)) {
+                        allocations.push(view.clone());
+                    }
+                }
+            }
+        }
+        // Two cameras × TAA and exposure × two alternating allocations.
+        assert_eq!(allocations.len(), 8);
     }
 
     #[test]

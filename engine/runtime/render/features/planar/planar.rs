@@ -43,19 +43,39 @@ impl View {
         let Some((_, mesh)) = pass.assets.get_mesh(object.mesh) else {
             return true;
         };
-        let lo = Vec3::from_array(mesh.aabb_min);
-        let hi = Vec3::from_array(mesh.aabb_max);
+        ObjectClip::new(self.view_proj, object.model, Some(self.plane))
+            .visible(mesh.aabb_min, mesh.aabb_max)
+    }
+}
+
+/// Camera half spaces transformed into mesh coordinates once per draw item.
+/// Use the actual jittered / cropped view so both the depth and colour passes
+/// reject the same geometry, even for oblique and mirrored projections.
+pub(crate) struct ObjectClip {
+    frustum: [Vec4; 6],
+    plane: Option<Vec4>,
+}
+
+impl ObjectClip {
+    pub(crate) fn new(view_proj: Mat4, model: Mat4, plane: Option<Vec4>) -> Self {
+        let clip = (view_proj * model).transpose();
+        let [x, y, z, w] = [clip.x_axis, clip.y_axis, clip.z_axis, clip.w_axis];
+        Self {
+            frustum: [w + x, w - x, w + y, w - y, z, w - z],
+            plane: plane.map(|p| model.transpose() * p),
+        }
+    }
+
+    pub(crate) fn visible(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        let lo = Vec3::from_array(min);
+        let hi = Vec3::from_array(max);
+        if !lo.cmple(hi).all() {
+            return true;
+        }
         let center = ((lo + hi) * 0.5).extend(1.);
         let extent = (hi - lo) * 0.5;
         let outside = |n: Vec4| n.dot(center) + n.truncate().abs().dot(extent) < -0.0001;
-        if outside(object.model.transpose() * self.plane) {
-            return false;
-        }
-        let clip = (self.view_proj * object.model).transpose();
-        let [x, y, z, w] = [clip.x_axis, clip.y_axis, clip.z_axis, clip.w_axis];
-        ![w + x, w - x, w + y, w - y, z, w - z]
-            .into_iter()
-            .any(outside)
+        !self.plane.is_some_and(outside) && !self.frustum.into_iter().any(outside)
     }
 }
 
@@ -430,6 +450,39 @@ impl RenderFeature for PlanarFeature {
 mod tests {
     use super::*;
     use crate::foundation::math::Quat;
+
+    #[test]
+    fn primary_clip_tests_complete_local_bounds_and_zero_to_one_depth() {
+        let clip = ObjectClip::new(Mat4::IDENTITY, Mat4::IDENTITY, None);
+        // Only the first of these two submeshes can be discarded.
+        assert!(clip.visible([-2., -1., 0.], [2., 1., 1.]));
+        assert!(!clip.visible([-2., -1., 0.], [-1.1, 1., 1.]));
+        assert!(clip.visible([0.99, 0., 0.], [2., 1., 1.]));
+        assert!(clip.visible([-1., 0., -0.1], [-1., 0., 0.]));
+        assert!(!clip.visible([-1., 0., -0.1], [0., 0., -0.01]));
+        assert!(!clip.visible([-1., 0., 1.01], [0., 0., 2.]));
+        assert!(clip.visible([1.00001, 0., 0.], [2., 1., 1.]));
+    }
+
+    #[test]
+    fn capture_and_primary_cull_independently_after_model_transform() {
+        let plane = Vec4::new(0., 1., 0., -0.75);
+        let model = Mat4::from_scale_rotation_translation(
+            Vec3::new(-1., 0.25, 1.),
+            Quat::IDENTITY,
+            Vec3::new(0., 0.25, 0.),
+        );
+        let main = ObjectClip::new(Mat4::IDENTITY, model, None);
+        let mirror = ObjectClip::new(reflection(plane), model, Some(plane));
+        let lo = [-0.1, 1.2, 0.3];
+        let hi = [0.1, 1.3, 0.7];
+        assert!(main.visible(lo, hi));
+        assert!(!mirror.visible(lo, hi));
+        let lo = [-0.1, 3.5, 0.3];
+        let hi = [0.1, 4., 0.7];
+        assert!(!main.visible(lo, hi));
+        assert!(mirror.visible(lo, hi));
+    }
 
     #[test]
     fn local_plane_follows_translated_rotated_scaled_receiver() {
