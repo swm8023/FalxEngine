@@ -1,7 +1,7 @@
 use crate::fileloader::{
     cooked::{
         AlphaMode, CookedPixelFormat, CookedTextureDimension, FilterMode, IblAsset, MaterialAsset,
-        MeshAsset, SamplerConfig, SubMesh, TextureAsset, WrapMode,
+        MeshAsset, SamplerConfig, SubMesh, TextureAssetRef, WrapMode,
     },
     uid::{AssetUid, builtin_uids},
 };
@@ -171,13 +171,27 @@ impl GpuResourceCache {
             let Some((cur_ver, asset)) = store.get_texture_by_uid(uid) else {
                 return Ok(self.textures.get(&uid));
             };
-            let gpu_tex = upload_texture(device, cur_ver, &asset)?;
+            let gpu_tex = upload_texture(device, cur_ver, &asset.as_borrowed())?;
             self.textures.insert(uid, gpu_tex);
             if self.release_cpu_textures_after_upload {
                 store.release_texture_payload(uid, cur_ver);
             }
         }
         Ok(self.textures.get(&uid))
+    }
+
+    /// Uploads a borrowed decoded texture directly to the GPU without storing a CPU copy in `AssetStore`.
+    pub fn upload_texture_ref(
+        &mut self,
+        device: &dyn gpu::Device,
+        uid: AssetUid,
+        version: u64,
+        asset: &TextureAssetRef<'_>,
+    ) -> Result<()> {
+        self.ensure_device(device)?;
+        let gpu_tex = upload_texture(device, version, asset)?;
+        self.textures.insert(uid, gpu_tex);
+        Ok(())
     }
 
     pub fn ibl(
@@ -337,7 +351,7 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
 fn upload_texture(
     device: &dyn gpu::Device,
     version: u64,
-    asset: &TextureAsset,
+    asset: &TextureAssetRef<'_>,
 ) -> Result<GpuTexture> {
     let caps = device.capabilities();
     let requested_fmt = gfx::Format::from_cooked(asset.format);
@@ -448,10 +462,10 @@ fn upload_texture(
 }
 
 fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Result<GpuIbl> {
-    let sky = upload_texture(device, version, &asset.skybox)?;
-    let irr = upload_texture(device, version, &asset.irradiance)?;
-    let pre = upload_texture(device, version, &asset.prefilter)?;
-    let lut = upload_texture(device, version, &asset.brdf_lut)?;
+    let sky = upload_texture(device, version, &asset.skybox.as_borrowed())?;
+    let irr = upload_texture(device, version, &asset.irradiance.as_borrowed())?;
+    let pre = upload_texture(device, version, &asset.prefilter.as_borrowed())?;
+    let lut = upload_texture(device, version, &asset.brdf_lut.as_borrowed())?;
     let sampler = device.sampler_with(gfx::SamplerDesc {
         address_u: gfx::AddressMode::ClampToEdge,
         address_v: gfx::AddressMode::ClampToEdge,

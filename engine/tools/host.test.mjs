@@ -200,3 +200,23 @@ test("editor Wasm bindings support zero-raw-image bootstrap, async cooked stream
   const defaultWrite = JSON.parse(textOut());
   assert.doesNotMatch(defaultWrite.content, /\[texture\.platforms/);
 });
+
+test("zstd-decoder Wasm decodes FLXZ0001 and raw RFC 8878 frames and passes uncompressed payloads through", async () => {
+  const mod = await import(pathToFileURL(resolve("dist/editor/zstd-decoder.js")));
+  await mod.default({ module_or_path: await readFile("dist/editor/zstd-decoder_bg.wasm") });
+  const raw = new TextEncoder().encode("FLXTEX01-uncompressed");
+  assert.deepEqual(mod.decode_zstd(raw), raw);
+  const zstdFrame = new Uint8Array([
+    0x28, 0xb5, 0x2f, 0xfd,
+    0x20,
+    11,
+    (11 << 3) | 1, 0x00, 0x00,
+    ...new TextEncoder().encode("hello world"),
+  ]);
+  assert.equal(new TextDecoder().decode(mod.decode_zstd(zstdFrame)), "hello world");
+  const envelope = new Uint8Array(16 + zstdFrame.length);
+  envelope.set(new TextEncoder().encode("FLXZ0001"), 0);
+  new DataView(envelope.buffer).setBigUint64(8, 11n, true);
+  envelope.set(zstdFrame, 16);
+  assert.equal(new TextDecoder().decode(mod.decode_zstd(envelope)), "hello world");
+});

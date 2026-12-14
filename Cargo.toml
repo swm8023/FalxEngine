@@ -27,3 +27,6 @@ panic = "abort"
 
 [profile.release.package.ruzstd]
 opt-level = 3
+
+[profile.release.package.falx-zstd-decoder]
+opt-level = 3

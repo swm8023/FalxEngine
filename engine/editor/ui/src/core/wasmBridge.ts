@@ -2,7 +2,9 @@ import type { EngineBridge } from "./engineBridge";
 import {
   EMPTY_STREAM_PROGRESS,
   ProjectClient,
+  preloadZstdWorkerPool,
   triggerDownload,
+  type BootstrapResponse,
   type WasmEngineHandle,
 } from "./projectStorage";
 import {
@@ -70,10 +72,28 @@ export class WasmEngineBridge implements EngineBridge {
     const pushLog = (msg: string, isErr = false) =>
       useConsoleStore.getState().push(msg, isErr ? "error" : "info");
 
+    // Overlap engine/WebGPU init, zstd worker pool prewarming, shaders fetch, and bootstrap JSON.
+    preloadZstdWorkerPool();
     const hostUrl = new URL("./engine.js", window.location.href).href;
-    const mod = (await import(/* @vite-ignore */ hostUrl)) as HostEngineModule;
-    const engine = await mod.createEngine(canvas, "./editor-runtime.js", pushLog);
-    await engine.loadEditorShaders("./shaders.fshader");
+    const shaderUrl = new URL("./shaders.fshader", window.location.href).href;
+    const [engine, shaderBytes, bootstrapData] = await Promise.all([
+      (import(/* @vite-ignore */ hostUrl) as Promise<HostEngineModule>).then((mod) =>
+        mod.createEngine(canvas, "./editor-runtime.js", pushLog)
+      ),
+      fetch(shaderUrl, { credentials: "same-origin", cache: "no-store" }).then(async (resp) => {
+        if (!resp.ok) throw new Error(`内置 Shader 库加载失败 · HTTP ${resp.status}`);
+        return new Uint8Array(await resp.arrayBuffer());
+      }),
+      fetch("/api/project/bootstrap", { credentials: "same-origin", cache: "no-store" }).then(
+        async (resp) => {
+          if (!resp.ok) {
+            throw new Error((await resp.text()) || `无法连接工程后端 (HTTP ${resp.status})`);
+          }
+          return (await resp.json()) as BootstrapResponse;
+        }
+      ),
+    ]);
+    await engine.loadEditorShaders(shaderBytes);
 
     this.engine = engine;
     this.backendLabel = canvas.dataset.backend || "WebGPU";
@@ -84,7 +104,7 @@ export class WasmEngineBridge implements EngineBridge {
       (msg, level) => useConsoleStore.getState().push(msg, level)
     );
 
-    await this.client.bootstrap();
+    await this.client.bootstrap(bootstrapData);
     useStreamProgressStore.getState().setProgress(this.client.progress);
     useEditorStore.setState({
       storageLabel: this.client.label,

@@ -1,4 +1,5 @@
 import { fileImports, installFileImports, HttpFileSystem } from "./file-system.js";
+import { getSharedZstdPool } from "./zstd-pool.js";
 
 async function shader(name) {
   const response = await fetch(new URL(name, import.meta.url));
@@ -49,9 +50,18 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
     new Uint8Array(wasm.memory.buffer, pointer, bytes.length).set(bytes);
   };
   const output = () => new Uint8Array(wasm.memory.buffer, exports.engine_output_ptr(), exports.engine_output_len()).slice();
-  let running = true, lastError = "", raf;
-  function frame() {
+  let running = true, lastError = "", raf, lastStreamFrameAt = 0;
+  function frame(now = performance.now()) {
     if (!running) return;
+    // While streaming initial assets after PSO warm-up, pace progressive viewport redraws to
+    // ~25 FPS so main-thread texture uploads and network/worker completions stay uncontested.
+    if (exports.editor_open_bootstrap && canvas.dataset.psoWarm === "true" && canvas.dataset.assetsSettled === "false") {
+      if (now - lastStreamFrameAt < 40) {
+        raf = requestAnimationFrame(frame);
+        return;
+      }
+      lastStreamFrameAt = now;
+    }
     const [width, height] = viewportSize(canvas.clientWidth, canvas.clientHeight, devicePixelRatio,
                                          canvas.dataset.renderScale, canvas.dataset.minimumDensity);
     if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
@@ -73,10 +83,15 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
   const engine = {
     exports, mounts, call, input, output, decoder,
     state() { exports.editor_state(); return JSON.parse(decoder.decode(output())); },
-    async loadEditorShaders(url = "./shaders.fshader") {
+    async loadEditorShaders(urlOrBytes = "./shaders.fshader") {
       const fn = exports.editor_load_shaders ? "editor_load_shaders" : exports.engine_load_shaders ? "engine_load_shaders" : null;
       if (!fn) return;
-      const response = await fetch(new URL(url, import.meta.url));
+      if (urlOrBytes instanceof Uint8Array) {
+        input(urlOrBytes);
+        call(fn);
+        return;
+      }
+      const response = await fetch(new URL(urlOrBytes, import.meta.url), { cache: "no-store" });
       if (!response.ok) throw new Error("内置 Shader 库加载失败 · HTTP " + response.status);
       input(new Uint8Array(await response.arrayBuffer()));
       call(fn);
@@ -88,6 +103,7 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
       return { eye: values.slice(0, 3), lookAt: values.slice(3) };
     },
     async load(base, bootPath = "boot.json") {
+      getSharedZstdPool().prewarm();
       const fs = new HttpFileSystem(base);
       const bootBytes = await fs.readAll(bootPath);
       const boot = JSON.parse(decoder.decode(bootBytes));

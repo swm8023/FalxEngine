@@ -84,6 +84,39 @@ impl PbrRenderer {
         self.cache.release_cpu_textures_after_upload = enabled;
     }
 
+    pub fn upload_texture_ref(
+        &mut self,
+        device: &dyn gpu::Device,
+        uid: crate::fileloader::uid::AssetUid,
+        version: u64,
+        asset: &crate::fileloader::cooked::TextureAssetRef<'_>,
+    ) -> Result<()> {
+        self.cache.upload_texture_ref(device, uid, version, asset)
+    }
+
+    pub fn preupload_texture(
+        &mut self,
+        device: &dyn gpu::Device,
+        assets: &crate::scene::AssetStore,
+        uid: crate::fileloader::uid::AssetUid,
+    ) -> Result<()> {
+        self.cache.ensure_device(device)?;
+        let _ = self.cache.texture_by_uid(device, assets, uid)?;
+        Ok(())
+    }
+
+    pub fn preupload_ibl(
+        &mut self,
+        device: &dyn gpu::Device,
+        assets: &crate::scene::AssetStore,
+        uid: crate::fileloader::uid::AssetUid,
+    ) -> Result<()> {
+        self.cache.ensure_device(device)?;
+        let handle = assets.ibl_handle(uid);
+        let _ = self.cache.ibl(device, assets, handle)?;
+        Ok(())
+    }
+
     pub fn rg_cache(&self) -> &RenderGraphCache {
         &self.rg_cache
     }

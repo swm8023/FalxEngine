@@ -20,7 +20,7 @@ const MAX_KEEP_ALIVE_REQUESTS: usize = 512;
 const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
-const FILE_COPY_BUF_SIZE: usize = 64 * 1024;
+const FILE_COPY_BUF_SIZE: usize = 256 * 1024;
 
 struct Request {
     method: String,
@@ -289,15 +289,30 @@ fn write_http_response(
             headers.push((k.as_str(), v.clone()));
         }
     }
-    response(stream, resp.status, &headers, keep_alive)?;
-    if method != "HEAD" && !resp.body.is_empty() {
-        stream.write_all(&resp.body)?;
+    let body = if method == "HEAD" {
+        &[][..]
+    } else {
+        resp.body.as_slice()
+    };
+    let head = format_response_head(resp.status, &headers, keep_alive)?;
+    if body.is_empty() {
+        return stream.write_all(&head);
+    }
+    // Coalesce HTTP headers with the first chunk into one write to avoid delayed-ACK stalls on
+    // Keep-Alive sockets, and stream remaining payload in bounded 64 KiB chunks.
+    let first_len = body.len().min(FILE_COPY_BUF_SIZE);
+    let mut first_packet = Vec::with_capacity(head.len() + first_len);
+    first_packet.extend_from_slice(&head);
+    first_packet.extend_from_slice(&body[..first_len]);
+    stream.write_all(&first_packet)?;
+    for chunk in body[first_len..].chunks(FILE_COPY_BUF_SIZE) {
+        stream.write_all(chunk)?;
     }
     Ok(())
 }
 
 fn copy_exact_buffered(file: &mut File, stream: &mut TcpStream, mut remaining: u64) -> io::Result<()> {
-    let mut buf = [0_u8; FILE_COPY_BUF_SIZE];
+    let mut buf = vec![0_u8; (remaining as usize).min(FILE_COPY_BUF_SIZE)];
     while remaining > 0 {
         let to_read = (remaining as usize).min(buf.len());
         let read = file.read(&mut buf[..to_read])?;
@@ -458,12 +473,11 @@ fn reason(status: u16) -> &'static str {
         _ => "Internal Server Error",
     }
 }
-fn response(
-    stream: &mut TcpStream,
+fn format_response_head(
     status: u16,
     headers: &[(&str, String)],
     keep_alive: bool,
-) -> io::Result<()> {
+) -> io::Result<Vec<u8>> {
     let mut head = Vec::with_capacity(256);
     if keep_alive {
         write!(
@@ -480,6 +494,15 @@ fn response(
         write!(head, "{name}: {value}\r\n")?;
     }
     head.extend_from_slice(b"\r\n");
+    Ok(head)
+}
+fn response(
+    stream: &mut TcpStream,
+    status: u16,
+    headers: &[(&str, String)],
+    keep_alive: bool,
+) -> io::Result<()> {
+    let head = format_response_head(status, headers, keep_alive)?;
     stream.write_all(&head)
 }
 fn error(stream: &mut TcpStream, status: u16, keep_alive: bool) -> io::Result<()> {
@@ -780,7 +803,6 @@ fn handle_connection(
     router: Option<&RouterHandler>,
     stopped: &AtomicBool,
 ) -> io::Result<()> {
-    let _ = stream.set_nodelay(true);
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut pending = Vec::new();
     for served in 0..MAX_KEEP_ALIVE_REQUESTS {
@@ -823,7 +845,6 @@ fn handle(
     router: Option<&RouterHandler>,
 ) -> io::Result<()> {
     let stopped = AtomicBool::new(false);
-    let _ = stream.set_nodelay(true);
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut pending = Vec::new();
     match Request::read(stream, &mut pending, &stopped) {

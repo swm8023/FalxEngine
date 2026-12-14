@@ -10,6 +10,20 @@ import { useConsoleStore } from "@/core/consoleStore";
 import { thumbnailPipeline, type ThumbnailResult } from "@/core/thumbnailPipeline";
 import { KIND_STYLE, type AssetRecord } from "@/core/types";
 
+const thumbVisibilityCallbacks = new WeakMap<Element, (visible: boolean) => void>();
+let sharedThumbObserver: IntersectionObserver | null = null;
+
+function getSharedThumbObserver(): IntersectionObserver {
+  if (!sharedThumbObserver) {
+    sharedThumbObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        thumbVisibilityCallbacks.get(entry.target)?.(entry.isIntersecting);
+      }
+    });
+  }
+  return sharedThumbObserver;
+}
+
 const AssetThumbnail: React.FC<{ asset: AssetRecord; mini?: boolean }> = ({ asset, mini = false }) => {
   const bridge = useEditorStore((s) => s.bridge);
   const projectEpoch = useEditorStore((s) => s.projectEpoch);
@@ -19,22 +33,27 @@ const AssetThumbnail: React.FC<{ asset: AssetRecord; mini?: boolean }> = ({ asse
   );
 
   useEffect(() => {
-    if (!bridge || !box.current) return;
+    const el = box.current;
+    if (!bridge || !el) return;
     // Browser image lazy loading cannot defer the fetch that creates our blob URL.
     let visible = false;
-    const observer = new IntersectionObserver(([entry]) => {
-      visible = entry.isIntersecting;
+    const observer = getSharedThumbObserver();
+    thumbVisibilityCallbacks.set(el, (isIntersecting) => {
+      visible = isIntersecting;
       if (!visible) return;
       const cached = thumbnailPipeline.getCachedSync(asset);
       setThumb(cached);
-      if (!cached) void thumbnailPipeline.resolve(asset, bridge).then((res) => {
-        if (visible) setThumb(res);
-      });
+      if (!cached) {
+        void thumbnailPipeline.resolve(asset, bridge).then((res) => {
+          if (visible) setThumb(res);
+        });
+      }
     });
-    observer.observe(box.current);
+    observer.observe(el);
     return () => {
       visible = false;
-      observer.disconnect();
+      thumbVisibilityCallbacks.delete(el);
+      observer.unobserve(el);
     };
   }, [asset.uid, asset.contentHash, bridge, projectEpoch, mini]);
 

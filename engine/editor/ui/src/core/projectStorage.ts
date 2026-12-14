@@ -12,6 +12,7 @@ export { EMPTY_STREAM_PROGRESS };
 interface HostZstdPoolModule {
   isZstdFrame: (bytes: Uint8Array) => boolean;
   getSharedZstdPool: () => {
+    prewarm?: () => void;
     decode: (bytes: Uint8Array, signal?: AbortSignal) => Promise<Uint8Array>;
   };
 }
@@ -28,9 +29,27 @@ function loadZstdPoolModule(): Promise<HostZstdPoolModule | null> {
   return zstdPoolModulePromise;
 }
 
+export function preloadZstdWorkerPool(): void {
+  void loadZstdPoolModule().then((mod) => mod?.getSharedZstdPool().prewarm?.());
+}
+
 function isZstdMagic(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 4) return false;
+  // Falx FLXZ0001 zstd container envelope
+  if (
+    bytes.byteLength >= 16 &&
+    bytes[0] === 0x46 &&
+    bytes[1] === 0x4c &&
+    bytes[2] === 0x58 &&
+    bytes[3] === 0x5a &&
+    bytes[4] === 0x30 &&
+    bytes[5] === 0x30 &&
+    bytes[6] === 0x30 &&
+    bytes[7] === 0x31
+  ) {
+    return true;
+  }
   return (
-    bytes.byteLength >= 4 &&
     bytes[0] === 0x28 &&
     bytes[1] === 0xb5 &&
     bytes[2] === 0x2f &&
@@ -58,7 +77,7 @@ export interface WasmEngineHandle {
     pendingWrites?: string[];
     pendingDeletes?: string[];
   };
-  loadEditorShaders: (url?: string) => Promise<void>;
+  loadEditorShaders: (urlOrBytes?: string | Uint8Array) => Promise<void>;
   dispose: () => void;
 }
 
@@ -105,7 +124,7 @@ interface ExtractSubResponse {
   files: Record<string, string>;
 }
 
-const MAX_STREAM_CONCURRENCY = 10;
+const MAX_STREAM_CONCURRENCY = 24;
 const PROGRESS_THROTTLE_MS = 100;
 
 export function triggerDownload(data: BlobPart, name: string, type = "application/octet-stream"): void {
@@ -349,16 +368,21 @@ export class ProjectClient {
     }
   }
 
-  async bootstrap(): Promise<BootstrapResponse> {
-    void loadZstdPoolModule();
-    const resp = await fetch("/api/project/bootstrap", {
-      credentials: "same-origin",
-      cache: "no-store",
-    });
-    if (!resp.ok) {
-      throw new Error((await resp.text()) || `无法连接工程后端 (HTTP ${resp.status})`);
+  async bootstrap(prefetched?: BootstrapResponse): Promise<BootstrapResponse> {
+    preloadZstdWorkerPool();
+    let data: BootstrapResponse;
+    if (prefetched) {
+      data = prefetched;
+    } else {
+      const resp = await fetch("/api/project/bootstrap", {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (!resp.ok) {
+        throw new Error((await resp.text()) || `无法连接工程后端 (HTTP ${resp.status})`);
+      }
+      data = (await resp.json()) as BootstrapResponse;
     }
-    const data = (await resp.json()) as BootstrapResponse;
     this.label = data.project_label || `后端工程 · ${data.name}`;
     this.readOnly = Boolean(data.read_only);
     this.cancelStream();
