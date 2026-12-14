@@ -115,12 +115,12 @@
 
 **Acceptance:** Web 编辑器与 Web Player 均零请求原图与 `.falx/manifest.json`，统一从 `/.falx/cache/web/<uid>.fcook` 异步拉取 Cooked 资产并边到达边渲染；UI 移除本地目录/ZIP/HTTP/新建入口，状态栏展示加载进度与只读态；贴图检查器明确区分“平台默认”与“显式覆写”并支持覆写与恢复默认触发后端重压热更；Wasm 与前端生产构建零报错。
 
-- [ ] **Step 1:** 在 `engine/editor` 新增针对无原图轻量 `DirectoryProject::from_bootstrap` 与 `apply_cooked_asset` 依赖发现/热更新的 Rust 单测（RED），运行 `cargo test -p falx-editor` 确认失败。
-- [ ] **Step 2:** 更新 `engine/editor/{project/project.rs,asset_ops.rs,service/editor_service.rs,web/editor_web.rs,viewport.rs}`：支持仅加载轻量文本文件 + `AssetRegistry` 的引导模式；移除 `editor_texture_source`、`editor_cook_web_texture`、`editor_manifest_json`；新增 `editor_open_bootstrap`、`editor_apply_cooked_asset(uid, bytes)`（经 `CookedAsset::decode_auto` 解码热更新并返回下游依赖 UID 列表）及 `editor_pending_scene_deps()`；拾取/轮廓安全跳过未到达的网格。
-- [ ] **Step 3:** 更新 `engine/runtime/application/browser.rs` 与 `engine/launchers/web/host/{file-system.js,engine.js,index.html}`：移除 `readManifest` 与浏览器本地目录读取，Web Player 改为读取 `boot.json` + `shaders.fshader` 后通过 `CacheDirectoryMount<HttpFileSystem>` + `AsyncAssetStreamer` 按 UID 异步拉取 `/.falx/cache/web/<uid>.fcook`，并在 canvas 上暴露 `assetsSettled` / `pendingAssets`。
-- [ ] **Step 4:** 删除 `previewTexture.worker.ts` 并重构编辑器前端核心层（`projectStorage.ts`、`wasmBridge.ts`、`engineBridge.ts`、`mockBridge.ts`、`types.ts`、`thumbnailPipeline.ts`）与 UI 面板（`HeaderBar.tsx`、`ProjectDialogs.tsx`、`App.tsx`、`InspectorPanel.tsx`、`TextureEditorView.tsx`、`ContentBrowserPanel.tsx`、`ExtensionPanels.tsx`）：移除本地目录/ZIP/HTTP 打开入口，接入后端全托管读写/导入/移动/删除/检查器/缩略图/Shader 编译/导出/ZIP 下载、非阻塞异步流式加载进度条，以及贴图检查器的“平台默认 vs 显式覆写 + 恢复默认”交互。
-- [ ] **Step 5:** 运行 `cargo test -p falx-editor`、`cargo check --target wasm32-unknown-unknown -p falx-editor -p falx-web-launcher` 与 `cargo run -- build`，确认全部测试通过且前端+Wasm 生产构建成功（GREEN）。
-- [ ] **Step 6:** Git checkpoint via `git-workflow`（仅提交 Task 4 文件）；记录 commit hash + subject。
+- [x] **Step 1:** 在 `engine/editor` 新增针对无原图轻量 `DirectoryProject::from_bootstrap` 与 `apply_cooked_asset` 依赖发现/热更新的 Rust 单测（RED），运行 `cargo test -p falx-editor` 确认失败。
+- [x] **Step 2:** 更新 `engine/editor/{project/project.rs,asset_ops.rs,service/editor_service.rs,web/editor_web.rs,viewport.rs}`：支持仅加载轻量文本文件 + `AssetRegistry` 的引导模式；移除 `editor_texture_source`、`editor_cook_web_texture`、`editor_manifest_json`；新增 `editor_open_bootstrap`、`editor_apply_cooked_asset(uid, bytes)`（经 `CookedAsset::decode_auto` 解码热更新并返回下游依赖 UID 列表）及 `editor_pending_scene_deps()`；拾取/轮廓安全跳过未到达的网格。
+- [x] **Step 3:** 更新 `engine/runtime/application/browser.rs` 与 `engine/launchers/web/host/{file-system.js,engine.js,index.html}`：移除 `readManifest` 与浏览器本地目录读取，Web Player 改为读取 `boot.json` + `shaders.fshader` 后通过 `CacheDirectoryMount<HttpFileSystem>` + `AsyncAssetStreamer` 按 UID 异步拉取 `/.falx/cache/web/<uid>.fcook`，并在 canvas 上暴露 `assetsSettled` / `pendingAssets`。
+- [x] **Step 4:** 删除 `previewTexture.worker.ts` 并重构编辑器前端核心层（`projectStorage.ts`、`wasmBridge.ts`、`engineBridge.ts`、`mockBridge.ts`、`types.ts`、`thumbnailPipeline.ts`）与 UI 面板（`HeaderBar.tsx`、`ProjectDialogs.tsx`、`App.tsx`、`InspectorPanel.tsx`、`TextureEditorView.tsx`、`ContentBrowserPanel.tsx`、`ExtensionPanels.tsx`）：移除本地目录/ZIP/HTTP 打开入口，接入后端全托管读写/导入/移动/删除/检查器/缩略图/Shader 编译/导出/ZIP 下载、非阻塞异步流式加载进度条，以及贴图检查器的“平台默认 vs 显式覆写 + 恢复默认”交互。
+- [x] **Step 5:** 运行 `cargo test -p falx-editor`、`cargo check --target wasm32-unknown-unknown -p falx-editor -p falx-web-launcher` 与 `cargo run -- build`，确认全部测试通过且前端+Wasm 生产构建成功（GREEN）。
+- [x] **Step 6:** Git checkpoint via `git-workflow`（仅提交 Task 4 文件）；记录 commit hash + subject。
 
 ### Task 5: Native 与 Android 启动器接入统一异步流式加载
 

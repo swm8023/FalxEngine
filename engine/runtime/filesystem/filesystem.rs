@@ -396,6 +396,21 @@ mod browser {
                 ) -> IoFuture<'a, Vec<u8>> {
                     Box::pin(read(self.mount, path, offset, length))
                 }
+                fn read_all<'a>(&'a self, path: &'a str) -> IoFuture<'a, Vec<u8>> {
+                    Box::pin(async move {
+                        validate_path(path)?;
+                        crate::platform::browser::Request::start(
+                            self.mount,
+                            3,
+                            path,
+                            0,
+                            0,
+                            &[],
+                            "",
+                        )
+                        .await
+                    })
+                }
                 fn write<'a>(
                     &'a self,
                     path: &'a str,

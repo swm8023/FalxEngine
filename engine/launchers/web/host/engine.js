@@ -59,6 +59,12 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
       call("engine_tick", width, height);
       const warmed = String(exports.engine_pso_warm());
       if (canvas.dataset.psoWarm !== warmed) canvas.dataset.psoWarm = warmed;
+      if (!exports.editor_open_bootstrap && typeof exports.engine_assets_settled === "function") {
+        const settled = String(exports.engine_assets_settled());
+        if (canvas.dataset.assetsSettled !== settled) canvas.dataset.assetsSettled = settled;
+        const pending = String(exports.engine_pending_assets());
+        if (canvas.dataset.pendingAssets !== pending) canvas.dataset.pendingAssets = pending;
+      }
     }
     catch (exception) { if (lastError !== exception.message) { lastError = exception.message; report(exception.message, true); } }
     raf = requestAnimationFrame(frame);
@@ -68,11 +74,12 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
     exports, mounts, call, input, output, decoder,
     state() { exports.editor_state(); return JSON.parse(decoder.decode(output())); },
     async loadEditorShaders(url = "./shaders.fshader") {
-      if (!exports.editor_load_shaders) return;
+      const fn = exports.editor_load_shaders ? "editor_load_shaders" : exports.engine_load_shaders ? "engine_load_shaders" : null;
+      if (!fn) return;
       const response = await fetch(new URL(url, import.meta.url));
-      if (!response.ok) throw new Error("编辑器内置 Shader 库加载失败 · HTTP " + response.status);
+      if (!response.ok) throw new Error("内置 Shader 库加载失败 · HTTP " + response.status);
       input(new Uint8Array(await response.arrayBuffer()));
-      call("editor_load_shaders");
+      call(fn);
     },
     camera() {
       call("engine_camera");
@@ -80,9 +87,16 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
       const values = Array.from({ length: 6 }, (_, i) => view.getFloat32(i * 4, true));
       return { eye: values.slice(0, 3), lookAt: values.slice(3) };
     },
-    load(base, path = "game.fpak") {
-      mounts.set(1, new HttpFileSystem(base));
-      input(path);
+    async load(base, bootPath = "boot.json") {
+      const fs = new HttpFileSystem(base);
+      const bootBytes = await fs.readAll(bootPath);
+      const boot = JSON.parse(decoder.decode(bootBytes));
+      const shaderPath = boot.shaders || "shaders.fshader";
+      const shaderBytes = await fs.readAll(shaderPath);
+      input(shaderBytes);
+      call(exports.engine_load_shaders ? "engine_load_shaders" : "editor_load_shaders");
+      mounts.set(1, fs);
+      input(bootBytes);
       call("engine_request_load", 1, 0);
     },
     dispose() { if (running) { running = false; cancelAnimationFrame(raf); exports.engine_dispose(); } },

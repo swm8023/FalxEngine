@@ -69,7 +69,7 @@ export const WorldSettingsPanel: React.FC = () => {
 };
 
 export const RenderDiagnosticsPanel: React.FC = () => {
-  const { backendLabel, snapshot } = useEditorStore();
+  const { backendLabel, snapshot, streamProgress } = useEditorStore();
   const setRegionOpen = useWorkbenchStore((s) => s.setRegionOpen);
 
   return (
@@ -98,6 +98,14 @@ export const RenderDiagnosticsPanel: React.FC = () => {
             <div className="metric-k">待写入变更</div>
             <div className="metric-v">{snapshot.pendingWrites.length}</div>
           </div>
+          <div className="metric-tile">
+            <div className="metric-k">异步流式已加载</div>
+            <div className="metric-v">{streamProgress.loaded}</div>
+          </div>
+          <div className="metric-tile">
+            <div className="metric-k">流式队列剩余</div>
+            <div className="metric-v">{streamProgress.queued + streamProgress.loading}</div>
+          </div>
         </div>
         <div className="prop-card">
           <div className="prop-card-head">
@@ -105,9 +113,9 @@ export const RenderDiagnosticsPanel: React.FC = () => {
           </div>
           <div className="prop-card-body" style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-secondary)" }}>
             <div>.falx/registry.json</div>
-            <div>.falx/manifest.json</div>
-            <div>.falx/cache/&lt;platform&gt;/</div>
-            <div>.falx/thumbnails/&lt;uid&gt;_&lt;hash&gt;.png</div>
+            <div>.falx/cache/&lt;platform&gt;/&lt;uid&gt;.fcook</div>
+            <div>.falx/cache/&lt;platform&gt;/index.json</div>
+            <div>.falx/thumbnails/&lt;uid&gt;.png</div>
           </div>
         </div>
       </div>

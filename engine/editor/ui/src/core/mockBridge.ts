@@ -1,5 +1,6 @@
 import { textureSettings } from "./textureSettings";
-import type { EngineBridge, HttpOpenOptions } from "./engineBridge";
+import type { EngineBridge } from "./engineBridge";
+import { EMPTY_STREAM_PROGRESS } from "./projectStorage";
 import {
   RgCaptureMode,
   createMockRenderGraphBinary,
@@ -14,9 +15,9 @@ import type {
   MaterialData,
   ModelInspection,
   SceneEntity,
+  StreamProgress,
   TextureInspection,
   TextureMetaData,
-  ThumbnailIndexMap,
 } from "./types";
 import { useConsoleStore } from "./consoleStore";
 import { EMPTY_POST_PROCESS, type PostProcessSettings } from "./types";
@@ -74,7 +75,8 @@ export class MockEngineBridge implements EngineBridge {
   readonly mode = "mock" as const;
   readonly backendLabel = "Mock Preview (HMR)";
   storageLabel = "Mock · small-scene";
-  readonly canWriteThumbnails = true;
+  readonly isReadOnly = false;
+  readonly streamProgress: StreamProgress = EMPTY_STREAM_PROGRESS;
 
   private canvas: HTMLCanvasElement | null = null;
   private raf = 0;
@@ -162,8 +164,6 @@ export class MockEngineBridge implements EngineBridge {
 
   private texMetas = new Map<string, TextureMetaData>();
   private modelSlotOverride = new Map<string, string | null>();
-  private memThumbFiles = new Map<string, Uint8Array>();
-  private memThumbIndex: ThumbnailIndexMap = {};
   private rgCaptureMode: RgCaptureMode = RgCaptureMode.Off;
   private rgFrameCounter = 0;
   private rgLastBinary: Uint8Array | null = null;
@@ -172,6 +172,8 @@ export class MockEngineBridge implements EngineBridge {
     this.canvas = canvas;
     canvas.dataset.backend = "MockPreview";
     canvas.dataset.psoWarm = "true";
+    canvas.dataset.assetsSettled = "true";
+    canvas.dataset.pendingAssets = "0";
 
     let drag: [number, number] | null = null;
     canvas.onpointerdown = (ev) => {
@@ -312,18 +314,8 @@ export class MockEngineBridge implements EngineBridge {
     };
   }
 
-  async newProject(name: string): Promise<void> {
-    this.projectName = name || "MyGame";
-    this.postProcess = EMPTY_POST_PROCESS;
-    this.postProcessBypass = false;
-    this.dirty = false;
-    this.undoStack = [];
-    this.redoStack = [];
-  }
-  async openLocalDirectory(): Promise<string | null> { return "mock-dir"; }
-  async openZip(_bytes: ArrayBuffer, name: string): Promise<void> { this.storageLabel = `ZIP · ${name}`; this.dirty = false; }
-  async openHttpDirectory(url: string, _opt: HttpOpenOptions): Promise<void> { this.storageLabel = `HTTP · ${url}`; this.dirty = false; }
   async saveProject(): Promise<void> { this.dirty = false; }
+  async rescanProject(): Promise<void> { this.dirty = false; }
   downloadZip(): void { useConsoleStore.getState().push("Mock 模式：模拟下载工程 ZIP", "info"); }
   async exportTarget(target: ExportPlatform): Promise<void> { useConsoleStore.getState().push(`Mock 模式：导出 ${target.toUpperCase()} 完成`, "info"); }
   async compileProjectShaders(): Promise<boolean> { return false; }
@@ -529,7 +521,7 @@ export class MockEngineBridge implements EngineBridge {
     e.animator = anim as SceneEntity["animator"];
   }
 
-  importAsset(folder: string, filename: string, _bytes: Uint8Array): string {
+  async importAsset(folder: string, filename: string, _bytes: Uint8Array): Promise<string> {
     const uid = `mock-${Date.now().toString(16)}`;
     const ext = filename.split(".").at(-1)?.toLowerCase() || "";
     const kind = ext === "glb" || ext === "gltf" ? "Mesh" : ext === "hdr" ? "Ibl" : "Texture";
@@ -589,7 +581,7 @@ export class MockEngineBridge implements EngineBridge {
     return uid;
   }
 
-  moveAsset(uid: string, newRelPath: string): string {
+  async moveAsset(uid: string, newRelPath: string): Promise<string> {
     const a = this.assets.find((x) => x.uid === uid);
     if (!a) throw new Error("asset not found");
     a.sourceFile = newRelPath;
@@ -598,7 +590,7 @@ export class MockEngineBridge implements EngineBridge {
     return a.packagePath;
   }
 
-  deleteAsset(uid: string, _force: boolean): string[] {
+  async deleteAsset(uid: string, _force: boolean): Promise<string[]> {
     this.assets = this.assets.filter((x) => x.uid !== uid);
     this.dirty = true;
     return [];
@@ -621,15 +613,22 @@ export class MockEngineBridge implements EngineBridge {
     this.dirty = true;
   }
 
-  inspectTexture(uid: string, platform: string, mipLevel: number): TextureInspection {
+  async inspectTexture(uid: string, platform: string, mipLevel: number): Promise<TextureInspection> {
     const a = this.assets.find((x) => x.uid === uid);
     const meta: TextureMetaData = this.texMetas.get(uid) ?? {
       texture_type: a?.packagePath.includes("normal") ? "normal" : a?.packagePath.includes("mr") ? "masks" : "color",
     };
     const settings = textureSettings(meta);
+    const plat = platform === "pc" || platform === "android" ? platform : "web";
+    const defaults: Record<string, string> = {
+      pc: settings.defaultFormat("pc"),
+      android: settings.defaultFormat("android"),
+      web: settings.defaultFormat("web"),
+    };
+    const override = meta.platforms?.[plat]?.format;
+    const fmt = settings.format(plat);
     const dim = Math.max(16, 128 >> Math.min(3, mipLevel));
     const style = a?.packagePath.includes("normal") ? "stone_normal" : a?.packagePath.includes("mr") ? "stone_mr" : a?.packagePath.includes("emissive") ? "emissive" : "stone_albedo";
-    const fmt = settings.format(platform === "pc" || platform === "android" ? platform : "web");
     return {
       uid,
       package_path: a?.packagePath || "/assets/textures/unknown",
@@ -638,7 +637,10 @@ export class MockEngineBridge implements EngineBridge {
       height: 512,
       mip_count: (meta.generate_mips ?? settings.defaults.generate_mips) ? 4 : 1,
       cooked_format: fmt,
-      compressed_bytes: platform === "web" ? 1048576 : 349525,
+      effective_format: fmt,
+      is_override: Boolean(override),
+      platform_defaults: defaults,
+      compressed_bytes: fmt.startsWith("rgba8") ? 1048576 : 349525,
       meta,
       preview_mip: mipLevel,
       preview_width: dim,
@@ -647,14 +649,14 @@ export class MockEngineBridge implements EngineBridge {
     };
   }
 
-  updateTextureMeta(uid: string, _platform: string, meta: TextureMetaData): void {
+  async updateTextureMeta(uid: string, _platform: string, meta: TextureMetaData): Promise<void> {
     this.texMetas.set(uid, meta);
     const a = this.assets.find((x) => x.uid === uid);
     if (a) a.contentHash = shortHash(JSON.stringify(meta));
     this.dirty = true;
   }
 
-  inspectModel(uid: string): ModelInspection {
+  async inspectModel(uid: string): Promise<ModelInspection> {
     const a = this.assets.find((x) => x.uid === uid);
     return {
       uid,
@@ -668,18 +670,18 @@ export class MockEngineBridge implements EngineBridge {
         { sub_name: "turntable", package_path: `${a?.packagePath}.turntable`, uid: "00000000-0000-4000-8000-000000000012", kind: "AnimationClip", source_index: 0, extracted_to: null },
       ],
       material_slots: [
-        { slot_key: "pavilion:0", mesh_name: "pavilion", submesh_name: "body", current_material: this.modelSlotOverride.get(uid) ?? "00000000-0000-4000-8000-000000000003" },
+        { slot_key: "slot_0", mesh_name: "pavilion", submesh_name: "slot_0", current_material: this.modelSlotOverride.get(uid) ?? "00000000-0000-4000-8000-000000000003" },
       ],
       animations: [["turntable", "00000000-0000-4000-8000-000000000012", 4.0]],
     };
   }
 
-  overrideModelSlot(modelUid: string, _slotKey: string, matUid: string): void {
+  async overrideModelSlot(modelUid: string, _slotKey: string, matUid: string): Promise<void> {
     this.modelSlotOverride.set(modelUid, matUid || null);
     this.dirty = true;
   }
 
-  extractModelSub(_modelUid: string, subName: string, folder: string): string {
+  async extractModelSub(_modelUid: string, subName: string, folder: string): Promise<string> {
     const uid = `ext-${Date.now().toString(16)}`;
     this.assets.push({
       uid,
@@ -699,21 +701,6 @@ export class MockEngineBridge implements EngineBridge {
     this.previewKind = kind;
     this.previewUid = uid;
     this.previewShape = shape;
-  }
-
-  async readThumbnailIndex(): Promise<ThumbnailIndexMap> {
-    return { ...this.memThumbIndex };
-  }
-  async readThumbnailBytes(relPath: string): Promise<Uint8Array | null> {
-    return this.memThumbFiles.get(relPath) ?? null;
-  }
-  async writeThumbnailBytes(relPath: string, bytes: Uint8Array): Promise<boolean> {
-    this.memThumbFiles.set(relPath, bytes);
-    return true;
-  }
-  async writeThumbnailIndex(index: ThumbnailIndexMap): Promise<boolean> {
-    this.memThumbIndex = { ...index };
-    return true;
   }
 
   setRenderGraphCaptureMode(mode: RgCaptureMode): void {

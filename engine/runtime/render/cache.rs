@@ -156,21 +156,6 @@ impl GpuResourceCache {
         Ok(&self.meshes[&uid])
     }
 
-    /// The directory preview owns this texture directly on the GPU. Store
-    /// revisions start at one, so a normal hot swap always supersedes it.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn stage_texture(
-        &mut self,
-        device: &dyn gpu::Device,
-        uid: AssetUid,
-        texture: &TextureAsset,
-    ) -> Result<()> {
-        self.ensure_device(device)?;
-        self.textures
-            .insert(uid, upload_texture(device, 0, texture)?);
-        Ok(())
-    }
-
     pub fn texture_by_uid(
         &mut self,
         device: &dyn gpu::Device,
@@ -178,7 +163,7 @@ impl GpuResourceCache {
         uid: AssetUid,
     ) -> Result<Option<&GpuTexture>> {
         let Some((ver, asset)) = store.get_texture_by_uid(uid) else {
-            return Ok(self.textures.get(&uid).filter(|g| g.version == 0));
+            return Ok(None);
         };
         let needs_upload = self.textures.get(&uid).is_none_or(|g| g.version != ver);
         if needs_upload {

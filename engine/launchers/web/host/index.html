@@ -14,22 +14,21 @@
 import { createEngine, orbitControls } from "./engine.js";
 const status = document.querySelector("#status");
 try {
-  const engine = await createEngine(document.querySelector("canvas"), "./runtime.js", (message, error) => {
+  const canvas = document.querySelector("canvas");
+  const engine = await createEngine(canvas, "./runtime.js", (message, error) => {
     status.textContent = message; status.style.color = error ? "#ffb4ac" : "#d6dde8";
   });
-  orbitControls(document.querySelector("canvas"), engine);
-  let paks = ["game.fpak"];
-  try {
-    const resp = await fetch(new URL("./paks.json", location.href));
-    if (resp.ok) {
-      const list = await resp.json();
-      if (Array.isArray(list) && list.length > 0) paks = list;
-    }
-  } catch {}
-  engine.load(new URL("./", location.href).href, paks.join(","));
+  orbitControls(canvas, engine);
+  await engine.load(new URL("./", location.href).href, "boot.json");
   const timer = setInterval(() => {
-    if (engine.exports.engine_status() === 2) { status.textContent = ""; clearInterval(timer); }
-    if (engine.exports.engine_status() === -1) clearInterval(timer);
+    const st = engine.exports.engine_status();
+    if (st === -1) { clearInterval(timer); return; }
+    if (st === 2) {
+      const pending = typeof engine.exports.engine_pending_assets === "function" ? engine.exports.engine_pending_assets() : 0;
+      const settled = typeof engine.exports.engine_assets_settled === "function" ? engine.exports.engine_assets_settled() : true;
+      if (settled) { status.textContent = ""; clearInterval(timer); }
+      else { status.textContent = `异步加载资源中 (剩余 ${pending})…`; }
+    }
   }, 100);
 } catch (error) { status.textContent = error.message; }
 </script>

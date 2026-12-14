@@ -138,7 +138,7 @@ export const ContentBrowserPanel: React.FC = () => {
     for (const file of Array.from(files)) {
       try {
         const buf = new Uint8Array(await file.arrayBuffer());
-        const uid = bridge.importAsset(relFolder, file.name, buf);
+        const uid = await bridge.importAsset(relFolder, file.name, buf);
         pushLog(`已导入资产 ${file.name} (${uid.slice(0, 8)}…)`, "info");
       } catch (err) {
         pushLog(`导入失败 ${file.name}: ${(err as Error).message}`, "error");
@@ -191,13 +191,15 @@ export const ContentBrowserPanel: React.FC = () => {
     if (!fileName) return;
     const targetRel = `${targetFolder.replace(/^\//, "")}/${fileName}`;
     if (targetRel === asset.sourceFile) return;
-    try {
-      const newPkg = bridge.moveAsset(uid, targetRel);
-      pushLog(`已移动资产至 ${newPkg}（UID 引用保持不断链）`, "info");
-      syncFromBridge();
-    } catch (err) {
-      pushLog((err as Error).message, "error");
-    }
+    void (async () => {
+      try {
+        const newPkg = await bridge.moveAsset(uid, targetRel);
+        pushLog(`已移动资产至 ${newPkg}（UID 引用保持不断链）`, "info");
+        syncFromBridge();
+      } catch (err) {
+        pushLog((err as Error).message, "error");
+      }
+    })();
   };
 
   const openAssetContextMenu = (ev: React.MouseEvent, asset: AssetRecord) => {
@@ -231,13 +233,15 @@ export const ContentBrowserPanel: React.FC = () => {
             if (!bridge) return;
             const next = window.prompt("输入新的工程相对路径 (assets/...)", asset.sourceFile);
             if (!next || next === asset.sourceFile) return;
-            try {
-              const newPkg = bridge.moveAsset(asset.uid, next);
-              pushLog(`已移动资产至 ${newPkg}（UID 引用保持不断链）`, "info");
-              syncFromBridge();
-            } catch (err) {
-              pushLog((err as Error).message, "error");
-            }
+            void (async () => {
+              try {
+                const newPkg = await bridge.moveAsset(asset.uid, next);
+                pushLog(`已移动资产至 ${newPkg}（UID 引用保持不断链）`, "info");
+                syncFromBridge();
+              } catch (err) {
+                pushLog((err as Error).message, "error");
+              }
+            })();
           },
         },
         {
@@ -245,18 +249,20 @@ export const ContentBrowserPanel: React.FC = () => {
           danger: true,
           onClick: () => {
             if (!bridge) return;
-            try {
-              const refs = bridge.deleteAsset(asset.uid, false);
-              if (refs.length > 0) {
-                if (!window.confirm(`该资产被 ${refs.join(", ")} 引用，确认强制删除？`)) return;
-                bridge.deleteAsset(asset.uid, true);
+            void (async () => {
+              try {
+                const refs = await bridge.deleteAsset(asset.uid, false);
+                if (refs.length > 0) {
+                  if (!window.confirm(`该资产被 ${refs.join(", ")} 引用，确认强制删除？`)) return;
+                  await bridge.deleteAsset(asset.uid, true);
+                }
+                selectAsset(null);
+                pushLog(`已删除资产 ${asset.packagePath}`, "info");
+                syncFromBridge();
+              } catch (err) {
+                pushLog((err as Error).message, "error");
               }
-              selectAsset(null);
-              pushLog(`已删除资产 ${asset.packagePath}`, "info");
-              syncFromBridge();
-            } catch (err) {
-              pushLog((err as Error).message, "error");
-            }
+            })();
           },
         } as never
       );

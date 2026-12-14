@@ -6,34 +6,27 @@ import type {
   MaterialData,
   ModelInspection,
   PostProcessSettings,
+  StreamProgress,
   TextureInspection,
   TextureMetaData,
-  ThumbnailIndexMap,
   ViewPose,
 } from "./types";
-
-export interface HttpOpenOptions {
-  writable: boolean;
-  credentials: RequestCredentials;
-}
 
 export interface EngineBridge {
   readonly mode: "wasm" | "mock";
   readonly backendLabel: string;
   readonly storageLabel: string;
-  readonly canWriteThumbnails: boolean;
+  readonly isReadOnly: boolean;
+  readonly streamProgress: StreamProgress;
 
   init(canvas: HTMLCanvasElement, onStateSync: () => void): Promise<void>;
   dispose(): void;
 
   getState(): EditorStateSnapshot;
 
-  // Project persistence
-  newProject(name: string): Promise<void>;
-  openLocalDirectory(): Promise<string | null>;
-  openZip(bytes: ArrayBuffer, name: string): Promise<void>;
-  openHttpDirectory(url: string, options: HttpOpenOptions): Promise<void>;
-  saveProject(saveAs?: boolean): Promise<void>;
+  // Project persistence (single-project backend hosted)
+  saveProject(): Promise<void>;
+  rescanProject(): Promise<void>;
   downloadZip(): void;
   exportTarget(target: ExportPlatform): Promise<void>;
   compileProjectShaders(): Promise<boolean>;
@@ -75,32 +68,26 @@ export interface EngineBridge {
   setEntityAnimator(id: number, anim: unknown | null): void;
 
   // Assets & Asset Editors
-  importAsset(folder: string, filename: string, bytes: Uint8Array): string;
+  importAsset(folder: string, filename: string, bytes: Uint8Array): Promise<string>;
   createMaterial(folder: string, name: string): string;
   createScene(folder: string, name: string): string;
-  moveAsset(uid: string, newRelPath: string): string;
-  deleteAsset(uid: string, force: boolean): string[];
+  moveAsset(uid: string, newRelPath: string): Promise<string>;
+  deleteAsset(uid: string, force: boolean): Promise<string[]>;
   readProjectFile(relPath: string): Uint8Array | null;
 
   getMaterial(uid: string): MaterialData;
   updateMaterial(uid: string, mat: MaterialData): void;
-  inspectTexture(uid: string, platform: string, mipLevel: number): TextureInspection;
-  updateTextureMeta(uid: string, platform: string, meta: TextureMetaData): void;
-  inspectModel(uid: string): ModelInspection;
-  overrideModelSlot(modelUid: string, slotKey: string, matUid: string): void;
-  extractModelSub(modelUid: string, subName: string, folder: string): string;
+  inspectTexture(uid: string, platform: string, mipLevel: number): Promise<TextureInspection>;
+  updateTextureMeta(uid: string, platform: string, meta: TextureMetaData): Promise<void>;
+  inspectModel(uid: string): Promise<ModelInspection>;
+  overrideModelSlot(modelUid: string, slotKey: string, matUid: string): Promise<void>;
+  extractModelSub(modelUid: string, subName: string, folder: string): Promise<string>;
   activatePreview(
     kind: "scene" | "model" | "material",
     uid?: string,
     shape?: "sphere" | "cube",
     animUid?: string
   ): void;
-
-  // .falx/thumbnails persistence channel (zero custom network protocol)
-  readThumbnailIndex(): Promise<ThumbnailIndexMap>;
-  readThumbnailBytes(relPath: string): Promise<Uint8Array | null>;
-  writeThumbnailBytes(relPath: string, bytes: Uint8Array): Promise<boolean>;
-  writeThumbnailIndex(index: ThumbnailIndexMap): Promise<boolean>;
 
   // RenderGraph v2 binary debug snapshot (`FLXRG001`)
   setRenderGraphCaptureMode(mode: RgCaptureMode): void;

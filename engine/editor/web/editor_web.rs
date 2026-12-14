@@ -1,23 +1,23 @@
 use crate::{Editor, asset_ops, project::DirectoryProject};
 use falx_build::{
-    cook::LazyCooker,
-    import_texture::cook_texture_2d,
-    meta::{AssetMeta, CookPlatform, TextureMeta},
+    meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta},
     project::{AnimatorToml, EnvironmentToml, LightToml, MaterialToml},
+    registry::AssetRegistry,
 };
 use falx_runtime::{
     application::browser as runtime,
     fileloader::{
         cooked::{
             AnimatorData, CameraData, CookedAsset, EnvironmentData, LightData, LightKind,
-            MeshRendererData, SceneAsset, SceneEntityData, TextureAsset,
+            MeshRendererData, SceneAsset, SceneEntityData,
         },
         uid::{AssetUid, builtin_uids},
     },
-    foundation::{CameraPose, Error, Result, Transform, WorldId, math::Vec3},
+    foundation::{CameraPose, Error, Result, Transform, WorldId, ensure, math::Vec3},
     render::PostProcessSettings,
     scene::{MeshRenderer, WorldTransform},
 };
+use serde::Deserialize;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -37,6 +37,31 @@ thread_local! {
     static FREE_VIEW: Cell<Option<(AssetUid, CameraPose)>> = const { Cell::new(None) };
     static EDITOR: RefCell<Editor> = RefCell::new(Editor::new(DirectoryProject::new("Untitled")));
     static LOADED_ASSET_KEYS: RefCell<BTreeMap<AssetUid, String>> = const { RefCell::new(BTreeMap::new()) };
+    static PENDING_REMOTE_DEPS: RefCell<Vec<AssetUid>> = const { RefCell::new(Vec::new()) };
+}
+
+fn enqueue_pending_remote(uids: &[AssetUid]) {
+    if uids.is_empty() {
+        return;
+    }
+    PENDING_REMOTE_DEPS.with(|p| {
+        let mut pending = p.borrow_mut();
+        for &uid in uids {
+            if !pending.contains(&uid) {
+                pending.push(uid);
+            }
+        }
+    });
+}
+
+fn take_pending_remote_json() -> Vec<u8> {
+    let list: Vec<String> = PENDING_REMOTE_DEPS.with(|p| {
+        std::mem::take(&mut *p.borrow_mut())
+            .into_iter()
+            .map(|u| u.to_canonical())
+            .collect()
+    });
+    serde_json::to_vec(&list).unwrap_or_else(|_| b"[]".to_vec())
 }
 
 fn record_loaded_asset(project: &DirectoryProject, uid: AssetUid) {
@@ -48,15 +73,16 @@ fn record_loaded_asset(project: &DirectoryProject, uid: AssetUid) {
 }
 
 fn sync_main_preview() -> Result<()> {
-    let (scene, cooked_map) = EDITOR.with(|e| {
+    let (scene, cooked_map, pending_remote) = EDITOR.with(|e| {
         LOADED_ASSET_KEYS.with(|keys| {
-            asset_ops::cook_active_scene_delta(
+            asset_ops::cook_active_scene_streaming(
                 &mut e.borrow_mut().project,
                 CookPlatform::Web,
                 &mut keys.borrow_mut(),
             )
         })
     })?;
+    enqueue_pending_remote(&pending_remote);
     let batch: Vec<(AssetUid, Arc<CookedAsset>)> = cooked_map
         .into_iter()
         .map(|(u, a)| (u, Arc::new(a)))
@@ -142,220 +168,187 @@ pub fn editor_load_shaders() -> i32 {
     runtime::result(runtime::load_web_shaders(&bytes))
 }
 
+#[derive(Deserialize)]
+struct BootstrapPayload {
+    registry: AssetRegistry,
+    files: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct BackendSyncPayload {
+    registry: AssetRegistry,
+    #[serde(default)]
+    files: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    updated_files: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    acknowledge_save: bool,
+    #[serde(default)]
+    acknowledge_files: Vec<String>,
+    #[serde(default)]
+    invalidated_uids: Vec<String>,
+}
+
+/// Opens a backend-hosted project from lightweight bootstrap JSON (`registry` + text authoring
+/// files, zero raw binary assets), activates `WORLD_MAIN` on frame 1 immediately, and returns the
+/// initial list of external cooked asset UIDs to stream from `/.falx/cache/web/<uid>.fcook`.
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_new() -> i32 {
-    let name = String::from_utf8_lossy(&runtime::input()).to_string();
-    let project = DirectoryProject::new(if name.is_empty() { "MyGame" } else { &name });
-    runtime::result(PendingProject::prepare(Editor::new(project)).and_then(PendingProject::finish))
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_open_zip() -> i32 {
-    runtime::result(
-        DirectoryProject::from_zip_bytes(&runtime::input())
-            .and_then(PendingProject::open)
-            .and_then(PendingProject::finish),
-    )
-}
-
-/// Keep the active document and GPU cache intact until the new scene is ready.
-/// Only the source files need to stay in Wasm memory after a direct upload.
-struct PendingProject {
-    editor: Editor,
-    scene: SceneAsset,
-    batch: Vec<(AssetUid, Arc<CookedAsset>)>,
-    keys: BTreeMap<AssetUid, String>,
-    textures: Vec<AssetUid>,
-    upload: runtime::PreviewUpload,
-}
-
-impl PendingProject {
-    fn open(project: DirectoryProject) -> Result<Self> {
+pub fn editor_open_bootstrap() -> i32 {
+    let res = (|| -> Result<Vec<u8>> {
+        let payload: BootstrapPayload = serde_json::from_slice(&runtime::input())
+            .map_err(|e| Error(format!("invalid bootstrap payload: {e}")))?;
+        let files: BTreeMap<String, Vec<u8>> = payload
+            .files
+            .into_iter()
+            .map(|(k, v)| (k, v.into_bytes()))
+            .collect();
+        let project = DirectoryProject::from_bootstrap(payload.registry, files)?;
         let mut editor = Editor::new(project);
         editor.acknowledge_save();
-        Self::prepare(editor)
-    }
 
-    fn prepare(mut editor: Editor) -> Result<Self> {
-        let scene = editor.project.active_scene_toml()?.to_cooked()?;
-        let roots = CookedAsset::Scene(scene.clone()).dependencies();
-        let mut keys = BTreeMap::new();
-        let mut textures = Vec::new();
-        let cooked = asset_ops::cook_preview_delta(
+        let mut loaded_keys = BTreeMap::new();
+        let (scene, cooked_map, pending_remote) = asset_ops::cook_active_scene_streaming(
             &mut editor.project,
-            &roots,
             CookPlatform::Web,
-            &mut keys,
-            runtime::gpu_ready().then_some(&mut textures),
+            &mut loaded_keys,
         )?;
-        let batch = cooked.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
-        Ok(Self {
-            editor,
-            scene,
-            batch,
-            keys,
-            textures,
-            upload: Default::default(),
-        })
-    }
+        let batch: Vec<(AssetUid, Arc<CookedAsset>)> = cooked_map
+            .into_iter()
+            .map(|(u, a)| (u, Arc::new(a)))
+            .collect();
 
-    fn upload_next(&mut self) -> Result<()> {
-        if let Some(&uid) = self.textures.last() {
-            let p = &mut self.editor.project;
-            let cooker = LazyCooker::new(&mut p.files, &p.registry);
-            let tex = cooker.preview_texture(uid, CookPlatform::Web)?;
-            self.upload.texture(uid, &tex)?;
-            self.textures.pop();
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<()> {
-        while !self.textures.is_empty() {
-            self.upload_next()?;
-        }
-        self.upload.activate(WORLD_MAIN, &self.scene, &self.batch)?;
+        runtime::reset_and_preview_scene(WORLD_MAIN, &scene, &batch)?;
         runtime::with(|s| {
             for pipeline in s.app.pipelines.values_mut() {
-                pipeline.shadow_map_size = self.editor.project.settings.shadow_map_size;
+                pipeline.shadow_map_size = editor.project.settings.shadow_map_size;
             }
         });
-        sync_post_process(&self.editor)?;
+        sync_post_process(&editor)?;
         FREE_VIEW.set(None);
         projection::clear();
-        projection::restore(self.editor.project.active_scene)?;
-        EDITOR.with(|e| *e.borrow_mut() = self.editor);
-        LOADED_ASSET_KEYS.with(|k| *k.borrow_mut() = self.keys);
-        Ok(())
+        projection::restore(editor.project.active_scene)?;
+
+        EDITOR.with(|e| *e.borrow_mut() = editor);
+        LOADED_ASSET_KEYS.with(|k| *k.borrow_mut() = loaded_keys);
+        PENDING_REMOTE_DEPS.with(|p| p.borrow_mut().clear());
+        enqueue_pending_remote(&pending_remote);
+        Ok(take_pending_remote_json())
+    })();
+    match res {
+        Ok(out) => {
+            runtime::output(out);
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
     }
 }
 
-thread_local! {
-    static STAGING: RefCell<BTreeMap<String, Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
-    static PENDING: RefCell<Option<PendingProject>> = const { RefCell::new(None) };
-}
-
+/// Synchronizes registry and optional lightweight text files from backend responses (after
+/// `rescan`, `import`, `move`, `delete`, `extract`, or `.meta` writes) and outputs any pending
+/// cooked UIDs that should be fetched/re-fetched.
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_begin_open() {
-    STAGING.with(|s| s.borrow_mut().clear());
-    PENDING.with(|p| p.borrow_mut().take());
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_stage_file(path: String) {
-    let bytes = runtime::with(|s| std::mem::take(&mut s.input));
-    STAGING.with(|s| {
-        s.borrow_mut().insert(path, bytes);
-    });
-}
-
-fn staged_project() -> Result<PendingProject> {
-    let files = STAGING.with(|s| std::mem::take(&mut *s.borrow_mut()));
-    DirectoryProject::from_files(files).and_then(PendingProject::open)
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_prepare_open() -> i32 {
-    runtime::result(
-        staged_project().map(|project| PENDING.with(|p| *p.borrow_mut() = Some(project))),
-    )
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_pending_textures() -> usize {
-    PENDING.with(|p| p.borrow().as_ref().map_or(0, |s| s.textures.len()))
-}
-
-/// Only standalone images can be decoded independently. Embedded model
-/// textures keep using the shared importer on the main thread.
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_texture_jobs() -> String {
-    PENDING.with(|p| {
-        let pending = p.borrow();
-        let Some(project) = pending.as_ref() else {
-            return "[]".into();
-        };
-        let dir = &project.editor.project;
-        let jobs: Vec<_> = project
-            .textures
+pub fn editor_sync_backend() -> i32 {
+    let res = (|| -> Result<Vec<u8>> {
+        let payload: BackendSyncPayload = serde_json::from_slice(&runtime::input())
+            .map_err(|e| Error(format!("invalid backend sync payload: {e}")))?;
+        let full_files = payload.files.map(|m| {
+            m.into_iter()
+                .map(|(k, v)| (k, v.into_bytes()))
+                .collect::<BTreeMap<_, _>>()
+        });
+        let invalidated: Vec<AssetUid> = payload
+            .invalidated_uids
             .iter()
-            .filter_map(|&uid| {
-                let rec = dir.registry.get(uid)?;
-                let meta = rec.meta_file.as_ref()?;
-                let settings = AssetMeta::parse(meta, dir.files.get(meta)?).ok()?.texture?;
-                let bytes = dir.files.get(&rec.source_file)?.len();
-                Some(serde_json::json!({
-                    "uid": uid.to_string(), "path": rec.source_file,
-                    "settings": settings, "size": bytes
-                }))
-            })
+            .filter_map(|s| AssetUid::parse(s).ok())
             .collect();
-        serde_json::to_string(&jobs).unwrap_or_default()
-    })
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_texture_source(id: &str) -> Option<Vec<u8>> {
-    PENDING.with(|p| {
-        let pending = p.borrow();
-        let project = pending.as_ref()?;
-        let uid = AssetUid::parse(id).ok()?;
-        if !project.textures.contains(&uid) {
-            return None;
+        EDITOR.with(|e| -> Result<()> {
+            let mut ed = e.borrow_mut();
+            ed.sync_from_backend(payload.registry, full_files, payload.acknowledge_save)?;
+            if let Some(updated) = payload.updated_files {
+                for (path, content) in updated {
+                    ed.project.set_file(path, content.into_bytes());
+                }
+            }
+            for path in &payload.acknowledge_files {
+                ed.acknowledge_file(path);
+            }
+            Ok(())
+        })?;
+        if !invalidated.is_empty() {
+            LOADED_ASSET_KEYS.with(|k| {
+                let mut map = k.borrow_mut();
+                for uid in &invalidated {
+                    map.remove(uid);
+                }
+            });
         }
-        let dir = &project.editor.project;
-        dir.files.get(&dir.registry.get(uid)?.source_file).cloned()
-    })
+        sync_main_preview()?;
+        Ok(take_pending_remote_json())
+    })();
+    match res {
+        Ok(out) => {
+            runtime::output(out);
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
 }
 
-/// The worker runs the same decoder and linear-space mip filter as the
-/// editor. It owns no GPU state, project directory or asset cache.
+/// Decodes a streamed `.fcook` payload from `runtime::input()` via `CookedAsset::decode_auto`,
+/// hot-swaps it into `AssetStore` in place, cooks any newly discovered native TOML/builtin
+/// dependencies locally, and outputs JSON `Vec<String>` of remaining remote UIDs to fetch.
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_cook_web_texture(
-    path: &str,
-    settings: &str,
-    bytes: &[u8],
-) -> std::result::Result<Vec<u8>, wasm_bindgen::JsError> {
-    let meta: TextureMeta = serde_json::from_str(settings)?;
-    let tex = cook_texture_2d(path, bytes, &meta, CookPlatform::Web)?;
-    Ok(tex.encode()?)
+pub fn editor_apply_cooked_asset(uid_str: String) -> i32 {
+    let bytes = runtime::input();
+    let res = (|| -> Result<Vec<u8>> {
+        let uid = AssetUid::parse(&uid_str)?;
+        let (cooked, raw_deps) = EDITOR.with(|e| {
+            LOADED_ASSET_KEYS.with(|keys| {
+                asset_ops::decode_cooked_asset_for_project(
+                    &e.borrow().project,
+                    uid,
+                    &bytes,
+                    &mut keys.borrow_mut(),
+                )
+            })
+        })?;
+        runtime::hot_swap_asset(uid, &cooked);
+        PENDING_REMOTE_DEPS.with(|p| p.borrow_mut().retain(|u| *u != uid));
+
+        let (local_delta, remote_deps) = if raw_deps.is_empty() {
+            (BTreeMap::new(), Vec::new())
+        } else {
+            EDITOR.with(|e| {
+                LOADED_ASSET_KEYS.with(|keys| {
+                    asset_ops::cook_closure_streaming(
+                        &mut e.borrow_mut().project,
+                        &raw_deps,
+                        CookPlatform::Web,
+                        &mut keys.borrow_mut(),
+                    )
+                })
+            })?
+        };
+        for (dep_uid, dep_asset) in local_delta {
+            runtime::hot_swap_asset(dep_uid, &dep_asset);
+        }
+        let out: Vec<String> = remote_deps.iter().map(|u| u.to_canonical()).collect();
+        Ok(serde_json::to_vec(&out).unwrap_or_else(|_| b"[]".to_vec()))
+    })();
+    match res {
+        Ok(out) => {
+            runtime::output(out);
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
 }
 
+/// Drains and outputs any external cooked asset UIDs queued by recent scene/material/preview edits.
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_upload_texture(id: &str, bytes: &[u8]) -> i32 {
-    runtime::result(PENDING.with(|p| {
-        let mut pending = p.borrow_mut();
-        let project = pending
-            .as_mut()
-            .ok_or_else(|| Error("missing preview project".into()))?;
-        let uid = AssetUid::parse(id)?;
-        let index = project
-            .textures
-            .iter()
-            .position(|v| *v == uid)
-            .ok_or_else(|| Error(format!("unexpected preview texture {uid}")))?;
-        project.upload.texture(uid, &TextureAsset::decode(bytes)?)?;
-        project.textures.swap_remove(index);
-        Ok(())
-    }))
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_upload_next() -> i32 {
-    runtime::result(PENDING.with(|p| {
-        p.borrow_mut()
-            .as_mut()
-            .ok_or_else(|| Error("missing preview project".into()))?
-            .upload_next()
-    }))
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_finish_open() -> i32 {
-    let project = PENDING
-        .with(|p| p.borrow_mut().take())
-        .map_or_else(staged_project, Ok);
-    runtime::result(project.and_then(PendingProject::finish))
+pub fn editor_pending_scene_deps() -> i32 {
+    runtime::output(take_pending_remote_json());
+    0
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
@@ -374,28 +367,6 @@ pub fn editor_read_file(path: String) -> i32 {
             .ok_or_else(|| Error(format!("file not found: {path}")))
     });
     match res {
-        Ok(b) => {
-            runtime::output(b);
-            0
-        }
-        Err(err) => runtime::result(Err(err)),
-    }
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_manifest_json() -> i32 {
-    match EDITOR.with(|e| e.borrow().project.http_manifest_json()) {
-        Ok(b) => {
-            runtime::output(b);
-            0
-        }
-        Err(err) => runtime::result(Err(err)),
-    }
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_zip_bytes() -> i32 {
-    match EDITOR.with(|e| e.borrow().project.to_zip_bytes()) {
         Ok(b) => {
             runtime::output(b);
             0
@@ -783,19 +754,6 @@ pub fn editor_switch_scene(scene_uid: String) -> i32 {
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_import_asset(folder: String, filename: String) -> i32 {
-    let bytes = runtime::input();
-    let res = EDITOR.with(|e| e.borrow_mut().import_asset(&folder, &filename, bytes));
-    match res {
-        Ok(uid) => {
-            runtime::output(uid.to_canonical().into_bytes());
-            0
-        }
-        Err(err) => runtime::result(Err(err)),
-    }
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_create_material(folder: String, name: String) -> i32 {
     let res = EDITOR.with(|e| e.borrow_mut().create_material(&folder, &name));
     match res {
@@ -820,32 +778,6 @@ pub fn editor_create_scene(folder: String, name: String) -> i32 {
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_move_asset(uid_str: String, new_rel_path: String) -> i32 {
-    let res = AssetUid::parse(&uid_str)
-        .and_then(|uid| EDITOR.with(|e| e.borrow_mut().move_asset(uid, &new_rel_path)));
-    match res {
-        Ok(pkg) => {
-            runtime::output(pkg.into_bytes());
-            0
-        }
-        Err(err) => runtime::result(Err(err)),
-    }
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_delete_asset(uid_str: String, force: bool) -> i32 {
-    let res = AssetUid::parse(&uid_str)
-        .and_then(|uid| EDITOR.with(|e| e.borrow_mut().delete_asset(uid, force)));
-    match res {
-        Ok(refs) => {
-            runtime::output(serde_json::to_vec(&refs).unwrap_or_default());
-            0
-        }
-        Err(err) => runtime::result(Err(err)),
-    }
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_get_material(uid_str: String) -> i32 {
     let res = AssetUid::parse(&uid_str)
         .and_then(|uid| EDITOR.with(|e| asset_ops::read_material_toml(&e.borrow().project, uid)));
@@ -859,7 +791,7 @@ pub fn editor_get_material(uid_str: String) -> i32 {
 }
 
 /// Updates a `.material.toml` AND hot-swaps the cooked `MaterialAsset` in place inside `AssetStore`
-/// (zero entity dirties in World/RenderScene!).
+/// (zero entity dirties in World/RenderScene!), queueing any un-resident external textures for streaming.
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_update_material(uid_str: String) -> i32 {
     let bytes = runtime::input();
@@ -874,12 +806,11 @@ pub fn editor_update_material(uid_str: String) -> i32 {
             Ok::<_, Error>(c)
         })?;
         runtime::hot_swap_asset(uid, &cooked);
-        // Ensure only newly referenced or modified textures are cooked and uploaded to AssetStore.
         if let CookedAsset::Material(ref m) = cooked {
             let deps = m.dependencies();
-            let missing = EDITOR.with(|e| {
+            let (local_delta, pending_remote) = EDITOR.with(|e| {
                 LOADED_ASSET_KEYS.with(|keys| {
-                    asset_ops::cook_closure_delta(
+                    asset_ops::cook_closure_streaming(
                         &mut e.borrow_mut().project,
                         &deps,
                         CookPlatform::Web,
@@ -887,114 +818,110 @@ pub fn editor_update_material(uid_str: String) -> i32 {
                     )
                 })
             })?;
-            for (dep, c) in missing {
+            for (dep, c) in local_delta {
                 runtime::hot_swap_asset(dep, &c);
             }
+            enqueue_pending_remote(&pending_remote);
         }
         Ok(())
     })();
     runtime::result(res)
 }
 
+/// Validates and serializes a texture's updated `.meta` TOML without mutating in-memory state
+/// until the backend confirms `PUT /api/project/files`. Outputs `{ path, content }`.
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_inspect_texture(uid_str: String, platform_str: String, mip_level: u32) -> i32 {
-    let platform = parse_platform(&platform_str);
-    let res = AssetUid::parse(&uid_str).and_then(|uid| {
-        EDITOR.with(|e| {
-            asset_ops::inspect_texture(
-                &mut e.borrow_mut().project,
-                uid,
-                platform,
-                mip_level as usize,
-            )
-        })
-    });
-    match res {
-        Ok(insp) => {
-            runtime::output(serde_json::to_vec(&insp).unwrap_or_default());
-            0
-        }
-        Err(err) => runtime::result(Err(err)),
-    }
-}
-
-/// Updates a texture's `.meta` compression/sampler rules, triggers Lazy Re-cook, and hot-swaps the
-/// GPU texture in place inside `AssetStore`.
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_update_texture_meta(uid_str: String, platform_str: String) -> i32 {
+pub fn editor_prepare_texture_meta_write(uid_str: String) -> i32 {
     let bytes = runtime::input();
-    let platform = parse_platform(&platform_str);
-    let res = (|| -> Result<()> {
+    let res = (|| -> Result<Vec<u8>> {
         let uid = AssetUid::parse(&uid_str)?;
-        let meta: TextureMeta = serde_json::from_slice(&bytes)
+        let tex_meta: TextureMeta = serde_json::from_slice(&bytes)
             .map_err(|e| Error(format!("invalid texture meta JSON: {e}")))?;
-        let cooked = EDITOR.with(|e| {
-            let mut ed = e.borrow_mut();
-            let c = ed.update_texture_meta(uid, meta, platform)?;
-            if platform == CookPlatform::Web {
-                record_loaded_asset(&ed.project, uid);
-            }
-            Ok::<_, Error>(c)
+        tex_meta.validate()?;
+        let (path, content) = EDITOR.with(|e| -> Result<(String, String)> {
+            let proj = &e.borrow().project;
+            let rec = proj
+                .registry
+                .get(uid)
+                .ok_or_else(|| Error("texture not found".into()))?;
+            let meta_path = rec
+                .meta_file
+                .clone()
+                .ok_or_else(|| Error("texture has no .meta file".into()))?;
+            let existing = proj
+                .files
+                .get(&meta_path)
+                .ok_or_else(|| Error(format!("missing meta file {meta_path}")))?;
+            let mut meta = AssetMeta::parse(&meta_path, existing)?;
+            ensure(meta.kind == MetaKind::Texture, "asset is not a texture")?;
+            meta.texture = Some(tex_meta);
+            let out_bytes = meta.to_toml_bytes()?;
+            let content = String::from_utf8(out_bytes)
+                .map_err(|_| Error("non-UTF8 texture meta".into()))?;
+            Ok((meta_path, content))
         })?;
-        if platform == CookPlatform::Web {
-            runtime::hot_swap_asset(uid, &cooked);
-        } else if LOADED_ASSET_KEYS.with(|keys| keys.borrow().contains_key(&uid)) {
-            // A type or common setting edited in PC/Android preview can also
-            // change the Web texture used by the live scene.
-            sync_main_preview()?;
-        }
-        Ok(())
+        Ok(serde_json::to_vec(&serde_json::json!({ "path": path, "content": content }))
+            .unwrap_or_default())
     })();
-    runtime::result(res)
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_inspect_model(uid_str: String) -> i32 {
-    let res = AssetUid::parse(&uid_str).and_then(|uid| {
-        EDITOR
-            .with(|e| asset_ops::inspect_model(&mut e.borrow_mut().project, uid, CookPlatform::Web))
-    });
     match res {
-        Ok(insp) => {
-            runtime::output(serde_json::to_vec(&insp).unwrap_or_default());
+        Ok(out) => {
+            runtime::output(out);
             0
         }
         Err(err) => runtime::result(Err(err)),
     }
 }
 
+/// Validates and serializes a model's updated `.meta` TOML for material slot overrides without
+/// mutating in-memory state until the backend confirms `PUT /api/project/files`.
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_override_model_slot(model_uid: String, slot_key: String, mat_uid: String) -> i32 {
-    let res = (|| -> Result<()> {
+pub fn editor_prepare_model_slot_write(
+    model_uid: String,
+    slot_key: String,
+    mat_uid: String,
+) -> i32 {
+    let res = (|| -> Result<Vec<u8>> {
         let muid = AssetUid::parse(&model_uid)?;
         let mat = if mat_uid.is_empty() {
             None
         } else {
             Some(AssetUid::parse(&mat_uid)?)
         };
-        let cooked = EDITOR.with(|e| {
-            let mut ed = e.borrow_mut();
-            let c = ed.override_model_slot(muid, &slot_key, mat, CookPlatform::Web)?;
-            record_loaded_asset(&ed.project, muid);
-            Ok::<_, Error>(c)
+        let (path, content) = EDITOR.with(|e| -> Result<(String, String)> {
+            let proj = &e.borrow().project;
+            let rec = proj
+                .registry
+                .get(muid)
+                .ok_or_else(|| Error("model not found".into()))?;
+            let meta_path = rec
+                .meta_file
+                .clone()
+                .ok_or_else(|| Error("model has no .meta file".into()))?;
+            let existing = proj
+                .files
+                .get(&meta_path)
+                .ok_or_else(|| Error(format!("missing meta file {meta_path}")))?;
+            let mut meta = AssetMeta::parse(&meta_path, existing)?;
+            let model_meta = meta
+                .model
+                .as_mut()
+                .ok_or_else(|| Error("missing [model] section".into()))?;
+            if let Some(u) = mat {
+                model_meta.material_overrides.insert(slot_key, u);
+            } else {
+                model_meta.material_overrides.remove(&slot_key);
+            }
+            let out_bytes = meta.to_toml_bytes()?;
+            let content = String::from_utf8(out_bytes)
+                .map_err(|_| Error("non-UTF8 model meta".into()))?;
+            Ok((meta_path, content))
         })?;
-        runtime::hot_swap_asset(muid, &cooked);
-        Ok(())
+        Ok(serde_json::to_vec(&serde_json::json!({ "path": path, "content": content }))
+            .unwrap_or_default())
     })();
-    runtime::result(res)
-}
-
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn editor_extract_model_sub(model_uid: String, sub_name: String, folder: String) -> i32 {
-    let res = AssetUid::parse(&model_uid).and_then(|muid| {
-        EDITOR.with(|e| {
-            e.borrow_mut()
-                .extract_model_sub_asset(muid, &sub_name, &folder)
-        })
-    });
     match res {
-        Ok(uid) => {
-            runtime::output(uid.to_canonical().into_bytes());
+        Ok(out) => {
+            runtime::output(out);
             0
         }
         Err(err) => runtime::result(Err(err)),
@@ -1002,7 +929,7 @@ pub fn editor_extract_model_sub(model_uid: String, sub_name: String, folder: Str
 }
 
 /// Switches the shared WebGPU viewport to Main Scene (`kind = "scene"`), Model Preview (`"model"`),
-/// or Material Preview (`"material"`).
+/// or Material Preview (`"material"`), queueing any un-resident external cooked assets for streaming.
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_activate_preview(
     kind: String,
@@ -1024,17 +951,21 @@ pub fn editor_activate_preview(
                 if let Some(a) = anim_uid {
                     roots.push(a);
                 }
-                let batch = EDITOR.with(|e| -> Result<Vec<(AssetUid, Arc<CookedAsset>)>> {
-                    let map = LOADED_ASSET_KEYS.with(|keys| {
-                        asset_ops::cook_closure_delta(
+                let (batch, pending_remote) = EDITOR.with(|e| -> Result<_> {
+                    let (map, pending) = LOADED_ASSET_KEYS.with(|keys| {
+                        asset_ops::cook_closure_streaming(
                             &mut e.borrow_mut().project,
                             &roots,
                             CookPlatform::Web,
                             &mut keys.borrow_mut(),
                         )
                     })?;
-                    Ok(map.into_iter().map(|(u, a)| (u, Arc::new(a))).collect())
+                    Ok((
+                        map.into_iter().map(|(u, a)| (u, Arc::new(a))).collect::<Vec<_>>(),
+                        pending,
+                    ))
                 })?;
+                enqueue_pending_remote(&pending_remote);
                 let preview = build_asset_preview_scene(uid, None, anim_uid);
                 runtime::preview_scene(WORLD_MODEL_PREVIEW, &preview, &batch, None)
             }
@@ -1045,17 +976,21 @@ pub fn editor_activate_preview(
                 } else {
                     builtin_uids::sphere_mesh()
                 };
-                let batch = EDITOR.with(|e| -> Result<Vec<(AssetUid, Arc<CookedAsset>)>> {
-                    let map = LOADED_ASSET_KEYS.with(|keys| {
-                        asset_ops::cook_closure_delta(
+                let (batch, pending_remote) = EDITOR.with(|e| -> Result<_> {
+                    let (map, pending) = LOADED_ASSET_KEYS.with(|keys| {
+                        asset_ops::cook_closure_streaming(
                             &mut e.borrow_mut().project,
                             &[mat_uid],
                             CookPlatform::Web,
                             &mut keys.borrow_mut(),
                         )
                     })?;
-                    Ok(map.into_iter().map(|(u, a)| (u, Arc::new(a))).collect())
+                    Ok((
+                        map.into_iter().map(|(u, a)| (u, Arc::new(a))).collect::<Vec<_>>(),
+                        pending,
+                    ))
                 })?;
+                enqueue_pending_remote(&pending_remote);
                 let preview = build_asset_preview_scene(mesh_uid, Some(mat_uid), None);
                 runtime::preview_scene(WORLD_MATERIAL_PREVIEW, &preview, &batch, None)
             }
@@ -1191,13 +1126,5 @@ fn build_asset_preview_scene(
                 }),
             },
         ],
-    }
-}
-
-fn parse_platform(s: &str) -> CookPlatform {
-    match s {
-        "pc" => CookPlatform::Pc,
-        "android" => CookPlatform::Android,
-        _ => CookPlatform::Web,
     }
 }

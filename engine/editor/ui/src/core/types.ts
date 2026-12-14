@@ -201,12 +201,23 @@ export interface TextureInspection {
   height: number;
   mip_count: number;
   cooked_format: string;
+  effective_format: string;
+  is_override: boolean;
+  platform_defaults: Record<string, string>;
   compressed_bytes: number;
   meta: TextureMetaData;
   preview_mip: number;
   preview_width: number;
   preview_height: number;
   preview_rgba: number[];
+}
+
+export interface StreamProgress {
+  queued: number;
+  loading: number;
+  loaded: number;
+  failed: number;
+  settled: boolean;
 }
 
 export interface ModelSubAssetInfo {
@@ -249,8 +260,6 @@ export interface EditorTab {
 }
 
 export type ExportPlatform = "web" | "dx12" | "vulkan" | "android";
-
-export type ThumbnailIndexMap = Record<string, { hash: string; path: string }>;
 
 export const KIND_STYLE: Record<string, { color: string; label: string }> = {
   Scene: { color: "#60a5fa", label: "Scene" },

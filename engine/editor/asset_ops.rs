@@ -5,7 +5,7 @@ use falx_build::{
     import_gltf::import_gltf,
     meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta},
     project::{AnimationToml, MaterialToml, SceneToml},
-    registry::find_referencers,
+    registry::{AssetRecord, find_referencers, source_to_package_path},
 };
 use falx_runtime::{
     fileloader::{
@@ -13,7 +13,11 @@ use falx_runtime::{
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     filesystem::validate_path,
-    foundation::{Error, Result, ensure},
+    foundation::{
+        Error, Result,
+        binary::{hex_encode, sha256},
+        ensure,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -138,8 +142,22 @@ pub fn create_material_asset(
         occlusion_texture: None,
         emissive_texture: None,
     };
-    project.files.insert(rel, mat.to_toml_bytes()?);
-    project.rescan()?;
+    let bytes = mat.to_toml_bytes()?;
+    let source_hash = hex_encode(&sha256(&bytes)[..16]);
+    let package_path = source_to_package_path(&rel, ".material.toml")?;
+    project.set_file(rel.clone(), bytes);
+    project.registry.insert(AssetRecord {
+        uid,
+        package_path,
+        kind: ResourceKind::Material,
+        source_file: rel,
+        meta_file: None,
+        sub_name: None,
+        sub_index: None,
+        source_hash,
+        is_builtin: false,
+    })?;
+    project.refresh_registry_file()?;
     Ok(uid)
 }
 
@@ -161,8 +179,22 @@ pub fn create_scene_asset(
         name: name.to_owned(),
         entities: Vec::new(),
     };
-    project.files.insert(rel, scene.to_toml_bytes()?);
-    project.rescan()?;
+    let bytes = scene.to_toml_bytes()?;
+    let source_hash = hex_encode(&sha256(&bytes)[..16]);
+    let package_path = source_to_package_path(&rel, ".scene.toml")?;
+    project.set_file(rel.clone(), bytes);
+    project.registry.insert(AssetRecord {
+        uid,
+        package_path,
+        kind: ResourceKind::Scene,
+        source_file: rel,
+        meta_file: None,
+        sub_name: None,
+        sub_index: None,
+        source_hash,
+        is_builtin: false,
+    })?;
+    project.refresh_registry_file()?;
     Ok(uid)
 }
 
@@ -256,6 +288,76 @@ pub fn update_material_asset(
     let cooked = updated.to_cooked()?;
     project.update_native_asset_file(uid, rec.source_file, updated.to_toml_bytes()?)?;
     Ok(CookedAsset::Material(cooked))
+}
+
+/// Updates a texture's `.meta` in memory and returns `(meta_rel_path, toml_content)` for
+/// immediate backend persistence without requiring raw image bytes in Wasm memory.
+pub fn prepare_texture_meta_write(
+    project: &mut DirectoryProject,
+    uid: AssetUid,
+    updated_tex_meta: TextureMeta,
+) -> Result<(String, String)> {
+    let rec = project
+        .registry
+        .get(uid)
+        .ok_or_else(|| Error("texture not found".into()))?
+        .clone();
+    let meta_path = rec
+        .meta_file
+        .clone()
+        .ok_or_else(|| Error("texture has no .meta file".into()))?;
+    let existing = project
+        .files
+        .get(&meta_path)
+        .ok_or_else(|| Error(format!("missing meta file {meta_path}")))?;
+    let mut meta = AssetMeta::parse(&meta_path, existing)?;
+    ensure(meta.kind == MetaKind::Texture, "asset is not a texture")?;
+    meta.texture = Some(updated_tex_meta);
+    let bytes = meta.to_toml_bytes()?;
+    let content = String::from_utf8(bytes.clone())
+        .map_err(|_| Error("non-UTF8 texture meta".into()))?;
+    project.set_file(meta_path.clone(), bytes);
+    Ok((meta_path, content))
+}
+
+/// Updates a model's `.meta` material slot override in memory and returns `(meta_rel_path, toml_content)`
+/// for immediate backend persistence without requiring raw `.glb`/`.gltf` bytes in Wasm memory.
+pub fn prepare_model_slot_write(
+    project: &mut DirectoryProject,
+    model_uid: AssetUid,
+    slot_key: &str,
+    material_uid: Option<AssetUid>,
+) -> Result<(String, String)> {
+    let rec = project
+        .registry
+        .get(model_uid)
+        .ok_or_else(|| Error("model not found".into()))?
+        .clone();
+    let meta_path = rec
+        .meta_file
+        .clone()
+        .ok_or_else(|| Error("model has no .meta file".into()))?;
+    let existing = project
+        .files
+        .get(&meta_path)
+        .ok_or_else(|| Error(format!("missing meta file {meta_path}")))?;
+    let mut meta = AssetMeta::parse(&meta_path, existing)?;
+    let model_meta = meta
+        .model
+        .as_mut()
+        .ok_or_else(|| Error("missing [model] section".into()))?;
+    if let Some(muid) = material_uid {
+        model_meta
+            .material_overrides
+            .insert(slot_key.to_owned(), muid);
+    } else {
+        model_meta.material_overrides.remove(slot_key);
+    }
+    let bytes = meta.to_toml_bytes()?;
+    let content = String::from_utf8(bytes.clone())
+        .map_err(|_| Error("non-UTF8 model meta".into()))?;
+    project.set_file(meta_path.clone(), bytes);
+    Ok((meta_path, content))
 }
 
 /// Updates a texture's `.meta` (including per-platform compression rules) and lazily re-cooks for `platform`.
@@ -623,6 +725,142 @@ pub fn cook_preview_delta(
         delta.insert(uid, cooked);
     }
     Ok(delta)
+}
+
+fn can_cook_locally(project: &DirectoryProject, rec: &AssetRecord) -> bool {
+    if rec.is_builtin {
+        return true;
+    }
+    if !project.files.contains_key(&rec.source_file) {
+        return false;
+    }
+    if let Some(meta_path) = &rec.meta_file
+        && !project.files.contains_key(meta_path)
+    {
+        return false;
+    }
+    true
+}
+
+/// Streaming variant of `cook_closure_delta` for lightweight bootstrap projects where raw
+/// external binary sources (`.png`/`.jpg`/`.hdr`/`.glb`/`.gltf`) live exclusively on the backend.
+/// Locally cooks builtins and in-memory native TOML assets, and returns all un-resident external
+/// asset UIDs that must be streamed asynchronously from `/.falx/cache/<platform>/<uid>.fcook`.
+pub fn cook_closure_streaming(
+    project: &mut DirectoryProject,
+    roots: &[AssetUid],
+    platform: CookPlatform,
+    loaded_keys: &mut BTreeMap<AssetUid, String>,
+) -> Result<(BTreeMap<AssetUid, CookedAsset>, Vec<AssetUid>)> {
+    let mut queue: Vec<AssetUid> = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+
+    let stale: Vec<AssetUid> = loaded_keys
+        .iter()
+        .filter_map(|(&uid, loaded_key)| {
+            let cur = asset_residency_key(project, uid);
+            match cur {
+                Some(ref k) if k == loaded_key => None,
+                Some(_) => Some(uid),
+                None => None,
+            }
+        })
+        .collect();
+    for uid in stale {
+        loaded_keys.remove(&uid);
+        queue.push(uid);
+    }
+    for &root in roots {
+        queue.push(root);
+    }
+
+    let mut delta = BTreeMap::new();
+    let mut pending_remote = Vec::new();
+    let mut pending_seen = std::collections::BTreeSet::new();
+
+    while let Some(uid) = queue.pop() {
+        if !visited.insert(uid) {
+            continue;
+        }
+        let Some(rec) = project.registry.get(uid).cloned() else {
+            continue;
+        };
+        if rec.kind == ResourceKind::ShaderLibrary {
+            continue;
+        }
+        let Some(cur_key) = asset_residency_key(project, uid) else {
+            continue;
+        };
+        if loaded_keys.get(&uid) == Some(&cur_key) {
+            continue;
+        }
+        if !can_cook_locally(project, &rec) {
+            if pending_seen.insert(uid) {
+                pending_remote.push(uid);
+            }
+            continue;
+        }
+        let cooked = {
+            let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
+            cooker.cook_uid(uid, platform)?
+        };
+        for dep in cooked.dependencies() {
+            if !visited.contains(&dep) {
+                queue.push(dep);
+            }
+        }
+        loaded_keys.insert(uid, cur_key);
+        delta.insert(uid, cooked);
+    }
+
+    Ok((delta, pending_remote))
+}
+
+/// Cooks the active `SceneAsset` from its TOML plus locally-cookable native/builtin delta,
+/// returning external dependency UIDs to stream asynchronously from backend `.fcook` cache.
+pub fn cook_active_scene_streaming(
+    project: &mut DirectoryProject,
+    platform: CookPlatform,
+    loaded_keys: &mut BTreeMap<AssetUid, String>,
+) -> Result<(
+    falx_runtime::fileloader::cooked::SceneAsset,
+    BTreeMap<AssetUid, CookedAsset>,
+    Vec<AssetUid>,
+)> {
+    let scene = project.active_scene_toml()?.to_cooked()?;
+    let roots = CookedAsset::Scene(scene.clone()).dependencies();
+    let (delta, pending_remote) = cook_closure_streaming(project, &roots, platform, loaded_keys)?;
+    Ok((scene, delta, pending_remote))
+}
+
+/// Decodes a streamed `.fcook` asset via `CookedAsset::decode_auto`, records its residency key,
+/// and returns all un-resident non-shader transitive dependency UIDs referenced by the asset.
+pub fn decode_cooked_asset_for_project(
+    project: &DirectoryProject,
+    uid: AssetUid,
+    bytes: &[u8],
+    loaded_keys: &mut BTreeMap<AssetUid, String>,
+) -> Result<(CookedAsset, Vec<AssetUid>)> {
+    let cooked = CookedAsset::decode_auto(bytes)?;
+    if let Some(key) = asset_residency_key(project, uid) {
+        loaded_keys.insert(uid, key);
+    }
+    let mut deps = Vec::new();
+    for dep in cooked.dependencies() {
+        let Some(rec) = project.registry.get(dep) else {
+            continue;
+        };
+        if rec.kind == ResourceKind::ShaderLibrary {
+            continue;
+        }
+        if let Some(key) = asset_residency_key(project, dep)
+            && loaded_keys.get(&dep) == Some(&key)
+        {
+            continue;
+        }
+        deps.push(dep);
+    }
+    Ok((cooked, deps))
 }
 
 /// Cooks the active `SceneAsset` directly from its TOML and incrementally cooks ONLY missing or

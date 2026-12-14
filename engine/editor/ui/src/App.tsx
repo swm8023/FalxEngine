@@ -17,13 +17,12 @@ registerDefaultPanels();
 
 export const App: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const zipInputRef = useRef<HTMLInputElement | null>(null);
   const [thumbStat, setThumbStat] = useState("Thumbnails: .falx/thumbnails");
 
   useEffect(() => {
     const updateStats = () => {
       const st = thumbnailPipeline.getStats();
-      setThumbStat(`Thumbnails: .falx (${st.hits} hit / ${st.generated} gen)`);
+      setThumbStat(`Thumbnails: .falx (${st.loaded} cached)`);
     };
     updateStats();
     return thumbnailPipeline.subscribe(updateStats);
@@ -122,9 +121,12 @@ export const App: React.FC = () => {
       run: async () => {
         const st = useEditorStore.getState();
         if (!st.bridge) return;
+        if (st.isReadOnly) {
+          useConsoleStore.getState().push("当前工程处于只读模式，无法保存", "warn");
+          return;
+        }
         try {
           await st.bridge.saveProject();
-          void thumbnailPipeline.flushPendingToDisk(st.bridge);
           st.syncFromBridge();
           useConsoleStore.getState().push("工程已保存", "info");
         } catch (err) {
@@ -175,36 +177,12 @@ export const App: React.FC = () => {
   return (
     <>
       <WorkbenchShell
-        header={<HeaderBar onOpenZipTrigger={() => zipInputRef.current?.click()} />}
+        header={<HeaderBar />}
         centerStage={<ViewportStage canvasRef={canvasRef} />}
         thumbnailStatsLabel={thumbStat}
       />
-
       <ProjectDialogs />
       <ContextMenuOverlay />
-
-      <input
-        ref={zipInputRef}
-        id="project-zip-input"
-        type="file"
-        accept=".zip"
-        hidden
-        onChange={async (ev) => {
-          const file = ev.target.files?.[0];
-          ev.target.value = "";
-          if (!file) return;
-          const st = useEditorStore.getState();
-          if (!st.bridge) return;
-          try {
-            await st.bridge.openZip(await file.arrayBuffer(), file.name);
-            thumbnailPipeline.resetForProject();
-            st.resetForNewProject();
-            useConsoleStore.getState().push(`已导入工程归档 ${file.name}`, "info");
-          } catch (err) {
-            useConsoleStore.getState().push((err as Error).message, "error");
-          }
-        }}
-      />
     </>
   );
 };

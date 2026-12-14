@@ -155,7 +155,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     !useViewState.getState().flying &&
     !immersive() &&
     editor().activeTabId === "scene" &&
-    !editor().loadingProject;
+    editor().ready;
   const query = (p: Point) => {
     if (!tools().clean) for (const [id, m] of markers) if (distance(p, m) <= 11) return id;
     return bridge.pick!((p[0] * 2) / canvas.clientWidth - 1, 1 - (p[1] * 2) / canvas.clientHeight, aspect());

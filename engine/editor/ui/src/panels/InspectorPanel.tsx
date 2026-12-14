@@ -324,11 +324,18 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
 
   useEffect(() => {
     if (!bridge) return;
-    try {
-      setInfo(bridge.inspectModel(uid));
-    } catch (err) {
-      pushLog((err as Error).message, "error");
-    }
+    let active = true;
+    void bridge
+      .inspectModel(uid)
+      .then((insp) => {
+        if (active) setInfo(insp);
+      })
+      .catch((err) => {
+        if (active) pushLog((err as Error).message, "error");
+      });
+    return () => {
+      active = false;
+    };
   }, [bridge, uid, stateVersion, pushLog]);
 
   if (!info) return <div className="empty-state">无法加载模型元数据</div>;
@@ -359,13 +366,16 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
               value={slot.current_material || ""}
               onChange={(e) => {
                 if (!bridge) return;
-                try {
-                  bridge.overrideModelSlot(uid, slot.slot_key, e.target.value);
-                  pushLog("已重定向模型材质槽并原地热更新", "info");
-                  syncFromBridge();
-                } catch (err) {
-                  pushLog((err as Error).message, "error");
-                }
+                const val = e.target.value;
+                void (async () => {
+                  try {
+                    await bridge.overrideModelSlot(uid, slot.slot_key, val);
+                    pushLog("已重定向模型材质槽并触发后端重压热更新", "info");
+                    syncFromBridge();
+                  } catch (err) {
+                    pushLog((err as Error).message, "error");
+                  }
+                })();
               }}
             >
               <option value="">使用默认材质</option>
@@ -397,13 +407,15 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
                   className="btn xs"
                   onClick={() => {
                     if (!bridge) return;
-                    try {
-                      bridge.extractModelSub(uid, sub.sub_name, "assets/extracted");
-                      pushLog(`已提取子资产 ${sub.sub_name} 到 assets/extracted/`, "info");
-                      syncFromBridge();
-                    } catch (err) {
-                      pushLog((err as Error).message, "error");
-                    }
+                    void (async () => {
+                      try {
+                        await bridge.extractModelSub(uid, sub.sub_name, "assets/extracted");
+                        pushLog(`已提取子资产 ${sub.sub_name} 到 assets/extracted/`, "info");
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    })();
                   }}
                 >
                   提取
@@ -418,7 +430,7 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
 };
 
 const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
-  const { bridge, syncFromBridge } = useEditorStore();
+  const { bridge, isReadOnly, syncFromBridge } = useEditorStore();
   const pushLog = useConsoleStore((s) => s.push);
   const { inspection, platform, bumpRevision } = useTextureEditorStore();
   const [draft, setDraft] = useState<TextureMetaData | null>(null);
@@ -443,10 +455,10 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
     update({ platforms: Object.keys(platforms).length ? platforms : undefined });
   };
   const validFormat = (f: string) => !(/^bc[45]_/.test(f) && (space === "srgb" || meta.detail_from_height));
-  const incompatible = texturePlatforms.some(p => !validFormat(format(p)));
-  const applyMeta = () => {
-    if (!bridge) return;
-    const nextMeta = { ...meta };
+  const incompatible = texturePlatforms.some((p) => !validFormat(format(p)));
+  const applyMeta = async () => {
+    if (!bridge || isReadOnly) return;
+    const nextMeta: TextureMetaData = { ...meta };
     if (meta.platforms) {
       nextMeta.platforms = { ...meta.platforms };
       for (const p of texturePlatforms) {
@@ -455,7 +467,7 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
       }
     }
     try {
-      bridge.updateTextureMeta(uid, platform, nextMeta);
+      await bridge.updateTextureMeta(uid, platform, nextMeta);
       setDraft(null);
       pushLog(`已更新贴图 .meta 并触发 ${platform} 平台 Lazy Re-cook`, "info");
       bumpRevision();
@@ -467,17 +479,39 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
 
   return (
     <div id="tex-meta-form" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <PropCard
+        title="当前生效格式"
+        badge={inspection.is_override ? "显式覆写" : "平台默认"}
+      >
+        <div className="field-grid">
+          <span className="field-label">查看平台</span>
+          <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>{platform.toUpperCase()}</span>
+        </div>
+        <div className="field-grid">
+          <span className="field-label">生效格式</span>
+          <span id="tm-effective-format" style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--ok)" }}>
+            {inspection.effective_format || inspection.cooked_format}
+          </span>
+        </div>
+        <div className="field-grid">
+          <span className="field-label">规则来源</span>
+          <span id="tm-rule-source" style={{ fontSize: 11, color: inspection.is_override ? "#fbbf24" : "#93c5fd" }}>
+            {inspection.is_override ? "显式覆写 (.meta)" : "继承平台默认（未写入 .meta）"}
+          </span>
+        </div>
+      </PropCard>
+
       <PropCard title="贴图导入设置" badge=".meta">
         <label className="field-grid">
           <span className="field-label">贴图类型</span>
-          <select id="tm-type" value={meta.texture_type} onChange={e => changeType(e.target.value as TextureType)}>
+          <select id="tm-type" disabled={isReadOnly} value={meta.texture_type} onChange={(e) => changeType(e.target.value as TextureType)}>
             {Object.entries(textureTypes).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
           </select>
         </label>
         <label className="field-grid">
           <span className="field-label">色彩空间</span>
-          <select id="tm-cs" disabled={meta.detail_from_height} value={meta.color_space ?? ""}
-            onChange={e => update({ color_space: (e.target.value || undefined) as TextureMetaData["color_space"] })}>
+          <select id="tm-cs" disabled={isReadOnly || meta.detail_from_height} value={meta.color_space ?? ""}
+            onChange={(e) => update({ color_space: (e.target.value || undefined) as TextureMetaData["color_space"] })}>
             {!custom && <option value="">Default ({defaultSpace === "srgb" ? "sRGB" : "Linear"})</option>}
             <option value="srgb">sRGB</option>
             <option value="linear">Linear</option>
@@ -485,8 +519,8 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
         </label>
         <label className="field-grid">
           <span className="field-label">生成 Mipmap</span>
-          <select id="tm-mips" value={meta.generate_mips?.toString() ?? ""}
-            onChange={e => update({ generate_mips: e.target.value ? e.target.value === "true" : undefined })}>
+          <select id="tm-mips" disabled={isReadOnly} value={meta.generate_mips?.toString() ?? ""}
+            onChange={(e) => update({ generate_mips: e.target.value ? e.target.value === "true" : undefined })}>
             {!custom && <option value="">Default ({defaults.generate_mips ? "开" : "关"})</option>}
             <option value="true">开</option>
             <option value="false">关</option>
@@ -494,42 +528,43 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
         </label>
         <label className="field-grid" title="留空继承默认尺寸，0 表示不限制">
           <span className="field-label">最大尺寸</span>
-          <input id="tm-max" type="number" min={0} step={1} value={meta.max_size ?? ""}
+          <input id="tm-max" type="number" min={0} step={1} disabled={isReadOnly} value={meta.max_size ?? ""}
             placeholder={custom ? "请输入尺寸" : "Default (" + defaults.max_size + ")"}
-            onChange={e => update({ max_size: e.target.value === "" ? undefined : Number(e.target.value) })} />
+            onChange={(e) => update({ max_size: e.target.value === "" ? undefined : Number(e.target.value) })} />
         </label>
         <label className="field-grid" title="将高度图打包为线性 RGB 细节贴图">
           <span className="field-label">高度转细节</span>
-          <input id="tm-detail" type="checkbox" checked={!!meta.detail_from_height}
-            onChange={e => update({ detail_from_height: e.target.checked,
+          <input id="tm-detail" type="checkbox" disabled={isReadOnly} checked={!!meta.detail_from_height}
+            onChange={(e) => update({ detail_from_height: e.target.checked,
               color_space: e.target.checked && (custom || meta.color_space) ? "linear" : meta.color_space })} />
         </label>
       </PropCard>
       <PropCard title="平台压缩格式" badge={custom ? "Custom" : "Default 可继承"}>
-        {texturePlatforms.map(p => {
+        {texturePlatforms.map((p) => {
           const rule = meta.platforms?.[p];
-          const allowed = TEXTURE_FORMATS.filter(f => f === align(f) && validFormat(f));
+          const allowed = TEXTURE_FORMATS.filter((f) => f === align(f) && validFormat(f));
           return <label className="field-grid" key={p}>
             <span className="field-label">{p === "pc" ? "PC" : p === "web" ? "Web" : "Android"}</span>
-            <select id={"tm-" + p} value={rule?.format ? format(p) : ""} title={format(p)}
-              onChange={e => changeFormat(p, e.target.value)}>
+            <select id={"tm-" + p} disabled={isReadOnly} value={rule?.format ? format(p) : ""} title={format(p)}
+              onChange={(e) => changeFormat(p, e.target.value)}>
               {!custom && <option value="">Default ({defaultFormat(p).split("_")[0].toUpperCase()})</option>}
               {rule?.format && !validFormat(format(p)) && <option disabled value={format(p)}>{format(p)} · 不兼容</option>}
-              {allowed.map(f => <option key={f} value={f}>{f}</option>)}
+              {allowed.map((f) => <option key={f} value={f}>{f}</option>)}
             </select>
           </label>;
         })}
         {incompatible && <small role="alert">BC4 / BC5 仅支持线性数据，不能用于高度转细节。请更换格式。</small>}
         <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
           <button type="button" className="btn" id="tm-reset"
+            disabled={isReadOnly}
             title="清除覆盖并恢复类型默认值，Custom 恢复为 Color"
             onClick={() => setDraft({ texture_type: custom ? "color" : meta.texture_type, sampler: meta.sampler })}>
             恢复默认
           </button>
           <button id="tm-apply" type="button" className="btn primary" style={{ flex: 1 }}
-            disabled={incompatible || (custom && meta.max_size == null) ||
+            disabled={isReadOnly || incompatible || (custom && meta.max_size == null) ||
               (meta.max_size != null && (!Number.isInteger(meta.max_size) || meta.max_size < 0 || meta.max_size > 0xffffffff))}
-            onClick={applyMeta}>应用</button>
+            onClick={() => void applyMeta()}>应用</button>
         </div>
       </PropCard>
     </div>
@@ -1136,13 +1171,15 @@ export const InspectorPanel: React.FC = () => {
                         if (!bridge) return;
                         const next = window.prompt("输入新的工程相对路径 (assets/...)", asset.sourceFile);
                         if (!next || next === asset.sourceFile) return;
-                        try {
-                          const newPkg = bridge.moveAsset(asset.uid, next);
-                          pushLog(`已移动资产至 ${newPkg}（UID 引用保持不断链）`, "info");
-                          syncFromBridge();
-                        } catch (err) {
-                          pushLog((err as Error).message, "error");
-                        }
+                        void (async () => {
+                          try {
+                            const newPkg = await bridge.moveAsset(asset.uid, next);
+                            pushLog(`已移动资产至 ${newPkg}（UID 引用保持不断链）`, "info");
+                            syncFromBridge();
+                          } catch (err) {
+                            pushLog((err as Error).message, "error");
+                          }
+                        })();
                       }}
                     >
                       移动/重命名
@@ -1153,18 +1190,20 @@ export const InspectorPanel: React.FC = () => {
                       className="btn danger"
                       onClick={() => {
                         if (!bridge) return;
-                        try {
-                          const refs = bridge.deleteAsset(asset.uid, false);
-                          if (refs.length > 0) {
-                            if (!window.confirm(`该资产被 ${refs.join(", ")} 引用，确认强制删除？`)) return;
-                            bridge.deleteAsset(asset.uid, true);
+                        void (async () => {
+                          try {
+                            const refs = await bridge.deleteAsset(asset.uid, false);
+                            if (refs.length > 0) {
+                              if (!window.confirm(`该资产被 ${refs.join(", ")} 引用，确认强制删除？`)) return;
+                              await bridge.deleteAsset(asset.uid, true);
+                            }
+                            selectAsset(null);
+                            pushLog(`已删除资产 ${asset.packagePath}`, "info");
+                            syncFromBridge();
+                          } catch (err) {
+                            pushLog((err as Error).message, "error");
                           }
-                          selectAsset(null);
-                          pushLog(`已删除资产 ${asset.packagePath}`, "info");
-                          syncFromBridge();
-                        } catch (err) {
-                          pushLog((err as Error).message, "error");
-                        }
+                        })();
                       }}
                     >
                       删除资产

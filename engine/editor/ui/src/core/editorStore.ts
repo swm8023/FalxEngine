@@ -1,6 +1,13 @@
 import { create } from "zustand";
 import type { EngineBridge } from "./engineBridge";
-import { EMPTY_POST_PROCESS, type AssetRecord, type EditorStateSnapshot, type EditorTab } from "./types";
+import { EMPTY_STREAM_PROGRESS } from "./projectStorage";
+import {
+  EMPTY_POST_PROCESS,
+  type AssetRecord,
+  type EditorStateSnapshot,
+  type EditorTab,
+  type StreamProgress,
+} from "./types";
 import { useConsoleStore } from "./consoleStore";
 import { useWorkbenchStore } from "./workbenchStore";
 
@@ -8,7 +15,8 @@ interface EditorStoreState {
   bridge: EngineBridge | null;
   ready: boolean;
   bootError: string | null;
-  loadingProject: string | null;
+  isReadOnly: boolean;
+  streamProgress: StreamProgress;
   snapshot: EditorStateSnapshot;
   storageLabel: string;
   backendLabel: string;
@@ -25,10 +33,6 @@ interface EditorStoreState {
   stateVersion: number;
   projectEpoch: number;
 
-  // Dialog states
-  newProjectDialogOpen: boolean;
-  httpDialogOpen: boolean;
-
   setBridge: (bridge: EngineBridge) => void;
   markReady: (ready: boolean, bootError?: string | null) => void;
   syncFromBridge: () => void;
@@ -43,14 +47,11 @@ interface EditorStoreState {
 
   setCurrentFolder: (folder: string) => void;
   addEmptyFolder: (folder: string) => void;
-  resetForNewProject: () => void;
-
-  setNewProjectDialogOpen: (open: boolean) => void;
-  setHttpDialogOpen: (open: boolean) => void;
+  resetForRescan: () => void;
 }
 
 const EMPTY_SNAPSHOT: EditorStateSnapshot = {
-  name: "MyGame",
+  name: "FalxProject",
   dirty: false,
   undo: false,
   redo: false,
@@ -76,9 +77,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   bridge: null,
   ready: false,
   bootError: null,
-  loadingProject: null,
+  isReadOnly: false,
+  streamProgress: EMPTY_STREAM_PROGRESS,
   snapshot: EMPTY_SNAPSHOT,
-  storageLabel: "OPFS / 内存",
+  storageLabel: "连接后端…",
   backendLabel: "WebGPU",
 
   selectedEntityId: null,
@@ -93,14 +95,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   stateVersion: 0,
   projectEpoch: 1,
 
-  newProjectDialogOpen: false,
-  httpDialogOpen: false,
-
   setBridge: (bridge) =>
     set({
       bridge,
       storageLabel: bridge.storageLabel,
       backendLabel: bridge.backendLabel,
+      isReadOnly: bridge.isReadOnly,
+      streamProgress: bridge.streamProgress,
     }),
 
   markReady: (ready, bootError = null) => set({ ready, bootError }),
@@ -120,6 +121,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         snapshot,
         storageLabel: bridge.storageLabel,
         backendLabel: bridge.backendLabel,
+        isReadOnly: bridge.isReadOnly,
+        streamProgress: bridge.streamProgress,
         selectedEntityId: entityExists ? s.selectedEntityId : null,
         selectedAssetUid: assetExists ? s.selectedAssetUid : null,
         stateVersion: s.stateVersion + 1,
@@ -167,7 +170,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         selectedEntityId: null,
       };
     });
-    // Ensure right inspector is open so asset editor properties are immediately visible
     const wb = useWorkbenchStore.getState();
     if (!wb.focusMode && (!wb.rightOpen || wb.rightPanel !== "inspector")) {
       wb.setRegionOpen("right", true);
@@ -234,7 +236,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       currentFolder: folder,
     })),
 
-  resetForNewProject: () => {
+  resetForRescan: () => {
     set((s) => ({
       selectedEntityId: null,
       selectedAssetUid: null,
@@ -249,7 +251,4 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     const bridge = get().bridge;
     if (bridge) void bridge.compileProjectShaders();
   },
-
-  setNewProjectDialogOpen: (open) => set({ newProjectDialogOpen: open }),
-  setHttpDialogOpen: (open) => set({ httpDialogOpen: open }),
 }));

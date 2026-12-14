@@ -98,17 +98,6 @@ impl PbrRenderer {
         self.last_prewarmed = false;
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn stage_texture(
-        &mut self,
-        device: &dyn gpu::Device,
-        uid: crate::fileloader::uid::AssetUid,
-        texture: &crate::fileloader::cooked::TextureAsset,
-    ) -> Result<()> {
-        self.atlases.clear();
-        self.cache.stage_texture(device, uid, texture)
-    }
-
     pub fn last_pass_count(&self) -> usize {
         self.pass_count
     }

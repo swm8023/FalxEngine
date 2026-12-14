@@ -1,4 +1,9 @@
-import type { ThumbnailIndexMap } from "./types";
+import type {
+  AssetRecord,
+  ModelInspection,
+  StreamProgress,
+  TextureInspection,
+} from "./types";
 
 export interface WasmEngineHandle {
   camera: () => { eye: [number, number, number]; lookAt: [number, number, number] };
@@ -9,6 +14,7 @@ export interface WasmEngineHandle {
   decoder: TextDecoder;
   state: () => {
     name: string;
+    assets?: AssetRecord[];
     pendingWrites?: string[];
     pendingDeletes?: string[];
   };
@@ -16,21 +22,58 @@ export interface WasmEngineHandle {
   dispose: () => void;
 }
 
-interface HostFs {
-  writable?: boolean;
-  listFiles?: () => Promise<string[]>;
-  readManifest?: () => Promise<{ files?: Record<string, string> }>;
-  metadata: (path: string) => Promise<{ length: number; version: string; writable: boolean }>;
-  readAll: (path: string) => Promise<Uint8Array>;
-  write: (path: string, bytes: Uint8Array, expected: string | null, allowOverwrite?: boolean) => Promise<void>;
-  remove: (path: string) => Promise<void>;
-  base?: URL;
+export interface BootstrapResponse {
+  name: string;
+  engine_version: string;
+  entry_scene: string;
+  read_only: boolean;
+  project_label: string;
+  registry: unknown;
+  files: Record<string, string>;
 }
 
-interface HostFsModule {
-  HttpFileSystem: new (base: string, opts?: { writable?: boolean; credentials?: RequestCredentials }) => HostFs;
-  LocalFileSystem: new (dir: FileSystemDirectoryHandle) => HostFs;
+interface SaveFilesResponse {
+  ok: boolean;
+  invalidated_uids: string[];
+  registry: unknown;
 }
+
+interface ImportAssetResponse {
+  uid: string;
+  record: { meta_file?: string | null };
+  meta_text?: string | null;
+  registry: unknown;
+}
+
+interface MoveAssetResponse {
+  uid: string;
+  package_path: string;
+  registry: unknown;
+  files: Record<string, string>;
+}
+
+interface DeleteAssetResponse {
+  deleted: boolean;
+  referencers: string[];
+  registry?: unknown;
+  files?: Record<string, string>;
+}
+
+interface ExtractSubResponse {
+  uid: string;
+  registry: unknown;
+  files: Record<string, string>;
+}
+
+export const EMPTY_STREAM_PROGRESS: StreamProgress = {
+  queued: 0,
+  loading: 0,
+  loaded: 0,
+  failed: 0,
+  settled: true,
+};
+
+const MAX_STREAM_CONCURRENCY = 6;
 
 export function triggerDownload(data: BlobPart, name: string, type = "application/octet-stream"): void {
   const blob = data instanceof Blob ? data : new Blob([data], { type });
@@ -42,292 +85,433 @@ export function triggerDownload(data: BlobPart, name: string, type = "applicatio
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-let cachedFsMod: HostFsModule | null = null;
-async function loadHostFs(): Promise<HostFsModule> {
-  if (cachedFsMod) return cachedFsMod;
-  const url = new URL("./file-system.js", window.location.href).href;
-  cachedFsMod = (await import(/* @vite-ignore */ url)) as HostFsModule;
-  return cachedFsMod;
+function kindPriority(kind: string | undefined): number {
+  if (kind === "Scene") return 0;
+  if (kind === "Material") return 1;
+  if (kind === "Ibl" || kind === "Mesh" || kind === "AnimationClip") return 2;
+  if (kind === "Texture") return 3;
+  return 2;
 }
 
-export class ProjectStorage {
-  kind: "memory" | "local" | "http" = "memory";
-  label = "OPFS / 内存";
-  fs: HostFs | null = null;
-  versions = new Map<string, string>();
-  private readonly encoder = new TextEncoder();
+/**
+ * Backend-hosted single-project client + bounded-concurrency async UID `.fcook` streamer.
+ * Never reads raw source images/models or `.falx/manifest.json`; all runtime assets arrive via
+ * `GET /.falx/cache/web/<uid>.fcook`.
+ */
+export class ProjectClient {
+  label = "连接后端…";
+  readOnly = false;
+  progress: StreamProgress = { ...EMPTY_STREAM_PROGRESS };
 
-  private opening = false;
+  private generation = 1;
+  private queue: Array<{ uid: string; priority: number; seq: number }> = [];
+  private seqCounter = 0;
+  private queuedSet = new Set<string>();
+  private inFlight = new Set<string>();
+  private loadedSet = new Set<string>();
+  private failedSet = new Set<string>();
+  private kindByUid = new Map<string, string>();
+  private controllers = new Map<string, AbortController>();
+  private disposed = false;
 
   constructor(
     private readonly engine: WasmEngineHandle,
-    private readonly progress: (message: string | null) => void = () => {}
+    private readonly canvas: HTMLCanvasElement,
+    private readonly onProgress: (p: StreamProgress) => void,
+    private readonly onLog: (msg: string, level: "info" | "warn" | "error") => void
   ) {}
 
-  private async uploadTextures(total: number): Promise<void> {
-    const { exports } = this.engine;
-    const remaining = () => Number(exports.editor_pending_textures());
-    const report = () => this.progress(`上传纹理 · ${total - remaining()} / ${total}`);
-    if (total >= 8 && typeof Worker !== "undefined" && navigator.hardwareConcurrency > 1) {
-      const jobs = JSON.parse(String(exports.editor_texture_jobs())) as Array<{
-        uid: string; path: string; settings: object; size: number;
-      }>;
-      // Order the largest jobs first so the final uploads don't stall on one
-      // large texture. At most one source and mip pyramid per worker in flight.
-      jobs.sort((a, b) => a.size - b.size);
-      const url = new URL("./editor-runtime.js", window.location.href).href;
-      const pool: Worker[] = [];
-      const run = async (worker: Worker) => {
-        for (let job = jobs.pop(); job; job = jobs.pop()) {
-          const { uid, path, settings } = job;
-          const bytes = exports.editor_texture_source(uid) as Uint8Array;
-          const result = await new Promise<Uint8Array>((resolve, reject) => {
-            worker.onmessage = e => e.data.result ? resolve(e.data.result) : reject(new Error(e.data.error));
-            worker.onerror = e => { e.preventDefault(); reject(new Error(e.message)); };
-            worker.onmessageerror = () => reject(new Error("纹理数据传输失败"));
-            worker.postMessage({ url, path, settings: JSON.stringify(settings), bytes }, [bytes.buffer]);
-          });
-          this.engine.call("editor_upload_texture", uid, result);
-          report();
-        }
-      };
-      try {
-        report();
-        const threads = Math.min(jobs.length, 5, navigator.hardwareConcurrency - 1);
-        for (let i = 0; i < threads; i++) {
-          pool.push(new Worker(new URL("./previewTexture.worker.ts", import.meta.url), { type: "module" }));
-        }
-        await Promise.all(pool.map(run));
-      } catch (error) {
-        // An embedded webview may disable workers. The pending queue still
-        // contains every unfinished texture, including embedded model images.
-        console.warn("并行纹理导入不可用，改由主线程继续处理", error);
-      } finally {
-        for (const worker of pool) worker.terminate();
-      }
-    }
-    let lastYield = 0;
-    while (remaining()) {
-      if (!lastYield || performance.now() - lastYield >= 32) {
-        report();
-        await new Promise<void>(resolve => setTimeout(resolve, 0));
-        lastYield = performance.now();
-      }
-      this.engine.call("editor_upload_next");
-    }
+  dispose(): void {
+    this.disposed = true;
+    this.cancelStream();
   }
 
-  private async stageDirectory(fs: HostFs, files: string[], needVersions: boolean): Promise<Map<string, string>> {
-    if (this.opening) throw new Error("工程正在打开，请稍候");
-    this.opening = true;
-    const versions = new Map<string, string>();
-    const yieldToBrowser = () => new Promise<void>(resolve => setTimeout(resolve, 0));
-    const { exports } = this.engine;
-    try {
-      exports.editor_begin_open();
-      this.progress("读取工程…");
-      // Refill a read slot as soon as its file is staged. One large lightmap
-      // should not block the rest of a directory full of small metadata files.
-      // Each slot holds at most one response, and staging takes ownership in Wasm.
-      let next = 0, completed = 0, stopped = false;
-      const read = async () => {
-        while (!stopped && next < files.length) {
-          const rel = files[next++];
-          if (needVersions) versions.set(rel, (await fs.metadata(rel)).version);
-          if (stopped) return;
-          const data = await fs.readAll(rel);
-          if (stopped) return;
-          this.engine.input(data);
-          exports.editor_stage_file(rel);
-          completed++;
-          if (completed % 8 === 0 || completed === files.length)
-            this.progress(`读取工程 · ${completed} / ${files.length}`);
-        }
-      };
-      try {
-        const slots = Math.min(files.length, needVersions ? 4 : 6);
-        await Promise.all(Array.from({ length: slots }, read));
-      } finally {
-        // A late response from a failed open must not reach a new staging map.
-        stopped = true;
-      }
-      this.progress("解析场景与环境光…");
-      await yieldToBrowser();
-      this.engine.call("editor_prepare_open");
-      await this.uploadTextures(Number(exports.editor_pending_textures()));
-      this.engine.call("editor_finish_open");
-      return versions;
-    } catch (error) {
-      // Drop the partial source map or GPU cache without touching the current scene.
-      exports.editor_begin_open();
-      throw error;
-    } finally {
-      this.opening = false;
-      this.progress(null);
-    }
+  private cancelStream(): void {
+    this.generation += 1;
+    for (const ctrl of this.controllers.values()) ctrl.abort();
+    this.controllers.clear();
+    this.queue = [];
+    this.queuedSet.clear();
+    this.inFlight.clear();
+    this.loadedSet.clear();
+    this.failedSet.clear();
+    this.emitProgress();
   }
 
-  get canWriteThumbnails(): boolean {
-    if (this.kind === "local" && this.fs) return true;
-    if (this.kind === "http" && this.fs?.writable) return true;
-    return false;
-  }
-
-  resetMemory(): void {
-    this.fs = null;
-    this.kind = "memory";
-    this.label = "OPFS / 内存";
-    this.versions.clear();
-  }
-
-  async openLocalDirectory(dirHandle: FileSystemDirectoryHandle): Promise<void> {
-    const { LocalFileSystem } = await loadHostFs();
-    const fs = new LocalFileSystem(dirHandle);
-    const files = (await fs.listFiles?.()) || [];
-    if (!files.includes("project.toml")) {
-      throw new Error("所选目录缺少 project.toml");
-    }
-    const versions = await this.stageDirectory(fs, files, true);
-    this.kind = "local";
-    this.label = "目录 · " + dirHandle.name;
-    this.fs = fs;
-    this.versions = versions;
-  }
-
-  async openHttpDirectory(
-    baseUrl: string,
-    { writable = false, credentials = "same-origin" }: { writable?: boolean; credentials?: RequestCredentials } = {}
-  ): Promise<void> {
-    const { HttpFileSystem } = await loadHostFs();
-    const fs = new HttpFileSystem(baseUrl, { writable, credentials });
-    const manifest = await fs.readManifest?.();
-    const fileList = Object.keys(manifest?.files || {});
-    if (!fileList.includes("project.toml")) {
-      throw new Error("HTTP 工程清单缺少 project.toml");
-    }
-    const versions = await this.stageDirectory(fs, fileList.filter(p => !p.startsWith(".falx/")), writable);
-    this.kind = "http";
-    this.label = (writable ? "HTTP 可写 · " : "HTTP 只读 · ") + (fs.base?.host || baseUrl);
-    this.fs = fs;
-    this.versions = versions;
-  }
-
-  async openZip(bytes: ArrayBuffer, name = "project.zip"): Promise<void> {
-    this.engine.input(new Uint8Array(bytes));
-    this.engine.call("editor_open_zip");
-    this.kind = "memory";
-    this.label = "ZIP · " + name;
-    this.fs = null;
-    this.versions.clear();
-  }
-
-  async save(pickDirectory: (() => Promise<FileSystemDirectoryHandle>) | null, saveAs = false): Promise<void> {
-    const fullCopy = saveAs || !this.fs;
-    let { fs, kind, label, versions } = this;
-    let existing: Set<string> | undefined;
-    if (fullCopy) {
-      if (!pickDirectory) throw new Error("当前浏览器不支持目录保存，请使用“下载 ZIP”");
-      const dir = await pickDirectory();
-      const { LocalFileSystem } = await loadHostFs();
-      fs = new LocalFileSystem(dir);
-      existing = new Set(await fs.listFiles?.());
-      kind = "local";
-      label = "目录 · " + dir.name;
-      versions = new Map();
-    }
-    if (!fs) throw new Error("尚未选择工程目录");
-
-    // A ZIP and a saved project can both have zero pending writes. A new
-    // destination needs every authoring file, including unchanged settings.
-    this.engine.call("editor_manifest_json");
-    const manifestBytes = this.engine.output();
+  private refreshKindMap(): void {
+    this.kindByUid.clear();
     const state = this.engine.state();
-    const writes = fullCopy
-      ? Object.keys(JSON.parse(this.engine.decoder.decode(manifestBytes)).files).filter((p) => !p.startsWith(".falx/"))
-      : state.pendingWrites || [];
-    const deletes = fullCopy ? [] : state.pendingDeletes || [];
-    if (existing) {
-      const conflict = [...writes, ".falx/manifest.json", ".falx/registry.json"].find((path) => existing.has(path));
-      if (conflict) throw new Error(`另存目录中已有 ${conflict}，请选择其他目录`);
+    for (const asset of state.assets || []) {
+      this.kindByUid.set(asset.uid, asset.kind);
     }
-    for (const rel of writes) {
+  }
+
+  private emitProgress(): void {
+    const queued = this.queuedSet.size;
+    const loading = this.inFlight.size;
+    const loaded = this.loadedSet.size;
+    const failed = this.failedSet.size;
+    const settled = queued === 0 && loading === 0;
+    this.progress = { queued, loading, loaded, failed, settled };
+    this.canvas.dataset.pendingAssets = String(queued + loading);
+    this.canvas.dataset.assetsSettled = String(settled);
+    this.onProgress(this.progress);
+  }
+
+  private enqueueUids(uids: string[], force = false): void {
+    if (!uids.length || this.disposed) return;
+    let changed = false;
+    for (const uid of uids) {
+      if (!uid) continue;
+      if (force) {
+        this.loadedSet.delete(uid);
+        this.failedSet.delete(uid);
+      }
+      if (this.loadedSet.has(uid) || this.queuedSet.has(uid) || this.inFlight.has(uid)) {
+        continue;
+      }
+      const priority = kindPriority(this.kindByUid.get(uid));
+      this.queuedSet.add(uid);
+      this.queue.push({ uid, priority, seq: this.seqCounter++ });
+      changed = true;
+    }
+    if (changed) {
+      this.queue.sort((a, b) => a.priority - b.priority || a.seq - b.seq);
+      this.emitProgress();
+      this.pump();
+    }
+  }
+
+  private pump(): void {
+    if (this.disposed) return;
+    while (this.inFlight.size < MAX_STREAM_CONCURRENCY && this.queue.length > 0) {
+      const item = this.queue.shift()!;
+      if (!this.queuedSet.delete(item.uid)) continue;
+      if (this.inFlight.has(item.uid)) continue;
+      this.inFlight.add(item.uid);
+      this.emitProgress();
+      void this.fetchOne(this.generation, item.uid);
+    }
+  }
+
+  private async fetchOne(gen: number, uid: string): Promise<void> {
+    const controller = new AbortController();
+    this.controllers.set(uid, controller);
+    try {
+      const resp = await fetch(`/.falx/cache/web/${encodeURIComponent(uid)}.fcook`, {
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => `HTTP ${resp.status}`);
+        throw new Error(`HTTP ${resp.status}: ${text}`);
+      }
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      if (this.disposed || gen !== this.generation) return;
+      this.engine.input(bytes);
+      this.engine.call("editor_apply_cooked_asset", uid);
+      const nextDeps = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+      this.inFlight.delete(uid);
+      this.loadedSet.add(uid);
+      this.failedSet.delete(uid);
+      this.emitProgress();
+      if (Array.isArray(nextDeps) && nextDeps.length > 0) {
+        this.enqueueUids(nextDeps);
+      }
+    } catch (err) {
+      if (this.disposed || gen !== this.generation) return;
+      if ((err as Error).name === "AbortError") return;
+      this.inFlight.delete(uid);
+      this.failedSet.add(uid);
+      this.onLog(`异步加载资产 ${uid} 失败: ${(err as Error).message}`, "warn");
+      this.emitProgress();
+    } finally {
+      this.controllers.delete(uid);
+      if (!this.disposed && gen === this.generation) {
+        this.pump();
+      }
+    }
+  }
+
+  drainPendingDeps(): void {
+    if (this.disposed) return;
+    this.engine.call("editor_pending_scene_deps");
+    const deps = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+    if (Array.isArray(deps) && deps.length > 0) {
+      this.enqueueUids(deps);
+    }
+  }
+
+  async bootstrap(): Promise<BootstrapResponse> {
+    const resp = await fetch("/api/project/bootstrap", {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `无法连接工程后端 (HTTP ${resp.status})`);
+    }
+    const data = (await resp.json()) as BootstrapResponse;
+    this.label = data.project_label || `后端工程 · ${data.name}`;
+    this.readOnly = Boolean(data.read_only);
+    this.cancelStream();
+
+    this.engine.input(JSON.stringify({ registry: data.registry, files: data.files }));
+    this.engine.call("editor_open_bootstrap");
+    const pending = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+    this.refreshKindMap();
+    this.emitProgress();
+    this.enqueueUids(pending);
+    return data;
+  }
+
+  async rescan(): Promise<BootstrapResponse> {
+    const resp = await fetch("/api/project/rescan", {
+      method: "POST",
+      credentials: "same-origin",
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `重新扫描工程失败 (HTTP ${resp.status})`);
+    }
+    const data = (await resp.json()) as BootstrapResponse;
+    this.label = data.project_label || `后端工程 · ${data.name}`;
+    this.readOnly = Boolean(data.read_only);
+    this.cancelStream();
+
+    this.engine.input(JSON.stringify({ registry: data.registry, files: data.files }));
+    this.engine.call("editor_open_bootstrap");
+    const pending = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+    this.refreshKindMap();
+    this.emitProgress();
+    this.enqueueUids(pending);
+    return data;
+  }
+
+  async saveFiles(): Promise<void> {
+    if (this.readOnly) {
+      throw new Error("当前工程后端处于只读模式 (--read-only)，无法保存修改");
+    }
+    const state = this.engine.state();
+    const pendingWrites = state.pendingWrites || [];
+    const pendingDeletes = state.pendingDeletes || [];
+    const writes: Record<string, string> = {};
+    for (const rel of pendingWrites) {
       this.engine.call("editor_read_file", rel);
-      const bytes = this.engine.output();
-      const expected = versions.get(rel) || null;
-      if (kind === "local") await fs.write(rel, bytes, expected, !fullCopy);
-      else await fs.write(rel, bytes, expected);
-      const meta = await fs.metadata(rel);
-      versions.set(rel, meta.version);
+      writes[rel] = this.engine.decoder.decode(this.engine.output());
     }
-    for (const rel of deletes) {
-      await fs.remove(rel);
-      versions.delete(rel);
+    if (Object.keys(writes).length === 0 && pendingDeletes.length === 0) {
+      this.engine.exports.editor_ack_save();
+      return;
     }
+    const resp = await fetch("/api/project/files", {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ writes, deletes: pendingDeletes }),
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `保存失败 (HTTP ${resp.status})`);
+    }
+    const saved = (await resp.json()) as SaveFilesResponse;
+    this.engine.input(
+      JSON.stringify({
+        registry: saved.registry,
+        acknowledge_save: true,
+        invalidated_uids: saved.invalidated_uids || [],
+      })
+    );
+    this.engine.call("editor_sync_backend");
+    const pending = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+    this.refreshKindMap();
+    const toRefresh = [...new Set([...(saved.invalidated_uids || []), ...pending])];
+    if (toRefresh.length > 0) {
+      this.enqueueUids(toRefresh, true);
+    }
+  }
 
-    if (kind === "local") {
-      await fs.write(".falx/manifest.json", manifestBytes, null, true);
-      try {
-        this.engine.call("editor_read_file", ".falx/registry.json");
-        await fs.write(".falx/registry.json", this.engine.output(), null, true);
-      } catch {}
-    } else if (kind === "http" && fs.writable) {
-      const mExpected = versions.get(".falx/manifest.json") || null;
-      await fs.write(".falx/manifest.json", manifestBytes, mExpected);
+  async persistMetaAndHotSwap(uid: string, path: string, content: string): Promise<void> {
+    if (this.readOnly) {
+      throw new Error("当前工程后端处于只读模式 (--read-only)，无法修改 .meta");
     }
+    const resp = await fetch("/api/project/files", {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ writes: { [path]: content }, deletes: [] }),
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `写入 .meta 失败 (HTTP ${resp.status})`);
+    }
+    const saved = (await resp.json()) as SaveFilesResponse;
+    this.engine.input(
+      JSON.stringify({
+        registry: saved.registry,
+        updated_files: { [path]: content },
+        acknowledge_files: [path],
+        invalidated_uids: [uid, ...(saved.invalidated_uids || [])],
+      })
+    );
+    this.engine.call("editor_sync_backend");
+    const pending = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+    this.refreshKindMap();
+    // Force immediate re-fetch & GPU hot-swap for the edited asset from backend cache.
+    const toRefresh = [...new Set([uid, ...(saved.invalidated_uids || []), ...pending])];
+    this.enqueueUids(toRefresh, true);
+  }
 
-    Object.assign(this, { fs, kind, label, versions });
-    this.engine.exports.editor_ack_save();
+  async importAsset(folder: string, filename: string, bytes: Uint8Array): Promise<string> {
+    if (this.readOnly) {
+      throw new Error("当前工程后端处于只读模式 (--read-only)，无法导入资产");
+    }
+    const qs = new URLSearchParams({ folder, filename });
+    const bodyCopy = new Uint8Array(bytes.byteLength);
+    bodyCopy.set(bytes);
+    const resp = await fetch(`/api/assets/import?${qs.toString()}`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: bodyCopy.buffer,
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `导入失败 (HTTP ${resp.status})`);
+    }
+    const data = (await resp.json()) as ImportAssetResponse;
+    const updatedFiles: Record<string, string> = {};
+    const ackFiles: string[] = [];
+    if (data.record?.meta_file && typeof data.meta_text === "string") {
+      updatedFiles[data.record.meta_file] = data.meta_text;
+      ackFiles.push(data.record.meta_file);
+    }
+    this.engine.input(
+      JSON.stringify({
+        registry: data.registry,
+        updated_files: updatedFiles,
+        acknowledge_files: ackFiles,
+      })
+    );
+    this.engine.call("editor_sync_backend");
+    const pending = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+    this.refreshKindMap();
+    this.enqueueUids(pending);
+    return data.uid;
+  }
+
+  async moveAsset(uid: string, newRelPath: string): Promise<string> {
+    if (this.readOnly) {
+      throw new Error("当前工程后端处于只读模式 (--read-only)，无法移动资产");
+    }
+    const resp = await fetch("/api/assets/move", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ uid, new_path: newRelPath }),
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `移动资产失败 (HTTP ${resp.status})`);
+    }
+    const data = (await resp.json()) as MoveAssetResponse;
+    this.engine.input(
+      JSON.stringify({
+        registry: data.registry,
+        files: data.files,
+        acknowledge_save: true,
+      })
+    );
+    this.engine.call("editor_sync_backend");
+    const pending = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+    this.refreshKindMap();
+    this.enqueueUids(pending);
+    return data.package_path;
+  }
+
+  async deleteAsset(uid: string, force: boolean): Promise<string[]> {
+    if (this.readOnly) {
+      throw new Error("当前工程后端处于只读模式 (--read-only)，无法删除资产");
+    }
+    const resp = await fetch("/api/assets/delete", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ uid, force }),
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `删除资产失败 (HTTP ${resp.status})`);
+    }
+    const data = (await resp.json()) as DeleteAssetResponse;
+    if (data.deleted && data.registry) {
+      this.loadedSet.delete(uid);
+      this.engine.input(
+        JSON.stringify({
+          registry: data.registry,
+          files: data.files,
+          acknowledge_save: true,
+        })
+      );
+      this.engine.call("editor_sync_backend");
+      const pending = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+      this.refreshKindMap();
+      this.enqueueUids(pending);
+    }
+    return data.referencers || [];
+  }
+
+  async inspectTexture(uid: string, platform: string, mipLevel: number): Promise<TextureInspection> {
+    const qs = new URLSearchParams({ platform, mip: String(mipLevel) });
+    const resp = await fetch(`/api/textures/${encodeURIComponent(uid)}/inspect?${qs.toString()}`, {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `贴图检查失败 (HTTP ${resp.status})`);
+    }
+    return (await resp.json()) as TextureInspection;
+  }
+
+  async inspectModel(uid: string): Promise<ModelInspection> {
+    const resp = await fetch(`/api/models/${encodeURIComponent(uid)}/inspect`, {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `模型检查失败 (HTTP ${resp.status})`);
+    }
+    return (await resp.json()) as ModelInspection;
+  }
+
+  async extractModelSub(modelUid: string, subName: string, folder: string): Promise<string> {
+    if (this.readOnly) {
+      throw new Error("当前工程后端处于只读模式 (--read-only)，无法提取子资产");
+    }
+    const resp = await fetch(`/api/models/${encodeURIComponent(modelUid)}/extract`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sub_name: subName, folder }),
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `提取子资产失败 (HTTP ${resp.status})`);
+    }
+    const data = (await resp.json()) as ExtractSubResponse;
+    this.engine.input(
+      JSON.stringify({
+        registry: data.registry,
+        files: data.files,
+        acknowledge_save: true,
+      })
+    );
+    this.engine.call("editor_sync_backend");
+    const pending = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+    this.refreshKindMap();
+    this.enqueueUids(pending);
+    return data.uid;
   }
 
   downloadZip(): void {
-    this.engine.call("editor_zip_bytes");
-    const bytes = this.engine.output();
     const state = this.engine.state();
     const safe = (state.name || "project").replace(/[^\w.-]+/g, "_");
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    triggerDownload(copy.buffer, `${safe}.zip`, "application/zip");
-  }
-
-  // .falx/thumbnails/ derived cache channel — completely outside authoring_hashes()
-  async readThumbnailIndex(): Promise<ThumbnailIndexMap> {
-    if (!this.fs) return {};
-    try {
-      const bytes = await this.fs.readAll(".falx/thumbnails/index.json");
-      return JSON.parse(this.engine.decoder.decode(bytes)) as ThumbnailIndexMap;
-    } catch {
-      return {};
-    }
-  }
-
-  async readThumbnailBytes(relPath: string): Promise<Uint8Array | null> {
-    if (!this.fs) return null;
-    try {
-      return await this.fs.readAll(relPath);
-    } catch {
-      return null;
-    }
-  }
-
-  async writeThumbnailBytes(relPath: string, bytes: Uint8Array): Promise<boolean> {
-    if (!this.canWriteThumbnails || !this.fs) return false;
-    try {
-      if (this.kind === "local") {
-        await this.fs.write(relPath, bytes, null, true);
-      } else {
-        const expected = this.versions.get(relPath) || null;
-        await this.fs.write(relPath, bytes, expected);
-        const meta = await this.fs.metadata(relPath).catch(() => null);
-        if (meta) this.versions.set(relPath, meta.version);
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  async writeThumbnailIndex(index: ThumbnailIndexMap): Promise<boolean> {
-    const bytes = this.encoder.encode(JSON.stringify(index, null, 2));
-    return this.writeThumbnailBytes(".falx/thumbnails/index.json", bytes);
+    const a = document.createElement("a");
+    a.href = "/api/project/archive.zip";
+    a.download = `${safe}.zip`;
+    a.click();
   }
 }
