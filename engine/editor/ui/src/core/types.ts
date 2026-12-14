@@ -209,7 +209,7 @@ export interface TextureInspection {
   preview_mip: number;
   preview_width: number;
   preview_height: number;
-  preview_rgba: number[];
+  preview_rgba: Uint8Array;
 }
 
 export interface StreamProgress {

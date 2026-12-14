@@ -7,7 +7,7 @@ use falx_build::{
     },
     import_gltf::import_gltf,
     import_texture::{decode_hdr_rgba32f, downsample_rgba8},
-    meta::{AssetMeta, CookPlatform, TextureMeta},
+    meta::{AssetMeta, CookPlatform},
     project::{MaterialToml, ProjectManifest, RenderSettings},
     registry::{
         AssetRecord, AssetRegistry, find_referencers_in_store, scan_store_with_options,
@@ -18,14 +18,14 @@ use falx_build::{
 use falx_editor::asset_ops::{ModelInspection, ModelSlotInfo, ModelSubAssetInfo};
 use falx_runtime::{
     fileloader::{
-        cooked::{CookedAsset, CookedPixelFormat},
+        cooked::CookedAsset,
         uid::{AssetUid, ResourceKind},
     },
     filesystem::validate_path,
     foundation::binary::{hex_encode, sha256},
     platform::http_server::{HttpRequest, HttpResponse, RouteResult},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap},
     io::{Cursor, Write},
@@ -66,26 +66,6 @@ pub struct ProjectServer {
     export_lock: Mutex<()>,
     #[cfg(test)]
     cook_counter: std::sync::atomic::AtomicUsize,
-}
-
-#[derive(Serialize)]
-struct TextureInspectionResponse {
-    uid: AssetUid,
-    package_path: String,
-    source_file: String,
-    width: u32,
-    height: u32,
-    mip_count: usize,
-    cooked_format: CookedPixelFormat,
-    effective_format: CookedPixelFormat,
-    is_override: bool,
-    platform_defaults: BTreeMap<String, CookedPixelFormat>,
-    compressed_bytes: usize,
-    meta: TextureMeta,
-    preview_mip: usize,
-    preview_width: u32,
-    preview_height: u32,
-    preview_rgba: Vec<u8>,
 }
 
 #[derive(Deserialize)]
@@ -433,7 +413,12 @@ impl ProjectServer {
         }
 
         let thumb_key = format!(
-            "{}:{}",
+            "{}{}:{}",
+            if record.kind == ResourceKind::Texture {
+                "fit:"
+            } else {
+                ""
+            },
             record.source_hash,
             record_rule_hash(&self.store, &record, CookPlatform::Web).unwrap_or_default()
         );
@@ -490,12 +475,15 @@ impl ProjectServer {
                 let mip = &tex.mips[mip_idx];
                 let rgba = decompress_to_rgba8(&mip.data, mip.width, mip.height, tex.format)
                     .map_err(|e| e.0)?;
-                let thumb = if mip.width == SIZE && mip.height == SIZE {
+                let scale = SIZE as f32 / mip.width.max(mip.height) as f32;
+                let w = ((mip.width as f32 * scale).round() as u32).max(1);
+                let h = ((mip.height as f32 * scale).round() as u32).max(1);
+                let thumb = if (mip.width, mip.height) == (w, h) {
                     rgba
                 } else {
-                    downsample_rgba8(&rgba, mip.width, mip.height, SIZE, SIZE, tex.format.is_srgb())
+                    downsample_rgba8(&rgba, mip.width, mip.height, w, h, tex.format.is_srgb())
                 };
-                encode_png_rgba8(&thumb, SIZE, SIZE)
+                encode_png_rgba8(&thumb, w, h)
             }
             ResourceKind::Ibl => {
                 let hdr_bytes = self.store.read_file(&record.source_file).map_err(|e| e.0)?;
@@ -922,35 +910,11 @@ impl ProjectServer {
             Ok(CookedAsset::Texture(t)) => t,
             _ => return HttpResponse::text(500, "failed decoding cooked texture"),
         };
-        let eff = tex_meta.effective_rule_detail(platform);
-        let mut platform_defaults = BTreeMap::new();
-        for p in [CookPlatform::Web, CookPlatform::Pc, CookPlatform::Android] {
-            platform_defaults.insert(p.as_str().to_owned(), tex_meta.default_format(p));
-        }
-        let mip_idx = mip_level.min(tex.mips.len().saturating_sub(1));
-        let mip = &tex.mips[mip_idx];
-        let preview_rgba = match decompress_to_rgba8(&mip.data, mip.width, mip.height, tex.format) {
-            Ok(p) => p,
+        let resp = match falx_editor::asset_ops::inspect_cooked_texture(
+            &record, tex_meta, platform, &tex, mip_level,
+        ) {
+            Ok(resp) => resp,
             Err(e) => return HttpResponse::text(500, format!("decode mip failed: {e}")),
-        };
-        let compressed_bytes: usize = tex.mips.iter().map(|m| m.data.len()).sum();
-        let resp = TextureInspectionResponse {
-            uid,
-            package_path: record.package_path.as_str().to_owned(),
-            source_file: record.source_file,
-            width: tex.width,
-            height: tex.height,
-            mip_count: tex.mips.len(),
-            cooked_format: tex.format,
-            effective_format: tex.format,
-            is_override: eff.is_override,
-            platform_defaults,
-            compressed_bytes,
-            meta: tex_meta,
-            preview_mip: mip_idx,
-            preview_width: mip.width,
-            preview_height: mip.height,
-            preview_rgba,
         };
         match serde_json::to_vec(&resp) {
             Ok(bytes) => HttpResponse::json(200, bytes),
@@ -1424,6 +1388,7 @@ fn render_material_sphere_rgba8(
 mod tests {
     use super::*;
     use falx_editor::project::DirectoryProject;
+    use falx_runtime::fileloader::cooked::CookedPixelFormat;
     use falx_runtime::platform::http_server::StaticServer;
     use std::{
         fs,

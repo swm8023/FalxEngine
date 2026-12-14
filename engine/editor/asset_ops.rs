@@ -9,7 +9,7 @@ use falx_build::{
 };
 use falx_runtime::{
     fileloader::{
-        cooked::{CookedAsset, CookedPixelFormat},
+        cooked::{CookedAsset, CookedPixelFormat, TextureAsset},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     filesystem::validate_path,
@@ -31,11 +31,15 @@ pub struct TextureInspection {
     pub height: u32,
     pub mip_count: usize,
     pub cooked_format: CookedPixelFormat,
+    pub effective_format: CookedPixelFormat,
+    pub is_override: bool,
+    pub platform_defaults: BTreeMap<String, CookedPixelFormat>,
     pub compressed_bytes: usize,
     pub meta: TextureMeta,
     pub preview_mip: usize,
     pub preview_width: u32,
     pub preview_height: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preview_rgba: Vec<u8>,
 }
 
@@ -392,35 +396,64 @@ pub fn inspect_texture(
     platform: CookPlatform,
     mip_level: usize,
 ) -> Result<TextureInspection> {
+    let tex =
+        LazyCooker::new(&mut project.files, &project.registry).preview_texture(uid, platform)?;
+    inspect_resident_texture(project, uid, platform, &tex, mip_level)
+}
+
+/// Uses only the lightweight registry and sidecar from the project bootstrap.
+pub fn inspect_resident_texture(
+    project: &DirectoryProject,
+    uid: AssetUid,
+    platform: CookPlatform,
+    tex: &TextureAsset,
+    mip_level: usize,
+) -> Result<TextureInspection> {
     let rec = project
         .registry
         .get(uid)
-        .ok_or_else(|| Error("texture not found".into()))?
-        .clone();
+        .ok_or_else(|| Error("texture not found".into()))?;
     let meta_path = rec
         .meta_file
-        .clone()
+        .as_deref()
         .ok_or_else(|| Error("texture has no .meta file".into()))?;
-    let meta = AssetMeta::parse(&meta_path, &project.files[&meta_path])?;
+    let bytes = project
+        .files
+        .get(meta_path)
+        .ok_or_else(|| Error(format!("missing meta file {meta_path}")))?;
+    let meta = AssetMeta::parse(meta_path, bytes)?;
     let tex_meta = meta
         .texture
         .ok_or_else(|| Error("missing [texture] section in .meta".into()))?;
-    // Inspecting a thumbnail must not grow the in-memory directory cache
-    // by a complete uncompressed mip chain for every visited texture.
-    let tex =
-        LazyCooker::new(&mut project.files, &project.registry).preview_texture(uid, platform)?;
-    let mip_idx = mip_level.min(tex.mips.len().saturating_sub(1));
+    inspect_cooked_texture(rec, tex_meta, platform, tex, mip_level)
+}
+
+pub fn inspect_cooked_texture(
+    rec: &AssetRecord,
+    tex_meta: TextureMeta,
+    platform: CookPlatform,
+    tex: &TextureAsset,
+    mip_level: usize,
+) -> Result<TextureInspection> {
+    ensure(!tex.mips.is_empty(), "texture has no mips")?;
+    let mip_idx = mip_level.min(tex.mips.len() - 1);
     let mip = &tex.mips[mip_idx];
     let preview_rgba = decompress_to_rgba8(&mip.data, mip.width, mip.height, tex.format)?;
     let compressed_bytes = tex.mips.iter().map(|m| m.data.len()).sum();
     Ok(TextureInspection {
-        uid,
+        uid: rec.uid,
         package_path: rec.package_path.as_str().to_owned(),
-        source_file: rec.source_file,
+        source_file: rec.source_file.clone(),
         width: tex.width,
         height: tex.height,
         mip_count: tex.mips.len(),
         cooked_format: tex.format,
+        effective_format: tex.format,
+        is_override: tex_meta.effective_rule_detail(platform).is_override,
+        platform_defaults: [CookPlatform::Web, CookPlatform::Pc, CookPlatform::Android]
+            .into_iter()
+            .map(|p| (p.as_str().to_owned(), tex_meta.default_format(p)))
+            .collect(),
         compressed_bytes,
         meta: tex_meta,
         preview_mip: mip_idx,

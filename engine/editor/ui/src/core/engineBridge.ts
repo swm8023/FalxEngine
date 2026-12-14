@@ -8,6 +8,7 @@ import type {
   PostProcessSettings,
   StreamProgress,
   TextureInspection,
+  TexturePlatform,
   TextureMetaData,
   ViewPose,
 } from "./types";
@@ -77,7 +78,7 @@ export interface EngineBridge {
 
   getMaterial(uid: string): MaterialData;
   updateMaterial(uid: string, mat: MaterialData): void;
-  inspectTexture(uid: string, platform: string, mipLevel: number): Promise<TextureInspection>;
+  inspectTexture(uid: string, platform: TexturePlatform, mipLevel: number): Promise<TextureInspection>;
   updateTextureMeta(uid: string, platform: string, meta: TextureMetaData): Promise<void>;
   inspectModel(uid: string): Promise<ModelInspection>;
   overrideModelSlot(modelUid: string, slotKey: string, matUid: string): Promise<void>;

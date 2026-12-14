@@ -9,7 +9,7 @@ use falx_runtime::{
     fileloader::{
         cooked::{
             AnimatorData, CameraData, CookedAsset, EnvironmentData, LightData, LightKind,
-            MeshRendererData, SceneAsset, SceneEntityData,
+            MeshRendererData, SceneAsset, SceneEntityData, TextureAsset,
         },
         uid::{AssetUid, builtin_uids},
     },
@@ -20,7 +20,7 @@ use falx_runtime::{
 use serde::Deserialize;
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
 
@@ -38,6 +38,9 @@ thread_local! {
     static EDITOR: RefCell<Editor> = RefCell::new(Editor::new(DirectoryProject::new("Untitled")));
     static LOADED_ASSET_KEYS: RefCell<BTreeMap<AssetUid, String>> = const { RefCell::new(BTreeMap::new()) };
     static PENDING_REMOTE_DEPS: RefCell<Vec<AssetUid>> = const { RefCell::new(Vec::new()) };
+    // Web textures already live in AssetStore. Keep other platforms out of the live scene.
+    static TEXTURE_VARIANTS: RefCell<VecDeque<(AssetUid, CookPlatform, Arc<TextureAsset>)>> =
+        const { RefCell::new(VecDeque::new()) };
 }
 
 fn enqueue_pending_remote(uids: &[AssetUid]) {
@@ -230,6 +233,7 @@ pub fn editor_open_bootstrap() -> i32 {
 
         EDITOR.with(|e| *e.borrow_mut() = editor);
         LOADED_ASSET_KEYS.with(|k| *k.borrow_mut() = loaded_keys);
+        TEXTURE_VARIANTS.with(|v| v.borrow_mut().clear());
         PENDING_REMOTE_DEPS.with(|p| p.borrow_mut().clear());
         enqueue_pending_remote(&pending_remote);
         Ok(take_pending_remote_json())
@@ -274,6 +278,14 @@ pub fn editor_sync_backend() -> i32 {
             }
             Ok(())
         })?;
+        TEXTURE_VARIANTS.with(|v| {
+            EDITOR.with(|e| {
+                let ed = e.borrow();
+                v.borrow_mut().retain(|(uid, _, _)| {
+                    !invalidated.contains(uid) && ed.project.registry.get(*uid).is_some()
+                });
+            });
+        });
         if !invalidated.is_empty() {
             LOADED_ASSET_KEYS.with(|k| {
                 let mut map = k.borrow_mut();
@@ -826,6 +838,70 @@ pub fn editor_update_material(uid_str: String) -> i32 {
         Ok(())
     })();
     runtime::result(res)
+}
+
+/// Cache the compressed mip chain for a non-Web preview. Limit auxiliary WASM memory
+/// while always retaining the most recently opened texture, even if oversized.
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_cache_texture_variant(uid_str: String, target: String, bytes: &[u8]) -> i32 {
+    runtime::result((|| {
+        let uid = AssetUid::parse(&uid_str)?;
+        let platform = CookPlatform::parse(&target)?;
+        ensure(
+            platform != CookPlatform::Web,
+            "Web uses the scene asset store",
+        )?;
+        let tex = TextureAsset::decode(bytes)?;
+        TEXTURE_VARIANTS.with(|v| {
+            let mut cache = v.borrow_mut();
+            cache.retain(|(id, p, _)| (*id, *p) != (uid, platform));
+            let mut size = bytes.len();
+            cache.retain(|(_, _, t)| {
+                size += t.mips.iter().map(|m| m.data.len()).sum::<usize>();
+                size <= 128 * 1024 * 1024
+            });
+            cache.push_front((uid, platform, Arc::new(tex)));
+        });
+        Ok(())
+    })())
+}
+
+/// A miss asks the shared streamer for one .fcook. Pixels cross the WASM boundary
+/// as a Uint8Array, separately from the small JSON inspector payload.
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_texture_mip(
+    uid_str: String,
+    target: String,
+    level: usize,
+) -> std::result::Result<Option<Vec<u8>>, wasm_bindgen::JsError> {
+    let uid = AssetUid::parse(&uid_str)?;
+    let platform = CookPlatform::parse(&target)?;
+    let tex = if platform == CookPlatform::Web {
+        LOADED_ASSET_KEYS.with(|keys| {
+            if !keys.borrow().contains_key(&uid) {
+                return None;
+            }
+            runtime::with(|s| s.app.assets.get_texture_by_uid(uid).map(|(_, t)| t))
+        })
+    } else {
+        TEXTURE_VARIANTS.with(|v| {
+            let mut cache = v.borrow_mut();
+            let index = cache
+                .iter()
+                .position(|(id, p, _)| (*id, *p) == (uid, platform))?;
+            let entry = cache.remove(index)?;
+            let tex = Arc::clone(&entry.2);
+            cache.push_front(entry);
+            Some(tex)
+        })
+    };
+    let Some(tex) = tex else { return Ok(None) };
+    let mut info = EDITOR.with(|e| {
+        asset_ops::inspect_resident_texture(&e.borrow().project, uid, platform, &tex, level)
+    })?;
+    let pixels = std::mem::take(&mut info.preview_rgba);
+    runtime::output(serde_json::to_vec(&info)?);
+    Ok(Some(pixels))
 }
 
 /// Validates and serializes a texture's updated `.meta` TOML without mutating in-memory state

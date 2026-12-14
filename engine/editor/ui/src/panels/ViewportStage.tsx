@@ -34,6 +34,11 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const [modelInfo, setModelInfo] = useState<ModelInspection | null>(null);
+  const activeButton = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    activeButton.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeTabId]);
 
   useEffect(() => {
     if (activeTab.kind !== "model" || !bridge) {
@@ -75,6 +80,8 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           {tabs.map((tab) => (
             <button
               key={tab.id}
+              ref={tab.id === activeTabId ? activeButton : null}
+              title={tab.packagePath || tab.label}
               type="button"
               role="tab"
               data-tab={tab.id}
@@ -206,7 +213,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           </div>
         </div>
 
-        {activeTab.kind === "texture" && <TextureEditorView uid={activeTab.uid} />}
+        {activeTab.kind === "texture" && <TextureEditorView key={projectEpoch + ":" + activeTab.uid} uid={activeTab.uid} />}
       </div>
     </>
   );

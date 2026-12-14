@@ -1512,17 +1512,18 @@ mod tests {
         let ent = full.add_entity("mesh", None, Some(model_uid)).unwrap();
         full.set_entity_material(ent, 0, Some(mat_uid)).unwrap();
 
-        // Cook the mesh from full project so we have real .fcook bytes to stream in.
-        let mesh_fcook = {
-            let mut cooker = falx_build::cook::LazyCooker::new(
-                &mut full.project.files,
-                &full.project.registry,
-            );
-            cooker
-                .cook_uid(model_uid, CookPlatform::Web)
-                .unwrap()
-                .encode()
-                .unwrap()
+        // Bootstrap clients only have the cooked binaries and authoring text.
+        let (mesh_fcook, tex_fcook) = {
+            let mut cooker =
+                falx_build::cook::LazyCooker::new(&mut full.project.files, &full.project.registry);
+            let mut cook = |uid| {
+                cooker
+                    .cook_uid(uid, CookPlatform::Web)
+                    .unwrap()
+                    .encode()
+                    .unwrap()
+            };
+            (cook(model_uid), cook(tex_uid))
         };
 
         // Strip all non-text files (.png, .glb) and .falx/* to form lightweight bootstrap files.
@@ -1554,6 +1555,22 @@ mod tests {
         assert!(native_delta.contains_key(&mat_uid));
         assert!(pending_remote.contains(&model_uid));
         assert!(pending_remote.contains(&tex_uid));
+
+        let CookedAsset::Texture(tex) = CookedAsset::decode_auto(&tex_fcook).unwrap() else {
+            panic!("expected cooked texture");
+        };
+        let mut preview =
+            asset_ops::inspect_resident_texture(&boot_proj, tex_uid, CookPlatform::Web, &tex, 99)
+                .unwrap();
+        assert_eq!(preview.preview_mip, preview.mip_count - 1);
+        assert_eq!((preview.preview_width, preview.preview_height), (1, 1));
+        assert_eq!(std::mem::take(&mut preview.preview_rgba).len(), 4);
+        assert!(
+            serde_json::to_value(&preview)
+                .unwrap()
+                .get("preview_rgba")
+                .is_none()
+        );
 
         // Applying streamed cooked mesh bytes via decode_auto discovers its embedded material dep.
         let (decoded, new_deps) = asset_ops::decode_cooked_asset_for_project(

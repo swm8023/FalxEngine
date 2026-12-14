@@ -17,6 +17,7 @@ import type {
   SceneEntity,
   StreamProgress,
   TextureInspection,
+  TexturePlatform,
   TextureMetaData,
 } from "./types";
 import { useConsoleStore } from "./consoleStore";
@@ -33,8 +34,8 @@ function shortHash(seed: string): string {
   return (h >>> 0).toString(16).padStart(8, "0") + ((h ^ 0x9e3779b9) >>> 0).toString(16).padStart(8, "0");
 }
 
-function makeProceduralRgba(style: string, size: number): number[] {
-  const out = new Array<number>(size * size * 4);
+function makeProceduralRgba(style: string, size: number): Uint8Array {
+  const out = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const u = x / size;
@@ -613,7 +614,7 @@ export class MockEngineBridge implements EngineBridge {
     this.dirty = true;
   }
 
-  async inspectTexture(uid: string, platform: string, mipLevel: number): Promise<TextureInspection> {
+  async inspectTexture(uid: string, platform: TexturePlatform, mipLevel: number): Promise<TextureInspection> {
     const a = this.assets.find((x) => x.uid === uid);
     const meta: TextureMetaData = this.texMetas.get(uid) ?? {
       texture_type: a?.packagePath.includes("normal") ? "normal" : a?.packagePath.includes("mr") ? "masks" : "color",
@@ -627,7 +628,9 @@ export class MockEngineBridge implements EngineBridge {
     };
     const override = meta.platforms?.[plat]?.format;
     const fmt = settings.format(plat);
-    const dim = Math.max(16, 128 >> Math.min(3, mipLevel));
+    const mipCount = (meta.generate_mips ?? settings.defaults.generate_mips) ? 10 : 1;
+    const level = Math.min(mipLevel, mipCount - 1);
+    const dim = 512 >> level;
     const style = a?.packagePath.includes("normal") ? "stone_normal" : a?.packagePath.includes("mr") ? "stone_mr" : a?.packagePath.includes("emissive") ? "emissive" : "stone_albedo";
     return {
       uid,
@@ -635,14 +638,14 @@ export class MockEngineBridge implements EngineBridge {
       source_file: a?.sourceFile || "",
       width: 512,
       height: 512,
-      mip_count: (meta.generate_mips ?? settings.defaults.generate_mips) ? 4 : 1,
+      mip_count: mipCount,
       cooked_format: fmt,
       effective_format: fmt,
       is_override: Boolean(override),
       platform_defaults: defaults,
       compressed_bytes: fmt.startsWith("rgba8") ? 1048576 : 349525,
       meta,
-      preview_mip: mipLevel,
+      preview_mip: level,
       preview_width: dim,
       preview_height: dim,
       preview_rgba: makeProceduralRgba(style, dim),

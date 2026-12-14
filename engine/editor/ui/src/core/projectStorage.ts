@@ -3,6 +3,7 @@ import type {
   ModelInspection,
   StreamProgress,
   TextureInspection,
+  TexturePlatform,
 } from "./types";
 
 export interface WasmEngineHandle {
@@ -93,25 +94,31 @@ function kindPriority(kind: string | undefined): number {
   return 2;
 }
 
+interface StreamRequest {
+  uid: string;
+  platform: TexturePlatform;
+  priority: number;
+  controller: AbortController;
+  ready: Promise<void>;
+  resolve: () => void;
+  reject: (reason: unknown) => void;
+}
+
 /**
  * Backend-hosted single-project client + bounded-concurrency async UID `.fcook` streamer.
  * Never reads raw source images/models or `.falx/manifest.json`; all runtime assets arrive via
- * `GET /.falx/cache/web/<uid>.fcook`.
+ * `GET /.falx/cache/<platform>/<uid>.fcook`.
  */
 export class ProjectClient {
   label = "连接后端…";
   readOnly = false;
   progress: StreamProgress = { ...EMPTY_STREAM_PROGRESS };
 
-  private generation = 1;
-  private queue: Array<{ uid: string; priority: number; seq: number }> = [];
-  private seqCounter = 0;
-  private queuedSet = new Set<string>();
-  private inFlight = new Set<string>();
+  private queue: StreamRequest[] = [];
+  private requests = new Map<string, StreamRequest>();
   private loadedSet = new Set<string>();
   private failedSet = new Set<string>();
   private kindByUid = new Map<string, string>();
-  private controllers = new Map<string, AbortController>();
   private disposed = false;
 
   constructor(
@@ -127,12 +134,8 @@ export class ProjectClient {
   }
 
   private cancelStream(): void {
-    this.generation += 1;
-    for (const ctrl of this.controllers.values()) ctrl.abort();
-    this.controllers.clear();
+    for (const req of this.requests.values()) this.cancelRequest(req);
     this.queue = [];
-    this.queuedSet.clear();
-    this.inFlight.clear();
     this.loadedSet.clear();
     this.failedSet.clear();
     this.emitProgress();
@@ -147,8 +150,8 @@ export class ProjectClient {
   }
 
   private emitProgress(): void {
-    const queued = this.queuedSet.size;
-    const loading = this.inFlight.size;
+    const queued = this.queue.length;
+    const loading = this.requests.size - queued;
     const loaded = this.loadedSet.size;
     const failed = this.failedSet.size;
     const settled = queued === 0 && loading === 0;
@@ -158,77 +161,95 @@ export class ProjectClient {
     this.onProgress(this.progress);
   }
 
-  private enqueueUids(uids: string[], force = false): void {
+  private cancelRequest(req: StreamRequest): void {
+    this.requests.delete(`${req.platform}/${req.uid}`);
+    req.controller.abort();
+    req.reject(req.controller.signal.reason);
+  }
+
+  private invalidate(uids: string[]): void {
+    if (!uids.length) return;
+    const changed = new Set(uids);
+    for (const uid of changed) {
+      this.loadedSet.delete(uid);
+      this.failedSet.delete(uid);
+    }
+    for (const req of this.requests.values()) {
+      if (changed.has(req.uid)) this.cancelRequest(req);
+    }
+    this.queue = this.queue.filter(req => !changed.has(req.uid));
+    this.emitProgress();
+  }
+
+  // A foreground preview promotes a queued scene request or joins its in-flight promise.
+  private request(uid: string, platform: TexturePlatform, priority: number): Promise<void> {
+    const key = `${platform}/${uid}`;
+    const existing = this.requests.get(key);
+    if (existing) {
+      existing.priority = Math.min(priority, existing.priority);
+      return existing.ready;
+    }
+    let resolve!: () => void;
+    let reject!: (reason: unknown) => void;
+    const ready = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
+    const req = { uid, platform, priority, controller: new AbortController(), ready, resolve, reject };
+    this.requests.set(key, req);
+    this.queue.push(req);
+    return ready;
+  }
+
+  private enqueueUids(uids: string[]): void {
     if (!uids.length || this.disposed) return;
-    let changed = false;
     for (const uid of uids) {
-      if (!uid) continue;
-      if (force) {
-        this.loadedSet.delete(uid);
-        this.failedSet.delete(uid);
-      }
-      if (this.loadedSet.has(uid) || this.queuedSet.has(uid) || this.inFlight.has(uid)) {
-        continue;
-      }
-      const priority = kindPriority(this.kindByUid.get(uid));
-      this.queuedSet.add(uid);
-      this.queue.push({ uid, priority, seq: this.seqCounter++ });
-      changed = true;
+      if (!uid || this.loadedSet.has(uid) || this.requests.has(`web/${uid}`)) continue;
+      void this.request(uid, "web", kindPriority(this.kindByUid.get(uid))).catch((err) => {
+        if (err.name !== "AbortError") this.onLog(`异步加载资产 ${uid} 失败: ${err.message}`, "warn");
+      });
     }
-    if (changed) {
-      this.queue.sort((a, b) => a.priority - b.priority || a.seq - b.seq);
-      this.emitProgress();
-      this.pump();
-    }
+    this.queue.sort((a, b) => a.priority - b.priority);
+    this.pump();
   }
 
   private pump(): void {
     if (this.disposed) return;
-    while (this.inFlight.size < MAX_STREAM_CONCURRENCY && this.queue.length > 0) {
-      const item = this.queue.shift()!;
-      if (!this.queuedSet.delete(item.uid)) continue;
-      if (this.inFlight.has(item.uid)) continue;
-      this.inFlight.add(item.uid);
-      this.emitProgress();
-      void this.fetchOne(this.generation, item.uid);
+    while (this.requests.size - this.queue.length < MAX_STREAM_CONCURRENCY && this.queue.length) {
+      void this.fetchOne(this.queue.shift()!);
     }
+    this.emitProgress();
   }
 
-  private async fetchOne(gen: number, uid: string): Promise<void> {
-    const controller = new AbortController();
-    this.controllers.set(uid, controller);
+  private async fetchOne(req: StreamRequest): Promise<void> {
+    const { uid, platform, controller: { signal } } = req;
     try {
-      const resp = await fetch(`/.falx/cache/web/${encodeURIComponent(uid)}.fcook`, {
+      const resp = await fetch(`/.falx/cache/${platform}/${encodeURIComponent(uid)}.fcook`, {
         credentials: "same-origin",
         cache: "no-store",
-        signal: controller.signal,
+        signal,
       });
       if (!resp.ok) {
         const text = await resp.text().catch(() => `HTTP ${resp.status}`);
         throw new Error(`HTTP ${resp.status}: ${text}`);
       }
       const bytes = new Uint8Array(await resp.arrayBuffer());
-      if (this.disposed || gen !== this.generation) return;
-      this.engine.input(bytes);
-      this.engine.call("editor_apply_cooked_asset", uid);
-      const nextDeps = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
-      this.inFlight.delete(uid);
-      this.loadedSet.add(uid);
-      this.failedSet.delete(uid);
-      this.emitProgress();
-      if (Array.isArray(nextDeps) && nextDeps.length > 0) {
+      if (signal.aborted) return;
+      if (platform === "web") {
+        this.engine.input(bytes);
+        this.engine.call("editor_apply_cooked_asset", uid);
+        const nextDeps = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+        this.loadedSet.add(uid);
+        this.failedSet.delete(uid);
         this.enqueueUids(nextDeps);
+      } else {
+        this.engine.call("editor_cache_texture_variant", uid, platform, bytes);
       }
+      req.resolve();
     } catch (err) {
-      if (this.disposed || gen !== this.generation) return;
-      if ((err as Error).name === "AbortError") return;
-      this.inFlight.delete(uid);
-      this.failedSet.add(uid);
-      this.onLog(`异步加载资产 ${uid} 失败: ${(err as Error).message}`, "warn");
-      this.emitProgress();
+      if (signal.aborted) return;
+      if (platform === "web") this.failedSet.add(uid);
+      req.reject(err);
     } finally {
-      this.controllers.delete(uid);
-      if (!this.disposed && gen === this.generation) {
+      if (!signal.aborted) {
+        this.requests.delete(`${platform}/${uid}`);
         this.pump();
       }
     }
@@ -323,10 +344,9 @@ export class ProjectClient {
     this.engine.call("editor_sync_backend");
     const pending = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
     this.refreshKindMap();
-    const toRefresh = [...new Set([...(saved.invalidated_uids || []), ...pending])];
-    if (toRefresh.length > 0) {
-      this.enqueueUids(toRefresh, true);
-    }
+    const changed = saved.invalidated_uids || [];
+    this.invalidate(changed);
+    this.enqueueUids([...new Set([...changed, ...pending])]);
   }
 
   async persistMetaAndHotSwap(uid: string, path: string, content: string): Promise<void> {
@@ -355,8 +375,9 @@ export class ProjectClient {
     const pending = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
     this.refreshKindMap();
     // Force immediate re-fetch & GPU hot-swap for the edited asset from backend cache.
-    const toRefresh = [...new Set([uid, ...(saved.invalidated_uids || []), ...pending])];
-    this.enqueueUids(toRefresh, true);
+    const changed = [uid, ...(saved.invalidated_uids || [])];
+    this.invalidate(changed);
+    this.enqueueUids([...new Set([...changed, ...pending])]);
   }
 
   async importAsset(folder: string, filename: string, bytes: Uint8Array): Promise<string> {
@@ -439,7 +460,7 @@ export class ProjectClient {
     }
     const data = (await resp.json()) as DeleteAssetResponse;
     if (data.deleted && data.registry) {
-      this.loadedSet.delete(uid);
+      this.invalidate([uid]);
       this.engine.input(
         JSON.stringify({
           registry: data.registry,
@@ -455,16 +476,20 @@ export class ProjectClient {
     return data.referencers || [];
   }
 
-  async inspectTexture(uid: string, platform: string, mipLevel: number): Promise<TextureInspection> {
-    const qs = new URLSearchParams({ platform, mip: String(mipLevel) });
-    const resp = await fetch(`/api/textures/${encodeURIComponent(uid)}/inspect?${qs.toString()}`, {
-      credentials: "same-origin",
-      cache: "no-store",
-    });
-    if (!resp.ok) {
-      throw new Error((await resp.text()) || `贴图检查失败 (HTTP ${resp.status})`);
+  async inspectTexture(uid: string, platform: TexturePlatform, mipLevel: number): Promise<TextureInspection> {
+    if (this.disposed) throw new Error("工程已关闭");
+    const readMip = () => this.engine.exports.editor_texture_mip(uid, platform, mipLevel) as Uint8Array | undefined;
+    let pixels = readMip();
+    if (!pixels) {
+      const ready = this.request(uid, platform, -1);
+      this.queue.sort((a, b) => a.priority - b.priority);
+      this.pump();
+      await ready;
+      pixels = readMip();
+      if (!pixels) throw new Error("找不到已加载的贴图");
     }
-    return (await resp.json()) as TextureInspection;
+    const info = JSON.parse(this.engine.decoder.decode(this.engine.output()));
+    return { ...info, preview_rgba: pixels };
   }
 
   async inspectModel(uid: string): Promise<ModelInspection> {
