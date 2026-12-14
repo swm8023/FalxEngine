@@ -1,12 +1,15 @@
 //! High-level render pipelines (`MainPbrPipeline`, `PreviewPipeline`) and `PbrRenderer`
 //! driving a single-frame RenderGraph v2 across all views in a `Frame`.
+mod composition;
+pub use composition::{FeatureExtensions, FeaturePoint};
 pub mod main_pbr;
 pub mod preview;
 
 pub use main_pbr::MainPbrPipeline;
 pub use preview::PreviewPipeline;
 
-use crate::fileloader::{cooked::AlphaMode, uid::builtin_uids};
+#[cfg(test)]
+use crate::fileloader::cooked::AlphaMode;
 use crate::foundation::{Error, Result, TargetId};
 use crate::render::cache::GpuResourceCache;
 use crate::render::draw_resources::DrawResources;
@@ -34,14 +37,6 @@ pub enum PipelineKind {
 }
 
 #[derive(Default)]
-struct PassFeatures {
-    transmitting: HashSet<TargetId>,
-    custom_vertices: HashSet<TargetId>,
-    lenses: HashMap<u64, Vec<planar::optics::Lens>>,
-    casters: HashMap<u64, Vec<shadow::Caster>>,
-}
-
-#[derive(Default)]
 struct FrameSlot {
     submission: Option<gpu::SubmissionId>,
     offscreen_outputs: HashMap<TargetId, ([u32; 2], gfx::Texture, gfx::TextureView)>,
@@ -66,6 +61,7 @@ pub struct PbrRenderer {
     animation_seconds: f64,
     warning: Option<&'static str>,
     pipeline_kind: PipelineKind,
+    pub extensions: FeatureExtensions,
 }
 
 impl PbrRenderer {
@@ -224,7 +220,7 @@ impl PbrRenderer {
             None
         };
 
-        let mut features = self.prewarm(device, shaders, frame, present_format)?;
+        let features = self.prewarm(device, shaders, frame, present_format)?;
         self.last_prewarmed = true;
 
         let acquired = if let Some(target) = present_target {
@@ -263,7 +259,10 @@ impl PbrRenderer {
             )
         };
         let animation_seconds = self.animation_seconds as f32;
-        let pipeline_kind = self.pipeline_kind;
+        let recipe = match self.pipeline_kind {
+            PipelineKind::MainPbr => &MainPbrPipeline::RECIPE,
+            PipelineKind::Preview => &PreviewPipeline::RECIPE,
+        };
 
         // Single-frame, single-RenderGraph across all views!
         let mut graph = self.rg_cache.begin_frame::<PipelineExecEnv<'_>>();
@@ -274,7 +273,7 @@ impl PbrRenderer {
             animation_seconds,
         });
 
-        for (view_idx, pass) in frame.pbr_passes.iter().enumerate() {
+        for (view_idx, (pass, queued)) in frame.pbr_passes.iter().zip(features.views).enumerate() {
             let output_format = match pass.target.kind {
                 TargetKind::Present => acquired
                     .as_ref()
@@ -291,51 +290,24 @@ impl PbrRenderer {
             let (out_tex_opt, out_view) = match pass.target.kind {
                 TargetKind::Present => (None, acquired.as_ref().unwrap().color.clone()),
                 TargetKind::Texture => {
-                    let entry = ensure_offscreen_output(
-                        device,
-                        &mut offscreen_outputs,
-                        pass.target,
-                        size,
-                    )?;
+                    let entry =
+                        ensure_offscreen_output(device, &mut offscreen_outputs, pass.target, size)?;
                     (Some(entry.0.clone()), entry.1.clone())
                 }
             };
 
             let mut lights = collect_lights(pass, animation_seconds);
-            let (atlas, mut shadow_update) = shadow::Atlas::prepare(
+            let (atlas, shadow_update) = shadow::Atlas::prepare(
                 device,
                 self.atlases.get(&pass.view_key),
                 shadow_size,
                 &mut lights,
-                features.casters.remove(&pass.view_key).unwrap_or_default(),
+                queued.casters,
                 &mut shadow_resources,
             )?;
-            let atlas_size = atlas.size();
-            let shadow_tex = atlas.texture.clone();
-            let shadow_view = atlas.view.clone();
-            atlases.insert(pass.view_key, atlas);
-
-            let (taa_slot, adapt_slot) = self.history_slots[&pass.view_key];
-            let prev_post = self.post_states.get(&pass.view_key);
-            let custom_vertices = features.custom_vertices.contains(&pass.target.id);
-            let has_transmitting = pipeline_kind == PipelineKind::MainPbr
-                && features.transmitting.contains(&pass.target.id);
-            let lenses = features
-                .lenses
-                .get(&pass.view_key)
-                .map_or(&[][..], Vec::as_slice)
-                .to_vec();
-
             let scope_name = format!("View_{view_idx}_{}", pass.view_key);
             let view_result: Result<()> = graph.with_scope(scope_name, |g| {
-                let shadow_atlas = g.import_texture(
-                    "ShadowAtlas",
-                    Some(shadow_tex),
-                    shadow_view.clone(),
-                    RgTextureDesc::d2(atlas_size[0], atlas_size[1], SHADOW_DEPTH),
-                    ResourceStateFlags::SHADER_READ_PS,
-                    ResourceStateFlags::SHADER_READ_PS,
-                );
+                let shadow_atlas = atlas.import(g);
                 let output_handle = g.import_texture(
                     "Output",
                     out_tex_opt,
@@ -355,179 +327,31 @@ impl PbrRenderer {
                 let depth =
                     g.create_texture("SceneDepth", RgTextureDesc::d2(size[0], size[1], DEPTH));
 
-                let (post_prepared, prepass_depth, velocity, screen_ao, reuse_depth) =
-                    if pipeline_kind == PipelineKind::MainPbr && pass.post_process.enabled() {
-                        let plan = post::Plan::new(&pass.post_process, size);
-                        let reuse_depth = plan.geometry.is_some() && !custom_vertices;
-                        let prepass_depth = if plan.geometry.is_some() {
-                            Some(if reuse_depth {
-                                depth
-                            } else {
-                                g.create_texture(
-                                    "PrePassDepth",
-                                    RgTextureDesc::d2(size[0], size[1], DEPTH),
-                                )
-                            })
-                        } else {
-                            None
-                        };
-                        let velocity = if plan.geometry == Some("velocity") {
-                            Some(g.create_texture(
-                                "Velocity",
-                                RgTextureDesc::d2(size[0], size[1], SCENE_COLOR),
-                            ))
-                        } else {
-                            None
-                        };
-                        let screen_ao = if pass.post_process.ao {
-                            Some(g.create_texture(
-                                "ScreenAO",
-                                RgTextureDesc::d2(size[0], size[1], SCENE_COLOR),
-                            ))
-                        } else {
-                            None
-                        };
-                        let prepared = post::prepare_view_post(
-                            device,
-                            shaders,
-                            g,
-                            pass,
-                            size,
-                            output_format,
-                            &lights,
-                            animation_seconds,
-                            taa_slot,
-                            adapt_slot,
-                            prev_post,
-                            prepass_depth,
-                            &mut resources,
-                        )?;
-                        pending_post_states.insert(pass.view_key, prepared.next.clone());
-                        (
-                            Some(prepared),
-                            prepass_depth,
-                            velocity,
-                            screen_ao,
-                            reuse_depth,
-                        )
-                    } else {
-                        (None, None, None, None, false)
-                    };
-
-                let aspect = size[0] as f32 / size[1].max(1) as f32;
-                let view_proj = post_prepared
-                    .as_ref()
-                    .map(post::ViewPostPlan::view_proj)
-                    .unwrap_or_else(|| pass.camera.projection(aspect).view_projection());
-
-                let (mut planar_captures, planar_colors) =
-                    if pipeline_kind == PipelineKind::MainPbr {
-                        let mut cap = planar::prepare_captures(pass, view_proj, size, &lenses);
-                        let cols = planar::allocate_planar_handles(g, &mut cap);
-                        (cap, cols)
-                    } else {
-                        (planar::Captures::default(), Vec::new())
-                    };
-                let opaque_snapshot = if has_transmitting {
-                    Some(g.create_texture(
-                        "OpaqueSnapshot",
-                        RgTextureDesc::d2(size[0], size[1], SCENE_COLOR),
-                    ))
-                } else {
-                    None
-                };
-                let ssr_history = post_prepared.as_ref().and_then(|p| p.ssr_history);
-
-                g.blackboard_mut().insert(SceneTextures {
+                let scene = SceneTextures {
                     size,
                     output_format,
                     scene_color,
                     depth,
-                    prepass_depth,
                     output: output_handle,
                     shadow_atlas,
-                    velocity,
-                    screen_ao,
-                    opaque_snapshot,
-                    ssr_history,
-                    planar_colors,
-                    reuse_depth,
+                    prepass_depth: None,
+                    velocity: None,
+                    screen_ao: None,
+                    opaque_snapshot: None,
+                    ssr_history: None,
+                    planar_colors: Vec::new(),
+                    reuse_depth: false,
+                };
+                let aspect = size[0] as f32 / size[1].max(1) as f32;
+                // Acquired surfaces can differ from the requested dimensions. Only attachment
+                // sizes change, so all shader keys warmed before acquire remain valid.
+                let post_plan = queued.post.map(|plan| {
+                    if size == [pass.target.width, pass.target.height] {
+                        plan
+                    } else {
+                        post::Plan::new(&pass.post_process, size)
+                    }
                 });
-
-                let mut object_uniforms = Vec::with_capacity(pass.objects.len());
-                let forward_prepared = forward::prepare_view_draws(
-                    device,
-                    shaders,
-                    &self.pipelines,
-                    &mut self.cache,
-                    &mut resources,
-                    pass,
-                    size,
-                    shadow_size,
-                    &lights,
-                    &shadow_view,
-                    prev_post,
-                    post_prepared.as_ref(),
-                    reuse_depth,
-                    view_proj,
-                    planar::Camera::Primary(&planar_captures),
-                    animation_seconds,
-                    shadow_update.as_mut(),
-                    &mut object_uniforms,
-                )?;
-
-                let mut planar_pass_batches = Vec::with_capacity(planar_captures.views.len());
-                let clip_depth = !custom_vertices
-                    && (pass.post_process.enabled() || !planar_captures.surfaces.is_empty())
-                    && shaders.shadow(true, false).is_some();
-                for pv in &planar_captures.views {
-                    let mut prep = |pv: &planar::View| {
-                        forward::prepare_view_draws(
-                            device,
-                            shaders,
-                            &self.pipelines,
-                            &mut self.cache,
-                            &mut resources,
-                            pass,
-                            size,
-                            shadow_size,
-                            &lights,
-                            &shadow_view,
-                            None,
-                            None,
-                            clip_depth,
-                            pv.view_proj,
-                            planar::Camera::Capture(pv),
-                            animation_seconds,
-                            None,
-                            &mut object_uniforms,
-                        )
-                    };
-                    let mut prepared = prep(pv)?;
-                    if let Some(diverging) = pv.diverging() {
-                        let mut far = prep(&diverging)?;
-                        prepared.visibility_draws.extend(far.visibility_draws);
-                        prepared.opaque_draws.extend(far.opaque_draws);
-                        far.background
-                            .transparent
-                            .extend(prepared.background.transparent);
-                        prepared.background = far.background;
-                    }
-                    if let (Some(color), Some(depth_h)) = (pv.color_handle, pv.depth_handle) {
-                        planar_pass_batches.push(planar::PlanarPassBatch {
-                            color,
-                            depth: depth_h,
-                            clip_depth,
-                            clear: pass.clear,
-                            visibility: prepared.visibility_draws,
-                            opaque: prepared.opaque_draws,
-                            background: prepared.background,
-                        });
-                    }
-                }
-
-                // Clear local mutable borrow on planar_captures before moving into ViewBuildContext.
-                let _ = &mut planar_captures;
                 let mut view_ctx = ViewBuildContext {
                     device,
                     shaders,
@@ -539,24 +363,28 @@ impl PbrRenderer {
                     output_format,
                     shadow_size,
                     lights,
-                    shadow_view,
+                    shadow_view: atlas.view.clone(),
                     shadow_update,
-                    has_transmitting,
-                    custom_vertices,
-                    lenses,
+                    has_transmitting: queued.transmitting,
+                    custom_vertices: queued.custom_vertices,
+                    lenses: queued.lenses,
                     animation_seconds,
-                    view_proj,
-                    prev_post_state: prev_post,
-                    post_prepared,
-                    planar_captures,
-                    planar_pass_batches,
-                    forward_prepared: Some(forward_prepared),
-                };
+                    view_proj: pass.camera.projection(aspect).view_projection(),
+                    prev_post_state: self.post_states.get(&pass.view_key),
+                    history_slots: self.history_slots[&pass.view_key],
 
-                match pipeline_kind {
-                    PipelineKind::MainPbr => MainPbrPipeline::build_view(g, &mut view_ctx),
-                    PipelineKind::Preview => PreviewPipeline::build_view(g, &mut view_ctx),
+                    post_plan,
+                    post_prepared: None,
+                    planar_captures: planar::Captures::default(),
+                    planar_pass_batches: Vec::new(),
+                    forward_prepared: None,
+                };
+                recipe.build_view(g, &mut view_ctx, scene, &self.extensions)?;
+                if let Some(post) = view_ctx.post_prepared {
+                    pending_post_states.insert(pass.view_key, post.next);
                 }
+                atlases.insert(pass.view_key, atlas);
+                Ok(())
             });
             if let Err(err) = view_result {
                 drop(graph);
@@ -631,130 +459,17 @@ impl PbrRenderer {
         shaders: PbrShaders<'_>,
         frame: &Frame,
         present_format: Option<gfx::Format>,
-    ) -> Result<PassFeatures> {
-        let mut features = PassFeatures::default();
+    ) -> Result<forward::FrameQueue> {
         let mut keys = HashSet::new();
-
-        if let Some(k) = shaders.skybox() {
-            keys.insert(k);
-        }
-        for pass in &frame.pbr_passes {
-            let out_fmt = match pass.target.kind {
-                TargetKind::Present => present_format.unwrap_or(OFFSCREEN),
-                TargetKind::Texture => OFFSCREEN,
-            };
-            if self.pipeline_kind == PipelineKind::MainPbr && pass.post_process.enabled() {
-                post::Plan::new(&pass.post_process, [pass.target.width, pass.target.height])
-                    .warm(shaders, out_fmt, &mut keys)?;
-            } else {
-                keys.insert(shaders.tone_map(out_fmt)?);
-            }
-            let mirrors = self.pipeline_kind == PipelineKind::MainPbr
-                && pass
-                    .objects
-                    .iter()
-                    .any(|obj| obj.reflection_plane.is_some());
-            keys.insert(shaders.forward(
-                builtin_uids::lit_shader(),
-                false,
-                AlphaMode::Opaque,
-                false,
-            )?);
-            for obj in &pass.objects {
-                let mesh = self.cache.mesh(device, &pass.assets, obj.mesh)?;
-                let mesh_version = mesh.version;
-                let sub_mats: Vec<_> = mesh
-                    .submeshes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, sub)| {
-                        let uid = obj
-                            .materials
-                            .get(i)
-                            .and_then(|o| *o)
-                            .map(|h| h.uid)
-                            .or(sub.default_material)
-                            .unwrap_or_else(builtin_uids::default_material);
-                        (uid, sub.aabb_min, sub.aabb_max)
-                    })
-                    .collect();
-                for (i, (mat_uid, min, max)) in sub_mats.into_iter().enumerate() {
-                    let mat = self.cache.material(device, &pass.assets, mat_uid)?;
-                    if obj.cast_shadow
-                        && !matches!(mat.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
-                    {
-                        let mask = (mat.alpha_mode == AlphaMode::Mask).then(|| {
-                            (
-                                mat_uid,
-                                mat.version,
-                                mat.base_color_tex
-                                    .and_then(|id| pass.assets.get_texture_by_uid(id))
-                                    .map(|a| a.0),
-                            )
-                        });
-                        features
-                            .casters
-                            .entry(pass.view_key)
-                            .or_default()
-                            .push(shadow::Caster {
-                                model: obj.model,
-                                mesh: obj.mesh.uid,
-                                version: mesh_version,
-                                submesh: i,
-                                both: mat.double_sided,
-                                mask,
-                            });
-                    }
-                    if self.pipeline_kind == PipelineKind::MainPbr && mat.transmissive {
-                        if let Some((_, source)) = pass.assets.get_material_by_uid(mat_uid)
-                            && let Some(glass) = source.transmission
-                            && glass.lens_radius > 0.
-                            && mat.shader_uid == builtin_uids::lit_shader()
-                        {
-                            features.lenses.entry(pass.view_key).or_default().push(
-                                planar::optics::Lens {
-                                    slot: (obj.object_key, i),
-                                    model: obj.model,
-                                    min,
-                                    max,
-                                    glass,
-                                },
-                            );
-                        }
-                        features.transmitting.insert(pass.target.id);
-                        keys.insert(shaders.opaque_snapshot()?);
-                    }
-                    let forward = shaders.forward(
-                        mat.shader_uid,
-                        mat.use_base_color_texture,
-                        mat.alpha_mode,
-                        mat.double_sided,
-                    )?;
-                    keys.insert(forward);
-                    if forward.blend == gfx::Blend::Replace {
-                        if mat.shader_uid != builtin_uids::lit_shader() {
-                            features.custom_vertices.insert(pass.target.id);
-                        } else if self.pipeline_kind == PipelineKind::MainPbr
-                            && (pass.post_process.enabled() || mirrors)
-                        {
-                            keys.insert(PipelineKey {
-                                reuse_depth: true,
-                                ..forward
-                            });
-                            if let Some(clip) = shaders.shadow(true, mat.double_sided) {
-                                keys.insert(clip);
-                            }
-                        }
-                    }
-                    if obj.cast_shadow
-                        && let Some(k) =
-                            shaders.shadow(mat.alpha_mode == AlphaMode::Mask, mat.double_sided)
-                    {
-                        keys.insert(k);
-                    }
-                }
-            }
-        }
+        let features = forward::FrameQueue::collect(
+            device,
+            shaders,
+            &mut self.cache,
+            frame,
+            present_format,
+            self.pipeline_kind == PipelineKind::MainPbr,
+            &mut keys,
+        )?;
         for key in keys {
             if let std::collections::hash_map::Entry::Vacant(e) = self.pipelines.entry(key) {
                 e.insert(build_pipeline(device, shaders, key)?);
@@ -794,6 +509,8 @@ fn ensure_offscreen_output<'a>(
 
 #[cfg(test)]
 mod tests {
+    mod extensions;
+    mod post_stack;
     use super::*;
     use crate::fileloader::cooked::{MaterialAsset, Transmission};
     use crate::fileloader::shader::{
@@ -1019,14 +736,26 @@ mod tests {
                 .unwrap()
         );
         let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
-        let fwd = snap.passes.iter().find(|p| p.name == "ForwardOpaque").unwrap();
+        let fwd = snap
+            .passes
+            .iter()
+            .find(|p| p.name == "ForwardOpaque")
+            .unwrap();
         let sky = snap.passes.iter().find(|p| p.name == "Skybox").unwrap();
-        let trn = snap.passes.iter().find(|p| p.name == "Transparent").unwrap();
+        let trn = snap
+            .passes
+            .iter()
+            .find(|p| p.name == "Transparent")
+            .unwrap();
         assert_eq!(fwd.rp_group_id, sky.rp_group_id);
         assert_eq!(fwd.rp_group_id, trn.rp_group_id);
 
         // SceneDepth has no downstream reader -> auto StoreOp::Discard + Memoryless!
-        let depth_res = snap.resources.iter().find(|r| r.name == "SceneDepth").unwrap();
+        let depth_res = snap
+            .resources
+            .iter()
+            .find(|r| r.name == "SceneDepth")
+            .unwrap();
         assert!(depth_res.memoryless_eligible);
         assert!(depth_res.is_memoryless);
 
@@ -1041,15 +770,31 @@ mod tests {
                 .unwrap()
         );
         let snap2 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
-        let fwd2 = snap2.passes.iter().find(|p| p.name == "ForwardOpaque").unwrap();
+        let fwd2 = snap2
+            .passes
+            .iter()
+            .find(|p| p.name == "ForwardOpaque")
+            .unwrap();
         let sky2 = snap2.passes.iter().find(|p| p.name == "Skybox").unwrap();
-        let os2 = snap2.passes.iter().find(|p| p.name == "OpaqueSnapshot").unwrap();
-        let trn2 = snap2.passes.iter().find(|p| p.name == "Transparent").unwrap();
+        let os2 = snap2
+            .passes
+            .iter()
+            .find(|p| p.name == "OpaqueSnapshot")
+            .unwrap();
+        let trn2 = snap2
+            .passes
+            .iter()
+            .find(|p| p.name == "Transparent")
+            .unwrap();
         assert_eq!(fwd2.rp_group_id, sky2.rp_group_id);
         assert_ne!(fwd2.rp_group_id, os2.rp_group_id);
         assert_ne!(os2.rp_group_id, trn2.rp_group_id);
         // Depth is sampled by OpaqueSnapshot -> NOT memoryless!
-        let depth2 = snap2.resources.iter().find(|r| r.name == "SceneDepth").unwrap();
+        let depth2 = snap2
+            .resources
+            .iter()
+            .find(|r| r.name == "SceneDepth")
+            .unwrap();
         assert!(!depth2.is_memoryless);
     }
 
@@ -1068,11 +813,19 @@ mod tests {
             number: 1,
             pbr_passes: vec![pass],
         };
-        assert!(renderer.draw(&mut dev, PbrShaders::web(&lib), &frame).unwrap());
+        assert!(
+            renderer
+                .draw(&mut dev, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
         let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
         assert!(!snap.passes.iter().any(|p| p.name == "OpaqueSnapshot"));
         assert!(!snap.passes.iter().any(|p| p.name.starts_with("post_")));
-        let depth = snap.resources.iter().find(|r| r.name == "SceneDepth").unwrap();
+        let depth = snap
+            .resources
+            .iter()
+            .find(|r| r.name == "SceneDepth")
+            .unwrap();
         assert!(depth.is_memoryless);
         assert_eq!(renderer.rg_capture_mode(), RgCaptureMode::Off);
     }
@@ -1091,7 +844,11 @@ mod tests {
                 make_test_pass(2, 20, false, false),
             ],
         };
-        assert!(renderer.draw(&mut dev, PbrShaders::web(&lib), &frame).unwrap());
+        assert!(
+            renderer
+                .draw(&mut dev, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
         // Steady-state frame (shadow atlas cached): 2 views x (merged ForwardOpaque+Skybox + ToneMap) = 4 RPs.
         let frame_steady = Frame {
             number: 2,

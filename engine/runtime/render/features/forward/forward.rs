@@ -1,5 +1,9 @@
 //! Forward PBR rendering features: PrePass, ForwardOpaque, OpaqueSnapshot, Transparent,
 //! plus draw preparation and deferred per-pass BindGroup resolution.
+mod queue;
+mod setup;
+pub(crate) use queue::FrameQueue;
+
 use crate::fileloader::{cooked::AlphaMode, uid::builtin_uids};
 use crate::foundation::Result;
 use crate::foundation::math::{Mat4, Vec3};
@@ -518,18 +522,9 @@ pub fn record_deferred_draws(
                 ("occlusion_texture", &d.occ_view),
                 ("emissive_texture", &d.emi_view),
                 ("detail_texture", &d.detail_view),
-                (
-                    "reflection_depth",
-                    refl_depth.unwrap_or(&d.shadow_view),
-                ),
-                (
-                    "reflection_velocity",
-                    refl_vel.unwrap_or(&env.black_view),
-                ),
-                (
-                    "reflection_history",
-                    refl_hist.unwrap_or(&env.black_view),
-                ),
+                ("reflection_depth", refl_depth.unwrap_or(&d.shadow_view)),
+                ("reflection_velocity", refl_vel.unwrap_or(&env.black_view)),
+                ("reflection_history", refl_hist.unwrap_or(&env.black_view)),
                 ("planar_color", planar_view),
                 ("lightmap", &d.lightmap_view),
                 ("shadow_map", &d.shadow_view),
@@ -561,6 +556,15 @@ pub fn record_deferred_draws(
 pub struct PrePassFeature;
 
 impl RenderFeature for PrePassFeature {
+    fn prepare(
+        &self,
+        graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+        view: &mut ViewBuildContext<'_>,
+        scene: &mut SceneTextures,
+    ) -> Result<()> {
+        view.prepare_post(graph, scene)
+    }
+
     fn name(&self) -> &'static str {
         "PrePassFeature"
     }
@@ -607,6 +611,15 @@ impl RenderFeature for PrePassFeature {
 pub struct ForwardOpaqueFeature;
 
 impl RenderFeature for ForwardOpaqueFeature {
+    fn prepare(
+        &self,
+        _graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+        view: &mut ViewBuildContext<'_>,
+        scene: &mut SceneTextures,
+    ) -> Result<()> {
+        self.prepare_draws(view, scene.reuse_depth)
+    }
+
     fn name(&self) -> &'static str {
         "ForwardOpaqueFeature"
     }
@@ -648,10 +661,9 @@ impl RenderFeature for ForwardOpaqueFeature {
                 && idx < planar_toks.len()
                 && planar_toks[idx].is_none()
             {
-                planar_toks[idx] = Some(pass.read_texture(
-                    scene.planar_colors[idx],
-                    ResourceStateFlags::SHADER_READ_PS,
-                ));
+                planar_toks[idx] = Some(
+                    pass.read_texture(scene.planar_colors[idx], ResourceStateFlags::SHADER_READ_PS),
+                );
             }
         }
 
@@ -711,6 +723,25 @@ struct OpaqueSnapshotParams {
 pub struct OpaqueSnapshotFeature;
 
 impl RenderFeature for OpaqueSnapshotFeature {
+    fn prepare(
+        &self,
+        graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+        view: &mut ViewBuildContext<'_>,
+        scene: &mut SceneTextures,
+    ) -> Result<()> {
+        if view.has_transmitting {
+            scene.opaque_snapshot = Some(graph.create_texture(
+                "OpaqueSnapshot",
+                crate::render::graph::RgTextureDesc::d2(
+                    view.size[0],
+                    view.size[1],
+                    super::SCENE_COLOR,
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn name(&self) -> &'static str {
         "OpaqueSnapshotFeature"
     }
@@ -809,10 +840,9 @@ impl RenderFeature for TransparentFeature {
                 && idx < planar_toks.len()
                 && planar_toks[idx].is_none()
             {
-                planar_toks[idx] = Some(pass.read_texture(
-                    scene.planar_colors[idx],
-                    ResourceStateFlags::SHADER_READ_PS,
-                ));
+                planar_toks[idx] = Some(
+                    pass.read_texture(scene.planar_colors[idx], ResourceStateFlags::SHADER_READ_PS),
+                );
             }
         }
 

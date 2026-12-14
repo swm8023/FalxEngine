@@ -120,7 +120,6 @@ pub struct ViewBuildContext<'a> {
     pub shaders: PbrShaders<'a>,
     pub pipelines: &'a HashMap<PipelineKey, Pipeline>,
     pub cache: &'a mut GpuResourceCache,
-    #[allow(dead_code)]
     pub(crate) resources: &'a mut DrawResources,
     pub pass: &'a PbrPass,
     pub size: [u32; 2],
@@ -135,6 +134,11 @@ pub struct ViewBuildContext<'a> {
     pub animation_seconds: f32,
     pub view_proj: Mat4,
     pub prev_post_state: Option<&'a post::ViewPostState>,
+    pub(crate) post_plan: Option<post::Plan>,
+    pub(crate) history_slots: (
+        crate::render::graph::RgHistorySlot,
+        crate::render::graph::RgHistorySlot,
+    ),
     pub post_prepared: Option<post::ViewPostPlan>,
     pub planar_captures: planar::Captures,
     pub planar_pass_batches: Vec<planar::PlanarPassBatch>,
@@ -144,6 +148,17 @@ pub struct ViewBuildContext<'a> {
 /// Uniform feature contract composed by `MainPbrPipeline` and `PreviewPipeline`.
 pub trait RenderFeature {
     fn name(&self) -> &'static str;
+
+    /// Declare view resources and prepare draw data before any feature registers passes.
+    /// The pipeline publishes the completed SceneTextures on the view blackboard.
+    fn prepare(
+        &self,
+        _graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+        _view: &mut ViewBuildContext<'_>,
+        _scene: &mut SceneTextures,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     fn add_passes<'g, 'e, 'v>(
         &self,

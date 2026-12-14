@@ -1,10 +1,10 @@
-//! Screen-space post-processing features built directly on RenderGraph v2 transient
-//! resources and managed `HistoryRegistry` slots — zero manual `Step::slot()` aliasing
-//! and zero manual `spare_taa`/`spare_adapt` ping-pong banks.
+//! Shared scheduling and shader bindings for screen-space features.
+//! `effects` declares the ordered steps and `setup` imports per-view history.
+mod effects;
+mod setup;
 use crate::fileloader::uid::AssetUid;
 use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{CameraPose, Error, Result};
-use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
     PackedLights, PbrShaders, PipelineExecEnv, PipelineKey, RenderFeature, SCENE_COLOR,
     SceneTextures, ViewBuildContext,
@@ -15,7 +15,9 @@ use crate::render::graph::{
 };
 use crate::render::pbr::{PbrDrawItem, PbrPass, matrix_bytes};
 use crate::render::{ExposureMode, PostProcessSettings as Settings};
-use crate::rhi::{gfx, gpu};
+use crate::rhi::gfx;
+use effects::Target;
+pub use effects::*;
 use std::collections::{HashMap, HashSet};
 
 type Size = [u32; 2];
@@ -31,6 +33,18 @@ pub struct Step {
     pub dst: Name,
     pub size: Size,
     pub inputs: Vec<(Name, Name)>,
+    target: Target,
+    draw_dust: bool,
+}
+
+impl Step {
+    fn format(&self, output: gfx::Format) -> gfx::Format {
+        if self.target == Target::Output {
+            output
+        } else {
+            SCENE_COLOR
+        }
+    }
 }
 
 #[derive(Default, Clone, Debug)]
@@ -39,124 +53,12 @@ pub struct Plan {
     pub geometry: Option<Name>,
     pub dust: bool,
     pub exterior: bool,
-}
-
-fn half(size: Size) -> Size {
-    size.map(|x| x.div_ceil(2))
+    ranges: effects::Ranges,
 }
 
 impl Plan {
     pub fn new(s: &Settings, size: Size) -> Self {
-        let mut plan = Self::default();
-        if !s.enabled() {
-            return plan;
-        }
-        let velocity = s.taa || s.motion_blur || s.ssr;
-        if velocity || s.ao || s.dof || s.fog {
-            plan.geometry = Some(if velocity { "velocity" } else { "pre_depth" });
-        }
-        let mut add = |role, dst, size, inputs: &[(Name, Name)]| {
-            plan.steps.push(Step {
-                role,
-                dst,
-                size,
-                inputs: inputs.to_vec(),
-            });
-        };
-        let depth = (DEPTH_NAME, DEPTH_NAME);
-        let speed = (VELOCITY, VELOCITY);
-        if s.ao {
-            add(
-                "post_ao",
-                "visibility",
-                if s.ao_full_res { size } else { half(size) },
-                &[depth],
-            );
-            add(
-                "post_denoise",
-                "screen_ao",
-                size,
-                &[("src", "visibility"), depth],
-            );
-        }
-        let mut src = "scene";
-        if s.fog {
-            add(
-                "post_scatter",
-                "scatter",
-                half(size),
-                &[depth, ("sun_depth", "shadow")],
-            );
-            plan.exterior = s.exterior_density > 0.;
-            plan.dust = s.dust_intensity > 0. && s.fog_sun > 0.;
-            let mut inputs = vec![("src", src), ("aux", "scatter"), depth];
-            if plan.dust {
-                inputs.push(("sun_depth", "shadow"));
-            }
-            add("post_fog", "fog", size, &inputs);
-            src = "fog";
-        }
-        if s.taa || s.ssr {
-            add(
-                "post_taa",
-                "taa",
-                size,
-                &[("src", src), speed, depth, ("history", "old_taa")],
-            );
-            src = "taa";
-        }
-        if s.exposure_mode == ExposureMode::Auto {
-            add("post_histogram", "bins", [64, 1], &[("src", src)]);
-            add(
-                "post_adapt",
-                "adapt",
-                [1, 1],
-                &[("src", "bins"), ("aux", "old_adapt")],
-            );
-        }
-        if s.dof {
-            add("post_lens", "lens", half(size), &[("src", src), depth]);
-            add("post_bokeh", "bokeh", half(size), &[("src", "lens")]);
-            add(
-                "post_dof",
-                "focused",
-                size,
-                &[("src", src), ("aux", "bokeh"), depth],
-            );
-            src = "focused";
-        }
-        if s.motion_blur {
-            add("post_motion", "motion", size, &[("src", src), speed, depth]);
-            src = "motion";
-        }
-        let gain = ("auto_tex", "adapt");
-        if s.bloom || s.flare {
-            let h = half(size);
-            let q = half(h);
-            add("post_bright", "bright", h, &[("src", src), gain]);
-            add("post_down", "quarter", q, &[("src", "bright")]);
-            add("post_down", "eighth", half(q), &[("src", "quarter")]);
-            add("post_up", "up", q, &[("src", "eighth"), ("aux", "quarter")]);
-            add("post_up", "glow", h, &[("src", "up"), ("aux", "bright")]);
-        }
-        if s.local_exposure {
-            let quarter = half(half(size));
-            add("post_moments", "moments", quarter, &[("src", src), gain]);
-            add(
-                "post_guided",
-                "guided",
-                half(quarter),
-                &[("src", "moments")],
-            );
-        }
-        add(
-            "post_color",
-            "display",
-            size,
-            &[("src", src), gain, ("glow", "glow"), ("aux", "guided")],
-        );
-        add("post_final", "output", size, &[("src", "display")]);
-        plan
+        effects::build(s, size)
     }
 
     pub fn warm(
@@ -177,16 +79,7 @@ impl Plan {
             keys.insert(post_key(shaders, "post_dust", SCENE_COLOR, false)?);
         }
         for step in &self.steps {
-            keys.insert(post_key(
-                shaders,
-                step.role,
-                if step.dst == "output" {
-                    format
-                } else {
-                    SCENE_COLOR
-                },
-                false,
-            )?);
+            keys.insert(post_key(shaders, step.role, step.format(format), false)?);
         }
         Ok(())
     }
@@ -223,6 +116,9 @@ pub fn post_key(
 pub struct ViewPostState {
     pub taa_slot: RgHistorySlot,
     pub adapt_slot: RgHistorySlot,
+    // Slots outlive individual effects. Only sample a slot written on the preceding view.
+    wrote_taa: bool,
+    wrote_adapt: bool,
     pub camera: CameraPose,
     pub size: Size,
     pub vp: Mat4,
@@ -271,6 +167,7 @@ pub struct ViewPostPlan {
     pub old_adapt: Option<RgHandle<TextureTag>>,
     pub ssr_history: Option<RgHandle<TextureTag>>,
     pub has_shadow_sun: bool,
+    handles: Option<HashMap<Name, RgHandle<TextureTag>>>,
 }
 
 impl ViewPostPlan {
@@ -435,146 +332,7 @@ fn build_uniforms(
     (buf, geometry)
 }
 
-/// Prepares per-view post-processing uniforms, jittered projection, and RenderGraph history imports.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_view_post<'g, 'e>(
-    device: &dyn gpu::Device,
-    shaders: PbrShaders<'_>,
-    graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
-    pass: &PbrPass,
-    size: Size,
-    output_format: gfx::Format,
-    lights: &PackedLights,
-    animation_seconds: f32,
-    taa_slot: RgHistorySlot,
-    adapt_slot: RgHistorySlot,
-    prev_state: Option<&ViewPostState>,
-    prepass_depth: Option<RgHandle<TextureTag>>,
-    resources: &mut DrawResources,
-) -> Result<ViewPostPlan> {
-    let s = &pass.post_process;
-    let plan = Plan::new(s, size);
-    let continuous_prev =
-        prev_state.filter(|last| last.size == size && continuous(last.camera, pass.camera));
-    let number = continuous_prev.map_or(0, |h| h.number.wrapping_add(1));
-    let j = if s.taa { jitter(number, size) } else { [0.; 2] };
-    let base = pass
-        .camera
-        .projection(size[0] as f32 / size[1].max(1) as f32)
-        .view_projection();
-    let vp = Mat4::from_translation(Vec3::new(j[0] * 2., -j[1] * 2., 0.)) * base;
-
-    let mut next = ViewPostState {
-        taa_slot,
-        adapt_slot,
-        camera: pass.camera,
-        size,
-        vp,
-        jitter: j,
-        number,
-        models: HashMap::new(),
-    };
-
-    // Import cross-frame history textures through RenderGraph's managed HistoryRegistry.
-    let (old_taa, valid_taa) = if continuous_prev.is_some() && (s.taa || s.ssr) {
-        let imp = graph.import_history(
-            device,
-            "OldTaaHistory",
-            taa_slot,
-            RgTextureDesc::d2(size[0], size[1], SCENE_COLOR),
-            HistoryFallback::Black,
-        )?;
-        if imp.is_valid {
-            (Some(imp.handle), true)
-        } else {
-            (None, false)
-        }
-    } else {
-        (None, false)
-    };
-    let (old_adapt, valid_adapt) =
-        if continuous_prev.is_some() && s.exposure_mode == ExposureMode::Auto {
-            let imp = graph.import_history(
-                device,
-                "OldAdaptHistory",
-                adapt_slot,
-                RgTextureDesc::d2(1, 1, SCENE_COLOR),
-                HistoryFallback::White,
-            )?;
-            if imp.is_valid {
-                (Some(imp.handle), true)
-            } else {
-                (None, false)
-            }
-        } else {
-            (None, false)
-        };
-
-    let (post_bytes, geom_bytes) = build_uniforms(
-        pass,
-        &next,
-        continuous_prev,
-        valid_taa,
-        valid_adapt,
-        output_format,
-        lights,
-        animation_seconds,
-    );
-    let post_uniform = resources.uniform(device, &post_bytes)?;
-
-    let geometry = if let Some(role) = plan.geometry {
-        if role == VELOCITY {
-            next.models = pass
-                .objects
-                .iter()
-                .map(|o| (o.object_key, (o.mesh.uid, o.model)))
-                .collect();
-        }
-        let uniform = resources.uniform(device, &geom_bytes)?;
-        let mut masks = Vec::with_capacity(4);
-        for flags in 0..4 {
-            let mut bytes = Vec::with_capacity(16);
-            vec4(
-                &mut bytes,
-                [(flags & 1) as f32, (flags >> 1) as f32, 0., 0.],
-            );
-            masks.push(resources.uniform(device, &bytes)?);
-        }
-        Some(GeometrySetup {
-            role,
-            uniform,
-            masks,
-        })
-    } else {
-        None
-    };
-
-    let exterior = if plan.exterior && pass.environment.probe.is_some() {
-        let depth_handle = prepass_depth
-            .ok_or_else(|| Error("post_exterior requires prepass depth texture".into()))?;
-        Some(ExteriorSetup {
-            pipeline_key: post_key(shaders, "post_exterior", SCENE_COLOR, false)?,
-            post_uniform: post_uniform.clone(),
-            depth_handle,
-        })
-    } else {
-        None
-    };
-
-    let ssr_history = if s.ssr { old_taa } else { None };
-    Ok(ViewPostPlan {
-        plan,
-        next,
-        post_uniform,
-        geometry,
-        exterior,
-        old_taa,
-        old_adapt,
-        ssr_history,
-        has_shadow_sun: lights.shadow_enabled,
-    })
-}
-
+/// Append motion data only for an object with continuous camera and mesh history.
 pub fn append_previous(
     bytes: &mut Vec<u8>,
     previous: Option<&ViewPostState>,
@@ -691,408 +449,78 @@ fn schedule_post_step<'g, 'e>(
     Ok(())
 }
 
-/// Pre-Forward ambient occlusion (`post_ao` -> `post_denoise`), writing `SceneTextures::screen_ao`.
-pub struct PostPreAoFeature;
-
-impl RenderFeature for PostPreAoFeature {
-    fn name(&self) -> &'static str {
-        "PostPreAoFeature"
-    }
-
-    fn add_passes<'g, 'e, 'v>(
-        &self,
-        graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
-        view: &mut ViewBuildContext<'v>,
-    ) -> Result<()> {
-        let Some(post_view) = view.post_prepared.as_ref() else {
-            return Ok(());
-        };
-        let scene = graph.blackboard().require::<SceneTextures>()?.clone();
-        let Some(screen_ao) = scene.screen_ao else {
-            return Ok(());
-        };
-        let prepass_depth = scene.prepass_depth.unwrap_or(scene.depth);
-        let post_uniform = post_view.post_uniform.clone();
-        let shaders = view.shaders;
-        let ao_steps: Vec<Step> = post_view
-            .plan
-            .steps
-            .iter()
-            .filter(|s| matches!(s.role, "post_ao" | "post_denoise"))
-            .cloned()
-            .collect();
-        if ao_steps.is_empty() {
-            return Ok(());
+/// Per-view virtual textures shared across the sibling feature scopes.
+/// Seed from the scene blackboard only once, after all features have prepared their targets.
+fn post_handles(
+    scene: &SceneTextures,
+    old_taa: Option<RgHandle<TextureTag>>,
+    old_adapt: Option<RgHandle<TextureTag>>,
+) -> HashMap<Name, RgHandle<TextureTag>> {
+    let mut handles = HashMap::with_capacity(24);
+    handles.insert("scene", scene.scene_color);
+    handles.insert("shadow", scene.shadow_atlas);
+    for (name, handle) in [
+        (DEPTH_NAME, scene.prepass_depth),
+        (VELOCITY, scene.velocity),
+        ("old_taa", old_taa),
+        ("old_adapt", old_adapt),
+    ] {
+        if let Some(h) = handle {
+            handles.insert(name, h);
         }
-
-        graph.with_scope("PostAO", |g| -> Result<()> {
-            let mut handles = HashMap::from([(DEPTH_NAME, prepass_depth)]);
-            for step in &ao_steps {
-                let dst = if step.dst == "screen_ao" {
-                    screen_ao
-                } else {
-                    g.create_texture(
-                        format!("Post_{}", step.dst),
-                        RgTextureDesc::d2(step.size[0], step.size[1], SCENE_COLOR),
-                    )
-                };
-                schedule_post_step(
-                    g,
-                    shaders,
-                    step,
-                    &mut handles,
-                    dst,
-                    SCENE_COLOR,
-                    post_uniform.clone(),
-                    None,
-                )?;
-            }
-            Ok(())
-        })
     }
+    handles
 }
 
-/// Full post-processing stack (Fog, Dust, TAA, AutoExposure, DOF, MotionBlur, Bloom,
-/// LocalExposure, ColorGrading, Final output) executed after `TransparentFeature`.
-pub struct PostProcessFeature;
-
-impl RenderFeature for PostProcessFeature {
-    fn name(&self) -> &'static str {
-        "PostProcessFeature"
-    }
-
-    fn add_passes<'g, 'e, 'v>(
-        &self,
-        graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
-        view: &mut ViewBuildContext<'v>,
-    ) -> Result<()> {
-        let Some(post_view) = view.post_prepared.as_ref() else {
-            return Ok(());
-        };
-        let scene = graph.blackboard().require::<SceneTextures>()?.clone();
-        let post_uniform = post_view.post_uniform.clone();
-        let shaders = view.shaders;
-        let taa_slot = post_view.next.taa_slot;
-        let adapt_slot = post_view.next.adapt_slot;
-        let plan_dust = post_view.plan.dust && post_view.has_shadow_sun;
-        let steps: Vec<Step> = post_view
-            .plan
-            .steps
-            .iter()
-            .filter(|s| !matches!(s.role, "post_ao" | "post_denoise"))
-            .cloned()
-            .collect();
-        if steps.is_empty() {
-            return Ok(());
-        }
-
-        let mut handles: HashMap<Name, RgHandle<TextureTag>> = HashMap::from([
-            ("scene", scene.scene_color),
-            ("shadow", scene.shadow_atlas),
-        ]);
-        if let Some(d) = scene.prepass_depth {
-            handles.insert(DEPTH_NAME, d);
-        }
-        if let Some(v) = scene.velocity {
-            handles.insert(VELOCITY, v);
-        }
-        if let Some(h) = post_view.old_taa {
-            handles.insert("old_taa", h);
-        }
-        if let Some(h) = post_view.old_adapt {
-            handles.insert("old_adapt", h);
-        }
-
-        graph.with_scope("PostProcess", |g| -> Result<()> {
-            for step in &steps {
-                let (dst, fmt) = if step.dst == "output" {
-                    (scene.output, scene.output_format)
-                } else {
-                    (
-                        g.create_texture(
-                            format!("Post_{}", step.dst),
-                            RgTextureDesc::d2(step.size[0], step.size[1], SCENE_COLOR),
-                        ),
-                        SCENE_COLOR,
-                    )
-                };
-                if step.dst == "taa" {
-                    g.extract_history(dst, taa_slot, ResourceStateFlags::SHADER_READ_PS)?;
-                } else if step.dst == "adapt" {
-                    g.extract_history(dst, adapt_slot, ResourceStateFlags::SHADER_READ_PS)?;
-                }
-                let dust_key = if step.role == "post_fog" && plan_dust {
-                    Some(post_key(shaders, "post_dust", fmt, false)?)
-                } else {
-                    None
-                };
-                schedule_post_step(
-                    g,
-                    shaders,
-                    step,
-                    &mut handles,
-                    dst,
-                    fmt,
-                    post_uniform.clone(),
-                    dust_key,
-                )?;
+fn schedule_feature<'g, 'e>(
+    graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
+    shaders: PbrShaders<'_>,
+    post: &mut ViewPostPlan,
+    range: std::ops::Range<usize>,
+) -> Result<()> {
+    let scene = graph.blackboard().require::<SceneTextures>()?;
+    let handles = post
+        .handles
+        .get_or_insert_with(|| post_handles(scene, post.old_taa, post.old_adapt));
+    let (screen_ao, output, output_format) = (scene.screen_ao, scene.output, scene.output_format);
+    for step in &post.plan.steps[range] {
+        let dst = match step.target {
+            Target::Output => output,
+            Target::ScreenAo => {
+                screen_ao.ok_or_else(|| Error("AO requires a prepared ScreenAO target".into()))?
             }
-            Ok(())
-        })
+            _ => graph.create_texture(
+                format!("Post_{}", step.dst),
+                RgTextureDesc::d2(step.size[0], step.size[1], SCENE_COLOR),
+            ),
+        };
+        let history = match step.target {
+            Target::TaaHistory => Some(post.next.taa_slot),
+            Target::ExposureHistory => Some(post.next.adapt_slot),
+            _ => None,
+        };
+        if let Some(slot) = history {
+            graph.extract_history(dst, slot, ResourceStateFlags::SHADER_READ_PS)?;
+        }
+        let fmt = step.format(output_format);
+        let dust_key = if step.draw_dust && post.has_shadow_sun {
+            Some(post_key(shaders, "post_dust", fmt, false)?)
+        } else {
+            None
+        };
+        schedule_post_step(
+            graph,
+            shaders,
+            step,
+            handles,
+            dst,
+            fmt,
+            post.post_uniform.clone(),
+            dust_key,
+        )?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::render::graph::{HistoryReuseMode, RenderGraphCache};
-
-    #[test]
-    fn post_dependencies_and_odd_viewports() {
-        let size = [17, 9];
-        let mut s = Settings::default();
-        let baseline = Plan::new(&s, size);
-        assert!(baseline.geometry.is_none() && baseline.steps.is_empty());
-        s.bloom = true;
-        let bloom = Plan::new(&s, size);
-        assert!(bloom.geometry.is_none());
-        assert_eq!(bloom.steps[0].size, [9, 5]);
-        assert_eq!(bloom.steps[2].size, [3, 2]);
-        assert!(
-            !bloom
-                .steps
-                .iter()
-                .any(|v| v.role == "post_histogram" || v.role == "post_ao")
-        );
-        s.bloom = false;
-        s.ao = true;
-        assert_eq!(Plan::new(&s, size).geometry, Some("pre_depth"));
-        s.motion_blur = true;
-        let blur = Plan::new(&s, size);
-        assert_eq!(blur.geometry, Some("velocity"));
-        assert!(!blur.steps.iter().any(|v| v.role == "post_taa"));
-        s.taa = true;
-        s.flare = true;
-        s.dof = true;
-        s.fog = true;
-        s.exposure_mode = ExposureMode::Auto;
-        s.local_exposure = true;
-        let plan = Plan::new(&s, [1, 1]);
-        let mut available = HashSet::from([
-            "scene",
-            "shadow",
-            "old_taa",
-            "old_adapt",
-            VELOCITY,
-            DEPTH_NAME,
-        ]);
-        for op in plan.steps {
-            for (_, src) in op.inputs {
-                assert!(available.contains(src), "{}", src);
-            }
-            assert!(op.size.iter().all(|v| *v > 0));
-            assert!(available.insert(op.dst));
-        }
-        assert!(
-            available.contains("output")
-                && available.contains("glow")
-                && available.contains("adapt")
-                && available.contains("bokeh")
-                && available.contains("fog")
-                && available.contains("guided")
-        );
-    }
-
-    #[test]
-    fn render_graph_pool_aliases_post_targets_safely_across_feature_combinations() {
-        use crate::rhi::gpu::Device as _;
-        // Exercises RenderGraph v2's automatic transient pooling + HistoryRegistry extraction
-        // across combinations of post-processing toggles without manual Step::slot().
-        let dev = crate::render::graph::tests::FakeDevice::default_wgpu_like();
-        let size = [256, 128];
-        let mut cache = RenderGraphCache::default();
-        let taa_slot = cache.allocate_history_slot(HistoryReuseMode::ExactMatch);
-        let adapt_slot = cache.allocate_history_slot(HistoryReuseMode::ExactMatch);
-
-        for mask in [0_u16, 1, 7, 15, 63, 127, 255] {
-            let s = Settings {
-                ao: mask & 1 != 0,
-                ao_full_res: mask & 2 != 0,
-                fog: mask & 4 != 0,
-                taa: mask & 8 != 0,
-                ssr: mask & 16 != 0,
-                dof: mask & 32 != 0,
-                bloom: mask & 64 != 0,
-                motion_blur: mask & 128 != 0,
-                local_exposure: true,
-                exposure_mode: ExposureMode::Auto,
-                ..Settings::default()
-            };
-            let plan = Plan::new(&s, size);
-            let mut graph = cache.begin_frame::<()>();
-            let scene_tex = graph.create_texture("Scene", RgTextureDesc::d2(size[0], size[1], SCENE_COLOR));
-            let depth_tex = graph.create_texture(
-                "Depth",
-                RgTextureDesc::d2(size[0], size[1], gfx::Format::Depth32Float),
-            );
-            let vel_tex = graph.create_texture("Vel", RgTextureDesc::d2(size[0], size[1], SCENE_COLOR));
-            let shadow_tex = graph.create_texture(
-                "Shadow",
-                RgTextureDesc::d2(256, 256, gfx::Format::Depth32Float),
-            );
-            let out_raw = dev
-                .texture(gpu::TextureDesc {
-                    size: [size[0], size[1], 1],
-                    dimension: gfx::Dimension::D2,
-                    format: gfx::Format::Rgba8,
-                    usage: gpu::TextureUsage::RENDER_ATTACHMENT,
-                    mip_levels: 1,
-                    samples: 1,
-                })
-                .unwrap();
-            let out_view = dev.view(&out_raw).unwrap();
-            let out_tex = graph.import_texture(
-                "Output",
-                Some(out_raw),
-                out_view,
-                RgTextureDesc::d2(size[0], size[1], gfx::Format::Rgba8),
-                ResourceStateFlags::UNDEFINED,
-                ResourceStateFlags::PRESENT,
-            );
-
-            // Producer passes
-            {
-                let mut p = graph.add_raster_pass("Seed");
-                p.use_color_target(0, scene_tex, AttachmentAccess::WriteClear([0.; 4]));
-                p.use_color_target(1, vel_tex, AttachmentAccess::WriteClear([0.; 4]));
-                p.use_depth_stencil(depth_tex, AttachmentAccess::WriteClear(1.0));
-                p.execute(|_| Ok(()));
-            }
-            {
-                let mut p = graph.add_raster_pass("SeedShadow");
-                p.use_depth_stencil(shadow_tex, AttachmentAccess::WriteClear(1.0));
-                p.execute(|_| Ok(()));
-            }
-
-            let old_taa = graph
-                .import_history(
-                    &dev,
-                    "OldTaa",
-                    taa_slot,
-                    RgTextureDesc::d2(size[0], size[1], SCENE_COLOR),
-                    HistoryFallback::Black,
-                )
-                .unwrap()
-                .handle;
-            let old_adapt = graph
-                .import_history(
-                    &dev,
-                    "OldAdapt",
-                    adapt_slot,
-                    RgTextureDesc::d2(1, 1, SCENE_COLOR),
-                    HistoryFallback::White,
-                )
-                .unwrap()
-                .handle;
-
-            let mut map = HashMap::from([
-                ("scene", scene_tex),
-                ("shadow", shadow_tex),
-                (DEPTH_NAME, depth_tex),
-                (VELOCITY, vel_tex),
-                ("old_taa", old_taa),
-                ("old_adapt", old_adapt),
-            ]);
-            for step in &plan.steps {
-                let dst = if step.dst == "output" {
-                    out_tex
-                } else {
-                    graph.create_texture(
-                        step.dst,
-                        RgTextureDesc::d2(step.size[0], step.size[1], SCENE_COLOR),
-                    )
-                };
-                if step.dst == "taa" {
-                    graph
-                        .extract_history(dst, taa_slot, ResourceStateFlags::SHADER_READ_PS)
-                        .unwrap();
-                } else if step.dst == "adapt" {
-                    graph
-                        .extract_history(dst, adapt_slot, ResourceStateFlags::SHADER_READ_PS)
-                        .unwrap();
-                }
-                let mut p = graph.add_raster_pass(step.role);
-                for &(_, input) in &step.inputs {
-                    if let Some(&h) = map.get(input) {
-                        let _ = p.read_texture(h, ResourceStateFlags::SHADER_READ_PS);
-                    }
-                }
-                p.use_color_target(0, dst, AttachmentAccess::WriteOverwrite);
-                p.execute(|_| Ok(()));
-                map.insert(step.dst, dst);
-            }
-
-            let mut enc = dev.encoder();
-            let outputs = graph.compile_and_execute(&dev, &mut enc, &mut ()).unwrap();
-            cache.commit_frame_submission(4);
-            if mask == 255 {
-                // With every post pass active, automatic RenderGraph pooling must significantly
-                // reduce physical memory relative to logical transient sum.
-                assert!(
-                    outputs.physical_memory_bytes() < outputs.logical_memory_bytes(),
-                    "expected pool aliasing savings: physical={} logical={}",
-                    outputs.physical_memory_bytes(),
-                    outputs.logical_memory_bytes()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn dust_uses_fog_target_and_skips_disabled_shadow_reads() {
-        let mut s = Settings {
-            dust_intensity: 0.8,
-            ..Settings::default()
-        };
-        s.exterior_density = 0.03;
-        let disabled = Plan::new(&s, [1080, 540]);
-        assert!(!disabled.dust && !disabled.exterior);
-        s.fog = true;
-        let with = Plan::new(&s, [1080, 540]);
-        assert!(with.dust && with.exterior);
-        let fog = with
-            .steps
-            .iter()
-            .find(|step| step.role == "post_fog")
-            .unwrap();
-        assert!(fog.inputs.contains(&("sun_depth", "shadow")));
-        assert!(fog.inputs.contains(&(DEPTH_NAME, DEPTH_NAME)));
-        s.dust_intensity = 0.;
-        let without = Plan::new(&s, [1080, 540]);
-        assert!(!without.dust);
-        assert_eq!(with.steps.len(), without.steps.len());
-        assert!(
-            !without
-                .steps
-                .iter()
-                .find(|step| step.role == "post_fog")
-                .unwrap()
-                .inputs
-                .contains(&("sun_depth", "shadow"))
-        );
-    }
-
-    #[test]
-    fn camera_cut_and_subpixel_sampling() {
-        let a = CameraPose::default();
-        assert!(continuous(a, a));
-        let mut b = a;
-        b.eye[0] += 10.;
-        assert!(!continuous(a, b));
-        for i in 0..16 {
-            let j = jitter(i, [1280, 720]);
-            assert!(j[0].abs() <= 0.5 / 1280. && j[1].abs() <= 0.5 / 720.);
-            assert_eq!(j, jitter(i + 16, [1280, 720]));
-        }
-    }
-}
+mod tests;

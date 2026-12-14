@@ -280,7 +280,55 @@ pub fn allocate_planar_handles<'g, 'e>(
 /// inside nested RenderGraph scopes.
 pub struct PlanarFeature;
 
+impl Captures {
+    /// A diverging lens needs two projections but still writes one capture.
+    pub(super) fn prepare_batches(
+        &self,
+        clip_depth: bool,
+        clear: [f32; 4],
+        mut prep: impl FnMut(&View) -> Result<super::forward::PreparedForward>,
+    ) -> Result<Vec<PlanarPassBatch>> {
+        let mut batches = Vec::with_capacity(self.views.len());
+        for pv in &self.views {
+            let mut prepared = prep(pv)?;
+            if let Some(diverging) = pv.diverging() {
+                let mut far = prep(&diverging)?;
+                prepared.visibility_draws.extend(far.visibility_draws);
+                prepared.opaque_draws.extend(far.opaque_draws);
+                far.background
+                    .transparent
+                    .extend(prepared.background.transparent);
+                prepared.background = far.background;
+            }
+            if let (Some(color), Some(depth_h)) = (pv.color_handle, pv.depth_handle) {
+                batches.push(PlanarPassBatch {
+                    color,
+                    depth: depth_h,
+                    clip_depth,
+                    clear,
+                    visibility: prepared.visibility_draws,
+                    opaque: prepared.opaque_draws,
+                    background: prepared.background,
+                });
+            }
+        }
+        Ok(batches)
+    }
+}
+
 impl RenderFeature for PlanarFeature {
+    fn prepare(
+        &self,
+        graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+        view: &mut ViewBuildContext<'_>,
+        scene: &mut SceneTextures,
+    ) -> Result<()> {
+        let mut captures = prepare_captures(view.pass, view.view_proj, view.size, &view.lenses);
+        scene.planar_colors = allocate_planar_handles(graph, &mut captures);
+        view.planar_captures = captures;
+        Ok(())
+    }
+
     fn name(&self) -> &'static str {
         "PlanarFeature"
     }
@@ -312,7 +360,8 @@ impl RenderFeature for PlanarFeature {
                 {
                     let draws = batch.opaque;
                     let mut p = g.add_raster_pass(format!("PlanarOpaque_{idx}"));
-                    let _shadow = p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
+                    let _shadow =
+                        p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
                     p.use_color_target(0, batch.color, AttachmentAccess::WriteClear(batch.clear));
                     if batch.clip_depth {
                         p.use_depth_readonly(batch.depth);
@@ -345,7 +394,8 @@ impl RenderFeature for PlanarFeature {
                         .map(|(_, d)| d)
                         .collect();
                     let mut p = g.add_raster_pass(format!("PlanarBackground_{idx}"));
-                    let _shadow = p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
+                    let _shadow =
+                        p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
                     p.use_color_target(0, batch.color, AttachmentAccess::ReadModifyWrite);
                     p.use_depth_readonly(batch.depth);
                     p.execute(move |ctx| {
