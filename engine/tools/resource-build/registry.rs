@@ -1,6 +1,7 @@
 use crate::import_gltf::import_gltf;
 use crate::meta::{AssetMeta, MetaKind, SubAssetMeta, TextureMeta, TextureType};
 use crate::project::{AnimationToml, MaterialToml, SceneToml, ShaderUidHeader};
+use crate::store::WorkspaceStore;
 use falx_runtime::{
     fileloader::uid::{AssetIndex, AssetUid, PackagePath, ResourceKind, builtin_uids},
     foundation::{
@@ -348,6 +349,265 @@ pub fn scan_workspace(
     }
 
     Ok((registry, created_metas))
+}
+
+/// Scans an on-demand `WorkspaceStore` (such as `DiskWorkspaceStore`) without loading heavy
+/// external binary files into RAM. Streaming SHA-256 hashes every asset, auto-generates missing
+/// `.meta` files (with empty `platforms`), and writes `.falx/registry.json`.
+pub fn scan_store(store: &dyn WorkspaceStore) -> Result<(AssetRegistry, Vec<String>)> {
+    let mut registry = AssetRegistry::default();
+    registry.register_builtins()?;
+    let mut created_metas = Vec::new();
+
+    let mut asset_paths: Vec<String> = store
+        .list_files()?
+        .into_iter()
+        .filter(|p| p.starts_with("assets/") && !p.ends_with(".meta") && !is_hidden_path(p))
+        .collect();
+
+    // Gather material/lightmap slot usage before creating any missing texture sidecars.
+    asset_paths.sort_by_cached_key(|p| !p.to_ascii_lowercase().ends_with(".toml"));
+    let mut usages = BTreeMap::new();
+    for rel_path in asset_paths {
+        let lower = rel_path.to_ascii_lowercase();
+        if lower.ends_with(".wesl") || lower.ends_with(".bin") {
+            continue;
+        }
+        let source_hash = store.file_hash_prefix(&rel_path)?;
+
+        if lower.ends_with(".scene.toml") {
+            let source_bytes = store.read_file(&rel_path)?;
+            let scene = SceneToml::parse(&rel_path, &source_bytes)?;
+            for lightmap in scene
+                .entities
+                .iter()
+                .filter_map(|e| e.mesh_renderer.as_ref()?.lightmap.as_ref())
+            {
+                usages.insert(lightmap.texture, TextureType::Lightmap);
+            }
+            let pkg = source_to_package_path(&rel_path, ".scene.toml")?;
+            registry.insert(AssetRecord {
+                uid: scene.uid,
+                package_path: pkg,
+                kind: ResourceKind::Scene,
+                source_file: rel_path,
+                meta_file: None,
+                sub_name: None,
+                sub_index: None,
+                source_hash,
+                is_builtin: false,
+            })?;
+        } else if lower.ends_with(".material.toml") {
+            let source_bytes = store.read_file(&rel_path)?;
+            let mat = MaterialToml::parse(&rel_path, &source_bytes)?;
+            for (uid, usage) in [
+                (mat.normal_texture, TextureType::Normal),
+                (mat.metallic_roughness_texture, TextureType::Masks),
+                (mat.base_color_texture, TextureType::Color),
+                (mat.emissive_texture, TextureType::Color),
+                (mat.occlusion_texture, TextureType::Grayscale),
+            ] {
+                if let Some(uid) = uid {
+                    let existing = usages.entry(uid).or_insert(usage);
+                    if *existing == TextureType::Grayscale {
+                        *existing = usage;
+                    }
+                }
+            }
+            let pkg = source_to_package_path(&rel_path, ".material.toml")?;
+            registry.insert(AssetRecord {
+                uid: mat.uid,
+                package_path: pkg,
+                kind: ResourceKind::Material,
+                source_file: rel_path,
+                meta_file: None,
+                sub_name: None,
+                sub_index: None,
+                source_hash,
+                is_builtin: false,
+            })?;
+        } else if lower.ends_with(".anim.toml") {
+            let source_bytes = store.read_file(&rel_path)?;
+            let anim = AnimationToml::parse(&rel_path, &source_bytes)?;
+            let pkg = source_to_package_path(&rel_path, ".anim.toml")?;
+            registry.insert(AssetRecord {
+                uid: anim.uid,
+                package_path: pkg,
+                kind: ResourceKind::AnimationClip,
+                source_file: rel_path,
+                meta_file: None,
+                sub_name: None,
+                sub_index: None,
+                source_hash,
+                is_builtin: false,
+            })?;
+        } else if lower.ends_with(".shader.toml") {
+            let source_bytes = store.read_file(&rel_path)?;
+            let text = std::str::from_utf8(&source_bytes)
+                .map_err(|e| Error(format!("{rel_path}: {e}")))?;
+            let header: ShaderUidHeader =
+                toml::from_str(text).map_err(|e| Error(format!("{rel_path}: {e}")))?;
+            let pkg = source_to_package_path(&rel_path, ".shader.toml")?;
+            let uid = header
+                .uid
+                .unwrap_or_else(|| AssetUid::deterministic("falx.shader", pkg.as_str()));
+            registry.insert(AssetRecord {
+                uid,
+                package_path: pkg,
+                kind: ResourceKind::ShaderLibrary,
+                source_file: rel_path,
+                meta_file: None,
+                sub_name: None,
+                sub_index: None,
+                source_hash,
+                is_builtin: false,
+            })?;
+        } else if let Some((ext, meta_kind)) = classify_external_source(&lower) {
+            let pkg = source_to_package_path(&rel_path, ext)?;
+            let meta_path = format!("{rel_path}.meta");
+            let meta = if store.exists(&meta_path) {
+                let meta_bytes = store.read_file(&meta_path)?;
+                AssetMeta::parse(&meta_path, &meta_bytes)?
+            } else {
+                let uid =
+                    AssetUid::deterministic("falx.asset", &format!("{rel_path}:{source_hash}"));
+                let generated = match meta_kind {
+                    MetaKind::Texture => {
+                        let mut meta = AssetMeta::new_texture(uid, &rel_path);
+                        if let Some(&usage) = usages.get(&uid) {
+                            meta.texture = Some(TextureMeta::for_type(usage));
+                        }
+                        meta
+                    }
+                    MetaKind::Hdri => AssetMeta::new_hdri(uid),
+                    MetaKind::Model => {
+                        let source_bytes = store.read_file(&rel_path)?;
+                        let imported =
+                            import_gltf(&rel_path, &source_bytes, 1.0, true, &|ext_path| {
+                                store.read_file(ext_path).ok()
+                            })?;
+                        let subs = build_model_sub_assets(uid, &imported);
+                        AssetMeta::new_model(uid, subs)
+                    }
+                };
+                store.write_file_atomic(&meta_path, &generated.to_toml_bytes()?)?;
+                created_metas.push(meta_path.clone());
+                generated
+            };
+
+            match meta.kind {
+                MetaKind::Texture => {
+                    registry.insert(AssetRecord {
+                        uid: meta.uid,
+                        package_path: pkg,
+                        kind: ResourceKind::Texture,
+                        source_file: rel_path,
+                        meta_file: Some(meta_path),
+                        sub_name: None,
+                        sub_index: None,
+                        source_hash,
+                        is_builtin: false,
+                    })?;
+                }
+                MetaKind::Hdri => {
+                    registry.insert(AssetRecord {
+                        uid: meta.uid,
+                        package_path: pkg,
+                        kind: ResourceKind::Ibl,
+                        source_file: rel_path,
+                        meta_file: Some(meta_path),
+                        sub_name: None,
+                        sub_index: None,
+                        source_hash,
+                        is_builtin: false,
+                    })?;
+                }
+                MetaKind::Model => {
+                    registry.insert(AssetRecord {
+                        uid: meta.uid,
+                        package_path: pkg.clone(),
+                        kind: ResourceKind::Mesh,
+                        source_file: rel_path.clone(),
+                        meta_file: Some(meta_path.clone()),
+                        sub_name: None,
+                        sub_index: Some(0),
+                        source_hash: source_hash.clone(),
+                        is_builtin: false,
+                    })?;
+                    if let Some(model_meta) = &meta.model {
+                        for sub in &model_meta.sub_assets {
+                            let sub_pkg = pkg.with_sub(&sub.sub_name)?;
+                            registry.insert(AssetRecord {
+                                uid: sub.uid,
+                                package_path: sub_pkg,
+                                kind: sub.kind,
+                                source_file: rel_path.clone(),
+                                meta_file: Some(meta_path.clone()),
+                                sub_name: Some(sub.sub_name.clone()),
+                                sub_index: Some(sub.source_index),
+                                source_hash: source_hash.clone(),
+                                is_builtin: false,
+                            })?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    store.write_file_atomic(".falx/registry.json", &registry.to_json_bytes()?)?;
+    Ok((registry, created_metas))
+}
+
+/// Finds all authoring files in `store` referencing `target_uid` without reading binary assets.
+pub fn find_referencers_in_store(
+    store: &dyn WorkspaceStore,
+    target_uid: AssetUid,
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for path in store.list_files()? {
+        if !path.starts_with("assets/") && path != "project.toml" {
+            continue;
+        }
+        let lower = path.to_ascii_lowercase();
+        let matched = if path == "project.toml" {
+            store
+                .read_file(&path)
+                .ok()
+                .and_then(|b| crate::project::ProjectManifest::parse(&b).ok())
+                .is_some_and(|m| {
+                    m.entry_scene == target_uid || m.default_environment == Some(target_uid)
+                })
+        } else if lower.ends_with(".scene.toml") {
+            store
+                .read_file(&path)
+                .ok()
+                .and_then(|b| SceneToml::parse(&path, &b).ok())
+                .is_some_and(|s| s.referenced_uids().contains(&target_uid))
+        } else if lower.ends_with(".material.toml") {
+            store
+                .read_file(&path)
+                .ok()
+                .and_then(|b| MaterialToml::parse(&path, &b).ok())
+                .is_some_and(|m| m.referenced_uids().contains(&target_uid))
+        } else if lower.ends_with(".meta") {
+            store
+                .read_file(&path)
+                .ok()
+                .and_then(|b| AssetMeta::parse(&path, &b).ok())
+                .is_some_and(|m| {
+                    m.model
+                        .as_ref()
+                        .is_some_and(|mm| mm.material_overrides.values().any(|u| *u == target_uid))
+                })
+        } else {
+            false
+        };
+        if matched {
+            out.push(path);
+        }
+    }
+    Ok(out)
 }
 
 /// Finds all authoring files in `files` that reference `target_uid` (for safe delete warnings).

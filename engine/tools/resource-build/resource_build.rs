@@ -7,6 +7,7 @@ pub mod meta;
 pub mod pak;
 pub mod project;
 pub mod registry;
+pub mod store;
 
 #[cfg(test)]
 mod tests {

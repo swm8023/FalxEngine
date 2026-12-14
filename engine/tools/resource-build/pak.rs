@@ -1,7 +1,8 @@
-use crate::cook::LazyCooker;
+use crate::cook::{DiskCooker, LazyCooker};
 use crate::meta::CookPlatform;
 use crate::project::RenderSettings;
 use crate::registry::AssetRegistry;
+use crate::store::WorkspaceStore;
 use falx_runtime::{
     fileloader::{
         cooked::CookedAsset,
@@ -35,7 +36,35 @@ pub fn build_paks_v3(
     let platform = CookPlatform::from_pak_target(pak_target)?;
     settings.post_process.validate()?;
     let mut cooker = LazyCooker::new(files, registry);
-    let mut cooked = cooker.cook_closure(roots, platform)?;
+    let cooked = cooker.cook_closure(roots, platform)?;
+    pack_cooked_closure(cooked, registry, pak_target, settings, web_shader_library)
+}
+
+/// Cooks all reachable assets for `pak_target` from an on-demand `WorkspaceStore` (such as
+/// `DiskWorkspaceStore`) and partitions them into `.fpak` v3 containers without keeping all
+/// source files in memory.
+pub fn build_paks_v3_from_store(
+    store: &dyn WorkspaceStore,
+    registry: &AssetRegistry,
+    roots: &[AssetUid],
+    pak_target: u32,
+    settings: &RenderSettings,
+    web_shader_library: Option<&ShaderLibrary>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let platform = CookPlatform::from_pak_target(pak_target)?;
+    settings.post_process.validate()?;
+    let mut cooker = DiskCooker::new(store, registry);
+    let cooked = cooker.cook_closure(roots, platform)?;
+    pack_cooked_closure(cooked, registry, pak_target, settings, web_shader_library)
+}
+
+fn pack_cooked_closure(
+    mut cooked: BTreeMap<AssetUid, CookedAsset>,
+    registry: &AssetRegistry,
+    pak_target: u32,
+    settings: &RenderSettings,
+    web_shader_library: Option<&ShaderLibrary>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
     // The asset cache is independent of project settings. Overlay only the
     // copies being packaged so changing settings never requires a re-cook.
     for asset in cooked.values_mut() {

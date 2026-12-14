@@ -781,6 +781,14 @@ pub fn cook_texture_2d(
         w = nw;
         h = nh;
     }
+    let (bw, bh) = format.block_dimensions();
+    if (bw > 1 || bh > 1) && (!w.is_multiple_of(bw) || !h.is_multiple_of(bh)) {
+        let aw = (w / bw).max(1) * bw;
+        let ah = (h / bh).max(1) * bh;
+        rgba = downsample_rgba8(&rgba, w, h, aw, ah, srgb);
+        w = aw;
+        h = ah;
+    }
     if meta.detail_from_height {
         ensure(
             !srgb
@@ -873,5 +881,40 @@ mod texture_filter_tests {
             column,
             [128, 148, 88, 255, 128, 88, 128, 255, 128, 148, 168, 255]
         );
+    }
+
+    fn test_png(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut buf, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let pixels = vec![180_u8; (w * h * 4) as usize];
+            writer.write_image_data(&pixels).unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn compressed_textures_align_to_block_multiples_and_explicit_rgba8_is_honored() {
+        let png = test_png(13, 11);
+        let default_meta = TextureMeta::default_for_name("assets/textures/atrium.png");
+        let cooked = cook_texture_2d("assets/textures/atrium.png", &png, &default_meta, CookPlatform::Web).unwrap();
+        assert_eq!(cooked.format, CookedPixelFormat::Bc3RgbaUnormSrgb);
+        assert_eq!(cooked.width % 4, 0);
+        assert_eq!(cooked.height % 4, 0);
+
+        let mut explicit = default_meta;
+        explicit.platforms.insert(
+            "web".into(),
+            crate::meta::TexturePlatformRule {
+                format: Some(CookedPixelFormat::Rgba8UnormSrgb),
+                max_size: None,
+            },
+        );
+        let rgba = cook_texture_2d("assets/textures/atrium.png", &png, &explicit, CookPlatform::Web).unwrap();
+        assert_eq!(rgba.format, CookedPixelFormat::Rgba8UnormSrgb);
+        assert_eq!((rgba.width, rgba.height), (13, 11));
     }
 }
