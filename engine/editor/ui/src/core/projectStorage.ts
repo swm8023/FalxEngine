@@ -1,3 +1,4 @@
+import { EMPTY_STREAM_PROGRESS } from "./streamProgressStore";
 import type {
   AssetRecord,
   ModelInspection,
@@ -5,6 +6,44 @@ import type {
   TextureInspection,
   TexturePlatform,
 } from "./types";
+
+export { EMPTY_STREAM_PROGRESS };
+
+interface HostZstdPoolModule {
+  isZstdFrame: (bytes: Uint8Array) => boolean;
+  getSharedZstdPool: () => {
+    decode: (bytes: Uint8Array, signal?: AbortSignal) => Promise<Uint8Array>;
+  };
+}
+
+let zstdPoolModulePromise: Promise<HostZstdPoolModule | null> | null = null;
+
+function loadZstdPoolModule(): Promise<HostZstdPoolModule | null> {
+  if (!zstdPoolModulePromise) {
+    const url = new URL("./zstd-pool.js", window.location.href).href;
+    zstdPoolModulePromise = (import(/* @vite-ignore */ url) as Promise<HostZstdPoolModule>).catch(
+      () => null
+    );
+  }
+  return zstdPoolModulePromise;
+}
+
+function isZstdMagic(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x28 &&
+    bytes[1] === 0xb5 &&
+    bytes[2] === 0x2f &&
+    bytes[3] === 0xfd
+  );
+}
+
+async function decodeStreamBytes(bytes: Uint8Array, signal: AbortSignal): Promise<Uint8Array> {
+  if (!isZstdMagic(bytes)) return bytes;
+  const mod = await loadZstdPoolModule();
+  if (!mod) return bytes;
+  return mod.getSharedZstdPool().decode(bytes, signal);
+}
 
 export interface WasmEngineHandle {
   camera: () => { eye: [number, number, number]; lookAt: [number, number, number] };
@@ -66,15 +105,8 @@ interface ExtractSubResponse {
   files: Record<string, string>;
 }
 
-export const EMPTY_STREAM_PROGRESS: StreamProgress = {
-  queued: 0,
-  loading: 0,
-  loaded: 0,
-  failed: 0,
-  settled: true,
-};
-
-const MAX_STREAM_CONCURRENCY = 6;
+const MAX_STREAM_CONCURRENCY = 10;
+const PROGRESS_THROTTLE_MS = 100;
 
 export function triggerDownload(data: BlobPart, name: string, type = "application/octet-stream"): void {
   const blob = data instanceof Blob ? data : new Blob([data], { type });
@@ -98,6 +130,7 @@ interface StreamRequest {
   uid: string;
   platform: TexturePlatform;
   priority: number;
+  retainPreview: boolean;
   controller: AbortController;
   ready: Promise<void>;
   resolve: () => void;
@@ -120,6 +153,9 @@ export class ProjectClient {
   private failedSet = new Set<string>();
   private kindByUid = new Map<string, string>();
   private disposed = false;
+  private lastProgressEmitAt = 0;
+  private progressTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastReportedSettled = true;
 
   constructor(
     private readonly engine: WasmEngineHandle,
@@ -130,7 +166,15 @@ export class ProjectClient {
 
   dispose(): void {
     this.disposed = true;
+    this.clearProgressTimer();
     this.cancelStream();
+  }
+
+  private clearProgressTimer(): void {
+    if (this.progressTimer !== null) {
+      clearTimeout(this.progressTimer);
+      this.progressTimer = null;
+    }
   }
 
   private cancelStream(): void {
@@ -138,7 +182,7 @@ export class ProjectClient {
     this.queue = [];
     this.loadedSet.clear();
     this.failedSet.clear();
-    this.emitProgress();
+    this.emitProgress(true);
   }
 
   private refreshKindMap(): void {
@@ -149,7 +193,7 @@ export class ProjectClient {
     }
   }
 
-  private emitProgress(): void {
+  private emitProgress(immediate = false): void {
     const queued = this.queue.length;
     const loading = this.requests.size - queued;
     const loaded = this.loadedSet.size;
@@ -158,7 +202,26 @@ export class ProjectClient {
     this.progress = { queued, loading, loaded, failed, settled };
     this.canvas.dataset.pendingAssets = String(queued + loading);
     this.canvas.dataset.assetsSettled = String(settled);
-    this.onProgress(this.progress);
+
+    const now = performance.now();
+    const settledChanged = settled !== this.lastReportedSettled;
+    if (immediate || settled || settledChanged || now - this.lastProgressEmitAt >= PROGRESS_THROTTLE_MS) {
+      this.clearProgressTimer();
+      this.lastProgressEmitAt = now;
+      this.lastReportedSettled = settled;
+      this.onProgress(this.progress);
+      return;
+    }
+    if (this.progressTimer === null) {
+      const delay = Math.max(16, PROGRESS_THROTTLE_MS - (now - this.lastProgressEmitAt));
+      this.progressTimer = setTimeout(() => {
+        this.progressTimer = null;
+        if (this.disposed) return;
+        this.lastProgressEmitAt = performance.now();
+        this.lastReportedSettled = this.progress.settled;
+        this.onProgress(this.progress);
+      }, delay);
+    }
   }
 
   private cancelRequest(req: StreamRequest): void {
@@ -182,17 +245,32 @@ export class ProjectClient {
   }
 
   // A foreground preview promotes a queued scene request or joins its in-flight promise.
-  private request(uid: string, platform: TexturePlatform, priority: number): Promise<void> {
+  private request(
+    uid: string,
+    platform: TexturePlatform,
+    priority: number,
+    retainPreview = false
+  ): Promise<void> {
     const key = `${platform}/${uid}`;
     const existing = this.requests.get(key);
     if (existing) {
       existing.priority = Math.min(priority, existing.priority);
+      if (retainPreview) existing.retainPreview = true;
       return existing.ready;
     }
     let resolve!: () => void;
     let reject!: (reason: unknown) => void;
     const ready = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
-    const req = { uid, platform, priority, controller: new AbortController(), ready, resolve, reject };
+    const req: StreamRequest = {
+      uid,
+      platform,
+      priority,
+      retainPreview,
+      controller: new AbortController(),
+      ready,
+      resolve,
+      reject,
+    };
     this.requests.set(key, req);
     this.queue.push(req);
     return ready;
@@ -230,15 +308,22 @@ export class ProjectClient {
         const text = await resp.text().catch(() => `HTTP ${resp.status}`);
         throw new Error(`HTTP ${resp.status}: ${text}`);
       }
-      const bytes = new Uint8Array(await resp.arrayBuffer());
+      const rawBytes = new Uint8Array(await resp.arrayBuffer());
+      if (signal.aborted) return;
+      const bytes = await decodeStreamBytes(rawBytes, signal);
       if (signal.aborted) return;
       if (platform === "web") {
-        this.engine.input(bytes);
-        this.engine.call("editor_apply_cooked_asset", uid);
-        const nextDeps = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
-        this.loadedSet.add(uid);
-        this.failedSet.delete(uid);
-        this.enqueueUids(nextDeps);
+        if (req.retainPreview) {
+          this.engine.call("editor_cache_texture_variant", uid, platform, bytes);
+        }
+        if (!req.retainPreview || !this.loadedSet.has(uid)) {
+          this.engine.input(bytes);
+          this.engine.call("editor_apply_cooked_asset", uid);
+          const nextDeps = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+          this.loadedSet.add(uid);
+          this.failedSet.delete(uid);
+          this.enqueueUids(nextDeps);
+        }
       } else {
         this.engine.call("editor_cache_texture_variant", uid, platform, bytes);
       }
@@ -265,6 +350,7 @@ export class ProjectClient {
   }
 
   async bootstrap(): Promise<BootstrapResponse> {
+    void loadZstdPoolModule();
     const resp = await fetch("/api/project/bootstrap", {
       credentials: "same-origin",
       cache: "no-store",
@@ -377,6 +463,11 @@ export class ProjectClient {
     // Force immediate re-fetch & GPU hot-swap for the edited asset from backend cache.
     const changed = [uid, ...(saved.invalidated_uids || [])];
     this.invalidate(changed);
+    // Keep the actively edited texture in the bounded Texture Editor working buffer too so
+    // an intervening render frame releasing scene CPU pixels never triggers a second fetch.
+    void this.request(uid, "web", -1, true).catch((err) => {
+      if (err.name !== "AbortError") this.onLog(`异步加载资产 ${uid} 失败: ${err.message}`, "warn");
+    });
     this.enqueueUids([...new Set([...changed, ...pending])]);
   }
 
@@ -481,7 +572,7 @@ export class ProjectClient {
     const readMip = () => this.engine.exports.editor_texture_mip(uid, platform, mipLevel) as Uint8Array | undefined;
     let pixels = readMip();
     if (!pixels) {
-      const ready = this.request(uid, platform, -1);
+      const ready = this.request(uid, platform, -1, true);
       this.queue.sort((a, b) => a.priority - b.priority);
       this.pump();
       await ready;

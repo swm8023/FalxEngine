@@ -1,11 +1,13 @@
 import React from "react";
 import { Icon } from "@/components/Icon";
 import { useEditorStore } from "@/core/editorStore";
+import { useStreamProgressStore } from "@/core/streamProgressStore";
 import { countEffects } from "@/core/postProcess";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 
 export const WorldSettingsPanel: React.FC = () => {
-  const { snapshot, storageLabel } = useEditorStore();
+  const snapshot = useEditorStore((s) => s.snapshot);
+  const storageLabel = useEditorStore((s) => s.storageLabel);
   const setRegionOpen = useWorkbenchStore((s) => s.setRegionOpen);
 
   return (
@@ -69,7 +71,9 @@ export const WorldSettingsPanel: React.FC = () => {
 };
 
 export const RenderDiagnosticsPanel: React.FC = () => {
-  const { backendLabel, snapshot, streamProgress } = useEditorStore();
+  const backendLabel = useEditorStore((s) => s.backendLabel);
+  const pendingWritesCount = useEditorStore((s) => s.snapshot.pendingWrites.length);
+  const streamProgress = useStreamProgressStore((s) => s.progress);
   const setRegionOpen = useWorkbenchStore((s) => s.setRegionOpen);
 
   return (
@@ -96,7 +100,7 @@ export const RenderDiagnosticsPanel: React.FC = () => {
           </div>
           <div className="metric-tile">
             <div className="metric-k">待写入变更</div>
-            <div className="metric-v">{snapshot.pendingWrites.length}</div>
+            <div className="metric-v">{pendingWritesCount}</div>
           </div>
           <div className="metric-tile">
             <div className="metric-k">异步流式已加载</div>

@@ -5,6 +5,21 @@ import { panelRegistry } from "@/core/panelRegistry";
 import { DEFAULT_WORKBENCH_LAYOUT, useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import { useEditorStore } from "@/core/editorStore";
+import { useStreamProgressStore } from "@/core/streamProgressStore";
+
+const StreamProgressChip: React.FC = () => {
+  const streamProgress = useStreamProgressStore((s) => s.progress);
+  const streamTotal = streamProgress.loaded + streamProgress.queued + streamProgress.loading;
+  return (
+    <span id="stream-progress" className="status-chip">
+      {streamProgress.settled
+        ? streamTotal > 0
+          ? `资产就绪 (${streamProgress.loaded}${streamProgress.failed > 0 ? ` · ${streamProgress.failed} 失败` : ""})`
+          : "资产就绪"
+        : `异步加载资产: ${streamProgress.loaded} / ${streamTotal}`}
+    </span>
+  );
+};
 
 interface WorkbenchShellProps {
   header: React.ReactNode;
@@ -23,8 +38,6 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   const clearUnreadErrors = useConsoleStore((s) => s.clearUnreadErrors);
   const mode = useEditorStore((s) => s.bridge?.mode || "wasm");
   const isReadOnly = useEditorStore((s) => s.isReadOnly);
-  const streamProgress = useEditorStore((s) => s.streamProgress);
-  const streamTotal = streamProgress.loaded + streamProgress.queued + streamProgress.loading;
 
   const leftPanels = panelRegistry.byRegion("left");
   const rightPanels = panelRegistry.byRegion("right");
@@ -219,13 +232,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
           {statusMessage}
         </span>
         <span className="status-spacer" />
-        <span id="stream-progress" className="status-chip">
-          {streamProgress.settled
-            ? streamTotal > 0
-              ? `资产就绪 (${streamProgress.loaded}${streamProgress.failed > 0 ? ` · ${streamProgress.failed} 失败` : ""})`
-              : "资产就绪"
-            : `异步加载资产: ${streamProgress.loaded} / ${streamTotal}`}
-        </span>
+        <StreamProgressChip />
         {isReadOnly && (
           <>
             <span className="pill-sep" />

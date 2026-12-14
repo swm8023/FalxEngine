@@ -38,7 +38,8 @@ thread_local! {
     static EDITOR: RefCell<Editor> = RefCell::new(Editor::new(DirectoryProject::new("Untitled")));
     static LOADED_ASSET_KEYS: RefCell<BTreeMap<AssetUid, String>> = const { RefCell::new(BTreeMap::new()) };
     static PENDING_REMOTE_DEPS: RefCell<Vec<AssetUid>> = const { RefCell::new(Vec::new()) };
-    // Web textures already live in AssetStore. Keep other platforms out of the live scene.
+    // Bounded working buffer for active Texture Editor mip/channel inspection (all platforms,
+    // including Web after scene CPU texture pixels have been released post-WebGPU upload).
     static TEXTURE_VARIANTS: RefCell<VecDeque<(AssetUid, CookPlatform, Arc<TextureAsset>)>> =
         const { RefCell::new(VecDeque::new()) };
 }
@@ -167,7 +168,7 @@ fn execute<T>(f: impl FnOnce(&mut Editor) -> Result<T>) -> i32 {
 
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_load_shaders() -> i32 {
-    let bytes = runtime::input();
+    let bytes = runtime::take_input();
     runtime::result(runtime::load_web_shaders(&bytes))
 }
 
@@ -198,7 +199,7 @@ struct BackendSyncPayload {
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_open_bootstrap() -> i32 {
     let res = (|| -> Result<Vec<u8>> {
-        let payload: BootstrapPayload = serde_json::from_slice(&runtime::input())
+        let payload: BootstrapPayload = serde_json::from_slice(&runtime::take_input())
             .map_err(|e| Error(format!("invalid bootstrap payload: {e}")))?;
         let files: BTreeMap<String, Vec<u8>> = payload
             .files
@@ -253,7 +254,7 @@ pub fn editor_open_bootstrap() -> i32 {
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_sync_backend() -> i32 {
     let res = (|| -> Result<Vec<u8>> {
-        let payload: BackendSyncPayload = serde_json::from_slice(&runtime::input())
+        let payload: BackendSyncPayload = serde_json::from_slice(&runtime::take_input())
             .map_err(|e| Error(format!("invalid backend sync payload: {e}")))?;
         let full_files = payload.files.map(|m| {
             m.into_iter()
@@ -311,7 +312,7 @@ pub fn editor_sync_backend() -> i32 {
 /// dependencies locally, and outputs JSON `Vec<String>` of remaining remote UIDs to fetch.
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_apply_cooked_asset(uid_str: String) -> i32 {
-    let bytes = runtime::input();
+    let bytes = runtime::take_input();
     let res = (|| -> Result<Vec<u8>> {
         let uid = AssetUid::parse(&uid_str)?;
         let (cooked, raw_deps) = EDITOR.with(|e| {
@@ -324,7 +325,8 @@ pub fn editor_apply_cooked_asset(uid_str: String) -> i32 {
                 )
             })
         })?;
-        runtime::hot_swap_asset(uid, &cooked);
+        drop(bytes);
+        runtime::hot_swap_asset_owned(uid, cooked);
         PENDING_REMOTE_DEPS.with(|p| p.borrow_mut().retain(|u| *u != uid));
 
         let (local_delta, remote_deps) = if raw_deps.is_empty() {
@@ -332,7 +334,7 @@ pub fn editor_apply_cooked_asset(uid_str: String) -> i32 {
         } else {
             EDITOR.with(|e| {
                 LOADED_ASSET_KEYS.with(|keys| {
-                    asset_ops::cook_closure_streaming(
+                    asset_ops::cook_new_deps_streaming(
                         &mut e.borrow_mut().project,
                         &raw_deps,
                         CookPlatform::Web,
@@ -342,7 +344,7 @@ pub fn editor_apply_cooked_asset(uid_str: String) -> i32 {
             })?
         };
         for (dep_uid, dep_asset) in local_delta {
-            runtime::hot_swap_asset(dep_uid, &dep_asset);
+            runtime::hot_swap_asset_owned(dep_uid, dep_asset);
         }
         let out: Vec<String> = remote_deps.iter().map(|u| u.to_canonical()).collect();
         Ok(serde_json::to_vec(&out).unwrap_or_else(|_| b"[]".to_vec()))
@@ -840,22 +842,22 @@ pub fn editor_update_material(uid_str: String) -> i32 {
     runtime::result(res)
 }
 
-/// Cache the compressed mip chain for a non-Web preview. Limit auxiliary WASM memory
-/// while always retaining the most recently opened texture, even if oversized.
+/// Retains the active Texture Editor's compressed mip chain in a bounded working buffer (capped
+/// at 128 MiB while always preserving the most recently opened texture) so switching mip levels
+/// or color channels never re-downloads, even after Web scene CPU pixels are freed post-GPU upload.
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_cache_texture_variant(uid_str: String, target: String, bytes: &[u8]) -> i32 {
     runtime::result((|| {
         let uid = AssetUid::parse(&uid_str)?;
         let platform = CookPlatform::parse(&target)?;
-        ensure(
-            platform != CookPlatform::Web,
-            "Web uses the scene asset store",
-        )?;
-        let tex = TextureAsset::decode(bytes)?;
+        let CookedAsset::Texture(tex) = CookedAsset::decode_auto(bytes)? else {
+            return Err(Error("cached variant payload is not a cooked texture".into()));
+        };
+        let tex_bytes: usize = tex.mips.iter().map(|m| m.data.len()).sum();
         TEXTURE_VARIANTS.with(|v| {
             let mut cache = v.borrow_mut();
             cache.retain(|(id, p, _)| (*id, *p) != (uid, platform));
-            let mut size = bytes.len();
+            let mut size = tex_bytes;
             cache.retain(|(_, _, t)| {
                 size += t.mips.iter().map(|m| m.data.len()).sum::<usize>();
                 size <= 128 * 1024 * 1024
@@ -876,14 +878,7 @@ pub fn editor_texture_mip(
 ) -> std::result::Result<Option<Vec<u8>>, wasm_bindgen::JsError> {
     let uid = AssetUid::parse(&uid_str)?;
     let platform = CookPlatform::parse(&target)?;
-    let tex = if platform == CookPlatform::Web {
-        LOADED_ASSET_KEYS.with(|keys| {
-            if !keys.borrow().contains_key(&uid) {
-                return None;
-            }
-            runtime::with(|s| s.app.assets.get_texture_by_uid(uid).map(|(_, t)| t))
-        })
-    } else {
+    let lookup_variant = || {
         TEXTURE_VARIANTS.with(|v| {
             let mut cache = v.borrow_mut();
             let index = cache
@@ -894,6 +889,18 @@ pub fn editor_texture_mip(
             cache.push_front(entry);
             Some(tex)
         })
+    };
+    let tex = if platform == CookPlatform::Web {
+        LOADED_ASSET_KEYS
+            .with(|keys| {
+                if !keys.borrow().contains_key(&uid) {
+                    return None;
+                }
+                runtime::with(|s| s.app.assets.get_texture_by_uid(uid).map(|(_, t)| t))
+            })
+            .or_else(lookup_variant)
+    } else {
+        lookup_variant()
     };
     let Some(tex) = tex else { return Ok(None) };
     let mut info = EDITOR.with(|e| {
