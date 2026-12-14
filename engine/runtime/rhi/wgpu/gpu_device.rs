@@ -1190,9 +1190,13 @@ impl WgpuDevice {
                         wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
                     }
                     gpu::LoadOp::DontCare => {
-                        // SAFETY: RenderGraph guarantees DontCare is only emitted for
-                        // full-target overwrites or discarded transient attachments.
-                        wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+                        if self.load_op_dont_care {
+                            // SAFETY: RenderGraph guarantees DontCare is only emitted for
+                            // full-target overwrites or discarded transient attachments.
+                            wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+                        } else {
+                            wgpu::LoadOp::Load
+                        }
                     }
                 };
                 Ok(Some(wgpu::RenderPassColorAttachment {
@@ -1215,9 +1219,15 @@ impl WgpuDevice {
                             gpu::LoadOp::Load => wgpu::LoadOp::Load,
                             gpu::LoadOp::Clear(depth) => wgpu::LoadOp::Clear(depth),
                             gpu::LoadOp::DontCare => {
-                                // SAFETY: RenderGraph guarantees DontCare is only emitted for
-                                // full-target overwrites or discarded transient attachments.
-                                wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+                                if self.load_op_dont_care {
+                                    // SAFETY: RenderGraph guarantees DontCare is only emitted for
+                                    // full-target overwrites or discarded transient attachments.
+                                    wgpu::LoadOp::DontCare(unsafe {
+                                        wgpu::LoadOpDontCare::enabled()
+                                    })
+                                } else {
+                                    wgpu::LoadOp::Load
+                                }
                             }
                         },
                         store: store(op),

@@ -304,6 +304,9 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
         subresource: SubresourceRange,
         state: ResourceStateFlags,
     ) -> RgRead<TextureTag> {
+        if !self.graph.validate_texture_handle(handle, "texture read") {
+            return RgRead::new(handle, self.pass_id, subresource);
+        }
         self.graph.record_access(ResourceAccessRecord {
             pass_id: self.pass_id,
             resource: ResourceRef::Texture(handle.index),
@@ -336,6 +339,12 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
             self.kind_tag, 0,
             "read_input_attachment is only valid on Raster passes"
         );
+        if !self
+            .graph
+            .validate_texture_handle(handle, "input attachment")
+        {
+            return RgRead::new(handle, self.pass_id, subresource);
+        }
         self.graph
             .cache
             .input_attachments
@@ -374,6 +383,9 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
         subresource: SubresourceRange,
         state: ResourceStateFlags,
     ) -> RgWrite<TextureTag> {
+        if !self.graph.validate_texture_handle(handle, "texture write") {
+            return RgWrite::new(handle, self.pass_id, subresource);
+        }
         let mode = if state.intersects(
             ResourceStateFlags::STORAGE_READ_WRITE_CS
                 | ResourceStateFlags::STORAGE_READ_WRITE_PS
@@ -404,6 +416,9 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
         handle: RgHandle<BufferTag>,
         state: ResourceStateFlags,
     ) -> RgRead<BufferTag> {
+        if !self.graph.validate_buffer_handle(handle, "buffer read") {
+            return RgRead::new(handle, self.pass_id, SubresourceRange::ALL);
+        }
         self.graph.record_access(ResourceAccessRecord {
             pass_id: self.pass_id,
             resource: ResourceRef::Buffer(handle.index),
@@ -425,6 +440,9 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
         handle: RgHandle<BufferTag>,
         state: ResourceStateFlags,
     ) -> RgWrite<BufferTag> {
+        if !self.graph.validate_buffer_handle(handle, "buffer write") {
+            return RgWrite::new(handle, self.pass_id, SubresourceRange::ALL);
+        }
         let mode = if state.intersects(
             ResourceStateFlags::STORAGE_READ_WRITE_CS | ResourceStateFlags::STORAGE_READ_WRITE_PS,
         ) {
@@ -500,6 +518,16 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
             self.kind_tag, 0,
             "use_color_target is only valid on Raster passes"
         );
+        if !self.graph.validate_texture_handle(handle, "color target") {
+            return RgWrite::new(handle, self.pass_id, subresource);
+        }
+        if let Some(resolve) = resolve_target
+            && !self
+                .graph
+                .validate_texture_handle(resolve, "color resolve target")
+        {
+            return RgWrite::new(handle, self.pass_id, subresource);
+        }
         let (required_state, mode) = match access {
             AttachmentAccess::FetchReadWrite(_) => (
                 ResourceStateFlags::COLOR_ATTACHMENT_FETCH_RW,
@@ -582,6 +610,9 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
             self.kind_tag, 0,
             "use_depth_stencil is only valid on Raster passes"
         );
+        if !self.graph.validate_texture_handle(handle, "depth stencil") {
+            return RgWrite::new(handle, self.pass_id, subresource);
+        }
         let initial_load = match access {
             AttachmentAccess::WriteClear(d) => gpu::LoadOp::Clear(d),
             AttachmentAccess::WriteOverwrite => gpu::LoadOp::DontCare,
@@ -632,6 +663,12 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
             self.kind_tag, 0,
             "use_depth_readonly is only valid on Raster passes"
         );
+        if !self
+            .graph
+            .validate_texture_handle(handle, "readonly depth")
+        {
+            return RgRead::new(handle, self.pass_id, subresource);
+        }
         self.depth_target = Some(DepthStencilBinding {
             texture: handle.index,
             subresource,
