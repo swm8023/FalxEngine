@@ -42,6 +42,7 @@ export interface EngineBridge {
   redo(): void;
   switchScene(sceneUid: string): void;
   previewCamera?(pose: ViewPose, cut: boolean): void;
+  focusEntity?(id: number, aspect: number): void;
   setPostProcess(value: PostProcessSettings, commit: boolean): void;
   setPostProcessBypass(bypass: boolean): void;
   postProcessWarning(): string | null;

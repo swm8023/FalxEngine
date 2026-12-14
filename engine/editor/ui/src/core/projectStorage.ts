@@ -1,6 +1,7 @@
 import type { ThumbnailIndexMap } from "./types";
 
 export interface WasmEngineHandle {
+  camera: () => { eye: [number, number, number]; lookAt: [number, number, number] };
   exports: Record<string, (...args: unknown[]) => unknown>;
   call: (name: string, ...args: unknown[]) => number;
   input: (value: string | Uint8Array) => void;

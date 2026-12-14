@@ -11,7 +11,15 @@ rustup target add wasm32-unknown-unknown
 cargo run
 ```
 
-打开 `http://127.0.0.1:8810/`。拖动视口旋转相机，滚轮缩放；使用 `cargo run -- editor --port 8811` 指定端口。
+打开 `http://127.0.0.1:8810/`。使用 `cargo run -- editor --port 8811` 指定端口。
+
+### 场景视口导航
+
+在场景中按住鼠标右键转头，配合 **W/S** 沿视线前进和后退、**A/D** 左右平移、**Q/E** 垂直下降和上升。**Shift** 临时加速至三倍。按住右键时滚轮调节移动速度（0.25–16 m/s），松开右键立即停止。拖动期间按 **Esc** 返回操作起点。
+
+**Alt + 左键** 围绕观察点旋转，**中键** 平移，滚轮缩放。在场景层级选中对象后按 **F** 聚焦。模型、材质标签页仍可直接拖动旋转预览。
+
+视口标签栏的相机菜单可调整移速、鼠标灵敏度、加速时间、移动平滑和 Y 轴反转，偏好保存在当前浏览器。点击 **回到主相机** 恢复场景机位。自由视角只影响编辑器预览，不写入工程或撤销历史。
 
 `cargo run -- build` 构建 `dist/editor/`（含编辑器 Wasm、模块化原生 ESM UI 与内置 Web `shaders.fshader`）。通过 `cargo run` 或 `cargo run -- editor` 启动的本地服务同时提供同源导出 API（`/api/export/<web|dx12|vulkan|android>`）。
 
@@ -90,6 +98,7 @@ cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --locked
 cargo run -- build
 npm ci
 npm run test:host
+node --test engine/tools/navigation.test.mjs
 npm run test:browser
 npm run test:vulkan
 npm run test:android

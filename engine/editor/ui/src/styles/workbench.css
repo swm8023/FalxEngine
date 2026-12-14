@@ -287,6 +287,20 @@
 .viewport-wrap { position: absolute; inset: 0; }
 .viewport-canvas { width: 100%; height: 100%; display: block; cursor: grab; }
 .viewport-canvas:active { cursor: grabbing; }
+.viewport-canvas[data-scene="true"] { cursor: default; outline: none; touch-action: none; }
+.viewport-canvas[data-flying="true"] { cursor: crosshair; }
+#nav-settings { white-space: nowrap; font: 11px var(--font-ui); color: var(--text-secondary); }
+#nav-settings:hover, #nav-settings:has(+ :popover-open) { color: var(--text-primary); border-color: var(--accent-border); }
+#nav-panel {
+  position: fixed; inset: auto; margin: 0; width: min(284px, 96vw); max-height: calc(100vh - 10px);
+  background: var(--surface-2); border: 0; box-shadow: var(--shadow-pop); border-radius: var(--radius-md);
+  padding: 10px 12px; color: var(--text-primary); font: 12px/1.5 var(--font-ui); color-scheme: dark;
+}
+.nav-row { display: flex; align-items: center; justify-content: space-between; min-height: 31px; }
+.nav-row input[type="range"] { width: 116px; margin-left: auto; }
+.nav-row span { width: 58px; text-align: right; font: 11px var(--font-mono); color: var(--text-secondary); }
+.nav-help { border-top: 1px solid var(--border-default); padding: 8px 0; color: var(--text-secondary); font-size: 11px; line-height: 1.8; }
+#nav-reset-view { width: 100%; justify-content: center; }
 .loading-overlay {
   position: absolute; inset: 0;
   display: grid; place-items: center;

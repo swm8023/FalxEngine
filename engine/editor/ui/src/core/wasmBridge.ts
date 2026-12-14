@@ -18,6 +18,7 @@ import type {
 } from "./types";
 import { useConsoleStore } from "./consoleStore";
 import { useEditorStore } from "./editorStore";
+import { attachNavigation, useViewState } from "./navigation";
 
 interface HostEngineModule {
   createEngine: (
@@ -25,11 +26,6 @@ interface HostEngineModule {
     bindingsUrl: string,
     report: (msg: string, isErr?: boolean) => void
   ) => Promise<WasmEngineHandle>;
-  orbitControls: (
-    canvas: HTMLCanvasElement,
-    engine: WasmEngineHandle,
-    commit: () => void
-  ) => { reset: (eye: number[], target: number[]) => void };
 }
 
 declare global {
@@ -43,6 +39,7 @@ export class WasmEngineBridge implements EngineBridge {
   backendLabel = "WebGPU";
   private engine: WasmEngineHandle | null = null;
   private storage: ProjectStorage | null = null;
+  private detachNavigation?: () => void;
 
   get storageLabel(): string {
     return this.storage?.label || "OPFS / 内存";
@@ -62,7 +59,7 @@ export class WasmEngineBridge implements EngineBridge {
     return this.storage;
   }
 
-  async init(canvas: HTMLCanvasElement, onStateSync: () => void): Promise<void> {
+  async init(canvas: HTMLCanvasElement): Promise<void> {
     const pushLog = (msg: string, isErr = false) =>
       useConsoleStore.getState().push(msg, isErr ? "error" : "info");
 
@@ -78,14 +75,7 @@ export class WasmEngineBridge implements EngineBridge {
     engine.input("MyGame");
     engine.call("editor_new");
 
-    mod.orbitControls(canvas, engine, () => {
-      if (useEditorStore.getState().activeTabId === "scene") {
-        try {
-          engine.call("editor_commit_camera");
-          onStateSync();
-        } catch {}
-      }
-    });
+    this.detachNavigation = attachNavigation(canvas, engine);
 
     // A same-origin subdirectory can be opened directly from a local preview
     // link. Keep the document editable in memory; Save As writes a local copy.
@@ -98,6 +88,7 @@ export class WasmEngineBridge implements EngineBridge {
   }
 
   dispose(): void {
+    this.detachNavigation?.();
     this.engine?.dispose();
     this.engine = null;
   }
@@ -217,6 +208,15 @@ export class WasmEngineBridge implements EngineBridge {
     const engine = this.reqEngine();
     engine.input(JSON.stringify(pose));
     engine.call("editor_preview_camera", cut);
+    if (useViewState.getState().free) useViewState.setState({ free: false });
+  }
+  focusEntity(id: number, aspect: number): void {
+    try {
+      this.reqEngine().call("editor_focus_entity", id, aspect);
+      useViewState.setState({ free: true });
+    } catch (error) {
+      useConsoleStore.getState().push(String(error), "error");
+    }
   }
   setPostProcess(value: PostProcessSettings, commit: boolean): void {
     const engine = this.reqEngine();

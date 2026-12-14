@@ -14,16 +14,24 @@ use falx_runtime::{
         },
         uid::{AssetUid, builtin_uids},
     },
-    foundation::{CameraPose, Error, Result, Transform, WorldId},
+    foundation::{CameraPose, Error, Result, Transform, WorldId, math::Vec3},
     render::PostProcessSettings,
+    scene::{MeshRenderer, WorldTransform},
 };
-use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    sync::Arc,
+};
 
 const WORLD_MAIN: WorldId = WorldId(1);
 const WORLD_MODEL_PREVIEW: WorldId = WorldId(2);
 const WORLD_MATERIAL_PREVIEW: WorldId = WorldId(3);
 
 thread_local! {
+    // Only the editor's free view survives a rebuild of the same scene.
+    // Never put navigation in the project, asset registry or undo history.
+    static FREE_VIEW: Cell<Option<(AssetUid, CameraPose)>> = const { Cell::new(None) };
     static EDITOR: RefCell<Editor> = RefCell::new(Editor::new(DirectoryProject::new("Untitled")));
     static LOADED_ASSET_KEYS: RefCell<BTreeMap<AssetUid, String>> = const { RefCell::new(BTreeMap::new()) };
 }
@@ -51,7 +59,17 @@ fn sync_main_preview() -> Result<()> {
         .map(|(u, a)| (u, Arc::new(a)))
         .collect();
     runtime::preview_scene(WORLD_MAIN, &scene, &batch, None)?;
-    EDITOR.with(|e| sync_post_process(&e.borrow()))
+    EDITOR.with(|e| {
+        let editor = e.borrow();
+        if let Some((uid, pose)) = FREE_VIEW.get() {
+            if editor.project.active_scene == uid {
+                runtime::with(|s| s.app.set_camera(pose))?;
+            } else {
+                FREE_VIEW.set(None);
+            }
+        }
+        sync_post_process(&editor)
+    })
 }
 
 fn sync_post_process(editor: &Editor) -> Result<()> {
@@ -198,6 +216,7 @@ impl PendingProject {
             }
         });
         sync_post_process(&self.editor)?;
+        FREE_VIEW.set(None);
         EDITOR.with(|e| *e.borrow_mut() = self.editor);
         LOADED_ASSET_KEYS.with(|k| *k.borrow_mut() = self.keys);
         Ok(())
@@ -581,6 +600,7 @@ pub fn editor_preview_camera(cut: bool) -> i32 {
                 return Err(Error("preview camera requires the scene tab".into()));
             }
             s.app.set_camera(camera)?;
+            FREE_VIEW.set(None);
             s.app
                 .set_post_process(WORLD_MAIN, post, editor.post_process_bypass)?;
             if cut {
@@ -591,14 +611,69 @@ pub fn editor_preview_camera(cut: bool) -> i32 {
     }))
 }
 
+/// Explicit authoring API. Navigation never calls this.
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_commit_camera() -> i32 {
-    // Live World camera was already updated by `engine_orbit`; persist pose to SceneToml + Undo
-    // without rebuilding WORLD_MAIN or re-uploading GPU assets.
     match runtime::with(|s| s.app.camera_pose()) {
         Some(pose) => runtime::result(EDITOR.with(|e| e.borrow_mut().set_main_camera(pose))),
         None => runtime::result(Err(Error("camera missing".into()))),
     }
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_navigate(x: f32, y: f32, z: f32, tx: f32, ty: f32, tz: f32, cut: bool) -> i32 {
+    runtime::result(runtime::with(|s| {
+        if s.app.active_world != Some(WORLD_MAIN) {
+            return Err(Error("navigation requires the scene tab".into()));
+        }
+        let mut pose = s
+            .app
+            .camera_pose()
+            .ok_or_else(|| Error("camera missing".into()))?;
+        pose.eye = [x, y, z];
+        pose.look_at = [tx, ty, tz];
+        s.app.set_camera(pose)?;
+        if cut {
+            s.app.camera_cut();
+        }
+        let uid = EDITOR.with(|e| e.borrow().project.active_scene);
+        FREE_VIEW.set(Some((uid, pose)));
+        Ok(())
+    }))
+}
+
+/// Use the same animated world matrix and resident mesh bounds as rendering.
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_focus_entity(id: u32, aspect: f32) -> i32 {
+    let bounds = runtime::with(|s| {
+        let world = s.app.worlds.get(&WORLD_MAIN)?;
+        let entity = *world.source_id_to_entity.get(&id)?;
+        let model = world.ecs.get::<WorldTransform>(entity)?.model;
+        let mesh = world
+            .ecs
+            .get::<MeshRenderer>(entity)
+            .and_then(|r| s.app.assets.get_mesh(r.mesh));
+        let (center, radius) = if let Some((_, mesh)) = mesh {
+            let min = Vec3::from_array(mesh.aabb_min);
+            let max = Vec3::from_array(mesh.aabb_max);
+            let half = (max - min) * 0.5;
+            let extent = model.x_axis.truncate().abs() * half.x
+                + model.y_axis.truncate().abs() * half.y
+                + model.z_axis.truncate().abs() * half.z;
+            (model.transform_point3((min + max) * 0.5), extent.length())
+        } else {
+            (model.w_axis.truncate(), 0.75)
+        };
+        let pose = s.app.camera_pose()?;
+        let back = (Vec3::from_array(pose.eye) - Vec3::from_array(pose.look_at)).normalize();
+        let half_angle = ((pose.fov_y * 0.5).tan() * aspect.min(1.0)).atan();
+        let distance = (1.15 * radius / half_angle.sin()).max(radius + pose.near * 2.);
+        Some((center + back * distance, center))
+    });
+    let Some((eye, target)) = bounds else {
+        return runtime::result(Err(Error("focus target missing".into())));
+    };
+    editor_navigate(eye.x, eye.y, eye.z, target.x, target.y, target.z, true)
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]

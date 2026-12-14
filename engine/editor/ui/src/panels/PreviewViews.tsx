@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import type { EngineBridge } from "@/core/engineBridge";
 import type { ViewPose } from "@/core/types";
 import { useConsoleStore } from "@/core/consoleStore";
 import { useEditorStore } from "@/core/editorStore";
+import { useViewState } from "@/core/navigation";
 
 type Keyframe = ViewPose & { shot: string; cut?: boolean };
 interface ViewList {
@@ -52,11 +53,13 @@ function sample(frame: Keyframe, next: Keyframe | undefined, t: number): ViewPos
 }
 
 export const PreviewViews: React.FC<{
+  ref: React.Ref<{ reset: () => void }>;
   bridge: EngineBridge; scene: string; canvasRef: React.RefObject<HTMLCanvasElement | null>;
-}> = ({ bridge, scene, canvasRef }) => {
+}> = ({ ref, bridge, scene, canvasRef }) => {
   const views = useMemo(() => loadViews(bridge, scene), [bridge, scene]);
   const [selected, setSelected] = useState("");
   const [playing, setPlaying] = useState(false);
+  const free = useViewState(s => s.free);
   const cursor = useRef(0);
   const params = useMemo(() => new URLSearchParams(location.search), []);
   const [immersive, setImmersive] = useState(() => params.has("preview") && params.get("screen") === "1");
@@ -157,6 +160,7 @@ export const PreviewViews: React.FC<{
     let handle = 0;
     let lastFrame = -1;
     const pause = () => setPlaying(false);
+    const unsubscribe = useViewState.subscribe(state => { if (state.free) pause(); });
     const tick = (now: number) => {
       cursor.current = Math.max(0, (now - start) / 1000);
       const position = cursor.current * fps;
@@ -178,11 +182,23 @@ export const PreviewViews: React.FC<{
     canvas?.addEventListener("wheel", pause);
     return () => {
       cancelAnimationFrame(handle);
+      unsubscribe();
       canvas?.removeEventListener("pointerdown", pause);
       canvas?.removeEventListener("wheel", pause);
     };
   }, [views, playing, canvasRef, bridge]);
 
+  const choose = (key: string) => {
+    setPlaying(false);
+    cursor.current = 0;
+    showTime(0);
+    const entities = useEditorStore.getState().snapshot.scene?.entities ?? [];
+    const main = entities.find(e => e.camera?.is_main)?.camera ?? entities.find(e => e.camera)?.camera;
+    const pose = key ? views?.bookmarks.find(v => v.id === key)?.pose : main;
+    if (pose && show(pose, true)) setSelected(key);
+  };
+  // Both reset controls stop playback and clear the selected bookmark.
+  useImperativeHandle(ref, () => ({ reset: () => choose("") }));
   if (!views) return null;
   const seek = (index: number) => {
     const frame = views.frames[index];
@@ -192,18 +208,10 @@ export const PreviewViews: React.FC<{
     showTime(cursor.current);
     if (show(frame, true)) setSelected(frame.shot);
   };
-  const choose = (key: string) => {
-    setPlaying(false);
-    cursor.current = 0;
-    showTime(0);
-    const entities = useEditorStore.getState().snapshot.scene?.entities ?? [];
-    const main = entities.find(e => e.camera?.is_main)?.camera ?? entities.find(e => e.camera)?.camera;
-    const pose = key ? views.bookmarks.find(v => v.id === key)?.pose : main;
-    if (pose && show(pose, true)) setSelected(key);
-  };
   return (
     <div className="vp-pill vp-views">
-      <select id="view-bookmarks" aria-label="预览机位" value={selected} onChange={e => choose(e.target.value)}>
+      <select id="view-bookmarks" aria-label="预览机位" value={free ? "__free" : selected} onChange={e => choose(e.target.value)}>
+        {free && <option value="__free" disabled>自由视角</option>}
         <option value="">主相机</option>
         {views.bookmarks.map(b => <option key={b.id} value={b.id}>{b.label}</option>)}
       </select>
