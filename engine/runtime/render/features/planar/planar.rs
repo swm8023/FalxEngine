@@ -380,7 +380,7 @@ impl RenderFeature for PlanarFeature {
                 {
                     let draws = batch.opaque;
                     let mut p = g.add_raster_pass(format!("PlanarOpaque_{idx}"));
-                    let _shadow =
+                    let shadow_tok =
                         p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
                     p.use_color_target(0, batch.color, AttachmentAccess::WriteClear(batch.clear));
                     if batch.clip_depth {
@@ -390,12 +390,14 @@ impl RenderFeature for PlanarFeature {
                     }
                     p.execute(move |ctx| {
                         let device = ctx.device();
-                        let (rp, env) = ctx.split_raster_and_env()?;
+                        let (rp, res, env) = ctx.split_raster_resources_and_env()?;
+                        let shadow_view = res.texture_srv(shadow_tok)?;
                         super::forward::record_deferred_draws(
                             device,
                             rp,
                             env,
                             &draws,
+                            shadow_view,
                             None,
                             None,
                             None,
@@ -414,23 +416,23 @@ impl RenderFeature for PlanarFeature {
                         .map(|(_, d)| d)
                         .collect();
                     let mut p = g.add_raster_pass(format!("PlanarBackground_{idx}"));
-                    let _shadow =
+                    let shadow_tok =
                         p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
                     p.use_color_target(0, batch.color, AttachmentAccess::ReadModifyWrite);
                     p.use_depth_readonly(batch.depth);
                     p.execute(move |ctx| {
-                        let device = ctx.device();
-                        let (rp, env) = ctx.split_raster_and_env()?;
-                        if let Some(d) = sky {
-                            rp.set_pipeline(&d.pipeline);
-                            rp.set_bind_group(0, &d.bindings);
-                            rp.draw(0..3, 0..1);
+                        if let Some(d) = sky.as_ref() {
+                            super::record_sky_draw(ctx, d)?;
                         }
+                        let device = ctx.device();
+                        let (rp, res, env) = ctx.split_raster_resources_and_env()?;
+                        let shadow_view = res.texture_srv(shadow_tok)?;
                         super::forward::record_deferred_draws(
                             device,
                             rp,
                             env,
                             &transparent,
+                            shadow_view,
                             None,
                             None,
                             None,

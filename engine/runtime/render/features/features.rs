@@ -23,7 +23,8 @@ use crate::foundation::{Error, Result};
 use crate::render::cache::GpuResourceCache;
 use crate::render::draw_resources::DrawResources;
 use crate::render::graph::{
-    Blackboard, RenderGraph, RgDepthProvider, RgFromBlackboard, RgHandle, RgPassParams, TextureTag,
+    Blackboard, PassContext, RenderGraph, RgDepthProvider, RgFromBlackboard, RgHandle,
+    RgPassParams, TextureTag,
 };
 use crate::render::pbr::{PbrPass, matrix_bytes};
 use crate::rhi::{gfx, gpu};
@@ -109,9 +110,7 @@ impl RgFromBlackboard for SceneColorRead {
 pub struct PipelineExecEnv<'a> {
     pub pipelines: &'a HashMap<PipelineKey, Pipeline>,
     pub(crate) resources: &'a mut DrawResources,
-    pub black_view: gfx::TextureView,
-    pub white_view: gfx::TextureView,
-    pub clamp_sampler: gfx::Sampler,
+    pub globals: &'a FrameGlobals,
 }
 
 /// Per-view staging context handed sequentially to each `RenderFeature` inside a Pipeline.
@@ -126,7 +125,6 @@ pub struct ViewBuildContext<'a> {
     pub output_format: gfx::Format,
     pub shadow_size: u32,
     pub lights: PackedLights,
-    pub shadow_view: gfx::TextureView,
     pub shadow_update: Option<shadow::Update<'a>>,
     pub has_transmitting: bool,
     pub custom_vertices: bool,
@@ -447,7 +445,6 @@ pub struct DeferredForwardDraw {
     pub emi_view: gfx::TextureView,
     pub detail_view: gfx::TextureView,
     pub lightmap_view: gfx::TextureView,
-    pub shadow_view: gfx::TextureView,
     pub irr_view: gfx::TextureView,
     pub pre_view: gfx::TextureView,
     pub brdf_view: gfx::TextureView,
@@ -465,14 +462,41 @@ pub struct DeferredForwardDraw {
     pub base_vertex: i32,
 }
 
-pub struct ScreenDraw {
-    pub pipeline: gfx::GraphicsPipeline,
-    pub bindings: gfx::Bindings,
+/// Skybox draw data bound via RenderGraph's cross-frame `FrameBindGroupCache`.
+pub struct SkyDraw {
+    pub pipeline_key: PipelineKey,
+    pub sky_buf: gfx::Buffer,
+    pub sky_view: gfx::TextureView,
+    pub sampler: gfx::Sampler,
+}
+
+pub fn record_sky_draw(
+    ctx: &mut PassContext<'_, PipelineExecEnv<'_>>,
+    sky: &SkyDraw,
+) -> Result<()> {
+    let pipe_key = sky.pipeline_key;
+    let bindings = ctx.build_named_bind_group(
+        |env| {
+            let pipe = &env.pipelines[&pipe_key];
+            Ok((&pipe.layout, &pipe.bindings))
+        },
+        |_res, _env, binder| {
+            binder.bind_external_buffer("sky", &sky.sky_buf);
+            binder.bind_external_texture("skybox_map", &sky.sky_view);
+            binder.bind_sampler("skybox_sampler", &sky.sampler);
+            Ok(())
+        },
+    )?;
+    let (rp, env) = ctx.split_raster_and_env()?;
+    rp.set_pipeline(&env.pipelines[&pipe_key].raw);
+    rp.set_bind_group(0, &bindings);
+    rp.draw(0..3, 0..1);
+    Ok(())
 }
 
 #[derive(Default)]
 pub struct BackgroundDraws {
-    pub sky: Option<ScreenDraw>,
+    pub sky: Option<SkyDraw>,
     pub transparent: Vec<(f32, DeferredForwardDraw)>,
 }
 

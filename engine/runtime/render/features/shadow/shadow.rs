@@ -9,7 +9,9 @@ use crate::render::features::{
     ForwardDraw, PackedLights, PipelineExecEnv, RenderFeature, SHADOW_DEPTH, SceneTextures,
     ViewBuildContext, look_at_rh,
 };
-use crate::render::graph::{AttachmentAccess, RenderGraph};
+use crate::render::graph::{
+    AttachmentAccess, RenderGraph, ResourceStateFlags, RgPersistentTexture, RgTextureDesc,
+};
 use crate::render::pbr::matrix_bytes;
 use crate::rhi::{gfx, gpu};
 
@@ -104,8 +106,7 @@ impl Layout {
 /// Queue submissions are ordered. Share the atlas between frame slots just
 /// like TAA history, and only publish the new key after a successful submit.
 pub struct Atlas {
-    pub texture: gfx::Texture,
-    pub view: gfx::TextureView,
+    pub persistent: RgPersistentTexture,
     layout: Layout,
     casters: Vec<Caster>,
 }
@@ -138,11 +139,11 @@ impl Atlas {
         resources: &'a mut DrawResources,
     ) -> Result<(Self, Option<Update<'a>>)> {
         let layout = Layout::new(size, lights);
-        let (texture, view, changed) =
+        let desc = RgTextureDesc::d2(layout.size[0], layout.size[1], SHADOW_DEPTH);
+        let (persistent, changed) =
             if let Some(old) = old.filter(|a| a.layout.size == layout.size) {
                 (
-                    old.texture.clone(),
-                    old.view.clone(),
+                    old.persistent.clone(),
                     old.layout != layout || old.casters != casters,
                 )
             } else {
@@ -164,11 +165,18 @@ impl Atlas {
                         ..Default::default()
                     },
                 )?;
-                (texture, view, true)
+                (
+                    RgPersistentTexture::new(
+                        texture,
+                        view,
+                        desc,
+                        ResourceStateFlags::SHADER_READ_PS,
+                    ),
+                    true,
+                )
             };
         let atlas = Self {
-            texture,
-            view,
+            persistent,
             layout,
             casters,
         };
@@ -222,14 +230,9 @@ impl Atlas {
         &self,
         graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
     ) -> crate::render::graph::RgHandle<crate::render::graph::TextureTag> {
-        use crate::render::graph::{ResourceStateFlags, RgTextureDesc};
-        let [w, h] = self.size();
-        graph.import_texture(
+        graph.import_persistent_texture(
             "ShadowAtlas",
-            Some(self.texture.clone()),
-            self.view.clone(),
-            RgTextureDesc::d2(w, h, SHADOW_DEPTH),
-            ResourceStateFlags::SHADER_READ_PS,
+            &self.persistent,
             ResourceStateFlags::SHADER_READ_PS,
         )
     }

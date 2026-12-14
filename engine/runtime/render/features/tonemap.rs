@@ -2,9 +2,9 @@
 //! or inside lightweight pipelines such as `PreviewPipeline`.
 use crate::foundation::Result;
 use crate::render::features::{
-    PipelineExecEnv, RenderFeature, SceneColorRead, SceneTextures, ViewBuildContext,
+    PipelineExecEnv, RenderFeature, SceneColorRead, SceneTextures, ViewBuildContext, common,
 };
-use crate::render::graph::{AttachmentAccess, RenderGraph};
+use crate::render::graph::{FromBlackboard, RenderGraph};
 
 pub struct ToneMapFeature;
 
@@ -20,23 +20,15 @@ impl RenderFeature for ToneMapFeature {
     ) -> Result<()> {
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
         let tk = view.shaders.tone_map(scene.output_format)?;
-        let pipe = &view.pipelines[&tk];
-        let raw_pipe = pipe.raw.clone();
-        let layout = pipe.layout.clone();
-        let reflection = pipe.bindings.clone();
-
-        let mut pass = graph.add_raster_pass("ToneMap");
-        let bound = pass.bind_from_blackboard::<SceneColorRead>()?;
-        pass.use_color_target(0, scene.output, AttachmentAccess::WriteOverwrite);
-        pass.execute(move |ctx| {
-            let bindings =
-                ctx.build_params_bind_group::<SceneColorRead>(&bound, &layout, &reflection)?;
-            let rp = ctx.render_pass()?;
-            rp.set_pipeline(&raw_pipe);
-            rp.set_bind_group(0, &bindings);
-            rp.draw(0..3, 0..1);
-            Ok(())
-        });
-        Ok(())
+        common::add_fullscreen_pass(
+            graph,
+            "ToneMap",
+            scene.output,
+            FromBlackboard::<SceneColorRead>::new(),
+            move |env: &PipelineExecEnv<'_>| {
+                let pipe = &env.pipelines[&tk];
+                Ok((&pipe.raw, &pipe.layout, &pipe.bindings))
+            },
+        )
     }
 }

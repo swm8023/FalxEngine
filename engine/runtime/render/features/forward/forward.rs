@@ -15,7 +15,7 @@ use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
     BackgroundDraws, DeferredForwardDraw, ForwardDraw, PackedLights, PackedPunctual, PbrShaders,
     Pipeline, PipelineExecEnv, PipelineKey, RenderFeature, SceneDepthRead, SceneTextures,
-    ScreenDraw, VIEW_UNIFORM_BYTES, ViewBuildContext, pack_view_uniform, planar, post, shadow,
+    SkyDraw, VIEW_UNIFORM_BYTES, ViewBuildContext, common, pack_view_uniform, planar, post, shadow,
 };
 use crate::render::graph::{
     AttachmentAccess, FromBlackboard, RenderGraph, ResourceStateFlags, RgHandle, RgPassParams,
@@ -241,7 +241,6 @@ pub(crate) fn prepare_view_draws(
     size: [u32; 2],
     shadow_size: u32,
     lights: &PackedLights,
-    shadow_view: &gfx::TextureView,
     prev_post: Option<&post::ViewPostState>,
     post_plan: Option<&post::ViewPostPlan>,
     reuse_depth: bool,
@@ -611,7 +610,6 @@ pub(crate) fn prepare_view_draws(
                 emi_view,
                 detail_view,
                 lightmap_view: lm_view,
-                shadow_view: shadow_view.clone(),
                 irr_view: irr_view.clone(),
                 pre_view: pre_view.clone(),
                 brdf_view: brdf_view.clone(),
@@ -642,7 +640,7 @@ pub(crate) fn prepare_view_draws(
 
     background.transparent.sort_by(|a, b| b.0.total_cmp(&a.0));
     background.sky = if let Some(sk) = shaders.skybox()
-        && let Some(sp) = pipelines.get(&sk)
+        && pipelines.contains_key(&sk)
     {
         let mut sky_bytes = Vec::with_capacity(112);
         sky_bytes.extend_from_slice(&matrix_bytes(inv_view_proj));
@@ -667,16 +665,11 @@ pub(crate) fn prepare_view_draws(
             sky_bytes.extend_from_slice(&f.to_le_bytes());
         }
         let sky_buf = resources.uniform(device, &sky_bytes)?;
-        let bg = resources.bindings(
-            device,
-            sp,
-            &[("sky", &sky_buf)],
-            &[("skybox_map", &sky_view)],
-            &[("skybox_sampler", &ibl_sampler)],
-        )?;
-        Some(ScreenDraw {
-            pipeline: sp.raw.clone(),
-            bindings: bg,
+        Some(SkyDraw {
+            pipeline_key: sk,
+            sky_buf,
+            sky_view,
+            sampler: ibl_sampler,
         })
     } else {
         None
@@ -690,7 +683,7 @@ pub(crate) fn prepare_view_draws(
     })
 }
 
-/// Resolves deferred graph-managed SRVs (AO / SSR / Planar / OpaqueSnapshot) via `DrawResources`
+/// Resolves deferred graph-managed SRVs (Shadow / AO / SSR / Planar / OpaqueSnapshot) via `DrawResources`
 /// and records every forward draw call onto the active `gpu::RenderPass`.
 #[allow(clippy::too_many_arguments)]
 pub fn record_deferred_draws(
@@ -698,23 +691,26 @@ pub fn record_deferred_draws(
     rp: &mut gpu::RenderPass<'_>,
     env: &mut PipelineExecEnv<'_>,
     draws: &[DeferredForwardDraw],
+    shadow_view: &gfx::TextureView,
     screen_ao: Option<&gfx::TextureView>,
     refl_depth: Option<&gfx::TextureView>,
     refl_vel: Option<&gfx::TextureView>,
     refl_hist: Option<&gfx::TextureView>,
     snapshot: Option<&gfx::TextureView>,
-    planar_views: &[Option<gfx::TextureView>],
+    planar_views: &[Option<&gfx::TextureView>],
 ) -> Result<()> {
+    let black = &env.globals.black_view;
+    let white = &env.globals.white_view;
     for d in draws {
         let fp = &env.pipelines[&d.pipeline_key];
         let planar_view = if let Some(idx) = d.planar_index
             && let Some(Some(v)) = planar_views.get(idx)
         {
-            v
+            *v
         } else if d.transmissive {
-            snapshot.unwrap_or(&env.black_view)
+            snapshot.unwrap_or(black)
         } else {
-            &env.black_view
+            black
         };
         let slots = env.resources.object(d.slot_row, d.slot_count);
         let bg = slots[d.slot_index * 2 + 1].get(
@@ -732,16 +728,16 @@ pub fn record_deferred_draws(
                 ("occlusion_texture", &d.occ_view),
                 ("emissive_texture", &d.emi_view),
                 ("detail_texture", &d.detail_view),
-                ("reflection_depth", refl_depth.unwrap_or(&d.shadow_view)),
-                ("reflection_velocity", refl_vel.unwrap_or(&env.black_view)),
-                ("reflection_history", refl_hist.unwrap_or(&env.black_view)),
+                ("reflection_depth", refl_depth.unwrap_or(shadow_view)),
+                ("reflection_velocity", refl_vel.unwrap_or(black)),
+                ("reflection_history", refl_hist.unwrap_or(black)),
                 ("planar_color", planar_view),
                 ("lightmap", &d.lightmap_view),
-                ("shadow_map", &d.shadow_view),
+                ("shadow_map", shadow_view),
                 ("irradiance_map", &d.irr_view),
                 ("prefilter_map", &d.pre_view),
                 ("brdf_lut", &d.brdf_view),
-                ("screen_ao", screen_ao.unwrap_or(&env.white_view)),
+                ("screen_ao", screen_ao.unwrap_or(white)),
             ],
             &[
                 ("base_color_sampler", &d.mat_sampler),
@@ -759,6 +755,93 @@ pub fn record_deferred_draws(
             0..1,
         );
     }
+    Ok(())
+}
+
+/// Shared RenderGraph pass builder for `ForwardOpaqueFeature` and `TransparentFeature`,
+/// resolving all RG-managed textures (including `ShadowAtlas`) via `RgPassResources` without cloning views.
+fn schedule_forward_draw_pass<'g, 'e>(
+    graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
+    name: &'static str,
+    scene: &SceneTextures,
+    draws: Vec<DeferredForwardDraw>,
+    color_access: AttachmentAccess<[f32; 4]>,
+    depth_readonly: bool,
+    allow_snapshot: bool,
+) -> Result<()> {
+    let needs_snapshot = allow_snapshot && draws.iter().any(|d| d.transmissive);
+
+    let mut pass = graph.add_raster_pass(name);
+    let shadow_tok = pass.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
+    let ao_tok = scene
+        .screen_ao
+        .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS));
+    let (ssr_hist_tok, refl_depth_tok, refl_vel_tok) = if let Some(hist) = scene.ssr_history {
+        (
+            Some(pass.read_texture(hist, ResourceStateFlags::SHADER_READ_PS)),
+            scene
+                .prepass_depth
+                .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS)),
+            scene
+                .velocity
+                .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS)),
+        )
+    } else {
+        (None, None, None)
+    };
+    let snapshot_tok = if needs_snapshot {
+        scene
+            .opaque_snapshot
+            .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS))
+    } else {
+        None
+    };
+    let mut planar_toks = vec![None; scene.planar_colors.len()];
+    for d in &draws {
+        if let Some(idx) = d.planar_index
+            && idx < planar_toks.len()
+            && planar_toks[idx].is_none()
+        {
+            planar_toks[idx] = Some(
+                pass.read_texture(scene.planar_colors[idx], ResourceStateFlags::SHADER_READ_PS),
+            );
+        }
+    }
+
+    pass.use_color_target(0, scene.scene_color, color_access);
+    if depth_readonly {
+        pass.use_depth_readonly_from_blackboard::<SceneTextures>()?;
+    } else {
+        pass.use_depth_stencil_from_blackboard::<SceneTextures>(AttachmentAccess::WriteClear(1.0))?;
+    }
+
+    pass.execute(move |ctx| {
+        let device = ctx.device();
+        let (rp, res, env) = ctx.split_raster_resources_and_env()?;
+        let shadow_view = res.texture_srv(shadow_tok)?;
+        let ao_view = ao_tok.map(|t| res.texture_srv(t)).transpose()?;
+        let rd_view = refl_depth_tok.map(|t| res.texture_srv(t)).transpose()?;
+        let rv_view = refl_vel_tok.map(|t| res.texture_srv(t)).transpose()?;
+        let rh_view = ssr_hist_tok.map(|t| res.texture_srv(t)).transpose()?;
+        let snap_view = snapshot_tok.map(|t| res.texture_srv(t)).transpose()?;
+        let mut planar_views = Vec::with_capacity(planar_toks.len());
+        for tok in planar_toks {
+            planar_views.push(tok.map(|t| res.texture_srv(t)).transpose()?);
+        }
+        record_deferred_draws(
+            device,
+            rp,
+            env,
+            &draws,
+            shadow_view,
+            ao_view,
+            rd_view,
+            rv_view,
+            rh_view,
+            snap_view,
+            &planar_views,
+        )
+    });
     Ok(())
 }
 
@@ -845,78 +928,15 @@ impl RenderFeature for ForwardOpaqueFeature {
             .as_mut()
             .map(|f| std::mem::take(&mut f.opaque_draws))
             .unwrap_or_default();
-        let clear = view.pass.clear;
-
-        let mut pass = graph.add_raster_pass("ForwardOpaque");
-        let _shadow = pass.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
-        let ao_tok = scene
-            .screen_ao
-            .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS));
-        let (ssr_hist_tok, refl_depth_tok, refl_vel_tok) = if let Some(hist) = scene.ssr_history {
-            (
-                Some(pass.read_texture(hist, ResourceStateFlags::SHADER_READ_PS)),
-                scene
-                    .prepass_depth
-                    .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS)),
-                scene
-                    .velocity
-                    .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS)),
-            )
-        } else {
-            (None, None, None)
-        };
-        let mut planar_toks = vec![None; scene.planar_colors.len()];
-        for d in &draws {
-            if let Some(idx) = d.planar_index
-                && idx < planar_toks.len()
-                && planar_toks[idx].is_none()
-            {
-                planar_toks[idx] = Some(
-                    pass.read_texture(scene.planar_colors[idx], ResourceStateFlags::SHADER_READ_PS),
-                );
-            }
-        }
-
-        pass.use_color_target(0, scene.scene_color, AttachmentAccess::WriteClear(clear));
-        if scene.reuse_depth {
-            pass.use_depth_readonly_from_blackboard::<SceneTextures>()?;
-        } else {
-            pass.use_depth_stencil_from_blackboard::<SceneTextures>(AttachmentAccess::WriteClear(
-                1.0,
-            ))?;
-        }
-
-        pass.execute(move |ctx| {
-            let ao_view = ao_tok.map(|t| ctx.texture_srv(t).cloned()).transpose()?;
-            let rd_view = refl_depth_tok
-                .map(|t| ctx.texture_srv(t).cloned())
-                .transpose()?;
-            let rv_view = refl_vel_tok
-                .map(|t| ctx.texture_srv(t).cloned())
-                .transpose()?;
-            let rh_view = ssr_hist_tok
-                .map(|t| ctx.texture_srv(t).cloned())
-                .transpose()?;
-            let mut planar_views = Vec::with_capacity(planar_toks.len());
-            for tok in planar_toks {
-                planar_views.push(tok.map(|t| ctx.texture_srv(t).cloned()).transpose()?);
-            }
-            let device = ctx.device();
-            let (rp, env) = ctx.split_raster_and_env()?;
-            record_deferred_draws(
-                device,
-                rp,
-                env,
-                &draws,
-                ao_view.as_ref(),
-                rd_view.as_ref(),
-                rv_view.as_ref(),
-                rh_view.as_ref(),
-                None,
-                &planar_views,
-            )
-        });
-        Ok(())
+        schedule_forward_draw_pass(
+            graph,
+            "ForwardOpaque",
+            &scene,
+            draws,
+            AttachmentAccess::WriteClear(view.pass.clear),
+            scene.reuse_depth,
+            false,
+        )
     }
 }
 
@@ -929,7 +949,7 @@ struct OpaqueSnapshotParams {
 }
 
 /// Captures HDR opaque + sky radiance for transmissive glass refraction using
-/// `#[derive(RgPassParams)]` + `#[rg(from_blackboard)]`.
+/// `common::add_fullscreen_pass` + `#[derive(RgPassParams)]` + `#[rg(from_blackboard)]`.
 pub struct OpaqueSnapshotFeature;
 
 impl RenderFeature for OpaqueSnapshotFeature {
@@ -966,27 +986,19 @@ impl RenderFeature for OpaqueSnapshotFeature {
             return Ok(());
         };
         let pipe_key = view.shaders.opaque_snapshot()?;
-        let pipe = &view.pipelines[&pipe_key];
-        let raw_pipe = pipe.raw.clone();
-        let layout = pipe.layout.clone();
-        let reflection = pipe.bindings.clone();
-
-        let mut pass = graph.add_raster_pass("OpaqueSnapshot");
-        let bound = pass.bind_params(OpaqueSnapshotParams {
-            src: scene.scene_color,
-            depth: FromBlackboard::new(),
-        })?;
-        pass.use_color_target(0, snapshot_tex, AttachmentAccess::WriteOverwrite);
-        pass.execute(move |ctx| {
-            let bindings =
-                ctx.build_params_bind_group::<OpaqueSnapshotParams>(&bound, &layout, &reflection)?;
-            let rp = ctx.render_pass()?;
-            rp.set_pipeline(&raw_pipe);
-            rp.set_bind_group(0, &bindings);
-            rp.draw(0..3, 0..1);
-            Ok(())
-        });
-        Ok(())
+        common::add_fullscreen_pass(
+            graph,
+            "OpaqueSnapshot",
+            snapshot_tex,
+            OpaqueSnapshotParams {
+                src: scene.scene_color,
+                depth: FromBlackboard::new(),
+            },
+            move |env: &PipelineExecEnv<'_>| {
+                let pipe = &env.pipelines[&pipe_key];
+                Ok((&pipe.raw, &pipe.layout, &pipe.bindings))
+            },
+        )
     }
 }
 
@@ -1017,82 +1029,15 @@ impl RenderFeature for TransparentFeature {
             return Ok(());
         }
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
-        let needs_snapshot = draws.iter().any(|d| d.transmissive);
-
-        let mut pass = graph.add_raster_pass("Transparent");
-        let _shadow = pass.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
-        let ao_tok = scene
-            .screen_ao
-            .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS));
-        let (ssr_hist_tok, refl_depth_tok, refl_vel_tok) = if let Some(hist) = scene.ssr_history {
-            (
-                Some(pass.read_texture(hist, ResourceStateFlags::SHADER_READ_PS)),
-                scene
-                    .prepass_depth
-                    .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS)),
-                scene
-                    .velocity
-                    .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS)),
-            )
-        } else {
-            (None, None, None)
-        };
-        let snapshot_tok = if needs_snapshot {
-            scene
-                .opaque_snapshot
-                .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS))
-        } else {
-            None
-        };
-        let mut planar_toks = vec![None; scene.planar_colors.len()];
-        for d in &draws {
-            if let Some(idx) = d.planar_index
-                && idx < planar_toks.len()
-                && planar_toks[idx].is_none()
-            {
-                planar_toks[idx] = Some(
-                    pass.read_texture(scene.planar_colors[idx], ResourceStateFlags::SHADER_READ_PS),
-                );
-            }
-        }
-
-        pass.use_color_target(0, scene.scene_color, AttachmentAccess::ReadModifyWrite);
-        pass.use_depth_readonly_from_blackboard::<SceneTextures>()?;
-
-        pass.execute(move |ctx| {
-            let ao_view = ao_tok.map(|t| ctx.texture_srv(t).cloned()).transpose()?;
-            let rd_view = refl_depth_tok
-                .map(|t| ctx.texture_srv(t).cloned())
-                .transpose()?;
-            let rv_view = refl_vel_tok
-                .map(|t| ctx.texture_srv(t).cloned())
-                .transpose()?;
-            let rh_view = ssr_hist_tok
-                .map(|t| ctx.texture_srv(t).cloned())
-                .transpose()?;
-            let snap_view = snapshot_tok
-                .map(|t| ctx.texture_srv(t).cloned())
-                .transpose()?;
-            let mut planar_views = Vec::with_capacity(planar_toks.len());
-            for tok in planar_toks {
-                planar_views.push(tok.map(|t| ctx.texture_srv(t).cloned()).transpose()?);
-            }
-            let device = ctx.device();
-            let (rp, env) = ctx.split_raster_and_env()?;
-            record_deferred_draws(
-                device,
-                rp,
-                env,
-                &draws,
-                ao_view.as_ref(),
-                rd_view.as_ref(),
-                rv_view.as_ref(),
-                rh_view.as_ref(),
-                snap_view.as_ref(),
-                &planar_views,
-            )
-        });
-        Ok(())
+        schedule_forward_draw_pass(
+            graph,
+            "Transparent",
+            &scene,
+            draws,
+            AttachmentAccess::ReadModifyWrite,
+            true,
+            true,
+        )
     }
 }
 

@@ -34,7 +34,6 @@ impl ForwardOpaqueFeature {
                 view.size,
                 view.shadow_size,
                 &view.lights,
-                &view.shadow_view,
                 prev,
                 post,
                 reuse,

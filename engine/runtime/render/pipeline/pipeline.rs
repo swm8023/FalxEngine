@@ -248,15 +248,16 @@ impl PbrRenderer {
         let mut atlases = HashMap::new();
         let mut pending_post_states = HashMap::new();
 
-        let (black_view, white_view, clamp_sampler) = {
+        let frame_globals = {
             let fb = self.cache.fallbacks();
-            (
-                fb.black_view.clone(),
-                fb.white_view.clone(),
-                fb.clamp_sampler.clone(),
-            )
+            FrameGlobals {
+                clamp_sampler: fb.clamp_sampler.clone(),
+                black_view: fb.black_view.clone(),
+                white_view: fb.white_view.clone(),
+                animation_seconds: self.animation_seconds as f32,
+            }
         };
-        let animation_seconds = self.animation_seconds as f32;
+        let animation_seconds = frame_globals.animation_seconds;
         let recipe = match self.pipeline_kind {
             PipelineKind::MainPbr => &MainPbrPipeline::RECIPE,
             PipelineKind::Preview => &PreviewPipeline::RECIPE,
@@ -264,12 +265,7 @@ impl PbrRenderer {
 
         // Single-frame, single-RenderGraph across all views!
         let mut graph = self.rg_cache.begin_frame::<PipelineExecEnv<'_>>();
-        graph.blackboard_mut().insert(FrameGlobals {
-            clamp_sampler: clamp_sampler.clone(),
-            black_view: black_view.clone(),
-            white_view: white_view.clone(),
-            animation_seconds,
-        });
+        graph.blackboard_mut().insert(frame_globals.clone());
 
         for (view_idx, (pass, queued)) in frame.pbr_passes.iter().zip(features.views).enumerate() {
             let output_format = match pass.target.kind {
@@ -361,7 +357,6 @@ impl PbrRenderer {
                     output_format,
                     shadow_size,
                     lights,
-                    shadow_view: atlas.view.clone(),
                     shadow_update,
                     has_transmitting: queued.transmitting,
                     custom_vertices: queued.custom_vertices,
@@ -395,9 +390,7 @@ impl PbrRenderer {
         let mut exec_env = PipelineExecEnv {
             pipelines: &self.pipelines,
             resources: &mut resources,
-            black_view,
-            white_view,
-            clamp_sampler,
+            globals: &frame_globals,
         };
         let mut encoder = device.encoder();
         let outputs = match graph.compile_and_execute(device, &mut encoder, &mut exec_env) {
