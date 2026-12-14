@@ -107,7 +107,8 @@ fn copy(root: &Path, output: &Path, name: &str, from: &str) -> Result<()> {
 }
 
 fn browser_host(root: &Path, output: &Path) -> Result<()> {
-    for name in ["engine.js", "file-system.js"] {
+    wasm(root, output, "falx-zstd-decoder", "zstd-decoder")?;
+    for name in ["engine.js", "file-system.js", "zstd-worker.js", "zstd-pool.js"] {
         copy(
             root,
             output,

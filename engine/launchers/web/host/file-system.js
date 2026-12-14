@@ -1,3 +1,5 @@
+import { getSharedZstdPool, isZstdFrame } from "./zstd-pool.js";
+
 export const MAX_READ = 128 * 1024 * 1024;
 const encoder = new TextEncoder();
 export function validPath(path) {
@@ -122,7 +124,10 @@ export function fileImports(memory, mounts) {
         if (op === 0) return metadataBytes(await fs.metadata(path, controller.signal));
         if (op === 1) return fs.readRange(path, offset, length, controller.signal);
         if (op === 2) { await fs.write(path, data, version || null, controller.signal); return new Uint8Array(); }
-        if (op === 3) return fs.readAll(path, controller.signal);
+        if (op === 3) {
+          const bytes = await fs.readAll(path, controller.signal);
+          return isZstdFrame(bytes) ? getSharedZstdPool().decode(bytes, controller.signal) : bytes;
+        }
         throw new Error("文件操作不支持");
       }).then(bytes => {
         if (jobs.has(id)) { job.bytes = bytes; job.status = bytes.length; }
