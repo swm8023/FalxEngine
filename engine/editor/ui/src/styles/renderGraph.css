@@ -421,9 +421,9 @@
   table-layout: fixed;
 }
 
-.rg-col-res { width: 212px; }
-.rg-col-pass { width: 24px; }
-.rg-col-tail { width: 94px; }
+.rg-col-res { width: 228px; }
+.rg-col-pass { width: 34px; }
+.rg-col-tail { width: 112px; }
 
 .rg-matrix-table thead {
   position: sticky;
@@ -438,9 +438,9 @@
   z-index: 3;
   background: var(--surface-1);
   border-right: 1px solid var(--border-strong);
-  width: 212px;
-  min-width: 212px;
-  max-width: 212px;
+  width: 228px;
+  min-width: 228px;
+  max-width: 228px;
 }
 
 .rg-matrix-table thead th.rg-sticky-col {
@@ -466,7 +466,7 @@
   margin-top: 2px;
 }
 
-/* Row 1: Unity-style -45° slanted Pass headers on ultra-compact 24px columns.
+/* Row 1: Unity-style -45° slanted Pass headers on comfortable 34px columns.
    IMPORTANT: Individual `.rg-pass-th` cells stay transparent without their own
    stacking context (`z-index: auto`) so adjacent -45° labels never clip each other. */
 .rg-pass-header-row {
@@ -474,10 +474,10 @@
 }
 .rg-pass-header-row th.rg-pass-th {
   position: relative;
-  height: 94px;
-  width: 24px;
-  min-width: 24px;
-  max-width: 24px;
+  height: 110px;
+  width: 34px;
+  min-width: 34px;
+  max-width: 34px;
   padding: 0;
   vertical-align: bottom;
   background: transparent;
@@ -503,15 +503,15 @@
 
 .rg-pass-slant {
   position: absolute;
-  left: 12px;
-  bottom: 1px;
-  width: 114px;
-  height: 16px;
-  line-height: 16px;
+  left: 17px;
+  bottom: 2px;
+  width: 136px;
+  height: 18px;
+  line-height: 18px;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 0 5px 0 3px;
+  gap: 4px;
+  padding: 0 6px 0 4px;
   transform-origin: 0% 100%;
   transform: rotate(-45deg);
   border-bottom: 1px solid rgba(148, 163, 184, 0.14);
@@ -562,12 +562,12 @@
 
 .rg-pass-order {
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 9.5px;
   color: var(--text-muted);
   flex-shrink: 0;
 }
 .rg-pass-name {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
@@ -578,8 +578,8 @@
 
 /* Trailing horizontal buffer so the rightmost pass's -45° label never clips */
 .rg-pass-tail-spacer {
-  width: 94px;
-  min-width: 94px;
+  width: 112px;
+  min-width: 112px;
   background: var(--surface-1);
   border-bottom: 1px solid var(--border-strong);
   padding: 0;
@@ -590,16 +590,16 @@
   background: var(--surface-1);
 }
 .rg-rp-header-row th.rg-rp-span {
-  height: 16px;
-  line-height: 15px;
+  height: 18px;
+  line-height: 17px;
   background: var(--surface-1);
   border-bottom: 1px solid var(--border-strong);
   border-right: 1px solid rgba(45, 51, 63, 0.55);
-  font-size: 8.5px;
+  font-size: 9px;
   font-family: var(--font-mono);
   font-weight: 500;
   color: var(--text-muted);
-  padding: 0 2px;
+  padding: 0 3px;
   text-align: center;
   white-space: nowrap;
   overflow: hidden;
@@ -670,8 +670,8 @@
 
 .rg-res-th {
   text-align: left;
-  height: 22px;
-  padding: 0 7px;
+  height: 26px;
+  padding: 0 8px;
   border-bottom: 1px solid rgba(45, 51, 63, 0.55);
   cursor: pointer;
   vertical-align: middle;
@@ -682,15 +682,15 @@
 .rg-res-row-inner {
   display: flex;
   align-items: center;
-  gap: 5px;
-  height: 21px;
+  gap: 6px;
+  height: 25px;
   min-width: 0;
 }
 .rg-res-name {
   flex: 1;
   min-width: 0;
   font-weight: 500;
-  font-size: 11px;
+  font-size: 11.5px;
   line-height: 1.35;
   white-space: nowrap;
   overflow: hidden;
@@ -699,16 +699,16 @@
 .rg-res-size {
   flex-shrink: 0;
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: 10px;
   color: var(--text-muted);
 }
 
 .rg-tiny-badge {
-  font-size: 8.5px;
-  line-height: 13px;
+  font-size: 9px;
+  line-height: 14px;
   font-family: var(--font-mono);
   font-weight: 700;
-  padding: 0 3px;
+  padding: 0 4px;
   border-radius: 2px;
   background: var(--surface-3);
   color: var(--text-secondary);
@@ -724,10 +724,10 @@
 
 .rg-cell {
   position: relative;
-  width: 24px;
-  min-width: 24px;
-  max-width: 24px;
-  height: 22px;
+  width: 34px;
+  min-width: 34px;
+  max-width: 34px;
+  height: 26px;
   padding: 0;
   border-bottom: 1px solid rgba(45, 51, 63, 0.55);
   border-right: 1px solid rgba(45, 51, 63, 0.35);
@@ -758,8 +758,8 @@
 .rg-cell.dim { opacity: 0.3; }
 
 .rg-cell-tail-spacer {
-  width: 94px;
-  min-width: 94px;
+  width: 112px;
+  min-width: 112px;
   padding: 0;
   border-bottom: 1px solid rgba(45, 51, 63, 0.35);
 }
@@ -769,7 +769,7 @@
   top: 50%;
   left: 0;
   right: 0;
-  height: 6px;
+  height: 7px;
   transform: translateY(-50%);
   background: rgba(59, 130, 246, 0.24);
   pointer-events: none;
@@ -778,14 +778,14 @@
   background: rgba(34, 197, 94, 0.26);
 }
 .rg-life-track.start {
-  left: 16%;
-  border-top-left-radius: 3px;
-  border-bottom-left-radius: 3px;
+  left: 14%;
+  border-top-left-radius: 3.5px;
+  border-bottom-left-radius: 3.5px;
 }
 .rg-life-track.end {
-  right: 16%;
-  border-top-right-radius: 3px;
-  border-bottom-right-radius: 3px;
+  right: 14%;
+  border-top-right-radius: 3.5px;
+  border-bottom-right-radius: 3.5px;
 }
 
 .rg-cell-badge {
@@ -794,13 +794,13 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 16px;
-  height: 14px;
-  padding: 0 2px;
-  border-radius: 2px;
+  min-width: 20px;
+  height: 16px;
+  padding: 0 3px;
+  border-radius: 3px;
   font-family: var(--font-mono);
-  font-size: 9px;
-  line-height: 14px;
+  font-size: 9.5px;
+  line-height: 16px;
   font-weight: 700;
 }
 .rg-cell-badge.mode-0 { background: #1d4ed8; color: #eff6ff; }
@@ -836,7 +836,7 @@
 }
 
 .rg-pool-summary {
-  padding: 8px 12px;
+  padding: 5px 10px;
   background: var(--surface-1);
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
@@ -844,15 +844,16 @@
 .rg-pool-stats {
   display: flex;
   flex-wrap: wrap;
-  gap: 18px;
-  font-size: 11.5px;
-  margin-bottom: 6px;
+  gap: 2px 10px;
+  font-size: 10.5px;
+  line-height: 1.3;
+  margin-bottom: 4px;
 }
 .rg-ok-text {
   color: #4ade80;
 }
 .rg-meter-track {
-  height: 6px;
+  height: 4px;
   background: var(--surface-3);
   border-radius: 99px;
   overflow: hidden;
@@ -867,10 +868,10 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 10px 12px;
+  padding: 6px 10px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
 }
 
 .rg-slot-row {
@@ -879,7 +880,7 @@
   align-items: stretch;
   background: var(--surface-1);
   border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   overflow: hidden;
 }
 .rg-slot-row.memoryless {
@@ -887,55 +888,65 @@
 }
 
 .rg-slot-meta {
-  width: 240px;
+  width: 248px;
   flex-shrink: 0;
-  padding: 7px 10px;
+  padding: 4px 8px;
   background: var(--surface-2);
   border-right: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
 }
 .rg-slot-title {
   display: flex;
   align-items: center;
   gap: 5px;
   font-weight: 600;
-  font-size: 11.5px;
+  font-size: 11px;
+  line-height: 1.25;
+  min-width: 0;
 }
 .rg-slot-desc {
   font-family: var(--font-mono);
-  font-size: 10px;
-  color: var(--text-secondary);
-  margin-top: 2px;
+  font-size: 9.5px;
+  line-height: 1.25;
+  color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .rg-slot-cap {
+  margin-left: auto;
   font-family: var(--font-mono);
   font-size: 10px;
-  color: var(--text-muted);
-  margin-top: 2px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .rg-slot-timeline {
   position: relative;
   flex: 1;
-  min-height: 46px;
+  min-height: 36px;
   background: var(--surface-0);
 }
 
 .rg-slot-block {
   position: absolute;
-  top: 7px;
-  bottom: 7px;
+  top: 4px;
+  bottom: 4px;
   border-radius: var(--radius-sm);
   border: 1px solid rgba(59, 130, 246, 0.55);
   background: rgba(59, 130, 246, 0.22);
   color: var(--text-primary);
-  padding: 2px 7px;
+  padding: 0 7px;
   display: flex;
-  flex-direction: column;
-  justify-content: center;
-  align-items: flex-start;
+  flex-direction: row;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 5px;
   overflow: hidden;
   cursor: pointer;
   text-align: left;
@@ -950,17 +961,20 @@
   box-shadow: 0 0 0 1px #60a5fa;
 }
 .rg-slot-block-name {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 100%;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 .rg-slot-block-range {
   font-family: var(--font-mono);
   font-size: 9.5px;
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* ---------------- Inspector Sidebar ---------------- */
