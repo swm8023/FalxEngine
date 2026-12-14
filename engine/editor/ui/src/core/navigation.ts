@@ -8,7 +8,8 @@ import type { WasmEngineHandle } from "./projectStorage";
 export const speeds = [0.25, 0.5, 1, 2, 4, 8, 16];
 export const defaults = { speed: 2, sensitivity: 1, smoothing: 0, acceleration: 0, invert: false };
 export const useNavigation = create(persist(() => defaults, { name: "falx.editor.navigation.v1" }));
-export const useViewState = create(() => ({ flying: false, free: false }));
+type ViewState = { flying: false | "held" | "locked"; free: boolean };
+export const useViewState = create<ViewState>(() => ({ flying: false, free: false }));
 
 type Vec = [number, number, number];
 type Pose = { eye: Vec; lookAt: Vec };
@@ -40,7 +41,8 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
   const abort = new AbortController();
   const { signal } = abort;
   const keys = new Set<string>();
-  let drag: { mode: "fly" | "pan" | "orbit"; id: number; start: Pose; x: number; y: number; free: boolean } | null = null;
+  // A locked camera has no captured pointer and outlives individual button presses.
+  let drag: { mode: "fly" | "pan" | "orbit"; pointerId: number | null; start: Pose; x: number; y: number; free: boolean } | null = null;
   let pose: Pose;
   let frame = 0, last = 0, elapsed = 0, boosted = false;
   let velocity: Vec = [0, 0, 0];
@@ -49,16 +51,15 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
   const enabled = () => editor().ready && !editor().loadingProject && !editor().newProjectDialogOpen && !editor().httpDialogOpen;
 
   let pending = false;
-  let right: { x: number; y: number; time: number } | null = null;
   function finish() {
     pending = false;
-    right = null;
     keys.clear();
+    boosted = false;
     if (document.pointerLockElement === canvas) document.exitPointerLock();
     if (!drag) return;
-    const { id } = drag;
+    const { pointerId } = drag;
     drag = null;
-    if (id >= 0 && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    if (pointerId !== null && canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
     cancelAnimationFrame(frame);
     frame = elapsed = 0;
     velocity = [0, 0, 0];
@@ -108,10 +109,10 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
   function lockFailed() {
     if (!pending) return;
     finish();
-    useConsoleStore.getState().push("无法锁定鼠标，请在视口内单击右键重试。", "warn");
+    useConsoleStore.getState().push("无法锁定鼠标，可在视口内按住右键漫游。", "warn");
   }
   function toggleFly() {
-    if (drag?.mode === "fly" || pending) return finish();
+    if (drag?.pointerId === null || pending) return finish();
     if (drag || !scene() || !enabled() || useViewportTools.getState().preview) return;
     canvas.focus({ preventScroll: true });
     pending = true;
@@ -123,56 +124,50 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
   document.addEventListener("pointerlockerror", lockFailed, { signal });
   function syncPointerLock() {
     if (document.pointerLockElement !== canvas) {
-      if (drag?.mode === "fly") finish();
+      if (drag?.pointerId === null) finish();
       return;
     }
-    if (drag?.mode === "fly") return;
-    if (!pending || !enabled() || !scene()) return finish();
+    if (drag?.pointerId === null) return;
+    if (!pending) return document.exitPointerLock();
+    if (!enabled() || !scene()) return finish();
     pending = false;
     perspective();
     pose = engine.camera();
-    drag = { mode: "fly", id: -1, x: 0, y: 0, start: pose, free: useViewState.getState().free };
+    drag = { mode: "fly", pointerId: null, x: 0, y: 0, start: pose, free: useViewState.getState().free };
     if (keys.size) {
       last = performance.now();
       frame = requestAnimationFrame(tick);
     }
-    useViewState.setState({ flying: true, free: true });
+    useViewState.setState({ flying: "locked", free: true });
   }
   document.addEventListener("pointerlockchange", syncPointerLock, { signal });
 
   canvas.addEventListener("contextmenu", e => e.preventDefault(), { signal });
   canvas.addEventListener("pointerdown", e => {
-    if (!enabled() || !e.isPrimary || e.button > 2 || useViewportTools.getState().preview) return;
-    if (scene() && e.button === 2 && (!drag || drag.mode === "fly")) {
-      e.preventDefault();
-      canvas.focus({ preventScroll: true });
-      right = { x: e.clientX, y: e.clientY, time: e.timeStamp };
-      return;
-    }
-    if (drag || pending) return;
+    if (!enabled() || drag || pending || !e.isPrimary || e.button > 2 || useViewportTools.getState().preview) return;
     canvas.focus({ preventScroll: true });
     if (scene() && e.button === 0 && !e.altKey && e.pointerType === "mouse") return;
     e.preventDefault();
+    // Held flight ends with this pointer. Only the toolbar requests Pointer Lock.
     canvas.setPointerCapture(e.pointerId);
-    const mode = scene() && e.button === 1 ? "pan" : "orbit";
-    if (scene() && mode === "orbit") perspective();
+    const mode = !scene() ? "orbit" : e.button === 2 ? "fly" : e.button === 1 ? "pan" : "orbit";
+    if (scene() && mode !== "pan") perspective();
     pose = engine.camera();
-    drag = { mode, id: e.pointerId, x: e.clientX, y: e.clientY, start: pose, free: useViewState.getState().free };
-  }, { signal });
-
-  canvas.addEventListener("pointerup", e => {
-    const click = right;
-    right = null;
-    if (click && e.button === 2 && e.timeStamp - click.time < 650 &&
-        Math.hypot(e.clientX - click.x, e.clientY - click.y) <= 5) toggleFly();
+    drag = { mode, pointerId: e.pointerId, x: e.clientX, y: e.clientY, start: pose, free: useViewState.getState().free };
+    if (mode === "fly") {
+      boosted = e.shiftKey;
+      useViewState.setState({ flying: "held" });
+    }
   }, { signal });
 
   canvas.addEventListener("pointermove", e => {
     if (pending && document.pointerLockElement === canvas) syncPointerLock();
-    if (right && Math.hypot(e.clientX - right.x, e.clientY - right.y) > 5) right = null;
-    if (!drag || (drag.mode !== "fly" && drag.id !== e.pointerId)) return;
-    const dx = drag.mode === "fly" ? e.movementX : e.clientX - drag.x;
-    const dy = drag.mode === "fly" ? e.movementY : e.clientY - drag.y;
+    if (!drag || (drag.pointerId !== null && drag.pointerId !== e.pointerId)) return;
+    const locked = drag.pointerId === null;
+    // Releasing one of several buttons sends pointermove instead of pointerup.
+    if (drag.mode === "fly" && !locked && !(e.buttons & 2)) return finish();
+    const dx = locked ? e.movementX : e.clientX - drag.x;
+    const dy = locked ? e.movementY : e.clientY - drag.y;
     drag.x = e.clientX;
     drag.y = e.clientY;
     if (!dx && !dy) return;
@@ -262,7 +257,7 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHa
     keys.delete(e.code);
   }, { capture: true, signal });
   for (const event of ["pointerup", "pointercancel", "lostpointercapture"] as const) {
-    canvas.addEventListener(event, e => { if (drag?.id === e.pointerId) finish(); }, { signal });
+    canvas.addEventListener(event, e => { if (drag?.pointerId === e.pointerId) finish(); }, { signal });
   }
   window.addEventListener("blur", finish, { signal });
   canvas.addEventListener("blur", finish, { signal });
