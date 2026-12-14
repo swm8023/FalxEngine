@@ -81,18 +81,24 @@ export const ResourcePoolView: React.FC<RgPanelContextProps> = ({
               key={slot.slotId}
               className={`rg-slot-row ${slot.isMemoryless ? "memoryless" : ""}`}
             >
-              <div className="rg-slot-meta">
+              <div
+                className="rg-slot-meta"
+                title={`Slot #${slot.slotId} (${slot.isBuffer ? "BUF" : "TEX"}) · ${slot.descSummary} · ${
+                  slot.isMemoryless ? "On-Chip Tile · 0 RAM" : formatBytes(slot.capacityBytes)
+                } · ${members.length} 逻辑资源`}
+              >
                 <div className="rg-slot-title">
                   <span className="rg-slot-id">Slot #{slot.slotId}</span>
                   <span className={`rg-tiny-badge ${slot.isBuffer ? "buf" : "tex"}`}>
                     {slot.isBuffer ? "BUF" : "TEX"}
                   </span>
-                  {slot.isMemoryless && <span className="rg-tiny-badge ok">Memoryless</span>}
+                  {slot.isMemoryless && <span className="rg-tiny-badge ok">ML</span>}
+                  <span className="rg-slot-cap">
+                    {slot.isMemoryless ? "0 RAM" : formatBytes(slot.capacityBytes)}
+                  </span>
                 </div>
-                <div className="rg-slot-desc">{slot.descSummary}</div>
-                <div className="rg-slot-cap">
-                  {slot.isMemoryless ? "On-Chip Tile · 0 RAM" : formatBytes(slot.capacityBytes)} ·{" "}
-                  {members.length} 逻辑资源
+                <div className="rg-slot-desc">
+                  {slot.descSummary} · {members.length} 资源
                 </div>
               </div>
 
