@@ -217,6 +217,24 @@ impl Tile {
 /// RenderFeature that schedules the `ShadowMap` RasterPass onto RenderGraph when shadow tiles are dirty.
 pub struct ShadowFeature;
 
+impl Atlas {
+    pub(crate) fn import(
+        &self,
+        graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+    ) -> crate::render::graph::RgHandle<crate::render::graph::TextureTag> {
+        use crate::render::graph::{ResourceStateFlags, RgTextureDesc};
+        let [w, h] = self.size();
+        graph.import_texture(
+            "ShadowAtlas",
+            Some(self.texture.clone()),
+            self.view.clone(),
+            RgTextureDesc::d2(w, h, SHADOW_DEPTH),
+            ResourceStateFlags::SHADER_READ_PS,
+            ResourceStateFlags::SHADER_READ_PS,
+        )
+    }
+}
+
 impl RenderFeature for ShadowFeature {
     fn name(&self) -> &'static str {
         "ShadowFeature"
