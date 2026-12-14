@@ -3,7 +3,7 @@ use falx_build::{
     compress::decompress_to_rgba8,
     cook::{
         COOKER_VERSION, CacheIndex, CacheIndexEntry, cache_index_rel_path, cook_builtin,
-        cook_record_uncached, cooked_cache_rel_path, record_rule_hash,
+        cook_record_uncached, cooked_cache_rel_path, encode_fcook_storage, record_rule_hash,
     },
     import_gltf::import_gltf,
     import_texture::{decode_hdr_rgba32f, downsample_rgba8},
@@ -258,7 +258,7 @@ impl ProjectServer {
 
         if record.is_builtin {
             let cooked = cook_builtin(uid).map_err(|e| e.0)?;
-            let bytes = cooked.encode().map_err(|e| e.0)?;
+            let bytes = encode_fcook_storage(&cooked).map_err(|e| e.0)?;
             let etag = format!("\"{}\"", hex_encode(&sha256(&bytes)));
             return Ok(CookedBytes { bytes, etag });
         }
@@ -306,7 +306,7 @@ impl ProjectServer {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
             let cooked = cook_record_uncached(&self.store, &record, platform).map_err(|e| e.0)?;
-            let bytes = cooked.encode().map_err(|e| e.0)?;
+            let bytes = encode_fcook_storage(&cooked).map_err(|e| e.0)?;
             let content_hash = hex_encode(&sha256(&bytes));
             let byte_len = bytes.len() as u64;
             self.store

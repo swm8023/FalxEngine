@@ -1,4 +1,4 @@
-use crate::cook::{DiskCooker, LazyCooker};
+use crate::cook::{DiskCooker, LazyCooker, encode_fcook_storage};
 use crate::meta::CookPlatform;
 use crate::project::RenderSettings;
 use crate::registry::AssetRegistry;
@@ -98,7 +98,7 @@ fn pack_cooked_closure(
         entry.1.push(PakV3Input {
             uid: *uid,
             kind: asset.kind(),
-            payload: asset.encode()?,
+            payload: encode_fcook_storage(asset)?,
             dependencies: asset.dependencies(),
         });
     }
