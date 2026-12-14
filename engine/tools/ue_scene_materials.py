@@ -5,6 +5,7 @@ instances with the same name in different packages remain independently editable
 """
 import json
 import re
+import tomllib
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -72,15 +73,32 @@ def _normal(image):
     return Image.fromarray(np.rint((xyz + 1) * 127.5).astype(np.uint8))
 
 
-def texture_meta(uid, *, srgb=False):
-    """Keep the UE slot's color space. Falx owns sizing, mips and platform defaults."""
-    return f"""uid = "{uid}"
+def write_texture_meta(path, uid, texture_type, *, detail_from_height=False):
+    """Choose a type once. Reimports keep the asset's authored settings."""
+    sidecar = Path(str(path) + ".meta")
+    if sidecar.exists():
+        raw = sidecar.read_bytes()
+        existing = tomllib.loads(raw.decode("utf8"))
+        if existing["uid"] != uid:
+            raise ValueError(f"Texture UID mismatch: {sidecar}")
+        if "texture_type" not in existing["texture"]:
+            newline = b"\r\n" if b"\r\n" in raw else b"\n"
+            header = b"[texture]" + newline
+            if header not in raw:
+                raise ValueError(f"Missing texture table: {sidecar}")
+            line = f'texture_type = "{texture_type}"'.encode() + newline
+            sidecar.write_bytes(raw.replace(header, header + line, 1))
+        return
+    meta = f"""uid = "{uid}"
 importer_version = 1
 kind = "texture"
 
 [texture]
-color_space = "{'srgb' if srgb else 'linear'}"
+texture_type = "{texture_type}"
 """
+    if detail_from_height:
+        meta += "detail_from_height = true\n"
+    sidecar.write_text(meta, encoding="utf8")
 
 
 def _texture(raw, folder, rel, role, adjustment):
@@ -91,7 +109,6 @@ def _texture(raw, folder, rel, role, adjustment):
     # Keep the historical full-resolution UID seed so Office references survive reimport.
     uid = _uid(f"texture/{role}/{rel}/{adjustment}/1/hq")
     path = folder / f"{_slug(source.stem)}_{role}_{uid[:8]}.png"
-    srgb = role in ("base", "emissive", "stained_glass", "pane")
     with Image.open(source) as original:
         image = (original.getchannel("A").convert("RGB") if role == "emission_mask"
                  else original.convert("RGB"))
@@ -133,9 +150,9 @@ def _texture(raw, folder, rel, role, adjustment):
         green = green.point(lambda x: lo * 255 + x * (hi - lo))
         image = Image.merge("RGB", (red, green, blue))
     image.save(path, compress_level=2)
-    sidecar = Path(str(path) + ".meta")
-    if role != "emission_mask" or not sidecar.exists():
-        sidecar.write_text(texture_meta(uid, srgb=srgb), encoding="utf-8")
+    texture_type = {"normal": "normal", "orm": "masks", "mra": "masks",
+                    "emission_mask": "grayscale"}.get(role, "color")
+    write_texture_meta(path, uid, texture_type)
     return uid
 
 

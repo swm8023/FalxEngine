@@ -176,22 +176,21 @@ export interface MaterialData {
 }
 
 export interface TextureMetaPlatform {
-  format: string;
-  max_size: number | null;
+  format?: string;
+  max_size?: number;
 }
 
+export type TextureType = "color" | "normal" | "masks" | "grayscale" | "height" | "lightmap" | "ui" | "custom";
+export type TexturePlatform = "pc" | "android" | "web";
+
 export interface TextureMetaData {
-  color_space: "srgb" | "linear" | string;
-  generate_mips: boolean;
+  texture_type: TextureType;
+  color_space?: "srgb" | "linear";
+  generate_mips?: boolean;
   detail_from_height?: boolean;
-  max_size: number;
-  sampler: unknown;
-  platforms: {
-    pc?: TextureMetaPlatform;
-    android?: TextureMetaPlatform;
-    web?: TextureMetaPlatform;
-    [key: string]: TextureMetaPlatform | undefined;
-  };
+  max_size?: number;
+  sampler?: unknown;
+  platforms?: Record<string, TextureMetaPlatform>;
 }
 
 export interface TextureInspection {

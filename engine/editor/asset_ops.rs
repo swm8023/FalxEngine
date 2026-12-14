@@ -276,6 +276,7 @@ pub fn update_texture_meta(
         .ok_or_else(|| Error("texture has no .meta file".into()))?;
     let mut meta = AssetMeta::parse(&meta_path, &project.files[&meta_path])?;
     ensure(meta.kind == MetaKind::Texture, "asset is not a texture")?;
+    updated_tex_meta.validate()?;
     meta.texture = Some(updated_tex_meta);
     project.set_file(meta_path, meta.to_toml_bytes()?);
     let mut cooker = LazyCooker::new(&mut project.files, &project.registry);

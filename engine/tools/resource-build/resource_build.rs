@@ -23,26 +23,141 @@ mod tests {
     };
 
     #[test]
-    fn imported_texture_without_platform_rules_uses_engine_defaults() {
-        for (path, space) in [
-            ("assets/wood_base.png", "srgb"),
-            ("assets/wood_normal.png", "linear"),
-            ("assets/wood_orm.png", "linear"),
+    fn texture_type_is_persistent_and_defaults_stay_implicit() {
+        use falx_runtime::fileloader::cooked::CookedPixelFormat::*;
+        for (path, kind, web) in [
+            ("assets/wood_base.png", "color", Bc3RgbaUnormSrgb),
+            ("assets/wood_normal.png", "normal", Bc5RgUnorm),
+            ("assets/wood_orm.png", "masks", Bc3RgbaUnorm),
+            ("assets/wood_ao.png", "grayscale", Bc4RUnorm),
+            ("assets/wood_height.png", "height", Bc4RUnorm),
+            ("assets/room_gi.png", "lightmap", Rgba8Unorm),
+            ("assets/ui/icon.png", "ui", Rgba8UnormSrgb),
         ] {
             let uid = AssetUid::deterministic("test", path);
-            let source = format!(
-                "uid = \"{uid}\"\nkind = \"texture\"\n[texture]\ncolor_space = \"{space}\"\n"
-            );
-            let imported = AssetMeta::parse(&format!("{path}.meta"), source.as_bytes()).unwrap();
-            assert_eq!(imported, AssetMeta::new_texture(uid, path));
-
-            let explicit = format!("{source}[texture.platforms.web]\nformat = \"rgba8_unorm\"\n");
-            let custom = AssetMeta::parse(&format!("{path}.meta"), explicit.as_bytes()).unwrap();
+            let meta = AssetMeta::new_texture(uid, path);
+            let bytes = meta.to_toml_bytes().unwrap();
+            let doc: toml::Table = toml::from_slice(&bytes).unwrap();
+            let texture = doc["texture"].as_table().unwrap();
             assert_eq!(
-                custom.texture.unwrap().effective_rule(CookPlatform::Web).0,
-                falx_runtime::fileloader::cooked::CookedPixelFormat::Rgba8Unorm,
+                texture.get("texture_type").and_then(|v| v.as_str()),
+                Some(kind)
+            );
+            assert_eq!(texture.len(), 1);
+            let moved = AssetMeta::parse("assets/renamed.png.meta", &bytes).unwrap();
+            assert_eq!(moved, meta);
+            assert_eq!(
+                moved.texture.unwrap().effective_rule(CookPlatform::Web).0,
+                web
             );
         }
+    }
+
+    #[test]
+    fn platform_override_keeps_other_platforms_inherited() {
+        use falx_runtime::fileloader::cooked::CookedPixelFormat::*;
+        let uid = AssetUid::deterministic("test", "tex");
+        let source =
+            format!("uid = \"{uid}\"\nkind = \"texture\"\n[texture]\ntexture_type = \"normal\"\n");
+        let parse = |s: &str| AssetMeta::parse("image.png.meta", s.as_bytes()).unwrap();
+        let base = parse(&source);
+        let changed = parse(&format!(
+            "{source}[texture.platforms.android]\nformat = \"astc6x6_unorm\"\n"
+        ));
+        assert_eq!(
+            changed
+                .texture
+                .as_ref()
+                .unwrap()
+                .effective_rule(CookPlatform::Web),
+            (Bc5RgUnorm, 2048)
+        );
+        assert_eq!(
+            changed.platform_rule_hash(CookPlatform::Pc),
+            base.platform_rule_hash(CookPlatform::Pc)
+        );
+        assert_ne!(
+            changed.platform_rule_hash(CookPlatform::Android),
+            base.platform_rule_hash(CookPlatform::Android)
+        );
+        let limited = parse(&format!(
+            "{source}[texture.platforms.web]\nmax_size = 512\n"
+        ));
+        assert_eq!(
+            limited.texture.unwrap().effective_rule(CookPlatform::Web),
+            (Bc5RgUnorm, 512)
+        );
+    }
+
+    #[test]
+    fn slot_inference_precedes_names_and_persisted_types_take_priority() {
+        use crate::{meta::TextureType, registry::scan_workspace};
+        use std::collections::BTreeMap;
+        let path = "assets/ambiguous_base.png";
+        let mut files = BTreeMap::from([(path.to_string(), vec![0u8])]);
+        let (registry, _) = scan_workspace(&mut files).unwrap();
+        let uid = registry
+            .records
+            .values()
+            .find(|r| r.source_file == path)
+            .unwrap()
+            .uid;
+        let sidecar = format!("{path}.meta");
+        files.remove(&sidecar);
+        let mat = AssetUid::deterministic("test", "fixture");
+        files.insert("assets/z.material.toml".into(), format!(
+            "uid = \"{mat}\"\nmetallic_roughness_texture = \"{uid}\"\nocclusion_texture = \"{uid}\"\n"
+        ).into_bytes());
+        scan_workspace(&mut files).unwrap();
+        let generated = AssetMeta::parse(&sidecar, &files[&sidecar]).unwrap();
+        assert_eq!(generated.texture.unwrap().texture_type, TextureType::Masks);
+        let explicit = AssetMeta::new_texture(uid, "user_normal.png")
+            .to_toml_bytes()
+            .unwrap();
+        files.insert(sidecar.clone(), explicit.clone());
+        scan_workspace(&mut files).unwrap();
+        assert_eq!(files[&sidecar], explicit);
+    }
+
+    #[test]
+    fn legacy_and_custom_texture_settings_round_trip() {
+        use crate::meta::TextureType;
+        use falx_runtime::fileloader::cooked::CookedPixelFormat::*;
+        let uid = AssetUid::deterministic("test", "custom");
+        let text = format!(
+            r#"uid = "{uid}"
+kind = "texture"
+[texture]
+color_space = "linear"
+generate_mips = false
+max_size = 0
+[texture.platforms.web]
+format = "rgba8_unorm"
+"#
+        );
+        let legacy = AssetMeta::parse("a_normal.png.meta", text.as_bytes()).unwrap();
+        let tex = legacy.texture.as_ref().unwrap();
+        assert_eq!(tex.texture_type, TextureType::Normal);
+        assert_eq!(tex.effective_rule(CookPlatform::Web), (Rgba8Unorm, 0));
+        assert_eq!(tex.effective_rule(CookPlatform::Pc), (Bc5RgUnorm, 0));
+        assert!(!tex.effective_mips());
+        let custom = text.replace("[texture]", "[texture]\ntexture_type = \"custom\"");
+        assert!(AssetMeta::parse("a.meta", custom.as_bytes()).is_err());
+        let full = format!(
+            "{custom}[texture.platforms.pc]\nformat = \"bc7_rgba_unorm\"\n[texture.platforms.android]\nformat = \"astc6x6_unorm\"\n"
+        );
+        let meta = AssetMeta::parse("a.meta", full.as_bytes()).unwrap();
+        assert_eq!(
+            meta.texture
+                .as_ref()
+                .unwrap()
+                .effective_rule(CookPlatform::Android),
+            (Astc6x6Unorm, 0)
+        );
+        assert_eq!(
+            AssetMeta::parse("renamed.meta", &meta.to_toml_bytes().unwrap()).unwrap(),
+            meta
+        );
     }
 
     #[test]

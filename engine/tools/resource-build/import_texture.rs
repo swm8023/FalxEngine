@@ -769,11 +769,10 @@ pub fn cook_texture_2d(
     meta: &TextureMeta,
     platform: CookPlatform,
 ) -> Result<TextureAsset> {
+    meta.validate()?;
+    let (format, max_size) = meta.effective_rule(platform);
+    let srgb = meta.effective_color_space() == ColorSpace::Srgb;
     let (mut w, mut h, mut rgba) = decode_image_rgba8(path, source_bytes)?;
-    let (mut format, max_size) = meta.effective_rule(platform);
-    // Keep color space consistent with format's sRGB variant when user toggles color_space.
-    format = align_format_color_space(format, meta.color_space);
-    let srgb = meta.color_space == ColorSpace::Srgb;
     if max_size > 0 && (w > max_size || h > max_size) {
         let scale = (max_size as f32 / w.max(h) as f32).min(1.0);
         let nw = ((w as f32 * scale).round() as u32).max(1);
@@ -798,7 +797,7 @@ pub fn cook_texture_2d(
     let mut current = rgba;
     loop {
         let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
-        let next = (meta.generate_mips && (cw > 1 || ch > 1))
+        let next = (meta.effective_mips() && (cw > 1 || ch > 1))
             .then(|| downsample_rgba8(&current, cw, ch, nw, nh, srgb));
         let data = match format {
             CookedPixelFormat::Rgba8Unorm | CookedPixelFormat::Rgba8UnormSrgb => current,
@@ -826,34 +825,6 @@ pub fn cook_texture_2d(
     };
     tex.validate()?;
     Ok(tex)
-}
-
-fn align_format_color_space(fmt: CookedPixelFormat, cs: ColorSpace) -> CookedPixelFormat {
-    match (fmt, cs) {
-        (CookedPixelFormat::Rgba8Unorm, ColorSpace::Srgb) => CookedPixelFormat::Rgba8UnormSrgb,
-        (CookedPixelFormat::Rgba8UnormSrgb, ColorSpace::Linear) => CookedPixelFormat::Rgba8Unorm,
-        (CookedPixelFormat::Bc1RgbaUnorm, ColorSpace::Srgb) => CookedPixelFormat::Bc1RgbaUnormSrgb,
-        (CookedPixelFormat::Bc1RgbaUnormSrgb, ColorSpace::Linear) => {
-            CookedPixelFormat::Bc1RgbaUnorm
-        }
-        (CookedPixelFormat::Bc3RgbaUnorm, ColorSpace::Srgb) => CookedPixelFormat::Bc3RgbaUnormSrgb,
-        (CookedPixelFormat::Bc3RgbaUnormSrgb, ColorSpace::Linear) => {
-            CookedPixelFormat::Bc3RgbaUnorm
-        }
-        (CookedPixelFormat::Bc7RgbaUnorm, ColorSpace::Srgb) => CookedPixelFormat::Bc7RgbaUnormSrgb,
-        (CookedPixelFormat::Bc7RgbaUnormSrgb, ColorSpace::Linear) => {
-            CookedPixelFormat::Bc7RgbaUnorm
-        }
-        (CookedPixelFormat::Astc4x4Unorm, ColorSpace::Srgb) => CookedPixelFormat::Astc4x4UnormSrgb,
-        (CookedPixelFormat::Astc4x4UnormSrgb, ColorSpace::Linear) => {
-            CookedPixelFormat::Astc4x4Unorm
-        }
-        (CookedPixelFormat::Astc6x6Unorm, ColorSpace::Srgb) => CookedPixelFormat::Astc6x6UnormSrgb,
-        (CookedPixelFormat::Astc6x6UnormSrgb, ColorSpace::Linear) => {
-            CookedPixelFormat::Astc6x6Unorm
-        }
-        (other, _) => other,
-    }
 }
 
 #[cfg(test)]

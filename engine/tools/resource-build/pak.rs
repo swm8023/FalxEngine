@@ -376,9 +376,9 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .platforms
-                .get_mut("android")
-                .unwrap()
-                .format = CookedPixelFormat::Astc6x6Unorm;
+                .entry("android".into())
+                .or_default()
+                .format = Some(CookedPixelFormat::Astc6x6Unorm);
             files.insert(
                 "assets/arts/surface_normal.png.meta".into(),
                 meta.to_toml_bytes().unwrap(),

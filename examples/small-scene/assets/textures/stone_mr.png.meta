@@ -3,6 +3,7 @@ importer_version = 1
 kind = "texture"
 
 [texture]
+texture_type = "masks"
 color_space = "linear"
 generate_mips = true
 max_size = 2048

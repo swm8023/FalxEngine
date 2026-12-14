@@ -6,12 +6,11 @@ probe in the existing Lit occlusion slot. Direct light shadows stay dynamic.
 """
 import json
 import math
-from pathlib import Path
 import tomllib
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
-from ue_scene_materials import texture_meta
+from ue_scene_materials import write_texture_meta
 
 
 def geometry(file, uv_name="TEXCOORD_0"):
@@ -105,7 +104,7 @@ def bake(raw, assets, data, material_uids, to_falx, uid):
         tex = assets/"textures"/(name+".png")
         ao = np.rint(255 * illumination).astype(np.uint8)
         Image.fromarray(ao).convert("RGB").save(tex)
-        Path(str(tex)+".meta").write_text(texture_meta(uid(name)), encoding="utf8")
+        write_texture_meta(tex, uid(name), "grayscale")
         previous = meta.get("occlusion_texture")
         line = f'occlusion_texture = "{uid(name)}"\n'
         if previous:

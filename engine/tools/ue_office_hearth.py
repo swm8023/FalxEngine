@@ -176,7 +176,7 @@ def candles(scene, assets, group, write_texture, emit):
     for i in range(N):
         x, y = i % 8 * stride, i // 8 * HEIGHT
         atlas[y : y + HEIGHT, x : x + stride] = srgb(flame_radiance(i) / np.array(FLAME_POWER))
-    write_texture(assets / "textures/wick.png", Image.fromarray(atlas), uid("wick"), 8 * stride, srgb=True)
+    write_texture(assets / "textures/wick.png", Image.fromarray(atlas), uid("wick"), "color")
     fire = emit("Candlelight", wick_mesh(assets), uid("wick"), FLAME_POWER, True, volume=True)
     a, h = np.meshgrid(np.linspace(0, 1, 17), np.linspace(0, 1, 13))
     r = 0.00146 * (1.0 - 0.89 * h**16)
@@ -241,7 +241,7 @@ def atlas(heat, assets, write_texture):
             result[idx, y : y + 130, x : x + 186] = srgb(radiance / np.array(RADIANCE, "f"))
     for i, pixels in enumerate(result):
         write_texture(
-            assets / f"textures/flame_{i}.png", Image.fromarray(pixels), uid(f"flame/{i}"), 1536, srgb=True
+            assets / f"textures/flame_{i}.png", Image.fromarray(pixels), uid(f"flame/{i}"), "color"
         )
 
 
