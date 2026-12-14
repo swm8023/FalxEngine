@@ -18,10 +18,38 @@ use falx_runtime::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-// v3: embedded glTF textures use material slots to choose a preset, UID-addressed
-// `.falx/cache/<platform>/<uid>.fcook` + `index.json`, and block-aligned compressed mips.
-pub const COOKER_VERSION: u32 = 3;
+// v4: single-file RFC 8878 lossless zstd `.fcook` payloads in `.falx/cache/<platform>/<uid>.fcook`
+// and `.fpak` v3 entries (decoded transparently across all platforms via `CookedAsset::decode_auto`).
+pub const COOKER_VERSION: u32 = 4;
 pub const CACHE_INDEX_VERSION: u32 = 1;
+pub const FCOOK_ZSTD_LEVEL: i32 = 3;
+
+/// Compresses raw `.fcook` bytes into a single lossless RFC 8878 zstd frame when compression
+/// shrinks the payload (native build/server hosts); passes through untouched on `wasm32`.
+pub fn compress_fcook_bytes(raw: Vec<u8>) -> Result<Vec<u8>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if raw.len() < 128 {
+            return Ok(raw);
+        }
+        let compressed = zstd::bulk::compress(&raw, FCOOK_ZSTD_LEVEL)
+            .map_err(|e| Error(format!("zstd compress fcook: {e}")))?;
+        if compressed.len() < raw.len() {
+            Ok(compressed)
+        } else {
+            Ok(raw)
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(raw)
+    }
+}
+
+/// Encodes `asset` into its canonical single-file `.fcook` storage representation (zstd when smaller).
+pub fn encode_fcook_storage(asset: &CookedAsset) -> Result<Vec<u8>> {
+    compress_fcook_bytes(asset.encode()?)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CookStats {
@@ -322,7 +350,7 @@ impl<'a> DiskCooker<'a> {
 
         if record.is_builtin {
             let cooked = cook_builtin(uid)?;
-            let encoded = cooked.encode()?;
+            let encoded = encode_fcook_storage(&cooked)?;
             let content_hash = hex_encode(&sha256(&encoded));
             return Ok((record.kind, encoded, content_hash));
         }
@@ -352,7 +380,7 @@ impl<'a> DiskCooker<'a> {
         }
 
         let cooked = cook_record_uncached(self.store, &record, platform)?;
-        let encoded = cooked.encode()?;
+        let encoded = encode_fcook_storage(&cooked)?;
         let content_hash = hex_encode(&sha256(&encoded));
         let byte_len = encoded.len() as u64;
         self.store.write_file_atomic(&cache_path, &encoded)?;
@@ -502,7 +530,7 @@ impl<'a> LazyCooker<'a> {
         }
 
         let cooked = self.cook_uncached(&record, platform)?;
-        let encoded = cooked.encode()?;
+        let encoded = encode_fcook_storage(&cooked)?;
         let content_hash = hex_encode(&sha256(&encoded));
         let byte_len = encoded.len() as u64;
         self.files.insert(cache_key, encoded);
@@ -688,7 +716,63 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".fcook"))
             .collect();
         assert_eq!(fcook_files.len(), 1, "atomic overwrite leaves only one .fcook per UID");
+        let on_disk = store.read_file(&cache_rel).unwrap();
+        assert!(
+            falx_runtime::fileloader::cooked::is_zstd_frame(&on_disk),
+            "cached .fcook must be stored as a single lossless zstd frame"
+        );
+        assert!(
+            !store.exists(&format!("{cache_rel}.gz")),
+            "must not write duplicate .gz sidecar files"
+        );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zstd_fcook_roundtrips_all_asset_kinds_losslessly() {
+        use falx_runtime::fileloader::cooked::{
+            AnimationClipAsset, CookedTextureDimension, SamplerConfig, SceneAsset, TextureMip,
+            decompress_fcook_if_zstd, is_zstd_frame,
+        };
+        let samples = vec![
+            CookedAsset::Mesh(builtin_cube_mesh()),
+            CookedAsset::Texture(TextureAsset {
+                width: 32,
+                height: 32,
+                layers: 1,
+                dimension: CookedTextureDimension::D2,
+                format: CookedPixelFormat::Rgba8UnormSrgb,
+                sampler: SamplerConfig::default(),
+                mips: vec![TextureMip {
+                    width: 32,
+                    height: 32,
+                    data: vec![128; 32 * 32 * 4],
+                }],
+            }),
+            CookedAsset::Material(MaterialAsset::default_pbr()),
+            CookedAsset::Scene(SceneAsset {
+                name: "LosslessScene".into(),
+                ..Default::default()
+            }),
+            CookedAsset::AnimationClip(AnimationClipAsset {
+                name: "spin".into(),
+                duration: 2.0,
+                looping: true,
+                tracks: vec![],
+            }),
+        ];
+        for asset in samples {
+            let raw = asset.encode().unwrap();
+            let stored = encode_fcook_storage(&asset).unwrap();
+            if raw.len() >= 128 {
+                assert!(is_zstd_frame(&stored), "expected zstd frame for {:?}", asset.kind());
+                assert!(stored.len() < raw.len(), "expected zstd shrinkage for {:?}", asset.kind());
+            }
+            let restored = decompress_fcook_if_zstd(&stored).unwrap();
+            assert_eq!(restored.as_ref(), raw.as_slice(), "bit-for-bit lossless identity");
+            assert_eq!(CookedAsset::decode_auto(&stored).unwrap().kind(), asset.kind());
+            assert_eq!(CookedAsset::decode_auto(&raw).unwrap().kind(), asset.kind());
+        }
     }
 }

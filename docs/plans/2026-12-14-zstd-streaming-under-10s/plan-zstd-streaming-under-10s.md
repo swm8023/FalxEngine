@@ -20,11 +20,11 @@
 
 **Acceptance:** `DiskCooker` and `PakBuilder` store single-file RFC 8878 `zstd` `.fcook` payloads (`COOKER_VERSION = 4`, no `.gz` sidecar); `CookedAsset::decode` / `decode_auto` transparently decompresses zstd frames across all 6 asset kinds byte-for-byte identically while staying backward-compatible with uncompressed `.fcook`.
 
-- [ ] **Step 1:** Add `ruzstd` (pure-Rust decoder) to `engine/runtime/Cargo.toml` and `zstd` (fast encoder) to `engine/tools/resource-build/Cargo.toml` and workspace `Cargo.toml`, resolving `Cargo.lock`.
-- [ ] **Step 2:** Write unit tests (RED) in `engine/runtime/fileloader/cooked.rs` and `engine/tools/resource-build/cook.rs` verifying zstd magic detection, byte-for-byte round-trip decode across asset kinds, legacy uncompressed compatibility, and `DiskCooker` writing single zstd `.fcook` on disk.
-- [ ] **Step 3:** Implement `ZSTD_MAGIC` detection and `ruzstd` decompression in `engine/runtime/fileloader/cooked.rs` (`decompress_if_zstd`, wired into `CookedAsset::decode` and `decode_auto`), and wire `zstd::bulk::compress(..., 3)` + `COOKER_VERSION = 4` into `engine/tools/resource-build/cook.rs` and `pak.rs`.
-- [ ] **Step 4:** Run `cargo test -p falx-runtime -p falx-build`, `cargo check --target wasm32-unknown-unknown -p falx-runtime`, and `cargo check --target aarch64-linux-android -p falx-android` (GREEN).
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 1.
+- [x] **Step 1:** Add `ruzstd` (pure-Rust decoder) to `engine/runtime/Cargo.toml` and `zstd` (fast encoder) to `engine/tools/resource-build/Cargo.toml` and workspace `Cargo.toml`, resolving `Cargo.lock`.
+- [x] **Step 2:** Write unit tests (RED) in `engine/runtime/fileloader/cooked.rs` and `engine/tools/resource-build/cook.rs` verifying zstd magic detection, byte-for-byte round-trip decode across asset kinds, legacy uncompressed compatibility, and `DiskCooker` writing single zstd `.fcook` on disk.
+- [x] **Step 3:** Implement `ZSTD_MAGIC` detection and `ruzstd` decompression in `engine/runtime/fileloader/cooked.rs` (`decompress_if_zstd`, wired into `CookedAsset::decode` and `decode_auto`), and wire `zstd::bulk::compress(..., 3)` + `COOKER_VERSION = 4` into `engine/tools/resource-build/cook.rs` and `pak.rs`.
+- [x] **Step 4:** Run `cargo test -p falx-runtime -p falx-build`, `cargo check --target wasm32-unknown-unknown -p falx-runtime`, and `cargo check --target aarch64-linux-android -p falx-android` (GREEN).
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 1.
 
 ---
 

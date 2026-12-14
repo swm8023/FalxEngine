@@ -1888,6 +1888,27 @@ impl SceneAsset {
     }
 }
 
+pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+/// Returns `true` when `bytes` begins with an RFC 8878 standard zstd frame header.
+pub fn is_zstd_frame(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[..4] == ZSTD_MAGIC
+}
+
+/// Transparently decompresses a standard zstd `.fcook` payload using pure-Rust `ruzstd`,
+/// or borrows the slice untouched when the payload is already uncompressed.
+pub fn decompress_fcook_if_zstd(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    if !is_zstd_frame(bytes) {
+        return Ok(std::borrow::Cow::Borrowed(bytes));
+    }
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new(bytes)
+        .map_err(|e| Error(format!("invalid zstd fcook header: {e}")))?;
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(2));
+    std::io::Read::read_to_end(&mut decoder, &mut out)
+        .map_err(|e| Error(format!("zstd decompress fcook failed: {e}")))?;
+    Ok(std::borrow::Cow::Owned(out))
+}
+
 #[derive(Clone, Debug)]
 pub enum CookedAsset {
     Scene(SceneAsset),
@@ -1936,6 +1957,8 @@ impl CookedAsset {
     }
 
     pub fn decode(kind: ResourceKind, bytes: &[u8]) -> Result<Self> {
+        let raw = decompress_fcook_if_zstd(bytes)?;
+        let bytes = raw.as_ref();
         Ok(match kind {
             ResourceKind::Scene => Self::Scene(SceneAsset::decode(bytes)?),
             ResourceKind::Mesh => Self::Mesh(MeshAsset::decode(bytes)?),
@@ -1949,6 +1972,11 @@ impl CookedAsset {
 
     /// Detects the `ResourceKind` of a self-describing `.fcook` payload from its header bytes.
     pub fn detect_kind(bytes: &[u8]) -> Result<ResourceKind> {
+        let raw = decompress_fcook_if_zstd(bytes)?;
+        Self::detect_kind_uncompressed(raw.as_ref())
+    }
+
+    fn detect_kind_uncompressed(bytes: &[u8]) -> Result<ResourceKind> {
         if bytes.len() >= 8 {
             match &bytes[..8] {
                 b if b == SCENE_V3_MAGIC => return Ok(ResourceKind::Scene),
@@ -1966,9 +1994,11 @@ impl CookedAsset {
         Err(Error("unrecognized cooked asset magic header".into()))
     }
 
-    /// Self-describing decode of any `.fcook` payload using its magic header.
+    /// Self-describing decode of any `.fcook` payload (uncompressed or zstd-compressed).
     pub fn decode_auto(bytes: &[u8]) -> Result<Self> {
-        let kind = Self::detect_kind(bytes)?;
+        let raw = decompress_fcook_if_zstd(bytes)?;
+        let bytes = raw.as_ref();
+        let kind = Self::detect_kind_uncompressed(bytes)?;
         Self::decode(kind, bytes)
     }
 }
@@ -2027,6 +2057,9 @@ mod tests {
             assert_eq!(decoded.kind(), expected_kind);
         }
         assert!(CookedAsset::decode_auto(b"NOTFALX!").is_err());
+        assert!(!is_zstd_frame(b"FLXTEX01"));
+        assert!(is_zstd_frame(&ZSTD_MAGIC));
+        assert!(decompress_fcook_if_zstd(&ZSTD_MAGIC).is_err());
     }
 
     #[test]
