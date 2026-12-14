@@ -139,10 +139,12 @@ impl RgParamBinder for NameBindCollector {
     }
 }
 
-/// Per-frame content-verified BindGroup cache avoiding redundant `create_bind_group` calls
-/// when identical transient/external views and buffer slices are bound repeatedly.
+/// Cross-frame content-verified BindGroup cache avoiding redundant `create_bind_group` calls
+/// when identical transient/external views and buffer slices are bound across frames.
 #[derive(Default)]
 pub struct FrameBindGroupCache {
+    device_id: Option<gfx::DeviceId>,
+    frame_counter: u64,
     entries: HashMap<u64, Vec<CachedBindGroup>>,
 }
 
@@ -153,11 +155,28 @@ struct CachedBindGroup {
     external_buffers: Vec<(&'static str, gfx::Buffer)>,
     samplers: Vec<(&'static str, gfx::Sampler)>,
     bindings: gfx::Bindings,
+    last_used_frame: u64,
 }
 
 impl FrameBindGroupCache {
     pub fn clear(&mut self) {
+        self.device_id = None;
         self.entries.clear();
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.values().map(Vec::len).sum()
+    }
+
+    /// Advances the cache frame clock and evicts entries unused for more than `max_idle_frames`.
+    pub fn advance_frame_and_gc(&mut self, max_idle_frames: u32) {
+        let now = self.frame_counter;
+        let limit = u64::from(max_idle_frames);
+        self.entries.retain(|_, bucket| {
+            bucket.retain(|entry| now.saturating_sub(entry.last_used_frame) <= limit);
+            !bucket.is_empty()
+        });
+        self.frame_counter = self.frame_counter.wrapping_add(1);
     }
 
     pub fn get_or_build(
@@ -167,9 +186,14 @@ impl FrameBindGroupCache {
         reflection: &[Binding],
         collector: &NameBindCollector,
     ) -> Result<gfx::Bindings> {
-        let key = hash_collector(collector);
+        let dev_id = device.id();
+        if self.device_id != Some(dev_id) {
+            self.entries.clear();
+            self.device_id = Some(dev_id);
+        }
+        let key = hash_collector(layout, collector);
         let bucket = self.entries.entry(key).or_default();
-        if let Some(hit) = bucket.iter().find(|entry| {
+        if let Some(hit) = bucket.iter_mut().find(|entry| {
             entry.layout.same_resource(layout)
                 && entry.textures.len() == collector.textures.len()
                 && entry.buffer_slices.len() == collector.buffer_slices.len()
@@ -201,6 +225,7 @@ impl FrameBindGroupCache {
                     .zip(&collector.samplers)
                     .all(|((a, av), (b, bv))| a == b && av.same_resource(bv))
         }) {
+            hit.last_used_frame = self.frame_counter;
             return Ok(hit.bindings.clone());
         }
         let bindings = collector.build_bind_group(device, layout, reflection)?;
@@ -211,31 +236,47 @@ impl FrameBindGroupCache {
             external_buffers: collector.external_buffers.clone(),
             samplers: collector.samplers.clone(),
             bindings: bindings.clone(),
+            last_used_frame: self.frame_counter,
         });
         Ok(bindings)
     }
 }
 
-fn hash_collector(collector: &NameBindCollector) -> u64 {
+fn hash_collector(layout: &gpu::BindGroupLayout, collector: &NameBindCollector) -> u64 {
     let mut h = 0xcbf29ce484222325_u64;
     let mut mix = |v: u64| {
         h ^= v;
         h = h.wrapping_mul(0x100000001b3);
     };
-    mix(collector.textures.len() as u64);
-    for (name, _) in &collector.textures {
+    let mix_name = |mix: &mut dyn FnMut(u64), name: &str| {
         mix(name.len() as u64);
         for &b in name.as_bytes() {
             mix(u64::from(b));
         }
+    };
+    mix(layout.resource_key() as u64);
+
+    mix(collector.textures.len() as u64);
+    for (name, view) in &collector.textures {
+        mix_name(&mut mix, name);
+        mix(view.resource_key() as u64);
     }
     mix(collector.buffer_slices.len() as u64);
     for (name, slice) in &collector.buffer_slices {
-        mix(name.len() as u64);
+        mix_name(&mut mix, name);
+        mix(slice.buffer.resource_key() as u64);
         mix(slice.offset);
         mix(slice.size);
     }
     mix(collector.external_buffers.len() as u64);
+    for (name, buf) in &collector.external_buffers {
+        mix_name(&mut mix, name);
+        mix(buf.resource_key() as u64);
+    }
     mix(collector.samplers.len() as u64);
+    for (name, sampler) in &collector.samplers {
+        mix_name(&mut mix, name);
+        mix(sampler.resource_key() as u64);
+    }
     h
 }

@@ -20,7 +20,7 @@ pub use snapshot::{
 };
 
 pub use blackboard::{Blackboard, FromBlackboard, RgBlackboardParam, RgDepthProvider, RgFromBlackboard};
-pub use execute::{PassContext, RgOutputs};
+pub use execute::{PassContext, RgOutputs, RgPassResources};
 pub use handle::{
     BufferTag, HistoryFallback, HistoryReuseMode, ImportedHistoryTexture, RgExported, RgHandle,
     RgHistorySlot, RgRead, RgTextureAspect, RgWrite, SubresourceRange, TextureTag,
@@ -151,7 +151,7 @@ impl RenderGraphCache {
         }
     }
 
-    /// Commits staged history updates after GPU queue submission succeeds and runs idle pool GC.
+    /// Commits staged history updates after GPU queue submission succeeds and runs idle pool & bind-group GC.
     pub fn commit_frame_submission(&mut self, max_idle_frames: u32) {
         let retired = self.history.commit_staged();
         for (old, usage) in retired {
@@ -159,6 +159,7 @@ impl RenderGraphCache {
                 .return_retired_texture(old.desc, usage, old.texture, old.view);
         }
         self.allocator.end_frame_gc(max_idle_frames);
+        self.bind_cache.advance_frame_and_gc(max_idle_frames);
     }
 
     /// Discards staged history updates when frame submission fails.
@@ -199,7 +200,6 @@ impl RenderGraphCache {
         self.scopes.clear();
         self.scope_stack.clear();
         self.blackboard.clear();
-        self.bind_cache.clear();
         self.collector.clear();
         self.history.discard_staged();
 

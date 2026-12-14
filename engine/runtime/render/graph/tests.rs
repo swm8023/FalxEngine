@@ -145,6 +145,7 @@ pub(crate) struct FakeDevice {
     surface: FakeSurface,
     created_textures: RefCell<Vec<(String, gpu::TextureDesc)>>,
     created_buffers: RefCell<Vec<(String, u64, gpu::BufferUsage)>>,
+    pub(crate) created_bind_groups: RefCell<usize>,
 }
 
 impl FakeDevice {
@@ -157,6 +158,7 @@ impl FakeDevice {
             surface: FakeSurface,
             created_textures: RefCell::new(Vec::new()),
             created_buffers: RefCell::new(Vec::new()),
+            created_bind_groups: RefCell::new(0),
         }
     }
 
@@ -278,6 +280,7 @@ impl gpu::Device for FakeDevice {
         _layout: &gpu::BindGroupLayout,
         _entries: &[gpu::BindingEntry<'_>],
     ) -> Result<gfx::Bindings> {
+        *self.created_bind_groups.borrow_mut() += 1;
         Ok(gfx::Bindings::new(self.id, ()))
     }
 
@@ -1301,4 +1304,203 @@ fn pass_builder_rejects_stale_cross_frame_handle_at_declaration_even_as_attachme
             err.0
         );
     }
+}
+
+#[test]
+fn bind_group_cache_reuses_across_frames_and_distinguishes_resources() {
+    #[derive(RgPassParams)]
+    struct SampleTex {
+        #[rg(read_ps, name = "src")]
+        src: RgHandle<TextureTag>,
+    }
+
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let layout = device.bind_group_layout(&[]).unwrap();
+    let layout_b = device.bind_group_layout(&[]).unwrap();
+    let reflection = vec![crate::fileloader::shader::Binding {
+        group: 0,
+        binding: 0,
+        name: "src".into(),
+        kind: crate::fileloader::shader::BindingKind::Texture2D,
+        stages: vec![crate::fileloader::shader::Stage::Fragment],
+        minimum_size: None,
+        fields: Vec::new(),
+    }];
+    let ext_tex = device
+        .texture(gpu::TextureDesc {
+            size: [32, 32, 1],
+            dimension: gfx::Dimension::D2,
+            format: gfx::Format::Rgba8,
+            usage: gpu::TextureUsage::SAMPLED,
+            mip_levels: 1,
+            samples: 1,
+        })
+        .unwrap();
+    let ext_view_a = device.view(&ext_tex).unwrap();
+    let ext_view_b = device.view(&ext_tex).unwrap();
+
+    let run_frame = |cache: &mut RenderGraphCache,
+                     view: &gfx::TextureView,
+                     lay: &gpu::BindGroupLayout| {
+        let mut encoder = device.encoder();
+        let mut env = ();
+        let mut graph = cache.begin_frame::<()>();
+        let h = graph.import_texture(
+            "Src",
+            Some(ext_tex.clone()),
+            view.clone(),
+            RgTextureDesc::d2(32, 32, gfx::Format::Rgba8),
+            ResourceStateFlags::SHADER_READ_PS,
+            ResourceStateFlags::SHADER_READ_PS,
+        );
+        let lay_c = lay.clone();
+        let refl_c = reflection.clone();
+        let mut p = graph.add_raster_pass("Sample");
+        p.never_cull();
+        let bound = p.bind_params(SampleTex { src: h }).unwrap();
+        p.execute(move |ctx| {
+            let _ = ctx.build_params_bind_group::<SampleTex>(&bound, &lay_c, &refl_c)?;
+            Ok(())
+        });
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+        cache.commit_frame_submission(2);
+    };
+
+    // Frame 1 & Frame 2 with identical view & layout -> bind_group built ONLY once!
+    run_frame(&mut cache, &ext_view_a, &layout);
+    assert_eq!(*device.created_bind_groups.borrow(), 1);
+    run_frame(&mut cache, &ext_view_a, &layout);
+    assert_eq!(
+        *device.created_bind_groups.borrow(),
+        1,
+        "bind group cache must reuse identical bindings across frames"
+    );
+
+    // Changing texture view or layout must rebuild (no false cache hit)
+    run_frame(&mut cache, &ext_view_b, &layout);
+    assert_eq!(*device.created_bind_groups.borrow(), 2);
+    run_frame(&mut cache, &ext_view_b, &layout_b);
+    assert_eq!(*device.created_bind_groups.borrow(), 3);
+    assert_eq!(cache.bind_cache.entry_count(), 3);
+
+    // Idle GC evicts entries unused for > max_idle_frames empty frames
+    for _ in 0..3 {
+        let mut encoder = device.encoder();
+        let mut env = ();
+        let graph = cache.begin_frame::<()>();
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+        cache.commit_frame_submission(2);
+    }
+    assert_eq!(
+        cache.bind_cache.entry_count(),
+        0,
+        "bind group cache must evict idle entries after max_idle_frames"
+    );
+
+    // build_named_bind_group + build_params_bind_group_with + split_raster_resources_and_env
+    struct TestEnv {
+        layout: gpu::BindGroupLayout,
+        reflection: Vec<crate::fileloader::shader::Binding>,
+        seen_views: usize,
+    }
+    let mut env = TestEnv {
+        layout: layout.clone(),
+        reflection: reflection.clone(),
+        seen_views: 0,
+    };
+    let before_named = *device.created_bind_groups.borrow();
+    for _ in 0..2 {
+        let mut encoder = device.encoder();
+        let mut graph = cache.begin_frame::<TestEnv>();
+        let h = graph.import_texture(
+            "Src",
+            Some(ext_tex.clone()),
+            ext_view_a.clone(),
+            RgTextureDesc::d2(32, 32, gfx::Format::Rgba8),
+            ResourceStateFlags::SHADER_READ_PS,
+            ResourceStateFlags::SHADER_READ_PS,
+        );
+        let rt = graph.create_texture("Rt", RgTextureDesc::d2(32, 32, gfx::Format::Rgba8));
+        let mut p = graph.add_raster_pass("NamedAndSplit");
+        p.never_cull();
+        let tok = p.read_texture(h, ResourceStateFlags::SHADER_READ_PS);
+        p.use_color_target(0, rt, AttachmentAccess::WriteClear([0.0; 4]));
+        let expected_view = ext_view_a.clone();
+        p.execute(move |ctx| {
+            let bindings = ctx.build_named_bind_group(
+                |e| Ok((&e.layout, &e.reflection)),
+                |res, _e, binder| {
+                    binder.bind_texture("src", res.texture_srv(tok)?);
+                    Ok(())
+                },
+            )?;
+            let (rp, res, e) = ctx.split_raster_resources_and_env()?;
+            let view = res.texture_srv(tok)?;
+            assert!(view.same_resource(&expected_view));
+            e.seen_views += 1;
+            rp.set_bind_group(0, &bindings);
+            Ok(())
+        });
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+        cache.commit_frame_submission(2);
+    }
+    assert_eq!(env.seen_views, 2);
+    assert_eq!(
+        *device.created_bind_groups.borrow(),
+        before_named + 1,
+        "build_named_bind_group must hit cross-frame cache on frame 2"
+    );
+
+    // Switching to another device clears cached entries immediately
+    let device2 = FakeDevice::default_wgpu_like();
+    let layout2 = device2.bind_group_layout(&[]).unwrap();
+    let tex2 = device2
+        .texture(gpu::TextureDesc {
+            size: [32, 32, 1],
+            dimension: gfx::Dimension::D2,
+            format: gfx::Format::Rgba8,
+            usage: gpu::TextureUsage::SAMPLED,
+            mip_levels: 1,
+            samples: 1,
+        })
+        .unwrap();
+    let view2 = device2.view(&tex2).unwrap();
+    let mut env2 = TestEnv {
+        layout: layout2,
+        reflection,
+        seen_views: 0,
+    };
+    {
+        let mut encoder = device2.encoder();
+        let mut graph = cache.begin_frame::<TestEnv>();
+        let h = graph.import_texture(
+            "Src2",
+            Some(tex2),
+            view2,
+            RgTextureDesc::d2(32, 32, gfx::Format::Rgba8),
+            ResourceStateFlags::SHADER_READ_PS,
+            ResourceStateFlags::SHADER_READ_PS,
+        );
+        let mut p = graph.add_raster_pass("SwitchDevice");
+        p.never_cull();
+        let bound = p.bind_params(SampleTex { src: h }).unwrap();
+        p.execute(move |ctx| {
+            let _ = ctx.build_params_bind_group_with::<SampleTex, _>(&bound, |e| {
+                Ok((&e.layout, &e.reflection))
+            })?;
+            Ok(())
+        });
+        graph
+            .compile_and_execute(&device2, &mut encoder, &mut env2)
+            .unwrap();
+    }
+    assert_eq!(*device2.created_bind_groups.borrow(), 1);
+    assert_eq!(cache.bind_cache.entry_count(), 1);
 }

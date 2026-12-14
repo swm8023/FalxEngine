@@ -4,7 +4,7 @@ use super::barrier::synthesize_barriers;
 use super::compile::compile_graph;
 use super::handle::{BufferTag, RgExported, RgRead, RgWrite, SubresourceRange, TextureTag};
 use super::history::RgPersistentTexture;
-use super::params::{FrameBindGroupCache, NameBindCollector, RgPassParams};
+use super::params::{FrameBindGroupCache, NameBindCollector, RgParamBinder, RgPassParams};
 use super::pass::{PassKind, ResourceRef};
 use super::resource::{BufferNode, ExtractTarget, RgBufferSlice, TextureBacking, TextureNode};
 use crate::fileloader::shader::Binding;
@@ -18,10 +18,11 @@ pub(crate) enum PassCommandTarget<'cmd> {
     Copy(&'cmd mut gpu::CommandEncoder),
 }
 
-/// Controlled execution context passed to every pass callback.
-/// Enforces generation + pass_id token validation and split borrows of RHI pass and `Env`.
-pub struct PassContext<'ctx, Env> {
-    pub(crate) device: &'ctx dyn gpu::Device,
+/// Read-only view of resolved physical resources for the active pass.
+/// Can be held alongside `&mut gpu::RenderPass` and `&mut Env` without borrow conflicts
+/// or cloning `gfx::TextureView`s.
+#[derive(Clone, Copy)]
+pub struct RgPassResources<'ctx> {
     pub(crate) pass_id: u16,
     pub(crate) generation: u16,
     pub(crate) strict_validation: bool,
@@ -29,6 +30,141 @@ pub struct PassContext<'ctx, Env> {
     pub(crate) buffers: &'ctx [BufferNode],
     pub(crate) subresource_views: &'ctx HashMap<(u16, SubresourceRange), gfx::TextureView>,
     pub(crate) pass_texture_redirects: &'ctx HashMap<(u16, u16), u16>,
+}
+
+impl<'ctx> RgPassResources<'ctx> {
+    pub fn pass_id(&self) -> u16 {
+        self.pass_id
+    }
+
+    fn resolve_tex_index(&self, orig_index: u16) -> u16 {
+        self.pass_texture_redirects
+            .get(&(self.pass_id, orig_index))
+            .copied()
+            .unwrap_or(orig_index)
+    }
+
+    fn check_token(&self, generation: u16, pass_id: u16, kind: &str) -> Result<()> {
+        ensure(
+            generation == self.generation,
+            &format!("stale {kind} handle from another RenderGraph frame"),
+        )?;
+        if self.strict_validation {
+            ensure(
+                pass_id == self.pass_id,
+                &format!(
+                    "{kind} token declared in pass {pass_id} cannot be used inside pass {}",
+                    self.pass_id
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn texture_srv(&self, token: RgRead<TextureTag>) -> Result<&'ctx gfx::TextureView> {
+        self.check_token(token.handle.generation, token.pass_id, "texture read")?;
+        let idx = self.resolve_tex_index(token.handle.index);
+        if !token.subresource.is_whole()
+            && let Some(view) = self.subresource_views.get(&(idx, token.subresource))
+        {
+            return Ok(view);
+        }
+        let node = self
+            .textures
+            .get(usize::from(idx))
+            .ok_or_else(|| Error("invalid texture handle index".into()))?;
+        node.physical_view.as_ref().ok_or_else(|| {
+            Error(format!(
+                "texture '{}' has no physical view in pass {}",
+                node.name, self.pass_id
+            ))
+        })
+    }
+
+    pub fn texture_uav(&self, token: RgWrite<TextureTag>) -> Result<&'ctx gfx::TextureView> {
+        self.check_token(token.handle.generation, token.pass_id, "texture write")?;
+        let idx = self.resolve_tex_index(token.handle.index);
+        if !token.subresource.is_whole()
+            && let Some(view) = self.subresource_views.get(&(idx, token.subresource))
+        {
+            return Ok(view);
+        }
+        let node = self
+            .textures
+            .get(usize::from(idx))
+            .ok_or_else(|| Error("invalid texture handle index".into()))?;
+        node.physical_view.as_ref().ok_or_else(|| {
+            Error(format!(
+                "texture '{}' has no physical view in pass {}",
+                node.name, self.pass_id
+            ))
+        })
+    }
+
+    pub fn texture_raw_read(&self, token: RgRead<TextureTag>) -> Result<&'ctx gfx::Texture> {
+        self.check_token(token.handle.generation, token.pass_id, "texture read")?;
+        let idx = self.resolve_tex_index(token.handle.index);
+        let node = self
+            .textures
+            .get(usize::from(idx))
+            .ok_or_else(|| Error("invalid texture handle index".into()))?;
+        node.physical_texture.as_ref().ok_or_else(|| {
+            Error(format!(
+                "texture '{}' has no physical texture object in pass {}",
+                node.name, self.pass_id
+            ))
+        })
+    }
+
+    pub fn texture_raw_write(&self, token: RgWrite<TextureTag>) -> Result<&'ctx gfx::Texture> {
+        self.check_token(token.handle.generation, token.pass_id, "texture write")?;
+        let idx = self.resolve_tex_index(token.handle.index);
+        let node = self
+            .textures
+            .get(usize::from(idx))
+            .ok_or_else(|| Error("invalid texture handle index".into()))?;
+        node.physical_texture.as_ref().ok_or_else(|| {
+            Error(format!(
+                "texture '{}' has no physical texture object in pass {}",
+                node.name, self.pass_id
+            ))
+        })
+    }
+
+    pub fn buffer_read(&self, token: RgRead<BufferTag>) -> Result<&'ctx RgBufferSlice> {
+        self.check_token(token.handle.generation, token.pass_id, "buffer read")?;
+        let node = self
+            .buffers
+            .get(usize::from(token.handle.index))
+            .ok_or_else(|| Error("invalid buffer handle index".into()))?;
+        node.physical.as_ref().ok_or_else(|| {
+            Error(format!(
+                "buffer '{}' has no physical slice in pass {}",
+                node.name, self.pass_id
+            ))
+        })
+    }
+
+    pub fn buffer_write(&self, token: RgWrite<BufferTag>) -> Result<&'ctx RgBufferSlice> {
+        self.check_token(token.handle.generation, token.pass_id, "buffer write")?;
+        let node = self
+            .buffers
+            .get(usize::from(token.handle.index))
+            .ok_or_else(|| Error("invalid buffer handle index".into()))?;
+        node.physical.as_ref().ok_or_else(|| {
+            Error(format!(
+                "buffer '{}' has no physical slice in pass {}",
+                node.name, self.pass_id
+            ))
+        })
+    }
+}
+
+/// Controlled execution context passed to every pass callback.
+/// Enforces generation + pass_id token validation and split borrows of RHI pass, resources, and `Env`.
+pub struct PassContext<'ctx, Env> {
+    pub(crate) device: &'ctx dyn gpu::Device,
+    pub(crate) resources: RgPassResources<'ctx>,
     pub(crate) bind_cache: &'ctx mut FrameBindGroupCache,
     pub(crate) collector: &'ctx mut NameBindCollector,
     pub(crate) command: PassCommandTarget<'ctx>,
@@ -41,7 +177,11 @@ impl<'ctx, Env> PassContext<'ctx, Env> {
     }
 
     pub fn pass_id(&self) -> u16 {
-        self.pass_id
+        self.resources.pass_id
+    }
+
+    pub fn resources(&self) -> RgPassResources<'ctx> {
+        self.resources
     }
 
     pub fn env(&self) -> &Env {
@@ -80,9 +220,29 @@ impl<'ctx, Env> PassContext<'ctx, Env> {
         }
     }
 
+    pub fn split_raster_resources_and_env(
+        &mut self,
+    ) -> Result<(&mut gpu::RenderPass<'ctx>, RgPassResources<'ctx>, &mut Env)> {
+        let resources = self.resources;
+        match &mut self.command {
+            PassCommandTarget::Raster(rp) => Ok((rp, resources, self.env)),
+            _ => Err(Error("current pass is not a Raster pass".into())),
+        }
+    }
+
     pub fn split_compute_and_env(&mut self) -> Result<(&mut gpu::ComputePass<'ctx>, &mut Env)> {
         match &mut self.command {
             PassCommandTarget::Compute(cp) => Ok((cp, self.env)),
+            _ => Err(Error("current pass is not a Compute pass".into())),
+        }
+    }
+
+    pub fn split_compute_resources_and_env(
+        &mut self,
+    ) -> Result<(&mut gpu::ComputePass<'ctx>, RgPassResources<'ctx>, &mut Env)> {
+        let resources = self.resources;
+        match &mut self.command {
+            PassCommandTarget::Compute(cp) => Ok((cp, resources, self.env)),
             _ => Err(Error("current pass is not a Compute pass".into())),
         }
     }
@@ -94,129 +254,41 @@ impl<'ctx, Env> PassContext<'ctx, Env> {
         }
     }
 
-    fn resolve_tex_index(&self, orig_index: u16) -> u16 {
-        self.pass_texture_redirects
-            .get(&(self.pass_id, orig_index))
-            .copied()
-            .unwrap_or(orig_index)
-    }
-
-    fn check_token(&self, generation: u16, pass_id: u16, kind: &str) -> Result<()> {
-        ensure(
-            generation == self.generation,
-            &format!("stale {kind} handle from another RenderGraph frame"),
-        )?;
-        if self.strict_validation {
-            ensure(
-                pass_id == self.pass_id,
-                &format!(
-                    "{kind} token declared in pass {pass_id} cannot be used inside pass {}",
-                    self.pass_id
-                ),
-            )?;
+    pub fn split_copy_resources_and_env(
+        &mut self,
+    ) -> Result<(&mut gpu::CommandEncoder, RgPassResources<'ctx>, &mut Env)> {
+        let resources = self.resources;
+        match &mut self.command {
+            PassCommandTarget::Copy(enc) => Ok((*enc, resources, self.env)),
+            _ => Err(Error("current pass is not a Copy pass".into())),
         }
-        Ok(())
     }
 
-    pub fn texture_srv(&self, token: RgRead<TextureTag>) -> Result<&gfx::TextureView> {
-        self.check_token(token.handle.generation, token.pass_id, "texture read")?;
-        let idx = self.resolve_tex_index(token.handle.index);
-        if !token.subresource.is_whole()
-            && let Some(view) = self.subresource_views.get(&(idx, token.subresource))
-        {
-            return Ok(view);
-        }
-        let node = self
-            .textures
-            .get(usize::from(idx))
-            .ok_or_else(|| Error("invalid texture handle index".into()))?;
-        node.physical_view.as_ref().ok_or_else(|| {
-            Error(format!(
-                "texture '{}' has no physical view in pass {}",
-                node.name, self.pass_id
-            ))
-        })
+    pub fn texture_srv(&self, token: RgRead<TextureTag>) -> Result<&'ctx gfx::TextureView> {
+        self.resources.texture_srv(token)
     }
 
-    pub fn texture_uav(&self, token: RgWrite<TextureTag>) -> Result<&gfx::TextureView> {
-        self.check_token(token.handle.generation, token.pass_id, "texture write")?;
-        let idx = self.resolve_tex_index(token.handle.index);
-        if !token.subresource.is_whole()
-            && let Some(view) = self.subresource_views.get(&(idx, token.subresource))
-        {
-            return Ok(view);
-        }
-        let node = self
-            .textures
-            .get(usize::from(idx))
-            .ok_or_else(|| Error("invalid texture handle index".into()))?;
-        node.physical_view.as_ref().ok_or_else(|| {
-            Error(format!(
-                "texture '{}' has no physical view in pass {}",
-                node.name, self.pass_id
-            ))
-        })
+    pub fn texture_uav(&self, token: RgWrite<TextureTag>) -> Result<&'ctx gfx::TextureView> {
+        self.resources.texture_uav(token)
     }
 
-    pub fn texture_raw_read(&self, token: RgRead<TextureTag>) -> Result<&gfx::Texture> {
-        self.check_token(token.handle.generation, token.pass_id, "texture read")?;
-        let idx = self.resolve_tex_index(token.handle.index);
-        let node = self
-            .textures
-            .get(usize::from(idx))
-            .ok_or_else(|| Error("invalid texture handle index".into()))?;
-        node.physical_texture.as_ref().ok_or_else(|| {
-            Error(format!(
-                "texture '{}' has no physical texture object in pass {}",
-                node.name, self.pass_id
-            ))
-        })
+    pub fn texture_raw_read(&self, token: RgRead<TextureTag>) -> Result<&'ctx gfx::Texture> {
+        self.resources.texture_raw_read(token)
     }
 
-    pub fn texture_raw_write(&self, token: RgWrite<TextureTag>) -> Result<&gfx::Texture> {
-        self.check_token(token.handle.generation, token.pass_id, "texture write")?;
-        let idx = self.resolve_tex_index(token.handle.index);
-        let node = self
-            .textures
-            .get(usize::from(idx))
-            .ok_or_else(|| Error("invalid texture handle index".into()))?;
-        node.physical_texture.as_ref().ok_or_else(|| {
-            Error(format!(
-                "texture '{}' has no physical texture object in pass {}",
-                node.name, self.pass_id
-            ))
-        })
+    pub fn texture_raw_write(&self, token: RgWrite<TextureTag>) -> Result<&'ctx gfx::Texture> {
+        self.resources.texture_raw_write(token)
     }
 
-    pub fn buffer_read(&self, token: RgRead<BufferTag>) -> Result<&RgBufferSlice> {
-        self.check_token(token.handle.generation, token.pass_id, "buffer read")?;
-        let node = self
-            .buffers
-            .get(usize::from(token.handle.index))
-            .ok_or_else(|| Error("invalid buffer handle index".into()))?;
-        node.physical.as_ref().ok_or_else(|| {
-            Error(format!(
-                "buffer '{}' has no physical slice in pass {}",
-                node.name, self.pass_id
-            ))
-        })
+    pub fn buffer_read(&self, token: RgRead<BufferTag>) -> Result<&'ctx RgBufferSlice> {
+        self.resources.buffer_read(token)
     }
 
-    pub fn buffer_write(&self, token: RgWrite<BufferTag>) -> Result<&RgBufferSlice> {
-        self.check_token(token.handle.generation, token.pass_id, "buffer write")?;
-        let node = self
-            .buffers
-            .get(usize::from(token.handle.index))
-            .ok_or_else(|| Error("invalid buffer handle index".into()))?;
-        node.physical.as_ref().ok_or_else(|| {
-            Error(format!(
-                "buffer '{}' has no physical slice in pass {}",
-                node.name, self.pass_id
-            ))
-        })
+    pub fn buffer_write(&self, token: RgWrite<BufferTag>) -> Result<&'ctx RgBufferSlice> {
+        self.resources.buffer_write(token)
     }
 
-    /// Resolves a `#[derive(RgPassParams)]` parameter block into a cached `gfx::Bindings`.
+    /// Resolves a `#[derive(RgPassParams)]` parameter block into a cross-frame cached `gfx::Bindings`.
     pub fn build_params_bind_group<P: RgPassParams>(
         &mut self,
         bound: &P::Bound,
@@ -232,6 +304,44 @@ impl<'ctx, Env> PassContext<'ctx, Env> {
         });
         *self.collector = collector;
         result
+    }
+
+    /// Resolves a `#[derive(RgPassParams)]` parameter block while borrowing pipeline layout & reflection
+    /// directly from `&Env`, avoiding per-frame metadata clones during pass setup.
+    pub fn build_params_bind_group_with<P, F>(
+        &mut self,
+        bound: &P::Bound,
+        lookup: F,
+    ) -> Result<gfx::Bindings>
+    where
+        P: RgPassParams,
+        F: FnOnce(&Env) -> Result<(&gpu::BindGroupLayout, &[Binding])>,
+    {
+        let mut collector = std::mem::take(self.collector);
+        collector.clear();
+        let write_result = P::write_bindings(bound, self, &mut collector);
+        let result = write_result.and_then(|()| {
+            let (layout, reflection) = lookup(self.env)?;
+            self.bind_cache
+                .get_or_build(self.device, layout, reflection, &collector)
+        });
+        *self.collector = collector;
+        result
+    }
+
+    /// Builds or reuses a cross-frame cached `gfx::Bindings` via dynamic named bindings while
+    /// borrowing `RgPassResources` and `&Env` without cloning `TextureView`s or pipeline metadata.
+    pub fn build_named_bind_group<F, W>(&mut self, lookup: F, write: W) -> Result<gfx::Bindings>
+    where
+        F: FnOnce(&Env) -> Result<(&gpu::BindGroupLayout, &[Binding])>,
+        W: FnOnce(RgPassResources<'ctx>, &Env, &mut dyn RgParamBinder) -> Result<()>,
+    {
+        let resources = self.resources;
+        self.collector.clear();
+        write(resources, self.env, self.collector)?;
+        let (layout, reflection) = lookup(self.env)?;
+        self.bind_cache
+            .get_or_build(self.device, layout, reflection, self.collector)
     }
 }
 
@@ -429,13 +539,15 @@ impl<'a, Env> RenderGraph<'a, Env> {
                         if let Some(exec_fn) = self.passes[member_pid as usize].execute_fn.take() {
                             let mut ctx = PassContext {
                                 device,
-                                pass_id: member_pid,
-                                generation,
-                                strict_validation,
-                                textures: &self.cache.textures,
-                                buffers: &self.cache.buffers,
-                                subresource_views: &subresource_views,
-                                pass_texture_redirects: &compiled.pass_texture_redirects,
+                                resources: RgPassResources {
+                                    pass_id: member_pid,
+                                    generation,
+                                    strict_validation,
+                                    textures: &self.cache.textures,
+                                    buffers: &self.cache.buffers,
+                                    subresource_views: &subresource_views,
+                                    pass_texture_redirects: &compiled.pass_texture_redirects,
+                                },
                                 bind_cache: &mut self.cache.bind_cache,
                                 collector: &mut self.cache.collector,
                                 command: PassCommandTarget::Raster(rp.reborrow()),
@@ -449,13 +561,15 @@ impl<'a, Env> RenderGraph<'a, Env> {
                         if let Some(exec_fn) = self.passes[member_pid as usize].execute_fn.take() {
                             let mut ctx = PassContext {
                                 device,
-                                pass_id: member_pid,
-                                generation,
-                                strict_validation,
-                                textures: &self.cache.textures,
-                                buffers: &self.cache.buffers,
-                                subresource_views: &subresource_views,
-                                pass_texture_redirects: &compiled.pass_texture_redirects,
+                                resources: RgPassResources {
+                                    pass_id: member_pid,
+                                    generation,
+                                    strict_validation,
+                                    textures: &self.cache.textures,
+                                    buffers: &self.cache.buffers,
+                                    subresource_views: &subresource_views,
+                                    pass_texture_redirects: &compiled.pass_texture_redirects,
+                                },
                                 bind_cache: &mut self.cache.bind_cache,
                                 collector: &mut self.cache.collector,
                                 command: PassCommandTarget::Copy(encoder),
@@ -474,13 +588,15 @@ impl<'a, Env> RenderGraph<'a, Env> {
                         if let Some(exec_fn) = self.passes[pid as usize].execute_fn.take() {
                             let mut ctx = PassContext {
                                 device,
-                                pass_id: pid,
-                                generation,
-                                strict_validation,
-                                textures: &self.cache.textures,
-                                buffers: &self.cache.buffers,
-                                subresource_views: &subresource_views,
-                                pass_texture_redirects: &compiled.pass_texture_redirects,
+                                resources: RgPassResources {
+                                    pass_id: pid,
+                                    generation,
+                                    strict_validation,
+                                    textures: &self.cache.textures,
+                                    buffers: &self.cache.buffers,
+                                    subresource_views: &subresource_views,
+                                    pass_texture_redirects: &compiled.pass_texture_redirects,
+                                },
                                 bind_cache: &mut self.cache.bind_cache,
                                 collector: &mut self.cache.collector,
                                 command: PassCommandTarget::Compute(cp.reborrow()),
@@ -493,13 +609,15 @@ impl<'a, Env> RenderGraph<'a, Env> {
                         if let Some(exec_fn) = self.passes[pid as usize].execute_fn.take() {
                             let mut ctx = PassContext {
                                 device,
-                                pass_id: pid,
-                                generation,
-                                strict_validation,
-                                textures: &self.cache.textures,
-                                buffers: &self.cache.buffers,
-                                subresource_views: &subresource_views,
-                                pass_texture_redirects: &compiled.pass_texture_redirects,
+                                resources: RgPassResources {
+                                    pass_id: pid,
+                                    generation,
+                                    strict_validation,
+                                    textures: &self.cache.textures,
+                                    buffers: &self.cache.buffers,
+                                    subresource_views: &subresource_views,
+                                    pass_texture_redirects: &compiled.pass_texture_redirects,
+                                },
                                 bind_cache: &mut self.cache.bind_cache,
                                 collector: &mut self.cache.collector,
                                 command: PassCommandTarget::Copy(encoder),
