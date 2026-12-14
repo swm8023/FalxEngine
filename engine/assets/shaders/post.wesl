@@ -109,9 +109,20 @@ fn slope(p: vec2<i32>, axis: vec2<i32>, d: f32) -> f32 {
     return select(b, a, abs(a) < abs(b));
 }
 
-// Integrate the cosine-weighted visible arc on one side of a GTAO slice.
-fn arc(h: f32, tilt: f32) -> f32 {
-    return 0.25 * (cos(tilt) + 2.0 * h * sin(tilt) - cos(2.0 * h - tilt));
+// Translate the inverse projection into a frame centred at the receiver.
+// For a clip-space offset (du,dv,dd,0), the translated columns give
+// (sample.xyz - origin * sample.w, sample.w - center.w).
+fn ao_column(c: vec4<f32>, origin: vec3<f32>) -> vec4<f32> {
+    return vec4<f32>(c.xyz - origin * c.w, c.w);
+}
+
+// The two horizons are cosines on the negative and positive sides of
+// the slice. Expand cos(2h - tilt) with sin/cos(tilt) * |proj| = proj.yx.
+fn ao_arc(horizons: vec2<f32>, proj: vec2<f32>) -> f32 {
+    let c = clamp(horizons, vec2<f32>(-1.0), vec2<f32>(1.0));
+    let sin2 = 1.0 - c * c;
+    let a = acos(c) - c * sqrt(sin2);
+    return 0.5 * (proj.x * (sin2.x + sin2.y) + proj.y * (a.y - a.x));
 }
 
 @fragment
@@ -121,7 +132,8 @@ fn post_ao(input: Screen) -> @location(0) vec4<f32> {
     let z = view_depth(d);
     if (d >= 1.0) { return vec4<f32>(1.0, min(z, 65504.0), 0.0, 0.0); }
     let uv = (vec2<f32>(p) + 0.5) / post.size.xy;
-    let origin = unproject(uv, d);
+    let center = post.inv_vp * vec4<f32>((uv - 0.5) * vec2<f32>(2.0, -2.0), d, 1.0);
+    let origin = center.xyz / max(center.w, 1e-8);
     let v = safe_unit(post.eye.xyz - origin);
     let grad = vec2<f32>(slope(p, vec2<i32>(1, 0), d), slope(p, vec2<i32>(0, 1), d));
     let ux = vec2<f32>(1.0 / post.size.x, 0.0);
@@ -131,6 +143,11 @@ fn post_ao(input: Screen) -> @location(0) vec4<f32> {
     let n = safe_unit(cross(dy, dx));
     let scale = max(1e-6, length(unproject(uv + uy, d) - origin));
     let radius = clamp(post.ao.y / scale, 1.0, post.size.y * 0.25);
+    let inv_radius2 = 1.0 / max(1e-7, post.ao.y * post.ao.y);
+    let du = ao_column(post.inv_vp[0], origin) * (2.0 / post.size.x);
+    let dv = ao_column(post.inv_vp[1], origin) * (-2.0 / post.size.y);
+    let dd = ao_column(post.inv_vp[2], origin);
+    let bounds = vec2<i32>(post.size.xy) - 1;
     let seed = noise(vec2<f32>(p));
     let slices = select(3, 4, post.ao.z > 0.5);
     var visibility = 0.0;
@@ -140,28 +157,31 @@ fn post_ao(input: Screen) -> @location(0) vec4<f32> {
         let ray = unproject(uv + axis / post.size.xy, d) - origin;
         let tangent = safe_unit(ray - dot(ray, v) * v);
         let proj = vec2<f32>(max(dot(n, v), 0.0001), dot(n, tangent));
-        let tilt = atan2(proj.y, proj.x);
-        var integral = 0.0;
-        for (var side = -1; side <= 1; side += 2) {
-            let sign_dir = f32(side);
-            let horizon_limit = tilt + sign_dir * PI * 0.5;
-            let baseline = cos(horizon_limit);
-            var horizon = baseline;
-            for (var s = 0; s < 5; s++) {
-                let t = (f32(s) + fract(seed * 7.0 + 0.37 * f32(slice))) / 5.0;
-                let offset_px = round(axis * sign_dir * (1.0 + t*t*radius));
-                let sample_uv = uv + offset_px / post.size.xy;
-                if (!in_screen(sample_uv)) { break; }
-                let sample_d = depth_at(p + vec2<i32>(offset_px));
-                let delta = unproject(sample_uv, sample_d) - origin;
-                let dist2 = max(dot(delta, delta), 1e-12);
-                let cos_h = dot(delta, v) * inverseSqrt(dist2) - 0.035;
-                let weight = 1.0 - smoothstep(0.15, 1.0, dist2 / max(1e-7, post.ao.y * post.ao.y));
-                horizon = max(horizon, mix(baseline, cos_h, weight));
-            }
-            integral += arc(sign_dir * acos(clamp(horizon, -1.0, 1.0)), tilt);
+        let baseline = vec2<f32>(proj.y, -proj.y) * inverseSqrt(dot(proj, proj));
+        let phase = fract(seed * 7.0 + 0.37 * f32(slice));
+        var horizon = baseline;
+        for (var s = 0; s < 5; s++) {
+            let t = (f32(s) + phase) / 5.0;
+            let offset_px = round(axis * (1.0 + t*t*radius));
+            let lo = p - vec2<i32>(offset_px);
+            let hi = p + vec2<i32>(offset_px);
+            let q0 = clamp(lo, vec2<i32>(0), bounds);
+            let q1 = clamp(hi, vec2<i32>(0), bounds);
+            let depths = vec2<f32>(textureLoad(depth_tex, q0, 0), textureLoad(depth_tex, q1, 0));
+            // The opposite rays share a pixel offset, but retain separate
+            // depths. A ray outside the image contributes no further samples.
+            let shift = du * offset_px.x + dv * offset_px.y;
+            let a = dd * (depths.x - d) - shift;
+            let b = dd * (depths.y - d) + shift;
+            let w = max(center.w + vec2<f32>(a.w, b.w), vec2<f32>(1e-8));
+            let w2 = w * w;
+            let r2 = max(vec2<f32>(dot(a.xyz,a.xyz), dot(b.xyz,b.xyz)), 1e-12 * w2);
+            let cos_h = vec2<f32>(dot(a.xyz, v), dot(b.xyz, v)) * inverseSqrt(r2) - 0.035;
+            let weight = 1.0 - smoothstep(vec2<f32>(0.15), vec2<f32>(1.0), r2 * inv_radius2 / w2);
+            let inside = vec2<bool>(all(lo == q0), all(hi == q1));
+            horizon = max(horizon, select(baseline, mix(baseline, cos_h, weight), inside));
         }
-        visibility += integral * length(proj);
+        visibility += ao_arc(horizon, proj);
     }
     // Store dz/dpixel to reject across edges without rejecting tilted surfaces.
     let dz = grad * z * z * (1.0 / post.size.z - 1.0 / post.size.w);
@@ -183,7 +203,10 @@ fn post_denoise(input: Screen) -> @location(0) vec4<f32> {
             let q = clamp(center + vec2<i32>(x, y), vec2<i32>(0), dim - 1);
             let a = textureLoad(src, q, 0);
             let delta = vec2<f32>(q) + 0.5 - coord;
-            let q_center = vec2<f32>(pixel((vec2<f32>(q)+0.5) / vec2<f32>(dim))) + 0.5;
+            var q_center = vec2<f32>(q) + 0.5;
+            if (post.ao.z <= 0.5) {
+                q_center = vec2<f32>(pixel(q_center / vec2<f32>(dim))) + 0.5;
+            }
             let reproj = a.y + dot(a.zw, input.position.xy - q_center);
             let diff = abs(z - reproj) / max(0.007 * z, 0.003);
             let w = exp2(-dot(delta, delta) - diff * diff);

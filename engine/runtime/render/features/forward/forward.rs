@@ -4,15 +4,18 @@ mod queue;
 mod setup;
 pub(crate) use queue::FrameQueue;
 
-use crate::fileloader::{cooked::AlphaMode, uid::builtin_uids};
+use crate::fileloader::{
+    cooked::AlphaMode,
+    uid::{AssetUid, builtin_uids},
+};
 use crate::foundation::Result;
 use crate::foundation::math::{Mat4, Vec3};
-use crate::render::cache::GpuResourceCache;
+use crate::render::cache::{GpuResourceCache, SharedGpuMesh};
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
-    BackgroundDraws, DeferredForwardDraw, ForwardDraw, PackedLights, PbrShaders, Pipeline,
-    PipelineExecEnv, PipelineKey, RenderFeature, SceneDepthRead, SceneTextures, ScreenDraw,
-    VIEW_UNIFORM_BYTES, ViewBuildContext, pack_view_uniform, planar, post, shadow,
+    BackgroundDraws, DeferredForwardDraw, ForwardDraw, PackedLights, PackedPunctual, PbrShaders,
+    Pipeline, PipelineExecEnv, PipelineKey, RenderFeature, SceneDepthRead, SceneTextures,
+    ScreenDraw, VIEW_UNIFORM_BYTES, ViewBuildContext, pack_view_uniform, planar, post, shadow,
 };
 use crate::render::graph::{
     AttachmentAccess, FromBlackboard, RenderGraph, ResourceStateFlags, RgHandle, RgPassParams,
@@ -21,6 +24,202 @@ use crate::render::graph::{
 use crate::render::pbr::{PbrPass, matrix_bytes};
 use crate::rhi::{gfx, gpu};
 use std::collections::HashMap;
+
+// Shader selection depends on four properties, not on individual textures.
+// Prewarm populates the same table used to record every camera this frame.
+#[derive(Default)]
+pub(crate) struct ForwardKeys(HashMap<(AssetUid, bool, AlphaMode, bool), PipelineKey>);
+
+impl ForwardKeys {
+    pub(crate) fn lookup(
+        &mut self,
+        shaders: PbrShaders<'_>,
+        material: &crate::render::cache::GpuMaterial,
+    ) -> Result<PipelineKey> {
+        use std::collections::hash_map::Entry;
+        let args = (
+            material.shader_uid,
+            material.use_base_color_texture,
+            material.alpha_mode,
+            material.double_sided,
+        );
+        match self.0.entry(args) {
+            Entry::Occupied(e) => Ok(*e.get()),
+            Entry::Vacant(e) => {
+                let (uid, textured, alpha, both) = args;
+                Ok(*e.insert(shaders.forward(uid, textured, alpha, both)?))
+            }
+        }
+    }
+}
+
+/// Shared by the primary view and all its captures. Deliberately scoped to
+/// a single pass so texture hot reload and asset versions need no invalidation.
+#[derive(Clone)]
+struct PreparedMaterial {
+    key: PipelineKey,
+    shader_uid: AssetUid,
+    alpha: AlphaMode,
+    double_sided: bool,
+    transmissive: bool,
+    mat_buf: gfx::Buffer,
+    bc_view: gfx::TextureView,
+    norm_view: gfx::TextureView,
+    mr_view: gfx::TextureView,
+    occ_view: gfx::TextureView,
+    emi_view: gfx::TextureView,
+    detail_view: gfx::TextureView,
+    mat_sampler: gfx::Sampler,
+}
+
+pub(crate) struct ViewMaterials<'a> {
+    pub keys: &'a mut ForwardKeys,
+    resolved: HashMap<AssetUid, PreparedMaterial>,
+}
+
+impl<'a> ViewMaterials<'a> {
+    pub(crate) fn new(keys: &'a mut ForwardKeys) -> Self {
+        Self {
+            keys,
+            resolved: HashMap::new(),
+        }
+    }
+}
+
+impl PreparedMaterial {
+    fn resolve(
+        device: &dyn gpu::Device,
+        shaders: PbrShaders<'_>,
+        cache: &mut GpuResourceCache,
+        pass: &PbrPass,
+        mat_uid: AssetUid,
+        keys: &mut ForwardKeys,
+    ) -> Result<Self> {
+        let (mat_buf, shader_uid, key, alpha, double_sided, transmissive, tex_uids) = {
+            let m = cache.material(device, &pass.assets, mat_uid)?;
+            (
+                m.uniform_buffer.clone(),
+                m.shader_uid,
+                keys.lookup(shaders, m)?,
+                m.alpha_mode,
+                m.double_sided,
+                m.transmissive,
+                [
+                    m.base_color_tex,
+                    m.normal_tex,
+                    m.mr_tex,
+                    m.occlusion_tex,
+                    m.emissive_tex,
+                    m.detail_tex,
+                ],
+            )
+        };
+
+        let resolve_tex = |cache: &mut GpuResourceCache,
+                           uid: Option<AssetUid>,
+                           fallback_kind: u8|
+         -> Result<(gfx::TextureView, Option<gfx::Sampler>)> {
+            if let Some(u) = uid
+                && let Some(gt) = cache.texture_by_uid(device, &pass.assets, u)?
+            {
+                return Ok((gt.view.clone(), Some(gt.sampler.clone())));
+            }
+            let fb = cache.fallbacks();
+            let v = match fallback_kind {
+                1 => fb.flat_normal_view.clone(),
+                2 => fb.black_view.clone(),
+                _ => fb.white_view.clone(),
+            };
+            Ok((v, None))
+        };
+
+        let (bc_view, bc_samp) = resolve_tex(cache, tex_uids[0], 0)?;
+        let (norm_view, _) = resolve_tex(cache, tex_uids[1], 1)?;
+        let (mr_view, _) = resolve_tex(cache, tex_uids[2], 0)?;
+        let occ_view = if tex_uids[3] == tex_uids[2] {
+            mr_view.clone()
+        } else {
+            resolve_tex(cache, tex_uids[3], 0)?.0
+        };
+        let (emi_view, _) = resolve_tex(cache, tex_uids[4], 2)?;
+        let (detail_view, _) = resolve_tex(cache, tex_uids[5], 2)?;
+        let fb = cache.fallbacks();
+        let mat_sampler = bc_samp.unwrap_or_else(|| fb.linear_sampler.clone());
+        Ok(Self {
+            key,
+            shader_uid,
+            alpha,
+            double_sided,
+            transmissive,
+            mat_buf,
+            bc_view,
+            norm_view,
+            mr_view,
+            occ_view,
+            emi_view,
+            detail_view,
+            mat_sampler,
+        })
+    }
+}
+
+/// Resolve geometry once for all cameras of one PBR pass. Custom vertex shaders
+/// may displace even fully transparent meshes beyond their imported bounds.
+pub(crate) struct PreparedMesh {
+    pub mesh: SharedGpuMesh,
+    pub static_vertices: bool,
+    pub world_center: Vec3,
+    pub world_extent: Vec3,
+}
+
+fn world_bounds(model: Mat4, min: [f32; 3], max: [f32; 3]) -> (Vec3, Vec3) {
+    let lo = Vec3::from_array(min);
+    let hi = Vec3::from_array(max);
+    let center = model.transform_point3((lo + hi) * 0.5);
+    let half = (hi - lo) * 0.5;
+    let extent = model.x_axis.truncate().abs() * half.x
+        + model.y_axis.truncate().abs() * half.y
+        + model.z_axis.truncate().abs() * half.z;
+    (center, extent)
+}
+
+impl PreparedMesh {
+    pub(crate) fn new(mesh: SharedGpuMesh, model: Mat4, static_vertices: bool) -> Self {
+        let (world_center, world_extent) = world_bounds(model, mesh.aabb_min, mesh.aabb_max);
+        Self {
+            mesh,
+            static_vertices,
+            world_center,
+            world_extent,
+        }
+    }
+}
+
+// Each view (including mirrors and lenses) shades the same world-space geometry.
+// Only reject lights which would fail *every* fragment's distance or facing test.
+// Keep the mask zero for custom vertex deformation or uncertain bounds.
+fn excluded_lights(center: Vec3, extent: Vec3, lights: &[PackedPunctual]) -> u32 {
+    if !center.is_finite() || !extent.is_finite() || extent.min_element() < 0. {
+        return 0;
+    }
+    let padding = 0.0001 + 16. * f32::EPSILON * (center.abs() + extent).max_element();
+    let padded = extent + Vec3::splat(padding);
+    let mut mask = 0;
+    for (i, light) in lights.iter().enumerate() {
+        let [x, y, z, kind] = light.pos_kind;
+        let [dx, dy, dz, range] = light.dir_range;
+        let delta = Vec3::new(x, y, z) - center;
+        let closest = (delta.abs() - padded).max(Vec3::ZERO);
+        let direction = Vec3::new(dx, dy, dz);
+        let range = range.max(0.001);
+        if closest.length_squared() > range * range
+            || (kind > 2.5 && delta.dot(direction) > padded.dot(direction.abs()))
+        {
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
 
 pub struct PreparedForward {
     pub visibility_draws: Vec<ForwardDraw>,
@@ -38,6 +237,7 @@ pub(crate) fn prepare_view_draws(
     cache: &mut GpuResourceCache,
     resources: &mut DrawResources,
     pass: &PbrPass,
+    meshes: &[PreparedMesh],
     size: [u32; 2],
     shadow_size: u32,
     lights: &PackedLights,
@@ -50,6 +250,7 @@ pub(crate) fn prepare_view_draws(
     animation_seconds: f32,
     mut update: Option<&mut shadow::Update<'_>>,
     object_uniforms: &mut Vec<gfx::Buffer>,
+    materials: &mut ViewMaterials<'_>,
 ) -> Result<PreparedForward> {
     let mut eye = Vec3::from_array(pass.camera.eye);
     let mut forward = (Vec3::from_array(pass.camera.look_at) - eye).normalize_or_zero();
@@ -188,7 +389,15 @@ pub(crate) fn prepare_view_draws(
 
     let row = resources.begin_view(pass.objects.len());
     for (object_index, obj) in pass.objects.iter().enumerate() {
-        if capture.is_some_and(|view| !view.visible(pass, obj)) {
+        let prepared = &meshes[object_index];
+        let m = &prepared.mesh;
+        let clip = prepared
+            .static_vertices
+            .then(|| planar::ObjectClip::new(view_proj, obj.model, capture.map(|v| v.plane)));
+        let culled = clip
+            .as_ref()
+            .is_some_and(|c| !c.visible(m.aabb_min, m.aabb_max));
+        if culled && capture.is_some() {
             continue;
         }
         let surface_idx = primary.and_then(|p| p.surfaces.get(&obj.object_key).copied());
@@ -210,11 +419,16 @@ pub(crate) fn prepare_view_draws(
             let mut obj_bytes = Vec::with_capacity(if pre.is_some() { 240 } else { 160 });
             obj_bytes.extend_from_slice(&matrix_bytes(obj.model));
             obj_bytes.extend_from_slice(&matrix_bytes(obj.normal_to_world));
+            let excluded = if prepared.static_vertices {
+                excluded_lights(prepared.world_center, prepared.world_extent, punctual)
+            } else {
+                0
+            };
             for value in map.map_or([0.; 4], |m| m.uv_transform).into_iter().chain([
                 scale,
                 u8::from(obj.receive_shadow) as f32,
-                0.,
-                0.,
+                (excluded & 0xffff) as f32,
+                (excluded >> 16) as f32,
             ]) {
                 obj_bytes.extend_from_slice(&value.to_le_bytes());
             }
@@ -226,21 +440,32 @@ pub(crate) fn prepare_view_draws(
             obj_buf
         };
 
-        let (vb, vbytes, ib, ibytes, submeshes) = {
-            let m = cache.mesh(device, &pass.assets, obj.mesh)?;
-            (
-                m.vertex_buffer.clone(),
-                m.vertex_bytes,
-                m.index_buffer.clone(),
-                m.index_bytes,
-                m.submeshes.clone(),
-            )
-        };
+        // Captures share the main view's uniform rows, including off-camera
+        // geometry. A caster outside the camera can still affect an atlas tile.
+        let shadow_update = update.is_some() && obj.cast_shadow;
+        if culled && !shadow_update {
+            continue;
+        }
+        let (vb, vbytes, ib, ibytes, submeshes) = (
+            &m.vertex_buffer,
+            m.vertex_bytes,
+            &m.index_buffer,
+            m.index_bytes,
+            &m.submeshes,
+        );
 
         let slots = resources.object(row + object_index, submeshes.len());
         for (slot_idx, sub) in submeshes.iter().enumerate() {
             let slot = (obj.object_key, slot_idx);
             if capture.is_some_and(|v| v.excluded == Some(slot)) {
+                continue;
+            }
+            let skip_view = culled
+                || (submeshes.len() > 1
+                    && clip
+                        .as_ref()
+                        .is_some_and(|c| !c.visible(sub.aabb_min, sub.aabb_max)));
+            if skip_view && !shadow_update {
                 continue;
             }
             let lens_idx = primary.and_then(|p| p.lenses.get(&slot).copied());
@@ -252,52 +477,35 @@ pub(crate) fn prepare_view_draws(
                 .or(sub.default_material)
                 .unwrap_or_else(builtin_uids::default_material);
 
-            let (mat_buf, shader_uid, use_bc, alpha, double_sided, transmissive, tex_uids) = {
-                let m = cache.material(device, &pass.assets, mat_uid)?;
-                (
-                    m.uniform_buffer.clone(),
-                    m.shader_uid,
-                    m.use_base_color_texture,
-                    m.alpha_mode,
-                    m.double_sided,
-                    m.transmissive,
-                    [
-                        m.base_color_tex,
-                        m.normal_tex,
-                        m.mr_tex,
-                        m.occlusion_tex,
-                        m.emissive_tex,
-                        m.detail_tex,
-                    ],
-                )
-            };
-
-            let resolve_tex = |cache: &mut GpuResourceCache,
-                               uid: Option<crate::fileloader::uid::AssetUid>,
-                               fallback_kind: u8|
-             -> Result<(gfx::TextureView, Option<gfx::Sampler>)> {
-                if let Some(u) = uid
-                    && let Some(gt) = cache.texture_by_uid(device, &pass.assets, u)?
-                {
-                    return Ok((gt.view.clone(), Some(gt.sampler.clone())));
+            let material = match materials.resolved.entry(mat_uid) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(PreparedMaterial::resolve(
+                        device,
+                        shaders,
+                        cache,
+                        pass,
+                        mat_uid,
+                        materials.keys,
+                    )?)
                 }
-                let fb = cache.fallbacks();
-                let v = match fallback_kind {
-                    1 => fb.flat_normal_view.clone(),
-                    2 => fb.black_view.clone(),
-                    _ => fb.white_view.clone(),
-                };
-                Ok((v, None))
             };
-
-            let (bc_view, bc_samp) = resolve_tex(cache, tex_uids[0], 0)?;
-            let (norm_view, _) = resolve_tex(cache, tex_uids[1], 1)?;
-            let (mr_view, _) = resolve_tex(cache, tex_uids[2], 0)?;
-            let (occ_view, _) = resolve_tex(cache, tex_uids[3], 0)?;
-            let (emi_view, _) = resolve_tex(cache, tex_uids[4], 2)?;
-            let (detail_view, _) = resolve_tex(cache, tex_uids[5], 2)?;
+            let PreparedMaterial {
+                key: mut fkey,
+                shader_uid,
+                alpha,
+                double_sided,
+                transmissive,
+                mat_buf,
+                bc_view,
+                norm_view,
+                mr_view,
+                occ_view,
+                emi_view,
+                detail_view,
+                mat_sampler,
+            } = material.clone();
             let fb = cache.fallbacks();
-            let mat_sampler = bc_samp.unwrap_or_else(|| fb.linear_sampler.clone());
             let shadow_sampler = fb.shadow_sampler.clone();
             let lm_view = lightmap.clone().unwrap_or_else(|| fb.white_view.clone());
 
@@ -339,6 +547,9 @@ pub(crate) fn prepare_view_draws(
                     tile.draws.push(make_static_draw(pipe, bindings));
                 }
             }
+            if skip_view {
+                continue;
+            }
             if !transparent
                 && let Some(shadow_view_buf) = depth_uniform.as_ref()
                 && let Some(key) = shaders.shadow(true, double_sided)
@@ -378,7 +589,6 @@ pub(crate) fn prepare_view_draws(
                 pre_draws.push(make_static_draw(pipe, bindings));
             }
 
-            let mut fkey = shaders.forward(shader_uid, use_bc, alpha, double_sided)?;
             fkey.reuse_depth = reuse_depth && !transparent;
             let planar_index = if transmissive { lens_idx } else { surface_idx };
             let chosen_view_buf = planar_index
@@ -883,5 +1093,50 @@ impl RenderFeature for TransparentFeature {
             )
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    use crate::foundation::math::Quat;
+
+    #[test]
+    fn light_mask_is_conservative_across_both_uniform_halves() {
+        let mut lights: [PackedPunctual; 32] = std::array::from_fn(|_| PackedPunctual {
+            pos_kind: [2., 0., 0., 1.],
+            dir_range: [1., 0., 0., 1.],
+            color_intensity: [1.; 4],
+            cone_params: [0.; 4],
+            area: [0.; 4],
+        });
+        // Tangent spheres stay eligible, even if the light points away.
+        lights[0].pos_kind[0] = 2.005;
+        lights[15].pos_kind = [1.5, 0., 0., 3.]; // Entire box behind the emitter
+        lights[16].pos_kind = [-1.5, 0., 0., 3.];
+        lights[17].pos_kind = [0.5, 0., 0., 3.]; // Plane crosses the box
+        lights[31].pos_kind = [1.8, 1.8, 0., 2.];
+        let mask = excluded_lights(Vec3::ZERO, Vec3::ONE, &lights);
+        assert_eq!(mask, (1 << 31) | (1 << 15) | 1);
+        assert_eq!(excluded_lights(Vec3::NAN, Vec3::ONE, &lights), 0);
+        assert_eq!(excluded_lights(Vec3::ZERO, Vec3::ONE, &[]), 0);
+    }
+
+    #[test]
+    fn shared_bounds_enclose_rotated_and_mirrored_instances() {
+        let model = Mat4::from_scale_rotation_translation(
+            Vec3::new(-0.7, 3., 0.1),
+            Quat::from_rotation_y(0.2) * Quat::from_rotation_z(-0.9),
+            Vec3::new(3., -2., 1.),
+        );
+        let (center, half) = world_bounds(model, [-2., -1., 0.], [3., 1., 2.]);
+        for x in [-2., 3.] {
+            for y in [-1., 1.] {
+                for z in [0., 2.] {
+                    let p = model.transform_point3(Vec3::new(x, y, z));
+                    assert!((p - center).abs().cmple(half + Vec3::splat(1e-5)).all());
+                }
+            }
+        }
     }
 }

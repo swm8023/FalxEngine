@@ -529,6 +529,7 @@ impl<'a, Env> RenderGraph<'a, Env> {
                                 *desc,
                                 *final_state,
                             ),
+                            tex.allocation_usage(),
                         );
                     }
                 }

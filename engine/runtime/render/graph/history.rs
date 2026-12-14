@@ -50,6 +50,7 @@ impl RgPersistentTexture {
 
 struct HistoryEntry {
     current: Option<RgPersistentTexture>,
+    usage: gpu::TextureUsage,
     _mode: HistoryReuseMode,
 }
 
@@ -66,7 +67,8 @@ struct FallbackTextures {
 pub struct HistoryRegistry {
     next_id: u32,
     entries: HashMap<u32, HistoryEntry>,
-    staged: Vec<(u32, RgPersistentTexture)>,
+    staged: Vec<(u32, RgPersistentTexture, gpu::TextureUsage)>,
+    staged_states: Vec<(u32, ResourceStateFlags)>,
     fallbacks: Option<FallbackTextures>,
 }
 
@@ -78,6 +80,7 @@ impl HistoryRegistry {
             slot_id,
             HistoryEntry {
                 current: None,
+                usage: gpu::TextureUsage::empty(),
                 _mode: mode,
             },
         );
@@ -93,40 +96,58 @@ impl HistoryRegistry {
     }
 
     pub fn remove_slot(&mut self, slot: RgHistorySlot) -> Option<RgPersistentTexture> {
-        self.entries.remove(&slot.slot_id)?.current
+        self.remove_slot_with_usage(slot).map(|(tex, _)| tex)
+    }
+
+    pub(super) fn remove_slot_with_usage(
+        &mut self,
+        slot: RgHistorySlot,
+    ) -> Option<(RgPersistentTexture, gpu::TextureUsage)> {
+        let entry = self.entries.remove(&slot.slot_id)?;
+        Some((entry.current?, entry.usage))
     }
 
     pub fn clear_all_textures(&mut self) {
         for entry in self.entries.values_mut() {
             entry.current = None;
         }
-        self.staged.clear();
+        self.discard_staged();
         self.fallbacks = None;
     }
 
-    pub(crate) fn stage_update(&mut self, slot_id: u32, next: RgPersistentTexture) {
-        self.staged.push((slot_id, next));
+    pub(crate) fn stage_update(
+        &mut self,
+        slot_id: u32,
+        next: RgPersistentTexture,
+        usage: gpu::TextureUsage,
+    ) {
+        self.staged.push((slot_id, next, usage));
     }
 
     pub(crate) fn update_state_only(&mut self, slot_id: u32, final_state: ResourceStateFlags) {
-        if let Some(entry) = self.entries.get_mut(&slot_id)
-            && let Some(tex) = entry.current.as_mut()
-        {
-            tex.last_state = final_state;
-        }
+        self.staged_states.push((slot_id, final_state));
     }
 
     /// Atomically applies all staged history extractions, returning replaced textures for pool reuse.
-    pub(crate) fn commit_staged(&mut self) -> Vec<RgPersistentTexture> {
+    pub(crate) fn commit_staged(&mut self) -> Vec<(RgPersistentTexture, gpu::TextureUsage)> {
         let mut retired = Vec::new();
-        for (slot_id, next) in self.staged.drain(..) {
+        for (slot_id, state) in self.staged_states.drain(..) {
+            if let Some(entry) = self.entries.get_mut(&slot_id)
+                && let Some(tex) = entry.current.as_mut()
+            {
+                tex.last_state = state;
+            }
+        }
+        for (slot_id, next, usage) in self.staged.drain(..) {
             let entry = self.entries.entry(slot_id).or_insert(HistoryEntry {
                 current: None,
+                usage: gpu::TextureUsage::empty(),
                 _mode: HistoryReuseMode::ExactMatch,
             });
             if let Some(old) = entry.current.replace(next) {
-                retired.push(old);
+                retired.push((old, entry.usage));
             }
+            entry.usage = usage;
         }
         retired
     }
@@ -134,6 +155,7 @@ impl HistoryRegistry {
     /// Discards staged updates if frame recording or GPU submission fails.
     pub(crate) fn discard_staged(&mut self) {
         self.staged.clear();
+        self.staged_states.clear();
     }
 
     pub(crate) fn fallback_texture(

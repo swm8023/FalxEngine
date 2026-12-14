@@ -12,11 +12,13 @@ pub(crate) struct ViewQueue {
     pub custom_vertices: bool,
     pub lenses: Vec<planar::optics::Lens>,
     pub casters: Vec<shadow::Caster>,
+    pub meshes: Vec<PreparedMesh>,
 }
 
 #[derive(Default)]
 pub(crate) struct FrameQueue {
     pub views: Vec<ViewQueue>,
+    pub forward_keys: ForwardKeys,
 }
 
 impl FrameQueue {
@@ -58,26 +60,20 @@ impl FrameQueue {
                 AlphaMode::Opaque,
                 false,
             )?);
+            let mut meshes = Vec::with_capacity(pass.objects.len());
             for obj in &pass.objects {
-                let mesh = cache.mesh(device, &pass.assets, obj.mesh)?;
-                let mesh_version = mesh.version;
-                let sub_mats: Vec<_> = mesh
-                    .submeshes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, sub)| {
-                        let uid = obj
-                            .materials
-                            .get(i)
-                            .and_then(|o| *o)
-                            .map(|h| h.uid)
-                            .or(sub.default_material)
-                            .unwrap_or_else(builtin_uids::default_material);
-                        (uid, sub.aabb_min, sub.aabb_max)
-                    })
-                    .collect();
-                for (i, (mat_uid, min, max)) in sub_mats.into_iter().enumerate() {
+                let mesh = cache.shared_mesh(device, &pass.assets, obj.mesh)?.clone();
+                let mut static_vertices = true;
+                for (i, sub) in mesh.submeshes.iter().enumerate() {
+                    let mat_uid = obj
+                        .materials
+                        .get(i)
+                        .and_then(|o| *o)
+                        .map(|h| h.uid)
+                        .or(sub.default_material)
+                        .unwrap_or_else(builtin_uids::default_material);
                     let mat = cache.material(device, &pass.assets, mat_uid)?;
+                    static_vertices &= mat.shader_uid == builtin_uids::lit_shader();
                     if obj.cast_shadow
                         && !matches!(mat.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
                     {
@@ -93,7 +89,7 @@ impl FrameQueue {
                         view.casters.push(shadow::Caster {
                             model: obj.model,
                             mesh: obj.mesh.uid,
-                            version: mesh_version,
+                            version: mesh.version,
                             submesh: i,
                             both: mat.double_sided,
                             mask,
@@ -108,20 +104,15 @@ impl FrameQueue {
                             view.lenses.push(planar::optics::Lens {
                                 slot: (obj.object_key, i),
                                 model: obj.model,
-                                min,
-                                max,
+                                min: sub.aabb_min,
+                                max: sub.aabb_max,
                                 glass,
                             });
                         }
                         view.transmitting = true;
                         keys.insert(shaders.opaque_snapshot()?);
                     }
-                    let forward = shaders.forward(
-                        mat.shader_uid,
-                        mat.use_base_color_texture,
-                        mat.alpha_mode,
-                        mat.double_sided,
-                    )?;
+                    let forward = features.forward_keys.lookup(shaders, mat)?;
                     keys.insert(forward);
                     if forward.blend == gfx::Blend::Replace {
                         if mat.shader_uid != builtin_uids::lit_shader() {
@@ -143,7 +134,9 @@ impl FrameQueue {
                         keys.insert(k);
                     }
                 }
+                meshes.push(PreparedMesh::new(mesh, obj.model, static_vertices));
             }
+            view.meshes = meshes;
 
             features.views.push(view);
         }

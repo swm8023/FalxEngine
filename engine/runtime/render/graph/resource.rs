@@ -490,6 +490,15 @@ impl TextureNode {
             TextureBacking::External { desc, .. } => desc.extra_usage,
         }
     }
+
+    pub(crate) fn allocation_usage(&self) -> gpu::TextureUsage {
+        let usage = self.deduced_usage();
+        if usage.is_empty() {
+            gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED
+        } else {
+            usage
+        }
+    }
 }
 
 #[derive(Clone)]

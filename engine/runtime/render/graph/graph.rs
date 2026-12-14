@@ -140,13 +140,19 @@ impl RenderGraphCache {
         self.history.allocate_slot(mode)
     }
 
+    /// Drop the logical history of a departed view after successful submission.
+    /// Only the storage can be reused by a subsequent history write.
+    pub(crate) fn retire_history_slot(&mut self, slot: RgHistorySlot) {
+        if let Some((old, usage)) = self.history.remove_slot_with_usage(slot) {
+            self.allocator
+                .return_retired_texture(old.desc, usage, old.texture, old.view);
+        }
+    }
+
     /// Commits staged history updates after GPU queue submission succeeds and runs idle pool GC.
     pub fn commit_frame_submission(&mut self, max_idle_frames: u32) {
         let retired = self.history.commit_staged();
-        for old in retired {
-            let usage = old.desc.extra_usage
-                | gpu::TextureUsage::RENDER_ATTACHMENT
-                | gpu::TextureUsage::SAMPLED;
+        for (old, usage) in retired {
             self.allocator
                 .return_retired_texture(old.desc, usage, old.texture, old.view);
         }
@@ -419,7 +425,7 @@ impl<'a, Env> RenderGraph<'a, Env> {
             } => {
                 node.backing = TextureBacking::Extracted {
                     desc: *desc,
-                    deduced_usage: *deduced_usage,
+                    deduced_usage: *deduced_usage | final_state.to_texture_usage(),
                     final_state,
                     target: ExtractTarget::History(slot.slot_id),
                 };
@@ -763,7 +769,10 @@ mod core_model_tests {
             desc,
             ResourceStateFlags::SHADER_READ_PS,
         );
-        cache.history_mut().stage_update(slot.slot_id(), first);
+        let usage = gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED;
+        cache
+            .history_mut()
+            .stage_update(slot.slot_id(), first, usage);
         // Rollback before commit leaves slot untouched.
         cache.history_mut().discard_staged();
         assert!(cache.history().get(slot).is_none());
@@ -774,7 +783,9 @@ mod core_model_tests {
             desc,
             ResourceStateFlags::SHADER_READ_CS,
         );
-        cache.history_mut().stage_update(slot.slot_id(), second);
+        cache
+            .history_mut()
+            .stage_update(slot.slot_id(), second, usage);
         let retired = cache.history_mut().commit_staged();
         assert!(retired.is_empty());
         assert_eq!(
@@ -789,7 +800,9 @@ mod core_model_tests {
             desc,
             ResourceStateFlags::SHADER_READ_PS,
         );
-        cache.history_mut().stage_update(slot.slot_id(), third);
+        cache
+            .history_mut()
+            .stage_update(slot.slot_id(), third, usage);
         let retired = cache.history_mut().commit_staged();
         assert_eq!(retired.len(), 1);
         assert_eq!(

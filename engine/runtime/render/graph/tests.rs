@@ -6,6 +6,101 @@ use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
 
+fn record_history_frame(
+    cache: &mut RenderGraphCache,
+    device: &FakeDevice,
+    slot: RgHistorySlot,
+    desc: RgTextureDesc,
+    final_state: ResourceStateFlags,
+) -> gfx::TextureView {
+    let mut graph = cache.begin_frame::<()>();
+    let scratch = graph.create_texture("Scratch", desc);
+    let next = graph.create_texture("HistoryWrite", desc);
+    let mut p = graph.add_raster_pass("Clear");
+    p.use_color_target(0, scratch, AttachmentAccess::WriteClear([0.; 4]));
+    p.execute(|_| Ok(()));
+    let mut p = graph.add_raster_pass("Resolve");
+    p.read_texture(scratch, ResourceStateFlags::SHADER_READ_PS);
+    p.use_color_target(0, next, AttachmentAccess::WriteOverwrite);
+    p.execute(|_| Ok(()));
+    graph.extract_history(next, slot, final_state).unwrap();
+    let mut encoder = device.encoder();
+    graph
+        .compile_and_execute(device, &mut encoder, &mut ())
+        .unwrap();
+    let scratch = cache.textures[0].physical_view.as_ref().unwrap();
+    let written = cache.textures[1].physical_view.as_ref().unwrap();
+    assert!(!scratch.same_resource(written));
+    if let Some(current) = cache.history().get(slot) {
+        assert!(!current.view.same_resource(scratch));
+        assert!(!current.view.same_resource(written));
+    }
+    written.clone()
+}
+
+#[test]
+fn history_reuses_retired_texture_and_view_without_aliasing_transients() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let slot = cache.allocate_history_slot(HistoryReuseMode::ExactMatch);
+    let desc = RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float);
+    let read = ResourceStateFlags::SHADER_READ_PS;
+    let mut pair: Vec<gfx::TextureView> = Vec::new();
+    for i in 0..12 {
+        let written = record_history_frame(&mut cache, &device, slot, desc, read);
+        if i < 2 {
+            pair.push(written.clone());
+        } else {
+            assert!(written.same_resource(&pair[i % 2]));
+        }
+        cache.commit_frame_submission(4);
+        let current = cache.history().get(slot).unwrap();
+        assert!(current.view.same_resource(&written));
+        let slots = cache.allocator.debug_slot_records();
+        assert_eq!(slots.len(), if i == 0 { 1 } else { 2 });
+        if i > 0 {
+            assert_ne!(slots[0].slot_id, slots[1].slot_id);
+            assert!(slots.iter().all(|s| s.slot_id < 2));
+        }
+    }
+    // One transient and exactly two history allocations, including all views.
+    assert_eq!(device.created_textures.borrow().len(), 3);
+
+    let pending = record_history_frame(&mut cache, &device, slot, desc, read);
+    assert!(pending.same_resource(&pair[0]));
+    cache
+        .history_mut()
+        .update_state_only(slot.slot_id(), ResourceStateFlags::COPY_SRC);
+    cache.rollback_frame_submission();
+    let current = cache.history().get(slot).unwrap();
+    assert!(current.view.same_resource(&pair[1]));
+    assert_eq!(current.last_state, read);
+}
+
+#[test]
+fn history_reuse_respects_usage_size_and_device_reset() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let slot = cache.allocate_history_slot(HistoryReuseMode::ExactMatch);
+    let desc = RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float);
+    let read = ResourceStateFlags::SHADER_READ_PS;
+    let a = record_history_frame(&mut cache, &device, slot, desc, read);
+    cache.commit_frame_submission(4);
+    let b = record_history_frame(&mut cache, &device, slot, desc, read);
+    cache.commit_frame_submission(4);
+    let copy = ResourceStateFlags::COPY_SRC;
+    let c = record_history_frame(&mut cache, &device, slot, desc, copy);
+    assert!(!c.same_resource(&a));
+    cache.commit_frame_submission(4);
+    let larger = RgTextureDesc::d2(128, 64, gfx::Format::Rgba16Float);
+    let d = record_history_frame(&mut cache, &device, slot, larger, read);
+    assert!(!d.same_resource(&a) && !d.same_resource(&b));
+    cache.commit_frame_submission(4);
+    cache.reset_device_resources();
+    let reset = record_history_frame(&mut cache, &device, slot, desc, read);
+    assert!(!reset.same_resource(&a) && !reset.same_resource(&b));
+}
+
 struct FakeQueue {
     device: gfx::DeviceId,
 }
