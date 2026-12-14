@@ -142,6 +142,25 @@ impl RenderGraphCache {
         self.history.allocate_slot(mode)
     }
 
+    /// Returns or allocates a per-view named history slot for any feature or extension.
+    pub fn history_slot(
+        &mut self,
+        view_key: u64,
+        slot_name: &'static str,
+        mode: HistoryReuseMode,
+    ) -> RgHistorySlot {
+        self.history.get_or_allocate_keyed(view_key, slot_name, mode)
+    }
+
+    /// Retires all keyed history slots belonging to views not present in `active_views`,
+    /// returning their physical storage to the history texture pool. Call only after submit succeeds.
+    pub fn retire_missing_view_histories(&mut self, active_views: &std::collections::HashSet<u64>) {
+        for (old, usage) in self.history.retire_missing_views(active_views) {
+            self.allocator
+                .return_retired_texture(old.desc, usage, old.texture, old.view);
+        }
+    }
+
     /// Drop the logical history of a departed view after successful submission.
     /// Only the storage can be reused by a subsequent history write.
     pub(crate) fn retire_history_slot(&mut self, slot: RgHistorySlot) {
@@ -390,6 +409,16 @@ impl<'a, Env> RenderGraph<'a, Env> {
             persistent.last_state,
             final_state,
         )
+    }
+
+    /// Returns or allocates a per-view named history slot directly during graph construction.
+    pub fn history_slot(
+        &mut self,
+        view_key: u64,
+        slot_name: &'static str,
+        mode: HistoryReuseMode,
+    ) -> RgHistorySlot {
+        self.cache.history_slot(view_key, slot_name, mode)
     }
 
     /// Imports a managed cross-frame history texture; automatically falls back to a 1x1 texture
