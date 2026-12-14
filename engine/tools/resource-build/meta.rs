@@ -81,9 +81,13 @@ fn default_max_size() -> u32 {
 }
 
 impl TextureMeta {
+    fn is_normal_name(lower: &str) -> bool {
+        lower.contains("normal") || lower.contains("_nrm") || lower.contains("_n.")
+    }
+
     pub fn default_for_name(file_name: &str) -> Self {
         let lower = file_name.to_ascii_lowercase();
-        let is_normal = lower.contains("normal") || lower.contains("_nrm") || lower.contains("_n.");
+        let is_normal = Self::is_normal_name(&lower);
         let is_linear = is_normal
             || lower.contains("rough")
             || lower.contains("metal")
@@ -96,6 +100,20 @@ impl TextureMeta {
         } else {
             ColorSpace::Srgb
         };
+        Self {
+            color_space,
+            generate_mips: true,
+            detail_from_height: false,
+            max_size: default_max_size(),
+            sampler: SamplerConfig::default(),
+            platforms: Self::default_platforms(color_space, is_normal),
+        }
+    }
+
+    fn default_platforms(
+        color_space: ColorSpace,
+        is_normal: bool,
+    ) -> BTreeMap<String, TexturePlatformRule> {
         let mut platforms = BTreeMap::new();
         if is_normal {
             platforms.insert(
@@ -164,14 +182,7 @@ impl TextureMeta {
                 },
             );
         }
-        Self {
-            color_space,
-            generate_mips: true,
-            detail_from_height: false,
-            max_size: 2048,
-            sampler: SamplerConfig::default(),
-            platforms,
-        }
+        platforms
     }
 
     pub fn effective_rule(&self, platform: CookPlatform) -> (CookedPixelFormat, u32) {
@@ -326,8 +337,18 @@ impl AssetMeta {
 
     pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(bytes).map_err(|e| Error(format!("{path}: {e}")))?;
-        let meta: Self = toml::from_str(text).map_err(|e| Error(format!("{path}: {e}")))?;
+        let mut meta: Self = toml::from_str(text).map_err(|e| Error(format!("{path}: {e}")))?;
         ensure(!meta.uid.is_nil(), &format!("{path}: uid cannot be nil"))?;
+        // A source importer may know the color space and UID but leave all
+        // platform choices to Falx. Preserve explicit and partial platform maps.
+        if let Some(texture) = &mut meta.texture
+            && texture.platforms.is_empty()
+        {
+            let normal = texture.color_space == ColorSpace::Linear
+                && !texture.detail_from_height
+                && TextureMeta::is_normal_name(&path.to_ascii_lowercase());
+            texture.platforms = TextureMeta::default_platforms(texture.color_space, normal);
+        }
         Ok(meta)
     }
 

@@ -10,6 +10,7 @@ pub mod registry;
 
 #[cfg(test)]
 mod tests {
+    use crate::meta::{AssetMeta, CookPlatform};
     use falx_runtime::{
         fileloader::{
             ANDROID_PACKAGE_TARGET, DX12_PACKAGE_TARGET, PC_VULKAN_PACKAGE_TARGET,
@@ -20,6 +21,29 @@ mod tests {
         },
         filesystem::{MemoryFileSystem, ready},
     };
+
+    #[test]
+    fn imported_texture_without_platform_rules_uses_engine_defaults() {
+        for (path, space) in [
+            ("assets/wood_base.png", "srgb"),
+            ("assets/wood_normal.png", "linear"),
+            ("assets/wood_orm.png", "linear"),
+        ] {
+            let uid = AssetUid::deterministic("test", path);
+            let source = format!(
+                "uid = \"{uid}\"\nkind = \"texture\"\n[texture]\ncolor_space = \"{space}\"\n"
+            );
+            let imported = AssetMeta::parse(&format!("{path}.meta"), source.as_bytes()).unwrap();
+            assert_eq!(imported, AssetMeta::new_texture(uid, path));
+
+            let explicit = format!("{source}[texture.platforms.web]\nformat = \"rgba8_unorm\"\n");
+            let custom = AssetMeta::parse(&format!("{path}.meta"), explicit.as_bytes()).unwrap();
+            assert_eq!(
+                custom.texture.unwrap().effective_rule(CookPlatform::Web).0,
+                falx_runtime::fileloader::cooked::CookedPixelFormat::Rgba8Unorm,
+            );
+        }
+    }
 
     #[test]
     fn pak_v3_roundtrip_target_check_and_corruption_detection() {

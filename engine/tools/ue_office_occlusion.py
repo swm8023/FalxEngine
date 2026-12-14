@@ -11,6 +11,7 @@ import tomllib
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
+from ue_scene_materials import texture_meta
 
 
 def geometry(file, uv_name="TEXCOORD_0"):
@@ -104,10 +105,7 @@ def bake(raw, assets, data, material_uids, to_falx, uid):
         tex = assets/"textures"/(name+".png")
         ao = np.rint(255 * illumination).astype(np.uint8)
         Image.fromarray(ao).convert("RGB").save(tex)
-        Path(str(tex)+".meta").write_text(
-            f'uid = "{uid(name)}"\nimporter_version = 1\nkind = "texture"\n\n'
-            f'[texture]\ncolor_space = "linear"\ngenerate_mips = true\nmax_size = {size}\n'
-            '[texture.platforms.web]\nformat = "bc4_r_unorm"\n', encoding="utf8")
+        Path(str(tex)+".meta").write_text(texture_meta(uid(name)), encoding="utf8")
         previous = meta.get("occlusion_texture")
         line = f'occlusion_texture = "{uid(name)}"\n'
         if previous:

@@ -48,7 +48,7 @@ flowchart LR
 
 1. **文件内引用一律记录 `AssetUid`（128-bit）**：移动或重命名源文件（同步移动伴生 `.meta`）时，Package Path 自动更新而 `AssetUid` 保持不变，零断链。
 2. **代码与运行时按 Package Path 加载**：如 `/assets/arts/hero.body`（点号标识多子资产）；`AssetRegistry` 将 Package Path 映射至 `AssetUid`，运行时仅从 Cooked 存储（`.falx/cache/<platform>/` 或 `.fpak` v3）加载，永不直接读取原始源文件。
-3. **按平台懒压缩**：`.meta` 维护 `pc` / `android` / `web` 三端压缩规则（如 PC Albedo 用 BC7、Normal 用 BC5、AO 用 BC4，Android 用 ASTC 4x4/6x6，Web 用 RGBA8/RGBA16F）。`LazyCooker` 以 `SHA-256(source + platform_rule + cook_version)` 为缓存键，修改某平台规则仅失效该平台缓存。
+3. **按平台懒压缩**。纹理 `.meta` 可分别配置 `pc`、`android` 和 `web`。没有任何平台规则时，PC 和 Web 的法线贴图默认用 BC5，其他贴图在 PC 上用 BC7，在 Web 上用 BC3。Android 默认用 ASTC 4×4。只配置部分平台时，未指定的平台仍回退到 RGBA8。`LazyCooker` 以 `SHA-256(source + platform_rule + cook_version)` 为缓存键，修改某个平台的压缩规则只会使该平台的缓存失效。
 
 ### 从 UE 关卡生成大学办公室本地示例
 
@@ -59,6 +59,10 @@ flowchart LR
 [导入脚本](../../../engine/tools/ue_import_office.py)按 glTF 坐标约定交换 Y、Z 轴，将 UE 的长度单位从厘米换算为米。脚本将静态网格和实例化组件展开为可编辑实体，实体共享网格资源，只使用 LOD0 对应的材质槽。若贴图导出失败，先核对 `scene.json` 中的错误和 LOD0 引用。导入器允许跳过未使用的远景替身贴图。若缺少当前使用的资源，导入会中止。
 
 [材质转换脚本](../../../engine/tools/ue_scene_materials.py)将常见 UE 参数映射到内置 Lit 的贴图和标量参数。窗玻璃使用不透明背光材质。场景沿用 UE 方向光的朝向和最多 8 盏局部灯的位置，用宽角聚光灯近似矩形灯。默认导入时，导入器用房间的 HDR 环境贴图和[地面静态遮蔽](../../../engine/tools/ue_office_occlusion.py)近似间接光。若未导出 HDR，脚本会生成简化的室内环境贴图。大幅移动家具后，应重新烘焙遮蔽，或移除地板和地毯的接触遮蔽贴图。场景未直接移植 Lumen、粒子系统、体积雾和后处理。
+
+导入普通贴图时，脚本保留源图分辨率，根据材质槽写入色彩空间。脚本优先按材质参数识别法线贴图，再检查文件名后缀。转换时会翻转绿色通道、重建 Z 分量，并将输出标记为线性空间。GI 光照图和高度细节图有各自的导入参数。
+
+用 HTTP 目录预览办公室时，Web 编辑器按清单下载 PNG 源文件，再在浏览器内执行 Cook。引擎在这一步限制尺寸、生成 Mip 并按平台压缩纹理。修改压缩格式不会缩小下载的 PNG。
 
 `cameras.json` 保存四个对拍机位。导入时用 `--camera angle|fireplace|window|wide` 选择入口相机。对拍采用 16∶9 画幅和 80° 水平视场角。
 

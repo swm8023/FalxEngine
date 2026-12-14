@@ -72,27 +72,29 @@ def _normal(image):
     return Image.fromarray(np.rint((xyz + 1) * 127.5).astype(np.uint8))
 
 
-def _texture(raw, folder, rel, role, adjustment, repeat, high_quality=False):
+def texture_meta(uid, *, srgb=False):
+    """Keep the UE slot's color space. Falx owns sizing, mips and platform defaults."""
+    return f"""uid = "{uid}"
+importer_version = 1
+kind = "texture"
+
+[texture]
+color_space = "{'srgb' if srgb else 'linear'}"
+"""
+
+
+def _texture(raw, folder, rel, role, adjustment):
     source = raw / rel
     if not source.is_file():
         print(f"Missing UE texture: {rel}")
         return None
-    key = f"texture/{role}/{rel}/{adjustment}/{repeat}"
-    if high_quality:
-        key += "/hq"
-    uid = _uid(key)
+    # Keep the historical full-resolution UID seed so Office references survive reimport.
+    uid = _uid(f"texture/{role}/{rel}/{adjustment}/1/hq")
     path = folder / f"{_slug(source.stem)}_{role}_{uid[:8]}.png"
     srgb = role in ("base", "emissive", "stained_glass", "pane")
-    size = 512 if srgb else 256
-    if re.search(r"floor|wall|ceiling|carpet|painting|painter|fireplace", source.stem, re.I):
-        size *= 2
     with Image.open(source) as original:
         image = (original.getchannel("A").convert("RGB") if role == "emission_mask"
                  else original.convert("RGB"))
-        if high_quality:
-            size = max(original.size) * repeat
-        else:
-            image.thumbnail((size // repeat, size // repeat), Image.Resampling.LANCZOS)
         if role == "stained_glass":
             # The leaded dome occupies one quadrant of the shared lamp atlas.
             # Keep emission off the metal foot, fabric and the shade's rim.
@@ -120,7 +122,7 @@ def _texture(raw, folder, rel, role, adjustment, repeat, high_quality=False):
         if role == "base" and "A" in original.getbands():
             alpha = original.getchannel("A")
             if alpha.getextrema()[0] < 255:
-                image.putalpha(alpha.resize(image.size, Image.Resampling.LANCZOS))
+                image.putalpha(alpha)
     if role == "normal":
         image = _normal(image)
     elif role == "mra":
@@ -130,32 +132,10 @@ def _texture(raw, folder, rel, role, adjustment, repeat, high_quality=False):
         red, green, blue = image.split()
         green = green.point(lambda x: lo * 255 + x * (hi - lo))
         image = Image.merge("RGB", (red, green, blue))
-    if repeat > 1:
-        image = Image.fromarray(np.tile(np.asarray(image), (repeat, repeat, 1)))
     image.save(path, compress_level=2)
-
-    # Two independently compressed channels retain slopes better than a
-    # single shared line in RGB. Lit reconstructs the missing normal Z.
-    suffix = "_srgb" if srgb else ""
-    pc = "bc5_rg_unorm" if high_quality and role == "normal" else f"bc7_rgba_unorm{suffix}"
-    web = f"rgba8_unorm{suffix}" if high_quality else f"bc3_rgba_unorm{suffix}"
-    meta = f"""uid = "{uid}"
-importer_version = 1
-kind = "texture"
-
-[texture]
-color_space = "{'srgb' if srgb else 'linear'}"
-generate_mips = true
-max_size = {size}
-
-[texture.platforms.android]
-format = "astc4x4_unorm{suffix}"
-[texture.platforms.pc]
-format = "{pc}"
-[texture.platforms.web]
-format = "{web}"
-"""
-    Path(str(path)+".meta").write_text(meta, encoding="utf-8")
+    sidecar = Path(str(path) + ".meta")
+    if role != "emission_mask" or not sidecar.exists():
+        sidecar.write_text(texture_meta(uid, srgb=srgb), encoding="utf-8")
     return uid
 
 
@@ -210,6 +190,12 @@ def _material(uid, info, slots, properties=None):
         occlusion_texture=orm,
         emissive_texture=slots.get("base") if shade or pane else slots.get("emissive"),
     )
+    # Repeat in the material instead of baking a tiled copy of the source image.
+    u, v, x, y = vectors.get("uvtransformparms", (1, 1, 0, 0))
+    if "glass_withnormal" in family:
+        u, v = scalars.get("repeatu", u), scalars.get("repeatv", v)
+    if u == v == int(u) and 1 < u <= 16 and x == y == 0:
+        fields["uv_transform"] = [u, v, x, y]
     if properties:
         fields.update(properties)
     # TOML tables must follow all top-level material fields.
@@ -234,14 +220,6 @@ def convert_materials(raw: Path, assets: Path, materials: dict, *, profiles=None
     for key, info in materials.items():
         slots = recipes[key] = {}
         profile = (profiles or {}).get(key, {})
-        # Preserve the legacy export when no runtime UV transform is requested.
-        u, v, x, y = _params(info, "vectors").get("uvtransformparms", (1, 1, 0, 0))
-        if "glass_withnormal" in info.get("parent", "").lower():
-            params = _params(info, "scalars")
-            u, v = params.get("repeatu", u), params.get("repeatv", v)
-        repeat = int(u) if u == v == int(u) and 1 <= u <= 16 and x == y == 0 else 1
-        if "uv_transform" in profile.get("properties", {}):
-            repeat = 1
         sources = _texture_sources(info)
         for role, rel in sources.items():
             if not rel:
@@ -261,13 +239,12 @@ def convert_materials(raw: Path, assets: Path, materials: dict, *, profiles=None
                 adjustment = profile.get("roughness_range", adjustment)
             if role == "base" and profile.get("pane") and sources["orm"]:
                 encoding, adjustment = "pane", sources["orm"]
-            slots[role] = (rel, encoding, adjustment, repeat, profile.get("high_quality", False))
+            slots[role] = (rel, encoding, adjustment)
         if profile.get("stained_glass") and "base" in slots:
-            base = slots["base"]
-            slots["emissive"] = (base[0], "stained_glass", None, repeat, *base[4:])
+            slots["emissive"] = (slots["base"][0], "stained_glass", None)
         # The ceiling fixture stores its lamp mask in the ORM alpha channel.
         if info["name"] == "MI_Beckland_FlowerShop01a_Light01a" and "orm" in slots:
-            slots["emissive"] = (slots["orm"][0], "emission_mask", None, repeat, *slots["orm"][4:])
+            slots["emissive"] = (slots["orm"][0], "emission_mask", None)
     # Decode shared sources once per unique output. Bound concurrent full-size
     # images even on a build machine with dozens of cores.
     unique = dict.fromkeys(r for slots in recipes.values() for r in slots.values())
