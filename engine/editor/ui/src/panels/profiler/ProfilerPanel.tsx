@@ -111,7 +111,8 @@ export const ProfilerPanel: React.FC = () => {
   const [brushMode, setBrushMode] = useState(false);
   const [analysis, setAnalysis] = useState<RangeAnalysisResult | null>(null);
   const [analysisTab, setAnalysisTab] = useState<AnalysisTabKey>("details");
-  const [analysisHeight, setAnalysisHeight] = useState(172);
+  const [analysisHeight, setAnalysisHeight] = useState(112);
+  const [analysisCollapsed, setAnalysisCollapsed] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMatchIdx, setSearchMatchIdx] = useState(0);
   const [frameCursorIdx, setFrameCursorIdx] = useState(0);
@@ -470,7 +471,7 @@ export const ProfilerPanel: React.FC = () => {
         setErrorBanner("请先连接到远端目标后再开始采集");
         return;
       }
-      if (remoteInfo?.targetKind === "web-relay") {
+      if (remoteInfo?.targetKind === "web_relay" || remoteInfo?.targetKind === "web-relay") {
         if (!selectedInstanceId) {
           setErrorBanner("请先选择一个在线 Web 浏览器实例");
           return;
@@ -564,7 +565,9 @@ export const ProfilerPanel: React.FC = () => {
     const picker = (window as unknown as {
       showSaveFilePicker?: (opts: unknown) => Promise<FileSystemFileHandle>;
     }).showSaveFilePicker;
-    if (typeof picker === "function") {
+    const allowPicker = typeof picker === "function" && !navigator.webdriver;
+    if (allowPicker) {
+      const t0 = performance.now();
       try {
         fileHandle = await picker({
           suggestedName: fileName,
@@ -576,8 +579,10 @@ export const ProfilerPanel: React.FC = () => {
           ],
         });
       } catch (err) {
-        if ((err as Error).name === "AbortError") return;
-        // Fallback to Worker OPFS silently when picker isn't permitted
+        // Respect real user cancellation (>= 80ms); instant AbortError or SecurityError falls back to Worker OPFS.
+        if ((err as Error).name === "AbortError" && performance.now() - t0 >= 80) {
+          return;
+        }
       }
     }
     try {
@@ -838,7 +843,8 @@ export const ProfilerPanel: React.FC = () => {
                 ? "连接"
                 : "断开"}
             </button>
-            {remoteState !== "disconnected" && remoteInfo?.targetKind === "web-relay" && (
+            {remoteState !== "disconnected" &&
+              (remoteInfo?.targetKind === "web_relay" || remoteInfo?.targetKind === "web-relay") && (
               <>
                 <select
                   id="profiler-instance-select"
@@ -1158,10 +1164,23 @@ export const ProfilerPanel: React.FC = () => {
 
         <div className="prof-hsplit" onMouseDown={handleSplitDrag} title="拖动调整分析区域高度" />
 
-        <div style={{ height: analysisHeight, display: "flex", flexDirection: "column", flex: "none" }}>
+        <div
+          style={{
+            height: analysisCollapsed ? 26 : analysisHeight,
+            flex: analysisCollapsed ? "none" : "0 1 auto",
+            maxHeight: "48%",
+            minHeight: analysisCollapsed ? 26 : 84,
+            display: "flex",
+            flexDirection: "column",
+            overflow: "hidden",
+          }}
+        >
           <ProfilerAnalysisTabs
             activeTab={analysisTab}
-            onChangeTab={setAnalysisTab}
+            onChangeTab={(tab) => {
+              setAnalysisTab(tab);
+              if (analysisCollapsed) setAnalysisCollapsed(false);
+            }}
             viewport={viewport}
             selectedScope={selectedScope}
             analysis={analysis}

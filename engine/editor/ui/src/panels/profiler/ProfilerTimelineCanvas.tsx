@@ -249,11 +249,11 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
 
     ctx.fillStyle = "#a1abbc";
     ctx.font = "600 10.5px Inter, Segoe UI, sans-serif";
-    ctx.fillText("帧耗时概览", 10, 18);
+    ctx.fillText("帧耗时概览", 10, 14);
     ctx.fillStyle = "#6c7687";
     ctx.font = "10px JetBrains Mono, Consolas, monospace";
     const frameCount = viewport?.frameOverview.length ?? 0;
-    ctx.fillText(`${frameCount} 帧 · 单击跳转`, 10, 34);
+    ctx.fillText(`${frameCount} 帧 · 单击跳转`, 10, 27);
 
     const plotX = LABEL_W + 4;
     const plotW = Math.max(10, w - plotX - 4);

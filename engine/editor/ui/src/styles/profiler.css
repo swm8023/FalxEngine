@@ -209,8 +209,8 @@
 }
 
 .prof-timeline-section {
-  flex: 1;
-  min-height: 110px;
+  flex: 1 1 140px;
+  min-height: 92px;
   display: flex;
   flex-direction: column;
   position: relative;
@@ -219,7 +219,7 @@
 }
 
 .prof-overview-wrap {
-  height: 46px;
+  height: 34px;
   flex: none;
   border-bottom: 1px solid var(--border-default);
   background: #12151c;
@@ -289,11 +289,11 @@
 
 /* Bottom Analysis Tabs */
 .prof-analysis {
-  flex: none;
+  flex: 1;
   display: flex;
   flex-direction: column;
   background: var(--surface-1);
-  min-height: 100px;
+  min-height: 0;
   overflow: hidden;
 }
 
