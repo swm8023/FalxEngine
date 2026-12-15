@@ -99,6 +99,231 @@ struct GroupLayout {
 struct GraphicsPipeline {
     raw: wgpu::RenderPipeline,
     layouts: Vec<gpu::BindGroupLayout>,
+    #[cfg(feature = "profiler")]
+    topology: gfx::Topology,
+}
+
+#[cfg(feature = "profiler")]
+const MAX_GPU_QUERY_SLOTS: usize = 6;
+#[cfg(feature = "profiler")]
+const MAX_QUERIES_PER_FRAME: u32 = 128;
+
+#[cfg(feature = "profiler")]
+struct RecordedGpuPass {
+    label: String,
+    group: String,
+    member_passes: Vec<String>,
+    work_kind: crate::profiler::GpuWorkKind,
+    begin_query: u32,
+    end_query: u32,
+}
+
+#[cfg(feature = "profiler")]
+struct InFlightGpuQuery {
+    session_id: u64,
+    frame_id: u64,
+    submission_id: u64,
+    cpu_submit_ns: u64,
+    query_count: u32,
+    total_passes: u32,
+    passes: Vec<RecordedGpuPass>,
+    mapped: Arc<Mutex<Option<std::result::Result<(), wgpu::BufferAsyncError>>>>,
+}
+
+#[cfg(feature = "profiler")]
+struct GpuQuerySlot {
+    query_set: wgpu::QuerySet,
+    resolve_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    in_flight: Option<InFlightGpuQuery>,
+}
+
+#[cfg(feature = "profiler")]
+pub(super) struct GpuProfiler {
+    timestamp_query: bool,
+    timestamp_period_ns: f32,
+    slots: Vec<GpuQuerySlot>,
+    last_counts: crate::profiler::RenderingFrameCounts,
+    last_has_gpu_query: bool,
+}
+
+#[cfg(feature = "profiler")]
+impl GpuProfiler {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        adapter_name: &str,
+        timestamp_query: bool,
+    ) -> Self {
+        let period = if timestamp_query {
+            let p = queue.get_timestamp_period();
+            if p.is_finite() && p > 0.0 { p } else { 0.0 }
+        } else {
+            0.0
+        };
+        let enabled = timestamp_query && period > 0.0;
+        crate::profiler::set_gpu_capabilities(enabled, false, Some(adapter_name));
+        let mut slots = Vec::new();
+        if enabled {
+            let buf_bytes = u64::from(MAX_QUERIES_PER_FRAME) * 8;
+            for i in 0..MAX_GPU_QUERY_SLOTS {
+                let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some(&format!("FalxGpuProfQuerySet_{i}")),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: MAX_QUERIES_PER_FRAME,
+                });
+                let resolve_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("FalxGpuProfResolve_{i}")),
+                    size: buf_bytes,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("FalxGpuProfStaging_{i}")),
+                    size: buf_bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                slots.push(GpuQuerySlot {
+                    query_set,
+                    resolve_buf,
+                    staging_buf,
+                    in_flight: None,
+                });
+            }
+        }
+        Self {
+            timestamp_query: enabled,
+            timestamp_period_ns: period,
+            slots,
+            last_counts: Default::default(),
+            last_has_gpu_query: false,
+        }
+    }
+
+    fn acquire_idle_slot(&self) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.in_flight.is_none())
+    }
+
+    fn reset_on_device_loss(&mut self) {
+        for slot in &mut self.slots {
+            slot.in_flight = None;
+        }
+        self.last_has_gpu_query = false;
+    }
+
+    fn poll_completed(&mut self) {
+        if !self.timestamp_query {
+            return;
+        }
+        let period = f64::from(self.timestamp_period_ns);
+        for slot in &mut self.slots {
+            let ready = slot
+                .in_flight
+                .as_ref()
+                .and_then(|inf| inf.mapped.lock().unwrap().take());
+            let Some(map_res) = ready else {
+                continue;
+            };
+            let Some(meta) = slot.in_flight.take() else {
+                continue;
+            };
+            if map_res.is_err() || meta.query_count < 2 {
+                crate::profiler::hud_record_gpu_frame(meta.frame_id, None, 0, meta.total_passes);
+                continue;
+            }
+            let byte_len = u64::from(meta.query_count) * 8;
+            let raw_ticks: Vec<u64> = {
+                let slice = slot.staging_buf.slice(..byte_len);
+                match slice.get_mapped_range() {
+                    Ok(view) => view
+                        .chunks_exact(8)
+                        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                        .collect(),
+                    Err(_) => Vec::new(),
+                }
+            };
+            slot.staging_buf.unmap();
+            if raw_ticks.len() < meta.query_count as usize {
+                crate::profiler::hud_record_gpu_frame(meta.frame_id, None, 0, meta.total_passes);
+                continue;
+            }
+
+            let mut min_tick = u64::MAX;
+            let mut max_tick = 0_u64;
+            let mut covered_passes = 0_u32;
+            for pass in &meta.passes {
+                let b = raw_ticks[pass.begin_query as usize];
+                let e = raw_ticks[pass.end_query as usize];
+                if e >= b && (e > 0 || b > 0) {
+                    min_tick = min_tick.min(b);
+                    max_tick = max_tick.max(e);
+                    covered_passes = covered_passes.saturating_add(1);
+                }
+            }
+            if covered_passes == 0 || min_tick == u64::MAX || max_tick < min_tick {
+                crate::profiler::hud_record_gpu_frame(meta.frame_id, None, 0, meta.total_passes);
+                continue;
+            }
+
+            let total_gpu_ns = ((max_tick - min_tick) as f64 * period) as u64;
+            let gpu_ms = (total_gpu_ns as f64 / 1_000_000.0) as f32;
+            crate::profiler::hud_record_gpu_frame(
+                meta.frame_id,
+                Some(gpu_ms),
+                covered_passes,
+                meta.total_passes,
+            );
+
+            if meta.session_id != 0 {
+                let mut scope_inputs = Vec::with_capacity(meta.passes.len());
+                for pass in &meta.passes {
+                    let b = raw_ticks[pass.begin_query as usize];
+                    let e = raw_ticks[pass.end_query as usize];
+                    let valid = e >= b && (e > 0 || b > 0);
+                    let mut flags = crate::profiler::GPU_SCOPE_FLAG_APPROX_CLOCK;
+                    if pass.member_passes.len() > 1 {
+                        flags |= crate::profiler::GPU_SCOPE_FLAG_MERGED_GROUP;
+                    }
+                    let (start_ns, end_ns) = if valid {
+                        let s_off = ((b.saturating_sub(min_tick)) as f64 * period) as u64;
+                        let e_off = ((e.saturating_sub(min_tick)) as f64 * period) as u64;
+                        (
+                            meta.cpu_submit_ns.saturating_add(s_off),
+                            meta.cpu_submit_ns.saturating_add(e_off),
+                        )
+                    } else {
+                        flags |= crate::profiler::GPU_SCOPE_FLAG_TIMING_MISSING;
+                        (meta.cpu_submit_ns, meta.cpu_submit_ns)
+                    };
+                    scope_inputs.push(crate::profiler::GpuScopeInput {
+                        session_id: meta.session_id,
+                        queue_id: 0,
+                        frame_id: meta.frame_id,
+                        submission_id: meta.submission_id,
+                        work_kind: pass.work_kind,
+                        flags,
+                        name: &pass.label,
+                        group: &pass.group,
+                        start_ns,
+                        end_ns,
+                        member_passes: &pass.member_passes,
+                    });
+                }
+                crate::profiler::record_gpu_scopes(
+                    meta.session_id,
+                    meta.frame_id,
+                    meta.submission_id,
+                    &scope_inputs,
+                    Some((
+                        meta.cpu_submit_ns,
+                        meta.cpu_submit_ns.saturating_add(total_gpu_ns),
+                    )),
+                    true,
+                );
+            }
+        }
+    }
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -979,6 +1204,8 @@ impl gpu::Device for WgpuDevice {
             GraphicsPipeline {
                 raw,
                 layouts: desc.layout.to_vec(),
+                #[cfg(feature = "profiler")]
+                topology: desc.topology,
             },
         );
         self.cache
@@ -1135,6 +1362,37 @@ impl gpu::Device for WgpuDevice {
             Ok(bytes)
         })
     }
+
+    #[cfg(feature = "profiler")]
+    fn poll_profiler_gpu(&self) {
+        if self.failure.lock().unwrap().is_some() {
+            self.gpu_profiler.borrow_mut().reset_on_device_loss();
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.gpu_profiler.borrow_mut().poll_completed();
+    }
+
+    #[cfg(feature = "profiler")]
+    fn last_submission_rendering_counts(&self) -> crate::profiler::RenderingFrameCounts {
+        self.gpu_profiler.borrow().last_counts
+    }
+
+    #[cfg(feature = "profiler")]
+    fn last_submission_has_gpu_query(&self) -> bool {
+        self.gpu_profiler.borrow().last_has_gpu_query
+    }
+
+    #[cfg(feature = "profiler")]
+    fn timestamp_query_supported(&self) -> bool {
+        self.gpu_profiler.borrow().timestamp_query
+    }
+
+    #[cfg(feature = "profiler")]
+    fn timestamp_period_ns(&self) -> f32 {
+        self.gpu_profiler.borrow().timestamp_period_ns
+    }
 }
 
 fn store(operation: gpu::StoreOp) -> wgpu::StoreOp {
@@ -1173,6 +1431,8 @@ impl WgpuDevice {
         colors: &[gpu::RecordedColor],
         depth: Option<&gpu::RecordedDepth>,
         commands: &[gpu::RenderCommand],
+        #[cfg(feature = "profiler")] timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        #[cfg(feature = "profiler")] counts: &mut crate::profiler::RenderingFrameCounts,
     ) -> Result<()> {
         let colors: Vec<_> = colors
             .iter()
@@ -1236,16 +1496,29 @@ impl WgpuDevice {
                 })
             })
             .transpose()?;
+        #[cfg(feature = "profiler")]
+        {
+            counts.render_passes = counts.render_passes.saturating_add(1);
+        }
+        #[cfg(feature = "profiler")]
+        let mut active_topology = gfx::Topology::TriangleList;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &colors,
             depth_stencil_attachment: depth,
+            #[cfg(feature = "profiler")]
+            timestamp_writes,
             ..Default::default()
         });
         for command in commands {
             match command {
                 gpu::RenderCommand::Pipeline(pipeline) => {
-                    pass.set_pipeline(&pipeline.get::<GraphicsPipeline>(self.id)?.raw)
+                    let gp = pipeline.get::<GraphicsPipeline>(self.id)?;
+                    #[cfg(feature = "profiler")]
+                    {
+                        active_topology = gp.topology;
+                    }
+                    pass.set_pipeline(&gp.raw)
                 }
                 gpu::RenderCommand::Binding(index, bindings) => {
                     pass.set_bind_group(*index, bindings.get::<wgpu::BindGroup>(self.id)?, &[])
@@ -1268,9 +1541,27 @@ impl WgpuDevice {
                     pass.set_scissor_rect(*x, *y, *width, *height)
                 }
                 gpu::RenderCommand::Draw(vertices, instances) => {
+                    #[cfg(feature = "profiler")]
+                    {
+                        let v_count = vertices.end.saturating_sub(vertices.start);
+                        let i_count = instances.end.saturating_sub(instances.start);
+                        counts.draw_calls = counts.draw_calls.saturating_add(1);
+                        counts.triangles = counts.triangles.saturating_add(
+                            gpu::submitted_triangles(active_topology, v_count, i_count),
+                        );
+                    }
                     pass.draw(vertices.clone(), instances.clone())
                 }
                 gpu::RenderCommand::DrawIndexed(indices, base_vertex, instances) => {
+                    #[cfg(feature = "profiler")]
+                    {
+                        let idx_count = indices.end.saturating_sub(indices.start);
+                        let i_count = instances.end.saturating_sub(instances.start);
+                        counts.draw_calls = counts.draw_calls.saturating_add(1);
+                        counts.triangles = counts.triangles.saturating_add(
+                            gpu::submitted_triangles(active_topology, idx_count, i_count),
+                        );
+                    }
                     pass.draw_indexed(indices.clone(), *base_vertex, instances.clone())
                 }
             }
@@ -1278,7 +1569,15 @@ impl WgpuDevice {
         Ok(())
     }
 
-    fn encode(&self, command_buffer: gpu::CommandBuffer) -> Result<wgpu::CommandBuffer> {
+    fn encode(
+        &self,
+        command_buffer: gpu::CommandBuffer,
+        #[cfg(feature = "profiler")] query_set: Option<&wgpu::QuerySet>,
+        #[cfg(feature = "profiler")] next_query: &mut u32,
+        #[cfg(feature = "profiler")] recorded_passes: &mut Vec<RecordedGpuPass>,
+        #[cfg(feature = "profiler")] total_passes: &mut u32,
+        #[cfg(feature = "profiler")] counts: &mut crate::profiler::RenderingFrameCounts,
+    ) -> Result<wgpu::CommandBuffer> {
         let commands = command_buffer.into_commands(self.id)?;
         let mut encoder = self
             .device
@@ -1292,13 +1591,92 @@ impl WgpuDevice {
                     colors,
                     depth,
                     commands,
+                    #[cfg(feature = "profiler")]
+                    profile_meta,
                 } => {
-                    self.record_render_pass(&mut encoder, label, colors, depth.as_ref(), commands)?
+                    #[cfg(feature = "profiler")]
+                    let ts = {
+                        *total_passes = total_passes.saturating_add(1);
+                        if let Some(qs) = query_set
+                            && *next_query + 2 <= MAX_QUERIES_PER_FRAME
+                        {
+                            let b = *next_query;
+                            let e = b + 1;
+                            *next_query += 2;
+                            let (group, members) = profile_meta
+                                .as_ref()
+                                .map(|m| (m.group.clone(), m.member_passes.clone()))
+                                .unwrap_or_default();
+                            recorded_passes.push(RecordedGpuPass {
+                                label: label.clone(),
+                                group,
+                                member_passes: members,
+                                work_kind: crate::profiler::GpuWorkKind::Graphics,
+                                begin_query: b,
+                                end_query: e,
+                            });
+                            Some(wgpu::RenderPassTimestampWrites {
+                                query_set: qs,
+                                beginning_of_pass_write_index: Some(b),
+                                end_of_pass_write_index: Some(e),
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    self.record_render_pass(
+                        &mut encoder,
+                        label,
+                        colors,
+                        depth.as_ref(),
+                        commands,
+                        #[cfg(feature = "profiler")]
+                        ts,
+                        #[cfg(feature = "profiler")]
+                        counts,
+                    )?
                 }
-                gpu::Command::Compute { label, commands } => {
+                gpu::Command::Compute {
+                    label,
+                    commands,
+                    #[cfg(feature = "profiler")]
+                    profile_meta,
+                } => {
+                    #[cfg(feature = "profiler")]
+                    let ts = {
+                        *total_passes = total_passes.saturating_add(1);
+                        if let Some(qs) = query_set
+                            && *next_query + 2 <= MAX_QUERIES_PER_FRAME
+                        {
+                            let b = *next_query;
+                            let e = b + 1;
+                            *next_query += 2;
+                            let (group, members) = profile_meta
+                                .as_ref()
+                                .map(|m| (m.group.clone(), m.member_passes.clone()))
+                                .unwrap_or_default();
+                            recorded_passes.push(RecordedGpuPass {
+                                label: label.clone(),
+                                group,
+                                member_passes: members,
+                                work_kind: crate::profiler::GpuWorkKind::Compute,
+                                begin_query: b,
+                                end_query: e,
+                            });
+                            Some(wgpu::ComputePassTimestampWrites {
+                                query_set: qs,
+                                beginning_of_pass_write_index: Some(b),
+                                end_of_pass_write_index: Some(e),
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    #[cfg(not(feature = "profiler"))]
+                    let ts = None;
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some(label),
-                        timestamp_writes: None,
+                        timestamp_writes: ts,
                     });
                     for command in commands {
                         match command {
@@ -1311,6 +1689,10 @@ impl WgpuDevice {
                                 &[],
                             ),
                             gpu::ComputeCommand::Dispatch([x, y, z]) => {
+                                #[cfg(feature = "profiler")]
+                                {
+                                    counts.dispatches = counts.dispatches.saturating_add(1);
+                                }
                                 pass.dispatch_workgroups(*x, *y, *z)
                             }
                         }
@@ -1404,18 +1786,123 @@ impl WgpuDevice {
 impl gpu::Queue for WgpuDevice {
     fn submit(&self, batch: Vec<gpu::CommandBuffer>) -> Result<gpu::SubmissionId> {
         self.check()?;
+        #[cfg(feature = "profiler")]
+        let (
+            counts,
+            profile_frame_id,
+            slot_idx,
+            next_query,
+            recorded_passes,
+            total_passes,
+            commands,
+        ) = {
+            crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::Encode");
+            let mut counts = crate::profiler::RenderingFrameCounts::default();
+            let profile_frame_id = batch.iter().find_map(|cb| cb.profile_frame_id());
+            let mut next_query = 0_u32;
+            let mut recorded_passes = Vec::new();
+            let mut total_passes = 0_u32;
+            let gp = self.gpu_profiler.borrow();
+            let slot_idx = if gp.timestamp_query && profile_frame_id.is_some() {
+                gp.acquire_idle_slot()
+            } else {
+                None
+            };
+            let query_set = slot_idx.map(|i| &gp.slots[i].query_set);
+            let mut commands: Vec<_> = batch
+                .into_iter()
+                .map(|cb| {
+                    self.encode(
+                        cb,
+                        query_set,
+                        &mut next_query,
+                        &mut recorded_passes,
+                        &mut total_passes,
+                        &mut counts,
+                    )
+                })
+                .collect::<Result<_>>()?;
+            if let Some(idx) = slot_idx
+                && next_query >= 2
+            {
+                let slot = &gp.slots[idx];
+                let mut resolve_enc =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("FalxGpuProfResolve"),
+                        });
+                resolve_enc.resolve_query_set(&slot.query_set, 0..next_query, &slot.resolve_buf, 0);
+                resolve_enc.copy_buffer_to_buffer(
+                    &slot.resolve_buf,
+                    0,
+                    &slot.staging_buf,
+                    0,
+                    u64::from(next_query) * 8,
+                );
+                commands.push(resolve_enc.finish());
+            }
+            (
+                counts,
+                profile_frame_id,
+                slot_idx,
+                next_query,
+                recorded_passes,
+                total_passes,
+                commands,
+            )
+        };
+        #[cfg(not(feature = "profiler"))]
         let commands: Vec<_> = batch
             .into_iter()
             .map(|commands| self.encode(commands))
             .collect::<Result<_>>()?;
+
         let serial = self
             .timeline
             .last
             .get()
             .checked_add(1)
             .ok_or_else(|| error("GPU submission timeline exhausted"))?;
-        let index = self.queue.submit(commands);
+        let index = {
+            crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::Submit");
+            self.queue.submit(commands)
+        };
         self.timeline.last.set(serial);
+        #[cfg(feature = "profiler")]
+        {
+            let mut gp = self.gpu_profiler.borrow_mut();
+            gp.last_counts = counts;
+            let has_query = if let (Some(idx), Some(fid)) = (slot_idx, profile_frame_id)
+                && next_query >= 2
+            {
+                let byte_len = u64::from(next_query) * 8;
+                let mapped = Arc::new(Mutex::new(None));
+                let mapped_cb = Arc::clone(&mapped);
+                let slot = &mut gp.slots[idx];
+                slot.staging_buf
+                    .slice(..byte_len)
+                    .map_async(wgpu::MapMode::Read, move |res| {
+                        *mapped_cb.lock().unwrap() = Some(res);
+                    });
+                slot.in_flight = Some(InFlightGpuQuery {
+                    session_id: crate::profiler::active_session_id(),
+                    frame_id: fid,
+                    submission_id: serial,
+                    cpu_submit_ns: crate::profiler::now_ns(),
+                    query_count: next_query,
+                    total_passes,
+                    passes: recorded_passes,
+                    mapped,
+                });
+                true
+            } else {
+                false
+            };
+            gp.last_has_gpu_query = has_query;
+            if let Some(fid) = profile_frame_id {
+                crate::profiler::record_rendering_frame_counts(fid, counts);
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let completed = self.timeline.signal.completed.load(Ordering::Acquire);

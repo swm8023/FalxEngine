@@ -231,6 +231,8 @@ impl Application {
     }
 
     pub fn game(&mut self, dt: f32) -> Result<Vec<(SceneDelta, Vec<RenderCamera>)>> {
+        crate::profile_set_frame!(self.number);
+        crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::Tick", self.number);
         ensure(dt.is_finite() && dt >= 0., "invalid frame interval")?;
         let mut extracted = Vec::new();
         let active = self.active_world;
@@ -240,9 +242,15 @@ impl Application {
             {
                 continue;
             }
-            w.update(&self.assets, dt);
-            w.validate()?;
-            let delta = extract_world_delta(w, &self.assets);
+            {
+                crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::WorldUpdate", self.number);
+                w.update(&self.assets, dt);
+                w.validate()?;
+            }
+            let delta = {
+                crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::SceneSync", self.number);
+                extract_world_delta(w, &self.assets)
+            };
             let mut cameras = Vec::new();
             for v in &w.views {
                 ensure(

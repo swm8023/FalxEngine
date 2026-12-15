@@ -227,6 +227,10 @@ impl PbrRenderer {
             frame
         };
 
+        #[cfg(feature = "profiler")]
+        device.poll_profiler_gpu();
+        crate::profile_set_frame!(frame.number);
+        crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::PbrDraw", frame.number);
         let Some(slot_idx) = self.acquire_slot(device)? else {
             return Ok(false);
         };
@@ -242,7 +246,10 @@ impl PbrRenderer {
             None
         };
 
-        let mut features = self.prewarm(device, shaders, frame, present_format)?;
+        let mut features = {
+            crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::Prewarm", frame.number);
+            self.prewarm(device, shaders, frame, present_format)?
+        };
         self.last_prewarmed = true;
 
         let acquired = if let Some(target) = present_target {
@@ -392,23 +399,31 @@ impl PbrRenderer {
                     // Explicit ViewPrepare stage (linear, no hidden cross-feature mutations):
                     // 1. Post plan, TAA jitter, and keyed cross-frame history import
                     if let Some(plan) = post_plan {
+                        crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewPrepare::Post");
                         post::prepare_view(g, &mut view_ctx, &mut scene, plan, prev_post_state)?;
                     }
                     // 2. Planar mirror / lens capture culling & transient RG handles
                     if enable_planar {
+                        crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewPrepare::Planar");
                         planar::prepare_view_captures(g, &mut view_ctx, &mut scene, &queued.lenses);
                     }
                     // 3. Unified draw collection across primary, prepass, shadow, and planar captures
-                    forward::prepare_all_view_draws(
-                        g,
-                        &mut view_ctx,
-                        &queued.meshes,
-                        &mut features.forward_keys,
-                        prev_post_state,
-                        scene.reuse_depth,
-                    )?;
+                    {
+                        crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewPrepare::DrawCollection");
+                        forward::prepare_all_view_draws(
+                            g,
+                            &mut view_ctx,
+                            &queued.meshes,
+                            &mut features.forward_keys,
+                            prev_post_state,
+                            scene.reuse_depth,
+                        )?;
+                    }
 
-                    recipe.build_view(g, &mut view_ctx, scene, &self.extensions)?;
+                    {
+                        crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewPrepare::BuildGraph");
+                        recipe.build_view(g, &mut view_ctx, scene, &self.extensions)?;
+                    }
                     if let Some(post) = view_ctx.prepared.post {
                         pending_post_states.insert(pass.view_key, post.next);
                     }
@@ -423,6 +438,8 @@ impl PbrRenderer {
                 globals: &frame_globals,
             };
             let mut encoder = device.encoder();
+            #[cfg(feature = "profiler")]
+            encoder.set_profile_frame(frame.number);
             let outputs = graph.compile_and_execute(device, &mut encoder, &mut exec_env)?;
             let cmd = encoder.finish();
             let submission = device.queue().submit(vec![cmd])?;

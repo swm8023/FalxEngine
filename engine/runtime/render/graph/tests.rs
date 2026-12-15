@@ -1007,6 +1007,68 @@ fn snapshot_flxrg001_encodes_decodes_and_skips_when_capture_off() {
     assert!(RgDebugSnapshot::decode_binary(&bytes[..20]).is_err());
 }
 
+#[cfg(feature = "profiler")]
+#[test]
+fn merged_render_pass_attaches_member_names_without_splitting_or_altering_flxrg001() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    cache.set_capture_mode(RgCaptureMode::CaptureNextFrame);
+
+    let mut encoder = device.encoder();
+    encoder.set_profile_frame(77);
+    let mut env = ();
+    {
+        let mut graph = cache.begin_frame::<()>();
+        let out = graph.import_texture(
+            "Backbuffer",
+            None,
+            gfx::TextureView::new(device.id(), "bb"),
+            RgTextureDesc::d2(64, 64, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        let dead = graph.create_texture("DeadTex", RgTextureDesc::d2(16, 16, gfx::Format::Rgba8));
+        graph.with_scope("View_0", |g| {
+            let mut p_dead = g.add_raster_pass("CulledPass");
+            p_dead.use_color_target(0, dead, AttachmentAccess::WriteClear([0.0; 4]));
+            p_dead.execute(|_| Ok(()));
+
+            let mut p1 = g.add_raster_pass("ForwardOpaque");
+            p1.use_color_target(0, out, AttachmentAccess::WriteClear([0.0; 4]));
+            p1.execute(|_| Ok(()));
+
+            let mut p2 = g.add_raster_pass("Skybox");
+            p2.use_color_target(0, out, AttachmentAccess::ReadModifyWrite);
+            p2.execute(|_| Ok(()));
+        });
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+    }
+
+    let cb = encoder.finish();
+    assert_eq!(cb.profile_frame_id(), Some(77));
+    let cmds = cb.into_commands(device.id()).unwrap();
+    assert_eq!(cmds.len(), 1, "merged passes must remain a single RHI RenderPass");
+    let gpu::Command::Render {
+        label,
+        profile_meta,
+        ..
+    } = &cmds[0]
+    else {
+        panic!("expected merged Render command");
+    };
+    assert_eq!(label, "ForwardOpaque+1passes");
+    let meta = profile_meta.as_ref().expect("merged pass must attach profile_meta");
+    assert_eq!(meta.group, "View_0");
+    assert_eq!(meta.member_passes, vec!["ForwardOpaque", "Skybox"]);
+
+    // Verify FLXRG001 snapshot remains bit-compatible with gpu_time_ms == None.
+    let snap = RgDebugSnapshot::decode_binary(cache.last_snapshot_bytes().unwrap()).unwrap();
+    assert!(snap.passes.iter().all(|p| p.gpu_time_ms.is_none()));
+    assert!(snap.passes.iter().any(|p| p.name == "CulledPass" && p.is_culled));
+}
+
 #[test]
 fn strict_validation_rejects_cross_pass_token_and_same_pass_conflict_and_immediate_mode_matches() {
     let device = FakeDevice::default_wgpu_like();
