@@ -1,3 +1,4 @@
+import { openEmbedded, resetMotion } from "./motion";
 import { create } from "zustand";
 import type { EngineBridge } from "./engineBridge";
 import {
@@ -23,7 +24,6 @@ interface EditorStoreState {
   tabs: EditorTab[];
   activeTabId: string;
   materialPreviewShape: "sphere" | "cube";
-  modelPreviewAnimUid: string;
 
   currentFolder: string;
   emptyFolders: string[];
@@ -40,7 +40,6 @@ interface EditorStoreState {
   activateTab: (id: string) => void;
   closeTab: (id: string) => void;
   setMaterialPreviewShape: (shape: "sphere" | "cube") => void;
-  setModelPreviewAnimUid: (animUid: string) => void;
 
   setCurrentFolder: (folder: string) => void;
   addEmptyFolder: (folder: string) => void;
@@ -84,7 +83,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   tabs: [MAIN_SCENE_TAB],
   activeTabId: "scene",
   materialPreviewShape: "sphere",
-  modelPreviewAnimUid: "",
 
   currentFolder: "/assets",
   emptyFolders: [],
@@ -130,6 +128,21 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   openAssetTab: (asset) => {
     const bridge = get().bridge;
     if (!bridge) return;
+    const embedded = asset.subName && (asset.kind === "AnimationClip" || asset.kind === "Mesh");
+    const owner = embedded && get().snapshot.assets.find(
+      (a) => a.kind === "Mesh" && !a.subName && a.sourceFile === asset.sourceFile
+    );
+    if (owner) {
+      if (get().activeTabId !== "model:" + owner.uid) get().openAssetTab(owner);
+      openEmbedded(asset.kind === "Mesh" ? asset.uid : "", asset.kind === "AnimationClip" ? asset.uid : "");
+      set({ selectedAssetUid: asset.uid });
+      return;
+    }
+    if (asset.kind === "Mesh" && get().activeTabId === "model:" + asset.uid) {
+      openEmbedded("", "");
+      set({ selectedAssetUid: asset.uid });
+      return;
+    }
     if (asset.kind === "Scene") {
       try {
         bridge.switchScene(asset.uid);
@@ -174,7 +187,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   activateTab: (id) => {
     const s = get();
     const tab = s.tabs.find((t) => t.id === id) || MAIN_SCENE_TAB;
-    set({ activeTabId: tab.id, modelPreviewAnimUid: "" });
+    if (tab.kind === "model" && s.activeTabId === id) return;
+    resetMotion(tab.kind === "model" ? tab.uid : "");
+    set({ activeTabId: tab.id });
     const bridge = s.bridge;
     if (!bridge) return;
     try {
@@ -204,19 +219,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     if (tab?.kind === "material" && s.bridge) {
       try {
         s.bridge.activatePreview("material", tab.uid, shape, "");
-      } catch (err) {
-        useConsoleStore.getState().push((err as Error).message, "error");
-      }
-    }
-  },
-
-  setModelPreviewAnimUid: (animUid) => {
-    set({ modelPreviewAnimUid: animUid });
-    const s = get();
-    const tab = s.tabs.find((t) => t.id === s.activeTabId);
-    if (tab?.kind === "model" && s.bridge) {
-      try {
-        s.bridge.activatePreview("model", tab.uid, "sphere", animUid);
       } catch (err) {
         useConsoleStore.getState().push((err as Error).message, "error");
       }

@@ -63,6 +63,7 @@ pub struct ModelSlotInfo {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelInspection {
+    pub binding_error: Option<String>,
     pub active_variant: Option<usize>,
     pub uid: AssetUid,
     pub package_path: String,
@@ -648,6 +649,7 @@ pub fn model_inspection(
         .collect();
 
     ModelInspection {
+        binding_error: mesh.binding.as_ref().and_then(|b| b.rig.diagnostic.clone()),
         active_variant: model_meta.active_variant,
         info,
         uid: rec.uid,

@@ -1,3 +1,5 @@
+import { useMotion } from "@/core/motion";
+import { MotionInspector } from "./MotionPreview";
 import { PbrControls, defaultPbr } from "./PbrControls";
 import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/Icon";
@@ -339,7 +341,6 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
   const { bridge, snapshot, stateVersion, syncFromBridge } = useEditorStore();
   const pushLog = useConsoleStore((s) => s.push);
   const [info, setInfo] = useState<ModelInspection | null>(null);
-  const [query, setQuery] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -384,38 +385,8 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
         </div>
       </div>
 
-      {skins.length > 0 && (
-        <PropCard title="骨骼与蒙皮" badge={skins.length + " 组"}>
-          <div className="model-note">仅展示导入信息，当前预览为静态网格。</div>
-          {skins.map((skin, i) => (
-            <div key={i} className="skin-info">
-              <strong>{skin.name}</strong>
-              <div>绑定网格　{skin.meshes.join("、") || "无"}</div>
-              <div>带权重图元　{skin.weighted_primitives}　逆绑定矩阵　{skin.inverse_bind_matrices ? "有" : "无"}</div>
-              <details>
-                <summary>关节列表 · {skin.joints.length}</summary>
-                <ol start={0} className="model-list">{skin.joints.map((joint, id) =>
-                  <li key={id}>{joint}</li>)}</ol>
-              </details>
-            </div>
-          ))}
-        </PropCard>
-      )}
-
-      {clips.length > 0 && (
-        <PropCard title="动作" badge={clips.length + " 段"}>
-          <input type="search" aria-label="搜索动作" placeholder="搜索动作名称" value={query}
-            onChange={(e) => setQuery(e.target.value)} />
-          <div className="model-list" id="model-clips">
-            {clips.map((clip, i) => clip.name.toLowerCase().includes(query.trim().toLowerCase()) && (
-              <div className="model-clip" key={i}>
-                <strong>{clip.name}</strong><span>{clip.duration.toFixed(2)} s</span>
-                <small>{clip.tracks} 条轨道 · {clip.keyframes} 个关键帧</small>
-              </div>
-            ))}
-          </div>
-        </PropCard>
-      )}
+      {(skins.length>0 || clips.length>0 || assets.filter(a=>a.kind==="Mesh").length>1) &&
+        <MotionInspector model={info} />}
 
       <PropCard title="材质槽重定向 (.meta)" badge={`${info.material_slots.length} slots`}>
         {!!info.info?.variants?.length && <>
@@ -771,6 +742,8 @@ export const InspectorPanel: React.FC = () => {
   const pushLog = useConsoleStore((s) => s.push);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
+  // A solo mesh keeps the owner playback session, but its slots belong to the child UID.
+  const modelUid = useMotion((s) => s.solo) || activeTab.uid;
   const entities = snapshot.scene?.entities || [];
   const entity = entities.find((e) => e.id === selectedEntityId) || null;
   const asset = snapshot.assets.find((a) => a.uid === selectedAssetUid) || null;
@@ -823,7 +796,7 @@ export const InspectorPanel: React.FC = () => {
             </PropCard>
           ) : <MaterialInspectorSection key={activeTab.uid} uid={activeTab.uid} />
         ) : activeTab.kind === "model" ? (
-          <ModelInspectorSection key={activeTab.uid} uid={activeTab.uid} />
+          <ModelInspectorSection key={modelUid} uid={modelUid} />
         ) : activeTab.kind === "texture" ? (
           <TextureMetaInspectorSection key={activeTab.uid} uid={activeTab.uid} />
         ) : entity ? (

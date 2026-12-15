@@ -273,6 +273,7 @@ export interface ModelSlotInfo {
 }
 
 export interface ModelInspection {
+  binding_error?: string | null;
   active_variant?: number | null;
   info?: {
     variants?: string[];

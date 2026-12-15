@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 已实现的小型场景架构、项目级后处理与后续短中长期目标。
+> 摘要：本页记录 FalxEngine 已实现的小型场景架构、项目级后处理、骨骼动画资产预览与后续短中长期目标。
 
 # 实施阶段
 
@@ -20,10 +20,14 @@
 
 编辑器、Web 播放器和 Windows 播放器共用[项目渲染设置](architecture.md#项目级后处理)。支持 TAA、GTAO、手动和自动曝光、Bloom、景深、运动模糊、镜头光晕、暗角、色差、白平衡、全局调色、胶片颗粒和锐化。旧工程默认沿用四个基础通道。Android Vulkan 读取并保留配置，沿用基础通道，真机验收待完成。范围和平台要求见[后处理系统 V1](../../scope/2026-12-12-post-processing.md)。
 
+## 骨骼动画资产预览
+
+Web 编辑器可在独立的[模型预览世界](architecture.md#模型预览中的骨骼动画)中通过 GPU 蒙皮播放 GLB 动作。支持检查骨骼和挂件、筛选并连续播放片段，以及对照原地动作和实际位移。操作与缓存规则见[模型资源加载](asset-loading.md#glb-与-gltf-模型)。
+
 ## 后续目标
 
 - **短期**：完善透明/半透明混合排序、阴影级联（CSM）与多光源阴影、编辑器 Gizmo 与场景拾取交互、增量资源包热更工具链；在 Windows/Android 实机继续扩展设备与驱动兼容矩阵。
-- **中期**：引入玩法脚本运行时（承接根目录 `scripts/`）、骨骼蒙皮动画、基础物理与音频子系统、iOS Metal 宿主与 Xcode 打包、macOS 原生桌面支持、原生端多线程并行命令录制。
+- **中期**：引入玩法脚本运行时（承接根目录 `scripts/`）、场景中的骨骼网格渲染组件与动画播放、基础物理与音频子系统、iOS Metal 宿主与 Xcode 打包、macOS 原生桌面支持、原生端多线程并行命令录制。
 - **长期**：探索 GPU 驱动渲染（Indirect Draw / Meshlet）、遮挡剔除、细粒度纹理/几何流送与虚拟几何方案。
 
 详细设计约束与阶段验收参见设计规格。[VFS/Cook/异步流式架构](../../scope/2026-12-14-vfs-cook-async-streaming.md) · [小型场景架构](../../scope/2026-12-10-small-scene-architecture.md) · [总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)

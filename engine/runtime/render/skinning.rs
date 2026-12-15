@@ -70,6 +70,13 @@ pub(crate) struct Dispatch {
     buffers: [(gfx::Buffer, u64); 4],
 }
 impl SkinCache {
+    pub(crate) fn warm(&mut self, device: &dyn gpu::Device, shaders: PbrShaders<'_>) -> Result<()> {
+        if self.program.is_none() {
+            self.program = Some(Program::new(device, shaders)?);
+        }
+        Ok(())
+    }
+
     pub fn begin(&mut self) {
         self.instances.retain(|_, v| std::mem::take(&mut v.used));
     }
@@ -82,7 +89,7 @@ impl SkinCache {
         mesh: &GpuMesh,
         pose: &SkinPose,
     ) -> Result<(SharedGpuMesh, Dispatch)> {
-        let (weights, limit) = mesh
+        let (weights, limit, weight_bytes) = mesh
             .weights
             .as_ref()
             .ok_or_else(|| Error("missing skin weights".into()))?;
@@ -90,9 +97,7 @@ impl SkinCache {
             pose.0.len() > *limit && pose.0.iter().all(|m| m.is_finite()),
             "invalid skin palette",
         )?;
-        if self.program.is_none() {
-            self.program = Some(Program::new(device, shaders)?);
-        }
+        self.warm(device, shaders)?;
         let program = self.program.as_ref().unwrap();
         let count = pose.0.len();
         if self
@@ -138,13 +143,12 @@ impl SkinCache {
             .flat_map(f32::to_le_bytes)
             .collect();
         device.upload_buffer(&instance.palette, 0, &bytes)?;
-        let vertices = mesh.vertex_bytes / MeshVertex::STRIDE as u64;
         let dispatch = Dispatch {
             pipeline: program.pipeline.clone(),
             group: instance.group.clone(),
             buffers: [
                 (mesh.vertex_buffer.clone(), mesh.vertex_bytes),
-                (weights.clone(), vertices * 32),
+                (weights.clone(), *weight_bytes),
                 (instance.palette.clone(), count as u64 * 64),
                 (instance.output.clone(), mesh.vertex_bytes),
             ],

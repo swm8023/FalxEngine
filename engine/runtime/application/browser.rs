@@ -104,6 +104,12 @@ impl BrowserState {
         self.pbr.reset_shaders();
     }
 
+    /// Check the program before replacing the working static preview world.
+    pub fn warm_skinning(&mut self) -> Result<()> {
+        let device = self.device.as_ref().ok_or_else(|| Error("WebGPU unavailable".into()))?;
+        self.pbr.warm_skinning(device, PbrShaders::web(&self.pbr_shaders))
+    }
+
     pub fn pso_warm(&self) -> bool {
         self.pbr.last_frame_prewarmed()
     }

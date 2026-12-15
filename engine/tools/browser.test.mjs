@@ -97,6 +97,10 @@ async function gltfMaterialFixture() {
       } },
   ];
   doc.extensionsUsed = ["KHR_materials_variants", "KHR_texture_transform", ...doc.materials.flatMap(m => Object.keys(m.extensions))];
+  return encodeGlb(doc,blob);
+}
+
+function encodeGlb(doc,blob){
   const json = Buffer.from(JSON.stringify(doc));
   const padded = Buffer.concat([json, Buffer.alloc((4 - json.length % 4) % 4, 32)]);
   const header = Buffer.alloc(20);
@@ -134,6 +138,12 @@ test("GLB layered material variants render and survive extraction, editing and r
     await el('[data-folder="/assets/models"]').click();
     const model = el('[data-package-path="/assets/models/layers"]');
     await model.dblclick();
+    // Isolate the tested surface. The other two sample meshes overlap the glass at the origin.
+    await el("#motion-controls[data-ready=true]").waitFor();
+    await model.locator(".cb-disclosure").click();
+    await el('[data-package-path="/assets/models/layers.pedestal"]').dblclick();
+    await el("#motion-controls").getByText("完整模型").waitFor();
+    await el(".ins-hero-main strong").filter({hasText:"pedestal"}).waitFor();
     const choice = el("#me-variant");
     await choice.waitFor();
     const snapshot = async (id, material) => {
@@ -754,3 +764,307 @@ test("migrated examples/pbr renders on standalone Web server and DX12", { timeou
     assert.match(log, /PBR required PSOs warmed: true/);
   }
 });
+
+
+test(
+  "Pioneer GLB skeletal animation preview",
+  { skip: !process.env.FALX_PIONEER, timeout: 360000 },
+  async () => {
+    await mkdir("build/verification", { recursive: true });
+    const root = await mkdtemp("build/verification/pioneer-");
+    console.log("Pioneer evidence", resolve(root));
+    const projectDir = resolve(root, "small-scene");
+    await copyFreshProject("examples/small-scene", projectDir);
+    const source = resolve(projectDir, "assets/models/Pioneer.glb");
+    await cp(process.env.FALX_PIONEER, source);
+    const server = await start(buildCli(), [
+      "serve",
+      "--project",
+      projectDir,
+      "--port",
+      "0",
+      "--host",
+      "127.0.0.1",
+    ]);
+    let browser;
+    try {
+      browser = await chromium.launch({
+        channel: process.env.FALX_BROWSER_CHANNEL || "msedge",
+        headless: true,
+      });
+      const page = await browser.newPage({ viewport: { width: 1740, height: 1120 } });
+      const errors = [],
+        urls = [];
+      page.on("request", (r) => urls.push(r.url()));
+      page.on("pageerror", (e) => {
+        errors.push(e.message);
+        console.log(e.message);
+      });
+      page.on("console", (m) => {
+        if (m.type() === "error" || /validation error/i.test(m.text())) {
+          errors.push(m.text());
+          console.log(m.text().slice(0, 500));
+        }
+      });
+      const el = (s) => page.locator(s);
+      await page.goto(server.base);
+      await el("#loading").waitFor({ state: "hidden" });
+      await el('[data-folder="/assets/models"]').click();
+      await el('[data-package-path="/assets/models/Pioneer"]').dblclick();
+      try {
+        await el("#model-clips .model-clip").first().waitFor();
+        assert.equal(await el("#model-clips .model-clip").count(), 187);
+        const controls = el("#motion-controls");
+        await el("#motion-controls[data-ready=true]").waitFor({ timeout: 20000 });
+        await page.waitForFunction(
+          () => document.querySelector("#viewport")?.dataset.assetsSettled === "true"
+        );
+        const screen = async (name) => {
+          await page.evaluate(
+            () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+          );
+          return page.screenshot({ path: resolve(root, name + ".png") });
+        };
+        const clips = el("#model-clips .model-clip");
+        const clipIds = await clips.evaluateAll((rows) => rows.map((row) => row.dataset.uid));
+        const fetched = () => new Set(urls.filter((url) => clipIds.some((uid) => url.includes(uid))));
+        assert.equal(fetched().size, 0);
+        const meta = await readFile(source + ".meta");
+        const search = page.getByLabel("搜索动作");
+        const mode = page.getByLabel("播放模式");
+        const click = (name) => page.getByRole("button", { name, exact: true }).click();
+        const selected = (name) =>
+          page.waitForFunction((n) => document.querySelector("#current-motion")?.textContent === n, name, {
+            timeout: 8000,
+          });
+        const setTime = async (f) => {
+          await page.getByLabel("时间轴").evaluate((el, f) => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(
+              el,
+              String(+el.max * f)
+            );
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+          }, f);
+          await page.waitForFunction(
+            () => document.querySelector("#motion-controls")?.dataset.playing === "false"
+          );
+        };
+        const offset = async () =>
+          Math.hypot(...(await controls.getAttribute("data-offset")).split(",").map(Number));
+        const display = page.getByLabel("骨骼显示");
+        await screen("rest");
+        await search.fill("Walk");
+        assert.equal(await clips.count(), 64);
+        await clips.first().click();
+        await selected("Walk_F");
+        await click("暂停");
+        await click("停止");
+        await click("下一步");
+        assert.ok(+(await page.getByLabel("时间轴").inputValue()) > 0);
+        await click("上一步");
+        assert.equal(+(await page.getByLabel("时间轴").inputValue()), 0);
+        await page.getByLabel("速度").selectOption("2");
+        await mode.selectOption("order");
+        await click("播放");
+        await selected("RM_Walk_F");
+        await click("暂停");
+        await setTime(0.75);
+        await display.selectOption("both");
+        await el(".motion-overlay circle").first().waitFor();
+        assert.equal(await el(".motion-overlay circle").count(), 50);
+        await screen("walk");
+        assert.ok((await offset()) < 0.001);
+        await page.getByLabel("Root Motion").check();
+        await page.getByLabel("跟随", { exact: true }).check();
+        await screen("motion");
+        assert.ok((await offset()) > 0.7);
+        await page.getByLabel("Root Motion").uncheck();
+        await el('.motion-overlay circle[data-joint="33"]').dispatchEvent("click");
+        await el('#joint-tree [data-joint="33"][aria-pressed=true]').waitFor();
+        await page.getByLabel("搜索骨骼").fill("Chest");
+        await el('#joint-tree [data-joint="38"]').click();
+        assert.equal(await el('.motion-overlay circle[data-joint="38"]').getAttribute("r"), "6");
+        assert.equal(await el(".motion-trs code").count(), 10);
+        await screen("joint");
+        await display.selectOption("bones");
+        await screen("skeleton");
+        await display.selectOption("mesh");
+        await click("部件 4");
+        await el(".motion-inspector label input").first().uncheck();
+        await screen("attachments");
+        await click("显示完整模型");
+        await click("动作 64");
+        await search.fill("not-a-clip");
+        assert.ok(await el("#motion-play").isDisabled());
+        await search.fill("");
+        assert.equal(await clips.count(), 187);
+        await search.fill("RM_Walk_F");
+        const firstName = await clips.first().locator("strong").innerText();
+        const lastName = await clips.last().locator("strong").innerText();
+        await mode.selectOption("all");
+        await clips.last().click();
+        await selected(lastName);
+        await selected(firstName);
+        await mode.selectOption("once");
+        await page.waitForFunction(
+          () => document.querySelector("#motion-controls").dataset.playing === "false"
+        );
+        await mode.selectOption("repeat");
+        await click("播放");
+        await page.waitForFunction(
+          () => Number(document.querySelector('input[aria-label="时间轴"]').value) > 0.5
+        );
+        await page.waitForFunction(
+          () => Number(document.querySelector('input[aria-label="时间轴"]').value) < 0.4
+        );
+        await selected(firstName);
+        await click("停止");
+        await click("恢复绑定姿态");
+        await selected("绑定姿态");
+        assert.ok(fetched().size < 10);
+        // Reopen a clip from the collection and keep the paused pose while isolating a child mesh.
+        await el('[data-package-path="/assets/models/Pioneer"] .cb-disclosure').click();
+        await el(".cb-clip-group").click();
+        await el('.asset-card[data-uid="' + clipIds[2] + '"]').dblclick();
+        await selected("Walk_F");
+        await click("暂停");
+        await setTime(0.42);
+        const at = await page.getByLabel("时间轴").inputValue();
+        await el('.asset-card.cb-child[data-kind="Mesh"]').first().dblclick();
+        await el("#motion-controls button").filter({ hasText: "完整模型" }).click();
+        assert.equal(await page.getByLabel("时间轴").inputValue(), at);
+        await selected("Walk_F");
+        await search.fill("Run_F");
+        await clips.first().click();
+        await clips.nth(1).click();
+        await selected(await clips.nth(1).locator("strong").innerText());
+        await click("暂停");
+        await page.waitForFunction(
+          () => document.querySelector("#viewport")?.dataset.assetsSettled === "true"
+        );
+        await selected(await clips.nth(1).locator("strong").innerText());
+        assert.deepEqual(await readFile(source + ".meta"), meta);
+        assert.deepEqual(await readFile(source), await readFile(process.env.FALX_PIONEER));
+      } finally {
+        await page.screenshot({ path: resolve(root, "opened.png") });
+      }
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser?.close();
+      server.process.kill();
+    }
+  }
+);
+
+// Two primitives share a rig. The attachment and the joint deliberately have the same name.
+async function rigFixture(invalidJoint = false, rest = false) {
+  const file = await readFile("examples/small-scene/assets/models/pavilion.glb");
+  const len = file.readUInt32LE(12);
+  const doc = JSON.parse(file.subarray(20, 20 + len));
+  let data = file.subarray(28 + len);
+  const append = (bytes, type, count, componentType, normalized = false) => {
+    const bufferView =
+      doc.bufferViews.push({ buffer: 0, byteOffset: data.length, byteLength: bytes.length }) - 1;
+    data = Buffer.concat([data, bytes]);
+    return doc.accessors.push({ bufferView, count, type, componentType, normalized }) - 1;
+  };
+  for (const mesh of doc.meshes.slice(0, 2)) {
+    const a = mesh.primitives[0].attributes;
+    const count = doc.accessors[a.POSITION].count;
+    const weights = Buffer.alloc(count * 4);
+    for (let i = 0; i < count; ++i) weights[4 * i] = 255;
+    a.JOINTS_0 = append(Buffer.alloc(count * 4, invalidJoint ? 2 : 0), "VEC4", count, 5121);
+    a.WEIGHTS_0 = append(weights, "VEC4", count, 5121, true);
+    a.JOINTS_1 = a.JOINTS_0;
+    a.WEIGHTS_1 = append(Buffer.alloc(count * 4), "VEC4", count, 5121, true);
+  }
+  doc.buffers[0].byteLength = data.length;
+  doc.scene = 1;
+  doc.scenes = [{ nodes: [4] }, { nodes: [0, 1, 3] }];
+  doc.nodes = [
+    { mesh: 0, skin: 0 },
+    { mesh: 1, skin: 0 },
+    { name: "duplicate", mesh: 2, translation: [2, 0, 0] },
+    { name: "duplicate", children: [2] },
+    { mesh: 2, name: "other scene" },
+  ];
+  doc.skins = [{ joints: [3] }];
+  doc.animations[0].channels[0].target.node = 3;
+  doc.animations.push({
+    name: "invalid",
+    channels: [{ sampler: 0, target: { node: 99, path: "rotation" } }],
+    samplers: doc.animations[0].samplers,
+  });
+  if (rest) doc.animations = [];
+  return encodeGlb(doc, data);
+}
+
+test(
+  "GLB preview uses the selected scene and recovers from broken rigs and clips",
+  { timeout: 160000 },
+  async () => {
+    await mkdir("build/verification", { recursive: true });
+    const root = await mkdtemp("build/verification/rig-");
+    const projectDir = resolve(root, "small-scene");
+    await copyFreshProject("examples/small-scene", projectDir);
+    for (const model of ["Good", "Broken", "Rest"]) {
+      await writeFile(
+        resolve(projectDir, "assets/models/" + model + ".glb"),
+        await rigFixture(model === "Broken", model === "Rest")
+      );
+    }
+    const server = await start(buildCli(), [
+      "serve",
+      "--project",
+      projectDir,
+      "--port",
+      "0",
+      "--host",
+      "127.0.0.1",
+    ]);
+    let browser;
+    try {
+      browser = await chromium.launch({
+        channel: process.env.FALX_BROWSER_CHANNEL || "msedge",
+        headless: true,
+      });
+      const page = await browser.newPage({ viewport: { width: 1640, height: 1080 } });
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(e.message));
+      const el = (s) => page.locator(s);
+      const model = (name) => el('[data-package-path="/assets/models/' + name + '"]');
+      await page.goto(server.base);
+      await el("#loading").waitFor({ state: "hidden" });
+      await el('[data-folder="/assets/models"]').click();
+      await model("Rest").dblclick();
+      await el("#motion-controls[data-ready=true]").waitFor();
+      assert.equal(await el("#motion-play").count(), 0);
+      await page.getByLabel("骨骼显示").selectOption("bones");
+      await el(".motion-overlay circle").waitFor();
+      await model("Broken").dblclick();
+      await el("#motion-controls [role=alert]").waitFor();
+      assert.match(await el("#motion-controls").innerText(), /joints/);
+      await model("Good").dblclick();
+      await el("#motion-controls[data-ready=true]").waitFor();
+      await page.getByRole("button", { name: "部件 3", exact: true }).click();
+      assert.equal(await el(".motion-inspector label input").count(), 3);
+      await page.getByRole("button", { name: "动作 2", exact: true }).click();
+      const clips = el(".model-clip");
+      await clips.last().click();
+      await el("#motion-controls [role=alert]").waitFor();
+      assert.match(await el("#motion-controls").innerText(), /invalid/);
+      await clips.first().click();
+      await page.waitForFunction(
+        () => Number(document.querySelector('input[aria-label="时间轴"]').value) > 0.1
+      );
+      assert.equal(await el("#motion-controls [role=alert]").count(), 0);
+      await page.getByLabel("骨骼显示").selectOption("both");
+      await el(".motion-overlay circle").waitFor();
+      assert.equal(await el(".motion-overlay circle").count(), 1);
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser?.close();
+      server.process.kill();
+    }
+  }
+);

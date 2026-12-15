@@ -423,6 +423,21 @@ export class WasmEngineBridge implements EngineBridge {
   async extractModelSub(modelUid: string, subName: string, folder: string): Promise<string> {
     return this.reqClient().extractModelSub(modelUid, subName, folder);
   }
+  loadPreviewAsset(uid: string) {
+    return this.reqClient().loadPreviewAsset(uid);
+  }
+  openRig(meshes: [number, string][]) {
+    const engine = this.reqEngine();
+    engine.input(JSON.stringify(meshes));
+    engine.call("editor_rig_open");
+    return JSON.parse(engine.decoder.decode(engine.output())) as import("./motion").RigInfo;
+  }
+  sampleRig(request: import("./motion").SampleRequest) {
+    const engine = this.reqEngine();
+    engine.input(JSON.stringify(request));
+    engine.call("editor_rig_sample");
+    return JSON.parse(engine.decoder.decode(engine.output())) as import("./motion").PoseFrame;
+  }
   activatePreview(
     kind: "scene" | "model" | "material",
     uid = "",

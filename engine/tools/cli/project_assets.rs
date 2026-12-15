@@ -251,6 +251,9 @@ pub fn project_shader_library_from_store(
     requests.push(ShaderRequest::new(TONE_MAP));
     requests.push(ShaderRequest::new(POST));
     requests.push(ShaderRequest::new(VELOCITY));
+    if matches!(target, ShaderTarget::Web) {
+        requests.push(ShaderRequest::new("engine/skinning.shader.toml"));
+    }
 
     let mut library = shader_build::build_assets(root, &shader_sources, &requests, target)?;
     library

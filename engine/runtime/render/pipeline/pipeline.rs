@@ -126,7 +126,14 @@ impl PbrRenderer {
     }
 
     #[cfg(target_arch = "wasm32")]
+    pub(crate) fn warm_skinning(&mut self, device: &dyn gpu::Device, shaders: PbrShaders<'_>) -> Result<()> {
+        self.cache.ensure_device(device)?;
+        self.cache.skinning.warm(device, shaders)
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn reset_shaders(&mut self) {
+        self.cache.skinning = Default::default();
         self.frames.clear();
         self.pipelines.clear();
         self.post_states.clear();
@@ -998,6 +1005,17 @@ mod tests {
         );
         assert_eq!(renderer.last_render_pass_group_count(), 6);
         assert!(renderer.last_render_pass_group_count() > normal_rp_count);
+    }
+
+    #[test]
+    fn unavailable_skinning_leaves_static_renderer_usable() {
+        let lib = test_shader_library();
+        let mut dev = FakeDevice::default_wgpu_like();
+        let mut renderer = PbrRenderer::default();
+        let shaders = PbrShaders::web(&lib);
+        assert!(renderer.cache.skinning.warm(&dev, shaders).is_err());
+        let frame = Frame { number: 1, pbr_passes: vec![make_test_pass(1, 300, false, false)] };
+        assert!(renderer.draw(&mut dev, shaders, &frame).unwrap());
     }
 
     #[test]

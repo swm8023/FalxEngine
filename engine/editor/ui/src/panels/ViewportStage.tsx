@@ -1,3 +1,4 @@
+import { MotionViewport } from "./MotionPreview";
 import React, { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "@/core/editorStore";
@@ -37,11 +38,9 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     tabs,
     activeTabId,
     materialPreviewShape,
-    modelPreviewAnimUid,
     activateTab,
     closeTab,
     setMaterialPreviewShape,
-    setModelPreviewAnimUid,
   } = useEditorStore(
     useShallow((s) => ({
       bridge: s.bridge,
@@ -53,11 +52,9 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
       tabs: s.tabs,
       activeTabId: s.activeTabId,
       materialPreviewShape: s.materialPreviewShape,
-      modelPreviewAnimUid: s.modelPreviewAnimUid,
       activateTab: s.activateTab,
       closeTab: s.closeTab,
       setMaterialPreviewShape: s.setMaterialPreviewShape,
-      setModelPreviewAnimUid: s.setModelPreviewAnimUid,
     }))
   );
   const { focusMode, setFocusMode } = useWorkbenchStore();
@@ -75,6 +72,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
       setModelInfo(null);
       return;
     }
+    setModelInfo(null);
     let active = true;
     void bridge
       .inspectModel(activeTab.uid)
@@ -174,24 +172,6 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
                     顶点 {modelInfo.vertex_count} · 三角面 {modelInfo.triangle_count} · 子资产 {modelInfo.sub_assets.length}
                   </div>
                 )}
-                {modelInfo?.info?.skins.length ? (
-                  <div className="vp-pill">静态预览 · {modelInfo.info.skins.length} 组蒙皮 · {modelInfo.info.animations.length} 段动作</div>
-                ) : modelInfo && (
-                  <select
-                    id="me-anim"
-                    className="vp-pill"
-                    style={{ height: 26, padding: "0 8px" }}
-                    value={modelPreviewAnimUid}
-                    onChange={(ev) => setModelPreviewAnimUid(ev.target.value)}
-                  >
-                    <option value="">无动画预览</option>
-                    {modelInfo.animations.map(([name, auid, dur]) => (
-                      <option key={auid} value={auid}>
-                        动画: {name} ({dur.toFixed(1)}s)
-                      </option>
-                    ))}
-                  </select>
-                )}
               </div>
             )}
 
@@ -233,6 +213,9 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
             )}
           </div>
 
+          {activeTab.kind==="model" && modelInfo?.uid===activeTab.uid && bridge && !isMock &&
+            !!(modelInfo.binding_error || modelInfo.info?.skins.length || modelInfo.animations.length || modelInfo.sub_assets.filter(s=>s.kind==="Mesh").length>1) &&
+            <MotionViewport key={activeTab.uid} model={modelInfo} bridge={bridge} />}
           <div className="vp-hud-bl">
             <span>{sceneNavigation
               ? navigating ? `WASD 移动 · Q/E 升降 · 滚轮调速 · ${navigating === "held" ? "松开右键退出" : "Esc 退出"}`
