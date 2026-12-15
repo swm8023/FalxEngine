@@ -8,5 +8,8 @@ license.workspace = true
 name = "falx-web-server"
 path = "web_server.rs"
 
+[features]
+profiler = ["falx-runtime/profiler"]
+
 [dependencies]
 falx-runtime = { path = "../../runtime" }

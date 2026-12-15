@@ -8,6 +8,10 @@ license.workspace = true
 path = "lib.rs"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["profiler"]
+profiler = ["falx-runtime/profiler"]
+
 [dependencies]
 falx-build = { path = "../tools/resource-build" }
 falx-runtime = { path = "../runtime" }

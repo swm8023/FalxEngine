@@ -31,10 +31,10 @@
 
 **Acceptance:** `falx-runtime` 默认关闭 `profiler` 时宏参数零求值、不保留专用标签且无采集状态编译；开启 `profiler` 时支持内置 `CPU`/`GPU`/`Rendering` 与自定义模块注册（`Scope`/`Counter`/`Marker`）、每线程缓冲批量回收、有界队列丢包计数、`FLXPF001` 编解码与尾部 `FLXPFIDX` 随机索引/截断恢复、以及独立轻量 HUD 摘要。
 
-- [ ] **Step 1:** 编写 RED 单元测试（`engine/runtime/profiler/tests.rs`），覆盖关闭 `profiler` 时宏参数带副作用不求值，以及开启 `profiler` 时自定义模块注册、线程嵌套 Scope/提前返回闭合、Counter Set/Add 与缺失值、Marker、有界队列丢包缺口、`FLXPF001` 编码/解码/损坏拒绝/未知扩展块跳过/截断文件恢复与 HUD 帧匹配。
-- [ ] **Step 2:** 在各 crate `Cargo.toml` 添加 `profiler` feature（仅 `falx-editor` 默认开启，其余四端与 `falx-runtime` 默认关闭），实现 `engine/runtime/profiler/{profiler.rs,protocol.rs,collector.rs}` 并挂载到 `engine/runtime/lib.rs`。
-- [ ] **Step 3:** 运行 `cargo test -p falx-runtime --lib profiler`（默认关闭）与 `cargo test -p falx-runtime --features profiler --lib profiler`（开启），验证全部用例通过。
-- [ ] **Step 4:** Git checkpoint via `git-workflow`; record commit hash + subject.
+- [x] **Step 1:** 编写 RED 单元测试（`engine/runtime/profiler/tests.rs`），覆盖关闭 `profiler` 时宏参数带副作用不求值，以及开启 `profiler` 时自定义模块注册、线程嵌套 Scope/提前返回闭合、Counter Set/Add 与缺失值、Marker、有界队列丢包缺口、`FLXPF001` 编码/解码/损坏拒绝/未知扩展块跳过/截断文件恢复与 HUD 帧匹配。
+- [x] **Step 2:** 在各 crate `Cargo.toml` 添加 `profiler` feature（仅 `falx-editor` 默认开启，其余四端与 `falx-runtime` 默认关闭），实现 `engine/runtime/profiler/{profiler.rs,protocol.rs,collector.rs}` 并挂载到 `engine/runtime/lib.rs`。
+- [x] **Step 3:** 运行 `cargo test -p falx-runtime --lib profiler`（默认关闭）与 `cargo test -p falx-runtime --features profiler --lib profiler`（开启），验证全部用例通过。
+- [x] **Step 4:** Git checkpoint via `git-workflow`; record commit hash + subject.
 
 ---
 
