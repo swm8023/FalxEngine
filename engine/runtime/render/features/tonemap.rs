@@ -27,7 +27,8 @@ impl RenderFeature for ToneMapFeature {
             FromBlackboard::<SceneColorRead>::new(),
             move |env: &PipelineExecEnv<'_>| {
                 let pipe = &env.pipelines[&tk];
-                Ok((&pipe.raw, &pipe.layout, &pipe.bindings))
+                let (layout0, bindings0) = pipe.group0()?;
+                Ok((&pipe.raw, layout0, bindings0))
             },
         )
     }

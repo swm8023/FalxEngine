@@ -48,7 +48,7 @@ impl RenderFeature for SkyboxFeature {
                 let bindings = ctx.build_named_bind_group(
                     |env| {
                         let pipe = &env.pipelines[&pipe_key];
-                        Ok((&pipe.layout, &pipe.bindings))
+                        pipe.group0()
                     },
                     |res, _env, binder| {
                         binder.bind_external_buffer("post", &post_uniform);

@@ -27,6 +27,7 @@ use crate::render::graph::{
     RgPassParams, TextureTag,
 };
 use crate::render::pbr::{PbrPass, matrix_bytes};
+use crate::render::scene_draw::PassTag;
 use crate::rhi::{gfx, gpu};
 use std::collections::{BTreeMap, HashMap};
 
@@ -311,6 +312,133 @@ impl<'a> PbrShaders<'a> {
             })
     }
 
+    /// Returns true if `shader_uid` explicitly declares a custom pass matching `role`.
+    pub(crate) fn has_custom_pass(
+        self,
+        shader_uid: crate::fileloader::uid::AssetUid,
+        role: &str,
+    ) -> bool {
+        let Some(name) = self
+            .library
+            .shader_uids
+            .get(&shader_uid.to_canonical())
+            .map(String::as_str)
+        else {
+            return false;
+        };
+        self.library
+            .variants
+            .iter()
+            .any(|v| v.shader == name && v.role == role)
+    }
+
+    /// Unity-style PassTag routing: resolves `pass_tag` on `shader_uid` first, falling back to
+    /// the engine's built-in default pass (`engine/lit.shader.toml`, `engine/shadow.shader.toml`,
+    /// `engine/velocity.shader.toml`) whenever the custom shader omits that pass.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_pass(
+        self,
+        shader_uid: crate::fileloader::uid::AssetUid,
+        pass_tag: PassTag,
+        use_base_color_texture: bool,
+        alpha: AlphaMode,
+        double_sided: bool,
+        reuse_depth: bool,
+        color_format: Option<gfx::Format>,
+    ) -> Result<Option<PipelineKey>> {
+        let requested_name = self
+            .library
+            .shader_uids
+            .get(&shader_uid.to_canonical())
+            .map(String::as_str);
+
+        match pass_tag {
+            PassTag::Forward => {
+                let mut key =
+                    self.forward(shader_uid, use_base_color_texture, alpha, double_sided)?;
+                key.reuse_depth = reuse_depth && key.blend == gfx::Blend::Replace;
+                if let Some(fmt) = color_format {
+                    key.color = Some(fmt);
+                }
+                Ok(Some(key))
+            }
+            PassTag::ShadowDepth | PassTag::ShadowMask | PassTag::PlanarDepth => {
+                let role = match pass_tag {
+                    PassTag::ShadowMask | PassTag::PlanarDepth => "shadow_mask",
+                    PassTag::ShadowDepth if alpha == AlphaMode::Mask => "shadow_mask",
+                    PassTag::ShadowDepth => "shadow_depth",
+                    _ => unreachable!(),
+                };
+                let find = |shader_name: Option<&str>| {
+                    self.library.variants.iter().position(|v| {
+                        v.role == role && shader_name.is_none_or(|name| v.shader == name)
+                    })
+                };
+                let variant = requested_name
+                    .and_then(|name| find(Some(name)))
+                    .or_else(|| find(Some("engine/shadow.shader.toml")))
+                    .or_else(|| find(None));
+                Ok(variant.map(|variant| PipelineKey {
+                    reuse_depth: false,
+                    variant,
+                    color: None,
+                    cull_override: double_sided.then_some(gfx::CullMode::None),
+                    blend: gfx::Blend::Replace,
+                }))
+            }
+            PassTag::PreDepth | PassTag::Velocity => {
+                let role = if pass_tag == PassTag::Velocity {
+                    "velocity"
+                } else {
+                    "pre_depth"
+                };
+                let find = |shader_name: Option<&str>| {
+                    self.library.variants.iter().position(|v| {
+                        v.role == role && shader_name.is_none_or(|name| v.shader == name)
+                    })
+                };
+                let variant = requested_name
+                    .and_then(|name| find(Some(name)))
+                    .or_else(|| find(Some("engine/velocity.shader.toml")))
+                    .or_else(|| find(None));
+                let color = if pass_tag == PassTag::Velocity {
+                    Some(color_format.unwrap_or(gfx::Format::Rgba16Float))
+                } else {
+                    None
+                };
+                Ok(variant.map(|variant| PipelineKey {
+                    reuse_depth: false,
+                    variant,
+                    color,
+                    cull_override: double_sided.then_some(gfx::CullMode::None),
+                    blend: gfx::Blend::Replace,
+                }))
+            }
+            PassTag::Custom(role) => {
+                let find = |shader_name: Option<&str>| {
+                    self.library.variants.iter().position(|v| {
+                        (v.role == role || v.pass == role)
+                            && shader_name.is_none_or(|name| v.shader == name)
+                    })
+                };
+                let variant = requested_name
+                    .and_then(|name| find(Some(name)))
+                    .or_else(|| find(None));
+                Ok(variant.map(|variant| PipelineKey {
+                    reuse_depth,
+                    variant,
+                    color: color_format,
+                    cull_override: double_sided.then_some(gfx::CullMode::None),
+                    blend: match alpha {
+                        AlphaMode::Blend => gfx::Blend::Alpha,
+                        AlphaMode::Additive => gfx::Blend::Additive,
+                        _ => gfx::Blend::Replace,
+                    },
+                }))
+            }
+        }
+    }
+
     pub(crate) fn skybox(self) -> Option<PipelineKey> {
         self.library
             .variants
@@ -391,8 +519,32 @@ pub struct PipelineKey {
 
 pub struct Pipeline {
     pub raw: gfx::GraphicsPipeline,
-    pub layout: gpu::BindGroupLayout,
-    pub bindings: Vec<Binding>,
+    /// Positional BindGroup layouts (`layouts[g]` matches `@group(g)`). Skipped intermediate
+    /// groups (e.g. `@group(1)` in opaque `shadow_depth`) hold an empty layout placeholder.
+    pub layouts: Vec<gpu::BindGroupLayout>,
+    /// Reflected shader bindings partitioned by `@group(g)` index.
+    pub group_bindings: Vec<Vec<Binding>>,
+}
+
+impl Pipeline {
+    pub fn layout(&self, group: usize) -> Option<&gpu::BindGroupLayout> {
+        self.layouts.get(group)
+    }
+
+    pub fn bindings(&self, group: usize) -> &[Binding] {
+        self.group_bindings
+            .get(group)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn group0(&self) -> Result<(&gpu::BindGroupLayout, &[Binding])> {
+        let layout = self
+            .layouts
+            .first()
+            .ok_or_else(|| Error("pipeline missing @group(0) layout".into()))?;
+        Ok((layout, self.bindings(0)))
+    }
 }
 
 pub struct ForwardDraw {
@@ -476,7 +628,7 @@ pub fn record_sky_draw(
     let bindings = ctx.build_named_bind_group(
         |env| {
             let pipe = &env.pipelines[&pipe_key];
-            Ok((&pipe.layout, &pipe.bindings))
+            pipe.group0()
         },
         |_res, _env, binder| {
             binder.bind_external_buffer("sky", &sky.sky_buf);
@@ -517,18 +669,108 @@ pub struct PackedLights {
     pub punctual: Vec<PackedPunctual>,
 }
 
+pub(crate) fn is_geometry_role(role: &str) -> bool {
+    matches!(
+        role,
+        "forward_opaque" | "shadow_depth" | "shadow_mask" | "pre_depth" | "velocity"
+    )
+}
+
+fn validate_geometry_binding_groups(variant: &ShaderVariant) -> Result<()> {
+    if !is_geometry_role(&variant.role) || variant.bindings.is_empty() {
+        return Ok(());
+    }
+    const FORBIDDEN_GROUP0: &[&str] = &[
+        "object",
+        "instance",
+        "material",
+        "surface",
+        "mask",
+        "base_color_texture",
+        "normal_texture",
+        "mr_texture",
+        "occlusion_texture",
+        "emissive_texture",
+        "detail_texture",
+        "base_color_sampler",
+        "layer_texels",
+        "lightmap",
+        "planar_color",
+        "albedo",
+    ];
+    for b in &variant.bindings {
+        if b.group == 0 && FORBIDDEN_GROUP0.contains(&b.name.as_str()) {
+            return Err(Error(format!(
+                "legacy single-group geometry shader '{}' pass '{}' places '{}' in @group(0); \
+                 upgrade shader to the 3-group ABI (@group(0) Pass, @group(1) Material, @group(2) Object)",
+                variant.shader, variant.pass, b.name
+            )));
+        }
+    }
+    let has_group2_object = variant.bindings.iter().any(|b| {
+        b.group == 2 && b.binding == 0 && matches!(b.kind, BindingKind::Uniform)
+    });
+    if !has_group2_object {
+        return Err(Error(format!(
+            "geometry shader '{}' pass '{}' (role '{}') is missing dynamic-offset @group(2) @binding(0) Object uniform",
+            variant.shader, variant.pass, variant.role
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn build_pipeline(
     device: &dyn gpu::Device,
     shaders: PbrShaders<'_>,
     key: PipelineKey,
 ) -> Result<Pipeline> {
+    build_pipeline_with_empty(device, shaders, key, None)
+}
+
+pub(crate) fn build_pipeline_with_empty(
+    device: &dyn gpu::Device,
+    shaders: PbrShaders<'_>,
+    key: PipelineKey,
+    cached_empty_layout: Option<&gpu::BindGroupLayout>,
+) -> Result<Pipeline> {
     let variant = &shaders.library.variants[key.variant];
-    let entries: Vec<_> = variant
+    validate_geometry_binding_groups(variant)?;
+
+    let group_count = variant
         .bindings
         .iter()
-        .map(layout_entry)
-        .collect::<Result<_>>()?;
-    let layout = device.bind_group_layout(&entries)?;
+        .map(|b| b.group as usize + 1)
+        .max()
+        .unwrap_or(1);
+    let mut group_bindings: Vec<Vec<Binding>> = vec![Vec::new(); group_count];
+    for b in &variant.bindings {
+        group_bindings[b.group as usize].push(b.clone());
+    }
+    let mut layouts = Vec::with_capacity(group_count);
+    let mut fallback_empty: Option<gpu::BindGroupLayout> = None;
+    for bindings in &group_bindings {
+        if bindings.is_empty() {
+            if let Some(shared) = cached_empty_layout {
+                layouts.push(shared.clone());
+            } else {
+                let empty = match &fallback_empty {
+                    Some(e) => e.clone(),
+                    None => {
+                        let e = device.bind_group_layout(&[])?;
+                        fallback_empty = Some(e.clone());
+                        e
+                    }
+                };
+                layouts.push(empty);
+            }
+        } else {
+            let entries: Vec<_> = bindings
+                .iter()
+                .map(|b| layout_entry(&variant.role, b))
+                .collect::<Result<_>>()?;
+            layouts.push(device.bind_group_layout(&entries)?);
+        }
+    }
     let vertex = shaders.stage(variant, Stage::Vertex)?;
     let fragment = if variant.stages.iter().any(|s| s.kind == Stage::Fragment) {
         Some(shaders.stage(variant, Stage::Fragment)?)
@@ -636,7 +878,7 @@ pub(crate) fn build_pipeline(
         label: &variant.pass,
         vertex: vertex.as_gpu(),
         fragment: fragment.as_ref().map(StageProgram::as_gpu),
-        layout: std::slice::from_ref(&layout),
+        layout: &layouts,
         vertex_buffers: &vb_layout,
         colors: &colors,
         depth,
@@ -647,12 +889,12 @@ pub(crate) fn build_pipeline(
 
     Ok(Pipeline {
         raw,
-        layout,
-        bindings: variant.bindings.clone(),
+        layouts,
+        group_bindings,
     })
 }
 
-fn layout_entry(binding: &Binding) -> Result<gpu::BindingLayoutEntry> {
+fn layout_entry(role: &str, binding: &Binding) -> Result<gpu::BindingLayoutEntry> {
     let visibility = binding
         .stages
         .iter()
@@ -673,11 +915,15 @@ fn layout_entry(binding: &Binding) -> Result<gpu::BindingLayoutEntry> {
         BindingKind::Sampler => gpu::BindingKind::Sampler,
         BindingKind::ComparisonSampler => gpu::BindingKind::ComparisonSampler,
     };
+    let has_dynamic_offset = is_geometry_role(role)
+        && binding.group == 2
+        && binding.binding == 0
+        && matches!(binding.kind, BindingKind::Uniform);
     Ok(gpu::BindingLayoutEntry {
         binding: binding.binding,
         visibility,
         kind,
-        has_dynamic_offset: false,
+        has_dynamic_offset,
     })
 }
 
@@ -688,8 +934,9 @@ pub(crate) fn bind_by_name(
     textures: &[(&str, &gfx::TextureView)],
     samplers: &[(&str, &gfx::Sampler)],
 ) -> Result<gfx::Bindings> {
-    let mut entries = Vec::with_capacity(pipeline.bindings.len());
-    for b in &pipeline.bindings {
+    let (layout0, bindings0) = pipeline.group0()?;
+    let mut entries = Vec::with_capacity(bindings0.len());
+    for b in bindings0 {
         let resource = match b.kind {
             BindingKind::Uniform | BindingKind::Storage { .. } => {
                 let (_, buf) = buffers
@@ -722,7 +969,7 @@ pub(crate) fn bind_by_name(
             resource,
         });
     }
-    device.bind_group(&pipeline.layout, &entries)
+    device.bind_group(layout0, &entries)
 }
 
 pub(crate) fn upload_uniform(device: &dyn gpu::Device, bytes: &[u8]) -> Result<gfx::Buffer> {
@@ -1053,5 +1300,288 @@ mod tests {
                 .get("USE_BASE_COLOR_TEXTURE"),
             Some(&VariantValue::Bool(true))
         );
+    }
+
+    #[test]
+    fn resolve_pass_uses_custom_override_and_falls_back_to_builtin_defaults() {
+        let custom_forward_only =
+            AssetUid::deterministic("falx.test", "/assets/shaders/stylized");
+        let custom_with_shadow =
+            AssetUid::deterministic("falx.test", "/assets/shaders/foliage");
+
+        let make = |shader: &str, pass: &str, role: &str| ShaderVariant {
+            shader: shader.into(),
+            pass: pass.into(),
+            role: role.into(),
+            values: BTreeMap::new(),
+            property_bindings: BTreeMap::new(),
+            bindings: Vec::new(),
+            stages: Vec::new(),
+            cull: "back".into(),
+            depth_write: true,
+            blend: "opaque".into(),
+        };
+
+        let mut lib = ShaderLibrary::default();
+        lib.variants
+            .push(dummy_variant("engine/lit.shader.toml", false));
+        lib.variants
+            .push(make("engine/shadow.shader.toml", "shadow_depth", "shadow_depth"));
+        lib.variants
+            .push(make("engine/shadow.shader.toml", "shadow_mask", "shadow_mask"));
+        lib.variants
+            .push(make("engine/velocity.shader.toml", "pre_depth", "pre_depth"));
+        lib.variants
+            .push(make("engine/velocity.shader.toml", "velocity", "velocity"));
+        lib.variants
+            .push(dummy_variant("assets/shaders/stylized.shader.toml", false));
+        lib.variants
+            .push(dummy_variant("assets/shaders/foliage.shader.toml", false));
+        lib.variants.push(make(
+            "assets/shaders/foliage.shader.toml",
+            "shadow_depth",
+            "shadow_depth",
+        ));
+        lib.variants.push(make(
+            "assets/shaders/foliage.shader.toml",
+            "velocity",
+            "velocity",
+        ));
+
+        lib.shader_uids.insert(
+            builtin_uids::lit_shader().to_canonical(),
+            "engine/lit.shader.toml".into(),
+        );
+        lib.shader_uids.insert(
+            custom_forward_only.to_canonical(),
+            "assets/shaders/stylized.shader.toml".into(),
+        );
+        lib.shader_uids.insert(
+            custom_with_shadow.to_canonical(),
+            "assets/shaders/foliage.shader.toml".into(),
+        );
+
+        let shaders = PbrShaders::web(&lib);
+
+        // Custom shader omitting shadow & velocity automatically falls back to built-in defaults.
+        let s_fb = shaders
+            .resolve_pass(
+                custom_forward_only,
+                PassTag::ShadowDepth,
+                false,
+                AlphaMode::Opaque,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(lib.variants[s_fb.variant].shader, "engine/shadow.shader.toml");
+        assert_eq!(lib.variants[s_fb.variant].role, "shadow_depth");
+
+        let s_mask_fb = shaders
+            .resolve_pass(
+                custom_forward_only,
+                PassTag::ShadowDepth,
+                false,
+                AlphaMode::Mask,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(lib.variants[s_mask_fb.variant].role, "shadow_mask");
+
+        let v_fb = shaders
+            .resolve_pass(
+                custom_forward_only,
+                PassTag::Velocity,
+                false,
+                AlphaMode::Opaque,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(lib.variants[v_fb.variant].shader, "engine/velocity.shader.toml");
+
+        // Custom shader declaring shadow_depth & velocity routes to its own overrides.
+        let s_custom = shaders
+            .resolve_pass(
+                custom_with_shadow,
+                PassTag::ShadowDepth,
+                false,
+                AlphaMode::Opaque,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lib.variants[s_custom.variant].shader,
+            "assets/shaders/foliage.shader.toml"
+        );
+        let v_custom = shaders
+            .resolve_pass(
+                custom_with_shadow,
+                PassTag::Velocity,
+                false,
+                AlphaMode::Opaque,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lib.variants[v_custom.variant].shader,
+            "assets/shaders/foliage.shader.toml"
+        );
+        // Still falls back on PreDepth which foliage did not override.
+        let p_fb = shaders
+            .resolve_pass(
+                custom_with_shadow,
+                PassTag::PreDepth,
+                false,
+                AlphaMode::Opaque,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(lib.variants[p_fb.variant].shader, "engine/velocity.shader.toml");
+    }
+
+    #[test]
+    fn build_pipeline_pads_skipped_group1_with_empty_layout_and_rejects_legacy_mixed_group0() {
+        use crate::render::graph::tests::FakeDevice;
+        use crate::rhi::gpu::Device as _;
+
+        let device = FakeDevice::default_wgpu_like();
+        let empty = device.bind_group_layout(&[]).unwrap();
+
+        let mut lib = ShaderLibrary::default();
+        lib.sources.insert("dummy.wgsl".into(), String::new());
+        let vs_stage = ShaderStage {
+            kind: Stage::Vertex,
+            entry: "vertex_main".into(),
+            artifact: ShaderArtifact::Wgsl("dummy.wgsl".into()),
+            constants: Vec::new(),
+            inputs: Vec::new(),
+            workgroup_size: [0; 3],
+        };
+
+        // Variant 0: opaque shadow_depth using @group(0) and @group(2) (skipping @group(1)).
+        lib.variants.push(ShaderVariant {
+            shader: "engine/shadow.shader.toml".into(),
+            pass: "shadow_depth".into(),
+            role: "shadow_depth".into(),
+            values: BTreeMap::new(),
+            property_bindings: BTreeMap::new(),
+            bindings: vec![
+                Binding {
+                    name: "shadow".into(),
+                    group: 0,
+                    binding: 0,
+                    kind: BindingKind::Uniform,
+                    stages: vec![Stage::Vertex],
+                    minimum_size: Some(80),
+                    fields: Vec::new(),
+                },
+                Binding {
+                    name: "object".into(),
+                    group: 2,
+                    binding: 0,
+                    kind: BindingKind::Uniform,
+                    stages: vec![Stage::Vertex],
+                    minimum_size: Some(272),
+                    fields: Vec::new(),
+                },
+            ],
+            stages: vec![vs_stage.clone()],
+            cull: "back".into(),
+            depth_write: true,
+            blend: "opaque".into(),
+        });
+
+        // Variant 1: legacy single-@group(0) mixed forward shader -> must be rejected.
+        lib.variants.push(ShaderVariant {
+            shader: "assets/shaders/legacy.shader.toml".into(),
+            pass: "forward".into(),
+            role: "forward_opaque".into(),
+            values: BTreeMap::new(),
+            property_bindings: BTreeMap::new(),
+            bindings: vec![
+                Binding {
+                    name: "view".into(),
+                    group: 0,
+                    binding: 0,
+                    kind: BindingKind::Uniform,
+                    stages: vec![Stage::Vertex, Stage::Fragment],
+                    minimum_size: Some(2880),
+                    fields: Vec::new(),
+                },
+                Binding {
+                    name: "object".into(),
+                    group: 0,
+                    binding: 1,
+                    kind: BindingKind::Uniform,
+                    stages: vec![Stage::Vertex],
+                    minimum_size: Some(272),
+                    fields: Vec::new(),
+                },
+            ],
+            stages: vec![vs_stage],
+            cull: "back".into(),
+            depth_write: true,
+            blend: "opaque".into(),
+        });
+
+        let shaders = PbrShaders::web(&lib);
+
+        let shadow_pipe = build_pipeline_with_empty(
+            &device,
+            shaders,
+            PipelineKey {
+                reuse_depth: false,
+                variant: 0,
+                color: None,
+                cull_override: None,
+                blend: gfx::Blend::Replace,
+            },
+            Some(&empty),
+        )
+        .unwrap();
+        assert_eq!(shadow_pipe.layouts.len(), 3);
+        assert!(shadow_pipe.layouts[1].same_resource(&empty));
+        assert!(shadow_pipe.bindings(1).is_empty());
+        assert_eq!(shadow_pipe.bindings(2).len(), 1);
+        assert_eq!(shadow_pipe.bindings(2)[0].name, "object");
+
+        // Dynamic offset flag is set strictly on @group(2) @binding(0) for geometry roles.
+        let entry2 = layout_entry("shadow_depth", &shadow_pipe.bindings(2)[0]).unwrap();
+        assert!(entry2.has_dynamic_offset);
+        let entry0 = layout_entry("shadow_depth", &shadow_pipe.bindings(0)[0]).unwrap();
+        assert!(!entry0.has_dynamic_offset);
+
+        let legacy_err = build_pipeline_with_empty(
+            &device,
+            shaders,
+            PipelineKey {
+                reuse_depth: false,
+                variant: 1,
+                color: Some(SCENE_COLOR),
+                cull_override: None,
+                blend: gfx::Blend::Replace,
+            },
+            Some(&empty),
+        )
+        .err()
+        .expect("legacy mixed @group(0) geometry shader must be rejected");
+        assert!(legacy_err.0.contains("3-group ABI"), "unexpected error: {legacy_err}");
     }
 }

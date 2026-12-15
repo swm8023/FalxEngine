@@ -998,7 +998,8 @@ impl RenderFeature for OpaqueSnapshotFeature {
             },
             move |env: &PipelineExecEnv<'_>| {
                 let pipe = &env.pipelines[&pipe_key];
-                Ok((&pipe.raw, &pipe.layout, &pipe.bindings))
+                let (layout0, bindings0) = pipe.group0()?;
+                Ok((&pipe.raw, layout0, bindings0))
             },
         )
     }
