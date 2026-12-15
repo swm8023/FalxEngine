@@ -189,9 +189,11 @@ export const ProfilerPanel: React.FC = () => {
   );
 
   const scheduleQuery = useCallback(() => {
-    if (queryRafRef.current !== null) return;
+    if (!workerRef.current || queryRafRef.current !== null) return;
     queryRafRef.current = window.requestAnimationFrame(async () => {
       queryRafRef.current = null;
+      const activeWorker = workerRef.current;
+      if (!activeWorker) return;
       const p = queryParamsRef.current;
       try {
         const res = await callWorker<{
@@ -205,6 +207,7 @@ export const ProfilerPanel: React.FC = () => {
           canvasWidthPx: p.canvasWidthPx,
           searchQuery: p.searchQuery,
         });
+        if (workerRef.current !== activeWorker) return;
         setViewport(res.viewport);
         if (res.playback) setPlaybackInfo(res.playback);
         if (res.recorder !== undefined) setRecorderStats(res.recorder);
@@ -216,6 +219,7 @@ export const ProfilerPanel: React.FC = () => {
             rangeStartNs: aStart,
             rangeEndNs: aEnd,
           });
+          if (workerRef.current !== activeWorker) return;
           setAnalysis(agg);
         }
       } catch {}
@@ -228,6 +232,7 @@ export const ProfilerPanel: React.FC = () => {
       type: "module",
     });
     workerRef.current = worker;
+    queryRafRef.current = null;
 
     worker.onmessage = (ev: MessageEvent) => {
       const msg = ev.data;
@@ -317,7 +322,10 @@ export const ProfilerPanel: React.FC = () => {
     };
 
     return () => {
-      if (queryRafRef.current !== null) window.cancelAnimationFrame(queryRafRef.current);
+      if (queryRafRef.current !== null) {
+        window.cancelAnimationFrame(queryRafRef.current);
+        queryRafRef.current = null;
+      }
       for (const p of pendingRef.current.values()) {
         p.reject(new Error("Profiler 已卸载"));
       }
@@ -339,9 +347,10 @@ export const ProfilerPanel: React.FC = () => {
   // Local Editor direct in-memory pump (zero network/WS/backend).
   useEffect(() => {
     if (sourceMode !== "local" || !capturing || !bridge || !ready) return;
+    let cancelled = false;
     let pumping = false;
     const pump = async () => {
-      if (pumping) return;
+      if (cancelled || pumping) return;
       pumping = true;
       try {
         const ab = bridge.drainLocalProfilerChunks();
@@ -352,6 +361,7 @@ export const ProfilerPanel: React.FC = () => {
             maxTimeNs: number;
             recorder: RecorderStats | null;
           }>({ type: "ingestLocalBuffer", buffer: ab }, [ab]);
+          if (cancelled) return;
           if (res.totalFrames > 0) setHasUnsavedData(true);
           if (res.recorder !== undefined) setRecorderStats(res.recorder);
           if (!pausedRef.current && res.maxTimeNs > 0) {
@@ -364,13 +374,16 @@ export const ProfilerPanel: React.FC = () => {
           scheduleQuery();
         }
       } catch (err) {
-        setErrorBanner((err as Error).message || String(err));
+        if (!cancelled) setErrorBanner((err as Error).message || String(err));
       } finally {
         pumping = false;
       }
     };
     const timer = window.setInterval(() => void pump(), 50);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [sourceMode, capturing, bridge, ready, callWorker, scheduleQuery]);
 
   // Re-query Worker whenever viewport window, search, canvas width, or brushed range changes.
