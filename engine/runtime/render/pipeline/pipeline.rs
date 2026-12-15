@@ -15,7 +15,8 @@ use crate::render::cache::GpuResourceCache;
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
     DEPTH, FrameGlobals, OFFSCREEN, PbrShaders, Pipeline, PipelineExecEnv, PipelineKey,
-    SCENE_COLOR, SHADOW_DEPTH, SceneTextures, ViewBuildContext, ViewPreparedData, build_pipeline,
+    SCENE_COLOR, SHADOW_DEPTH, SceneTextures, ViewBuildContext, ViewPreparedData,
+    build_pipeline_with_empty,
     collect_lights, forward, planar, post, shadow,
 };
 use crate::render::graph::{
@@ -522,9 +523,15 @@ impl PbrRenderer {
             self.pipeline_kind == PipelineKind::MainPbr,
             &mut keys,
         )?;
+        let empty_layout = self.cache.fallbacks().empty_layout.clone();
         for key in keys {
             if let std::collections::hash_map::Entry::Vacant(e) = self.pipelines.entry(key) {
-                e.insert(build_pipeline(device, shaders, key)?);
+                e.insert(build_pipeline_with_empty(
+                    device,
+                    shaders,
+                    key,
+                    Some(&empty_layout),
+                )?);
             }
         }
         Ok(features)

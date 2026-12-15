@@ -1,6 +1,7 @@
 //! Per-frame-slot uniform and binding reuse for PBR draws.
 use crate::foundation::Result;
 use crate::render::features::{Pipeline, bind_by_name, upload_uniform};
+use crate::render::scene_draw::{ObjectBindGroupCache, ObjectUniformSlab};
 use crate::rhi::{gfx, gpu};
 
 // Draw-order slots belong to a single, completed submission. A slot can be
@@ -9,6 +10,8 @@ use crate::rhi::{gfx, gpu};
 pub(crate) struct DrawResources {
     uniforms: Vec<Uniform>,
     next_uniform: usize,
+    pub(crate) object_slab: ObjectUniformSlab,
+    pub(crate) object_groups: ObjectBindGroupCache,
     groups: Vec<BindingSlot>,
     objects: Vec<Vec<BindingSlot>>,
     next_object: usize,
@@ -43,6 +46,11 @@ fn same<T>(old: &[(&str, T)], new: &[(&str, &T)], equal: fn(&T, &T) -> bool) -> 
 }
 
 impl DrawResources {
+    pub(crate) fn begin_frame(&mut self, min_uniform_buffer_offset_alignment: u32) {
+        self.object_slab
+            .begin_frame(min_uniform_buffer_offset_alignment);
+    }
+
     pub(crate) fn finish(&mut self) {
         self.uniforms.truncate(self.next_uniform);
         self.next_uniform = 0;
@@ -129,8 +137,9 @@ impl BindingSlot {
     ) -> Result<gfx::Bindings> {
         // SSR alternates between two history images even with a still
         // camera. Validate actual handles because reloads can reuse UIDs.
+        let (layout0, _) = pipeline.group0()?;
         let matches = |group: &Group| {
-            group.layout.same_resource(&pipeline.layout)
+            group.layout.same_resource(layout0)
                 && same(&group.buffers, buffers, gfx::Buffer::same_resource)
                 && same(&group.views, textures, gfx::TextureView::same_resource)
                 && same(&group.samplers, samplers, gfx::Sampler::same_resource)
@@ -144,7 +153,7 @@ impl BindingSlot {
         }
         let bindings = bind_by_name(device, pipeline, buffers, textures, samplers)?;
         let current = Group {
-            layout: pipeline.layout.clone(),
+            layout: layout0.clone(),
             buffers: buffers.iter().map(|&(name, v)| (name, v.clone())).collect(),
             views: textures
                 .iter()
