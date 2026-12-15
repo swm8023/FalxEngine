@@ -38,7 +38,7 @@ const DEFAULT_MODULES: ResolvedModule[] = [
 
 const DEFAULT_WINDOW_NS = 200_000_000; // 200 ms live follow window
 
-function triggerBlobDownload(buffer: ArrayBuffer, fileName: string): void {
+function triggerBlobDownload(document: Document, buffer: ArrayBuffer, fileName: string): void {
   const blob = new Blob([buffer], { type: "application/octet-stream" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -123,6 +123,7 @@ export const ProfilerPanel: React.FC = () => {
   }, []);
 
   const ensureRightSidebarVisible = useCallback(() => {
+    if (fileInputRef.current?.ownerDocument !== document) return;
     const wb = useWorkbenchStore.getState();
     if (!wb.rightOpen || wb.rightPanel !== "profiler-details") {
       useWorkbenchStore.setState({
@@ -141,7 +142,7 @@ export const ProfilerPanel: React.FC = () => {
   const viewBoundsRef = useRef<[number, number]>([viewStartNs, viewEndNs]);
   viewBoundsRef.current = [viewStartNs, viewEndNs];
   const pauseBaselineRef = useRef<{ evicted: number; dropped: number } | null>(null);
-  const queryRafRef = useRef<number | null>(null);
+  const queryRafRef = useRef<{ owner: Window; id: number } | null>(null);
   const queryParamsRef = useRef({
     viewStartNs,
     viewEndNs,
@@ -210,8 +211,12 @@ export const ProfilerPanel: React.FC = () => {
 
   // Only queries timeline viewport during live updates — zero analyzeRange calls until user interacts with right sidebar!
   const scheduleQuery = useCallback(() => {
-    if (!workerRef.current || queryRafRef.current !== null) return;
-    queryRafRef.current = window.requestAnimationFrame(async () => {
+    if (!workerRef.current) return;
+    const owner = fileInputRef.current?.ownerDocument.defaultView ?? window;
+    const pending = queryRafRef.current;
+    if (pending?.owner === owner) return;
+    if (pending) pending.owner.cancelAnimationFrame(pending.id);
+    const id = owner.requestAnimationFrame(async () => {
       queryRafRef.current = null;
       const activeWorker = workerRef.current;
       if (!activeWorker) return;
@@ -237,6 +242,7 @@ export const ProfilerPanel: React.FC = () => {
           .syncSessionFromViewport(res.viewport, [p.viewStartNs, p.viewEndNs]);
       } catch {}
     });
+    queryRafRef.current = { owner, id };
   }, [callWorker]);
 
   // Spawn dedicated Profiler Worker once on mount and publish lazy handlers to the right sidebar store.
@@ -350,7 +356,7 @@ export const ProfilerPanel: React.FC = () => {
 
     return () => {
       if (queryRafRef.current !== null) {
-        window.cancelAnimationFrame(queryRafRef.current);
+        queryRafRef.current.owner.cancelAnimationFrame(queryRafRef.current.id);
         queryRafRef.current = null;
       }
       useProfilerUiStore.getState().registerHandlers(null);
@@ -451,7 +457,7 @@ export const ProfilerPanel: React.FC = () => {
       }>({ type: "stopRecording" });
       setRecorderStats(null);
       if (res.buffer && res.buffer.byteLength > 0) {
-        triggerBlobDownload(res.buffer, `falx-recording-${Date.now()}.fprof`);
+        triggerBlobDownload(fileInputRef.current?.ownerDocument ?? document, res.buffer, `falx-recording-${Date.now()}.fprof`);
         setNoticeBanner(
           `录制已结束（${formatBytesShort(res.bytesWritten)}，${res.chunksWritten} 块），已自动触发 .fprof 下载。`
         );
@@ -583,14 +589,15 @@ export const ProfilerPanel: React.FC = () => {
     setErrorBanner(null);
     const fileName = `falx-profile-${Date.now()}.fprof`;
     let fileHandle: FileSystemFileHandle | undefined;
-    const picker = (window as unknown as {
+    const owner = fileInputRef.current?.ownerDocument.defaultView ?? window;
+    const picker = (owner as unknown as {
       showSaveFilePicker?: (opts: unknown) => Promise<FileSystemFileHandle>;
     }).showSaveFilePicker;
     const allowPicker = typeof picker === "function" && !navigator.webdriver;
     if (allowPicker) {
       const t0 = performance.now();
       try {
-        fileHandle = await picker({
+        fileHandle = await picker.call(owner, {
           suggestedName: fileName,
           types: [
             {
@@ -621,7 +628,7 @@ export const ProfilerPanel: React.FC = () => {
   const handleSaveWindow = async () => {
     try {
       const res = await callWorker<{ buffer: ArrayBuffer }>({ type: "exportWindow" });
-      triggerBlobDownload(res.buffer, `falx-profile-${Date.now()}.fprof`);
+      triggerBlobDownload(fileInputRef.current?.ownerDocument ?? document, res.buffer, `falx-profile-${Date.now()}.fprof`);
       setHasUnsavedData(false);
       setPendingOverwriteAction(null);
       setNoticeBanner(`已保存当前窗口为独立 .fprof 文件（${formatBytesShort(res.buffer.byteLength)}）。`);
