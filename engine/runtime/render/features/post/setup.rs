@@ -126,20 +126,7 @@ fn prepare_view_post(
                 .collect();
         }
         let uniform = view.resources.uniform(device, &geom_bytes)?;
-        let mut masks = Vec::with_capacity(4);
-        for flags in 0..4 {
-            let mut bytes = Vec::with_capacity(16);
-            vec4(
-                &mut bytes,
-                [(flags & 1) as f32, (flags >> 1) as f32, 0., 0.],
-            );
-            masks.push(view.resources.uniform(device, &bytes)?);
-        }
-        Some(GeometrySetup {
-            role,
-            uniform,
-            masks,
-        })
+        Some(GeometrySetup { role, uniform })
     } else {
         None
     };

@@ -20,7 +20,7 @@ pub use snapshot::{
 };
 
 pub use blackboard::{Blackboard, FromBlackboard, RgBlackboardParam, RgDepthProvider, RgFromBlackboard};
-pub use execute::{PassContext, RgOutputs, RgPassResources};
+pub use execute::{PassContext, RgOutputs, RgPassResources, RgResolvedResources};
 pub use handle::{
     BufferTag, HistoryFallback, HistoryReuseMode, ImportedHistoryTexture, RendererListTag,
     RgExported, RgHandle, RgHistorySlot, RgRead, RgRendererListToken, RgTextureAspect, RgWrite,

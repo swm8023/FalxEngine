@@ -6,14 +6,17 @@ pub mod optics;
 use crate::foundation::Result;
 use crate::foundation::math::{Mat4, Vec2, Vec3, Vec4};
 use crate::render::features::{
-    BackgroundDraws, DEPTH, DeferredForwardDraw, ForwardDraw, PipelineExecEnv, RenderFeature,
-    SCENE_COLOR, SceneTextures, ViewBuildContext,
+    DEPTH, PipelineExecEnv, RenderFeature, SCENE_COLOR, SceneTextures, ViewBuildContext,
 };
 use crate::render::graph::{
-    AttachmentAccess, RenderGraph, ResourceStateFlags, RgHandle, RgTextureDesc, TextureTag,
+    AttachmentAccess, RenderGraph, RendererListCullPolicy, ResourceStateFlags, RgHandle,
+    RgTextureDesc, TextureTag,
 };
-use crate::render::pbr::{PbrDrawItem, PbrPass};
-use std::collections::HashMap;
+use crate::render::pbr::PbrPass;
+use crate::render::scene_draw::{
+    CullFrustum, CullViewDesc, CullViewId, CullViewKind, RendererListFilter,
+};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
 pub struct View {
@@ -29,6 +32,8 @@ pub struct View {
     pub resolution: [u32; 2],
     pub color_handle: Option<RgHandle<TextureTag>>,
     pub depth_handle: Option<RgHandle<TextureTag>>,
+    pub cull_view_id: Option<CullViewId>,
+    pub diverging_cull_view_id: Option<CullViewId>,
 }
 
 impl View {
@@ -39,43 +44,16 @@ impl View {
         Some(far)
     }
 
-    pub fn visible(&self, pass: &PbrPass, object: &PbrDrawItem) -> bool {
-        let Some((_, mesh)) = pass.assets.get_mesh(object.mesh) else {
-            return true;
-        };
-        ObjectClip::new(self.view_proj, object.model, Some(self.plane))
-            .visible(mesh.aabb_min, mesh.aabb_max)
-    }
-}
-
-/// Camera half spaces transformed into mesh coordinates once per draw item.
-/// Use the actual jittered / cropped view so both the depth and colour passes
-/// reject the same geometry, even for oblique and mirrored projections.
-pub(crate) struct ObjectClip {
-    frustum: [Vec4; 6],
-    plane: Option<Vec4>,
-}
-
-impl ObjectClip {
-    pub(crate) fn new(view_proj: Mat4, model: Mat4, plane: Option<Vec4>) -> Self {
-        let clip = (view_proj * model).transpose();
-        let [x, y, z, w] = [clip.x_axis, clip.y_axis, clip.z_axis, clip.w_axis];
-        Self {
-            frustum: [w + x, w - x, w + y, w - y, z, w - z],
-            plane: plane.map(|p| model.transpose() * p),
-        }
-    }
-
-    pub(crate) fn visible(&self, min: [f32; 3], max: [f32; 3]) -> bool {
-        let lo = Vec3::from_array(min);
-        let hi = Vec3::from_array(max);
-        if !lo.cmple(hi).all() {
-            return true;
-        }
-        let center = ((lo + hi) * 0.5).extend(1.);
-        let extent = (hi - lo) * 0.5;
-        let outside = |n: Vec4| n.dot(center) + n.truncate().abs().dot(extent) < -0.0001;
-        !self.plane.is_some_and(outside) && !self.frustum.into_iter().any(outside)
+    pub fn frustum(&self, near: f32, far: f32) -> CullFrustum {
+        CullFrustum::from_view_proj(
+            self.view_proj,
+            self.eye,
+            self.forward,
+            near,
+            far,
+            false,
+            Some(self.plane),
+        )
     }
 }
 
@@ -84,22 +62,6 @@ pub struct Captures {
     pub views: Vec<View>,
     pub surfaces: HashMap<u64, usize>,
     pub lenses: HashMap<(u64, usize), usize>,
-}
-
-#[derive(Clone, Copy)]
-pub enum Camera<'a> {
-    Primary(&'a Captures),
-    Capture(&'a View),
-}
-
-pub struct PlanarPassBatch {
-    pub color: RgHandle<TextureTag>,
-    pub depth: RgHandle<TextureTag>,
-    pub clip_depth: bool,
-    pub clear: [f32; 4],
-    pub visibility: Vec<ForwardDraw>,
-    pub opaque: Vec<DeferredForwardDraw>,
-    pub background: BackgroundDraws,
 }
 
 fn to_world(model: Mat4, local: Vec4) -> Option<Vec4> {
@@ -170,31 +132,36 @@ fn crop(t: Vec4) -> Mat4 {
     )
 }
 
+/// Discovers planar mirrors and refractive lenses strictly within Stage 1's primary-visible set.
 pub fn prepare_captures(
     pass: &PbrPass,
     vp: Mat4,
     size: [u32; 2],
     lenses: &[optics::Lens],
+    primary_visible: Option<&[u32]>,
 ) -> Captures {
     let mut result = Captures::default();
     let eye = Vec3::from_array(pass.camera.eye).extend(1.);
     let mut regions: Vec<(Vec4, Vec2, Vec2)> = Vec::new();
-    for obj in &pass.objects {
+    let visible_set: Option<HashSet<u32>> =
+        primary_visible.map(|ids| ids.iter().copied().collect());
+
+    let mut inspect_mirror = |obj: &crate::render::pbr::PbrDrawItem| {
         let Some(local) = obj.reflection_plane.map(Vec4::from_array) else {
-            continue;
+            return;
         };
         let Some(plane) = to_world(obj.model, local) else {
-            continue;
+            return;
         };
         if plane.dot(eye) <= 0.001 {
-            continue;
+            return;
         }
         let Some((_, mesh)) = pass.assets.get_mesh(obj.mesh) else {
-            continue;
+            return;
         };
         let Some((min, max)) = footprint(local, vp * obj.model, mesh.aabb_min, mesh.aabb_max)
         else {
-            continue;
+            return;
         };
         let index = if let Some(i) = regions.iter().position(|r| r.0.abs_diff_eq(plane, 0.0001)) {
             regions[i].1 = regions[i].1.min(min);
@@ -205,7 +172,20 @@ pub fn prepare_captures(
             regions.len() - 1
         };
         result.surfaces.insert(obj.object_key, index);
+    };
+
+    if let Some(ids) = primary_visible {
+        for &idx in ids {
+            if let Some(obj) = pass.objects.get(idx as usize) {
+                inspect_mirror(obj);
+            }
+        }
+    } else {
+        for obj in &pass.objects {
+            inspect_mirror(obj);
+        }
     }
+
     let pixels = Vec2::new(size[0] as f32, size[1] as f32);
     let forward = (Vec3::from_array(pass.camera.look_at) - eye.truncate()).normalize_or_zero();
     let viewport = |min: Vec2, max: Vec2, guard: Vec2| -> (Vec4, [u32; 2]) {
@@ -236,9 +216,16 @@ pub fn prepare_captures(
             resolution,
             color_handle: None,
             depth_handle: None,
+            cull_view_id: None,
+            diverging_cull_view_id: None,
         });
     }
     for lens in lenses {
+        if let Some(set) = &visible_set
+            && !set.contains(&lens.object_index)
+        {
+            continue;
+        }
         let Some((min, max)) = footprint(lens.local_plane(), vp * lens.model, lens.min, lens.max)
         else {
             continue;
@@ -269,9 +256,46 @@ pub fn prepare_captures(
             resolution,
             color_handle: None,
             depth_handle: None,
+            cull_view_id: None,
+            diverging_cull_view_id: None,
         });
     }
     result
+}
+
+/// Builds Stage 2 `CullViewDesc` entries for all discovered planar captures (and diverging far fields).
+pub(crate) fn stage2_cull_descs(captures: &Captures, near: f32, far: f32) -> Vec<CullViewDesc> {
+    let mut descs = Vec::with_capacity(captures.views.len());
+    for (idx, pv) in captures.views.iter().enumerate() {
+        descs.push(CullViewDesc::new(
+            CullViewKind::PlanarCapture(idx as u16),
+            pv.frustum(near, far),
+        ));
+        if let Some(div) = pv.diverging() {
+            descs.push(CullViewDesc::new(
+                CullViewKind::PlanarDiverging(idx as u16),
+                div.frustum(near, far),
+            ));
+        }
+    }
+    descs
+}
+
+/// Assigns the Stage 2 `CullViewId`s returned by `ViewCull::append_views` back onto `Captures`.
+pub(crate) fn assign_stage2_cull_ids(captures: &mut Captures, ids: &[CullViewId]) {
+    let mut cursor = 0usize;
+    for pv in &mut captures.views {
+        if let Some(&id) = ids.get(cursor) {
+            pv.cull_view_id = Some(id);
+            cursor += 1;
+        }
+        if pv.far_field.is_some()
+            && let Some(&far_id) = ids.get(cursor)
+        {
+            pv.diverging_cull_view_id = Some(far_id);
+            cursor += 1;
+        }
+    }
 }
 
 /// Allocates virtual transient color/depth handles for each planar capture in the active RenderGraph.
@@ -297,57 +321,8 @@ pub fn allocate_planar_handles<'g, 'e>(
 }
 
 /// RenderFeature scheduling `PlanarDepth` / `PlanarOpaque` / `PlanarBackground` passes
-/// inside nested RenderGraph scopes.
+/// inside nested RenderGraph scopes via `RendererList` handles.
 pub struct PlanarFeature;
-
-impl Captures {
-    /// A diverging lens needs two projections but still writes one capture.
-    pub(super) fn prepare_batches(
-        &self,
-        clip_depth: bool,
-        clear: [f32; 4],
-        mut prep: impl FnMut(&View) -> Result<super::forward::PreparedForward>,
-    ) -> Result<Vec<PlanarPassBatch>> {
-        let mut batches = Vec::with_capacity(self.views.len());
-        for pv in &self.views {
-            let mut prepared = prep(pv)?;
-            if let Some(diverging) = pv.diverging() {
-                let mut far = prep(&diverging)?;
-                prepared.visibility_draws.extend(far.visibility_draws);
-                prepared.opaque_draws.extend(far.opaque_draws);
-                far.background
-                    .transparent
-                    .extend(prepared.background.transparent);
-                prepared.background = far.background;
-            }
-            if let (Some(color), Some(depth_h)) = (pv.color_handle, pv.depth_handle) {
-                batches.push(PlanarPassBatch {
-                    color,
-                    depth: depth_h,
-                    clip_depth,
-                    clear,
-                    visibility: prepared.visibility_draws,
-                    opaque: prepared.opaque_draws,
-                    background: prepared.background,
-                });
-            }
-        }
-        Ok(batches)
-    }
-}
-
-/// Explicit per-view planar mirror & lens capture culling + RG handle allocation,
-/// invoked during `ViewPrepare` before unified draw collection.
-pub(crate) fn prepare_view_captures(
-    graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
-    view: &mut ViewBuildContext<'_>,
-    scene: &mut SceneTextures,
-    lenses: &[optics::Lens],
-) {
-    let mut captures = prepare_captures(view.pass, view.view_proj, view.size, lenses);
-    scene.planar_colors = allocate_planar_handles(graph, &mut captures);
-    view.prepared.planar_captures = captures;
-}
 
 impl RenderFeature for PlanarFeature {
     fn name(&self) -> &'static str {
@@ -359,90 +334,214 @@ impl RenderFeature for PlanarFeature {
         graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
-        if view.prepared.planar_batches.is_empty() {
+        if view.prepared.planar_captures.views.is_empty() {
             return Ok(());
         }
+        let Some(pass_data) = view.prepared.view_pass_data.as_ref() else {
+            return Ok(());
+        };
+        let clip_depth = pass_data.clip_depth;
+        let forward_pipe = pass_data.forward_group0_pipe;
+        let planar_depth_pipe = view.shaders.shadow(true, false);
+        let ibl = pass_data.ibl.clone();
+        let clear = view.pass.clear;
+        let capture_resources: Vec<_> = pass_data.planar_views.clone();
+        let capture_views: Vec<_> = view.prepared.planar_captures.views.clone();
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
-        let batches = std::mem::take(&mut view.prepared.planar_batches);
+
         graph.with_scope("PlanarCaptures", |g| -> Result<()> {
-            for (idx, batch) in batches.into_iter().enumerate() {
-                if batch.clip_depth {
-                    let vis = batch.visibility;
+            for (idx, (pv, res_data)) in capture_views
+                .into_iter()
+                .zip(capture_resources.into_iter())
+                .enumerate()
+            {
+                let (Some(color), Some(depth_h), Some(near_cull)) =
+                    (pv.color_handle, pv.depth_handle, pv.cull_view_id)
+                else {
+                    continue;
+                };
+
+                if clip_depth
+                    && let Some(depth_pipe) = planar_depth_pipe
+                    && let Some(near_depth_buf) = res_data.near_depth_buf.clone()
+                {
+                    let near_reg = view.create_renderer_list(
+                        g,
+                        &format!("PlanarDepth_{idx}"),
+                        RendererListFilter::planar_depth(near_cull, pv.excluded),
+                    );
+                    let far_reg = pv
+                        .diverging_cull_view_id
+                        .zip(res_data.far_depth_buf.clone())
+                        .map(|(far_cull, far_buf)| {
+                            let reg = view.create_renderer_list(
+                                g,
+                                &format!("PlanarDepthFar_{idx}"),
+                                RendererListFilter::planar_depth(far_cull, pv.excluded),
+                            );
+                            (reg.handle, far_buf)
+                        });
+
                     let mut p = g.add_raster_pass(format!("PlanarDepth_{idx}"));
                     crate::render::skinning::read_vertices(&mut p);
-                    p.use_depth_stencil(batch.depth, AttachmentAccess::WriteClear(1.0));
+                    p.use_depth_stencil(depth_h, AttachmentAccess::WriteClear(1.0));
+                    let near_tok =
+                        p.use_renderer_list(near_reg.handle, RendererListCullPolicy::KeepPassIfEmpty);
+                    let far_tok = far_reg.map(|(h, buf)| {
+                        (
+                            p.use_renderer_list(h, RendererListCullPolicy::KeepPassIfEmpty),
+                            buf,
+                        )
+                    });
                     p.execute(move |ctx| {
-                        let rp = ctx.render_pass()?;
-                        for d in &vis {
-                            d.record(rp);
+                        for (buf, tok) in std::iter::once((&near_depth_buf, near_tok)).chain(
+                            far_tok.as_ref().map(|(t, b)| (b, *t)),
+                        ) {
+                            let Some(list_id) = ctx.renderer_list_id(tok)? else {
+                                continue;
+                            };
+                            let group0 = ctx.build_named_bind_group(
+                                |env| env.pipelines[&depth_pipe].group0(),
+                                |_res, _env, binder| {
+                                    binder.bind_external_buffer("shadow", buf);
+                                    Ok(())
+                                },
+                            )?;
+                            let (rp, env) = ctx.split_raster_and_env()?;
+                            rp.set_bind_group(0, &group0);
+                            env.submit_renderer_list(rp, list_id)?;
                         }
                         Ok(())
                     });
                 }
+
                 {
-                    let draws = batch.opaque;
+                    let near_reg = view.create_renderer_list(
+                        g,
+                        &format!("PlanarOpaque_{idx}"),
+                        RendererListFilter::planar_opaque(near_cull, pv.excluded, clip_depth),
+                    );
+                    let far_reg = pv
+                        .diverging_cull_view_id
+                        .zip(res_data.far_view_buf.clone())
+                        .map(|(far_cull, far_buf)| {
+                            let reg = view.create_renderer_list(
+                                g,
+                                &format!("PlanarOpaqueFar_{idx}"),
+                                RendererListFilter::planar_opaque(far_cull, pv.excluded, clip_depth),
+                            );
+                            (reg.handle, far_buf)
+                        });
+                    let near_view_buf = res_data.near_view_buf.clone();
+                    let ibl_opaque = ibl.clone();
                     let mut p = g.add_raster_pass(format!("PlanarOpaque_{idx}"));
                     crate::render::skinning::read_vertices(&mut p);
                     let shadow_tok =
                         p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
-                    p.use_color_target(0, batch.color, AttachmentAccess::WriteClear(batch.clear));
-                    if batch.clip_depth {
-                        p.use_depth_readonly(batch.depth);
+                    p.use_color_target(0, color, AttachmentAccess::WriteClear(clear));
+                    if clip_depth {
+                        p.use_depth_readonly(depth_h);
                     } else {
-                        p.use_depth_stencil(batch.depth, AttachmentAccess::WriteClear(1.0));
+                        p.use_depth_stencil(depth_h, AttachmentAccess::WriteClear(1.0));
                     }
-                    p.execute(move |ctx| {
-                        let device = ctx.device();
-                        let (rp, res, env) = ctx.split_raster_resources_and_env()?;
-                        let shadow_view = res.texture_srv(shadow_tok)?;
-                        super::forward::record_deferred_draws(
-                            device,
-                            rp,
-                            env,
-                            &draws,
-                            shadow_view,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            &[],
+                    let near_tok =
+                        p.use_renderer_list(near_reg.handle, RendererListCullPolicy::KeepPassIfEmpty);
+                    let far_tok = far_reg.map(|(h, buf)| {
+                        (
+                            p.use_renderer_list(h, RendererListCullPolicy::KeepPassIfEmpty),
+                            buf,
                         )
                     });
+                    p.execute(move |ctx| {
+                        for (vbuf, tok) in std::iter::once((&near_view_buf, near_tok)).chain(
+                            far_tok.as_ref().map(|(t, b)| (b, *t)),
+                        ) {
+                            let Some(list_id) = ctx.renderer_list_id(tok)? else {
+                                continue;
+                            };
+                            let group0 = super::forward::bind_forward_group0(
+                                ctx,
+                                forward_pipe,
+                                vbuf,
+                                &ibl_opaque,
+                                shadow_tok,
+                                None,
+                                None,
+                                None,
+                                None,
+                            )?;
+                            let (rp, env) = ctx.split_raster_and_env()?;
+                            rp.set_bind_group(0, &group0);
+                            env.submit_renderer_list(rp, list_id)?;
+                        }
+                        Ok(())
+                    });
                 }
-                if batch.background.sky.is_some() || !batch.background.transparent.is_empty() {
-                    let sky = batch.background.sky;
-                    let transparent: Vec<_> = batch
-                        .background
-                        .transparent
-                        .into_iter()
-                        .map(|(_, d)| d)
-                        .collect();
+
+                {
+                    let sky = res_data.sky.clone();
+                    let far_reg = pv
+                        .diverging_cull_view_id
+                        .zip(res_data.far_view_buf.clone())
+                        .map(|(far_cull, far_buf)| {
+                            let reg = view.create_renderer_list(
+                                g,
+                                &format!("PlanarTransparentFar_{idx}"),
+                                RendererListFilter::planar_transparent(far_cull, pv.excluded),
+                            );
+                            (reg.handle, far_buf)
+                        });
+                    let near_reg = view.create_renderer_list(
+                        g,
+                        &format!("PlanarTransparent_{idx}"),
+                        RendererListFilter::planar_transparent(near_cull, pv.excluded),
+                    );
+                    let policy = if sky.is_some() {
+                        RendererListCullPolicy::KeepPassIfEmpty
+                    } else {
+                        RendererListCullPolicy::CullPassIfEmpty
+                    };
+                    let near_view_buf = res_data.near_view_buf.clone();
+                    let ibl_bg = ibl.clone();
                     let mut p = g.add_raster_pass(format!("PlanarBackground_{idx}"));
+                    crate::render::skinning::read_vertices(&mut p);
                     let shadow_tok =
                         p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
-                    p.use_color_target(0, batch.color, AttachmentAccess::ReadModifyWrite);
-                    p.use_depth_readonly(batch.depth);
+                    p.use_color_target(0, color, AttachmentAccess::ReadModifyWrite);
+                    p.use_depth_readonly(depth_h);
+                    let far_tok = far_reg.map(|(h, buf)| (p.use_renderer_list(h, policy), buf));
+                    let near_tok = p.use_renderer_list(near_reg.handle, policy);
+
                     p.execute(move |ctx| {
                         if let Some(d) = sky.as_ref() {
                             super::record_sky_draw(ctx, d)?;
                         }
-                        let device = ctx.device();
-                        let (rp, res, env) = ctx.split_raster_resources_and_env()?;
-                        let shadow_view = res.texture_srv(shadow_tok)?;
-                        super::forward::record_deferred_draws(
-                            device,
-                            rp,
-                            env,
-                            &transparent,
-                            shadow_view,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            &[],
-                        )
+                        // Diverging lenses submit far-field transparents before near-field.
+                        for (vbuf, tok) in far_tok
+                            .as_ref()
+                            .map(|(t, b)| (b, *t))
+                            .into_iter()
+                            .chain(std::iter::once((&near_view_buf, near_tok)))
+                        {
+                            let Some(list_id) = ctx.renderer_list_id(tok)? else {
+                                continue;
+                            };
+                            let group0 = super::forward::bind_forward_group0(
+                                ctx,
+                                forward_pipe,
+                                vbuf,
+                                &ibl_bg,
+                                shadow_tok,
+                                None,
+                                None,
+                                None,
+                                None,
+                            )?;
+                            let (rp, env) = ctx.split_raster_and_env()?;
+                            rp.set_bind_group(0, &group0);
+                            env.submit_renderer_list(rp, list_id)?;
+                        }
+                        Ok(())
                     });
                 }
             }
@@ -455,6 +554,7 @@ impl RenderFeature for PlanarFeature {
 mod tests {
     use super::*;
     use crate::foundation::math::Quat;
+    use crate::render::scene_draw::ObjectClip;
 
     #[test]
     fn primary_clip_tests_complete_local_bounds_and_zero_to_one_depth() {

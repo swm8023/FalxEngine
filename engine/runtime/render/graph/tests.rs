@@ -1709,10 +1709,15 @@ fn renderer_list_empty_pass_culls_and_cascades_upstream_raw_while_preserving_cle
         let mut encoder = device.encoder();
         let mut prepared = Vec::<u16>::new();
         let outputs = graph
-            .compile_and_execute_with_lists(&device, &mut encoder, &mut prepared, |_, alive, env| {
-                env.extend_from_slice(alive);
-                Ok(())
-            })
+            .compile_and_execute_with_lists(
+                &device,
+                &mut encoder,
+                &mut prepared,
+                |_, alive, _, env| {
+                    env.extend_from_slice(alive);
+                    Ok(())
+                },
+            )
             .unwrap();
         assert!(prepared.is_empty(), "empty lists must not be built");
         // ForwardOpaque + Skybox (merged RP group 0) + ToneMap (RP group 1) = 3 passes, 2 RP groups.
@@ -1755,10 +1760,15 @@ fn renderer_list_empty_pass_culls_and_cascades_upstream_raw_while_preserving_cle
         let mut encoder = device.encoder();
         let mut prepared = Vec::<u16>::new();
         let outputs = graph
-            .compile_and_execute_with_lists(&device, &mut encoder, &mut prepared, |_, alive, env| {
-                env.extend_from_slice(alive);
-                Ok(())
-            })
+            .compile_and_execute_with_lists(
+                &device,
+                &mut encoder,
+                &mut prepared,
+                |_, alive, _, env| {
+                    env.extend_from_slice(alive);
+                    Ok(())
+                },
+            )
             .unwrap();
         assert_eq!(outputs.executed_pass_count(), 1);
         assert_eq!(prepared, vec![active_tile.index()]);

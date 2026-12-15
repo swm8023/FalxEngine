@@ -41,7 +41,40 @@ fn stack_library() -> ShaderLibrary {
         let mut variant = lib.variants[0].clone();
         variant.role = role.into();
         variant.pass = role.into();
-        variant.bindings.clear();
+        if role == "velocity" {
+            variant.shader = "engine/velocity.shader.toml".into();
+            variant.bindings = vec![
+                Binding {
+                    group: 0,
+                    binding: 0,
+                    name: "geometry".into(),
+                    kind: BindingKind::Uniform,
+                    stages: vec![Stage::Vertex, Stage::Fragment],
+                    fields: Vec::new(),
+                    minimum_size: None,
+                },
+                Binding {
+                    group: 1,
+                    binding: 0,
+                    name: "surface".into(),
+                    kind: BindingKind::Uniform,
+                    stages: vec![Stage::Vertex, Stage::Fragment],
+                    fields: Vec::new(),
+                    minimum_size: None,
+                },
+                Binding {
+                    group: 2,
+                    binding: 0,
+                    name: "object".into(),
+                    kind: BindingKind::Uniform,
+                    stages: vec![Stage::Vertex, Stage::Fragment],
+                    fields: Vec::new(),
+                    minimum_size: None,
+                },
+            ];
+        } else {
+            variant.bindings.clear();
+        }
         lib.variants.push(variant);
     }
     lib

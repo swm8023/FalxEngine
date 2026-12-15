@@ -223,7 +223,6 @@ impl ViewPostState {
 pub struct GeometrySetup {
     pub role: Name,
     pub uniform: gfx::Buffer,
-    pub masks: Vec<gfx::Buffer>,
 }
 
 impl GeometrySetup {
@@ -413,21 +412,18 @@ fn build_uniforms(
     (buf, geometry)
 }
 
-/// Append motion data only for an object with continuous camera and mesh history.
-pub fn append_previous(
-    bytes: &mut Vec<u8>,
+/// Returns an object's previous-frame model matrix only when camera and mesh history are continuous.
+pub fn previous_model(
     previous: Option<&ViewPostState>,
     pass: &PbrPass,
     size: Size,
     obj: &PbrDrawItem,
-) {
-    let model = previous
+) -> Option<Mat4> {
+    previous
         .filter(|h| h.size == size && continuous(h.camera, pass.camera))
         .and_then(|h| h.models.get(&obj.object_key))
         .filter(|m| m.0 == obj.mesh.uid)
-        .map(|m| m.1);
-    bytes.extend_from_slice(&matrix_bytes(model.unwrap_or(obj.model)));
-    vec4(bytes, [model.is_some() as u8 as f32, 0., 0., 0.]);
+        .map(|m| m.1)
 }
 
 enum StepInput {

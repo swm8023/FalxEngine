@@ -6,6 +6,7 @@ use crate::foundation::math::{Mat4, Vec3, Vec4};
 
 #[derive(Clone)]
 pub struct Lens {
+    pub object_index: u32,
     pub slot: (u64, usize),
     pub model: Mat4,
     pub min: [f32; 3],
@@ -100,6 +101,7 @@ mod tests {
 
     fn fixture() -> Lens {
         Lens {
+            object_index: 0,
             slot: (1, 0),
             model: Mat4::from_translation(Vec3::new(0.1, 0., -2.)),
             min: [-0.07, -0.07, -0.008],

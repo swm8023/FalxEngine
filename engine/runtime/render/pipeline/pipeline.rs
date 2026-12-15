@@ -16,12 +16,12 @@ use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
     DEPTH, FrameGlobals, OFFSCREEN, PbrShaders, Pipeline, PipelineExecEnv, PipelineKey,
     SCENE_COLOR, SHADOW_DEPTH, SceneTextures, ViewBuildContext, ViewPreparedData,
-    build_pipeline_with_empty,
-    collect_lights, forward, planar, post, shadow,
+    build_pipeline_with_empty, collect_lights, forward, post, shadow,
 };
 use crate::render::graph::{
     RenderGraphCache, ResourceStateFlags, RgCaptureMode, RgTextureDesc,
 };
+use crate::render::scene_draw::ParallelRunner;
 use crate::render::{Frame, RenderTarget, TargetKind};
 use crate::rhi::{gfx, gpu};
 use std::collections::{HashMap, HashSet};
@@ -39,7 +39,6 @@ struct FrameSlot {
     submission: Option<gpu::SubmissionId>,
     offscreen_outputs: HashMap<TargetId, ([u32; 2], gfx::Texture, gfx::TextureView)>,
     resources: DrawResources,
-    shadow_resources: DrawResources,
 }
 
 #[derive(Default)]
@@ -54,6 +53,7 @@ pub struct PbrRenderer {
     atlases: HashMap<u64, shadow::Atlas>,
     pass_count: usize,
     last_rp_group_count: usize,
+    last_compiled_renderer_list_count: usize,
     // Advance once per frame so multiple views see the same phase.
     animation_seconds: f64,
     warning: Option<&'static str>,
@@ -149,6 +149,11 @@ impl PbrRenderer {
 
     pub fn last_render_pass_group_count(&self) -> usize {
         self.last_rp_group_count
+    }
+
+    /// Number of surviving non-empty `RendererList`s actually built and sorted after RG culling.
+    pub fn last_compiled_renderer_list_count(&self) -> usize {
+        self.last_compiled_renderer_list_count
     }
 
     /// Physical bytes resident in RenderGraph v2's transient resource pool (excluding Memoryless).
@@ -254,7 +259,7 @@ impl PbrRenderer {
             None
         };
 
-        let mut features = {
+        let features = {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::Prewarm", frame.number);
             self.prewarm(device, shaders, frame, present_format)?
         };
@@ -285,13 +290,16 @@ impl PbrRenderer {
         };
         let enable_planar = recipe.has_feature("PlanarFeature");
 
+        let min_ubo_align = device.capabilities().min_uniform_buffer_offset_alignment;
         let frame_slot = &mut self.frames[slot_idx];
+        frame_slot.resources.begin_frame(min_ubo_align);
+        let mut frame_lists = forward::FrameRendererLists::new(ParallelRunner::new());
         let mut atlases = HashMap::new();
         let mut pending_post_states = HashMap::new();
 
         // Record, compile, execute, and submit while borrowing `frame_slot` in place so any
         // error preserves cached offscreen outputs and uniform/binding pools cleanly.
-        let run_result: Result<(gpu::SubmissionId, usize, usize)> = (|| {
+        let run_result: Result<(gpu::SubmissionId, usize, usize, usize)> = (|| {
             let mut graph = self.rg_cache.begin_frame::<PipelineExecEnv<'_>>();
             graph.blackboard_mut().insert(frame_globals.clone());
 
@@ -325,13 +333,13 @@ impl PbrRenderer {
                 };
 
                 let mut lights = collect_lights(pass, animation_seconds);
-                let (atlas, shadow_update) = shadow::Atlas::prepare(
+                let (mut atlas, mut shadow_update) = shadow::Atlas::prepare(
                     device,
                     self.atlases.get(&pass.view_key),
                     shadow_size,
                     &mut lights,
                     queued.casters,
-                    &mut frame_slot.shadow_resources,
+                    &mut frame_slot.resources,
                 )?;
                 let scope_name = format!("View_{view_idx}_{}", pass.view_key);
                 graph.with_scope(scope_name, |g| -> Result<()> {
@@ -382,12 +390,15 @@ impl PbrRenderer {
                         }
                     });
                     let prev_post_state = self.post_states.get(&pass.view_key);
+                    let shadow_was_dirty = shadow_update.is_some();
                     let mut view_ctx = ViewBuildContext {
+                        view_idx,
                         device,
                         shaders,
                         pipelines: &self.pipelines,
                         cache: &mut self.cache,
                         resources: &mut frame_slot.resources,
+                        frame_lists: &mut frame_lists,
                         pass,
                         size,
                         output_format,
@@ -400,38 +411,59 @@ impl PbrRenderer {
                             .viewport_projection(aspect, pass.orthographic_height)
                             .view_projection(),
                         prepared: ViewPreparedData {
-                            shadow_update,
+                            shadow_update: None,
+                            shadow_had_draws: atlas.had_draws,
                             ..Default::default()
                         },
                     };
 
-                    // Explicit ViewPrepare stage (linear, no hidden cross-feature mutations):
-                    // 1. Post plan, TAA jitter, and keyed cross-frame history import
+                    // 1. Post plan, TAA jitter, and keyed cross-frame history import (finalizes view_proj).
                     if let Some(plan) = post_plan {
                         crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewPrepare::Post");
                         post::prepare_view(g, &mut view_ctx, &mut scene, plan, prev_post_state)?;
                     }
-                    // 2. Planar mirror / lens capture culling & transient RG handles
-                    if enable_planar {
-                        crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewPrepare::Planar");
-                        planar::prepare_view_captures(g, &mut view_ctx, &mut scene, &queued.lenses);
-                    }
-                    // 3. Unified draw collection across primary, prepass, shadow, and planar captures
-                    {
-                        crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewPrepare::DrawCollection");
-                        forward::prepare_all_view_draws(
-                            g,
-                            &mut view_ctx,
-                            &queued.meshes,
-                            &mut features.forward_keys,
-                            prev_post_state,
-                            scene.reuse_depth,
-                        )?;
-                    }
 
+                    // 2. Early two-stage coarse culling (Stage 1: Primary + dirty Shadows; Stage 2: visible Planar)
+                    //    plus Pass-level Group 0 resources (View / Sky / Planar captures).
+                    let (captures, view_pass_data) = {
+                        crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewPrepare::CullAndPassData");
+                        view_ctx.frame_lists.prepare_view(
+                            view_idx,
+                            g,
+                            view_ctx.device,
+                            view_ctx.shaders,
+                            view_ctx.pipelines,
+                            view_ctx.cache,
+                            view_ctx.resources,
+                            view_ctx.pass,
+                            &queued.meshes,
+                            queued.materials,
+                            &queued.lenses,
+                            view_ctx.size,
+                            view_ctx.shadow_size,
+                            &view_ctx.lights,
+                            view_ctx.view_proj,
+                            prev_post_state,
+                            view_ctx.prepared.post.as_ref(),
+                            shadow_update.as_mut(),
+                            enable_planar,
+                            view_ctx.custom_vertices,
+                            animation_seconds,
+                            &mut scene,
+                        )?
+                    };
+                    view_ctx.prepared.shadow_update = shadow_update;
+                    view_ctx.prepared.planar_captures = captures;
+                    view_ctx.prepared.view_pass_data = Some(view_pass_data);
+                    view_ctx.set_planar_color_handles(scene.planar_colors.clone());
+
+                    // 3. Setup phase: features register RendererListFilters & RenderGraph passes.
                     {
                         crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewPrepare::BuildGraph");
                         recipe.build_view(g, &mut view_ctx, scene, &self.extensions)?;
+                    }
+                    if shadow_was_dirty {
+                        atlas.had_draws = view_ctx.prepared.shadow_had_draws;
                     }
                     if let Some(post) = view_ctx.prepared.post {
                         pending_post_states.insert(pass.view_key, post.next);
@@ -443,28 +475,46 @@ impl PbrRenderer {
 
             let mut exec_env = PipelineExecEnv {
                 pipelines: &self.pipelines,
-                resources: &mut frame_slot.resources,
+                frame_lists: &mut frame_lists,
                 globals: &frame_globals,
             };
             let mut encoder = device.encoder();
             #[cfg(feature = "profiler")]
             encoder.set_profile_frame(frame.number);
-            let outputs = graph.compile_and_execute(device, &mut encoder, &mut exec_env)?;
+            let cache_ref = &mut self.cache;
+            let resources_ref = &mut frame_slot.resources;
+            let outputs = graph.compile_and_execute_with_lists(
+                device,
+                &mut encoder,
+                &mut exec_env,
+                |dev, alive_list_ids, resolved, env| {
+                    env.frame_lists.prepare_alive_lists(
+                        dev,
+                        shaders,
+                        env.pipelines,
+                        cache_ref,
+                        resources_ref,
+                        alive_list_ids,
+                        resolved,
+                    )
+                },
+            )?;
+            let compiled_lists = exec_env.frame_lists.system.compiled_count();
             let cmd = encoder.finish();
             let submission = device.queue().submit(vec![cmd])?;
             Ok((
                 submission,
                 outputs.executed_pass_count(),
                 outputs.render_pass_group_count(),
+                compiled_lists,
             ))
         })();
 
-        let (submission, pass_count, rp_group_count) = match run_result {
+        let (submission, pass_count, rp_group_count, compiled_lists) = match run_result {
             Ok(done) => done,
             Err(err) => {
                 self.rg_cache.rollback_frame_submission();
                 frame_slot.resources.finish();
-                frame_slot.shadow_resources.finish();
                 return Err(err);
             }
         };
@@ -475,12 +525,12 @@ impl PbrRenderer {
         self.rg_cache.retire_missing_view_histories(&active_views);
         self.rg_cache.commit_frame_submission(4);
         frame_slot.resources.finish();
-        frame_slot.shadow_resources.finish();
         frame_slot.submission = Some(submission);
         self.atlases = atlases;
         self.post_states = pending_post_states;
         self.pass_count = pass_count;
         self.last_rp_group_count = rp_group_count;
+        self.last_compiled_renderer_list_count = compiled_lists;
 
         if let Some(frame_target) = acquired {
             drop(frame_target.color);
@@ -598,8 +648,8 @@ mod tests {
             inputs: Vec::new(),
             workgroup_size: [0, 0, 0],
         };
-        let mk_binding = |binding: u32, name: &str, kind: BindingKind| Binding {
-            group: 0,
+        let mk_binding = |group: u32, binding: u32, name: &str, kind: BindingKind| Binding {
+            group,
             binding,
             name: name.into(),
             kind,
@@ -618,11 +668,13 @@ mod tests {
             values: forward_vals,
             property_bindings: BTreeMap::new(),
             bindings: vec![
-                mk_binding(0, "view", BindingKind::Uniform),
-                mk_binding(1, "object", BindingKind::Uniform),
-                mk_binding(2, "material", BindingKind::Uniform),
-                mk_binding(3, "shadow_map", BindingKind::DepthTexture2D),
-                mk_binding(4, "planar_color", BindingKind::Texture2D),
+                mk_binding(0, 0, "view", BindingKind::Uniform),
+                mk_binding(0, 1, "shadow_map", BindingKind::DepthTexture2D),
+                mk_binding(0, 2, "shadow_sampler", BindingKind::ComparisonSampler),
+                mk_binding(1, 0, "material", BindingKind::Uniform),
+                mk_binding(2, 0, "object", BindingKind::Uniform),
+                mk_binding(2, 1, "lightmap", BindingKind::Texture2D),
+                mk_binding(2, 2, "planar_color", BindingKind::Texture2D),
             ],
             stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
             cull: "back".into(),
@@ -636,9 +688,9 @@ mod tests {
             values: BTreeMap::new(),
             property_bindings: BTreeMap::new(),
             bindings: vec![
-                mk_binding(0, "sky", BindingKind::Uniform),
-                mk_binding(1, "skybox_map", BindingKind::TextureCube),
-                mk_binding(2, "skybox_sampler", BindingKind::Sampler),
+                mk_binding(0, 0, "sky", BindingKind::Uniform),
+                mk_binding(0, 1, "skybox_map", BindingKind::TextureCube),
+                mk_binding(0, 2, "skybox_sampler", BindingKind::Sampler),
             ],
             stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
             cull: "none".into(),
@@ -652,8 +704,8 @@ mod tests {
             values: BTreeMap::new(),
             property_bindings: BTreeMap::new(),
             bindings: vec![
-                mk_binding(0, "src", BindingKind::Texture2D),
-                mk_binding(1, "depth_tex", BindingKind::DepthTexture2D),
+                mk_binding(0, 0, "src", BindingKind::Texture2D),
+                mk_binding(0, 1, "depth_tex", BindingKind::DepthTexture2D),
             ],
             stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
             cull: "none".into(),
@@ -669,7 +721,7 @@ mod tests {
                 role: "tone_map".into(),
                 values: vals,
                 property_bindings: BTreeMap::new(),
-                bindings: vec![mk_binding(0, "scene_color", BindingKind::Texture2D)],
+                bindings: vec![mk_binding(0, 0, "scene_color", BindingKind::Texture2D)],
                 stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
                 cull: "none".into(),
                 depth_write: false,
@@ -683,10 +735,28 @@ mod tests {
             values: BTreeMap::new(),
             property_bindings: BTreeMap::new(),
             bindings: vec![
-                mk_binding(0, "shadow", BindingKind::Uniform),
-                mk_binding(1, "object", BindingKind::Uniform),
+                mk_binding(0, 0, "shadow", BindingKind::Uniform),
+                mk_binding(2, 0, "object", BindingKind::Uniform),
             ],
             stages: vec![mk_stage(Stage::Vertex)],
+            cull: "back".into(),
+            depth_write: true,
+            blend: "opaque".into(),
+        });
+        lib.variants.push(ShaderVariant {
+            shader: "engine/shadow.shader.toml".into(),
+            pass: "shadow_mask".into(),
+            role: "shadow_mask".into(),
+            values: BTreeMap::new(),
+            property_bindings: BTreeMap::new(),
+            bindings: vec![
+                mk_binding(0, 0, "shadow", BindingKind::Uniform),
+                mk_binding(1, 0, "surface", BindingKind::Uniform),
+                mk_binding(1, 1, "albedo", BindingKind::Texture2D),
+                mk_binding(1, 2, "linear_sampler", BindingKind::Sampler),
+                mk_binding(2, 0, "object", BindingKind::Uniform),
+            ],
+            stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
             cull: "back".into(),
             depth_write: true,
             blend: "opaque".into(),
@@ -914,7 +984,40 @@ mod tests {
             let mut variant = lib.variants[0].clone();
             variant.role = role.into();
             variant.pass = role.into();
-            variant.bindings.clear();
+            if role == "velocity" {
+                variant.shader = "engine/velocity.shader.toml".into();
+                variant.bindings = vec![
+                    Binding {
+                        group: 0,
+                        binding: 0,
+                        name: "geometry".into(),
+                        kind: BindingKind::Uniform,
+                        stages: vec![Stage::Vertex, Stage::Fragment],
+                        fields: Vec::new(),
+                        minimum_size: None,
+                    },
+                    Binding {
+                        group: 1,
+                        binding: 0,
+                        name: "surface".into(),
+                        kind: BindingKind::Uniform,
+                        stages: vec![Stage::Vertex, Stage::Fragment],
+                        fields: Vec::new(),
+                        minimum_size: None,
+                    },
+                    Binding {
+                        group: 2,
+                        binding: 0,
+                        name: "object".into(),
+                        kind: BindingKind::Uniform,
+                        stages: vec![Stage::Vertex, Stage::Fragment],
+                        fields: Vec::new(),
+                        minimum_size: None,
+                    },
+                ];
+            } else {
+                variant.bindings.clear();
+            }
             lib.variants.push(variant);
         }
         let mut device = FakeDevice::default_wgpu_like();
@@ -1109,5 +1212,190 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn empty_transparent_culls_transparent_and_cascades_opaque_snapshot() {
+        let lib = test_shader_library();
+        let mut dev = FakeDevice::mobile_tbdr();
+        let mut renderer = PbrRenderer::default();
+        renderer.set_rg_capture_mode(RgCaptureMode::Live);
+
+        // Place transmissive glass object far behind the camera so Stage 1 coarse cull rejects it.
+        let mut pass = make_test_pass(1, 400, true, true);
+        pass.objects[1].model = Mat4::from_translation([0.0, 0.0, 60.0].into());
+        pass.objects[1].world_center = [0.0, 0.0, 60.0];
+        let frame = Frame {
+            number: 1,
+            pbr_passes: vec![pass],
+        };
+        assert!(
+            renderer
+                .draw(&mut dev, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
+        let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        let trn = snap
+            .passes
+            .iter()
+            .find(|p| p.name == "Transparent")
+            .unwrap();
+        let os = snap
+            .passes
+            .iter()
+            .find(|p| p.name == "OpaqueSnapshot")
+            .unwrap();
+        let fwd = snap
+            .passes
+            .iter()
+            .find(|p| p.name == "ForwardOpaque")
+            .unwrap();
+        let sky = snap.passes.iter().find(|p| p.name == "Skybox").unwrap();
+        assert!(trn.is_culled, "empty Transparent must be culled by RG");
+        assert!(
+            os.is_culled,
+            "OpaqueSnapshot must cascade-cull when Transparent is culled"
+        );
+        assert!(!fwd.is_culled);
+        assert_eq!(fwd.rp_group_id, sky.rp_group_id);
+        // Only ForwardOpaque survived (Transparent + OpaqueSnapshot were culled).
+        assert_eq!(renderer.last_compiled_renderer_list_count(), 1);
+    }
+
+    #[test]
+    fn empty_forward_opaque_keeps_clear_with_zero_draw_list_builds() {
+        let lib = test_shader_library();
+        let mut dev = FakeDevice::mobile_tbdr();
+        let mut renderer = PbrRenderer::default();
+        renderer.set_rg_capture_mode(RgCaptureMode::Live);
+
+        let mut pass = make_test_pass(1, 401, false, false);
+        pass.objects.clear();
+        let frame = Frame {
+            number: 1,
+            pbr_passes: vec![pass],
+        };
+        assert!(
+            renderer
+                .draw(&mut dev, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
+        let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        let fwd = snap
+            .passes
+            .iter()
+            .find(|p| p.name == "ForwardOpaque")
+            .unwrap();
+        let trn = snap
+            .passes
+            .iter()
+            .find(|p| p.name == "Transparent")
+            .unwrap();
+        assert!(
+            !fwd.is_culled,
+            "ForwardOpaque (KeepPassIfEmpty) must stay alive to preserve WriteClear"
+        );
+        assert!(trn.is_culled);
+        assert_eq!(
+            renderer.last_compiled_renderer_list_count(),
+            0,
+            "empty scene must compile zero RendererLists"
+        );
+    }
+
+    #[test]
+    fn shadow_atlas_skips_when_static_clears_when_emptied_and_culls_when_already_clean() {
+        use crate::fileloader::cooked::{LightData, LightKind};
+        use crate::render::pbr::PbrLight;
+
+        let lib = test_shader_library();
+        let mut dev = FakeDevice::default_wgpu_like();
+        let mut renderer = PbrRenderer::default();
+        renderer.set_rg_capture_mode(RgCaptureMode::Live);
+
+        let make_sun = |yaw: f32| PbrLight {
+            model: Mat4::from_rotation_y(yaw) * Mat4::from_rotation_x(-0.8),
+            data: LightData {
+                kind: LightKind::Directional,
+                color: [1.0, 1.0, 1.0],
+                intensity: 3.0,
+                range: 50.0,
+                inner_cone: 0.4,
+                outer_cone: 0.6,
+                cast_shadow: true,
+                shadow_bias: 0.002,
+                source_radius: 0.0,
+                rect_size: [1.0, 1.0],
+                baked_diffuse: 0.0,
+                flicker: 0.0,
+            },
+        };
+
+        // Frame 1: shadow caster present -> ShadowMap executes and builds ShadowTile_0.
+        let mut pass = make_test_pass(1, 402, false, false);
+        pass.objects[0].cast_shadow = true;
+        pass.lights.push(make_sun(0.2));
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pass.clone()],
+                },
+            )
+            .unwrap();
+        let snap1 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        let sm1 = snap1.passes.iter().find(|p| p.name == "ShadowMap").unwrap();
+        assert!(!sm1.is_culled);
+        assert_eq!(renderer.last_compiled_renderer_list_count(), 2); // ShadowTile_0 + ForwardOpaque
+
+        // Frame 2: static unchanged scene -> ShadowMap skipped entirely (no shadow coarse cull).
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 2,
+                    pbr_passes: vec![pass.clone()],
+                },
+            )
+            .unwrap();
+        let snap2 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        assert!(!snap2.passes.iter().any(|p| p.name == "ShadowMap"));
+        assert_eq!(renderer.last_compiled_renderer_list_count(), 1); // ForwardOpaque only
+
+        // Frame 3: casters removed -> ShadowMap clears stale shadows (KeepPassIfEmpty) with 0 shadow builds.
+        pass.objects[0].cast_shadow = false;
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 3,
+                    pbr_passes: vec![pass.clone()],
+                },
+            )
+            .unwrap();
+        let snap3 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        let sm3 = snap3.passes.iter().find(|p| p.name == "ShadowMap").unwrap();
+        assert!(!sm3.is_culled);
+        assert_eq!(renderer.last_compiled_renderer_list_count(), 1); // ForwardOpaque only (ShadowTile_0 empty)
+
+        // Frame 4: sun rotates while atlas is already clean and 0 casters -> RG culls ShadowMap!
+        pass.lights[0] = make_sun(0.9);
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 4,
+                    pbr_passes: vec![pass],
+                },
+            )
+            .unwrap();
+        let snap4 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        let sm4 = snap4.passes.iter().find(|p| p.name == "ShadowMap").unwrap();
+        assert!(sm4.is_culled, "clean atlas with 0 shadow casters must cull ShadowMap");
     }
 }

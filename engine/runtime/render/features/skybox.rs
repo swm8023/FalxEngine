@@ -19,9 +19,9 @@ impl RenderFeature for SkyboxFeature {
     ) -> Result<()> {
         let sky = view
             .prepared
-            .forward
+            .view_pass_data
             .as_mut()
-            .and_then(|f| f.background.sky.take());
+            .and_then(|f| f.primary_sky.take());
         let exterior = view
             .prepared
             .post

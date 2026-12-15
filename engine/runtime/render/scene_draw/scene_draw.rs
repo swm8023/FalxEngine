@@ -463,7 +463,11 @@ mod tests {
         let mut env = ();
         let mut observed_alive = Vec::new();
         graph
-            .compile_and_execute_with_lists(&device, &mut encoder, &mut env, |_dev, alive, _| {
+            .compile_and_execute_with_lists(
+                &device,
+                &mut encoder,
+                &mut env,
+                |_dev, alive, _resolved, _| {
                 observed_alive = alive.to_vec();
                 assert_eq!(lists.alive_unique_objects(alive), vec![0]);
                 lists.build_alive_lists(&runner, alive, |_, _, _| {
