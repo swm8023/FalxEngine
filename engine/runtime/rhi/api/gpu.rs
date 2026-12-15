@@ -73,10 +73,12 @@ pub struct Capabilities {
     pub max_texture_size_3d: u32,
     pub max_bind_groups: u32,
     pub max_color_attachments: u32,
+    pub min_uniform_buffer_offset_alignment: u32,
     pub compressed_bc: bool,
     pub compressed_astc: bool,
     pub load_op_dont_care: bool,
     pub transient_attachments: bool,
+    pub is_tile_based: bool,
     pub native_subpasses: bool,
     pub framebuffer_fetch: bool,
 }
@@ -132,6 +134,23 @@ pub struct BindingLayoutEntry {
     pub binding: u32,
     pub visibility: ShaderStages,
     pub kind: BindingKind,
+    pub has_dynamic_offset: bool,
+}
+
+impl BindingLayoutEntry {
+    pub const fn new(binding: u32, visibility: ShaderStages, kind: BindingKind) -> Self {
+        Self {
+            binding,
+            visibility,
+            kind,
+            has_dynamic_offset: false,
+        }
+    }
+
+    pub const fn with_dynamic_offset(mut self) -> Self {
+        self.has_dynamic_offset = true;
+        self
+    }
 }
 
 pub enum Binding<'a> {
@@ -310,7 +329,7 @@ pub struct RecordedDepth {
 #[doc(hidden)]
 pub enum RenderCommand {
     Pipeline(GraphicsPipeline),
-    Binding(u32, Bindings),
+    Binding(u32, Bindings, Vec<u32>),
     VertexBuffer(u32, Buffer, Range<u64>),
     IndexBuffer(Buffer, Range<u64>, IndexFormat),
     Viewport([u32; 4]),
@@ -519,6 +538,7 @@ impl CommandEncoder {
 #[derive(Default)]
 struct RenderState {
     pipeline: Option<usize>,
+    bind_groups: [Option<usize>; 4],
     vertex0: Option<usize>,
     index: Option<usize>,
 }
@@ -542,7 +562,30 @@ impl RenderPass<'_> {
     }
 
     pub fn set_bind_group(&mut self, index: u32, bindings: &Bindings) {
-        self.0.push(RenderCommand::Binding(index, bindings.clone()));
+        self.set_bind_group_with_offsets(index, bindings, &[]);
+    }
+
+    pub fn set_bind_group_with_offsets(
+        &mut self,
+        index: u32,
+        bindings: &Bindings,
+        dynamic_offsets: &[u32],
+    ) {
+        if let Some(slot) = self.1.bind_groups.get_mut(index as usize) {
+            if let Some(i) = *slot
+                && let RenderCommand::Binding(_, old, old_offsets) = &self.0[i]
+                && old.same_resource(bindings)
+                && old_offsets.as_slice() == dynamic_offsets
+            {
+                return;
+            }
+            *slot = Some(self.0.len());
+        }
+        self.0.push(RenderCommand::Binding(
+            index,
+            bindings.clone(),
+            dynamic_offsets.to_vec(),
+        ));
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Buffer, bytes: Range<u64>) {
@@ -877,15 +920,79 @@ mod tests {
             max_texture_size_3d: 256,
             max_bind_groups: 4,
             max_color_attachments: 4,
+            min_uniform_buffer_offset_alignment: 256,
             compressed_bc: false,
             compressed_astc: true,
             load_op_dont_care: true,
             transient_attachments: true,
+            is_tile_based: true,
             native_subpasses: false,
             framebuffer_fetch: false,
         };
-        assert!(caps.load_op_dont_care && caps.transient_attachments);
+        assert!(caps.load_op_dont_care && caps.transient_attachments && caps.is_tile_based);
+        assert_eq!(caps.min_uniform_buffer_offset_alignment, 256);
         assert!(!caps.native_subpasses && !caps.framebuffer_fetch);
+    }
+
+    #[test]
+    fn pass_records_dynamic_offsets_and_deduplicates_per_bind_group_slot() {
+        let id = DeviceId::allocate();
+        let mut encoder = CommandEncoder::new(id);
+        let group_pass = Bindings::new(id, "pass");
+        let group_mat_a = Bindings::new(id, "mat_a");
+        let group_mat_b = Bindings::new(id, "mat_b");
+        let group_obj = Bindings::new(id, "obj");
+
+        {
+            let mut pass = encoder.render_pass(RenderPassDesc {
+                label: "dynamic_offsets",
+                colors: &[],
+                depth: None,
+            });
+            pass.set_bind_group(0, &group_pass);
+            pass.set_bind_group(0, &group_pass); // duplicate skipped
+            pass.set_bind_group(1, &group_mat_a);
+            pass.set_bind_group_with_offsets(2, &group_obj, &[0]);
+            pass.set_bind_group_with_offsets(2, &group_obj, &[0]); // identical offset skipped
+            pass.set_bind_group_with_offsets(2, &group_obj, &[256]); // new offset emitted
+            pass.set_bind_group(1, &group_mat_b); // new group emitted
+            pass.set_bind_group_with_offsets(2, &group_obj, &[256]); // still identical slot 2 skipped
+        }
+        {
+            // New render pass resets per-slot cache.
+            let mut pass = encoder.render_pass(RenderPassDesc {
+                label: "second_pass",
+                colors: &[],
+                depth: None,
+            });
+            pass.set_bind_group_with_offsets(2, &group_obj, &[256]);
+        }
+
+        let commands = encoder.finish().into_commands(id).unwrap();
+        let [
+            Command::Render {
+                commands: first, ..
+            },
+            Command::Render {
+                commands: second, ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected two render passes");
+        };
+        assert_eq!(first.len(), 5);
+        assert_eq!(second.len(), 1);
+        match &first[3] {
+            RenderCommand::Binding(2, _, offsets) => assert_eq!(offsets.as_slice(), &[256]),
+            _ => panic!("expected dynamic offset binding at index 3"),
+        }
+        match &second[0] {
+            RenderCommand::Binding(2, _, offsets) => assert_eq!(offsets.as_slice(), &[256]),
+            _ => panic!("expected binding in second pass after state reset"),
+        }
+        let dyn_entry = BindingLayoutEntry::new(0, ShaderStages::VERTEX, BindingKind::Uniform)
+            .with_dynamic_offset();
+        assert!(dyn_entry.has_dynamic_offset);
     }
 
     #[cfg(feature = "profiler")]

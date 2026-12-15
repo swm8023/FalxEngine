@@ -151,6 +151,7 @@ pub async fn verify_compute(device: &dyn gpu::Device, shader: gpu::ShaderStage<'
         binding: 0,
         visibility: gpu::ShaderStages::COMPUTE,
         kind: gpu::BindingKind::Storage { read_only: false },
+        has_dynamic_offset: false,
     }])?;
     let bindings = device.bind_group(
         &layout,

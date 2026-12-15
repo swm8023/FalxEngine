@@ -677,6 +677,7 @@ fn layout_entry(binding: &Binding) -> Result<gpu::BindingLayoutEntry> {
         binding: binding.binding,
         visibility,
         kind,
+        has_dynamic_offset: false,
     })
 }
 

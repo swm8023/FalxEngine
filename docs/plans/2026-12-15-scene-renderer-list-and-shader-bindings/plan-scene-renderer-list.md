@@ -25,11 +25,11 @@
 
 **Acceptance:** `gpu::BindingLayoutEntry` supports `has_dynamic_offset`, `gpu::Capabilities` exposes `min_uniform_buffer_offset_alignment` and `is_tile_based`, `gpu::RenderPass::set_bind_group_with_offsets` records and deduplicates per-slot bindings/offsets, and `WgpuDevice` forwards dynamic offsets and validates alignment.
 
-- [ ] **Step 1:** Add RED unit tests in `engine/runtime/rhi/api/gpu.rs` asserting `set_bind_group_with_offsets` records dynamic offsets, deduplicates identical `(slot, group, offsets)` across consecutive calls, re-emits when either the group or offset changes, and resets per render pass; run `cargo test -p falx-runtime --lib rhi::` to confirm compilation/behavior failure before implementation.
-- [ ] **Step 2:** Extend `BindingLayoutEntry` (adding `has_dynamic_offset: bool` with helper/default constructors), `Capabilities` (`min_uniform_buffer_offset_alignment: u32`, `is_tile_based: bool`), `RenderCommand::Binding(u32, Bindings, Vec<u32>)`, and `RenderPass` / `RenderState` (per-slot `0..4` dedup tracking) in `engine/runtime/rhi/api/gpu.rs`.
-- [ ] **Step 3:** Wire `has_dynamic_offset`, `limits.min_uniform_buffer_offset_alignment`, `is_tile_based` (`info.transient_saves_memory == Some(true) || cfg!(target_os = "android")`), dynamic offset alignment checks, and `pass.set_bind_group(*index, raw, offsets)` in `engine/runtime/rhi/wgpu/wgpu_device.rs` and `engine/runtime/rhi/wgpu/gpu_device.rs`; update `FakeDevice` in `engine/runtime/render/graph/tests.rs` and any existing `BindingLayoutEntry` / `Capabilities` struct literals.
-- [ ] **Step 4:** Run `cargo test -p falx-runtime --lib rhi::` and `cargo test -p falx-runtime --lib render::graph::` and verify all tests pass with zero warnings.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 1 files; record commit hash + subject.
+- [x] **Step 1:** Add RED unit tests in `engine/runtime/rhi/api/gpu.rs` asserting `set_bind_group_with_offsets` records dynamic offsets, deduplicates identical `(slot, group, offsets)` across consecutive calls, re-emits when either the group or offset changes, and resets per render pass; run `cargo test -p falx-runtime --lib rhi::` to confirm compilation/behavior failure before implementation.
+- [x] **Step 2:** Extend `BindingLayoutEntry` (adding `has_dynamic_offset: bool` with helper/default constructors), `Capabilities` (`min_uniform_buffer_offset_alignment: u32`, `is_tile_based: bool`), `RenderCommand::Binding(u32, Bindings, Vec<u32>)`, and `RenderPass` / `RenderState` (per-slot `0..4` dedup tracking) in `engine/runtime/rhi/api/gpu.rs`.
+- [x] **Step 3:** Wire `has_dynamic_offset`, `limits.min_uniform_buffer_offset_alignment`, `is_tile_based` (`info.transient_saves_memory == Some(true) || cfg!(target_os = "android")`), dynamic offset alignment checks, and `pass.set_bind_group(*index, raw, offsets)` in `engine/runtime/rhi/wgpu/wgpu_device.rs` and `engine/runtime/rhi/wgpu/gpu_device.rs`; update `FakeDevice` in `engine/runtime/render/graph/tests.rs` and any existing `BindingLayoutEntry` / `Capabilities` struct literals.
+- [x] **Step 4:** Run `cargo test -p falx-runtime --lib rhi::` and `cargo test -p falx-runtime --lib render::graph::` and verify all tests pass with zero warnings.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 1 files; record commit hash + subject.
 
 ---
 

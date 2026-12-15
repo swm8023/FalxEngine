@@ -417,12 +417,12 @@ fn binding_layout(entry: gpu::BindingLayoutEntry) -> wgpu::BindGroupLayoutEntry 
     let ty = match entry.kind {
         gpu::BindingKind::Uniform => wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
+            has_dynamic_offset: entry.has_dynamic_offset,
             min_binding_size: None,
         },
         gpu::BindingKind::Storage { read_only } => wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
+            has_dynamic_offset: entry.has_dynamic_offset,
             min_binding_size: None,
         },
         gpu::BindingKind::Sampler => {
@@ -727,10 +727,12 @@ impl gpu::Device for WgpuDevice {
             max_texture_size_3d: limits.max_texture_dimension_3d,
             max_bind_groups: limits.max_bind_groups,
             max_color_attachments: limits.max_color_attachments,
+            min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment.max(1),
             compressed_bc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
             compressed_astc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
             load_op_dont_care: self.load_op_dont_care,
             transient_attachments: self.transient_attachments,
+            is_tile_based: self.transient_attachments || cfg!(target_os = "android"),
             native_subpasses: false,
             framebuffer_fetch: false,
         }
@@ -955,7 +957,14 @@ impl gpu::Device for WgpuDevice {
             entries
                 .windows(2)
                 .all(|pair| pair[0].binding != pair[1].binding)
-                && entries.iter().all(|entry| !entry.visibility.is_empty()),
+                && entries.iter().all(|entry| {
+                    !entry.visibility.is_empty()
+                        && (!entry.has_dynamic_offset
+                            || matches!(
+                                entry.kind,
+                                gpu::BindingKind::Uniform | gpu::BindingKind::Storage { .. }
+                            ))
+                }),
             "invalid bind group layout",
         )?;
         if let Some(layout) = self.cache.borrow().layouts.get(&entries) {
@@ -1520,8 +1529,17 @@ impl WgpuDevice {
                     }
                     pass.set_pipeline(&gp.raw)
                 }
-                gpu::RenderCommand::Binding(index, bindings) => {
-                    pass.set_bind_group(*index, bindings.get::<wgpu::BindGroup>(self.id)?, &[])
+                gpu::RenderCommand::Binding(index, bindings, offsets) => {
+                    let align = self.device.limits().min_uniform_buffer_offset_alignment.max(1);
+                    ensure(
+                        offsets.iter().all(|offset| offset.is_multiple_of(align)),
+                        "unaligned dynamic uniform buffer offset",
+                    )?;
+                    pass.set_bind_group(
+                        *index,
+                        bindings.get::<wgpu::BindGroup>(self.id)?,
+                        offsets,
+                    )
                 }
                 gpu::RenderCommand::VertexBuffer(slot, buffer, range) => pass.set_vertex_buffer(
                     *slot,
@@ -2115,6 +2133,7 @@ impl gfx::Device for WgpuDevice {
                         gfx::BindingKind::Texture3D => gpu::BindingKind::Texture3D,
                         gfx::BindingKind::Sampler => gpu::BindingKind::Sampler,
                     },
+                    has_dynamic_offset: false,
                 })
                 .collect();
             vec![self.bind_group_layout(&entries)?]
