@@ -138,6 +138,7 @@ pub fn editor_shader_library(root: &Path) -> Result<ShaderLibrary> {
         ShaderRequest::new(TONE_MAP),
         ShaderRequest::new(POST),
         ShaderRequest::new(VELOCITY),
+        ShaderRequest::new("engine/skinning.shader.toml"),
     ];
     let mut library =
         shader_build::build_assets(root, &BTreeMap::new(), &requests, ShaderTarget::Web)?;

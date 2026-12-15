@@ -327,6 +327,7 @@ impl PbrRenderer {
                 )?;
                 let scope_name = format!("View_{view_idx}_{}", pass.view_key);
                 graph.with_scope(scope_name, |g| -> Result<()> {
+                    crate::render::skinning::schedule(g, queued.skinning);
                     let shadow_atlas = atlas.import(g);
                     let output_handle = g.import_texture(
                         "Output",
@@ -694,6 +695,7 @@ mod tests {
         let opaque_mat_h = assets.material_handle(builtin_uids::default_material());
 
         let mut objects = vec![PbrDrawItem {
+            skin: None,
             object_key: 1,
             model: Mat4::IDENTITY,
             normal_to_world: Mat4::IDENTITY,
@@ -728,6 +730,7 @@ mod tests {
             }
             let trans_mat_h = assets.upsert_material(trans_mat_uid, Arc::new(mat));
             objects.push(PbrDrawItem {
+                skin: None,
                 object_key: 2,
                 model: Mat4::from_translation([0., 0., 1.].into()),
                 normal_to_world: Mat4::IDENTITY,
@@ -995,6 +998,36 @@ mod tests {
         );
         assert_eq!(renderer.last_render_pass_group_count(), 6);
         assert!(renderer.last_render_pass_group_count() > normal_rp_count);
+    }
+
+    #[test]
+    fn skinning_compute_precedes_forward_draw() {
+        let mut lib = test_shader_library();
+        let mut compute = lib.variants[0].clone();
+        compute.role = "skinning".into();
+        compute.stages.truncate(1);
+        compute.stages[0].kind = Stage::Compute;
+        lib.variants.push(compute);
+        let mut dev = FakeDevice::default_wgpu_like();
+        let mut renderer = PbrRenderer::default();
+        renderer.set_rg_capture_mode(RgCaptureMode::Live);
+        let mut pass = make_test_pass(1, 300, false, false);
+        let mut mesh = crate::scene::assets::fallback_cube_mesh();
+        mesh.binding = Some(Box::new(crate::rig::Binding {
+            weights: vec![crate::rig::Weights {
+                joints: [0; 4],
+                weights: [1., 0., 0., 0.],
+            }; mesh.vertices.len()],
+            ..Default::default()
+        }));
+        let uid = AssetUid::deterministic("test", "/skin");
+        pass.objects[0].mesh = pass.assets.upsert_mesh(uid, Arc::new(mesh));
+        pass.objects[0].skin = Some(crate::render::skinning::SkinPose(Arc::from([Mat4::IDENTITY])));
+        let frame = Frame { number: 1, pbr_passes: vec![pass] };
+        assert!(renderer.draw(&mut dev, PbrShaders::web(&lib), &frame).unwrap());
+        let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        let id = |name: &str| snap.passes.iter().find(|p| p.name.contains(name)).unwrap().id;
+        assert!(snap.edges.iter().any(|e| e.from_pass == id("Skinning") && e.to_pass == id("ForwardOpaque")));
     }
 
     #[test]

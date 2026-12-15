@@ -14,6 +14,7 @@ pub mod pbr;
 pub mod pipeline;
 mod post_process;
 pub mod sync;
+pub mod skinning;
 
 pub use frame::{Frame, RenderTarget, TargetKind};
 pub use post_process::{ExposureMode, PostProcessSettings};
@@ -76,6 +77,7 @@ pub fn render_frame(
                     .iter()
                     .filter(|(_, proxy)| proxy.desc.visible)
                     .map(|(entity, proxy)| pbr::PbrDrawItem {
+                        skin: proxy.desc.skin.clone(),
                         object_key: (u64::from(entity.generation) << 32) | u64::from(entity.index),
                         model: proxy.model,
                         normal_to_world: proxy.normal_to_world,
