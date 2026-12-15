@@ -383,9 +383,25 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     await page.locator("#tex-channel").selectOption("r");
     await page.locator("#tex-channel").selectOption("rgba");
 
-    // Open Model Editor tab and Material Editor tab
-    await page.locator('.asset-card[data-kind="Mesh"]').first().dblclick();
+    // The model stays compact, but its children remain searchable when collapsed.
+    const pavilion = page.locator('[data-package-path="/assets/models/pavilion"]');
+    const pedestal = page.locator('[data-package-path="/assets/models/pavilion.pedestal"]');
+    assert.equal(await pedestal.count(), 0);
+    await pavilion.scrollIntoViewIfNeeded();
+    await pavilion.locator('[data-cache-hit="true"]').waitFor({ state: "attached" });
+    await pavilion.locator(".cb-disclosure").click();
+    await pedestal.waitFor();
+    await page.click("#cb-view-list");
+    await pedestal.waitFor();
+    await pavilion.locator(".cb-disclosure").click();
+    assert.equal(await pedestal.count(), 0);
+    await page.fill("#cb-search", "pavilion.pedestal");
+    await pedestal.waitFor();
+    await page.fill("#cb-search", "");
+    await page.click("#cb-view-grid");
+    await pavilion.dblclick();
     await page.locator("#model-editor-bar").waitFor({ state: "visible", timeout: 10000 });
+    await page.locator("#model-clips .model-clip").first().waitFor();
     await page.locator('.asset-card[data-kind="Material"]').first().dblclick();
     await page.locator("#material-editor-bar").waitFor({ state: "visible", timeout: 10000 });
     await page.locator('.tab[data-tab="scene"]').click();

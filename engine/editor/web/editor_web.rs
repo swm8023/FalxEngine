@@ -30,6 +30,7 @@ mod projection;
 const WORLD_MAIN: WorldId = WorldId(1);
 const WORLD_MODEL_PREVIEW: WorldId = WorldId(2);
 const WORLD_MATERIAL_PREVIEW: WorldId = WorldId(3);
+const PREVIEW_SUBJECT: u32 = 5;
 
 thread_local! {
     // Only the editor's free view survives a rebuild of the same scene.
@@ -335,7 +336,11 @@ pub fn editor_apply_cooked_asset(uid_str: String) -> i32 {
             })
         })?;
         drop(bytes);
+        let is_mesh = matches!(cooked, CookedAsset::Mesh(_));
         runtime::hot_swap_asset_owned(uid, cooked);
+        if is_mesh {
+            frame_preview_mesh(uid);
+        }
         PENDING_REMOTE_DEPS.with(|p| p.borrow_mut().retain(|u| *u != uid));
 
         let (local_delta, remote_deps) = if raw_deps.is_empty() {
@@ -1059,7 +1064,9 @@ pub fn editor_activate_preview(
                 })?;
                 enqueue_pending_remote(&pending_remote);
                 let preview = build_asset_preview_scene(uid, None, anim_uid);
-                runtime::preview_scene(WORLD_MODEL_PREVIEW, &preview, &batch, None)
+                runtime::preview_scene(WORLD_MODEL_PREVIEW, &preview, &batch, None)?;
+                frame_preview_mesh(uid);
+                Ok(())
             }
             "material" => {
                 let mat_uid = AssetUid::parse(&uid_str)?;
@@ -1090,6 +1097,49 @@ pub fn editor_activate_preview(
         }
     })();
     runtime::result(res)
+}
+
+// Fit both already resident meshes and late streaming results. Never move the
+// scene camera, or a different subject selected while this mesh was loading.
+fn frame_preview_mesh(uid: AssetUid) {
+    runtime::with(|s| {
+        if s.app.active_world != Some(WORLD_MODEL_PREVIEW) {
+            return;
+        }
+        let Some(world) = s.app.worlds.get(&WORLD_MODEL_PREVIEW) else {
+            return;
+        };
+        let Some(&entity) = world.source_id_to_entity.get(&PREVIEW_SUBJECT) else {
+            return;
+        };
+        let Some(subject) = world.ecs.get::<MeshRenderer>(entity) else {
+            return;
+        };
+        if subject.mesh.uid != uid {
+            return;
+        }
+        let Some((_, mesh)) = s.app.assets.get_mesh(subject.mesh) else {
+            return;
+        };
+        let Some(mut pose) = s.app.camera_pose() else {
+            return;
+        };
+        let min = Vec3::from_array(mesh.aabb_min);
+        let max = Vec3::from_array(mesh.aabb_max);
+        let center = (min + max) * 0.5;
+        let radius = (max - min).length() * 0.5;
+        let aspect = s.width.max(1) as f32 / s.height.max(1) as f32;
+        let angle = ((pose.fov_y * 0.5).tan() * aspect.min(1.)).atan();
+        let distance = (1.15 * radius / angle.sin()).max(0.01);
+        let back = Vec3::new(0.32, 0.16, 1.).normalize();
+        pose.eye = (center + back * distance).to_array();
+        pose.look_at = center.to_array();
+        pose.near = (distance * 0.01).min(0.05);
+        pose.far = (distance * 4.).max(320.);
+        if s.app.set_camera(pose).is_ok() {
+            s.app.camera_cut();
+        }
+    });
 }
 
 fn build_asset_preview_scene(
@@ -1194,7 +1244,7 @@ fn build_asset_preview_scene(
                 animator: None,
             },
             SceneEntityData {
-                id: 5,
+                id: PREVIEW_SUBJECT,
                 parent: None,
                 name: "PreviewSubject".into(),
                 transform: Transform::default(),

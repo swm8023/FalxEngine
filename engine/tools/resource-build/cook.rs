@@ -1,7 +1,7 @@
 use crate::ibl::cook_hdri_to_ibl;
 use crate::import_gltf::{builtin_cube_mesh, builtin_plane_mesh, builtin_sphere_mesh, import_gltf};
 use crate::import_texture::cook_texture_2d;
-use crate::meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta, TextureType};
+use crate::meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta};
 use crate::project::{AnimationToml, MaterialToml, SceneToml};
 use crate::registry::{AssetRecord, AssetRegistry};
 use crate::store::WorkspaceStore;
@@ -262,26 +262,7 @@ fn cook_record_with_bytes(
                             record.source_file
                         ))
                     })?;
-                    let materials = &imported.materials;
-                    let index = Some(sub_index);
-                    let usage = if materials.iter().any(|m| m.normal_image == index) {
-                        TextureType::Normal
-                    } else if materials
-                        .iter()
-                        .any(|m| m.metallic_roughness_image == index)
-                    {
-                        TextureType::Masks
-                    } else if materials
-                        .iter()
-                        .any(|m| m.base_color_image == index || m.emissive_image == index)
-                    {
-                        TextureType::Color
-                    } else if materials.iter().any(|m| m.occlusion_image == index) {
-                        TextureType::Grayscale
-                    } else {
-                        TextureType::infer(&img.name)
-                    };
-                    let tex_meta = TextureMeta::for_type(usage);
+                    let tex_meta = TextureMeta::for_type(imported.info.texture_types[sub_index]);
                     let ext_hint = if img.mime_type.contains("jpeg") {
                         format!("{}.jpg", img.name)
                     } else {

@@ -1,4 +1,4 @@
-use crate::{Result, export, project_assets, shader_build};
+use crate::{Result, export, mesh_thumbnail, project_assets, shader_build};
 use falx_build::{
     compress::decompress_to_rgba8,
     cook::{
@@ -7,15 +7,15 @@ use falx_build::{
     },
     import_gltf::import_gltf,
     import_texture::{decode_hdr_rgba32f, downsample_rgba8},
-    meta::{AssetMeta, CookPlatform},
+    meta::{AssetMeta, CookPlatform, MetaKind},
     project::{MaterialToml, ProjectManifest, RenderSettings},
     registry::{
-        AssetRecord, AssetRegistry, find_referencers_in_store, scan_store_with_options,
-        source_to_package_path,
+        AssetRecord, AssetRegistry, classify_external_source, find_referencers_in_store,
+        scan_store_with_options, source_to_package_path, update_model_meta,
     },
     store::{DiskWorkspaceStore, WorkspaceStore},
 };
-use falx_editor::asset_ops::{ModelInspection, ModelSlotInfo, ModelSubAssetInfo};
+use falx_editor::asset_ops::model_inspection;
 use falx_runtime::{
     fileloader::{
         cooked::CookedAsset,
@@ -63,6 +63,7 @@ pub struct ProjectServer {
     read_only: bool,
     state: RwLock<ProjectState>,
     inflight_cook: Mutex<HashMap<(CookPlatform, AssetUid), SingleflightEntry>>,
+    import_lock: Mutex<()>,
     export_lock: Mutex<()>,
     #[cfg(test)]
     cook_counter: std::sync::atomic::AtomicUsize,
@@ -115,6 +116,7 @@ impl ProjectServer {
             read_only,
             state: RwLock::new(state),
             inflight_cook: Mutex::new(HashMap::new()),
+            import_lock: Mutex::new(()),
             export_lock: Mutex::new(()),
             #[cfg(test)]
             cook_counter: std::sync::atomic::AtomicUsize::new(0),
@@ -461,7 +463,7 @@ impl ProjectServer {
         };
         if !matches!(
             record.kind,
-            ResourceKind::Texture | ResourceKind::Ibl | ResourceKind::Material
+            ResourceKind::Texture | ResourceKind::Ibl | ResourceKind::Material | ResourceKind::Mesh
         ) || record.is_builtin
         {
             return HttpResponse::text(404, "thumbnail uses client vector icon");
@@ -563,33 +565,57 @@ impl ProjectServer {
                 encode_png_rgba8(&out, SIZE, SIZE)
             }
             ResourceKind::Material => {
+                let surface = self.thumbnail_surface(record.uid)?;
+                let rgba =
+                    render_material_sphere_rgba8(&surface.material, surface.albedo.as_ref(), SIZE);
+                encode_png_rgba8(&rgba, SIZE, SIZE)
+            }
+            ResourceKind::Mesh => {
                 let cooked = self.get_or_cook_fcook(CookPlatform::Web, record.uid)?;
-                let CookedAsset::Material(mat) =
-                    CookedAsset::decode(ResourceKind::Material, &cooked.bytes).map_err(|e| e.0)?
+                let CookedAsset::Mesh(mesh) =
+                    CookedAsset::decode(ResourceKind::Mesh, &cooked.bytes).map_err(|e| e.0)?
                 else {
-                    return Err("invalid cooked material".into());
+                    return Err("invalid cooked mesh".into());
                 };
-                let mut albedo: Option<(u32, u32, Vec<u8>)> = None;
-                if let Some(tex_uid) = mat.base_color_texture
-                    && let Ok(tc) = self.get_or_cook_fcook(CookPlatform::Web, tex_uid)
-                    && let Ok(CookedAsset::Texture(t)) =
-                        CookedAsset::decode(ResourceKind::Texture, &tc.bytes)
-                {
-                    let mip_idx = t
-                        .mips
-                        .iter()
-                        .rposition(|m| m.width.max(m.height) >= 64)
-                        .unwrap_or(0);
-                    let m = &t.mips[mip_idx];
-                    if let Ok(rgba) = decompress_to_rgba8(&m.data, m.width, m.height, t.format) {
-                        albedo = Some((m.width, m.height, rgba));
+                let rgba = mesh_thumbnail::render(&mesh, SIZE, |uid| {
+                    if uid == falx_runtime::fileloader::uid::builtin_uids::default_material() {
+                        return None;
                     }
-                }
-                let rgba = render_material_sphere_rgba8(&mat, albedo.as_ref(), SIZE);
+                    self.thumbnail_surface(uid).ok()
+                });
                 encode_png_rgba8(&rgba, SIZE, SIZE)
             }
             _ => Err("unsupported thumbnail kind".into()),
         }
+    }
+
+    fn thumbnail_surface(
+        &self,
+        uid: AssetUid,
+    ) -> std::result::Result<mesh_thumbnail::Surface, String> {
+        let cooked = self.get_or_cook_fcook(CookPlatform::Web, uid)?;
+        let CookedAsset::Material(material) =
+            CookedAsset::decode(ResourceKind::Material, &cooked.bytes).map_err(|e| e.0)?
+        else {
+            return Err("invalid cooked material".into());
+        };
+        let albedo = material.base_color_texture.and_then(|tex_uid| {
+            let bytes = self.get_or_cook_fcook(CookPlatform::Web, tex_uid).ok()?;
+            let CookedAsset::Texture(tex) =
+                CookedAsset::decode(ResourceKind::Texture, &bytes.bytes).ok()?
+            else {
+                return None;
+            };
+            let mip = tex
+                .mips
+                .iter()
+                .rev()
+                .find(|m| m.width.max(m.height) >= 256)
+                .or_else(|| tex.mips.first())?;
+            let rgba = decompress_to_rgba8(&mip.data, mip.width, mip.height, tex.format).ok()?;
+            Some((mip.width, mip.height, rgba))
+        });
+        Ok(mesh_thumbnail::Surface { material, albedo })
     }
 
     fn handle_api(&self, req: HttpRequest) -> HttpResponse {
@@ -775,21 +801,66 @@ impl ProjectServer {
         if validate_path(&rel).is_err() {
             return HttpResponse::text(400, format!("invalid target path: {rel}"));
         }
-        if let Err(e) = self.store.write_file_atomic(&rel, &req.body) {
-            return HttpResponse::text(500, format!("write imported file failed: {e}"));
-        }
-        let next = match Self::load_state(&self.store, true) {
-            Ok(s) => s,
-            Err(e) => return HttpResponse::text(400, format!("import scan failed: {e}")),
+        let Some((ext, kind)) = classify_external_source(&rel.to_ascii_lowercase()) else {
+            return HttpResponse::text(400, "unsupported asset extension");
         };
-        let record = next
-            .registry
-            .records
-            .values()
-            .find(|r| r.source_file == rel && r.sub_name.is_none())
-            .cloned();
-        let Some(record) = record else {
-            return HttpResponse::text(400, format!("unsupported asset extension: {rel}"));
+        if let Err(e) = source_to_package_path(&rel, ext) {
+            return HttpResponse::text(400, e.0);
+        }
+        let _guard = self.import_lock.lock().unwrap();
+        let sidecar = format!("{rel}.meta");
+        let read_old = |path: &str| {
+            self.store
+                .exists(path)
+                .then(|| self.store.read_file(path))
+                .transpose()
+        };
+        let (old_source, old_meta) = match (read_old(&rel), read_old(&sidecar)) {
+            (Ok(src), Ok(meta)) => (src, meta),
+            _ => return HttpResponse::text(500, "cannot back up previous asset"),
+        };
+        // Explicit reimports also upgrade legacy sidecars, preserving overrides and UIDs.
+        let result = (|| -> Result<_> {
+            if kind == MetaKind::Model
+                && let Some(bytes) = old_meta.as_ref()
+            {
+                let mut meta = AssetMeta::parse(&sidecar, bytes)?;
+                let imported = import_gltf(&rel, &req.body, 1., true, &|path| {
+                    self.store.read_file(path).ok()
+                })?;
+                update_model_meta(&mut meta, imported, &hex_encode(&sha256(&req.body)[..16]))?;
+                self.store
+                    .write_file_atomic(&sidecar, &meta.to_toml_bytes()?)?;
+            }
+            self.store.write_file_atomic(&rel, &req.body)?;
+            let next = Self::load_state(&self.store, true)?;
+            let record = next
+                .registry
+                .records
+                .values()
+                .find(|r| r.source_file == rel && r.sub_name.is_none())
+                .cloned()
+                .ok_or("asset not found after import")?;
+            Ok((next, record))
+        })();
+        let (next, record) = match result {
+            Ok(result) => result,
+            Err(e) => {
+                let restore = |path: &str, previous: Option<Vec<u8>>| match previous {
+                    Some(bytes) => self.store.write_file_atomic(path, &bytes),
+                    None if self.store.exists(path) => self.store.remove_file(path),
+                    None => Ok(()),
+                };
+                let src = restore(&rel, old_source);
+                let meta = restore(&sidecar, old_meta);
+                if let Err(err) = src.and(meta) {
+                    return HttpResponse::text(
+                        500,
+                        format!("import failed: {e}; restoring {rel} failed: {err}"),
+                    );
+                }
+                return HttpResponse::text(400, format!("import scan failed for {rel}: {e}"));
+            }
         };
         let meta_text = record
             .meta_file
@@ -951,7 +1022,7 @@ impl ProjectServer {
             .read_file(meta_path)
             .and_then(|b| AssetMeta::parse(meta_path, &b))
             .ok()
-            .and_then(|m| m.texture)
+            .and_then(|m| m.texture_settings(record.sub_index))
         {
             Some(t) => t,
             None => return HttpResponse::text(500, "failed to parse texture .meta"),
@@ -992,7 +1063,7 @@ impl ProjectServer {
             Some(m) => m,
             None => return HttpResponse::text(400, "model has no .meta"),
         };
-        let model_meta = match self
+        let mut model_meta = match self
             .store
             .read_file(meta_path)
             .and_then(|b| AssetMeta::parse(meta_path, &b))
@@ -1010,53 +1081,29 @@ impl ProjectServer {
             Ok(CookedAsset::Mesh(m)) => m,
             _ => return HttpResponse::text(500, "invalid cooked mesh"),
         };
-        let sub_assets: Vec<ModelSubAssetInfo> = model_meta
-            .sub_assets
-            .iter()
-            .map(|s| ModelSubAssetInfo {
-                sub_name: s.sub_name.clone(),
-                package_path: format!("{}.{}", record.package_path, s.sub_name),
-                uid: s.uid,
-                kind: s.kind,
-                source_index: s.source_index,
-                extracted_to: s.extracted_to,
-            })
-            .collect();
-        let material_slots: Vec<ModelSlotInfo> = mesh
-            .submeshes
-            .iter()
-            .map(|sm| ModelSlotInfo {
-                slot_key: sm.name.clone(),
-                mesh_name: record.package_path.as_str().to_owned(),
-                submesh_name: sm.name.clone(),
-                current_material: sm.default_material,
-            })
-            .collect();
-        let mut animations = Vec::new();
-        for sub in model_meta
-            .sub_assets
-            .iter()
-            .filter(|s| s.kind == ResourceKind::AnimationClip)
-        {
-            if let Ok(c) = self.get_or_cook_fcook(CookPlatform::Web, sub.uid)
-                && let Ok(CookedAsset::AnimationClip(clip)) =
-                    CookedAsset::decode(ResourceKind::AnimationClip, &c.bytes)
-            {
-                animations.push((sub.sub_name.clone(), sub.uid, clip.duration));
-            }
-        }
-        let insp = ModelInspection {
-            uid,
-            package_path: record.package_path.as_str().to_owned(),
-            source_file: record.source_file,
-            vertex_count: mesh.vertices.len(),
-            triangle_count: mesh.indices.len() / 3,
-            aabb_min: mesh.aabb_min,
-            aabb_max: mesh.aabb_max,
-            sub_assets,
-            material_slots,
-            animations,
+        // Old projects have no summary. Parse once instead of cooking every clip.
+        let info = match model_meta.info.take() {
+            Some(info) => info,
+            None => match self.store.read_file(&record.source_file).and_then(|bytes| {
+                import_gltf(
+                    &record.source_file,
+                    &bytes,
+                    model_meta.scale,
+                    model_meta.generate_tangents,
+                    &|path| self.store.read_file(path).ok(),
+                )
+            }) {
+                Ok(imported) => imported.info,
+                Err(e) => return HttpResponse::text(400, e.0),
+            },
         };
+        let insp = model_inspection(
+            &self.state.read().unwrap().registry,
+            &record,
+            &mesh,
+            &model_meta,
+            info,
+        );
         match serde_json::to_vec(&insp) {
             Ok(bytes) => HttpResponse::json(200, bytes),
             Err(e) => HttpResponse::text(500, e.to_string()),
@@ -1499,6 +1546,62 @@ mod tests {
             String::from_utf8(out[..sep].to_vec()).unwrap(),
             out[sep + 4..].to_vec(),
         )
+    }
+
+    #[test]
+    fn model_import_is_recoverable_and_inspection_is_lazy() {
+        use falx_build::import_gltf::{build_sample_glb, builtin_cube_mesh};
+        let dir = create_temp_project("gltf");
+        let srv = ProjectServer::open(crate::workspace_root(), dir.clone(), false).unwrap();
+        let mut req = HttpRequest {
+            method: "POST".into(),
+            target: String::new(),
+            path: "/api/assets/import".into(),
+            query: Some("filename=prop.glb".into()),
+            headers: HashMap::new(),
+            body: vec![0],
+        };
+        let path = dir.join("assets/prop.glb");
+        assert_eq!(srv.api_import_asset(&req).status, 400);
+        assert!(!path.exists());
+        let glb = build_sample_glb(&[("Box", &builtin_cube_mesh(), None)], &[], Some(0));
+        req.body = glb.clone();
+        let res = srv.api_import_asset(&req);
+        assert_eq!(res.status, 200);
+        let data: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+        let uid = data["uid"].as_str().unwrap();
+        let meta = fs::read(dir.join("assets/prop.glb.meta")).unwrap();
+        assert!(String::from_utf8_lossy(&meta).contains("model.info.animations"));
+        req.body = vec![0];
+        assert_eq!(srv.api_import_asset(&req).status, 400);
+        assert_eq!(fs::read(&path).unwrap(), glb);
+        assert_eq!(fs::read(dir.join("assets/prop.glb.meta")).unwrap(), meta);
+        let res = srv.api_inspect_model(uid);
+        assert_eq!(res.status, 200);
+        let data: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(data["animations"].as_array().unwrap().len(), 1);
+        assert_eq!(srv.cook_counter.load(Ordering::SeqCst), 1);
+        req.method = "GET".into();
+        let png = srv.handle_thumbnail_route(&req, &format!("{uid}.png"));
+        assert_eq!(png.status, 200);
+        assert!(png.body.starts_with(b"\x89PNG"));
+        assert_eq!(
+            fs::read(dir.join(format!(".falx/thumbnails/{uid}.png"))).unwrap(),
+            png.body
+        );
+        // Updating a source refreshes its summary without changing the model or shared mesh UID.
+        let old_mesh = data["sub_assets"][0]["uid"].clone();
+        fs::write(
+            &path,
+            build_sample_glb(&[("Box", &builtin_cube_mesh(), None)], &[], None),
+        )
+        .unwrap();
+        assert_eq!(srv.api_rescan().status, 200);
+        let updated: serde_json::Value =
+            serde_json::from_slice(&srv.api_inspect_model(uid).body).unwrap();
+        assert_eq!(updated["sub_assets"][0]["uid"], old_mesh);
+        assert_eq!(updated["animations"], serde_json::json!([]));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

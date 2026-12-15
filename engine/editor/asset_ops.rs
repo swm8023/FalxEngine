@@ -73,6 +73,7 @@ pub struct ModelInspection {
     pub sub_assets: Vec<ModelSubAssetInfo>,
     pub material_slots: Vec<ModelSlotInfo>,
     pub animations: Vec<(String, AssetUid, f32)>,
+    pub info: falx_build::meta::ModelInfo,
 }
 
 /// Imports an external raw file (`.glb`/`.gltf`/`.png`/`.jpg`/`.hdr`) into `assets/<folder>/<filename>`,
@@ -423,8 +424,8 @@ pub fn inspect_resident_texture(
         .ok_or_else(|| Error(format!("missing meta file {meta_path}")))?;
     let meta = AssetMeta::parse(meta_path, bytes)?;
     let tex_meta = meta
-        .texture
-        .ok_or_else(|| Error("missing [texture] section in .meta".into()))?;
+        .texture_settings(rec.sub_index)
+        .ok_or_else(|| Error("missing texture settings in .meta".into()))?;
     inspect_cooked_texture(rec, tex_meta, platform, tex, mip_level)
 }
 
@@ -592,37 +593,46 @@ pub fn inspect_model(
         return Err(Error("expected cooked mesh".into()));
     };
 
+    Ok(model_inspection(
+        &project.registry,
+        &rec,
+        &mesh,
+        &model_meta,
+        imported.info,
+    ))
+}
+
+pub fn model_inspection(
+    registry: &falx_build::registry::AssetRegistry,
+    rec: &AssetRecord,
+    mesh: &falx_runtime::fileloader::cooked::MeshAsset,
+    model_meta: &falx_build::meta::ModelMeta,
+    info: falx_build::meta::ModelInfo,
+) -> ModelInspection {
     let mut sub_assets = Vec::new();
     let mut animations = Vec::new();
+    let mut mesh_name = "mesh_0".to_owned();
     for s in &model_meta.sub_assets {
-        let path = project
-            .registry
-            .get(s.uid)
-            .map(|r| r.package_path.as_str().to_owned())
-            .unwrap_or_else(|| format!("{}.{}", rec.package_path, s.sub_name));
-        if s.kind == ResourceKind::AnimationClip {
-            let dur = imported
-                .animations
-                .get(s.source_index as usize)
-                .map(|a| a.duration)
-                .unwrap_or(0.0);
-            animations.push((s.sub_name.clone(), s.uid, dur));
+        let Some(record) = registry.get(s.uid) else {
+            continue;
+        };
+        if s.kind == ResourceKind::Mesh && s.source_index == rec.sub_index.unwrap_or(0) {
+            mesh_name = s.sub_name.clone();
+        }
+        if s.kind == ResourceKind::AnimationClip
+            && let Some(clip) = info.animations.get(s.source_index as usize)
+        {
+            animations.push((s.sub_name.clone(), s.uid, clip.duration));
         }
         sub_assets.push(ModelSubAssetInfo {
             sub_name: s.sub_name.clone(),
-            package_path: path,
+            package_path: record.package_path.as_str().to_owned(),
             uid: s.uid,
             kind: s.kind,
             source_index: s.source_index,
             extracted_to: s.extracted_to,
         });
     }
-
-    let mesh_name = imported
-        .meshes
-        .get(rec.sub_index.unwrap_or(0) as usize)
-        .map(|m| m.name.clone())
-        .unwrap_or_else(|| "mesh_0".into());
     let material_slots = mesh
         .submeshes
         .iter()
@@ -635,10 +645,11 @@ pub fn inspect_model(
         })
         .collect();
 
-    Ok(ModelInspection {
-        uid: model_uid,
+    ModelInspection {
+        info,
+        uid: rec.uid,
         package_path: rec.package_path.as_str().to_owned(),
-        source_file: rec.source_file,
+        source_file: rec.source_file.clone(),
         vertex_count: mesh.vertices.len(),
         triangle_count: mesh.indices.len() / 3,
         aabb_min: mesh.aabb_min,
@@ -646,7 +657,7 @@ pub fn inspect_model(
         sub_assets,
         material_slots,
         animations,
-    })
+    }
 }
 
 pub fn read_material_toml(project: &DirectoryProject, uid: AssetUid) -> Result<MaterialToml> {

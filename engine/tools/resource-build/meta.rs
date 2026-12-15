@@ -396,8 +396,37 @@ pub struct SubAssetMeta {
     pub extracted_to: Option<AssetUid>,
 }
 
+/// Editor-only source facts. No vertex weights or keyframes are duplicated here.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ModelInfo {
+    pub skins: Vec<SkinInfo>,
+    pub texture_types: Vec<TextureType>,
+    pub animations: Vec<AnimationInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SkinInfo {
+    pub name: String,
+    pub joints: Vec<String>,
+    pub meshes: Vec<String>,
+    pub inverse_bind_matrices: bool,
+    pub weighted_primitives: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AnimationInfo {
+    pub name: String,
+    pub duration: f32,
+    pub tracks: usize,
+    pub keyframes: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModelMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info_source_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info: Option<ModelInfo>,
     #[serde(default = "default_scale")]
     pub scale: f32,
     #[serde(default = "default_true")]
@@ -415,6 +444,8 @@ fn default_scale() -> f32 {
 impl Default for ModelMeta {
     fn default() -> Self {
         Self {
+            info_source_hash: None,
+            info: None,
             scale: 1.0,
             generate_tangents: true,
             sub_assets: Vec::new(),
@@ -444,6 +475,18 @@ pub struct AssetMeta {
     pub hdri: Option<HdriMeta>,
     #[serde(default)]
     pub model: Option<ModelMeta>,
+}
+
+impl AssetMeta {
+    pub fn texture_settings(&self, index: Option<u32>) -> Option<TextureMeta> {
+        if let Some(texture) = &self.texture {
+            return Some(texture.clone());
+        }
+        let info = self.model.as_ref()?.info.as_ref()?;
+        Some(TextureMeta::for_type(
+            *info.texture_types.get(index? as usize)?,
+        ))
+    }
 }
 
 fn default_importer_version() -> u32 {

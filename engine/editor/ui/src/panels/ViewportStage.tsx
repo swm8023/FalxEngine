@@ -173,7 +173,9 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
                     顶点 {modelInfo.vertex_count} · 三角面 {modelInfo.triangle_count} · 子资产 {modelInfo.sub_assets.length}
                   </div>
                 )}
-                {modelInfo && (
+                {modelInfo?.info?.skins.length ? (
+                  <div className="vp-pill">静态预览 · {modelInfo.info.skins.length} 组蒙皮 · {modelInfo.info.animations.length} 段动作</div>
+                ) : modelInfo && (
                   <select
                     id="me-anim"
                     className="vp-pill"
@@ -210,7 +212,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
                   几何: {materialPreviewShape === "sphere" ? "球体" : "立方体"}
                 </button>
                 <div className="vp-pill" style={{ color: "#86efac" }}>
-                  右侧编辑实时热更新
+                  {snapshot.assets.find((a) => a.uid === activeTab.uid)?.subName ? "内嵌材质 · 只读" : "右侧编辑实时热更新"}
                 </div>
               </div>
             )}

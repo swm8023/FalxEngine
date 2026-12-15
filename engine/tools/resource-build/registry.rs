@@ -260,7 +260,15 @@ pub fn scan_workspace(
             let pkg = source_to_package_path(&rel_path, ext)?;
             let meta_path = format!("{rel_path}.meta");
             let meta = if let Some(meta_bytes) = files.get(&meta_path) {
-                AssetMeta::parse(&meta_path, meta_bytes)?
+                let mut meta = AssetMeta::parse(&meta_path, meta_bytes)?;
+                if model_needs_refresh(&meta, &source_hash) {
+                    let imported = import_gltf(&rel_path, source_bytes, 1.0, true, &|path| {
+                        files.get(path).cloned()
+                    })?;
+                    update_model_meta(&mut meta, imported, &source_hash)?;
+                    files.insert(meta_path.clone(), meta.to_toml_bytes()?);
+                }
+                meta
             } else {
                 let uid =
                     AssetUid::deterministic("falx.asset", &format!("{rel_path}:{source_hash}"));
@@ -278,8 +286,9 @@ pub fn scan_workspace(
                             import_gltf(&rel_path, source_bytes, 1.0, true, &|ext_path| {
                                 files.get(ext_path).cloned()
                             })?;
-                        let subs = build_model_sub_assets(uid, &imported);
-                        AssetMeta::new_model(uid, subs)
+                        let mut meta = AssetMeta::new_model(uid, vec![]);
+                        update_model_meta(&mut meta, imported, &source_hash)?;
+                        meta
                     }
                 };
                 files.insert(meta_path.clone(), generated.to_toml_bytes()?);
@@ -476,7 +485,18 @@ pub fn scan_store_with_options(
             let meta_path = format!("{rel_path}.meta");
             let meta = if store.exists(&meta_path) {
                 let meta_bytes = store.read_file(&meta_path)?;
-                AssetMeta::parse(&meta_path, &meta_bytes)?
+                let mut meta = AssetMeta::parse(&meta_path, &meta_bytes)?;
+                if model_needs_refresh(&meta, &source_hash) {
+                    let bytes = store.read_file(&rel_path)?;
+                    let imported = import_gltf(&rel_path, &bytes, 1.0, true, &|path| {
+                        store.read_file(path).ok()
+                    })?;
+                    update_model_meta(&mut meta, imported, &source_hash)?;
+                    if write_missing_meta {
+                        store.write_file_atomic(&meta_path, &meta.to_toml_bytes()?)?;
+                    }
+                }
+                meta
             } else {
                 let uid =
                     AssetUid::deterministic("falx.asset", &format!("{rel_path}:{source_hash}"));
@@ -495,8 +515,9 @@ pub fn scan_store_with_options(
                             import_gltf(&rel_path, &source_bytes, 1.0, true, &|ext_path| {
                                 store.read_file(ext_path).ok()
                             })?;
-                        let subs = build_model_sub_assets(uid, &imported);
-                        AssetMeta::new_model(uid, subs)
+                        let mut meta = AssetMeta::new_model(uid, vec![]);
+                        update_model_meta(&mut meta, imported, &source_hash)?;
+                        meta
                     }
                 };
                 if write_missing_meta {
@@ -656,6 +677,45 @@ pub fn find_referencers(files: &BTreeMap<String, Vec<u8>>, target_uid: AssetUid)
     out
 }
 
+// Legacy sidecars are inspected on demand, without rewriting an entire existing project.
+fn model_needs_refresh(meta: &AssetMeta, hash: &str) -> bool {
+    meta.model
+        .as_ref()
+        .and_then(|m| m.info_source_hash.as_deref())
+        .is_some_and(|old| old != hash)
+}
+
+pub fn update_model_meta(
+    meta: &mut AssetMeta,
+    imported: crate::import_gltf::ImportedGltf,
+    hash: &str,
+) -> Result<()> {
+    ensure(!imported.meshes.is_empty(), "model has no meshes")?;
+    let model = meta
+        .model
+        .as_mut()
+        .ok_or_else(|| Error("missing [model] section".into()))?;
+    let mut subs = build_model_sub_assets(meta.uid, &imported);
+    let old: BTreeMap<_, _> = model
+        .sub_assets
+        .iter()
+        .map(|s| (s.sub_name.as_str(), s))
+        .collect();
+    for sub in &mut subs {
+        if let Some(prev) = old
+            .get(sub.sub_name.as_str())
+            .filter(|p| p.kind == sub.kind)
+        {
+            sub.uid = prev.uid;
+            sub.extracted_to = prev.extracted_to;
+        }
+    }
+    model.sub_assets = subs;
+    model.info = Some(imported.info);
+    model.info_source_hash = Some(hash.to_owned());
+    Ok(())
+}
+
 fn build_model_sub_assets(
     model_uid: AssetUid,
     imported: &crate::import_gltf::ImportedGltf,
@@ -718,7 +778,7 @@ fn build_model_sub_assets(
     subs
 }
 
-fn classify_external_source(lower_path: &str) -> Option<(&'static str, MetaKind)> {
+pub fn classify_external_source(lower_path: &str) -> Option<(&'static str, MetaKind)> {
     if lower_path.ends_with(".png") {
         Some((".png", MetaKind::Texture))
     } else if lower_path.ends_with(".jpg") {
