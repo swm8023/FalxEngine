@@ -32,7 +32,7 @@
 - Modify: `engine/editor/web/editor_web.rs`, `engine/editor/ui/src/core/editorStore.ts`, `engine/editor/ui/src/panels/InspectorPanel.tsx`, `engine/editor/ui/src/panels/ViewportStage.tsx`, `engine/editor/ui/src/styles/workbench.css`, `engine/tools/browser.test.mjs`
 - Modify: `docs/wiki/engine/architecture.md`, `docs/wiki/engine/asset-loading.md`, `docs/wiki/engine/roadmap.md`
 **Acceptance:** 按规格在 Pioneer 和小样例验证播放、搜索、挂件、切换、异常与原有预览。
-- [ ] **Step 1:** 检查现有单件预览与蒙皮禁用条件，在浏览器用 Pioneer 复现缺少播放入口。
-- [ ] **Step 2:** 装配完整模型，接入过滤播放、根位移、时间轴、视口与骨骼树。运行 `npm run editor:typecheck` 和 `cargo test -p falx-editor` 验证。
-- [ ] **Step 3:** 运行 `node --test engine/tools/browser.test.mjs` 核对 187 段、Walk 64 段、切换与截图，检查回归并同步 wiki。
-- [ ] Git checkpoint via git-workflow for editor, tests and documentation.
+- [x] **Step 1:** 检查现有单件预览与蒙皮禁用条件，在浏览器用 Pioneer 复现缺少播放入口。
+- [x] **Step 2:** 装配完整模型，接入过滤播放、根位移、时间轴、视口与骨骼树。运行 `npm run editor:typecheck` 和 `cargo test -p falx-editor` 验证。
+- [x] **Step 3:** 运行 `node --test engine/tools/browser.test.mjs` 核对 187 段、Walk 64 段、切换与截图，检查回归并同步 wiki。
+- [x] Git checkpoint via git-workflow for editor, tests and documentation.

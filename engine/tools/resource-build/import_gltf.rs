@@ -559,27 +559,23 @@ pub(crate) fn import_clip(
     let mut tracks = Vec::new();
     let mut duration = 0.0_f32;
     for ch in &channels {
-        let Some(sampler_idx) = ch["sampler"].as_u64().map(|v| v as usize) else {
-            continue;
-        };
-        let Some(target_node_idx) = ch["target"]["node"].as_u64().map(|v| v as usize) else {
-            continue;
-        };
         let Some(path) = ch["target"]["path"].as_str() else {
-            continue;
-        };
-        let Some(sampler) = samplers.get(sampler_idx) else {
-            continue;
-        };
-        let Some(in_acc) = sampler["input"].as_u64().map(|v| v as usize) else {
-            continue;
-        };
-        let Some(out_acc) = sampler["output"].as_u64().map(|v| v as usize) else {
-            continue;
+            return Err(Error("missing target path".into()));
         };
         if !matches!(path, "translation" | "rotation" | "scale") {
             continue;
         }
+        let index = |v: &Value| {
+            v.as_u64()
+                .map(|i| i as usize)
+                .ok_or_else(|| Error(format!("{name}: missing track index")))
+        };
+        let target_node_idx = index(&ch["target"]["node"])?;
+        let sampler = samplers
+            .get(index(&ch["sampler"])?)
+            .ok_or_else(|| Error(format!("{name}: invalid sampler")))?;
+        let in_acc = index(&sampler["input"])?;
+        let out_acc = index(&sampler["output"])?;
         ensure(
             accessors.get(in_acc).is_some_and(|v| v["type"] == "SCALAR")
                 && accessors
@@ -628,16 +624,14 @@ pub(crate) fn import_clip(
             _ => return Err(Error("invalid interpolation".into())),
         };
         ensure(target_node_idx < nodes.len(), "invalid animation node")?;
-        {
-            tracks.push(TransformTrack {
-                node_index: Some(target_node_idx as u32),
-                interpolation,
-                target_node: node_name,
-                property,
-                times,
-                values,
-            });
-        }
+        tracks.push(TransformTrack {
+            node_index: Some(target_node_idx as u32),
+            interpolation,
+            target_node: node_name,
+            property,
+            times,
+            values,
+        });
     }
     ensure(!tracks.is_empty(), "no valid TRS tracks")?;
     let clip = AnimationClipAsset {
@@ -1940,35 +1934,61 @@ fn bindings(
             .min()
         {
             let result = (|| -> Result<()> {
-                for p in json["meshes"][mi]["primitives"]
+                let primitives = json["meshes"][mi]["primitives"]
                     .as_array()
-                    .into_iter()
-                    .flatten()
-                {
+                    .ok_or_else(|| Error("missing primitives".into()))?;
+                // glTF stores influences as consecutive groups of four. Pad primitives to a
+                // common stride so one compute invocation can read all groups for its vertex.
+                let groups = |p: &Value| {
+                    p["attributes"].as_object().map_or(0, |a| {
+                        a.keys().filter(|name| name.starts_with("JOINTS_")).count()
+                    })
+                };
+                let stride = primitives.iter().map(groups).max().unwrap_or(0);
+                ensure(
+                    stride > 0
+                        && m.mesh.vertices.len().saturating_mul(stride)
+                            <= falx_runtime::fileloader::cooked::MAX_COOKED_ENTRY as usize / 32,
+                    "missing or oversized skin data",
+                )?;
+                for p in primitives {
                     let a = &p["attributes"];
                     let count = required(&accessors[required(&a["POSITION"])?]["count"])?;
-                    ensure(
-                        a["JOINTS_1"].is_null(),
-                        "more than four influences per vertex",
-                    )?;
-                    let js = read(required(&a["JOINTS_0"])?, count, true)?;
-                    let ws = read(required(&a["WEIGHTS_0"])?, count, false)?;
-                    for (j, w) in js.into_iter().zip(ws) {
-                        let sum = w.iter().sum::<f32>();
-                        ensure(
-                            j.iter().all(|&i| (i as usize) < limit)
-                                && w.iter().all(|&x| x >= 0.)
-                                && sum.is_finite()
-                                && sum > 0.,
-                            "invalid joints or weights",
-                        )?;
-                        weights.push(Weights {
-                            joints: j.map(|x| x as u32),
-                            weights: w.map(|x| x / sum),
-                        });
+                    let start = weights.len();
+                    weights.resize(
+                        start + count * stride,
+                        Weights {
+                            joints: [0; 4],
+                            weights: [0.; 4],
+                        },
+                    );
+                    for set in 0..groups(p) {
+                        let js = read(required(&a[format!("JOINTS_{set}")])?, count, true)?;
+                        let ws = read(required(&a[format!("WEIGHTS_{set}")])?, count, false)?;
+                        for (i, (j, w)) in js.into_iter().zip(ws).enumerate() {
+                            ensure(
+                                j.iter().all(|&id| (id as usize) < limit)
+                                    && w.iter().all(|&x| x >= 0.),
+                                "invalid joints or weights",
+                            )?;
+                            weights[start + i * stride + set] = Weights {
+                                joints: j.map(|x| x as u32),
+                                weights: w,
+                            };
+                        }
+                    }
+                    for row in weights[start..].chunks_exact_mut(stride) {
+                        let sum = row.iter().flat_map(|w| w.weights).sum::<f32>();
+                        ensure(sum.is_finite() && sum > 0., "invalid skin weight sum")?;
+                        for w in row {
+                            w.weights = w.weights.map(|x| x / sum);
+                        }
                     }
                 }
-                ensure(weights.len() == m.mesh.vertices.len(), "missing skin data")
+                ensure(
+                    weights.len() == m.mesh.vertices.len() * stride,
+                    "missing skin data",
+                )
             })();
             if let Err(e) = result {
                 model.diagnostic = Some(e.to_string());

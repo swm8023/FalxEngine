@@ -20,7 +20,7 @@ pub(crate) type SharedGpuMesh = std::sync::Arc<GpuMesh>;
 
 #[derive(Clone)]
 pub struct GpuMesh {
-    pub(crate) weights: Option<(gfx::Buffer, usize)>,
+    pub(crate) weights: Option<(gfx::Buffer, usize, u64)>,
     pub version: u64,
     pub vertex_buffer: gfx::Buffer,
     pub vertex_bytes: u64,
@@ -384,7 +384,7 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
             gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
         )?;
         device.upload_buffer(&buffer, 0, &bytes)?;
-        weights = Some((buffer, limit));
+        weights = Some((buffer, limit, bytes.len() as u64));
     }
     let vertex_buffer = device.buffer(vbytes.len() as u64, usage)?;
     device.upload_buffer(&vertex_buffer, 0, &vbytes)?;

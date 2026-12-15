@@ -19,10 +19,15 @@ fn safe_unit(v: vec3f, fallback: vec3f) -> vec3f {
 @compute @workgroup_size(64)
 fn skin_main(@builtin(global_invocation_id) thread: vec3u) {
     let i = thread.x;
-    if (i >= arrayLength(&influences)) { return; }
-    let v = influences[i];
-    let m = palette[v.joints.x]*v.weights.x + palette[v.joints.y]*v.weights.y
-          + palette[v.joints.z]*v.weights.z + palette[v.joints.w]*v.weights.w;
+    let count = arrayLength(&vertices) / 22u;
+    if (i >= count) { return; }
+    let stride = arrayLength(&influences) / count;
+    var m: mat4x4f;
+    for (var setIndex = 0u; setIndex < stride; setIndex++) {
+        let v = influences[i*stride + setIndex];
+        m += palette[v.joints.x]*v.weights.x + palette[v.joints.y]*v.weights.y
+           + palette[v.joints.z]*v.weights.z + palette[v.joints.w]*v.weights.w;
+    }
     let j = i * 22u;
     let pos = m * vec4f(read3(j), 1.0);
     let a = m[0].xyz;

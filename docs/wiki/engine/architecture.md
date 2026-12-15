@@ -114,6 +114,14 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 
 **正交的资产内容热更新**：实体与 `RenderProxy` 仅持有间接句柄 `AssetHandle<T>`（内含 `AssetUid`）。当编辑器修改材质参数、重压缩贴图或替换网格时，`AssetStore` 原地递增版本号并覆盖内容，`GpuResourceCache` 在下一帧绘制前按 `(AssetUid, version)` 自动重建 GPU 资源——整个过程**零场景实体标脏**。 [ECS](../../../engine/runtime/ecs/ecs.rs) · [场景](../../../engine/runtime/scene/scene.rs) · [双桶同步](../../../engine/runtime/render/sync.rs) · [GPU 缓存](../../../engine/runtime/render/cache.rs)
 
+### 模型预览中的骨骼动画
+
+[模型预览世界](../../../engine/editor/web/animation_preview.rs) 按默认场景装配网格，单件视图只改变显隐。播放时间、相机跟随、选中关节和骨骼辅助线都属于预览会话，不写入用户场景或资产元数据。
+
+[运行时姿态求解](../../../engine/runtime/rig.rs) 按源节点索引采样平移、旋转和缩放，支持 STEP、LINEAR 和 CUBICSPLINE。未受驱动的分量沿用节点初始值。CPU 先计算父节点再计算子节点，刚性挂件直接使用节点全局变换。每个蒙皮实例的关节矩阵按关节表顺序排列，由关节全局矩阵乘对应的逆绑定矩阵得到。
+
+[蒙皮计算通道](../../../engine/runtime/render/skinning.rs) 共享只读的源顶点与权重，为每个视图中的网格实例保留独立的关节矩阵缓冲和变形顶点缓冲。[计算着色器](../../../engine/assets/shaders/skinning.wesl) 更新位置、法线和切线，保留 UV 与顶点色。渲染图跟踪计算写入和顶点读取，已启用的前向、深度和阴影通道复用同一结果。蒙皮网格跳过基于静态包围盒的剔除。
+
 ## RenderGraph v2、前向 PBR 管线与 RHI
 
 渲染模块位于 `engine/runtime/render/`，采用严格单向三层架构 `rhi` ← `render/graph` ← `render/features` ← `render/pipeline`：

@@ -295,6 +295,12 @@ export class ProjectClient {
     return ready;
   }
 
+  private enqueueChanges(changed: string[], pending: string[]): void {
+    // Model metadata invalidates every clip UID. Only reload clips requested by the active world.
+    const eager = changed.filter(id => this.kindByUid.get(id) !== "AnimationClip");
+    this.enqueueUids([...new Set([...eager, ...pending])]);
+  }
+
   private enqueueUids(uids: string[]): void {
     if (!uids.length || this.disposed) return;
     for (const uid of uids) {
@@ -357,6 +363,15 @@ export class ProjectClient {
         this.pump();
       }
     }
+  }
+
+  async loadPreviewAsset(uid: string): Promise<void> {
+    if (this.loadedSet.has(uid)) return;
+    if (this.disposed) throw new Error("工程已关闭");
+    const ready = this.request(uid, "web", 0);
+    this.queue.sort((a, b) => a.priority - b.priority);
+    this.pump();
+    return ready;
   }
 
   drainPendingDeps(): void {
@@ -456,7 +471,7 @@ export class ProjectClient {
     this.refreshKindMap();
     const changed = saved.invalidated_uids || [];
     this.invalidate(changed);
-    this.enqueueUids([...new Set([...changed, ...pending])]);
+    this.enqueueChanges(changed, pending);
   }
 
   async persistMetaAndHotSwap(uid: string, path: string, content: string): Promise<void> {
@@ -492,7 +507,7 @@ export class ProjectClient {
     void this.request(uid, "web", -1, this.kindByUid.get(uid) === "Texture").catch((err) => {
       if (err.name !== "AbortError") this.onLog(`异步加载资产 ${uid} 失败: ${err.message}`, "warn");
     });
-    this.enqueueUids([...new Set([...changed, ...pending])]);
+    this.enqueueChanges(changed, pending);
   }
 
   async importAsset(folder: string, filename: string, bytes: Uint8Array): Promise<string> {

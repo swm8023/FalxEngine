@@ -294,7 +294,7 @@ impl MeshAsset {
             rig.order()?;
             let count = r.u32()? as usize;
             ensure(
-                count == 0 || count == vertices.len(),
+                count == 0 || (!vertices.is_empty() && count.is_multiple_of(vertices.len()) && count <= bytes.len() / 32),
                 "skin weights count mismatch",
             )?;
             let mut weights = Vec::with_capacity(count);

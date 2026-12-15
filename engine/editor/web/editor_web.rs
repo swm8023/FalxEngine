@@ -26,6 +26,7 @@ use std::{
 
 #[path = "projection.rs"]
 mod projection;
+mod animation_preview;
 
 const WORLD_MAIN: WorldId = WorldId(1);
 const WORLD_MODEL_PREVIEW: WorldId = WorldId(2);
@@ -1079,6 +1080,7 @@ pub fn editor_activate_preview(
     anim_uid_str: String,
 ) -> i32 {
     let res = (|| -> Result<()> {
+        animation_preview::reset();
         match kind.as_str() {
             "scene" => runtime::activate_world(WORLD_MAIN),
             "model" => {

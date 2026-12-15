@@ -155,7 +155,9 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
             render_states.push(RenderStateDelta::RemoveMesh(e));
         }
         let mut dirty_meshes = HashSet::new();
-        dirty_meshes.extend(world.ecs.query_changed::<super::skinning::SkinPose>(since).map(|(e,_)| e));
+        dirty_meshes.extend(
+            world.ecs.query_changed::<super::skinning::SkinPose>(since).map(|(e, _)| e),
+        );
         dirty_meshes.extend(world.ecs.take_removed::<super::skinning::SkinPose>());
         for (e, _) in world.ecs.query_changed::<MeshRenderer>(since) {
             dirty_meshes.insert(e);

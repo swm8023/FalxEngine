@@ -90,6 +90,9 @@ export interface EngineBridge {
   setModelVariant(modelUid: string, variant: number): Promise<void>;
   overrideModelSlot(modelUid: string, slotKey: string, matUid: string): Promise<void>;
   extractModelSub(modelUid: string, subName: string, folder: string): Promise<string>;
+  loadPreviewAsset?(uid: string): Promise<void>;
+  openRig?(meshes: [number, string][]): import("./motion").RigInfo;
+  sampleRig?(request: import("./motion").SampleRequest): import("./motion").PoseFrame;
   activatePreview(
     kind: "scene" | "model" | "material",
     uid?: string,
