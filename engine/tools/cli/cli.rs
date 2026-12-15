@@ -2,6 +2,7 @@ mod android_build;
 mod editor_dev;
 mod export;
 mod mesh_thumbnail;
+mod native_project;
 mod profiler_bridge;
 mod project_assets;
 mod project_server;
