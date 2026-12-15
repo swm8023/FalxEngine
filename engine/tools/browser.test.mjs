@@ -620,6 +620,7 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     assert.equal(crossOriginShader.status, 403);
 
     // Export Web from editor (standalone falx-web-server + .fpak v3 + boot.json + shaders.fshader)
+    assert.equal(await page.locator("#viewport-perf-hud").isVisible(), true, "scene Viewport HUD must be visible");
     const webZip = resolve(root, "editor-web.zip");
     const webDownload = page.waitForEvent("download", { timeout: 180000 });
     await page.locator("#menu-export-btn").click();
@@ -631,6 +632,7 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     const web = await extractExport(webZip, webDirectory, "web");
     assert.ok(web.has("shared.fpak") && web.has("game.fpak"), "small-scene Web export must contain shared.fpak and game.fpak");
     assert.ok(web.has("boot.json") && web.has("shaders.fshader"));
+    assert.equal(web.has("profiler-client.js"), false, "default editor Web export must strip profiler-client.js");
 
     // Launch standalone Web Release server (FalxWebServer.exe) and verify unified /.falx/cache/web/<uid>.fcook streaming!
     const webServerBin = resolve(webDirectory, process.platform === "win32" ? "FalxWebServer.exe" : "falx-web-server");

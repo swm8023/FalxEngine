@@ -146,7 +146,7 @@
 
 **Acceptance:** 逐项落实 spec 10 条验收标准：验证默认与启用 `profiler` 导出产物剔除/保留差异（含哨兵符号、依赖树、Web 文件与监听状态）、浏览器真实 WebGPU 下 HUD 切换与 Profiler 本地采集/录制/回放交互、远程连接（Windows Native 与双浏览器实例 `falx-web-server`）、Worker 离主线程与背压有界丢包、以及既有 RenderGraph/Host/Browser 回归；同步沉淀 `docs/wiki/engine/profiler.md` 与 `docs/wiki/engine/architecture.md`。
 
-- [ ] **Step 1:** 新增端到端测试 `engine/tools/profiler.test.mjs`（覆盖默认/启用导出编译剔除核查、双实例 `falx-web-server` 中转、Windows Native 远程单连接、浏览器 HUD 与 Profiler 面板交互及录制回放），并补充 `engine/tools/browser.test.mjs` 回归断言。
-- [ ] **Step 2:** 运行 `cargo run -- build` 构建完整编辑器，依次执行 `cargo test --workspace`、`node --test engine/editor/ui/src/panels/profiler/profilerCore.test.mjs`、`node --test engine/tools/profiler.test.mjs`、`npm run test:host`、`npm run test:browser`，记录每个实测平台结果与未覆盖真机缺口（如本机无 Android 真机）。
-- [ ] **Step 3:** 按 `wiki` skill 规范创建 `docs/wiki/engine/profiler.md` 并同步更新 `docs/wiki/engine/architecture.md`，核对文档路径链接与代码事实一致。
-- [ ] **Step 4:** Git checkpoint via `git-workflow`; record commit hash + subject, then execute `git-workflow` `finalize`.
+- [x] **Step 1:** 新增端到端测试 `engine/tools/profiler.test.mjs`（覆盖默认/启用导出编译剔除核查、双实例 `falx-web-server` 中转、Windows Native 远程单连接、浏览器 HUD 与 Profiler 面板交互及录制回放），并补充 `engine/tools/browser.test.mjs` 回归断言。
+- [x] **Step 2:** 运行 `cargo run -- build` 构建完整编辑器，依次执行 `cargo test --workspace`、`node --test engine/editor/ui/src/panels/profiler/profilerCore.test.mjs`、`node --test engine/tools/profiler.test.mjs`、`npm run test:host`、`npm run test:browser`，记录每个实测平台结果与未覆盖真机缺口（如本机无 Android 真机）。
+- [x] **Step 3:** 按 `wiki` skill 规范创建 `docs/wiki/engine/profiler.md` 并同步更新 `docs/wiki/engine/architecture.md`，核对文档路径链接与代码事实一致。
+- [x] **Step 4:** Git checkpoint via `git-workflow`; record commit hash + subject, then execute `git-workflow` `finalize`.

@@ -163,6 +163,8 @@ pub struct HelloAck {
     pub gpu_timestamps: bool,
     pub gpu_calibrated: bool,
     #[serde(default)]
+    pub sentinel: String,
+    #[serde(default)]
     pub instances: Vec<WebInstanceInfo>,
 }
 
@@ -412,6 +414,7 @@ fn handle_single_remote_session(
             },
         gpu_timestamps,
         gpu_calibrated,
+        sentinel: PROFILER_RUNTIME_SENTINEL.into(),
         instances: Vec::new(),
     };
     if write_wire_json(&mut stream, MSG_HELLO_ACK, &ack).is_err() {
@@ -784,6 +787,7 @@ fn handle_web_relay_editor(
         capabilities: CAP_REMOTE_CAPABLE,
         gpu_timestamps: false,
         gpu_calibrated: false,
+        sentinel: PROFILER_RUNTIME_SENTINEL.into(),
         instances,
     };
     if write_wire_json(&mut stream, MSG_HELLO_ACK, &ack).is_err() {

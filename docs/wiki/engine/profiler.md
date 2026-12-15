@@ -1,0 +1,94 @@
+> 摘要：本页记录 FalxEngine 实时 Profiler 与场景视口性能 HUD 的架构边界、Cargo Feature 编译剔除规则、FLXPF001 二进制分块协议、GPU 时间戳采集、远端单连接与 Web 中转、浏览器本机流式录制与分段回放。
+
+# 实时 Profiler 与场景视口性能 HUD
+
+FalxEngine 提供面向编辑器与四端发布包的实时性能分析工具。编辑器底部工作台提供与 **RenderGraph** 并列的 **Profiler** 面板，场景视口右下角提供独立的性能 HUD。默认导出包在编译期完全剔除 Profiler 实现、网络入口与专用脚本。
+
+设计决策来源：[实时 Profiler 与场景视口性能 HUD 设计规范](../../scope/2026-12-15-engine-profiler.md)。
+
+## 整体数据流
+
+```mermaid
+flowchart LR
+    EditorRuntime["Editor Runtime (Wasm)"] -- "Wasm 线性内存拷贝并 Transferable 转移 ArrayBuffer" --> Worker["Profiler Web Worker"]
+    WinAndroid["Windows DX12 / Vulkan / Android"] -- "单条双向 TCP (9100)" --> Bridge["falx-cli profiler_bridge (/api/profiler/ws)"]
+    WebPlayer["Web Player (profiler-client.js)"] -- "同源二进制 WS (/__falx_profiler/ws)" --> WebRelay["falx-web-server (WebProfilerRelay)"]
+    WebRelay -- "单条双向 TCP (9100)" --> Bridge
+    Bridge -- "同源二进制 WS" --> Worker
+    Worker --> Canvas["Timeline Canvas 与分析页"]
+    Worker <--> LocalDisk["本机 showSaveFilePicker / OPFS 与 File.slice()"]
+```
+
+- **编辑器本地分析**：纯浏览器内存直通。前端经 `engine_profiler_*` Wasm 导出从线性内存读出块字节后，以 Transferable `ArrayBuffer` 零拷贝转移给独立 Web Worker，不经过后端 HTTP/WebSocket 或 Vite 代理。 [浏览器运行时导出](../../../engine/runtime/application/browser.rs) · [前端 Wasm 桥](../../../engine/editor/ui/src/core/wasmBridge.ts) · [Profiler Worker](../../../engine/editor/ui/src/panels/profiler/profilerWorker.ts)
+- **远端单连接调试**：由编辑器后端（[Profiler 桥接](../../../engine/tools/cli/profiler_bridge.rs)）主动向目标控制端口建立单条双向 TCP 长连接，复用该连接发送控制命令与接收 `FLXPF001` 二进制分块。连接成功后目标仅进入待命态，收到开始采集指令后才采集。
+- **独立 Web 发布中转**：开启 `profiler` 导出 Web 时，`falx-web-server` 启用内置 `WebProfilerRelay`，浏览器实例通过同源 `/__falx_profiler/ws` 注册待命，编辑器经控制端口拉取在线实例列表并选择目标实例。 [独立 Web 发布服务](../../../engine/launchers/web-server/web_server.rs) · [Web Profiler 客户端](../../../engine/launchers/web/host/profiler-client.js)
+- **零新增第三方 crate**：RFC 6455 WebSocket 升级（独立线程，不占用 HTTP 64 并发工作池）与二进制分块协议均采用纯 Rust 标准库实现，`--locked` 依赖树保持不变。 [WebSocket 协议](../../../engine/runtime/platform/websocket.rs) · [HTTP 服务升级](../../../engine/runtime/platform/http_server.rs)
+
+## 编译期剔除与导出配置
+
+所有 Rust 采集实现、事件字典、GPU 查询池、远端 TCP/WebSocket 入口均受 Cargo Feature `profiler` 门控：
+
+| Crate / 目标 | 默认 `profiler` 状态 | 关闭时行为 | 开启方式 |
+| --- | --- | --- | --- |
+| `falx-editor` | 开启 | — | 默认启用 [编辑器清单](../../../engine/editor/Cargo.toml) |
+| `falx-runtime` | 关闭 | 埋点宏零求值展开，移除采集器、协议、远端模块与 GPU 查询池 | `--features profiler` [运行时清单](../../../engine/runtime/Cargo.toml) |
+| `falx-web` + `falx-web-server` | 关闭 | 不编入 `engine_profiler_*` 与 `WebProfilerRelay`，不打包 `profiler-client.js` 与 `profiler.toml` | 编辑器导出选项或 `falx-cli export --platform web --profiler` |
+| `falx-native`（DX12 / PC Vulkan） | 关闭 | 无控制端口监听与采集符号，保留 `pc-vulkan` 等原有 Feature | 编辑器导出选项或 `falx-cli export --platform dx12\|vulkan --profiler` |
+| `falx-android`（ARM64 Vulkan） | 关闭 | 不声明 `INTERNET` 权限，不打包 `assets/profiler.toml` | 编辑器导出选项或 `falx-cli export --platform android --profiler` |
+
+编译期验证哨兵为 `FALX_PROFILER_RUNTIME_V1`（定义于 [协议定义](../../../engine/runtime/profiler/protocol.rs)）：启用 `profiler` 时编入所有目标产物，关闭时从 Wasm、可执行文件与 `.so` 中彻底剔除。
+
+### 导出与运行时端口覆盖优先级
+
+在编辑器顶部 **导出** 菜单中，「启用 Profiler」默认关闭；勾选后可设置默认控制端口（默认 `9100`），界面同步提示局域网明文监听风险（无需密钥或配对，可访问该端口的局域网主机均可发起调试，不得用于公开发布包）。 [导出配置对话框](../../../engine/editor/ui/src/components/ExportDialog.tsx)
+
+各端运行时配置覆盖顺序：
+
+- **Windows（DX12 / PC Vulkan）**：启动参数（`--profiler-bind` / `--profiler-port`）> 同目录 `profiler.toml` > 内置默认监听地址 `0.0.0.0:9100`。 [原生启动器](../../../engine/launchers/native/native_launcher.rs)
+- **Android（`NativeActivity`）**：应用外部数据目录 `external_data_path()/profiler.toml`（支持 `adb push` 覆盖，配合 `adb forward tcp:9100 tcp:9100`）> APK 内置 `assets/profiler.toml` > 内置默认端口 `9100`。 [Android 启动器](../../../engine/launchers/android/android_launcher.rs)
+- **独立 Web 发布包**：
+  - 浏览器侧：页面 URL 参数（`?profilerUrl=...&profilerName=...`）> 默认同源 `/__falx_profiler/ws` 与默认实例名。
+  - 服务端侧（`falx-web-server`）：启动参数（`--profiler-bind` / `--profiler-port`）> 同目录 `profiler.toml` > 内置默认监听地址 `0.0.0.0:9100`。
+
+## 埋点、协议与 GPU 时间戳
+
+### 内置模块与可扩展埋点
+
+`engine/runtime/profiler/` 内置三个模块（`MODULE_CPU = 0`、`MODULE_GPU = 1`、`MODULE_RENDERING = 2`），同时支持通过 `register_module`、`register_counter_track`、`register_marker_track`、`register_gpu_queue` 与 `profile_thread!`（`set_current_thread_name`）动态注册自定义模块、轨道、Scope、Counter 与 Marker，通用轨道按事件类型自动呈现。
+
+- **CPU**：按宿主真实线程分轨（Windows 为 `Game`、`Render`、`RHI`、`AssetIO`；Android 按宿主线程；Web 同线程嵌套），以逻辑帧 ID 贯穿游戏更新、场景同步、剔除、RenderGraph 编译执行与 RHI 提交；跨帧后台加载任务保留原始时间区间。 [采集器](../../../engine/runtime/profiler/collector.rs)
+- **Rendering**：在 RHI 成功提交后汇总 `Draw Calls`、`Triangles`（覆盖 `TriangleList` / `TriangleStrip` 与实例数，表示提交三角形量而非可见面数）、`Dispatch` 与实际 `Render Passes`。
+- **GPU**：在 `WgpuDevice` 中按设备能力申请 `TIMESTAMP_QUERY`，在 `GpuProfiler` 维护有界 6 槽非阻塞查询与 `MAP_READ` 回读环。最细计时单位为合并后的实际物理 Render Pass 与 Compute Pass，不拆分 RenderGraph 合批，不逐 Draw 插桩；合并组通过 `member_passes` 记录所含逻辑 Pass 名称。时钟未校准时标注为按关联帧近似对齐，不用于推断精确排队延迟。现有 RenderGraph `FLXRG001` 快照保持完全兼容，其 `gpu_time_ms` 保持 `None`。 [GPU 查询实现](../../../engine/runtime/rhi/wgpu/gpu_device.rs) · [设备能力申请](../../../engine/runtime/rhi/wgpu/wgpu_device.rs) · [RenderGraph 执行](../../../engine/runtime/render/graph/execute.rs)
+
+### 二进制协议与文件结构
+
+协议使用小端紧凑分块格式 `FLXPF001`（56 字节定长块头，版本 `1`），支持 `SessionHeader`、`MetadataDelta`、`EventBatch`、`SessionEnd`、`FileIndex` 与可选扩展块（`chunk_kind >= 0x8000` 可按长度跳过）。保存与录制文件在末尾追加 `FileIndex` 块与 24 字节 `FLXPFIDX` 页脚（`u64 index_offset + u64 index_len + "FLXPFIDX"`），支持按时间窗口的 O(1) 随机跳转与截断恢复。
+
+各采集与传输队列均有界，背压拥塞时按完整批次丢弃并写入序号缺口与受影响时间区间；分析统计将跨缺口或边界裁剪的条目显式标注为不完整，不将缺失视作零值。
+
+## 场景视口性能 HUD 与 Profiler 面板
+
+### 场景视口性能 HUD
+
+[ViewportHud](../../../engine/editor/ui/src/panels/ViewportHud.tsx) 挂载于场景视口右下角，通过 Wasm 导出 `engine_profiler_hud` 读取独立 80 字节二进制摘要 `HudFrameStats`，按约 150 ms 节流轮询本地编辑器状态，与全局 Zustand Store 隔离。
+
+- 默认简洁视图显示本地场景 **CPU** 与 **GPU** 毫秒数（无能力显示 `N/A`，等待读回显示 `…`）。
+- 展开后增加 **Frame**、**Game** / **Render** / **RHI**、**Draw Calls**、**Triangles** 以及 GPU Pass 覆盖数和校准状态。
+- 除展开/收起按钮外不拦截视口指针事件；切换至模型、材质或贴图预览标签时隐藏，切换工程或场景时立即清除旧读数。
+- 关闭 Profiler 面板、停止详细采集、连接远端目标或回放 `.fprof` 文件期间，HUD 仍持续反映本地场景。
+
+### Profiler 面板、本机录制与分段回放
+
+[ProfilerPanel](../../../engine/editor/ui/src/panels/profiler/ProfilerPanel.tsx) 与专用 [Profiler Worker](../../../engine/editor/ui/src/panels/profiler/profilerWorker.ts) 协作，将二进制解码、有界环形历史淘汰、可视区裁剪、尖峰保留降采样、搜索匹配与区间聚合全部移出主线程：
+
+- **交互能力**：支持数据源切换（当前编辑器 / 远程设备与 Web 中转实例 / 文件回放）、待命与启停、暂停浏览与恢复跟随、按模块动态开关采集、顶部帧耗时概览跳转、双 Canvas 同步时间轴（平移、缩放、折叠、悬浮详情、单击选中、双击聚焦、Shift 框选、搜索上下跳转、逐帧步进）以及下方 **详情**、**调用树**、**反向调用树**、**热点** 与 **区间统计**（Self Time 扣除同轨直接子区间并集）。
+- **浏览器本机录制与回放**：持续录制全程保留在浏览器本机，不上传编辑器后端、不受 `--read-only` 限制且不污染工程目录。交互式浏览器优先使用 `showSaveFilePicker` 顺序直写磁盘 `.fprof`，无弹窗环境自动回退至 Worker OPFS（`createSyncAccessHandle` / `createWritable`）并在停止后导出 `.fprof`。打开 `.fprof` 文件后，Worker 通过 `File.slice()` 读取 `FLXPFIDX` 索引并按可视时间窗口按需分页加载。 [本机存储与索引回放](../../../engine/editor/ui/src/panels/profiler/profilerStorage.ts)
+
+## 自动化验证入口与边界
+
+自动化测试位于 [Rust 单元测试](../../../engine/runtime/profiler/tests.rs)、[Worker 核心单测](../../../engine/editor/ui/src/panels/profiler/profilerCore.test.mjs) 与 [端到端验证套件](../../../engine/tools/profiler.test.mjs)，覆盖范围如下：
+
+- `cargo test --workspace`：验证关闭 `profiler` 时宏零求值、开启时 `FLXPF001`/`FLXPFIDX` 编解码、RenderGraph 合并组、RFC 6455 WebSocket 升级以及原生单连接和双实例 Web 中转。
+- `node --test engine/editor/ui/src/panels/profiler/profilerCore.test.mjs`：验证环形窗口淘汰、Self Time 并集扣除、Call Tree / Bottom-up / Hotspots / 区间统计、截断恢复与 `File.slice()` 按需分段回放。
+- `node --test engine/tools/profiler.test.mjs`：在具备对应工具链的桌面主机上验证 Web、Windows DX12、Windows PC Vulkan 与 Android ARM64 Vulkan APK 四端默认剔除与 `--profiler` 导出对比（含 `cargo tree` 依赖树、`FALX_PROFILER_RUNTIME_V1` 哨兵、Web 脚本与 Android `INTERNET` 权限），并运行浏览器 WebGPU HUD、本地零网络 Profiler 采集、OPFS 录制回放、双实例 `falx-web-server` 中转、Windows DX12 / PC Vulkan 远端单连接采集及 RenderGraph 面板回归。
+- Android ARM64 实机远端采集需连接物理设备执行 `adb forward tcp:9100 tcp:9100` 与 `external_data_path()/profiler.toml` 验证，不在无真机 CI 套件覆盖范围内。
