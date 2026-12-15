@@ -410,24 +410,30 @@ impl<'a, Env> RenderGraph<'a, Env> {
         env: &mut Env,
     ) -> Result<RgOutputs> {
         let caps = device.capabilities();
-        let compiled = compile_graph(&mut self, &caps)?;
-        let emit_barriers = self.cache.synthesize_barriers_always
-            || self.cache.capture_mode != super::snapshot::RgCaptureMode::Off;
-        if emit_barriers {
-            synthesize_barriers(&mut self, &compiled.alive_passes);
-        }
+        let (compiled, logical_bytes, physical_bytes) = {
+            crate::profile_scope!(crate::profiler::MODULE_CPU, "RenderGraph::Compile");
+            let compiled = compile_graph(&mut self, &caps)?;
+            let emit_barriers = self.cache.synthesize_barriers_always
+                || self.cache.capture_mode != super::snapshot::RgCaptureMode::Off;
+            if emit_barriers {
+                synthesize_barriers(&mut self, &compiled.alive_passes);
+            }
 
-        let disable_aliasing = self.cache.immediate_mode;
-        let (logical_bytes, physical_bytes) = self.cache.allocator.plan_allocations(
-            device,
-            &compiled.alive_passes,
-            &mut self.cache.textures,
-            &mut self.cache.buffers,
-            emit_barriers.then_some(&mut self.cache.barriers),
-            disable_aliasing,
-        )?;
-        self.cache.last_logical_memory_bytes = logical_bytes;
-        self.cache.last_physical_memory_bytes = physical_bytes;
+            let disable_aliasing = self.cache.immediate_mode;
+            let (logical_bytes, physical_bytes) = self.cache.allocator.plan_allocations(
+                device,
+                &compiled.alive_passes,
+                &mut self.cache.textures,
+                &mut self.cache.buffers,
+                emit_barriers.then_some(&mut self.cache.barriers),
+                disable_aliasing,
+            )?;
+            self.cache.last_logical_memory_bytes = logical_bytes;
+            self.cache.last_physical_memory_bytes = physical_bytes;
+            (compiled, logical_bytes, physical_bytes)
+        };
+
+        crate::profile_scope!(crate::profiler::MODULE_CPU, "RenderGraph::Execute");
 
         // Pre-acquire any partial subresource TextureViews needed by alive passes or attachments.
         let mut subresource_views: HashMap<(u16, SubresourceRange), gfx::TextureView> =
@@ -556,6 +562,21 @@ impl<'a, Env> RenderGraph<'a, Env> {
                             exec_fn(&mut ctx)?;
                         }
                     }
+                    drop(rp);
+                    #[cfg(feature = "profiler")]
+                    {
+                        let scope_group = self
+                            .cache
+                            .scopes
+                            .get(self.passes[group_pids[0] as usize].scope_id as usize)
+                            .map(|s| s.name.clone())
+                            .unwrap_or_default();
+                        let members: Vec<String> = group_pids
+                            .iter()
+                            .map(|&p| self.passes[p as usize].name.clone())
+                            .collect();
+                        encoder.set_last_pass_profile(scope_group, members);
+                    }
                 } else {
                     for &member_pid in group_pids {
                         if let Some(exec_fn) = self.passes[member_pid as usize].execute_fn.take() {
@@ -603,6 +624,17 @@ impl<'a, Env> RenderGraph<'a, Env> {
                                 env,
                             };
                             exec_fn(&mut ctx)?;
+                        }
+                        drop(cp);
+                        #[cfg(feature = "profiler")]
+                        {
+                            let scope_group = self
+                                .cache
+                                .scopes
+                                .get(self.passes[pid as usize].scope_id as usize)
+                                .map(|s| s.name.clone())
+                                .unwrap_or_default();
+                            encoder.set_last_pass_profile(scope_group, vec![label]);
                         }
                     }
                     PassKind::Copy | PassKind::Raster { .. } => {

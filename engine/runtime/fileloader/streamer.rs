@@ -176,6 +176,7 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
 
     /// Enqueues typed transitive dependencies referenced by `asset`.
     pub fn enqueue_dependencies(&mut self, asset: &CookedAsset) -> Vec<AssetUid> {
+        crate::profile_scope!(crate::profiler::MODULE_CPU, "AssetStream::EnqueueDeps");
         let mut added = Vec::new();
         let mut push = |uid: AssetUid, kind: ResourceKind| {
             if self.enqueue(uid, Some(kind)) {

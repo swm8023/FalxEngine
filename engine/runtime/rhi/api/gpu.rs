@@ -326,6 +326,25 @@ pub enum ComputeCommand {
     Dispatch([u32; 3]),
 }
 
+#[cfg(feature = "profiler")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PassProfileMeta {
+    pub group: String,
+    pub member_passes: Vec<String>,
+}
+
+#[cfg(feature = "profiler")]
+pub fn submitted_triangles(topology: Topology, vertex_or_index_count: u32, instances: u32) -> u64 {
+    if instances == 0 {
+        return 0;
+    }
+    let per_instance = match topology {
+        Topology::TriangleList => u64::from(vertex_or_index_count / 3),
+        Topology::TriangleStrip => u64::from(vertex_or_index_count.saturating_sub(2)),
+    };
+    per_instance.saturating_mul(u64::from(instances))
+}
+
 #[doc(hidden)]
 pub enum Command {
     Render {
@@ -333,10 +352,14 @@ pub enum Command {
         colors: Vec<RecordedColor>,
         depth: Option<RecordedDepth>,
         commands: Vec<RenderCommand>,
+        #[cfg(feature = "profiler")]
+        profile_meta: Option<PassProfileMeta>,
     },
     Compute {
         label: String,
         commands: Vec<ComputeCommand>,
+        #[cfg(feature = "profiler")]
+        profile_meta: Option<PassProfileMeta>,
     },
     CopyBuffer {
         source: Buffer,
@@ -362,6 +385,8 @@ pub struct CommandEncoder {
     device: DeviceId,
     commands: Vec<Command>,
     render_state: RenderState,
+    #[cfg(feature = "profiler")]
+    profile_frame_id: Option<u64>,
 }
 
 impl CommandEncoder {
@@ -370,6 +395,28 @@ impl CommandEncoder {
             device,
             commands: Vec::new(),
             render_state: RenderState::default(),
+            #[cfg(feature = "profiler")]
+            profile_frame_id: None,
+        }
+    }
+
+    #[cfg(feature = "profiler")]
+    pub fn set_profile_frame(&mut self, frame_id: u64) {
+        self.profile_frame_id = Some(frame_id);
+    }
+
+    #[cfg(feature = "profiler")]
+    pub fn set_last_pass_profile(&mut self, group: String, member_passes: Vec<String>) {
+        let meta = PassProfileMeta {
+            group,
+            member_passes,
+        };
+        match self.commands.last_mut() {
+            Some(Command::Render { profile_meta, .. })
+            | Some(Command::Compute { profile_meta, .. }) => {
+                *profile_meta = Some(meta);
+            }
+            _ => {}
         }
     }
 
@@ -391,6 +438,8 @@ impl CommandEncoder {
                 ops: attachment.ops,
             }),
             commands: Vec::new(),
+            #[cfg(feature = "profiler")]
+            profile_meta: None,
         });
         let Some(Command::Render { commands, .. }) = self.commands.last_mut() else {
             unreachable!()
@@ -403,6 +452,8 @@ impl CommandEncoder {
         self.commands.push(Command::Compute {
             label: label.to_owned(),
             commands: Vec::new(),
+            #[cfg(feature = "profiler")]
+            profile_meta: None,
         });
         let Some(Command::Compute { commands, .. }) = self.commands.last_mut() else {
             unreachable!()
@@ -457,6 +508,8 @@ impl CommandEncoder {
         CommandBuffer {
             device: self.device,
             commands: self.commands,
+            #[cfg(feature = "profiler")]
+            profile_frame_id: self.profile_frame_id,
         }
     }
 }
@@ -565,9 +618,16 @@ impl ComputePass<'_> {
 pub struct CommandBuffer {
     device: DeviceId,
     commands: Vec<Command>,
+    #[cfg(feature = "profiler")]
+    profile_frame_id: Option<u64>,
 }
 
 impl CommandBuffer {
+    #[cfg(feature = "profiler")]
+    pub fn profile_frame_id(&self) -> Option<u64> {
+        self.profile_frame_id
+    }
+
     #[doc(hidden)]
     pub fn into_commands(self, device: DeviceId) -> Result<Vec<Command>> {
         ensure(
@@ -663,6 +723,24 @@ pub trait Device {
         range: Range<u64>,
         submission: SubmissionId,
     ) -> Readback<'a>;
+    #[cfg(feature = "profiler")]
+    fn poll_profiler_gpu(&self) {}
+    #[cfg(feature = "profiler")]
+    fn last_submission_rendering_counts(&self) -> crate::profiler::RenderingFrameCounts {
+        Default::default()
+    }
+    #[cfg(feature = "profiler")]
+    fn last_submission_has_gpu_query(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "profiler")]
+    fn timestamp_query_supported(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "profiler")]
+    fn timestamp_period_ns(&self) -> f32 {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -808,5 +886,19 @@ mod tests {
         };
         assert!(caps.load_op_dont_care && caps.transient_attachments);
         assert!(!caps.native_subpasses && !caps.framebuffer_fetch);
+    }
+
+    #[cfg(feature = "profiler")]
+    #[test]
+    fn submitted_triangles_covers_triangle_list_strip_and_instances() {
+        assert_eq!(submitted_triangles(Topology::TriangleList, 9, 1), 3);
+        assert_eq!(submitted_triangles(Topology::TriangleList, 9, 4), 12);
+        assert_eq!(submitted_triangles(Topology::TriangleList, 2, 5), 0);
+        assert_eq!(submitted_triangles(Topology::TriangleList, 9, 0), 0);
+
+        assert_eq!(submitted_triangles(Topology::TriangleStrip, 4, 1), 2);
+        assert_eq!(submitted_triangles(Topology::TriangleStrip, 5, 3), 9);
+        assert_eq!(submitted_triangles(Topology::TriangleStrip, 2, 3), 0);
+        assert_eq!(submitted_triangles(Topology::TriangleStrip, 10, 0), 0);
     }
 }

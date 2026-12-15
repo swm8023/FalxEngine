@@ -18,6 +18,8 @@ pub struct WgpuDevice {
     adapter: String,
     transient_attachments: bool,
     load_op_dont_care: bool,
+    #[cfg(feature = "profiler")]
+    gpu_profiler: RefCell<gpu_device::GpuProfiler>,
     #[cfg(all(windows, feature = "pc-vulkan"))]
     backend: wgpu::Backend,
 }
@@ -173,6 +175,12 @@ impl WgpuDevice {
         if adapter_features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC) {
             required_features |= wgpu::Features::TEXTURE_COMPRESSION_ASTC;
         }
+        #[cfg(feature = "profiler")]
+        let timestamp_query = adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY);
+        #[cfg(feature = "profiler")]
+        if timestamp_query {
+            required_features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Falx device"),
@@ -230,6 +238,18 @@ impl WgpuDevice {
                 })
             })
             .transpose()?;
+        let adapter_name = if info.name.is_empty() {
+            format!("{:?}", info.backend)
+        } else {
+            format!("{:?}: {}", info.backend, info.name)
+        };
+        #[cfg(feature = "profiler")]
+        let gpu_profiler = RefCell::new(gpu_device::GpuProfiler::new(
+            &device,
+            &queue,
+            &adapter_name,
+            timestamp_query,
+        ));
         Ok(Self {
             id: gfx::DeviceId::allocate(),
             device,
@@ -238,13 +258,11 @@ impl WgpuDevice {
             cache: RefCell::default(),
             timeline,
             failure,
-            adapter: if info.name.is_empty() {
-                format!("{:?}", info.backend)
-            } else {
-                format!("{:?}: {}", info.backend, info.name)
-            },
+            adapter: adapter_name,
             transient_attachments: info.transient_saves_memory == Some(true),
             load_op_dont_care: !cfg!(target_arch = "wasm32"),
+            #[cfg(feature = "profiler")]
+            gpu_profiler,
             #[cfg(all(windows, feature = "pc-vulkan"))]
             backend,
         })

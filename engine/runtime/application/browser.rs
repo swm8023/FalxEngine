@@ -70,6 +70,8 @@ pub struct BrowserState {
     pbr: PbrRenderer,
     pbr_shaders: ShaderLibrary,
     pub frames: u32,
+    #[cfg(feature = "profiler")]
+    last_scene_tick_ms: Option<f64>,
 }
 
 impl Default for BrowserState {
@@ -90,6 +92,8 @@ impl Default for BrowserState {
             pbr,
             pbr_shaders: ShaderLibrary::default(),
             frames: 0,
+            #[cfg(feature = "profiler")]
+            last_scene_tick_ms: None,
         }
     }
 }
@@ -220,6 +224,15 @@ pub async fn init(
         .map_err(|e| JsValue::from_str(&e.0))?;
     let adapter = device.adapter_name().to_owned();
     log::info!(target: "falx::rhi", "WebGPU graphics adapter: {adapter}");
+    #[cfg(feature = "profiler")]
+    {
+        let _ = crate::profiler::set_current_thread_name("Main");
+        crate::profiler::configure_target(
+            crate::profiler::PlatformKind::WebPlayer,
+            "WebPlayer",
+            &adapter,
+        );
+    }
     if let Some(wgsl) = verification {
         verify_textures(&device, ShaderCode::Wgsl(&wgsl))
             .await
@@ -325,6 +338,11 @@ pub fn reset_and_preview_scene(
         s.stream = None;
         s.status = 2;
         s.error.clear();
+        #[cfg(feature = "profiler")]
+        {
+            s.last_scene_tick_ms = None;
+            crate::profiler::hud_reset();
+        }
         Ok(())
     })
 }
@@ -346,6 +364,11 @@ pub fn preview_scene(
         s.stream = None;
         s.status = 2;
         s.error.clear();
+        #[cfg(feature = "profiler")]
+        {
+            s.last_scene_tick_ms = None;
+            crate::profiler::hud_reset();
+        }
         Ok(())
     })
 }
@@ -426,29 +449,95 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
         });
         s.status = 1;
         s.error.clear();
+        #[cfg(feature = "profiler")]
+        {
+            s.last_scene_tick_ms = None;
+            crate::profiler::hud_reset();
+        }
     });
     Ok(())
 }
 
 pub fn tick(width: u32, height: u32) -> Result<()> {
     with(|s| {
+        #[cfg(feature = "profiler")]
+        let tick_start_ms = performance_now();
+        #[cfg(feature = "profiler")]
+        let tick_start_ns = crate::profiler::now_ns();
+        #[cfg(feature = "profiler")]
+        let frame_num_hint = s.app.number;
+        crate::profile_set_frame!(frame_num_hint);
+        crate::profile_scope!(crate::profiler::MODULE_CPU, "Frame::Tick", frame_num_hint);
+
         s.width = width.clamp(1, 8192);
         s.height = height.clamp(1, 8192);
-        s.pump_stream()?;
+        {
+            crate::profile_scope!(crate::profiler::MODULE_CPU, "AssetStream::Pump", frame_num_hint);
+            s.pump_stream()?;
+        }
         s.app.resize(s.width, s.height);
         if s.app.worlds.is_empty() || s.pbr_shaders.variants.is_empty() {
             return Ok(());
         }
         let dt = s.app.elapsed_seconds(performance_now() * 0.001);
-        let frame = s.app.frame(dt)?;
+        #[cfg(feature = "profiler")]
+        let t_game_start = performance_now();
+        let extracted = s.app.game(dt)?;
+        #[cfg(feature = "profiler")]
+        let t_game_end = performance_now();
+        let frame = s.app.render(extracted)?;
+        #[cfg(feature = "profiler")]
+        let t_render_end = performance_now();
         let Some(device) = s.device.as_mut() else {
             return Ok(());
         };
+        #[cfg(feature = "profiler")]
+        let mut drawn = false;
         if !frame.pbr_passes.is_empty() {
             let shaders = PbrShaders::web(&s.pbr_shaders);
             if s.pbr.draw(device, shaders, &frame)? {
                 s.frames = s.frames.saturating_add(1);
+                #[cfg(feature = "profiler")]
+                {
+                    drawn = true;
+                }
             }
+        }
+        #[cfg(feature = "profiler")]
+        if drawn {
+            let tick_end_ms = performance_now();
+            let tick_end_ns = crate::profiler::now_ns();
+            let cpu_ms = (tick_end_ms - tick_start_ms).max(0.0) as f32;
+            let game_ms = (t_game_end - t_game_start).max(0.0) as f32;
+            let render_ms = (t_render_end - t_game_end).max(0.0) as f32;
+            let rhi_ms = (tick_end_ms - t_render_end).max(0.0) as f32;
+            let is_scene_world = s.app.active_world.is_none_or(|w| w == WorldId(1));
+            if is_scene_world {
+                let frame_ms = s
+                    .last_scene_tick_ms
+                    .map(|prev| (tick_start_ms - prev).max(0.0) as f32)
+                    .unwrap_or(cpu_ms);
+                s.last_scene_tick_ms = Some(tick_start_ms);
+                let counts = gpu::Device::last_submission_rendering_counts(device);
+                let gpu_pending = gpu::Device::last_submission_has_gpu_query(device);
+                crate::profiler::hud_record_cpu_frame(
+                    frame.number,
+                    frame_ms,
+                    cpu_ms,
+                    game_ms,
+                    render_ms,
+                    rhi_ms,
+                    counts,
+                    gpu_pending,
+                );
+            }
+            crate::profiler::record_frame_summary(
+                frame.number,
+                tick_start_ns,
+                tick_end_ns,
+                tick_end_ns.saturating_sub(tick_start_ns),
+                0,
+            );
         }
         Ok(())
     })
@@ -506,7 +595,88 @@ pub fn rg_snapshot() -> Vec<u8> {
 }
 
 pub fn dispose() {
+    #[cfg(feature = "profiler")]
+    {
+        crate::profiler::stop_session(crate::profiler::SessionEndReason::Unmounted);
+        crate::profiler::hud_reset();
+    }
     with(|s| *s = BrowserState::default());
+}
+
+#[cfg(feature = "profiler")]
+pub fn profiler_hud_bytes() -> Vec<u8> {
+    with(|s| {
+        if let Some(device) = s.device.as_ref() {
+            gpu::Device::poll_profiler_gpu(device);
+        }
+    });
+    crate::profiler::hud_snapshot().encode_binary().to_vec()
+}
+
+#[cfg(feature = "profiler")]
+pub fn profiler_start(category_mask: u64) -> u64 {
+    let _ = crate::profiler::set_current_thread_name("Main");
+    with(|s| {
+        if let Some(device) = s.device.as_ref() {
+            crate::profiler::set_gpu_capabilities(
+                gpu::Device::timestamp_query_supported(device),
+                false,
+                Some(device.adapter_name()),
+            );
+        }
+    });
+    crate::profiler::start_session(category_mask)
+}
+
+#[cfg(feature = "profiler")]
+pub fn profiler_stop() {
+    crate::profiler::stop_session(crate::profiler::SessionEndReason::Stopped);
+}
+
+#[cfg(feature = "profiler")]
+pub fn profiler_set_categories(category_mask: u64) {
+    crate::profiler::set_category_mask(category_mask);
+}
+
+#[cfg(feature = "profiler")]
+pub fn profiler_drain_chunks() -> Vec<u8> {
+    with(|s| {
+        if let Some(device) = s.device.as_ref() {
+            gpu::Device::poll_profiler_gpu(device);
+        }
+    });
+    crate::profiler::drain_chunks_concat()
+}
+
+#[cfg(feature = "profiler")]
+pub fn profiler_reset_hud() {
+    with(|s| {
+        s.last_scene_tick_ms = None;
+    });
+    crate::profiler::hud_reset();
+}
+
+#[cfg(feature = "profiler")]
+pub fn profiler_info_json() -> Vec<u8> {
+    let (adapter_name, gpu_timestamps, period_ns) = with(|s| match s.device.as_ref() {
+        Some(d) => (
+            d.adapter_name().to_owned(),
+            gpu::Device::timestamp_query_supported(d),
+            gpu::Device::timestamp_period_ns(d),
+        ),
+        None => (String::new(), false, 0.0),
+    });
+    serde_json::to_vec(&serde_json::json!({
+        "adapterName": adapter_name,
+        "gpuTimestamps": gpu_timestamps,
+        "gpuTimestampPeriodNs": period_ns,
+        "gpuCalibrated": false,
+        "capturing": crate::profiler::is_capturing(),
+        "sessionId": crate::profiler::active_session_id(),
+        "categoryMask": crate::profiler::category_mask().to_string(),
+        "sentinel": crate::profiler::PROFILER_RUNTIME_SENTINEL,
+    }))
+    .unwrap_or_else(|_| b"{}".to_vec())
 }
 
 #[macro_export]
@@ -598,6 +768,49 @@ macro_rules! export_browser_runtime {
                 }
                 Err(e) => browser::result(Err(e)),
             }
+        }
+        #[cfg(feature = "profiler")]
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_profiler_hud() -> i32 {
+            browser::output(browser::profiler_hud_bytes());
+            0
+        }
+        #[cfg(feature = "profiler")]
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_profiler_start(mask_lo: u32, mask_hi: u32) -> f64 {
+            let mask = (u64::from(mask_hi) << 32) | u64::from(mask_lo);
+            browser::profiler_start(mask) as f64
+        }
+        #[cfg(feature = "profiler")]
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_profiler_stop() -> i32 {
+            browser::profiler_stop();
+            0
+        }
+        #[cfg(feature = "profiler")]
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_profiler_set_categories(mask_lo: u32, mask_hi: u32) -> i32 {
+            let mask = (u64::from(mask_hi) << 32) | u64::from(mask_lo);
+            browser::profiler_set_categories(mask);
+            0
+        }
+        #[cfg(feature = "profiler")]
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_profiler_drain() -> i32 {
+            browser::output(browser::profiler_drain_chunks());
+            0
+        }
+        #[cfg(feature = "profiler")]
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_profiler_info() -> i32 {
+            browser::output(browser::profiler_info_json());
+            0
+        }
+        #[cfg(feature = "profiler")]
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_profiler_reset_hud() -> i32 {
+            browser::profiler_reset_hud();
+            0
         }
     };
 }

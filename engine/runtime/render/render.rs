@@ -46,6 +46,8 @@ pub fn render_frame(
     pipelines: &HashMap<PipelineId, RenderPipeline>,
     targets: &HashMap<TargetId, RenderTarget>,
 ) -> Result<Frame> {
+    crate::profile_set_frame!(number);
+    crate::profile_scope!(crate::profiler::MODULE_CPU, "Render::Frame", number);
     let mut frame = Frame {
         number,
         pbr_passes: Vec::new(),
@@ -54,7 +56,10 @@ pub fn render_frame(
         let scene = scenes
             .entry(delta.world)
             .or_insert_with(|| RenderScene::new(delta.world));
-        scene.apply_delta(delta)?;
+        {
+            crate::profile_scope!(crate::profiler::MODULE_CPU, "Render::ApplySceneDelta", number);
+            scene.apply_delta(delta)?;
+        }
         for camera in &cameras {
             ensure(camera.pose.valid(), "invalid render camera")?;
             let pipeline = pipelines
@@ -64,22 +69,25 @@ pub fn render_frame(
                 .get(&camera.target)
                 .ok_or_else(|| Error("RenderTarget missing".into()))?;
 
-            let objects = scene
-                .meshes
-                .iter()
-                .filter(|(_, proxy)| proxy.desc.visible)
-                .map(|(entity, proxy)| pbr::PbrDrawItem {
-                    object_key: (u64::from(entity.generation) << 32) | u64::from(entity.index),
-                    model: proxy.model,
-                    normal_to_world: proxy.normal_to_world,
-                    mesh: proxy.desc.mesh,
-                    materials: proxy.desc.materials.clone(),
-                    cast_shadow: proxy.desc.cast_shadow,
-                    receive_shadow: proxy.desc.receive_shadow,
-                    lightmap: proxy.desc.lightmap,
-                    reflection_plane: proxy.desc.reflection_plane,
-                })
-                .collect();
+            let objects = {
+                crate::profile_scope!(crate::profiler::MODULE_CPU, "Render::CullingAndCollect", number);
+                scene
+                    .meshes
+                    .iter()
+                    .filter(|(_, proxy)| proxy.desc.visible)
+                    .map(|(entity, proxy)| pbr::PbrDrawItem {
+                        object_key: (u64::from(entity.generation) << 32) | u64::from(entity.index),
+                        model: proxy.model,
+                        normal_to_world: proxy.normal_to_world,
+                        mesh: proxy.desc.mesh,
+                        materials: proxy.desc.materials.clone(),
+                        cast_shadow: proxy.desc.cast_shadow,
+                        receive_shadow: proxy.desc.receive_shadow,
+                        lightmap: proxy.desc.lightmap,
+                        reflection_plane: proxy.desc.reflection_plane,
+                    })
+                    .collect()
+            };
 
             let lights = scene
                 .lights

@@ -54,10 +54,10 @@
 
 **Acceptance:** 启用 `profiler` 时 `WgpuDevice` 按适配器能力申请 `TIMESTAMP_QUERY`，在合并后的实际 RenderPass / ComputePass 首尾写时间戳并保留逻辑成员列表，通过有界多帧读回环异步回读并按 `frame_id` 归属（不支持时间戳或未校准时钟自动降级标注，队列满不阻塞）；Rendering 统计按成功提交的 Draw Calls、Triangles（覆盖 `TriangleList` 与 `TriangleStrip`、索引与实例）、Dispatch 与实际 Render Pass 数准确上报；关闭 `profiler` 时上述查询与统计完全编译剔除；现有 `FLXRG001` 快照保持 `gpu_time_ms: None` 与全部既有测试兼容。
 
-- [ ] **Step 1:** 为 Rendering 三角形/Draw/Dispatch 计算（含 `TriangleList`、`TriangleStrip`、索引、实例与失败提交不计入）及 RenderGraph 合并组 Pass 成员元数据、非阻塞查询槽回退编写单元测试。
-- [ ] **Step 2:** 扩展 RHI `Capabilities`、`RenderPassDesc` / `ComputePass` 计时元数据与 `WgpuDevice` 多帧有界 Timestamp Query 异步读回池（兼容原生与 `wasm32` 回调驱动）及成功提交级 Rendering 统计；在 `RenderGraph::compile_and_execute`、`PbrRenderer::draw`、`render_frame`、`Application`、`browser::tick` 与 `AsyncAssetStreamer` 接入 CPU/GPU/Rendering 埋点与轻量 HUD 更新。
-- [ ] **Step 3:** 运行 `cargo test -p falx-runtime --features profiler` 与 `cargo test -p falx-runtime`（验证关闭 feature 同样编过且 `FLXRG001` 回归全绿），并运行 `cargo check -p falx-runtime --target wasm32-unknown-unknown --features "wgpu-backend,profiler"` 与不带 `profiler` 的检查。
-- [ ] **Step 4:** Git checkpoint via `git-workflow`; record commit hash + subject.
+- [x] **Step 1:** 为 Rendering 三角形/Draw/Dispatch 计算（含 `TriangleList`、`TriangleStrip`、索引、实例与失败提交不计入）及 RenderGraph 合并组 Pass 成员元数据、非阻塞查询槽回退编写单元测试。
+- [x] **Step 2:** 扩展 RHI `Capabilities`、`RenderPassDesc` / `ComputePass` 计时元数据与 `WgpuDevice` 多帧有界 Timestamp Query 异步读回池（兼容原生与 `wasm32` 回调驱动）及成功提交级 Rendering 统计；在 `RenderGraph::compile_and_execute`、`PbrRenderer::draw`、`render_frame`、`Application`、`browser::tick` 与 `AsyncAssetStreamer` 接入 CPU/GPU/Rendering 埋点与轻量 HUD 更新。
+- [x] **Step 3:** 运行 `cargo test -p falx-runtime --features profiler` 与 `cargo test -p falx-runtime`（验证关闭 feature 同样编过且 `FLXRG001` 回归全绿），并运行 `cargo check -p falx-runtime --target wasm32-unknown-unknown --features "wgpu-backend,profiler"` 与不带 `profiler` 的检查。
+- [x] **Step 4:** Git checkpoint via `git-workflow`; record commit hash + subject.
 
 ---
 
