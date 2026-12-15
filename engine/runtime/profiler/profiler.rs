@@ -2,6 +2,8 @@
 pub mod collector;
 #[cfg(feature = "profiler")]
 pub mod protocol;
+#[cfg(all(feature = "profiler", not(target_arch = "wasm32")))]
+pub mod remote;
 
 #[cfg(feature = "profiler")]
 pub use collector::*;

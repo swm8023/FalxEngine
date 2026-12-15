@@ -657,7 +657,7 @@ impl ProjectServer {
                 if req.method == "POST"
                     && let Some(target_str) = req.path.strip_prefix("/api/export/")
                 {
-                    return self.api_export(target_str);
+                    return self.api_export(target_str, req.query.as_deref(), &req.body);
                 }
                 HttpResponse::text(404, "API endpoint not found")
             }
@@ -1285,11 +1285,49 @@ impl ProjectServer {
         }
     }
 
-    fn api_export(&self, target_str: &str) -> HttpResponse {
+    fn api_export(
+        &self,
+        target_str: &str,
+        query: Option<&str>,
+        body: &[u8],
+    ) -> HttpResponse {
         let target = match export::Target::parse(target_str) {
             Ok(t) => t,
             Err(err) => return HttpResponse::text(400, err.to_string()),
         };
+        let mut opts = export::ExportOptions::default();
+        if let Some(q) = query {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    match k {
+                        "profiler" => {
+                            opts.profiler = matches!(v, "1" | "true" | "yes");
+                        }
+                        "profilerPort" | "profiler_port" => {
+                            if let Ok(p) = v.parse::<u16>() {
+                                opts.profiler_port = Some(p);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !body.is_empty()
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(body)
+        {
+            if let Some(p) = val.get("profiler").and_then(|v| v.as_bool()) {
+                opts.profiler = p;
+            }
+            if let Some(port) = val
+                .get("profilerPort")
+                .or_else(|| val.get("profiler_port"))
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u16::try_from(v).ok())
+            {
+                opts.profiler_port = Some(port);
+            }
+        }
         let Ok(_guard) = self.export_lock.try_lock() else {
             return HttpResponse::text(503, "another export is in progress");
         };
@@ -1297,13 +1335,14 @@ impl ProjectServer {
             let g = self.state.read().unwrap();
             (g.manifest.clone(), g.settings.clone(), g.registry.clone())
         };
-        match export::bundle_from_store(
+        match export::bundle_from_store_with_options(
             &self.workspace_root,
             target,
             &self.store,
             &manifest,
             &settings,
             &registry,
+            opts,
         ) {
             Ok(body) => HttpResponse::bytes(200, target.content_type(), body),
             Err(err) => HttpResponse::text(500, format!("{} export failed: {err}", target.name())),

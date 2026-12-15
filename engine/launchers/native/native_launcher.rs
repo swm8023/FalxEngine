@@ -206,6 +206,7 @@ mod windows_player {
         let handle = thread::Builder::new()
             .name("AssetIO".into())
             .spawn(move || -> Result<()> {
+                falx_runtime::profile_thread!("AssetIO");
                 let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy::default());
                 streamer.enqueue_dependencies(&CookedAsset::Scene(entry_scene));
                 while !stop.load(Ordering::Acquire) {
@@ -218,6 +219,10 @@ mod windows_player {
                         if stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
+                        falx_runtime::profile_scope!(
+                            falx_runtime::profiler::MODULE_CPU,
+                            "AssetIO::LoadSingle"
+                        );
                         match ready(loader.load_single(uid)) {
                             Ok(asset) => {
                                 streamer.complete(generation, uid, &asset);
@@ -332,8 +337,53 @@ mod windows_player {
         }
     }
 
-    fn play(path: &Path) -> Result<()> {
+    fn play(
+        path: &Path,
+        #[cfg(feature = "profiler")] profiler_cli_bind: Option<&str>,
+        #[cfg(feature = "profiler")] profiler_cli_port: Option<u16>,
+    ) -> Result<()> {
         let mounted = open_mounted_scene(path)?;
+        #[cfg(feature = "profiler")]
+        let _profiler_server = {
+            let file_toml = fs::read_to_string(path.join("profiler.toml")).ok();
+            let cfg = falx_runtime::profiler::remote::resolve_native_config(
+                profiler_cli_bind,
+                profiler_cli_port,
+                file_toml.as_deref(),
+            );
+            if cfg.enabled {
+                let platform = if cfg!(feature = "pc-vulkan") {
+                    falx_runtime::profiler::PlatformKind::WindowsVulkan
+                } else {
+                    falx_runtime::profiler::PlatformKind::WindowsDx12
+                };
+                match falx_runtime::profiler::remote::ProfilerTcpServer::start(
+                    &cfg.bind_addr(),
+                    platform,
+                    "FalxGame".into(),
+                    BACKEND.into(),
+                ) {
+                    Ok(srv) => {
+                        log::info!(
+                            target: "falx::profiler",
+                            "Native profiler listening on {}",
+                            srv.address()
+                        );
+                        Some(srv)
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            target: "falx::profiler",
+                            "Native profiler listener failed on {}: {err}",
+                            cfg.bind_addr()
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
         let bytes = RENDER_SHADERS.ok_or_else(|| {
             Error(format!(
                 "missing embedded {BACKEND} shader library. Build through falx-cli export"
@@ -358,10 +408,12 @@ mod windows_player {
         let game = thread::Builder::new()
             .name("Game".into())
             .spawn(move || -> Result<()> {
+                falx_runtime::profile_thread!("Game");
                 let mut app = Application::default();
                 app.load_scene_asset(&entry_scene, 640, 480)?;
                 let origin = std::time::Instant::now();
                 let mut stream_settled = false;
+                let mut frame_seq = 0_u64;
                 while !game_stop.load(Ordering::Acquire) {
                     if !stream_settled {
                         loop {
@@ -386,9 +438,12 @@ mod windows_player {
                     if dimensions != 0 {
                         app.resize((dimensions >> 32) as u32, dimensions as u32);
                         let dt = app.elapsed_seconds(origin.elapsed().as_secs_f64());
+                        let frame_id = frame_seq;
+                        frame_seq = frame_seq.wrapping_add(1);
+                        app.set_frame_number(frame_id);
                         let data = app.game(dt)?;
                         if game_tx
-                            .send((data, app.pipelines.clone(), app.targets.clone()))
+                            .send((frame_id, data, app.pipelines.clone(), app.targets.clone()))
                             .is_err()
                         {
                             break;
@@ -402,10 +457,11 @@ mod windows_player {
             thread::Builder::new()
                 .name("Render".into())
                 .spawn(move || -> Result<()> {
+                    falx_runtime::profile_thread!("Render");
                     let mut scenes = HashMap::new();
-                    for (number, (data, pipelines, targets)) in game_rx.into_iter().enumerate() {
+                    for (frame_id, data, pipelines, targets) in game_rx {
                         let frame =
-                            render_frame(number as u64, &mut scenes, data, &pipelines, &targets)?;
+                            render_frame(frame_id, &mut scenes, data, &pipelines, &targets)?;
                         if render_tx.send(frame).is_err() {
                             break;
                         }
@@ -416,6 +472,7 @@ mod windows_player {
         let rhi = thread::Builder::new()
             .name("RHI".into())
             .spawn(move || -> Result<()> {
+                falx_runtime::profile_thread!("RHI");
                 let mut handle = rwh::Win32WindowHandle::new(hwnd);
                 handle.hinstance =
                     NonZeroIsize::new(unsafe { GetModuleHandleW(std::ptr::null()) } as isize);
@@ -433,6 +490,8 @@ mod windows_player {
                     if rhi_stop.load(Ordering::Acquire) {
                         break;
                     }
+                    #[cfg(feature = "profiler")]
+                    let frame_start_ns = falx_runtime::profiler::now_ns();
                     let drawn = if !frame.pbr_passes.is_empty() {
                         pbr.draw(
                             &mut device,
@@ -442,6 +501,17 @@ mod windows_player {
                     } else {
                         false
                     };
+                    #[cfg(feature = "profiler")]
+                    if drawn {
+                        let frame_end_ns = falx_runtime::profiler::now_ns();
+                        falx_runtime::profiler::record_frame_summary(
+                            frame.number,
+                            frame_start_ns,
+                            frame_end_ns,
+                            frame_end_ns.saturating_sub(frame_start_ns),
+                            0,
+                        );
+                    }
                     if drawn && let Some(target) = frame.first_target() {
                         let dimensions = (target.width, target.height);
                         if last_size != Some(dimensions) {
@@ -585,8 +655,14 @@ mod windows_player {
 
     pub fn run() -> Result<()> {
         let mut arguments = std::env::args_os().skip(1);
-        let path = match arguments.next() {
-            Some(flag) if flag == "--verify-gpu" => {
+        let mut package: Option<PathBuf> = None;
+        #[cfg(feature = "profiler")]
+        let mut profiler_bind: Option<String> = None;
+        #[cfg(feature = "profiler")]
+        let mut profiler_port: Option<u16> = None;
+
+        while let Some(flag) = arguments.next() {
+            if flag == "--verify-gpu" {
                 let texture_check = built_shader(Shader::TextureCheck, TEXTURE_CHECK)?;
                 let device = unsafe { open_device(None) }?;
                 pollster::block_on(verify_textures(&device, texture_check))?;
@@ -596,8 +672,7 @@ mod windows_player {
                     device.adapter_name()
                 );
                 return Ok(());
-            }
-            Some(flag) if flag == "--verify-offscreen" => {
+            } else if flag == "--verify-offscreen" {
                 let pkg = PathBuf::from(
                     arguments
                         .next()
@@ -609,24 +684,51 @@ mod windows_player {
                         .ok_or_else(|| Error("missing output ppm path".into()))?,
                 );
                 return verify_offscreen(&pkg, &out);
-            }
-            Some(flag) if flag == "--package" => PathBuf::from(
-                arguments
-                    .next()
-                    .ok_or_else(|| Error("missing --package path".into()))?,
-            ),
-            Some(flag) => {
+            } else if flag == "--package" {
+                package = Some(PathBuf::from(
+                    arguments
+                        .next()
+                        .ok_or_else(|| Error("missing --package path".into()))?,
+                ));
+            } else {
+                #[cfg(feature = "profiler")]
+                if flag == "--profiler-bind" {
+                    let v = arguments
+                        .next()
+                        .ok_or_else(|| Error("missing --profiler-bind address".into()))?;
+                    profiler_bind = Some(v.to_string_lossy().into_owned());
+                    continue;
+                } else if flag == "--profiler-port" {
+                    let v = arguments
+                        .next()
+                        .ok_or_else(|| Error("missing --profiler-port value".into()))?;
+                    let port = v
+                        .to_string_lossy()
+                        .parse::<u16>()
+                        .map_err(|_| Error("invalid --profiler-port".into()))?;
+                    profiler_port = Some(port);
+                    continue;
+                }
                 return Err(Error(format!(
                     "unknown player argument: {}",
                     flag.to_string_lossy()
                 )));
             }
+        }
+        let path = match package {
+            Some(p) => p,
             None => std::env::current_exe()?
                 .parent()
                 .ok_or_else(|| Error("missing executable directory".into()))?
                 .to_owned(),
         };
-        play(&path)
+        play(
+            &path,
+            #[cfg(feature = "profiler")]
+            profiler_bind.as_deref(),
+            #[cfg(feature = "profiler")]
+            profiler_port,
+        )
     }
 }
 

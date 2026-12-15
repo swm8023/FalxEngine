@@ -219,6 +219,20 @@ pub enum RouteResult {
 type PostHandler = dyn Fn(&str, Vec<u8>) -> PostResponse + Send + Sync;
 type RouterHandler = dyn Fn(HttpRequest) -> RouteResult + Send + Sync;
 
+#[cfg(feature = "profiler")]
+pub struct WsUpgradeRequest {
+    pub path: String,
+    pub query: Option<String>,
+    pub headers: HashMap<String, String>,
+    pub stream: super::websocket::WsStream,
+    pub stopped: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "profiler")]
+type WsMatcher = dyn Fn(&str) -> bool + Send + Sync;
+#[cfg(feature = "profiler")]
+type WsHandler = dyn Fn(WsUpgradeRequest) + Send + Sync;
+
 fn same_origin_ok(headers: &HashMap<String, String>) -> bool {
     if headers
         .get("sec-fetch-site")
@@ -796,12 +810,13 @@ fn handle_request(
 }
 
 fn handle_connection(
-    stream: &mut TcpStream,
+    mut stream: TcpStream,
     root: &Path,
     mounts: &HashMap<PathBuf, PathBuf>,
     post: Option<&PostHandler>,
     router: Option<&RouterHandler>,
-    stopped: &AtomicBool,
+    #[cfg(feature = "profiler")] ws: Option<&(Arc<WsMatcher>, Arc<WsHandler>)>,
+    stopped: &Arc<AtomicBool>,
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut pending = Vec::new();
@@ -809,18 +824,58 @@ fn handle_connection(
         if stopped.load(Ordering::Acquire) {
             break;
         }
-        let request = match Request::read(stream, &mut pending, stopped) {
+        let request = match Request::read(&mut stream, &mut pending, stopped) {
             ReadRequest::Ready(request) => request,
             ReadRequest::Eof => break,
             ReadRequest::Error(status) => {
-                let _ = error(stream, status, false);
+                let _ = error(&mut stream, status, false);
                 break;
             }
         };
+        #[cfg(feature = "profiler")]
+        if let Some((matcher, handler)) = ws
+            && request.method == "GET"
+            && request
+                .headers
+                .get("upgrade")
+                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+            && request
+                .headers
+                .get("connection")
+                .is_some_and(|v| header_has_token(v, "upgrade"))
+        {
+            let (raw_path, query) = match request.target.split_once('?') {
+                Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+                None => (request.target.clone(), None),
+            };
+            if matcher(&raw_path) {
+                match super::websocket::WsStream::accept_from_headers(
+                    stream,
+                    &request.headers,
+                    pending,
+                ) {
+                    Ok(ws_stream) => {
+                        let handler = Arc::clone(handler);
+                        let req = WsUpgradeRequest {
+                            path: raw_path,
+                            query,
+                            headers: request.headers,
+                            stream: ws_stream,
+                            stopped: Arc::clone(stopped),
+                        };
+                        let _ = thread::Builder::new()
+                            .name("falx-ws".into())
+                            .spawn(move || handler(req));
+                        return Ok(());
+                    }
+                    Err(_) => return Ok(()),
+                }
+            }
+        }
         let allow_keep_alive =
             served + 1 < MAX_KEEP_ALIVE_REQUESTS && !stopped.load(Ordering::Acquire);
         let keep_open = handle_request(
-            stream,
+            &mut stream,
             request,
             &mut pending,
             root,
@@ -928,27 +983,57 @@ impl StaticServer {
         self.shutdown.clone()
     }
     pub fn run(self) -> io::Result<()> {
-        self.run_inner(None, None)
+        self.run_inner(
+            None,
+            None,
+            #[cfg(feature = "profiler")]
+            None,
+        )
     }
 
     pub fn run_editor(
         self,
         handler: impl Fn(&str, Vec<u8>) -> PostResponse + Send + Sync + 'static,
     ) -> io::Result<()> {
-        self.run_inner(Some(Arc::new(handler)), None)
+        self.run_inner(
+            Some(Arc::new(handler)),
+            None,
+            #[cfg(feature = "profiler")]
+            None,
+        )
     }
 
     pub fn run_router(
         self,
         handler: impl Fn(HttpRequest) -> RouteResult + Send + Sync + 'static,
     ) -> io::Result<()> {
-        self.run_inner(None, Some(Arc::new(handler)))
+        self.run_inner(
+            None,
+            Some(Arc::new(handler)),
+            #[cfg(feature = "profiler")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "profiler")]
+    pub fn run_router_with_ws(
+        self,
+        handler: impl Fn(HttpRequest) -> RouteResult + Send + Sync + 'static,
+        ws_match: impl Fn(&str) -> bool + Send + Sync + 'static,
+        ws_handler: impl Fn(WsUpgradeRequest) + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        self.run_inner(
+            None,
+            Some(Arc::new(handler)),
+            Some((Arc::new(ws_match), Arc::new(ws_handler))),
+        )
     }
 
     fn run_inner(
         self,
         post: Option<Arc<PostHandler>>,
         router: Option<Arc<RouterHandler>>,
+        #[cfg(feature = "profiler")] ws: Option<(Arc<WsMatcher>, Arc<WsHandler>)>,
     ) -> io::Result<()> {
         struct ConnectionQueue {
             pending: VecDeque<TcpStream>,
@@ -981,14 +1066,18 @@ impl StaticServer {
                             mounts: Arc<HashMap<PathBuf, PathBuf>>,
                             stopped: Arc<AtomicBool>,
                             post: Option<Arc<PostHandler>>,
-                            router: Option<Arc<RouterHandler>>|
+                            router: Option<Arc<RouterHandler>>,
+                            #[cfg(feature = "profiler")] ws: Option<(
+                                Arc<WsMatcher>,
+                                Arc<WsHandler>,
+                            )>|
          -> io::Result<thread::JoinHandle<()>> {
             thread::Builder::new()
                 .name(format!("falx-http-{index}"))
                 .spawn(move || {
                     let (lock, cvar) = &*pool;
                     loop {
-                        let mut stream = {
+                        let stream = {
                             let Ok(mut state) = lock.lock() else {
                                 return;
                             };
@@ -1011,11 +1100,13 @@ impl StaticServer {
                             return;
                         }
                         if let Err(error) = handle_connection(
-                            &mut stream,
+                            stream,
                             &root,
                             &mounts,
                             post.as_deref(),
                             router.as_deref(),
+                            #[cfg(feature = "profiler")]
+                            ws.as_ref(),
                             &stopped,
                         ) {
                             if !matches!(
@@ -1084,6 +1175,8 @@ impl StaticServer {
                         shutdown.stopped.clone(),
                         post.clone(),
                         router.clone(),
+                        #[cfg(feature = "profiler")]
+                        ws.clone(),
                     )?);
                 } else {
                     cvar.notify_one();

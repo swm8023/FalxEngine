@@ -2,6 +2,7 @@ mod android_build;
 mod editor_dev;
 mod export;
 mod mesh_thumbnail;
+mod profiler_bridge;
 mod project_assets;
 mod project_server;
 mod web_build;
@@ -45,6 +46,8 @@ struct Options {
     platform: Option<Target>,
     project: Option<PathBuf>,
     output: Option<PathBuf>,
+    profiler: bool,
+    profiler_port: Option<u16>,
     help: bool,
 }
 
@@ -91,6 +94,8 @@ impl Options {
             platform: None,
             project: None,
             output: None,
+            profiler: false,
+            profiler_port: None,
             help: false,
         };
         while let Some(argument) = args.next() {
@@ -152,6 +157,21 @@ impl Options {
                 }
                 Some("--output") if matches!(action, Action::Export | Action::Pack) => {
                     result.output = Some(args.next().ok_or("--output requires a path")?.into())
+                }
+                Some("--profiler") if action == Action::Export => {
+                    result.profiler = true;
+                }
+                Some("--profiler-port") if action == Action::Export => {
+                    let value = args
+                        .next()
+                        .ok_or("--profiler-port requires a port number")?;
+                    result.profiler_port = Some(
+                        value
+                            .to_str()
+                            .ok_or("invalid --profiler-port")?
+                            .parse()
+                            .map_err(|_| "--profiler-port must be between 0 and 65535")?,
+                    );
                 }
                 _ => return Err(format!("unknown argument: {}", argument.to_string_lossy()).into()),
             }
@@ -336,13 +356,17 @@ fn run() -> Result<()> {
             let target = options.platform.unwrap();
             let output = options.output.unwrap();
             let loaded = project_assets::load_project_store(&source)?;
-            let bytes = export::bundle_from_store(
+            let bytes = export::bundle_from_store_with_options(
                 &root,
                 target,
                 loaded.store.as_ref(),
                 &loaded.manifest,
                 &loaded.settings,
                 &loaded.registry,
+                export::ExportOptions {
+                    profiler: options.profiler,
+                    profiler_port: options.profiler_port,
+                },
             )
             .map_err(|e| format!("{} export failed: {e}", target.name()))?;
             export::save(&output, &bytes)?;
@@ -378,7 +402,11 @@ fn run() -> Result<()> {
                     addr.port()
                 );
                 io::stdout().flush()?;
-                server.run_router(move |req| proj_srv.route(req))?;
+                server.run_router_with_ws(
+                    move |req| proj_srv.route(req),
+                    |path| path == "/api/profiler/ws",
+                    profiler_bridge::handle_editor_ws,
+                )?;
             } else {
                 println!(
                     "Serving {} at http://{display_host}:{} (bound {addr})",

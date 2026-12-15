@@ -152,13 +152,20 @@ fn add_files(zip: &mut ZipWriter<Cursor<Vec<u8>>>, root: &Path, directory: &Path
     Ok(())
 }
 
-pub fn bundle_from_store(
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExportOptions {
+    pub profiler: bool,
+    pub profiler_port: Option<u16>,
+}
+
+pub fn bundle_from_store_with_options(
     root: &Path,
     target: Target,
     store: &dyn WorkspaceStore,
     manifest: &ProjectManifest,
     settings: &RenderSettings,
     registry: &AssetRegistry,
+    opts: ExportOptions,
 ) -> Result<Vec<u8>> {
     let staging = Staging::new(root)?;
     if target == Target::Android {
@@ -169,16 +176,19 @@ pub fn bundle_from_store(
             manifest,
             settings,
             registry,
+            opts,
         );
     }
     let player = staging.directory.join("player");
     fs::create_dir(&player)?;
     let (paks, library) =
         project_assets::build_paks_from_store(root, store, manifest, settings, registry, target)?;
+    let prof_features: &[&str] = if opts.profiler { &["profiler"] } else { &[] };
     match target {
         Target::Web => {
-            web_build::player(root, &player)?;
-            let server_bin = web_build::host_binary(root, "falx-web-server")?;
+            web_build::player_with_profiler(root, &player, opts.profiler)?;
+            let server_bin =
+                web_build::host_binary_with_features(root, "falx-web-server", prof_features)?;
             let out_bin = if cfg!(windows) {
                 "FalxWebServer.exe"
             } else {
@@ -190,6 +200,17 @@ pub fn bundle_from_store(
                 player.join("boot.json"),
                 project_assets::web_boot_manifest_json(manifest, settings, registry)?,
             )?;
+            if opts.profiler {
+                let toml = falx_runtime::profiler::remote::ProfilerListenConfig {
+                    host: "0.0.0.0".into(),
+                    port: opts
+                        .profiler_port
+                        .unwrap_or(falx_runtime::profiler::remote::DEFAULT_PROFILER_PORT),
+                    enabled: true,
+                }
+                .to_toml();
+                fs::write(player.join("profiler.toml"), toml)?;
+            }
         }
         Target::Dx12 | Target::Vulkan => {
             if !cfg!(windows) {
@@ -214,9 +235,25 @@ pub fn bundle_from_store(
                 web_build::NativeShaders::Spirv(&directory)
             };
             fs::write(directory.join("shaders.fshader"), library.encode()?)?;
-            let path =
-                web_build::cargo(root, "falx-native", "x86_64-pc-windows-msvc", Some(natives))?;
+            let path = web_build::cargo_with_features(
+                root,
+                "falx-native",
+                "x86_64-pc-windows-msvc",
+                Some(natives),
+                prof_features,
+            )?;
             fs::copy(path.join("falx-native.exe"), player.join("FalxGame.exe"))?;
+            if opts.profiler {
+                let toml = falx_runtime::profiler::remote::ProfilerListenConfig {
+                    host: "0.0.0.0".into(),
+                    port: opts
+                        .profiler_port
+                        .unwrap_or(falx_runtime::profiler::remote::DEFAULT_PROFILER_PORT),
+                    enabled: true,
+                }
+                .to_toml();
+                fs::write(player.join("profiler.toml"), toml)?;
+            }
         }
         Target::Android => unreachable!("Android uses the APK bundler"),
     }

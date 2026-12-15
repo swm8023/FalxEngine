@@ -84,10 +84,10 @@
 
 **Acceptance:** `StaticServer` 支持 RFC 6455 独立线程 WebSocket 升级（不占 HTTP 线程池）；Windows/Android 启用 `profiler` 时监听控制端口支持单条双向长连接（待命零详细事件、开始采集推流、停止保连、断开恢复监听）与运行时配置优先级覆盖；Android 仅启用 `profiler` 时声明 `INTERNET` 权限并按 `external_data_path()/profiler.toml` > APK `profiler.toml` > 默认端口读取配置；Web 启用 `profiler` 时拷贝独立 `profiler-client.js` 向 `falx-web-server` 注册多实例并中转，关闭时默认包零 Profiler 脚本、零 WS 中转与零哨兵符号；CLI `export` 与 `/api/export/:target` 支持 `--profiler` / `--profiler-port` 参数传递，编辑器后端通过 `/api/profiler/ws` 向前端桥接远程设备流，开发模式 `vite.config.ts` 代理开启 `ws: true`。
 
-- [ ] **Step 1:** 编写 Rust 集成测试，覆盖 RFC 6455 握手/分帧/掩码/Ping-Pong、单连接远程协议握手/待命无事件/开始推流/停止重开/断开重连、`falx-web-server` 双 Web 实例注册选择与切换，以及 Windows/Android/Web 运行时配置优先级解析。
-- [ ] **Step 2:** 实现 `websocket.rs`、`StaticServer` 连接升级、`profiler/remote.rs`、四端 launcher 集成、`profiler-client.js` / `index-profiler.html`、`falx-web-server` 中转、`falx-cli` `profiler_bridge.rs`、导出选项传递与 `vite.config.ts` WS 代理。
-- [ ] **Step 3:** 运行 `cargo test -p falx-runtime --features profiler`、`cargo test -p falx-web-server`、`cargo test -p falx-web-server --features profiler`、`cargo test -p falx-cli`，并用 `cargo check` 验证四端在默认关闭与开启 `profiler` 两种配置下均可编译。
-- [ ] **Step 4:** Git checkpoint via `git-workflow`; record commit hash + subject.
+- [x] **Step 1:** 编写 Rust 集成测试，覆盖 RFC 6455 握手/分帧/掩码/Ping-Pong、单连接远程协议握手/待命无事件/开始推流/停止重开/断开重连、`falx-web-server` 双 Web 实例注册选择与切换，以及 Windows/Android/Web 运行时配置优先级解析。
+- [x] **Step 2:** 实现 `websocket.rs`、`StaticServer` 连接升级、`profiler/remote.rs`、四端 launcher 集成、`profiler-client.js` / `index-profiler.html`、`falx-web-server` 中转、`falx-cli` `profiler_bridge.rs`、导出选项传递与 `vite.config.ts` WS 代理。
+- [x] **Step 3:** 运行 `cargo test -p falx-runtime --features profiler`、`cargo test -p falx-web-server`、`cargo test -p falx-web-server --features profiler`、`cargo test -p falx-cli`，并用 `cargo check` 验证四端在默认关闭与开启 `profiler` 两种配置下均可编译。
+- [x] **Step 4:** Git checkpoint via `git-workflow`; record commit hash + subject.
 
 ---
 
