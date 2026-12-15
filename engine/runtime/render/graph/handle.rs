@@ -7,6 +7,9 @@ pub struct TextureTag;
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct BufferTag;
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct RendererListTag;
+
 /// 32-bit typed logical resource handle valid within a single RenderGraph frame.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct RgHandle<T> {
@@ -229,6 +232,23 @@ impl<T> RgWrite<T> {
 
     pub const fn subresource(self) -> SubresourceRange {
         self.subresource
+    }
+}
+
+/// Compile-time renderer-list read token bound to a specific pass.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct RgRendererListToken {
+    pub(crate) handle: RgHandle<RendererListTag>,
+    pub(crate) pass_id: u16,
+}
+
+impl RgRendererListToken {
+    pub(crate) const fn new(handle: RgHandle<RendererListTag>, pass_id: u16) -> Self {
+        Self { handle, pass_id }
+    }
+
+    pub const fn handle(self) -> RgHandle<RendererListTag> {
+        self.handle
     }
 }
 

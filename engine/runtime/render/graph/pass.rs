@@ -1,7 +1,10 @@
 use super::blackboard::{Blackboard, RgDepthProvider, RgFromBlackboard};
 use super::execute::PassContext;
 use super::RenderGraph;
-use super::handle::{BufferTag, RgHandle, RgRead, RgWrite, SubresourceRange, TextureTag};
+use super::handle::{
+    BufferTag, RendererListTag, RgHandle, RgRead, RgRendererListToken, RgWrite, SubresourceRange,
+    TextureTag,
+};
 use super::params::RgPassParams;
 use super::resource::{
     AccessMode, AttachmentAccess, FetchKind, ResourceStateFlags, RgBufferDesc, RgTextureDesc,
@@ -177,6 +180,23 @@ pub struct RgBarrier {
     pub alias_prev_resource: Option<ResourceRef>,
 }
 
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum RendererListCullPolicy {
+    /// Cull this pass (and avoid pulling upstream RAW dependencies) when all of its
+    /// `CullPassIfEmpty` renderer lists are empty.
+    #[default]
+    CullPassIfEmpty,
+    /// Keep this pass alive even when this list is empty (e.g. `WriteClear` base passes or
+    /// mixed passes with non-list draws), while skipping list build and submission.
+    KeepPassIfEmpty,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct PassRendererListRef {
+    pub list_id: u16,
+    pub policy: RendererListCullPolicy,
+}
+
 pub type ExecuteFn<'a, Env> = Box<dyn FnOnce(&mut PassContext<'_, Env>) -> Result<()> + 'a>;
 
 pub struct PassNode<'a, Env> {
@@ -187,6 +207,7 @@ pub struct PassNode<'a, Env> {
     pub flags: PassFlags,
     pub queue: QueueType,
     pub accesses: Range<u32>,
+    pub renderer_lists: Range<u32>,
     pub execute_fn: Option<ExecuteFn<'a, Env>>,
 
     // Filled during Compile
@@ -208,6 +229,7 @@ pub struct PassBuilder<'g, 'a, Env> {
     flags: PassFlags,
     queue: QueueType,
     access_start: u32,
+    renderer_list_start: u32,
     color_start: u32,
     input_start: u32,
     depth_target: Option<DepthStencilBinding>,
@@ -223,6 +245,7 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
         let pass_id = graph.passes.len() as u16;
         let scope_id = graph.current_scope_id();
         let access_start = graph.cache.accesses.len() as u32;
+        let renderer_list_start = graph.cache.pass_renderer_lists.len() as u32;
         let color_start = graph.cache.color_targets.len() as u32;
         let input_start = graph.cache.input_attachments.len() as u32;
         let queue = match kind_tag {
@@ -239,6 +262,7 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
             flags: PassFlags::NONE,
             queue,
             access_start,
+            renderer_list_start,
             color_start,
             input_start,
             depth_target: None,
@@ -708,6 +732,27 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
         Ok(self.use_depth_readonly(depth))
     }
 
+    pub fn use_renderer_list(
+        &mut self,
+        handle: RgHandle<RendererListTag>,
+        policy: RendererListCullPolicy,
+    ) -> RgRendererListToken {
+        if !self
+            .graph
+            .validate_renderer_list_handle(handle, "renderer list")
+        {
+            return RgRendererListToken::new(handle, self.pass_id);
+        }
+        self.graph
+            .cache
+            .pass_renderer_lists
+            .push(PassRendererListRef {
+                list_id: handle.index,
+                policy,
+            });
+        RgRendererListToken::new(handle, self.pass_id)
+    }
+
     pub fn bind_params<P: RgPassParams>(&mut self, params: P) -> Result<P::Bound> {
         params.declare(self)
     }
@@ -736,6 +781,7 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
         }
         self.committed = true;
         let access_end = self.graph.cache.accesses.len() as u32;
+        let renderer_list_end = self.graph.cache.pass_renderer_lists.len() as u32;
         let color_end = self.graph.cache.color_targets.len() as u32;
         let input_end = self.graph.cache.input_attachments.len() as u32;
         let kind = match self.kind_tag {
@@ -755,6 +801,7 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
             flags: self.flags,
             queue: self.queue,
             accesses: self.access_start..access_end,
+            renderer_lists: self.renderer_list_start..renderer_list_end,
             execute_fn,
             is_culled: true,
             exec_order: 0,

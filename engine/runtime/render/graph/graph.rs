@@ -22,16 +22,17 @@ pub use snapshot::{
 pub use blackboard::{Blackboard, FromBlackboard, RgBlackboardParam, RgDepthProvider, RgFromBlackboard};
 pub use execute::{PassContext, RgOutputs, RgPassResources};
 pub use handle::{
-    BufferTag, HistoryFallback, HistoryReuseMode, ImportedHistoryTexture, RgExported, RgHandle,
-    RgHistorySlot, RgRead, RgTextureAspect, RgWrite, SubresourceRange, TextureTag,
+    BufferTag, HistoryFallback, HistoryReuseMode, ImportedHistoryTexture, RendererListTag,
+    RgExported, RgHandle, RgHistorySlot, RgRead, RgRendererListToken, RgTextureAspect, RgWrite,
+    SubresourceRange, TextureTag,
 };
 pub use history::{HistoryRegistry, RgPersistentTexture};
 pub use params::{FrameBindGroupCache, NameBindCollector, RgParamBinder, RgPassParams};
 pub use pass::{
     BarrierKind, ColorTargetBinding, DependencyKind, DepthStencilBinding, GraphEdge,
-    InputAttachmentBinding, PassBuilder, PassFlags, PassKind, PassNode, QueueType,
-    RenderPassGroup, ResourceAccessRecord, ResourceRef, RgBarrier, RgComputePass, RgCopyPass,
-    RgRasterPass, SubpassNode,
+    InputAttachmentBinding, PassBuilder, PassFlags, PassKind, PassNode, PassRendererListRef,
+    QueueType, RenderPassGroup, RendererListCullPolicy, ResourceAccessRecord, ResourceRef,
+    RgBarrier, RgComputePass, RgCopyPass, RgRasterPass, SubpassNode,
 };
 pub use resource::{
     AccessMode, AttachmentAccess, BufferBacking, BufferNode, ExtractTarget, FetchKind,
@@ -48,11 +49,22 @@ pub struct ScopeNode {
     pub parent: Option<u16>,
 }
 
+/// First-class declarative renderer list metadata tracked by the pure RenderGraph kernel.
+#[derive(Clone, Debug)]
+pub struct RendererListNode {
+    pub id: u16,
+    pub name: String,
+    pub item_count: u32,
+    pub is_culled: bool,
+}
+
 /// Cross-frame persistent storage retaining flat `Vec` capacities, `HistoryRegistry`,
 /// and per-frame caches across frames with zero unsafe allocation.
 pub struct RenderGraphCache {
     pub(crate) textures: Vec<TextureNode>,
     pub(crate) buffers: Vec<BufferNode>,
+    pub(crate) renderer_lists: Vec<RendererListNode>,
+    pub(crate) pass_renderer_lists: Vec<PassRendererListRef>,
     pub(crate) accesses: Vec<ResourceAccessRecord>,
     pub(crate) color_targets: Vec<ColorTargetBinding>,
     pub(crate) input_attachments: Vec<InputAttachmentBinding>,
@@ -85,6 +97,8 @@ impl Default for RenderGraphCache {
         Self {
             textures: Vec::new(),
             buffers: Vec::new(),
+            renderer_lists: Vec::new(),
+            pass_renderer_lists: Vec::new(),
             accesses: Vec::new(),
             color_targets: Vec::new(),
             input_attachments: Vec::new(),
@@ -181,6 +195,8 @@ impl RenderGraphCache {
         // before surface present/reconfigure while preserving Vec capacities.
         self.textures.clear();
         self.buffers.clear();
+        self.renderer_lists.clear();
+        self.pass_renderer_lists.clear();
         self.blackboard.clear();
         self.allocator.end_frame_gc(max_idle_frames);
         self.bind_cache.advance_frame_and_gc(max_idle_frames);
@@ -191,6 +207,8 @@ impl RenderGraphCache {
         self.history.discard_staged();
         self.textures.clear();
         self.buffers.clear();
+        self.renderer_lists.clear();
+        self.pass_renderer_lists.clear();
         self.blackboard.clear();
     }
 
@@ -215,6 +233,8 @@ impl RenderGraphCache {
         self.frame_index = self.frame_index.wrapping_add(1);
         self.textures.clear();
         self.buffers.clear();
+        self.renderer_lists.clear();
+        self.pass_renderer_lists.clear();
         self.accesses.clear();
         self.color_targets.clear();
         self.input_attachments.clear();
@@ -300,6 +320,47 @@ impl<'a, Env> RenderGraph<'a, Env> {
             return false;
         }
         true
+    }
+
+    pub(crate) fn validate_renderer_list_handle(
+        &mut self,
+        handle: RgHandle<RendererListTag>,
+        role: &str,
+    ) -> bool {
+        if let Err(err) = pass::validate_generation(handle, self.cache.generation, role) {
+            self.record_declaration_error(err);
+            return false;
+        }
+        if usize::from(handle.index) >= self.cache.renderer_lists.len() {
+            self.record_declaration_error(Error(format!(
+                "invalid RenderGraph {role} handle index {} (renderer list count {})",
+                handle.index,
+                self.cache.renderer_lists.len()
+            )));
+            return false;
+        }
+        true
+    }
+
+    /// Registers a filtered renderer list in the current frame graph and returns its typed handle.
+    pub fn register_renderer_list(
+        &mut self,
+        name: impl Into<String>,
+        item_count: u32,
+    ) -> RgHandle<RendererListTag> {
+        let index = self.cache.renderer_lists.len() as u16;
+        let generation = self.cache.generation;
+        self.cache.renderer_lists.push(RendererListNode {
+            id: index,
+            name: name.into(),
+            item_count,
+            is_culled: true,
+        });
+        RgHandle::new(index, generation)
+    }
+
+    pub fn renderer_list_count(&self) -> usize {
+        self.cache.renderer_lists.len()
     }
     pub fn generation(&self) -> u16 {
         self.cache.generation
