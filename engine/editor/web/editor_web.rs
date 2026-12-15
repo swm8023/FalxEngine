@@ -1302,6 +1302,7 @@ fn build_asset_preview_scene(
                     receive_shadow: false,
                     lightmap: None,
                     reflection_plane: None,
+                    render_layer_mask: 1,
                 }),
                 light: None,
                 camera: None,

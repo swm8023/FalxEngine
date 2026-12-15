@@ -712,6 +712,10 @@ mod tests {
             receive_shadow: true,
             lightmap: None,
             reflection_plane: None,
+            render_layer_mask: 1,
+            world_center: [0.0; 3],
+            world_extent: [0.5; 3],
+            bounds_valid: true,
         }];
 
         if with_transparent || with_transmissive {
@@ -747,6 +751,10 @@ mod tests {
                 receive_shadow: true,
                 lightmap: None,
                 reflection_plane: None,
+                render_layer_mask: 1,
+                world_center: [0.0, 0.0, 1.0],
+                world_extent: [0.5; 3],
+                bounds_valid: true,
             });
         }
 

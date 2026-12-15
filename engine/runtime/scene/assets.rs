@@ -48,6 +48,7 @@ impl<T> fmt::Debug for AssetHandle<T> {
 struct SlotTable<T> {
     uid_to_slot: HashMap<AssetUid, u32>,
     slots: Vec<(AssetUid, u64, Option<Arc<T>>)>,
+    generation: u64,
 }
 
 impl<T> Default for SlotTable<T> {
@@ -55,6 +56,7 @@ impl<T> Default for SlotTable<T> {
         Self {
             uid_to_slot: HashMap::new(),
             slots: Vec::new(),
+            generation: 0,
         }
     }
 }
@@ -78,6 +80,7 @@ impl<T> SlotTable<T> {
         let entry = &mut self.slots[h.slot as usize];
         entry.1 = entry.1.wrapping_add(1).max(1);
         entry.2 = Some(asset);
+        self.generation = self.generation.wrapping_add(1).max(1);
         h
     }
 
@@ -245,6 +248,17 @@ impl AssetStore {
 
     pub fn get_mesh(&self, handle: AssetHandle<MeshAsset>) -> Option<(u64, Arc<MeshAsset>)> {
         self.inner.read().unwrap().meshes.get(handle)
+    }
+    pub fn identity(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+    pub fn mesh_generation(&self) -> u64 {
+        self.inner.read().unwrap().meshes.generation
+    }
+    pub fn mesh_bounds(&self, handle: AssetHandle<MeshAsset>) -> Option<(u64, [f32; 3], [f32; 3])> {
+        let guard = self.inner.read().unwrap();
+        let (_, ver, data) = guard.meshes.slots.get(handle.slot as usize)?;
+        data.as_ref().map(|m| (*ver, m.aabb_min, m.aabb_max))
     }
     pub fn get_texture(
         &self,
