@@ -1,9 +1,19 @@
-//! One scene walk per view for mesh variants, shadow casters and lens apertures.
-//! Prewarm and preparation consume the same plan and the same view-local decisions.
+//! One scene walk per view for mesh variants, shadow casters, lens apertures, and PassTag prewarming.
+//! Prewarm and RendererList preparation consume the same view-local decisions.
 use super::*;
 use crate::render::features::OFFSCREEN;
+use crate::render::scene_draw::PassTag;
 use crate::render::{Frame, TargetKind};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MaterialSummary {
+    pub shader_uid: AssetUid,
+    pub use_base_color_texture: bool,
+    pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
+    pub transmissive: bool,
+}
 
 #[derive(Default)]
 pub(crate) struct ViewQueue {
@@ -14,12 +24,12 @@ pub(crate) struct ViewQueue {
     pub lenses: Vec<planar::optics::Lens>,
     pub casters: Vec<shadow::Caster>,
     pub meshes: Vec<Option<PreparedMesh>>,
+    pub materials: HashMap<AssetUid, MaterialSummary>,
 }
 
 #[derive(Default)]
 pub(crate) struct FrameQueue {
     pub views: Vec<ViewQueue>,
-    pub forward_keys: ForwardKeys,
 }
 
 impl FrameQueue {
@@ -37,20 +47,36 @@ impl FrameQueue {
         if let Some(k) = shaders.skybox() {
             keys.insert(k);
         }
+        if let Some(k) = shaders.shadow(false, false) {
+            keys.insert(k);
+        }
+        if let Some(k) = shaders.shadow(true, false) {
+            keys.insert(k);
+        }
+
         for pass in &frame.pbr_passes {
             let mut view = ViewQueue::default();
             let format = match pass.target.kind {
                 TargetKind::Present => present_format.unwrap_or(OFFSCREEN),
                 TargetKind::Texture => OFFSCREEN,
             };
-            if full && pass.post_process.enabled() {
+            let pre_tag = if full && pass.post_process.enabled() {
                 let plan =
                     post::Plan::new(&pass.post_process, [pass.target.width, pass.target.height]);
                 plan.warm(shaders, format, keys)?;
+                let tag = plan.geometry.map(|role| {
+                    if role == "velocity" {
+                        PassTag::Velocity
+                    } else {
+                        PassTag::PreDepth
+                    }
+                });
                 view.post = Some(plan);
+                tag
             } else {
                 keys.insert(shaders.tone_map(format)?);
-            }
+                None
+            };
             let mirrors = full
                 && pass
                     .objects
@@ -63,7 +89,7 @@ impl FrameQueue {
                 false,
             )?);
             let mut meshes = Vec::with_capacity(pass.objects.len());
-            for obj in &pass.objects {
+            for (obj_idx, obj) in pass.objects.iter().enumerate() {
                 let Some(mesh) = cache
                     .try_shared_mesh(device, &pass.assets, obj.mesh)?
                     .cloned()
@@ -72,6 +98,7 @@ impl FrameQueue {
                     continue;
                 };
                 let mut static_vertices = obj.skin.is_none();
+                let mut standard_vertices = true;
                 let mesh = if let Some(pose) = &obj.skin {
                     let (geometry, job) = cache.skinning.prepare(
                         device,
@@ -95,11 +122,23 @@ impl FrameQueue {
                         .or(sub.default_material)
                         .unwrap_or_else(builtin_uids::default_material);
                     let mat = cache.material(device, &pass.assets, mat_uid)?;
-                    static_vertices &= mat.shader_uid == builtin_uids::lit_shader();
+                    let summary = MaterialSummary {
+                        shader_uid: mat.shader_uid,
+                        use_base_color_texture: mat.use_base_color_texture,
+                        alpha_mode: mat.alpha_mode,
+                        double_sided: mat.double_sided,
+                        transmissive: mat.transmissive,
+                    };
+                    view.materials.entry(mat_uid).or_insert(summary);
+                    let is_builtin_lit = summary.shader_uid == builtin_uids::lit_shader();
+                    static_vertices &= is_builtin_lit;
+                    standard_vertices &= is_builtin_lit
+                        || shaders.has_custom_pass(summary.shader_uid, "velocity");
+
                     if obj.cast_shadow
-                        && !matches!(mat.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
+                        && !matches!(summary.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
                     {
-                        let mask = (mat.alpha_mode == AlphaMode::Mask).then(|| {
+                        let mask = (summary.alpha_mode == AlphaMode::Mask).then(|| {
                             (
                                 mat_uid,
                                 mat.version,
@@ -113,11 +152,11 @@ impl FrameQueue {
                             version: mesh.version,
                             skin: obj.skin.clone(),
                             submesh: i,
-                            both: mat.double_sided,
+                            both: summary.double_sided,
                             mask,
                         });
                     }
-                    if mat.transmissive
+                    if summary.transmissive
                         && (full
                             || pass
                                 .assets
@@ -129,9 +168,10 @@ impl FrameQueue {
                         if let Some((_, source)) = pass.assets.get_material_by_uid(mat_uid)
                             && let Some(glass) = source.transmission
                             && glass.lens_radius > 0.
-                            && mat.shader_uid == builtin_uids::lit_shader()
+                            && is_builtin_lit
                         {
                             view.lenses.push(planar::optics::Lens {
+                                object_index: obj_idx as u32,
                                 slot: (obj.object_key, i),
                                 model: obj.model,
                                 min: sub.aabb_min,
@@ -142,32 +182,87 @@ impl FrameQueue {
                         view.transmitting = true;
                         keys.insert(shaders.opaque_snapshot()?);
                     }
-                    let forward = features.forward_keys.lookup(shaders, mat)?;
-                    keys.insert(forward);
-                    if forward.blend == gfx::Blend::Replace {
-                        if mat.shader_uid != builtin_uids::lit_shader() {
-                            view.custom_vertices = true;
-                        } else if full && (pass.post_process.enabled() || mirrors) {
-                            keys.insert(PipelineKey {
-                                reuse_depth: true,
-                                ..forward
-                            });
-                            if let Some(clip) = shaders.shadow(true, mat.double_sided) {
+
+                    if let Some(forward) = shaders.resolve_pass(
+                        summary.shader_uid,
+                        PassTag::Forward,
+                        summary.use_base_color_texture,
+                        summary.alpha_mode,
+                        summary.double_sided,
+                        false,
+                        None,
+                    )? {
+                        keys.insert(forward);
+                        if forward.blend == gfx::Blend::Replace {
+                            if !is_builtin_lit
+                                && !pre_tag.is_some_and(|t| {
+                                    let r = if t == PassTag::Velocity {
+                                        "velocity"
+                                    } else {
+                                        "pre_depth"
+                                    };
+                                    shaders.has_custom_pass(summary.shader_uid, r)
+                                })
+                            {
+                                view.custom_vertices = true;
+                            } else if full && (pass.post_process.enabled() || mirrors) {
+                                keys.insert(PipelineKey {
+                                    reuse_depth: true,
+                                    ..forward
+                                });
+                            }
+                            if full && (mirrors || summary.transmissive || !view.lenses.is_empty())
+                                && let Some(clip) = shaders.resolve_pass(
+                                    summary.shader_uid,
+                                    PassTag::PlanarDepth,
+                                    summary.use_base_color_texture,
+                                    summary.alpha_mode,
+                                    summary.double_sided,
+                                    false,
+                                    None,
+                                )?
+                            {
                                 keys.insert(clip);
+                            }
+                            if let Some(ptag) = pre_tag
+                                && let Some(pk) = shaders.resolve_pass(
+                                    summary.shader_uid,
+                                    ptag,
+                                    summary.use_base_color_texture,
+                                    summary.alpha_mode,
+                                    summary.double_sided,
+                                    false,
+                                    None,
+                                )?
+                            {
+                                keys.insert(pk);
                             }
                         }
                     }
+
                     if obj.cast_shadow
-                        && let Some(k) =
-                            shaders.shadow(mat.alpha_mode == AlphaMode::Mask, mat.double_sided)
+                        && !matches!(summary.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
+                        && let Some(sk) = shaders.resolve_pass(
+                            summary.shader_uid,
+                            PassTag::ShadowDepth,
+                            summary.use_base_color_texture,
+                            summary.alpha_mode,
+                            summary.double_sided,
+                            false,
+                            None,
+                        )?
                     {
-                        keys.insert(k);
+                        keys.insert(sk);
                     }
                 }
-                meshes.push(Some(PreparedMesh::new(mesh, obj.model, static_vertices)));
+                meshes.push(Some(PreparedMesh::new(
+                    mesh,
+                    obj.model,
+                    static_vertices,
+                    standard_vertices,
+                )));
             }
             view.meshes = meshes;
-
             features.views.push(view);
         }
         Ok(features)

@@ -1,7 +1,8 @@
 //! Per-frame contiguous `ObjectUniformSlab` (dynamic-offset uniform packing) and Group 2 cache.
 
+use crate::fileloader::shader::{Binding, BindingKind};
 use crate::foundation::math::Mat4;
-use crate::foundation::{Result, ensure};
+use crate::foundation::{Error, Result, ensure};
 use crate::rhi::{gfx, gpu};
 use std::collections::HashMap;
 
@@ -291,6 +292,76 @@ impl ObjectBindGroupCache {
                 },
             ],
         )?;
+        self.insert(key, bindings.clone());
+        Ok(bindings)
+    }
+
+    /// Returns a cached Group 2 BindGroup matching the shader's reflected `@group(2)` bindings
+    /// (`object`/`instance` dynamic-offset uniform, plus optional `lightmap` and `planar_color`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_create_for_bindings(
+        &mut self,
+        device: &dyn gpu::Device,
+        layout: &gpu::BindGroupLayout,
+        group2_bindings: &[Binding],
+        slab: &gfx::Buffer,
+        stride: u32,
+        lightmap: &gfx::TextureView,
+        planar_color: &gfx::TextureView,
+    ) -> Result<gfx::Bindings> {
+        self.prepare_for_slab(slab.resource_key());
+        let uses_lightmap = group2_bindings.iter().any(|b| b.name == "lightmap");
+        let uses_planar = group2_bindings.iter().any(|b| b.name == "planar_color");
+        let key = ObjectGroupKey {
+            layout_key: layout.resource_key(),
+            slab_key: slab.resource_key(),
+            lightmap_key: if uses_lightmap {
+                lightmap.resource_key()
+            } else {
+                0
+            },
+            planar_key: if uses_planar {
+                planar_color.resource_key()
+            } else {
+                0
+            },
+        };
+        if let Some(existing) = self.entries.get(&key) {
+            return Ok(existing.clone());
+        }
+        let mut entries = Vec::with_capacity(group2_bindings.len());
+        for b in group2_bindings {
+            let resource = match b.kind {
+                BindingKind::Uniform | BindingKind::Storage { .. } => gpu::Binding::BufferSlice {
+                    buffer: slab,
+                    offset: 0,
+                    size: Some(u64::from(stride)),
+                },
+                BindingKind::Texture2D
+                | BindingKind::Texture3D
+                | BindingKind::TextureCube
+                | BindingKind::DepthTexture2D => match b.name.as_str() {
+                    "lightmap" => gpu::Binding::Texture(lightmap),
+                    "planar_color" => gpu::Binding::Texture(planar_color),
+                    other => {
+                        return Err(Error(format!(
+                            "unknown @group(2) texture binding '{other}' in object group"
+                        )));
+                    }
+                },
+                BindingKind::Sampler | BindingKind::ComparisonSampler => {
+                    return Err(Error(format!(
+                        "unexpected sampler binding '{}' in @group(2) object group",
+                        b.name
+                    )));
+                }
+            };
+            entries.push(gpu::BindingEntry {
+                binding: b.binding,
+                resource,
+            });
+        }
+        let bindings = device.bind_group(layout, &entries)?;
         self.insert(key, bindings.clone());
         Ok(bindings)
     }

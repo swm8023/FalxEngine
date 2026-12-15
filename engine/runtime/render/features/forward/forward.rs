@@ -1,9 +1,13 @@
 //! Forward PBR rendering features: PrePass, ForwardOpaque, OpaqueSnapshot, Transparent,
-//! plus draw preparation and deferred per-pass BindGroup resolution.
+//! driven end-to-end by RenderGraph `RendererList` filtering, empty-pass culling, and
+//! three-group frequency-split BindGroup submission (`@group(0)` Pass / `@group(1)` Material /
+//! `@group(2)` Object with dynamic offset).
 mod queue;
 mod setup;
 pub(crate) use queue::FrameQueue;
-pub(crate) use setup::prepare_all_view_draws;
+pub use setup::{
+    ForwardIblResources, FrameRendererLists, PlanarCaptureResources, ViewPassResources,
+};
 
 use crate::fileloader::{
     cooked::AlphaMode,
@@ -14,164 +18,24 @@ use crate::foundation::math::{Mat4, Vec3};
 use crate::render::cache::{GpuResourceCache, SharedGpuMesh};
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
-    BackgroundDraws, DeferredForwardDraw, ForwardDraw, PackedLights, PackedPunctual, PbrShaders,
-    Pipeline, PipelineExecEnv, PipelineKey, RenderFeature, SceneDepthRead, SceneTextures,
-    SkyDraw, VIEW_UNIFORM_BYTES, ViewBuildContext, common, pack_view_uniform, planar, post, shadow,
+    PackedLights, PackedPunctual, PbrShaders, Pipeline, PipelineExecEnv, PipelineKey,
+    RenderFeature, SceneDepthRead, SceneTextures, SkyDraw, VIEW_UNIFORM_BYTES, ViewBuildContext,
+    common, pack_view_uniform, planar, post, shadow,
 };
 use crate::render::graph::{
-    AttachmentAccess, FromBlackboard, RenderGraph, ResourceStateFlags, RgHandle, RgPassParams,
-    TextureTag,
+    AttachmentAccess, FromBlackboard, PassContext, RenderGraph, RendererListCullPolicy,
+    ResourceStateFlags, RgHandle, RgPassParams, RgRead, TextureTag,
 };
 use crate::render::pbr::{PbrPass, matrix_bytes};
+use crate::render::scene_draw::{CullViewId, RendererListFilter};
 use crate::rhi::{gfx, gpu};
-use std::collections::HashMap;
-
-// Shader selection depends on four properties, not on individual textures.
-// Prewarm populates the same table used to record every camera this frame.
-#[derive(Default)]
-pub(crate) struct ForwardKeys(HashMap<(AssetUid, bool, AlphaMode, bool), PipelineKey>);
-
-impl ForwardKeys {
-    pub(crate) fn lookup(
-        &mut self,
-        shaders: PbrShaders<'_>,
-        material: &crate::render::cache::GpuMaterial,
-    ) -> Result<PipelineKey> {
-        use std::collections::hash_map::Entry;
-        let args = (
-            material.shader_uid,
-            material.use_base_color_texture,
-            material.alpha_mode,
-            material.double_sided,
-        );
-        match self.0.entry(args) {
-            Entry::Occupied(e) => Ok(*e.get()),
-            Entry::Vacant(e) => {
-                let (uid, textured, alpha, both) = args;
-                Ok(*e.insert(shaders.forward(uid, textured, alpha, both)?))
-            }
-        }
-    }
-}
-
-/// Shared by the primary view and all its captures. Deliberately scoped to
-/// a single pass so texture hot reload and asset versions need no invalidation.
-#[derive(Clone)]
-struct PreparedMaterial {
-    key: PipelineKey,
-    shader_uid: AssetUid,
-    alpha: AlphaMode,
-    double_sided: bool,
-    transmissive: bool,
-    mat_buf: gfx::Buffer,
-    map_buf: gfx::Buffer,
-    bc_view: gfx::TextureView,
-    norm_view: gfx::TextureView,
-    mr_view: gfx::TextureView,
-    occ_view: gfx::TextureView,
-    emi_view: gfx::TextureView,
-    detail_view: gfx::TextureView,
-    mat_sampler: gfx::Sampler,
-}
-
-pub(crate) struct ViewMaterials<'a> {
-    pub keys: &'a mut ForwardKeys,
-    resolved: HashMap<AssetUid, PreparedMaterial>,
-}
-
-impl<'a> ViewMaterials<'a> {
-    pub(crate) fn new(keys: &'a mut ForwardKeys) -> Self {
-        Self {
-            keys,
-            resolved: HashMap::new(),
-        }
-    }
-}
-
-impl PreparedMaterial {
-    fn resolve(
-        device: &dyn gpu::Device,
-        shaders: PbrShaders<'_>,
-        cache: &mut GpuResourceCache,
-        pass: &PbrPass,
-        mat_uid: AssetUid,
-        keys: &mut ForwardKeys,
-    ) -> Result<Self> {
-        let (mat_buf, map_buf, shader_uid, key, alpha, double_sided, transmissive, tex_uids) = {
-            let m = cache.material(device, &pass.assets, mat_uid)?;
-            (
-                m.uniform_buffer.clone(),
-                m.map_buffer.clone(),
-                m.shader_uid,
-                keys.lookup(shaders, m)?,
-                m.alpha_mode,
-                m.double_sided,
-                m.transmissive,
-                [
-                    m.base_color_tex,
-                    m.normal_tex,
-                    m.mr_tex,
-                    m.occlusion_tex,
-                    m.emissive_tex,
-                    m.detail_tex,
-                ],
-            )
-        };
-
-        let resolve_tex = |cache: &mut GpuResourceCache,
-                           uid: Option<AssetUid>,
-                           fallback_kind: u8|
-         -> Result<(gfx::TextureView, Option<gfx::Sampler>)> {
-            if let Some(u) = uid
-                && let Some(gt) = cache.texture_by_uid(device, &pass.assets, u)?
-            {
-                return Ok((gt.view.clone(), Some(gt.sampler.clone())));
-            }
-            let fb = cache.fallbacks();
-            let v = match fallback_kind {
-                1 => fb.flat_normal_view.clone(),
-                2 => fb.black_view.clone(),
-                _ => fb.white_view.clone(),
-            };
-            Ok((v, None))
-        };
-
-        let (bc_view, bc_samp) = resolve_tex(cache, tex_uids[0], 0)?;
-        let (norm_view, _) = resolve_tex(cache, tex_uids[1], 1)?;
-        let (mr_view, _) = resolve_tex(cache, tex_uids[2], 0)?;
-        let occ_view = if tex_uids[3] == tex_uids[2] {
-            mr_view.clone()
-        } else {
-            resolve_tex(cache, tex_uids[3], 0)?.0
-        };
-        let (emi_view, _) = resolve_tex(cache, tex_uids[4], 2)?;
-        let (detail_view, _) = resolve_tex(cache, tex_uids[5], 2)?;
-        let fb = cache.fallbacks();
-        let mat_sampler = bc_samp.unwrap_or_else(|| fb.linear_sampler.clone());
-        Ok(Self {
-            key,
-            shader_uid,
-            alpha,
-            double_sided,
-            transmissive,
-            mat_buf,
-            map_buf,
-            bc_view,
-            norm_view,
-            mr_view,
-            occ_view,
-            emi_view,
-            detail_view,
-            mat_sampler,
-        })
-    }
-}
 
 /// Resolve geometry once for all cameras of one PBR pass. Custom vertex shaders
 /// may displace even fully transparent meshes beyond their imported bounds.
 pub(crate) struct PreparedMesh {
     pub mesh: SharedGpuMesh,
     pub static_vertices: bool,
+    pub standard_vertices: bool,
     pub world_center: Vec3,
     pub world_extent: Vec3,
 }
@@ -188,11 +52,17 @@ fn world_bounds(model: Mat4, min: [f32; 3], max: [f32; 3]) -> (Vec3, Vec3) {
 }
 
 impl PreparedMesh {
-    pub(crate) fn new(mesh: SharedGpuMesh, model: Mat4, static_vertices: bool) -> Self {
+    pub(crate) fn new(
+        mesh: SharedGpuMesh,
+        model: Mat4,
+        static_vertices: bool,
+        standard_vertices: bool,
+    ) -> Self {
         let (world_center, world_extent) = world_bounds(model, mesh.aabb_min, mesh.aabb_max);
         Self {
             mesh,
             static_vertices,
+            standard_vertices,
             world_center,
             world_extent,
         }
@@ -225,566 +95,135 @@ fn excluded_lights(center: Vec3, extent: Vec3, lights: &[PackedPunctual]) -> u32
     mask
 }
 
-pub struct PreparedForward {
-    pub visibility_draws: Vec<ForwardDraw>,
-    pub pre_draws: Vec<ForwardDraw>,
-    pub opaque_draws: Vec<DeferredForwardDraw>,
-    pub background: BackgroundDraws,
-}
-
-/// Builds per-view uniform uploads and draw lists for either the primary camera or a planar capture.
+/// Builds and caches `@group(0)` (Pass / View + Shadow + IBL + AO + SSR) once per forward RenderPass.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_view_draws(
-    device: &dyn gpu::Device,
-    shaders: PbrShaders<'_>,
-    pipelines: &HashMap<PipelineKey, Pipeline>,
-    cache: &mut GpuResourceCache,
-    resources: &mut DrawResources,
-    pass: &PbrPass,
-    meshes: &[Option<PreparedMesh>],
-    size: [u32; 2],
-    shadow_size: u32,
-    lights: &PackedLights,
-    prev_post: Option<&post::ViewPostState>,
-    post_plan: Option<&post::ViewPostPlan>,
-    reuse_depth: bool,
-    view_proj: Mat4,
-    camera: planar::Camera<'_>,
-    animation_seconds: f32,
-    mut update: Option<&mut shadow::Update<'_>>,
-    object_uniforms: &mut Vec<Option<gfx::Buffer>>,
-    materials: &mut ViewMaterials<'_>,
-) -> Result<PreparedForward> {
-    let mut eye = Vec3::from_array(pass.camera.eye);
-    let mut forward = (Vec3::from_array(pass.camera.look_at) - eye).normalize_or_zero();
-    let (primary, capture) = match camera {
-        planar::Camera::Primary(p) => (Some(p), None),
-        planar::Camera::Capture(view) => {
-            eye = view.eye;
-            forward = view.forward;
-            (None, Some(view))
-        }
-    };
-    let pre = post_plan.and_then(|p| p.geometry.as_ref());
-    let exposure = if post_plan.is_some() || capture.is_some() {
-        1.0
-    } else {
-        pass.exposure
-    };
-    let inv_view_proj = view_proj.inverse();
-
-    let PackedLights {
-        sun_dir,
-        sun_color,
-        shadow_enabled,
-        shadow_bias,
-        shadow_vp,
-        ref punctual,
-        sun_radius,
-        ..
-    } = *lights;
-
-    let (sky_view, irr_view, pre_view, pre_max_mip, brdf_view, ibl_sampler, has_ibl) =
-        if let Some(ibl_h) = pass.environment.ibl
-            && let Some(gpu_ibl) = cache.ibl(device, &pass.assets, ibl_h)?
-        {
-            (
-                gpu_ibl.skybox_view.clone(),
-                gpu_ibl.irradiance_view.clone(),
-                gpu_ibl.prefilter_view.clone(),
-                gpu_ibl.prefilter_max_mip,
-                gpu_ibl.brdf_lut_view.clone(),
-                gpu_ibl.sampler.clone(),
-                1.0_f32,
-            )
-        } else {
-            let fb = cache.fallbacks();
-            (
-                fb.neutral_cube_view.clone(),
-                fb.neutral_cube_view.clone(),
-                fb.neutral_cube_view.clone(),
-                0.0_f32,
-                fb.white_view.clone(),
-                fb.clamp_sampler.clone(),
-                0.0_f32,
-            )
-        };
-
-    let has_ssr = post_plan.is_some_and(|p| p.ssr_history.is_some());
-    let mut view_bytes = pack_view_uniform(
-        view_proj,
-        shadow_vp,
-        eye.to_array(),
-        sun_dir,
-        sun_radius,
-        lights.sun_baked,
-        sun_color,
-        punctual.len() as u32,
-        shadow_enabled,
-        shadow_bias,
-        1.0 / shadow_size as f32,
-        pass.environment.ambient_color,
-        pass.environment.ambient_intensity,
-        pass.environment.ibl_intensity,
-        pre_max_mip,
-        exposure,
-        has_ibl,
-        punctual,
-        animation_seconds,
-        post_plan.map_or(0., |p| p.next.sample_phase()),
-        pass.environment.probe,
-        if capture.is_some() && pass.post_process.fog {
-            let [r, g, b] = pass.post_process.exterior_color;
-            [r, g, b, -pass.post_process.exterior_density]
-        } else {
-            [
-                pass.camera.near,
-                pass.camera.far,
-                pass.post_process.ssr_distance,
-                if has_ssr {
-                    pass.post_process.ssr_strength
-                } else {
-                    0.
-                },
-            ]
+pub fn bind_forward_group0(
+    ctx: &mut PassContext<'_, PipelineExecEnv<'_>>,
+    group0_pipe: PipelineKey,
+    view_buf: &gfx::Buffer,
+    ibl: &ForwardIblResources,
+    shadow_tok: RgRead<TextureTag>,
+    ao_tok: Option<RgRead<TextureTag>>,
+    refl_depth_tok: Option<RgRead<TextureTag>>,
+    refl_vel_tok: Option<RgRead<TextureTag>>,
+    ssr_hist_tok: Option<RgRead<TextureTag>>,
+) -> Result<gfx::Bindings> {
+    ctx.build_named_bind_group(
+        |env| env.pipelines[&group0_pipe].group0(),
+        |res, env, binder| {
+            let shadow_view = res.texture_srv(shadow_tok)?;
+            let ao_view = match ao_tok {
+                Some(tok) => res.texture_srv(tok)?,
+                None => &env.globals.white_view,
+            };
+            let refl_depth = match refl_depth_tok {
+                Some(tok) => res.texture_srv(tok)?,
+                None => shadow_view,
+            };
+            let refl_vel = match refl_vel_tok {
+                Some(tok) => res.texture_srv(tok)?,
+                None => &env.globals.black_view,
+            };
+            let refl_hist = match ssr_hist_tok {
+                Some(tok) => res.texture_srv(tok)?,
+                None => &env.globals.black_view,
+            };
+            binder.bind_external_buffer("view", view_buf);
+            binder.bind_texture("shadow_map", shadow_view);
+            binder.bind_sampler("shadow_sampler", &ibl.shadow_sampler);
+            binder.bind_external_texture("irradiance_map", &ibl.irr_view);
+            binder.bind_external_texture("prefilter_map", &ibl.pre_view);
+            binder.bind_external_texture("brdf_lut", &ibl.brdf_view);
+            binder.bind_sampler("ibl_sampler", &ibl.ibl_sampler);
+            binder.bind_texture("screen_ao", ao_view);
+            binder.bind_texture("reflection_depth", refl_depth);
+            binder.bind_texture("reflection_velocity", refl_vel);
+            binder.bind_texture("reflection_history", refl_hist);
+            Ok(())
         },
-    );
-    let mut upload_view = |plane: [f32; 4], transform: [f32; 4]| {
-        view_bytes.truncate(VIEW_UNIFORM_BYTES - 32);
-        for x in plane.into_iter().chain(transform) {
-            view_bytes.extend_from_slice(&x.to_le_bytes());
-        }
-        debug_assert_eq!(view_bytes.len(), VIEW_UNIFORM_BYTES);
-        resources.uniform(device, &view_bytes)
-    };
-    let view_buf = if let Some(view) = capture {
-        upload_view(view.plane.to_array(), view.capture.to_array())?
-    } else {
-        upload_view([0.; 4], [0.; 4])?
-    };
-    let mut receiver_uniforms = Vec::new();
-    if let Some(primary) = primary {
-        for view in &primary.views {
-            receiver_uniforms.push(upload_view(
-                view.receiver.to_array(),
-                view.transform.to_array(),
-            )?);
-        }
+    )
+}
+
+/// Depth (+ optional velocity) geometry pre-pass required by AO / TAA / SSR / Fog / DOF / MotionBlur.
+pub struct PrePassFeature;
+
+impl RenderFeature for PrePassFeature {
+    fn name(&self) -> &'static str {
+        "PrePassFeature"
     }
 
-    let clipped = capture.is_some() && reuse_depth;
-    let depth_uniform = if let Some(v) = capture.filter(|_| clipped) {
-        let (matrix, plane) = (v.view_proj, v.plane.to_array());
-        let mut bytes = Vec::with_capacity(80);
-        bytes.extend_from_slice(&matrix_bytes(matrix));
-        for component in plane {
-            bytes.extend_from_slice(&component.to_le_bytes());
-        }
-        Some(resources.uniform(device, &bytes)?)
-    } else {
-        None
-    };
-
-    let mut background = BackgroundDraws::default();
-    let mut visibility_draws = Vec::new();
-    let mut opaque_draws = Vec::new();
-    let mut pre_draws = Vec::new();
-
-    let row = resources.begin_view(pass.objects.len());
-    for (object_index, obj) in pass.objects.iter().enumerate() {
-        let Some(prepared) = meshes[object_index].as_ref() else {
-            if capture.is_none() {
-                object_uniforms.push(None);
-            }
-            continue;
-        };
-        let m = &prepared.mesh;
-        let clip = prepared
-            .static_vertices
-            .then(|| planar::ObjectClip::new(view_proj, obj.model, capture.map(|v| v.plane)));
-        let culled = clip
+    fn add_passes<'g, 'e, 'v>(
+        &self,
+        graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
+        view: &mut ViewBuildContext<'v>,
+    ) -> Result<()> {
+        let Some((role, geom_uniform, group0_pipe)) = view
+            .prepared
+            .post
             .as_ref()
-            .is_some_and(|c| !c.visible(m.aabb_min, m.aabb_max));
-        if culled && capture.is_some() {
-            continue;
+            .and_then(|p| p.geometry.as_ref())
+            .map(|g| {
+                let pipe = g.pipeline(view.shaders, false)?;
+                Ok::<_, crate::foundation::Error>((g.role, g.uniform.clone(), pipe))
+            })
+            .transpose()?
+        else {
+            return Ok(());
+        };
+        let scene = graph.blackboard().require::<SceneTextures>()?.clone();
+        let depth_target = scene.prepass_depth.unwrap_or(scene.depth);
+        let is_velocity = role == "velocity";
+        let reg = view.create_renderer_list(
+            graph,
+            role,
+            RendererListFilter::pre_depth(CullViewId::PRIMARY, is_velocity),
+        );
+
+        let mut pass = graph.add_raster_pass(role);
+        crate::render::skinning::read_vertices(&mut pass);
+        if let Some(vel) = scene.velocity {
+            pass.use_color_target(0, vel, AttachmentAccess::WriteClear([0.0; 4]));
         }
-        let surface_idx = primary.and_then(|p| p.surfaces.get(&obj.object_key).copied());
-        let map = obj.lightmap.filter(|m| {
-            m.baked_model
-                .is_none_or(|a| obj.model.abs_diff_eq(Mat4::from_cols_array(&a), 0.0001))
+        pass.use_depth_stencil(depth_target, AttachmentAccess::WriteClear(1.0));
+        let list_tok = pass.use_renderer_list(reg.handle, RendererListCullPolicy::KeepPassIfEmpty);
+
+        pass.execute(move |ctx| {
+            let Some(list_id) = ctx.renderer_list_id(list_tok)? else {
+                return Ok(());
+            };
+            let group0 = ctx.build_named_bind_group(
+                |env| env.pipelines[&group0_pipe].group0(),
+                |_res, _env, binder| {
+                    binder.bind_external_buffer("geometry", &geom_uniform);
+                    Ok(())
+                },
+            )?;
+            let (rp, env) = ctx.split_raster_and_env()?;
+            rp.set_bind_group(0, &group0);
+            env.submit_renderer_list(rp, list_id)?;
+            Ok(())
         });
-        let mut lightmap = None;
-        if let Some(m) = map
-            && m.scale > 0.
-            && let Some(texture) = cache.texture_by_uid(device, &pass.assets, m.texture)?
-        {
-            lightmap = Some(texture.view.clone());
-        }
-        let scale = map.filter(|_| lightmap.is_some()).map_or(0., |m| m.scale);
-        let obj_buf = if capture.is_some() {
-            let Some(buf) = object_uniforms[object_index].clone() else {
-                continue;
-            };
-            buf
-        } else {
-            let mut obj_bytes = Vec::with_capacity(if pre.is_some() { 240 } else { 160 });
-            obj_bytes.extend_from_slice(&matrix_bytes(obj.model));
-            obj_bytes.extend_from_slice(&matrix_bytes(obj.normal_to_world));
-            let excluded = if prepared.static_vertices {
-                excluded_lights(prepared.world_center, prepared.world_extent, punctual)
-            } else {
-                0
-            };
-            for value in map.map_or([0.; 4], |m| m.uv_transform).into_iter().chain([
-                scale,
-                u8::from(obj.receive_shadow) as f32,
-                (excluded & 0xffff) as f32,
-                (excluded >> 16) as f32,
-            ]) {
-                obj_bytes.extend_from_slice(&value.to_le_bytes());
-            }
-            if pre.is_some() {
-                post::append_previous(&mut obj_bytes, prev_post, pass, size, obj);
-            }
-            let obj_buf = resources.uniform(device, &obj_bytes)?;
-            object_uniforms.push(Some(obj_buf.clone()));
-            obj_buf
-        };
-
-        // Captures share the main view's uniform rows, including off-camera
-        // geometry. A caster outside the camera can still affect an atlas tile.
-        let shadow_update = update.is_some() && obj.cast_shadow;
-        if culled && !shadow_update {
-            continue;
-        }
-        let (vb, vbytes, ib, ibytes, submeshes) = (
-            &m.vertex_buffer,
-            m.vertex_bytes,
-            &m.index_buffer,
-            m.index_bytes,
-            &m.submeshes,
-        );
-
-        let slots = resources.object(row + object_index, submeshes.len());
-        for (slot_idx, sub) in submeshes.iter().enumerate() {
-            let slot = (obj.object_key, slot_idx);
-            if capture.is_some_and(|v| v.excluded == Some(slot)) {
-                continue;
-            }
-            let skip_view = culled
-                || (submeshes.len() > 1
-                    && clip
-                        .as_ref()
-                        .is_some_and(|c| !c.visible(sub.aabb_min, sub.aabb_max)));
-            if skip_view && !shadow_update {
-                continue;
-            }
-            let lens_idx = primary.and_then(|p| p.lenses.get(&slot).copied());
-            let mat_uid = obj
-                .materials
-                .get(slot_idx)
-                .and_then(|o| *o)
-                .map(|h| h.uid)
-                .or(sub.default_material)
-                .unwrap_or_else(builtin_uids::default_material);
-
-            let material = match materials.resolved.entry(mat_uid) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(PreparedMaterial::resolve(
-                        device,
-                        shaders,
-                        cache,
-                        pass,
-                        mat_uid,
-                        materials.keys,
-                    )?)
-                }
-            };
-            let PreparedMaterial {
-                key: mut fkey,
-                shader_uid,
-                alpha,
-                double_sided,
-                transmissive,
-                mat_buf,
-                map_buf,
-                bc_view,
-                norm_view,
-                mr_view,
-                occ_view,
-                emi_view,
-                detail_view,
-                mat_sampler,
-            } = material.clone();
-            let fb = cache.fallbacks();
-            let shadow_sampler = fb.shadow_sampler.clone();
-            let lm_view = lightmap.clone().unwrap_or_else(|| fb.white_view.clone());
-
-            let use_mask = alpha == AlphaMode::Mask;
-            let transparent = matches!(alpha, AlphaMode::Blend | AlphaMode::Additive);
-            let make_static_draw = |pipe: &Pipeline, bindings| ForwardDraw {
-                pipeline: pipe.raw.clone(),
-                bindings,
-                vertex_buffer: vb.clone(),
-                vertex_bytes: vbytes,
-                index_buffer: ib.clone(),
-                index_bytes: ibytes,
-                first_index: sub.first_index,
-                index_count: sub.index_count,
-                base_vertex: sub.base_vertex,
-            };
-
-            if !transparent
-                && obj.cast_shadow
-                && let Some(batch) = update.as_deref_mut()
-                && let Some(key) = shaders.shadow(use_mask, double_sided)
-            {
-                let pipe = &pipelines[&key];
-                for tile in &mut batch.tiles {
-                    if !tile.visible(obj.model, sub.aabb_min, sub.aabb_max) {
-                        continue;
-                    }
-                    let bindings = batch.resources.bindings(
-                        device,
-                        pipe,
-                        &[
-                            ("shadow", &tile.uniform),
-                            ("object", &obj_buf),
-                            ("surface", &mat_buf),
-                        ],
-                        &[("albedo", &bc_view)],
-                        &[("linear_sampler", &mat_sampler)],
-                    )?;
-                    tile.draws.push(make_static_draw(pipe, bindings));
-                }
-            }
-            if skip_view {
-                continue;
-            }
-            if !transparent
-                && let Some(shadow_view_buf) = depth_uniform.as_ref()
-                && let Some(key) = shaders.shadow(true, double_sided)
-            {
-                let pipe = &pipelines[&key];
-                let bindings = slots[slot_idx * 2].get(
-                    device,
-                    pipe,
-                    &[
-                        ("shadow", shadow_view_buf),
-                        ("object", &obj_buf),
-                        ("surface", &mat_buf),
-                    ],
-                    &[("albedo", &bc_view)],
-                    &[("linear_sampler", &mat_sampler)],
-                )?;
-                visibility_draws.push(make_static_draw(pipe, bindings));
-            }
-            if let Some(pre) = pre
-                && !transparent
-            {
-                let pipe = &pipelines[&pre.pipeline(shaders, double_sided)?];
-                let flags = usize::from(use_mask)
-                    + 2 * usize::from(shader_uid == builtin_uids::lit_shader());
-                let bindings = slots[slot_idx * 2].get(
-                    device,
-                    pipe,
-                    &[
-                        ("geometry", &pre.uniform),
-                        ("instance", &obj_buf),
-                        ("surface", &mat_buf),
-                        ("mask", &pre.masks[flags]),
-                    ],
-                    &[("albedo", &bc_view)],
-                    &[("linear_sampler", &mat_sampler)],
-                )?;
-                pre_draws.push(make_static_draw(pipe, bindings));
-            }
-
-            fkey.reuse_depth = reuse_depth && !transparent;
-            let planar_index = if transmissive { lens_idx } else { surface_idx };
-            let chosen_view_buf = planar_index
-                .and_then(|idx| receiver_uniforms.get(idx))
-                .cloned()
-                .unwrap_or_else(|| view_buf.clone());
-
-            let deferred = DeferredForwardDraw {
-                pipeline_key: fkey,
-                slot_row: row + object_index,
-                slot_index: slot_idx,
-                slot_count: submeshes.len(),
-                view_buf: chosen_view_buf,
-                obj_buf: obj_buf.clone(),
-                mat_buf,
-                map_buf,
-                bc_view,
-                norm_view,
-                mr_view,
-                occ_view,
-                emi_view,
-                detail_view,
-                lightmap_view: lm_view,
-                irr_view: irr_view.clone(),
-                pre_view: pre_view.clone(),
-                brdf_view: brdf_view.clone(),
-                mat_sampler,
-                shadow_sampler,
-                ibl_sampler: ibl_sampler.clone(),
-                planar_index,
-                transmissive,
-                vertex_buffer: vb.clone(),
-                vertex_bytes: vbytes,
-                index_buffer: ib.clone(),
-                index_bytes: ibytes,
-                first_index: sub.first_index,
-                index_count: sub.index_count,
-                base_vertex: sub.base_vertex,
-            };
-
-            if transparent {
-                let center =
-                    (Vec3::from_array(sub.aabb_min) + Vec3::from_array(sub.aabb_max)) * 0.5;
-                let z = (obj.model.transform_point3(center) - eye).dot(forward);
-                background.transparent.push((z, deferred));
-            } else {
-                opaque_draws.push(deferred);
-            }
-        }
+        Ok(())
     }
-
-    background.transparent.sort_by(|a, b| b.0.total_cmp(&a.0));
-    background.sky = if let Some(sk) = shaders.skybox()
-        && pipelines.contains_key(&sk)
-    {
-        let mut sky_bytes = Vec::with_capacity(112);
-        sky_bytes.extend_from_slice(&matrix_bytes(inv_view_proj));
-        for f in [
-            eye.x,
-            eye.y,
-            eye.z,
-            1.0,
-            pass.environment.skybox_intensity,
-            exposure,
-            has_ibl,
-            if pass.environment.probe.is_some() {
-                1.0
-            } else {
-                0.0
-            },
-            pass.environment.ambient_color[0] * pass.environment.ambient_intensity,
-            pass.environment.ambient_color[1] * pass.environment.ambient_intensity,
-            pass.environment.ambient_color[2] * pass.environment.ambient_intensity,
-            1.0,
-        ] {
-            sky_bytes.extend_from_slice(&f.to_le_bytes());
-        }
-        let sky_buf = resources.uniform(device, &sky_bytes)?;
-        Some(SkyDraw {
-            pipeline_key: sk,
-            sky_buf,
-            sky_view,
-            sampler: ibl_sampler,
-        })
-    } else {
-        None
-    };
-
-    Ok(PreparedForward {
-        visibility_draws,
-        pre_draws,
-        opaque_draws,
-        background,
-    })
 }
 
-/// Resolves deferred graph-managed SRVs (Shadow / AO / SSR / Planar / OpaqueSnapshot) via `DrawResources`
-/// and records every forward draw call onto the active `gpu::RenderPass`.
+/// Shared RenderGraph pass builder for `ForwardOpaqueFeature` and `TransparentFeature`.
 #[allow(clippy::too_many_arguments)]
-pub fn record_deferred_draws(
-    device: &dyn gpu::Device,
-    rp: &mut gpu::RenderPass<'_>,
-    env: &mut PipelineExecEnv<'_>,
-    draws: &[DeferredForwardDraw],
-    shadow_view: &gfx::TextureView,
-    screen_ao: Option<&gfx::TextureView>,
-    refl_depth: Option<&gfx::TextureView>,
-    refl_vel: Option<&gfx::TextureView>,
-    refl_hist: Option<&gfx::TextureView>,
-    snapshot: Option<&gfx::TextureView>,
-    planar_views: &[Option<&gfx::TextureView>],
-) -> Result<()> {
-    let black = &env.globals.black_view;
-    let white = &env.globals.white_view;
-    for d in draws {
-        let fp = &env.pipelines[&d.pipeline_key];
-        let planar_view = if let Some(idx) = d.planar_index
-            && let Some(Some(v)) = planar_views.get(idx)
-        {
-            *v
-        } else if d.transmissive {
-            snapshot.unwrap_or(black)
-        } else {
-            black
-        };
-        let slots = env.resources.object(d.slot_row, d.slot_count);
-        let bg = slots[d.slot_index * 2 + 1].get(
-            device,
-            fp,
-            &[
-                ("view", &d.view_buf),
-                ("object", &d.obj_buf),
-                ("material", &d.mat_buf),
-                ("layer_texels", &d.map_buf),
-            ],
-            &[
-                ("base_color_texture", &d.bc_view),
-                ("normal_texture", &d.norm_view),
-                ("mr_texture", &d.mr_view),
-                ("occlusion_texture", &d.occ_view),
-                ("emissive_texture", &d.emi_view),
-                ("detail_texture", &d.detail_view),
-                ("reflection_depth", refl_depth.unwrap_or(shadow_view)),
-                ("reflection_velocity", refl_vel.unwrap_or(black)),
-                ("reflection_history", refl_hist.unwrap_or(black)),
-                ("planar_color", planar_view),
-                ("lightmap", &d.lightmap_view),
-                ("shadow_map", shadow_view),
-                ("irradiance_map", &d.irr_view),
-                ("prefilter_map", &d.pre_view),
-                ("brdf_lut", &d.brdf_view),
-                ("screen_ao", screen_ao.unwrap_or(white)),
-            ],
-            &[
-                ("base_color_sampler", &d.mat_sampler),
-                ("shadow_sampler", &d.shadow_sampler),
-                ("ibl_sampler", &d.ibl_sampler),
-            ],
-        )?;
-        rp.set_pipeline(&fp.raw);
-        rp.set_bind_group(0, &bg);
-        rp.set_vertex_buffer(0, &d.vertex_buffer, 0..d.vertex_bytes);
-        rp.set_index_buffer(&d.index_buffer, 0..d.index_bytes, gpu::IndexFormat::U32);
-        rp.draw_indexed(
-            d.first_index..d.first_index + d.index_count,
-            d.base_vertex,
-            0..1,
-        );
-    }
-    Ok(())
-}
-
-/// Shared RenderGraph pass builder for `ForwardOpaqueFeature` and `TransparentFeature`,
-/// resolving all RG-managed textures (including `ShadowAtlas`) via `RgPassResources` without cloning views.
-fn schedule_forward_draw_pass<'g, 'e>(
+fn schedule_forward_list_pass<'g, 'e>(
     graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
     name: &'static str,
     scene: &SceneTextures,
-    draws: Vec<DeferredForwardDraw>,
+    pass_data: &ViewPassResources,
+    reg: crate::render::scene_draw::RegisteredRendererList,
+    cull_policy: RendererListCullPolicy,
     color_access: AttachmentAccess<[f32; 4]>,
     depth_readonly: bool,
     allow_snapshot: bool,
 ) -> Result<()> {
-    let needs_snapshot = allow_snapshot && draws.iter().any(|d| d.transmissive);
+    let needs_snapshot = allow_snapshot && reg.has_transmissive;
+    let group0_pipe = pass_data.forward_group0_pipe;
+    let view_buf = pass_data.primary_view_buf.clone();
+    let ibl = pass_data.ibl.clone();
 
     let mut pass = graph.add_raster_pass(name);
     crate::render::skinning::read_vertices(&mut pass);
@@ -805,22 +244,12 @@ fn schedule_forward_draw_pass<'g, 'e>(
     } else {
         (None, None, None)
     };
-    let snapshot_tok = if needs_snapshot {
-        scene
-            .opaque_snapshot
-            .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS))
-    } else {
-        None
-    };
-    let mut planar_toks = vec![None; scene.planar_colors.len()];
-    for d in &draws {
-        if let Some(idx) = d.planar_index
-            && idx < planar_toks.len()
-            && planar_toks[idx].is_none()
-        {
-            planar_toks[idx] = Some(
-                pass.read_texture(scene.planar_colors[idx], ResourceStateFlags::SHADER_READ_PS),
-            );
+    if needs_snapshot && let Some(h) = scene.opaque_snapshot {
+        let _ = pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS);
+    }
+    for &idx in &reg.planar_indices {
+        if let Some(&h) = scene.planar_colors.get(idx as usize) {
+            let _ = pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS);
         }
     }
 
@@ -830,87 +259,33 @@ fn schedule_forward_draw_pass<'g, 'e>(
     } else {
         pass.use_depth_stencil_from_blackboard::<SceneTextures>(AttachmentAccess::WriteClear(1.0))?;
     }
+    let list_tok = pass.use_renderer_list(reg.handle, cull_policy);
 
     pass.execute(move |ctx| {
-        let device = ctx.device();
-        let (rp, res, env) = ctx.split_raster_resources_and_env()?;
-        let shadow_view = res.texture_srv(shadow_tok)?;
-        let ao_view = ao_tok.map(|t| res.texture_srv(t)).transpose()?;
-        let rd_view = refl_depth_tok.map(|t| res.texture_srv(t)).transpose()?;
-        let rv_view = refl_vel_tok.map(|t| res.texture_srv(t)).transpose()?;
-        let rh_view = ssr_hist_tok.map(|t| res.texture_srv(t)).transpose()?;
-        let snap_view = snapshot_tok.map(|t| res.texture_srv(t)).transpose()?;
-        let mut planar_views = Vec::with_capacity(planar_toks.len());
-        for tok in planar_toks {
-            planar_views.push(tok.map(|t| res.texture_srv(t)).transpose()?);
-        }
-        record_deferred_draws(
-            device,
-            rp,
-            env,
-            &draws,
-            shadow_view,
-            ao_view,
-            rd_view,
-            rv_view,
-            rh_view,
-            snap_view,
-            &planar_views,
-        )
+        let Some(list_id) = ctx.renderer_list_id(list_tok)? else {
+            return Ok(());
+        };
+        let group0 = bind_forward_group0(
+            ctx,
+            group0_pipe,
+            &view_buf,
+            &ibl,
+            shadow_tok,
+            ao_tok,
+            refl_depth_tok,
+            refl_vel_tok,
+            ssr_hist_tok,
+        )?;
+        let (rp, env) = ctx.split_raster_and_env()?;
+        rp.set_bind_group(0, &group0);
+        env.submit_renderer_list(rp, list_id)?;
+        Ok(())
     });
     Ok(())
 }
 
-/// Depth (+ optional velocity) geometry pre-pass required by AO / TAA / SSR / Fog / DOF / MotionBlur.
-pub struct PrePassFeature;
-
-impl RenderFeature for PrePassFeature {
-    fn name(&self) -> &'static str {
-        "PrePassFeature"
-    }
-
-    fn add_passes<'g, 'e, 'v>(
-        &self,
-        graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
-        view: &mut ViewBuildContext<'v>,
-    ) -> Result<()> {
-        let Some(role) = view
-            .prepared
-            .post
-            .as_ref()
-            .and_then(|p| p.geometry.as_ref())
-            .map(|g| g.role)
-        else {
-            return Ok(());
-        };
-        let scene = graph.blackboard().require::<SceneTextures>()?.clone();
-        let pre_draws = view
-            .prepared
-            .forward
-            .as_mut()
-            .map(|f| std::mem::take(&mut f.pre_draws))
-            .unwrap_or_default();
-        let depth_target = scene.prepass_depth.unwrap_or(scene.depth);
-
-        let mut pass = graph.add_raster_pass(role);
-        crate::render::skinning::read_vertices(&mut pass);
-        if let Some(vel) = scene.velocity {
-            pass.use_color_target(0, vel, AttachmentAccess::WriteClear([0.0; 4]));
-        }
-        pass.use_depth_stencil(depth_target, AttachmentAccess::WriteClear(1.0));
-        pass.execute(move |ctx| {
-            let rp = ctx.render_pass()?;
-            for d in &pre_draws {
-                d.record(rp);
-            }
-            Ok(())
-        });
-        Ok(())
-    }
-}
-
-/// Main Forward Opaque shading pass; merges with `SkyboxFeature` and `TransparentFeature`
-/// into a single RHI RenderPass whenever no intermediate snapshot/exterior pass intervenes.
+/// Main Forward Opaque shading pass; uses `KeepPassIfEmpty` so clear and same-RT merge semantics
+/// stay intact even when 0 opaque objects are visible, while skipping DrawList build & submission.
 pub struct ForwardOpaqueFeature;
 
 impl RenderFeature for ForwardOpaqueFeature {
@@ -924,17 +299,21 @@ impl RenderFeature for ForwardOpaqueFeature {
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
-        let draws = view
-            .prepared
-            .forward
-            .as_mut()
-            .map(|f| std::mem::take(&mut f.opaque_draws))
-            .unwrap_or_default();
-        schedule_forward_draw_pass(
+        let reg = view.create_renderer_list(
+            graph,
+            "ForwardOpaque",
+            RendererListFilter::forward_opaque(CullViewId::PRIMARY, scene.reuse_depth),
+        );
+        let Some(pass_data) = view.prepared.view_pass_data.as_ref() else {
+            return Ok(());
+        };
+        schedule_forward_list_pass(
             graph,
             "ForwardOpaque",
             &scene,
-            draws,
+            pass_data,
+            reg,
+            RendererListCullPolicy::KeepPassIfEmpty,
             AttachmentAccess::WriteClear(view.pass.clear),
             scene.reuse_depth,
             false,
@@ -952,6 +331,7 @@ struct OpaqueSnapshotParams {
 
 /// Captures HDR opaque + sky radiance for transmissive glass refraction using
 /// `common::add_fullscreen_pass` + `#[derive(RgPassParams)]` + `#[rg(from_blackboard)]`.
+/// Automatically cascade-culled by RenderGraph whenever no visible transmissive draw reads it.
 pub struct OpaqueSnapshotFeature;
 
 impl RenderFeature for OpaqueSnapshotFeature {
@@ -962,14 +342,16 @@ impl RenderFeature for OpaqueSnapshotFeature {
         scene: &mut SceneTextures,
     ) -> Result<()> {
         if view.has_transmitting {
-            scene.opaque_snapshot = Some(graph.create_texture(
+            let handle = graph.create_texture(
                 "OpaqueSnapshot",
                 crate::render::graph::RgTextureDesc::d2(
                     view.size[0],
                     view.size[1],
                     super::SCENE_COLOR,
                 ),
-            ));
+            );
+            scene.opaque_snapshot = Some(handle);
+            view.set_opaque_snapshot_handle(handle);
         }
         Ok(())
     }
@@ -1006,6 +388,9 @@ impl RenderFeature for OpaqueSnapshotFeature {
 }
 
 /// Translucent and refractive glass draws rendered back-to-front over opaque + sky.
+/// Uses `CullPassIfEmpty` so an empty transparent list culls `Transparent` (and cascades
+/// `OpaqueSnapshot`), and non-transmissive transparent lists skip `OpaqueSnapshot` so
+/// `ForwardOpaque + Skybox + Transparent` merge into a single physical RenderPass.
 pub struct TransparentFeature;
 
 impl RenderFeature for TransparentFeature {
@@ -1018,26 +403,22 @@ impl RenderFeature for TransparentFeature {
         graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
-        let draws: Vec<DeferredForwardDraw> = view
-            .prepared
-            .forward
-            .as_mut()
-            .map(|f| {
-                std::mem::take(&mut f.background.transparent)
-                    .into_iter()
-                    .map(|(_, d)| d)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if draws.is_empty() {
-            return Ok(());
-        }
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
-        schedule_forward_draw_pass(
+        let reg = view.create_renderer_list(
+            graph,
+            "Transparent",
+            RendererListFilter::transparent(CullViewId::PRIMARY),
+        );
+        let Some(pass_data) = view.prepared.view_pass_data.as_ref() else {
+            return Ok(());
+        };
+        schedule_forward_list_pass(
             graph,
             "Transparent",
             &scene,
-            draws,
+            pass_data,
+            reg,
+            RendererListCullPolicy::CullPassIfEmpty,
             AttachmentAccess::ReadModifyWrite,
             true,
             true,

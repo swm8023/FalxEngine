@@ -3,7 +3,8 @@ use super::allocator::RgTransientAllocator;
 use super::barrier::synthesize_barriers;
 use super::compile::compile_graph;
 use super::handle::{
-    BufferTag, RgExported, RgRead, RgRendererListToken, RgWrite, SubresourceRange, TextureTag,
+    BufferTag, RgExported, RgHandle, RgRead, RgRendererListToken, RgWrite, SubresourceRange,
+    TextureTag,
 };
 use super::history::RgPersistentTexture;
 use super::params::{FrameBindGroupCache, NameBindCollector, RgParamBinder, RgPassParams};
@@ -18,6 +19,32 @@ pub(crate) enum PassCommandTarget<'cmd> {
     Raster(gpu::RenderPass<'cmd>),
     Compute(gpu::ComputePass<'cmd>),
     Copy(&'cmd mut gpu::CommandEncoder),
+}
+
+/// Read-only view of physical RG resources available during the post-cull `prepare_lists` hook
+/// (after `plan_allocations` has allocated transient textures, before `Execute` runs).
+pub struct RgResolvedResources<'a> {
+    textures: &'a [TextureNode],
+    generation: u16,
+}
+
+impl<'a> RgResolvedResources<'a> {
+    pub fn texture_view(&self, handle: RgHandle<TextureTag>) -> Option<&'a gfx::TextureView> {
+        if handle.generation != self.generation {
+            return None;
+        }
+        let mut idx = handle.index;
+        while let Some(src) = self
+            .textures
+            .get(usize::from(idx))
+            .and_then(|t| t.ping_pong_source)
+        {
+            idx = src;
+        }
+        self.textures
+            .get(usize::from(idx))
+            .and_then(|node| node.physical_view.as_ref())
+    }
 }
 
 /// Read-only view of resolved physical resources for the active pass.
@@ -430,11 +457,11 @@ impl<'a, Env> RenderGraph<'a, Env> {
         encoder: &mut gpu::CommandEncoder,
         env: &mut Env,
     ) -> Result<RgOutputs> {
-        self.compile_and_execute_with_lists(device, encoder, env, |_, _, _| Ok(()))
+        self.compile_and_execute_with_lists(device, encoder, env, |_, _, _, _| Ok(()))
     }
 
     /// Compiles the graph, invokes `prepare_lists` strictly for surviving non-empty renderer lists
-    /// after pass culling, and then records all alive passes.
+    /// after pass culling and physical transient allocation, and then records all alive passes.
     pub fn compile_and_execute_with_lists<F>(
         mut self,
         device: &dyn gpu::Device,
@@ -443,7 +470,7 @@ impl<'a, Env> RenderGraph<'a, Env> {
         prepare_lists: F,
     ) -> Result<RgOutputs>
     where
-        F: FnOnce(&dyn gpu::Device, &[u16], &mut Env) -> Result<()>,
+        F: FnOnce(&dyn gpu::Device, &[u16], &RgResolvedResources<'_>, &mut Env) -> Result<()>,
     {
         let caps = device.capabilities();
         let (compiled, logical_bytes, physical_bytes) = {
@@ -471,7 +498,11 @@ impl<'a, Env> RenderGraph<'a, Env> {
 
         if !compiled.alive_renderer_lists.is_empty() {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "RenderGraph::PrepareRendererLists");
-            prepare_lists(device, &compiled.alive_renderer_lists, env)?;
+            let resolved = RgResolvedResources {
+                textures: &self.cache.textures,
+                generation: self.cache.generation,
+            };
+            prepare_lists(device, &compiled.alive_renderer_lists, &resolved, env)?;
         }
 
         crate::profile_scope!(crate::profiler::MODULE_CPU, "RenderGraph::Execute");

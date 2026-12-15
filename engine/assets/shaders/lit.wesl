@@ -613,7 +613,7 @@ fn planar_reflection(p: vec3<f32>, n: vec3<f32>, r: vec3<f32>, roughness: f32) -
     let tr = object.planar_receiver_transform;
     let plane = object.planar_receiver_plane;
     let h = dot(vec4<f32>(p,1.),plane);
-    if (material.optics.x > 0. || tr.x <= 0. || abs(h) > 0.009 || dot(n,plane.xyz) < 0.95) {
+    if (view.planar_transform.x < 0. || material.optics.x > 0. || tr.x <= 0. || abs(h) > 0.009 || dot(n,plane.xyz) < 0.95) {
         return miss;
     }
     let v0 = view.view_projection * vec4<f32>(p - h * plane.xyz,1.);
@@ -728,7 +728,7 @@ fn transmitted_ray(input: VertexOutput, normal: vec3<f32>, eye: vec3<f32>,
                    tint: vec3<f32>, rough: f32, eta: f32) -> vec3<f32> {
     let optics = material.optics;
     let ray = refract(-eye, normal, 1.0 / eta);
-    if (material.lens.x > 0. && object.planar_receiver_transform.x > 0.) {
+    if (view.planar_transform.x >= 0. && material.lens.x > 0. && object.planar_receiver_transform.x > 0.) {
         return crown_ray(input,normal,eye,tint,rough,eta,ray);
     }
     let path = volume_depth / max(-dot(ray,normal), 0.06);

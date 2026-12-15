@@ -249,6 +249,137 @@ fn extension_can_allocate_use_and_retire_its_own_keyed_history() {
 }
 
 #[test]
+fn extension_renderer_list_filters_by_layer_mask_and_participates_in_rg_culling() {
+    use crate::render::graph::{RendererListCullPolicy, ResourceStateFlags};
+    use crate::render::scene_draw::RendererListFilter;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const HIGHLIGHT_LAYER: u32 = 1 << 2;
+
+    struct LayerHighlightExt {
+        submitted_draws: Arc<AtomicUsize>,
+    }
+
+    impl RenderFeature for LayerHighlightExt {
+        fn name(&self) -> &'static str {
+            "LayerHighlightExt"
+        }
+
+        fn add_passes(
+            &self,
+            graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+            view: &mut ViewBuildContext<'_>,
+        ) -> Result<()> {
+            let scene = graph.blackboard().require::<SceneTextures>()?.clone();
+            let reg = view.create_renderer_list(
+                graph,
+                "LayerHighlight",
+                RendererListFilter::forward_opaque(view.primary_cull_view(), false)
+                    .with_layer_mask(HIGHLIGHT_LAYER),
+            );
+            let Some(pass_data) = view.primary_forward_pass_data() else {
+                return Ok(());
+            };
+            let group0_pipe = pass_data.forward_group0_pipe;
+            let view_buf = pass_data.primary_view_buf.clone();
+            let ibl = pass_data.ibl.clone();
+            let counter = self.submitted_draws.clone();
+
+            let mut pass = graph.add_raster_pass("LayerHighlight");
+            let shadow_tok =
+                pass.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
+            pass.use_color_target(0, scene.scene_color, AttachmentAccess::ReadModifyWrite);
+            pass.use_depth_readonly(scene.depth);
+            let list_tok = pass.use_renderer_list(reg.handle, RendererListCullPolicy::CullPassIfEmpty);
+            pass.execute(move |ctx| {
+                let Some(list_id) = ctx.renderer_list_id(list_tok)? else {
+                    return Ok(());
+                };
+                let group0 = crate::render::features::forward::bind_forward_group0(
+                    ctx,
+                    group0_pipe,
+                    &view_buf,
+                    &ibl,
+                    shadow_tok,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                let (rp, env) = ctx.split_raster_and_env()?;
+                rp.set_bind_group(0, &group0);
+                let drawn = env.submit_renderer_list(rp, list_id)?;
+                counter.fetch_add(drawn, Ordering::Relaxed);
+                Ok(())
+            });
+            Ok(())
+        }
+    }
+
+    let submitted = Arc::new(AtomicUsize::new(0));
+    let mut renderer = PbrRenderer::default();
+    let mut dev = FakeDevice::mobile_tbdr();
+    let lib = test_shader_library();
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+    renderer
+        .extensions
+        .insert(
+            PipelineKind::MainPbr,
+            FeaturePoint::AfterOpaque,
+            LayerHighlightExt {
+                submitted_draws: submitted.clone(),
+            },
+        )
+        .unwrap();
+
+    // Frame 1: only default layer (1 << 0) objects -> LayerHighlight pass is culled!
+    let pass1 = make_test_pass(1, 500, false, false);
+    renderer
+        .draw(
+            &mut dev,
+            PbrShaders::web(&lib),
+            &Frame {
+                number: 1,
+                pbr_passes: vec![pass1.clone()],
+            },
+        )
+        .unwrap();
+    let snap1 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    let ext1 = snap1
+        .passes
+        .iter()
+        .find(|p| p.name == "LayerHighlight")
+        .unwrap();
+    assert!(ext1.is_culled, "extension pass with no matching layer objects must cull");
+    assert_eq!(submitted.load(Ordering::Relaxed), 0);
+
+    // Frame 2: tag object with HIGHLIGHT_LAYER -> LayerHighlight runs and submits 1 draw!
+    let mut pass2 = pass1;
+    pass2.objects[0].render_layer_mask |= HIGHLIGHT_LAYER;
+    renderer
+        .draw(
+            &mut dev,
+            PbrShaders::web(&lib),
+            &Frame {
+                number: 2,
+                pbr_passes: vec![pass2],
+            },
+        )
+        .unwrap();
+    let snap2 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    let ext2 = snap2
+        .passes
+        .iter()
+        .find(|p| p.name == "LayerHighlight")
+        .unwrap();
+    assert!(!ext2.is_culled);
+    assert_eq!(submitted.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn frame_slot_preserves_offscreen_outputs_on_mid_frame_error() {
     struct FailOnce;
     impl RenderFeature for FailOnce {

@@ -27,7 +27,10 @@ use crate::render::graph::{
     RgPassParams, TextureTag,
 };
 use crate::render::pbr::{PbrPass, matrix_bytes};
-use crate::render::scene_draw::PassTag;
+use crate::render::scene_draw::{
+    CompiledRendererList, CullViewId, DrawSubmitter, IndexedDrawSubmitter, PassTag,
+    RegisteredRendererList, RendererListFilter, ViewCull,
+};
 use crate::rhi::{gfx, gpu};
 use std::collections::{BTreeMap, HashMap};
 
@@ -110,28 +113,47 @@ impl RgFromBlackboard for SceneColorRead {
 /// Shared mutable execution environment passed into every RenderGraph pass callback.
 pub struct PipelineExecEnv<'a> {
     pub pipelines: &'a HashMap<PipelineKey, Pipeline>,
-    pub(crate) resources: &'a mut DrawResources,
+    pub(crate) frame_lists: &'a mut forward::FrameRendererLists,
     pub globals: &'a FrameGlobals,
 }
 
-/// Pre-recipe prepared draw & capture data populated explicitly during `ViewPrepare`
-/// before `Recipe::build_view` executes, eliminating hidden cross-feature preparation coupling.
+impl PipelineExecEnv<'_> {
+    pub fn compiled_renderer_list(&self, list_id: u16) -> Option<&CompiledRendererList> {
+        self.frame_lists.system.compiled(list_id)
+    }
+
+    /// Submits a compiled `RendererList` into `rp` (assuming `@group(0)` is already bound).
+    pub fn submit_renderer_list(
+        &self,
+        rp: &mut gpu::RenderPass<'_>,
+        list_id: u16,
+    ) -> Result<usize> {
+        let Some(list) = self.frame_lists.system.compiled(list_id) else {
+            return Ok(0);
+        };
+        IndexedDrawSubmitter.submit(rp, list)
+    }
+}
+
+/// Pre-recipe prepared pass metadata populated during `ViewPrepare` before `Recipe::build_view`.
 #[derive(Default)]
-pub struct ViewPreparedData<'a> {
-    pub shadow_update: Option<shadow::Update<'a>>,
+pub struct ViewPreparedData {
+    pub shadow_update: Option<shadow::Update>,
+    pub shadow_had_draws: bool,
     pub post: Option<post::ViewPostPlan>,
     pub planar_captures: planar::Captures,
-    pub planar_batches: Vec<planar::PlanarPassBatch>,
-    pub forward: Option<forward::PreparedForward>,
+    pub view_pass_data: Option<forward::ViewPassResources>,
 }
 
 /// Per-view context handed sequentially to each `RenderFeature` inside a Pipeline.
 pub struct ViewBuildContext<'a> {
+    pub view_idx: usize,
     pub device: &'a dyn gpu::Device,
     pub shaders: PbrShaders<'a>,
     pub pipelines: &'a HashMap<PipelineKey, Pipeline>,
     pub cache: &'a mut GpuResourceCache,
     pub(crate) resources: &'a mut DrawResources,
+    pub(crate) frame_lists: &'a mut forward::FrameRendererLists,
     pub pass: &'a PbrPass,
     pub size: [u32; 2],
     pub output_format: gfx::Format,
@@ -140,7 +162,50 @@ pub struct ViewBuildContext<'a> {
     pub has_transmitting: bool,
     pub custom_vertices: bool,
     pub view_proj: Mat4,
-    pub prepared: ViewPreparedData<'a>,
+    pub prepared: ViewPreparedData,
+}
+
+impl ViewBuildContext<'_> {
+    /// Returns the coarse-culling view identifier for the active camera.
+    pub fn primary_cull_view(&self) -> CullViewId {
+        CullViewId::PRIMARY
+    }
+
+    /// Returns the early two-stage `ViewCull` results for this view.
+    pub fn cull(&self) -> Option<&ViewCull> {
+        self.frame_lists.view_cull(self.view_idx)
+    }
+
+    /// Filters visible geometry for `filter` within the precomputed coarse-culling result and
+    /// registers a `RendererList` handle on `graph` ready for `PassBuilder::use_renderer_list`.
+    pub fn create_renderer_list(
+        &mut self,
+        graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+        name: &str,
+        filter: RendererListFilter,
+    ) -> RegisteredRendererList {
+        self.frame_lists
+            .register_list(self.view_idx, graph, name, filter)
+    }
+
+    /// Records the view's `OpaqueSnapshot` virtual handle so post-cull Group 2 resolution can bind
+    /// it for transmissive refractive draws.
+    pub(crate) fn set_opaque_snapshot_handle(&mut self, handle: RgHandle<TextureTag>) {
+        self.frame_lists
+            .set_opaque_snapshot_handle(self.view_idx, handle);
+    }
+
+    /// Records the view's `PlanarColor_i` virtual handles for post-cull Group 2 resolution.
+    pub(crate) fn set_planar_color_handles(&mut self, handles: Vec<RgHandle<TextureTag>>) {
+        self.frame_lists
+            .set_planar_color_handles(self.view_idx, handles);
+    }
+
+    /// Returns the primary forward pass's Group 0 `View` uniform and IBL bindings so extensions
+    /// rendering standard forward passes can reuse `@group(0)` directly.
+    pub fn primary_forward_pass_data(&self) -> Option<&forward::ViewPassResources> {
+        self.prepared.view_pass_data.as_ref()
+    }
 }
 
 /// Uniform feature contract composed by `MainPbrPipeline` and `PreviewPipeline`.
@@ -547,72 +612,8 @@ impl Pipeline {
     }
 }
 
-pub struct ForwardDraw {
-    pub pipeline: gfx::GraphicsPipeline,
-    pub bindings: gfx::Bindings,
-    pub vertex_buffer: gfx::Buffer,
-    pub vertex_bytes: u64,
-    pub index_buffer: gfx::Buffer,
-    pub index_bytes: u64,
-    pub first_index: u32,
-    pub index_count: u32,
-    pub base_vertex: i32,
-}
-
-impl ForwardDraw {
-    pub fn record(&self, pass: &mut gpu::RenderPass<'_>) {
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bindings);
-        pass.set_vertex_buffer(0, &self.vertex_buffer, 0..self.vertex_bytes);
-        pass.set_index_buffer(
-            &self.index_buffer,
-            0..self.index_bytes,
-            gpu::IndexFormat::U32,
-        );
-        pass.draw_indexed(
-            self.first_index..self.first_index + self.index_count,
-            self.base_vertex,
-            0..1,
-        );
-    }
-}
-
-/// Draw item whose graph-managed textures (AO / SSR / Planar / Snapshot) resolve lazily
-/// inside the RenderGraph pass execute closure after transient pool allocation.
-pub struct DeferredForwardDraw {
-    pub pipeline_key: PipelineKey,
-    pub slot_row: usize,
-    pub slot_index: usize,
-    pub slot_count: usize,
-    pub view_buf: gfx::Buffer,
-    pub obj_buf: gfx::Buffer,
-    pub mat_buf: gfx::Buffer,
-    pub map_buf: gfx::Buffer,
-    pub bc_view: gfx::TextureView,
-    pub norm_view: gfx::TextureView,
-    pub mr_view: gfx::TextureView,
-    pub occ_view: gfx::TextureView,
-    pub emi_view: gfx::TextureView,
-    pub detail_view: gfx::TextureView,
-    pub lightmap_view: gfx::TextureView,
-    pub irr_view: gfx::TextureView,
-    pub pre_view: gfx::TextureView,
-    pub brdf_view: gfx::TextureView,
-    pub mat_sampler: gfx::Sampler,
-    pub shadow_sampler: gfx::Sampler,
-    pub ibl_sampler: gfx::Sampler,
-    pub planar_index: Option<usize>,
-    pub transmissive: bool,
-    pub vertex_buffer: gfx::Buffer,
-    pub vertex_bytes: u64,
-    pub index_buffer: gfx::Buffer,
-    pub index_bytes: u64,
-    pub first_index: u32,
-    pub index_count: u32,
-    pub base_vertex: i32,
-}
-
 /// Skybox draw data bound via RenderGraph's cross-frame `FrameBindGroupCache`.
+#[derive(Clone)]
 pub struct SkyDraw {
     pub pipeline_key: PipelineKey,
     pub sky_buf: gfx::Buffer,
@@ -642,12 +643,6 @@ pub fn record_sky_draw(
     rp.set_bind_group(0, &bindings);
     rp.draw(0..3, 0..1);
     Ok(())
-}
-
-#[derive(Default)]
-pub struct BackgroundDraws {
-    pub sky: Option<SkyDraw>,
-    pub transparent: Vec<(f32, DeferredForwardDraw)>,
 }
 
 pub struct PackedPunctual {
@@ -717,14 +712,6 @@ fn validate_geometry_binding_groups(variant: &ShaderVariant) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-pub(crate) fn build_pipeline(
-    device: &dyn gpu::Device,
-    shaders: PbrShaders<'_>,
-    key: PipelineKey,
-) -> Result<Pipeline> {
-    build_pipeline_with_empty(device, shaders, key, None)
 }
 
 pub(crate) fn build_pipeline_with_empty(
@@ -925,51 +912,6 @@ fn layout_entry(role: &str, binding: &Binding) -> Result<gpu::BindingLayoutEntry
         kind,
         has_dynamic_offset,
     })
-}
-
-pub(crate) fn bind_by_name(
-    device: &dyn gpu::Device,
-    pipeline: &Pipeline,
-    buffers: &[(&str, &gfx::Buffer)],
-    textures: &[(&str, &gfx::TextureView)],
-    samplers: &[(&str, &gfx::Sampler)],
-) -> Result<gfx::Bindings> {
-    let (layout0, bindings0) = pipeline.group0()?;
-    let mut entries = Vec::with_capacity(bindings0.len());
-    for b in bindings0 {
-        let resource = match b.kind {
-            BindingKind::Uniform | BindingKind::Storage { .. } => {
-                let (_, buf) = buffers
-                    .iter()
-                    .find(|(n, _)| *n == b.name)
-                    .ok_or_else(|| Error(format!("missing uniform binding {}", b.name)))?;
-                gpu::Binding::Buffer(buf)
-            }
-            BindingKind::Texture2D
-            | BindingKind::Texture3D
-            | BindingKind::TextureCube
-            | BindingKind::DepthTexture2D => {
-                let (_, view) = textures
-                    .iter()
-                    .find(|(n, _)| *n == b.name)
-                    .ok_or_else(|| Error(format!("missing texture binding {}", b.name)))?;
-                gpu::Binding::Texture(view)
-            }
-            BindingKind::Sampler | BindingKind::ComparisonSampler => {
-                let (_, samp) = samplers
-                    .iter()
-                    .find(|(n, _)| *n == b.name)
-                    .or_else(|| samplers.first())
-                    .ok_or_else(|| Error(format!("missing sampler binding {}", b.name)))?;
-                gpu::Binding::Sampler(samp)
-            }
-        };
-        entries.push(gpu::BindingEntry {
-            binding: b.binding,
-            resource,
-        });
-    }
-    device.bind_group(layout0, &entries)
 }
 
 pub(crate) fn upload_uniform(device: &dyn gpu::Device, bytes: &[u8]) -> Result<gfx::Buffer> {

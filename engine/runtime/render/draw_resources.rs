@@ -1,48 +1,24 @@
-//! Per-frame-slot uniform and binding reuse for PBR draws.
+//! Per-frame-slot uniform buffer reuse, `ObjectUniformSlab` dynamic offsets, and Group 2 cache.
+
 use crate::foundation::Result;
-use crate::render::features::{Pipeline, bind_by_name, upload_uniform};
+use crate::render::features::upload_uniform;
 use crate::render::scene_draw::{ObjectBindGroupCache, ObjectUniformSlab};
 use crate::rhi::{gfx, gpu};
 
-// Draw-order slots belong to a single, completed submission. A slot can be
-// reused by a different object: its actual contents are always compared.
+/// Per-frame-slot uniform storage reused once its GPU submission completes.
+/// Pass/View/Post/Sky uniforms use `uniform(...)`; visible scene objects pack once per frame into
+/// `object_slab` and reuse `@group(2)` BindGroups through `object_groups`.
 #[derive(Default)]
 pub(crate) struct DrawResources {
     uniforms: Vec<Uniform>,
     next_uniform: usize,
     pub(crate) object_slab: ObjectUniformSlab,
     pub(crate) object_groups: ObjectBindGroupCache,
-    groups: Vec<BindingSlot>,
-    objects: Vec<Vec<BindingSlot>>,
-    next_object: usize,
-    next_group: usize,
 }
 
 struct Uniform {
     buffer: gfx::Buffer,
     bytes: Vec<u8>,
-}
-
-#[derive(Default)]
-pub(crate) struct BindingSlot {
-    last: Option<Box<Group>>,
-    alternate: Option<Box<Group>>,
-}
-
-struct Group {
-    layout: gpu::BindGroupLayout,
-    buffers: Vec<(&'static str, gfx::Buffer)>,
-    views: Vec<(&'static str, gfx::TextureView)>,
-    samplers: Vec<(&'static str, gfx::Sampler)>,
-    bindings: gfx::Bindings,
-}
-
-fn same<T>(old: &[(&str, T)], new: &[(&str, &T)], equal: fn(&T, &T) -> bool) -> bool {
-    old.len() == new.len()
-        && old
-            .iter()
-            .zip(new)
-            .all(|((key, a), (name, b))| key == name && equal(a, b))
 }
 
 impl DrawResources {
@@ -54,10 +30,6 @@ impl DrawResources {
     pub(crate) fn finish(&mut self) {
         self.uniforms.truncate(self.next_uniform);
         self.next_uniform = 0;
-        self.groups.truncate(self.next_group);
-        self.next_group = 0;
-        self.objects.truncate(self.next_object);
-        self.next_object = 0;
     }
 
     pub(crate) fn uniform(
@@ -90,120 +62,14 @@ impl DrawResources {
         }
         Ok(buffer)
     }
-
-    pub(crate) fn bindings(
-        &mut self,
-        device: &dyn gpu::Device,
-        pipeline: &Pipeline,
-        buffers: &[(&'static str, &gfx::Buffer)],
-        textures: &[(&'static str, &gfx::TextureView)],
-        samplers: &[(&'static str, &gfx::Sampler)],
-    ) -> Result<gfx::Bindings> {
-        let i = self.next_group;
-        self.next_group += 1;
-        if i == self.groups.len() {
-            self.groups.push(BindingSlot::default());
-        }
-        self.groups[i].get(device, pipeline, buffers, textures, samplers)
-    }
-
-    // Reserve an independent row per camera and scene object, including
-    // culled objects. Otherwise every frustum change shifts all following
-    // bindings and creates thousands of descriptors during camera motion.
-    pub(crate) fn begin_view(&mut self, count: usize) -> usize {
-        let start = self.next_object;
-        self.next_object += count;
-        if self.objects.len() < self.next_object {
-            self.objects.resize_with(self.next_object, Vec::new);
-        }
-        start
-    }
-
-    pub(crate) fn object(&mut self, index: usize, count: usize) -> &mut [BindingSlot] {
-        let row = &mut self.objects[index];
-        row.resize_with(count * 2, BindingSlot::default);
-        row
-    }
-}
-
-impl BindingSlot {
-    pub(crate) fn get(
-        &mut self,
-        device: &dyn gpu::Device,
-        pipeline: &Pipeline,
-        buffers: &[(&'static str, &gfx::Buffer)],
-        textures: &[(&'static str, &gfx::TextureView)],
-        samplers: &[(&'static str, &gfx::Sampler)],
-    ) -> Result<gfx::Bindings> {
-        // SSR alternates between two history images even with a still
-        // camera. Validate actual handles because reloads can reuse UIDs.
-        let (layout0, _) = pipeline.group0()?;
-        let matches = |group: &Group| {
-            group.layout.same_resource(layout0)
-                && same(&group.buffers, buffers, gfx::Buffer::same_resource)
-                && same(&group.views, textures, gfx::TextureView::same_resource)
-                && same(&group.samplers, samplers, gfx::Sampler::same_resource)
-        };
-        if let Some(group) = self.last.as_deref().filter(|group| matches(group)) {
-            return Ok(group.bindings.clone());
-        }
-        if self.alternate.as_deref().is_some_and(matches) {
-            std::mem::swap(&mut self.last, &mut self.alternate);
-            return Ok(self.last.as_ref().unwrap().bindings.clone());
-        }
-        let bindings = bind_by_name(device, pipeline, buffers, textures, samplers)?;
-        let current = Group {
-            layout: layout0.clone(),
-            buffers: buffers.iter().map(|&(name, v)| (name, v.clone())).collect(),
-            views: textures
-                .iter()
-                .map(|&(name, v)| (name, v.clone()))
-                .collect(),
-            samplers: samplers
-                .iter()
-                .map(|&(name, v)| (name, v.clone()))
-                .collect(),
-            bindings: bindings.clone(),
-        };
-        self.alternate = self.last.replace(Box::new(current));
-        Ok(bindings)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_identical_resource_bindings_are_reused() {
-        let id = gfx::DeviceId::allocate();
-        let view = gfx::TextureView::new(id, 1u32);
-        let retained = vec![("albedo", view.clone())];
-        let matches = |inputs: &[(&str, &gfx::TextureView)]| {
-            same(&retained, inputs, gfx::TextureView::same_resource)
-        };
-        assert!(matches(&[("albedo", &view)]));
-        assert!(!matches(&[("normal", &view)]));
-        assert!(!matches(&[]));
-        assert!(!matches(&[("albedo", &gfx::TextureView::new(id, 1u32))]));
-    }
-
-    #[test]
-    fn camera_culling_keeps_later_bindings_in_place() {
-        let mut s = DrawResources::default();
-        assert_eq!(s.begin_view(4), 0);
-        assert_eq!(s.begin_view(4), 4);
-        s.object(6, 3);
-        s.finish();
-        s.begin_view(4);
-        s.object(1, 1);
-        let second = s.begin_view(4);
-        assert_eq!(s.objects[second + 2].len(), 6);
-        s.finish();
-        s.begin_view(4);
-        s.finish();
-        assert_eq!(s.objects.len(), 4);
-    }
+    use crate::render::graph::tests::FakeDevice;
+    use crate::render::scene_draw::ObjectUniformData;
+    use crate::rhi::gpu::Device as _;
 
     #[test]
     fn finishing_a_slot_resets_cursors_and_releases_unused_entries() {
@@ -221,5 +87,27 @@ mod tests {
         assert_eq!(slot.next_uniform, 0);
         slot.finish();
         assert!(slot.uniforms.is_empty());
+    }
+
+    #[test]
+    fn frame_slot_resets_object_slab_and_reuses_buffer_across_frames() {
+        let device = FakeDevice::default_wgpu_like();
+        let align = device.capabilities().min_uniform_buffer_offset_alignment;
+        let mut slot = DrawResources::default();
+
+        slot.begin_frame(align);
+        assert_eq!(slot.object_slab.push(&ObjectUniformData::default()).unwrap(), 0);
+        assert_eq!(
+            slot.object_slab.push(&ObjectUniformData::default()).unwrap(),
+            slot.object_slab.stride()
+        );
+        let b1 = slot.object_slab.flush(&device).unwrap().unwrap();
+        slot.finish();
+
+        slot.begin_frame(align);
+        assert_eq!(slot.object_slab.used_slots(), 0);
+        assert_eq!(slot.object_slab.push(&ObjectUniformData::default()).unwrap(), 0);
+        let b2 = slot.object_slab.flush(&device).unwrap().unwrap();
+        assert!(b1.same_resource(&b2));
     }
 }

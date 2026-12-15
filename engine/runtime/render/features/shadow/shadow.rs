@@ -3,16 +3,18 @@
 //! pitch. This also works at WebGPU's baseline 16 sampled textures per stage.
 use crate::fileloader::uid::AssetUid;
 use crate::foundation::Result;
-use crate::foundation::math::{Mat4, Vec3, Vec4};
+use crate::foundation::math::{Mat4, Vec3};
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
-    ForwardDraw, PackedLights, PipelineExecEnv, RenderFeature, SHADOW_DEPTH, SceneTextures,
-    ViewBuildContext, look_at_rh,
+    PackedLights, PipelineExecEnv, RenderFeature, SHADOW_DEPTH, SceneTextures, ViewBuildContext,
+    look_at_rh,
 };
 use crate::render::graph::{
-    AttachmentAccess, RenderGraph, ResourceStateFlags, RgPersistentTexture, RgTextureDesc,
+    AttachmentAccess, RenderGraph, RendererListCullPolicy, ResourceStateFlags, RgPersistentTexture,
+    RgTextureDesc,
 };
 use crate::render::pbr::matrix_bytes;
+use crate::render::scene_draw::{CullFrustum, CullViewId, RendererListFilter};
 use crate::rhi::{gfx, gpu};
 
 /// Exact inputs which can change depth. Camera jitter, radiance, flicker and
@@ -32,6 +34,11 @@ pub struct Caster {
 struct Page {
     viewport: [u32; 4],
     matrix: Mat4,
+    eye: Vec3,
+    forward: Vec3,
+    near: f32,
+    far: f32,
+    orthographic: bool,
 }
 
 #[derive(PartialEq)]
@@ -60,6 +67,11 @@ impl Layout {
             pages.push(Page {
                 viewport: [0, 0, size, size],
                 matrix: lights.shadow_vp,
+                eye: lights.sun_dir * 20.0,
+                forward: -lights.sun_dir,
+                near: 0.5,
+                far: 60.0,
+                orthographic: true,
             });
         }
         let mut face = 0;
@@ -93,6 +105,11 @@ impl Layout {
                         pitch,
                     ],
                     matrix: proj * view,
+                    eye: pos,
+                    forward: dir,
+                    near,
+                    far,
+                    orthographic: false,
                 });
                 face += 1;
             }
@@ -110,6 +127,7 @@ pub struct Atlas {
     pub persistent: RgPersistentTexture,
     layout: Layout,
     casters: Vec<Caster>,
+    pub had_draws: bool,
 }
 
 impl Atlas {
@@ -119,33 +137,37 @@ impl Atlas {
 }
 
 pub struct Tile {
-    viewport: [u32; 4],
-    matrix: Mat4,
+    pub viewport: [u32; 4],
+    pub matrix: Mat4,
+    pub frustum: CullFrustum,
     pub uniform: gfx::Buffer,
-    pub draws: Vec<ForwardDraw>,
+    pub cull_view_id: Option<CullViewId>,
 }
 
-pub struct Update<'a> {
+pub struct Update {
     pub tiles: Vec<Tile>,
-    pub(crate) resources: &'a mut DrawResources,
+    pub fresh: bool,
+    pub had_draws: bool,
 }
 
 impl Atlas {
-    pub(crate) fn prepare<'a>(
+    pub(crate) fn prepare(
         device: &dyn gpu::Device,
         old: Option<&Self>,
         size: u32,
         lights: &mut PackedLights,
         casters: Vec<Caster>,
-        resources: &'a mut DrawResources,
-    ) -> Result<(Self, Option<Update<'a>>)> {
+        resources: &mut DrawResources,
+    ) -> Result<(Self, Option<Update>)> {
         let layout = Layout::new(size, lights);
         let desc = RgTextureDesc::d2(layout.size[0], layout.size[1], SHADOW_DEPTH);
-        let (persistent, changed) =
+        let (persistent, changed, fresh, prev_had_draws) =
             if let Some(old) = old.filter(|a| a.layout.size == layout.size) {
                 (
                     old.persistent.clone(),
                     old.layout != layout || old.casters != casters,
+                    false,
+                    old.had_draws,
                 )
             } else {
                 let texture = device.labeled_texture(
@@ -174,12 +196,15 @@ impl Atlas {
                         ResourceStateFlags::SHADER_READ_PS,
                     ),
                     true,
+                    true,
+                    false,
                 )
             };
         let atlas = Self {
             persistent,
             layout,
             casters,
+            had_draws: prev_had_draws,
         };
         if !changed {
             return Ok((atlas, None));
@@ -191,35 +216,31 @@ impl Atlas {
             for c in [0_f32, 0., 0., 1.] {
                 bytes.extend_from_slice(&c.to_le_bytes());
             }
+            let frustum = CullFrustum::from_view_proj(
+                page.matrix,
+                page.eye,
+                page.forward,
+                page.near,
+                page.far,
+                page.orthographic,
+                None,
+            );
             tiles.push(Tile {
                 matrix: page.matrix,
                 viewport: page.viewport,
+                frustum,
                 uniform: resources.uniform(device, &bytes)?,
-                draws: Vec::new(),
+                cull_view_id: None,
             });
         }
-        Ok((atlas, Some(Update { tiles, resources })))
-    }
-}
-
-impl Tile {
-    pub fn visible(&self, model: Mat4, min: [f32; 3], max: [f32; 3]) -> bool {
-        let (lo, hi) = (Vec3::from_array(min), Vec3::from_array(max));
-        let center = ((lo + hi) * 0.5).extend(1.);
-        let extent = (hi - lo) * 0.5;
-        let clip = (self.matrix * model).transpose();
-        let [x, y, z, w] = [clip.x_axis, clip.y_axis, clip.z_axis, clip.w_axis];
-        [w + x, w - x, w + y, w - y, z, w - z]
-            .into_iter()
-            .all(|p: Vec4| p.dot(center) + p.truncate().abs().dot(extent) >= -0.0001)
-    }
-
-    pub fn record(&self, pass: &mut gpu::RenderPass<'_>) {
-        pass.set_viewport(self.viewport);
-        pass.set_scissor(self.viewport);
-        for draw in &self.draws {
-            draw.record(pass);
-        }
+        Ok((
+            atlas,
+            Some(Update {
+                tiles,
+                fresh,
+                had_draws: prev_had_draws,
+            }),
+        ))
     }
 }
 
@@ -253,14 +274,73 @@ impl RenderFeature for ShadowFeature {
             return Ok(());
         };
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
-        let tiles = update.tiles;
+        let shadow_pipe = view
+            .shaders
+            .shadow(false, false)
+            .or_else(|| view.shaders.shadow(true, false));
+
+        if update.tiles.is_empty() {
+            view.prepared.shadow_had_draws = false;
+            if update.fresh || update.had_draws {
+                let mut pass = graph.add_raster_pass("ShadowMap");
+                pass.use_depth_stencil(scene.shadow_atlas, AttachmentAccess::WriteClear(1.0));
+                pass.execute(|_| Ok(()));
+            }
+            return Ok(());
+        }
+
+        let mut registered = Vec::with_capacity(update.tiles.len());
+        let mut any_draws = false;
+        for (idx, tile) in update.tiles.iter().enumerate() {
+            if let Some(cull_id) = tile.cull_view_id {
+                let reg = view.create_renderer_list(
+                    graph,
+                    &format!("ShadowTile_{idx}"),
+                    RendererListFilter::shadow(cull_id),
+                );
+                if !reg.is_empty() {
+                    any_draws = true;
+                }
+                registered.push((tile.viewport, tile.uniform.clone(), reg.handle));
+            }
+        }
+        view.prepared.shadow_had_draws = any_draws;
+
+        let cull_policy = if update.fresh || update.had_draws {
+            RendererListCullPolicy::KeepPassIfEmpty
+        } else {
+            RendererListCullPolicy::CullPassIfEmpty
+        };
+
         let mut pass = graph.add_raster_pass("ShadowMap");
         crate::render::skinning::read_vertices(&mut pass);
         pass.use_depth_stencil(scene.shadow_atlas, AttachmentAccess::WriteClear(1.0));
+        let mut tile_tokens = Vec::with_capacity(registered.len());
+        for (viewport, uniform, handle) in registered {
+            let tok = pass.use_renderer_list(handle, cull_policy);
+            tile_tokens.push((viewport, uniform, tok));
+        }
+
         pass.execute(move |ctx| {
-            let rp = ctx.render_pass()?;
-            for tile in &tiles {
-                tile.record(rp);
+            let Some(pipe_key) = shadow_pipe else {
+                return Ok(());
+            };
+            for (viewport, uniform, tok) in &tile_tokens {
+                let Some(list_id) = ctx.renderer_list_id(*tok)? else {
+                    continue;
+                };
+                let group0 = ctx.build_named_bind_group(
+                    |env| env.pipelines[&pipe_key].group0(),
+                    |_res, _env, binder| {
+                        binder.bind_external_buffer("shadow", uniform);
+                        Ok(())
+                    },
+                )?;
+                let (rp, env) = ctx.split_raster_and_env()?;
+                rp.set_viewport(*viewport);
+                rp.set_scissor(*viewport);
+                rp.set_bind_group(0, &group0);
+                env.submit_renderer_list(rp, list_id)?;
             }
             Ok(())
         });
