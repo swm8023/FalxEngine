@@ -9,25 +9,50 @@ use falx_runtime::{
 };
 use std::collections::BTreeMap;
 
-pub type Albedo = (u32, u32, Vec<u8>);
+pub struct Texture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Texture {
+    pub fn sample(&self, uv: Vec2) -> (Vec3, f32) {
+        let coord = |t: f32, size: u32| ((t.rem_euclid(1.) * size as f32) as u32).min(size - 1);
+        let i = ((coord(uv.y, self.height) * self.width + coord(uv.x, self.width)) * 4) as usize;
+        let p = &self.rgba[i..i + 4];
+        (
+            Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) / 255.,
+            p[3] as f32 / 255.,
+        )
+    }
+}
+
 pub struct Surface {
     pub material: MaterialAsset,
-    pub albedo: Option<Albedo>,
+    pub albedo: Option<Texture>,
+    pub emissive: Option<Texture>,
 }
 
 impl Surface {
+    pub fn emission(&self, uv: Vec2) -> Vec3 {
+        let factor = Vec3::from_array(self.material.emissive_factor);
+        if let Some(map) = &self.emissive {
+            let (color, _) = map.sample(uv);
+            // Use the same approximate sRGB decoding as thumbnail albedo.
+            factor * color * color
+        } else {
+            factor
+        }
+    }
+
     fn shade(&self, uv: Vec2, n: Vec3) -> Option<[u8; 4]> {
         let mat = &self.material;
         let mut base = Vec3::new(mat.base_color[0], mat.base_color[1], mat.base_color[2]);
         let mut alpha = mat.base_color[3];
-        if let Some((w, h, rgba)) = &self.albedo {
-            let x = ((uv.x.rem_euclid(1.) * *w as f32) as u32).min(*w - 1);
-            let y = ((uv.y.rem_euclid(1.) * *h as f32) as u32).min(*h - 1);
-            let i = ((y * w + x) * 4) as usize;
-            let pixel = &rgba[i..i + 4];
-            let color = Vec3::new(pixel[0] as f32, pixel[1] as f32, pixel[2] as f32) / 255.;
+        if let Some(map) = &self.albedo {
+            let (color, opacity) = map.sample(uv);
             base *= color * color;
-            alpha *= pixel[3] as f32 / 255.;
+            alpha *= opacity;
         }
         if (mat.alpha_mode == AlphaMode::Mask && alpha < mat.alpha_cutoff)
             || (mat.alpha_mode == AlphaMode::Blend && alpha < 0.05)
@@ -41,7 +66,7 @@ impl Surface {
             .max(0.)
             .powf(6. + 72. * (1. - mat.roughness));
         let color = base * (0.32 + key * 0.72)
-            + Vec3::from_array(mat.emissive_factor)
+            + self.emission(uv)
             + Vec3::splat(spec * (0.08 + 0.24 * mat.metallic) + rim * 0.09);
         let [r, g, b] = color.to_array().map(|c| (c.sqrt() * 255.) as u8);
         Some([r, g, b, 255])
@@ -85,6 +110,7 @@ pub fn render(
             ..MaterialAsset::default_pbr()
         },
         albedo: None,
+        emissive: None,
     };
     let mut surfaces = BTreeMap::new();
     for part in &mesh.submeshes {
@@ -148,4 +174,27 @@ fn thumbnails_use_geometry_and_fit_the_frame() {
         assert_ne!(image[..4], image[middle..middle + 4]);
         assert!(image[..64 * 4].chunks_exact(4).all(|p| p == &image[..4]));
     }
+}
+
+#[test]
+fn emission_is_modulated_by_texture_and_wraps_with_mesh_uvs() {
+    let mut surface = Surface {
+        material: MaterialAsset {
+            emissive_factor: [1., 0.5, 0.],
+            ..MaterialAsset::default_pbr()
+        },
+        albedo: None,
+        emissive: None,
+    };
+    assert_eq!(surface.emission(Vec2::ZERO), Vec3::new(1., 0.5, 0.));
+    surface.emissive = Some(Texture {
+        width: 2,
+        height: 1,
+        rgba: vec![0, 0, 0, 255, 0, 255, 255, 255],
+    });
+    assert_eq!(surface.emission(Vec2::ZERO), Vec3::ZERO);
+    assert_eq!(
+        surface.emission(Vec2::new(-0.25, 0.)),
+        Vec3::new(0., 0.5, 0.)
+    );
 }
