@@ -328,6 +328,7 @@ mod tests {
                 receive_shadow: true,
                 lightmap: None,
                 reflection_plane: None,
+                render_layer_mask: crate::fileloader::cooked::DEFAULT_RENDER_LAYER_MASK,
             }),
             light: None,
             camera: None,

@@ -19,6 +19,8 @@ const SCENE_LEGACY_VERSION: u32 = 1;
 const SCENE_POST_PROCESS_VERSION: u32 = 2;
 const SCENE_LIGHTING_VERSION: u32 = 3;
 const SCENE_AREA_VERSION: u32 = 4;
+const SCENE_LAYER_MASK_VERSION: u32 = 5;
+pub const DEFAULT_RENDER_LAYER_MASK: u32 = 1;
 const MESH_LIGHTMAP_VERSION: u32 = 2;
 const MATERIAL_SURFACE_VERSION: u32 = 2;
 const MATERIAL_LAYER_VERSION: u32 = 3;
@@ -1600,6 +1602,7 @@ pub struct MeshRendererData {
     pub lightmap: Option<Lightmap>,
     /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
     pub reflection_plane: Option<[f32; 4]>,
+    pub render_layer_mask: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1828,17 +1831,23 @@ impl SceneAsset {
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(SCENE_V3_MAGIC);
-        let with_area = self.entities.iter().any(|e| {
+        let with_layer_mask = self.entities.iter().any(|e| {
             e.mesh_renderer
                 .as_ref()
-                .is_some_and(|m| m.reflection_plane.is_some())
-                || e.light.is_some_and(|l| {
-                    l.kind == LightKind::Rect
-                        || l.rect_size != [1., 1.]
-                        || l.baked_diffuse != 0.
-                        || l.flicker != 0.
-                })
+                .is_some_and(|m| m.render_layer_mask != DEFAULT_RENDER_LAYER_MASK)
         });
+        let with_area = with_layer_mask
+            || self.entities.iter().any(|e| {
+                e.mesh_renderer
+                    .as_ref()
+                    .is_some_and(|m| m.reflection_plane.is_some())
+                    || e.light.is_some_and(|l| {
+                        l.kind == LightKind::Rect
+                            || l.rect_size != [1., 1.]
+                            || l.baked_diffuse != 0.
+                            || l.flicker != 0.
+                    })
+            });
         let with_lighting = with_area
             || self.entities.iter().any(|e| {
                 e.light.is_some_and(|l| l.source_radius != 0.)
@@ -1848,7 +1857,9 @@ impl SceneAsset {
                         .is_some_and(|m| m.lightmap.is_some())
             });
         let with_settings = with_lighting || self.post_process != PostProcessSettings::default();
-        w.u32(if with_area {
+        w.u32(if with_layer_mask {
+            SCENE_LAYER_MASK_VERSION
+        } else if with_area {
             SCENE_AREA_VERSION
         } else if with_lighting {
             SCENE_LIGHTING_VERSION
@@ -1901,6 +1912,12 @@ impl SceneAsset {
             {
                 flags |= 1 << 6;
             }
+            if e.mesh_renderer
+                .as_ref()
+                .is_some_and(|m| m.render_layer_mask != DEFAULT_RENDER_LAYER_MASK)
+            {
+                flags |= 1 << 7;
+            }
             w.u8(flags);
             if let Some(mr) = &e.mesh_renderer {
                 w.bytes(mr.mesh.as_bytes());
@@ -1917,6 +1934,9 @@ impl SceneAsset {
                     for f in plane {
                         w.f32(f);
                     }
+                }
+                if mr.render_layer_mask != DEFAULT_RENDER_LAYER_MASK {
+                    w.u32(mr.render_layer_mask);
                 }
             }
             if let Some(l) = &e.light {
@@ -1993,6 +2013,7 @@ impl SceneAsset {
                 | SCENE_POST_PROCESS_VERSION
                 | SCENE_LIGHTING_VERSION
                 | SCENE_AREA_VERSION
+                | SCENE_LAYER_MASK_VERSION
         ) {
             return Err(Error(format!(
                 "unsupported scene payload version {version}"
@@ -2015,6 +2036,11 @@ impl SceneAsset {
             let visible = r.bool()?;
             let flags = r.u8()?;
             ensure(flags & 0x80 == 0, "unsupported scene component")?;
+            let has_layer_mask = flags & (1 << 7) != 0;
+            ensure(
+                !has_layer_mask || (version >= SCENE_LAYER_MASK_VERSION && flags & 1 != 0),
+                "unsupported render layer mask",
+            )?;
             let has_plane = flags & (1 << 6) != 0;
             ensure(
                 !has_plane || (version >= SCENE_AREA_VERSION && flags & 1 != 0),
@@ -2049,6 +2075,11 @@ impl SceneAsset {
                         Some([r.f32()?, r.f32()?, r.f32()?, r.f32()?])
                     } else {
                         None
+                    },
+                    render_layer_mask: if has_layer_mask {
+                        r.u32()?
+                    } else {
+                        DEFAULT_RENDER_LAYER_MASK
                     },
                 })
             } else {
@@ -2465,6 +2496,7 @@ mod tests {
             cast_shadow: true,
             receive_shadow: true,
             reflection_plane: None,
+            render_layer_mask: DEFAULT_RENDER_LAYER_MASK,
             lightmap: Some(Lightmap {
                 texture: tex,
                 uv_transform: [0.25, 0.25, 0.5, 0.5],
@@ -2737,6 +2769,7 @@ mod tests {
                         receive_shadow: true,
                         lightmap: None,
                         reflection_plane: None,
+                        render_layer_mask: DEFAULT_RENDER_LAYER_MASK,
                     }),
                     light: None,
                     camera: None,

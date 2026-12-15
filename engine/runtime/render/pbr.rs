@@ -22,6 +22,10 @@ pub struct PbrDrawItem {
     pub lightmap: Option<Lightmap>,
     /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
     pub reflection_plane: Option<[f32; 4]>,
+    pub render_layer_mask: u32,
+    pub world_center: [f32; 3],
+    pub world_extent: [f32; 3],
+    pub bounds_valid: bool,
 }
 
 #[derive(Clone, Copy)]

@@ -54,6 +54,7 @@ pub struct MeshRenderer {
     pub lightmap: Option<Lightmap>,
     /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
     pub reflection_plane: Option<[f32; 4]>,
+    pub render_layer_mask: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -235,6 +236,7 @@ impl World {
                         receive_shadow: mr.receive_shadow,
                         lightmap: mr.lightmap,
                         reflection_plane: mr.reflection_plane,
+                        render_layer_mask: mr.render_layer_mask,
                     },
                 )?;
             }

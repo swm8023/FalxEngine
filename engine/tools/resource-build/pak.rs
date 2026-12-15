@@ -331,6 +331,7 @@ mod tests {
                         receive_shadow: true,
                         lightmap: None,
                         reflection_plane: None,
+                        render_layer_mask: 1,
                     }),
                     light: None,
                     camera: None,

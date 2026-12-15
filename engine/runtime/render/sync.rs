@@ -1,8 +1,9 @@
 use crate::ecs::Entity;
 use crate::fileloader::cooked::{
-    IblAsset, LightData, Lightmap, MaterialAsset, MeshAsset, ReflectionProbe,
+    DEFAULT_RENDER_LAYER_MASK, IblAsset, LightData, Lightmap, MaterialAsset, MeshAsset,
+    ReflectionProbe,
 };
-use crate::foundation::math::Mat4;
+use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{CameraPose, PipelineId, Result, TargetId, WorldId, ensure};
 use crate::scene::{
     AssetHandle, AssetStore, Environment, Light, MeshRenderer, Visibility, World, WorldTransform,
@@ -28,6 +29,7 @@ pub struct MeshProxyDesc {
     pub lightmap: Option<Lightmap>,
     /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
     pub reflection_plane: Option<[f32; 4]>,
+    pub render_layer_mask: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,6 +118,7 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
                     receive_shadow: mr.receive_shadow,
                     lightmap: mr.lightmap,
                     reflection_plane: mr.reflection_plane,
+                    render_layer_mask: mr.render_layer_mask,
                 },
             ));
         }
@@ -181,6 +184,7 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
                         receive_shadow: mr.receive_shadow,
                         lightmap: mr.lightmap,
                         reflection_plane: mr.reflection_plane,
+                        render_layer_mask: mr.render_layer_mask,
                     },
                 ));
             }
@@ -223,11 +227,59 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
     }
 }
 
-#[derive(Clone)]
-pub struct MeshProxy {
+/// Transforms a local-space AABB into a tight world-space `(center, half_extent)`.
+/// Returns `None` if bounds are invalid or non-finite.
+pub fn compute_world_aabb(
+    model: Mat4,
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+) -> Option<([f32; 3], [f32; 3])> {
+    let lo = Vec3::from_array(aabb_min);
+    let hi = Vec3::from_array(aabb_max);
+    if !lo.cmple(hi).all() || !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    let local_center = (lo + hi) * 0.5;
+    let local_extent = (hi - lo) * 0.5;
+    let world_center = model.transform_point3(local_center);
+    let world_extent = model.x_axis.truncate().abs() * local_extent.x
+        + model.y_axis.truncate().abs() * local_extent.y
+        + model.z_axis.truncate().abs() * local_extent.z;
+    if !world_center.is_finite() || !world_extent.is_finite() {
+        return None;
+    }
+    Some((world_center.to_array(), world_extent.to_array()))
+}
+
+#[derive(Clone, Debug)]
+pub struct ScenePrimitive {
+    pub entity: Entity,
+    pub object_key: u64,
     pub model: Mat4,
     pub normal_to_world: Mat4,
+    pub world_center: [f32; 3],
+    pub world_extent: [f32; 3],
+    pub bounds_valid: bool,
+    pub bounds_mesh_version: u64,
     pub desc: MeshProxyDesc,
+}
+
+impl ScenePrimitive {
+    fn refresh_bounds(&mut self, assets: &AssetStore) {
+        if let Some((ver, min, max)) = assets.mesh_bounds(self.desc.mesh) {
+            if let Some((center, extent)) = compute_world_aabb(self.model, min, max) {
+                self.world_center = center;
+                self.world_extent = extent;
+                self.bounds_valid = true;
+                self.bounds_mesh_version = ver;
+                return;
+            }
+            self.bounds_mesh_version = ver;
+        }
+        self.world_center = [0.0; 3];
+        self.world_extent = [0.0; 3];
+        self.bounds_valid = false;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -236,43 +288,66 @@ pub struct LightProxy {
     pub data: LightData,
 }
 
-/// Persistent render-side scene storing proxies synchronized via two-bucket `SceneDelta`s.
+/// Persistent render-side scene storing dense primitives synchronized via two-bucket `SceneDelta`s.
 pub struct RenderScene {
     pub world: WorldId,
     pub transforms: HashMap<Entity, (Mat4, Mat4)>,
-    pub meshes: HashMap<Entity, MeshProxy>,
+    pub primitives: Vec<ScenePrimitive>,
+    pub entity_to_slot: HashMap<Entity, u32>,
     pub lights: HashMap<Entity, LightProxy>,
     pub environments: HashMap<Entity, EnvironmentProxyDesc>,
     pub assets: AssetStore,
+    last_assets_id: usize,
+    last_mesh_generation: u64,
 }
 
 impl RenderScene {
     pub fn new(world: WorldId) -> Self {
+        let assets = AssetStore::default();
+        let last_assets_id = assets.identity();
         Self {
             world,
             transforms: HashMap::new(),
-            meshes: HashMap::new(),
+            primitives: Vec::new(),
+            entity_to_slot: HashMap::new(),
             lights: HashMap::new(),
             environments: HashMap::new(),
-            assets: AssetStore::default(),
+            assets,
+            last_assets_id,
+            last_mesh_generation: 0,
         }
+    }
+
+    pub fn primitive(&self, entity: Entity) -> Option<&ScenePrimitive> {
+        let &slot = self.entity_to_slot.get(&entity)?;
+        self.primitives.get(slot as usize)
     }
 
     pub fn apply_delta(&mut self, delta: SceneDelta) -> Result<()> {
         ensure(self.world == delta.world, "World / RenderScene mismatch")?;
+        let assets_id = delta.assets.identity();
+        if assets_id != self.last_assets_id {
+            self.last_assets_id = assets_id;
+            self.last_mesh_generation = 0;
+        }
         self.assets = delta.assets;
         if delta.reset {
             self.transforms.clear();
-            self.meshes.clear();
+            self.primitives.clear();
+            self.entity_to_slot.clear();
             self.lights.clear();
             self.environments.clear();
+            self.last_mesh_generation = 0;
         }
         for t in delta.transforms {
             self.transforms
                 .insert(t.entity, (t.model, t.normal_to_world));
-            if let Some(proxy) = self.meshes.get_mut(&t.entity) {
-                proxy.model = t.model;
-                proxy.normal_to_world = t.normal_to_world;
+            if let Some(&slot) = self.entity_to_slot.get(&t.entity)
+                && let Some(prim) = self.primitives.get_mut(slot as usize)
+            {
+                prim.model = t.model;
+                prim.normal_to_world = t.normal_to_world;
+                prim.refresh_bounds(&self.assets);
             }
             if let Some(proxy) = self.lights.get_mut(&t.entity) {
                 proxy.model = t.model;
@@ -286,17 +361,35 @@ impl RenderScene {
                         .get(&e)
                         .copied()
                         .unwrap_or((Mat4::IDENTITY, Mat4::IDENTITY));
-                    self.meshes.insert(
-                        e,
-                        MeshProxy {
-                            model,
-                            normal_to_world,
-                            desc,
-                        },
-                    );
+                    let object_key = (u64::from(e.generation) << 32) | u64::from(e.index);
+                    let mut prim = ScenePrimitive {
+                        entity: e,
+                        object_key,
+                        model,
+                        normal_to_world,
+                        world_center: [0.0; 3],
+                        world_extent: [0.0; 3],
+                        bounds_valid: false,
+                        bounds_mesh_version: 0,
+                        desc,
+                    };
+                    prim.refresh_bounds(&self.assets);
+                    if let Some(&slot) = self.entity_to_slot.get(&e) {
+                        self.primitives[slot as usize] = prim;
+                    } else {
+                        let slot = self.primitives.len() as u32;
+                        self.primitives.push(prim);
+                        self.entity_to_slot.insert(e, slot);
+                    }
                 }
                 RenderStateDelta::RemoveMesh(e) => {
-                    self.meshes.remove(&e);
+                    if let Some(slot) = self.entity_to_slot.remove(&e) {
+                        let slot = slot as usize;
+                        self.primitives.swap_remove(slot);
+                        if let Some(swapped) = self.primitives.get(slot) {
+                            self.entity_to_slot.insert(swapped.entity, slot as u32);
+                        }
+                    }
                 }
                 RenderStateDelta::UpsertLight(e, data) => {
                     let (model, _) = self
@@ -317,6 +410,20 @@ impl RenderScene {
                 }
             }
         }
+        let mesh_gen = self.assets.mesh_generation();
+        if mesh_gen != self.last_mesh_generation {
+            for prim in &mut self.primitives {
+                if !prim.bounds_valid
+                    || self
+                        .assets
+                        .mesh_bounds(prim.desc.mesh)
+                        .is_some_and(|(ver, _, _)| ver != prim.bounds_mesh_version)
+                {
+                    prim.refresh_bounds(&self.assets);
+                }
+            }
+            self.last_mesh_generation = mesh_gen;
+        }
         Ok(())
     }
 
@@ -326,5 +433,135 @@ impl RenderScene {
             .next()
             .copied()
             .unwrap_or_default()
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_default_layer_mask() {
+    let _ = DEFAULT_RENDER_LAYER_MASK;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fileloader::cooked::{MeshAsset, MeshVertex, SubMesh};
+    use crate::fileloader::uid::AssetUid;
+    use crate::foundation::Transform;
+    use crate::scene::{LocalTransform, hierarchy::propagate_transforms};
+    use std::sync::Arc;
+
+    fn test_mesh(min: [f32; 3], max: [f32; 3]) -> MeshAsset {
+        let v = MeshVertex {
+            position: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv: [0.0; 2],
+            lightmap_uv: [0.0; 2],
+            color: [1.0; 4],
+            extra_uv: [0.0; 4],
+        };
+        MeshAsset {
+            binding: None,
+            vertices: vec![v; 3],
+            indices: vec![0, 1, 2],
+            submeshes: vec![SubMesh {
+                name: "sub0".into(),
+                first_index: 0,
+                index_count: 3,
+                base_vertex: 0,
+                default_material: None,
+                aabb_min: min,
+                aabb_max: max,
+            }],
+            aabb_min: min,
+            aabb_max: max,
+        }
+    }
+
+    #[test]
+    fn dense_primitives_swap_remove_and_incremental_world_aabb() {
+        let mut world = World::new(WorldId(1));
+        let assets = AssetStore::default();
+        let mesh_uid = AssetUid::deterministic("test.sync", "unit_box");
+        let mesh_h = assets.mesh_handle(mesh_uid);
+
+        let e1 = world.ecs.spawn();
+        let e2 = world.ecs.spawn();
+        let e3 = world.ecs.spawn();
+        for (e, tx, layer) in [(e1, 1.0_f32, 1_u32), (e2, 5.0, 2), (e3, 10.0, 4)] {
+            world
+                .ecs
+                .insert(
+                    e,
+                    LocalTransform(Transform {
+                        translation: [tx, 0.0, 0.0],
+                        scale: [2.0, 1.0, 1.0],
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+            world
+                .ecs
+                .insert(
+                    e,
+                    MeshRenderer {
+                        mesh: mesh_h,
+                        materials: Vec::new(),
+                        cast_shadow: true,
+                        receive_shadow: true,
+                        lightmap: None,
+                        reflection_plane: None,
+                        render_layer_mask: layer,
+                    },
+                )
+                .unwrap();
+        }
+        propagate_transforms(&mut world.ecs, 0);
+
+        let mut scene = RenderScene::new(WorldId(1));
+        let delta = extract_world_delta(&mut world, &assets);
+        scene.apply_delta(delta).unwrap();
+        assert_eq!(scene.primitives.len(), 3);
+        // Mesh not resident yet -> bounds invalid (conservative bypass).
+        assert!(!scene.primitive(e1).unwrap().bounds_valid);
+        assert_eq!(scene.primitive(e2).unwrap().desc.render_layer_mask, 2);
+
+        // Stream mesh in orthogonally -> next delta refreshes world AABBs without entity dirties.
+        assets.upsert_mesh(mesh_uid, Arc::new(test_mesh([-0.5, -1.0, -0.5], [0.5, 1.0, 0.5])));
+        let delta = extract_world_delta(&mut world, &assets);
+        assert!(delta.transforms.is_empty());
+        assert!(delta.render_states.is_empty());
+        scene.apply_delta(delta).unwrap();
+        let p1 = scene.primitive(e1).unwrap();
+        assert!(p1.bounds_valid);
+        assert_eq!(p1.world_center, [1.0, 0.0, 0.0]);
+        assert_eq!(p1.world_extent, [1.0, 1.0, 0.5]);
+
+        // Transform update incrementally updates only changed entity's world AABB.
+        world
+            .ecs
+            .insert(
+                e3,
+                LocalTransform(Transform {
+                    translation: [20.0, 2.0, -3.0],
+                    scale: [4.0, 2.0, 2.0],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        propagate_transforms(&mut world.ecs, 0);
+        scene.apply_delta(extract_world_delta(&mut world, &assets)).unwrap();
+        let p3 = scene.primitive(e3).unwrap();
+        assert_eq!(p3.world_center, [20.0, 2.0, -3.0]);
+        assert_eq!(p3.world_extent, [2.0, 2.0, 1.0]);
+
+        // Swap-remove middle entity preserves dense table and updates entity_to_slot accurately.
+        world.ecs.remove_component::<MeshRenderer>(e1);
+        scene.apply_delta(extract_world_delta(&mut world, &assets)).unwrap();
+        assert_eq!(scene.primitives.len(), 2);
+        assert!(scene.primitive(e1).is_none());
+        assert_eq!(scene.primitive(e2).unwrap().desc.render_layer_mask, 2);
+        assert_eq!(scene.primitive(e3).unwrap().desc.render_layer_mask, 4);
+        assert_eq!(scene.primitive(e3).unwrap().world_center, [20.0, 2.0, -3.0]);
     }
 }

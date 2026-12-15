@@ -435,6 +435,19 @@ pub struct MeshRendererToml {
     /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflection_plane: Option<[f32; 4]>,
+    #[serde(
+        default = "default_render_layer_mask",
+        skip_serializing_if = "is_default_render_layer_mask"
+    )]
+    pub render_layer_mask: u32,
+}
+
+fn default_render_layer_mask() -> u32 {
+    falx_runtime::fileloader::cooked::DEFAULT_RENDER_LAYER_MASK
+}
+
+fn is_default_render_layer_mask(mask: &u32) -> bool {
+    *mask == falx_runtime::fileloader::cooked::DEFAULT_RENDER_LAYER_MASK
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -584,6 +597,7 @@ impl SceneToml {
                         receive_shadow: mr.receive_shadow,
                         lightmap: mr.lightmap,
                         reflection_plane: mr.reflection_plane,
+                        render_layer_mask: mr.render_layer_mask,
                     }),
                     light: e.light.as_ref().map(|l| LightData {
                         kind: l.kind,
@@ -653,6 +667,7 @@ impl SceneToml {
                         receive_shadow: mr.receive_shadow,
                         lightmap: mr.lightmap,
                         reflection_plane: mr.reflection_plane,
+                        render_layer_mask: mr.render_layer_mask,
                     }),
                     light: e.light.as_ref().map(|l| LightToml {
                         kind: l.kind,

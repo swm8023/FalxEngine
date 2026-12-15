@@ -13,14 +13,16 @@ pub mod pbr;
 #[path = "pipeline/pipeline.rs"]
 pub mod pipeline;
 mod post_process;
+#[path = "scene_draw/scene_draw.rs"]
+pub mod scene_draw;
 pub mod sync;
 pub mod skinning;
 
 pub use frame::{Frame, RenderTarget, TargetKind};
 pub use post_process::{ExposureMode, PostProcessSettings};
 pub use sync::{
-    EnvironmentProxyDesc, LightProxy, MeshProxy, MeshProxyDesc, RenderCamera, RenderScene,
-    RenderStateDelta, SceneDelta, TransformDelta, extract_world_delta,
+    EnvironmentProxyDesc, LightProxy, MeshProxyDesc, RenderCamera, RenderScene, RenderStateDelta,
+    SceneDelta, ScenePrimitive, TransformDelta, compute_world_aabb, extract_world_delta,
 };
 
 #[derive(Clone)]
@@ -73,20 +75,24 @@ pub fn render_frame(
             let objects = {
                 crate::profile_scope!(crate::profiler::MODULE_CPU, "Render::CullingAndCollect", number);
                 scene
-                    .meshes
+                    .primitives
                     .iter()
-                    .filter(|(_, proxy)| proxy.desc.visible)
-                    .map(|(entity, proxy)| pbr::PbrDrawItem {
-                        skin: proxy.desc.skin.clone(),
-                        object_key: (u64::from(entity.generation) << 32) | u64::from(entity.index),
-                        model: proxy.model,
-                        normal_to_world: proxy.normal_to_world,
-                        mesh: proxy.desc.mesh,
-                        materials: proxy.desc.materials.clone(),
-                        cast_shadow: proxy.desc.cast_shadow,
-                        receive_shadow: proxy.desc.receive_shadow,
-                        lightmap: proxy.desc.lightmap,
-                        reflection_plane: proxy.desc.reflection_plane,
+                    .filter(|prim| prim.desc.visible)
+                    .map(|prim| pbr::PbrDrawItem {
+                        skin: prim.desc.skin.clone(),
+                        object_key: prim.object_key,
+                        model: prim.model,
+                        normal_to_world: prim.normal_to_world,
+                        mesh: prim.desc.mesh,
+                        materials: prim.desc.materials.clone(),
+                        cast_shadow: prim.desc.cast_shadow,
+                        receive_shadow: prim.desc.receive_shadow,
+                        lightmap: prim.desc.lightmap,
+                        reflection_plane: prim.desc.reflection_plane,
+                        render_layer_mask: prim.desc.render_layer_mask,
+                        world_center: prim.world_center,
+                        world_extent: prim.world_extent,
+                        bounds_valid: prim.bounds_valid,
                     })
                     .collect()
             };

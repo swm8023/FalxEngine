@@ -378,6 +378,7 @@ impl Editor {
                         receive_shadow: true,
                         lightmap: None,
                         reflection_plane: None,
+                        render_layer_mask: 1,
                     });
                 }
                 "plane" => {
@@ -391,6 +392,7 @@ impl Editor {
                         receive_shadow: true,
                         lightmap: None,
                         reflection_plane: None,
+                        render_layer_mask: 1,
                     });
                 }
                 "sphere" => {
@@ -402,6 +404,7 @@ impl Editor {
                         receive_shadow: true,
                         lightmap: None,
                         reflection_plane: None,
+                        render_layer_mask: 1,
                     });
                 }
                 "mesh" => {
@@ -426,6 +429,7 @@ impl Editor {
                         receive_shadow: true,
                         lightmap: None,
                         reflection_plane: None,
+                        render_layer_mask: 1,
                     });
                 }
                 "directional_light" => {
