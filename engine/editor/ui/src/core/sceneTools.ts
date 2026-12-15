@@ -156,6 +156,8 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     !immersive() &&
     editor().activeTabId === "scene" &&
     editor().ready;
+  let hoverVersion = 0;
+  let clickVersion = 0;
   const query = (p: Point) => {
     if (!tools().clean) for (const [id, m] of markers) if (distance(p, m) <= 11) return id;
     return bridge.pick!((p[0] * 2) / canvas.clientWidth - 1, 1 - (p[1] * 2) / canvas.clientHeight, aspect());
@@ -210,9 +212,15 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     const fly = useViewState.getState().flying;
     if (!fly && pointer && !drag && now - lastPick >= 55) {
       const next = query(pointer);
-      if (hover !== next) {
-        hover = next;
-        changed = true;
+      const version = ++hoverVersion;
+      if (typeof next === "number") {
+        if (hover !== next) { hover = next; changed = true; }
+      } else {
+        void next.then((id) => {
+          if (signal.aborted || version !== hoverVersion || w !== canvas.clientWidth ||
+              h !== canvas.clientHeight || !active() || drag) return;
+          if (hover !== id) { hover = id; refresh(); }
+        }).catch(report);
       }
       pointer = null;
       lastPick = now;
@@ -325,6 +333,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     (e) => {
       if (!active() || e.button !== 0 || e.altKey || e.pointerType !== "mouse" || e.buttons !== 1) return;
       const p = point(e);
+      ++clickVersion;
       start = p;
       const h = hit(gizmo, p, tools().tool);
       if (!h || !gizmo || !selected || tools().clean) return;
@@ -384,8 +393,18 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
         finish(true);
         return;
       }
-      if (start && active() && e.button === 0 && distance(start, point(e)) <= 4)
-        editor().selectEntity(query(point(e)) || null);
+      if (start && active() && e.button === 0 && distance(start, point(e)) <= 4) {
+        const next = query(point(e));
+        if (typeof next === "number") editor().selectEntity(next || null);
+        else {
+          const version = ++clickVersion, width = canvas.clientWidth, height = canvas.clientHeight;
+          const scene = editor().snapshot.activeScene;
+          void next.then((id) => {
+            if (!signal.aborted && active() && version === clickVersion && scene === editor().snapshot.activeScene &&
+                width === canvas.clientWidth && height === canvas.clientHeight) editor().selectEntity(id || null);
+          }).catch(report);
+        }
+      }
       start = null;
     },
     { signal }
@@ -395,6 +414,7 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
     () => {
       start = null;
       pointer = null;
+      ++hoverVersion;
       hover = 0;
       handle = null;
       canvas.style.cursor = "";

@@ -34,6 +34,13 @@ test("analysis windows keep a single session and return to their original docks"
   await page.waitForSelector("#profiler-sidebar-panel");
   const filter = '#profiler-panel input[placeholder*="Scope"]';
   await page.fill(filter, "testScope");
+  const remote = process.env.FALX_TEST_PROFILER_PORT;
+  if (remote) {
+    await page.selectOption("#profiler-source-select", "remote");
+    await page.fill("#profiler-remote-host", "127.0.0.1");
+    await page.fill("#profiler-remote-port", remote);
+    await page.click("#profiler-connect-btn");
+  }
   await page.click("#profiler-start-btn");
   await page.waitForSelector("#profiler-stop-btn:enabled");
   assert.equal(await page.locator("#btn-bottom-popout").count(), 1);
@@ -44,6 +51,10 @@ test("analysis windows keep a single session and return to their original docks"
   await page.evaluate(() => { window.open = window.originalOpen; });
   await page.click("#profiler-record-btn");
   await page.waitForSelector("#profiler-record-btn.recording");
+  await page.waitForSelector("#profiler-save-btn:enabled");
+  const before = await page.evaluate(() => Number(document.querySelector("#profiler-panel").innerText.match(/帧: (\d+)/)?.[1]));
+  assert.ok(before > 0);
+  const workerCount = workers.size;
   const prof = await pop();
   await prof.waitForSelector("#profiler-sidebar-panel");
   assert.equal(await prof.inputValue(filter), "testScope");
@@ -60,6 +71,8 @@ test("analysis windows keep a single session and return to their original docks"
   assert.equal(await graph.innerText(".rg-metrics-strip .rg-pill:first-child"), frozen);
   assert.equal(await graph.inputValue(".rg-search-input"), "shadow");
   await graph.fill(".rg-search-input", "post");
+  await prof.waitForFunction(n => Number(document.querySelector("#profiler-panel").innerText.match(/帧: (\d+)/)?.[1]) > n, before);
+  assert.equal(await prof.inputValue("#profiler-source-select"), remote ? "remote" : "local");
   await prof.click("[data-redock]");
   await page.waitForSelector("#profiler-stop-btn:enabled");
   await page.waitForSelector("#profiler-sidebar-panel");
@@ -71,7 +84,7 @@ test("analysis windows keep a single session and return to their original docks"
   const confirm = page.locator("#profiler-confirm-overwrite");
   if (await confirm.isVisible()) await confirm.click();
   await page.waitForSelector("#profiler-playback-bar");
-  assert.ok(workers.size <= 2, "window moves must not start new workers");
+  assert.equal(workers.size, workerCount, "window moves must not start new workers");
   await graph.close();
   await page.waitForSelector(".rg-search-input");
   assert.equal(await page.inputValue(".rg-search-input"), "post");

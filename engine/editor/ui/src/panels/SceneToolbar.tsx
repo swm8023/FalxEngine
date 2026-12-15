@@ -1,4 +1,6 @@
 import React, { useRef } from "react";
+import { nativeStatus, prepareToLeave, renderDocCommand, sendHost } from "@/core/nativeEngine";
+import { useConsoleStore } from "@/core/consoleStore";
 import { useEditorStore } from "@/core/editorStore";
 import { useViewState } from "@/core/navigation";
 import { useViewportTools, tools, views } from "@/core/viewportTools";
@@ -34,6 +36,48 @@ function Glyph({ name }: { name: Glyph }) {
 const set = useViewportTools.setState;
 const glyphs: Glyph[] = ["select", "move", "rotate", "scale"];
 const key = "QWER";
+
+function RenderDocTools() {
+  const [busy, setBusy] = React.useState(false);
+  const ready = useEditorStore((s) => s.ready);
+  const status = nativeStatus();
+  if (!status || !ready) return null;
+  const log = useConsoleStore.getState().push;
+  async function restart(enabled: boolean) {
+    if (enabled && !status?.installed) {
+      log("未找到 RenderDoc，请安装到 Program Files/RenderDoc 后重试", "warn");
+      return;
+    }
+    if (!window.confirm(enabled
+      ? "启用 RenderDoc 并重启编辑器？重启后需要重新定位画面，再点击一次抓帧。"
+      : "关闭 RenderDoc 并重启编辑器？")) return;
+    if (await prepareToLeave("重启")) sendHost("restart", { enabled });
+  }
+  async function action(op: "capture" | "recent" | "folder") {
+    if (busy) return;
+    if (op === "capture" && !status?.renderdoc) return restart(true);
+    setBusy(true);
+    try {
+      const path = await renderDocCommand(op);
+      if (path) log("RenderDoc 已保存 " + path);
+    } catch (err) {
+      log("RenderDoc · " + (err as Error).message, "error");
+    } finally { setBusy(false); }
+  }
+  return <div className="vt-renderdoc">
+    <button type="button" id="vt-capture" disabled={busy}
+      data-tip={status.renderdoc ? "RenderDoc 抓取场景帧" : "启用 RenderDoc 并重启"}
+      aria-label="RenderDoc 抓帧" onClick={() => void action("capture")}>
+      <svg className="vt-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h5l2-3h4l2 3h5v14H3z M16 13a4 4 0 1 1-8 0 4 4 0 0 1 8 0"/></svg>
+      {busy ? "抓帧中" : "抓帧"}
+    </button>
+    <ToolMenu id="vt-renderdoc-options" label="RenderDoc 选项" icon="down" active={status.renderdoc}>
+      {status.preference && <button disabled={busy} onClick={() => void restart(false)}>关闭并重启</button>}
+      <button disabled={busy} onClick={() => void action("recent")}>打开最近抓帧</button>
+      <button disabled={busy} onClick={() => void action("folder")}>打开抓帧目录</button>
+    </ToolMenu>
+  </div>;
+}
 
 export function ToolMenu({
   id,
@@ -239,6 +283,7 @@ export function SceneToolbar({
           <NavigationSettings onReset={reset} />
         </div>
         <div className="vt-gap" />
+        <RenderDocTools />
         <ToolMenu
           id="vt-projection"
           label="投影与标准视图"

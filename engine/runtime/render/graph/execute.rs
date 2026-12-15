@@ -615,6 +615,12 @@ impl<'a, Env> RenderGraph<'a, Env> {
                     });
                     for &member_pid in group_pids {
                         if let Some(exec_fn) = self.passes[member_pid as usize].execute_fn.take() {
+                            #[cfg(feature = "native-editor")]
+                            {
+                                let pass = &self.passes[member_pid as usize];
+                                let scope = self.cache.scopes.get(pass.scope_id as usize).map(|s| s.name.as_str()).unwrap_or("");
+                                rp.begin_group(format!("{scope}/{}", pass.name));
+                            }
                             let mut ctx = PassContext {
                                 device,
                                 resources: RgPassResources {
@@ -633,6 +639,8 @@ impl<'a, Env> RenderGraph<'a, Env> {
                                 env,
                             };
                             exec_fn(&mut ctx)?;
+                            #[cfg(feature = "native-editor")]
+                            rp.end_group();
                         }
                     }
                     drop(rp);

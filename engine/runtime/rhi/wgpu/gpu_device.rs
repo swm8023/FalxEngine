@@ -1521,6 +1521,10 @@ impl WgpuDevice {
         });
         for command in commands {
             match command {
+                #[cfg(feature = "native-editor")]
+                gpu::RenderCommand::BeginGroup(name) => pass.push_debug_group(name),
+                #[cfg(feature = "native-editor")]
+                gpu::RenderCommand::EndGroup => pass.pop_debug_group(),
                 gpu::RenderCommand::Pipeline(pipeline) => {
                     let gp = pipeline.get::<GraphicsPipeline>(self.id)?;
                     #[cfg(feature = "profiler")]

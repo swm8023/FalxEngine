@@ -2,6 +2,7 @@
 use super::{AssetUid, CameraPose, EDITOR, Error, Result, Vec3, WORLD_MAIN, runtime};
 use falx_runtime::foundation::math::Mat4;
 use std::cell::Cell;
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;
 
 #[derive(Clone, Copy)]
@@ -60,12 +61,12 @@ pub(super) fn view_projection(pose: CameraPose, aspect: f32) -> Mat4 {
         .view_projection()
 }
 
-#[wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn editor_ortho_height() -> f32 {
     VIEW.get().map_or(0., |v| v.height)
 }
 
-#[wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn editor_projection_axis() -> i32 {
     VIEW.get().map_or(0, |v| v.axis)
 }
@@ -84,7 +85,7 @@ fn direction(axis: i32) -> Result<Vec3> {
 
 /// Axis 0 restores the pre-switch perspective. Height 0 keeps the scale at
 /// the pivot, matching the perspective frustum on the first switch.
-#[wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn editor_projection(axis: i32, height: f32) -> i32 {
     runtime::result(runtime::with(|s| {
         if s.app.active_world != Some(WORLD_MAIN) {

@@ -104,6 +104,19 @@ impl Editor {
         self.saved_hashes = self.project.authoring_hashes();
     }
 
+    // A response acknowledges the bytes submitted at the start of a save.
+    // Edits made during the round trip must still compare against that version.
+    pub fn acknowledge_batch(&mut self, versions: BTreeMap<String, String>, deleted: Vec<String>) {
+        for (path, digest) in versions {
+            if digest.len() == 64 && digest.bytes().all(|v| v.is_ascii_hexdigit()) {
+                self.saved_hashes.insert(path, digest[..32].to_owned());
+            }
+        }
+        for path in deleted {
+            self.saved_hashes.remove(&path);
+        }
+    }
+
     pub fn acknowledge_file(&mut self, path: &str) {
         if let Some(hash) = self.project.file_hash(path) {
             self.saved_hashes.insert(path.to_owned(), hash.to_owned());
@@ -1031,6 +1044,21 @@ mod tests {
     use super::*;
     use falx_build::import_gltf::{build_sample_glb, builtin_cube_mesh};
     use falx_runtime::fileloader::cooked::CookedPixelFormat;
+
+    #[test]
+    fn late_save_does_not_acknowledge_newer_edits_or_undo() {
+        let mut editor = Editor::new(DirectoryProject::new("Save"));
+        editor.acknowledge_save();
+        let path = "settings/views.json";
+        editor.project.set_file(path.into(), b"second".to_vec());
+        let digest = falx_runtime::foundation::binary::hex_encode(
+            &falx_runtime::foundation::binary::sha256(b"first")
+        );
+        editor.acknowledge_batch(BTreeMap::from([(path.to_owned(), digest)]), vec![]);
+        assert!(editor.dirty());
+        editor.project.set_file(path.into(), b"first".to_vec());
+        assert!(!editor.dirty());
+    }
 
     #[test]
     fn secondary_camera_edits_are_targeted_and_undo_in_one_step() {

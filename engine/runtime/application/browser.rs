@@ -1,37 +1,41 @@
 use super::Application;
+#[cfg(target_arch = "wasm32")]
+use crate::{fileloader::{mount::{CacheDirectoryMount, CookedAssetSource}, streamer::{AsyncAssetStreamer, LoadAllAsyncPolicy}}, render::graphics::{verify_compute, verify_textures}, foundation::log};
+#[cfg(target_arch = "wasm32")]
+use std::task::{Context, Poll, Waker};
 use crate::fileloader::{
     cooked::{CookedAsset, SceneAsset, TEXTURE_MAGIC, TextureAssetRef},
-    mount::{CacheDirectoryMount, CookedAssetSource},
     shader::ShaderLibrary,
-    streamer::{AsyncAssetStreamer, LoadAllAsyncPolicy},
     uid::{AssetUid, ResourceKind},
 };
+#[cfg(target_arch = "wasm32")]
 use crate::filesystem::HttpFileSystem;
-use crate::foundation::{Error, Result, WorldId, log};
+use crate::foundation::{Error, Result, WorldId};
 use crate::render::{
-    graphics::{verify_compute, verify_textures},
     pbr::{PbrRenderer, PbrShaders},
 };
+#[cfg(target_arch = "wasm32")]
 use crate::rhi::gfx::ShaderCode;
 use crate::rhi::gpu;
 use crate::wgpu_backend::WgpuDevice;
+#[cfg(target_arch = "wasm32")]
 use serde::Deserialize;
-use std::{
-    cell::RefCell,
-    future::Future,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll, Waker},
-};
+use std::{cell::RefCell, sync::Arc};
+#[cfg(target_arch = "wasm32")]
+use std::{future::Future, pin::Pin};
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsValue;
+#[cfg(target_arch = "wasm32")]
 use web_sys::HtmlCanvasElement;
 
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = performance, js_name = now)]
     fn performance_now() -> f64;
 }
 
+#[cfg(target_arch = "wasm32")]
 #[derive(Deserialize)]
 struct WebBootManifest {
     entry_scene: String,
@@ -41,12 +45,15 @@ struct WebBootManifest {
     shadow_map_size: Option<u32>,
 }
 
+#[cfg(target_arch = "wasm32")]
 fn default_platform() -> String {
     "web".to_owned()
 }
 
+#[cfg(target_arch = "wasm32")]
 type AssetFetchJob = Pin<Box<dyn Future<Output = Result<CookedAsset>>>>;
 
+#[cfg(target_arch = "wasm32")]
 struct StreamSession {
     source: Arc<CacheDirectoryMount<HttpFileSystem>>,
     streamer: AsyncAssetStreamer<LoadAllAsyncPolicy>,
@@ -65,6 +72,7 @@ pub struct BrowserState {
     pub width: u32,
     pub height: u32,
     pub status: i32,
+    #[cfg(target_arch = "wasm32")]
     stream: Option<StreamSession>,
     device: Option<WgpuDevice>,
     pbr: PbrRenderer,
@@ -87,6 +95,7 @@ impl Default for BrowserState {
             width: 1,
             height: 1,
             status: 0,
+            #[cfg(target_arch = "wasm32")]
             stream: None,
             device: None,
             pbr,
@@ -98,8 +107,37 @@ impl Default for BrowserState {
     }
 }
 
+#[cfg(all(windows, feature = "native-editor"))]
+fn performance_now() -> f64 {
+    use std::time::Instant;
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+}
+
+fn render_shaders(library: &ShaderLibrary) -> PbrShaders<'_> {
+    #[cfg(target_arch = "wasm32")]
+    { PbrShaders::web(library) }
+    #[cfg(all(windows, feature = "native-editor"))]
+    // Native libraries are installed only by install_native_library after
+    // authenticity, layout version and target checks by the Windows host.
+    unsafe { PbrShaders::embedded_native(library) }
+}
+
+#[cfg(all(windows, feature = "native-editor"))]
+pub fn attach_device(device: WgpuDevice) {
+    with(|s| s.device = Some(device));
+}
+
+/// # Safety
+/// The caller must authenticate the Falx builder and verify the native target
+/// and the runtime layout contract before installing compiled shader artifacts.
+#[cfg(all(windows, feature = "native-editor"))]
+pub unsafe fn install_native_library(library: ShaderLibrary) {
+    with(|s| s.set_shaders(library));
+}
+
 impl BrowserState {
-    pub fn set_shaders(&mut self, shaders: ShaderLibrary) {
+    fn set_shaders(&mut self, shaders: ShaderLibrary) {
         self.pbr_shaders = shaders;
         self.pbr.reset_shaders();
     }
@@ -107,13 +145,14 @@ impl BrowserState {
     /// Check the program before replacing the working static preview world.
     pub fn warm_skinning(&mut self) -> Result<()> {
         let device = self.device.as_ref().ok_or_else(|| Error("WebGPU unavailable".into()))?;
-        self.pbr.warm_skinning(device, PbrShaders::web(&self.pbr_shaders))
+        self.pbr.warm_skinning(device, render_shaders(&self.pbr_shaders))
     }
 
     pub fn pso_warm(&self) -> bool {
         self.pbr.last_frame_prewarmed()
     }
 
+    #[cfg(target_arch = "wasm32")]
     pub fn pending_assets(&self) -> u32 {
         match &self.stream {
             Some(stream) => stream.streamer.progress().pending() as u32,
@@ -121,6 +160,7 @@ impl BrowserState {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
     pub fn assets_settled(&self) -> bool {
         match &self.stream {
             Some(stream) => stream.entry_scene_loaded && stream.streamer.progress().is_settled(),
@@ -128,6 +168,7 @@ impl BrowserState {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
     fn spawn_stream_jobs(stream: &mut StreamSession) {
         for (generation, uid) in stream.streamer.next_batch() {
             let source = Arc::clone(&stream.source);
@@ -136,6 +177,7 @@ impl BrowserState {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
     fn pump_stream(&mut self) -> Result<()> {
         let Some(mut stream) = self.stream.take() else {
             return Ok(());
@@ -216,6 +258,7 @@ pub fn with<T>(f: impl FnOnce(&mut BrowserState) -> T) -> T {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
 
+#[cfg(target_arch = "wasm32")]
 pub async fn init(
     canvas: HtmlCanvasElement,
     _shader: String,
@@ -322,6 +365,16 @@ pub fn output(bytes: Vec<u8>) {
     with(|s| s.output = bytes);
 }
 
+#[cfg(all(windows, feature = "native-editor"))]
+pub fn scene_capture_device() -> Option<*mut std::ffi::c_void> {
+    with(|s| {
+        if s.app.active_world != Some(WorldId(1)) || s.frames == 0 {
+            return None;
+        }
+        s.device.as_ref()?.capture_device()
+    })
+}
+
 pub fn gpu_ready() -> bool {
     with(|s| s.device.is_some())
 }
@@ -341,7 +394,8 @@ pub fn reset_and_preview_scene(
         s.app = app;
         s.pbr = PbrRenderer::default();
         s.pbr.set_release_cpu_textures_after_upload(true);
-        s.stream = None;
+        #[cfg(target_arch = "wasm32")]
+        { s.stream = None; }
         s.status = 2;
         s.error.clear();
         #[cfg(feature = "profiler")]
@@ -357,17 +411,14 @@ pub fn preview_scene(
     world_id: WorldId,
     scene: &SceneAsset,
     assets: &[(AssetUid, Arc<CookedAsset>)],
-    shaders: Option<ShaderLibrary>,
 ) -> Result<()> {
     with(|s| {
         s.app.assets.load_cooked_batch(assets);
         s.app
             .load_world_in_slot(world_id, scene, s.width, s.height)?;
         s.app.set_active_world(world_id)?;
-        if let Some(lib) = shaders {
-            s.set_shaders(lib);
-        }
-        s.stream = None;
+        #[cfg(target_arch = "wasm32")]
+        { s.stream = None; }
         s.status = 2;
         s.error.clear();
         #[cfg(feature = "profiler")]
@@ -429,6 +480,7 @@ pub fn update_transform(
 
 /// Starts unified UID-addressed async asset streaming over `/.falx/cache/<platform>/<uid>.fcook`
 /// driven by `boot.json` in `input()`.
+#[cfg(target_arch = "wasm32")]
 pub fn request(mount: u32, _local: u32) -> Result<()> {
     let raw = input();
     let boot: WebBootManifest = serde_json::from_slice(&raw)
@@ -479,6 +531,7 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
         s.height = height.clamp(1, 8192);
         {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "AssetStream::Pump", frame_num_hint);
+            #[cfg(target_arch = "wasm32")]
             s.pump_stream()?;
         }
         s.app.resize(s.width, s.height);
@@ -500,7 +553,7 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
         #[cfg(feature = "profiler")]
         let mut drawn = false;
         if !frame.pbr_passes.is_empty() {
-            let shaders = PbrShaders::web(&s.pbr_shaders);
+            let shaders = render_shaders(&s.pbr_shaders);
             if s.pbr.draw(device, shaders, &frame)? {
                 s.frames = s.frames.saturating_add(1);
                 #[cfg(feature = "profiler")]
@@ -565,6 +618,7 @@ pub fn orbit(yaw: f32, pitch: f32, distance: f32) -> Result<()> {
     })
 }
 
+#[cfg(target_arch = "wasm32")]
 pub fn load_web_shaders(bytes: &[u8]) -> Result<()> {
     let lib = ShaderLibrary::decode(bytes)?;
     with(|s| {

@@ -10,7 +10,7 @@ use crate::scene::{AssetStore, Camera, LocalTransform, World};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-#[cfg(all(target_arch = "wasm32", feature = "wgpu-backend"))]
+#[cfg(any(all(target_arch = "wasm32", feature = "wgpu-backend"), all(windows, feature = "native-editor")))]
 pub mod browser;
 
 pub struct Application {

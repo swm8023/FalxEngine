@@ -3,11 +3,11 @@ pub mod asset_ops;
 pub mod project;
 #[path = "service/editor_service.rs"]
 pub mod service;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, target_arch = "wasm32", all(windows, feature = "native-editor")))]
 mod viewport;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", all(windows, feature = "native-editor")))]
 #[path = "web/editor_web.rs"]
-mod web;
+pub mod session;
 
 pub use project::DirectoryProject;
 pub use service::Editor;

@@ -20,7 +20,7 @@ export interface ExportBuildOptions {
 }
 
 export interface EngineBridge {
-  readonly mode: "wasm" | "mock";
+  readonly mode: "wasm" | "mock" | "native";
   readonly backendLabel: string;
   readonly storageLabel: string;
   readonly isReadOnly: boolean;
@@ -45,7 +45,7 @@ export interface EngineBridge {
   previewCamera?(pose: ViewPose, cut: boolean): void;
   focusEntity?(id: number, aspect: number): void;
   setProjection?(axis: number, height?: number): void;
-  pick?(x: number, y: number, aspect: number): number;
+  pick?(x: number, y: number, aspect: number): number | Promise<number>;
   geometry?(id: number, aspect: number): Float32Array;
   outline?(id: number, aspect: number, width: number, height: number): Float32Array;
   setPostProcess(value: PostProcessSettings, commit: boolean): void;
