@@ -1,4 +1,8 @@
-import type { EngineBridge } from "./engineBridge";
+import type { EngineBridge, ExportBuildOptions } from "./engineBridge";
+import {
+  decodeHudBinary,
+  type HudFrameStats,
+} from "@/panels/profiler/profilerBinary";
 import {
   EMPTY_STREAM_PROGRESS,
   ProjectClient,
@@ -148,13 +152,24 @@ export class WasmEngineBridge implements EngineBridge {
     this.reqClient().downloadZip();
   }
 
-  async exportTarget(target: ExportPlatform): Promise<void> {
+  async exportTarget(target: ExportPlatform, options?: ExportBuildOptions): Promise<void> {
     const engine = this.reqEngine();
     const ext = target === "android" ? "apk" : "zip";
-    useConsoleStore.getState().push(`正在导出 ${target.toUpperCase()}…`, "info");
-    const response = await fetch(`/api/export/${target}`, {
+    const profLabel = options?.profiler ? " (含 Profiler)" : "";
+    useConsoleStore.getState().push(`正在导出 ${target.toUpperCase()}${profLabel}…`, "info");
+    const params = new URLSearchParams();
+    if (options?.profiler) {
+      params.set("profiler", "1");
+      if (options.profilerPort) params.set("profilerPort", String(options.profilerPort));
+    }
+    const qs = params.toString();
+    const response = await fetch(`/api/export/${target}${qs ? `?${qs}` : ""}`, {
       method: "POST",
       credentials: "same-origin",
+      headers: options?.profiler ? { "Content-Type": "application/json" } : undefined,
+      body: options?.profiler
+        ? JSON.stringify({ profiler: true, profilerPort: options.profilerPort })
+        : undefined,
     });
     if (!response.ok) {
       throw new Error((await response.text()) || `导出失败 HTTP ${response.status}`);
@@ -162,7 +177,7 @@ export class WasmEngineBridge implements EngineBridge {
     const blob = await response.blob();
     const name = (engine.state().name || "game").replace(/[^\w.-]+/g, "_");
     triggerDownload(blob, `${name}-${target}.${ext}`, blob.type || "application/octet-stream");
-    useConsoleStore.getState().push(`导出 ${target.toUpperCase()} 完成`, "info");
+    useConsoleStore.getState().push(`导出 ${target.toUpperCase()}${profLabel} 完成`, "info");
   }
 
   async compileProjectShaders(): Promise<boolean> {
@@ -431,5 +446,50 @@ export class WasmEngineBridge implements EngineBridge {
     const bytes = engine.output();
     if (bytes.byteLength === 0) return null;
     return decodeRenderGraphBinary(bytes);
+  }
+
+  readProfilerHudStats(): HudFrameStats | null {
+    const engine = this.engine;
+    if (!engine || typeof engine.exports.engine_profiler_hud !== "function") return null;
+    engine.call("engine_profiler_hud");
+    const bytes = engine.output();
+    if (bytes.byteLength === 0) return null;
+    return decodeHudBinary(bytes);
+  }
+
+  startLocalProfiler(categoryMaskLo: number, categoryMaskHi: number): number {
+    const engine = this.engine;
+    if (!engine || typeof engine.exports.engine_profiler_start !== "function") return 0;
+    return Number(engine.exports.engine_profiler_start(categoryMaskLo >>> 0, categoryMaskHi >>> 0));
+  }
+
+  stopLocalProfiler(): void {
+    const engine = this.engine;
+    if (!engine || typeof engine.exports.engine_profiler_stop !== "function") return;
+    engine.call("engine_profiler_stop");
+  }
+
+  setLocalProfilerCategories(categoryMaskLo: number, categoryMaskHi: number): void {
+    const engine = this.engine;
+    if (!engine || typeof engine.exports.engine_profiler_set_categories !== "function") return;
+    engine.exports.engine_profiler_set_categories(categoryMaskLo >>> 0, categoryMaskHi >>> 0);
+  }
+
+  drainLocalProfilerChunks(): ArrayBuffer {
+    const engine = this.engine;
+    if (!engine || typeof engine.exports.engine_profiler_drain !== "function") {
+      return new ArrayBuffer(0);
+    }
+    engine.call("engine_profiler_drain");
+    const bytes = engine.output();
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    return copy.buffer;
+  }
+
+  resetProfilerHud(): void {
+    const engine = this.engine;
+    if (!engine || typeof engine.exports.engine_profiler_reset_hud !== "function") return;
+    engine.call("engine_profiler_reset_hud");
   }
 }

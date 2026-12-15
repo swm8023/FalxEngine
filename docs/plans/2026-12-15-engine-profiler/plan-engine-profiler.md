@@ -106,10 +106,10 @@
 
 **Acceptance:** 编辑器本地采集通过 Wasm 内存直通零拷贝 `ArrayBuffer` 交付 Worker，不走网络与后端；`profilerBinary.ts` 与 Rust `FLXPF001` 字节级 bit-exact 对齐并支持截断恢复与扩展块跳过；`profilerStoreCore.ts` 在 Worker 内完成有界环形淘汰、缺口记录、可视区裁剪、尖峰保留降采样、搜索匹配跳转、区间相交统计（调用次数、总耗时、均值、最大值、按直接子区间并集扣除的精确 Self Time）、Call Tree、Bottom-up 与 Hotspots；`profilerStorage.ts` 支持 `showSaveFilePicker` 直写本机 `.fprof`、Worker OPFS 自动回退、环形窗口保存与 `File.slice()` 按需分段回放。
 
-- [ ] **Step 1:** 编写 Node 自动化测试（`engine/editor/ui/src/panels/profiler/profilerCore.test.mjs`），用固定合成样本（含嵌套、递归、跨块字典、区间边界裁剪、数据缺口、合并 GPU Pass、自定义 Scope/Counter/Marker、截断文件与损坏头）断言二进制解析、环形淘汰、区间统计、Self Time、Call Tree、Bottom-up、Hotspots、搜索及分段读取结果。
-- [ ] **Step 2:** 实现 `editor_web.rs` 的 `editor_profiler_*` Wasm 导出、`wasmBridge.ts` / `mockBridge.ts` 桥接接口，以及 `profilerBinary.ts`、`profilerStoreCore.ts`、`profilerStorage.ts`、`profilerWorker.ts`。
-- [ ] **Step 3:** 运行 `node --test engine/editor/ui/src/panels/profiler/profilerCore.test.mjs` 与 `npm run editor:typecheck`，验证全部断言与类型检查通过。
-- [ ] **Step 4:** Git checkpoint via `git-workflow`; record commit hash + subject.
+- [x] **Step 1:** 编写 Node 自动化测试（`engine/editor/ui/src/panels/profiler/profilerCore.test.mjs`），用固定合成样本（含嵌套、递归、跨块字典、区间边界裁剪、数据缺口、合并 GPU Pass、自定义 Scope/Counter/Marker、截断文件与损坏头）断言二进制解析、环形淘汰、区间统计、Self Time、Call Tree、Bottom-up、Hotspots、搜索及分段读取结果。
+- [x] **Step 2:** 实现 `editor_web.rs` 的 `editor_profiler_*` Wasm 导出、`wasmBridge.ts` / `mockBridge.ts` 桥接接口，以及 `profilerBinary.ts`、`profilerStoreCore.ts`、`profilerStorage.ts`、`profilerWorker.ts`。
+- [x] **Step 3:** 运行 `node --test engine/editor/ui/src/panels/profiler/profilerCore.test.mjs` 与 `npm run editor:typecheck`，验证全部断言与类型检查通过。
+- [x] **Step 4:** Git checkpoint via `git-workflow`; record commit hash + subject.
 
 ---
 
