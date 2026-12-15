@@ -1,70 +1,11 @@
 import package::pbr_lighting::{map_coord, wrap_coord, map_filter, sample_map, direct_ggx, fresnel_schlick_roughness, schlick_weight, unit_vector};
+import package::scene_common::{
+    PunctualLight, View, Object, Material,
+    transform_world_position, transform_world_normal, transform_world_tangent, lightmap_uv_coord,
+};
 
 override USE_BASE_COLOR_TEXTURE: bool = false;
 override USE_ALPHA_MASK: bool = false;
-
-struct PunctualLight {
-    // xyz = world position, w = kind (1.0 = point, 2.0 = spot, 3.0 = rectangle)
-    pos_kind: vec4<f32>,
-    // xyz = world spot direction, w = range
-    dir_range: vec4<f32>,
-    // rgb = color * intensity, w = 1 + first shadow tile, zero when disabled
-    color_intensity: vec4<f32>,
-    // x = cos(inner), y = cos(outer), z = source radius in metres, w = baked diffuse fraction
-    cone_params: vec4<f32>,
-};
-
-struct View {
-    view_projection: mat4x4<f32>,
-    shadow_view_projection: mat4x4<f32>,
-    eye: vec4<f32>, // xyz = position, w = sample phase, fixed when TAA is off
-    light_direction: vec4<f32>,
-    light_color: vec4<f32>,
-    // x = punctual_count, y = shadow_enabled (0/1), z = shadow_bias, w = shadow_texel_size
-    shadow_params: vec4<f32>,
-    // xyz = ambient color * intensity, w = ibl_intensity
-    ibl_ambient: vec4<f32>,
-    // x = prefilter_max_mip, y = exposure, z = has_ibl (0/1), w = elapsed seconds
-    env_params: vec4<f32>,
-    lights: array<PunctualLight, 32>,
-    probe_position: vec4<f32>,
-    probe_min: vec4<f32>,
-    probe_max: vec4<f32>,
-    areas: array<vec4<f32>, 32>, // rect: half-axes, cube: tile size, near, scale, bias
-    reflection: vec4<f32>, // near, far, ray length, valid SSR strength
-    planar_plane: vec4<f32>,
-    planar_transform: vec4<f32>, // x: -1 capture (view sign, lens power, is lens), 0 off, >0 receiver crop
-};
-
-struct Object {
-    model: mat4x4<f32>,
-    normal_to_world: mat4x4<f32>,
-    lightmap_uv: vec4<f32>,
-    lighting: vec4<f32>, // HDR scale, receive_shadow, excluded lights (low/high 16 bits)
-};
-
-struct Material {
-    base_color: vec4<f32>,
-    emissive_factor: vec4<f32>,
-    metallic: f32,
-    roughness: f32,
-    normal_scale: f32,
-    occlusion_strength: f32,
-    alpha_cutoff: f32,
-    // bit 0 = base_color, bit 1 = normal, bit 2 = mr, bit 3 = occlusion, bit 4 = emissive
-    // bit 9 = occlusion shares the metallic-roughness image (packed ORM)
-    texture_flags: u32,
-    sheen: f32,
-    translucency: f32,
-    uv_transform: vec4<f32>,
-    // coat roughness, emission grid columns and rows, frames per second
-    layers: vec4<f32>,
-    detail: vec4<f32>, // tiling, base contrast, slope, roughness modulation
-    optics: vec4<f32>, // transmission, IOR, thickness (m), attenuation distance (m)
-    lens: vec4<f32>, // symmetric curvature radius (m), blue-red IOR difference
-    pbr_data: array<vec4<f32>, 6>,
-    map_uv: array<vec4<f32>, 36>,
-};
 
 struct VertexOutput {
     @invariant @builtin(position) clip_position: vec4<f32>,
@@ -78,30 +19,34 @@ struct VertexOutput {
     @location(7) extra_uv: vec4<f32>,
 };
 
+// @group(0): Pass / View (bound once per RenderPass)
 @group(0) @binding(0) var<uniform> view: View;
-@group(0) @binding(1) var<uniform> object: Object;
-@group(0) @binding(2) var<uniform> material: Material;
-@group(0) @binding(3) var base_color_texture: texture_2d<f32>;
-@group(0) @binding(4) var normal_texture: texture_2d<f32>;
-@group(0) @binding(5) var mr_texture: texture_2d<f32>;
-@group(0) @binding(6) var occlusion_texture: texture_2d<f32>;
-@group(0) @binding(7) var emissive_texture: texture_2d<f32>;
-@group(0) @binding(8) var base_color_sampler: sampler;
-@group(0) @binding(9) var shadow_map: texture_depth_2d;
-@group(0) @binding(10) var shadow_sampler: sampler_comparison;
-@group(0) @binding(11) var irradiance_map: texture_cube<f32>;
-@group(0) @binding(12) var prefilter_map: texture_cube<f32>;
-@group(0) @binding(13) var brdf_lut: texture_2d<f32>;
-@group(0) @binding(14) var ibl_sampler: sampler;
-@group(0) @binding(15) var screen_ao: texture_2d<f32>;
-@group(0) @binding(16) var lightmap: texture_2d<f32>;
-@group(0) @binding(17) var detail_texture: texture_2d<f32>;
-@group(0) @binding(18) var reflection_depth: texture_depth_2d;
-@group(0) @binding(19) var reflection_velocity: texture_2d<f32>;
-@group(0) @binding(20) var reflection_history: texture_2d<f32>;
-@group(0) @binding(21) var planar_color: texture_2d<f32>;
+@group(0) @binding(1) var shadow_map: texture_depth_2d;
+@group(0) @binding(2) var shadow_sampler: sampler_comparison;
+@group(0) @binding(3) var irradiance_map: texture_cube<f32>;
+@group(0) @binding(4) var prefilter_map: texture_cube<f32>;
+@group(0) @binding(5) var brdf_lut: texture_2d<f32>;
+@group(0) @binding(6) var ibl_sampler: sampler;
+@group(0) @binding(7) var screen_ao: texture_2d<f32>;
+@group(0) @binding(8) var reflection_depth: texture_depth_2d;
+@group(0) @binding(9) var reflection_velocity: texture_2d<f32>;
+@group(0) @binding(10) var reflection_history: texture_2d<f32>;
 
-@group(0) @binding(22) var<storage, read> layer_texels: array<u32>;
+// @group(1): Material (cached cross-frame per material asset version)
+@group(1) @binding(0) var<uniform> material: Material;
+@group(1) @binding(1) var base_color_texture: texture_2d<f32>;
+@group(1) @binding(2) var normal_texture: texture_2d<f32>;
+@group(1) @binding(3) var mr_texture: texture_2d<f32>;
+@group(1) @binding(4) var occlusion_texture: texture_2d<f32>;
+@group(1) @binding(5) var emissive_texture: texture_2d<f32>;
+@group(1) @binding(6) var detail_texture: texture_2d<f32>;
+@group(1) @binding(7) var base_color_sampler: sampler;
+@group(1) @binding(8) var<storage, read> layer_texels: array<u32>;
+
+// @group(2): Object (dynamic-offset ObjectUniformSlab + per-object lightmap & planar capture)
+@group(2) @binding(0) var<uniform> object: Object;
+@group(2) @binding(1) var lightmap: texture_2d<f32>;
+@group(2) @binding(2) var planar_color: texture_2d<f32>;
 
 fn slot_uv(input: VertexOutput, i:u32) -> vec2<f32> {
     let a=material.map_uv[2u*i];
@@ -174,19 +119,17 @@ fn vertex_main(
     @location(5) color: vec4<f32>,
     @location(6) extra: vec4<f32>,
 ) -> VertexOutput {
-    let world = object.model * vec4<f32>(position, 1.0);
+    let world = transform_world_position(object, position);
     var output: VertexOutput;
     output.clip_position = view.view_projection * world;
     output.world_position = world.xyz;
-    output.normal = (object.normal_to_world * vec4<f32>(normal, 0.0)).xyz;
-    let world_t = (object.model * vec4<f32>(tangent.xyz, 0.0)).xyz;
-    let parity = dot(cross(object.model[0].xyz, object.model[1].xyz), object.model[2].xyz);
-    output.tangent = vec4<f32>(world_t, select(-tangent.w, tangent.w, parity >= 0.0));
+    output.normal = transform_world_normal(object, normal);
+    output.tangent = transform_world_tangent(object, tangent);
     output.uv = uv;
     output.raw_uv1 = uv1;
     output.color = color;
     output.extra_uv = extra;
-    output.uv1 = clamp(uv1, vec2<f32>(0.0), vec2<f32>(1.0)) * object.lightmap_uv.xy + object.lightmap_uv.zw;
+    output.uv1 = lightmap_uv_coord(object, uv1);
     return output;
 }
 
@@ -667,8 +610,8 @@ fn plane_visibility(hit: PlanarHit, distance: f32) -> f32 {
 // at the reflected scene depth so contact detail doesn't swim with the grain.
 fn planar_reflection(p: vec3<f32>, n: vec3<f32>, r: vec3<f32>, roughness: f32) -> PlanarHit {
     let miss = PlanarHit(vec4<f32>(0.),vec4<f32>(1.),vec4<f32>(1.));
-    let tr = view.planar_transform;
-    let plane = view.planar_plane;
+    let tr = object.planar_receiver_transform;
+    let plane = object.planar_receiver_plane;
     let h = dot(vec4<f32>(p,1.),plane);
     if (material.optics.x > 0. || tr.x <= 0. || abs(h) > 0.009 || dot(n,plane.xyz) < 0.95) {
         return miss;
@@ -728,15 +671,15 @@ fn planar_reflection(p: vec3<f32>, n: vec3<f32>, r: vec3<f32>, roughness: f32) -
 fn optical_uv(point: vec3<f32>) -> vec2<f32> {
     let homogeneous = view.view_projection * vec4<f32>(point,1.);
     let projected = 0.5 + homogeneous.xy * (0.5 / max(1.e-5,homogeneous.w));
-    let q = projected * view.planar_transform.xy + view.planar_transform.zw;
+    let q = projected * object.planar_receiver_transform.xy + object.planar_receiver_transform.zw;
     return vec2<f32>(q.x,1.-q.y);
 }
 
 fn crown_ray(input: VertexOutput, normal: vec3<f32>, eye: vec3<f32>, tint: vec3<f32>,
              rough: f32, eta: f32, ray: vec3<f32>) -> vec3<f32> {
     let optics = material.optics;
-    let center = view.planar_plane.xyz;
-    let focal = view.planar_plane.w;
+    let center = object.planar_receiver_plane.xyz;
+    let focal = object.planar_receiver_plane.w;
     let radius = material.lens.x;
     let local_z = unit_vector(object.normal_to_world[2].xyz);
     let axis = select(-local_z,local_z,dot(local_z,eye) >= 0.);
@@ -785,7 +728,7 @@ fn transmitted_ray(input: VertexOutput, normal: vec3<f32>, eye: vec3<f32>,
                    tint: vec3<f32>, rough: f32, eta: f32) -> vec3<f32> {
     let optics = material.optics;
     let ray = refract(-eye, normal, 1.0 / eta);
-    if (material.lens.x > 0. && view.planar_transform.x > 0.) {
+    if (material.lens.x > 0. && object.planar_receiver_transform.x > 0.) {
         return crown_ray(input,normal,eye,tint,rough,eta,ray);
     }
     let path = volume_depth / max(-dot(ray,normal), 0.06);

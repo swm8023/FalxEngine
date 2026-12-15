@@ -130,10 +130,12 @@ binding = "material.missing_roughness"
     );
     let lit = fs::read_to_string(shader_dir.join("lit.wesl")).unwrap();
     let lighting = fs::read_to_string(shader_dir.join("pbr_lighting.wesl")).unwrap();
+    let common = fs::read_to_string(shader_dir.join("scene_common.wesl")).unwrap();
     let files = sources(&[
         ("custom.shader.toml", &manifest),
         ("lit.wesl", &lit),
         ("pbr_lighting.wesl", &lighting),
+        ("scene_common.wesl", &common),
     ]);
     let error = build_assets(
         workspace_root(),
@@ -234,6 +236,7 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
         .iter()
         .find(|b| b.name == "material")
         .unwrap();
+    assert_eq!(material.group, 1);
     assert_eq!(material.minimum_size, Some(816));
     assert!(
         material
@@ -242,14 +245,42 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
             .any(|f| f.name == "map_uv" && f.offset == 240)
     );
     assert!(variant.bindings.iter().any(|b| b.name == "layer_texels"
-        && b.binding == 22
+        && b.group == 1
+        && b.binding == 8
         && b.kind == BindingKind::Storage { read_only: true }));
-    for name in ["detail_texture", "lightmap", "screen_ao", "planar_color"] {
+    let object = variant
+        .bindings
+        .iter()
+        .find(|b| b.name == "object")
+        .unwrap();
+    assert_eq!(object.group, 2);
+    assert_eq!(object.binding, 0);
+    assert_eq!(object.minimum_size, Some(272));
+    for field in [
+        "previous_model",
+        "flags",
+        "planar_receiver_plane",
+        "planar_receiver_transform",
+    ] {
+        assert!(
+            object.fields.iter().any(|f| f.name == field),
+            "missing unified Object field {field}"
+        );
+    }
+    for (name, expected_group) in [
+        ("view", 0u32),
+        ("shadow_map", 0),
+        ("screen_ao", 0),
+        ("detail_texture", 1),
+        ("lightmap", 2),
+        ("planar_color", 2),
+    ] {
         assert!(
             variant
                 .bindings
                 .iter()
-                .any(|b| b.name == name && b.kind == BindingKind::Texture2D)
+                .any(|b| b.name == name && b.group == expected_group),
+            "expected {name} in @group({expected_group})"
         );
     }
     assert!(variant.stages[0].constants.is_empty());
@@ -422,4 +453,168 @@ fn post_processing_library(target: ShaderTarget) {
             assert_eq!(params.minimum_size, Some(720), "{role} uniform layout");
         }
     }
+}
+
+#[test]
+fn shadow_and_velocity_use_three_group_layout_without_per_draw_mask_uniform() {
+    let library = build_assets(
+        workspace_root(),
+        &Sources::new(),
+        &[
+            ShaderRequest::new("shadow.shader.toml"),
+            ShaderRequest::new("velocity.shader.toml"),
+        ],
+        ShaderTarget::Vulkan,
+    )
+    .unwrap();
+    let shadow_depth = library
+        .variants
+        .iter()
+        .find(|v| v.role == "shadow_depth")
+        .unwrap();
+    assert!(
+        shadow_depth
+            .bindings
+            .iter()
+            .any(|b| b.name == "shadow" && b.group == 0)
+    );
+    assert!(
+        shadow_depth
+            .bindings
+            .iter()
+            .any(|b| b.name == "object" && b.group == 2 && b.binding == 0)
+    );
+    assert!(!shadow_depth.bindings.iter().any(|b| b.group == 1));
+
+    let shadow_mask = library
+        .variants
+        .iter()
+        .find(|v| v.role == "shadow_mask")
+        .unwrap();
+    assert!(
+        shadow_mask
+            .bindings
+            .iter()
+            .any(|b| b.name == "surface" && b.group == 1)
+    );
+    assert!(
+        shadow_mask
+            .bindings
+            .iter()
+            .any(|b| b.name == "object" && b.group == 2 && b.binding == 0)
+    );
+
+    let velocity = library
+        .variants
+        .iter()
+        .find(|v| v.role == "velocity")
+        .unwrap();
+    assert!(
+        velocity
+            .bindings
+            .iter()
+            .any(|b| b.name == "geometry" && b.group == 0)
+    );
+    assert!(
+        velocity
+            .bindings
+            .iter()
+            .any(|b| b.name == "surface" && b.group == 1)
+    );
+    assert!(
+        velocity
+            .bindings
+            .iter()
+            .any(|b| b.name == "object" && b.group == 2 && b.binding == 0)
+    );
+    assert!(
+        !velocity.bindings.iter().any(|b| b.name == "mask"),
+        "velocity must read flags from Object/Surface instead of a per-draw mask uniform"
+    );
+}
+
+#[test]
+fn legacy_single_group_forward_shader_is_rejected_and_falx_scene_common_custom_shader_compiles() {
+    let manifest = r#"
+name = "Custom"
+source = "custom.wesl"
+[properties.base_color]
+type = "color"
+default = [1.0, 1.0, 1.0, 1.0]
+binding = "material.base_color"
+[properties.metallic]
+type = "float"
+default = 0.0
+binding = "material.metallic"
+[properties.roughness]
+type = "float"
+default = 0.5
+binding = "material.roughness"
+[passes.forward]
+role = "forward_opaque"
+vertex = "vs"
+fragment = "fs"
+cull = "back"
+depth_write = true
+"#;
+    let legacy_wesl = r#"
+struct View { view_projection: mat4x4<f32>, };
+struct Object { model: mat4x4<f32>, normal_to_world: mat4x4<f32>, };
+struct Material { base_color: vec4<f32>, metallic: f32, roughness: f32, };
+@group(0) @binding(0) var<uniform> view: View;
+@group(0) @binding(1) var<uniform> object: Object;
+@group(0) @binding(2) var<uniform> material: Material;
+@vertex fn vs(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return view.view_projection * (object.model * vec4<f32>(pos, 1.0));
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return material.base_color * (material.metallic + material.roughness);
+}
+"#;
+    let legacy_files = sources(&[("custom.shader.toml", manifest), ("custom.wesl", legacy_wesl)]);
+    let err = build_assets(
+        workspace_root(),
+        &legacy_files,
+        &[ShaderRequest::new("custom.shader.toml")],
+        ShaderTarget::Web,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("@group(1)") || err.contains("@group(2)") || err.contains("group"),
+        "expected clear group upgrade diagnostic, got: {err}"
+    );
+
+    let custom_manifest = format!(
+        "{manifest}\n[passes.shadow]\nrole = \"shadow_depth\"\nvertex = \"shadow_vs\"\ncull = \"back\"\ndepth_write = true\n"
+    );
+    let modern_wesl = r#"
+import falx::scene_common::{View, Object, Material, ShadowView, transform_world_position};
+@group(0) @binding(0) var<uniform> view: View;
+@group(0) @binding(0) var<uniform> shadow: ShadowView;
+@group(1) @binding(0) var<uniform> material: Material;
+@group(2) @binding(0) var<uniform> object: Object;
+@vertex fn vs(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return view.view_projection * transform_world_position(object, pos);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return material.base_color * (material.metallic + material.roughness);
+}
+@vertex fn shadow_vs(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return shadow.light_view_projection * transform_world_position(object, pos);
+}
+"#;
+    let modern_files = sources(&[
+        ("custom.shader.toml", &custom_manifest),
+        ("custom.wesl", modern_wesl),
+    ]);
+    let lib = build_assets(
+        workspace_root(),
+        &modern_files,
+        &[ShaderRequest::new("custom.shader.toml")],
+        ShaderTarget::Vulkan,
+    )
+    .unwrap();
+    assert!(lib.variants.iter().any(|v| v.role == "forward_opaque"));
+    assert!(lib.variants.iter().any(|v| v.role == "shadow_depth"));
 }
