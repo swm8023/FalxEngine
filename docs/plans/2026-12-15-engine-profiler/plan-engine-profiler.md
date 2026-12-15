@@ -129,10 +129,10 @@
 
 **Acceptance:** 场景视口右下角显示独立性能 HUD（默认简洁 CPU/GPU ms，可展开 Frame/Game/Render/RHI/GPU/Draw Calls/Triangles，不拦截视口操作，切资产预览隐藏，切场景/工程清零，面板关闭/看远端/回放时仍显示本地读数）；底部工作台新增与 RenderGraph 并列的 Profiler 面板，提供完整数据源切换、控制栏、类别过滤、顶部帧概览、Canvas 火焰图+同步 Counter 曲线+Marker 时间轴（平移/缩放/折叠/悬浮/选中/双击聚焦/框选/逐帧/搜索高亮）、下方 Details/Call Tree/Bottom-up/Hotspots/Statistics 分析页；导出菜单增加默认关闭的「启用 Profiler」选项、默认端口设置与局域网明文连接风险提示。
 
-- [ ] **Step 1:** 实现 `ViewportHud.tsx` 并挂载到 `ViewportStage.tsx` 右下角；实现 `ExportDialog.tsx` 并接入 `HeaderBar.tsx` 导出流程。
-- [ ] **Step 2:** 实现 `ProfilerPanel.tsx`、`ProfilerTimelineCanvas.tsx`、`ProfilerAnalysisTabs.tsx`、`profiler.css` 并在 `registerDefaultPanels.ts` 注册底部 `profiler` 面板。
-- [ ] **Step 3:** 运行 `npm run editor:typecheck` 与 `npm run editor:build`，验证前端编译零报错且构建产物生成完整。
-- [ ] **Step 4:** Git checkpoint via `git-workflow`; record commit hash + subject.
+- [x] **Step 1:** 实现 `ViewportHud.tsx` 并挂载到 `ViewportStage.tsx` 右下角；实现 `ExportDialog.tsx` 并接入 `HeaderBar.tsx` 导出流程。
+- [x] **Step 2:** 实现 `ProfilerPanel.tsx`、`ProfilerTimelineCanvas.tsx`、`ProfilerAnalysisTabs.tsx`、`profiler.css` 并在 `registerDefaultPanels.ts` 注册底部 `profiler` 面板。
+- [x] **Step 3:** 运行 `npm run editor:typecheck` 与 `npm run editor:build`，验证前端编译零报错且构建产物生成完整。
+- [x] **Step 4:** Git checkpoint via `git-workflow`; record commit hash + subject.
 
 ---
 

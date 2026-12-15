@@ -30,6 +30,7 @@ export type IconName =
   | "trash"
   | "circle"
   | "chart"
+  | "gauge"
   | "resetCam";
 
 interface IconProps {
@@ -231,6 +232,14 @@ export const Icon: React.FC<IconProps> = ({ name, size = "md", style, className 
           <>
             <rect x="3" y="3" width="18" height="18" rx="2" />
             <path d="M7 15l3-3 3 2 4-5" />
+          </>
+        );
+      case "gauge":
+        return (
+          <>
+            <path d="M12 14l4-4" />
+            <path d="M3.34 19a10 10 0 1 1 17.32 0" />
+            <circle cx="12" cy="14" r="1.5" />
           </>
         );
       case "resetCam":

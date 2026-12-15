@@ -3,6 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "@/core/editorStore";
 import { useStreamProgressStore } from "@/core/streamProgressStore";
 import { ViewportOverlay } from "./ViewportOverlay";
+import { ViewportHud } from "./ViewportHud";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { PreviewViews } from "./PreviewViews";
 import { SceneToolbar } from "./SceneToolbar";
@@ -238,6 +239,14 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
                 : "按住右键漫游　F 聚焦　G 辅助"
               : "拖动旋转视角 · 滚轮缩放 · 双击资源打开独立标签页"}</span>
           </div>
+
+          {ready && !bootError && activeTab.kind === "scene" && bridge && (
+            <ViewportHud
+              bridge={bridge}
+              projectEpoch={projectEpoch}
+              activeScene={snapshot.activeScene}
+            />
+          )}
         </div>
 
         {activeTab.kind === "texture" && <TextureEditorView key={projectEpoch + ":" + activeTab.uid} uid={activeTab.uid} />}

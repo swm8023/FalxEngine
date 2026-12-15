@@ -8,6 +8,7 @@ export interface DropdownEntry {
   divider?: boolean;
   danger?: boolean;
   disabled?: boolean;
+  custom?: React.ReactNode;
   onClick?: () => void;
 }
 
@@ -15,6 +16,7 @@ interface DropdownProps {
   triggerId?: string;
   triggerClassName?: string;
   triggerTitle?: string;
+  menuClassName?: string;
   triggerContent: React.ReactNode;
   items: DropdownEntry[];
 }
@@ -23,6 +25,7 @@ export const Dropdown: React.FC<DropdownProps> = ({
   triggerId,
   triggerClassName = "btn ghost",
   triggerTitle,
+  menuClassName,
   triggerContent,
   items,
 }) => {
@@ -76,7 +79,7 @@ export const Dropdown: React.FC<DropdownProps> = ({
       {open && (
         <div
           ref={menuRef}
-          className="popup-menu"
+          className={`popup-menu${menuClassName ? ` ${menuClassName}` : ""}`}
           style={{ left: pos.left, top: pos.top }}
           role="menu"
         >
@@ -86,6 +89,13 @@ export const Dropdown: React.FC<DropdownProps> = ({
               return (
                 <div key={`s-${idx}`} className="menu-section-label">
                   {item.section}
+                </div>
+              );
+            }
+            if (item.custom !== undefined) {
+              return (
+                <div key={item.id || `c-${idx}`} className="menu-custom">
+                  {item.custom}
                 </div>
               );
             }
