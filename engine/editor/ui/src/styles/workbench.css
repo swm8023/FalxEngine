@@ -921,3 +921,13 @@
 #model-clips button[aria-pressed=true], #joint-tree button[aria-pressed=true] { background: #224466; color: #deefff; }
 .motion-trs div { display: grid; grid-template-columns: 32px repeat(4,1fr); gap: 3px; font-size: 11px; padding-block: 2px; }
 .motion-trs code { text-align: right; color: #c4daf3; }
+
+body.tool-window { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+.tool-content { display: flex; flex: 1; min-height: 0; }
+.tool-content > .dock-body { min-width: 0; }
+.tool-content > aside { width: clamp(270px, 30%, 520px); border-left: 1px solid var(--border-default); }
+
+/* Keep only the 3D viewport transparent over the native swapchain. */
+html:has(body.native-editor), body.native-editor, .native-editor :is(#root,.app-shell,.workbench,.center-column,.editor-stage-wrap,.viewport-stage,.viewport-wrap,.viewport-canvas) {
+  background: transparent;
+}

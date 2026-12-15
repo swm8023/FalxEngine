@@ -9,6 +9,7 @@ path = "lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [features]
+native-editor = ["falx-runtime/native-editor", "profiler"]
 default = ["profiler"]
 profiler = ["falx-runtime/profiler"]
 

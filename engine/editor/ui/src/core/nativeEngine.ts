@@ -1,0 +1,232 @@
+import type { RuntimeHandle } from "./projectStorage";
+import { useConsoleStore } from "./consoleStore";
+import { useEditorStore } from "./editorStore";
+
+type WebView = EventTarget & { postMessage(message: unknown): void };
+const host = (window as Window & { chrome?: { webview?: WebView } }).chrome?.webview;
+export const isNative = !!host;
+interface Hello {
+  token: string;
+  target: "dx12" | "vulkan";
+  adapter: string;
+  project: string;
+  protocol: number;
+  renderdoc: boolean;
+  installed: boolean;
+  preference: boolean;
+}
+let connection: Hello | undefined;
+export function nativeStatus() { return connection; }
+let capturing = false;
+let stopRecording: (() => Promise<boolean>) | undefined;
+export function registerRecorder(stop: () => Promise<boolean>) {
+  stopRecording = stop;
+  return () => { if (stopRecording === stop) stopRecording = undefined; };
+}
+export async function renderDocCommand(op: "capture" | "recent" | "folder") {
+  if (!connection || capturing) return;
+  capturing = true;
+  try {
+    const response = await fetch("/__falx/" + connection.token, { method: "POST", body: packet(op, []) });
+    if (!response.ok) throw new Error(await response.text());
+    return unpack(new Uint8Array(await response.arrayBuffer())).value;
+  } finally { capturing = false; }
+}
+
+export function sendHost(op: string, data: Record<string, unknown> = {}) {
+  host?.postMessage({ ...data, op, token: connection?.token });
+}
+export function onHost(fn: (msg: MessageEvent["data"]) => void) {
+  const handler = (event: Event) => fn((event as MessageEvent).data);
+  host?.addEventListener("message", handler);
+  return () => host?.removeEventListener("message", handler);
+}
+
+async function connect() {
+  return new Promise<Hello>((resolve, reject) => {
+    const timer = window.setTimeout(() => { off(); reject(new Error("原生宿主没有响应")); }, 8000);
+    const off = onHost((msg) => {
+      if (msg.op !== "hello") return;
+      clearTimeout(timer);
+      off();
+      if (msg.protocol !== 1 || !msg.token) return reject(new Error("编辑器版本不兼容"));
+      connection = msg;
+      resolve(msg);
+    });
+    sendHost("hello");
+  });
+}
+
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+function packet(name: string, args: unknown[], data?: Uint8Array) {
+  const header = encoder.encode(JSON.stringify([name, args]) + "\n");
+  if (!data?.length) return header;
+  const out = new Uint8Array(header.length + data.length);
+  out.set(header);
+  out.set(data, header.length);
+  return out;
+}
+
+function unpack(data: Uint8Array) {
+  const index = data.indexOf(10);
+  if (index < 0) throw new Error("原生响应不完整");
+  const value = JSON.parse(decoder.decode(data.subarray(0, index)));
+  return { value, bytes: data.subarray(index + 1) };
+}
+
+export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<RuntimeHandle> {
+  const hello = await connect();
+  const url = "/__falx/" + hello.token;
+  async function request(name: string, args: unknown[] = [], input?: Uint8Array, signal?: AbortSignal) {
+    const response = await fetch(url, { method: "POST", body: packet(name, args, input), signal });
+    if (!response.ok) throw new Error(await response.text());
+    return unpack(new Uint8Array(await response.arrayBuffer()));
+  }
+  let output: Uint8Array = new Uint8Array();
+  let input: Uint8Array | undefined;
+  // Collect the overlay queries for the next frame. In the steady state,
+  // geometry for the selection, guides and the HUD arrives with one frame reply.
+  const requested = new Set<number>();
+  const geometry = new Map<number, Float32Array>();
+  let geometryAspect = 0;
+  let hud: Uint8Array = new Uint8Array();
+  let hudRead = 0;
+  let snapshot: ReturnType<RuntimeHandle["state"]> | undefined;
+  // Compatibility for immediate edit results used by the existing synchronous
+  // inspector. The host defers the request and runs it on the session thread.
+  function invoke(name: string, ...args: unknown[]) {
+    if (name === "editor_geometry") {
+      const id = Number(args[0]);
+      requested.add(id);
+      if (geometryAspect === args[1] && geometry.has(id)) return geometry.get(id)!;
+    }
+    if (name === "engine_profiler_hud" && hud.byteLength) { output = hud; return 0; }
+    if (name === "editor_cache_texture_variant") input = args.pop() as Uint8Array;
+    const data = packet(name, args, input);
+    input = undefined;
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url, false);
+    xhr.overrideMimeType("text/plain; charset=x-user-defined");
+    xhr.send(data);
+    const bytes = Uint8Array.from(xhr.responseText, (ch) => ch.charCodeAt(0) & 255);
+    if (xhr.status !== 200) throw new Error(decoder.decode(bytes) || "本机编辑会话已断开");
+    const result = unpack(bytes);
+    output = result.bytes;
+    if (name === "editor_geometry" || name === "editor_outline") return new Float32Array(result.value);
+    if (name === "editor_texture_mip") return result.value ? new Uint8Array(result.value) : undefined;
+    if (!/^(engine_|editor_(pick|post_warning|ortho_height|rg_|read_file|state|pending_scene_deps))/.test(name)) snapshot = undefined;
+    return result.value;
+  }
+  const state = () => {
+    if (!snapshot) {
+      invoke("editor_state");
+      snapshot = JSON.parse(decoder.decode(output));
+    }
+    return snapshot!;
+  };
+  const exports = new Proxy<Record<string, (...args: unknown[]) => unknown>>({}, {
+    get: (_, name: string) => (...args: unknown[]) => invoke(name, ...args),
+  });
+  const log = (message: string) => useConsoleStore.getState().push(message, "error");
+  let disposed = false;
+  let lastBounds = "";
+  let raf = 0;
+  let rendering = false;
+  function frame() {
+    if (disposed) return;
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio;
+    const visible = canvas.checkVisibility({ visibilityProperty: true }) && !document.hidden;
+    const bounds = (visible ? [rect.left, rect.top, rect.width, rect.height] : [0, 0, 0, 0])
+      .map((x) => Math.round(x * dpr));
+    if (lastBounds !== bounds.join()) {
+      lastBounds = bounds.join();
+      canvas.width = bounds[2];
+      canvas.height = bounds[3];
+      sendHost("viewport", { bounds });
+    }
+    if (!rendering && bounds[2] && bounds[3]) {
+      rendering = true;
+      const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+      const ids = Array.from(requested).slice(0, 256);
+      requested.clear();
+      const sample = performance.now() - hudRead >= 125;
+      void request("frame", [bounds[2], bounds[3], aspect, ids, sample]).then(({ value, bytes }) => {
+        if (disposed) return;
+        canvas.dataset.frames = String(value.frames);
+        geometry.clear();
+        geometryAspect = aspect;
+        for (const [id, coords] of value.geometry) geometry.set(id, new Float32Array(coords));
+        if (sample) { hud = bytes; hudRead = performance.now(); }
+      }).catch((err) => {
+        if (disposed) return;
+        const message = "原生渲染失败 · " + err.message;
+        log(message);
+        useEditorStore.getState().markReady(false, message);
+        disposed = true;
+      }).finally(() => { rendering = false; });
+    }
+    raf = requestAnimationFrame(frame);
+  }
+  const remove = onHost(async (msg) => {
+    if (msg.op === "restartError") log(msg.error);
+    if (msg.op === "closing" && await prepareToLeave("退出")) sendHost("close");
+  });
+  canvas.dataset.backend = hello.adapter;
+  document.body.classList.add("native-editor");
+  const attached = (await request("attached")).value;
+  return {
+    decoder, exports, state, platform: "pc", projectId: hello.project, attached,
+    resume: attached ? (await request("resume")).value : undefined,
+    fetchPc: async (uid, signal) => (await request("asset", [uid], undefined, signal)).bytes,
+    applyCooked: async (uid, data, signal) => {
+      const { bytes } = await request("editor_apply_cooked_asset", [uid], data, signal);
+      snapshot = undefined;
+      return JSON.parse(decoder.decode(bytes));
+    },
+    pick: async (x, y, aspect) => (await request("editor_pick", [x, y, aspect])).value,
+    call: invoke,
+    input: (data) => { input = typeof data === "string" ? encoder.encode(data) : data; },
+    output: () => output,
+    camera: () => {
+      invoke("engine_camera");
+      const [x,y,z,a,b,c] = new Float32Array(output.slice().buffer);
+      return { eye: [x,y,z], lookAt: [a,b,c] };
+    },
+    async loadEditorShaders() {
+      const res = await fetch("/api/shaders/compile?target=" + hello.target, { method: "POST" });
+      if (!res.ok) throw new Error(await res.text());
+      await request("library", [], new Uint8Array(await res.arrayBuffer()));
+    },
+    begin: () => { sendHost("ready"); frame(); },
+    dispose: () => {
+      disposed = true;
+      cancelAnimationFrame(raf);
+      remove();
+      sendHost("viewport", { bounds: [0, 0, 0, 0] });
+    },
+  };
+}
+
+export async function prepareToLeave(action: string) {
+  if (capturing) {
+    useConsoleStore.getState().push("抓帧中，请稍后再试", "warn");
+    return false;
+  }
+  const finish = stopRecording;
+  if (finish && !window.confirm("正在录制 Profiler。停止采集并写入录制尾块后" + action + "？")) return false;
+  const editor = useEditorStore.getState();
+  if (editor.snapshot.dirty) {
+    if (!window.confirm("有未保存的更改。保存并" + action + "？")) return false;
+    try {
+      await editor.bridge!.saveProject();
+      editor.syncFromBridge();
+      if (useEditorStore.getState().snapshot.dirty) return false;
+    } catch (err) {
+      useConsoleStore.getState().push("保存失败 · " + String(err), "error");
+      return false;
+    }
+  }
+  return !finish || await finish();
+}

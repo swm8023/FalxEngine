@@ -25,8 +25,17 @@ use std::{
 };
 
 #[path = "projection.rs"]
-mod projection;
-mod animation_preview;
+pub mod projection;
+pub mod animation_preview;
+
+#[cfg(target_arch = "wasm32")]
+const EDITOR_PLATFORM: CookPlatform = CookPlatform::Web;
+#[cfg(not(target_arch = "wasm32"))]
+const EDITOR_PLATFORM: CookPlatform = CookPlatform::Pc;
+#[cfg(target_arch = "wasm32")]
+type TextureError = wasm_bindgen::JsError;
+#[cfg(not(target_arch = "wasm32"))]
+type TextureError = Box<dyn std::error::Error>;
 
 const WORLD_MAIN: WorldId = WorldId(1);
 const WORLD_MODEL_PREVIEW: WorldId = WorldId(2);
@@ -83,7 +92,7 @@ fn sync_main_preview() -> Result<()> {
         LOADED_ASSET_KEYS.with(|keys| {
             asset_ops::cook_active_scene_streaming(
                 &mut e.borrow_mut().project,
-                CookPlatform::Web,
+                EDITOR_PLATFORM,
                 &mut keys.borrow_mut(),
             )
         })
@@ -93,7 +102,7 @@ fn sync_main_preview() -> Result<()> {
         .into_iter()
         .map(|(u, a)| (u, Arc::new(a)))
         .collect();
-    runtime::preview_scene(WORLD_MAIN, &scene, &batch, None)?;
+    runtime::preview_scene(WORLD_MAIN, &scene, &batch)?;
     EDITOR.with(|e| {
         let editor = e.borrow();
         if let Some((uid, pose)) = FREE_VIEW.get() {
@@ -117,17 +126,17 @@ fn sync_post_process(editor: &Editor) -> Result<()> {
     )
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_post_warning() -> Option<String> {
     runtime::post_warning().map(str::to_owned)
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_rg_set_capture(mode: u8) -> i32 {
     runtime::result(runtime::set_rg_capture_mode(mode))
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_rg_snapshot() -> i32 {
     let bytes = runtime::rg_snapshot();
     runtime::output(bytes);
@@ -136,7 +145,7 @@ pub fn editor_rg_snapshot() -> i32 {
 
 /// A slider only writes a project transaction on release. While dragging,
 /// update the live scene in place and leave asset preview worlds alone.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_post_process(commit: bool) -> i32 {
     runtime::result(EDITOR.with(|e| {
         let mut editor = e.borrow_mut();
@@ -151,7 +160,7 @@ pub fn editor_set_post_process(commit: bool) -> i32 {
     }))
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_post_process_bypass(bypass: bool) -> i32 {
     runtime::result(EDITOR.with(|e| {
         let mut editor = e.borrow_mut();
@@ -168,7 +177,8 @@ fn execute<T>(f: impl FnOnce(&mut Editor) -> Result<T>) -> i32 {
     runtime::result(result)
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+#[cfg(target_arch = "wasm32")]
 pub fn editor_load_shaders() -> i32 {
     let bytes = runtime::take_input();
     runtime::result(runtime::load_web_shaders(&bytes))
@@ -190,6 +200,10 @@ struct BackendSyncPayload {
     #[serde(default)]
     acknowledge_save: bool,
     #[serde(default)]
+    committed_hashes: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    committed_deletes: Vec<String>,
+    #[serde(default)]
     acknowledge_files: Vec<String>,
     #[serde(default)]
     invalidated_uids: Vec<String>,
@@ -198,7 +212,7 @@ struct BackendSyncPayload {
 /// Opens a backend-hosted project from lightweight bootstrap JSON (`registry` + text authoring
 /// files, zero raw binary assets), activates `WORLD_MAIN` on frame 1 immediately, and returns the
 /// initial list of external cooked asset UIDs to stream from `/.falx/cache/web/<uid>.fcook`.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_open_bootstrap() -> i32 {
     let res = (|| -> Result<Vec<u8>> {
         let payload: BootstrapPayload = serde_json::from_slice(&runtime::take_input())
@@ -215,7 +229,7 @@ pub fn editor_open_bootstrap() -> i32 {
         let mut loaded_keys = BTreeMap::new();
         let (scene, cooked_map, pending_remote) = asset_ops::cook_active_scene_streaming(
             &mut editor.project,
-            CookPlatform::Web,
+            EDITOR_PLATFORM,
             &mut loaded_keys,
         )?;
         let batch: Vec<(AssetUid, Arc<CookedAsset>)> = cooked_map
@@ -226,6 +240,7 @@ pub fn editor_open_bootstrap() -> i32 {
         runtime::reset_and_preview_scene(WORLD_MAIN, &scene, &batch)?;
         #[cfg(feature = "profiler")]
         {
+            #[cfg(target_arch = "wasm32")]
             falx_runtime::profiler::configure_target(
                 falx_runtime::profiler::PlatformKind::WebEditor,
                 "Falx Editor",
@@ -262,7 +277,7 @@ pub fn editor_open_bootstrap() -> i32 {
 /// Synchronizes registry and optional lightweight text files from backend responses (after
 /// `rescan`, `import`, `move`, `delete`, `extract`, or `.meta` writes) and outputs any pending
 /// cooked UIDs that should be fetched/re-fetched.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_sync_backend() -> i32 {
     let res = (|| -> Result<Vec<u8>> {
         let payload: BackendSyncPayload = serde_json::from_slice(&runtime::take_input())
@@ -280,6 +295,9 @@ pub fn editor_sync_backend() -> i32 {
         EDITOR.with(|e| -> Result<()> {
             let mut ed = e.borrow_mut();
             ed.sync_from_backend(payload.registry, full_files, payload.acknowledge_save)?;
+            if let Some(versions) = payload.committed_hashes {
+                ed.acknowledge_batch(versions, payload.committed_deletes);
+            }
             if let Some(updated) = payload.updated_files {
                 for (path, content) in updated {
                     ed.project.set_file(path, content.into_bytes());
@@ -326,7 +344,7 @@ pub fn editor_sync_backend() -> i32 {
 /// Decodes a streamed `.fcook` payload from `runtime::input()` via `CookedAsset::decode_auto`,
 /// hot-swaps it into `AssetStore` in place, cooks any newly discovered native TOML/builtin
 /// dependencies locally, and outputs JSON `Vec<String>` of remaining remote UIDs to fetch.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_apply_cooked_asset(uid_str: String) -> i32 {
     let res = (|| -> Result<Vec<u8>> {
         let uid = AssetUid::parse(&uid_str)?;
@@ -366,7 +384,7 @@ pub fn editor_apply_cooked_asset(uid_str: String) -> i32 {
                     asset_ops::cook_new_deps_streaming(
                         &mut e.borrow_mut().project,
                         &raw_deps,
-                        CookPlatform::Web,
+                        EDITOR_PLATFORM,
                         &mut keys.borrow_mut(),
                     )
                 })
@@ -388,18 +406,18 @@ pub fn editor_apply_cooked_asset(uid_str: String) -> i32 {
 }
 
 /// Drains and outputs any external cooked asset UIDs queued by recent scene/material/preview edits.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_pending_scene_deps() -> i32 {
     runtime::output(take_pending_remote_json());
     0
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_state() {
     runtime::output(EDITOR.with(|e| e.borrow().state_json().into_bytes()));
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_read_file(path: String) -> i32 {
     let res = EDITOR.with(|e| {
         e.borrow()
@@ -418,7 +436,7 @@ pub fn editor_read_file(path: String) -> i32 {
     }
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_ack_save() {
     EDITOR.with(|e| e.borrow_mut().acknowledge_save());
 }
@@ -438,17 +456,17 @@ fn apply_history(change: fn(&mut Editor)) -> i32 {
     })
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_undo() -> i32 {
     apply_history(Editor::undo)
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_redo() -> i32 {
     apply_history(Editor::redo)
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_add_entity(kind: String, parent_id: u32, asset_uid: String) -> i32 {
     let parent = (parent_id != 0).then_some(parent_id);
     let uid = if asset_uid.is_empty() {
@@ -462,12 +480,12 @@ pub fn editor_add_entity(kind: String, parent_id: u32, asset_uid: String) -> i32
     execute(|e| e.add_entity(&kind, parent, uid).map(|_| ()))
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_delete_entity(id: u32) -> i32 {
     execute(|e| e.remove_entity(id))
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_duplicate_entity(id: u32) -> i32 {
     let mut created_id = 0_u32;
     let code = execute(|e| {
@@ -480,17 +498,17 @@ pub fn editor_duplicate_entity(id: u32) -> i32 {
     code
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_reparent_entity(id: u32, parent_id: u32) -> i32 {
     execute(|e| e.reparent_entity(id, (parent_id != 0).then_some(parent_id)))
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_rename_entity(id: u32, name: String) -> i32 {
     execute(|e| e.rename_entity(id, name))
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 #[allow(clippy::too_many_arguments)]
 pub fn editor_transform(
     id: u32,
@@ -529,7 +547,7 @@ pub fn editor_transform(
 }
 
 /// Preview and cancellation deliberately do not touch the project or undo stack.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 #[allow(clippy::too_many_arguments)]
 pub fn editor_preview_transform(
     id: u32,
@@ -554,7 +572,7 @@ pub fn editor_preview_transform(
     ))
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_entity_camera(id: u32) -> i32 {
     match serde_json::from_slice(&runtime::input()) {
         Ok(camera) => execute(|e| e.set_entity_camera(id, camera)),
@@ -562,12 +580,12 @@ pub fn editor_set_entity_camera(id: u32) -> i32 {
     }
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_visibility(id: u32, visible: bool) -> i32 {
     execute(|e| e.set_visibility(id, visible))
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_entity_material(id: u32, slot: u32, mat_uid: String) -> i32 {
     let uid = if mat_uid.is_empty() {
         None
@@ -580,12 +598,12 @@ pub fn editor_set_entity_material(id: u32, slot: u32, mat_uid: String) -> i32 {
     execute(|e| e.set_entity_material(id, slot as usize, uid))
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_entity_shadows(id: u32, cast: bool, receive: bool) -> i32 {
     execute(|e| e.set_entity_shadows(id, cast, receive))
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_reflection_plane(id: u32) -> i32 {
     match serde_json::from_slice::<Option<[f32; 4]>>(&runtime::input()) {
         Ok(plane) => execute(|e| e.set_reflection_plane(id, plane)),
@@ -593,7 +611,7 @@ pub fn editor_set_reflection_plane(id: u32) -> i32 {
     }
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_entity_light(id: u32) -> i32 {
     let bytes = runtime::input();
     let res = serde_json::from_slice::<LightToml>(&bytes)
@@ -604,7 +622,7 @@ pub fn editor_set_entity_light(id: u32) -> i32 {
     }
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_entity_environment(id: u32) -> i32 {
     let bytes = runtime::input();
     let res = serde_json::from_slice::<EnvironmentToml>(&bytes)
@@ -615,7 +633,7 @@ pub fn editor_set_entity_environment(id: u32) -> i32 {
     }
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_entity_animator(id: u32) -> i32 {
     let bytes = runtime::input();
     if bytes.is_empty() {
@@ -632,7 +650,7 @@ pub fn editor_set_entity_animator(id: u32) -> i32 {
 /// Apply a camera bookmark or a frame of a camera take without modifying the
 /// source scene or growing the undo stack. Lens overrides live only in this
 /// preview. An explicit edit in the post-process panel still wins.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_preview_camera(cut: bool) -> i32 {
     #[derive(serde::Deserialize)]
     struct View {
@@ -682,7 +700,7 @@ pub fn editor_preview_camera(cut: bool) -> i32 {
 }
 
 /// Explicit authoring API. Navigation never calls this.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_commit_camera() -> i32 {
     match runtime::with(|s| s.app.camera_pose()) {
         Some(pose) => runtime::result(EDITOR.with(|e| e.borrow_mut().set_main_camera(pose))),
@@ -690,7 +708,7 @@ pub fn editor_commit_camera() -> i32 {
     }
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_navigate(x: f32, y: f32, z: f32, tx: f32, ty: f32, tz: f32, cut: bool) -> i32 {
     runtime::result(runtime::with(|s| {
         if s.app.active_world != Some(WORLD_MAIN) {
@@ -715,7 +733,7 @@ pub fn editor_navigate(x: f32, y: f32, z: f32, tx: f32, ty: f32, tz: f32, cut: b
 }
 
 /// Use the same animated world matrix and resident mesh bounds as rendering.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_focus_entity(id: u32, aspect: f32) -> i32 {
     let bounds = runtime::with(|s| {
         let world = s.app.worlds.get(&WORLD_MAIN)?;
@@ -773,22 +791,22 @@ fn with_viewport<T: Default>(
     .unwrap_or_default()
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_pick(x: f32, y: f32, aspect: f32) -> u32 {
     with_viewport(aspect, |view| view.pick(x, y))
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_geometry(id: u32, aspect: f32) -> Vec<f32> {
     with_viewport(aspect, |view| view.geometry(id))
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_outline(id: u32, aspect: f32, width: u32, height: u32) -> Vec<f32> {
     with_viewport(aspect, |view| view.outline(id, width, height))
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_switch_scene(scene_uid: String) -> i32 {
     match AssetUid::parse(&scene_uid) {
         Ok(uid) => {
@@ -803,7 +821,7 @@ pub fn editor_switch_scene(scene_uid: String) -> i32 {
     }
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_create_material(folder: String, name: String) -> i32 {
     let res = EDITOR.with(|e| e.borrow_mut().create_material(&folder, &name));
     match res {
@@ -815,7 +833,7 @@ pub fn editor_create_material(folder: String, name: String) -> i32 {
     }
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_create_scene(folder: String, name: String) -> i32 {
     let res = EDITOR.with(|e| e.borrow_mut().create_scene(&folder, &name));
     match res {
@@ -827,7 +845,7 @@ pub fn editor_create_scene(folder: String, name: String) -> i32 {
     }
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_get_material(uid_str: String) -> i32 {
     let res = AssetUid::parse(&uid_str)
         .and_then(|uid| EDITOR.with(|e| asset_ops::read_material_toml(&e.borrow().project, uid)));
@@ -842,7 +860,7 @@ pub fn editor_get_material(uid_str: String) -> i32 {
 
 /// Updates a `.material.toml` AND hot-swaps the cooked `MaterialAsset` in place inside `AssetStore`
 /// (zero entity dirties in World/RenderScene!), queueing any un-resident external textures for streaming.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_update_material(uid_str: String) -> i32 {
     let bytes = runtime::input();
     let res = (|| -> Result<()> {
@@ -863,7 +881,7 @@ pub fn editor_update_material(uid_str: String) -> i32 {
                     asset_ops::cook_closure_streaming(
                         &mut e.borrow_mut().project,
                         &deps,
-                        CookPlatform::Web,
+                        EDITOR_PLATFORM,
                         &mut keys.borrow_mut(),
                     )
                 })
@@ -881,7 +899,7 @@ pub fn editor_update_material(uid_str: String) -> i32 {
 /// Retains the active Texture Editor's compressed mip chain in a bounded working buffer (capped
 /// at 128 MiB while always preserving the most recently opened texture) so switching mip levels
 /// or color channels never re-downloads, even after Web scene CPU pixels are freed post-GPU upload.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_cache_texture_variant(uid_str: String, target: String, bytes: &[u8]) -> i32 {
     runtime::result((|| {
         let uid = AssetUid::parse(&uid_str)?;
@@ -906,12 +924,12 @@ pub fn editor_cache_texture_variant(uid_str: String, target: String, bytes: &[u8
 
 /// A miss asks the shared streamer for one .fcook. Pixels cross the WASM boundary
 /// as a Uint8Array, separately from the small JSON inspector payload.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_texture_mip(
     uid_str: String,
     target: String,
     level: usize,
-) -> std::result::Result<Option<Vec<u8>>, wasm_bindgen::JsError> {
+) -> std::result::Result<Option<Vec<u8>>, TextureError> {
     let uid = AssetUid::parse(&uid_str)?;
     let platform = CookPlatform::parse(&target)?;
     let lookup_variant = || {
@@ -926,7 +944,7 @@ pub fn editor_texture_mip(
             Some(tex)
         })
     };
-    let tex = if platform == CookPlatform::Web {
+    let tex = if platform == EDITOR_PLATFORM {
         LOADED_ASSET_KEYS
             .with(|keys| {
                 if !keys.borrow().contains_key(&uid) {
@@ -949,7 +967,7 @@ pub fn editor_texture_mip(
 
 /// Validates and serializes a texture's updated `.meta` TOML without mutating in-memory state
 /// until the backend confirms `PUT /api/project/files`. Outputs `{ path, content }`.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_prepare_texture_meta_write(uid_str: String) -> i32 {
     let bytes = runtime::input();
     let res = (|| -> Result<Vec<u8>> {
@@ -993,7 +1011,7 @@ pub fn editor_prepare_texture_meta_write(uid_str: String) -> i32 {
 
 /// Validates and serializes a model's updated `.meta` TOML for material slot overrides without
 /// mutating in-memory state until the backend confirms `PUT /api/project/files`.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_prepare_model_slot_write(
     model_uid: String,
     slot_key: String,
@@ -1011,7 +1029,7 @@ pub fn editor_prepare_model_slot_write(
     })
 }
 
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_prepare_model_variant_write(model_uid: String, variant: i32) -> i32 {
     prepare_model_write(model_uid, |model| {
         if variant < -1
@@ -1072,7 +1090,7 @@ fn prepare_model_write(
 
 /// Switches the shared WebGPU viewport to Main Scene (`kind = "scene"`), Model Preview (`"model"`),
 /// or Material Preview (`"material"`), queueing any un-resident external cooked assets for streaming.
-#[wasm_bindgen::prelude::wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_activate_preview(
     kind: String,
     uid_str: String,
@@ -1099,7 +1117,7 @@ pub fn editor_activate_preview(
                         asset_ops::cook_closure_streaming(
                             &mut e.borrow_mut().project,
                             &roots,
-                            CookPlatform::Web,
+                            EDITOR_PLATFORM,
                             &mut keys.borrow_mut(),
                         )
                     })?;
@@ -1110,7 +1128,7 @@ pub fn editor_activate_preview(
                 })?;
                 enqueue_pending_remote(&pending_remote);
                 let preview = build_asset_preview_scene(uid, None, anim_uid);
-                runtime::preview_scene(WORLD_MODEL_PREVIEW, &preview, &batch, None)?;
+                runtime::preview_scene(WORLD_MODEL_PREVIEW, &preview, &batch)?;
                 frame_preview_mesh(uid);
                 Ok(())
             }
@@ -1126,7 +1144,7 @@ pub fn editor_activate_preview(
                         asset_ops::cook_closure_streaming(
                             &mut e.borrow_mut().project,
                             &[mat_uid],
-                            CookPlatform::Web,
+                            EDITOR_PLATFORM,
                             &mut keys.borrow_mut(),
                         )
                     })?;
@@ -1137,7 +1155,7 @@ pub fn editor_activate_preview(
                 })?;
                 enqueue_pending_remote(&pending_remote);
                 let preview = build_asset_preview_scene(mesh_uid, Some(mat_uid), None);
-                runtime::preview_scene(WORLD_MATERIAL_PREVIEW, &preview, &batch, None)
+                runtime::preview_scene(WORLD_MATERIAL_PREVIEW, &preview, &batch)
             }
             other => Err(Error(format!("unknown preview tab kind {other}"))),
         }

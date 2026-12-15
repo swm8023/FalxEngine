@@ -81,10 +81,30 @@ fn surface_format(value: wgpu::TextureFormat) -> Result<gfx::Format> {
 }
 
 impl WgpuDevice {
+    /// RenderDoc expects the ID3D12Device or the dispatch table of the VkInstance.
+    /// The returned identifier is valid only while this device is alive.
+    #[cfg(all(windows, feature = "native-editor"))]
+    pub(crate) fn capture_device(&self) -> Option<*mut std::ffi::c_void> {
+        use windows_core::Interface;
+        use ash::vk::Handle;
+        // SAFETY: the HAL objects remain owned by this device. The Vulkan
+        // loader defines the first word of a dispatchable handle as its table.
+        unsafe {
+            if let Some(dx) = self.device.as_hal::<wgpu::hal::api::Dx12>() {
+                return Some(dx.raw_device().as_raw());
+            }
+            let vk = self.device.as_hal::<wgpu::hal::api::Vulkan>()?;
+            let instance = vk.shared_instance().raw_instance().handle().as_raw();
+            Some(*(instance as *const *mut std::ffi::c_void))
+        }
+    }
+
     #[cfg(any(target_os = "android", all(windows, feature = "pc-vulkan")))]
     fn vulkan_instance() -> wgpu::Instance {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::VULKAN;
+        #[cfg(all(windows,feature="native-editor"))]
+        desc.flags.insert(wgpu::InstanceFlags::DEBUG);
         wgpu::Instance::new(desc)
     }
 
@@ -118,8 +138,22 @@ impl WgpuDevice {
     /// # Safety
     /// The native surface handles must remain valid for this device's lifetime.
     pub async unsafe fn dx12(surface: Option<wgpu::SurfaceTargetUnsafe>) -> Result<Self> {
+        unsafe { Self::dx12_with_capture(surface, false).await }
+    }
+
+    #[cfg(windows)]
+    /// # Safety
+    /// As for dx12, the caller owns the native window through surface teardown.
+    pub async unsafe fn dx12_with_capture(surface: Option<wgpu::SurfaceTargetUnsafe>, capturing: bool) -> Result<Self> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::DX12;
+        // RenderDoc owns the DXGI debug interface and can return a dummy
+        // IDXGIInfoQueue even on machines without the validation layer.
+        if capturing {
+            desc.flags.remove(wgpu::InstanceFlags::VALIDATION);
+            desc.flags.insert(wgpu::InstanceFlags::DEBUG);
+        }
+        desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromHwnd;
         // DX12 accepts only build-time DXIL through this device.
         desc.backend_options.dx12.force_shader_model =
             unsafe { wgpu::ForceShaderModelToken::with_shader_model(wgpu::DxcShaderModel::V6_0) };

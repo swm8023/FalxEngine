@@ -342,6 +342,17 @@ fn copy_exact_buffered(file: &mut File, stream: &mut TcpStream, mut remaining: u
     Ok(())
 }
 
+fn ui_cache_control(path: &Path) -> &'static str {
+    let hashed = path.parent().and_then(Path::file_name).and_then(|v| v.to_str()) == Some("ui-assets")
+        && matches!(path.extension().and_then(|v| v.to_str()), Some("js" | "css"))
+        && path.file_stem().and_then(|v| v.to_str()).is_some_and(|stem| {
+            stem.as_bytes().split_at_checked(stem.len().saturating_sub(8))
+                .is_some_and(|(prefix, hash)| prefix.ends_with(b"-")
+                    && hash.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        });
+    if hashed { "public, max-age=31536000, immutable" } else { "no-store" }
+}
+
 fn serve_file(
     stream: &mut TcpStream,
     method: &str,
@@ -396,7 +407,7 @@ fn serve_file(
         ("Content-Length", count.to_string()),
         ("Accept-Ranges", "bytes".into()),
         ("ETag", etag),
-        ("Cache-Control", "no-store".into()),
+        ("Cache-Control", ui_cache_control(path).into()),
     ];
     if requested.is_some() {
         headers.push((

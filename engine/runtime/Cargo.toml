@@ -8,6 +8,7 @@ license.workspace = true
 path = "lib.rs"
 
 [features]
+native-editor = ["pc-vulkan", "profiler", "dep:ash", "dep:windows-core"]
 profiler = []
 wgpu-backend = ["dep:wgpu", "dep:wasm-bindgen-futures", "web-sys/HtmlCanvasElement"]
 pc-vulkan = ["wgpu-backend", "wgpu/vulkan"]
@@ -24,6 +25,8 @@ serde_json = "1"
 env_logger = { version = "0.11", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+ash = { version = "0.38", default-features = false, optional = true }
+windows-core = { version = "0.62", optional = true }
 wgpu = { workspace = true, optional = true, features = ["std", "dx12"] }
 
 [target.'cfg(target_os = "android")'.dependencies]

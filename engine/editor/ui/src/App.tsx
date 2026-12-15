@@ -11,7 +11,8 @@ import { useConsoleStore } from "@/core/consoleStore";
 import { commandRegistry } from "@/core/commandRegistry";
 import { thumbnailPipeline } from "@/core/thumbnailPipeline";
 import { MockEngineBridge } from "@/core/mockBridge";
-import { WasmEngineBridge } from "@/core/wasmBridge";
+import { isNative } from "@/core/nativeEngine";
+import { EditorEngineBridge } from "@/core/wasmBridge";
 
 registerDefaultPanels();
 
@@ -32,8 +33,8 @@ export const App: React.FC = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     let cancelled = false;
-    const isMock = new URLSearchParams(window.location.search).get("mock") === "1";
-    const bridge = isMock ? new MockEngineBridge() : new WasmEngineBridge();
+    const isMock = !isNative && new URLSearchParams(window.location.search).get("mock") === "1";
+    const bridge = isMock ? new MockEngineBridge() : new EditorEngineBridge();
     useEditorStore.getState().setBridge(bridge);
 
     (async () => {

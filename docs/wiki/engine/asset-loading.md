@@ -4,6 +4,12 @@
 
 FalxEngine 的资源加载体系围绕三个核心目标设计：跨平台共用同一套运行时解码与异步流式机制；Web 端在零前端缓存且零原图暴露的前提下，实现大型场景 10 秒内完整收敛；不同图形后端按各自硬件能力获取最优纹理与 Shader 产物。下文说明均基于当前代码库（`COOKER_VERSION = 6`、`.fpak` v3）。
 
+## Windows 编辑器的 PC 资源
+
+[Windows 编辑器](native-editor.md)在本机用工程服务器提供的注册表和轻量文本创建场景。PC 资产从 `/.falx/cache/pc/<uid>.fcook` 按需取得。[客户端缓存](../../../engine/launchers/editor-win/project.rs)按服务器、工程标识、Cook 版本与 UID 隔离。条件请求使用缓存字节的 SHA-256，响应为 304 时复用本地文件。下载成功后校验响应摘要，再通过临时文件替换缓存。
+
+[构建服务](../../../engine/tools/cli/native_project.rs)签署工程标识、目标后端、协议版本及 Shader 库摘要。客户端核对已信任的 Ed25519 公钥、目标与产物格式后才安装原生程序。HTTP 本身不提供服务器身份或传输保护。
+
 ## 核心不变量与边界
 
 目录式工程已移除旧单文件 `project.falx` 与 `.falx/manifest.json`，所有加载路径共同遵守四条硬约束：

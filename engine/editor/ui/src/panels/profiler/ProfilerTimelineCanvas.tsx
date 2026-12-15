@@ -347,7 +347,7 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
   useEffect(() => {
     const canvas = overviewCanvasRef.current;
     if (!canvas) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = canvas.ownerDocument.defaultView?.devicePixelRatio || 1;
     canvas.width = Math.floor(size.ovW * dpr);
     canvas.height = Math.floor(size.ovH * dpr);
     const ctx = canvas.getContext("2d");
@@ -438,7 +438,7 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
   useEffect(() => {
     const canvas = timelineCanvasRef.current;
     if (!canvas) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = canvas.ownerDocument.defaultView?.devicePixelRatio || 1;
     canvas.width = Math.floor(size.w * dpr);
     canvas.height = Math.floor(size.h * dpr);
     const ctx = canvas.getContext("2d");

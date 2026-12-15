@@ -8,6 +8,7 @@ use falx_runtime::{
     scene::{LocalTransform, Visibility},
 };
 use serde_json::json;
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;
 
 struct Preview {
@@ -32,7 +33,7 @@ fn send(data: Result<serde_json::Value>) -> i32 {
     }))
 }
 
-#[wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn editor_rig_open() -> i32 {
     send(open())
 }
@@ -122,7 +123,7 @@ fn open() -> Result<serde_json::Value> {
         }
     }
     ensure(!parts.is_empty(), "默认场景中没有可见网格")?;
-    runtime::preview_scene(WORLD_MODEL_PREVIEW, &scene, &[], None)?;
+    runtime::preview_scene(WORLD_MODEL_PREVIEW, &scene, &[])?;
     let radius = ((max - min).length() * 0.5).max(0.001);
     runtime::with(|s| -> Result<()> {
         let mut camera = s
@@ -189,7 +190,7 @@ struct Request {
     selected: Option<usize>,
 }
 
-#[wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn editor_rig_sample() -> i32 {
     send(PREVIEW.with(|s| {
         let mut state = s.borrow_mut();
