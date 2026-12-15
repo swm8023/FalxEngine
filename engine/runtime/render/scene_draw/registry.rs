@@ -3,7 +3,7 @@
 
 use super::draw::CompiledRendererList;
 use super::filter::{MatchedDrawList, RendererListFilter};
-use super::parallel::ParallelRunner;
+use super::parallel::{ParallelRunner, ParallelSync};
 use crate::foundation::Result;
 use crate::render::graph::{RenderGraph, RendererListTag, RgHandle};
 
@@ -102,7 +102,8 @@ impl RendererListSystem {
         build_one: F,
     ) -> Result<()>
     where
-        F: Fn(u16, &RendererListFilter, &MatchedDrawList) -> Result<CompiledRendererList> + Sync,
+        F: Fn(u16, &RendererListFilter, &MatchedDrawList) -> Result<CompiledRendererList>
+            + ParallelSync,
     {
         if alive_list_ids.is_empty() {
             return Ok(());
