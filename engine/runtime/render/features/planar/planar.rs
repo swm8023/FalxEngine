@@ -7,6 +7,7 @@ use crate::foundation::Result;
 use crate::foundation::math::{Mat4, Vec2, Vec3, Vec4};
 use crate::render::features::{
     DEPTH, PipelineExecEnv, RenderFeature, SCENE_COLOR, SceneTextures, ViewBuildContext,
+    submit_renderer_list_with_group0,
 };
 use crate::render::graph::{
     AttachmentAccess, RenderGraph, RendererListCullPolicy, ResourceStateFlags, RgHandle,
@@ -400,16 +401,20 @@ impl RenderFeature for PlanarFeature {
                             let Some(list_id) = ctx.renderer_list_id(tok)? else {
                                 continue;
                             };
-                            let group0 = ctx.build_named_bind_group(
-                                |env| env.pipelines[&depth_pipe].group0(),
-                                |_res, _env, binder| {
-                                    binder.bind_external_buffer("shadow", buf);
-                                    Ok(())
+                            submit_renderer_list_with_group0(
+                                ctx,
+                                list_id,
+                                depth_pipe,
+                                |ctx, g0_pipe| {
+                                    ctx.build_named_bind_group(
+                                        |env| env.pipelines[&g0_pipe].group0(),
+                                        |_res, _env, binder| {
+                                            binder.bind_external_buffer("shadow", buf);
+                                            Ok(())
+                                        },
+                                    )
                                 },
                             )?;
-                            let (rp, env) = ctx.split_raster_and_env()?;
-                            rp.set_bind_group(0, &group0);
-                            env.submit_renderer_list(rp, list_id)?;
                         }
                         Ok(())
                     });
@@ -459,20 +464,24 @@ impl RenderFeature for PlanarFeature {
                             let Some(list_id) = ctx.renderer_list_id(tok)? else {
                                 continue;
                             };
-                            let group0 = super::forward::bind_forward_group0(
+                            submit_renderer_list_with_group0(
                                 ctx,
+                                list_id,
                                 forward_pipe,
-                                vbuf,
-                                &ibl_opaque,
-                                shadow_tok,
-                                None,
-                                None,
-                                None,
-                                None,
+                                |ctx, g0_pipe| {
+                                    super::forward::bind_forward_group0(
+                                        ctx,
+                                        g0_pipe,
+                                        vbuf,
+                                        &ibl_opaque,
+                                        shadow_tok,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                    )
+                                },
                             )?;
-                            let (rp, env) = ctx.split_raster_and_env()?;
-                            rp.set_bind_group(0, &group0);
-                            env.submit_renderer_list(rp, list_id)?;
                         }
                         Ok(())
                     });
@@ -526,20 +535,24 @@ impl RenderFeature for PlanarFeature {
                             let Some(list_id) = ctx.renderer_list_id(tok)? else {
                                 continue;
                             };
-                            let group0 = super::forward::bind_forward_group0(
+                            submit_renderer_list_with_group0(
                                 ctx,
+                                list_id,
                                 forward_pipe,
-                                vbuf,
-                                &ibl_bg,
-                                shadow_tok,
-                                None,
-                                None,
-                                None,
-                                None,
+                                |ctx, g0_pipe| {
+                                    super::forward::bind_forward_group0(
+                                        ctx,
+                                        g0_pipe,
+                                        vbuf,
+                                        &ibl_bg,
+                                        shadow_tok,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                    )
+                                },
                             )?;
-                            let (rp, env) = ctx.split_raster_and_env()?;
-                            rp.set_bind_group(0, &group0);
-                            env.submit_renderer_list(rp, list_id)?;
                         }
                         Ok(())
                     });

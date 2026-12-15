@@ -73,6 +73,7 @@ pub struct FrameRendererLists {
     runner: ParallelRunner,
     views: Vec<Option<ViewSceneContext>>,
     list_owners: Vec<Option<usize>>,
+    list_group0_pipes: Vec<Vec<PipelineKey>>,
 }
 
 impl Default for FrameRendererLists {
@@ -88,7 +89,15 @@ impl FrameRendererLists {
             runner,
             views: Vec::new(),
             list_owners: Vec::new(),
+            list_group0_pipes: Vec::new(),
         }
+    }
+
+    pub fn group0_pipes(&self, list_id: u16) -> &[PipelineKey] {
+        self.list_group0_pipes
+            .get(list_id as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn view_cull(&self, view_idx: usize) -> Option<&ViewCull> {
@@ -614,6 +623,7 @@ impl FrameRendererLists {
         let caps = device.capabilities();
         let is_tile_based = caps.is_tile_based;
         let black_view = cache.fallbacks().black_view.clone();
+        let empty_bind_group = cache.fallbacks().empty_bind_group.clone();
 
         // Helper: determine whether a list renders the primary camera (eligible for planar receiver
         // transforms and opaque snapshot binding) vs a planar capture / shadow / prepass.
@@ -695,6 +705,8 @@ impl FrameRendererLists {
         let mut next_obj_id = 1u32;
 
         let mut resolved_draw_keys: HashMap<(u16, usize), PipelineKey> = HashMap::new();
+        let mut list_pass_group_indices: HashMap<(u16, PipelineKey), u16> = HashMap::new();
+        self.list_group0_pipes.clear();
 
         for &list_id in alive_list_ids {
             let Some(view_idx) = self.list_owners.get(list_id as usize).copied().flatten() else {
@@ -708,6 +720,8 @@ impl FrameRendererLists {
             else {
                 continue;
             };
+            let mut g0_layout_to_idx: HashMap<usize, u16> = HashMap::new();
+            let mut g0_pipes: Vec<PipelineKey> = Vec::new();
             let primary_fwd = is_primary_forward(view, filter);
             let snapshot_view = if primary_fwd {
                 view.opaque_snapshot_handle
@@ -748,6 +762,13 @@ impl FrameRendererLists {
                     continue;
                 };
                 resolved_draw_keys.insert((list_id, ref_idx), pkey);
+                let g0_layout_key = pipe.layout(0).map_or(0, |l| l.resource_key());
+                let pass_group_idx = *g0_layout_to_idx.entry(g0_layout_key).or_insert_with(|| {
+                    let idx = g0_pipes.len() as u16;
+                    g0_pipes.push(pkey);
+                    idx
+                });
+                list_pass_group_indices.insert((list_id, pkey), pass_group_idx);
                 pso_sort_ids.entry(pkey).or_insert_with(|| {
                     let id = next_pso_id;
                     next_pso_id = next_pso_id.saturating_add(1);
@@ -838,6 +859,14 @@ impl FrameRendererLists {
                     }
                 }
             }
+
+            if !g0_pipes.is_empty() {
+                let slot = list_id as usize;
+                if self.list_group0_pipes.len() <= slot {
+                    self.list_group0_pipes.resize_with(slot + 1, Vec::new);
+                }
+                self.list_group0_pipes[slot] = g0_pipes;
+            }
         }
 
         // Pass C: lock-free parallel build & 64-bit SortKey sorting across all alive lists!
@@ -848,6 +877,8 @@ impl FrameRendererLists {
         let mat_groups_ref = &mat_groups;
         let obj_groups_ref = &obj_groups;
         let resolved_draw_keys_ref = &resolved_draw_keys;
+        let list_pass_group_indices_ref = &list_pass_group_indices;
+        let empty_bind_group_ref = &empty_bind_group;
         let black_key = black_view.resource_key();
 
         self.system.build_alive_lists(
@@ -892,6 +923,7 @@ impl FrameRendererLists {
                 let mut local_pipe_map: HashMap<PipelineKey, u16> = HashMap::new();
                 let mut out_mat_groups: Vec<gfx::Bindings> = Vec::new();
                 let mut local_mat_map: HashMap<MatGroupKey, u16> = HashMap::new();
+                let mut empty_mat_idx: Option<u16> = None;
                 let mut out_obj_groups: Vec<gfx::Bindings> = Vec::new();
                 let mut local_obj_map: HashMap<ObjGroupKey, u16> = HashMap::new();
 
@@ -925,6 +957,10 @@ impl FrameRendererLists {
                         out_pipelines.push(pipe.raw.clone());
                         idx
                     });
+                    let pass_group_idx = list_pass_group_indices_ref
+                        .get(&(list_id, pkey))
+                        .copied()
+                        .unwrap_or(0);
                     let pipeline_sort_id = pso_sort_ids_ref.get(&pkey).copied().unwrap_or(0);
 
                     let (material_group_idx, material_sort_id) =
@@ -942,6 +978,16 @@ impl FrameRendererLists {
                             } else {
                                 (None, 0)
                             }
+                        } else if pipe.layout(1).is_some() {
+                            // Explicitly bind the shared empty BindGroup for pipelines whose
+                            // @group(1) slot is padded with an empty BindGroupLayout (e.g.
+                            // shadow_depth) so WebGPU/Dawn never sees an unset or stale slot 1.
+                            let idx = *empty_mat_idx.get_or_insert_with(|| {
+                                let idx = out_mat_groups.len() as u16;
+                                out_mat_groups.push(empty_bind_group_ref.clone());
+                                idx
+                            });
+                            (Some(idx), 0)
                         } else {
                             (None, 0)
                         };
@@ -1016,6 +1062,7 @@ impl FrameRendererLists {
                     items.push(DrawItem {
                         sort_key: sort_key.0,
                         pipeline_idx,
+                        pass_group_idx,
                         material_group_idx,
                         object_group_idx,
                         object_offset,

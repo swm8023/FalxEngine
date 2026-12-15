@@ -7,7 +7,7 @@ use crate::foundation::math::{Mat4, Vec3};
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
     PackedLights, PipelineExecEnv, RenderFeature, SHADOW_DEPTH, SceneTextures, ViewBuildContext,
-    look_at_rh,
+    look_at_rh, submit_renderer_list_with_group0,
 };
 use crate::render::graph::{
     AttachmentAccess, RenderGraph, RendererListCullPolicy, ResourceStateFlags, RgPersistentTexture,
@@ -329,18 +329,20 @@ impl RenderFeature for ShadowFeature {
                 let Some(list_id) = ctx.renderer_list_id(*tok)? else {
                     continue;
                 };
-                let group0 = ctx.build_named_bind_group(
-                    |env| env.pipelines[&pipe_key].group0(),
-                    |_res, _env, binder| {
-                        binder.bind_external_buffer("shadow", uniform);
-                        Ok(())
-                    },
-                )?;
-                let (rp, env) = ctx.split_raster_and_env()?;
-                rp.set_viewport(*viewport);
-                rp.set_scissor(*viewport);
-                rp.set_bind_group(0, &group0);
-                env.submit_renderer_list(rp, list_id)?;
+                {
+                    let rp = ctx.render_pass()?;
+                    rp.set_viewport(*viewport);
+                    rp.set_scissor(*viewport);
+                }
+                submit_renderer_list_with_group0(ctx, list_id, pipe_key, |ctx, g0_pipe| {
+                    ctx.build_named_bind_group(
+                        |env| env.pipelines[&g0_pipe].group0(),
+                        |_res, _env, binder| {
+                            binder.bind_external_buffer("shadow", uniform);
+                            Ok(())
+                        },
+                    )
+                })?;
             }
             Ok(())
         });

@@ -103,10 +103,16 @@ fn history_reuse_respects_usage_size_and_device_reset() {
 
 struct FakeQueue {
     device: gfx::DeviceId,
+    submitted: RefCell<Vec<gpu::Command>>,
 }
 
 impl gpu::Queue for FakeQueue {
-    fn submit(&self, _batch: Vec<gpu::CommandBuffer>) -> Result<gpu::SubmissionId> {
+    fn submit(&self, batch: Vec<gpu::CommandBuffer>) -> Result<gpu::SubmissionId> {
+        let mut recorded = self.submitted.borrow_mut();
+        recorded.clear();
+        for cb in batch {
+            recorded.extend(cb.into_commands(self.device)?);
+        }
         Ok(gpu::SubmissionId::new(self.device, 1))
     }
 
@@ -154,12 +160,67 @@ impl FakeDevice {
         Self {
             id,
             caps,
-            queue: FakeQueue { device: id },
+            queue: FakeQueue {
+                device: id,
+                submitted: RefCell::new(Vec::new()),
+            },
             surface: FakeSurface,
             created_textures: RefCell::new(Vec::new()),
             created_buffers: RefCell::new(Vec::new()),
             created_bind_groups: RefCell::new(0),
         }
+    }
+
+    /// Strictly validates WebGPU / Chrome Dawn bind-group compatibility across every draw call
+    /// recorded in the last submission: every slot `0..pipeline.layouts.len()` must have a bound
+    /// BindGroup whose layout entries exactly match the pipeline's expected layout (including
+    /// requiring an explicit empty BindGroup for non-null empty BindGroupLayouts).
+    pub(crate) fn validate_last_submission_bind_groups(&self) -> Result<()> {
+        let commands = self.queue.submitted.borrow();
+        for cmd in commands.iter() {
+            let gpu::Command::Render { label, commands, .. } = cmd else {
+                continue;
+            };
+            let mut active_pipe: Option<(String, Vec<Vec<gpu::BindingLayoutEntry>>)> = None;
+            let mut bound: [Option<Vec<gpu::BindingLayoutEntry>>; 4] = Default::default();
+            for rc in commands {
+                match rc {
+                    gpu::RenderCommand::Pipeline(p) => {
+                        let (plabel, layouts) =
+                            p.get::<(String, Vec<Vec<gpu::BindingLayoutEntry>>)>(self.id)?;
+                        active_pipe = Some((plabel.clone(), layouts.clone()));
+                    }
+                    gpu::RenderCommand::Binding(idx, bg, _) => {
+                        let entries = bg.get::<Vec<gpu::BindingLayoutEntry>>(self.id)?;
+                        if let Some(slot) = bound.get_mut(*idx as usize) {
+                            *slot = Some(entries.clone());
+                        }
+                    }
+                    gpu::RenderCommand::Draw(_, _) | gpu::RenderCommand::DrawIndexed(_, _, _) => {
+                        let Some((plabel, expected)) = active_pipe.as_ref() else {
+                            return Err(Error(format!("draw without pipeline in pass '{label}'")));
+                        };
+                        for (idx, exp_entries) in expected.iter().enumerate() {
+                            match bound.get(idx).and_then(Option::as_ref) {
+                                None => {
+                                    return Err(Error(format!(
+                                        "pass '{label}' pipeline '{plabel}': missing bind group at index {idx} (expected {exp_entries:?})"
+                                    )));
+                                }
+                                Some(got) if got != exp_entries => {
+                                    return Err(Error(format!(
+                                        "pass '{label}' pipeline '{plabel}': bind group layout mismatch at index {idx}: expected {exp_entries:?}, got {got:?}"
+                                    )));
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn default_wgpu_like() -> Self {
@@ -276,20 +337,31 @@ impl gpu::Device for FakeDevice {
     }
 
     fn bind_group_layout(&self, entries: &[gpu::BindingLayoutEntry]) -> Result<gpu::BindGroupLayout> {
-        Ok(gpu::BindGroupLayout::new(self.id, entries.to_vec()))
+        let mut sorted = entries.to_vec();
+        sorted.sort_unstable_by_key(|e| e.binding);
+        Ok(gpu::BindGroupLayout::new(self.id, sorted))
     }
 
     fn bind_group(
         &self,
-        _layout: &gpu::BindGroupLayout,
+        layout: &gpu::BindGroupLayout,
         _entries: &[gpu::BindingEntry<'_>],
     ) -> Result<gfx::Bindings> {
         *self.created_bind_groups.borrow_mut() += 1;
-        Ok(gfx::Bindings::new(self.id, ()))
+        let layout_entries = layout.get::<Vec<gpu::BindingLayoutEntry>>(self.id)?.clone();
+        Ok(gfx::Bindings::new(self.id, layout_entries))
     }
 
-    fn graphics_pipeline(&self, _desc: &gpu::GraphicsPipelineDesc<'_>) -> Result<gfx::GraphicsPipeline> {
-        Ok(gfx::GraphicsPipeline::new(self.id, ()))
+    fn graphics_pipeline(&self, desc: &gpu::GraphicsPipelineDesc<'_>) -> Result<gfx::GraphicsPipeline> {
+        let layouts = desc
+            .layout
+            .iter()
+            .map(|l| Ok(l.get::<Vec<gpu::BindingLayoutEntry>>(self.id)?.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(gfx::GraphicsPipeline::new(
+            self.id,
+            (desc.label.to_owned(), layouts),
+        ))
     }
 
     fn compute_pipeline(&self, _desc: &gpu::ComputePipelineDesc<'_>) -> Result<gpu::ComputePipeline> {

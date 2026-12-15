@@ -553,6 +553,7 @@ mod tests {
                 DrawItem {
                     sort_key: 1,
                     pipeline_idx: 0,
+                    pass_group_idx: 0,
                     material_group_idx: Some(0),
                     object_group_idx: 0,
                     object_offset: 0,
@@ -569,6 +570,7 @@ mod tests {
                 DrawItem {
                     sort_key: 2,
                     pipeline_idx: 0,
+                    pass_group_idx: 0,
                     material_group_idx: Some(0),
                     object_group_idx: 0,
                     object_offset: 512,
