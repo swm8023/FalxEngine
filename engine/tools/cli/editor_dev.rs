@@ -42,7 +42,13 @@ pub fn run(
     let _lifetime = vite.stdin.take();
     let shutdown = backend.shutdown_handle();
     let srv_bg = Arc::clone(&project_server);
-    let worker = thread::spawn(move || backend.run_router(move |req| srv_bg.route(req)));
+    let worker = thread::spawn(move || {
+        backend.run_router_with_ws(
+            move |req| srv_bg.route(req),
+            |path| path == "/api/profiler/ws",
+            crate::profiler_bridge::handle_editor_ws,
+        )
+    });
     let status = vite.wait();
     shutdown.stop();
     worker.join().map_err(|_| "editor backend panicked")??;

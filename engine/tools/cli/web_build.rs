@@ -20,11 +20,12 @@ fn cargo_target_dir(root: &Path) -> PathBuf {
         .unwrap_or_else(|| root.join("target"))
 }
 
-pub fn cargo(
+pub fn cargo_with_features(
     root: &Path,
     package: &str,
     target: &str,
     shaders: Option<NativeShaders<'_>>,
+    extra_features: &[&str],
 ) -> Result<PathBuf> {
     let target_dir = cargo_target_dir(root);
     let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
@@ -41,6 +42,7 @@ pub fn cargo(
             "--target-dir",
         ])
         .arg(&target_dir);
+    let mut features: Vec<&str> = extra_features.to_vec();
     if let Some(shaders) = shaders {
         let mut flags = std::env::var_os("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
         if !flags.is_empty() {
@@ -53,11 +55,13 @@ pub fn cargo(
                 command.env("FALX_DXIL_DIR", directory);
             }
             NativeShaders::Spirv(directory) => {
-                command
-                    .args(["--features", "pc-vulkan"])
-                    .env("FALX_PC_SPIRV_DIR", directory);
+                features.push("pc-vulkan");
+                command.env("FALX_PC_SPIRV_DIR", directory);
             }
         }
+    }
+    if !features.is_empty() {
+        command.args(["--features", &features.join(",")]);
     }
     let status = command.status()?;
     if !status.success() {
@@ -67,13 +71,20 @@ pub fn cargo(
 }
 
 /// Builds a host-native release binary in the workspace (e.g. `falx-web-server` for Web export).
-pub fn host_binary(root: &Path, package: &str) -> Result<PathBuf> {
+pub fn host_binary_with_features(
+    root: &Path,
+    package: &str,
+    extra_features: &[&str],
+) -> Result<PathBuf> {
     let target_dir = cargo_target_dir(root);
-    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .current_dir(root)
+    let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.current_dir(root)
         .args(["build", "--locked", "--release", "-p", package, "--target-dir"])
-        .arg(&target_dir)
-        .status()?;
+        .arg(&target_dir);
+    if !extra_features.is_empty() {
+        cmd.args(["--features", &extra_features.join(",")]);
+    }
+    let status = cmd.status()?;
     if !status.success() {
         return Err(format!("building {package} failed ({status})").into());
     }
@@ -85,8 +96,14 @@ pub fn host_binary(root: &Path, package: &str) -> Result<PathBuf> {
     Ok(target_dir.join("release").join(exe_name))
 }
 
-fn wasm(root: &Path, output: &Path, package: &str, name: &str) -> Result<()> {
-    let built = cargo(root, package, WASM_TARGET, None)?;
+fn wasm_with_features(
+    root: &Path,
+    output: &Path,
+    package: &str,
+    name: &str,
+    extra_features: &[&str],
+) -> Result<()> {
+    let built = cargo_with_features(root, package, WASM_TARGET, None, extra_features)?;
     let input = built.join(format!("{}.wasm", package.replace('-', "_")));
     wasm_bindgen_cli_support::Bindgen::new()
         .input_path(input)
@@ -95,6 +112,10 @@ fn wasm(root: &Path, output: &Path, package: &str, name: &str) -> Result<()> {
         .web(true)?
         .generate(output)?;
     Ok(())
+}
+
+fn wasm(root: &Path, output: &Path, package: &str, name: &str) -> Result<()> {
+    wasm_with_features(root, output, package, name, &[])
 }
 
 fn copy(root: &Path, output: &Path, name: &str, from: &str) -> Result<()> {
@@ -201,13 +222,29 @@ pub fn editor(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn player(root: &Path, output: &Path) -> Result<()> {
-    wasm(root, output, "falx-web", "runtime")?;
+pub fn player_with_profiler(root: &Path, output: &Path, enable_profiler: bool) -> Result<()> {
+    let features: &[&str] = if enable_profiler { &["profiler"] } else { &[] };
+    wasm_with_features(root, output, "falx-web", "runtime", features)?;
     browser_host(root, output)?;
-    copy(
-        root,
-        output,
-        "index.html",
-        "engine/launchers/web/host/index.html",
-    )
+    if enable_profiler {
+        copy(
+            root,
+            output,
+            "profiler-client.js",
+            "engine/launchers/web/host/profiler-client.js",
+        )?;
+        copy(
+            root,
+            output,
+            "index.html",
+            "engine/launchers/web/host/index-profiler.html",
+        )
+    } else {
+        copy(
+            root,
+            output,
+            "index.html",
+            "engine/launchers/web/host/index.html",
+        )
+    }
 }

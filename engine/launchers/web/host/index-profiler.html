@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Falx Game</title>
+<style>
+  html,body { margin:0; width:100%; height:100%; background:#0e121a; color:#d6dde8; font:14px system-ui,sans-serif; }
+  canvas { display:block; width:100%; height:100%; touch-action:none; }
+  #status { position:fixed; bottom:20px; left:24px; white-space:pre-wrap; pointer-events:none; }
+</style>
+<canvas aria-label="游戏视口"></canvas>
+<div id="status" role="status">加载场景…</div>
+<script type="module">
+import { createEngine, orbitControls } from "./engine.js";
+import { attachWebProfiler } from "./profiler-client.js";
+const status = document.querySelector("#status");
+try {
+  const canvas = document.querySelector("canvas");
+  const engine = await createEngine(canvas, "./runtime.js", (message, error) => {
+    status.textContent = message; status.style.color = error ? "#ffb4ac" : "#d6dde8";
+  });
+  attachWebProfiler(engine);
+  orbitControls(canvas, engine);
+  await engine.load(new URL("./", location.href).href, "boot.json");
+  const timer = setInterval(() => {
+    const st = engine.exports.engine_status();
+    if (st === -1) { clearInterval(timer); return; }
+    if (st === 2) {
+      const pending = typeof engine.exports.engine_pending_assets === "function" ? engine.exports.engine_pending_assets() : 0;
+      const settled = typeof engine.exports.engine_assets_settled === "function" ? engine.exports.engine_assets_settled() : true;
+      if (settled) { status.textContent = ""; clearInterval(timer); }
+      else { status.textContent = `异步加载资源中 (剩余 ${pending})…`; }
+    }
+  }, 100);
+} catch (error) { status.textContent = error.message; }
+</script>
+</html>

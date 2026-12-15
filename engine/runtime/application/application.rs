@@ -230,6 +230,10 @@ impl Application {
         Ok(())
     }
 
+    pub fn set_frame_number(&mut self, number: u64) {
+        self.number = number;
+    }
+
     pub fn game(&mut self, dt: f32) -> Result<Vec<(SceneDelta, Vec<RenderCamera>)>> {
         crate::profile_set_frame!(self.number);
         crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::Tick", self.number);

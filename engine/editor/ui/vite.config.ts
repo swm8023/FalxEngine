@@ -11,6 +11,10 @@ const backend: ProxyOptions = {
   // enforces same-origin validation accurately for localhost and LAN/remote hosts.
   changeOrigin: false,
 };
+const backendWs: ProxyOptions = {
+  ...backend,
+  ws: true,
+};
 
 export default defineConfig({
   root: uiRoot,
@@ -27,6 +31,7 @@ export default defineConfig({
     strictPort: false,
     cors: false,
     proxy: {
+      "^/api/profiler/ws": backendWs,
       "^/api/": backend,
       "^/\\.falx/": backend,
       "^/assets/": backend,

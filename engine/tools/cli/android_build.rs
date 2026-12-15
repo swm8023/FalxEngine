@@ -81,7 +81,7 @@ impl Sdk {
         })
     }
 
-    fn build_player(&self, root: &Path, shaders: &Path) -> Result<PathBuf> {
+    fn build_player(&self, root: &Path, shaders: &Path, enable_profiler: bool) -> Result<PathBuf> {
         let mut flags = env::var_os("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
         if !flags.is_empty() {
             flags.push("\u{1f}");
@@ -90,25 +90,26 @@ impl Sdk {
             "-Clink-arg=--target={RUST_TARGET}{MIN_SDK}\u{1f}-Clink-arg=-Wl,-z,max-page-size=16384"
         ));
         let target = root.join("target");
-        command(
-            "building ARM64 Android player",
-            Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-                .current_dir(root)
-                .args([
-                    "build",
-                    "--locked",
-                    "--release",
-                    "--target",
-                    RUST_TARGET,
-                    "-p",
-                    "falx-android",
-                    "--target-dir",
-                ])
-                .arg(&target)
-                .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &self.clang)
-                .env("CARGO_ENCODED_RUSTFLAGS", flags)
-                .env("FALX_SPIRV_DIR", shaders),
-        )?;
+        let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        cmd.current_dir(root)
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "--target",
+                RUST_TARGET,
+                "-p",
+                "falx-android",
+                "--target-dir",
+            ])
+            .arg(&target)
+            .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &self.clang)
+            .env("CARGO_ENCODED_RUSTFLAGS", flags)
+            .env("FALX_SPIRV_DIR", shaders);
+        if enable_profiler {
+            cmd.args(["--features", "profiler"]);
+        }
+        command("building ARM64 Android player", &mut cmd)?;
         Ok(target
             .join(RUST_TARGET)
             .join("release")
@@ -174,11 +175,16 @@ fn label_resource(name: &str) -> String {
     format!("<resources><string name=\"falx_app_name\">&quot;{label}&quot;</string></resources>")
 }
 
-fn manifest(name: &str) -> String {
+fn manifest(name: &str, enable_profiler: bool) -> String {
     let id = app_id(name);
+    let internet_perm = if enable_profiler {
+        "\n    <uses-permission android:name=\"android.permission.INTERNET\"/>"
+    } else {
+        ""
+    };
     format!(
         r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="{id}" android:versionCode="1" android:versionName="1.0">
+    package="{id}" android:versionCode="1" android:versionName="1.0">{internet_perm}
     <uses-feature android:name="android.hardware.vulkan.version" android:version="4194304" android:required="true"/>
     <application android:label="@string/falx_app_name" android:hasCode="false" android:debuggable="true" android:extractNativeLibs="false">
         <activity android:name="android.app.NativeActivity" android:exported="true"
@@ -242,6 +248,7 @@ fn assemble_apk(
     output: &Path,
     library: &Path,
     paks: &BTreeMap<String, Vec<u8>>,
+    profiler_toml: Option<&str>,
 ) -> Result<()> {
     let mut resources = ZipArchive::new(File::open(base)?)?;
     let mut apk = ZipWriter::new(File::create(output)?);
@@ -253,6 +260,10 @@ fn assemble_apk(
     io::copy(&mut File::open(library)?, &mut apk)?;
     apk.start_file("assets/paks.json", stored)?;
     apk.write_all(&project_assets::paks_manifest_json(paks))?;
+    if let Some(toml) = profiler_toml {
+        apk.start_file("assets/profiler.toml", stored)?;
+        apk.write_all(toml.as_bytes())?;
+    }
     for (pak_name, pak_bytes) in paks {
         apk.start_file(format!("assets/{pak_name}"), stored)?;
         apk.write_all(pak_bytes)?;
@@ -268,6 +279,7 @@ pub fn bundle_from_store(
     manifest_info: &ProjectManifest,
     settings: &RenderSettings,
     registry: &AssetRegistry,
+    opts: crate::export::ExportOptions,
 ) -> Result<Vec<u8>> {
     let sdk = Sdk::find()?;
     let shaders = stage.join("spirv");
@@ -281,7 +293,7 @@ pub fn bundle_from_store(
         Target::Android,
     )?;
     fs::write(shaders.join("shaders.fshader"), shader_library.encode()?)?;
-    let library = sdk.build_player(root, &shaders)?;
+    let library = sdk.build_player(root, &shaders, opts.profiler)?;
     let manifest_file = stage.join("AndroidManifest.xml");
     let base = stage.join("base.apk");
     let raw = stage.join("raw.apk");
@@ -294,7 +306,7 @@ pub fn bundle_from_store(
         resources.join("values/strings.xml"),
         label_resource(&manifest_info.name),
     )?;
-    fs::write(&manifest_file, manifest(&manifest_info.name))?;
+    fs::write(&manifest_file, manifest(&manifest_info.name, opts.profiler))?;
     let aapt2 = sdk.tools.join(executable("aapt2"));
     command(
         "compiling Android resources",
@@ -322,7 +334,17 @@ pub fn bundle_from_store(
             ])
             .arg(&compiled_resources),
     )?;
-    assemble_apk(&base, &raw, &library, &paks)?;
+    let profiler_toml = opts.profiler.then(|| {
+        falx_runtime::profiler::remote::ProfilerListenConfig {
+            host: "0.0.0.0".into(),
+            port: opts
+                .profiler_port
+                .unwrap_or(falx_runtime::profiler::remote::DEFAULT_PROFILER_PORT),
+            enabled: true,
+        }
+        .to_toml()
+    });
+    assemble_apk(&base, &raw, &library, &paks, profiler_toml.as_deref())?;
     let zipalign = sdk.tools.join(executable("zipalign"));
     command(
         "aligning Android APK",
@@ -376,7 +398,10 @@ mod tests {
     #[test]
     fn manifest_uses_a_stable_package_id_and_escapes_labels() {
         let name = "场景 <A> & \"demo\"";
-        let xml = manifest(name);
+        let xml = manifest(name, false);
+        assert!(!xml.contains("android.permission.INTERNET"));
+        let xml_prof = manifest(name, true);
+        assert!(xml_prof.contains("android.permission.INTERNET"));
         assert!(xml.contains(&app_id(name)));
         assert!(label_resource(name).contains("场景 &lt;A&gt; &amp;"));
         assert!(xml.contains("@string/falx_app_name"));

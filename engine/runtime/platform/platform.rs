@@ -1,5 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http_server;
+#[cfg(all(feature = "profiler", not(target_arch = "wasm32")))]
+pub mod websocket;
 
 #[cfg(target_arch = "wasm32")]
 pub mod browser {

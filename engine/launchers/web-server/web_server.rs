@@ -27,6 +27,10 @@ struct Options {
     directory: Option<PathBuf>,
     host: String,
     port: u16,
+    #[cfg(feature = "profiler")]
+    profiler_bind: Option<String>,
+    #[cfg(feature = "profiler")]
+    profiler_port: Option<u16>,
     help: bool,
 }
 
@@ -37,6 +41,10 @@ impl Options {
             directory: None,
             host: "0.0.0.0".to_owned(),
             port: 8810,
+            #[cfg(feature = "profiler")]
+            profiler_bind: None,
+            #[cfg(feature = "profiler")]
+            profiler_port: None,
             help: false,
         };
         while let Some(arg) = iter.next() {
@@ -61,6 +69,27 @@ impl Options {
                         .ok_or("invalid port")?
                         .parse()
                         .map_err(|_| "--port must be between 0 and 65535")?;
+                }
+                #[cfg(feature = "profiler")]
+                Some("--profiler-bind") => {
+                    opts.profiler_bind = Some(
+                        iter.next()
+                            .ok_or("--profiler-bind requires host:port")?
+                            .to_str()
+                            .ok_or("invalid --profiler-bind")?
+                            .to_owned(),
+                    );
+                }
+                #[cfg(feature = "profiler")]
+                Some("--profiler-port") => {
+                    opts.profiler_port = Some(
+                        iter.next()
+                            .ok_or("--profiler-port requires a port number")?
+                            .to_str()
+                            .ok_or("invalid --profiler-port")?
+                            .parse()
+                            .map_err(|_| "--profiler-port must be between 0 and 65535")?,
+                    );
                 }
                 _ => return Err(format!("unknown argument: {}", arg.to_string_lossy()).into()),
             }
@@ -244,6 +273,32 @@ fn run() -> Result<()> {
         vfs.entry_count(),
         addr.port()
     );
+    #[cfg(feature = "profiler")]
+    {
+        let file_toml = fs::read_to_string(dir.join("profiler.toml")).ok();
+        let cfg = falx_runtime::profiler::remote::resolve_native_config(
+            opts.profiler_bind.as_deref(),
+            opts.profiler_port,
+            file_toml.as_deref(),
+        );
+        if cfg.enabled {
+            let relay = falx_runtime::profiler::remote::WebProfilerRelay::start(&cfg.bind_addr())?;
+            println!(
+                "Falx Web Profiler Relay listening on {} (browser WS /__falx_profiler/ws)",
+                relay.address()
+            );
+            io::stdout().flush()?;
+            let ws_handler = relay.ws_handler();
+            let res = server.run_router_with_ws(
+                move |req| vfs.route(req),
+                |path| path == "/__falx_profiler/ws",
+                ws_handler,
+            );
+            relay.stop();
+            res?;
+            return Ok(());
+        }
+    }
     io::stdout().flush()?;
     server.run_router(move |req| vfs.route(req))?;
     Ok(())

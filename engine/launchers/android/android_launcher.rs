@@ -133,6 +133,7 @@ impl Workers {
         let asset_io = thread::Builder::new()
             .name("Falx AssetIO".into())
             .spawn(move || -> Result<()> {
+                falx_runtime::profile_thread!("Falx AssetIO");
                 let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy::default());
                 streamer.enqueue_dependencies(&CookedAsset::Scene(entry_for_io));
                 while !io_stop.load(Ordering::Acquire) {
@@ -145,6 +146,10 @@ impl Workers {
                         if io_stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
+                        falx_runtime::profile_scope!(
+                            falx_runtime::profiler::MODULE_CPU,
+                            "AssetIO::LoadSingle"
+                        );
                         match ready(loader.load_single(uid)) {
                             Ok(asset) => {
                                 streamer.complete(generation, uid, &asset);
@@ -175,10 +180,12 @@ impl Workers {
             thread::Builder::new()
                 .name("Falx Game".into())
                 .spawn(move || -> Result<()> {
+                    falx_runtime::profile_thread!("Falx Game");
                     let mut app = Application::default();
                     app.load_scene_asset(&entry_scene, 1, 1)?;
                     let origin = std::time::Instant::now();
                     let mut stream_settled = false;
+                    let mut frame_seq = 0_u64;
                     while !game_stop.load(Ordering::Acquire) {
                         if !stream_settled {
                             loop {
@@ -203,8 +210,12 @@ impl Workers {
                         if dimensions != 0 {
                             app.resize((dimensions >> 32) as u32, dimensions as u32);
                             let dt = app.elapsed_seconds(origin.elapsed().as_secs_f64());
+                            let frame_id = frame_seq;
+                            frame_seq = frame_seq.wrapping_add(1);
+                            app.set_frame_number(frame_id);
                             let extracted = app.game(dt)?;
                             if let Err(TrySendError::Disconnected(_)) = game_tx.try_send((
+                                frame_id,
                                 extracted,
                                 app.pipelines.clone(),
                                 app.targets.clone(),
@@ -220,11 +231,11 @@ impl Workers {
             thread::Builder::new()
                 .name("Falx Render".into())
                 .spawn(move || -> Result<()> {
+                    falx_runtime::profile_thread!("Falx Render");
                     let mut scenes = HashMap::new();
-                    for (number, (extracted, pipelines, targets)) in game_rx.into_iter().enumerate()
-                    {
+                    for (frame_id, extracted, pipelines, targets) in game_rx {
                         let frame = render_frame(
-                            number as u64,
+                            frame_id,
                             &mut scenes,
                             extracted,
                             &pipelines,
@@ -317,11 +328,24 @@ impl Surface {
         if !matching_target || frame.pbr_passes.is_empty() {
             return Ok(());
         }
+        #[cfg(feature = "profiler")]
+        let frame_start_ns = falx_runtime::profiler::now_ns();
         let drawn = self.pbr.draw(
             &mut self.device,
             unsafe { PbrShaders::embedded_native(library) },
             &frame,
         )?;
+        #[cfg(feature = "profiler")]
+        if drawn {
+            let frame_end_ns = falx_runtime::profiler::now_ns();
+            falx_runtime::profiler::record_frame_summary(
+                frame.number,
+                frame_start_ns,
+                frame_end_ns,
+                frame_end_ns.saturating_sub(frame_start_ns),
+                0,
+            );
+        }
         if drawn && self.presented != Some(size) {
             log::info!(
                 target: "falx::render",
@@ -406,6 +430,47 @@ fn render_loop(app: &AndroidApp, workers: &Workers, library: &ShaderLibrary) -> 
 }
 
 fn run(app: &AndroidApp) -> Result<()> {
+    falx_runtime::profile_thread!("Falx RHI");
+    #[cfg(feature = "profiler")]
+    let _profiler_server = {
+        let external_toml = app
+            .external_data_path()
+            .and_then(|dir| std::fs::read_to_string(dir.join("profiler.toml")).ok());
+        let apk_toml = app.asset_manager().open(c"profiler.toml").and_then(|mut f| {
+            let mut s = String::new();
+            f.read_to_string(&mut s).ok().map(|_| s)
+        });
+        let cfg = falx_runtime::profiler::remote::resolve_android_config(
+            external_toml.as_deref(),
+            apk_toml.as_deref(),
+        );
+        if cfg.enabled {
+            match falx_runtime::profiler::remote::ProfilerTcpServer::start(
+                &cfg.bind_addr(),
+                falx_runtime::profiler::PlatformKind::AndroidVulkan,
+                "FalxAndroid".into(),
+                "Android Vulkan".into(),
+            ) {
+                Ok(srv) => {
+                    log::info!(
+                        target: "falx::profiler",
+                        "Android profiler listening on {}",
+                        srv.address()
+                    );
+                    Some(srv)
+                }
+                Err(err) => {
+                    log::warn!(
+                        target: "falx::profiler",
+                        "Android profiler listener failed: {err}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
     let bytes = RENDER_SHADERS.ok_or_else(|| {
         Error("missing embedded SPIR-V library. Build through falx-cli export".into())
     })?;
