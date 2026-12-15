@@ -63,6 +63,7 @@ pub struct ModelSlotInfo {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelInspection {
+    pub active_variant: Option<usize>,
     pub uid: AssetUid,
     pub package_path: String,
     pub source_file: String,
@@ -122,6 +123,7 @@ pub fn create_material_asset(
     )?;
     let uid = AssetUid::generate(project.files.len() as u64 + 1, hash_str(&rel));
     let mat = MaterialToml {
+        pbr: None,
         uid,
         shader: builtin_uids::lit_shader(),
         base_color: [0.85, 0.85, 0.85, 1.0],
@@ -646,6 +648,7 @@ pub fn model_inspection(
         .collect();
 
     ModelInspection {
+        active_variant: model_meta.active_variant,
         info,
         uid: rec.uid,
         package_path: rec.package_path.as_str().to_owned(),

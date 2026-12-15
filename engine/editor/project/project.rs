@@ -42,6 +42,7 @@ impl DirectoryProject {
         let mat_ground_uid = AssetUid::deterministic("falx.default", "/assets/materials/ground");
 
         let mat_cube = MaterialToml {
+            pbr: None,
             uid: mat_cube_uid,
             shader: builtin_uids::lit_shader(),
             base_color: [0.33, 0.66, 0.87, 1.0],
@@ -68,6 +69,7 @@ impl DirectoryProject {
             emissive_texture: None,
         };
         let mat_ground = MaterialToml {
+            pbr: None,
             uid: mat_ground_uid,
             shader: builtin_uids::lit_shader(),
             base_color: [0.28, 0.31, 0.36, 1.0],

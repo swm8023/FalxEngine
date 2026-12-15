@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod cooked;
 pub mod mount;
+pub mod pbr;
 pub mod shader;
 pub mod streamer;
 pub mod uid;

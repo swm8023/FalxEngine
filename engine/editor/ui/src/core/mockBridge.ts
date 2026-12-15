@@ -679,6 +679,7 @@ export class MockEngineBridge implements EngineBridge {
     };
   }
 
+  async setModelVariant(): Promise<void> { throw new Error("模拟工程没有材质变体"); }
   async overrideModelSlot(modelUid: string, _slotKey: string, matUid: string): Promise<void> {
     this.modelSlotOverride.set(modelUid, matUid || null);
     this.dirty = true;

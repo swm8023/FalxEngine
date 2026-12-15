@@ -35,7 +35,12 @@ pub struct Surface {
 
 impl Surface {
     pub fn emission(&self, uv: Vec2) -> Vec3 {
-        let factor = Vec3::from_array(self.material.emissive_factor);
+        let strength = self
+            .material
+            .pbr
+            .as_ref()
+            .map_or(1., |p| p.emissive_strength);
+        let factor = Vec3::from_array(self.material.emissive_factor) * strength;
         if let Some(map) = &self.emissive {
             let (color, _) = map.sample(uv);
             // Use the same approximate sRGB decoding as thumbnail albedo.
@@ -45,10 +50,11 @@ impl Surface {
         }
     }
 
-    fn shade(&self, uv: Vec2, n: Vec3) -> Option<[u8; 4]> {
+    fn shade(&self, uv: Vec2, n: Vec3, vertex: [f32; 4]) -> Option<[u8; 4]> {
         let mat = &self.material;
         let mut base = Vec3::new(mat.base_color[0], mat.base_color[1], mat.base_color[2]);
-        let mut alpha = mat.base_color[3];
+        base *= Vec3::new(vertex[0], vertex[1], vertex[2]);
+        let mut alpha = mat.base_color[3] * vertex[3];
         if let Some(map) = &self.albedo {
             let (color, opacity) = map.sample(uv);
             base *= color * color;
@@ -68,6 +74,11 @@ impl Surface {
         let color = base * (0.32 + key * 0.72)
             + self.emission(uv)
             + Vec3::splat(spec * (0.08 + 0.24 * mat.metallic) + rim * 0.09);
+        let color = if mat.pbr.as_ref().is_some_and(|p| p.unlit) {
+            base
+        } else {
+            color
+        };
         let [r, g, b] = color.to_array().map(|c| (c.sqrt() * 255.) as u8);
         Some([r, g, b, 255])
     }
@@ -135,6 +146,7 @@ pub fn render(
             let min = a.min(b).min(c);
             let max = a.max(b).max(c);
             let normals = ids.map(|i| view(Vec3::from_array(mesh.vertices[i].normal)));
+            let colors = ids.map(|i| mesh.vertices[i].color);
             let uvs = ids.map(|i| Vec2::from_array(mesh.vertices[i].uv));
             for y in (min.y as u32)..(max.y.ceil() as u32).min(side) {
                 for x in (min.x as u32)..(max.x.ceil() as u32).min(side) {
@@ -152,7 +164,10 @@ pub fn render(
                     }
                     let n = (normals[0] * u + normals[1] * v + normals[2] * w).normalize_or_zero();
                     let uv = uvs[0] * u + uvs[1] * v + uvs[2] * w;
-                    if let Some(pixel) = mat.shade(uv, if n.z < 0. { -n } else { n }) {
+                    let color = std::array::from_fn(|k| {
+                        colors[0][k] * u + colors[1][k] * v + colors[2][k] * w
+                    });
+                    if let Some(pixel) = mat.shade(uv, if n.z < 0. { -n } else { n }, color) {
                         depth[i] = z;
                         rgba[i * 4..i * 4 + 4].copy_from_slice(&pixel);
                     }

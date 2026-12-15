@@ -148,7 +148,43 @@ export interface EditorStateSnapshot {
   pendingDeletes: string[];
 }
 
+export interface PbrMap {
+  texture?: string | null;
+  uv: number;
+  offset: number[];
+  scale: number[];
+  rotation: number;
+  wrap: number[];
+  mag_filter: number;
+  min_filter: number;
+}
+
+export interface PbrFeatures {
+  unlit: boolean;
+  emissive_strength: number;
+  coat_normal_scale: number;
+  specular: number;
+  specular_color: number[];
+  ior: number;
+  transmission: number;
+  thickness: number;
+  attenuation_distance?: number | null;
+  attenuation_color: number[];
+  dispersion: number;
+  sheen_color: number[];
+  sheen_roughness: number;
+  iridescence: number;
+  iridescence_ior: number;
+  thickness_min_nm: number;
+  thickness_max_nm: number;
+  anisotropy: number;
+  anisotropy_rotation: number;
+  retroreflection: number;
+  maps: Record<string, PbrMap>;
+}
+
 export interface MaterialData {
+  pbr?: PbrFeatures;
   uid: string;
   shader: string;
   base_color: [number, number, number, number];
@@ -237,7 +273,9 @@ export interface ModelSlotInfo {
 }
 
 export interface ModelInspection {
+  active_variant?: number | null;
   info?: {
+    variants?: string[];
     skins: Array<{
       name: string;
       joints: string[];

@@ -316,6 +316,8 @@ fn fallback_quad_mesh(
     for (fi, (n, corners, tan)) in faces.iter().enumerate() {
         for (p, t) in corners.iter().zip(uv) {
             vertices.push(MeshVertex {
+                color: [1.; 4],
+                extra_uv: [0.; 4],
                 position: *p,
                 normal: *n,
                 tangent: *tan,
@@ -438,6 +440,8 @@ pub fn fallback_sphere_mesh() -> MeshAsset {
             let (sp, cp) = phi.sin_cos();
             let n = [st * cp, ct, st * sp];
             vertices.push(MeshVertex {
+                color: [1.; 4],
+                extra_uv: [0.; 4],
                 position: [n[0] * 0.5, n[1] * 0.5, n[2] * 0.5],
                 normal: n,
                 tangent: [-sp, 0.0, cp, 1.0],
@@ -453,7 +457,7 @@ pub fn fallback_sphere_mesh() -> MeshAsset {
             let b = (r + 1) * stride + s;
             let c = b + 1;
             let d = a + 1;
-            indices.extend_from_slice(&[a, b, d, d, b, c]);
+            indices.extend_from_slice(&[a, d, b, d, c, b]);
         }
     }
     MeshAsset {

@@ -212,17 +212,7 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
                 }
             }
             CookedAsset::Material(mat) => {
-                for tex in [
-                    mat.base_color_texture,
-                    mat.normal_texture,
-                    mat.metallic_roughness_texture,
-                    mat.occlusion_texture,
-                    mat.emissive_texture,
-                    mat.detail.as_ref().map(|d| d.texture),
-                ]
-                .into_iter()
-                .flatten()
-                {
+                for tex in mat.dependencies() {
                     push(tex, ResourceKind::Texture);
                 }
             }

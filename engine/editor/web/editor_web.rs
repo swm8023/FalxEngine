@@ -296,7 +296,12 @@ pub fn editor_sync_backend() -> i32 {
                 }
             });
         }
+        // Syncing metadata rebuilds the scene, but the user is still on the asset tab.
+        let preview = runtime::with(|s| s.app.active_world);
         sync_main_preview()?;
+        if let Some(world @ (WORLD_MODEL_PREVIEW | WORLD_MATERIAL_PREVIEW)) = preview {
+            runtime::activate_world(world)?;
+        }
         Ok(take_pending_remote_json())
     })();
     match res {
@@ -977,13 +982,40 @@ pub fn editor_prepare_model_slot_write(
     slot_key: String,
     mat_uid: String,
 ) -> i32 {
+    prepare_model_write(model_uid, |model| {
+        if mat_uid.is_empty() {
+            model.material_overrides.remove(&slot_key);
+        } else {
+            model
+                .material_overrides
+                .insert(slot_key, AssetUid::parse(&mat_uid)?);
+        }
+        Ok(())
+    })
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_prepare_model_variant_write(model_uid: String, variant: i32) -> i32 {
+    prepare_model_write(model_uid, |model| {
+        if variant < -1
+            || (variant >= 0
+                && model.info.as_ref().is_some_and(|info| {
+                    !info.variants.is_empty() && variant as usize >= info.variants.len()
+                }))
+        {
+            return Err(Error("invalid model variant".into()));
+        }
+        model.active_variant = usize::try_from(variant).ok();
+        Ok(())
+    })
+}
+
+fn prepare_model_write(
+    model_uid: String,
+    apply: impl FnOnce(&mut falx_build::meta::ModelMeta) -> Result<()>,
+) -> i32 {
     let res = (|| -> Result<Vec<u8>> {
         let muid = AssetUid::parse(&model_uid)?;
-        let mat = if mat_uid.is_empty() {
-            None
-        } else {
-            Some(AssetUid::parse(&mat_uid)?)
-        };
         let (path, content) = EDITOR.with(|e| -> Result<(String, String)> {
             let proj = &e.borrow().project;
             let rec = proj
@@ -1003,14 +1035,10 @@ pub fn editor_prepare_model_slot_write(
                 .model
                 .as_mut()
                 .ok_or_else(|| Error("missing [model] section".into()))?;
-            if let Some(u) = mat {
-                model_meta.material_overrides.insert(slot_key, u);
-            } else {
-                model_meta.material_overrides.remove(&slot_key);
-            }
+            apply(model_meta)?;
             let out_bytes = meta.to_toml_bytes()?;
-            let content = String::from_utf8(out_bytes)
-                .map_err(|_| Error("non-UTF8 model meta".into()))?;
+            let content =
+                String::from_utf8(out_bytes).map_err(|_| Error("non-UTF8 model meta".into()))?;
             Ok((meta_path, content))
         })?;
         Ok(serde_json::to_vec(&serde_json::json!({ "path": path, "content": content }))

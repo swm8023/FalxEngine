@@ -1,3 +1,4 @@
+import { PbrControls, defaultPbr } from "./PbrControls";
 import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "@/components/Icon";
 import { EmitterControls, PlaneControls, ProbeControls, ScalarInput, SurfaceControls } from "./SurfaceControls";
@@ -96,6 +97,7 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
   );
   const asset = snapshot.assets.find((a) => a.uid === uid);
 
+  const builtinLit = shaders.some(s => s.uid === mat.shader && s.builtin);
   const applyMaterial = (next: MaterialData, syncNow: boolean) => {
     if (!bridge) return;
     try {
@@ -172,6 +174,16 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
           </select>
         </div>
         <div className="field-grid">
+          <span className="field-label">光照模式</span>
+          <select id="mat-shading" value={mat.pbr?.unlit ? "unlit" : "lit"}
+            disabled={!builtinLit}
+            onChange={e => commit({ ...mat, pbr: { ...(mat.pbr ?? defaultPbr), unlit: e.target.value === "unlit" } })}>
+            <option value="lit">Lit · 物理光照</option>
+            <option value="unlit">Unlit · 无光照</option>
+          </select>
+        </div>
+        {mat.pbr?.unlit && <div className="model-note">仅使用底色、底色贴图、顶点色及透明设置。切回 Lit 可恢复其他材质层。</div>}
+        <div className="field-grid">
           <span className="field-label">Base Color</span>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <input
@@ -188,6 +200,7 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
             </span>
           </div>
         </div>
+        {!mat.pbr?.unlit && <>
         <div className="field-grid">
           <span className="field-label">Emissive</span>
           <input
@@ -221,7 +234,7 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
             <input
               id="mat-rough"
               type="range"
-              min={0.04}
+              min={0}
               max={1}
               step={0.02}
               value={mat.roughness}
@@ -236,8 +249,8 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
             <input
               id="mat-norm"
               type="range"
-              min={0}
-              max={2}
+              min={Math.min(-2, mat.normal_scale)}
+              max={Math.max(2, mat.normal_scale)}
               step={0.05}
               value={mat.normal_scale}
               onChange={(e) => commitCoalesced({ ...mat, normal_scale: Number(e.target.value) })}
@@ -245,6 +258,7 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
             <span className="range-val">{mat.normal_scale.toFixed(2)}</span>
           </div>
         </div>
+        </>}
         <div className="field-grid">
           <span className="field-label">双面渲染</span>
           <input
@@ -256,11 +270,15 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
         </div>
       </PropCard>
 
-      <PropCard title="表面与透光" badge="Lit">
-        <SurfaceControls mat={mat} commit={commit} drag={commitCoalesced} />
+      {builtinLit &&
+        <PropCard title="材质层与贴图坐标" badge="glTF">
+          <PbrControls mat={mat} textures={textures} commit={commit} />
+        </PropCard>}
+      <PropCard title="表面与透光" badge={mat.pbr?.unlit ? "Unlit" : "Lit"}>
+        <SurfaceControls builtinLit={builtinLit} mat={mat} commit={commit} drag={commitCoalesced} />
       </PropCard>
 
-      <PropCard title="表面细节" badge="Detail">
+      {!mat.pbr?.unlit && <PropCard title="表面细节" badge="Detail">
         <label className="field-grid" title="可在贴图导入规则中将高度图转换为线性细节贴图。">
           <span className="field-label">细节贴图</span>
           <select id="mat-t-detail" value={mat.detail?.texture ?? ""}
@@ -285,7 +303,7 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
               }} />
           </label>
         ))}
-      </PropCard>
+      </PropCard>}
       <PropCard title="贴图槽位" badge="UID Link">
         {(
           [
@@ -295,7 +313,7 @@ const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
             ["mat-t-occ", "Occlusion", "occlusion_texture"],
             ["mat-t-emi", "Emissive", "emissive_texture"],
           ] as const
-        ).map(([id, lbl, key]) => (
+        ).filter(([id]) => !mat.pbr?.unlit || id === "mat-t-base").map(([id, lbl, key]) => (
           <div key={key} className="field-grid">
             <span className="field-label">{lbl}</span>
             <select
@@ -400,6 +418,22 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
       )}
 
       <PropCard title="材质槽重定向 (.meta)" badge={`${info.material_slots.length} slots`}>
+        {!!info.info?.variants?.length && <>
+          <label className="field-grid">
+            <span className="field-label">材质变体</span>
+            <select id="me-variant" value={info.active_variant ?? -1} onChange={async e => {
+              if (!bridge) return;
+              try {
+                await bridge.setModelVariant(uid, Number(e.target.value));
+                syncFromBridge();
+              } catch (err) { pushLog((err as Error).message, "error"); }
+            }}>
+              <option value={-1}>原始材质</option>
+              {info.info.variants.map((name, i) => <option key={i} value={i}>{name}</option>)}
+            </select>
+          </label>
+          <div className="model-note">变体作用于整个模型，单独指定的槽位优先。</div>
+        </>}
         {info.material_slots.map((slot, idx) => (
           <div key={slot.slot_key} className="field-grid">
             <span className="field-label" title={slot.slot_key}>

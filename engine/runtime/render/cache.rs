@@ -9,6 +9,8 @@ use crate::foundation::{Error, Result};
 use crate::rhi::{gfx, gpu};
 use crate::scene::{AssetHandle, AssetStore};
 use std::collections::HashMap;
+#[path = "material_maps.rs"]
+mod material_maps;
 
 // Match the ownership of the underlying RHI buffer handles.
 #[cfg(target_arch = "wasm32")]
@@ -28,6 +30,7 @@ pub struct GpuMesh {
 }
 
 pub struct GpuTexture {
+    map_mip: Option<(CookedPixelFormat, crate::fileloader::cooked::TextureMip)>,
     pub version: u64,
     pub texture: gfx::Texture,
     pub view: gfx::TextureView,
@@ -47,6 +50,8 @@ pub struct GpuIbl {
 }
 
 pub struct GpuMaterial {
+    map_versions: material_maps::Versions,
+    pub map_buffer: gfx::Buffer,
     pub version: u64,
     pub uniform_buffer: gfx::Buffer,
     pub shader_uid: AssetUid,
@@ -63,6 +68,7 @@ pub struct GpuMaterial {
 }
 
 pub struct FallbackGpuResources {
+    empty_maps: gfx::Buffer,
     pub white_view: gfx::TextureView,
     pub flat_normal_view: gfx::TextureView,
     pub black_view: gfx::TextureView,
@@ -171,7 +177,10 @@ impl GpuResourceCache {
             let Some((cur_ver, asset)) = store.get_texture_by_uid(uid) else {
                 return Ok(self.textures.get(&uid));
             };
-            let gpu_tex = upload_texture(device, cur_ver, &asset.as_borrowed())?;
+            let mut gpu_tex = upload_texture(device, cur_ver, &asset.as_borrowed())?;
+            if self.release_cpu_textures_after_upload {
+                gpu_tex.map_mip = material_maps::mip(&asset.as_borrowed());
+            }
             self.textures.insert(uid, gpu_tex);
             if self.release_cpu_textures_after_upload {
                 store.release_texture_payload(uid, cur_ver);
@@ -189,7 +198,8 @@ impl GpuResourceCache {
         asset: &TextureAssetRef<'_>,
     ) -> Result<()> {
         self.ensure_device(device)?;
-        let gpu_tex = upload_texture(device, version, asset)?;
+        let mut gpu_tex = upload_texture(device, version, asset)?;
+        gpu_tex.map_mip = material_maps::mip(asset);
         self.textures.insert(uid, gpu_tex);
         Ok(())
     }
@@ -234,12 +244,32 @@ impl GpuResourceCache {
                 (def, v, a)
             }
         };
+        let versions = material_maps::versions(store, &asset);
         let needs_upload = self
             .materials
             .get(&resolved_uid)
-            .is_none_or(|g| g.version != ver);
+            .is_none_or(|g| g.version != ver || g.map_versions != versions);
         if needs_upload {
-            let gpu_mat = upload_material(device, ver, &asset)?;
+            let buffer = if let Some(existing) = self
+                .materials
+                .get(&resolved_uid)
+                .filter(|m| m.map_versions == versions)
+            {
+                existing.map_buffer.clone()
+            } else {
+                let pixels = material_maps::pack(self, store, &versions);
+                if pixels.is_empty() {
+                    self.fallbacks().empty_maps.clone()
+                } else {
+                    let b = device.buffer(
+                        pixels.len() as u64,
+                        gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
+                    )?;
+                    device.upload_buffer(&b, 0, &pixels)?;
+                    b
+                }
+            };
+            let gpu_mat = upload_material(device, ver, &asset, versions, buffer)?;
             self.materials.insert(resolved_uid, gpu_mat);
         }
         Ok(&self.materials[&resolved_uid])
@@ -308,6 +338,10 @@ fn create_fallbacks(device: &dyn gpu::Device) -> Result<FallbackGpuResources> {
     })?;
 
     Ok(FallbackGpuResources {
+        empty_maps: device.buffer(
+            material_maps::HEADER_BYTES as u64,
+            gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
+        )?,
         white_view,
         flat_normal_view,
         black_view,
@@ -453,6 +487,7 @@ fn upload_texture(
     let sampler = device.sampler_with(sampler_desc_from(asset.sampler))?;
 
     Ok(GpuTexture {
+        map_mip: None,
         version,
         texture,
         view,
@@ -524,8 +559,23 @@ fn material_flags(asset: &MaterialAsset) -> u32 {
     // just one fetch, while independent AO and MR maps keep separate reads.
     if asset.occlusion_texture.is_some()
         && asset.occlusion_texture == asset.metallic_roughness_texture
+        && asset.pbr.as_ref().is_none_or(|p| {
+            use crate::fileloader::pbr::MapSlot;
+            p.maps.get(&MapSlot::Occlusion) == p.maps.get(&MapSlot::MetalRough)
+        })
     {
         flags |= 1 << 9;
+    }
+    if let Some(p) = &asset.pbr {
+        flags |= 1 << 10;
+        if p.unlit {
+            flags |= 1 << 11;
+        }
+        for (slot, m) in &p.maps {
+            if m.texture.is_some() {
+                flags |= 1 << (*slot as u32 + 7);
+            }
+        }
     }
     flags
 }
@@ -534,9 +584,17 @@ fn upload_material(
     device: &dyn gpu::Device,
     version: u64,
     asset: &MaterialAsset,
+    map_versions: material_maps::Versions,
+    map_buffer: gfx::Buffer,
 ) -> Result<GpuMaterial> {
     let flags = material_flags(asset);
-    let mut bytes = Vec::with_capacity(144);
+    let mut bytes = Vec::with_capacity(816);
+    let transmission = asset
+        .pbr
+        .as_deref()
+        .filter(|p| !p.unlit && p.transmission > 0.);
+    let transmissive =
+        transmission.is_some() || asset.transmission.is_some_and(|layer| layer.amount > 0.);
     for f in asset.base_color {
         bytes.extend_from_slice(&f.to_le_bytes());
     }
@@ -576,19 +634,28 @@ fn upload_material(
     for f in asset.detail.map_or([0.; 4], |layer| layer.parameters()) {
         bytes.extend_from_slice(&f.to_le_bytes());
     }
-    for f in asset
+    let mut optics = asset
         .transmission
-        .map_or([0.; 4], |layer| layer.parameters())
-    {
-        bytes.extend_from_slice(&f.to_le_bytes());
+        .map_or([0.; 4], |layer| layer.parameters());
+    let mut lens = asset
+        .transmission
+        .map_or([0.; 4], |t| [t.lens_radius, t.dispersion, 0., 0.]);
+    if let Some(p) = transmission {
+        let eta = if p.ior == 0. { 10000. } else { p.ior };
+        optics = [
+            p.transmission,
+            eta,
+            p.thickness,
+            p.attenuation_distance.unwrap_or(1e20),
+        ];
+        lens = [0., (eta - 1.) * p.dispersion * 0.05, 0., 0.];
     }
-    for f in asset
-        .transmission
-        .map_or([0.; 4], |t| [t.lens_radius, t.dispersion, 0., 0.])
-    {
+    for f in optics.into_iter().chain(lens) {
         bytes.extend_from_slice(&f.to_le_bytes());
     }
     debug_assert_eq!(bytes.len(), 144);
+    material_maps::uniform(&mut bytes, asset);
+    debug_assert_eq!(bytes.len(), 816);
 
     let uniform_buffer = device.buffer(
         bytes.len() as u64,
@@ -597,11 +664,17 @@ fn upload_material(
     device.upload_buffer(&uniform_buffer, 0, &bytes)?;
 
     Ok(GpuMaterial {
+        map_versions,
+        map_buffer,
         version,
         uniform_buffer,
         shader_uid: asset.shader,
         use_base_color_texture: asset.base_color_texture.is_some(),
-        alpha_mode: asset.alpha_mode,
+        alpha_mode: if transmissive {
+            AlphaMode::Blend
+        } else {
+            asset.alpha_mode
+        },
         double_sided: asset.double_sided,
         base_color_tex: asset.base_color_texture,
         normal_tex: asset.normal_texture,
@@ -609,7 +682,7 @@ fn upload_material(
         occlusion_tex: asset.occlusion_texture,
         emissive_tex: asset.emissive_texture,
         detail_tex: asset.detail.map(|layer| layer.texture),
-        transmissive: asset.transmission.is_some_and(|layer| layer.amount > 0.),
+        transmissive,
     })
 }
 
