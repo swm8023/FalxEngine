@@ -27,6 +27,14 @@ FalxEngine 的资源加载体系围绕三个核心目标设计：跨平台共用
 - 每条缓存索引记录 `kind`、`source_hash`、`rule_hash`（基于当前平台有效 `.meta` 规则计算）、`cooker_version`、`content_hash` 与 `byte_len`。
 - 请求命中且文件长度与索引一致时直接复用；未命中或规则变化时，[ProjectServer](../../../engine/tools/cli/project_server.rs) 按 `(platform, uid)` 分组，通过 Singleflight 互斥对并发构建去重，待 Cook 完成后原子写入磁盘并刷新 `index.json`。
 
+### GLB 与 glTF 模型
+
+[导入器](../../../engine/tools/resource-build/import_gltf.rs) 支持浮点 UV 和归一化的 8 位、16 位无符号整数 UV。模型使用 glTF 材质槽中的索引关联底色、法线、金属度与粗糙度、环境遮蔽和自发光贴图。没有材质的槽位使用引擎默认材质。
+
+[资源浏览器](../../../engine/editor/ui/src/panels/ContentBrowserPanel.tsx) 默认折叠模型。点击缩略图右侧的箭头可展开网格、材质、贴图和动作。搜索和类型筛选也能找到折叠的子资产。主资源对应第一个网格。各网格的[缩略图](../../../engine/tools/cli/mesh_thumbnail.rs) 按需生成，缓存在 `.falx/thumbnails/<uid>.png`。
+
+[模型元数据](../../../engine/tools/resource-build/meta.rs) 中的 `model.info` 记录蒙皮名称、关节列表、绑定网格、带权重的图元数量、是否提供逆绑定矩阵，以及动作名称、时长、轨道数和关键帧总数。模型检查器读取这些摘要，无需逐段构建动作缓存。旧版 `.meta` 缺少摘要时，[编辑器服务](../../../engine/tools/cli/project_server.rs) 在检查模型时解析源文件，重新导入后写入摘要。蒙皮模型目前仅支持静态网格预览和信息查看。
+
 ### `FLXZ0001` 单文件无损压缩与 `.fpak` v3 容器
 
 在 `COOKER_VERSION = 4` 下，所有经 [cook.rs](../../../engine/tools/resource-build/cook.rs) 落盘或打入 `.fpak` v3 的 `.fcook` 文件遵循统一编码规则：

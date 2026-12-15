@@ -122,6 +122,9 @@ export const ContentBrowserPanel: React.FC = () => {
   const showContextMenu = useContextMenuStore((s) => s.show);
   const importInputRef = useRef<HTMLInputElement>(null);
 
+  const projectEpoch = useEditorStore((s) => s.projectEpoch);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  useEffect(() => setExpanded(new Set()), [projectEpoch]);
   const [search, setSearch] = useState("");
   const [kindFilter, setKindFilter] = useState("all");
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
@@ -160,15 +163,71 @@ export const ContentBrowserPanel: React.FC = () => {
     return map;
   }, [folders]);
 
+  const children = useMemo(() => {
+    const groups = new Map<string, AssetRecord[]>();
+    for (const a of allAssets) {
+      if (!a.subName) continue;
+      const group = groups.get(a.sourceFile) ?? [];
+      group.push(a);
+      groups.set(a.sourceFile, group);
+    }
+    const kinds = ["Mesh", "Material", "Texture", "AnimationClip"];
+    for (const group of groups.values()) {
+      group.sort((a, b) => kinds.indexOf(a.kind) - kinds.indexOf(b.kind)
+        || a.packagePath.localeCompare(b.packagePath, undefined, { numeric: true }));
+    }
+    return groups;
+  }, [allAssets]);
+
+  const filtering = !!search.trim() || kindFilter !== "all";
   const visibleAssets = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return allAssets.filter((a) => {
-      if (kindFilter !== "all" && a.kind !== kindFilter) return false;
-      if (q) return a.packagePath.toLowerCase().includes(q) || a.uid.toLowerCase().includes(q);
-      if (effectiveFolder === "/assets") return true;
-      return a.packagePath.startsWith(effectiveFolder + "/");
-    });
-  }, [allAssets, kindFilter, search, effectiveFolder]);
+    const rows: Array<{ asset: AssetRecord; clipGroup?: number }> = [];
+    for (const a of allAssets) {
+      if (kindFilter !== "all" && a.kind !== kindFilter) continue;
+      if (q ? !a.packagePath.toLowerCase().includes(q) && !a.uid.toLowerCase().includes(q)
+            : !a.packagePath.startsWith(effectiveFolder + "/")) continue;
+      if (!filtering && a.subName) continue;
+      rows.push({ asset: a });
+      if (filtering || !expanded.has(a.uid)) continue;
+      const group = children.get(a.sourceFile) ?? [];
+      const clips = group.filter((sub) => sub.kind === "AnimationClip");
+      for (const asset of group) {
+        if (asset.kind !== "AnimationClip") rows.push({ asset });
+      }
+      if (clips.length > 8) rows.push({ asset: a, clipGroup: clips.length });
+      if (clips.length <= 8 || expanded.has(a.uid + ":clips")) {
+        for (const asset of clips) rows.push({ asset });
+      }
+    }
+    return rows;
+  }, [allAssets, effectiveFolder, search, kindFilter, expanded, children, filtering]);
+
+  const disclosure = (asset: AssetRecord, clipGroup?: number) => {
+    if (filtering || asset.subName) return null;
+    const count = clipGroup ?? children.get(asset.sourceFile)?.length;
+    if (!count) return null;
+    const key = asset.uid + (clipGroup ? ":clips" : "");
+    const open = expanded.has(key);
+    const label = (open ? "收起" : "展开") + (clipGroup ? "动作" : "子资产") + " (" + count + ")";
+    return (
+      <button type="button" className={clipGroup ? "cb-clip-group" : "cb-disclosure"}
+        aria-expanded={open} title={label} aria-label={label}
+        onDoubleClick={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          setExpanded((prev) => {
+            const next = new Set(prev);
+            if (open) next.delete(key);
+            else next.add(key);
+            return next;
+          });
+        }}>
+        <Icon name={open ? "chevronDown" : "chevronRight"} size="sm" />
+        {clipGroup ? "动作 " + count : null}
+      </button>
+    );
+  };
 
   const importFiles = async (files: FileList | File[]) => {
     if (!bridge) return;
@@ -311,8 +370,8 @@ export const ContentBrowserPanel: React.FC = () => {
   const renderFolderTree = (path: string, depth: number): React.ReactNode[] => {
     const subs = childrenByFolder.get(path) || [];
     const isCollapsed = collapsedFolders.has(path);
-    const count = allAssets.filter((a) =>
-      path === "/assets" ? true : a.packagePath.startsWith(path + "/")
+    const count = allAssets.filter((a) => !a.subName && (
+      path === "/assets" ? true : a.packagePath.startsWith(path + "/"))
     ).length;
 
     const rows: React.ReactNode[] = [
@@ -544,12 +603,13 @@ export const ContentBrowserPanel: React.FC = () => {
             </div>
           ) : cbViewMode === "grid" ? (
             <div className="cb-grid">
-              {visibleAssets.map((a) => {
-                const shortName = a.packagePath.split("/").at(-1) || a.uid;
+              {visibleAssets.map(({ asset: a, clipGroup }) => {
+                if (clipGroup) return <React.Fragment key={a.uid + ":clips"}>{disclosure(a, clipGroup)}</React.Fragment>;
+                const shortName = a.subName || a.packagePath.split("/").at(-1) || a.uid;
                 return (
                   <div
                     key={a.uid}
-                    className={`asset-card${a.uid === selectedAssetUid ? " selected" : ""}`}
+                    className={`asset-card${a.subName ? " cb-child" : ""}${a.uid === selectedAssetUid ? " selected" : ""}`}
                     draggable
                     data-uid={a.uid}
                     data-kind={a.kind}
@@ -565,6 +625,7 @@ export const ContentBrowserPanel: React.FC = () => {
                     }}
                   >
                     <AssetThumbnail asset={a} />
+                    {disclosure(a)}
                     <div className="asset-card-info">
                       <div className="asset-card-name" title={a.packagePath}>
                         {shortName}
@@ -587,12 +648,14 @@ export const ContentBrowserPanel: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {visibleAssets.map((a) => {
+                {visibleAssets.map(({ asset: a, clipGroup }) => {
+                  if (clipGroup) return <tr key={a.uid + ":clips"}><td colSpan={5}>{disclosure(a, clipGroup)}</td></tr>;
                   const st = KIND_STYLE[a.kind] || { color: "#94a3b8", label: a.kind };
                   return (
                     <tr
                       key={a.uid}
-                      className={a.uid === selectedAssetUid ? "selected" : ""}
+                      data-package-path={a.packagePath}
+                      className={[a.subName && "cb-child", a.uid === selectedAssetUid && "selected"].filter(Boolean).join(" ")}
                       draggable
                       data-uid={a.uid}
                       data-kind={a.kind}
@@ -609,7 +672,7 @@ export const ContentBrowserPanel: React.FC = () => {
                       <td>
                         <AssetThumbnail asset={a} mini />
                       </td>
-                      <td style={{ fontWeight: 500 }}>{a.packagePath.split("/").at(-1)}</td>
+                      <td style={{ fontWeight: 500 }}>{disclosure(a)}{a.subName || a.packagePath.split("/").at(-1)}</td>
                       <td>
                         <span className="kind-pill">
                           <span className="kind-dot" style={{ background: st.color }} />

@@ -237,6 +237,17 @@ export interface ModelSlotInfo {
 }
 
 export interface ModelInspection {
+  info?: {
+    skins: Array<{
+      name: string;
+      joints: string[];
+      meshes: string[];
+      inverse_bind_matrices: boolean;
+      weighted_primitives: number;
+    }>;
+    animations: Array<{ name: string; duration: number; tracks: number; keyframes: number }>;
+    texture_types: TextureType[];
+  };
   uid: string;
   package_path: string;
   source_file: string;

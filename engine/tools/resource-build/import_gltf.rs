@@ -1,3 +1,4 @@
+use crate::meta::{AnimationInfo, ModelInfo, SkinInfo, TextureType};
 use base64::Engine as _;
 use falx_runtime::{
     fileloader::{
@@ -48,6 +49,7 @@ pub struct ImportedGltfNode {
 
 #[derive(Clone, Debug)]
 pub struct ImportedGltf {
+    pub info: ModelInfo,
     pub meshes: Vec<ImportedGltfMesh>,
     pub materials: Vec<ImportedGltfMaterial>,
     pub images: Vec<ImportedGltfImage>,
@@ -243,6 +245,7 @@ pub fn import_gltf(
                 } else {
                     vec![[0.0, 0.0]; vcount]
                 };
+                ensure(uvs.len() == vcount, "TEXCOORD_0 count mismatch")?;
                 let lightmap_uvs = if let Some(uv_acc) = attrs["TEXCOORD_1"].as_u64() {
                     let values = read_vec2_accessor(&buffers, &views, &accessors, uv_acc as usize)?;
                     ensure(values.len() == vcount, "TEXCOORD_1 count mismatch")?;
@@ -340,6 +343,7 @@ pub fn import_gltf(
 
     // Load TRS node animations
     let mut animations = Vec::new();
+    let mut clip_info = Vec::new();
     if let Some(anim_arr) = json["animations"].as_array() {
         for (ai, anim) in anim_arr.iter().enumerate() {
             let name = sanitize_sub_name(
@@ -418,18 +422,97 @@ pub fn import_gltf(
                     tracks,
                 };
                 clip.validate()?;
+                clip_info.push(AnimationInfo {
+                    name: anim["name"].as_str().unwrap_or(&clip.name).to_owned(),
+                    duration,
+                    tracks: clip.tracks.len(),
+                    keyframes: clip.tracks.iter().map(|track| track.times.len()).sum(),
+                });
                 animations.push(clip);
             }
         }
     }
 
     Ok(ImportedGltf {
+        info: ModelInfo {
+            skins: skin_info(&json, &nodes)?,
+            texture_types: images
+                .iter()
+                .enumerate()
+                .map(|(i, img)| {
+                    let index = Some(i);
+                    if materials.iter().any(|m| m.normal_image == index) {
+                        TextureType::Normal
+                    } else if materials
+                        .iter()
+                        .any(|m| m.metallic_roughness_image == index)
+                    {
+                        TextureType::Masks
+                    } else if materials
+                        .iter()
+                        .any(|m| m.base_color_image == index || m.emissive_image == index)
+                    {
+                        TextureType::Color
+                    } else if materials.iter().any(|m| m.occlusion_image == index) {
+                        TextureType::Grayscale
+                    } else {
+                        TextureType::infer(&img.name)
+                    }
+                })
+                .collect(),
+            animations: clip_info,
+        },
         meshes,
         materials,
         images,
         animations,
         nodes,
     })
+}
+
+fn skin_info(json: &Value, nodes: &[ImportedGltfNode]) -> Result<Vec<SkinInfo>> {
+    let mut skins = Vec::new();
+    for (i, skin) in json["skins"].as_array().into_iter().flatten().enumerate() {
+        let mut joints = Vec::new();
+        for joint in skin["joints"].as_array().into_iter().flatten() {
+            let node = joint
+                .as_u64()
+                .and_then(|id| nodes.get(id as usize))
+                .ok_or_else(|| Error(format!("skin {i}: invalid joint {joint}")))?;
+            joints.push(node.name.clone());
+        }
+        let mut meshes = Vec::new();
+        let mut weighted_primitives = 0;
+        for (id, node) in nodes.iter().enumerate() {
+            if json["nodes"][id]["skin"].as_u64() != Some(i as u64) {
+                continue;
+            }
+            let Some(index) = node.mesh_index else {
+                continue;
+            };
+            let mesh = &json["meshes"][index];
+            meshes.push(mesh["name"].as_str().unwrap_or(&node.name).to_owned());
+            weighted_primitives += mesh["primitives"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| {
+                    p["attributes"]["JOINTS_0"].is_u64() && p["attributes"]["WEIGHTS_0"].is_u64()
+                })
+                .count();
+        }
+        skins.push(SkinInfo {
+            name: skin["name"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Skin_{i}")),
+            joints,
+            meshes,
+            inverse_bind_matrices: skin["inverseBindMatrices"].is_u64(),
+            weighted_primitives,
+        });
+    }
+    Ok(skins)
 }
 
 pub fn sanitize_sub_name(raw: &str, fallback: &str) -> String {
@@ -535,7 +618,8 @@ fn slice_buffer_view<'a>(buffers: &'a [Vec<u8>], views: &[Value], idx: usize) ->
     let buf = buffers
         .get(buf_idx)
         .ok_or_else(|| Error(format!("invalid buffer {buf_idx}")))?;
-    buf.get(offset..offset + length)
+    buf.get(offset..)
+        .and_then(|bytes| bytes.get(..length))
         .ok_or_else(|| Error("bufferView range out of bounds".into()))
 }
 
@@ -551,8 +635,8 @@ fn accessor_slice<'a>(
     let view_idx = acc["bufferView"]
         .as_u64()
         .ok_or_else(|| Error("accessor missing bufferView".into()))? as usize;
-    let view = &views[view_idx];
     let base = slice_buffer_view(buffers, views, view_idx)?;
+    let view = &views[view_idx];
     let acc_off = acc["byteOffset"].as_u64().unwrap_or(0) as usize;
     let count = acc["count"].as_u64().unwrap_or(0) as usize;
     let comp_type = acc["componentType"].as_u64().unwrap_or(0);
@@ -590,18 +674,42 @@ fn read_vec2_accessor(
     idx: usize,
 ) -> Result<Vec<[f32; 2]>> {
     let (data, count, stride, comp) = accessor_slice(buffers, views, accessors, idx)?;
-    ensure(comp == 5126, "expected vec2 f32 accessor")?;
-    let step = if stride == 0 { 8 } else { stride };
+    ensure(
+        accessors[idx]["type"] == "VEC2",
+        "expected VEC2 UV accessor",
+    )?;
+    let normalized = accessors[idx]["normalized"].as_bool().unwrap_or(false);
+    let width = match (comp, normalized) {
+        (5126, false) => 8,
+        (5123, true) => 4,
+        (5121, true) => 2,
+        _ => {
+            return Err(Error(format!(
+                "UV accessor {idx}: expected float or normalized unsigned byte/short, got {comp}"
+            )));
+        }
+    };
+    let step = if stride == 0 { width } else { stride };
+    ensure(step >= width, "UV stride smaller than VEC2")?;
+    ensure(
+        count == 0 || (data.len() >= width && (count - 1) <= (data.len() - width) / step),
+        "truncated UV accessor",
+    )?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let off = i * step;
-        let b = data
-            .get(off..off + 8)
-            .ok_or_else(|| Error("truncated vec2 accessor".into()))?;
-        out.push([
-            f32::from_le_bytes(b[0..4].try_into().unwrap()),
-            f32::from_le_bytes(b[4..8].try_into().unwrap()),
-        ]);
+        let b = &data[off..off + width];
+        out.push(match comp {
+            5121 => [b[0] as f32 / 255., b[1] as f32 / 255.],
+            5123 => [
+                u16::from_le_bytes([b[0], b[1]]) as f32 / 65535.,
+                u16::from_le_bytes([b[2], b[3]]) as f32 / 65535.,
+            ],
+            _ => [
+                f32::from_le_bytes(b[0..4].try_into().unwrap()),
+                f32::from_le_bytes(b[4..8].try_into().unwrap()),
+            ],
+        });
     }
     Ok(out)
 }
@@ -1214,4 +1322,59 @@ pub fn build_sample_glb(
     glb.extend_from_slice(&0x004E_4942_u32.to_le_bytes());
     glb.extend_from_slice(&bin);
     glb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn skin_summary_follows_joint_order_and_mesh_bindings() {
+        let doc = json!({
+            "nodes": [{"name":"Hip"}, {"name":"Leg"}, {"mesh":0,"skin":0}],
+            "skins": [{"name":"Rig","joints":[1,0],"inverseBindMatrices":3}],
+            "meshes": [{"name":"Body","primitives":[
+                {"attributes":{"JOINTS_0":0,"WEIGHTS_0":1}},
+                {"attributes":{"POSITION":2}}
+            ]}]
+        });
+        let nodes: Vec<_> = doc["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| ImportedGltfNode {
+                name: n["name"].as_str().unwrap_or_default().into(),
+                parent: None,
+                transform: Transform::default(),
+                mesh_index: n["mesh"].as_u64().map(|v| v as usize),
+            })
+            .collect();
+        let skins = skin_info(&doc, &nodes).unwrap();
+        assert_eq!(skins[0].joints, ["Leg", "Hip"]);
+        assert_eq!(skins[0].meshes, ["Body"]);
+        assert_eq!(skins[0].weighted_primitives, 1);
+        assert!(skins[0].inverse_bind_matrices);
+        assert!(skin_info(&doc, &nodes[..1]).is_err());
+    }
+
+    #[test]
+    fn normalized_uv_offsets_stride_and_bounds() {
+        let buffers = [vec![99, 0, 255, 99, 99, 128, 64]];
+        let views = [json!({"buffer":0,"byteLength":7,"byteStride":4})];
+        let mut acc = [
+            json!({"bufferView":0,"byteOffset":1,"type":"VEC2","count":2,
+                             "componentType":5121,"normalized":true}),
+        ];
+        let uv = read_vec2_accessor(&buffers, &views, &acc, 0).unwrap();
+        assert_eq!(uv, [[0., 1.], [128. / 255., 64. / 255.]]);
+        acc[0]["componentType"] = json!(5123);
+        assert!(read_vec2_accessor(&buffers, &views, &acc, 0).is_err());
+        let buffers = [vec![0, 0, 0, 255, 255, 0, 128, 1, 0]];
+        let views = [json!({"buffer":0,"byteLength":9})];
+        let uv = read_vec2_accessor(&buffers, &views, &acc, 0).unwrap();
+        assert_eq!(uv, [[0., 1.], [32768. / 65535., 1. / 65535.]]);
+        acc[0]["normalized"] = json!(false);
+        assert!(read_vec2_accessor(&buffers, &views, &acc, 0).is_err());
+    }
 }

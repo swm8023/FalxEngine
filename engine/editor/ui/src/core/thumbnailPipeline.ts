@@ -80,8 +80,8 @@ function vectorSvgDataUrl(kind: ResourceKind): string {
 
 /**
  * Backend-served thumbnail pipeline: fetches pre-generated PNG thumbnails from
- * `/.falx/thumbnails/<uid>.png` for Texture/Ibl/Material assets and renders instant SVG icons
- * for Mesh/Scene/AnimationClip/ShaderLibrary. Zero raw project source reads.
+ * `/.falx/thumbnails/<uid>.png` for Texture/Ibl/Material/Mesh assets and renders instant SVG icons
+ * for Scene/AnimationClip/ShaderLibrary. Zero raw project source reads.
  */
 export class ThumbnailPipeline {
   private readonly lru = new Map<string, ThumbnailResult>();
@@ -168,7 +168,7 @@ export class ThumbnailPipeline {
     const usesBackendPng =
       bridge.mode === "wasm" &&
       !asset.builtin &&
-      (asset.kind === "Texture" || asset.kind === "Ibl" || asset.kind === "Material");
+      (asset.kind === "Texture" || asset.kind === "Ibl" || asset.kind === "Material" || asset.kind === "Mesh");
 
     if (!usesBackendPng) {
       const res: ThumbnailResult = { url: vectorSvgDataUrl(asset.kind), source: "vector" };

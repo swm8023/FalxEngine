@@ -1,0 +1,151 @@
+//! Orthographic software rasterizer for editor thumbnails, including headless servers.
+use falx_build::import_texture::downsample_rgba8;
+use falx_runtime::{
+    fileloader::{
+        cooked::{AlphaMode, MaterialAsset, MeshAsset},
+        uid::AssetUid,
+    },
+    foundation::math::{Vec2, Vec3},
+};
+use std::collections::BTreeMap;
+
+pub type Albedo = (u32, u32, Vec<u8>);
+pub struct Surface {
+    pub material: MaterialAsset,
+    pub albedo: Option<Albedo>,
+}
+
+impl Surface {
+    fn shade(&self, uv: Vec2, n: Vec3) -> Option<[u8; 4]> {
+        let mat = &self.material;
+        let mut base = Vec3::new(mat.base_color[0], mat.base_color[1], mat.base_color[2]);
+        let mut alpha = mat.base_color[3];
+        if let Some((w, h, rgba)) = &self.albedo {
+            let x = ((uv.x.rem_euclid(1.) * *w as f32) as u32).min(*w - 1);
+            let y = ((uv.y.rem_euclid(1.) * *h as f32) as u32).min(*h - 1);
+            let i = ((y * w + x) * 4) as usize;
+            let pixel = &rgba[i..i + 4];
+            let color = Vec3::new(pixel[0] as f32, pixel[1] as f32, pixel[2] as f32) / 255.;
+            base *= color * color;
+            alpha *= pixel[3] as f32 / 255.;
+        }
+        if (mat.alpha_mode == AlphaMode::Mask && alpha < mat.alpha_cutoff)
+            || (mat.alpha_mode == AlphaMode::Blend && alpha < 0.05)
+        {
+            return None;
+        }
+        let key = n.dot(Vec3::new(-0.48, 0.72, 0.50)).max(0.);
+        let rim = (1. - n.z.abs()).powi(3);
+        let spec = n
+            .dot(Vec3::new(-0.27, 0.40, 0.875))
+            .max(0.)
+            .powf(6. + 72. * (1. - mat.roughness));
+        let color = base * (0.32 + key * 0.72)
+            + Vec3::from_array(mat.emissive_factor)
+            + Vec3::splat(spec * (0.08 + 0.24 * mat.metallic) + rim * 0.09);
+        let [r, g, b] = color.to_array().map(|c| (c.sqrt() * 255.) as u8);
+        Some([r, g, b, 255])
+    }
+}
+
+pub fn render(
+    mesh: &MeshAsset,
+    size: u32,
+    mut surface: impl FnMut(AssetUid) -> Option<Surface>,
+) -> Vec<u8> {
+    let side = size * 2;
+    let pixels = (side * side) as usize;
+    let mut rgba = [18, 21, 28, 255].repeat(pixels);
+    let mut depth = vec![f32::NEG_INFINITY; pixels];
+    let forward = Vec3::new(0.42, 0.29, 1.).normalize();
+    let right = Vec3::Y.cross(forward).normalize();
+    let up = forward.cross(right);
+    let view = |v: Vec3| Vec3::new(right.dot(v), up.dot(v), forward.dot(v));
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = -lo;
+    let mut points: Vec<_> = mesh
+        .vertices
+        .iter()
+        .map(|v| {
+            let p = view(Vec3::from_array(v.position));
+            lo = lo.min(p);
+            hi = hi.max(p);
+            p
+        })
+        .collect();
+    let scale = side as f32 * 0.86 / (hi - lo).truncate().max_element().max(1e-8);
+    for p in &mut points {
+        *p -= (lo + hi) * 0.5;
+        p.x = side as f32 * 0.5 + p.x * scale;
+        p.y = side as f32 * 0.5 - p.y * scale;
+    }
+    let fallback = Surface {
+        material: MaterialAsset {
+            base_color: [0.52, 0.56, 0.62, 1.],
+            ..MaterialAsset::default_pbr()
+        },
+        albedo: None,
+    };
+    let mut surfaces = BTreeMap::new();
+    for part in &mesh.submeshes {
+        let mat = part
+            .default_material
+            .and_then(|uid| surfaces.entry(uid).or_insert_with(|| surface(uid)).as_ref())
+            .unwrap_or(&fallback);
+        let start = part.first_index as usize;
+        for tri in mesh.indices[start..start + part.index_count as usize].chunks_exact(3) {
+            let ids =
+                [tri[0], tri[1], tri[2]].map(|i| (i as i64 + part.base_vertex as i64) as usize);
+            if ids.iter().any(|&i| i >= points.len()) {
+                continue;
+            }
+            let [a, b, c] = ids.map(|i| points[i]);
+            let ab = (b - a).truncate();
+            let ac = (c - a).truncate();
+            let area = ab.perp_dot(ac);
+            if !area.is_finite() || area.abs() < 1e-6 {
+                continue;
+            }
+            let min = a.min(b).min(c);
+            let max = a.max(b).max(c);
+            let normals = ids.map(|i| view(Vec3::from_array(mesh.vertices[i].normal)));
+            let uvs = ids.map(|i| Vec2::from_array(mesh.vertices[i].uv));
+            for y in (min.y as u32)..(max.y.ceil() as u32).min(side) {
+                for x in (min.x as u32)..(max.x.ceil() as u32).min(side) {
+                    let ap = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - a.truncate();
+                    let v = ap.perp_dot(ac) / area;
+                    let w = ab.perp_dot(ap) / area;
+                    let u = 1. - v - w;
+                    if u < 0. || v < 0. || w < 0. {
+                        continue;
+                    }
+                    let i = (y * side + x) as usize;
+                    let z = u * a.z + v * b.z + w * c.z;
+                    if z <= depth[i] {
+                        continue;
+                    }
+                    let n = (normals[0] * u + normals[1] * v + normals[2] * w).normalize_or_zero();
+                    let uv = uvs[0] * u + uvs[1] * v + uvs[2] * w;
+                    if let Some(pixel) = mat.shade(uv, if n.z < 0. { -n } else { n }) {
+                        depth[i] = z;
+                        rgba[i * 4..i * 4 + 4].copy_from_slice(&pixel);
+                    }
+                }
+            }
+        }
+    }
+    downsample_rgba8(&rgba, side, side, size, size, true)
+}
+
+#[test]
+fn thumbnails_use_geometry_and_fit_the_frame() {
+    use falx_build::import_gltf::{builtin_cube_mesh, builtin_sphere_mesh};
+    let cube = render(&builtin_cube_mesh(), 64, |_| None);
+    let sphere = render(&builtin_sphere_mesh(12, 20), 64, |_| None);
+    assert_ne!(cube, sphere);
+    for image in [cube, sphere] {
+        let middle = (32 * 64 + 32) * 4;
+        assert_ne!(image[..4], image[middle..middle + 4]);
+        assert!(image[..64 * 4].chunks_exact(4).all(|p| p == &image[..4]));
+    }
+}

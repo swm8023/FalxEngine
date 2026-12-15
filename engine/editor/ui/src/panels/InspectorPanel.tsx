@@ -321,24 +321,35 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
   const { bridge, snapshot, stateVersion, syncFromBridge } = useEditorStore();
   const pushLog = useConsoleStore((s) => s.push);
   const [info, setInfo] = useState<ModelInspection | null>(null);
+  const [query, setQuery] = useState("");
+  const [error, setError] = useState("");
 
   useEffect(() => {
     if (!bridge) return;
     let active = true;
+    setError("");
     void bridge
       .inspectModel(uid)
       .then((insp) => {
         if (active) setInfo(insp);
       })
       .catch((err) => {
-        if (active) pushLog((err as Error).message, "error");
+        if (active) {
+          setError((err as Error).message);
+          pushLog((err as Error).message, "error");
+        }
       });
     return () => {
       active = false;
     };
   }, [bridge, uid, stateVersion, pushLog]);
 
-  if (!info) return <div className="empty-state">无法加载模型元数据</div>;
+  if (error) return <div className="empty-state" role="alert">{error}</div>;
+
+  if (!info || info.uid !== uid) return <div className="empty-state">正在读取模型信息…</div>;
+  const skins = info.info?.skins ?? [];
+  const clips = info.info?.animations ?? [];
+  const assets = info.sub_assets.filter((a) => a.kind !== "AnimationClip");
   const materials = snapshot.assets.filter((a) => a.kind === "Material");
 
   return (
@@ -354,6 +365,39 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
           </span>
         </div>
       </div>
+
+      {skins.length > 0 && (
+        <PropCard title="骨骼与蒙皮" badge={skins.length + " 组"}>
+          <div className="model-note">仅展示导入信息，当前预览为静态网格。</div>
+          {skins.map((skin, i) => (
+            <div key={i} className="skin-info">
+              <strong>{skin.name}</strong>
+              <div>绑定网格　{skin.meshes.join("、") || "无"}</div>
+              <div>带权重图元　{skin.weighted_primitives}　逆绑定矩阵　{skin.inverse_bind_matrices ? "有" : "无"}</div>
+              <details>
+                <summary>关节列表 · {skin.joints.length}</summary>
+                <ol start={0} className="model-list">{skin.joints.map((joint, id) =>
+                  <li key={id}>{joint}</li>)}</ol>
+              </details>
+            </div>
+          ))}
+        </PropCard>
+      )}
+
+      {clips.length > 0 && (
+        <PropCard title="动作" badge={clips.length + " 段"}>
+          <input type="search" aria-label="搜索动作" placeholder="搜索动作名称" value={query}
+            onChange={(e) => setQuery(e.target.value)} />
+          <div className="model-list" id="model-clips">
+            {clips.map((clip, i) => clip.name.toLowerCase().includes(query.trim().toLowerCase()) && (
+              <div className="model-clip" key={i}>
+                <strong>{clip.name}</strong><span>{clip.duration.toFixed(2)} s</span>
+                <small>{clip.tracks} 条轨道 · {clip.keyframes} 个关键帧</small>
+              </div>
+            ))}
+          </div>
+        </PropCard>
+      )}
 
       <PropCard title="材质槽重定向 (.meta)" badge={`${info.material_slots.length} slots`}>
         {info.material_slots.map((slot, idx) => (
@@ -381,7 +425,7 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
               <option value="">使用默认材质</option>
               {materials.map((m) => (
                 <option key={m.uid} value={m.uid}>
-                  {m.packagePath}
+                  {m.subName && m.sourceFile === info.source_file ? m.subName : m.packagePath}
                 </option>
               ))}
             </select>
@@ -389,11 +433,11 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
         ))}
       </PropCard>
 
-      <PropCard title="内嵌子资产" badge={`${info.sub_assets.length} items`}>
-        {info.sub_assets.length === 0 ? (
+      <PropCard title="网格、材质与贴图" badge={String(assets.length)}>
+        {assets.length === 0 ? (
           <div style={{ color: "var(--text-muted)", fontSize: 11 }}>无内嵌子资产</div>
         ) : (
-          info.sub_assets.map((sub) => (
+          assets.map((sub) => (
             <div
               key={sub.uid}
               style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11 }}
@@ -401,7 +445,7 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
               <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                 {sub.sub_name} ({sub.kind})
               </span>
-              {(sub.kind === "Material" || sub.kind === "AnimationClip") && (
+              {(sub.kind === "Material" || sub.kind === "Texture") && (
                 <button
                   type="button"
                   className="btn xs"
@@ -430,7 +474,9 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
 };
 
 const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
-  const { bridge, isReadOnly, syncFromBridge } = useEditorStore();
+  const { bridge, isReadOnly: projectReadOnly, syncFromBridge, snapshot } = useEditorStore();
+  const embedded = !!snapshot.assets.find((a) => a.uid === uid)?.subName;
+  const isReadOnly = projectReadOnly || embedded;
   const pushLog = useConsoleStore((s) => s.push);
   const { inspection, platform, error, bumpRevision } = useTextureEditorStore();
   const [draft, setDraft] = useState<TextureMetaData | null>(null);
@@ -502,7 +548,7 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
         </div>
       </PropCard>
 
-      <PropCard title="贴图导入设置" badge=".meta">
+      <PropCard title="贴图导入设置" badge={embedded ? "内嵌 · 只读" : ".meta"}>
         <label className="field-grid">
           <span className="field-label">贴图类型</span>
           <select id="tm-type" disabled={isReadOnly} value={meta.texture_type} onChange={(e) => changeType(e.target.value as TextureType)}>
@@ -734,9 +780,14 @@ export const InspectorPanel: React.FC = () => {
 
       <div id="inspector-body" className="inspector-scroll">
         {activeTab.kind === "material" ? (
-          <MaterialInspectorSection uid={activeTab.uid} />
+          snapshot.assets.find((a) => a.uid === activeTab.uid)?.subName ? (
+            <PropCard title="内嵌材质" badge="只读">
+              <strong>{activeTab.packagePath}</strong>
+              <div className="model-note">如需编辑，请在模型的“网格、材质与贴图”中提取材质。</div>
+            </PropCard>
+          ) : <MaterialInspectorSection key={activeTab.uid} uid={activeTab.uid} />
         ) : activeTab.kind === "model" ? (
-          <ModelInspectorSection uid={activeTab.uid} />
+          <ModelInspectorSection key={activeTab.uid} uid={activeTab.uid} />
         ) : activeTab.kind === "texture" ? (
           <TextureMetaInspectorSection key={activeTab.uid} uid={activeTab.uid} />
         ) : entity ? (
