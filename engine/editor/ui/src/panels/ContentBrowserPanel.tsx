@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "@/components/Icon";
 import { Splitter } from "@/components/Splitter";
 import { Dropdown } from "@/components/Dropdown";
@@ -9,6 +9,14 @@ import { DEFAULT_WORKBENCH_LAYOUT, useWorkbenchStore } from "@/core/workbenchSto
 import { useConsoleStore } from "@/core/consoleStore";
 import { thumbnailPipeline, type ThumbnailResult } from "@/core/thumbnailPipeline";
 import { KIND_STYLE, type AssetRecord } from "@/core/types";
+
+type AssetRow = { asset: AssetRecord; clipGroup?: number };
+
+const embeddedTypes: Record<string, string> = {
+  Mesh: "网格", Material: "材质", Texture: "贴图", AnimationClip: "动作",
+};
+
+const sourceName = (asset: AssetRecord) => asset.sourceFile.split("/").at(-1);
 
 const thumbVisibilityCallbacks = new WeakMap<Element, (visible: boolean) => void>();
 let sharedThumbObserver: IntersectionObserver | null = null;
@@ -24,7 +32,7 @@ function getSharedThumbObserver(): IntersectionObserver {
   return sharedThumbObserver;
 }
 
-const AssetThumbnail: React.FC<{ asset: AssetRecord; mini?: boolean }> = ({ asset, mini = false }) => {
+const AssetThumbnail: React.FC<{ asset: AssetRecord; mini?: boolean; model?: boolean }> = ({ asset, mini = false, model }) => {
   const bridge = useEditorStore((s) => s.bridge);
   const projectEpoch = useEditorStore((s) => s.projectEpoch);
   const box = useRef<HTMLSpanElement>(null);
@@ -70,8 +78,7 @@ const AssetThumbnail: React.FC<{ asset: AssetRecord; mini?: boolean }> = ({ asse
     <span ref={box} className="asset-thumb-box" style={{ "--kind-color": style.color } as React.CSSProperties}>
       {thumb && <img src={thumb.url} alt={asset.packagePath} loading="lazy" />}
       <span className="thumb-badge">
-        {style.label}
-        {asset.subName ? "·SUB" : ""}
+        {model ? "主模型" : asset.subName ? "内嵌" + (embeddedTypes[asset.kind] ?? style.label) : style.label}
       </span>
       {thumb?.source === "cache" && (
         <span className="thumb-cache-dot" data-cache-hit="true" title={`命中 ${thumb.cachePath}`}>
@@ -180,15 +187,16 @@ export const ContentBrowserPanel: React.FC = () => {
   }, [allAssets]);
 
   const filtering = !!search.trim() || kindFilter !== "all";
-  const visibleAssets = useMemo(() => {
+  const visibleGroups = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const rows: Array<{ asset: AssetRecord; clipGroup?: number }> = [];
+    const groups: AssetRow[][] = [];
     for (const a of allAssets) {
       if (kindFilter !== "all" && a.kind !== kindFilter) continue;
       if (q ? !a.packagePath.toLowerCase().includes(q) && !a.uid.toLowerCase().includes(q)
             : !a.packagePath.startsWith(effectiveFolder + "/")) continue;
       if (!filtering && a.subName) continue;
-      rows.push({ asset: a });
+      const rows: AssetRow[] = [{ asset: a }];
+      groups.push(rows);
       if (filtering || !expanded.has(a.uid)) continue;
       const group = children.get(a.sourceFile) ?? [];
       const clips = group.filter((sub) => sub.kind === "AnimationClip");
@@ -200,8 +208,31 @@ export const ContentBrowserPanel: React.FC = () => {
         for (const asset of clips) rows.push({ asset });
       }
     }
-    return rows;
+    return groups;
   }, [allAssets, effectiveFolder, search, kindFilter, expanded, children, filtering]);
+
+  // An expanded group occupies a new row. Keep its heading (or the collapsed card) in view.
+  const contentRef = useRef<HTMLDivElement>(null);
+  const toggledModel = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const uid = toggledModel.current;
+    toggledModel.current = null;
+    if (!uid) return;
+    const card = contentRef.current?.querySelector('[data-uid="' + CSS.escape(uid) + '"]');
+    const heading = card?.closest(".cb-model-group")?.querySelector(".cb-model-heading");
+    (heading ?? card)?.scrollIntoView({ block: heading ? "start" : "nearest" });
+  }, [expanded]);
+
+  const toggleGroup = (uid: string, clips = false) => {
+    if (!clips) toggledModel.current = uid;
+    const key = clips ? uid + ":clips" : uid;
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
 
   const disclosure = (asset: AssetRecord, clipGroup?: number) => {
     if (filtering || asset.subName) return null;
@@ -209,19 +240,14 @@ export const ContentBrowserPanel: React.FC = () => {
     if (!count) return null;
     const key = asset.uid + (clipGroup ? ":clips" : "");
     const open = expanded.has(key);
-    const label = (open ? "收起" : "展开") + (clipGroup ? "动作" : "子资产") + " (" + count + ")";
+    const label = (open ? "收起" : "展开") + (clipGroup ? "动作" : "内嵌资源") + " (" + count + ")";
     return (
       <button type="button" className={clipGroup ? "cb-clip-group" : "cb-disclosure"}
         aria-expanded={open} title={label} aria-label={label}
         onDoubleClick={(e) => e.stopPropagation()}
         onClick={(e) => {
           e.stopPropagation();
-          setExpanded((prev) => {
-            const next = new Set(prev);
-            if (open) next.delete(key);
-            else next.add(key);
-            return next;
-          });
+          toggleGroup(asset.uid, !!clipGroup);
         }}>
         <Icon name={open ? "chevronDown" : "chevronRight"} size="sm" />
         {clipGroup ? "动作 " + count : null}
@@ -434,6 +460,43 @@ export const ContentBrowserPanel: React.FC = () => {
     return rows;
   };
 
+  const renderCard = ({ asset: a, clipGroup }: AssetRow) => {
+    if (clipGroup) return <React.Fragment key={a.uid + ":clips"}>{disclosure(a, clipGroup)}</React.Fragment>;
+    const shortName = a.subName || a.packagePath.split("/").at(-1) || a.uid;
+    const count = !a.subName && children.get(a.sourceFile)?.length;
+    return (
+      <div
+        key={a.uid}
+        className={`asset-card${a.subName ? " cb-child" : ""}${a.uid === selectedAssetUid ? " selected" : ""}`}
+        draggable
+        title={a.subName ? a.sourceFile + " · " + a.subName : a.packagePath}
+        data-uid={a.uid}
+        data-kind={a.kind}
+        data-package-path={a.packagePath}
+        onClick={() => selectAsset(a.uid)}
+        onDoubleClick={() => openAssetTab(a)}
+        onContextMenu={(ev) => openAssetContextMenu(ev, a)}
+        onDragStart={(ev) => {
+          ev.dataTransfer.setData(
+            "application/x-falx-asset",
+            JSON.stringify({ uid: a.uid, kind: a.kind, packagePath: a.packagePath })
+          );
+        }}
+      >
+        <AssetThumbnail asset={a} model={!!count} />
+        {disclosure(a)}
+        <div className="asset-card-info">
+          <div className="asset-card-name" title={a.packagePath}>
+            {shortName}
+          </div>
+          <div className="asset-card-sub">
+            {a.subName ? sourceName(a) : count ? "内嵌 " + count + " 项" : a.packagePath}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   const segments = effectiveFolder.split("/").filter(Boolean);
 
   return (
@@ -575,6 +638,7 @@ export const ContentBrowserPanel: React.FC = () => {
         />
 
         <div
+          ref={contentRef}
           id="cb-assets"
           className={`cb-content${fileDragOver ? " file-drag-over" : ""}`}
           style={{ "--thumb-size": `${cbThumbSize}px` } as React.CSSProperties}
@@ -595,7 +659,7 @@ export const ContentBrowserPanel: React.FC = () => {
             }
           }}
         >
-          {visibleAssets.length === 0 ? (
+          {visibleGroups.length === 0 ? (
             <div className="empty-state">
               当前目录暂无匹配资产
               <br />
@@ -603,36 +667,20 @@ export const ContentBrowserPanel: React.FC = () => {
             </div>
           ) : cbViewMode === "grid" ? (
             <div className="cb-grid">
-              {visibleAssets.map(({ asset: a, clipGroup }) => {
-                if (clipGroup) return <React.Fragment key={a.uid + ":clips"}>{disclosure(a, clipGroup)}</React.Fragment>;
-                const shortName = a.subName || a.packagePath.split("/").at(-1) || a.uid;
+              {visibleGroups.map((group) => {
+                const model = group[0].asset;
+                if (group.length === 1) return renderCard(group[0]);
                 return (
-                  <div
-                    key={a.uid}
-                    className={`asset-card${a.subName ? " cb-child" : ""}${a.uid === selectedAssetUid ? " selected" : ""}`}
-                    draggable
-                    data-uid={a.uid}
-                    data-kind={a.kind}
-                    data-package-path={a.packagePath}
-                    onClick={() => selectAsset(a.uid)}
-                    onDoubleClick={() => openAssetTab(a)}
-                    onContextMenu={(ev) => openAssetContextMenu(ev, a)}
-                    onDragStart={(ev) => {
-                      ev.dataTransfer.setData(
-                        "application/x-falx-asset",
-                        JSON.stringify({ uid: a.uid, kind: a.kind, packagePath: a.packagePath })
-                      );
-                    }}
-                  >
-                    <AssetThumbnail asset={a} />
-                    {disclosure(a)}
-                    <div className="asset-card-info">
-                      <div className="asset-card-name" title={a.packagePath}>
-                        {shortName}
-                      </div>
-                      <div className="asset-card-sub">{a.packagePath}</div>
-                    </div>
-                  </div>
+                  <section className="cb-model-group" key={model.uid} aria-label={model.sourceFile}>
+                    <button type="button" className="cb-model-heading" title={model.sourceFile}
+                      onClick={() => toggleGroup(model.uid)}>
+                      <Icon name="cube" size="sm" />
+                      <strong>{sourceName(model)}</strong>
+                      <span>内嵌资源 · {children.get(model.sourceFile)?.length}</span>
+                      <span className="cb-model-collapse">收起 <Icon name="chevronUp" size="sm" /></span>
+                    </button>
+                    <div className="cb-grid">{group.map(renderCard)}</div>
+                  </section>
                 );
               })}
             </div>
@@ -644,12 +692,12 @@ export const ContentBrowserPanel: React.FC = () => {
                   <th>名称</th>
                   <th style={{ width: 96 }}>类型</th>
                   <th>Package Path</th>
-                  <th style={{ width: 88 }}>元数据</th>
+                  <th>来源 / 元数据</th>
                 </tr>
               </thead>
               <tbody>
-                {visibleAssets.map(({ asset: a, clipGroup }) => {
-                  if (clipGroup) return <tr key={a.uid + ":clips"}><td colSpan={5}>{disclosure(a, clipGroup)}</td></tr>;
+                {visibleGroups.flat().map(({ asset: a, clipGroup }) => {
+                  if (clipGroup) return <tr className="cb-clips-row" key={a.uid + ":clips"}><td colSpan={5}>{disclosure(a, clipGroup)}</td></tr>;
                   const st = KIND_STYLE[a.kind] || { color: "#94a3b8", label: a.kind };
                   return (
                     <tr
@@ -672,7 +720,11 @@ export const ContentBrowserPanel: React.FC = () => {
                       <td>
                         <AssetThumbnail asset={a} mini />
                       </td>
-                      <td style={{ fontWeight: 500 }}>{disclosure(a)}{a.subName || a.packagePath.split("/").at(-1)}</td>
+                      <td style={{ fontWeight: 500 }}>
+                        {disclosure(a)}
+                        {a.subName && <span className="cb-embedded-label">内嵌</span>}
+                        {a.subName || a.packagePath.split("/").at(-1)}
+                      </td>
                       <td>
                         <span className="kind-pill">
                           <span className="kind-dot" style={{ background: st.color }} />
@@ -682,8 +734,8 @@ export const ContentBrowserPanel: React.FC = () => {
                       <td style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
                         {a.packagePath}
                       </td>
-                      <td style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-muted)" }}>
-                        {a.hasMeta ? ".meta" : "TOML"}
+                      <td className="cb-source" title={a.sourceFile}>
+                        {a.subName ? sourceName(a) : a.hasMeta ? ".meta" : "TOML"}
                       </td>
                     </tr>
                   );

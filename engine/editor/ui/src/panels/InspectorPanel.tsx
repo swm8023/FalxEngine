@@ -422,10 +422,12 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
                 })();
               }}
             >
-              <option value="">使用默认材质</option>
+              <option value="">恢复模型原绑定</option>
               {materials.map((m) => (
-                <option key={m.uid} value={m.uid}>
-                  {m.subName && m.sourceFile === info.source_file ? m.subName : m.packagePath}
+                <option key={m.uid} value={m.uid} title={m.packagePath}>
+                  {m.builtin && m.packagePath === "/engine/materials/default" ? "引擎默认材质"
+                    : m.subName ? "内嵌 · " + (m.sourceFile === info.source_file ? m.subName : m.packagePath)
+                    : m.packagePath}
                 </option>
               ))}
             </select>
@@ -1166,7 +1168,7 @@ export const InspectorPanel: React.FC = () => {
                 <img src={assetPreviewUrl} alt={asset.packagePath} />
               </div>
             )}
-            <PropCard title="资产信息" badge={KIND_STYLE[asset.kind]?.label || asset.kind}>
+            <PropCard title={asset.subName ? "模型内嵌资源" : "资产信息"} badge={KIND_STYLE[asset.kind]?.label || asset.kind}>
               <div className="field-grid">
                 <span className="field-label">Package</span>
                 <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, wordBreak: "break-all" }}>
@@ -1180,7 +1182,7 @@ export const InspectorPanel: React.FC = () => {
                 </span>
               </div>
               <div className="field-grid">
-                <span className="field-label">源文件</span>
+                <span className="field-label">{asset.subName ? "所属模型" : "源文件"}</span>
                 <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-muted)", wordBreak: "break-all" }}>
                   {asset.sourceFile}
                 </span>
@@ -1188,7 +1190,7 @@ export const InspectorPanel: React.FC = () => {
               <div className="field-grid">
                 <span className="field-label">伴生 .meta</span>
                 <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>
-                  {asset.hasMeta ? "有" : "无 (原生 TOML)"}
+                  {asset.subName ? "与所属模型共用" : asset.hasMeta ? "有" : "无 (原生 TOML)"}
                 </span>
               </div>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>

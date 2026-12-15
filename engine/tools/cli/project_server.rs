@@ -471,10 +471,10 @@ impl ProjectServer {
 
         let thumb_key = format!(
             "{}{}:{}",
-            if record.kind == ResourceKind::Texture {
-                "fit:"
-            } else {
-                ""
+            match record.kind {
+                ResourceKind::Texture => "fit:",
+                ResourceKind::Material | ResourceKind::Mesh => "emission-v2:",
+                _ => "",
             },
             record.source_hash,
             record_rule_hash(&self.store, &record, CookPlatform::Web).unwrap_or_default()
@@ -566,8 +566,7 @@ impl ProjectServer {
             }
             ResourceKind::Material => {
                 let surface = self.thumbnail_surface(record.uid)?;
-                let rgba =
-                    render_material_sphere_rgba8(&surface.material, surface.albedo.as_ref(), SIZE);
+                let rgba = render_material_sphere_rgba8(&surface, SIZE);
                 encode_png_rgba8(&rgba, SIZE, SIZE)
             }
             ResourceKind::Mesh => {
@@ -599,7 +598,7 @@ impl ProjectServer {
         else {
             return Err("invalid cooked material".into());
         };
-        let albedo = material.base_color_texture.and_then(|tex_uid| {
+        let load_texture = |tex_uid| {
             let bytes = self.get_or_cook_fcook(CookPlatform::Web, tex_uid).ok()?;
             let CookedAsset::Texture(tex) =
                 CookedAsset::decode(ResourceKind::Texture, &bytes.bytes).ok()?
@@ -613,9 +612,17 @@ impl ProjectServer {
                 .find(|m| m.width.max(m.height) >= 256)
                 .or_else(|| tex.mips.first())?;
             let rgba = decompress_to_rgba8(&mip.data, mip.width, mip.height, tex.format).ok()?;
-            Some((mip.width, mip.height, rgba))
-        });
-        Ok(mesh_thumbnail::Surface { material, albedo })
+            Some(mesh_thumbnail::Texture {
+                width: mip.width,
+                height: mip.height,
+                rgba,
+            })
+        };
+        Ok(mesh_thumbnail::Surface {
+            albedo: material.base_color_texture.and_then(load_texture),
+            emissive: material.emissive_texture.and_then(load_texture),
+            material,
+        })
     }
 
     fn handle_api(&self, req: HttpRequest) -> HttpResponse {
@@ -1412,11 +1419,9 @@ fn encode_png_rgba8(rgba: &[u8], w: u32, h: u32) -> std::result::Result<Vec<u8>,
     Ok(buf)
 }
 
-fn render_material_sphere_rgba8(
-    mat: &falx_runtime::fileloader::cooked::MaterialAsset,
-    albedo: Option<&(u32, u32, Vec<u8>)>,
-    size: u32,
-) -> Vec<u8> {
+fn render_material_sphere_rgba8(surface: &mesh_thumbnail::Surface, size: u32) -> Vec<u8> {
+    use falx_runtime::foundation::math::Vec2;
+    let mat = &surface.material;
     let s = size as usize;
     let mut out = vec![0_u8; s * s * 4];
     let cx = s as f32 * 0.5;
@@ -1433,11 +1438,6 @@ fn render_material_sphere_rgba8(
         mat.base_color[1].clamp(0.0, 1.0) * 255.0,
         mat.base_color[2].clamp(0.0, 1.0) * 255.0,
     );
-    let (er, eg, eb) = (
-        mat.emissive_factor[0].clamp(0.0, 1.0) * 255.0,
-        mat.emissive_factor[1].clamp(0.0, 1.0) * 255.0,
-        mat.emissive_factor[2].clamp(0.0, 1.0) * 255.0,
-    );
     for y in 0..s {
         for x in 0..s {
             let idx = (y * s + x) * 4;
@@ -1453,16 +1453,24 @@ fn render_material_sphere_rgba8(
             }
             let dz = (1.0 - r2).sqrt();
             let (mut br, mut bg, mut bb) = (br0, bg0, bb0);
-            if let Some((aw, ah, data)) = albedo {
-                let u = 0.5 + dx.atan2(dz) / (2.0 * std::f32::consts::PI);
-                let v = 0.5 - dy.clamp(-1.0, 1.0).asin() / std::f32::consts::PI;
-                let tx = ((u * *aw as f32) as u32).min(aw.saturating_sub(1)) as usize;
-                let ty = ((v * *ah as f32) as u32).min(ah.saturating_sub(1)) as usize;
-                let ti = (ty * *aw as usize + tx) * 4;
-                br = br * data[ti] as f32 / 255.0;
-                bg = bg * data[ti + 1] as f32 / 255.0;
-                bb = bb * data[ti + 2] as f32 / 255.0;
+            let uv = if surface.albedo.is_some() || surface.emissive.is_some() {
+                Vec2::new(
+                    0.5 + dx.atan2(dz) / std::f32::consts::TAU,
+                    0.5 - dy.clamp(-1.0, 1.0).asin() / std::f32::consts::PI,
+                )
+            } else {
+                Vec2::ZERO
+            };
+            if let Some(map) = &surface.albedo {
+                let (color, _) = map.sample(uv);
+                br *= color.x;
+                bg *= color.y;
+                bb *= color.z;
             }
+            let [er, eg, eb] = surface
+                .emission(uv)
+                .to_array()
+                .map(|e| e.clamp(0., 1.) * 255.);
             let ndotl = (dx * lx + dy * ly + dz * lz).max(0.0);
             let hx = lx;
             let hy = ly;
@@ -1500,6 +1508,30 @@ mod tests {
         thread,
         time::UNIX_EPOCH,
     };
+
+    #[test]
+    fn sphere_thumbnail_keeps_unlit_parts_of_an_emission_map_dark() {
+        use falx_runtime::fileloader::cooked::MaterialAsset;
+        let surface = mesh_thumbnail::Surface {
+            material: MaterialAsset {
+                base_color: [0., 0., 0., 1.],
+                metallic: 1.,
+                emissive_factor: [1.; 3],
+                ..MaterialAsset::default_pbr()
+            },
+            albedo: None,
+            emissive: Some(mesh_thumbnail::Texture {
+                width: 2,
+                height: 1,
+                rgba: vec![0, 0, 0, 255, 255, 0, 0, 255],
+            }),
+        };
+        let sphere = render_material_sphere_rgba8(&surface, 32);
+        let rgb = |x: usize| &sphere[(16 * 32 + x) * 4..][..3];
+        assert_eq!(rgb(10), [0, 0, 0]);
+        assert!(rgb(22)[0] > 128);
+        assert_eq!(&rgb(22)[1..], [0, 0]);
+    }
 
     fn make_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
         let pixels: Vec<u8> = std::iter::repeat_n(rgba, (w * h) as usize)
