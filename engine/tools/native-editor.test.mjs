@@ -81,7 +81,24 @@ test("Windows editor opens a single native viewport and shares analysis windows"
   await main.click('[data-dock="console"]');
   await main.click("#vt-projection");
   await main.locator("#vt-projection-menu button").nth(1).click();
+  // Exercise the unavailable state without moving the system installation.
+  // Only change the reported capabilities on this test document.
+  const noInstall = process.env.FALX_TEST_NO_INSTALL === "1";
+  if (noInstall) await main.addInitScript(() => {
+    window.chrome.webview.addEventListener("message", ({ data }) => {
+      if (data.op === "hello") {
+        data.installed = false;
+        data.renderdoc = false;
+      }
+    });
+  });
   await main.reload();
   await main.waitForSelector("#vt-capture");
+  if (noInstall) {
+    assert.equal(await main.isDisabled("#vt-capture"), true);
+    assert.match(await main.getAttribute("#vt-capture", "data-tip"), /安装 RenderDoc/);
+    await main.click("#vt-renderdoc-options");
+    assert.equal(await main.getByText("打开抓帧目录", { exact: true }).isEnabled(), true);
+  }
   await main.waitForFunction(n => Number(document.querySelector("#viewport").dataset.frames) > n, Number(data.frames));
 });

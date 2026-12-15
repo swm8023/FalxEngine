@@ -33,7 +33,7 @@
   border: 1px solid #424d5e; border-radius: 5px; box-shadow: 0 4px 12px #0007;
   opacity: 0; animation: vt-tip .09s .32s forwards; z-index: 30;
 }
-#vt-display::after, #vt-projection::after, #vt-views::after { left: auto; right: 0; }
+#vt-display::after, #vt-projection::after, #vt-views::after, #vt-capture::after { left: auto; right: 0; }
 @keyframes vt-tip { to { opacity: 1 } }
 .vt-menu {
   position: fixed; inset: auto; margin: 0; padding: 5px; max-height: min(320px, 88vh); width: 220px;
