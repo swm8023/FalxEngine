@@ -1,17 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useEditorStore } from "@/core/editorStore";
-import {
-  ProfilerAnalysisTabs,
-  type AnalysisTabKey,
-} from "./ProfilerAnalysisTabs";
+import { useWorkbenchStore } from "@/core/workbenchStore";
 import { ProfilerTimelineCanvas } from "./ProfilerTimelineCanvas";
+import { useProfilerUiStore } from "./profilerUiStore";
 import type {
+  FrameDetailsResult,
   FrameOverviewBar,
   RangeAnalysisResult,
   ResolvedModule,
   StoredFrame,
   StoredScope,
   ViewportQueryResult,
+  ViewportScopeBar,
 } from "./profilerStoreCore.ts";
 import type { OpenedPlaybackFile, RecorderStats } from "./profilerStorage.ts";
 import type {
@@ -100,23 +100,38 @@ export const ProfilerPanel: React.FC = () => {
   const [playbackInfo, setPlaybackInfo] = useState<OpenedPlaybackFile | null>(null);
   const [playbackPlaying, setPlaybackPlaying] = useState(false);
 
-  // Timeline & Analysis state
+  // Timeline state (details & analysis live lazily in the right-dock ProfilerSidebarPanel)
   const [viewport, setViewport] = useState<ViewportQueryResult | null>(null);
   const [viewStartNs, setViewStartNs] = useState(0);
   const [viewEndNs, setViewEndNs] = useState(DEFAULT_WINDOW_NS);
   const [canvasWidthPx, setCanvasWidthPx] = useState(800);
-  const [selectedScopeUid, setSelectedScopeUid] = useState<number | null>(null);
-  const [selectedScope, setSelectedScope] = useState<StoredScope | null>(null);
-  const [brushedRange, setBrushedRange] = useState<[number, number] | null>(null);
+  const [brushedRange, setBrushedRangeState] = useState<[number, number] | null>(null);
   const [brushMode, setBrushMode] = useState(false);
-  const [analysis, setAnalysis] = useState<RangeAnalysisResult | null>(null);
-  const [analysisTab, setAnalysisTab] = useState<AnalysisTabKey>("details");
-  const [analysisHeight, setAnalysisHeight] = useState(112);
-  const [analysisCollapsed, setAnalysisCollapsed] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMatchIdx, setSearchMatchIdx] = useState(0);
   const [frameCursorIdx, setFrameCursorIdx] = useState(0);
   const [disabledModules, setDisabledModules] = useState<Set<number>>(() => new Set());
+
+  const selection = useProfilerUiStore((s) => s.selection);
+  const selectedScopeUid = selection?.kind === "scope" ? selection.uid : null;
+  const selectedTimeNs =
+    selection?.kind === "frame" ? (selection.timeNs ?? null) : null;
+
+  const setBrushedRange = useCallback((range: [number, number] | null) => {
+    setBrushedRangeState(range);
+    useProfilerUiStore.getState().setBrushedRange(range);
+  }, []);
+
+  const ensureRightSidebarVisible = useCallback(() => {
+    const wb = useWorkbenchStore.getState();
+    if (!wb.rightOpen || wb.rightPanel !== "profiler-details") {
+      useWorkbenchStore.setState({
+        focusMode: false,
+        rightOpen: true,
+        rightPanel: "profiler-details",
+      });
+    }
+  }, []);
 
   // Refs synced for async callbacks & intervals
   const pausedRef = useRef(paused);
@@ -132,14 +147,12 @@ export const ProfilerPanel: React.FC = () => {
     viewEndNs,
     canvasWidthPx,
     searchQuery,
-    brushedRange,
   });
   queryParamsRef.current = {
     viewStartNs,
     viewEndNs,
     canvasWidthPx,
     searchQuery,
-    brushedRange,
   };
 
   type WorkerPayload =
@@ -154,6 +167,13 @@ export const ProfilerPanel: React.FC = () => {
       }
     | { type: "analyzeRange"; rangeStartNs: number; rangeEndNs: number }
     | { type: "getScopeDetails"; uid: number }
+    | {
+        type: "getFrameDetails";
+        frameId?: number;
+        timeNs?: number;
+        rangeStartNs?: number;
+        rangeEndNs?: number;
+      }
     | { type: "getFrameByIndex"; index: number }
     | { type: "exportWindow" }
     | { type: "startRecording"; fileHandle?: FileSystemFileHandle; fileName?: string }
@@ -188,6 +208,7 @@ export const ProfilerPanel: React.FC = () => {
     []
   );
 
+  // Only queries timeline viewport during live updates — zero analyzeRange calls until user interacts with right sidebar!
   const scheduleQuery = useCallback(() => {
     if (!workerRef.current || queryRafRef.current !== null) return;
     queryRafRef.current = window.requestAnimationFrame(async () => {
@@ -211,28 +232,34 @@ export const ProfilerPanel: React.FC = () => {
         setViewport(res.viewport);
         if (res.playback) setPlaybackInfo(res.playback);
         if (res.recorder !== undefined) setRecorderStats(res.recorder);
-
-        const [aStart, aEnd] = p.brushedRange ?? [p.viewStartNs, p.viewEndNs];
-        if (aEnd > aStart && res.viewport.totalFrames > 0) {
-          const agg = await callWorker<RangeAnalysisResult>({
-            type: "analyzeRange",
-            rangeStartNs: aStart,
-            rangeEndNs: aEnd,
-          });
-          if (workerRef.current !== activeWorker) return;
-          setAnalysis(agg);
-        }
+        useProfilerUiStore
+          .getState()
+          .syncSessionFromViewport(res.viewport, [p.viewStartNs, p.viewEndNs]);
       } catch {}
     });
   }, [callWorker]);
 
-  // Spawn dedicated Profiler Worker once on mount.
+  // Spawn dedicated Profiler Worker once on mount and publish lazy handlers to the right sidebar store.
   useEffect(() => {
     const worker = new Worker(new URL("./profilerWorker.ts", import.meta.url), {
       type: "module",
     });
     workerRef.current = worker;
     queryRafRef.current = null;
+
+    useProfilerUiStore.getState().registerHandlers({
+      getScopeDetails: (uid) =>
+        callWorker<StoredScope | null>({ type: "getScopeDetails", uid }),
+      getFrameDetails: (opts) =>
+        callWorker<FrameDetailsResult>({ type: "getFrameDetails", ...opts }),
+      analyzeRange: (rangeStartNs, rangeEndNs) =>
+        callWorker<RangeAnalysisResult>({ type: "analyzeRange", rangeStartNs, rangeEndNs }),
+      clearBrush: () => setBrushedRange(null),
+      searchScopeName: (name) => {
+        setSearchQuery(name);
+        setSearchMatchIdx(0);
+      },
+    });
 
     worker.onmessage = (ev: MessageEvent) => {
       const msg = ev.data;
@@ -326,6 +353,7 @@ export const ProfilerPanel: React.FC = () => {
         window.cancelAnimationFrame(queryRafRef.current);
         queryRafRef.current = null;
       }
+      useProfilerUiStore.getState().registerHandlers(null);
       for (const p of pendingRef.current.values()) {
         p.reject(new Error("Profiler 已卸载"));
       }
@@ -333,7 +361,7 @@ export const ProfilerPanel: React.FC = () => {
       worker.terminate();
       workerRef.current = null;
     };
-  }, [scheduleQuery]);
+  }, [callWorker, scheduleQuery, setBrushedRange]);
 
   // Stop local capture cleanly on unmount if still active.
   useEffect(() => {
@@ -386,32 +414,11 @@ export const ProfilerPanel: React.FC = () => {
     };
   }, [sourceMode, capturing, bridge, ready, callWorker, scheduleQuery]);
 
-  // Re-query Worker whenever viewport window, search, canvas width, or brushed range changes.
+  // Re-query Worker viewport whenever view window, search, or canvas width changes.
   useEffect(() => {
+    useProfilerUiStore.getState().setViewRange([viewStartNs, viewEndNs]);
     scheduleQuery();
-  }, [viewStartNs, viewEndNs, canvasWidthPx, searchQuery, brushedRange, scheduleQuery]);
-
-  // Fetch scope details whenever selectedScopeUid changes.
-  useEffect(() => {
-    if (selectedScopeUid === null) {
-      setSelectedScope(null);
-      return;
-    }
-    let alive = true;
-    void callWorker<StoredScope | null>({
-      type: "getScopeDetails",
-      uid: selectedScopeUid,
-    })
-      .then((s) => {
-        if (alive) setSelectedScope(s);
-      })
-      .catch(() => {
-        if (alive) setSelectedScope(null);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [selectedScopeUid, callWorker]);
+  }, [viewStartNs, viewEndNs, canvasWidthPx, searchQuery, scheduleQuery]);
 
   // Playback auto-advance timer when offline playing.
   useEffect(() => {
@@ -462,11 +469,11 @@ export const ProfilerPanel: React.FC = () => {
     setPendingOverwriteAction(null);
     setErrorBanner(null);
     setNoticeBanner(null);
-    setSelectedScopeUid(null);
     setBrushedRange(null);
     setPaused(false);
     setPlaybackInfo(null);
     setPlaybackPlaying(false);
+    useProfilerUiStore.getState().resetSessionData();
 
     const [lo, hi] = buildCategoryMask(disabledModules);
 
@@ -505,6 +512,7 @@ export const ProfilerPanel: React.FC = () => {
     remoteState,
     remoteInfo,
     selectedInstanceId,
+    setBrushedRange,
   ]);
 
   const handleStartCapture = () => {
@@ -592,7 +600,6 @@ export const ProfilerPanel: React.FC = () => {
           ],
         });
       } catch (err) {
-        // Respect real user cancellation (>= 80ms); instant AbortError or SecurityError falls back to Worker OPFS.
         if ((err as Error).name === "AbortError" && performance.now() - t0 >= 80) {
           return;
         }
@@ -630,9 +637,9 @@ export const ProfilerPanel: React.FC = () => {
     }
     setErrorBanner(null);
     setNoticeBanner(null);
-    setSelectedScopeUid(null);
     setBrushedRange(null);
     setPlaybackPlaying(false);
+    useProfilerUiStore.getState().resetSessionData();
     try {
       const opened = await callWorker<OpenedPlaybackFile>({
         type: "openPlaybackFile",
@@ -734,6 +741,35 @@ export const ProfilerPanel: React.FC = () => {
     });
   };
 
+  const handleSelectScope = useCallback(
+    (bar: ViewportScopeBar | null) => {
+      const ui = useProfilerUiStore.getState();
+      if (!bar) {
+        ui.setSelection(null);
+        return;
+      }
+      ensureRightSidebarVisible();
+      ui.setActiveTab("details");
+      ui.setSelection({
+        kind: "scope",
+        uid: bar.uid,
+        frameId: bar.frameId,
+        timeNs: bar.startNs,
+      });
+    },
+    [ensureRightSidebarVisible]
+  );
+
+  const handleSelectCurveTime = useCallback(
+    (timeNs: number) => {
+      ensureRightSidebarVisible();
+      const ui = useProfilerUiStore.getState();
+      ui.setActiveTab("details");
+      ui.setSelection({ kind: "frame", timeNs, source: "curve" });
+    },
+    [ensureRightSidebarVisible]
+  );
+
   const handleStepFrame = async (delta: number) => {
     const total = viewport?.totalFrames ?? 0;
     if (total === 0) return;
@@ -750,6 +786,15 @@ export const ProfilerPanel: React.FC = () => {
     setViewStartNs(frame.startNs - pad);
     setViewEndNs(frame.endNs + pad);
     setBrushedRange([frame.startNs, frame.endNs]);
+    ensureRightSidebarVisible();
+    const ui = useProfilerUiStore.getState();
+    ui.setActiveTab("details");
+    ui.setSelection({
+      kind: "frame",
+      frameId: frame.frameId,
+      timeNs: frame.startNs,
+      source: "frame",
+    });
   };
 
   const handleJumpToFrame = (bar: FrameOverviewBar) => {
@@ -761,6 +806,15 @@ export const ProfilerPanel: React.FC = () => {
     setBrushedRange([bar.startNs, bar.endNs]);
     const idx = viewport?.frameOverview.findIndex((f) => f.frameId === bar.frameId) ?? -1;
     if (idx >= 0) setFrameCursorIdx(idx);
+    ensureRightSidebarVisible();
+    const ui = useProfilerUiStore.getState();
+    ui.setActiveTab("details");
+    ui.setSelection({
+      kind: "frame",
+      frameId: bar.frameId,
+      timeNs: bar.startNs,
+      source: "frame",
+    });
   };
 
   const handleStepSearchMatch = (delta: number) => {
@@ -774,23 +828,10 @@ export const ProfilerPanel: React.FC = () => {
     const pad = dur * 1.5;
     setViewStartNs(m.startNs - pad);
     setViewEndNs(m.endNs + pad);
-    setSelectedScopeUid(m.uid);
-  };
-
-  const handleSplitDrag = (ev: React.MouseEvent<HTMLDivElement>) => {
-    ev.preventDefault();
-    const startY = ev.clientY;
-    const origH = analysisHeight;
-    const onMove = (me: MouseEvent) => {
-      const next = Math.max(110, Math.min(460, origH - (me.clientY - startY)));
-      setAnalysisHeight(next);
-    };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    ensureRightSidebarVisible();
+    const ui = useProfilerUiStore.getState();
+    ui.setActiveTab("details");
+    ui.setSelection({ kind: "scope", uid: m.uid, frameId: -1, timeNs: m.startNs });
   };
 
   const modulesToRender = useMemo(() => {
@@ -858,39 +899,39 @@ export const ProfilerPanel: React.FC = () => {
             </button>
             {remoteState !== "disconnected" &&
               (remoteInfo?.targetKind === "web_relay" || remoteInfo?.targetKind === "web-relay") && (
-              <>
-                <select
-                  id="profiler-instance-select"
-                  className="prof-select"
-                  value={selectedInstanceId}
-                  onChange={(ev) => {
-                    setSelectedInstanceId(ev.target.value);
-                    void callWorker({
-                      type: "remoteSelectInstance",
-                      instanceId: ev.target.value,
-                    });
-                  }}
-                >
-                  {remoteInstances.length === 0 ? (
-                    <option value="">无在线浏览器实例</option>
-                  ) : (
-                    remoteInstances.map((inst) => (
-                      <option key={inst.id} value={inst.id}>
-                        {inst.label} ({inst.id})
-                      </option>
-                    ))
-                  )}
-                </select>
-                <button
-                  id="profiler-refresh-instances"
-                  type="button"
-                  className="prof-btn"
-                  onClick={() => void callWorker({ type: "remoteListInstances" })}
-                >
-                  刷新实例
-                </button>
-              </>
-            )}
+                <>
+                  <select
+                    id="profiler-instance-select"
+                    className="prof-select"
+                    value={selectedInstanceId}
+                    onChange={(ev) => {
+                      setSelectedInstanceId(ev.target.value);
+                      void callWorker({
+                        type: "remoteSelectInstance",
+                        instanceId: ev.target.value,
+                      });
+                    }}
+                  >
+                    {remoteInstances.length === 0 ? (
+                      <option value="">无在线浏览器实例</option>
+                    ) : (
+                      remoteInstances.map((inst) => (
+                        <option key={inst.id} value={inst.id}>
+                          {inst.label} ({inst.id})
+                        </option>
+                      ))
+                    )}
+                  </select>
+                  <button
+                    id="profiler-refresh-instances"
+                    type="button"
+                    className="prof-btn"
+                    onClick={() => void callWorker({ type: "remoteListInstances" })}
+                  >
+                    刷新实例
+                  </button>
+                </>
+              )}
           </div>
         )}
 
@@ -977,6 +1018,26 @@ export const ProfilerPanel: React.FC = () => {
         </div>
 
         <div className="prof-spacer" />
+      </div>
+
+      {/* Secondary Category, Navigation & Search Bar */}
+      <div className="prof-toolbar-sub">
+        <div className="prof-group">
+          <span style={{ color: "var(--text-muted)", fontSize: 10.5 }}>模块:</span>
+          {modulesToRender.map((mod) => (
+            <label key={mod.id} className="prof-cat-check">
+              <input
+                type="checkbox"
+                checked={!disabledModules.has(mod.id)}
+                onChange={() => handleToggleModule(mod.id)}
+              />
+              <span className="prof-cat-dot" style={{ background: mod.color }} />
+              <span>{mod.name}</span>
+            </label>
+          ))}
+        </div>
+
+        <div className="prof-spacer" />
 
         <div className="prof-group">
           <button
@@ -985,7 +1046,7 @@ export const ProfilerPanel: React.FC = () => {
             title="开启框选模式（也可按住 Shift + 左键拖动框选区间）"
             onClick={() => setBrushMode((v) => !v)}
           >
-            框选区间
+            框选
           </button>
           <button
             id="profiler-prev-frame"
@@ -1008,26 +1069,6 @@ export const ProfilerPanel: React.FC = () => {
             ▶
           </button>
         </div>
-      </div>
-
-      {/* Secondary Category & Search Bar */}
-      <div className="prof-toolbar-sub">
-        <div className="prof-group">
-          <span style={{ color: "var(--text-muted)", fontSize: 10.5 }}>模块开关:</span>
-          {modulesToRender.map((mod) => (
-            <label key={mod.id} className="prof-cat-check">
-              <input
-                type="checkbox"
-                checked={!disabledModules.has(mod.id)}
-                onChange={() => handleToggleModule(mod.id)}
-              />
-              <span className="prof-cat-dot" style={{ background: mod.color }} />
-              <span>{mod.name}</span>
-            </label>
-          ))}
-        </div>
-
-        <div className="prof-spacer" />
 
         <div className="prof-group">
           <input
@@ -1152,13 +1193,14 @@ export const ProfilerPanel: React.FC = () => {
         </div>
       )}
 
-      {/* Main Timeline + Analysis Split */}
+      {/* Full-Height Timeline Body (details & analysis live in right-dock ProfilerSidebarPanel) */}
       <div className="prof-body">
         <ProfilerTimelineCanvas
           viewport={viewport}
           viewStartNs={viewStartNs}
           viewEndNs={viewEndNs}
           selectedScopeUid={selectedScopeUid}
+          selectedTimeNs={selectedTimeNs}
           brushedRange={brushedRange}
           brushMode={brushMode}
           onChangeView={(s, e, userInit) => {
@@ -1167,55 +1209,29 @@ export const ProfilerPanel: React.FC = () => {
             setViewEndNs(e);
           }}
           onCanvasWidthChange={setCanvasWidthPx}
-          onSelectScope={(uid) => {
-            setSelectedScopeUid(uid);
-            if (uid !== null) setAnalysisTab("details");
-          }}
+          onSelectScope={handleSelectScope}
+          onSelectCurveTime={handleSelectCurveTime}
           onSelectRange={setBrushedRange}
           onJumpToFrame={handleJumpToFrame}
         />
-
-        <div className="prof-hsplit" onMouseDown={handleSplitDrag} title="拖动调整分析区域高度" />
-
-        <div
-          style={{
-            height: analysisCollapsed ? 26 : analysisHeight,
-            flex: analysisCollapsed ? "none" : "0 1 auto",
-            maxHeight: "48%",
-            minHeight: analysisCollapsed ? 26 : 84,
-            display: "flex",
-            flexDirection: "column",
-            overflow: "hidden",
-          }}
-        >
-          <ProfilerAnalysisTabs
-            activeTab={analysisTab}
-            onChangeTab={(tab) => {
-              setAnalysisTab(tab);
-              if (analysisCollapsed) setAnalysisCollapsed(false);
-            }}
-            viewport={viewport}
-            selectedScope={selectedScope}
-            analysis={analysis}
-            brushedRange={brushedRange}
-            onClearBrush={() => setBrushedRange(null)}
-            onSearchScopeName={(name) => {
-              setSearchQuery(name);
-              setSearchMatchIdx(0);
-            }}
-          />
-        </div>
       </div>
 
       {/* Bottom Status Bar */}
       <div className="prof-status-bar">
         <span>
-          源: {sourceMode === "local" ? "本地内存直通" : sourceMode === "remote" ? `远端 ${remoteHost}:${remotePort} (${remoteState})` : `回放 ${playbackInfo?.fileName || ""}`}
+          源:{" "}
+          {sourceMode === "local"
+            ? "本地内存直通"
+            : sourceMode === "remote"
+            ? `远端 ${remoteHost}:${remotePort} (${remoteState})`
+            : `回放 ${playbackInfo?.fileName || ""}`}
         </span>
         {viewport && (
           <>
             <span>平台: {viewport.platformName}</span>
-            <span>帧: {viewport.totalFrames} (已淘汰 {viewport.evictedFrames})</span>
+            <span>
+              帧: {viewport.totalFrames} (已淘汰 {viewport.evictedFrames})
+            </span>
             {(viewport.totalDroppedBatches > 0 || viewport.totalDroppedEvents > 0) && (
               <span style={{ color: "#fde68a" }}>
                 ⚠ 丢弃 {viewport.totalDroppedBatches} 批 / {viewport.totalDroppedEvents} 事件

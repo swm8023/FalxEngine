@@ -23,6 +23,8 @@ export interface WorkbenchLayoutState {
   cbViewMode: ContentViewMode;
   cbThumbSize: number;
   focusMode: boolean;
+  /** Transient memory-only snapshot of the right dock prior to entering the bottom Profiler tab. */
+  prevRightBeforeProfiler: { panel: string; open: boolean } | null;
 
   toggleRailPanel: (region: "left" | "right", panelId: string) => void;
   setRegionOpen: (region: PanelRegion, open: boolean) => void;
@@ -54,6 +56,7 @@ export const DEFAULT_WORKBENCH_LAYOUT = {
   cbViewMode: "grid" as ContentViewMode,
   cbThumbSize: 108,
   focusMode: false,
+  prevRightBeforeProfiler: null as { panel: string; open: boolean } | null,
 };
 
 export const useWorkbenchStore = create<WorkbenchLayoutState>()(
@@ -91,10 +94,40 @@ export const useWorkbenchStore = create<WorkbenchLayoutState>()(
         }),
 
       setBottomPanel: (panelId) =>
-        set({
-          focusMode: false,
-          bottomOpen: true,
-          bottomPanel: panelId,
+        set((s) => {
+          if (panelId === "profiler") {
+            const saved =
+              s.rightPanel !== "profiler-details"
+                ? { panel: s.rightPanel, open: s.rightOpen }
+                : s.prevRightBeforeProfiler;
+            return {
+              focusMode: false,
+              bottomOpen: true,
+              bottomPanel: panelId,
+              rightOpen: true,
+              rightPanel: "profiler-details",
+              prevRightBeforeProfiler: saved,
+            };
+          }
+          if (s.bottomPanel === "profiler" && s.rightPanel === "profiler-details") {
+            const restore = s.prevRightBeforeProfiler ?? {
+              panel: DEFAULT_WORKBENCH_LAYOUT.rightPanel,
+              open: DEFAULT_WORKBENCH_LAYOUT.rightOpen,
+            };
+            return {
+              focusMode: false,
+              bottomOpen: true,
+              bottomPanel: panelId,
+              rightOpen: restore.open,
+              rightPanel: restore.panel,
+              prevRightBeforeProfiler: null,
+            };
+          }
+          return {
+            focusMode: false,
+            bottomOpen: true,
+            bottomPanel: panelId,
+          };
         }),
 
       toggleBottomMaximized: () =>
@@ -133,6 +166,10 @@ export const useWorkbenchStore = create<WorkbenchLayoutState>()(
     }),
     {
       name: "falx.editor.workbench.v1",
+      partialize: (state) => {
+        const { prevRightBeforeProfiler: _ignored, ...persisted } = state;
+        return persisted;
+      },
     }
   )
 );

@@ -421,9 +421,26 @@ test("editor Viewport HUD, local memory Profiler, local recording/playback, dual
     await page.keyboard.press("Escape");
     await page.locator("#export-config-dialog button", { hasText: "取消" }).click();
 
-    // 3. Open bottom Profiler panel & run pure browser in-memory local profiling (zero /api/profiler/ws!)
+    // 3. Open bottom Profiler panel -> right dock auto-switches to Profiler Details sidebar;
+    // run pure browser in-memory local profiling (zero /api/profiler/ws, lazy analyzeRange!).
+    await page.evaluate(() => {
+      const OrigWorker = window.Worker;
+      window.__analyzeCalls = 0;
+      window.Worker = class extends OrigWorker {
+        constructor(url, opts) {
+          super(url, opts);
+          const origPost = this.postMessage.bind(this);
+          this.postMessage = (msg, transfer) => {
+            if (msg && msg.type === "analyzeRange") window.__analyzeCalls += 1;
+            return origPost(msg, transfer);
+          };
+        }
+      };
+    });
     await page.locator(".dock-tab", { hasText: "Profiler" }).click();
     await page.locator("#profiler-panel").waitFor({ state: "visible" });
+    await page.locator("#profiler-sidebar-panel").waitFor({ state: "visible" });
+    assert.equal(await page.locator("#profiler-panel .prof-analysis").count(), 0, "bottom Profiler panel must dedicate height to timeline");
     await page.locator("#profiler-start-btn").click();
     await page.waitForFunction(
       () => {
@@ -435,17 +452,37 @@ test("editor Viewport HUD, local memory Profiler, local recording/playback, dual
       { timeout: 15000 }
     );
     assert.equal(profilerWsHits.length, 0, "Local Editor profiling must NEVER open /api/profiler/ws");
+    assert.equal(
+      await page.evaluate(() => window.__analyzeCalls),
+      0,
+      "Live capture on Details tab must NOT eagerly call analyzeRange"
+    );
 
-    // Check analysis tabs populate from Worker
+    // Click frame step -> lazily loads Rendering details (Draw Calls, Triangles, Dispatch, Render Passes) in right sidebar
+    await page.locator("#profiler-next-frame").click();
+    await page.locator("#prof-rendering-details-card").waitFor({ state: "visible", timeout: 10000 });
+    assert.match(await page.locator("#prof-det-draw-calls").textContent(), /\d+/);
+    assert.match(await page.locator("#prof-det-triangles").textContent(), /\d+/);
+    assert.match(await page.locator("#prof-det-dispatch").textContent(), /\d+/);
+    assert.match(await page.locator("#prof-det-render-passes").textContent(), /\d+/);
+    await page.screenshot({ path: resolve(root, "profiler-right-sidebar-details.png") });
+
+    // Check analysis tabs populate lazily from Worker in right sidebar
     await page.locator("#prof-tab-callTree").click();
-    await page.waitForFunction(() => document.querySelectorAll(".prof-table tbody tr").length > 0, undefined, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelectorAll("#profiler-sidebar-panel .prof-table tbody tr").length > 0, undefined, { timeout: 10000 });
+    assert.ok((await page.evaluate(() => window.__analyzeCalls)) >= 1, "Clicking analysis tab must lazily invoke analyzeRange");
     await page.locator("#prof-tab-bottomUp").click();
-    await page.waitForFunction(() => document.querySelectorAll(".prof-table tbody tr").length > 0, undefined, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelectorAll("#profiler-sidebar-panel .prof-table tbody tr").length > 0, undefined, { timeout: 10000 });
     await page.locator("#prof-tab-hotspots").click();
-    await page.waitForFunction(() => document.querySelectorAll(".prof-table tbody tr").length > 0, undefined, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelectorAll("#profiler-sidebar-panel .prof-table tbody tr").length > 0, undefined, { timeout: 10000 });
     await page.locator("#prof-tab-statistics").click();
-    await page.waitForFunction(() => document.querySelectorAll(".prof-table tbody tr").length > 0, undefined, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelectorAll("#profiler-sidebar-panel .prof-table tbody tr").length > 0, undefined, { timeout: 10000 });
+    await page.locator("#prof-tab-details").click();
 
+    // Resume following before testing pause + recording
+    if ((await page.locator("#profiler-pause-btn").textContent()).includes("继续跟随")) {
+      await page.locator("#profiler-pause-btn").click();
+    }
     // Pause browsing while background capture & OPFS local recording continue
     await page.locator("#profiler-pause-btn").click();
     assert.match(await page.locator("#profiler-pause-btn").textContent(), /继续跟随/);
@@ -605,8 +642,9 @@ test("editor Viewport HUD, local memory Profiler, local recording/playback, dual
       }
     }
 
-    // 6. Existing RenderGraph panel regression check
+    // 6. Existing RenderGraph panel regression check + verify right dock restores previous panel
     await page.locator(".dock-tab", { hasText: "RenderGraph" }).click();
+    assert.equal(await page.locator("#profiler-sidebar-panel").isVisible(), false, "leaving Profiler must restore previous right panel");
     await page.locator(".rg-panel").waitFor({ state: "visible" });
     await page.locator(".rg-tool-btn", { hasText: "抓单帧定格" }).click();
     await page.waitForFunction(

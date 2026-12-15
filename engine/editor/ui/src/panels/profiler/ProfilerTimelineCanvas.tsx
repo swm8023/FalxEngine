@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { GPU_SCOPE_FLAG, GPU_WORK_KIND, TRACK_KIND } from "./profilerBinary.ts";
+import { GPU_SCOPE_FLAG, GPU_WORK_KIND, MODULE_ID, TRACK_KIND } from "./profilerBinary.ts";
 import type {
+  CounterBucket,
   FrameOverviewBar,
   ResolvedModule,
   ResolvedTrack,
@@ -13,23 +14,29 @@ interface ProfilerTimelineCanvasProps {
   viewStartNs: number;
   viewEndNs: number;
   selectedScopeUid: number | null;
+  selectedTimeNs: number | null;
   brushedRange: [number, number] | null;
   brushMode: boolean;
   onChangeView: (startNs: number, endNs: number, userInitiated: boolean) => void;
   onCanvasWidthChange: (widthPx: number) => void;
-  onSelectScope: (uid: number | null) => void;
+  onSelectScope: (bar: ViewportScopeBar | null) => void;
+  onSelectCurveTime: (timeNs: number) => void;
   onSelectRange: (range: [number, number] | null) => void;
   onJumpToFrame: (frame: FrameOverviewBar) => void;
 }
 
-const LABEL_W = 172;
+const LABEL_W = 180;
 const RULER_H = 22;
 const MODULE_H = 22;
 const TRACK_HEADER_H = 20;
 const SCOPE_ROW_H = 18;
 const SCOPE_GAP_Y = 2;
 const COUNTER_H = 50;
+const COMBINED_COUNTER_H = 58;
 const MARKER_LANE_H = 26;
+
+const DRAW_CALLS_COLOR = "#f59e0b";
+const TRIANGLES_COLOR = "#38bdf8";
 
 interface LayoutModuleRow {
   kind: "module";
@@ -49,7 +56,18 @@ interface LayoutTrackRow {
   collapsed: boolean;
 }
 
-type LayoutRow = LayoutModuleRow | LayoutTrackRow;
+interface LayoutCombinedRenderingRow {
+  kind: "combinedRendering";
+  module: ResolvedModule;
+  drawCallsTrack: ResolvedTrack | null;
+  trianglesTrack: ResolvedTrack | null;
+  y: number;
+  h: number;
+  headerH: number;
+  collapsed: boolean;
+}
+
+type LayoutRow = LayoutModuleRow | LayoutTrackRow | LayoutCombinedRenderingRow;
 
 interface HitScope {
   bar: ViewportScopeBar;
@@ -60,7 +78,7 @@ interface HitScope {
 }
 
 interface HitToggle {
-  kind: "module" | "track";
+  kind: "module" | "track" | "combinedRendering";
   id: number;
   x: number;
   y: number;
@@ -99,6 +117,13 @@ function fmtNs(ns: number): string {
   return `${Math.round(ns)} ns`;
 }
 
+function fmtCompactVal(v: number): string {
+  if (!Number.isFinite(v)) return "0";
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 10_000) return `${(v / 1_000).toFixed(1)}k`;
+  return Number.isInteger(v) ? v.toLocaleString() : v.toFixed(1);
+}
+
 function niceStepNs(spanNs: number, maxTicks: number): number {
   const raw = Math.max(1, spanNs / Math.max(2, maxTicks));
   const pow = Math.pow(10, Math.floor(Math.log10(raw)));
@@ -109,16 +134,42 @@ function niceStepNs(spanNs: number, maxTicks: number): number {
   return 10 * pow;
 }
 
+function isBuiltinRenderingRole(name: string): "drawCalls" | "triangles" | "hidden" | null {
+  const lower = name.trim().toLowerCase();
+  if (lower === "draw calls" || lower === "drawcalls") return "drawCalls";
+  if (lower === "triangles") return "triangles";
+  if (lower === "dispatch" || lower === "dispatches" || lower === "render passes" || lower === "renderpasses") {
+    return "hidden";
+  }
+  return null;
+}
+
+function findNearestBucket(buckets: CounterBucket[], targetNs: number): CounterBucket | null {
+  if (buckets.length === 0) return null;
+  let nearest = buckets[0];
+  let bestD = Math.abs(nearest.timeNs - targetNs);
+  for (let i = 1; i < buckets.length; i++) {
+    const d = Math.abs(buckets[i].timeNs - targetNs);
+    if (d < bestD) {
+      bestD = d;
+      nearest = buckets[i];
+    }
+  }
+  return nearest;
+}
+
 export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
   viewport,
   viewStartNs,
   viewEndNs,
   selectedScopeUid,
+  selectedTimeNs,
   brushedRange,
   brushMode,
   onChangeView,
   onCanvasWidthChange,
   onSelectScope,
+  onSelectCurveTime,
   onSelectRange,
   onJumpToFrame,
 }) => {
@@ -127,10 +178,11 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
   const timelineWrapRef = useRef<HTMLDivElement>(null);
   const timelineCanvasRef = useRef<HTMLCanvasElement>(null);
 
-  const [size, setSize] = useState({ w: 800, h: 240, ovW: 800, ovH: 46 });
+  const [size, setSize] = useState({ w: 800, h: 240, ovW: 800, ovH: 34 });
   const [scrollY, setScrollY] = useState(0);
   const [collapsedModules, setCollapsedModules] = useState<Set<number>>(() => new Set());
   const [collapsedTracks, setCollapsedTracks] = useState<Set<number>>(() => new Set());
+  const [combinedCollapsed, setCombinedCollapsed] = useState(false);
   const [hoverX, setHoverX] = useState<number | null>(null);
   const [tooltip, setTooltip] = useState<TooltipInfo | null>(null);
   const [dragState, setDragState] = useState<{
@@ -158,7 +210,7 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
       const w = Math.max(200, Math.floor(tr.width));
       const h = Math.max(100, Math.floor(tr.height));
       const ovW = Math.max(200, Math.floor(or.width));
-      const ovH = Math.max(36, Math.floor(or.height));
+      const ovH = Math.max(30, Math.floor(or.height));
       setSize({ w, h, ovW, ovH });
       onCanvasWidthChange(Math.max(100, w - LABEL_W));
     };
@@ -182,13 +234,82 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
       }
       arr.push(t);
     }
+
     for (const mod of viewport.modules) {
       const modTracks = tracksByMod.get(mod.id) || [];
       const modCollapsed = collapsedModules.has(mod.id);
       rows.push({ kind: "module", module: mod, y, h: MODULE_H, collapsed: modCollapsed });
       y += MODULE_H;
       if (modCollapsed) continue;
-      for (const track of modTracks) {
+
+      if (mod.id === MODULE_ID.Rendering) {
+        let drawCallsTrack: ResolvedTrack | null = null;
+        let trianglesTrack: ResolvedTrack | null = null;
+        const extraTracks: ResolvedTrack[] = [];
+        for (const track of modTracks) {
+          if (track.kind === TRACK_KIND.Counter) {
+            const role = isBuiltinRenderingRole(track.name);
+            if (role === "drawCalls") {
+              drawCallsTrack = track;
+              continue;
+            }
+            if (role === "triangles") {
+              trianglesTrack = track;
+              continue;
+            }
+            if (role === "hidden") {
+              // Dispatch & Render Passes are omitted from timeline curves and shown in the right sidebar on click.
+              continue;
+            }
+          }
+          extraTracks.push(track);
+        }
+
+        if (drawCallsTrack || trianglesTrack) {
+          const totalH = TRACK_HEADER_H + (combinedCollapsed ? 0 : COMBINED_COUNTER_H);
+          rows.push({
+            kind: "combinedRendering",
+            module: mod,
+            drawCallsTrack,
+            trianglesTrack,
+            y,
+            h: totalH,
+            headerH: TRACK_HEADER_H,
+            collapsed: combinedCollapsed,
+          });
+          y += totalH;
+        }
+
+        for (const track of extraTracks) {
+          const trCollapsed = collapsedTracks.has(track.id);
+          const bodyH = trCollapsed
+            ? 0
+            : track.kind === TRACK_KIND.Counter
+            ? COUNTER_H
+            : track.kind === TRACK_KIND.MarkerLane
+            ? MARKER_LANE_H
+            : ((viewport.trackMaxDepth[track.id] ?? 0) + 1) * (SCOPE_ROW_H + SCOPE_GAP_Y) + 4;
+          const totalH = TRACK_HEADER_H + bodyH;
+          rows.push({
+            kind: "track",
+            track,
+            module: mod,
+            y,
+            h: totalH,
+            headerH: TRACK_HEADER_H,
+            collapsed: trCollapsed,
+          });
+          y += totalH;
+        }
+        continue;
+      }
+
+      const orderedTracks = [...modTracks].sort((a, b) => {
+        const rank = (k: number) => (k === TRACK_KIND.MarkerLane ? 1 : 0);
+        return rank(a.kind) - rank(b.kind) || a.id - b.id;
+      });
+
+      for (const track of orderedTracks) {
         const trCollapsed = collapsedTracks.has(track.id);
         let bodyH = 0;
         if (!trCollapsed) {
@@ -215,7 +336,7 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
       }
     }
     return { rows, totalHeight: y + 12 };
-  }, [viewport, collapsedModules, collapsedTracks]);
+  }, [viewport, collapsedModules, collapsedTracks, combinedCollapsed]);
 
   layoutRowsRef.current = layout.rows;
 
@@ -238,7 +359,6 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
     ctx.fillStyle = "#12151c";
     ctx.fillRect(0, 0, w, h);
 
-    // Left label box
     ctx.fillStyle = "#181c24";
     ctx.fillRect(0, 0, LABEL_W, h);
     ctx.strokeStyle = "#2d333f";
@@ -302,7 +422,6 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
       ctx.fillRect(bx, h - 4 - bh, Math.max(1.5, barW - 1), bh);
     }
 
-    // Highlight current viewport bracket
     if (visStartIdx >= 0 && visEndIdx >= visStartIdx) {
       const x0 = plotX + visStartIdx * step;
       const x1 = plotX + (visEndIdx + 1) * step;
@@ -336,17 +455,58 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
     hitScopesRef.current = [];
     hitTogglesRef.current = [];
 
-    // Clear canvas
     ctx.fillStyle = "#0e1015";
     ctx.fillRect(0, 0, w, h);
 
-    // Draw rows clipped below ruler
     ctx.save();
     ctx.beginPath();
     ctx.rect(0, RULER_H, w, h - RULER_H);
     ctx.clip();
 
-    // Draw background alternating tracks & timeline content
+    const drawCounterSeries = (
+      buckets: CounterBucket[],
+      maxVal: number,
+      bodyY: number,
+      bodyH: number,
+      strokeColor: string,
+      bandFill: string
+    ) => {
+      if (buckets.length === 0) return;
+      const effMax = Math.max(1, maxVal);
+      const valToY = (v: number) =>
+        bodyY + bodyH - 6 - (Math.max(0, v) / effMax) * (bodyH - 12);
+
+      ctx.fillStyle = bandFill;
+      for (const b of buckets) {
+        if (b.missing) continue;
+        const bx = nsToX(b.timeNs);
+        const yTop = valToY(b.max);
+        const yBot = valToY(b.min);
+        ctx.fillRect(bx - 1, yTop, 2.5, Math.max(1.5, yBot - yTop));
+      }
+
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      let started = false;
+      for (const b of buckets) {
+        if (b.missing) {
+          started = false;
+          continue;
+        }
+        const bx = nsToX(b.timeNs);
+        const by = valToY(b.avg);
+        if (!started) {
+          ctx.moveTo(bx, by);
+          started = true;
+        } else {
+          ctx.lineTo(bx, by);
+        }
+      }
+      ctx.stroke();
+      ctx.lineWidth = 1;
+    };
+
     for (const row of layout.rows) {
       const ry = row.y - clampedScrollY;
       if (ry + row.h < RULER_H || ry > h) continue;
@@ -360,7 +520,6 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
         ctx.lineTo(w, ry + row.h - 0.5);
         ctx.stroke();
 
-        // Module header gutter label
         ctx.fillStyle = row.module.color;
         ctx.fillRect(0, ry + 3, 3, row.h - 6);
         ctx.fillStyle = "#e4e8ef";
@@ -377,25 +536,120 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
         continue;
       }
 
-      // Track row
+      if (row.kind === "combinedRendering") {
+        ctx.fillStyle = "#12151c";
+        ctx.fillRect(LABEL_W, ry, plotW, row.headerH);
+        ctx.fillStyle = "#141820";
+        ctx.fillRect(0, ry, LABEL_W, row.h);
+        ctx.strokeStyle = "#202531";
+        ctx.beginPath();
+        ctx.moveTo(0, ry + row.h - 0.5);
+        ctx.lineTo(w, ry + row.h - 0.5);
+        ctx.stroke();
+
+        const dcData = row.drawCallsTrack && viewport ? viewport.countersByTrack[row.drawCallsTrack.id] : undefined;
+        const triData = row.trianglesTrack && viewport ? viewport.countersByTrack[row.trianglesTrack.id] : undefined;
+
+        ctx.fillStyle = "#c8d1e0";
+        ctx.font = "500 10.5px Inter, Segoe UI, sans-serif";
+        ctx.fillText(`${row.collapsed ? "▸" : "▾"} Draw Calls + Triangles`, 12, ry + 14);
+        hitTogglesRef.current.push({
+          kind: "combinedRendering",
+          id: row.module.id,
+          x: 0,
+          y: ry,
+          w: LABEL_W,
+          h: row.headerH,
+        });
+
+        if (!row.collapsed) {
+          // Left gutter per-series independent max legend
+          ctx.fillStyle = DRAW_CALLS_COLOR;
+          ctx.fillRect(14, ry + 26, 7, 7);
+          ctx.fillStyle = "#a1abbc";
+          ctx.font = "9.5px JetBrains Mono, Consolas, monospace";
+          ctx.fillText(
+            `Draws max ${dcData ? fmtCompactVal(dcData.maxVal) : "—"}`,
+            25,
+            ry + 33
+          );
+
+          ctx.fillStyle = TRIANGLES_COLOR;
+          ctx.fillRect(14, ry + 41, 7, 7);
+          ctx.fillStyle = "#a1abbc";
+          ctx.fillText(
+            `Tris  max ${triData ? fmtCompactVal(triData.maxVal) : "—"}`,
+            25,
+            ry + 48
+          );
+
+          ctx.fillStyle = "#6c7687";
+          ctx.font = "9px Inter, sans-serif";
+          ctx.fillText("单击查看 Dispatch / Passes", 14, ry + 64);
+
+          const bodyY = ry + row.headerH;
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(LABEL_W, ry, plotW, row.h);
+          ctx.clip();
+
+          // Subtle baseline & midpoint guides
+          ctx.strokeStyle = "rgba(255,255,255,0.05)";
+          ctx.beginPath();
+          ctx.moveTo(LABEL_W, bodyY + COMBINED_COUNTER_H * 0.5);
+          ctx.lineTo(w, bodyY + COMBINED_COUNTER_H * 0.5);
+          ctx.stroke();
+
+          if (triData) {
+            drawCounterSeries(
+              triData.buckets,
+              triData.maxVal,
+              bodyY,
+              COMBINED_COUNTER_H,
+              TRIANGLES_COLOR,
+              "rgba(56, 189, 248, 0.14)"
+            );
+          }
+          if (dcData) {
+            drawCounterSeries(
+              dcData.buckets,
+              dcData.maxVal,
+              bodyY,
+              COMBINED_COUNTER_H,
+              DRAW_CALLS_COLOR,
+              "rgba(245, 158, 11, 0.16)"
+            );
+          }
+
+          // Top-right independent max readout inside plot header
+          ctx.font = "9.5px JetBrains Mono, monospace";
+          ctx.fillStyle = DRAW_CALLS_COLOR;
+          ctx.fillText(`● Draw Calls (max ${dcData ? fmtCompactVal(dcData.maxVal) : "—"})`, LABEL_W + 6, ry + 13);
+          ctx.fillStyle = TRIANGLES_COLOR;
+          ctx.fillText(`● Triangles (max ${triData ? fmtCompactVal(triData.maxVal) : "—"})`, LABEL_W + 178, ry + 13);
+
+          ctx.restore();
+        }
+        continue;
+      }
+
+      // Standard Track Row (CPU, GPU, Custom Counter, MarkerLane)
       const tr = row.track;
       ctx.fillStyle = "#12151c";
       ctx.fillRect(LABEL_W, ry, plotW, row.headerH);
       ctx.fillStyle = "#141820";
       ctx.fillRect(0, ry, LABEL_W, row.h);
 
-      // Subtle track separator
       ctx.strokeStyle = "#202531";
       ctx.beginPath();
       ctx.moveTo(0, ry + row.h - 0.5);
       ctx.lineTo(w, ry + row.h - 0.5);
       ctx.stroke();
 
-      // Track gutter title
       ctx.fillStyle = "#a1abbc";
       ctx.font = "500 10.5px Inter, Segoe UI, sans-serif";
       const labelPrefix = row.collapsed ? "▸ " : "▾ ";
-      const nameClip = tr.name.length > 21 ? `${tr.name.slice(0, 20)}…` : tr.name;
+      const nameClip = tr.name.length > 22 ? `${tr.name.slice(0, 21)}…` : tr.name;
       ctx.fillText(labelPrefix + nameClip, 14, ry + 14);
       if (tr.unit) {
         ctx.fillStyle = "#6c7687";
@@ -419,8 +673,6 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
       if (row.collapsed || !viewport) continue;
 
       const bodyY = ry + row.headerH;
-
-      // Clip timeline area to right of gutter
       ctx.save();
       ctx.beginPath();
       ctx.rect(LABEL_W, ry, plotW, row.h);
@@ -429,44 +681,14 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
       if (tr.kind === TRACK_KIND.Counter) {
         const cData = viewport.countersByTrack[tr.id];
         if (cData && cData.buckets.length > 0) {
-          const minV = Math.min(0, cData.minVal);
-          const maxV = Math.max(minV + 1, cData.maxVal);
-          const valToY = (v: number) =>
-            bodyY + COUNTER_H - 6 - ((v - minV) / (maxV - minV)) * (COUNTER_H - 12);
-
-          // Spike min/max band
-          ctx.fillStyle = "rgba(56, 189, 248, 0.22)";
-          for (const b of cData.buckets) {
-            if (b.missing) continue;
-            const bx = nsToX(b.timeNs);
-            const yTop = valToY(b.max);
-            const yBot = valToY(b.min);
-            ctx.fillRect(bx - 1, yTop, 2.5, Math.max(1.5, yBot - yTop));
-          }
-
-          // Average polyline (broken on missing samples — never plotted as 0)
-          ctx.strokeStyle = tr.color || "#38bdf8";
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          let started = false;
-          for (const b of cData.buckets) {
-            if (b.missing) {
-              started = false;
-              continue;
-            }
-            const bx = nsToX(b.timeNs);
-            const by = valToY(b.avg);
-            if (!started) {
-              ctx.moveTo(bx, by);
-              started = true;
-            } else {
-              ctx.lineTo(bx, by);
-            }
-          }
-          ctx.stroke();
-          ctx.lineWidth = 1;
-
-          // Max scale badge
+          drawCounterSeries(
+            cData.buckets,
+            cData.maxVal,
+            bodyY,
+            COUNTER_H,
+            tr.color || "#38bdf8",
+            "rgba(56, 189, 248, 0.2)"
+          );
           ctx.fillStyle = "#6c7687";
           ctx.font = "9.5px JetBrains Mono, monospace";
           ctx.fillText(`max ${cData.maxVal.toFixed(1)} ${tr.unit}`, LABEL_W + 6, bodyY + 11);
@@ -489,7 +711,6 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
           ctx.fillText(m.name, mx + 8, bodyY + 14);
         }
       } else {
-        // CPU Thread or GPU Queue flamegraph bars
         const scopes = viewport.scopesByTrack[tr.id] || [];
         for (const bar of scopes) {
           const x0 = Math.max(LABEL_W, nsToX(bar.startNs));
@@ -541,7 +762,6 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
       ctx.restore();
     }
 
-    // Draw Data Gaps as vertical hatched amber/red bands across timeline
     if (viewport) {
       for (const gap of viewport.gaps) {
         const gx0 = Math.max(LABEL_W, nsToX(gap.startNs));
@@ -559,7 +779,6 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
         ctx.setLineDash([]);
       }
 
-      // Draw Marker vertical lines across all tracks
       for (const m of viewport.markers) {
         const mx = nsToX(m.timeNs);
         if (mx < LABEL_W || mx > w) continue;
@@ -573,7 +792,6 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
       }
     }
 
-    // Draw brushed range selection overlay
     if (brushedRange) {
       const bx0 = Math.max(LABEL_W, nsToX(brushedRange[0]));
       const bx1 = Math.min(w, nsToX(brushedRange[1]));
@@ -590,16 +808,28 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
       }
     }
 
+    // Selected curve/frame timestamp line
+    if (selectedTimeNs !== null && Number.isFinite(selectedTimeNs)) {
+      const sx = nsToX(selectedTimeNs);
+      if (sx >= LABEL_W && sx <= w) {
+        ctx.strokeStyle = "rgba(245, 158, 11, 0.85)";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(sx + 0.5, RULER_H);
+        ctx.lineTo(sx + 0.5, h);
+        ctx.stroke();
+        ctx.lineWidth = 1;
+      }
+    }
+
     ctx.restore();
 
-    // Draw Gutter Divider
     ctx.strokeStyle = "#2d333f";
     ctx.beginPath();
     ctx.moveTo(LABEL_W + 0.5, 0);
     ctx.lineTo(LABEL_W + 0.5, h);
     ctx.stroke();
 
-    // Draw Top Time Ruler
     ctx.fillStyle = "#181b20";
     ctx.fillRect(0, 0, w, RULER_H);
     ctx.strokeStyle = "#2d333f";
@@ -627,7 +857,6 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
       ctx.fillText(fmtNs(t - originNs), tx + 3, 13);
     }
 
-    // Marker flags in ruler
     if (viewport) {
       for (const m of viewport.markers) {
         const mx = nsToX(m.timeNs);
@@ -643,7 +872,6 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
       }
     }
 
-    // Hover vertical crosshair
     if (hoverX !== null && hoverX >= LABEL_W && hoverX <= w) {
       ctx.strokeStyle = "rgba(226, 232, 240, 0.5)";
       ctx.beginPath();
@@ -660,6 +888,7 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
     viewEndNs,
     clampedScrollY,
     selectedScopeUid,
+    selectedTimeNs,
     brushedRange,
     hoverX,
   ]);
@@ -706,7 +935,6 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
     const lx = ev.clientX - rect.left;
     const ly = ev.clientY - rect.top;
 
-    // Check collapse toggle clicks in left gutter
     for (const tg of hitTogglesRef.current) {
       if (lx >= tg.x && lx <= tg.x + tg.w && ly >= tg.y && ly <= tg.y + tg.h) {
         if (tg.kind === "module") {
@@ -716,6 +944,8 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
             else next.add(tg.id);
             return next;
           });
+        } else if (tg.kind === "combinedRendering") {
+          setCombinedCollapsed((v) => !v);
         } else {
           setCollapsedTracks((prev) => {
             const next = new Set(prev);
@@ -774,7 +1004,6 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
       return;
     }
 
-    // Hover hit test on scopes
     if (lx >= LABEL_W && ly >= RULER_H) {
       for (let i = hitScopesRef.current.length - 1; i >= 0; i--) {
         const hs = hitScopesRef.current[i];
@@ -797,36 +1026,58 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
         }
       }
 
-      // Hover hit test on counter track
       if (viewport) {
         const hoverNs = xToNs(ev.clientX, rect);
         for (const row of layoutRowsRef.current) {
-          if (row.kind !== "track" || row.collapsed || row.track.kind !== TRACK_KIND.Counter) continue;
           const ry = row.y - clampedScrollY;
-          if (ly >= ry + row.headerH && ly <= ry + row.h) {
-            const cData = viewport.countersByTrack[row.track.id];
-            if (cData && cData.buckets.length > 0) {
-              let nearest = cData.buckets[0];
-              let bestD = Math.abs(nearest.timeNs - hoverNs);
-              for (const b of cData.buckets) {
-                const d = Math.abs(b.timeNs - hoverNs);
-                if (d < bestD) {
-                  bestD = d;
-                  nearest = b;
-                }
+          if (row.kind === "combinedRendering" && !row.collapsed && ly >= ry && ly <= ry + row.h) {
+            const dcData = row.drawCallsTrack ? viewport.countersByTrack[row.drawCallsTrack.id] : undefined;
+            const triData = row.trianglesTrack ? viewport.countersByTrack[row.trianglesTrack.id] : undefined;
+            const dcB = dcData ? findNearestBucket(dcData.buckets, hoverNs) : null;
+            const triB = triData ? findNearestBucket(triData.buckets, hoverNs) : null;
+            const lines: string[] = [];
+            if (dcB) {
+              lines.push(
+                dcB.missing
+                  ? "Draw Calls: 样本缺失"
+                  : `Draw Calls: ${Math.round(dcB.avg).toLocaleString()} (max ${fmtCompactVal(dcData!.maxVal)})`
+              );
+            }
+            if (triB) {
+              lines.push(
+                triB.missing
+                  ? "Triangles: 样本缺失"
+                  : `Triangles: ${Math.round(triB.avg).toLocaleString()} (max ${fmtCompactVal(triData!.maxVal)})`
+              );
+            }
+            lines.push("单击查看该帧 Dispatch / Render Passes");
+            setTooltip({
+              x: Math.min(rect.width - 240, Math.max(LABEL_W + 6, lx + 12)),
+              y: Math.min(rect.height - 84, Math.max(RULER_H + 4, ly + 12)),
+              title: "Rendering (Draw Calls + Triangles)",
+              lines,
+            });
+            return;
+          }
+
+          if (row.kind === "track" && !row.collapsed && row.track.kind === TRACK_KIND.Counter) {
+            if (ly >= ry + row.headerH && ly <= ry + row.h) {
+              const cData = viewport.countersByTrack[row.track.id];
+              const nearest = cData ? findNearestBucket(cData.buckets, hoverNs) : null;
+              if (nearest) {
+                setTooltip({
+                  x: Math.min(rect.width - 220, Math.max(LABEL_W + 6, lx + 12)),
+                  y: Math.min(rect.height - 70, Math.max(RULER_H + 4, ly + 12)),
+                  title: `${row.track.name}${row.track.unit ? ` (${row.track.unit})` : ""}`,
+                  lines: nearest.missing
+                    ? ["样本缺失"]
+                    : [
+                        `均值: ${nearest.avg.toFixed(2)}`,
+                        `最小 / 峰值: ${nearest.min.toFixed(2)} / ${nearest.max.toFixed(2)}`,
+                      ],
+                });
+                return;
               }
-              setTooltip({
-                x: Math.min(rect.width - 220, Math.max(LABEL_W + 6, lx + 12)),
-                y: Math.min(rect.height - 70, Math.max(RULER_H + 4, ly + 12)),
-                title: `${row.track.name}${row.track.unit ? ` (${row.track.unit})` : ""}`,
-                lines: nearest.missing
-                  ? ["样本缺失"]
-                  : [
-                      `均值: ${nearest.avg.toFixed(2)}`,
-                      `最小 / 峰值: ${nearest.min.toFixed(2)} / ${nearest.max.toFixed(2)}`,
-                    ],
-              });
-              return;
             }
           }
         }
@@ -843,13 +1094,31 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
     const rect = ev.currentTarget.getBoundingClientRect();
     const lx = ev.clientX - rect.left;
     const ly = ev.clientY - rect.top;
+
+    // 1. Scope bar hit test
     for (let i = hitScopesRef.current.length - 1; i >= 0; i--) {
       const hs = hitScopesRef.current[i];
       if (lx >= hs.x && lx <= hs.x + hs.w && ly >= hs.y && ly <= hs.y + hs.h) {
-        onSelectScope(hs.bar.uid);
+        onSelectScope(hs.bar);
         return;
       }
     }
+
+    // 2. Combined Rendering curve or custom Counter track click -> load that frame/curve data in right sidebar
+    if (lx >= LABEL_W && ly >= RULER_H) {
+      for (const row of layoutRowsRef.current) {
+        const ry = row.y - clampedScrollY;
+        if (ly < ry || ly > ry + row.h) continue;
+        if (
+          (row.kind === "combinedRendering" && !row.collapsed) ||
+          (row.kind === "track" && !row.collapsed && row.track.kind === TRACK_KIND.Counter)
+        ) {
+          onSelectCurveTime(xToNs(ev.clientX, rect));
+          return;
+        }
+      }
+    }
+
     onSelectScope(null);
   };
 
@@ -862,7 +1131,7 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
       if (lx >= hs.x && lx <= hs.x + hs.w && ly >= hs.y && ly <= hs.y + hs.h) {
         const dur = Math.max(10_000, hs.bar.endNs - hs.bar.startNs);
         const pad = dur * 0.2;
-        onSelectScope(hs.bar.uid);
+        onSelectScope(hs.bar);
         onChangeView(hs.bar.startNs - pad, hs.bar.endNs + pad, true);
         onSelectRange([hs.bar.startNs, hs.bar.endNs]);
         return;

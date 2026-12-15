@@ -289,10 +289,14 @@ test("editor dev mode serves single-project backend, zero raw image exposure, sa
     assert.equal(requestedUrls.filter(u => u.endsWith(path)).length, 1, "scene and both previews share the same request");
     await verifyTexturePreview(page, requestedUrls);
 
-    // Verify local Profiler works under Vite dev mode + React.StrictMode double-mount.
+    // Verify local Profiler works under Vite dev mode + React.StrictMode double-mount,
+    // auto-switches right dock to Profiler Details, lazy-loads frame Rendering counts & stats,
+    // and restores the previous right dock panel when leaving Profiler.
     await page.locator('[data-tab="scene"]').click();
     await page.locator(".dock-tab", { hasText: "Profiler" }).click();
     await page.locator("#profiler-panel").waitFor({ state: "visible" });
+    await page.locator("#profiler-sidebar-panel").waitFor({ state: "visible" });
+    assert.equal(await page.locator("#profiler-panel .prof-analysis").count(), 0, "analysis panel must live in right dock, not bottom dock");
     await page.locator("#profiler-start-btn").click();
     await page.waitForFunction(() => {
       const text = document.querySelector(".prof-status-bar")?.textContent || "";
@@ -300,9 +304,17 @@ test("editor dev mode serves single-project backend, zero raw image exposure, sa
       return m && Number(m[1]) >= 5;
     }, undefined, { timeout: 15000 });
     assert.equal(await page.locator("#profiler-save-btn").isDisabled(), false, "Save .fprof must enable once frames arrive in dev mode");
+    await page.locator("#profiler-next-frame").click();
+    await page.locator("#prof-rendering-details-card").waitFor({ state: "visible", timeout: 10000 });
+    assert.match(await page.locator("#prof-det-draw-calls").textContent(), /\d+/);
+    assert.match(await page.locator("#prof-det-triangles").textContent(), /\d+/);
+    assert.match(await page.locator("#prof-det-dispatch").textContent(), /\d+/);
+    assert.match(await page.locator("#prof-det-render-passes").textContent(), /\d+/);
     await page.locator("#prof-tab-statistics").click();
-    await page.waitForFunction(() => document.querySelectorAll(".prof-table tbody tr").length > 0, undefined, { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelectorAll("#profiler-sidebar-panel .prof-table tbody tr").length > 0, undefined, { timeout: 10000 });
     await page.locator("#profiler-stop-btn").click();
+    await page.locator(".dock-tab", { hasText: "资源浏览器" }).click();
+    assert.equal(await page.locator("#profiler-sidebar-panel").isVisible(), false, "leaving Profiler must restore previous right dock panel");
 
     // Change an isolated stylesheet and verify HMR without reloading the document.
     const probe = `hmr-probe-${process.pid}.css`;

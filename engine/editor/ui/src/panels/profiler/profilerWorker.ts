@@ -12,6 +12,7 @@ import {
 } from "./profilerBinary.ts";
 import {
   ProfilerStoreCore,
+  type FrameDetailsResult,
   type RangeAnalysisResult,
   type StoredScope,
   type ViewportQueryResult,
@@ -58,6 +59,14 @@ export type WorkerRequest =
     }
   | { id: number; type: "analyzeRange"; rangeStartNs: number; rangeEndNs: number }
   | { id: number; type: "getScopeDetails"; uid: number }
+  | {
+      id: number;
+      type: "getFrameDetails";
+      frameId?: number;
+      timeNs?: number;
+      rangeStartNs?: number;
+      rangeEndNs?: number;
+    }
   | { id: number; type: "getFrameByIndex"; index: number }
   | { id: number; type: "exportWindow" }
   | {
@@ -195,6 +204,21 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       case "getScopeDetails": {
         const scope: StoredScope | null = store.getScopeByUid(msg.uid);
         postReply(msg.id, true, scope);
+        return;
+      }
+
+      case "getFrameDetails": {
+        if (playbackReader && msg.timeNs !== undefined) {
+          const pad = 25_000_000;
+          await playbackReader.ensureRangeLoaded(store, Math.max(0, msg.timeNs - pad), msg.timeNs + pad);
+        }
+        const details: FrameDetailsResult = store.getFrameDetails({
+          frameId: msg.frameId,
+          timeNs: msg.timeNs,
+          rangeStartNs: msg.rangeStartNs,
+          rangeEndNs: msg.rangeEndNs,
+        });
+        postReply(msg.id, true, details);
         return;
       }
 
