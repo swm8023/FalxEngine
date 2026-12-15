@@ -8,6 +8,7 @@ license.workspace = true
 path = "lib.rs"
 
 [features]
+profiler = []
 wgpu-backend = ["dep:wgpu", "dep:wasm-bindgen-futures", "web-sys/HtmlCanvasElement"]
 pc-vulkan = ["wgpu-backend", "wgpu/vulkan"]
 

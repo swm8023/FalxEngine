@@ -10,6 +10,8 @@ pub mod filesystem;
 pub mod foundation;
 #[path = "platform/platform.rs"]
 pub mod platform;
+#[path = "profiler/profiler.rs"]
+pub mod profiler;
 #[path = "render/render.rs"]
 pub mod render;
 #[path = "rhi/api/rhi.rs"]

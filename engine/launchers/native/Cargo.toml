@@ -13,6 +13,7 @@ falx-runtime = { path = "../../runtime" }
 
 [features]
 pc-vulkan = ["falx-runtime/pc-vulkan"]
+profiler = ["falx-runtime/profiler"]
 
 [target.'cfg(windows)'.dependencies]
 falx-runtime = { path = "../../runtime", features = ["wgpu-backend"] }

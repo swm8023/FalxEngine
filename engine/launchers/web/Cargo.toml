@@ -7,6 +7,9 @@ license.workspace = true
 path = "web_launcher.rs"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+profiler = ["falx-runtime/profiler"]
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 falx-runtime = { path = "../../runtime", features = ["wgpu-backend"] }
 wasm-bindgen.workspace = true
