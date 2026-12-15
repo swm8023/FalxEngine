@@ -289,6 +289,21 @@ test("editor dev mode serves single-project backend, zero raw image exposure, sa
     assert.equal(requestedUrls.filter(u => u.endsWith(path)).length, 1, "scene and both previews share the same request");
     await verifyTexturePreview(page, requestedUrls);
 
+    // Verify local Profiler works under Vite dev mode + React.StrictMode double-mount.
+    await page.locator('[data-tab="scene"]').click();
+    await page.locator(".dock-tab", { hasText: "Profiler" }).click();
+    await page.locator("#profiler-panel").waitFor({ state: "visible" });
+    await page.locator("#profiler-start-btn").click();
+    await page.waitForFunction(() => {
+      const text = document.querySelector(".prof-status-bar")?.textContent || "";
+      const m = text.match(/帧:\s*(\d+)/);
+      return m && Number(m[1]) >= 5;
+    }, undefined, { timeout: 15000 });
+    assert.equal(await page.locator("#profiler-save-btn").isDisabled(), false, "Save .fprof must enable once frames arrive in dev mode");
+    await page.locator("#prof-tab-statistics").click();
+    await page.waitForFunction(() => document.querySelectorAll(".prof-table tbody tr").length > 0, undefined, { timeout: 10000 });
+    await page.locator("#profiler-stop-btn").click();
+
     // Change an isolated stylesheet and verify HMR without reloading the document.
     const probe = `hmr-probe-${process.pid}.css`;
     const file = resolve("engine/editor/ui", probe);
