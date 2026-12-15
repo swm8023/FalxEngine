@@ -26,6 +26,7 @@ const MATERIAL_DETAIL_VERSION: u32 = 4;
 const MATERIAL_TRANSMISSION_VERSION: u32 = 5;
 const MATERIAL_LENS_VERSION: u32 = 6;
 const MATERIAL_PBR_VERSION: u32 = 7;
+const MESH_RIG_VERSION: u32 = 4;
 const MESH_COLOR_VERSION: u32 = 3;
 pub const COOKED_FORMAT_VERSION: u32 = 1;
 pub const MAX_COOKED_ENTRY: u64 = 128 * 1024 * 1024;
@@ -76,6 +77,7 @@ pub struct SubMesh {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshAsset {
+    pub binding: Option<Box<crate::rig::Binding>>,
     pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u32>,
     pub submeshes: Vec<SubMesh>,
@@ -130,12 +132,15 @@ impl MeshAsset {
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(MESH_MAGIC);
-        let colors = self
-            .vertices
-            .iter()
-            .any(|v| v.color != [1.; 4] || v.extra_uv != [0.; 4]);
+        let colors = self.binding.is_some()
+            || self
+                .vertices
+                .iter()
+                .any(|v| v.color != [1.; 4] || v.extra_uv != [0.; 4]);
         let lightmap = colors || self.vertices.iter().any(|v| v.lightmap_uv != [0.; 2]);
-        w.u32(if colors {
+        w.u32(if self.binding.is_some() {
+            MESH_RIG_VERSION
+        } else if colors {
             MESH_COLOR_VERSION
         } else if lightmap {
             MESH_LIGHTMAP_VERSION
@@ -185,6 +190,20 @@ impl MeshAsset {
                 w.f32(f);
             }
         }
+        if let Some(binding) = &self.binding {
+            let rig = serde_json::to_vec(&binding.rig).map_err(|e| Error(e.to_string()))?;
+            w.u32(rig.len() as u32);
+            w.bytes(&rig);
+            w.u32(binding.weights.len() as u32);
+            for v in &binding.weights {
+                for j in v.joints {
+                    w.u32(j);
+                }
+                for x in v.weights {
+                    w.f32(x);
+                }
+            }
+        }
         Ok(w.0)
     }
 
@@ -199,7 +218,10 @@ impl MeshAsset {
         ensure(
             matches!(
                 version,
-                COOKED_FORMAT_VERSION | MESH_LIGHTMAP_VERSION | MESH_COLOR_VERSION
+                COOKED_FORMAT_VERSION
+                    | MESH_LIGHTMAP_VERSION
+                    | MESH_COLOR_VERSION
+                    | MESH_RIG_VERSION
             ),
             "unsupported mesh version",
         )?;
@@ -265,8 +287,30 @@ impl MeshAsset {
                 aabb_max: s_max,
             });
         }
+        let binding = if version == MESH_RIG_VERSION {
+            let len = r.u32()? as usize;
+            let rig: crate::rig::Rig =
+                serde_json::from_slice(r.bytes(len)?).map_err(|e| Error(e.to_string()))?;
+            rig.order()?;
+            let count = r.u32()? as usize;
+            ensure(
+                count == 0 || count == vertices.len(),
+                "skin weights count mismatch",
+            )?;
+            let mut weights = Vec::with_capacity(count);
+            for _ in 0..count {
+                weights.push(crate::rig::Weights {
+                    joints: [r.u32()?, r.u32()?, r.u32()?, r.u32()?],
+                    weights: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
+                });
+            }
+            Some(Box::new(crate::rig::Binding { rig, weights }))
+        } else {
+            None
+        };
         r.done()?;
         let mesh = Self {
+            binding,
             vertices,
             indices,
             submeshes,
@@ -1302,6 +1346,8 @@ impl TrackProperty {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransformTrack {
+    pub node_index: Option<u32>,
+    pub interpolation: crate::rig::Interpolation,
     pub target_node: String,
     pub property: TrackProperty,
     pub times: Vec<f32>,
@@ -1325,11 +1371,26 @@ impl AnimationClipAsset {
         ensure(self.tracks.len() <= MAX_TRACKS, "too many animation tracks")?;
         for t in &self.tracks {
             ensure(
-                !t.times.is_empty() && t.times.len() == t.values.len(),
+                !t.times.is_empty()
+                    && t.times.len()
+                        * if t.interpolation == crate::rig::Interpolation::Cubic {
+                            3
+                        } else {
+                            1
+                        }
+                        == t.values.len()
+                    && t.values.iter().flatten().all(|v| v.is_finite()),
                 "animation track keyframe mismatch",
             )?;
             ensure(
-                t.times.windows(2).all(|w| w[0] <= w[1]),
+                t.times.iter().all(|x| x.is_finite())
+                    && t.times.windows(2).all(|w| {
+                        if t.node_index.is_some() {
+                            w[0] < w[1]
+                        } else {
+                            w[0] <= w[1]
+                        }
+                    }),
                 "animation keyframe times must be monotonic",
             )?;
         }
@@ -1340,13 +1401,21 @@ impl AnimationClipAsset {
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(ANIMATION_MAGIC);
-        w.u32(COOKED_FORMAT_VERSION);
+        let indexed = self
+            .tracks
+            .iter()
+            .any(|t| t.node_index.is_some() || t.interpolation != Default::default());
+        w.u32(if indexed { 2 } else { COOKED_FORMAT_VERSION });
         w.string(&self.name);
         w.f32(self.duration);
         w.bool(self.looping);
         w.u32(self.tracks.len() as u32);
         for t in &self.tracks {
             w.string(&t.target_node);
+            if indexed {
+                w.u32(t.node_index.unwrap_or(u32::MAX));
+                w.u8(t.interpolation as u8);
+            }
             w.u8(t.property as u8);
             w.u32(t.times.len() as u32);
             for &time in &t.times {
@@ -1367,8 +1436,9 @@ impl AnimationClipAsset {
             r.bytes(8)? == ANIMATION_MAGIC,
             "invalid animation signature",
         )?;
+        let version = r.u32()?;
         ensure(
-            r.u32()? == COOKED_FORMAT_VERSION,
+            matches!(version, COOKED_FORMAT_VERSION | 2),
             "unsupported animation version",
         )?;
         let name = r.string(256)?;
@@ -1379,6 +1449,21 @@ impl AnimationClipAsset {
         let mut tracks = Vec::with_capacity(tcount);
         for _ in 0..tcount {
             let target_node = r.string(512)?;
+            use crate::rig::Interpolation;
+            let (node_index, interpolation) = if version == 2 {
+                let id = r.u32()?;
+                (
+                    (id != u32::MAX).then_some(id),
+                    match r.u8()? {
+                        0 => Interpolation::Linear,
+                        1 => Interpolation::Step,
+                        2 => Interpolation::Cubic,
+                        _ => return Err(Error("invalid interpolation".into())),
+                    },
+                )
+            } else {
+                (None, Interpolation::Linear)
+            };
             let property = TrackProperty::from_u8(r.u8()?)?;
             let kcount = r.u32()? as usize;
             ensure(kcount > 0 && kcount <= 100_000, "invalid keyframe count")?;
@@ -1386,11 +1471,18 @@ impl AnimationClipAsset {
             for _ in 0..kcount {
                 times.push(r.f32()?);
             }
+            let kcount = if interpolation == Interpolation::Cubic {
+                kcount * 3
+            } else {
+                kcount
+            };
             let mut values = Vec::with_capacity(kcount);
             for _ in 0..kcount {
                 values.push([r.f32()?, r.f32()?, r.f32()?, r.f32()?]);
             }
             tracks.push(TransformTrack {
+                node_index,
+                interpolation,
                 target_node,
                 property,
                 times,
@@ -2489,6 +2581,7 @@ mod tests {
         let anim_uid = AssetUid::deterministic("test", "/assets/models/hero.idle");
 
         let mesh = MeshAsset {
+            binding: None,
             vertices: vec![
                 MeshVertex {
                     color: [1.; 4],
@@ -2591,6 +2684,8 @@ mod tests {
             duration: 2.0,
             looping: true,
             tracks: vec![TransformTrack {
+                node_index: None,
+                interpolation: Default::default(),
                 target_node: "Root/Turntable".into(),
                 property: TrackProperty::RotationEuler,
                 times: vec![0.0, 2.0],

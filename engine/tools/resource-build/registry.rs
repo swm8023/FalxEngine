@@ -766,8 +766,8 @@ fn build_model_sub_assets(
             extracted_to: None,
         });
     }
-    for (i, anim) in imported.animations.iter().enumerate() {
-        let sub_name = unique(&anim.name);
+    for (i, anim) in imported.animation_names.iter().enumerate() {
+        let sub_name = unique(anim);
         subs.push(SubAssetMeta {
             uid: AssetUid::deterministic(&ns, &format!("anim:{i}:{sub_name}")),
             sub_name,

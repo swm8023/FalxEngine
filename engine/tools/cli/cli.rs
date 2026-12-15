@@ -648,6 +648,7 @@ mod tests {
         let aabb_min = [-radius, -half_h, -radius];
         let aabb_max = [radius, half_h, radius];
         MeshAsset {
+            binding: None,
             vertices,
             indices: indices.clone(),
             submeshes: vec![SubMesh {
@@ -705,6 +706,7 @@ mod tests {
         let aabb_min = [-radius, -radius, -radius];
         let aabb_max = [radius, radius, radius];
         MeshAsset {
+            binding: None,
             vertices,
             indices: indices.clone(),
             submeshes: vec![SubMesh {

@@ -350,6 +350,8 @@ mod tests {
                 duration: 2.0,
                 looping: true,
                 tracks: vec![TransformTrack {
+                    node_index: None,
+                    interpolation: Default::default(),
                     target_node: "Parent".into(),
                     property: TrackProperty::Translation,
                     times: vec![0.0, 2.0],

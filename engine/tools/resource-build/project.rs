@@ -349,6 +349,8 @@ impl AnimationToml {
                 .tracks
                 .iter()
                 .map(|t| TransformTrack {
+                    node_index: None,
+                    interpolation: Default::default(),
                     target_node: t.target_node.clone(),
                     property: t.property,
                     times: t.times.clone(),

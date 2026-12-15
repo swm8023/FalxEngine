@@ -16,6 +16,7 @@ pub mod profiler;
 pub mod render;
 #[path = "rhi/api/rhi.rs"]
 pub mod rhi;
+pub mod rig;
 #[path = "scene/scene.rs"]
 pub mod scene;
 #[cfg(all(

@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // v4: single-file RFC 8878 lossless zstd `.fcook` payloads in `.falx/cache/<platform>/<uid>.fcook`
 // and `.fpak` v3 entries (decoded transparently across all platforms via `CookedAsset::decode_auto`).
 // v5: glTF materials, vertex colors and additional UV sets.
-pub const COOKER_VERSION: u32 = 5;
+pub const COOKER_VERSION: u32 = 6;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
 
@@ -192,6 +192,16 @@ fn cook_record_with_bytes(
         }
         MetaKind::Model => {
             let model_meta = meta.model.as_ref().cloned().unwrap_or_default();
+            if record.kind == ResourceKind::AnimationClip {
+                return crate::import_gltf::import_clip(
+                    &record.source_file,
+                    src_bytes,
+                    model_meta.scale,
+                    record.sub_index.unwrap_or(0) as usize,
+                    &|ext| read_rel(ext).ok(),
+                )
+                .map(CookedAsset::AnimationClip);
+            }
             let imported = import_gltf(
                 &record.source_file,
                 src_bytes,
@@ -267,15 +277,6 @@ fn cook_record_with_bytes(
                     };
                     let tex = cook_texture_2d(&ext_hint, &img.bytes, &tex_meta, platform)?;
                     Ok(CookedAsset::Texture(tex))
-                }
-                ResourceKind::AnimationClip => {
-                    let clip = imported.animations.get(sub_index).ok_or_else(|| {
-                        Error(format!(
-                            "{}: missing animation sub-asset index {sub_index}",
-                            record.source_file
-                        ))
-                    })?;
-                    Ok(CookedAsset::AnimationClip(clip.clone()))
                 }
                 other => Err(Error(format!("unsupported model sub-asset kind {other:?}"))),
             }
