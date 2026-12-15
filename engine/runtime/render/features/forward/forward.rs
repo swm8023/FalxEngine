@@ -20,7 +20,7 @@ use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
     PackedLights, PackedPunctual, PbrShaders, Pipeline, PipelineExecEnv, PipelineKey,
     RenderFeature, SceneDepthRead, SceneTextures, SkyDraw, VIEW_UNIFORM_BYTES, ViewBuildContext,
-    common, pack_view_uniform, planar, post, shadow,
+    common, pack_view_uniform, planar, post, shadow, submit_renderer_list_with_group0,
 };
 use crate::render::graph::{
     AttachmentAccess, FromBlackboard, PassContext, RenderGraph, RendererListCullPolicy,
@@ -191,16 +191,15 @@ impl RenderFeature for PrePassFeature {
             let Some(list_id) = ctx.renderer_list_id(list_tok)? else {
                 return Ok(());
             };
-            let group0 = ctx.build_named_bind_group(
-                |env| env.pipelines[&group0_pipe].group0(),
-                |_res, _env, binder| {
-                    binder.bind_external_buffer("geometry", &geom_uniform);
-                    Ok(())
-                },
-            )?;
-            let (rp, env) = ctx.split_raster_and_env()?;
-            rp.set_bind_group(0, &group0);
-            env.submit_renderer_list(rp, list_id)?;
+            submit_renderer_list_with_group0(ctx, list_id, group0_pipe, |ctx, g0_pipe| {
+                ctx.build_named_bind_group(
+                    |env| env.pipelines[&g0_pipe].group0(),
+                    |_res, _env, binder| {
+                        binder.bind_external_buffer("geometry", &geom_uniform);
+                        Ok(())
+                    },
+                )
+            })?;
             Ok(())
         });
         Ok(())
@@ -265,20 +264,19 @@ fn schedule_forward_list_pass<'g, 'e>(
         let Some(list_id) = ctx.renderer_list_id(list_tok)? else {
             return Ok(());
         };
-        let group0 = bind_forward_group0(
-            ctx,
-            group0_pipe,
-            &view_buf,
-            &ibl,
-            shadow_tok,
-            ao_tok,
-            refl_depth_tok,
-            refl_vel_tok,
-            ssr_hist_tok,
-        )?;
-        let (rp, env) = ctx.split_raster_and_env()?;
-        rp.set_bind_group(0, &group0);
-        env.submit_renderer_list(rp, list_id)?;
+        submit_renderer_list_with_group0(ctx, list_id, group0_pipe, |ctx, g0_pipe| {
+            bind_forward_group0(
+                ctx,
+                g0_pipe,
+                &view_buf,
+                &ibl,
+                shadow_tok,
+                ao_tok,
+                refl_depth_tok,
+                refl_vel_tok,
+                ssr_hist_tok,
+            )
+        })?;
         Ok(())
     });
     Ok(())

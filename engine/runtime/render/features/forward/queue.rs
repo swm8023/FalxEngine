@@ -211,19 +211,6 @@ impl FrameQueue {
                                     ..forward
                                 });
                             }
-                            if full && (mirrors || summary.transmissive || !view.lenses.is_empty())
-                                && let Some(clip) = shaders.resolve_pass(
-                                    summary.shader_uid,
-                                    PassTag::PlanarDepth,
-                                    summary.use_base_color_texture,
-                                    summary.alpha_mode,
-                                    summary.double_sided,
-                                    false,
-                                    None,
-                                )?
-                            {
-                                keys.insert(clip);
-                            }
                             if let Some(ptag) = pre_tag
                                 && let Some(pk) = shaders.resolve_pass(
                                     summary.shader_uid,
@@ -261,6 +248,23 @@ impl FrameQueue {
                     static_vertices,
                     standard_vertices,
                 )));
+            }
+            if full && (mirrors || !view.lenses.is_empty()) {
+                for summary in view.materials.values() {
+                    if !matches!(summary.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
+                        && let Some(clip) = shaders.resolve_pass(
+                            summary.shader_uid,
+                            PassTag::PlanarDepth,
+                            summary.use_base_color_texture,
+                            summary.alpha_mode,
+                            summary.double_sided,
+                            false,
+                            None,
+                        )?
+                    {
+                        keys.insert(clip);
+                    }
+                }
             }
             view.meshes = meshes;
             features.views.push(view);

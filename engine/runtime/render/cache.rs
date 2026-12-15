@@ -81,6 +81,7 @@ pub struct GpuMaterial {
 pub struct FallbackGpuResources {
     empty_maps: gfx::Buffer,
     pub empty_layout: gpu::BindGroupLayout,
+    pub empty_bind_group: gfx::Bindings,
     pub white_view: gfx::TextureView,
     pub flat_normal_view: gfx::TextureView,
     pub black_view: gfx::TextureView,
@@ -590,6 +591,7 @@ fn create_fallbacks(device: &dyn gpu::Device) -> Result<FallbackGpuResources> {
     })?;
 
     let empty_layout = device.bind_group_layout(&[])?;
+    let empty_bind_group = device.bind_group(&empty_layout, &[])?;
 
     Ok(FallbackGpuResources {
         empty_maps: device.buffer(
@@ -597,6 +599,7 @@ fn create_fallbacks(device: &dyn gpu::Device) -> Result<FallbackGpuResources> {
             gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
         )?,
         empty_layout,
+        empty_bind_group,
         white_view,
         flat_normal_view,
         black_view,

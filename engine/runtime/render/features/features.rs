@@ -122,6 +122,12 @@ impl PipelineExecEnv<'_> {
         self.frame_lists.system.compiled(list_id)
     }
 
+    /// Returns the deduplicated `@group(0)` pipeline keys referenced by compiled draws in `list_id`.
+    /// Standard passes (e.g. `lit` or `shadow_depth` + `shadow_mask`) have length 1.
+    pub fn renderer_list_group0_pipes(&self, list_id: u16) -> &[PipelineKey] {
+        self.frame_lists.group0_pipes(list_id)
+    }
+
     /// Submits a compiled `RendererList` into `rp` (assuming `@group(0)` is already bound).
     pub fn submit_renderer_list(
         &self,
@@ -133,6 +139,49 @@ impl PipelineExecEnv<'_> {
         };
         IndexedDrawSubmitter.submit(rp, list)
     }
+
+    /// Submits a compiled `RendererList` into `rp`, binding `@group(0)` from `pass_groups`
+    /// (once before the loop when `pass_groups.len() == 1`, or per draw's `pass_group_idx`).
+    pub fn submit_renderer_list_with_groups(
+        &self,
+        rp: &mut gpu::RenderPass<'_>,
+        list_id: u16,
+        pass_groups: &[gfx::Bindings],
+    ) -> Result<usize> {
+        let Some(list) = self.frame_lists.system.compiled(list_id) else {
+            return Ok(0);
+        };
+        IndexedDrawSubmitter.submit_with_pass_groups(rp, list, pass_groups)
+    }
+}
+
+/// Builds cached `@group(0)` BindGroup(s) matching every distinct `@group(0)` layout present in
+/// `list_id` and submits the compiled `RendererList`. Standard lists share one layout and bind
+/// `@group(0)` once per pass; mixed custom shaders with subset `@group(0)` bindings automatically
+/// receive their own matching BindGroup.
+pub fn submit_renderer_list_with_group0(
+    ctx: &mut PassContext<'_, PipelineExecEnv<'_>>,
+    list_id: u16,
+    fallback_pipe: PipelineKey,
+    mut bind_group0: impl FnMut(
+        &mut PassContext<'_, PipelineExecEnv<'_>>,
+        PipelineKey,
+    ) -> Result<gfx::Bindings>,
+) -> Result<usize> {
+    let group0_pipes: Vec<PipelineKey> = {
+        let pipes = ctx.env().renderer_list_group0_pipes(list_id);
+        if pipes.is_empty() {
+            vec![fallback_pipe]
+        } else {
+            pipes.to_vec()
+        }
+    };
+    let mut pass_groups = Vec::with_capacity(group0_pipes.len());
+    for pipe_key in group0_pipes {
+        pass_groups.push(bind_group0(ctx, pipe_key)?);
+    }
+    let (rp, env) = ctx.split_raster_and_env()?;
+    env.submit_renderer_list_with_groups(rp, list_id, &pass_groups)
 }
 
 /// Pre-recipe prepared pass metadata populated during `ViewPrepare` before `Recipe::build_view`.
@@ -882,7 +931,7 @@ pub(crate) fn build_pipeline_with_empty(
 }
 
 fn layout_entry(role: &str, binding: &Binding) -> Result<gpu::BindingLayoutEntry> {
-    let visibility = binding
+    let mut visibility = binding
         .stages
         .iter()
         .map(|s| match s {
@@ -892,6 +941,16 @@ fn layout_entry(role: &str, binding: &Binding) -> Result<gpu::BindingLayoutEntry
         })
         .reduce(|a, b| a | b)
         .unwrap_or(gpu::ShaderStages::FRAGMENT);
+    // Pass-level @group(0) @binding(0) uniforms (ShadowView, GeometryView, View) are shared
+    // across opaque/cutout and custom geometry variants in the same RenderPass, so normalize
+    // their visibility to VERTEX | FRAGMENT for exact BindGroupLayout compatibility.
+    if is_geometry_role(role)
+        && binding.group == 0
+        && binding.binding == 0
+        && matches!(binding.kind, BindingKind::Uniform)
+    {
+        visibility = gpu::ShaderStages::VERTEX | gpu::ShaderStages::FRAGMENT;
+    }
     let kind = match binding.kind {
         BindingKind::Uniform => gpu::BindingKind::Uniform,
         BindingKind::Storage { read_only } => gpu::BindingKind::Storage { read_only },
@@ -1525,5 +1584,47 @@ mod tests {
         .err()
         .expect("legacy mixed @group(0) geometry shader must be rejected");
         assert!(legacy_err.0.contains("3-group ABI"), "unexpected error: {legacy_err}");
+    }
+
+    #[test]
+    fn geometry_group0_uniform_normalizes_visibility_for_shadow_and_prepass() {
+        let shadow_vs = Binding {
+            name: "shadow".into(),
+            group: 0,
+            binding: 0,
+            kind: BindingKind::Uniform,
+            stages: vec![Stage::Vertex],
+            minimum_size: Some(80),
+            fields: Vec::new(),
+        };
+        let shadow_vs_fs = Binding {
+            stages: vec![Stage::Vertex, Stage::Fragment],
+            ..shadow_vs.clone()
+        };
+        let depth_entry = layout_entry("shadow_depth", &shadow_vs).unwrap();
+        let mask_entry = layout_entry("shadow_mask", &shadow_vs_fs).unwrap();
+        assert_eq!(depth_entry, mask_entry);
+        assert_eq!(
+            depth_entry.visibility,
+            gpu::ShaderStages::VERTEX | gpu::ShaderStages::FRAGMENT
+        );
+
+        let geom_vs = Binding {
+            name: "geometry".into(),
+            group: 0,
+            binding: 0,
+            kind: BindingKind::Uniform,
+            stages: vec![Stage::Vertex],
+            minimum_size: Some(144),
+            fields: Vec::new(),
+        };
+        let geom_vs_fs = Binding {
+            stages: vec![Stage::Vertex, Stage::Fragment],
+            ..geom_vs.clone()
+        };
+        assert_eq!(
+            layout_entry("pre_depth", &geom_vs).unwrap(),
+            layout_entry("velocity", &geom_vs_fs).unwrap()
+        );
     }
 }

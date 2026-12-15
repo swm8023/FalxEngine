@@ -1398,4 +1398,242 @@ mod tests {
         let sm4 = snap4.passes.iter().find(|p| p.name == "ShadowMap").unwrap();
         assert!(sm4.is_culled, "clean atlas with 0 shadow casters must cull ShadowMap");
     }
+
+    #[test]
+    fn shadow_map_with_opaque_and_mask_across_multiple_tiles_passes_strict_webgpu_validation() {
+        use crate::fileloader::cooked::{LightData, LightKind};
+        use crate::render::pbr::PbrLight;
+
+        let mut lib = test_shader_library();
+        // Match real shadow.wesl reflection: shadow_depth uses VERTEX only, shadow_mask uses VERTEX | FRAGMENT.
+        let sd = lib.variants.iter_mut().find(|v| v.role == "shadow_depth").unwrap();
+        sd.bindings[0].stages = vec![Stage::Vertex];
+        sd.bindings[1].stages = vec![Stage::Vertex];
+
+        let mut dev = FakeDevice::default_wgpu_like();
+        let mut renderer = PbrRenderer::default();
+        let mut pass = make_test_pass(1, 601, false, false);
+        pass.objects[0].cast_shadow = true;
+
+        let mask_uid = AssetUid::deterministic("falx.test", "/mat/leaf_mask");
+        let mut mask_mat = MaterialAsset::default_pbr();
+        mask_mat.alpha_mode = AlphaMode::Mask;
+        let mask_h = pass.assets.upsert_material(mask_uid, Arc::new(mask_mat));
+        let mut mask_obj = pass.objects[0].clone();
+        mask_obj.object_key = 2;
+        mask_obj.model = Mat4::from_translation([0.3, 0.0, 0.2].into());
+        mask_obj.world_center = [0.3, 0.0, 0.2];
+        mask_obj.materials = vec![Some(mask_h)];
+        pass.objects.push(mask_obj);
+
+        // Directional sun + shadow-casting point light -> multi-tile ShadowMap (Tile 0 + 6 cube tiles).
+        pass.lights.push(PbrLight {
+            model: Mat4::from_rotation_x(-0.8),
+            data: LightData {
+                kind: LightKind::Directional,
+                color: [1.0, 1.0, 1.0],
+                intensity: 3.0,
+                range: 50.0,
+                inner_cone: 0.4,
+                outer_cone: 0.6,
+                cast_shadow: true,
+                shadow_bias: 0.002,
+                source_radius: 0.0,
+                rect_size: [1.0, 1.0],
+                baked_diffuse: 0.0,
+                flicker: 0.0,
+            },
+        });
+        pass.lights.push(PbrLight {
+            model: Mat4::from_translation([0.0, 2.5, 0.0].into()),
+            data: LightData {
+                kind: LightKind::Point,
+                color: [1.0, 0.8, 0.6],
+                intensity: 5.0,
+                range: 12.0,
+                inner_cone: 0.4,
+                outer_cone: 0.6,
+                cast_shadow: true,
+                shadow_bias: 0.002,
+                source_radius: 0.0,
+                rect_size: [1.0, 1.0],
+                baked_diffuse: 0.0,
+                flicker: 0.0,
+            },
+        });
+
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pass],
+                },
+            )
+            .unwrap();
+        dev.validate_last_submission_bind_groups()
+            .expect("multi-tile ShadowMap with opaque + mask casters must satisfy strict WebGPU bind-group rules");
+    }
+
+    #[test]
+    fn forward_pass_handles_mixed_lit_and_custom_subset_group0_shader() {
+        let mut lib = test_shader_library();
+        let custom_shader_uid = AssetUid::deterministic("falx.shader", "/assets/shaders/subset");
+        lib.shader_uids.insert(
+            custom_shader_uid.to_canonical(),
+            "assets/shaders/subset.shader.toml".into(),
+        );
+        let mk_stage = |kind: Stage| ShaderStage {
+            kind,
+            entry: "main".into(),
+            artifact: ShaderArtifact::Wgsl("dummy.wgsl".into()),
+            constants: Vec::new(),
+            inputs: Vec::new(),
+            workgroup_size: [0, 0, 0],
+        };
+        // Custom forward shader using only a subset of @group(0) (`view` only, no shadow_map/IBL).
+        lib.variants.push(ShaderVariant {
+            shader: "assets/shaders/subset.shader.toml".into(),
+            pass: "forward".into(),
+            role: "forward_opaque".into(),
+            values: BTreeMap::new(),
+            property_bindings: BTreeMap::new(),
+            bindings: vec![
+                Binding {
+                    group: 0,
+                    binding: 0,
+                    name: "view".into(),
+                    kind: BindingKind::Uniform,
+                    stages: vec![Stage::Vertex],
+                    fields: Vec::new(),
+                    minimum_size: Some(2880),
+                },
+                Binding {
+                    group: 1,
+                    binding: 0,
+                    name: "material".into(),
+                    kind: BindingKind::Uniform,
+                    stages: vec![Stage::Fragment],
+                    fields: Vec::new(),
+                    minimum_size: Some(816),
+                },
+                Binding {
+                    group: 2,
+                    binding: 0,
+                    name: "object".into(),
+                    kind: BindingKind::Uniform,
+                    stages: vec![Stage::Vertex],
+                    fields: Vec::new(),
+                    minimum_size: Some(272),
+                },
+            ],
+            stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+            cull: "back".into(),
+            depth_write: true,
+            blend: "opaque".into(),
+        });
+
+        let mut dev = FakeDevice::default_wgpu_like();
+        let mut renderer = PbrRenderer::default();
+        let mut pass = make_test_pass(1, 602, false, false);
+        let custom_mat_uid = AssetUid::deterministic("falx.test", "/mat/subset_custom");
+        let mut custom_mat = MaterialAsset::default_pbr();
+        custom_mat.shader = custom_shader_uid;
+        let custom_mat_h = pass
+            .assets
+            .upsert_material(custom_mat_uid, Arc::new(custom_mat));
+        let mut custom_obj = pass.objects[0].clone();
+        custom_obj.object_key = 2;
+        custom_obj.model = Mat4::from_translation([1.0, 0.0, 0.0].into());
+        custom_obj.world_center = [1.0, 0.0, 0.0];
+        custom_obj.materials = vec![Some(custom_mat_h)];
+        pass.objects.push(custom_obj);
+
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pass],
+                },
+            )
+            .unwrap();
+        dev.validate_last_submission_bind_groups()
+            .expect("mixed lit + custom subset @group(0) forward shader must match each pipeline's Group 0 layout");
+    }
+
+    #[test]
+    fn planar_depth_warms_double_sided_opaque_even_when_lens_appears_later() {
+        let mut lib = test_shader_library();
+        // Add pre_depth + minimal post passes needed when post_process.bloom = true.
+        for role in ["post_bright", "post_down", "post_up", "post_color", "post_final"] {
+            let mut v = lib.variants[2].clone();
+            v.role = role.into();
+            v.pass = role.into();
+            v.bindings.clear();
+            lib.variants.push(v);
+        }
+        let mut dev = FakeDevice::default_wgpu_like();
+        let mut renderer = PbrRenderer::default();
+        let mut pass = make_test_pass(1, 603, false, false);
+        pass.post_process.bloom = true;
+
+        // Object 0: double-sided opaque (appears BEFORE the lens, with NO mirrors in scene).
+        let ds_uid = AssetUid::deterministic("falx.test", "/mat/double_sided_wall");
+        let mut ds_mat = MaterialAsset::default_pbr();
+        ds_mat.double_sided = true;
+        let ds_h = pass.assets.upsert_material(ds_uid, Arc::new(ds_mat));
+        pass.objects[0].materials = vec![Some(ds_h)];
+
+        // Object 1: refractive lens appearing AFTER object 0.
+        let lens_uid = AssetUid::deterministic("falx.test", "/mat/lens");
+        let mut lens_mat = MaterialAsset::default_pbr();
+        lens_mat.alpha_mode = AlphaMode::Blend;
+        lens_mat.transmission = Some(Transmission {
+            amount: 0.9,
+            ior: 1.5,
+            thickness: 0.1,
+            attenuation_distance: 10.0,
+            lens_radius: 0.5,
+            dispersion: 0.01,
+        });
+        let lens_h = pass.assets.upsert_material(lens_uid, Arc::new(lens_mat));
+        let mut lens_obj = pass.objects[0].clone();
+        lens_obj.object_key = 2;
+        lens_obj.model = Mat4::from_translation([0.0, 0.0, 1.0].into());
+        lens_obj.world_center = [0.0, 0.0, 1.0];
+        lens_obj.materials = vec![Some(lens_h)];
+        pass.objects.push(lens_obj);
+
+        let shaders = PbrShaders::web(&lib);
+        renderer
+            .draw(
+                &mut dev,
+                shaders,
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pass],
+                },
+            )
+            .unwrap();
+
+        let ds_planar_depth_key = shaders
+            .resolve_pass(
+                builtin_uids::lit_shader(),
+                crate::render::scene_draw::PassTag::PlanarDepth,
+                false,
+                AlphaMode::Opaque,
+                true,
+                false,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            renderer.pipelines.contains_key(&ds_planar_depth_key),
+            "double-sided PlanarDepth PSO must be prewarmed even when the refractive lens appears later in pass.objects"
+        );
+    }
 }

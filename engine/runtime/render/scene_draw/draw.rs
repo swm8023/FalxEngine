@@ -26,6 +26,9 @@ pub enum DrawGeometry {
 pub struct DrawItem {
     pub sort_key: u64,
     pub pipeline_idx: u16,
+    /// Index into the pass-level `@group(0)` BindGroup table supplied at submission time.
+    /// Always `0` when every pipeline in the list shares one `@group(0)` layout.
+    pub pass_group_idx: u16,
     pub material_group_idx: Option<u16>,
     pub object_group_idx: u16,
     pub object_offset: u32,
@@ -82,21 +85,36 @@ pub trait DrawSubmitter {
     fn submit(&self, pass: &mut gpu::RenderPass<'_>, list: &CompiledRendererList) -> Result<usize>;
 }
 
-/// Standard indexed draw submitter binding `@group(1)` (Material) and `@group(2)` (Object +
-/// dynamic offset), relying on `gpu::RenderPass` per-slot state deduplication to skip redundant
-/// state transitions.
+/// Standard indexed draw submitter binding `@group(0)` (optional per-layout pass groups),
+/// `@group(1)` (Material or shared empty group), and `@group(2)` (Object + dynamic offset),
+/// relying on `gpu::RenderPass` per-slot state deduplication to skip redundant state transitions.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IndexedDrawSubmitter;
 
-impl DrawSubmitter for IndexedDrawSubmitter {
-    fn submit(&self, pass: &mut gpu::RenderPass<'_>, list: &CompiledRendererList) -> Result<usize> {
+impl IndexedDrawSubmitter {
+    /// Submits all draws in `list` into `pass` using `pass_groups` for `@group(0)`:
+    /// - `pass_groups.is_empty()`: preserves caller's already-bound `@group(0)`.
+    /// - `pass_groups.len() == 1`: binds `@group(0)` once before the draw loop (fast path).
+    /// - `pass_groups.len() > 1`: binds `pass_groups[item.pass_group_idx]` per draw (deduplicated).
+    pub fn submit_with_pass_groups(
+        &self,
+        pass: &mut gpu::RenderPass<'_>,
+        list: &CompiledRendererList,
+        pass_groups: &[gfx::Bindings],
+    ) -> Result<usize> {
         let DrawPayload::Indexed(items) = &list.payload;
+        if pass_groups.len() == 1 && !items.is_empty() {
+            pass.set_bind_group(0, &pass_groups[0]);
+        }
+        let multi_pass_group = pass_groups.len() > 1;
         let mut submitted = 0usize;
         for item in items {
             let pipeline = list
                 .pipelines
                 .get(item.pipeline_idx as usize)
-                .ok_or_else(|| crate::foundation::Error("DrawItem pipeline index out of range".into()))?;
+                .ok_or_else(|| {
+                    crate::foundation::Error("DrawItem pipeline index out of range".into())
+                })?;
             let object_group = list
                 .object_groups
                 .get(item.object_group_idx as usize)
@@ -105,6 +123,14 @@ impl DrawSubmitter for IndexedDrawSubmitter {
                 })?;
 
             pass.set_pipeline(pipeline);
+            if multi_pass_group {
+                let pass_group = pass_groups
+                    .get(item.pass_group_idx as usize)
+                    .ok_or_else(|| {
+                        crate::foundation::Error("DrawItem pass group index out of range".into())
+                    })?;
+                pass.set_bind_group(0, pass_group);
+            }
             if let Some(mat_idx) = item.material_group_idx {
                 let material_group = list.material_groups.get(mat_idx as usize).ok_or_else(|| {
                     crate::foundation::Error("DrawItem material group index out of range".into())
@@ -136,5 +162,11 @@ impl DrawSubmitter for IndexedDrawSubmitter {
             submitted += 1;
         }
         Ok(submitted)
+    }
+}
+
+impl DrawSubmitter for IndexedDrawSubmitter {
+    fn submit(&self, pass: &mut gpu::RenderPass<'_>, list: &CompiledRendererList) -> Result<usize> {
+        self.submit_with_pass_groups(pass, list, &[])
     }
 }
