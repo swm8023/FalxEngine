@@ -7,6 +7,7 @@ import { ConsolePanel } from "./ConsolePanel";
 import { RenderDiagnosticsPanel, WorldSettingsPanel } from "./ExtensionPanels";
 import { RenderGraphPanel } from "./renderGraph/RenderGraphPanel";
 import { ProfilerPanel } from "./profiler/ProfilerPanel";
+import { ProfilerSidebarPanel } from "./profiler/ProfilerSidebarPanel";
 
 let registered = false;
 
@@ -57,6 +58,15 @@ export function registerDefaultPanels(): void {
     icon: "chart",
     order: 20,
     render: RenderDiagnosticsPanel,
+  });
+
+  panelRegistry.register({
+    id: "profiler-details",
+    region: "right",
+    title: "Profiler 详情",
+    icon: "gauge",
+    order: 25,
+    render: ProfilerSidebarPanel,
   });
 
   panelRegistry.register({

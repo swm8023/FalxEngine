@@ -77,11 +77,13 @@ flowchart LR
 - 除展开/收起按钮外不拦截视口指针事件；切换至模型、材质或贴图预览标签时隐藏，切换工程或场景时立即清除旧读数。
 - 关闭 Profiler 面板、停止详细采集、连接远端目标或回放 `.fprof` 文件期间，HUD 仍持续反映本地场景。
 
-### Profiler 面板、本机录制与分段回放
+### Profiler 面板、右侧联动侧栏、本机录制与分段回放
 
-[ProfilerPanel](../../../engine/editor/ui/src/panels/profiler/ProfilerPanel.tsx) 与专用 [Profiler Worker](../../../engine/editor/ui/src/panels/profiler/profilerWorker.ts) 协作，将二进制解码、有界环形历史淘汰、可视区裁剪、尖峰保留降采样、搜索匹配与区间聚合全部移出主线程：
+[ProfilerPanel](../../../engine/editor/ui/src/panels/profiler/ProfilerPanel.tsx)（底部停靠区）与 [ProfilerSidebarPanel](../../../engine/editor/ui/src/panels/profiler/ProfilerSidebarPanel.tsx)（右侧停靠区 `profiler-details`）经独立的 [profilerUiStore](../../../engine/editor/ui/src/panels/profiler/profilerUiStore.ts) 协作，与专用 [Profiler Worker](../../../engine/editor/ui/src/panels/profiler/profilerWorker.ts) 通信，将二进制解码、有界环形历史淘汰、可视区裁剪、尖峰保留降采样、搜索匹配与区间聚合全部移出主线程：
 
-- **交互能力**：支持数据源切换（当前编辑器 / 远程设备与 Web 中转实例 / 文件回放）、待命与启停、暂停浏览与恢复跟随、按模块动态开关采集、顶部帧耗时概览跳转、双 Canvas 同步时间轴（平移、缩放、折叠、悬浮详情、单击选中、双击聚焦、Shift 框选、搜索上下跳转、逐帧步进）以及下方 **详情**、**调用树**、**反向调用树**、**热点** 与 **区间统计**（Self Time 扣除同轨直接子区间并集）。
+- **工作台联动与空间分配**：底部切入 **Profiler** 标签时，右侧停靠区自动展开并切换至 **Profiler 详情** 侧栏；切离 **Profiler** 标签且右侧仍停留在 **Profiler 详情** 时自动恢复原右侧面板，底部全部纵向空间留给控制栏、帧耗时概览与时间轴 Canvas。
+- **Rendering 曲线合并与按需加载**：`Rendering` 模块时间轴仅绘制单行合并双曲线，叠加 **Draw Calls** 与 **Triangles** 并各自按自身 `max` 独立归一化缩放；**Dispatch** 与 **Render Passes** 不绘制曲线，点击 Rendering 合并曲线、帧概览、帧步进或任意 Scope 时，由右侧 **详情** 页按需调用 `getFrameDetails` / `getScopeDetails` 展示该帧完整四项 Rendering 指标与窗口统计。实时采集期间不逐帧自动执行 `analyzeRange`，仅在切换右侧 **调用树**、**反向**、**热点**、**统计** 页签、框选时间区间或手动点击 **刷新** 时按需聚合（Self Time 扣除同轨直接子区间并集）。
+- **交互能力**：支持数据源切换（当前编辑器 / 远程设备与 Web 中转实例 / 文件回放）、待命与启停、暂停浏览与恢复跟随、按模块动态开关采集、顶部帧耗时概览跳转、双 Canvas 同步时间轴（平移、缩放、折叠、悬浮详情、单击选中、双击聚焦、Shift 框选、搜索上下跳转、逐帧步进）；自定义模块注册的 Counter 轨道保持独立曲线绘制。
 - **浏览器本机录制与回放**：持续录制全程保留在浏览器本机，不上传编辑器后端、不受 `--read-only` 限制且不污染工程目录。交互式浏览器优先使用 `showSaveFilePicker` 顺序直写磁盘 `.fprof`，无弹窗环境自动回退至 Worker OPFS（`createSyncAccessHandle` / `createWritable`）并在停止后导出 `.fprof`。打开 `.fprof` 文件后，Worker 通过 `File.slice()` 读取 `FLXPFIDX` 索引并按可视时间窗口按需分页加载。 [本机存储与索引回放](../../../engine/editor/ui/src/panels/profiler/profilerStorage.ts)
 
 ## 自动化验证入口与边界

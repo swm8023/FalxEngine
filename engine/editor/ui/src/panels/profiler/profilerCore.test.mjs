@@ -257,3 +257,36 @@ test("decoder skips unknown extension chunks, recovers truncated files, and reje
   badVer[8] = 77;
   assert.throws(() => decodeChunk(badVer));
 });
+
+test("getFrameDetails resolves frame rendering counts and window min/avg/max by frameId and timestamp", () => {
+  const gen = new MockProfilerGenerator();
+  const store = new ProfilerStoreCore();
+  store.ingestBytes(gen.start(0xffffffff));
+  store.ingestBytes(gen.nextFrames(6));
+
+  const frame2 = store.getFrameByIndex(2);
+  assert.ok(frame2);
+
+  // Lookup by frameId
+  const byId = store.getFrameDetails({
+    frameId: frame2.frameId,
+    rangeStartNs: store.minTimeNs,
+    rangeEndNs: store.maxTimeNs,
+  });
+  assert.equal(byId.frame?.frameId, frame2.frameId);
+  assert.ok(byId.rendering.drawCalls !== null && byId.rendering.drawCalls > 0);
+  assert.ok(byId.rendering.triangles !== null && byId.rendering.triangles > 0);
+  assert.ok(byId.rendering.dispatches !== null);
+  assert.ok(byId.rendering.renderPasses !== null && byId.rendering.renderPasses > 0);
+  const drawCounter = byId.counters.find((c) => c.name === "Draw Calls");
+  assert.ok(drawCounter && drawCounter.windowMax !== null && drawCounter.windowMax >= drawCounter.windowMin);
+
+  // Lookup by timestamp inside frame 2
+  const midNs = Math.floor((frame2.startNs + frame2.endNs) / 2);
+  const byTime = store.getFrameDetails({ timeNs: midNs });
+  assert.equal(byTime.frame?.frameId, frame2.frameId);
+  assert.equal(byTime.rendering.drawCalls, byId.rendering.drawCalls);
+  assert.equal(byTime.rendering.triangles, byId.rendering.triangles);
+  assert.equal(byTime.rendering.dispatches, byId.rendering.dispatches);
+  assert.equal(byTime.rendering.renderPasses, byId.rendering.renderPasses);
+});

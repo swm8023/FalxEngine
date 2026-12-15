@@ -4,6 +4,7 @@ import {
   COUNTER_SAMPLE_FLAG,
   FRAME_FLAG,
   GPU_SCOPE_FLAG,
+  MODULE_ID,
   NO_FRAME,
   PLATFORM_NAMES,
   TRACK_KIND,
@@ -199,6 +200,31 @@ export interface RangeAnalysisResult {
   hotspots: ScopeStatRow[];
   callTree: CallTreeNode[];
   bottomUp: CallTreeNode[];
+}
+
+export interface FrameCounterEntry {
+  trackId: number;
+  moduleId: number;
+  moduleName: string;
+  name: string;
+  unit: string;
+  color: string;
+  value: number | null;
+  windowMin: number | null;
+  windowAvg: number | null;
+  windowMax: number | null;
+}
+
+export interface FrameDetailsResult {
+  frame: StoredFrame | null;
+  timeNs: number;
+  rendering: {
+    drawCalls: number | null;
+    triangles: number | null;
+    dispatches: number | null;
+    renderPasses: number | null;
+  };
+  counters: FrameCounterEntry[];
 }
 
 export interface ProfilerStoreOptions {
@@ -1166,6 +1192,132 @@ export class ProfilerStoreCore {
       hotspots,
       callTree: freezeTree(topDownRoots, false),
       bottomUp: freezeTree(bottomUpRoots, true),
+    };
+  }
+
+  getFrameDetails(opts: {
+    frameId?: number;
+    timeNs?: number;
+    rangeStartNs?: number;
+    rangeEndNs?: number;
+  }): FrameDetailsResult {
+    let frame: StoredFrame | null = null;
+    if (opts.frameId !== undefined && opts.frameId >= 0) {
+      frame = this.framesById.get(opts.frameId) ?? null;
+    }
+    if (!frame && opts.timeNs !== undefined && Number.isFinite(opts.timeNs)) {
+      const target = opts.timeNs;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const fid of this.frameOrder) {
+        const f = this.framesById.get(fid);
+        if (!f) continue;
+        const end = Math.max(f.endNs, f.hasGpu ? f.gpuEndNs : f.endNs);
+        if (target >= f.startNs && target <= end) {
+          frame = f;
+          break;
+        }
+        const dist = target < f.startNs ? f.startNs - target : target - end;
+        if (dist < bestDist) {
+          bestDist = dist;
+          frame = f;
+        }
+      }
+    }
+
+    const resolvedTimeNs =
+      opts.timeNs !== undefined && Number.isFinite(opts.timeNs)
+        ? opts.timeNs
+        : frame
+        ? frame.startNs
+        : 0;
+    const winStart =
+      opts.rangeStartNs !== undefined && Number.isFinite(opts.rangeStartNs)
+        ? opts.rangeStartNs
+        : Number.NEGATIVE_INFINITY;
+    const winEnd =
+      opts.rangeEndNs !== undefined && Number.isFinite(opts.rangeEndNs)
+        ? opts.rangeEndNs
+        : Number.POSITIVE_INFINITY;
+
+    const rendering = {
+      drawCalls: null as number | null,
+      triangles: null as number | null,
+      dispatches: null as number | null,
+      renderPasses: null as number | null,
+    };
+    const counters: FrameCounterEntry[] = [];
+
+    const sortedTracks = Array.from(this.tracks.values()).sort((a, b) =>
+      a.moduleId !== b.moduleId ? a.moduleId - b.moduleId : a.id - b.id
+    );
+    for (const t of sortedTracks) {
+      if (t.kind !== TRACK_KIND.Counter) continue;
+      const samples = this.countersByTrack.get(t.id) || [];
+      let chosen: StoredCounter | null = null;
+      if (frame) {
+        for (let i = samples.length - 1; i >= 0; i--) {
+          if (samples[i].frameId === frame.frameId) {
+            chosen = samples[i];
+            break;
+          }
+        }
+      }
+      if (!chosen && samples.length > 0) {
+        let bestD = Number.POSITIVE_INFINITY;
+        for (const s of samples) {
+          const d = Math.abs(s.timeNs - resolvedTimeNs);
+          if (d < bestD) {
+            bestD = d;
+            chosen = s;
+          }
+        }
+      }
+
+      let wMin = Number.POSITIVE_INFINITY;
+      let wMax = Number.NEGATIVE_INFINITY;
+      let wSum = 0;
+      let wCount = 0;
+      for (const s of samples) {
+        if (s.timeNs < winStart || s.timeNs > winEnd) continue;
+        if (s.missing || !Number.isFinite(s.value)) continue;
+        if (s.value < wMin) wMin = s.value;
+        if (s.value > wMax) wMax = s.value;
+        wSum += s.value;
+        wCount += 1;
+      }
+
+      const name = this.str(t.nameStr) || `Counter ${t.id}`;
+      const mod = this.modules.get(t.moduleId);
+      const moduleName = mod ? this.str(mod.nameStr) || `Module ${mod.id}` : `Module ${t.moduleId}`;
+      const val = chosen && !chosen.missing && Number.isFinite(chosen.value) ? chosen.value : null;
+
+      if (t.moduleId === MODULE_ID.Rendering) {
+        const lower = name.toLowerCase();
+        if (lower === "draw calls" || lower === "drawcalls") rendering.drawCalls = val;
+        else if (lower === "triangles") rendering.triangles = val;
+        else if (lower === "dispatch" || lower === "dispatches") rendering.dispatches = val;
+        else if (lower === "render passes" || lower === "renderpasses") rendering.renderPasses = val;
+      }
+
+      counters.push({
+        trackId: t.id,
+        moduleId: t.moduleId,
+        moduleName,
+        name,
+        unit: this.str(t.unitStr),
+        color: rgbaToCss(t.colorRgba),
+        value: val,
+        windowMin: wCount > 0 ? wMin : null,
+        windowAvg: wCount > 0 ? wSum / wCount : null,
+        windowMax: wCount > 0 ? wMax : null,
+      });
+    }
+
+    return {
+      frame,
+      timeNs: resolvedTimeNs,
+      rendering,
+      counters,
     };
   }
 }
