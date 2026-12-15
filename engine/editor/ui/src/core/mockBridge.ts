@@ -1,5 +1,9 @@
 import { textureSettings } from "./textureSettings";
-import type { EngineBridge } from "./engineBridge";
+import type { EngineBridge, ExportBuildOptions } from "./engineBridge";
+import {
+  MockProfilerGenerator,
+  type HudFrameStats,
+} from "@/panels/profiler/profilerBinary";
 import { EMPTY_STREAM_PROGRESS } from "./projectStorage";
 import {
   RgCaptureMode,
@@ -168,6 +172,9 @@ export class MockEngineBridge implements EngineBridge {
   private rgCaptureMode: RgCaptureMode = RgCaptureMode.Off;
   private rgFrameCounter = 0;
   private rgLastBinary: Uint8Array | null = null;
+  private mockProfiler = new MockProfilerGenerator();
+  private mockProfCapturing = false;
+  private mockProfPending: Uint8Array[] = [];
 
   async init(canvas: HTMLCanvasElement, _onStateSync: () => void): Promise<void> {
     this.canvas = canvas;
@@ -318,7 +325,10 @@ export class MockEngineBridge implements EngineBridge {
   async saveProject(): Promise<void> { this.dirty = false; }
   async rescanProject(): Promise<void> { this.dirty = false; }
   downloadZip(): void { useConsoleStore.getState().push("Mock 模式：模拟下载工程 ZIP", "info"); }
-  async exportTarget(target: ExportPlatform): Promise<void> { useConsoleStore.getState().push(`Mock 模式：导出 ${target.toUpperCase()} 完成`, "info"); }
+  async exportTarget(target: ExportPlatform, options?: ExportBuildOptions): Promise<void> {
+    const suffix = options?.profiler ? ` (含 Profiler, 端口 ${options.profilerPort ?? 9100})` : "";
+    useConsoleStore.getState().push(`Mock 模式：导出 ${target.toUpperCase()}${suffix} 完成`, "info");
+  }
   async compileProjectShaders(): Promise<boolean> { return false; }
 
   undo(): void {
@@ -728,5 +738,45 @@ export class MockEngineBridge implements EngineBridge {
     }
     if (!this.rgLastBinary) return null;
     return decodeRenderGraphBinary(this.rgLastBinary);
+  }
+
+  readProfilerHudStats(): HudFrameStats | null {
+    return this.mockProfiler.currentHud(this.mockProfCapturing);
+  }
+
+  startLocalProfiler(categoryMaskLo: number, _categoryMaskHi: number): number {
+    this.mockProfCapturing = true;
+    this.mockProfPending = [this.mockProfiler.start(categoryMaskLo >>> 0)];
+    return 1;
+  }
+
+  stopLocalProfiler(): void {
+    if (!this.mockProfCapturing) return;
+    this.mockProfCapturing = false;
+    this.mockProfPending.push(this.mockProfiler.stop());
+  }
+
+  setLocalProfilerCategories(categoryMaskLo: number, _categoryMaskHi: number): void {
+    this.mockProfiler.setCategoryMask(categoryMaskLo >>> 0);
+  }
+
+  drainLocalProfilerChunks(): ArrayBuffer {
+    if (this.mockProfCapturing) {
+      this.mockProfPending.push(this.mockProfiler.nextFrames(2));
+    }
+    if (this.mockProfPending.length === 0) return new ArrayBuffer(0);
+    const total = this.mockProfPending.reduce((acc, b) => acc + b.byteLength, 0);
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const part of this.mockProfPending) {
+      out.set(part, pos);
+      pos += part.byteLength;
+    }
+    this.mockProfPending = [];
+    return out.buffer;
+  }
+
+  resetProfilerHud(): void {
+    // Mock keeps generating synthetic local scene stats on next poll.
   }
 }

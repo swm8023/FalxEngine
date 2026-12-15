@@ -1,4 +1,5 @@
 import type { RgCaptureMode, RgSnapshot } from "./renderGraphBinary";
+import type { HudFrameStats } from "@/panels/profiler/profilerBinary";
 import type {
   CameraData,
   EditorStateSnapshot,
@@ -12,6 +13,11 @@ import type {
   TextureMetaData,
   ViewPose,
 } from "./types";
+
+export interface ExportBuildOptions {
+  profiler?: boolean;
+  profilerPort?: number;
+}
 
 export interface EngineBridge {
   readonly mode: "wasm" | "mock";
@@ -29,7 +35,7 @@ export interface EngineBridge {
   saveProject(): Promise<void>;
   rescanProject(): Promise<void>;
   downloadZip(): void;
-  exportTarget(target: ExportPlatform): Promise<void>;
+  exportTarget(target: ExportPlatform, options?: ExportBuildOptions): Promise<void>;
   compileProjectShaders(): Promise<boolean>;
 
   // Undo / Redo & Scenes
@@ -94,4 +100,12 @@ export interface EngineBridge {
   // RenderGraph v2 binary debug snapshot (`FLXRG001`)
   setRenderGraphCaptureMode(mode: RgCaptureMode): void;
   readRenderGraphSnapshot(): RgSnapshot | null;
+
+  // Local Engine Profiler & Viewport HUD (`FLXPF001`)
+  readProfilerHudStats(): HudFrameStats | null;
+  startLocalProfiler(categoryMaskLo: number, categoryMaskHi: number): number;
+  stopLocalProfiler(): void;
+  setLocalProfilerCategories(categoryMaskLo: number, categoryMaskHi: number): void;
+  drainLocalProfilerChunks(): ArrayBuffer;
+  resetProfilerHud(): void;
 }

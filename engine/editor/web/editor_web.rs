@@ -223,6 +223,15 @@ pub fn editor_open_bootstrap() -> i32 {
             .collect();
 
         runtime::reset_and_preview_scene(WORLD_MAIN, &scene, &batch)?;
+        #[cfg(feature = "profiler")]
+        {
+            falx_runtime::profiler::configure_target(
+                falx_runtime::profiler::PlatformKind::WebEditor,
+                "Falx Editor",
+                "",
+            );
+            runtime::profiler_reset_hud();
+        }
         runtime::with(|s| {
             for pipeline in s.app.pipelines.values_mut() {
                 pipeline.shadow_map_size = editor.project.settings.shadow_map_size;
@@ -781,7 +790,14 @@ pub fn editor_outline(id: u32, aspect: f32, width: u32, height: u32) -> Vec<f32>
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn editor_switch_scene(scene_uid: String) -> i32 {
     match AssetUid::parse(&scene_uid) {
-        Ok(uid) => execute(|e| e.switch_scene(uid)),
+        Ok(uid) => {
+            #[cfg(feature = "profiler")]
+            {
+                runtime::profiler_reset_hud();
+                falx_runtime::profile_marker!(falx_runtime::profiler::MODULE_CPU, "SceneSwitch");
+            }
+            execute(|e| e.switch_scene(uid))
+        }
         Err(e) => runtime::result(Err(e)),
     }
 }
