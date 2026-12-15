@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 #[derive(Default)]
 pub(crate) struct ViewQueue {
+    pub skinning: Vec<crate::render::skinning::Dispatch>,
     pub post: Option<post::Plan>,
     pub transmitting: bool,
     pub custom_vertices: bool,
@@ -32,6 +33,7 @@ impl FrameQueue {
         keys: &mut HashSet<PipelineKey>,
     ) -> Result<Self> {
         let mut features = Self::default();
+        cache.skinning.begin();
         if let Some(k) = shaders.skybox() {
             keys.insert(k);
         }
@@ -62,11 +64,28 @@ impl FrameQueue {
             )?);
             let mut meshes = Vec::with_capacity(pass.objects.len());
             for obj in &pass.objects {
-                let Some(mesh) = cache.try_shared_mesh(device, &pass.assets, obj.mesh)?.cloned() else {
+                let Some(mesh) = cache
+                    .try_shared_mesh(device, &pass.assets, obj.mesh)?
+                    .cloned()
+                else {
                     meshes.push(None);
                     continue;
                 };
-                let mut static_vertices = true;
+                let mut static_vertices = obj.skin.is_none();
+                let mesh = if let Some(pose) = &obj.skin {
+                    let (geometry, job) = cache.skinning.prepare(
+                        device,
+                        shaders,
+                        (pass.view_key, obj.object_key),
+                        obj.mesh.uid,
+                        &mesh,
+                        pose,
+                    )?;
+                    view.skinning.push(job);
+                    geometry
+                } else {
+                    mesh
+                };
                 for (i, sub) in mesh.submeshes.iter().enumerate() {
                     let mat_uid = obj
                         .materials
@@ -92,6 +111,7 @@ impl FrameQueue {
                             model: obj.model,
                             mesh: obj.mesh.uid,
                             version: mesh.version,
+                            skin: obj.skin.clone(),
                             submesh: i,
                             both: mat.double_sided,
                             mask,

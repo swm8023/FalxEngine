@@ -371,7 +371,7 @@ pub(crate) struct StageProgram<'a> {
 }
 
 impl<'a> StageProgram<'a> {
-    fn as_gpu(&self) -> gpu::ShaderStage<'_> {
+    pub(crate) fn as_gpu(&self) -> gpu::ShaderStage<'_> {
         gpu::ShaderStage {
             source: self.source,
             entry: &self.stage.entry,

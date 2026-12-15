@@ -19,6 +19,7 @@ use crate::rhi::{gfx, gpu};
 /// the time of day within a flame animation do not invalidate static casters.
 #[derive(PartialEq)]
 pub struct Caster {
+    pub skin: Option<crate::render::skinning::SkinPose>,
     pub model: Mat4,
     pub mesh: AssetUid,
     pub version: u64,
@@ -254,6 +255,7 @@ impl RenderFeature for ShadowFeature {
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
         let tiles = update.tiles;
         let mut pass = graph.add_raster_pass("ShadowMap");
+        crate::render::skinning::read_vertices(&mut pass);
         pass.use_depth_stencil(scene.shadow_atlas, AttachmentAccess::WriteClear(1.0));
         pass.execute(move |ctx| {
             let rp = ctx.render_pass()?;

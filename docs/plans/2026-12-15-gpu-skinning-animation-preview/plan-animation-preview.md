@@ -23,9 +23,9 @@
 - Modify: `engine/runtime/render/cache.rs`, `engine/runtime/render/features/forward/queue.rs`, `engine/runtime/render/features/forward/forward.rs`
 - Create: `engine/runtime/render/skinning.rs`
 **Acceptance:** 静态资源可共享，计算在绘制前完成，各实例独立。
-- [ ] **Step 1:** 检查静态顶点与裁剪路径，建立已知姿态数值基准及计算依赖检查。
-- [ ] **Step 2:** 绑定权重、关节和源顶点，计算并复用变形输出。运行 `cargo test -p falx-runtime` 和浏览器或原生 GPU 回读对照参考值，验证多个实例。
-- [ ] Git checkpoint via git-workflow for verified GPU path.
+- [x] **Step 1:** 检查静态顶点与裁剪路径，建立已知姿态数值基准及计算依赖检查。
+- [x] **Step 2:** 绑定权重、关节和源顶点，计算并复用变形输出。运行 `cargo test -p falx-runtime` 和浏览器或原生 GPU 回读对照参考值，验证多个实例。
+- [x] Git checkpoint via git-workflow for verified GPU path.
 
 ### Task 3: Preview and verification
 **Files:**

@@ -18,7 +18,9 @@ pub(crate) type SharedGpuMesh = std::rc::Rc<GpuMesh>;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type SharedGpuMesh = std::sync::Arc<GpuMesh>;
 
+#[derive(Clone)]
 pub struct GpuMesh {
+    pub(crate) weights: Option<(gfx::Buffer, usize)>,
     pub version: u64,
     pub vertex_buffer: gfx::Buffer,
     pub vertex_bytes: u64,
@@ -84,6 +86,7 @@ pub struct FallbackGpuResources {
 /// next draw without dirtying any scene entity or `RenderProxy`.
 #[derive(Default)]
 pub struct GpuResourceCache {
+    pub(crate) skinning: super::skinning::SkinCache,
     device_id: Option<gfx::DeviceId>,
     meshes: HashMap<AssetUid, SharedGpuMesh>,
     textures: HashMap<AssetUid, GpuTexture>,
@@ -97,6 +100,7 @@ impl GpuResourceCache {
     pub fn ensure_device(&mut self, device: &dyn gpu::Device) -> Result<()> {
         if self.device_id != Some(device.id()) {
             self.meshes.clear();
+            self.skinning = Default::default();
             self.textures.clear();
             self.ibls.clear();
             self.materials.clear();
@@ -360,10 +364,29 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
         v.write_bytes(&mut vbytes);
     }
     let ibytes: Vec<u8> = asset.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-    let vertex_buffer = device.buffer(
-        vbytes.len() as u64,
-        gpu::BufferUsage::VERTEX | gpu::BufferUsage::COPY_DST,
-    )?;
+    let mut usage = gpu::BufferUsage::VERTEX | gpu::BufferUsage::COPY_DST;
+    let mut weights = None;
+    if let Some(binding) = asset.binding.as_deref().filter(|v| !v.weights.is_empty()) {
+        usage |= gpu::BufferUsage::STORAGE;
+        let mut bytes = Vec::with_capacity(binding.weights.len() * 32);
+        let mut limit = 0;
+        for w in &binding.weights {
+            for j in w.joints {
+                limit = limit.max(j as usize);
+                bytes.extend(j.to_le_bytes());
+            }
+            for x in w.weights {
+                bytes.extend(x.to_le_bytes());
+            }
+        }
+        let buffer = device.buffer(
+            bytes.len() as u64,
+            gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
+        )?;
+        device.upload_buffer(&buffer, 0, &bytes)?;
+        weights = Some((buffer, limit));
+    }
+    let vertex_buffer = device.buffer(vbytes.len() as u64, usage)?;
     device.upload_buffer(&vertex_buffer, 0, &vbytes)?;
     let index_buffer = device.buffer(
         ibytes.len() as u64,
@@ -371,6 +394,7 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
     )?;
     device.upload_buffer(&index_buffer, 0, &ibytes)?;
     Ok(GpuMesh {
+        weights,
         version,
         vertex_buffer,
         vertex_bytes: vbytes.len() as u64,

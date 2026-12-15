@@ -19,6 +19,7 @@ pub struct TransformDelta {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshProxyDesc {
+    pub skin: Option<super::skinning::SkinPose>,
     pub mesh: AssetHandle<MeshAsset>,
     pub materials: Vec<Option<AssetHandle<MaterialAsset>>>,
     pub visible: bool,
@@ -107,6 +108,7 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
             render_states.push(RenderStateDelta::UpsertMesh(
                 e,
                 MeshProxyDesc {
+                    skin: world.ecs.get::<super::skinning::SkinPose>(e).cloned(),
                     mesh: mr.mesh,
                     materials: mr.materials.clone(),
                     visible,
@@ -153,6 +155,8 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
             render_states.push(RenderStateDelta::RemoveMesh(e));
         }
         let mut dirty_meshes = HashSet::new();
+        dirty_meshes.extend(world.ecs.query_changed::<super::skinning::SkinPose>(since).map(|(e,_)| e));
+        dirty_meshes.extend(world.ecs.take_removed::<super::skinning::SkinPose>());
         for (e, _) in world.ecs.query_changed::<MeshRenderer>(since) {
             dirty_meshes.insert(e);
         }
@@ -167,6 +171,7 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
                 render_states.push(RenderStateDelta::UpsertMesh(
                     e,
                     MeshProxyDesc {
+                        skin: world.ecs.get::<super::skinning::SkinPose>(e).cloned(),
                         mesh: mr.mesh,
                         materials: mr.materials.clone(),
                         visible,

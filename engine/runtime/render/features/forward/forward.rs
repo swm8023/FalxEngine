@@ -787,6 +787,7 @@ fn schedule_forward_draw_pass<'g, 'e>(
     let needs_snapshot = allow_snapshot && draws.iter().any(|d| d.transmissive);
 
     let mut pass = graph.add_raster_pass(name);
+    crate::render::skinning::read_vertices(&mut pass);
     let shadow_tok = pass.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
     let ao_tok = scene
         .screen_ao
@@ -892,6 +893,7 @@ impl RenderFeature for PrePassFeature {
         let depth_target = scene.prepass_depth.unwrap_or(scene.depth);
 
         let mut pass = graph.add_raster_pass(role);
+        crate::render::skinning::read_vertices(&mut pass);
         if let Some(vel) = scene.velocity {
             pass.use_color_target(0, vel, AttachmentAccess::WriteClear([0.0; 4]));
         }

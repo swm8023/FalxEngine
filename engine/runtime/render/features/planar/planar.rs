@@ -369,6 +369,7 @@ impl RenderFeature for PlanarFeature {
                 if batch.clip_depth {
                     let vis = batch.visibility;
                     let mut p = g.add_raster_pass(format!("PlanarDepth_{idx}"));
+                    crate::render::skinning::read_vertices(&mut p);
                     p.use_depth_stencil(batch.depth, AttachmentAccess::WriteClear(1.0));
                     p.execute(move |ctx| {
                         let rp = ctx.render_pass()?;
@@ -381,6 +382,7 @@ impl RenderFeature for PlanarFeature {
                 {
                     let draws = batch.opaque;
                     let mut p = g.add_raster_pass(format!("PlanarOpaque_{idx}"));
+                    crate::render::skinning::read_vertices(&mut p);
                     let shadow_tok =
                         p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
                     p.use_color_target(0, batch.color, AttachmentAccess::WriteClear(batch.clear));
