@@ -308,6 +308,11 @@ pub fn build_assets(
                 };
                 if variant.role == "forward_opaque" {
                     validate_forward(&pass_path, &variant)?;
+                } else if matches!(
+                    variant.role.as_str(),
+                    "shadow_depth" | "shadow_mask" | "pre_depth" | "velocity"
+                ) {
+                    validate_geometry_pass(&pass_path, &variant)?;
                 }
                 library.variants.push(variant);
             }
@@ -370,8 +375,49 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
                 binding.group, binding.binding, binding.name
             )
         };
-        if binding.group != 0 {
-            return Err(invalid().into());
+        let expected_group = match binding.name.as_str() {
+            "view"
+            | "shadow_map"
+            | "shadow_sampler"
+            | "irradiance_map"
+            | "prefilter_map"
+            | "brdf_lut"
+            | "ibl_sampler"
+            | "screen_ao"
+            | "reflection_depth"
+            | "reflection_velocity"
+            | "reflection_history" => 0,
+            "material"
+            | "layer_texels"
+            | "base_color_texture"
+            | "normal_texture"
+            | "mr_texture"
+            | "occlusion_texture"
+            | "emissive_texture"
+            | "detail_texture"
+            | "base_color_sampler" => 1,
+            name if variant.property_bindings.get("base_color_texture").map(String::as_str)
+                == Some(name) =>
+            {
+                1
+            }
+            "object" | "lightmap" | "planar_color" => 2,
+            _ if matches!(binding.kind, BindingKind::Uniform) => 1,
+            _ => return Err(invalid().into()),
+        };
+        if binding.group != expected_group {
+            return Err(format!(
+                "{path}: binding '{}' is in @group({}) but ForwardPbr requires @group({expected_group}) \
+                 (legacy single-@group(0) layout is unsupported; place Pass/View in @group(0), Material in @group(1), Object/lightmap/planar_color in @group(2))",
+                binding.name, binding.group
+            )
+            .into());
+        }
+        if binding.name == "object" && binding.binding != 0 {
+            return Err(format!(
+                "{path}: object uniform must be at @group(2) @binding(0) for dynamic uniform offset"
+            )
+            .into());
         }
         match binding.kind {
             BindingKind::Storage { read_only: true } if binding.name == "layer_texels" => {}
@@ -432,8 +478,15 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
                         "object" => {
                             matches!(
                                 (field.name.as_str(), field.ty.as_str()),
-                                ("model" | "normal_to_world", "mat4x4<f32>")
-                                    | ("lightmap_uv" | "lighting", "vec4<f32>")
+                                ("model" | "normal_to_world" | "previous_model", "mat4x4<f32>")
+                                    | (
+                                        "lightmap_uv"
+                                            | "lighting"
+                                            | "flags"
+                                            | "planar_receiver_plane"
+                                            | "planar_receiver_transform",
+                                        "vec4<f32>"
+                                    )
                             )
                         }
                         name => {
@@ -480,6 +533,39 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
                 }
             }
             _ => return Err(invalid().into()),
+        }
+    }
+    Ok(())
+}
+
+fn validate_geometry_pass(path: &str, variant: &ShaderVariant) -> Result<()> {
+    for binding in &variant.bindings {
+        let expected_group = match binding.name.as_str() {
+            "shadow" | "geometry" | "view" => 0,
+            "surface" | "material" | "albedo" | "base_color_texture" | "linear_sampler"
+            | "base_color_sampler" => 1,
+            "object" | "instance" => 2,
+            _ => {
+                return Err(format!(
+                    "{path}: unsupported {} binding {}:{} {}",
+                    variant.role, binding.group, binding.binding, binding.name
+                )
+                .into());
+            }
+        };
+        if binding.group != expected_group {
+            return Err(format!(
+                "{path}: {} binding '{}' is in @group({}) but requires @group({expected_group})",
+                variant.role, binding.name, binding.group
+            )
+            .into());
+        }
+        if matches!(binding.name.as_str(), "object" | "instance") && binding.binding != 0 {
+            return Err(format!(
+                "{path}: {} object uniform must be at @group(2) @binding(0)",
+                variant.role
+            )
+            .into());
         }
     }
     Ok(())

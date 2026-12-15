@@ -1742,10 +1742,9 @@ depth_write = true
             custom_uid.to_canonical()
         );
         let lit_src = fs::read_to_string(root.join("engine/assets/shaders/lit.wesl")).unwrap();
-        let custom_wesl = lit_src.replace(
-            "import package::pbr_lighting::",
-            "import falx::pbr_lighting::",
-        );
+        let custom_wesl = lit_src
+            .replace("import package::pbr_lighting::", "import falx::pbr_lighting::")
+            .replace("import package::scene_common::", "import falx::scene_common::");
 
         proj.files.insert(
             "assets/shaders/stylized.shader.toml".into(),
