@@ -1,6 +1,8 @@
 /target/
 /build/
 /dist/
+/output/
+/tmp/
 /node_modules/
 /.worktree/
 /examples/tiengen-demo/
