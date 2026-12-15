@@ -38,6 +38,7 @@ impl Program {
                 kind: gpu::BindingKind::Storage {
                     read_only: binding != 3,
                 },
+                has_dynamic_offset: false,
             }))?;
         let pipeline = device.compute_pipeline(&gpu::ComputePipelineDesc {
             label: "GLB skinning",
