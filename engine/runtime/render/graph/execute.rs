@@ -1,8 +1,10 @@
-use super::RenderGraph;
+use super::{RenderGraph, RendererListNode};
 use super::allocator::RgTransientAllocator;
 use super::barrier::synthesize_barriers;
 use super::compile::compile_graph;
-use super::handle::{BufferTag, RgExported, RgRead, RgWrite, SubresourceRange, TextureTag};
+use super::handle::{
+    BufferTag, RgExported, RgRead, RgRendererListToken, RgWrite, SubresourceRange, TextureTag,
+};
 use super::history::RgPersistentTexture;
 use super::params::{FrameBindGroupCache, NameBindCollector, RgParamBinder, RgPassParams};
 use super::pass::{PassKind, ResourceRef};
@@ -28,6 +30,7 @@ pub struct RgPassResources<'ctx> {
     pub(crate) strict_validation: bool,
     pub(crate) textures: &'ctx [TextureNode],
     pub(crate) buffers: &'ctx [BufferNode],
+    pub(crate) renderer_lists: &'ctx [RendererListNode],
     pub(crate) subresource_views: &'ctx HashMap<(u16, SubresourceRange), gfx::TextureView>,
     pub(crate) pass_texture_redirects: &'ctx HashMap<(u16, u16), u16>,
 }
@@ -157,6 +160,20 @@ impl<'ctx> RgPassResources<'ctx> {
                 node.name, self.pass_id
             ))
         })
+    }
+
+    /// Resolves a pass-bound `RgRendererListToken` to its live list index, or `Ok(None)` when
+    /// the list was empty/culled (e.g. on a `KeepPassIfEmpty` pass).
+    pub fn renderer_list_id(&self, token: RgRendererListToken) -> Result<Option<u16>> {
+        self.check_token(token.handle.generation, token.pass_id, "renderer list")?;
+        let node = self
+            .renderer_lists
+            .get(usize::from(token.handle.index))
+            .ok_or_else(|| Error("invalid renderer list handle index".into()))?;
+        if node.is_culled || node.item_count == 0 {
+            return Ok(None);
+        }
+        Ok(Some(node.id))
     }
 }
 
@@ -288,6 +305,10 @@ impl<'ctx, Env> PassContext<'ctx, Env> {
         self.resources.buffer_write(token)
     }
 
+    pub fn renderer_list_id(&self, token: RgRendererListToken) -> Result<Option<u16>> {
+        self.resources.renderer_list_id(token)
+    }
+
     /// Resolves a `#[derive(RgPassParams)]` parameter block into a cross-frame cached `gfx::Bindings`.
     pub fn build_params_bind_group<P: RgPassParams>(
         &mut self,
@@ -404,11 +425,26 @@ impl<'a, Env> RenderGraph<'a, Env> {
     /// Compiles dependencies, culling, RenderPass/Subpass merging, mobile Load/Store & Memoryless
     /// optimizations, barriers, and physical pool allocations, then records all alive passes.
     pub fn compile_and_execute(
-        mut self,
+        self,
         device: &dyn gpu::Device,
         encoder: &mut gpu::CommandEncoder,
         env: &mut Env,
     ) -> Result<RgOutputs> {
+        self.compile_and_execute_with_lists(device, encoder, env, |_, _, _| Ok(()))
+    }
+
+    /// Compiles the graph, invokes `prepare_lists` strictly for surviving non-empty renderer lists
+    /// after pass culling, and then records all alive passes.
+    pub fn compile_and_execute_with_lists<F>(
+        mut self,
+        device: &dyn gpu::Device,
+        encoder: &mut gpu::CommandEncoder,
+        env: &mut Env,
+        prepare_lists: F,
+    ) -> Result<RgOutputs>
+    where
+        F: FnOnce(&dyn gpu::Device, &[u16], &mut Env) -> Result<()>,
+    {
         let caps = device.capabilities();
         let (compiled, logical_bytes, physical_bytes) = {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "RenderGraph::Compile");
@@ -432,6 +468,11 @@ impl<'a, Env> RenderGraph<'a, Env> {
             self.cache.last_physical_memory_bytes = physical_bytes;
             (compiled, logical_bytes, physical_bytes)
         };
+
+        if !compiled.alive_renderer_lists.is_empty() {
+            crate::profile_scope!(crate::profiler::MODULE_CPU, "RenderGraph::PrepareRendererLists");
+            prepare_lists(device, &compiled.alive_renderer_lists, env)?;
+        }
 
         crate::profile_scope!(crate::profiler::MODULE_CPU, "RenderGraph::Execute");
 
@@ -551,6 +592,7 @@ impl<'a, Env> RenderGraph<'a, Env> {
                                     strict_validation,
                                     textures: &self.cache.textures,
                                     buffers: &self.cache.buffers,
+                                    renderer_lists: &self.cache.renderer_lists,
                                     subresource_views: &subresource_views,
                                     pass_texture_redirects: &compiled.pass_texture_redirects,
                                 },
@@ -588,6 +630,7 @@ impl<'a, Env> RenderGraph<'a, Env> {
                                     strict_validation,
                                     textures: &self.cache.textures,
                                     buffers: &self.cache.buffers,
+                                    renderer_lists: &self.cache.renderer_lists,
                                     subresource_views: &subresource_views,
                                     pass_texture_redirects: &compiled.pass_texture_redirects,
                                 },
@@ -615,6 +658,7 @@ impl<'a, Env> RenderGraph<'a, Env> {
                                     strict_validation,
                                     textures: &self.cache.textures,
                                     buffers: &self.cache.buffers,
+                                    renderer_lists: &self.cache.renderer_lists,
                                     subresource_views: &subresource_views,
                                     pass_texture_redirects: &compiled.pass_texture_redirects,
                                 },
@@ -647,6 +691,7 @@ impl<'a, Env> RenderGraph<'a, Env> {
                                     strict_validation,
                                     textures: &self.cache.textures,
                                     buffers: &self.cache.buffers,
+                                    renderer_lists: &self.cache.renderer_lists,
                                     subresource_views: &subresource_views,
                                     pass_texture_redirects: &compiled.pass_texture_redirects,
                                 },

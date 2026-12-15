@@ -1,7 +1,7 @@
 use super::RenderGraph;
 use super::pass::{
     DependencyKind, DepthStencilBinding, GraphEdge, PassFlags, PassKind, RenderPassGroup,
-    ResourceAccessRecord, ResourceRef, SubpassNode,
+    RendererListCullPolicy, ResourceAccessRecord, ResourceRef, SubpassNode,
 };
 use super::resource::{
     AccessMode, AttachmentAccess, BufferBacking, FetchKind, ResourceStateFlags, TextureBacking,
@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(crate) struct CompileOutput {
     pub alive_passes: Vec<u16>,
+    pub alive_renderer_lists: Vec<u16>,
     pub pass_texture_redirects: HashMap<(u16, u16), u16>,
     pub texture_export_redirects: Vec<u16>,
 }
@@ -27,6 +28,7 @@ pub(crate) fn compile_graph<Env>(
 
     let mut output = CompileOutput {
         alive_passes: Vec::new(),
+        alive_renderer_lists: Vec::new(),
         pass_texture_redirects: HashMap::new(),
         texture_export_redirects: graph.texture_exports.iter().map(|(i, _)| *i).collect(),
     };
@@ -35,18 +37,23 @@ pub(crate) fn compile_graph<Env>(
         return Ok(output);
     }
 
+    // Step 0: Determine passes culled upfront because all of their CullPassIfEmpty renderer lists are empty.
+    let empty_culled = compute_empty_list_culled_passes(graph);
+
     // Step 1: Validate Fetch capabilities & lower SingleLayer Fetch to Ping-Pong when needed.
-    lower_framebuffer_fetch(graph, caps, &mut output)?;
+    lower_framebuffer_fetch(graph, caps, &empty_culled, &mut output)?;
 
     // Step 2: Validate same-pass resource access legality (no overlapping incompatible read/write).
     validate_same_pass_accesses(graph)?;
 
-    // Step 3: Build RAW / WAR / WAW dependency edges in declaration order.
-    build_dependencies(graph)?;
+    // Step 3: Build RAW / WAR / WAW dependency edges in declaration order (skipping empty-culled passes
+    // so ReadModifyWrite chains stay connected across culled overlay passes).
+    build_dependencies(graph, &empty_culled)?;
 
-    // Step 4: Reverse flood-fill culling from NeverCull & External/Extracted writers.
-    let alive_passes = cull_dead_passes(graph);
+    // Step 4: Reverse flood-fill culling from NeverCull & External/Extracted writers + collect alive renderer lists.
+    let (alive_passes, alive_renderer_lists) = cull_dead_passes(graph, &empty_culled);
     output.alive_passes = alive_passes.clone();
+    output.alive_renderer_lists = alive_renderer_lists;
 
     // Step 5: Merge adjacent same-RT raster passes & group multi-subpass chains, then lower if !native_subpasses.
     group_and_lower_render_passes(graph, &alive_passes, caps);
@@ -57,9 +64,40 @@ pub(crate) fn compile_graph<Env>(
     Ok(output)
 }
 
+fn compute_empty_list_culled_passes<Env>(graph: &RenderGraph<'_, Env>) -> Vec<bool> {
+    graph
+        .passes
+        .iter()
+        .map(|pass| {
+            if pass.flags.contains(PassFlags::NEVER_CULL) {
+                return false;
+            }
+            let refs = &graph.cache.pass_renderer_lists
+                [pass.renderer_lists.start as usize..pass.renderer_lists.end as usize];
+            let mut has_cullable = false;
+            let mut any_non_empty = false;
+            for r in refs {
+                if r.policy == RendererListCullPolicy::CullPassIfEmpty {
+                    has_cullable = true;
+                    if graph
+                        .cache
+                        .renderer_lists
+                        .get(r.list_id as usize)
+                        .is_some_and(|node| node.item_count > 0)
+                    {
+                        any_non_empty = true;
+                    }
+                }
+            }
+            has_cullable && !any_non_empty
+        })
+        .collect()
+}
+
 fn lower_framebuffer_fetch<Env>(
     graph: &mut RenderGraph<'_, Env>,
     caps: &gpu::Capabilities,
+    empty_culled: &[bool],
     output: &mut CompileOutput,
 ) -> Result<()> {
     let orig_tex_count = graph.cache.textures.len();
@@ -67,6 +105,9 @@ fn lower_framebuffer_fetch<Env>(
     let mut had_any_lowering = false;
 
     for pass_idx in 0..graph.passes.len() {
+        if empty_culled[pass_idx] {
+            continue;
+        }
         let pass_id = graph.passes[pass_idx].id;
         let pass_name = graph.passes[pass_idx].name.clone();
         let access_range = graph.passes[pass_idx].accesses.clone();
@@ -305,7 +346,7 @@ struct DepState {
     readers: Vec<u16>,
 }
 
-fn build_dependencies<Env>(graph: &mut RenderGraph<'_, Env>) -> Result<()> {
+fn build_dependencies<Env>(graph: &mut RenderGraph<'_, Env>, empty_culled: &[bool]) -> Result<()> {
     // Keyed by (ResourceRef, subresource) when subresource-level tracking is used, or ALL.
     let mut tex_uses_subresource = vec![false; graph.cache.textures.len()];
     for acc in &graph.cache.accesses {
@@ -322,6 +363,9 @@ fn build_dependencies<Env>(graph: &mut RenderGraph<'_, Env>) -> Result<()> {
     let mut seen_edges: HashSet<(u16, u16, ResourceRef, DependencyKind)> = HashSet::new();
 
     for pass_idx in 0..graph.passes.len() {
+        if empty_culled[pass_idx] {
+            continue;
+        }
         let pass_id = graph.passes[pass_idx].id;
         let pass_name = graph.passes[pass_idx].name.clone();
         let range = graph.passes[pass_idx].accesses.clone();
@@ -500,12 +544,18 @@ fn apply_dep(
     Ok(())
 }
 
-fn cull_dead_passes<Env>(graph: &mut RenderGraph<'_, Env>) -> Vec<u16> {
+fn cull_dead_passes<Env>(
+    graph: &mut RenderGraph<'_, Env>,
+    empty_culled: &[bool],
+) -> (Vec<u16>, Vec<u16>) {
     let pass_count = graph.passes.len();
     let mut alive = vec![false; pass_count];
     let mut queue = VecDeque::new();
 
     for (idx, pass) in graph.passes.iter().enumerate() {
+        if empty_culled[idx] {
+            continue;
+        }
         let mut is_root = pass.flags.contains(PassFlags::NEVER_CULL);
         if !is_root {
             let slice =
@@ -558,7 +608,7 @@ fn cull_dead_passes<Env>(graph: &mut RenderGraph<'_, Env>) -> Vec<u16> {
         }
     }
 
-    // Mark resources referenced by alive passes as live.
+    // Mark resources & non-empty renderer lists referenced by alive passes as live.
     for &pid in &alive_passes {
         let range = graph.passes[pid as usize].accesses.clone();
         for acc in &graph.cache.accesses[range.start as usize..range.end as usize] {
@@ -567,8 +617,23 @@ fn cull_dead_passes<Env>(graph: &mut RenderGraph<'_, Env>) -> Vec<u16> {
                 ResourceRef::Buffer(b) => graph.cache.buffers[b as usize].is_culled = false,
             }
         }
+        let lr = graph.passes[pid as usize].renderer_lists.clone();
+        for lref in &graph.cache.pass_renderer_lists[lr.start as usize..lr.end as usize] {
+            if let Some(node) = graph.cache.renderer_lists.get_mut(lref.list_id as usize)
+                && node.item_count > 0
+            {
+                node.is_culled = false;
+            }
+        }
     }
-    alive_passes
+    let alive_renderer_lists = graph
+        .cache
+        .renderer_lists
+        .iter()
+        .filter(|n| !n.is_culled && n.item_count > 0)
+        .map(|n| n.id)
+        .collect();
+    (alive_passes, alive_renderer_lists)
 }
 
 fn group_and_lower_render_passes<Env>(

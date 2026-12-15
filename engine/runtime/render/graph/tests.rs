@@ -1640,3 +1640,151 @@ fn keyed_history_slots_isolate_views_and_retire_departed_views_to_pool() {
         "new view should reuse retired history storage from departed view 20"
     );
 }
+
+#[test]
+fn renderer_list_empty_pass_culls_and_cascades_upstream_raw_while_preserving_clear_pass() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let desc = RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float);
+    let out_tex = device
+        .texture(gpu::TextureDesc {
+            size: [64, 64, 1],
+            dimension: gfx::Dimension::D2,
+            format: gfx::Format::Rgba8,
+            usage: gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED,
+            mip_levels: 1,
+            samples: 1,
+        })
+        .unwrap();
+    let out_view = device.view(&out_tex).unwrap();
+
+    // Case 1: ForwardOpaque (empty, KeepPassIfEmpty) + Skybox + OpaqueSnapshot + Transparent (empty, CullPassIfEmpty) + ToneMap
+    // -> Transparent is culled, OpaqueSnapshot is cascade-culled, ForwardOpaque keeps clear and merges with Skybox,
+    //    and prepare_lists receives NO alive lists!
+    {
+        let mut graph = cache.begin_frame::<Vec<u16>>();
+        let color = graph.create_texture("SceneColor", desc);
+        let snap = graph.create_texture("OpaqueSnapshot", desc);
+        let output = graph.import_texture(
+            "Output",
+            Some(out_tex.clone()),
+            out_view.clone(),
+            RgTextureDesc::d2(64, 64, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::SHADER_READ_PS,
+        );
+        let opaque_list = graph.register_renderer_list("OpaqueList", 0);
+        let trans_list = graph.register_renderer_list("TransparentList", 0);
+
+        let mut p_opaque = graph.add_raster_pass("ForwardOpaque");
+        let opaque_tok =
+            p_opaque.use_renderer_list(opaque_list, RendererListCullPolicy::KeepPassIfEmpty);
+        p_opaque.use_color_target(0, color, AttachmentAccess::WriteClear([0.1, 0.2, 0.3, 1.0]));
+        p_opaque.execute(move |ctx| {
+            assert_eq!(ctx.renderer_list_id(opaque_tok)?, None);
+            Ok(())
+        });
+
+        let mut p_sky = graph.add_raster_pass("Skybox");
+        p_sky.use_color_target(0, color, AttachmentAccess::ReadModifyWrite);
+        p_sky.execute(|_| Ok(()));
+
+        let mut p_snap = graph.add_raster_pass("OpaqueSnapshot");
+        p_snap.read_texture(color, ResourceStateFlags::SHADER_READ_PS);
+        p_snap.use_color_target(0, snap, AttachmentAccess::WriteOverwrite);
+        p_snap.execute(|_| Ok(()));
+
+        let mut p_trans = graph.add_raster_pass("Transparent");
+        let _trans_tok =
+            p_trans.use_renderer_list(trans_list, RendererListCullPolicy::CullPassIfEmpty);
+        p_trans.read_texture(snap, ResourceStateFlags::SHADER_READ_PS);
+        p_trans.use_color_target(0, color, AttachmentAccess::ReadModifyWrite);
+        p_trans.execute(|_| panic!("empty culled Transparent pass must not execute"));
+
+        let mut p_tone = graph.add_raster_pass("ToneMap");
+        p_tone.read_texture(color, ResourceStateFlags::SHADER_READ_PS);
+        p_tone.use_color_target(0, output, AttachmentAccess::WriteOverwrite);
+        p_tone.execute(|_| Ok(()));
+
+        let mut encoder = device.encoder();
+        let mut prepared = Vec::<u16>::new();
+        let outputs = graph
+            .compile_and_execute_with_lists(&device, &mut encoder, &mut prepared, |_, alive, env| {
+                env.extend_from_slice(alive);
+                Ok(())
+            })
+            .unwrap();
+        assert!(prepared.is_empty(), "empty lists must not be built");
+        // ForwardOpaque + Skybox (merged RP group 0) + ToneMap (RP group 1) = 3 passes, 2 RP groups.
+        assert_eq!(outputs.executed_pass_count(), 3);
+        assert_eq!(outputs.render_pass_group_count(), 2);
+    }
+
+    // Case 2: Multi-list pass (1 empty tile + 1 non-empty tile) stays alive and builds only the non-empty list;
+    // unconsumed pass's non-empty list is NOT built; stale RendererList handles fail declaration.
+    let stale_handle = {
+        let mut graph = cache.begin_frame::<Vec<u16>>();
+        let output = graph.import_texture(
+            "Output",
+            Some(out_tex.clone()),
+            out_view.clone(),
+            RgTextureDesc::d2(64, 64, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::SHADER_READ_PS,
+        );
+        let dead_tex = graph.create_texture("UnusedColor", desc);
+        let empty_tile = graph.register_renderer_list("Tile0", 0);
+        let active_tile = graph.register_renderer_list("Tile1", 5);
+        let dead_list = graph.register_renderer_list("DeadList", 12);
+
+        let mut p_dead = graph.add_raster_pass("DeadGeom");
+        p_dead.use_renderer_list(dead_list, RendererListCullPolicy::CullPassIfEmpty);
+        p_dead.use_color_target(0, dead_tex, AttachmentAccess::WriteClear([0.0; 4]));
+        p_dead.execute(|_| panic!("unconsumed pass must not execute"));
+
+        let mut p_live = graph.add_raster_pass("MultiTileLive");
+        let tok0 = p_live.use_renderer_list(empty_tile, RendererListCullPolicy::CullPassIfEmpty);
+        let tok1 = p_live.use_renderer_list(active_tile, RendererListCullPolicy::CullPassIfEmpty);
+        p_live.use_color_target(0, output, AttachmentAccess::WriteClear([0.0; 4]));
+        p_live.execute(move |ctx| {
+            assert_eq!(ctx.renderer_list_id(tok0)?, None);
+            assert_eq!(ctx.renderer_list_id(tok1)?, Some(active_tile.index()));
+            Ok(())
+        });
+
+        let mut encoder = device.encoder();
+        let mut prepared = Vec::<u16>::new();
+        let outputs = graph
+            .compile_and_execute_with_lists(&device, &mut encoder, &mut prepared, |_, alive, env| {
+                env.extend_from_slice(alive);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(outputs.executed_pass_count(), 1);
+        assert_eq!(prepared, vec![active_tile.index()]);
+        active_tile
+    };
+
+    // Frame 3: stale handle from previous frame must fail at declaration/compile time.
+    {
+        let mut graph = cache.begin_frame::<()>();
+        let output = graph.import_texture(
+            "Output",
+            Some(out_tex),
+            out_view,
+            RgTextureDesc::d2(64, 64, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::SHADER_READ_PS,
+        );
+        let mut p = graph.add_raster_pass("StaleListPass");
+        p.use_renderer_list(stale_handle, RendererListCullPolicy::KeepPassIfEmpty);
+        p.use_color_target(0, output, AttachmentAccess::WriteClear([0.0; 4]));
+        p.execute(|_| Ok(()));
+        let mut encoder = device.encoder();
+        let err = graph
+            .compile_and_execute(&device, &mut encoder, &mut ())
+            .err()
+            .expect("stale renderer list handle must error");
+        assert!(err.0.contains("stale"), "{}", err.0);
+    }
+}
