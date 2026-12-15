@@ -2,7 +2,28 @@
 //!
 //! On native targets, uses `std::thread::scope` only when the workload exceeds a caller-supplied
 //! threshold, avoiding thread spawn overhead on small scenes. On `wasm32`, runs sequentially
-//! through the exact same deterministic interface.
+//! through the exact same deterministic interface (allowing single-threaded `Rc` handles without
+//! `Send`/`Sync` requirements).
+
+#[cfg(not(target_arch = "wasm32"))]
+pub trait ParallelSend: Send {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send> ParallelSend for T {}
+
+#[cfg(target_arch = "wasm32")]
+pub trait ParallelSend {}
+#[cfg(target_arch = "wasm32")]
+impl<T> ParallelSend for T {}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub trait ParallelSync: Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Sync> ParallelSync for T {}
+
+#[cfg(target_arch = "wasm32")]
+pub trait ParallelSync {}
+#[cfg(target_arch = "wasm32")]
+impl<T> ParallelSync for T {}
 
 /// Threshold-gated deterministic parallel runner.
 #[derive(Clone, Copy, Debug)]
@@ -68,9 +89,9 @@ impl ParallelRunner {
     /// Maps each `(index, &item)` in `items` and returns results in exact `0..items.len()` order.
     pub fn map_indexed<T, R, F>(&self, items: &[T], threshold: usize, f: F) -> Vec<R>
     where
-        T: Sync,
-        R: Send,
-        F: Fn(usize, &T) -> R + Sync,
+        T: ParallelSync,
+        R: ParallelSend,
+        F: Fn(usize, &T) -> R + ParallelSync,
     {
         let workers = self.worker_count(items.len(), threshold);
         if workers <= 1 {
@@ -122,9 +143,9 @@ impl ParallelRunner {
     /// per chunk, and returns chunk outputs in exact ascending chunk order.
     pub fn map_chunks<T, R, F>(&self, items: &[T], threshold: usize, f: F) -> Vec<R>
     where
-        T: Sync,
-        R: Send,
-        F: Fn(usize, &[T]) -> R + Sync,
+        T: ParallelSync,
+        R: ParallelSend,
+        F: Fn(usize, &[T]) -> R + ParallelSync,
     {
         if items.is_empty() {
             return Vec::new();

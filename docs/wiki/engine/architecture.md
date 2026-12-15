@@ -1,10 +1,10 @@
-> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线与 VFS 懒 Cook 缓存、三端统一异步流式加载、组件化场景与双桶同步、间接句柄热更新、前向 PBR 管线、项目级后处理、RHI、实时 Profiler 与四端宿主架构。
+> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线与 VFS 懒 Cook 缓存、三端统一异步流式加载、组件化场景与双桶同步、间接句柄热更新、RendererList 场景绘制调度与三组拆频 Shader 绑定、前向 PBR 管线、项目级后处理、RHI、实时 Profiler 与四端宿主架构。
 
 # 公共架构与数据流
 
 ## Runtime、Editor 与 Tools 边界
 
-- `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`、`platform`、`filesystem`、`fileloader`、`scene`、`render`（按单向三层 `render/graph` ← `render/features` ← `render/pipeline` 组织）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml)
+- `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`、`platform`、`filesystem`、`fileloader`、`scene`、`render`（按严格单向分层 `rhi` ← `render/graph` ← `render/scene_draw` ← `render/features` ← `render/pipeline` 组织）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml)
 - `engine/macros/render-graph/`（`falx-rg-macros`）：轻量独立过程宏 crate，向 `falx-runtime` 提供 `#[derive(RgPassParams)]`（含 `#[rg(from_blackboard)]` 与按名绑定展开），与渲染图内核解耦。 [RenderGraph 宏清单](../../../engine/macros/render-graph/Cargo.toml)
 - `engine/tools/resource-build/`（`falx-build`）：基于磁盘 `WorkspaceStore` / `DiskCooker` 的目录工程流式扫描、`.meta` 规则管理（平台默认与显式覆写分离、块压缩尺寸对齐）、glTF/GLB 与 PNG/JPG/HDR 导入、纯 Rust BC1/3/4/5/7 与 ASTC 4x4/6x6 编码/解码、IBL 预计算、`.falx/cache/<platform>/<uid>.fcook` + `index.json` 懒构建缓存及多 `.fpak` v3 打包器。 [资源构建](../../../engine/tools/resource-build/Cargo.toml)
 - `engine/tools/shader-build/`（`falx-shader-build`）：WESL 模块链接、Naga 校验与反射、材质/管线变体笛卡尔积展开，以及 Web WGSL、DX12 SM6 DXIL（DXC）与 Vulkan SPIR-V 离线产物编译。 [Shader 构建](../../../engine/tools/shader-build/Cargo.toml)
@@ -27,13 +27,15 @@ flowchart LR
         Vfs["VfsRouter / CacheDirectoryMount / PakMount"] --> Streamer
         App --> World["World (Component ECS)"]
         App --> Store["AssetStore (AssetHandle<T> + version)"]
-        World -- "2-Bucket SceneDelta (Transform + RenderState)" --> RenderScene["RenderScene (Persistent Proxies)"]
+        World -- "2-Bucket SceneDelta (Transform + RenderState)" --> RenderScene["RenderScene (Dense ScenePrimitive + World AABB)"]
         RenderScene --> Pipeline["render/pipeline (MainPbr / Preview)"]
         Pipeline --> Features["render/features (Shadow / Planar / Forward / Post)"]
-        Features --> RenderGraph["render/graph v2 (Compile / TBDR Opt / Pool / FLXRG001)"]
-        Store -. "Orthogonal Hot-Swap" .-> GpuCache["GpuResourceCache"]
+        Features --> SceneDraw["render/scene_draw (CoarseCull / Filter / SortKey / ObjectUniformSlab)"]
+        SceneDraw --> RenderGraph["render/graph v2 (Compile / Empty-List Cull / TBDR Opt / Pool / FLXRG001)"]
+        Features --> RenderGraph
+        Store -. "Orthogonal Hot-Swap" .-> GpuCache["GpuResourceCache (+ Group 1 Material Cache)"]
         Features --> GpuCache
-        RenderGraph --> RHI["RHI gpu::Device / Queue"]
+        RenderGraph --> RHI["RHI gpu::Device / Queue (Dynamic Offsets)"]
         Wgpu["WgpuDevice"] --> RHI
         World --> ECS["SparseSet ECS (auto changed_tick)"]
         ECS --> Foundation["Foundation (glam math / log / binary)"]
@@ -112,7 +114,9 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 1. **`Transform` 桶**：仅同步 `WorldTransform` 发生变化的实体矩阵（高频路径，覆盖动画与层级拖动）。
 2. **`RenderState` 桶**：粗粒度同步渲染组件增删、可见性、材质槽绑定、光源与环境参数变化。
 
-**正交的资产内容热更新**：实体与 `RenderProxy` 仅持有间接句柄 `AssetHandle<T>`（内含 `AssetUid`）。当编辑器修改材质参数、重压缩贴图或替换网格时，`AssetStore` 原地递增版本号并覆盖内容，`GpuResourceCache` 在下一帧绘制前按 `(AssetUid, version)` 自动重建 GPU 资源——整个过程**零场景实体标脏**。 [ECS](../../../engine/runtime/ecs/ecs.rs) · [场景](../../../engine/runtime/scene/scene.rs) · [双桶同步](../../../engine/runtime/render/sync.rs) · [GPU 缓存](../../../engine/runtime/render/cache.rs)
+`RenderScene` 将网格代理持久化为连续的 `Vec<ScenePrimitive>` 与 `entity_to_slot: HashMap<Entity, u32>`（`swap_remove` O(1) 删除），随 `Transform` / `RenderState` 增量桶及 `AssetStore` 网格代数变化增量维护世界空间 AABB 与向后兼容的 `render_layer_mask: u32`（默认 `1`），向 `PbrPass` 输出确定性的连续原语切片。
+
+**正交的资产内容热更新**：实体与 `ScenePrimitive` 仅持有间接句柄 `AssetHandle<T>`（内含 `AssetUid`）。当编辑器修改材质参数、重压缩贴图或替换网格时，`AssetStore` 原地递增版本号并覆盖内容，`GpuResourceCache` 在下一帧绘制前按 `(AssetUid, version)` 自动重建 GPU 资源并失效对应材质的 `@group(1)` 缓存——整个过程**零场景实体标脏**。 [ECS](../../../engine/runtime/ecs/ecs.rs) · [场景](../../../engine/runtime/scene/scene.rs) · [双桶同步](../../../engine/runtime/render/sync.rs) · [GPU 缓存](../../../engine/runtime/render/cache.rs)
 
 ### 模型预览中的骨骼动画
 
@@ -122,23 +126,24 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 
 [蒙皮计算通道](../../../engine/runtime/render/skinning.rs) 共享只读的源顶点与权重，为每个视图中的网格实例保留独立的关节矩阵缓冲和变形顶点缓冲。[计算着色器](../../../engine/assets/shaders/skinning.wesl) 更新位置、法线和切线，保留 UV 与顶点色。渲染图跟踪计算写入和顶点读取，已启用的前向、深度和阴影通道复用同一结果。蒙皮网格跳过基于静态包围盒的剔除。
 
-## RenderGraph v2、前向 PBR 管线与 RHI
+## RenderGraph v2、RendererList 场景调度与 RHI
 
-渲染模块位于 `engine/runtime/render/`，采用严格单向三层架构 `rhi` ← `render/graph` ← `render/features` ← `render/pipeline`：
+渲染模块位于 `engine/runtime/render/`，采用严格单向分层 `rhi` ← `render/graph` ← `render/scene_draw` ← `render/features` ← `render/pipeline`：
 
-- **`render/graph/`（纯内核，零上层渲染耦合）**：基于跨帧平坦 `Vec` 容量复用的 `RenderGraphCache` 与单帧即建即用 `RenderGraph<'a, Env>`，以 `RgRead<T>`/`RgWrite<T>` 实现编译期读写权限隔离并在 `PassBuilder` 声明期即校验跨帧陈旧句柄；执行期通过只读 `RgPassResources` 支持与 `RenderPass`/`Env` 无克隆拆分借用，配合 `falx-rg-macros` 的 `#[derive(RgPassParams)]` + `#[rg(from_blackboard)]` 与跨帧内容哈希 `FrameBindGroupCache`（基于 RHI `resource_key()` 精确哈希、按帧提交推进闲置 GC 并在切设备时清空）统一管理 Pass 级绑定。编译期自动完成 RAW/WAR/WAW 依赖构建、反向 RAW 死节点裁剪、相邻同 RT RenderPass 合并（5 项条件含 Barrier Hoist）、多 Subpass 与 Framebuffer Fetch 编排及单套流程自动降级（`wgpu` 下自动展开顺序 RenderPass 或瞬态 Ping-Pong 重定向，不兼容的 `OrderedOverlap` 显式报错）、按 `caps.load_op_dont_care` 安全推导 `LoadOp::DontCare` / `StoreOp::Discard` 与 5 条件 `Memoryless`（`TRANSIENT`）、隐式后端下按需合成 Barrier 元数据（Whole+Lazy Split 与 Look-Ahead 只读合并，Aliasing Barrier 精准映射原始 `PassNode::id`）、基于生命周期的纹理池与 `BufferSlice` 大块切片池（含闲置 GC）、按 `(view_key, slot_name)` 泛化托管的 `HistoryRegistry`（`RgHistorySlot` 原子提交/回滚、离场视图自动回池与首帧/Resize Fallback）、`ImmediateMode` 调试直通，以及零开销可关闭的紧凑二进制快照 `FLXRG001`（56 字节对齐 Header）。 [RenderGraph 内核](../../../engine/runtime/render/graph/graph.rs) · [编译与移动端优化](../../../engine/runtime/render/graph/compile.rs) · [执行与跨帧绑定](../../../engine/runtime/render/graph/execute.rs) · [快照编解码](../../../engine/runtime/render/graph/snapshot.rs)
-- **`render/features/`** 定义渲染特性与可复用全屏通道（`common::add_fullscreen_pass`）。每个视图先在显式 `ViewPrepare` 阶段依次完成后处理抖动/命名历史导入、平面捕获剔除与主/阴影/反射统一绘制准备（写入结构化 `ViewBuildContext::prepared`，消除跨特性隐式反向修改），再由 `Recipe` 顺序调用各特性的 `RenderFeature::prepare`（仅声明各自瞬态句柄）→ 发布 `SceneTextures` 到视图 `Blackboard` → 顺序调用 `add_passes`。阴影图集通过 `RgPersistentTexture` 纳入 RenderGraph 并由所有消费方经 RG `RgRead` token 解析；Pass 级绑定（`ToneMap`、`OpaqueSnapshot`、`Skybox` 及强类型 `PostSlot` 驱动的后处理栈）统一走 RenderGraph 跨帧 `BindGroupCache`，Per-Draw 材质绑定保留在 `DrawResources`。[渲染特性接口](../../../engine/runtime/render/features/features.rs) · [绘制准备](../../../engine/runtime/render/features/forward/setup.rs) · [公共全屏通道](../../../engine/runtime/render/features/common/common.rs)
-- **`render/pipeline/`** 负责编排管线。每帧共用一张 RenderGraph，向根 `Blackboard` 发布单一真相源 `FrameGlobals`，每个视图通过 `with_scope` 建立独立作用域并原地借用 `FrameSlot`（任意帧内错误回滚历史且不丢失已缓存的离屏输出与缓冲槽）。默认的 [MainPbrPipeline](../../../engine/runtime/render/pipeline/main_pbr.rs) 负责完整场景，[PreviewPipeline](../../../engine/runtime/render/pipeline/preview.rs) 跳过预通道、平面捕获、透射快照和后处理。两条管线都由 [PbrRenderer](../../../engine/runtime/render/pipeline/pipeline.rs) 提交并在成功后通过 `retire_missing_view_histories` 统一回收离场视图（含扩展）的历史纹理。
+- **`render/graph/`（纯内核，零上层渲染耦合）**：基于跨帧平坦 `Vec` 容量复用的 `RenderGraphCache` 与单帧即建即用 `RenderGraph<'a, Env>`，以 `RgRead<T>`/`RgWrite<T>` 实现编译期读写权限隔离并在 `PassBuilder` 声明期即校验跨帧陈旧句柄；内置一等 `RgHandle<RendererListTag>` 与 `RendererListCullPolicy`（`CullPassIfEmpty` 在全部必需列表为空时直接裁掉该 Pass 并自动级联裁掉无消费方的 `OpaqueSnapshot`、`PlanarCapture`、`ShadowMap` 等上游 Pass；`KeepPassIfEmpty` 保留 `ForwardOpaque`、`PrePass` 或含天空盒通道的清屏与同 RT 合并语义，同时跳过空列表的构建与提交），在 `plan_allocations` 之后、`Execute` 之前通过 `compile_and_execute_with_lists` 回调仅触发存活且非空列表的批处理构建（传入只读 `RgResolvedResources` 供解析瞬态视图）；执行期通过只读 `RgPassResources` 支持与 `RenderPass`/`Env` 无克隆拆分借用，配合 `falx-rg-macros` 的 `#[derive(RgPassParams)]` + `#[rg(from_blackboard)]` 与跨帧内容哈希 `FrameBindGroupCache` 统一管理 `@group(0)` Pass 级绑定。编译期同时完成 RAW/WAR/WAW 依赖构建、反向 RAW 死节点裁剪、相邻同 RT RenderPass 合并（5 项条件含 Barrier Hoist）、多 Subpass 与 Framebuffer Fetch 降级、按 `caps.load_op_dont_care` 推导 `LoadOp::DontCare` / `StoreOp::Discard` 与 5 条件 `Memoryless`（`TRANSIENT`）、隐式后端 Barrier 元数据合成、基于生命周期的瞬态池、按 `(view_key, slot_name)` 托管的 `HistoryRegistry`、`ImmediateMode` 调试直通以及保持 v1 向后兼容的 `FLXRG001` 快照协议。 [RenderGraph 内核](../../../engine/runtime/render/graph/graph.rs) · [编译与空列表裁剪](../../../engine/runtime/render/graph/compile.rs) · [执行与跨帧绑定](../../../engine/runtime/render/graph/execute.rs) · [快照编解码](../../../engine/runtime/render/graph/snapshot.rs)
+- **`render/scene_draw/`（场景绘制核心层）**：封装零外部依赖的阈值并行执行器 `ParallelRunner`（Native 端基于 `std::thread::scope`，`wasm32` 同接口顺序执行且结果完全确定）、两段早期粗裁剪器 `CoarseCuller` / `ViewCull`（Stage 1 裁剪主相机与仅脏时的阴影瓦片视锥，Stage 2 仅基于主相机可见集派生并裁剪镜面/双投影透镜 Planar 捕获视锥；蒙皮网格与自定义顶点着色器保守绕过静态包围盒剔除）、轻量 Setup 过滤 `RendererListFilter` / `MatchedDrawList`（按 `PassTag`、`RenderQueueRange`、`render_layer_mask`、`exclude_slot` 等谓词匹配并即时产出 `has_transmissive` 与 `planar_indices` 供 RG 精确声明读取依赖）、分平台 64-bit `SortKey`（全平台不透明通道严格保证 `Opaque` 先于 `AlphaTest`；桌面 IMR 在 `!reuse_depth` 时按 10-bit 粗深度桶由近及远并兼顾 PSO/Material/Mesh/ObjectGroup 局部性，TBDR 与 `reuse_depth = true` 自动切换状态最小化优先；Transparent 全平台严格按队列优先级与 24-bit 由远及近深度 + 稳定平局键排序；支持 `SortMode` 覆写）、设备对齐连续缓冲 `ObjectUniformSlab`（每可见对象每帧打包一次、整块 `upload_buffer` 一次并按 2 倍上限受保护扩容）与 `ObjectBindGroupCache`，以及以 `DrawGeometry` / `DrawPayload` / `DrawSubmitter` 隔离底层提交模型的 `CompiledRendererList` 与 `RendererListSystem`（为未来演进至 GPU 持久化 Batch / Indirect Draw / Nanite Meshlet 保留稳定边界）。 [场景绘制调度](../../../engine/runtime/render/scene_draw/scene_draw.rs) · [两段粗裁剪](../../../engine/runtime/render/scene_draw/cull.rs) · [排序键编码](../../../engine/runtime/render/scene_draw/sort.rs) · [对象 Uniform Slab](../../../engine/runtime/render/scene_draw/slab.rs)
+- **`render/features/`** 定义全部几何与全屏渲染特性。每个视图先完成精确尺寸、TAA 抖动 `view_proj` 与 `ShadowAtlas` 脏检测，再由 `FrameRendererLists::prepare_view` 执行两段粗裁剪并准备 Pass 级 `@group(0)` 资源；随后 `Recipe` 顺序执行各特性的 `prepare` 与 `add_passes`，由 `ShadowFeature`、`PrePassFeature`、`PlanarFeature`、`ForwardOpaqueFeature`、`TransparentFeature` 与扩展特性通过 `view.create_renderer_list` 提交 `RendererListFilter` 并绑定到 RG；图编译完成后 `prepare_alive_lists` 仅为存活非空列表打包 `ObjectUniformSlab`、从 `GpuResourceCache` 复用跨帧缓存的 `@group(1)` 材质组（区分完整前向与 Cutout 两组，随材质/贴图版本号自动失效）及 `@group(2)` 对象组，并在 Native 端并行构建与排序 `CompiledRendererList`；执行期每个几何 Pass 仅绑定一次 `@group(0)`，再经 `env.submit_renderer_list` 提交绘制。 [渲染特性接口](../../../engine/runtime/render/features/features.rs) · [帧级 RendererList 调度](../../../engine/runtime/render/features/forward/setup.rs) · [前向几何特性](../../../engine/runtime/render/features/forward/forward.rs) · [公共全屏通道](../../../engine/runtime/render/features/common/common.rs)
+- **`render/pipeline/`** 负责编排管线。每帧共用一张 RenderGraph，向根 `Blackboard` 发布单一真相源 `FrameGlobals`，每个视图通过 `with_scope` 建立独立作用域并原地借用 `FrameSlot`（任意帧内错误回滚历史且不丢失已缓存的离屏输出与缓冲槽）。默认的 [MainPbrPipeline](../../../engine/runtime/render/pipeline/main_pbr.rs) 负责完整场景，[PreviewPipeline](../../../engine/runtime/render/pipeline/preview.rs) 跳过预通道、平面捕获、透射快照和后处理。两条管线都由 [PbrRenderer](../../../engine/runtime/render/pipeline/pipeline.rs) 驱动 `compile_and_execute_with_lists` 并在提交成功后通过 `retire_missing_view_histories` 统一回收离场视图（含扩展）的历史纹理。
 
 **扩展渲染管线**
 
-- **场景扩展**　实现 `RenderFeature`，通过 `renderer.extensions.insert(kind, point, feature)` 按管线注册，并可直接通过 `graph.history_slot(view.pass.view_key, slot_name, mode)` 托管独立的跨帧历史纹理（视图切换后自动回池）。可选的 [插入位置](../../../engine/runtime/render/pipeline/composition.rs) 有 `AfterOpaque`（天空盒之后，主管线若有透射快照则在快照之前）、`BeforePost`（透明绘制之后、后处理或色调映射之前）和 `AfterOutput`（显示变换之后）。同一位置按注册顺序构图。扩展名称不能为空，在同一管线内须唯一，且不得与内建特性同名。用 `renderer.extensions.remove(kind, name)` 移除扩展。
+- **场景扩展**　实现 `RenderFeature`，通过 `renderer.extensions.insert(kind, point, feature)` 按管线注册，可在 `add_passes` 中调用 `view.create_renderer_list(graph, name, filter)` 按 `PassTag`、渲染队列与 `render_layer_mask` 筛选可见几何、绑定 `RgHandle<RendererListTag>` 参与 RG 空列表裁剪并在执行期经 `env.submit_renderer_list` 提交，也可通过 `graph.history_slot(view.pass.view_key, slot_name, mode)` 托管独立的跨帧历史纹理（视图切换后自动回池）。可选的 [插入位置](../../../engine/runtime/render/pipeline/composition.rs) 有 `AfterOpaque`（天空盒之后，主管线若有透射快照则在快照之前）、`BeforePost`（透明绘制之后、后处理或色调映射之前）和 `AfterOutput`（显示变换之后）。同一位置按注册顺序构图。扩展名称不能为空，在同一管线内须唯一，且不得与内建特性同名。用 `renderer.extensions.remove(kind, name)` 移除扩展。
 - **内建后处理**　在 [后处理特性](../../../engine/runtime/render/features/post/effects.rs) 的 `post_chain!` 中指定顺序，并实现该特性的 `declare`。预热和构图共用步骤定义。AO 在不透明绘制前执行，雾、时序处理、自动曝光、景深、运动模糊、泛光、局部曝光、调色和最终输出按设置生成 Pass。后处理关闭时由 `ToneMapFeature` 输出。
-- **验证**　在 RenderGraph 面板抓取一帧，按扩展名称或 `PostProcess` 下的特性作用域检查 Pass 及其资源读写。AO 使用独立的 `PostAO` 作用域。一个特性可以生成多个 Pass，图编译器也可以把相邻的兼容 Pass 合并到一个物理渲染通道中。[扩展测试](../../../engine/runtime/render/pipeline/tests/extensions.rs) · [后处理与历史测试](../../../engine/runtime/render/pipeline/tests/post_stack.rs)
+- **验证**　在 RenderGraph 面板抓取一帧，按扩展名称或 `PostProcess` 下的特性作用域检查 Pass、裁剪标记（`is_culled`）及其资源读写。AO 使用独立的 `PostAO` 作用域。一个特性可以生成多个 Pass，图编译器也可以把相邻的兼容 Pass 合并到一个物理渲染通道中。[扩展测试](../../../engine/runtime/render/pipeline/tests/extensions.rs) · [后处理与历史测试](../../../engine/runtime/render/pipeline/tests/post_stack.rs)
 
-四端共用上述前向 PBR 管线。关闭所有新增效果时，核心执行通道为 `ShadowMap`（按需更新）、合并的 `ForwardOpaque + Skybox (+ Transparent)` 与 `ToneMap`；支持 5 通道 PBR 贴图、1 盏主方向光（3x3 PCF 软阴影）+ 最多 32 盏点/聚/面光以及预计算 Cubemap IBL。
+四端共用上述前向 PBR 管线。关闭所有新增效果时，核心执行通道为 `ShadowMap`（仅脏且非空/需清屏时运行）、合并的 `ForwardOpaque + Skybox (+ Transparent)` 与 `ToneMap`；支持 5 通道 PBR 贴图、1 盏主方向光（3x3 PCF 软阴影）+ 最多 32 盏点/聚/面光以及预计算 Cubemap IBL。
 
-RHI（`gpu::Device` / `WgpuDevice`）支持 BC1–BC7、ASTC 4x4/6x6、Cubemap、Depth32Float、比较采样器与多级 Mip 上传，并扩展了 `Binding::BufferSlice { buffer, offset, size }`、`LoadOp::DontCare`、`TextureUsage::TRANSIENT`（对接 `wgpu::TextureUsages::TRANSIENT_ATTACHMENT`）及 `Capabilities::{load_op_dont_care, transient_attachments, native_subpasses, framebuffer_fetch}`；在硬件不支持某压缩格式时由 `GpuResourceCache` 自动透明软解回退至 RGBA8 保障预览可用。
+RHI（`gpu::Device` / `WgpuDevice`）支持 BC1–BC7、ASTC 4x4/6x6、Cubemap、Depth32Float、比较采样器与多级 Mip 上传，并扩展了 `BindingLayoutEntry::has_dynamic_offset`、`RenderPass::set_bind_group_with_offsets`（含按组槽位 0..4 的绑定与动态偏移去重）、`Binding::BufferSlice { buffer, offset, size }`、`LoadOp::DontCare`、`TextureUsage::TRANSIENT`（对接 `wgpu::TextureUsages::TRANSIENT_ATTACHMENT`）及 `Capabilities::{min_uniform_buffer_offset_alignment, is_tile_based, load_op_dont_care, transient_attachments, native_subpasses, framebuffer_fetch}`；在硬件不支持某压缩格式时由 `GpuResourceCache` 自动透明软解回退至 RGBA8 保障预览可用。
 
 ### 项目级后处理
 
@@ -154,9 +159,17 @@ TAA 在场景线性 HDR 空间中完成。启用新路径时，渲染器将前�
 
 构建编辑器后，运行 `npm run test:post` 可验证面板拖动、撤销、临时旁路和工程保存，并用合成纹理检查已发布的 WebGPU 着色器。
 
-### 项目自有 Shader 与按材质路由
+### 三组拆频 Shader 协议、`falx::*` 公共模块与默认 Pass 回退
 
-工程可在 `assets/**/*.shader.toml` + `.wesl` 中定义自定义前向着色器（通过 `import falx::pbr_lighting::...` 复用引擎公共 PBR 函数，并支持工程内跨 `.wesl` 模块链接），由 `.material.toml` 的 `shader = "<AssetUid>"` 引用。`falx-cli` 的 `project_shader_library()` 自动收集工程内自定义 `.shader.toml` 并按材质变体维编译为 Web WGSL / DX12 DXIL / Vulkan SPIR-V，同时在 `ShaderLibrary::shader_uids`（`#[serde(default)]` 向后兼容）中记录 `AssetUid -> manifest path` 映射；`PbrShaders::forward()` 按材质 `shader` UID 精准选择对应 `forward_opaque` 管线，当自定义变体缺失（如离线预览）时自动平滑回退至内置 `engine/lit.shader.toml`。 [Shader 库定义](../../../engine/runtime/fileloader/shader.rs) · [PBR 渲染器](../../../engine/runtime/render/pipeline/pipeline.rs) · [内置 Shader](../../../engine/assets/shaders/lit.wesl) · [项目 Shader 编译](../../../engine/tools/cli/project_assets.rs) · [RHI 实现](../../../engine/runtime/rhi/wgpu/gpu_device.rs)
+所有场景几何 Shader（内置 `lit`、`shadow`、`velocity` 及工程自定义几何 Shader）统一遵循三组标准绑定协议（`@group(3)` 预留给未来 Batch / Meshlet / 扩展）：
+
+- `@group(0)`：Pass / View 级只读绑定（`view` / `shadow` / `geometry` 统一缓冲及阴影图集、IBL、屏幕 AO、反射历史等 Pass 级贴图与采样器），每个 RenderPass 仅绑定一次。
+- `@group(1)`：Material 级绑定（`material` / `surface`、`layer_texels` 及材质贴图与采样器；纯不透明 `shadow_depth` 跳过该组并以缓存空 `BindGroupLayout` 占位以维持 `@group(2)` 槽位号），在 `GpuResourceCache` 跨帧缓存并随资产版本号自动失效。
+- `@group(2)`：Object 级绑定，`@binding(0)` 为统一 272 字节动态偏移 `Object` 缓冲（含 `model`、`normal_to_world`、`lightmap_uv`、`lighting`、`previous_model`、`flags`、`planar_receiver_plane`、`planar_receiver_transform`），前向着色器附加 `@binding(1) lightmap` 与 `@binding(2) planar_color`。
+
+公共模块 `engine/assets/shaders/scene_common.wesl`（以 `falx::scene_common` 暴露）与 `falx::pbr_lighting` 向内置及工程自定义 `.wesl` 提供标准绑定结构与变换/阴影/Cutout/PBR 辅助函数。构建期（`falx-shader-build`）与运行时管线构建期均强制校验三组协议，遇到未升级的旧单 `@group(0)` 混绑几何 Shader 时返回明确错误提示。
+
+工程可在 `assets/**/*.shader.toml` + `.wesl` 中定义自定义着色器，由 `.material.toml` 的 `shader = "<AssetUid>"` 引用；`falx-cli` 的 `project_shader_library()` 自动编译为 Web WGSL / DX12 SM6 DXIL / Vulkan SPIR-V 并记录 `ShaderLibrary::shader_uids`。运行时 `PbrShaders::resolve_pass(shader_uid, pass_tag, ...)` 实行类 Unity 默认 Pass 回退：若自定义 Shader 声明了目标 `PassTag`（如 `forward`、`shadow_depth`、`shadow_mask`、`pre_depth`、`velocity`），优先路由至其自定义 Pass；未覆写时自动回退引擎内置默认 Pass（`engine/lit.shader.toml`、`engine/shadow.shader.toml`、`engine/velocity.shader.toml`）。 [公共场景 WESL](../../../engine/assets/shaders/scene_common.wesl) · [Shader 构建校验](../../../engine/tools/shader-build/assets.rs) · [Shader 库定义](../../../engine/runtime/fileloader/shader.rs) · [PassTag 路由](../../../engine/runtime/render/features/features.rs) · [内置 Lit Shader](../../../engine/assets/shaders/lit.wesl) · [项目 Shader 编译](../../../engine/tools/cli/project_assets.rs)
 
 ## 浏览器编辑器工作台与四端宿主
 
