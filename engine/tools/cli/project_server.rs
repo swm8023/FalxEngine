@@ -72,6 +72,8 @@ pub struct ProjectServer {
 #[derive(Deserialize)]
 struct SaveFilesRequest {
     #[serde(default)]
+    base_hashes: Option<BTreeMap<String, String>>,
+    #[serde(default)]
     writes: BTreeMap<String, String>,
     #[serde(default)]
     deletes: Vec<String>,
@@ -627,13 +629,20 @@ impl ProjectServer {
 
     fn handle_api(&self, req: HttpRequest) -> HttpResponse {
         match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/editor/capabilities") => {
+                let guard = self.state.read().unwrap();
+                match crate::native_project::capabilities(&self.project_root, &guard.registry) {
+                    Ok(body) => HttpResponse::json(200, body),
+                    Err(e) => HttpResponse::text(500, e.to_string()),
+                }
+            }
             ("GET", "/api/project/bootstrap") => self.api_bootstrap(),
             ("POST", "/api/project/rescan") => self.api_rescan(),
             ("PUT", "/api/project/files") => self.api_save_files(&req.body),
             ("POST", "/api/assets/import") => self.api_import_asset(&req),
             ("POST", "/api/assets/move") => self.api_move_asset(&req.body),
             ("POST", "/api/assets/delete") => self.api_delete_asset(&req.body),
-            ("POST", "/api/shaders/compile") => self.api_compile_shaders(),
+            ("POST", "/api/shaders/compile") => self.api_compile_shaders(req.query.as_deref()),
             ("GET", "/api/project/archive.zip") => self.api_download_archive(),
             _ => {
                 if req.method == "GET"
@@ -702,6 +711,8 @@ impl ProjectServer {
             "entry_scene": guard.manifest.entry_scene.to_canonical(),
             "read_only": self.read_only,
             "project_label": label,
+            "project_id": crate::native_project::project_id(&self.project_root),
+            "file_hashes": crate::native_project::file_hashes(&files),
             "registry": &guard.registry,
             "files": files,
         });
@@ -738,6 +749,24 @@ impl ProjectServer {
             }
         }
 
+        let _guard = self.import_lock.lock().unwrap();
+        if let Some(base) = &req.base_hashes {
+            let mut conflicts = Vec::new();
+            for path in req.writes.keys().chain(&req.deletes) {
+                let current = if self.store.exists(path) {
+                    match self.store.read_file(path) {
+                        Ok(bytes) => Some(hex_encode(&sha256(&bytes))),
+                        Err(e) => return HttpResponse::text(500, e.0),
+                    }
+                } else { None };
+                if current.as_ref() != base.get(path) {
+                    conflicts.push(path);
+                }
+            }
+            if !conflicts.is_empty() {
+                return HttpResponse::text(409, format!("服务器文件已更改，请重新加载或保留本地修改：{conflicts:?}"));
+            }
+        }
         let mut invalidated_uids: Vec<AssetUid> = Vec::new();
         {
             let guard = self.state.read().unwrap();
@@ -776,6 +805,7 @@ impl ProjectServer {
                 *self.state.write().unwrap() = next;
                 let payload = serde_json::json!({
                     "ok": true,
+                    "file_hashes": crate::native_project::file_hashes(&req.writes),
                     "invalidated_uids": invalidated_uids.iter().map(|u| u.to_canonical()).collect::<Vec<_>>(),
                     "registry": registry_json,
                 });
@@ -1270,15 +1300,28 @@ impl ProjectServer {
         }
     }
 
-    fn api_compile_shaders(&self) -> HttpResponse {
+    fn api_compile_shaders(&self, query: Option<&str>) -> HttpResponse {
+        let params = parse_query(query);
+        let name = params.get("target").map(String::as_str).unwrap_or("web");
+        let target = match name {
+            "web" => shader_build::ShaderTarget::Web,
+            "dx12" => shader_build::ShaderTarget::Dx12,
+            "vulkan" => shader_build::ShaderTarget::Vulkan,
+            _ => return HttpResponse::text(400, "unknown shader target"),
+        };
         let registry = self.state.read().unwrap().registry.clone();
         match project_assets::project_shader_library_from_store(
             &self.workspace_root,
             &self.store,
             &registry,
-            shader_build::ShaderTarget::Web,
+            target,
         )
-        .and_then(|lib| Ok(lib.encode()?))
+        .and_then(|lib| {
+            let bytes = lib.encode()?;
+            if name == "web" { Ok(bytes) } else {
+                crate::native_project::sign_library(&self.project_root, name, bytes)
+            }
+        })
         {
             Ok(body) => HttpResponse::bytes(200, "application/octet-stream", body),
             Err(err) => HttpResponse::text(400, format!("shader compile failed: {err}")),
@@ -1625,6 +1668,42 @@ mod tests {
             String::from_utf8(out[..sep].to_vec()).unwrap(),
             out[sep + 4..].to_vec(),
         )
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn native_shader_routes_sign_only_the_compiled_backend() {
+        use ring::signature::{ED25519, UnparsedPublicKey};
+        let dir = create_temp_project("signed");
+        let srv = ProjectServer::open(crate::workspace_root(), dir.clone(), true).unwrap();
+        let doc = crate::native_project::capabilities(&srv.project_root, &srv.state.read().unwrap().registry).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&doc).unwrap();
+        let key: Vec<u8> = serde_json::from_value(json["builder"].clone()).unwrap();
+        let verifier = UnparsedPublicKey::new(&ED25519, key);
+        assert_eq!(srv.api_compile_shaders(Some("target=other")).status, 400);
+        for target in ["dx12", "vulkan"] {
+            let response = srv.api_compile_shaders(Some(&format!("target={target}")));
+            assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+            let (sig, data) = response.body.split_at(64);
+            let manifest = format!("FalxEditor/1/{}/{target}/{}", json["project"].as_str().unwrap(), hex_encode(&sha256(data)));
+            verifier.verify(manifest.as_bytes(), sig).unwrap();
+            assert!(verifier.verify(b"tampered", sig).is_err());
+        }
+    }
+
+    #[test]
+    fn native_save_compares_all_versions_before_writing() {
+        let dir = create_temp_project("conflict");
+        let srv = ProjectServer::open(crate::workspace_root(), dir.clone(), false).unwrap();
+        let before = fs::read(dir.join("project.toml")).unwrap();
+        let req = serde_json::json!({
+            "writes":{"project.toml":"invalid"},
+            "base_hashes":{"project.toml":"wrong"}
+        });
+        assert_eq!(srv.api_save_files(req.to_string().as_bytes()).status, 409);
+        assert_eq!(fs::read(dir.join("project.toml")).unwrap(), before);
+        let doc: serde_json::Value = serde_json::from_slice(&srv.api_bootstrap().body).unwrap();
+        assert_eq!(doc["file_hashes"]["project.toml"], hex_encode(&sha256(&before)));
     }
 
     #[test]
