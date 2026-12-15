@@ -1,3 +1,4 @@
+import { createNativeEngine, isNative } from "./nativeEngine";
 import type { EngineBridge, ExportBuildOptions } from "./engineBridge";
 import {
   decodeHudBinary,
@@ -9,7 +10,7 @@ import {
   preloadZstdWorkerPool,
   triggerDownload,
   type BootstrapResponse,
-  type WasmEngineHandle,
+  type RuntimeHandle,
 } from "./projectStorage";
 import {
   decodeRenderGraphBinary,
@@ -40,13 +41,13 @@ interface HostEngineModule {
     canvas: HTMLCanvasElement,
     bindingsUrl: string,
     report: (msg: string, isErr?: boolean) => void
-  ) => Promise<WasmEngineHandle>;
+  ) => Promise<RuntimeHandle>;
 }
 
-export class WasmEngineBridge implements EngineBridge {
-  readonly mode = "wasm" as const;
+export class EditorEngineBridge implements EngineBridge {
+  readonly mode = isNative ? "native" as const : "wasm" as const;
   backendLabel = "WebGPU";
-  private engine: WasmEngineHandle | null = null;
+  private engine: RuntimeHandle | null = null;
   private client: ProjectClient | null = null;
   private detachNavigation?: () => void;
 
@@ -62,7 +63,7 @@ export class WasmEngineBridge implements EngineBridge {
     return this.client?.progress ?? EMPTY_STREAM_PROGRESS;
   }
 
-  private reqEngine(): WasmEngineHandle {
+  private reqEngine(): RuntimeHandle {
     if (!this.engine) throw new Error("引擎尚未初始化");
     return this.engine;
   }
@@ -81,10 +82,11 @@ export class WasmEngineBridge implements EngineBridge {
     const hostUrl = new URL("./engine.js", window.location.href).href;
     const shaderUrl = new URL("./shaders.fshader", window.location.href).href;
     const [engine, shaderBytes, bootstrapData] = await Promise.all([
+      isNative ? createNativeEngine(canvas) :
       (import(/* @vite-ignore */ hostUrl) as Promise<HostEngineModule>).then((mod) =>
         mod.createEngine(canvas, "./editor-runtime.js", pushLog)
       ),
-      fetch(shaderUrl, { credentials: "same-origin", cache: "no-store" }).then(async (resp) => {
+      isNative ? undefined : fetch(shaderUrl, { credentials: "same-origin", cache: "no-store" }).then(async (resp) => {
         if (!resp.ok) throw new Error(`内置 Shader 库加载失败 · HTTP ${resp.status}`);
         return new Uint8Array(await resp.arrayBuffer());
       }),
@@ -97,7 +99,7 @@ export class WasmEngineBridge implements EngineBridge {
         }
       ),
     ]);
-    await engine.loadEditorShaders(shaderBytes);
+    if (!engine.attached) await engine.loadEditorShaders(shaderBytes);
 
     this.engine = engine;
     this.backendLabel = canvas.dataset.backend || "WebGPU";
@@ -116,7 +118,8 @@ export class WasmEngineBridge implements EngineBridge {
     });
 
     this.detachNavigation = attachNavigation(canvas, engine);
-    void this.compileProjectShaders();
+    engine.begin?.();
+    if (!isNative) void this.compileProjectShaders();
     pushLog("FalxEditor 就绪（异步资产流式加载中）", false);
   }
 
@@ -140,6 +143,11 @@ export class WasmEngineBridge implements EngineBridge {
 
   async rescanProject(): Promise<void> {
     const client = this.reqClient();
+    if (isNative && this.getState().dirty) {
+      if (!window.confirm("重新扫描前需要保存未提交的更改，是否继续？")) return;
+      await client.saveFiles();
+      if (this.getState().dirty) throw new Error("还有新的修改，已取消重新扫描");
+    }
     await client.rescan();
     useStreamProgressStore.getState().setProgress(client.progress);
     useEditorStore.setState({
@@ -183,6 +191,13 @@ export class WasmEngineBridge implements EngineBridge {
   async compileProjectShaders(): Promise<boolean> {
     const engine = this.engine;
     if (!engine) return false;
+    if (isNative) {
+      try { await engine.loadEditorShaders(); return true; }
+      catch (err) {
+        useConsoleStore.getState().push("Shader 热更新失败，保留原程序 · " + String(err), "error");
+        return false;
+      }
+    }
     const state = this.getState();
     const customShaders = (state.assets || []).filter(
       (a) => a.kind === "ShaderLibrary" && !a.builtin
@@ -240,7 +255,8 @@ export class WasmEngineBridge implements EngineBridge {
     useViewState.setState({ free: true });
   }
   pick(x: number, y: number, aspect: number) {
-    return Number(this.reqEngine().exports.editor_pick(x, y, aspect));
+    const engine = this.reqEngine();
+    return engine.pick?.(x, y, aspect) ?? Number(engine.exports.editor_pick(x, y, aspect));
   }
   geometry(id: number, aspect: number) {
     return this.reqEngine().exports.editor_geometry(id, aspect) as Float32Array;

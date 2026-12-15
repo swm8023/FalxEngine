@@ -1,0 +1,209 @@
+use falx_editor::session as e;
+use falx_runtime::application::browser as rt;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+fn arg<T: DeserializeOwned>(args: &[Value], i: usize) -> Result<T, String> {
+    serde_json::from_value(args.get(i).ok_or("missing argument")?.clone())
+        .map_err(|e| e.to_string())
+}
+
+fn status(code: i32) -> Result<i32, String> {
+    if code < 0 {
+        Err(rt::with(|s| s.error.clone()))
+    } else {
+        Ok(code)
+    }
+}
+
+pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String> {
+    // Texture preview uses a borrowed byte slice. All other commands consume the
+    // same input/output buffers as the browser adapter, without exposing pointers.
+    let mut input = input;
+    rt::with(|s| {
+        s.output.clear();
+        s.error.clear();
+        s.input.clear();
+        if name != "editor_cache_texture_variant" {
+            s.input = std::mem::take(&mut input);
+        }
+        s.input_len = s.input.len();
+    });
+    let mask = || -> Result<u64, String> {
+        Ok(arg::<u32>(a, 0)? as u64 | ((arg::<u32>(a, 1)? as u64) << 32))
+    };
+    Ok(match name {
+        "editor_post_warning" => json!(e::editor_post_warning()),
+        "editor_rg_set_capture" => json!(status(e::editor_rg_set_capture(arg(a, 0)?))?),
+        "editor_rg_snapshot" => json!(status(e::editor_rg_snapshot())?),
+        "editor_set_post_process" => json!(status(e::editor_set_post_process(arg(a, 0)?))?),
+        "editor_set_post_process_bypass" => {
+            json!(status(e::editor_set_post_process_bypass(arg(a, 0)?))?)
+        }
+        "editor_open_bootstrap" => json!(status(e::editor_open_bootstrap())?),
+        "editor_sync_backend" => json!(status(e::editor_sync_backend())?),
+        "editor_apply_cooked_asset" => json!(status(e::editor_apply_cooked_asset(arg(a, 0)?))?),
+        "editor_pending_scene_deps" => json!(status(e::editor_pending_scene_deps())?),
+        "editor_state" => {
+            e::editor_state();
+            json!(0)
+        }
+        "editor_read_file" => json!(status(e::editor_read_file(arg(a, 0)?))?),
+        "editor_ack_save" => {
+            e::editor_ack_save();
+            json!(0)
+        }
+        "editor_undo" => json!(status(e::editor_undo())?),
+        "editor_redo" => json!(status(e::editor_redo())?),
+        "editor_add_entity" => json!(status(e::editor_add_entity(
+            arg(a, 0)?,
+            arg(a, 1)?,
+            arg(a, 2)?
+        ))?),
+        "editor_delete_entity" => json!(status(e::editor_delete_entity(arg(a, 0)?))?),
+        "editor_duplicate_entity" => json!(status(e::editor_duplicate_entity(arg(a, 0)?))?),
+        "editor_reparent_entity" => {
+            json!(status(e::editor_reparent_entity(arg(a, 0)?, arg(a, 1)?))?)
+        }
+        "editor_rename_entity" => json!(status(e::editor_rename_entity(arg(a, 0)?, arg(a, 1)?))?),
+        "editor_transform" => json!(status(e::editor_transform(
+            arg(a, 0)?,
+            arg(a, 1)?,
+            arg(a, 2)?,
+            arg(a, 3)?,
+            arg(a, 4)?,
+            arg(a, 5)?,
+            arg(a, 6)?,
+            arg(a, 7)?,
+            arg(a, 8)?,
+            arg(a, 9)?
+        ))?),
+        "editor_preview_transform" => json!(status(e::editor_preview_transform(
+            arg(a, 0)?,
+            arg(a, 1)?,
+            arg(a, 2)?,
+            arg(a, 3)?,
+            arg(a, 4)?,
+            arg(a, 5)?,
+            arg(a, 6)?,
+            arg(a, 7)?,
+            arg(a, 8)?,
+            arg(a, 9)?
+        ))?),
+        "editor_set_entity_camera" => json!(status(e::editor_set_entity_camera(arg(a, 0)?))?),
+        "editor_set_visibility" => json!(status(e::editor_set_visibility(arg(a, 0)?, arg(a, 1)?))?),
+        "editor_set_entity_material" => json!(status(e::editor_set_entity_material(
+            arg(a, 0)?,
+            arg(a, 1)?,
+            arg(a, 2)?
+        ))?),
+        "editor_set_entity_shadows" => json!(status(e::editor_set_entity_shadows(
+            arg(a, 0)?,
+            arg(a, 1)?,
+            arg(a, 2)?
+        ))?),
+        "editor_set_reflection_plane" => json!(status(e::editor_set_reflection_plane(arg(a, 0)?))?),
+        "editor_set_entity_light" => json!(status(e::editor_set_entity_light(arg(a, 0)?))?),
+        "editor_set_entity_environment" => {
+            json!(status(e::editor_set_entity_environment(arg(a, 0)?))?)
+        }
+        "editor_set_entity_animator" => json!(status(e::editor_set_entity_animator(arg(a, 0)?))?),
+        "editor_preview_camera" => json!(status(e::editor_preview_camera(arg(a, 0)?))?),
+        "editor_commit_camera" => json!(status(e::editor_commit_camera())?),
+        "editor_navigate" => json!(status(e::editor_navigate(
+            arg(a, 0)?,
+            arg(a, 1)?,
+            arg(a, 2)?,
+            arg(a, 3)?,
+            arg(a, 4)?,
+            arg(a, 5)?,
+            arg(a, 6)?
+        ))?),
+        "editor_focus_entity" => json!(status(e::editor_focus_entity(arg(a, 0)?, arg(a, 1)?))?),
+        "editor_pick" => json!(e::editor_pick(arg(a, 0)?, arg(a, 1)?, arg(a, 2)?)),
+        "editor_geometry" => json!(e::editor_geometry(arg(a, 0)?, arg(a, 1)?)),
+        "editor_outline" => json!(e::editor_outline(
+            arg(a, 0)?,
+            arg(a, 1)?,
+            arg(a, 2)?,
+            arg(a, 3)?
+        )),
+        "editor_switch_scene" => json!(status(e::editor_switch_scene(arg(a, 0)?))?),
+        "editor_create_material" => {
+            json!(status(e::editor_create_material(arg(a, 0)?, arg(a, 1)?))?)
+        }
+        "editor_create_scene" => json!(status(e::editor_create_scene(arg(a, 0)?, arg(a, 1)?))?),
+        "editor_get_material" => json!(status(e::editor_get_material(arg(a, 0)?))?),
+        "editor_update_material" => json!(status(e::editor_update_material(arg(a, 0)?))?),
+        "editor_cache_texture_variant" => json!(status(e::editor_cache_texture_variant(
+            arg(a, 0)?,
+            arg(a, 1)?,
+            input.as_slice()
+        ))?),
+        "editor_texture_mip" => json!(
+            e::editor_texture_mip(arg(a, 0)?, arg(a, 1)?, arg(a, 2)?).map_err(|e| e.to_string())?
+        ),
+        "editor_prepare_texture_meta_write" => {
+            json!(status(e::editor_prepare_texture_meta_write(arg(a, 0)?))?)
+        }
+        "editor_prepare_model_slot_write" => json!(status(e::editor_prepare_model_slot_write(
+            arg(a, 0)?,
+            arg(a, 1)?,
+            arg(a, 2)?
+        ))?),
+        "editor_prepare_model_variant_write" => json!(status(
+            e::editor_prepare_model_variant_write(arg(a, 0)?, arg(a, 1)?)
+        )?),
+        "editor_activate_preview" => json!(status(e::editor_activate_preview(
+            arg(a, 0)?,
+            arg(a, 1)?,
+            arg(a, 2)?,
+            arg(a, 3)?
+        ))?),
+        "editor_ortho_height" => json!(e::projection::editor_ortho_height()),
+        "editor_projection_axis" => json!(e::projection::editor_projection_axis()),
+        "editor_projection" => json!(status(e::projection::editor_projection(
+            arg(a, 0)?,
+            arg(a, 1)?
+        ))?),
+        "editor_rig_open" => json!(status(e::animation_preview::editor_rig_open())?),
+        "editor_rig_sample" => json!(status(e::animation_preview::editor_rig_sample())?),
+        "engine_orbit" => json!(status(rt::result(rt::orbit(
+            arg(a, 0)?,
+            arg(a, 1)?,
+            arg(a, 2)?
+        )))?),
+        "engine_camera" => {
+            rt::output(rt::camera().map_err(|e| e.0)?);
+            json!(0)
+        }
+        "engine_profiler_hud" => {
+            rt::output(rt::profiler_hud_bytes());
+            json!(0)
+        }
+        "engine_profiler_start" => json!(rt::profiler_start(mask()?)),
+        "engine_profiler_stop" => {
+            rt::profiler_stop();
+            json!(0)
+        }
+        "engine_profiler_set_categories" => {
+            rt::profiler_set_categories(mask()?);
+            json!(0)
+        }
+        "engine_profiler_drain" => {
+            rt::output(rt::profiler_drain_chunks());
+            json!(0)
+        }
+        "engine_profiler_reset_hud" => {
+            rt::profiler_reset_hud();
+            json!(0)
+        }
+        _ => return Err(format!("unknown editor command {name}")),
+    })
+}
+
+#[test]
+fn rejects_unknown_commands_and_bad_arguments() {
+    assert!(dispatch("exec", &[], vec![]).is_err());
+    assert!(dispatch("editor_pick", &[json!("invalid")], vec![]).is_err());
+}

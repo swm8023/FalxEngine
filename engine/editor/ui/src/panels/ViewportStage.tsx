@@ -1,4 +1,5 @@
 import { MotionViewport } from "./MotionPreview";
+import { sendHost } from "@/core/nativeEngine";
 import React, { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "@/core/editorStore";
@@ -133,7 +134,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
         </div>
         <div className="tabbar-meta">
           {!sceneNavigation && !isMock && activeTab.kind !== "texture" && quality}
-          <span id="frame-stats" className={isMock ? "mock-badge" : "live-badge"}>
+          <span id="frame-stats" title={backendLabel} className={isMock ? "mock-badge" : "live-badge"}>
             {backendLabel}
           </span>
         </div>
@@ -156,7 +157,11 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
             data-render-scale={renderScale} aria-label="场景视口" />
           {sceneNavigation && bridge && <ViewportOverlay canvasRef={canvasRef} bridge={bridge} />}
           <div id="loading" className="loading-overlay" role="status" hidden={ready && !bootError}>
-            {bootError ? `初始化失败: ${bootError}` : "正在初始化 WebGPU…"}
+            {bootError ? `初始化失败: ${bootError}` : bridge?.mode === "native" ? "正在加载原生视口…" : "正在初始化 WebGPU…"}
+            {bootError && bridge?.mode === "native" && <>
+              <button className="btn" onClick={() => location.reload()}>重试</button>
+              {!snapshot.dirty && <button className="btn" onClick={() => sendHost("cancel")}>返回连接页</button>}
+            </>}
           </div>
 
           <div className="vp-hud-tl">

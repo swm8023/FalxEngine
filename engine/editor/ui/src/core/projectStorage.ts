@@ -64,7 +64,15 @@ async function decodeStreamBytes(bytes: Uint8Array, signal: AbortSignal): Promis
   return mod.getSharedZstdPool().decode(bytes, signal);
 }
 
-export interface WasmEngineHandle {
+export interface RuntimeHandle {
+  platform?: "pc" | "web";
+  projectId?: string;
+  attached?: boolean;
+  resume?: string[];
+  fetchPc?: (uid: string, signal: AbortSignal) => Promise<Uint8Array>;
+  begin?: () => void;
+  pick?: (x: number, y: number, aspect: number) => Promise<number>;
+  applyCooked?: (uid: string, data: Uint8Array, signal: AbortSignal) => Promise<string[]>;
   camera: () => { eye: [number, number, number]; lookAt: [number, number, number] };
   exports: Record<string, (...args: unknown[]) => unknown>;
   call: (name: string, ...args: unknown[]) => number;
@@ -82,6 +90,8 @@ export interface WasmEngineHandle {
 }
 
 export interface BootstrapResponse {
+  project_id?: string;
+  file_hashes?: Record<string, string>;
   name: string;
   engine_version: string;
   entry_scene: string;
@@ -92,6 +102,7 @@ export interface BootstrapResponse {
 }
 
 interface SaveFilesResponse {
+  file_hashes?: Record<string, string>;
   ok: boolean;
   invalidated_uids: string[];
   registry: unknown;
@@ -100,11 +111,13 @@ interface SaveFilesResponse {
 interface ImportAssetResponse {
   uid: string;
   record: { meta_file?: string | null };
+  meta_hash?: string;
   meta_text?: string | null;
   registry: unknown;
 }
 
 interface MoveAssetResponse {
+  file_hashes?: Record<string, string>;
   uid: string;
   package_path: string;
   registry: unknown;
@@ -112,6 +125,7 @@ interface MoveAssetResponse {
 }
 
 interface DeleteAssetResponse {
+  file_hashes?: Record<string, string>;
   deleted: boolean;
   referencers: string[];
   registry?: unknown;
@@ -119,6 +133,7 @@ interface DeleteAssetResponse {
 }
 
 interface ExtractSubResponse {
+  file_hashes?: Record<string, string>;
   uid: string;
   registry: unknown;
   files: Record<string, string>;
@@ -166,6 +181,22 @@ export class ProjectClient {
   readOnly = false;
   progress: StreamProgress = { ...EMPTY_STREAM_PROGRESS };
 
+  private get platform() { return this.engine.platform ?? "web"; }
+  private hashes?: Record<string, string>;
+  private get hashKey() { return "falx.base." + this.engine.projectId; }
+  private track(data: BootstrapResponse, resume = false) {
+    if (!this.engine.projectId) return;
+    if (data.project_id !== this.engine.projectId || !data.file_hashes) throw new Error("工程身份或版本不匹配，请重新连接");
+    const previous = resume && sessionStorage.getItem(this.hashKey);
+    this.hashes = previous ? JSON.parse(previous) : data.file_hashes;
+    sessionStorage.setItem(this.hashKey, JSON.stringify(this.hashes));
+  }
+  private acknowledge(saved: Pick<SaveFilesResponse, "file_hashes">, deleted: string[] = []) {
+    if (!this.hashes) return;
+    Object.assign(this.hashes, saved.file_hashes);
+    deleted.forEach((path) => delete this.hashes![path]);
+    sessionStorage.setItem(this.hashKey, JSON.stringify(this.hashes));
+  }
   private queue: StreamRequest[] = [];
   private requests = new Map<string, StreamRequest>();
   private loadedSet = new Set<string>();
@@ -177,7 +208,7 @@ export class ProjectClient {
   private lastReportedSettled = true;
 
   constructor(
-    private readonly engine: WasmEngineHandle,
+    private readonly engine: RuntimeHandle,
     private readonly canvas: HTMLCanvasElement,
     private readonly onProgress: (p: StreamProgress) => void,
     private readonly onLog: (msg: string, level: "info" | "warn" | "error") => void
@@ -304,8 +335,8 @@ export class ProjectClient {
   private enqueueUids(uids: string[]): void {
     if (!uids.length || this.disposed) return;
     for (const uid of uids) {
-      if (!uid || this.loadedSet.has(uid) || this.requests.has(`web/${uid}`)) continue;
-      void this.request(uid, "web", kindPriority(this.kindByUid.get(uid))).catch((err) => {
+      if (!uid || this.loadedSet.has(uid) || this.requests.has(`${this.platform}/${uid}`)) continue;
+      void this.request(uid, this.platform, kindPriority(this.kindByUid.get(uid))).catch((err) => {
         if (err.name !== "AbortError") this.onLog(`异步加载资产 ${uid} 失败: ${err.message}`, "warn");
       });
     }
@@ -324,27 +355,38 @@ export class ProjectClient {
   private async fetchOne(req: StreamRequest): Promise<void> {
     const { uid, platform, controller: { signal } } = req;
     try {
-      const resp = await fetch(`/.falx/cache/${platform}/${encodeURIComponent(uid)}.fcook`, {
-        credentials: "same-origin",
-        cache: "no-store",
-        signal,
-      });
-      if (!resp.ok) {
-        const text = await resp.text().catch(() => `HTTP ${resp.status}`);
-        throw new Error(`HTTP ${resp.status}: ${text}`);
+      let rawBytes: Uint8Array;
+      if (platform === "pc" && this.engine.fetchPc) {
+        rawBytes = await this.engine.fetchPc(uid, signal);
+      } else {
+        const resp = await fetch(`/.falx/cache/${platform}/${encodeURIComponent(uid)}.fcook`, {
+          credentials: "same-origin",
+          cache: "no-store",
+          signal,
+        });
+        if (!resp.ok) {
+          const text = await resp.text().catch(() => `HTTP ${resp.status}`);
+          throw new Error(`HTTP ${resp.status}: ${text}`);
+        }
+        rawBytes = new Uint8Array(await resp.arrayBuffer());
       }
-      const rawBytes = new Uint8Array(await resp.arrayBuffer());
       if (signal.aborted) return;
       const bytes = await decodeStreamBytes(rawBytes, signal);
       if (signal.aborted) return;
-      if (platform === "web") {
+      if (platform === this.platform) {
         if (req.retainPreview) {
           this.engine.call("editor_cache_texture_variant", uid, platform, bytes);
         }
         if (!req.retainPreview || !this.loadedSet.has(uid)) {
-          this.engine.input(bytes);
-          this.engine.call("editor_apply_cooked_asset", uid);
-          const nextDeps = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+          let nextDeps: string[];
+          if (this.engine.applyCooked) {
+            nextDeps = await this.engine.applyCooked(uid, bytes, signal);
+            if (signal.aborted) return;
+          } else {
+            this.engine.input(bytes);
+            this.engine.call("editor_apply_cooked_asset", uid);
+            nextDeps = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
+          }
           this.loadedSet.add(uid);
           this.failedSet.delete(uid);
           this.enqueueUids(nextDeps);
@@ -355,7 +397,7 @@ export class ProjectClient {
       req.resolve();
     } catch (err) {
       if (signal.aborted) return;
-      if (platform === "web") this.failedSet.add(uid);
+      if (platform === this.platform) this.failedSet.add(uid);
       req.reject(err);
     } finally {
       if (!signal.aborted) {
@@ -368,7 +410,7 @@ export class ProjectClient {
   async loadPreviewAsset(uid: string): Promise<void> {
     if (this.loadedSet.has(uid)) return;
     if (this.disposed) throw new Error("工程已关闭");
-    const ready = this.request(uid, "web", 0);
+    const ready = this.request(uid, this.platform, 0);
     this.queue.sort((a, b) => a.priority - b.priority);
     this.pump();
     return ready;
@@ -398,10 +440,17 @@ export class ProjectClient {
       }
       data = (await resp.json()) as BootstrapResponse;
     }
+    this.track(data, this.engine.attached);
     this.label = data.project_label || `后端工程 · ${data.name}`;
     this.readOnly = Boolean(data.read_only);
     this.cancelStream();
 
+    if (this.engine.attached) {
+      this.refreshKindMap();
+      this.enqueueUids(this.engine.resume ?? []);
+      this.drainPendingDeps();
+      return data;
+    }
     this.engine.input(JSON.stringify({ registry: data.registry, files: data.files }));
     this.engine.call("editor_open_bootstrap");
     const pending = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
@@ -420,6 +469,7 @@ export class ProjectClient {
       throw new Error((await resp.text()) || `重新扫描工程失败 (HTTP ${resp.status})`);
     }
     const data = (await resp.json()) as BootstrapResponse;
+    this.track(data);
     this.label = data.project_label || `后端工程 · ${data.name}`;
     this.readOnly = Boolean(data.read_only);
     this.cancelStream();
@@ -453,16 +503,19 @@ export class ProjectClient {
       method: "PUT",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ writes, deletes: pendingDeletes }),
+      body: JSON.stringify({ writes, deletes: pendingDeletes, project_id: this.engine.projectId, base_hashes: this.hashes }),
     });
     if (!resp.ok) {
       throw new Error((await resp.text()) || `保存失败 (HTTP ${resp.status})`);
     }
     const saved = (await resp.json()) as SaveFilesResponse;
+    this.acknowledge(saved, pendingDeletes);
     this.engine.input(
       JSON.stringify({
         registry: saved.registry,
-        acknowledge_save: true,
+        acknowledge_save: !saved.file_hashes,
+        committed_hashes: saved.file_hashes,
+        committed_deletes: pendingDeletes,
         invalidated_uids: saved.invalidated_uids || [],
       })
     );
@@ -482,12 +535,13 @@ export class ProjectClient {
       method: "PUT",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ writes: { [path]: content }, deletes: [] }),
+      body: JSON.stringify({ writes: { [path]: content }, deletes: [], project_id: this.engine.projectId, base_hashes: this.hashes }),
     });
     if (!resp.ok) {
       throw new Error((await resp.text()) || `写入 .meta 失败 (HTTP ${resp.status})`);
     }
     const saved = (await resp.json()) as SaveFilesResponse;
+    this.acknowledge(saved);
     this.engine.input(
       JSON.stringify({
         registry: saved.registry,
@@ -504,7 +558,7 @@ export class ProjectClient {
     this.invalidate(changed);
     // Keep the actively edited texture in the bounded Texture Editor working buffer too so
     // an intervening render frame releasing scene CPU pixels never triggers a second fetch.
-    void this.request(uid, "web", -1, this.kindByUid.get(uid) === "Texture").catch((err) => {
+    void this.request(uid, this.platform, -1, this.kindByUid.get(uid) === "Texture").catch((err) => {
       if (err.name !== "AbortError") this.onLog(`异步加载资产 ${uid} 失败: ${err.message}`, "warn");
     });
     this.enqueueChanges(changed, pending);
@@ -532,6 +586,7 @@ export class ProjectClient {
     if (data.record?.meta_file && typeof data.meta_text === "string") {
       updatedFiles[data.record.meta_file] = data.meta_text;
       ackFiles.push(data.record.meta_file);
+      if (data.meta_hash) this.acknowledge({ file_hashes: { [data.record.meta_file]: data.meta_hash } });
     }
     this.engine.input(
       JSON.stringify({
@@ -561,6 +616,7 @@ export class ProjectClient {
       throw new Error((await resp.text()) || `移动资产失败 (HTTP ${resp.status})`);
     }
     const data = (await resp.json()) as MoveAssetResponse;
+    this.acknowledge(data);
     this.engine.input(
       JSON.stringify({
         registry: data.registry,
@@ -589,6 +645,7 @@ export class ProjectClient {
       throw new Error((await resp.text()) || `删除资产失败 (HTTP ${resp.status})`);
     }
     const data = (await resp.json()) as DeleteAssetResponse;
+    this.acknowledge(data);
     if (data.deleted && data.registry) {
       this.invalidate([uid]);
       this.engine.input(
@@ -647,6 +704,7 @@ export class ProjectClient {
       throw new Error((await resp.text()) || `提取子资产失败 (HTTP ${resp.status})`);
     }
     const data = (await resp.json()) as ExtractSubResponse;
+    this.acknowledge(data);
     this.engine.input(
       JSON.stringify({
         registry: data.registry,

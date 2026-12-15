@@ -1,4 +1,5 @@
 import React from "react";
+import { isTool, usePanelWindows } from "./PanelWindows";
 import { Icon } from "@/components/Icon";
 import { Splitter } from "@/components/Splitter";
 import { panelRegistry } from "@/core/panelRegistry";
@@ -6,6 +7,38 @@ import { DEFAULT_WORKBENCH_LAYOUT, useWorkbenchStore } from "@/core/workbenchSto
 import { useConsoleStore } from "@/core/consoleStore";
 import { useEditorStore } from "@/core/editorStore";
 import { useStreamProgressStore } from "@/core/streamProgressStore";
+
+import { nativeStatus } from "@/core/nativeEngine";
+
+function NativeConnection() {
+  const [notice, setNotice] = React.useState("");
+  React.useEffect(() => {
+    let cancelled = false;
+    const check = async () => {
+      const host = nativeStatus();
+      if (!host) return;
+      try {
+        const r = await fetch("/api/editor/capabilities", {
+          cache: "no-store", redirect: "error", signal: AbortSignal.timeout(4000),
+        });
+        if (!r.ok) throw new Error();
+        const server = await r.json();
+        if (!cancelled) setNotice(server.project === host.project && server.protocol === host.protocol
+          ? "" : "服务器工程或协议已改变，请重新连接");
+      } catch {
+        if (!cancelled) setNotice("工程服务离线 · 保留本机修改");
+      }
+    };
+    const id = window.setInterval(check, 8000);
+    window.addEventListener("online", check);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+      window.removeEventListener("online", check);
+    };
+  }, []);
+  return notice ? <span className="status-chip" role="alert" style={{ color: "#fbbf24" }}>{notice}</span> : null;
+}
 
 const StreamProgressChip: React.FC = () => {
   const streamProgress = useStreamProgressStore((s) => s.progress);
@@ -33,6 +66,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   thumbnailStatsLabel = "Thumbnails: .falx/thumbnails",
 }) => {
   const wb = useWorkbenchStore();
+  const tools = usePanelWindows();
   const statusMessage = useConsoleStore((s) => s.statusMessage);
   const unreadErrors = useConsoleStore((s) => s.unreadErrors);
   const clearUnreadErrors = useConsoleStore((s) => s.clearUnreadErrors);
@@ -81,7 +115,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
             type="button"
             className="rail-btn"
             title="重置默认工作区布局"
-            onClick={() => wb.resetLayout()}
+            onClick={() => { tools.reset(); wb.resetLayout(); }}
           >
             <Icon name="layout" />
           </button>
@@ -148,17 +182,24 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
                       className={`dock-tab${wb.bottomPanel === p.id ? " active" : ""}`}
                       data-dock={p.id}
                       onClick={() => {
+                        if (tools.focus(p.id)) return;
                         wb.setBottomPanel(p.id);
                         if (p.id === "console") clearUnreadErrors();
                       }}
                     >
                       <Icon name={p.icon} size="sm" />
-                      <span>{p.title}</span>
+                      <span>{p.title}{tools.get(p.id) ? " ↗" : ""}</span>
                       {badge !== null && badge !== undefined && <span className="err-pill">{badge}</span>}
                     </button>
                   );
                 })}
                 <div className="panel-header-spacer" />
+                {showBottom && isTool(activeBottom?.id) && (
+                  <button id="btn-bottom-popout" type="button" className="btn ghost xs"
+                    title={`弹出 ${activeBottom.title}`} onClick={() => tools.pop(activeBottom.id, activeBottom.title)}>
+                    ↗ 弹出
+                  </button>
+                )}
                 <button
                   id="btn-bottom-max"
                   type="button"
@@ -180,7 +221,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
               </div>
               {showBottom && BottomComp && (
                 <div className="dock-body">
-                  <BottomComp />
+                  {isTool(activeBottom.id) ? <div className="dock-body" ref={tools.bottomRef} /> : <BottomComp />}
                 </div>
               )}
             </section>
@@ -206,7 +247,8 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
           className={`dock-panel${showRight ? "" : " collapsed"}`}
           style={{ width: wb.rightWidth }}
         >
-          {showRight && RightComp && <RightComp />}
+          {showRight && RightComp && (activeRight.id === "profiler-details"
+            ? <div className="dock-body" ref={tools.rightRef} /> : <RightComp />)}
         </aside>
 
         {/* Right Tool Rail */}
@@ -219,7 +261,10 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
               data-region="right"
               data-panel={p.id}
               title={`${p.title} (点击切换/收起)`}
-              onClick={() => wb.toggleRailPanel("right", p.id)}
+              onClick={() => {
+                if (p.id === "profiler-details" && tools.focus("profiler")) return;
+                wb.toggleRailPanel("right", p.id);
+              }}
             >
               <Icon name={p.icon} size="lg" />
             </button>
@@ -227,11 +272,13 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         </nav>
       </div>
 
+      {tools.views}
       <footer className="status-bar">
         <span id="status" className="status-msg">
           {statusMessage}
         </span>
         <span className="status-spacer" />
+        {mode === "native" && <NativeConnection />}
         <StreamProgressChip />
         {isReadOnly && (
           <>

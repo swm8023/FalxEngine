@@ -3,7 +3,7 @@ import { persist } from "zustand/middleware";
 import { useEditorStore } from "./editorStore";
 import { useConsoleStore } from "./consoleStore";
 import { useViewportTools } from "./viewportTools";
-import type { WasmEngineHandle } from "./projectStorage";
+import type { RuntimeHandle } from "./projectStorage";
 
 export const speeds = [0.25, 0.5, 1, 2, 4, 8, 16];
 export const defaults = { speed: 2, sensitivity: 1, smoothing: 0, acceleration: 0, invert: false };
@@ -37,7 +37,7 @@ function shift(pose: Pose, delta: Vec): Pose {
 
 // One canvas hosts several worlds. Asset previews retain orbit controls;
 // only the scene accepts fly keys and writes the transient editor camera.
-export function attachNavigation(canvas: HTMLCanvasElement, engine: WasmEngineHandle) {
+export function attachNavigation(canvas: HTMLCanvasElement, engine: RuntimeHandle) {
   const abort = new AbortController();
   const { signal } = abort;
   const keys = new Set<string>();

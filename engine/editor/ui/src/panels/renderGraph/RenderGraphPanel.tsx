@@ -24,6 +24,7 @@ export const RenderGraphPanel: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState("");
   const [errorText, setErrorText] = useState<string | null>(null);
 
+  const pending = React.useRef<number[]>([]);
   const pullSnapshot = useCallback(() => {
     if (!bridge || !ready) return;
     try {
@@ -45,8 +46,8 @@ export const RenderGraphPanel: React.FC = () => {
       setErrorText(null);
       // In mock mode the snapshot is ready immediately; in Wasm mode it lands after the next rAF tick.
       pullSnapshot();
-      window.setTimeout(pullSnapshot, 80);
-      window.setTimeout(pullSnapshot, 260);
+      pending.current.forEach(clearTimeout);
+      pending.current = [80, 260].map((delay) => window.setTimeout(pullSnapshot, delay));
     } catch (err) {
       setErrorText((err as Error).message || String(err));
     }
@@ -91,6 +92,7 @@ export const RenderGraphPanel: React.FC = () => {
   // Restore zero runtime overhead when panel unmounts.
   useEffect(() => {
     return () => {
+      pending.current.forEach(clearTimeout);
       try {
         bridge?.setRenderGraphCaptureMode(RgCaptureMode.Off);
       } catch {}

@@ -328,6 +328,10 @@ pub struct RecordedDepth {
 
 #[doc(hidden)]
 pub enum RenderCommand {
+    #[cfg(feature = "native-editor")]
+    BeginGroup(String),
+    #[cfg(feature = "native-editor")]
+    EndGroup,
     Pipeline(GraphicsPipeline),
     Binding(u32, Bindings, Vec<u32>),
     VertexBuffer(u32, Buffer, Range<u64>),
@@ -546,6 +550,14 @@ struct RenderState {
 pub struct RenderPass<'a>(&'a mut Vec<RenderCommand>, &'a mut RenderState);
 
 impl RenderPass<'_> {
+    #[cfg(feature = "native-editor")]
+    pub(crate) fn begin_group(&mut self, name: String) {
+        self.0.push(RenderCommand::BeginGroup(name));
+    }
+    #[cfg(feature = "native-editor")]
+    pub(crate) fn end_group(&mut self) {
+        self.0.push(RenderCommand::EndGroup);
+    }
     pub fn reborrow(&mut self) -> RenderPass<'_> {
         RenderPass(self.0, self.1)
     }

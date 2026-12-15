@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Falx Editor · 连接工程</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#101319; color:#e1e7f0; font:14px 'Segoe UI','Microsoft YaHei',sans-serif; display:grid; min-height:100vh; place-items:center }
+main { width:min(440px,92vw); padding:28px; background:#1a1e26; border:1px solid #303846; border-radius:12px }
+h1 { font-size:22px; margin:0 0 26px }
+label { display:block; color:#abb7c9; margin:18px 0 7px }
+input,select,button { font:inherit; width:100%; background:#101319; color:inherit; border:1px solid #394356; border-radius:6px; padding:10px }
+button { background:#2969ca; font-weight:600; cursor:pointer; margin-top:18px }
+button:disabled { opacity:.6 }
+#forget { background:none; font-size:12px; margin:0; border:none; color:#9ab2d4 }
+#status { color:#eeb87c; overflow-wrap:anywhere; line-height:1.6 }
+small { display:block; line-height:1.6; color:#8994a7 }
+</style>
+<main>
+<h1>Falx Editor</h1>
+<form id="connect">
+<label for="addr">内部工程服务器</label>
+<input id="addr" required list="history" placeholder="192.168.1.100:8810" spellcheck="false">
+<datalist id="history"></datalist>
+<label for="backend">本机图形后端</label>
+<select id="backend"><option value="dx12">DirectX 12</option><option value="vulkan">Vulkan</option></select>
+<p id="status" role="status"></p>
+<small>仅连接受信任的内网 IP。HTTP 未加密，省略端口时使用 8810。切换后端需重启编辑器。</small>
+<button id="submit" disabled>连接工程</button>
+<button id="forget" type="button">清除信任记录</button>
+</form>
+</main>
+<script>
+const host = chrome.webview;
+const el = id => document.getElementById(id);
+const say = text => el("status").textContent = text;
+const send = (op, props={}) => host.postMessage({op,...props});
+function recentServers() {
+  try {
+    const list = JSON.parse(localStorage.getItem("recent") || "[]");
+    if (Array.isArray(list)) return list.filter(entry =>
+      typeof entry?.address === "string" && ["dx12", "vulkan"].includes(entry.target)
+    ).slice(0, 8);
+  } catch {}
+  return [];
+}
+const saved = recentServers();
+el("addr").value = saved[0]?.address || "127.0.0.1:8810";
+el("backend").value = saved[0]?.target || "dx12";
+for (const entry of saved) el("history").append(new Option(entry.address));
+el("forget").onclick = () => {
+  for (const k of Object.keys(localStorage)) if (k.startsWith("builder:")) localStorage.removeItem(k);
+  say("已清除信任记录。");
+};
+el("connect").onsubmit = e => {
+  e.preventDefault();
+  el("submit").disabled = true;
+  say("正在检查工程和构建版本…");
+  send("probe", {address:el("addr").value,target:el("backend").value});
+};
+host.addEventListener("message", ({data:m})=>{
+  if (m.op === "preference" || m.op === "rollback") {
+    let ok=false;
+    try { localStorage.setItem("renderdoc",String(m.enabled)); ok=true; } catch {}
+    if (m.op === "preference") send("preference",{ok});
+  }
+  if (m.op === "boot") {
+    try {
+      if (typeof m.preference === "boolean") localStorage.setItem("renderdoc", String(m.preference));
+      send("started", {enabled:localStorage.getItem("renderdoc")==="true"});
+    } catch { say("无法保存本机偏好，请检查 WebView2 用户目录。"); }
+  }
+  if (m.op === "ready") {
+    say(m.error || "");
+    el("submit").disabled = false;
+  }
+  if (m.op === "proof") {
+    el("submit").disabled = false;
+    const key = "builder:"+m.origin;
+    const pin = localStorage.getItem(key);
+    if (pin && pin !== m.key) return say("构建密钥已更改，请先核实服务器，再清除信任记录。");
+    if (!pin && !confirm("信任内部工程服务器 "+m.origin+" 并运行它提供的编辑器和 GPU 程序？\n请通过独立渠道核对构建公钥\n"+m.key+"\nHTTP 不提供传输保护。")) return say("已取消连接。");
+    localStorage.setItem(key,m.key);
+    el("submit").disabled = true;
+    say("正在初始化本机设备…");
+    send("connect");
+  }
+  if (m.op === "connected") {
+    const address=m.origin.slice(7);
+    try {
+      localStorage.setItem("recent",JSON.stringify([{address,target:m.target},...saved.filter(x=>x.address!==address)].slice(0,8)));
+    } catch {}
+    send("open");
+  }
+});
+send("init");
+</script>
+</html>
