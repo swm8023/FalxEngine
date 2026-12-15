@@ -14,9 +14,9 @@
 - Modify: `engine/tools/resource-build/import_gltf.rs`, `engine/tools/resource-build/cook.rs`, `engine/runtime/fileloader/cooked.rs`, `engine/runtime/lib.rs`
 - Create: `engine/runtime/rig.rs`
 **Acceptance:** 索引绑定与分片读取正确，重名、插值、根位移和刚性挂件按源层级求解。
-- [ ] **Step 1:** 检查原有摘要和全量解码，运行 Pioneer 及已知姿态测试，确认原路径缺失数据。
-- [ ] **Step 2:** 按片段读取，保留蒙皮与场景数据，计算节点和关节矩阵。运行 `cargo test -p falx-runtime -p falx-build` 验证插值、错误及旧资产。
-- [ ] Git checkpoint via git-workflow for model and motion data.
+- [x] **Step 1:** 检查原有摘要和全量解码，运行 Pioneer 及已知姿态测试，确认原路径缺失数据。
+- [x] **Step 2:** 按片段读取，保留蒙皮与场景数据，计算节点和关节矩阵。运行 `cargo test -p falx-runtime -p falx-build` 验证插值、错误及旧资产。
+- [x] Git checkpoint via git-workflow for model and motion data.
 
 ### Task 2: GPU deformation
 **Files:**

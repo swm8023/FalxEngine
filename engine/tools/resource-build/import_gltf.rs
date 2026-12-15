@@ -53,7 +53,7 @@ pub struct ImportedGltf {
     pub meshes: Vec<ImportedGltfMesh>,
     pub materials: Vec<ImportedGltfMaterial>,
     pub images: Vec<ImportedGltfImage>,
-    pub animations: Vec<AnimationClipAsset>,
+    pub animation_names: Vec<String>,
     pub nodes: Vec<ImportedGltfNode>,
 }
 
@@ -342,6 +342,7 @@ pub fn import_gltf(
             }
 
             let mesh = MeshAsset {
+                binding: None,
                 vertices: all_verts,
                 indices: all_indices,
                 submeshes,
@@ -387,94 +388,25 @@ pub fn import_gltf(
         }
     }
 
-    // Load TRS node animations
-    let mut animations = Vec::new();
-    let mut clip_info = Vec::new();
-    if let Some(anim_arr) = json["animations"].as_array() {
-        for (ai, anim) in anim_arr.iter().enumerate() {
-            let name = sanitize_sub_name(
-                anim["name"].as_str().unwrap_or(&format!("anim_{ai}")),
-                &format!("anim_{ai}"),
-            );
-            let samplers = anim["samplers"].as_array().cloned().unwrap_or_default();
-            let channels = anim["channels"].as_array().cloned().unwrap_or_default();
-            let mut tracks = Vec::new();
-            let mut duration = 0.0_f32;
-            for ch in &channels {
-                let Some(sampler_idx) = ch["sampler"].as_u64().map(|v| v as usize) else {
-                    continue;
-                };
-                let Some(target_node_idx) = ch["target"]["node"].as_u64().map(|v| v as usize)
-                else {
-                    continue;
-                };
-                let Some(path) = ch["target"]["path"].as_str() else {
-                    continue;
-                };
-                let Some(sampler) = samplers.get(sampler_idx) else {
-                    continue;
-                };
-                let Some(in_acc) = sampler["input"].as_u64().map(|v| v as usize) else {
-                    continue;
-                };
-                let Some(out_acc) = sampler["output"].as_u64().map(|v| v as usize) else {
-                    continue;
-                };
-                let times = read_f32_accessor(&buffers, &views, &accessors, in_acc)?;
-                if let Some(&max_t) = times.last() {
-                    duration = duration.max(max_t);
-                }
-                let node_name = nodes
-                    .get(target_node_idx)
-                    .map(|n| n.name.clone())
-                    .unwrap_or_else(|| format!("Node_{target_node_idx}"));
-                let (property, values) = match path {
-                    "translation" => {
-                        let v3 = read_vec3_accessor(&buffers, &views, &accessors, out_acc)?;
-                        (
-                            TrackProperty::Translation,
-                            v3.into_iter()
-                                .map(|v| [v[0] * scale, v[1] * scale, v[2] * scale, 0.0])
-                                .collect(),
-                        )
-                    }
-                    "rotation" => {
-                        let v4 = read_vec4_accessor(&buffers, &views, &accessors, out_acc)?;
-                        (TrackProperty::RotationQuat, v4)
-                    }
-                    "scale" => {
-                        let v3 = read_vec3_accessor(&buffers, &views, &accessors, out_acc)?;
-                        (
-                            TrackProperty::Scale,
-                            v3.into_iter().map(|v| [v[0], v[1], v[2], 0.0]).collect(),
-                        )
-                    }
-                    _ => continue,
-                };
-                if !times.is_empty() && times.len() == values.len() {
-                    tracks.push(TransformTrack {
-                        target_node: node_name,
-                        property,
-                        times,
-                        values,
-                    });
+    let (animation_names, clip_info) = catalog(&json, &buffers, &views, &accessors);
+    if !nodes.is_empty() {
+        let built = bindings(&json, &nodes, &meshes, &buffers, &views, &accessors, scale);
+        match built {
+            Ok(bindings) => {
+                for (mesh, binding) in meshes.iter_mut().zip(bindings) {
+                    mesh.mesh.binding = Some(Box::new(binding));
                 }
             }
-            if !tracks.is_empty() {
-                let clip = AnimationClipAsset {
-                    name,
-                    duration,
-                    looping: true,
-                    tracks,
-                };
-                clip.validate()?;
-                clip_info.push(AnimationInfo {
-                    name: anim["name"].as_str().unwrap_or(&clip.name).to_owned(),
-                    duration,
-                    tracks: clip.tracks.len(),
-                    keyframes: clip.tracks.iter().map(|track| track.times.len()).sum(),
-                });
-                animations.push(clip);
+            Err(e) => {
+                for mesh in &mut meshes {
+                    mesh.mesh.binding = Some(Box::new(Binding {
+                        rig: Rig {
+                            diagnostic: Some(e.to_string()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }));
+                }
             }
         }
     }
@@ -483,7 +415,7 @@ pub fn import_gltf(
         info: ModelInfo {
             variants,
             material_version: 1,
-            skins: skin_info(&json, &nodes)?,
+            skins: skin_info(&json, &nodes).unwrap_or_default(),
             texture_types: images
                 .iter()
                 .enumerate()
@@ -514,9 +446,208 @@ pub fn import_gltf(
         meshes,
         materials,
         images,
-        animations,
+        animation_names,
         nodes,
     })
+}
+
+use falx_runtime::rig::{Binding, Interpolation, Node, Rig, Skin, Weights};
+fn motions(json: &Value) -> impl Iterator<Item = (usize, &Value)> {
+    json["animations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, a)| {
+            a["channels"].as_array().into_iter().flatten().any(|c| {
+                matches!(
+                    c["target"]["path"].as_str(),
+                    Some("translation" | "rotation" | "scale")
+                )
+            })
+        })
+}
+fn clip_name(i: usize, a: &Value) -> String {
+    let fallback = format!("anim_{i}");
+    sanitize_sub_name(a["name"].as_str().unwrap_or(&fallback), &fallback)
+}
+// Read only the accessor metadata (and a single timestamp when max is absent).
+fn catalog(
+    json: &Value,
+    buffers: &[Vec<u8>],
+    views: &[Value],
+    accessors: &[Value],
+) -> (Vec<String>, Vec<AnimationInfo>) {
+    motions(json)
+        .map(|(i, a)| {
+            let name = clip_name(i, a);
+            let mut info = AnimationInfo {
+                name: a["name"].as_str().unwrap_or(&name).into(),
+                duration: 0.,
+                tracks: 0,
+                keyframes: 0,
+            };
+            for c in a["channels"].as_array().into_iter().flatten() {
+                if !matches!(
+                    c["target"]["path"].as_str(),
+                    Some("translation" | "rotation" | "scale")
+                ) {
+                    continue;
+                }
+                let Some(s) = c["sampler"]
+                    .as_u64()
+                    .and_then(|i| a["samplers"].get(i as usize))
+                else {
+                    continue;
+                };
+                let Some(idx) = s["input"].as_u64().map(|i| i as usize) else {
+                    continue;
+                };
+                let Some(acc) = accessors.get(idx) else {
+                    continue;
+                };
+                info.tracks += 1;
+                info.keyframes += acc["count"].as_u64().unwrap_or(0) as usize;
+                let last = acc["max"][0].as_f64().map(|x| x as f32).or_else(|| {
+                    let (data, n, stride, _) =
+                        accessor_slice(buffers, views, accessors, idx).ok()?;
+                    let offset = n.checked_sub(1)?.checked_mul(stride.max(4))?;
+                    Some(f32::from_le_bytes(
+                        data.get(offset..)?.get(..4)?.try_into().ok()?,
+                    ))
+                });
+                if let Some(x) = last.filter(|x| x.is_finite()) {
+                    info.duration = info.duration.max(x);
+                }
+            }
+            (name, info)
+        })
+        .unzip()
+}
+#[cfg(test)]
+thread_local! {static CURVES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
+pub(crate) fn import_clip(
+    source_path: &str,
+    bytes: &[u8],
+    scale: f32,
+    index: usize,
+    resolve_external: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<AnimationClipAsset> {
+    let (json, glb_bin) = if bytes.len() >= 12 && &bytes[0..4] == b"glTF" {
+        parse_glb(bytes)?
+    } else {
+        let v: Value = serde_json::from_slice(bytes)
+            .map_err(|e| Error(format!("{source_path}: invalid glTF JSON: {e}")))?;
+        (v, None)
+    };
+
+    let parent_dir = source_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+
+    let buffers = load_buffers(&json, glb_bin.as_deref(), parent_dir, resolve_external)?;
+    let views = json["bufferViews"].as_array().cloned().unwrap_or_default();
+    let accessors = json["accessors"].as_array().cloned().unwrap_or_default();
+
+    let (ai, anim) = motions(&json)
+        .nth(index)
+        .ok_or_else(|| Error("missing animation".into()))?;
+    let name = clip_name(ai, anim);
+    let nodes = json["nodes"]
+        .as_array()
+        .ok_or_else(|| Error("missing animation nodes".into()))?;
+    let samplers = anim["samplers"].as_array().cloned().unwrap_or_default();
+    let channels = anim["channels"].as_array().cloned().unwrap_or_default();
+    let mut tracks = Vec::new();
+    let mut duration = 0.0_f32;
+    for ch in &channels {
+        let Some(sampler_idx) = ch["sampler"].as_u64().map(|v| v as usize) else {
+            continue;
+        };
+        let Some(target_node_idx) = ch["target"]["node"].as_u64().map(|v| v as usize) else {
+            continue;
+        };
+        let Some(path) = ch["target"]["path"].as_str() else {
+            continue;
+        };
+        let Some(sampler) = samplers.get(sampler_idx) else {
+            continue;
+        };
+        let Some(in_acc) = sampler["input"].as_u64().map(|v| v as usize) else {
+            continue;
+        };
+        let Some(out_acc) = sampler["output"].as_u64().map(|v| v as usize) else {
+            continue;
+        };
+        if !matches!(path, "translation" | "rotation" | "scale") {
+            continue;
+        }
+        ensure(
+            accessors.get(in_acc).is_some_and(|v| v["type"] == "SCALAR")
+                && accessors
+                    .get(out_acc)
+                    .is_some_and(|v| v["type"] == if path == "rotation" { "VEC4" } else { "VEC3" }),
+            "invalid track accessor",
+        )?;
+        #[cfg(test)]
+        CURVES.with(|v| v.set(v.get() + 1));
+        let times = read_f32_accessor(&buffers, &views, &accessors, in_acc)?;
+        if let Some(&max_t) = times.last() {
+            duration = duration.max(max_t);
+        }
+        let node_name = nodes
+            .get(target_node_idx)
+            .and_then(|n| n["name"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Node_{target_node_idx}"));
+        let (property, values) = match path {
+            "translation" => {
+                let v3 = read_vec3_accessor(&buffers, &views, &accessors, out_acc)?;
+                (
+                    TrackProperty::Translation,
+                    v3.into_iter()
+                        .map(|v| [v[0] * scale, v[1] * scale, v[2] * scale, 0.0])
+                        .collect(),
+                )
+            }
+            "rotation" => {
+                let v4 = read_vec4_accessor(&buffers, &views, &accessors, out_acc)?;
+                (TrackProperty::RotationQuat, v4)
+            }
+            "scale" => {
+                let v3 = read_vec3_accessor(&buffers, &views, &accessors, out_acc)?;
+                (
+                    TrackProperty::Scale,
+                    v3.into_iter().map(|v| [v[0], v[1], v[2], 0.0]).collect(),
+                )
+            }
+            _ => continue,
+        };
+        let interpolation = match sampler["interpolation"].as_str().unwrap_or("LINEAR") {
+            "LINEAR" => Interpolation::Linear,
+            "STEP" => Interpolation::Step,
+            "CUBICSPLINE" => Interpolation::Cubic,
+            _ => return Err(Error("invalid interpolation".into())),
+        };
+        ensure(target_node_idx < nodes.len(), "invalid animation node")?;
+        {
+            tracks.push(TransformTrack {
+                node_index: Some(target_node_idx as u32),
+                interpolation,
+                target_node: node_name,
+                property,
+                times,
+                values,
+            });
+        }
+    }
+    ensure(!tracks.is_empty(), "no valid TRS tracks")?;
+    let clip = AnimationClipAsset {
+        name,
+        duration,
+        looping: true,
+        tracks,
+    };
+    clip.validate()?;
+    Ok(clip)
 }
 
 fn skin_info(json: &Value, nodes: &[ImportedGltfNode]) -> Result<Vec<SkinInfo>> {
@@ -935,10 +1066,10 @@ fn read_node_transform(node: &Value, scale_factor: f32) -> Transform {
         let cols: [f32; 16] = std::array::from_fn(|i| m[i].as_f64().unwrap_or(0.0) as f32);
         let mat = Mat4::from_cols_array(&cols);
         let (s, q, t) = mat.to_scale_rotation_translation();
-        let (rx, ry, rz) = q.to_euler(glam::EulerRot::ZYX);
+        let (rz, ry, rx) = q.to_euler(glam::EulerRot::ZYX);
         return Transform {
             translation: (t * scale_factor).to_array(),
-            rotation: [rz, ry, rx],
+            rotation: [rx, ry, rz],
             scale: s.to_array(),
         };
     }
@@ -1165,6 +1296,7 @@ pub fn builtin_sphere_mesh(rings: u32, sectors: u32) -> MeshAsset {
         })
         .collect();
     MeshAsset {
+        binding: None,
         vertices,
         indices: indices.clone(),
         submeshes: vec![SubMesh {
@@ -1215,6 +1347,7 @@ fn build_quad_mesh(
         })
         .collect();
     MeshAsset {
+        binding: None,
         vertices,
         indices: indices.clone(),
         submeshes: vec![SubMesh {
@@ -1608,4 +1741,244 @@ mod tests {
         acc[0]["normalized"] = json!(false);
         assert!(read_vec2_accessor(&buffers, &views, &acc, 0).is_err());
     }
+}
+
+#[test]
+fn pioneer_rig() {
+    let Ok(path) = std::env::var("FALX_PIONEER") else {
+        return;
+    };
+    let data = std::fs::read(path).unwrap();
+    let model = import_gltf("Pioneer.glb", &data, 1., true, &|_| None).unwrap();
+    assert_eq!(model.info.animations.len(), 187);
+    assert_eq!(
+        model
+            .info
+            .animations
+            .iter()
+            .filter(|c| c.name.to_lowercase().contains("walk"))
+            .count(),
+        64
+    );
+    assert_eq!(model.meshes.len(), 4);
+    assert_eq!(model.animation_names.len(), 187);
+    assert_eq!(CURVES.with(|v| v.get()), 0);
+    let mesh = &model.meshes[0].mesh;
+    let decoded = MeshAsset::decode(&mesh.encode().unwrap()).unwrap();
+    let binding = decoded.binding.as_ref().unwrap();
+    let rig = &binding.rig;
+    assert_eq!(rig.diagnostic, None);
+    assert_eq!(rig.motion_root(), Some(49));
+    assert_eq!(rig.skins[0].joints.len(), 50);
+    assert_eq!(binding.weights.len(), mesh.vertices.len());
+    for (name, dist) in [("Walk_F", 0.), ("RM_Walk_F", 1.399)] {
+        let id = model
+            .info
+            .animations
+            .iter()
+            .position(|c| c.name == name)
+            .unwrap();
+        let clip = import_clip("Pioneer.glb", &data, 1., id, &|_| None).unwrap();
+        assert_eq!(CURVES.with(|v| v.replace(0)), clip.tracks.len());
+        let clip = AnimationClipAsset::decode(&clip.encode().unwrap()).unwrap();
+        let pose = rig.sample(Some(&clip), clip.duration).unwrap();
+        let start = rig.sample(Some(&clip), 0.).unwrap();
+        assert!((pose.local[49].translation.z - start.local[49].translation.z - dist).abs() < 1e-4);
+        assert_eq!(pose.palette(&rig.skins[0]).len(), 50);
+        for (child, parent) in [(52, 38), (53, 33), (54, 53)] {
+            assert_eq!(rig.nodes[child].parent, Some(parent));
+        }
+    }
+}
+
+fn bindings(
+    json: &Value,
+    source: &[ImportedGltfNode],
+    meshes: &[ImportedGltfMesh],
+    buffers: &[Vec<u8>],
+    views: &[Value],
+    accessors: &[Value],
+    scale: f32,
+) -> Result<Vec<Binding>> {
+    let id = |v: &Value| v.as_u64().map(|x| x as usize);
+    let required = |v: &Value| id(v).ok_or_else(|| Error("missing skin index".into()));
+    let nodes = source
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let t = n.transform;
+            Node {
+                name: n.name.clone(),
+                parent: n.parent,
+                mesh: n.mesh_index,
+                skin: id(&json["nodes"][i]["skin"]),
+                translation: t.translation,
+                scale: t.scale,
+                rotation: Quat::from_euler(
+                    glam::EulerRot::XYZEx,
+                    t.rotation[0],
+                    t.rotation[1],
+                    t.rotation[2],
+                )
+                .to_array(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let roots = if let Some(scenes) = json["scenes"].as_array() {
+        let scene = scenes
+            .get(id(&json["scene"]).unwrap_or(0))
+            .ok_or_else(|| Error("invalid scene".into()))?;
+        scene["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(required)
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| n.parent.is_none().then_some(i))
+            .collect()
+    };
+    let mut skins = vec![];
+    for s in json["skins"].as_array().into_iter().flatten() {
+        let joints = s["joints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(required)
+            .collect::<Result<Vec<_>>>()?;
+        let mut inverse = vec![Mat4::IDENTITY.to_cols_array(); joints.len()];
+        if let Some(idx) = id(&s["inverseBindMatrices"]) {
+            let (data, count, stride, ty) = accessor_slice(buffers, views, accessors, idx)?;
+            ensure(
+                ty == 5126 && count >= joints.len() && accessors[idx]["type"] == "MAT4",
+                "invalid inverse bind accessor",
+            )?;
+            for (i, m) in inverse.iter_mut().enumerate() {
+                let bytes = data
+                    .get(i * stride.max(64)..)
+                    .and_then(|v| v.get(..64))
+                    .ok_or_else(|| Error("missing inverse bind".into()))?;
+                for (k, b) in bytes.chunks_exact(4).enumerate() {
+                    m[k] = f32::from_le_bytes(b.try_into().unwrap());
+                }
+                for t in &mut m[12..15] {
+                    *t *= scale;
+                }
+            }
+        }
+        skins.push(Skin {
+            joints,
+            inverse,
+            skeleton: id(&s["skeleton"]),
+        });
+    }
+    let rig = Rig {
+        nodes,
+        roots,
+        skins,
+        diagnostic: None,
+    };
+    rig.order()?;
+    ensure(
+        rig.nodes
+            .iter()
+            .all(|n| n.mesh.is_none_or(|i| i < meshes.len())),
+        "invalid mesh reference",
+    )?;
+    let mut out = Vec::new();
+    for (mi, m) in meshes.iter().enumerate() {
+        let mut weights = vec![];
+        let mut model = rig.clone();
+        let read = |idx: usize, count: usize, joint: bool| -> Result<Vec<[f32; 4]>> {
+            let (data, n, stride, ty) = accessor_slice(buffers, views, accessors, idx)?;
+            let norm = accessors[idx]["normalized"].as_bool().unwrap_or(false);
+            ensure(
+                n == count
+                    && accessors[idx]["type"] == "VEC4"
+                    && match ty {
+                        5121 | 5123 => norm != joint,
+                        5126 => !joint && !norm,
+                        _ => false,
+                    },
+                "invalid JOINTS or WEIGHTS accessor",
+            )?;
+            let width = match ty {
+                5121 => 1,
+                5123 => 2,
+                _ => 4,
+            };
+            let mut rows = Vec::new();
+            for i in 0..n {
+                let row = data
+                    .get(i * stride.max(width * 4)..)
+                    .and_then(|d| d.get(..width * 4))
+                    .ok_or_else(|| Error("truncated skin data".into()))?;
+                let mut values = [0.; 4];
+                for (dst, b) in values.iter_mut().zip(row.chunks_exact(width)) {
+                    *dst = match width {
+                        1 => b[0] as f32 / if norm { 255. } else { 1. },
+                        2 => {
+                            u16::from_le_bytes(b.try_into().unwrap()) as f32
+                                / if norm { 65535. } else { 1. }
+                        }
+                        _ => f32::from_le_bytes(b.try_into().unwrap()),
+                    };
+                }
+                rows.push(values);
+            }
+            Ok(rows)
+        };
+        if let Some(limit) = rig
+            .nodes
+            .iter()
+            .filter(|n| n.mesh == Some(mi))
+            .filter_map(|n| n.skin)
+            .map(|i| rig.skins[i].joints.len())
+            .min()
+        {
+            let result = (|| -> Result<()> {
+                for p in json["meshes"][mi]["primitives"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let a = &p["attributes"];
+                    let count = required(&accessors[required(&a["POSITION"])?]["count"])?;
+                    ensure(
+                        a["JOINTS_1"].is_null(),
+                        "more than four influences per vertex",
+                    )?;
+                    let js = read(required(&a["JOINTS_0"])?, count, true)?;
+                    let ws = read(required(&a["WEIGHTS_0"])?, count, false)?;
+                    for (j, w) in js.into_iter().zip(ws) {
+                        let sum = w.iter().sum::<f32>();
+                        ensure(
+                            j.iter().all(|&i| (i as usize) < limit)
+                                && w.iter().all(|&x| x >= 0.)
+                                && sum.is_finite()
+                                && sum > 0.,
+                            "invalid joints or weights",
+                        )?;
+                        weights.push(Weights {
+                            joints: j.map(|x| x as u32),
+                            weights: w.map(|x| x / sum),
+                        });
+                    }
+                }
+                ensure(weights.len() == m.mesh.vertices.len(), "missing skin data")
+            })();
+            if let Err(e) = result {
+                model.diagnostic = Some(e.to_string());
+                weights.clear();
+            }
+        }
+        out.push(Binding {
+            rig: model,
+            weights,
+        });
+    }
+    Ok(out)
 }

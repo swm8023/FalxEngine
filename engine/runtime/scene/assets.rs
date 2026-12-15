@@ -329,6 +329,7 @@ fn fallback_quad_mesh(
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
     MeshAsset {
+        binding: None,
         vertices,
         indices: indices.clone(),
         submeshes: vec![SubMesh {
@@ -461,6 +462,7 @@ pub fn fallback_sphere_mesh() -> MeshAsset {
         }
     }
     MeshAsset {
+        binding: None,
         vertices,
         indices: indices.clone(),
         submeshes: vec![SubMesh {
