@@ -8,6 +8,38 @@ import { useConsoleStore } from "@/core/consoleStore";
 import { useEditorStore } from "@/core/editorStore";
 import { useStreamProgressStore } from "@/core/streamProgressStore";
 
+import { nativeStatus } from "@/core/nativeEngine";
+
+function NativeConnection() {
+  const [notice, setNotice] = React.useState("");
+  React.useEffect(() => {
+    let cancelled = false;
+    const check = async () => {
+      const host = nativeStatus();
+      if (!host) return;
+      try {
+        const r = await fetch("/api/editor/capabilities", {
+          cache: "no-store", redirect: "error", signal: AbortSignal.timeout(4000),
+        });
+        if (!r.ok) throw new Error();
+        const server = await r.json();
+        if (!cancelled) setNotice(server.project === host.project && server.protocol === host.protocol
+          ? "" : "服务器工程或协议已改变，请重新连接");
+      } catch {
+        if (!cancelled) setNotice("工程服务离线 · 保留本机修改");
+      }
+    };
+    const id = window.setInterval(check, 8000);
+    window.addEventListener("online", check);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+      window.removeEventListener("online", check);
+    };
+  }, []);
+  return notice ? <span className="status-chip" role="alert" style={{ color: "#fbbf24" }}>{notice}</span> : null;
+}
+
 const StreamProgressChip: React.FC = () => {
   const streamProgress = useStreamProgressStore((s) => s.progress);
   const streamTotal = streamProgress.loaded + streamProgress.queued + streamProgress.loading;
@@ -246,6 +278,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
           {statusMessage}
         </span>
         <span className="status-spacer" />
+        {mode === "native" && <NativeConnection />}
         <StreamProgressChip />
         {isReadOnly && (
           <>

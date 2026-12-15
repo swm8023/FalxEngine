@@ -126,13 +126,13 @@ impl PbrRenderer {
         &mut self.rg_cache
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", feature = "native-editor"))]
     pub(crate) fn warm_skinning(&mut self, device: &dyn gpu::Device, shaders: PbrShaders<'_>) -> Result<()> {
         self.cache.ensure_device(device)?;
         self.cache.skinning.warm(device, shaders)
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", feature = "native-editor"))]
     pub(crate) fn reset_shaders(&mut self) {
         self.cache.skinning = Default::default();
         self.frames.clear();

@@ -1,0 +1,29 @@
+[package]
+name = "falx-editor-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "FalxEditor"
+path = "main.rs"
+
+[target.'cfg(windows)'.dependencies]
+falx-runtime = { path = "../../runtime", features = ["native-editor", "profiler"] }
+falx-editor = { path = "../../editor", features = ["native-editor"] }
+falx-build = { path = "../../tools/resource-build" }
+pollster = "0.4"
+webview2-com = "0.39.1"
+windows = { version = "0.62.2", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_DirectComposition",
+  "Win32_Graphics_Dxgi", "Win32_Graphics_Direct2D_Common",
+  "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell", "Win32_System_Ole"
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+ring = "0.17.14"
+renderdoc-sys = "1.1.0"
+ureq = { version = "3", default-features = false }

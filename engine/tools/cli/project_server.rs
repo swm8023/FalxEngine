@@ -74,6 +74,8 @@ struct SaveFilesRequest {
     #[serde(default)]
     base_hashes: Option<BTreeMap<String, String>>,
     #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
     writes: BTreeMap<String, String>,
     #[serde(default)]
     deletes: Vec<String>,
@@ -750,6 +752,10 @@ impl ProjectServer {
         }
 
         let _guard = self.import_lock.lock().unwrap();
+        if let Some(id) = &req.project_id
+            && (id != &crate::native_project::project_id(&self.project_root) || req.base_hashes.is_none()) {
+            return HttpResponse::text(409, "工程已切换或缺少版本信息，请重新连接");
+        }
         if let Some(base) = &req.base_hashes {
             let mut conflicts = Vec::new();
             for path in req.writes.keys().chain(&req.deletes) {
@@ -909,6 +915,7 @@ impl ProjectServer {
         let payload = serde_json::json!({
             "uid": record.uid.to_canonical(),
             "record": record,
+            "meta_hash": meta_text.as_ref().map(|text| hex_encode(&sha256(text.as_bytes()))),
             "meta_text": meta_text,
             "registry": registry,
         });
@@ -970,6 +977,7 @@ impl ProjectServer {
                     "uid": uid.to_canonical(),
                     "package_path": new_pkg,
                     "registry": registry,
+                    "file_hashes": crate::native_project::file_hashes(&files),
                     "files": files,
                 });
                 HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
@@ -1021,6 +1029,7 @@ impl ProjectServer {
                     "deleted": true,
                     "referencers": Vec::<String>::new(),
                     "registry": registry,
+                    "file_hashes": crate::native_project::file_hashes(&files),
                     "files": files,
                 });
                 HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
@@ -1292,6 +1301,7 @@ impl ProjectServer {
                 let payload = serde_json::json!({
                     "uid": new_uid.to_canonical(),
                     "registry": registry,
+                    "file_hashes": crate::native_project::file_hashes(&files),
                     "files": files,
                 });
                 HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())

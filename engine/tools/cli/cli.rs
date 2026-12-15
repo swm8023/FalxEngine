@@ -30,6 +30,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 enum Action {
     Editor,
     Build,
+    BuildEditorWin,
     Serve,
     Cook,
     Pack,
@@ -43,6 +44,7 @@ struct Options {
     host: String,
     port: u16,
     read_only: bool,
+    debug_editor: bool,
     directory: Option<PathBuf>,
     platform: Option<Target>,
     project: Option<PathBuf>,
@@ -59,6 +61,10 @@ impl Options {
             Some("editor") => {
                 args.next();
                 Action::Editor
+            }
+            Some("build-editor-win") => {
+                args.next();
+                Action::BuildEditorWin
             }
             Some("build") => {
                 args.next();
@@ -91,6 +97,7 @@ impl Options {
             host: "0.0.0.0".to_owned(),
             port: 8810,
             read_only: false,
+            debug_editor: false,
             directory: None,
             platform: None,
             project: None,
@@ -101,6 +108,7 @@ impl Options {
         };
         while let Some(argument) = args.next() {
             match argument.to_str() {
+                Some("--debug") if action == Action::BuildEditorWin => result.debug_editor = true,
                 Some("--help" | "-h" | "help") => result.help = true,
                 Some("--host") if matches!(action, Action::Editor | Action::Serve) => {
                     let value = args.next().ok_or("--host requires an address")?;
@@ -243,7 +251,7 @@ fn run() -> Result<()> {
     let options = Options::parse(env::args_os().skip(1))?;
     if options.help {
         println!(
-            "Falx CLI\n\n  cargo run -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Start single-project editor with Vite HMR\n  cargo run -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build                                                           Build production editor files in dist/editor\n  cargo run -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk>\n\nUse --port 0 to choose an available local port."
+            "Falx CLI\n\n  cargo run -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Start single-project editor with Vite HMR\n  cargo run -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-editor-win [--debug]                                     Build Windows x64 Editor (Release by default)\n  cargo run -- build                                                           Build production editor files in dist/editor\n  cargo run -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk>\n\nUse --port 0 to choose an available local port."
         );
         return Ok(());
     }
@@ -374,6 +382,19 @@ fn run() -> Result<()> {
             println!("Exported {} game to {}", target.name(), output.display());
         }
         Action::Build => web_build::editor(&root)?,
+        Action::BuildEditorWin => {
+            if !cfg!(all(windows, target_arch="x86_64")) {
+                return Err("building FalxEditor requires a Windows x64 host".into());
+            }
+            let mut cmd = std::process::Command::new("cargo");
+            cmd.current_dir(&root).args(["build", "--locked", "-p", "falx-editor-win", "--target-dir", "target"]);
+            let profile = if options.debug_editor { "debug" } else { cmd.arg("--release"); "release" };
+            if !cmd.status()?.success() { return Err("Windows editor build failed".into()); }
+            let dir = root.join("dist/editor-win");
+            fs::create_dir_all(&dir)?;
+            fs::copy(root.join("target").join(profile).join("FalxEditor.exe"), dir.join("FalxEditor.exe"))?;
+            println!("Built Windows editor ({profile}) at {}", dir.display());
+        }
         Action::Serve => {
             let static_dir = options.directory.clone().unwrap_or(editor_directory);
             let project_opt = options.project.clone().or_else(|| {

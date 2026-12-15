@@ -6,6 +6,12 @@ FalxEngine 提供面向编辑器与四端发布包的实时性能分析工具。
 
 设计决策来源：[实时 Profiler 与场景视口性能 HUD 设计规范](../../scope/2026-12-15-engine-profiler.md)。
 
+## 在独立窗口分析
+
+[工作台窗口](../../../engine/editor/ui/src/shell/PanelWindows.tsx)为 Profiler 和 RenderGraph 分别保留一个 React Portal 容器。切换窗口时移动容器，主窗口保留引擎和采集会话。Profiler 的时间线和详情一起移动，子窗口关闭后回到停靠栏。主页面刷新会结束工具窗与内存中的录制会话。浏览器可能暂停隐藏主页面的动画帧。
+
+[Windows 编辑器](native-editor.md)在原生渲染线程采集本机数据，工作台沿用 FLXPF001 分块和分析 Worker。RenderDoc 抓取 GPU 命令时，Profiler 与 RenderGraph 保持各自的采集模式。
+
 ## 整体数据流
 
 ```mermaid

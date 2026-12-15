@@ -79,3 +79,12 @@
   .vt-bar i, #vt-focus, #vt-projection span { display: none; }
   #vt-projection .vt-icon:first-child { display: block; }
 }
+
+.vt-renderdoc { display: flex; flex: none; align-items: center; }
+#vt-renderdoc-options .vt-icon:first-child { display: none; }
+#vt-renderdoc-options { min-width: 15px; padding-inline: 2px; }
+#vt-renderdoc-options .vt-down:last-child { display: block; }
+@container (max-width: 630px) {
+  .vt-bar:has(.vt-renderdoc) :is(.vt-tool,.vt-wide,#vt-space,#vt-snap) { display: none; }
+  .vt-bar:has(.vt-renderdoc) #vt-compact { display: flex; }
+}

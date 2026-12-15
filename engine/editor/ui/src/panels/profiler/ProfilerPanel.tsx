@@ -1,3 +1,4 @@
+import { registerRecorder } from "@/core/nativeEngine";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useEditorStore } from "@/core/editorStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
@@ -448,7 +449,7 @@ export const ProfilerPanel: React.FC = () => {
   }, [sourceMode, playbackPlaying, playbackInfo]);
 
   const finishRecordingIfActive = useCallback(async () => {
-    if (!recorderStats?.active) return;
+    if (!recorderStats?.active) return true;
     try {
       const res = await callWorker<{
         bytesWritten: number;
@@ -468,7 +469,9 @@ export const ProfilerPanel: React.FC = () => {
       }
     } catch (err) {
       setErrorBanner(`结束录制失败: ${(err as Error).message}`);
+      return false;
     }
+    return true;
   }, [recorderStats, callWorker]);
 
   const executeStartCapture = useCallback(async () => {
@@ -547,9 +550,14 @@ export const ProfilerPanel: React.FC = () => {
       } catch {}
     }
     setCapturing(false);
-    await finishRecordingIfActive();
+    const finished = await finishRecordingIfActive();
     scheduleQuery();
+    return finished;
   }, [sourceMode, bridge, callWorker, finishRecordingIfActive, scheduleQuery]);
+
+  useEffect(() => {
+    if (recorderStats?.active) return registerRecorder(handleStopCapture);
+  }, [recorderStats?.active, handleStopCapture]);
 
   const handleTogglePause = () => {
     if (!paused) {

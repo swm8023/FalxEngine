@@ -2,6 +2,12 @@
 
 # 公共架构与数据流
 
+## Windows 编辑器与浏览器
+
+[Windows 编辑器](native-editor.md)通过 WebView2 加载工程服务器上的 React 工作台。浏览器使用 WebGPU 和 WASM，Windows 由本机 Rust 会话持有工程、场景和 wgpu 设备。两者复用[编辑操作和预览逻辑](../../../engine/editor/web/editor_web.rs)。Windows 宿主将 WebView2 透明区域叠在 3D 子窗口上，后者直接向 HWND 呈现。主工作台与分析窗口共享同一会话，游戏播放器独立构建。
+
+[宿主消息](../../../engine/launchers/editor-win/ipc.rs)由当前文档持有的随机令牌和来源限定。帧推进、拾取和 PC 资产请求走异步路径。需要立即返回编辑结果的旧接口在页面侧同步读取，宿主收到请求后由会话线程处理，再回到窗口线程完成响应。
+
 ## Runtime、Editor 与 Tools 边界
 
 - `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`、`platform`、`filesystem`、`fileloader`、`scene`、`render`（按严格单向分层 `rhi` ← `render/graph` ← `render/scene_draw` ← `render/features` ← `render/pipeline` 组织）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml)
@@ -9,8 +15,8 @@
 - `engine/tools/resource-build/`（`falx-build`）：基于磁盘 `WorkspaceStore` / `DiskCooker` 的目录工程流式扫描、`.meta` 规则管理（平台默认与显式覆写分离、块压缩尺寸对齐）、glTF/GLB 与 PNG/JPG/HDR 导入、纯 Rust BC1/3/4/5/7 与 ASTC 4x4/6x6 编码/解码、IBL 预计算、`.falx/cache/<platform>/<uid>.fcook` + `index.json` 懒构建缓存及多 `.fpak` v3 打包器。 [资源构建](../../../engine/tools/resource-build/Cargo.toml)
 - `engine/tools/shader-build/`（`falx-shader-build`）：WESL 模块链接、Naga 校验与反射、材质/管线变体笛卡尔积展开，以及 Web WGSL、DX12 SM6 DXIL（DXC）与 Vulkan SPIR-V 离线产物编译。 [Shader 构建](../../../engine/tools/shader-build/Cargo.toml)
 - `engine/tools/zstd-decoder/`（`falx-zstd-decoder`）：面向浏览器的超轻量纯 Rust `ruzstd` Wasm 解压模块，供 Web 编辑器与独立 Web 播放器共用 Web Worker 池（`zstd-pool.js` / `zstd-worker.js`）在主线程外并行无损解压 `.fcook`。 [Wasm Zstd 解压器](../../../engine/tools/zstd-decoder/Cargo.toml)
-- `engine/editor/`（`falx-editor`）：轻量无原图引导（`DirectoryProject::from_bootstrap`）、Cooked 资产热更新与增量 O(1) 下游依赖发现、撤销/重做事务、实体子树复制、资源浏览器操作、贴图/模型/材质独立资产编辑器与多 World 预览管理，以及基于 Vite + React 19 + TypeScript + Zustand 的纯 Web 单工程工作台（将高频 `streamProgress` 隔离至独立节流 Store 避免流式加载期间触发工作台面板重绘）。 [Editor 清单](../../../engine/editor/Cargo.toml)
-- `engine/tools/cli/`（`falx-cli`）与 `engine/launchers/`：CLI 提供单工程纯 Web 编辑器后端（`editor` / `serve --project <dir>`，含 `LazyCookVfs`、`/.falx/cache/<platform>/<uid>.fcook`、`/.falx/thumbnails/<uid>.png` 与全套 `/api/*`）以及 `cook`/`pack`/`inspect`/`export`；独立 Web 发布服务端 `falx-web-server`（`PakSliceVfs`）挂载 `*.fpak` v3 并按与编辑器完全一致的 `/.falx/cache/web/<uid>.fcook` 协议对外提供资产；Web、Windows（DX12/Vulkan）与 Android 启动器作为薄入口通过 `AsyncAssetStreamer` 统一异步流式加载并驱动 `Application` + `PbrRenderer`。 [CLI](../../../engine/tools/cli/Cargo.toml) · [独立 Web 发布服务](../../../engine/launchers/web-server/Cargo.toml) · [平台启动器](../../../engine/launchers)
+- `engine/editor/`（`falx-editor`）：轻量无原图引导（`DirectoryProject::from_bootstrap`）、Cooked 资产热更新与增量 O(1) 下游依赖发现、撤销/重做事务、实体子树复制、资源浏览器操作、贴图/模型/材质独立资产编辑器与多 World 预览管理，以及基于 Vite + React 19 + TypeScript + Zustand 的 Web 和 Windows 共用单工程工作台（将高频 `streamProgress` 隔离至独立节流 Store 避免流式加载期间触发工作台面板重绘）。 [Editor 清单](../../../engine/editor/Cargo.toml)
+- `engine/tools/cli/`（`falx-cli`）与 `engine/launchers/`：CLI 提供单工程编辑器后端（`editor` / `serve --project <dir>`，含 `LazyCookVfs`、`/.falx/cache/<platform>/<uid>.fcook`、`/.falx/thumbnails/<uid>.png` 与全套 `/api/*`）以及 `cook`/`pack`/`inspect`/`export`；独立 Web 发布服务端 `falx-web-server`（`PakSliceVfs`）挂载 `*.fpak` v3 并按与编辑器完全一致的 `/.falx/cache/web/<uid>.fcook` 协议对外提供资产；Web、Windows（DX12/Vulkan）与 Android 启动器作为薄入口通过 `AsyncAssetStreamer` 统一异步流式加载并驱动 `Application` + `PbrRenderer`。 [CLI](../../../engine/tools/cli/Cargo.toml) · [独立 Web 发布服务](../../../engine/launchers/web-server/Cargo.toml) · [平台启动器](../../../engine/launchers)
 
 ```mermaid
 flowchart LR
