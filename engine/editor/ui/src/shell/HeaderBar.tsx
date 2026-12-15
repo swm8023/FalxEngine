@@ -1,11 +1,13 @@
-import React from "react";
+import React, { useState } from "react";
 import { Icon } from "@/components/Icon";
 import { Dropdown } from "@/components/Dropdown";
+import { ExportDialog } from "@/components/ExportDialog";
 import { useShallow } from "zustand/react/shallow";
 import { useEditorStore } from "@/core/editorStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import { thumbnailPipeline } from "@/core/thumbnailPipeline";
+import type { ExportBuildOptions } from "@/core/engineBridge";
 import type { ExportPlatform } from "@/core/types";
 
 export const HeaderBar: React.FC = () => {
@@ -37,6 +39,9 @@ export const HeaderBar: React.FC = () => {
     resetLayout,
   } = useWorkbenchStore();
   const pushLog = useConsoleStore((s) => s.push);
+  const [exportProfiler, setExportProfiler] = useState(false);
+  const [exportProfilerPort, setExportProfilerPort] = useState(9100);
+  const [exportDialogOpen, setExportDialogOpen] = useState(false);
 
   const runSave = async () => {
     if (!bridge) return;
@@ -67,10 +72,14 @@ export const HeaderBar: React.FC = () => {
     }
   };
 
-  const runExport = async (platform: ExportPlatform) => {
+  const runExport = async (platform: ExportPlatform, override?: ExportBuildOptions) => {
     if (!bridge) return;
+    const opts: ExportBuildOptions = override ?? {
+      profiler: exportProfiler,
+      profilerPort: Math.max(1024, Math.min(65535, Math.floor(exportProfilerPort || 9100))),
+    };
     try {
-      await bridge.exportTarget(platform);
+      await bridge.exportTarget(platform, opts);
     } catch (err) {
       pushLog(`导出失败: ${(err as Error).message}`, "error");
     }
@@ -145,9 +154,10 @@ export const HeaderBar: React.FC = () => {
 
         <Dropdown
           triggerId="menu-export-btn"
+          menuClassName="export-popup-menu"
           triggerContent={
             <>
-              导出 <Icon name="chevronDown" size="sm" />
+              导出{exportProfiler ? " (Profiler)" : ""} <Icon name="chevronDown" size="sm" />
             </>
           }
           items={[
@@ -156,6 +166,50 @@ export const HeaderBar: React.FC = () => {
             { id: "export-dx12", label: "导出 Windows DX12", onClick: () => void runExport("dx12") },
             { id: "export-vulkan", label: "导出 PC Vulkan", onClick: () => void runExport("vulkan") },
             { id: "export-android", label: "导出 Android APK", onClick: () => void runExport("android") },
+            { divider: true },
+            { section: "性能分析选项" },
+            {
+              id: "export-profiler-inline",
+              custom: (
+                <div className="export-menu-profiler">
+                  <label className="export-menu-check">
+                    <input
+                      id="export-profiler-checkbox"
+                      type="checkbox"
+                      checked={exportProfiler}
+                      onChange={(ev) => setExportProfiler(ev.target.checked)}
+                    />
+                    <span>启用 Profiler（默认关闭）</span>
+                  </label>
+                  {exportProfiler && (
+                    <>
+                      <div className="export-menu-port">
+                        <span>监听端口</span>
+                        <input
+                          id="export-profiler-port"
+                          type="number"
+                          min={1024}
+                          max={65535}
+                          value={exportProfilerPort}
+                          onChange={(ev) => {
+                            const n = Number(ev.target.value);
+                            if (Number.isFinite(n)) setExportProfilerPort(n);
+                          }}
+                        />
+                      </div>
+                      <div id="export-profiler-warning" className="export-risk-warning compact">
+                        局域网明文监听、无需密钥或配对，可访问端口的主机均可调试，勿用于公开发布。
+                      </div>
+                    </>
+                  )}
+                </div>
+              ),
+            },
+            {
+              id: "export-open-dialog",
+              label: "高级导出配置对话框…",
+              onClick: () => setExportDialogOpen(true),
+            },
           ]}
         />
 
@@ -270,6 +324,16 @@ export const HeaderBar: React.FC = () => {
           专注视口
         </button>
       </div>
+
+      <ExportDialog
+        open={exportDialogOpen}
+        profilerEnabled={exportProfiler}
+        profilerPort={exportProfilerPort}
+        onChangeProfilerEnabled={setExportProfiler}
+        onChangeProfilerPort={setExportProfilerPort}
+        onClose={() => setExportDialogOpen(false)}
+        onExport={(platform, opts) => runExport(platform, opts)}
+      />
     </header>
   );
 };
