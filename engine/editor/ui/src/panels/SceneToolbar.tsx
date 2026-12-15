@@ -43,13 +43,17 @@ function RenderDocTools() {
   const status = nativeStatus();
   if (!status || !ready) return null;
   const log = useConsoleStore.getState().push;
+  const missing = !status.installed && !status.renderdoc;
+  const tip = missing ? "请安装 RenderDoc 到 Program Files/RenderDoc 后重启"
+    : status.renderdoc ? "RenderDoc 抓取场景帧"
+    : status.preference ? "RenderDoc 接入失败，重启后重试" : "启用 RenderDoc 并重启";
   async function restart(enabled: boolean) {
     if (enabled && !status?.installed) {
       log("未找到 RenderDoc，请安装到 Program Files/RenderDoc 后重试", "warn");
       return;
     }
     if (!window.confirm(enabled
-      ? "启用 RenderDoc 并重启编辑器？重启后需要重新定位画面，再点击一次抓帧。"
+      ? "启用 RenderDoc 并重启编辑器？启用后可能影响性能。重启后需要重新定位画面，再点击一次抓帧。"
       : "关闭 RenderDoc 并重启编辑器？")) return;
     if (await prepareToLeave("重启")) sendHost("restart", { enabled });
   }
@@ -65,15 +69,15 @@ function RenderDocTools() {
     } finally { setBusy(false); }
   }
   return <div className="vt-renderdoc">
-    <button type="button" id="vt-capture" disabled={busy}
-      data-tip={status.renderdoc ? "RenderDoc 抓取场景帧" : "启用 RenderDoc 并重启"}
+    <button type="button" id="vt-capture" disabled={busy || missing}
+      data-tip={tip} aria-description={tip}
       aria-label="RenderDoc 抓帧" onClick={() => void action("capture")}>
       <svg className="vt-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h5l2-3h4l2 3h5v14H3z M16 13a4 4 0 1 1-8 0 4 4 0 0 1 8 0"/></svg>
       {busy ? "抓帧中" : "抓帧"}
     </button>
     <ToolMenu id="vt-renderdoc-options" label="RenderDoc 选项" icon="down" active={status.renderdoc}>
       {status.preference && <button disabled={busy} onClick={() => void restart(false)}>关闭并重启</button>}
-      <button disabled={busy} onClick={() => void action("recent")}>打开最近抓帧</button>
+      <button disabled={busy || missing} onClick={() => void action("recent")}>打开最近抓帧</button>
       <button disabled={busy} onClick={() => void action("folder")}>打开抓帧目录</button>
     </ToolMenu>
   </div>;
