@@ -435,6 +435,7 @@ pub struct DeferredForwardDraw {
     pub view_buf: gfx::Buffer,
     pub obj_buf: gfx::Buffer,
     pub mat_buf: gfx::Buffer,
+    pub map_buf: gfx::Buffer,
     pub bc_view: gfx::TextureView,
     pub norm_view: gfx::TextureView,
     pub mr_view: gfx::TextureView,
@@ -560,6 +561,16 @@ pub(crate) fn build_pipeline(
             location: 4,
             offset: 48,
             format: gpu::VertexFormat::Float32x2,
+        },
+        gpu::VertexAttribute {
+            location: 5,
+            offset: 56,
+            format: gpu::VertexFormat::Float32x4,
+        },
+        gpu::VertexAttribute {
+            location: 6,
+            offset: 72,
+            format: gpu::VertexFormat::Float32x4,
         },
     ];
     let mesh_attrs_pos = [gpu::VertexAttribute {

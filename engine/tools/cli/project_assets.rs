@@ -227,9 +227,9 @@ pub fn project_shader_library_from_store(
     if registry
         .records
         .values()
-        .any(|r| r.kind == ResourceKind::Material && r.source_file.ends_with(".glb"))
+        .any(|r| r.kind == ResourceKind::Material && r.sub_name.is_some())
     {
-        lit_combos.insert((true, false));
+        lit_combos.extend([(true, false), (true, true), (false, true), (false, false)]);
     }
 
     let mut requests = Vec::new();

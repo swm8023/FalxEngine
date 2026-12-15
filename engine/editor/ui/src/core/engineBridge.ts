@@ -81,6 +81,7 @@ export interface EngineBridge {
   inspectTexture(uid: string, platform: TexturePlatform, mipLevel: number): Promise<TextureInspection>;
   updateTextureMeta(uid: string, platform: string, meta: TextureMetaData): Promise<void>;
   inspectModel(uid: string): Promise<ModelInspection>;
+  setModelVariant(modelUid: string, variant: number): Promise<void>;
   overrideModelSlot(modelUid: string, slotKey: string, matUid: string): Promise<void>;
   extractModelSub(modelUid: string, subName: string, folder: string): Promise<string>;
   activatePreview(

@@ -12,6 +12,14 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class FalxWindowTest {
+    private static readonly StringBuilder log = new StringBuilder();
+    public static void Observe(System.Diagnostics.Process player) {
+        player.ErrorDataReceived += (sender, e) => {
+            if (e.Data != null) lock (log) { log.AppendLine(e.Data); }
+        };
+        player.BeginErrorReadLine();
+    }
+    public static string Log() { lock (log) { return log.ToString(); } }
     [StructLayout(LayoutKind.Sequential)]
     public struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hwnd, int x, int y, int w, int h, bool repaint);
@@ -82,13 +90,25 @@ $start.RedirectStandardOutput = $true
 $start.CreateNoWindow = $true
 $process = [System.Diagnostics.ProcessStartInfo] | Out-Null
 $process = [System.Diagnostics.Process]::Start($start)
-$stderr = $process.StandardError.ReadToEndAsync()
+[FalxWindowTest]::Observe($process)
 $stdout = $process.StandardOutput.ReadToEndAsync()
+function Wait-FalxPresentedSize {
+    param([int]$Count)
+    # Creating the window can precede DXIL pipeline warm-up by several seconds.
+    $until = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        if ($process.HasExited) { return }
+        $frames = [regex]::Matches([FalxWindowTest]::Log(), "$backend presented \d+x\d+")
+        if (@($frames | ForEach-Object { $_.Value } | Select-Object -Unique).Count -ge $Count) { return }
+        Start-Sleep -Milliseconds 50
+    } while ([DateTime]::UtcNow -lt $until)
+    throw "Timed out waiting for $backend presentation at $Count size(s): $([FalxWindowTest]::Log())"
+}
 try {
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     do {
         if ($process.HasExited) {
-            $earlyLog = $stderr.Result
+            $earlyLog = [FalxWindowTest]::Log()
             if ($earlyLog -match '0x887A0022') {
                 return Run-OffscreenFallback "DXGI_ERROR_NOT_CURRENTLY_AVAILABLE in non-interactive/RDP session"
             }
@@ -98,11 +118,12 @@ try {
         $window = [FalxWindowTest]::Find($process.Id)
     } until ($window -ne [IntPtr]::Zero -or [DateTime]::UtcNow -gt $deadline)
     if ($window -eq [IntPtr]::Zero) { throw "The $backend player did not create a native window" }
-    Start-Sleep -Milliseconds 900
+    Wait-FalxPresentedSize 1
     if (![FalxWindowTest]::MoveWindow($window, 30, 30, 720, 520, $true)) { throw "Could not resize $backend window" }
-    Start-Sleep -Milliseconds 700
+    Wait-FalxPresentedSize 2
+    Start-Sleep -Milliseconds 150
     if ($process.HasExited) {
-        $earlyLog = $stderr.Result
+        $earlyLog = [FalxWindowTest]::Log()
         if ($earlyLog -match '0x887A0022') {
             return Run-OffscreenFallback "DXGI_ERROR_NOT_CURRENTLY_AVAILABLE in non-interactive/RDP session"
         }
@@ -131,7 +152,8 @@ try {
     } finally { $image.Dispose() }
     if (![FalxWindowTest]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) { throw "Could not close $backend window" }
     if (!$process.WaitForExit(10000)) { $process.Kill(); $process.WaitForExit() }
-    $log = $stderr.Result
+    $process.WaitForExit()
+    $log = [FalxWindowTest]::Log()
     if ($colors.Count -lt 3) {
         # In minimized RDP / headless Windows sessions DWM PrintWindow yields 0x00000000 or DXGI 0x887A0022.
         if (($colors.Count -eq 1 -and $colors.Contains(0)) -or $log -match '0x887A0022') {

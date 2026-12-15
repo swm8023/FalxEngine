@@ -489,7 +489,7 @@ export class ProjectClient {
     this.invalidate(changed);
     // Keep the actively edited texture in the bounded Texture Editor working buffer too so
     // an intervening render frame releasing scene CPU pixels never triggers a second fetch.
-    void this.request(uid, "web", -1, true).catch((err) => {
+    void this.request(uid, "web", -1, this.kindByUid.get(uid) === "Texture").catch((err) => {
       if (err.name !== "AbortError") this.onLog(`异步加载资产 ${uid} 失败: ${err.message}`, "warn");
     });
     this.enqueueUids([...new Set([...changed, ...pending])]);

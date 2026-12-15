@@ -473,7 +473,7 @@ impl ProjectServer {
             "{}{}:{}",
             match record.kind {
                 ResourceKind::Texture => "fit:",
-                ResourceKind::Material | ResourceKind::Mesh => "emission-v2:",
+                ResourceKind::Material | ResourceKind::Mesh => "pbr-v3:",
                 _ => "",
             },
             record.source_hash,
@@ -1089,7 +1089,11 @@ impl ProjectServer {
             _ => return HttpResponse::text(500, "invalid cooked mesh"),
         };
         // Old projects have no summary. Parse once instead of cooking every clip.
-        let info = match model_meta.info.take() {
+        let info = match model_meta
+            .info
+            .take()
+            .filter(|info| info.material_version >= 1)
+        {
             Some(info) => info,
             None => match self.store.read_file(&record.source_file).and_then(|bytes| {
                 import_gltf(
@@ -1201,20 +1205,15 @@ impl ProjectServer {
                     Err(e) => return HttpResponse::text(400, e.0),
                 };
                 let uid = AssetUid::deterministic("falx.extracted.mat", pkg.as_str());
-                let resolve_tex = |idx: Option<usize>| -> Option<AssetUid> {
-                    let i = idx? as u32;
+                let resolved = mat_entry.resolve(|image| {
+                    let i = image as u32;
                     model_meta
                         .sub_assets
                         .iter()
                         .find(|s| s.kind == ResourceKind::Texture && s.source_index == i)
                         .map(|s| s.extracted_to.unwrap_or(s.uid))
-                };
-                let mut m = MaterialToml::from_cooked(uid, &mat_entry.material);
-                m.base_color_texture = resolve_tex(mat_entry.base_color_image);
-                m.normal_texture = resolve_tex(mat_entry.normal_image);
-                m.metallic_roughness_texture = resolve_tex(mat_entry.metallic_roughness_image);
-                m.occlusion_texture = resolve_tex(mat_entry.occlusion_image);
-                m.emissive_texture = resolve_tex(mat_entry.emissive_image);
+                });
+                let m = MaterialToml::from_cooked(uid, &resolved);
                 let toml_bytes = match m.to_toml_bytes() {
                     Ok(b) => b,
                     Err(e) => return HttpResponse::text(500, e.0),
@@ -1238,7 +1237,10 @@ impl ProjectServer {
                 if let Err(e) = self.store.write_file_atomic(&rel, &img.bytes) {
                     return HttpResponse::text(500, e.0);
                 }
-                let tex_meta = AssetMeta::new_texture(uid, &rel);
+                let mut tex_meta = AssetMeta::new_texture(uid, &rel);
+                tex_meta.texture = Some(falx_build::meta::TextureMeta::for_type(
+                    imported.info.texture_types[sub.source_index as usize],
+                ));
                 if let Ok(meta_bytes) = tex_meta.to_toml_bytes() {
                     let _ = self
                         .store
@@ -1466,6 +1468,12 @@ fn render_material_sphere_rgba8(surface: &mesh_thumbnail::Surface, size: u32) ->
                 br *= color.x;
                 bg *= color.y;
                 bb *= color.z;
+            }
+            if mat.pbr.as_ref().is_some_and(|p| p.unlit) {
+                let rgb = [br, bg, bb].map(|v| v as u8);
+                out[idx..idx + 3].copy_from_slice(&rgb);
+                out[idx + 3] = 255;
+                continue;
             }
             let [er, eg, eb] = surface
                 .emission(uv)

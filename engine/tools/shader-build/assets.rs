@@ -350,6 +350,8 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
         "vec4<f32>",
         "vec2<f32>",
         "vec2<f32>",
+        "vec4<f32>",
+        "vec4<f32>",
     ];
     let mesh_types_legacy = ["vec3<f32>", "vec3<f32>", "vec2<f32>"];
     let matches_v2 = vertex.inputs.iter().all(|input| {
@@ -372,6 +374,7 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
             return Err(invalid().into());
         }
         match binding.kind {
+            BindingKind::Storage { read_only: true } if binding.name == "layer_texels" => {}
             BindingKind::Sampler | BindingKind::ComparisonSampler => {}
             BindingKind::DepthTexture2D
                 if matches!(binding.name.as_str(), "shadow_map" | "reflection_depth") => {}
@@ -437,7 +440,9 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
                             let reflected = format!("{name}.{}", field.name);
                             matches!(
                                 (field.name.as_str(), field.ty.as_str()),
-                                ("base_color", "vec4<f32>")
+                                ("pbr_data", "array<vec4<f32>, 6>")
+                                    | ("map_uv", "array<vec4<f32>, 36>")
+                                    | ("base_color", "vec4<f32>")
                                     | ("emissive_factor", "vec4<f32>")
                                     | ("metallic", "f32")
                                     | ("roughness", "f32")

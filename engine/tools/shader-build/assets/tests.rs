@@ -227,8 +227,23 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
             .iter()
             .map(|input| input.location)
             .collect::<Vec<_>>(),
-        [0, 1, 2, 3, 4]
+        [0, 1, 2, 3, 4, 5, 6]
     );
+    let material = variant
+        .bindings
+        .iter()
+        .find(|b| b.name == "material")
+        .unwrap();
+    assert_eq!(material.minimum_size, Some(816));
+    assert!(
+        material
+            .fields
+            .iter()
+            .any(|f| f.name == "map_uv" && f.offset == 240)
+    );
+    assert!(variant.bindings.iter().any(|b| b.name == "layer_texels"
+        && b.binding == 22
+        && b.kind == BindingKind::Storage { read_only: true }));
     for name in ["detail_texture", "lightmap", "screen_ao", "planar_color"] {
         assert!(
             variant

@@ -25,6 +25,8 @@ const MATERIAL_LAYER_VERSION: u32 = 3;
 const MATERIAL_DETAIL_VERSION: u32 = 4;
 const MATERIAL_TRANSMISSION_VERSION: u32 = 5;
 const MATERIAL_LENS_VERSION: u32 = 6;
+const MATERIAL_PBR_VERSION: u32 = 7;
+const MESH_COLOR_VERSION: u32 = 3;
 pub const COOKED_FORMAT_VERSION: u32 = 1;
 pub const MAX_COOKED_ENTRY: u64 = 128 * 1024 * 1024;
 pub const MAX_SCENE_ENTITIES: usize = 65_536;
@@ -38,10 +40,12 @@ pub struct MeshVertex {
     pub tangent: [f32; 4],
     pub uv: [f32; 2],
     pub lightmap_uv: [f32; 2],
+    pub color: [f32; 4],
+    pub extra_uv: [f32; 4],
 }
 
 impl MeshVertex {
-    pub const STRIDE: usize = 56;
+    pub const STRIDE: usize = 88;
 
     pub fn write_bytes(&self, out: &mut Vec<u8>) {
         for v in self
@@ -51,6 +55,8 @@ impl MeshVertex {
             .chain(self.tangent)
             .chain(self.uv)
             .chain(self.lightmap_uv)
+            .chain(self.color)
+            .chain(self.extra_uv)
         {
             out.extend_from_slice(&v.to_le_bytes());
         }
@@ -82,10 +88,14 @@ impl MeshAsset {
         ensure(!self.vertices.is_empty(), "mesh has no vertices")?;
         ensure(!self.indices.is_empty(), "mesh has no indices")?;
         ensure(
-            self.vertices
-                .iter()
-                .all(|v| v.lightmap_uv.into_iter().all(f32::is_finite)),
-            "invalid lightmap UV",
+            self.vertices.iter().all(|v| {
+                v.lightmap_uv
+                    .into_iter()
+                    .chain(v.extra_uv)
+                    .chain(v.color)
+                    .all(f32::is_finite)
+            }),
+            "invalid vertex color or UV",
         )?;
         ensure(
             !self.submeshes.is_empty() && self.submeshes.len() <= MAX_SUBMESHES,
@@ -120,8 +130,14 @@ impl MeshAsset {
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(MESH_MAGIC);
-        let lightmap = self.vertices.iter().any(|v| v.lightmap_uv != [0.; 2]);
-        w.u32(if lightmap {
+        let colors = self
+            .vertices
+            .iter()
+            .any(|v| v.color != [1.; 4] || v.extra_uv != [0.; 4]);
+        let lightmap = colors || self.vertices.iter().any(|v| v.lightmap_uv != [0.; 2]);
+        w.u32(if colors {
+            MESH_COLOR_VERSION
+        } else if lightmap {
             MESH_LIGHTMAP_VERSION
         } else {
             COOKED_FORMAT_VERSION
@@ -142,6 +158,11 @@ impl MeshAsset {
             }
             if lightmap {
                 for f in v.lightmap_uv {
+                    w.f32(f);
+                }
+            }
+            if colors {
+                for f in v.color.into_iter().chain(v.extra_uv) {
                     w.f32(f);
                 }
             }
@@ -176,7 +197,10 @@ impl MeshAsset {
         ensure(r.bytes(8)? == MESH_MAGIC, "invalid mesh signature")?;
         let version = r.u32()?;
         ensure(
-            matches!(version, COOKED_FORMAT_VERSION | MESH_LIGHTMAP_VERSION),
+            matches!(
+                version,
+                COOKED_FORMAT_VERSION | MESH_LIGHTMAP_VERSION | MESH_COLOR_VERSION
+            ),
             "unsupported mesh version",
         )?;
         let aabb_min = [r.f32()?, r.f32()?, r.f32()?];
@@ -190,10 +214,20 @@ impl MeshAsset {
                 normal: [r.f32()?, r.f32()?, r.f32()?],
                 tangent: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
                 uv: [r.f32()?, r.f32()?],
-                lightmap_uv: if version == MESH_LIGHTMAP_VERSION {
+                lightmap_uv: if version >= MESH_LIGHTMAP_VERSION {
                     [r.f32()?, r.f32()?]
                 } else {
                     [0.; 2]
+                },
+                color: if version >= MESH_COLOR_VERSION {
+                    [r.f32()?, r.f32()?, r.f32()?, r.f32()?]
+                } else {
+                    [1.; 4]
+                },
+                extra_uv: if version >= MESH_COLOR_VERSION {
+                    [r.f32()?, r.f32()?, r.f32()?, r.f32()?]
+                } else {
+                    [0.; 4]
                 },
             });
         }
@@ -871,6 +905,7 @@ impl Transmission {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaterialAsset {
+    pub pbr: Option<Box<super::pbr::PbrFeatures>>,
     pub shader: AssetUid,
     pub base_color: [f32; 4],
     pub emissive_factor: [f32; 3],
@@ -904,6 +939,7 @@ impl MaterialAsset {
 
     pub fn default_pbr() -> Self {
         Self {
+            pbr: None,
             shader: super::uid::builtin_uids::lit_shader(),
             base_color: [1.0, 1.0, 1.0, 1.0],
             emissive_factor: [0.0, 0.0, 0.0],
@@ -938,6 +974,9 @@ impl MaterialAsset {
         if let Some(layer) = self.transmission {
             layer.validate(self.alpha_mode)?;
         }
+        if let Some(p) = &self.pbr {
+            p.validate()?;
+        }
         if let Some(a) = self.emissive_animation {
             ensure(
                 (1..=256).contains(&a.columns)
@@ -959,7 +998,6 @@ impl MaterialAsset {
                     self.metallic,
                     self.roughness,
                     self.occlusion_strength,
-                    self.alpha_cutoff,
                     self.sheen,
                     self.translucency,
                     self.clearcoat,
@@ -971,9 +1009,10 @@ impl MaterialAsset {
         ensure(
             self.emissive_factor
                 .into_iter()
-                .chain([self.normal_scale])
-                .all(|v| v.is_finite() && v >= 0.0),
-            "material emissive or normal_scale must be non-negative",
+                .chain([self.alpha_cutoff])
+                .all(|v| v.is_finite() && v >= 0.0)
+                && self.normal_scale.is_finite(),
+            "expected non-negative emissive and alpha cutoff and finite normal scale",
         )
     }
 
@@ -994,6 +1033,9 @@ impl MaterialAsset {
                 deps.insert(uid);
             }
         }
+        if let Some(p) = &self.pbr {
+            deps.extend(p.maps.values().filter_map(|m| m.texture));
+        }
         deps.into_iter().collect()
     }
 
@@ -1001,7 +1043,9 @@ impl MaterialAsset {
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(MATERIAL_MAGIC);
-        let layered = self.transmission.is_some()
+        let pbr = self.pbr.is_some();
+        let layered = pbr
+            || self.transmission.is_some()
             || self.detail.is_some()
             || self.clearcoat != 0.
             || self.coat_roughness != 0.22
@@ -1014,7 +1058,9 @@ impl MaterialAsset {
         let optical = self
             .transmission
             .is_some_and(|t| t.lens_radius > 0. || t.dispersion > 0.);
-        w.u32(if optical {
+        w.u32(if pbr {
+            MATERIAL_PBR_VERSION
+        } else if optical {
             MATERIAL_LENS_VERSION
         } else if self.transmission.is_some() {
             MATERIAL_TRANSMISSION_VERSION
@@ -1072,14 +1118,19 @@ impl MaterialAsset {
                 w.f32(a.fps);
             }
         }
+        if pbr {
+            w.bool(self.transmission.is_some());
+        }
         if let Some(t) = self.transmission {
             for p in t.parameters() {
                 w.f32(p);
             }
-            if optical {
+            if pbr || optical {
                 w.f32(t.lens_radius);
                 w.f32(t.dispersion);
             }
+        }
+        if pbr || self.transmission.is_some() {
             w.bool(self.detail.is_some());
         }
         if let Some(d) = self.detail {
@@ -1087,6 +1138,9 @@ impl MaterialAsset {
             for p in d.parameters() {
                 w.f32(p);
             }
+        }
+        if let Some(p) = &self.pbr {
+            w.string(&serde_json::to_string(p).map_err(|e| Error(e.to_string()))?);
         }
         Ok(w.0)
     }
@@ -1104,6 +1158,7 @@ impl MaterialAsset {
                     | MATERIAL_DETAIL_VERSION
                     | MATERIAL_TRANSMISSION_VERSION
                     | MATERIAL_LENS_VERSION
+                    | MATERIAL_PBR_VERSION
             ),
             "unsupported material version",
         )?;
@@ -1148,40 +1203,52 @@ impl MaterialAsset {
         } else {
             (0., 0.22, None)
         };
-        let transmission = if version >= MATERIAL_TRANSMISSION_VERSION {
-            Some(Transmission {
-                amount: r.f32()?,
-                ior: r.f32()?,
-                thickness: r.f32()?,
-                attenuation_distance: r.f32()?,
-                lens_radius: if version >= MATERIAL_LENS_VERSION {
-                    r.f32()?
-                } else {
-                    0.
-                },
-                dispersion: if version >= MATERIAL_LENS_VERSION {
-                    r.f32()?
-                } else {
-                    0.
-                },
-            })
-        } else {
-            None
-        };
-        let detail =
-            if version == MATERIAL_DETAIL_VERSION || (transmission.is_some() && r.bool()?) {
-                Some(DetailLayer {
-                    texture: AssetUid::from_bytes(r.fixed::<16>()?),
-                    tiling: r.f32()?,
-                    albedo: r.f32()?,
-                    normal: r.f32()?,
-                    roughness: r.f32()?,
+        let pbr_version = version == MATERIAL_PBR_VERSION;
+        let transmission =
+            if version >= MATERIAL_TRANSMISSION_VERSION && (!pbr_version || r.bool()?) {
+                Some(Transmission {
+                    amount: r.f32()?,
+                    ior: r.f32()?,
+                    thickness: r.f32()?,
+                    attenuation_distance: r.f32()?,
+                    lens_radius: if version >= MATERIAL_LENS_VERSION {
+                        r.f32()?
+                    } else {
+                        0.
+                    },
+                    dispersion: if version >= MATERIAL_LENS_VERSION {
+                        r.f32()?
+                    } else {
+                        0.
+                    },
                 })
             } else {
                 None
             };
+        let detail = if version == MATERIAL_DETAIL_VERSION
+            || ((pbr_version || transmission.is_some()) && r.bool()?)
+        {
+            Some(DetailLayer {
+                texture: AssetUid::from_bytes(r.fixed::<16>()?),
+                tiling: r.f32()?,
+                albedo: r.f32()?,
+                normal: r.f32()?,
+                roughness: r.f32()?,
+            })
+        } else {
+            None
+        };
+        let pbr = if pbr_version {
+            Some(
+                serde_json::from_str(&r.string(65536)?)
+                    .map_err(|e| Error(format!("invalid PBR data: {e}")))?,
+            )
+        } else {
+            None
+        };
         r.done()?;
         let mat = Self {
+            pbr,
             shader,
             base_color,
             emissive_factor,
@@ -2424,6 +2491,8 @@ mod tests {
         let mesh = MeshAsset {
             vertices: vec![
                 MeshVertex {
+                    color: [1.; 4],
+                    extra_uv: [0.; 4],
                     position: [0.0, 0.0, 0.0],
                     normal: [0.0, 1.0, 0.0],
                     tangent: [1.0, 0.0, 0.0, 1.0],
@@ -2431,6 +2500,8 @@ mod tests {
                     lightmap_uv: [0.; 2],
                 },
                 MeshVertex {
+                    color: [1.; 4],
+                    extra_uv: [0.; 4],
                     position: [1.0, 0.0, 0.0],
                     normal: [0.0, 1.0, 0.0],
                     tangent: [1.0, 0.0, 0.0, 1.0],
@@ -2438,6 +2509,8 @@ mod tests {
                     lightmap_uv: [0.; 2],
                 },
                 MeshVertex {
+                    color: [1.; 4],
+                    extra_uv: [0.; 4],
                     position: [0.0, 0.0, 1.0],
                     normal: [0.0, 1.0, 0.0],
                     tangent: [1.0, 0.0, 0.0, 1.0],

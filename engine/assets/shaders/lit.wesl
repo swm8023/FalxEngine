@@ -1,4 +1,4 @@
-import package::pbr_lighting::{direct_ggx, fresnel_schlick_roughness, schlick_weight, unit_vector};
+import package::pbr_lighting::{map_coord, wrap_coord, map_filter, sample_map, direct_ggx, fresnel_schlick_roughness, schlick_weight, unit_vector};
 
 override USE_BASE_COLOR_TEXTURE: bool = false;
 override USE_ALPHA_MASK: bool = false;
@@ -62,6 +62,8 @@ struct Material {
     detail: vec4<f32>, // tiling, base contrast, slope, roughness modulation
     optics: vec4<f32>, // transmission, IOR, thickness (m), attenuation distance (m)
     lens: vec4<f32>, // symmetric curvature radius (m), blue-red IOR difference
+    pbr_data: array<vec4<f32>, 6>,
+    map_uv: array<vec4<f32>, 36>,
 };
 
 struct VertexOutput {
@@ -71,6 +73,9 @@ struct VertexOutput {
     @location(2) tangent: vec4<f32>,
     @location(3) uv: vec2<f32>,
     @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) raw_uv1: vec2<f32>,
+    @location(7) extra_uv: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -96,6 +101,69 @@ struct VertexOutput {
 @group(0) @binding(20) var reflection_history: texture_2d<f32>;
 @group(0) @binding(21) var planar_color: texture_2d<f32>;
 
+@group(0) @binding(22) var<storage, read> layer_texels: array<u32>;
+
+fn slot_uv(input: VertexOutput, i:u32) -> vec2<f32> {
+    let a=material.map_uv[2u*i];
+    let b=material.map_uv[2u*i+1u];
+    let coord=map_coord(a,b,input.uv,input.raw_uv1,input.extra_uv);
+    return coord*material.uv_transform.xy+material.uv_transform.zw;
+}
+
+fn layer_pixel(offset:u32, size:vec2<u32>, xy:vec2<i32>, mode:u32) -> vec4<f32> {
+    let dims=vec2<i32>(size);
+    let clamp_axis=vec2<bool>((mode&3u)!=0u,(mode&12u)!=0u);
+    let coord=select((xy+dims)%dims,clamp(xy,vec2<i32>(0),dims-1),clamp_axis);
+    return unpack4x8unorm(layer_texels[offset+u32(coord.y)*size.x+u32(coord.x)]);
+}
+
+fn layer_level(offset:u32, size:vec2<u32>, st:vec2<f32>, mode:u32, point:bool) -> vec4<f32> {
+    let uv = fract(wrap_coord(st,f32(mode),vec2<f32>(size))) * vec2<f32>(size);
+    if (point) { return layer_pixel(offset,size,vec2<i32>(floor(uv)),mode); }
+    let pos = uv-0.5;
+    let p = vec2<i32>(floor(pos));
+    let t = fract(pos);
+    let lo = mix(layer_pixel(offset,size,p,mode),layer_pixel(offset,size,p+vec2<i32>(1,0),mode),t.x);
+    let hi = mix(layer_pixel(offset,size,p+vec2<i32>(0,1),mode),layer_pixel(offset,size,p+vec2<i32>(1),mode),t.x);
+    return mix(lo,hi,t.y);
+}
+
+// Extension maps share one buffer. Header entries are (offset, width, height, reserved).
+fn layer(input:VertexOutput, i:u32, fallback:vec4<f32>) -> vec4<f32> {
+    if ((material.texture_flags & (1u << (i+7u)))==0u) { return fallback; }
+    let idx = (i-5u)*4u;
+    var offset = layer_texels[idx];
+    var size = vec2<u32>(layer_texels[idx+1u],layer_texels[idx+2u]);
+    let mode = u32(material.map_uv[2u*i+1u].w);
+    let st = slot_uv(input,i);
+    let sampling = map_filter(st,mode,size);
+    if (offset==0u) { return fallback; }
+    let lod = min(sampling.x,floor(log2(f32(max(size.x,size.y)))));
+    for (var k=0u; k<u32(lod); k++) {
+        offset += size.x*size.y;
+        size = max(vec2<u32>(1u), size/2u);
+    }
+    let value = layer_level(offset,size,st,mode,sampling.y>0.);
+    if (fract(lod)==0.) { return value; }
+    let next = max(vec2<u32>(1u),size/2u);
+    return mix(value,layer_level(offset+size.x*size.y,next,st,mode,sampling.y>0.),fract(lod));
+}
+
+fn srgb_linear(c:vec3<f32>)->vec3<f32>{
+    return select(c/12.92,pow((c+0.055)/1.055,vec3<f32>(2.4)),c>vec3<f32>(0.04045));
+}
+
+// Sample once per fragment. Direct lights and environment share this surface.
+var<private> top_weight:f32;
+var<private> top_rough:f32;
+var<private> surface_f0:vec3<f32>;
+var<private> surface_f90:vec3<f32>;
+var<private> silk:vec4<f32>;
+var<private> fiber_axis:vec3<f32>;
+var<private> anisotropy:f32;
+var<private> retro:f32;
+var<private> volume_depth:f32;
+
 @vertex
 fn vertex_main(
     @location(0) position: vec3<f32>,
@@ -103,6 +171,8 @@ fn vertex_main(
     @location(2) tangent: vec4<f32>,
     @location(3) uv: vec2<f32>,
     @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) extra: vec4<f32>,
 ) -> VertexOutput {
     let world = object.model * vec4<f32>(position, 1.0);
     var output: VertexOutput;
@@ -112,7 +182,10 @@ fn vertex_main(
     let world_t = (object.model * vec4<f32>(tangent.xyz, 0.0)).xyz;
     let parity = dot(cross(object.model[0].xyz, object.model[1].xyz), object.model[2].xyz);
     output.tangent = vec4<f32>(world_t, select(-tangent.w, tangent.w, parity >= 0.0));
-    output.uv = uv * material.uv_transform.xy + material.uv_transform.zw;
+    output.uv = uv;
+    output.raw_uv1 = uv1;
+    output.color = color;
+    output.extra_uv = extra;
     output.uv1 = clamp(uv1, vec2<f32>(0.0), vec2<f32>(1.0)) * object.lightmap_uv.xy + object.lightmap_uv.zw;
     return output;
 }
@@ -281,13 +354,19 @@ fn area_alpha_squared(roughness: f32, variance: f32) -> f32 {
 }
 
 fn fabric(base: vec3<f32>, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
-    if (material.translucency <= 0. && material.sheen <= 0.) { return vec3<f32>(0.); }
+    if (material.translucency <= 0. && material.sheen <= 0. && all(silk.rgb==vec3<f32>(0.))) { return vec3<f32>(0.); }
     let nl = dot(n,l);
     let nv = clamp(dot(n,v), 0.0, 1.0);
     let scatter = material.translucency * max(-nl, 0.0) * base;
     let rim = (1.0 - nv) * (1.0 - nv) * (1.0 - nv);
     let fibers = material.sheen * sqrt(base) * (0.045 + rim) * max(0.0, nl);
-    return (scatter + fibers) * 0.31830989;
+    // Charlie distribution and Ashikhmin visibility for glTF sheen.
+    let h=unit_vector(v+l);
+    let nh=clamp(dot(n,h),0.,1.);
+    let inv=1./max(silk.a*silk.a,0.0025);
+    let d=(2.+inv)*0.15915494*pow(max(0.,1.-nh*nh),0.5*inv);
+    let vis=0.25/max(0.0001,nv+max(nl,0.)-nv*max(nl,0.));
+    return (scatter + fibers) * 0.31830989 + silk.rgb*d*vis*max(0.,nl);
 }
 
 // Schlick transmittance of a neutral varnish or glaze (IOR about 1.5).
@@ -296,6 +375,11 @@ fn coat_fresnel(cosine: f32) -> f32 {
 }
 
 fn dielectric_f0() -> f32 {
+    if ((material.texture_flags&1024u)!=0u){
+        let index=material.pbr_data[5].x;
+        let f=(index-1.)/(index+1.);
+        return f*f;
+    }
     let eta = material.optics.y;
     let contrast = (eta-1.)/(eta+1.);
     return mix(0.04, contrast*contrast, material.optics.x);
@@ -305,13 +389,30 @@ fn illuminate(base: vec3<f32>, metallic: f32, roughness: f32, n: vec3<f32>, coat
               v: vec3<f32>, l: vec3<f32>, energy: vec3<f32>, variance: f32, diffuse_weight: f32) -> vec3<f32> {
     let half_dir = unit_vector(v + l);
     let angular = schlick_weight(dot(v, half_dir));
-    let f0 = mix(vec3<f32>(dielectric_f0()), base, metallic);
-    let under = direct_ggx(base, metallic, area_alpha_squared(roughness, variance), n, v, l,
-                           half_dir, energy, diffuse_weight, f0 + (1.0 - f0) * angular)
-              + fabric(base, n, v, l) * energy * diffuse_weight;
-    let coat = material.emissive_factor.w;
+    let f=mix(surface_f0,surface_f90,angular);
+    let a2=area_alpha_squared(roughness,variance);
+    var under=direct_ggx(base,metallic,a2,n,v,l,half_dir,energy,diffuse_weight,f);
+    if (anisotropy>0.){
+        // Elliptic GGX distribution. Preserve the diffuse term and replace the specular lobe.
+        let ax=mix(sqrt(a2),1.,anisotropy*anisotropy);
+        let ay=sqrt(a2);
+        let h=vec3<f32>(dot(fiber_axis,half_dir),dot(cross(n,fiber_axis),half_dir),max(dot(n,half_dir),0.));
+        let q=vec3<f32>(h.x/ax,h.y/ay,h.z);
+        let d=dot(q,q);
+        let iso=1.+(a2-1.)*h.z*h.z;
+        let ratio=iso*iso/max(1.e-14,a2*ax*ay*d*d);
+        under+=direct_ggx(vec3<f32>(0.),metallic,a2,n,v,l,half_dir,energy,0.,f)*(ratio-1.);
+    }
+    if(retro>0.){
+        let back=reflect(-v,n);
+        let h=unit_vector(back+l);
+        let fresnel=mix(surface_f0,surface_f90,schlick_weight(dot(back,h)));
+        under=mix(under,direct_ggx(base,metallic,a2,n,back,l,h,energy,diffuse_weight,fresnel),retro);
+    }
+    under+=fabric(base,n,v,l)*energy*diffuse_weight;
+    let coat = top_weight;
     if (coat <= 0.0) { return under; }
-    let ac = area_alpha_squared(material.layers.x, variance);
+    let ac = area_alpha_squared(top_rough, variance);
     let fresnel = 0.04 + 0.96 * angular;
     let reflected = direct_ggx(vec3<f32>(0.0), 0.0, ac, coat_n, v, l,
                                half_dir, energy, 1.0, vec3<f32>(fresnel));
@@ -362,7 +463,7 @@ fn rectangle(light: PunctualLight, axis: vec4<f32>, delta: vec3<f32>, dist2: f32
         result = incident * diffuse;
     }
     // Reject both lobes before evaluating planar visibility or the edge integral.
-    let coat = material.emissive_factor.w;
+    let coat = top_weight;
     let ray = reflect(-v, n);
     let top_ray = reflect(-v, coat_n);
     let cosine = -dot(ray, forward);
@@ -383,13 +484,13 @@ fn rectangle(light: PunctualLight, axis: vec4<f32>, delta: vec3<f32>, dist2: f32
 
     let right = unit_vector(axis.xyz);
     let up = cross(right, forward);
-    let f0 = mix(vec3<f32>(dielectric_f0()), base, metallic);
+    let f0 = surface_f0;
     var light_spec = rect_reflection(delta, facing, right, up, size, ray, cosine,
                                      clamp(dot(n,v), 0., 1.), roughness, f0, light.cone_params.z);
     if (coat > 0.0) {
         let nv = clamp(dot(coat_n,v), 0., 1.);
         let top = rect_reflection(delta, facing, right, up, size, top_ray, top_cosine,
-                                  nv, material.layers.x, vec3<f32>(0.04), light.cone_params.z);
+                                  nv, top_rough, vec3<f32>(0.04), light.cone_params.z);
         light_spec = light_spec * (1.0-coat*coat_fresnel(nv)) + top*coat;
     }
     return result + light_spec * unresolved;
@@ -410,7 +511,7 @@ fn emission(uv: vec2<f32>) -> vec3<f32> {
         return mix(cell_sample(uv, grid, floor(frame)),
                    cell_sample(uv, grid, floor(frame) + 1.0), fract(frame));
     }
-    return textureSample(emissive_texture, base_color_sampler, uv).rgb;
+    return sample_map(emissive_texture, base_color_sampler, uv,material.map_uv[9].w).rgb;
 }
 
 // Trace the reflected ray to the room's proxy walls. The capture is local
@@ -687,7 +788,7 @@ fn transmitted_ray(input: VertexOutput, normal: vec3<f32>, eye: vec3<f32>,
     if (material.lens.x > 0. && view.planar_transform.x > 0.) {
         return crown_ray(input,normal,eye,tint,rough,eta,ray);
     }
-    let path = optics.z / max(-dot(ray,normal), 0.06);
+    let path = volume_depth / max(-dot(ray,normal), 0.06);
     let surface_z = 1.-input.clip_position.z;
     let bias = max(0.00001, surface_z * 0.002);
     let clip = view.view_projection * vec4<f32>(input.world_position + path * ray,1.);
@@ -717,6 +818,10 @@ fn transmitted_ray(input: VertexOutput, normal: vec3<f32>, eye: vec3<f32>,
     let absorption = pow(max(tint,vec3<f32>(1.e-6)), vec3<f32>(path/optics.w));
     let fresnel = (eta-1.)/(eta+1.);
     let escape = (1.-fresnel*fresnel) * (1.-pow(1.-clamp(dot(normal,eye),0.,1.),5.));
+    if(material.pbr_data[5].y>0.){
+        let extinction=pow(max(material.pbr_data[4].rgb,vec3<f32>(1.e-6)),vec3<f32>(path/optics.w));
+        return incident*tint*extinction*escape;
+    }
     return incident * absorption * escape;
 }
 
@@ -750,16 +855,19 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     let blend = (material.texture_flags & 32u) != 0u;
     // Material flags are uniform across the draw, including for implicit LOD.
-    var base_rgba = material.base_color;
+    var base_rgba = material.base_color * input.color;
     if (USE_BASE_COLOR_TEXTURE) {
-        base_rgba *= textureSample(base_color_texture, base_color_sampler, input.uv);
+        base_rgba *= sample_map(base_color_texture, base_color_sampler, slot_uv(input,0u),material.map_uv[1].w);
     }
-    if (USE_ALPHA_MASK && base_rgba.a < material.alpha_cutoff) {
+    if ((USE_ALPHA_MASK || (material.texture_flags&256u)!=0u) && base_rgba.a < material.alpha_cutoff) {
         discard;
     }
-    var emissive = material.emissive_factor.rgb;
+    if((material.texture_flags&2048u)!=0u){
+        return vec4<f32>(base_rgba.rgb*view.env_params.y,select(opaque_alpha,base_rgba.a,blend));
+    }
+    var emissive = material.emissive_factor.rgb * material.pbr_data[4].w;
     if ((material.texture_flags & 16u) != 0u) {
-        emissive *= emission(input.uv);
+        emissive *= emission(slot_uv(input,4u));
     }
     if ((material.texture_flags & 64u) != 0u) {
         return vec4<f32>(emissive * view.env_params.y, base_rgba.a);
@@ -767,13 +875,13 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
 
     var mr_sample = vec3<f32>(1.0);
     if ((material.texture_flags & 4u) != 0u) {
-        mr_sample = textureSample(mr_texture, base_color_sampler, input.uv).rgb;
+        mr_sample = sample_map(mr_texture, base_color_sampler, slot_uv(input,2u),material.map_uv[5].w).rgb;
     }
     var occ_sample = 1.0;
     if ((material.texture_flags & 512u) != 0u) {
         occ_sample = mr_sample.r;
     } else if ((material.texture_flags & 8u) != 0u) {
-        occ_sample = textureSample(occlusion_texture, base_color_sampler, input.uv).r;
+        occ_sample = sample_map(occlusion_texture, base_color_sampler, slot_uv(input,3u),material.map_uv[7].w).r;
     }
     let occlusion = mix(1.0, occ_sample, material.occlusion_strength);
 
@@ -781,14 +889,17 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // detail independently keeps the UV islands and trim sheet intact.
     var grain = vec3<f32>(0.0);
     if (material.detail.x > 0.0) {
-        let detail_uv = input.uv * material.detail.x;
+        let detail_uv = (input.uv*material.uv_transform.xy+material.uv_transform.zw) * material.detail.x;
         grain = textureSample(detail_texture, base_color_sampler, detail_uv).rgb * 2.0
                 - vec3<f32>(256.0 / 255.0);
     }
     let tint = clamp(base_rgba.rgb * (1.0 + material.detail.y * grain.z),
                      vec3<f32>(0.0), vec3<f32>(1.0));
     let metallic = clamp(material.metallic * mr_sample.b, 0.0, 1.0);
-    let transmission = select(0.,material.optics.x*(1.-metallic),blend && !capture);
+    let white=vec4<f32>(1.);
+    let trans=material.optics.x*layer(input,12u,white).r;
+    let transmission = select(0.,trans*(1.-metallic),trans>0. && !capture);
+    volume_depth=material.optics.z*layer(input,13u,white).g;
     let base = tint * (1.-transmission);
     let surface_roughness = clamp(material.roughness * mr_sample.g + grain.z * material.detail.w, 0.04, 1.0);
 
@@ -803,7 +914,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let b = cross(geom_n, t) * input.tangent.w;
     var substrate = geom_n;
     if ((material.texture_flags & 2u) != 0u) {
-        let normal_sample = textureSample(normal_texture, base_color_sampler, input.uv).xyz;
+        let normal_sample = sample_map(normal_texture, base_color_sampler, slot_uv(input,1u),material.map_uv[3].w).xyz;
         let tangent_xy = normal_sample.xy * 2.0 - vec2<f32>(1.0);
         // Native BC5 has no blue channel. The software fallback and RGB
         // normal maps supply one. Use the positive tangent hemisphere.
@@ -819,7 +930,45 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // normal-mapped tangent plane so the embossing follows coarse relief.
     let slope = (t * grain.x + b * grain.y) * material.detail.z;
     let n = unit_vector(substrate + slope - substrate * dot(substrate, slope));
-    let coat_n = unit_vector(mix(geom_n, n, 0.67));
+    top_weight=material.emissive_factor.w*layer(input,5u,white).r;
+    top_rough=material.layers.x*layer(input,6u,white).g;
+    let extended=(material.texture_flags&1024u)!=0u;
+    var coat_n=select(unit_vector(mix(geom_n,n,0.67)),geom_n,extended);
+    if ((material.texture_flags&16384u)!=0u){
+        let cn=layer(input,7u,vec4<f32>(0.5,0.5,1.,1.)).xyz*2.-1.;
+        coat_n=unit_vector((t*cn.x+b*cn.y)*material.pbr_data[3].w+geom_n*cn.z);
+    }
+    let spec=material.pbr_data[0];
+    let spec_weight=spec.w*layer(input,8u,white).a;
+    let spec_color=spec.rgb*srgb_linear(layer(input,9u,white).rgb);
+    let dielectric=min(vec3<f32>(1.),spec_color*dielectric_f0())*spec_weight;
+    surface_f0=mix(dielectric,tint,metallic);
+    surface_f90=vec3<f32>(mix(spec_weight,1.,metallic));
+    let cloth=material.pbr_data[1];
+    silk=vec4<f32>(cloth.rgb*srgb_linear(layer(input,10u,white).rgb),cloth.w*layer(input,11u,white).a);
+    let film=material.pbr_data[2];
+    let film_weight=film.x*layer(input,14u,white).r;
+    // Mip selection uses derivatives and must precede the per-pixel branch.
+    let nm=mix(film.z,film.w,layer(input,15u,white).g);
+    if(film_weight>0.){
+        // Two-interface thin film, evaluated at representative RGB wavelengths.
+        let nv=clamp(dot(n,v),0.,1.);
+        let cos_t=sqrt(max(0.,1.-(1.-nv*nv)/(film.y*film.y)));
+        let phase=12.5663706*film.y*nm*cos_t/vec3<f32>(650.,510.,475.);
+        let r1=(1.-film.y)/(1.+film.y);
+        let root=sqrt(min(surface_f0,vec3<f32>(0.9999)));
+        let eta=(1.+root)/(1.-root);
+        let r2=(film.y-eta)/(film.y+eta);
+        let interference=2.*r1*r2*cos(phase);
+        let intensity=(r1*r1+r2*r2+interference)/(1.+r1*r1*r2*r2+interference);
+        surface_f0=mix(surface_f0,clamp(intensity,vec3<f32>(0.),white.rgb),film_weight);
+    }
+    let an=layer(input,16u,vec4<f32>(1.,0.5,1.,1.));
+    let angle=material.pbr_data[3].y+atan2(an.y*2.-1.,an.x*2.-1.);
+    let axis=t*cos(angle)+b*sin(angle);
+    fiber_axis=unit_vector(axis-n*dot(axis,n));
+    anisotropy=material.pbr_data[3].x*an.z;
+    retro=material.pbr_data[3].z*layer(input,17u,white).r;
     // Bound high-frequency highlights using the variance across the pixel
     // footprint. Unfiltered flat surfaces retain their authored roughness.
     let dx = dpdx(n);
@@ -827,13 +976,13 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let variance = min(0.015, 0.08 * (dot(dx, dx) + dot(dy, dy)));
     let a = surface_roughness * surface_roughness;
     let roughness = min(1.0, sqrt(sqrt(a*a + variance)));
-    let glossy_coat = material.emissive_factor.w > 0.1 && material.layers.x < roughness;
+    let glossy_coat = top_weight > 0.1 && top_rough < roughness;
     let ray_normal = select(n, coat_n, glossy_coat);
-    let ray_roughness = select(roughness, material.layers.x, glossy_coat);
+    let ray_roughness = select(roughness, top_rough, glossy_coat);
     let reflected = reflect(-v, ray_normal);
     // A thin coat contributes a narrow peak on top of a broader material.
     // Choose the angular variance of the combined lobe for the planar blur.
-    let coat_weight = material.emissive_factor.w;
+    let coat_weight = top_weight;
     let width = sqrt(mix(roughness*roughness,ray_roughness*ray_roughness,
                          coat_weight/(1.+coat_weight)));
     // Primary optics share the HDR binding with planar reflections.
@@ -850,7 +999,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // A back-facing surface can still scatter transmitted light or expose
     // its varnish. Otherwise both lobes are zero and the PCSS taps are unused.
     let sun_facing = sun_ndotl > 0. || material.translucency > 0.
-        || (material.emissive_factor.w > 0. && dot(coat_n, sun_dir) > 0.);
+        || (top_weight > 0. && dot(coat_n, sun_dir) > 0.);
     if (sun_facing && view.shadow_params.y > 0.5 && object.lighting.y > 0.5) {
         if (sun_radius > 0.0) {
             shadow = soft_shadow(input.world_position, geom_n, sun_dir, input.clip_position.xy);
@@ -891,7 +1040,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         // behind the horizon. Restrict the early rejection to punctual lights.
         if (light.pos_kind.w < 2.5 && dot(n, to_light) <= 0.
             && (material.translucency <= 0. || (has_bake && light.cone_params.w == 1.))
-            && (material.emissive_factor.w <= 0. || dot(coat_n, to_light) <= 0.)) { continue; }
+            && (top_weight <= 0. || dot(coat_n, to_light) <= 0.)) { continue; }
         let ratio2 = dist2 / range2;
         let win = max(1.0 - ratio2 * ratio2, 0.0);
         let diffuse_weight = select(1.0, 1.0 - light.cone_params.w, has_bake);
@@ -928,18 +1077,19 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     // IBL (Diffuse Irradiance + GGX Prefiltered Specular + BRDF LUT) + ambient fallback
-    let f0 = mix(vec3<f32>(dielectric_f0()), base, metallic);
+    let f0 = surface_f0;
     let n_dot_v = max(dot(n, v), 0.0001);
     let brdf = select(vec2<f32>(1.,0.),textureSample(brdf_lut, ibl_sampler,
                       vec2<f32>(n_dot_v, roughness)).rg,view.env_params.z > 0.);
     // Return energy lost to multiple GGX scattering through the broad
     // irradiance lobe. Consume the same energy from the diffuse substrate.
-    let single = min(f0*brdf.x+brdf.y,vec3<f32>(1.));
+    let single = min(f0*brdf.x+surface_f90*brdf.y,vec3<f32>(1.));
     let missing = max(0.,1.-brdf.x-brdf.y);
     let mean_f = f0+(1.-f0)*(1./21.);
     let multiple = single*mean_f*missing/max(vec3<f32>(1.e-5),1.-mean_f*missing);
     let k_d = max(vec3<f32>(0.),1.-single-multiple) * (1.0 - metallic);
-    let r_dir = probe_ray(input.world_position, reflect(-v, n));
+    let bent=unit_vector(mix(n,unit_vector(v-fiber_axis*dot(fiber_axis,v)),anisotropy*(1.-roughness)*0.65));
+    let r_dir = probe_ray(input.world_position, mix(reflect(-v, bent),v,retro));
     let distance_to_edge = min(input.world_position-view.probe_min.xyz, view.probe_max.xyz-input.world_position);
     let inside = select(1.0, smoothstep(-0.08, 0.05, min(distance_to_edge.x, min(distance_to_edge.y, distance_to_edge.z))),
         view.probe_position.w > 0.5);
@@ -981,9 +1131,9 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         let through = base * k_d * (opposite * probe_gain + view.ibl_ambient.rgb);
         indirect += through * material.translucency * mix(0.45,1.,min(visibility,horizon));
     }
-    let coat = material.emissive_factor.w;
+    let coat = top_weight;
     if (coat > 0.0) {
-        let rc = max(material.layers.x, 0.045);
+        let rc = max(top_rough, 0.045);
         let direction = probe_ray(input.world_position, reflect(-v, coat_n));
         let top = textureSampleLevel(prefilter_map, ibl_sampler, direction, rc * view.env_params.x).rgb;
         let nv = max(dot(coat_n, v), 0.0);
@@ -991,6 +1141,8 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         let spec = mix(top*probe_gain*horizon, hit.rgb, hit.w) * (0.04 * lut.x + lut.y);
         indirect = indirect * (1.0 - coat * coat_fresnel(nv)) + coat * spec * visibility;
     }
+    indirect+=silk.rgb*(view.ibl_ambient.rgb+prefiltered*probe_gain)*visibility*
+        pow(1.-min(n_dot_v,1.),mix(5.,1.,silk.w));
     var lit = color + indirect + emissive;
     if (capture && view.reflection.w < 0. && view.probe_position.w > 0.) {
         // The main atmospheric pass runs after the reflection is sampled.

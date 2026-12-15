@@ -683,6 +683,13 @@
 .log-row.error { background: rgba(239, 68, 68, 0.06); }
 
 /* Inspector */
+.pbr-layers { display: grid; gap: 6px; min-width: 0; }
+.pbr-layers details { border-top: 1px solid var(--border-subtle); min-width: 0; }
+.pbr-layers summary { padding: 6px 0 2px; color: var(--text-secondary); cursor: pointer; font-size: 11px; }
+.pbr-layers summary:hover { color: var(--text-primary); }
+.pbr-layers .field-grid { margin-top: 5px; }
+.pbr-vector { display: flex; gap: 3px; min-width: 0; }
+.pbr-vector input { width: 0; min-width: 0; flex: 1; padding-inline: 3px; }
 .inspector-scroll { flex: 1; overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
 .inspector-scroll > .prop-card { flex-shrink: 0; }
 .ins-hero {

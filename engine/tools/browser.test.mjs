@@ -49,6 +49,168 @@ async function copyFreshProject(src, dst) {
   await rm(resolve(dst, ".falx"), { recursive: true, force: true });
 }
 
+async function gltfMaterialFixture() {
+  const file = await readFile("examples/small-scene/assets/models/pavilion.glb");
+  const length = file.readUInt32LE(12);
+  const doc = JSON.parse(file.subarray(20, 20 + length));
+  const data = file.subarray(28 + length);
+  // Clearcoat and transmission both use R. Select an image with a nonzero mask.
+  const png = await readFile("examples/small-scene/assets/textures/stone_albedo.png");
+  const primitive = doc.meshes[0].primitives[0];
+  primitive.attributes.TEXCOORD_1 = primitive.attributes.TEXCOORD_0;
+  const vertices = doc.accessors[primitive.attributes.POSITION].count;
+  const colors = Buffer.alloc(vertices * 4);
+  for (let i = 0; i < vertices; ++i) colors.set([255, 128, 64, 255], 4 * i);
+  const view = doc.bufferViews.push({buffer: 0, byteOffset: data.length, byteLength: colors.length}) - 1;
+  primitive.attributes.COLOR_0 = doc.accessors.push({
+    bufferView: view, type: "VEC4", count: vertices, componentType: 5121, normalized: true
+  }) - 1;
+  const imageView = doc.bufferViews.push({ buffer: 0, byteOffset: data.length + colors.length, byteLength: png.length }) - 1;
+  const blob = Buffer.concat([data, colors, png, Buffer.alloc((4 - png.length % 4) % 4)]);
+  doc.buffers = [{ byteLength: blob.length }];
+  doc.images = [{ bufferView: imageView, mimeType: "image/png", name: "layer_mask" }];
+  doc.textures = [{ source: 0 }];
+  doc.extensions = { KHR_materials_variants: { variants: [{ name: "Unlit" }, { name: "Glass" }] } };
+  primitive.extensions = { KHR_materials_variants: { mappings: [
+    { material: 1, variants: [0] }, { material: 2, variants: [1] },
+  ] } };
+  const transform = { offset: [0.1, 0.2], scale: [2, 3], rotation: 0.6, texCoord: 1 };
+  const map = { index: 0, extensions: { KHR_texture_transform: transform } };
+  doc.materials = [
+    { name: "coat", pbrMetallicRoughness: { baseColorFactor: [0.2, 0.5, 0.8, 1], metallicFactor: 0.3, roughnessFactor: 0.42 },
+      extensions: {
+        KHR_materials_clearcoat: { clearcoatFactor: 0.7, clearcoatTexture: map, clearcoatRoughnessFactor: 0.12 },
+        KHR_materials_specular: { specularFactor: 0.63, specularColorFactor: [1, 0.35, 0.12] },
+        KHR_materials_sheen: { sheenColorFactor: [0.3, 0.2, 0.1], sheenRoughnessFactor: 0.4 },
+        KHR_materials_iridescence: { iridescenceFactor: 0.35 },
+        KHR_materials_anisotropy: { anisotropyStrength: 0.5, anisotropyRotation: 0.7 },
+        KHR_materials_retroreflection: { retroreflectionFactor: 0.25 },
+      } },
+    { name: "flat", extensions: { KHR_materials_unlit: {} } },
+    { name: "glass", pbrMetallicRoughness: { metallicFactor: 0, roughnessFactor: 0.1 },
+      extensions: {
+        KHR_materials_ior: { ior: 1.6 },
+        KHR_materials_transmission: { transmissionFactor: 0.8, transmissionTexture: map },
+        KHR_materials_dispersion: { dispersion: 0.4 },
+        KHR_materials_volume: { thicknessFactor: 0.18, attenuationDistance: 0.4, attenuationColor: [0.8, 1, 0.6] },
+        KHR_materials_emissive_strength: { emissiveStrength: 3.2 },
+      } },
+  ];
+  doc.extensionsUsed = ["KHR_materials_variants", "KHR_texture_transform", ...doc.materials.flatMap(m => Object.keys(m.extensions))];
+  const json = Buffer.from(JSON.stringify(doc));
+  const padded = Buffer.concat([json, Buffer.alloc((4 - json.length % 4) % 4, 32)]);
+  const header = Buffer.alloc(20);
+  header.write("glTF");
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(28 + padded.length + blob.length, 8);
+  header.writeUInt32LE(padded.length, 12);
+  header.write("JSON", 16);
+  const bin = Buffer.alloc(8);
+  bin.writeUInt32LE(blob.length, 0);
+  bin.write("BIN", 4);
+  return Buffer.concat([header, padded, bin, blob]);
+}
+
+test("GLB layered material variants render and survive extraction, editing and reload", { timeout: 240000 }, async () => {
+  await mkdir("build/verification", { recursive: true });
+  const root = await mkdtemp("build/verification/gltf-layers-");
+  const projectDir = resolve(root, "small-scene");
+  await copyFreshProject("examples/small-scene", projectDir);
+  await writeFile(resolve(projectDir, "assets/models/layers.glb"), await gltfMaterialFixture());
+  const server = await start(buildCli(), ["serve", "--project", projectDir, "--port", "0", "--host", "127.0.0.1"]);
+  const { base } = server;
+  let browser;
+  try {
+    browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+    const page = await browser.newPage({ viewport: { width: 1740, height: 1160 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    page.on("console", m => {
+      if (m.type() === "error" || /validation error/i.test(m.text())) errors.push(m.text());
+    });
+    const el = selector => page.locator(selector);
+    await page.goto(base);
+    await el("#loading").waitFor({ state: "hidden" });
+    await el('[data-folder="/assets/models"]').click();
+    const model = el('[data-package-path="/assets/models/layers"]');
+    await model.dblclick();
+    const choice = el("#me-variant");
+    await choice.waitFor();
+    const snapshot = async (id, material) => {
+      if (await choice.inputValue() !== String(id)) await choice.selectOption(String(id));
+      await page.waitForFunction(([id, name]) => document.querySelector("#me-variant")?.value === String(id) &&
+        document.querySelector("#me-slot-mat option:checked")?.textContent?.includes(name) &&
+        document.querySelector("#viewport")?.dataset.assetsSettled === "true", [id, material]);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const png = await el("#viewport").screenshot({ path: resolve(root, material + ".png") });
+      return await page.evaluate(async data => {
+        const img = new Image();
+        img.src = "data:image/png;base64," + data;
+        await img.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 32;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, 32, 32);
+        return Array.from(ctx.getImageData(16, 16, 1, 1).data);
+      }, png.toString("base64"));
+    };
+    const original = await snapshot(-1, "coat");
+    const flat = await snapshot(0, "flat");
+    const glass = await snapshot(1, "glass");
+    // Unlit must show the warm vertex color on the model, even after backend sync.
+    assert.ok(flat[0] > flat[1] + 10 && flat[1] > flat[2] + 15 && flat[0] > 180, String(flat));
+    const distance = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));
+    assert.ok(distance(original, flat) > 25);
+    assert.ok(distance(glass, flat) > 45);
+    const meta = await readFile(resolve(projectDir, "assets/models/layers.glb.meta"), "utf8");
+    assert.match(meta, /active_variant = 1/);
+    assert.ok(distance(await snapshot(-1, "coat"), original) < 6);
+    const extract = page.waitForResponse(r => r.url().endsWith("/extract"));
+    await el("#inspector-body").getByText("coat (Material)", { exact: true }).locator("..").getByRole("button").click();
+    const response = await extract;
+    if (!response.ok()) throw Error(await response.text());
+    await el('[data-folder="/assets/extracted"]').click();
+    await el('[data-package-path="/assets/extracted/coat"]').dblclick();
+    assert.equal(await el("#mat-shading").inputValue(), "lit");
+    assert.equal(await el("#pbr-specular").inputValue(), "0.63");
+    assert.equal(await el("#mat-clearcoat").inputValue(), "0.7");
+    assert.equal(await el("#mat-coat_roughness").inputValue(), "0.12");
+    await el(".pbr-layers").getByText("独立贴图与 UV").click();
+    await el("#pbr-slot").selectOption("coat");
+    assert.equal(await el("#pbr-uv").inputValue(), "1");
+    assert.equal(await el("#pbr-rotation").inputValue(), "0.6");
+    assert.ok(await el("#pbr-map").inputValue());
+    await page.waitForFunction(() => document.querySelector("#viewport").dataset.assetsSettled === "true");
+    await page.screenshot({ path: resolve(root, "controls.png") });
+    const preview = () => el("#viewport").screenshot();
+    const coated = await preview();
+    await el("#mat-clearcoat").fill("0");
+    await el("#mat-clearcoat").blur();
+    assert.ok(!coated.equals(await preview()), "editing clearcoat should change the preview");
+    await el("#mat-clearcoat").fill("0.7");
+    await el("#mat-clearcoat").blur();
+    await el("#pbr-rotation").fill("0.25");
+    await el("#pbr-rotation").blur();
+    await el("#mat-shading").selectOption("unlit");
+    const saved = page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith("/api/project/files"));
+    await el("#save-project").click();
+    assert.ok((await saved).ok());
+    const material = await readFile(resolve(projectDir, "assets/extracted/coat.material.toml"), "utf8");
+    assert.match(material, /unlit = true/);
+    assert.match(material, /rotation = 0.25/);
+    assert.match(material, /specular = 0.63/);
+    await page.reload();
+    await el("#loading").waitFor({ state: "hidden" });
+    await el('[data-folder="/assets/extracted"]').click();
+    await el('[data-package-path="/assets/extracted/coat"]').dblclick();
+    assert.equal(await el("#mat-shading").inputValue(), "unlit");
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser?.close();
+    server.process.kill();
+  }
+});
+
 test("editor dev mode serves single-project backend, zero raw image exposure, same-origin APIs and HMR", { timeout: 240000 }, async () => {
   await mkdir("build/verification", { recursive: true });
   const root = await mkdtemp("build/verification/dev-editor-");

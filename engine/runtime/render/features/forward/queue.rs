@@ -97,7 +97,15 @@ impl FrameQueue {
                             mask,
                         });
                     }
-                    if full && mat.transmissive {
+                    if mat.transmissive
+                        && (full
+                            || pass
+                                .assets
+                                .get_material_by_uid(mat_uid)
+                                .is_some_and(|(_, m)| {
+                                    m.pbr.as_ref().is_some_and(|p| p.transmission > 0.)
+                                }))
+                    {
                         if let Some((_, source)) = pass.assets.get_material_by_uid(mat_uid)
                             && let Some(glass) = source.transmission
                             && glass.lens_radius > 0.

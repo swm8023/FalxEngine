@@ -22,7 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 // v4: single-file RFC 8878 lossless zstd `.fcook` payloads in `.falx/cache/<platform>/<uid>.fcook`
 // and `.fpak` v3 entries (decoded transparently across all platforms via `CookedAsset::decode_auto`).
-pub const COOKER_VERSION: u32 = 4;
+// v5: glTF materials, vertex colors and additional UV sets.
+pub const COOKER_VERSION: u32 = 5;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
 
@@ -216,7 +217,10 @@ fn cook_record_with_bytes(
                             .or_else(|| model_meta.material_overrides.get(&submesh.name))
                         {
                             submesh.default_material = Some(overridden);
-                        } else if let Some(Some(mat_idx)) = mesh_entry.material_slots.get(slot_idx)
+                        } else if let Some(mat_idx) = model_meta
+                            .active_variant
+                            .and_then(|id| mesh_entry.variants.get(slot_idx)?.get(&id))
+                            .or_else(|| mesh_entry.material_slots.get(slot_idx)?.as_ref())
                         {
                             if let Some(mat_sub) = model_meta.sub_assets.iter().find(|s| {
                                 s.kind == ResourceKind::Material
@@ -238,21 +242,14 @@ fn cook_record_with_bytes(
                             record.source_file
                         ))
                     })?;
-                    let mut mat = mat_entry.material.clone();
-                    let resolve_img = |img_idx: Option<usize>| -> Option<AssetUid> {
-                        let idx = img_idx? as u32;
+                    let mat = mat_entry.resolve(|image| {
+                        let idx = image as u32;
                         model_meta
                             .sub_assets
                             .iter()
                             .find(|s| s.kind == ResourceKind::Texture && s.source_index == idx)
                             .map(|s| s.extracted_to.unwrap_or(s.uid))
-                    };
-                    mat.base_color_texture = resolve_img(mat_entry.base_color_image);
-                    mat.normal_texture = resolve_img(mat_entry.normal_image);
-                    mat.metallic_roughness_texture =
-                        resolve_img(mat_entry.metallic_roughness_image);
-                    mat.occlusion_texture = resolve_img(mat_entry.occlusion_image);
-                    mat.emissive_texture = resolve_img(mat_entry.emissive_image);
+                    });
                     Ok(CookedAsset::Material(mat))
                 }
                 ResourceKind::Texture => {

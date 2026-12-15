@@ -141,6 +141,34 @@ impl AssetRegistry {
     }
 }
 
+fn record_texture_usage(mat: &MaterialToml, usages: &mut BTreeMap<AssetUid, TextureType>) {
+    use falx_runtime::fileloader::pbr::MapSlot;
+    let mut record = |uid: Option<AssetUid>, usage| {
+        if let Some(uid) = uid {
+            // Never reduce a packed multichannel texture to its occlusion channel.
+            let existing = usages.entry(uid).or_insert(usage);
+            if *existing == TextureType::Grayscale {
+                *existing = usage;
+            }
+        }
+    };
+    record(mat.normal_texture, TextureType::Normal);
+    record(mat.metallic_roughness_texture, TextureType::Masks);
+    record(mat.base_color_texture, TextureType::Color);
+    record(mat.emissive_texture, TextureType::Color);
+    record(mat.occlusion_texture, TextureType::Grayscale);
+    if let Some(pbr) = &mat.pbr {
+        for (slot, map) in &pbr.maps {
+            let usage = match slot {
+                MapSlot::CoatNormal => TextureType::Normal,
+                MapSlot::SpecularColor | MapSlot::SheenColor => TextureType::Color,
+                _ => TextureType::Masks,
+            };
+            record(map.texture, usage);
+        }
+    }
+}
+
 /// Scans a directory workspace (`files` map keyed by forward-slash relative path from `<ProjectRoot>`).
 /// - Freely traverses `assets/` (ignoring `scripts/`, `.falx/`, `settings/`, `project.toml`, dotfiles).
 /// - Native TOML assets (`.scene.toml`, `.material.toml`, `.shader.toml`, `.anim.toml`) never create `.meta`.
@@ -195,21 +223,7 @@ pub fn scan_workspace(
             })?;
         } else if lower.ends_with(".material.toml") {
             let mat = MaterialToml::parse(&rel_path, source_bytes)?;
-            for (uid, usage) in [
-                (mat.normal_texture, TextureType::Normal),
-                (mat.metallic_roughness_texture, TextureType::Masks),
-                (mat.base_color_texture, TextureType::Color),
-                (mat.emissive_texture, TextureType::Color),
-                (mat.occlusion_texture, TextureType::Grayscale),
-            ] {
-                if let Some(uid) = uid {
-                    // A packed ORM can be referenced by both MR and AO.
-                    let existing = usages.entry(uid).or_insert(usage);
-                    if *existing == TextureType::Grayscale {
-                        *existing = usage;
-                    }
-                }
-            }
+            record_texture_usage(&mat, &mut usages);
             let pkg = source_to_package_path(&rel_path, ".material.toml")?;
             registry.insert(AssetRecord {
                 uid: mat.uid,
@@ -418,20 +432,7 @@ pub fn scan_store_with_options(
         } else if lower.ends_with(".material.toml") {
             let source_bytes = store.read_file(&rel_path)?;
             let mat = MaterialToml::parse(&rel_path, &source_bytes)?;
-            for (uid, usage) in [
-                (mat.normal_texture, TextureType::Normal),
-                (mat.metallic_roughness_texture, TextureType::Masks),
-                (mat.base_color_texture, TextureType::Color),
-                (mat.emissive_texture, TextureType::Color),
-                (mat.occlusion_texture, TextureType::Grayscale),
-            ] {
-                if let Some(uid) = uid {
-                    let existing = usages.entry(uid).or_insert(usage);
-                    if *existing == TextureType::Grayscale {
-                        *existing = usage;
-                    }
-                }
-            }
+            record_texture_usage(&mat, &mut usages);
             let pkg = source_to_package_path(&rel_path, ".material.toml")?;
             registry.insert(AssetRecord {
                 uid: mat.uid,
@@ -632,7 +633,7 @@ pub fn find_referencers_in_store(
                 .is_some_and(|m| {
                     m.model
                         .as_ref()
-                        .is_some_and(|mm| mm.material_overrides.values().any(|u| *u == target_uid))
+                        .is_some_and(|mm| mm.references(target_uid))
                 })
         } else {
             false
@@ -665,7 +666,7 @@ pub fn find_referencers(files: &BTreeMap<String, Vec<u8>>, target_uid: AssetUid)
             AssetMeta::parse(path, bytes).is_ok_and(|m| {
                 m.model
                     .as_ref()
-                    .is_some_and(|mm| mm.material_overrides.values().any(|u| *u == target_uid))
+                    .is_some_and(|mm| mm.references(target_uid))
             })
         } else {
             false

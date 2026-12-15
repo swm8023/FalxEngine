@@ -64,6 +64,7 @@ struct PreparedMaterial {
     double_sided: bool,
     transmissive: bool,
     mat_buf: gfx::Buffer,
+    map_buf: gfx::Buffer,
     bc_view: gfx::TextureView,
     norm_view: gfx::TextureView,
     mr_view: gfx::TextureView,
@@ -96,10 +97,11 @@ impl PreparedMaterial {
         mat_uid: AssetUid,
         keys: &mut ForwardKeys,
     ) -> Result<Self> {
-        let (mat_buf, shader_uid, key, alpha, double_sided, transmissive, tex_uids) = {
+        let (mat_buf, map_buf, shader_uid, key, alpha, double_sided, transmissive, tex_uids) = {
             let m = cache.material(device, &pass.assets, mat_uid)?;
             (
                 m.uniform_buffer.clone(),
+                m.map_buffer.clone(),
                 m.shader_uid,
                 keys.lookup(shaders, m)?,
                 m.alpha_mode,
@@ -153,6 +155,7 @@ impl PreparedMaterial {
             double_sided,
             transmissive,
             mat_buf,
+            map_buf,
             bc_view,
             norm_view,
             mr_view,
@@ -505,6 +508,7 @@ pub(crate) fn prepare_view_draws(
                 double_sided,
                 transmissive,
                 mat_buf,
+                map_buf,
                 bc_view,
                 norm_view,
                 mr_view,
@@ -612,6 +616,7 @@ pub(crate) fn prepare_view_draws(
                 view_buf: chosen_view_buf,
                 obj_buf: obj_buf.clone(),
                 mat_buf,
+                map_buf,
                 bc_view,
                 norm_view,
                 mr_view,
@@ -729,6 +734,7 @@ pub fn record_deferred_draws(
                 ("view", &d.view_buf),
                 ("object", &d.obj_buf),
                 ("material", &d.mat_buf),
+                ("layer_texels", &d.map_buf),
             ],
             &[
                 ("base_color_texture", &d.bc_view),

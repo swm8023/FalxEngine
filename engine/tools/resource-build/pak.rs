@@ -259,6 +259,7 @@ mod tests {
         // Add native TOML assets (no .meta generated) referencing external assets by UID ONLY.
         let mat_uid = AssetUid::deterministic("test", "/assets/looks/copper");
         let mat_toml = MaterialToml {
+            pbr: None,
             uid: mat_uid,
             shader: falx_runtime::fileloader::uid::builtin_uids::lit_shader(),
             base_color: [1.0, 1.0, 1.0, 1.0],

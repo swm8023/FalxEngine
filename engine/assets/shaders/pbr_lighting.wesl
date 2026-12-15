@@ -73,3 +73,46 @@ public fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
     let e = 0.14;
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
+
+// UV transform rows are packed by material_maps::uniform. All silhouette passes
+// must select the same raw UV channel before object lightmap scale/bias.
+public fn map_coord(a:vec4<f32>, b:vec4<f32>, uv:vec2<f32>, uv1:vec2<f32>, extra:vec4<f32>) -> vec2<f32> {
+    let st = select(select(uv,uv1,a.w==1.),select(extra.xy,extra.zw,a.w==3.),a.w>=2.);
+    return vec2<f32>(dot(a.xy,st)+a.z,dot(b.xy,st)+b.z);
+}
+
+public fn wrap_coord(st:vec2<f32>, code:f32, size:vec2<f32>) -> vec2<f32> {
+    if (code==0.) { return st; }
+    let flags=vec2<u32>(u32(code)&3u,(u32(code)>>2u)&3u);
+    let mirror=1.-abs(fract(st*0.5)*2.-1.);
+    let edge=0.5/size;
+    return select(st,clamp(select(st,mirror,flags==vec2<u32>(2u)),edge,1.-edge),flags!=vec2<u32>(0u));
+}
+
+// material_maps::uniform packs glTF sampler modes in the high bits of code.
+// Compute gradients before wrapping. Return the chosen level and nearest flag.
+public fn map_filter(st:vec2<f32>, code:u32, size:vec2<u32>) -> vec2<f32> {
+    let pixel = st * vec2<f32>(size);
+    let dx = dpdx(pixel);
+    let dy = dpdy(pixel);
+    let footprint = max(dot(dx,dx),dot(dy,dy));
+    let nearest = (code & select(16u,32u,footprint>1.)) != 0u;
+    let lod = select(0.5*log2(max(1.,footprint)),0.,(code&64u)!=0u);
+    return vec2<f32>(select(lod,round(lod),(code&128u)!=0u),select(0.,1.,nearest));
+}
+
+fn map_level(tex:texture_2d<f32>, smp:sampler, st:vec2<f32>, code:f32, level:u32, point:bool) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(tex,level));
+    let p = wrap_coord(st,code,size);
+    if (point) { return textureLoad(tex,vec2<i32>(floor(fract(p)*size)),i32(level)); }
+    return textureSampleLevel(tex,smp,p,f32(level));
+}
+
+public fn sample_map(tex:texture_2d<f32>, smp:sampler, st:vec2<f32>, code:f32) -> vec4<f32> {
+    if (code==0.) { return textureSample(tex,smp,st); }
+    let sampling = map_filter(st,u32(code),textureDimensions(tex));
+    let lod = min(sampling.x,f32(textureNumLevels(tex)-1u));
+    let value = map_level(tex,smp,st,code,u32(lod),sampling.y>0.);
+    if (fract(lod)==0.) { return value; }
+    return mix(value,map_level(tex,smp,st,code,u32(lod)+1u,sampling.y>0.),fract(lod));
+}

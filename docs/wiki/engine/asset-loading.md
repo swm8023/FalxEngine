@@ -2,7 +2,7 @@
 
 # 资源加载流程、优化与多平台处理
 
-FalxEngine 的资源加载体系围绕三个核心目标设计：跨平台共用同一套运行时解码与异步流式机制；Web 端在零前端缓存且零原图暴露的前提下，实现大型场景 10 秒内完整收敛；不同图形后端按各自硬件能力获取最优纹理与 Shader 产物。下文说明均基于当前代码库（`COOKER_VERSION = 4`、`.fpak` v3）。
+FalxEngine 的资源加载体系围绕三个核心目标设计：跨平台共用同一套运行时解码与异步流式机制；Web 端在零前端缓存且零原图暴露的前提下，实现大型场景 10 秒内完整收敛；不同图形后端按各自硬件能力获取最优纹理与 Shader 产物。下文说明均基于当前代码库（`COOKER_VERSION = 5`、`.fpak` v3）。
 
 ## 核心不变量与边界
 
@@ -31,13 +31,19 @@ FalxEngine 的资源加载体系围绕三个核心目标设计：跨平台共用
 
 [导入器](../../../engine/tools/resource-build/import_gltf.rs) 支持浮点 UV 和归一化的 8 位、16 位无符号整数 UV。模型使用 glTF 材质槽中的索引关联底色、法线、金属度与粗糙度、环境遮蔽和自发光贴图。没有材质的槽位使用引擎默认材质。
 
+[材质导入器](../../../engine/tools/resource-build/gltf_material.rs) 按 glTF 的贴图索引查找图像，再把图像转换为项目 UID。底色与自发光使用 sRGB。金属度取 B 通道，粗糙度取 G 通道，遮蔽取 R 通道。顶点色 `COLOR_0` 与底色因子、底色贴图逐分量相乘。18 个贴图槽各自保存坐标集（`TEXCOORD_0` 到 `TEXCOORD_3`）、缩放、旋转、偏移、寻址和过滤方式。`KHR_texture_transform.texCoord` 优先于贴图原有的坐标集。
+
+[内置 Lit](../../../engine/assets/shaders/lit.wesl) 处理金属度与粗糙度、清漆、镜面反射、织物光泽、各向异性、虹彩、逆反射、自发光倍率、折射率、透射、体积衰减和色散。Unlit 模式只使用底色、顶点色和透明设置。五个核心贴图槽直接采样平台纹理。为适配 WebGPU 的采样纹理数量限制，[扩展贴图](../../../engine/runtime/render/material_maps.rs) 共享一个只读缓冲，每张图最长边为 512 像素，同一材质内重复引用的图像只存一份。透射读取屏幕内的不透明物体，虹彩采用三个代表波长近似计算。
+
+模型检查器的“材质变体”把选择写到 `model.active_variant`，影响整个模型。[构建器](../../../engine/tools/resource-build/cook.rs) 优先应用单独指定的材质槽，其次查找所选变体的映射。未映射的图元沿用原始材质。内嵌材质只读，点击“提取”后，编辑器生成独立的 `.material.toml`，并在模型的 `.meta` 中用 `extracted_to` 记录新 UID。双击提取的材质即可在[材质面板](../../../engine/editor/ui/src/panels/PbrControls.tsx) 编辑。源模型和已有 UID 保持不变。
+
 [资源浏览器](../../../engine/editor/ui/src/panels/ContentBrowserPanel.tsx) 默认折叠模型。点击缩略图右侧的箭头可展开网格、材质、贴图和动作。搜索和类型筛选也能找到折叠的子资产。主资源对应第一个网格。各网格的[缩略图](../../../engine/tools/cli/mesh_thumbnail.rs) 按需生成，缓存在 `.falx/thumbnails/<uid>.png`。
 
 [模型元数据](../../../engine/tools/resource-build/meta.rs) 中的 `model.info` 记录蒙皮名称、关节列表、绑定网格、带权重的图元数量、是否提供逆绑定矩阵，以及动作名称、时长、轨道数和关键帧总数。模型检查器读取这些摘要，无需逐段构建动作缓存。旧版 `.meta` 缺少摘要时，[编辑器服务](../../../engine/tools/cli/project_server.rs) 在检查模型时解析源文件，重新导入后写入摘要。蒙皮模型目前仅支持静态网格预览和信息查看。
 
 ### `FLXZ0001` 单文件无损压缩与 `.fpak` v3 容器
 
-在 `COOKER_VERSION = 4` 下，所有经 [cook.rs](../../../engine/tools/resource-build/cook.rs) 落盘或打入 `.fpak` v3 的 `.fcook` 文件遵循统一编码规则：
+缓存构建版本从 4 升到 5 后，旧缓存会在下次请求时自动重建。所有经 [cook.rs](../../../engine/tools/resource-build/cook.rs) 落盘或打入 `.fpak` v3 的 `.fcook` 文件遵循统一编码规则：
 
 - 当原始 Cooked 载荷长度不小于 `128` 字节，且经 RFC 8878 zstd（level `3`）压缩后满足 `16 + compressed.len() < raw.len()` 时，写入 Falx 统一的 16 字节封装头及压缩帧：
   - 字节 `0..8`：魔数 `FLXZ0001`（与 `FLXSCN03`、`FLXMSH01`、`FLXTEX01`、`FLXIBL01`、`FLXMAT01`、`FLXANM01`、`FLXPACK1` 保持一致的 8 字节 `FLX*` 自描述前缀）。
@@ -175,7 +181,7 @@ sequenceDiagram
 - 此前每张纹理需经历 `engine_input` 零填充分配 → JS 写入 Wasm 内存 → `TextureAsset::decode` 二次 `.to_vec()` 拷贝 → 长期驻留 `AssetStore` 等待下一帧 `rAF` 上传且永不释放，造成主线程多拷贝 `1,617 MiB` 且 Wasm 线性内存膨胀至 `1,965.5 MiB`。
 - 优化后：
   1. [TextureAssetRef](../../../engine/runtime/fileloader/cooked.rs) 直接借用输入切片校验并解析 Mip 布局，零 `.to_vec()` 分配。
-  2. `try_upload_input_texture_zero_copy`（[browser.rs](../../../engine/runtime/application/browser.rs)）在纹理到达 `editor_apply_cooked_asset` 时立即直传 WebGPU，[AssetStore](../../../engine/runtime/scene/assets.rs) 仅递增并保留版本号供 [GpuResourceCache](../../../engine/runtime/render/cache.rs) 命中，CPU 像素不落地驻留；非直传路径（如 IBL 与 Web 播放器）也启用 `release_cpu_textures_after_upload`，在上传后立即释放 CPU 载荷。
+  2. `try_upload_input_texture_zero_copy`（[browser.rs](../../../engine/runtime/application/browser.rs)）在纹理到达 `editor_apply_cooked_asset` 时立即直传 WebGPU，[AssetStore](../../../engine/runtime/scene/assets.rs) 仅递增并保留版本号供 [GpuResourceCache](../../../engine/runtime/render/cache.rs) 命中，上传后释放完整 CPU 载荷。为支持后续绑定扩展贴图，GPU 资源缓存对每张适用的二维纹理保留一层最长边不超过 512 像素的 Mip。非直传路径（如 IBL 与 Web 播放器）也启用 `release_cpu_textures_after_upload`。
   3. `BrowserState::input` 对 `<= 8 MiB` 输入复用同一切片高水位缓冲，避免重复 `dlmalloc` 与零填充；遇到超大 4K 光照图时，在上传后立即归还内存。
 - **收益**：主线程 Wasm 线性内存峰值由 `1,965.5 MiB` 降至 **`151.2 ~ 166.3 MiB`**（下降 92%）。
 

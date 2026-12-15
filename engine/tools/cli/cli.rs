@@ -545,6 +545,8 @@ mod tests {
             let t0 = [-s0, 0.0, c0, 1.0];
             let t1 = [-s1, 0.0, c1, 1.0];
             vertices.push(MeshVertex {
+                color: [1.; 4],
+                extra_uv: [0.; 4],
                 position: [c0 * radius, -half_h, s0 * radius],
                 normal: n0,
                 tangent: t0,
@@ -552,6 +554,8 @@ mod tests {
                 lightmap_uv: [0.; 2],
             });
             vertices.push(MeshVertex {
+                color: [1.; 4],
+                extra_uv: [0.; 4],
                 position: [c1 * radius, -half_h, s1 * radius],
                 normal: n1,
                 tangent: t1,
@@ -559,6 +563,8 @@ mod tests {
                 lightmap_uv: [0.; 2],
             });
             vertices.push(MeshVertex {
+                color: [1.; 4],
+                extra_uv: [0.; 4],
                 position: [c1 * radius, half_h, s1 * radius],
                 normal: n1,
                 tangent: t1,
@@ -566,6 +572,8 @@ mod tests {
                 lightmap_uv: [0.; 2],
             });
             vertices.push(MeshVertex {
+                color: [1.; 4],
+                extra_uv: [0.; 4],
                 position: [c0 * radius, half_h, s0 * radius],
                 normal: n0,
                 tangent: t0,
@@ -578,6 +586,8 @@ mod tests {
         for (sign, y) in [(1.0_f32, half_h), (-1.0_f32, -half_h)] {
             let center = vertices.len() as u32;
             vertices.push(MeshVertex {
+                color: [1.; 4],
+                extra_uv: [0.; 4],
                 position: [0.0, y, 0.0],
                 normal: [0.0, sign, 0.0],
                 tangent: [1.0, 0.0, 0.0, 1.0],
@@ -588,6 +598,8 @@ mod tests {
                 let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
                 let (s, c) = a.sin_cos();
                 vertices.push(MeshVertex {
+                    color: [1.; 4],
+                    extra_uv: [0.; 4],
                     position: [c * radius, y, s * radius],
                     normal: [0.0, sign, 0.0],
                     tangent: [1.0, 0.0, 0.0, 1.0],
@@ -642,6 +654,8 @@ mod tests {
                 let ny = cp;
                 let nz = sp * st;
                 vertices.push(MeshVertex {
+                    color: [1.; 4],
+                    extra_uv: [0.; 4],
                     position: [nx * radius, ny * radius, nz * radius],
                     normal: [nx, ny, nz],
                     tangent: [-st, 0.0, ct, 1.0],
@@ -723,6 +737,7 @@ mod tests {
 
             let make_mat =
                 |uid, base_color, metallic, roughness, base_color_texture| MaterialToml {
+                    pbr: None,
                     uid,
                     shader: builtin_uids::lit_shader(),
                     base_color,
@@ -1109,6 +1124,7 @@ mod tests {
             files.insert(
                 "assets/materials/carved_stone.material.toml".into(),
                 MaterialToml {
+                    pbr: None,
                     uid: mat_stone,
                     shader: builtin_uids::lit_shader(),
                     base_color: [1.0, 1.0, 1.0, 1.0],
@@ -1140,6 +1156,7 @@ mod tests {
             files.insert(
                 "assets/materials/polished_gold.material.toml".into(),
                 MaterialToml {
+                    pbr: None,
                     uid: mat_gold,
                     shader: builtin_uids::lit_shader(),
                     base_color: [0.98, 0.78, 0.34, 1.0],
@@ -1171,6 +1188,7 @@ mod tests {
             files.insert(
                 "assets/materials/emissive_beacon.material.toml".into(),
                 MaterialToml {
+                    pbr: None,
                     uid: mat_emissive,
                     shader: builtin_uids::lit_shader(),
                     base_color: [0.85, 0.94, 1.0, 1.0],
@@ -1202,6 +1220,7 @@ mod tests {
             files.insert(
                 "assets/materials/floor_slate.material.toml".into(),
                 MaterialToml {
+                    pbr: None,
                     uid: mat_floor,
                     shader: builtin_uids::lit_shader(),
                     base_color: [0.34, 0.38, 0.44, 1.0],

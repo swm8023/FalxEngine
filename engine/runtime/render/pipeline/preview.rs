@@ -5,7 +5,7 @@ use super::{
     composition::{Recipe, Stage::*},
 };
 use crate::render::features::{
-    forward::{ForwardOpaqueFeature, TransparentFeature},
+    forward::{ForwardOpaqueFeature, OpaqueSnapshotFeature, TransparentFeature},
     shadow::ShadowFeature,
     skybox::SkyboxFeature,
 };
@@ -20,6 +20,7 @@ impl PreviewPipeline {
             Builtin(&ForwardOpaqueFeature),
             Builtin(&SkyboxFeature),
             Extensions(AfterOpaque),
+            Builtin(&OpaqueSnapshotFeature),
             Builtin(&TransparentFeature),
             Extensions(BeforePost),
             Output,

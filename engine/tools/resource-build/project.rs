@@ -138,6 +138,8 @@ impl RenderSettings {
 /// Native `.material.toml` authoring schema (no `.meta`, UID-only cross-asset references).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MaterialToml {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pbr: Option<Box<falx_runtime::fileloader::pbr::PbrFeatures>>,
     pub uid: AssetUid,
     #[serde(default = "builtin_uids::lit_shader")]
     pub shader: AssetUid,
@@ -219,6 +221,7 @@ impl MaterialToml {
 
     pub fn to_cooked(&self) -> Result<MaterialAsset> {
         let asset = MaterialAsset {
+            pbr: self.pbr.clone(),
             shader: self.shader,
             base_color: self.base_color,
             emissive_factor: self.emissive_factor,
@@ -250,6 +253,7 @@ impl MaterialToml {
     pub fn from_cooked(uid: AssetUid, asset: &MaterialAsset) -> Self {
         Self {
             uid,
+            pbr: asset.pbr.clone(),
             shader: asset.shader,
             base_color: asset.base_color,
             emissive_factor: asset.emissive_factor,
@@ -290,6 +294,9 @@ impl MaterialToml {
         .flatten()
         {
             out.push(uid);
+        }
+        if let Some(pbr) = &self.pbr {
+            out.extend(pbr.maps.values().filter_map(|m| m.texture));
         }
         out
     }

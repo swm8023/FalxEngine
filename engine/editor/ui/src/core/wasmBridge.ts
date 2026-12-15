@@ -390,6 +390,12 @@ export class WasmEngineBridge implements EngineBridge {
   async inspectModel(uid: string): Promise<ModelInspection> {
     return this.reqClient().inspectModel(uid);
   }
+  async setModelVariant(modelUid: string, variant: number): Promise<void> {
+    const engine = this.reqEngine();
+    engine.call("editor_prepare_model_variant_write", modelUid, variant);
+    const { path, content } = JSON.parse(engine.decoder.decode(engine.output()));
+    await this.reqClient().persistMetaAndHotSwap(modelUid, path, content);
+  }
   async overrideModelSlot(modelUid: string, slotKey: string, matUid: string): Promise<void> {
     const engine = this.reqEngine();
     engine.call("editor_prepare_model_slot_write", modelUid, slotKey, matUid);

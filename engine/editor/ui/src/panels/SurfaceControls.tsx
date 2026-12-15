@@ -61,7 +61,8 @@ export function PlaneControls({ value, commit }: {
   </>;
 }
 
-export function SurfaceControls({ mat, commit, drag }: {
+export function SurfaceControls({ mat, commit, drag, builtinLit }: {
+  builtinLit: boolean;
   mat: MaterialData; commit: (m: MaterialData) => void; drag: (m: MaterialData) => void;
 }) {
   const opacity = mat.base_color[3];
@@ -90,7 +91,7 @@ export function SurfaceControls({ mat, commit, drag }: {
     </label>
     {mat.alpha_mode !== "opaque" && slider("mat-opacity", "不透明度", opacity, v =>
       drag({ ...mat, base_color: [mat.base_color[0], mat.base_color[1], mat.base_color[2], v] }))}
-    {mat.alpha_mode === "blend" && (
+    {!mat.pbr?.unlit && mat.alpha_mode === "blend" && (!mat.pbr || mat.transmission) && (
       <label className="field-grid" title="基础色表示吸收距离上的透光颜色。不透明度控制整层玻璃的覆盖率。">
         <span className="field-label">玻璃折射</span>
         <input type="checkbox" id="mat-transmit" checked={!!mat.transmission}
@@ -98,7 +99,7 @@ export function SurfaceControls({ mat, commit, drag }: {
             ? { amount: 1, ior: 1.5, thickness: 0.008, attenuation_distance: 0.1 } : undefined })} />
       </label>
     )}
-    {mat.transmission && <>
+    {!mat.pbr?.unlit && mat.transmission && <>
       {slider("mat-transmission", "透射率", mat.transmission.amount, amount =>
         drag({ ...mat, transmission: { ...mat.transmission!, amount } }))}
       {([["ior", "折射率", 1, 3], ["thickness", "厚度 (m)", 0, 100],
@@ -115,10 +116,11 @@ export function SurfaceControls({ mat, commit, drag }: {
     </>}
     {mat.alpha_mode === "mask" && slider("mat-cutoff", "裁切阈值", mat.alpha_cutoff, v =>
       drag({ ...mat, alpha_cutoff: v }))}
-    {mat.alpha_mode !== "additive" && ([
+    {!mat.pbr?.unlit && mat.alpha_mode !== "additive" && ([
       ["occlusion_strength", "遮蔽强度"], ["clearcoat", "清漆强度"], ["coat_roughness", "清漆粗糙度"],
       ["sheen", "织物光泽"], ["translucency", "薄材质透光"],
-    ] as const).map(([k, name]) => k === "coat_roughness" && mat.clearcoat === 0 ? null :
+    ] as const).filter(([k]) => !builtinLit || (k !== "clearcoat" && k !== "coat_roughness"))
+      .map(([k, name]) => k === "coat_roughness" && mat.clearcoat === 0 ? null :
       slider("mat-" + k, name, mat[k], v => drag({ ...mat, [k]: v })))}
     {["UV 缩放", "UV 偏移"].map((label, row) => (
       <div className="vec3-row" key={label}>
@@ -134,6 +136,7 @@ export function SurfaceControls({ mat, commit, drag }: {
         })}
       </div>
     ))}
+    {!mat.pbr?.unlit && <>
     <div className="field-grid">
       <label className="field-label" htmlFor="mat-energy">自发光强度</label>
       <ScalarInput id="mat-energy" label="自发光强度" value={intensity} min={0} max={65504} step={0.1}
@@ -155,6 +158,7 @@ export function SurfaceControls({ mat, commit, drag }: {
           max={key === "fps" ? 240 : 256} step={key === "fps" ? 0.1 : 1}
           onCommit={v => commit({ ...mat, emissive_animation: { ...frames, [key]: v } })} />
       </div>)}
+    </>}
   </>;
 }
 

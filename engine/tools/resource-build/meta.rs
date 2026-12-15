@@ -399,6 +399,10 @@ pub struct SubAssetMeta {
 /// Editor-only source facts. No vertex weights or keyframes are duplicated here.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModelInfo {
+    #[serde(default)]
+    pub variants: Vec<String>,
+    #[serde(default)]
+    pub material_version: u32,
     pub skins: Vec<SkinInfo>,
     pub texture_types: Vec<TextureType>,
     pub animations: Vec<AnimationInfo>,
@@ -424,6 +428,8 @@ pub struct AnimationInfo {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModelMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_variant: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub info_source_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub info: Option<ModelInfo>,
@@ -441,9 +447,17 @@ fn default_scale() -> f32 {
     1.0
 }
 
+impl ModelMeta {
+    pub(crate) fn references(&self, uid: AssetUid) -> bool {
+        self.material_overrides.values().any(|&u| u == uid)
+            || self.sub_assets.iter().any(|s| s.extracted_to == Some(uid))
+    }
+}
+
 impl Default for ModelMeta {
     fn default() -> Self {
         Self {
+            active_variant: None,
             info_source_hash: None,
             info: None,
             scale: 1.0,
@@ -590,6 +604,13 @@ impl AssetMeta {
             }
             MetaKind::Model => {
                 if let Some(m) = &self.model {
+                    // Imported material layers and vertex colors changed the model cook format.
+                    buf.extend_from_slice(b"gltf-pbr-v1");
+                    buf.extend_from_slice(
+                        &m.active_variant
+                            .map_or(u64::MAX, |i| i as u64)
+                            .to_le_bytes(),
+                    );
                     buf.extend_from_slice(&m.scale.to_bits().to_le_bytes());
                     buf.push(u8::from(m.generate_tangents));
                     for (slot, uid) in &m.material_overrides {
@@ -617,6 +638,17 @@ impl AssetMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_variant_invalidates_cooked_model() {
+        let mut meta = AssetMeta::new_model(AssetUid::deterministic("test", "layers"), vec![]);
+        let original = meta.platform_rule_hash(CookPlatform::Web);
+        meta.model.as_mut().unwrap().active_variant = Some(0);
+        let first = meta.platform_rule_hash(CookPlatform::Web);
+        assert_ne!(original, first);
+        meta.model.as_mut().unwrap().active_variant = Some(1);
+        assert_ne!(first, meta.platform_rule_hash(CookPlatform::Web));
+    }
 
     #[test]
     fn default_texture_meta_leaves_platforms_empty_and_resolves_defaults_without_writing() {

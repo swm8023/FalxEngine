@@ -1,5 +1,8 @@
 use crate::meta::{AnimationInfo, ModelInfo, SkinInfo, TextureType};
 use base64::Engine as _;
+use falx_runtime::fileloader::pbr::MapSlot;
+#[path = "gltf_material.rs"]
+mod gltf_material;
 use falx_runtime::{
     fileloader::{
         cooked::{
@@ -19,17 +22,14 @@ pub struct ImportedGltfMesh {
     pub name: String,
     pub mesh: MeshAsset,
     pub material_slots: Vec<Option<usize>>,
+    pub variants: Vec<BTreeMap<usize, usize>>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ImportedGltfMaterial {
     pub name: String,
     pub material: MaterialAsset,
-    pub base_color_image: Option<usize>,
-    pub normal_image: Option<usize>,
-    pub metallic_roughness_image: Option<usize>,
-    pub occlusion_image: Option<usize>,
-    pub emissive_image: Option<usize>,
+    pub images: BTreeMap<MapSlot, usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -102,15 +102,18 @@ pub fn import_gltf(
         }
     }
 
-    let textures = json["textures"].as_array().cloned().unwrap_or_default();
-    let texture_to_image = |tex_idx: Option<u64>| -> Option<usize> {
-        let idx = tex_idx? as usize;
-        textures
-            .get(idx)?
-            .get("source")?
-            .as_u64()
-            .map(|v| v as usize)
-    };
+    let variants: Vec<String> = json["extensions"]["KHR_materials_variants"]["variants"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, v)| {
+            v["name"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Variant {i}"))
+        })
+        .collect();
 
     // Load materials
     let mut materials = Vec::new();
@@ -132,7 +135,7 @@ pub fn import_gltf(
                 .unwrap_or(1.0)
                 .clamp(0.0, 1.0) as f32;
             let emissive_factor = read_f32_array3(&m["emissiveFactor"]).unwrap_or([0.0, 0.0, 0.0]);
-            let normal_scale = m["normalTexture"]["scale"].as_f64().unwrap_or(1.0).max(0.0) as f32;
+            let normal_scale = m["normalTexture"]["scale"].as_f64().unwrap_or(1.0) as f32;
             let occlusion_strength = m["occlusionTexture"]["strength"]
                 .as_f64()
                 .unwrap_or(1.0)
@@ -142,19 +145,15 @@ pub fn import_gltf(
                 "BLEND" => AlphaMode::Blend,
                 _ => AlphaMode::Opaque,
             };
-            let alpha_cutoff = m["alphaCutoff"].as_f64().unwrap_or(0.5).clamp(0.0, 1.0) as f32;
+            let alpha_cutoff = m["alphaCutoff"].as_f64().unwrap_or(0.5) as f32;
             let double_sided = m["doubleSided"].as_bool().unwrap_or(false);
 
-            let base_color_image = texture_to_image(pbr["baseColorTexture"]["index"].as_u64());
-            let metallic_roughness_image =
-                texture_to_image(pbr["metallicRoughnessTexture"]["index"].as_u64());
-            let normal_image = texture_to_image(m["normalTexture"]["index"].as_u64());
-            let occlusion_image = texture_to_image(m["occlusionTexture"]["index"].as_u64());
-            let emissive_image = texture_to_image(m["emissiveTexture"]["index"].as_u64());
-
+            let (features, images) = gltf_material::features(&json, m)?;
             materials.push(ImportedGltfMaterial {
                 name,
+                images,
                 material: MaterialAsset {
+                    pbr: Some(Box::new(features)),
                     shader: builtin_uids::lit_shader(),
                     base_color,
                     emissive_factor,
@@ -190,11 +189,6 @@ pub fn import_gltf(
                     occlusion_texture: None,
                     emissive_texture: None,
                 },
-                base_color_image,
-                normal_image,
-                metallic_roughness_image,
-                occlusion_image,
-                emissive_image,
             });
         }
     }
@@ -214,6 +208,7 @@ pub fn import_gltf(
             let mut all_indices = Vec::new();
             let mut submeshes = Vec::new();
             let mut material_slots = Vec::new();
+            let mut variant_slots = Vec::new();
             let mut mesh_min = [f32::INFINITY; 3];
             let mut mesh_max = [f32::NEG_INFINITY; 3];
 
@@ -253,6 +248,23 @@ pub fn import_gltf(
                 } else {
                     Vec::new()
                 };
+                let extra = |name: &str| -> Result<Vec<[f32; 2]>> {
+                    let Some(id) = attrs[name].as_u64() else {
+                        return Ok(Vec::new());
+                    };
+                    let values = read_vec2_accessor(&buffers, &views, &accessors, id as usize)?;
+                    ensure(values.len() == vcount, "additional UV count mismatch")?;
+                    Ok(values)
+                };
+                let uv2 = extra("TEXCOORD_2")?;
+                let uv3 = extra("TEXCOORD_3")?;
+                let colors = if let Some(id) = attrs["COLOR_0"].as_u64() {
+                    let values = read_colors(&buffers, &views, &accessors, id as usize)?;
+                    ensure(values.len() == vcount, "COLOR_0 count mismatch")?;
+                    values
+                } else {
+                    Vec::new()
+                };
                 let tangents = if let Some(t_acc) = attrs["TANGENT"].as_u64() {
                     read_vec4_accessor(&buffers, &views, &accessors, t_acc as usize)?
                 } else if generate_tangents {
@@ -273,6 +285,12 @@ pub fn import_gltf(
                         mesh_max[k] = mesh_max[k].max(p[k]);
                     }
                     all_verts.push(MeshVertex {
+                        color: colors.get(i).copied().unwrap_or([1.; 4]),
+                        extra_uv: {
+                            let [u, v] = uv2.get(i).copied().unwrap_or_default();
+                            let [s, t] = uv3.get(i).copied().unwrap_or_default();
+                            [u, v, s, t]
+                        },
                         position: p,
                         normal: *normals.get(i).unwrap_or(&[0.0, 1.0, 0.0]),
                         tangent: *tangents.get(i).unwrap_or(&[1.0, 0.0, 0.0, 1.0]),
@@ -284,7 +302,34 @@ pub fn import_gltf(
                     all_indices.push(base_vertex + *idx);
                 }
                 let mat_slot = prim["material"].as_u64().map(|v| v as usize);
+                ensure(
+                    mat_slot.is_none_or(|m| m < materials.len()),
+                    "material index out of range",
+                )?;
                 material_slots.push(mat_slot);
+                let mut bindings = BTreeMap::new();
+                for binding in prim["extensions"]["KHR_materials_variants"]["mappings"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let mat = binding["material"]
+                        .as_u64()
+                        .ok_or_else(|| Error("missing variant material".into()))?
+                        as usize;
+                    ensure(mat < materials.len(), "variant material index out of range")?;
+                    for id in binding["variants"].as_array().into_iter().flatten() {
+                        let id = id
+                            .as_u64()
+                            .ok_or_else(|| Error("invalid variant index".into()))?
+                            as usize;
+                        ensure(
+                            id < variants.len() && bindings.insert(id, mat).is_none(),
+                            "invalid or duplicate material variant",
+                        )?;
+                    }
+                }
+                variant_slots.push(bindings);
                 submeshes.push(SubMesh {
                     name: format!("slot_{pi}"),
                     first_index,
@@ -308,6 +353,7 @@ pub fn import_gltf(
                 name: mesh_name,
                 mesh,
                 material_slots,
+                variants: variant_slots,
             });
         }
     }
@@ -435,25 +481,28 @@ pub fn import_gltf(
 
     Ok(ImportedGltf {
         info: ModelInfo {
+            variants,
+            material_version: 1,
             skins: skin_info(&json, &nodes)?,
             texture_types: images
                 .iter()
                 .enumerate()
                 .map(|(i, img)| {
-                    let index = Some(i);
-                    if materials.iter().any(|m| m.normal_image == index) {
+                    use MapSlot::*;
+                    let used = |k| materials.iter().any(|m| m.images.get(&k) == Some(&i));
+                    if used(Normal) || used(CoatNormal) {
                         TextureType::Normal
-                    } else if materials
-                        .iter()
-                        .any(|m| m.metallic_roughness_image == index)
-                    {
+                    } else if used(MetalRough) {
                         TextureType::Masks
-                    } else if materials
-                        .iter()
-                        .any(|m| m.base_color_image == index || m.emissive_image == index)
+                    } else if used(Base)
+                        || used(Emissive)
+                        || used(SheenColor)
+                        || used(SpecularColor)
                     {
                         TextureType::Color
-                    } else if materials.iter().any(|m| m.occlusion_image == index) {
+                    } else if MapSlot::ALL.into_iter().skip(5).any(used) {
+                        TextureType::Masks
+                    } else if used(Occlusion) {
                         TextureType::Grayscale
                     } else {
                         TextureType::infer(&img.name)
@@ -665,6 +714,52 @@ fn read_f32_accessor(
         out.push(f32::from_le_bytes(b.try_into().unwrap()));
     }
     Ok(out)
+}
+
+fn read_colors(
+    buffers: &[Vec<u8>],
+    views: &[Value],
+    accessors: &[Value],
+    idx: usize,
+) -> Result<Vec<[f32; 4]>> {
+    let (data, count, stride, comp) = accessor_slice(buffers, views, accessors, idx)?;
+    let n = match accessors[idx]["type"].as_str() {
+        Some("VEC3") => 3,
+        Some("VEC4") => 4,
+        _ => return Err(Error("expected VEC3/VEC4 colors".into())),
+    };
+    let bytes = match (
+        comp,
+        accessors[idx]["normalized"].as_bool().unwrap_or(false),
+    ) {
+        (5126, false) => 4,
+        (5123, true) => 2,
+        (5121, true) => 1,
+        _ => return Err(Error("invalid COLOR_0 component".into())),
+    };
+    let width = n * bytes;
+    let step = if stride == 0 { width } else { stride };
+    ensure(
+        step >= width
+            && (count == 0 || (data.len() >= width && count - 1 <= (data.len() - width) / step)),
+        "truncated COLOR_0",
+    )?;
+    Ok((0..count)
+        .map(|i| {
+            let mut color = [1.; 4];
+            for (value, b) in color
+                .iter_mut()
+                .zip(data[i * step..i * step + width].chunks_exact(bytes))
+            {
+                *value = match bytes {
+                    1 => b[0] as f32 / 255.,
+                    2 => u16::from_le_bytes(b.try_into().unwrap()) as f32 / 65535.,
+                    _ => f32::from_le_bytes(b.try_into().unwrap()),
+                };
+            }
+            color
+        })
+        .collect())
 }
 
 fn read_vec2_accessor(
@@ -1054,12 +1149,14 @@ pub fn builtin_sphere_mesh(rings: u32, sectors: u32) -> MeshAsset {
             let b = (r + 1) * stride + s;
             let c = b + 1;
             let d = a + 1;
-            indices.extend_from_slice(&[a, b, d, d, b, c]);
+            indices.extend_from_slice(&[a, d, b, d, c, b]);
         }
     }
     let tangents = compute_vertex_tangents(&positions, &normals, &uvs, &indices);
     let vertices = (0..positions.len())
         .map(|i| MeshVertex {
+            color: [1.; 4],
+            extra_uv: [0.; 4],
             position: positions[i],
             normal: normals[i],
             tangent: tangents[i],
@@ -1108,6 +1205,8 @@ fn build_quad_mesh(
     let tangents = compute_vertex_tangents(&positions, &normals, &uvs, &indices);
     let vertices = (0..positions.len())
         .map(|i| MeshVertex {
+            color: [1.; 4],
+            extra_uv: [0.; 4],
             position: positions[i],
             normal: normals[i],
             tangent: tangents[i],
@@ -1328,6 +1427,138 @@ pub fn build_sample_glb(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn preview_spheres_have_outward_winding_for_single_sided_materials() {
+        for mesh in [
+            builtin_sphere_mesh(24, 32),
+            falx_runtime::scene::assets::fallback_sphere_mesh(),
+        ] {
+            for face in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [face[0], face[1], face[2]]
+                    .map(|i| Vec3::from_array(mesh.vertices[i as usize].position));
+                let n = (b - a).cross(c - a);
+                if n.length_squared() > 1e-12 {
+                    assert!(n.dot(a) > 0., "preview sphere faces inward");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gltf_material_features_survive_cook_and_extraction() {
+        let doc = json!({"materials":[
+            {"extensions":{"KHR_materials_unlit":{}}},
+            {"emissiveFactor":[1,0.5,0.25],"extensions":{
+                "KHR_materials_emissive_strength":{"emissiveStrength":18},
+                "KHR_materials_specular":{"specularFactor":0.66},
+                "KHR_materials_clearcoat":{"clearcoatFactor":0.4},
+                "KHR_materials_ior":{"ior":1.7},
+                "KHR_materials_volume":{"thicknessFactor":0.25},
+                "KHR_materials_transmission":{"transmissionFactor":0.8}
+            }}
+        ]});
+        let src =
+            import_gltf("test.gltf", doc.to_string().as_bytes(), 1., true, &|_| None).unwrap();
+        let saved = src
+            .materials
+            .iter()
+            .map(|entry| {
+                let m = MaterialAsset::decode(&entry.material.encode().unwrap()).unwrap();
+                let file =
+                    crate::project::MaterialToml::from_cooked(builtin_uids::default_material(), &m);
+                let bytes = file.to_toml_bytes().unwrap();
+                assert_eq!(
+                    crate::project::MaterialToml::parse("test.material.toml", &bytes)
+                        .unwrap()
+                        .to_cooked()
+                        .unwrap(),
+                    m
+                );
+                String::from_utf8(bytes).unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert!(saved[0].contains("unlit = true"));
+        assert!(saved[1].contains("emissive_strength = 18"));
+        assert!(saved[1].contains("specular = 0.66"));
+        assert!(saved[1].contains("ior = 1.7"));
+        assert!(saved[1].contains("thickness = 0.25"));
+        assert!(saved[1].contains("transmission = 0.8"));
+    }
+
+    #[test]
+    fn all_material_maps_resolve_by_image_and_keep_independent_uvs() {
+        let map = |i: usize| {
+            json!({
+                "index": i, "texCoord": 1,
+                "extensions": {"KHR_texture_transform": {
+                    "texCoord": i % 4, "rotation": i, "offset": [0.1,0.2], "scale": [2,3]
+                }}
+            })
+        };
+        let doc = json!({
+            "images": (0..18).map(|_|json!({"uri":"image.png"})).collect::<Vec<_>>(),
+            "samplers": [{"wrapS":33071, "wrapT":33648, "magFilter":9728,"minFilter":9986}],
+            "textures": (0..18).map(|i|json!({"source":17-i,"sampler":0})).collect::<Vec<_>>(),
+            "materials": [{
+                "pbrMetallicRoughness":{"baseColorTexture":map(0),"metallicRoughnessTexture":map(2)},
+                "normalTexture":map(1),"occlusionTexture":map(3),"emissiveTexture":map(4),
+                "alphaMode":"MASK","alphaCutoff":1.2,
+                "extensions":{
+                    "KHR_materials_clearcoat":{"clearcoatTexture":map(5),"clearcoatRoughnessTexture":map(6),"clearcoatNormalTexture":map(7)},
+                    "KHR_materials_specular":{"specularTexture":map(8),"specularColorTexture":map(9)},
+                    "KHR_materials_sheen":{"sheenColorTexture":map(10),"sheenRoughnessTexture":map(11)},
+                    "KHR_materials_transmission":{"transmissionTexture":map(12)},
+                    "KHR_materials_volume":{"thicknessTexture":map(13)},
+                    "KHR_materials_iridescence":{"iridescenceTexture":map(14),"iridescenceThicknessTexture":map(15)},
+                    "KHR_materials_anisotropy":{"anisotropyTexture":map(16)},
+                    "KHR_materials_retroreflection":{"retroreflectionTexture":map(17)}
+                }
+            }]
+        });
+        let mut doc = doc;
+        doc["materials"][0]["normalTexture"]["scale"] = json!(-0.5);
+        let src = import_gltf("test.gltf", doc.to_string().as_bytes(), 1., true, &|_| {
+            Some(vec![1])
+        })
+        .unwrap();
+        let uid = |i: usize| AssetUid::deterministic("test", &format!("texture_{i}"));
+        let m = src.materials[0].resolve(|i| Some(uid(i)));
+        assert_eq!(m.normal_scale, -0.5);
+        assert_eq!(m.alpha_cutoff, 1.2);
+        assert_eq!(m.dependencies().len(), 18);
+        let core = [
+            m.base_color_texture,
+            m.normal_texture,
+            m.metallic_roughness_texture,
+            m.occlusion_texture,
+            m.emissive_texture,
+        ];
+        for (i, slot) in MapSlot::ALL.into_iter().enumerate() {
+            let info = &m.pbr.as_ref().unwrap().maps[&slot];
+            assert_eq!(
+                core.get(i).copied().unwrap_or(info.texture),
+                Some(uid(17 - i))
+            );
+            assert_eq!(info.uv, (i % 4) as u32);
+            assert_eq!(info.rotation, i as f32);
+            assert_eq!(info.offset, [0.1, 0.2]);
+            assert_eq!(info.scale, [2., 3.]);
+            assert_eq!(info.wrap, [33071, 33648]);
+            assert_eq!((info.mag_filter, info.min_filter), (9728, 9986));
+        }
+        assert_eq!(MaterialAsset::decode(&m.encode().unwrap()).unwrap(), m);
+        let file = crate::project::MaterialToml::from_cooked(builtin_uids::default_material(), &m);
+        assert_eq!(file.referenced_uids().len(), 19);
+        let saved = file.to_toml_bytes().unwrap();
+        assert_eq!(
+            crate::project::MaterialToml::parse("test.material.toml", &saved)
+                .unwrap()
+                .to_cooked()
+                .unwrap(),
+            m
+        );
+    }
 
     #[test]
     fn skin_summary_follows_joint_order_and_mesh_bindings() {
