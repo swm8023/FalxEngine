@@ -47,6 +47,7 @@ pub struct App {
     rx: mpsc::Receiver<Event>,
     adapter: RefCell<String>,
     ready: Cell<bool>,
+    workbench_caption: Cell<bool>,
     probing: Cell<bool>,
     preference: Cell<bool>,
     pub restart: Cell<Option<bool>>,
@@ -130,7 +131,6 @@ impl App {
     pub fn open(&self) -> Result<()> {
         let url = self.origin() + "/";
         self.active.set(true);
-        win::set_custom_frame(self.hwnd, false)?;
         unsafe {
             self.login.SetIsVisible(false)?;
             self.overlay.controller.SetIsVisible(true)?;
@@ -243,6 +243,12 @@ impl App {
             return Ok(());
         }
         if op == "hello" {
+            // WindowControls attaches before the engine handshake. Keep the
+            // existing frame across navigation to avoid moving a maximized
+            // client. Only older workbenches need the system caption back.
+            if !self.workbench_caption.get() {
+                win::set_custom_frame(self.hwnd, false)?;
+            }
             let mut key = [0u8; 24];
             use ring::rand::SecureRandom;
             if ring::rand::SystemRandom::new().fill(&mut key).is_err() {
@@ -306,6 +312,7 @@ impl App {
     }
 
     fn listeners(&self, web: &ICoreWebView2, local: bool) -> Result<()> {
+        win::enable_drag(web)?;
         unsafe {
             let mut id = 0;
             web.add_NavigationStarting(
@@ -323,6 +330,7 @@ impl App {
                         if !local && allowed {
                             app.token.borrow_mut().clear();
                             app.ready.set(false);
+                            app.workbench_caption.set(false);
                         }
                     }
                     Ok(())
@@ -359,6 +367,9 @@ impl App {
                                         &app.overlay.controller
                                     };
                                     win::caption_command(app.hwnd, &c.CoreWebView2()?, action)?;
+                                    if !local && action == "attach" {
+                                        app.workbench_caption.set(true);
+                                    }
                                 }
                             } else if local {
                                 app.login_message(op, &msg)?;
@@ -459,6 +470,7 @@ fn start() -> Any<()> {
             children: RefCell::default(),
             adapter: RefCell::default(),
             ready: Cell::new(false),
+            workbench_caption: Cell::new(false),
             probing: Cell::new(false),
             preference: Cell::new(false),
             restart: Cell::new(None),

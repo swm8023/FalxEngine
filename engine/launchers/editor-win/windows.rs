@@ -5,9 +5,19 @@ use windows::core::Result;
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::{DirectComposition::*, Gdi::ScreenToClient},
+        Graphics::{
+            DirectComposition::*,
+            Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
+                MonitorFromPoint, MonitorFromWindow, ScreenToClient,
+            },
+        },
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi},
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::*,
 };
@@ -22,7 +32,8 @@ const CLIENT_FRAME: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 & !WS_CAPT
 const SET_FRAME: u32 = WM_APP + 7;
 
 fn custom_frame(hwnd: HWND) -> bool {
-    unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == 0 }
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 };
+    style & (WS_CAPTION.0 | WS_THICKFRAME.0) == WS_THICKFRAME.0
 }
 
 pub fn set_custom_frame(hwnd: HWND, custom: bool) -> Result<()> {
@@ -49,6 +60,17 @@ pub fn set_custom_frame(hwnd: HWND, custom: bool) -> Result<()> {
     }
 }
 
+// WebView2 applies this setting at the next navigation, including the initial
+// about:blank document supplied to a new tool window.
+pub fn enable_drag(web: &ICoreWebView2) -> Result<()> {
+    unsafe {
+        if let Ok(settings) = web.Settings()?.cast::<ICoreWebView2Settings9>() {
+            settings.SetIsNonClientRegionSupportEnabled(true)?;
+        }
+        Ok(())
+    }
+}
+
 fn notify_state(hwnd: HWND, c: &ICoreWebView2Controller) -> Result<()> {
     if !custom_frame(hwnd) {
         return Ok(());
@@ -69,10 +91,9 @@ pub fn caption_command(hwnd: HWND, web: &ICoreWebView2, action: &str) -> Result<
     unsafe {
         let command = match action {
             "attach" => {
-                let Ok(settings) = web.Settings()?.cast::<ICoreWebView2Settings9>() else {
+                if web.Settings()?.cast::<ICoreWebView2Settings9>().is_err() {
                     return Ok(());
-                };
-                settings.SetIsNonClientRegionSupportEnabled(true)?;
+                }
                 return PostMessageW(Some(hwnd), SET_FRAME, WPARAM(0), LPARAM(0));
             }
             "minimize" => SC_MINIMIZE,
@@ -229,7 +250,83 @@ impl Overlay {
     }
 }
 
+fn top_resize_hit(hwnd: HWND, l: LPARAM) -> Option<LRESULT> {
+    let x = l.0 as i16 as i32;
+    let y = (l.0 >> 16) as i16 as i32;
+    let mut bounds = RECT::default();
+    let grip = unsafe {
+        GetWindowRect(hwnd, &mut bounds).ok()?;
+        let dpi = GetDpiForWindow(hwnd);
+        GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+    };
+    if !(bounds.top..bounds.top + grip).contains(&y) {
+        return None;
+    }
+    let hit = if x < bounds.left + 2 * grip {
+        HTTOPLEFT
+    } else if x >= bounds.right - 2 * grip {
+        HTTOPRIGHT
+    } else {
+        HTTOP
+    };
+    Some(LRESULT(hit as isize))
+}
+
+// Without WS_CAPTION, the default maximized bounds can cover the taskbar.
+// Fit the client to this monitor's work area, not the invisible sizing frame.
+fn maximize_bounds(hwnd: HWND, limits: &mut MINMAXINFO) {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return;
+        }
+        let mut rect = info.rcWork;
+        if AdjustWindowRectExForDpi(
+            &mut rect,
+            CLIENT_FRAME,
+            false,
+            WINDOW_EX_STYLE::default(),
+            GetDpiForWindow(hwnd),
+        )
+        .is_ok()
+        {
+            limits.ptMaxPosition.x = rect.left - info.rcMonitor.left;
+            limits.ptMaxPosition.y = rect.top - info.rcMonitor.top;
+            limits.ptMaxSize.x = rect.right - rect.left;
+            limits.ptMaxSize.y = rect.bottom - rect.top;
+        }
+    }
+}
+
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_GETMINMAXINFO && custom_frame(hwnd) {
+        maximize_bounds(hwnd, unsafe { &mut *(l.0 as *mut MINMAXINFO) });
+        return LRESULT(0);
+    }
+    // Let Windows keep the side/bottom sizing borders and all maximized work
+    // area insets. In restored windows draw the header into the top border.
+    if matches!(msg, WM_NCCALCSIZE | WM_NCHITTEST)
+        && custom_frame(hwnd)
+        && !unsafe { IsZoomed(hwnd) }.as_bool()
+    {
+        if msg == WM_NCCALCSIZE {
+            // Both RECT and NCCALCSIZE_PARAMS start with the proposed rectangle.
+            unsafe {
+                let rect = l.0 as *mut RECT;
+                let top = (*rect).top;
+                DefWindowProcW(hwnd, msg, w, l);
+                (*rect).top = top;
+            }
+            return LRESULT(0);
+        }
+        if let Some(hit) = top_resize_hit(hwnd, l) {
+            return hit;
+        }
+    }
     if let Some(app) = host::current() {
         if hwnd == app.viewport {
             if msg == WM_NCHITTEST {
@@ -376,12 +473,6 @@ pub fn popup(
         features.Top(&mut y)?;
         // The browser saves the client rectangle in CSS pixels. CreateWindowExW
         // takes the outer frame in physical pixels, including title and borders.
-        use windows::Win32::{
-            Graphics::Gdi::{
-                GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
-            },
-            UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
-        };
         let window = window(None, "Falx Editor · Tools", 1240, 780)?;
         let dpi = GetDpiForWindow(window);
         let px = |v: i32| (v as f64 * dpi as f64 / 96.).round() as i32;
@@ -413,6 +504,8 @@ pub fn popup(
             WINDOW_EX_STYLE::default(),
             dpi,
         )?;
+        // Match WM_NCCALCSIZE so restoring a popout never grows its height.
+        rect.top = 0;
         let (mut w, mut h) = (rect.right - rect.left, rect.bottom - rect.top);
         let mut flags = SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER;
         let (mut left, mut top) = (0, 0);
@@ -443,6 +536,7 @@ pub fn popup(
                         let controller =
                             controller.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
                         let web = controller.CoreWebView2()?;
+                        enable_drag(&web)?;
                         let mut token = 0;
                         web.add_WebMessageReceived(
                             &WebMessageReceivedEventHandler::create(Box::new(
@@ -530,4 +624,33 @@ pub fn popup(
 }
 fn current_child_count() -> usize {
     host::current().map_or(0, |a| a.children.borrow().len())
+}
+
+#[test]
+fn custom_frame_paints_to_top_and_keeps_resize_hits() -> Result<()> {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+
+    let hwnd = window(None, "Frame test", 800, 600)?;
+    unsafe {
+        set_custom_frame(hwnd, true)?;
+        let mut bounds = RECT::default();
+        GetWindowRect(hwnd, &mut bounds)?;
+        let mut origin = POINT::default();
+        ClientToScreen(hwnd, &mut origin).ok()?;
+        assert_eq!(origin.y, bounds.top);
+        let hit = |x: i32, y: i32| {
+            let point = LPARAM(((y as isize) << 16) | (x as u16 as isize));
+            SendMessageW(hwnd, WM_NCHITTEST, None, Some(point)).0 as u32
+        };
+        let mid = (bounds.left + bounds.right) / 2;
+        assert_eq!(hit(mid, bounds.top + 1), HTTOP);
+        assert_eq!(hit(bounds.left + 1, bounds.top + 1), HTTOPLEFT);
+        assert_eq!(hit(bounds.right - 2, bounds.top + 1), HTTOPRIGHT);
+        assert_eq!(hit(mid, bounds.top + 60), HTCLIENT);
+        set_custom_frame(hwnd, false)?;
+        origin = POINT::default();
+        ClientToScreen(hwnd, &mut origin).ok()?;
+        assert!(origin.y > bounds.top);
+        DestroyWindow(hwnd)
+    }
 }
