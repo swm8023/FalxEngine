@@ -858,6 +858,60 @@ mod tests {
     }
 
     #[test]
+    fn mirror_capture_tracks_camera_but_not_taa_jitter() {
+        use crate::render::features::planar::{optics::Lens, prepare_captures};
+
+        let mut pass = make_test_pass(1, 1, false, true);
+        pass.camera.eye = [0., 0., 3.];
+        pass.camera.look_at = [0.; 3];
+        pass.post_process.taa = true;
+        pass.objects[0].reflection_plane = Some([0., 0., 1., -0.5]);
+        let lens = Lens {
+            object_index: 1,
+            slot: (pass.objects[1].object_key, 0),
+            model: pass.objects[1].model,
+            min: [-0.07, -0.07, -0.008],
+            max: [0.07, 0.07, 0.008],
+            glass: Transmission {
+                amount: 1.,
+                ior: 1.5,
+                thickness: 0.016,
+                attenuation_distance: 1.,
+                lens_radius: 0.648,
+                dispersion: 0.,
+            },
+        };
+        let capture = |pass: &PbrPass, frame| {
+            let size = [512, 512];
+            let vp = pass
+                .camera
+                .viewport_projection(1., pass.orthographic_height)
+                .view_projection();
+            let [x, y] = post::jitter(frame, size);
+            let raster = Mat4::from_translation([2. * x, -2. * y, 0.].into()) * vp;
+            prepare_captures(pass, raster, size, std::slice::from_ref(&lens), None)
+        };
+        // The orthographic footprint plus guard lands on a 64-pixel crop boundary.
+        for height in [None, Some(1. / 0.22)] {
+            pass.orthographic_height = height;
+            let a = capture(&pass, 1);
+            let b = capture(&pass, 2);
+            let mirror = a.surfaces[&pass.objects[0].object_key];
+            let glass = a.lenses[&lens.slot];
+            assert_eq!(a.views[mirror].transform, b.views[mirror].transform);
+            assert_eq!(a.views[mirror].resolution, b.views[mirror].resolution);
+            assert_eq!(a.views[mirror].view_proj, b.views[mirror].view_proj);
+            assert_ne!(a.views[glass].view_proj, b.views[glass].view_proj);
+            pass.camera.eye[0] = 0.25;
+            assert_ne!(
+                a.views[mirror].view_proj,
+                capture(&pass, 1).views[mirror].view_proj
+            );
+            pass.camera.eye[0] = 0.;
+        }
+    }
+
+    #[test]
     fn main_pbr_merges_forward_skybox_transparent_and_splits_on_glass_snapshot() {
         let lib = test_shader_library();
         let mut dev = FakeDevice::mobile_tbdr();
