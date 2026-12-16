@@ -24,15 +24,28 @@ test("Windows editor opens a single native viewport and shares analysis windows"
   const builder = Buffer.from(api.builder).toString("hex");
   const prompts = [];
   start.on("dialog", async d => { prompts.push(d.message()); await d.dismiss(); });
+  const assertWorkArea = page => page.waitForFunction(() => Math.abs(innerWidth - screen.availWidth) <= 1
+    && Math.abs(innerHeight - screen.availHeight) <= 1, null, { timeout: 3000 });
   const assertControls = async page => {
     const group = page.locator(".window-controls");
+    await group.waitFor();
     assert.equal(await group.locator("button").count(), 3);
+    assert.deepEqual(await group.evaluate(el => [
+      getComputedStyle(el.parentElement).appRegion, getComputedStyle(el).appRegion,
+    ]), ["drag", "no-drag"]);
     const toggle = group.locator('[data-window="maximize"]');
     await toggle.click();
     await group.locator('[aria-label="还原"]').waitFor();
+    // WebView2 rounds physical pixels to whole CSS pixels at fractional DPI.
+    await assertWorkArea(page);
     await toggle.click();
     await group.locator('[aria-label="最大化"]').waitFor();
   };
+  // Exercise the very first navigation before the corrupt-history reload below.
+  await assertControls(start);
+  assert.deepEqual(await start.evaluate(() => [
+    getComputedStyle(document.body).appRegion, getComputedStyle(document.querySelector("main")).appRegion,
+  ]), ["drag", "no-drag"]);
   // A damaged history entry must not strand the connection form. This test
   // only operates on the dedicated WebView2 profile, before any project opens.
   await start.evaluate(() => localStorage.setItem("recent", "{bad"));
@@ -40,7 +53,6 @@ test("Windows editor opens a single native viewport and shares analysis windows"
   await start.waitForSelector("#submit:enabled");
   assert.equal(await start.inputValue("#addr"), "127.0.0.1:8810");
   assert.equal(await start.inputValue("#backend"), "dx12");
-  await assertControls(start);
   await start.fill("#addr", server);
   await start.selectOption("#backend", target);
   const pin = "builder:http://" + server;
@@ -50,11 +62,18 @@ test("Windows editor opens a single native viewport and shares analysis windows"
   assert.equal(await start.evaluate(k => localStorage.getItem(k), pin), "00".repeat(32));
   assert.equal(main.url(), "about:blank");
   await start.evaluate(k => localStorage.removeItem(k), pin);
+  // Switching WebViews must preserve a maximized client's bounds.
+  await start.locator('[aria-label="最大化"]').click();
+  await assertWorkArea(start);
   await start.click("#submit");
   await start.waitForFunction(k => localStorage.getItem(k) !== null, pin, { timeout: 5000 });
   assert.deepEqual(prompts, []);
   assert.equal(await start.evaluate(k => localStorage.getItem(k), pin), builder);
   await main.waitForSelector("#vt-capture", { timeout: 45000 });
+  await main.locator('[aria-label="还原"]').waitFor();
+  await assertWorkArea(main);
+  await main.locator('[aria-label="还原"]').click();
+  await main.locator('[aria-label="最大化"]').waitFor();
   await assertControls(main);
   await main.waitForFunction(() => {
     const v = document.querySelector("#viewport");
