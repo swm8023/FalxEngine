@@ -23,6 +23,12 @@ cargo run
 - 使用 `cargo run -- editor --port 8811` 指定端口，或传入 `--port 0` 自动选择空闲端口。以终端打印的地址为准。
 - 只调试界面时，运行 `npm run editor:dev`，在 Vite 打印的地址后加 `?mock=1`，可跳过 Wasm 编译。
 
+### 一起重启 Windows 桌面端和本地服务
+
+先保存工程，再在 PowerShell 运行 `.\restart_editor.ps1`。脚本编译 Release 版桌面端，成功后强制关闭当前仓库 `dist/editor-win` 下的 Falx Editor 和指定端口上的本仓库开发服务。随后编译 Release 版服务，先打开桌面端，再在当前终端启动 Vite 开发服务。看到 `Falx Editor (Vite HMR)` 后，在桌面端连接 `localhost:8810`。按 Ctrl+C 可停止服务。
+
+默认打开 `examples/college-office`，本机没有该工程时使用 `examples/small-scene`。可用 `.\restart_editor.ps1 -Project examples/pbr -Port 8811` 指定工程和端口。只需生成桌面程序时运行 `.\build_editor.ps1`。
+
 ### 打包编辑器
 
 `cargo run -- build` 执行 Vite 生产构建，将前端、Wasm、宿主脚本和内置 Shader 库组装到 `dist/editor/`。开发服务使用独立的 `build/editor-dev/` 目录。静态预览可运行 `cargo run -- serve --directory dist/editor`，导出和工程 Shader 编译接口由开发服务提供。
