@@ -136,13 +136,24 @@ fn crop(t: Vec4) -> Mat4 {
 /// Discovers planar mirrors and refractive lenses strictly within Stage 1's primary-visible set.
 pub fn prepare_captures(
     pass: &PbrPass,
-    vp: Mat4,
+    raster_vp: Mat4,
     size: [u32; 2],
     lenses: &[optics::Lens],
     primary_visible: Option<&[u32]>,
 ) -> Captures {
     let mut result = Captures::default();
     let eye = Vec3::from_array(pass.camera.eye).extend(1.);
+    // Mirrors are sampled in screen space and have no temporal history of
+    // their own. Keep both the crop and reflected view on a stable pixel grid.
+    // Refractive lenses still project through the jittered primary aperture.
+    let mirror_vp = if pass.post_process.taa {
+        let aspect = size[0] as f32 / size[1].max(1) as f32;
+        pass.camera
+            .viewport_projection(aspect, pass.orthographic_height)
+            .view_projection()
+    } else {
+        raster_vp
+    };
     let mut regions: Vec<(Vec4, Vec2, Vec2)> = Vec::new();
     let visible_set: Option<HashSet<u32>> =
         primary_visible.map(|ids| ids.iter().copied().collect());
@@ -160,7 +171,7 @@ pub fn prepare_captures(
         let Some((_, mesh)) = pass.assets.get_mesh(obj.mesh) else {
             return;
         };
-        let Some((min, max)) = footprint(local, vp * obj.model, mesh.aabb_min, mesh.aabb_max)
+        let Some((min, max)) = footprint(local, mirror_vp * obj.model, mesh.aabb_min, mesh.aabb_max)
         else {
             return;
         };
@@ -213,7 +224,7 @@ pub fn prepare_captures(
             receiver: plane,
             excluded: None,
             far_field: None,
-            view_proj: crop(transform) * vp * reflected,
+            view_proj: crop(transform) * mirror_vp * reflected,
             resolution,
             color_handle: None,
             depth_handle: None,
@@ -227,11 +238,12 @@ pub fn prepare_captures(
         {
             continue;
         }
-        let Some((min, max)) = footprint(lens.local_plane(), vp * lens.model, lens.min, lens.max)
+        let Some((min, max)) =
+            footprint(lens.local_plane(), raster_vp * lens.model, lens.min, lens.max)
         else {
             continue;
         };
-        let Some(image) = lens.projection(vp, eye.truncate(), pass.camera.far) else {
+        let Some(image) = lens.projection(raster_vp, eye.truncate(), pass.camera.far) else {
             continue;
         };
         let index = result.views.len();
