@@ -130,6 +130,7 @@ impl App {
     pub fn open(&self) -> Result<()> {
         let url = self.origin() + "/";
         self.active.set(true);
+        win::set_custom_frame(self.hwnd, false)?;
         unsafe {
             self.login.SetIsVisible(false)?;
             self.overlay.controller.SetIsVisible(true)?;
@@ -141,6 +142,17 @@ impl App {
     }
     fn return_to_login(&self, message: &str) -> Result<()> {
         self.active.set(false);
+        // The login document stays alive while the workbench is active.
+        if unsafe {
+            self.login
+                .CoreWebView2()?
+                .Settings()?
+                .cast::<ICoreWebView2Settings9>()
+        }
+        .is_ok()
+        {
+            win::set_custom_frame(self.hwnd, true)?;
+        }
         self.ready.set(false);
         self.token.borrow_mut().clear();
         self.project.replace(None);
@@ -337,7 +349,18 @@ impl App {
                         }
                         if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
                             let op = msg["op"].as_str().unwrap_or("");
-                            if local {
+                            if op == "caption" {
+                                if local != app.active.get()
+                                    && let Some(action) = msg["action"].as_str()
+                                {
+                                    let c = if local {
+                                        &app.login
+                                    } else {
+                                        &app.overlay.controller
+                                    };
+                                    win::caption_command(app.hwnd, &c.CoreWebView2()?, action)?;
+                                }
+                            } else if local {
                                 app.login_message(op, &msg)?;
                             } else {
                                 app.remote_message(op, &msg)?;

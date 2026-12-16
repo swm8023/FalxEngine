@@ -77,6 +77,39 @@
 .header-actions { display: flex; align-items: center; gap: 4px; }
 .v-sep { width: 1px; height: 16px; background: var(--border-default); margin: 0 3px; }
 
+/* The host acknowledges custom controls only when native hit testing is available. */
+:is(.header-bar,.panel-header):has(> .window-controls) {
+  padding-right: 0;
+  user-select: none;
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+:is(.header-bar,.panel-header):has(> .window-controls) :is(button,.menu-group,.header-actions,.window-controls,.popup-menu) {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.window-controls {
+  display: flex; flex: none; align-self: stretch; margin-left: 4px;
+  border-left: 1px solid var(--border-subtle);
+}
+.window-controls button {
+  display: grid; place-items: center; width: 44px; padding: 0;
+  background: transparent; color: var(--text-secondary); border: 0; cursor: default;
+}
+.window-controls svg { width: 12px; height: 12px; fill: none; stroke: currentColor; }
+.window-controls button:hover { background: var(--surface-4); color: white; }
+.window-controls button[data-window=close]:hover { background: #c42b38; }
+.window-controls button:active { opacity: .75; }
+.header-bar:has(> .window-controls) .project-pill { min-width: 0; overflow: hidden; }
+.header-bar:has(> .window-controls) #project-name { overflow: hidden; text-overflow: ellipsis; }
+.header-bar:has(> .window-controls) .header-actions { flex: none; }
+@media (max-width: 1160px) {
+  .header-bar:has(> .window-controls) :is(.pill-sep,#storage-name) { display: none; }
+}
+@media (max-width: 920px) {
+  .header-bar:has(> .window-controls) :is(.project-pill,.brand span,.header-actions .v-sep) { display: none; }
+}
+
 /* Dropdown & Context Menu */
 .popup-menu {
   position: fixed;

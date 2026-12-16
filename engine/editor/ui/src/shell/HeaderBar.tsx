@@ -1,3 +1,4 @@
+import { WindowControls } from "./WindowControls";
 import React, { useState } from "react";
 import { Icon } from "@/components/Icon";
 import { Dropdown } from "@/components/Dropdown";
@@ -325,6 +326,7 @@ export const HeaderBar: React.FC = () => {
         </button>
       </div>
 
+      <WindowControls />
       <ExportDialog
         open={exportDialogOpen}
         profilerEnabled={exportProfiler}

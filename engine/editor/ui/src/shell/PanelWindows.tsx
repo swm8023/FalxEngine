@@ -1,5 +1,6 @@
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { WindowControls } from "./WindowControls";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import { ProfilerPanel } from "@/panels/profiler/ProfilerPanel";
@@ -176,6 +177,7 @@ export function usePanelWindows() {
       <strong>{entry.title}</strong>
       <span className="panel-header-spacer" />
       <button type="button" className="btn ghost xs" data-redock autoFocus onClick={() => dock(id, entry)}>停靠</button>
+      <WindowControls target={entry.child} />
     </>, entry.header, id))}
   </>;
   return { bottomRef, rightRef, get, focus, pop, views, reset: () => { closeAll(); refresh(); } };
