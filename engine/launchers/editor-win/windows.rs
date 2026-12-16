@@ -15,6 +15,100 @@ use windows::{
 pub const QUIT: u32 = WM_APP + 2;
 pub const OPEN: u32 = WM_APP + 3;
 
+// Keep the OS resize frame, system menu and minimize/maximize styles. A page
+// opts in only after its replacement buttons have mounted. Old servers and
+// WebView2 runtimes without caption hit testing retain the standard title bar.
+const CLIENT_FRAME: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 & !WS_CAPTION.0);
+const SET_FRAME: u32 = WM_APP + 7;
+
+fn custom_frame(hwnd: HWND) -> bool {
+    unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == 0 }
+}
+
+pub fn set_custom_frame(hwnd: HWND, custom: bool) -> Result<()> {
+    unsafe {
+        if custom_frame(hwnd) == custom {
+            return Ok(());
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let style = if custom {
+            style & !WS_CAPTION.0
+        } else {
+            style | WS_CAPTION.0
+        };
+        SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        )
+    }
+}
+
+fn notify_state(hwnd: HWND, c: &ICoreWebView2Controller) -> Result<()> {
+    if !custom_frame(hwnd) {
+        return Ok(());
+    }
+    unsafe {
+        let state = if IsZoomed(hwnd).as_bool() {
+            w!(r#"{"op":"windowState","maximized":true}"#)
+        } else {
+            w!(r#"{"op":"windowState","maximized":false}"#)
+        };
+        c.CoreWebView2()?.PostWebMessageAsJson(state)
+    }
+}
+
+/// Receives only a verb. The owning controller, never the document, selects
+/// the target HWND. Post back to the window loop to avoid reentrant teardown.
+pub fn caption_command(hwnd: HWND, web: &ICoreWebView2, action: &str) -> Result<()> {
+    unsafe {
+        let command = match action {
+            "attach" => {
+                let Ok(settings) = web.Settings()?.cast::<ICoreWebView2Settings9>() else {
+                    return Ok(());
+                };
+                settings.SetIsNonClientRegionSupportEnabled(true)?;
+                return PostMessageW(Some(hwnd), SET_FRAME, WPARAM(0), LPARAM(0));
+            }
+            "minimize" => SC_MINIMIZE,
+            "maximize" if IsZoomed(hwnd).as_bool() => SC_RESTORE,
+            "maximize" => SC_MAXIMIZE,
+            "close" => SC_CLOSE,
+            _ => return Ok(()),
+        };
+        PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(command as usize),
+            LPARAM(0),
+        )
+    }
+}
+
+fn caption_hit(hwnd: HWND, l: LPARAM, overlay: &Overlay) -> Option<LRESULT> {
+    let mut pt = POINT {
+        x: l.0 as i16 as i32,
+        y: (l.0 >> 16) as i16 as i32,
+    };
+    unsafe {
+        let comp = overlay
+            .composition
+            .cast::<ICoreWebView2CompositionController4>()
+            .ok()?;
+        if !ScreenToClient(hwnd, &mut pt).as_bool() {
+            return None;
+        }
+        let mut kind = COREWEBVIEW2_NON_CLIENT_REGION_KIND_CLIENT;
+        comp.GetNonClientRegionAtPoint(pt, &mut kind).ok()?;
+        (kind == COREWEBVIEW2_NON_CLIENT_REGION_KIND_CAPTION).then_some(LRESULT(HTCAPTION as isize))
+    }
+}
+
 pub fn window(parent: Option<HWND>, title: &str, width: i32, height: i32) -> Result<HWND> {
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
@@ -142,10 +236,28 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return LRESULT(HTTRANSPARENT as isize);
             }
         } else if hwnd == app.hwnd {
+            let controller = if app.active.get() {
+                &app.overlay.controller
+            } else {
+                &app.login
+            };
             match msg {
-                WM_SIZE => {
+                SET_FRAME => {
+                    let _ = set_custom_frame(hwnd, true);
+                    let _ = notify_state(hwnd, controller);
+                    return LRESULT(0);
+                }
+                WM_NCHITTEST if app.active.get() && custom_frame(hwnd) => {
+                    let hit = unsafe { DefWindowProcW(hwnd, msg, w, l) };
+                    if hit.0 == HTCLIENT as isize {
+                        return caption_hit(hwnd, l, &app.overlay).unwrap_or(hit);
+                    }
+                    return hit;
+                }
+                WM_SIZE if w.0 != SIZE_MINIMIZED as usize => {
                     let _ = resize(hwnd, &app.login);
                     let _ = resize(hwnd, &app.overlay.controller);
+                    let _ = notify_state(hwnd, controller);
                 }
                 WM_MOVE => unsafe {
                     let _ = app.overlay.controller.NotifyParentWindowPositionChanged();
@@ -197,9 +309,30 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             let child = app.children.borrow().get(&(hwnd.0 as isize)).cloned();
             if let Some(c) = child {
                 match msg {
-                    WM_SIZE => {
-                        let _ = resize(hwnd, &c);
+                    SET_FRAME => {
+                        let _ = set_custom_frame(hwnd, true);
+                        let _ = notify_state(hwnd, &c);
+                        return LRESULT(0);
                     }
+                    WM_SIZE if w.0 != SIZE_MINIMIZED as usize => {
+                        let _ = resize(hwnd, &c);
+                        let _ = notify_state(hwnd, &c);
+                    }
+                    WM_DPICHANGED => unsafe {
+                        let r = *(l.0 as *const RECT);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    },
+                    WM_MOVE => unsafe {
+                        let _ = c.NotifyParentWindowPositionChanged();
+                    },
                     WM_CLOSE => {
                         app.children.borrow_mut().remove(&(hwnd.0 as isize));
                         unsafe {
@@ -275,7 +408,7 @@ pub fn popup(
         };
         AdjustWindowRectExForDpi(
             &mut rect,
-            WS_OVERLAPPEDWINDOW,
+            CLIENT_FRAME,
             false,
             WINDOW_EX_STYLE::default(),
             dpi,
@@ -311,6 +444,32 @@ pub fn popup(
                             controller.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
                         let web = controller.CoreWebView2()?;
                         let mut token = 0;
+                        web.add_WebMessageReceived(
+                            &WebMessageReceivedEventHandler::create(Box::new(
+                                move |sender, args| {
+                                    let (Some(web), Some(args)) = (sender, args) else {
+                                        return Ok(());
+                                    };
+                                    let mut ptr = PWSTR::null();
+                                    args.Source(&mut ptr)?;
+                                    if CoTaskMemPWSTR::from(ptr).to_string() != "about:blank" {
+                                        return Ok(());
+                                    }
+                                    args.WebMessageAsJson(&mut ptr)?;
+                                    let raw = CoTaskMemPWSTR::from(ptr).to_string();
+                                    if raw.len() < 128
+                                        && let Ok(m) =
+                                            serde_json::from_str::<serde_json::Value>(&raw)
+                                        && m["op"] == "caption"
+                                        && let Some(action) = m["action"].as_str()
+                                    {
+                                        caption_command(window, &web, action)?;
+                                    }
+                                    Ok(())
+                                },
+                            )),
+                            &mut token,
+                        )?;
                         web.add_DocumentTitleChanged(
                             &DocumentTitleChangedEventHandler::create(Box::new(
                                 move |sender, _| {

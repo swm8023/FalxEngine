@@ -15,7 +15,21 @@ button:disabled { opacity:.6 }
 #forget { background:none; font-size:12px; margin:0; border:none; color:#9ab2d4 }
 #status { color:#eeb87c; overflow-wrap:anywhere; line-height:1.6 }
 small { display:block; line-height:1.6; color:#8994a7 }
+header:not([hidden]) { display:flex; align-items:center; justify-content:space-between; position:fixed; inset:0 0 auto; height:38px; padding-left:14px; background:#191d24; border-bottom:1px solid #303846; font-size:12px; user-select:none; -webkit-app-region:drag; app-region:drag }
+.window-controls { display:flex; height:100%; -webkit-app-region:no-drag; app-region:no-drag }
+.window-controls button { display:grid; place-items:center; width:44px; padding:0; margin:0; border:0; border-radius:0; color:#ced5df; background:transparent; cursor:default }
+.window-controls button:hover { background:#363b45; color:white }
+.window-controls button[data-window=close]:hover { background:#c42b38 }
+.window-controls svg { width:12px; height:12px; fill:none; stroke:currentColor }
 </style>
+<header hidden>
+  <strong>Falx Editor</strong>
+  <div class="window-controls" role="group" aria-label="窗口">
+    <button type="button" data-window="minimize" aria-label="最小化"><svg viewBox="0 0 12 12"><path d="M1 6.5H11"/></svg></button>
+    <button type="button" data-window="maximize" aria-label="最大化"><svg viewBox="0 0 12 12"><path d="M1.5 1.5h9v9h-9Z"/></svg></button>
+    <button type="button" data-window="close" aria-label="关闭"><svg viewBox="0 0 12 12"><path d="M1.5 1.5l9 9m0-9-9 9"/></svg></button>
+  </div>
+</header>
 <main>
 <h1>Falx Editor</h1>
 <form id="connect">
@@ -25,7 +39,7 @@ small { display:block; line-height:1.6; color:#8994a7 }
 <label for="backend">本机图形后端</label>
 <select id="backend"><option value="dx12">DirectX 12</option><option value="vulkan">Vulkan</option></select>
 <p id="status" role="status"></p>
-<small>仅连接受信任的内网 IP。HTTP 未加密，省略端口时使用 8810。切换后端需重启编辑器。</small>
+<small>仅连接可信内网。HTTP 未加密，首次连接会记住构建公钥。默认端口 8810。</small>
 <button id="submit" disabled>连接工程</button>
 <button id="forget" type="button">清除信任记录</button>
 </form>
@@ -59,6 +73,12 @@ el("connect").onsubmit = e => {
   send("probe", {address:el("addr").value,target:el("backend").value});
 };
 host.addEventListener("message", ({data:m})=>{
+  if (m.op === "windowState") {
+    document.querySelector("header").hidden = false;
+    const zoom = document.querySelector('[data-window="maximize"]');
+    zoom.setAttribute("aria-label",m.maximized ? "还原" : "最大化");
+    zoom.querySelector("path").setAttribute("d",m.maximized ? "M3.5 3.5v-2h7v7h-2M1.5 3.5h7v7h-7Z" : "M1.5 1.5h9v9h-9Z");
+  }
   if (m.op === "preference" || m.op === "rollback") {
     let ok=false;
     try { localStorage.setItem("renderdoc",String(m.enabled)); ok=true; } catch {}
@@ -77,10 +97,13 @@ host.addEventListener("message", ({data:m})=>{
   if (m.op === "proof") {
     el("submit").disabled = false;
     const key = "builder:"+m.origin;
-    const pin = localStorage.getItem(key);
-    if (pin && pin !== m.key) return say("构建密钥已更改，请先核实服务器，再清除信任记录。");
-    if (!pin && !confirm("信任内部工程服务器 "+m.origin+" 并运行它提供的编辑器和 GPU 程序？\n请通过独立渠道核对构建公钥\n"+m.key+"\nHTTP 不提供传输保护。")) return say("已取消连接。");
-    localStorage.setItem(key,m.key);
+    try {
+      const pin = localStorage.getItem(key);
+      if (pin !== null && pin !== m.key) return say("构建密钥已更改，请先核实服务器，再清除信任记录。新公钥 " + m.key);
+      if (pin === null) localStorage.setItem(key,m.key);
+    } catch {
+      return say("无法保存构建公钥，请检查 WebView2 用户目录。");
+    }
     el("submit").disabled = true;
     say("正在初始化本机设备…");
     send("connect");
@@ -93,6 +116,10 @@ host.addEventListener("message", ({data:m})=>{
     send("open");
   }
 });
+for (const button of document.querySelectorAll("[data-window]")) {
+  button.onclick = () => send("caption", {action:button.dataset.window});
+}
+send("caption", {action:"attach"});
 send("init");
 </script>
 </html>
