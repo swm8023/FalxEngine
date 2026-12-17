@@ -204,6 +204,17 @@ struct ObjectGroupKey {
     planar_key: usize,
 }
 
+// resource_key() is an address. Keep each keyed wrapper alive for exactly as
+// long as its cached binding, even after RenderGraph retires a pooled view.
+struct CachedObjectGroup {
+    bindings: gfx::Bindings,
+    used: bool,
+    _layout: gpu::BindGroupLayout,
+    _slab: gfx::Buffer,
+    _lightmap: Option<gfx::TextureView>,
+    _planar_color: Option<gfx::TextureView>,
+}
+
 /// Caches `@group(2)` BindGroups keyed by `(layout, slab_buffer, lightmap_view, planar_view)`.
 ///
 /// - For `Shadow` / `PrePass` / `Velocity` (no textures in `@group(2)`), the entire scene shares
@@ -212,7 +223,7 @@ struct ObjectGroupKey {
 ///   `(lightmap, planar_color)` pair reuse the same BindGroup and switch solely via dynamic offset.
 #[derive(Default)]
 pub struct ObjectBindGroupCache {
-    entries: HashMap<ObjectGroupKey, gfx::Bindings>,
+    entries: HashMap<ObjectGroupKey, CachedObjectGroup>,
     last_slab_key: usize,
 }
 
@@ -225,29 +236,19 @@ impl ObjectBindGroupCache {
         slab: &gfx::Buffer,
         stride: u32,
     ) -> Result<gfx::Bindings> {
-        self.prepare_for_slab(slab.resource_key());
-        let key = ObjectGroupKey {
-            layout_key: layout.resource_key(),
-            slab_key: slab.resource_key(),
-            lightmap_key: 0,
-            planar_key: 0,
-        };
-        if let Some(existing) = self.entries.get(&key) {
-            return Ok(existing.clone());
-        }
-        let bindings = device.bind_group(
-            layout,
-            &[gpu::BindingEntry {
-                binding: 0,
-                resource: gpu::Binding::BufferSlice {
-                    buffer: slab,
-                    offset: 0,
-                    size: Some(u64::from(stride)),
-                },
-            }],
-        )?;
-        self.insert(key, bindings.clone());
-        Ok(bindings)
+        self.get_or_insert_with(layout, slab, None, None, || {
+            device.bind_group(
+                layout,
+                &[gpu::BindingEntry {
+                    binding: 0,
+                    resource: gpu::Binding::BufferSlice {
+                        buffer: slab,
+                        offset: 0,
+                        size: Some(u64::from(stride)),
+                    },
+                }],
+            )
+        })
     }
 
     /// Returns a cached Group 2 BindGroup containing `@binding(0) object` (dynamic offset),
@@ -261,39 +262,29 @@ impl ObjectBindGroupCache {
         lightmap: &gfx::TextureView,
         planar_color: &gfx::TextureView,
     ) -> Result<gfx::Bindings> {
-        self.prepare_for_slab(slab.resource_key());
-        let key = ObjectGroupKey {
-            layout_key: layout.resource_key(),
-            slab_key: slab.resource_key(),
-            lightmap_key: lightmap.resource_key(),
-            planar_key: planar_color.resource_key(),
-        };
-        if let Some(existing) = self.entries.get(&key) {
-            return Ok(existing.clone());
-        }
-        let bindings = device.bind_group(
-            layout,
-            &[
-                gpu::BindingEntry {
-                    binding: 0,
-                    resource: gpu::Binding::BufferSlice {
-                        buffer: slab,
-                        offset: 0,
-                        size: Some(u64::from(stride)),
+        self.get_or_insert_with(layout, slab, Some(lightmap), Some(planar_color), || {
+            device.bind_group(
+                layout,
+                &[
+                    gpu::BindingEntry {
+                        binding: 0,
+                        resource: gpu::Binding::BufferSlice {
+                            buffer: slab,
+                            offset: 0,
+                            size: Some(u64::from(stride)),
+                        },
                     },
-                },
-                gpu::BindingEntry {
-                    binding: 1,
-                    resource: gpu::Binding::Texture(lightmap),
-                },
-                gpu::BindingEntry {
-                    binding: 2,
-                    resource: gpu::Binding::Texture(planar_color),
-                },
-            ],
-        )?;
-        self.insert(key, bindings.clone());
-        Ok(bindings)
+                    gpu::BindingEntry {
+                        binding: 1,
+                        resource: gpu::Binding::Texture(lightmap),
+                    },
+                    gpu::BindingEntry {
+                        binding: 2,
+                        resource: gpu::Binding::Texture(planar_color),
+                    },
+                ],
+            )
+        })
     }
 
     /// Returns a cached Group 2 BindGroup matching the shader's reflected `@group(2)` bindings
@@ -309,61 +300,95 @@ impl ObjectBindGroupCache {
         lightmap: &gfx::TextureView,
         planar_color: &gfx::TextureView,
     ) -> Result<gfx::Bindings> {
-        self.prepare_for_slab(slab.resource_key());
         let uses_lightmap = group2_bindings.iter().any(|b| b.name == "lightmap");
         let uses_planar = group2_bindings.iter().any(|b| b.name == "planar_color");
+        self.get_or_insert_with(
+            layout,
+            slab,
+            uses_lightmap.then_some(lightmap),
+            uses_planar.then_some(planar_color),
+            || {
+                let mut entries = Vec::with_capacity(group2_bindings.len());
+                for b in group2_bindings {
+                    let resource = match b.kind {
+                        BindingKind::Uniform | BindingKind::Storage { .. } => {
+                            gpu::Binding::BufferSlice {
+                                buffer: slab,
+                                offset: 0,
+                                size: Some(u64::from(stride)),
+                            }
+                        }
+                        BindingKind::Texture2D
+                        | BindingKind::Texture3D
+                        | BindingKind::TextureCube
+                        | BindingKind::DepthTexture2D => match b.name.as_str() {
+                            "lightmap" => gpu::Binding::Texture(lightmap),
+                            "planar_color" => gpu::Binding::Texture(planar_color),
+                            other => {
+                                return Err(Error(format!(
+                                    "unknown @group(2) texture binding '{other}' in object group"
+                                )));
+                            }
+                        },
+                        BindingKind::Sampler | BindingKind::ComparisonSampler => {
+                            return Err(Error(format!(
+                                "unexpected sampler binding '{}' in @group(2) object group",
+                                b.name
+                            )));
+                        }
+                    };
+                    entries.push(gpu::BindingEntry {
+                        binding: b.binding,
+                        resource,
+                    });
+                }
+                device.bind_group(layout, &entries)
+            },
+        )
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        layout: &gpu::BindGroupLayout,
+        slab: &gfx::Buffer,
+        lightmap: Option<&gfx::TextureView>,
+        planar_color: Option<&gfx::TextureView>,
+        create: impl FnOnce() -> Result<gfx::Bindings>,
+    ) -> Result<gfx::Bindings> {
         let key = ObjectGroupKey {
             layout_key: layout.resource_key(),
             slab_key: slab.resource_key(),
-            lightmap_key: if uses_lightmap {
-                lightmap.resource_key()
-            } else {
-                0
-            },
-            planar_key: if uses_planar {
-                planar_color.resource_key()
-            } else {
-                0
-            },
+            lightmap_key: lightmap.map_or(0, gfx::TextureView::resource_key),
+            planar_key: planar_color.map_or(0, gfx::TextureView::resource_key),
         };
-        if let Some(existing) = self.entries.get(&key) {
-            return Ok(existing.clone());
+        self.prepare_for_slab(key.slab_key);
+        if let Some(hit) = self.entries.get_mut(&key) {
+            hit.used = true;
+            return Ok(hit.bindings.clone());
         }
-        let mut entries = Vec::with_capacity(group2_bindings.len());
-        for b in group2_bindings {
-            let resource = match b.kind {
-                BindingKind::Uniform | BindingKind::Storage { .. } => gpu::Binding::BufferSlice {
-                    buffer: slab,
-                    offset: 0,
-                    size: Some(u64::from(stride)),
-                },
-                BindingKind::Texture2D
-                | BindingKind::Texture3D
-                | BindingKind::TextureCube
-                | BindingKind::DepthTexture2D => match b.name.as_str() {
-                    "lightmap" => gpu::Binding::Texture(lightmap),
-                    "planar_color" => gpu::Binding::Texture(planar_color),
-                    other => {
-                        return Err(Error(format!(
-                            "unknown @group(2) texture binding '{other}' in object group"
-                        )));
-                    }
-                },
-                BindingKind::Sampler | BindingKind::ComparisonSampler => {
-                    return Err(Error(format!(
-                        "unexpected sampler binding '{}' in @group(2) object group",
-                        b.name
-                    )));
-                }
-            };
-            entries.push(gpu::BindingEntry {
-                binding: b.binding,
-                resource,
-            });
+        let bindings = create()?;
+        if self.entries.len() >= MAX_OBJECT_GROUP_CACHE_ENTRIES {
+            self.entries.clear();
         }
-        let bindings = device.bind_group(layout, &entries)?;
-        self.insert(key, bindings.clone());
+        self.entries.insert(
+            key,
+            CachedObjectGroup {
+                bindings: bindings.clone(),
+                used: true,
+                _layout: layout.clone(),
+                _slab: slab.clone(),
+                _lightmap: lightmap.cloned(),
+                _planar_color: planar_color.cloned(),
+            },
+        );
         Ok(bindings)
+    }
+
+    /// Keep bindings used on this submission of the slot. A capture that goes
+    /// unused on the next submission can release its textures immediately.
+    pub(crate) fn finish(&mut self) {
+        self.entries
+            .retain(|_, entry| std::mem::take(&mut entry.used));
     }
 
     pub fn clear(&mut self) {
@@ -384,12 +409,5 @@ impl ObjectBindGroupCache {
             self.entries.retain(|k, _| k.slab_key == slab_key);
         }
         self.last_slab_key = slab_key;
-    }
-
-    fn insert(&mut self, key: ObjectGroupKey, bindings: gfx::Bindings) {
-        if self.entries.len() >= MAX_OBJECT_GROUP_CACHE_ENTRIES {
-            self.entries.clear();
-        }
-        self.entries.insert(key, bindings);
     }
 }

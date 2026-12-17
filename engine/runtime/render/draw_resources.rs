@@ -28,6 +28,7 @@ impl DrawResources {
     }
 
     pub(crate) fn finish(&mut self) {
+        self.object_groups.finish();
         self.uniforms.truncate(self.next_uniform);
         self.next_uniform = 0;
     }
@@ -109,5 +110,86 @@ mod tests {
         assert_eq!(slot.object_slab.push(&ObjectUniformData::default()).unwrap(), 0);
         let b2 = slot.object_slab.flush(&device).unwrap().unwrap();
         assert!(b1.same_resource(&b2));
+    }
+
+    #[test]
+    fn planar_binding_keeps_its_view_identity_until_the_slot_retires_it() {
+        use crate::fileloader::shader::{Binding, BindingKind, Stage};
+        use std::sync::Arc;
+
+        let device = FakeDevice::default_wgpu_like();
+        let align = device.capabilities().min_uniform_buffer_offset_alignment;
+        let mut slot = DrawResources::default();
+        let layout = device
+            .bind_group_layout(&[
+                gpu::BindingLayoutEntry::new(
+                    0,
+                    gpu::ShaderStages::VERTEX,
+                    gpu::BindingKind::Uniform,
+                )
+                .with_dynamic_offset(),
+                gpu::BindingLayoutEntry::new(
+                    2,
+                    gpu::ShaderStages::FRAGMENT,
+                    gpu::BindingKind::Texture2D,
+                ),
+            ])
+            .unwrap();
+        let binding = |binding, name: &str, kind, stage| Binding {
+            group: 2,
+            binding,
+            name: name.into(),
+            kind,
+            stages: vec![stage],
+            minimum_size: None,
+            fields: vec![],
+        };
+        let reflection = [
+            binding(0, "object", BindingKind::Uniform, Stage::Vertex),
+            binding(2, "planar_color", BindingKind::Texture2D, Stage::Fragment),
+        ];
+        let draw = |slot: &mut DrawResources, view: &gfx::TextureView| {
+            slot.begin_frame(align);
+            slot.object_slab
+                .push(&ObjectUniformData::default())
+                .unwrap();
+            let slab = slot.object_slab.flush(&device).unwrap().unwrap();
+            let group = slot
+                .object_groups
+                .get_or_create_for_bindings(
+                    &device,
+                    &layout,
+                    &reflection,
+                    &slab,
+                    slot.object_slab.stride(),
+                    &gfx::TextureView::new(device.id(), ()),
+                    view,
+                )
+                .unwrap();
+            slot.finish();
+            group
+        };
+
+        // Observe the view lifetime independently of allocator address reuse.
+        let owner = Arc::new(());
+        let lifetime = Arc::downgrade(&owner);
+        let old = gfx::TextureView::new(device.id(), owner);
+        let first = draw(&mut slot, &old);
+        assert!(first.same_resource(&draw(&mut slot, &old.clone())));
+        drop(old);
+        assert!(
+            lifetime.upgrade().is_some(),
+            "the cached address must still belong to the old view"
+        );
+
+        let new = gfx::TextureView::new(device.id(), Arc::new(()));
+        let second = draw(&mut slot, &new);
+        assert!(!first.same_resource(&second));
+        assert!(
+            lifetime.upgrade().is_none(),
+            "the unused capture must be released"
+        );
+        assert_eq!(slot.object_groups.len(), 1);
+        assert!(second.same_resource(&draw(&mut slot, &new)));
     }
 }
