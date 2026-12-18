@@ -1125,12 +1125,14 @@ fn merged_render_pass_attaches_member_names_without_splitting_or_altering_flxrg0
     let cb = encoder.finish();
     assert_eq!(cb.profile_frame_id(), Some(77));
     let cmds = cb.into_commands(device.id()).unwrap();
-    assert_eq!(cmds.len(), 1, "merged passes must remain a single RHI RenderPass");
+    assert_eq!(cmds.len(), 3);
+    assert!(matches!(&cmds[0], gpu::Command::PushDebugGroup(name) if name == "View_0"));
+    assert!(matches!(&cmds[2], gpu::Command::PopDebugGroup));
     let gpu::Command::Render {
         label,
         profile_meta,
         ..
-    } = &cmds[0]
+    } = &cmds[1]
     else {
         panic!("expected merged Render command");
     };
@@ -1869,4 +1871,386 @@ fn renderer_list_empty_pass_culls_and_cascades_upstream_raw_while_preserving_cle
             .expect("stale renderer list handle must error");
         assert!(err.0.contains("stale"), "{}", err.0);
     }
+}
+
+#[test]
+fn rg_scope_nests_auto_pops_on_early_return_and_preserves_blackboard() {
+    let mut cache = RenderGraphCache::default();
+    let mut graph = cache.begin_frame::<()>();
+    let root_scope = graph.current_scope_id();
+    assert_eq!(root_scope, 0);
+
+    {
+        let mut outer = RgScope::new(&mut graph, "Outer");
+        let outer_id = outer.current_scope_id();
+        assert_ne!(outer_id, root_scope);
+        outer.blackboard_mut().insert(123_u32);
+        {
+            let mut inner = outer.scope("Inner");
+            let inner_id = inner.current_scope_id();
+            assert_eq!(inner.cache.scopes[inner_id as usize].name, "Inner");
+            assert_eq!(inner.cache.scopes[inner_id as usize].parent, Some(outer_id));
+            inner.blackboard_mut().insert(456_u64);
+        }
+        assert_eq!(outer.current_scope_id(), outer_id);
+    }
+    assert_eq!(graph.current_scope_id(), root_scope);
+    // Pure marker RgScope must NOT isolate Blackboard entries.
+    assert_eq!(graph.blackboard().get::<u32>().copied(), Some(123));
+    assert_eq!(graph.blackboard().get::<u64>().copied(), Some(456));
+
+    // Early ? return inside RgScope must still pop the scope stack cleanly.
+    fn fail_inside_scope(g: &mut RenderGraph<'_, ()>) -> crate::foundation::Result<()> {
+        let mut s = g.scope("EarlyReturnScope");
+        let _inner = s.scope("NestedEarly");
+        Err(crate::foundation::Error("simulated failure".into()))
+    }
+    assert!(fail_inside_scope(&mut graph).is_err());
+    assert_eq!(graph.current_scope_id(), root_scope);
+
+    // Existing with_scope still isolates Blackboard as before.
+    graph.with_scope("IsolatedView", |g| {
+        g.blackboard_mut().insert("isolated_str");
+        assert_eq!(g.blackboard().get::<&str>().copied(), Some("isolated_str"));
+    });
+    assert!(graph.blackboard().get::<&str>().is_none());
+}
+
+#[cfg(feature = "profiler")]
+#[test]
+fn rg_execute_emits_balanced_debug_groups_cpu_scopes_and_gpu_paths() {
+    use crate::profiler;
+
+    let _prof_lock = crate::profiler::tests::enabled_tests::TEST_LOCK
+        .lock()
+        .unwrap();
+    let _sid = profiler::start_session(profiler::CAT_ALL);
+    profiler::set_current_frame(88);
+
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let mut encoder = device.encoder();
+    encoder.set_profile_frame(88);
+    let mut env = ();
+
+    let out_tex = gfx::Texture::new(device.id(), "out_tex");
+    let out_view = gfx::TextureView::new(device.id(), "out_view");
+    let src_buf = gfx::Buffer::new(device.id(), "src_buf");
+    let dst_buf = gfx::Buffer::new(device.id(), "dst_buf");
+
+    {
+        let mut graph = cache.begin_frame::<()>();
+        let out = graph.import_texture(
+            "Output",
+            Some(out_tex),
+            out_view,
+            RgTextureDesc::d2(64, 64, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        let scene = graph.create_texture(
+            "SceneColor",
+            RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float),
+        );
+        let bright = graph.create_texture(
+            "BloomBrightTex",
+            RgTextureDesc::d2(32, 32, gfx::Format::Rgba16Float),
+        );
+        let dead = graph.create_texture("Dead", RgTextureDesc::d2(16, 16, gfx::Format::Rgba8));
+        let skin_buf = graph.create_buffer("SkinOut", RgBufferDesc::new(64));
+        let src_h = graph.import_buffer(
+            "CopySrc",
+            src_buf,
+            64,
+            ResourceStateFlags::COPY_SRC,
+            ResourceStateFlags::COPY_SRC,
+        );
+        let dst_h = graph.import_buffer(
+            "CopyDst",
+            dst_buf,
+            64,
+            ResourceStateFlags::COPY_DST,
+            ResourceStateFlags::COPY_DST,
+        );
+
+        graph.with_scope("MainView", |g| {
+            {
+                let mut skin = g.scope("Skinning");
+                let mut cp = skin.add_compute_pass("Skinning_0");
+                cp.write_buffer(skin_buf, ResourceStateFlags::STORAGE_WRITE_CS);
+                cp.execute(|_| Ok(()));
+            }
+            {
+                let mut culled = g.scope("CulledSection");
+                let mut p_dead = culled.add_raster_pass("DeadPass");
+                p_dead.use_color_target(0, dead, AttachmentAccess::WriteClear([0.0; 4]));
+                p_dead.execute(|_| Ok(()));
+            }
+            // Cross-scope merged physical RenderPass: ForwardOpaque (in Forward) + Skybox (in Skybox)
+            {
+                let mut fwd = g.scope("Forward");
+                let mut p1 = fwd.add_raster_pass("ForwardOpaque");
+                p1.read_buffer(skin_buf, ResourceStateFlags::VERTEX_BUFFER);
+                p1.use_color_target(0, scene, AttachmentAccess::WriteClear([0.0; 4]));
+                p1.execute(|_| Ok(()));
+            }
+            {
+                let mut sky = g.scope("SkyboxScope");
+                let mut p2 = sky.add_raster_pass("Skybox");
+                p2.use_color_target(0, scene, AttachmentAccess::ReadModifyWrite);
+                p2.execute(|_| Ok(()));
+            }
+            {
+                let mut post = g.scope("PostProcess");
+                let mut bloom = post.scope("Bloom");
+                let mut b0 = bloom.add_raster_pass("BloomBright");
+                b0.read_texture(scene, ResourceStateFlags::SHADER_READ_PS);
+                b0.use_color_target(0, bright, AttachmentAccess::WriteOverwrite);
+                b0.execute(|_| Ok(()));
+
+                let mut b1 = bloom.add_raster_pass("BloomFinal");
+                b1.read_texture(bright, ResourceStateFlags::SHADER_READ_PS);
+                b1.use_color_target(0, out, AttachmentAccess::WriteOverwrite);
+                b1.execute(|_| Ok(()));
+            }
+            {
+                let mut xfer = g.scope("Transfer");
+                let mut copy = xfer.add_copy_pass("CopyBuf");
+                let r = copy.read_buffer(src_h, ResourceStateFlags::COPY_SRC);
+                let w = copy.write_buffer(dst_h, ResourceStateFlags::COPY_DST);
+                copy.execute(move |ctx| {
+                    let (enc, res, _) = ctx.split_copy_resources_and_env()?;
+                    let sb = res.buffer_read(r)?;
+                    let db = res.buffer_write(w)?;
+                    enc.copy_buffer(&sb.buffer, sb.offset, &db.buffer, db.offset, 64);
+                    Ok(())
+                });
+            }
+        });
+
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+    }
+
+    profiler::stop_session(profiler::SessionEndReason::Stopped);
+    let raw_bytes = profiler::drain_chunks_concat();
+
+    // 1. Verify RHI debug group command stream & GPU profile_meta scope paths.
+    let commands = encoder.finish().into_commands(device.id()).unwrap();
+    let mut trace = Vec::new();
+    let mut push_count = 0usize;
+    let mut pop_count = 0usize;
+    let mut gpu_groups = Vec::new();
+    for cmd in &commands {
+        match cmd {
+            gpu::Command::PushDebugGroup(name) => {
+                push_count += 1;
+                trace.push(format!("PUSH:{name}"));
+            }
+            gpu::Command::PopDebugGroup => {
+                pop_count += 1;
+                trace.push("POP".into());
+            }
+            gpu::Command::Compute {
+                label,
+                profile_meta,
+                ..
+            } => {
+                trace.push(format!("COMPUTE:{label}"));
+                gpu_groups.push((
+                    label.clone(),
+                    profile_meta.as_ref().map(|m| m.group.clone()).unwrap_or_default(),
+                ));
+            }
+            gpu::Command::Render {
+                label,
+                commands: rcmds,
+                profile_meta,
+                ..
+            } => {
+                let inner_groups: Vec<String> = rcmds
+                    .iter()
+                    .filter_map(|c| match c {
+                        gpu::RenderCommand::BeginGroup(n) => Some(format!("+{n}")),
+                        gpu::RenderCommand::EndGroup => Some("-".into()),
+                        _ => None,
+                    })
+                    .collect();
+                trace.push(format!("RENDER:{label}[{}]", inner_groups.join(",")));
+                gpu_groups.push((
+                    label.clone(),
+                    profile_meta.as_ref().map(|m| m.group.clone()).unwrap_or_default(),
+                ));
+            }
+            gpu::Command::CopyBuffer { .. } => trace.push("COPY".into()),
+            _ => {}
+        }
+    }
+    assert_eq!(push_count, pop_count, "encoder debug groups must be balanced");
+    assert_eq!(
+        trace,
+        vec![
+            "PUSH:MainView",
+            "PUSH:Skinning",
+            "COMPUTE:Skinning_0",
+            "POP", // close Skinning (CulledSection skipped!)
+            // Merged ForwardOpaque+Skybox has LCA = MainView, expands sub-scopes inside RP
+            "RENDER:ForwardOpaque+1passes[+Forward,+ForwardOpaque,-,-,+SkyboxScope,+Skybox,-,-]",
+            "PUSH:PostProcess",
+            "PUSH:Bloom",
+            // Single-pass physical RPs must NOT emit redundant inner BeginGroup
+            "RENDER:BloomBright[]",
+            "RENDER:BloomFinal[]",
+            "POP", // close Bloom
+            "POP", // close PostProcess
+            "PUSH:Transfer",
+            "PUSH:CopyBuf",
+            "COPY",
+            "POP", // close CopyBuf
+            "POP", // close Transfer
+            "POP", // close MainView
+        ]
+    );
+    assert_eq!(
+        gpu_groups,
+        vec![
+            ("Skinning_0".into(), "MainView/Skinning".into()),
+            ("ForwardOpaque+1passes".into(), "MainView".into()),
+            ("BloomBright".into(), "MainView/PostProcess/Bloom".into()),
+            ("BloomFinal".into(), "MainView/PostProcess/Bloom".into()),
+        ]
+    );
+
+    // 2. Verify CPU Profiler decoded scopes reflect nested Scope tree + per-pass recording.
+    let mut strings = std::collections::HashMap::new();
+    let mut cpu_scopes = Vec::new();
+    let mut offset = 0usize;
+    while offset < raw_bytes.len() {
+        let (chunk, used) = profiler::decode_chunk(&raw_bytes[offset..]).unwrap();
+        offset += used;
+        match chunk.payload {
+            profiler::ProfilerChunkPayload::SessionHeader(h) => {
+                for s in h.metadata.strings {
+                    strings.insert(s.id, s.text);
+                }
+            }
+            profiler::ProfilerChunkPayload::MetadataDelta(d) => {
+                for s in d.strings {
+                    strings.insert(s.id, s.text);
+                }
+            }
+            profiler::ProfilerChunkPayload::EventBatch(b) => {
+                for s in b.cpu_scopes {
+                    let name = strings.get(&s.name_str).cloned().unwrap_or_default();
+                    cpu_scopes.push((name, s.depth));
+                }
+            }
+            _ => {}
+        }
+    }
+    let depth_of = |target: &str| {
+        cpu_scopes
+            .iter()
+            .find(|(n, _)| n == target)
+            .map(|(_, d)| *d)
+    };
+    let d_exec = depth_of("RenderGraph::Execute").expect("missing RenderGraph::Execute");
+    let d_view = depth_of("MainView").expect("missing MainView");
+    let d_post = depth_of("PostProcess").expect("missing PostProcess");
+    let d_bloom = depth_of("Bloom").expect("missing Bloom");
+    let d_bright = depth_of("BloomBright").expect("missing BloomBright");
+    assert_eq!(d_view, d_exec + 1);
+    assert_eq!(d_post, d_view + 1);
+    assert_eq!(d_bloom, d_post + 1);
+    assert_eq!(d_bright, d_bloom + 1);
+    assert!(depth_of("CulledSection").is_none(), "culled scope must not appear in CPU profiler");
+    assert!(depth_of("Frame").is_none(), "implicit root Frame must not appear in CPU profiler");
+}
+
+#[cfg(feature = "profiler")]
+#[test]
+fn rg_execute_closes_debug_groups_and_cpu_scopes_on_pass_error() {
+    use crate::profiler;
+
+    let _prof_lock = crate::profiler::tests::enabled_tests::TEST_LOCK
+        .lock()
+        .unwrap();
+    let _sid = profiler::start_session(profiler::CAT_ALL);
+    profiler::set_current_frame(89);
+
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let mut encoder = device.encoder();
+    let mut env = ();
+    {
+        let mut graph = cache.begin_frame::<()>();
+        let out = graph.import_texture(
+            "Output",
+            None,
+            gfx::TextureView::new(device.id(), "out"),
+            RgTextureDesc::d2(32, 32, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        graph.with_scope("MainView", |g| {
+            let mut fail_scope = g.scope("FailingStage");
+            let mut p = fail_scope.add_raster_pass("FailPass");
+            p.use_color_target(0, out, AttachmentAccess::WriteClear([0.0; 4]));
+            p.execute(|_| Err(crate::foundation::Error("pass failed".into())));
+        });
+        assert!(
+            graph
+                .compile_and_execute(&device, &mut encoder, &mut env)
+                .is_err()
+        );
+    }
+
+    // Verify subsequent CPU scope starts back at depth 0 (no TLS.depth leak).
+    {
+        let _probe = profiler::enter_scope(profiler::MODULE_CPU, "PostErrorProbe", Some(89));
+    }
+    profiler::stop_session(profiler::SessionEndReason::Stopped);
+    let raw_bytes = profiler::drain_chunks_concat();
+
+    let commands = encoder.finish().into_commands(device.id()).unwrap();
+    let pushes = commands
+        .iter()
+        .filter(|c| matches!(c, gpu::Command::PushDebugGroup(_)))
+        .count();
+    let pops = commands
+        .iter()
+        .filter(|c| matches!(c, gpu::Command::PopDebugGroup))
+        .count();
+    assert_eq!(pushes, pops, "encoder debug groups must stay balanced on error");
+    assert!(pushes >= 2);
+
+    let mut strings = std::collections::HashMap::new();
+    let mut probe_depth = None;
+    let mut offset = 0usize;
+    while offset < raw_bytes.len() {
+        let (chunk, used) = profiler::decode_chunk(&raw_bytes[offset..]).unwrap();
+        offset += used;
+        match chunk.payload {
+            profiler::ProfilerChunkPayload::SessionHeader(h) => {
+                for s in h.metadata.strings {
+                    strings.insert(s.id, s.text);
+                }
+            }
+            profiler::ProfilerChunkPayload::MetadataDelta(d) => {
+                for s in d.strings {
+                    strings.insert(s.id, s.text);
+                }
+            }
+            profiler::ProfilerChunkPayload::EventBatch(b) => {
+                for s in b.cpu_scopes {
+                    if strings.get(&s.name_str).map(String::as_str) == Some("PostErrorProbe") {
+                        probe_depth = Some(s.depth);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(probe_depth, Some(0), "CPU profiler depth must unwind to 0 on pass error");
 }

@@ -63,12 +63,12 @@ fn stripped_macros_do_not_evaluate_arguments() {
 }
 
 #[cfg(feature = "profiler")]
-mod enabled_tests {
+pub(crate) mod enabled_tests {
     use crate::profiler::*;
     use std::sync::Mutex;
 
     // Serialize tests that manipulate the process-wide profiler session.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn custom_module_nested_early_return_and_binary_roundtrip() {

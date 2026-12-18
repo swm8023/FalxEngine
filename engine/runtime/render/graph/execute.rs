@@ -531,219 +531,409 @@ impl<'a, Env> RenderGraph<'a, Env> {
         // Execute alive passes, grouping merged Raster passes under one `encoder.render_pass(...)`.
         let generation = self.cache.generation;
         let strict_validation = self.cache.strict_validation;
-        let mut cursor = 0_usize;
-        while cursor < compiled.alive_passes.len() {
-            let pid = compiled.alive_passes[cursor];
-            if let Some(gid) = self.passes[pid as usize].rp_group_id {
-                let group = self.cache.rp_groups[gid as usize].clone();
-                let group_end = (cursor + group.pass_count as usize).min(compiled.alive_passes.len());
-                let group_pids = &compiled.alive_passes[cursor..group_end];
+        {
+            #[cfg(feature = "profiler")]
+            let mut marker_sync = ExecMarkerSync::new(encoder);
+            let mut cursor = 0_usize;
+            while cursor < compiled.alive_passes.len() {
+                let pid = compiled.alive_passes[cursor];
+                if let Some(gid) = self.passes[pid as usize].rp_group_id {
+                    let group = self.cache.rp_groups[gid as usize].clone();
+                    let group_end =
+                        (cursor + group.pass_count as usize).min(compiled.alive_passes.len());
+                    let group_pids = &compiled.alive_passes[cursor..group_end];
 
-                // Build RHI RenderPassDesc for this merged group.
-                let mut color_views: Vec<(
-                    gfx::TextureView,
-                    Option<gfx::TextureView>,
-                    gpu::LoadOp<[f32; 4]>,
-                    gpu::StoreOp,
-                )> = Vec::new();
-                for ct in &self.cache.color_targets
-                    [group.color_targets.start as usize..group.color_targets.end as usize]
-                {
-                    let view = resolve_attachment_view(
-                        &self.cache.textures,
-                        &subresource_views,
-                        ct.texture,
-                        ct.subresource,
-                    )?;
-                    let resolve = ct
-                        .resolve_target
-                        .map(|r_idx| {
-                            resolve_attachment_view(
-                                &self.cache.textures,
-                                &subresource_views,
-                                r_idx,
-                                SubresourceRange::ALL,
-                            )
+                    // Build RHI RenderPassDesc for this merged group.
+                    let mut color_views: Vec<(
+                        gfx::TextureView,
+                        Option<gfx::TextureView>,
+                        gpu::LoadOp<[f32; 4]>,
+                        gpu::StoreOp,
+                    )> = Vec::new();
+                    for ct in &self.cache.color_targets
+                        [group.color_targets.start as usize..group.color_targets.end as usize]
+                    {
+                        let view = resolve_attachment_view(
+                            &self.cache.textures,
+                            &subresource_views,
+                            ct.texture,
+                            ct.subresource,
+                        )?;
+                        let resolve = ct
+                            .resolve_target
+                            .map(|r_idx| {
+                                resolve_attachment_view(
+                                    &self.cache.textures,
+                                    &subresource_views,
+                                    r_idx,
+                                    SubresourceRange::ALL,
+                                )
+                            })
+                            .transpose()?;
+                        color_views.push((view, resolve, ct.resolved_load, ct.resolved_store));
+                    }
+                    let depth_view = group
+                        .depth_target
+                        .as_ref()
+                        .map(|dt| {
+                            Ok::<_, Error>((
+                                resolve_attachment_view(
+                                    &self.cache.textures,
+                                    &subresource_views,
+                                    dt.texture,
+                                    dt.subresource,
+                                )?,
+                                dt.resolved_ops,
+                            ))
                         })
                         .transpose()?;
-                    color_views.push((view, resolve, ct.resolved_load, ct.resolved_store));
-                }
-                let depth_view = group
-                    .depth_target
-                    .as_ref()
-                    .map(|dt| {
-                        Ok::<_, Error>((
-                            resolve_attachment_view(
-                                &self.cache.textures,
-                                &subresource_views,
-                                dt.texture,
-                                dt.subresource,
-                            )?,
-                            dt.resolved_ops,
-                        ))
-                    })
-                    .transpose()?;
 
-                let label = if group_pids.len() == 1 {
-                    self.passes[group_pids[0] as usize].name.clone()
-                } else {
-                    format!(
-                        "{}+{}passes",
-                        self.passes[group_pids[0] as usize].name,
-                        group_pids.len() - 1
-                    )
-                };
+                    let label = if group_pids.len() == 1 {
+                        self.passes[group_pids[0] as usize].name.clone()
+                    } else {
+                        format!(
+                            "{}+{}passes",
+                            self.passes[group_pids[0] as usize].name,
+                            group_pids.len() - 1
+                        )
+                    };
 
-                // Open single RHI RenderPass if attachments exist; otherwise run pass callbacks directly.
-                if !color_views.is_empty() || depth_view.is_some() {
-                    let color_attachments: Vec<gpu::ColorAttachment<'_>> = color_views
-                        .iter()
-                        .map(|(view, resolve, load, store)| gpu::ColorAttachment {
-                            view,
-                            resolve: resolve.as_ref(),
-                            load: *load,
-                            store: *store,
-                        })
-                        .collect();
-                    let depth_attachment = depth_view.as_ref().map(|(view, ops)| {
-                        gpu::DepthAttachment { view, ops: *ops }
-                    });
-                    let mut rp = encoder.render_pass(gpu::RenderPassDesc {
-                        label: &label,
-                        colors: &color_attachments,
-                        depth: depth_attachment,
-                    });
-                    for &member_pid in group_pids {
-                        if let Some(exec_fn) = self.passes[member_pid as usize].execute_fn.take() {
-                            #[cfg(feature = "native-editor")]
-                            {
-                                let pass = &self.passes[member_pid as usize];
-                                let scope = self.cache.scopes.get(pass.scope_id as usize).map(|s| s.name.as_str()).unwrap_or("");
-                                rp.begin_group(format!("{scope}/{}", pass.name));
-                            }
-                            let mut ctx = PassContext {
-                                device,
-                                resources: RgPassResources {
-                                    pass_id: member_pid,
-                                    generation,
-                                    strict_validation,
-                                    textures: &self.cache.textures,
-                                    buffers: &self.cache.buffers,
-                                    renderer_lists: &self.cache.renderer_lists,
-                                    subresource_views: &subresource_views,
-                                    pass_texture_redirects: &compiled.pass_texture_redirects,
-                                },
-                                bind_cache: &mut self.cache.bind_cache,
-                                collector: &mut self.cache.collector,
-                                command: PassCommandTarget::Raster(rp.reborrow()),
-                                env,
-                            };
-                            exec_fn(&mut ctx)?;
-                            #[cfg(feature = "native-editor")]
-                            rp.end_group();
-                        }
-                    }
-                    drop(rp);
-                    #[cfg(feature = "profiler")]
-                    {
-                        let scope_group = self
-                            .cache
-                            .scopes
-                            .get(self.passes[group_pids[0] as usize].scope_id as usize)
-                            .map(|s| s.name.clone())
-                            .unwrap_or_default();
-                        let members: Vec<String> = group_pids
+                    // Open single RHI RenderPass if attachments exist; otherwise run pass callbacks directly.
+                    if !color_views.is_empty() || depth_view.is_some() {
+                        #[cfg(feature = "profiler")]
+                        let group_lca =
+                            lca_scope_path(&self.cache.scopes, &self.passes, group_pids);
+                        #[cfg(feature = "profiler")]
+                        marker_sync.sync_to(&self.cache.scopes, &group_lca);
+
+                        let color_attachments: Vec<gpu::ColorAttachment<'_>> = color_views
                             .iter()
-                            .map(|&p| self.passes[p as usize].name.clone())
+                            .map(|(view, resolve, load, store)| gpu::ColorAttachment {
+                                view,
+                                resolve: resolve.as_ref(),
+                                load: *load,
+                                store: *store,
+                            })
                             .collect();
-                        encoder.set_last_pass_profile(scope_group, members);
-                    }
-                } else {
-                    for &member_pid in group_pids {
-                        if let Some(exec_fn) = self.passes[member_pid as usize].execute_fn.take() {
-                            let mut ctx = PassContext {
-                                device,
-                                resources: RgPassResources {
-                                    pass_id: member_pid,
-                                    generation,
-                                    strict_validation,
-                                    textures: &self.cache.textures,
-                                    buffers: &self.cache.buffers,
-                                    renderer_lists: &self.cache.renderer_lists,
-                                    subresource_views: &subresource_views,
-                                    pass_texture_redirects: &compiled.pass_texture_redirects,
-                                },
-                                bind_cache: &mut self.cache.bind_cache,
-                                collector: &mut self.cache.collector,
-                                command: PassCommandTarget::Copy(encoder),
-                                env,
-                            };
-                            exec_fn(&mut ctx)?;
+                        let depth_attachment = depth_view
+                            .as_ref()
+                            .map(|(view, ops)| gpu::DepthAttachment { view, ops: *ops });
+
+                        #[cfg(feature = "profiler")]
+                        let mut rp = marker_sync.encoder().render_pass(gpu::RenderPassDesc {
+                            label: &label,
+                            colors: &color_attachments,
+                            depth: depth_attachment,
+                        });
+                        #[cfg(not(feature = "profiler"))]
+                        let mut rp = encoder.render_pass(gpu::RenderPassDesc {
+                            label: &label,
+                            colors: &color_attachments,
+                            depth: depth_attachment,
+                        });
+
+                        if group_pids.len() == 1 {
+                            let member_pid = group_pids[0];
+                            if let Some(exec_fn) = self.passes[member_pid as usize].execute_fn.take()
+                            {
+                                #[cfg(feature = "profiler")]
+                                let _cpu_pass = crate::profiler::enter_scope(
+                                    crate::profiler::MODULE_CPU,
+                                    &self.passes[member_pid as usize].name,
+                                    None,
+                                );
+                                let mut ctx = PassContext {
+                                    device,
+                                    resources: RgPassResources {
+                                        pass_id: member_pid,
+                                        generation,
+                                        strict_validation,
+                                        textures: &self.cache.textures,
+                                        buffers: &self.cache.buffers,
+                                        renderer_lists: &self.cache.renderer_lists,
+                                        subresource_views: &subresource_views,
+                                        pass_texture_redirects: &compiled.pass_texture_redirects,
+                                    },
+                                    bind_cache: &mut self.cache.bind_cache,
+                                    collector: &mut self.cache.collector,
+                                    command: PassCommandTarget::Raster(rp.reborrow()),
+                                    env,
+                                };
+                                exec_fn(&mut ctx)?;
+                            }
+                        } else {
+                            #[cfg(feature = "profiler")]
+                            let mut rp_sync = PassMarkerSync::new(&mut rp);
+                            for &member_pid in group_pids {
+                                if let Some(exec_fn) =
+                                    self.passes[member_pid as usize].execute_fn.take()
+                                {
+                                    #[cfg(feature = "profiler")]
+                                    {
+                                        let member_path = scope_ancestors(
+                                            &self.cache.scopes,
+                                            self.passes[member_pid as usize].scope_id,
+                                        );
+                                        let rel_path = if member_path.len() >= group_lca.len() {
+                                            &member_path[group_lca.len()..]
+                                        } else {
+                                            &[]
+                                        };
+                                        rp_sync.sync_to(&self.cache.scopes, rel_path);
+                                        let pass_name = &self.passes[member_pid as usize].name;
+                                        let _cpu_pass = crate::profiler::enter_scope(
+                                            crate::profiler::MODULE_CPU,
+                                            pass_name,
+                                            None,
+                                        );
+                                        rp_sync.rp.begin_group(pass_name.as_str());
+                                        let mut ctx = PassContext {
+                                            device,
+                                            resources: RgPassResources {
+                                                pass_id: member_pid,
+                                                generation,
+                                                strict_validation,
+                                                textures: &self.cache.textures,
+                                                buffers: &self.cache.buffers,
+                                                renderer_lists: &self.cache.renderer_lists,
+                                                subresource_views: &subresource_views,
+                                                pass_texture_redirects: &compiled
+                                                    .pass_texture_redirects,
+                                            },
+                                            bind_cache: &mut self.cache.bind_cache,
+                                            collector: &mut self.cache.collector,
+                                            command: PassCommandTarget::Raster(
+                                                rp_sync.rp.reborrow(),
+                                            ),
+                                            env,
+                                        };
+                                        let res = exec_fn(&mut ctx);
+                                        rp_sync.rp.end_group();
+                                        res?;
+                                    }
+                                    #[cfg(not(feature = "profiler"))]
+                                    {
+                                        let mut ctx = PassContext {
+                                            device,
+                                            resources: RgPassResources {
+                                                pass_id: member_pid,
+                                                generation,
+                                                strict_validation,
+                                                textures: &self.cache.textures,
+                                                buffers: &self.cache.buffers,
+                                                renderer_lists: &self.cache.renderer_lists,
+                                                subresource_views: &subresource_views,
+                                                pass_texture_redirects: &compiled
+                                                    .pass_texture_redirects,
+                                            },
+                                            bind_cache: &mut self.cache.bind_cache,
+                                            collector: &mut self.cache.collector,
+                                            command: PassCommandTarget::Raster(rp.reborrow()),
+                                            env,
+                                        };
+                                        exec_fn(&mut ctx)?;
+                                    }
+                                }
+                            }
                         }
-                    }
-                }
-                cursor = group_end;
-            } else {
-                match self.passes[pid as usize].kind {
-                    PassKind::Compute => {
-                        let label = self.passes[pid as usize].name.clone();
-                        let mut cp = encoder.compute_pass(&label);
-                        if let Some(exec_fn) = self.passes[pid as usize].execute_fn.take() {
-                            let mut ctx = PassContext {
-                                device,
-                                resources: RgPassResources {
-                                    pass_id: pid,
-                                    generation,
-                                    strict_validation,
-                                    textures: &self.cache.textures,
-                                    buffers: &self.cache.buffers,
-                                    renderer_lists: &self.cache.renderer_lists,
-                                    subresource_views: &subresource_views,
-                                    pass_texture_redirects: &compiled.pass_texture_redirects,
-                                },
-                                bind_cache: &mut self.cache.bind_cache,
-                                collector: &mut self.cache.collector,
-                                command: PassCommandTarget::Compute(cp.reborrow()),
-                                env,
-                            };
-                            exec_fn(&mut ctx)?;
-                        }
-                        drop(cp);
+                        drop(rp);
                         #[cfg(feature = "profiler")]
                         {
-                            let scope_group = self
-                                .cache
-                                .scopes
-                                .get(self.passes[pid as usize].scope_id as usize)
-                                .map(|s| s.name.clone())
-                                .unwrap_or_default();
-                            encoder.set_last_pass_profile(scope_group, vec![label]);
+                            let scope_group = format_scope_path(&self.cache.scopes, &group_lca);
+                            let members: Vec<String> = group_pids
+                                .iter()
+                                .map(|&p| self.passes[p as usize].name.clone())
+                                .collect();
+                            marker_sync
+                                .encoder()
+                                .set_last_pass_profile(scope_group, members);
+                        }
+                    } else {
+                        for &member_pid in group_pids {
+                            if let Some(exec_fn) =
+                                self.passes[member_pid as usize].execute_fn.take()
+                            {
+                                #[cfg(feature = "profiler")]
+                                {
+                                    let path = scope_ancestors(
+                                        &self.cache.scopes,
+                                        self.passes[member_pid as usize].scope_id,
+                                    );
+                                    marker_sync.sync_to(&self.cache.scopes, &path);
+                                    let pass_name = &self.passes[member_pid as usize].name;
+                                    let _cpu_pass = crate::profiler::enter_scope(
+                                        crate::profiler::MODULE_CPU,
+                                        pass_name,
+                                        None,
+                                    );
+                                    let enc = marker_sync.encoder();
+                                    enc.push_debug_group(pass_name.as_str());
+                                    let mut ctx = PassContext {
+                                        device,
+                                        resources: RgPassResources {
+                                            pass_id: member_pid,
+                                            generation,
+                                            strict_validation,
+                                            textures: &self.cache.textures,
+                                            buffers: &self.cache.buffers,
+                                            renderer_lists: &self.cache.renderer_lists,
+                                            subresource_views: &subresource_views,
+                                            pass_texture_redirects: &compiled
+                                                .pass_texture_redirects,
+                                        },
+                                        bind_cache: &mut self.cache.bind_cache,
+                                        collector: &mut self.cache.collector,
+                                        command: PassCommandTarget::Copy(enc),
+                                        env,
+                                    };
+                                    let res = exec_fn(&mut ctx);
+                                    enc.pop_debug_group();
+                                    res?;
+                                }
+                                #[cfg(not(feature = "profiler"))]
+                                {
+                                    let mut ctx = PassContext {
+                                        device,
+                                        resources: RgPassResources {
+                                            pass_id: member_pid,
+                                            generation,
+                                            strict_validation,
+                                            textures: &self.cache.textures,
+                                            buffers: &self.cache.buffers,
+                                            renderer_lists: &self.cache.renderer_lists,
+                                            subresource_views: &subresource_views,
+                                            pass_texture_redirects: &compiled
+                                                .pass_texture_redirects,
+                                        },
+                                        bind_cache: &mut self.cache.bind_cache,
+                                        collector: &mut self.cache.collector,
+                                        command: PassCommandTarget::Copy(encoder),
+                                        env,
+                                    };
+                                    exec_fn(&mut ctx)?;
+                                }
+                            }
                         }
                     }
-                    PassKind::Copy | PassKind::Raster { .. } => {
-                        if let Some(exec_fn) = self.passes[pid as usize].execute_fn.take() {
-                            let mut ctx = PassContext {
-                                device,
-                                resources: RgPassResources {
-                                    pass_id: pid,
-                                    generation,
-                                    strict_validation,
-                                    textures: &self.cache.textures,
-                                    buffers: &self.cache.buffers,
-                                    renderer_lists: &self.cache.renderer_lists,
-                                    subresource_views: &subresource_views,
-                                    pass_texture_redirects: &compiled.pass_texture_redirects,
-                                },
-                                bind_cache: &mut self.cache.bind_cache,
-                                collector: &mut self.cache.collector,
-                                command: PassCommandTarget::Copy(encoder),
-                                env,
-                            };
-                            exec_fn(&mut ctx)?;
+                    cursor = group_end;
+                } else {
+                    match self.passes[pid as usize].kind {
+                        PassKind::Compute => {
+                            let label = self.passes[pid as usize].name.clone();
+                            #[cfg(feature = "profiler")]
+                            let path = scope_ancestors(
+                                &self.cache.scopes,
+                                self.passes[pid as usize].scope_id,
+                            );
+                            #[cfg(feature = "profiler")]
+                            marker_sync.sync_to(&self.cache.scopes, &path);
+
+                            #[cfg(feature = "profiler")]
+                            let mut cp = marker_sync.encoder().compute_pass(&label);
+                            #[cfg(not(feature = "profiler"))]
+                            let mut cp = encoder.compute_pass(&label);
+
+                            if let Some(exec_fn) = self.passes[pid as usize].execute_fn.take() {
+                                #[cfg(feature = "profiler")]
+                                let _cpu_pass = crate::profiler::enter_scope(
+                                    crate::profiler::MODULE_CPU,
+                                    &label,
+                                    None,
+                                );
+                                let mut ctx = PassContext {
+                                    device,
+                                    resources: RgPassResources {
+                                        pass_id: pid,
+                                        generation,
+                                        strict_validation,
+                                        textures: &self.cache.textures,
+                                        buffers: &self.cache.buffers,
+                                        renderer_lists: &self.cache.renderer_lists,
+                                        subresource_views: &subresource_views,
+                                        pass_texture_redirects: &compiled.pass_texture_redirects,
+                                    },
+                                    bind_cache: &mut self.cache.bind_cache,
+                                    collector: &mut self.cache.collector,
+                                    command: PassCommandTarget::Compute(cp.reborrow()),
+                                    env,
+                                };
+                                exec_fn(&mut ctx)?;
+                            }
+                            drop(cp);
+                            #[cfg(feature = "profiler")]
+                            {
+                                let scope_group = format_scope_path(&self.cache.scopes, &path);
+                                marker_sync
+                                    .encoder()
+                                    .set_last_pass_profile(scope_group, vec![label]);
+                            }
+                        }
+                        PassKind::Copy | PassKind::Raster { .. } => {
+                            if let Some(exec_fn) = self.passes[pid as usize].execute_fn.take() {
+                                #[cfg(feature = "profiler")]
+                                {
+                                    let path = scope_ancestors(
+                                        &self.cache.scopes,
+                                        self.passes[pid as usize].scope_id,
+                                    );
+                                    marker_sync.sync_to(&self.cache.scopes, &path);
+                                    let pass_name = &self.passes[pid as usize].name;
+                                    let _cpu_pass = crate::profiler::enter_scope(
+                                        crate::profiler::MODULE_CPU,
+                                        pass_name,
+                                        None,
+                                    );
+                                    let enc = marker_sync.encoder();
+                                    enc.push_debug_group(pass_name.as_str());
+                                    let mut ctx = PassContext {
+                                        device,
+                                        resources: RgPassResources {
+                                            pass_id: pid,
+                                            generation,
+                                            strict_validation,
+                                            textures: &self.cache.textures,
+                                            buffers: &self.cache.buffers,
+                                            renderer_lists: &self.cache.renderer_lists,
+                                            subresource_views: &subresource_views,
+                                            pass_texture_redirects: &compiled
+                                                .pass_texture_redirects,
+                                        },
+                                        bind_cache: &mut self.cache.bind_cache,
+                                        collector: &mut self.cache.collector,
+                                        command: PassCommandTarget::Copy(enc),
+                                        env,
+                                    };
+                                    let res = exec_fn(&mut ctx);
+                                    enc.pop_debug_group();
+                                    res?;
+                                }
+                                #[cfg(not(feature = "profiler"))]
+                                {
+                                    let mut ctx = PassContext {
+                                        device,
+                                        resources: RgPassResources {
+                                            pass_id: pid,
+                                            generation,
+                                            strict_validation,
+                                            textures: &self.cache.textures,
+                                            buffers: &self.cache.buffers,
+                                            renderer_lists: &self.cache.renderer_lists,
+                                            subresource_views: &subresource_views,
+                                            pass_texture_redirects: &compiled
+                                                .pass_texture_redirects,
+                                        },
+                                        bind_cache: &mut self.cache.bind_cache,
+                                        collector: &mut self.cache.collector,
+                                        command: PassCommandTarget::Copy(encoder),
+                                        env,
+                                    };
+                                    exec_fn(&mut ctx)?;
+                                }
+                            }
                         }
                     }
+                    cursor += 1;
                 }
-                cursor += 1;
             }
         }
 
@@ -853,4 +1043,184 @@ fn resolve_attachment_view(
             node.name
         ))
     })
+}
+
+#[cfg(feature = "profiler")]
+fn scope_ancestors(scopes: &[super::ScopeNode], scope_id: u16) -> Vec<u16> {
+    let mut chain = Vec::new();
+    let mut cur = Some(scope_id);
+    while let Some(id) = cur {
+        if id == 0 {
+            break;
+        }
+        let Some(node) = scopes.get(id as usize) else {
+            break;
+        };
+        if !node.name.trim().is_empty() {
+            chain.push(id);
+        }
+        cur = node.parent;
+    }
+    chain.reverse();
+    chain
+}
+
+#[cfg(feature = "profiler")]
+fn lca_scope_path<Env>(
+    scopes: &[super::ScopeNode],
+    passes: &[super::PassNode<'_, Env>],
+    pass_ids: &[u16],
+) -> Vec<u16> {
+    let Some((&first, rest)) = pass_ids.split_first() else {
+        return Vec::new();
+    };
+    let mut prefix = scope_ancestors(scopes, passes[first as usize].scope_id);
+    for &pid in rest {
+        let other = scope_ancestors(scopes, passes[pid as usize].scope_id);
+        let common = prefix
+            .iter()
+            .zip(other.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        prefix.truncate(common);
+        if prefix.is_empty() {
+            break;
+        }
+    }
+    prefix
+}
+
+#[cfg(feature = "profiler")]
+fn format_scope_path(scopes: &[super::ScopeNode], path: &[u16]) -> String {
+    let mut out = String::new();
+    for &id in path {
+        let Some(node) = scopes.get(id as usize) else {
+            continue;
+        };
+        let seg = node.name.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        for ch in seg.chars() {
+            out.push(if ch == '/' { '_' } else { ch });
+        }
+    }
+    out
+}
+
+#[cfg(feature = "profiler")]
+struct ExecMarkerSync<'enc> {
+    encoder: &'enc mut gpu::CommandEncoder,
+    active_ids: Vec<u16>,
+    cpu_guards: Vec<crate::profiler::ScopeGuard>,
+}
+
+#[cfg(feature = "profiler")]
+impl<'enc> ExecMarkerSync<'enc> {
+    fn new(encoder: &'enc mut gpu::CommandEncoder) -> Self {
+        Self {
+            encoder,
+            active_ids: Vec::new(),
+            cpu_guards: Vec::new(),
+        }
+    }
+
+    fn sync_to(&mut self, scopes: &[super::ScopeNode], target: &[u16]) {
+        let lcp = self
+            .active_ids
+            .iter()
+            .zip(target.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        while self.active_ids.len() > lcp {
+            self.active_ids.pop();
+            self.cpu_guards.pop();
+            self.encoder.pop_debug_group();
+        }
+        for &id in &target[lcp..] {
+            let name = scopes
+                .get(id as usize)
+                .map(|s| s.name.trim())
+                .unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            self.encoder.push_debug_group(name);
+            let guard = crate::profiler::enter_scope(crate::profiler::MODULE_CPU, name, None);
+            self.cpu_guards.push(guard);
+            self.active_ids.push(id);
+        }
+    }
+
+    fn encoder(&mut self) -> &mut gpu::CommandEncoder {
+        self.encoder
+    }
+}
+
+#[cfg(feature = "profiler")]
+impl Drop for ExecMarkerSync<'_> {
+    fn drop(&mut self) {
+        while self.active_ids.pop().is_some() {
+            self.cpu_guards.pop();
+            self.encoder.pop_debug_group();
+        }
+    }
+}
+
+#[cfg(feature = "profiler")]
+struct PassMarkerSync<'rp, 'cmd> {
+    rp: &'rp mut gpu::RenderPass<'cmd>,
+    active_ids: Vec<u16>,
+    cpu_guards: Vec<crate::profiler::ScopeGuard>,
+}
+
+#[cfg(feature = "profiler")]
+impl<'rp, 'cmd> PassMarkerSync<'rp, 'cmd> {
+    fn new(rp: &'rp mut gpu::RenderPass<'cmd>) -> Self {
+        Self {
+            rp,
+            active_ids: Vec::new(),
+            cpu_guards: Vec::new(),
+        }
+    }
+
+    fn sync_to(&mut self, scopes: &[super::ScopeNode], target: &[u16]) {
+        let lcp = self
+            .active_ids
+            .iter()
+            .zip(target.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        while self.active_ids.len() > lcp {
+            self.active_ids.pop();
+            self.cpu_guards.pop();
+            self.rp.end_group();
+        }
+        for &id in &target[lcp..] {
+            let name = scopes
+                .get(id as usize)
+                .map(|s| s.name.trim())
+                .unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            self.rp.begin_group(name);
+            let guard = crate::profiler::enter_scope(crate::profiler::MODULE_CPU, name, None);
+            self.cpu_guards.push(guard);
+            self.active_ids.push(id);
+        }
+    }
+}
+
+#[cfg(feature = "profiler")]
+impl Drop for PassMarkerSync<'_, '_> {
+    fn drop(&mut self) {
+        while self.active_ids.pop().is_some() {
+            self.cpu_guards.pop();
+            self.rp.end_group();
+        }
+    }
 }

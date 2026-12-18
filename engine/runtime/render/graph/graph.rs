@@ -49,6 +49,67 @@ pub struct ScopeNode {
     pub parent: Option<u16>,
 }
 
+/// RAII scope marker guard for grouping RenderGraph passes across CPU Profiler,
+/// GPU Profiler, and RenderDoc/RHI debug groups.
+///
+/// Unlike [`RenderGraph::with_scope`], `RgScope` does not isolate `Blackboard`
+/// entries so stages that publish resources into the active view blackboard
+/// (e.g. skinning) remain visible to downstream passes.
+pub struct RgScope<'g, 'a, Env> {
+    graph: &'g mut RenderGraph<'a, Env>,
+    isolate_blackboard: bool,
+}
+
+impl<'g, 'a, Env> RgScope<'g, 'a, Env> {
+    pub fn new(graph: &'g mut RenderGraph<'a, Env>, name: impl Into<String>) -> Self {
+        Self::push(graph, name, false)
+    }
+
+    fn push(
+        graph: &'g mut RenderGraph<'a, Env>,
+        name: impl Into<String>,
+        isolate_blackboard: bool,
+    ) -> Self {
+        let parent = graph.current_scope_id();
+        let scope_id = graph.cache.scopes.len() as u16;
+        graph.cache.scopes.push(ScopeNode {
+            name: name.into(),
+            parent: Some(parent),
+        });
+        graph.cache.scope_stack.push(scope_id);
+        if isolate_blackboard {
+            graph.cache.blackboard.push_scope();
+        }
+        Self {
+            graph,
+            isolate_blackboard,
+        }
+    }
+}
+
+impl<'a, Env> std::ops::Deref for RgScope<'_, 'a, Env> {
+    type Target = RenderGraph<'a, Env>;
+
+    fn deref(&self) -> &Self::Target {
+        self.graph
+    }
+}
+
+impl<'a, Env> std::ops::DerefMut for RgScope<'_, 'a, Env> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.graph
+    }
+}
+
+impl<Env> Drop for RgScope<'_, '_, Env> {
+    fn drop(&mut self) {
+        if self.isolate_blackboard {
+            self.graph.cache.blackboard.pop_scope();
+        }
+        self.graph.cache.scope_stack.pop();
+    }
+}
+
 /// First-class declarative renderer list metadata tracked by the pure RenderGraph kernel.
 #[derive(Clone, Debug)]
 pub struct RendererListNode {
@@ -378,24 +439,19 @@ impl<'a, Env> RenderGraph<'a, Env> {
         &mut self.cache.blackboard
     }
 
+    /// Opens a nested RAII marker scope without isolating `Blackboard` entries.
+    pub fn scope<'g>(&'g mut self, name: impl Into<String>) -> RgScope<'g, 'a, Env> {
+        RgScope::new(self, name)
+    }
+
     /// Runs `f` inside a nested Event Scope and scoped `Blackboard` frame.
     pub fn with_scope<R>(
         &mut self,
         name: impl Into<String>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        let parent = self.current_scope_id();
-        let scope_id = self.cache.scopes.len() as u16;
-        self.cache.scopes.push(ScopeNode {
-            name: name.into(),
-            parent: Some(parent),
-        });
-        self.cache.scope_stack.push(scope_id);
-        self.cache.blackboard.push_scope();
-        let out = f(self);
-        self.cache.blackboard.pop_scope();
-        self.cache.scope_stack.pop();
-        out
+        let mut guard = RgScope::push(self, name, true);
+        f(&mut guard)
     }
 
     pub fn create_texture(

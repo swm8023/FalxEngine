@@ -162,4 +162,4 @@ macro_rules! profile_set_frame {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
