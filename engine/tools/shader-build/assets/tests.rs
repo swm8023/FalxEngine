@@ -416,6 +416,47 @@ fn post_processing_passes_compile_for_dx12() {
     post_processing_library(ShaderTarget::Dx12);
 }
 
+#[test]
+fn skinning_compute_shader_compiles_for_web_and_vulkan() {
+    skinning_library(ShaderTarget::Web);
+    skinning_library(ShaderTarget::Vulkan);
+}
+
+#[test]
+#[ignore = "requires DXC from the Windows SDK or FALX_DXC"]
+fn skinning_compute_shader_compiles_for_dx12() {
+    skinning_library(ShaderTarget::Dx12);
+}
+
+fn skinning_library(target: ShaderTarget) {
+    let library = build_assets(
+        workspace_root(),
+        &Sources::new(),
+        &[ShaderRequest::new("engine/skinning.shader.toml")],
+        target,
+    )
+    .unwrap();
+    let variant = library
+        .variants
+        .iter()
+        .find(|v| v.role == "skinning")
+        .expect("missing skinning variant");
+    assert_eq!(variant.bindings.len(), 4);
+    assert_eq!(variant.stages.len(), 1);
+    let stage = &variant.stages[0];
+    assert_eq!(stage.kind, Stage::Compute);
+    assert_eq!(stage.entry, "skin_main");
+    assert_eq!(stage.workgroup_size, [64, 1, 1]);
+    match &stage.artifact {
+        ShaderArtifact::Wgsl(_) if target == ShaderTarget::Web => {}
+        ShaderArtifact::Dxil(bytes) if target == ShaderTarget::Dx12 => assert!(is_dxil(bytes)),
+        ShaderArtifact::Spirv(words) if target == ShaderTarget::Vulkan => {
+            assert_eq!(words[0], 0x0723_0203)
+        }
+        other => panic!("unexpected skinning artifact for {target:?}: {other:?}"),
+    }
+}
+
 fn post_processing_library(target: ShaderTarget) {
     let library = build_assets(
         workspace_root(),

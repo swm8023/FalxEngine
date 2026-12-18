@@ -29,6 +29,7 @@ pub const SKYBOX: &str = "engine/skybox.shader.toml";
 pub const TONE_MAP: &str = "engine/tone-map.shader.toml";
 const POST: &str = "engine/post.shader.toml";
 const VELOCITY: &str = "engine/velocity.shader.toml";
+const SKINNING: &str = "engine/skinning.shader.toml";
 
 /// On-demand disk-backed project handle with zero whole-project memory cap.
 pub struct DiskProject {
@@ -138,7 +139,7 @@ pub fn editor_shader_library(root: &Path) -> Result<ShaderLibrary> {
         ShaderRequest::new(TONE_MAP),
         ShaderRequest::new(POST),
         ShaderRequest::new(VELOCITY),
-        ShaderRequest::new("engine/skinning.shader.toml"),
+        ShaderRequest::new(SKINNING),
     ];
     let mut library =
         shader_build::build_assets(root, &BTreeMap::new(), &requests, ShaderTarget::Web)?;
@@ -251,9 +252,7 @@ pub fn project_shader_library_from_store(
     requests.push(ShaderRequest::new(TONE_MAP));
     requests.push(ShaderRequest::new(POST));
     requests.push(ShaderRequest::new(VELOCITY));
-    if matches!(target, ShaderTarget::Web) {
-        requests.push(ShaderRequest::new("engine/skinning.shader.toml"));
-    }
+    requests.push(ShaderRequest::new(SKINNING));
 
     let mut library = shader_build::build_assets(root, &shader_sources, &requests, target)?;
     library
