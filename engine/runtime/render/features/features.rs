@@ -860,11 +860,13 @@ pub(crate) fn build_pipeline_with_empty(
         "forward_opaque" | "velocity" | "pre_depth" | "shadow_mask" => {
             vec![gpu::VertexBufferLayout {
                 stride: VERTEX_STRIDE,
+                step_mode: gpu::VertexStepMode::Vertex,
                 attributes: &mesh_attrs_full,
             }]
         }
         "shadow_depth" => vec![gpu::VertexBufferLayout {
             stride: VERTEX_STRIDE,
+            step_mode: gpu::VertexStepMode::Vertex,
             attributes: &mesh_attrs_pos,
         }],
         _ => Vec::new(),

@@ -608,7 +608,7 @@ mod tests {
         for cmd in commands {
             match cmd {
                 gpu::RenderCommand::Binding(1, _, _) => g1_binds += 1,
-                gpu::RenderCommand::Binding(2, _, offs) => g2_offsets.push(offs.clone()),
+                gpu::RenderCommand::Binding(2, _, offs) => g2_offsets.push(offs.as_slice().to_vec()),
                 gpu::RenderCommand::DrawIndexed(_, _, _) => draws += 1,
                 _ => {}
             }

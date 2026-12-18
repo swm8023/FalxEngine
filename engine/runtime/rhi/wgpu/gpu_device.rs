@@ -48,6 +48,7 @@ impl Completion {
 #[derive(Default)]
 pub(super) struct Cache {
     layouts: HashMap<Vec<gpu::BindingLayoutEntry>, gpu::BindGroupLayout>,
+    pipeline_layouts: HashMap<Vec<wgpu::BindGroupLayout>, wgpu::PipelineLayout>,
     shaders: Vec<ShaderModule>,
     graphics: HashMap<GraphicsKey, gfx::GraphicsPipeline>,
     compute: HashMap<ComputeKey, gpu::ComputePipeline>,
@@ -347,7 +348,7 @@ struct GraphicsKey {
     vertex: StageKey,
     fragment: Option<StageKey>,
     layouts: Vec<wgpu::BindGroupLayout>,
-    vertex_buffers: Vec<(u64, Vec<gpu::VertexAttribute>)>,
+    vertex_buffers: Vec<(u64, gpu::VertexStepMode, Vec<gpu::VertexAttribute>)>,
     colors: Vec<gpu::ColorTarget>,
     depth: Option<gfx::DepthState>,
     topology: gfx::Topology,
@@ -465,6 +466,15 @@ fn vertex_format(format: gpu::VertexFormat) -> wgpu::VertexFormat {
         gpu::VertexFormat::Float32x2 => wgpu::VertexFormat::Float32x2,
         gpu::VertexFormat::Float32x3 => wgpu::VertexFormat::Float32x3,
         gpu::VertexFormat::Float32x4 => wgpu::VertexFormat::Float32x4,
+        gpu::VertexFormat::Uint32 => wgpu::VertexFormat::Uint32,
+        gpu::VertexFormat::Uint32x2 => wgpu::VertexFormat::Uint32x2,
+    }
+}
+
+fn vertex_step_mode(step_mode: gpu::VertexStepMode) -> wgpu::VertexStepMode {
+    match step_mode {
+        gpu::VertexStepMode::Vertex => wgpu::VertexStepMode::Vertex,
+        gpu::VertexStepMode::Instance => wgpu::VertexStepMode::Instance,
     }
 }
 
@@ -703,13 +713,22 @@ impl WgpuDevice {
         label: &str,
         layouts: &[wgpu::BindGroupLayout],
     ) -> wgpu::PipelineLayout {
+        if let Some(cached) = self.cache.borrow().pipeline_layouts.get(layouts) {
+            return cached.clone();
+        }
         let bind_group_layouts: Vec<_> = layouts.iter().map(Some).collect();
-        self.device
+        let raw = self
+            .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &bind_group_layouts,
                 immediate_size: 0,
-            })
+            });
+        self.cache
+            .borrow_mut()
+            .pipeline_layouts
+            .insert(layouts.to_vec(), raw.clone());
+        raw
     }
 }
 
@@ -1086,7 +1105,7 @@ impl gpu::Device for WgpuDevice {
             vertex_buffers: desc
                 .vertex_buffers
                 .iter()
-                .map(|layout| (layout.stride, layout.attributes.to_vec()))
+                .map(|layout| (layout.stride, layout.step_mode, layout.attributes.to_vec()))
                 .collect(),
             colors: desc.colors.to_vec(),
             depth: desc.depth,
@@ -1120,7 +1139,7 @@ impl gpu::Device for WgpuDevice {
             .map(|(layout, attributes)| {
                 Some(wgpu::VertexBufferLayout {
                     array_stride: layout.stride,
-                    step_mode: wgpu::VertexStepMode::Vertex,
+                    step_mode: vertex_step_mode(layout.step_mode),
                     attributes,
                 })
             })
@@ -1535,6 +1554,7 @@ impl WgpuDevice {
                 }
                 gpu::RenderCommand::Binding(index, bindings, offsets) => {
                     let align = self.device.limits().min_uniform_buffer_offset_alignment.max(1);
+                    let offsets = offsets.as_slice();
                     ensure(
                         offsets.iter().all(|offset| offset.is_multiple_of(align)),
                         "unaligned dynamic uniform buffer offset",
@@ -2152,6 +2172,7 @@ impl gfx::Device for WgpuDevice {
         };
         let vertex_buffers = [gpu::VertexBufferLayout {
             stride: 32,
+            step_mode: gpu::VertexStepMode::Vertex,
             attributes: &[
                 gpu::VertexAttribute {
                     location: 0,

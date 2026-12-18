@@ -144,14 +144,25 @@ impl gpu::Surface for FakeSurface {
     }
 }
 
+struct FakeGraphicsPipeline {
+    label: String,
+    #[allow(dead_code)]
+    pipeline_layout_id: usize,
+    layouts: Vec<Vec<gpu::BindingLayoutEntry>>,
+    vertex_buffer_step_modes: Vec<gpu::VertexStepMode>,
+}
+
 pub(crate) struct FakeDevice {
     id: gfx::DeviceId,
     caps: gpu::Capabilities,
     queue: FakeQueue,
     surface: FakeSurface,
     created_textures: RefCell<Vec<(String, gpu::TextureDesc)>>,
-    created_buffers: RefCell<Vec<(String, u64, gpu::BufferUsage)>>,
+    pub(crate) created_buffers: RefCell<Vec<(String, u64, gpu::BufferUsage)>>,
     pub(crate) created_bind_groups: RefCell<usize>,
+    bind_group_layouts: RefCell<std::collections::HashMap<Vec<gpu::BindingLayoutEntry>, gpu::BindGroupLayout>>,
+    pipeline_layouts: RefCell<std::collections::HashMap<Vec<Vec<gpu::BindingLayoutEntry>>, usize>>,
+    pub(crate) buffer_uploads: RefCell<Vec<(String, u64, usize)>>,
 }
 
 impl FakeDevice {
@@ -168,27 +179,53 @@ impl FakeDevice {
             created_textures: RefCell::new(Vec::new()),
             created_buffers: RefCell::new(Vec::new()),
             created_bind_groups: RefCell::new(0),
+            bind_group_layouts: RefCell::new(std::collections::HashMap::new()),
+            pipeline_layouts: RefCell::new(std::collections::HashMap::new()),
+            buffer_uploads: RefCell::new(Vec::new()),
         }
     }
 
-    /// Strictly validates WebGPU / Chrome Dawn bind-group compatibility across every draw call
-    /// recorded in the last submission: every slot `0..pipeline.layouts.len()` must have a bound
-    /// BindGroup whose layout entries exactly match the pipeline's expected layout (including
-    /// requiring an explicit empty BindGroup for non-null empty BindGroupLayouts).
+    pub(crate) fn pipeline_layout_count(&self) -> usize {
+        self.pipeline_layouts.borrow().len()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn last_submission_commands(&self) -> std::cell::Ref<'_, Vec<gpu::Command>> {
+        self.queue.submitted.borrow()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear_buffer_uploads(&self) {
+        self.buffer_uploads.borrow_mut().clear();
+    }
+
+    /// Strictly validates WebGPU / Chrome Dawn bind-group compatibility and vertex slot bindings
+    /// across every draw call recorded in the last submission: every slot `0..pipeline.layouts.len()`
+    /// must have a bound BindGroup whose layout entries exactly match the pipeline's expected layout
+    /// (including requiring an explicit empty BindGroup for non-null empty BindGroupLayouts), and
+    /// every declared vertex buffer slot must be bound.
     pub(crate) fn validate_last_submission_bind_groups(&self) -> Result<()> {
         let commands = self.queue.submitted.borrow();
         for cmd in commands.iter() {
             let gpu::Command::Render { label, commands, .. } = cmd else {
                 continue;
             };
-            let mut active_pipe: Option<(String, Vec<Vec<gpu::BindingLayoutEntry>>)> = None;
+            let mut active_pipe: Option<(
+                String,
+                Vec<Vec<gpu::BindingLayoutEntry>>,
+                Vec<gpu::VertexStepMode>,
+            )> = None;
             let mut bound: [Option<Vec<gpu::BindingLayoutEntry>>; 4] = Default::default();
+            let mut bound_vbs: [bool; 4] = [false; 4];
             for rc in commands {
                 match rc {
                     gpu::RenderCommand::Pipeline(p) => {
-                        let (plabel, layouts) =
-                            p.get::<(String, Vec<Vec<gpu::BindingLayoutEntry>>)>(self.id)?;
-                        active_pipe = Some((plabel.clone(), layouts.clone()));
+                        let fp = p.get::<FakeGraphicsPipeline>(self.id)?;
+                        active_pipe = Some((
+                            fp.label.clone(),
+                            fp.layouts.clone(),
+                            fp.vertex_buffer_step_modes.clone(),
+                        ));
                     }
                     gpu::RenderCommand::Binding(idx, bg, _) => {
                         let entries = bg.get::<Vec<gpu::BindingLayoutEntry>>(self.id)?;
@@ -196,8 +233,13 @@ impl FakeDevice {
                             *slot = Some(entries.clone());
                         }
                     }
+                    gpu::RenderCommand::VertexBuffer(slot, _, _) => {
+                        if let Some(flag) = bound_vbs.get_mut(*slot as usize) {
+                            *flag = true;
+                        }
+                    }
                     gpu::RenderCommand::Draw(_, _) | gpu::RenderCommand::DrawIndexed(_, _, _) => {
-                        let Some((plabel, expected)) = active_pipe.as_ref() else {
+                        let Some((plabel, expected, vb_modes)) = active_pipe.as_ref() else {
                             return Err(Error(format!("draw without pipeline in pass '{label}'")));
                         };
                         for (idx, exp_entries) in expected.iter().enumerate() {
@@ -213,6 +255,13 @@ impl FakeDevice {
                                     )));
                                 }
                                 Some(_) => {}
+                            }
+                        }
+                        for (slot, mode) in vb_modes.iter().enumerate() {
+                            if !bound_vbs.get(slot).copied().unwrap_or(false) {
+                                return Err(Error(format!(
+                                    "pass '{label}' pipeline '{plabel}': missing vertex buffer at slot {slot} (step_mode={mode:?})"
+                                )));
                             }
                         }
                     }
@@ -293,7 +342,14 @@ impl gpu::Device for FakeDevice {
         Ok(gfx::Buffer::new(self.id, (label.to_owned(), size)))
     }
 
-    fn upload_buffer(&self, _buffer: &gfx::Buffer, _offset: u64, _bytes: &[u8]) -> Result<()> {
+    fn upload_buffer(&self, buffer: &gfx::Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
+        let label = buffer
+            .get::<(String, u64)>(self.id)
+            .map(|(l, _)| l.clone())
+            .unwrap_or_default();
+        self.buffer_uploads
+            .borrow_mut()
+            .push((label, offset, bytes.len()));
         Ok(())
     }
 
@@ -339,7 +395,14 @@ impl gpu::Device for FakeDevice {
     fn bind_group_layout(&self, entries: &[gpu::BindingLayoutEntry]) -> Result<gpu::BindGroupLayout> {
         let mut sorted = entries.to_vec();
         sorted.sort_unstable_by_key(|e| e.binding);
-        Ok(gpu::BindGroupLayout::new(self.id, sorted))
+        if let Some(cached) = self.bind_group_layouts.borrow().get(&sorted) {
+            return Ok(cached.clone());
+        }
+        let bgl = gpu::BindGroupLayout::new(self.id, sorted.clone());
+        self.bind_group_layouts
+            .borrow_mut()
+            .insert(sorted, bgl.clone());
+        Ok(bgl)
     }
 
     fn bind_group(
@@ -358,9 +421,20 @@ impl gpu::Device for FakeDevice {
             .iter()
             .map(|l| Ok(l.get::<Vec<gpu::BindingLayoutEntry>>(self.id)?.clone()))
             .collect::<Result<Vec<_>>>()?;
+        let pipeline_layout_id = {
+            let mut cache = self.pipeline_layouts.borrow_mut();
+            let next_id = cache.len();
+            *cache.entry(layouts.clone()).or_insert(next_id)
+        };
+        let vertex_buffer_step_modes = desc.vertex_buffers.iter().map(|vb| vb.step_mode).collect();
         Ok(gfx::GraphicsPipeline::new(
             self.id,
-            (desc.label.to_owned(), layouts),
+            FakeGraphicsPipeline {
+                label: desc.label.to_owned(),
+                pipeline_layout_id,
+                layouts,
+                vertex_buffer_step_modes,
+            },
         ))
     }
 
@@ -1456,8 +1530,20 @@ fn bind_group_cache_reuses_across_frames_and_distinguishes_resources() {
 
     let device = FakeDevice::default_wgpu_like();
     let mut cache = RenderGraphCache::default();
-    let layout = device.bind_group_layout(&[]).unwrap();
-    let layout_b = device.bind_group_layout(&[]).unwrap();
+    let layout = device
+        .bind_group_layout(&[gpu::BindingLayoutEntry::new(
+            0,
+            gpu::ShaderStages::FRAGMENT,
+            gpu::BindingKind::Texture2D,
+        )])
+        .unwrap();
+    let layout_b = device
+        .bind_group_layout(&[gpu::BindingLayoutEntry::new(
+            0,
+            gpu::ShaderStages::VERTEX | gpu::ShaderStages::FRAGMENT,
+            gpu::BindingKind::Texture2D,
+        )])
+        .unwrap();
     let reflection = vec![crate::fileloader::shader::Binding {
         group: 0,
         binding: 0,
@@ -2253,4 +2339,142 @@ fn rg_execute_closes_debug_groups_and_cpu_scopes_on_pass_error() {
         }
     }
     assert_eq!(probe_depth, Some(0), "CPU profiler depth must unwind to 0 on pass error");
+}
+
+#[test]
+fn fake_device_deduplicates_bind_group_layouts_and_shares_pipeline_layouts() {
+    let device = FakeDevice::default_wgpu_like();
+    let e0 = gpu::BindingLayoutEntry::new(
+        0,
+        gpu::ShaderStages::VERTEX | gpu::ShaderStages::FRAGMENT,
+        gpu::BindingKind::Uniform,
+    );
+    let e1 = gpu::BindingLayoutEntry::new(1, gpu::ShaderStages::FRAGMENT, gpu::BindingKind::Sampler);
+    let bgl_a = device.bind_group_layout(&[e0, e1]).unwrap();
+    let bgl_b = device.bind_group_layout(&[e1, e0]).unwrap();
+    assert!(
+        bgl_a.same_resource(&bgl_b),
+        "identical sorted binding layout entries must reuse the same BindGroupLayout"
+    );
+
+    let bgl_c = device.bind_group_layout(&[e0]).unwrap();
+    assert!(!bgl_a.same_resource(&bgl_c));
+
+    let instance_attrs = [gpu::VertexAttribute {
+        location: 7,
+        offset: 0,
+        format: gpu::VertexFormat::Uint32x2,
+    }];
+    let vb_layouts = [
+        gpu::VertexBufferLayout {
+            stride: 32,
+            step_mode: gpu::VertexStepMode::Vertex,
+            attributes: &[gpu::VertexAttribute {
+                location: 0,
+                offset: 0,
+                format: gpu::VertexFormat::Float32x3,
+            }],
+        },
+        gpu::VertexBufferLayout {
+            stride: 8,
+            step_mode: gpu::VertexStepMode::Instance,
+            attributes: &instance_attrs,
+        },
+    ];
+    let stage = gpu::ShaderStage {
+        source: gpu::ShaderSource::Wgsl(""),
+        entry: "vs",
+        constants: &[],
+    };
+    let pso_a = device
+        .graphics_pipeline(&gpu::GraphicsPipelineDesc {
+            label: "pso_a",
+            vertex: stage,
+            fragment: None,
+            layout: &[bgl_a.clone()],
+            vertex_buffers: &vb_layouts,
+            colors: &[],
+            depth: None,
+            topology: gfx::Topology::TriangleList,
+            cull: gfx::CullMode::Back,
+            samples: 1,
+        })
+        .unwrap();
+    let _pso_b = device
+        .graphics_pipeline(&gpu::GraphicsPipelineDesc {
+            label: "pso_b",
+            vertex: stage,
+            fragment: None,
+            layout: &[bgl_b.clone()],
+            vertex_buffers: &vb_layouts,
+            colors: &[],
+            depth: None,
+            topology: gfx::Topology::TriangleList,
+            cull: gfx::CullMode::None,
+            samples: 1,
+        })
+        .unwrap();
+    assert_eq!(
+        device.pipeline_layout_count(),
+        1,
+        "compatible pipelines must share one cached PipelineLayout"
+    );
+
+    let _pso_c = device
+        .graphics_pipeline(&gpu::GraphicsPipelineDesc {
+            label: "pso_c",
+            vertex: stage,
+            fragment: None,
+            layout: &[bgl_c],
+            vertex_buffers: &vb_layouts,
+            colors: &[],
+            depth: None,
+            topology: gfx::Topology::TriangleList,
+            cull: gfx::CullMode::Back,
+            samples: 1,
+        })
+        .unwrap();
+    assert_eq!(device.pipeline_layout_count(), 2);
+
+    // Slot 1 validation: missing Slot 1 fails, binding Slot 1 passes.
+    let bg = device.bind_group(&bgl_a, &[]).unwrap();
+    let vb0 = device.buffer(64, gpu::BufferUsage::VERTEX).unwrap();
+    let vb1 = device.buffer(32, gpu::BufferUsage::VERTEX).unwrap();
+    let ib = device.buffer(16, gpu::BufferUsage::INDEX).unwrap();
+
+    let mut enc_missing = device.encoder();
+    {
+        let mut pass = enc_missing.render_pass(gpu::RenderPassDesc {
+            label: "missing_slot1",
+            colors: &[],
+            depth: None,
+        });
+        pass.set_pipeline(&pso_a);
+        pass.set_bind_group(0, &bg);
+        pass.set_vertex_buffer(0, &vb0, 0..64);
+        pass.set_index_buffer(&ib, 0..16, gpu::IndexFormat::U16);
+        pass.draw_indexed(0..3, 0, 0..1);
+    }
+    device.queue().submit(vec![enc_missing.finish()]).unwrap();
+    assert!(
+        device.validate_last_submission_bind_groups().is_err(),
+        "draw with instance slot 1 layout but unbound slot 1 must fail validation"
+    );
+
+    let mut enc_ok = device.encoder();
+    {
+        let mut pass = enc_ok.render_pass(gpu::RenderPassDesc {
+            label: "with_slot1",
+            colors: &[],
+            depth: None,
+        });
+        pass.set_pipeline(&pso_a);
+        pass.set_bind_group(0, &bg);
+        pass.set_vertex_buffer(0, &vb0, 0..64);
+        pass.set_vertex_buffer(1, &vb1, 0..32);
+        pass.set_index_buffer(&ib, 0..16, gpu::IndexFormat::U16);
+        pass.draw_indexed(0..3, 0, 0..1);
+    }
+    device.queue().submit(vec![enc_ok.finish()]).unwrap();
+    device.validate_last_submission_bind_groups().unwrap();
 }
