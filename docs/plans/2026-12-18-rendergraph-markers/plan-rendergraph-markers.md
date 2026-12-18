@@ -18,10 +18,10 @@
 
 **Acceptance:** Under `#[cfg(feature = "profiler")]`, `CommandEncoder::push_debug_group` / `pop_debug_group`, `RenderPass::begin_group` / `end_group`, and `ComputePass::begin_group` / `end_group` record structured debug group commands and forward them to `wgpu::CommandEncoder`, `wgpu::RenderPass`, and `wgpu::ComputePass`. Without `profiler`, all debug group variants and methods are compiled out with zero overhead.
 
-- [ ] **Step 1:** Add failing unit test in `engine/runtime/rhi/api/gpu.rs` (`#[cfg(feature = "profiler")]`) asserting `CommandEncoder::push_debug_group` / `pop_debug_group`, `RenderPass::begin_group` / `end_group`, and `ComputePass::begin_group` / `end_group` record expected `Command` / `RenderCommand` / `ComputeCommand` sequences. Run `cargo test -p falx-runtime --features profiler rhi::api::gpu` and observe compilation/test failure (RED).
-- [ ] **Step 2:** Implement `Command::PushDebugGroup(String)` / `Command::PopDebugGroup`, switch `RenderCommand::BeginGroup` / `EndGroup` from `feature = "native-editor"` to `feature = "profiler"`, add `ComputeCommand::BeginGroup(String)` / `EndGroup`, expose corresponding methods on `CommandEncoder`, `RenderPass`, and `ComputePass` under `#[cfg(feature = "profiler")]`, and forward all of them to `wgpu` in `engine/runtime/rhi/wgpu/gpu_device.rs`.
-- [ ] **Step 3:** Run `cargo test -p falx-runtime --features profiler rhi::api::gpu` and `cargo test -p falx-runtime rhi::api::gpu` (default features, no `profiler`) to verify GREEN and zero-feature compilation.
-- [ ] **Step 4:** Checkpoint Task 1 via `git-workflow checkpoint`.
+- [x] **Step 1:** Add failing unit test in `engine/runtime/rhi/api/gpu.rs` (`#[cfg(feature = "profiler")]`) asserting `CommandEncoder::push_debug_group` / `pop_debug_group`, `RenderPass::begin_group` / `end_group`, and `ComputePass::begin_group` / `end_group` record expected `Command` / `RenderCommand` / `ComputeCommand` sequences. Run `cargo test -p falx-runtime --features profiler rhi::api::gpu` and observe compilation/test failure (RED).
+- [x] **Step 2:** Implement `Command::PushDebugGroup(String)` / `Command::PopDebugGroup`, switch `RenderCommand::BeginGroup` / `EndGroup` from `feature = "native-editor"` to `feature = "profiler"`, add `ComputeCommand::BeginGroup(String)` / `EndGroup`, expose corresponding methods on `CommandEncoder`, `RenderPass`, and `ComputePass` under `#[cfg(feature = "profiler")]`, and forward all of them to `wgpu` in `engine/runtime/rhi/wgpu/gpu_device.rs`.
+- [x] **Step 3:** Run `cargo test -p falx-runtime --features profiler rhi::api::gpu` and `cargo test -p falx-runtime rhi::api::gpu` (default features, no `profiler`) to verify GREEN and zero-feature compilation.
+- [x] **Step 4:** Checkpoint Task 1 via `git-workflow checkpoint`.
 
 ### Task 2: `RgScope` RAII Guard & `RenderGraph::Execute` Three-Way Marker Fan-Out
 
