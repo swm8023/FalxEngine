@@ -756,8 +756,8 @@ test("migrated examples/pbr renders on standalone Web server and DX12", { timeou
   const executable = buildCli();
 
   const inspection = execFileSync(executable, ["inspect", "--project", "examples/pbr", "--platform", "web"], { encoding: "utf8", windowsHide: true });
-  assert.match(inspection, /USE_BASE_COLOR_TEXTURE.*Bool\(false\)/);
-  assert.match(inspection, /USE_BASE_COLOR_TEXTURE.*Bool\(true\)/);
+  assert.match(inspection, /USE_ALPHA_MASK.*Bool\(false\)/);
+  assert.doesNotMatch(inspection, /USE_BASE_COLOR_TEXTURE/);
 
   const webZip = resolve(root, "pbr-web.zip");
   cliExport(executable, "web", "examples/pbr", webZip);

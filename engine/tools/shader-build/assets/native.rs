@@ -3,7 +3,7 @@ use super::super::{
     ShaderModel, compiler,
 };
 use crate::Result;
-use falx_runtime::fileloader::shader::{Binding, BindingKind, Stage};
+use falx_runtime::fileloader::shader::{Binding, BindingKind, Stage, effective_layout_groups};
 use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
@@ -12,8 +12,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub(super) fn dx12_options(bindings: &[Binding]) -> Options {
+pub(super) fn dx12_options(role: &str, bindings: &[Binding]) -> Options {
     // Keep this in sync with wgpu-hal 30.0.1 dx12/device.rs::create_pipeline_layout.
+    // Walk the exact same canonical/effective per-group PipelineLayout sequence that
+    // runtime PipelineCache passes to wgpu::Device::create_pipeline_layout.
     // CBV/SRV/UAV each use their own counter across groups. A sampler-bearing
     // group reserves an extra SRV for indexing the shared shader-visible heap.
     let mut options = Options {
@@ -28,8 +30,12 @@ pub(super) fn dx12_options(bindings: &[Binding]) -> Options {
         },
         ..Default::default()
     };
+    let groups = effective_layout_groups(role, bindings);
     let (mut cbv, mut srv, mut uav) = (0, 0, 0);
-    for group in bindings.chunk_by(|a, b| a.group == b.group) {
+    for (group_idx, group) in groups.iter().enumerate() {
+        if group.is_empty() {
+            continue;
+        }
         let mut sampler = 0;
         for binding in group {
             let is_sampler = matches!(
@@ -48,7 +54,7 @@ pub(super) fn dx12_options(bindings: &[Binding]) -> Options {
             };
             options.binding_map.insert(
                 ResourceBinding {
-                    group: binding.group,
+                    group: group_idx as u32,
                     binding: binding.binding,
                 },
                 BindTarget {
@@ -63,7 +69,7 @@ pub(super) fn dx12_options(bindings: &[Binding]) -> Options {
         if sampler != 0 {
             options.sampler_buffer_binding_map.insert(
                 SamplerIndexBufferKey {
-                    group: group[0].group,
+                    group: group_idx as u32,
                 },
                 BindTarget {
                     register: srv,
@@ -76,18 +82,19 @@ pub(super) fn dx12_options(bindings: &[Binding]) -> Options {
     options
 }
 
-pub(super) fn spirv_options(bindings: &[Binding]) -> naga::back::spv::Options<'static> {
+pub(super) fn spirv_options(role: &str, bindings: &[Binding]) -> naga::back::spv::Options<'static> {
     use naga::back::spv;
     let mut binding_map = spv::BindingMap::default();
-    for group in bindings.chunk_by(|a, b| a.group == b.group) {
+    let groups = effective_layout_groups(role, bindings);
+    for (group_idx, group) in groups.iter().enumerate() {
         for (index, binding) in group.iter().enumerate() {
             binding_map.insert(
                 ResourceBinding {
-                    group: binding.group,
+                    group: group_idx as u32,
                     binding: binding.binding,
                 },
                 spv::BindingInfo {
-                    descriptor_set: binding.group,
+                    descriptor_set: group_idx as u32,
                     binding: index as u32,
                     binding_array_size: None,
                 },

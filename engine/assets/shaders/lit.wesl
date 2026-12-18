@@ -1,10 +1,9 @@
-import package::pbr_lighting::{map_coord, wrap_coord, map_filter, sample_map, direct_ggx, fresnel_schlick_roughness, schlick_weight, unit_vector};
+import package::pbr_lighting::{map_coord, wrap_coord, map_filter_grad, sample_map_grad, direct_ggx, fresnel_schlick_roughness, schlick_weight, unit_vector};
 import package::scene_common::{
     PunctualLight, View, Object, Material,
     transform_world_position, transform_world_normal, transform_world_tangent, lightmap_uv_coord,
 };
 
-override USE_BASE_COLOR_TEXTURE: bool = false;
 override USE_ALPHA_MASK: bool = false;
 
 struct VertexOutput {
@@ -17,6 +16,7 @@ struct VertexOutput {
     @location(5) color: vec4<f32>,
     @location(6) raw_uv1: vec2<f32>,
     @location(7) extra_uv: vec4<f32>,
+    @location(8) @interpolate(flat) draw_ids: vec2<u32>,
 };
 
 // @group(0): Pass / View (bound once per RenderPass)
@@ -32,8 +32,8 @@ struct VertexOutput {
 @group(0) @binding(9) var reflection_velocity: texture_2d<f32>;
 @group(0) @binding(10) var reflection_history: texture_2d<f32>;
 
-// @group(1): Material (cached cross-frame per material asset version)
-@group(1) @binding(0) var<uniform> material: Material;
+// @group(1): Material (persistent MaterialStorageBuffer + shared cross-frame texture set)
+@group(1) @binding(0) var<storage, read> materials: array<Material>;
 @group(1) @binding(1) var base_color_texture: texture_2d<f32>;
 @group(1) @binding(2) var normal_texture: texture_2d<f32>;
 @group(1) @binding(3) var mr_texture: texture_2d<f32>;
@@ -43,16 +43,42 @@ struct VertexOutput {
 @group(1) @binding(7) var base_color_sampler: sampler;
 @group(1) @binding(8) var<storage, read> layer_texels: array<u32>;
 
-// @group(2): Object (dynamic-offset ObjectUniformSlab + per-object lightmap & planar capture)
-@group(2) @binding(0) var<uniform> object: Object;
+// @group(2): Object (persistent per-view storage buffer indexed via Vertex Slot 1 + lightmap/planar)
+@group(2) @binding(0) var<storage, read> objects: array<Object>;
 @group(2) @binding(1) var lightmap: texture_2d<f32>;
 @group(2) @binding(2) var planar_color: texture_2d<f32>;
 
+// Current draw's storage indices and uniform screen-space UV gradients, initialized at
+// the top of fragment_main in uniform control flow for WebGPU/Tint uniformity compliance.
+var<private> cur_obj_idx: u32;
+var<private> cur_mat_idx: u32;
+var<private> duv_dx: vec2<f32>;
+var<private> duv_dy: vec2<f32>;
+var<private> duv1_dx: vec2<f32>;
+var<private> duv1_dy: vec2<f32>;
+var<private> dextra_dx: vec4<f32>;
+var<private> dextra_dy: vec4<f32>;
+
 fn slot_uv(input: VertexOutput, i:u32) -> vec2<f32> {
-    let a=material.map_uv[2u*i];
-    let b=material.map_uv[2u*i+1u];
+    let a=materials[cur_mat_idx].map_uv[2u*i];
+    let b=materials[cur_mat_idx].map_uv[2u*i+1u];
     let coord=map_coord(a,b,input.uv,input.raw_uv1,input.extra_uv);
-    return coord*material.uv_transform.xy+material.uv_transform.zw;
+    let tr=materials[cur_mat_idx].uv_transform;
+    return coord*tr.xy+tr.zw;
+}
+
+fn slot_uv_dx(i:u32) -> vec2<f32> {
+    let a=materials[cur_mat_idx].map_uv[2u*i];
+    let b=materials[cur_mat_idx].map_uv[2u*i+1u];
+    let st=select(select(duv_dx,duv1_dx,a.w==1.),select(dextra_dx.xy,dextra_dx.zw,a.w==3.),a.w>=2.);
+    return vec2<f32>(dot(a.xy,st),dot(b.xy,st))*materials[cur_mat_idx].uv_transform.xy;
+}
+
+fn slot_uv_dy(i:u32) -> vec2<f32> {
+    let a=materials[cur_mat_idx].map_uv[2u*i];
+    let b=materials[cur_mat_idx].map_uv[2u*i+1u];
+    let st=select(select(duv_dy,duv1_dy,a.w==1.),select(dextra_dy.xy,dextra_dy.zw,a.w==3.),a.w>=2.);
+    return vec2<f32>(dot(a.xy,st),dot(b.xy,st))*materials[cur_mat_idx].uv_transform.xy;
 }
 
 fn layer_pixel(offset:u32, size:vec2<u32>, xy:vec2<i32>, mode:u32) -> vec4<f32> {
@@ -75,13 +101,13 @@ fn layer_level(offset:u32, size:vec2<u32>, st:vec2<f32>, mode:u32, point:bool) -
 
 // Extension maps share one buffer. Header entries are (offset, width, height, reserved).
 fn layer(input:VertexOutput, i:u32, fallback:vec4<f32>) -> vec4<f32> {
-    if ((material.texture_flags & (1u << (i+7u)))==0u) { return fallback; }
+    if ((materials[cur_mat_idx].texture_flags & (1u << (i+7u)))==0u) { return fallback; }
     let idx = (i-5u)*4u;
     var offset = layer_texels[idx];
     var size = vec2<u32>(layer_texels[idx+1u],layer_texels[idx+2u]);
-    let mode = u32(material.map_uv[2u*i+1u].w);
+    let mode = u32(materials[cur_mat_idx].map_uv[2u*i+1u].w);
     let st = slot_uv(input,i);
-    let sampling = map_filter(st,mode,size);
+    let sampling = map_filter_grad(slot_uv_dx(i),slot_uv_dy(i),mode,size);
     if (offset==0u) { return fallback; }
     let lod = min(sampling.x,floor(log2(f32(max(size.x,size.y)))));
     for (var k=0u; k<u32(lod); k++) {
@@ -118,18 +144,21 @@ fn vertex_main(
     @location(4) uv1: vec2<f32>,
     @location(5) color: vec4<f32>,
     @location(6) extra: vec4<f32>,
+    @location(7) draw_ids: vec2<u32>,
 ) -> VertexOutput {
-    let world = transform_world_position(object, position);
+    let obj = objects[draw_ids.x];
+    let world = transform_world_position(obj, position);
     var output: VertexOutput;
     output.clip_position = view.view_projection * world;
     output.world_position = world.xyz;
-    output.normal = transform_world_normal(object, normal);
-    output.tangent = transform_world_tangent(object, tangent);
+    output.normal = transform_world_normal(obj, normal);
+    output.tangent = transform_world_tangent(obj, tangent);
     output.uv = uv;
     output.raw_uv1 = uv1;
     output.color = color;
     output.extra_uv = extra;
-    output.uv1 = lightmap_uv_coord(object, uv1);
+    output.uv1 = lightmap_uv_coord(obj, uv1);
+    output.draw_ids = draw_ids;
     return output;
 }
 
@@ -297,12 +326,14 @@ fn area_alpha_squared(roughness: f32, variance: f32) -> f32 {
 }
 
 fn fabric(base: vec3<f32>, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
-    if (material.translucency <= 0. && material.sheen <= 0. && all(silk.rgb==vec3<f32>(0.))) { return vec3<f32>(0.); }
+    let translucency = materials[cur_mat_idx].translucency;
+    let sheen = materials[cur_mat_idx].sheen;
+    if (translucency <= 0. && sheen <= 0. && all(silk.rgb==vec3<f32>(0.))) { return vec3<f32>(0.); }
     let nl = dot(n,l);
     let nv = clamp(dot(n,v), 0.0, 1.0);
-    let scatter = material.translucency * max(-nl, 0.0) * base;
+    let scatter = translucency * max(-nl, 0.0) * base;
     let rim = (1.0 - nv) * (1.0 - nv) * (1.0 - nv);
-    let fibers = material.sheen * sqrt(base) * (0.045 + rim) * max(0.0, nl);
+    let fibers = sheen * sqrt(base) * (0.045 + rim) * max(0.0, nl);
     // Charlie distribution and Ashikhmin visibility for glTF sheen.
     let h=unit_vector(v+l);
     let nh=clamp(dot(n,h),0.,1.);
@@ -318,14 +349,14 @@ fn coat_fresnel(cosine: f32) -> f32 {
 }
 
 fn dielectric_f0() -> f32 {
-    if ((material.texture_flags&1024u)!=0u){
-        let index=material.pbr_data[5].x;
+    if ((materials[cur_mat_idx].texture_flags&1024u)!=0u){
+        let index=materials[cur_mat_idx].pbr_data[5].x;
         let f=(index-1.)/(index+1.);
         return f*f;
     }
-    let eta = material.optics.y;
+    let eta = materials[cur_mat_idx].optics.y;
     let contrast = (eta-1.)/(eta+1.);
-    return mix(0.04, contrast*contrast, material.optics.x);
+    return mix(0.04, contrast*contrast, materials[cur_mat_idx].optics.x);
 }
 
 fn illuminate(base: vec3<f32>, metallic: f32, roughness: f32, n: vec3<f32>, coat_n: vec3<f32>,
@@ -447,14 +478,14 @@ fn cell_sample(uv: vec2<f32>, grid: vec2<f32>, frame: f32) -> vec3<f32> {
     return textureSampleLevel(emissive_texture, base_color_sampler, pos/grid, 0.0).rgb;
 }
 
-fn emission(uv: vec2<f32>) -> vec3<f32> {
-    let grid = material.layers.yz;
+fn emission(uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec3<f32> {
+    let grid = materials[cur_mat_idx].layers.yz;
     if (grid.x * grid.y > 1.0) {
-        let frame = material.layers.w * view.env_params.w;
+        let frame = materials[cur_mat_idx].layers.w * view.env_params.w;
         return mix(cell_sample(uv, grid, floor(frame)),
                    cell_sample(uv, grid, floor(frame) + 1.0), fract(frame));
     }
-    return sample_map(emissive_texture, base_color_sampler, uv,material.map_uv[9].w).rgb;
+    return sample_map_grad(emissive_texture, base_color_sampler, uv, ddx, ddy, materials[cur_mat_idx].map_uv[9].w).rgb;
 }
 
 // Trace the reflected ray to the room's proxy walls. The capture is local
@@ -610,10 +641,10 @@ fn plane_visibility(hit: PlanarHit, distance: f32) -> f32 {
 // at the reflected scene depth so contact detail doesn't swim with the grain.
 fn planar_reflection(p: vec3<f32>, n: vec3<f32>, r: vec3<f32>, roughness: f32) -> PlanarHit {
     let miss = PlanarHit(vec4<f32>(0.),vec4<f32>(1.),vec4<f32>(1.));
-    let tr = object.planar_receiver_transform;
-    let plane = object.planar_receiver_plane;
+    let tr = objects[cur_obj_idx].planar_receiver_transform;
+    let plane = objects[cur_obj_idx].planar_receiver_plane;
     let h = dot(vec4<f32>(p,1.),plane);
-    if (view.planar_transform.x < 0. || material.optics.x > 0. || tr.x <= 0. || abs(h) > 0.009 || dot(n,plane.xyz) < 0.95) {
+    if (view.planar_transform.x < 0. || materials[cur_mat_idx].optics.x > 0. || tr.x <= 0. || abs(h) > 0.009 || dot(n,plane.xyz) < 0.95) {
         return miss;
     }
     let v0 = view.view_projection * vec4<f32>(p - h * plane.xyz,1.);
@@ -671,17 +702,18 @@ fn planar_reflection(p: vec3<f32>, n: vec3<f32>, r: vec3<f32>, roughness: f32) -
 fn optical_uv(point: vec3<f32>) -> vec2<f32> {
     let homogeneous = view.view_projection * vec4<f32>(point,1.);
     let projected = 0.5 + homogeneous.xy * (0.5 / max(1.e-5,homogeneous.w));
-    let q = projected * object.planar_receiver_transform.xy + object.planar_receiver_transform.zw;
+    let tr = objects[cur_obj_idx].planar_receiver_transform;
+    let q = projected * tr.xy + tr.zw;
     return vec2<f32>(q.x,1.-q.y);
 }
 
 fn crown_ray(input: VertexOutput, normal: vec3<f32>, eye: vec3<f32>, tint: vec3<f32>,
              rough: f32, eta: f32, ray: vec3<f32>) -> vec3<f32> {
-    let optics = material.optics;
-    let center = object.planar_receiver_plane.xyz;
-    let focal = object.planar_receiver_plane.w;
-    let radius = material.lens.x;
-    let local_z = unit_vector(object.normal_to_world[2].xyz);
+    let optics = materials[cur_mat_idx].optics;
+    let center = objects[cur_obj_idx].planar_receiver_plane.xyz;
+    let focal = objects[cur_obj_idx].planar_receiver_plane.w;
+    let radius = materials[cur_mat_idx].lens.x;
+    let local_z = unit_vector(objects[cur_obj_idx].normal_to_world[2].xyz);
     let axis = select(-local_z,local_z,dot(local_z,eye) >= 0.);
     let offset = radius*normal - axis*(2.*radius-optics.z);
     let b = dot(offset,ray);
@@ -726,9 +758,9 @@ fn crown_ray(input: VertexOutput, normal: vec3<f32>, eye: vec3<f32>, tint: vec3<
 
 fn transmitted_ray(input: VertexOutput, normal: vec3<f32>, eye: vec3<f32>,
                    tint: vec3<f32>, rough: f32, eta: f32) -> vec3<f32> {
-    let optics = material.optics;
+    let optics = materials[cur_mat_idx].optics;
     let ray = refract(-eye, normal, 1.0 / eta);
-    if (view.planar_transform.x >= 0. && material.lens.x > 0. && object.planar_receiver_transform.x > 0.) {
+    if (view.planar_transform.x >= 0. && materials[cur_mat_idx].lens.x > 0. && objects[cur_obj_idx].planar_receiver_transform.x > 0.) {
         return crown_ray(input,normal,eye,tint,rough,eta,ray);
     }
     let path = volume_depth / max(-dot(ray,normal), 0.06);
@@ -761,8 +793,8 @@ fn transmitted_ray(input: VertexOutput, normal: vec3<f32>, eye: vec3<f32>,
     let absorption = pow(max(tint,vec3<f32>(1.e-6)), vec3<f32>(path/optics.w));
     let fresnel = (eta-1.)/(eta+1.);
     let escape = (1.-fresnel*fresnel) * (1.-pow(1.-clamp(dot(normal,eye),0.,1.),5.));
-    if(material.pbr_data[5].y>0.){
-        let extinction=pow(max(material.pbr_data[4].rgb,vec3<f32>(1.e-6)),vec3<f32>(path/optics.w));
+    if(materials[cur_mat_idx].pbr_data[5].y>0.){
+        let extinction=pow(max(materials[cur_mat_idx].pbr_data[4].rgb,vec3<f32>(1.e-6)),vec3<f32>(path/optics.w));
         return incident*tint*extinction*escape;
     }
     return incident * absorption * escape;
@@ -770,11 +802,11 @@ fn transmitted_ray(input: VertexOutput, normal: vec3<f32>, eye: vec3<f32>,
 
 fn through_glass(input: VertexOutput, normal: vec3<f32>, eye: vec3<f32>,
                  tint: vec3<f32>, rough: f32) -> vec3<f32> {
-    let spread = material.lens.y;
+    let spread = materials[cur_mat_idx].lens.y;
     let rays = select(1,3,spread > 0.);
     var light = vec3<f32>(0.);
     for (var i = 0; i < rays; i++) {
-        let eta = max(1.,material.optics.y + spread * (0.5 * f32(i) - 0.5));
+        let eta = max(1.,materials[cur_mat_idx].optics.y + spread * (0.5 * f32(i) - 0.5));
         let sample_color = transmitted_ray(input,normal,eye,tint,rough,eta);
         if (rays == 1) { return sample_color; }
         light[i] = sample_color[i];
@@ -784,9 +816,21 @@ fn through_glass(input: VertexOutput, normal: vec3<f32>, eye: vec3<f32>,
 
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    // Precompute screen-space UV gradients in strictly uniform control flow.
+    duv_dx = dpdx(input.uv);
+    duv_dy = dpdy(input.uv);
+    duv1_dx = dpdx(input.raw_uv1);
+    duv1_dy = dpdy(input.raw_uv1);
+    dextra_dx = dpdx(input.extra_uv);
+    dextra_dy = dpdy(input.extra_uv);
+    cur_obj_idx = input.draw_ids.x;
+    cur_mat_idx = input.draw_ids.y;
+
     let capture = view.planar_transform.x < 0.;
-    if (capture && dot(view.planar_plane, vec4<f32>(input.world_position,1.)) < 0.0004) {
-        discard;
+    if (USE_ALPHA_MASK) {
+        if (capture && dot(view.planar_plane, vec4<f32>(input.world_position,1.)) < 0.0004) {
+            discard;
+        }
     }
     var opaque_alpha = select(1.,2.+1./max(0.0001,input.clip_position.w),capture);
     if (capture && view.planar_transform.w > 0.5) {
@@ -796,126 +840,178 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         let d = 1. + u*view.planar_transform.z;
         opaque_alpha = clamp(sign(d)*u/max(abs(d),1.e-6),-65504.,65504.);
     }
-    let blend = (material.texture_flags & 32u) != 0u;
-    // Material flags are uniform across the draw, including for implicit LOD.
-    var base_rgba = material.base_color * input.color;
-    if (USE_BASE_COLOR_TEXTURE) {
-        base_rgba *= sample_map(base_color_texture, base_color_sampler, slot_uv(input,0u),material.map_uv[1].w);
-    }
-    if ((USE_ALPHA_MASK || (material.texture_flags&256u)!=0u) && base_rgba.a < material.alpha_cutoff) {
-        discard;
-    }
-    if((material.texture_flags&2048u)!=0u){
-        return vec4<f32>(base_rgba.rgb*view.env_params.y,select(opaque_alpha,base_rgba.a,blend));
-    }
-    var emissive = material.emissive_factor.rgb * material.pbr_data[4].w;
-    if ((material.texture_flags & 16u) != 0u) {
-        emissive *= emission(slot_uv(input,4u));
-    }
-    if ((material.texture_flags & 64u) != 0u) {
-        return vec4<f32>(emissive * view.env_params.y, base_rgba.a);
-    }
-
-    var mr_sample = vec3<f32>(1.0);
-    if ((material.texture_flags & 4u) != 0u) {
-        mr_sample = sample_map(mr_texture, base_color_sampler, slot_uv(input,2u),material.map_uv[5].w).rgb;
-    }
-    var occ_sample = 1.0;
-    if ((material.texture_flags & 512u) != 0u) {
-        occ_sample = mr_sample.r;
-    } else if ((material.texture_flags & 8u) != 0u) {
-        occ_sample = sample_map(occlusion_texture, base_color_sampler, slot_uv(input,3u),material.map_uv[7].w).r;
-    }
-    let occlusion = mix(1.0, occ_sample, material.occlusion_strength);
-
-    // The disabled layer performs no extra texture fetch. Repeating the
-    // detail independently keeps the UV islands and trim sheet intact.
-    var grain = vec3<f32>(0.0);
-    if (material.detail.x > 0.0) {
-        let detail_uv = (input.uv*material.uv_transform.xy+material.uv_transform.zw) * material.detail.x;
-        grain = textureSample(detail_texture, base_color_sampler, detail_uv).rgb * 2.0
-                - vec3<f32>(256.0 / 255.0);
-    }
-    let tint = clamp(base_rgba.rgb * (1.0 + material.detail.y * grain.z),
-                     vec3<f32>(0.0), vec3<f32>(1.0));
-    let metallic = clamp(material.metallic * mr_sample.b, 0.0, 1.0);
-    let white=vec4<f32>(1.);
-    let trans=material.optics.x*layer(input,12u,white).r;
-    let transmission = select(0.,trans*(1.-metallic),trans>0. && !capture);
-    volume_depth=material.optics.z*layer(input,13u,white).g;
-    let base = tint * (1.-transmission);
-    let surface_roughness = clamp(material.roughness * mr_sample.g + grain.z * material.detail.w, 0.04, 1.0);
-
-    // Parallel rays use the projection's world-space depth axis, including
-    // reflected views. Perspective cameras still use the finite eye.
-    let rows = transpose(view.view_projection);
-    let ray_to_eye = select(view.eye.xyz - input.world_position, -rows[2].xyz, all(rows[3].xyz == vec3<f32>(0.)));
-    let v = unit_vector(ray_to_eye) * select(1., view.planar_transform.y, capture);
-    let raw_n = unit_vector(input.normal);
-    let geom_n = select(raw_n, -raw_n, (material.texture_flags & 128u) != 0u && dot(raw_n,v) < 0.0);
-    let t = unit_vector(input.tangent.xyz - geom_n * dot(geom_n, input.tangent.xyz));
-    let b = cross(geom_n, t) * input.tangent.w;
-    var substrate = geom_n;
-    if ((material.texture_flags & 2u) != 0u) {
-        let normal_sample = sample_map(normal_texture, base_color_sampler, slot_uv(input,1u),material.map_uv[3].w).xyz;
-        let tangent_xy = normal_sample.xy * 2.0 - vec2<f32>(1.0);
-        // Native BC5 has no blue channel. The software fallback and RGB
-        // normal maps supply one. Use the positive tangent hemisphere.
-        let tangent_z = select(normal_sample.z * 2.0 - 1.0,
-            sqrt(max(0.0, 1.0 - dot(tangent_xy, tangent_xy))), normal_sample.z == 0.0);
-        substrate = unit_vector(
-            t * (tangent_xy.x * material.normal_scale)
-                + b * (tangent_xy.y * material.normal_scale)
-                + geom_n * tangent_z
+    let tex_flags = materials[cur_mat_idx].texture_flags;
+    let blend = (tex_flags & 32u) != 0u;
+    var base_rgba = materials[cur_mat_idx].base_color * input.color;
+    if ((tex_flags & 1u) != 0u) {
+        base_rgba *= sample_map_grad(
+            base_color_texture,
+            base_color_sampler,
+            slot_uv(input,0u),
+            slot_uv_dx(0u),
+            slot_uv_dy(0u),
+            materials[cur_mat_idx].map_uv[1].w,
         );
     }
-    // Surface-gradient bump mapping. Project the fine slopes into the
-    // normal-mapped tangent plane so the embossing follows coarse relief.
-    let slope = (t * grain.x + b * grain.y) * material.detail.z;
-    let n = unit_vector(substrate + slope - substrate * dot(substrate, slope));
-    top_weight=material.emissive_factor.w*layer(input,5u,white).r;
-    top_rough=material.layers.x*layer(input,6u,white).g;
-    let extended=(material.texture_flags&1024u)!=0u;
-    var coat_n=select(unit_vector(mix(geom_n,n,0.67)),geom_n,extended);
-    if ((material.texture_flags&16384u)!=0u){
-        let cn=layer(input,7u,vec4<f32>(0.5,0.5,1.,1.)).xyz*2.-1.;
-        coat_n=unit_vector((t*cn.x+b*cn.y)*material.pbr_data[3].w+geom_n*cn.z);
+    if (USE_ALPHA_MASK) {
+        if ((tex_flags & 256u) != 0u && base_rgba.a < materials[cur_mat_idx].alpha_cutoff) {
+            discard;
+        }
     }
-    let spec=material.pbr_data[0];
-    let spec_weight=spec.w*layer(input,8u,white).a;
-    let spec_color=spec.rgb*srgb_linear(layer(input,9u,white).rgb);
-    let dielectric=min(vec3<f32>(1.),spec_color*dielectric_f0())*spec_weight;
-    surface_f0=mix(dielectric,tint,metallic);
-    surface_f90=vec3<f32>(mix(spec_weight,1.,metallic));
-    let cloth=material.pbr_data[1];
-    silk=vec4<f32>(cloth.rgb*srgb_linear(layer(input,10u,white).rgb),cloth.w*layer(input,11u,white).a);
-    let film=material.pbr_data[2];
-    let film_weight=film.x*layer(input,14u,white).r;
-    // Mip selection uses derivatives and must precede the per-pixel branch.
-    let nm=mix(film.z,film.w,layer(input,15u,white).g);
-    if(film_weight>0.){
-        // Two-interface thin film, evaluated at representative RGB wavelengths.
-        let nv=clamp(dot(n,v),0.,1.);
-        let cos_t=sqrt(max(0.,1.-(1.-nv*nv)/(film.y*film.y)));
-        let phase=12.5663706*film.y*nm*cos_t/vec3<f32>(650.,510.,475.);
-        let r1=(1.-film.y)/(1.+film.y);
-        let root=sqrt(min(surface_f0,vec3<f32>(0.9999)));
-        let eta=(1.+root)/(1.-root);
-        let r2=(film.y-eta)/(film.y+eta);
-        let interference=2.*r1*r2*cos(phase);
-        let intensity=(r1*r1+r2*r2+interference)/(1.+r1*r1*r2*r2+interference);
-        surface_f0=mix(surface_f0,clamp(intensity,vec3<f32>(0.),white.rgb),film_weight);
+    let is_unlit = (tex_flags & 2048u) != 0u;
+    let is_additive = (tex_flags & 64u) != 0u;
+    var emissive = vec3<f32>(0.0);
+    if (!is_unlit) {
+        emissive = materials[cur_mat_idx].emissive_factor.rgb * materials[cur_mat_idx].pbr_data[4].w;
+        if ((tex_flags & 16u) != 0u) {
+            emissive *= emission(slot_uv(input,4u), slot_uv_dx(4u), slot_uv_dy(4u));
+        }
     }
-    let an=layer(input,16u,vec4<f32>(1.,0.5,1.,1.));
-    let angle=material.pbr_data[3].y+atan2(an.y*2.-1.,an.x*2.-1.);
-    let axis=t*cos(angle)+b*sin(angle);
-    fiber_axis=unit_vector(axis-n*dot(axis,n));
-    anisotropy=material.pbr_data[3].x*an.z;
-    retro=material.pbr_data[3].z*layer(input,17u,white).r;
+
+    let raw_n = unit_vector(input.normal);
+    var n = raw_n;
+    var geom_n = raw_n;
+    var v = vec3<f32>(0.0, 0.0, 1.0);
+    var coat_n = raw_n;
+    var occlusion = 1.0;
+    var tint = base_rgba.rgb;
+    var metallic = 0.0;
+    var transmission = 0.0;
+    var base = base_rgba.rgb;
+    var surface_roughness = 0.5;
+    if (!is_unlit && !is_additive) {
+        var mr_sample = vec3<f32>(1.0);
+        if ((tex_flags & 4u) != 0u) {
+            mr_sample = sample_map_grad(
+                mr_texture,
+                base_color_sampler,
+                slot_uv(input,2u),
+                slot_uv_dx(2u),
+                slot_uv_dy(2u),
+                materials[cur_mat_idx].map_uv[5].w,
+            ).rgb;
+        }
+        var occ_sample = 1.0;
+        if ((tex_flags & 512u) != 0u) {
+            occ_sample = mr_sample.r;
+        } else if ((tex_flags & 8u) != 0u) {
+            occ_sample = sample_map_grad(
+                occlusion_texture,
+                base_color_sampler,
+                slot_uv(input,3u),
+                slot_uv_dx(3u),
+                slot_uv_dy(3u),
+                materials[cur_mat_idx].map_uv[7].w,
+            ).r;
+        }
+        occlusion = mix(1.0, occ_sample, materials[cur_mat_idx].occlusion_strength);
+
+        // The disabled layer performs no extra texture fetch. Repeating the
+        // detail independently keeps the UV islands and trim sheet intact.
+        var grain = vec3<f32>(0.0);
+        let detail = materials[cur_mat_idx].detail;
+        if (detail.x > 0.0) {
+            let uv_tr = materials[cur_mat_idx].uv_transform;
+            let detail_uv = (input.uv*uv_tr.xy+uv_tr.zw) * detail.x;
+            let detail_dx = duv_dx * uv_tr.xy * detail.x;
+            let detail_dy = duv_dy * uv_tr.xy * detail.x;
+            grain = textureSampleGrad(detail_texture, base_color_sampler, detail_uv, detail_dx, detail_dy).rgb * 2.0
+                    - vec3<f32>(256.0 / 255.0);
+        }
+        tint = clamp(base_rgba.rgb * (1.0 + detail.y * grain.z),
+                     vec3<f32>(0.0), vec3<f32>(1.0));
+        metallic = clamp(materials[cur_mat_idx].metallic * mr_sample.b, 0.0, 1.0);
+        let white=vec4<f32>(1.);
+        let trans=materials[cur_mat_idx].optics.x*layer(input,12u,white).r;
+        transmission = select(0.,trans*(1.-metallic),trans>0. && !capture);
+        volume_depth=materials[cur_mat_idx].optics.z*layer(input,13u,white).g;
+        base = tint * (1.-transmission);
+        surface_roughness = clamp(materials[cur_mat_idx].roughness * mr_sample.g + grain.z * detail.w, 0.04, 1.0);
+
+        // Parallel rays use the projection's world-space depth axis, including
+        // reflected views. Perspective cameras still use the finite eye.
+        let rows = transpose(view.view_projection);
+        let ray_to_eye = select(view.eye.xyz - input.world_position, -rows[2].xyz, all(rows[3].xyz == vec3<f32>(0.)));
+        v = unit_vector(ray_to_eye) * select(1., view.planar_transform.y, capture);
+        geom_n = select(raw_n, -raw_n, (tex_flags & 128u) != 0u && dot(raw_n,v) < 0.0);
+        let t = unit_vector(input.tangent.xyz - geom_n * dot(geom_n, input.tangent.xyz));
+        let b = cross(geom_n, t) * input.tangent.w;
+        var substrate = geom_n;
+        if ((tex_flags & 2u) != 0u) {
+            let normal_sample = sample_map_grad(
+                normal_texture,
+                base_color_sampler,
+                slot_uv(input,1u),
+                slot_uv_dx(1u),
+                slot_uv_dy(1u),
+                materials[cur_mat_idx].map_uv[3].w,
+            ).xyz;
+            let tangent_xy = normal_sample.xy * 2.0 - vec2<f32>(1.0);
+            // Native BC5 has no blue channel. The software fallback and RGB
+            // normal maps supply one. Use the positive tangent hemisphere.
+            let tangent_z = select(normal_sample.z * 2.0 - 1.0,
+                sqrt(max(0.0, 1.0 - dot(tangent_xy, tangent_xy))), normal_sample.z == 0.0);
+            let nscale = materials[cur_mat_idx].normal_scale;
+            substrate = unit_vector(
+                t * (tangent_xy.x * nscale)
+                    + b * (tangent_xy.y * nscale)
+                    + geom_n * tangent_z
+            );
+        }
+        // Surface-gradient bump mapping. Project the fine slopes into the
+        // normal-mapped tangent plane so the embossing follows coarse relief.
+        let slope = (t * grain.x + b * grain.y) * detail.z;
+        n = unit_vector(substrate + slope - substrate * dot(substrate, slope));
+        top_weight=materials[cur_mat_idx].emissive_factor.w*layer(input,5u,white).r;
+        top_rough=materials[cur_mat_idx].layers.x*layer(input,6u,white).g;
+        let extended=(tex_flags&1024u)!=0u;
+        coat_n=select(unit_vector(mix(geom_n,n,0.67)),geom_n,extended);
+        if ((tex_flags&16384u)!=0u){
+            let cn=layer(input,7u,vec4<f32>(0.5,0.5,1.,1.)).xyz*2.-1.;
+            coat_n=unit_vector((t*cn.x+b*cn.y)*materials[cur_mat_idx].pbr_data[3].w+geom_n*cn.z);
+        }
+        let spec=materials[cur_mat_idx].pbr_data[0];
+        let spec_weight=spec.w*layer(input,8u,white).a;
+        let spec_color=spec.rgb*srgb_linear(layer(input,9u,white).rgb);
+        let dielectric=min(vec3<f32>(1.),spec_color*dielectric_f0())*spec_weight;
+        surface_f0=mix(dielectric,tint,metallic);
+        surface_f90=vec3<f32>(mix(spec_weight,1.,metallic));
+        let cloth=materials[cur_mat_idx].pbr_data[1];
+        silk=vec4<f32>(cloth.rgb*srgb_linear(layer(input,10u,white).rgb),cloth.w*layer(input,11u,white).a);
+        let film=materials[cur_mat_idx].pbr_data[2];
+        let film_weight=film.x*layer(input,14u,white).r;
+        let nm=mix(film.z,film.w,layer(input,15u,white).g);
+        if(film_weight>0.){
+            // Two-interface thin film, evaluated at representative RGB wavelengths.
+            let nv=clamp(dot(n,v),0.,1.);
+            let cos_t=sqrt(max(0.,1.-(1.-nv*nv)/(film.y*film.y)));
+            let phase=12.5663706*film.y*nm*cos_t/vec3<f32>(650.,510.,475.);
+            let r1=(1.-film.y)/(1.+film.y);
+            let root=sqrt(min(surface_f0,vec3<f32>(0.9999)));
+            let eta=(1.+root)/(1.-root);
+            let r2=(film.y-eta)/(film.y+eta);
+            let interference=2.*r1*r2*cos(phase);
+            let intensity=(r1*r1+r2*r2+interference)/(1.+r1*r1*r2*r2+interference);
+            surface_f0=mix(surface_f0,clamp(intensity,vec3<f32>(0.),white.rgb),film_weight);
+        }
+        let an=layer(input,16u,vec4<f32>(1.,0.5,1.,1.));
+        let pbr3=materials[cur_mat_idx].pbr_data[3];
+        let angle=pbr3.y+atan2(an.y*2.-1.,an.x*2.-1.);
+        let axis=t*cos(angle)+b*sin(angle);
+        fiber_axis=unit_vector(axis-n*dot(axis,n));
+        anisotropy=pbr3.x*an.z;
+        retro=pbr3.z*layer(input,17u,white).r;
+    }
     // Bound high-frequency highlights using the variance across the pixel
-    // footprint. Unfiltered flat surfaces retain their authored roughness.
+    // footprint in strictly uniform control flow before unlit/additive returns.
     let dx = dpdx(n);
     let dy = dpdy(n);
+    if (is_unlit) {
+        return vec4<f32>(base_rgba.rgb*view.env_params.y,select(opaque_alpha,base_rgba.a,blend));
+    }
+    if (is_additive) {
+        return vec4<f32>(emissive * view.env_params.y, base_rgba.a);
+    }
     let variance = min(0.015, 0.08 * (dot(dx, dx) + dot(dy, dy)));
     let a = surface_roughness * surface_roughness;
     let roughness = min(1.0, sqrt(sqrt(a*a + variance)));
@@ -941,9 +1037,11 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     var shadow = 1.0;
     // A back-facing surface can still scatter transmitted light or expose
     // its varnish. Otherwise both lobes are zero and the PCSS taps are unused.
-    let sun_facing = sun_ndotl > 0. || material.translucency > 0.
+    let obj_lighting = objects[cur_obj_idx].lighting;
+    let mat_translucency = materials[cur_mat_idx].translucency;
+    let sun_facing = sun_ndotl > 0. || mat_translucency > 0.
         || (top_weight > 0. && dot(coat_n, sun_dir) > 0.);
-    if (sun_facing && view.shadow_params.y > 0.5 && object.lighting.y > 0.5) {
+    if (sun_facing && view.shadow_params.y > 0.5 && obj_lighting.y > 0.5) {
         if (sun_radius > 0.0) {
             shadow = soft_shadow(input.world_position, geom_n, sun_dir, input.clip_position.xy);
         } else {
@@ -952,7 +1050,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     // Blended glass shares its model with an opaque base, but has no
     // diffuse lightmap island of its own.
-    let has_bake = object.lighting.x > 0.0 && !blend;
+    let has_bake = obj_lighting.x > 0.0 && !blend;
     // RGB is square-root irradiance. Optional alpha describes the short
     // horizon around the receiver. Close blockers hide the distant room
     // probe and analytic emitters, but never a resolved local reflection.
@@ -969,7 +1067,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let light_count = min(u32(view.shadow_params.x + 0.5), 32u);
     // Enumerate in the original order. Zero-filled padding from older hosts
     // means all lights are eligible. Two 16-bit halves survive f32 round trips.
-    let excluded = u32(object.lighting.z) | (u32(object.lighting.w) << 16u);
+    let excluded = u32(obj_lighting.z) | (u32(obj_lighting.w) << 16u);
     for (var mask = ~excluded; mask != 0u; mask &= mask - 1u) {
         let i = firstTrailingBit(mask);
         if (i >= light_count) { break; }
@@ -982,7 +1080,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         // A finite rectangle can illuminate a surface even if its centre is
         // behind the horizon. Restrict the early rejection to punctual lights.
         if (light.pos_kind.w < 2.5 && dot(n, to_light) <= 0.
-            && (material.translucency <= 0. || (has_bake && light.cone_params.w == 1.))
+            && (mat_translucency <= 0. || (has_bake && light.cone_params.w == 1.))
             && (top_weight <= 0. || dot(coat_n, to_light) <= 0.)) { continue; }
         let ratio2 = dist2 / range2;
         let win = max(1.0 - ratio2 * ratio2, 0.0);
@@ -1006,7 +1104,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             atten *= cone * cone;
         }
         if (atten <= 0.) { continue; }
-        if (light.color_intensity.w > 0. && object.lighting.y > 0.5) {
+        if (light.color_intensity.w > 0. && obj_lighting.y > 0.5) {
             atten *= local_shadow(light,view.areas[i],to_light,geom_n,input.clip_position.xy);
             if (atten <= 0.) { continue; }
         }
@@ -1022,8 +1120,8 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // IBL (Diffuse Irradiance + GGX Prefiltered Specular + BRDF LUT) + ambient fallback
     let f0 = surface_f0;
     let n_dot_v = max(dot(n, v), 0.0001);
-    let brdf = select(vec2<f32>(1.,0.),textureSample(brdf_lut, ibl_sampler,
-                      vec2<f32>(n_dot_v, roughness)).rg,view.env_params.z > 0.);
+    let brdf = select(vec2<f32>(1.,0.),textureSampleLevel(brdf_lut, ibl_sampler,
+                      vec2<f32>(n_dot_v, roughness), 0.0).rg,view.env_params.z > 0.);
     // Return energy lost to multiple GGX scattering through the broad
     // irradiance lobe. Consume the same energy from the diffuse substrate.
     let single = min(f0*brdf.x+surface_f90*brdf.y,vec3<f32>(1.));
@@ -1058,10 +1156,10 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if (has_bake) {
         // Do not add ambient/IBL diffuse a second time. The bake contains
         // static visibility. Use contact AO sparingly for dynamic occluders.
-        let diffuse = baked.rgb * baked.rgb * object.lighting.x * response;
+        let diffuse = baked.rgb * baked.rgb * obj_lighting.x * response;
         indirect = diffuse * mix(1.0, visibility, 0.32) + ibl_spec * visibility;
     } else {
-        let irradiance = textureSample(irradiance_map, ibl_sampler, n).rgb;
+        let irradiance = textureSampleLevel(irradiance_map, ibl_sampler, n, 0.0).rgb;
         let ibl_diff = irradiance * response * inside;
         let ibl = ibl_diff * view.ibl_ambient.w * view.env_params.z + ibl_spec;
         let ambient = view.ibl_ambient.rgb * base * (1.0 - metallic);
@@ -1069,10 +1167,10 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     // A baked single-sided receiver records the front hemisphere. Thin
     // leaves and fabrics also transmit part of the opposing irradiance.
-    if (material.translucency > 0.) {
+    if (mat_translucency > 0.) {
         let opposite = textureSampleLevel(irradiance_map, ibl_sampler, -n, 0.).rgb;
         let through = base * k_d * (opposite * probe_gain + view.ibl_ambient.rgb);
-        indirect += through * material.translucency * mix(0.45,1.,min(visibility,horizon));
+        indirect += through * mat_translucency * mix(0.45,1.,min(visibility,horizon));
     }
     let coat = top_weight;
     if (coat > 0.0) {
@@ -1100,9 +1198,9 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     var coverage = select(opaque_alpha,base_rgba.a,blend);
     if (transmission > 0.) {
         radiance += transmission*through_glass(input,n,v,tint,roughness);
-    } else if (capture && material.optics.x > 0.) {
+    } else if (capture && materials[cur_mat_idx].optics.x > 0.) {
         // The mirrored view cannot sample a primary-camera projection.
-        coverage *= 1. - material.optics.x * dot(tint,vec3<f32>(0.2126,0.7152,0.0722));
+        coverage *= 1. - materials[cur_mat_idx].optics.x * dot(tint,vec3<f32>(0.2126,0.7152,0.0722));
     }
     return vec4<f32>(radiance,coverage);
 }

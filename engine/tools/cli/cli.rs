@@ -1695,8 +1695,10 @@ mod tests {
     fn post_graph_roles_are_in_the_editor_library() {
         let lib = project_assets::editor_shader_library(&workspace_root()).unwrap();
         for role in [
-            "pre_depth",
-            "velocity",
+            "pre_depth_opaque",
+            "pre_depth_mask",
+            "velocity_opaque",
+            "velocity_mask",
             "post_ao",
             "post_denoise",
             "post_scatter",
@@ -1738,26 +1740,21 @@ source = "stylized.wesl"
 [properties.base_color]
 type = "color"
 default = [1.0, 1.0, 1.0, 1.0]
-binding = "material.base_color"
+binding = "materials.base_color"
 
 [properties.metallic]
 type = "float"
 default = 0.0
-binding = "material.metallic"
+binding = "materials.metallic"
 
 [properties.roughness]
 type = "float"
 default = 0.5
-binding = "material.roughness"
+binding = "materials.roughness"
 
 [properties.base_color_texture]
 type = "texture2d"
 binding = "base_color_texture"
-
-[variants.USE_BASE_COLOR_TEXTURE]
-source = "material"
-values = [false, true]
-default = false
 
 [variants.USE_ALPHA_MASK]
 source = "material"
@@ -1768,7 +1765,7 @@ default = false
 role = "forward_opaque"
 vertex = "vertex_main"
 fragment = "fragment_main"
-variants = ["USE_BASE_COLOR_TEXTURE", "USE_ALPHA_MASK"]
+variants = ["USE_ALPHA_MASK"]
 cull = "back"
 depth_write = true
 "#,

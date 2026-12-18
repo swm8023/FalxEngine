@@ -197,6 +197,24 @@ keep = [{ A = true, B = true, Q = 2 }]
     ])));
 }
 
+fn spirv_has_discard(words: &[u32]) -> bool {
+    const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 238;
+    const OP_KILL: u16 = 252;
+    let mut i = 5;
+    while i < words.len() {
+        let word_count = (words[i] >> 16) as usize;
+        let opcode = (words[i] & 0xFFFF) as u16;
+        if word_count == 0 {
+            break;
+        }
+        if opcode == OP_KILL || opcode == OP_DEMOTE_TO_HELPER_INVOCATION {
+            return true;
+        }
+        i += word_count;
+    }
+    false
+}
+
 #[test]
 fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
     let files = Sources::new();
@@ -204,23 +222,29 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
     assert_eq!(material.roughness, 0.5);
     material.base_color_texture = Some("color.png".into());
     let request = material_request(workspace_root(), &files, &material).unwrap();
+    assert!(
+        !request.material.contains_key("USE_BASE_COLOR_TEXTURE"),
+        "built-in lit must no longer declare USE_BASE_COLOR_TEXTURE"
+    );
+    let mut mask_request = ShaderRequest::new("lit.shader.toml");
+    mask_request
+        .material
+        .insert("USE_ALPHA_MASK".into(), VariantValue::Bool(true));
+
     let library = build_assets(
         workspace_root(),
         &files,
-        &[request, ShaderRequest::new("tone-map.shader.toml")],
+        &[request.clone(), mask_request.clone(), ShaderRequest::new("tone-map.shader.toml")],
         ShaderTarget::Web,
     )
     .unwrap();
-    assert_eq!(library.variants.len(), 3);
+    assert_eq!(library.variants.len(), 4);
     assert_eq!(library.sources.len(), 2);
     let variant = library
         .find(
             "lit.shader.toml",
             "forward",
-            &BTreeMap::from([
-                ("USE_ALPHA_MASK".into(), VariantValue::Bool(false)),
-                ("USE_BASE_COLOR_TEXTURE".into(), VariantValue::Bool(true)),
-            ]),
+            &BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(false))]),
         )
         .unwrap();
     assert_eq!(
@@ -229,17 +253,20 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
             .iter()
             .map(|input| input.location)
             .collect::<Vec<_>>(),
-        [0, 1, 2, 3, 4, 5, 6]
+        [0, 1, 2, 3, 4, 5, 6, 7]
     );
-    let material = variant
+    assert_eq!(variant.stages[0].inputs[7].ty, "vec2<u32>");
+    let materials = variant
         .bindings
         .iter()
-        .find(|b| b.name == "material")
+        .find(|b| b.name == "materials")
         .unwrap();
-    assert_eq!(material.group, 1);
-    assert_eq!(material.minimum_size, Some(816));
+    assert_eq!(materials.group, 1);
+    assert_eq!(materials.binding, 0);
+    assert_eq!(materials.kind, BindingKind::Storage { read_only: true });
+    assert_eq!(materials.minimum_size, Some(816));
     assert!(
-        material
+        materials
             .fields
             .iter()
             .any(|f| f.name == "map_uv" && f.offset == 240)
@@ -248,14 +275,15 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
         && b.group == 1
         && b.binding == 8
         && b.kind == BindingKind::Storage { read_only: true }));
-    let object = variant
+    let objects = variant
         .bindings
         .iter()
-        .find(|b| b.name == "object")
+        .find(|b| b.name == "objects")
         .unwrap();
-    assert_eq!(object.group, 2);
-    assert_eq!(object.binding, 0);
-    assert_eq!(object.minimum_size, Some(272));
+    assert_eq!(objects.group, 2);
+    assert_eq!(objects.binding, 0);
+    assert_eq!(objects.kind, BindingKind::Storage { read_only: true });
+    assert_eq!(objects.minimum_size, Some(272));
     for field in [
         "previous_model",
         "flags",
@@ -263,7 +291,7 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
         "planar_receiver_transform",
     ] {
         assert!(
-            object.fields.iter().any(|f| f.name == field),
+            objects.fields.iter().any(|f| f.name == field),
             "missing unified Object field {field}"
         );
     }
@@ -286,10 +314,7 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
     assert!(variant.stages[0].constants.is_empty());
     assert_eq!(
         variant.stages[1].constants,
-        [
-            ("USE_BASE_COLOR_TEXTURE".into(), 1.0),
-            ("USE_ALPHA_MASK".into(), 0.0),
-        ]
+        [("USE_ALPHA_MASK".into(), 0.0)]
     );
     assert!(
         variant
@@ -314,7 +339,46 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
             .unwrap()
             .variants
             .len(),
-        3
+        4
+    );
+
+    // Verify Early-Z guarantee in Vulkan SPIR-V: opaque has zero discard, mask has discard.
+    let vk_lib = build_assets(
+        workspace_root(),
+        &files,
+        &[request, mask_request],
+        ShaderTarget::Vulkan,
+    )
+    .unwrap();
+    let opaque_fs = &vk_lib
+        .find(
+            "lit.shader.toml",
+            "forward",
+            &BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(false))]),
+        )
+        .unwrap()
+        .stages[1];
+    let ShaderArtifact::Spirv(opaque_words) = &opaque_fs.artifact else {
+        panic!("expected SPIR-V");
+    };
+    assert!(
+        !spirv_has_discard(opaque_words),
+        "USE_ALPHA_MASK=false lit fragment shader must contain zero discard instructions for Early-Z"
+    );
+    let mask_fs = &vk_lib
+        .find(
+            "lit.shader.toml",
+            "forward",
+            &BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(true))]),
+        )
+        .unwrap()
+        .stages[1];
+    let ShaderArtifact::Spirv(mask_words) = &mask_fs.artifact else {
+        panic!("expected SPIR-V");
+    };
+    assert!(
+        spirv_has_discard(mask_words),
+        "USE_ALPHA_MASK=true lit fragment shader must preserve discard for cutout/planar clip"
     );
 }
 
@@ -379,16 +443,22 @@ fn native_builtins(target: ShaderTarget) {
     let sources = Sources::new();
     let mut textured = material_defaults(workspace_root(), &sources, "lit.shader.toml").unwrap();
     textured.base_color_texture = Some("color.png".into());
+    let mut lit_mask = ShaderRequest::new("lit.shader.toml");
+    lit_mask
+        .material
+        .insert("USE_ALPHA_MASK".into(), VariantValue::Bool(true));
     let requests = [
         ShaderRequest::new("lit.shader.toml"),
         material_request(workspace_root(), &sources, &textured).unwrap(),
+        lit_mask,
         ShaderRequest::new("shadow.shader.toml"),
+        ShaderRequest::new("velocity.shader.toml"),
         ShaderRequest::new("skybox.shader.toml"),
         ShaderRequest::new("tone-map.shader.toml"),
     ];
     let library = build_assets(workspace_root(), &sources, &requests, target).unwrap();
-    // Both opaque and cutout shadow pipelines are required.
-    assert_eq!(library.variants.len(), 7);
+    // 2 lit (opaque + mask) + 2 shadow (depth + mask) + 4 velocity/pre-depth + 1 skybox + 2 tone-map = 11
+    assert_eq!(library.variants.len(), 11);
     assert!(library.sources.is_empty());
     for stage in library.variants.iter().flat_map(|variant| &variant.stages) {
         assert!(stage.constants.is_empty());
@@ -519,59 +589,296 @@ fn shadow_and_velocity_use_three_group_layout_without_per_draw_mask_uniform() {
             .iter()
             .any(|b| b.name == "shadow" && b.group == 0)
     );
-    assert!(
-        shadow_depth
-            .bindings
-            .iter()
-            .any(|b| b.name == "object" && b.group == 2 && b.binding == 0)
-    );
+    assert!(shadow_depth.bindings.iter().any(|b| b.name == "objects"
+        && b.group == 2
+        && b.binding == 0
+        && b.kind == BindingKind::Storage { read_only: true }));
     assert!(!shadow_depth.bindings.iter().any(|b| b.group == 1));
+    assert!(shadow_depth.stages[0]
+        .inputs
+        .iter()
+        .any(|i| i.location == 7 && i.ty == "vec2<u32>"));
 
     let shadow_mask = library
         .variants
         .iter()
         .find(|v| v.role == "shadow_mask")
         .unwrap();
-    assert!(
-        shadow_mask
-            .bindings
-            .iter()
-            .any(|b| b.name == "surface" && b.group == 1)
-    );
-    assert!(
-        shadow_mask
-            .bindings
-            .iter()
-            .any(|b| b.name == "object" && b.group == 2 && b.binding == 0)
-    );
+    assert!(shadow_mask.bindings.iter().any(|b| b.name == "materials"
+        && b.group == 1
+        && b.binding == 0
+        && b.kind == BindingKind::Storage { read_only: true }));
+    assert!(shadow_mask.bindings.iter().any(|b| b.name == "objects"
+        && b.group == 2
+        && b.binding == 0
+        && b.kind == BindingKind::Storage { read_only: true }));
+    assert!(shadow_mask.stages[0]
+        .inputs
+        .iter()
+        .any(|i| i.location == 7 && i.ty == "vec2<u32>"));
 
-    let velocity = library
+    // Pre-depth opaque: vertex-only, zero @group(1), zero discard.
+    let pre_depth_opaque = library
         .variants
         .iter()
-        .find(|v| v.role == "velocity")
+        .find(|v| v.role == "pre_depth_opaque")
         .unwrap();
+    assert_eq!(pre_depth_opaque.stages.len(), 1);
+    assert!(!pre_depth_opaque.bindings.iter().any(|b| b.group == 1));
+    assert!(pre_depth_opaque.bindings.iter().any(|b| b.name == "geometry" && b.group == 0));
+    assert!(pre_depth_opaque.bindings.iter().any(|b| b.name == "objects"
+        && b.group == 2
+        && b.binding == 0
+        && b.kind == BindingKind::Storage { read_only: true }));
+
+    // Pre-depth mask: binds @group(1) materials + albedo + linear_sampler and discards.
+    let pre_depth_mask = library
+        .variants
+        .iter()
+        .find(|v| v.role == "pre_depth_mask")
+        .unwrap();
+    assert_eq!(pre_depth_mask.stages.len(), 2);
+    assert!(pre_depth_mask.bindings.iter().any(|b| b.name == "materials"
+        && b.group == 1
+        && b.kind == BindingKind::Storage { read_only: true }));
+    let ShaderArtifact::Spirv(pre_mask_words) = &pre_depth_mask.stages[1].artifact else {
+        panic!("expected SPIR-V");
+    };
+    assert!(spirv_has_discard(pre_mask_words));
+
+    // Velocity opaque: zero @group(1), zero discard in fragment SPIR-V.
+    let velocity_opaque = library
+        .variants
+        .iter()
+        .find(|v| v.role == "velocity_opaque")
+        .unwrap();
+    assert_eq!(velocity_opaque.stages.len(), 2);
+    assert!(!velocity_opaque.bindings.iter().any(|b| b.group == 1));
+    assert!(velocity_opaque.bindings.iter().any(|b| b.name == "geometry" && b.group == 0));
+    assert!(velocity_opaque.bindings.iter().any(|b| b.name == "objects"
+        && b.group == 2
+        && b.binding == 0
+        && b.kind == BindingKind::Storage { read_only: true }));
+    let ShaderArtifact::Spirv(vel_opaque_words) = &velocity_opaque.stages[1].artifact else {
+        panic!("expected SPIR-V");
+    };
     assert!(
-        velocity
-            .bindings
-            .iter()
-            .any(|b| b.name == "geometry" && b.group == 0)
+        !spirv_has_discard(vel_opaque_words),
+        "velocity_opaque must not emit discard instructions"
     );
+
+    // Velocity mask: binds @group(1) materials and discards.
+    let velocity_mask = library
+        .variants
+        .iter()
+        .find(|v| v.role == "velocity_mask")
+        .unwrap();
+    assert!(velocity_mask.bindings.iter().any(|b| b.name == "materials"
+        && b.group == 1
+        && b.kind == BindingKind::Storage { read_only: true }));
+    assert!(velocity_mask.bindings.iter().any(|b| b.name == "objects"
+        && b.group == 2
+        && b.binding == 0
+        && b.kind == BindingKind::Storage { read_only: true }));
+    let ShaderArtifact::Spirv(vel_mask_words) = &velocity_mask.stages[1].artifact else {
+        panic!("expected SPIR-V");
+    };
+    assert!(spirv_has_discard(vel_mask_words));
     assert!(
-        velocity
-            .bindings
-            .iter()
-            .any(|b| b.name == "surface" && b.group == 1)
+        !velocity_mask.bindings.iter().any(|b| b.name == "mask"),
+        "velocity must read flags from Object/Material instead of a per-draw mask uniform"
     );
-    assert!(
-        velocity
-            .bindings
-            .iter()
-            .any(|b| b.name == "object" && b.group == 2 && b.binding == 0)
+}
+
+#[test]
+fn canonical_register_mapping_aligns_subset_custom_forward_shader_with_lit() {
+    use falx_runtime::fileloader::shader::{
+        CanonicalPassKind, MaterialAbi, ObjectAbi, detect_geometry_abi, effective_layout_groups,
+    };
+
+    let manifest = r#"
+name = "SubsetCustom"
+source = "subset.wesl"
+[properties.base_color]
+type = "color"
+default = [1.0, 1.0, 1.0, 1.0]
+binding = "materials.base_color"
+[properties.metallic]
+type = "float"
+default = 0.0
+binding = "materials.metallic"
+[properties.roughness]
+type = "float"
+default = 0.5
+binding = "materials.roughness"
+[passes.forward]
+role = "forward_opaque"
+vertex = "vs"
+fragment = "fs"
+cull = "back"
+depth_write = true
+"#;
+    let wesl = r#"
+import falx::scene_common::{View, Object, Material, transform_world_position};
+@group(0) @binding(0) var<uniform> view: View;
+@group(0) @binding(7) var screen_ao: texture_2d<f32>;
+@group(1) @binding(0) var<storage, read> materials: array<Material>;
+@group(2) @binding(0) var<storage, read> objects: array<Object>;
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) draw_ids: vec2<u32>,
+};
+@vertex fn vs(@location(0) pos: vec3<f32>, @location(7) draw_ids: vec2<u32>) -> VsOut {
+    return VsOut(view.view_projection * transform_world_position(objects[draw_ids.x], pos), draw_ids);
+}
+@fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    let m = materials[in.draw_ids.y];
+    let ao = textureLoad(screen_ao, vec2<i32>(0, 0), 0).r;
+    return m.base_color * (m.metallic + m.roughness + ao);
+}
+"#;
+    let files = sources(&[("subset.shader.toml", manifest), ("subset.wesl", wesl)]);
+    let custom_lib = build_assets(
+        workspace_root(),
+        &files,
+        &[ShaderRequest::new("subset.shader.toml")],
+        ShaderTarget::Vulkan,
+    )
+    .unwrap();
+    let custom_var = &custom_lib.variants[0];
+    let (pass_kind, mat_abi, obj_abi) = detect_geometry_abi(&custom_var.role, &custom_var.bindings);
+    assert_eq!(pass_kind, Some(CanonicalPassKind::Forward));
+    assert_eq!(mat_abi, MaterialAbi::StorageForward);
+    assert_eq!(obj_abi, ObjectAbi::StorageForward);
+
+    let lit_lib = build_assets(
+        workspace_root(),
+        &Sources::new(),
+        &[ShaderRequest::new("lit.shader.toml")],
+        ShaderTarget::Web,
+    )
+    .unwrap();
+    let lit_var = &lit_lib.variants[0];
+
+    // Subset custom storage forward shader must produce identical effective layout groups as lit.
+    assert_eq!(
+        effective_layout_groups(&custom_var.role, &custom_var.bindings),
+        effective_layout_groups(&lit_var.role, &lit_var.bindings),
     );
-    assert!(
-        !velocity.bindings.iter().any(|b| b.name == "mask"),
-        "velocity must read flags from Object/Surface instead of a per-draw mask uniform"
+
+    // DX12 register mapping must place group 1 materials at t9 (after canonical group 0's 8 textures + 1 sampler index SRV)
+    // and group 2 objects at t18 (matching lit!).
+    let dx_custom = native::dx12_options(&custom_var.role, &custom_var.bindings);
+    let dx_lit = native::dx12_options(&lit_var.role, &lit_var.bindings);
+    let g1_b0 = crate::ResourceBinding { group: 1, binding: 0 };
+    let g2_b0 = crate::ResourceBinding { group: 2, binding: 0 };
+    assert_eq!(dx_custom.binding_map[&g1_b0].register, 9);
+    assert_eq!(dx_custom.binding_map[&g1_b0], dx_lit.binding_map[&g1_b0]);
+    assert_eq!(dx_custom.binding_map[&g2_b0].register, 18);
+    assert_eq!(dx_custom.binding_map[&g2_b0], dx_lit.binding_map[&g2_b0]);
+
+    // Vulkan SPIR-V mapping must preserve canonical binding 7 for screen_ao in set 0 (not dense index 1!).
+    let spv_custom = native::spirv_options(&custom_var.role, &custom_var.bindings);
+    let g0_b7 = crate::ResourceBinding { group: 0, binding: 7 };
+    assert_eq!(spv_custom.binding_map[&g0_b7].descriptor_set, 0);
+    assert_eq!(spv_custom.binding_map[&g0_b7].binding, 7);
+}
+
+#[test]
+fn legacy_three_group_uniform_custom_shader_with_use_base_color_texture_still_compiles() {
+    use falx_runtime::fileloader::shader::{
+        CanonicalPassKind, MaterialAbi, ObjectAbi, detect_geometry_abi,
+    };
+
+    let manifest = r#"
+name = "LegacyCustom"
+source = "legacy_custom.wesl"
+[properties.base_color]
+type = "color"
+default = [1.0, 1.0, 1.0, 1.0]
+binding = "material.base_color"
+[properties.metallic]
+type = "float"
+default = 0.0
+binding = "material.metallic"
+[properties.roughness]
+type = "float"
+default = 0.5
+binding = "material.roughness"
+[properties.base_color_texture]
+type = "texture2d"
+binding = "base_color_texture"
+[variants.USE_BASE_COLOR_TEXTURE]
+source = "material"
+values = [false, true]
+default = false
+[passes.forward]
+role = "forward_opaque"
+vertex = "vs"
+fragment = "fs"
+variants = ["USE_BASE_COLOR_TEXTURE"]
+cull = "back"
+depth_write = true
+"#;
+    let wesl = r#"
+import falx::scene_common::{View, Object, Material, transform_world_position};
+override USE_BASE_COLOR_TEXTURE: bool = false;
+@group(0) @binding(0) var<uniform> view: View;
+@group(1) @binding(0) var<uniform> material: Material;
+@group(1) @binding(1) var base_color_texture: texture_2d<f32>;
+@group(1) @binding(2) var base_color_sampler: sampler;
+@group(2) @binding(0) var<uniform> object: Object;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, };
+@vertex fn vs(@location(0) pos: vec3<f32>, @location(3) uv: vec2<f32>) -> VsOut {
+    return VsOut(view.view_projection * transform_world_position(object, pos), uv);
+}
+@fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    var col = material.base_color;
+    if (USE_BASE_COLOR_TEXTURE) {
+        col *= textureSample(base_color_texture, base_color_sampler, in.uv);
+    }
+    return col * (material.metallic + material.roughness);
+}
+"#;
+    let files = sources(&[
+        ("legacy_custom.shader.toml", manifest),
+        ("legacy_custom.wesl", wesl),
+    ]);
+    let mut mat = material_defaults(workspace_root(), &files, "legacy_custom.shader.toml").unwrap();
+    let req_untex = material_request(workspace_root(), &files, &mat).unwrap();
+    assert_eq!(
+        req_untex.material.get("USE_BASE_COLOR_TEXTURE"),
+        Some(&VariantValue::Bool(false))
     );
+    mat.base_color_texture = Some("albedo.png".into());
+    let req_tex = material_request(workspace_root(), &files, &mat).unwrap();
+    assert_eq!(
+        req_tex.material.get("USE_BASE_COLOR_TEXTURE"),
+        Some(&VariantValue::Bool(true))
+    );
+
+    let lib = build_assets(
+        workspace_root(),
+        &files,
+        &[req_untex, req_tex],
+        ShaderTarget::Vulkan,
+    )
+    .unwrap();
+    assert_eq!(lib.variants.len(), 2);
+    for v in &lib.variants {
+        let (pass_kind, mat_abi, obj_abi) = detect_geometry_abi(&v.role, &v.bindings);
+        assert_eq!(pass_kind, Some(CanonicalPassKind::Forward));
+        assert_eq!(mat_abi, MaterialAbi::LegacyUniform);
+        assert_eq!(obj_abi, ObjectAbi::LegacyUniform);
+        // DX12 mapping still offsets group 1 textures past Canonical Group 0's 9 SRVs!
+        let dx = native::dx12_options(&v.role, &v.bindings);
+        let g1_b0 = crate::ResourceBinding { group: 1, binding: 0 };
+        assert_eq!(dx.binding_map[&g1_b0].register, 1); // b1 (after canonical view b0)
+        if v.values.get("USE_BASE_COLOR_TEXTURE") == Some(&VariantValue::Bool(true)) {
+            let g1_b1 = crate::ResourceBinding { group: 1, binding: 1 };
+            assert_eq!(dx.binding_map[&g1_b1].register, 9); // t9 (after canonical group 0 SRVs t0..t8)
+        }
+    }
 }
 
 #[test]

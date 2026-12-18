@@ -70,7 +70,8 @@ pub(super) fn specialize(
         &constants.iter().cloned().collect(),
     )
     .map_err(|error| format!("{path}: {entry}: {error}"))?;
-    let module = specialized.into_owned();
+    let mut module = specialized.into_owned();
+    prune_constant_branches(&mut module);
     let info = validator()
         .validate(&module)
         .map_err(|error| format!("{path}: {entry}: {error}"))?;
@@ -181,6 +182,7 @@ impl Specialized {
         self,
         root: &Path,
         path: &str,
+        role: &str,
         source: &str,
         bindings: &[Binding],
         target: ShaderTarget,
@@ -202,7 +204,7 @@ impl Specialized {
                 let (source, entry) = translate(
                     &self.module,
                     &self.info,
-                    &dx12_options(bindings),
+                    &dx12_options(role, bindings),
                     naga_stage(self.kind),
                     &self.entry,
                 )?;
@@ -210,7 +212,7 @@ impl Specialized {
                 (entry, ShaderArtifact::Dxil(bytes), Vec::new())
             }
             ShaderTarget::Vulkan => {
-                let options = spirv_options(bindings);
+                let options = spirv_options(role, bindings);
                 let pipeline = naga::back::spv::PipelineOptions {
                     shader_stage: naga_stage(self.kind),
                     entry_point: self.entry.clone(),
@@ -270,6 +272,141 @@ fn type_name(module: &naga::Module, ty: naga::Handle<naga::Type>) -> String {
     }
 }
 
+fn const_bool_expr(
+    expr: naga::Handle<naga::Expression>,
+    expressions: &naga::Arena<naga::Expression>,
+    global_expressions: &naga::Arena<naga::Expression>,
+    constants: &naga::Arena<naga::Constant>,
+) -> Option<bool> {
+    match &expressions[expr] {
+        naga::Expression::Literal(naga::Literal::Bool(b)) => Some(*b),
+        naga::Expression::Constant(c) => match &global_expressions[constants[*c].init] {
+            naga::Expression::Literal(naga::Literal::Bool(b)) => Some(*b),
+            _ => None,
+        },
+        naga::Expression::Unary {
+            op: naga::UnaryOperator::LogicalNot,
+            expr: inner,
+        } => const_bool_expr(*inner, expressions, global_expressions, constants).map(|b| !b),
+        naga::Expression::Binary {
+            op: naga::BinaryOperator::LogicalAnd,
+            left,
+            right,
+        } => {
+            let l = const_bool_expr(*left, expressions, global_expressions, constants);
+            let r = const_bool_expr(*right, expressions, global_expressions, constants);
+            match (l, r) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            }
+        }
+        naga::Expression::Binary {
+            op: naga::BinaryOperator::LogicalOr,
+            left,
+            right,
+        } => {
+            let l = const_bool_expr(*left, expressions, global_expressions, constants);
+            let r = const_bool_expr(*right, expressions, global_expressions, constants);
+            match (l, r) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn prune_block(
+    block: &mut naga::Block,
+    expressions: &naga::Arena<naga::Expression>,
+    global_expressions: &naga::Arena<naga::Expression>,
+    constants: &naga::Arena<naga::Constant>,
+) {
+    let mut out = naga::Block::new();
+    for (stmt, span) in block.span_iter().map(|(s, sp)| (s.clone(), *sp)) {
+        match stmt {
+            naga::Statement::If {
+                condition,
+                mut accept,
+                mut reject,
+            } => {
+                if let Some(cond) =
+                    const_bool_expr(condition, expressions, global_expressions, constants)
+                {
+                    let mut chosen = if cond { accept } else { reject };
+                    prune_block(&mut chosen, expressions, global_expressions, constants);
+                    for (inner, inner_span) in chosen.span_iter() {
+                        out.push(inner.clone(), *inner_span);
+                    }
+                } else {
+                    prune_block(&mut accept, expressions, global_expressions, constants);
+                    prune_block(&mut reject, expressions, global_expressions, constants);
+                    out.push(
+                        naga::Statement::If {
+                            condition,
+                            accept,
+                            reject,
+                        },
+                        span,
+                    );
+                }
+            }
+            naga::Statement::Block(mut inner) => {
+                prune_block(&mut inner, expressions, global_expressions, constants);
+                out.push(naga::Statement::Block(inner), span);
+            }
+            naga::Statement::Loop {
+                mut body,
+                mut continuing,
+                break_if,
+            } => {
+                prune_block(&mut body, expressions, global_expressions, constants);
+                prune_block(&mut continuing, expressions, global_expressions, constants);
+                out.push(
+                    naga::Statement::Loop {
+                        body,
+                        continuing,
+                        break_if,
+                    },
+                    span,
+                );
+            }
+            naga::Statement::Switch {
+                selector,
+                mut cases,
+            } => {
+                for case in &mut cases {
+                    prune_block(&mut case.body, expressions, global_expressions, constants);
+                }
+                out.push(naga::Statement::Switch { selector, cases }, span);
+            }
+            other => out.push(other, span),
+        }
+    }
+    *block = out;
+}
+
+fn prune_constant_branches(module: &mut naga::Module) {
+    let global_expressions = module.global_expressions.clone();
+    let constants = module.constants.clone();
+    for (_, func) in module.functions.iter_mut() {
+        let expressions = func.expressions.clone();
+        prune_block(&mut func.body, &expressions, &global_expressions, &constants);
+    }
+    for ep in &mut module.entry_points {
+        let expressions = ep.function.expressions.clone();
+        prune_block(
+            &mut ep.function.body,
+            &expressions,
+            &global_expressions,
+            &constants,
+        );
+    }
+    naga::compact::compact(module, naga::compact::KeepUnused::No);
+}
+
 fn buffer_fields(
     module: &naga::Module,
     ty: naga::Handle<naga::Type>,
@@ -277,24 +414,33 @@ fn buffer_fields(
     offset: u32,
     fields: &mut Vec<BufferField>,
 ) {
-    if let TypeInner::Struct { members, .. } = &module.types[ty].inner {
-        for member in members {
-            let Some(name) = &member.name else {
-                continue;
-            };
-            let name = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}.{name}")
-            };
-            buffer_fields(module, member.ty, &name, offset + member.offset, fields);
+    match &module.types[ty].inner {
+        TypeInner::Struct { members, .. } => {
+            for member in members {
+                let Some(name) = &member.name else {
+                    continue;
+                };
+                let name = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                buffer_fields(module, member.ty, &name, offset + member.offset, fields);
+            }
         }
-    } else if !prefix.is_empty() {
-        fields.push(BufferField {
-            name: prefix.into(),
-            offset,
-            ty: type_name(module, ty),
-        });
+        TypeInner::Array { base, .. } if prefix.is_empty() => {
+            // Unwrap top-level storage buffer arrays (e.g. `array<Material>`, `array<Object>`)
+            // so element struct fields are reflected for manifest property & ABI validation.
+            buffer_fields(module, *base, "", offset, fields);
+        }
+        _ if !prefix.is_empty() => {
+            fields.push(BufferField {
+                name: prefix.into(),
+                offset,
+                ty: type_name(module, ty),
+            });
+        }
+        _ => {}
     }
 }
 

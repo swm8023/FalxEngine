@@ -150,18 +150,7 @@ pub fn material_request(
         )
         .into());
     }
-    if material.base_color_texture.is_some()
-        && !pass
-            .variants
-            .iter()
-            .any(|name| name == "USE_BASE_COLOR_TEXTURE")
-    {
-        return Err(format!(
-            "{}: textured material requires USE_BASE_COLOR_TEXTURE on the forward_opaque pass",
-            material.shader
-        )
-        .into());
-    }
+    let _ = pass;
     let mut request = ShaderRequest::new(&material.shader);
     if let Some(dimension) = manifest.variants.get("USE_BASE_COLOR_TEXTURE") {
         let value = VariantValue::Bool(material.base_color_texture.is_some());
@@ -292,7 +281,9 @@ pub fn build_assets(
                 }
                 let stages = reflected
                     .into_iter()
-                    .map(|stage| stage.emit(root, &pass_path, &source_path, &bindings, target))
+                    .map(|stage| {
+                        stage.emit(root, &pass_path, &pass.role, &source_path, &bindings, target)
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 let variant = ShaderVariant {
                     shader: shader.into(),
@@ -310,7 +301,14 @@ pub fn build_assets(
                     validate_forward(&pass_path, &variant)?;
                 } else if matches!(
                     variant.role.as_str(),
-                    "shadow_depth" | "shadow_mask" | "pre_depth" | "velocity"
+                    "shadow_depth"
+                        | "shadow_mask"
+                        | "pre_depth"
+                        | "pre_depth_opaque"
+                        | "pre_depth_mask"
+                        | "velocity"
+                        | "velocity_opaque"
+                        | "velocity_mask"
                 ) {
                     validate_geometry_pass(&pass_path, &variant)?;
                 }
@@ -359,14 +357,49 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
         "vec4<f32>",
     ];
     let mesh_types_legacy = ["vec3<f32>", "vec3<f32>", "vec2<f32>"];
-    let matches_v2 = vertex.inputs.iter().all(|input| {
-        mesh_types_v2.get(input.location as usize).copied() == Some(input.ty.as_str())
-    });
-    let matches_legacy = vertex.inputs.iter().all(|input| {
-        mesh_types_legacy.get(input.location as usize).copied() == Some(input.ty.as_str())
-    });
+    let matches_input = |table: &[&str], input: &falx_runtime::fileloader::shader::EntryInput| {
+        if input.location == 7 {
+            input.ty == "vec2<u32>"
+        } else {
+            table.get(input.location as usize).copied() == Some(input.ty.as_str())
+        }
+    };
+    let matches_v2 = vertex.inputs.iter().all(|input| matches_input(&mesh_types_v2, input));
+    let matches_legacy = vertex
+        .inputs
+        .iter()
+        .all(|input| matches_input(&mesh_types_legacy, input));
     if !matches_v2 && !matches_legacy {
         return Err(format!("{path}: ForwardPbr has unsupported vertex inputs").into());
+    }
+    let uses_storage_materials = variant.bindings.iter().any(|b| {
+        b.group == 1
+            && b.name == "materials"
+            && b.kind == BindingKind::Storage { read_only: true }
+    });
+    let uses_storage_objects = variant.bindings.iter().any(|b| {
+        b.group == 2
+            && b.name == "objects"
+            && b.kind == BindingKind::Storage { read_only: true }
+    });
+    let has_draw_ids = vertex
+        .inputs
+        .iter()
+        .any(|input| input.location == 7 && input.ty == "vec2<u32>");
+    if (uses_storage_materials || uses_storage_objects) && !has_draw_ids {
+        return Err(format!(
+            "{path}: ForwardPbr storage ABI requires @location(7) draw_ids: vec2<u32> vertex input"
+        )
+        .into());
+    }
+    if uses_storage_materials != uses_storage_objects
+        && variant.bindings.iter().any(|b| b.group == 1)
+        && variant.bindings.iter().any(|b| b.group == 2)
+    {
+        return Err(format!(
+            "{path}: ForwardPbr cannot mix storage @group(1)/@group(2) with legacy uniform @group(1)/@group(2)"
+        )
+        .into());
     }
     for binding in &variant.bindings {
         let invalid = || {
@@ -388,6 +421,7 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
             | "reflection_velocity"
             | "reflection_history" => 0,
             "material"
+            | "materials"
             | "layer_texels"
             | "base_color_texture"
             | "normal_texture"
@@ -401,7 +435,7 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
             {
                 1
             }
-            "object" | "lightmap" | "planar_color" => 2,
+            "object" | "objects" | "lightmap" | "planar_color" => 2,
             _ if matches!(binding.kind, BindingKind::Uniform) => 1,
             _ => return Err(invalid().into()),
         };
@@ -413,14 +447,43 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
             )
             .into());
         }
-        if binding.name == "object" && binding.binding != 0 {
+        if binding.group == 0 {
+            let expected_binding = falx_runtime::fileloader::shader::CANONICAL_FORWARD_GROUP0
+                .iter()
+                .find(|s| s.name == binding.name)
+                .map(|s| s.binding);
+            if expected_binding != Some(binding.binding) {
+                return Err(format!(
+                    "{path}: ForwardPbr @group(0) binding '{}' must use canonical @binding({})",
+                    binding.name,
+                    expected_binding.unwrap_or(0)
+                )
+                .into());
+            }
+        }
+        if matches!(binding.name.as_str(), "object" | "objects") && binding.binding != 0 {
             return Err(format!(
-                "{path}: object uniform must be at @group(2) @binding(0) for dynamic uniform offset"
+                "{path}: {} must be at @group(2) @binding(0)",
+                binding.name
             )
             .into());
         }
+        if binding.name == "materials" && binding.binding != 0 {
+            return Err(format!("{path}: materials storage buffer must be at @group(1) @binding(0)").into());
+        }
         match binding.kind {
             BindingKind::Storage { read_only: true } if binding.name == "layer_texels" => {}
+            BindingKind::Storage { read_only: true }
+                if matches!(binding.name.as_str(), "materials" | "objects") =>
+            {
+                if !binding
+                    .minimum_size
+                    .is_some_and(|size| (1..=2048).contains(&size))
+                {
+                    return Err(invalid().into());
+                }
+                validate_forward_buffer_fields(path, variant, binding)?;
+            }
             BindingKind::Sampler | BindingKind::ComparisonSampler => {}
             BindingKind::DepthTexture2D
                 if matches!(binding.name.as_str(), "shadow_map" | "reflection_depth") => {}
@@ -455,82 +518,7 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
                 {
                     return Err(invalid().into());
                 }
-                for field in &binding.fields {
-                    let ok = match binding.name.as_str() {
-                        "view" => {
-                            matches!(
-                                (field.name.as_str(), field.ty.as_str()),
-                                ("view_projection", "mat4x4<f32>")
-                                    | ("shadow_view_projection", "mat4x4<f32>")
-                                    | ("eye", "vec4<f32>")
-                                    | ("light_direction", "vec4<f32>")
-                                    | ("light_color", "vec4<f32>")
-                                    | ("shadow_params", "vec4<f32>")
-                                    | ("ibl_ambient", "vec4<f32>")
-                                    | ("env_params", "vec4<f32>")
-                                    | (
-                                        "probe_position" | "probe_min" | "probe_max" | "reflection",
-                                        "vec4<f32>"
-                                    )
-                                    | ("planar_plane" | "planar_transform", "vec4<f32>")
-                            ) || matches!(field.name.as_str(), "lights" | "areas")
-                        }
-                        "object" => {
-                            matches!(
-                                (field.name.as_str(), field.ty.as_str()),
-                                ("model" | "normal_to_world" | "previous_model", "mat4x4<f32>")
-                                    | (
-                                        "lightmap_uv"
-                                            | "lighting"
-                                            | "flags"
-                                            | "planar_receiver_plane"
-                                            | "planar_receiver_transform",
-                                        "vec4<f32>"
-                                    )
-                            )
-                        }
-                        name => {
-                            let reflected = format!("{name}.{}", field.name);
-                            matches!(
-                                (field.name.as_str(), field.ty.as_str()),
-                                ("pbr_data", "array<vec4<f32>, 6>")
-                                    | ("map_uv", "array<vec4<f32>, 36>")
-                                    | ("base_color", "vec4<f32>")
-                                    | ("emissive_factor", "vec4<f32>")
-                                    | ("metallic", "f32")
-                                    | ("roughness", "f32")
-                                    | ("normal_scale", "f32")
-                                    | ("occlusion_strength", "f32")
-                                    | ("alpha_cutoff", "f32")
-                                    | ("texture_flags", "u32")
-                                    | ("pad0", "f32")
-                                    | ("pad1", "f32")
-                                    | ("sheen", "f32")
-                                    | ("translucency", "f32")
-                                    | (
-                                        "uv_transform" | "layers" | "detail" | "optics" | "lens",
-                                        "vec4<f32>"
-                                    )
-                            ) || [
-                                ("base_color", "vec4<f32>"),
-                                ("metallic", "f32"),
-                                ("roughness", "f32"),
-                            ]
-                            .into_iter()
-                            .any(|(property, ty)| {
-                                variant.property_bindings.get(property) == Some(&reflected)
-                                    && field.ty == ty
-                            })
-                        }
-                    };
-                    if !ok {
-                        return Err(format!(
-                            "{path}: ForwardPbr does not supply uniform {}.{} of type {}",
-                            binding.name, field.name, field.ty
-                        )
-                        .into());
-                    }
-                }
+                validate_forward_buffer_fields(path, variant, binding)?;
             }
             _ => return Err(invalid().into()),
         }
@@ -538,13 +526,101 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
     Ok(())
 }
 
+fn validate_forward_buffer_fields(
+    path: &str,
+    variant: &ShaderVariant,
+    binding: &Binding,
+) -> Result<()> {
+    for field in &binding.fields {
+        let ok = match binding.name.as_str() {
+            "view" => {
+                matches!(
+                    (field.name.as_str(), field.ty.as_str()),
+                    ("view_projection", "mat4x4<f32>")
+                        | ("shadow_view_projection", "mat4x4<f32>")
+                        | ("eye", "vec4<f32>")
+                        | ("light_direction", "vec4<f32>")
+                        | ("light_color", "vec4<f32>")
+                        | ("shadow_params", "vec4<f32>")
+                        | ("ibl_ambient", "vec4<f32>")
+                        | ("env_params", "vec4<f32>")
+                        | (
+                            "probe_position" | "probe_min" | "probe_max" | "reflection",
+                            "vec4<f32>"
+                        )
+                        | ("planar_plane" | "planar_transform", "vec4<f32>")
+                ) || matches!(field.name.as_str(), "lights" | "areas")
+            }
+            "object" | "objects" => {
+                matches!(
+                    (field.name.as_str(), field.ty.as_str()),
+                    ("model" | "normal_to_world" | "previous_model", "mat4x4<f32>")
+                        | (
+                            "lightmap_uv"
+                                | "lighting"
+                                | "flags"
+                                | "planar_receiver_plane"
+                                | "planar_receiver_transform",
+                            "vec4<f32>"
+                        )
+                )
+            }
+            name => {
+                let reflected = format!("{name}.{}", field.name);
+                matches!(
+                    (field.name.as_str(), field.ty.as_str()),
+                    ("pbr_data", "array<vec4<f32>, 6>")
+                        | ("map_uv", "array<vec4<f32>, 36>")
+                        | ("base_color", "vec4<f32>")
+                        | ("emissive_factor", "vec4<f32>")
+                        | ("metallic", "f32")
+                        | ("roughness", "f32")
+                        | ("normal_scale", "f32")
+                        | ("occlusion_strength", "f32")
+                        | ("alpha_cutoff", "f32")
+                        | ("texture_flags", "u32")
+                        | ("pad0", "f32")
+                        | ("pad1", "f32")
+                        | ("sheen", "f32")
+                        | ("translucency", "f32")
+                        | (
+                            "uv_transform" | "layers" | "detail" | "optics" | "lens",
+                            "vec4<f32>"
+                        )
+                ) || [
+                    ("base_color", "vec4<f32>"),
+                    ("metallic", "f32"),
+                    ("roughness", "f32"),
+                ]
+                .into_iter()
+                .any(|(property, ty)| {
+                    variant.property_bindings.get(property) == Some(&reflected) && field.ty == ty
+                })
+            }
+        };
+        if !ok {
+            return Err(format!(
+                "{path}: ForwardPbr does not supply buffer field {}.{} of type {}",
+                binding.name, field.name, field.ty
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn validate_geometry_pass(path: &str, variant: &ShaderVariant) -> Result<()> {
+    let disallow_group1 = matches!(
+        variant.role.as_str(),
+        "shadow_depth" | "pre_depth_opaque" | "velocity_opaque"
+    );
+    let mut uses_storage = false;
     for binding in &variant.bindings {
         let expected_group = match binding.name.as_str() {
             "shadow" | "geometry" | "view" => 0,
-            "surface" | "material" | "albedo" | "base_color_texture" | "linear_sampler"
-            | "base_color_sampler" => 1,
-            "object" | "instance" => 2,
+            "surface" | "material" | "materials" | "albedo" | "base_color_texture"
+            | "linear_sampler" | "base_color_sampler" => 1,
+            "object" | "objects" | "instance" => 2,
             _ => {
                 return Err(format!(
                     "{path}: unsupported {} binding {}:{} {}",
@@ -560,9 +636,56 @@ fn validate_geometry_pass(path: &str, variant: &ShaderVariant) -> Result<()> {
             )
             .into());
         }
-        if matches!(binding.name.as_str(), "object" | "instance") && binding.binding != 0 {
+        if disallow_group1 && binding.group == 1 {
             return Err(format!(
-                "{path}: {} object uniform must be at @group(2) @binding(0)",
+                "{path}: opaque role '{}' must not declare @group(1) bindings ('{}')",
+                variant.role, binding.name
+            )
+            .into());
+        }
+        if matches!(binding.name.as_str(), "object" | "objects" | "instance")
+            && binding.binding != 0
+        {
+            return Err(format!(
+                "{path}: {} object buffer must be at @group(2) @binding(0)",
+                variant.role
+            )
+            .into());
+        }
+        if binding.name == "materials" {
+            if binding.binding != 0 || binding.kind != (BindingKind::Storage { read_only: true }) {
+                return Err(format!(
+                    "{path}: {} materials must be read-only storage at @group(1) @binding(0)",
+                    variant.role
+                )
+                .into());
+            }
+            uses_storage = true;
+        }
+        if binding.name == "objects" {
+            if binding.kind != (BindingKind::Storage { read_only: true }) {
+                return Err(format!(
+                    "{path}: {} objects must be read-only storage at @group(2) @binding(0)",
+                    variant.role
+                )
+                .into());
+            }
+            uses_storage = true;
+        }
+    }
+    if uses_storage {
+        let vertex = variant
+            .stages
+            .iter()
+            .find(|stage| stage.kind == Stage::Vertex)
+            .ok_or_else(|| format!("{path}: {} requires a vertex stage", variant.role))?;
+        if !vertex
+            .inputs
+            .iter()
+            .any(|input| input.location == 7 && input.ty == "vec2<u32>")
+        {
+            return Err(format!(
+                "{path}: {} storage ABI requires @location(7) draw_ids: vec2<u32> vertex input",
                 variant.role
             )
             .into());
@@ -636,7 +759,12 @@ impl Property {
                     .and_then(|(variable, member)| {
                         bindings
                             .get(variable)
-                            .filter(|b| b.kind == BindingKind::Uniform)
+                            .filter(|b| {
+                                matches!(
+                                    b.kind,
+                                    BindingKind::Uniform | BindingKind::Storage { read_only: true }
+                                )
+                            })
                             .map(|binding| (binding, member))
                     })
                     .is_some_and(|(binding, member)| {

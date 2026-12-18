@@ -116,12 +116,8 @@ pub fn load_project_store(path: &Path) -> Result<LoadedProject> {
     }
 }
 
-fn lit_request(use_base_color_texture: bool, use_alpha_mask: bool) -> ShaderRequest {
+fn lit_request(use_alpha_mask: bool) -> ShaderRequest {
     let mut req = ShaderRequest::new(LIT);
-    req.material.insert(
-        "USE_BASE_COLOR_TEXTURE".into(),
-        VariantValue::Bool(use_base_color_texture),
-    );
     req.material
         .insert("USE_ALPHA_MASK".into(), VariantValue::Bool(use_alpha_mask));
     req
@@ -130,10 +126,8 @@ fn lit_request(use_base_color_texture: bool, use_alpha_mask: bool) -> ShaderRequ
 /// Builds the built-in Web shader library embedded alongside the browser editor (`dist/editor/shaders.fshader`).
 pub fn editor_shader_library(root: &Path) -> Result<ShaderLibrary> {
     let requests = vec![
-        lit_request(false, false),
-        lit_request(true, false),
-        lit_request(false, true),
-        lit_request(true, true),
+        lit_request(false),
+        lit_request(true),
         ShaderRequest::new(SHADOW),
         ShaderRequest::new(SKYBOX),
         ShaderRequest::new(TONE_MAP),
@@ -190,8 +184,8 @@ pub fn project_shader_library_from_store(
     registry: &AssetRegistry,
     target: ShaderTarget,
 ) -> Result<ShaderLibrary> {
-    let mut lit_combos = BTreeSet::new();
-    lit_combos.insert((false, false));
+    let mut lit_masks = BTreeSet::new();
+    lit_masks.insert(false);
 
     let mut custom_shaders: BTreeMap<AssetUid, String> = BTreeMap::new();
     let mut custom_combos: BTreeMap<String, BTreeSet<(bool, bool)>> = BTreeMap::new();
@@ -209,17 +203,14 @@ pub fn project_shader_library_from_store(
         if path.starts_with("assets/") && path.ends_with(".material.toml") {
             let bytes = store.read_file(&path)?;
             let mat = MaterialToml::parse(&path, &bytes)?;
-            let combo = (
-                mat.base_color_texture.is_some(),
-                mat.alpha_mode == AlphaMode::Mask,
-            );
+            let is_mask = mat.alpha_mode == AlphaMode::Mask;
             if let Some(custom_path) = custom_shaders.get(&mat.shader) {
                 custom_combos
                     .entry(custom_path.clone())
                     .or_default()
-                    .insert(combo);
+                    .insert((mat.base_color_texture.is_some(), is_mask));
             } else {
-                lit_combos.insert(combo);
+                lit_masks.insert(is_mask);
             }
         } else if path.ends_with(".wesl") || path.ends_with(".shader.toml") {
             shader_sources.insert(path.clone(), store.read_file(&path)?);
@@ -231,12 +222,12 @@ pub fn project_shader_library_from_store(
         .values()
         .any(|r| r.kind == ResourceKind::Material && r.sub_name.is_some())
     {
-        lit_combos.extend([(true, false), (true, true), (false, true), (false, false)]);
+        lit_masks.extend([false, true]);
     }
 
     let mut requests = Vec::new();
-    for (tex, mask) in lit_combos {
-        requests.push(lit_request(tex, mask));
+    for mask in lit_masks {
+        requests.push(lit_request(mask));
     }
     for (shader_path, combos) in &custom_combos {
         let declared = shader_sources

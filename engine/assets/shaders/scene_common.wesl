@@ -4,7 +4,7 @@
 //   @group(1): Material (cached cross-frame per material asset version)
 //   @group(2): Object (@binding(0) dynamic-offset Object uniform + optional lightmap / planar_color)
 //   @group(3): Reserved for future Batch / Meshlet / User Extension bindings.
-import package::pbr_lighting::{map_coord, sample_map};
+import package::pbr_lighting::{map_coord, sample_map, sample_map_grad};
 
 public struct PunctualLight {
     // xyz = world position, w = kind (1.0 = point, 2.0 = spot, 3.0 = rectangle)
@@ -141,6 +141,33 @@ public fn surface_alpha_below_cutoff(
     let alpha = sample_map(albedo, linear_sampler, uv, surface.base_rows[1].w).a
         * surface.base_color.a * vertex_alpha;
     return alpha < surface.cutoff;
+}
+
+public fn material_cutout_uv(
+    row0: vec4<f32>,
+    row1: vec4<f32>,
+    uv_transform: vec4<f32>,
+    uv: vec2<f32>,
+    uv1: vec2<f32>,
+    extra: vec4<f32>,
+) -> vec2<f32> {
+    return map_coord(row0, row1, uv, uv1, extra) * uv_transform.xy + uv_transform.zw;
+}
+
+public fn material_alpha_below_cutoff_grad(
+    base_alpha: f32,
+    alpha_cutoff: f32,
+    map_code: f32,
+    albedo: texture_2d<f32>,
+    linear_sampler: sampler,
+    uv: vec2<f32>,
+    ddx: vec2<f32>,
+    ddy: vec2<f32>,
+    vertex_alpha: f32,
+) -> bool {
+    let alpha = sample_map_grad(albedo, linear_sampler, uv, ddx, ddy, map_code).a
+        * base_alpha * vertex_alpha;
+    return alpha < alpha_cutoff;
 }
 
 public fn sample_sun_shadow_pcf(
