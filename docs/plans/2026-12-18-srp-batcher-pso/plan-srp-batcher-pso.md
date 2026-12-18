@@ -154,6 +154,6 @@
 
 **Acceptance:** `docs/wiki/engine/architecture.md` accurately reflects the final SRP-Batcher PSO, Canonical Layout, `PipelineLayout` caching, persistent GPU storage buffers, Vertex Slot 1 indexing, IMR sorting, and legacy custom shader compatibility; full workspace tests and available platform builds pass cleanly.
 
-- [ ] **Step 1:** Review `docs/wiki/engine/architecture.md` against implemented code and update the RenderGraph / `scene_draw` / Shader ABI / RHI / `GpuResourceCache` sections following the `wiki` skill.
-- [ ] **Step 2:** Run full verification suite (`cargo test -p falx-shader-build`, `cargo test -p falx-runtime`, `cargo test -p falx-cli`, `cargo check -p falx-web --target wasm32-unknown-unknown`, and native DX12/Vulkan shader compile checks) and record exact observed outputs.
-- [ ] **Step 3:** Git checkpoint via `git-workflow` for Task 7 wiki updates + final plan checkboxes; record commit hash and subject, then run `git-workflow` `finalize` (`complete`).
+- [x] **Step 1:** Review `docs/wiki/engine/architecture.md` against implemented code and update the RenderGraph / `scene_draw` / Shader ABI / RHI / `GpuResourceCache` sections following the `wiki` skill.
+- [x] **Step 2:** Run full verification suite (`cargo test -p falx-shader-build`, `cargo test -p falx-runtime`, `cargo test -p falx-cli`, `cargo check -p falx-web --target wasm32-unknown-unknown`, and native DX12/Vulkan shader compile checks) and record exact observed outputs.
+- [x] **Step 3:** Git checkpoint via `git-workflow` for Task 7 wiki updates + final plan checkboxes; record commit hash and subject, then run `git-workflow` `finalize` (`complete`).
