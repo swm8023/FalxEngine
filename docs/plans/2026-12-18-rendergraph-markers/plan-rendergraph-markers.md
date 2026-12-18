@@ -33,15 +33,15 @@
 
 **Acceptance:** `RgScope::new(graph, name)` and `graph.scope(name)` push/pop `ScopeNode` on Drop (including early `?` returns) without isolating `Blackboard`, while `with_scope` retains Blackboard isolation. During `RenderGraph::Execute` with `profiler` enabled, LCA diff drives balanced encoder-level debug groups (skipping root `"Frame"` and culled scopes), omits redundant inner groups on single-pass physical RenderPasses, expands member sub-groups on merged physical RenderPasses, wraps Compute & Copy passes, maintains balanced nested CPU Profiler `ScopeGuard`s (even on `exec_fn` error), and records full `/`-joined LCA scope paths in `PassProfileMeta.group`.
 
-- [ ] **Step 1:** Add failing unit tests in `engine/runtime/render/graph/tests.rs` covering:
+- [x] **Step 1:** Add failing unit tests in `engine/runtime/render/graph/tests.rs` covering:
   - `RgScope` nesting, automatic Drop closure on early return, and Blackboard visibility (contrast with `with_scope` Blackboard isolation).
   - Under `#[cfg(feature = "profiler")]`: encoder debug group command sequence for nested scopes, culled scopes omitted, single-pass vs merged multi-pass RenderPass deduplication, cross-scope merged RenderPass LCA attribution, Compute & Copy passes, and error-path balance.
   - Under `#[cfg(feature = "profiler")]`: CPU Profiler `FLXPF001` decoded `CpuScopeRecord` hierarchy under `RenderGraph::Execute` with monotonically nested `depth` and balanced cleanup on error.
   - Run `cargo test -p falx-runtime --features profiler render::graph` to verify RED.
-- [ ] **Step 2:** Implement `RgScope<'g, 'a, Env>` (`new`, `Deref`, `DerefMut`, `Drop`) and `RenderGraph::scope` in `engine/runtime/render/graph/graph.rs` (re-export from `graph.rs`).
-- [ ] **Step 3:** Implement scope ancestor path helpers (`scope_ancestors`, `lca_scope_path`, `format_scope_path` skipping root `0` and sanitizing `/`) and RAII/balanced LCA diff execution synchronizer in `engine/runtime/render/graph/execute.rs` covering RenderDoc/RHI debug groups, CPU Profiler nested `ScopeGuard`s, and `PassProfileMeta.group` full path for Raster, Compute, and Copy passes.
-- [ ] **Step 4:** Run `cargo test -p falx-runtime --features profiler render::graph` and `cargo test -p falx-runtime render::graph` (default features) to confirm GREEN.
-- [ ] **Step 5:** Checkpoint Task 2 via `git-workflow checkpoint`.
+- [x] **Step 2:** Implement `RgScope<'g, 'a, Env>` (`new`, `Deref`, `DerefMut`, `Drop`) and `RenderGraph::scope` in `engine/runtime/render/graph/graph.rs` (re-export from `graph.rs`).
+- [x] **Step 3:** Implement scope ancestor path helpers (`scope_ancestors`, `lca_scope_path`, `format_scope_path` skipping root `0` and sanitizing `/`) and RAII/balanced LCA diff execution synchronizer in `engine/runtime/render/graph/execute.rs` covering RenderDoc/RHI debug groups, CPU Profiler nested `ScopeGuard`s, and `PassProfileMeta.group` full path for Raster, Compute, and Copy passes.
+- [x] **Step 4:** Run `cargo test -p falx-runtime --features profiler render::graph` and `cargo test -p falx-runtime render::graph` (default features) to confirm GREEN.
+- [x] **Step 5:** Checkpoint Task 2 via `git-workflow checkpoint`.
 
 ### Task 3: Built-In Pipeline Scope Hierarchy & Pass Naming Cleanup
 
