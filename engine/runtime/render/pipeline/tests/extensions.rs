@@ -115,7 +115,7 @@ fn extension_order_scope_removal_and_pipeline_isolation() {
         assert!(
             snap.scopes[scope.parent.unwrap() as usize]
                 .name
-                .starts_with("View_")
+                .starts_with("OffscreenView_")
         );
     }
     renderer.set_pipeline_kind(PipelineKind::Preview);
@@ -154,9 +154,13 @@ fn views_sharing_a_target_only_capture_glass_where_needed() {
         .passes
         .iter()
         .filter(|p| p.name == "OpaqueSnapshot")
-        .map(|p| snap.scopes[p.scope_id as usize].name.as_str())
+        .map(|p| {
+            let scope = &snap.scopes[p.scope_id as usize];
+            assert_eq!(scope.name, "Forward");
+            snap.scopes[scope.parent.unwrap() as usize].name.as_str()
+        })
         .collect::<Vec<_>>();
-    assert_eq!(glass_views, ["View_1_20"]);
+    assert_eq!(glass_views, ["OffscreenView_1"]);
 }
 
 #[test]

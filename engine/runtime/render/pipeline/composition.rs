@@ -40,8 +40,7 @@ impl FeatureExtensions {
             super::PreviewPipeline::RECIPE,
         ]
         .iter()
-        .flat_map(|r| r.stages)
-        .any(|stage| matches!(stage, Stage::Builtin(f) if f.name() == name))
+        .any(|r| r.has_feature(name))
             || post::POST_FEATURES.iter().any(|f| f.name() == name)
             || ToneMapFeature.name() == name;
         ensure(
@@ -69,6 +68,7 @@ impl FeatureExtensions {
 
 pub(super) enum Stage {
     Builtin(&'static (dyn RenderFeature + Sync)),
+    Scoped(&'static str, &'static [Stage]),
     Extensions(FeaturePoint),
     Output,
 }
@@ -78,31 +78,82 @@ pub(super) struct Recipe {
     pub stages: &'static [Stage],
 }
 
+fn stages_contain_builtin(stages: &[Stage], name: &str) -> bool {
+    stages.iter().any(|stage| match stage {
+        Stage::Builtin(f) => f.name() == name,
+        Stage::Scoped(_, inner) => stages_contain_builtin(inner, name),
+        Stage::Extensions(_) | Stage::Output => false,
+    })
+}
+
 impl Recipe {
     pub fn has_feature(&self, name: &str) -> bool {
-        self.stages
-            .iter()
-            .any(|stage| matches!(stage, Stage::Builtin(f) if f.name() == name))
+        stages_contain_builtin(self.stages, name)
     }
 
-    fn visit(
+    fn prepare_stages(
         &self,
+        stages: &[Stage],
         extras: &FeatureExtensions,
         post_enabled: bool,
-        mut visit: impl FnMut(&[&(dyn RenderFeature + Sync)], Option<&'static str>) -> Result<()>,
+        graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+        view: &mut ViewBuildContext<'_>,
+        scene: &mut SceneTextures,
     ) -> Result<()> {
-        for stage in self.stages {
+        for stage in stages {
             match stage {
-                Stage::Builtin(feature) => visit(&[*feature], None)?,
+                Stage::Builtin(feature) => feature.prepare(graph, view, scene)?,
+                Stage::Scoped(_, inner) => {
+                    self.prepare_stages(inner, extras, post_enabled, graph, view, scene)?;
+                }
                 Stage::Extensions(slot) => {
                     for (kind, point, feature) in &extras.entries {
                         if *kind == self.kind && point == slot {
-                            visit(&[feature.as_ref()], Some(feature.name()))?;
+                            feature.prepare(graph, view, scene)?;
                         }
                     }
                 }
-                Stage::Output if !post_enabled => visit(&[&ToneMapFeature], None)?,
-                Stage::Output => visit(post::POST_FEATURES, Some("PostProcess"))?,
+                Stage::Output if !post_enabled => ToneMapFeature.prepare(graph, view, scene)?,
+                Stage::Output => {
+                    for feature in post::POST_FEATURES {
+                        feature.prepare(graph, view, scene)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add_stage_passes(
+        &self,
+        stages: &[Stage],
+        extras: &FeatureExtensions,
+        post_enabled: bool,
+        graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+        view: &mut ViewBuildContext<'_>,
+    ) -> Result<()> {
+        for stage in stages {
+            match stage {
+                Stage::Builtin(feature) => feature.add_passes(graph, view)?,
+                Stage::Scoped(name, inner) => {
+                    let mut scoped = graph.scope(*name);
+                    self.add_stage_passes(inner, extras, post_enabled, &mut scoped, view)?;
+                }
+                Stage::Extensions(slot) => {
+                    for (kind, point, feature) in &extras.entries {
+                        if *kind == self.kind && point == slot {
+                            let mut scoped = graph.scope(feature.name());
+                            feature.add_passes(&mut scoped, view)?;
+                        }
+                    }
+                }
+                Stage::Output if !post_enabled => ToneMapFeature.add_passes(graph, view)?,
+                Stage::Output => {
+                    let mut scoped = graph.scope("PostProcess");
+                    for feature in post::POST_FEATURES {
+                        feature.add_passes(&mut scoped, view)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -118,24 +169,8 @@ impl Recipe {
         let post_enabled = view.prepared.post.is_some();
         // Let each feature declare its own transient resources into `scene` (e.g. ScreenAO,
         // OpaqueSnapshot, or extension targets) before publishing `SceneTextures` to Blackboard.
-        self.visit(extras, post_enabled, |group, _| {
-            for feature in group {
-                feature.prepare(graph, view, &mut scene)?;
-            }
-            Ok(())
-        })?;
+        self.prepare_stages(self.stages, extras, post_enabled, graph, view, &mut scene)?;
         graph.blackboard_mut().insert(scene);
-        self.visit(extras, post_enabled, |group, scope| {
-            let mut register = |g: &mut RenderGraph<'_, PipelineExecEnv<'_>>| {
-                for feature in group {
-                    feature.add_passes(g, view)?;
-                }
-                Ok(())
-            };
-            match scope {
-                Some(name) => graph.with_scope(name, register),
-                None => register(graph),
-            }
-        })
+        self.add_stage_passes(self.stages, extras, post_enabled, graph, view)
     }
 }

@@ -39,12 +39,14 @@ impl Builder<'_> {
 
     fn add(
         &mut self,
+        pass_name: Name,
         role: Name,
         dst: PostSlot,
         size: Size,
         inputs: &[(Name, PostSlot)],
     ) -> &mut Step {
         self.plan.steps.push(Step {
+            pass_name,
             role,
             dst,
             size,
@@ -107,9 +109,8 @@ macro_rules! post_chain {
                 let Some(post) = view.prepared.post.as_mut() else { return Ok(()) };
                 let range = post.plan.ranges.$field.clone();
                 if range.is_empty() { return Ok(()) }
-                graph.with_scope($label, |g| {
-                    schedule_feature(g, view.shaders, post, range)
-                })
+                let mut scoped = graph.scope($label);
+                schedule_feature(&mut scoped, view.shaders, post, range)
             }
         }
     };
@@ -170,7 +171,8 @@ impl RenderFeature for PostPreAoFeature {
         if range.is_empty() {
             return Ok(());
         }
-        graph.with_scope("PostAO", |g| schedule_feature(g, view.shaders, post, range))
+        let mut scoped = graph.scope("PostAO");
+        schedule_feature(&mut scoped, view.shaders, post, range)
     }
 }
 
@@ -185,8 +187,9 @@ impl PostPreAoFeature {
         } else {
             half(b.size)
         };
-        b.add("post_ao", PostSlot::Visibility, size, &[DEPTH]);
+        b.add("PostAO", "post_ao", PostSlot::Visibility, size, &[DEPTH]);
         b.add(
+            "PostAODenoise",
             "post_denoise",
             PostSlot::ScreenAo,
             b.size,
@@ -204,6 +207,7 @@ impl FogFeature {
         }
         b.depth();
         b.add(
+            "FogScatter",
             "post_scatter",
             PostSlot::Scatter,
             half(b.size),
@@ -213,6 +217,7 @@ impl FogFeature {
         let dust = s.dust_intensity > 0. && s.fog_sun > 0.;
         b.plan.dust = dust;
         let step = b.add(
+            "FogComposite",
             "post_fog",
             PostSlot::Fog,
             b.size,
@@ -234,6 +239,7 @@ impl TemporalFeature {
         }
         b.velocity();
         b.add(
+            "TemporalAA",
             "post_taa",
             PostSlot::Taa,
             b.size,
@@ -249,8 +255,15 @@ impl AutoExposureFeature {
         if b.settings.exposure_mode != ExposureMode::Auto {
             return;
         }
-        b.add("post_histogram", PostSlot::Bins, [64, 1], &[("src", b.src)]);
         b.add(
+            "ExposureHistogram",
+            "post_histogram",
+            PostSlot::Bins,
+            [64, 1],
+            &[("src", b.src)],
+        );
+        b.add(
+            "ExposureAdapt",
             "post_adapt",
             PostSlot::Adapt,
             [1, 1],
@@ -267,18 +280,21 @@ impl DepthOfFieldFeature {
         }
         b.depth();
         b.add(
+            "DofLens",
             "post_lens",
             PostSlot::Lens,
             half(b.size),
             &[("src", b.src), DEPTH],
         );
         b.add(
+            "DofBokeh",
             "post_bokeh",
             PostSlot::Bokeh,
             half(b.size),
             &[("src", PostSlot::Lens)],
         );
         b.add(
+            "DofComposite",
             "post_dof",
             PostSlot::Focused,
             b.size,
@@ -295,6 +311,7 @@ impl MotionBlurFeature {
         }
         b.velocity();
         b.add(
+            "MotionBlur",
             "post_motion",
             PostSlot::Motion,
             b.size,
@@ -311,26 +328,36 @@ impl BloomFeature {
         }
         let h = half(b.size);
         let q = half(h);
-        b.add("post_bright", PostSlot::Bright, h, &[("src", b.src), GAIN]);
         b.add(
+            "BloomBright",
+            "post_bright",
+            PostSlot::Bright,
+            h,
+            &[("src", b.src), GAIN],
+        );
+        b.add(
+            "BloomDownQuarter",
             "post_down",
             PostSlot::Quarter,
             q,
             &[("src", PostSlot::Bright)],
         );
         b.add(
+            "BloomDownEighth",
             "post_down",
             PostSlot::Eighth,
             half(q),
             &[("src", PostSlot::Quarter)],
         );
         b.add(
+            "BloomUpQuarter",
             "post_up",
             PostSlot::Up,
             q,
             &[("src", PostSlot::Eighth), ("aux", PostSlot::Quarter)],
         );
         b.add(
+            "BloomUpHalf",
             "post_up",
             PostSlot::Glow,
             h,
@@ -346,12 +373,14 @@ impl LocalExposureFeature {
         }
         let q = half(half(b.size));
         b.add(
+            "LocalExposureMoments",
             "post_moments",
             PostSlot::Moments,
             q,
             &[("src", b.src), GAIN],
         );
         b.add(
+            "LocalExposureGuided",
             "post_guided",
             PostSlot::Guided,
             half(q),
@@ -363,6 +392,7 @@ impl LocalExposureFeature {
 impl ColorFeature {
     fn declare(b: &mut Builder<'_>) {
         b.add(
+            "ColorGrading",
             "post_color",
             PostSlot::Display,
             b.size,
@@ -379,7 +409,13 @@ impl ColorFeature {
 
 impl FinalFeature {
     fn declare(b: &mut Builder<'_>) {
-        b.add("post_final", PostSlot::Output, b.size, &[("src", b.src)])
-            .target = Target::Output;
+        b.add(
+            "PostFinal",
+            "post_final",
+            PostSlot::Output,
+            b.size,
+            &[("src", b.src)],
+        )
+        .target = Target::Output;
     }
 }

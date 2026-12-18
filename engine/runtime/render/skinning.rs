@@ -165,6 +165,7 @@ pub(crate) fn schedule<E>(graph: &mut RenderGraph<'_, E>, jobs: Vec<Dispatch>) {
     if jobs.is_empty() {
         return;
     }
+    let mut scope = graph.scope("Skinning");
     let mut outputs = Vec::new();
     for (i, job) in jobs.into_iter().enumerate() {
         let groups = (job.buffers[0].1 / MeshVertex::STRIDE as u64).div_ceil(64) as u32;
@@ -175,9 +176,9 @@ pub(crate) fn schedule<E>(graph: &mut RenderGraph<'_, E>, jobs: Vec<Dispatch>) {
             } else {
                 State::SHADER_READ_CS
             };
-            handles.push(graph.import_buffer(format!("Skin_{i}_{n}"), buffer, size, state, state));
+            handles.push(scope.import_buffer(format!("Skin_{i}_{n}"), buffer, size, state, state));
         }
-        let mut p = graph.add_compute_pass(format!("Skinning_{i}"));
+        let mut p = scope.add_compute_pass(format!("Skinning_{i}"));
         for &h in &handles[..3] {
             p.read_buffer(h, State::SHADER_READ_CS);
         }
@@ -191,7 +192,7 @@ pub(crate) fn schedule<E>(graph: &mut RenderGraph<'_, E>, jobs: Vec<Dispatch>) {
             Ok(())
         });
     }
-    graph.blackboard_mut().insert(Outputs(outputs));
+    scope.blackboard_mut().insert(Outputs(outputs));
 }
 pub(crate) fn read_vertices<E>(pass: &mut PassBuilder<'_, '_, E>) {
     if let Some(outputs) = pass.blackboard().get::<Outputs>() {

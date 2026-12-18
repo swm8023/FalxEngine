@@ -3,13 +3,37 @@ use crate::render::ExposureMode;
 
 // One opaque object and a glass surface. No moving shadows after the first frame.
 const STEADY_STACK: &[&str] = &[
-    "velocity",
-    "post_ao",
-    "post_denoise",
+    "PrePassVelocity",
+    "PostAO",
+    "PostAODenoise",
     "ForwardOpaque",
     "Skybox",
     "OpaqueSnapshot",
     "Transparent",
+    "FogScatter",
+    "FogComposite",
+    "TemporalAA",
+    "ExposureHistogram",
+    "ExposureAdapt",
+    "DofLens",
+    "DofBokeh",
+    "DofComposite",
+    "MotionBlur",
+    "BloomBright",
+    "BloomDownQuarter",
+    "BloomDownEighth",
+    "BloomUpQuarter",
+    "BloomUpHalf",
+    "LocalExposureMoments",
+    "LocalExposureGuided",
+    "ColorGrading",
+    "PostFinal",
+];
+
+const SHADER_ROLES: &[&str] = &[
+    "velocity",
+    "post_ao",
+    "post_denoise",
     "post_scatter",
     "post_fog",
     "post_taa",
@@ -21,8 +45,6 @@ const STEADY_STACK: &[&str] = &[
     "post_motion",
     "post_bright",
     "post_down",
-    "post_down",
-    "post_up",
     "post_up",
     "post_moments",
     "post_guided",
@@ -32,10 +54,8 @@ const STEADY_STACK: &[&str] = &[
 
 fn stack_library() -> ShaderLibrary {
     let mut lib = test_shader_library();
-    for &role in STEADY_STACK {
-        if !(role == "velocity" || role.starts_with("post_"))
-            || lib.variants.iter().any(|v| v.role == role)
-        {
+    for &role in SHADER_ROLES {
+        if lib.variants.iter().any(|v| v.role == role) {
             continue;
         }
         let mut variant = lib.variants[0].clone();
@@ -129,26 +149,49 @@ fn main_stack_preserves_pass_order_history_and_preview_isolation() {
     };
 
     let first = capture(PipelineKind::MainPbr, &mut frame);
-    assert!(!samples(&first, "post_taa", "OldTaaHistory"));
-    assert!(!samples(&first, "post_adapt", "OldAdaptHistory"));
+    assert!(!samples(&first, "TemporalAA", "OldTaaHistory"));
+    assert!(!samples(&first, "ExposureAdapt", "OldAdaptHistory"));
     let steady = capture(PipelineKind::MainPbr, &mut frame);
     assert_execution(&steady, STEADY_STACK);
+    // Verify Bloom passes have unique names (no duplicate post_down / post_up)
+    let bloom_names: Vec<&str> = steady
+        .passes
+        .iter()
+        .filter(|p| steady.scopes[p.scope_id as usize].name == "Bloom")
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(
+        bloom_names,
+        vec![
+            "BloomBright",
+            "BloomDownQuarter",
+            "BloomDownEighth",
+            "BloomUpQuarter",
+            "BloomUpHalf",
+        ]
+    );
+    // Verify View scope omits raw 64-bit hash
+    assert!(steady.scopes.iter().any(|s| s.name == "OffscreenView_0"));
     for (name, scope_name) in [
-        ("post_ao", "PostAO"),
-        ("post_scatter", "Fog"),
-        ("post_taa", "Temporal"),
-        ("post_histogram", "AutoExposure"),
-        ("post_dof", "DepthOfField"),
-        ("post_motion", "MotionBlur"),
-        ("post_bright", "Bloom"),
-        ("post_guided", "LocalExposure"),
-        ("post_color", "Color"),
-        ("post_final", "Final"),
+        ("PrePassVelocity", "PrePass"),
+        ("PostAO", "PostAO"),
+        ("ForwardOpaque", "Forward"),
+        ("Skybox", "Forward"),
+        ("Transparent", "Forward"),
+        ("FogScatter", "Fog"),
+        ("TemporalAA", "Temporal"),
+        ("ExposureHistogram", "AutoExposure"),
+        ("DofComposite", "DepthOfField"),
+        ("MotionBlur", "MotionBlur"),
+        ("BloomBright", "Bloom"),
+        ("LocalExposureGuided", "LocalExposure"),
+        ("ColorGrading", "Color"),
+        ("PostFinal", "Final"),
     ] {
         let pass = steady.passes.iter().find(|p| p.name == name).unwrap();
         let scope = &steady.scopes[pass.scope_id as usize];
         assert_eq!(scope.name, scope_name);
-        if scope_name != "PostAO" {
+        if !matches!(scope_name, "PrePass" | "PostAO" | "Forward") {
             assert_eq!(
                 steady.scopes[scope.parent.unwrap() as usize].name,
                 "PostProcess"
@@ -157,14 +200,14 @@ fn main_stack_preserves_pass_order_history_and_preview_isolation() {
     }
     assert!(samples(&steady, "ForwardOpaque", "ShadowAtlas"));
     assert!(samples(&steady, "Transparent", "ShadowAtlas"));
-    assert!(samples(&steady, "post_scatter", "ShadowAtlas"));
+    assert!(samples(&steady, "FogScatter", "ShadowAtlas"));
     assert!(samples(&steady, "ForwardOpaque", "ScreenAO"));
     assert!(samples(&steady, "ForwardOpaque", "OldTaaHistory"));
     assert!(samples(&steady, "Transparent", "OpaqueSnapshot"));
-    assert!(samples(&steady, "post_taa", "OldTaaHistory"));
-    assert!(samples(&steady, "post_adapt", "OldAdaptHistory"));
+    assert!(samples(&steady, "TemporalAA", "OldTaaHistory"));
+    assert!(samples(&steady, "ExposureAdapt", "OldAdaptHistory"));
     for input in ["Post_motion", "Post_adapt", "Post_glow", "Post_guided"] {
-        assert!(samples(&steady, "post_color", input), "{input}");
+        assert!(samples(&steady, "ColorGrading", input), "{input}");
     }
 
     let preview = capture(PipelineKind::Preview, &mut frame);
@@ -174,8 +217,8 @@ fn main_stack_preserves_pass_order_history_and_preview_isolation() {
     );
     let resumed = capture(PipelineKind::MainPbr, &mut frame);
     assert_execution(&resumed, STEADY_STACK);
-    assert!(!samples(&resumed, "post_taa", "OldTaaHistory"));
-    assert!(!samples(&resumed, "post_adapt", "OldAdaptHistory"));
+    assert!(!samples(&resumed, "TemporalAA", "OldTaaHistory"));
+    assert!(!samples(&resumed, "ExposureAdapt", "OldAdaptHistory"));
 
     frame.pbr_passes[0].post_process = PostProcessSettings::default();
     let disabled = capture(PipelineKind::MainPbr, &mut frame);
@@ -218,11 +261,11 @@ fn pausing_a_feature_invalidates_only_its_own_history() {
     let manual = draw(true, ExposureMode::Camera);
     assert!(samples(&manual, "ForwardOpaque", "OldTaaHistory"));
     let resumed = draw(true, ExposureMode::Auto);
-    assert!(samples(&resumed, "post_taa", "OldTaaHistory"));
-    assert!(!samples(&resumed, "post_adapt", "OldAdaptHistory"));
+    assert!(samples(&resumed, "TemporalAA", "OldTaaHistory"));
+    assert!(!samples(&resumed, "ExposureAdapt", "OldAdaptHistory"));
     draw(false, ExposureMode::Auto);
     let resumed = draw(true, ExposureMode::Auto);
     assert!(!samples(&resumed, "ForwardOpaque", "OldTaaHistory"));
-    assert!(!samples(&resumed, "post_taa", "OldTaaHistory"));
-    assert!(samples(&resumed, "post_adapt", "OldAdaptHistory"));
+    assert!(!samples(&resumed, "TemporalAA", "OldTaaHistory"));
+    assert!(samples(&resumed, "ExposureAdapt", "OldAdaptHistory"));
 }
