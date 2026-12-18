@@ -101,6 +101,16 @@ public fn map_filter(st:vec2<f32>, code:u32, size:vec2<u32>) -> vec2<f32> {
     return vec2<f32>(select(lod,round(lod),(code&128u)!=0u),select(0.,1.,nearest));
 }
 
+public fn map_filter_grad(ddx:vec2<f32>, ddy:vec2<f32>, code:u32, size:vec2<u32>) -> vec2<f32> {
+    let sz = vec2<f32>(size);
+    let dx = ddx * sz;
+    let dy = ddy * sz;
+    let footprint = max(dot(dx,dx),dot(dy,dy));
+    let nearest = (code & select(16u,32u,footprint>1.)) != 0u;
+    let lod = select(0.5*log2(max(1.,footprint)),0.,(code&64u)!=0u);
+    return vec2<f32>(select(lod,round(lod),(code&128u)!=0u),select(0.,1.,nearest));
+}
+
 fn map_level(tex:texture_2d<f32>, smp:sampler, st:vec2<f32>, code:f32, level:u32, point:bool) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(tex,level));
     let p = wrap_coord(st,code,size);
@@ -111,6 +121,17 @@ fn map_level(tex:texture_2d<f32>, smp:sampler, st:vec2<f32>, code:f32, level:u32
 public fn sample_map(tex:texture_2d<f32>, smp:sampler, st:vec2<f32>, code:f32) -> vec4<f32> {
     if (code==0.) { return textureSample(tex,smp,st); }
     let sampling = map_filter(st,u32(code),textureDimensions(tex));
+    let lod = min(sampling.x,f32(textureNumLevels(tex)-1u));
+    let value = map_level(tex,smp,st,code,u32(lod),sampling.y>0.);
+    if (fract(lod)==0.) { return value; }
+    return mix(value,map_level(tex,smp,st,code,u32(lod)+1u,sampling.y>0.),fract(lod));
+}
+
+public fn sample_map_grad(
+    tex:texture_2d<f32>, smp:sampler, st:vec2<f32>, ddx:vec2<f32>, ddy:vec2<f32>, code:f32
+) -> vec4<f32> {
+    if (code==0.) { return textureSampleGrad(tex,smp,st,ddx,ddy); }
+    let sampling = map_filter_grad(ddx,ddy,u32(code),textureDimensions(tex));
     let lod = min(sampling.x,f32(textureNumLevels(tex)-1u));
     let value = map_level(tex,smp,st,code,u32(lod),sampling.y>0.);
     if (fract(lod)==0.) { return value; }
