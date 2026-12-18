@@ -173,13 +173,19 @@ impl RenderFeature for PrePassFeature {
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
         let depth_target = scene.prepass_depth.unwrap_or(scene.depth);
         let is_velocity = role == "velocity";
+        let pass_name = if is_velocity {
+            "PrePassVelocity"
+        } else {
+            "PrePassDepth"
+        };
+        let mut scope = graph.scope("PrePass");
         let reg = view.create_renderer_list(
-            graph,
-            role,
+            &mut scope,
+            pass_name,
             RendererListFilter::pre_depth(CullViewId::PRIMARY, is_velocity),
         );
 
-        let mut pass = graph.add_raster_pass(role);
+        let mut pass = scope.add_raster_pass(pass_name);
         crate::render::skinning::read_vertices(&mut pass);
         if let Some(vel) = scene.velocity {
             pass.use_color_target(0, vel, AttachmentAccess::WriteClear([0.0; 4]));

@@ -362,8 +362,8 @@ impl RenderFeature for PlanarFeature {
         let capture_views: Vec<_> = view.prepared.planar_captures.views.clone();
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
 
-        graph.with_scope("PlanarCaptures", |g| -> Result<()> {
-            for (idx, (pv, res_data)) in capture_views
+        let mut g = graph.scope("PlanarCaptures");
+        for (idx, (pv, res_data)) in capture_views
                 .into_iter()
                 .zip(capture_resources.into_iter())
                 .enumerate()
@@ -379,7 +379,7 @@ impl RenderFeature for PlanarFeature {
                     && let Some(near_depth_buf) = res_data.near_depth_buf.clone()
                 {
                     let near_reg = view.create_renderer_list(
-                        g,
+                        &mut g,
                         &format!("PlanarDepth_{idx}"),
                         RendererListFilter::planar_depth(near_cull, pv.excluded),
                     );
@@ -388,7 +388,7 @@ impl RenderFeature for PlanarFeature {
                         .zip(res_data.far_depth_buf.clone())
                         .map(|(far_cull, far_buf)| {
                             let reg = view.create_renderer_list(
-                                g,
+                                &mut g,
                                 &format!("PlanarDepthFar_{idx}"),
                                 RendererListFilter::planar_depth(far_cull, pv.excluded),
                             );
@@ -434,7 +434,7 @@ impl RenderFeature for PlanarFeature {
 
                 {
                     let near_reg = view.create_renderer_list(
-                        g,
+                        &mut g,
                         &format!("PlanarOpaque_{idx}"),
                         RendererListFilter::planar_opaque(near_cull, pv.excluded, clip_depth),
                     );
@@ -443,7 +443,7 @@ impl RenderFeature for PlanarFeature {
                         .zip(res_data.far_view_buf.clone())
                         .map(|(far_cull, far_buf)| {
                             let reg = view.create_renderer_list(
-                                g,
+                                &mut g,
                                 &format!("PlanarOpaqueFar_{idx}"),
                                 RendererListFilter::planar_opaque(far_cull, pv.excluded, clip_depth),
                             );
@@ -506,14 +506,14 @@ impl RenderFeature for PlanarFeature {
                         .zip(res_data.far_view_buf.clone())
                         .map(|(far_cull, far_buf)| {
                             let reg = view.create_renderer_list(
-                                g,
+                                &mut g,
                                 &format!("PlanarTransparentFar_{idx}"),
                                 RendererListFilter::planar_transparent(far_cull, pv.excluded),
                             );
                             (reg.handle, far_buf)
                         });
                     let near_reg = view.create_renderer_list(
-                        g,
+                        &mut g,
                         &format!("PlanarTransparent_{idx}"),
                         RendererListFilter::planar_transparent(near_cull, pv.excluded),
                     );
@@ -571,7 +571,6 @@ impl RenderFeature for PlanarFeature {
                 }
             }
             Ok(())
-        })
     }
 }
 

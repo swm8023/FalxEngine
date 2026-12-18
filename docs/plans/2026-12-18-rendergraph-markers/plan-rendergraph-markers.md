@@ -61,11 +61,11 @@
 
 **Acceptance:** View scopes use readable short names without 64-bit `view_key` hashes (e.g., `MainView` for sole present view, `View_0`/`OffscreenView_1` for multi/offscreen views); built-in stages (`Skinning`, `Shadow`, `PrePass`, `PostAO`, `PlanarCaptures`, `Forward`, `PostProcess -> Fog/Temporal/AutoExposure/DepthOfField/MotionBlur/Bloom/LocalExposure/Color/Final`, `ToneMap`) have clean `RgScope`/`with_scope` hierarchy; post-processing `Step` decouples shader `role` from unique PascalCase `pass_name` (e.g. `BloomBright`, `BloomDownQuarter`, `BloomDownEighth`, `BloomUpQuarter`, `BloomUpHalf`, `PostAO`, `PostAODenoise`, `PrePassDepth`, `PrePassVelocity`, etc.).
 
-- [ ] **Step 1:** Run baseline pipeline tests `cargo test -p falx-runtime render::pipeline` and `cargo test -p falx-runtime render::features::post` to confirm current behavior.
-- [ ] **Step 2:** Update view scope naming in `pipeline.rs`, add `RgScope` grouping in `skinning.rs`, `shadow.rs`, `forward.rs`, `planar.rs`, `effects.rs`, and decouple `Step.pass_name` from `Step.role` in `post.rs` / `effects.rs` (and `PrePassFeature` pass name in `forward.rs`) so all built-in passes have unique PascalCase names while shader variant lookup continues using `role`.
-- [ ] **Step 3:** Update `pipeline.rs` and `post_stack.rs` assertions to verify the new clean view scope names (no raw u64 hash), clean hierarchical scopes, and unique Bloom/Post/PrePass pass names.
-- [ ] **Step 4:** Run `cargo test -p falx-runtime render::pipeline` and `cargo test -p falx-runtime --features profiler render::pipeline` to verify GREEN.
-- [ ] **Step 5:** Checkpoint Task 3 via `git-workflow checkpoint`.
+- [x] **Step 1:** Run baseline pipeline tests `cargo test -p falx-runtime render::pipeline` and `cargo test -p falx-runtime render::features::post` to confirm current behavior.
+- [x] **Step 2:** Update view scope naming in `pipeline.rs`, add `RgScope` grouping in `skinning.rs`, `shadow.rs`, `forward.rs`, `planar.rs`, `effects.rs`, and decouple `Step.pass_name` from `Step.role` in `post.rs` / `effects.rs` (and `PrePassFeature` pass name in `forward.rs`) so all built-in passes have unique PascalCase names while shader variant lookup continues using `role`.
+- [x] **Step 3:** Update `pipeline.rs` and `post_stack.rs` assertions to verify the new clean view scope names (no raw u64 hash), clean hierarchical scopes, and unique Bloom/Post/PrePass pass names.
+- [x] **Step 4:** Run `cargo test -p falx-runtime render::pipeline` and `cargo test -p falx-runtime --features profiler render::pipeline` to verify GREEN.
+- [x] **Step 5:** Checkpoint Task 3 via `git-workflow checkpoint`.
 
 ### Task 4: Frontend GPU Scope Hierarchy Derivation & Timeline Rendering
 

@@ -230,7 +230,7 @@ fn render_graph_pool_aliases_post_targets_safely_across_feature_combinations() {
                     .extract_history(dst, adapt_slot, ResourceStateFlags::SHADER_READ_PS)
                     .unwrap();
             }
-            let mut p = graph.add_raster_pass(step.role);
+            let mut p = graph.add_raster_pass(step.pass_name);
             for &(_, input) in &step.inputs {
                 if let Some(&h) = map.get(&input) {
                     let _ = p.read_texture(h, ResourceStateFlags::SHADER_READ_PS);

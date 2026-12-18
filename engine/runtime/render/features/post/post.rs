@@ -110,6 +110,7 @@ impl PostSlot {
 
 #[derive(Clone, Debug)]
 pub struct Step {
+    pub pass_name: Name,
     pub role: Name,
     pub dst: PostSlot,
     pub size: Size,
@@ -450,7 +451,7 @@ fn schedule_post_step<'g, 'e>(
     dust_key: Option<PipelineKey>,
 ) -> Result<()> {
     let pipe_key = post_key(shaders, step.role, dst_format, false)?;
-    let mut pass = graph.add_raster_pass(step.role);
+    let mut pass = graph.add_raster_pass(step.pass_name);
     let mut resolved_inputs = Vec::with_capacity(step.inputs.len());
     for &(binding_name, logical_input) in &step.inputs {
         if let Some(&handle) = handles.get(&logical_input) {

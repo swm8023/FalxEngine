@@ -282,19 +282,21 @@ impl RenderFeature for ShadowFeature {
         if update.tiles.is_empty() {
             view.prepared.shadow_had_draws = false;
             if update.fresh || update.had_draws {
-                let mut pass = graph.add_raster_pass("ShadowMap");
+                let mut scope = graph.scope("Shadow");
+                let mut pass = scope.add_raster_pass("ShadowMap");
                 pass.use_depth_stencil(scene.shadow_atlas, AttachmentAccess::WriteClear(1.0));
                 pass.execute(|_| Ok(()));
             }
             return Ok(());
         }
 
+        let mut scope = graph.scope("Shadow");
         let mut registered = Vec::with_capacity(update.tiles.len());
         let mut any_draws = false;
         for (idx, tile) in update.tiles.iter().enumerate() {
             if let Some(cull_id) = tile.cull_view_id {
                 let reg = view.create_renderer_list(
-                    graph,
+                    &mut scope,
                     &format!("ShadowTile_{idx}"),
                     RendererListFilter::shadow(cull_id),
                 );
@@ -312,7 +314,7 @@ impl RenderFeature for ShadowFeature {
             RendererListCullPolicy::CullPassIfEmpty
         };
 
-        let mut pass = graph.add_raster_pass("ShadowMap");
+        let mut pass = scope.add_raster_pass("ShadowMap");
         crate::render::skinning::read_vertices(&mut pass);
         pass.use_depth_stencil(scene.shadow_atlas, AttachmentAccess::WriteClear(1.0));
         let mut tile_tokens = Vec::with_capacity(registered.len());

@@ -17,11 +17,16 @@ impl PreviewPipeline {
         kind: PipelineKind::Preview,
         stages: &[
             Builtin(&ShadowFeature),
-            Builtin(&ForwardOpaqueFeature),
-            Builtin(&SkyboxFeature),
-            Extensions(AfterOpaque),
-            Builtin(&OpaqueSnapshotFeature),
-            Builtin(&TransparentFeature),
+            Scoped(
+                "Forward",
+                &[
+                    Builtin(&ForwardOpaqueFeature),
+                    Builtin(&SkyboxFeature),
+                    Extensions(AfterOpaque),
+                    Builtin(&OpaqueSnapshotFeature),
+                    Builtin(&TransparentFeature),
+                ],
+            ),
             Extensions(BeforePost),
             Output,
             Extensions(AfterOutput),

@@ -302,6 +302,11 @@ impl PbrRenderer {
         let run_result: Result<(gpu::SubmissionId, usize, usize, usize)> = (|| {
             let mut graph = self.rg_cache.begin_frame::<PipelineExecEnv<'_>>();
             graph.blackboard_mut().insert(frame_globals.clone());
+            let present_count = frame
+                .pbr_passes
+                .iter()
+                .filter(|p| p.target.kind == TargetKind::Present)
+                .count();
 
             for (view_idx, (pass, queued)) in
                 frame.pbr_passes.iter().zip(features.views).enumerate()
@@ -341,7 +346,11 @@ impl PbrRenderer {
                     queued.casters,
                     &mut frame_slot.resources,
                 )?;
-                let scope_name = format!("View_{view_idx}_{}", pass.view_key);
+                let scope_name = match pass.target.kind {
+                    TargetKind::Present if present_count == 1 => "MainView".to_owned(),
+                    TargetKind::Present => format!("MainView_{view_idx}"),
+                    TargetKind::Texture => format!("OffscreenView_{view_idx}"),
+                };
                 graph.with_scope(scope_name, |g| -> Result<()> {
                     crate::render::skinning::schedule(g, queued.skinning);
                     let shadow_atlas = atlas.import(g);
@@ -1154,8 +1163,8 @@ mod tests {
                 .unwrap()
         );
         let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
-        assert!(snap.scopes.iter().any(|s| s.name == "View_0_10"));
-        assert!(snap.scopes.iter().any(|s| s.name == "View_1_20"));
+        assert!(snap.scopes.iter().any(|s| s.name == "OffscreenView_0"));
+        assert!(snap.scopes.iter().any(|s| s.name == "OffscreenView_1"));
         let normal_rp_count = renderer.last_render_pass_group_count();
         assert_eq!(normal_rp_count, 4);
         assert!(renderer.output(TargetId(1)).is_some());
