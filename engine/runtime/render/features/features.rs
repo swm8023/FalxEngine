@@ -151,7 +151,7 @@ impl PipelineExecEnv<'_> {
         let Some(list) = self.frame_lists.system.compiled(list_id) else {
             return Ok(0);
         };
-        IndexedDrawSubmitter.submit_with_pass_groups(rp, list, pass_groups)
+        IndexedDrawSubmitter.submit_with_group0(rp, list, pass_groups.first())
     }
 }
 

@@ -11,25 +11,35 @@ pub mod parallel;
 pub mod registry;
 pub mod slab;
 pub mod sort;
+pub mod storage;
 
 pub use cull::{
     COARSE_CULL_OBJECT_THRESHOLD, COARSE_CULL_VIEW_THRESHOLD, CoarseCuller, CullFrustum,
     CullObjectMeta, CullResult, CullViewDesc, CullViewId, CullViewKind, ObjectClip, ViewCull,
 };
 pub use draw::{
-    CompiledRendererList, DrawGeometry, DrawItem, DrawPayload, DrawSubmitter, IndexedDrawSubmitter,
+    CompiledRendererList, DrawBindingMode, DrawGeometry, DrawItem, DrawPayload, DrawSubmitter,
+    IndexedDrawSubmitter,
 };
 pub use filter::{
     FilterObjectMeta, FilterSubmeshMeta, MatchedDrawList, MatchedDrawRef, PassTag,
     RenderQueueRange, RendererListFilter, SortMode, filter_visible_draws,
 };
 pub use parallel::ParallelRunner;
-pub use registry::{PARALLEL_LIST_BUILD_THRESHOLD, RegisteredRendererList, RendererListSystem};
+pub use registry::{
+    PARALLEL_DRAW_BUILD_THRESHOLD, PARALLEL_LIST_BUILD_THRESHOLD, RegisteredRendererList,
+    RendererListSystem,
+};
 pub use slab::{
     OBJECT_UNIFORM_BYTES, ObjectBindGroupCache, ObjectUniformData, ObjectUniformSlab,
     align_object_stride,
 };
 pub use sort::{SortContext, SortKey, SortKeyInput};
+pub use storage::{
+    DEFAULT_OBJECT_RETIRE_IDLE_FRAMES, DRAW_INSTANCE_BYTES, DRAW_INSTANCE_VERTEX_ATTRS,
+    DRAW_INSTANCE_VERTEX_LAYOUT, DrawInstance, DrawInstanceBuffer, ObjectStorageBindGroupCache,
+    ObjectStorageKey, PersistentObjectStorage,
+};
 
 #[cfg(test)]
 mod tests {
@@ -194,7 +204,8 @@ mod tests {
             );
         }
 
-        // 2. IMR without reuse_depth: nearer depth bucket precedes farther even with higher PSO id.
+        // 2. IMR without reuse_depth: PSO strictly precedes 6-bit logarithmic near-to-far depth,
+        //    and within the same PSO nearer objects sort before farther objects with finer near precision.
         let near_pso9 = SortKeyInput {
             view_depth: 5.0,
             pipeline_id: 9,
@@ -210,7 +221,51 @@ mod tests {
             reuse_depth: false,
             mode: SortMode::PlatformOpaque,
         };
-        assert!(SortKey::encode(imr_no_prepass, near_pso9) < SortKey::encode(imr_no_prepass, far_pso1));
+        assert!(
+            SortKey::encode(imr_no_prepass, far_pso1) < SortKey::encode(imr_no_prepass, near_pso9),
+            "IMR !reuse_depth must prioritize PSO batching over depth buckets"
+        );
+        let pso1_very_near = SortKeyInput {
+            view_depth: 0.25,
+            pipeline_id: 1,
+            material_id: 99,
+            ..base
+        };
+        let pso1_near = SortKeyInput {
+            view_depth: 0.5,
+            pipeline_id: 1,
+            material_id: 1,
+            ..base
+        };
+        let pso1_mid = SortKeyInput {
+            view_depth: 8.0,
+            pipeline_id: 1,
+            material_id: 1,
+            ..base
+        };
+        assert!(
+            SortKey::encode(imr_no_prepass, pso1_very_near)
+                < SortKey::encode(imr_no_prepass, pso1_near),
+            "6-bit logarithmic depth must distinguish near-field depths (0.25 vs 0.5) inside same PSO"
+        );
+        assert!(
+            SortKey::encode(imr_no_prepass, pso1_near)
+                < SortKey::encode(imr_no_prepass, pso1_mid)
+        );
+        assert!(
+            SortKey::encode(imr_no_prepass, pso1_mid)
+                < SortKey::encode(imr_no_prepass, far_pso1)
+        );
+        // Same PSO-first + 6-bit log depth applies to IMR DepthPrePass and Shadow too.
+        for mode in [SortMode::DepthPrePass, SortMode::Shadow] {
+            let ctx = SortContext {
+                is_tile_based: false,
+                reuse_depth: false,
+                mode,
+            };
+            assert!(SortKey::encode(ctx, far_pso1) < SortKey::encode(ctx, near_pso9));
+            assert!(SortKey::encode(ctx, pso1_near) < SortKey::encode(ctx, far_pso1));
+        }
 
         // 3. IMR with reuse_depth == true AND TBDR: lower PSO id precedes regardless of depth.
         for ctx in [
@@ -549,14 +604,14 @@ mod tests {
             pipelines: vec![pso],
             material_groups: vec![mat_group],
             object_groups: vec![obj_group],
+            draw_instances: None,
             payload: DrawPayload::Indexed(vec![
                 DrawItem {
                     sort_key: 1,
                     pipeline_idx: 0,
-                    pass_group_idx: 0,
                     material_group_idx: Some(0),
                     object_group_idx: 0,
-                    object_offset: 0,
+                    binding_mode: DrawBindingMode::LegacyUniform { object_offset: 0 },
                     geometry: DrawGeometry::IndexedMesh {
                         vertex_buffer: vb.clone(),
                         vertex_bytes: 128,
@@ -570,10 +625,9 @@ mod tests {
                 DrawItem {
                     sort_key: 2,
                     pipeline_idx: 0,
-                    pass_group_idx: 0,
                     material_group_idx: Some(0),
                     object_group_idx: 0,
-                    object_offset: 512,
+                    binding_mode: DrawBindingMode::LegacyUniform { object_offset: 512 },
                     geometry: DrawGeometry::IndexedMesh {
                         vertex_buffer: vb,
                         vertex_bytes: 128,
@@ -616,5 +670,319 @@ mod tests {
         assert_eq!(g1_binds, 1, "Group 1 material bind must deduplicate across identical materials");
         assert_eq!(g2_offsets, vec![vec![0], vec![512]]);
         assert_eq!(draws, 2);
+    }
+
+    #[test]
+    fn persistent_object_storage_uploads_only_dirty_contiguous_ranges_grows_and_retires() {
+        let device = FakeDevice::default_wgpu_like();
+        let mut storage = PersistentObjectStorage::new();
+
+        // Frame 1: initial upsert of 10 objects -> single initial upload.
+        storage.begin_frame();
+        let mut slots = Vec::new();
+        for i in 0..10u64 {
+            let mut data = ObjectUniformData::default();
+            data.flags = [i as f32, 1.0, 0.0, 0.0];
+            slots.push(storage.upsert((i + 1, None), &data));
+        }
+        assert_eq!(slots, (0..10u32).collect::<Vec<_>>());
+        device.clear_buffer_uploads();
+        let buf1 = storage.flush(&device).unwrap().expect("storage buffer");
+        assert_eq!(storage.last_flush_upload_calls(), 1);
+        assert_eq!(storage.last_flush_uploaded_bytes(), 10 * OBJECT_UNIFORM_BYTES);
+        assert_eq!(device.buffer_uploads.borrow().len(), 1);
+
+        // Frame 2: identical data -> ZERO uploads!
+        storage.begin_frame();
+        for i in 0..10u64 {
+            let mut data = ObjectUniformData::default();
+            data.flags = [i as f32, 1.0, 0.0, 0.0];
+            let s = storage.upsert((i + 1, None), &data);
+            assert_eq!(s, i as u32);
+        }
+        device.clear_buffer_uploads();
+        let buf2 = storage.flush(&device).unwrap().expect("same buffer");
+        assert!(buf1.same_resource(&buf2));
+        assert_eq!(storage.last_flush_upload_calls(), 0);
+        assert_eq!(storage.last_flush_uploaded_bytes(), 0);
+        assert!(device.buffer_uploads.borrow().is_empty());
+
+        // Frame 3: single dirty object at slot 3 -> 1 upload of 272B at offset 3*272.
+        storage.begin_frame();
+        let mut moved = ObjectUniformData::default();
+        moved.flags = [99.0, 1.0, 0.0, 0.0];
+        assert_eq!(storage.upsert((4, None), &moved), 3);
+        device.clear_buffer_uploads();
+        storage.flush(&device).unwrap();
+        assert_eq!(storage.last_flush_upload_calls(), 1);
+        assert_eq!(storage.last_flush_uploaded_bytes(), OBJECT_UNIFORM_BYTES);
+        assert_eq!(
+            device.buffer_uploads.borrow()[0],
+            (
+                "FalxSceneObjectStorage".into(),
+                (3 * OBJECT_UNIFORM_BYTES) as u64,
+                OBJECT_UNIFORM_BYTES
+            )
+        );
+
+        // Frame 4: two disjoint contiguous runs (1..=3 and 7..=8) -> exactly 2 uploads.
+        storage.begin_frame();
+        for s in [1u64, 2, 3, 7, 8] {
+            let mut d = ObjectUniformData::default();
+            d.flags = [200.0 + s as f32, 1.0, 0.0, 0.0];
+            storage.upsert((s + 1, None), &d);
+        }
+        device.clear_buffer_uploads();
+        storage.flush(&device).unwrap();
+        assert_eq!(storage.last_flush_upload_calls(), 2);
+        let uploads = device.buffer_uploads.borrow();
+        assert_eq!(uploads[0].1, (1 * OBJECT_UNIFORM_BYTES) as u64);
+        assert_eq!(uploads[0].2, 3 * OBJECT_UNIFORM_BYTES);
+        assert_eq!(uploads[1].1, (7 * OBJECT_UNIFORM_BYTES) as u64);
+        assert_eq!(uploads[1].2, 2 * OBJECT_UNIFORM_BYTES);
+        drop(uploads);
+
+        // Frame 5: 2x growth past initial 64 slots -> 128 capacity + new buffer handle.
+        storage.begin_frame();
+        for i in 10..70u64 {
+            let mut d = ObjectUniformData::default();
+            d.flags = [i as f32, 1.0, 0.0, 0.0];
+            storage.upsert((i + 1, None), &d);
+        }
+        let buf_grown = storage.flush(&device).unwrap().expect("grown buffer");
+        assert!(!buf1.same_resource(&buf_grown));
+        assert_eq!(storage.capacity_slots(), 128);
+
+        // Retirement: advance frames and retire unseen slot 0, then verify slot reuse.
+        for _ in 0..5 {
+            storage.begin_frame();
+            for i in 1..70u64 {
+                let mut d = ObjectUniformData::default();
+                d.flags = [i as f32, 1.0, 0.0, 0.0];
+                storage.upsert((i + 1, None), &d);
+            }
+        }
+        let retired = storage.retire_stale(2);
+        assert!(retired >= 1);
+        assert_eq!(storage.slot_of((1, None)), None);
+        let reused = storage.upsert((9999, None), &ObjectUniformData::default());
+        assert_eq!(reused, 0);
+    }
+
+    #[test]
+    fn indexed_draw_submitter_submits_storage_slot1_without_per_draw_group2_rebinds_and_supports_legacy_mix() {
+        let device = FakeDevice::default_wgpu_like();
+        let layout0 = device.bind_group_layout(&[]).unwrap();
+        let layout1_storage = device
+            .bind_group_layout(&[gpu::BindingLayoutEntry::new(
+                0,
+                gpu::ShaderStages::VERTEX | gpu::ShaderStages::FRAGMENT,
+                gpu::BindingKind::Storage { read_only: true },
+            )])
+            .unwrap();
+        let layout2_storage = device
+            .bind_group_layout(&[gpu::BindingLayoutEntry::new(
+                0,
+                gpu::ShaderStages::VERTEX | gpu::ShaderStages::FRAGMENT,
+                gpu::BindingKind::Storage { read_only: true },
+            )])
+            .unwrap();
+        let layout2_legacy = device
+            .bind_group_layout(&[gpu::BindingLayoutEntry::new(
+                0,
+                gpu::ShaderStages::VERTEX | gpu::ShaderStages::FRAGMENT,
+                gpu::BindingKind::Uniform,
+            )
+            .with_dynamic_offset()])
+            .unwrap();
+
+        let stage = gpu::ShaderStage {
+            source: gpu::ShaderSource::Wgsl(""),
+            entry: "vs",
+            constants: &[],
+        };
+        let pso_storage = device
+            .graphics_pipeline(&gpu::GraphicsPipelineDesc {
+                label: "storage_pso",
+                vertex: stage,
+                fragment: None,
+                layout: &[layout0.clone(), layout1_storage.clone(), layout2_storage.clone()],
+                vertex_buffers: &[
+                    gpu::VertexBufferLayout {
+                        stride: 32,
+                        step_mode: gpu::VertexStepMode::Vertex,
+                        attributes: &[gpu::VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: gpu::VertexFormat::Float32x3,
+                        }],
+                    },
+                    DRAW_INSTANCE_VERTEX_LAYOUT,
+                ],
+                topology: gfx::Topology::TriangleList,
+                cull: gfx::CullMode::Back,
+                colors: &[],
+                depth: None,
+                samples: 1,
+            })
+            .unwrap();
+        let pso_legacy = device
+            .graphics_pipeline(&gpu::GraphicsPipelineDesc {
+                label: "legacy_pso",
+                vertex: stage,
+                fragment: None,
+                layout: &[layout0.clone(), layout1_storage.clone(), layout2_legacy.clone()],
+                vertex_buffers: &[],
+                topology: gfx::Topology::TriangleList,
+                cull: gfx::CullMode::Back,
+                colors: &[],
+                depth: None,
+                samples: 1,
+            })
+            .unwrap();
+
+        let g0 = device.bind_group(&layout0, &[]).unwrap();
+        let g1_shared = device.bind_group(&layout1_storage, &[]).unwrap();
+        let g2_storage = device.bind_group(&layout2_storage, &[]).unwrap();
+        let g2_legacy = device.bind_group(&layout2_legacy, &[]).unwrap();
+        let vb = device.buffer(128, gpu::BufferUsage::VERTEX).unwrap();
+        let ib = device.buffer(64, gpu::BufferUsage::INDEX).unwrap();
+
+        let mut inst_buf = DrawInstanceBuffer::default();
+        inst_buf.begin_frame();
+        let s0 = inst_buf
+            .push(DrawInstance {
+                object_index: 10,
+                material_index: 1,
+            })
+            .unwrap();
+        let s1 = inst_buf
+            .push(DrawInstance {
+                object_index: 11,
+                material_index: 2,
+            })
+            .unwrap();
+        let s2 = inst_buf
+            .push(DrawInstance {
+                object_index: 12,
+                material_index: 3,
+            })
+            .unwrap();
+        let draw_instances = inst_buf.flush(&device).unwrap();
+
+        let geom = DrawGeometry::IndexedMesh {
+            vertex_buffer: vb,
+            vertex_bytes: 128,
+            index_buffer: ib,
+            index_bytes: 64,
+            first_index: 0,
+            index_count: 3,
+            base_vertex: 0,
+        };
+        let compiled = CompiledRendererList {
+            pipelines: vec![pso_storage, pso_legacy],
+            material_groups: vec![g1_shared],
+            object_groups: vec![g2_storage, g2_legacy],
+            draw_instances,
+            payload: DrawPayload::Indexed(vec![
+                DrawItem {
+                    sort_key: 1,
+                    pipeline_idx: 0,
+                    material_group_idx: Some(0),
+                    object_group_idx: 0,
+                    binding_mode: DrawBindingMode::Storage { instance_slot: s0 },
+                    geometry: geom.clone(),
+                },
+                DrawItem {
+                    sort_key: 2,
+                    pipeline_idx: 0,
+                    material_group_idx: Some(0),
+                    object_group_idx: 0,
+                    binding_mode: DrawBindingMode::Storage { instance_slot: s1 },
+                    geometry: geom.clone(),
+                },
+                DrawItem {
+                    sort_key: 3,
+                    pipeline_idx: 0,
+                    material_group_idx: Some(0),
+                    object_group_idx: 0,
+                    binding_mode: DrawBindingMode::Storage { instance_slot: s2 },
+                    geometry: geom.clone(),
+                },
+                DrawItem {
+                    sort_key: 4,
+                    pipeline_idx: 1,
+                    material_group_idx: Some(0),
+                    object_group_idx: 1,
+                    binding_mode: DrawBindingMode::LegacyUniform { object_offset: 512 },
+                    geometry: geom,
+                },
+            ]),
+        };
+
+        let mut encoder = device.encoder();
+        {
+            let mut pass = encoder.render_pass(gpu::RenderPassDesc {
+                label: "StorageAndLegacyMix",
+                colors: &[],
+                depth: None,
+            });
+            let count = IndexedDrawSubmitter
+                .submit_with_group0(&mut pass, &compiled, Some(&g0))
+                .unwrap();
+            assert_eq!(count, 4);
+        }
+        device.queue().submit(vec![encoder.finish()]).unwrap();
+        device.validate_last_submission_bind_groups().unwrap();
+
+        let cmds = device.last_submission_commands();
+        let Some(gpu::Command::Render { commands, .. }) = cmds.first() else {
+            panic!("expected render pass");
+        };
+        let mut g0_binds = 0;
+        let mut g1_binds = 0;
+        let mut g2_binds = Vec::new();
+        let mut slot1_binds = 0;
+        let mut instance_ranges = Vec::new();
+        for cmd in commands {
+            match cmd {
+                gpu::RenderCommand::Binding(0, _, _) => g0_binds += 1,
+                gpu::RenderCommand::Binding(1, _, _) => g1_binds += 1,
+                gpu::RenderCommand::Binding(2, _, offs) => g2_binds.push(offs.as_slice().to_vec()),
+                gpu::RenderCommand::VertexBuffer(1, _, _) => slot1_binds += 1,
+                gpu::RenderCommand::DrawIndexed(_, _, inst) => instance_ranges.push(inst.clone()),
+                _ => {}
+            }
+        }
+        assert_eq!(g0_binds, 1, "@group(0) must bind strictly once");
+        assert_eq!(slot1_binds, 1, "Vertex Slot 1 DrawInstanceBuffer must bind strictly once");
+        assert_eq!(g1_binds, 1, "shared @group(1) must bind strictly once");
+        // First 3 storage draws share 1 @group(2) bind with empty offsets; 4th legacy draw switches to [512].
+        assert_eq!(g2_binds, vec![Vec::<u32>::new(), vec![512]]);
+        assert_eq!(instance_ranges, vec![0..1, 1..2, 2..3, 0..1]);
+    }
+
+    #[test]
+    fn parallel_runner_reuses_persistent_pool_deterministically_across_multiple_batches() {
+        let runner = ParallelRunner::with_max_threads(4);
+        let input: Vec<u32> = (0..1024).collect();
+        let mut seen_threads = std::collections::HashSet::new();
+        for round in 0..8u32 {
+            let out = runner.map_indexed(&input, 64, |idx, &val| {
+                (idx as u32, val * 3 + round, std::thread::current().id())
+            });
+            assert_eq!(out.len(), input.len());
+            for (i, &(idx, res, tid)) in out.iter().enumerate() {
+                assert_eq!(idx as usize, i);
+                assert_eq!(res, (i as u32) * 3 + round);
+                seen_threads.insert(tid);
+            }
+        }
+        // Persistent worker pool must reuse its <= 4 threads across all 8 rounds (never spawning 8 * 4 = 32!).
+        assert!(
+            seen_threads.len() <= 4,
+            "persistent worker pool should reuse <= 4 threads, saw {}",
+            seen_threads.len()
+        );
     }
 }

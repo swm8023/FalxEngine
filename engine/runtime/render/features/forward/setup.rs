@@ -5,10 +5,11 @@ use super::queue::MaterialSummary;
 use super::*;
 use crate::render::graph::{RenderGraph, RgResolvedResources};
 use crate::render::scene_draw::{
-    CompiledRendererList, CullFrustum, CullObjectMeta, CullViewKind, DrawGeometry, DrawItem,
-    DrawPayload, FilterObjectMeta, FilterSubmeshMeta, MatchedDrawList, ObjectUniformData,
-    ParallelRunner, PassTag, RegisteredRendererList, RendererListFilter, RendererListSystem,
-    SortContext, SortKey, SortKeyInput, SortMode, ViewCull, filter_visible_draws,
+    CompiledRendererList, CullFrustum, CullObjectMeta, CullViewKind, DrawBindingMode, DrawGeometry,
+    DrawItem, DrawPayload, FilterObjectMeta, FilterSubmeshMeta, MatchedDrawList,
+    ObjectUniformData, ParallelRunner, PassTag, RegisteredRendererList, RendererListFilter,
+    RendererListSystem, SortContext, SortKey, SortKeyInput, SortMode, ViewCull,
+    filter_visible_draws,
 };
 use crate::scene::AssetStore;
 use std::collections::HashMap;
@@ -1059,13 +1060,13 @@ impl FrameRendererLists {
                         },
                     );
 
+                    let _ = pass_group_idx;
                     items.push(DrawItem {
                         sort_key: sort_key.0,
                         pipeline_idx,
-                        pass_group_idx,
                         material_group_idx,
                         object_group_idx,
-                        object_offset,
+                        binding_mode: DrawBindingMode::LegacyUniform { object_offset },
                         geometry: DrawGeometry::IndexedMesh {
                             vertex_buffer: rec.mesh.vertex_buffer.clone(),
                             vertex_bytes: rec.mesh.vertex_bytes,
@@ -1086,6 +1087,7 @@ impl FrameRendererLists {
                     pipelines: out_pipelines,
                     material_groups: out_mat_groups,
                     object_groups: out_obj_groups,
+                    draw_instances: None,
                     payload: DrawPayload::Indexed(items),
                 })
             },

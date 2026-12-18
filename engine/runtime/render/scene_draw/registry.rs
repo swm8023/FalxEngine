@@ -7,7 +7,11 @@ use super::parallel::{ParallelRunner, ParallelSync};
 use crate::foundation::Result;
 use crate::render::graph::{RenderGraph, RendererListTag, RgHandle};
 
-/// Minimum number of alive lists before `build_alive_lists` fans out across native threads.
+/// Minimum total matched draws across alive lists before `build_alive_lists` fans out
+/// across the persistent native worker pool.
+pub const PARALLEL_DRAW_BUILD_THRESHOLD: usize = 512;
+
+/// Minimum number of alive lists required alongside `PARALLEL_DRAW_BUILD_THRESHOLD`.
 pub const PARALLEL_LIST_BUILD_THRESHOLD: usize = 2;
 
 /// Setup-phase registration result returned to built-in features and `FeatureExtensions`.
@@ -93,8 +97,9 @@ impl RendererListSystem {
         objects
     }
 
-    /// Builds `CompiledRendererList` strictly for `alive_list_ids`, parallelized across lists on
-    /// native platforms when `alive_list_ids.len() >= PARALLEL_LIST_BUILD_THRESHOLD`.
+    /// Builds `CompiledRendererList` strictly for `alive_list_ids`, parallelized across the
+    /// persistent native worker pool only when `alive_list_ids.len() >= PARALLEL_LIST_BUILD_THRESHOLD`
+    /// and total matched draws `>= PARALLEL_DRAW_BUILD_THRESHOLD`.
     pub fn build_alive_lists<F>(
         &mut self,
         runner: &ParallelRunner,
@@ -108,9 +113,19 @@ impl RendererListSystem {
         if alive_list_ids.is_empty() {
             return Ok(());
         }
+        let total_draws: usize = alive_list_ids
+            .iter()
+            .filter_map(|&id| self.entries.get(id as usize).and_then(Option::as_ref))
+            .map(|entry| entry.matched.len())
+            .sum();
+        let threshold = if total_draws >= PARALLEL_DRAW_BUILD_THRESHOLD {
+            PARALLEL_LIST_BUILD_THRESHOLD
+        } else {
+            usize::MAX
+        };
         let entries_ref = &self.entries;
         let built: Vec<(u16, Option<Result<CompiledRendererList>>)> =
-            runner.map_indexed(alive_list_ids, PARALLEL_LIST_BUILD_THRESHOLD, |_, &id| {
+            runner.map_indexed(alive_list_ids, threshold, |_, &id| {
                 let res = entries_ref
                     .get(id as usize)
                     .and_then(Option::as_ref)
@@ -129,6 +144,13 @@ impl RendererListSystem {
             }
         }
         Ok(())
+    }
+
+    pub fn compiled_mut(&mut self, list_id: u16) -> Option<&mut CompiledRendererList> {
+        self.entries
+            .get_mut(list_id as usize)
+            .and_then(Option::as_mut)
+            .and_then(|e| e.compiled.as_mut())
     }
 
     pub fn compiled(&self, list_id: u16) -> Option<&CompiledRendererList> {
