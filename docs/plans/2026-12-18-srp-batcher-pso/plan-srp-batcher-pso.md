@@ -25,10 +25,10 @@
 
 **Acceptance:** `gpu::VertexBufferLayout` supports `VertexStepMode::{Vertex, Instance}` and `VertexFormat::{Uint32, Uint32x2}`, `RenderState` deduplicates vertex slots 0 and 1, `RenderCommand::Binding` stores dynamic offsets inline without `Vec` heap allocation, and both `WgpuDevice` and `FakeDevice` cache/share `PipelineLayout` per `BindGroupLayout` slice.
 
-- [ ] **Step 1:** Add failing unit tests in `engine/runtime/rhi/api/gpu.rs` and `engine/runtime/render/graph/tests.rs` asserting Slot 0/1 vertex buffer deduplication, `InlineDynamicOffsets` behavior, and `FakeDevice` `BindGroupLayout` + `PipelineLayout` sharing across two pipelines with identical layouts. Run `cargo test -p falx-runtime --lib` and confirm failure.
-- [ ] **Step 2:** Implement `VertexStepMode`, `VertexFormat::{Uint32, Uint32x2}`, `InlineDynamicOffsets`, dual-slot `vertex_buffers: [Option<usize>; 2]` dedup in `engine/runtime/rhi/api/gpu.rs`; wire `step_mode`, new formats, and `Cache::pipeline_layouts` in `engine/runtime/rhi/wgpu/gpu_device.rs`; mirror `BindGroupLayout`/`PipelineLayout` caching and layout counters in `FakeDevice` (`engine/runtime/render/graph/tests.rs`); update existing `VertexBufferLayout` construction sites.
-- [ ] **Step 3:** Run `cargo test -p falx-runtime --lib` and verify all RHI and graph tests pass with zero warnings.
-- [ ] **Step 4:** Git checkpoint via `git-workflow` staging only Task 1 files + updated plan checkboxes; record commit hash and subject.
+- [x] **Step 1:** Add failing unit tests in `engine/runtime/rhi/api/gpu.rs` and `engine/runtime/render/graph/tests.rs` asserting Slot 0/1 vertex buffer deduplication, `InlineDynamicOffsets` behavior, and `FakeDevice` `BindGroupLayout` + `PipelineLayout` sharing across two pipelines with identical layouts. Run `cargo test -p falx-runtime --lib` and confirm failure.
+- [x] **Step 2:** Implement `VertexStepMode`, `VertexFormat::{Uint32, Uint32x2}`, `InlineDynamicOffsets`, dual-slot `vertex_buffers: [Option<usize>; 2]` dedup in `engine/runtime/rhi/api/gpu.rs`; wire `step_mode`, new formats, and `Cache::pipeline_layouts` in `engine/runtime/rhi/wgpu/gpu_device.rs`; mirror `BindGroupLayout`/`PipelineLayout` caching and layout counters in `FakeDevice` (`engine/runtime/render/graph/tests.rs`); update existing `VertexBufferLayout` construction sites.
+- [x] **Step 3:** Run `cargo test -p falx-runtime --lib` and verify all RHI and graph tests pass with zero warnings.
+- [x] **Step 4:** Git checkpoint via `git-workflow` staging only Task 1 files + updated plan checkboxes; record commit hash and subject.
 
 ---
 

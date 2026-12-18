@@ -224,6 +224,15 @@ pub enum VertexFormat {
     Float32x2,
     Float32x3,
     Float32x4,
+    Uint32,
+    Uint32x2,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VertexStepMode {
+    #[default]
+    Vertex,
+    Instance,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -235,6 +244,7 @@ pub struct VertexAttribute {
 
 pub struct VertexBufferLayout<'a> {
     pub stride: u64,
+    pub step_mode: VertexStepMode,
     pub attributes: &'a [VertexAttribute],
 }
 
@@ -326,6 +336,50 @@ pub struct RecordedDepth {
     pub ops: Option<(LoadOp<f32>, StoreOp)>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct InlineDynamicOffsets {
+    offsets: [u32; Self::MAX_LEN],
+    len: u8,
+}
+
+impl InlineDynamicOffsets {
+    pub const MAX_LEN: usize = 4;
+
+    pub const fn empty() -> Self {
+        Self {
+            offsets: [0; Self::MAX_LEN],
+            len: 0,
+        }
+    }
+
+    pub fn from_slice(slice: &[u32]) -> Self {
+        assert!(
+            slice.len() <= Self::MAX_LEN,
+            "at most {} dynamic offsets supported per bind group, got {}",
+            Self::MAX_LEN,
+            slice.len()
+        );
+        let mut offsets = [0u32; Self::MAX_LEN];
+        offsets[..slice.len()].copy_from_slice(slice);
+        Self {
+            offsets,
+            len: slice.len() as u8,
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u32] {
+        &self.offsets[..self.len as usize]
+    }
+
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 #[doc(hidden)]
 pub enum RenderCommand {
     #[cfg(feature = "profiler")]
@@ -333,7 +387,7 @@ pub enum RenderCommand {
     #[cfg(feature = "profiler")]
     EndGroup,
     Pipeline(GraphicsPipeline),
-    Binding(u32, Bindings, Vec<u32>),
+    Binding(u32, Bindings, InlineDynamicOffsets),
     VertexBuffer(u32, Buffer, Range<u64>),
     IndexBuffer(Buffer, Range<u64>, IndexFormat),
     Viewport([u32; 4]),
@@ -561,7 +615,7 @@ impl CommandEncoder {
 struct RenderState {
     pipeline: Option<usize>,
     bind_groups: [Option<usize>; 4],
-    vertex0: Option<usize>,
+    vertex_buffers: [Option<usize>; 2],
     index: Option<usize>,
 }
 
@@ -614,20 +668,20 @@ impl RenderPass<'_> {
         self.0.push(RenderCommand::Binding(
             index,
             bindings.clone(),
-            dynamic_offsets.to_vec(),
+            InlineDynamicOffsets::from_slice(dynamic_offsets),
         ));
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Buffer, bytes: Range<u64>) {
-        if slot == 0 {
-            if let Some(i) = self.1.vertex0
+        if let Some(cached) = self.1.vertex_buffers.get_mut(slot as usize) {
+            if let Some(i) = *cached
                 && let RenderCommand::VertexBuffer(_, old, range) = &self.0[i]
                 && *range == bytes
                 && old.same_resource(buffer)
             {
                 return;
             }
-            self.1.vertex0 = Some(self.0.len());
+            *cached = Some(self.0.len());
         }
         self.0
             .push(RenderCommand::VertexBuffer(slot, buffer.clone(), bytes));
@@ -1031,6 +1085,86 @@ mod tests {
         let dyn_entry = BindingLayoutEntry::new(0, ShaderStages::VERTEX, BindingKind::Uniform)
             .with_dynamic_offset();
         assert!(dyn_entry.has_dynamic_offset);
+    }
+
+    #[test]
+    fn vertex_slot_0_and_1_deduplicate_independently_and_support_instance_step_mode() {
+        let id = DeviceId::allocate();
+        let mut encoder = CommandEncoder::new(id);
+        let mesh = Buffer::new(id, "mesh");
+        let instances = Buffer::new(id, "instances");
+        let instances_other = Buffer::new(id, "instances_other");
+
+        let attrs = [
+            VertexAttribute {
+                location: 7,
+                offset: 0,
+                format: VertexFormat::Uint32x2,
+            },
+            VertexAttribute {
+                location: 8,
+                offset: 8,
+                format: VertexFormat::Uint32,
+            },
+        ];
+        let instance_layout = VertexBufferLayout {
+            stride: 8,
+            step_mode: VertexStepMode::Instance,
+            attributes: &attrs,
+        };
+        assert_eq!(instance_layout.step_mode, VertexStepMode::Instance);
+
+        {
+            let mut pass = encoder.render_pass(RenderPassDesc {
+                label: "dual_slot",
+                colors: &[],
+                depth: None,
+            });
+            pass.set_vertex_buffer(0, &mesh, 0..64);
+            pass.set_vertex_buffer(1, &instances, 0..32);
+            pass.set_vertex_buffer(0, &mesh, 0..64); // dup slot 0 skipped
+            pass.set_vertex_buffer(1, &instances, 0..32); // dup slot 1 skipped
+            pass.set_vertex_buffer(1, &instances, 0..64); // range changed -> emitted
+            pass.set_vertex_buffer(0, &mesh, 0..64); // slot 0 still unchanged -> skipped
+            pass.set_vertex_buffer(1, &instances_other, 0..64); // buffer changed -> emitted
+        }
+        {
+            let mut pass = encoder.render_pass(RenderPassDesc {
+                label: "reset_pass",
+                colors: &[],
+                depth: None,
+            });
+            pass.set_vertex_buffer(1, &instances_other, 0..64); // reset in new pass -> emitted
+        }
+
+        let commands = encoder.finish().into_commands(id).unwrap();
+        let [
+            Command::Render {
+                commands: first, ..
+            },
+            Command::Render {
+                commands: second, ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected two render passes");
+        };
+        assert_eq!(first.len(), 4);
+        assert_eq!(second.len(), 1);
+    }
+
+    #[test]
+    fn inline_dynamic_offsets_stores_offsets_inline() {
+        let empty = InlineDynamicOffsets::empty();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.as_slice(), &[] as &[u32]);
+
+        let offs = InlineDynamicOffsets::from_slice(&[0, 256, 512]);
+        assert!(!offs.is_empty());
+        assert_eq!(offs.len(), 3);
+        assert_eq!(offs.as_slice(), &[0, 256, 512]);
+        assert!(std::mem::size_of::<InlineDynamicOffsets>() <= 24);
     }
 
     #[cfg(feature = "profiler")]
