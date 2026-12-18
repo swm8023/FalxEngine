@@ -275,15 +275,6 @@ export function bindSceneTools(canvas: HTMLCanvasElement, layer: HTMLCanvasEleme
         gizmo = drawGizmo(ctx, screen, data, selected, t.tool, t.local, t.center, drag?.handle.index ?? handle);
       if (t.axes) drawAxes(ctx, screen);
     }
-    if (fly) {
-      ctx.fillStyle = "#fff";
-      ctx.beginPath();
-      ctx.arc(w / 2, h / 2, 2.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = "#17233888";
-      ctx.lineWidth = 1;
-      ctx.stroke();
-    }
   }
   const refresh = () => {
     redraw = true;

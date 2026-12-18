@@ -63,8 +63,14 @@ test(
       await wait();
       assert.equal(await page.locator(".tree-row.selected").getAttribute("data-id"), "4");
       const overlay = page.locator(".scene-overlay");
+      const visible = () =>
+        overlay.evaluate((c) =>
+          c
+            .getContext("2d")
+            .getImageData(0, 0, c.width, c.height)
+            .data.some((v) => v !== 0)
+        );
       // Sample the red X axis separately on the selected cube and the corner triad.
-      // A nonempty overlay alone could just be the flight reticle.
       const guides = async () => {
         await wait();
         return overlay.evaluate((c) => {
@@ -88,10 +94,12 @@ test(
       assert.deepEqual(await guides(), shown, "holding RMB keeps the tool and orientation axes visible");
       await keyboard.press("g");
       assert.deepEqual(await guides(), { gizmo: false, axes: false });
+      assert.equal(await visible(), false, "holding RMB with hidden guides draws no center dot");
       await mouse.up({ button: "right" });
       await page.click("#vt-fly");
       await page.waitForFunction(() => document.pointerLockElement?.id === "viewport");
       assert.deepEqual(await guides(), { gizmo: false, axes: false }, "locked flight honors hidden guides");
+      assert.equal(await visible(), false, "locked flight with hidden guides draws no center dot");
       await keyboard.press("g");
       assert.deepEqual(await guides(), shown, "G restores the tool and axes during locked flight");
       await keyboard.press("Escape");
@@ -145,13 +153,6 @@ test(
       await keyboard.press("g");
       await wait();
       assert.equal(await overlay.evaluate((c) => getComputedStyle(c).pointerEvents), "none");
-      const visible = () =>
-        overlay.evaluate((c) =>
-          c
-            .getContext("2d")
-            .getImageData(0, 0, c.width, c.height)
-            .data.some((v) => v !== 0)
-        );
       assert.equal(await visible(), false);
       await keyboard.press("g");
       await wait();
