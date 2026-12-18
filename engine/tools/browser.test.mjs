@@ -1095,3 +1095,93 @@ test(
     }
   }
 );
+
+test(
+  "scene flight navigation draws no center dot while preserving guide toggles",
+  { timeout: 90000 },
+  async () => {
+    const server = await start(buildCli(), [
+      "serve",
+      "--project",
+      "examples/small-scene",
+      "--read-only",
+      "--port",
+      "0",
+      "--host",
+      "127.0.0.1",
+    ]);
+    let browser;
+    try {
+      browser = await chromium.launch({
+        channel: process.env.FALX_BROWSER_CHANNEL || "msedge",
+        headless: true,
+      });
+      const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(e.message));
+      await page.goto(server.base);
+      await page.waitForFunction(
+        () =>
+          document.querySelector("#loading")?.hidden &&
+          document.querySelector("#viewport")?.dataset.psoWarm === "true",
+        undefined,
+        { timeout: 60000 }
+      );
+      const waitFrames = () =>
+        page.evaluate(
+          () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+        );
+      const overlay = page.locator(".scene-overlay");
+      const overlayVisible = async () => {
+        await waitFrames();
+        return overlay.evaluate((c) =>
+          c
+            .getContext("2d")
+            .getImageData(0, 0, c.width, c.height)
+            .data.some((v) => v !== 0)
+        );
+      };
+      const flying = () =>
+        page.evaluate(() => document.querySelector("#viewport")?.dataset.flying === "true");
+      const box = await page.locator("#viewport").boundingBox();
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+
+      assert.equal(await overlayVisible(), true, "scene guides should be visible by default");
+      await page.mouse.move(x, y);
+      await page.keyboard.press("g");
+      assert.equal(await overlayVisible(), false, "G should hide all scene guides");
+
+      // Held right-click flight must not draw a center dot.
+      await page.mouse.down({ button: "right" });
+      await page.waitForFunction(() => document.querySelector("#viewport")?.dataset.flying === "true");
+      assert.equal(await overlayVisible(), false, "holding RMB must not draw a center dot");
+      await page.keyboard.press("g");
+      assert.equal(await overlayVisible(), true, "G should restore guides during RMB flight");
+      await page.keyboard.press("g");
+      assert.equal(await overlayVisible(), false, "G should hide guides again during RMB flight");
+      await page.mouse.up({ button: "right" });
+      await page.waitForFunction(() => document.querySelector("#viewport")?.dataset.flying === "false");
+      assert.equal(await flying(), false);
+
+      // Toolbar locked flight must also draw no center dot.
+      await page.click("#vt-fly");
+      await page.waitForFunction(
+        () =>
+          document.pointerLockElement?.id === "viewport" &&
+          document.querySelector("#viewport")?.dataset.flying === "true"
+      );
+      assert.equal(await overlayVisible(), false, "locked flight must not draw a center dot");
+      await page.keyboard.press("g");
+      assert.equal(await overlayVisible(), true, "G should restore guides during locked flight");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(
+        () => !document.pointerLockElement && document.querySelector("#viewport")?.dataset.flying === "false"
+      );
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser?.close();
+      server.process.kill();
+    }
+  }
+);
