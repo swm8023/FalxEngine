@@ -166,7 +166,7 @@ export class ThumbnailPipeline {
     if (existing) return existing;
 
     const usesBackendPng =
-      bridge.mode === "wasm" &&
+      bridge.mode !== "mock" &&
       !asset.builtin &&
       (asset.kind === "Texture" || asset.kind === "Ibl" || asset.kind === "Material" || asset.kind === "Mesh");
 

@@ -1836,4 +1836,62 @@ depth_write = true
             "compiled Vulkan library must contain custom shader forward_opaque variants"
         );
     }
+
+    #[test]
+    fn project_shader_library_includes_skinning_for_web_and_vulkan() {
+        let root = workspace_root();
+        let proj = falx_editor::project::DirectoryProject::new("SkinningShaderTest");
+        let store = falx_build::store::MemoryWorkspaceStore::from_files(proj.files.clone());
+        for target in [
+            shader_build::ShaderTarget::Web,
+            shader_build::ShaderTarget::Vulkan,
+        ] {
+            let lib = project_assets::project_shader_library_from_store(
+                &root,
+                &store,
+                &proj.registry,
+                target,
+            )
+            .unwrap();
+            let skin = lib
+                .variants
+                .iter()
+                .find(|v| v.role == "skinning")
+                .unwrap_or_else(|| panic!("missing skinning variant for {target:?}"));
+            assert!(
+                skin.stages
+                    .iter()
+                    .any(|s| s.kind == falx_runtime::fileloader::shader::Stage::Compute),
+                "skinning variant for {target:?} must have a compute stage"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires DXC from the Windows SDK or FALX_DXC"]
+    fn project_shader_library_includes_skinning_for_dx12() {
+        let root = workspace_root();
+        let proj = falx_editor::project::DirectoryProject::new("SkinningShaderDx12Test");
+        let store = falx_build::store::MemoryWorkspaceStore::from_files(proj.files.clone());
+        let lib = project_assets::project_shader_library_from_store(
+            &root,
+            &store,
+            &proj.registry,
+            shader_build::ShaderTarget::Dx12,
+        )
+        .unwrap();
+        let skin = lib
+            .variants
+            .iter()
+            .find(|v| v.role == "skinning")
+            .expect("missing skinning variant for Dx12");
+        assert!(skin.stages.iter().any(|s| {
+            s.kind == falx_runtime::fileloader::shader::Stage::Compute
+                && matches!(
+                    &s.artifact,
+                    falx_runtime::fileloader::shader::ShaderArtifact::Dxil(bytes)
+                        if bytes.starts_with(b"DXBC")
+                )
+        }));
+    }
 }

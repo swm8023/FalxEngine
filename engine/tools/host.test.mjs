@@ -220,3 +220,64 @@ test("zstd-decoder Wasm decodes FLXZ0001 and raw RFC 8878 frames and passes unco
   envelope.set(zstdFrame, 16);
   assert.equal(new TextDecoder().decode(mod.decode_zstd(envelope)), "hello world");
 });
+
+test("ThumbnailPipeline fetches backend PNG thumbnails in native and wasm modes but falls back to SVG in mock mode", async () => {
+  const { ThumbnailPipeline } = await import("../editor/ui/src/core/thumbnailPipeline.ts");
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00]);
+  const requests = [];
+  const host = await server((req, res) => {
+    requests.push(req.url);
+    if (req.url?.startsWith("/.falx/thumbnails/")) {
+      res.writeHead(200, { "Content-Type": "image/png", "Content-Length": pngBytes.length });
+      res.end(pngBytes);
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = typeof input === "string" && input.startsWith("/") ? new URL(input, host.url).href : input;
+    return originalFetch(url, init);
+  };
+  const pipeline = new ThumbnailPipeline();
+  try {
+    const makeAsset = (uid, kind, builtin = false) => ({
+      uid,
+      kind,
+      packagePath: `/assets/${uid}`,
+      sourceFile: `assets/${uid}`,
+      contentHash: "abc123",
+      builtin,
+    });
+
+    const nativeMesh = await pipeline.resolve(makeAsset("11111111-1111-4111-8111-111111111111", "Mesh"), { mode: "native" });
+    assert.equal(nativeMesh.source, "cache");
+    assert.equal(nativeMesh.cachePath, ".falx/thumbnails/11111111-1111-4111-8111-111111111111.png");
+    assert.match(nativeMesh.url, /^blob:/);
+
+    const nativeTex = await pipeline.resolve(makeAsset("22222222-2222-4222-8222-222222222222", "Texture"), { mode: "native" });
+    assert.equal(nativeTex.source, "cache");
+
+    const wasmMat = await pipeline.resolve(makeAsset("33333333-3333-4333-8333-333333333333", "Material"), { mode: "wasm" });
+    assert.equal(wasmMat.source, "cache");
+    assert.equal(pipeline.getStats().loaded, 3);
+    assert.deepEqual(requests, [
+      "/.falx/thumbnails/11111111-1111-4111-8111-111111111111.png?v=abc123",
+      "/.falx/thumbnails/22222222-2222-4222-8222-222222222222.png?v=abc123",
+      "/.falx/thumbnails/33333333-3333-4333-8333-333333333333.png?v=abc123",
+    ]);
+
+    const mockTex = await pipeline.resolve(makeAsset("44444444-4444-4444-8444-444444444444", "Texture"), { mode: "mock" });
+    assert.equal(mockTex.source, "vector");
+    assert.match(mockTex.url, /^data:image\/svg\+xml/);
+
+    const builtinMesh = await pipeline.resolve(makeAsset("55555555-5555-4555-8555-555555555555", "Mesh", true), { mode: "native" });
+    assert.equal(builtinMesh.source, "vector");
+    assert.equal(requests.length, 3);
+  } finally {
+    pipeline.resetForProject();
+    globalThis.fetch = originalFetch;
+    await host.close();
+  }
+});
