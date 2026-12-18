@@ -1521,9 +1521,9 @@ impl WgpuDevice {
         });
         for command in commands {
             match command {
-                #[cfg(feature = "native-editor")]
+                #[cfg(feature = "profiler")]
                 gpu::RenderCommand::BeginGroup(name) => pass.push_debug_group(name),
-                #[cfg(feature = "native-editor")]
+                #[cfg(feature = "profiler")]
                 gpu::RenderCommand::EndGroup => pass.pop_debug_group(),
                 gpu::RenderCommand::Pipeline(pipeline) => {
                     let gp = pipeline.get::<GraphicsPipeline>(self.id)?;
@@ -1608,6 +1608,10 @@ impl WgpuDevice {
             });
         for command in &commands {
             match command {
+                #[cfg(feature = "profiler")]
+                gpu::Command::PushDebugGroup(name) => encoder.push_debug_group(name),
+                #[cfg(feature = "profiler")]
+                gpu::Command::PopDebugGroup => encoder.pop_debug_group(),
                 gpu::Command::Render {
                     label,
                     colors,
@@ -1702,6 +1706,10 @@ impl WgpuDevice {
                     });
                     for command in commands {
                         match command {
+                            #[cfg(feature = "profiler")]
+                            gpu::ComputeCommand::BeginGroup(name) => pass.push_debug_group(name),
+                            #[cfg(feature = "profiler")]
+                            gpu::ComputeCommand::EndGroup => pass.pop_debug_group(),
                             gpu::ComputeCommand::Pipeline(pipeline) => {
                                 pass.set_pipeline(pipeline.get(self.id)?)
                             }

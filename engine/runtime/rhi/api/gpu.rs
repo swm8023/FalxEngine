@@ -328,9 +328,9 @@ pub struct RecordedDepth {
 
 #[doc(hidden)]
 pub enum RenderCommand {
-    #[cfg(feature = "native-editor")]
+    #[cfg(feature = "profiler")]
     BeginGroup(String),
-    #[cfg(feature = "native-editor")]
+    #[cfg(feature = "profiler")]
     EndGroup,
     Pipeline(GraphicsPipeline),
     Binding(u32, Bindings, Vec<u32>),
@@ -344,6 +344,10 @@ pub enum RenderCommand {
 
 #[doc(hidden)]
 pub enum ComputeCommand {
+    #[cfg(feature = "profiler")]
+    BeginGroup(String),
+    #[cfg(feature = "profiler")]
+    EndGroup,
     Pipeline(ComputePipeline),
     Binding(u32, Bindings),
     Dispatch([u32; 3]),
@@ -370,6 +374,10 @@ pub fn submitted_triangles(topology: Topology, vertex_or_index_count: u32, insta
 
 #[doc(hidden)]
 pub enum Command {
+    #[cfg(feature = "profiler")]
+    PushDebugGroup(String),
+    #[cfg(feature = "profiler")]
+    PopDebugGroup,
     Render {
         label: String,
         colors: Vec<RecordedColor>,
@@ -441,6 +449,16 @@ impl CommandEncoder {
             }
             _ => {}
         }
+    }
+
+    #[cfg(feature = "profiler")]
+    pub fn push_debug_group(&mut self, label: impl Into<String>) {
+        self.commands.push(Command::PushDebugGroup(label.into()));
+    }
+
+    #[cfg(feature = "profiler")]
+    pub fn pop_debug_group(&mut self) {
+        self.commands.push(Command::PopDebugGroup);
     }
 
     pub fn render_pass(&mut self, desc: RenderPassDesc<'_>) -> RenderPass<'_> {
@@ -550,12 +568,12 @@ struct RenderState {
 pub struct RenderPass<'a>(&'a mut Vec<RenderCommand>, &'a mut RenderState);
 
 impl RenderPass<'_> {
-    #[cfg(feature = "native-editor")]
-    pub(crate) fn begin_group(&mut self, name: String) {
-        self.0.push(RenderCommand::BeginGroup(name));
+    #[cfg(feature = "profiler")]
+    pub fn begin_group(&mut self, name: impl Into<String>) {
+        self.0.push(RenderCommand::BeginGroup(name.into()));
     }
-    #[cfg(feature = "native-editor")]
-    pub(crate) fn end_group(&mut self) {
+    #[cfg(feature = "profiler")]
+    pub fn end_group(&mut self) {
         self.0.push(RenderCommand::EndGroup);
     }
     pub fn reborrow(&mut self) -> RenderPass<'_> {
@@ -651,6 +669,14 @@ impl RenderPass<'_> {
 pub struct ComputePass<'a>(&'a mut Vec<ComputeCommand>);
 
 impl ComputePass<'_> {
+    #[cfg(feature = "profiler")]
+    pub fn begin_group(&mut self, name: impl Into<String>) {
+        self.0.push(ComputeCommand::BeginGroup(name.into()));
+    }
+    #[cfg(feature = "profiler")]
+    pub fn end_group(&mut self) {
+        self.0.push(ComputeCommand::EndGroup);
+    }
     pub fn reborrow(&mut self) -> ComputePass<'_> {
         ComputePass(self.0)
     }
@@ -1019,5 +1045,57 @@ mod tests {
         assert_eq!(submitted_triangles(Topology::TriangleStrip, 5, 3), 9);
         assert_eq!(submitted_triangles(Topology::TriangleStrip, 2, 3), 0);
         assert_eq!(submitted_triangles(Topology::TriangleStrip, 10, 0), 0);
+    }
+
+    #[cfg(feature = "profiler")]
+    #[test]
+    fn encoder_render_and_compute_passes_record_debug_groups() {
+        let id = DeviceId::allocate();
+        let mut encoder = CommandEncoder::new(id);
+        encoder.push_debug_group("PostProcess");
+        encoder.push_debug_group("Bloom");
+        {
+            let mut rp = encoder.render_pass(RenderPassDesc {
+                label: "BloomBright",
+                colors: &[],
+                depth: None,
+            });
+            rp.begin_group("SubPassA");
+            rp.draw(0..3, 0..1);
+            rp.end_group();
+        }
+        {
+            let mut cp = encoder.compute_pass("Skinning");
+            cp.begin_group("Dispatch0");
+            cp.dispatch([1, 1, 1]);
+            cp.end_group();
+        }
+        encoder.pop_debug_group();
+        encoder.pop_debug_group();
+
+        let commands = encoder.finish().into_commands(id).unwrap();
+        assert_eq!(commands.len(), 6);
+        assert!(matches!(&commands[0], Command::PushDebugGroup(name) if name == "PostProcess"));
+        assert!(matches!(&commands[1], Command::PushDebugGroup(name) if name == "Bloom"));
+        match &commands[2] {
+            Command::Render { label, commands, .. } => {
+                assert_eq!(label, "BloomBright");
+                assert_eq!(commands.len(), 3);
+                assert!(matches!(&commands[0], RenderCommand::BeginGroup(name) if name == "SubPassA"));
+                assert!(matches!(&commands[2], RenderCommand::EndGroup));
+            }
+            _ => panic!("expected Command::Render"),
+        }
+        match &commands[3] {
+            Command::Compute { label, commands, .. } => {
+                assert_eq!(label, "Skinning");
+                assert_eq!(commands.len(), 3);
+                assert!(matches!(&commands[0], ComputeCommand::BeginGroup(name) if name == "Dispatch0"));
+                assert!(matches!(&commands[2], ComputeCommand::EndGroup));
+            }
+            _ => panic!("expected Command::Compute"),
+        }
+        assert!(matches!(&commands[4], Command::PopDebugGroup));
+        assert!(matches!(&commands[5], Command::PopDebugGroup));
     }
 }
