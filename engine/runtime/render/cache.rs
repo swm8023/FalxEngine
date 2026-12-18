@@ -52,17 +52,212 @@ pub struct GpuIbl {
     _textures: Vec<gfx::Texture>,
 }
 
-struct CachedMaterialGroup {
+/// Exact WGSL byte size of `falx::scene_common::Material` (16-byte aligned).
+pub const MATERIAL_STORAGE_BYTES: usize = 816;
+const INITIAL_MATERIAL_STORAGE_SLOTS: usize = 64;
+
+/// Persistent cross-frame GPU storage buffer holding all resident 816-byte `Material` structs.
+/// Only slots whose material version / serialized bytes changed are uploaded (with contiguous
+/// dirty runs merged into minimal `device.upload_buffer` calls).
+#[derive(Default)]
+struct MaterialStorageBuffer {
+    uid_to_slot: HashMap<AssetUid, u32>,
+    slot_count: usize,
+    cpu_bytes: Vec<u8>,
+    slot_dirty: Vec<bool>,
+    dirty_slots: Vec<u32>,
+    gpu_buffer: Option<gfx::Buffer>,
+    gpu_capacity_slots: usize,
+    buffer_generation: u64,
+    last_flush_upload_calls: usize,
+    last_flush_uploaded_bytes: usize,
+}
+
+impl MaterialStorageBuffer {
+    fn clear(&mut self) {
+        self.uid_to_slot.clear();
+        self.slot_count = 0;
+        self.cpu_bytes.clear();
+        self.slot_dirty.clear();
+        self.dirty_slots.clear();
+        self.gpu_buffer = None;
+        self.gpu_capacity_slots = 0;
+        self.buffer_generation = self.buffer_generation.wrapping_add(1);
+        self.last_flush_upload_calls = 0;
+        self.last_flush_uploaded_bytes = 0;
+    }
+
+    fn upsert(&mut self, uid: AssetUid, bytes: &[u8; MATERIAL_STORAGE_BYTES]) -> u32 {
+        let (slot, is_new) = if let Some(&existing) = self.uid_to_slot.get(&uid) {
+            (existing, false)
+        } else {
+            let next = self.slot_count as u32;
+            self.slot_count += 1;
+            self.cpu_bytes
+                .resize(self.cpu_bytes.len() + MATERIAL_STORAGE_BYTES, 0);
+            self.slot_dirty.push(false);
+            self.uid_to_slot.insert(uid, next);
+            (next, true)
+        };
+        let idx = slot as usize;
+        let byte_start = idx * MATERIAL_STORAGE_BYTES;
+        let byte_end = byte_start + MATERIAL_STORAGE_BYTES;
+        if is_new || self.cpu_bytes[byte_start..byte_end] != bytes[..] {
+            self.cpu_bytes[byte_start..byte_end].copy_from_slice(bytes);
+            if !self.slot_dirty[idx] {
+                self.slot_dirty[idx] = true;
+                self.dirty_slots.push(slot);
+            }
+        }
+        slot
+    }
+
+    fn flush(&mut self, device: &dyn gpu::Device) -> Result<Option<(gfx::Buffer, u64)>> {
+        self.last_flush_upload_calls = 0;
+        self.last_flush_uploaded_bytes = 0;
+
+        if self.slot_count == 0 {
+            self.dirty_slots.clear();
+            return Ok(self
+                .gpu_buffer
+                .as_ref()
+                .map(|b| (b.clone(), self.buffer_generation)));
+        }
+
+        let stride = MATERIAL_STORAGE_BYTES as u64;
+        let max_bytes = device.capabilities().max_buffer_size;
+        let needed_bytes = (self.slot_count as u64)
+            .checked_mul(stride)
+            .ok_or_else(|| Error("MaterialStorageBuffer byte overflow".into()))?;
+        if needed_bytes > max_bytes {
+            return Err(Error(
+                "MaterialStorageBuffer exceeds device max_buffer_size".into(),
+            ));
+        }
+
+        let need_alloc = self.gpu_buffer.is_none() || self.gpu_capacity_slots < self.slot_count;
+        if need_alloc {
+            let max_slots = (max_bytes / stride) as usize;
+            let mut next_cap = self.gpu_capacity_slots.max(INITIAL_MATERIAL_STORAGE_SLOTS);
+            while next_cap < self.slot_count {
+                next_cap = next_cap.saturating_mul(2);
+            }
+            next_cap = next_cap.min(max_slots).max(self.slot_count);
+            let alloc_bytes = (next_cap as u64) * stride;
+            let buffer = device.labeled_buffer(
+                "FalxMaterialStorage",
+                alloc_bytes,
+                gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
+            )?;
+            let total_bytes = self.slot_count * MATERIAL_STORAGE_BYTES;
+            device.upload_buffer(&buffer, 0, &self.cpu_bytes[..total_bytes])?;
+            self.gpu_buffer = Some(buffer);
+            self.gpu_capacity_slots = next_cap;
+            self.buffer_generation = self.buffer_generation.wrapping_add(1);
+            for d in &mut self.slot_dirty {
+                *d = false;
+            }
+            self.dirty_slots.clear();
+            self.last_flush_upload_calls = 1;
+            self.last_flush_uploaded_bytes = total_bytes;
+            return Ok(Some((
+                self.gpu_buffer.as_ref().unwrap().clone(),
+                self.buffer_generation,
+            )));
+        }
+
+        if self.dirty_slots.is_empty() {
+            return Ok(Some((
+                self.gpu_buffer.as_ref().unwrap().clone(),
+                self.buffer_generation,
+            )));
+        }
+
+        let buf = self.gpu_buffer.as_ref().expect("material storage allocated");
+        self.dirty_slots.sort_unstable();
+
+        let mut run_start: Option<usize> = None;
+        let mut run_end: usize = 0;
+
+        let mut upload_run = |start: usize, end: usize| -> Result<()> {
+            let byte_start = start * MATERIAL_STORAGE_BYTES;
+            let byte_end = (end + 1) * MATERIAL_STORAGE_BYTES;
+            device.upload_buffer(buf, byte_start as u64, &self.cpu_bytes[byte_start..byte_end])?;
+            self.last_flush_upload_calls += 1;
+            self.last_flush_uploaded_bytes += byte_end - byte_start;
+            Ok(())
+        };
+
+        for &slot_u32 in &self.dirty_slots {
+            let idx = slot_u32 as usize;
+            if !self.slot_dirty.get(idx).copied().unwrap_or(false) {
+                continue;
+            }
+            self.slot_dirty[idx] = false;
+            match run_start {
+                None => {
+                    run_start = Some(idx);
+                    run_end = idx;
+                }
+                Some(_) if idx == run_end + 1 => {
+                    run_end = idx;
+                }
+                Some(start) => {
+                    upload_run(start, run_end)?;
+                    run_start = Some(idx);
+                    run_end = idx;
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            upload_run(start, run_end)?;
+        }
+        self.dirty_slots.clear();
+        Ok(Some((buf.clone(), self.buffer_generation)))
+    }
+}
+
+type TextureVersionKey = Option<(AssetUid, u64)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ForwardStorageGroupKey {
     layout_key: usize,
-    resource_keys: [usize; 7],
+    storage_gen: u64,
+    textures: [TextureVersionKey; 6],
+    sampler: TextureVersionKey,
+    map_buffer_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CutoutStorageGroupKey {
+    layout_key: usize,
+    storage_gen: u64,
+    albedo: TextureVersionKey,
+}
+
+struct CachedStorageGroup {
     bindings: gfx::Bindings,
+    sort_id: u32,
+    _layout: gpu::BindGroupLayout,
+}
+
+struct CachedLegacyMaterialGroup {
+    layout_key: usize,
+    textures: [TextureVersionKey; 6],
+    sampler: TextureVersionKey,
+    map_buffer_id: u64,
+    bindings: gfx::Bindings,
+    _layout: gpu::BindGroupLayout,
 }
 
 pub struct GpuMaterial {
     map_versions: material_maps::Versions,
+    map_buffer_id: u64,
     pub map_buffer: gfx::Buffer,
     pub version: u64,
-    pub uniform_buffer: gfx::Buffer,
+    pub storage_slot: u32,
+    cpu_bytes: [u8; MATERIAL_STORAGE_BYTES],
+    legacy_uniform_buffer: Option<gfx::Buffer>,
     pub shader_uid: AssetUid,
     pub use_base_color_texture: bool,
     pub alpha_mode: AlphaMode,
@@ -74,8 +269,8 @@ pub struct GpuMaterial {
     pub emissive_tex: Option<AssetUid>,
     pub detail_tex: Option<AssetUid>,
     pub transmissive: bool,
-    forward_groups: Vec<CachedMaterialGroup>,
-    cutout_groups: Vec<CachedMaterialGroup>,
+    forward_groups: Vec<CachedLegacyMaterialGroup>,
+    cutout_groups: Vec<CachedLegacyMaterialGroup>,
 }
 
 pub struct FallbackGpuResources {
@@ -103,6 +298,12 @@ pub struct GpuResourceCache {
     textures: HashMap<AssetUid, GpuTexture>,
     ibls: HashMap<AssetUid, GpuIbl>,
     materials: HashMap<AssetUid, GpuMaterial>,
+    material_storage: MaterialStorageBuffer,
+    storage_forward_groups: HashMap<ForwardStorageGroupKey, CachedStorageGroup>,
+    storage_cutout_groups: HashMap<CutoutStorageGroupKey, CachedStorageGroup>,
+    last_storage_group_gen: u64,
+    next_storage_group_sort_id: u32,
+    next_map_buffer_id: u64,
     fallbacks: Option<FallbackGpuResources>,
     pub release_cpu_textures_after_upload: bool,
 }
@@ -115,10 +316,60 @@ impl GpuResourceCache {
             self.textures.clear();
             self.ibls.clear();
             self.materials.clear();
+            self.material_storage.clear();
+            self.storage_forward_groups.clear();
+            self.storage_cutout_groups.clear();
+            self.last_storage_group_gen = 0;
+            self.next_storage_group_sort_id = 0;
+            self.next_map_buffer_id = 0;
             self.fallbacks = Some(create_fallbacks(device)?);
             self.device_id = Some(device.id());
         }
         Ok(())
+    }
+
+    /// Clears all cached `@group(1)` material BindGroups (both shared storage groups and
+    /// legacy per-material uniform groups). Must be called on `reset_shaders()` so old
+    /// `BindGroupLayout` references are dropped cleanly.
+    pub fn clear_material_bind_groups(&mut self) {
+        self.storage_forward_groups.clear();
+        self.storage_cutout_groups.clear();
+        for mat in self.materials.values_mut() {
+            mat.forward_groups.clear();
+            mat.cutout_groups.clear();
+        }
+    }
+
+    /// Flushes any dirty material slots in the persistent `MaterialStorageBuffer`.
+    /// Static frames with unchanged materials execute zero `upload_buffer` calls.
+    pub fn flush_material_storage(
+        &mut self,
+        device: &dyn gpu::Device,
+    ) -> Result<Option<(gfx::Buffer, u64)>> {
+        let flushed = self.material_storage.flush(device)?;
+        if let Some((_, buf_gen)) = &flushed
+            && self.last_storage_group_gen != *buf_gen
+        {
+            self.storage_forward_groups.clear();
+            self.storage_cutout_groups.clear();
+            self.last_storage_group_gen = *buf_gen;
+        }
+        Ok(flushed)
+    }
+
+    #[inline]
+    pub fn material_storage_last_flush_uploads(&self) -> usize {
+        self.material_storage.last_flush_upload_calls
+    }
+
+    #[inline]
+    pub fn material_storage_last_flush_bytes(&self) -> usize {
+        self.material_storage.last_flush_uploaded_bytes
+    }
+
+    #[inline]
+    pub fn material_storage_group_cache_len(&self) -> usize {
+        self.storage_forward_groups.len() + self.storage_cutout_groups.len()
     }
 
     pub fn fallbacks(&self) -> &FallbackGpuResources {
@@ -265,34 +516,279 @@ impl GpuResourceCache {
             .get(&resolved_uid)
             .is_none_or(|g| g.version != ver || g.map_versions != versions);
         if needs_upload {
-            let buffer = if let Some(existing) = self
+            let (map_buffer, map_buffer_id) = if let Some(existing) = self
                 .materials
                 .get(&resolved_uid)
                 .filter(|m| m.map_versions == versions)
             {
-                existing.map_buffer.clone()
+                (existing.map_buffer.clone(), existing.map_buffer_id)
             } else {
                 let pixels = material_maps::pack(self, store, &versions);
                 if pixels.is_empty() {
-                    self.fallbacks().empty_maps.clone()
+                    (self.fallbacks().empty_maps.clone(), 0)
                 } else {
                     let b = device.buffer(
                         pixels.len() as u64,
                         gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
                     )?;
                     device.upload_buffer(&b, 0, &pixels)?;
-                    b
+                    self.next_map_buffer_id = self.next_map_buffer_id.wrapping_add(1).max(1);
+                    (b, self.next_map_buffer_id)
                 }
             };
-            let gpu_mat = upload_material(device, ver, &asset, versions, buffer)?;
+            let cpu_bytes = serialize_material_bytes(&asset);
+            let storage_slot = self.material_storage.upsert(resolved_uid, &cpu_bytes);
+            let gpu_mat = build_gpu_material(
+                ver,
+                storage_slot,
+                cpu_bytes,
+                &asset,
+                versions,
+                map_buffer,
+                map_buffer_id,
+            );
             self.materials.insert(resolved_uid, gpu_mat);
         }
         Ok(&self.materials[&resolved_uid])
     }
 
-    /// Resolves and caches the cross-frame `@group(1)` forward PBR Material BindGroup.
-    /// Automatically invalidates whenever the material version, map buffer, layout, or any
-    /// referenced texture view changes.
+    fn resolve_forward_textures(
+        &mut self,
+        device: &dyn gpu::Device,
+        store: &AssetStore,
+        uids: [Option<AssetUid>; 6],
+    ) -> Result<(
+        [gfx::TextureView; 6],
+        gfx::Sampler,
+        [TextureVersionKey; 6],
+        TextureVersionKey,
+    )> {
+        let white = self.fallbacks().white_view.clone();
+        let flat_norm = self.fallbacks().flat_normal_view.clone();
+        let black = self.fallbacks().black_view.clone();
+        let linear = self.fallbacks().linear_sampler.clone();
+
+        let mut resolve_one =
+            |uid: Option<AssetUid>, fallback: &gfx::TextureView| -> Result<(gfx::TextureView, Option<gfx::Sampler>, TextureVersionKey)> {
+                match uid {
+                    Some(id) => match self.texture_by_uid(device, store, id)? {
+                        Some(t) => Ok((t.view.clone(), Some(t.sampler.clone()), Some((id, t.version)))),
+                        None => Ok((fallback.clone(), None, None)),
+                    },
+                    None => Ok((fallback.clone(), None, None)),
+                }
+            };
+
+        let (bc_view, bc_sampler, bc_ver) = resolve_one(uids[0], &white)?;
+        let (norm_view, _, norm_ver) = resolve_one(uids[1], &flat_norm)?;
+        let (mr_view, _, mr_ver) = resolve_one(uids[2], &white)?;
+        let (occ_view, _, occ_ver) = resolve_one(uids[3], &white)?;
+        let (emi_view, _, emi_ver) = resolve_one(uids[4], &black)?;
+        let (detail_view, _, detail_ver) = resolve_one(uids[5], &white)?;
+
+        let sampler_ver = bc_sampler.as_ref().and(bc_ver);
+        let sampler = bc_sampler.unwrap_or(linear);
+        Ok((
+            [bc_view, norm_view, mr_view, occ_view, emi_view, detail_view],
+            sampler,
+            [bc_ver, norm_ver, mr_ver, occ_ver, emi_ver, detail_ver],
+            sampler_ver,
+        ))
+    }
+
+    /// Resolves and caches the shared cross-frame `@group(1)` Storage Forward PBR BindGroup.
+    /// Materials sharing identical texture versions + sampler + `layer_texels` share **one**
+    /// BindGroup handle and `group_sort_id`, indexing their parameters via `storage_slot`.
+    pub fn material_storage_forward_group(
+        &mut self,
+        device: &dyn gpu::Device,
+        store: &AssetStore,
+        uid: AssetUid,
+        layout: &gpu::BindGroupLayout,
+    ) -> Result<(gfx::Bindings, u32, u32)> {
+        let (uids, storage_slot, map_buf, map_buffer_id) = {
+            let mat = self.material(device, store, uid)?;
+            (
+                [
+                    mat.base_color_tex,
+                    mat.normal_tex,
+                    mat.mr_tex,
+                    mat.occlusion_tex,
+                    mat.emissive_tex,
+                    mat.detail_tex,
+                ],
+                mat.storage_slot,
+                mat.map_buffer.clone(),
+                mat.map_buffer_id,
+            )
+        };
+        let (storage_buf, storage_gen) = self
+            .flush_material_storage(device)?
+            .ok_or_else(|| Error("MaterialStorageBuffer not allocated".into()))?;
+        let (views, sampler, tex_versions, sampler_ver) =
+            self.resolve_forward_textures(device, store, uids)?;
+
+        let key = ForwardStorageGroupKey {
+            layout_key: layout.resource_key(),
+            storage_gen,
+            textures: tex_versions,
+            sampler: sampler_ver,
+            map_buffer_id,
+        };
+        if let Some(hit) = self.storage_forward_groups.get(&key) {
+            return Ok((hit.bindings.clone(), storage_slot, hit.sort_id));
+        }
+
+        let bindings = device.bind_group(
+            layout,
+            &[
+                gpu::BindingEntry {
+                    binding: 0,
+                    resource: gpu::Binding::Buffer(&storage_buf),
+                },
+                gpu::BindingEntry {
+                    binding: 1,
+                    resource: gpu::Binding::Texture(&views[0]),
+                },
+                gpu::BindingEntry {
+                    binding: 2,
+                    resource: gpu::Binding::Texture(&views[1]),
+                },
+                gpu::BindingEntry {
+                    binding: 3,
+                    resource: gpu::Binding::Texture(&views[2]),
+                },
+                gpu::BindingEntry {
+                    binding: 4,
+                    resource: gpu::Binding::Texture(&views[3]),
+                },
+                gpu::BindingEntry {
+                    binding: 5,
+                    resource: gpu::Binding::Texture(&views[4]),
+                },
+                gpu::BindingEntry {
+                    binding: 6,
+                    resource: gpu::Binding::Texture(&views[5]),
+                },
+                gpu::BindingEntry {
+                    binding: 7,
+                    resource: gpu::Binding::Sampler(&sampler),
+                },
+                gpu::BindingEntry {
+                    binding: 8,
+                    resource: gpu::Binding::Buffer(&map_buf),
+                },
+            ],
+        )?;
+        let sort_id = self.next_storage_group_sort_id;
+        self.next_storage_group_sort_id = self.next_storage_group_sort_id.wrapping_add(1);
+        self.storage_forward_groups.insert(
+            key,
+            CachedStorageGroup {
+                bindings: bindings.clone(),
+                sort_id,
+                _layout: layout.clone(),
+            },
+        );
+        Ok((bindings, storage_slot, sort_id))
+    }
+
+    /// Resolves and caches the shared cross-frame `@group(1)` Storage Cutout BindGroup
+    /// (`shadow_mask`, `pre_depth_mask`, `velocity_mask`).
+    pub fn material_storage_cutout_group(
+        &mut self,
+        device: &dyn gpu::Device,
+        store: &AssetStore,
+        uid: AssetUid,
+        layout: &gpu::BindGroupLayout,
+    ) -> Result<(gfx::Bindings, u32, u32)> {
+        let (bc_uid, storage_slot) = {
+            let mat = self.material(device, store, uid)?;
+            (mat.base_color_tex, mat.storage_slot)
+        };
+        let (storage_buf, storage_gen) = self
+            .flush_material_storage(device)?
+            .ok_or_else(|| Error("MaterialStorageBuffer not allocated".into()))?;
+        let (albedo_view, sampler, albedo_ver) = match bc_uid {
+            Some(id) => match self.texture_by_uid(device, store, id)? {
+                Some(t) => (t.view.clone(), t.sampler.clone(), Some((id, t.version))),
+                None => (
+                    self.fallbacks().white_view.clone(),
+                    self.fallbacks().linear_sampler.clone(),
+                    None,
+                ),
+            },
+            None => (
+                self.fallbacks().white_view.clone(),
+                self.fallbacks().linear_sampler.clone(),
+                None,
+            ),
+        };
+
+        let key = CutoutStorageGroupKey {
+            layout_key: layout.resource_key(),
+            storage_gen,
+            albedo: albedo_ver,
+        };
+        if let Some(hit) = self.storage_cutout_groups.get(&key) {
+            return Ok((hit.bindings.clone(), storage_slot, hit.sort_id));
+        }
+
+        let bindings = device.bind_group(
+            layout,
+            &[
+                gpu::BindingEntry {
+                    binding: 0,
+                    resource: gpu::Binding::Buffer(&storage_buf),
+                },
+                gpu::BindingEntry {
+                    binding: 1,
+                    resource: gpu::Binding::Texture(&albedo_view),
+                },
+                gpu::BindingEntry {
+                    binding: 2,
+                    resource: gpu::Binding::Sampler(&sampler),
+                },
+            ],
+        )?;
+        let sort_id = self.next_storage_group_sort_id;
+        self.next_storage_group_sort_id = self.next_storage_group_sort_id.wrapping_add(1);
+        self.storage_cutout_groups.insert(
+            key,
+            CachedStorageGroup {
+                bindings: bindings.clone(),
+                sort_id,
+                _layout: layout.clone(),
+            },
+        );
+        Ok((bindings, storage_slot, sort_id))
+    }
+
+    fn ensure_legacy_uniform_buffer(
+        &mut self,
+        device: &dyn gpu::Device,
+        resolved_uid: AssetUid,
+    ) -> Result<gfx::Buffer> {
+        let mat = self
+            .materials
+            .get_mut(&resolved_uid)
+            .expect("material cached");
+        if let Some(buf) = mat.legacy_uniform_buffer.as_ref() {
+            return Ok(buf.clone());
+        }
+        let buf = device.labeled_buffer(
+            "FalxLegacyMaterialUniform",
+            MATERIAL_STORAGE_BYTES as u64,
+            gpu::BufferUsage::UNIFORM | gpu::BufferUsage::COPY_DST,
+        )?;
+        device.upload_buffer(&buf, 0, &mat.cpu_bytes)?;
+        mat.legacy_uniform_buffer = Some(buf.clone());
+        Ok(buf)
+    }
+
+    /// Resolves and caches the cross-frame `@group(1)` legacy per-material Uniform BindGroup
+    /// for external custom `.wesl` shaders using `@group(1) var<uniform> material`.
+    /// Invalidates strictly by monotonic asset versions (immune to raw-pointer ABA).
     pub fn material_forward_group(
         &mut self,
         device: &dyn gpu::Device,
@@ -306,79 +802,35 @@ impl GpuResourceCache {
         } else {
             builtin_uids::default_material()
         };
-        let (bc_uid, norm_uid, mr_uid, occ_uid, emi_uid, detail_uid, mat_buf, map_buf) = {
+        let (uids, map_buf, map_buffer_id) = {
             let mat = self.material(device, store, uid)?;
             (
-                mat.base_color_tex,
-                mat.normal_tex,
-                mat.mr_tex,
-                mat.occlusion_tex,
-                mat.emissive_tex,
-                mat.detail_tex,
-                mat.uniform_buffer.clone(),
+                [
+                    mat.base_color_tex,
+                    mat.normal_tex,
+                    mat.mr_tex,
+                    mat.occlusion_tex,
+                    mat.emissive_tex,
+                    mat.detail_tex,
+                ],
                 mat.map_buffer.clone(),
+                mat.map_buffer_id,
             )
         };
-
-        let (bc_view, bc_sampler) = match bc_uid {
-            Some(id) => match self.texture_by_uid(device, store, id)? {
-                Some(t) => (t.view.clone(), Some(t.sampler.clone())),
-                None => (self.fallbacks().white_view.clone(), None),
-            },
-            None => (self.fallbacks().white_view.clone(), None),
-        };
-        let sampler = bc_sampler.unwrap_or_else(|| self.fallbacks().linear_sampler.clone());
-        let norm_view = match norm_uid {
-            Some(id) => self
-                .texture_by_uid(device, store, id)?
-                .map(|t| t.view.clone())
-                .unwrap_or_else(|| self.fallbacks().flat_normal_view.clone()),
-            None => self.fallbacks().flat_normal_view.clone(),
-        };
-        let mr_view = match mr_uid {
-            Some(id) => self
-                .texture_by_uid(device, store, id)?
-                .map(|t| t.view.clone())
-                .unwrap_or_else(|| self.fallbacks().white_view.clone()),
-            None => self.fallbacks().white_view.clone(),
-        };
-        let occ_view = match occ_uid {
-            Some(id) => self
-                .texture_by_uid(device, store, id)?
-                .map(|t| t.view.clone())
-                .unwrap_or_else(|| self.fallbacks().white_view.clone()),
-            None => self.fallbacks().white_view.clone(),
-        };
-        let emi_view = match emi_uid {
-            Some(id) => self
-                .texture_by_uid(device, store, id)?
-                .map(|t| t.view.clone())
-                .unwrap_or_else(|| self.fallbacks().black_view.clone()),
-            None => self.fallbacks().black_view.clone(),
-        };
-        let detail_view = match detail_uid {
-            Some(id) => self
-                .texture_by_uid(device, store, id)?
-                .map(|t| t.view.clone())
-                .unwrap_or_else(|| self.fallbacks().white_view.clone()),
-            None => self.fallbacks().white_view.clone(),
-        };
+        let mat_buf = self.ensure_legacy_uniform_buffer(device, resolved_uid)?;
+        let (views, sampler, tex_versions, sampler_ver) =
+            self.resolve_forward_textures(device, store, uids)?;
 
         let layout_key = layout.resource_key();
-        let resource_keys = [
-            bc_view.resource_key(),
-            norm_view.resource_key(),
-            mr_view.resource_key(),
-            occ_view.resource_key(),
-            emi_view.resource_key(),
-            detail_view.resource_key(),
-            sampler.resource_key(),
-        ];
-
         if let Some(hit) = self.materials[&resolved_uid]
             .forward_groups
             .iter()
-            .find(|c| c.layout_key == layout_key && c.resource_keys == resource_keys)
+            .find(|c| {
+                c.layout_key == layout_key
+                    && c.textures == tex_versions
+                    && c.sampler == sampler_ver
+                    && c.map_buffer_id == map_buffer_id
+            })
         {
             return Ok(hit.bindings.clone());
         }
@@ -387,29 +839,20 @@ impl GpuResourceCache {
         for b in group_bindings {
             let resource = match b.kind {
                 BindingKind::Uniform | BindingKind::Storage { .. } => match b.name.as_str() {
-                    "material" | "surface" => gpu::Binding::Buffer(&mat_buf),
                     "layer_texels" => gpu::Binding::Buffer(&map_buf),
-                    other => {
-                        return Err(Error(format!(
-                            "unknown @group(1) buffer binding '{other}' in material group"
-                        )));
-                    }
+                    _ => gpu::Binding::Buffer(&mat_buf),
                 },
                 BindingKind::Texture2D
                 | BindingKind::Texture3D
                 | BindingKind::TextureCube
                 | BindingKind::DepthTexture2D => match b.name.as_str() {
-                    "base_color_texture" | "albedo" => gpu::Binding::Texture(&bc_view),
-                    "normal_texture" => gpu::Binding::Texture(&norm_view),
-                    "mr_texture" => gpu::Binding::Texture(&mr_view),
-                    "occlusion_texture" => gpu::Binding::Texture(&occ_view),
-                    "emissive_texture" => gpu::Binding::Texture(&emi_view),
-                    "detail_texture" => gpu::Binding::Texture(&detail_view),
-                    other => {
-                        return Err(Error(format!(
-                            "unknown @group(1) texture binding '{other}' in material group"
-                        )));
-                    }
+                    "base_color_texture" | "albedo" => gpu::Binding::Texture(&views[0]),
+                    "normal_texture" => gpu::Binding::Texture(&views[1]),
+                    "mr_texture" => gpu::Binding::Texture(&views[2]),
+                    "occlusion_texture" => gpu::Binding::Texture(&views[3]),
+                    "emissive_texture" => gpu::Binding::Texture(&views[4]),
+                    "detail_texture" => gpu::Binding::Texture(&views[5]),
+                    _ => gpu::Binding::Texture(&views[0]),
                 },
                 BindingKind::Sampler | BindingKind::ComparisonSampler => {
                     gpu::Binding::Sampler(&sampler)
@@ -427,20 +870,26 @@ impl GpuResourceCache {
             .iter_mut()
             .find(|c| c.layout_key == layout_key)
         {
-            slot.resource_keys = resource_keys;
+            slot.textures = tex_versions;
+            slot.sampler = sampler_ver;
+            slot.map_buffer_id = map_buffer_id;
             slot.bindings = bindings.clone();
+            slot._layout = layout.clone();
         } else {
-            mat.forward_groups.push(CachedMaterialGroup {
+            mat.forward_groups.push(CachedLegacyMaterialGroup {
                 layout_key,
-                resource_keys,
+                textures: tex_versions,
+                sampler: sampler_ver,
+                map_buffer_id,
                 bindings: bindings.clone(),
+                _layout: layout.clone(),
             });
         }
         Ok(bindings)
     }
 
-    /// Resolves and caches the cross-frame `@group(1)` cutout Material BindGroup shared across
-    /// `shadow_mask`, `pre_depth`, and `velocity` passes.
+    /// Resolves and caches the cross-frame `@group(1)` legacy cutout Material BindGroup for
+    /// external custom `.wesl` shaders using `@group(1) var<uniform> surface/material`.
     pub fn material_cutout_group(
         &mut self,
         device: &dyn gpu::Device,
@@ -454,38 +903,32 @@ impl GpuResourceCache {
         } else {
             builtin_uids::default_material()
         };
-        let (bc_uid, mat_buf) = {
-            let mat = self.material(device, store, uid)?;
-            (mat.base_color_tex, mat.uniform_buffer.clone())
-        };
-        let (albedo_view, sampler) = match bc_uid {
+        let bc_uid = self.material(device, store, uid)?.base_color_tex;
+        let mat_buf = self.ensure_legacy_uniform_buffer(device, resolved_uid)?;
+        let (albedo_view, sampler, albedo_ver) = match bc_uid {
             Some(id) => match self.texture_by_uid(device, store, id)? {
-                Some(t) => (t.view.clone(), t.sampler.clone()),
+                Some(t) => (t.view.clone(), t.sampler.clone(), Some((id, t.version))),
                 None => (
                     self.fallbacks().white_view.clone(),
                     self.fallbacks().linear_sampler.clone(),
+                    None,
                 ),
             },
             None => (
                 self.fallbacks().white_view.clone(),
                 self.fallbacks().linear_sampler.clone(),
+                None,
             ),
         };
         let layout_key = layout.resource_key();
-        let resource_keys = [
-            albedo_view.resource_key(),
-            sampler.resource_key(),
-            0,
-            0,
-            0,
-            0,
-            0,
-        ];
+        let textures = [albedo_ver, None, None, None, None, None];
 
         if let Some(hit) = self.materials[&resolved_uid]
             .cutout_groups
             .iter()
-            .find(|c| c.layout_key == layout_key && c.resource_keys == resource_keys)
+            .find(|c| {
+                c.layout_key == layout_key && c.textures == textures && c.sampler == albedo_ver
+            })
         {
             return Ok(hit.bindings.clone());
         }
@@ -516,13 +959,18 @@ impl GpuResourceCache {
             .iter_mut()
             .find(|c| c.layout_key == layout_key)
         {
-            slot.resource_keys = resource_keys;
+            slot.textures = textures;
+            slot.sampler = albedo_ver;
             slot.bindings = bindings.clone();
+            slot._layout = layout.clone();
         } else {
-            mat.cutout_groups.push(CachedMaterialGroup {
+            mat.cutout_groups.push(CachedLegacyMaterialGroup {
                 layout_key,
-                resource_keys,
+                textures,
+                sampler: albedo_ver,
+                map_buffer_id: 0,
                 bindings: bindings.clone(),
+                _layout: layout.clone(),
             });
         }
         Ok(bindings)
@@ -858,21 +1306,13 @@ fn material_flags(asset: &MaterialAsset) -> u32 {
     flags
 }
 
-fn upload_material(
-    device: &dyn gpu::Device,
-    version: u64,
-    asset: &MaterialAsset,
-    map_versions: material_maps::Versions,
-    map_buffer: gfx::Buffer,
-) -> Result<GpuMaterial> {
+fn serialize_material_bytes(asset: &MaterialAsset) -> [u8; MATERIAL_STORAGE_BYTES] {
     let flags = material_flags(asset);
-    let mut bytes = Vec::with_capacity(816);
+    let mut bytes = Vec::with_capacity(MATERIAL_STORAGE_BYTES);
     let transmission = asset
         .pbr
         .as_deref()
         .filter(|p| !p.unlit && p.transmission > 0.);
-    let transmissive =
-        transmission.is_some() || asset.transmission.is_some_and(|layer| layer.amount > 0.);
     for f in asset.base_color {
         bytes.extend_from_slice(&f.to_le_bytes());
     }
@@ -933,19 +1373,35 @@ fn upload_material(
     }
     debug_assert_eq!(bytes.len(), 144);
     material_maps::uniform(&mut bytes, asset);
-    debug_assert_eq!(bytes.len(), 816);
+    debug_assert_eq!(bytes.len(), MATERIAL_STORAGE_BYTES);
+    let mut out = [0u8; MATERIAL_STORAGE_BYTES];
+    out.copy_from_slice(&bytes);
+    out
+}
 
-    let uniform_buffer = device.buffer(
-        bytes.len() as u64,
-        gpu::BufferUsage::UNIFORM | gpu::BufferUsage::COPY_DST,
-    )?;
-    device.upload_buffer(&uniform_buffer, 0, &bytes)?;
-
-    Ok(GpuMaterial {
+fn build_gpu_material(
+    version: u64,
+    storage_slot: u32,
+    cpu_bytes: [u8; MATERIAL_STORAGE_BYTES],
+    asset: &MaterialAsset,
+    map_versions: material_maps::Versions,
+    map_buffer: gfx::Buffer,
+    map_buffer_id: u64,
+) -> GpuMaterial {
+    let transmission = asset
+        .pbr
+        .as_deref()
+        .filter(|p| !p.unlit && p.transmission > 0.);
+    let transmissive =
+        transmission.is_some() || asset.transmission.is_some_and(|layer| layer.amount > 0.);
+    GpuMaterial {
         map_versions,
+        map_buffer_id,
         map_buffer,
         version,
-        uniform_buffer,
+        storage_slot,
+        cpu_bytes,
+        legacy_uniform_buffer: None,
         shader_uid: asset.shader,
         use_base_color_texture: asset.base_color_texture.is_some(),
         alpha_mode: if transmissive {
@@ -963,7 +1419,7 @@ fn upload_material(
         transmissive,
         forward_groups: Vec::new(),
         cutout_groups: Vec::new(),
-    })
+    }
 }
 
 fn sampler_desc_from(cfg: SamplerConfig) -> gfx::SamplerDesc {
@@ -1366,5 +1822,233 @@ mod tests {
             .material_forward_group(&device, &store, mat_uid, &layout, &group1_bindings)
             .unwrap();
         assert!(!g3.same_resource(&g4));
+    }
+
+    #[test]
+    fn material_storage_buffer_uploads_only_dirty_slots_and_zero_on_steady_frames() {
+        use crate::render::graph::tests::FakeDevice;
+        use std::sync::Arc;
+
+        let device = FakeDevice::default_wgpu_like();
+        let store = AssetStore::default();
+        let mut cache = GpuResourceCache::default();
+        cache.ensure_device(&device).unwrap();
+
+        let uid_a = AssetUid::deterministic("test.mat_ssbo", "a");
+        let uid_b = AssetUid::deterministic("test.mat_ssbo", "b");
+        let mat_a = MaterialAsset {
+            base_color: [1.0, 0.2, 0.2, 1.0],
+            ..MaterialAsset::default_pbr()
+        };
+        let mut mat_b = MaterialAsset {
+            base_color: [0.2, 0.2, 1.0, 1.0],
+            ..MaterialAsset::default_pbr()
+        };
+        store.upsert_material(uid_a, Arc::new(mat_a));
+        store.upsert_material(uid_b, Arc::new(mat_b.clone()));
+
+        device.clear_buffer_uploads();
+        let slot_a = cache.material(&device, &store, uid_a).unwrap().storage_slot;
+        let slot_b = cache.material(&device, &store, uid_b).unwrap().storage_slot;
+        assert_ne!(slot_a, slot_b);
+        assert!(
+            !device
+                .created_buffers
+                .borrow()
+                .iter()
+                .any(|(_, _, u)| u.contains(gpu::BufferUsage::UNIFORM)),
+            "Storage material path must not eagerly allocate legacy per-material UBOs"
+        );
+
+        let (buf1, gen1) = cache
+            .flush_material_storage(&device)
+            .unwrap()
+            .expect("material storage buffer");
+        assert_eq!(cache.material_storage_last_flush_uploads(), 1);
+        assert_eq!(
+            cache.material_storage_last_flush_bytes(),
+            2 * MATERIAL_STORAGE_BYTES
+        );
+
+        // Steady frame: re-query unchanged materials -> ZERO uploads.
+        device.clear_buffer_uploads();
+        let _ = cache.material(&device, &store, uid_a).unwrap();
+        let _ = cache.material(&device, &store, uid_b).unwrap();
+        let (buf2, gen2) = cache
+            .flush_material_storage(&device)
+            .unwrap()
+            .expect("material storage buffer");
+        assert!(buf1.same_resource(&buf2));
+        assert_eq!(gen1, gen2);
+        assert_eq!(cache.material_storage_last_flush_uploads(), 0);
+        assert_eq!(cache.material_storage_last_flush_bytes(), 0);
+        assert!(device.buffer_uploads.borrow().is_empty());
+
+        // Edit only mat_b -> uploads strictly 1 dirty slot (816 bytes at slot_b * 816).
+        mat_b.roughness = 0.15;
+        store.upsert_material(uid_b, Arc::new(mat_b));
+        device.clear_buffer_uploads();
+        let _ = cache.material(&device, &store, uid_a).unwrap();
+        let _ = cache.material(&device, &store, uid_b).unwrap();
+        cache.flush_material_storage(&device).unwrap();
+        assert_eq!(cache.material_storage_last_flush_uploads(), 1);
+        assert_eq!(
+            cache.material_storage_last_flush_bytes(),
+            MATERIAL_STORAGE_BYTES
+        );
+        assert_eq!(
+            device.buffer_uploads.borrow()[0],
+            (
+                "FalxMaterialStorage".into(),
+                (slot_b as usize * MATERIAL_STORAGE_BYTES) as u64,
+                MATERIAL_STORAGE_BYTES
+            )
+        );
+    }
+
+    #[test]
+    fn material_storage_groups_share_bind_group_for_identical_textures_and_invalidate_by_version_without_aba() {
+        use crate::fileloader::cooked::{TextureAsset, TextureMip};
+        use crate::fileloader::shader::CANONICAL_FORWARD_MATERIAL_STORAGE_GROUP1;
+        use crate::render::graph::tests::FakeDevice;
+        use crate::rhi::gpu::Device as _;
+        use std::sync::Arc;
+
+        let device = FakeDevice::default_wgpu_like();
+        let store = AssetStore::default();
+        let mut cache = GpuResourceCache::default();
+        cache.ensure_device(&device).unwrap();
+
+        let make_tex = |rgba: [u8; 4]| {
+            Arc::new(TextureAsset {
+                dimension: CookedTextureDimension::D2,
+                format: CookedPixelFormat::Rgba8UnormSrgb,
+                width: 1,
+                height: 1,
+                layers: 1,
+                mips: vec![TextureMip {
+                    width: 1,
+                    height: 1,
+                    data: rgba.to_vec(),
+                }],
+                sampler: SamplerConfig::default(),
+            })
+        };
+
+        let tex_uid = AssetUid::deterministic("test.mat_share", "albedo");
+        store.upsert_texture(tex_uid, make_tex([255, 0, 0, 255]));
+
+        let uid_untex_a = AssetUid::deterministic("test.mat_share", "untex_a");
+        let uid_untex_b = AssetUid::deterministic("test.mat_share", "untex_b");
+        let uid_tex_c = AssetUid::deterministic("test.mat_share", "tex_c");
+        let uid_tex_d = AssetUid::deterministic("test.mat_share", "tex_d");
+
+        store.upsert_material(
+            uid_untex_a,
+            Arc::new(MaterialAsset {
+                base_color: [1.0, 0.0, 0.0, 1.0],
+                roughness: 0.2,
+                ..MaterialAsset::default_pbr()
+            }),
+        );
+        store.upsert_material(
+            uid_untex_b,
+            Arc::new(MaterialAsset {
+                base_color: [0.0, 1.0, 0.0, 1.0],
+                roughness: 0.8,
+                ..MaterialAsset::default_pbr()
+            }),
+        );
+        store.upsert_material(
+            uid_tex_c,
+            Arc::new(MaterialAsset {
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                base_color_texture: Some(tex_uid),
+                ..MaterialAsset::default_pbr()
+            }),
+        );
+        store.upsert_material(
+            uid_tex_d,
+            Arc::new(MaterialAsset {
+                base_color: [0.5, 0.5, 0.5, 1.0],
+                metallic: 0.9,
+                base_color_texture: Some(tex_uid),
+                ..MaterialAsset::default_pbr()
+            }),
+        );
+
+        let entries: Vec<gpu::BindingLayoutEntry> = CANONICAL_FORWARD_MATERIAL_STORAGE_GROUP1
+            .iter()
+            .map(|spec| {
+                let mut vis = gpu::ShaderStages::empty();
+                if spec.vertex {
+                    vis |= gpu::ShaderStages::VERTEX;
+                }
+                if spec.fragment {
+                    vis |= gpu::ShaderStages::FRAGMENT;
+                }
+                let kind = match spec.kind {
+                    BindingKind::Uniform => gpu::BindingKind::Uniform,
+                    BindingKind::Storage { read_only } => gpu::BindingKind::Storage { read_only },
+                    BindingKind::Texture2D => gpu::BindingKind::Texture2D,
+                    BindingKind::Texture3D => gpu::BindingKind::Texture3D,
+                    BindingKind::TextureCube => gpu::BindingKind::TextureCube,
+                    BindingKind::DepthTexture2D => gpu::BindingKind::DepthTexture2D,
+                    BindingKind::Sampler => gpu::BindingKind::Sampler,
+                    BindingKind::ComparisonSampler => gpu::BindingKind::ComparisonSampler,
+                };
+                gpu::BindingLayoutEntry::new(spec.binding, vis, kind)
+            })
+            .collect();
+        let layout = device.bind_group_layout(&entries).unwrap();
+
+        // Two distinct untextured materials share the exact same @group(1) BindGroup & sort ID!
+        let (ga, slot_a, sort_a) = cache
+            .material_storage_forward_group(&device, &store, uid_untex_a, &layout)
+            .unwrap();
+        let (gb, slot_b, sort_b) = cache
+            .material_storage_forward_group(&device, &store, uid_untex_b, &layout)
+            .unwrap();
+        assert!(
+            ga.same_resource(&gb),
+            "untextured materials must share one @group(1) BindGroup"
+        );
+        assert_eq!(sort_a, sort_b);
+        assert_ne!(slot_a, slot_b);
+
+        // Two distinct materials sharing the same texture also share one @group(1) BindGroup.
+        let (gc, slot_c, sort_c) = cache
+            .material_storage_forward_group(&device, &store, uid_tex_c, &layout)
+            .unwrap();
+        let (gd, slot_d, sort_d) = cache
+            .material_storage_forward_group(&device, &store, uid_tex_d, &layout)
+            .unwrap();
+        assert!(
+            gc.same_resource(&gd),
+            "materials with identical textures must share one @group(1) BindGroup"
+        );
+        assert_eq!(sort_c, sort_d);
+        assert_ne!(slot_c, slot_d);
+        assert!(!ga.same_resource(&gc));
+        assert_ne!(sort_a, sort_c);
+
+        // Hot-swapping tex_uid bumps monotonic version -> rebuilds shared textured group.
+        store.upsert_texture(tex_uid, make_tex([0, 0, 255, 255]));
+        let (gc_new, _, _) = cache
+            .material_storage_forward_group(&device, &store, uid_tex_c, &layout)
+            .unwrap();
+        assert!(
+            !gc.same_resource(&gc_new),
+            "texture hot-swap must invalidate shared @group(1) via monotonic version"
+        );
+
+        // clear_material_bind_groups() drops cached groups cleanly.
+        assert!(cache.material_storage_group_cache_len() > 0);
+        cache.clear_material_bind_groups();
+        assert_eq!(cache.material_storage_group_cache_len(), 0);
+        let (ga_rebuilt, _, _) = cache
+            .material_storage_forward_group(&device, &store, uid_untex_a, &layout)
+            .unwrap();
+        assert!(!ga.same_resource(&ga_rebuilt));
     }
 }

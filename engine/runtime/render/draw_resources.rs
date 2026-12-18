@@ -2,16 +2,17 @@
 
 use crate::foundation::Result;
 use crate::render::features::upload_uniform;
-use crate::render::scene_draw::{ObjectBindGroupCache, ObjectUniformSlab};
+use crate::render::scene_draw::{DrawInstanceBuffer, ObjectBindGroupCache, ObjectUniformSlab};
 use crate::rhi::{gfx, gpu};
 
-/// Per-frame-slot uniform storage reused once its GPU submission completes.
-/// Pass/View/Post/Sky uniforms use `uniform(...)`; visible scene objects pack once per frame into
-/// `object_slab` and reuse `@group(2)` BindGroups through `object_groups`.
+/// Per-frame-slot uniform/instance storage reused once its GPU submission completes.
+/// Pass/View/Post/Sky uniforms use `uniform(...)`; Storage-ABI draws pack 8B/draw instances
+/// into `draw_instances`; legacy custom uniform shaders lazily use `object_slab` + `object_groups`.
 #[derive(Default)]
 pub(crate) struct DrawResources {
     uniforms: Vec<Uniform>,
     next_uniform: usize,
+    pub(crate) draw_instances: DrawInstanceBuffer,
     pub(crate) object_slab: ObjectUniformSlab,
     pub(crate) object_groups: ObjectBindGroupCache,
 }
@@ -23,6 +24,7 @@ struct Uniform {
 
 impl DrawResources {
     pub(crate) fn begin_frame(&mut self, min_uniform_buffer_offset_alignment: u32) {
+        self.draw_instances.begin_frame();
         self.object_slab
             .begin_frame(min_uniform_buffer_offset_alignment);
     }
@@ -191,5 +193,53 @@ mod tests {
         );
         assert_eq!(slot.object_groups.len(), 1);
         assert!(second.same_resource(&draw(&mut slot, &new)));
+    }
+
+    #[test]
+    fn frame_slot_manages_draw_instance_buffer_while_keeping_legacy_slab_idle() {
+        use crate::render::scene_draw::{DRAW_INSTANCE_BYTES, DrawInstance};
+
+        let device = FakeDevice::default_wgpu_like();
+        let align = device.capabilities().min_uniform_buffer_offset_alignment;
+        let mut slot = DrawResources::default();
+
+        slot.begin_frame(align);
+        assert_eq!(
+            slot.draw_instances
+                .push(DrawInstance {
+                    object_index: 0,
+                    material_index: 1
+                })
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            slot.draw_instances
+                .push(DrawInstance {
+                    object_index: 2,
+                    material_index: 3
+                })
+                .unwrap(),
+            1
+        );
+        let (buf, bytes) = slot.draw_instances.flush(&device).unwrap().unwrap();
+        assert_eq!(bytes, (2 * DRAW_INSTANCE_BYTES) as u64);
+        assert!(
+            slot.object_slab.buffer().is_none(),
+            "legacy ObjectUniformSlab must remain unallocated when unused"
+        );
+        slot.finish();
+
+        slot.begin_frame(align);
+        assert_eq!(slot.draw_instances.used_instances(), 0);
+        slot.draw_instances
+            .push(DrawInstance {
+                object_index: 5,
+                material_index: 6,
+            })
+            .unwrap();
+        let (buf2, bytes2) = slot.draw_instances.flush(&device).unwrap().unwrap();
+        assert!(buf.same_resource(&buf2));
+        assert_eq!(bytes2, DRAW_INSTANCE_BYTES as u64);
     }
 }
