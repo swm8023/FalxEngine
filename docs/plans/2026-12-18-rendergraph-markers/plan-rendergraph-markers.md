@@ -97,11 +97,11 @@
 
 **Acceptance:** All workspace tests pass both with and without `profiler` feature, UI tests and build pass, `docs/wiki/engine/profiler.md` accurately documents the unified RenderGraph marker system and `RgScope`, and `git-workflow finalize` completes cleanly.
 
-- [ ] **Step 1:** Run full verification suite in worktree:
+- [x] **Step 1:** Run full verification suite in worktree:
   - `cargo test --workspace`
   - `cargo test --workspace --features falx-runtime/profiler`
   - `node --test engine/editor/ui/src/panels/profiler/profilerCore.test.mjs`
   - `npm run build`
   - Verify `cargo check -p falx-editor-win` (Windows native editor target compiles cleanly).
-- [ ] **Step 2:** Update `docs/wiki/engine/profiler.md` to reflect `RgScope`, RenderGraph-driven CPU/GPU/RenderDoc unified markers, `profiler` feature gating for GPU debug groups, and GPU `DerivedSpan` scope hierarchy.
-- [ ] **Step 3:** Run `git-workflow checkpoint` for wiki update and `git-workflow finalize` with actual verification results.
+- [x] **Step 2:** Update `docs/wiki/engine/profiler.md` to reflect `RgScope`, RenderGraph-driven CPU/GPU/RenderDoc unified markers, `profiler` feature gating for GPU debug groups, and GPU `DerivedSpan` scope hierarchy.
+- [x] **Step 3:** Run `git-workflow checkpoint` for wiki update and `git-workflow finalize` with actual verification results.
