@@ -1,7 +1,7 @@
 //! One scene walk per view for mesh variants, shadow casters, lens apertures, and PassTag prewarming.
 //! Prewarm and RendererList preparation consume the same view-local decisions.
 use super::*;
-use crate::render::features::OFFSCREEN;
+use crate::render::features::{OFFSCREEN, PbrShaders, ShaderIndex};
 use crate::render::scene_draw::PassTag;
 use crate::render::{Frame, TargetKind};
 use std::collections::{HashMap, HashSet};
@@ -33,9 +33,11 @@ pub(crate) struct FrameQueue {
 }
 
 impl FrameQueue {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn collect(
         device: &dyn gpu::Device,
         shaders: PbrShaders<'_>,
+        shader_index: &ShaderIndex,
         cache: &mut GpuResourceCache,
         frame: &Frame,
         present_format: Option<gfx::Format>,
@@ -44,13 +46,13 @@ impl FrameQueue {
     ) -> Result<Self> {
         let mut features = Self::default();
         cache.skinning.begin();
-        if let Some(k) = shaders.skybox() {
+        if let Some(k) = shader_index.skybox() {
             keys.insert(k);
         }
-        if let Some(k) = shaders.shadow(false, false) {
+        if let Some(k) = shader_index.shadow(false, false) {
             keys.insert(k);
         }
-        if let Some(k) = shaders.shadow(true, false) {
+        if let Some(k) = shader_index.shadow(true, false) {
             keys.insert(k);
         }
 
@@ -63,7 +65,7 @@ impl FrameQueue {
             let pre_tag = if full && pass.post_process.enabled() {
                 let plan =
                     post::Plan::new(&pass.post_process, [pass.target.width, pass.target.height]);
-                plan.warm(shaders, format, keys)?;
+                plan.warm(shader_index, format, keys)?;
                 let tag = plan.geometry.map(|role| {
                     if role == "velocity" {
                         PassTag::Velocity
@@ -74,7 +76,7 @@ impl FrameQueue {
                 view.post = Some(plan);
                 tag
             } else {
-                keys.insert(shaders.tone_map(format)?);
+                keys.insert(shader_index.tone_map(format)?);
                 None
             };
             let mirrors = full
@@ -82,10 +84,11 @@ impl FrameQueue {
                     .objects
                     .iter()
                     .any(|obj| obj.reflection_plane.is_some());
-            keys.insert(shaders.forward(
+            keys.insert(shader_index.forward(
                 builtin_uids::lit_shader(),
                 false,
                 AlphaMode::Opaque,
+                false,
                 false,
             )?);
             let mut meshes = Vec::with_capacity(pass.objects.len());
@@ -133,7 +136,7 @@ impl FrameQueue {
                     let is_builtin_lit = summary.shader_uid == builtin_uids::lit_shader();
                     static_vertices &= is_builtin_lit;
                     standard_vertices &= is_builtin_lit
-                        || shaders.has_custom_pass(summary.shader_uid, "velocity");
+                        || shader_index.has_custom_pass(summary.shader_uid, "velocity");
 
                     if obj.cast_shadow
                         && !matches!(summary.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
@@ -180,10 +183,10 @@ impl FrameQueue {
                             });
                         }
                         view.transmitting = true;
-                        keys.insert(shaders.opaque_snapshot()?);
+                        keys.insert(shader_index.opaque_snapshot()?);
                     }
 
-                    if let Some(forward) = shaders.resolve_pass(
+                    if let Some(forward) = shader_index.resolve_pass(
                         summary.shader_uid,
                         PassTag::Forward,
                         summary.use_base_color_texture,
@@ -191,6 +194,8 @@ impl FrameQueue {
                         summary.double_sided,
                         false,
                         None,
+                        None,
+                        false,
                     )? {
                         keys.insert(forward);
                         if forward.blend == gfx::Blend::Replace {
@@ -201,7 +206,7 @@ impl FrameQueue {
                                     } else {
                                         "pre_depth"
                                     };
-                                    shaders.has_custom_pass(summary.shader_uid, r)
+                                    shader_index.has_custom_pass(summary.shader_uid, r)
                                 })
                             {
                                 view.custom_vertices = true;
@@ -212,7 +217,7 @@ impl FrameQueue {
                                 });
                             }
                             if let Some(ptag) = pre_tag
-                                && let Some(pk) = shaders.resolve_pass(
+                                && let Some(pk) = shader_index.resolve_pass(
                                     summary.shader_uid,
                                     ptag,
                                     summary.use_base_color_texture,
@@ -220,6 +225,8 @@ impl FrameQueue {
                                     summary.double_sided,
                                     false,
                                     None,
+                                    None,
+                                    false,
                                 )?
                             {
                                 keys.insert(pk);
@@ -229,7 +236,7 @@ impl FrameQueue {
 
                     if obj.cast_shadow
                         && !matches!(summary.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
-                        && let Some(sk) = shaders.resolve_pass(
+                        && let Some(sk) = shader_index.resolve_pass(
                             summary.shader_uid,
                             PassTag::ShadowDepth,
                             summary.use_base_color_texture,
@@ -237,14 +244,21 @@ impl FrameQueue {
                             summary.double_sided,
                             false,
                             None,
+                            None,
+                            false,
                         )?
                     {
                         keys.insert(sk);
                     }
                 }
+                let cached_bounds = obj.bounds_valid.then_some((
+                    Vec3::from_array(obj.world_center),
+                    Vec3::from_array(obj.world_extent),
+                ));
                 meshes.push(Some(PreparedMesh::new(
                     mesh,
                     obj.model,
+                    cached_bounds,
                     static_vertices,
                     standard_vertices,
                 )));
@@ -252,7 +266,7 @@ impl FrameQueue {
             if full && (mirrors || !view.lenses.is_empty()) {
                 for summary in view.materials.values() {
                     if !matches!(summary.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
-                        && let Some(clip) = shaders.resolve_pass(
+                        && let Some(clip) = shader_index.resolve_pass(
                             summary.shader_uid,
                             PassTag::PlanarDepth,
                             summary.use_base_color_texture,
@@ -260,9 +274,26 @@ impl FrameQueue {
                             summary.double_sided,
                             false,
                             None,
+                            None,
+                            false,
                         )?
                     {
                         keys.insert(clip);
+                    }
+                    // Also warm planar capture clip-discard forward variant (`USE_ALPHA_MASK=true`)
+                    // for transparents and non-clip-depth planar opaque captures.
+                    if let Some(planar_fwd) = shader_index.resolve_pass(
+                        summary.shader_uid,
+                        PassTag::Forward,
+                        summary.use_base_color_texture,
+                        summary.alpha_mode,
+                        summary.double_sided,
+                        false,
+                        None,
+                        None,
+                        true,
+                    )? {
+                        keys.insert(planar_fwd);
                     }
                 }
             }

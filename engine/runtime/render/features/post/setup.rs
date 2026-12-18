@@ -135,7 +135,7 @@ fn prepare_view_post(
         let depth_handle = prepass_depth
             .ok_or_else(|| Error("post_exterior requires prepass depth texture".into()))?;
         Some(ExteriorSetup {
-            pipeline_key: post_key(view.shaders, "post_exterior", SCENE_COLOR, false)?,
+            pipeline_key: post_key(view.shader_index, "post_exterior", SCENE_COLOR, false)?,
             post_uniform: post_uniform.clone(),
             depth_handle,
         })

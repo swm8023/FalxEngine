@@ -193,7 +193,7 @@ pub fn prepare_captures(
             }
         }
     } else {
-        for obj in &pass.objects {
+        for obj in pass.objects.iter() {
             inspect_mirror(obj);
         }
     }
@@ -355,7 +355,7 @@ impl RenderFeature for PlanarFeature {
         };
         let clip_depth = pass_data.clip_depth;
         let forward_pipe = pass_data.forward_group0_pipe;
-        let planar_depth_pipe = view.shaders.shadow(true, false);
+        let planar_depth_pipe = view.shader_index.shadow(true, false);
         let ibl = pass_data.ibl.clone();
         let clear = view.pass.clear;
         let capture_resources: Vec<_> = pass_data.planar_views.clone();

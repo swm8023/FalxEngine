@@ -362,7 +362,9 @@ fn extension_renderer_list_filters_by_layer_mask_and_participates_in_rg_culling(
 
     // Frame 2: tag object with HIGHLIGHT_LAYER -> LayerHighlight runs and submits 1 draw!
     let mut pass2 = pass1;
-    pass2.objects[0].render_layer_mask |= HIGHLIGHT_LAYER;
+    mutate_objects(&mut pass2, |objs| {
+        objs[0].render_layer_mask |= HIGHLIGHT_LAYER;
+    });
     renderer
         .draw(
             &mut dev,
@@ -446,5 +448,147 @@ fn frame_slot_preserves_offscreen_outputs_on_mid_frame_error() {
     assert!(
         view_before.same_resource(view_after),
         "FrameSlot offscreen texture view must survive a failed frame without reallocation"
+    );
+}
+
+#[test]
+fn custom_pass_tag_extension_compiles_on_demand_and_submits_draws() {
+    use crate::render::graph::{RendererListCullPolicy, ResourceStateFlags};
+    use crate::render::scene_draw::{PassTag, RendererListFilter};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CustomOutlineExt {
+        submitted_draws: Arc<AtomicUsize>,
+    }
+
+    impl RenderFeature for CustomOutlineExt {
+        fn name(&self) -> &'static str {
+            "CustomOutlineExt"
+        }
+
+        fn add_passes(
+            &self,
+            graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+            view: &mut ViewBuildContext<'_>,
+        ) -> Result<()> {
+            let scene = graph.blackboard().require::<SceneTextures>()?.clone();
+            let reg = view.create_renderer_list(
+                graph,
+                "CustomOutline",
+                RendererListFilter::forward_opaque(view.primary_cull_view(), false)
+                    .with_pass_tag(PassTag::Custom("custom_outline"))
+                    .with_color_format(SCENE_COLOR),
+            );
+            let Some(pass_data) = view.primary_forward_pass_data() else {
+                return Ok(());
+            };
+            let group0_pipe = pass_data.forward_group0_pipe;
+            let view_buf = pass_data.primary_view_buf.clone();
+            let ibl = pass_data.ibl.clone();
+            let counter = self.submitted_draws.clone();
+
+            let mut pass = graph.add_raster_pass("CustomOutline");
+            let shadow_tok =
+                pass.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
+            pass.use_color_target(0, scene.scene_color, AttachmentAccess::ReadModifyWrite);
+            let list_tok = pass.use_renderer_list(reg.handle, RendererListCullPolicy::CullPassIfEmpty);
+            pass.execute(move |ctx| {
+                let Some(list_id) = ctx.renderer_list_id(list_tok)? else {
+                    return Ok(());
+                };
+                let group0 = crate::render::features::forward::bind_forward_group0(
+                    ctx,
+                    group0_pipe,
+                    &view_buf,
+                    &ibl,
+                    shadow_tok,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                let (rp, env) = ctx.split_raster_and_env()?;
+                rp.set_bind_group(0, &group0);
+                let drawn = env.submit_renderer_list(rp, list_id)?;
+                counter.fetch_add(drawn, Ordering::Relaxed);
+                Ok(())
+            });
+            Ok(())
+        }
+    }
+
+    let mut lib = storage_shader_library();
+    let mk_stage = |kind: Stage| ShaderStage {
+        kind,
+        entry: "main".into(),
+        artifact: ShaderArtifact::Wgsl("dummy.wgsl".into()),
+        constants: Vec::new(),
+        inputs: Vec::new(),
+        workgroup_size: [0, 0, 0],
+    };
+    let ro_storage = BindingKind::Storage { read_only: true };
+    lib.variants.push(ShaderVariant {
+        shader: "assets/shaders/outline.shader.toml".into(),
+        pass: "custom_outline".into(),
+        role: "custom_outline".into(),
+        values: BTreeMap::new(),
+        property_bindings: BTreeMap::new(),
+        bindings: vec![
+            Binding {
+                group: 0,
+                binding: 0,
+                name: "view".into(),
+                kind: BindingKind::Uniform,
+                stages: vec![Stage::Vertex],
+                fields: Vec::new(),
+                minimum_size: Some(2880),
+            },
+            Binding {
+                group: 2,
+                binding: 0,
+                name: "objects".into(),
+                kind: ro_storage,
+                stages: vec![Stage::Vertex],
+                fields: Vec::new(),
+                minimum_size: None,
+            },
+        ],
+        stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+        cull: "front".into(),
+        depth_write: false,
+        blend: "opaque".into(),
+    });
+
+    let submitted = Arc::new(AtomicUsize::new(0));
+    let mut renderer = PbrRenderer::default();
+    let mut dev = FakeDevice::default_wgpu_like();
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+    renderer
+        .extensions
+        .insert(
+            PipelineKind::MainPbr,
+            FeaturePoint::AfterOpaque,
+            CustomOutlineExt {
+                submitted_draws: submitted.clone(),
+            },
+        )
+        .unwrap();
+
+    let frame = Frame {
+        number: 1,
+        pbr_passes: vec![make_test_pass(1, 707, false, false)],
+    };
+    renderer
+        .draw(&mut dev, PbrShaders::web(&lib), &frame)
+        .unwrap();
+    dev.validate_last_submission_bind_groups()
+        .expect("on-demand PassTag::Custom pipeline must validate cleanly");
+    assert_eq!(
+        submitted.load(Ordering::Relaxed),
+        1,
+        "PassTag::Custom('custom_outline') must compile on demand and submit draws without silent drop"
     );
 }

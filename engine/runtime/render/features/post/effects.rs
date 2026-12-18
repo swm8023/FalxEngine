@@ -110,7 +110,7 @@ macro_rules! post_chain {
                 let range = post.plan.ranges.$field.clone();
                 if range.is_empty() { return Ok(()) }
                 let mut scoped = graph.scope($label);
-                schedule_feature(&mut scoped, view.shaders, post, range)
+                schedule_feature(&mut scoped, view.shader_index, post, range)
             }
         }
     };
@@ -172,7 +172,7 @@ impl RenderFeature for PostPreAoFeature {
             return Ok(());
         }
         let mut scoped = graph.scope("PostAO");
-        schedule_feature(&mut scoped, view.shaders, post, range)
+        schedule_feature(&mut scoped, view.shader_index, post, range)
     }
 }
 

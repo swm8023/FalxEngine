@@ -47,7 +47,7 @@ pub struct PbrPass {
     pub shadow_map_size: u32,
     pub environment: EnvironmentProxyDesc,
     pub lights: Vec<PbrLight>,
-    pub objects: Vec<PbrDrawItem>,
+    pub objects: std::sync::Arc<[PbrDrawItem]>,
     pub assets: AssetStore,
 }
 

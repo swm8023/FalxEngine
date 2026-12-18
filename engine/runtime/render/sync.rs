@@ -299,6 +299,7 @@ pub struct RenderScene {
     pub assets: AssetStore,
     last_assets_id: usize,
     last_mesh_generation: u64,
+    cached_draw_items: Option<std::sync::Arc<[crate::render::pbr::PbrDrawItem]>>,
 }
 
 impl RenderScene {
@@ -315,6 +316,7 @@ impl RenderScene {
             assets,
             last_assets_id,
             last_mesh_generation: 0,
+            cached_draw_items: None,
         }
     }
 
@@ -323,8 +325,40 @@ impl RenderScene {
         self.primitives.get(slot as usize)
     }
 
+    /// Returns an immutable `Arc<[PbrDrawItem]>` snapshot shared across cameras and static frames.
+    /// Rebuilt strictly when `apply_delta` mutates primitives, transforms, or resident mesh bounds.
+    pub fn draw_items_snapshot(&mut self) -> std::sync::Arc<[crate::render::pbr::PbrDrawItem]> {
+        if let Some(cached) = &self.cached_draw_items {
+            return std::sync::Arc::clone(cached);
+        }
+        let items: std::sync::Arc<[crate::render::pbr::PbrDrawItem]> = self
+            .primitives
+            .iter()
+            .filter(|prim| prim.desc.visible)
+            .map(|prim| crate::render::pbr::PbrDrawItem {
+                skin: prim.desc.skin.clone(),
+                object_key: prim.object_key,
+                model: prim.model,
+                normal_to_world: prim.normal_to_world,
+                mesh: prim.desc.mesh,
+                materials: prim.desc.materials.clone(),
+                cast_shadow: prim.desc.cast_shadow,
+                receive_shadow: prim.desc.receive_shadow,
+                lightmap: prim.desc.lightmap,
+                reflection_plane: prim.desc.reflection_plane,
+                render_layer_mask: prim.desc.render_layer_mask,
+                world_center: prim.world_center,
+                world_extent: prim.world_extent,
+                bounds_valid: prim.bounds_valid,
+            })
+            .collect();
+        self.cached_draw_items = Some(std::sync::Arc::clone(&items));
+        items
+    }
+
     pub fn apply_delta(&mut self, delta: SceneDelta) -> Result<()> {
         ensure(self.world == delta.world, "World / RenderScene mismatch")?;
+        let mut primitives_changed = false;
         let assets_id = delta.assets.identity();
         if assets_id != self.last_assets_id {
             self.last_assets_id = assets_id;
@@ -338,6 +372,7 @@ impl RenderScene {
             self.lights.clear();
             self.environments.clear();
             self.last_mesh_generation = 0;
+            primitives_changed = true;
         }
         for t in delta.transforms {
             self.transforms
@@ -348,6 +383,7 @@ impl RenderScene {
                 prim.model = t.model;
                 prim.normal_to_world = t.normal_to_world;
                 prim.refresh_bounds(&self.assets);
+                primitives_changed = true;
             }
             if let Some(proxy) = self.lights.get_mut(&t.entity) {
                 proxy.model = t.model;
@@ -381,6 +417,7 @@ impl RenderScene {
                         self.primitives.push(prim);
                         self.entity_to_slot.insert(e, slot);
                     }
+                    primitives_changed = true;
                 }
                 RenderStateDelta::RemoveMesh(e) => {
                     if let Some(slot) = self.entity_to_slot.remove(&e) {
@@ -389,6 +426,7 @@ impl RenderScene {
                         if let Some(swapped) = self.primitives.get(slot) {
                             self.entity_to_slot.insert(swapped.entity, slot as u32);
                         }
+                        primitives_changed = true;
                     }
                 }
                 RenderStateDelta::UpsertLight(e, data) => {
@@ -420,9 +458,13 @@ impl RenderScene {
                         .is_some_and(|(ver, _, _)| ver != prim.bounds_mesh_version)
                 {
                     prim.refresh_bounds(&self.assets);
+                    primitives_changed = true;
                 }
             }
             self.last_mesh_generation = mesh_gen;
+        }
+        if primitives_changed {
+            self.cached_draw_items = None;
         }
         Ok(())
     }
@@ -563,5 +605,68 @@ mod tests {
         assert_eq!(scene.primitive(e2).unwrap().desc.render_layer_mask, 2);
         assert_eq!(scene.primitive(e3).unwrap().desc.render_layer_mask, 4);
         assert_eq!(scene.primitive(e3).unwrap().world_center, [20.0, 2.0, -3.0]);
+    }
+
+    #[test]
+    fn draw_items_snapshot_reuses_arc_on_static_frames_and_invalidates_on_change() {
+        let mut world = World::new(WorldId(2));
+        let assets = AssetStore::default();
+        let mesh_uid = AssetUid::deterministic("test.sync", "snap_box");
+        let mesh_h = assets.upsert_mesh(mesh_uid, Arc::new(test_mesh([-0.5; 3], [0.5; 3])));
+
+        let e1 = world.ecs.spawn();
+        world
+            .ecs
+            .insert(e1, LocalTransform(Transform::default()))
+            .unwrap();
+        world
+            .ecs
+            .insert(
+                e1,
+                MeshRenderer {
+                    mesh: mesh_h,
+                    materials: Vec::new(),
+                    cast_shadow: true,
+                    receive_shadow: true,
+                    lightmap: None,
+                    reflection_plane: None,
+                    render_layer_mask: 1,
+                },
+            )
+            .unwrap();
+        propagate_transforms(&mut world.ecs, 0);
+
+        let mut scene = RenderScene::new(WorldId(2));
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        let snap1 = scene.draw_items_snapshot();
+        assert_eq!(snap1.len(), 1);
+
+        // Static empty delta -> exact same Arc pointer reused (0 rebuild / 0 clone).
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        let snap2 = scene.draw_items_snapshot();
+        assert!(Arc::ptr_eq(&snap1, &snap2));
+
+        // Mutating primitive transform invalidates the snapshot cleanly.
+        world
+            .ecs
+            .insert(
+                e1,
+                LocalTransform(Transform {
+                    translation: [3.0, 0.0, 0.0],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        propagate_transforms(&mut world.ecs, 0);
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        let snap3 = scene.draw_items_snapshot();
+        assert!(!Arc::ptr_eq(&snap2, &snap3));
+        assert_eq!(snap3[0].world_center, [3.0, 0.0, 0.0]);
     }
 }

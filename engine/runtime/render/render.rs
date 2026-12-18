@@ -63,6 +63,10 @@ pub fn render_frame(
             crate::profile_scope!(crate::profiler::MODULE_CPU, "Render::ApplySceneDelta", number);
             scene.apply_delta(delta)?;
         }
+        let objects = {
+            crate::profile_scope!(crate::profiler::MODULE_CPU, "Render::CullingAndCollect", number);
+            scene.draw_items_snapshot()
+        };
         for camera in &cameras {
             ensure(camera.pose.valid(), "invalid render camera")?;
             let pipeline = pipelines
@@ -71,31 +75,6 @@ pub fn render_frame(
             let target = *targets
                 .get(&camera.target)
                 .ok_or_else(|| Error("RenderTarget missing".into()))?;
-
-            let objects = {
-                crate::profile_scope!(crate::profiler::MODULE_CPU, "Render::CullingAndCollect", number);
-                scene
-                    .primitives
-                    .iter()
-                    .filter(|prim| prim.desc.visible)
-                    .map(|prim| pbr::PbrDrawItem {
-                        skin: prim.desc.skin.clone(),
-                        object_key: prim.object_key,
-                        model: prim.model,
-                        normal_to_world: prim.normal_to_world,
-                        mesh: prim.desc.mesh,
-                        materials: prim.desc.materials.clone(),
-                        cast_shadow: prim.desc.cast_shadow,
-                        receive_shadow: prim.desc.receive_shadow,
-                        lightmap: prim.desc.lightmap,
-                        reflection_plane: prim.desc.reflection_plane,
-                        render_layer_mask: prim.desc.render_layer_mask,
-                        world_center: prim.world_center,
-                        world_extent: prim.world_extent,
-                        bounds_valid: prim.bounds_valid,
-                    })
-                    .collect()
-            };
 
             let lights = scene
                 .lights
@@ -118,7 +97,7 @@ pub fn render_frame(
                 shadow_map_size: pipeline.shadow_map_size,
                 environment: scene.active_environment(),
                 lights,
-                objects,
+                objects: std::sync::Arc::clone(&objects),
                 assets: scene.assets.clone(),
             });
         }
