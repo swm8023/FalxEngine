@@ -1155,15 +1155,18 @@ export class MockProfilerGenerator {
       { id: 20, text: "RenderGraph::Compile" },
       { id: 21, text: "RenderGraph::Execute" },
       { id: 22, text: "RHI::Submit" },
-      { id: 23, text: "ShadowMapPass" },
+      { id: 23, text: "ShadowMap" },
       { id: 24, text: "ForwardOpaque+2passes" },
       { id: 25, text: "ForwardOpaque" },
       { id: 26, text: "Skybox" },
       { id: 27, text: "Transparent" },
-      { id: 28, text: "Post::Bloom" },
-      { id: 29, text: "Post::ToneMap" },
-      { id: 30, text: "View_0" },
+      { id: 28, text: "BloomBright" },
+      { id: 29, text: "PostFinal" },
+      { id: 30, text: "MainView/Shadow" },
       { id: 31, text: "AssetBatchSettled" },
+      { id: 32, text: "MainView/Forward" },
+      { id: 33, text: "MainView/PostProcess/Bloom" },
+      { id: 34, text: "MainView/PostProcess/Final" },
     ];
     const modules: ModuleDef[] = [
       { id: 0, flags: 0, colorRgba: 0x3b82f6ff, nameStr: 1 },
@@ -1260,9 +1263,9 @@ export class MockProfilerGenerator {
       if (gpuOn) {
         gpuScopes.push(
           { trackId: 2, moduleId: 1, workKind: GPU_WORK_KIND.Graphics, flags: GPU_SCOPE_FLAG.ApproxClock, nameStr: 23, groupStr: 30, frameId: fid, submissionId: fid + 1, startNs: gpuStart, endNs: gpuStart + shadowNs, memberPassStrs: [23] },
-          { trackId: 2, moduleId: 1, workKind: GPU_WORK_KIND.Graphics, flags: GPU_SCOPE_FLAG.MergedGroup | GPU_SCOPE_FLAG.ApproxClock, nameStr: 24, groupStr: 30, frameId: fid, submissionId: fid + 1, startNs: gpuStart + shadowNs, endNs: gpuStart + shadowNs + fwdNs, memberPassStrs: [25, 26, 27] },
-          { trackId: 2, moduleId: 1, workKind: GPU_WORK_KIND.Compute, flags: GPU_SCOPE_FLAG.ApproxClock, nameStr: 28, groupStr: 30, frameId: fid, submissionId: fid + 1, startNs: gpuStart + shadowNs + fwdNs, endNs: gpuStart + shadowNs + fwdNs + bloomNs, memberPassStrs: [28] },
-          { trackId: 2, moduleId: 1, workKind: GPU_WORK_KIND.Graphics, flags: GPU_SCOPE_FLAG.ApproxClock, nameStr: 29, groupStr: 30, frameId: fid, submissionId: fid + 1, startNs: gpuStart + shadowNs + fwdNs + bloomNs, endNs: gpuEnd, memberPassStrs: [29] }
+          { trackId: 2, moduleId: 1, workKind: GPU_WORK_KIND.Graphics, flags: GPU_SCOPE_FLAG.MergedGroup | GPU_SCOPE_FLAG.ApproxClock, nameStr: 24, groupStr: 32, frameId: fid, submissionId: fid + 1, startNs: gpuStart + shadowNs, endNs: gpuStart + shadowNs + fwdNs, memberPassStrs: [25, 26, 27] },
+          { trackId: 2, moduleId: 1, workKind: GPU_WORK_KIND.Compute, flags: GPU_SCOPE_FLAG.ApproxClock, nameStr: 28, groupStr: 33, frameId: fid, submissionId: fid + 1, startNs: gpuStart + shadowNs + fwdNs, endNs: gpuStart + shadowNs + fwdNs + bloomNs, memberPassStrs: [28] },
+          { trackId: 2, moduleId: 1, workKind: GPU_WORK_KIND.Graphics, flags: GPU_SCOPE_FLAG.ApproxClock, nameStr: 29, groupStr: 34, frameId: fid, submissionId: fid + 1, startNs: gpuStart + shadowNs + fwdNs + bloomNs, endNs: gpuEnd, memberPassStrs: [29] }
         );
       }
       if (rndOn) {
