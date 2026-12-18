@@ -6,8 +6,8 @@ use crate::fileloader::uid::AssetUid;
 use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{CameraPose, Error, Result};
 use crate::render::features::{
-    FrameGlobals, PackedLights, PbrShaders, PipelineExecEnv, PipelineKey, RenderFeature,
-    SCENE_COLOR, SceneTextures, ViewBuildContext,
+    FrameGlobals, PackedLights, PipelineExecEnv, PipelineKey, RenderFeature, SCENE_COLOR,
+    SceneTextures, ShaderIndex, ViewBuildContext,
 };
 use crate::render::graph::{
     AttachmentAccess, HistoryFallback, HistoryReuseMode, RenderGraph, ResourceStateFlags, RgHandle,
@@ -145,51 +145,67 @@ impl Plan {
 
     pub fn warm(
         &self,
-        shaders: PbrShaders<'_>,
+        shader_index: &ShaderIndex,
         format: gfx::Format,
         keys: &mut HashSet<PipelineKey>,
     ) -> Result<()> {
         if let Some(role) = self.geometry {
-            for both in [false, true] {
-                keys.insert(post_key(shaders, role, SCENE_COLOR, both)?);
+            let pass_tag = if role == VELOCITY {
+                crate::render::scene_draw::PassTag::Velocity
+            } else {
+                crate::render::scene_draw::PassTag::PreDepth
+            };
+            let mut warmed_any = false;
+            for alpha in [
+                crate::fileloader::cooked::AlphaMode::Opaque,
+                crate::fileloader::cooked::AlphaMode::Mask,
+            ] {
+                for both in [false, true] {
+                    if let Some(k) = shader_index.resolve_pass(
+                        crate::fileloader::uid::builtin_uids::lit_shader(),
+                        pass_tag,
+                        false,
+                        alpha,
+                        both,
+                        false,
+                        None,
+                        None,
+                        false,
+                    )? {
+                        keys.insert(k);
+                        warmed_any = true;
+                    }
+                }
+            }
+            if !warmed_any {
+                return Err(Error(format!("missing built-in pass {role}")));
             }
         }
         if self.exterior {
-            keys.insert(post_key(shaders, "post_exterior", SCENE_COLOR, false)?);
+            keys.insert(post_key(shader_index, "post_exterior", SCENE_COLOR, false)?);
         }
         if self.dust {
-            keys.insert(post_key(shaders, "post_dust", SCENE_COLOR, false)?);
+            keys.insert(post_key(shader_index, "post_dust", SCENE_COLOR, false)?);
         }
         for step in &self.steps {
-            keys.insert(post_key(shaders, step.role, step.format(format), false)?);
+            keys.insert(post_key(
+                shader_index,
+                step.role,
+                step.format(format),
+                false,
+            )?);
         }
         Ok(())
     }
 }
 
 pub fn post_key(
-    shaders: PbrShaders<'_>,
+    shader_index: &ShaderIndex,
     role: Name,
     format: gfx::Format,
     both: bool,
 ) -> Result<PipelineKey> {
-    let variant = shaders
-        .library
-        .variants
-        .iter()
-        .position(|v| v.role == role && v.shader.starts_with("engine/"))
-        .ok_or_else(|| Error(format!("missing built-in pass {role}")))?;
-    Ok(PipelineKey {
-        variant,
-        reuse_depth: false,
-        color: (role != "pre_depth").then_some(format),
-        cull_override: both.then_some(gfx::CullMode::None),
-        blend: match role {
-            "post_dust" => gfx::Blend::Additive,
-            "post_exterior" => gfx::Blend::Alpha,
-            _ => gfx::Blend::Replace,
-        },
-    })
+    shader_index.post_key(role, format, both)
 }
 
 /// Lightweight per-view temporal metadata; actual history textures are managed by
@@ -227,8 +243,8 @@ pub struct GeometrySetup {
 }
 
 impl GeometrySetup {
-    pub fn pipeline(&self, shaders: PbrShaders<'_>, both: bool) -> Result<PipelineKey> {
-        post_key(shaders, self.role, SCENE_COLOR, both)
+    pub fn pipeline(&self, shader_index: &ShaderIndex, both: bool) -> Result<PipelineKey> {
+        shader_index.post_key(self.role, SCENE_COLOR, both)
     }
 }
 
@@ -442,7 +458,7 @@ impl StepInput {
 
 fn schedule_post_step<'g, 'e>(
     graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
-    shaders: PbrShaders<'_>,
+    shader_index: &ShaderIndex,
     step: &Step,
     handles: &mut HashMap<PostSlot, RgHandle<TextureTag>>,
     dst_handle: RgHandle<TextureTag>,
@@ -450,7 +466,7 @@ fn schedule_post_step<'g, 'e>(
     post_uniform: gfx::Buffer,
     dust_key: Option<PipelineKey>,
 ) -> Result<()> {
-    let pipe_key = post_key(shaders, step.role, dst_format, false)?;
+    let pipe_key = post_key(shader_index, step.role, dst_format, false)?;
     let mut pass = graph.add_raster_pass(step.pass_name);
     let mut resolved_inputs = Vec::with_capacity(step.inputs.len());
     for &(binding_name, logical_input) in &step.inputs {
@@ -557,7 +573,7 @@ fn post_handles(
 
 fn schedule_feature<'g, 'e>(
     graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
-    shaders: PbrShaders<'_>,
+    shader_index: &ShaderIndex,
     post: &mut ViewPostPlan,
     range: std::ops::Range<usize>,
 ) -> Result<()> {
@@ -587,13 +603,13 @@ fn schedule_feature<'g, 'e>(
         }
         let fmt = step.format(output_format);
         let dust_key = if step.draw_dust && post.has_shadow_sun {
-            Some(post_key(shaders, "post_dust", fmt, false)?)
+            Some(post_key(shader_index, "post_dust", fmt, false)?)
         } else {
             None
         };
         schedule_post_step(
             graph,
-            shaders,
+            shader_index,
             step,
             handles,
             dst,

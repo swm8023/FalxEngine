@@ -215,7 +215,7 @@ impl FakeDevice {
                 Vec<Vec<gpu::BindingLayoutEntry>>,
                 Vec<gpu::VertexStepMode>,
             )> = None;
-            let mut bound: [Option<Vec<gpu::BindingLayoutEntry>>; 4] = Default::default();
+            let mut bound: [Option<(Vec<gpu::BindingLayoutEntry>, usize)>; 4] = Default::default();
             let mut bound_vbs: [bool; 4] = [false; 4];
             for rc in commands {
                 match rc {
@@ -227,10 +227,10 @@ impl FakeDevice {
                             fp.vertex_buffer_step_modes.clone(),
                         ));
                     }
-                    gpu::RenderCommand::Binding(idx, bg, _) => {
+                    gpu::RenderCommand::Binding(idx, bg, offsets) => {
                         let entries = bg.get::<Vec<gpu::BindingLayoutEntry>>(self.id)?;
                         if let Some(slot) = bound.get_mut(*idx as usize) {
-                            *slot = Some(entries.clone());
+                            *slot = Some((entries.clone(), offsets.len()));
                         }
                     }
                     gpu::RenderCommand::VertexBuffer(slot, _, _) => {
@@ -243,15 +243,24 @@ impl FakeDevice {
                             return Err(Error(format!("draw without pipeline in pass '{label}'")));
                         };
                         for (idx, exp_entries) in expected.iter().enumerate() {
+                            let expected_dyn = exp_entries
+                                .iter()
+                                .filter(|e| e.has_dynamic_offset)
+                                .count();
                             match bound.get(idx).and_then(Option::as_ref) {
                                 None => {
                                     return Err(Error(format!(
                                         "pass '{label}' pipeline '{plabel}': missing bind group at index {idx} (expected {exp_entries:?})"
                                     )));
                                 }
-                                Some(got) if got != exp_entries => {
+                                Some((got, _)) if got != exp_entries => {
                                     return Err(Error(format!(
                                         "pass '{label}' pipeline '{plabel}': bind group layout mismatch at index {idx}: expected {exp_entries:?}, got {got:?}"
+                                    )));
+                                }
+                                Some((_, got_dyn)) if *got_dyn != expected_dyn => {
+                                    return Err(Error(format!(
+                                        "pass '{label}' pipeline '{plabel}': dynamic offset count mismatch at index {idx}: expected {expected_dyn}, got {got_dyn}"
                                     )));
                                 }
                                 Some(_) => {}

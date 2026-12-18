@@ -4,10 +4,10 @@
 //! `@group(2)` Object with dynamic offset).
 mod queue;
 mod setup;
+mod view_pass;
 pub(crate) use queue::FrameQueue;
-pub use setup::{
-    ForwardIblResources, FrameRendererLists, PlanarCaptureResources, ViewPassResources,
-};
+pub use setup::FrameRendererLists;
+pub use view_pass::{ForwardIblResources, PlanarCaptureResources, ViewPassResources};
 
 use crate::fileloader::{
     cooked::AlphaMode,
@@ -18,9 +18,9 @@ use crate::foundation::math::{Mat4, Vec3};
 use crate::render::cache::{GpuResourceCache, SharedGpuMesh};
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
-    PackedLights, PackedPunctual, PbrShaders, Pipeline, PipelineExecEnv, PipelineKey,
-    RenderFeature, SceneDepthRead, SceneTextures, SkyDraw, VIEW_UNIFORM_BYTES, ViewBuildContext,
-    common, pack_view_uniform, planar, post, shadow, submit_renderer_list_with_group0,
+    PackedLights, PackedPunctual, PipelineExecEnv, PipelineKey, RenderFeature, SceneDepthRead,
+    SceneTextures, SkyDraw, VIEW_UNIFORM_BYTES, ViewBuildContext, common, pack_view_uniform,
+    planar, post, shadow, submit_renderer_list_with_group0,
 };
 use crate::render::graph::{
     AttachmentAccess, FromBlackboard, PassContext, RenderGraph, RendererListCullPolicy,
@@ -55,10 +55,12 @@ impl PreparedMesh {
     pub(crate) fn new(
         mesh: SharedGpuMesh,
         model: Mat4,
+        cached_bounds: Option<(Vec3, Vec3)>,
         static_vertices: bool,
         standard_vertices: bool,
     ) -> Self {
-        let (world_center, world_extent) = world_bounds(model, mesh.aabb_min, mesh.aabb_max);
+        let (world_center, world_extent) =
+            cached_bounds.unwrap_or_else(|| world_bounds(model, mesh.aabb_min, mesh.aabb_max));
         Self {
             mesh,
             static_vertices,
@@ -163,7 +165,7 @@ impl RenderFeature for PrePassFeature {
             .as_ref()
             .and_then(|p| p.geometry.as_ref())
             .map(|g| {
-                let pipe = g.pipeline(view.shaders, false)?;
+                let pipe = g.pipeline(view.shader_index, false)?;
                 Ok::<_, crate::foundation::Error>((g.role, g.uniform.clone(), pipe))
             })
             .transpose()?
@@ -373,7 +375,7 @@ impl RenderFeature for OpaqueSnapshotFeature {
         let Some(snapshot_tex) = scene.opaque_snapshot else {
             return Ok(());
         };
-        let pipe_key = view.shaders.opaque_snapshot()?;
+        let pipe_key = view.shader_index.opaque_snapshot()?;
         common::add_fullscreen_pass(
             graph,
             "OpaqueSnapshot",

@@ -1,48 +1,21 @@
-//! Frame-level `FrameRendererLists` managing two-stage early coarse culling, per-view Pass
-//! Group 0 resources, Setup filter registration, and Post-Cull parallel list compilation.
+//! Frame-level `FrameRendererLists` managing two-stage early coarse culling, visible-union
+//! object preparation, Setup filter registration, and Post-Cull parallel SRP-Batcher compilation.
 
 use super::queue::MaterialSummary;
+use super::view_pass;
 use super::*;
+use crate::fileloader::shader::{MaterialAbi, ObjectAbi};
+use crate::render::features::{PbrShaders, PipelineCache, ShaderIndex};
 use crate::render::graph::{RenderGraph, RgResolvedResources};
 use crate::render::scene_draw::{
     CompiledRendererList, CullFrustum, CullObjectMeta, CullViewKind, DrawBindingMode, DrawGeometry,
-    DrawItem, DrawPayload, FilterObjectMeta, FilterSubmeshMeta, MatchedDrawList,
-    ObjectUniformData, ParallelRunner, PassTag, RegisteredRendererList, RendererListFilter,
-    RendererListSystem, SortContext, SortKey, SortKeyInput, SortMode, ViewCull,
-    filter_visible_draws,
+    DrawInstance, DrawItem, DrawPayload, FilterObjectMeta, FilterSubmeshMeta, MatchedDrawList,
+    ObjectStorageBindGroupCache, ObjectUniformData, ParallelRunner, PassTag,
+    PersistentObjectStorage, RegisteredRendererList, RendererListFilter, RendererListSystem,
+    SortContext, SortKey, SortKeyInput, SortMode, ViewCull, filter_visible_draws,
 };
 use crate::scene::AssetStore;
-use std::collections::HashMap;
-
-/// Pass-level IBL and shadow sampler resources bound once in `@group(0)`.
-#[derive(Clone)]
-pub struct ForwardIblResources {
-    pub irr_view: gfx::TextureView,
-    pub pre_view: gfx::TextureView,
-    pub brdf_view: gfx::TextureView,
-    pub ibl_sampler: gfx::Sampler,
-    pub shadow_sampler: gfx::Sampler,
-}
-
-/// Pass-level Group 0 resources for one planar mirror or refractive lens capture.
-#[derive(Clone)]
-pub struct PlanarCaptureResources {
-    pub near_view_buf: gfx::Buffer,
-    pub near_depth_buf: Option<gfx::Buffer>,
-    pub far_view_buf: Option<gfx::Buffer>,
-    pub far_depth_buf: Option<gfx::Buffer>,
-    pub sky: Option<SkyDraw>,
-}
-
-/// Pass-level Group 0 resources prepared once per view (no per-object or per-material data).
-pub struct ViewPassResources {
-    pub forward_group0_pipe: PipelineKey,
-    pub primary_view_buf: gfx::Buffer,
-    pub ibl: ForwardIblResources,
-    pub primary_sky: Option<SkyDraw>,
-    pub planar_views: Vec<PlanarCaptureResources>,
-    pub clip_depth: bool,
-}
+use std::collections::{HashMap, HashSet};
 
 struct ViewObjectRecord {
     mesh: SharedGpuMesh,
@@ -58,6 +31,7 @@ struct ViewObjectRecord {
 }
 
 struct ViewSceneContext {
+    view_key: u64,
     cull: ViewCull,
     filter_objects: Vec<Option<FilterObjectMeta>>,
     object_records: Vec<Option<ViewObjectRecord>>,
@@ -68,37 +42,33 @@ struct ViewSceneContext {
     assets: AssetStore,
 }
 
-/// Coordinates all `RendererList` instances across every view in a RenderGraph frame.
-pub struct FrameRendererLists {
-    pub system: RendererListSystem,
-    runner: ParallelRunner,
-    views: Vec<Option<ViewSceneContext>>,
-    list_owners: Vec<Option<usize>>,
-    list_group0_pipes: Vec<Vec<PipelineKey>>,
+struct ResolvedDraw {
+    pkey: PipelineKey,
+    mat_group: Option<(gfx::Bindings, u32)>,
+    obj_group: (gfx::Bindings, u32),
+    storage_instance: Option<DrawInstance>,
+    legacy_object_offset: u32,
 }
 
-impl Default for FrameRendererLists {
-    fn default() -> Self {
-        Self::new(ParallelRunner::new())
-    }
+/// Coordinates all `RendererList` instances across every view in a RenderGraph frame.
+#[derive(Default)]
+pub struct FrameRendererLists {
+    pub system: RendererListSystem,
+    views: Vec<Option<ViewSceneContext>>,
+    list_owners: Vec<Option<usize>>,
+    list_group0_pipe: Vec<Option<PipelineKey>>,
 }
 
 impl FrameRendererLists {
-    pub fn new(runner: ParallelRunner) -> Self {
-        Self {
-            system: RendererListSystem::new(),
-            runner,
-            views: Vec::new(),
-            list_owners: Vec::new(),
-            list_group0_pipes: Vec::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn group0_pipes(&self, list_id: u16) -> &[PipelineKey] {
-        self.list_group0_pipes
+    pub fn group0_pipe(&self, list_id: u16) -> Option<PipelineKey> {
+        self.list_group0_pipe
             .get(list_id as usize)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+            .copied()
+            .flatten()
     }
 
     pub fn view_cull(&self, view_idx: usize) -> Option<&ViewCull> {
@@ -125,15 +95,17 @@ impl FrameRendererLists {
     }
 
     /// Runs early two-stage coarse culling (Stage 1: Primary + dirty Shadows; Stage 2: visible
-    /// Planar mirrors/lenses) and builds Pass-level Group 0 uniforms + filter metadata.
+    /// Planar mirrors/lenses), builds filter/object metadata strictly for the visible union,
+    /// and delegates Pass-level Group 0 uniform preparation to `view_pass`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_view(
         &mut self,
         view_idx: usize,
         graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
         device: &dyn gpu::Device,
-        shaders: PbrShaders<'_>,
-        pipelines: &HashMap<PipelineKey, Pipeline>,
+        runner: &ParallelRunner,
+        shader_index: &ShaderIndex,
+        pipelines: &PipelineCache,
         cache: &mut GpuResourceCache,
         resources: &mut DrawResources,
         pass: &PbrPass,
@@ -200,7 +172,7 @@ impl FrameRendererLists {
 
         let mut view_cull = {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "ViewCull::Stage1");
-            ViewCull::stage1(&self.runner, &cull_objects, primary_frustum, &shadow_frustums)
+            ViewCull::stage1(runner, &cull_objects, primary_frustum, &shadow_frustums)
         };
         if let Some(update) = shadow_update {
             for (i, tile) in update.tiles.iter_mut().enumerate() {
@@ -215,10 +187,11 @@ impl FrameRendererLists {
                 .primary()
                 .map(|r| r.visible_objects.as_slice())
                 .unwrap_or(&[]);
-            let mut caps = planar::prepare_captures(pass, view_proj, size, lenses, Some(primary_visible));
+            let mut caps =
+                planar::prepare_captures(pass, view_proj, size, lenses, Some(primary_visible));
             if !caps.views.is_empty() {
                 let descs = planar::stage2_cull_descs(&caps, pass.camera.near, pass.camera.far);
-                let ids = view_cull.append_views(&self.runner, &cull_objects, &descs);
+                let ids = view_cull.append_views(runner, &cull_objects, &descs);
                 planar::assign_stage2_cull_ids(&mut caps, &ids);
                 scene.planar_colors = planar::allocate_planar_handles(graph, &mut caps);
             }
@@ -229,9 +202,19 @@ impl FrameRendererLists {
 
         let clip_depth = !custom_vertices
             && (pass.post_process.enabled() || !captures.surfaces.is_empty())
-            && shaders.shadow(true, false).is_some();
+            && shader_index.shadow(true, false).is_some();
 
-        // 4. Build FilterObjectMeta and ViewObjectRecord (no GPU per-object buffer upload yet!).
+        // 4. Build FilterObjectMeta and ViewObjectRecord STRICTLY for the Stage 1 + Stage 2
+        //    visible object union — frustum-culled objects perform zero submesh/light/lightmap work.
+        let mut visible_mask = vec![false; pass.objects.len()];
+        for vres in view_cull.views() {
+            for &obj_idx in &vres.visible_objects {
+                if let Some(slot) = visible_mask.get_mut(obj_idx as usize) {
+                    *slot = true;
+                }
+            }
+        }
+
         let default_white = cache.fallbacks().white_view.clone();
         let mut filter_objects = vec![None; pass.objects.len()];
         let mut object_records: Vec<Option<ViewObjectRecord>> =
@@ -240,6 +223,9 @@ impl FrameRendererLists {
         let mut next_mesh_id = 1u32;
 
         for (obj_idx, obj) in pass.objects.iter().enumerate() {
+            if !visible_mask[obj_idx] {
+                continue;
+            }
             let Some(prepared) = meshes[obj_idx].as_ref() else {
                 continue;
             };
@@ -340,219 +326,29 @@ impl FrameRendererLists {
             });
         }
 
-        // 5. Build Pass-level Group 0 resources (View uniform, IBL, Skybox, Planar capture views).
-        let (sky_view, irr_view, pre_view, pre_max_mip, brdf_view, ibl_sampler, has_ibl) =
-            if let Some(ibl_h) = pass.environment.ibl
-                && let Some(gpu_ibl) = cache.ibl(device, &pass.assets, ibl_h)?
-            {
-                (
-                    gpu_ibl.skybox_view.clone(),
-                    gpu_ibl.irradiance_view.clone(),
-                    gpu_ibl.prefilter_view.clone(),
-                    gpu_ibl.prefilter_max_mip,
-                    gpu_ibl.brdf_lut_view.clone(),
-                    gpu_ibl.sampler.clone(),
-                    1.0_f32,
-                )
-            } else {
-                let fb = cache.fallbacks();
-                (
-                    fb.neutral_cube_view.clone(),
-                    fb.neutral_cube_view.clone(),
-                    fb.neutral_cube_view.clone(),
-                    0.0_f32,
-                    fb.white_view.clone(),
-                    fb.clamp_sampler.clone(),
-                    0.0_f32,
-                )
-            };
-        let shadow_sampler = cache.fallbacks().shadow_sampler.clone();
-        let ibl = ForwardIblResources {
-            irr_view,
-            pre_view,
-            brdf_view,
-            ibl_sampler: ibl_sampler.clone(),
-            shadow_sampler,
-        };
-
-        let make_view_buf = |resources: &mut DrawResources,
-                             vp: Mat4,
-                             cam_eye: Vec3,
-                             is_capture: bool,
-                             plane: [f32; 4],
-                             transform: [f32; 4]|
-         -> Result<gfx::Buffer> {
-            let exposure = if post_plan.is_some() || is_capture {
-                1.0
-            } else {
-                pass.exposure
-            };
-            let has_ssr = !is_capture && post_plan.is_some_and(|p| p.ssr_history.is_some());
-            let mut bytes = pack_view_uniform(
-                vp,
-                lights.shadow_vp,
-                cam_eye.to_array(),
-                lights.sun_dir,
-                lights.sun_radius,
-                lights.sun_baked,
-                lights.sun_color,
-                lights.punctual.len() as u32,
-                lights.shadow_enabled,
-                lights.shadow_bias,
-                1.0 / shadow_size as f32,
-                pass.environment.ambient_color,
-                pass.environment.ambient_intensity,
-                pass.environment.ibl_intensity,
-                pre_max_mip,
-                exposure,
-                has_ibl,
-                &lights.punctual,
-                animation_seconds,
-                post_plan.map_or(0., |p| p.next.sample_phase()),
-                pass.environment.probe,
-                if is_capture && pass.post_process.fog {
-                    let [r, g, b] = pass.post_process.exterior_color;
-                    [r, g, b, -pass.post_process.exterior_density]
-                } else {
-                    [
-                        pass.camera.near,
-                        pass.camera.far,
-                        pass.post_process.ssr_distance,
-                        if has_ssr {
-                            pass.post_process.ssr_strength
-                        } else {
-                            0.
-                        },
-                    ]
-                },
-            );
-            for x in plane.into_iter().chain(transform) {
-                bytes.extend_from_slice(&x.to_le_bytes());
-            }
-            debug_assert_eq!(bytes.len(), VIEW_UNIFORM_BYTES);
-            resources.uniform(device, &bytes)
-        };
-
-        let make_sky = |resources: &mut DrawResources,
-                        vp: Mat4,
-                        cam_eye: Vec3,
-                        exposure: f32|
-         -> Result<Option<SkyDraw>> {
-            let Some(sk) = shaders.skybox().filter(|k| pipelines.contains_key(k)) else {
-                return Ok(None);
-            };
-            let mut sky_bytes = Vec::with_capacity(112);
-            sky_bytes.extend_from_slice(&matrix_bytes(vp.inverse()));
-            for f in [
-                cam_eye.x,
-                cam_eye.y,
-                cam_eye.z,
-                1.0,
-                pass.environment.skybox_intensity,
-                exposure,
-                has_ibl,
-                if pass.environment.probe.is_some() {
-                    1.0
-                } else {
-                    0.0
-                },
-                pass.environment.ambient_color[0] * pass.environment.ambient_intensity,
-                pass.environment.ambient_color[1] * pass.environment.ambient_intensity,
-                pass.environment.ambient_color[2] * pass.environment.ambient_intensity,
-                1.0,
-            ] {
-                sky_bytes.extend_from_slice(&f.to_le_bytes());
-            }
-            let sky_buf = resources.uniform(device, &sky_bytes)?;
-            Ok(Some(SkyDraw {
-                pipeline_key: sk,
-                sky_buf,
-                sky_view: sky_view.clone(),
-                sampler: ibl_sampler.clone(),
-            }))
-        };
-
-        let make_clip_depth_buf = |resources: &mut DrawResources,
-                                   vp: Mat4,
-                                   plane: [f32; 4]|
-         -> Result<gfx::Buffer> {
-            let mut bytes = Vec::with_capacity(80);
-            bytes.extend_from_slice(&matrix_bytes(vp));
-            for c in plane {
-                bytes.extend_from_slice(&c.to_le_bytes());
-            }
-            resources.uniform(device, &bytes)
-        };
-
-        let primary_view_buf = make_view_buf(resources, view_proj, eye, false, [0.0; 4], [0.0; 4])?;
-        let primary_exposure = if post_plan.is_some() { 1.0 } else { pass.exposure };
-        let primary_sky = make_sky(resources, view_proj, eye, primary_exposure)?;
-
-        let mut planar_views = Vec::with_capacity(captures.views.len());
-        let mut planar_receivers = Vec::with_capacity(captures.views.len());
-        for pv in &captures.views {
-            planar_receivers.push((pv.receiver.to_array(), pv.transform.to_array()));
-            let near_view_buf = make_view_buf(
-                resources,
-                pv.view_proj,
-                pv.eye,
-                true,
-                pv.plane.to_array(),
-                pv.capture.to_array(),
-            )?;
-            let near_depth_buf = if clip_depth {
-                Some(make_clip_depth_buf(
-                    resources,
-                    pv.view_proj,
-                    pv.plane.to_array(),
-                )?)
-            } else {
-                None
-            };
-            let (far_view_buf, far_depth_buf, sky_vp, sky_eye) =
-                if let Some(far) = pv.diverging() {
-                    let fvb = make_view_buf(
-                        resources,
-                        far.view_proj,
-                        far.eye,
-                        true,
-                        far.plane.to_array(),
-                        far.capture.to_array(),
-                    )?;
-                    let fdb = if clip_depth {
-                        Some(make_clip_depth_buf(
-                            resources,
-                            far.view_proj,
-                            far.plane.to_array(),
-                        )?)
-                    } else {
-                        None
-                    };
-                    (Some(fvb), fdb, far.view_proj, far.eye)
-                } else {
-                    (None, None, pv.view_proj, pv.eye)
-                };
-            let sky = make_sky(resources, sky_vp, sky_eye, 1.0)?;
-            planar_views.push(PlanarCaptureResources {
-                near_view_buf,
-                near_depth_buf,
-                far_view_buf,
-                far_depth_buf,
-                sky,
-            });
-        }
-
-        let forward_group0_pipe = shaders.forward(
-            builtin_uids::lit_shader(),
-            false,
-            AlphaMode::Opaque,
-            false,
+        // 5. Build Pass-level Group 0 resources (View uniform, IBL, Skybox, Planar captures).
+        let (view_pass_res, planar_receivers) = view_pass::build_view_pass_resources(
+            device,
+            shader_index,
+            pipelines,
+            cache,
+            resources,
+            pass,
+            lights,
+            view_proj,
+            eye,
+            shadow_size,
+            post_plan,
+            &captures,
+            clip_depth,
+            animation_seconds,
         )?;
 
         if self.views.len() <= view_idx {
             self.views.resize_with(view_idx + 1, || None);
         }
         self.views[view_idx] = Some(ViewSceneContext {
+            view_key: pass.view_key,
             cull: view_cull,
             filter_objects,
             object_records,
@@ -563,17 +359,7 @@ impl FrameRendererLists {
             assets: pass.assets.clone(),
         });
         let _ = &mut captures;
-        Ok((
-            captures,
-            ViewPassResources {
-                forward_group0_pipe,
-                primary_view_buf,
-                ibl,
-                primary_sky,
-                planar_views,
-                clip_depth,
-            },
-        ))
+        Ok((captures, view_pass_res))
     }
 
     /// Setup-time filter matching against the view's precomputed `ViewCull` result.
@@ -603,18 +389,25 @@ impl FrameRendererLists {
         reg
     }
 
-    /// Post-cull batch preparation executed strictly for surviving non-empty renderer lists:
-    /// 1. Packs unique visible objects into `ObjectUniformSlab` once & uploads in a single transfer.
-    /// 2. Resolves cached Group 1 (Material) and Group 2 (Object + dynamic offset) BindGroups.
-    /// 3. Builds and sorts every surviving `CompiledRendererList` in parallel via `ParallelRunner`.
+    /// Post-cull SRP-Batcher compilation executed strictly for surviving non-empty renderer lists:
+    /// 1. Resolves PSOs on demand via `PipelineCache::get_or_create`, upserts persistent Storage
+    ///    object slots (dirty-only diff), and allocates LegacyUniform slab entries only if needed.
+    /// 2. Flushes dirty object/material storage ranges and resolves shared `@group(1)` & `@group(2)`
+    ///    BindGroups into lock-free read-only tables.
+    /// 3. Builds & sorts every surviving `CompiledRendererList` via the persistent `ParallelRunner`.
+    /// 4. Packs sorted Storage `DrawInstance` records into Vertex Buffer Slot 1 in one GPU upload.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_alive_lists(
         &mut self,
         device: &dyn gpu::Device,
         shaders: PbrShaders<'_>,
-        pipelines: &HashMap<PipelineKey, Pipeline>,
+        shader_index: &ShaderIndex,
+        pipeline_cache: &mut PipelineCache,
         cache: &mut GpuResourceCache,
         resources: &mut DrawResources,
+        object_storages: &mut HashMap<u64, PersistentObjectStorage>,
+        object_storage_groups: &mut HashMap<u64, ObjectStorageBindGroupCache>,
+        runner: &ParallelRunner,
         alive_list_ids: &[u16],
         resolved: &RgResolvedResources<'_>,
     ) -> Result<()> {
@@ -624,51 +417,30 @@ impl FrameRendererLists {
         let caps = device.capabilities();
         let is_tile_based = caps.is_tile_based;
         let black_view = cache.fallbacks().black_view.clone();
+        let empty_layout = cache.fallbacks().empty_layout.clone();
         let empty_bind_group = cache.fallbacks().empty_bind_group.clone();
 
-        // Helper: determine whether a list renders the primary camera (eligible for planar receiver
-        // transforms and opaque snapshot binding) vs a planar capture / shadow / prepass.
-        let is_primary_forward = |view: &ViewSceneContext, filter: &RendererListFilter| -> bool {
-            filter.pass_tag == PassTag::Forward
-                && view
-                    .cull
-                    .get(filter.cull_view)
-                    .is_some_and(|c| c.kind == CullViewKind::Primary)
+        let cull_kind_of = |view: &ViewSceneContext, filter: &RendererListFilter| {
+            view.cull.get(filter.cull_view).map(|c| c.kind)
         };
+        let is_primary_forward = |view: &ViewSceneContext, filter: &RendererListFilter| -> bool {
+            filter.pass_tag == PassTag::Forward && cull_kind_of(view, filter) == Some(CullViewKind::Primary)
+        };
+        let is_planar_capture_forward =
+            |view: &ViewSceneContext, filter: &RendererListFilter| -> bool {
+                filter.pass_tag == PassTag::Forward
+                    && matches!(
+                        cull_kind_of(view, filter),
+                        Some(CullViewKind::PlanarCapture(_) | CullViewKind::PlanarDiverging(_))
+                    )
+            };
 
-        // Pass A: pack unique visible (view_idx, object_index, planar_receiver_idx) into ObjectUniformSlab.
-        type SlabKey = (usize, u32, Option<u16>);
-        let mut slab_offsets: HashMap<SlabKey, u32> = HashMap::new();
-        for &list_id in alive_list_ids {
-            let Some(view_idx) = self.list_owners.get(list_id as usize).copied().flatten() else {
-                continue;
-            };
-            let Some(view) = self.views.get(view_idx).and_then(Option::as_ref) else {
-                continue;
-            };
-            let (Some(filter), Some(matched)) =
-                (self.system.filter(list_id), self.system.matched(list_id))
-            else {
-                continue;
-            };
-            let use_receiver = is_primary_forward(view, filter);
-            for r in &matched.refs {
-                let receiver_idx = if use_receiver { r.planar_index } else { None };
-                let skey = (view_idx, r.object_index, receiver_idx);
-                if slab_offsets.contains_key(&skey) {
-                    continue;
-                }
-                let Some(rec) = view
-                    .object_records
-                    .get(r.object_index as usize)
-                    .and_then(Option::as_ref)
-                else {
-                    continue;
-                };
+        let make_object_data =
+            |view: &ViewSceneContext, rec: &ViewObjectRecord, receiver_idx: Option<u16>| {
                 let (planar_plane, planar_tr) = receiver_idx
                     .and_then(|pi| view.planar_receivers.get(pi as usize).copied())
                     .unwrap_or(([0.0; 4], [0.0; 4]));
-                let data = ObjectUniformData {
+                ObjectUniformData {
                     model: rec.model,
                     normal_to_world: rec.normal_to_world,
                     lightmap_uv: rec.lightmap_uv,
@@ -682,32 +454,16 @@ impl FrameRendererLists {
                     ],
                     planar_receiver_plane: planar_plane,
                     planar_receiver_transform: planar_tr,
-                };
-                let offset = resources.object_slab.push(&data)?;
-                slab_offsets.insert(skey, offset);
-            }
-        }
-        let Some(slab_buf) = resources.object_slab.flush(device)? else {
-            return Ok(());
-        };
-        let slab_stride = resources.object_slab.stride();
+                }
+            };
 
-        // Pass B: resolve unique PipelineKeys, cached Group 1 (Material), and cached Group 2 (Object)
-        // BindGroups into read-only lookup maps so Pass C runs lock-free in parallel.
-        let mut pso_sort_ids: HashMap<PipelineKey, u32> = HashMap::new();
-        let mut next_pso_id = 1u32;
-
-        type MatGroupKey = (usize, AssetUid, bool);
-        let mut mat_groups: HashMap<MatGroupKey, (u32, gfx::Bindings)> = HashMap::new();
-        let mut next_mat_id = 1u32;
-
-        type ObjGroupKey = (usize, usize, usize);
-        let mut obj_groups: HashMap<ObjGroupKey, (u32, gfx::Bindings)> = HashMap::new();
-        let mut next_obj_id = 1u32;
-
-        let mut resolved_draw_keys: HashMap<(u16, usize), PipelineKey> = HashMap::new();
-        let mut list_pass_group_indices: HashMap<(u16, PipelineKey), u16> = HashMap::new();
-        self.list_group0_pipes.clear();
+        // Pass 1: On-demand PSO resolution + persistent Storage upsert + lazy LegacyUniform packing.
+        self.list_group0_pipe.clear();
+        let mut draw_pkeys: HashMap<u16, Vec<Option<PipelineKey>>> =
+            HashMap::with_capacity(alive_list_ids.len());
+        let mut touched_storage_views: HashSet<u64> = HashSet::new();
+        let mut storage_object_slots: HashMap<(u64, u64, Option<u16>), u32> = HashMap::new();
+        let mut legacy_slab_offsets: HashMap<(usize, u32, Option<u16>), u32> = HashMap::new();
 
         for &list_id in alive_list_ids {
             let Some(view_idx) = self.list_owners.get(list_id as usize).copied().flatten() else {
@@ -721,19 +477,12 @@ impl FrameRendererLists {
             else {
                 continue;
             };
-            let mut g0_layout_to_idx: HashMap<usize, u16> = HashMap::new();
-            let mut g0_pipes: Vec<PipelineKey> = Vec::new();
             let primary_fwd = is_primary_forward(view, filter);
-            let snapshot_view = if primary_fwd {
-                view.opaque_snapshot_handle
-                    .and_then(|h| resolved.texture_view(h))
-            } else {
-                None
-            };
-            let is_cutout_pass = matches!(
-                filter.pass_tag,
-                PassTag::ShadowDepth | PassTag::ShadowMask | PassTag::PlanarDepth | PassTag::PreDepth | PassTag::Velocity
-            );
+            let force_alpha_mask_variant =
+                is_planar_capture_forward(view, filter) && !filter.reuse_depth;
+
+            let mut list_pkeys = vec![None; matched.refs.len()];
+            let mut first_g0_pipe: Option<PipelineKey> = None;
 
             for (ref_idx, r) in matched.refs.iter().enumerate() {
                 let summary = view
@@ -747,42 +496,196 @@ impl FrameRendererLists {
                         double_sided: r.double_sided,
                         transmissive: r.transmissive,
                     });
-                let Some(pkey) = shaders.resolve_pass(
+                let Some(pkey) = shader_index.resolve_pass(
                     summary.shader_uid,
                     filter.pass_tag,
                     summary.use_base_color_texture,
                     summary.alpha_mode,
                     summary.double_sided,
                     filter.reuse_depth,
-                    None,
+                    filter.color_format,
+                    filter.depth_format,
+                    force_alpha_mask_variant,
                 )?
                 else {
                     continue;
                 };
-                let Some(pipe) = pipelines.get(&pkey) else {
+                let pipe =
+                    pipeline_cache.get_or_create(device, shaders, pkey, &empty_layout)?;
+                let obj_abi = pipe.object_abi;
+
+                if first_g0_pipe.is_none() {
+                    first_g0_pipe = Some(pkey);
+                }
+                list_pkeys[ref_idx] = Some(pkey);
+
+                let Some(rec) = view
+                    .object_records
+                    .get(r.object_index as usize)
+                    .and_then(Option::as_ref)
+                else {
                     continue;
                 };
-                resolved_draw_keys.insert((list_id, ref_idx), pkey);
-                let g0_layout_key = pipe.layout(0).map_or(0, |l| l.resource_key());
-                let pass_group_idx = *g0_layout_to_idx.entry(g0_layout_key).or_insert_with(|| {
-                    let idx = g0_pipes.len() as u16;
-                    g0_pipes.push(pkey);
-                    idx
-                });
-                list_pass_group_indices.insert((list_id, pkey), pass_group_idx);
-                pso_sort_ids.entry(pkey).or_insert_with(|| {
-                    let id = next_pso_id;
-                    next_pso_id = next_pso_id.saturating_add(1);
-                    id
-                });
+                let receiver_idx = if primary_fwd { r.planar_index } else { None };
+                match obj_abi {
+                    ObjectAbi::StorageForward | ObjectAbi::StorageMinimal => {
+                        if touched_storage_views.insert(view.view_key) {
+                            object_storages
+                                .entry(view.view_key)
+                                .or_default()
+                                .begin_frame();
+                            object_storage_groups
+                                .entry(view.view_key)
+                                .or_default()
+                                .begin_frame();
+                        }
+                        let skey = (view.view_key, r.object_key, receiver_idx);
+                        if !storage_object_slots.contains_key(&skey) {
+                            let data = make_object_data(view, rec, receiver_idx);
+                            let slot = object_storages
+                                .get_mut(&view.view_key)
+                                .expect("storage initialized")
+                                .upsert((r.object_key, receiver_idx), &data);
+                            storage_object_slots.insert(skey, slot);
+                        }
+                    }
+                    ObjectAbi::LegacyUniform => {
+                        let lkey = (view_idx, r.object_index, receiver_idx);
+                        if !legacy_slab_offsets.contains_key(&lkey) {
+                            let data = make_object_data(view, rec, receiver_idx);
+                            let offset = resources.object_slab.push(&data)?;
+                            legacy_slab_offsets.insert(lkey, offset);
+                        }
+                    }
+                }
+            }
 
-                // Group 1 (Material): cross-frame cached on GpuResourceCache.
-                let g1_bindings = pipe.bindings(1);
-                if !g1_bindings.is_empty()
-                    && let Some(g1_layout) = pipe.layout(1)
-                {
-                    let mkey = (g1_layout.resource_key(), r.material_uid, is_cutout_pass);
-                    if !mat_groups.contains_key(&mkey) {
+            if let Some(g0) = first_g0_pipe {
+                let slot = list_id as usize;
+                if self.list_group0_pipe.len() <= slot {
+                    self.list_group0_pipe.resize(slot + 1, None);
+                }
+                self.list_group0_pipe[slot] = Some(g0);
+            }
+            draw_pkeys.insert(list_id, list_pkeys);
+        }
+
+        // Pass 2: Flush dirty persistent ObjectStorage buffers & lazy LegacyUniform slab, then
+        // resolve shared @group(1) (Material) & @group(2) (Object) BindGroups.
+        let mut view_storage_bufs: HashMap<u64, gfx::Buffer> =
+            HashMap::with_capacity(touched_storage_views.len());
+        for &view_key in &touched_storage_views {
+            if let Some(storage) = object_storages.get_mut(&view_key)
+                && let Some(buf) = storage.flush(device)?
+            {
+                view_storage_bufs.insert(view_key, buf);
+            }
+        }
+        let legacy_slab = if !legacy_slab_offsets.is_empty() {
+            resources
+                .object_slab
+                .flush(device)?
+                .map(|buf| (buf, resources.object_slab.stride()))
+        } else {
+            None
+        };
+
+        let mut legacy_mat_sort_ids: HashMap<usize, u32> = HashMap::new();
+        let mut next_legacy_mat_sort_id = 1u32 << 16;
+        let mut legacy_obj_sort_ids: HashMap<usize, u32> = HashMap::new();
+        let mut next_legacy_obj_sort_id = 1u32 << 16;
+
+        let mut resolved_lists: HashMap<u16, Vec<Option<ResolvedDraw>>> =
+            HashMap::with_capacity(alive_list_ids.len());
+
+        for &list_id in alive_list_ids {
+            let Some(view_idx) = self.list_owners.get(list_id as usize).copied().flatten() else {
+                continue;
+            };
+            let Some(view) = self.views.get(view_idx).and_then(Option::as_ref) else {
+                continue;
+            };
+            let (Some(filter), Some(matched)) =
+                (self.system.filter(list_id), self.system.matched(list_id))
+            else {
+                continue;
+            };
+            let Some(list_pkeys) = draw_pkeys.get(&list_id) else {
+                continue;
+            };
+            let primary_fwd = is_primary_forward(view, filter);
+            let snapshot_view = if primary_fwd {
+                view.opaque_snapshot_handle
+                    .and_then(|h| resolved.texture_view(h))
+            } else {
+                None
+            };
+            let is_cutout_pass = matches!(
+                filter.pass_tag,
+                PassTag::ShadowDepth
+                    | PassTag::ShadowMask
+                    | PassTag::PlanarDepth
+                    | PassTag::PreDepth
+                    | PassTag::Velocity
+            );
+
+            let mut out_draws: Vec<Option<ResolvedDraw>> =
+                (0..matched.refs.len()).map(|_| None).collect();
+
+            for (ref_idx, r) in matched.refs.iter().enumerate() {
+                let Some(pkey) = list_pkeys[ref_idx] else {
+                    continue;
+                };
+                let Some(pipe) = pipeline_cache.get(&pkey) else {
+                    continue;
+                };
+                let Some(rec) = view
+                    .object_records
+                    .get(r.object_index as usize)
+                    .and_then(Option::as_ref)
+                else {
+                    continue;
+                };
+                let receiver_idx = if primary_fwd { r.planar_index } else { None };
+
+                // Resolve @group(1) Material BindGroup & material storage slot.
+                let (mat_group, material_slot) = match pipe.material_abi {
+                    MaterialAbi::None => {
+                        let mg = pipe
+                            .layout(1)
+                            .is_some()
+                            .then(|| (empty_bind_group.clone(), 0u32));
+                        (mg, 0u32)
+                    }
+                    MaterialAbi::StorageForward => {
+                        let Some(g1_layout) = pipe.layout(1) else {
+                            continue;
+                        };
+                        let (bg, slot, sort_id) = cache.material_storage_forward_group(
+                            device,
+                            &view.assets,
+                            r.material_uid,
+                            g1_layout,
+                        )?;
+                        (Some((bg, sort_id)), slot)
+                    }
+                    MaterialAbi::StorageCutout => {
+                        let Some(g1_layout) = pipe.layout(1) else {
+                            continue;
+                        };
+                        let (bg, slot, sort_id) = cache.material_storage_cutout_group(
+                            device,
+                            &view.assets,
+                            r.material_uid,
+                            g1_layout,
+                        )?;
+                        (Some((bg, sort_id)), slot)
+                    }
+                    MaterialAbi::LegacyUniform => {
+                        let Some(g1_layout) = pipe.layout(1) else {
+                            continue;
+                        };
+                        let g1_bindings = pipe.bindings(1);
                         let bg = if is_cutout_pass {
                             cache.material_cutout_group(
                                 device,
@@ -800,90 +703,127 @@ impl FrameRendererLists {
                                 g1_bindings,
                             )?
                         };
-                        let id = next_mat_id;
-                        next_mat_id = next_mat_id.saturating_add(1);
-                        mat_groups.insert(mkey, (id, bg));
+                        let sort_id = *legacy_mat_sort_ids
+                            .entry(bg.resource_key())
+                            .or_insert_with(|| {
+                                let id = next_legacy_mat_sort_id;
+                                next_legacy_mat_sort_id = next_legacy_mat_sort_id.wrapping_add(1);
+                                id
+                            });
+                        (Some((bg, sort_id)), 0u32)
                     }
-                }
+                };
 
-                // Group 2 (Object + dynamic offset + optional lightmap/planar_color).
-                let g2_bindings = pipe.bindings(2);
-                if !g2_bindings.is_empty()
-                    && let Some(g2_layout) = pipe.layout(2)
-                    && let Some(rec) = view
-                        .object_records
-                        .get(r.object_index as usize)
-                        .and_then(Option::as_ref)
-                {
-                    let planar_view: &gfx::TextureView = if primary_fwd {
-                        if let Some(pi) = r.planar_index
-                            && let Some(&handle) = view.planar_color_handles.get(pi as usize)
-                            && let Some(v) = resolved.texture_view(handle)
-                        {
-                            v
-                        } else if r.transmissive {
-                            snapshot_view.unwrap_or(&black_view)
-                        } else {
-                            &black_view
-                        }
+                // Resolve @group(2) Object BindGroup & object index / dynamic offset.
+                let Some(g2_layout) = pipe.layout(2) else {
+                    continue;
+                };
+                let planar_view: &gfx::TextureView = if primary_fwd {
+                    if let Some(pi) = r.planar_index
+                        && let Some(&handle) = view.planar_color_handles.get(pi as usize)
+                        && let Some(v) = resolved.texture_view(handle)
+                    {
+                        v
+                    } else if r.transmissive {
+                        snapshot_view.unwrap_or(&black_view)
                     } else {
                         &black_view
-                    };
-                    let uses_lm = g2_bindings.iter().any(|b| b.name == "lightmap");
-                    let uses_pl = g2_bindings.iter().any(|b| b.name == "planar_color");
-                    let okey = (
-                        g2_layout.resource_key(),
-                        if uses_lm {
-                            rec.lightmap_view.resource_key()
-                        } else {
-                            0
-                        },
-                        if uses_pl {
-                            planar_view.resource_key()
-                        } else {
-                            0
-                        },
-                    );
-                    if !obj_groups.contains_key(&okey) {
+                    }
+                } else {
+                    &black_view
+                };
+
+                let (obj_group, object_slot, legacy_object_offset) = match pipe.object_abi {
+                    ObjectAbi::StorageForward => {
+                        let Some(objects_buf) = view_storage_bufs.get(&view.view_key) else {
+                            continue;
+                        };
+                        let Some(&slot) =
+                            storage_object_slots.get(&(view.view_key, r.object_key, receiver_idx))
+                        else {
+                            continue;
+                        };
+                        let (bg, sort_id) = object_storage_groups
+                            .entry(view.view_key)
+                            .or_default()
+                            .get_or_create_forward(
+                                device,
+                                g2_layout,
+                                objects_buf,
+                                &rec.lightmap_view,
+                                planar_view,
+                            )?;
+                        ((bg, sort_id), slot, 0u32)
+                    }
+                    ObjectAbi::StorageMinimal => {
+                        let Some(objects_buf) = view_storage_bufs.get(&view.view_key) else {
+                            continue;
+                        };
+                        let Some(&slot) =
+                            storage_object_slots.get(&(view.view_key, r.object_key, receiver_idx))
+                        else {
+                            continue;
+                        };
+                        let (bg, sort_id) = object_storage_groups
+                            .entry(view.view_key)
+                            .or_default()
+                            .get_or_create_minimal(device, g2_layout, objects_buf)?;
+                        ((bg, sort_id), slot, 0u32)
+                    }
+                    ObjectAbi::LegacyUniform => {
+                        let Some((slab_buf, slab_stride)) = legacy_slab.as_ref() else {
+                            continue;
+                        };
+                        let Some(&offset) =
+                            legacy_slab_offsets.get(&(view_idx, r.object_index, receiver_idx))
+                        else {
+                            continue;
+                        };
                         let bg = resources.object_groups.get_or_create_for_bindings(
                             device,
                             g2_layout,
-                            g2_bindings,
-                            &slab_buf,
-                            slab_stride,
+                            pipe.bindings(2),
+                            slab_buf,
+                            *slab_stride,
                             &rec.lightmap_view,
                             planar_view,
                         )?;
-                        let id = next_obj_id;
-                        next_obj_id = next_obj_id.saturating_add(1);
-                        obj_groups.insert(okey, (id, bg));
+                        let sort_id = *legacy_obj_sort_ids
+                            .entry(bg.resource_key())
+                            .or_insert_with(|| {
+                                let id = next_legacy_obj_sort_id;
+                                next_legacy_obj_sort_id = next_legacy_obj_sort_id.wrapping_add(1);
+                                id
+                            });
+                        ((bg, sort_id), 0u32, offset)
                     }
-                }
+                };
+
+                let storage_instance = pipe.uses_instance_slot1.then_some(DrawInstance {
+                    object_index: object_slot,
+                    material_index: material_slot,
+                });
+
+                out_draws[ref_idx] = Some(ResolvedDraw {
+                    pkey,
+                    mat_group,
+                    obj_group,
+                    storage_instance,
+                    legacy_object_offset,
+                });
             }
 
-            if !g0_pipes.is_empty() {
-                let slot = list_id as usize;
-                if self.list_group0_pipes.len() <= slot {
-                    self.list_group0_pipes.resize_with(slot + 1, Vec::new);
-                }
-                self.list_group0_pipes[slot] = g0_pipes;
-            }
+            resolved_lists.insert(list_id, out_draws);
         }
 
-        // Pass C: lock-free parallel build & 64-bit SortKey sorting across all alive lists!
+        // Pass 3: Lock-free parallel build & 64-bit SortKey sorting across all alive lists.
         let views_ref = &self.views;
         let list_owners_ref = &self.list_owners;
-        let slab_offsets_ref = &slab_offsets;
-        let pso_sort_ids_ref = &pso_sort_ids;
-        let mat_groups_ref = &mat_groups;
-        let obj_groups_ref = &obj_groups;
-        let resolved_draw_keys_ref = &resolved_draw_keys;
-        let list_pass_group_indices_ref = &list_pass_group_indices;
-        let empty_bind_group_ref = &empty_bind_group;
-        let black_key = black_view.resource_key();
+        let resolved_lists_ref = &resolved_lists;
+        let pipelines_ref: &PipelineCache = pipeline_cache;
 
         self.system.build_alive_lists(
-            &self.runner,
+            runner,
             alive_list_ids,
             |list_id: u16, filter: &RendererListFilter, matched: &MatchedDrawList| {
                 let Some(view_idx) = list_owners_ref.get(list_id as usize).copied().flatten()
@@ -896,24 +836,10 @@ impl FrameRendererLists {
                 let Some(cull_res) = view.cull.get(filter.cull_view) else {
                     return Ok(CompiledRendererList::default());
                 };
-                let frustum = cull_res.frustum;
-                let primary_fwd =
-                    filter.pass_tag == PassTag::Forward && cull_res.kind == CullViewKind::Primary;
-                let snapshot_key = if primary_fwd {
-                    view.opaque_snapshot_handle
-                        .and_then(|h| resolved.texture_view(h))
-                        .map(gfx::TextureView::resource_key)
-                } else {
-                    None
+                let Some(resolved_draws) = resolved_lists_ref.get(&list_id) else {
+                    return Ok(CompiledRendererList::default());
                 };
-                let is_cutout_pass = matches!(
-                    filter.pass_tag,
-                    PassTag::ShadowDepth
-                        | PassTag::ShadowMask
-                        | PassTag::PlanarDepth
-                        | PassTag::PreDepth
-                        | PassTag::Velocity
-                );
+                let frustum = cull_res.frustum;
                 let sort_ctx = SortContext {
                     is_tile_based,
                     reuse_depth: filter.reuse_depth,
@@ -923,17 +849,16 @@ impl FrameRendererLists {
                 let mut out_pipelines: Vec<gfx::GraphicsPipeline> = Vec::new();
                 let mut local_pipe_map: HashMap<PipelineKey, u16> = HashMap::new();
                 let mut out_mat_groups: Vec<gfx::Bindings> = Vec::new();
-                let mut local_mat_map: HashMap<MatGroupKey, u16> = HashMap::new();
-                let mut empty_mat_idx: Option<u16> = None;
+                let mut local_mat_map: HashMap<usize, u16> = HashMap::new();
                 let mut out_obj_groups: Vec<gfx::Bindings> = Vec::new();
-                let mut local_obj_map: HashMap<ObjGroupKey, u16> = HashMap::new();
+                let mut local_obj_map: HashMap<usize, u16> = HashMap::new();
 
                 let mut items = Vec::with_capacity(matched.refs.len());
                 for (ref_idx, r) in matched.refs.iter().enumerate() {
-                    let Some(&pkey) = resolved_draw_keys_ref.get(&(list_id, ref_idx)) else {
+                    let Some(rd) = resolved_draws.get(ref_idx).and_then(Option::as_ref) else {
                         continue;
                     };
-                    let Some(pipe) = pipelines.get(&pkey) else {
+                    let Some(pipe) = pipelines_ref.get(&rd.pkey) else {
                         continue;
                     };
                     let Some(rec) = view
@@ -946,90 +871,32 @@ impl FrameRendererLists {
                     let Some(sub) = rec.mesh.submeshes.get(r.submesh_index as usize) else {
                         continue;
                     };
-                    let receiver_idx = if primary_fwd { r.planar_index } else { None };
-                    let Some(&object_offset) =
-                        slab_offsets_ref.get(&(view_idx, r.object_index, receiver_idx))
-                    else {
-                        continue;
-                    };
 
-                    let pipeline_idx = *local_pipe_map.entry(pkey).or_insert_with(|| {
+                    let pipeline_idx = *local_pipe_map.entry(rd.pkey).or_insert_with(|| {
                         let idx = out_pipelines.len() as u16;
                         out_pipelines.push(pipe.raw.clone());
                         idx
                     });
-                    let pass_group_idx = list_pass_group_indices_ref
-                        .get(&(list_id, pkey))
-                        .copied()
-                        .unwrap_or(0);
-                    let pipeline_sort_id = pso_sort_ids_ref.get(&pkey).copied().unwrap_or(0);
 
                     let (material_group_idx, material_sort_id) =
-                        if !pipe.bindings(1).is_empty()
-                            && let Some(g1_layout) = pipe.layout(1)
-                        {
-                            let mkey = (g1_layout.resource_key(), r.material_uid, is_cutout_pass);
-                            if let Some((sort_id, bg)) = mat_groups_ref.get(&mkey) {
-                                let idx = *local_mat_map.entry(mkey).or_insert_with(|| {
-                                    let idx = out_mat_groups.len() as u16;
-                                    out_mat_groups.push(bg.clone());
-                                    idx
-                                });
-                                (Some(idx), *sort_id)
-                            } else {
-                                (None, 0)
-                            }
-                        } else if pipe.layout(1).is_some() {
-                            // Explicitly bind the shared empty BindGroup for pipelines whose
-                            // @group(1) slot is padded with an empty BindGroupLayout (e.g.
-                            // shadow_depth) so WebGPU/Dawn never sees an unset or stale slot 1.
-                            let idx = *empty_mat_idx.get_or_insert_with(|| {
+                        if let Some((bg, sort_id)) = rd.mat_group.as_ref() {
+                            let idx = *local_mat_map.entry(bg.resource_key()).or_insert_with(|| {
                                 let idx = out_mat_groups.len() as u16;
-                                out_mat_groups.push(empty_bind_group_ref.clone());
+                                out_mat_groups.push(bg.clone());
                                 idx
                             });
-                            (Some(idx), 0)
+                            (Some(idx), *sort_id)
                         } else {
                             (None, 0)
                         };
 
-                    let g2_bindings = pipe.bindings(2);
-                    let Some(g2_layout) = pipe.layout(2) else {
-                        continue;
-                    };
-                    let planar_key = if primary_fwd {
-                        if let Some(pi) = r.planar_index
-                            && let Some(&handle) = view.planar_color_handles.get(pi as usize)
-                            && let Some(v) = resolved.texture_view(handle)
-                        {
-                            v.resource_key()
-                        } else if r.transmissive {
-                            snapshot_key.unwrap_or(black_key)
-                        } else {
-                            black_key
-                        }
-                    } else {
-                        black_key
-                    };
-                    let uses_lm = g2_bindings.iter().any(|b| b.name == "lightmap");
-                    let uses_pl = g2_bindings.iter().any(|b| b.name == "planar_color");
-                    let okey = (
-                        g2_layout.resource_key(),
-                        if uses_lm {
-                            rec.lightmap_view.resource_key()
-                        } else {
-                            0
-                        },
-                        if uses_pl { planar_key } else { 0 },
-                    );
-                    let Some((obj_sort_id, obj_bg)) = obj_groups_ref.get(&okey) else {
-                        continue;
-                    };
-                    let object_group_idx = *local_obj_map.entry(okey).or_insert_with(|| {
-                        let idx = out_obj_groups.len() as u16;
-                        out_obj_groups.push(obj_bg.clone());
-                        idx
-                    });
+                    let (obj_bg, obj_sort_id) = &rd.obj_group;
+                    let object_group_idx =
+                        *local_obj_map.entry(obj_bg.resource_key()).or_insert_with(|| {
+                            let idx = out_obj_groups.len() as u16;
+                            out_obj_groups.push(obj_bg.clone());
+                            idx
+                        });
 
                     let sub_center = view
                         .filter_objects
@@ -1051,7 +918,7 @@ impl FrameRendererLists {
                             view_depth,
                             near: frustum.near,
                             far: frustum.far,
-                            pipeline_id: pipeline_sort_id,
+                            pipeline_id: pipe.pso_sort_id,
                             material_id: material_sort_id,
                             mesh_id: rec.mesh_sort_id,
                             object_group_id: *obj_sort_id,
@@ -1060,13 +927,24 @@ impl FrameRendererLists {
                         },
                     );
 
-                    let _ = pass_group_idx;
+                    // For Storage draws, stash `ref_idx` temporarily so Pass 4 packs
+                    // `DrawInstanceBuffer` sequentially in final sorted draw order.
+                    let binding_mode = if rd.storage_instance.is_some() {
+                        DrawBindingMode::Storage {
+                            instance_slot: ref_idx as u32,
+                        }
+                    } else {
+                        DrawBindingMode::LegacyUniform {
+                            object_offset: rd.legacy_object_offset,
+                        }
+                    };
+
                     items.push(DrawItem {
                         sort_key: sort_key.0,
                         pipeline_idx,
                         material_group_idx,
                         object_group_idx,
-                        binding_mode: DrawBindingMode::LegacyUniform { object_offset },
+                        binding_mode,
                         geometry: DrawGeometry::IndexedMesh {
                             vertex_buffer: rec.mesh.vertex_buffer.clone(),
                             vertex_bytes: rec.mesh.vertex_bytes,
@@ -1091,6 +969,45 @@ impl FrameRendererLists {
                     payload: DrawPayload::Indexed(items),
                 })
             },
-        )
+        )?;
+
+        // Pass 4: Pack Vertex Slot 1 `DrawInstanceBuffer` sequentially in sorted draw order
+        // across all alive lists and flush in a single GPU transfer.
+        let mut storage_lists = Vec::new();
+        for &list_id in alive_list_ids {
+            let Some(resolved_draws) = resolved_lists.get(&list_id) else {
+                continue;
+            };
+            let Some(compiled) = self.system.compiled_mut(list_id) else {
+                continue;
+            };
+            let DrawPayload::Indexed(items) = &mut compiled.payload;
+            let mut list_has_storage = false;
+            for item in items.iter_mut() {
+                if let DrawBindingMode::Storage { instance_slot } = &mut item.binding_mode {
+                    let ref_idx = *instance_slot as usize;
+                    if let Some(inst) = resolved_draws
+                        .get(ref_idx)
+                        .and_then(Option::as_ref)
+                        .and_then(|rd| rd.storage_instance)
+                    {
+                        *instance_slot = resources.draw_instances.push(inst)?;
+                        list_has_storage = true;
+                    }
+                }
+            }
+            if list_has_storage {
+                storage_lists.push(list_id);
+            }
+        }
+        if let Some((inst_buf, inst_bytes)) = resources.draw_instances.flush(device)? {
+            for list_id in storage_lists {
+                if let Some(compiled) = self.system.compiled_mut(list_id) {
+                    compiled.draw_instances = Some((inst_buf.clone(), inst_bytes));
+                }
+            }
+        }
+
+        Ok(())
     }
 }

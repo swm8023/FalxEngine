@@ -19,7 +19,7 @@ impl RenderFeature for ToneMapFeature {
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
-        let tk = view.shaders.tone_map(scene.output_format)?;
+        let tk = view.shader_index.tone_map(scene.output_format)?;
         common::add_fullscreen_pass(
             graph,
             "ToneMap",

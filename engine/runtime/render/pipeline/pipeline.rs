@@ -14,14 +14,17 @@ use crate::foundation::{Error, Result, TargetId};
 use crate::render::cache::GpuResourceCache;
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
-    DEPTH, FrameGlobals, OFFSCREEN, PbrShaders, Pipeline, PipelineExecEnv, PipelineKey,
-    SCENE_COLOR, SHADOW_DEPTH, SceneTextures, ViewBuildContext, ViewPreparedData,
-    build_pipeline_with_empty, collect_lights, forward, post, shadow,
+    DEPTH, FrameGlobals, OFFSCREEN, PbrShaders, PipelineCache, PipelineExecEnv, SCENE_COLOR,
+    SHADOW_DEPTH, SceneTextures, ShaderIndex, ViewBuildContext, ViewPreparedData, collect_lights,
+    forward, post, shadow,
 };
 use crate::render::graph::{
     RenderGraphCache, ResourceStateFlags, RgCaptureMode, RgTextureDesc,
 };
-use crate::render::scene_draw::ParallelRunner;
+use crate::render::scene_draw::{
+    DEFAULT_OBJECT_RETIRE_IDLE_FRAMES, ObjectStorageBindGroupCache, ParallelRunner,
+    PersistentObjectStorage,
+};
 use crate::render::{Frame, RenderTarget, TargetKind};
 use crate::rhi::{gfx, gpu};
 use std::collections::{HashMap, HashSet};
@@ -44,9 +47,13 @@ struct FrameSlot {
 #[derive(Default)]
 pub struct PbrRenderer {
     device: Option<gfx::DeviceId>,
-    pipelines: HashMap<PipelineKey, Pipeline>,
+    shader_index: ShaderIndex,
+    pipeline_cache: PipelineCache,
     cache: GpuResourceCache,
     rg_cache: RenderGraphCache,
+    object_storages: HashMap<u64, PersistentObjectStorage>,
+    object_storage_groups: HashMap<u64, ObjectStorageBindGroupCache>,
+    parallel_runner: ParallelRunner,
     frames: Vec<FrameSlot>,
     last_prewarmed: bool,
     post_states: HashMap<u64, post::ViewPostState>,
@@ -135,8 +142,10 @@ impl PbrRenderer {
     #[cfg(any(target_arch = "wasm32", feature = "native-editor"))]
     pub(crate) fn reset_shaders(&mut self) {
         self.cache.skinning = Default::default();
+        self.cache.clear_material_bind_groups();
+        self.shader_index.clear();
+        self.pipeline_cache.clear();
         self.frames.clear();
-        self.pipelines.clear();
         self.post_states.clear();
         self.atlases.clear();
         self.rg_cache.reset_device_resources();
@@ -199,7 +208,9 @@ impl PbrRenderer {
             return Ok(false);
         }
         if self.device != Some(device.id()) {
-            self.pipelines.clear();
+            self.pipeline_cache.clear();
+            self.object_storages.clear();
+            self.object_storage_groups.clear();
             self.frames.clear();
             self.post_states.clear();
             self.atlases.clear();
@@ -207,6 +218,10 @@ impl PbrRenderer {
             self.device = Some(device.id());
         }
         self.cache.ensure_device(device)?;
+        if self.shader_index.ensure_library(shaders.library) {
+            self.pipeline_cache.clear();
+            self.cache.clear_material_bind_groups();
+        }
         self.animation_seconds += f64::from(frame.pbr_passes[0].dt);
 
         // Keep authored settings untouched when the device cannot sample depth.
@@ -293,7 +308,7 @@ impl PbrRenderer {
         let min_ubo_align = device.capabilities().min_uniform_buffer_offset_alignment;
         let frame_slot = &mut self.frames[slot_idx];
         frame_slot.resources.begin_frame(min_ubo_align);
-        let mut frame_lists = forward::FrameRendererLists::new(ParallelRunner::new());
+        let mut frame_lists = forward::FrameRendererLists::new();
         let mut atlases = HashMap::new();
         let mut pending_post_states = HashMap::new();
 
@@ -404,7 +419,8 @@ impl PbrRenderer {
                         view_idx,
                         device,
                         shaders,
-                        pipelines: &self.pipelines,
+                        shader_index: &self.shader_index,
+                        pipelines: &self.pipeline_cache,
                         cache: &mut self.cache,
                         resources: &mut frame_slot.resources,
                         frame_lists: &mut frame_lists,
@@ -440,7 +456,8 @@ impl PbrRenderer {
                             view_idx,
                             g,
                             view_ctx.device,
-                            view_ctx.shaders,
+                            &self.parallel_runner,
+                            view_ctx.shader_index,
                             view_ctx.pipelines,
                             view_ctx.cache,
                             view_ctx.resources,
@@ -483,15 +500,19 @@ impl PbrRenderer {
             }
 
             let mut exec_env = PipelineExecEnv {
-                pipelines: &self.pipelines,
+                pipelines: &mut self.pipeline_cache,
                 frame_lists: &mut frame_lists,
                 globals: &frame_globals,
             };
             let mut encoder = device.encoder();
             #[cfg(feature = "profiler")]
             encoder.set_profile_frame(frame.number);
+            let shader_index_ref = &self.shader_index;
             let cache_ref = &mut self.cache;
             let resources_ref = &mut frame_slot.resources;
+            let object_storages_ref = &mut self.object_storages;
+            let object_storage_groups_ref = &mut self.object_storage_groups;
+            let runner_ref = &self.parallel_runner;
             let outputs = graph.compile_and_execute_with_lists(
                 device,
                 &mut encoder,
@@ -500,9 +521,13 @@ impl PbrRenderer {
                     env.frame_lists.prepare_alive_lists(
                         dev,
                         shaders,
+                        shader_index_ref,
                         env.pipelines,
                         cache_ref,
                         resources_ref,
+                        object_storages_ref,
+                        object_storage_groups_ref,
+                        runner_ref,
                         alive_list_ids,
                         resolved,
                     )
@@ -532,6 +557,16 @@ impl PbrRenderer {
         // succeeds, preserving every active camera (built-in and extension histories alike).
         let active_views: HashSet<u64> = atlases.keys().copied().collect();
         self.rg_cache.retire_missing_view_histories(&active_views);
+        self.object_storages
+            .retain(|k, _| active_views.contains(k));
+        self.object_storage_groups
+            .retain(|k, _| active_views.contains(k));
+        for storage in self.object_storages.values_mut() {
+            storage.retire_stale(DEFAULT_OBJECT_RETIRE_IDLE_FRAMES);
+        }
+        for groups in self.object_storage_groups.values_mut() {
+            groups.end_frame_gc();
+        }
         self.rg_cache.commit_frame_submission(4);
         frame_slot.resources.finish();
         frame_slot.submission = Some(submission);
@@ -576,6 +611,7 @@ impl PbrRenderer {
         let features = forward::FrameQueue::collect(
             device,
             shaders,
+            &self.shader_index,
             &mut self.cache,
             frame,
             present_format,
@@ -583,16 +619,8 @@ impl PbrRenderer {
             &mut keys,
         )?;
         let empty_layout = self.cache.fallbacks().empty_layout.clone();
-        for key in keys {
-            if let std::collections::hash_map::Entry::Vacant(e) = self.pipelines.entry(key) {
-                e.insert(build_pipeline_with_empty(
-                    device,
-                    shaders,
-                    key,
-                    Some(&empty_layout),
-                )?);
-            }
-        }
+        self.pipeline_cache
+            .warm_keys(device, shaders, keys, &empty_layout)?;
         Ok(features)
     }
 }
@@ -861,9 +889,15 @@ mod tests {
             shadow_map_size: 256,
             environment: Default::default(),
             lights: Vec::new(),
-            objects,
+            objects: Arc::from(objects),
             assets,
         }
+    }
+
+    fn mutate_objects(pass: &mut PbrPass, f: impl FnOnce(&mut Vec<PbrDrawItem>)) {
+        let mut objs = pass.objects.to_vec();
+        f(&mut objs);
+        pass.objects = Arc::from(objs);
     }
 
     #[test]
@@ -874,7 +908,9 @@ mod tests {
         pass.camera.eye = [0., 0., 3.];
         pass.camera.look_at = [0.; 3];
         pass.post_process.taa = true;
-        pass.objects[0].reflection_plane = Some([0., 0., 1., -0.5]);
+        mutate_objects(&mut pass, |objs| {
+            objs[0].reflection_plane = Some([0., 0., 1., -0.5]);
+        });
         let lens = Lens {
             object_index: 1,
             slot: (pass.objects[1].object_key, 0),
@@ -1220,8 +1256,11 @@ mod tests {
             ..Default::default()
         }));
         let uid = AssetUid::deterministic("test", "/skin");
-        pass.objects[0].mesh = pass.assets.upsert_mesh(uid, Arc::new(mesh));
-        pass.objects[0].skin = Some(crate::render::skinning::SkinPose(Arc::from([Mat4::IDENTITY])));
+        let skin_mesh = pass.assets.upsert_mesh(uid, Arc::new(mesh));
+        mutate_objects(&mut pass, |objs| {
+            objs[0].mesh = skin_mesh;
+            objs[0].skin = Some(crate::render::skinning::SkinPose(Arc::from([Mat4::IDENTITY])));
+        });
         let frame = Frame { number: 1, pbr_passes: vec![pass] };
         assert!(renderer.draw(&mut dev, PbrShaders::web(&lib), &frame).unwrap());
         let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
@@ -1237,7 +1276,8 @@ mod tests {
         let pending_mesh_uid = AssetUid::deterministic("test", "/assets/meshes/pending_chair");
 
         let mut pass = make_test_pass(1, 300, false, false);
-        pass.objects[0].mesh = pass.assets.mesh_handle(pending_mesh_uid);
+        let pending_h = pass.assets.mesh_handle(pending_mesh_uid);
+        mutate_objects(&mut pass, |objs| objs[0].mesh = pending_h);
         let frame_missing = Frame {
             number: 1,
             pbr_passes: vec![pass.clone()],
@@ -1286,8 +1326,10 @@ mod tests {
 
         // Place transmissive glass object far behind the camera so Stage 1 coarse cull rejects it.
         let mut pass = make_test_pass(1, 400, true, true);
-        pass.objects[1].model = Mat4::from_translation([0.0, 0.0, 60.0].into());
-        pass.objects[1].world_center = [0.0, 0.0, 60.0];
+        mutate_objects(&mut pass, |objs| {
+            objs[1].model = Mat4::from_translation([0.0, 0.0, 60.0].into());
+            objs[1].world_center = [0.0, 0.0, 60.0];
+        });
         let frame = Frame {
             number: 1,
             pbr_passes: vec![pass],
@@ -1333,7 +1375,7 @@ mod tests {
         renderer.set_rg_capture_mode(RgCaptureMode::Live);
 
         let mut pass = make_test_pass(1, 401, false, false);
-        pass.objects.clear();
+        mutate_objects(&mut pass, Vec::clear);
         let frame = Frame {
             number: 1,
             pbr_passes: vec![pass],
@@ -1396,7 +1438,7 @@ mod tests {
 
         // Frame 1: shadow caster present -> ShadowMap executes and builds ShadowTile_0.
         let mut pass = make_test_pass(1, 402, false, false);
-        pass.objects[0].cast_shadow = true;
+        mutate_objects(&mut pass, |objs| objs[0].cast_shadow = true);
         pass.lights.push(make_sun(0.2));
         renderer
             .draw(
@@ -1429,7 +1471,7 @@ mod tests {
         assert_eq!(renderer.last_compiled_renderer_list_count(), 1); // ForwardOpaque only
 
         // Frame 3: casters removed -> ShadowMap clears stale shadows (KeepPassIfEmpty) with 0 shadow builds.
-        pass.objects[0].cast_shadow = false;
+        mutate_objects(&mut pass, |objs| objs[0].cast_shadow = false);
         renderer
             .draw(
                 &mut dev,
@@ -1476,7 +1518,7 @@ mod tests {
         let mut dev = FakeDevice::default_wgpu_like();
         let mut renderer = PbrRenderer::default();
         let mut pass = make_test_pass(1, 601, false, false);
-        pass.objects[0].cast_shadow = true;
+        mutate_objects(&mut pass, |objs| objs[0].cast_shadow = true);
 
         let mask_uid = AssetUid::deterministic("falx.test", "/mat/leaf_mask");
         let mut mask_mat = MaterialAsset::default_pbr();
@@ -1487,7 +1529,7 @@ mod tests {
         mask_obj.model = Mat4::from_translation([0.3, 0.0, 0.2].into());
         mask_obj.world_center = [0.3, 0.0, 0.2];
         mask_obj.materials = vec![Some(mask_h)];
-        pass.objects.push(mask_obj);
+        mutate_objects(&mut pass, |objs| objs.push(mask_obj));
 
         // Directional sun + shadow-casting point light -> multi-tile ShadowMap (Tile 0 + 6 cube tiles).
         pass.lights.push(PbrLight {
@@ -1611,7 +1653,7 @@ mod tests {
         custom_obj.model = Mat4::from_translation([1.0, 0.0, 0.0].into());
         custom_obj.world_center = [1.0, 0.0, 0.0];
         custom_obj.materials = vec![Some(custom_mat_h)];
-        pass.objects.push(custom_obj);
+        mutate_objects(&mut pass, |objs| objs.push(custom_obj));
 
         renderer
             .draw(
@@ -1648,7 +1690,7 @@ mod tests {
         let mut ds_mat = MaterialAsset::default_pbr();
         ds_mat.double_sided = true;
         let ds_h = pass.assets.upsert_material(ds_uid, Arc::new(ds_mat));
-        pass.objects[0].materials = vec![Some(ds_h)];
+        mutate_objects(&mut pass, |objs| objs[0].materials = vec![Some(ds_h)]);
 
         // Object 1: refractive lens appearing AFTER object 0.
         let lens_uid = AssetUid::deterministic("falx.test", "/mat/lens");
@@ -1668,7 +1710,7 @@ mod tests {
         lens_obj.model = Mat4::from_translation([0.0, 0.0, 1.0].into());
         lens_obj.world_center = [0.0, 0.0, 1.0];
         lens_obj.materials = vec![Some(lens_h)];
-        pass.objects.push(lens_obj);
+        mutate_objects(&mut pass, |objs| objs.push(lens_obj));
 
         let shaders = PbrShaders::web(&lib);
         renderer
@@ -1682,7 +1724,7 @@ mod tests {
             )
             .unwrap();
 
-        let ds_planar_depth_key = shaders
+        let ds_planar_depth_key = ShaderIndex::build(&lib)
             .resolve_pass(
                 builtin_uids::lit_shader(),
                 crate::render::scene_draw::PassTag::PlanarDepth,
@@ -1691,12 +1733,804 @@ mod tests {
                 true,
                 false,
                 None,
+                None,
+                false,
             )
             .unwrap()
             .unwrap();
         assert!(
-            renderer.pipelines.contains_key(&ds_planar_depth_key),
+            renderer.pipeline_cache.contains_key(&ds_planar_depth_key),
             "double-sided PlanarDepth PSO must be prewarmed even when the refractive lens appears later in pass.objects"
         );
+    }
+
+    fn storage_shader_library() -> ShaderLibrary {
+        let mut lib = ShaderLibrary::default();
+        lib.sources.insert("dummy.wgsl".into(), "".into());
+        let mk_stage = |kind: Stage| ShaderStage {
+            kind,
+            entry: "main".into(),
+            artifact: ShaderArtifact::Wgsl("dummy.wgsl".into()),
+            constants: Vec::new(),
+            inputs: Vec::new(),
+            workgroup_size: [0, 0, 0],
+        };
+        let mk_binding = |group: u32, binding: u32, name: &str, kind: BindingKind| Binding {
+            group,
+            binding,
+            name: name.into(),
+            kind,
+            stages: vec![Stage::Vertex, Stage::Fragment],
+            fields: Vec::new(),
+            minimum_size: None,
+        };
+        let ro_storage = BindingKind::Storage { read_only: true };
+
+        for use_mask in [false, true] {
+            let mut vals = BTreeMap::new();
+            vals.insert("USE_ALPHA_MASK".into(), VariantValue::Bool(use_mask));
+            lib.variants.push(ShaderVariant {
+                shader: "engine/lit.shader.toml".into(),
+                pass: "forward".into(),
+                role: "forward_opaque".into(),
+                values: vals,
+                property_bindings: BTreeMap::new(),
+                bindings: vec![
+                    mk_binding(0, 0, "view", BindingKind::Uniform),
+                    mk_binding(0, 1, "shadow_map", BindingKind::DepthTexture2D),
+                    mk_binding(0, 2, "shadow_sampler", BindingKind::ComparisonSampler),
+                    mk_binding(0, 3, "irradiance_map", BindingKind::TextureCube),
+                    mk_binding(0, 4, "prefilter_map", BindingKind::TextureCube),
+                    mk_binding(0, 5, "brdf_lut", BindingKind::Texture2D),
+                    mk_binding(0, 6, "ibl_sampler", BindingKind::Sampler),
+                    mk_binding(0, 7, "screen_ao", BindingKind::Texture2D),
+                    mk_binding(0, 8, "reflection_depth", BindingKind::DepthTexture2D),
+                    mk_binding(0, 9, "reflection_velocity", BindingKind::Texture2D),
+                    mk_binding(0, 10, "reflection_history", BindingKind::Texture2D),
+                    mk_binding(1, 0, "materials", ro_storage),
+                    mk_binding(1, 1, "base_color_texture", BindingKind::Texture2D),
+                    mk_binding(1, 2, "normal_texture", BindingKind::Texture2D),
+                    mk_binding(1, 3, "mr_texture", BindingKind::Texture2D),
+                    mk_binding(1, 4, "occlusion_texture", BindingKind::Texture2D),
+                    mk_binding(1, 5, "emissive_texture", BindingKind::Texture2D),
+                    mk_binding(1, 6, "detail_texture", BindingKind::Texture2D),
+                    mk_binding(1, 7, "base_color_sampler", BindingKind::Sampler),
+                    mk_binding(1, 8, "layer_texels", ro_storage),
+                    mk_binding(2, 0, "objects", ro_storage),
+                    mk_binding(2, 1, "lightmap", BindingKind::Texture2D),
+                    mk_binding(2, 2, "planar_color", BindingKind::Texture2D),
+                ],
+                stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+                cull: "back".into(),
+                depth_write: true,
+                blend: "opaque".into(),
+            });
+        }
+        lib.variants.push(ShaderVariant {
+            shader: "engine/skybox.shader.toml".into(),
+            pass: "skybox".into(),
+            role: "skybox".into(),
+            values: BTreeMap::new(),
+            property_bindings: BTreeMap::new(),
+            bindings: vec![
+                mk_binding(0, 0, "sky", BindingKind::Uniform),
+                mk_binding(0, 1, "skybox_map", BindingKind::TextureCube),
+                mk_binding(0, 2, "skybox_sampler", BindingKind::Sampler),
+            ],
+            stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+            cull: "none".into(),
+            depth_write: false,
+            blend: "opaque".into(),
+        });
+        lib.variants.push(ShaderVariant {
+            shader: "engine/opaque_snapshot.shader.toml".into(),
+            pass: "opaque_snapshot".into(),
+            role: "opaque_snapshot".into(),
+            values: BTreeMap::new(),
+            property_bindings: BTreeMap::new(),
+            bindings: vec![
+                mk_binding(0, 0, "src", BindingKind::Texture2D),
+                mk_binding(0, 1, "depth_tex", BindingKind::DepthTexture2D),
+            ],
+            stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+            cull: "none".into(),
+            depth_write: false,
+            blend: "opaque".into(),
+        });
+        for srgb in [false, true] {
+            let mut vals = BTreeMap::new();
+            vals.insert("OUTPUT_SRGB".into(), VariantValue::Bool(srgb));
+            lib.variants.push(ShaderVariant {
+                shader: "engine/tone_map.shader.toml".into(),
+                pass: "tone_map".into(),
+                role: "tone_map".into(),
+                values: vals,
+                property_bindings: BTreeMap::new(),
+                bindings: vec![mk_binding(0, 0, "scene_color", BindingKind::Texture2D)],
+                stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+                cull: "none".into(),
+                depth_write: false,
+                blend: "opaque".into(),
+            });
+        }
+        lib.variants.push(ShaderVariant {
+            shader: "engine/shadow.shader.toml".into(),
+            pass: "shadow_depth".into(),
+            role: "shadow_depth".into(),
+            values: BTreeMap::new(),
+            property_bindings: BTreeMap::new(),
+            bindings: vec![
+                mk_binding(0, 0, "shadow", BindingKind::Uniform),
+                mk_binding(2, 0, "objects", ro_storage),
+            ],
+            stages: vec![mk_stage(Stage::Vertex)],
+            cull: "back".into(),
+            depth_write: true,
+            blend: "opaque".into(),
+        });
+        lib.variants.push(ShaderVariant {
+            shader: "engine/shadow.shader.toml".into(),
+            pass: "shadow_mask".into(),
+            role: "shadow_mask".into(),
+            values: BTreeMap::new(),
+            property_bindings: BTreeMap::new(),
+            bindings: vec![
+                mk_binding(0, 0, "shadow", BindingKind::Uniform),
+                mk_binding(1, 0, "materials", ro_storage),
+                mk_binding(1, 1, "albedo", BindingKind::Texture2D),
+                mk_binding(1, 2, "linear_sampler", BindingKind::Sampler),
+                mk_binding(2, 0, "objects", ro_storage),
+            ],
+            stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+            cull: "back".into(),
+            depth_write: true,
+            blend: "opaque".into(),
+        });
+        for (role, has_frag, has_mat) in [
+            ("pre_depth_opaque", false, false),
+            ("pre_depth_mask", true, true),
+            ("velocity_opaque", true, false),
+            ("velocity_mask", true, true),
+        ] {
+            let mut bindings = vec![mk_binding(0, 0, "geometry", BindingKind::Uniform)];
+            if has_mat {
+                bindings.push(mk_binding(1, 0, "materials", ro_storage));
+                bindings.push(mk_binding(1, 1, "albedo", BindingKind::Texture2D));
+                bindings.push(mk_binding(1, 2, "linear_sampler", BindingKind::Sampler));
+            }
+            bindings.push(mk_binding(2, 0, "objects", ro_storage));
+            let stages = if has_frag {
+                vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)]
+            } else {
+                vec![mk_stage(Stage::Vertex)]
+            };
+            lib.variants.push(ShaderVariant {
+                shader: "engine/velocity.shader.toml".into(),
+                pass: role.into(),
+                role: role.into(),
+                values: BTreeMap::new(),
+                property_bindings: BTreeMap::new(),
+                bindings,
+                stages,
+                cull: "back".into(),
+                depth_write: true,
+                blend: "opaque".into(),
+            });
+        }
+        for role in [
+            "post_ao",
+            "post_denoise",
+            "post_taa",
+            "post_color",
+            "post_final",
+        ] {
+            lib.variants.push(ShaderVariant {
+                shader: "engine/post.shader.toml".into(),
+                pass: role.into(),
+                role: role.into(),
+                values: BTreeMap::new(),
+                property_bindings: BTreeMap::new(),
+                bindings: Vec::new(),
+                stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+                cull: "none".into(),
+                depth_write: false,
+                blend: "opaque".into(),
+            });
+        }
+        lib.shader_uids.insert(
+            builtin_uids::lit_shader().to_canonical(),
+            "engine/lit.shader.toml".into(),
+        );
+        lib
+    }
+
+    fn find_pass_commands<'a>(
+        commands: &'a [gpu::Command],
+        needle: &str,
+    ) -> Vec<&'a gpu::RenderCommand> {
+        let mut out = Vec::new();
+        for cmd in commands {
+            if let gpu::Command::Render { label, commands, .. } = cmd
+                && label.contains(needle)
+            {
+                out.extend(commands.iter());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn srp_batcher_shares_pipeline_layout_and_binds_group0_once_across_variants_and_subset_shader() {
+        let mut lib = storage_shader_library();
+        let subset_uid = AssetUid::deterministic("falx.shader", "/assets/shaders/subset_storage");
+        lib.shader_uids.insert(
+            subset_uid.to_canonical(),
+            "assets/shaders/subset_storage.shader.toml".into(),
+        );
+        let mk_stage = |kind: Stage| ShaderStage {
+            kind,
+            entry: "main".into(),
+            artifact: ShaderArtifact::Wgsl("dummy.wgsl".into()),
+            constants: Vec::new(),
+            inputs: Vec::new(),
+            workgroup_size: [0, 0, 0],
+        };
+        let ro_storage = BindingKind::Storage { read_only: true };
+        lib.variants.push(ShaderVariant {
+            shader: "assets/shaders/subset_storage.shader.toml".into(),
+            pass: "forward".into(),
+            role: "forward_opaque".into(),
+            values: BTreeMap::new(),
+            property_bindings: BTreeMap::new(),
+            bindings: vec![
+                Binding {
+                    group: 0,
+                    binding: 0,
+                    name: "view".into(),
+                    kind: BindingKind::Uniform,
+                    stages: vec![Stage::Vertex],
+                    fields: Vec::new(),
+                    minimum_size: Some(2880),
+                },
+                Binding {
+                    group: 1,
+                    binding: 0,
+                    name: "materials".into(),
+                    kind: ro_storage,
+                    stages: vec![Stage::Fragment],
+                    fields: Vec::new(),
+                    minimum_size: None,
+                },
+                Binding {
+                    group: 2,
+                    binding: 0,
+                    name: "objects".into(),
+                    kind: ro_storage,
+                    stages: vec![Stage::Vertex],
+                    fields: Vec::new(),
+                    minimum_size: None,
+                },
+            ],
+            stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+            cull: "back".into(),
+            depth_write: true,
+            blend: "opaque".into(),
+        });
+
+        let mut dev = FakeDevice::default_wgpu_like();
+        let mut renderer = PbrRenderer::default();
+        renderer.set_immediate_mode(true);
+        let mut pass = make_test_pass(1, 701, false, false);
+        let base_obj = pass.objects[0].clone();
+
+        // Frame 1: single-sided opaque only -> record baseline pipeline_layout_count.
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pass.clone()],
+                },
+            )
+            .unwrap();
+        let base_pl_count = dev.pipeline_layout_count();
+
+        // Frame 2: add double-sided opaque, alpha-mask, alpha-blend, and custom subset @group(0) shader.
+        let mk_mat = |name: &str, alpha: AlphaMode, ds: bool, shader: AssetUid| {
+            let uid = AssetUid::deterministic("falx.test", name);
+            let mut m = MaterialAsset::default_pbr();
+            m.alpha_mode = alpha;
+            m.double_sided = ds;
+            m.shader = shader;
+            pass.assets.upsert_material(uid, Arc::new(m))
+        };
+        let ds_h = mk_mat("/mat/ds", AlphaMode::Opaque, true, builtin_uids::lit_shader());
+        let mask_h = mk_mat("/mat/mask", AlphaMode::Mask, false, builtin_uids::lit_shader());
+        let blend_h = mk_mat("/mat/blend", AlphaMode::Blend, false, builtin_uids::lit_shader());
+        let subset_h = mk_mat("/mat/subset", AlphaMode::Opaque, false, subset_uid);
+
+        for (idx, (mat_h, x)) in [(ds_h, 0.5_f32), (mask_h, -0.5), (blend_h, 0.0), (subset_h, 1.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut o = base_obj.clone();
+            o.object_key = 10 + idx as u64;
+            o.model = Mat4::from_translation([x, 0.0, 0.0].into());
+            o.world_center = [x, 0.0, 0.0];
+            o.materials = vec![Some(mat_h)];
+            mutate_objects(&mut pass, |objs| objs.push(o));
+        }
+
+        let pass_for_ao = pass.clone();
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 2,
+                    pbr_passes: vec![pass],
+                },
+            )
+            .unwrap();
+
+        dev.validate_last_submission_bind_groups()
+            .expect("all lit variants + custom subset @group(0) shader must validate cleanly");
+        assert_eq!(
+            dev.pipeline_layout_count(),
+            base_pl_count,
+            "double-sided, alpha-mask, alpha-blend, and subset Storage forward PSOs must reuse the exact same Canonical PipelineLayout"
+        );
+
+        let cmds = dev.last_submission_commands();
+        let fwd_cmds = find_pass_commands(&cmds, "ForwardOpaque");
+        let g0_binds = fwd_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::Binding(0, _, _)))
+            .count();
+        let fwd_draws = fwd_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::DrawIndexed(_, _, _)))
+            .count();
+        assert_eq!(fwd_draws, 4, "ForwardOpaque must draw all 4 opaque/mask/ds/subset objects");
+        assert_eq!(
+            g0_binds, 1,
+            "ForwardOpaque must bind Canonical @group(0) strictly once even with mixed custom subset shader"
+        );
+        let trn_cmds = find_pass_commands(&cmds, "Transparent");
+        let trn_g0_binds = trn_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::Binding(0, _, _)))
+            .count();
+        assert_eq!(trn_g0_binds, 1, "Transparent must bind Canonical @group(0) strictly once");
+        drop(cmds);
+
+        // Frame 3: enable AO so ForwardOpaque compiles `reuse_depth = true` PSOs -> must share
+        // the exact same `pipeline_layout_id` as `reuse_depth = false`, double-sided, blend, mask,
+        // and custom subset forward PSOs!
+        let mut pass_ao = pass_for_ao;
+        pass_ao.post_process.ao = true;
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 3,
+                    pbr_passes: vec![pass_ao],
+                },
+            )
+            .unwrap();
+        dev.validate_last_submission_bind_groups().unwrap();
+
+        let idx = ShaderIndex::build(&lib);
+        let k_opaque = idx
+            .forward(builtin_uids::lit_shader(), false, AlphaMode::Opaque, false, false)
+            .unwrap();
+        let k_reuse = crate::render::features::PipelineKey {
+            reuse_depth: true,
+            ..k_opaque
+        };
+        let k_ds = idx
+            .forward(builtin_uids::lit_shader(), false, AlphaMode::Opaque, true, false)
+            .unwrap();
+        let k_mask = idx
+            .forward(builtin_uids::lit_shader(), false, AlphaMode::Mask, false, false)
+            .unwrap();
+        let k_blend = idx
+            .forward(builtin_uids::lit_shader(), false, AlphaMode::Blend, false, false)
+            .unwrap();
+        let k_subset = idx
+            .forward(subset_uid, false, AlphaMode::Opaque, false, false)
+            .unwrap();
+        let shared_layout_id = renderer.pipeline_cache[&k_opaque].pipeline_layout_id;
+        for (name, key) in [
+            ("reuse_depth", k_reuse),
+            ("double_sided", k_ds),
+            ("alpha_mask", k_mask),
+            ("alpha_blend", k_blend),
+            ("custom_subset_group0", k_subset),
+        ] {
+            assert_eq!(
+                renderer.pipeline_cache[&key].pipeline_layout_id, shared_layout_id,
+                "{name} PSO must share the exact same Canonical PipelineLayout ID"
+            );
+        }
+    }
+
+    #[test]
+    fn static_scene_uploads_zero_object_and_material_storage_and_dirty_object_uploads_one_slot() {
+        let lib = storage_shader_library();
+        let mut dev = FakeDevice::default_wgpu_like();
+        let mut renderer = PbrRenderer::default();
+        let mut pass = make_test_pass(1, 702, false, false);
+        for i in 1..3u64 {
+            let mut o = pass.objects[0].clone();
+            o.object_key = i + 1;
+            o.model = Mat4::from_translation([i as f32 * 0.4, 0.0, 0.0].into());
+            o.world_center = [i as f32 * 0.4, 0.0, 0.0];
+            mutate_objects(&mut pass, |objs| objs.push(o));
+        }
+
+        // Frame 1: initial upload of 3 objects + material storage.
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pass.clone()],
+                },
+            )
+            .unwrap();
+        dev.validate_last_submission_bind_groups().unwrap();
+
+        // Frame 2: completely static scene -> 0 PersistentObjectStorage & 0 MaterialStorageBuffer uploads.
+        dev.clear_buffer_uploads();
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 2,
+                    pbr_passes: vec![pass.clone()],
+                },
+            )
+            .unwrap();
+        let uploads_f2 = dev.buffer_uploads.borrow();
+        let obj_uploads_f2: Vec<_> = uploads_f2
+            .iter()
+            .filter(|(label, _, _)| label == "FalxSceneObjectStorage")
+            .collect();
+        let mat_uploads_f2: Vec<_> = uploads_f2
+            .iter()
+            .filter(|(label, _, _)| label == "FalxMaterialStorage")
+            .collect();
+        assert_eq!(obj_uploads_f2.len(), 0, "static frame 2 must perform 0 object storage uploads");
+        assert_eq!(mat_uploads_f2.len(), 0, "static frame 2 must perform 0 material storage uploads");
+        drop(uploads_f2);
+
+        // Frame 3: move strictly 1 object -> 1 upload of 272 bytes on FalxSceneObjectStorage.
+        dev.clear_buffer_uploads();
+        mutate_objects(&mut pass, |objs| {
+            objs[1].model = Mat4::from_translation([0.9, 0.2, 0.0].into());
+            objs[1].world_center = [0.9, 0.2, 0.0];
+        });
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 3,
+                    pbr_passes: vec![pass],
+                },
+            )
+            .unwrap();
+        let uploads_f3 = dev.buffer_uploads.borrow();
+        let obj_uploads_f3: Vec<_> = uploads_f3
+            .iter()
+            .filter(|(label, _, _)| label == "FalxSceneObjectStorage")
+            .collect();
+        assert_eq!(
+            obj_uploads_f3.len(),
+            1,
+            "moving 1 object must trigger strictly 1 dirty-range upload"
+        );
+        assert_eq!(
+            obj_uploads_f3[0].2,
+            crate::render::scene_draw::OBJECT_UNIFORM_BYTES,
+            "moving 1 object must upload strictly 1 slot (272 bytes)"
+        );
+    }
+
+    #[test]
+    fn three_distinct_untextured_pbr_materials_batch_into_single_pso_and_single_bind_groups() {
+        let lib = storage_shader_library();
+        let mut dev = FakeDevice::default_wgpu_like();
+        let mut renderer = PbrRenderer::default();
+        renderer.set_immediate_mode(true);
+        let mut pass = make_test_pass(1, 703, false, false);
+        let template = pass.objects[0].clone();
+        let mut objs = Vec::new();
+        for i in 0..3u32 {
+            let uid = AssetUid::deterministic("falx.test", &format!("/mat/untextured_{i}"));
+            let mut m = MaterialAsset::default_pbr();
+            m.base_color = [0.2 * (i + 1) as f32, 0.4, 0.8, 1.0];
+            m.roughness = 0.25 * (i + 1) as f32;
+            let h = pass.assets.upsert_material(uid, Arc::new(m));
+            let mut o = template.clone();
+            o.object_key = 100 + i as u64;
+            o.model = Mat4::from_translation([i as f32 * 0.2, 0.0, 0.0].into());
+            o.world_center = [i as f32 * 0.2, 0.0, 0.0];
+            o.materials = vec![Some(h)];
+            objs.push(o);
+        }
+        pass.objects = Arc::from(objs);
+
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pass],
+                },
+            )
+            .unwrap();
+        dev.validate_last_submission_bind_groups().unwrap();
+
+        let cmds = dev.last_submission_commands();
+        let fwd_cmds = find_pass_commands(&cmds, "ForwardOpaque");
+        let pipes = fwd_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::Pipeline(_)))
+            .count();
+        let g0_binds = fwd_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::Binding(0, _, _)))
+            .count();
+        let g1_binds = fwd_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::Binding(1, _, _)))
+            .count();
+        let g2_binds = fwd_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::Binding(2, _, offsets) if offsets.is_empty()))
+            .count();
+        let vb1_binds = fwd_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::VertexBuffer(1, _, _)))
+            .count();
+        let draw_instances: Vec<_> = fwd_cmds
+            .iter()
+            .filter_map(|c| match c {
+                gpu::RenderCommand::DrawIndexed(_, _, inst) => Some(inst.clone()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(pipes, 1, "3 untextured PBR materials must share 1 PSO");
+        assert_eq!(g0_binds, 1, "ForwardOpaque must bind Canonical @group(0) strictly once");
+        assert_eq!(g1_binds, 1, "3 untextured PBR materials must share 1 @group(1) BindGroup");
+        assert_eq!(g2_binds, 1, "3 objects must share 1 @group(2) Storage BindGroup with 0 dynamic offsets");
+        assert_eq!(vb1_binds, 1, "Slot 1 DrawInstanceBuffer must bind strictly once");
+        assert_eq!(draw_instances, vec![0..1, 1..2, 2..3]);
+    }
+
+    #[test]
+    fn mixed_storage_and_legacy_uniform_custom_shader_pass_validation_and_pure_storage_skips_slab() {
+        let mut lib = storage_shader_library();
+        let mut dev_pure = FakeDevice::default_wgpu_like();
+        let mut renderer_pure = PbrRenderer::default();
+        let pure_pass = make_test_pass(1, 704, false, false);
+        renderer_pure
+            .draw(
+                &mut dev_pure,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pure_pass],
+                },
+            )
+            .unwrap();
+        dev_pure.validate_last_submission_bind_groups().unwrap();
+        assert!(
+            !dev_pure
+                .created_buffers
+                .borrow()
+                .iter()
+                .any(|(label, _, _)| label == "FalxObjectUniformSlab"),
+            "pure Storage scene must allocate 0 FalxObjectUniformSlab buffers"
+        );
+
+        // Now mix built-in Storage lit with an external legacy 3-group Uniform custom shader.
+        let legacy_uid = AssetUid::deterministic("falx.shader", "/assets/shaders/legacy_custom");
+        lib.shader_uids.insert(
+            legacy_uid.to_canonical(),
+            "assets/shaders/legacy_custom.shader.toml".into(),
+        );
+        let mk_stage = |kind: Stage| ShaderStage {
+            kind,
+            entry: "main".into(),
+            artifact: ShaderArtifact::Wgsl("dummy.wgsl".into()),
+            constants: Vec::new(),
+            inputs: Vec::new(),
+            workgroup_size: [0, 0, 0],
+        };
+        for use_tex in [false, true] {
+            let mut vals = BTreeMap::new();
+            vals.insert("USE_BASE_COLOR_TEXTURE".into(), VariantValue::Bool(use_tex));
+            lib.variants.push(ShaderVariant {
+                shader: "assets/shaders/legacy_custom.shader.toml".into(),
+                pass: "forward".into(),
+                role: "forward_opaque".into(),
+                values: vals,
+                property_bindings: BTreeMap::new(),
+                bindings: vec![
+                    Binding {
+                        group: 0,
+                        binding: 0,
+                        name: "view".into(),
+                        kind: BindingKind::Uniform,
+                        stages: vec![Stage::Vertex, Stage::Fragment],
+                        fields: Vec::new(),
+                        minimum_size: Some(2880),
+                    },
+                    Binding {
+                        group: 1,
+                        binding: 0,
+                        name: "material".into(),
+                        kind: BindingKind::Uniform,
+                        stages: vec![Stage::Fragment],
+                        fields: Vec::new(),
+                        minimum_size: Some(816),
+                    },
+                    Binding {
+                        group: 2,
+                        binding: 0,
+                        name: "object".into(),
+                        kind: BindingKind::Uniform,
+                        stages: vec![Stage::Vertex],
+                        fields: Vec::new(),
+                        minimum_size: Some(272),
+                    },
+                ],
+                stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+                cull: "back".into(),
+                depth_write: true,
+                blend: "opaque".into(),
+            });
+        }
+
+        let mut dev = FakeDevice::default_wgpu_like();
+        let mut renderer = PbrRenderer::default();
+        let mut pass = make_test_pass(1, 705, false, false);
+        let legacy_mat_uid = AssetUid::deterministic("falx.test", "/mat/legacy_uniform");
+        let mut legacy_mat = MaterialAsset::default_pbr();
+        legacy_mat.shader = legacy_uid;
+        let legacy_mat_h = pass
+            .assets
+            .upsert_material(legacy_mat_uid, Arc::new(legacy_mat));
+        let mut legacy_obj = pass.objects[0].clone();
+        legacy_obj.object_key = 202;
+        legacy_obj.model = Mat4::from_translation([0.8, 0.0, 0.0].into());
+        legacy_obj.world_center = [0.8, 0.0, 0.0];
+        legacy_obj.materials = vec![Some(legacy_mat_h)];
+        mutate_objects(&mut pass, |objs| objs.push(legacy_obj));
+
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pass],
+                },
+            )
+            .unwrap();
+        dev.validate_last_submission_bind_groups()
+            .expect("mixed Storage lit + legacy 3-group Uniform custom shader must validate cleanly");
+        let cmds = dev.last_submission_commands();
+        let fwd_cmds = find_pass_commands(&cmds, "ForwardOpaque");
+        let draw_count = fwd_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::DrawIndexed(_, _, _)))
+            .count();
+        assert_eq!(draw_count, 2, "both Storage and LegacyUniform draws must submit");
+    }
+
+    #[test]
+    fn prepass_and_velocity_bind_empty_group1_for_opaque_and_cutout_for_mask() {
+        let lib = storage_shader_library();
+        let mut dev = FakeDevice::default_wgpu_like();
+        let mut renderer = PbrRenderer::default();
+
+        let mut pass = make_test_pass(1, 706, false, false);
+        pass.post_process.taa = true; // triggers PrePassVelocity
+        let mask_uid = AssetUid::deterministic("falx.test", "/mat/foliage_prepass");
+        let mut mask_mat = MaterialAsset::default_pbr();
+        mask_mat.alpha_mode = AlphaMode::Mask;
+        let mask_h = pass.assets.upsert_material(mask_uid, Arc::new(mask_mat));
+        let mut mask_obj = pass.objects[0].clone();
+        mask_obj.object_key = 303;
+        mask_obj.model = Mat4::from_translation([0.4, 0.0, 0.0].into());
+        mask_obj.world_center = [0.4, 0.0, 0.0];
+        mask_obj.materials = vec![Some(mask_h)];
+        mutate_objects(&mut pass, |objs| objs.push(mask_obj));
+
+        let pass_ao_clone = pass.clone();
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 1,
+                    pbr_passes: vec![pass],
+                },
+            )
+            .unwrap();
+        dev.validate_last_submission_bind_groups()
+            .expect("PrePassVelocity with opaque + mask must satisfy strict WebGPU bind-group rules");
+
+        let cmds = dev.last_submission_commands();
+        let vel_cmds = find_pass_commands(&cmds, "PrePassVelocity");
+        let g0_binds = vel_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::Binding(0, _, _)))
+            .count();
+        let g1_binds = vel_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::Binding(1, _, _)))
+            .count();
+        let g2_binds = vel_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::Binding(2, _, _)))
+            .count();
+        let draws = vel_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::DrawIndexed(_, _, _)))
+            .count();
+        assert_eq!(draws, 2, "PrePassVelocity must draw both opaque and mask objects");
+        assert_eq!(g0_binds, 1, "PrePassVelocity must bind @group(0) once");
+        assert_eq!(
+            g1_binds, 2,
+            "PrePassVelocity must bind empty @group(1) for opaque then cutout @group(1) for mask"
+        );
+        assert_eq!(g2_binds, 1, "PrePassVelocity opaque + mask must share 1 @group(2) Storage BindGroup");
+        drop(cmds);
+
+        // Also verify depth-only PrePassDepth (AO enabled, TAA disabled) uses empty @group(1)
+        // for opaque (`pre_depth_opaque`) and cutout @group(1) for mask (`pre_depth_mask`).
+        let mut pass_ao = pass_ao_clone;
+        pass_ao.post_process.taa = false;
+        pass_ao.post_process.ao = true;
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 2,
+                    pbr_passes: vec![pass_ao],
+                },
+            )
+            .unwrap();
+        dev.validate_last_submission_bind_groups()
+            .expect("PrePassDepth with opaque + mask must satisfy strict WebGPU bind-group rules");
+        let cmds2 = dev.last_submission_commands();
+        let depth_cmds = find_pass_commands(&cmds2, "PrePassDepth");
+        let depth_draws = depth_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::DrawIndexed(_, _, _)))
+            .count();
+        let depth_g1_binds = depth_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::Binding(1, _, _)))
+            .count();
+        let depth_g2_binds = depth_cmds
+            .iter()
+            .filter(|c| matches!(c, gpu::RenderCommand::Binding(2, _, _)))
+            .count();
+        assert_eq!(depth_draws, 2);
+        assert_eq!(depth_g1_binds, 2);
+        assert_eq!(depth_g2_binds, 1);
     }
 }

@@ -67,7 +67,7 @@ impl Layout {
             pages.push(Page {
                 viewport: [0, 0, size, size],
                 matrix: lights.shadow_vp,
-                eye: lights.sun_dir * 20.0,
+                eye: lights.sun_eye,
                 forward: -lights.sun_dir,
                 near: 0.5,
                 far: 60.0,
@@ -275,9 +275,9 @@ impl RenderFeature for ShadowFeature {
         };
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
         let shadow_pipe = view
-            .shaders
+            .shader_index
             .shadow(false, false)
-            .or_else(|| view.shaders.shadow(true, false));
+            .or_else(|| view.shader_index.shadow(true, false));
 
         if update.tiles.is_empty() {
             view.prepared.shadow_had_draws = false;
@@ -379,6 +379,7 @@ mod tests {
             sun_color: Vec3::ONE,
             sun_radius: 0.,
             sun_dir: Vec3::Y,
+            sun_eye: Vec3::Y * 20.0,
             sun_baked: 0.,
             punctual: vec![PackedPunctual {
                 pos_kind: [-3.5, 2.3, 7.5, 1.],
@@ -408,5 +409,40 @@ mod tests {
             assert_eq!(page.viewport[0], (i as u32 % 3) * pitch as u32);
             assert!(page.viewport[1] >= 2048);
         }
+    }
+
+    #[test]
+    fn directional_shadow_page_eye_tracks_offset_scene_center() {
+        let center = Vec3::new(100.0, 2.0, -50.0);
+        let sun_dir = Vec3::new(0.0, 1.0, 0.0);
+        let sun_eye = center + sun_dir * 20.0;
+        let light_view = crate::render::features::look_at_rh(sun_eye, center, Vec3::Z);
+        let light_proj =
+            crate::render::features::orthographic_rh_zo(-12.0, 12.0, -12.0, 12.0, 0.5, 60.0);
+        let mut lights = PackedLights {
+            shadow_enabled: true,
+            shadow_vp: light_proj * light_view,
+            shadow_bias: 0.002,
+            sun_color: Vec3::ONE,
+            sun_radius: 0.0,
+            sun_dir,
+            sun_eye,
+            sun_baked: 0.0,
+            punctual: Vec::new(),
+        };
+        let layout = Layout::new(1024, &mut lights);
+        let dir_page = layout.pages[0];
+        assert_eq!(dir_page.eye, sun_eye);
+        let frustum = CullFrustum::from_view_proj(
+            dir_page.matrix,
+            dir_page.eye,
+            dir_page.forward,
+            dir_page.near,
+            dir_page.far,
+            dir_page.orthographic,
+            None,
+        );
+        assert!(frustum.test_world_aabb(center.to_array(), [1.0, 1.0, 1.0]));
+        assert!((frustum.view_depth(center.to_array()) - 20.0).abs() < 1e-4);
     }
 }
