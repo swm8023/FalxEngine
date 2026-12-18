@@ -1,10 +1,10 @@
-> 摘要：本页记录 FalxEngine 实时 Profiler 与场景视口性能 HUD 的架构边界、Cargo Feature 编译剔除规则、FLXPF001 二进制分块协议、GPU 时间戳采集、远端单连接与 Web 中转、浏览器本机流式录制与分段回放。
+> 摘要：本页记录 FalxEngine 实时 Profiler 与场景视口性能 HUD 的架构边界、Cargo Feature 编译剔除规则、RenderGraph 统一三端 Marker 与层级 Scope、FLXPF001 二进制分块协议、GPU 时间戳采集、远端单连接与 Web 中转、浏览器本机流式录制与分段回放。
 
 # 实时 Profiler 与场景视口性能 HUD
 
-FalxEngine 提供面向编辑器与四端发布包的实时性能分析工具。编辑器底部工作台提供与 **RenderGraph** 并列的 **Profiler** 面板，场景视口右下角提供独立的性能 HUD。默认导出包在编译期完全剔除 Profiler 实现、网络入口与专用脚本。
+FalxEngine 提供面向编辑器与四端发布包的实时性能分析工具。编辑器底部工作台提供与 **RenderGraph** 并列的 **Profiler** 面板，场景视口右下角提供独立的性能 HUD。默认导出包在编译期完全剔除 Profiler 实现、GPU Debug Marker、网络入口与专用脚本。
 
-设计决策来源：[实时 Profiler 与场景视口性能 HUD 设计规范](../../scope/2026-12-15-engine-profiler.md)。
+设计决策来源：[实时 Profiler 与场景视口性能 HUD 设计规范](../../scope/2026-12-15-engine-profiler.md) · [RenderGraph 统一渲染 Marker 与层级 Scope 设计规范](../../scope/2026-12-18-rendergraph-markers.md)。
 
 ## 在独立窗口分析
 
@@ -64,7 +64,15 @@ flowchart LR
 
 - **CPU**：按宿主真实线程分轨（Windows 为 `Game`、`Render`、`RHI`、`AssetIO`；Android 按宿主线程；Web 同线程嵌套），以逻辑帧 ID 贯穿游戏更新、场景同步、剔除、RenderGraph 编译执行与 RHI 提交；跨帧后台加载任务保留原始时间区间。 [采集器](../../../engine/runtime/profiler/collector.rs)
 - **Rendering**：在 RHI 成功提交后汇总 `Draw Calls`、`Triangles`（覆盖 `TriangleList` / `TriangleStrip` 与实例数，表示提交三角形量而非可见面数）、`Dispatch` 与实际 `Render Passes`。
-- **GPU**：在 `WgpuDevice` 中按设备能力申请 `TIMESTAMP_QUERY`，在 `GpuProfiler` 维护有界 6 槽非阻塞查询与 `MAP_READ` 回读环。最细计时单位为合并后的实际物理 Render Pass 与 Compute Pass，不拆分 RenderGraph 合批，不逐 Draw 插桩；合并组通过 `member_passes` 记录所含逻辑 Pass 名称。时钟未校准时标注为按关联帧近似对齐，不用于推断精确排队延迟。现有 RenderGraph `FLXRG001` 快照保持完全兼容，其 `gpu_time_ms` 保持 `None`。 [GPU 查询实现](../../../engine/runtime/rhi/wgpu/gpu_device.rs) · [设备能力申请](../../../engine/runtime/rhi/wgpu/wgpu_device.rs) · [RenderGraph 执行](../../../engine/runtime/render/graph/execute.rs)
+- **GPU**：在 `WgpuDevice` 中按设备能力申请 `TIMESTAMP_QUERY`，在 `GpuProfiler` 维护有界 6 槽非阻塞查询与 `MAP_READ` 回读环。最细计时单位为合并后的实际物理 Render Pass 与 Compute Pass，不拆分 RenderGraph 合批，不逐 Draw 插桩；合并组通过 `member_passes` 记录所含逻辑 Pass 名称，并通过 `group_str` 携带完整的 `/` 分隔 Scope 路径（跨 Scope 合批取成员最近公共祖先 Scope）。时钟未校准时标注为按关联帧近似对齐，不用于推断精确排队延迟。现有 RenderGraph `FLXRG001` 快照保持完全兼容，其 `gpu_time_ms` 保持 `None`。 [GPU 查询实现](../../../engine/runtime/rhi/wgpu/gpu_device.rs) · [设备能力申请](../../../engine/runtime/rhi/wgpu/wgpu_device.rs) · [RenderGraph 执行](../../../engine/runtime/render/graph/execute.rs)
+
+### RenderGraph 统一 Marker 与层级 Scope
+
+RenderGraph 的 Pass 名称与 `ScopeNode` 树作为单一事实来源，在启用 `profiler` feature 时于 `RenderGraph::Execute` 阶段按活跃执行单元的 Scope 祖先链 LCA（最近公共祖先）Diff 自动扇出至三处，关闭 `profiler` 时编译期彻底剔除：
+
+- **声明方式**：单 Pass 通过 `add_raster_pass` / `add_compute_pass` / `add_copy_pass` 声明可读名称；多 Pass 逻辑模块使用 RAII 守卫 `RgScope::new(graph, name)` 或 `graph.scope(name)`（实现 `DerefMut<Target = RenderGraph>`，Drop 时自动闭合且不隔离 `Blackboard`）；需要同步隔离 View 级 `Blackboard` 时继续使用 `graph.with_scope`。两者共用同一棵 `ScopeNode` 树，隐式根 `"Frame"` 与完全被裁剪的 Scope 不输出冗余层级。 [RenderGraph 声明与 RgScope](../../../engine/runtime/render/graph/graph.rs)
+- **RenderDoc / 图形抓帧器**：在 `profiler` 门控下，`gpu::CommandEncoder` 提供 `push_debug_group` / `pop_debug_group`，`gpu::RenderPass` 与 `gpu::ComputePass` 提供 `begin_group` / `end_group`，由 `WgpuDevice` 统一转发至 `wgpu` 的 `push_debug_group` / `pop_debug_group`（DX12 PIX / Vulkan Debug Utils）。外层 Scope 树通过编码器级分组折叠收纳所有子 Pass 与 `wgpu` 内部 Pre Pass；单逻辑 Pass 的物理 `RenderPass` 直接依赖 `gpu::RenderPassDesc.label`（映射至 `wgpu::RenderPassDescriptor.label`）避免双层套壳，仅合批物理 `RenderPass` 在内部展开成员 Pass 子分组；`ComputePass` 与 `Copy` Pass 同样纳入外层 Scope 树。 [RHI 命令接口](../../../engine/runtime/rhi/api/gpu.rs) · [RenderGraph 执行](../../../engine/runtime/render/graph/execute.rs)
+- **CPU 与 GPU Profiler 层级**：CPU 侧在 `RenderGraph::Execute` 内自动维护与 Scope 树同步的嵌套 `ScopeGuard` 栈及逐逻辑 Pass 录制区间（回调出错时通过 RAII Drop 保证栈平衡）；GPU 侧沿用 `FLXPF001` v1 协议经 `GpuScopeRecord.group_str` 传输完整 Scope 路径，前端 `ProfilerStoreCore` 按同帧同队列的连续路径段派生父级容器条（标记 `GPU_SCOPE_FLAG.DerivedSpan` 并分配对应 `depth`），使时间轴多行嵌套、Call Tree 与 Self Time 聚合直接反映模块包含关系。 [前端状态核心](../../../engine/editor/ui/src/panels/profiler/profilerStoreCore.ts) · [时间轴画布](../../../engine/editor/ui/src/panels/profiler/ProfilerTimelineCanvas.tsx)
 
 ### 二进制协议与文件结构
 
