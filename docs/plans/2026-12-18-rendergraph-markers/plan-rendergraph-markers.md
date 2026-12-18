@@ -79,15 +79,15 @@
 
 **Acceptance:** `ProfilerStoreCore` parses `/`-separated `group` paths on `gpuScopes` per `(trackId, frameId, submissionId)` in execution order, derives parent `StoredScope` containers (`GPU_SCOPE_FLAG.DerivedSpan`, `depth = 0..k-1`, span `[minStart, maxEnd]`) for contiguous runs, assigns leaf physical passes `depth = k`, keeps non-contiguous repeated scopes separate, feeds accurate hierarchy into `analyzeRange` (Call Tree / Bottom-up / Self Time), and visually distinguishes derived scope bars from leaf GPU pass bars in `ProfilerTimelineCanvas.tsx` and `ProfilerAnalysisTabs.tsx`.
 
-- [ ] **Step 1:** Add failing unit tests in `engine/editor/ui/src/panels/profiler/profilerCore.test.mjs` covering:
+- [x] **Step 1:** Add failing unit tests in `engine/editor/ui/src/panels/profiler/profilerCore.test.mjs` covering:
   - Multi-level GPU scope path derivation (`MainView/PostProcess/Bloom` -> `MainView` depth 0, `PostProcess` depth 1, `Bloom` depth 2, leaf passes depth 3).
   - Non-contiguous repeated scope runs within the same frame producing separate derived spans.
   - Cross-scope merged physical pass placed under LCA path while retaining `memberPasses`.
   - `analyzeRange` Call Tree nesting & Self Time calculation across derived GPU parent scopes and leaf GPU passes.
   - Run `node --test engine/editor/ui/src/panels/profiler/profilerCore.test.mjs` to confirm RED.
-- [ ] **Step 2:** Implement path-stack GPU scope expansion in `profilerStoreCore.ts`, update `ProfilerTimelineCanvas.tsx` styling for `DerivedSpan` bars and tooltip/details in `ProfilerAnalysisTabs.tsx`, and update mock paths in `profilerBinary.ts` to showcase multi-level GPU scopes.
-- [ ] **Step 3:** Run `node --test engine/editor/ui/src/panels/profiler/profilerCore.test.mjs` and `npm run build` (TypeScript + Vite build) to verify GREEN.
-- [ ] **Step 4:** Checkpoint Task 4 via `git-workflow checkpoint`.
+- [x] **Step 2:** Implement path-stack GPU scope expansion in `profilerStoreCore.ts`, update `ProfilerTimelineCanvas.tsx` styling for `DerivedSpan` bars and tooltip/details in `ProfilerAnalysisTabs.tsx`, and update mock paths in `profilerBinary.ts` to showcase multi-level GPU scopes.
+- [x] **Step 3:** Run `node --test engine/editor/ui/src/panels/profiler/profilerCore.test.mjs` and `npm run build` (TypeScript + Vite build) to verify GREEN.
+- [x] **Step 4:** Checkpoint Task 4 via `git-workflow checkpoint`.
 
 ### Task 5: Full Verification, Wiki Update & Git Finalize
 

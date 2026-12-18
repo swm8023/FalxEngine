@@ -290,3 +290,281 @@ test("getFrameDetails resolves frame rendering counts and window min/avg/max by 
   assert.equal(byTime.rendering.dispatches, byId.rendering.dispatches);
   assert.equal(byTime.rendering.renderPasses, byId.rendering.renderPasses);
 });
+
+test("GPU scope paths derive hierarchical DerivedSpan parent bars, split non-contiguous runs, and build GPU Call Tree", () => {
+  const store = new ProfilerStoreCore();
+  const header = encodeChunk(1, 0, CHUNK_FLAG.DictSnapshot, Number.POSITIVE_INFINITY, 0, {
+    kind: "sessionHeader",
+    data: {
+      platform: 3,
+      gpuClockCalibrated: false,
+      capabilities: 1,
+      clockOriginNs: 0,
+      clockFreqHz: 1_000_000_000,
+      targetName: "GpuHierarchy",
+      adapterName: "TestGPU",
+      sentinel: "FALX_PROFILER_RUNTIME_V1",
+      metadata: {
+        strings: [
+          { id: 1, text: "GPU" },
+          { id: 2, text: "Graphics Queue" },
+          { id: 3, text: "ShadowMap" },
+          { id: 4, text: "ForwardOpaque+1passes" },
+          { id: 5, text: "ForwardOpaque" },
+          { id: 6, text: "Skybox" },
+          { id: 7, text: "BloomBright" },
+          { id: 8, text: "BloomDownQuarter" },
+          { id: 9, text: "PostFinal" },
+          { id: 10, text: "MainView/Shadow" },
+          { id: 11, text: "MainView/Forward" },
+          { id: 12, text: "MainView/PostProcess/Bloom" },
+          { id: 13, text: "MainView/PostProcess/Final" },
+          { id: 14, text: "PassA1" },
+          { id: 15, text: "PassB" },
+          { id: 16, text: "PassA2" },
+          { id: 17, text: "MainView/ScopeA" },
+          { id: 18, text: "MainView/ScopeB" },
+        ],
+        modules: [{ id: 1, flags: 0, colorRgba: 0x10b981ff, nameStr: 1 }],
+        tracks: [
+          {
+            id: 2,
+            moduleId: 1,
+            kind: TRACK_KIND.GpuQueue,
+            counterFlags: 0,
+            colorRgba: 0x10b981ff,
+            nameStr: 2,
+            unitStr: 0,
+            groupStr: 1,
+            nativeId: 0,
+          },
+        ],
+      },
+    },
+  });
+
+  // Frame 1: multi-level hierarchy with a 100ns gap between BloomBright and BloomDownQuarter.
+  const frame1Batch = encodeChunk(1, 1, 0, 1000, 5000, {
+    kind: "eventBatch",
+    data: {
+      droppedBatches: 0,
+      droppedEvents: 0,
+      gapStartNs: 0,
+      gapEndNs: 0,
+      cpuScopes: [],
+      gpuScopes: [
+        {
+          trackId: 2,
+          moduleId: 1,
+          workKind: GPU_WORK_KIND.Graphics,
+          flags: GPU_SCOPE_FLAG.ApproxClock,
+          nameStr: 3,
+          groupStr: 10,
+          frameId: 1,
+          submissionId: 1,
+          startNs: 1000,
+          endNs: 1400,
+          memberPassStrs: [3],
+        },
+        {
+          trackId: 2,
+          moduleId: 1,
+          workKind: GPU_WORK_KIND.Graphics,
+          flags: GPU_SCOPE_FLAG.MergedGroup | GPU_SCOPE_FLAG.ApproxClock,
+          nameStr: 4,
+          groupStr: 11,
+          frameId: 1,
+          submissionId: 1,
+          startNs: 1400,
+          endNs: 3000,
+          memberPassStrs: [5, 6],
+        },
+        {
+          trackId: 2,
+          moduleId: 1,
+          workKind: GPU_WORK_KIND.Graphics,
+          flags: GPU_SCOPE_FLAG.ApproxClock,
+          nameStr: 7,
+          groupStr: 12,
+          frameId: 1,
+          submissionId: 1,
+          startNs: 3000,
+          endNs: 3600,
+          memberPassStrs: [7],
+        },
+        {
+          trackId: 2,
+          moduleId: 1,
+          workKind: GPU_WORK_KIND.Graphics,
+          flags: GPU_SCOPE_FLAG.ApproxClock,
+          nameStr: 8,
+          groupStr: 12,
+          frameId: 1,
+          submissionId: 1,
+          startNs: 3700,
+          endNs: 4400,
+          memberPassStrs: [8],
+        },
+        {
+          trackId: 2,
+          moduleId: 1,
+          workKind: GPU_WORK_KIND.Graphics,
+          flags: GPU_SCOPE_FLAG.ApproxClock,
+          nameStr: 9,
+          groupStr: 13,
+          frameId: 1,
+          submissionId: 1,
+          startNs: 4400,
+          endNs: 5000,
+          memberPassStrs: [9],
+        },
+      ],
+      counters: [],
+      markers: [],
+      frames: [
+        {
+          frameId: 1,
+          startNs: 1000,
+          endNs: 5000,
+          cpuNs: 0,
+          gpuStartNs: 1000,
+          gpuEndNs: 5000,
+          submissionId: 1,
+          flags: 3,
+        },
+      ],
+    },
+  });
+
+  // Frame 2: non-contiguous ScopeA -> ScopeB -> ScopeA must emit two separate ScopeA spans.
+  const frame2Batch = encodeChunk(1, 2, 0, 6000, 6300, {
+    kind: "eventBatch",
+    data: {
+      droppedBatches: 0,
+      droppedEvents: 0,
+      gapStartNs: 0,
+      gapEndNs: 0,
+      cpuScopes: [],
+      gpuScopes: [
+        {
+          trackId: 2,
+          moduleId: 1,
+          workKind: GPU_WORK_KIND.Graphics,
+          flags: GPU_SCOPE_FLAG.ApproxClock,
+          nameStr: 14,
+          groupStr: 17,
+          frameId: 2,
+          submissionId: 2,
+          startNs: 6000,
+          endNs: 6100,
+          memberPassStrs: [14],
+        },
+        {
+          trackId: 2,
+          moduleId: 1,
+          workKind: GPU_WORK_KIND.Graphics,
+          flags: GPU_SCOPE_FLAG.ApproxClock,
+          nameStr: 15,
+          groupStr: 18,
+          frameId: 2,
+          submissionId: 2,
+          startNs: 6100,
+          endNs: 6200,
+          memberPassStrs: [15],
+        },
+        {
+          trackId: 2,
+          moduleId: 1,
+          workKind: GPU_WORK_KIND.Graphics,
+          flags: GPU_SCOPE_FLAG.ApproxClock,
+          nameStr: 16,
+          groupStr: 17,
+          frameId: 2,
+          submissionId: 2,
+          startNs: 6200,
+          endNs: 6300,
+          memberPassStrs: [16],
+        },
+      ],
+      counters: [],
+      markers: [],
+      frames: [
+        {
+          frameId: 2,
+          startNs: 6000,
+          endNs: 6300,
+          cpuNs: 0,
+          gpuStartNs: 6000,
+          gpuEndNs: 6300,
+          submissionId: 2,
+          flags: 3,
+        },
+      ],
+    },
+  });
+
+  store.ingestBytes(header);
+  store.ingestBytes(frame1Batch);
+  store.ingestBytes(frame2Batch);
+
+  const vp1 = store.queryViewport(1000, 5000, 1200, "");
+  assert.equal(vp1.trackMaxDepth[2], 3);
+  const bars1 = vp1.scopesByTrack[2];
+  const findBar = (name) => bars1.find((b) => b.name === name);
+
+  const mainView = findBar("MainView");
+  assert.ok(mainView);
+  assert.equal(mainView.depth, 0);
+  assert.equal(mainView.startNs, 1000);
+  assert.equal(mainView.endNs, 5000);
+  assert.ok((mainView.flags & GPU_SCOPE_FLAG.DerivedSpan) !== 0);
+
+  const post = findBar("PostProcess");
+  assert.ok(post);
+  assert.equal(post.depth, 1);
+  assert.equal(post.startNs, 3000);
+  assert.equal(post.endNs, 5000);
+  assert.ok((post.flags & GPU_SCOPE_FLAG.DerivedSpan) !== 0);
+
+  const bloom = findBar("Bloom");
+  assert.ok(bloom);
+  assert.equal(bloom.depth, 2);
+  assert.equal(bloom.startNs, 3000);
+  assert.equal(bloom.endNs, 4400);
+  assert.ok((bloom.flags & GPU_SCOPE_FLAG.DerivedSpan) !== 0);
+
+  const bloomBright = findBar("BloomBright");
+  assert.ok(bloomBright);
+  assert.equal(bloomBright.depth, 3);
+  assert.equal((bloomBright.flags & GPU_SCOPE_FLAG.DerivedSpan), 0);
+
+  const fwd = findBar("ForwardOpaque+1passes");
+  assert.ok(fwd);
+  assert.equal(fwd.depth, 2);
+  assert.deepEqual(fwd.memberPasses, ["ForwardOpaque", "Skybox"]);
+
+  // Analyze frame 1: Call Tree must nest MainView -> PostProcess -> Bloom -> [BloomBright, BloomDownQuarter]
+  const analysis1 = store.analyzeRange(1000, 5000);
+  const mainTree = analysis1.callTree.find((n) => n.name === "MainView");
+  assert.ok(mainTree);
+  assert.equal(mainTree.totalNs, 4000);
+  const postTree = mainTree.children.find((n) => n.name === "PostProcess");
+  assert.ok(postTree);
+  const bloomTree = postTree.children.find((n) => n.name === "Bloom");
+  assert.ok(bloomTree);
+  assert.equal(bloomTree.totalNs, 1400);
+  assert.equal(bloomTree.selfNs, 100); // 100ns bubble between 3600 and 3700
+  assert.equal(bloomTree.children.length, 2);
+
+  // Frame 2: non-contiguous ScopeA must be two distinct spans [6000, 6100] and [6200, 6300].
+  const vp2 = store.queryViewport(6000, 6300, 1200, "");
+  const scopeABars = vp2.scopesByTrack[2].filter((b) => b.name === "ScopeA");
+  assert.equal(scopeABars.length, 2);
+  assert.deepEqual(
+    scopeABars.map((b) => [b.startNs, b.endNs, b.depth]),
+    [
+      [6000, 6100, 1],
+      [6200, 6300, 1],
+    ]
+  );
+});

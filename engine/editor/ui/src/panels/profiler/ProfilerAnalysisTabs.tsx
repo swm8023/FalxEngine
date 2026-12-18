@@ -265,10 +265,18 @@ export const ProfilerAnalysisTabs: React.FC<ProfilerAnalysisTabsProps> = ({
                   <span>类型</span>
                   <span>
                     {selectedScope.isGpu
-                      ? `GPU (${gpuWorkLabel(selectedScope.workKind)})`
+                      ? (selectedScope.flags & GPU_SCOPE_FLAG.DerivedSpan) !== 0
+                        ? `GPU Scope 组 (深度 ${selectedScope.depth})`
+                        : `GPU (${gpuWorkLabel(selectedScope.workKind)}, 深度 ${selectedScope.depth})`
                       : `CPU (深度 ${selectedScope.depth})`}
                   </span>
                 </div>
+                {selectedScope.isGpu && selectedScope.group && (
+                  <div className="prof-kv">
+                    <span>Scope 路径</span>
+                    <span title={selectedScope.group}>{selectedScope.group}</span>
+                  </div>
+                )}
                 <div className="prof-kv">
                   <span>模块 / 轨道</span>
                   <span>

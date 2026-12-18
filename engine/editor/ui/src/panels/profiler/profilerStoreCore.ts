@@ -481,28 +481,136 @@ export class ProfilerStoreCore {
       this.pushScope(stored);
     }
 
-    for (const g of batch.gpuScopes) {
-      if ((g.flags & GPU_SCOPE_FLAG.TimingMissing) === 0) {
-        obsTime(g.startNs, g.endNs);
+    if (batch.gpuScopes.length > 0) {
+      const grouped = new Map<string, typeof batch.gpuScopes>();
+      for (const g of batch.gpuScopes) {
+        const key = `${g.trackId}:${g.frameId}:${g.submissionId}`;
+        let arr = grouped.get(key);
+        if (!arr) {
+          arr = [];
+          grouped.set(key, arr);
+        }
+        arr.push(g);
       }
-      if (g.frameId >= 0) batchMaxFrame = Math.max(batchMaxFrame, g.frameId);
-      const stored: StoredScope = {
-        uid: this.nextScopeUid++,
-        isGpu: true,
-        trackId: g.trackId,
-        moduleId: g.moduleId,
-        depth: 0,
-        name: this.str(g.nameStr),
-        group: this.str(g.groupStr),
-        frameId: g.frameId,
-        submissionId: g.submissionId,
-        workKind: g.workKind,
-        flags: g.flags,
-        startNs: g.startNs,
-        endNs: Math.max(g.startNs, g.endNs),
-        memberPasses: g.memberPassStrs.map((id) => this.str(id)),
+
+      interface ActiveDerivedScope {
+        name: string;
+        depth: number;
+        trackId: number;
+        moduleId: number;
+        frameId: number;
+        submissionId: number;
+        workKind: number;
+        flags: number;
+        group: string;
+        startNs: number;
+        endNs: number;
+        hasTiming: boolean;
+      }
+
+      const flushDerived = (entry: ActiveDerivedScope) => {
+        const flags = entry.hasTiming
+          ? entry.flags | GPU_SCOPE_FLAG.DerivedSpan
+          : entry.flags | GPU_SCOPE_FLAG.DerivedSpan | GPU_SCOPE_FLAG.TimingMissing;
+        const startNs = entry.hasTiming ? entry.startNs : 0;
+        const endNs = entry.hasTiming ? Math.max(entry.startNs, entry.endNs) : 0;
+        this.pushScope({
+          uid: this.nextScopeUid++,
+          isGpu: true,
+          trackId: entry.trackId,
+          moduleId: entry.moduleId,
+          depth: entry.depth,
+          name: entry.name,
+          group: entry.group,
+          frameId: entry.frameId,
+          submissionId: entry.submissionId,
+          workKind: entry.workKind,
+          flags,
+          startNs,
+          endNs,
+          memberPasses: [],
+        });
       };
-      this.pushScope(stored);
+
+      for (const list of grouped.values()) {
+        const activeStack: ActiveDerivedScope[] = [];
+        for (const g of list) {
+          const timingValid = (g.flags & GPU_SCOPE_FLAG.TimingMissing) === 0;
+          const startNs = g.startNs;
+          const endNs = Math.max(g.startNs, g.endNs);
+          if (timingValid) {
+            obsTime(startNs, endNs);
+          }
+          if (g.frameId >= 0) batchMaxFrame = Math.max(batchMaxFrame, g.frameId);
+
+          const rawGroup = this.str(g.groupStr);
+          const segments = rawGroup
+            ? rawGroup
+                .split("/")
+                .map((seg) => seg.trim())
+                .filter((seg) => seg.length > 0 && seg !== "Frame")
+            : [];
+
+          let lcp = 0;
+          while (
+            lcp < activeStack.length &&
+            lcp < segments.length &&
+            activeStack[lcp].name === segments[lcp]
+          ) {
+            lcp++;
+          }
+          while (activeStack.length > lcp) {
+            const popped = activeStack.pop()!;
+            flushDerived(popped);
+          }
+          for (let d = lcp; d < segments.length; d++) {
+            activeStack.push({
+              name: segments[d],
+              depth: d,
+              trackId: g.trackId,
+              moduleId: g.moduleId,
+              frameId: g.frameId,
+              submissionId: g.submissionId,
+              workKind: g.workKind,
+              flags: (g.flags & GPU_SCOPE_FLAG.ApproxClock) | GPU_SCOPE_FLAG.DerivedSpan,
+              group: segments.slice(0, d).join("/"),
+              startNs: Number.POSITIVE_INFINITY,
+              endNs: 0,
+              hasTiming: false,
+            });
+          }
+
+          if (timingValid) {
+            for (const ancestor of activeStack) {
+              ancestor.startNs = Math.min(ancestor.startNs, startNs);
+              ancestor.endNs = Math.max(ancestor.endNs, endNs);
+              ancestor.hasTiming = true;
+              ancestor.flags |= g.flags & GPU_SCOPE_FLAG.ApproxClock;
+            }
+          }
+
+          const stored: StoredScope = {
+            uid: this.nextScopeUid++,
+            isGpu: true,
+            trackId: g.trackId,
+            moduleId: g.moduleId,
+            depth: segments.length,
+            name: this.str(g.nameStr),
+            group: segments.join("/"),
+            frameId: g.frameId,
+            submissionId: g.submissionId,
+            workKind: g.workKind,
+            flags: g.flags,
+            startNs,
+            endNs,
+            memberPasses: g.memberPassStrs.map((id) => this.str(id)),
+          };
+          this.pushScope(stored);
+        }
+        while (activeStack.length > 0) {
+          flushDerived(activeStack.pop()!);
+        }
+      }
     }
 
     for (const c of batch.counters) {

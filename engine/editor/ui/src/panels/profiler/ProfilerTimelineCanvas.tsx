@@ -109,6 +109,16 @@ function gpuBarColor(workKind: number): string {
   return "#0284c7";
 }
 
+function gpuDerivedBarColor(name: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < name.length; i++) {
+    h ^= name.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const hue = 175 + (Math.abs(h) % 65);
+  return `hsl(${hue}, 34%, 30%)`;
+}
+
 function fmtNs(ns: number): string {
   if (!Number.isFinite(ns)) return "0";
   if (Math.abs(ns) >= 1_000_000_000) return `${(ns / 1_000_000_000).toFixed(3)} s`;
@@ -720,7 +730,12 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
           const by = bodyY + 2 + bar.depth * (SCOPE_ROW_H + SCOPE_GAP_Y);
           const bh = SCOPE_ROW_H;
 
-          const baseFill = bar.isGpu ? gpuBarColor(bar.workKind) : hashColor(bar.name);
+          const isDerivedGpu = bar.isGpu && (bar.flags & GPU_SCOPE_FLAG.DerivedSpan) !== 0;
+          const baseFill = bar.isGpu
+            ? isDerivedGpu
+              ? gpuDerivedBarColor(bar.name)
+              : gpuBarColor(bar.workKind)
+            : hashColor(bar.name);
           ctx.fillStyle = baseFill;
           ctx.fillRect(x0, by, bw, bh);
 
@@ -735,7 +750,7 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
             ctx.strokeRect(x0 + 0.5, by + 0.5, Math.max(1, bw - 1), bh - 1);
             ctx.lineWidth = 1;
           } else {
-            ctx.strokeStyle = "rgba(0,0,0,0.38)";
+            ctx.strokeStyle = isDerivedGpu ? "rgba(148, 226, 213, 0.42)" : "rgba(0,0,0,0.38)";
             ctx.strokeRect(x0 + 0.5, by + 0.5, Math.max(1, bw - 1), bh - 1);
           }
 
@@ -1013,6 +1028,12 @@ export const ProfilerTimelineCanvas: React.FC<ProfilerTimelineCanvasProps> = ({
             `耗时: ${fmtNs(b.endNs - b.startNs)}`,
             `帧: ${b.frameId >= 0 ? `#${b.frameId}` : "跨帧"}`,
           ];
+          if (b.isGpu && b.group) {
+            lines.push(`Scope: ${b.group}`);
+          }
+          if (b.isGpu && (b.flags & GPU_SCOPE_FLAG.DerivedSpan) !== 0) {
+            lines.push("类型: Scope 派生区间");
+          }
           if (b.isGpu && b.memberPasses.length > 0) {
             lines.push(`合并成员: ${b.memberPasses.join(", ")}`);
           }
