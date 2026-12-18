@@ -38,15 +38,16 @@ impl SortKey {
         let raw = match ctx.mode {
             SortMode::PlatformOpaque => {
                 if !ctx.is_tile_based && !ctx.reuse_depth {
-                    // IMR without pre-pass:
-                    // [AlphaTest(1b) | NearToFarBucket(10b) | Pipeline(14b) | Material(16b) | Mesh(15b) | ObjGroup(8b)]
-                    let bucket = quantize_near_to_far_u10(input.view_depth, input.near, input.far);
-                    (alpha_test_bit << 63)
-                        | ((bucket & 0x3FF) << 53)
-                        | ((u64::from(input.pipeline_id) & 0x3FFF) << 39)
-                        | ((u64::from(input.material_id) & 0xFFFF) << 23)
-                        | ((u64::from(input.mesh_id) & 0x7FFF) << 8)
-                        | (u64::from(input.object_group_id) & 0xFF)
+                    // IMR without pre-pass: PSO batching strictly precedes 6-bit logarithmic depth:
+                    // [AlphaTest(1b) | Pipeline(15b) | CoarseLogDepth(6b) | MaterialGroup(18b) | Mesh(16b) | ObjGroup(8b)]
+                    encode_imr_pso_then_log_depth(
+                        alpha_test_bit,
+                        input.pipeline_id,
+                        quantize_near_to_far_log6(input.view_depth, input.near, input.far),
+                        input.material_id,
+                        input.mesh_id,
+                        input.object_group_id,
+                    )
                 } else {
                     // TBDR or reuse_depth == true: state-minimization first
                     // [AlphaTest(1b) | Pipeline(16b) | Material(18b) | Mesh(18b) | ObjGroup(11b)]
@@ -61,15 +62,15 @@ impl SortKey {
             }
             SortMode::DepthPrePass | SortMode::Shadow => {
                 if !ctx.is_tile_based {
-                    // IMR depth/shadow:
-                    // [AlphaTest(1b) | NearToFarBucket(10b) | Pipeline(16b) | Material(12b) | Mesh(17b) | ObjGroup(8b)]
-                    let bucket = quantize_near_to_far_u10(input.view_depth, input.near, input.far);
-                    (alpha_test_bit << 63)
-                        | ((bucket & 0x3FF) << 53)
-                        | ((u64::from(input.pipeline_id) & 0xFFFF) << 37)
-                        | ((u64::from(input.material_id) & 0xFFF) << 25)
-                        | ((u64::from(input.mesh_id) & 0x1_FFFF) << 8)
-                        | (u64::from(input.object_group_id) & 0xFF)
+                    // IMR depth/shadow: PSO first, 6-bit logarithmic near-to-far depth inside each PSO batch.
+                    encode_imr_pso_then_log_depth(
+                        alpha_test_bit,
+                        input.pipeline_id,
+                        quantize_near_to_far_log6(input.view_depth, input.near, input.far),
+                        input.material_id,
+                        input.mesh_id,
+                        input.object_group_id,
+                    )
                 } else {
                     encode_state_first(
                         alpha_test_bit,
@@ -114,6 +115,23 @@ impl SortKey {
 }
 
 #[inline]
+fn encode_imr_pso_then_log_depth(
+    alpha_test_bit: u64,
+    pipeline_id: u32,
+    coarse_log_depth: u64,
+    material_id: u32,
+    mesh_id: u32,
+    object_group_id: u32,
+) -> u64 {
+    (alpha_test_bit << 63)
+        | ((u64::from(pipeline_id) & 0x7FFF) << 48)
+        | ((coarse_log_depth & 0x3F) << 42)
+        | ((u64::from(material_id) & 0x3_FFFF) << 24)
+        | ((u64::from(mesh_id) & 0xFFFF) << 8)
+        | (u64::from(object_group_id) & 0xFF)
+}
+
+#[inline]
 fn encode_state_first(
     alpha_test_bit: u64,
     pipeline_id: u32,
@@ -129,10 +147,14 @@ fn encode_state_first(
 }
 
 #[inline]
-fn quantize_near_to_far_u10(depth: f32, near: f32, far: f32) -> u64 {
-    let span = (far - near).max(1e-4);
-    let normalized = ((depth - near) / span).clamp(0.0, 1.0);
-    (normalized * 1023.0).round() as u64
+fn quantize_near_to_far_log6(depth: f32, near: f32, far: f32) -> u64 {
+    let near = near.max(1e-4);
+    let far = far.max(near + 1e-3);
+    let clamped = depth.clamp(near, far);
+    let ratio = (clamped / near).max(1.0);
+    let max_ratio = (far / near).max(1.0 + 1e-4);
+    let normalized = (ratio.ln() / max_ratio.ln()).clamp(0.0, 1.0);
+    (normalized * 63.0).round() as u64
 }
 
 /// Order-preserving IEEE-754 f32 -> u32 bijection: `a < b` iff `ordered(a) < ordered(b)`.

@@ -21,17 +21,24 @@ pub enum DrawGeometry {
     },
 }
 
+/// Per-draw object/material indexing protocol selected by the resolved PSO's ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawBindingMode {
+    /// Persistent Storage ABI: Vertex Slot 1 `DrawInstanceBuffer` indexed via
+    /// `instance_slot..(instance_slot + 1)` with zero dynamic offsets on `@group(2)`.
+    Storage { instance_slot: u32 },
+    /// Legacy 3-group Uniform ABI: `@group(2)` bound with dynamic uniform offset, `0..1` instance.
+    LegacyUniform { object_offset: u32 },
+}
+
 /// Compact sorted draw item referencing deduplicated pipeline / BindGroup tables on its list.
 #[derive(Clone)]
 pub struct DrawItem {
     pub sort_key: u64,
     pub pipeline_idx: u16,
-    /// Index into the pass-level `@group(0)` BindGroup table supplied at submission time.
-    /// Always `0` when every pipeline in the list shares one `@group(0)` layout.
-    pub pass_group_idx: u16,
     pub material_group_idx: Option<u16>,
     pub object_group_idx: u16,
-    pub object_offset: u32,
+    pub binding_mode: DrawBindingMode,
     pub geometry: DrawGeometry,
 }
 
@@ -65,6 +72,9 @@ pub struct CompiledRendererList {
     pub pipelines: Vec<gfx::GraphicsPipeline>,
     pub material_groups: Vec<gfx::Bindings>,
     pub object_groups: Vec<gfx::Bindings>,
+    /// Shared per-frame Vertex Buffer Slot 1 (`DrawInstanceBuffer`) when any draw uses
+    /// `DrawBindingMode::Storage`. Bound strictly once per render pass/list.
+    pub draw_instances: Option<(gfx::Buffer, u64)>,
     pub payload: DrawPayload,
 }
 
@@ -85,28 +95,32 @@ pub trait DrawSubmitter {
     fn submit(&self, pass: &mut gpu::RenderPass<'_>, list: &CompiledRendererList) -> Result<usize>;
 }
 
-/// Standard indexed draw submitter binding `@group(0)` (optional per-layout pass groups),
-/// `@group(1)` (Material or shared empty group), and `@group(2)` (Object + dynamic offset),
-/// relying on `gpu::RenderPass` per-slot state deduplication to skip redundant state transitions.
+/// Standard indexed draw submitter binding Canonical `@group(0)` once, optional Vertex Slot 1
+/// `DrawInstanceBuffer` once, `@group(1)` (Material or shared empty group), and `@group(2)`
+/// (Storage SSBO without offsets or legacy dynamic-offset UBO), relying on `gpu::RenderPass`
+/// per-slot state deduplication to skip redundant state transitions.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IndexedDrawSubmitter;
 
 impl IndexedDrawSubmitter {
-    /// Submits all draws in `list` into `pass` using `pass_groups` for `@group(0)`:
-    /// - `pass_groups.is_empty()`: preserves caller's already-bound `@group(0)`.
-    /// - `pass_groups.len() == 1`: binds `@group(0)` once before the draw loop (fast path).
-    /// - `pass_groups.len() > 1`: binds `pass_groups[item.pass_group_idx]` per draw (deduplicated).
-    pub fn submit_with_pass_groups(
+    /// Submits all draws in `list` into `pass`, optionally binding Canonical `@group(0)` once
+    /// before the draw loop.
+    pub fn submit_with_group0(
         &self,
         pass: &mut gpu::RenderPass<'_>,
         list: &CompiledRendererList,
-        pass_groups: &[gfx::Bindings],
+        pass_group: Option<&gfx::Bindings>,
     ) -> Result<usize> {
         let DrawPayload::Indexed(items) = &list.payload;
-        if pass_groups.len() == 1 && !items.is_empty() {
-            pass.set_bind_group(0, &pass_groups[0]);
+        if items.is_empty() {
+            return Ok(0);
         }
-        let multi_pass_group = pass_groups.len() > 1;
+        if let Some(g0) = pass_group {
+            pass.set_bind_group(0, g0);
+        }
+        if let Some((inst_buf, inst_bytes)) = &list.draw_instances {
+            pass.set_vertex_buffer(1, inst_buf, 0..*inst_bytes);
+        }
         let mut submitted = 0usize;
         for item in items {
             let pipeline = list
@@ -123,21 +137,23 @@ impl IndexedDrawSubmitter {
                 })?;
 
             pass.set_pipeline(pipeline);
-            if multi_pass_group {
-                let pass_group = pass_groups
-                    .get(item.pass_group_idx as usize)
-                    .ok_or_else(|| {
-                        crate::foundation::Error("DrawItem pass group index out of range".into())
-                    })?;
-                pass.set_bind_group(0, pass_group);
-            }
             if let Some(mat_idx) = item.material_group_idx {
                 let material_group = list.material_groups.get(mat_idx as usize).ok_or_else(|| {
                     crate::foundation::Error("DrawItem material group index out of range".into())
                 })?;
                 pass.set_bind_group(1, material_group);
             }
-            pass.set_bind_group_with_offsets(2, object_group, &[item.object_offset]);
+
+            let instances = match item.binding_mode {
+                DrawBindingMode::Storage { instance_slot } => {
+                    pass.set_bind_group(2, object_group);
+                    instance_slot..(instance_slot + 1)
+                }
+                DrawBindingMode::LegacyUniform { object_offset } => {
+                    pass.set_bind_group_with_offsets(2, object_group, &[object_offset]);
+                    0..1
+                }
+            };
 
             match &item.geometry {
                 DrawGeometry::IndexedMesh {
@@ -155,7 +171,7 @@ impl IndexedDrawSubmitter {
                     pass.draw_indexed(
                         *first_index..(*first_index + *index_count),
                         *base_vertex,
-                        0..1,
+                        instances,
                     );
                 }
             }
@@ -167,6 +183,6 @@ impl IndexedDrawSubmitter {
 
 impl DrawSubmitter for IndexedDrawSubmitter {
     fn submit(&self, pass: &mut gpu::RenderPass<'_>, list: &CompiledRendererList) -> Result<usize> {
-        self.submit_with_pass_groups(pass, list, &[])
+        self.submit_with_group0(pass, list, None)
     }
 }

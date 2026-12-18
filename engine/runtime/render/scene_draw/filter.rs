@@ -4,6 +4,7 @@ use super::cull::{CullResult, CullViewId, ObjectClip};
 use crate::fileloader::cooked::AlphaMode;
 use crate::fileloader::uid::AssetUid;
 use crate::foundation::math::Mat4;
+use crate::rhi::gfx;
 
 /// Logical shader pass requested by a `RendererListFilter`.
 /// Custom shaders override a pass if declared; otherwise `PbrShaders` falls back to engine defaults.
@@ -73,6 +74,10 @@ pub struct RendererListFilter {
     pub exclude_slot: Option<(u64, usize)>,
     pub reuse_depth: bool,
     pub sort_mode: SortMode,
+    /// Optional color attachment format override (used by `PassTag::Custom` / extension passes).
+    pub color_format: Option<gfx::Format>,
+    /// Optional depth attachment format override (used by `PassTag::Custom` / extension passes).
+    pub depth_format: Option<gfx::Format>,
 }
 
 impl RendererListFilter {
@@ -87,6 +92,8 @@ impl RendererListFilter {
             exclude_slot: None,
             reuse_depth,
             sort_mode: SortMode::PlatformOpaque,
+            color_format: None,
+            depth_format: None,
         }
     }
 
@@ -101,6 +108,8 @@ impl RendererListFilter {
             exclude_slot: None,
             reuse_depth: false,
             sort_mode: SortMode::BackToFront,
+            color_format: None,
+            depth_format: None,
         }
     }
 
@@ -119,6 +128,8 @@ impl RendererListFilter {
             exclude_slot: None,
             reuse_depth: false,
             sort_mode: SortMode::DepthPrePass,
+            color_format: None,
+            depth_format: None,
         }
     }
 
@@ -133,6 +144,8 @@ impl RendererListFilter {
             exclude_slot: None,
             reuse_depth: false,
             sort_mode: SortMode::Shadow,
+            color_format: None,
+            depth_format: None,
         }
     }
 
@@ -147,6 +160,8 @@ impl RendererListFilter {
             exclude_slot,
             reuse_depth: false,
             sort_mode: SortMode::DepthPrePass,
+            color_format: None,
+            depth_format: None,
         }
     }
 
@@ -165,6 +180,8 @@ impl RendererListFilter {
             exclude_slot,
             reuse_depth,
             sort_mode: SortMode::PlatformOpaque,
+            color_format: None,
+            depth_format: None,
         }
     }
 
@@ -179,6 +196,8 @@ impl RendererListFilter {
             exclude_slot,
             reuse_depth: false,
             sort_mode: SortMode::BackToFront,
+            color_format: None,
+            depth_format: None,
         }
     }
 
@@ -199,6 +218,16 @@ impl RendererListFilter {
 
     pub fn with_queue(mut self, queue: RenderQueueRange) -> Self {
         self.queue = queue;
+        self
+    }
+
+    pub fn with_color_format(mut self, format: gfx::Format) -> Self {
+        self.color_format = Some(format);
+        self
+    }
+
+    pub fn with_depth_format(mut self, format: gfx::Format) -> Self {
+        self.depth_format = Some(format);
         self
     }
 }
@@ -237,6 +266,7 @@ pub struct FilterObjectMeta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MatchedDrawRef {
     pub object_index: u32,
+    pub object_key: u64,
     pub submesh_index: u16,
     pub material_uid: AssetUid,
     pub alpha_mode: AlphaMode,
@@ -324,6 +354,7 @@ pub fn filter_visible_draws(
             }
             out.refs.push(MatchedDrawRef {
                 object_index: obj_idx,
+                object_key: obj.object_key,
                 submesh_index: sub.submesh_index,
                 material_uid: sub.material_uid,
                 alpha_mode: sub.alpha_mode,
