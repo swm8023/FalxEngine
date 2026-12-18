@@ -42,10 +42,10 @@
 
 **Acceptance:** A RenderGraph pass binding both a `KeepPassIfEmpty` list and an empty `CullPassIfEmpty` list is preserved (not empty-culled), and `RgResolvedResources::texture_view` resolves forward `FetchReadWrite` ping-pong redirects to the final physical texture view.
 
-- [ ] **Step 1:** Add failing unit tests in `engine/runtime/render/graph/tests.rs` for: (a) a pass with `KeepPassIfEmpty` + empty `CullPassIfEmpty` surviving compilation, and (b) `RgResolvedResources::texture_view` returning the redirected post-fetch physical view after `SingleLayer` lowering. Run `cargo test -p falx-runtime --lib render::graph` and confirm failure.
-- [ ] **Step 2:** Update `compute_empty_list_culled_passes` in `engine/runtime/render/graph/compile.rs` so any `KeepPassIfEmpty` reference keeps the pass alive; track final forward texture redirects in `CompileOutput` and use them in `RgResolvedResources::texture_view` (`engine/runtime/render/graph/execute.rs`).
-- [ ] **Step 3:** Run `cargo test -p falx-runtime --lib render::graph` and confirm all RenderGraph tests pass.
-- [ ] **Step 4:** Git checkpoint via `git-workflow` staging only Task 2 files + updated plan checkboxes; record commit hash and subject.
+- [x] **Step 1:** Add failing unit tests in `engine/runtime/render/graph/tests.rs` for: (a) a pass with `KeepPassIfEmpty` + empty `CullPassIfEmpty` surviving compilation, and (b) `RgResolvedResources::texture_view` returning the redirected post-fetch physical view after `SingleLayer` lowering. Run `cargo test -p falx-runtime --lib render::graph` and confirm failure.
+- [x] **Step 2:** Update `compute_empty_list_culled_passes` in `engine/runtime/render/graph/compile.rs` so any `KeepPassIfEmpty` reference keeps the pass alive; track final forward texture redirects in `CompileOutput` and use them in `RgResolvedResources::texture_view` (`engine/runtime/render/graph/execute.rs`).
+- [x] **Step 3:** Run `cargo test -p falx-runtime --lib render::graph` and confirm all RenderGraph tests pass.
+- [x] **Step 4:** Git checkpoint via `git-workflow` staging only Task 2 files + updated plan checkboxes; record commit hash and subject.
 
 ---
 

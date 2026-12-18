@@ -16,6 +16,7 @@ pub(crate) struct CompileOutput {
     pub alive_renderer_lists: Vec<u16>,
     pub pass_texture_redirects: HashMap<(u16, u16), u16>,
     pub texture_export_redirects: Vec<u16>,
+    pub final_texture_redirects: Vec<u16>,
 }
 
 pub(crate) fn compile_graph<Env>(
@@ -31,6 +32,7 @@ pub(crate) fn compile_graph<Env>(
         alive_renderer_lists: Vec::new(),
         pass_texture_redirects: HashMap::new(),
         texture_export_redirects: graph.texture_exports.iter().map(|(i, _)| *i).collect(),
+        final_texture_redirects: (0..graph.cache.textures.len() as u16).collect(),
     };
 
     if graph.passes.is_empty() {
@@ -74,22 +76,28 @@ fn compute_empty_list_culled_passes<Env>(graph: &RenderGraph<'_, Env>) -> Vec<bo
             }
             let refs = &graph.cache.pass_renderer_lists
                 [pass.renderer_lists.start as usize..pass.renderer_lists.end as usize];
+            let mut has_keep_alive = false;
             let mut has_cullable = false;
             let mut any_non_empty = false;
             for r in refs {
-                if r.policy == RendererListCullPolicy::CullPassIfEmpty {
-                    has_cullable = true;
-                    if graph
-                        .cache
-                        .renderer_lists
-                        .get(r.list_id as usize)
-                        .is_some_and(|node| node.item_count > 0)
-                    {
-                        any_non_empty = true;
+                match r.policy {
+                    RendererListCullPolicy::KeepPassIfEmpty => {
+                        has_keep_alive = true;
+                    }
+                    RendererListCullPolicy::CullPassIfEmpty => {
+                        has_cullable = true;
+                        if graph
+                            .cache
+                            .renderer_lists
+                            .get(r.list_id as usize)
+                            .is_some_and(|node| node.item_count > 0)
+                        {
+                            any_non_empty = true;
+                        }
                     }
                 }
             }
-            has_cullable && !any_non_empty
+            !has_keep_alive && has_cullable && !any_non_empty
         })
         .collect()
 }
@@ -294,6 +302,7 @@ fn lower_framebuffer_fetch<Env>(
         {
             *slot = remap.get(*orig_idx as usize).copied().unwrap_or(*orig_idx);
         }
+        output.final_texture_redirects = remap;
     }
     Ok(())
 }

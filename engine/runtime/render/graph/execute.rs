@@ -25,6 +25,7 @@ pub(crate) enum PassCommandTarget<'cmd> {
 /// (after `plan_allocations` has allocated transient textures, before `Execute` runs).
 pub struct RgResolvedResources<'a> {
     textures: &'a [TextureNode],
+    final_texture_redirects: &'a [u16],
     generation: u16,
 }
 
@@ -33,12 +34,18 @@ impl<'a> RgResolvedResources<'a> {
         if handle.generation != self.generation {
             return None;
         }
-        let mut idx = handle.index;
-        while let Some(src) = self
-            .textures
-            .get(usize::from(idx))
-            .and_then(|t| t.ping_pong_source)
-        {
+        let mut idx = self
+            .final_texture_redirects
+            .get(usize::from(handle.index))
+            .copied()
+            .unwrap_or(handle.index);
+        while let Some(node) = self.textures.get(usize::from(idx)) {
+            if !node.is_culled {
+                break;
+            }
+            let Some(src) = node.ping_pong_source else {
+                break;
+            };
             idx = src;
         }
         self.textures
@@ -500,6 +507,7 @@ impl<'a, Env> RenderGraph<'a, Env> {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "RenderGraph::PrepareRendererLists");
             let resolved = RgResolvedResources {
                 textures: &self.cache.textures,
+                final_texture_redirects: &compiled.final_texture_redirects,
                 generation: self.cache.generation,
             };
             prepare_lists(device, &compiled.alive_renderer_lists, &resolved, env)?;

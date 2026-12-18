@@ -2478,3 +2478,142 @@ fn fake_device_deduplicates_bind_group_layouts_and_shares_pipeline_layouts() {
     device.queue().submit(vec![enc_ok.finish()]).unwrap();
     device.validate_last_submission_bind_groups().unwrap();
 }
+
+#[test]
+fn mixed_keep_and_empty_cullable_renderer_lists_preserve_pass() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let mut executed = Vec::new();
+    let mut encoder = device.encoder();
+
+    {
+        let mut graph = cache.begin_frame::<Vec<&'static str>>();
+        let backbuffer = graph.import_texture(
+            "Backbuffer",
+            None,
+            gfx::TextureView::new(device.id(), "backbuffer"),
+            RgTextureDesc::d2(64, 64, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        let list_keep = graph.register_renderer_list("BaseKeep", 0);
+        let list_empty_opt = graph.register_renderer_list("OptionalOverlay", 0);
+
+        {
+            let mut p = graph.add_raster_pass("MainClearPlusOptional");
+            let keep_tok = p.use_renderer_list(list_keep, RendererListCullPolicy::KeepPassIfEmpty);
+            let opt_tok =
+                p.use_renderer_list(list_empty_opt, RendererListCullPolicy::CullPassIfEmpty);
+            p.use_color_target(0, backbuffer, AttachmentAccess::WriteClear([0.0; 4]));
+            p.execute(move |ctx| {
+                assert_eq!(ctx.resources().renderer_list_id(keep_tok)?, None);
+                assert_eq!(ctx.resources().renderer_list_id(opt_tok)?, None);
+                ctx.env_mut().push("MainClearPlusOptional");
+                Ok(())
+            });
+        }
+
+        let outputs = graph
+            .compile_and_execute(&device, &mut encoder, &mut executed)
+            .unwrap();
+        assert_eq!(outputs.executed_pass_count(), 1);
+    }
+
+    assert_eq!(executed, vec!["MainClearPlusOptional"]);
+}
+
+#[test]
+fn resolved_resources_texture_view_follows_forward_fetch_ping_pong_redirect() {
+    let device = FakeDevice::default_wgpu_like();
+    assert!(!device.capabilities().framebuffer_fetch);
+    let mut cache = RenderGraphCache::default();
+    let mut encoder = device.encoder();
+
+    struct Views {
+        from_prepare: Option<gfx::TextureView>,
+        from_consumer: Option<gfx::TextureView>,
+    }
+    let mut env = Views {
+        from_prepare: None,
+        from_consumer: None,
+    };
+
+    let scene_handle;
+    {
+        let mut graph = cache.begin_frame::<Views>();
+        let backbuffer = graph.import_texture(
+            "Backbuffer",
+            None,
+            gfx::TextureView::new(device.id(), "backbuffer"),
+            RgTextureDesc::d2(64, 64, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        let scene = graph.create_texture(
+            "SceneColor",
+            RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float),
+        );
+        scene_handle = scene;
+        let non_empty_list = graph.register_renderer_list("PostList", 1);
+
+        {
+            let mut p = graph.add_raster_pass("BaseScene");
+            p.use_color_target(0, scene, AttachmentAccess::WriteClear([0.0; 4]));
+            p.execute(|_| Ok(()));
+        }
+        {
+            let mut p = graph.add_raster_pass("FetchEffect");
+            p.use_color_target(
+                0,
+                scene,
+                AttachmentAccess::FetchReadWrite(FetchKind::SingleLayer),
+            );
+            p.execute(|_| Ok(()));
+        }
+        {
+            let mut p = graph.add_raster_pass("ConsumeAfterFetch");
+            let read_scene = p.read_texture(scene, ResourceStateFlags::SHADER_READ_PS);
+            let _list = p.use_renderer_list(non_empty_list, RendererListCullPolicy::CullPassIfEmpty);
+            p.use_color_target(0, backbuffer, AttachmentAccess::WriteOverwrite);
+            p.execute(move |ctx| {
+                let view = ctx.resources().texture_srv(read_scene)?.clone();
+                ctx.env_mut().from_consumer = Some(view);
+                Ok(())
+            });
+        }
+
+        graph
+            .compile_and_execute_with_lists(
+                &device,
+                &mut encoder,
+                &mut env,
+                |_dev, _alive, resolved, env| {
+                    env.from_prepare = resolved.texture_view(scene_handle).cloned();
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    let pre_fetch_view = cache.textures[scene_handle.index as usize]
+        .physical_view
+        .as_ref()
+        .expect("pre-fetch physical view");
+    let prepare_view = env
+        .from_prepare
+        .as_ref()
+        .expect("resolved view in prepare_lists");
+    let consumer_view = env
+        .from_consumer
+        .as_ref()
+        .expect("consumer srv view after fetch lowering");
+
+    assert!(
+        !prepare_view.same_resource(pre_fetch_view),
+        "RgResolvedResources::texture_view must redirect past pre-fetch source texture"
+    );
+    assert!(
+        prepare_view.same_resource(consumer_view),
+        "RgResolvedResources::texture_view must match the lowered post-fetch physical view"
+    );
+}
