@@ -35,8 +35,24 @@ use crate::render::scene_draw::{
 use crate::rhi::{gfx, gpu};
 
 pub const SCENE_COLOR: gfx::Format = gfx::Format::Rgba16Float;
+pub const GBUFFER_FORMATS: [gfx::Format; 4] = [
+    gfx::Format::Rgb10a2Unorm,
+    gfx::Format::Rgba8Srgb,
+    gfx::Format::Rgba8,
+    gfx::Format::Rgba8,
+];
 pub const DEPTH: gfx::Format = gfx::Format::Depth32Float;
 pub const SHADOW_DEPTH: gfx::Format = gfx::Format::Depth32Float;
+
+/// Primary view HDR scene color format: prefers 4 B/px `Rg11b10Ufloat` when renderable,
+/// falling back transparently to `Rgba16Float` on adapters without `RG11B10UFLOAT_RENDERABLE`.
+pub fn primary_scene_color_format(caps: &gpu::Capabilities) -> gfx::Format {
+    if caps.rg11b10ufloat_renderable {
+        gfx::Format::Rg11b10Ufloat
+    } else {
+        SCENE_COLOR
+    }
+}
 pub const OFFSCREEN: gfx::Format = gfx::Format::Rgba8;
 pub const VERTEX_STRIDE: u64 = crate::fileloader::cooked::MeshVertex::STRIDE as u64;
 pub const MAX_PUNCTUAL_LIGHTS: usize = 32;

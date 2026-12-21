@@ -298,6 +298,7 @@ impl FakeDevice {
             is_tile_based: false,
             native_subpasses: false,
             framebuffer_fetch: false,
+            rg11b10ufloat_renderable: true,
         })
     }
 
@@ -318,6 +319,7 @@ impl FakeDevice {
             is_tile_based: true,
             native_subpasses: true,
             framebuffer_fetch: true,
+            rg11b10ufloat_renderable: true,
         })
     }
 }
@@ -331,10 +333,15 @@ impl gpu::Device for FakeDevice {
         self.caps
     }
 
-    fn supports_texture(&self, _format: gfx::Format, usage: gpu::TextureUsage) -> bool {
+    fn supports_texture(&self, format: gfx::Format, usage: gpu::TextureUsage) -> bool {
         if usage.contains(gpu::TextureUsage::TRANSIENT) {
             return self.caps.transient_attachments
                 && usage == (gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::TRANSIENT);
+        }
+        if format == gfx::Format::Rg11b10Ufloat
+            && usage.contains(gpu::TextureUsage::RENDER_ATTACHMENT)
+        {
+            return self.caps.rg11b10ufloat_renderable;
         }
         true
     }

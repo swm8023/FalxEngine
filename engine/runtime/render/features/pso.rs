@@ -788,21 +788,31 @@ impl PipelineCache {
             }
         }
 
-        let count = match variant.role.as_str() {
-            "deferred" => 4,
-            "deferred_layered" => 6,
-            _ => 1,
-        };
-        let colors: Vec<_> = key
-            .color
-            .into_iter()
-            .flat_map(|format| std::iter::repeat_n(format, count))
-            .map(|format| gpu::ColorTarget {
+        let colors: Vec<_> = match (variant.role.as_str(), key.color) {
+            ("deferred", Some(scene_fmt)) => std::iter::once(scene_fmt)
+                .chain(super::GBUFFER_FORMATS)
+                .map(|format| gpu::ColorTarget {
+                    format,
+                    blend: key.blend,
+                })
+                .collect(),
+            ("deferred_layered", Some(format)) => std::iter::repeat_n(format, 6)
+                .map(|format| gpu::ColorTarget {
+                    format,
+                    blend: key.blend,
+                })
+                .collect(),
+            (_, Some(format)) => vec![gpu::ColorTarget {
                 format,
                 blend: key.blend,
-            })
-            .collect();
+            }],
+            (_, None) => Vec::new(),
+        };
 
+        let is_shadow = matches!(
+            DepthRoles::classify(&variant.role),
+            Some((DepthRoles::SHADOW, _))
+        );
         let depth = key.depth.map(|format| match variant.role.as_str() {
             role if DepthRoles::classify(role).is_some()
                 || matches!(role, "velocity" | "pre_depth") =>
@@ -811,12 +821,22 @@ impl PipelineCache {
                     format,
                     write: true,
                     compare: gfx::DepthCompare::LessEqual,
+                    bias: if is_shadow {
+                        gfx::DepthBias {
+                            constant: 2,
+                            slope_scale: 2.0,
+                            clamp: 0.0,
+                        }
+                    } else {
+                        gfx::DepthBias::ZERO
+                    },
                 }
             }
             "skybox" | "post_exterior" => gfx::DepthState {
                 format,
                 write: false,
                 compare: gfx::DepthCompare::LessEqual,
+                bias: gfx::DepthBias::ZERO,
             },
             _ => gfx::DepthState {
                 format,
@@ -826,6 +846,7 @@ impl PipelineCache {
                 } else {
                     gfx::DepthCompare::Less
                 },
+                bias: gfx::DepthBias::ZERO,
             },
         });
 

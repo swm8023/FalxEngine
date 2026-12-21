@@ -120,6 +120,8 @@ pub enum Format {
     Depth24,
     Depth32Float,
     Rgba16Float,
+    Rgb10a2Unorm,
+    Rg11b10Ufloat,
     Bc1RgbaUnorm,
     Bc1RgbaUnormSrgb,
     Bc3RgbaUnorm,
@@ -147,7 +149,9 @@ impl Format {
             | Self::Bgra8Srgb
             | Self::Depth24
             | Self::Depth32Float
-            | Self::Rgba16Float => (1, 1),
+            | Self::Rgba16Float
+            | Self::Rgb10a2Unorm
+            | Self::Rg11b10Ufloat => (1, 1),
             Self::Bc1RgbaUnorm
             | Self::Bc1RgbaUnormSrgb
             | Self::Bc3RgbaUnorm
@@ -169,7 +173,9 @@ impl Format {
             | Self::Bgra8
             | Self::Bgra8Srgb
             | Self::Depth24
-            | Self::Depth32Float => 4,
+            | Self::Depth32Float
+            | Self::Rgb10a2Unorm
+            | Self::Rg11b10Ufloat => 4,
             Self::Rgba16Float | Self::Bc1RgbaUnorm | Self::Bc1RgbaUnormSrgb | Self::Bc4RUnorm => 8,
             Self::Bc3RgbaUnorm
             | Self::Bc3RgbaUnormSrgb
@@ -425,6 +431,8 @@ pub enum Blend {
     Replace,
     Alpha,
     Additive,
+    /// Adds RGB (`Src=One, Dst=One`) with `ColorWrites::COLOR`, leaving destination alpha untouched.
+    AdditiveRgb,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -441,11 +449,49 @@ pub enum DepthCompare {
     Equal,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DepthBias {
+    pub constant: i32,
+    pub slope_scale: f32,
+    pub clamp: f32,
+}
+
+impl DepthBias {
+    pub const ZERO: Self = Self {
+        constant: 0,
+        slope_scale: 0.0,
+        clamp: 0.0,
+    };
+
+    fn canonical_bits(v: f32) -> u32 {
+        if v == 0.0 { 0 } else { v.to_bits() }
+    }
+}
+
+impl PartialEq for DepthBias {
+    fn eq(&self, other: &Self) -> bool {
+        self.constant == other.constant
+            && Self::canonical_bits(self.slope_scale) == Self::canonical_bits(other.slope_scale)
+            && Self::canonical_bits(self.clamp) == Self::canonical_bits(other.clamp)
+    }
+}
+
+impl Eq for DepthBias {}
+
+impl std::hash::Hash for DepthBias {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.constant.hash(state);
+        Self::canonical_bits(self.slope_scale).hash(state);
+        Self::canonical_bits(self.clamp).hash(state);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DepthState {
     pub format: Format,
     pub write: bool,
     pub compare: DepthCompare,
+    pub bias: DepthBias,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -471,6 +517,7 @@ impl PipelineDescription {
                     format: Format::Depth24,
                     write: true,
                     compare: DepthCompare::Less,
+                    bias: DepthBias::ZERO,
                 }),
             ),
             Shader::TextureCheck => (VertexLayout::Generated, TEXTURE_CHECK_LAYOUT, None),
@@ -539,5 +586,28 @@ mod tests {
                 .contains("another device")
         );
         assert!(buffer.get::<u32>(device).is_err());
+    }
+
+    #[test]
+    fn compact_gbuffer_formats_blend_and_depth_bias_metadata() {
+        for fmt in [Format::Rgb10a2Unorm, Format::Rg11b10Ufloat] {
+            assert!(!fmt.is_depth());
+            assert_eq!(fmt.block_dimensions(), (1, 1));
+            assert_eq!(fmt.block_byte_size(), 4);
+        }
+        assert_ne!(Blend::AdditiveRgb, Blend::Additive);
+        let bias = DepthBias {
+            constant: 2,
+            slope_scale: 1.5,
+            clamp: 0.0,
+        };
+        let state = DepthState {
+            format: Format::Depth32Float,
+            write: true,
+            compare: DepthCompare::LessEqual,
+            bias,
+        };
+        assert_eq!(state.bias, bias);
+        assert_eq!(DepthBias::ZERO, DepthBias::default());
     }
 }
