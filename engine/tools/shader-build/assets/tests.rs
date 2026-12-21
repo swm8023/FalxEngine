@@ -131,11 +131,13 @@ binding = "material.missing_roughness"
     let lit = fs::read_to_string(shader_dir.join("lit.wesl")).unwrap();
     let lighting = fs::read_to_string(shader_dir.join("pbr_lighting.wesl")).unwrap();
     let common = fs::read_to_string(shader_dir.join("scene_common.wesl")).unwrap();
+    let gbuffer = fs::read_to_string(shader_dir.join("gbuffer.wesl")).unwrap();
     let files = sources(&[
         ("custom.shader.toml", &manifest),
         ("lit.wesl", &lit),
         ("pbr_lighting.wesl", &lighting),
         ("scene_common.wesl", &common),
+        ("gbuffer.wesl", &gbuffer),
     ]);
     let error = build_assets(
         workspace_root(),
@@ -238,7 +240,7 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
         ShaderTarget::Web,
     )
     .unwrap();
-    assert_eq!(library.variants.len(), 12);
+    assert_eq!(library.variants.len(), 9);
     assert_eq!(library.sources.len(), 2);
     let primary = |masked| {
         BTreeMap::from([
@@ -341,7 +343,7 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
             .unwrap()
             .variants
             .len(),
-        12
+        9
     );
 
     // Verify Early-Z guarantee in Vulkan SPIR-V: opaque has zero discard, mask has discard.
@@ -452,8 +454,8 @@ fn native_builtins(target: ShaderTarget) {
         ShaderRequest::new("tone-map.shader.toml"),
     ];
     let library = build_assets(workspace_root(), &sources, &requests, target).unwrap();
-    // 4 forward + 4 deferred + 2 lighting + tiles + 2 shadow + 6 depth/velocity + skybox + 2 tone-map.
-    assert_eq!(library.variants.len(), 22);
+    // 4 forward + 2 deferred + 1 lighting + tiles + 2 shadow + 6 depth/velocity + skybox + 2 tone-map.
+    assert_eq!(library.variants.len(), 19);
     assert!(library.sources.is_empty());
     for stage in library.variants.iter().flat_map(|variant| &variant.stages) {
         assert!(stage.constants.is_empty());
@@ -599,28 +601,44 @@ fn deferred_lit_separates_velocity_and_shares_tiles_with_transparent_forward() {
         assert!(!names.contains(&"planar_color"));
         assert!(!v.depth_write);
     }
-    for (role, count) in [("tiled_lighting", 16), ("tiled_lighting_layered", 18)] {
-        let v = lib.variants.iter().find(|v| v.role == role).unwrap();
-        let textures = v
-            .bindings
-            .iter()
-            .filter(|b| {
-                matches!(
-                    b.kind,
-                    BindingKind::Texture2D | BindingKind::DepthTexture2D | BindingKind::TextureCube
-                )
-            })
-            .count();
-        assert_eq!(textures, count);
-    }
     assert_eq!(
         lib.variants
             .iter()
-            .filter(|v| v.role == "deferred_layered")
+            .filter(|v| v.role == "deferred_layered" || v.role == "tiled_lighting_layered")
             .count(),
-        2
+        0,
+        "6-RT layered deferred variants must be removed"
     );
-    for role in ["forward_opaque", "tiled_lighting", "tiled_lighting_layered"] {
+    let lighting = lib
+        .variants
+        .iter()
+        .find(|v| v.role == "tiled_lighting")
+        .unwrap();
+    let textures = lighting
+        .bindings
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.kind,
+                BindingKind::Texture2D | BindingKind::DepthTexture2D | BindingKind::TextureCube
+            )
+        })
+        .count();
+    assert_eq!(textures, 16);
+    let lighting_names: Vec<_> = lighting.bindings.iter().map(|b| b.name.as_str()).collect();
+    for expected in ["gb_a", "gb_b", "gb_c", "gb_d", "planar_receivers", "light_tiles"] {
+        assert!(
+            lighting_names.contains(&expected),
+            "tiled_lighting missing {expected}"
+        );
+    }
+    for removed in ["lit_objects", "lit_materials", "gb_spec_sheen", "gb_coat_fiber"] {
+        assert!(
+            !lighting_names.contains(&removed),
+            "tiled_lighting must not bind removed {removed}"
+        );
+    }
+    for role in ["forward_opaque", "tiled_lighting"] {
         let v = lib.variants.iter().find(|v| v.role == role).unwrap();
         assert!(v.bindings.iter().any(|b| b.name == "light_tiles"));
     }
