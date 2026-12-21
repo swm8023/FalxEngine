@@ -491,7 +491,6 @@ pub fn canonical_pass_kind(role: &str, bindings: &[Binding]) -> Option<Canonical
     match role {
         "forward_opaque" => Some(CanonicalPassKind::Forward),
         "deferred" => Some(CanonicalPassKind::Deferred),
-        "deferred_layered" => None,
         "pre_depth" | "velocity" => Some(CanonicalPassKind::PrePass),
         _ => {
             // Support PassTag::Custom geometry shaders whose @group(2) binds objects/object
