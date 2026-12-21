@@ -83,6 +83,7 @@ pub struct Capabilities {
     pub is_tile_based: bool,
     pub native_subpasses: bool,
     pub framebuffer_fetch: bool,
+    pub rg11b10ufloat_renderable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1024,10 +1025,12 @@ mod tests {
             is_tile_based: true,
             native_subpasses: false,
             framebuffer_fetch: false,
+            rg11b10ufloat_renderable: true,
         };
         assert!(caps.load_op_dont_care && caps.transient_attachments && caps.is_tile_based);
         assert_eq!(caps.min_uniform_buffer_offset_alignment, 256);
         assert!(!caps.native_subpasses && !caps.framebuffer_fetch);
+        assert!(caps.rg11b10ufloat_renderable);
     }
 
     #[test]

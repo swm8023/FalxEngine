@@ -43,6 +43,8 @@ fn format(value: gfx::Format) -> wgpu::TextureFormat {
         gfx::Format::Depth24 => wgpu::TextureFormat::Depth24Plus,
         gfx::Format::Depth32Float => wgpu::TextureFormat::Depth32Float,
         gfx::Format::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+        gfx::Format::Rgb10a2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
+        gfx::Format::Rg11b10Ufloat => wgpu::TextureFormat::Rg11b10Ufloat,
         gfx::Format::Bc1RgbaUnorm => wgpu::TextureFormat::Bc1RgbaUnorm,
         gfx::Format::Bc1RgbaUnormSrgb => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
         gfx::Format::Bc3RgbaUnorm => wgpu::TextureFormat::Bc3RgbaUnorm,
@@ -209,23 +211,18 @@ impl WgpuDevice {
         if adapter_features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC) {
             required_features |= wgpu::Features::TEXTURE_COMPRESSION_ASTC;
         }
+        if adapter_features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+            required_features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+        }
         #[cfg(feature = "profiler")]
         let timestamp_query = adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY);
         #[cfg(feature = "profiler")]
         if timestamp_query {
             required_features |= wgpu::Features::TIMESTAMP_QUERY;
         }
-        // Request the extra MRT and texture budget only as a supported pair.
-        // The four-target path fits the portable WebGPU limits.
-        let supported = adapter.limits();
-        let mut required_limits = wgpu::Limits::default();
-        if supported.max_color_attachments >= 6
-            && supported.max_color_attachment_bytes_per_sample >= 48
-            && supported.max_sampled_textures_per_shader_stage >= 18
-        {
-            required_limits.max_color_attachment_bytes_per_sample = 48;
-            required_limits.max_sampled_textures_per_shader_stage = 18;
-        }
+        // Compact 4x32-bit GBuffer + SceneColor fits within the portable WebGPU
+        // baseline limits (<= 32 B/sample, <= 8 attachments, <= 16 sampled textures).
+        let required_limits = wgpu::Limits::default();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Falx device"),

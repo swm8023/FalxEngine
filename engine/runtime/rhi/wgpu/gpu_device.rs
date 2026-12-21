@@ -756,6 +756,7 @@ impl gpu::Device for WgpuDevice {
             is_tile_based: self.transient_attachments || cfg!(target_os = "android"),
             native_subpasses: false,
             framebuffer_fetch: false,
+            rg11b10ufloat_renderable: features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE),
         }
     }
 
@@ -1163,8 +1164,23 @@ impl gpu::Device for WgpuDevice {
                             },
                             alpha: wgpu::BlendComponent::OVER,
                         }),
+                        gfx::Blend::AdditiveRgb => Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::Zero,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
                     },
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: match color.blend {
+                        gfx::Blend::AdditiveRgb => wgpu::ColorWrites::COLOR,
+                        _ => wgpu::ColorWrites::ALL,
+                    },
                 })
             })
             .collect();
@@ -1219,7 +1235,11 @@ impl gpu::Device for WgpuDevice {
                         gfx::DepthCompare::Always => wgpu::CompareFunction::Always,
                     }),
                     stencil: Default::default(),
-                    bias: Default::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: depth.bias.constant,
+                        slope_scale: depth.bias.slope_scale,
+                        clamp: depth.bias.clamp,
+                    },
                 }),
                 multisample: wgpu::MultisampleState {
                     count: desc.samples,

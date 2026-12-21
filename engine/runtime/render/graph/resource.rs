@@ -77,7 +77,9 @@ impl RgTextureDesc {
             | gfx::Format::Bgra8
             | gfx::Format::Bgra8Srgb
             | gfx::Format::Depth24
-            | gfx::Format::Depth32Float => 4,
+            | gfx::Format::Depth32Float
+            | gfx::Format::Rgb10a2Unorm
+            | gfx::Format::Rg11b10Ufloat => 4,
             gfx::Format::Rgba16Float => 8,
             gfx::Format::Bc1RgbaUnorm | gfx::Format::Bc1RgbaUnormSrgb | gfx::Format::Bc4RUnorm => 1,
             _ => 2,
@@ -577,5 +579,22 @@ impl BufferNode {
             | BufferBacking::Extracted { deduced_usage, .. } => *deduced_usage,
             BufferBacking::External { .. } => gpu::BufferUsage::empty(),
         }
+    }
+}
+
+#[cfg(test)]
+mod compact_format_tests {
+    use super::*;
+
+    #[test]
+    fn compact_gbuffer_formats_estimate_four_bytes_per_pixel() {
+        assert_eq!(
+            RgTextureDesc::d2(64, 32, gfx::Format::Rgb10a2Unorm).estimated_bytes(),
+            64 * 32 * 4
+        );
+        assert_eq!(
+            RgTextureDesc::d2(64, 32, gfx::Format::Rg11b10Ufloat).estimated_bytes(),
+            64 * 32 * 4
+        );
     }
 }
