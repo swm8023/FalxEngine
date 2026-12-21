@@ -4,6 +4,7 @@ import type {
   CameraData,
   EditorStateSnapshot,
   ExportPlatform,
+  LightingPath,
   MaterialData,
   ModelInspection,
   PostProcessSettings,
@@ -48,6 +49,7 @@ export interface EngineBridge {
   pick?(x: number, y: number, aspect: number): number | Promise<number>;
   geometry?(id: number, aspect: number): Float32Array;
   outline?(id: number, aspect: number, width: number, height: number): Float32Array;
+  setLightingPath(path: LightingPath): void;
   setPostProcess(value: PostProcessSettings, commit: boolean): void;
   setPostProcessBypass(bypass: boolean): void;
   postProcessWarning(): string | null;

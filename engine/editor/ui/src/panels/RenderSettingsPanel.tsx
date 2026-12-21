@@ -3,7 +3,11 @@ import { Icon } from "@/components/Icon";
 import { useEditorStore } from "@/core/editorStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { POST_GROUPS, countEffects, effectDefaults, effectEnabled, type Parameter } from "@/core/postProcess";
-import type { PostProcessSettings as Settings } from "@/core/types";
+import {
+  LIGHTING_PATH_OPTIONS,
+  type LightingPath,
+  type PostProcessSettings as Settings,
+} from "@/core/types";
 import "@/styles/renderSettings.css";
 
 interface SliderProps {
@@ -102,7 +106,14 @@ function validate(s: Settings): string | null {
 
 export const RenderSettingsPanel: React.FC = () => {
   const { bridge, ready, snapshot, syncFromBridge, activeTabId, activateTab, projectEpoch } = useEditorStore();
-  const { postProcess: settings, postProcessDefaults: defaults, postProcessBypass: bypass } = snapshot;
+  const {
+    lightingPath,
+    postProcess: settings,
+    postProcessDefaults: defaults,
+    postProcessBypass: bypass,
+  } = snapshot;
+  const lightingOption =
+    LIGHTING_PATH_OPTIONS.find((opt) => opt.value === lightingPath) ?? LIGHTING_PATH_OPTIONS[0];
   const [error, report] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
   const [preview, setPreview] = useState<Settings | null>(null);
@@ -152,6 +163,17 @@ export const RenderSettingsPanel: React.FC = () => {
     }
   };
 
+  const changeLightingPath = (next: LightingPath) => {
+    if (!bridge || !ready) return;
+    try {
+      bridge.setLightingPath(next);
+      syncFromBridge();
+      report(null);
+    } catch (err) {
+      report((err as Error).message);
+    }
+  };
+
   const toggleBypass = () => {
     if (!bridge) return;
     try {
@@ -194,6 +216,28 @@ export const RenderSettingsPanel: React.FC = () => {
         <button className="btn ghost xs icon-only" title="收起右侧面板" onClick={() => close("right", false)}>
           <Icon name="chevronRight" size="sm" />
         </button>
+      </div>
+      <div className="pp-pipeline">
+        <div className="pp-field">
+          <label htmlFor="render-lighting-path" title={lightingOption.summary}>
+            光照路径
+          </label>
+          <select
+            id="render-lighting-path"
+            aria-label="光照路径"
+            value={lightingPath}
+            disabled={!ready}
+            title={lightingOption.summary}
+            onChange={(ev) => changeLightingPath(ev.target.value as LightingPath)}
+          >
+            {LIGHTING_PATH_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="pp-pipeline-hint">{lightingOption.summary}</div>
       </div>
       <div className="pp-status">
         <div>

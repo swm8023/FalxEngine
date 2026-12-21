@@ -9,7 +9,8 @@ use crate::render::pbr::matrix_bytes;
 use crate::rhi::{gfx, gpu};
 
 /// Preferred opaque path. The renderer resolves capability and material fallbacks per view.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LightingPath {
     /// Compatibility path without the compute light grid.
     Forward,
@@ -23,6 +24,27 @@ pub enum LightingPath {
 }
 
 impl LightingPath {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::TiledForward => "tiled_forward",
+            Self::DeferredPrimary => "deferred_primary",
+            Self::Deferred => "deferred",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim() {
+            "forward" => Ok(Self::Forward),
+            "tiled_forward" => Ok(Self::TiledForward),
+            "deferred_primary" => Ok(Self::DeferredPrimary),
+            "deferred" => Ok(Self::Deferred),
+            other => Err(Error(format!(
+                "invalid lighting_path '{other}' (expected deferred, deferred_primary, tiled_forward, or forward)"
+            ))),
+        }
+    }
+
     pub(crate) fn deferred(self) -> bool {
         matches!(self, Self::Deferred | Self::DeferredPrimary)
     }

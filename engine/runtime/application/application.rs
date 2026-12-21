@@ -432,6 +432,7 @@ mod tests {
             .upsert_material(mat_uid, Arc::new(MaterialAsset::default_pbr()));
 
         let scene = SceneAsset {
+            lighting_path: Default::default(),
             post_process: Default::default(),
             name: "SyncTest".into(),
             entities: vec![SceneEntityData {

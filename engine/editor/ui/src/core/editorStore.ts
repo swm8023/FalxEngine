@@ -53,6 +53,7 @@ const EMPTY_SNAPSHOT: EditorStateSnapshot = {
   redo: false,
   activeScene: "",
   entryScene: "",
+  lightingPath: "deferred",
   postProcess: EMPTY_POST_PROCESS,
   postProcessDefaults: EMPTY_POST_PROCESS,
   postProcessBypass: false,

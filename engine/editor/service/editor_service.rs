@@ -19,7 +19,7 @@ use falx_runtime::{
         ensure,
         math::{Mat4, Vec3},
     },
-    render::PostProcessSettings,
+    render::{LightingPath, PostProcessSettings},
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -649,6 +649,22 @@ impl Editor {
         })
     }
 
+    pub fn set_lighting_path(&mut self, value: LightingPath) -> Result<()> {
+        const PATH: &str = "settings/render.toml";
+        if self.project.settings.lighting_path == value {
+            return Ok(());
+        }
+        self.transaction_single_file(PATH.into(), None, |project| {
+            let mut settings = project.settings.clone();
+            settings.lighting_path = value;
+            let bytes =
+                settings.with_lighting_path_bytes(project.files.get(PATH).map(Vec::as_slice))?;
+            project.set_file(PATH.into(), bytes);
+            project.settings = settings;
+            Ok(())
+        })
+    }
+
     pub fn set_post_process(&mut self, value: PostProcessSettings) -> Result<()> {
         const PATH: &str = "settings/render.toml";
         if self.project.settings.post_process == value {
@@ -1027,6 +1043,7 @@ impl Editor {
             "redo": !self.redo.is_empty(),
             "activeScene": self.project.active_scene.to_canonical(),
             "entryScene": self.project.manifest.entry_scene.to_canonical(),
+            "lightingPath": self.project.settings.lighting_path,
             "postProcess": self.project.settings.post_process,
             "postProcessDefaults": PostProcessSettings::default(),
             "postProcessBypass": self.post_process_bypass,
@@ -1170,6 +1187,46 @@ mod tests {
         editor.redo();
         assert!(!editor.dirty());
         assert_eq!(editor.project.settings.post_process, settings);
+    }
+
+    #[test]
+    fn lighting_path_transaction_round_trips_and_undoes() {
+        let mut project = DirectoryProject::new("LightingPath test");
+        let path = "settings/render.toml";
+        let mut original = project.files[path].clone();
+        original.extend_from_slice(b"\n[plugin]\nquality = 7\n");
+        project.set_file(path.into(), original.clone());
+        let mut editor = Editor::new(project);
+        editor.acknowledge_save();
+
+        // No-op setting same default path produces no undo entry.
+        editor.set_lighting_path(LightingPath::Deferred).unwrap();
+        assert!(!editor.dirty());
+        assert!(editor.undo.is_empty());
+
+        editor.set_lighting_path(LightingPath::TiledForward).unwrap();
+        assert_eq!(editor.pending_file_sync().writes, [path]);
+        let snapshot: serde_json::Value = serde_json::from_str(&editor.state_json()).unwrap();
+        assert_eq!(snapshot["lightingPath"], "tiled_forward");
+
+        editor.undo();
+        assert_eq!(editor.project.settings.lighting_path, LightingPath::Deferred);
+        assert_eq!(editor.project.files[path], original);
+        assert!(!editor.dirty());
+
+        editor.redo();
+        assert_eq!(
+            editor.project.settings.lighting_path,
+            LightingPath::TiledForward
+        );
+        let archive = editor.project.to_zip_bytes().unwrap();
+        let reopened = Editor::new(DirectoryProject::from_zip_bytes(&archive).unwrap());
+        assert_eq!(
+            reopened.project.settings.lighting_path,
+            LightingPath::TiledForward
+        );
+        let file: toml::Value = toml::from_slice(&reopened.project.files[path]).unwrap();
+        assert_eq!(file["plugin"]["quality"].as_integer(), Some(7));
     }
 
     fn tiny_png(rgba: [u8; 4]) -> Vec<u8> {

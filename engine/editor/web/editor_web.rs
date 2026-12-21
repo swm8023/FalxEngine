@@ -14,7 +14,7 @@ use falx_runtime::{
         uid::{AssetUid, builtin_uids},
     },
     foundation::{CameraPose, Error, Result, Transform, WorldId, ensure, math::Vec3},
-    render::PostProcessSettings,
+    render::{LightingPath, PostProcessSettings},
     scene::{MeshRenderer, WorldTransform},
 };
 use serde::Deserialize;
@@ -114,11 +114,12 @@ fn sync_main_preview() -> Result<()> {
             }
         }
         projection::restore(editor.project.active_scene)?;
-        sync_post_process(&editor)
+        sync_render_settings(&editor)
     })
 }
 
-fn sync_post_process(editor: &Editor) -> Result<()> {
+fn sync_render_settings(editor: &Editor) -> Result<()> {
+    runtime::set_lighting_path(editor.project.settings.lighting_path);
     runtime::set_post_process(
         WORLD_MAIN,
         editor.project.settings.post_process,
@@ -141,6 +142,18 @@ pub fn editor_rg_snapshot() -> i32 {
     let bytes = runtime::rg_snapshot();
     runtime::output(bytes);
     0
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_set_lighting_path() -> i32 {
+    runtime::result(EDITOR.with(|e| {
+        let mut editor = e.borrow_mut();
+        let value: LightingPath = serde_json::from_slice(&runtime::input())
+            .map_err(|err| Error(format!("invalid lighting_path JSON: {err}")))?;
+        editor.set_lighting_path(value)?;
+        runtime::set_lighting_path(value);
+        Ok(())
+    }))
 }
 
 /// A slider only writes a project transaction on release. While dragging,
@@ -253,7 +266,7 @@ pub fn editor_open_bootstrap() -> i32 {
                 pipeline.shadow_map_size = editor.project.settings.shadow_map_size;
             }
         });
-        sync_post_process(&editor)?;
+        sync_render_settings(&editor)?;
         FREE_VIEW.set(None);
         projection::clear();
         projection::restore(editor.project.active_scene)?;
@@ -444,13 +457,20 @@ pub fn editor_ack_save() {
 fn apply_history(change: fn(&mut Editor)) -> i32 {
     let settings_changed = EDITOR.with(|e| {
         let mut editor = e.borrow_mut();
-        let before = editor.project.settings.post_process;
+        let before = (
+            editor.project.settings.post_process,
+            editor.project.settings.lighting_path,
+        );
         change(&mut editor);
-        before != editor.project.settings.post_process
+        before
+            != (
+                editor.project.settings.post_process,
+                editor.project.settings.lighting_path,
+            )
     });
     // Settings transactions never mutate scene files or the asset registry.
     runtime::result(if settings_changed {
-        EDITOR.with(|e| sync_post_process(&e.borrow()))
+        EDITOR.with(|e| sync_render_settings(&e.borrow()))
     } else {
         sync_main_preview()
     })
@@ -1212,6 +1232,7 @@ fn build_asset_preview_scene(
     anim: Option<AssetUid>,
 ) -> SceneAsset {
     SceneAsset {
+        lighting_path: Default::default(),
         post_process: Default::default(),
         name: "AssetPreview".into(),
         entities: vec![

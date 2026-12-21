@@ -36,6 +36,7 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
         "editor_post_warning" => json!(e::editor_post_warning()),
         "editor_rg_set_capture" => json!(status(e::editor_rg_set_capture(arg(a, 0)?))?),
         "editor_rg_snapshot" => json!(status(e::editor_rg_snapshot())?),
+        "editor_set_lighting_path" => json!(status(e::editor_set_lighting_path())?),
         "editor_set_post_process" => json!(status(e::editor_set_post_process(arg(a, 0)?))?),
         "editor_set_post_process_bypass" => {
             json!(status(e::editor_set_post_process_bypass(arg(a, 0)?))?)

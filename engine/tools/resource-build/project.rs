@@ -1,4 +1,4 @@
-use falx_runtime::render::PostProcessSettings;
+use falx_runtime::render::{LightingPath, PostProcessSettings};
 use falx_runtime::{
     fileloader::{
         cooked::{
@@ -56,6 +56,8 @@ impl ProjectManifest {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RenderSettings {
     #[serde(default)]
+    pub lighting_path: LightingPath,
+    #[serde(default)]
     pub post_process: PostProcessSettings,
     #[serde(default = "default_shadow_map_size")]
     pub shadow_map_size: u32,
@@ -80,6 +82,7 @@ fn default_exposure() -> f32 {
 impl Default for RenderSettings {
     fn default() -> Self {
         Self {
+            lighting_path: LightingPath::default(),
             post_process: PostProcessSettings::default(),
             shadow_map_size: default_shadow_map_size(),
             max_lights: default_max_lights(),
@@ -109,6 +112,22 @@ impl RenderSettings {
             .validate()
             .map_err(|e| Error(format!("settings/render.toml: {e}")))?;
         Ok(settings)
+    }
+
+    /// Preserve other settings (including unknown tool-specific tables).
+    pub fn with_lighting_path_bytes(&self, original: Option<&[u8]>) -> Result<Vec<u8>> {
+        let Some(bytes) = original else {
+            return self.to_toml_bytes();
+        };
+        let mut table: toml::Table =
+            toml::from_slice(bytes).map_err(|e| Error(format!("settings/render.toml: {e}")))?;
+        table.insert(
+            "lighting_path".into(),
+            toml::Value::String(self.lighting_path.as_str().into()),
+        );
+        toml::to_string_pretty(&table)
+            .map(String::into_bytes)
+            .map_err(|e| Error(format!("serialize settings/render.toml: {e}")))
     }
 
     /// Preserve other settings (including unknown tool-specific tables).
@@ -575,6 +594,7 @@ impl SceneToml {
 
     pub fn to_cooked(&self) -> Result<SceneAsset> {
         let scene = SceneAsset {
+            lighting_path: Default::default(),
             post_process: Default::default(),
             name: self.name.clone(),
             entities: self
@@ -764,6 +784,27 @@ mod tests {
         );
         assert_eq!(partial.post_process.history_weight, 0.9);
         assert!(partial.post_process.enabled());
+    }
+
+    #[test]
+    fn editing_lighting_path_preserves_unknown_sections_and_post_process() {
+        let old = b"shadow_map_size = 512\n[post_process]\ntaa = true\n[studio]\ngrid = true\n";
+        let mut settings = RenderSettings::parse(old).unwrap();
+        assert_eq!(settings.lighting_path, LightingPath::Deferred);
+        for path in [
+            LightingPath::DeferredPrimary,
+            LightingPath::TiledForward,
+            LightingPath::Forward,
+            LightingPath::Deferred,
+        ] {
+            settings.lighting_path = path;
+            let saved = settings.with_lighting_path_bytes(Some(old)).unwrap();
+            let table: toml::Table = toml::from_slice(&saved).unwrap();
+            assert_eq!(table["studio"]["grid"].as_bool(), Some(true));
+            assert_eq!(table["post_process"]["taa"].as_bool(), Some(true));
+            assert_eq!(RenderSettings::parse(&saved).unwrap(), settings);
+        }
+        assert!(RenderSettings::parse(b"lighting_path = 'bogus'\n").is_err());
     }
 
     #[test]

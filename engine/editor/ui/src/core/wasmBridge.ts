@@ -21,6 +21,7 @@ import type {
   CameraData,
   EditorStateSnapshot,
   ExportPlatform,
+  LightingPath,
   MaterialData,
   ModelInspection,
   PostProcessSettings,
@@ -134,7 +135,8 @@ export class EditorEngineBridge implements EngineBridge {
 
   getState(): EditorStateSnapshot {
     const engine = this.reqEngine();
-    return engine.state() as unknown as EditorStateSnapshot;
+    const state = engine.state() as unknown as EditorStateSnapshot;
+    return { ...state, lightingPath: state.lightingPath ?? "deferred" };
   }
 
   async saveProject(): Promise<void> {
@@ -279,6 +281,11 @@ export class EditorEngineBridge implements EngineBridge {
     } catch (error) {
       useConsoleStore.getState().push(String(error), "error");
     }
+  }
+  setLightingPath(path: LightingPath): void {
+    const engine = this.reqEngine();
+    engine.input(JSON.stringify(path));
+    engine.call("editor_set_lighting_path");
   }
   setPostProcess(value: PostProcessSettings, commit: boolean): void {
     const engine = this.reqEngine();

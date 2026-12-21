@@ -16,7 +16,7 @@ mod windows_player {
         filesystem::{LocalFileSystem, ready},
         foundation::{Error, Result, log},
         render::{
-            Frame,
+            Frame, LightingPath,
             graphics::{verify_compute, verify_textures},
             pbr::{PbrRenderer, PbrShaders},
             render_frame,
@@ -339,10 +339,12 @@ mod windows_player {
 
     fn play(
         path: &Path,
+        lighting_path_override: Option<LightingPath>,
         #[cfg(feature = "profiler")] profiler_cli_bind: Option<&str>,
         #[cfg(feature = "profiler")] profiler_cli_port: Option<u16>,
     ) -> Result<()> {
         let mounted = open_mounted_scene(path)?;
+        let lighting_path = lighting_path_override.unwrap_or(mounted.entry_scene.lighting_path);
         #[cfg(feature = "profiler")]
         let _profiler_server = {
             let file_toml = fs::read_to_string(path.join("profiler.toml")).ok();
@@ -485,6 +487,8 @@ mod windows_player {
                 let mut device = unsafe { open_device(Some(target)) }?;
                 log::info!(target: "falx::rhi", "Native graphics adapter: {}", device.adapter_name());
                 let mut pbr = PbrRenderer::default();
+                pbr.set_lighting_path(lighting_path);
+                log::info!(target: "falx::render", "Lighting path: {}", lighting_path.as_str());
                 let mut last_size = None;
                 for frame in render_rx {
                     if rhi_stop.load(Ordering::Acquire) {
@@ -552,9 +556,14 @@ mod windows_player {
         Ok(())
     }
 
-    fn verify_offscreen(path: &Path, out_ppm: &Path) -> Result<()> {
+    fn verify_offscreen(
+        path: &Path,
+        out_ppm: &Path,
+        lighting_path_override: Option<LightingPath>,
+    ) -> Result<()> {
         use falx_runtime::render::{RenderTarget, TargetKind};
         let mounted = open_mounted_scene(path)?;
+        let lighting_path = lighting_path_override.unwrap_or(mounted.entry_scene.lighting_path);
         let bytes = RENDER_SHADERS.ok_or_else(|| {
             Error(format!(
                 "missing embedded {BACKEND} shader library. Build through falx-cli export"
@@ -575,6 +584,8 @@ mod windows_player {
         }
         // Step one skeleton frame before async assets arrive to verify progressive fallback safety.
         let mut pbr = PbrRenderer::default();
+        pbr.set_lighting_path(lighting_path);
+        log::info!(target: "falx::render", "Lighting path: {}", lighting_path.as_str());
         let skeleton_frame = app.frame(0.0)?;
         let _ = pbr.draw(
             &mut device,
@@ -656,6 +667,8 @@ mod windows_player {
     pub fn run() -> Result<()> {
         let mut arguments = std::env::args_os().skip(1);
         let mut package: Option<PathBuf> = None;
+        let mut offscreen: Option<(PathBuf, PathBuf)> = None;
+        let mut lighting_path: Option<LightingPath> = None;
         #[cfg(feature = "profiler")]
         let mut profiler_bind: Option<String> = None;
         #[cfg(feature = "profiler")]
@@ -683,7 +696,12 @@ mod windows_player {
                         .next()
                         .ok_or_else(|| Error("missing output ppm path".into()))?,
                 );
-                return verify_offscreen(&pkg, &out);
+                offscreen = Some((pkg, out));
+            } else if flag == "--lighting-path" {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| Error("missing --lighting-path value".into()))?;
+                lighting_path = Some(LightingPath::parse(&value.to_string_lossy())?);
             } else if flag == "--package" {
                 package = Some(PathBuf::from(
                     arguments
@@ -715,6 +733,9 @@ mod windows_player {
                 )));
             }
         }
+        if let Some((pkg, out)) = offscreen {
+            return verify_offscreen(&pkg, &out, lighting_path);
+        }
         let path = match package {
             Some(p) => p,
             None => std::env::current_exe()?
@@ -724,6 +745,7 @@ mod windows_player {
         };
         play(
             &path,
+            lighting_path,
             #[cfg(feature = "profiler")]
             profiler_bind.as_deref(),
             #[cfg(feature = "profiler")]

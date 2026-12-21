@@ -5,7 +5,7 @@ use crate::foundation::{
     binary::{Reader, Writer},
     ensure,
 };
-use crate::render::PostProcessSettings;
+use crate::render::{LightingPath, PostProcessSettings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -20,6 +20,7 @@ const SCENE_POST_PROCESS_VERSION: u32 = 2;
 const SCENE_LIGHTING_VERSION: u32 = 3;
 const SCENE_AREA_VERSION: u32 = 4;
 const SCENE_LAYER_MASK_VERSION: u32 = 5;
+const SCENE_LIGHTING_PATH_VERSION: u32 = 6;
 pub const DEFAULT_RENDER_LAYER_MASK: u32 = 1;
 const MESH_LIGHTMAP_VERSION: u32 = 2;
 const MATERIAL_SURFACE_VERSION: u32 = 2;
@@ -1733,6 +1734,7 @@ pub struct SceneEntityData {
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SceneAsset {
+    pub lighting_path: LightingPath,
     pub post_process: PostProcessSettings,
     pub name: String,
     pub entities: Vec<SceneEntityData>,
@@ -1831,12 +1833,14 @@ impl SceneAsset {
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(SCENE_V3_MAGIC);
+        let with_lighting_path = self.lighting_path != LightingPath::Deferred;
         let with_layer_mask = self.entities.iter().any(|e| {
             e.mesh_renderer
                 .as_ref()
                 .is_some_and(|m| m.render_layer_mask != DEFAULT_RENDER_LAYER_MASK)
         });
-        let with_area = with_layer_mask
+        let with_area = with_lighting_path
+            || with_layer_mask
             || self.entities.iter().any(|e| {
                 e.mesh_renderer
                     .as_ref()
@@ -1857,7 +1861,9 @@ impl SceneAsset {
                         .is_some_and(|m| m.lightmap.is_some())
             });
         let with_settings = with_lighting || self.post_process != PostProcessSettings::default();
-        w.u32(if with_layer_mask {
+        w.u32(if with_lighting_path {
+            SCENE_LIGHTING_PATH_VERSION
+        } else if with_layer_mask {
             SCENE_LAYER_MASK_VERSION
         } else if with_area {
             SCENE_AREA_VERSION
@@ -2000,6 +2006,9 @@ impl SceneAsset {
                 .map_err(|e| Error(format!("encode scene post_process: {e}")))?;
             w.string(&json);
         }
+        if with_lighting_path {
+            w.string(self.lighting_path.as_str());
+        }
         Ok(w.0)
     }
 
@@ -2014,6 +2023,7 @@ impl SceneAsset {
                 | SCENE_LIGHTING_VERSION
                 | SCENE_AREA_VERSION
                 | SCENE_LAYER_MASK_VERSION
+                | SCENE_LIGHTING_PATH_VERSION
         ) {
             return Err(Error(format!(
                 "unsupported scene payload version {version}"
@@ -2190,8 +2200,14 @@ impl SceneAsset {
         } else {
             PostProcessSettings::default()
         };
+        let lighting_path = if version >= SCENE_LIGHTING_PATH_VERSION {
+            LightingPath::parse(&r.string(64)?)?
+        } else {
+            LightingPath::Deferred
+        };
         r.done()?;
         let scene = Self {
+            lighting_path,
             name,
             entities,
             post_process,
@@ -2421,6 +2437,43 @@ mod tests {
     }
 
     #[test]
+    fn scene_lighting_path_versioned_payload() {
+        let mut scene = SceneAsset {
+            lighting_path: LightingPath::Deferred,
+            post_process: Default::default(),
+            name: "SwitchScene".into(),
+            entities: vec![SceneEntityData {
+                id: 1,
+                parent: None,
+                name: "Rig".into(),
+                transform: Transform::default(),
+                visible: true,
+                mesh_renderer: None,
+                light: Some(LightData::default()),
+                camera: Some(CameraData::default()),
+                environment: Some(EnvironmentData::default()),
+                animator: None,
+            }],
+        };
+        let default_bytes = scene.encode().unwrap();
+        assert_eq!(&default_bytes[8..12], &SCENE_LEGACY_VERSION.to_le_bytes());
+        assert_eq!(SceneAsset::decode(&default_bytes).unwrap(), scene);
+
+        for path in [
+            LightingPath::DeferredPrimary,
+            LightingPath::TiledForward,
+            LightingPath::Forward,
+        ] {
+            scene.lighting_path = path;
+            let bytes = scene.encode().unwrap();
+            assert_eq!(&bytes[8..12], &SCENE_LIGHTING_PATH_VERSION.to_le_bytes());
+            let decoded = SceneAsset::decode(&bytes).unwrap();
+            assert_eq!(decoded, scene);
+            assert!(SceneAsset::decode(&bytes[..bytes.len() - 1]).is_err());
+        }
+    }
+
+    #[test]
     fn surface_layers_use_the_earliest_compatible_material_format() {
         let roundtrip = |mat: &MaterialAsset, version: u32| {
             let bytes = mat.encode().unwrap();
@@ -2507,6 +2560,7 @@ mod tests {
             }),
         };
         let mut scene = SceneAsset {
+            lighting_path: Default::default(),
             name: "Study".into(),
             post_process: PostProcessSettings {
                 local_exposure: true,
@@ -2730,6 +2784,7 @@ mod tests {
         );
 
         let scene = SceneAsset {
+            lighting_path: Default::default(),
             post_process: Default::default(),
             name: "SmallScene".into(),
             entities: vec![

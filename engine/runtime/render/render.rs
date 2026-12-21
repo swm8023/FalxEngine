@@ -18,6 +18,7 @@ pub mod scene_draw;
 pub mod sync;
 pub mod skinning;
 
+pub use features::tiles::LightingPath;
 pub use frame::{Frame, RenderTarget, TargetKind};
 pub use post_process::{ExposureMode, PostProcessSettings};
 pub use sync::{
