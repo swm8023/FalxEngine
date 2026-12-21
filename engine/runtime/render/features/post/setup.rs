@@ -26,7 +26,14 @@ pub(crate) fn prepare_view(
                 Some(graph.create_texture("Velocity", RgTextureDesc::d2(w, h, SCENE_COLOR)));
         }
     }
-    let prepared = prepare_view_post(graph, view, scene.prepass_depth, plan, prev_post_state)?;
+    let prepared = prepare_view_post(
+        graph,
+        view,
+        scene.prepass_depth,
+        scene.scene_color_format,
+        plan,
+        prev_post_state,
+    )?;
     view.view_proj = prepared.view_proj();
     scene.ssr_history = prepared.ssr_history;
     view.prepared.post = Some(prepared);
@@ -37,6 +44,7 @@ fn prepare_view_post(
     graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
     view: &mut ViewBuildContext<'_>,
     prepass_depth: Option<RgHandle<TextureTag>>,
+    scene_color_format: gfx::Format,
     plan: Plan,
     prev_post_state: Option<&ViewPostState>,
 ) -> Result<ViewPostPlan> {
@@ -135,7 +143,12 @@ fn prepare_view_post(
         let depth_handle = prepass_depth
             .ok_or_else(|| Error("post_exterior requires prepass depth texture".into()))?;
         Some(ExteriorSetup {
-            pipeline_key: post_key(view.shader_index, "post_exterior", SCENE_COLOR, false)?,
+            pipeline_key: post_key(
+                view.shader_index,
+                "post_exterior",
+                scene_color_format,
+                false,
+            )?,
             post_uniform: post_uniform.clone(),
             depth_handle,
         })

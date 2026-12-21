@@ -150,6 +150,8 @@ struct FakeGraphicsPipeline {
     pipeline_layout_id: usize,
     layouts: Vec<Vec<gpu::BindingLayoutEntry>>,
     vertex_buffer_step_modes: Vec<gpu::VertexStepMode>,
+    colors: Vec<gpu::ColorTarget>,
+    depth: Option<gfx::DepthState>,
 }
 
 pub(crate) struct FakeDevice {
@@ -187,6 +189,14 @@ impl FakeDevice {
 
     pub(crate) fn pipeline_layout_count(&self) -> usize {
         self.pipeline_layouts.borrow().len()
+    }
+
+    pub(crate) fn pipeline_targets_and_depth(
+        &self,
+        pipe: &gfx::GraphicsPipeline,
+    ) -> Result<(Vec<gpu::ColorTarget>, Option<gfx::DepthState>)> {
+        let fp = pipe.get::<FakeGraphicsPipeline>(self.id)?;
+        Ok((fp.colors.clone(), fp.depth))
     }
 
     #[allow(dead_code)]
@@ -454,6 +464,8 @@ impl gpu::Device for FakeDevice {
                 pipeline_layout_id,
                 layouts,
                 vertex_buffer_step_modes,
+                colors: desc.colors.to_vec(),
+                depth: desc.depth,
             },
         ))
     }

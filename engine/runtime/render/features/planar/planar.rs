@@ -462,10 +462,8 @@ impl RenderFeature for PlanarFeature {
             };
             let deferred =
                 clip_depth && view.prepared.lighting == super::tiles::LightingPath::Deferred;
-            let fields = [near_cull, pv.diverging_cull_view_id.unwrap_or(near_cull)];
-            let layered = deferred && view.frame_lists.needs_layers(view.view_idx, &fields);
             let mrt = deferred.then(|| {
-                super::forward::GBuffer::create(&mut g, pv.resolution, Some(idx), layered)
+                super::forward::GBuffer::create(&mut g, pv.resolution, Some(idx))
             });
             let mut forward_only = Vec::new();
             {
@@ -473,9 +471,9 @@ impl RenderFeature for PlanarFeature {
                     view.view_idx,
                     &mut g,
                     &format!("PlanarOpaque_{idx}"),
-                    RendererListFilter::planar_opaque(near_cull, pv.excluded, clip_depth),
+                    RendererListFilter::planar_opaque(near_cull, pv.excluded, clip_depth)
+                        .with_color_format(SCENE_COLOR),
                     deferred,
-                    layered,
                 );
                 if let Some(extra) = extra {
                     forward_only.push((extra.handle, res_data.near_view_buf.clone()));
@@ -488,9 +486,9 @@ impl RenderFeature for PlanarFeature {
                             view.view_idx,
                             &mut g,
                             &format!("PlanarOpaqueFar_{idx}"),
-                            RendererListFilter::planar_opaque(far_cull, pv.excluded, clip_depth),
+                            RendererListFilter::planar_opaque(far_cull, pv.excluded, clip_depth)
+                                .with_color_format(SCENE_COLOR),
                             deferred,
-                            layered,
                         );
                         if let Some(extra) = extra {
                             forward_only.push((extra.handle, far_buf.clone()));
@@ -512,9 +510,12 @@ impl RenderFeature for PlanarFeature {
                     .filter(|_| !deferred)
                     .map(|h| p.read_buffer(h, ResourceStateFlags::SHADER_READ_PS));
                 let shadow_tok = if let Some(mrt) = mrt {
-                    for (i, h) in mrt.targets().enumerate() {
-                        p.use_color_target(i as u32, h, AttachmentAccess::WriteClear([0.; 4]));
-                    }
+                    let [gb_a, gb_b, gb_c, gb_d] = mrt.targets();
+                    p.use_color_target(0, color, AttachmentAccess::WriteClear(clear));
+                    p.use_color_target(1, gb_a, AttachmentAccess::WriteOverwrite);
+                    p.use_color_target(2, gb_b, AttachmentAccess::WriteOverwrite);
+                    p.use_color_target(3, gb_c, AttachmentAccess::WriteClear([0.; 4]));
+                    p.use_color_target(4, gb_d, AttachmentAccess::WriteOverwrite);
                     None
                 } else {
                     p.use_color_target(0, color, AttachmentAccess::WriteClear(clear));
@@ -580,6 +581,7 @@ impl RenderFeature for PlanarFeature {
             if let Some(mrt) = mrt {
                 let mut capture = scene.clone();
                 capture.depth = depth_h;
+                capture.scene_color_format = SCENE_COLOR;
                 capture.scene_color = color;
                 capture.size = pv.resolution;
                 capture.screen_ao = None;
@@ -597,7 +599,7 @@ impl RenderFeature for PlanarFeature {
                     ibl.clone(),
                     pv.view_proj,
                     &format!("PlanarLighting_{idx}"),
-                    AttachmentAccess::WriteClear(clear),
+                    AttachmentAccess::ReadModifyWrite,
                 )?;
                 if let (Some(vp), Some(buf)) = (pv.far_field, res_data.far_view_buf.clone()) {
                     super::forward::schedule_lighting(

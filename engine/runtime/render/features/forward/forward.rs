@@ -271,12 +271,12 @@ pub(super) fn bind_gbuffer(
     )
 }
 
-/// All six attachments use RGBA16F. The common four-target layout is also used
-/// by layered scenes in cameras with no visible layered surfaces.
+/// Fixed 4x32-bit Scheme 2A GBuffer (16 B/px):
+/// `GBufferA` (`Rgb10a2Unorm`), `GBufferB` (`Rgba8Srgb`), `GBufferC` (`Rgba8`), `GBufferD` (`Rgba8`).
+/// BasePass writes `SceneColor` at `@location(0)` and `GBufferA..D` at `@location(1..=4)`.
 #[derive(Clone, Copy)]
 pub(super) struct GBuffer {
-    common: [RgHandle<TextureTag>; 4],
-    layers: Option<[RgHandle<TextureTag>; 2]>,
+    targets: [RgHandle<TextureTag>; 4],
 }
 
 impl GBuffer {
@@ -284,25 +284,23 @@ impl GBuffer {
         graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
         size: [u32; 2],
         capture: Option<usize>,
-        layered: bool,
     ) -> Self {
-        let mut texture = |label: &str| {
-            let name = capture.map_or_else(|| label.to_owned(), |i| format!("Planar{label}_{i}"));
+        let labels = ["GBufferA", "GBufferB", "GBufferC", "GBufferD"];
+        let targets = std::array::from_fn(|i| {
+            let name = capture.map_or_else(
+                || labels[i].to_owned(),
+                |idx| format!("Planar{}_{idx}", labels[i]),
+            );
             graph.create_texture(
                 name,
-                RgTextureDesc::d2(size[0], size[1], super::SCENE_COLOR),
+                RgTextureDesc::d2(size[0], size[1], super::GBUFFER_FORMATS[i]),
             )
-        };
-        Self {
-            common: ["BaseMetal", "NormalPair", "BakedOrEmission", "Surface"].map(&mut texture),
-            layers: layered.then(|| ["SpecularSheen", "CoatFiber"].map(texture)),
-        }
+        });
+        Self { targets }
     }
 
-    pub(super) fn targets(self) -> impl Iterator<Item = RgHandle<TextureTag>> {
-        self.common
-            .into_iter()
-            .chain(self.layers.into_iter().flatten())
+    pub(super) fn targets(self) -> [RgHandle<TextureTag>; 4] {
+        self.targets
     }
 }
 
@@ -332,9 +330,12 @@ fn schedule_forward_list_pass<'g, 'e>(
         let ao_tok = scene
             .screen_ao
             .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS));
-        for (i, h) in mrt.targets().enumerate() {
-            pass.use_color_target(i as u32, h, AttachmentAccess::WriteClear([0.; 4]));
-        }
+        let [gb_a, gb_b, gb_c, gb_d] = mrt.targets();
+        pass.use_color_target(0, scene.scene_color, color_access);
+        pass.use_color_target(1, gb_a, AttachmentAccess::WriteOverwrite);
+        pass.use_color_target(2, gb_b, AttachmentAccess::WriteOverwrite);
+        pass.use_color_target(3, gb_c, AttachmentAccess::WriteClear([0.; 4]));
+        pass.use_color_target(4, gb_d, AttachmentAccess::WriteOverwrite);
         pass.use_depth_readonly_from_blackboard::<SceneTextures>()?;
         let list = pass.use_renderer_list(reg.handle, cull_policy);
         pass.execute(move |ctx| {
@@ -448,18 +449,14 @@ impl RenderFeature for ForwardOpaqueFeature {
         } else {
             "ForwardOpaque"
         };
-        let layered = use_deferred
-            && view
-                .frame_lists
-                .needs_layers(view.view_idx, &[CullViewId::PRIMARY]);
-        let mrt = use_deferred.then(|| GBuffer::create(graph, scene.size, None, layered));
+        let mrt = use_deferred.then(|| GBuffer::create(graph, scene.size, None));
         let (reg, forward_only) = view.frame_lists.register_opaque(
             view.view_idx,
             graph,
             name,
-            RendererListFilter::forward_opaque(CullViewId::PRIMARY, scene.reuse_depth),
+            RendererListFilter::forward_opaque(CullViewId::PRIMARY, scene.reuse_depth)
+                .with_color_format(scene.scene_color_format),
             use_deferred,
-            layered,
         );
         let Some(pass_data) = view.prepared.view_pass_data.as_ref() else {
             return Ok(());
@@ -490,7 +487,7 @@ impl RenderFeature for ForwardOpaqueFeature {
             ibl,
             view.view_proj,
             "TiledLighting",
-            AttachmentAccess::WriteClear(view.pass.clear),
+            AttachmentAccess::ReadModifyWrite,
         )?;
         if let Some(reg) = forward_only
             && let Some(data) = view.prepared.view_pass_data.as_ref()
@@ -529,16 +526,23 @@ pub(super) fn schedule_lighting<'g, 'e>(
     let inverse = view
         .resources
         .uniform(view.device, &matrix_bytes(vp.inverse()))?;
-    let key = view.shader_index.post_key(
-        if mrt.layers.is_some() {
-            "tiled_lighting_layered"
-        } else {
-            "tiled_lighting"
-        },
-        super::SCENE_COLOR,
-        false,
-    )?;
-    let view_idx = view.view_idx;
+    let receivers = view.frame_lists.planar_receivers(view.view_idx);
+    let mut receiver_bytes = [0u8; tiles::MAX_MIRRORS * 32];
+    for (i, &active) in mirror_slots.iter().enumerate() {
+        if active
+            && let Some(&(plane, transform)) = receivers.get(i)
+        {
+            let base = i * 32;
+            for (j, f) in plane.into_iter().chain(transform).enumerate() {
+                receiver_bytes[base + j * 4..base + (j + 1) * 4]
+                    .copy_from_slice(&f.to_le_bytes());
+            }
+        }
+    }
+    let planar_receivers_buf = view.resources.uniform(view.device, &receiver_bytes)?;
+    let key = view
+        .shader_index
+        .post_key("tiled_lighting", scene.scene_color_format, false)?;
     let mut pass = graph.add_raster_pass(name);
     let ps = ResourceStateFlags::SHADER_READ_PS;
     let shadow = pass.read_texture(scene.shadow_atlas, ps);
@@ -556,24 +560,16 @@ pub(super) fn schedule_lighting<'g, 'e>(
             .filter(|_| mirror_slots[i])
             .map(|&h| pass.read_texture(h, ps))
     });
-    let targets = mrt.common.map(|t| pass.read_texture(t, ps));
-    let layers = mrt
-        .layers
-        .map(|pair| pair.map(|t| pass.read_texture(t, ps)));
+    let targets = mrt.targets().map(|t| pass.read_texture(t, ps));
     let grid = grid.map(|grid| pass.read_buffer(grid, ps));
     pass.use_color_target(0, scene.scene_color, access);
     pass.execute(move |ctx| {
-        if !ctx.env().frame_lists.surfaces.contains_key(&view_idx) {
-            return Ok(());
-        }
         let bindings = ctx.build_named_bind_group(
             |env| env.pipelines[&key].group0(),
             |res, env, binder| {
-                let (mats, objs) = &env.frame_lists.surfaces[&view_idx];
-                binder.bind_external_buffer("lit_materials", mats);
-                binder.bind_external_buffer("lit_objects", objs);
                 binder.bind_external_buffer("view", &uniform);
                 binder.bind_external_buffer("inverse_vp", &inverse);
+                binder.bind_external_buffer("planar_receivers", &planar_receivers_buf);
                 if let Some(t) = grid {
                     binder.bind_buffer_slice("light_tiles", res.buffer_read(t)?);
                 } else {
@@ -619,11 +615,7 @@ pub(super) fn schedule_lighting<'g, 'e>(
                         },
                     );
                 }
-                if let Some([lobes, coat]) = layers {
-                    binder.bind_texture("gb_spec_sheen", res.texture_srv(lobes)?);
-                    binder.bind_texture("gb_coat_fiber", res.texture_srv(coat)?);
-                }
-                for (name, t) in ["gb_base", "gb_normals", "gb_bake", "gb_surface"]
+                for (name, t) in ["gb_a", "gb_b", "gb_c", "gb_d"]
                     .into_iter()
                     .zip(targets)
                 {
@@ -727,7 +719,8 @@ impl RenderFeature for TransparentFeature {
         let reg = view.create_renderer_list(
             graph,
             "Transparent",
-            RendererListFilter::transparent(CullViewId::PRIMARY),
+            RendererListFilter::transparent(CullViewId::PRIMARY)
+                .with_color_format(scene.scene_color_format),
         );
         let Some(pass_data) = view.prepared.view_pass_data.as_ref() else {
             return Ok(());

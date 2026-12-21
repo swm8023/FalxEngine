@@ -638,12 +638,6 @@ pub fn effective_layout_groups(role: &str, bindings: &[Binding]) -> Vec<Vec<Effe
                             .collect(),
                         MaterialAbi::LegacyUniform => reflected_group_entries(bindings, 1, false),
                     }
-                } else if is_geometry_custom
-                    && g == 2
-                    && matches!(role, "deferred" | "deferred_layered")
-                {
-                    // The resolve samples visible mirrors. The GBuffer only needs objects + lightmap.
-                    reflected_group_entries(bindings, 2, false)
                 } else if is_geometry_custom && g == 2 {
                     match obj_abi {
                         ObjectAbi::StorageForward => CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2

@@ -10,13 +10,15 @@ pub use preview::PreviewPipeline;
 
 #[cfg(test)]
 use crate::fileloader::cooked::AlphaMode;
+#[cfg(test)]
+use crate::render::features::SCENE_COLOR;
 use crate::foundation::{Error, Result, TargetId};
 use crate::render::cache::GpuResourceCache;
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
-    DEPTH, FrameGlobals, OFFSCREEN, PbrShaders, PipelineCache, PipelineExecEnv, SCENE_COLOR,
+    DEPTH, FrameGlobals, OFFSCREEN, PbrShaders, PipelineCache, PipelineExecEnv,
     SHADOW_DEPTH, SceneTextures, ShaderIndex, ViewBuildContext, ViewPreparedData, collect_lights,
-    forward, post, shadow,
+    forward, post, primary_scene_color_format, shadow,
     tiles::{LightingPath, TileProgram},
 };
 use crate::render::graph::{RenderGraphCache, ResourceStateFlags, RgCaptureMode, RgTextureDesc};
@@ -395,9 +397,10 @@ impl PbrRenderer {
                             ResourceStateFlags::SHADER_READ_PS
                         },
                     );
+                    let scene_color_format = primary_scene_color_format(&device.capabilities());
                     let scene_color = g.create_texture(
                         "SceneColor",
-                        RgTextureDesc::d2(size[0], size[1], SCENE_COLOR),
+                        RgTextureDesc::d2(size[0], size[1], scene_color_format),
                     );
                     let depth =
                         g.create_texture("SceneDepth", RgTextureDesc::d2(size[0], size[1], DEPTH));
@@ -405,6 +408,7 @@ impl PbrRenderer {
                     let mut scene = SceneTextures {
                         size,
                         output_format,
+                        scene_color_format,
                         scene_color,
                         depth,
                         output: output_handle,
@@ -482,7 +486,6 @@ impl PbrRenderer {
                             &queued.meshes,
                             queued.materials,
                             queued.forward_only,
-                            queued.layered,
                             &queued.lenses,
                             view_ctx.size,
                             view_ctx.shadow_size,
@@ -636,7 +639,6 @@ impl PbrRenderer {
             present_format,
             self.pipeline_kind == PipelineKind::MainPbr,
             self.lighting_path,
-            &self.object_storages,
             &mut keys,
         )?;
         if self.pipeline_cache.tiles.is_none() && features.views.iter().any(|v| v.lighting.tiled())
@@ -2158,26 +2160,37 @@ mod tests {
             .unwrap();
         dev.validate_last_submission_bind_groups().unwrap();
 
+        use crate::rhi::gpu::Device as _;
+        let primary_fmt = primary_scene_color_format(&dev.capabilities());
         let idx = ShaderIndex::build(&lib);
-        let k_opaque = idx
-            .forward(builtin_uids::lit_shader(), false, AlphaMode::Opaque, false, false)
-            .unwrap();
+        let with_primary = |mut k: crate::render::features::PipelineKey| {
+            k.color = Some(primary_fmt);
+            k
+        };
+        let k_opaque = with_primary(
+            idx.forward(builtin_uids::lit_shader(), false, AlphaMode::Opaque, false, false)
+                .unwrap(),
+        );
         let k_reuse = crate::render::features::PipelineKey {
             reuse_depth: true,
             ..k_opaque
         };
-        let k_ds = idx
-            .forward(builtin_uids::lit_shader(), false, AlphaMode::Opaque, true, false)
-            .unwrap();
-        let k_mask = idx
-            .forward(builtin_uids::lit_shader(), false, AlphaMode::Mask, false, false)
-            .unwrap();
-        let k_blend = idx
-            .forward(builtin_uids::lit_shader(), false, AlphaMode::Blend, false, false)
-            .unwrap();
-        let k_subset = idx
-            .forward(subset_uid, false, AlphaMode::Opaque, false, false)
-            .unwrap();
+        let k_ds = with_primary(
+            idx.forward(builtin_uids::lit_shader(), false, AlphaMode::Opaque, true, false)
+                .unwrap(),
+        );
+        let k_mask = with_primary(
+            idx.forward(builtin_uids::lit_shader(), false, AlphaMode::Mask, false, false)
+                .unwrap(),
+        );
+        let k_blend = with_primary(
+            idx.forward(builtin_uids::lit_shader(), false, AlphaMode::Blend, false, false)
+                .unwrap(),
+        );
+        let k_subset = with_primary(
+            idx.forward(subset_uid, false, AlphaMode::Opaque, false, false)
+                .unwrap(),
+        );
         let shared_layout_id = renderer.pipeline_cache[&k_opaque].pipeline_layout_id;
         for (name, key) in [
             ("reuse_depth", k_reuse),

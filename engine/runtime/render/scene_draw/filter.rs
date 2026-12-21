@@ -11,7 +11,7 @@ use crate::rhi::gfx;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PassTag {
     Forward,
-    Deferred { layered: bool },
+    Deferred,
     PreDepth,
     Velocity,
     ShadowDepth,
@@ -212,9 +212,9 @@ impl RendererListFilter {
         self
     }
 
-    pub(crate) fn with_deferred(self, enabled: bool, layered: bool) -> Self {
+    pub(crate) fn with_deferred(self, enabled: bool) -> Self {
         if enabled {
-            self.with_pass_tag(PassTag::Deferred { layered })
+            self.with_pass_tag(PassTag::Deferred)
         } else {
             self
         }

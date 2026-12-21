@@ -2,10 +2,10 @@
 //! Prewarm and RendererList preparation consume the same view-local decisions.
 use super::*;
 use crate::render::features::{
-    DEPTH, OFFSCREEN, PbrShaders, SCENE_COLOR, ShaderIndex,
-    tiles::{INDEX_LIMIT, LightingPath},
+    DEPTH, OFFSCREEN, PbrShaders, SCENE_COLOR, ShaderIndex, primary_scene_color_format,
+    tiles::LightingPath,
 };
-use crate::render::scene_draw::{PassTag, PersistentObjectStorage};
+use crate::render::scene_draw::PassTag;
 use crate::render::{Frame, TargetKind};
 use std::collections::{HashMap, HashSet};
 
@@ -22,7 +22,6 @@ pub(crate) struct MaterialSummary {
 pub(crate) struct ViewQueue {
     pub lighting: LightingPath,
     pub forward_only: HashSet<AssetUid>,
-    pub layered: HashSet<AssetUid>,
     pub skinning: Vec<crate::render::skinning::Dispatch>,
     pub post: Option<post::Plan>,
     pub transmitting: bool,
@@ -49,12 +48,18 @@ impl FrameQueue {
         present_format: Option<gfx::Format>,
         full: bool,
         preferred: LightingPath,
-        storages: &HashMap<u64, PersistentObjectStorage>,
         keys: &mut HashSet<PipelineKey>,
     ) -> Result<Self> {
         let mut features = Self::default();
         cache.skinning.begin();
-        if let Some(k) = shader_index.skybox() {
+        let caps = device.capabilities();
+        let primary_scene_fmt = primary_scene_color_format(&caps);
+        if let Some(k) = shader_index.skybox(primary_scene_fmt) {
+            keys.insert(k);
+        }
+        if primary_scene_fmt != SCENE_COLOR
+            && let Some(k) = shader_index.skybox(SCENE_COLOR)
+        {
             keys.insert(k);
         }
         if let Some(k) = shader_index.shadow(false, false) {
@@ -73,21 +78,13 @@ impl FrameQueue {
                 DEPTH,
                 gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED,
             );
-        let caps = device.capabilities();
         let can_defer = tiled
             && preferred.deferred()
-            && caps.max_color_attachments >= 4
-            && caps.max_color_attachment_bytes_per_sample >= 32
+            && caps.max_color_attachments >= 5
+            && caps.max_color_attachment_bytes_per_sample >= 24
+            && caps.max_sampled_textures_per_shader_stage >= 16
             && shader_index.has_builtin("tiled_lighting")
             && shader_index.has_builtin("deferred");
-        let can_layer = can_defer
-            && caps.max_color_attachments >= 6
-            && caps.max_color_attachment_bytes_per_sample >= 48
-            && caps.max_sampled_textures_per_shader_stage >= 18
-            && shader_index.has_builtin("tiled_lighting_layered")
-            && shader_index.has_deferred(AlphaMode::Opaque, true)
-            && (!shader_index.has_deferred(AlphaMode::Mask, false)
-                || shader_index.has_deferred(AlphaMode::Mask, true));
 
         for pass in &frame.pbr_passes {
             let mut view = ViewQueue {
@@ -100,11 +97,7 @@ impl FrameQueue {
                 },
                 ..Default::default()
             };
-            // Persistent slots can outlive invisible objects. Reserve a conservative
-            // bound for the ordinary object key and its per-receiver submesh keys.
             let mut has_deferred = false;
-            let storage = storages.get(&pass.view_key);
-            let mut slot_bound = storage.map_or(0, |s| s.allocated_slot_count());
             let format = match pass.target.kind {
                 TargetKind::Present => present_format.unwrap_or(OFFSCREEN),
                 TargetKind::Texture => OFFSCREEN,
@@ -118,7 +111,7 @@ impl FrameQueue {
                 if tiled {
                     plan.geometry = Some("velocity");
                 }
-                plan.warm(shader_index, format, keys)?;
+                plan.warm(shader_index, format, primary_scene_fmt, keys)?;
                 let tag = plan.geometry.map(|role| {
                     if role == "velocity" {
                         PassTag::Velocity
@@ -136,13 +129,15 @@ impl FrameQueue {
                     .objects
                     .iter()
                     .any(|obj| obj.reflection_plane.is_some());
-            keys.insert(shader_index.forward(
+            let mut base_fwd = shader_index.forward(
                 builtin_uids::lit_shader(),
                 false,
                 AlphaMode::Opaque,
                 false,
                 false,
-            )?);
+            )?;
+            base_fwd.color = Some(primary_scene_fmt);
+            keys.insert(base_fwd);
             let mut meshes = Vec::with_capacity(pass.objects.len());
             for (obj_idx, obj) in pass.objects.iter().enumerate() {
                 let Some(mesh) = cache
@@ -185,17 +180,15 @@ impl FrameQueue {
                         transmissive: mat.transmissive,
                     };
                     let is_builtin_lit = summary.shader_uid == builtin_uids::lit_shader();
-                    if view.lighting.deferred()
-                        && (obj.reflection_plane.is_some() || summary.transmissive)
-                    {
-                        slot_bound = slot_bound.saturating_add(1);
-                    }
+                    let has_deferred_pass =
+                        shader_index.has_deferred_for(summary.shader_uid, summary.alpha_mode);
                     if let std::collections::hash_map::Entry::Vacant(entry) =
                         view.materials.entry(mat_uid)
                     {
                         entry.insert(summary);
                         if matches!(summary.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask) {
                             if !is_builtin_lit
+                                && !has_deferred_pass
                                 && !pre_tag.is_some_and(|tag| {
                                     let role = if tag == PassTag::Velocity {
                                         "velocity"
@@ -208,26 +201,22 @@ impl FrameQueue {
                                 view.custom_vertices = true;
                             }
                             if view.lighting.deferred() {
-                                // Keep unsupported BRDFs out of the common GBuffer without
-                                // downgrading the rest of a mixed scene.
-                                if !is_builtin_lit
-                                    || summary.transmissive
-                                    || (mat.storage_slot as usize) >= INDEX_LIMIT
-                                    || !shader_index.has_deferred(summary.alpha_mode, false)
-                                    || mat.layered_gbuffer && !can_layer
+                                // Route materials without a deferred entry or built-in materials with
+                                // mutually exclusive multi-lobe combinations per-draw to ForwardOpaqueExtras.
+                                if summary.transmissive
+                                    || !has_deferred_pass
+                                    || (is_builtin_lit && !mat.deferred_compatible)
                                 {
                                     view.forward_only.insert(mat_uid);
                                 } else {
                                     has_deferred = true;
-                                    if mat.layered_gbuffer {
-                                        view.layered.insert(mat_uid);
-                                    }
                                 }
                             }
                         }
                     }
                     static_vertices &= is_builtin_lit;
                     standard_vertices &= is_builtin_lit
+                        || has_deferred_pass
                         || shader_index.has_custom_pass(summary.shader_uid, "velocity");
 
                     if obj.cast_shadow
@@ -307,31 +296,27 @@ impl FrameQueue {
                     standard_vertices,
                 )));
             }
+            let captures = full && (mirrors || !view.lenses.is_empty());
             if view.custom_vertices {
                 view.lighting = LightingPath::Forward;
                 if !pass.post_process.enabled() {
                     view.post = None;
                 }
             } else if view.lighting.deferred() {
-                // Avoid rescan on small scenes and avoid double-counting persistent
-                // slots on large ones. Reclaimed slots make this bound conservative.
-                if slot_bound.saturating_add(pass.objects.len()) > INDEX_LIMIT {
-                    slot_bound = slot_bound.saturating_add(
-                        pass.objects
-                            .iter()
-                            .filter(|obj| {
-                                storage.is_none_or(|s| s.slot_of((obj.object_key, None)).is_none())
-                            })
-                            .count(),
-                    );
-                }
-                if !has_deferred || slot_bound > INDEX_LIMIT {
+                if !has_deferred {
                     view.lighting = LightingPath::TiledForward;
                 } else {
-                    keys.insert(shader_index.post_key("tiled_lighting", SCENE_COLOR, false)?);
-                    if !view.layered.is_empty() {
+                    keys.insert(shader_index.post_key(
+                        "tiled_lighting",
+                        primary_scene_fmt,
+                        false,
+                    )?);
+                    if captures
+                        && view.lighting == LightingPath::Deferred
+                        && primary_scene_fmt != SCENE_COLOR
+                    {
                         keys.insert(shader_index.post_key(
-                            "tiled_lighting_layered",
+                            "tiled_lighting",
                             SCENE_COLOR,
                             false,
                         )?);
@@ -340,7 +325,6 @@ impl FrameQueue {
             }
             // Select the opaque path after checking the entire view. Prewarm once
             // per material rather than per instance and skip unused Forward PSOs.
-            let captures = full && (mirrors || !view.lenses.is_empty());
             let need_forward = view.lighting != LightingPath::Deferred
                 || shader_index.planar_depth_key().is_none() && captures
                 || pass
@@ -352,7 +336,7 @@ impl FrameQueue {
                     > tiles::MAX_MIRRORS;
             for (uid, mat) in &view.materials {
                 let opaque = matches!(mat.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask);
-                let mut warm = |tag, reuse| -> Result<()> {
+                let mut warm = |tag, reuse, color_fmt| -> Result<()> {
                     if let Some(key) = shader_index.resolve_pass(
                         mat.shader_uid,
                         tag,
@@ -360,7 +344,7 @@ impl FrameQueue {
                         mat.alpha_mode,
                         mat.double_sided,
                         reuse,
-                        None,
+                        color_fmt,
                         None,
                         false,
                     )? {
@@ -369,28 +353,40 @@ impl FrameQueue {
                     Ok(())
                 };
                 if !opaque {
-                    warm(PassTag::Forward, false)?;
+                    warm(PassTag::Forward, false, Some(primary_scene_fmt))?;
+                    if captures && primary_scene_fmt != SCENE_COLOR {
+                        warm(PassTag::Forward, false, Some(SCENE_COLOR))?;
+                    }
                     continue;
                 }
                 if let Some(tag) = pre_tag {
-                    warm(tag, false)?;
+                    warm(tag, false, None)?;
                 }
                 let forward_only = view.forward_only.contains(uid);
                 if view.lighting.deferred() && !forward_only {
-                    warm(PassTag::Deferred { layered: false }, true)?;
-                    if !view.layered.is_empty() {
-                        warm(PassTag::Deferred { layered: true }, true)?;
+                    warm(PassTag::Deferred, true, Some(primary_scene_fmt))?;
+                    if captures
+                        && view.lighting == LightingPath::Deferred
+                        && primary_scene_fmt != SCENE_COLOR
+                    {
+                        warm(PassTag::Deferred, true, Some(SCENE_COLOR))?;
                     }
                 }
                 if need_forward || forward_only {
                     if !view.lighting.tiled() {
-                        warm(PassTag::Forward, false)?;
+                        warm(PassTag::Forward, false, Some(primary_scene_fmt))?;
+                        if captures && primary_scene_fmt != SCENE_COLOR {
+                            warm(PassTag::Forward, false, Some(SCENE_COLOR))?;
+                        }
                     }
                     if full
                         && (pre_tag.is_some() || mirrors)
                         && (!view.custom_vertices || mat.shader_uid == builtin_uids::lit_shader())
                     {
-                        warm(PassTag::Forward, true)?;
+                        warm(PassTag::Forward, true, Some(primary_scene_fmt))?;
+                        if captures && primary_scene_fmt != SCENE_COLOR {
+                            warm(PassTag::Forward, true, Some(SCENE_COLOR))?;
+                        }
                     }
                 }
             }
@@ -435,7 +431,7 @@ impl FrameQueue {
                         summary.alpha_mode,
                         summary.double_sided,
                         false,
-                        None,
+                        Some(SCENE_COLOR),
                         None,
                         true,
                     )? {
