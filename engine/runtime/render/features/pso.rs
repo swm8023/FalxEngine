@@ -34,6 +34,7 @@ struct ForwardVariantEntry {
 struct ShaderRecord {
     is_builtin: bool,
     forward_variants: Vec<ForwardVariantEntry>,
+    deferred_variants: [Option<usize>; 2],
     role_variants: HashMap<String, usize>,
     pass_variants: HashMap<String, usize>,
 }
@@ -46,7 +47,6 @@ pub struct ShaderIndex {
     shaders: Vec<ShaderRecord>,
     uid_to_shader: HashMap<AssetUid, usize>,
     builtin_lit_shader: Option<usize>,
-    deferred_variants: [[Option<usize>; 2]; 2],
     builtin_shadow_shader: Option<usize>,
     builtin_velocity_shader: Option<usize>,
     builtin_role_variants: HashMap<String, usize>,
@@ -90,15 +90,12 @@ impl ShaderIndex {
                     .or_insert(v_idx);
             }
 
-            if matches!(v.role.as_str(), "deferred" | "deferred_layered")
-                && v.shader == "engine/lit.shader.toml"
-            {
+            if v.role == "deferred" {
                 let masked = matches!(
                     v.values.get("USE_ALPHA_MASK"),
                     Some(VariantValue::Bool(true))
                 );
-                idx.deferred_variants[usize::from(v.role == "deferred_layered")]
-                    [usize::from(masked)] = Some(v_idx);
+                rec.deferred_variants[usize::from(masked)] = Some(v_idx);
             } else if v.role == "forward_opaque" {
                 let flag = |name: &str| match v.values.get(name) {
                     Some(VariantValue::Bool(b)) => Some(*b),
@@ -202,10 +199,25 @@ impl ShaderIndex {
             .or_else(|| rec.pass_variants.get(role).copied())
     }
 
-    pub(crate) fn has_deferred(&self, alpha: AlphaMode, layered: bool) -> bool {
-        matches!(alpha, AlphaMode::Opaque | AlphaMode::Mask)
-            && self.deferred_variants[usize::from(layered)][usize::from(alpha == AlphaMode::Mask)]
-                .is_some()
+    fn pick_deferred_in(&self, shader_id: usize, alpha: AlphaMode) -> Option<usize> {
+        if !matches!(alpha, AlphaMode::Opaque | AlphaMode::Mask) {
+            return None;
+        }
+        self.shaders.get(shader_id)?.deferred_variants[usize::from(alpha == AlphaMode::Mask)]
+    }
+
+    pub(crate) fn has_deferred_for(&self, shader_uid: AssetUid, alpha: AlphaMode) -> bool {
+        let shader_id = if shader_uid == crate::fileloader::uid::builtin_uids::lit_shader() {
+            self.uid_to_shader
+                .get(&shader_uid)
+                .copied()
+                .or(self.builtin_lit_shader)
+        } else {
+            self.uid_to_shader.get(&shader_uid).copied()
+        };
+        shader_id
+            .and_then(|id| self.pick_deferred_in(id, alpha))
+            .is_some()
     }
 
     pub(crate) fn has_builtin(&self, role: &str) -> bool {
@@ -260,10 +272,10 @@ impl ShaderIndex {
         })
     }
 
-    pub fn skybox(&self) -> Option<PipelineKey> {
+    pub fn skybox(&self, color: gfx::Format) -> Option<PipelineKey> {
         self.skybox_variant.map(|variant| PipelineKey {
             variant,
-            color: Some(SCENE_COLOR),
+            color: Some(color),
             depth: Some(DEPTH),
             samples: 1,
             cull_override: None,
@@ -340,6 +352,7 @@ impl ShaderIndex {
             samples: 1,
             cull_override: both.then_some(gfx::CullMode::None),
             blend: match role {
+                "tiled_lighting" => gfx::Blend::AdditiveRgb,
                 "post_dust" => gfx::Blend::Additive,
                 "post_exterior" => gfx::Blend::Alpha,
                 _ => gfx::Blend::Replace,
@@ -399,24 +412,26 @@ impl ShaderIndex {
         let requested = self.uid_to_shader.get(&shader_uid).copied();
 
         match pass_tag {
-            PassTag::Deferred { layered } => {
-                if shader_uid != crate::fileloader::uid::builtin_uids::lit_shader()
-                    || !matches!(alpha, AlphaMode::Opaque | AlphaMode::Mask)
-                    || !reuse_depth
-                {
+            PassTag::Deferred => {
+                if !matches!(alpha, AlphaMode::Opaque | AlphaMode::Mask) || !reuse_depth {
                     return Ok(None);
                 }
-                Ok(self.deferred_variants[usize::from(layered)]
-                    [usize::from(alpha == AlphaMode::Mask)]
-                .map(|variant| PipelineKey {
-                    variant,
-                    color: Some(SCENE_COLOR),
-                    depth: Some(DEPTH),
-                    samples: 1,
-                    cull_override: double_sided.then_some(gfx::CullMode::None),
-                    blend: gfx::Blend::Replace,
-                    reuse_depth: true,
-                }))
+                let shader_id = if shader_uid == crate::fileloader::uid::builtin_uids::lit_shader() {
+                    requested.or(self.builtin_lit_shader)
+                } else {
+                    requested
+                };
+                Ok(shader_id
+                    .and_then(|id| self.pick_deferred_in(id, alpha))
+                    .map(|variant| PipelineKey {
+                        variant,
+                        color: Some(color_format.unwrap_or(SCENE_COLOR)),
+                        depth: Some(depth_format.unwrap_or(DEPTH)),
+                        samples: 1,
+                        cull_override: double_sided.then_some(gfx::CullMode::None),
+                        blend: gfx::Blend::Replace,
+                        reuse_depth: true,
+                    }))
             }
             PassTag::Forward => {
                 let mut key = self.forward(
@@ -791,12 +806,6 @@ impl PipelineCache {
         let colors: Vec<_> = match (variant.role.as_str(), key.color) {
             ("deferred", Some(scene_fmt)) => std::iter::once(scene_fmt)
                 .chain(super::GBUFFER_FORMATS)
-                .map(|format| gpu::ColorTarget {
-                    format,
-                    blend: key.blend,
-                })
-                .collect(),
-            ("deferred_layered", Some(format)) => std::iter::repeat_n(format, 6)
                 .map(|format| gpu::ColorTarget {
                     format,
                     blend: key.blend,

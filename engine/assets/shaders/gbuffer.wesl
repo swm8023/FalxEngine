@@ -117,7 +117,10 @@ public fn build_orthonormal_basis(n: vec3<f32>) -> TangentBasis {
 }
 
 public fn encode_tangent_angle(n: vec3<f32>, tangent: vec3<f32>) -> f32 {
-    let basis = build_orthonormal_basis(n);
+    // Match LightingPass's 10-bit octahedral normal quantization so Duff's z-sign
+    // branch is bit-identical across the z = 0 equator (1023 is odd, so z != 0).
+    let qn = oct_unpack_unorm(round(oct_pack_unorm(safe_unit(n)) * 1023.0) / 1023.0);
+    let basis = build_orthonormal_basis(qn);
     let x = dot(tangent, basis.t);
     let y = dot(tangent, basis.b);
     return fract(atan2(y, x) * 0.15915494309);

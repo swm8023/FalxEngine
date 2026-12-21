@@ -32,12 +32,12 @@ struct ViewObjectRecord {
 
 struct ViewSceneContext {
     view_key: u64,
+    scene_color_format: gfx::Format,
     cull: ViewCull,
     filter_objects: Vec<Option<FilterObjectMeta>>,
     object_records: Vec<Option<ViewObjectRecord>>,
     material_summaries: HashMap<AssetUid, MaterialSummary>,
     forward_only: HashSet<AssetUid>,
-    layered: HashSet<AssetUid>,
     excess_mirrors: bool,
     planar_receivers: Vec<([f32; 4], [f32; 4])>,
     planar_color_handles: Vec<RgHandle<TextureTag>>,
@@ -57,8 +57,6 @@ struct ResolvedDraw {
 #[derive(Default)]
 pub struct FrameRendererLists {
     pub system: RendererListSystem,
-    /// Material and object storage referenced by the GBuffer's persistent slot IDs.
-    pub(super) surfaces: HashMap<usize, (gfx::Buffer, gfx::Buffer)>,
     views: Vec<Option<ViewSceneContext>>,
     list_owners: Vec<Option<usize>>,
     list_group0_pipe: Vec<Option<PipelineKey>>,
@@ -74,6 +72,14 @@ impl FrameRendererLists {
             .get(list_id as usize)
             .copied()
             .flatten()
+    }
+
+    pub(super) fn planar_receivers(&self, view_idx: usize) -> &[([f32; 4], [f32; 4])] {
+        self.views
+            .get(view_idx)
+            .and_then(Option::as_ref)
+            .map(|v| v.planar_receivers.as_slice())
+            .unwrap_or(&[])
     }
 
     pub fn view_cull(&self, view_idx: usize) -> Option<&ViewCull> {
@@ -117,7 +123,6 @@ impl FrameRendererLists {
         meshes: &[Option<PreparedMesh>],
         material_summaries: HashMap<AssetUid, MaterialSummary>,
         forward_only: HashSet<AssetUid>,
-        layered: HashSet<AssetUid>,
         lenses: &[planar::optics::Lens],
         size: [u32; 2],
         shadow_size: u32,
@@ -349,6 +354,7 @@ impl FrameRendererLists {
             &captures,
             clip_depth,
             animation_seconds,
+            scene.scene_color_format,
         )?;
 
         if self.views.len() <= view_idx {
@@ -356,12 +362,12 @@ impl FrameRendererLists {
         }
         self.views[view_idx] = Some(ViewSceneContext {
             view_key: pass.view_key,
+            scene_color_format: scene.scene_color_format,
             cull: view_cull,
             filter_objects,
             object_records,
             material_summaries,
             forward_only,
-            layered,
             excess_mirrors: captures.surfaces.values().any(|&i| i >= tiles::MAX_MIRRORS),
             planar_receivers,
             planar_color_handles: scene.planar_colors.clone(),
@@ -396,28 +402,6 @@ impl FrameRendererLists {
             .unwrap_or_default()
     }
 
-    /// Select the same MRT count for both fields of a diverging lens.
-    pub(in crate::render::features) fn needs_layers(
-        &self,
-        idx: usize,
-        cameras: &[CullViewId],
-    ) -> bool {
-        let Some(view) = self.views.get(idx).and_then(Option::as_ref) else {
-            return false;
-        };
-        !view.layered.is_empty()
-            && cameras
-                .iter()
-                .filter_map(|&id| view.cull.get(id))
-                .any(|cull| {
-                    cull.visible_objects
-                        .iter()
-                        .filter_map(|&i| view.filter_objects[i as usize].as_ref())
-                        .flat_map(|obj| &obj.submeshes)
-                        .any(|s| view.layered.contains(&s.material_uid))
-                })
-    }
-
     /// Partition the visible opaque queue once. Each draw shades exactly once,
     /// including a receiver beyond the resolve's fixed set of mirror bindings.
     pub(in crate::render::features) fn register_opaque(
@@ -427,7 +411,6 @@ impl FrameRendererLists {
         name: &str,
         filter: RendererListFilter,
         deferred: bool,
-        layered: bool,
     ) -> (RegisteredRendererList, Option<RegisteredRendererList>) {
         let mut matched = self.match_list(view_idx, &filter);
         let mut extra = MatchedDrawList::default();
@@ -461,7 +444,7 @@ impl FrameRendererLists {
             view_idx,
             graph,
             name,
-            filter.with_deferred(deferred, layered),
+            filter.with_deferred(deferred),
             matched,
         );
         let extra = (!extra.is_empty()).then(|| {
@@ -528,7 +511,7 @@ impl FrameRendererLists {
             view.cull.get(filter.cull_view).map(|c| c.kind)
         };
         let is_primary_forward = |view: &ViewSceneContext, filter: &RendererListFilter| -> bool {
-            matches!(filter.pass_tag, PassTag::Forward | PassTag::Deferred { .. })
+            matches!(filter.pass_tag, PassTag::Forward | PassTag::Deferred)
                 && cull_kind_of(view, filter) == Some(CullViewKind::Primary)
         };
         let is_planar_capture_forward =
@@ -600,6 +583,9 @@ impl FrameRendererLists {
                         double_sided: r.double_sided,
                         transmissive: r.transmissive,
                     });
+                let color_format = filter
+                    .color_format
+                    .or_else(|| primary_fwd.then_some(view.scene_color_format));
                 let Some(pkey) = shader_index.resolve_pass(
                     summary.shader_uid,
                     filter.pass_tag,
@@ -607,7 +593,7 @@ impl FrameRendererLists {
                     summary.alpha_mode,
                     summary.double_sided,
                     filter.reuse_depth,
-                    filter.color_format,
+                    color_format,
                     filter.depth_format,
                     planar_clip,
                 )?
@@ -852,7 +838,7 @@ impl FrameRendererLists {
                         };
                         let groups = object_storage_groups.entry(view.view_key).or_default();
                         let (bg, sort_id) = if pipe.object_abi == ObjectAbi::StorageDeferred
-                            || matches!(filter.pass_tag, PassTag::Deferred { .. })
+                            || filter.pass_tag == PassTag::Deferred
                         {
                             groups.get_or_create_deferred(
                                 device,
@@ -929,13 +915,6 @@ impl FrameRendererLists {
                 });
             }
 
-            if matches!(filter.pass_tag, PassTag::Deferred { .. })
-                && !self.surfaces.contains_key(&view_idx)
-                && let Some(objects) = view_storage_bufs.get(&view.view_key)
-                && let Some((materials, _)) = cache.flush_material_storage(device)?
-            {
-                self.surfaces.insert(view_idx, (materials, objects.clone()));
-            }
             resolved_lists.insert(list_id, out_draws);
         }
 

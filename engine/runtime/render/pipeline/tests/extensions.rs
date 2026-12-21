@@ -480,7 +480,7 @@ fn custom_pass_tag_extension_compiles_on_demand_and_submits_draws() {
                 "CustomOutline",
                 RendererListFilter::forward_opaque(view.primary_cull_view(), false)
                     .with_pass_tag(PassTag::Custom("custom_outline"))
-                    .with_color_format(SCENE_COLOR),
+                    .with_color_format(scene.scene_color_format),
             );
             let Some(pass_data) = view.primary_forward_pass_data() else {
                 return Ok(());

@@ -269,7 +269,7 @@ pub struct GpuMaterial {
     pub emissive_tex: Option<AssetUid>,
     pub detail_tex: Option<AssetUid>,
     pub transmissive: bool,
-    pub(crate) layered_gbuffer: bool,
+    pub(crate) deferred_compatible: bool,
     forward_groups: Vec<CachedLegacyMaterialGroup>,
     cutout_groups: Vec<CachedLegacyMaterialGroup>,
 }
@@ -1250,19 +1250,69 @@ fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Resul
     })
 }
 
-// Anisotropy needs the projected tangent even with a constant strength. All
-// other constant properties can be recovered from the persistent material table.
-fn needs_layered_gbuffer(asset: &MaterialAsset) -> bool {
+/// Returns `true` when `asset` fits cleanly into one of Scheme 2A's fixed 4-RT ShadingModels
+/// (`Unlit`, `DefaultLit`, `ClearCoat`, `Cloth`, `Anisotropic`, `Foliage`, `SpecularTint`).
+/// Mutually exclusive multi-lobe combinations fall back per-draw to `ForwardOpaqueExtras`.
+fn is_deferred_compatible(asset: &MaterialAsset) -> bool {
     use crate::fileloader::pbr::MapSlot;
-    asset.pbr.as_ref().is_some_and(|p| {
-        !p.unlit
-            && (p.anisotropy > 0.0
-                || p.maps.iter().any(|(&slot, map)| {
-                    slot >= MapSlot::Coat
-                        && !matches!(slot, MapSlot::Transmission | MapSlot::Thickness)
-                        && map.texture.is_some()
-                }))
-    })
+
+    if asset.pbr.as_deref().is_some_and(|p| p.unlit) {
+        return true;
+    }
+
+    let pbr = asset.pbr.as_deref();
+    let has_map = |slot: MapSlot| {
+        pbr.and_then(|p| p.maps.get(&slot))
+            .is_some_and(|m| m.texture.is_some())
+    };
+
+    let has_aniso = pbr.is_some_and(|p| p.anisotropy > 0.001);
+    let has_silk = pbr.is_some_and(|p| p.sheen_color.iter().any(|&c| c > 0.001));
+    let has_cloth = has_silk || asset.sheen > 0.001;
+    let has_coat = asset.clearcoat > 0.001;
+    let has_coat_normal_map = has_coat && has_map(MapSlot::CoatNormal);
+    let has_foliage = asset.translucency > 0.001;
+    let has_retro = pbr.is_some_and(|p| p.retroreflection > 0.001 || has_map(MapSlot::Retroreflection));
+
+    let has_tinted_or_film_spec = pbr.is_some_and(|p| {
+        let sc = p.specular_color;
+        let max_c = sc[0].max(sc[1]).max(sc[2]);
+        let min_c = sc[0].min(sc[1]).min(sc[2]);
+        let ior_f0 = if p.ior == 0.0 {
+            1.0
+        } else {
+            let r = (p.ior - 1.0) / (p.ior + 1.0);
+            r * r
+        };
+        let f0_max = (ior_f0 * max_c * p.specular).min(1.0);
+        p.iridescence > 0.001
+            || (max_c - min_c) > 0.004
+            || f0_max > 0.082
+            || has_map(MapSlot::SpecularColor)
+            || has_map(MapSlot::Iridescence)
+    });
+    let has_colored_spec = has_tinted_or_film_spec
+        || has_retro
+        || pbr.is_some_and(|p| p.specular < 0.995 && has_map(MapSlot::Specular));
+
+    if has_aniso {
+        return !has_cloth
+            && !has_foliage
+            && !has_coat_normal_map
+            && !has_tinted_or_film_spec;
+    }
+    if has_cloth {
+        return !has_coat && !has_colored_spec;
+    }
+    if has_colored_spec {
+        let custom_coat_rough = has_coat
+            && ((asset.coat_roughness - 0.08).abs() > 0.02 || has_map(MapSlot::CoatRoughness));
+        return !has_foliage && !has_coat_normal_map && !custom_coat_rough;
+    }
+    if has_coat {
+        return !has_foliage;
+    }
+    true
 }
 
 fn material_flags(asset: &MaterialAsset) -> u32 {
@@ -1310,9 +1360,6 @@ fn material_flags(asset: &MaterialAsset) -> u32 {
     }
     if let Some(p) = &asset.pbr {
         flags |= 1 << 10;
-        if needs_layered_gbuffer(asset) {
-            flags |= 1 << 25;
-        }
         if p.unlit {
             flags |= 1 << 11;
         }
@@ -1436,7 +1483,7 @@ fn build_gpu_material(
         emissive_tex: asset.emissive_texture,
         detail_tex: asset.detail.map(|layer| layer.texture),
         transmissive,
-        layered_gbuffer: needs_layered_gbuffer(asset),
+        deferred_compatible: is_deferred_compatible(asset),
         forward_groups: Vec::new(),
         cutout_groups: Vec::new(),
     }
@@ -2070,5 +2117,109 @@ mod tests {
             .material_storage_forward_group(&device, &store, uid_untex_a, &layout)
             .unwrap();
         assert!(!ga.same_resource(&ga_rebuilt));
+    }
+
+    #[test]
+    fn deferred_compatible_classifies_single_model_vs_mutually_exclusive_combos() {
+        use crate::fileloader::pbr::{MapInfo, MapSlot, PbrFeatures};
+
+        let tex = Some(AssetUid::deterministic("test.cache", "/tex/slot"));
+        let map = |slot: MapSlot| {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert(
+                slot,
+                MapInfo {
+                    texture: tex,
+                    ..Default::default()
+                },
+            );
+            m
+        };
+
+        // Single-model PBR materials all fit cleanly in Scheme 2A's fixed 4-RT GBuffer.
+        assert!(is_deferred_compatible(&MaterialAsset::default_pbr()));
+
+        let mut unlit_combo = MaterialAsset::default_pbr();
+        unlit_combo.clearcoat = 1.0;
+        unlit_combo.pbr = Some(Box::new(PbrFeatures {
+            unlit: true,
+            sheen_color: [1.0; 3],
+            ..Default::default()
+        }));
+        assert!(is_deferred_compatible(&unlit_combo));
+
+        let mut coat_mapped = MaterialAsset::default_pbr();
+        coat_mapped.clearcoat = 0.8;
+        coat_mapped.coat_roughness = 0.2;
+        coat_mapped.pbr = Some(Box::new(PbrFeatures {
+            maps: map(MapSlot::CoatNormal),
+            ..Default::default()
+        }));
+        assert!(is_deferred_compatible(&coat_mapped));
+
+        let mut cloth_foliage = MaterialAsset::default_pbr();
+        cloth_foliage.translucency = 0.4;
+        cloth_foliage.pbr = Some(Box::new(PbrFeatures {
+            sheen_color: [0.8, 0.4, 0.3],
+            sheen_roughness: 0.5,
+            ..Default::default()
+        }));
+        assert!(is_deferred_compatible(&cloth_foliage));
+
+        let mut aniso_coat = MaterialAsset::default_pbr();
+        aniso_coat.clearcoat = 0.6;
+        aniso_coat.pbr = Some(Box::new(PbrFeatures {
+            anisotropy: 0.7,
+            retroreflection: 0.3,
+            ..Default::default()
+        }));
+        assert!(is_deferred_compatible(&aniso_coat));
+
+        let mut iridescence = MaterialAsset::default_pbr();
+        iridescence.pbr = Some(Box::new(PbrFeatures {
+            iridescence: 0.9,
+            ..Default::default()
+        }));
+        assert!(is_deferred_compatible(&iridescence));
+
+        // Mutually exclusive multi-lobe combinations route per-draw to ForwardOpaqueExtras.
+        let mut coat_plus_cloth = MaterialAsset::default_pbr();
+        coat_plus_cloth.clearcoat = 0.8;
+        coat_plus_cloth.pbr = Some(Box::new(PbrFeatures {
+            sheen_color: [0.9, 0.5, 0.3],
+            ..Default::default()
+        }));
+        assert!(!is_deferred_compatible(&coat_plus_cloth));
+
+        let mut aniso_plus_cloth = MaterialAsset::default_pbr();
+        aniso_plus_cloth.pbr = Some(Box::new(PbrFeatures {
+            anisotropy: 0.6,
+            sheen_color: [0.5, 0.5, 0.5],
+            ..Default::default()
+        }));
+        assert!(!is_deferred_compatible(&aniso_plus_cloth));
+
+        let mut aniso_plus_coat_normal = MaterialAsset::default_pbr();
+        aniso_plus_coat_normal.clearcoat = 0.8;
+        aniso_plus_coat_normal.pbr = Some(Box::new(PbrFeatures {
+            anisotropy: 0.5,
+            maps: map(MapSlot::CoatNormal),
+            ..Default::default()
+        }));
+        assert!(!is_deferred_compatible(&aniso_plus_coat_normal));
+
+        let mut coat_normal_plus_irid = MaterialAsset::default_pbr();
+        coat_normal_plus_irid.clearcoat = 0.8;
+        coat_normal_plus_irid.pbr = Some(Box::new(PbrFeatures {
+            iridescence: 0.7,
+            maps: map(MapSlot::CoatNormal),
+            ..Default::default()
+        }));
+        assert!(!is_deferred_compatible(&coat_normal_plus_irid));
+
+        let mut coat_plus_foliage = MaterialAsset::default_pbr();
+        coat_plus_foliage.clearcoat = 0.8;
+        coat_plus_foliage.translucency = 0.5;
+        assert!(!is_deferred_compatible(&coat_plus_foliage));
     }
 }

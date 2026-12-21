@@ -147,6 +147,7 @@ impl Plan {
         &self,
         shader_index: &ShaderIndex,
         format: gfx::Format,
+        scene_color_format: gfx::Format,
         keys: &mut HashSet<PipelineKey>,
     ) -> Result<()> {
         if let Some(role) = self.geometry {
@@ -182,7 +183,12 @@ impl Plan {
             }
         }
         if self.exterior {
-            keys.insert(post_key(shader_index, "post_exterior", SCENE_COLOR, false)?);
+            keys.insert(post_key(
+                shader_index,
+                "post_exterior",
+                scene_color_format,
+                false,
+            )?);
         }
         if self.dust {
             keys.insert(post_key(shader_index, "post_dust", SCENE_COLOR, false)?);

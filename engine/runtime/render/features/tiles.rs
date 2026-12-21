@@ -31,9 +31,6 @@ impl LightingPath {
     }
 }
 
-// Encoded as a sign and fourteen mantissa/exponent bits of a *normal* half.
-// Reserve the remaining values, including NaNs and denormals, on all backends.
-pub(crate) const INDEX_LIMIT: usize = 1 << 15;
 pub(crate) const MAX_MIRRORS: usize = 4;
 const TILE_SIZE: u32 = 16;
 

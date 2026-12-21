@@ -64,6 +64,7 @@ pub const VIEW_UNIFORM_BYTES: usize = 320 + 80 * MAX_PUNCTUAL_LIGHTS;
 pub struct SceneTextures {
     pub size: [u32; 2],
     pub output_format: gfx::Format,
+    pub scene_color_format: gfx::Format,
     pub scene_color: RgHandle<TextureTag>,
     pub depth: RgHandle<TextureTag>,
     /// Depth buffer written by `PrePassFeature`. Equals `depth` when `reuse_depth == true`,
@@ -1072,5 +1073,250 @@ mod tests {
             legacy_err.0.contains("3-group ABI"),
             "unexpected error: {legacy_err}"
         );
+    }
+
+    #[test]
+    fn deferred_mrt_targets_additive_blend_shadow_bias_and_scheme2a_encoding_roundtrip() {
+        use crate::render::graph::tests::FakeDevice;
+        use crate::rhi::gpu::Device as _;
+
+        let device = FakeDevice::default_wgpu_like();
+        let empty = device.bind_group_layout(&[]).unwrap();
+
+        let mk_stage = |kind: Stage| ShaderStage {
+            kind,
+            entry: "main".into(),
+            artifact: ShaderArtifact::Wgsl("dummy.wgsl".into()),
+            constants: Vec::new(),
+            inputs: Vec::new(),
+            workgroup_size: [0, 0, 0],
+        };
+        let mk_b = |group: u32, binding: u32, name: &str, kind: BindingKind| Binding {
+            group,
+            binding,
+            name: name.into(),
+            kind,
+            stages: vec![Stage::Vertex, Stage::Fragment],
+            minimum_size: None,
+            fields: Vec::new(),
+        };
+        let ro_storage = BindingKind::Storage { read_only: true };
+
+        let mut lib = ShaderLibrary::default();
+        lib.sources.insert("dummy.wgsl".into(), String::new());
+        lib.variants.push(ShaderVariant {
+            shader: "engine/lit.shader.toml".into(),
+            pass: "deferred".into(),
+            role: "deferred".into(),
+            values: BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(false))]),
+            property_bindings: BTreeMap::new(),
+            bindings: vec![
+                mk_b(0, 0, "view", BindingKind::Uniform),
+                mk_b(0, 5, "brdf_lut", BindingKind::Texture2D),
+                mk_b(0, 6, "ibl_sampler", BindingKind::Sampler),
+                mk_b(0, 7, "screen_ao", BindingKind::Texture2D),
+                mk_b(1, 0, "materials", ro_storage),
+                mk_b(2, 0, "objects", ro_storage),
+                mk_b(2, 1, "lightmap", BindingKind::Texture2D),
+            ],
+            stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+            cull: "back".into(),
+            depth_write: false,
+            blend: "opaque".into(),
+        });
+        lib.variants.push(ShaderVariant {
+            shader: "engine/lit.shader.toml".into(),
+            pass: "tiled_lighting".into(),
+            role: "tiled_lighting".into(),
+            values: BTreeMap::new(),
+            property_bindings: BTreeMap::new(),
+            bindings: vec![mk_b(0, 0, "view", BindingKind::Uniform)],
+            stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+            cull: "none".into(),
+            depth_write: false,
+            blend: "opaque".into(),
+        });
+        lib.variants.push(ShaderVariant {
+            shader: "engine/shadow.shader.toml".into(),
+            pass: "shadow_depth".into(),
+            role: "shadow_depth".into(),
+            values: BTreeMap::new(),
+            property_bindings: BTreeMap::new(),
+            bindings: vec![
+                mk_b(0, 0, "shadow", BindingKind::Uniform),
+                mk_b(2, 0, "objects", ro_storage),
+            ],
+            stages: vec![mk_stage(Stage::Vertex)],
+            cull: "back".into(),
+            depth_write: true,
+            blend: "opaque".into(),
+        });
+
+        let index = ShaderIndex::build(&lib);
+        let shaders = PbrShaders::web(&lib);
+        let mut cache = PipelineCache::new();
+
+        // 1. Primary Deferred PSO: 5 heterogeneous color targets (Rg11b10Ufloat + 4x32-bit GBuffer).
+        let def_primary_key = index
+            .resolve_pass(
+                builtin_uids::lit_shader(),
+                PassTag::Deferred,
+                false,
+                AlphaMode::Opaque,
+                false,
+                true,
+                Some(gfx::Format::Rg11b10Ufloat),
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let def_primary = cache
+            .get_or_create(&device, shaders, def_primary_key, &empty)
+            .unwrap();
+        let (targets, depth) = device.pipeline_targets_and_depth(&def_primary.raw).unwrap();
+        assert_eq!(
+            targets.iter().map(|t| t.format).collect::<Vec<_>>(),
+            vec![
+                gfx::Format::Rg11b10Ufloat,
+                gfx::Format::Rgb10a2Unorm,
+                gfx::Format::Rgba8Srgb,
+                gfx::Format::Rgba8,
+                gfx::Format::Rgba8,
+            ]
+        );
+        assert!(targets.iter().all(|t| t.blend == gfx::Blend::Replace));
+        assert_eq!(depth.unwrap().compare, gfx::DepthCompare::Equal);
+        assert!(!depth.unwrap().write);
+
+        // 2. TiledLighting PSO uses Blend::AdditiveRgb on primary SceneColor format.
+        let light_key = index
+            .post_key("tiled_lighting", gfx::Format::Rg11b10Ufloat, false)
+            .unwrap();
+        assert_eq!(light_key.blend, gfx::Blend::AdditiveRgb);
+        let light_pipe = cache
+            .get_or_create(&device, shaders, light_key, &empty)
+            .unwrap();
+        let (light_targets, light_depth) = device.pipeline_targets_and_depth(&light_pipe.raw).unwrap();
+        assert_eq!(light_targets.len(), 1);
+        assert_eq!(light_targets[0].format, gfx::Format::Rg11b10Ufloat);
+        assert_eq!(light_targets[0].blend, gfx::Blend::AdditiveRgb);
+        assert!(light_depth.is_none());
+
+        // 3. Shadow PSO enables calibrated DepthBias (constant=2, slope_scale=2.0).
+        let shadow_key = index.shadow(false, false).unwrap();
+        let shadow_pipe = cache
+            .get_or_create(&device, shaders, shadow_key, &empty)
+            .unwrap();
+        let (_, shadow_depth) = device.pipeline_targets_and_depth(&shadow_pipe.raw).unwrap();
+        assert_eq!(
+            shadow_depth.unwrap().bias,
+            gfx::DepthBias {
+                constant: 2,
+                slope_scale: 2.0,
+                clamp: 0.0,
+            }
+        );
+
+        // 4. Scheme 2A mathematical encoding round-trip checks (matching gbuffer.wesl):
+        //    - 10-bit octahedral normal error < 0.25 degrees across hemisphere & lower octants
+        //    - Duff 2017 orthonormal basis + 8-bit tangent angle error < 1.5 degrees
+        //    - GBufferA A2 and GBufferC A8 bitfield exact round-trip across all values
+        let oct_wrap = |p: [f32; 2]| -> [f32; 2] {
+            [
+                (1.0 - p[1].abs()) * if p[0] >= 0.0 { 1.0 } else { -1.0 },
+                (1.0 - p[0].abs()) * if p[1] >= 0.0 { 1.0 } else { -1.0 },
+            ]
+        };
+        let oct_pack_10 = |n: Vec3| -> [u32; 2] {
+            let sum = (n.x.abs() + n.y.abs() + n.z.abs()).max(1e-8);
+            let mut p = [n.x / sum, n.y / sum];
+            if n.z < 0.0 {
+                p = oct_wrap(p);
+            }
+            [
+                ((p[0].clamp(-1.0, 1.0) * 0.5 + 0.5) * 1023.0).round() as u32,
+                ((p[1].clamp(-1.0, 1.0) * 0.5 + 0.5) * 1023.0).round() as u32,
+            ]
+        };
+        let oct_unpack_10 = |q: [u32; 2]| -> Vec3 {
+            let mut p = [q[0] as f32 / 1023.0 * 2.0 - 1.0, q[1] as f32 / 1023.0 * 2.0 - 1.0];
+            let z = 1.0 - p[0].abs() - p[1].abs();
+            if z < 0.0 {
+                p = oct_wrap(p);
+            }
+            Vec3::new(p[0], p[1], z).normalize()
+        };
+        let basis = |n: Vec3| -> (Vec3, Vec3) {
+            let s = if n.z >= 0.0 { 1.0 } else { -1.0 };
+            let a = -1.0 / (s + n.z);
+            let b = n.x * n.y * a;
+            let t = Vec3::new(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+            let bt = Vec3::new(b, s + n.y * n.y * a, -n.y);
+            (t, bt)
+        };
+        let mut max_normal_deg = 0.0_f32;
+        let mut max_tangent_deg = 0.0_f32;
+        for iz in -4..=4 {
+            for iy in -4..=4 {
+                for ix in -4..=4 {
+                    if ix == 0 && iy == 0 && iz == 0 {
+                        continue;
+                    }
+                    let n = Vec3::new(ix as f32, iy as f32, iz as f32).normalize();
+                    let decoded_n = oct_unpack_10(oct_pack_10(n));
+                    let deg = n.dot(decoded_n).clamp(-1.0, 1.0).acos().to_degrees();
+                    max_normal_deg = max_normal_deg.max(deg);
+
+                    let (t_true, b_true) = basis(n);
+                    let (t_q, b_q) = basis(decoded_n);
+                    for k in 0..8 {
+                        let ang = k as f32 * std::f32::consts::TAU / 8.0 + 0.13;
+                        let tangent = (t_true * ang.cos() + b_true * ang.sin()).normalize();
+                        // Encode relative to quantized normal's Duff basis (matching gbuffer.wesl).
+                        let enc = (tangent.dot(b_q).atan2(tangent.dot(t_q))
+                            / std::f32::consts::TAU)
+                            .rem_euclid(1.0);
+                        let q8 = (enc * 255.0).round() as u32;
+                        let dec_ang = (q8 as f32 / 255.0) * std::f32::consts::TAU;
+                        let dec_t = (t_q * dec_ang.cos() + b_q * dec_ang.sin()).normalize();
+                        let t_deg = tangent.dot(dec_t).clamp(-1.0, 1.0).acos().to_degrees();
+                        max_tangent_deg = max_tangent_deg.max(t_deg);
+                    }
+                }
+            }
+        }
+        assert!(
+            max_normal_deg < 0.25,
+            "10-bit oct normal max error {max_normal_deg:.4} deg exceeds 0.25 deg budget"
+        );
+        assert!(
+            max_tangent_deg < 1.5,
+            "8-bit tangent angle max error {max_tangent_deg:.4} deg exceeds 1.5 deg budget"
+        );
+
+        for shading_model in 0..=6u32 {
+            for mirror_or_field in 0..=4u32 {
+                for selective in [false, true] {
+                    let packed = (shading_model & 15)
+                        | ((mirror_or_field & 7) << 4)
+                        | if selective { 128 } else { 0 };
+                    let unorm = packed as f32 / 255.0;
+                    let unpacked = (unorm * 255.0).round() as u32;
+                    assert_eq!(unpacked & 15, shading_model);
+                    assert_eq!((unpacked >> 4) & 7, mirror_or_field);
+                    assert_eq!((unpacked & 128) != 0, selective);
+                }
+            }
+        }
+        for receive_shadow in [false, true] {
+            for has_bake in [false, true] {
+                let packed = u32::from(receive_shadow) | (u32::from(has_bake) << 1);
+                let unorm = packed as f32 / 3.0;
+                let unpacked = (unorm * 3.0).round() as u32;
+                assert_eq!((unpacked & 1) != 0, receive_shadow);
+                assert_eq!((unpacked & 2) != 0, has_bake);
+            }
+        }
     }
 }

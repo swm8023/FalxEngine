@@ -53,6 +53,7 @@ pub(crate) fn build_view_pass_resources(
     captures: &planar::Captures,
     clip_depth: bool,
     animation_seconds: f32,
+    scene_color_format: gfx::Format,
 ) -> Result<(ViewPassResources, Vec<([f32; 4], [f32; 4])>)> {
     let (sky_view, irr_view, pre_view, pre_max_mip, brdf_view, ibl_sampler, has_ibl) =
         if let Some(ibl_h) = pass.environment.ibl
@@ -149,9 +150,13 @@ pub(crate) fn build_view_pass_resources(
     let make_sky = |resources: &mut DrawResources,
                     vp: Mat4,
                     cam_eye: Vec3,
-                    exposure: f32|
+                    exposure: f32,
+                    color_format: gfx::Format|
      -> Result<Option<SkyDraw>> {
-        let Some(sk) = shader_index.skybox().filter(|k| pipelines.contains_key(k)) else {
+        let Some(sk) = shader_index
+            .skybox(color_format)
+            .filter(|k| pipelines.contains_key(k))
+        else {
             return Ok(None);
         };
         let mut sky_bytes = Vec::with_capacity(112);
@@ -203,7 +208,13 @@ pub(crate) fn build_view_pass_resources(
     } else {
         pass.exposure
     };
-    let primary_sky = make_sky(resources, view_proj, eye, primary_exposure)?;
+    let primary_sky = make_sky(
+        resources,
+        view_proj,
+        eye,
+        primary_exposure,
+        scene_color_format,
+    )?;
 
     let mut planar_views = Vec::with_capacity(captures.views.len());
     let mut planar_receivers = Vec::with_capacity(captures.views.len());
@@ -248,7 +259,7 @@ pub(crate) fn build_view_pass_resources(
         } else {
             (None, None, pv.view_proj, pv.eye)
         };
-        let sky = make_sky(resources, sky_vp, sky_eye, 1.0)?;
+        let sky = make_sky(resources, sky_vp, sky_eye, 1.0, super::super::SCENE_COLOR)?;
         planar_views.push(PlanarCaptureResources {
             near_view_buf,
             near_depth_buf,
@@ -258,13 +269,14 @@ pub(crate) fn build_view_pass_resources(
         });
     }
 
-    let forward_group0_pipe = shader_index.forward(
+    let mut forward_group0_pipe = shader_index.forward(
         builtin_uids::lit_shader(),
         false,
         AlphaMode::Opaque,
         false,
         false,
     )?;
+    forward_group0_pipe.color = Some(scene_color_format);
 
     Ok((
         ViewPassResources {

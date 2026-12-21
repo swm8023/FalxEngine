@@ -273,43 +273,104 @@ fn pausing_a_feature_invalidates_only_its_own_history() {
 // Minimal reflected subset. Real shader layouts are verified by falx-shader-build.
 fn deferred_library() -> ShaderLibrary {
     let mut lib = storage_shader_library();
+    let mk_b = |group: u32, binding: u32, name: &str, kind: BindingKind| Binding {
+        group,
+        binding,
+        name: name.into(),
+        kind,
+        stages: vec![Stage::Fragment],
+        fields: Vec::new(),
+        minimum_size: None,
+    };
     for mut geometry in lib.variants[..2].to_vec() {
         geometry.pass = "deferred".into();
         geometry.role = geometry.pass.clone();
         geometry.depth_write = false;
         geometry.bindings.retain(|b| match b.group {
-            0 => matches!(b.name.as_str(), "view" | "ibl_sampler"),
+            0 => matches!(
+                b.name.as_str(),
+                "view" | "brdf_lut" | "ibl_sampler" | "screen_ao"
+            ),
             2 => b.name != "planar_color",
             _ => true,
         });
-        lib.variants.push(geometry.clone());
-        geometry.pass = "deferred_layered".into();
-        geometry.role = geometry.pass.clone();
         lib.variants.push(geometry);
     }
     let mut program = lib.variants[0].clone();
     program.values.clear();
     program.depth_write = false;
-    program.bindings.truncate(1);
     program.pass = "tiled_lighting".into();
     program.role = program.pass.clone();
-    lib.variants.push(program.clone());
-    program.pass = "tiled_lighting_layered".into();
-    program.role = program.pass.clone();
+    program.bindings = vec![
+        mk_b(0, 0, "view", BindingKind::Uniform),
+        mk_b(0, 1, "shadow_map", BindingKind::DepthTexture2D),
+        mk_b(0, 2, "shadow_sampler", BindingKind::ComparisonSampler),
+        mk_b(0, 3, "irradiance_map", BindingKind::TextureCube),
+        mk_b(0, 4, "prefilter_map", BindingKind::TextureCube),
+        mk_b(0, 5, "brdf_lut", BindingKind::Texture2D),
+        mk_b(0, 6, "ibl_sampler", BindingKind::Sampler),
+        mk_b(0, 7, "screen_ao", BindingKind::Texture2D),
+        mk_b(0, 8, "reflection_depth", BindingKind::DepthTexture2D),
+        mk_b(0, 9, "reflection_velocity", BindingKind::Texture2D),
+        mk_b(0, 10, "reflection_history", BindingKind::Texture2D),
+        mk_b(0, 11, "light_tiles", BindingKind::Storage { read_only: true }),
+        mk_b(0, 12, "inverse_vp", BindingKind::Uniform),
+        mk_b(0, 13, "gb_a", BindingKind::Texture2D),
+        mk_b(0, 14, "gb_b", BindingKind::Texture2D),
+        mk_b(0, 15, "gb_c", BindingKind::Texture2D),
+        mk_b(0, 16, "gb_d", BindingKind::Texture2D),
+        mk_b(0, 17, "planar_receivers", BindingKind::Uniform),
+        mk_b(0, 18, "plane0", BindingKind::Texture2D),
+        mk_b(0, 19, "plane1", BindingKind::Texture2D),
+        mk_b(0, 20, "plane2", BindingKind::Texture2D),
+        mk_b(0, 21, "plane3", BindingKind::Texture2D),
+    ];
     lib.variants.push(program.clone());
     program.shader = "engine/light_tiles.shader.toml".into();
     program.pass = "build_light_tiles".into();
     program.role = program.pass.clone();
     program.stages.truncate(1);
     program.stages[0].kind = Stage::Compute;
-    program.bindings[0].stages = vec![Stage::Compute];
+    program.bindings = vec![Binding {
+        group: 0,
+        binding: 0,
+        name: "view".into(),
+        kind: BindingKind::Uniform,
+        stages: vec![Stage::Compute],
+        fields: Vec::new(),
+        minimum_size: None,
+    }];
     lib.variants.push(program);
     lib
+}
+
+fn pass_attachment_load_op(graph: &RgDebugSnapshot, pass: &str, resource: &str) -> u8 {
+    graph
+        .accesses
+        .iter()
+        .find(|a| {
+            a.is_attachment
+                && graph.passes[a.pass_id as usize].name == pass
+                && graph.resources[a.resource_id as usize].name == resource
+        })
+        .unwrap_or_else(|| panic!("missing attachment {resource} on pass {pass}"))
+        .load_op
+}
+
+fn resource_format<'a>(graph: &'a RgDebugSnapshot, name: &str) -> &'a str {
+    graph
+        .resources
+        .iter()
+        .find(|r| r.name == name)
+        .unwrap_or_else(|| panic!("missing resource {name}"))
+        .format
+        .as_str()
 }
 
 #[test]
 fn deferred_without_post_keeps_velocity_and_shares_the_grid_with_glass() {
     use crate::fileloader::cooked::{LightData, LightKind};
+    use crate::fileloader::pbr::{MapInfo, MapSlot, PbrFeatures};
     use crate::render::pbr::PbrLight;
     use crate::rhi::gpu::Device;
     let lib = deferred_library();
@@ -350,17 +411,40 @@ fn deferred_without_post_keeps_velocity_and_shares_the_grid_with_glass() {
     assert!(!has(&graph, "LightTiles"));
     assert!(!has(&graph, "ForwardOpaque"));
     assert!(!samples(&graph, "GBuffer", "Velocity"));
-    let writes = |name: &str| {
-        graph
-            .accesses
+    fn writes<'a>(g: &'a RgDebugSnapshot, name: &str) -> Vec<&'a str> {
+        g.accesses
             .iter()
-            .filter(|a| a.is_attachment && graph.passes[a.pass_id as usize].name == name)
-            .map(|a| graph.resources[a.resource_id as usize].name.as_str())
-            .collect::<Vec<_>>()
-    };
-    assert!(writes("PrePassVelocity").contains(&"Velocity"));
-    assert!(!writes("GBuffer").contains(&"Velocity"));
-    assert_eq!(writes("GBuffer").len(), 5);
+            .filter(|a| a.is_attachment && g.passes[a.pass_id as usize].name == name)
+            .map(|a| g.resources[a.resource_id as usize].name.as_str())
+            .collect()
+    }
+    assert!(writes(&graph, "PrePassVelocity").contains(&"Velocity"));
+    assert!(!writes(&graph, "GBuffer").contains(&"Velocity"));
+    // 5 color targets (SceneColor + GBufferA/B/C/D) + 1 read-only depth (SceneDepth) = 6 attachments.
+    assert_eq!(writes(&graph, "GBuffer").len(), 6);
+    assert_eq!(resource_format(&graph, "SceneColor"), "Rg11b10Ufloat");
+    assert_eq!(resource_format(&graph, "GBufferA"), "Rgb10a2Unorm");
+    assert_eq!(resource_format(&graph, "GBufferB"), "Rgba8Srgb");
+    assert_eq!(resource_format(&graph, "GBufferC"), "Rgba8");
+    assert_eq!(resource_format(&graph, "GBufferD"), "Rgba8");
+    // Pure GBuffer total size = 16 B/px (4 x 4 B/px at 128x128).
+    let gbuffer_bytes: u64 = ["GBufferA", "GBufferB", "GBufferC", "GBufferD"]
+        .into_iter()
+        .map(|n| graph.resources.iter().find(|r| r.name == n).unwrap().size_bytes)
+        .sum();
+    assert_eq!(gbuffer_bytes, 128 * 128 * 16);
+    // LoadOps: SceneColor=Clear(2), GBufferA=DontCare(3), GBufferB=DontCare(3), GBufferC=Clear(2), GBufferD=DontCare(3).
+    assert_eq!(pass_attachment_load_op(&graph, "GBuffer", "SceneColor"), 2);
+    assert_eq!(pass_attachment_load_op(&graph, "GBuffer", "GBufferA"), 3);
+    assert_eq!(pass_attachment_load_op(&graph, "GBuffer", "GBufferB"), 3);
+    assert_eq!(pass_attachment_load_op(&graph, "GBuffer", "GBufferC"), 2);
+    assert_eq!(pass_attachment_load_op(&graph, "GBuffer", "GBufferD"), 3);
+    // TiledLighting accumulates additively onto BasePass SceneColor (LoadOp::Load = 1).
+    assert_eq!(pass_attachment_load_op(&graph, "TiledLighting", "SceneColor"), 1);
+    for gb in ["GBufferA", "GBufferB", "GBufferC", "GBufferD"] {
+        assert!(samples(&graph, "TiledLighting", gb), "TiledLighting must sample {gb}");
+    }
+
     pass.lights.push(PbrLight {
         model: Mat4::from_translation([0.0, 2.5, 0.0].into()),
         data: LightData {
@@ -382,44 +466,301 @@ fn deferred_without_post_keeps_velocity_and_shares_the_grid_with_glass() {
     assert!(samples(&graph, "TiledLighting", "LightTiles"));
     assert!(samples(&graph, "Transparent", "LightTiles"));
     assert!(!samples(&graph, "GBuffer", "LightTiles"));
-    let mut layered = MaterialAsset::default_pbr();
-    layered.pbr = Some(Box::new(crate::fileloader::pbr::PbrFeatures {
+
+    // Single-model PBR materials (Anisotropy, ClearCoat with CoatNormal map, Cloth/Sheen, Foliage, Iridescence)
+    // ALL fit in Scheme 2A's fixed 4-RT GBuffer on baseline WebGPU limits without triggering ForwardOpaqueExtras!
+    let mut aniso = MaterialAsset::default_pbr();
+    aniso.pbr = Some(Box::new(PbrFeatures {
         anisotropy: 0.75,
         ..Default::default()
     }));
-    let material = pass.assets.upsert_material(
-        AssetUid::deterministic("falx.test", "/mat/layered"),
-        Arc::new(layered),
+    let mut clearcoat_mapped = MaterialAsset::default_pbr();
+    clearcoat_mapped.clearcoat = 1.0;
+    clearcoat_mapped.coat_roughness = 0.15;
+    let mut coat_pbr = PbrFeatures::default();
+    coat_pbr.maps.insert(
+        MapSlot::CoatNormal,
+        MapInfo {
+            texture: Some(AssetUid::deterministic("falx.test", "/tex/coat_n")),
+            ..Default::default()
+        },
+    );
+    clearcoat_mapped.pbr = Some(Box::new(coat_pbr));
+    let mut cloth = MaterialAsset::default_pbr();
+    cloth.pbr = Some(Box::new(PbrFeatures {
+        sheen_color: [0.8, 0.3, 0.4],
+        sheen_roughness: 0.4,
+        ..Default::default()
+    }));
+    let mut iridescence = MaterialAsset::default_pbr();
+    iridescence.pbr = Some(Box::new(PbrFeatures {
+        iridescence: 0.9,
+        ..Default::default()
+    }));
+    for (idx, (tag, mat)) in [
+        ("/mat/aniso", aniso),
+        ("/mat/coat_mapped", clearcoat_mapped),
+        ("/mat/cloth", cloth),
+        ("/mat/iridescence", iridescence),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let h = pass
+            .assets
+            .upsert_material(AssetUid::deterministic("falx.test", tag), Arc::new(mat));
+        mutate_objects(&mut pass, |objects| {
+            let mut extra = objects[0].clone();
+            extra.object_key = 40 + idx as u64;
+            extra.materials = vec![Some(h)];
+            objects.push(extra);
+        });
+    }
+    let graph = capture(&mut renderer, &mut device, &pass, 3);
+    assert!(has(&graph, "GBuffer"));
+    assert!(
+        !has(&graph, "ForwardOpaqueExtras"),
+        "single-model PBR features must all stay in fixed 4-RT GBuffer on baseline WebGPU"
+    );
+
+    // Mutually exclusive multi-lobe material (ClearCoat + Cloth Sheen) falls back per-draw to ForwardOpaqueExtras.
+    let mut multi_lobe = MaterialAsset::default_pbr();
+    multi_lobe.clearcoat = 0.9;
+    multi_lobe.pbr = Some(Box::new(PbrFeatures {
+        sheen_color: [0.9, 0.5, 0.2],
+        sheen_roughness: 0.5,
+        ..Default::default()
+    }));
+    let multi_h = pass.assets.upsert_material(
+        AssetUid::deterministic("falx.test", "/mat/multi_lobe"),
+        Arc::new(multi_lobe),
     );
     mutate_objects(&mut pass, |objects| {
         let mut extra = objects[0].clone();
-        extra.object_key = 42;
-        extra.materials = vec![Some(material)];
+        extra.object_key = 99;
+        extra.materials = vec![Some(multi_h)];
         objects.push(extra);
     });
-    let graph = capture(&mut renderer, &mut device, &pass, 3);
+    let graph = capture(&mut renderer, &mut device, &pass, 4);
     assert!(has(&graph, "GBuffer"));
+    assert!(has(&graph, "ForwardOpaqueExtras"));
     assert!(samples(&graph, "ForwardOpaqueExtras", "LightTiles"));
-    let mut caps = device.capabilities();
-    caps.max_color_attachment_bytes_per_sample = 48;
-    caps.max_sampled_textures_per_shader_stage = 18;
-    let mut wide_device = FakeDevice::new(caps);
-    let graph = capture(&mut renderer, &mut wide_device, &pass, 4);
-    assert!(!has(&graph, "ForwardOpaqueExtras"));
-    assert!(samples(&graph, "TiledLighting", "SpecularSheen"));
-    assert!(samples(&graph, "TiledLighting", "CoatFiber"));
+
+    // Frustum-culling the multi-lobe object automatically culls ForwardOpaqueExtras again.
     mutate_objects(&mut pass, |objects| {
         objects.last_mut().unwrap().world_center = [1e6; 3];
     });
-    let graph = capture(&mut renderer, &mut wide_device, &pass, 5);
-    assert!(!samples(&graph, "TiledLighting", "CoatFiber"));
-    caps.max_color_attachments = 3;
+    let graph = capture(&mut renderer, &mut device, &pass, 5);
+    assert!(has(&graph, "GBuffer"));
+    assert!(!has(&graph, "ForwardOpaqueExtras"));
+
+    // Device with fewer than 5 color attachments degrades cleanly to TiledForward.
+    let mut caps = device.capabilities();
+    caps.max_color_attachments = 4;
     let graph = capture(&mut renderer, &mut FakeDevice::new(caps), &pass, 6);
     assert!(!has(&graph, "GBuffer"));
     assert!(samples(&graph, "ForwardOpaque", "LightTiles"));
+
     renderer.set_lighting_path(LightingPath::Forward);
     let graph = capture(&mut renderer, &mut device, &pass, 7);
     assert!(has(&graph, "ForwardOpaque"));
     assert!(!has(&graph, "PrePassVelocity"));
     assert!(!has(&graph, "LightTiles"));
+}
+
+#[test]
+fn primary_scene_color_falls_back_to_rgba16float_and_planar_keeps_rgba16float() {
+    use crate::rhi::gpu::Device;
+
+    let lib = deferred_library();
+    let mut pass = make_test_pass(1, 21, false, false);
+    pass.camera.eye = [0.0, 0.0, 3.0];
+    pass.camera.look_at = [0.0; 3];
+    mutate_objects(&mut pass, |objs| {
+        objs[0].reflection_plane = Some([0.0, 0.0, 1.0, -0.5]);
+    });
+
+    // 1. Adapter WITH RG11B10UFLOAT_RENDERABLE: primary SceneColor = Rg11b10Ufloat, PlanarColor_0 = Rgba16Float.
+    let mut dev_r11 = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+    let frame = Frame {
+        number: 1,
+        pbr_passes: vec![pass.clone()],
+    };
+    assert!(renderer.draw(&mut dev_r11, PbrShaders::web(&lib), &frame).unwrap());
+    dev_r11.validate_last_submission_bind_groups().unwrap();
+    let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    assert_eq!(resource_format(&snap, "SceneColor"), "Rg11b10Ufloat");
+    assert_eq!(resource_format(&snap, "PlanarColor_0"), "Rgba16Float");
+    assert_eq!(resource_format(&snap, "PlanarGBufferA_0"), "Rgb10a2Unorm");
+    assert_eq!(resource_format(&snap, "PlanarGBufferB_0"), "Rgba8Srgb");
+    assert_eq!(resource_format(&snap, "PlanarGBufferC_0"), "Rgba8");
+    assert_eq!(resource_format(&snap, "PlanarGBufferD_0"), "Rgba8");
+    assert_eq!(pass_attachment_load_op(&snap, "PlanarGBuffer_0", "PlanarColor_0"), 2);
+    assert_eq!(pass_attachment_load_op(&snap, "PlanarGBuffer_0", "PlanarGBufferA_0"), 3);
+    assert_eq!(pass_attachment_load_op(&snap, "PlanarGBuffer_0", "PlanarGBufferC_0"), 2);
+    assert_eq!(pass_attachment_load_op(&snap, "PlanarLighting_0", "PlanarColor_0"), 1);
+
+    // 2. Adapter WITHOUT RG11B10UFLOAT_RENDERABLE: primary SceneColor transparently falls back to Rgba16Float.
+    let mut caps = dev_r11.capabilities();
+    caps.rg11b10ufloat_renderable = false;
+    let mut dev_f16 = FakeDevice::new(caps);
+    let mut renderer2 = PbrRenderer::default();
+    renderer2.set_rg_capture_mode(RgCaptureMode::Live);
+    assert!(renderer2.draw(&mut dev_f16, PbrShaders::web(&lib), &frame).unwrap());
+    dev_f16.validate_last_submission_bind_groups().unwrap();
+    let snap2 = RgDebugSnapshot::decode_binary(renderer2.last_rg_snapshot().unwrap()).unwrap();
+    assert_eq!(resource_format(&snap2, "SceneColor"), "Rgba16Float");
+    assert_eq!(resource_format(&snap2, "GBufferA"), "Rgb10a2Unorm");
+    assert_eq!(resource_format(&snap2, "GBufferB"), "Rgba8Srgb");
+    assert_eq!(resource_format(&snap2, "GBufferC"), "Rgba8");
+    assert_eq!(resource_format(&snap2, "GBufferD"), "Rgba8");
+}
+
+#[test]
+fn deferred_handles_over_32768_persistent_slots_without_downgrading() {
+    use crate::render::scene_draw::ObjectUniformData;
+
+    let lib = deferred_library();
+    let pass = make_test_pass(1, 22, false, false);
+    let mut device = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+
+    // Seed persistent object storage with 33_000 slots (> legacy 15-bit 32768 INDEX_LIMIT).
+    let storage = renderer.object_storages.entry(pass.view_key).or_default();
+    storage.begin_frame();
+    let dummy = ObjectUniformData {
+        model: Mat4::IDENTITY,
+        normal_to_world: Mat4::IDENTITY,
+        lightmap_uv: [0.0; 4],
+        lighting: [0.0; 4],
+        previous_model: Mat4::IDENTITY,
+        flags: [0.0; 4],
+        planar_receiver_plane: [0.0; 4],
+        planar_receiver_transform: [0.0; 4],
+    };
+    for i in 0..33_000u64 {
+        storage.upsert((10_000 + i, None), &dummy);
+    }
+    assert!(storage.allocated_slot_count() >= 33_000);
+
+    let frame = Frame {
+        number: 1,
+        pbr_passes: vec![pass],
+    };
+    assert!(renderer.draw(&mut device, PbrShaders::web(&lib), &frame).unwrap());
+    device.validate_last_submission_bind_groups().unwrap();
+    let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    assert!(
+        snap.passes.iter().any(|p| p.name == "GBuffer" && p.exec_order.is_some()),
+        ">32768 persistent slots must stay on LightingPath::Deferred without downgrading"
+    );
+    assert!(snap.passes.iter().any(|p| p.name == "TiledLighting" && p.exec_order.is_some()));
+    assert!(!snap.passes.iter().any(|p| p.name == "ForwardOpaque" && p.exec_order.is_some()));
+}
+
+#[test]
+fn custom_deferred_shader_shares_gbuffer_and_non_deferred_routes_to_extras() {
+    let mut lib = deferred_library();
+    let custom_def_uid = AssetUid::deterministic("falx.shader", "/assets/shaders/custom_def");
+    let custom_fwd_uid = AssetUid::deterministic("falx.shader", "/assets/shaders/custom_fwd");
+    lib.shader_uids.insert(
+        custom_def_uid.to_canonical(),
+        "assets/shaders/custom_def.shader.toml".into(),
+    );
+    lib.shader_uids.insert(
+        custom_fwd_uid.to_canonical(),
+        "assets/shaders/custom_fwd.shader.toml".into(),
+    );
+
+    // Custom shader WITH [passes.deferred]: should join GBuffer alongside built-in lit.
+    let mut custom_def = lib
+        .variants
+        .iter()
+        .find(|v| v.role == "deferred" && v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(false)))
+        .unwrap()
+        .clone();
+    custom_def.shader = "assets/shaders/custom_def.shader.toml".into();
+    custom_def.values.clear();
+    lib.variants.push(custom_def);
+
+    // Custom shader WITHOUT [passes.deferred], WITH [passes.forward] + [passes.velocity]:
+    // should route per-draw to ForwardOpaqueExtras while lit + custom_def run in GBuffer.
+    let mut custom_fwd = lib
+        .variants
+        .iter()
+        .find(|v| v.role == "forward_opaque" && v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(false)))
+        .unwrap()
+        .clone();
+    custom_fwd.shader = "assets/shaders/custom_fwd.shader.toml".into();
+    custom_fwd.values.clear();
+    lib.variants.push(custom_fwd);
+    let mut custom_vel = lib
+        .variants
+        .iter()
+        .find(|v| v.role == "velocity_opaque")
+        .unwrap()
+        .clone();
+    custom_vel.shader = "assets/shaders/custom_fwd.shader.toml".into();
+    lib.variants.push(custom_vel);
+
+    let mut pass = make_test_pass(1, 23, false, false);
+    let mut def_mat = MaterialAsset::default_pbr();
+    def_mat.shader = custom_def_uid;
+    let def_h = pass
+        .assets
+        .upsert_material(AssetUid::deterministic("falx.test", "/mat/custom_def"), Arc::new(def_mat));
+    let mut fwd_mat = MaterialAsset::default_pbr();
+    fwd_mat.shader = custom_fwd_uid;
+    let fwd_h = pass
+        .assets
+        .upsert_material(AssetUid::deterministic("falx.test", "/mat/custom_fwd"), Arc::new(fwd_mat));
+
+    mutate_objects(&mut pass, |objs| {
+        let mut o_def = objs[0].clone();
+        o_def.object_key = 50;
+        o_def.materials = vec![Some(def_h)];
+        let mut o_fwd = objs[0].clone();
+        o_fwd.object_key = 51;
+        o_fwd.materials = vec![Some(fwd_h)];
+        objs.push(o_def);
+        objs.push(o_fwd);
+    });
+
+    let mut device = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+    let frame = Frame {
+        number: 1,
+        pbr_passes: vec![pass],
+    };
+    assert!(renderer.draw(&mut device, PbrShaders::web(&lib), &frame).unwrap());
+    device.validate_last_submission_bind_groups().unwrap();
+
+    let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+    assert!(snap.passes.iter().any(|p| p.name == "GBuffer" && p.exec_order.is_some()));
+    assert!(snap.passes.iter().any(|p| p.name == "TiledLighting" && p.exec_order.is_some()));
+    assert!(snap.passes.iter().any(|p| p.name == "ForwardOpaqueExtras" && p.exec_order.is_some()));
+
+    let cmds = device.last_submission_commands();
+    let gb_cmds = find_pass_commands(&cmds, "GBuffer");
+    let gb_draws = gb_cmds
+        .iter()
+        .filter(|c| matches!(c, gpu::RenderCommand::DrawIndexed(_, _, _)))
+        .count();
+    let gb_g0_binds = gb_cmds
+        .iter()
+        .filter(|c| matches!(c, gpu::RenderCommand::Binding(0, _, _)))
+        .count();
+    assert_eq!(gb_draws, 2, "GBuffer must draw both built-in lit and custom [passes.deferred] shader");
+    assert_eq!(gb_g0_binds, 1, "built-in lit and custom deferred shader must share 1 Canonical @group(0) bind");
+
+    let extras_cmds = find_pass_commands(&cmds, "ForwardOpaqueExtras");
+    let extras_draws = extras_cmds
+        .iter()
+        .filter(|c| matches!(c, gpu::RenderCommand::DrawIndexed(_, _, _)))
+        .count();
+    assert_eq!(extras_draws, 1, "non-deferred custom shader must route to ForwardOpaqueExtras");
 }
