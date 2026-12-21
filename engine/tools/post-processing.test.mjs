@@ -173,6 +173,11 @@ test("WebGPU post-processing pixel responses", { timeout: 90000 }, async (t) => 
       near(sky[2], 0);
       near(sky[3], 0);
     });
+    await t.test("post_ao rotates sample phase across frames only when TAA is enabled", () => {
+      const { taaOffDiff, taaOnDiff } = result.aoTemporal;
+      near(taaOffDiff, 0, 1e-5);
+      assert.ok(taaOnDiff > 0.005, "TAA-enabled post_ao should vary across frames: " + taaOnDiff);
+    });
     await t.test("transmission preserves linear radiance and encodes remaining depth", () => {
       const [hdr, remaining] = result.snapshot;
       near(hdr, 6.25);
@@ -414,6 +419,31 @@ async function measure({ code, passes }) {
     zeroStrength: await runBent(leftWallDepth, 34, 16, 0),
     sky: await runBent(depth(1.0), 32, 16, 1),
   };
+  const sampleAoGrid = async (frame, taaEnabled) => {
+    const tex = draw("ao", null, {
+      ...orthoBase,
+      ao: [1, 0.5, 1],
+      time: [0.016, frame, 1, 0.9],
+      options: [0, 0, 0, taaEnabled ? 1 : 0],
+    }, { depth_tex: leftWallDepth }, width, height);
+    const at = await read(tex);
+    const vals = [];
+    for (let y = 14; y <= 18; ++y) {
+      for (let x = 33; x <= 37; ++x) {
+        vals.push(at(x, y, 0), at(x, y, 2), at(x, y, 3));
+      }
+    }
+    return vals;
+  };
+  const gridDiff = (a, b) => a.reduce((sum, v, i) => sum + Math.abs(v - b[i]), 0) / a.length;
+  const aoOffF1 = await sampleAoGrid(1, false);
+  const aoOffF2 = await sampleAoGrid(2, false);
+  const aoOnF1 = await sampleAoGrid(1, true);
+  const aoOnF2 = await sampleAoGrid(2, true);
+  out.aoTemporal = {
+    taaOffDiff: gridDiff(aoOffF1, aoOffF2),
+    taaOnDiff: gridDiff(aoOnF1, aoOnF2),
+  };
 
   const snapshot = await read(draw("snapshot", image(6.25), {}, { depth_tex: depth(0.999) }));
   out.snapshot = [snapshot(), snapshot(0, 0, 3)];
@@ -518,6 +548,20 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
       assert.ok(r.planarBlocked > r.planarOpen * 0.85,
         `planar reflection should not be darkened by blocked bent normal: ${r.planarBlocked} vs ${r.planarOpen}`);
     });
+    await t.test("grazing glossy surface with mild unbent AO avoids directional SO blackout", () => {
+      assert.ok(r.grazingOpen > 0.05, "grazing open IBL should be visible: " + r.grazingOpen);
+      assert.ok(r.grazingMildOccluded > r.grazingOpen * 0.65,
+        `grazing glossy mild AO=0.88 should not black out: ${r.grazingMildOccluded} vs ${r.grazingOpen}`);
+    });
+    await t.test("soft_shadow clamps receiver-plane slope to avoid leaking through thin grazing occluders", () => {
+      assert.ok(r.sunLit > 0.5, "unoccluded grazing sun should illuminate receiver: " + r.sunLit);
+      assert.ok(r.sunShadowed < 0.02,
+        `grazing receiver behind solid 9cm wall should stay shadowed without slope leak: ${r.sunShadowed} (lit=${r.sunLit})`);
+    });
+    await t.test("rectangle light behind receiver geometric plane does not leak specular reflection", () => {
+      assert.ok(r.rectBehind < 1e-3,
+        `rect light strictly behind geometric plane should be occluded: ${r.rectBehind}`);
+    });
   } finally {
     await browser.close();
   }
@@ -598,14 +642,14 @@ async function measureLitSpecularOcclusion({ code, variant }) {
     queue.writeTexture({ texture: tex }, data, { bytesPerRow: 8, rowsPerImage: 1 }, [1, 1, 6]);
     return tex;
   };
-  const depthTex = () => {
+  const depthTex = (clearDepth = 1, dim = 1) => {
     const tex = device.createTexture({
-      size: [1, 1], format: "depth32float",
+      size: [dim, dim], format: "depth32float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
     });
     const enc = device.createCommandEncoder();
     enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
-      view: tex.createView(), depthLoadOp: "clear", depthClearValue: 1, depthStoreOp: "store",
+      view: tex.createView(), depthLoadOp: "clear", depthClearValue: clearDepth, depthStoreOp: "store",
     } }).end();
     queue.submit([enc.finish()]);
     return tex;
@@ -828,6 +872,47 @@ async function measureLitSpecularOcclusion({ code, variant }) {
   const planarOpen = await renderCenter({ material: planarMat, object: planarObj, textures: { screen_ao: aoOpen, planar_color: planarTex } });
   const planarBlocked = await renderCenter({ material: planarMat, object: planarObj, textures: { screen_ao: aoBlocked, planar_color: planarTex } });
 
+  // Grazing glossy bevel (12 deg elevation, roughness 0.14) with mild unbent AO = 0.88.
+  const shallowEye = [-0.97815, 0, 0.20791, 0];
+  const grazingMat = { roughness: 0.14 };
+  const aoFull = tex2d([1.0, 0, 0, 1], size, size);
+  const aoMild = tex2d([0.88, 0, 0, 1], size, size);
+  const grazingOpen = await renderCenter({ view: { eye: shallowEye }, material: grazingMat, textures: { screen_ao: aoFull } });
+  const grazingMildOccluded = await renderCenter({ view: { eye: shallowEye }, material: grazingMat, textures: { screen_ao: aoMild } });
+
+  // Grazing directional sunlight against a solid 9cm blocker (depth 0.4985 vs receiver 0.50 in 59.5m ortho).
+  const shadowDim = 512;
+  const wallShadow = depthTex(0.4985, shadowDim);
+  const openShadow = depthTex(0.95, shadowDim);
+  // Column-major ortho shadow VP matching [-12,12] lateral and [0.5,60] depth for light_dir=(0.96825,0,0.25).
+  // x_view = 0.25*x - 0.96825*z, y_view = y, z_view = 0.96825*x + 0.25*z - 30.25 => receiver (0,0,0) maps to ndc=(0,0,0.5).
+  const grazingShadowVp = [
+    0.25 / 12, 0, -0.96825 / 59.5, 0,
+    0, 1 / 12, 0, 0,
+    -0.96825 / 12, 0, -0.25 / 59.5, 0,
+    0, 0, 0.5, 1,
+  ];
+  const sunView = {
+    shadow_view_projection: grazingShadowVp,
+    eye: [0, 0, 1, 0],
+    light_direction: [0.96825, 0, 0.25, 0.05],
+    light_color: [10, 10, 10, 0],
+    shadow_params: [0, 1, 0.00026, 1 / shadowDim],
+    env_params: [0, 1, 0, 0],
+  };
+  const matteWhite = { base_color: [1, 1, 1, 1], roughness: 0.8 };
+  const sunLit = await renderCenter({ view: sunView, material: matteWhite, textures: { shadow_map: openShadow } });
+  const sunShadowed = await renderCenter({ view: sunView, material: matteWhite, textures: { shadow_map: wallShadow } });
+
+  // Unshadowed rectangle light strictly behind the z=0 receiver plane (z in [-0.5, -0.1]).
+  const rectBehindView = {
+    shadow_params: [1, 0, 0, 0],
+    env_params: [0, 1, 0, 0],
+    lights: [0.6, 0, -0.3, 3, -1, 0, 0, 10, 20, 20, 20, 0, 0, 0, 0.05, 1],
+    areas: [0, 0.2, 0, 0.2],
+  };
+  const rectBehind = await renderCenter({ view: rectBehindView, material: { roughness: 0.5 }, textures: { screen_ao: aoFull } });
+
   const error = await device.popErrorScope();
   device.destroy();
   if (error) throw Error(error.message);
@@ -835,6 +920,7 @@ async function measureLitSpecularOcclusion({ code, variant }) {
     iblOpen, iblBlocked, coatOpen, coatBlocked, sheenOpen, sheenBlocked,
     rectOpen, rectBlocked, punctualOpen, punctualBlocked, shadowedOpen, shadowedBlocked,
     fallbackOpen, fallbackMatOccluded, fallbackHorizonOccluded, planarOpen, planarBlocked,
+    grazingOpen, grazingMildOccluded, sunLit, sunShadowed, rectBehind,
   };
 }
 
