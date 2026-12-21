@@ -103,6 +103,11 @@ public struct GeometryView {
     jitter: vec4<f32>,
 };
 
+// Shared by the clipped depth prepass and forward captures that cannot reuse depth.
+public fn outside_planar_clip(plane: vec4<f32>, world: vec3<f32>) -> bool {
+    return dot(plane, vec4<f32>(world, 1.0)) < 0.0004;
+}
+
 public fn transform_world_position(obj: Object, position: vec3<f32>) -> vec4<f32> {
     return obj.model * vec4<f32>(position, 1.0);
 }

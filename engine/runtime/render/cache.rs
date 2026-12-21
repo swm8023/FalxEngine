@@ -694,7 +694,7 @@ impl GpuResourceCache {
     }
 
     /// Resolves and caches the shared cross-frame `@group(1)` Storage Cutout BindGroup
-    /// (`shadow_mask`, `pre_depth_mask`, `velocity_mask`).
+    /// for masked shadow, regular and planar depth, and velocity draws.
     pub fn material_storage_cutout_group(
         &mut self,
         device: &dyn gpu::Device,
@@ -1277,7 +1277,7 @@ fn material_flags(asset: &MaterialAsset) -> u32 {
     if asset.double_sided {
         flags |= 1 << 7;
     }
-    // The clipped reflection depth pass covers opaque and cutout materials.
+    // Preserve the mask bit for legacy and custom shaders. Built-ins select a static variant.
     if asset.alpha_mode == AlphaMode::Mask {
         flags |= 1 << 8;
     }

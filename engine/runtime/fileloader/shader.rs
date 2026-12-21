@@ -55,6 +55,44 @@ pub enum CanonicalPassKind {
     PrePass,
 }
 
+/// Depth-producing passes specialize Alpha Test by entry point. This also keeps
+/// masked resources out of the WebGPU opaque interface before specialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepthRoles {
+    pub opaque: &'static str,
+    pub mask: &'static str,
+}
+
+impl DepthRoles {
+    pub const SHADOW: Self = Self {
+        opaque: "shadow_depth",
+        mask: "shadow_mask",
+    };
+    pub const PRE_DEPTH: Self = Self {
+        opaque: "pre_depth_opaque",
+        mask: "pre_depth_mask",
+    };
+    pub const PLANAR: Self = Self {
+        opaque: "pre_depth_planar_opaque",
+        mask: "pre_depth_planar_mask",
+    };
+    pub const VELOCITY: Self = Self {
+        opaque: "velocity_opaque",
+        mask: "velocity_mask",
+    };
+
+    pub fn select(self, alpha_test: bool) -> &'static str {
+        if alpha_test { self.mask } else { self.opaque }
+    }
+
+    pub fn classify(role: &str) -> Option<(Self, bool)> {
+        [Self::SHADOW, Self::PRE_DEPTH, Self::PLANAR, Self::VELOCITY]
+            .into_iter()
+            .find(|pair| pair.opaque == role || pair.mask == role)
+            .map(|pair| (pair, role == pair.mask))
+    }
+}
+
 /// Material binding protocol detected from a geometry shader variant's reflected `@group(1)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MaterialAbi {
@@ -374,15 +412,16 @@ impl CanonicalPassKind {
 }
 
 pub fn canonical_pass_kind(role: &str, bindings: &[Binding]) -> Option<CanonicalPassKind> {
+    if let Some((pair, _)) = DepthRoles::classify(role) {
+        return Some(if pair == DepthRoles::SHADOW {
+            CanonicalPassKind::Shadow
+        } else {
+            CanonicalPassKind::PrePass
+        });
+    }
     match role {
         "forward_opaque" => Some(CanonicalPassKind::Forward),
-        "shadow_depth" | "shadow_mask" => Some(CanonicalPassKind::Shadow),
-        "pre_depth"
-        | "pre_depth_opaque"
-        | "pre_depth_mask"
-        | "velocity"
-        | "velocity_opaque"
-        | "velocity_mask" => Some(CanonicalPassKind::PrePass),
+        "pre_depth" | "velocity" => Some(CanonicalPassKind::PrePass),
         _ => {
             // Support PassTag::Custom geometry shaders whose @group(2) binds objects/object
             // and whose @group(0) bindings are a strict subset of a canonical pass family.

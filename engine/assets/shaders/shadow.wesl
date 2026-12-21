@@ -26,7 +26,6 @@ fn vertex_main(
 struct MaskedVertex {
     @invariant @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) world_position: vec3<f32>,
     @location(2) alpha: f32,
     @location(3) @interpolate(flat) material_index: u32,
 };
@@ -52,7 +51,6 @@ fn vertex_cutout(
             uv1,
             extra,
         ),
-        world.xyz,
         color.a,
         m,
     );
@@ -62,24 +60,11 @@ fn vertex_cutout(
 fn cutout(input: MaskedVertex) {
     let duv_dx = dpdx(input.uv);
     let duv_dy = dpdy(input.uv);
-    // A reflected camera prefills depth with the same plane test as Lit.
-    if (dot(shadow.clip_plane, vec4<f32>(input.world_position, 1.0)) < 0.0004) {
-        discard;
-    }
     let m = input.material_index;
-    if ((materials[m].texture_flags & 256u) != 0u) {
-        if (material_alpha_below_cutoff_grad(
-            materials[m].base_color.a,
-            materials[m].alpha_cutoff,
-            materials[m].map_uv[1].w,
-            albedo,
-            linear_sampler,
-            input.uv,
-            duv_dx,
-            duv_dy,
-            input.alpha,
-        )) {
-            discard;
-        }
+    if (material_alpha_below_cutoff_grad(
+        materials[m].base_color.a, materials[m].alpha_cutoff, materials[m].map_uv[1].w,
+        albedo, linear_sampler, input.uv, duv_dx, duv_dy, input.alpha,
+    )) {
+        discard;
     }
 }

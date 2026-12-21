@@ -10,8 +10,8 @@ use super::{DEPTH, PbrShaders, SCENE_COLOR, SHADOW_DEPTH, StageProgram, VERTEX_S
 use crate::fileloader::{
     cooked::AlphaMode,
     shader::{
-        Binding, BindingKind, CanonicalPassKind, EffectiveBinding, MaterialAbi, ObjectAbi,
-        ShaderLibrary, ShaderVariant, Stage, VariantValue, detect_geometry_abi,
+        Binding, BindingKind, CanonicalPassKind, DepthRoles, EffectiveBinding, MaterialAbi,
+        ObjectAbi, ShaderLibrary, ShaderVariant, Stage, VariantValue, detect_geometry_abi,
         effective_layout_groups,
     },
     uid::AssetUid,
@@ -26,6 +26,7 @@ use std::ops::Index;
 struct ForwardVariantEntry {
     variant: usize,
     use_alpha_mask: Option<bool>,
+    planar_clip: Option<bool>,
     use_base_color_texture: Option<bool>,
 }
 
@@ -89,18 +90,15 @@ impl ShaderIndex {
             }
 
             if v.role == "forward_opaque" {
-                let use_alpha_mask = match v.values.get("USE_ALPHA_MASK") {
-                    Some(VariantValue::Bool(b)) => Some(*b),
-                    _ => None,
-                };
-                let use_base_color_texture = match v.values.get("USE_BASE_COLOR_TEXTURE") {
+                let flag = |name: &str| match v.values.get(name) {
                     Some(VariantValue::Bool(b)) => Some(*b),
                     _ => None,
                 };
                 rec.forward_variants.push(ForwardVariantEntry {
                     variant: v_idx,
-                    use_alpha_mask,
-                    use_base_color_texture,
+                    use_alpha_mask: flag("USE_ALPHA_MASK"),
+                    planar_clip: flag("USE_PLANAR_CLIP"),
+                    use_base_color_texture: flag("USE_BASE_COLOR_TEXTURE"),
                 });
             } else if v.role == "skybox" && idx.skybox_variant.is_none() {
                 idx.skybox_variant = Some(v_idx);
@@ -162,31 +160,23 @@ impl ShaderIndex {
         shader_id: usize,
         use_base_color_texture: bool,
         use_alpha_mask: bool,
+        planar_clip: bool,
     ) -> Option<usize> {
         let variants = &self.shaders.get(shader_id)?.forward_variants;
-        if variants.is_empty() {
-            return None;
-        }
-        variants
+        // Legacy libraries had only one discard switch for both features.
+        let matches_mask = |v: &ForwardVariantEntry| {
+            let mask = use_alpha_mask || (planar_clip && v.planar_clip.is_none());
+            v.use_alpha_mask.unwrap_or(false) == mask
+        };
+        let matches_texture = |v: &ForwardVariantEntry| {
+            v.use_base_color_texture
+                .is_none_or(|b| b == use_base_color_texture)
+        };
+        let candidates = variants
             .iter()
-            .find(|v| {
-                v.use_base_color_texture
-                    .is_none_or(|b| b == use_base_color_texture)
-                    && (v.use_alpha_mask == Some(use_alpha_mask)
-                        || (!use_alpha_mask && v.use_alpha_mask.is_none()))
-            })
-            .or_else(|| {
-                variants.iter().find(|v| {
-                    v.use_base_color_texture
-                        .is_none_or(|b| b == use_base_color_texture)
-                })
-            })
-            .or_else(|| {
-                variants
-                    .iter()
-                    .find(|v| v.use_alpha_mask == Some(use_alpha_mask))
-            })
-            .or_else(|| variants.first())
+            .filter(|v| v.planar_clip.is_none_or(|b| b == planar_clip));
+        candidates
+            .min_by_key(|v| (!matches_texture(v), !matches_mask(v)))
             .map(|v| v.variant)
     }
 
@@ -208,20 +198,16 @@ impl ShaderIndex {
         use_base_color_texture: bool,
         alpha: AlphaMode,
         double_sided: bool,
-        force_alpha_mask_variant: bool,
+        planar_clip: bool,
     ) -> Result<PipelineKey> {
-        let use_alpha_mask = alpha == AlphaMode::Mask || force_alpha_mask_variant;
+        let use_alpha_mask = alpha == AlphaMode::Mask;
+        let pick =
+            |id| self.pick_forward_in(id, use_base_color_texture, use_alpha_mask, planar_clip);
         let requested = self.uid_to_shader.get(&shader_uid).copied();
         let variant = requested
-            .and_then(|id| self.pick_forward_in(id, use_base_color_texture, use_alpha_mask))
-            .or_else(|| {
-                self.builtin_lit_shader
-                    .and_then(|id| self.pick_forward_in(id, use_base_color_texture, use_alpha_mask))
-            })
-            .or_else(|| {
-                (0..self.shaders.len())
-                    .find_map(|id| self.pick_forward_in(id, use_base_color_texture, use_alpha_mask))
-            })
+            .and_then(pick)
+            .or_else(|| self.builtin_lit_shader.and_then(pick))
+            .or_else(|| (0..self.shaders.len()).find_map(pick))
             .ok_or_else(|| Error("shader library missing forward_opaque variant".into()))?;
         Ok(PipelineKey {
             variant,
@@ -239,7 +225,7 @@ impl ShaderIndex {
     }
 
     pub fn shadow(&self, mask: bool, both: bool) -> Option<PipelineKey> {
-        let role = if mask { "shadow_mask" } else { "shadow_depth" };
+        let role = DepthRoles::SHADOW.select(mask);
         let variant = self
             .find_role_for_shader(self.builtin_shadow_shader, role)
             .or_else(|| self.global_role_variants.get(role).copied())?;
@@ -306,24 +292,27 @@ impl ShaderIndex {
         let variant = match role {
             "pre_depth" => self
                 .builtin_role_variants
-                .get("pre_depth_opaque")
+                .get(DepthRoles::PRE_DEPTH.opaque)
                 .or_else(|| self.builtin_role_variants.get("pre_depth"))
                 .copied(),
             "velocity" => self
                 .builtin_role_variants
-                .get("velocity_opaque")
+                .get(DepthRoles::VELOCITY.opaque)
                 .or_else(|| self.builtin_role_variants.get("velocity"))
                 .copied(),
             _ => self.builtin_role_variants.get(role).copied(),
         }
         .ok_or_else(|| Error(format!("missing built-in pass {role}")))?;
 
-        let is_depth_only = matches!(role, "pre_depth" | "pre_depth_opaque" | "pre_depth_mask");
-        let has_depth = is_depth_only
+        let depth_role = DepthRoles::classify(role);
+        let is_depth_only = role == "pre_depth"
             || matches!(
-                role,
-                "velocity" | "velocity_opaque" | "velocity_mask" | "post_exterior"
+                depth_role,
+                Some((DepthRoles::PRE_DEPTH | DepthRoles::PLANAR, _))
             );
+        let has_depth = is_depth_only
+            || matches!(depth_role, Some((DepthRoles::VELOCITY, _)))
+            || matches!(role, "velocity" | "post_exterior");
         Ok(PipelineKey {
             variant,
             color: (!is_depth_only).then_some(format),
@@ -345,6 +334,14 @@ impl ShaderIndex {
         self.post_key(role, SCENE_COLOR, false)
     }
 
+    /// Both clipped variants must exist before a capture can reuse its prepass.
+    /// Older libraries fall back to clipping in Forward.
+    pub fn planar_depth_key(&self) -> Option<PipelineKey> {
+        self.builtin_role_variants.get(DepthRoles::PLANAR.mask)?;
+        self.post_key(DepthRoles::PLANAR.opaque, SCENE_COLOR, false)
+            .ok()
+    }
+
     /// Returns true if `shader_uid` explicitly declares a custom pass matching `role`
     /// (including split `pre_depth_opaque`/`pre_depth_mask` and `velocity_opaque`/`velocity_mask`).
     pub fn has_custom_pass(&self, shader_uid: AssetUid, role: &str) -> bool {
@@ -355,17 +352,12 @@ impl ShaderIndex {
         if rec.role_variants.contains_key(role) {
             return true;
         }
-        match role {
-            "pre_depth" => {
-                rec.role_variants.contains_key("pre_depth_opaque")
-                    || rec.role_variants.contains_key("pre_depth_mask")
-            }
-            "velocity" => {
-                rec.role_variants.contains_key("velocity_opaque")
-                    || rec.role_variants.contains_key("velocity_mask")
-            }
-            _ => false,
-        }
+        let roles = match role {
+            "pre_depth" => DepthRoles::PRE_DEPTH,
+            "velocity" => DepthRoles::VELOCITY,
+            _ => return false,
+        };
+        rec.role_variants.contains_key(roles.opaque) || rec.role_variants.contains_key(roles.mask)
     }
 
     /// Unity-style O(1) PassTag routing: resolves `pass_tag` on `shader_uid` first, falling back to
@@ -382,7 +374,7 @@ impl ShaderIndex {
         reuse_depth: bool,
         color_format: Option<gfx::Format>,
         depth_format: Option<gfx::Format>,
-        force_alpha_mask_variant: bool,
+        planar_clip: bool,
     ) -> Result<Option<PipelineKey>> {
         let requested = self.uid_to_shader.get(&shader_uid).copied();
 
@@ -393,7 +385,7 @@ impl ShaderIndex {
                     use_base_color_texture,
                     alpha,
                     double_sided,
-                    force_alpha_mask_variant,
+                    planar_clip,
                 )?;
                 key.reuse_depth = reuse_depth && key.blend == gfx::Blend::Replace;
                 if let Some(fmt) = color_format {
@@ -404,13 +396,9 @@ impl ShaderIndex {
                 }
                 Ok(Some(key))
             }
-            PassTag::ShadowDepth | PassTag::ShadowMask | PassTag::PlanarDepth => {
-                let role = match pass_tag {
-                    PassTag::ShadowMask | PassTag::PlanarDepth => "shadow_mask",
-                    PassTag::ShadowDepth if alpha == AlphaMode::Mask => "shadow_mask",
-                    PassTag::ShadowDepth => "shadow_depth",
-                    _ => unreachable!(),
-                };
+            PassTag::ShadowDepth | PassTag::ShadowMask => {
+                let role = DepthRoles::SHADOW
+                    .select(pass_tag == PassTag::ShadowMask || alpha == AlphaMode::Mask);
                 let variant = self
                     .find_role_for_shader(requested, role)
                     .or_else(|| self.find_role_for_shader(self.builtin_shadow_shader, role))
@@ -425,23 +413,25 @@ impl ShaderIndex {
                     reuse_depth: false,
                 }))
             }
-            PassTag::PreDepth | PassTag::Velocity => {
-                let (split_role, legacy_role) = match (pass_tag, alpha == AlphaMode::Mask) {
-                    (PassTag::PreDepth, false) => ("pre_depth_opaque", "pre_depth"),
-                    (PassTag::PreDepth, true) => ("pre_depth_mask", "pre_depth"),
-                    (PassTag::Velocity, false) => ("velocity_opaque", "velocity"),
-                    (PassTag::Velocity, true) => ("velocity_mask", "velocity"),
+            PassTag::PreDepth | PassTag::PlanarDepth | PassTag::Velocity => {
+                let (roles, legacy_role) = match pass_tag {
+                    PassTag::PreDepth => (DepthRoles::PRE_DEPTH, Some("pre_depth")),
+                    PassTag::PlanarDepth => (DepthRoles::PLANAR, None),
+                    PassTag::Velocity => (DepthRoles::VELOCITY, Some("velocity")),
                     _ => unreachable!(),
                 };
-                let variant = self
-                    .find_role_for_shader(requested, split_role)
-                    .or_else(|| self.find_role_for_shader(requested, legacy_role))
-                    .or_else(|| self.find_role_for_shader(self.builtin_velocity_shader, split_role))
-                    .or_else(|| {
-                        self.find_role_for_shader(self.builtin_velocity_shader, legacy_role)
+                let split_role = roles.select(alpha == AlphaMode::Mask);
+                let pick = |id| {
+                    self.find_role_for_shader(id, split_role).or_else(|| {
+                        legacy_role.and_then(|role| self.find_role_for_shader(id, role))
                     })
+                };
+                let variant = pick(requested)
+                    .or_else(|| pick(self.builtin_velocity_shader))
                     .or_else(|| self.global_role_variants.get(split_role).copied())
-                    .or_else(|| self.global_role_variants.get(legacy_role).copied());
+                    .or_else(|| {
+                        legacy_role.and_then(|role| self.global_role_variants.get(role).copied())
+                    });
                 let color = if pass_tag == PassTag::Velocity {
                     Some(color_format.unwrap_or(SCENE_COLOR))
                 } else {
@@ -481,7 +471,7 @@ impl ShaderIndex {
 }
 
 /// Complete data-driven graphics pipeline cache key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PipelineKey {
     pub variant: usize,
     pub color: Option<gfx::Format>,
@@ -595,10 +585,15 @@ impl PipelineCache {
         keys: impl IntoIterator<Item = PipelineKey>,
         empty_layout: &gpu::BindGroupLayout,
     ) -> Result<()> {
-        for key in keys {
-            if !self.pipelines.contains_key(&key) {
-                let _ = self.get_or_create(device, shaders, key, empty_layout)?;
-            }
+        // Creation order assigns PSO sort IDs. HashSet iteration can otherwise
+        // reorder equal-depth draws when a new shader variant is introduced.
+        let mut missing: Vec<_> = keys
+            .into_iter()
+            .filter(|key| !self.pipelines.contains_key(key))
+            .collect();
+        missing.sort_unstable();
+        for key in missing {
+            self.get_or_create(device, shaders, key, empty_layout)?;
         }
         Ok(())
     }
@@ -731,10 +726,7 @@ impl PipelineCache {
 
         let mut vb_layout = Vec::with_capacity(2);
         if is_geometry {
-            let pos_only = matches!(
-                variant.role.as_str(),
-                "shadow_depth" | "pre_depth_opaque" | "velocity_opaque"
-            );
+            let pos_only = matches!(DepthRoles::classify(&variant.role), Some((_, false)));
             vb_layout.push(gpu::VertexBufferLayout {
                 stride: VERTEX_STRIDE,
                 step_mode: gpu::VertexStepMode::Vertex,
@@ -759,18 +751,15 @@ impl PipelineCache {
             .collect();
 
         let depth = key.depth.map(|format| match variant.role.as_str() {
-            "shadow_depth"
-            | "shadow_mask"
-            | "velocity"
-            | "velocity_opaque"
-            | "velocity_mask"
-            | "pre_depth"
-            | "pre_depth_opaque"
-            | "pre_depth_mask" => gfx::DepthState {
-                format,
-                write: true,
-                compare: gfx::DepthCompare::LessEqual,
-            },
+            role if DepthRoles::classify(role).is_some()
+                || matches!(role, "velocity" | "pre_depth") =>
+            {
+                gfx::DepthState {
+                    format,
+                    write: true,
+                    compare: gfx::DepthCompare::LessEqual,
+                }
+            }
             "skybox" | "post_exterior" => gfx::DepthState {
                 format,
                 write: false,
@@ -876,19 +865,7 @@ fn validate_geometry_binding_groups(
     variant: &ShaderVariant,
     pass_kind: Option<CanonicalPassKind>,
 ) -> Result<()> {
-    let is_named_geometry = matches!(
-        variant.role.as_str(),
-        "forward_opaque"
-            | "shadow_depth"
-            | "shadow_mask"
-            | "pre_depth"
-            | "pre_depth_opaque"
-            | "pre_depth_mask"
-            | "velocity"
-            | "velocity_opaque"
-            | "velocity_mask"
-    );
-    if (!is_named_geometry && pass_kind.is_none()) || variant.bindings.is_empty() {
+    if pass_kind.is_none() || variant.bindings.is_empty() {
         return Ok(());
     }
     const FORBIDDEN_GROUP0: &[&str] = &[

@@ -1697,6 +1697,8 @@ mod tests {
         for role in [
             "pre_depth_opaque",
             "pre_depth_mask",
+            "pre_depth_planar_opaque",
+            "pre_depth_planar_mask",
             "velocity_opaque",
             "velocity_mask",
             "post_ao",

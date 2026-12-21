@@ -1,10 +1,11 @@
 import package::pbr_lighting::{map_coord, wrap_coord, map_filter_grad, sample_map_grad, direct_ggx, fresnel_schlick_roughness, schlick_weight, unit_vector};
 import package::scene_common::{
-    PunctualLight, View, Object, Material,
+    PunctualLight, View, Object, Material, outside_planar_clip,
     transform_world_position, transform_world_normal, transform_world_tangent, lightmap_uv_coord,
 };
 
 override USE_ALPHA_MASK: bool = false;
+override USE_PLANAR_CLIP: bool = false;
 
 struct VertexOutput {
     @invariant @builtin(position) clip_position: vec4<f32>,
@@ -827,8 +828,8 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     cur_mat_idx = input.draw_ids.y;
 
     let capture = view.planar_transform.x < 0.;
-    if (USE_ALPHA_MASK) {
-        if (capture && dot(view.planar_plane, vec4<f32>(input.world_position,1.)) < 0.0004) {
+    if (USE_PLANAR_CLIP) {
+        if (outside_planar_clip(view.planar_plane, input.world_position)) {
             discard;
         }
     }
@@ -854,7 +855,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         );
     }
     if (USE_ALPHA_MASK) {
-        if ((tex_flags & 256u) != 0u && base_rgba.a < materials[cur_mat_idx].alpha_cutoff) {
+        if (base_rgba.a < materials[cur_mat_idx].alpha_cutoff) {
             discard;
         }
     }
