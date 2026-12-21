@@ -355,7 +355,7 @@ impl RenderFeature for PlanarFeature {
         };
         let clip_depth = pass_data.clip_depth;
         let forward_pipe = pass_data.forward_group0_pipe;
-        let planar_depth_pipe = view.shader_index.shadow(true, false);
+        let planar_depth_pipe = view.shader_index.planar_depth_key();
         let ibl = pass_data.ibl.clone();
         let clear = view.pass.clear;
         let capture_resources: Vec<_> = pass_data.planar_views.clone();
@@ -421,7 +421,7 @@ impl RenderFeature for PlanarFeature {
                                     ctx.build_named_bind_group(
                                         |env| env.pipelines[&g0_pipe].group0(),
                                         |_res, _env, binder| {
-                                            binder.bind_external_buffer("shadow", buf);
+                                            binder.bind_external_buffer("geometry", buf);
                                             Ok(())
                                         },
                                     )

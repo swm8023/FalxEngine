@@ -25,10 +25,15 @@ source = "material"
 values = [false, true]
 default = false
 
+[variants.USE_PLANAR_CLIP]
+source = "render_pipeline"
+values = [false, true]
+default = false
+
 [passes.forward]
 role = "forward_opaque"
 vertex = "vertex_main"
 fragment = "fragment_main"
-variants = ["USE_ALPHA_MASK"]
+variants = ["USE_ALPHA_MASK", "USE_PLANAR_CLIP"]
 cull = "back"
 depth_write = true

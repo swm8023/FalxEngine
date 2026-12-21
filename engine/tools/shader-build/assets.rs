@@ -12,8 +12,8 @@ use crate::Result;
 use falx_runtime::fileloader::{
     assets::MaterialData,
     shader::{
-        Binding, BindingKind, ShaderDependency, ShaderLibrary, ShaderRequest, ShaderVariant, Stage,
-        VariantValue,
+        Binding, BindingKind, DepthRoles, ShaderDependency, ShaderLibrary, ShaderRequest,
+        ShaderVariant, Stage, VariantValue,
     },
 };
 use naga::ScalarKind;
@@ -299,17 +299,9 @@ pub fn build_assets(
                 };
                 if variant.role == "forward_opaque" {
                     validate_forward(&pass_path, &variant)?;
-                } else if matches!(
-                    variant.role.as_str(),
-                    "shadow_depth"
-                        | "shadow_mask"
-                        | "pre_depth"
-                        | "pre_depth_opaque"
-                        | "pre_depth_mask"
-                        | "velocity"
-                        | "velocity_opaque"
-                        | "velocity_mask"
-                ) {
+                } else if DepthRoles::classify(&variant.role).is_some()
+                    || matches!(variant.role.as_str(), "pre_depth" | "velocity")
+                {
                     validate_geometry_pass(&pass_path, &variant)?;
                 }
                 library.variants.push(variant);
@@ -326,12 +318,14 @@ fn validate_forward(path: &str, variant: &ShaderVariant) -> Result<()> {
     let error = |why| format!("{path}: ForwardPbr {why}");
     if variant.blend != "replace"
         || variant.values.iter().any(|(name, value)| {
-            !matches!(name.as_str(), "USE_BASE_COLOR_TEXTURE" | "USE_ALPHA_MASK")
-                || !matches!(value, VariantValue::Bool(_))
+            !matches!(
+                name.as_str(),
+                "USE_BASE_COLOR_TEXTURE" | "USE_ALPHA_MASK" | "USE_PLANAR_CLIP"
+            ) || !matches!(value, VariantValue::Bool(_))
         })
     {
         return Err(error(
-            "requires opaque blending and supports only USE_BASE_COLOR_TEXTURE / USE_ALPHA_MASK boolean variants",
+            "requires opaque blending and supports only USE_BASE_COLOR_TEXTURE / USE_ALPHA_MASK / USE_PLANAR_CLIP boolean variants",
         )
         .into());
     }
@@ -610,14 +604,13 @@ fn validate_forward_buffer_fields(
 }
 
 fn validate_geometry_pass(path: &str, variant: &ShaderVariant) -> Result<()> {
-    let disallow_group1 = matches!(
-        variant.role.as_str(),
-        "shadow_depth" | "pre_depth_opaque" | "velocity_opaque"
-    );
+    let depth_role = DepthRoles::classify(&variant.role);
+    let disallow_group1 = matches!(depth_role, Some((_, false)));
     let mut uses_storage = false;
     for binding in &variant.bindings {
         let expected_group = match binding.name.as_str() {
             "shadow" | "geometry" | "view" => 0,
+            "planar_geometry" if matches!(depth_role, Some((DepthRoles::PLANAR, _))) => 0,
             "surface" | "material" | "materials" | "albedo" | "base_color_texture"
             | "linear_sampler" | "base_color_sampler" => 1,
             "object" | "objects" | "instance" => 2,

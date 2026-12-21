@@ -238,14 +238,16 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
         ShaderTarget::Web,
     )
     .unwrap();
-    assert_eq!(library.variants.len(), 4);
+    assert_eq!(library.variants.len(), 6);
     assert_eq!(library.sources.len(), 2);
+    let primary = |masked| {
+        BTreeMap::from([
+            ("USE_ALPHA_MASK".into(), VariantValue::Bool(masked)),
+            ("USE_PLANAR_CLIP".into(), VariantValue::Bool(false)),
+        ])
+    };
     let variant = library
-        .find(
-            "lit.shader.toml",
-            "forward",
-            &BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(false))]),
-        )
+        .find("lit.shader.toml", "forward", &primary(false))
         .unwrap();
     assert_eq!(
         variant.stages[0]
@@ -312,10 +314,10 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
         );
     }
     assert!(variant.stages[0].constants.is_empty());
-    assert_eq!(
-        variant.stages[1].constants,
-        [("USE_ALPHA_MASK".into(), 0.0)]
-    );
+    assert_eq!(variant.stages[1].constants.len(), 2);
+    for name in ["USE_ALPHA_MASK", "USE_PLANAR_CLIP"] {
+        assert!(variant.stages[1].constants.contains(&(name.into(), 0.0)));
+    }
     assert!(
         variant
             .bindings
@@ -339,7 +341,7 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
             .unwrap()
             .variants
             .len(),
-        4
+        6
     );
 
     // Verify Early-Z guarantee in Vulkan SPIR-V: opaque has zero discard, mask has discard.
@@ -351,11 +353,7 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
     )
     .unwrap();
     let opaque_fs = &vk_lib
-        .find(
-            "lit.shader.toml",
-            "forward",
-            &BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(false))]),
-        )
+        .find("lit.shader.toml", "forward", &primary(false))
         .unwrap()
         .stages[1];
     let ShaderArtifact::Spirv(opaque_words) = &opaque_fs.artifact else {
@@ -363,14 +361,10 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
     };
     assert!(
         !spirv_has_discard(opaque_words),
-        "USE_ALPHA_MASK=false lit fragment shader must contain zero discard instructions for Early-Z"
+        "primary opaque lit fragment shader must contain zero discard instructions for Early-Z"
     );
     let mask_fs = &vk_lib
-        .find(
-            "lit.shader.toml",
-            "forward",
-            &BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(true))]),
-        )
+        .find("lit.shader.toml", "forward", &primary(true))
         .unwrap()
         .stages[1];
     let ShaderArtifact::Spirv(mask_words) = &mask_fs.artifact else {
@@ -378,7 +372,7 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
     };
     assert!(
         spirv_has_discard(mask_words),
-        "USE_ALPHA_MASK=true lit fragment shader must preserve discard for cutout/planar clip"
+        "USE_ALPHA_MASK=true lit fragment shader must preserve cutout discard"
     );
 }
 
@@ -457,8 +451,8 @@ fn native_builtins(target: ShaderTarget) {
         ShaderRequest::new("tone-map.shader.toml"),
     ];
     let library = build_assets(workspace_root(), &sources, &requests, target).unwrap();
-    // 2 lit (opaque + mask) + 2 shadow (depth + mask) + 4 velocity/pre-depth + 1 skybox + 2 tone-map = 11
-    assert_eq!(library.variants.len(), 11);
+    // 4 lit + 2 shadow + 6 velocity/pre-depth (including planar) + 1 skybox + 2 tone-map.
+    assert_eq!(library.variants.len(), 15);
     assert!(library.sources.is_empty());
     for stage in library.variants.iter().flat_map(|variant| &variant.stages) {
         assert!(stage.constants.is_empty());
@@ -562,6 +556,109 @@ fn post_processing_library(target: ShaderTarget) {
         assert_eq!(pass.stages.len(), 2);
         if let Some(params) = pass.bindings.iter().find(|b| b.name == "post") {
             assert_eq!(params.minimum_size, Some(720), "{role} uniform layout");
+        }
+    }
+}
+
+#[test]
+fn planar_depth_and_forward_select_clip_independently_of_alpha_test() {
+    use falx_runtime::{
+        fileloader::{
+            cooked::AlphaMode,
+            shader::{
+                CanonicalPassKind, MaterialAbi, ObjectAbi, detect_geometry_abi,
+                effective_layout_groups,
+            },
+            uid::AssetUid,
+        },
+        render::{features::ShaderIndex, scene_draw::PassTag},
+    };
+    let mut mask = ShaderRequest::new("engine/lit.shader.toml");
+    mask.material
+        .insert("USE_ALPHA_MASK".into(), VariantValue::Bool(true));
+    let requests = [
+        ShaderRequest::new("engine/lit.shader.toml"),
+        mask,
+        ShaderRequest::new("engine/shadow.shader.toml"),
+        ShaderRequest::new("engine/velocity.shader.toml"),
+    ];
+    let lib = build_assets(
+        workspace_root(),
+        &Sources::new(),
+        &requests,
+        ShaderTarget::Vulkan,
+    )
+    .unwrap();
+    let index = ShaderIndex::build(&lib);
+    let uid = AssetUid::deterministic("falx.test", "/missing/use_builtin");
+    for (alpha, masked) in [(AlphaMode::Opaque, false), (AlphaMode::Mask, true)] {
+        for (pass, family, clipped) in [
+            (PassTag::PlanarDepth, CanonicalPassKind::PrePass, true),
+            (PassTag::PreDepth, CanonicalPassKind::PrePass, false),
+            (PassTag::Velocity, CanonicalPassKind::PrePass, false),
+            (PassTag::ShadowDepth, CanonicalPassKind::Shadow, false),
+        ] {
+            let key = index
+                .resolve_pass(uid, pass, true, alpha, false, false, None, None, false)
+                .unwrap()
+                .unwrap();
+            let v = &lib.variants[key.variant];
+            let material = if masked {
+                MaterialAbi::StorageCutout
+            } else {
+                MaterialAbi::None
+            };
+            assert_eq!(
+                detect_geometry_abi(&v.role, &v.bindings),
+                (Some(family), material, ObjectAbi::StorageMinimal),
+                "{pass:?} {alpha:?}"
+            );
+            let layout = effective_layout_groups(&v.role, &v.bindings);
+            assert_eq!(layout[1].is_empty(), !masked);
+            if !masked {
+                assert_eq!(
+                    v.stages[0]
+                        .inputs
+                        .iter()
+                        .map(|i| i.location)
+                        .collect::<Vec<_>>(),
+                    [0, 7]
+                );
+            }
+            if clipped {
+                assert_eq!(v.shader, "engine/velocity.shader.toml");
+                assert_eq!(layout[0][0].name, "geometry");
+                assert_eq!(
+                    v.bindings
+                        .iter()
+                        .find(|b| b.group == 0)
+                        .unwrap()
+                        .minimum_size,
+                    Some(80)
+                );
+            }
+            let discarded = v.stages.iter().filter(|s| s.kind == Stage::Fragment).any(
+                |s| matches!(&s.artifact, ShaderArtifact::Spirv(words) if spirv_has_discard(words)),
+            );
+            assert_eq!(discarded, clipped || masked, "{pass:?} {alpha:?}");
+        }
+    }
+    for alpha in [
+        AlphaMode::Opaque,
+        AlphaMode::Mask,
+        AlphaMode::Blend,
+        AlphaMode::Additive,
+    ] {
+        let masked = alpha == AlphaMode::Mask;
+        for clip in [false, true] {
+            let key = index.forward(uid, true, alpha, false, clip).unwrap();
+            let v = &lib.variants[key.variant];
+            assert_eq!(v.values["USE_ALPHA_MASK"], VariantValue::Bool(masked));
+            assert_eq!(v.values["USE_PLANAR_CLIP"], VariantValue::Bool(clip));
+            let ShaderArtifact::Spirv(words) = &v.stages[1].artifact else {
+                panic!("expected SPIR-V")
+            };
+            assert_eq!(spirv_has_discard(words), masked || clip);
         }
     }
 }

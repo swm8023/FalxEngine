@@ -202,7 +202,7 @@ impl FrameRendererLists {
 
         let clip_depth = !custom_vertices
             && (pass.post_process.enabled() || !captures.surfaces.is_empty())
-            && shader_index.shadow(true, false).is_some();
+            && shader_index.planar_depth_key().is_some();
 
         // 4. Build FilterObjectMeta and ViewObjectRecord STRICTLY for the Stage 1 + Stage 2
         //    visible object union — frustum-culled objects perform zero submesh/light/lightmap work.
@@ -478,8 +478,7 @@ impl FrameRendererLists {
                 continue;
             };
             let primary_fwd = is_primary_forward(view, filter);
-            let force_alpha_mask_variant =
-                is_planar_capture_forward(view, filter) && !filter.reuse_depth;
+            let planar_clip = is_planar_capture_forward(view, filter) && !filter.reuse_depth;
 
             let mut list_pkeys = vec![None; matched.refs.len()];
             let mut first_g0_pipe: Option<PipelineKey> = None;
@@ -505,7 +504,7 @@ impl FrameRendererLists {
                     filter.reuse_depth,
                     filter.color_format,
                     filter.depth_format,
-                    force_alpha_mask_variant,
+                    planar_clip,
                 )?
                 else {
                     continue;

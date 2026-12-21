@@ -1671,10 +1671,15 @@ mod tests {
 
     #[test]
     fn planar_depth_warms_double_sided_opaque_even_when_lens_appears_later() {
-        let mut lib = test_shader_library();
-        // Add pre_depth + minimal post passes needed when post_process.bloom = true.
-        for role in ["post_bright", "post_down", "post_up", "post_color", "post_final"] {
-            let mut v = lib.variants[2].clone();
+        let mut lib = storage_shader_library();
+        // Minimal post passes needed when post_process.bloom = true.
+        for role in ["post_bright", "post_down", "post_up"] {
+            let mut v = lib
+                .variants
+                .iter()
+                .find(|v| v.role == "post_color")
+                .unwrap()
+                .clone();
             v.role = role.into();
             v.pass = role.into();
             v.bindings.clear();
@@ -1738,6 +1743,10 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+        assert_eq!(
+            lib.variants[ds_planar_depth_key.variant].role,
+            "pre_depth_planar_opaque"
+        );
         assert!(
             renderer.pipeline_cache.contains_key(&ds_planar_depth_key),
             "double-sided PlanarDepth PSO must be prewarmed even when the refractive lens appears later in pass.objects"
@@ -1889,6 +1898,8 @@ mod tests {
         for (role, has_frag, has_mat) in [
             ("pre_depth_opaque", false, false),
             ("pre_depth_mask", true, true),
+            ("pre_depth_planar_opaque", true, false),
+            ("pre_depth_planar_mask", true, true),
             ("velocity_opaque", true, false),
             ("velocity_mask", true, true),
         ] {
@@ -2436,6 +2447,115 @@ mod tests {
             .filter(|c| matches!(c, gpu::RenderCommand::DrawIndexed(_, _, _)))
             .count();
         assert_eq!(draw_count, 2, "both Storage and LegacyUniform draws must submit");
+    }
+
+    #[test]
+    fn cold_pipeline_sort_ids_are_independent_of_warmup_iteration_order() {
+        let lib = storage_shader_library();
+        let device = FakeDevice::default_wgpu_like();
+        let empty = gpu::Device::bind_group_layout(&device, &[]).unwrap();
+        let index = ShaderIndex::build(&lib);
+        let forward = |alpha, both| {
+            index
+                .forward(builtin_uids::lit_shader(), true, alpha, both, false)
+                .unwrap()
+        };
+        let keys = [
+            forward(AlphaMode::Opaque, false),
+            forward(AlphaMode::Opaque, true),
+            forward(AlphaMode::Mask, false),
+            index.planar_depth_key().unwrap(),
+        ];
+        let warm = |order| {
+            let mut cache = PipelineCache::new();
+            cache
+                .warm_keys(&device, PbrShaders::web(&lib), order, &empty)
+                .unwrap();
+            keys.map(|k| cache[&k].pso_sort_id)
+        };
+        let mut reversed = keys;
+        reversed.reverse();
+        assert_eq!(warm(keys), warm(reversed));
+    }
+
+    #[test]
+    fn planar_prepass_clips_without_shadow_shaders_and_falls_back_for_old_libraries() {
+        let mut pass = make_test_pass(1, 707, false, false);
+        pass.camera.eye = [0., 0., 3.];
+        pass.camera.look_at = [0.; 3];
+        let mut foliage = MaterialAsset::default_pbr();
+        foliage.alpha_mode = AlphaMode::Mask;
+        let uid = AssetUid::deterministic("falx.test", "/mat/planar_foliage");
+        let handle = pass.assets.upsert_material(uid, Arc::new(foliage));
+        mutate_objects(&mut pass, |objs| {
+            let mut masked = objs[0].clone();
+            masked.object_key = 304;
+            masked.model = Mat4::from_translation([0., 0., 1.].into());
+            masked.world_center = [0., 0., 1.];
+            masked.materials = vec![Some(handle)];
+            objs[0].reflection_plane = Some([0., 0., 1., -0.5]);
+            objs.push(masked);
+        });
+        let frame = Frame {
+            number: 1,
+            pbr_passes: vec![pass],
+        };
+        for clipped in [true, false] {
+            let mut lib = storage_shader_library();
+            let missing = if clipped {
+                "shadow_"
+            } else {
+                "pre_depth_planar_"
+            };
+            lib.variants.retain(|v| !v.role.starts_with(missing));
+            let index = ShaderIndex::build(&lib);
+            assert_eq!(index.planar_depth_key().is_some(), clipped);
+            let mut dev = FakeDevice::default_wgpu_like();
+            let mut renderer = PbrRenderer::default();
+            renderer
+                .draw(&mut dev, PbrShaders::web(&lib), &frame)
+                .unwrap();
+            dev.validate_last_submission_bind_groups().unwrap();
+            let commands = dev.last_submission_commands();
+            let depth = find_pass_commands(&commands, "PlanarDepth_0");
+            let color = find_pass_commands(&commands, "PlanarOpaque_0");
+            assert!(!color.is_empty());
+            if clipped {
+                let count = |slot| {
+                    depth
+                        .iter()
+                        .filter(|c| {
+                            matches!(
+                                c, gpu::RenderCommand::Binding(g, _, _) if *g == slot
+                            )
+                        })
+                        .count()
+                };
+                assert_eq!((count(0), count(1), count(2)), (1, 2, 1));
+                assert_eq!(
+                    depth
+                        .iter()
+                        .filter(|c| matches!(c, gpu::RenderCommand::DrawIndexed(_, _, _)))
+                        .count(),
+                    2
+                );
+            } else {
+                assert!(depth.is_empty());
+                let legacy = index
+                    .forward(
+                        builtin_uids::lit_shader(),
+                        false,
+                        AlphaMode::Opaque,
+                        false,
+                        true,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    lib.variants[legacy.variant].values["USE_ALPHA_MASK"],
+                    VariantValue::Bool(true)
+                );
+            }
+        }
     }
 
     #[test]

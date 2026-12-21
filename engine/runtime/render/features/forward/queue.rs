@@ -264,8 +264,15 @@ impl FrameQueue {
                 )));
             }
             if full && (mirrors || !view.lenses.is_empty()) {
+                let planar_depth = shader_index
+                    .planar_depth_key()
+                    .filter(|_| !view.custom_vertices && (pass.post_process.enabled() || mirrors));
+                if let Some(key) = planar_depth {
+                    keys.insert(key);
+                }
                 for summary in view.materials.values() {
-                    if !matches!(summary.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
+                    if planar_depth.is_some()
+                        && !matches!(summary.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
                         && let Some(clip) = shader_index.resolve_pass(
                             summary.shader_uid,
                             PassTag::PlanarDepth,
@@ -279,9 +286,13 @@ impl FrameQueue {
                         )?
                     {
                         keys.insert(clip);
+                        // Without post-processing a lens may outlive all visible mirrors
+                        // after culling. Only that case also needs the Forward fallback.
+                        if pass.post_process.enabled() || view.lenses.is_empty() {
+                            continue;
+                        }
                     }
-                    // Also warm planar capture clip-discard forward variant (`USE_ALPHA_MASK=true`)
-                    // for transparents and non-clip-depth planar opaque captures.
+                    // Transparent captures and captures without a prepass clip in Forward.
                     if let Some(planar_fwd) = shader_index.resolve_pass(
                         summary.shader_uid,
                         PassTag::Forward,

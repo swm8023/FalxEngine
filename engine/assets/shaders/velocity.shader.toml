@@ -27,3 +27,17 @@ vertex = "vertex_mask"
 fragment = "coverage_mask"
 cull = "back"
 depth_write = true
+
+[passes.pre-depth-planar-opaque]
+role = "pre_depth_planar_opaque"
+vertex = "vertex_planar_opaque"
+fragment = "coverage_planar_opaque"
+cull = "back"
+depth_write = true
+
+[passes.pre-depth-planar-mask]
+role = "pre_depth_planar_mask"
+vertex = "vertex_planar_mask"
+fragment = "coverage_planar_mask"
+cull = "back"
+depth_write = true
