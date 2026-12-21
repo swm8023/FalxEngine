@@ -48,7 +48,7 @@ public struct Object {
     lightmap_uv: vec4<f32>,
     lighting: vec4<f32>, // HDR scale, receive_shadow, excluded lights (low/high 16 bits)
     previous_model: mat4x4<f32>,
-    // x = valid previous transform, y = standard vertex path, z = alpha mask cutout, w = reserved
+    // x = valid previous transform, y = standard vertex path, z = reserved, w = planar texture index
     flags: vec4<f32>,
     planar_receiver_plane: vec4<f32>, // mirror plane or lens (center.xyz, focal_length)
     planar_receiver_transform: vec4<f32>, // x > 0 when planar receiver active (scale.xy, shift.zw)

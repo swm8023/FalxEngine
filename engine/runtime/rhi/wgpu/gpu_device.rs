@@ -746,6 +746,8 @@ impl gpu::Device for WgpuDevice {
             max_texture_size_3d: limits.max_texture_dimension_3d,
             max_bind_groups: limits.max_bind_groups,
             max_color_attachments: limits.max_color_attachments,
+            max_color_attachment_bytes_per_sample: limits.max_color_attachment_bytes_per_sample,
+            max_sampled_textures_per_shader_stage: limits.max_sampled_textures_per_shader_stage,
             min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment.max(1),
             compressed_bc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
             compressed_astc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),

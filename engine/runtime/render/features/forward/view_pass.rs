@@ -95,7 +95,7 @@ pub(crate) fn build_view_pass_resources(
                          plane: [f32; 4],
                          transform: [f32; 4]|
      -> Result<gfx::Buffer> {
-        let exposure = if post_plan.is_some() || is_capture {
+        let exposure = if pass.post_process.enabled() && post_plan.is_some() || is_capture {
             1.0
         } else {
             pass.exposure
@@ -198,7 +198,11 @@ pub(crate) fn build_view_pass_resources(
     };
 
     let primary_view_buf = make_view_buf(resources, view_proj, eye, false, [0.0; 4], [0.0; 4])?;
-    let primary_exposure = if post_plan.is_some() { 1.0 } else { pass.exposure };
+    let primary_exposure = if pass.post_process.enabled() && post_plan.is_some() {
+        1.0
+    } else {
+        pass.exposure
+    };
     let primary_sky = make_sky(resources, view_proj, eye, primary_exposure)?;
 
     let mut planar_views = Vec::with_capacity(captures.views.len());

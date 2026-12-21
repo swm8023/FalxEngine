@@ -333,7 +333,7 @@ pub fn allocate_planar_handles<'g, 'e>(
     color_handles
 }
 
-/// RenderFeature scheduling `PlanarDepth` / `PlanarOpaque` / `PlanarBackground` passes
+/// Schedules clipped depth, opaque shading, sky and transparent passes
 /// inside nested RenderGraph scopes via `RendererList` handles.
 pub struct PlanarFeature;
 
@@ -364,213 +364,343 @@ impl RenderFeature for PlanarFeature {
 
         let mut g = graph.scope("PlanarCaptures");
         for (idx, (pv, res_data)) in capture_views
-                .into_iter()
-                .zip(capture_resources.into_iter())
-                .enumerate()
+            .into_iter()
+            .zip(capture_resources.into_iter())
+            .enumerate()
+        {
+            let (Some(color), Some(depth_h), Some(near_cull)) =
+                (pv.color_handle, pv.depth_handle, pv.cull_view_id)
+            else {
+                continue;
+            };
+
+            if clip_depth
+                && let Some(depth_pipe) = planar_depth_pipe
+                && let Some(near_depth_buf) = res_data.near_depth_buf.clone()
             {
-                let (Some(color), Some(depth_h), Some(near_cull)) =
-                    (pv.color_handle, pv.depth_handle, pv.cull_view_id)
-                else {
-                    continue;
-                };
-
-                if clip_depth
-                    && let Some(depth_pipe) = planar_depth_pipe
-                    && let Some(near_depth_buf) = res_data.near_depth_buf.clone()
-                {
-                    let near_reg = view.create_renderer_list(
-                        &mut g,
-                        &format!("PlanarDepth_{idx}"),
-                        RendererListFilter::planar_depth(near_cull, pv.excluded),
-                    );
-                    let far_reg = pv
-                        .diverging_cull_view_id
-                        .zip(res_data.far_depth_buf.clone())
-                        .map(|(far_cull, far_buf)| {
-                            let reg = view.create_renderer_list(
-                                &mut g,
-                                &format!("PlanarDepthFar_{idx}"),
-                                RendererListFilter::planar_depth(far_cull, pv.excluded),
-                            );
-                            (reg.handle, far_buf)
-                        });
-
-                    let mut p = g.add_raster_pass(format!("PlanarDepth_{idx}"));
-                    crate::render::skinning::read_vertices(&mut p);
-                    p.use_depth_stencil(depth_h, AttachmentAccess::WriteClear(1.0));
-                    let near_tok =
-                        p.use_renderer_list(near_reg.handle, RendererListCullPolicy::KeepPassIfEmpty);
-                    let far_tok = far_reg.map(|(h, buf)| {
-                        (
-                            p.use_renderer_list(h, RendererListCullPolicy::KeepPassIfEmpty),
-                            buf,
-                        )
+                let near_reg = view.create_renderer_list(
+                    &mut g,
+                    &format!("PlanarDepth_{idx}"),
+                    RendererListFilter::planar_depth(near_cull, pv.excluded),
+                );
+                let far_reg = pv
+                    .diverging_cull_view_id
+                    .zip(res_data.far_depth_buf.clone())
+                    .map(|(far_cull, far_buf)| {
+                        let reg = view.create_renderer_list(
+                            &mut g,
+                            &format!("PlanarDepthFar_{idx}"),
+                            RendererListFilter::planar_depth(far_cull, pv.excluded),
+                        );
+                        (reg.handle, far_buf)
                     });
-                    p.execute(move |ctx| {
-                        for (buf, tok) in std::iter::once((&near_depth_buf, near_tok)).chain(
-                            far_tok.as_ref().map(|(t, b)| (b, *t)),
-                        ) {
-                            let Some(list_id) = ctx.renderer_list_id(tok)? else {
-                                continue;
-                            };
-                            submit_renderer_list_with_group0(
-                                ctx,
-                                list_id,
-                                depth_pipe,
-                                |ctx, g0_pipe| {
-                                    ctx.build_named_bind_group(
-                                        |env| env.pipelines[&g0_pipe].group0(),
-                                        |_res, _env, binder| {
-                                            binder.bind_external_buffer("geometry", buf);
-                                            Ok(())
-                                        },
-                                    )
-                                },
-                            )?;
-                        }
-                        Ok(())
-                    });
-                }
 
-                {
-                    let near_reg = view.create_renderer_list(
-                        &mut g,
-                        &format!("PlanarOpaque_{idx}"),
-                        RendererListFilter::planar_opaque(near_cull, pv.excluded, clip_depth),
-                    );
-                    let far_reg = pv
-                        .diverging_cull_view_id
-                        .zip(res_data.far_view_buf.clone())
-                        .map(|(far_cull, far_buf)| {
-                            let reg = view.create_renderer_list(
-                                &mut g,
-                                &format!("PlanarOpaqueFar_{idx}"),
-                                RendererListFilter::planar_opaque(far_cull, pv.excluded, clip_depth),
-                            );
-                            (reg.handle, far_buf)
-                        });
-                    let near_view_buf = res_data.near_view_buf.clone();
-                    let ibl_opaque = ibl.clone();
-                    let mut p = g.add_raster_pass(format!("PlanarOpaque_{idx}"));
-                    crate::render::skinning::read_vertices(&mut p);
-                    let shadow_tok =
-                        p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
-                    p.use_color_target(0, color, AttachmentAccess::WriteClear(clear));
-                    if clip_depth {
-                        p.use_depth_readonly(depth_h);
-                    } else {
-                        p.use_depth_stencil(depth_h, AttachmentAccess::WriteClear(1.0));
+                let mut p = g.add_raster_pass(format!("PlanarDepth_{idx}"));
+                crate::render::skinning::read_vertices(&mut p);
+                p.use_depth_stencil(depth_h, AttachmentAccess::WriteClear(1.0));
+                let near_tok =
+                    p.use_renderer_list(near_reg.handle, RendererListCullPolicy::KeepPassIfEmpty);
+                let far_tok = far_reg.map(|(h, buf)| {
+                    (
+                        p.use_renderer_list(h, RendererListCullPolicy::KeepPassIfEmpty),
+                        buf,
+                    )
+                });
+                p.execute(move |ctx| {
+                    for (buf, tok) in std::iter::once((&near_depth_buf, near_tok))
+                        .chain(far_tok.as_ref().map(|(t, b)| (b, *t)))
+                    {
+                        let Some(list_id) = ctx.renderer_list_id(tok)? else {
+                            continue;
+                        };
+                        submit_renderer_list_with_group0(
+                            ctx,
+                            list_id,
+                            depth_pipe,
+                            |ctx, g0_pipe| {
+                                ctx.build_named_bind_group(
+                                    |env| env.pipelines[&g0_pipe].group0(),
+                                    |_res, _env, binder| {
+                                        binder.bind_external_buffer("geometry", buf);
+                                        Ok(())
+                                    },
+                                )
+                            },
+                        )?;
                     }
-                    let near_tok =
-                        p.use_renderer_list(near_reg.handle, RendererListCullPolicy::KeepPassIfEmpty);
-                    let far_tok = far_reg.map(|(h, buf)| {
-                        (
-                            p.use_renderer_list(h, RendererListCullPolicy::KeepPassIfEmpty),
+                    Ok(())
+                });
+            }
+
+            let (near_grid, far_grid) = if clip_depth {
+                let near = super::tiles::schedule(
+                    &mut g,
+                    view,
+                    &format!("PlanarTiles_{idx}"),
+                    pv.resolution,
+                    depth_h,
+                    pv.view_proj,
+                    res_data.near_view_buf.clone(),
+                )?;
+                let far =
+                    if let (Some(vp), Some(buf)) = (pv.far_field, res_data.far_view_buf.clone()) {
+                        super::tiles::schedule(
+                            &mut g,
+                            view,
+                            &format!("PlanarFarTiles_{idx}"),
+                            pv.resolution,
+                            depth_h,
+                            vp,
                             buf,
-                        )
+                        )?
+                    } else {
+                        None
+                    };
+                (near, far)
+            } else {
+                (None, None)
+            };
+            let deferred =
+                clip_depth && view.prepared.lighting == super::tiles::LightingPath::Deferred;
+            let fields = [near_cull, pv.diverging_cull_view_id.unwrap_or(near_cull)];
+            let layered = deferred && view.frame_lists.needs_layers(view.view_idx, &fields);
+            let mrt = deferred.then(|| {
+                super::forward::GBuffer::create(&mut g, pv.resolution, Some(idx), layered)
+            });
+            let mut forward_only = Vec::new();
+            {
+                let (near_reg, extra) = view.frame_lists.register_opaque(
+                    view.view_idx,
+                    &mut g,
+                    &format!("PlanarOpaque_{idx}"),
+                    RendererListFilter::planar_opaque(near_cull, pv.excluded, clip_depth),
+                    deferred,
+                    layered,
+                );
+                if let Some(extra) = extra {
+                    forward_only.push((extra.handle, res_data.near_view_buf.clone()));
+                }
+                let far_reg = pv
+                    .diverging_cull_view_id
+                    .zip(res_data.far_view_buf.clone())
+                    .map(|(far_cull, far_buf)| {
+                        let (reg, extra) = view.frame_lists.register_opaque(
+                            view.view_idx,
+                            &mut g,
+                            &format!("PlanarOpaqueFar_{idx}"),
+                            RendererListFilter::planar_opaque(far_cull, pv.excluded, clip_depth),
+                            deferred,
+                            layered,
+                        );
+                        if let Some(extra) = extra {
+                            forward_only.push((extra.handle, far_buf.clone()));
+                        }
+                        (reg.handle, far_buf)
                     });
-                    p.execute(move |ctx| {
-                        for (vbuf, tok) in std::iter::once((&near_view_buf, near_tok)).chain(
-                            far_tok.as_ref().map(|(t, b)| (b, *t)),
-                        ) {
-                            let Some(list_id) = ctx.renderer_list_id(tok)? else {
-                                continue;
-                            };
-                            submit_renderer_list_with_group0(
-                                ctx,
-                                list_id,
-                                forward_pipe,
-                                |ctx, g0_pipe| {
-                                    super::forward::bind_forward_group0(
+                let near_view_buf = res_data.near_view_buf.clone();
+                let ibl_opaque = ibl.clone();
+                let mut p = g.add_raster_pass(if deferred {
+                    format!("PlanarGBuffer_{idx}")
+                } else {
+                    format!("PlanarOpaque_{idx}")
+                });
+                crate::render::skinning::read_vertices(&mut p);
+                let near_tiles = near_grid
+                    .filter(|_| !deferred)
+                    .map(|h| p.read_buffer(h, ResourceStateFlags::SHADER_READ_PS));
+                let far_tiles = far_grid
+                    .filter(|_| !deferred)
+                    .map(|h| p.read_buffer(h, ResourceStateFlags::SHADER_READ_PS));
+                let shadow_tok = if let Some(mrt) = mrt {
+                    for (i, h) in mrt.targets().enumerate() {
+                        p.use_color_target(i as u32, h, AttachmentAccess::WriteClear([0.; 4]));
+                    }
+                    None
+                } else {
+                    p.use_color_target(0, color, AttachmentAccess::WriteClear(clear));
+                    Some(p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS))
+                };
+                if clip_depth {
+                    p.use_depth_readonly(depth_h);
+                } else {
+                    p.use_depth_stencil(depth_h, AttachmentAccess::WriteClear(1.0));
+                }
+                let near_tok =
+                    p.use_renderer_list(near_reg.handle, RendererListCullPolicy::KeepPassIfEmpty);
+                let far_tok = far_reg.map(|(h, buf)| {
+                    (
+                        p.use_renderer_list(h, RendererListCullPolicy::KeepPassIfEmpty),
+                        buf,
+                    )
+                });
+                p.execute(move |ctx| {
+                    for (vbuf, tok) in std::iter::once((&near_view_buf, near_tok))
+                        .chain(far_tok.as_ref().map(|(t, b)| (b, *t)))
+                    {
+                        let Some(list_id) = ctx.renderer_list_id(tok)? else {
+                            continue;
+                        };
+                        submit_renderer_list_with_group0(
+                            ctx,
+                            list_id,
+                            forward_pipe,
+                            |ctx, g0_pipe| {
+                                let Some(shadow_tok) = shadow_tok else {
+                                    return super::forward::bind_gbuffer(
                                         ctx,
                                         g0_pipe,
                                         vbuf,
                                         &ibl_opaque,
-                                        shadow_tok,
-                                        None,
-                                        None,
-                                        None,
-                                        None,
-                                    )
-                                },
-                            )?;
-                        }
-                        Ok(())
-                    });
-                }
+                                    );
+                                };
+                                super::forward::bind_tiled_forward_group0(
+                                    ctx,
+                                    g0_pipe,
+                                    vbuf,
+                                    if vbuf.same_resource(&near_view_buf) {
+                                        near_tiles
+                                    } else {
+                                        far_tiles
+                                    },
+                                    &ibl_opaque,
+                                    shadow_tok,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                            },
+                        )?;
+                    }
+                    Ok(())
+                });
+            }
 
-                {
-                    let sky = res_data.sky.clone();
-                    let far_reg = pv
-                        .diverging_cull_view_id
-                        .zip(res_data.far_view_buf.clone())
-                        .map(|(far_cull, far_buf)| {
-                            let reg = view.create_renderer_list(
-                                &mut g,
-                                &format!("PlanarTransparentFar_{idx}"),
-                                RendererListFilter::planar_transparent(far_cull, pv.excluded),
-                            );
-                            (reg.handle, far_buf)
-                        });
-                    let near_reg = view.create_renderer_list(
+            if let Some(mrt) = mrt {
+                let mut capture = scene.clone();
+                capture.depth = depth_h;
+                capture.scene_color = color;
+                capture.size = pv.resolution;
+                capture.screen_ao = None;
+                capture.ssr_history = None;
+                capture.velocity = None;
+                capture.planar_colors.clear();
+                super::forward::schedule_lighting(
+                    &mut g,
+                    view,
+                    &capture,
+                    [false; super::tiles::MAX_MIRRORS],
+                    mrt,
+                    near_grid,
+                    res_data.near_view_buf.clone(),
+                    ibl.clone(),
+                    pv.view_proj,
+                    &format!("PlanarLighting_{idx}"),
+                    AttachmentAccess::WriteClear(clear),
+                )?;
+                if let (Some(vp), Some(buf)) = (pv.far_field, res_data.far_view_buf.clone()) {
+                    super::forward::schedule_lighting(
                         &mut g,
-                        &format!("PlanarTransparent_{idx}"),
-                        RendererListFilter::planar_transparent(near_cull, pv.excluded),
-                    );
-                    let policy = if sky.is_some() {
-                        RendererListCullPolicy::KeepPassIfEmpty
-                    } else {
-                        RendererListCullPolicy::CullPassIfEmpty
-                    };
-                    let near_view_buf = res_data.near_view_buf.clone();
-                    let ibl_bg = ibl.clone();
-                    let mut p = g.add_raster_pass(format!("PlanarBackground_{idx}"));
-                    crate::render::skinning::read_vertices(&mut p);
-                    let shadow_tok =
-                        p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
-                    p.use_color_target(0, color, AttachmentAccess::ReadModifyWrite);
-                    p.use_depth_readonly(depth_h);
-                    let far_tok = far_reg.map(|(h, buf)| (p.use_renderer_list(h, policy), buf));
-                    let near_tok = p.use_renderer_list(near_reg.handle, policy);
-
-                    p.execute(move |ctx| {
-                        if let Some(d) = sky.as_ref() {
-                            super::record_sky_draw(ctx, d)?;
-                        }
-                        // Diverging lenses submit far-field transparents before near-field.
-                        for (vbuf, tok) in far_tok
-                            .as_ref()
-                            .map(|(t, b)| (b, *t))
-                            .into_iter()
-                            .chain(std::iter::once((&near_view_buf, near_tok)))
-                        {
-                            let Some(list_id) = ctx.renderer_list_id(tok)? else {
-                                continue;
-                            };
-                            submit_renderer_list_with_group0(
-                                ctx,
-                                list_id,
-                                forward_pipe,
-                                |ctx, g0_pipe| {
-                                    super::forward::bind_forward_group0(
-                                        ctx,
-                                        g0_pipe,
-                                        vbuf,
-                                        &ibl_bg,
-                                        shadow_tok,
-                                        None,
-                                        None,
-                                        None,
-                                        None,
-                                    )
-                                },
-                            )?;
-                        }
-                        Ok(())
-                    });
+                        view,
+                        &capture,
+                        [false; super::tiles::MAX_MIRRORS],
+                        mrt,
+                        far_grid,
+                        buf,
+                        ibl.clone(),
+                        vp,
+                        &format!("PlanarLightingFar_{idx}"),
+                        AttachmentAccess::ReadModifyWrite,
+                    )?;
                 }
             }
-            Ok(())
+
+            {
+                let sky = res_data.sky.clone();
+                let far_reg = pv
+                    .diverging_cull_view_id
+                    .zip(res_data.far_view_buf.clone())
+                    .map(|(far_cull, far_buf)| {
+                        let reg = view.create_renderer_list(
+                            &mut g,
+                            &format!("PlanarTransparentFar_{idx}"),
+                            RendererListFilter::planar_transparent(far_cull, pv.excluded),
+                        );
+                        (reg.handle, far_buf)
+                    });
+                let near_reg = view.create_renderer_list(
+                    &mut g,
+                    &format!("PlanarTransparent_{idx}"),
+                    RendererListFilter::planar_transparent(near_cull, pv.excluded),
+                );
+                let policy = if sky.is_some() {
+                    RendererListCullPolicy::KeepPassIfEmpty
+                } else {
+                    RendererListCullPolicy::CullPassIfEmpty
+                };
+                let near_view_buf = res_data.near_view_buf.clone();
+                let ibl_bg = ibl.clone();
+                let mut p = g.add_raster_pass(format!("PlanarBackground_{idx}"));
+                crate::render::skinning::read_vertices(&mut p);
+                let near_tiles =
+                    near_grid.map(|h| p.read_buffer(h, ResourceStateFlags::SHADER_READ_PS));
+                let far_tiles =
+                    far_grid.map(|h| p.read_buffer(h, ResourceStateFlags::SHADER_READ_PS));
+                let shadow_tok =
+                    p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
+                p.use_color_target(0, color, AttachmentAccess::ReadModifyWrite);
+                p.use_depth_readonly(depth_h);
+                let extra: Vec<_> = forward_only
+                    .into_iter()
+                    .map(|(h, buf)| (p.use_renderer_list(h, policy), buf))
+                    .collect();
+                let far_tok = far_reg.map(|(h, buf)| (p.use_renderer_list(h, policy), buf));
+                let near_tok = p.use_renderer_list(near_reg.handle, policy);
+
+                p.execute(move |ctx| {
+                    if let Some(d) = sky.as_ref() {
+                        super::record_sky_draw(ctx, d)?;
+                    }
+                    // Finish unsupported opaque BRDFs at equal depth before blending.
+                    // Diverging lenses submit far-field transparents before near-field.
+                    for (vbuf, tok) in extra
+                        .iter()
+                        .chain(far_tok.iter())
+                        .map(|(t, b)| (b, *t))
+                        .chain(std::iter::once((&near_view_buf, near_tok)))
+                    {
+                        let Some(list_id) = ctx.renderer_list_id(tok)? else {
+                            continue;
+                        };
+                        submit_renderer_list_with_group0(
+                            ctx,
+                            list_id,
+                            forward_pipe,
+                            |ctx, g0_pipe| {
+                                super::forward::bind_tiled_forward_group0(
+                                    ctx,
+                                    g0_pipe,
+                                    vbuf,
+                                    if vbuf.same_resource(&near_view_buf) {
+                                        near_tiles
+                                    } else {
+                                        far_tiles
+                                    },
+                                    &ibl_bg,
+                                    shadow_tok,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                            },
+                        )?;
+                    }
+                    Ok(())
+                });
+            }
+        }
+        Ok(())
     }
 }
 

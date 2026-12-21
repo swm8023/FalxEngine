@@ -269,12 +269,13 @@ pub struct GpuMaterial {
     pub emissive_tex: Option<AssetUid>,
     pub detail_tex: Option<AssetUid>,
     pub transmissive: bool,
+    pub(crate) layered_gbuffer: bool,
     forward_groups: Vec<CachedLegacyMaterialGroup>,
     cutout_groups: Vec<CachedLegacyMaterialGroup>,
 }
 
 pub struct FallbackGpuResources {
-    empty_maps: gfx::Buffer,
+    pub(crate) empty_maps: gfx::Buffer,
     pub empty_layout: gpu::BindGroupLayout,
     pub empty_bind_group: gfx::Bindings,
     pub white_view: gfx::TextureView,
@@ -1249,6 +1250,21 @@ fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Resul
     })
 }
 
+// Anisotropy needs the projected tangent even with a constant strength. All
+// other constant properties can be recovered from the persistent material table.
+fn needs_layered_gbuffer(asset: &MaterialAsset) -> bool {
+    use crate::fileloader::pbr::MapSlot;
+    asset.pbr.as_ref().is_some_and(|p| {
+        !p.unlit
+            && (p.anisotropy > 0.0
+                || p.maps.iter().any(|(&slot, map)| {
+                    slot >= MapSlot::Coat
+                        && !matches!(slot, MapSlot::Transmission | MapSlot::Thickness)
+                        && map.texture.is_some()
+                }))
+    })
+}
+
 fn material_flags(asset: &MaterialAsset) -> u32 {
     let mut flags = 0_u32;
     if asset.base_color_texture.is_some() {
@@ -1294,6 +1310,9 @@ fn material_flags(asset: &MaterialAsset) -> u32 {
     }
     if let Some(p) = &asset.pbr {
         flags |= 1 << 10;
+        if needs_layered_gbuffer(asset) {
+            flags |= 1 << 25;
+        }
         if p.unlit {
             flags |= 1 << 11;
         }
@@ -1417,6 +1436,7 @@ fn build_gpu_material(
         emissive_tex: asset.emissive_texture,
         detail_tex: asset.detail.map(|layer| layer.texture),
         transmissive,
+        layered_gbuffer: needs_layered_gbuffer(asset),
         forward_groups: Vec::new(),
         cutout_groups: Vec::new(),
     }

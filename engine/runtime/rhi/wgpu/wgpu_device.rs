@@ -215,10 +215,22 @@ impl WgpuDevice {
         if timestamp_query {
             required_features |= wgpu::Features::TIMESTAMP_QUERY;
         }
+        // Request the extra MRT and texture budget only as a supported pair.
+        // The four-target path fits the portable WebGPU limits.
+        let supported = adapter.limits();
+        let mut required_limits = wgpu::Limits::default();
+        if supported.max_color_attachments >= 6
+            && supported.max_color_attachment_bytes_per_sample >= 48
+            && supported.max_sampled_textures_per_shader_stage >= 18
+        {
+            required_limits.max_color_attachment_bytes_per_sample = 48;
+            required_limits.max_sampled_textures_per_shader_stage = 18;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Falx device"),
                 required_features,
+                required_limits,
                 // On DX12, smaller heap blocks avoid severe GPU stalls when render
                 // targets are allocated after uploading the scene's mesh data.
                 memory_hints: if backend == wgpu::Backend::Dx12 {

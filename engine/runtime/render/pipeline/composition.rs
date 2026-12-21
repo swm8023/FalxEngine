@@ -166,7 +166,8 @@ impl Recipe {
         mut scene: SceneTextures,
         extras: &FeatureExtensions,
     ) -> Result<()> {
-        let post_enabled = view.prepared.post.is_some();
+        // A depth/velocity-only plan still needs the regular tone-map output.
+        let post_enabled = view.prepared.post.is_some() && view.pass.post_process.enabled();
         // Let each feature declare its own transient resources into `scene` (e.g. ScreenAO,
         // OpaqueSnapshot, or extension targets) before publishing `SceneTextures` to Blackboard.
         self.prepare_stages(self.stages, extras, post_enabled, graph, view, &mut scene)?;

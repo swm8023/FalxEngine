@@ -37,3 +37,33 @@ fragment = "fragment_main"
 variants = ["USE_ALPHA_MASK", "USE_PLANAR_CLIP"]
 cull = "back"
 depth_write = true
+
+[passes.deferred]
+role = "deferred"
+vertex = "vertex_main"
+fragment = "deferred_main"
+variants = ["USE_ALPHA_MASK"]
+cull = "back"
+depth_write = false
+
+[passes.tiled_lighting]
+role = "tiled_lighting"
+vertex = "screen_main"
+fragment = "lighting_main"
+cull = "none"
+depth_write = false
+
+[passes.deferred_layered]
+role = "deferred_layered"
+vertex = "vertex_main"
+fragment = "deferred_layered_main"
+variants = ["USE_ALPHA_MASK"]
+cull = "back"
+depth_write = false
+
+[passes.tiled_lighting_layered]
+role = "tiled_lighting_layered"
+vertex = "screen_main"
+fragment = "lighting_layered_main"
+cull = "none"
+depth_write = false

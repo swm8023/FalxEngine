@@ -238,7 +238,7 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
         ShaderTarget::Web,
     )
     .unwrap();
-    assert_eq!(library.variants.len(), 6);
+    assert_eq!(library.variants.len(), 12);
     assert_eq!(library.sources.len(), 2);
     let primary = |masked| {
         BTreeMap::from([
@@ -341,7 +341,7 @@ fn built_in_lit_reflects_layout_and_keeps_requested_variant() {
             .unwrap()
             .variants
             .len(),
-        6
+        12
     );
 
     // Verify Early-Z guarantee in Vulkan SPIR-V: opaque has zero discard, mask has discard.
@@ -447,12 +447,13 @@ fn native_builtins(target: ShaderTarget) {
         lit_mask,
         ShaderRequest::new("shadow.shader.toml"),
         ShaderRequest::new("velocity.shader.toml"),
+        ShaderRequest::new("light_tiles.shader.toml"),
         ShaderRequest::new("skybox.shader.toml"),
         ShaderRequest::new("tone-map.shader.toml"),
     ];
     let library = build_assets(workspace_root(), &sources, &requests, target).unwrap();
-    // 4 lit + 2 shadow + 6 velocity/pre-depth (including planar) + 1 skybox + 2 tone-map.
-    assert_eq!(library.variants.len(), 15);
+    // 4 forward + 4 deferred + 2 lighting + tiles + 2 shadow + 6 depth/velocity + skybox + 2 tone-map.
+    assert_eq!(library.variants.len(), 22);
     assert!(library.sources.is_empty());
     for stage in library.variants.iter().flat_map(|variant| &variant.stages) {
         assert!(stage.constants.is_empty());
@@ -558,6 +559,85 @@ fn post_processing_library(target: ShaderTarget) {
             assert_eq!(params.minimum_size, Some(720), "{role} uniform layout");
         }
     }
+}
+
+#[test]
+fn deferred_lit_separates_velocity_and_shares_tiles_with_transparent_forward() {
+    let lit = ShaderRequest::new("engine/lit.shader.toml");
+    let mut mask = ShaderRequest::new("engine/lit.shader.toml");
+    mask.material
+        .insert("USE_ALPHA_MASK".into(), VariantValue::Bool(true));
+    let lib = build_assets(
+        workspace_root(),
+        &Sources::new(),
+        &[lit, mask],
+        ShaderTarget::Web,
+    )
+    .unwrap();
+    let variants: Vec<_> = lib
+        .variants
+        .iter()
+        .filter(|v| v.role == "deferred")
+        .collect();
+    assert_eq!(
+        variants.len(),
+        2,
+        "expected Opaque and Mask geometry passes"
+    );
+    for masked in [false, true] {
+        let v = variants
+            .iter()
+            .find(|v| v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(masked)))
+            .unwrap();
+        let names: Vec<_> = v.bindings.iter().map(|b| b.name.as_str()).collect();
+        assert!(names.contains(&"materials") && names.contains(&"objects"));
+        assert!(!names.contains(&"reflection_velocity") && !names.contains(&"shadow_map"));
+        let groups =
+            falx_runtime::fileloader::shader::effective_layout_groups(&v.role, &v.bindings);
+        assert_eq!(groups[0].len(), 2);
+        assert_eq!(groups[2].len(), 2);
+        assert!(!names.contains(&"planar_color"));
+        assert!(!v.depth_write);
+    }
+    for (role, count) in [("tiled_lighting", 16), ("tiled_lighting_layered", 18)] {
+        let v = lib.variants.iter().find(|v| v.role == role).unwrap();
+        let textures = v
+            .bindings
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.kind,
+                    BindingKind::Texture2D | BindingKind::DepthTexture2D | BindingKind::TextureCube
+                )
+            })
+            .count();
+        assert_eq!(textures, count);
+    }
+    assert_eq!(
+        lib.variants
+            .iter()
+            .filter(|v| v.role == "deferred_layered")
+            .count(),
+        2
+    );
+    for role in ["forward_opaque", "tiled_lighting", "tiled_lighting_layered"] {
+        let v = lib.variants.iter().find(|v| v.role == role).unwrap();
+        assert!(v.bindings.iter().any(|b| b.name == "light_tiles"));
+    }
+    let tiles = build_assets(
+        workspace_root(),
+        &Sources::new(),
+        &[ShaderRequest::new("engine/light_tiles.shader.toml")],
+        ShaderTarget::Web,
+    )
+    .unwrap();
+    let tile = tiles
+        .variants
+        .iter()
+        .find(|v| v.role == "build_light_tiles")
+        .unwrap();
+    assert_eq!(tile.stages[0].kind, Stage::Compute);
+    assert!(tile.bindings.iter().any(|b| b.name == "depth"));
 }
 
 #[test]
@@ -855,7 +935,11 @@ struct VsOut {
         ShaderTarget::Web,
     )
     .unwrap();
-    let lit_var = &lit_lib.variants[0];
+    let lit_var = lit_lib
+        .variants
+        .iter()
+        .find(|v| v.role == "forward_opaque")
+        .unwrap();
 
     // Subset custom storage forward shader must produce identical effective layout groups as lit.
     assert_eq!(
@@ -863,15 +947,20 @@ struct VsOut {
         effective_layout_groups(&lit_var.role, &lit_var.bindings),
     );
 
-    // DX12 register mapping must place group 1 materials at t9 (after canonical group 0's 8 textures + 1 sampler index SRV)
-    // and group 2 objects at t18 (matching lit!).
+    // Forward reserves the additional light_tiles SRV even for custom shader subsets.
     let dx_custom = native::dx12_options(&custom_var.role, &custom_var.bindings);
     let dx_lit = native::dx12_options(&lit_var.role, &lit_var.bindings);
-    let g1_b0 = crate::ResourceBinding { group: 1, binding: 0 };
-    let g2_b0 = crate::ResourceBinding { group: 2, binding: 0 };
-    assert_eq!(dx_custom.binding_map[&g1_b0].register, 9);
+    let g1_b0 = crate::ResourceBinding {
+        group: 1,
+        binding: 0,
+    };
+    let g2_b0 = crate::ResourceBinding {
+        group: 2,
+        binding: 0,
+    };
+    assert_eq!(dx_custom.binding_map[&g1_b0].register, 10);
     assert_eq!(dx_custom.binding_map[&g1_b0], dx_lit.binding_map[&g1_b0]);
-    assert_eq!(dx_custom.binding_map[&g2_b0].register, 18);
+    assert_eq!(dx_custom.binding_map[&g2_b0].register, 19);
     assert_eq!(dx_custom.binding_map[&g2_b0], dx_lit.binding_map[&g2_b0]);
 
     // Vulkan SPIR-V mapping must preserve canonical binding 7 for screen_ao in set 0 (not dense index 1!).
@@ -967,13 +1056,19 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, };
         assert_eq!(pass_kind, Some(CanonicalPassKind::Forward));
         assert_eq!(mat_abi, MaterialAbi::LegacyUniform);
         assert_eq!(obj_abi, ObjectAbi::LegacyUniform);
-        // DX12 mapping still offsets group 1 textures past Canonical Group 0's 9 SRVs!
+        // DX12 mapping still offsets group 1 textures past Canonical Group 0's 10 SRVs!
         let dx = native::dx12_options(&v.role, &v.bindings);
-        let g1_b0 = crate::ResourceBinding { group: 1, binding: 0 };
+        let g1_b0 = crate::ResourceBinding {
+            group: 1,
+            binding: 0,
+        };
         assert_eq!(dx.binding_map[&g1_b0].register, 1); // b1 (after canonical view b0)
         if v.values.get("USE_BASE_COLOR_TEXTURE") == Some(&VariantValue::Bool(true)) {
-            let g1_b1 = crate::ResourceBinding { group: 1, binding: 1 };
-            assert_eq!(dx.binding_map[&g1_b1].register, 9); // t9 (after canonical group 0 SRVs t0..t8)
+            let g1_b1 = crate::ResourceBinding {
+                group: 1,
+                binding: 1,
+            };
+            assert_eq!(dx.binding_map[&g1_b1].register, 10); // t10 (after canonical group 0 SRVs t0..t9)
         }
     }
 }

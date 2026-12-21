@@ -617,6 +617,7 @@ async function measureLitSpecularOcclusion({ code, variant }) {
   const blackCube = texCube([0, 0, 0, 1]);
   const brightCube = texCube([4, 4, 4, 1]);
   const dummyDepth = depthTex();
+  const emptyTiles = device.createBuffer({ size: 8, usage: GPUBufferUsage.STORAGE });
   const layerBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   const target = device.createTexture({
     size: [size, size], format,
@@ -731,6 +732,7 @@ async function measureLitSpecularOcclusion({ code, variant }) {
       if (name === "view") return { binding, resource: { buffer: viewBuf } };
       if (name === "materials") return { binding, resource: { buffer: matBuf } };
       if (name === "objects") return { binding, resource: { buffer: objBuf } };
+      if (name === "light_tiles") return { binding, resource: { buffer: emptyTiles } };
       if (name === "layer_texels") return { binding, resource: { buffer: layerBuf } };
       if (name === "shadow_sampler") return { binding, resource: shadowSampler };
       if (name === "ibl_sampler" || name === "base_color_sampler") return { binding, resource: linearSampler };
@@ -835,3 +837,81 @@ async function measureLitSpecularOcclusion({ code, variant }) {
     fallbackOpen, fallbackMatOccluded, fallbackHorizonOccluded, planarOpen, planarBlocked,
   };
 }
+
+test("WebGPU deferred slots and conservative transparent light tiles", { timeout: 90000 }, async () => {
+  const [, library] = JSON.parse(await readFile("dist/editor/shaders.fshader", "utf8"));
+  const source = role => library.sources[library.variants.find(v => v.role === role).stages[0].artifact.wgsl];
+  const browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.route("http://localhost/**", route => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
+    await page.goto("http://localhost/");
+    const { masks, badSlots } = await page.evaluate(async ({ tiles, lit }) => {
+      const adapter = await navigator.gpu?.requestAdapter();
+      if (!adapter) throw Error("WebGPU adapter required");
+      const device = await adapter.requestDevice();
+      device.pushErrorScope("validation");
+      const encoder = device.createCommandEncoder();
+      const depth = device.createTexture({
+        size: [17, 1], format: "depth32float",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      }).createView();
+      encoder.beginRenderPass({
+        colorAttachments: [],
+        depthStencilAttachment: { view: depth, depthClearValue: 0.75, depthLoadOp: "clear", depthStoreOp: "store" },
+      }).end();
+      const uniform = data => {
+        const buffer = device.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(buffer, 0, data);
+        return { buffer };
+      };
+      const identity = new Float32Array(16);
+      for (let i = 0; i < 4; ++i) identity[i * 5] = 1;
+      const view = new Float32Array(2880 / 4);
+      view.set(identity);
+      view[44] = 32;
+      const light = (i, x, z, r) => view.set([x, 0, z, 1, 0, 0, 1, r], 56 + i * 16);
+      for (let i = 0; i < 32; ++i) light(i, -5, 0.75, 0.1);
+      light(0, 0, 0.75, 0.2);
+      light(1, 0, 0.1, 0.1); // Hits glass in front of the opaque depth.
+      light(2, 0.94, 0.75, 0.04); // Only the final partial tile.
+      light(31, 0, 0.75, 0.2);
+      const output = size => device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+      const grid = output(24), errors = output(4);
+      async function dispatch(code, entryPoint, resources, x, first = 0) {
+        const pipeline = await device.createComputePipelineAsync({
+          layout: "auto", compute: { module: device.createShaderModule({ code }), entryPoint },
+        });
+        const group = device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0), entries: resources.map((resource, binding) => ({ binding: first + binding, resource })),
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, group);
+        pass.dispatchWorkgroups(x);
+        pass.end();
+      }
+      await dispatch(tiles, "tile_main", [uniform(view), uniform(identity), depth, { buffer: grid }], 2);
+      await dispatch(lit + `
+        @group(0) @binding(25) var<storage, read_write> bad_slots: atomic<u32>;
+        @compute @workgroup_size(64)
+        fn check_slots(@builtin(global_invocation_id) id: vec3<u32>) {
+            if (unpack_slot(quantizeToF16(pack_slot(id.x))) != id.x) { atomicAdd(&bad_slots, 1u); }
+        }`, "check_slots", [{ buffer: errors }], 512, 25);
+      const read = device.createBuffer({ size: 28, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      encoder.copyBufferToBuffer(grid, 0, read, 0, 24);
+      encoder.copyBufferToBuffer(errors, 0, read, 24, 4);
+      device.queue.submit([encoder.finish()]);
+      const error = await device.popErrorScope();
+      if (error) throw Error(error.message);
+      await read.mapAsync(GPUMapMode.READ);
+      const data = [...new Uint32Array(read.getMappedRange())];
+      device.destroy();
+      return { masks: data.slice(0, 6), badSlots: data[6] };
+    }, { tiles: source("build_light_tiles"), lit: source("deferred") });
+    assert.deepEqual(masks, [2, 1, 0x80000001, 0x80000003, 4, 4]);
+    assert.equal(badSlots, 0);
+  } finally {
+    await browser.close();
+  }
+});

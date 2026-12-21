@@ -46,6 +46,7 @@ pub struct ShaderIndex {
     shaders: Vec<ShaderRecord>,
     uid_to_shader: HashMap<AssetUid, usize>,
     builtin_lit_shader: Option<usize>,
+    deferred_variants: [[Option<usize>; 2]; 2],
     builtin_shadow_shader: Option<usize>,
     builtin_velocity_shader: Option<usize>,
     builtin_role_variants: HashMap<String, usize>,
@@ -89,7 +90,16 @@ impl ShaderIndex {
                     .or_insert(v_idx);
             }
 
-            if v.role == "forward_opaque" {
+            if matches!(v.role.as_str(), "deferred" | "deferred_layered")
+                && v.shader == "engine/lit.shader.toml"
+            {
+                let masked = matches!(
+                    v.values.get("USE_ALPHA_MASK"),
+                    Some(VariantValue::Bool(true))
+                );
+                idx.deferred_variants[usize::from(v.role == "deferred_layered")]
+                    [usize::from(masked)] = Some(v_idx);
+            } else if v.role == "forward_opaque" {
                 let flag = |name: &str| match v.values.get(name) {
                     Some(VariantValue::Bool(b)) => Some(*b),
                     _ => None,
@@ -190,6 +200,16 @@ impl ShaderIndex {
             .get(role)
             .copied()
             .or_else(|| rec.pass_variants.get(role).copied())
+    }
+
+    pub(crate) fn has_deferred(&self, alpha: AlphaMode, layered: bool) -> bool {
+        matches!(alpha, AlphaMode::Opaque | AlphaMode::Mask)
+            && self.deferred_variants[usize::from(layered)][usize::from(alpha == AlphaMode::Mask)]
+                .is_some()
+    }
+
+    pub(crate) fn has_builtin(&self, role: &str) -> bool {
+        self.builtin_role_variants.contains_key(role)
     }
 
     pub fn forward(
@@ -379,6 +399,25 @@ impl ShaderIndex {
         let requested = self.uid_to_shader.get(&shader_uid).copied();
 
         match pass_tag {
+            PassTag::Deferred { layered } => {
+                if shader_uid != crate::fileloader::uid::builtin_uids::lit_shader()
+                    || !matches!(alpha, AlphaMode::Opaque | AlphaMode::Mask)
+                    || !reuse_depth
+                {
+                    return Ok(None);
+                }
+                Ok(self.deferred_variants[usize::from(layered)]
+                    [usize::from(alpha == AlphaMode::Mask)]
+                .map(|variant| PipelineKey {
+                    variant,
+                    color: Some(SCENE_COLOR),
+                    depth: Some(DEPTH),
+                    samples: 1,
+                    cull_override: double_sided.then_some(gfx::CullMode::None),
+                    blend: gfx::Blend::Replace,
+                    reuse_depth: true,
+                }))
+            }
             PassTag::Forward => {
                 let mut key = self.forward(
                     shader_uid,
@@ -537,6 +576,7 @@ type RasterKey = (
 /// grouped by shared `PipelineLayout`.
 #[derive(Default)]
 pub struct PipelineCache {
+    pub(crate) tiles: Option<super::tiles::TileProgram>,
     pipelines: HashMap<PipelineKey, Pipeline>,
     layout_ids: HashMap<Vec<usize>, u16>,
     next_layout_id: u16,
@@ -552,6 +592,7 @@ impl PipelineCache {
     }
 
     pub fn clear(&mut self) {
+        self.tiles = None;
         self.pipelines.clear();
         self.layout_ids.clear();
         self.next_layout_id = 0;
@@ -559,6 +600,12 @@ impl PipelineCache {
         self.next_program_per_layout.clear();
         self.raster_ids.clear();
         self.next_raster_per_program.clear();
+    }
+
+    pub(crate) fn tile_program(&self) -> Result<&super::tiles::TileProgram> {
+        self.tiles
+            .as_ref()
+            .ok_or_else(|| Error("missing light grid compute pipeline".into()))
     }
 
     pub fn get(&self, key: &PipelineKey) -> Option<&Pipeline> {
@@ -741,9 +788,15 @@ impl PipelineCache {
             }
         }
 
+        let count = match variant.role.as_str() {
+            "deferred" => 4,
+            "deferred_layered" => 6,
+            _ => 1,
+        };
         let colors: Vec<_> = key
             .color
             .into_iter()
+            .flat_map(|format| std::iter::repeat_n(format, count))
             .map(|format| gpu::ColorTarget {
                 format,
                 blend: key.blend,
@@ -912,7 +965,7 @@ fn validate_geometry_binding_groups(
     Ok(())
 }
 
-fn effective_to_gpu_layout_entry(e: &EffectiveBinding) -> gpu::BindingLayoutEntry {
+pub(super) fn effective_to_gpu_layout_entry(e: &EffectiveBinding) -> gpu::BindingLayoutEntry {
     let mut visibility = gpu::ShaderStages::empty();
     if e.vertex {
         visibility |= gpu::ShaderStages::VERTEX;

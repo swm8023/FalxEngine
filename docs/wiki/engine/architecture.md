@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线与 VFS 懒 Cook 缓存、三端统一异步流式加载、组件化场景与双桶同步、间接句柄热更新、RendererList 场景绘制调度、类 SRP Batcher 的持久化缓冲与 Canonical Layout Shader 绑定、前向 PBR 管线、项目级后处理、RHI、实时 Profiler 与四端宿主架构。
+> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线与 VFS 懒 Cook 缓存、三端统一异步流式加载、组件化场景与双桶同步、间接句柄热更新、RendererList 场景绘制调度、类 SRP Batcher 的持久化缓冲与 Canonical Layout Shader 绑定、延迟与前向 PBR 管线、项目级后处理、RHI、实时 Profiler 与四端宿主架构。
 
 # 公共架构与数据流
 
@@ -35,7 +35,7 @@ flowchart LR
         App --> Store["AssetStore (AssetHandle<T> + version)"]
         World -- "2-Bucket SceneDelta (Transform + RenderState)" --> RenderScene["RenderScene (Dense ScenePrimitive + Arc Snapshot)"]
         RenderScene --> Pipeline["render/pipeline (MainPbr / Preview)"]
-        Pipeline --> Features["render/features (ShaderIndex / PipelineCache / Shadow / Planar / Forward / Post)"]
+        Pipeline --> Features["render/features (ShaderIndex / PipelineCache / Shadow / Planar / Deferred / Tiles / Forward / Post)"]
         Features --> SceneDraw["render/scene_draw (CoarseCull / IMR SortKey / PersistentObjectStorage / Slot1)"]
         SceneDraw --> RenderGraph["render/graph v2 (Compile / Empty-List Cull / TBDR Opt / Pool / FLXRG001)"]
         Features --> RenderGraph
@@ -147,7 +147,20 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 - **内建后处理**　在 [后处理特性](../../../engine/runtime/render/features/post/effects.rs) 的 `post_chain!` 中指定顺序，并实现该特性的 `declare`。预热和构图共用步骤定义。AO 在不透明绘制前执行，雾、时序处理、自动曝光、景深、运动模糊、泛光、局部曝光、调色和最终输出按设置生成 Pass。后处理关闭时由 `ToneMapFeature` 输出。
 - **验证**　在 RenderGraph 面板抓取一帧，按扩展名称或 `PostProcess` 下的特性作用域检查 Pass、裁剪标记（`is_culled`）及其资源读写。AO 使用独立的 `PostAO` 作用域。一个特性可以生成多个 Pass，图编译器也可以把相邻的兼容 Pass 合并到一个物理渲染通道中。[扩展测试](../../../engine/runtime/render/pipeline/tests/extensions.rs) · [后处理与历史测试](../../../engine/runtime/render/pipeline/tests/post_stack.rs)
 
-四端共用上述前向 PBR 管线。关闭所有新增效果时，核心执行通道为 `ShadowMap`（仅脏且非空/需清屏时运行）、合并的 `ForwardOpaque + Skybox (+ Transparent)` 与 `ToneMap`；支持 5 通道 PBR 贴图、1 盏主方向光（3x3 PCF 软阴影）+ 最多 32 盏点/聚/面光以及预计算 Cubemap IBL。
+### 主视图与平面捕获的光照路径
+
+[主渲染器](../../../engine/runtime/render/pipeline/pipeline.rs) 默认使用 `LightingPath::Deferred`。主视图即使关闭后处理也先运行 `PrePassVelocity`，写深度和速度。内置 Lit 的 Opaque 和 Mask 分别选择对应的 Alpha Test 变体，`GBuffer` 以 `Equal` 只读同一深度，速度只由预通道写入。`TiledLighting` 用深度和逆视图投影恢复世界坐标，结合阴影、烘焙光、IBL、GTAO 和反射输出 HDR。天空、折射快照和透明 Forward 延续原有合成顺序。关闭后处理时使用独立 `ToneMap`。
+
+[LightTiles](../../../engine/assets/shaders/light_tiles.wesl) 每个 16×16 像素块计算两个 32 位掩码。不透明物体使用预深度覆盖的世界坐标包围盒，透明物体使用整块视锥，避免近处玻璃被背后的表面深度剔除。两张表共用一块存储缓冲，支持最多 32 盏局部灯。主方向光独立求值。视图没有局部灯时跳过分块计算。镜子和透镜使用各自的捕获矩阵，发散透镜近场和远场分别生成灯表。
+
+[Lit](../../../engine/assets/shaders/lit.wesl) 根据可见材质选择 GBuffer 布局。每张 RT 均为 RGBA16F。对象槽和材质槽各使用 15 位可逆编码，支持 0 到 32767。材质表保留 IOR、镜面颜色、光泽与薄膜等常量。自发光贴图和光照贴图同时存在时，每通道分别使用 8 位和 7 位。平面捕获还保留原始反射深度或透镜距离。
+
+| 布局 | 内容 | 最低资源要求 |
+| --- | --- | --- |
+| 四张 RT | 基色和金属度、着色与几何法线、烘焙光和自发光、粗糙度与 AO 及两个槽号 | 32 B/采样，16 个片元采样纹理槽 |
+| 六张 RT | 额外记录 F0/F90 与织物光泽、清漆法线与纤维方向及对应权重。薄膜干涉在材质阶段计入 F0 | 48 B/采样，18 个片元采样纹理槽 |
+
+[材质队列](../../../engine/runtime/render/features/forward/queue.rs) 仅为各向异性或使用扩展表面贴图的材质请求六张 RT。设备不支持扩展布局时，仅这些绘制改用等深度的分块 Forward。镜面超出四个平面采样槽的接收面也单独绘制。基础布局受限或对象槽可能溢出时，视图使用 Tiled Forward。无法复用顶点深度、缺少必要 Shader 或预览管线使用 Forward。可用 `PbrRenderer::set_lighting_path` 选择 `Forward`、`TiledForward`、仅主视图延迟的 `DeferredPrimary` 或 `Deferred` 做对照。
 
 RHI（`gpu::Device` / `WgpuDevice`）支持 BC1–BC7、ASTC 4x4/6x6、Cubemap、Depth32Float、比较采样器与多级 Mip 上传；硬件不支持某压缩格式时，由 `GpuResourceCache` 自动透明软解回退至 RGBA8。顶点与绑定层扩展了 `VertexStepMode::{Vertex, Instance}`、`VertexFormat::{Uint32, Uint32x2}`、双槽位顶点缓冲去重（Slot 0 网格顶点 + Slot 1 实例索引）、`InlineDynamicOffsets`（零堆分配内联动态偏移）、`BindingLayoutEntry::has_dynamic_offset`、`RenderPass::set_bind_group_with_offsets`（按组槽位 0..4 绑定与偏移去重）、`WgpuDevice` 的 `PipelineLayout` 跨 PSO 缓存复用与 `Binding::BufferSlice { buffer, offset, size }`。此外，RHI 还支持 `LoadOp::DontCare`、`TextureUsage::TRANSIENT`（对接 `wgpu::TextureUsages::TRANSIENT_ATTACHMENT`）及 `Capabilities::{min_uniform_buffer_offset_alignment, is_tile_based, load_op_dont_care, transient_attachments, native_subpasses, framebuffer_fetch}`。
 
@@ -169,15 +182,15 @@ TAA 在场景线性 HDR 空间中完成。启用新路径时，渲染器将前�
 
 所有场景几何 Shader（内置 `lit`、`shadow`、`velocity` 及工程自定义几何 Shader）统一遵循三组拆频协议，`@group(3)` 预留给未来 Batch / Meshlet / 扩展。`fileloader::shader::effective_layout_groups` 作为单一真相源，同时驱动构建期（`falx-shader-build` 的 DX12 HLSL 寄存器映射与 Vulkan SPIR-V 绑定映射）和运行时（`PipelineCache` 的 `BindGroupLayout` 与 `WgpuDevice` 的 `PipelineLayout` 复用），三组绑定定义如下：
 
-- `@group(0)`（Canonical Pass / View 组）：按 Pass 家族固定为 `CANONICAL_FORWARD_GROUP0`（11 项：`view`、阴影、IBL、AO 与反射历史）、`CANONICAL_SHADOW_GROUP0`（`shadow`）与 `CANONICAL_PREPASS_GROUP0`（`geometry`）。即使自定义前向 Shader 仅声明其中子集（如仅读 `view`），编译期与运行时均使用完整的 Canonical `@group(0)` 布局，使整个几何 RenderPass 严格只绑定一次 `@group(0)` 且最大化共享 `PipelineLayout`。
+- `@group(0)`（Canonical Pass / View 组）：按 Pass 家族固定为 `CANONICAL_FORWARD_GROUP0`（12 项，包含 `view`、阴影、IBL、AO、反射历史和 `light_tiles`）、`CANONICAL_SHADOW_GROUP0`（`shadow`）与 `CANONICAL_PREPASS_GROUP0`（`geometry`）。GBuffer 通过入口反射仅使用 `view` 和 `ibl_sampler`。即使自定义前向 Shader 仅声明其中子集（如仅读 `view`），编译期与运行时均使用完整的 Canonical `@group(0)` 布局，使整个几何 RenderPass 严格只绑定一次 `@group(0)` 且最大化共享 `PipelineLayout`。
 - **材质组 `@group(1)`** 的内置 Forward 布局有 9 项。`@binding(0)` 是 `materials` 数组，指向持久化的 `MaterialStorageBuffer`，每槽 816 字节，只上传脏槽位的连续区间。`@binding(1..=6)` 是六张贴图，`@binding(7)` 是 `base_color_sampler`，`@binding(8)` 是只读缓冲 `layer_texels`。Cutout 布局只含 `materials`、`albedo` 和 `linear_sampler`。`GpuResourceCache` 通过 `ForwardStorageGroupKey` 和 `CutoutStorageGroupKey` 缓存两种材质组。贴图、采样器和缓冲相同的材质可共享绑定，通过 `draw_ids.y` 选择参数。不透明材质在 `shadow_depth`、`pre_depth_opaque`、`pre_depth_planar_opaque` 和 `velocity_opaque` 中都不读取材质缓冲或贴图。运行时用共享的空 `BindGroupLayout` 和空 `BindGroup` 占据 `@group(1)`，保留 `@group(2)` 的槽位号。
-- `@group(2)`（Object 组）与 Vertex Buffer Slot 1：内置几何 Shader 使用按 `view_key` 持久化的 `PersistentObjectStorage`（`@binding(0) var<storage, read> objects: array<Object>`，272 字节/槽位，静态帧零上传；前向附带 `@binding(1) lightmap` 与 `@binding(2) planar_color`）。每次绘制经 Vertex Buffer Slot 1（`VertexStepMode::Instance`，`@location(7) draw_ids: vec2<u32>`）在 `draw_indexed(..., slot..slot+1)` 中同时传递 `(object_index, material_index)`。
+- `@group(2)`（Object 组）与 Vertex Buffer Slot 1：内置几何 Shader 使用按 `view_key` 持久化的 `PersistentObjectStorage`（`@binding(0) var<storage, read> objects: array<Object>`，272 字节/槽位，静态帧零上传。GBuffer 仅附带光照贴图。前向附带 `@binding(1) lightmap` 与 `@binding(2) planar_color`）。每次绘制经 Vertex Buffer Slot 1（`VertexStepMode::Instance`，`@location(7) draw_ids: vec2<u32>`）在 `draw_indexed(..., slot..slot+1)` 中同时传递 `(object_index, material_index)`。
 
 内置着色器分别处理材质镂空（Alpha Test）和平面裁剪。
 
 - 材质的 `AlphaMode::Mask` 决定是否做 Alpha Test。[Lit](../../../engine/assets/shaders/lit.shader.toml) 用 `USE_ALPHA_MASK` 控制透明度测试，用 `USE_PLANAR_CLIP` 控制平面裁剪。两者都关闭时，片元着色器没有 `discard`，保留 Early-Z 机会。为满足 WebGPU 对一致控制流的要求，`lit.wesl` 在裁剪前计算 UV 偏导数，采样时使用 `textureSampleGrad` 或 `textureSampleLevel`。
 - [Shadow](../../../engine/assets/shaders/shadow.shader.toml)、[PreDepth、PlanarDepth 和 Velocity](../../../engine/assets/shaders/velocity.shader.toml) 各自提供 Opaque 和 Mask 入口。运行时通过 `DepthRoles` 选择入口，构建时只有 Mask 入口的资源布局包含 Cutout 材质组。普通不透明预深度只运行顶点着色器。
-- [平面捕获](../../../engine/runtime/render/features/planar/planar.rs) 的 `PlanarDepth` 使用 `pre_depth_planar_opaque` 或 `pre_depth_planar_mask`。两者都读取 80 字节的捕获视图参数（视图投影矩阵和裁剪平面），按同一平面裁剪片元。后续 `PlanarOpaque` 用 `Equal` 复用深度。透明物体和无法复用深度的捕获在 Forward 中裁剪。旧库缺少任一平面预深度入口时也走 Forward，只有旧版单开关着色器仍需借用 `USE_ALPHA_MASK` 开启裁剪。
+- [平面捕获](../../../engine/runtime/render/features/planar/planar.rs) 的 `PlanarDepth` 使用 `pre_depth_planar_opaque` 或 `pre_depth_planar_mask`。两者都读取 80 字节的捕获视图参数（视图投影矩阵和裁剪平面），按同一平面裁剪片元。后续 `PlanarGBuffer` 或 `PlanarOpaque` 用 `Equal` 复用深度，平面延迟光照在 `PlanarLighting` 完成。透明物体和无法复用深度的捕获在 Forward 中裁剪。旧库缺少任一平面预深度入口时也走 Forward，只有旧版单开关着色器仍需借用 `USE_ALPHA_MASK` 开启裁剪。
 
 向后兼容与校验边界：
 
