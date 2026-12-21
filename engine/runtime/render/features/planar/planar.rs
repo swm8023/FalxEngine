@@ -551,6 +551,7 @@ impl RenderFeature for PlanarFeature {
                                         g0_pipe,
                                         vbuf,
                                         &ibl_opaque,
+                                        None,
                                     );
                                 };
                                 super::forward::bind_tiled_forward_group0(

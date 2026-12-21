@@ -632,7 +632,9 @@ impl FrameRendererLists {
                 };
                 let receiver_idx = if primary_fwd { r.planar_index } else { None };
                 match obj_abi {
-                    ObjectAbi::StorageForward | ObjectAbi::StorageMinimal => {
+                    ObjectAbi::StorageForward
+                    | ObjectAbi::StorageDeferred
+                    | ObjectAbi::StorageMinimal => {
                         if touched_storage_views.insert(view.view_key) {
                             object_storages
                                 .entry(view.view_key)
@@ -839,7 +841,7 @@ impl FrameRendererLists {
                     };
 
                 let (obj_group, object_slot, legacy_object_offset) = match pipe.object_abi {
-                    ObjectAbi::StorageForward => {
+                    ObjectAbi::StorageForward | ObjectAbi::StorageDeferred => {
                         let Some(objects_buf) = view_storage_bufs.get(&view.view_key) else {
                             continue;
                         };
@@ -849,7 +851,9 @@ impl FrameRendererLists {
                             continue;
                         };
                         let groups = object_storage_groups.entry(view.view_key).or_default();
-                        let (bg, sort_id) = if matches!(filter.pass_tag, PassTag::Deferred { .. }) {
+                        let (bg, sort_id) = if pipe.object_abi == ObjectAbi::StorageDeferred
+                            || matches!(filter.pass_tag, PassTag::Deferred { .. })
+                        {
                             groups.get_or_create_deferred(
                                 device,
                                 g2_layout,

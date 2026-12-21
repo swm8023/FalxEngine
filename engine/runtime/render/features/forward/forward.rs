@@ -253,12 +253,19 @@ pub(super) fn bind_gbuffer(
     pipe: PipelineKey,
     view: &gfx::Buffer,
     ibl: &ForwardIblResources,
+    ao_tok: Option<RgRead<TextureTag>>,
 ) -> Result<gfx::Bindings> {
     ctx.build_named_bind_group(
         |env| env.pipelines[&pipe].group0(),
-        |_, _, binder| {
+        |res, env, binder| {
+            let ao_view = match ao_tok {
+                Some(tok) => res.texture_srv(tok)?,
+                None => &env.globals.white_view,
+            };
             binder.bind_external_buffer("view", view);
+            binder.bind_external_texture("brdf_lut", &ibl.brdf_view);
             binder.bind_sampler("ibl_sampler", &ibl.ibl_sampler);
+            binder.bind_texture("screen_ao", ao_view);
             Ok(())
         },
     )
@@ -322,6 +329,9 @@ fn schedule_forward_list_pass<'g, 'e>(
     let mut pass = graph.add_raster_pass(name);
     crate::render::skinning::read_vertices(&mut pass);
     if let Some(mrt) = gbuffer {
+        let ao_tok = scene
+            .screen_ao
+            .map(|h| pass.read_texture(h, ResourceStateFlags::SHADER_READ_PS));
         for (i, h) in mrt.targets().enumerate() {
             pass.use_color_target(i as u32, h, AttachmentAccess::WriteClear([0.; 4]));
         }
@@ -330,7 +340,7 @@ fn schedule_forward_list_pass<'g, 'e>(
         pass.execute(move |ctx| {
             if let Some(id) = ctx.renderer_list_id(list)? {
                 submit_renderer_list_with_group0(ctx, id, group0_pipe, |ctx, pipe| {
-                    bind_gbuffer(ctx, pipe, &view_buf, &ibl)
+                    bind_gbuffer(ctx, pipe, &view_buf, &ibl, ao_tok)
                 })?;
             }
             Ok(())
