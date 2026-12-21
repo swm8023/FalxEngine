@@ -554,15 +554,21 @@ fn deferred_without_post_keeps_velocity_and_shares_the_grid_with_glass() {
     assert!(has(&graph, "GBuffer"));
     assert!(!has(&graph, "ForwardOpaqueExtras"));
 
-    // Device with fewer than 5 color attachments degrades cleanly to TiledForward.
+    // Device with fewer than 5 color attachments or WebGPU 32-byte budget degrades cleanly to TiledForward.
     let mut caps = device.capabilities();
-    caps.max_color_attachments = 4;
+    caps.max_color_attachment_bytes_per_sample = 32;
     let graph = capture(&mut renderer, &mut FakeDevice::new(caps), &pass, 6);
     assert!(!has(&graph, "GBuffer"));
     assert!(samples(&graph, "ForwardOpaque", "LightTiles"));
 
+    caps.max_color_attachment_bytes_per_sample = 40;
+    caps.max_color_attachments = 4;
+    let graph = capture(&mut renderer, &mut FakeDevice::new(caps), &pass, 7);
+    assert!(!has(&graph, "GBuffer"));
+    assert!(samples(&graph, "ForwardOpaque", "LightTiles"));
+
     renderer.set_lighting_path(LightingPath::Forward);
-    let graph = capture(&mut renderer, &mut device, &pass, 7);
+    let graph = capture(&mut renderer, &mut device, &pass, 8);
     assert!(has(&graph, "ForwardOpaque"));
     assert!(!has(&graph, "PrePassVelocity"));
     assert!(!has(&graph, "LightTiles"));

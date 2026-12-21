@@ -78,10 +78,12 @@ impl FrameQueue {
                 DEPTH,
                 gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED,
             );
+        // Physical BasePass bandwidth is 20 B/px primary (24 B/px planar/fallback), while WebGPU
+        // bills each Rg11b10/Rgba16F/Rgb10a2/Rgba8 color attachment at 8 B/sample (5 * 8 = 40).
         let can_defer = tiled
             && preferred.deferred()
             && caps.max_color_attachments >= 5
-            && caps.max_color_attachment_bytes_per_sample >= 24
+            && caps.max_color_attachment_bytes_per_sample >= 40
             && caps.max_sampled_textures_per_shader_stage >= 16
             && shader_index.has_builtin("tiled_lighting")
             && shader_index.has_builtin("deferred");

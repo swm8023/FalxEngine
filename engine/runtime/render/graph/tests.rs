@@ -298,7 +298,7 @@ impl FakeDevice {
             max_texture_size_3d: 2048,
             max_bind_groups: 4,
             max_color_attachments: 8,
-            max_color_attachment_bytes_per_sample: 32,
+            max_color_attachment_bytes_per_sample: 40,
             max_sampled_textures_per_shader_stage: 16,
             min_uniform_buffer_offset_alignment: 256,
             compressed_bc: true,
@@ -319,7 +319,7 @@ impl FakeDevice {
             max_texture_size_3d: 2048,
             max_bind_groups: 4,
             max_color_attachments: 8,
-            max_color_attachment_bytes_per_sample: 32,
+            max_color_attachment_bytes_per_sample: 40,
             max_sampled_textures_per_shader_stage: 16,
             min_uniform_buffer_offset_alignment: 256,
             compressed_bc: false,
@@ -446,6 +446,35 @@ impl gpu::Device for FakeDevice {
     }
 
     fn graphics_pipeline(&self, desc: &gpu::GraphicsPipelineDesc<'_>) -> Result<gfx::GraphicsPipeline> {
+        if desc.colors.len() as u32 > self.caps.max_color_attachments {
+            return Err(Error(format!(
+                "pipeline '{}' uses {} color attachments > limit {}",
+                desc.label,
+                desc.colors.len(),
+                self.caps.max_color_attachments
+            )));
+        }
+        // Mirror WebGPU's `target_pixel_byte_cost` validation rule.
+        let mut color_bytes = 0u32;
+        for c in desc.colors {
+            let (cost, align) = match c.format {
+                gfx::Format::Rgba8
+                | gfx::Format::Rgba8Srgb
+                | gfx::Format::Bgra8
+                | gfx::Format::Bgra8Srgb => (8, 1),
+                gfx::Format::Rgb10a2Unorm
+                | gfx::Format::Rg11b10Ufloat
+                | gfx::Format::Rgba16Float => (8, 4),
+                _ => (8, 4),
+            };
+            color_bytes = color_bytes.div_ceil(align) * align + cost;
+        }
+        if color_bytes > self.caps.max_color_attachment_bytes_per_sample {
+            return Err(Error(format!(
+                "pipeline '{}' uses {} bytes/sample in color attachments > limit {}",
+                desc.label, color_bytes, self.caps.max_color_attachment_bytes_per_sample
+            )));
+        }
         let layouts = desc
             .layout
             .iter()
