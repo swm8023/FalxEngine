@@ -204,7 +204,9 @@ fn post_ao(input: Screen) -> @location(0) vec4<f32> {
     let dv = ao_column(post.inv_vp[1], origin) * (-2.0 / post.size.y);
     let dd = ao_column(post.inv_vp[2], origin);
     let bounds = vec2<i32>(post.size.xy) - 1;
-    let seed = noise(vec2<f32>(p));
+    let sample_px = floor(input.position.xy);
+    let taa_phase = select(0.0, fract(post.time.y * 0.61803399), post.options.w > 0.5);
+    let seed = fract(noise(sample_px) + taa_phase);
     let slices = select(3, 4, post.ao.z > 0.5);
     var visibility = 0.0;
     var bent_sum = vec3<f32>(0.0);
@@ -215,7 +217,7 @@ fn post_ao(input: Screen) -> @location(0) vec4<f32> {
         let tangent = safe_unit(ray - dot(ray, v) * v);
         let proj = vec2<f32>(max(dot(n, v), 0.0001), dot(n, tangent));
         let baseline = vec2<f32>(proj.y, -proj.y) * inverseSqrt(dot(proj, proj));
-        let phase = fract(seed * 7.0 + 0.37 * f32(slice));
+        let phase = fract(noise(sample_px + vec2<f32>(17.0, 31.0)) + taa_phase * 0.75487767 + 0.37 * f32(slice));
         var horizon = baseline;
         for (var s = 0; s < 5; s++) {
             let t = (f32(s) + phase) / 5.0;

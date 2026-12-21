@@ -302,7 +302,7 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, n_dot_l: f32) -> f32 {
 fn soft_shadow(pos: vec3<f32>, surface_normal: vec3<f32>, light: vec3<f32>, screen: vec2<f32>) -> f32 {
     let texel = view.shadow_params.w;
     let nl = clamp(dot(surface_normal, light), 0.0, 1.0);
-    let offset = 24.0 * texel * sqrt(max(0.0, 1.0 - nl * nl));
+    let offset = 4.0 * texel * sqrt(max(0.0, 1.0 - nl * nl));
     let receiver = pos + surface_normal * offset;
     let ndc = (view.shadow_view_projection * vec4<f32>(receiver, 1.0)).xyz;
     let uv = vec2<f32>(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);
@@ -311,10 +311,11 @@ fn soft_shadow(pos: vec3<f32>, surface_normal: vec3<f32>, light: vec3<f32>, scre
     let z = ndc.z - view.shadow_params.z * max(1.0 - nl, 0.18);
     let radius = clamp(view.light_direction.w, 1.e-5, 0.05);
     let dim = vec2<i32>(i32(textureDimensions(shadow_map).x));
-    // Search and filter in light space, following the receiver plane on
-    // both passes. Otherwise the floor becomes its own blocker at sunset.
+    // Follow the receiver plane only within a bounded depth window (~3.5 cm)
+    // so wide PCSS penumbra kernels cannot extrapolate past thin frames or walls.
     let ln = (view.shadow_view_projection * vec4<f32>(surface_normal, 0.)).xyz;
     let slope = vec2<f32>(ln.x, -ln.y) * ((12. * 24. / 59.5) / max(nl, 0.16));
+    let max_slope_dz = 0.0006;
     let search = clamp(radius * 4. / 24., texel, texel * 32.);
     let phase = fract(dot(screen, vec2<f32>(0.75487767,0.5698403)) + view.eye.w);
     let angle = phase * 6.2831853;
@@ -326,7 +327,8 @@ fn soft_shadow(pos: vec3<f32>, surface_normal: vec3<f32>, light: vec3<f32>, scre
         let p = vec2<i32>((uv + offset_dir * (search * radial)) * vec2<f32>(dim));
         let depth = textureLoad(shadow_map, clamp(p, vec2<i32>(0), dim - 1), 0);
         let delta = (vec2<f32>(p) + 0.5) * texel - uv;
-        let gap = (z + dot(slope, delta) - depth) * 59.5;
+        let dz = clamp(dot(slope, delta), -max_slope_dz, max_slope_dz);
+        let gap = (z + dz - depth) * 59.5;
         // Ignore a candidate if even the edge ray of the sun disk would
         // miss it. Prefer close occluders to avoid broad light leaks where
         // a near prop and the far window share a shadow footprint.
@@ -342,7 +344,8 @@ fn soft_shadow(pos: vec3<f32>, surface_normal: vec3<f32>, light: vec3<f32>, scre
     var visible = 0.;
     for (var j = 0; j < 32; j++) {
         let delta = size * offset_dir * sqrt((f32(j)+0.5)/32.);
-        visible += sun_compare(uv + delta, z + dot(slope,delta));
+        let dz = clamp(dot(slope, delta), -max_slope_dz, max_slope_dz);
+        visible += sun_compare(uv + delta, z + dz);
         offset_dir = turn * offset_dir;
     }
     return visible / 32.;
@@ -472,8 +475,8 @@ fn directional_specular_occlusion(
     let a = clamp(ao, 0.0, 1.0);
     if (a >= 0.999) { return 1.0; }
     let r = clamp(roughness, 0.04, 1.0);
-    let theta_v = acos(sqrt(clamp(1.0 - a, 0.0, 1.0)));
-    let theta_s = clamp(acos(clamp(1.0 - r * r, 0.0, 1.0)), 0.10, 1.5707963);
+    let theta_v = acos(clamp(1.0 - a, 0.0, 1.0));
+    let theta_s = clamp(acos(clamp(1.0 - r * r, 0.0, 1.0)), 0.22, 1.5707963);
     let d_occ = acos(clamp(dot(r_dir, bent_world), -1.0, 1.0));
     let d_open = acos(clamp(dot(r_dir, geom_n), -1.0, 1.0));
     let occ = cone_cap_overlap(theta_s, theta_v, d_occ);
@@ -497,6 +500,15 @@ fn combine_specular_occlusion(
 ) -> f32 {
     let static_so = scalar_specular_occlusion(n_dot_v, static_ao, roughness);
     return min(static_so, screen_specular_occlusion(r_dir, n_dot_v, roughness));
+}
+
+fn rect_hemisphere_visibility(delta: vec3<f32>, facing: f32, right: vec3<f32>, up: vec3<f32>,
+                              size: vec2<f32>, r: vec3<f32>, cosine: f32, geom_n: vec3<f32>) -> f32 {
+    if (cosine <= 0.001) { return 0.0; }
+    let hit = r * (facing / cosine) - delta;
+    let loc = clamp(vec2<f32>(dot(hit, right), dot(hit, up)), -size, size);
+    let to_rect = delta + right * loc.x + up * loc.y;
+    return smoothstep(-0.02, 0.08, dot(geom_n, unit_vector(to_rect)));
 }
 
 // Approximate the integral of the microfacet lobe over an oriented
@@ -576,14 +588,16 @@ fn rectangle(light: PunctualLight, axis: vec4<f32>, delta: vec3<f32>, dist2: f32
     let right = unit_vector(axis.xyz);
     let up = cross(right, forward);
     let f0 = surface_f0;
+    let base_hemi = rect_hemisphere_visibility(delta, facing, right, up, size, ray, cosine, ao_geom_n);
     var light_spec = rect_reflection(delta, facing, right, up, size, ray, cosine,
                                      base_nv, roughness, f0, light.cone_params.z)
-                   * base_unresolved;
+                   * base_unresolved * base_hemi;
     if (coat > 0.0) {
         let nv = clamp(dot(coat_n, v), 0., 1.);
+        let top_hemi = rect_hemisphere_visibility(delta, facing, right, up, size, top_ray, top_cosine, ao_geom_n);
         let top = rect_reflection(delta, facing, right, up, size, top_ray, top_cosine,
                                   nv, top_rough, vec3<f32>(0.04), light.cone_params.z);
-        light_spec = light_spec * (1.0 - coat * coat_fresnel(nv)) + top * coat * coat_unresolved;
+        light_spec = light_spec * (1.0 - coat * coat_fresnel(nv)) + top * coat * coat_unresolved * top_hemi;
     }
     return result + light_spec;
 }
