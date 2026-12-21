@@ -562,6 +562,17 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
       assert.ok(r.rectBehind < 1e-3,
         `rect light strictly behind geometric plane should be occluded: ${r.rectBehind}`);
     });
+    await t.test("backlit normal-mapped surface respects geometric shadow terminator while preserving cloth translucency", () => {
+      assert.ok(r.terminatorOpaque < 1e-3,
+        `normal map facing backlit sun behind geom_n should not leak direct specular/diffuse: ${r.terminatorOpaque}`);
+      assert.ok(r.terminatorTranslucent > 0.04,
+        `back-side cloth translucency scatter should stay visible behind geom_n: ${r.terminatorTranslucent}`);
+    });
+    await t.test("soft_shadow scales slope clamp at grazing incidence to avoid leaking across thin curtain folds", () => {
+      assert.ok(r.foldLit > 0.1, "unoccluded grazing fold should still receive sunlight: " + r.foldLit);
+      assert.ok(r.foldShadowed < 0.005,
+        `grazing fold (nl=0.05) behind 2.5cm occluder should stay shadowed: ${r.foldShadowed} (lit=${r.foldLit})`);
+    });
   } finally {
     await browser.close();
   }
@@ -913,6 +924,45 @@ async function measureLitSpecularOcclusion({ code, variant }) {
   };
   const rectBehind = await renderCenter({ view: rectBehindView, material: { roughness: 0.5 }, textures: { screen_ao: aoFull } });
 
+  // Backlit surface (geom_n=(0,0,1), sun_dir=(0.98869,0,-0.15) behind geometric plane) with normal map tilting +X.
+  const backlitView = {
+    eye: [-0.95, 0, 0.31225, 0],
+    light_direction: [0.98869, 0, -0.15, 0],
+    light_color: [10, 10, 10, 0],
+    shadow_params: [0, 0, 0, 0],
+    env_params: [0, 1, 0, 0],
+  };
+  const tiltedNormalTex = tex2d([0.85, 0.5, 0.85, 1]);
+  const terminatorOpaque = await renderCenter({
+    view: backlitView,
+    material: { base_color: [0.6, 0.2, 0.2, 1], roughness: 0.85, sheen: 0.2, translucency: 0, texture_flags: 2, normal_scale: 1 },
+    textures: { normal_texture: tiltedNormalTex, screen_ao: aoFull },
+  });
+  const terminatorTranslucent = await renderCenter({
+    view: backlitView,
+    material: { base_color: [0.6, 0.2, 0.2, 1], roughness: 0.85, sheen: 0.2, translucency: 0.25, texture_flags: 0 },
+    textures: { screen_ao: aoFull },
+  });
+
+  // Grazing curtain fold (nl=0.05) behind a 2.5cm fold crest (depth 0.49958 vs receiver 0.50).
+  const foldShadow = depthTex(0.49958, shadowDim);
+  const foldShadowVp = [
+    0.05 / 12, 0, -0.99875 / 59.5, 0,
+    0, 1 / 12, 0, 0,
+    -0.99875 / 12, 0, -0.05 / 59.5, 0,
+    0, 0, 0.5, 1,
+  ];
+  const foldView = {
+    shadow_view_projection: foldShadowVp,
+    eye: [-0.95, 0, 0.31225, 0],
+    light_direction: [0.99875, 0, 0.05, 0.05],
+    light_color: [40, 40, 40, 0],
+    shadow_params: [0, 1, 0.0001, 1 / shadowDim],
+    env_params: [0, 1, 0, 0],
+  };
+  const foldLit = await renderCenter({ view: foldView, material: matteWhite, textures: { shadow_map: openShadow } });
+  const foldShadowed = await renderCenter({ view: foldView, material: matteWhite, textures: { shadow_map: foldShadow } });
+
   const error = await device.popErrorScope();
   device.destroy();
   if (error) throw Error(error.message);
@@ -921,6 +971,7 @@ async function measureLitSpecularOcclusion({ code, variant }) {
     rectOpen, rectBlocked, punctualOpen, punctualBlocked, shadowedOpen, shadowedBlocked,
     fallbackOpen, fallbackMatOccluded, fallbackHorizonOccluded, planarOpen, planarBlocked,
     grazingOpen, grazingMildOccluded, sunLit, sunShadowed, rectBehind,
+    terminatorOpaque, terminatorTranslucent, foldLit, foldShadowed,
   };
 }
 

@@ -312,10 +312,11 @@ fn soft_shadow(pos: vec3<f32>, surface_normal: vec3<f32>, light: vec3<f32>, scre
     let radius = clamp(view.light_direction.w, 1.e-5, 0.05);
     let dim = vec2<i32>(i32(textureDimensions(shadow_map).x));
     // Follow the receiver plane only within a bounded depth window (~3.5 cm)
-    // so wide PCSS penumbra kernels cannot extrapolate past thin frames or walls.
+    // that tapers at grazing incidence so wide PCSS kernels cannot punch through
+    // thin curtain folds, window frames, or exterior walls.
     let ln = (view.shadow_view_projection * vec4<f32>(surface_normal, 0.)).xyz;
     let slope = vec2<f32>(ln.x, -ln.y) * ((12. * 24. / 59.5) / max(nl, 0.16));
-    let max_slope_dz = 0.0006;
+    let max_slope_dz = 0.0006 * smoothstep(0.0, 0.20, nl);
     let search = clamp(radius * 4. / 24., texel, texel * 32.);
     let phase = fract(dot(screen, vec2<f32>(0.75487767,0.5698403)) + view.eye.w);
     let angle = phase * 6.2831853;
@@ -375,7 +376,8 @@ fn fabric(base: vec3<f32>, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> vec3<f32
     let inv=1./max(silk.a*silk.a,0.0025);
     let d=(2.+inv)*0.15915494*pow(max(0.,1.-nh*nh),0.5*inv);
     let vis=0.25/max(0.0001,nv+max(nl,0.)-nv*max(nl,0.));
-    return (scatter + fibers) * 0.31830989 + silk.rgb*d*vis*max(0.,nl);
+    let front_horizon = smoothstep(0.0, 0.15, dot(ao_geom_n, l));
+    return (scatter + fibers * front_horizon) * 0.31830989 + silk.rgb*d*vis*max(0.,nl)*front_horizon;
 }
 
 // Schlick transmittance of a neutral varnish or glaze (IOR about 1.5).
@@ -416,7 +418,9 @@ fn illuminate(base: vec3<f32>, metallic: f32, roughness: f32, n: vec3<f32>, coat
     let angular = schlick_weight(dot(v, half_dir));
     let f=mix(surface_f0,surface_f90,angular);
     let a2=area_alpha_squared(roughness,variance);
-    var under=direct_ggx(base,metallic,a2,n,v,l,half_dir,energy,diffuse_weight,f);
+    let front_horizon = smoothstep(0.0, 0.15, dot(ao_geom_n, l));
+    let front_energy = energy * front_horizon;
+    var under=direct_ggx(base,metallic,a2,n,v,l,half_dir,front_energy,diffuse_weight,f);
     if (anisotropy>0.){
         // Elliptic GGX distribution. Preserve the diffuse term and replace the specular lobe.
         let ax=mix(sqrt(a2),1.,anisotropy*anisotropy);
@@ -426,13 +430,13 @@ fn illuminate(base: vec3<f32>, metallic: f32, roughness: f32, n: vec3<f32>, coat
         let d=dot(q,q);
         let iso=1.+(a2-1.)*h.z*h.z;
         let ratio=iso*iso/max(1.e-14,a2*ax*ay*d*d);
-        under+=direct_ggx(vec3<f32>(0.),metallic,a2,n,v,l,half_dir,energy,0.,f)*(ratio-1.);
+        under+=direct_ggx(vec3<f32>(0.),metallic,a2,n,v,l,half_dir,front_energy,0.,f)*(ratio-1.);
     }
     if(retro>0.){
         let back=reflect(-v,n);
         let h=unit_vector(back+l);
         let fresnel=mix(surface_f0,surface_f90,schlick_weight(dot(back,h)));
-        under=mix(under,direct_ggx(base,metallic,a2,n,back,l,h,energy,diffuse_weight,fresnel),retro);
+        under=mix(under,direct_ggx(base,metallic,a2,n,back,l,h,front_energy,diffuse_weight,fresnel),retro);
     }
     under+=fabric(base,n,v,l)*energy*diffuse_weight;
     let coat = top_weight;
@@ -440,7 +444,7 @@ fn illuminate(base: vec3<f32>, metallic: f32, roughness: f32, n: vec3<f32>, coat
     let ac = area_alpha_squared(top_rough, variance);
     let fresnel = 0.04 + 0.96 * angular;
     let reflected = direct_ggx(vec3<f32>(0.0), 0.0, ac, coat_n, v, l,
-                               half_dir, energy, 1.0, vec3<f32>(fresnel));
+                               half_dir, front_energy, 1.0, vec3<f32>(fresnel));
     return under * (1.0 - coat * fresnel) + coat * reflected;
 }
 
