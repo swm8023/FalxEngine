@@ -220,9 +220,17 @@ impl WgpuDevice {
         if timestamp_query {
             required_features |= wgpu::Features::TIMESTAMP_QUERY;
         }
-        // Compact 4x32-bit GBuffer + SceneColor fits within the portable WebGPU
-        // baseline limits (<= 32 B/sample, <= 8 attachments, <= 16 sampled textures).
-        let required_limits = wgpu::Limits::default();
+        // Five color attachments (`SceneColor` + 4x32-bit GBuffer) use 20-24 B/px physically,
+        // while WebGPU's `target_pixel_byte_cost` bills each Rg11b10/Rgba16F/Rgb10a2/Rgba8
+        // target at 8 B/sample (5 * 8 = 40). Request 40 when supported while keeping sampled
+        // textures at the portable 16-texture WebGPU baseline.
+        let supported = adapter.limits();
+        let mut required_limits = wgpu::Limits::default();
+        if supported.max_color_attachments >= 5
+            && supported.max_color_attachment_bytes_per_sample >= 40
+        {
+            required_limits.max_color_attachment_bytes_per_sample = 40;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Falx device"),
