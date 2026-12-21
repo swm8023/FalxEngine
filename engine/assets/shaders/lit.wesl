@@ -135,6 +135,11 @@ var<private> fiber_axis:vec3<f32>;
 var<private> anisotropy:f32;
 var<private> retro:f32;
 var<private> volume_depth:f32;
+var<private> ao_screen:f32;
+var<private> ao_bent:vec3<f32>;
+var<private> ao_has_bent:bool;
+var<private> ao_geom_n:vec3<f32>;
+var<private> ao_material:f32;
 
 @vertex
 fn vertex_main(
@@ -394,6 +399,64 @@ fn illuminate(base: vec3<f32>, metallic: f32, roughness: f32, n: vec3<f32>, coat
     return under * (1.0 - coat * fresnel) + coat * reflected;
 }
 
+// Scalar Lagarde specular occlusion for static material/baked occlusion and AO-off fallback.
+fn scalar_specular_occlusion(n_dot_v: f32, ao: f32, roughness: f32) -> f32 {
+    let a = clamp(ao, 0.0, 1.0);
+    let nv = clamp(n_dot_v, 0.0, 1.0);
+    let r = clamp(roughness, 0.04, 1.0);
+    return clamp(pow(max(nv + a, 1e-5), exp2(-16.0 * r - 1.0)) - 1.0 + a, 0.0, 1.0);
+}
+
+// Smooth spherical-cap intersection proxy between a specular lobe cone (theta_s)
+// and a visibility cone (theta_v) separated by angle d.
+fn cone_cap_overlap(theta_s: f32, theta_v: f32, d: f32) -> f32 {
+    let t_min = min(theta_s, theta_v);
+    let t_max = max(theta_s, theta_v);
+    let t = clamp((d - (t_max - t_min)) / max(2.0 * t_min, 1e-5), 0.0, 1.0);
+    let s = 1.0 - t * t * (3.0 - 2.0 * t);
+    return s * (1.0 - cos(t_min));
+}
+
+// Directional cone-vs-cone specular occlusion from screen-space GTAO (ao, bent_world),
+// normalized against the unoccluded geometric hemisphere so open flat/normal-mapped
+// surfaces preserve full reflection across all viewing angles.
+fn directional_specular_occlusion(
+    r_dir: vec3<f32>,
+    roughness: f32,
+    ao: f32,
+    bent_world: vec3<f32>,
+    geom_n: vec3<f32>,
+) -> f32 {
+    let a = clamp(ao, 0.0, 1.0);
+    if (a >= 0.999) { return 1.0; }
+    let r = clamp(roughness, 0.04, 1.0);
+    let theta_v = acos(sqrt(clamp(1.0 - a, 0.0, 1.0)));
+    let theta_s = clamp(acos(clamp(1.0 - r * r, 0.0, 1.0)), 0.10, 1.5707963);
+    let d_occ = acos(clamp(dot(r_dir, bent_world), -1.0, 1.0));
+    let d_open = acos(clamp(dot(r_dir, geom_n), -1.0, 1.0));
+    let occ = cone_cap_overlap(theta_s, theta_v, d_occ);
+    let unocc = cone_cap_overlap(theta_s, 1.5707963, d_open);
+    if (unocc < 1e-4) { return a; }
+    return clamp(occ / unocc, 0.0, 1.0);
+}
+
+fn screen_specular_occlusion(r_dir: vec3<f32>, n_dot_v: f32, roughness: f32) -> f32 {
+    if (ao_has_bent) {
+        return directional_specular_occlusion(r_dir, roughness, ao_screen, ao_bent, ao_geom_n);
+    }
+    return scalar_specular_occlusion(n_dot_v, ao_screen, roughness);
+}
+
+fn combine_specular_occlusion(
+    r_dir: vec3<f32>,
+    n_dot_v: f32,
+    roughness: f32,
+    static_ao: f32,
+) -> f32 {
+    let static_so = scalar_specular_occlusion(n_dot_v, static_ao, roughness);
+    return min(static_so, screen_specular_occlusion(r_dir, n_dot_v, roughness));
+}
+
 // Approximate the integral of the microfacet lobe over an oriented
 // rectangle. In the reflection plane, the two edge integrals have smooth
 // GGX-like tails. Oblique projections widen the footprint along the tilt.
@@ -448,27 +511,39 @@ fn rectangle(light: PunctualLight, axis: vec4<f32>, delta: vec3<f32>, dist2: f32
     // Integrate the emitter over the unoccluded part of the reflected
     // footprint. Where its luminous surface is already in the capture,
     // only add the difference in incident radiance.
-    var specular_weight = horizon;
     let captured = mirror.sample_color;
+    var plane_vis = 1.0;
     if (captured.w > 0.) {
-        specular_weight = min(horizon, plane_visibility(mirror, max(0., sqrt(dist2) - light.cone_params.z)));
+        plane_vis = plane_visibility(mirror, max(0., sqrt(dist2) - light.cone_params.z));
     }
+    let static_ao = min(ao_material, horizon);
+    let base_nv = clamp(dot(n, v), 0.0, 1.0);
+    let base_so = combine_specular_occlusion(ray, base_nv, roughness, static_ao);
+    let base_vis = mix(min(horizon, base_so), min(horizon, plane_vis), captured.w);
     let radiance = incident / max(area, 1e-6);
-    let unresolved = max(vec3<f32>(0.), radiance * specular_weight - captured.rgb * captured.w);
-    if (all(unresolved == vec3<f32>(0.))) { return result; }
+    let base_unresolved = max(vec3<f32>(0.), radiance * base_vis - captured.rgb * captured.w);
+    var coat_unresolved = vec3<f32>(0.);
+    if (coat > 0.0) {
+        let coat_nv = clamp(dot(coat_n, v), 0.0, 1.0);
+        let coat_so = combine_specular_occlusion(top_ray, coat_nv, max(top_rough, 0.045), static_ao);
+        let coat_vis = mix(min(horizon, coat_so), min(horizon, plane_vis), captured.w);
+        coat_unresolved = max(vec3<f32>(0.), radiance * coat_vis - captured.rgb * captured.w);
+    }
+    if (all(base_unresolved == vec3<f32>(0.)) && all(coat_unresolved == vec3<f32>(0.))) { return result; }
 
     let right = unit_vector(axis.xyz);
     let up = cross(right, forward);
     let f0 = surface_f0;
     var light_spec = rect_reflection(delta, facing, right, up, size, ray, cosine,
-                                     clamp(dot(n,v), 0., 1.), roughness, f0, light.cone_params.z);
+                                     base_nv, roughness, f0, light.cone_params.z)
+                   * base_unresolved;
     if (coat > 0.0) {
-        let nv = clamp(dot(coat_n,v), 0., 1.);
+        let nv = clamp(dot(coat_n, v), 0., 1.);
         let top = rect_reflection(delta, facing, right, up, size, top_ray, top_cosine,
                                   nv, top_rough, vec3<f32>(0.04), light.cone_params.z);
-        light_spec = light_spec * (1.0-coat*coat_fresnel(nv)) + top*coat;
+        light_spec = light_spec * (1.0 - coat * coat_fresnel(nv)) + top * coat * coat_unresolved;
     }
-    return result + light_spec * unresolved;
+    return result + light_spec;
 }
 
 fn cell_sample(uv: vec2<f32>, grid: vec2<f32>, frame: f32) -> vec3<f32> {
@@ -1060,6 +1135,22 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         baked = textureSampleLevel(lightmap, ibl_sampler, input.uv1, 0.0);
     }
     let horizon = baked.a;
+    // A one-texel white fallback keeps the legacy material ABI and needs no AO pass.
+    ao_screen = 1.0;
+    ao_bent = geom_n;
+    ao_has_bent = false;
+    ao_geom_n = geom_n;
+    ao_material = occlusion;
+    if (!capture && textureDimensions(screen_ao).x > 1u) {
+        let ao_dims = vec2<i32>(textureDimensions(screen_ao)) - 1;
+        let ao_sample = textureLoad(screen_ao, clamp(vec2<i32>(input.clip_position.xy), vec2<i32>(0), ao_dims), 0);
+        ao_screen = clamp(ao_sample.r, 0.0, 1.0);
+        if (dot(ao_sample.gba, ao_sample.gba) > 1e-4) {
+            ao_bent = unit_vector(ao_sample.gba);
+            ao_has_bent = true;
+        }
+    }
+    let visibility = min(occlusion, ao_screen);
     let sun_energy = view.light_color.rgb * shadow;
     var color = illuminate(base, metallic, roughness, n, coat_n, v, sun_dir, sun_energy, 0.25*sun_radius*sun_radius,
                            select(1.0, 1.0 - view.light_color.w, has_bake));
@@ -1110,8 +1201,18 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             if (atten <= 0.) { continue; }
         }
         var spec_visibility = horizon;
-        if (mirror.sample_color.w > 0. && diffuse_weight < 1.) {
-            spec_visibility = min(horizon, plane_visibility(mirror, max(0., sqrt(dist2) - radius)));
+        if (diffuse_weight < 1.) {
+            var local_vis = horizon;
+            if (light.color_intensity.w == 0.) {
+                let p_so = combine_specular_occlusion(l_dir, max(dot(n, v), 0.0), roughness, min(occlusion, horizon));
+                local_vis = min(horizon, p_so);
+            }
+            if (mirror.sample_color.w > 0.) {
+                let plane_vis = min(horizon, plane_visibility(mirror, max(0., sqrt(dist2) - radius)));
+                spec_visibility = mix(local_vis, plane_vis, mirror.sample_color.w);
+            } else {
+                spec_visibility = local_vis;
+            }
         }
         let energy = light.color_intensity.rgb * atten * mix(1.,spec_visibility,1.-diffuse_weight);
         let variance = 0.25 * radius2 / max(dist2 + radius2, 1.0e-6);
@@ -1131,7 +1232,8 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let multiple = single*mean_f*missing/max(vec3<f32>(1.e-5),1.-mean_f*missing);
     let k_d = max(vec3<f32>(0.),1.-single-multiple) * (1.0 - metallic);
     let bent=unit_vector(mix(n,unit_vector(v-fiber_axis*dot(fiber_axis,v)),anisotropy*(1.-roughness)*0.65));
-    let r_dir = probe_ray(input.world_position, mix(reflect(-v, bent),v,retro));
+    let r_refl = unit_vector(mix(reflect(-v, bent), v, retro));
+    let r_dir = probe_ray(input.world_position, r_refl);
     let distance_to_edge = min(input.world_position-view.probe_min.xyz, view.probe_max.xyz-input.world_position);
     let inside = select(1.0, smoothstep(-0.08, 0.05, min(distance_to_edge.x, min(distance_to_edge.y, distance_to_edge.z))),
         view.probe_position.w > 0.5);
@@ -1144,27 +1246,24 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // Reflected colour already contains the incident radiance.
     let probe_gain = view.ibl_ambient.w * view.env_params.z * inside;
     let under_hit = hit.w * (1. - 0.85*smoothstep(0.04,0.41,roughness-ray_roughness)*(1.-mirror.sample_color.w));
-    let ibl_spec = mix(prefiltered*probe_gain*horizon, hit.rgb, under_hit) * single;
+    let static_ao = min(occlusion, horizon);
+    let base_screen_so = screen_specular_occlusion(r_refl, n_dot_v, roughness);
+    let base_so = min(scalar_specular_occlusion(n_dot_v, static_ao, roughness), base_screen_so);
+    let base_hit_so = mix(min(occlusion, mix(visibility, base_screen_so, 0.5)), visibility, mirror.sample_color.w);
+    let ibl_spec = mix(prefiltered*probe_gain*min(horizon, base_so), hit.rgb*base_hit_so, under_hit) * single;
     let response = base*k_d + multiple;
 
-    // A one-texel white fallback keeps the legacy material ABI and needs no AO pass.
-    var visibility = occlusion;
-    if (textureDimensions(screen_ao).x > 1u) {
-        let contact = textureLoad(screen_ao, vec2<i32>(input.clip_position.xy), 0).r;
-        visibility = min(visibility, contact);
-    }
     var indirect: vec3<f32>;
     if (has_bake) {
         // Do not add ambient/IBL diffuse a second time. The bake contains
         // static visibility. Use contact AO sparingly for dynamic occluders.
         let diffuse = baked.rgb * baked.rgb * obj_lighting.x * response;
-        indirect = diffuse * mix(1.0, visibility, 0.32) + ibl_spec * visibility;
+        indirect = diffuse * mix(1.0, visibility, 0.32) + ibl_spec;
     } else {
         let irradiance = textureSampleLevel(irradiance_map, ibl_sampler, n, 0.0).rgb;
         let ibl_diff = irradiance * response * inside;
-        let ibl = ibl_diff * view.ibl_ambient.w * view.env_params.z + ibl_spec;
         let ambient = view.ibl_ambient.rgb * base * (1.0 - metallic);
-        indirect = (ibl + ambient) * visibility;
+        indirect = (ibl_diff * view.ibl_ambient.w * view.env_params.z + ambient) * visibility + ibl_spec;
     }
     // A baked single-sided receiver records the front hemisphere. Thin
     // leaves and fabrics also transmit part of the opposing irradiance.
@@ -1176,15 +1275,22 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let coat = top_weight;
     if (coat > 0.0) {
         let rc = max(top_rough, 0.045);
-        let direction = probe_ray(input.world_position, reflect(-v, coat_n));
+        let coat_refl = reflect(-v, coat_n);
+        let direction = probe_ray(input.world_position, coat_refl);
         let top = textureSampleLevel(prefilter_map, ibl_sampler, direction, rc * view.env_params.x).rgb;
         let nv = max(dot(coat_n, v), 0.0);
         let lut = textureSampleLevel(brdf_lut, ibl_sampler, vec2<f32>(nv, rc), 0.0).rg;
-        let spec = mix(top*probe_gain*horizon, hit.rgb, hit.w) * (0.04 * lut.x + lut.y);
-        indirect = indirect * (1.0 - coat * coat_fresnel(nv)) + coat * spec * visibility;
+        let coat_screen_so = screen_specular_occlusion(coat_refl, nv, rc);
+        let coat_so = min(scalar_specular_occlusion(nv, static_ao, rc), coat_screen_so);
+        let coat_hit_so = mix(min(occlusion, mix(visibility, coat_screen_so, 0.5)), visibility, mirror.sample_color.w);
+        let spec = mix(top*probe_gain*min(horizon, coat_so), hit.rgb*coat_hit_so, hit.w) * (0.04 * lut.x + lut.y);
+        indirect = indirect * (1.0 - coat * coat_fresnel(nv)) + coat * spec;
     }
-    indirect+=silk.rgb*(view.ibl_ambient.rgb+prefiltered*probe_gain)*visibility*
-        pow(1.-min(n_dot_v,1.),mix(5.,1.,silk.w));
+    if (any(silk.rgb > vec3<f32>(0.0))) {
+        let silk_so = combine_specular_occlusion(r_refl, n_dot_v, max(silk.w, 0.25), static_ao);
+        indirect += silk.rgb * (view.ibl_ambient.rgb * visibility + prefiltered * probe_gain * min(horizon, silk_so))
+            * pow(1. - min(n_dot_v, 1.), mix(5., 1., silk.w));
+    }
     var lit = color + indirect + emissive;
     if (capture && view.reflection.w < 0. && view.probe_position.w > 0.) {
         // The main atmospheric pass runs after the reflection is sampled.

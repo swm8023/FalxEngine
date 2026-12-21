@@ -153,6 +153,26 @@ test("WebGPU post-processing pixel responses", { timeout: 90000 }, async (t) => 
       near(half, (same + 1) / 2);
       near(sky, 1);
     });
+    await t.test("GTAO bent normal tilts away from near occluders and degrades with AO strength", () => {
+      const { flat, leftWall, rightWall, zeroStrength, sky } = result.bent;
+      for (const sample of [flat, leftWall, rightWall, zeroStrength, sky]) {
+        assert.ok(sample.every(Number.isFinite), "bent sample must be finite: " + JSON.stringify(sample));
+      }
+      near(flat[0], 1, 0.01);
+      assert.ok(Math.abs(flat[1]) < 0.02 && Math.abs(flat[2]) < 0.02 && flat[3] > 0.99);
+      assert.ok(leftWall[0] < 0.92, "left wall should occlude AO: " + leftWall[0]);
+      assert.ok(leftWall[1] > 0.15 && leftWall[3] > 0.5, "bent normal should tilt toward +X away from left wall: " + JSON.stringify(leftWall));
+      near(Math.hypot(leftWall[1], leftWall[2], leftWall[3]), 1, 0.02);
+      assert.ok(rightWall[0] < 0.92, "right wall should occlude AO: " + rightWall[0]);
+      assert.ok(rightWall[1] < -0.15 && rightWall[3] > 0.5, "bent normal should tilt toward -X away from right wall: " + JSON.stringify(rightWall));
+      near(Math.hypot(rightWall[1], rightWall[2], rightWall[3]), 1, 0.02);
+      near(zeroStrength[0], 1, 0.01);
+      assert.ok(Math.abs(zeroStrength[1]) < 0.02 && zeroStrength[3] > 0.99);
+      near(sky[0], 1);
+      near(sky[1], 0);
+      near(sky[2], 0);
+      near(sky[3], 0);
+    });
     await t.test("transmission preserves linear radiance and encodes remaining depth", () => {
       const [hdr, remaining] = result.snapshot;
       near(hdr, 6.25);
@@ -348,6 +368,53 @@ async function measure({ code, passes }) {
   out.ao = [await smooth(raw), await smooth(neighborhood(1)), await smooth(neighborhood(3)),
     await smooth(neighborhood(1), 0.5), await smooth(neighborhood(1), 1, depth(1))];
 
+  // Real right-handed orthographic camera looking along -Z (depth 0 near, depth 1 far).
+  const orthoInvVp = [1, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, -2, 0, 0, 0, 0, 1];
+  const orthoBase = { inv_vp: orthoInvVp, size: [width, height, 1, 3], eye: [0, 0, 10, 1] };
+  function depthStep(splitX, leftD, rightD) {
+    const tex = device.createTexture({ size: [width, height], format: "depth32float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
+    const stepMod = device.createShaderModule({ code: `
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+        let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+        return vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
+      }
+      @fragment fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
+        return select(${rightD}, ${leftD}, p.x < ${splitX});
+      }` });
+    const pipe = device.createRenderPipeline({ layout: "auto",
+      vertex: { module: stepMod, entryPoint: "vs" },
+      fragment: { module: stepMod, entryPoint: "fs", targets: [] },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "always" } });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
+      view: tex.createView(), depthLoadOp: "clear", depthClearValue: 1, depthStoreOp: "store",
+    } });
+    pass.setPipeline(pipe);
+    pass.draw(3);
+    pass.end();
+    queue.submit([enc.finish()]);
+    return tex;
+  }
+  const rgbaAt = async (tex, x, y) => {
+    const at = await read(tex);
+    return [at(x, y, 0), at(x, y, 1), at(x, y, 2), at(x, y, 3)];
+  };
+  const runBent = async (dTex, x, y, strength = 1) => {
+    const aoRaw = draw("ao", null, { ...orthoBase, ao: [strength, 0.5, 1] }, { depth_tex: dTex }, width, height);
+    const denoised = draw("denoise", aoRaw, { ...orthoBase, ao: [strength, 0.5, 1] }, { depth_tex: dTex }, width, height);
+    return rgbaAt(denoised, x, y);
+  };
+  const leftWallDepth = depthStep(32.0, 0.38, 0.5);
+  const rightWallDepth = depthStep(32.0, 0.5, 0.38);
+  out.bent = {
+    flat: await runBent(depth(0.5), 32, 16, 1),
+    leftWall: await runBent(leftWallDepth, 34, 16, 1),
+    rightWall: await runBent(rightWallDepth, 29, 16, 1),
+    zeroStrength: await runBent(leftWallDepth, 34, 16, 0),
+    sky: await runBent(depth(1.0), 32, 16, 1),
+  };
+
   const snapshot = await read(draw("snapshot", image(6.25), {}, { depth_tex: depth(0.999) }));
   out.snapshot = [snapshot(), snapshot(0, 0, 3)];
   // Orthographic light and camera looking along +Z, with the observer inside the test volume.
@@ -398,4 +465,373 @@ async function measure({ code, passes }) {
   device.destroy();
   if (error) throw Error(error.message);
   return out;
+}
+
+test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, async (t) => {
+  const [version, library] = JSON.parse(await readFile("dist/editor/shaders.fshader", "utf8"));
+  assert.equal(version, 1);
+  const variant = library.variants.find(v => v.role === "forward_opaque" &&
+    v.stages.find(s => s.kind === "fragment").constants.every(([, val]) => val === 0));
+  assert.ok(variant, "opaque forward lit variant must exist in shaders.fshader");
+  const code = library.sources[variant.stages[0].artifact.wgsl];
+  const browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.route("http://localhost/**", route => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
+    await page.goto("http://localhost/");
+    const r = await page.evaluate(measureLitSpecularOcclusion, { code, variant });
+    t.diagnostic("lit SO " + JSON.stringify(r));
+    for (const [k, v] of Object.entries(r)) {
+      assert.ok(Number.isFinite(v), k + " must be finite: " + v);
+    }
+
+    await t.test("base IBL specular separates aligned vs blocked bent normal at equal scalar AO", () => {
+      assert.ok(r.iblOpen > 0.05, "open IBL specular should be visible: " + r.iblOpen);
+      assert.ok(r.iblOpen > r.iblBlocked * 3.0, `iblOpen=${r.iblOpen} should far exceed iblBlocked=${r.iblBlocked}`);
+    });
+    await t.test("clearcoat IBL specular responds directionally to bent normal", () => {
+      assert.ok(r.coatOpen > 0.05, "open clearcoat should be visible: " + r.coatOpen);
+      assert.ok(r.coatOpen > r.coatBlocked * 3.0, `coatOpen=${r.coatOpen} should far exceed coatBlocked=${r.coatBlocked}`);
+    });
+    await t.test("glTF sheen IBL responds directionally to bent normal", () => {
+      assert.ok(r.sheenOpen > 0.05, "open sheen should be visible: " + r.sheenOpen);
+      assert.ok(r.sheenOpen > r.sheenBlocked * 2.0, `sheenOpen=${r.sheenOpen} should exceed sheenBlocked=${r.sheenBlocked}`);
+    });
+    await t.test("unshadowed rectangle light specular responds directionally to bent normal", () => {
+      assert.ok(r.rectOpen > 0.05, "open rect light should be visible: " + r.rectOpen);
+      assert.ok(r.rectOpen > r.rectBlocked * 3.0, `rectOpen=${r.rectOpen} should far exceed rectBlocked=${r.rectBlocked}`);
+    });
+    await t.test("unshadowed baked punctual light specular responds directionally while shadowed light is unchanged", () => {
+      assert.ok(r.punctualOpen > 0.05, "open punctual specular should be visible: " + r.punctualOpen);
+      assert.ok(r.punctualOpen > r.punctualBlocked * 3.0, `punctualOpen=${r.punctualOpen} should far exceed punctualBlocked=${r.punctualBlocked}`);
+      assert.ok(Math.abs(r.shadowedOpen - r.shadowedBlocked) < 1e-4, `shadowed light should not be altered by screen SO: ${r.shadowedOpen} vs ${r.shadowedBlocked}`);
+    });
+    await t.test("1x1 white screen_ao fallback applies scalar specular occlusion from material and baked horizon", () => {
+      assert.ok(r.fallbackOpen > 0.05, "fallback open IBL should be visible: " + r.fallbackOpen);
+      assert.ok(r.fallbackMatOccluded < r.fallbackOpen * 0.245,
+        `grazing material occlusion should apply Lagarde scalar SO: ${r.fallbackMatOccluded} vs ${r.fallbackOpen}`);
+      assert.ok(r.fallbackHorizonOccluded < r.fallbackOpen * 0.245,
+        `grazing baked horizon should apply Lagarde scalar SO: ${r.fallbackHorizonOccluded} vs ${r.fallbackOpen}`);
+    });
+    await t.test("planar reflection preserves resolved reflection without over-darkening from blocked bent normal", () => {
+      assert.ok(r.planarOpen > 0.05, "planar reflection should be visible: " + r.planarOpen);
+      assert.ok(r.planarBlocked > r.planarOpen * 0.85,
+        `planar reflection should not be darkened by blocked bent normal: ${r.planarBlocked} vs ${r.planarOpen}`);
+    });
+  } finally {
+    await browser.close();
+  }
+});
+
+async function measureLitSpecularOcclusion({ code, variant }) {
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) throw Error("WebGPU adapter required");
+  const device = await adapter.requestDevice();
+  const { queue } = device;
+  const format = "rgba16float";
+  const size = 9;
+  const module = device.createShaderModule({ code });
+  const errors = (await module.getCompilationInfo()).messages.filter(m => m.type === "error");
+  if (errors.length) throw Error(errors.map(m => m.message).join("\n"));
+  device.pushErrorScope("validation");
+
+  const vertexBuffer = device.createBuffer({ size: 6 * 96, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  const quad = [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]];
+  const vRaw = new ArrayBuffer(6 * 96);
+  const vF32 = new Float32Array(vRaw);
+  const vU32 = new Uint32Array(vRaw);
+  quad.forEach(([x, y], i) => {
+    const o = i * 24;
+    vF32.set([x, y, 0, 0, 0, 1, 1, 0, 0, 1, 0.5, 0.5, 0.5, 0.5, 1, 1, 1, 1, 0, 0, 0, 0], o);
+    vU32[o + 22] = 0;
+    vU32[o + 23] = 0;
+  });
+  queue.writeBuffer(vertexBuffer, 0, vRaw);
+
+  const pipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: {
+      module,
+      entryPoint: "vertex_main",
+      buffers: [{
+        arrayStride: 96,
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: "float32x3" },
+          { shaderLocation: 1, offset: 12, format: "float32x3" },
+          { shaderLocation: 2, offset: 24, format: "float32x4" },
+          { shaderLocation: 3, offset: 40, format: "float32x2" },
+          { shaderLocation: 4, offset: 48, format: "float32x2" },
+          { shaderLocation: 5, offset: 56, format: "float32x4" },
+          { shaderLocation: 6, offset: 72, format: "float32x4" },
+          { shaderLocation: 7, offset: 88, format: "uint32x2" },
+        ],
+      }],
+    },
+    fragment: {
+      module,
+      entryPoint: "fragment_main",
+      constants: { USE_ALPHA_MASK: 0, USE_PLANAR_CLIP: 0 },
+      targets: [{ format }],
+    },
+    primitive: { topology: "triangle-list", cullMode: "none" },
+  });
+
+  const linearSampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
+  const shadowSampler = device.createSampler({ compare: "less" });
+  const tex2d = (rgba, w = 1, h = 1) => {
+    const tex = device.createTexture({
+      size: [w, h], format,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    const data = new Float16Array(w * h * 4);
+    for (let i = 0; i < w * h; ++i) data.set(rgba, i * 4);
+    queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 8 }, [w, h]);
+    return tex;
+  };
+  const texCube = (rgba) => {
+    const tex = device.createTexture({
+      size: [1, 1, 6], format,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    const data = new Float16Array(6 * 4);
+    for (let i = 0; i < 6; ++i) data.set(rgba, i * 4);
+    queue.writeTexture({ texture: tex }, data, { bytesPerRow: 8, rowsPerImage: 1 }, [1, 1, 6]);
+    return tex;
+  };
+  const depthTex = () => {
+    const tex = device.createTexture({
+      size: [1, 1], format: "depth32float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    const enc = device.createCommandEncoder();
+    enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
+      view: tex.createView(), depthLoadOp: "clear", depthClearValue: 1, depthStoreOp: "store",
+    } }).end();
+    queue.submit([enc.finish()]);
+    return tex;
+  };
+
+  const black2d = tex2d([0, 0, 0, 1]);
+  const white2d = tex2d([1, 1, 1, 1]);
+  const brdf2d = tex2d([0.9, 0.05, 0, 1]);
+  const blackCube = texCube([0, 0, 0, 1]);
+  const brightCube = texCube([4, 4, 4, 1]);
+  const dummyDepth = depthTex();
+  const layerBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  const target = device.createTexture({
+    size: [size, size], format,
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+  });
+
+  const bindingOf = name => variant.bindings.find(b => b.name === name);
+  const viewMeta = bindingOf("view");
+  const matMeta = bindingOf("materials");
+  const objMeta = bindingOf("objects");
+
+  const packStruct = (meta, values, u32Fields = new Set()) => {
+    const buf = new ArrayBuffer(meta.minimum_size);
+    const f32 = new Float32Array(buf);
+    const u32 = new Uint32Array(buf);
+    for (const field of meta.fields) {
+      const val = values[field.name];
+      if (val === undefined) continue;
+      if (u32Fields.has(field.name)) u32[field.offset / 4] = val;
+      else if (typeof val === "number") f32[field.offset / 4] = val;
+      else f32.set(val, field.offset / 4);
+    }
+    return buf;
+  };
+
+  // Perspective-flagged VP that maps z=0 quad directly to NDC [-1,1]^2 with w=1.
+  const vp = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 0.5, 1];
+  const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  const defaultMapUv = Array.from({ length: 36 }, (_, i) => i % 2 === 0 ? [1, 0, 0, 0] : [0, 1, 0, 0]).flat();
+
+  async function renderCenter({ view = {}, material = {}, object = {}, textures = {} }) {
+    const viewBuf = device.createBuffer({ size: viewMeta.minimum_size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    queue.writeBuffer(viewBuf, 0, packStruct(viewMeta, {
+      view_projection: vp,
+      shadow_view_projection: identity,
+      eye: [-0.6, 0, 0.8, 0],
+      light_direction: [0, 0, 1, 0],
+      light_color: [0, 0, 0, 0],
+      shadow_params: [0, 0, 0, 0],
+      ibl_ambient: [0, 0, 0, 1],
+      env_params: [0, 1, 1, 0],
+      probe_position: [0, 0, 0, 0],
+      reflection: [0.1, 10, 5, 0],
+      planar_plane: [0, 0, 0, 0],
+      planar_transform: [0, 0, 0, 0],
+      ...view,
+    }));
+
+    const matBuf = device.createBuffer({ size: matMeta.minimum_size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    queue.writeBuffer(matBuf, 0, packStruct(matMeta, {
+      base_color: [0, 0, 0, 1],
+      emissive_factor: [0, 0, 0, 0],
+      metallic: 0,
+      roughness: 0.22,
+      normal_scale: 1,
+      occlusion_strength: 1,
+      alpha_cutoff: 0.5,
+      texture_flags: 0,
+      sheen: 0,
+      translucency: 0,
+      uv_transform: [1, 1, 0, 0],
+      layers: [0.12, 1, 1, 0],
+      detail: [0, 0, 0, 0],
+      optics: [0, 1.5, 0, 1],
+      lens: [0, 0, 0, 0],
+      pbr_data: [
+        1, 1, 1, 1, // spec color + weight
+        0, 0, 0, 0, // sheen rgb + roughness
+        0, 0, 0, 0, // iridescence
+        0, 0, 0, 1, // anisotropy, angle, retro, coat_normal_scale
+        0, 0, 0, 1, // extinction, emissive strength
+        1.5, 0, 0, 0, // ior
+      ],
+      map_uv: defaultMapUv,
+      ...material,
+    }, new Set(["texture_flags"])));
+
+    const objBuf = device.createBuffer({ size: objMeta.minimum_size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    queue.writeBuffer(objBuf, 0, packStruct(objMeta, {
+      model: identity,
+      normal_to_world: identity,
+      lightmap_uv: [1, 1, 0, 0],
+      lighting: [0, 1, 0, 0],
+      previous_model: identity,
+      flags: [0, 1, 0, 0],
+      planar_receiver_plane: [0, 0, 1, 0],
+      planar_receiver_transform: [0, 0, 0, 0],
+      ...object,
+    }));
+
+    const tMap = {
+      shadow_map: dummyDepth,
+      irradiance_map: blackCube,
+      prefilter_map: brightCube,
+      brdf_lut: brdf2d,
+      screen_ao: white2d,
+      reflection_depth: dummyDepth,
+      reflection_velocity: black2d,
+      reflection_history: black2d,
+      base_color_texture: white2d,
+      normal_texture: white2d,
+      mr_texture: white2d,
+      occlusion_texture: white2d,
+      emissive_texture: white2d,
+      detail_texture: white2d,
+      lightmap: tex2d([0, 0, 0, 1]),
+      planar_color: black2d,
+      ...textures,
+    };
+
+    const groupBindings = g => variant.bindings.filter(b => b.group === g).map(({ name, binding }) => {
+      if (name === "view") return { binding, resource: { buffer: viewBuf } };
+      if (name === "materials") return { binding, resource: { buffer: matBuf } };
+      if (name === "objects") return { binding, resource: { buffer: objBuf } };
+      if (name === "layer_texels") return { binding, resource: { buffer: layerBuf } };
+      if (name === "shadow_sampler") return { binding, resource: shadowSampler };
+      if (name === "ibl_sampler" || name === "base_color_sampler") return { binding, resource: linearSampler };
+      const tex = tMap[name];
+      const viewOpts = (name === "irradiance_map" || name === "prefilter_map") ? { dimension: "cube" } : undefined;
+      return { binding, resource: tex.createView(viewOpts) };
+    });
+
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({ colorAttachments: [{
+      view: target.createView(), loadOp: "clear", clearValue: [0, 0, 0, 0], storeOp: "store",
+    }] });
+    pass.setPipeline(pipeline);
+    pass.setVertexBuffer(0, vertexBuffer);
+    for (let g = 0; g < 3; ++g) {
+      pass.setBindGroup(g, device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(g),
+        entries: groupBindings(g),
+      }));
+    }
+    pass.draw(6);
+    pass.end();
+    const bytesPerRow = 256;
+    const readBuf = device.createBuffer({ size: bytesPerRow * size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    enc.copyTextureToBuffer({ texture: target }, { buffer: readBuf, bytesPerRow }, [size, size]);
+    queue.submit([enc.finish()]);
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const data = new Float16Array(readBuf.getMappedRange().slice(0));
+    readBuf.destroy();
+    const c = Math.floor(size / 2);
+    return data[c * (bytesPerRow / 2) + c * 4];
+  }
+
+  const aoOpen = tex2d([0.45, 0.6, 0, 0.8], size, size);
+  const aoBlocked = tex2d([0.45, -0.6, 0, 0.8], size, size);
+  const sheenEye = [-0.95, 0, 0.31225, 0];
+  const aoSheenOpen = tex2d([0.45, 0.95, 0, 0.31225], size, size);
+  const aoSheenBlocked = tex2d([0.45, -0.95, 0, 0.31225], size, size);
+
+  const iblOpen = await renderCenter({ textures: { screen_ao: aoOpen } });
+  const iblBlocked = await renderCenter({ textures: { screen_ao: aoBlocked } });
+
+  const coatMat = {
+    emissive_factor: [0, 0, 0, 1],
+    layers: [0.12, 1, 1, 0],
+    pbr_data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1.5, 0, 0, 0],
+  };
+  const coatOpen = await renderCenter({ material: coatMat, textures: { screen_ao: aoOpen } });
+  const coatBlocked = await renderCenter({ material: coatMat, textures: { screen_ao: aoBlocked } });
+
+  const sheenMat = {
+    pbr_data: [0, 0, 0, 0, 1, 1, 1, 0.3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1.5, 0, 0, 0],
+  };
+  const sheenOpen = await renderCenter({ view: { eye: sheenEye }, material: sheenMat, textures: { screen_ao: aoSheenOpen } });
+  const sheenBlocked = await renderCenter({ view: { eye: sheenEye }, material: sheenMat, textures: { screen_ao: aoSheenBlocked } });
+
+  const rectView = {
+    shadow_params: [1, 0, 0, 0],
+    env_params: [0, 1, 0, 0],
+    lights: [1.2, 0, 1.6, 3, -0.6, 0, -0.8, 10, 20, 20, 20, 0, 0, 0, 0.05, 1],
+    areas: [0, 0.5, 0, 0.5],
+  };
+  const rectOpen = await renderCenter({ view: rectView, textures: { screen_ao: aoOpen } });
+  const rectBlocked = await renderCenter({ view: rectView, textures: { screen_ao: aoBlocked } });
+
+  const punctualView = (shadowTile) => ({
+    shadow_params: [1, 0, 0, 0],
+    env_params: [0, 1, 0, 0],
+    lights: [1.2, 0, 1.6, 1, 0, 0, -1, 10, 20, 20, 20, shadowTile, 0, 0, 0.1, 1],
+  });
+  const bakedObj = { lighting: [1, 0, 0, 0] };
+  const punctualOpen = await renderCenter({ view: punctualView(0), object: bakedObj, textures: { screen_ao: aoOpen } });
+  const punctualBlocked = await renderCenter({ view: punctualView(0), object: bakedObj, textures: { screen_ao: aoBlocked } });
+  const shadowedOpen = await renderCenter({ view: punctualView(1), object: bakedObj, textures: { screen_ao: aoOpen } });
+  const shadowedBlocked = await renderCenter({ view: punctualView(1), object: bakedObj, textures: { screen_ao: aoBlocked } });
+
+  const grazingEye = [-0.9, 0, 0.43589, 0];
+  const fallbackOpen = await renderCenter({ view: { eye: grazingEye } });
+  const fallbackMatOccluded = await renderCenter({
+    view: { eye: grazingEye },
+    material: { texture_flags: 8, occlusion_strength: 1 },
+    textures: { occlusion_texture: tex2d([0.25, 0.25, 0.25, 1]) },
+  });
+  const fallbackHorizonOccluded = await renderCenter({
+    view: { eye: grazingEye },
+    object: { lighting: [1, 1, 0, 0] },
+    textures: { lightmap: tex2d([0, 0, 0, 0.25]) },
+  });
+
+  const planarObj = { planar_receiver_plane: [0, 0, 1, 0], planar_receiver_transform: [1, 1, 0, 0] };
+  const planarTex = tex2d([3, 3, 3, 0], size, size);
+  const planarMat = { roughness: 0.15 };
+  const planarOpen = await renderCenter({ material: planarMat, object: planarObj, textures: { screen_ao: aoOpen, planar_color: planarTex } });
+  const planarBlocked = await renderCenter({ material: planarMat, object: planarObj, textures: { screen_ao: aoBlocked, planar_color: planarTex } });
+
+  const error = await device.popErrorScope();
+  device.destroy();
+  if (error) throw Error(error.message);
+  return {
+    iblOpen, iblBlocked, coatOpen, coatBlocked, sheenOpen, sheenBlocked,
+    rectOpen, rectBlocked, punctualOpen, punctualBlocked, shadowedOpen, shadowedBlocked,
+    fallbackOpen, fallbackMatOccluded, fallbackHorizonOccluded, planarOpen, planarBlocked,
+  };
 }
