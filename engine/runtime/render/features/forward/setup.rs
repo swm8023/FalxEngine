@@ -36,6 +36,9 @@ struct ViewSceneContext {
     filter_objects: Vec<Option<FilterObjectMeta>>,
     object_records: Vec<Option<ViewObjectRecord>>,
     material_summaries: HashMap<AssetUid, MaterialSummary>,
+    forward_only: HashSet<AssetUid>,
+    layered: HashSet<AssetUid>,
+    excess_mirrors: bool,
     planar_receivers: Vec<([f32; 4], [f32; 4])>,
     planar_color_handles: Vec<RgHandle<TextureTag>>,
     opaque_snapshot_handle: Option<RgHandle<TextureTag>>,
@@ -54,6 +57,8 @@ struct ResolvedDraw {
 #[derive(Default)]
 pub struct FrameRendererLists {
     pub system: RendererListSystem,
+    /// Material and object storage referenced by the GBuffer's persistent slot IDs.
+    pub(super) surfaces: HashMap<usize, (gfx::Buffer, gfx::Buffer)>,
     views: Vec<Option<ViewSceneContext>>,
     list_owners: Vec<Option<usize>>,
     list_group0_pipe: Vec<Option<PipelineKey>>,
@@ -111,6 +116,8 @@ impl FrameRendererLists {
         pass: &PbrPass,
         meshes: &[Option<PreparedMesh>],
         material_summaries: HashMap<AssetUid, MaterialSummary>,
+        forward_only: HashSet<AssetUid>,
+        layered: HashSet<AssetUid>,
         lenses: &[planar::optics::Lens],
         size: [u32; 2],
         shadow_size: u32,
@@ -201,7 +208,7 @@ impl FrameRendererLists {
         };
 
         let clip_depth = !custom_vertices
-            && (pass.post_process.enabled() || !captures.surfaces.is_empty())
+            && (pass.post_process.enabled() || !captures.surfaces.is_empty() || scene.reuse_depth)
             && shader_index.planar_depth_key().is_some();
 
         // 4. Build FilterObjectMeta and ViewObjectRecord STRICTLY for the Stage 1 + Stage 2
@@ -353,6 +360,9 @@ impl FrameRendererLists {
             filter_objects,
             object_records,
             material_summaries,
+            forward_only,
+            layered,
+            excess_mirrors: captures.surfaces.values().any(|&i| i >= tiles::MAX_MIRRORS),
             planar_receivers,
             planar_color_handles: scene.planar_colors.clone(),
             opaque_snapshot_handle: None,
@@ -370,16 +380,110 @@ impl FrameRendererLists {
         name: &str,
         filter: RendererListFilter,
     ) -> RegisteredRendererList {
-        let matched = self
-            .views
+        let matched = self.match_list(view_idx, &filter);
+        self.register_matched(view_idx, graph, name, filter, matched)
+    }
+
+    fn match_list(&self, view_idx: usize, filter: &RendererListFilter) -> MatchedDrawList {
+        self.views
             .get(view_idx)
             .and_then(Option::as_ref)
             .and_then(|view| {
                 view.cull
                     .get(filter.cull_view)
-                    .map(|cull| filter_visible_draws(cull, &view.filter_objects, &filter))
+                    .map(|cull| filter_visible_draws(cull, &view.filter_objects, filter))
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// Select the same MRT count for both fields of a diverging lens.
+    pub(in crate::render::features) fn needs_layers(
+        &self,
+        idx: usize,
+        cameras: &[CullViewId],
+    ) -> bool {
+        let Some(view) = self.views.get(idx).and_then(Option::as_ref) else {
+            return false;
+        };
+        !view.layered.is_empty()
+            && cameras
+                .iter()
+                .filter_map(|&id| view.cull.get(id))
+                .any(|cull| {
+                    cull.visible_objects
+                        .iter()
+                        .filter_map(|&i| view.filter_objects[i as usize].as_ref())
+                        .flat_map(|obj| &obj.submeshes)
+                        .any(|s| view.layered.contains(&s.material_uid))
+                })
+    }
+
+    /// Partition the visible opaque queue once. Each draw shades exactly once,
+    /// including a receiver beyond the resolve's fixed set of mirror bindings.
+    pub(in crate::render::features) fn register_opaque(
+        &mut self,
+        view_idx: usize,
+        graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+        name: &str,
+        filter: RendererListFilter,
+        deferred: bool,
+        layered: bool,
+    ) -> (RegisteredRendererList, Option<RegisteredRendererList>) {
+        let mut matched = self.match_list(view_idx, &filter);
+        let mut extra = MatchedDrawList::default();
+        if deferred && let Some(view) = self.views.get(view_idx).and_then(Option::as_ref) {
+            let primary = filter.cull_view == CullViewId::PRIMARY;
+            if !view.forward_only.is_empty() || primary && view.excess_mirrors {
+                matched.refs.retain(|draw| {
+                    let forward_only = view.forward_only.contains(&draw.material_uid)
+                        || primary
+                            && draw
+                                .planar_index
+                                .is_some_and(|i| i as usize >= tiles::MAX_MIRRORS);
+                    if forward_only {
+                        extra.refs.push(*draw);
+                    }
+                    !forward_only
+                });
+                if !extra.is_empty() {
+                    for list in [&mut extra, &mut matched] {
+                        list.has_transmissive = list.refs.iter().any(|r| r.transmissive);
+                        list.planar_indices.clear();
+                        list.planar_indices
+                            .extend(list.refs.iter().filter_map(|r| r.planar_index));
+                        list.planar_indices.sort_unstable();
+                        list.planar_indices.dedup();
+                    }
+                }
+            }
+        }
+        let main = self.register_matched(
+            view_idx,
+            graph,
+            name,
+            filter.with_deferred(deferred, layered),
+            matched,
+        );
+        let extra = (!extra.is_empty()).then(|| {
+            self.register_matched(
+                view_idx,
+                graph,
+                &format!("{name}ForwardOnly"),
+                filter,
+                extra,
+            )
+        });
+        (main, extra)
+    }
+
+    fn register_matched(
+        &mut self,
+        view_idx: usize,
+        graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+        name: &str,
+        filter: RendererListFilter,
+        matched: MatchedDrawList,
+    ) -> RegisteredRendererList {
         let reg = self.system.register_list(graph, name, filter, matched);
         let slot = reg.list_id as usize;
         if self.list_owners.len() <= slot {
@@ -424,7 +528,8 @@ impl FrameRendererLists {
             view.cull.get(filter.cull_view).map(|c| c.kind)
         };
         let is_primary_forward = |view: &ViewSceneContext, filter: &RendererListFilter| -> bool {
-            filter.pass_tag == PassTag::Forward && cull_kind_of(view, filter) == Some(CullViewKind::Primary)
+            matches!(filter.pass_tag, PassTag::Forward | PassTag::Deferred { .. })
+                && cull_kind_of(view, filter) == Some(CullViewKind::Primary)
         };
         let is_planar_capture_forward =
             |view: &ViewSceneContext, filter: &RendererListFilter| -> bool {
@@ -450,7 +555,7 @@ impl FrameRendererLists {
                         u8::from(rec.has_previous) as f32,
                         u8::from(rec.standard_vertices) as f32,
                         0.0,
-                        0.0,
+                        receiver_idx.unwrap_or_default() as f32,
                     ],
                     planar_receiver_plane: planar_plane,
                     planar_receiver_transform: planar_tr,
@@ -717,20 +822,21 @@ impl FrameRendererLists {
                 let Some(g2_layout) = pipe.layout(2) else {
                     continue;
                 };
-                let planar_view: &gfx::TextureView = if primary_fwd {
-                    if let Some(pi) = r.planar_index
-                        && let Some(&handle) = view.planar_color_handles.get(pi as usize)
-                        && let Some(v) = resolved.texture_view(handle)
-                    {
-                        v
-                    } else if r.transmissive {
-                        snapshot_view.unwrap_or(&black_view)
+                let planar_view: &gfx::TextureView =
+                    if primary_fwd && filter.pass_tag == PassTag::Forward {
+                        if let Some(pi) = r.planar_index
+                            && let Some(&handle) = view.planar_color_handles.get(pi as usize)
+                            && let Some(v) = resolved.texture_view(handle)
+                        {
+                            v
+                        } else if r.transmissive {
+                            snapshot_view.unwrap_or(&black_view)
+                        } else {
+                            &black_view
+                        }
                     } else {
                         &black_view
-                    }
-                } else {
-                    &black_view
-                };
+                    };
 
                 let (obj_group, object_slot, legacy_object_offset) = match pipe.object_abi {
                     ObjectAbi::StorageForward => {
@@ -742,16 +848,23 @@ impl FrameRendererLists {
                         else {
                             continue;
                         };
-                        let (bg, sort_id) = object_storage_groups
-                            .entry(view.view_key)
-                            .or_default()
-                            .get_or_create_forward(
+                        let groups = object_storage_groups.entry(view.view_key).or_default();
+                        let (bg, sort_id) = if matches!(filter.pass_tag, PassTag::Deferred { .. }) {
+                            groups.get_or_create_deferred(
+                                device,
+                                g2_layout,
+                                objects_buf,
+                                &rec.lightmap_view,
+                            )?
+                        } else {
+                            groups.get_or_create_forward(
                                 device,
                                 g2_layout,
                                 objects_buf,
                                 &rec.lightmap_view,
                                 planar_view,
-                            )?;
+                            )?
+                        };
                         ((bg, sort_id), slot, 0u32)
                     }
                     ObjectAbi::StorageMinimal => {
@@ -812,6 +925,13 @@ impl FrameRendererLists {
                 });
             }
 
+            if matches!(filter.pass_tag, PassTag::Deferred { .. })
+                && !self.surfaces.contains_key(&view_idx)
+                && let Some(objects) = view_storage_bufs.get(&view.view_key)
+                && let Some((materials, _)) = cache.flush_material_storage(device)?
+            {
+                self.surfaces.insert(view_idx, (materials, objects.clone()));
+            }
             resolved_lists.insert(list_id, out_draws);
         }
 

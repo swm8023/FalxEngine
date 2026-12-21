@@ -1,8 +1,10 @@
-//! Forward PBR rendering features: PrePass, ForwardOpaque, OpaqueSnapshot, Transparent,
+//! PBR rendering features: PrePass, GBuffer, TiledLighting, Forward, OpaqueSnapshot, Transparent,
 //! driven end-to-end by RenderGraph `RendererList` filtering, empty-pass culling, and
 //! three-group frequency-split BindGroup submission (`@group(0)` Pass / `@group(1)` Material /
 //! `@group(2)` Object with dynamic offset).
 mod queue;
+use super::tiles::{self, PrimaryTiles};
+use crate::render::graph::{BufferTag, RgTextureDesc};
 mod setup;
 mod view_pass;
 pub(crate) use queue::FrameQueue;
@@ -110,6 +112,33 @@ pub fn bind_forward_group0(
     refl_vel_tok: Option<RgRead<TextureTag>>,
     ssr_hist_tok: Option<RgRead<TextureTag>>,
 ) -> Result<gfx::Bindings> {
+    bind_tiled_forward_group0(
+        ctx,
+        group0_pipe,
+        view_buf,
+        None,
+        ibl,
+        shadow_tok,
+        ao_tok,
+        refl_depth_tok,
+        refl_vel_tok,
+        ssr_hist_tok,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bind_tiled_forward_group0(
+    ctx: &mut PassContext<'_, PipelineExecEnv<'_>>,
+    group0_pipe: PipelineKey,
+    view_buf: &gfx::Buffer,
+    tile_tok: Option<RgRead<BufferTag>>,
+    ibl: &ForwardIblResources,
+    shadow_tok: RgRead<TextureTag>,
+    ao_tok: Option<RgRead<TextureTag>>,
+    refl_depth_tok: Option<RgRead<TextureTag>>,
+    refl_vel_tok: Option<RgRead<TextureTag>>,
+    ssr_hist_tok: Option<RgRead<TextureTag>>,
+) -> Result<gfx::Bindings> {
     ctx.build_named_bind_group(
         |env| env.pipelines[&group0_pipe].group0(),
         |res, env, binder| {
@@ -131,6 +160,11 @@ pub fn bind_forward_group0(
                 None => &env.globals.black_view,
             };
             binder.bind_external_buffer("view", view_buf);
+            if let Some(t) = tile_tok {
+                binder.bind_buffer_slice("light_tiles", res.buffer_read(t)?);
+            } else {
+                binder.bind_external_buffer("light_tiles", &env.globals.empty_tiles);
+            }
             binder.bind_texture("shadow_map", shadow_view);
             binder.bind_sampler("shadow_sampler", &ibl.shadow_sampler);
             binder.bind_external_texture("irradiance_map", &ibl.irr_view);
@@ -146,7 +180,7 @@ pub fn bind_forward_group0(
     )
 }
 
-/// Depth (+ optional velocity) geometry pre-pass required by AO / TAA / SSR / Fog / DOF / MotionBlur.
+/// Depth and optional velocity for tiled lighting, deferred surfaces and post effects.
 pub struct PrePassFeature;
 
 impl RenderFeature for PrePassFeature {
@@ -214,6 +248,57 @@ impl RenderFeature for PrePassFeature {
     }
 }
 
+pub(super) fn bind_gbuffer(
+    ctx: &mut PassContext<'_, PipelineExecEnv<'_>>,
+    pipe: PipelineKey,
+    view: &gfx::Buffer,
+    ibl: &ForwardIblResources,
+) -> Result<gfx::Bindings> {
+    ctx.build_named_bind_group(
+        |env| env.pipelines[&pipe].group0(),
+        |_, _, binder| {
+            binder.bind_external_buffer("view", view);
+            binder.bind_sampler("ibl_sampler", &ibl.ibl_sampler);
+            Ok(())
+        },
+    )
+}
+
+/// All six attachments use RGBA16F. The common four-target layout is also used
+/// by layered scenes in cameras with no visible layered surfaces.
+#[derive(Clone, Copy)]
+pub(super) struct GBuffer {
+    common: [RgHandle<TextureTag>; 4],
+    layers: Option<[RgHandle<TextureTag>; 2]>,
+}
+
+impl GBuffer {
+    pub(super) fn create(
+        graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+        size: [u32; 2],
+        capture: Option<usize>,
+        layered: bool,
+    ) -> Self {
+        let mut texture = |label: &str| {
+            let name = capture.map_or_else(|| label.to_owned(), |i| format!("Planar{label}_{i}"));
+            graph.create_texture(
+                name,
+                RgTextureDesc::d2(size[0], size[1], super::SCENE_COLOR),
+            )
+        };
+        Self {
+            common: ["BaseMetal", "NormalPair", "BakedOrEmission", "Surface"].map(&mut texture),
+            layers: layered.then(|| ["SpecularSheen", "CoatFiber"].map(texture)),
+        }
+    }
+
+    pub(super) fn targets(self) -> impl Iterator<Item = RgHandle<TextureTag>> {
+        self.common
+            .into_iter()
+            .chain(self.layers.into_iter().flatten())
+    }
+}
+
 /// Shared RenderGraph pass builder for `ForwardOpaqueFeature` and `TransparentFeature`.
 #[allow(clippy::too_many_arguments)]
 fn schedule_forward_list_pass<'g, 'e>(
@@ -226,14 +311,33 @@ fn schedule_forward_list_pass<'g, 'e>(
     color_access: AttachmentAccess<[f32; 4]>,
     depth_readonly: bool,
     allow_snapshot: bool,
+    gbuffer: Option<GBuffer>,
 ) -> Result<()> {
     let needs_snapshot = allow_snapshot && reg.has_transmissive;
     let group0_pipe = pass_data.forward_group0_pipe;
     let view_buf = pass_data.primary_view_buf.clone();
     let ibl = pass_data.ibl.clone();
 
+    let grid = graph.blackboard().get::<PrimaryTiles>().and_then(|t| t.0);
     let mut pass = graph.add_raster_pass(name);
     crate::render::skinning::read_vertices(&mut pass);
+    if let Some(mrt) = gbuffer {
+        for (i, h) in mrt.targets().enumerate() {
+            pass.use_color_target(i as u32, h, AttachmentAccess::WriteClear([0.; 4]));
+        }
+        pass.use_depth_readonly_from_blackboard::<SceneTextures>()?;
+        let list = pass.use_renderer_list(reg.handle, cull_policy);
+        pass.execute(move |ctx| {
+            if let Some(id) = ctx.renderer_list_id(list)? {
+                submit_renderer_list_with_group0(ctx, id, group0_pipe, |ctx, pipe| {
+                    bind_gbuffer(ctx, pipe, &view_buf, &ibl)
+                })?;
+            }
+            Ok(())
+        });
+        return Ok(());
+    }
+    let tile_tok = grid.map(|h| pass.read_buffer(h, ResourceStateFlags::SHADER_READ_PS));
     let shadow_tok = pass.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS);
     let ao_tok = scene
         .screen_ao
@@ -273,10 +377,11 @@ fn schedule_forward_list_pass<'g, 'e>(
             return Ok(());
         };
         submit_renderer_list_with_group0(ctx, list_id, group0_pipe, |ctx, g0_pipe| {
-            bind_forward_group0(
+            bind_tiled_forward_group0(
                 ctx,
                 g0_pipe,
                 &view_buf,
+                tile_tok,
                 &ibl,
                 shadow_tok,
                 ao_tok,
@@ -290,8 +395,8 @@ fn schedule_forward_list_pass<'g, 'e>(
     Ok(())
 }
 
-/// Main Forward Opaque shading pass; uses `KeepPassIfEmpty` so clear and same-RT merge semantics
-/// stay intact even when 0 opaque objects are visible, while skipping DrawList build & submission.
+/// Shade the opaque queue in the GBuffer and lighting passes or in Forward.
+/// Preserve clears for empty lists and publish the light grid for transparency.
 pub struct ForwardOpaqueFeature;
 
 impl RenderFeature for ForwardOpaqueFeature {
@@ -305,17 +410,54 @@ impl RenderFeature for ForwardOpaqueFeature {
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
-        let reg = view.create_renderer_list(
+        let Some(uniform) = view
+            .prepared
+            .view_pass_data
+            .as_ref()
+            .map(|p| p.primary_view_buf.clone())
+        else {
+            return Ok(());
+        };
+        let grid = if scene.reuse_depth {
+            tiles::schedule(
+                graph,
+                view,
+                "LightTiles",
+                scene.size,
+                scene.depth,
+                view.view_proj,
+                uniform.clone(),
+            )?
+        } else {
+            None
+        };
+        graph.blackboard_mut().insert(PrimaryTiles(grid));
+        let use_deferred = view.prepared.lighting.deferred() && scene.reuse_depth;
+        let name = if use_deferred {
+            "GBuffer"
+        } else {
+            "ForwardOpaque"
+        };
+        let layered = use_deferred
+            && view
+                .frame_lists
+                .needs_layers(view.view_idx, &[CullViewId::PRIMARY]);
+        let mrt = use_deferred.then(|| GBuffer::create(graph, scene.size, None, layered));
+        let (reg, forward_only) = view.frame_lists.register_opaque(
+            view.view_idx,
             graph,
-            "ForwardOpaque",
+            name,
             RendererListFilter::forward_opaque(CullViewId::PRIMARY, scene.reuse_depth),
+            use_deferred,
+            layered,
         );
         let Some(pass_data) = view.prepared.view_pass_data.as_ref() else {
             return Ok(());
         };
+        let mirror_slots = std::array::from_fn(|i| reg.planar_indices.contains(&(i as u16)));
         schedule_forward_list_pass(
             graph,
-            "ForwardOpaque",
+            name,
             &scene,
             pass_data,
             reg,
@@ -323,8 +465,170 @@ impl RenderFeature for ForwardOpaqueFeature {
             AttachmentAccess::WriteClear(view.pass.clear),
             scene.reuse_depth,
             false,
-        )
+            mrt,
+        )?;
+        let Some(mrt) = mrt else { return Ok(()) };
+        let ibl = pass_data.ibl.clone();
+        schedule_lighting(
+            graph,
+            view,
+            &scene,
+            mirror_slots,
+            mrt,
+            grid,
+            uniform,
+            ibl,
+            view.view_proj,
+            "TiledLighting",
+            AttachmentAccess::WriteClear(view.pass.clear),
+        )?;
+        if let Some(reg) = forward_only
+            && let Some(data) = view.prepared.view_pass_data.as_ref()
+        {
+            schedule_forward_list_pass(
+                graph,
+                "ForwardOpaqueExtras",
+                &scene,
+                data,
+                reg,
+                RendererListCullPolicy::CullPassIfEmpty,
+                AttachmentAccess::ReadModifyWrite,
+                true,
+                false,
+                None,
+            )?;
+        }
+        Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn schedule_lighting<'g, 'e>(
+    graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
+    view: &mut ViewBuildContext<'_>,
+    scene: &SceneTextures,
+    mirror_slots: [bool; tiles::MAX_MIRRORS],
+    mrt: GBuffer,
+    grid: Option<tiles::LightGrid>,
+    uniform: gfx::Buffer,
+    ibl: ForwardIblResources,
+    vp: Mat4,
+    name: &str,
+    access: AttachmentAccess<[f32; 4]>,
+) -> Result<()> {
+    let inverse = view
+        .resources
+        .uniform(view.device, &matrix_bytes(vp.inverse()))?;
+    let key = view.shader_index.post_key(
+        if mrt.layers.is_some() {
+            "tiled_lighting_layered"
+        } else {
+            "tiled_lighting"
+        },
+        super::SCENE_COLOR,
+        false,
+    )?;
+    let view_idx = view.view_idx;
+    let mut pass = graph.add_raster_pass(name);
+    let ps = ResourceStateFlags::SHADER_READ_PS;
+    let shadow = pass.read_texture(scene.shadow_atlas, ps);
+    let ao = scene.screen_ao.map(|t| pass.read_texture(t, ps));
+    let history = scene.ssr_history.map(|t| pass.read_texture(t, ps));
+    let velocity = scene
+        .velocity
+        .filter(|_| history.is_some())
+        .map(|t| pass.read_texture(t, ps));
+    let depth = pass.read_texture(scene.depth, ps);
+    let planes = std::array::from_fn::<_, { tiles::MAX_MIRRORS }, _>(|i| {
+        scene
+            .planar_colors
+            .get(i)
+            .filter(|_| mirror_slots[i])
+            .map(|&h| pass.read_texture(h, ps))
+    });
+    let targets = mrt.common.map(|t| pass.read_texture(t, ps));
+    let layers = mrt
+        .layers
+        .map(|pair| pair.map(|t| pass.read_texture(t, ps)));
+    let grid = grid.map(|grid| pass.read_buffer(grid, ps));
+    pass.use_color_target(0, scene.scene_color, access);
+    pass.execute(move |ctx| {
+        if !ctx.env().frame_lists.surfaces.contains_key(&view_idx) {
+            return Ok(());
+        }
+        let bindings = ctx.build_named_bind_group(
+            |env| env.pipelines[&key].group0(),
+            |res, env, binder| {
+                let (mats, objs) = &env.frame_lists.surfaces[&view_idx];
+                binder.bind_external_buffer("lit_materials", mats);
+                binder.bind_external_buffer("lit_objects", objs);
+                binder.bind_external_buffer("view", &uniform);
+                binder.bind_external_buffer("inverse_vp", &inverse);
+                if let Some(t) = grid {
+                    binder.bind_buffer_slice("light_tiles", res.buffer_read(t)?);
+                } else {
+                    binder.bind_external_buffer("light_tiles", &env.globals.empty_tiles);
+                }
+                binder.bind_texture("reflection_depth", res.texture_srv(depth)?);
+                binder.bind_texture("shadow_map", res.texture_srv(shadow)?);
+                binder.bind_sampler("shadow_sampler", &ibl.shadow_sampler);
+                binder.bind_external_texture("irradiance_map", &ibl.irr_view);
+                binder.bind_external_texture("prefilter_map", &ibl.pre_view);
+                binder.bind_external_texture("brdf_lut", &ibl.brdf_view);
+                binder.bind_sampler("ibl_sampler", &ibl.ibl_sampler);
+                binder.bind_texture(
+                    "screen_ao",
+                    match ao {
+                        Some(t) => res.texture_srv(t)?,
+                        None => &env.globals.white_view,
+                    },
+                );
+                binder.bind_texture(
+                    "reflection_velocity",
+                    match velocity {
+                        Some(t) => res.texture_srv(t)?,
+                        None => &env.globals.black_view,
+                    },
+                );
+                binder.bind_texture(
+                    "reflection_history",
+                    match history {
+                        Some(t) => res.texture_srv(t)?,
+                        None => &env.globals.black_view,
+                    },
+                );
+                for (i, name) in ["plane0", "plane1", "plane2", "plane3"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    binder.bind_texture(
+                        name,
+                        match planes[i] {
+                            Some(h) => res.texture_srv(h)?,
+                            None => &env.globals.black_view,
+                        },
+                    );
+                }
+                if let Some([lobes, coat]) = layers {
+                    binder.bind_texture("gb_spec_sheen", res.texture_srv(lobes)?);
+                    binder.bind_texture("gb_coat_fiber", res.texture_srv(coat)?);
+                }
+                for (name, t) in ["gb_base", "gb_normals", "gb_bake", "gb_surface"]
+                    .into_iter()
+                    .zip(targets)
+                {
+                    binder.bind_texture(name, res.texture_srv(t)?);
+                }
+                Ok(())
+            },
+        )?;
+        let (rp, env) = ctx.split_raster_and_env()?;
+        rp.set_pipeline(&env.pipelines[&key].raw);
+        rp.set_bind_group(0, &bindings);
+        rp.draw(0..3, 0..1);
+        Ok(())
+    });
+    Ok(())
 }
 
 #[derive(RgPassParams)]
@@ -428,6 +732,7 @@ impl RenderFeature for TransparentFeature {
             AttachmentAccess::ReadModifyWrite,
             true,
             true,
+            None,
         )
     }
 }

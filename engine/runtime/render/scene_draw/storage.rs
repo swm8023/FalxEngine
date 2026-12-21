@@ -459,6 +459,31 @@ impl ObjectStorageBindGroupCache {
         })
     }
 
+    /// GBuffer geometry does not sample the mirror. Keep it out of both layout and cache key.
+    pub(crate) fn get_or_create_deferred(
+        &mut self,
+        device: &dyn gpu::Device,
+        layout: &gpu::BindGroupLayout,
+        objects_buf: &gfx::Buffer,
+        lightmap: &gfx::TextureView,
+    ) -> Result<(gfx::Bindings, u32)> {
+        self.get_or_insert_with(layout, objects_buf, Some(lightmap), None, || {
+            device.bind_group(
+                layout,
+                &[
+                    gpu::BindingEntry {
+                        binding: 0,
+                        resource: gpu::Binding::Buffer(objects_buf),
+                    },
+                    gpu::BindingEntry {
+                        binding: 1,
+                        resource: gpu::Binding::Texture(lightmap),
+                    },
+                ],
+            )
+        })
+    }
+
     /// Returns a cached Group 2 BindGroup containing `@binding(0) objects` (SSBO),
     /// `@binding(1) lightmap`, and `@binding(2) planar_color`.
     pub fn get_or_create_forward(

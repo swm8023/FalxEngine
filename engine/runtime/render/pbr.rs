@@ -5,6 +5,7 @@ use crate::foundation::math::Mat4;
 use crate::foundation::{CameraPose, Result, ensure};
 use crate::scene::{AssetHandle, AssetStore};
 
+pub use crate::render::features::tiles::LightingPath;
 pub use crate::render::features::{MAX_PUNCTUAL_LIGHTS, PbrShaders, VIEW_UNIFORM_BYTES};
 pub use crate::render::pipeline::{MainPbrPipeline, PbrRenderer, PipelineKind, PreviewPipeline};
 

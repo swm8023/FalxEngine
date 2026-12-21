@@ -29,6 +29,7 @@ pub const SKYBOX: &str = "engine/skybox.shader.toml";
 pub const TONE_MAP: &str = "engine/tone-map.shader.toml";
 const POST: &str = "engine/post.shader.toml";
 const VELOCITY: &str = "engine/velocity.shader.toml";
+const LIGHT_TILES: &str = "engine/light_tiles.shader.toml";
 const SKINNING: &str = "engine/skinning.shader.toml";
 
 /// On-demand disk-backed project handle with zero whole-project memory cap.
@@ -134,6 +135,7 @@ pub fn editor_shader_library(root: &Path) -> Result<ShaderLibrary> {
         ShaderRequest::new(POST),
         ShaderRequest::new(VELOCITY),
         ShaderRequest::new(SKINNING),
+        ShaderRequest::new(LIGHT_TILES),
     ];
     let mut library =
         shader_build::build_assets(root, &BTreeMap::new(), &requests, ShaderTarget::Web)?;
@@ -244,6 +246,7 @@ pub fn project_shader_library_from_store(
     requests.push(ShaderRequest::new(POST));
     requests.push(ShaderRequest::new(VELOCITY));
     requests.push(ShaderRequest::new(SKINNING));
+    requests.push(ShaderRequest::new(LIGHT_TILES));
 
     let mut library = shader_build::build_assets(root, &shader_sources, &requests, target)?;
     library

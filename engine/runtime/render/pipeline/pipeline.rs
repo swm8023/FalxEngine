@@ -17,10 +17,9 @@ use crate::render::features::{
     DEPTH, FrameGlobals, OFFSCREEN, PbrShaders, PipelineCache, PipelineExecEnv, SCENE_COLOR,
     SHADOW_DEPTH, SceneTextures, ShaderIndex, ViewBuildContext, ViewPreparedData, collect_lights,
     forward, post, shadow,
+    tiles::{LightingPath, TileProgram},
 };
-use crate::render::graph::{
-    RenderGraphCache, ResourceStateFlags, RgCaptureMode, RgTextureDesc,
-};
+use crate::render::graph::{RenderGraphCache, ResourceStateFlags, RgCaptureMode, RgTextureDesc};
 use crate::render::scene_draw::{
     DEFAULT_OBJECT_RETIRE_IDLE_FRAMES, ObjectStorageBindGroupCache, ParallelRunner,
     PersistentObjectStorage,
@@ -65,6 +64,7 @@ pub struct PbrRenderer {
     animation_seconds: f64,
     warning: Option<&'static str>,
     pipeline_kind: PipelineKind,
+    lighting_path: LightingPath,
     pub extensions: FeatureExtensions,
 }
 
@@ -74,6 +74,19 @@ impl PbrRenderer {
             pipeline_kind: kind,
             ..Default::default()
         }
+    }
+
+    /// Changes the preferred path on the next frame. History from a different
+    /// lighting path must not be blended into the first frame after switching.
+    pub fn set_lighting_path(&mut self, path: LightingPath) {
+        if self.lighting_path != path {
+            self.lighting_path = path;
+            self.post_states.clear();
+        }
+    }
+
+    pub fn lighting_path(&self) -> LightingPath {
+        self.lighting_path
     }
 
     pub fn pipeline_kind(&self) -> PipelineKind {
@@ -294,6 +307,7 @@ impl PbrRenderer {
             FrameGlobals {
                 clamp_sampler: fb.clamp_sampler.clone(),
                 black_view: fb.black_view.clone(),
+                empty_tiles: fb.empty_maps.clone(),
                 white_view: fb.white_view.clone(),
                 animation_seconds: self.animation_seconds as f32,
             }
@@ -410,7 +424,9 @@ impl PbrRenderer {
                         if size == [pass.target.width, pass.target.height] {
                             plan
                         } else {
-                            post::Plan::new(&pass.post_process, size)
+                            let mut resized = post::Plan::new(&pass.post_process, size);
+                            resized.geometry = plan.geometry;
+                            resized
                         }
                     });
                     let prev_post_state = self.post_states.get(&pass.view_key);
@@ -436,6 +452,7 @@ impl PbrRenderer {
                             .viewport_projection(aspect, pass.orthographic_height)
                             .view_projection(),
                         prepared: ViewPreparedData {
+                            lighting: queued.lighting,
                             shadow_update: None,
                             shadow_had_draws: atlas.had_draws,
                             ..Default::default()
@@ -464,6 +481,8 @@ impl PbrRenderer {
                             view_ctx.pass,
                             &queued.meshes,
                             queued.materials,
+                            queued.forward_only,
+                            queued.layered,
                             &queued.lenses,
                             view_ctx.size,
                             view_ctx.shadow_size,
@@ -616,8 +635,14 @@ impl PbrRenderer {
             frame,
             present_format,
             self.pipeline_kind == PipelineKind::MainPbr,
+            self.lighting_path,
+            &self.object_storages,
             &mut keys,
         )?;
+        if self.pipeline_cache.tiles.is_none() && features.views.iter().any(|v| v.lighting.tiled())
+        {
+            self.pipeline_cache.tiles = Some(TileProgram::new(device, shaders)?);
+        }
         let empty_layout = self.cache.fallbacks().empty_layout.clone();
         self.pipeline_cache
             .warm_keys(device, shaders, keys, &empty_layout)?;

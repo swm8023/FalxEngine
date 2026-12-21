@@ -269,3 +269,157 @@ fn pausing_a_feature_invalidates_only_its_own_history() {
     assert!(!samples(&resumed, "TemporalAA", "OldTaaHistory"));
     assert!(samples(&resumed, "ExposureAdapt", "OldAdaptHistory"));
 }
+
+// Minimal reflected subset. Real shader layouts are verified by falx-shader-build.
+fn deferred_library() -> ShaderLibrary {
+    let mut lib = storage_shader_library();
+    for mut geometry in lib.variants[..2].to_vec() {
+        geometry.pass = "deferred".into();
+        geometry.role = geometry.pass.clone();
+        geometry.depth_write = false;
+        geometry.bindings.retain(|b| match b.group {
+            0 => matches!(b.name.as_str(), "view" | "ibl_sampler"),
+            2 => b.name != "planar_color",
+            _ => true,
+        });
+        lib.variants.push(geometry.clone());
+        geometry.pass = "deferred_layered".into();
+        geometry.role = geometry.pass.clone();
+        lib.variants.push(geometry);
+    }
+    let mut program = lib.variants[0].clone();
+    program.values.clear();
+    program.depth_write = false;
+    program.bindings.truncate(1);
+    program.pass = "tiled_lighting".into();
+    program.role = program.pass.clone();
+    lib.variants.push(program.clone());
+    program.pass = "tiled_lighting_layered".into();
+    program.role = program.pass.clone();
+    lib.variants.push(program.clone());
+    program.shader = "engine/light_tiles.shader.toml".into();
+    program.pass = "build_light_tiles".into();
+    program.role = program.pass.clone();
+    program.stages.truncate(1);
+    program.stages[0].kind = Stage::Compute;
+    program.bindings[0].stages = vec![Stage::Compute];
+    lib.variants.push(program);
+    lib
+}
+
+#[test]
+fn deferred_without_post_keeps_velocity_and_shares_the_grid_with_glass() {
+    use crate::fileloader::cooked::{LightData, LightKind};
+    use crate::render::pbr::PbrLight;
+    use crate::rhi::gpu::Device;
+    let lib = deferred_library();
+    let mut pass = make_test_pass(1, 20, true, false);
+    assert!(!pass.post_process.enabled());
+    let mut renderer = PbrRenderer::default();
+    assert_eq!(renderer.lighting_path(), LightingPath::Deferred);
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+    let mut device = FakeDevice::default_wgpu_like();
+    let capture = |renderer: &mut PbrRenderer, device: &mut FakeDevice, pass: &PbrPass, number| {
+        let frame = Frame {
+            number,
+            pbr_passes: vec![pass.clone()],
+        };
+        assert!(
+            renderer
+                .draw(device, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
+        device.validate_last_submission_bind_groups().unwrap();
+        RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap()
+    };
+    let graph = capture(&mut renderer, &mut device, &pass, 1);
+    let has = |g: &RgDebugSnapshot, name: &str| {
+        g.passes
+            .iter()
+            .any(|p| p.name == name && p.exec_order.is_some())
+    };
+    for p in [
+        "PrePassVelocity",
+        "GBuffer",
+        "TiledLighting",
+        "Transparent",
+        "ToneMap",
+    ] {
+        assert!(has(&graph, p), "missing {p} without post-processing");
+    }
+    assert!(!has(&graph, "LightTiles"));
+    assert!(!has(&graph, "ForwardOpaque"));
+    assert!(!samples(&graph, "GBuffer", "Velocity"));
+    let writes = |name: &str| {
+        graph
+            .accesses
+            .iter()
+            .filter(|a| a.is_attachment && graph.passes[a.pass_id as usize].name == name)
+            .map(|a| graph.resources[a.resource_id as usize].name.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert!(writes("PrePassVelocity").contains(&"Velocity"));
+    assert!(!writes("GBuffer").contains(&"Velocity"));
+    assert_eq!(writes("GBuffer").len(), 5);
+    pass.lights.push(PbrLight {
+        model: Mat4::from_translation([0.0, 2.5, 0.0].into()),
+        data: LightData {
+            kind: LightKind::Point,
+            color: [1.0, 0.8, 0.6],
+            intensity: 5.0,
+            range: 12.0,
+            inner_cone: 0.4,
+            outer_cone: 0.6,
+            cast_shadow: false,
+            shadow_bias: 0.002,
+            source_radius: 0.0,
+            rect_size: [1.0, 1.0],
+            baked_diffuse: 0.0,
+            flicker: 0.0,
+        },
+    });
+    let graph = capture(&mut renderer, &mut device, &pass, 2);
+    assert!(samples(&graph, "TiledLighting", "LightTiles"));
+    assert!(samples(&graph, "Transparent", "LightTiles"));
+    assert!(!samples(&graph, "GBuffer", "LightTiles"));
+    let mut layered = MaterialAsset::default_pbr();
+    layered.pbr = Some(Box::new(crate::fileloader::pbr::PbrFeatures {
+        anisotropy: 0.75,
+        ..Default::default()
+    }));
+    let material = pass.assets.upsert_material(
+        AssetUid::deterministic("falx.test", "/mat/layered"),
+        Arc::new(layered),
+    );
+    mutate_objects(&mut pass, |objects| {
+        let mut extra = objects[0].clone();
+        extra.object_key = 42;
+        extra.materials = vec![Some(material)];
+        objects.push(extra);
+    });
+    let graph = capture(&mut renderer, &mut device, &pass, 3);
+    assert!(has(&graph, "GBuffer"));
+    assert!(samples(&graph, "ForwardOpaqueExtras", "LightTiles"));
+    let mut caps = device.capabilities();
+    caps.max_color_attachment_bytes_per_sample = 48;
+    caps.max_sampled_textures_per_shader_stage = 18;
+    let mut wide_device = FakeDevice::new(caps);
+    let graph = capture(&mut renderer, &mut wide_device, &pass, 4);
+    assert!(!has(&graph, "ForwardOpaqueExtras"));
+    assert!(samples(&graph, "TiledLighting", "SpecularSheen"));
+    assert!(samples(&graph, "TiledLighting", "CoatFiber"));
+    mutate_objects(&mut pass, |objects| {
+        objects.last_mut().unwrap().world_center = [1e6; 3];
+    });
+    let graph = capture(&mut renderer, &mut wide_device, &pass, 5);
+    assert!(!samples(&graph, "TiledLighting", "CoatFiber"));
+    caps.max_color_attachments = 3;
+    let graph = capture(&mut renderer, &mut FakeDevice::new(caps), &pass, 6);
+    assert!(!has(&graph, "GBuffer"));
+    assert!(samples(&graph, "ForwardOpaque", "LightTiles"));
+    renderer.set_lighting_path(LightingPath::Forward);
+    let graph = capture(&mut renderer, &mut device, &pass, 7);
+    assert!(has(&graph, "ForwardOpaque"));
+    assert!(!has(&graph, "PrePassVelocity"));
+    assert!(!has(&graph, "LightTiles"));
+}

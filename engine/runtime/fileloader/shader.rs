@@ -241,6 +241,14 @@ pub const CANONICAL_FORWARD_GROUP0: &[CanonicalBindingSpec] = &[
         fragment: true,
         has_dynamic_offset: false,
     },
+    CanonicalBindingSpec {
+        binding: 11,
+        name: "light_tiles",
+        kind: BindingKind::Storage { read_only: true },
+        vertex: false,
+        fragment: true,
+        has_dynamic_offset: false,
+    },
 ];
 
 pub const CANONICAL_SHADOW_GROUP0: &[CanonicalBindingSpec] = &[CanonicalBindingSpec {
@@ -421,6 +429,7 @@ pub fn canonical_pass_kind(role: &str, bindings: &[Binding]) -> Option<Canonical
     }
     match role {
         "forward_opaque" => Some(CanonicalPassKind::Forward),
+        "deferred" | "deferred_layered" => None,
         "pre_depth" | "velocity" => Some(CanonicalPassKind::PrePass),
         _ => {
             // Support PassTag::Custom geometry shaders whose @group(2) binds objects/object
@@ -565,6 +574,12 @@ pub fn effective_layout_groups(role: &str, bindings: &[Binding]) -> Vec<Vec<Effe
                             .collect(),
                         MaterialAbi::LegacyUniform => reflected_group_entries(bindings, 1, false),
                     }
+                } else if is_geometry_custom
+                    && g == 2
+                    && matches!(role, "deferred" | "deferred_layered")
+                {
+                    // The resolve samples visible mirrors. The GBuffer only needs objects + lightmap.
+                    reflected_group_entries(bindings, 2, false)
                 } else if is_geometry_custom && g == 2 {
                     match obj_abi {
                         ObjectAbi::StorageForward => CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2

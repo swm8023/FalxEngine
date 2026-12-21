@@ -10,6 +10,7 @@ pub mod pso;
 #[path = "shadow/shadow.rs"]
 pub mod shadow;
 pub mod skybox;
+pub mod tiles;
 pub mod tonemap;
 
 pub use pso::{Pipeline, PipelineCache, PipelineKey, ShaderIndex};
@@ -72,6 +73,7 @@ impl RgDepthProvider for SceneTextures {
 /// Frame-level globals published into the root `Blackboard` across all views.
 #[derive(Clone)]
 pub struct FrameGlobals {
+    pub empty_tiles: gfx::Buffer,
     pub clamp_sampler: gfx::Sampler,
     pub black_view: gfx::TextureView,
     pub white_view: gfx::TextureView,
@@ -176,6 +178,7 @@ pub fn submit_renderer_list_with_group0(
 /// Pre-recipe prepared pass metadata populated during `ViewPrepare` before `Recipe::build_view`.
 #[derive(Default)]
 pub struct ViewPreparedData {
+    pub lighting: tiles::LightingPath,
     pub shadow_update: Option<shadow::Update>,
     pub shadow_had_draws: bool,
     pub post: Option<post::ViewPostPlan>,
