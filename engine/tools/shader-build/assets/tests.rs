@@ -594,7 +594,7 @@ fn deferred_lit_separates_velocity_and_shares_tiles_with_transparent_forward() {
         assert!(!names.contains(&"reflection_velocity") && !names.contains(&"shadow_map"));
         let groups =
             falx_runtime::fileloader::shader::effective_layout_groups(&v.role, &v.bindings);
-        assert_eq!(groups[0].len(), 2);
+        assert_eq!(groups[0].len(), 4);
         assert_eq!(groups[2].len(), 2);
         assert!(!names.contains(&"planar_color"));
         assert!(!v.depth_write);
@@ -1157,4 +1157,99 @@ import falx::scene_common::{View, Object, Material, ShadowView, transform_world_
     .unwrap();
     assert!(lib.variants.iter().any(|v| v.role == "forward_opaque"));
     assert!(lib.variants.iter().any(|v| v.role == "shadow_depth"));
+}
+
+#[test]
+fn custom_deferred_shader_imports_falx_gbuffer_and_shares_canonical_group0() {
+    let manifest = r#"
+name = "CustomDeferred"
+source = "custom_deferred.wesl"
+[properties.base_color]
+type = "color"
+default = [1.0, 1.0, 1.0, 1.0]
+binding = "material.base_color"
+[properties.metallic]
+type = "float"
+default = 0.0
+binding = "material.metallic"
+[properties.roughness]
+type = "float"
+default = 0.5
+binding = "material.roughness"
+[passes.forward]
+role = "forward_opaque"
+vertex = "vs"
+fragment = "fs_forward"
+cull = "back"
+depth_write = true
+[passes.deferred]
+role = "deferred"
+vertex = "vs"
+fragment = "fs_deferred"
+cull = "back"
+depth_write = false
+"#;
+    let wesl = r#"
+import falx::scene_common::{View, Object, Material, transform_world_position, transform_world_normal};
+import falx::gbuffer::{GBufferOutputs, SurfaceGBufferInput, SHADING_MODEL_DEFAULT_LIT, pack_gbuffer};
+
+struct VsOut {
+    @invariant @builtin(position) pos: vec4<f32>,
+    @location(0) world_normal: vec3<f32>,
+};
+
+@group(0) @binding(0) var<uniform> view: View;
+@group(1) @binding(0) var<uniform> material: Material;
+@group(2) @binding(0) var<uniform> object: Object;
+
+@vertex fn vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>) -> VsOut {
+    let world = transform_world_position(object, pos);
+    return VsOut(view.view_projection * world, transform_world_normal(object, normal));
+}
+
+@fragment fn fs_forward(in: VsOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.world_normal);
+    return vec4<f32>(material.base_color.rgb * (0.5 + 0.5 * n.y), 1.0);
+}
+
+@fragment fn fs_deferred(in: VsOut) -> GBufferOutputs {
+    var surf: SurfaceGBufferInput;
+    surf.scene_color = vec4<f32>(material.emissive_factor.rgb * view.env_params.y, 1.0);
+    surf.base_color = material.base_color.rgb;
+    surf.normal = normalize(in.world_normal);
+    surf.metallic = material.metallic;
+    surf.specular = 0.5;
+    surf.roughness = material.roughness;
+    surf.ao = 1.0;
+    surf.ext_param = 1.0;
+    surf.shading_model = SHADING_MODEL_DEFAULT_LIT;
+    surf.receive_shadow = true;
+    surf.has_bake = false;
+    surf.mirror_or_field = 0u;
+    surf.selective_flag = false;
+    surf.custom_data = vec4<f32>(0.0);
+    return pack_gbuffer(surf);
+}
+"#;
+    let files = sources(&[
+        ("custom_deferred.shader.toml", manifest),
+        ("custom_deferred.wesl", wesl),
+    ]);
+    for target in [ShaderTarget::Web, ShaderTarget::Vulkan] {
+        let lib = build_assets(
+            workspace_root(),
+            &files,
+            &[ShaderRequest::new("custom_deferred.shader.toml")],
+            target,
+        )
+        .unwrap();
+        let def = lib.variants.iter().find(|v| v.role == "deferred").unwrap();
+        let groups =
+            falx_runtime::fileloader::shader::effective_layout_groups(&def.role, &def.bindings);
+        assert_eq!(groups[0].len(), 4);
+        assert_eq!(groups[0][0].name, "view");
+        assert_eq!(groups[0][1].name, "brdf_lut");
+        assert_eq!(groups[0][2].name, "ibl_sampler");
+        assert_eq!(groups[0][3].name, "screen_ao");
+    }
 }

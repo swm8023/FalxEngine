@@ -51,6 +51,7 @@ pub enum BindingKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CanonicalPassKind {
     Forward,
+    Deferred,
     Shadow,
     PrePass,
 }
@@ -111,6 +112,8 @@ pub enum MaterialAbi {
 pub enum ObjectAbi {
     /// Persistent per-view `SceneObjectBuffer` + `lightmap` + `planar_color` (Vertex Slot 1 indexing).
     StorageForward,
+    /// Persistent per-view `SceneObjectBuffer` + `lightmap` (GBuffer BasePass; no mirror read).
+    StorageDeferred,
     /// Persistent per-view `SceneObjectBuffer` only (Vertex Slot 1 indexing).
     StorageMinimal,
     /// External custom shader using legacy dynamic-offset `@group(2) var<uniform> object`.
@@ -245,6 +248,44 @@ pub const CANONICAL_FORWARD_GROUP0: &[CanonicalBindingSpec] = &[
         binding: 11,
         name: "light_tiles",
         kind: BindingKind::Storage { read_only: true },
+        vertex: false,
+        fragment: true,
+        has_dynamic_offset: false,
+    },
+];
+
+/// Canonical Deferred BasePass `@group(0)` uses the exact same sparse binding indices as
+/// `CANONICAL_FORWARD_GROUP0` (`0, 5, 6, 7`) so any shader module declaring both forward and
+/// deferred entry points shares one conflict-free `@group(0)` declaration set.
+pub const CANONICAL_DEFERRED_GROUP0: &[CanonicalBindingSpec] = &[
+    CanonicalBindingSpec {
+        binding: 0,
+        name: "view",
+        kind: BindingKind::Uniform,
+        vertex: true,
+        fragment: true,
+        has_dynamic_offset: false,
+    },
+    CanonicalBindingSpec {
+        binding: 5,
+        name: "brdf_lut",
+        kind: BindingKind::Texture2D,
+        vertex: false,
+        fragment: true,
+        has_dynamic_offset: false,
+    },
+    CanonicalBindingSpec {
+        binding: 6,
+        name: "ibl_sampler",
+        kind: BindingKind::Sampler,
+        vertex: false,
+        fragment: true,
+        has_dynamic_offset: false,
+    },
+    CanonicalBindingSpec {
+        binding: 7,
+        name: "screen_ao",
+        kind: BindingKind::Texture2D,
         vertex: false,
         fragment: true,
         has_dynamic_offset: false,
@@ -398,6 +439,25 @@ pub const CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2: &[CanonicalBindingSpec] = &[
     },
 ];
 
+pub const CANONICAL_DEFERRED_OBJECT_STORAGE_GROUP2: &[CanonicalBindingSpec] = &[
+    CanonicalBindingSpec {
+        binding: 0,
+        name: "objects",
+        kind: BindingKind::Storage { read_only: true },
+        vertex: true,
+        fragment: true,
+        has_dynamic_offset: false,
+    },
+    CanonicalBindingSpec {
+        binding: 1,
+        name: "lightmap",
+        kind: BindingKind::Texture2D,
+        vertex: false,
+        fragment: true,
+        has_dynamic_offset: false,
+    },
+];
+
 pub const CANONICAL_MINIMAL_OBJECT_STORAGE_GROUP2: &[CanonicalBindingSpec] = &[
     CanonicalBindingSpec {
         binding: 0,
@@ -413,6 +473,7 @@ impl CanonicalPassKind {
     pub fn group0_spec(self) -> &'static [CanonicalBindingSpec] {
         match self {
             Self::Forward => CANONICAL_FORWARD_GROUP0,
+            Self::Deferred => CANONICAL_DEFERRED_GROUP0,
             Self::Shadow => CANONICAL_SHADOW_GROUP0,
             Self::PrePass => CANONICAL_PREPASS_GROUP0,
         }
@@ -429,7 +490,8 @@ pub fn canonical_pass_kind(role: &str, bindings: &[Binding]) -> Option<Canonical
     }
     match role {
         "forward_opaque" => Some(CanonicalPassKind::Forward),
-        "deferred" | "deferred_layered" => None,
+        "deferred" => Some(CanonicalPassKind::Deferred),
+        "deferred_layered" => None,
         "pre_depth" | "velocity" => Some(CanonicalPassKind::PrePass),
         _ => {
             // Support PassTag::Custom geometry shaders whose @group(2) binds objects/object
@@ -481,13 +543,14 @@ pub fn detect_geometry_abi(
             && b.name == "materials"
             && b.kind == BindingKind::Storage { read_only: true }
     }) {
-        if pass_kind == Some(CanonicalPassKind::Forward)
-            || bindings.iter().any(|b| {
-                b.group == 1
-                    && (b.binding > 2
-                        || matches!(b.name.as_str(), "base_color_texture" | "layer_texels"))
-            })
-        {
+        if matches!(
+            pass_kind,
+            Some(CanonicalPassKind::Forward | CanonicalPassKind::Deferred)
+        ) || bindings.iter().any(|b| {
+            b.group == 1
+                && (b.binding > 2
+                    || matches!(b.name.as_str(), "base_color_texture" | "layer_texels"))
+        }) {
             MaterialAbi::StorageForward
         } else {
             MaterialAbi::StorageCutout
@@ -502,7 +565,9 @@ pub fn detect_geometry_abi(
             && b.name == "objects"
             && b.kind == BindingKind::Storage { read_only: true }
     }) {
-        if pass_kind == Some(CanonicalPassKind::Forward)
+        if pass_kind == Some(CanonicalPassKind::Deferred) {
+            ObjectAbi::StorageDeferred
+        } else if pass_kind == Some(CanonicalPassKind::Forward)
             || bindings
                 .iter()
                 .any(|b| b.group == 2 && matches!(b.name.as_str(), "lightmap" | "planar_color"))
@@ -587,6 +652,11 @@ pub fn effective_layout_groups(role: &str, bindings: &[Binding]) -> Vec<Vec<Effe
                             .copied()
                             .map(EffectiveBinding::from)
                             .collect(),
+                        ObjectAbi::StorageDeferred => CANONICAL_DEFERRED_OBJECT_STORAGE_GROUP2
+                            .iter()
+                            .copied()
+                            .map(EffectiveBinding::from)
+                            .collect(),
                         ObjectAbi::StorageMinimal => CANONICAL_MINIMAL_OBJECT_STORAGE_GROUP2
                             .iter()
                             .copied()
@@ -627,6 +697,11 @@ pub fn effective_layout_groups(role: &str, bindings: &[Binding]) -> Vec<Vec<Effe
     });
     groups.push(match obj_abi {
         ObjectAbi::StorageForward => CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2
+            .iter()
+            .copied()
+            .map(EffectiveBinding::from)
+            .collect(),
+        ObjectAbi::StorageDeferred => CANONICAL_DEFERRED_OBJECT_STORAGE_GROUP2
             .iter()
             .copied()
             .map(EffectiveBinding::from)
@@ -775,5 +850,56 @@ impl ShaderLibrary {
                     "shader {shader} pass {pass} has no variant {values:?}"
                 ))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_binding(group: u32, binding: u32, name: &str, kind: BindingKind) -> Binding {
+        Binding {
+            group,
+            binding,
+            name: name.into(),
+            kind,
+            stages: vec![Stage::Vertex, Stage::Fragment],
+            minimum_size: None,
+            fields: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn canonical_deferred_layout_matches_group0_and_group2_protocol() {
+        let minimal_custom = vec![
+            mk_binding(0, 0, "view", BindingKind::Uniform),
+            mk_binding(1, 0, "materials", BindingKind::Storage { read_only: true }),
+            mk_binding(2, 0, "objects", BindingKind::Storage { read_only: true }),
+        ];
+        let (kind, mat_abi, obj_abi) = detect_geometry_abi("deferred", &minimal_custom);
+        assert_eq!(kind, Some(CanonicalPassKind::Deferred));
+        assert_eq!(mat_abi, MaterialAbi::StorageForward);
+        assert_eq!(obj_abi, ObjectAbi::StorageDeferred);
+
+        let groups = effective_layout_groups("deferred", &minimal_custom);
+        assert_eq!(groups.len(), 3);
+        let g0: Vec<(u32, &str)> = groups[0]
+            .iter()
+            .map(|b| (b.binding, b.name.as_str()))
+            .collect();
+        assert_eq!(
+            g0,
+            vec![
+                (0, "view"),
+                (5, "brdf_lut"),
+                (6, "ibl_sampler"),
+                (7, "screen_ao"),
+            ]
+        );
+        let g2: Vec<(u32, &str)> = groups[2]
+            .iter()
+            .map(|b| (b.binding, b.name.as_str()))
+            .collect();
+        assert_eq!(g2, vec![(0, "objects"), (1, "lightmap")]);
     }
 }
