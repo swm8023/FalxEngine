@@ -69,6 +69,7 @@ fn pack_cooked_closure(
     // copies being packaged so changing settings never requires a re-cook.
     for asset in cooked.values_mut() {
         if let CookedAsset::Scene(scene) = asset {
+            scene.lighting_path = settings.lighting_path;
             scene.post_process = settings.post_process;
         }
     }
@@ -191,7 +192,12 @@ mod tests {
         });
         let (registry, _) = scan_workspace(&mut files).unwrap();
         let mut settings = RenderSettings::default();
-        for threshold in [1., -1., 2.] {
+        for (threshold, lighting_path) in [
+            (1., falx_runtime::render::LightingPath::Deferred),
+            (-1., falx_runtime::render::LightingPath::TiledForward),
+            (2., falx_runtime::render::LightingPath::Forward),
+        ] {
+            settings.lighting_path = lighting_path;
             settings.post_process.bloom_threshold = threshold;
             settings.post_process.bloom = threshold != 1.;
             let target = PC_VULKAN_PACKAGE_TARGET;
@@ -208,6 +214,7 @@ mod tests {
                 let CookedAsset::Scene(scene) = loaded[0].1.as_ref() else {
                     panic!("scene expected")
                 };
+                assert_eq!(scene.lighting_path, settings.lighting_path);
                 assert_eq!(scene.post_process, settings.post_process);
             }
         }
@@ -217,6 +224,7 @@ mod tests {
         let CookedAsset::Scene(scene) = cached else {
             panic!("scene expected")
         };
+        assert_eq!(scene.lighting_path, falx_runtime::render::LightingPath::Deferred);
         assert_eq!(scene.post_process, Default::default());
     }
 

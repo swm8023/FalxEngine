@@ -3,12 +3,23 @@ import { Icon } from "@/components/Icon";
 import { useEditorStore } from "@/core/editorStore";
 import { useStreamProgressStore } from "@/core/streamProgressStore";
 import { countEffects } from "@/core/postProcess";
+import { LIGHTING_PATH_OPTIONS } from "@/core/types";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 
 export const WorldSettingsPanel: React.FC = () => {
   const snapshot = useEditorStore((s) => s.snapshot);
   const storageLabel = useEditorStore((s) => s.storageLabel);
   const setRegionOpen = useWorkbenchStore((s) => s.setRegionOpen);
+
+  const lightingOption =
+    LIGHTING_PATH_OPTIONS.find((opt) => opt.value === snapshot.lightingPath) ??
+    LIGHTING_PATH_OPTIONS[0];
+  const opaqueStage =
+    snapshot.lightingPath === "deferred" || snapshot.lightingPath === "deferred_primary"
+      ? "GBuffer (4x32-bit) + DeferredLightingPass (R11G11B10F / RGBA16F)"
+      : snapshot.lightingPath === "tiled_forward"
+        ? "TiledForwardOpaquePass (16x16 LightGrid)"
+        : "ForwardOpaquePass (R11G11B10F / RGBA16F)";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
@@ -55,11 +66,12 @@ export const WorldSettingsPanel: React.FC = () => {
         <div className="prop-card">
           <div className="prop-card-head">
             <span className="prop-card-title">渲染管线</span>
-            <span className="prop-card-badge">PBR</span>
+            <span className="prop-card-badge">{snapshot.lightingPath}</span>
           </div>
           <div className="prop-card-body" style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+            <div>路径：{lightingOption.label}</div>
             <div>1. ShadowMapPass (Depth32Float)</div>
-            <div>2. ForwardOpaquePass (Rgba16Float)</div>
+            <div>2. {opaqueStage}</div>
             <div>3. SkyboxPass (IBL Cubemap)</div>
             <div>4. 色调映射与输出</div>
             <div>后处理已配置 {countEffects(snapshot.postProcess)} 项{snapshot.postProcessBypass ? " · 预览旁路中" : ""}</div>

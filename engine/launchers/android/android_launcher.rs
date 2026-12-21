@@ -14,7 +14,7 @@ use falx_runtime::{
     filesystem::{MemoryFileSystem, ready},
     foundation::{Error, Result, log},
     render::{
-        Frame,
+        Frame, LightingPath,
         pbr::{PbrRenderer, PbrShaders},
         render_frame,
     },
@@ -295,7 +295,7 @@ struct Surface {
 }
 
 impl Surface {
-    fn new(window: NativeWindow) -> Result<Self> {
+    fn new(window: NativeWindow, lighting_path: LightingPath) -> Result<Self> {
         let target = SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(rwh::RawDisplayHandle::Android(
                 rwh::AndroidDisplayHandle::new(),
@@ -306,8 +306,11 @@ impl Surface {
         };
         let device = pollster::block_on(unsafe { WgpuDevice::vulkan(target) })?;
         log::info!(target: "falx::rhi", "Android graphics adapter: {}", device.adapter_name());
+        let mut pbr = PbrRenderer::default();
+        pbr.set_lighting_path(lighting_path);
+        log::info!(target: "falx::render", "Lighting path: {}", lighting_path.as_str());
         Ok(Self {
-            pbr: PbrRenderer::default(),
+            pbr,
             device,
             window,
             presented: None,
@@ -363,7 +366,12 @@ impl Surface {
     }
 }
 
-fn render_loop(app: &AndroidApp, workers: &Workers, library: &ShaderLibrary) -> Result<()> {
+fn render_loop(
+    app: &AndroidApp,
+    workers: &Workers,
+    library: &ShaderLibrary,
+    lighting_path: LightingPath,
+) -> Result<()> {
     let mut resumed = false;
     let mut window_ready = false;
     let mut stopped = false;
@@ -409,7 +417,7 @@ fn render_loop(app: &AndroidApp, workers: &Workers, library: &ShaderLibrary) -> 
         if surface.is_none()
             && let Some(window) = app.native_window()
         {
-            surface = Some(Surface::new(window)?);
+            surface = Some(Surface::new(window, lighting_path)?);
         }
         if let Some(surface) = &mut surface {
             let size = surface.size();
@@ -476,8 +484,9 @@ fn run(app: &AndroidApp) -> Result<()> {
     })?;
     let library = ShaderLibrary::decode(bytes)?;
     let mounted = open_mounted_scene(app)?;
+    let lighting_path = mounted.entry_scene.lighting_path;
     let workers = Workers::start(mounted)?;
-    let rendered = render_loop(app, &workers, &library);
+    let rendered = render_loop(app, &workers, &library, lighting_path);
     let finished = workers.finish();
     rendered.and(finished)
 }

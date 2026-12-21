@@ -316,6 +316,7 @@ pub fn web_boot_manifest_json(
         "platform": "web",
         "entry_scene": manifest.entry_scene.to_canonical(),
         "shaders": "shaders.fshader",
+        "lighting_path": settings.lighting_path,
         "shadow_map_size": settings.shadow_map_size,
         "paths": paths,
     });

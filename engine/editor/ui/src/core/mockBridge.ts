@@ -16,6 +16,7 @@ import type {
   CameraData,
   EditorStateSnapshot,
   ExportPlatform,
+  LightingPath,
   MaterialData,
   ModelInspection,
   SceneEntity,
@@ -27,7 +28,11 @@ import type {
 import { useConsoleStore } from "./consoleStore";
 import { EMPTY_POST_PROCESS, type PostProcessSettings } from "./types";
 
-type MockHistory = { entities: SceneEntity[]; postProcess: PostProcessSettings };
+type MockHistory = {
+  entities: SceneEntity[];
+  lightingPath: LightingPath;
+  postProcess: PostProcessSettings;
+};
 
 function shortHash(seed: string): string {
   let h = 2166136261;
@@ -96,6 +101,7 @@ export class MockEngineBridge implements EngineBridge {
   private dirty = false;
   private nextId = 10;
   private activeSceneUid = "00000000-0000-4000-8000-000000000001";
+  private lightingPath: LightingPath = "deferred";
   private postProcess = EMPTY_POST_PROCESS;
   private postProcessBypass = false;
   private undoStack: MockHistory[] = [];
@@ -295,7 +301,11 @@ export class MockEngineBridge implements EngineBridge {
   }
 
   private historySnapshot(): MockHistory {
-    return structuredClone({ entities: this.entities, postProcess: this.postProcess });
+    return structuredClone({
+      entities: this.entities,
+      lightingPath: this.lightingPath,
+      postProcess: this.postProcess,
+    });
   }
 
   private pushUndo(): void {
@@ -312,6 +322,7 @@ export class MockEngineBridge implements EngineBridge {
       redo: this.redoStack.length > 0,
       activeScene: this.activeSceneUid,
       entryScene: this.activeSceneUid,
+      lightingPath: this.lightingPath,
       postProcess: this.postProcess,
       postProcessDefaults: EMPTY_POST_PROCESS,
       postProcessBypass: this.postProcessBypass,
@@ -336,6 +347,7 @@ export class MockEngineBridge implements EngineBridge {
     if (!prev) return;
     this.redoStack.push(this.historySnapshot());
     this.entities = prev.entities;
+    this.lightingPath = prev.lightingPath;
     this.postProcess = prev.postProcess;
   }
   redo(): void {
@@ -343,7 +355,13 @@ export class MockEngineBridge implements EngineBridge {
     if (!next) return;
     this.undoStack.push(this.historySnapshot());
     this.entities = next.entities;
+    this.lightingPath = next.lightingPath;
     this.postProcess = next.postProcess;
+  }
+  setLightingPath(path: LightingPath): void {
+    if (path === this.lightingPath) return;
+    this.pushUndo();
+    this.lightingPath = path;
   }
   setPostProcess(value: PostProcessSettings, commit: boolean): void {
     if (!commit || JSON.stringify(value) === JSON.stringify(this.postProcess)) return;

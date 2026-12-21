@@ -11,6 +11,16 @@
   justify-content: space-between;
   gap: 6px;
 }
+.pp-pipeline {
+  padding: 8px 10px 7px;
+  border-bottom: 1px solid var(--border-default);
+}
+.pp-pipeline-hint {
+  margin-top: 3px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
 .pp-status { padding: 10px 10px 6px; }
 .pp-status strong { font-size: 13px; }
 .pp-status span { margin-left: 8px; color: var(--text-secondary); font-size: 11px; }

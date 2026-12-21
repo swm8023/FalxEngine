@@ -132,6 +132,39 @@ export const EMPTY_POST_PROCESS = {
 };
 export type PostProcessSettings = typeof EMPTY_POST_PROCESS;
 
+export type LightingPath =
+  | "deferred"
+  | "deferred_primary"
+  | "tiled_forward"
+  | "forward";
+
+export const LIGHTING_PATH_OPTIONS: ReadonlyArray<{
+  value: LightingPath;
+  label: string;
+  summary: string;
+}> = [
+  {
+    value: "deferred",
+    label: "延迟渲染 (Deferred)",
+    summary: "主视图与镜面反射均走 Compact 4x32 GBuffer 延迟着色",
+  },
+  {
+    value: "deferred_primary",
+    label: "仅主视图延迟 (DeferredPrimary)",
+    summary: "主视图走延迟着色，镜面反射走前向以节省瞬态显存",
+  },
+  {
+    value: "tiled_forward",
+    label: "分块前向 (TiledForward)",
+    summary: "前向不透明着色 + 16x16 Compute 光源分块裁剪",
+  },
+  {
+    value: "forward",
+    label: "前向渲染 (Forward)",
+    summary: "兼容前向路径（跳过 Compute 光源分块与 GBuffer）",
+  },
+];
+
 export interface EditorStateSnapshot {
   name: string;
   dirty: boolean;
@@ -139,6 +172,7 @@ export interface EditorStateSnapshot {
   redo: boolean;
   activeScene: string;
   entryScene: string;
+  lightingPath: LightingPath;
   postProcess: PostProcessSettings;
   postProcessDefaults: PostProcessSettings;
   postProcessBypass: boolean;

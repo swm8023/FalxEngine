@@ -42,6 +42,8 @@ struct WebBootManifest {
     #[serde(default = "default_platform")]
     platform: String,
     #[serde(default)]
+    lighting_path: Option<crate::render::LightingPath>,
+    #[serde(default)]
     shadow_map_size: Option<u32>,
 }
 
@@ -58,6 +60,7 @@ struct StreamSession {
     source: Arc<CacheDirectoryMount<HttpFileSystem>>,
     streamer: AsyncAssetStreamer<LoadAllAsyncPolicy>,
     entry_scene_uid: AssetUid,
+    lighting_path: Option<crate::render::LightingPath>,
     shadow_map_size: Option<u32>,
     entry_scene_loaded: bool,
     inflight: Vec<(u64, AssetUid, AssetFetchJob)>,
@@ -206,6 +209,9 @@ impl BrowserState {
                             return Err(Error(self.error.clone()));
                         };
                         self.app.load_scene_asset(&scene, self.width, self.height)?;
+                        if stream.lighting_path.is_none() {
+                            self.pbr.set_lighting_path(scene.lighting_path);
+                        }
                         if let Some(shadow_size) = stream.shadow_map_size {
                             for pipeline in self.app.pipelines.values_mut() {
                                 pipeline.shadow_map_size = shadow_size;
@@ -462,6 +468,10 @@ pub fn post_warning() -> Option<&'static str> {
     with(|s| s.pbr.post_warning())
 }
 
+pub fn set_lighting_path(path: crate::render::LightingPath) {
+    with(|s| s.pbr.set_lighting_path(path));
+}
+
 pub fn set_post_process(
     world_id: WorldId,
     settings: crate::render::PostProcessSettings,
@@ -497,10 +507,12 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
         s.app = Application::default();
         s.pbr = PbrRenderer::default();
         s.pbr.set_release_cpu_textures_after_upload(true);
+        s.pbr.set_lighting_path(boot.lighting_path.unwrap_or_default());
         s.stream = Some(StreamSession {
             source,
             streamer,
             entry_scene_uid,
+            lighting_path: boot.lighting_path,
             shadow_map_size: boot.shadow_map_size,
             entry_scene_loaded: false,
             inflight: Vec::new(),
