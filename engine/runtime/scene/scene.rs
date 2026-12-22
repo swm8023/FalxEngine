@@ -1,4 +1,7 @@
-use crate::ecs::{Ecs, Entity, Schedule};
+use crate::ecs::{
+    BevyChildren, ChildOf, Component, EcsWorld, EcsWorldExt, Entity, Schedule, Tick,
+    WorldInstanceId,
+};
 use crate::fileloader::cooked::{
     AnimationClipAsset, IblAsset, LightData, Lightmap, MaterialAsset, MeshAsset, ReflectionProbe,
     SceneAsset,
@@ -15,13 +18,13 @@ pub mod hierarchy;
 
 pub use assets::{AssetHandle, AssetStore};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub struct Name(pub String);
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct LocalTransform(pub Transform);
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct WorldTransform {
     pub model: Mat4,
     pub normal_to_world: Mat4,
@@ -36,16 +39,12 @@ impl Default for WorldTransform {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Parent(pub Entity);
+pub use crate::ecs::{BevyChildren as Children, ChildOf as Parent};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Children(pub Vec<Entity>);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Visibility(pub bool);
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Component, Debug, Clone, PartialEq)]
 pub struct MeshRenderer {
     pub mesh: AssetHandle<MeshAsset>,
     pub materials: Vec<Option<AssetHandle<MaterialAsset>>>,
@@ -57,10 +56,10 @@ pub struct MeshRenderer {
     pub render_layer_mask: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct Light(pub LightData);
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct Environment {
     pub ibl: Option<AssetHandle<IblAsset>>,
     pub skybox_intensity: f32,
@@ -83,7 +82,7 @@ impl Default for Environment {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct TransformAnimator {
     pub clip: AssetHandle<AnimationClipAsset>,
     pub time: f32,
@@ -92,7 +91,7 @@ pub struct TransformAnimator {
     pub looping: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Component, Debug, Clone, Copy)]
 pub struct Camera {
     pub pose: CameraPose,
     pub pipeline: PipelineId,
@@ -122,10 +121,11 @@ pub struct World {
     pub post_process: crate::render::PostProcessSettings,
     pub bypass_post_process: bool,
     pub id: WorldId,
-    pub ecs: Ecs,
+    pub instance_id: WorldInstanceId,
+    pub ecs: EcsWorld,
     pub systems: Schedule,
     pub views: Vec<GameView>,
-    pub last_sync_tick: u64,
+    pub last_sync_tick: Tick,
     pub needs_full_sync: bool,
     pub source_id_to_entity: HashMap<u32, Entity>,
 }
@@ -136,10 +136,11 @@ impl World {
             post_process: Default::default(),
             bypass_post_process: false,
             id,
-            ecs: Ecs::default(),
+            instance_id: WorldInstanceId::next(),
+            ecs: EcsWorld::new(),
             systems: Schedule::default(),
             views: Vec::new(),
-            last_sync_tick: 0,
+            last_sync_tick: Tick::new(0),
             needs_full_sync: true,
             source_id_to_entity: HashMap::new(),
         }
@@ -171,23 +172,25 @@ impl World {
 
     pub fn update(&mut self, store: &AssetStore, dt: f32) {
         animation::step_animations(&mut self.ecs, store, dt);
-        self.systems.run(&mut self.ecs, dt);
+        self.systems.run(&mut self.ecs);
         hierarchy::propagate_transforms(&mut self.ecs, self.last_sync_tick);
     }
 
     pub fn set_parent(&mut self, child: Entity, parent: Entity) -> Result<()> {
         ensure(
-            child != parent && self.ecs.contains(child) && self.ecs.contains(parent),
+            child != parent
+                && self.ecs.contains_entity(child)
+                && self.ecs.contains_entity(parent),
             "invalid hierarchy parent link",
         )?;
-        self.ecs.insert(child, Parent(parent))?;
-        if let Some(children) = self.ecs.get_mut::<Children>(parent) {
-            if !children.0.contains(&child) {
-                children.0.push(child);
-            }
-        } else {
-            self.ecs.insert(parent, Children(vec![child]))?;
+        // Prevent cycles when reparenting.
+        let mut cursor = Some(parent);
+        while let Some(ancestor) = cursor {
+            ensure(ancestor != child, "hierarchy parent cycle")?;
+            cursor = self.ecs.get::<ChildOf>(ancestor).map(|c| c.parent());
         }
+        let _ = self.ecs.get::<BevyChildren>(parent);
+        self.ecs.try_insert_component(child, ChildOf(parent))?;
         Ok(())
     }
 
@@ -214,11 +217,15 @@ impl World {
         let mut main_camera = None;
 
         for e in &scene.entities {
-            let entity = world.ecs.spawn();
+            let entity = world
+                .ecs
+                .spawn((
+                    Name(e.name.clone()),
+                    LocalTransform(e.transform),
+                    Visibility(e.visible),
+                ))
+                .id();
             id_map.insert(e.id, entity);
-            world.ecs.insert(entity, Name(e.name.clone()))?;
-            world.ecs.insert(entity, LocalTransform(e.transform))?;
-            world.ecs.insert(entity, Visibility(e.visible))?;
 
             if let Some(mr) = &e.mesh_renderer {
                 let mesh = store.mesh_handle(mr.mesh);
@@ -227,7 +234,7 @@ impl World {
                     .iter()
                     .map(|opt| opt.map(|uid| store.material_handle(uid)))
                     .collect();
-                world.ecs.insert(
+                world.ecs.try_insert_component(
                     entity,
                     MeshRenderer {
                         mesh,
@@ -241,10 +248,10 @@ impl World {
                 )?;
             }
             if let Some(light) = e.light {
-                world.ecs.insert(entity, Light(light))?;
+                world.ecs.try_insert_component(entity, Light(light))?;
             }
             if let Some(env) = e.environment {
-                world.ecs.insert(
+                world.ecs.try_insert_component(
                     entity,
                     Environment {
                         ibl: env.ibl.map(|uid| store.ibl_handle(uid)),
@@ -257,7 +264,7 @@ impl World {
                 )?;
             }
             if let Some(anim) = e.animator {
-                world.ecs.insert(
+                world.ecs.try_insert_component(
                     entity,
                     TransformAnimator {
                         clip: store.animation_handle(anim.clip),
@@ -269,7 +276,7 @@ impl World {
                 )?;
             }
             if let Some(cam) = e.camera {
-                world.ecs.insert(
+                world.ecs.try_insert_component(
                     entity,
                     Camera {
                         pose: cam.pose,
@@ -296,18 +303,19 @@ impl World {
         let main_cam = match main_camera {
             Some(c) => c,
             None => {
-                let c = world.ecs.spawn();
-                world.ecs.insert(c, Name("MainCamera".into()))?;
-                world.ecs.insert(c, LocalTransform(Transform::default()))?;
-                world.ecs.insert(
-                    c,
-                    Camera {
-                        pose: CameraPose::default(),
-                        pipeline: PipelineId(2),
-                        target,
-                        exposure: 1.0,
-                    },
-                )?;
+                let c = world
+                    .ecs
+                    .spawn((
+                        Name("MainCamera".into()),
+                        LocalTransform(Transform::default()),
+                        Camera {
+                            pose: CameraPose::default(),
+                            pipeline: PipelineId(2),
+                            target,
+                            exposure: 1.0,
+                        },
+                    ))
+                    .id();
                 cameras.push(c);
                 c
             }
@@ -326,7 +334,7 @@ impl World {
             orthographic_height: None,
         });
         world.source_id_to_entity = id_map;
-        hierarchy::propagate_transforms(&mut world.ecs, 0);
+        hierarchy::propagate_transforms(&mut world.ecs, Tick::new(0));
         world.validate()?;
         Ok(world)
     }
@@ -403,8 +411,8 @@ mod tests {
         let mut world =
             World::from_scene_asset(WorldId(1), &scene, &store, 640, 480, TargetId(1), ViewId(1))
                 .unwrap();
-        world.last_sync_tick = world.ecs.tick();
-        world.ecs.advance_tick();
+        world.last_sync_tick = world.ecs.change_tick();
+        world.ecs.clear_trackers();
         world.update(&store, 1.0);
         let child = world.source_id_to_entity[&2];
         let wt = world.ecs.get::<WorldTransform>(child).unwrap();

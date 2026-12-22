@@ -1,35 +1,45 @@
 use super::{Children, LocalTransform, Parent, WorldTransform};
-use crate::ecs::{Ecs, Entity};
+use crate::ecs::{DetectChanges, EcsWorld, EcsWorldExt, Entity, Tick, With, Without};
 use crate::foundation::math::Mat4;
 
 /// Propagates `LocalTransform` through `Parent`/`Children` hierarchies into `WorldTransform`.
 /// Only writes `WorldTransform` for entities whose own `LocalTransform` or an ancestor changed
 /// since `since_tick` (or that do not yet have a `WorldTransform`), preserving clean ECS change ticks.
-pub fn propagate_transforms(ecs: &mut Ecs, since_tick: u64) {
+pub fn propagate_transforms(ecs: &mut EcsWorld, since_tick: Tick) {
+    let this_run = ecs.read_change_tick();
     let roots: Vec<Entity> = ecs
-        .query::<LocalTransform>()
-        .filter_map(|(e, _)| ecs.get::<Parent>(e).is_none().then_some(e))
+        .query_filtered::<Entity, (With<LocalTransform>, Without<Parent>)>()
+        .iter(ecs)
         .collect();
     for root in roots {
-        visit(ecs, root, Mat4::IDENTITY, false, since_tick);
+        visit(ecs, root, Mat4::IDENTITY, false, since_tick, this_run);
     }
 }
 
-fn visit(ecs: &mut Ecs, entity: Entity, parent_model: Mat4, parent_dirty: bool, since_tick: u64) {
-    let Some(&local) = ecs.get::<LocalTransform>(entity) else {
+fn visit(
+    ecs: &mut EcsWorld,
+    entity: Entity,
+    parent_model: Mat4,
+    parent_dirty: bool,
+    since_tick: Tick,
+    this_run: Tick,
+) {
+    let Ok(entity_ref) = ecs.get_entity(entity) else {
         return;
     };
-    let local_changed = ecs
-        .component_tick::<LocalTransform>(entity)
-        .is_some_and(|t| t > since_tick);
-    let missing_world = ecs.get::<WorldTransform>(entity).is_none();
-    let dirty = parent_dirty || local_changed || missing_world;
+    let Some(local_ref) = entity_ref.get_ref::<LocalTransform>() else {
+        return;
+    };
+    let local = *local_ref;
+    let local_changed = local_ref.last_changed().is_newer_than(since_tick, this_run);
+    let existing_world = entity_ref.get::<WorldTransform>().map(|w| w.model);
+    let dirty = parent_dirty || local_changed || existing_world.is_none();
 
     let world_model = if dirty {
         let (local_mat, _) = local.0.matrices();
         let model = parent_model * local_mat;
         let normal_to_world = normal_matrix_from_model(model);
-        let _ = ecs.insert(
+        let _ = ecs.try_insert_component(
             entity,
             WorldTransform {
                 model,
@@ -38,17 +48,15 @@ fn visit(ecs: &mut Ecs, entity: Entity, parent_model: Mat4, parent_dirty: bool, 
         );
         model
     } else {
-        ecs.get::<WorldTransform>(entity)
-            .map(|w| w.model)
-            .unwrap_or(Mat4::IDENTITY)
+        existing_world.unwrap_or(Mat4::IDENTITY)
     };
 
     let children: Vec<Entity> = ecs
         .get::<Children>(entity)
-        .map(|c| c.0.clone())
+        .map(|c| c.iter().copied().collect())
         .unwrap_or_default();
     for child in children {
-        visit(ecs, child, world_model, dirty, since_tick);
+        visit(ecs, child, world_model, dirty, since_tick, this_run);
     }
 }
 

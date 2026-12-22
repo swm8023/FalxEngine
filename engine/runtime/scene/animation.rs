@@ -1,13 +1,14 @@
 use super::{AssetStore, Children, LocalTransform, Name, TransformAnimator};
-use crate::ecs::{Ecs, Entity};
+use crate::ecs::{EcsWorld, Entity};
 use crate::fileloader::cooked::TrackProperty;
 use glam::{EulerRot, Quat};
 
 /// Advances active `TransformAnimator` components and applies sampled TRS tracks to matching
 /// target entities (either the animator entity itself or named descendants).
-pub fn step_animations(ecs: &mut Ecs, store: &AssetStore, dt: f32) {
+pub fn step_animations(ecs: &mut EcsWorld, store: &AssetStore, dt: f32) {
     let animators: Vec<(Entity, TransformAnimator)> = ecs
-        .query::<TransformAnimator>()
+        .query::<(Entity, &TransformAnimator)>()
+        .iter(ecs)
         .map(|(e, a)| (e, *a))
         .collect();
 
@@ -29,14 +30,14 @@ pub fn step_animations(ecs: &mut Ecs, store: &AssetStore, dt: f32) {
                 anim.time = 0.0;
                 anim.playing = false;
             }
-            if let Some(slot) = ecs.get_mut::<TransformAnimator>(root) {
+            if let Some(mut slot) = ecs.get_mut::<TransformAnimator>(root) {
                 *slot = anim;
             }
         }
         let t = anim.time;
         for track in &clip.tracks {
             let target = find_target_entity(ecs, root, &track.target_node).unwrap_or(root);
-            let Some(local) = ecs.get_mut::<LocalTransform>(target) else {
+            let Some(mut local) = ecs.get_mut::<LocalTransform>(target) else {
                 continue;
             };
             match track.property {
@@ -62,7 +63,7 @@ pub fn step_animations(ecs: &mut Ecs, store: &AssetStore, dt: f32) {
     }
 }
 
-fn find_target_entity(ecs: &Ecs, root: Entity, target_name: &str) -> Option<Entity> {
+fn find_target_entity(ecs: &EcsWorld, root: Entity, target_name: &str) -> Option<Entity> {
     if target_name.is_empty()
         || ecs
             .get::<Name>(root)
@@ -80,7 +81,7 @@ fn find_target_entity(ecs: &Ecs, root: Entity, target_name: &str) -> Option<Enti
             return Some(e);
         }
         if let Some(children) = ecs.get::<Children>(e) {
-            stack.extend_from_slice(&children.0);
+            stack.extend(children.iter().copied());
         }
     }
     None

@@ -4,6 +4,7 @@ use super::{
     graph::{BufferTag, PassBuilder, RenderGraph, ResourceStateFlags as State, RgHandle},
 };
 use crate::{
+    ecs::Component,
     fileloader::{cooked::MeshVertex, shader::Stage, uid::AssetUid},
     foundation::{Error, Result, ensure},
     rhi::{
@@ -15,7 +16,7 @@ use glam::Mat4;
 use std::{collections::HashMap, sync::Arc};
 
 /// Component on a skinned mesh instance. The source vertices are immutable.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Component, Clone, Debug, PartialEq)]
 pub struct SkinPose(pub Arc<[Mat4]>);
 
 struct Program {

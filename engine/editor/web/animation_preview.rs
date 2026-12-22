@@ -1,6 +1,7 @@
 //! Playback is a preview-world operation. No scene or authoring state is mutated.
 use super::*;
 use falx_runtime::{
+    ecs::EcsWorldExt,
     fileloader::cooked::AnimationClipAsset,
     foundation::math::Mat4,
     render::skinning::SkinPose,
@@ -276,26 +277,27 @@ impl Preview {
                     .get::<Visibility>(e)
                     .is_none_or(|v| v.0 != visible)
                 {
-                    world.ecs.insert(e, Visibility(visible))?;
+                    world.ecs.try_insert_component(e, Visibility(visible))?;
                 }
                 if !visible {
                     continue;
                 }
                 let mut model = Mat4::from_translation(shift);
                 if let Some(skin) = self.rig.nodes[i].skin {
-                    world
-                        .ecs
-                        .insert(e, SkinPose(pose.palette(&self.rig.skins[skin]).into()))?;
+                    world.ecs.try_insert_component(
+                        e,
+                        SkinPose(pose.palette(&self.rig.skins[skin]).into()),
+                    )?;
                 } else {
                     model *= pose.global[i];
                 }
-                world.ecs.remove_component::<LocalTransform>(e);
+                world.ecs.try_remove_component::<LocalTransform>(e);
                 let normal_to_world = if model.determinant().abs() > 1e-15 {
                     model.inverse().transpose()
                 } else {
                     Mat4::IDENTITY
                 };
-                world.ecs.insert(
+                world.ecs.try_insert_component(
                     e,
                     WorldTransform {
                         model,

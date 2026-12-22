@@ -14,6 +14,7 @@ wgpu-backend = ["dep:wgpu", "dep:windows", "dep:wasm-bindgen-futures", "web-sys/
 pc-vulkan = ["wgpu-backend", "wgpu/vulkan"]
 
 [dependencies]
+bevy_ecs = { workspace = true, default-features = false, features = ["std"] }
 falx-rg-macros = { path = "../macros/render-graph" }
 glam.workspace = true
 log = { version = "0.4", features = ["std"] }
@@ -33,6 +34,7 @@ wgpu = { workspace = true, optional = true, features = ["std", "dx12"] }
 wgpu = { workspace = true, optional = true, features = ["std", "vulkan"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+bevy_platform = { workspace = true, features = ["web"] }
 wgpu = { workspace = true, optional = true, features = ["std", "wgsl", "webgpu"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures = { workspace = true, optional = true }
