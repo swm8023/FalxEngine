@@ -251,6 +251,6 @@
 
 **Acceptance:** `docs/wiki/engine/gameplay-and-ui.md` documents the verified new `runtime/ecs` (`bevy_ecs`) layout, `ecs_deprecated` retention, Bevy-style ECS-UI pipeline & mainstream widget set, Rhai `GameMode` Gameplay runtime, cross-platform input & `boot.json` multi-map flow, and dual-editor PIE; `architecture.md`, `roadmap.md`, and `engine.md` link cleanly with accurate summaries; `git-workflow` `finalize` completes commit, rebase/push, and merge/cleanup per `docs/user/git-preferences.md`.
 
-- [ ] **Step 1:** Read `wiki` skill instructions, create `docs/wiki/engine/gameplay-and-ui.md`, and update `docs/wiki/engine/architecture.md`, `docs/wiki/engine/roadmap.md`, and `docs/wiki/engine/engine.md` matching verified implementation facts (documentation-only task: verify links and factual accuracy against code).
-- [ ] **Step 2:** Run `git-workflow` `checkpoint` for Task 10 wiki files only; record commit hash and subject.
-- [ ] **Step 3:** Run `git-workflow` `finalize` with true verification outcome (`complete`), verify remote branch/SHA and `main` merge/cleanup disposition per `docs/user/git-preferences.md`, and report complete summary.
+- [x] **Step 1:** Read `wiki` skill instructions, create `docs/wiki/engine/gameplay-and-ui.md`, and update `docs/wiki/engine/architecture.md`, `docs/wiki/engine/roadmap.md`, and `docs/wiki/engine/engine.md` matching verified implementation facts (documentation-only task: verify links and factual accuracy against code).
+- [x] **Step 2:** Run `git-workflow` `checkpoint` for Task 10 wiki files only; record commit hash and subject.
+- [x] **Step 3:** Run `git-workflow` `finalize` with true verification outcome (`complete`), verify remote branch/SHA and `main` merge/cleanup disposition per `docs/user/git-preferences.md`, and report complete summary.

@@ -1,0 +1,45 @@
+> 摘要：本页记录 FalxEngine 迁入最小化 `bevy_ecs`（保留 `ecs_deprecated` 归档）、Bevy 风格屏幕空间 ECS-UI 系统、UE 风格集中式 Rhai `GameMode` 与持久化 `GameInstance`、四端统一 `boot.json` 与多地图切换流，以及双编辑器原地 Play Mode（PIE）的架构与约束。
+
+# Gameplay、ECS-UI 与 Editor Play Mode
+
+FalxEngine 在同一 `falx-runtime` 内统一承载新 ECS 底座、屏幕空间 ECS-UI 与集中式 Gameplay 运行时，并通过独立 `WORLD_PLAY` 槽位与统一 `boot.json` 启动清单实现双编辑器原地运行（PIE）及四端一致导出。设计背景与决策约束见[玩法、ECS-UI 与 Play Mode 规格](../../scope/2026-12-22-gameplay-ecs-ui-and-play-mode.md)。
+
+## ECS 底座与归档策略
+
+- **最小化内联 `bevy_ecs 0.20.1`**：位于 [engine/runtime/ecs/](../../../engine/runtime/ecs/ecs.rs)，以内联目录方式收敛 `bevy_ecs` 及其 7 个必需子 crate（`bevy_ecs_macros`、`bevy_ecs_macro_logic`、`bevy_macro_utils`、`bevy_platform`、`bevy_ptr`、`bevy_tasks`、`bevy_utils`），关闭 `bevy_reflect`、`backtrace`、`trace`、`serialize`、`multi_threaded` 等特性并加入根 `Cargo.toml` 的 `workspace.exclude`，避免与引擎其他 crate 双份编译。
+- **场景桥接与零回归**：`World`（`engine/runtime/scene/scene.rs`）以 `bevy_ecs::world::World` 持有全部场景实体、`ChildOf`/`Children` 关系与系统资源，继续向 `RenderScene` 输出严格的两桶增量（`Transform` + `RenderState`），保持间接句柄 `AssetHandle<T>` 热更新模型不变。
+- **旧 ECS 归档**：原手写 `SparseSet` ECS 完整保留在 [engine/runtime/ecs_deprecated/ecs.rs](../../../engine/runtime/ecs_deprecated/ecs.rs) 并保留原有单元测试，待后续稳定周期后统一清理，不再承担主运行路径。
+
+## 跨平台输入与资产管线
+
+- **标准化输入模型**：[engine/runtime/input/input.rs](../../../engine/runtime/input/input.rs) 定义跨平台 `InputEvent`（键盘按下/抬起、鼠标移动/按键/滚轮、触摸、Unicode 文本输入与失焦）与每帧 ECS 资源 `InputState`，并记录 UI 拦截状态 `pointer_captured_by_ui` 与 `keyboard_captured_by_ui`。浏览器 Canvas、Windows 原生编辑器、Win32 `window_proc` 与 Android `android_activity` 均归一化到同一事件流。
+- **新增资产与版本兼容**：
+  - `assets/**/*.ui.toml`（内嵌 `uid`）与 `scripts/**/*.rhai`（伴生 `.meta`）及 `.ttf`/`.otf` 字体（伴生 `.meta`）统一纳入目录扫描、`AssetUid` 注册、`DiskCooker` 懒构建缓存（`FLXUI001` / `FLXSCR01` / `FLXFNT01`）与多 `.fpak` v3 打包。 [UI 与脚本资产格式](../../../engine/runtime/fileloader/ui_asset.rs)
+  - `SceneAsset` 在携带 `[gameplay]`（`game_mode` / `initial_ui`）时升级写入 `FLXSCN03` v7；无 Gameplay 绑定时保持 v1–v6 字节兼容。
+  - `project.toml` 扩展可选 `editor_startup_scene`（仅编辑器启动默认打开场景，缺省回退 `entry_scene`）、`default_game_mode`、`default_ui` 与 `default_font`。
+
+## Bevy 风格屏幕空间 ECS-UI
+
+ECS-UI 全部组件作为普通 `bevy_ecs` 组件直接挂在活动 `World` 中，支持从 `.ui.toml` 实例化并与 3D 场景共享同一世界与生命周期：
+
+- **组件与布局**：[components.rs](../../../engine/runtime/ui/components.rs) 与 [loader.rs](../../../engine/runtime/ui/loader.rs) 定义 `UiId`、`UiNode`、`UiVisible`、`UiZIndex`、`UiGlobalZIndex`、`UiBackgroundColor`、`UiBorder`、`UiImageNode`（含 `Stretch` 与 `Sliced` 九宫格）、`UiText`、`UiComputedNode` 与全部主流控件（`UiButton`、`UiProgressBar`、`UiSlider`、`UiCheckbox`、`UiToggle`、`UiRadioGroup` / `UiRadioButton`、`UiScrollView` / `UiScrollPosition`、`UiTextInput`、`UiDropdown`、`UiModal`）。[layout.rs](../../../engine/runtime/ui/layout.rs) 通过 `taffy 0.17.0` 驱动 Flexbox / Grid / Block 布局并结合 DPI 缩放与滚动偏移计算绝对矩形和裁剪框。
+- **文本排版与字形图集**：[glyph_atlas.rs](../../../engine/runtime/ui/glyph_atlas.rs) 基于 `cosmic-text 0.19.0`（`swash` 光栅化）提供自动换行、对齐与多语种整形，内置 OFL 回退字体且零系统字体目录扫描，保证 WebGPU、Windows 与 Android 离线一致。
+- **栈序、焦点与 UI 优先拦截**：[stack.rs](../../../engine/runtime/ui/stack.rs) 按 `UiGlobalZIndex` / `UiZIndex` / 树序维护全局绘制与命中栈 `UiStack`（含活动 `UiModal` 屏障与展开的 `UiDropdown` 浮层）。[interaction.rs](../../../engine/runtime/ui/interaction.rs) 执行逆序裁剪命中测试、滚动条/滑杆拖拽、文本编辑与模态框 `Escape`/遮罩关闭，产出 `UiEvent` 并优先设置 `InputState::pointer_captured_by_ui` 与 `keyboard_captured_by_ui`，确保 UI 消费的点击与按键不穿透至 Gameplay。
+- **单通道 2D UI 渲染**：[extract.rs](../../../engine/runtime/ui/extract.rs) 将可见节点、九宫格、控件视觉与字形合批为按纹理与裁剪矩形分段的 `UiDrawBatch`。[UiRenderFeature](../../../engine/runtime/render/features/ui.rs) 注册在 `MainPbrPipeline` 的 `FeaturePoint::AfterOutput`，使用 [ui.wesl](../../../engine/assets/shaders/ui.wesl)（离线编译为 WGSL / SM6 DXIL / SPIR-V）直接在 `DisplayOutput` 上执行 Alpha 混合与硬件 Scissor 裁剪；RenderGraph 编译器将其与紧邻的 `ToneMap` / 输出 Pass 自动合并。
+
+## 集中式 Rhai `GameMode` 与 Play 帧循环
+
+- **纯 UE 风格集中控制**：不提供挂在单个场景实体上的脚本组件。每个场景通过 `[gameplay]` 绑定一个集中式 `GameMode` 脚本（`scripts/**/*.rhai`）与可选 `initial_ui`，并由实现 [GameplayHost](../../../engine/runtime/gameplay/session.rs) trait 的宿主驱动（内置 [RhaiGameModeHost](../../../engine/runtime/gameplay/rhai_host.rs)，基于 `rhai 1.27.0`）。
+- **跨地图持久化 `GameInstance`**：`PlaySession` 在多次 `game.load_scene(...)` 切换之间持久保存 `GameInstance` 键值状态与地图路由表，重建新地图 `World`（分配全新 `WorldInstanceId`）并按序执行旧 `on_stop` → 新场景与初始 UI 加载 → 新 `on_start`。
+- **五阶段 Play 帧循环**（[application.rs](../../../engine/runtime/application/application.rs)）：
+  1. `Input`：采集归一化 `InputEvent` 并更新 `InputState`。
+  2. `UiLayout`（预布局）：驱动 `UiSurface::update_layout` 与 `rebuild_ui_stack`。
+  3. `UiInteract`：命中测试、控件状态转移、产出 `UiEvent` 并更新 UI 输入拦截标志。
+  4. `Gameplay`：在 `max_operations`（默认 `200_000` 步/回调）沙箱限额内回调 `on_start` / `on_ui_event` / `on_update`，通过 `ctx.world`、`ctx.ui`、`ctx.input`、`ctx.game` 安全读写 ECS 实体（含 `GameplayTag`、`GameplayProps`、TRS、显隐、灯光与相机）与 UI 控件，脚本异常或死循环自动转入 `PlayStatus::Faulted` 冻结玩法而不崩溃宿主。
+  5. `UiLayout + Extract`：吸收 Gameplay 对 UI 树的修改并提取最终 `UiRenderPassData` 交由渲染线程消费。
+
+## 四端统一 `boot.json` 与双编辑器 PIE
+
+- **统一导出与启动清单**：`falx-cli export` 面向 Web、Windows DX12、Windows PC Vulkan 与 Android ARM64 Vulkan APK 均打包完整多场景/脚本/UI/字体依赖闭包，并同步产出 `boot.json`（保留旧 `paks.json` / `assets/paks.json` 兼容）。四端启动器（[browser.rs](../../../engine/runtime/application/browser.rs)、[native_launcher.rs](../../../engine/launchers/native/native_launcher.rs)、[android_launcher.rs](../../../engine/launchers/android/android_launcher.rs)）均从 `boot.json` 的 `entry_scene` 直接进入 Play Mode，转发输入、渲染 `frame.ui_passes`，并在运行时按需异步流式加载 `load_scene` 目标场景。
+- **双编辑器原地 Play Mode（PIE）**：浏览器 WebGPU 编辑器与 Windows 原生编辑器共享 [editor_web.rs](../../../engine/editor/web/editor_web.rs) 的 `editor_play_start` / `editor_play_pause` / `editor_play_stop` / `editor_play_state` / `editor_push_input` / `editor_set_scene_gameplay` 与前端 [ViewportStage.tsx](../../../engine/editor/ui/src/panels/ViewportStage.tsx) / [SceneToolbar.tsx](../../../engine/editor/ui/src/panels/SceneToolbar.tsx)。进入 Play 时热重载最新磁盘 `scripts/`（`GET /api/project/scripts`）并在独立 `WORLD_PLAY`（`WorldId(4)`）实例化活动场景；运行期间隐藏 Gizmo 与漫游导航、锁定 Hierarchy 与 Inspector 为只读并将脚本日志与异常转发至控制台；按 `Shift+Esc`（或未被 UI 捕获时的 `Esc`）或点击 Stop 即销毁 `WORLD_PLAY`、无损恢复 `WORLD_MAIN`、编辑相机与完整 Undo/Redo 栈。
+- **完整多地图示例**：[examples/gameplay-ui-demo/](../../../examples/gameplay-ui-demo) 提供 `title` 与 `arena` 双场景、全部主流 ECS-UI 控件、九宫格面板与 Rhai `GameMode` 剧本，可通过 `engine/tools/gameplay-ui.test.mjs` 验证编辑器 PIE、控件交互、热脚本异常恢复与独立发布包运行。
