@@ -9,6 +9,10 @@
 4. HTTP 未加密，无法验证首次收到的公钥，也无法防止远程工作台页面被篡改。确认网络和服务器地址可信后，点击「连接工程」。首次连接时，编辑器会按地址和端口自动记住构建公钥，不再弹窗确认。已有信任记录继续生效。
 5. 进入工作台后，检查视口上方的图形后端和底栏的资源状态。服务器提供 React 工作台和工程数据，本机 Rust 会话负责编辑和渲染。Release 客户端也能连接 Vite 开发服务。
 
+Windows 客户端只需分发 `FalxEditor.exe`，无需附带 `dxcompiler.dll` 或 `dxil.dll`。DX12 后端依靠系统 FXC 编译 wgpu 内部的间接命令校验着色器，单独检查显卡和驱动是否支持 Shader Model 6.0。工程着色器仍由构建端用 DXC 离线编译为 SM6 DXIL。Windows 播放器共用这套设备初始化逻辑。
+
+连接页出现「图形设备初始化失败」表示工程服务器探测和公钥检查已经通过。旧版客户端在缺少 DXC 时可能显示 `Parent device is lost`。请先更新客户端，也可以保持地址不变，切换到 Vulkan 再连接。这个错误无需清除信任记录。
+
 如果编辑器提示「构建密钥已更改」，连接会中止。先通过独立渠道向管理员核实提示中的新公钥。「清除信任记录」会删除本机保存的所有服务器构建公钥。确认新公钥无误后，点击该按钮并重新连接。下次连接各服务器时，编辑器会重新记住对应的公钥。
 
 在 Windows 编辑器的连接页、主窗口和弹出面板中，拖动顶栏空白处可移动窗口，双击可切换最大化和还原。在连接页，拖动表单卡片外的空白处也能移动窗口。拖动边框可调整大小。顶栏右侧依次为最小化、最大化或还原、关闭。关闭主窗口时，编辑器仍会检查录制状态和未保存的更改。
@@ -27,4 +31,4 @@
 
 ## 依据
 
-[构建脚本](../../../build_editor.ps1) · [连接页](../../../engine/launchers/editor-win/start.html) · [原生宿主](../../../engine/launchers/editor-win/host.rs) · [RenderDoc 接入](../../../engine/launchers/editor-win/renderdoc.rs) · [面板窗口](../../../engine/editor/ui/src/shell/PanelWindows.tsx)
+[构建脚本](../../../build_editor.ps1) · [连接页](../../../engine/launchers/editor-win/start.html) · [原生宿主](../../../engine/launchers/editor-win/host.rs) · [设备初始化](../../../engine/runtime/rhi/wgpu/wgpu_device.rs) · [无 DXC 启动测试](../../../engine/launchers/editor-win/session.rs) · [RenderDoc 接入](../../../engine/launchers/editor-win/renderdoc.rs) · [面板窗口](../../../engine/editor/ui/src/shell/PanelWindows.tsx)
