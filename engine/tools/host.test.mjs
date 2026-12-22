@@ -237,7 +237,7 @@ test("ThumbnailPipeline fetches backend PNG thumbnails in native and wasm modes 
   });
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (input, init) => {
-    const url = typeof input === "string" && input.startsWith("/") ? new URL(input, host.url).href : input;
+    const url = typeof input === "string" ? new URL(input, host.url).href : input;
     return originalFetch(url, init);
   };
   const pipeline = new ThumbnailPipeline();

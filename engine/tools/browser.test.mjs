@@ -7,7 +7,10 @@ import { resolve } from "node:path";
 import { extractExport, validateExport } from "./zip-test-utils.mjs";
 
 async function start(executable, args) {
-  const child = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const child = spawn(executable, args, {
+    stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+    env: { ...process.env, FALX_WHEELMAKER: "0" },
+  });
   let output = "", errors = "";
   child.stderr.on("data", bytes => { errors += bytes; });
   try {
