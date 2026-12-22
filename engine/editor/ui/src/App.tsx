@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef } from "react";
 import { HeaderBar } from "@/shell/HeaderBar";
 import { WorkbenchShell } from "@/shell/WorkbenchShell";
 import { ViewportStage } from "@/panels/ViewportStage";
@@ -9,7 +9,6 @@ import { useEditorStore } from "@/core/editorStore";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import { commandRegistry } from "@/core/commandRegistry";
-import { thumbnailPipeline } from "@/core/thumbnailPipeline";
 import { MockEngineBridge } from "@/core/mockBridge";
 import { isNative } from "@/core/nativeEngine";
 import { EditorEngineBridge } from "@/core/wasmBridge";
@@ -18,16 +17,6 @@ registerDefaultPanels();
 
 export const App: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [thumbStat, setThumbStat] = useState("Thumbnails: .falx/thumbnails");
-
-  useEffect(() => {
-    const updateStats = () => {
-      const st = thumbnailPipeline.getStats();
-      setThumbStat(`Thumbnails: .falx (${st.loaded} cached)`);
-    };
-    updateStats();
-    return thumbnailPipeline.subscribe(updateStats);
-  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -180,7 +169,6 @@ export const App: React.FC = () => {
       <WorkbenchShell
         header={<HeaderBar />}
         centerStage={<ViewportStage canvasRef={canvasRef} />}
-        thumbnailStatsLabel={thumbStat}
       />
       <ProjectDialogs />
       <ContextMenuOverlay />

@@ -12,6 +12,86 @@ import { KIND_STYLE, type AssetRecord } from "@/core/types";
 
 type AssetRow = { asset: AssetRecord; clipGroup?: number };
 
+// Keep the scroll extent when rows leave the DOM. Expanded models start a
+// full-width row, with a second grid inside the bordered section.
+function useAssetWindow(
+  ref: React.RefObject<HTMLDivElement | null>, groups: AssetRow[][], grid: boolean, size: number
+) {
+  const [view, setView] = useState({ width: 0, height: 0, top: 0 });
+  useLayoutEffect(() => {
+    const el = ref.current!;
+    let frame = 0;
+    const measure = () => {
+      frame = 0;
+      const padding = parseFloat(getComputedStyle(el).paddingLeft);
+      const width = el.clientWidth - padding * 2, height = el.clientHeight, top = el.scrollTop;
+      setView(old => old.width === width && old.height === height && old.top === top
+        ? old : { width, height, top });
+    };
+    const scroll = () => { if (!frame) frame = requestAnimationFrame(measure); };
+    const resize = new ResizeObserver(measure);
+    resize.observe(el);
+    el.addEventListener("scroll", scroll);
+    measure();
+    return () => {
+      cancelAnimationFrame(frame);
+      resize.disconnect();
+      el.removeEventListener("scroll", scroll);
+    };
+  }, [ref]);
+
+  const rows = useMemo(() => {
+    const entries = grid ? groups : groups.flat().map(row => [row]);
+    const offsets = [0];
+    const gap = 9;
+    const columns = (width: number) => Math.max(1, Math.floor((width + gap) / (size + gap)));
+    const count = grid ? columns(view.width) : 1;
+    // The square thumbnail scales with the column. The text below has a
+    // fixed height in CSS. An expanded model has a 26px heading and 9px inset.
+    const stride = (width: number, n: number, caption: number) =>
+      Math.max(size, (width + gap) / n - gap) + caption + gap;
+    const normal = grid ? stride(view.width, count, 42) : 34;
+    const inner = columns(view.width - 18);
+    const nested = stride(view.width - 18, inner, 28);
+    const lines = [0];
+    for (let i = 0; i < entries.length;) {
+      const group = entries[i];
+      const start = i++;
+      let height = normal;
+      if (group.length > 1) {
+        height = 44 + Math.ceil(group.length / inner) * nested;
+      } else {
+        while (i - start < count && entries[i]?.length === 1) i++;
+      }
+      lines.push(i);
+      offsets.push(offsets.at(-1)! + height);
+    }
+    return { entries, lines, offsets, inner, nested };
+  }, [groups, grid, view.width, size]);
+
+  const { entries, lines, offsets, inner, nested } = rows;
+  const extent = offsets.at(-1)!;
+  const top = Math.min(view.top, Math.max(0, extent - view.height));
+  const lo = top - 220, hi = top + view.height + 220;
+  let start = 0, end = lines.length - 1;
+  if (entries.length > 48) {
+    while (start + 1 < end && offsets[start + 1] < lo) start++;
+    while (end > start + 1 && offsets[end - 1] > hi) end--;
+  }
+  const groupsInView = entries.slice(lines[start], lines[end]);
+  const nestedWindow = (group: AssetRow[]) => {
+    const y = offsets[lines.indexOf(entries.indexOf(group))] + 35;
+    const total = Math.ceil(group.length / inner);
+    const first = group.length <= 48 ? 0 : Math.min(total - 1, Math.max(0, Math.floor((lo - y) / nested)));
+    const last = group.length <= 48 ? total : Math.max(first + 1, Math.min(total, Math.ceil((hi - y) / nested)));
+    return {
+      style: { paddingTop: 8 + first * nested, paddingBottom: 8 + (total - last) * nested },
+      items: group.slice(first * inner, last * inner),
+    };
+  };
+  return { groupsInView, before: offsets[start], after: extent - offsets[end], nestedWindow };
+}
+
 const embeddedTypes: Record<string, string> = {
   Mesh: "网格", Material: "材质", Texture: "贴图", AnimationClip: "动作",
 };
@@ -44,22 +124,33 @@ const AssetThumbnail: React.FC<{ asset: AssetRecord; mini?: boolean; model?: boo
     const el = box.current;
     if (!bridge || !el) return;
     // Browser image lazy loading cannot defer the fetch that creates our blob URL.
-    let visible = false;
+    let request: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    const cancel = () => {
+      clearTimeout(timer);
+      request?.abort();
+    };
     const observer = getSharedThumbObserver();
     thumbVisibilityCallbacks.set(el, (isIntersecting) => {
-      visible = isIntersecting;
-      if (!visible) return;
+      cancel();
+      if (!isIntersecting) return;
       const cached = thumbnailPipeline.getCachedSync(asset);
       setThumb(cached);
       if (!cached) {
-        void thumbnailPipeline.resolve(asset, bridge).then((res) => {
-          if (visible) setThumb(res);
-        });
+        // A cancelled HTTP read may still produce a cold PNG on the server.
+        // Let fast scrolling pass a tile before admitting that work.
+        timer = setTimeout(() => {
+          request = new AbortController();
+          const { signal } = request;
+          void thumbnailPipeline.resolve(asset, bridge, signal).then((res) => {
+            if (res && !signal.aborted) setThumb(res);
+          });
+        }, 80);
       }
     });
     observer.observe(el);
     return () => {
-      visible = false;
+      cancel();
       thumbVisibilityCallbacks.delete(el);
       observer.unobserve(el);
     };
@@ -213,6 +304,12 @@ export const ContentBrowserPanel: React.FC = () => {
 
   // An expanded group occupies a new row. Keep its heading (or the collapsed card) in view.
   const contentRef = useRef<HTMLDivElement>(null);
+  const { groupsInView, before, after, nestedWindow } = useAssetWindow(
+    contentRef, visibleGroups, cbViewMode === "grid", cbThumbSize
+  );
+  useLayoutEffect(() => {
+    if (contentRef.current) contentRef.current.scrollTop = 0;
+  }, [effectiveFolder, search, kindFilter, cbViewMode]);
   const toggledModel = useRef<string | null>(null);
   useLayoutEffect(() => {
     const uid = toggledModel.current;
@@ -666,10 +763,11 @@ export const ContentBrowserPanel: React.FC = () => {
               可拖入 .glb / .png / .jpg / .hdr 文件，或点击右上角「＋新建」
             </div>
           ) : cbViewMode === "grid" ? (
-            <div className="cb-grid">
-              {visibleGroups.map((group) => {
+            <div className="cb-grid" style={{ paddingTop: before, paddingBottom: after }}>
+              {groupsInView.map((group) => {
                 const model = group[0].asset;
                 if (group.length === 1) return renderCard(group[0]);
+                const nested = nestedWindow(group);
                 return (
                   <section className="cb-model-group" key={model.uid} aria-label={model.sourceFile}>
                     <button type="button" className="cb-model-heading" title={model.sourceFile}
@@ -679,7 +777,7 @@ export const ContentBrowserPanel: React.FC = () => {
                       <span>内嵌资源 · {children.get(model.sourceFile)?.length}</span>
                       <span className="cb-model-collapse">收起 <Icon name="chevronUp" size="sm" /></span>
                     </button>
-                    <div className="cb-grid">{group.map(renderCard)}</div>
+                    <div className="cb-grid" style={nested.style}>{nested.items.map(renderCard)}</div>
                   </section>
                 );
               })}
@@ -696,7 +794,8 @@ export const ContentBrowserPanel: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {visibleGroups.flat().map(({ asset: a, clipGroup }) => {
+                {before > 0 && <tr aria-hidden="true" style={{ height: before }} />}
+                {groupsInView.flat().map(({ asset: a, clipGroup }) => {
                   if (clipGroup) return <tr className="cb-clips-row" key={a.uid + ":clips"}><td colSpan={5}>{disclosure(a, clipGroup)}</td></tr>;
                   const st = KIND_STYLE[a.kind] || { color: "#94a3b8", label: a.kind };
                   return (
@@ -740,6 +839,7 @@ export const ContentBrowserPanel: React.FC = () => {
                     </tr>
                   );
                 })}
+                {after > 0 && <tr aria-hidden="true" style={{ height: after }} />}
               </tbody>
             </table>
           )}
