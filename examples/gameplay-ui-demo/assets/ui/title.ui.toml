@@ -1,0 +1,412 @@
+uid = "a1000002-0000-4000-8000-000000000001"
+name = "TitleMenuUi"
+
+[[nodes]]
+id = "title_root"
+[nodes.style]
+width = { percent = 100.0 }
+height = { percent = 100.0 }
+flex_direction = "row"
+padding = { left = { px = 20.0 }, right = { px = 20.0 }, top = { px = 20.0 }, bottom = { px = 20.0 } }
+
+[[nodes]]
+id = "title_panel"
+parent = "title_root"
+[nodes.style]
+width = { px = 360.0 }
+height = { px = 452.0 }
+flex_direction = "column"
+row_gap = 8.0
+padding = { left = { px = 16.0 }, right = { px = 16.0 }, top = { px = 16.0 }, bottom = { px = 16.0 } }
+[nodes.image]
+texture = "a1000004-0000-4000-8000-000000000001"
+tint = [1.0, 1.0, 1.0, 0.96]
+scale_mode = { mode = "sliced", left = 12.0, right = 12.0, top = 12.0, bottom = 12.0 }
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.35, 0.58, 0.92, 0.7]
+radius = [10.0, 10.0, 10.0, 10.0]
+
+[[nodes]]
+id = "title_heading"
+parent = "title_panel"
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 44.0 }
+[nodes.text]
+content = "FalxEngine ECS-UI 演示 · 欢迎进入主菜单 (Title)"
+size = 15.0
+color = [0.95, 0.97, 1.0, 1.0]
+align = "left"
+wrap = true
+
+[[nodes]]
+id = "name_input"
+parent = "title_panel"
+background = [0.09, 0.12, 0.18, 0.95]
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 34.0 }
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.32, 0.44, 0.62, 0.9]
+radius = [6.0, 6.0, 6.0, 6.0]
+[nodes.widget]
+kind = "text_input"
+value = "Explorer"
+placeholder = "Player Name..."
+max_len = 24
+font_size = 15.0
+
+[[nodes]]
+id = "difficulty_group"
+parent = "title_panel"
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 30.0 }
+flex_direction = "row"
+column_gap = 12.0
+[nodes.widget]
+kind = "radio_group"
+selected = "normal"
+
+[[nodes]]
+id = "radio_normal"
+parent = "difficulty_group"
+background = [0.13, 0.17, 0.24, 0.9]
+[nodes.style]
+width = { px = 150.0 }
+height = { px = 30.0 }
+align_items = "center"
+padding = { left = { px = 28.0 }, right = { px = 8.0 }, top = { px = 4.0 }, bottom = { px = 4.0 } }
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.28, 0.36, 0.48, 0.8]
+radius = [6.0, 6.0, 6.0, 6.0]
+[nodes.text]
+content = "Normal"
+size = 14.0
+color = [0.9, 0.94, 1.0, 1.0]
+wrap = false
+[nodes.widget]
+kind = "radio_button"
+group = "difficulty_group"
+value = "normal"
+
+[[nodes]]
+id = "radio_hard"
+parent = "difficulty_group"
+background = [0.13, 0.17, 0.24, 0.9]
+[nodes.style]
+width = { px = 150.0 }
+height = { px = 30.0 }
+align_items = "center"
+padding = { left = { px = 28.0 }, right = { px = 8.0 }, top = { px = 4.0 }, bottom = { px = 4.0 } }
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.28, 0.36, 0.48, 0.8]
+radius = [6.0, 6.0, 6.0, 6.0]
+[nodes.text]
+content = "Hard"
+size = 14.0
+color = [0.9, 0.94, 1.0, 1.0]
+wrap = false
+[nodes.widget]
+kind = "radio_button"
+group = "difficulty_group"
+value = "hard"
+
+[[nodes]]
+id = "quality_dropdown"
+parent = "title_panel"
+background = [0.11, 0.15, 0.22, 0.95]
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 32.0 }
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.32, 0.44, 0.62, 0.85]
+radius = [6.0, 6.0, 6.0, 6.0]
+[nodes.widget]
+kind = "dropdown"
+options = ["Balanced", "High", "Ultra"]
+selected = 1
+font_size = 14.0
+
+[[nodes]]
+id = "volume_slider"
+parent = "title_panel"
+background = [0.12, 0.16, 0.24, 0.95]
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 26.0 }
+[nodes.widget]
+kind = "slider"
+min = 0.0
+max = 100.0
+value = 60.0
+step = 5.0
+
+[[nodes]]
+id = "switches_row"
+parent = "title_panel"
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 28.0 }
+flex_direction = "row"
+align_items = "center"
+column_gap = 16.0
+
+[[nodes]]
+id = "mute_checkbox"
+parent = "switches_row"
+background = [0.11, 0.15, 0.22, 0.95]
+[nodes.style]
+width = { px = 28.0 }
+height = { px = 28.0 }
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.38, 0.52, 0.72, 0.9]
+radius = [5.0, 5.0, 5.0, 5.0]
+[nodes.widget]
+kind = "checkbox"
+checked = false
+
+[[nodes]]
+id = "hud_toggle"
+parent = "switches_row"
+[nodes.style]
+width = { px = 52.0 }
+height = { px = 28.0 }
+[nodes.widget]
+kind = "toggle"
+checked = true
+
+[[nodes]]
+id = "status_label"
+parent = "switches_row"
+[nodes.style]
+flex_grow = 1.0
+height = { px = 24.0 }
+[nodes.text]
+content = "Vol 60% · Ready"
+size = 13.0
+color = [0.76, 0.86, 0.98, 1.0]
+wrap = false
+
+[[nodes]]
+id = "charge_bar"
+parent = "title_panel"
+background = [0.1, 0.14, 0.2, 0.95]
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 18.0 }
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.25, 0.35, 0.48, 0.8]
+radius = [4.0, 4.0, 4.0, 4.0]
+[nodes.widget]
+kind = "progress_bar"
+value = 0.6
+fill_color = [0.22, 0.72, 0.52, 1.0]
+
+[[nodes]]
+id = "log_scroll"
+parent = "title_panel"
+background = [0.08, 0.11, 0.16, 0.92]
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 72.0 }
+flex_direction = "column"
+overflow_y = "scroll"
+padding = { left = { px = 8.0 }, right = { px = 14.0 }, top = { px = 4.0 }, bottom = { px = 4.0 } }
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.24, 0.32, 0.44, 0.8]
+radius = [6.0, 6.0, 6.0, 6.0]
+[nodes.widget]
+kind = "scroll_view"
+scroll_x = false
+scroll_y = true
+show_scrollbar = true
+
+[[nodes]]
+id = "scroll_item_1"
+parent = "log_scroll"
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 34.0 }
+flex_shrink = 0.0
+[nodes.text]
+content = "1. Bevy ECS + Taffy Flexbox/Grid"
+size = 13.0
+color = [0.85, 0.9, 0.96, 1.0]
+wrap = false
+
+[[nodes]]
+id = "scroll_item_2"
+parent = "log_scroll"
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 34.0 }
+flex_shrink = 0.0
+[nodes.text]
+content = "2. Cosmic-Text Multilingual Atlas"
+size = 13.0
+color = [0.85, 0.9, 0.96, 1.0]
+wrap = false
+
+[[nodes]]
+id = "scroll_item_3"
+parent = "log_scroll"
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 34.0 }
+flex_shrink = 0.0
+[nodes.text]
+content = "3. Rhai GameMode + GameInstance"
+size = 13.0
+color = [0.85, 0.9, 0.96, 1.0]
+wrap = false
+
+[[nodes]]
+id = "scroll_item_4"
+parent = "log_scroll"
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 34.0 }
+flex_shrink = 0.0
+[nodes.text]
+content = "4. Scissor Clipped ScrollView Row"
+size = 13.0
+color = [0.85, 0.9, 0.96, 1.0]
+wrap = false
+
+[[nodes]]
+id = "actions_row"
+parent = "title_panel"
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 38.0 }
+flex_direction = "row"
+column_gap = 10.0
+
+[[nodes]]
+id = "btn_enter_arena"
+parent = "actions_row"
+background = [0.18, 0.5, 0.9, 1.0]
+[nodes.style]
+width = { px = 190.0 }
+height = { px = 38.0 }
+align_items = "center"
+justify_content = "center"
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.46, 0.74, 1.0, 0.9]
+radius = [7.0, 7.0, 7.0, 7.0]
+[nodes.text]
+content = "Enter Arena"
+size = 15.0
+color = [1.0, 1.0, 1.0, 1.0]
+align = "center"
+wrap = false
+[nodes.widget]
+kind = "button"
+hover_color = [0.24, 0.58, 0.98, 1.0]
+pressed_color = [0.14, 0.4, 0.76, 1.0]
+
+[[nodes]]
+id = "btn_open_help"
+parent = "actions_row"
+background = [0.2, 0.26, 0.36, 0.96]
+[nodes.style]
+width = { px = 128.0 }
+height = { px = 38.0 }
+align_items = "center"
+justify_content = "center"
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.42, 0.52, 0.68, 0.85]
+radius = [7.0, 7.0, 7.0, 7.0]
+[nodes.text]
+content = "Help Modal"
+size = 14.0
+color = [0.95, 0.97, 1.0, 1.0]
+align = "center"
+wrap = false
+[nodes.widget]
+kind = "button"
+hover_color = [0.28, 0.35, 0.48, 1.0]
+pressed_color = [0.15, 0.2, 0.28, 1.0]
+
+[[nodes]]
+id = "help_modal"
+parent = "title_root"
+global_z_index = 100
+[nodes.style]
+position_type = "absolute"
+left = { px = 0.0 }
+top = { px = 0.0 }
+width = { percent = 100.0 }
+height = { percent = 100.0 }
+align_items = "center"
+justify_content = "center"
+[nodes.widget]
+kind = "modal"
+open = false
+close_on_backdrop = true
+close_on_escape = true
+scrim_color = [0.02, 0.04, 0.08, 0.72]
+
+[[nodes]]
+id = "modal_box"
+parent = "help_modal"
+background = [0.11, 0.15, 0.22, 0.98]
+[nodes.style]
+width = { px = 340.0 }
+height = { px = 160.0 }
+flex_direction = "column"
+row_gap = 12.0
+align_items = "center"
+justify_content = "center"
+padding = { left = { px = 18.0 }, right = { px = 18.0 }, top = { px = 18.0 }, bottom = { px = 18.0 } }
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.4, 0.64, 0.96, 0.9]
+radius = [10.0, 10.0, 10.0, 10.0]
+
+[[nodes]]
+id = "modal_title"
+parent = "modal_box"
+[nodes.style]
+width = { percent = 100.0 }
+height = { px = 48.0 }
+[nodes.text]
+content = "Modal Overlay Active · Esc or Click Backdrop to Close"
+size = 15.0
+color = [0.95, 0.97, 1.0, 1.0]
+align = "center"
+wrap = true
+
+[[nodes]]
+id = "btn_close_modal"
+parent = "modal_box"
+background = [0.22, 0.48, 0.85, 1.0]
+[nodes.style]
+width = { px = 140.0 }
+height = { px = 36.0 }
+align_items = "center"
+justify_content = "center"
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.5, 0.76, 1.0, 0.9]
+radius = [6.0, 6.0, 6.0, 6.0]
+[nodes.text]
+content = "Close Modal"
+size = 14.0
+color = [1.0, 1.0, 1.0, 1.0]
+align = "center"
+wrap = false
+[nodes.widget]
+kind = "button"
+hover_color = [0.28, 0.56, 0.95, 1.0]

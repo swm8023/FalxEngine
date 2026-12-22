@@ -1,10 +1,35 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { existsSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { zstdDecompressSync } from "node:zlib";
 import { chromium } from "playwright";
+
+function pakV3Payloads(pak) {
+  const pathCount = pak.readUInt32LE(16);
+  const entryCount = pak.readUInt32LE(20);
+  let cursor = 28;
+  for (let i = 0; i < pathCount; i++) {
+    const len = pak.readUInt32LE(cursor);
+    cursor += 4 + len + 16;
+  }
+  const payloads = [];
+  for (let i = 0; i < entryCount; i++) {
+    const offset = Number(pak.readBigUInt64LE(cursor + 20));
+    const length = Number(pak.readBigUInt64LE(cursor + 28));
+    const depCount = pak.readUInt32LE(cursor + 68);
+    cursor += 72 + depCount * 16;
+    const raw = pak.subarray(offset, offset + length);
+    if (raw.length >= 16 && raw.subarray(0, 8).toString() === "FLXZ0001") {
+      payloads.push(zstdDecompressSync(raw.subarray(16)));
+    } else {
+      payloads.push(raw);
+    }
+  }
+  return payloads;
+}
 
 function run(executable, args, options = {}) {
   return execFileSync(executable, args, { encoding: "utf8", windowsHide: true, timeout: 180000, ...options });
@@ -56,6 +81,11 @@ function checkApk(apk) {
   const paksManifest = entries.get("assets/paks.json");
   assert.ok(paksManifest, "APK must include assets/paks.json");
   assert.equal(paksManifest.method, 0);
+  const bootManifest = entries.get("assets/boot.json");
+  assert.ok(bootManifest, "APK must include assets/boot.json");
+  assert.equal(bootManifest.method, 0);
+  const bootJson = JSON.parse(bootManifest.bytes.toString("utf8"));
+  assert.ok(typeof bootJson.entry_scene === "string" && bootJson.entry_scene.length > 0, "assets/boot.json must declare entry_scene");
   const pakNames = JSON.parse(paksManifest.bytes.toString("utf8"));
   assert.ok(Array.isArray(pakNames) && pakNames.length >= 1);
   const pakBytes = new Map();
@@ -92,8 +122,8 @@ function checkApk(apk) {
   return pakBytes;
 }
 
-async function editorServer(executable) {
-  const process = spawn(executable, ["editor", "--port", "0"], {
+async function editorServer(executable, projectDir) {
+  const process = spawn(executable, ["editor", "--project", projectDir, "--port", "0"], {
     windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
   });
   let stdout = "", stderr = "";
@@ -106,7 +136,7 @@ async function editorServer(executable) {
       process.once("exit", code => { clearTimeout(timer); reject(new Error("Editor exited " + code + ": " + stderr)); });
       process.stdout.on("data", chunk => {
         stdout += chunk;
-        const match = stdout.match(/http:\/\/127\.0\.0\.1:\d+/);
+        const match = stdout.match(/http:\/\/(?:127\.0\.0\.1|localhost):\d+/);
         if (match) { clearTimeout(timer); resolve(match[0]); }
       });
     });
@@ -127,7 +157,10 @@ test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including mu
   const aapt2 = join(tools, process.platform === "win32" ? "aapt2.exe" : "aapt2");
   const zipalign = join(tools, process.platform === "win32" ? "zipalign.exe" : "zipalign");
   const apksigner = join(tools, "lib", "apksigner.jar");
-  const server = await editorServer(executable);
+  const tempProject = join(root, "small-scene-edit");
+  await cp("examples/small-scene", tempProject, { recursive: true, force: true });
+  await rm(join(tempProject, ".falx"), { recursive: true, force: true });
+  const server = await editorServer(executable, tempProject);
   let browser;
   try {
     browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
@@ -141,6 +174,8 @@ test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including mu
     await page.locator("#render-settings").click();
     await page.locator("#pp-taa").check();
     assert.equal(await page.locator("#saved-state").textContent(), "未保存");
+    await page.locator("#save-project").click();
+    await page.waitForFunction(() => document.querySelector("#saved-state")?.textContent === "已保存", undefined, { timeout: 15000 });
     const snapshot = join(root, "project.zip");
     const snapshotDownload = page.waitForEvent("download");
     await page.locator("#menu-project-btn").click();
@@ -167,7 +202,8 @@ test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including mu
     assert.deepEqual(cliPaks, checkApk(await readFile(browserPath)));
     // Android uses the legacy render path but must preserve the authored settings.
     assert.ok([...cliPaks.values()].some(pak =>
-      pak.includes(Buffer.from("FLXSCN03\x02\x00\x00\x00")) && pak.includes(Buffer.from('"taa":true'))),
+      pakV3Payloads(pak).some(payload =>
+        payload.includes(Buffer.from("FLXSCN03\x02\x00\x00\x00")) && payload.includes(Buffer.from('"taa":true')))),
       "expected scene v2 with TAA enabled in the Android package");
 
     // Also export examples/small-scene directly as a multi-.fpak ASTC Android APK
@@ -194,7 +230,7 @@ test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including mu
       env: { ...process.env, ANDROID_NDK_HOME: resolve(root, "missing-ndk") },
     }), /Android NDK linker missing/);
     assert.deepEqual(await readFile(cliPath), cliBytes);
-    assert.equal(await page.locator("#saved-state").textContent(), "未保存");
+    assert.equal(await page.locator("#saved-state").textContent(), "已保存");
     console.log("Verified APKs in " + root);
   } finally {
     await browser?.close();

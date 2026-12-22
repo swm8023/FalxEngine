@@ -1,0 +1,101 @@
+uid = "a1000002-0000-4000-8000-000000000002"
+name = "ArenaHudUi"
+
+[[nodes]]
+id = "arena_root"
+[nodes.style]
+width = { percent = 100.0 }
+height = { percent = 100.0 }
+flex_direction = "column"
+row_gap = 10.0
+padding = { left = { px = 20.0 }, right = { px = 20.0 }, top = { px = 20.0 }, bottom = { px = 20.0 } }
+
+[[nodes]]
+id = "hud_bar"
+parent = "arena_root"
+background = [0.08, 0.12, 0.18, 0.92]
+[nodes.style]
+width = { px = 560.0 }
+height = { px = 50.0 }
+flex_direction = "row"
+align_items = "center"
+column_gap = 12.0
+padding = { left = { px = 14.0 }, right = { px = 14.0 }, top = { px = 8.0 }, bottom = { px = 8.0 } }
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.32, 0.58, 0.92, 0.85]
+radius = [8.0, 8.0, 8.0, 8.0]
+
+[[nodes]]
+id = "hud_player_label"
+parent = "hud_bar"
+[nodes.style]
+flex_grow = 1.0
+height = { px = 24.0 }
+[nodes.text]
+content = "Arena HUD Loading..."
+size = 14.0
+color = [0.95, 0.97, 1.0, 1.0]
+wrap = false
+
+[[nodes]]
+id = "btn_pulse"
+parent = "hud_bar"
+background = [0.22, 0.62, 0.44, 1.0]
+[nodes.style]
+width = { px = 96.0 }
+height = { px = 32.0 }
+align_items = "center"
+justify_content = "center"
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.46, 0.88, 0.66, 0.9]
+radius = [6.0, 6.0, 6.0, 6.0]
+[nodes.text]
+content = "Pulse +1"
+size = 13.0
+color = [1.0, 1.0, 1.0, 1.0]
+align = "center"
+wrap = false
+[nodes.widget]
+kind = "button"
+hover_color = [0.28, 0.72, 0.52, 1.0]
+
+[[nodes]]
+id = "btn_back_title"
+parent = "hud_bar"
+background = [0.26, 0.3, 0.4, 1.0]
+[nodes.style]
+width = { px = 96.0 }
+height = { px = 32.0 }
+align_items = "center"
+justify_content = "center"
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.5, 0.58, 0.72, 0.85]
+radius = [6.0, 6.0, 6.0, 6.0]
+[nodes.text]
+content = "Back Title"
+size = 13.0
+color = [1.0, 1.0, 1.0, 1.0]
+align = "center"
+wrap = false
+[nodes.widget]
+kind = "button"
+hover_color = [0.34, 0.4, 0.52, 1.0]
+
+[[nodes]]
+id = "hud_energy_bar"
+parent = "arena_root"
+background = [0.09, 0.13, 0.2, 0.9]
+[nodes.style]
+width = { px = 560.0 }
+height = { px = 14.0 }
+[nodes.border]
+width = [1.0, 1.0, 1.0, 1.0]
+color = [0.28, 0.4, 0.56, 0.8]
+radius = [4.0, 4.0, 4.0, 4.0]
+[nodes.widget]
+kind = "progress_bar"
+value = 0.5
+fill_color = [0.24, 0.62, 0.96, 1.0]

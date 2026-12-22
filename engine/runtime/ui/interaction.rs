@@ -137,10 +137,11 @@ pub fn process_ui_interaction(world: &mut EcsWorld, dt: f32) -> Vec<UiEvent> {
             if let Some(mut dd) = world.get_mut::<UiDropdown>(dd_entity) {
                 dd.hovered_option = None;
             }
-            if left_pressed && !comp.clipped_contains(px, py) {
-                if let Some(mut dd) = world.get_mut::<UiDropdown>(dd_entity) {
-                    dd.open = false;
-                }
+            if left_pressed
+                && !comp.clipped_contains(px, py)
+                && let Some(mut dd) = world.get_mut::<UiDropdown>(dd_entity)
+            {
+                dd.open = false;
             }
         }
     }
@@ -179,8 +180,9 @@ pub fn process_ui_interaction(world: &mut EcsWorld, dt: f32) -> Vec<UiEvent> {
     // 3. Reverse Z-order hit-testing respecting active modal barrier and clip rects.
     let min_index = stack.active_modal_start_index.unwrap_or(0);
     if stack.active_modal.is_some() {
-        // An open modal's full-screen scrim strictly captures all pointer & wheel input.
+        // An open modal's full-screen scrim strictly captures pointer, wheel, and keyboard input.
         pointer_captured = true;
+        keyboard_captured = true;
     }
 
     let mut hit_entity: Option<Entity> = None;
@@ -266,20 +268,20 @@ pub fn process_ui_interaction(world: &mut EcsWorld, dt: f32) -> Vec<UiEvent> {
         if !closed_modal_by_backdrop {
             // Check scrollbar thumb / track hit on hovered ScrollView first.
             let mut started_scroll_drag = false;
-            if let Some(scroll_entity) = hit_scroll {
-                if let Some(axis) = hit_test_scrollbar(world, scroll_entity, px, py) {
-                    let cur = world
-                        .get::<UiScrollPosition>(scroll_entity)
-                        .copied()
-                        .unwrap_or_default();
-                    if let Some(mut sv) = world.get_mut::<UiScrollView>(scroll_entity) {
-                        sv.dragging_axis = Some(axis);
-                        sv.drag_start_pointer = [px, py];
-                        sv.drag_start_scroll = [cur.x, cur.y];
-                    }
-                    focus.active_scroll = Some(scroll_entity);
-                    started_scroll_drag = true;
+            if let Some(scroll_entity) = hit_scroll
+                && let Some(axis) = hit_test_scrollbar(world, scroll_entity, px, py)
+            {
+                let cur = world
+                    .get::<UiScrollPosition>(scroll_entity)
+                    .copied()
+                    .unwrap_or_default();
+                if let Some(mut sv) = world.get_mut::<UiScrollView>(scroll_entity) {
+                    sv.dragging_axis = Some(axis);
+                    sv.drag_start_pointer = [px, py];
+                    sv.drag_start_scroll = [cur.x, cur.y];
                 }
+                focus.active_scroll = Some(scroll_entity);
+                started_scroll_drag = true;
             }
 
             if !started_scroll_drag
@@ -355,18 +357,17 @@ pub fn process_ui_interaction(world: &mut EcsWorld, dt: f32) -> Vec<UiEvent> {
                     entity: pressed,
                     checked,
                 });
-            } else if let Some(rb) = world.get::<UiRadioButton>(pressed).cloned() {
-                if let Some((group_entity, group_id, idx, changed)) =
+            } else if let Some(rb) = world.get::<UiRadioButton>(pressed).cloned()
+                && let Some((group_entity, group_id, idx, changed)) =
                     select_radio_option(world, pressed, &rb.group, &rb.value)
-                    && changed
-                {
-                    events.push(UiEvent::SelectionChanged {
-                        id: group_id,
-                        entity: group_entity,
-                        index: idx,
-                        value: rb.value,
-                    });
-                }
+                && changed
+            {
+                events.push(UiEvent::SelectionChanged {
+                    id: group_id,
+                    entity: group_entity,
+                    index: idx,
+                    value: rb.value,
+                });
             }
         }
         if let Some(slider_entity) = focus.active_slider.take()
@@ -395,10 +396,10 @@ pub fn process_ui_interaction(world: &mut EcsWorld, dt: f32) -> Vec<UiEvent> {
         } else {
             UiInteraction::None
         };
-        if let Some(mut inter) = world.get_mut::<UiInteraction>(entity) {
-            if *inter != next_state {
-                *inter = next_state;
-            }
+        if let Some(mut inter) = world.get_mut::<UiInteraction>(entity)
+            && *inter != next_state
+        {
+            *inter = next_state;
         }
     }
 

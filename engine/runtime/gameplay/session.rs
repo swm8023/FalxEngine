@@ -414,20 +414,20 @@ impl PlaySession {
     pub(crate) fn stop_host(&mut self, world: &mut World, assets: &AssetStore) {
         let mut deferred = Vec::new();
         let mut logs = Vec::new();
-        if let Some(mut host) = self.host.take() {
-            if self.started {
-                let mut ctx = GameplayContext {
-                    world,
-                    assets,
-                    instance: &mut self.instance,
-                    deferred: &mut deferred,
-                    logs: &mut logs,
-                    scenes: &self.config.scenes,
-                    ui_layouts: &self.config.ui_layouts,
-                };
-                if let Err(err) = host.on_stop(&mut ctx) {
-                    self.record_error("on_stop", err.0);
-                }
+        if let Some(mut host) = self.host.take()
+            && self.started
+        {
+            let mut ctx = GameplayContext {
+                world,
+                assets,
+                instance: &mut self.instance,
+                deferred: &mut deferred,
+                logs: &mut logs,
+                scenes: &self.config.scenes,
+                ui_layouts: &self.config.ui_layouts,
+            };
+            if let Err(err) = host.on_stop(&mut ctx) {
+                self.record_error("on_stop", err.0);
             }
         }
         self.logs.extend(logs);
