@@ -850,6 +850,7 @@ mod tests {
             let scene = SceneToml {
                 uid: scene_uid,
                 name: "Falx PBR Materials".into(),
+                gameplay: None,
                 entities: vec![
                     SceneEntityToml {
                         id: 1,
@@ -1022,7 +1023,11 @@ mod tests {
                     name: "Falx PBR Materials".into(),
                     engine_version: "0.2".into(),
                     entry_scene: scene_uid,
+                    editor_startup_scene: None,
                     default_environment: None,
+                    default_game_mode: None,
+                    default_ui: None,
+                    default_font: None,
                 }
                 .to_toml_bytes()
                 .unwrap(),
@@ -1311,6 +1316,7 @@ mod tests {
             let scene = SceneToml {
                 uid: scene_uid,
                 name: "Falx Small Scene Showcase".into(),
+                gameplay: None,
                 entities: vec![
                     SceneEntityToml {
                         id: 1,
@@ -1599,7 +1605,11 @@ mod tests {
                     name: "Falx Small Scene".into(),
                     engine_version: "0.2".into(),
                     entry_scene: scene_uid,
+                    editor_startup_scene: None,
                     default_environment: Some(env_uid),
+                    default_game_mode: None,
+                    default_ui: None,
+                    default_font: None,
                 }
                 .to_toml_bytes()
                 .unwrap(),

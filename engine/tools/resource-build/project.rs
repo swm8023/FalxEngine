@@ -4,8 +4,8 @@ use falx_runtime::{
         cooked::{
             AlphaMode, AnimationClipAsset, AnimatorData, CameraData, DetailLayer,
             EmissiveAnimation, EnvironmentData, LightData, LightKind, Lightmap, MaterialAsset,
-            MeshRendererData, ReflectionProbe, SceneAsset, SceneEntityData, TrackProperty,
-            TransformTrack, Transmission,
+            MeshRendererData, ReflectionProbe, SceneAsset, SceneEntityData, SceneGameplayData,
+            TrackProperty, TransformTrack, Transmission, UiLayoutAsset, UiNodeDef,
         },
         uid::{AssetUid, builtin_uids},
     },
@@ -22,8 +22,16 @@ pub struct ProjectManifest {
     #[serde(default = "default_engine_version")]
     pub engine_version: String,
     pub entry_scene: AssetUid,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_startup_scene: Option<AssetUid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_environment: Option<AssetUid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_game_mode: Option<AssetUid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_ui: Option<AssetUid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_font: Option<AssetUid>,
 }
 
 fn default_engine_version() -> String {
@@ -31,6 +39,29 @@ fn default_engine_version() -> String {
 }
 
 impl ProjectManifest {
+    pub fn effective_editor_startup_scene(&self) -> AssetUid {
+        self.editor_startup_scene.unwrap_or(self.entry_scene)
+    }
+
+    pub fn referenced_uids(&self) -> Vec<AssetUid> {
+        let mut out = vec![self.entry_scene];
+        for uid in [
+            self.editor_startup_scene,
+            self.default_environment,
+            self.default_game_mode,
+            self.default_ui,
+            self.default_font,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !uid.is_nil() && !out.contains(&uid) {
+                out.push(uid);
+            }
+        }
+        out
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(bytes).map_err(|e| Error(format!("project.toml: {e}")))?;
         let manifest: Self =
@@ -406,6 +437,8 @@ impl AnimationToml {
 pub struct SceneToml {
     pub uid: AssetUid,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gameplay: Option<SceneGameplayData>,
     #[serde(default)]
     pub entities: Vec<SceneEntityToml>,
 }
@@ -596,6 +629,7 @@ impl SceneToml {
         let scene = SceneAsset {
             lighting_path: Default::default(),
             post_process: Default::default(),
+            gameplay: self.gameplay.unwrap_or_default(),
             name: self.name.clone(),
             entities: self
                 .entities
@@ -669,6 +703,7 @@ impl SceneToml {
         Self {
             uid,
             name: scene.name.clone(),
+            gameplay: (!scene.gameplay.is_empty()).then_some(scene.gameplay),
             entities: scene
                 .entities
                 .iter()
@@ -733,6 +768,18 @@ impl SceneToml {
 
     pub fn referenced_uids(&self) -> Vec<AssetUid> {
         let mut out = Vec::new();
+        if let Some(gp) = &self.gameplay {
+            if let Some(gm) = gp.game_mode
+                && !gm.is_nil()
+            {
+                out.push(gm);
+            }
+            if let Some(ui) = gp.initial_ui
+                && !ui.is_nil()
+            {
+                out.push(ui);
+            }
+        }
         for e in &self.entities {
             if let Some(mr) = &e.mesh_renderer {
                 out.push(mr.mesh);
@@ -753,6 +800,60 @@ impl SceneToml {
             }
         }
         out
+    }
+}
+
+/// Native `.ui.toml` authoring schema (no `.meta`, UID-only cross-asset references).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct UiLayoutToml {
+    pub uid: AssetUid,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_font: Option<AssetUid>,
+    #[serde(default)]
+    pub nodes: Vec<UiNodeDef>,
+}
+
+impl UiLayoutToml {
+    pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes).map_err(|e| Error(format!("{path}: {e}")))?;
+        let parsed: Self = toml::from_str(text).map_err(|e| Error(format!("{path}: {e}")))?;
+        ensure(!parsed.uid.is_nil(), &format!("{path}: uid cannot be nil"))?;
+        Ok(parsed)
+    }
+
+    pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
+        toml::to_string_pretty(self)
+            .map(String::into_bytes)
+            .map_err(|e| Error(format!("serialize ui.toml: {e}")))
+    }
+
+    pub fn to_cooked(&self) -> Result<UiLayoutAsset> {
+        let asset = UiLayoutAsset {
+            name: self.name.clone(),
+            default_font: self.default_font,
+            nodes: self.nodes.clone(),
+        };
+        asset.validate()?;
+        Ok(asset)
+    }
+
+    pub fn from_cooked(uid: AssetUid, layout: &UiLayoutAsset) -> Self {
+        Self {
+            uid,
+            name: layout.name.clone(),
+            default_font: layout.default_font,
+            nodes: layout.nodes.clone(),
+        }
+    }
+
+    pub fn referenced_uids(&self) -> Vec<AssetUid> {
+        let asset = UiLayoutAsset {
+            name: self.name.clone(),
+            default_font: self.default_font,
+            nodes: self.nodes.clone(),
+        };
+        asset.dependencies()
     }
 }
 
@@ -827,5 +928,87 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn project_manifest_scene_gameplay_and_ui_layout_toml_roundtrip() {
+        use falx_runtime::fileloader::cooked::{
+            UiImageDef, UiImageScaleMode, UiVal, UiWidgetDef,
+        };
+        let s1 = AssetUid::deterministic("demo", "/assets/scenes/title");
+        let s2 = AssetUid::deterministic("demo", "/assets/scenes/arena");
+        let gm = AssetUid::deterministic("demo", "/scripts/title_mode");
+        let ui = AssetUid::deterministic("demo", "/assets/ui/title");
+        let font = AssetUid::deterministic("demo", "/assets/fonts/sans");
+        let tex = AssetUid::deterministic("demo", "/assets/textures/panel");
+
+        let legacy = ProjectManifest::parse(
+            format!("name = 'Legacy'\nentry_scene = '{s1}'\n").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(legacy.effective_editor_startup_scene(), s1);
+        assert!(legacy.default_game_mode.is_none());
+
+        let full = ProjectManifest {
+            name: "Demo".into(),
+            engine_version: ENGINE_PROJECT_VERSION.into(),
+            entry_scene: s1,
+            editor_startup_scene: Some(s2),
+            default_environment: None,
+            default_game_mode: Some(gm),
+            default_ui: Some(ui),
+            default_font: Some(font),
+        };
+        let reparsed = ProjectManifest::parse(&full.to_toml_bytes().unwrap()).unwrap();
+        assert_eq!(reparsed, full);
+        assert_eq!(reparsed.effective_editor_startup_scene(), s2);
+
+        let scene = SceneToml {
+            uid: s1,
+            name: "Title".into(),
+            gameplay: Some(SceneGameplayData {
+                game_mode: Some(gm),
+                initial_ui: Some(ui),
+            }),
+            entities: vec![],
+        };
+        let scene_reparsed =
+            SceneToml::parse("title.scene.toml", &scene.to_toml_bytes().unwrap()).unwrap();
+        assert_eq!(scene_reparsed, scene);
+        assert!(scene_reparsed.referenced_uids().contains(&gm));
+        assert!(scene_reparsed.referenced_uids().contains(&ui));
+
+        let mut root = UiNodeDef {
+            id: "root".into(),
+            ..Default::default()
+        };
+        root.style.width = UiVal::Percent(100.0);
+        let mut child = UiNodeDef {
+            id: "radio_a".into(),
+            parent: Some("root".into()),
+            image: Some(UiImageDef {
+                texture: tex,
+                tint: [1.0; 4],
+                scale_mode: UiImageScaleMode::Stretch,
+            }),
+            widget: Some(UiWidgetDef::RadioButton {
+                group: "difficulty".into(),
+                value: "normal".into(),
+                dot_color: [0.2, 0.6, 1.0, 1.0],
+                disabled: false,
+            }),
+            ..Default::default()
+        };
+        child.style.width = UiVal::Px(120.0);
+        let layout = UiLayoutToml {
+            uid: ui,
+            name: "TitleLayout".into(),
+            default_font: Some(font),
+            nodes: vec![root, child],
+        };
+        let layout_reparsed =
+            UiLayoutToml::parse("title.ui.toml", &layout.to_toml_bytes().unwrap()).unwrap();
+        assert_eq!(layout_reparsed, layout);
+        assert_eq!(layout_reparsed.to_cooked().unwrap().nodes.len(), 2);
     }
 }

@@ -63,8 +63,10 @@ impl LoadPolicy for LoadAllAsyncPolicy {
             return None;
         }
         match hint {
-            Some(ResourceKind::Scene) => Some(LoadPriority::Critical),
-            Some(ResourceKind::Material) => Some(LoadPriority::High),
+            Some(ResourceKind::Scene | ResourceKind::Script | ResourceKind::UiLayout) => {
+                Some(LoadPriority::Critical)
+            }
+            Some(ResourceKind::Material | ResourceKind::Font) => Some(LoadPriority::High),
             Some(ResourceKind::Ibl | ResourceKind::Mesh | ResourceKind::AnimationClip) => {
                 Some(LoadPriority::Normal)
             }
@@ -198,6 +200,12 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         };
         match asset {
             CookedAsset::Scene(scene) => {
+                if let Some(gm) = scene.gameplay.game_mode {
+                    push(gm, ResourceKind::Script);
+                }
+                if let Some(ui) = scene.gameplay.initial_ui {
+                    push(ui, ResourceKind::UiLayout);
+                }
                 for entity in &scene.entities {
                     if let Some(mr) = &entity.mesh_renderer {
                         push(mr.mesh, ResourceKind::Mesh);
@@ -230,10 +238,20 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
                     push(tex, ResourceKind::Texture);
                 }
             }
+            CookedAsset::UiLayout(ui) => {
+                for font in ui.font_dependencies() {
+                    push(font, ResourceKind::Font);
+                }
+                for tex in ui.texture_dependencies() {
+                    push(tex, ResourceKind::Texture);
+                }
+            }
             CookedAsset::Texture(_)
             | CookedAsset::Ibl(_)
             | CookedAsset::ShaderLibrary(_)
-            | CookedAsset::AnimationClip(_) => {}
+            | CookedAsset::AnimationClip(_)
+            | CookedAsset::Script(_)
+            | CookedAsset::Font(_) => {}
         }
         added
     }
@@ -247,7 +265,7 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         }
         // Reverse sort so the highest-priority (lowest enum/seq) item is at the end for O(1) pop.
         self.queue
-            .sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+            .sort_by_key(|item| std::cmp::Reverse((item.0, item.1)));
         let mut batch = Vec::with_capacity(slots.min(self.queue.len()));
         while batch.len() < slots {
             let Some((_, _, uid)) = self.queue.pop() else {

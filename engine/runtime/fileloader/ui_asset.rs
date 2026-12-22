@@ -1,0 +1,938 @@
+//! Cooked data models for declarative UI layouts (`.ui.toml`), Rhai scripts (`.rhai`),
+//! fonts (`.ttf`/`.otf`), scene gameplay overrides, and unified four-platform `boot.json`.
+
+use super::uid::AssetUid;
+use crate::foundation::{
+    Error, Result,
+    binary::{Reader, Writer},
+    ensure,
+};
+use crate::render::LightingPath;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const UI_LAYOUT_MAGIC: &[u8; 8] = b"FLXUIL01";
+pub const SCRIPT_MAGIC: &[u8; 8] = b"FLXSCR01";
+pub const FONT_MAGIC: &[u8; 8] = b"FLXFNT01";
+pub const UI_ASSET_FORMAT_VERSION: u32 = 1;
+pub const SCRIPT_ASSET_FORMAT_VERSION: u32 = 1;
+pub const FONT_ASSET_FORMAT_VERSION: u32 = 1;
+pub const BOOT_MANIFEST_VERSION: u32 = 1;
+pub const MAX_UI_NODES: usize = 8192;
+pub const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneGameplayData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_mode: Option<AssetUid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_ui: Option<AssetUid>,
+}
+
+impl SceneGameplayData {
+    pub fn is_empty(&self) -> bool {
+        self.game_mode.is_none() && self.initial_ui.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiVal {
+    #[default]
+    Auto,
+    Px(f32),
+    Percent(f32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiRectDef {
+    #[serde(default)]
+    pub left: UiVal,
+    #[serde(default)]
+    pub right: UiVal,
+    #[serde(default)]
+    pub top: UiVal,
+    #[serde(default)]
+    pub bottom: UiVal,
+}
+
+impl UiRectDef {
+    pub fn all(v: UiVal) -> Self {
+        Self {
+            left: v,
+            right: v,
+            top: v,
+            bottom: v,
+        }
+    }
+
+    pub fn px(v: f32) -> Self {
+        Self::all(UiVal::Px(v))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDisplay {
+    #[default]
+    Flex,
+    Grid,
+    Block,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiPositionType {
+    #[default]
+    Relative,
+    Absolute,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiFlexDirection {
+    #[default]
+    Row,
+    Column,
+    RowReverse,
+    ColumnReverse,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiFlexWrap {
+    #[default]
+    NoWrap,
+    Wrap,
+    WrapReverse,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiAlignItems {
+    #[default]
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+    Baseline,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiJustifyContent {
+    #[default]
+    FlexStart,
+    FlexEnd,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiOverflowAxis {
+    #[default]
+    Visible,
+    Clip,
+    Scroll,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum UiImageScaleMode {
+    #[default]
+    Stretch,
+    Sliced {
+        left: f32,
+        right: f32,
+        top: f32,
+        bottom: f32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiStyleDef {
+    #[serde(default)]
+    pub display: UiDisplay,
+    #[serde(default)]
+    pub position_type: UiPositionType,
+    #[serde(default)]
+    pub left: UiVal,
+    #[serde(default)]
+    pub right: UiVal,
+    #[serde(default)]
+    pub top: UiVal,
+    #[serde(default)]
+    pub bottom: UiVal,
+    #[serde(default)]
+    pub width: UiVal,
+    #[serde(default)]
+    pub height: UiVal,
+    #[serde(default)]
+    pub min_width: UiVal,
+    #[serde(default)]
+    pub min_height: UiVal,
+    #[serde(default)]
+    pub max_width: UiVal,
+    #[serde(default)]
+    pub max_height: UiVal,
+    #[serde(default)]
+    pub aspect_ratio: Option<f32>,
+    #[serde(default)]
+    pub margin: UiRectDef,
+    #[serde(default)]
+    pub padding: UiRectDef,
+    #[serde(default)]
+    pub flex_direction: UiFlexDirection,
+    #[serde(default)]
+    pub flex_wrap: UiFlexWrap,
+    #[serde(default)]
+    pub align_items: UiAlignItems,
+    #[serde(default)]
+    pub justify_content: UiJustifyContent,
+    #[serde(default)]
+    pub flex_grow: f32,
+    #[serde(default = "default_one")]
+    pub flex_shrink: f32,
+    #[serde(default)]
+    pub flex_basis: UiVal,
+    #[serde(default)]
+    pub row_gap: f32,
+    #[serde(default)]
+    pub column_gap: f32,
+    #[serde(default)]
+    pub grid_columns: u16,
+    #[serde(default)]
+    pub grid_rows: u16,
+    #[serde(default)]
+    pub overflow_x: UiOverflowAxis,
+    #[serde(default)]
+    pub overflow_y: UiOverflowAxis,
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_font_size() -> f32 {
+    16.0
+}
+
+fn default_white() -> [f32; 4] {
+    [1.0, 1.0, 1.0, 1.0]
+}
+
+impl Default for UiStyleDef {
+    fn default() -> Self {
+        Self {
+            display: UiDisplay::Flex,
+            position_type: UiPositionType::Relative,
+            left: UiVal::Auto,
+            right: UiVal::Auto,
+            top: UiVal::Auto,
+            bottom: UiVal::Auto,
+            width: UiVal::Auto,
+            height: UiVal::Auto,
+            min_width: UiVal::Auto,
+            min_height: UiVal::Auto,
+            max_width: UiVal::Auto,
+            max_height: UiVal::Auto,
+            aspect_ratio: None,
+            margin: UiRectDef::default(),
+            padding: UiRectDef::default(),
+            flex_direction: UiFlexDirection::Row,
+            flex_wrap: UiFlexWrap::NoWrap,
+            align_items: UiAlignItems::Stretch,
+            justify_content: UiJustifyContent::FlexStart,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: UiVal::Auto,
+            row_gap: 0.0,
+            column_gap: 0.0,
+            grid_columns: 0,
+            grid_rows: 0,
+            overflow_x: UiOverflowAxis::Visible,
+            overflow_y: UiOverflowAxis::Visible,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiBorderDef {
+    #[serde(default)]
+    pub width: [f32; 4], // [left, right, top, bottom]
+    #[serde(default)]
+    pub color: [f32; 4],
+    #[serde(default)]
+    pub radius: [f32; 4], // [tl, tr, br, bl]
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiOutlineDef {
+    #[serde(default)]
+    pub width: f32,
+    #[serde(default)]
+    pub offset: f32,
+    #[serde(default)]
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiImageDef {
+    pub texture: AssetUid,
+    #[serde(default = "default_white")]
+    pub tint: [f32; 4],
+    #[serde(default)]
+    pub scale_mode: UiImageScaleMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiTextDef {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub font: Option<AssetUid>,
+    #[serde(default = "default_font_size")]
+    pub size: f32,
+    #[serde(default)]
+    pub line_height: Option<f32>,
+    #[serde(default = "default_white")]
+    pub color: [f32; 4],
+    #[serde(default)]
+    pub align: UiTextAlign,
+    #[serde(default = "default_true")]
+    pub wrap: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UiWidgetDef {
+    Button {
+        #[serde(default)]
+        disabled: bool,
+        #[serde(default)]
+        hover_color: Option<[f32; 4]>,
+        #[serde(default)]
+        pressed_color: Option<[f32; 4]>,
+        #[serde(default)]
+        disabled_color: Option<[f32; 4]>,
+    },
+    ProgressBar {
+        #[serde(default)]
+        value: f32,
+        #[serde(default = "default_progress_fill")]
+        fill_color: [f32; 4],
+        #[serde(default)]
+        vertical: bool,
+    },
+    Slider {
+        #[serde(default)]
+        min: f32,
+        #[serde(default = "default_one")]
+        max: f32,
+        #[serde(default)]
+        value: f32,
+        #[serde(default)]
+        step: f32,
+        #[serde(default)]
+        vertical: bool,
+        #[serde(default = "default_progress_fill")]
+        fill_color: [f32; 4],
+        #[serde(default = "default_white")]
+        thumb_color: [f32; 4],
+        #[serde(default)]
+        disabled: bool,
+    },
+    Checkbox {
+        #[serde(default)]
+        checked: bool,
+        #[serde(default = "default_progress_fill")]
+        check_color: [f32; 4],
+        #[serde(default)]
+        disabled: bool,
+    },
+    Toggle {
+        #[serde(default)]
+        checked: bool,
+        #[serde(default = "default_progress_fill")]
+        on_color: [f32; 4],
+        #[serde(default = "default_toggle_off")]
+        off_color: [f32; 4],
+        #[serde(default = "default_white")]
+        knob_color: [f32; 4],
+        #[serde(default)]
+        disabled: bool,
+    },
+    RadioGroup {
+        #[serde(default)]
+        selected: String,
+    },
+    RadioButton {
+        group: String,
+        value: String,
+        #[serde(default = "default_progress_fill")]
+        dot_color: [f32; 4],
+        #[serde(default)]
+        disabled: bool,
+    },
+    ScrollView {
+        #[serde(default)]
+        scroll_x: bool,
+        #[serde(default = "default_true")]
+        scroll_y: bool,
+        #[serde(default = "default_true")]
+        show_scrollbar: bool,
+        #[serde(default = "default_scrollbar_color")]
+        scrollbar_color: [f32; 4],
+    },
+    TextInput {
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        placeholder: String,
+        #[serde(default)]
+        max_len: Option<usize>,
+        #[serde(default)]
+        disabled: bool,
+        #[serde(default = "default_white")]
+        text_color: [f32; 4],
+        #[serde(default = "default_placeholder_color")]
+        placeholder_color: [f32; 4],
+        #[serde(default = "default_font_size")]
+        font_size: f32,
+    },
+    Dropdown {
+        #[serde(default)]
+        options: Vec<String>,
+        #[serde(default)]
+        selected: usize,
+        #[serde(default)]
+        disabled: bool,
+        #[serde(default = "default_dropdown_bg")]
+        menu_bg: [f32; 4],
+        #[serde(default = "default_progress_fill")]
+        highlight_color: [f32; 4],
+        #[serde(default = "default_white")]
+        text_color: [f32; 4],
+        #[serde(default = "default_font_size")]
+        font_size: f32,
+    },
+    Modal {
+        #[serde(default)]
+        open: bool,
+        #[serde(default = "default_true")]
+        close_on_backdrop: bool,
+        #[serde(default = "default_true")]
+        close_on_escape: bool,
+        #[serde(default = "default_scrim_color")]
+        scrim_color: [f32; 4],
+    },
+}
+
+fn default_progress_fill() -> [f32; 4] {
+    [0.24, 0.58, 0.96, 1.0]
+}
+fn default_toggle_off() -> [f32; 4] {
+    [0.28, 0.31, 0.36, 1.0]
+}
+fn default_scrollbar_color() -> [f32; 4] {
+    [0.65, 0.70, 0.78, 0.7]
+}
+fn default_placeholder_color() -> [f32; 4] {
+    [0.55, 0.60, 0.68, 1.0]
+}
+fn default_dropdown_bg() -> [f32; 4] {
+    [0.14, 0.16, 0.20, 0.98]
+}
+fn default_scrim_color() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 0.58]
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiNodeDef {
+    pub id: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub z_index: i32,
+    #[serde(default)]
+    pub global_z_index: Option<i32>,
+    #[serde(default)]
+    pub style: UiStyleDef,
+    #[serde(default)]
+    pub background: Option<[f32; 4]>,
+    #[serde(default)]
+    pub border: Option<UiBorderDef>,
+    #[serde(default)]
+    pub outline: Option<UiOutlineDef>,
+    #[serde(default)]
+    pub image: Option<UiImageDef>,
+    #[serde(default)]
+    pub text: Option<UiTextDef>,
+    #[serde(default)]
+    pub widget: Option<UiWidgetDef>,
+}
+
+impl Default for UiNodeDef {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            parent: None,
+            visible: true,
+            z_index: 0,
+            global_z_index: None,
+            style: UiStyleDef::default(),
+            background: None,
+            border: None,
+            outline: None,
+            image: None,
+            text: None,
+            widget: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiLayoutAsset {
+    pub name: String,
+    #[serde(default)]
+    pub default_font: Option<AssetUid>,
+    #[serde(default)]
+    pub nodes: Vec<UiNodeDef>,
+}
+
+impl UiLayoutAsset {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            self.nodes.len() <= MAX_UI_NODES,
+            "UI layout exceeds maximum node limit",
+        )?;
+        let mut ids = BTreeSet::new();
+        for node in &self.nodes {
+            ensure(!node.id.trim().is_empty(), "UI node id cannot be empty")?;
+            ensure(
+                ids.insert(node.id.as_str()),
+                &format!("duplicate UI node id '{}'", node.id),
+            )?;
+            if let Some(img) = &node.image {
+                ensure(!img.texture.is_nil(), "UI image texture UID cannot be nil")?;
+            }
+            if let Some(txt) = &node.text {
+                ensure(
+                    txt.size.is_finite() && txt.size > 0.0,
+                    "UI text font size must be positive and finite",
+                )?;
+            }
+        }
+        for node in &self.nodes {
+            if let Some(parent) = &node.parent {
+                ensure(
+                    parent != &node.id && ids.contains(parent.as_str()),
+                    &format!("UI node '{}' references invalid parent '{}'", node.id, parent),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn dependencies(&self) -> Vec<AssetUid> {
+        let mut deps = BTreeSet::new();
+        if let Some(font) = self.default_font
+            && !font.is_nil()
+        {
+            deps.insert(font);
+        }
+        for node in &self.nodes {
+            if let Some(img) = &node.image
+                && !img.texture.is_nil()
+            {
+                deps.insert(img.texture);
+            }
+            if let Some(txt) = &node.text
+                && let Some(font) = txt.font
+                && !font.is_nil()
+            {
+                deps.insert(font);
+            }
+        }
+        deps.into_iter().collect()
+    }
+
+    pub fn font_dependencies(&self) -> Vec<AssetUid> {
+        let mut deps = BTreeSet::new();
+        if let Some(font) = self.default_font
+            && !font.is_nil()
+        {
+            deps.insert(font);
+        }
+        for node in &self.nodes {
+            if let Some(txt) = &node.text
+                && let Some(font) = txt.font
+                && !font.is_nil()
+            {
+                deps.insert(font);
+            }
+        }
+        deps.into_iter().collect()
+    }
+
+    pub fn texture_dependencies(&self) -> Vec<AssetUid> {
+        let mut deps = BTreeSet::new();
+        for node in &self.nodes {
+            if let Some(img) = &node.image
+                && !img.texture.is_nil()
+            {
+                deps.insert(img.texture);
+            }
+        }
+        deps.into_iter().collect()
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let json = serde_json::to_vec(self)
+            .map_err(|e| Error(format!("encode ui layout asset: {e}")))?;
+        let mut w = Writer::default();
+        w.bytes(UI_LAYOUT_MAGIC);
+        w.u32(UI_ASSET_FORMAT_VERSION);
+        w.u32(json.len() as u32);
+        w.bytes(&json);
+        Ok(w.0)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes);
+        ensure(
+            r.bytes(8)? == UI_LAYOUT_MAGIC,
+            "invalid ui layout signature",
+        )?;
+        let version = r.u32()?;
+        ensure(
+            version == UI_ASSET_FORMAT_VERSION,
+            "unsupported ui layout version",
+        )?;
+        let len = r.u32()? as usize;
+        ensure(len <= 16 * 1024 * 1024, "ui layout payload exceeds limit")?;
+        let json = r.bytes(len)?;
+        r.done()?;
+        let layout: Self = serde_json::from_slice(json)
+            .map_err(|e| Error(format!("decode ui layout asset: {e}")))?;
+        layout.validate()?;
+        Ok(layout)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptAsset {
+    pub name: String,
+    pub source: String,
+}
+
+impl ScriptAsset {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            self.source.len() <= MAX_SCRIPT_BYTES,
+            "script exceeds size limit",
+        )?;
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let mut w = Writer::default();
+        w.bytes(SCRIPT_MAGIC);
+        w.u32(SCRIPT_ASSET_FORMAT_VERSION);
+        w.string(&self.name);
+        w.u32(self.source.len() as u32);
+        w.bytes(self.source.as_bytes());
+        Ok(w.0)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes);
+        ensure(r.bytes(8)? == SCRIPT_MAGIC, "invalid script signature")?;
+        let version = r.u32()?;
+        ensure(
+            version == SCRIPT_ASSET_FORMAT_VERSION,
+            "unsupported script version",
+        )?;
+        let name = r.string(512)?;
+        let len = r.u32()? as usize;
+        ensure(len <= MAX_SCRIPT_BYTES, "script payload exceeds limit")?;
+        let src_bytes = r.bytes(len)?;
+        r.done()?;
+        let source = std::str::from_utf8(src_bytes)
+            .map_err(|e| Error(format!("invalid UTF-8 script payload: {e}")))?
+            .to_owned();
+        let asset = Self { name, source };
+        asset.validate()?;
+        Ok(asset)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FontAsset {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+impl FontAsset {
+    pub fn validate(&self) -> Result<()> {
+        ensure(!self.bytes.is_empty(), "font asset bytes cannot be empty")?;
+        ensure(
+            self.bytes.len() <= MAX_FONT_BYTES,
+            "font asset exceeds size limit",
+        )?;
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let mut w = Writer::default();
+        w.bytes(FONT_MAGIC);
+        w.u32(FONT_ASSET_FORMAT_VERSION);
+        w.string(&self.name);
+        w.u32(self.bytes.len() as u32);
+        w.bytes(&self.bytes);
+        Ok(w.0)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes);
+        ensure(r.bytes(8)? == FONT_MAGIC, "invalid font signature")?;
+        let version = r.u32()?;
+        ensure(
+            version == FONT_ASSET_FORMAT_VERSION,
+            "unsupported font version",
+        )?;
+        let name = r.string(512)?;
+        let len = r.u32()? as usize;
+        ensure(len > 0 && len <= MAX_FONT_BYTES, "invalid font byte length")?;
+        let font_bytes = r.bytes(len)?.to_vec();
+        r.done()?;
+        let asset = Self {
+            name,
+            bytes: font_bytes,
+        };
+        asset.validate()?;
+        Ok(asset)
+    }
+}
+
+/// Unified four-platform release boot manifest (`boot.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootManifest {
+    #[serde(default = "default_boot_version")]
+    pub version: u32,
+    #[serde(default = "default_platform")]
+    pub platform: String,
+    pub entry_scene: AssetUid,
+    #[serde(default = "default_shaders")]
+    pub shaders: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighting_path: Option<LightingPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_map_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_game_mode: Option<AssetUid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_ui: Option<AssetUid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_font: Option<AssetUid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scenes: BTreeMap<String, AssetUid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ui_layouts: BTreeMap<String, AssetUid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paks: Vec<String>,
+}
+
+fn default_boot_version() -> u32 {
+    BOOT_MANIFEST_VERSION
+}
+
+fn default_platform() -> String {
+    "web".to_owned()
+}
+
+fn default_shaders() -> String {
+    "shaders.fshader".to_owned()
+}
+
+impl BootManifest {
+    pub fn parse_json(bytes: &[u8]) -> Result<Self> {
+        let manifest: Self = serde_json::from_slice(bytes)
+            .map_err(|e| Error(format!("invalid boot.json: {e}")))?;
+        ensure(
+            !manifest.entry_scene.is_nil(),
+            "boot.json entry_scene cannot be nil",
+        )?;
+        Ok(manifest)
+    }
+
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec_pretty(self)
+            .map_err(|e| Error(format!("serialize boot.json: {e}")))
+    }
+
+    pub fn resolve_scene(&self, target: &str) -> Option<AssetUid> {
+        if let Ok(uid) = AssetUid::parse(target.trim()) {
+            return Some(uid);
+        }
+        let normalized = target.trim().trim_end_matches(".scene.toml");
+        if let Some(&uid) = self.scenes.get(normalized) {
+            return Some(uid);
+        }
+        let with_slash = if normalized.starts_with('/') {
+            normalized.to_owned()
+        } else {
+            format!("/{normalized}")
+        };
+        if let Some(&uid) = self.scenes.get(&with_slash) {
+            return Some(uid);
+        }
+        self.scenes
+            .iter()
+            .find(|(path, _)| {
+                path.rsplit('/')
+                    .next()
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(normalized))
+            })
+            .map(|(_, &uid)| uid)
+    }
+
+    pub fn resolve_ui(&self, target: &str) -> Option<AssetUid> {
+        if let Ok(uid) = AssetUid::parse(target.trim()) {
+            return Some(uid);
+        }
+        let normalized = target.trim().trim_end_matches(".ui.toml");
+        if let Some(&uid) = self.ui_layouts.get(normalized) {
+            return Some(uid);
+        }
+        let with_slash = if normalized.starts_with('/') {
+            normalized.to_owned()
+        } else {
+            format!("/{normalized}")
+        };
+        if let Some(&uid) = self.ui_layouts.get(&with_slash) {
+            return Some(uid);
+        }
+        self.ui_layouts
+            .iter()
+            .find(|(path, _)| {
+                path.rsplit('/')
+                    .next()
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(normalized))
+            })
+            .map(|(_, &uid)| uid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_script_font_and_boot_manifest_roundtrip() {
+        let tex_uid = AssetUid::deterministic("test", "/assets/textures/btn");
+        let font_uid = AssetUid::deterministic("test", "/assets/fonts/sans");
+        let ui = UiLayoutAsset {
+            name: "MainHud".into(),
+            default_font: Some(font_uid),
+            nodes: vec![
+                UiNodeDef {
+                    id: "root".into(),
+                    ..Default::default()
+                },
+                UiNodeDef {
+                    id: "play_btn".into(),
+                    parent: Some("root".into()),
+                    image: Some(UiImageDef {
+                        texture: tex_uid,
+                        tint: [1.0; 4],
+                        scale_mode: UiImageScaleMode::Sliced {
+                            left: 8.0,
+                            right: 8.0,
+                            top: 8.0,
+                            bottom: 8.0,
+                        },
+                    }),
+                    text: Some(UiTextDef {
+                        content: "开始游戏".into(),
+                        font: None,
+                        size: 20.0,
+                        line_height: None,
+                        color: [1.0; 4],
+                        align: UiTextAlign::Center,
+                        wrap: true,
+                    }),
+                    widget: Some(UiWidgetDef::Button {
+                        disabled: false,
+                        hover_color: Some([0.3, 0.5, 0.9, 1.0]),
+                        pressed_color: None,
+                        disabled_color: None,
+                    }),
+                    ..Default::default()
+                },
+            ],
+        };
+        assert_eq!(ui.dependencies(), vec![font_uid, tex_uid].into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+        let decoded_ui = UiLayoutAsset::decode(&ui.encode().unwrap()).unwrap();
+        assert_eq!(decoded_ui, ui);
+
+        let script = ScriptAsset {
+            name: "main_mode".into(),
+            source: "fn on_start(ctx) { ctx.log(\"hi\"); }".into(),
+        };
+        assert_eq!(ScriptAsset::decode(&script.encode().unwrap()).unwrap(), script);
+
+        let font = FontAsset {
+            name: "sans".into(),
+            bytes: vec![0, 1, 0, 0, 42],
+        };
+        assert_eq!(FontAsset::decode(&font.encode().unwrap()).unwrap(), font);
+
+        let s1 = AssetUid::deterministic("test", "/assets/scenes/title");
+        let s2 = AssetUid::deterministic("test", "/assets/scenes/arena");
+        let mut scenes = BTreeMap::new();
+        scenes.insert("/assets/scenes/title".into(), s1);
+        scenes.insert("/assets/scenes/arena".into(), s2);
+        let boot = BootManifest {
+            version: BOOT_MANIFEST_VERSION,
+            platform: "dx12".into(),
+            entry_scene: s1,
+            shaders: "shaders.fshader".into(),
+            lighting_path: Some(LightingPath::Deferred),
+            shadow_map_size: Some(2048),
+            default_game_mode: None,
+            default_ui: None,
+            default_font: Some(font_uid),
+            scenes,
+            ui_layouts: BTreeMap::new(),
+            paks: vec!["shared.fpak".into(), "game.fpak".into()],
+        };
+        let decoded_boot = BootManifest::parse_json(&boot.to_json_bytes().unwrap()).unwrap();
+        assert_eq!(decoded_boot, boot);
+        assert_eq!(decoded_boot.resolve_scene("arena"), Some(s2));
+        assert_eq!(decoded_boot.resolve_scene("/assets/scenes/title"), Some(s1));
+    }
+}

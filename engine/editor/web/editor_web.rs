@@ -1238,6 +1238,7 @@ fn build_asset_preview_scene(
     SceneAsset {
         lighting_path: Default::default(),
         post_process: Default::default(),
+        gameplay: Default::default(),
         name: "AssetPreview".into(),
         entities: vec![
             SceneEntityData {

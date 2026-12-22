@@ -56,11 +56,11 @@
 
 **Acceptance:** `InputState` tracks keyboard, pointer, wheel, touch, text characters, and UI capture flags cleanly per frame; `PackagePath` accepts `/scripts/...`; `ResourceKind` supports `UiLayout = 8`, `Script = 9`, `Font = 10`; `.ui.toml`, `scripts/**/*.rhai` (`.meta`), and `assets/**/*.{ttf,otf}` (`.meta`) scan, cook (`FLXUIL01` / `FLXSCR01` / `FLXFNT01`), decode, and resolve dependencies; `SceneAsset` v7 persists optional `[gameplay]` (`game_mode`, `initial_ui`) while decoding legacy v1..v6 scenes unchanged; `ProjectManifest` supports optional `editor_startup_scene`, `default_game_mode`, `default_ui`, and `default_font`; `BootManifest` serializes/deserializes unified `boot.json`.
 
-- [ ] **Step 1:** Write RED unit tests in `engine/runtime/input/input.rs`, `engine/runtime/fileloader/uid.rs`, `engine/runtime/fileloader/cooked.rs`, and `engine/tools/resource-build/` covering `InputState` edge transitions, `/scripts/` `PackagePath`, `FLXUIL01`/`FLXSCR01`/`FLXFNT01` roundtrips, `SceneAsset` v6 compatibility + v7 gameplay metadata, `BootManifest` JSON roundtrip, and workspace scanning/cooking of `.ui.toml`, `.rhai`, and `.ttf/.otf`; run `cargo test -p falx-runtime -p falx-build` and confirm expected failures before implementation.
-- [ ] **Step 2:** Implement `engine/runtime/input/input.rs`, extend `uid.rs`, `cooked.rs`, and `scene/assets.rs` with typed cooked assets, `AssetStore` handles, and `BootManifest`.
-- [ ] **Step 3:** Implement `UiLayoutToml`, `ProjectManifest` extensions, `SceneToml.gameplay`, `MetaKind::{Script, Font}`, `scripts/` scanning, and `DiskCooker` handling (including multi-scene dependency closure helper) in `engine/tools/resource-build/`.
-- [ ] **Step 4:** Run `cargo test -p falx-runtime -p falx-build --locked` and `cargo clippy -p falx-runtime -p falx-build --all-targets --locked -- -D warnings`; verify all new and existing tests pass cleanly.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 2 files only; record commit hash and subject.
+- [x] **Step 1:** Write RED unit tests in `engine/runtime/input/input.rs`, `engine/runtime/fileloader/uid.rs`, `engine/runtime/fileloader/cooked.rs`, and `engine/tools/resource-build/` covering `InputState` edge transitions, `/scripts/` `PackagePath`, `FLXUIL01`/`FLXSCR01`/`FLXFNT01` roundtrips, `SceneAsset` v6 compatibility + v7 gameplay metadata, `BootManifest` JSON roundtrip, and workspace scanning/cooking of `.ui.toml`, `.rhai`, and `.ttf/.otf`; run `cargo test -p falx-runtime -p falx-build` and confirm expected failures before implementation.
+- [x] **Step 2:** Implement `engine/runtime/input/input.rs`, extend `uid.rs`, `cooked.rs`, and `scene/assets.rs` with typed cooked assets, `AssetStore` handles, and `BootManifest`.
+- [x] **Step 3:** Implement `UiLayoutToml`, `ProjectManifest` extensions, `SceneToml.gameplay`, `MetaKind::{Script, Font}`, `scripts/` scanning, and `DiskCooker` handling (including multi-scene dependency closure helper) in `engine/tools/resource-build/`.
+- [x] **Step 4:** Run `cargo test -p falx-runtime -p falx-build --locked` and `cargo clippy -p falx-runtime -p falx-build --all-targets --locked -- -D warnings`; verify all new and existing tests pass cleanly.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 2 files only; record commit hash and subject.
 
 ---
 

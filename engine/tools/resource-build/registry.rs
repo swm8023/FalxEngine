@@ -1,6 +1,6 @@
 use crate::import_gltf::import_gltf;
 use crate::meta::{AssetMeta, MetaKind, SubAssetMeta, TextureMeta, TextureType};
-use crate::project::{AnimationToml, MaterialToml, SceneToml, ShaderUidHeader};
+use crate::project::{AnimationToml, MaterialToml, SceneToml, ShaderUidHeader, UiLayoutToml};
 use crate::store::WorkspaceStore;
 use falx_runtime::{
     fileloader::uid::{AssetIndex, AssetUid, PackagePath, ResourceKind, builtin_uids},
@@ -104,6 +104,11 @@ impl AssetRegistry {
                 ResourceKind::ShaderLibrary,
             ),
             (
+                "/engine/shaders/ui",
+                builtin_uids::ui_shader(),
+                ResourceKind::ShaderLibrary,
+            ),
+            (
                 "/engine/materials/default",
                 builtin_uids::default_material(),
                 ResourceKind::Material,
@@ -183,7 +188,12 @@ pub fn scan_workspace(
 
     let mut asset_paths: Vec<String> = files
         .keys()
-        .filter(|p| p.starts_with("assets/") && !p.ends_with(".meta") && !is_hidden_path(p))
+        .filter(|p| {
+            !p.ends_with(".meta")
+                && !is_hidden_path(p)
+                && (p.starts_with("assets/")
+                    || (p.starts_with("scripts/") && p.to_ascii_lowercase().ends_with(".rhai")))
+        })
         .cloned()
         .collect();
 
@@ -229,6 +239,25 @@ pub fn scan_workspace(
                 uid: mat.uid,
                 package_path: pkg,
                 kind: ResourceKind::Material,
+                source_file: rel_path,
+                meta_file: None,
+                sub_name: None,
+                sub_index: None,
+                source_hash,
+                is_builtin: false,
+            })?;
+        } else if lower.ends_with(".ui.toml") {
+            let ui = UiLayoutToml::parse(&rel_path, source_bytes)?;
+            for node in &ui.nodes {
+                if let Some(img) = &node.image {
+                    usages.insert(img.texture, TextureType::Ui);
+                }
+            }
+            let pkg = source_to_package_path(&rel_path, ".ui.toml")?;
+            registry.insert(AssetRecord {
+                uid: ui.uid,
+                package_path: pkg,
+                kind: ResourceKind::UiLayout,
                 source_file: rel_path,
                 meta_file: None,
                 sub_name: None,
@@ -295,6 +324,8 @@ pub fn scan_workspace(
                         meta
                     }
                     MetaKind::Hdri => AssetMeta::new_hdri(uid),
+                    MetaKind::Script => AssetMeta::new_script(uid),
+                    MetaKind::Font => AssetMeta::new_font(uid),
                     MetaKind::Model => {
                         let imported =
                             import_gltf(&rel_path, source_bytes, 1.0, true, &|ext_path| {
@@ -329,6 +360,32 @@ pub fn scan_workspace(
                         uid: meta.uid,
                         package_path: pkg,
                         kind: ResourceKind::Ibl,
+                        source_file: rel_path,
+                        meta_file: Some(meta_path),
+                        sub_name: None,
+                        sub_index: None,
+                        source_hash,
+                        is_builtin: false,
+                    })?;
+                }
+                MetaKind::Script => {
+                    registry.insert(AssetRecord {
+                        uid: meta.uid,
+                        package_path: pkg,
+                        kind: ResourceKind::Script,
+                        source_file: rel_path,
+                        meta_file: Some(meta_path),
+                        sub_name: None,
+                        sub_index: None,
+                        source_hash,
+                        is_builtin: false,
+                    })?;
+                }
+                MetaKind::Font => {
+                    registry.insert(AssetRecord {
+                        uid: meta.uid,
+                        package_path: pkg,
+                        kind: ResourceKind::Font,
                         source_file: rel_path,
                         meta_file: Some(meta_path),
                         sub_name: None,
@@ -394,7 +451,12 @@ pub fn scan_store_with_options(
     let mut asset_paths: Vec<String> = store
         .list_files()?
         .into_iter()
-        .filter(|p| p.starts_with("assets/") && !p.ends_with(".meta") && !is_hidden_path(p))
+        .filter(|p| {
+            !p.ends_with(".meta")
+                && !is_hidden_path(p)
+                && (p.starts_with("assets/")
+                    || (p.starts_with("scripts/") && p.to_ascii_lowercase().ends_with(".rhai")))
+        })
         .collect();
 
     // Gather material/lightmap slot usage before creating any missing texture sidecars.
@@ -438,6 +500,26 @@ pub fn scan_store_with_options(
                 uid: mat.uid,
                 package_path: pkg,
                 kind: ResourceKind::Material,
+                source_file: rel_path,
+                meta_file: None,
+                sub_name: None,
+                sub_index: None,
+                source_hash,
+                is_builtin: false,
+            })?;
+        } else if lower.ends_with(".ui.toml") {
+            let source_bytes = store.read_file(&rel_path)?;
+            let ui = UiLayoutToml::parse(&rel_path, &source_bytes)?;
+            for node in &ui.nodes {
+                if let Some(img) = &node.image {
+                    usages.insert(img.texture, TextureType::Ui);
+                }
+            }
+            let pkg = source_to_package_path(&rel_path, ".ui.toml")?;
+            registry.insert(AssetRecord {
+                uid: ui.uid,
+                package_path: pkg,
+                kind: ResourceKind::UiLayout,
                 source_file: rel_path,
                 meta_file: None,
                 sub_name: None,
@@ -510,6 +592,8 @@ pub fn scan_store_with_options(
                         meta
                     }
                     MetaKind::Hdri => AssetMeta::new_hdri(uid),
+                    MetaKind::Script => AssetMeta::new_script(uid),
+                    MetaKind::Font => AssetMeta::new_font(uid),
                     MetaKind::Model => {
                         let source_bytes = store.read_file(&rel_path)?;
                         let imported =
@@ -547,6 +631,32 @@ pub fn scan_store_with_options(
                         uid: meta.uid,
                         package_path: pkg,
                         kind: ResourceKind::Ibl,
+                        source_file: rel_path,
+                        meta_file: Some(meta_path),
+                        sub_name: None,
+                        sub_index: None,
+                        source_hash,
+                        is_builtin: false,
+                    })?;
+                }
+                MetaKind::Script => {
+                    registry.insert(AssetRecord {
+                        uid: meta.uid,
+                        package_path: pkg,
+                        kind: ResourceKind::Script,
+                        source_file: rel_path,
+                        meta_file: Some(meta_path),
+                        sub_name: None,
+                        sub_index: None,
+                        source_hash,
+                        is_builtin: false,
+                    })?;
+                }
+                MetaKind::Font => {
+                    registry.insert(AssetRecord {
+                        uid: meta.uid,
+                        package_path: pkg,
+                        kind: ResourceKind::Font,
                         source_file: rel_path,
                         meta_file: Some(meta_path),
                         sub_name: None,
@@ -610,15 +720,19 @@ pub fn find_referencers_in_store(
                 .read_file(&path)
                 .ok()
                 .and_then(|b| crate::project::ProjectManifest::parse(&b).ok())
-                .is_some_and(|m| {
-                    m.entry_scene == target_uid || m.default_environment == Some(target_uid)
-                })
+                .is_some_and(|m| m.referenced_uids().contains(&target_uid))
         } else if lower.ends_with(".scene.toml") {
             store
                 .read_file(&path)
                 .ok()
                 .and_then(|b| SceneToml::parse(&path, &b).ok())
                 .is_some_and(|s| s.referenced_uids().contains(&target_uid))
+        } else if lower.ends_with(".ui.toml") {
+            store
+                .read_file(&path)
+                .ok()
+                .and_then(|b| UiLayoutToml::parse(&path, &b).ok())
+                .is_some_and(|u| u.referenced_uids().contains(&target_uid))
         } else if lower.ends_with(".material.toml") {
             store
                 .read_file(&path)
@@ -654,11 +768,13 @@ pub fn find_referencers(files: &BTreeMap<String, Vec<u8>>, target_uid: AssetUid)
         }
         let lower = path.to_ascii_lowercase();
         let matched = if path == "project.toml" {
-            crate::project::ProjectManifest::parse(bytes).is_ok_and(|m| {
-                m.entry_scene == target_uid || m.default_environment == Some(target_uid)
-            })
+            crate::project::ProjectManifest::parse(bytes)
+                .is_ok_and(|m| m.referenced_uids().contains(&target_uid))
         } else if lower.ends_with(".scene.toml") {
             SceneToml::parse(path, bytes).is_ok_and(|s| s.referenced_uids().contains(&target_uid))
+        } else if lower.ends_with(".ui.toml") {
+            UiLayoutToml::parse(path, bytes)
+                .is_ok_and(|u| u.referenced_uids().contains(&target_uid))
         } else if lower.ends_with(".material.toml") {
             MaterialToml::parse(path, bytes)
                 .is_ok_and(|m| m.referenced_uids().contains(&target_uid))
@@ -792,6 +908,12 @@ pub fn classify_external_source(lower_path: &str) -> Option<(&'static str, MetaK
         Some((".glb", MetaKind::Model))
     } else if lower_path.ends_with(".gltf") {
         Some((".gltf", MetaKind::Model))
+    } else if lower_path.ends_with(".rhai") {
+        Some((".rhai", MetaKind::Script))
+    } else if lower_path.ends_with(".ttf") {
+        Some((".ttf", MetaKind::Font))
+    } else if lower_path.ends_with(".otf") {
+        Some((".otf", MetaKind::Font))
     } else {
         None
     }

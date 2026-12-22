@@ -1,7 +1,7 @@
 use crate::fileloader::{
     cooked::{
-        AnimationClipAsset, CookedAsset, IblAsset, MaterialAsset, MeshAsset, MeshVertex,
-        SceneAsset, SubMesh, TextureAsset,
+        AnimationClipAsset, CookedAsset, FontAsset, IblAsset, MaterialAsset, MeshAsset,
+        MeshVertex, SceneAsset, ScriptAsset, SubMesh, TextureAsset, UiLayoutAsset,
     },
     uid::{AssetUid, builtin_uids},
 };
@@ -131,6 +131,9 @@ struct AssetStoreInner {
     materials: SlotTable<MaterialAsset>,
     animations: SlotTable<AnimationClipAsset>,
     scenes: SlotTable<SceneAsset>,
+    ui_layouts: SlotTable<UiLayoutAsset>,
+    scripts: SlotTable<ScriptAsset>,
+    fonts: SlotTable<FontAsset>,
 }
 
 /// Thread-safe runtime store of cooked CPU assets shared across `World`, `RenderScene`, and `GpuResourceCache`.
@@ -178,6 +181,15 @@ impl AssetStore {
     pub fn animation_handle(&self, uid: AssetUid) -> AssetHandle<AnimationClipAsset> {
         self.inner.write().unwrap().animations.handle(uid)
     }
+    pub fn ui_layout_handle(&self, uid: AssetUid) -> AssetHandle<UiLayoutAsset> {
+        self.inner.write().unwrap().ui_layouts.handle(uid)
+    }
+    pub fn script_handle(&self, uid: AssetUid) -> AssetHandle<ScriptAsset> {
+        self.inner.write().unwrap().scripts.handle(uid)
+    }
+    pub fn font_handle(&self, uid: AssetUid) -> AssetHandle<FontAsset> {
+        self.inner.write().unwrap().fonts.handle(uid)
+    }
 
     pub fn upsert_mesh(&self, uid: AssetUid, asset: Arc<MeshAsset>) -> AssetHandle<MeshAsset> {
         self.inner.write().unwrap().meshes.upsert(uid, asset)
@@ -209,6 +221,23 @@ impl AssetStore {
     pub fn upsert_scene(&self, uid: AssetUid, asset: Arc<SceneAsset>) -> AssetHandle<SceneAsset> {
         self.inner.write().unwrap().scenes.upsert(uid, asset)
     }
+    pub fn upsert_ui_layout(
+        &self,
+        uid: AssetUid,
+        asset: Arc<UiLayoutAsset>,
+    ) -> AssetHandle<UiLayoutAsset> {
+        self.inner.write().unwrap().ui_layouts.upsert(uid, asset)
+    }
+    pub fn upsert_script(
+        &self,
+        uid: AssetUid,
+        asset: Arc<ScriptAsset>,
+    ) -> AssetHandle<ScriptAsset> {
+        self.inner.write().unwrap().scripts.upsert(uid, asset)
+    }
+    pub fn upsert_font(&self, uid: AssetUid, asset: Arc<FontAsset>) -> AssetHandle<FontAsset> {
+        self.inner.write().unwrap().fonts.upsert(uid, asset)
+    }
 
     /// Inserts or hot-swaps a cooked asset in place without dirtying any scene entities.
     pub fn upsert_cooked(&self, uid: AssetUid, cooked: &CookedAsset) {
@@ -235,6 +264,15 @@ impl AssetStore {
             }
             CookedAsset::Scene(s) => {
                 self.upsert_scene(uid, Arc::new(s));
+            }
+            CookedAsset::UiLayout(u) => {
+                self.upsert_ui_layout(uid, Arc::new(u));
+            }
+            CookedAsset::Script(s) => {
+                self.upsert_script(uid, Arc::new(s));
+            }
+            CookedAsset::Font(f) => {
+                self.upsert_font(uid, Arc::new(f));
             }
             CookedAsset::ShaderLibrary(_) => {}
         }
@@ -313,6 +351,30 @@ impl AssetStore {
         handle: AssetHandle<AnimationClipAsset>,
     ) -> Option<(u64, Arc<AnimationClipAsset>)> {
         self.inner.read().unwrap().animations.get(handle)
+    }
+    pub fn get_scene_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<SceneAsset>)> {
+        self.inner.read().unwrap().scenes.get_by_uid(uid)
+    }
+    pub fn get_ui_layout(
+        &self,
+        handle: AssetHandle<UiLayoutAsset>,
+    ) -> Option<(u64, Arc<UiLayoutAsset>)> {
+        self.inner.read().unwrap().ui_layouts.get(handle)
+    }
+    pub fn get_ui_layout_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<UiLayoutAsset>)> {
+        self.inner.read().unwrap().ui_layouts.get_by_uid(uid)
+    }
+    pub fn get_script(&self, handle: AssetHandle<ScriptAsset>) -> Option<(u64, Arc<ScriptAsset>)> {
+        self.inner.read().unwrap().scripts.get(handle)
+    }
+    pub fn get_script_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<ScriptAsset>)> {
+        self.inner.read().unwrap().scripts.get_by_uid(uid)
+    }
+    pub fn get_font(&self, handle: AssetHandle<FontAsset>) -> Option<(u64, Arc<FontAsset>)> {
+        self.inner.read().unwrap().fonts.get(handle)
+    }
+    pub fn get_font_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<FontAsset>)> {
+        self.inner.read().unwrap().fonts.get_by_uid(uid)
     }
 }
 

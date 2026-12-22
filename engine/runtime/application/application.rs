@@ -437,6 +437,7 @@ mod tests {
         let scene = SceneAsset {
             lighting_path: Default::default(),
             post_process: Default::default(),
+            gameplay: Default::default(),
             name: "SyncTest".into(),
             entities: vec![SceneEntityData {
                 id: 1,

@@ -1,5 +1,12 @@
 use super::shader::ShaderLibrary;
 use super::uid::{AssetUid, ResourceKind};
+pub use super::ui_asset::{
+    BootManifest, FONT_MAGIC, FontAsset, SCRIPT_MAGIC, SceneGameplayData, ScriptAsset,
+    UI_LAYOUT_MAGIC, UiAlignItems, UiBorderDef, UiDisplay, UiFlexDirection, UiFlexWrap,
+    UiImageDef, UiImageScaleMode, UiJustifyContent, UiLayoutAsset, UiNodeDef, UiOutlineDef,
+    UiOverflowAxis, UiPositionType, UiRectDef, UiStyleDef, UiTextAlign, UiTextDef, UiVal,
+    UiWidgetDef,
+};
 use crate::foundation::{
     CameraPose, Error, Result, Transform,
     binary::{Reader, Writer},
@@ -21,6 +28,7 @@ const SCENE_LIGHTING_VERSION: u32 = 3;
 const SCENE_AREA_VERSION: u32 = 4;
 const SCENE_LAYER_MASK_VERSION: u32 = 5;
 const SCENE_LIGHTING_PATH_VERSION: u32 = 6;
+const SCENE_GAMEPLAY_VERSION: u32 = 7;
 pub const DEFAULT_RENDER_LAYER_MASK: u32 = 1;
 const MESH_LIGHTMAP_VERSION: u32 = 2;
 const MATERIAL_SURFACE_VERSION: u32 = 2;
@@ -1736,6 +1744,7 @@ pub struct SceneEntityData {
 pub struct SceneAsset {
     pub lighting_path: LightingPath,
     pub post_process: PostProcessSettings,
+    pub gameplay: SceneGameplayData,
     pub name: String,
     pub entities: Vec<SceneEntityData>,
 }
@@ -1800,6 +1809,16 @@ impl SceneAsset {
 
     pub fn dependencies(&self) -> Vec<AssetUid> {
         let mut deps = BTreeSet::new();
+        if let Some(gm) = self.gameplay.game_mode
+            && !gm.is_nil()
+        {
+            deps.insert(gm);
+        }
+        if let Some(ui) = self.gameplay.initial_ui
+            && !ui.is_nil()
+        {
+            deps.insert(ui);
+        }
         for e in &self.entities {
             if let Some(mr) = &e.mesh_renderer {
                 if let Some(map) = mr.lightmap {
@@ -1833,7 +1852,8 @@ impl SceneAsset {
         self.validate()?;
         let mut w = Writer::default();
         w.bytes(SCENE_V3_MAGIC);
-        let with_lighting_path = self.lighting_path != LightingPath::Deferred;
+        let with_gameplay = !self.gameplay.is_empty();
+        let with_lighting_path = with_gameplay || self.lighting_path != LightingPath::Deferred;
         let with_layer_mask = self.entities.iter().any(|e| {
             e.mesh_renderer
                 .as_ref()
@@ -1861,7 +1881,9 @@ impl SceneAsset {
                         .is_some_and(|m| m.lightmap.is_some())
             });
         let with_settings = with_lighting || self.post_process != PostProcessSettings::default();
-        w.u32(if with_lighting_path {
+        w.u32(if with_gameplay {
+            SCENE_GAMEPLAY_VERSION
+        } else if with_lighting_path {
             SCENE_LIGHTING_PATH_VERSION
         } else if with_layer_mask {
             SCENE_LAYER_MASK_VERSION
@@ -2009,6 +2031,10 @@ impl SceneAsset {
         if with_lighting_path {
             w.string(self.lighting_path.as_str());
         }
+        if with_gameplay {
+            write_opt_uid(&mut w, self.gameplay.game_mode);
+            write_opt_uid(&mut w, self.gameplay.initial_ui);
+        }
         Ok(w.0)
     }
 
@@ -2024,6 +2050,7 @@ impl SceneAsset {
                 | SCENE_AREA_VERSION
                 | SCENE_LAYER_MASK_VERSION
                 | SCENE_LIGHTING_PATH_VERSION
+                | SCENE_GAMEPLAY_VERSION
         ) {
             return Err(Error(format!(
                 "unsupported scene payload version {version}"
@@ -2205,9 +2232,18 @@ impl SceneAsset {
         } else {
             LightingPath::Deferred
         };
+        let gameplay = if version >= SCENE_GAMEPLAY_VERSION {
+            SceneGameplayData {
+                game_mode: read_opt_uid(&mut r)?,
+                initial_ui: read_opt_uid(&mut r)?,
+            }
+        } else {
+            SceneGameplayData::default()
+        };
         r.done()?;
         let scene = Self {
             lighting_path,
+            gameplay,
             name,
             entities,
             post_process,
@@ -2265,6 +2301,9 @@ pub enum CookedAsset {
     Material(MaterialAsset),
     ShaderLibrary(ShaderLibrary),
     AnimationClip(AnimationClipAsset),
+    UiLayout(UiLayoutAsset),
+    Script(ScriptAsset),
+    Font(FontAsset),
 }
 
 impl CookedAsset {
@@ -2277,6 +2316,9 @@ impl CookedAsset {
             Self::Material(_) => ResourceKind::Material,
             Self::ShaderLibrary(_) => ResourceKind::ShaderLibrary,
             Self::AnimationClip(_) => ResourceKind::AnimationClip,
+            Self::UiLayout(_) => ResourceKind::UiLayout,
+            Self::Script(_) => ResourceKind::Script,
+            Self::Font(_) => ResourceKind::Font,
         }
     }
 
@@ -2285,9 +2327,13 @@ impl CookedAsset {
             Self::Scene(s) => s.dependencies(),
             Self::Mesh(m) => m.dependencies(),
             Self::Material(m) => m.dependencies(),
-            Self::Texture(_) | Self::Ibl(_) | Self::ShaderLibrary(_) | Self::AnimationClip(_) => {
-                Vec::new()
-            }
+            Self::UiLayout(u) => u.dependencies(),
+            Self::Texture(_)
+            | Self::Ibl(_)
+            | Self::ShaderLibrary(_)
+            | Self::AnimationClip(_)
+            | Self::Script(_)
+            | Self::Font(_) => Vec::new(),
         }
     }
 
@@ -2300,6 +2346,9 @@ impl CookedAsset {
             Self::Material(m) => m.encode(),
             Self::ShaderLibrary(s) => s.encode(),
             Self::AnimationClip(a) => a.encode(),
+            Self::UiLayout(u) => u.encode(),
+            Self::Script(s) => s.encode(),
+            Self::Font(f) => f.encode(),
         }
     }
 
@@ -2314,6 +2363,9 @@ impl CookedAsset {
             ResourceKind::Material => Self::Material(MaterialAsset::decode(bytes)?),
             ResourceKind::ShaderLibrary => Self::ShaderLibrary(ShaderLibrary::decode(bytes)?),
             ResourceKind::AnimationClip => Self::AnimationClip(AnimationClipAsset::decode(bytes)?),
+            ResourceKind::UiLayout => Self::UiLayout(UiLayoutAsset::decode(bytes)?),
+            ResourceKind::Script => Self::Script(ScriptAsset::decode(bytes)?),
+            ResourceKind::Font => Self::Font(FontAsset::decode(bytes)?),
         })
     }
 
@@ -2332,6 +2384,9 @@ impl CookedAsset {
                 b if b == IBL_MAGIC => return Ok(ResourceKind::Ibl),
                 b if b == MATERIAL_MAGIC => return Ok(ResourceKind::Material),
                 b if b == ANIMATION_MAGIC => return Ok(ResourceKind::AnimationClip),
+                b if b == UI_LAYOUT_MAGIC => return Ok(ResourceKind::UiLayout),
+                b if b == SCRIPT_MAGIC => return Ok(ResourceKind::Script),
+                b if b == FONT_MAGIC => return Ok(ResourceKind::Font),
                 _ => {}
             }
         }
@@ -2396,6 +2451,22 @@ mod tests {
                 tracks: vec![],
             }),
             CookedAsset::ShaderLibrary(ShaderLibrary::default()),
+            CookedAsset::UiLayout(UiLayoutAsset {
+                name: "Hud".into(),
+                default_font: None,
+                nodes: vec![UiNodeDef {
+                    id: "root".into(),
+                    ..Default::default()
+                }],
+            }),
+            CookedAsset::Script(ScriptAsset {
+                name: "mode".into(),
+                source: "fn on_start(ctx) {}".into(),
+            }),
+            CookedAsset::Font(FontAsset {
+                name: "fallback".into(),
+                bytes: vec![0, 1, 0, 0],
+            }),
         ];
         for sample in samples {
             let expected_kind = sample.kind();
@@ -2441,6 +2512,7 @@ mod tests {
         let mut scene = SceneAsset {
             lighting_path: LightingPath::Deferred,
             post_process: Default::default(),
+            gameplay: Default::default(),
             name: "SwitchScene".into(),
             entities: vec![SceneEntityData {
                 id: 1,
@@ -2471,6 +2543,35 @@ mod tests {
             assert_eq!(decoded, scene);
             assert!(SceneAsset::decode(&bytes[..bytes.len() - 1]).is_err());
         }
+    }
+
+    #[test]
+    fn scene_gameplay_v7_roundtrip_and_v6_compatibility() {
+        let gm_uid = AssetUid::deterministic("test", "/scripts/arena_mode");
+        let ui_uid = AssetUid::deterministic("test", "/assets/ui/arena_hud");
+        let mut scene = SceneAsset {
+            lighting_path: LightingPath::Forward,
+            post_process: Default::default(),
+            gameplay: Default::default(),
+            name: "Arena".into(),
+            entities: vec![],
+        };
+        let v6_bytes = scene.encode().unwrap();
+        assert_eq!(&v6_bytes[8..12], &SCENE_LIGHTING_PATH_VERSION.to_le_bytes());
+        let decoded_v6 = SceneAsset::decode(&v6_bytes).unwrap();
+        assert!(decoded_v6.gameplay.is_empty());
+
+        scene.gameplay = SceneGameplayData {
+            game_mode: Some(gm_uid),
+            initial_ui: Some(ui_uid),
+        };
+        let v7_bytes = scene.encode().unwrap();
+        assert_eq!(&v7_bytes[8..12], &SCENE_GAMEPLAY_VERSION.to_le_bytes());
+        let decoded_v7 = SceneAsset::decode(&v7_bytes).unwrap();
+        assert_eq!(decoded_v7, scene);
+        assert!(decoded_v7.dependencies().contains(&gm_uid));
+        assert!(decoded_v7.dependencies().contains(&ui_uid));
+        assert!(SceneAsset::decode(&v7_bytes[..v7_bytes.len() - 1]).is_err());
     }
 
     #[test]
@@ -2561,6 +2662,7 @@ mod tests {
         };
         let mut scene = SceneAsset {
             lighting_path: Default::default(),
+            gameplay: Default::default(),
             name: "Study".into(),
             post_process: PostProcessSettings {
                 local_exposure: true,
@@ -2786,6 +2888,7 @@ mod tests {
         let scene = SceneAsset {
             lighting_path: Default::default(),
             post_process: Default::default(),
+            gameplay: Default::default(),
             name: "SmallScene".into(),
             entities: vec![
                 SceneEntityData {

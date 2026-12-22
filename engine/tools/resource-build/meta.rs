@@ -474,6 +474,8 @@ pub enum MetaKind {
     Texture,
     Hdri,
     Model,
+    Script,
+    Font,
 }
 
 /// Sidecar `.meta` file created strictly for external raw source assets (`.png`/`.jpg`/`.hdr`/`.glb`/`.gltf`).
@@ -541,6 +543,28 @@ impl AssetMeta {
                 sub_assets,
                 ..Default::default()
             }),
+        }
+    }
+
+    pub fn new_script(uid: AssetUid) -> Self {
+        Self {
+            uid,
+            importer_version: IMPORTER_VERSION,
+            kind: MetaKind::Script,
+            texture: None,
+            hdri: None,
+            model: None,
+        }
+    }
+
+    pub fn new_font(uid: AssetUid) -> Self {
+        Self {
+            uid,
+            importer_version: IMPORTER_VERSION,
+            kind: MetaKind::Font,
+            texture: None,
+            hdri: None,
+            model: None,
         }
     }
 
@@ -625,6 +649,12 @@ impl AssetMeta {
                         }
                     }
                 }
+            }
+            MetaKind::Script => {
+                buf.extend_from_slice(b"script-v1");
+            }
+            MetaKind::Font => {
+                buf.extend_from_slice(b"font-v1");
             }
         }
         hex_encode(&sha256(&buf)[..8])
