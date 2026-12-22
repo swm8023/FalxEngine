@@ -171,11 +171,11 @@
 
 **Acceptance:** Exporting to Web, DX12, PC Vulkan, and Android packs all project scenes plus scripts, UI layouts, fonts, and transitive dependencies into `.fpak` v3 and emits unified `boot.json` alongside legacy `paks.json`; all 4 launchers boot `entry_scene` in Play mode (falling back cleanly if an older bundle lacks `boot.json`), forward native/browser/Android input into `InputState`, and handle runtime `load_scene` map transitions cleanly.
 
-- [ ] **Step 1:** Write RED tests in `engine/tools/cli/` verifying multi-scene + script + `.ui.toml` + font closure packing and unified `boot.json` generation (with `entry_scene`, `default_game_mode`, `default_ui`, `default_font`, `scenes`, and `paks`) across Web/Native/Android export metadata while preserving `paks.json`; confirm failures before implementation.
-- [ ] **Step 2:** Update `project_assets.rs`, `export.rs`, and `android_build.rs` to cook/pack the full project scene/gameplay/UI closure and emit unified `boot.json` (while retaining `paks.json` / `assets/paks.json`).
-- [ ] **Step 3:** Update `browser.rs`, `engine/launchers/web/host/engine.js`, `native_launcher.rs`, and `android_launcher.rs` to read `boot.json`, start `PlaySession` on `entry_scene`, support runtime `load_scene` streaming/switching, and forward keyboard, pointer, wheel, touch, and Unicode character input into `InputState`.
-- [ ] **Step 4:** Run `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --locked -- -D warnings`; confirm all tests and cross-target lints pass.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 7 files only; record commit hash and subject.
+- [x] **Step 1:** Write RED tests in `engine/tools/cli/` verifying multi-scene + script + `.ui.toml` + font closure packing and unified `boot.json` generation (with `entry_scene`, `default_game_mode`, `default_ui`, `default_font`, `scenes`, and `paks`) across Web/Native/Android export metadata while preserving `paks.json`; confirm failures before implementation.
+- [x] **Step 2:** Update `project_assets.rs`, `export.rs`, and `android_build.rs` to cook/pack the full project scene/gameplay/UI closure and emit unified `boot.json` (while retaining `paks.json` / `assets/paks.json`).
+- [x] **Step 3:** Update `browser.rs`, `engine/launchers/web/host/engine.js`, `native_launcher.rs`, and `android_launcher.rs` to read `boot.json`, start `PlaySession` on `entry_scene`, support runtime `load_scene` streaming/switching, and forward keyboard, pointer, wheel, touch, and Unicode character input into `InputState`.
+- [x] **Step 4:** Run `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --locked -- -D warnings`; confirm all tests and cross-target lints pass.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 7 files only; record commit hash and subject.
 
 ---
 

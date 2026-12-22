@@ -1,18 +1,24 @@
 #![cfg(target_os = "android")]
 
-use android_activity::{AndroidApp, MainEvent, PollEvent, ndk::native_window::NativeWindow};
+use android_activity::{
+    AndroidApp, InputStatus, MainEvent, PollEvent,
+    input::{InputEvent as AndroidInputEvent, KeyAction, Keycode, MotionAction},
+    ndk::native_window::NativeWindow,
+};
 use falx_runtime::{
     application::Application,
     fileloader::{
         ANDROID_PACKAGE_TARGET,
-        cooked::{CookedAsset, SceneAsset},
+        cooked::{BootManifest, CookedAsset, SceneAsset},
         mount::{MultiMountLoader, PakMount},
+        native_stream::{StreamMessage, stream_package_with_requests},
         shader::ShaderLibrary,
-        native_stream::{StreamMessage, stream_package},
         uid::{AssetUid, ResourceKind},
     },
     filesystem::{FileSlice, FileSystem, MemoryFileSystem, ready},
-    foundation::{Error, Result, log},
+    foundation::{Error, Result, WorldId, log},
+    gameplay::PlayConfig,
+    input::{InputEvent, KeyCode},
     render::{
         Frame, LightingPath,
         pbr::{PbrRenderer, PbrShaders},
@@ -27,7 +33,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, TryRecvError, TrySendError, sync_channel},
+        mpsc::{Receiver, Sender, TryRecvError, TrySendError, channel, sync_channel},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -37,7 +43,12 @@ include!(concat!(env!("OUT_DIR"), "/built_shaders.rs"));
 const FRAME_TIME: Duration = Duration::from_millis(16);
 
 struct MountedScene {
+    entry_scene_uid: AssetUid,
     entry_scene: SceneAsset,
+    play_config: PlayConfig,
+    extra_roots: Vec<AssetUid>,
+    lighting_path: Option<LightingPath>,
+    shadow_map_size: Option<u32>,
     loader: MultiMountLoader,
 }
 
@@ -72,7 +83,17 @@ fn mount_package(
 }
 
 fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
-    let pak_names = if let Some(mut manifest) = app.asset_manager().open(c"paks.json") {
+    let boot = if let Some(mut boot_file) = app.asset_manager().open(c"boot.json") {
+        let mut bytes = Vec::new();
+        boot_file.read_to_end(&mut bytes)?;
+        Some(BootManifest::parse_json(&bytes)?)
+    } else {
+        None
+    };
+
+    let pak_names = if let Some(paks) = boot.as_ref().filter(|b| !b.paks.is_empty()).map(|b| b.paks.clone()) {
+        paks
+    } else if let Some(mut manifest) = app.asset_manager().open(c"paks.json") {
         let mut text = String::new();
         let _ = manifest.read_to_string(&mut text);
         let parsed = parse_paks_json(&text);
@@ -108,15 +129,51 @@ fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
         first_scene_uid = first_scene_uid.or(scene);
     }
 
-    let scene_uid =
-        first_scene_uid.ok_or_else(|| Error("no scene entry found in APK .fpak assets".into()))?;
+    let scene_uid = boot
+        .as_ref()
+        .map(|b| b.entry_scene)
+        .or(first_scene_uid)
+        .ok_or_else(|| Error("no scene entry found in APK .fpak assets".into()))?;
     let scene_asset = ready(loader.load_single(scene_uid))?;
     let CookedAsset::Scene(entry_scene) = scene_asset else {
         return Err(Error("failed to decode entry scene from APK pak".into()));
     };
 
+    let mut extra_roots = Vec::new();
+    let (play_config, lighting_path, shadow_map_size) = if let Some(b) = boot {
+        if let Some(u) = b.default_game_mode {
+            extra_roots.push(u);
+        }
+        if let Some(u) = b.default_ui {
+            extra_roots.push(u);
+        }
+        if let Some(u) = b.default_font {
+            extra_roots.push(u);
+        }
+        (
+            PlayConfig {
+                world_id: WorldId(1),
+                default_game_mode: b.default_game_mode,
+                default_ui: b.default_ui,
+                default_font: b.default_font,
+                scenes: b.scenes,
+                ui_layouts: b.ui_layouts,
+                ..Default::default()
+            },
+            b.lighting_path,
+            b.shadow_map_size,
+        )
+    } else {
+        (PlayConfig::default(), None, None)
+    };
+
     Ok(MountedScene {
+        entry_scene_uid: scene_uid,
         entry_scene,
+        play_config,
+        extra_roots,
+        lighting_path,
+        shadow_map_size,
         loader,
     })
 }
@@ -124,6 +181,7 @@ fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
 struct Workers {
     size: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    input_tx: Sender<InputEvent>,
     frames: Receiver<Frame>,
     asset_io: JoinHandle<Result<()>>,
     game: JoinHandle<Result<()>>,
@@ -134,21 +192,34 @@ impl Workers {
     fn start(mounted: MountedScene) -> Result<Self> {
         let size = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let (input_tx, input_rx) = channel::<InputEvent>();
+        let (req_tx, req_rx) = channel::<AssetUid>();
         let (asset_tx, asset_rx) = sync_channel::<StreamMessage>(32);
         let (game_tx, game_rx) = sync_channel(1);
         let (frame_tx, frames) = sync_channel(1);
 
         let entry_for_io = mounted.entry_scene.clone();
+        let extra_roots = mounted.extra_roots;
         let loader = mounted.loader;
         let io_stop = Arc::clone(&stop);
         let asset_io = thread::Builder::new()
             .name("Falx AssetIO".into())
             .spawn(move || -> Result<()> {
                 falx_runtime::profile_thread!("Falx AssetIO");
-                stream_package(entry_for_io, loader, &io_stop, asset_tx)
+                stream_package_with_requests(
+                    entry_for_io,
+                    extra_roots,
+                    loader,
+                    &io_stop,
+                    Some(req_rx),
+                    asset_tx,
+                )
             })?;
 
+        let entry_scene_uid = mounted.entry_scene_uid;
         let entry_scene = mounted.entry_scene;
+        let play_config = mounted.play_config;
+        let shadow_map_size = mounted.shadow_map_size;
         let game_size = Arc::clone(&size);
         let game_stop = Arc::clone(&stop);
         let game =
@@ -157,29 +228,36 @@ impl Workers {
                 .spawn(move || -> Result<()> {
                     falx_runtime::profile_thread!("Falx Game");
                     let mut app = Application::default();
-                    app.load_scene_asset(&entry_scene, 1, 1)?;
+                    if let Some(sz) = shadow_map_size {
+                        for p in app.pipelines.values_mut() {
+                            p.shadow_map_size = sz;
+                        }
+                    }
+                    app.assets
+                        .upsert_scene(entry_scene_uid, Arc::new(entry_scene.clone()));
+                    app.start_play_session(
+                        play_config,
+                        Some(entry_scene_uid),
+                        &entry_scene,
+                        1,
+                        1,
+                    )?;
                     let origin = std::time::Instant::now();
-                    let mut stream_settled = false;
                     let mut frame_seq = 0_u64;
                     while !game_stop.load(Ordering::Acquire) {
-                        if !stream_settled {
-                            for _ in 0..8 {
-                                match asset_rx.try_recv() {
-                                    Ok(StreamMessage::Asset(uid, asset)) => {
-                                        app.assets.upsert_cooked_owned(uid, *asset);
-                                    }
-                                    Ok(StreamMessage::Settled) => {
-                                        stream_settled = true;
-                                        log::info!(target: "falx::stream", "Android async asset streaming settled");
-                                        break;
-                                    }
-                                    Err(TryRecvError::Empty) => break,
-                                    Err(TryRecvError::Disconnected) => {
-                                        stream_settled = true;
-                                        break;
-                                    }
+                        for _ in 0..16 {
+                            match asset_rx.try_recv() {
+                                Ok(StreamMessage::Asset(uid, asset)) => {
+                                    app.assets.upsert_cooked_owned(uid, *asset);
                                 }
+                                Ok(StreamMessage::Settled) => {
+                                    log::info!(target: "falx::stream", "Android async asset streaming settled");
+                                }
+                                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                             }
+                        }
+                        while let Ok(ev) = input_rx.try_recv() {
+                            app.push_input_event(ev);
                         }
                         let dimensions = game_size.load(Ordering::Acquire);
                         if dimensions != 0 {
@@ -189,9 +267,14 @@ impl Workers {
                             frame_seq = frame_seq.wrapping_add(1);
                             app.set_frame_number(frame_id);
                             let extracted = app.game(dt)?;
+                            let ui_passes = app.take_ui_passes();
+                            if let Some(next_scene) = app.take_scene_stream_request() {
+                                let _ = req_tx.send(next_scene);
+                            }
                             if let Err(TrySendError::Disconnected(_)) = game_tx.try_send((
                                 frame_id,
                                 extracted,
+                                ui_passes,
                                 app.pipelines.clone(),
                                 app.targets.clone(),
                             )) {
@@ -208,14 +291,15 @@ impl Workers {
                 .spawn(move || -> Result<()> {
                     falx_runtime::profile_thread!("Falx Render");
                     let mut scenes = HashMap::new();
-                    for (frame_id, extracted, pipelines, targets) in game_rx {
-                        let frame = render_frame(
+                    for (frame_id, extracted, ui_passes, pipelines, targets) in game_rx {
+                        let mut frame = render_frame(
                             frame_id,
                             &mut scenes,
                             extracted,
                             &pipelines,
                             &targets,
                         )?;
+                        frame.ui_passes = ui_passes;
                         if frame_tx.send(frame).is_err() {
                             break;
                         }
@@ -234,11 +318,16 @@ impl Workers {
         Ok(Self {
             size,
             stop,
+            input_tx,
             frames,
             asset_io,
             game,
             render,
         })
+    }
+
+    fn push_input(&self, ev: InputEvent) {
+        let _ = self.input_tx.send(ev);
     }
 
     fn set_size(&self, size: [u32; 2]) {
@@ -380,7 +469,10 @@ fn render_loop(
                     MainEvent::Destroy => stopped = true,
                     MainEvent::InputAvailable => {
                         if let Ok(mut input) = app.input_events_iter() {
-                            while input.next(|_| android_activity::InputStatus::Unhandled) {}
+                            while input.next(|ev| {
+                                forward_android_input(ev, workers);
+                                InputStatus::Handled
+                            }) {}
                         }
                     }
                     _ => {}
@@ -412,6 +504,88 @@ fn render_loop(
         }
     }
     Ok(())
+}
+
+fn map_android_keycode(code: Keycode) -> Option<KeyCode> {
+    match code {
+        Keycode::A => Some(KeyCode::A),
+        Keycode::B => Some(KeyCode::B),
+        Keycode::C => Some(KeyCode::C),
+        Keycode::D => Some(KeyCode::D),
+        Keycode::E => Some(KeyCode::E),
+        Keycode::F => Some(KeyCode::F),
+        Keycode::G => Some(KeyCode::G),
+        Keycode::H => Some(KeyCode::H),
+        Keycode::I => Some(KeyCode::I),
+        Keycode::J => Some(KeyCode::J),
+        Keycode::K => Some(KeyCode::K),
+        Keycode::L => Some(KeyCode::L),
+        Keycode::M => Some(KeyCode::M),
+        Keycode::N => Some(KeyCode::N),
+        Keycode::O => Some(KeyCode::O),
+        Keycode::P => Some(KeyCode::P),
+        Keycode::Q => Some(KeyCode::Q),
+        Keycode::R => Some(KeyCode::R),
+        Keycode::S => Some(KeyCode::S),
+        Keycode::T => Some(KeyCode::T),
+        Keycode::U => Some(KeyCode::U),
+        Keycode::V => Some(KeyCode::V),
+        Keycode::W => Some(KeyCode::W),
+        Keycode::X => Some(KeyCode::X),
+        Keycode::Y => Some(KeyCode::Y),
+        Keycode::Z => Some(KeyCode::Z),
+        Keycode::Keycode0 => Some(KeyCode::Digit0),
+        Keycode::Keycode1 => Some(KeyCode::Digit1),
+        Keycode::Keycode2 => Some(KeyCode::Digit2),
+        Keycode::Keycode3 => Some(KeyCode::Digit3),
+        Keycode::Keycode4 => Some(KeyCode::Digit4),
+        Keycode::Keycode5 => Some(KeyCode::Digit5),
+        Keycode::Keycode6 => Some(KeyCode::Digit6),
+        Keycode::Keycode7 => Some(KeyCode::Digit7),
+        Keycode::Keycode8 => Some(KeyCode::Digit8),
+        Keycode::Keycode9 => Some(KeyCode::Digit9),
+        Keycode::Space => Some(KeyCode::Space),
+        Keycode::Enter => Some(KeyCode::Enter),
+        Keycode::Escape | Keycode::Back => Some(KeyCode::Escape),
+        Keycode::Del => Some(KeyCode::Backspace),
+        Keycode::ForwardDel => Some(KeyCode::Delete),
+        Keycode::Tab => Some(KeyCode::Tab),
+        Keycode::DpadLeft => Some(KeyCode::ArrowLeft),
+        Keycode::DpadRight => Some(KeyCode::ArrowRight),
+        Keycode::DpadUp => Some(KeyCode::ArrowUp),
+        Keycode::DpadDown => Some(KeyCode::ArrowDown),
+        _ => None,
+    }
+}
+
+fn forward_android_input(ev: &AndroidInputEvent<'_>, workers: &Workers) {
+    match ev {
+        AndroidInputEvent::MotionEvent(motion) => {
+            if let Some(ptr) = motion.pointers().next() {
+                let id = ptr.pointer_id().max(0) as u64;
+                let x = ptr.x();
+                let y = ptr.y();
+                match motion.action() {
+                    MotionAction::Down => workers.push_input(InputEvent::TouchStart { id, x, y }),
+                    MotionAction::Move => workers.push_input(InputEvent::TouchMove { id, x, y }),
+                    MotionAction::Up | MotionAction::Cancel => {
+                        workers.push_input(InputEvent::TouchEnd { id, x, y })
+                    }
+                    _ => {}
+                }
+            }
+        }
+        AndroidInputEvent::KeyEvent(key_ev) => {
+            if let Some(key) = map_android_keycode(key_ev.key_code()) {
+                match key_ev.action() {
+                    KeyAction::Down => workers.push_input(InputEvent::KeyDown { key }),
+                    KeyAction::Up => workers.push_input(InputEvent::KeyUp { key }),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn run(app: &AndroidApp) -> Result<()> {
@@ -461,7 +635,9 @@ fn run(app: &AndroidApp) -> Result<()> {
     })?;
     let library = ShaderLibrary::decode(bytes)?;
     let mounted = open_mounted_scene(app)?;
-    let lighting_path = mounted.entry_scene.lighting_path;
+    let lighting_path = mounted
+        .lighting_path
+        .unwrap_or(mounted.entry_scene.lighting_path);
     let workers = Workers::start(mounted)?;
     let rendered = render_loop(app, &workers, &library, lighting_path);
     let finished = workers.finish();

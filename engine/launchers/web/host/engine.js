@@ -198,6 +198,8 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
                                          canvas.dataset.renderScale, canvas.dataset.minimumDensity);
     if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
     try {
+      const logicalW = Math.max(1, canvas.clientWidth || width);
+      exports.engine_set_dpi_scale?.(width / logicalW);
       call("engine_tick", width, height);
       const warmed = String(exports.engine_pso_warm());
       if (canvas.dataset.psoWarm !== warmed) canvas.dataset.psoWarm = warmed;
@@ -248,6 +250,16 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
       input(bootBytes);
       call("engine_request_load", 1, 0);
     },
+    pushInput(events) {
+      if (!exports.engine_push_input) return;
+      input(JSON.stringify(events));
+      call("engine_push_input");
+    },
+    playState() {
+      if (!exports.engine_play_state) return null;
+      call("engine_play_state");
+      return JSON.parse(decoder.decode(output()));
+    },
     dispose() { if (running) { running = false; cancelAnimationFrame(raf); assetStream?.dispose(); exports.engine_dispose(); } },
   };
   addEventListener("pagehide", () => engine.dispose(), { once: true });
@@ -265,6 +277,7 @@ export function orbitControls(canvas, engine, commit = () => {}) {
     try { const pose = engine.camera(); reset(pose.eye, pose.lookAt); } catch {}
   }
   canvas.addEventListener("pointerdown", event => {
+    if (engine.exports.engine_has_game_mode?.() || engine.exports.engine_ui_captured_pointer?.()) return;
     if (event.button !== 0 && event.button !== 2) return;
     syncCamera();
     drag = [event.clientX, event.clientY];
@@ -282,6 +295,7 @@ export function orbitControls(canvas, engine, commit = () => {}) {
   canvas.addEventListener("contextmenu", event => event.preventDefault());
   let wheelTimer;
   canvas.addEventListener("wheel", event => {
+    if (engine.exports.engine_has_game_mode?.() || engine.exports.engine_ui_captured_pointer?.()) return;
     event.preventDefault();
     syncCamera();
     distance = Math.max(0.3, Math.min(300, distance * Math.exp(event.deltaY * 0.001)));
@@ -290,4 +304,71 @@ export function orbitControls(canvas, engine, commit = () => {}) {
     wheelTimer = setTimeout(commit, 180);
   }, { passive: false });
   return { reset };
+}
+
+const KEY_CODES = new Set([
+  "A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z",
+  "Digit0","Digit1","Digit2","Digit3","Digit4","Digit5","Digit6","Digit7","Digit8","Digit9",
+  "Space","Enter","Escape","Backspace","Delete","Tab",
+  "ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End","PageUp","PageDown",
+  "ShiftLeft","ShiftRight","ControlLeft","ControlRight","AltLeft","AltRight",
+  "F1","F2","F3","F4","F5","F6","F7","F8","F9","F10","F11","F12",
+]);
+
+export function mapDomKeyCode(code) {
+  if (!code) return null;
+  const candidate = code.startsWith("Key") ? code.slice(3) : code;
+  return KEY_CODES.has(candidate) ? candidate : null;
+}
+
+export function mapDomMouseButton(button) {
+  if (button === 0) return "left";
+  if (button === 2) return "right";
+  if (button === 1) return "middle";
+  return null;
+}
+
+export function bindGameplayInput(canvas, engine) {
+  if (canvas.tabIndex < 0) canvas.tabIndex = 0;
+  const pos = event => {
+    const rect = canvas.getBoundingClientRect();
+    return [event.clientX - rect.left, event.clientY - rect.top];
+  };
+  const send = ev => { try { engine.pushInput(ev); } catch {} };
+  canvas.addEventListener("pointermove", event => {
+    const [x, y] = pos(event);
+    send({ type: "pointer_move", x, y });
+  });
+  canvas.addEventListener("pointerdown", event => {
+    canvas.focus({ preventScroll: true });
+    const button = mapDomMouseButton(event.button);
+    if (!button) return;
+    const [x, y] = pos(event);
+    send({ type: "pointer_down", button, x, y });
+  });
+  canvas.addEventListener("pointerup", event => {
+    const button = mapDomMouseButton(event.button);
+    if (!button) return;
+    const [x, y] = pos(event);
+    send({ type: "pointer_up", button, x, y });
+  });
+  canvas.addEventListener("pointerleave", () => send({ type: "pointer_leave" }));
+  canvas.addEventListener("wheel", event => {
+    const scale = event.deltaMode === 1 ? 16 : 1;
+    send({ type: "wheel", dx: event.deltaX * scale, dy: event.deltaY * scale });
+  }, { passive: true });
+  window.addEventListener("keydown", event => {
+    const batch = [];
+    const key = mapDomKeyCode(event.code);
+    if (key) batch.push({ type: "key_down", key });
+    if (event.key && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      batch.push({ type: "text_input", text: event.key });
+    }
+    if (batch.length) send(batch);
+  });
+  window.addEventListener("keyup", event => {
+    const key = mapDomKeyCode(event.code);
+    if (key) send({ type: "key_up", key });
+  });
+  window.addEventListener("blur", () => send({ type: "focus_lost" }));
 }

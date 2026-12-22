@@ -11,13 +11,15 @@
 <canvas aria-label="游戏视口"></canvas>
 <div id="status" role="status">加载场景…</div>
 <script type="module">
-import { createEngine, orbitControls } from "./engine.js";
+import { createEngine, orbitControls, bindGameplayInput } from "./engine.js";
 const status = document.querySelector("#status");
 try {
   const canvas = document.querySelector("canvas");
   const engine = await createEngine(canvas, "./runtime.js", (message, error) => {
     status.textContent = message; status.style.color = error ? "#ffb4ac" : "#d6dde8";
   });
+  window.__falxEngine = engine;
+  bindGameplayInput(canvas, engine);
   orbitControls(canvas, engine);
   await engine.load(new URL("./", location.href).href, "boot.json");
   const timer = setInterval(() => {

@@ -27,6 +27,21 @@ pub fn stream_package(
     stop: &AtomicBool,
     tx: mpsc::SyncSender<StreamMessage>,
 ) -> Result<()> {
+    let (_req_tx, req_rx) = mpsc::channel();
+    stream_package_with_requests(scene, Vec::new(), loader, stop, Some(req_rx), tx)
+}
+
+/// Streams `scene`'s dependency closure plus `extra_roots` (such as project-default scripts,
+/// UI layouts, and fonts), emits `StreamMessage::Settled`, and optionally remains alive to
+/// serve runtime `load_scene` UIDs sent over `req_rx` until disconnected or `stop` is set.
+pub fn stream_package_with_requests(
+    scene: SceneAsset,
+    extra_roots: Vec<AssetUid>,
+    loader: MultiMountLoader,
+    stop: &AtomicBool,
+    req_rx: Option<mpsc::Receiver<AssetUid>>,
+    tx: mpsc::SyncSender<StreamMessage>,
+) -> Result<()> {
     let policy = LoadAllAsyncPolicy::default();
     let readers = WorkerPool::start("AssetIO", policy.max_in_flight, move |(generation, uid)| {
         crate::profile_scope!(crate::profiler::MODULE_CPU, "AssetIO::LoadSingle");
@@ -34,15 +49,43 @@ pub fn stream_package(
     })?;
     let mut stream = AsyncAssetStreamer::new(policy);
     stream.enqueue_dependencies(&CookedAsset::Scene(scene));
-    let mut pending = 0;
+    for uid in extra_roots {
+        if !uid.is_nil() {
+            stream.enqueue(uid, None);
+        }
+    }
+    let mut pending = 0usize;
+    let mut initial_settled = false;
     while !stop.load(Ordering::Acquire) {
+        if let Some(rx) = &req_rx {
+            while let Ok(uid) = rx.try_recv() {
+                if !uid.is_nil() {
+                    stream.enqueue(uid, Some(super::uid::ResourceKind::Scene));
+                }
+            }
+        }
         for task in stream.next_batch() {
             readers.submit(task)?;
             pending += 1;
         }
         if pending == 0 {
-            let _ = tx.send(StreamMessage::Settled);
-            break;
+            if !initial_settled {
+                initial_settled = true;
+                let _ = tx.send(StreamMessage::Settled);
+            }
+            let Some(rx) = &req_rx else {
+                break;
+            };
+            match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                Ok(uid) => {
+                    if !uid.is_nil() {
+                        stream.enqueue(uid, Some(super::uid::ResourceKind::Scene));
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         }
         let (generation, uid, result) = readers
             .ready

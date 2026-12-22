@@ -291,6 +291,10 @@ impl Application {
             .and_then(PlaySession::take_scene_stream_request)
     }
 
+    pub fn take_ui_passes(&mut self) -> Vec<UiPass> {
+        std::mem::take(&mut self.pending_ui_passes)
+    }
+
     /// Starts a new Play simulation session on `config.world_id` (e.g. `WorldId(1)` for standalone
     /// players or `WORLD_PLAY` for isolated Editor PIE).
     pub fn start_play_session(

@@ -232,6 +232,10 @@ impl PlaySession {
         matches!(self.status, PlayStatus::Paused)
     }
 
+    pub fn has_game_mode(&self) -> bool {
+        self.host.is_some() || self.pending_game_mode_uid.is_some()
+    }
+
     pub fn fault_message(&self) -> Option<&str> {
         match &self.status {
             PlayStatus::Faulted(msg) => Some(msg.as_str()),
