@@ -24,6 +24,8 @@ pub mod rhi;
 pub mod rig;
 #[path = "scene/scene.rs"]
 pub mod scene;
+#[path = "ui/ui.rs"]
+pub mod ui;
 #[cfg(all(
     feature = "wgpu-backend",
     any(windows, target_os = "android", target_arch = "wasm32")

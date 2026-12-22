@@ -45,16 +45,26 @@ pub enum UiVal {
     Percent(f32),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiRectDef {
-    #[serde(default)]
+    #[serde(default = "default_zero_val")]
     pub left: UiVal,
-    #[serde(default)]
+    #[serde(default = "default_zero_val")]
     pub right: UiVal,
-    #[serde(default)]
+    #[serde(default = "default_zero_val")]
     pub top: UiVal,
-    #[serde(default)]
+    #[serde(default = "default_zero_val")]
     pub bottom: UiVal,
+}
+
+fn default_zero_val() -> UiVal {
+    UiVal::Px(0.0)
+}
+
+impl Default for UiRectDef {
+    fn default() -> Self {
+        Self::px(0.0)
+    }
 }
 
 impl UiRectDef {
