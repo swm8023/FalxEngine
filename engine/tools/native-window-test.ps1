@@ -98,8 +98,11 @@ function Wait-FalxPresentedSize {
     $until = [DateTime]::UtcNow.AddSeconds(8)
     do {
         if ($process.HasExited) { return }
-        $frames = [regex]::Matches([FalxWindowTest]::Log(), "$backend presented \d+x\d+")
-        if (@($frames | ForEach-Object { $_.Value } | Select-Object -Unique).Count -ge $Count) { return }
+        $log = [FalxWindowTest]::Log()
+        $frames = [regex]::Matches($log, "$backend presented \d+x\d+")
+        $warm = [regex]::Matches($log, 'PBR required PSOs warmed: (true|false)')
+        $ready = !$Pbr -or ($warm.Count -gt 0 -and $warm[$warm.Count - 1].Groups[1].Value -eq 'true')
+        if ($ready -and @($frames | ForEach-Object { $_.Value } | Select-Object -Unique).Count -ge $Count) { return }
         Start-Sleep -Milliseconds 50
     } while ([DateTime]::UtcNow -lt $until)
     throw "Timed out waiting for $backend presentation at $Count size(s): $([FalxWindowTest]::Log())"
@@ -119,6 +122,14 @@ try {
     } until ($window -ne [IntPtr]::Zero -or [DateTime]::UtcNow -gt $deadline)
     if ($window -eq [IntPtr]::Zero) { throw "The $backend player did not create a native window" }
     Wait-FalxPresentedSize 1
+    if ($process.HasExited) {
+        $process.WaitForExit()
+        $earlyLog = [FalxWindowTest]::Log()
+        if ($earlyLog -match '0x887A0022') {
+            return Run-OffscreenFallback "DXGI_ERROR_NOT_CURRENTLY_AVAILABLE in non-interactive/RDP session"
+        }
+        throw "$backend player exited before resize (exit code $($process.ExitCode)): $earlyLog"
+    }
     if (![FalxWindowTest]::MoveWindow($window, 30, 30, 720, 520, $true)) { throw "Could not resize $backend window" }
     Wait-FalxPresentedSize 2
     Start-Sleep -Milliseconds 150

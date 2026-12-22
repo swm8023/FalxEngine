@@ -152,6 +152,9 @@ test("GLB layered material variants render and survive extraction, editing and r
         document.querySelector("#me-slot-mat option:checked")?.textContent?.includes(name) &&
         document.querySelector("#viewport")?.dataset.assetsSettled === "true", [id, material]);
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      // A progressive frame may have all assets and still omit the material's
+      // Forward draws. Sample pixels only after the newly selected PSOs are ready.
+      await page.waitForFunction(() => document.querySelector("#viewport").dataset.psoWarm === "true");
       const png = await el("#viewport").screenshot({ path: resolve(root, material + ".png") });
       return await page.evaluate(async data => {
         const img = new Image();

@@ -135,7 +135,7 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
   let lastBounds = "";
   let raf = 0;
   let rendering = false;
-  const nativeStream: NonNullable<RuntimeHandle["nativeStream"]> = {
+  const assetStream: RuntimeHandle["assetStream"] = {
     open: async (rescan) => {
       const { value } = await request("open", [rescan]);
       snapshot = undefined;
@@ -169,13 +169,14 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
       void request("frame", [bounds[2], bounds[3], aspect, ids, sample]).then(({ value, bytes }) => {
         if (disposed) return;
         canvas.dataset.frames = String(value.frames);
+        const warmed = String(value.psoWarm);
+        if (canvas.dataset.psoWarm !== warmed) canvas.dataset.psoWarm = warmed;
         const progress = value.progress;
-        if (progress.warning) log(progress.warning);
         const key = [progress.loaded, progress.failed, progress.loading, progress.queued].join("/");
-        if (key !== lastProgress) {
+        if (key !== lastProgress || progress.warning) {
           lastProgress = key;
           snapshot = undefined;
-          nativeStream.report?.(progress);
+          assetStream.report?.(progress);
         }
         geometry.clear();
         geometryAspect = aspect;
@@ -200,7 +201,7 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
   const attached = (await request("attached")).value;
   return {
     decoder, exports, state, platform: "pc", projectId: hello.project, attached,
-    nativeStream,
+    assetStream,
     pick: async (x, y, aspect) => (await request("editor_pick", [x, y, aspect])).value,
     call: invoke,
     input: (data) => { input = typeof data === "string" ? encoder.encode(data) : data; },

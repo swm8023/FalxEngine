@@ -19,7 +19,7 @@ use crate::fileloader::{
 use crate::foundation::{Error, Result};
 use crate::render::scene_draw::{DRAW_INSTANCE_VERTEX_LAYOUT, PassTag};
 use crate::rhi::{gfx, gpu};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Index;
 
 #[derive(Clone, Copy, Debug)]
@@ -593,6 +593,8 @@ type RasterKey = (
 pub struct PipelineCache {
     pub(crate) tiles: Option<super::tiles::TileProgram>,
     pipelines: HashMap<PipelineKey, Pipeline>,
+    pending_forward: HashSet<PipelineKey>,
+    background: bool,
     layout_ids: HashMap<Vec<usize>, u16>,
     next_layout_id: u16,
     program_ids: HashMap<(u16, usize), u16>,
@@ -609,6 +611,8 @@ impl PipelineCache {
     pub fn clear(&mut self) {
         self.tiles = None;
         self.pipelines.clear();
+        self.pending_forward.clear();
+        self.background = false;
         self.layout_ids.clear();
         self.next_layout_id = 0;
         self.program_ids.clear();
@@ -646,7 +650,8 @@ impl PipelineCache {
         shaders: PbrShaders<'_>,
         keys: impl IntoIterator<Item = PipelineKey>,
         empty_layout: &gpu::BindGroupLayout,
-    ) -> Result<()> {
+        background: bool,
+    ) -> Result<bool> {
         // Creation order assigns PSO sort IDs. HashSet iteration can otherwise
         // reorder equal-depth draws when a new shader variant is introduced.
         let mut missing: Vec<_> = keys
@@ -654,10 +659,52 @@ impl PipelineCache {
             .filter(|key| !self.pipelines.contains_key(key))
             .collect();
         missing.sort_unstable();
+        missing.dedup();
+        self.pending_forward.clear();
+        self.background = background;
+        let mut ready = true;
         for key in missing {
-            self.get_or_create(device, shaders, key, empty_layout)?;
+            if let Some(built) = self.build_pipeline(device, shaders, key, empty_layout, background)? {
+                self.pipelines.insert(key, built);
+            } else if shaders.library.variants[key.variant].role == "forward_opaque" {
+                self.pending_forward.insert(key);
+            } else {
+                ready = false;
+            }
         }
-        Ok(())
+        Ok(ready)
+    }
+
+    pub(crate) fn pending_forward(&self, key: &PipelineKey) -> bool {
+        self.pending_forward.contains(key)
+    }
+
+    pub(crate) fn all_draws_ready(&self) -> bool {
+        self.pending_forward.is_empty()
+    }
+
+    /// Forward lists can omit individual draws. A depth, shadow or fullscreen
+    /// dependency must be ready before scheduling the corresponding render graph.
+    pub(crate) fn prepare_draw(
+        &mut self,
+        device: &dyn gpu::Device,
+        shaders: PbrShaders<'_>,
+        key: PipelineKey,
+        empty_layout: &gpu::BindGroupLayout,
+    ) -> Result<Option<&Pipeline>> {
+        if self.pending_forward(&key) {
+            return Ok(None);
+        }
+        if !self.contains_key(&key) && self.background
+            && shaders.library.variants.get(key.variant).is_some_and(|v| v.role == "forward_opaque")
+        {
+            let Some(pipe) = self.build_pipeline(device, shaders, key, empty_layout, true)? else {
+                self.pending_forward.insert(key);
+                return Ok(None);
+            };
+            self.pipelines.insert(key, pipe);
+        }
+        self.get_or_create(device, shaders, key, empty_layout).map(Some)
     }
 
     /// Looks up `key` or compiles and caches the `Pipeline` on demand (enabling `PassTag::Custom`
@@ -670,7 +717,8 @@ impl PipelineCache {
         empty_layout: &gpu::BindGroupLayout,
     ) -> Result<&Pipeline> {
         if !self.pipelines.contains_key(&key) {
-            let built = self.build_pipeline(device, shaders, key, empty_layout)?;
+            let built = self.build_pipeline(device, shaders, key, empty_layout, false)?
+                .ok_or_else(|| Error("synchronous graphics pipeline was not created".into()))?;
             self.pipelines.insert(key, built);
         }
         Ok(&self.pipelines[&key])
@@ -682,7 +730,8 @@ impl PipelineCache {
         shaders: PbrShaders<'_>,
         key: PipelineKey,
         empty_layout: &gpu::BindGroupLayout,
-    ) -> Result<Pipeline> {
+        background: bool,
+    ) -> Result<Option<Pipeline>> {
         let variant = shaders
             .library
             .variants
@@ -865,7 +914,7 @@ impl PipelineCache {
             _ => gfx::CullMode::None,
         });
 
-        let raw = device.graphics_pipeline(&gpu::GraphicsPipelineDesc {
+        let desc = gpu::GraphicsPipelineDesc {
             label: &variant.pass,
             vertex: vertex.as_gpu(),
             fragment: fragment.as_ref().map(StageProgram::as_gpu),
@@ -876,8 +925,8 @@ impl PipelineCache {
             topology: gfx::Topology::TriangleList,
             cull,
             samples: key.samples.max(1),
-        })?;
-
+        };
+        // Reserve sort IDs in key order, independent of worker completion order.
         let layout_sig: Vec<usize> = layouts.iter().map(gpu::BindGroupLayout::resource_key).collect();
         let pipeline_layout_id = *self.layout_ids.entry(layout_sig).or_insert_with(|| {
             self.next_layout_id = self.next_layout_id.saturating_add(1);
@@ -919,7 +968,13 @@ impl PipelineCache {
             | (u32::from(shader_program_id & 0x1f) << 4)
             | u32::from(raster_id & 0x0f);
 
-        Ok(Pipeline {
+        let raw = if background {
+            let Some(raw) = device.prepare_graphics_pipeline(&desc)? else { return Ok(None) };
+            raw
+        } else {
+            device.graphics_pipeline(&desc)?
+        };
+        Ok(Some(Pipeline {
             raw,
             layouts,
             group_bindings,
@@ -932,7 +987,7 @@ impl PipelineCache {
             pipeline_layout_id,
             shader_program_id,
             pso_sort_id,
-        })
+        }))
     }
 }
 

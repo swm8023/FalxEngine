@@ -1,0 +1,296 @@
+//! Queue, invalidation and dependency discovery are identical on Windows and
+//! Wasm. Only the transport knows about worker threads or browser promises.
+use super::session::{editor_apply_cooked_asset, editor_cache_texture_variant, resource_kind};
+use falx_runtime::{
+    application::browser as rt,
+    fileloader::{
+        streamer::{AssetLoadState, AsyncAssetStreamer, LoadAllAsyncPolicy},
+        uid::{AssetUid, ResourceKind},
+    },
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+type Key = (AssetUid, String);
+
+#[derive(Default)]
+struct Preview {
+    replies: Vec<u64>,
+    retain: bool,
+}
+
+pub struct EditorStream {
+    platform: &'static str,
+    stream: AsyncAssetStreamer,
+    previews: HashMap<Key, Preview>,
+    // A reimport replaces a single ticket without invalidating unrelated reads.
+    tickets: HashMap<Key, u32>,
+    serial: u32,
+    reads: Vec<(u32, Key)>,
+    replies: Vec<(u64, Option<String>)>,
+    pub warning: Option<String>,
+    #[cfg(target_arch = "wasm32")]
+    cancelled: Vec<u32>,
+}
+
+impl EditorStream {
+    pub fn new(platform: &'static str, max_in_flight: usize) -> Self {
+        Self {
+            platform,
+            stream: AsyncAssetStreamer::new(LoadAllAsyncPolicy { max_in_flight }),
+            previews: HashMap::new(),
+            tickets: HashMap::new(),
+            serial: 0,
+            warning: None,
+            reads: vec![],
+            replies: vec![],
+            #[cfg(target_arch = "wasm32")]
+            cancelled: vec![],
+        }
+    }
+
+    pub fn status(&mut self) -> Value {
+        let p = self.stream.progress();
+        json!({"queued": p.queued, "loading": p.loading, "loaded": p.loaded, "failed": p.failed,
+               "settled": p.is_settled(), "warning": self.warning.take()})
+    }
+
+    fn start_read(&mut self, key: Key) {
+        if self.tickets.contains_key(&key) {
+            return;
+        }
+        self.serial = self.serial.wrapping_add(1);
+        self.tickets.insert(key.clone(), self.serial);
+        self.reads.push((self.serial, key));
+    }
+
+    pub fn take_reads(&mut self) -> Vec<(u32, Key)> {
+        for (_, uid) in self.stream.next_batch() {
+            self.start_read((uid, self.platform.into()));
+        }
+        std::mem::take(&mut self.reads)
+    }
+
+    pub fn take_replies(&mut self) -> Vec<(u64, Option<String>)> {
+        std::mem::take(&mut self.replies)
+    }
+
+    fn cancel(&mut self, uid: Option<AssetUid>) {
+        let matches = |key: &Key| uid.is_none_or(|id| id == key.0);
+        self.tickets.retain(|key, _ticket| {
+            let keep = !matches(key);
+            #[cfg(target_arch = "wasm32")]
+            if !keep {
+                self.cancelled.push(*_ticket);
+            }
+            keep
+        });
+        self.reads.retain(|(_, key)| !matches(key));
+        self.previews.retain(|key, wait| {
+            if !matches(key) {
+                return true;
+            }
+            for id in wait.replies.drain(..) {
+                self.replies.push((id, Some("资源已失效".into())));
+            }
+            false
+        });
+        if let Some(uid) = uid {
+            self.stream.forget(uid);
+        } else {
+            self.stream.reset();
+            self.warning = None;
+        }
+    }
+
+    pub fn sync(&mut self, reset: bool, changed: &[AssetUid]) -> Result<(), String> {
+        if reset {
+            self.cancel(None);
+        }
+        for &uid in changed {
+            self.cancel(Some(uid));
+            // Model imports may invalidate thousands of clips. Fetch clips only on demand.
+            if let Some(kind @ (ResourceKind::Texture | ResourceKind::Mesh | ResourceKind::Ibl)) =
+                resource_kind(uid)
+            {
+                self.stream.enqueue(uid, Some(kind));
+            }
+        }
+        self.enqueue_output()
+    }
+
+    fn enqueue_output(&mut self) -> Result<(), String> {
+        let deps = rt::with(|s| serde_json::from_slice::<Vec<AssetUid>>(&s.output))
+            .map_err(|e| e.to_string())?;
+        for uid in deps {
+            self.stream.enqueue(uid, resource_kind(uid));
+        }
+        Ok(())
+    }
+
+    pub fn preview(
+        &mut self,
+        id: u64,
+        uid: AssetUid,
+        platform: String,
+        retain: bool,
+    ) -> Result<(), String> {
+        let kind = resource_kind(uid).ok_or("资源不存在")?;
+        if !matches!(platform.as_str(), "pc" | "web" | "android")
+            || ((retain || platform != self.platform) && kind != ResourceKind::Texture)
+            || matches!(kind, ResourceKind::ShaderLibrary | ResourceKind::Scene)
+        {
+            return Err("预览资源类型或平台错误".into());
+        }
+        let key = (uid, platform);
+        let resident = matches!(self.stream.state(uid), AssetLoadState::Loaded);
+        if key.1 == self.platform && !resident {
+            self.stream.enqueue(uid, Some(kind));
+            self.stream.promote(uid);
+        } else if key.1 == self.platform && !retain {
+            self.replies.push((id, None));
+            return Ok(());
+        } else {
+            // Resident textures may have released their CPU mips after upload.
+            self.start_read(key.clone());
+        }
+        let wait = self.previews.entry(key).or_default();
+        wait.retain |= retain;
+        wait.replies.push(id);
+        Ok(())
+    }
+
+    pub fn finish(&mut self, key: Key, ticket: u32, bytes: Result<Vec<u8>, String>) {
+        if self.tickets.get(&key) != Some(&ticket) {
+            return;
+        }
+        self.tickets.remove(&key);
+        let wait = self.previews.remove(&key).unwrap_or_default();
+        let install =
+            key.1 == self.platform && !matches!(self.stream.state(key.0), AssetLoadState::Loaded);
+        let result = bytes.and_then(|bytes| {
+            let uid = key.0.to_canonical();
+            if wait.retain && editor_cache_texture_variant(uid.clone(), key.1, &bytes) < 0 {
+                return Err(rt::with(|s| s.error.clone()));
+            }
+            if install {
+                rt::with(|s| {
+                    s.input_len = bytes.len();
+                    s.input = bytes;
+                });
+                if editor_apply_cooked_asset(uid) < 0 {
+                    return Err(rt::with(|s| s.error.clone()));
+                }
+                self.enqueue_output()?;
+            }
+            Ok(())
+        });
+        if install {
+            if let Err(e) = &result {
+                self.warning = Some(format!("{} · {e}", key.0));
+                self.stream.fail(self.stream.generation(), key.0, e.clone());
+            } else {
+                self.stream.mark_loaded(key.0);
+            }
+        }
+        let error = result.err();
+        for id in wait.replies {
+            self.replies.push((id, error.clone()));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use super::*;
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    pub struct WebEditorStream(EditorStream);
+
+    impl WebEditorStream {
+        fn dispatch(&mut self) -> String {
+            let reads = self.0.take_reads();
+            let progress = self.0.status();
+            let replies = self.0.take_replies();
+            let cancelled = std::mem::take(&mut self.0.cancelled);
+            json!({ "reads": reads, "progress": progress, "replies": replies, "cancelled": cancelled }).to_string()
+        }
+    }
+
+    #[wasm_bindgen]
+    impl WebEditorStream {
+        #[wasm_bindgen(constructor)]
+        pub fn new() -> Self {
+            Self(EditorStream::new("web", 24))
+        }
+
+        pub fn sync(&mut self, reset: bool, changed: Vec<String>) -> Result<String, String> {
+            let uids = changed
+                .iter()
+                .map(|uid| AssetUid::parse(uid).map_err(|e| e.0))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.0.sync(reset, &uids)?;
+            Ok(self.dispatch())
+        }
+
+        pub fn preview(
+            &mut self,
+            id: u32,
+            uid: String,
+            platform: String,
+            retain: bool,
+        ) -> Result<String, String> {
+            self.0.preview(
+                id.into(),
+                AssetUid::parse(&uid).map_err(|e| e.0)?,
+                platform,
+                retain,
+            )?;
+            Ok(self.dispatch())
+        }
+
+        pub fn finish(&mut self, ticket: u32, error: Option<String>) -> String {
+            let key = self
+                .0
+                .tickets
+                .iter()
+                .find_map(|(key, &id)| (ticket == id).then(|| key.clone()));
+            if let Some(key) = key {
+                self.0.finish(
+                    key,
+                    ticket,
+                    match error {
+                        Some(err) => Err(err),
+                        None => Ok(rt::take_input()),
+                    },
+                );
+            }
+            self.dispatch()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_result_cannot_replace_a_reimported_asset() {
+        let uid = AssetUid::deterministic("test", "texture");
+        let mut s = EditorStream::new("pc", 1);
+        s.stream.enqueue(uid, Some(ResourceKind::Texture));
+        let (old, key) = s.take_reads().pop().unwrap();
+        s.previews.entry(key.clone()).or_default().replies.push(17);
+        s.cancel(Some(uid));
+        assert_eq!(s.take_replies()[0].0, 17);
+        s.stream.enqueue(uid, Some(ResourceKind::Texture));
+        let (new, _) = s.take_reads().pop().unwrap();
+        s.finish(key.clone(), old, Err("stale".into()));
+        assert_eq!(s.stream.progress().loading, 1);
+        assert!(s.warning.is_none());
+        s.finish(key, new, Err("failed".into()));
+        assert_eq!(s.stream.progress().failed, 1);
+        assert!(s.stream.progress().is_settled());
+    }
+}

@@ -2,6 +2,8 @@ use std::fmt;
 pub mod binary;
 pub mod log;
 pub mod math;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod worker_pool;
 
 pub use math::{CameraPose, Transform};
 

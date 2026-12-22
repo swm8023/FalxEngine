@@ -12,6 +12,7 @@ use crate::fileloader::{
 use crate::filesystem::HttpFileSystem;
 use crate::foundation::{Error, Result, WorldId};
 use crate::render::{
+    features::{PipelineCache, ShaderIndex},
     pbr::{PbrRenderer, PbrShaders},
 };
 #[cfg(target_arch = "wasm32")]
@@ -80,6 +81,7 @@ pub struct BrowserState {
     device: Option<WgpuDevice>,
     pbr: PbrRenderer,
     pbr_shaders: ShaderLibrary,
+    replacement: Option<Box<(ShaderLibrary, ShaderIndex, PipelineCache)>>,
     pub frames: u32,
     #[cfg(feature = "profiler")]
     last_scene_tick_ms: Option<f64>,
@@ -103,6 +105,7 @@ impl Default for BrowserState {
             device: None,
             pbr,
             pbr_shaders: ShaderLibrary::default(),
+            replacement: None,
             frames: 0,
             #[cfg(feature = "profiler")]
             last_scene_tick_ms: None,
@@ -141,8 +144,13 @@ pub unsafe fn install_native_library(library: ShaderLibrary) {
 
 impl BrowserState {
     fn set_shaders(&mut self, shaders: ShaderLibrary) {
-        self.pbr_shaders = shaders;
-        self.pbr.reset_shaders();
+        if self.frames == 0 {
+            self.pbr_shaders = shaders;
+            self.pbr.reset_shaders();
+        } else {
+            let index = ShaderIndex::build(&shaders);
+            self.replacement = Some(Box::new((shaders, index, PipelineCache::new())));
+        }
     }
 
     /// Check the program before replacing the working static preview world.
@@ -565,6 +573,20 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
         #[cfg(feature = "profiler")]
         let mut drawn = false;
         if !frame.pbr_passes.is_empty() {
+            if let Some(candidate) = s.replacement.as_deref_mut() {
+                let (library, index, pipelines) = candidate;
+                match s.pbr.prepare_replacement(device, render_shaders(library), &frame, index, pipelines) {
+                    Ok(true) => {
+                        s.pbr_shaders = s.replacement.take().unwrap().0;
+                        s.pbr.reset_shaders();
+                    }
+                    Ok(false) => {} // The active library continues drawing below.
+                    Err(e) => {
+                        s.replacement = None;
+                        crate::foundation::log::warn!(target: "falx::render", "shader replacement rejected: {e}");
+                    }
+                }
+            }
             let shaders = render_shaders(&s.pbr_shaders);
             if s.pbr.draw(device, shaders, &frame)? {
                 s.frames = s.frames.saturating_add(1);

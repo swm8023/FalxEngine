@@ -225,6 +225,11 @@ impl LocalFileSystem {
             root: root.as_ref().canonicalize()?,
         })
     }
+    pub fn open_read_only(&self, path: &str) -> Result<FileSlice> {
+        let file = std::fs::File::open(self.path(path)?)?;
+        let length = file.metadata()?.len();
+        FileSlice::new(path, file, 0, length)
+    }
     fn path(&self, path: &str) -> Result<std::path::PathBuf> {
         validate_path(path)?;
         let resolved = self.root.join(path).canonicalize()?;
@@ -233,22 +238,104 @@ impl LocalFileSystem {
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
-impl FileSystem for LocalFileSystem {
+fn local_metadata(meta: std::fs::Metadata) -> Result<Metadata> {
+    let changed = meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| Error(e.to_string()))?
+        .as_nanos();
+    Ok(Metadata {
+        length: meta.len(),
+        version: format!("{}-{changed}", meta.len()),
+        writable: !meta.permissions().readonly(),
+    })
+}
+
+/// A single open package, possibly a stored entry inside a larger file (APK).
+/// Keep index and payload reads on the same handle for the life of the mount.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct FileSlice {
+    path: String,
+    file: std::fs::File,
+    start: u64,
+    length: u64,
+    #[cfg(not(unix))]
+    cursor: Mutex<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FileSlice {
+    pub fn new(path: &str, file: std::fs::File, start: u64, length: u64) -> Result<Self> {
+        validate_path(path)?;
+        let size = file.metadata()?.len();
+        ensure(
+            start.checked_add(length).is_some_and(|end| end <= size),
+            "slice outside file",
+        )?;
+        Ok(Self {
+            path: path.into(),
+            file,
+            start,
+            length,
+            #[cfg(not(unix))]
+            cursor: Mutex::new(()),
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FileSystem for FileSlice {
     fn metadata<'a>(&'a self, path: &'a str) -> IoFuture<'a, Metadata> {
         Box::pin(async move {
-            let path = self.path(path)?;
-            let meta = std::fs::metadata(&path)?;
-            let changed = meta
-                .modified()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|e| Error(e.to_string()))?
-                .as_nanos();
-            Ok(Metadata {
-                length: meta.len(),
-                version: format!("{}-{changed}", meta.len()),
-                writable: !meta.permissions().readonly(),
-            })
+            ensure(path == self.path, "unknown file slice")?;
+            let mut meta = local_metadata(self.file.metadata()?)?;
+            meta.length = self.length;
+            meta.writable = false;
+            Ok(meta)
         })
+    }
+    fn read_range<'a>(&'a self, path: &'a str, offset: u64, length: u32) -> IoFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            ensure(path == self.path, "unknown file slice")?;
+            ensure(
+                offset
+                    .checked_add(length as u64)
+                    .is_some_and(|end| end <= self.length),
+                "read range outside file slice",
+            )?;
+            let mut bytes = vec![0; length as usize];
+            let position = self.start + offset;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                self.file.read_exact_at(&mut bytes, position)?;
+            }
+            #[cfg(not(unix))]
+            {
+                // The file cursor is shared. Release it before hashing or decoding.
+                use std::io::{Read, Seek, SeekFrom};
+                let _guard = self.cursor.lock().unwrap();
+                let mut file = &self.file;
+                file.seek(SeekFrom::Start(position))?;
+                file.read_exact(&mut bytes)?;
+            }
+            Ok(bytes)
+        })
+    }
+    fn write<'a>(
+        &'a self,
+        _path: &'a str,
+        _bytes: &'a [u8],
+        _expected: Option<&'a str>,
+    ) -> IoFuture<'a, ()> {
+        Box::pin(async { Err(Error("file slice is read-only".into())) })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FileSystem for LocalFileSystem {
+    fn metadata<'a>(&'a self, path: &'a str) -> IoFuture<'a, Metadata> {
+        Box::pin(async move { local_metadata(std::fs::metadata(self.path(path)?)?) })
     }
     fn read_range<'a>(&'a self, path: &'a str, offset: u64, length: u32) -> IoFuture<'a, Vec<u8>> {
         Box::pin(async move {
@@ -477,6 +564,39 @@ mod tests {
             b"different"
         );
         std::fs::remove_file(root.join("sample.bin")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn mounted_file_ranges_are_relative_bounded_and_stable_across_threads() {
+        let root = std::env::temp_dir().join(format!("falx-mount-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("test.apk");
+        std::fs::write(&path, b"headabcdefghTAIL").unwrap();
+        let open = || std::fs::File::open(&path).unwrap();
+        assert!(FileSlice::new("game.fpak", open(), u64::MAX, 1).is_err());
+        assert!(FileSlice::new("game.fpak", open(), 4, 13).is_err());
+        let slice = FileSlice::new("game.fpak", open(), 4, 8).unwrap();
+        let meta = ready(slice.metadata("game.fpak")).unwrap();
+        assert_eq!(meta.length, 8);
+        assert!(!meta.writable);
+        assert!(ready(slice.read_range("other.fpak", 0, 1)).is_err());
+        assert!(ready(slice.read_range("game.fpak", 7, 2)).is_err());
+        assert!(ready(slice.read_range("game.fpak", u64::MAX, 1)).is_err());
+        assert!(ready(slice.write("game.fpak", b"x", None)).is_err());
+        std::thread::scope(|scope| {
+            for i in 0..6 {
+                let slice = &slice;
+                scope.spawn(move || {
+                    for _ in 0..32 {
+                        let bytes = ready(slice.read_range("game.fpak", i, 3)).unwrap();
+                        assert_eq!(bytes, &b"abcdefgh"[i as usize..i as usize + 3]);
+                    }
+                });
+            }
+        });
+        drop(slice);
+        std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
 

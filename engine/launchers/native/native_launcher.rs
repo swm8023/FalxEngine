@@ -170,9 +170,10 @@ mod windows_player {
         let (directory, pak_names) = discover_paks(path)?;
         let mut loader = MultiMountLoader::default();
         let mut first_scene_uid = None;
+        let fs = LocalFileSystem::new(&directory)?;
         for (idx, name) in pak_names.iter().enumerate() {
-            let fs = LocalFileSystem::new(&directory)?;
-            let mount = ready(PakMount::open(fs, name, PACKAGE_TARGET))?;
+            let file = fs.open_read_only(name)?;
+            let mount = ready(PakMount::open(file, name, PACKAGE_TARGET))?;
             for (uid, meta) in mount.entries() {
                 if meta.kind == ResourceKind::Scene && first_scene_uid.is_none() {
                     first_scene_uid = Some(*uid);
@@ -452,6 +453,7 @@ mod windows_player {
                 pbr.set_lighting_path(lighting_path);
                 log::info!(target: "falx::render", "Lighting path: {}", lighting_path.as_str());
                 let mut last_size = None;
+                let mut last_warm = None;
                 for frame in render_rx {
                     if rhi_stop.load(Ordering::Acquire) {
                         break;
@@ -482,12 +484,12 @@ mod windows_player {
                         let dimensions = (target.width, target.height);
                         if last_size != Some(dimensions) {
                             log::info!(target: "falx::render", "{BACKEND} presented {}x{}", dimensions.0, dimensions.1);
-                            log::info!(
-                                target: "falx::render",
-                                "PBR required PSOs warmed: {}",
-                                pbr.last_frame_prewarmed()
-                            );
                             last_size = Some(dimensions);
+                        }
+                        let warm = pbr.last_frame_prewarmed();
+                        if last_warm != Some(warm) {
+                            log::info!(target: "falx::render", "PBR required PSOs warmed: {warm}");
+                            last_warm = Some(warm);
                         }
                     }
                 }

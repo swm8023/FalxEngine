@@ -107,6 +107,11 @@ export function metadataBytes(metadata) {
   view.setUint32(12 + version.length, Number(metadata.writable), true);
   return bytes;
 }
+export async function readCooked(fs, path, signal) {
+  const bytes = await fs.readAll(path, signal);
+  return isZstdFrame(bytes) ? getSharedZstdPool().decode(bytes, signal) : bytes;
+}
+
 export function fileImports(memory, mounts) {
   let next = 1;
   const jobs = new Map(), decoder = new TextDecoder();
@@ -124,10 +129,7 @@ export function fileImports(memory, mounts) {
         if (op === 0) return metadataBytes(await fs.metadata(path, controller.signal));
         if (op === 1) return fs.readRange(path, offset, length, controller.signal);
         if (op === 2) { await fs.write(path, data, version || null, controller.signal); return new Uint8Array(); }
-        if (op === 3) {
-          const bytes = await fs.readAll(path, controller.signal);
-          return isZstdFrame(bytes) ? getSharedZstdPool().decode(bytes, controller.signal) : bytes;
-        }
+        if (op === 3) return readCooked(fs, path, controller.signal);
         throw new Error("文件操作不支持");
       }).then(bytes => {
         if (jobs.has(id)) { job.bytes = bytes; job.status = bytes.length; }

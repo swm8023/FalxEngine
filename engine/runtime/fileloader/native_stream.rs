@@ -6,58 +6,15 @@ use super::{
     streamer::{AsyncAssetStreamer, LoadAllAsyncPolicy},
     uid::AssetUid,
 };
+use crate::foundation::worker_pool::WorkerPool;
 use crate::{
     filesystem::ready,
     foundation::{Error, Result, log},
 };
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc,
 };
-
-/// The stream limits outstanding requests. A bounded completion channel also
-/// applies backpressure when a scene is replaced with old reads still running.
-pub struct AssetWorkers<J, T> {
-    jobs: mpsc::Sender<J>,
-    pub ready: mpsc::Receiver<T>,
-}
-
-impl<J: Send + 'static, T: Send + 'static> AssetWorkers<J, T> {
-    pub fn start(count: usize, load: impl Fn(J) -> T + Send + Sync + 'static) -> Result<Self> {
-        let count = count.max(1);
-        let (jobs, requests) = mpsc::channel();
-        let requests = Arc::new(Mutex::new(requests));
-        let (tx, ready) = mpsc::sync_channel(count);
-        let load = Arc::new(load);
-        for i in 0..count {
-            let (rx, tx, load) = (requests.clone(), tx.clone(), load.clone());
-            thread::Builder::new()
-                .name(format!("AssetIO-{i}"))
-                .spawn(move || {
-                    crate::profile_thread!("AssetIO");
-                    loop {
-                        let job = rx.lock().unwrap().recv();
-                        let Ok(job) = job else { break };
-                        crate::profile_scope!(crate::profiler::MODULE_CPU, "AssetIO::LoadSingle");
-                        if tx.send(load(job)).is_err() {
-                            break;
-                        }
-                    }
-                })?;
-        }
-        Ok(Self { jobs, ready })
-    }
-
-    pub fn submit(&self, job: J) -> Result<()> {
-        self.jobs
-            .send(job)
-            .map_err(|_| Error("asset workers stopped".into()))
-    }
-}
 
 pub enum StreamMessage {
     Asset(AssetUid, Box<CookedAsset>),
@@ -71,7 +28,8 @@ pub fn stream_package(
     tx: mpsc::SyncSender<StreamMessage>,
 ) -> Result<()> {
     let policy = LoadAllAsyncPolicy::default();
-    let readers = AssetWorkers::start(policy.max_in_flight, move |(generation, uid)| {
+    let readers = WorkerPool::start("AssetIO", policy.max_in_flight, move |(generation, uid)| {
+        crate::profile_scope!(crate::profiler::MODULE_CPU, "AssetIO::LoadSingle");
         (generation, uid, ready(loader.load_single(uid)))
     })?;
     let mut stream = AsyncAssetStreamer::new(policy);
@@ -110,11 +68,12 @@ pub fn stream_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     #[test]
     fn a_blocked_read_does_not_block_the_next_asset() {
         let (release, wait) = mpsc::channel::<()>();
         let wait = Mutex::new(wait);
-        let pool = AssetWorkers::start(2, move |id: u32| {
+        let pool = WorkerPool::start("AssetIO", 2, move |id: u32| {
             if id == 1 {
                 wait.lock().unwrap().recv().unwrap()
             }

@@ -216,9 +216,9 @@ fn execute(call: Call, stream: &mut Streaming) -> Result<Vec<u8>, String> {
             } else {
                 vec![]
             };
-            let frames = rt::with(|s| s.frames);
+            let (frames, warm) = rt::with(|s| (s.frames, s.pso_warm()));
             return Ok(packet(
-                json!({ "frames": frames, "geometry": geometry, "progress": stream.status() }),
+                json!({ "frames": frames, "psoWarm": warm, "geometry": geometry, "progress": stream.status() }),
                 &stats,
             ));
         }

@@ -45,8 +45,12 @@ impl Completion {
     }
 }
 
+#[path = "pipeline_jobs.rs"]
+mod pipeline_jobs;
+
 #[derive(Default)]
 pub(super) struct Cache {
+    jobs: pipeline_jobs::PipelineJobs,
     layouts: HashMap<Vec<gpu::BindingLayoutEntry>, gpu::BindGroupLayout>,
     pipeline_layouts: HashMap<Vec<wgpu::BindGroupLayout>, wgpu::PipelineLayout>,
     shaders: Vec<ShaderModule>,
@@ -327,7 +331,7 @@ impl GpuProfiler {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct StageKey {
     module: wgpu::ShaderModule,
     entry: String,
@@ -343,7 +347,7 @@ impl StageKey {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct GraphicsKey {
     vertex: StageKey,
     fragment: Option<StageKey>,
@@ -732,6 +736,208 @@ impl WgpuDevice {
     }
 }
 
+fn compile_graphics(
+    device: &wgpu::Device,
+    key: &GraphicsKey,
+    layout: &wgpu::PipelineLayout,
+    label: &str,
+) -> wgpu::RenderPipeline {
+    let attributes: Vec<Vec<_>> = key
+        .vertex_buffers
+        .iter()
+        .map(|(_, _, attributes)| {
+            attributes
+                .iter()
+                .map(|attr| wgpu::VertexAttribute {
+                    format: vertex_format(attr.format),
+                    offset: attr.offset,
+                    shader_location: attr.location,
+                })
+                .collect()
+        })
+        .collect();
+    let buffers: Vec<_> = key
+        .vertex_buffers
+        .iter()
+        .zip(&attributes)
+        .map(|((stride, step_mode, _), attributes)| {
+            Some(wgpu::VertexBufferLayout {
+                array_stride: *stride,
+                step_mode: vertex_step_mode(*step_mode),
+                attributes,
+            })
+        })
+        .collect();
+    let targets: Vec<_> = key
+        .colors
+        .iter()
+        .map(|color| {
+            Some(wgpu::ColorTargetState {
+                format: format(color.format),
+                blend: match color.blend {
+                    gfx::Blend::Replace => None,
+                    gfx::Blend::Alpha => Some(wgpu::BlendState::ALPHA_BLENDING),
+                    gfx::Blend::Additive => Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::OVER,
+                    }),
+                    gfx::Blend::AdditiveRgb => Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                },
+                write_mask: match color.blend {
+                    gfx::Blend::AdditiveRgb => wgpu::ColorWrites::COLOR,
+                    _ => wgpu::ColorWrites::ALL,
+                },
+            })
+        })
+        .collect();
+    let vertex_constants = key.vertex.options();
+    let fragment_constants = key
+        .fragment
+        .as_ref()
+        .map(StageKey::options)
+        .unwrap_or_default();
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &key.vertex.module,
+            entry_point: Some(&key.vertex.entry),
+            buffers: &buffers,
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &vertex_constants,
+                ..Default::default()
+            },
+        },
+        fragment: key.fragment.as_ref().map(|stage| wgpu::FragmentState {
+            module: &stage.module,
+            entry_point: Some(&stage.entry),
+            targets: &targets,
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &fragment_constants,
+                ..Default::default()
+            },
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: match key.topology {
+                gfx::Topology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
+                gfx::Topology::TriangleStrip => wgpu::PrimitiveTopology::TriangleStrip,
+            },
+            cull_mode: match key.cull {
+                gfx::CullMode::None => None,
+                gfx::CullMode::Back => Some(wgpu::Face::Back),
+                gfx::CullMode::Front => Some(wgpu::Face::Front),
+            },
+            ..Default::default()
+        },
+        depth_stencil: key.depth.map(|depth| wgpu::DepthStencilState {
+            format: format(depth.format),
+            depth_write_enabled: Some(depth.write),
+            depth_compare: Some(match depth.compare {
+                gfx::DepthCompare::Less => wgpu::CompareFunction::Less,
+                gfx::DepthCompare::LessEqual => wgpu::CompareFunction::LessEqual,
+                gfx::DepthCompare::Equal => wgpu::CompareFunction::Equal,
+                gfx::DepthCompare::Always => wgpu::CompareFunction::Always,
+            }),
+            stencil: Default::default(),
+            bias: wgpu::DepthBiasState {
+                constant: depth.bias.constant,
+                slope_scale: depth.bias.slope_scale,
+                clamp: depth.bias.clamp,
+            },
+        }),
+        multisample: wgpu::MultisampleState {
+            count: key.samples,
+            ..Default::default()
+        },
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+impl WgpuDevice {
+    fn request_graphics_pipeline(
+        &self,
+        desc: &gpu::GraphicsPipelineDesc<'_>,
+        background: bool,
+    ) -> Result<Option<gfx::GraphicsPipeline>> {
+        self.check()?;
+        let key = GraphicsKey {
+            vertex: self.stage(desc.vertex, desc.label, [0; 3])?,
+            fragment: desc
+                .fragment
+                .map(|stage| self.stage(stage, desc.label, [0; 3]))
+                .transpose()?,
+            layouts: self.layouts(desc.layout)?,
+            vertex_buffers: desc
+                .vertex_buffers
+                .iter()
+                .map(|layout| (layout.stride, layout.step_mode, layout.attributes.to_vec()))
+                .collect(),
+            colors: desc.colors.to_vec(),
+            depth: desc.depth,
+            topology: desc.topology,
+            cull: desc.cull,
+            samples: desc.samples,
+        };
+        if let Some(pipeline) = self.cache.borrow().graphics.get(&key) {
+            return Ok(Some(pipeline.clone()));
+        }
+        let layout = self.pipeline_layout(desc.label, &key.layouts);
+        let raw = if background {
+            let Some(raw) =
+                self.cache
+                    .borrow_mut()
+                    .jobs
+                    .prepare(&self.device, &key, &layout, desc.label)?
+            else {
+                return Ok(None);
+            };
+            raw
+        } else {
+            compile_graphics(&self.device, &key, &layout, desc.label)
+        };
+        self.check()?;
+        let pipeline = gfx::GraphicsPipeline::new(
+            self.id,
+            GraphicsPipeline {
+                raw,
+                layouts: desc.layout.to_vec(),
+                #[cfg(feature = "profiler")]
+                topology: desc.topology,
+            },
+        );
+        self.cache
+            .borrow_mut()
+            .graphics
+            .insert(key, pipeline.clone());
+        match desc.vertex.source {
+            gpu::ShaderSource::Dxil(_) => {
+                log::info!(target: "falx::rhi", "DX12 PSO created from offline SM6 DXIL: {}", desc.label);
+            }
+            gpu::ShaderSource::Spirv(_) => {
+                log::info!(target: "falx::rhi", "Vulkan PSO created from offline SPIR-V: {}", desc.label);
+            }
+            gpu::ShaderSource::Wgsl(_) => {}
+        }
+        Ok(Some(pipeline))
+    }
+}
+
 impl gpu::Device for WgpuDevice {
     fn id(&self) -> gfx::DeviceId {
         self.id
@@ -1097,181 +1303,15 @@ impl gpu::Device for WgpuDevice {
         &self,
         desc: &gpu::GraphicsPipelineDesc<'_>,
     ) -> Result<gfx::GraphicsPipeline> {
-        self.check()?;
-        let key = GraphicsKey {
-            vertex: self.stage(desc.vertex, desc.label, [0; 3])?,
-            fragment: desc
-                .fragment
-                .map(|stage| self.stage(stage, desc.label, [0; 3]))
-                .transpose()?,
-            layouts: self.layouts(desc.layout)?,
-            vertex_buffers: desc
-                .vertex_buffers
-                .iter()
-                .map(|layout| (layout.stride, layout.step_mode, layout.attributes.to_vec()))
-                .collect(),
-            colors: desc.colors.to_vec(),
-            depth: desc.depth,
-            topology: desc.topology,
-            cull: desc.cull,
-            samples: desc.samples,
-        };
-        if let Some(pipeline) = self.cache.borrow().graphics.get(&key) {
-            return Ok(pipeline.clone());
-        }
-        let layout = self.pipeline_layout(desc.label, &key.layouts);
-        let attributes: Vec<Vec<_>> = desc
-            .vertex_buffers
-            .iter()
-            .map(|layout| {
-                layout
-                    .attributes
-                    .iter()
-                    .map(|attr| wgpu::VertexAttribute {
-                        format: vertex_format(attr.format),
-                        offset: attr.offset,
-                        shader_location: attr.location,
-                    })
-                    .collect()
-            })
-            .collect();
-        let buffers: Vec<_> = desc
-            .vertex_buffers
-            .iter()
-            .zip(&attributes)
-            .map(|(layout, attributes)| {
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: layout.stride,
-                    step_mode: vertex_step_mode(layout.step_mode),
-                    attributes,
-                })
-            })
-            .collect();
-        let targets: Vec<_> = desc
-            .colors
-            .iter()
-            .map(|color| {
-                Some(wgpu::ColorTargetState {
-                    format: format(color.format),
-                    blend: match color.blend {
-                        gfx::Blend::Replace => None,
-                        gfx::Blend::Alpha => Some(wgpu::BlendState::ALPHA_BLENDING),
-                        gfx::Blend::Additive => Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::SrcAlpha,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent::OVER,
-                        }),
-                        gfx::Blend::AdditiveRgb => Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::Zero,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                    },
-                    write_mask: match color.blend {
-                        gfx::Blend::AdditiveRgb => wgpu::ColorWrites::COLOR,
-                        _ => wgpu::ColorWrites::ALL,
-                    },
-                })
-            })
-            .collect();
-        let vertex_constants = key.vertex.options();
-        let fragment_constants = key
-            .fragment
-            .as_ref()
-            .map(StageKey::options)
-            .unwrap_or_default();
-        let raw = self
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(desc.label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &key.vertex.module,
-                    entry_point: Some(&key.vertex.entry),
-                    buffers: &buffers,
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &vertex_constants,
-                        ..Default::default()
-                    },
-                },
-                fragment: key.fragment.as_ref().map(|stage| wgpu::FragmentState {
-                    module: &stage.module,
-                    entry_point: Some(&stage.entry),
-                    targets: &targets,
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &fragment_constants,
-                        ..Default::default()
-                    },
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: match desc.topology {
-                        gfx::Topology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
-                        gfx::Topology::TriangleStrip => wgpu::PrimitiveTopology::TriangleStrip,
-                    },
-                    cull_mode: match desc.cull {
-                        gfx::CullMode::None => None,
-                        gfx::CullMode::Back => Some(wgpu::Face::Back),
-                        gfx::CullMode::Front => Some(wgpu::Face::Front),
-                    },
-                    ..Default::default()
-                },
-                depth_stencil: desc.depth.map(|depth| wgpu::DepthStencilState {
-                    format: format(depth.format),
-                    depth_write_enabled: Some(depth.write),
-                    depth_compare: Some(match depth.compare {
-                        gfx::DepthCompare::Less => wgpu::CompareFunction::Less,
-                        gfx::DepthCompare::LessEqual => wgpu::CompareFunction::LessEqual,
-                        gfx::DepthCompare::Equal => wgpu::CompareFunction::Equal,
-                        gfx::DepthCompare::Always => wgpu::CompareFunction::Always,
-                    }),
-                    stencil: Default::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: depth.bias.constant,
-                        slope_scale: depth.bias.slope_scale,
-                        clamp: depth.bias.clamp,
-                    },
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: desc.samples,
-                    ..Default::default()
-                },
-                multiview_mask: None,
-                cache: None,
-            });
-        self.check()?;
-        let pipeline = gfx::GraphicsPipeline::new(
-            self.id,
-            GraphicsPipeline {
-                raw,
-                layouts: desc.layout.to_vec(),
-                #[cfg(feature = "profiler")]
-                topology: desc.topology,
-            },
-        );
-        self.cache
-            .borrow_mut()
-            .graphics
-            .insert(key, pipeline.clone());
-        match desc.vertex.source {
-            gpu::ShaderSource::Dxil(_) => {
-                log::info!(target: "falx::rhi", "DX12 PSO created from offline SM6 DXIL: {}", desc.label);
-            }
-            gpu::ShaderSource::Spirv(_) => {
-                log::info!(target: "falx::rhi", "Vulkan PSO created from offline SPIR-V: {}", desc.label);
-            }
-            gpu::ShaderSource::Wgsl(_) => {}
-        }
-        Ok(pipeline)
+        self.request_graphics_pipeline(desc, false)?
+            .ok_or_else(|| Error("synchronous pipeline missing".into()))
+    }
+
+    fn prepare_graphics_pipeline(
+        &self,
+        desc: &gpu::GraphicsPipelineDesc<'_>,
+    ) -> Result<Option<gfx::GraphicsPipeline>> {
+        self.request_graphics_pipeline(desc, true)
     }
 
     fn compute_pipeline(
