@@ -31,6 +31,7 @@ export const HierarchyPanel: React.FC = () => {
     bridge,
     snapshot,
     selectedEntityId,
+    playStatus,
     selectEntity,
     syncFromBridge,
   } = useEditorStore(
@@ -38,10 +39,12 @@ export const HierarchyPanel: React.FC = () => {
       bridge: s.bridge,
       snapshot: s.snapshot,
       selectedEntityId: s.selectedEntityId,
+      playStatus: s.playStatus,
       selectEntity: s.selectEntity,
       syncFromBridge: s.syncFromBridge,
     }))
   );
+  const playLocked = playStatus !== "editing";
   const setRegionOpen = useWorkbenchStore((s) => s.setRegionOpen);
   const pushLog = useConsoleStore((s) => s.push);
   const showContextMenu = useContextMenuStore((s) => s.show);
@@ -99,7 +102,7 @@ export const HierarchyPanel: React.FC = () => {
     matchesSelf(e) || (childrenByParent.get(e.id) || []).some(hasMatchingBranch);
 
   const addEntity = (kind: string, parentId = selectedEntityId || 0, assetUid = "") => {
-    if (!bridge) return;
+    if (!bridge || playLocked) return;
     try {
       bridge.addEntity(kind, parentId, assetUid);
       syncFromBridge();
@@ -109,7 +112,7 @@ export const HierarchyPanel: React.FC = () => {
   };
 
   const duplicateEntity = (id: number) => {
-    if (!bridge) return;
+    if (!bridge || playLocked) return;
     try {
       const createdId = bridge.duplicateEntity(id);
       syncFromBridge();
@@ -121,7 +124,7 @@ export const HierarchyPanel: React.FC = () => {
   };
 
   const deleteEntity = (id: number) => {
-    if (!bridge) return;
+    if (!bridge || playLocked) return;
     try {
       bridge.deleteEntity(id);
       if (selectedEntityId === id) selectEntity(null);
@@ -351,7 +354,27 @@ export const HierarchyPanel: React.FC = () => {
         </button>
       </div>
 
-      <div className="panel-toolbar">
+      {playLocked && (
+        <div
+          id="hierarchy-play-lock"
+          style={{
+            margin: "6px 8px 0",
+            padding: "6px 8px",
+            borderRadius: 6,
+            background: "rgba(250, 204, 21, 0.12)",
+            border: "1px solid rgba(250, 204, 21, 0.35)",
+            color: "#fde68a",
+            fontSize: 11.5,
+          }}
+        >
+          Play Mode 运行中（层级只读锁定）
+        </div>
+      )}
+
+      <div
+        className="panel-toolbar"
+        style={playLocked ? { pointerEvents: "none", opacity: 0.55 } : undefined}
+      >
         <div className="search-wrap">
           <Icon name="search" size="sm" />
           <input
@@ -411,6 +434,7 @@ export const HierarchyPanel: React.FC = () => {
       <div
         id="objects"
         className={`tree-scroll${dropRootActive ? " drop-root" : ""}`}
+        style={playLocked ? { pointerEvents: "none", opacity: 0.65 } : undefined}
         role="tree"
         aria-label="场景对象"
         onDragOver={(ev) => {

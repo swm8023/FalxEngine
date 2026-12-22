@@ -733,11 +733,13 @@ export const InspectorPanel: React.FC = () => {
     selectedAssetUid,
     tabs,
     activeTabId,
+    playStatus,
     selectEntity,
     selectAsset,
     openAssetTab,
     syncFromBridge,
   } = useEditorStore();
+  const playLocked = playStatus !== "editing";
   const setRegionOpen = useWorkbenchStore((s) => s.setRegionOpen);
   const pushLog = useConsoleStore((s) => s.push);
 
@@ -787,6 +789,23 @@ export const InspectorPanel: React.FC = () => {
       </div>
 
       <div id="inspector-body" className="inspector-scroll">
+        {playLocked && (
+          <div
+            id="inspector-play-lock"
+            style={{
+              padding: "8px 10px",
+              marginBottom: 8,
+              borderRadius: 6,
+              background: "rgba(250, 204, 21, 0.12)",
+              border: "1px solid rgba(250, 204, 21, 0.35)",
+              color: "#fde68a",
+              fontSize: 12,
+            }}
+          >
+            Play Mode 运行中（检查器只读锁定，点击 Stop 后恢复编辑）
+          </div>
+        )}
+        <div style={playLocked ? { pointerEvents: "none", opacity: 0.65 } : undefined}>
         {activeTab.kind === "material" ? (
           snapshot.assets.find((a) => a.uid === activeTab.uid)?.subName ? (
             <PropCard title="内嵌材质" badge="只读">
@@ -1274,10 +1293,71 @@ export const InspectorPanel: React.FC = () => {
             </PropCard>
           </>
         ) : (
-          <div id="empty-selection" className="empty-state">
-            在左侧场景层级中选择节点，或在底部资源浏览器中选择资产以查看与编辑属性
-          </div>
+          <>
+            {snapshot.scene && (
+              <PropCard title="场景 Gameplay 与 UI" badge={snapshot.scene.name}>
+                <div className="field-grid">
+                  <span className="field-label">GameMode 脚本</span>
+                  <select
+                    id="ins-scene-gamemode"
+                    value={snapshot.scene.gameplay?.game_mode || ""}
+                    onChange={(ev) => {
+                      if (!bridge) return;
+                      const gm = ev.target.value || null;
+                      const ui = snapshot.scene?.gameplay?.initial_ui || null;
+                      try {
+                        bridge.setSceneGameplay(gm || ui ? { game_mode: gm, initial_ui: ui } : null);
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  >
+                    <option value="">默认 / 无</option>
+                    {snapshot.assets
+                      .filter((a) => a.kind === "Script" && !a.builtin)
+                      .map((a) => (
+                        <option key={a.uid} value={a.uid}>
+                          {a.packagePath}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div className="field-grid">
+                  <span className="field-label">初始 UI 布局</span>
+                  <select
+                    id="ins-scene-initial-ui"
+                    value={snapshot.scene.gameplay?.initial_ui || ""}
+                    onChange={(ev) => {
+                      if (!bridge) return;
+                      const ui = ev.target.value || null;
+                      const gm = snapshot.scene?.gameplay?.game_mode || null;
+                      try {
+                        bridge.setSceneGameplay(gm || ui ? { game_mode: gm, initial_ui: ui } : null);
+                        syncFromBridge();
+                      } catch (err) {
+                        pushLog((err as Error).message, "error");
+                      }
+                    }}
+                  >
+                    <option value="">默认 / 无</option>
+                    {snapshot.assets
+                      .filter((a) => a.kind === "UiLayout" && !a.builtin)
+                      .map((a) => (
+                        <option key={a.uid} value={a.uid}>
+                          {a.packagePath}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </PropCard>
+            )}
+            <div id="empty-selection" className="empty-state">
+              在左侧场景层级中选择节点，或在底部资源浏览器中选择资产以查看与编辑属性
+            </div>
+          </>
         )}
+        </div>
       </div>
     </div>
   );

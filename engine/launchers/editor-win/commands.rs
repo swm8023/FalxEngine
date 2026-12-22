@@ -130,6 +130,24 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
             arg(a, 3)?
         )),
         "editor_switch_scene" => json!(status(e::editor_switch_scene(arg(a, 0)?))?),
+        "editor_set_scene_gameplay" => json!(status(e::editor_set_scene_gameplay())?),
+        "editor_play_start" => json!(status(e::editor_play_start())?),
+        "editor_play_pause" => json!(status(e::editor_play_pause(arg(a, 0)?))?),
+        "editor_play_stop" => json!(status(e::editor_play_stop())?),
+        "editor_play_state" => json!(status(e::editor_play_state())?),
+        "editor_push_input" => json!(status(e::editor_push_input())?),
+        "engine_push_input" => json!(status(rt::result(rt::push_input_json(&rt::input())))?),
+        "engine_set_dpi_scale" => {
+            rt::set_dpi_scale(arg(a, 0)?);
+            json!(0)
+        }
+        "engine_ui_captured_pointer" => json!(rt::ui_captured_pointer()),
+        "engine_ui_captured_keyboard" => json!(rt::ui_captured_keyboard()),
+        "engine_has_game_mode" => json!(rt::has_game_mode()),
+        "engine_play_state" => {
+            rt::output(rt::play_state_json());
+            json!(0)
+        }
         "editor_create_material" => {
             json!(status(e::editor_create_material(arg(a, 0)?, arg(a, 1)?))?)
         }

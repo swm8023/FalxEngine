@@ -907,6 +907,60 @@ pub fn cook_active_scene_streaming(
     Ok((scene, delta, pending_remote))
 }
 
+/// Hot-cooks the active scene (including live unsaved edits) plus all project scenes, Rhai
+/// scripts, `.ui.toml` layouts, fonts, and transitive dependencies for Play-In-Editor (`WORLD_PLAY`).
+pub fn cook_play_closure_streaming(
+    project: &mut DirectoryProject,
+    platform: CookPlatform,
+    loaded_keys: &mut BTreeMap<AssetUid, String>,
+) -> Result<(
+    falx_runtime::fileloader::cooked::SceneAsset,
+    BTreeMap<AssetUid, CookedAsset>,
+    Vec<AssetUid>,
+)> {
+    let mut active_scene = project.active_scene_toml()?.to_cooked()?;
+    active_scene.lighting_path = project.settings.lighting_path;
+    active_scene.post_process = project.settings.post_process;
+
+    let mut roots: Vec<AssetUid> = CookedAsset::Scene(active_scene.clone()).dependencies();
+    if let Some(u) = project.manifest.default_game_mode {
+        roots.push(u);
+    }
+    if let Some(u) = project.manifest.default_ui {
+        roots.push(u);
+    }
+    if let Some(u) = project.manifest.default_font {
+        roots.push(u);
+    }
+    for rec in project.registry.records.values() {
+        if !rec.is_builtin
+            && matches!(
+                rec.kind,
+                ResourceKind::Scene
+                    | ResourceKind::Script
+                    | ResourceKind::UiLayout
+                    | ResourceKind::Font
+            )
+        {
+            roots.push(rec.uid);
+        }
+    }
+
+    let (mut delta, pending_remote) =
+        cook_closure_streaming(project, &roots, platform, loaded_keys)?;
+    for asset in delta.values_mut() {
+        if let CookedAsset::Scene(sc) = asset {
+            sc.lighting_path = project.settings.lighting_path;
+            sc.post_process = project.settings.post_process;
+        }
+    }
+    delta.insert(
+        project.active_scene,
+        CookedAsset::Scene(active_scene.clone()),
+    );
+    Ok((active_scene, delta, pending_remote))
+}
+
 /// Decodes a streamed `.fcook` asset via `CookedAsset::decode_auto`, records its residency key,
 /// and returns all un-resident non-shader transitive dependency UIDs referenced by the asset.
 pub fn decode_cooked_asset_for_project(

@@ -6,6 +6,9 @@ export type ResourceKind =
   | "Ibl"
   | "AnimationClip"
   | "ShaderLibrary"
+  | "UiLayout"
+  | "Script"
+  | "Font"
   | string;
 
 export interface AssetRecord {
@@ -99,11 +102,42 @@ export interface SceneEntity {
   animator: AnimatorData | null;
 }
 
+export interface SceneGameplayData {
+  game_mode?: string | null;
+  initial_ui?: string | null;
+}
+
 export interface SceneData {
   uid: string;
   name: string;
+  gameplay?: SceneGameplayData | null;
   entities: SceneEntity[];
 }
+
+export type PlayStatus = "editing" | "playing" | "paused" | "faulted";
+
+export interface PlayStateSnapshot {
+  active: boolean;
+  status: PlayStatus;
+  fault: string | null;
+  activeScene: string | null;
+  uiCapturedPointer: boolean;
+  uiCapturedKeyboard: boolean;
+  stopRequested: boolean;
+  newLogs: string[];
+  newErrors: string[];
+}
+
+export type EditorInputEvent =
+  | { type: "key_down"; key: string }
+  | { type: "key_up"; key: string }
+  | { type: "text_input"; text: string }
+  | { type: "pointer_move"; x: number; y: number }
+  | { type: "pointer_down"; button: "left" | "right" | "middle"; x: number; y: number }
+  | { type: "pointer_up"; button: "left" | "right" | "middle"; x: number; y: number }
+  | { type: "pointer_leave" }
+  | { type: "wheel"; dx: number; dy: number }
+  | { type: "focus_lost" };
 
 // Used only before engine initialization and by the UI mock. Live defaults
 // (including all per-effect resets) come from Rust alongside the settings.
@@ -172,6 +206,7 @@ export interface EditorStateSnapshot {
   redo: boolean;
   activeScene: string;
   entryScene: string;
+  editorStartupScene?: string;
   lightingPath: LightingPath;
   postProcess: PostProcessSettings;
   postProcessDefaults: PostProcessSettings;
@@ -353,4 +388,7 @@ export const KIND_STYLE: Record<string, { color: string; label: string }> = {
   Ibl: { color: "#fbbf24", label: "HDRI" },
   AnimationClip: { color: "#f472b6", label: "Anim" },
   ShaderLibrary: { color: "#fb923c", label: "Shader" },
+  UiLayout: { color: "#2dd4bf", label: "UI" },
+  Script: { color: "#facc15", label: "Script" },
+  Font: { color: "#e879f9", label: "Font" },
 };

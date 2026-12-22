@@ -9,11 +9,13 @@ use falx_runtime::{
     fileloader::{
         cooked::{
             AnimatorData, CameraData, CookedAsset, EnvironmentData, LightData, LightKind,
-            MeshRendererData, SceneAsset, SceneEntityData, TextureAsset,
+            MeshRendererData, SceneAsset, SceneEntityData, SceneGameplayData, TextureAsset,
         },
-        uid::{AssetUid, builtin_uids},
+        uid::{AssetUid, ResourceKind, builtin_uids},
     },
     foundation::{CameraPose, Error, Result, Transform, WorldId, ensure, math::Vec3},
+    gameplay::{PlayConfig, PlayStatus, WORLD_PLAY},
+    input::InputState,
     render::{LightingPath, PostProcessSettings},
     scene::{MeshRenderer, WorldTransform},
 };
@@ -341,11 +343,11 @@ pub fn editor_sync_backend() -> i32 {
                 }
             });
         }
-        // Syncing metadata rebuilds the scene, but the user is still on the asset tab.
+        // Syncing metadata rebuilds the scene, but the user is still on the asset tab or Play world.
         let preview = runtime::with(|s| s.app.active_world);
         sync_main_preview()?;
-        if let Some(world @ (WORLD_MODEL_PREVIEW | WORLD_MATERIAL_PREVIEW)) = preview {
-            runtime::activate_world(world)?;
+        if let Some(world @ (WORLD_MODEL_PREVIEW | WORLD_MATERIAL_PREVIEW | WORLD_PLAY)) = preview {
+            let _ = runtime::activate_world(world);
         }
         Ok(take_pending_remote_json())
     })();
@@ -832,6 +834,11 @@ pub fn editor_outline(id: u32, aspect: f32, width: u32, height: u32) -> Vec<f32>
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_switch_scene(scene_uid: String) -> i32 {
+    runtime::with(|s| {
+        if s.app.play_session.is_some() {
+            s.app.stop_play_session(Some(WORLD_MAIN));
+        }
+    });
     match AssetUid::parse(&scene_uid) {
         Ok(uid) => {
             #[cfg(feature = "profiler")]
@@ -843,6 +850,216 @@ pub fn editor_switch_scene(scene_uid: String) -> i32 {
         }
         Err(e) => runtime::result(Err(e)),
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_set_scene_gameplay() -> i32 {
+    let bytes = runtime::input();
+    let parsed: std::result::Result<Option<SceneGameplayData>, _> = if bytes.is_empty() {
+        Ok(None)
+    } else {
+        serde_json::from_slice(&bytes)
+    };
+    match parsed {
+        Ok(gameplay) => execute(|e| e.set_scene_gameplay(gameplay)),
+        Err(err) => runtime::result(Err(Error(format!("invalid scene gameplay JSON: {err}")))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PlayStartPayload {
+    #[serde(default)]
+    hot_files: BTreeMap<String, String>,
+}
+
+/// Starts Play-In-Editor (PIE) in isolated `WORLD_PLAY`: hot-cooks the live active scene
+/// (including unsaved edits), all project scenes, Rhai scripts, `.ui.toml` layouts, and fonts,
+/// switches the active render world to `WORLD_PLAY` without mutating `WORLD_MAIN`, camera, or
+/// undo history, and outputs any pending remote cooked UIDs to stream.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_play_start() -> i32 {
+    let raw = runtime::take_input();
+    let payload: PlayStartPayload = if raw.is_empty() {
+        PlayStartPayload::default()
+    } else {
+        match serde_json::from_slice(&raw) {
+            Ok(p) => p,
+            Err(err) => {
+                return runtime::result(Err(Error(format!("invalid play start payload: {err}"))));
+            }
+        }
+    };
+    let res = (|| -> Result<Vec<u8>> {
+        let (active_scene_uid, active_scene, cooked_map, pending_remote, play_config) =
+            EDITOR.with(|e| -> Result<_> {
+                let mut ed = e.borrow_mut();
+                if !payload.hot_files.is_empty() {
+                    LOADED_ASSET_KEYS.with(|keys| {
+                        let mut key_map = keys.borrow_mut();
+                        for (path, text) in &payload.hot_files {
+                            let bytes = text.as_bytes().to_vec();
+                            let prev_equal = ed
+                                .project
+                                .files
+                                .get(path)
+                                .is_some_and(|existing| existing == &bytes);
+                            if !prev_equal {
+                                ed.project.set_file(path.clone(), bytes);
+                                ed.acknowledge_file(path);
+                                let hash = ed
+                                    .project
+                                    .file_hash(path)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                for rec in ed.project.registry.records.values_mut() {
+                                    if rec.source_file == *path {
+                                        rec.source_hash = hash.clone();
+                                        key_map.remove(&rec.uid);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+
+                let (scene, cooked, pending) = LOADED_ASSET_KEYS.with(|keys| {
+                    asset_ops::cook_play_closure_streaming(
+                        &mut ed.project,
+                        EDITOR_PLATFORM,
+                        &mut keys.borrow_mut(),
+                    )
+                })?;
+
+                let mut scenes = BTreeMap::new();
+                let mut ui_layouts = BTreeMap::new();
+                for rec in ed.project.registry.records.values() {
+                    if rec.is_builtin {
+                        continue;
+                    }
+                    match rec.kind {
+                        ResourceKind::Scene => {
+                            scenes.insert(rec.package_path.as_str().to_owned(), rec.uid);
+                        }
+                        ResourceKind::UiLayout => {
+                            ui_layouts.insert(rec.package_path.as_str().to_owned(), rec.uid);
+                        }
+                        _ => {}
+                    }
+                }
+                let play_config = PlayConfig {
+                    world_id: WORLD_PLAY,
+                    default_game_mode: ed.project.manifest.default_game_mode,
+                    default_ui: ed.project.manifest.default_ui,
+                    default_font: ed.project.manifest.default_font,
+                    scenes,
+                    ui_layouts,
+                    ..Default::default()
+                };
+                Ok((ed.project.active_scene, scene, cooked, pending, play_config))
+            })?;
+
+        enqueue_pending_remote(&pending_remote);
+        let batch: Vec<(AssetUid, Arc<CookedAsset>)> = cooked_map
+            .into_iter()
+            .map(|(u, a)| (u, Arc::new(a)))
+            .collect();
+
+        runtime::with(|s| -> Result<()> {
+            s.app.assets.load_cooked_batch(&batch);
+            s.app.start_play_session(
+                play_config,
+                Some(active_scene_uid),
+                &active_scene,
+                s.width,
+                s.height,
+            )?;
+            s.status = 2;
+            s.error.clear();
+            Ok(())
+        })?;
+
+        Ok(take_pending_remote_json())
+    })();
+
+    match res {
+        Ok(out) => {
+            runtime::output(out);
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_play_pause(paused: bool) -> i32 {
+    runtime::with(|s| s.app.set_play_paused(paused));
+    0
+}
+
+/// Destroys isolated `WORLD_PLAY` and restores `WORLD_MAIN`, edit camera, and undo stack losslessly.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_play_stop() -> i32 {
+    runtime::with(|s| {
+        s.app.stop_play_session(Some(WORLD_MAIN));
+    });
+    0
+}
+
+/// Returns current PIE play state JSON and drains newly emitted gameplay logs & errors for ConsolePanel.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_play_state() -> i32 {
+    let bytes = runtime::with(|s| {
+        let (ui_ptr, ui_kb) = s
+            .app
+            .active_world
+            .and_then(|wid| s.app.worlds.get(&wid))
+            .and_then(|w| w.ecs.get_resource::<InputState>())
+            .map_or((false, false), |i| {
+                (i.pointer_captured_by_ui, i.keyboard_captured_by_ui)
+            });
+        let value = if let Some(session) = s.app.play_session_mut() {
+            let (status, fault) = match &session.status {
+                PlayStatus::Running => ("playing", None),
+                PlayStatus::Paused => ("paused", None),
+                PlayStatus::Faulted(msg) => ("faulted", Some(msg.clone())),
+            };
+            let new_logs = session.drain_logs();
+            let new_errors = session.drain_errors();
+            let stop_requested = session.take_stop_requested();
+            serde_json::json!({
+                "active": true,
+                "status": status,
+                "fault": fault,
+                "activeScene": session.active_scene_uid.map(|u| u.to_canonical()),
+                "uiCapturedPointer": ui_ptr,
+                "uiCapturedKeyboard": ui_kb,
+                "stopRequested": stop_requested,
+                "newLogs": new_logs,
+                "newErrors": new_errors,
+            })
+        } else {
+            serde_json::json!({
+                "active": false,
+                "status": "editing",
+                "fault": null,
+                "activeScene": null,
+                "uiCapturedPointer": false,
+                "uiCapturedKeyboard": false,
+                "stopRequested": false,
+                "newLogs": [],
+                "newErrors": [],
+            })
+        };
+        serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec())
+    });
+    runtime::output(bytes);
+    0
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_push_input() -> i32 {
+    let bytes = runtime::input();
+    runtime::result(runtime::push_input_json(&bytes))
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -1124,7 +1341,15 @@ pub fn editor_activate_preview(
     let res = (|| -> Result<()> {
         animation_preview::reset();
         match kind.as_str() {
-            "scene" => runtime::activate_world(WORLD_MAIN),
+            "scene" => {
+            runtime::with(|s| {
+                if s.app.play_session.is_some() {
+                    s.app.stop_play_session(Some(WORLD_MAIN));
+                }
+            });
+            runtime::activate_world(WORLD_MAIN)?;
+            Ok(())
+        }
             "model" => {
                 let uid = AssetUid::parse(&uid_str)?;
                 let anim_uid = if anim_uid_str.is_empty() {

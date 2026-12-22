@@ -253,7 +253,7 @@ export const ContentBrowserPanel: React.FC = () => {
   const childrenByFolder = useMemo(() => {
     const map = new Map<string, string[]>();
     for (const f of folders) {
-      const parent = f === "/assets" ? "" : f.slice(0, f.lastIndexOf("/")) || "/assets";
+      const parent = f === "/assets" || f === "/scripts" ? "" : f.slice(0, f.lastIndexOf("/")) || "/assets";
       const list = map.get(parent);
       if (list) list.push(f);
       else map.set(parent, [f]);
@@ -493,9 +493,7 @@ export const ContentBrowserPanel: React.FC = () => {
   const renderFolderTree = (path: string, depth: number): React.ReactNode[] => {
     const subs = childrenByFolder.get(path) || [];
     const isCollapsed = collapsedFolders.has(path);
-    const count = allAssets.filter((a) => !a.subName && (
-      path === "/assets" ? true : a.packagePath.startsWith(path + "/"))
-    ).length;
+    const count = allAssets.filter((a) => !a.subName && a.packagePath.startsWith(path + "/")).length;
 
     const rows: React.ReactNode[] = [
       <div
@@ -722,6 +720,7 @@ export const ContentBrowserPanel: React.FC = () => {
           aria-label="资产目录"
         >
           {renderFolderTree("/assets", 0)}
+          {folders.includes("/scripts") && renderFolderTree("/scripts", 0)}
         </div>
 
         <Splitter

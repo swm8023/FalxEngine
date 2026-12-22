@@ -25,8 +25,6 @@ use crate::render::{
 use crate::rhi::gfx::ShaderCode;
 use crate::rhi::gpu;
 use crate::wgpu_backend::WgpuDevice;
-#[cfg(target_arch = "wasm32")]
-use serde::Deserialize;
 use std::{cell::RefCell, sync::Arc};
 #[cfg(target_arch = "wasm32")]
 use std::{future::Future, pin::Pin};
