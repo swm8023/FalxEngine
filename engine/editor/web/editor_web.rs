@@ -79,6 +79,11 @@ fn take_pending_remote_json() -> Vec<u8> {
     serde_json::to_vec(&list).unwrap_or_else(|_| b"[]".to_vec())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resource_kind(uid: AssetUid) -> Option<falx_runtime::fileloader::uid::ResourceKind> {
+    EDITOR.with(|e| e.borrow().project.registry.get(uid).map(|r| r.kind))
+}
+
 fn record_loaded_asset(project: &DirectoryProject, uid: AssetUid) {
     if let Some(key) = asset_ops::asset_residency_key(project, uid) {
         LOADED_ASSET_KEYS.with(|k| {

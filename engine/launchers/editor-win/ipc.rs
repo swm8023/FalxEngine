@@ -1,8 +1,8 @@
 use crate::{
     host::{self, App},
-    session::{Call, Event, packet},
+    session::{Call, Event},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::Result;
 use windows::{
@@ -131,21 +131,7 @@ pub fn install(web: &ICoreWebView2) -> Result<()> {
                     .borrow_mut()
                     .insert(id, Pending { args, deferral });
                 let channel = app.channel.clone();
-                if call.name == "asset" {
-                    let project = app.project.borrow().clone();
-                    std::thread::spawn(move || {
-                        let result = (|| {
-                            let uid = call
-                                .args
-                                .first()
-                                .and_then(Value::as_str)
-                                .ok_or("missing asset uid")?;
-                            let bytes = project.ok_or("project unavailable")?.asset(uid)?;
-                            Ok(packet(json!(0), &bytes))
-                        })();
-                        channel.send(Event::Reply(id, result));
-                    });
-                } else if !app
+                if !app
                     .session
                     .borrow()
                     .as_ref()

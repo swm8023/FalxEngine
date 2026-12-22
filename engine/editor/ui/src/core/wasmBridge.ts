@@ -79,7 +79,7 @@ export class EditorEngineBridge implements EngineBridge {
       useConsoleStore.getState().push(msg, isErr ? "error" : "info");
 
     // Overlap engine/WebGPU init, zstd worker pool prewarming, shaders fetch, and bootstrap JSON.
-    preloadZstdWorkerPool();
+    if (!isNative) preloadZstdWorkerPool();
     const hostUrl = new URL("./engine.js", window.location.href).href;
     const shaderUrl = new URL("./shaders.fshader", window.location.href).href;
     const [engine, shaderBytes, bootstrapData] = await Promise.all([
@@ -91,7 +91,7 @@ export class EditorEngineBridge implements EngineBridge {
         if (!resp.ok) throw new Error(`内置 Shader 库加载失败 · HTTP ${resp.status}`);
         return new Uint8Array(await resp.arrayBuffer());
       }),
-      fetch("/api/project/bootstrap", { credentials: "same-origin", cache: "no-store" }).then(
+      isNative ? undefined : fetch("/api/project/bootstrap", { credentials: "same-origin", cache: "no-store" }).then(
         async (resp) => {
           if (!resp.ok) {
             throw new Error((await resp.text()) || `无法连接工程后端 (HTTP ${resp.status})`);
@@ -100,7 +100,7 @@ export class EditorEngineBridge implements EngineBridge {
         }
       ),
     ]);
-    if (!engine.attached) await engine.loadEditorShaders(shaderBytes);
+    if (!isNative) await engine.loadEditorShaders(shaderBytes);
 
     this.engine = engine;
     this.backendLabel = canvas.dataset.backend || "WebGPU";

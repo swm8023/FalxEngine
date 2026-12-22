@@ -10,8 +10,8 @@ mod windows_player {
             cooked::{CookedAsset, SceneAsset},
             mount::{MultiMountLoader, PakMount},
             shader::ShaderLibrary,
-            streamer::{AsyncAssetStreamer, LoadAllAsyncPolicy},
-            uid::{AssetUid, ResourceKind},
+            native_stream::{StreamMessage, stream_package},
+            uid::ResourceKind,
         },
         filesystem::{LocalFileSystem, ready},
         foundation::{Error, Result, log},
@@ -161,11 +161,6 @@ mod windows_player {
         }
     }
 
-    enum StreamMessage {
-        Asset(AssetUid, Arc<CookedAsset>),
-        Settled,
-    }
-
     struct MountedScene {
         entry_scene: SceneAsset,
         loader: MultiMountLoader,
@@ -207,40 +202,7 @@ mod windows_player {
             .name("AssetIO".into())
             .spawn(move || -> Result<()> {
                 falx_runtime::profile_thread!("AssetIO");
-                let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy::default());
-                streamer.enqueue_dependencies(&CookedAsset::Scene(entry_scene));
-                while !stop.load(Ordering::Acquire) {
-                    let batch = streamer.next_batch();
-                    if batch.is_empty() {
-                        let _ = tx.send(StreamMessage::Settled);
-                        break;
-                    }
-                    for (generation, uid) in batch {
-                        if stop.load(Ordering::Acquire) {
-                            return Ok(());
-                        }
-                        falx_runtime::profile_scope!(
-                            falx_runtime::profiler::MODULE_CPU,
-                            "AssetIO::LoadSingle"
-                        );
-                        match ready(loader.load_single(uid)) {
-                            Ok(asset) => {
-                                streamer.complete(generation, uid, &asset);
-                                if tx.send(StreamMessage::Asset(uid, Arc::new(asset))).is_err() {
-                                    return Ok(());
-                                }
-                            }
-                            Err(err) => {
-                                log::warn!(
-                                    target: "falx::stream",
-                                    "native async asset {uid} failed: {err}"
-                                );
-                                streamer.fail(generation, uid, err.0);
-                            }
-                        }
-                    }
-                }
-                Ok(())
+                stream_package(entry_scene, loader, &stop, tx)
             })?;
         Ok((rx, handle))
     }
@@ -418,10 +380,10 @@ mod windows_player {
                 let mut frame_seq = 0_u64;
                 while !game_stop.load(Ordering::Acquire) {
                     if !stream_settled {
-                        loop {
+                        for _ in 0..8 {
                             match asset_rx.try_recv() {
                                 Ok(StreamMessage::Asset(uid, asset)) => {
-                                    app.assets.upsert_cooked(uid, asset.as_ref());
+                                    app.assets.upsert_cooked_owned(uid, *asset);
                                 }
                                 Ok(StreamMessage::Settled) => {
                                     stream_settled = true;
@@ -602,7 +564,7 @@ mod windows_player {
         for msg in asset_rx {
             match msg {
                 StreamMessage::Asset(uid, asset) => {
-                    app.assets.upsert_cooked(uid, asset.as_ref());
+                    app.assets.upsert_cooked_owned(uid, *asset);
                 }
                 StreamMessage::Settled => break,
             }

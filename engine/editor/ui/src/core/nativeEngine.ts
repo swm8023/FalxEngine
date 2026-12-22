@@ -11,6 +11,7 @@ interface Hello {
   adapter: string;
   project: string;
   protocol: number;
+  nativeStream: boolean;
   renderdoc: boolean;
   installed: boolean;
   preference: boolean;
@@ -50,6 +51,7 @@ async function connect() {
       clearTimeout(timer);
       off();
       if (msg.protocol !== 1 || !msg.token) return reject(new Error("编辑器版本不兼容"));
+      if (!msg.nativeStream) return reject(new Error("请更新 FalxEditor.exe 以启用原生资源流式加载"));
       connection = msg;
       resolve(msg);
     });
@@ -133,6 +135,18 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
   let lastBounds = "";
   let raf = 0;
   let rendering = false;
+  const nativeStream: NonNullable<RuntimeHandle["nativeStream"]> = {
+    open: async (rescan) => {
+      const { value } = await request("open", [rescan]);
+      snapshot = undefined;
+      return value;
+    },
+    preview: async (uid, platform, retain) => {
+      await request("preview", [uid, platform, retain]);
+      snapshot = undefined;
+    },
+  };
+  let lastProgress = "";
   function frame() {
     if (disposed) return;
     const rect = canvas.getBoundingClientRect();
@@ -155,6 +169,14 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
       void request("frame", [bounds[2], bounds[3], aspect, ids, sample]).then(({ value, bytes }) => {
         if (disposed) return;
         canvas.dataset.frames = String(value.frames);
+        const progress = value.progress;
+        if (progress.warning) log(progress.warning);
+        const key = [progress.loaded, progress.failed, progress.loading, progress.queued].join("/");
+        if (key !== lastProgress) {
+          lastProgress = key;
+          snapshot = undefined;
+          nativeStream.report?.(progress);
+        }
         geometry.clear();
         geometryAspect = aspect;
         for (const [id, coords] of value.geometry) geometry.set(id, new Float32Array(coords));
@@ -178,13 +200,7 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
   const attached = (await request("attached")).value;
   return {
     decoder, exports, state, platform: "pc", projectId: hello.project, attached,
-    resume: attached ? (await request("resume")).value : undefined,
-    fetchPc: async (uid, signal) => (await request("asset", [uid], undefined, signal)).bytes,
-    applyCooked: async (uid, data, signal) => {
-      const { bytes } = await request("editor_apply_cooked_asset", [uid], data, signal);
-      snapshot = undefined;
-      return JSON.parse(decoder.decode(bytes));
-    },
+    nativeStream,
     pick: async (x, y, aspect) => (await request("editor_pick", [x, y, aspect])).value,
     call: invoke,
     input: (data) => { input = typeof data === "string" ? encoder.encode(data) : data; },
@@ -195,9 +211,7 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
       return { eye: [x,y,z], lookAt: [a,b,c] };
     },
     async loadEditorShaders() {
-      const res = await fetch("/api/shaders/compile?target=" + hello.target, { method: "POST" });
-      if (!res.ok) throw new Error(await res.text());
-      await request("library", [], new Uint8Array(await res.arrayBuffer()));
+      await request("library");
     },
     begin: () => { sendHost("ready"); frame(); },
     dispose: () => {

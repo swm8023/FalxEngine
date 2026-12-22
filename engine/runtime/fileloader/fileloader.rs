@@ -1,6 +1,8 @@
 pub mod assets;
 pub mod cooked;
 pub mod mount;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native_stream;
 pub mod pbr;
 pub mod shader;
 pub mod streamer;

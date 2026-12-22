@@ -260,7 +260,7 @@ impl App {
                 post(
                     &self.overlay.controller,
                     json!({"op":"hello","token":token,"target":p.target,
-                    "project":p.server.project,"adapter":*self.adapter.borrow(),"protocol":1,
+                    "project":p.server.project,"adapter":*self.adapter.borrow(),"protocol":1,"nativeStream":true,
                     "renderdoc":renderdoc::enabled(),"installed":renderdoc::installed(),"preference":self.preference.get()}),
                 )?;
             }
@@ -275,6 +275,9 @@ impl App {
             "viewport" => {
                 if let Ok([x, y, w, h]) = serde_json::from_value::<[i32; 4]>(msg["bounds"].clone())
                 {
+                    if let Some(session) = self.session.borrow().as_ref() {
+                        session.resize(w.clamp(0, 16384) as u32, h.clamp(0, 16384) as u32);
+                    }
                     unsafe {
                         self.visible.set(w > 0 && h > 0);
                         if w <= 0 || h <= 0 {
