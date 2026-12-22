@@ -127,6 +127,7 @@ impl<T> SlotTable<T> {
 struct AssetStoreInner {
     meshes: SlotTable<MeshAsset>,
     textures: SlotTable<TextureAsset>,
+    texture_dims: HashMap<AssetUid, [u32; 2]>,
     ibls: SlotTable<IblAsset>,
     materials: SlotTable<MaterialAsset>,
     animations: SlotTable<AnimationClipAsset>,
@@ -199,7 +200,9 @@ impl AssetStore {
         uid: AssetUid,
         asset: Arc<TextureAsset>,
     ) -> AssetHandle<TextureAsset> {
-        self.inner.write().unwrap().textures.upsert(uid, asset)
+        let mut guard = self.inner.write().unwrap();
+        guard.texture_dims.insert(uid, [asset.width, asset.height]);
+        guard.textures.upsert(uid, asset)
     }
     pub fn upsert_ibl(&self, uid: AssetUid, asset: Arc<IblAsset>) -> AssetHandle<IblAsset> {
         self.inner.write().unwrap().ibls.upsert(uid, asset)
@@ -309,6 +312,23 @@ impl AssetStore {
     }
     pub fn texture_version(&self, uid: AssetUid) -> Option<u64> {
         self.inner.read().unwrap().textures.version_by_uid(uid)
+    }
+    pub fn record_texture_dimensions(&self, uid: AssetUid, width: u32, height: u32) {
+        self.inner
+            .write()
+            .unwrap()
+            .texture_dims
+            .insert(uid, [width, height]);
+    }
+    pub fn texture_dimensions(&self, uid: AssetUid) -> Option<(u32, u32)> {
+        let guard = self.inner.read().unwrap();
+        if let Some(&[w, h]) = guard.texture_dims.get(&uid) {
+            return Some((w, h));
+        }
+        guard
+            .textures
+            .get_by_uid(uid)
+            .map(|(_, tex)| (tex.width, tex.height))
     }
     pub fn bump_texture_version_only(&self, uid: AssetUid) -> u64 {
         self.inner

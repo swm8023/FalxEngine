@@ -22,10 +22,6 @@ padding = { left = { px = 16.0 }, right = { px = 16.0 }, top = { px = 16.0 }, bo
 texture = "a1000004-0000-4000-8000-000000000001"
 tint = [1.0, 1.0, 1.0, 0.96]
 scale_mode = { mode = "sliced", left = 12.0, right = 12.0, top = 12.0, bottom = 12.0 }
-[nodes.border]
-width = [1.0, 1.0, 1.0, 1.0]
-color = [0.35, 0.58, 0.92, 0.7]
-radius = [10.0, 10.0, 10.0, 10.0]
 
 [[nodes]]
 id = "title_heading"
@@ -33,8 +29,9 @@ parent = "title_panel"
 [nodes.style]
 width = { percent = 100.0 }
 height = { px = 44.0 }
+align_items = "center"
 [nodes.text]
-content = "FalxEngine ECS-UI 演示 · 欢迎进入主菜单 (Title)"
+content = "FalxEngine ECS-UI Showcase · Main Menu (Title)"
 size = 15.0
 color = [0.95, 0.97, 1.0, 1.0]
 align = "left"
@@ -78,7 +75,7 @@ background = [0.13, 0.17, 0.24, 0.9]
 width = { px = 150.0 }
 height = { px = 30.0 }
 align_items = "center"
-padding = { left = { px = 28.0 }, right = { px = 8.0 }, top = { px = 4.0 }, bottom = { px = 4.0 } }
+padding = { left = { px = 32.0 }, right = { px = 8.0 }, top = { px = 0.0 }, bottom = { px = 0.0 } }
 [nodes.border]
 width = [1.0, 1.0, 1.0, 1.0]
 color = [0.28, 0.36, 0.48, 0.8]
@@ -101,7 +98,7 @@ background = [0.13, 0.17, 0.24, 0.9]
 width = { px = 150.0 }
 height = { px = 30.0 }
 align_items = "center"
-padding = { left = { px = 28.0 }, right = { px = 8.0 }, top = { px = 4.0 }, bottom = { px = 4.0 } }
+padding = { left = { px = 32.0 }, right = { px = 8.0 }, top = { px = 0.0 }, bottom = { px = 0.0 } }
 [nodes.border]
 width = [1.0, 1.0, 1.0, 1.0]
 color = [0.28, 0.36, 0.48, 0.8]
@@ -187,7 +184,8 @@ id = "status_label"
 parent = "switches_row"
 [nodes.style]
 flex_grow = 1.0
-height = { px = 24.0 }
+height = { px = 28.0 }
+align_items = "center"
 [nodes.text]
 content = "Vol 60% · Ready"
 size = 13.0

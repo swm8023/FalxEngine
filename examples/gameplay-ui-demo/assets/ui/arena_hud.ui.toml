@@ -31,7 +31,8 @@ id = "hud_player_label"
 parent = "hud_bar"
 [nodes.style]
 flex_grow = 1.0
-height = { px = 24.0 }
+height = { px = 32.0 }
+align_items = "center"
 [nodes.text]
 content = "Arena HUD Loading..."
 size = 14.0

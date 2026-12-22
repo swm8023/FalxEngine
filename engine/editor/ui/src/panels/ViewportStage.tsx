@@ -291,26 +291,6 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           </div>
 
           <div className="vp-hud-tl">
-            {isPlaying && (
-              <div
-                id="play-mode-banner"
-                className="vp-pill"
-                style={{
-                  borderColor: playStatus === "faulted" ? "rgba(239,68,68,0.6)" : "rgba(74,222,128,0.5)",
-                  color: playStatus === "faulted" ? "#fca5a5" : "#86efac",
-                }}
-              >
-                <strong>
-                  {playStatus === "faulted"
-                    ? "Play Mode · 脚本异常"
-                    : playStatus === "paused"
-                    ? "Play Mode · 已暂停"
-                    : "Play Mode · 运行中"}
-                </strong>
-                <span className="pill-sep" />
-                <span>{playFault ? playFault : "Shift+Esc 随时退出"}</span>
-              </div>
-            )}
             {activeTab.kind === "model" && (
               <div id="model-editor-bar" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <div className="vp-pill">
@@ -363,16 +343,40 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
               </button>
             )}
           </div>
+          {isPlaying && (
+            <div className="vp-hud-tr" style={{ pointerEvents: "none" }}>
+              <div
+                id="play-mode-banner"
+                className="vp-pill"
+                style={{
+                  borderColor: playStatus === "faulted" ? "rgba(239,68,68,0.6)" : "rgba(74,222,128,0.5)",
+                  color: playStatus === "faulted" ? "#fca5a5" : "#86efac",
+                }}
+              >
+                <strong>
+                  {playStatus === "faulted"
+                    ? "Play Mode · 脚本异常"
+                    : playStatus === "paused"
+                    ? "Play Mode · 已暂停"
+                    : "Play Mode · 运行中"}
+                </strong>
+                <span className="pill-sep" />
+                <span>{playFault ? playFault : "Shift+Esc 随时退出"}</span>
+              </div>
+            </div>
+          )}
 
           {activeTab.kind==="model" && modelInfo?.uid===activeTab.uid && bridge && !isMock &&
             !!(modelInfo.binding_error || modelInfo.info?.skins.length || modelInfo.animations.length || modelInfo.sub_assets.filter(s=>s.kind==="Mesh").length>1) &&
             <MotionViewport key={activeTab.uid} model={modelInfo} bridge={bridge} />}
-          <div className="vp-hud-bl">
-            <span>{sceneNavigation
-              ? navigating ? `WASD 移动 · Q/E 升降 · 滚轮调速 · ${navigating === "held" ? "松开右键退出" : "Esc 退出"}`
-                : "按住右键漫游　F 聚焦　G 辅助"
-              : "拖动旋转视角 · 滚轮缩放 · 双击资源打开独立标签页"}</span>
-          </div>
+          {!isPlaying && (
+            <div className="vp-hud-bl">
+              <span>{sceneNavigation
+                ? navigating ? `WASD 移动 · Q/E 升降 · 滚轮调速 · ${navigating === "held" ? "松开右键退出" : "Esc 退出"}`
+                  : "按住右键漫游　F 聚焦　G 辅助"
+                : "拖动旋转视角 · 滚轮缩放 · 双击资源打开独立标签页"}</span>
+            </div>
+          )}
 
           {ready && !bootError && activeTab.kind === "scene" && bridge && (
             <ViewportHud
