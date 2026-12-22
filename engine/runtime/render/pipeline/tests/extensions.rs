@@ -84,7 +84,7 @@ fn extension_order_scope_removal_and_pipeline_isolation() {
                 make_test_pass(1, 10, true, true),
                 make_test_pass(2, 20, true, true),
             ],
-        };
+         ui_passes: Vec::new() };
         renderer
             .draw(&mut dev, PbrShaders::web(&lib), &frame)
             .unwrap();
@@ -145,7 +145,7 @@ fn views_sharing_a_target_only_capture_glass_where_needed() {
             make_test_pass(1, 10, true, false),
             make_test_pass(1, 20, true, true),
         ],
-    };
+     ui_passes: Vec::new() };
     renderer
         .draw(&mut dev, PbrShaders::web(&lib), &frame)
         .unwrap();
@@ -228,7 +228,7 @@ fn extension_can_allocate_use_and_retire_its_own_keyed_history() {
         let frame = Frame {
             number: n,
             pbr_passes: vec![make_test_pass(1, 10, false, false)],
-        };
+         ui_passes: Vec::new() };
         renderer
             .draw(&mut dev, PbrShaders::web(&lib), &frame)
             .unwrap();
@@ -240,7 +240,7 @@ fn extension_can_allocate_use_and_retire_its_own_keyed_history() {
     let frame3 = Frame {
         number: 3,
         pbr_passes: vec![make_test_pass(1, 20, false, false)],
-    };
+     ui_passes: Vec::new() };
     renderer
         .draw(&mut dev, PbrShaders::web(&lib), &frame3)
         .unwrap();
@@ -348,7 +348,7 @@ fn extension_renderer_list_filters_by_layer_mask_and_participates_in_rg_culling(
             &Frame {
                 number: 1,
                 pbr_passes: vec![pass1.clone()],
-            },
+             ui_passes: Vec::new() },
         )
         .unwrap();
     let snap1 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
@@ -372,7 +372,7 @@ fn extension_renderer_list_filters_by_layer_mask_and_participates_in_rg_culling(
             &Frame {
                 number: 2,
                 pbr_passes: vec![pass2],
-            },
+             ui_passes: Vec::new() },
         )
         .unwrap();
     let snap2 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
@@ -407,7 +407,7 @@ fn frame_slot_preserves_offscreen_outputs_on_mid_frame_error() {
     let frame1 = Frame {
         number: 1,
         pbr_passes: vec![make_test_pass(1, 10, false, false)],
-    };
+     ui_passes: Vec::new() };
     renderer
         .draw(&mut dev, PbrShaders::web(&lib), &frame1)
         .unwrap();
@@ -424,7 +424,7 @@ fn frame_slot_preserves_offscreen_outputs_on_mid_frame_error() {
     let frame2 = Frame {
         number: 2,
         pbr_passes: vec![make_test_pass(1, 10, false, false)],
-    };
+     ui_passes: Vec::new() };
     assert!(
         renderer
             .draw(&mut dev, PbrShaders::web(&lib), &frame2)
@@ -440,7 +440,7 @@ fn frame_slot_preserves_offscreen_outputs_on_mid_frame_error() {
     let frame3 = Frame {
         number: 3,
         pbr_passes: vec![make_test_pass(1, 10, false, false)],
-    };
+     ui_passes: Vec::new() };
     renderer
         .draw(&mut dev, PbrShaders::web(&lib), &frame3)
         .unwrap();
@@ -580,7 +580,7 @@ fn custom_pass_tag_extension_compiles_on_demand_and_submits_draws() {
     let frame = Frame {
         number: 1,
         pbr_passes: vec![make_test_pass(1, 707, false, false)],
-    };
+     ui_passes: Vec::new() };
     renderer
         .draw(&mut dev, PbrShaders::web(&lib), &frame)
         .unwrap();

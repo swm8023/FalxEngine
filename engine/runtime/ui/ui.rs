@@ -4,6 +4,7 @@
 //! - `cosmic-text` multilingual shaping & shelf-packed RGBA8 glyph atlas (zero OS font scan)
 
 pub mod components;
+pub mod extract;
 pub mod glyph_atlas;
 pub mod interaction;
 pub mod layout;
@@ -11,6 +12,7 @@ pub mod loader;
 pub mod stack;
 
 pub use components::*;
+pub use extract::{UiDrawList, UiPass, UiQuadCmd, UiQuadMode, UiQuadTexture, extract_ui_draw_list};
 pub use glyph_atlas::{
     FALLBACK_FONT_BYTES, GLYPH_ATLAS_PAGE_SIZE, GlyphAtlasUpload, GlyphEntry, PositionedGlyph,
     TextShaperAndAtlas,

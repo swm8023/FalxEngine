@@ -124,7 +124,7 @@ fn main_stack_preserves_pass_order_history_and_preview_isolation() {
     let mut frame = Frame {
         number: 0,
         pbr_passes: vec![make_test_pass(1, 10, true, true)],
-    };
+     ui_passes: Vec::new() };
     frame.pbr_passes[0].post_process = PostProcessSettings {
         ao: true,
         fog: true,
@@ -243,7 +243,7 @@ fn pausing_a_feature_invalidates_only_its_own_history() {
     let mut frame = Frame {
         number: 0,
         pbr_passes: vec![make_test_pass(1, 10, false, false)],
-    };
+     ui_passes: Vec::new() };
     let mut draw = |ssr, exposure_mode| {
         frame.number += 1;
         frame.pbr_passes[0].post_process = PostProcessSettings {
@@ -384,7 +384,7 @@ fn deferred_without_post_keeps_velocity_and_shares_the_grid_with_glass() {
         let frame = Frame {
             number,
             pbr_passes: vec![pass.clone()],
-        };
+         ui_passes: Vec::new() };
         assert!(
             renderer
                 .draw(device, PbrShaders::web(&lib), &frame)
@@ -593,7 +593,7 @@ fn primary_scene_color_falls_back_to_rgba16float_and_planar_keeps_rgba16float() 
     let frame = Frame {
         number: 1,
         pbr_passes: vec![pass.clone()],
-    };
+     ui_passes: Vec::new() };
     assert!(renderer.draw(&mut dev_r11, PbrShaders::web(&lib), &frame).unwrap());
     dev_r11.validate_last_submission_bind_groups().unwrap();
     let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
@@ -655,7 +655,7 @@ fn deferred_handles_over_32768_persistent_slots_without_downgrading() {
     let frame = Frame {
         number: 1,
         pbr_passes: vec![pass],
-    };
+     ui_passes: Vec::new() };
     assert!(renderer.draw(&mut device, PbrShaders::web(&lib), &frame).unwrap());
     device.validate_last_submission_bind_groups().unwrap();
     let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
@@ -741,7 +741,7 @@ fn custom_deferred_shader_shares_gbuffer_and_non_deferred_routes_to_extras() {
     let frame = Frame {
         number: 1,
         pbr_passes: vec![pass],
-    };
+     ui_passes: Vec::new() };
     assert!(renderer.draw(&mut device, PbrShaders::web(&lib), &frame).unwrap());
     device.validate_last_submission_bind_groups().unwrap();
 

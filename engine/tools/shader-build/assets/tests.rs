@@ -1271,3 +1271,40 @@ struct VsOut {
         assert_eq!(groups[0][3].name, "screen_ao");
     }
 }
+
+#[test]
+fn ui_2d_shader_compiles_for_web_and_vulkan() {
+    for target in [ShaderTarget::Web, ShaderTarget::Vulkan] {
+        let lib = build_assets(
+            workspace_root(),
+            &Sources::new(),
+            &[ShaderRequest::new("engine/ui.shader.toml")],
+            target,
+        )
+        .unwrap();
+        assert_eq!(lib.variants.len(), 2, "expected OUTPUT_SRGB=false and true");
+        for v in &lib.variants {
+            assert_eq!(v.role, "ui_2d");
+            assert_eq!(v.blend, "alpha");
+            assert_eq!(v.bindings.len(), 4);
+            assert_eq!(v.bindings[0].name, "ui_batch");
+            assert_eq!(v.bindings[1].name, "quads");
+            assert_eq!(v.bindings[2].name, "ui_tex");
+            assert_eq!(v.bindings[3].name, "ui_sampler");
+            assert_eq!(v.stages.len(), 2);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires DXC from the Windows SDK or FALX_DXC"]
+fn ui_2d_shader_compiles_for_dx12() {
+    let lib = build_assets(
+        workspace_root(),
+        &Sources::new(),
+        &[ShaderRequest::new("engine/ui.shader.toml")],
+        ShaderTarget::Dx12,
+    )
+    .unwrap();
+    assert_eq!(lib.variants.len(), 2);
+}

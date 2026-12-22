@@ -55,6 +55,7 @@ pub fn render_frame(
     let mut frame = Frame {
         number,
         pbr_passes: Vec::new(),
+        ui_passes: Vec::new(),
     };
     for (delta, cameras) in extracted {
         let scene = scenes

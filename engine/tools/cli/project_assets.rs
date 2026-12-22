@@ -31,6 +31,7 @@ const POST: &str = "engine/post.shader.toml";
 const VELOCITY: &str = "engine/velocity.shader.toml";
 const LIGHT_TILES: &str = "engine/light_tiles.shader.toml";
 const SKINNING: &str = "engine/skinning.shader.toml";
+pub const UI: &str = "engine/ui.shader.toml";
 
 /// On-demand disk-backed project handle with zero whole-project memory cap.
 pub struct DiskProject {
@@ -136,12 +137,16 @@ pub fn editor_shader_library(root: &Path) -> Result<ShaderLibrary> {
         ShaderRequest::new(VELOCITY),
         ShaderRequest::new(SKINNING),
         ShaderRequest::new(LIGHT_TILES),
+        ShaderRequest::new(UI),
     ];
     let mut library =
         shader_build::build_assets(root, &BTreeMap::new(), &requests, ShaderTarget::Web)?;
     library
         .shader_uids
         .insert(builtin_uids::lit_shader().to_canonical(), LIT.into());
+    library
+        .shader_uids
+        .insert(builtin_uids::ui_shader().to_canonical(), UI.into());
     Ok(library)
 }
 
@@ -247,11 +252,15 @@ pub fn project_shader_library_from_store(
     requests.push(ShaderRequest::new(VELOCITY));
     requests.push(ShaderRequest::new(SKINNING));
     requests.push(ShaderRequest::new(LIGHT_TILES));
+    requests.push(ShaderRequest::new(UI));
 
     let mut library = shader_build::build_assets(root, &shader_sources, &requests, target)?;
     library
         .shader_uids
         .insert(builtin_uids::lit_shader().to_canonical(), LIT.into());
+    library
+        .shader_uids
+        .insert(builtin_uids::ui_shader().to_canonical(), UI.into());
     for (uid, path) in custom_shaders {
         library.shader_uids.insert(uid.to_canonical(), path);
     }
