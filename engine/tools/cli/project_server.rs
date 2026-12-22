@@ -645,6 +645,7 @@ impl ProjectServer {
                 }
             }
             ("GET", "/api/project/bootstrap") => self.api_bootstrap(),
+            ("GET", "/api/project/scripts") => self.api_scripts(),
             ("POST", "/api/project/rescan") => self.api_rescan(),
             ("PUT", "/api/project/files") => self.api_save_files(&req.body),
             ("POST", "/api/assets/import") => self.api_import_asset(&req),
@@ -695,6 +696,26 @@ impl ProjectServer {
             }
         }
         Ok(out)
+    }
+
+    fn api_scripts(&self) -> HttpResponse {
+        let mut out = BTreeMap::new();
+        let Ok(files) = self.store.list_files() else {
+            return HttpResponse::text(500, "failed listing project files");
+        };
+        for rel in files {
+            let lower = rel.to_ascii_lowercase();
+            if !(lower.ends_with(".rhai") || lower.ends_with(".ui.toml")) {
+                continue;
+            }
+            if let Ok(bytes) = self.store.read_file(&rel)
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                out.insert(rel, text);
+            }
+        }
+        let payload = serde_json::json!({ "files": out });
+        HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
     }
 
     fn api_bootstrap(&self) -> HttpResponse {
@@ -1465,7 +1486,10 @@ fn is_lightweight_authoring_file(rel: &str) -> bool {
         return true;
     }
     let lower = rel.to_ascii_lowercase();
-    lower.ends_with(".toml") || lower.ends_with(".meta") || lower.ends_with(".wesl")
+    lower.ends_with(".toml")
+        || lower.ends_with(".meta")
+        || lower.ends_with(".wesl")
+        || lower.ends_with(".rhai")
 }
 
 fn parse_query(query: Option<&str>) -> HashMap<String, String> {

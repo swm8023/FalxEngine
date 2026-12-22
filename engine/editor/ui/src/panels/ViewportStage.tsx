@@ -11,7 +11,29 @@ import { PreviewViews } from "./PreviewViews";
 import { SceneToolbar } from "./SceneToolbar";
 import { useViewState } from "@/core/navigation";
 import { TextureEditorView } from "./TextureEditorView";
-import type { ModelInspection } from "@/core/types";
+import type { EditorInputEvent, ModelInspection } from "@/core/types";
+
+const PLAY_KEY_CODES = new Set([
+  "A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z",
+  "Digit0","Digit1","Digit2","Digit3","Digit4","Digit5","Digit6","Digit7","Digit8","Digit9",
+  "Space","Enter","Escape","Backspace","Delete","Tab",
+  "ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End","PageUp","PageDown",
+  "ShiftLeft","ShiftRight","ControlLeft","ControlRight","AltLeft","AltRight",
+  "F1","F2","F3","F4","F5","F6","F7","F8","F9","F10","F11","F12",
+]);
+
+function mapPlayKeyCode(code: string): string | null {
+  if (!code) return null;
+  const candidate = code.startsWith("Key") ? code.slice(3) : code;
+  return PLAY_KEY_CODES.has(candidate) ? candidate : null;
+}
+
+function mapPlayButton(button: number): "left" | "right" | "middle" | null {
+  if (button === 0) return "left";
+  if (button === 2) return "right";
+  if (button === 1) return "middle";
+  return null;
+}
 
 interface ViewportStageProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -39,9 +61,13 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     tabs,
     activeTabId,
     materialPreviewShape,
+    playStatus,
+    playFault,
     activateTab,
     closeTab,
     setMaterialPreviewShape,
+    stopPlay,
+    pollPlayState,
   } = useEditorStore(
     useShallow((s) => ({
       bridge: s.bridge,
@@ -53,9 +79,13 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
       tabs: s.tabs,
       activeTabId: s.activeTabId,
       materialPreviewShape: s.materialPreviewShape,
+      playStatus: s.playStatus,
+      playFault: s.playFault,
       activateTab: s.activateTab,
       closeTab: s.closeTab,
       setMaterialPreviewShape: s.setMaterialPreviewShape,
+      stopPlay: s.stopPlay,
+      pollPlayState: s.pollPlayState,
     }))
   );
   const { focusMode, setFocusMode } = useWorkbenchStore();
@@ -89,10 +119,106 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
   }, [activeTab.kind, activeTab.uid, bridge]);
 
   const isMock = bridge?.mode === "mock";
+  const isPlaying = playStatus !== "editing";
   const navigating = useViewState(s => s.flying);
   const sceneNavigation = ready && !isMock && activeTab.kind === "scene";
   const viewsRef = useRef<{ reset: () => void }>(null);
   const [renderScale, setRenderScale] = useState("auto");
+
+  useEffect(() => {
+    if (!isPlaying || !bridge) return;
+    const timer = window.setInterval(() => pollPlayState(), 100);
+    return () => window.clearInterval(timer);
+  }, [isPlaying, bridge, pollPlayState]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!isPlaying || !bridge || !canvas) return;
+    canvas.focus({ preventScroll: true });
+    const toLocal = (ev: PointerEvent): [number, number] => {
+      const rect = canvas.getBoundingClientRect();
+      return [ev.clientX - rect.left, ev.clientY - rect.top];
+    };
+    const send = (ev: EditorInputEvent | EditorInputEvent[]) => {
+      try {
+        bridge.pushInput(ev);
+      } catch {}
+    };
+    const onMove = (ev: PointerEvent) => {
+      const [x, y] = toLocal(ev);
+      send({ type: "pointer_move", x, y });
+    };
+    const onDown = (ev: PointerEvent) => {
+      canvas.focus({ preventScroll: true });
+      const button = mapPlayButton(ev.button);
+      if (!button) return;
+      const [x, y] = toLocal(ev);
+      send({ type: "pointer_down", button, x, y });
+    };
+    const onUp = (ev: PointerEvent) => {
+      const button = mapPlayButton(ev.button);
+      if (!button) return;
+      const [x, y] = toLocal(ev);
+      send({ type: "pointer_up", button, x, y });
+    };
+    const onLeave = () => send({ type: "pointer_leave" });
+    const onWheel = (ev: WheelEvent) => {
+      ev.preventDefault();
+      const scale = ev.deltaMode === 1 ? 16 : 1;
+      send({ type: "wheel", dx: ev.deltaX * scale, dy: ev.deltaY * scale });
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.code === "Escape") {
+        if (ev.shiftKey) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          stopPlay();
+          return;
+        }
+        const st = useEditorStore.getState();
+        if (!st.uiCapturedKeyboard) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          stopPlay();
+          return;
+        }
+      }
+      const batch: EditorInputEvent[] = [];
+      const key = mapPlayKeyCode(ev.code);
+      if (key) batch.push({ type: "key_down", key });
+      if (ev.key && ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        batch.push({ type: "text_input", text: ev.key });
+      }
+      if (batch.length) {
+        ev.preventDefault();
+        send(batch);
+      }
+    };
+    const onKeyUp = (ev: KeyboardEvent) => {
+      const key = mapPlayKeyCode(ev.code);
+      if (key) send({ type: "key_up", key });
+    };
+    const onBlur = () => send({ type: "focus_lost" });
+
+    canvas.addEventListener("pointermove", onMove);
+    canvas.addEventListener("pointerdown", onDown);
+    canvas.addEventListener("pointerup", onUp);
+    canvas.addEventListener("pointerleave", onLeave);
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("keydown", onKeyDown, { capture: true });
+    window.addEventListener("keyup", onKeyUp, { capture: true });
+    window.addEventListener("blur", onBlur);
+    return () => {
+      canvas.removeEventListener("pointermove", onMove);
+      canvas.removeEventListener("pointerdown", onDown);
+      canvas.removeEventListener("pointerup", onUp);
+      canvas.removeEventListener("pointerleave", onLeave);
+      canvas.removeEventListener("wheel", onWheel);
+      window.removeEventListener("keydown", onKeyDown, { capture: true });
+      window.removeEventListener("keyup", onKeyUp, { capture: true });
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [isPlaying, bridge, canvasRef, stopPlay]);
 
   const quality = <select id="viewport-scale" value={renderScale} aria-label="视口渲染比例"
               title="自动采用项目推荐精度。更高比例会增加显存占用和渲染时间。"
@@ -152,10 +278,10 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           className="viewport-wrap"
           hidden={activeTab.kind === "texture"}
         >
-          <canvas id="viewport" tabIndex={-1} ref={canvasRef} className="viewport-canvas"
-            data-flying={!!navigating} data-scene={sceneNavigation}
+          <canvas id="viewport" tabIndex={0} ref={canvasRef} className="viewport-canvas"
+            data-flying={!!navigating} data-scene={sceneNavigation} data-play-status={playStatus}
             data-render-scale={renderScale} aria-label="场景视口" />
-          {sceneNavigation && bridge && <ViewportOverlay canvasRef={canvasRef} bridge={bridge} />}
+          {sceneNavigation && !isPlaying && bridge && <ViewportOverlay canvasRef={canvasRef} bridge={bridge} />}
           <div id="loading" className="loading-overlay" role="status" hidden={ready && !bootError}>
             {bootError ? `初始化失败: ${bootError}` : bridge?.mode === "native" ? "正在加载原生视口…" : "正在初始化 WebGPU…"}
             {bootError && bridge?.mode === "native" && <>
@@ -165,6 +291,26 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           </div>
 
           <div className="vp-hud-tl">
+            {isPlaying && (
+              <div
+                id="play-mode-banner"
+                className="vp-pill"
+                style={{
+                  borderColor: playStatus === "faulted" ? "rgba(239,68,68,0.6)" : "rgba(74,222,128,0.5)",
+                  color: playStatus === "faulted" ? "#fca5a5" : "#86efac",
+                }}
+              >
+                <strong>
+                  {playStatus === "faulted"
+                    ? "Play Mode · 脚本异常"
+                    : playStatus === "paused"
+                    ? "Play Mode · 已暂停"
+                    : "Play Mode · 运行中"}
+                </strong>
+                <span className="pill-sep" />
+                <span>{playFault ? playFault : "Shift+Esc 随时退出"}</span>
+              </div>
+            )}
             {activeTab.kind === "model" && (
               <div id="model-editor-bar" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <div className="vp-pill">

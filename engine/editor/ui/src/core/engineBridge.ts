@@ -2,12 +2,15 @@ import type { RgCaptureMode, RgSnapshot } from "./renderGraphBinary";
 import type { HudFrameStats } from "@/panels/profiler/profilerBinary";
 import type {
   CameraData,
+  EditorInputEvent,
   EditorStateSnapshot,
   ExportPlatform,
   LightingPath,
   MaterialData,
   ModelInspection,
+  PlayStateSnapshot,
   PostProcessSettings,
+  SceneGameplayData,
   StreamProgress,
   TextureInspection,
   TexturePlatform,
@@ -43,6 +46,14 @@ export interface EngineBridge {
   undo(): void;
   redo(): void;
   switchScene(sceneUid: string): void;
+  setSceneGameplay(gameplay: SceneGameplayData | null): void;
+
+  // Editor Play Mode (PIE)
+  playStart(): Promise<void>;
+  playPause(paused: boolean): void;
+  playStop(): void;
+  getPlayState(): PlayStateSnapshot;
+  pushInput(events: EditorInputEvent | EditorInputEvent[]): void;
   previewCamera?(pose: ViewPose, cut: boolean): void;
   focusEntity?(id: number, aspect: number): void;
   setProjection?(axis: number, height?: number): void;

@@ -14,12 +14,16 @@ import {
 import type {
   AssetRecord,
   CameraData,
+  EditorInputEvent,
   EditorStateSnapshot,
   ExportPlatform,
   LightingPath,
   MaterialData,
   ModelInspection,
+  PlayStateSnapshot,
+  PlayStatus,
   SceneEntity,
+  SceneGameplayData,
   StreamProgress,
   TextureInspection,
   TexturePlatform,
@@ -101,6 +105,8 @@ export class MockEngineBridge implements EngineBridge {
   private dirty = false;
   private nextId = 10;
   private activeSceneUid = "00000000-0000-4000-8000-000000000001";
+  private sceneGameplay: SceneGameplayData | null = null;
+  private mockPlayStatus: PlayStatus = "editing";
   private lightingPath: LightingPath = "deferred";
   private postProcess = EMPTY_POST_PROCESS;
   private postProcessBypass = false;
@@ -326,7 +332,12 @@ export class MockEngineBridge implements EngineBridge {
       postProcess: this.postProcess,
       postProcessDefaults: EMPTY_POST_PROCESS,
       postProcessBypass: this.postProcessBypass,
-      scene: { uid: this.activeSceneUid, name: "Main Scene", entities: JSON.parse(JSON.stringify(this.entities)) },
+      scene: {
+        uid: this.activeSceneUid,
+        name: "Main Scene",
+        gameplay: this.sceneGameplay,
+        entities: JSON.parse(JSON.stringify(this.entities)),
+      },
       assets: this.assets.map((a) => ({ ...a })),
       pendingWrites: [],
       pendingDeletes: [],
@@ -733,6 +744,43 @@ export class MockEngineBridge implements EngineBridge {
     this.previewKind = kind;
     this.previewUid = uid;
     this.previewShape = shape;
+  }
+
+  setSceneGameplay(gameplay: SceneGameplayData | null): void {
+    this.sceneGameplay = gameplay;
+    this.dirty = true;
+  }
+
+  async playStart(): Promise<void> {
+    this.mockPlayStatus = "playing";
+  }
+
+  playPause(paused: boolean): void {
+    if (this.mockPlayStatus !== "editing") {
+      this.mockPlayStatus = paused ? "paused" : "playing";
+    }
+  }
+
+  playStop(): void {
+    this.mockPlayStatus = "editing";
+  }
+
+  getPlayState(): PlayStateSnapshot {
+    return {
+      active: this.mockPlayStatus !== "editing",
+      status: this.mockPlayStatus,
+      fault: null,
+      activeScene: this.mockPlayStatus !== "editing" ? this.activeSceneUid : null,
+      uiCapturedPointer: false,
+      uiCapturedKeyboard: false,
+      stopRequested: false,
+      newLogs: [],
+      newErrors: [],
+    };
+  }
+
+  pushInput(_events: EditorInputEvent | EditorInputEvent[]): void {
+    // Mock preview ignores runtime gameplay input.
   }
 
   setRenderGraphCaptureMode(mode: RgCaptureMode): void {

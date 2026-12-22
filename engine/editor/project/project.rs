@@ -270,7 +270,12 @@ impl DirectoryProject {
                 manifest.entry_scene
             ),
         )?;
-        let active_scene = manifest.entry_scene;
+        let startup = manifest.effective_editor_startup_scene();
+        let active_scene = if registry.get(startup).is_some() {
+            startup
+        } else {
+            manifest.entry_scene
+        };
         let mut proj = Self {
             manifest,
             settings,
@@ -307,7 +312,12 @@ impl DirectoryProject {
                 manifest.entry_scene
             ),
         )?;
-        let active_scene = manifest.entry_scene;
+        let startup = manifest.effective_editor_startup_scene();
+        let active_scene = if registry.get(startup).is_some() {
+            startup
+        } else {
+            manifest.entry_scene
+        };
         let mut proj = Self {
             manifest,
             settings,

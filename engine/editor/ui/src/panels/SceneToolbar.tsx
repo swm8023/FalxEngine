@@ -24,6 +24,9 @@ const icons = {
   globe: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM2 12h20M12 2Q4 12 12 22Q20 12 12 2Z",
   snap: "M3 4h5v10a4 4 0 1 0 8 0V4h5v10a9 9 0 1 1-18 0zM3 8h5M16 8h5",
   local: "M4 20L19 5M15 5h4v4M4 4v16h16M1 7l3-3 3 3M17 17l3 3-3 3",
+  play: "M7 5l12 7-12 7Z",
+  pause: "M7 5h4v14H7zM13 5h4v14h-4z",
+  stop: "M6 6h12v12H6z",
 };
 type Glyph = keyof typeof icons;
 function Glyph({ name }: { name: Glyph }) {
@@ -201,6 +204,11 @@ export function SceneToolbar({
   const locked = flight === "locked";
   const bridge = useEditorStore((v) => v.bridge);
   const selected = useEditorStore((v) => v.selectedEntityId);
+  const playStatus = useEditorStore((v) => v.playStatus);
+  const startPlay = useEditorStore((v) => v.startPlay);
+  const togglePausePlay = useEditorStore((v) => v.togglePausePlay);
+  const stopPlay = useEditorStore((v) => v.stopPlay);
+  const isPlaying = playStatus !== "editing";
   const choose = (tool: number) => set({ tool, clean: false });
   const focus = () => {
     const canvas = canvasRef.current;
@@ -228,8 +236,8 @@ export function SceneToolbar({
             aria-label={name}
             data-tip={name + " (" + key[i] + ")"}
             aria-keyshortcuts={key[i]}
-            aria-pressed={!flying && s.tool === i}
-            disabled={flying}
+            aria-pressed={!flying && !isPlaying && s.tool === i}
+            disabled={flying || isPlaying}
             onClick={() => choose(i)}
           >
             <Glyph name={glyphs[i]} />
@@ -267,7 +275,7 @@ export function SceneToolbar({
           type="button"
           aria-label="聚焦"
           data-tip="聚焦 (F)"
-          disabled={selected === null || flying}
+          disabled={selected === null || flying || isPlaying}
           onClick={focus}
         >
           <Glyph name="focus" />
@@ -278,6 +286,7 @@ export function SceneToolbar({
             id="vt-fly"
             aria-label="锁定漫游"
             aria-pressed={locked}
+            disabled={isPlaying}
             data-tip={locked ? "退出漫游 (Esc)" : "锁定漫游 · Esc 退出"}
             onClick={() => canvasRef.current?.dispatchEvent(new Event("falx-fly"))}
           >
@@ -285,6 +294,72 @@ export function SceneToolbar({
             {locked && "漫游中"}
           </button>
           <NavigationSettings onReset={reset} />
+        </div>
+        <i />
+        <div className="vt-play-group" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          {!isPlaying ? (
+            <button
+              id="vt-play"
+              type="button"
+              aria-label="运行场景 (Play)"
+              data-tip="原地运行当前场景 (PIE)"
+              style={{ color: "#4ade80", display: "inline-flex", alignItems: "center", gap: 4, padding: "0 8px" }}
+              onClick={() => void startPlay()}
+            >
+              <Glyph name="play" />
+              <span>Play</span>
+            </button>
+          ) : (
+            <>
+              <button
+                id="vt-pause"
+                type="button"
+                aria-label={playStatus === "paused" ? "继续运行" : "暂停运行"}
+                aria-pressed={playStatus === "paused"}
+                disabled={playStatus === "faulted"}
+                data-tip={playStatus === "paused" ? "继续运行 (Resume)" : "暂停运行 (Pause)"}
+                style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "0 8px" }}
+                onClick={togglePausePlay}
+              >
+                <Glyph name={playStatus === "paused" ? "play" : "pause"} />
+                <span>{playStatus === "paused" ? "Resume" : "Pause"}</span>
+              </button>
+              <button
+                id="vt-stop"
+                type="button"
+                aria-label="停止运行 (Stop)"
+                data-tip="停止 Play Mode 并恢复编辑场景 (Shift+Esc)"
+                style={{ color: "#f87171", display: "inline-flex", alignItems: "center", gap: 4, padding: "0 8px" }}
+                onClick={stopPlay}
+              >
+                <Glyph name="stop" />
+                <span>Stop</span>
+              </button>
+              <span
+                id="vt-play-status"
+                data-status={playStatus}
+                style={{
+                  fontSize: 11,
+                  padding: "2px 6px",
+                  borderRadius: 4,
+                  background:
+                    playStatus === "faulted"
+                      ? "rgba(239,68,68,0.22)"
+                      : playStatus === "paused"
+                      ? "rgba(250,204,21,0.2)"
+                      : "rgba(74,222,128,0.18)",
+                  color:
+                    playStatus === "faulted"
+                      ? "#fca5a5"
+                      : playStatus === "paused"
+                      ? "#fde047"
+                      : "#86efac",
+                }}
+              >
+                {playStatus === "faulted" ? "脚本异常" : playStatus === "paused" ? "已暂停" : "运行中"}
+              </span>
+            </>
+          )}
         </div>
         <div className="vt-gap" />
         <RenderDocTools />

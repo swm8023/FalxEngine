@@ -48,7 +48,7 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: RuntimeHandl
   let velocity: Vec = [0, 0, 0];
   const editor = useEditorStore.getState;
   const scene = () => editor().activeTabId === "scene";
-  const enabled = () => editor().ready;
+  const enabled = () => editor().ready && editor().playStatus === "editing";
 
   let pending = false;
   function finish() {
@@ -267,7 +267,7 @@ export function attachNavigation(canvas: HTMLCanvasElement, engine: RuntimeHandl
   document.addEventListener("visibilitychange", finish, { signal });
   const unsubscribe = useEditorStore.subscribe((state, prev) => {
     const changed = state.projectEpoch !== prev.projectEpoch || state.snapshot.activeScene !== prev.snapshot.activeScene;
-    if (changed || state.activeTabId !== prev.activeTabId || !enabled()) finish();
+    if (changed || state.activeTabId !== prev.activeTabId || state.playStatus !== prev.playStatus || !enabled()) finish();
     if (changed) {
       useViewState.setState({ free: false });
       useViewportTools.setState({ projection: 0, preview: null });

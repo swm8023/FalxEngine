@@ -18,12 +18,15 @@ import {
 } from "./renderGraphBinary";
 import type {
   CameraData,
+  EditorInputEvent,
   EditorStateSnapshot,
   ExportPlatform,
   LightingPath,
   MaterialData,
   ModelInspection,
+  PlayStateSnapshot,
   PostProcessSettings,
+  SceneGameplayData,
   StreamProgress,
   TextureInspection,
   TexturePlatform,
@@ -467,6 +470,67 @@ export class EditorEngineBridge implements EngineBridge {
   ): void {
     this.reqEngine().call("editor_activate_preview", kind, uid, shape, animUid);
     this.client?.drainPendingDeps();
+  }
+
+  setSceneGameplay(gameplay: SceneGameplayData | null): void {
+    const engine = this.reqEngine();
+    engine.input(JSON.stringify(gameplay));
+    engine.call("editor_set_scene_gameplay");
+    this.client?.drainPendingDeps();
+  }
+
+  async playStart(): Promise<void> {
+    const engine = this.reqEngine();
+    let hotFiles: Record<string, string> = {};
+    try {
+      const resp = await fetch("/api/project/scripts", {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as { files?: Record<string, string> };
+        if (data?.files) hotFiles = data.files;
+      }
+    } catch {
+      // Ignore if running without /api/project/scripts; local cached files will be used.
+    }
+    engine.input(JSON.stringify({ hot_files: hotFiles }));
+    engine.call("editor_play_start");
+    this.client?.drainPendingDeps();
+  }
+
+  playPause(paused: boolean): void {
+    this.reqEngine().call("editor_play_pause", paused);
+  }
+
+  playStop(): void {
+    this.reqEngine().call("editor_play_stop");
+  }
+
+  getPlayState(): PlayStateSnapshot {
+    const engine = this.engine;
+    if (!engine) {
+      return {
+        active: false,
+        status: "editing",
+        fault: null,
+        activeScene: null,
+        uiCapturedPointer: false,
+        uiCapturedKeyboard: false,
+        stopRequested: false,
+        newLogs: [],
+        newErrors: [],
+      };
+    }
+    engine.call("editor_play_state");
+    return JSON.parse(engine.decoder.decode(engine.output())) as PlayStateSnapshot;
+  }
+
+  pushInput(events: EditorInputEvent | EditorInputEvent[]): void {
+    const engine = this.engine;
+    if (!engine) return;
+    engine.input(JSON.stringify(events));
+    engine.call("editor_push_input");
   }
 
   setRenderGraphCaptureMode(mode: RgCaptureMode): void {

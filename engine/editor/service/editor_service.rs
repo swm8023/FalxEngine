@@ -10,7 +10,7 @@ use falx_build::{
 };
 use falx_runtime::{
     fileloader::{
-        cooked::{CookedAsset, LightKind},
+        cooked::{CookedAsset, LightKind, SceneGameplayData},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     foundation::{
@@ -993,6 +993,17 @@ impl Editor {
         })
     }
 
+    pub fn set_scene_gameplay(&mut self, gameplay: Option<SceneGameplayData>) -> Result<()> {
+        let normalized = gameplay.filter(|g| !g.is_empty());
+        let path = self.project.active_scene_path()?;
+        let uid = self.project.active_scene;
+        self.transaction_single_file(path, Some(uid), |p| {
+            let mut scene = p.active_scene_toml()?;
+            scene.gameplay = normalized;
+            p.write_active_scene(&scene)
+        })
+    }
+
     pub fn state_json(&self) -> String {
         let scene = self.project.active_scene_toml().ok();
         let assets: Vec<serde_json::Value> = self
@@ -1043,6 +1054,7 @@ impl Editor {
             "redo": !self.redo.is_empty(),
             "activeScene": self.project.active_scene.to_canonical(),
             "entryScene": self.project.manifest.entry_scene.to_canonical(),
+            "editorStartupScene": self.project.manifest.effective_editor_startup_scene().to_canonical(),
             "lightingPath": self.project.settings.lighting_path,
             "postProcess": self.project.settings.post_process,
             "postProcessDefaults": PostProcessSettings::default(),
@@ -1075,6 +1087,131 @@ mod tests {
         assert!(editor.dirty());
         editor.project.set_file(path.into(), b"first".to_vec());
         assert!(!editor.dirty());
+    }
+
+    #[test]
+    fn editor_startup_scene_gameplay_edit_and_world_play_isolation() {
+        use falx_runtime::{
+            application::Application,
+            foundation::WorldId,
+            gameplay::{PlayConfig, PlayStatus, WORLD_PLAY},
+            scene::LocalTransform,
+        };
+        use std::sync::Arc;
+
+        let mut editor = Editor::new(DirectoryProject::new("PieTest"));
+        let entry_uid = editor.project.manifest.entry_scene;
+        let second_uid = editor.create_scene("scenes", "arena").unwrap();
+
+        // Configure editor_startup_scene distinct from entry_scene and verify reopen picks it.
+        editor.project.manifest.editor_startup_scene = Some(second_uid);
+        let manifest_bytes = editor.project.manifest.to_toml_bytes().unwrap();
+        editor.project.set_file("project.toml".into(), manifest_bytes);
+        let reopened = DirectoryProject::from_files(editor.project.files.clone()).unwrap();
+        assert_eq!(reopened.manifest.entry_scene, entry_uid);
+        assert_eq!(reopened.active_scene, second_uid);
+
+        // Add a Rhai GameMode script and bind it to active scene via set_scene_gameplay + Undo/Redo.
+        let mut editor = Editor::new(reopened);
+        let script_uid = AssetUid::deterministic("pie.test", "/scripts/move_cube");
+        editor.project.set_file(
+            "scripts/move_cube.rhai".into(),
+            b"fn on_update(ctx, dt) { let c = ctx.world.find_entity(\"Cube\"); if c > 0 { let p = ctx.world.get_position(c); ctx.world.set_position(c, p[0] + dt * 5.0, p[1], p[2]); } }"
+                .to_vec(),
+        );
+        editor.project.set_file(
+            "scripts/move_cube.rhai.meta".into(),
+            format!("uid = \"{script_uid}\"\nimporter_version = 1\nkind = \"script\"\n")
+                .into_bytes(),
+        );
+        editor.project.rescan().unwrap();
+        editor.switch_scene(entry_uid).unwrap();
+        editor.acknowledge_save();
+
+        let gp = SceneGameplayData {
+            game_mode: Some(script_uid),
+            initial_ui: None,
+        };
+        editor.set_scene_gameplay(Some(gp)).unwrap();
+        assert_eq!(editor.project.active_scene_toml().unwrap().gameplay, Some(gp));
+        editor.undo();
+        assert_eq!(editor.project.active_scene_toml().unwrap().gameplay, None);
+        editor.redo();
+        assert_eq!(editor.project.active_scene_toml().unwrap().gameplay, Some(gp));
+        let undo_len_before_play = editor.undo.len();
+
+        // Hot-cook into Application WORLD_MAIN + isolated WORLD_PLAY.
+        let mut loaded = BTreeMap::new();
+        let (scene, cooked, _) =
+            asset_ops::cook_play_closure_streaming(&mut editor.project, CookPlatform::Pc, &mut loaded)
+                .unwrap();
+        let batch: Vec<_> = cooked.into_iter().map(|(u, a)| (u, Arc::new(a))).collect();
+        let mut app = Application::default();
+        app.assets.load_cooked_batch(&batch);
+        app.load_world_in_slot(WorldId(1), &scene, 640, 480).unwrap();
+        app.set_active_world(WorldId(1)).unwrap();
+
+        let main_cube = app.worlds[&WorldId(1)].source_id_to_entity[&4];
+        let main_pos_before = app.worlds[&WorldId(1)]
+            .ecs
+            .get::<LocalTransform>(main_cube)
+            .unwrap()
+            .0
+            .translation;
+
+        let play_cfg = PlayConfig {
+            world_id: WORLD_PLAY,
+            ..Default::default()
+        };
+        app.start_play_session(play_cfg, Some(entry_uid), &scene, 640, 480)
+            .unwrap();
+        app.frame(0.2).unwrap();
+
+        // WORLD_PLAY moved Cube by +1.0 on X; WORLD_MAIN and Editor undo stack remain untouched!
+        let play_cube = app.worlds[&WORLD_PLAY].source_id_to_entity[&4];
+        let play_pos = app.worlds[&WORLD_PLAY]
+            .ecs
+            .get::<LocalTransform>(play_cube)
+            .unwrap()
+            .0
+            .translation;
+        assert!((play_pos[0] - (main_pos_before[0] + 1.0)).abs() < 1e-4);
+        assert_eq!(
+            app.worlds[&WorldId(1)]
+                .ecs
+                .get::<LocalTransform>(main_cube)
+                .unwrap()
+                .0
+                .translation,
+            main_pos_before
+        );
+
+        // Pause freezes WORLD_PLAY.
+        app.set_play_paused(true);
+        assert_eq!(app.play_session().unwrap().status, PlayStatus::Paused);
+        app.frame(0.5).unwrap();
+        let paused_pos = app.worlds[&WORLD_PLAY]
+            .ecs
+            .get::<LocalTransform>(play_cube)
+            .unwrap()
+            .0
+            .translation;
+        assert_eq!(paused_pos, play_pos);
+
+        // Stop destroys WORLD_PLAY and restores WORLD_MAIN losslessly.
+        app.stop_play_session(Some(WorldId(1)));
+        assert!(!app.worlds.contains_key(&WORLD_PLAY));
+        assert_eq!(app.active_world, Some(WorldId(1)));
+        assert_eq!(editor.undo.len(), undo_len_before_play);
+        assert_eq!(
+            app.worlds[&WorldId(1)]
+                .ecs
+                .get::<LocalTransform>(main_cube)
+                .unwrap()
+                .0
+                .translation,
+            main_pos_before
+        );
     }
 
     #[test]

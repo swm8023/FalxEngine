@@ -6,6 +6,7 @@ import {
   type AssetRecord,
   type EditorStateSnapshot,
   type EditorTab,
+  type PlayStatus,
 } from "./types";
 import { useConsoleStore } from "./consoleStore";
 import { useWorkbenchStore } from "./workbenchStore";
@@ -30,9 +31,20 @@ interface EditorStoreState {
   stateVersion: number;
   projectEpoch: number;
 
+  playStatus: PlayStatus;
+  playFault: string | null;
+  playActiveScene: string | null;
+  uiCapturedPointer: boolean;
+  uiCapturedKeyboard: boolean;
+
   setBridge: (bridge: EngineBridge) => void;
   markReady: (ready: boolean, bootError?: string | null) => void;
   syncFromBridge: () => void;
+
+  startPlay: () => Promise<void>;
+  togglePausePlay: () => void;
+  stopPlay: () => void;
+  pollPlayState: () => void;
 
   selectEntity: (id: number | null) => void;
   selectAsset: (uid: string | null) => void;
@@ -90,6 +102,12 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   stateVersion: 0,
   projectEpoch: 1,
 
+  playStatus: "editing",
+  playFault: null,
+  playActiveScene: null,
+  uiCapturedPointer: false,
+  uiCapturedKeyboard: false,
+
   setBridge: (bridge) =>
     set({
       bridge,
@@ -121,6 +139,86 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         stateVersion: s.stateVersion + 1,
       };
     });
+  },
+
+  startPlay: async () => {
+    const { bridge, activeTabId } = get();
+    if (!bridge) return;
+    if (activeTabId !== "scene") {
+      get().activateTab("scene");
+    }
+    try {
+      await bridge.playStart();
+      set({
+        playStatus: "playing",
+        playFault: null,
+        playActiveScene: get().snapshot.activeScene,
+        uiCapturedPointer: false,
+        uiCapturedKeyboard: false,
+      });
+      useConsoleStore.getState().push("进入 Play Mode（WORLD_PLAY 独立运行，Shift+Esc 退出）", "info");
+    } catch (err) {
+      useConsoleStore.getState().push(`启动 Play Mode 失败: ${(err as Error).message}`, "error");
+    }
+  },
+
+  togglePausePlay: () => {
+    const { bridge, playStatus } = get();
+    if (!bridge || (playStatus !== "playing" && playStatus !== "paused")) return;
+    const nextPaused = playStatus === "playing";
+    try {
+      bridge.playPause(nextPaused);
+      set({ playStatus: nextPaused ? "paused" : "playing" });
+    } catch (err) {
+      useConsoleStore.getState().push(`切换暂停失败: ${(err as Error).message}`, "error");
+    }
+  },
+
+  stopPlay: () => {
+    const { bridge, playStatus } = get();
+    if (!bridge || playStatus === "editing") return;
+    try {
+      bridge.playStop();
+    } catch (err) {
+      useConsoleStore.getState().push(`停止 Play Mode 失败: ${(err as Error).message}`, "error");
+    }
+    set({
+      playStatus: "editing",
+      playFault: null,
+      playActiveScene: null,
+      uiCapturedPointer: false,
+      uiCapturedKeyboard: false,
+    });
+    get().syncFromBridge();
+    useConsoleStore.getState().push("已退出 Play Mode，恢复编辑场景", "info");
+  },
+
+  pollPlayState: () => {
+    const { bridge, playStatus } = get();
+    if (!bridge || playStatus === "editing") return;
+    try {
+      const ps = bridge.getPlayState();
+      const consoleStore = useConsoleStore.getState();
+      for (const line of ps.newLogs) {
+        consoleStore.push(`[Play] ${line}`, "info");
+      }
+      for (const err of ps.newErrors) {
+        consoleStore.push(err, "error");
+      }
+      if (ps.stopRequested || !ps.active) {
+        get().stopPlay();
+        return;
+      }
+      set({
+        playStatus: ps.status,
+        playFault: ps.fault,
+        playActiveScene: ps.activeScene,
+        uiCapturedPointer: ps.uiCapturedPointer,
+        uiCapturedKeyboard: ps.uiCapturedKeyboard,
+      });
+    } catch {
+      // Ignore transient poll errors during teardown.
+    }
   },
 
   selectEntity: (id) => set({ selectedEntityId: id, selectedAssetUid: null }),
@@ -187,6 +285,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
   activateTab: (id) => {
     const s = get();
+    if (s.playStatus !== "editing") {
+      get().stopPlay();
+    }
     const tab = s.tabs.find((t) => t.id === id) || MAIN_SCENE_TAB;
     if (tab.kind === "model" && s.activeTabId === id) return;
     resetMotion(tab.kind === "model" ? tab.uid : "");
@@ -234,6 +335,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     })),
 
   resetForRescan: () => {
+    if (get().playStatus !== "editing") {
+      get().stopPlay();
+    }
     set((s) => ({
       selectedEntityId: null,
       selectedAssetUid: null,
