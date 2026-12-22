@@ -1,4 +1,4 @@
-use crate::{commands, project::Project};
+use crate::{commands, project::Project, streaming::Streaming};
 use falx_runtime::{
     application::browser as rt,
     wgpu_backend::{SurfaceTargetUnsafe, WgpuDevice, rwh},
@@ -78,41 +78,85 @@ fn device(hwnd: isize, target: &str) -> Result<String, String> {
     Ok(adapter)
 }
 
+impl Session {
+    pub fn resize(&self, width: u32, height: u32) {
+        // Id zero is reserved for host lifecycle events, never an IPC response.
+        let _ = self.sender.send(Call {
+            id: 0,
+            name: "resize".into(),
+            args: vec![json!(width), json!(height)],
+            input: vec![],
+        });
+    }
+}
+
 pub fn start(hwnd: isize, project: Project, channel: Channel) -> Session {
     let (sender, receiver) = mpsc::channel::<Call>();
     let thread = thread::spawn(move || {
         falx_runtime::profile_thread!("Editor");
+        use std::time::{Duration, Instant};
+        let mut stream = match Streaming::start(project.clone(), channel.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                channel.send(Event::Device(Err(e)));
+                return;
+            }
+        };
         let adapter = device(hwnd, &project.target);
         let ok = adapter.is_ok();
         channel.send(Event::Device(adapter));
         if !ok {
             return;
         }
-        let mut opened = false;
-        let mut outstanding = std::collections::BTreeSet::<String>::new();
         let mut latest = None;
-        for call in receiver {
+        let mut size = (0, 0);
+        let mut next = Instant::now();
+        let mut failure = None;
+        loop {
+            if failure.is_none()
+                && let Err(e) = stream.pump()
+            {
+                failure = Some(e);
+            }
+            let drawing = stream.opened && size.0 > 0 && size.1 > 0 && failure.is_none();
+            if drawing && Instant::now() >= next {
+                // Keep presenting when WebView2 is busy rendering panels or throttled.
+                next = Instant::now() + Duration::from_micros(16_667);
+                if let Err(e) = rt::tick(size.0, size.1) {
+                    failure = Some(e.0);
+                }
+            }
+            let mut wait = if drawing {
+                next.saturating_duration_since(Instant::now())
+            } else {
+                Duration::from_secs(1)
+            };
+            if stream.busy() {
+                wait = wait.min(Duration::from_millis(1));
+            }
+            let call = match receiver.recv_timeout(wait) {
+                Ok(call) => call,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let id = call.id;
-            let track = matches!(
-                call.name.as_str(),
-                "editor_open_bootstrap"
-                    | "editor_sync_backend"
-                    | "editor_pending_scene_deps"
-                    | "editor_apply_cooked_asset"
-            );
-            let applied = (call.name == "editor_apply_cooked_asset").then(|| {
-                call.args
-                    .first()
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned()
-            });
-            let opening = call.name == "editor_open_bootstrap";
-            if call.name == "resume" {
-                channel.send(Event::Reply(id, Ok(packet(json!(outstanding), &[]))));
+            if id == 0 {
+                if let Ok(bounds) = serde_json::from_value(Value::Array(call.args)) {
+                    size = bounds;
+                }
                 continue;
             }
             let result = match call.name.as_str() {
+                "open"
+                | "library"
+                | "preview"
+                | "editor_sync_backend"
+                | "editor_pending_scene_deps" => match stream.handle(call) {
+                    Ok(None) => continue,
+                    Ok(Some(reply)) => Ok(reply),
+                    Err(e) => Err(e),
+                },
+                "frame" if failure.is_some() => Err(failure.clone().unwrap()),
                 "capture" => {
                     crate::renderdoc::capture(hwnd, &project.target, id).and_then(|path| {
                         latest = Some(path.clone());
@@ -128,19 +172,8 @@ pub fn start(hwnd: isize, project: Project, channel: Channel) -> Session {
                     .and_then(crate::renderdoc::open)
                     .map(|_| packet(json!(0), &[])),
                 "folder" => crate::renderdoc::show_folder().map(|_| packet(json!(0), &[])),
-                _ => execute(call, &project, &mut opened),
+                _ => execute(call, &mut stream),
             };
-            if track && result.is_ok() {
-                if opening {
-                    outstanding.clear();
-                }
-                if let Some(uid) = applied {
-                    outstanding.remove(&uid);
-                }
-                if let Ok(deps) = rt::with(|s| serde_json::from_slice::<Vec<String>>(&s.output)) {
-                    outstanding.extend(deps);
-                }
-            }
             channel.send(Event::Reply(id, result));
         }
         rt::dispose();
@@ -157,7 +190,7 @@ pub fn packet(value: Value, bytes: &[u8]) -> Vec<u8> {
     response
 }
 
-fn execute(call: Call, project: &Project, opened: &mut bool) -> Result<Vec<u8>, String> {
+fn execute(call: Call, stream: &mut Streaming) -> Result<Vec<u8>, String> {
     let Call {
         name, args, input, ..
     } = call;
@@ -173,7 +206,7 @@ fn execute(call: Call, project: &Project, opened: &mut bool) -> Result<Vec<u8>, 
             {
                 return Err("invalid viewport query".into());
             }
-            rt::tick(w, h).map_err(|e| e.0)?;
+            // Overlay sampling is read-only. Frame production is clocked by the session.
             let geometry: Vec<_> = ids
                 .into_iter()
                 .map(|id| (id, falx_editor::session::editor_geometry(id, aspect)))
@@ -185,24 +218,13 @@ fn execute(call: Call, project: &Project, opened: &mut bool) -> Result<Vec<u8>, 
             };
             let frames = rt::with(|s| s.frames);
             return Ok(packet(
-                json!({ "frames": frames, "geometry": geometry }),
+                json!({ "frames": frames, "geometry": geometry, "progress": stream.status() }),
                 &stats,
             ));
         }
-        "library" => {
-            let library = project.shaders(&input)?;
-            // SAFETY: this exact library and its reflection were signed by the
-            // pinned builder for this project, protocol and device backend.
-            unsafe {
-                rt::install_native_library(library);
-            }
-            return Ok(packet(json!(0), &[]));
-        }
-        "attached" => return Ok(packet(json!(*opened), &[])),
-        "editor_open_bootstrap" => {
-            let value = commands::dispatch(&name, &args, input)?;
-            *opened = true;
-            value
+        "attached" => return Ok(packet(json!(stream.opened), &[])),
+        "editor_open_bootstrap" | "editor_apply_cooked_asset" | "editor_cache_texture_variant" => {
+            return Err("请更新桌面编辑器工作台".into());
         }
         _ => commands::dispatch(&name, &args, input)?,
     };

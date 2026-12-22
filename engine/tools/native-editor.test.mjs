@@ -65,6 +65,21 @@ test("Windows editor opens a single native viewport and shares analysis windows"
   // Switching WebViews must preserve a maximized client's bounds.
   await start.locator('[aria-label="最大化"]').click();
   await assertWorkArea(start);
+  await main.addInitScript(() => {
+    const send = window.fetch;
+    window.assetCalls = [];
+    window.pauseFrameQueries = false;
+    window.fetch = async function(url, options) {
+      if (typeof url === "string" && url.startsWith("/__falx/") && options?.body instanceof Uint8Array) {
+        const header = new TextDecoder().decode(options.body.subarray(0, 256)).split("\n")[0];
+        if (/^\["(asset|editor_apply_cooked_asset|editor_cache_texture_variant)"/.test(header)) window.assetCalls.push(header);
+        if (header.startsWith('["frame"')) {
+          while (window.pauseFrameQueries) await new Promise(resolve => setTimeout(resolve, 15));
+        }
+      }
+      return send.apply(this, arguments);
+    };
+  });
   await start.click("#submit");
   await start.waitForFunction(k => localStorage.getItem(k) !== null, pin, { timeout: 5000 });
   assert.deepEqual(prompts, []);
@@ -85,6 +100,25 @@ test("Windows editor opens a single native viewport and shares analysis windows"
   assert.equal(await main.evaluate(() => performance.getEntriesByType("resource")
     .some(r => r.name.includes("editor-runtime"))), false);
   assert.doesNotMatch(await main.innerText("#stream-progress"), /失败/);
+  assert.deepEqual(await main.evaluate(() => window.assetCalls), []);
+  // Pause only overlay queries. A single subsequent reply must include frames
+  // produced by the native clock while the page wasn't asking for any.
+  const advanced = await main.evaluate(async () => {
+    const view = document.querySelector("#viewport");
+    window.pauseFrameQueries = true;
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const before = Number(view.dataset.frames);
+    await new Promise(resolve => setTimeout(resolve, 800));
+    window.pauseFrameQueries = false;
+    return new Promise(resolve => {
+      const observer = new MutationObserver(() => {
+        observer.disconnect();
+        resolve(Number(view.dataset.frames) - before);
+      });
+      observer.observe(view, { attributes: true, attributeFilter: ["data-frames"] });
+    });
+  });
+  assert.ok(advanced > 1, "native rendering must advance without frame IPC");
   await main.click('[data-dock="profiler"]');
   await main.click("#profiler-start-btn");
   await main.waitForSelector("#profiler-stop-btn");

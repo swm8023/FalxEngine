@@ -8,8 +8,8 @@ use falx_runtime::{
         cooked::{CookedAsset, SceneAsset},
         mount::{MultiMountLoader, PakMount},
         shader::ShaderLibrary,
-        streamer::{AsyncAssetStreamer, LoadAllAsyncPolicy},
-        uid::{AssetUid, ResourceKind},
+        native_stream::{StreamMessage, stream_package},
+        uid::ResourceKind,
     },
     filesystem::{MemoryFileSystem, ready},
     foundation::{Error, Result, log},
@@ -35,11 +35,6 @@ use std::{
 
 include!(concat!(env!("OUT_DIR"), "/built_shaders.rs"));
 const FRAME_TIME: Duration = Duration::from_millis(16);
-
-enum StreamMessage {
-    Asset(AssetUid, Arc<CookedAsset>),
-    Settled,
-}
 
 struct MountedScene {
     entry_scene: SceneAsset,
@@ -134,43 +129,7 @@ impl Workers {
             .name("Falx AssetIO".into())
             .spawn(move || -> Result<()> {
                 falx_runtime::profile_thread!("Falx AssetIO");
-                let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy::default());
-                streamer.enqueue_dependencies(&CookedAsset::Scene(entry_for_io));
-                while !io_stop.load(Ordering::Acquire) {
-                    let batch = streamer.next_batch();
-                    if batch.is_empty() {
-                        let _ = asset_tx.send(StreamMessage::Settled);
-                        break;
-                    }
-                    for (generation, uid) in batch {
-                        if io_stop.load(Ordering::Acquire) {
-                            return Ok(());
-                        }
-                        falx_runtime::profile_scope!(
-                            falx_runtime::profiler::MODULE_CPU,
-                            "AssetIO::LoadSingle"
-                        );
-                        match ready(loader.load_single(uid)) {
-                            Ok(asset) => {
-                                streamer.complete(generation, uid, &asset);
-                                if asset_tx
-                                    .send(StreamMessage::Asset(uid, Arc::new(asset)))
-                                    .is_err()
-                                {
-                                    return Ok(());
-                                }
-                            }
-                            Err(err) => {
-                                log::warn!(
-                                    target: "falx::stream",
-                                    "Android async asset {uid} failed: {err}"
-                                );
-                                streamer.fail(generation, uid, err.0);
-                            }
-                        }
-                    }
-                }
-                Ok(())
+                stream_package(entry_for_io, loader, &io_stop, asset_tx)
             })?;
 
         let entry_scene = mounted.entry_scene;
@@ -188,10 +147,10 @@ impl Workers {
                     let mut frame_seq = 0_u64;
                     while !game_stop.load(Ordering::Acquire) {
                         if !stream_settled {
-                            loop {
+                            for _ in 0..8 {
                                 match asset_rx.try_recv() {
                                     Ok(StreamMessage::Asset(uid, asset)) => {
-                                        app.assets.upsert_cooked(uid, asset.as_ref());
+                                        app.assets.upsert_cooked_owned(uid, *asset);
                                     }
                                     Ok(StreamMessage::Settled) => {
                                         stream_settled = true;

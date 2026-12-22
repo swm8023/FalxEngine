@@ -18,6 +18,8 @@ mod renderdoc;
 #[cfg(windows)]
 mod session;
 #[cfg(windows)]
+mod streaming;
+#[cfg(windows)]
 #[path = "windows.rs"]
 mod win;
 #[cfg(windows)]

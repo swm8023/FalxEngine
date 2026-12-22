@@ -68,11 +68,13 @@ export interface RuntimeHandle {
   platform?: "pc" | "web";
   projectId?: string;
   attached?: boolean;
-  resume?: string[];
-  fetchPc?: (uid: string, signal: AbortSignal) => Promise<Uint8Array>;
+  nativeStream?: {
+    open: (rescan: boolean) => Promise<{ data: BootstrapResponse; progress: StreamProgress & { warning?: string } }>;
+    preview: (uid: string, platform: TexturePlatform, retain: boolean) => Promise<void>;
+    report?: (progress: StreamProgress) => void;
+  };
   begin?: () => void;
   pick?: (x: number, y: number, aspect: number) => Promise<number>;
-  applyCooked?: (uid: string, data: Uint8Array, signal: AbortSignal) => Promise<string[]>;
   camera: () => { eye: [number, number, number]; lookAt: [number, number, number] };
   exports: Record<string, (...args: unknown[]) => unknown>;
   call: (name: string, ...args: unknown[]) => number;
@@ -212,9 +214,35 @@ export class ProjectClient {
     private readonly canvas: HTMLCanvasElement,
     private readonly onProgress: (p: StreamProgress) => void,
     private readonly onLog: (msg: string, level: "info" | "warn" | "error") => void
-  ) {}
+  ) {
+    if (engine.nativeStream) engine.nativeStream.report = (progress) => this.reportNative(progress);
+  }
+
+  private reportNative(progress: StreamProgress) {
+    if (this.disposed) return;
+    this.progress = progress;
+    this.canvas.dataset.pendingAssets = String(progress.loading + progress.queued);
+    this.canvas.dataset.assetsSettled = String(progress.settled);
+    const now = performance.now();
+    if (progress.settled !== this.lastReportedSettled || progress.settled || now - this.lastProgressEmitAt >= PROGRESS_THROTTLE_MS) {
+      this.lastReportedSettled = progress.settled;
+      this.lastProgressEmitAt = now;
+      this.onProgress(progress);
+    }
+  }
+
+  private async openNative(rescan: boolean) {
+    const { data, progress } = await this.engine.nativeStream!.open(rescan);
+    this.track(data, !rescan && this.engine.attached);
+    this.label = data.project_label || `后端工程 · ${data.name}`;
+    this.readOnly = Boolean(data.read_only);
+    if (progress.warning) this.onLog(progress.warning, "warn");
+    this.reportNative(progress);
+    return data;
+  }
 
   dispose(): void {
+    if (this.engine.nativeStream) this.engine.nativeStream.report = undefined;
     this.disposed = true;
     this.clearProgressTimer();
     this.cancelStream();
@@ -281,7 +309,7 @@ export class ProjectClient {
   }
 
   private invalidate(uids: string[]): void {
-    if (!uids.length) return;
+    if (this.engine.nativeStream || !uids.length) return;
     const changed = new Set(uids);
     for (const uid of changed) {
       this.loadedSet.delete(uid);
@@ -333,7 +361,7 @@ export class ProjectClient {
   }
 
   private enqueueUids(uids: string[]): void {
-    if (!uids.length || this.disposed) return;
+    if (this.engine.nativeStream || !uids.length || this.disposed) return;
     for (const uid of uids) {
       if (!uid || this.loadedSet.has(uid) || this.requests.has(`${this.platform}/${uid}`)) continue;
       void this.request(uid, this.platform, kindPriority(this.kindByUid.get(uid))).catch((err) => {
@@ -355,21 +383,16 @@ export class ProjectClient {
   private async fetchOne(req: StreamRequest): Promise<void> {
     const { uid, platform, controller: { signal } } = req;
     try {
-      let rawBytes: Uint8Array;
-      if (platform === "pc" && this.engine.fetchPc) {
-        rawBytes = await this.engine.fetchPc(uid, signal);
-      } else {
-        const resp = await fetch(`/.falx/cache/${platform}/${encodeURIComponent(uid)}.fcook`, {
-          credentials: "same-origin",
-          cache: "no-store",
-          signal,
-        });
-        if (!resp.ok) {
-          const text = await resp.text().catch(() => `HTTP ${resp.status}`);
-          throw new Error(`HTTP ${resp.status}: ${text}`);
-        }
-        rawBytes = new Uint8Array(await resp.arrayBuffer());
+      const resp = await fetch(`/.falx/cache/${platform}/${encodeURIComponent(uid)}.fcook`, {
+        credentials: "same-origin",
+        cache: "no-store",
+        signal,
+      });
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => `HTTP ${resp.status}`);
+        throw new Error(`HTTP ${resp.status}: ${text}`);
       }
+      const rawBytes = new Uint8Array(await resp.arrayBuffer());
       if (signal.aborted) return;
       const bytes = await decodeStreamBytes(rawBytes, signal);
       if (signal.aborted) return;
@@ -378,15 +401,9 @@ export class ProjectClient {
           this.engine.call("editor_cache_texture_variant", uid, platform, bytes);
         }
         if (!req.retainPreview || !this.loadedSet.has(uid)) {
-          let nextDeps: string[];
-          if (this.engine.applyCooked) {
-            nextDeps = await this.engine.applyCooked(uid, bytes, signal);
-            if (signal.aborted) return;
-          } else {
-            this.engine.input(bytes);
-            this.engine.call("editor_apply_cooked_asset", uid);
-            nextDeps = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
-          }
+          this.engine.input(bytes);
+          this.engine.call("editor_apply_cooked_asset", uid);
+          const nextDeps = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
           this.loadedSet.add(uid);
           this.failedSet.delete(uid);
           this.enqueueUids(nextDeps);
@@ -408,6 +425,7 @@ export class ProjectClient {
   }
 
   async loadPreviewAsset(uid: string): Promise<void> {
+    if (this.engine.nativeStream) return this.engine.nativeStream.preview(uid, this.platform, false);
     if (this.loadedSet.has(uid)) return;
     if (this.disposed) throw new Error("工程已关闭");
     const ready = this.request(uid, this.platform, 0);
@@ -426,6 +444,7 @@ export class ProjectClient {
   }
 
   async bootstrap(prefetched?: BootstrapResponse): Promise<BootstrapResponse> {
+    if (this.engine.nativeStream) return this.openNative(false);
     preloadZstdWorkerPool();
     let data: BootstrapResponse;
     if (prefetched) {
@@ -445,12 +464,6 @@ export class ProjectClient {
     this.readOnly = Boolean(data.read_only);
     this.cancelStream();
 
-    if (this.engine.attached) {
-      this.refreshKindMap();
-      this.enqueueUids(this.engine.resume ?? []);
-      this.drainPendingDeps();
-      return data;
-    }
     this.engine.input(JSON.stringify({ registry: data.registry, files: data.files }));
     this.engine.call("editor_open_bootstrap");
     const pending = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
@@ -461,6 +474,7 @@ export class ProjectClient {
   }
 
   async rescan(): Promise<BootstrapResponse> {
+    if (this.engine.nativeStream) return this.openNative(true);
     const resp = await fetch("/api/project/rescan", {
       method: "POST",
       credentials: "same-origin",
@@ -553,6 +567,10 @@ export class ProjectClient {
     this.engine.call("editor_sync_backend");
     const pending = JSON.parse(this.engine.decoder.decode(this.engine.output())) as string[];
     this.refreshKindMap();
+    if (this.engine.nativeStream) {
+      if (this.kindByUid.get(uid) === "Texture") await this.engine.nativeStream.preview(uid, this.platform, true);
+      return;
+    }
     // Force immediate re-fetch & GPU hot-swap for the edited asset from backend cache.
     const changed = [uid, ...(saved.invalidated_uids || [])];
     this.invalidate(changed);
@@ -650,6 +668,7 @@ export class ProjectClient {
       this.invalidate([uid]);
       this.engine.input(
         JSON.stringify({
+          invalidated_uids: [uid],
           registry: data.registry,
           files: data.files,
           acknowledge_save: true,
@@ -668,10 +687,14 @@ export class ProjectClient {
     const readMip = () => this.engine.exports.editor_texture_mip(uid, platform, mipLevel) as Uint8Array | undefined;
     let pixels = readMip();
     if (!pixels) {
-      const ready = this.request(uid, platform, -1, true);
-      this.queue.sort((a, b) => a.priority - b.priority);
-      this.pump();
-      await ready;
+      if (this.engine.nativeStream) {
+        await this.engine.nativeStream.preview(uid, platform, true);
+      } else {
+        const ready = this.request(uid, platform, -1, true);
+        this.queue.sort((a, b) => a.priority - b.priority);
+        this.pump();
+        await ready;
+      }
       pixels = readMip();
       if (!pixels) throw new Error("找不到已加载的贴图");
     }

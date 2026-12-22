@@ -166,11 +166,24 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         true
     }
 
-    /// Invalidates a previously loaded/failed UID and re-queues it for streaming (e.g. after `.meta` edit).
-    pub fn invalidate(&mut self, uid: AssetUid, hint: Option<ResourceKind>) -> bool {
+    /// Cancel a queued item without making a lazily inspected preview resident.
+    pub fn forget(&mut self, uid: AssetUid) {
         self.in_flight.remove(&uid);
         self.queue.retain(|(_, _, u)| *u != uid);
         self.states.remove(&uid);
+    }
+
+    /// A foreground request joins an in-flight read or promotes an existing queued item.
+    pub fn promote(&mut self, uid: AssetUid) {
+        if let Some(item) = self.queue.iter_mut().find(|(_, _, u)| *u == uid) {
+            item.0 = LoadPriority::Critical;
+            self.states.insert(uid, AssetLoadState::Queued(LoadPriority::Critical));
+        }
+    }
+
+    /// Invalidates a previously loaded/failed UID and re-queues it for streaming (e.g. after `.meta` edit).
+    pub fn invalidate(&mut self, uid: AssetUid, hint: Option<ResourceKind>) -> bool {
+        self.forget(uid);
         self.enqueue(uid, hint)
     }
 
@@ -307,6 +320,24 @@ mod tests {
     use crate::fileloader::cooked::{
         MaterialAsset, MeshRendererData, SceneAsset, SceneEntityData,
     };
+
+    #[test]
+    fn preview_promotes_existing_work_and_invalidation_releases_its_slot() {
+        let mut stream = AsyncAssetStreamer::new(LoadAllAsyncPolicy { max_in_flight: 1 });
+        let a = AssetUid::deterministic("test", "mesh");
+        let b = AssetUid::deterministic("test", "preview");
+        stream.enqueue(a, Some(ResourceKind::Mesh));
+        stream.enqueue(b, Some(ResourceKind::Texture));
+        stream.promote(b);
+        assert_eq!(stream.next_batch(), vec![(1, b)]);
+        assert!(!stream.enqueue(b, Some(ResourceKind::Texture)));
+        stream.forget(b);
+        assert_eq!(stream.next_batch(), vec![(1, a)]);
+        assert!(stream.enqueue(b, Some(ResourceKind::Texture)));
+        stream.forget(b);
+        stream.mark_loaded(a);
+        assert!(stream.progress().is_settled());
+    }
 
     #[test]
     fn streamer_prioritizes_discovers_dependencies_and_drops_stale_generations() {

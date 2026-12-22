@@ -47,6 +47,7 @@ pub struct Project {
     pub origin: String,
     pub target: String,
     pub server: Server,
+    client: ureq::Agent,
 }
 
 fn agent() -> ureq::Agent {
@@ -93,6 +94,7 @@ impl Project {
             origin,
             target: target.into(),
             server,
+            client: agent(),
         })
     }
 
@@ -130,15 +132,55 @@ impl Project {
         Ok(lib)
     }
 
+    pub fn bootstrap(&self, rescan: bool) -> Result<Vec<u8>, String> {
+        let response = if rescan {
+            self.client
+                .post(format!("{}/api/project/rescan", self.origin))
+                .header("Origin", &self.origin)
+                .send_empty()
+        } else {
+            self.client
+                .get(format!("{}/api/project/bootstrap", self.origin))
+                .call()
+        };
+        response
+            .map_err(|e| e.to_string())?
+            .body_mut()
+            .with_config()
+            .limit(256 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn fetch_library(&self) -> Result<ShaderLibrary, String> {
+        let bytes = self
+            .client
+            .post(format!(
+                "{}/api/shaders/compile?target={}",
+                self.origin, self.target
+            ))
+            .header("Origin", &self.origin)
+            .send_empty()
+            .map_err(|e| e.to_string())?
+            .body_mut()
+            .with_config()
+            .limit(128 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|e| e.to_string())?;
+        self.shaders(&bytes)
+    }
+
     // The cache root is built from canonical IDs only. Hash the actual cached
     // bytes before revalidation, so a truncated or replaced file never gets a 304.
-    pub fn asset(&self, uid: &str) -> Result<Vec<u8>, String> {
-        let uid = AssetUid::parse(uid).map_err(|e| e.0)?.to_canonical();
+    pub fn asset(&self, uid: AssetUid, platform: &str) -> Result<Vec<u8>, String> {
+        if !matches!(platform, "pc" | "android" | "web") {
+            return Err("不支持的资源平台".into());
+        }
         let root = local_dir()
             .join("Cache")
             .join(hex_encode(&sha256(self.origin.as_bytes())))
             .join(&self.server.project)
-            .join(format!("pc-{}", self.server.cooker));
+            .join(format!("{platform}-{}", self.server.cooker));
         let path = root.join(format!("{uid}.fcook"));
         let cached = fs::read(&path).ok();
         // A conditional request selects the digest-producing route even on a cold
@@ -147,8 +189,12 @@ impl Project {
             .as_deref()
             .map(|bytes| hex_encode(&sha256(bytes)))
             .unwrap_or_default();
-        let request = agent()
-            .get(format!("{}/.falx/cache/pc/{uid}.fcook", self.origin))
+        let request = self
+            .client
+            .get(format!(
+                "{}/.falx/cache/{platform}/{uid}.fcook",
+                self.origin
+            ))
             .header("If-None-Match", format!("\"{digest}\""));
         let mut response = request.call().map_err(|e| e.to_string())?;
         if response.status() == 304 {
