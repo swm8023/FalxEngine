@@ -175,8 +175,8 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           stopPlay();
           return;
         }
-        const st = useEditorStore.getState();
-        if (!st.uiCapturedKeyboard) {
+        const liveCaptured = useEditorStore.getState().pollPlayState()?.uiCapturedKeyboard ?? false;
+        if (!liveCaptured) {
           ev.preventDefault();
           ev.stopPropagation();
           stopPlay();

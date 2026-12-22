@@ -6,6 +6,7 @@ import {
   type AssetRecord,
   type EditorStateSnapshot,
   type EditorTab,
+  type PlayStateSnapshot,
   type PlayStatus,
 } from "./types";
 import { useConsoleStore } from "./consoleStore";
@@ -44,7 +45,7 @@ interface EditorStoreState {
   startPlay: () => Promise<void>;
   togglePausePlay: () => void;
   stopPlay: () => void;
-  pollPlayState: () => void;
+  pollPlayState: () => PlayStateSnapshot | null;
 
   selectEntity: (id: number | null) => void;
   selectAsset: (uid: string | null) => void;
@@ -195,7 +196,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
   pollPlayState: () => {
     const { bridge, playStatus } = get();
-    if (!bridge || playStatus === "editing") return;
+    if (!bridge || playStatus === "editing") return null;
     try {
       const ps = bridge.getPlayState();
       const consoleStore = useConsoleStore.getState();
@@ -207,7 +208,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       }
       if (ps.stopRequested || !ps.active) {
         get().stopPlay();
-        return;
+        return ps;
       }
       set({
         playStatus: ps.status,
@@ -216,8 +217,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
         uiCapturedPointer: ps.uiCapturedPointer,
         uiCapturedKeyboard: ps.uiCapturedKeyboard,
       });
+      return ps;
     } catch {
       // Ignore transient poll errors during teardown.
+      return null;
     }
   },
 

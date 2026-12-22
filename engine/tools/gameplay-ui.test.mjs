@@ -1,0 +1,278 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn, execFileSync } from "node:child_process";
+import { mkdir, readFile, writeFile, cp, mkdtemp, rm } from "node:fs/promises";
+import { chromium } from "playwright";
+import { resolve } from "node:path";
+import { extractExport, validateExport } from "./zip-test-utils.mjs";
+
+async function start(executable, args) {
+  const child = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  let output = "", errors = "";
+  child.stderr.on("data", bytes => { errors += bytes; });
+  try {
+    const base = await new Promise((resolveUrl, reject) => {
+      const timer = setTimeout(() => reject(new Error("server startup timed out: " + output + "\n" + errors)), 120000);
+      timer.unref();
+      child.once("error", error => { clearTimeout(timer); reject(error); });
+      child.once("exit", code => { clearTimeout(timer); reject(new Error("server stopped " + code + ": " + output + "\n" + errors)); });
+      child.stdout.on("data", bytes => {
+        output += bytes;
+        const match = output.match(/http:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d+)/);
+        if (match) {
+          clearTimeout(timer);
+          resolveUrl("http://127.0.0.1:" + match[1]);
+        }
+      });
+    });
+    return { base, process: child, errors: () => errors };
+  } catch (error) {
+    child.kill();
+    throw error;
+  }
+}
+
+function buildCli() {
+  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
+  execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
+  return resolve(targetDir, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
+}
+
+async function copyFreshProject(src, dst) {
+  await cp(src, dst, { recursive: true, force: true });
+  await rm(resolve(dst, ".falx"), { recursive: true, force: true });
+}
+
+async function waitForConsoleText(page, needle, timeout = 15000) {
+  await page.waitForFunction(
+    (text) => (document.querySelector("#logs")?.textContent || "").includes(text),
+    needle,
+    { timeout }
+  );
+}
+
+test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map GameInstance, lossless restore, hot script edit and sandbox recovery", { timeout: 240000 }, async () => {
+  await mkdir("build/verification", { recursive: true });
+  const root = await mkdtemp("build/verification/gameplay-ui-pie-");
+  const projectDir = resolve(root, "gameplay-ui-demo");
+  await copyFreshProject("examples/gameplay-ui-demo", projectDir);
+  const cli = buildCli();
+  const server = await start(cli, ["serve", "--project", projectDir, "--port", "0", "--host", "127.0.0.1"]);
+  let browser;
+  try {
+    browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+    const page = await browser.newPage({ viewport: { width: 1680, height: 1050 } });
+    const pageErrors = [];
+    page.on("pageerror", err => pageErrors.push(err.message));
+
+    await page.goto(server.base);
+    await page.locator("#loading").waitFor({ state: "hidden", timeout: 60000 });
+    await page.waitForFunction(
+      () => document.querySelector("#viewport")?.dataset.psoWarm === "true",
+      undefined,
+      { timeout: 60000 }
+    );
+
+    // 1. Content browser lists /scripts and scene inspector exposes [gameplay] bindings.
+    await page.locator('[data-folder="/scripts"]').waitFor({ timeout: 10000 });
+    await page.locator("#ins-scene-gamemode").waitFor({ timeout: 10000 });
+    await page.locator("#ins-scene-initial-ui").waitFor({ timeout: 10000 });
+
+    // 2. Make an unsaved edit in Edit mode (add a Cube) so we can prove PIE preserves edit state + undo stack.
+    const countBefore = await page.locator("#objects .tree-row").count();
+    await page.locator("#hier-add-btn").click();
+    await page.locator("#add-cube").click();
+    assert.equal(await page.locator("#objects .tree-row").count(), countBefore + 1);
+    assert.equal(await page.locator("#saved-state").textContent(), "未保存");
+
+    // Open console panel so we can inspect gameplay logs.
+    await page.locator('[data-dock="console"]').click();
+    await page.locator("#logs").waitFor({ timeout: 5000 });
+
+    // 3. Enter Play Mode (PIE).
+    await page.locator("#vt-play").click();
+    await page.locator('#vt-play-status[data-status="playing"]').waitFor({ timeout: 15000 });
+    await page.locator("#hierarchy-play-lock").waitFor({ timeout: 10000 });
+    await page.locator("#inspector-play-lock").waitFor({ timeout: 10000 });
+    assert.equal(await page.locator(".scene-overlay").count(), 0, "gizmos/grid overlay must be hidden during Play");
+    await waitForConsoleText(page, "TITLE_STARTED");
+
+    const vp = page.locator("#viewport");
+    const box = await vp.boundingBox();
+    assert.ok(box && box.width > 500 && box.height > 460, `unexpected viewport box ${JSON.stringify(box)}`);
+    const clickVp = async (x, y) => {
+      await page.mouse.move(box.x + x, box.y + y);
+      await page.mouse.down();
+      await page.waitForTimeout(40);
+      await page.mouse.up();
+      await page.waitForTimeout(60);
+    };
+
+    // 4. Exercise EVERY mainstream ECS-UI widget + UI-before-Gameplay input capture!
+    // TextInput (x=200, y=105): click, backspace + type "Z", press Space while focused -> UI_CAPTURED_SPACE.
+    await clickVp(200, 105);
+    await page.keyboard.press("Backspace");
+    await page.keyboard.type("Z");
+    await waitForConsoleText(page, "EVENT:text_changed:ExploreZ");
+    await page.keyboard.press("Space");
+    await waitForConsoleText(page, "UI_CAPTURED_SPACE");
+    // Space also inserts a space into focused TextInput; backspace trims it back to "ExploreZ".
+    await page.keyboard.press("Backspace");
+    await waitForConsoleText(page, "EVENT:text_changed:ExploreZ");
+
+    // RadioButton "Hard" (x=273, y=145)
+    await clickVp(273, 145);
+    await waitForConsoleText(page, "EVENT:radio:hard");
+
+    // Dropdown (x=200, y=184), then option 2 "Ultra" (x=200, y=280)
+    await clickVp(200, 184);
+    await clickVp(200, 280);
+    await waitForConsoleText(page, "EVENT:dropdown:Ultra");
+
+    // Slider drag (x=100 -> 300, y=221)
+    await page.mouse.move(box.x + 100, box.y + 221);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 300, box.y + 221, { steps: 5 });
+    await page.mouse.up();
+    await waitForConsoleText(page, "EVENT:slider:");
+
+    // Checkbox (x=50, y=256) and Toggle (x=106, y=256)
+    await clickVp(50, 256);
+    await waitForConsoleText(page, "EVENT:checkbox:true");
+    await clickVp(106, 256);
+    await waitForConsoleText(page, "EVENT:toggle:false");
+
+    // ScrollView wheel scroll (x=200, y=340)
+    await page.mouse.move(box.x + 200, box.y + 340);
+    await page.mouse.wheel(0, 60);
+    await page.waitForTimeout(60);
+
+    // Modal open (btn_open_help at x=300, y=403) + Escape closes modal WITHOUT exiting PIE!
+    await clickVp(300, 403);
+    await waitForConsoleText(page, "EVENT:modal_opened");
+    await page.waitForTimeout(160);
+    await page.keyboard.press("Escape");
+    await waitForConsoleText(page, "EVENT:modal_closed");
+    assert.equal(await vp.getAttribute("data-play-status"), "playing", "Escape captured by open Modal must not exit PIE");
+
+    // 5. Multi-map transition: Enter Arena (btn_enter_arena at x=131, y=403) & verify GameInstance persistence!
+    await clickVp(131, 403);
+    await waitForConsoleText(page, "TITLE_STOPPED");
+    await waitForConsoleText(page, "ARENA_STARTED:ExploreZ:hard");
+
+    // Arena HUD button Pulse +1 (x=395, y=45)
+    await clickVp(395, 45);
+    await waitForConsoleText(page, "ARENA_PULSE:1");
+
+    // 6. Pause / Resume / Shift+Esc Exit + Lossless Edit World Restore
+    await page.locator("#vt-pause").click();
+    await page.locator('#vt-play-status[data-status="paused"]').waitFor({ timeout: 5000 });
+    await page.locator("#vt-pause").click();
+    await page.locator('#vt-play-status[data-status="playing"]').waitFor({ timeout: 5000 });
+
+    await page.keyboard.press("Shift+Escape");
+    await page.locator("#vt-play").waitFor({ timeout: 10000 });
+    assert.equal(await vp.getAttribute("data-play-status"), "editing");
+    assert.equal(await page.locator(".scene-overlay").count(), 1, "scene overlay must return after Stop");
+    assert.equal(await page.locator("#objects .tree-row").count(), countBefore + 1, "unsaved edit entity must survive PIE");
+    assert.equal(await page.locator("#saved-state").textContent(), "未保存");
+
+    // Undo still works after PIE!
+    await page.locator("#undo").click();
+    await page.waitForFunction(
+      (expected) => document.querySelectorAll("#objects .tree-row").length === expected,
+      countBefore,
+      { timeout: 5000 }
+    );
+
+    // 7. Hot script edit + infinite-loop sandbox containment & recovery!
+    const scriptPath = resolve(projectDir, "scripts/title_mode.rhai");
+    await writeFile(scriptPath, "fn on_update(ctx, dt) { loop {} }\n");
+    await page.locator("#vt-play").click();
+    await page.locator('#vt-play-status[data-status="faulted"]').waitFor({ timeout: 15000 });
+    await page.locator("#vt-stop").click();
+    await page.locator("#vt-play").waitFor({ timeout: 10000 });
+
+    // Hot edit back to valid script and confirm immediate reload on next Play!
+    await writeFile(scriptPath, 'fn on_start(ctx) { ctx.log("HOT_RELOAD_OK"); }\n');
+    await page.locator("#vt-play").click();
+    await waitForConsoleText(page, "HOT_RELOAD_OK");
+    // Uncaptured Esc exits Play Mode cleanly when no Modal/TextInput has focus.
+    await page.waitForTimeout(160);
+    await page.keyboard.press("Escape");
+    await page.locator("#vt-play").waitFor({ timeout: 10000 });
+
+    assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join("\n")}`);
+  } finally {
+    await browser?.close();
+    server.process.kill();
+  }
+});
+
+test("Web Export of gameplay-ui-demo emits unified boot.json, launches entry_scene in Play mode, renders UI, and transitions to Arena", { timeout: 240000 }, async () => {
+  await mkdir("build/verification", { recursive: true });
+  const root = await mkdtemp("build/verification/gameplay-ui-export-");
+  const cli = buildCli();
+  const zipPath = resolve(root, "gameplay-ui-web.zip");
+  execFileSync(cli, ["export", "--platform", "web", "--project", "examples/gameplay-ui-demo", "--output", zipPath], {
+    stdio: "inherit",
+    timeout: 180000,
+    windowsHide: true,
+  });
+
+  const zipBytes = await readFile(zipPath);
+  const entries = validateExport(zipBytes, "web");
+  const boot = JSON.parse(new TextDecoder().decode(entries.get("boot.json")));
+  assert.equal(boot.entry_scene, "a1000001-0000-4000-8000-000000000001");
+  assert.equal(boot.scenes["/assets/scenes/title"], "a1000001-0000-4000-8000-000000000001");
+  assert.equal(boot.scenes["/assets/scenes/arena"], "a1000001-0000-4000-8000-000000000002");
+  assert.equal(boot.ui_layouts["/assets/ui/title"], "a1000002-0000-4000-8000-000000000001");
+  assert.equal(boot.ui_layouts["/assets/ui/arena_hud"], "a1000002-0000-4000-8000-000000000002");
+
+  const webDir = resolve(root, "web-player");
+  await extractExport(zipPath, webDir, "web");
+  const webServerExe = resolve(webDir, process.platform === "win32" ? "FalxWebServer.exe" : "falx-web-server");
+  const server = await start(webServerExe, ["--directory", webDir, "--port", "0", "--host", "127.0.0.1"]);
+  let browser;
+  try {
+    browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    const pageErrors = [];
+    page.on("pageerror", err => pageErrors.push(err.message));
+
+    await page.goto(server.base);
+    await page.waitForFunction(
+      () =>
+        window.__falxEngine?.exports.engine_status() === 2 &&
+        document.querySelector("canvas")?.dataset.assetsSettled === "true" &&
+        document.querySelector("canvas")?.dataset.psoWarm === "true",
+      undefined,
+      { timeout: 60000 }
+    );
+    await page.waitForFunction(
+      () => (window.__falxEngine?.playState()?.logs || []).includes("TITLE_STARTED"),
+      undefined,
+      { timeout: 15000 }
+    );
+
+    // Click Enter Arena (x=131, y=403) inside standalone Web Player and confirm async map switch!
+    const box = await page.locator("canvas").boundingBox();
+    await page.mouse.move(box.x + 131, box.y + 403);
+    await page.mouse.down();
+    await page.waitForTimeout(40);
+    await page.mouse.up();
+
+    await page.waitForFunction(
+      () => (window.__falxEngine?.playState()?.logs || []).some((l) => l.includes("ARENA_STARTED:Explorer:normal")),
+      undefined,
+      { timeout: 20000 }
+    );
+    const finalState = await page.evaluate(() => window.__falxEngine.playState());
+    assert.equal(finalState.active_scene, "a1000001-0000-4000-8000-000000000002");
+    assert.deepEqual(finalState.errors, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser?.close();
+    server.process.kill();
+  }
+});

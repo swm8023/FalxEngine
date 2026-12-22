@@ -28,18 +28,15 @@ pub fn mount_ui_layout(
 
     for def in &layout.nodes {
         let mut node = UiNode::from(def.style.clone());
-        let is_scroll = matches!(def.widget, Some(UiWidgetDef::ScrollView { .. }));
-        if is_scroll {
-            if let Some(UiWidgetDef::ScrollView {
-                scroll_x, scroll_y, ..
-            }) = &def.widget
-            {
-                if *scroll_x && node.overflow_x == UiOverflowAxis::Visible {
-                    node.overflow_x = UiOverflowAxis::Scroll;
-                }
-                if *scroll_y && node.overflow_y == UiOverflowAxis::Visible {
-                    node.overflow_y = UiOverflowAxis::Scroll;
-                }
+        if let Some(UiWidgetDef::ScrollView {
+            scroll_x, scroll_y, ..
+        }) = &def.widget
+        {
+            if *scroll_x && node.overflow_x == UiOverflowAxis::Visible {
+                node.overflow_x = UiOverflowAxis::Scroll;
+            }
+            if *scroll_y && node.overflow_y == UiOverflowAxis::Visible {
+                node.overflow_y = UiOverflowAxis::Scroll;
             }
         }
 

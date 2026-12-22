@@ -400,7 +400,7 @@ impl TextShaperAndAtlas {
             SwashContent::Color => (image.data, true),
             SwashContent::SubpixelMask => {
                 let mut buf = Vec::with_capacity((w * h * 4) as usize);
-                for rgb in image.data.chunks_exact(3) {
+                for rgb in image.data.as_chunks::<3>().0 {
                     let a = ((u16::from(rgb[0]) + u16::from(rgb[1]) + u16::from(rgb[2])) / 3) as u8;
                     buf.extend_from_slice(&[255, 255, 255, a]);
                 }

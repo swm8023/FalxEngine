@@ -183,7 +183,7 @@ impl UiSurface {
             });
 
             let ui_node = world.get::<UiNode>(entity).expect("UiNode present");
-            let visible = world.get::<UiVisible>(entity).map_or(true, |v| v.0);
+            let visible = world.get::<UiVisible>(entity).is_none_or(|v| v.0);
             let modal_closed = world.get::<UiModal>(entity).is_some_and(|m| !m.open);
             let border = world.get::<UiBorder>(entity).copied();
             let style = build_taffy_style(ui_node, visible && !modal_closed, border);
@@ -349,7 +349,7 @@ impl UiSurface {
             return;
         };
 
-        let self_visible = world.get::<UiVisible>(entity).map_or(true, |v| v.0);
+        let self_visible = world.get::<UiVisible>(entity).is_none_or(|v| v.0);
         let modal_closed = world.get::<UiModal>(entity).is_some_and(|m| !m.open);
         let display_none = world
             .get::<UiNode>(entity)
