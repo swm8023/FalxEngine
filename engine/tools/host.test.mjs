@@ -221,6 +221,43 @@ test("zstd-decoder Wasm decodes FLXZ0001 and raw RFC 8878 frames and passes unco
   assert.equal(new TextDecoder().decode(mod.decode_zstd(envelope)), "hello world");
 });
 
+test("ThumbnailPipeline cancels hidden work, shares visible reads and discards stale results", async () => {
+  const { ThumbnailPipeline } = await import("../editor/ui/src/core/thumbnailPipeline.ts");
+  const original = globalThis.fetch;
+  const pipeline = new ThumbnailPipeline();
+  const reads = [];
+  const asset = uid => ({ uid, kind: "Texture" });
+  const resolve = (uid, signal) => pipeline.resolve(asset(uid), { mode: "native" }, signal);
+  globalThis.fetch = (path, { signal }) => new Promise(done => {
+    // A server may finish a read even after the client has cancelled it.
+    reads.push({ path, signal, finish: () => done(new Response("png")) });
+  });
+  try {
+    const first = new AbortController(), shared = new AbortController(), hidden = new AbortController();
+    const started = [resolve("a", first.signal), resolve("a", shared.signal), resolve("b"), resolve("c"), resolve("d")];
+    const queued = resolve("hidden", hidden.signal);
+    const visible = resolve("visible");
+    assert.equal(reads.length, 4);
+    first.abort();
+    hidden.abort();
+    assert.equal(reads[0].signal.aborted, false);
+    reads[0].finish();
+    await started[1];
+    assert.match(reads[4].path, /visible\.png/);
+    assert.equal(pipeline.getStats().loaded, 1);
+    pipeline.resetForProject();
+    assert.ok(reads.slice(1).every(r => r.signal.aborted));
+    for (const r of reads.slice(1)) r.finish();
+    await Promise.allSettled([...started, queued, visible]);
+    assert.equal(reads.length, 5);
+    assert.equal(pipeline.getStats().loaded, 0);
+    assert.equal(pipeline.getCachedSync(asset("visible")), undefined);
+  } finally {
+    globalThis.fetch = original;
+    pipeline.resetForProject();
+  }
+});
+
 test("ThumbnailPipeline fetches backend PNG thumbnails in native and wasm modes but falls back to SVG in mock mode", async () => {
   const { ThumbnailPipeline } = await import("../editor/ui/src/core/thumbnailPipeline.ts");
   const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00]);

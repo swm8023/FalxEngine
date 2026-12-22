@@ -8,6 +8,7 @@ import { useConsoleStore } from "@/core/consoleStore";
 import { useEditorStore } from "@/core/editorStore";
 import { useStreamProgressStore } from "@/core/streamProgressStore";
 
+import { thumbnailPipeline } from "@/core/thumbnailPipeline";
 import { nativeStatus } from "@/core/nativeEngine";
 
 function NativeConnection() {
@@ -54,16 +55,22 @@ const StreamProgressChip: React.FC = () => {
   );
 };
 
+const subscribeThumbnails = (notify: () => void) => thumbnailPipeline.subscribe(notify);
+const loadedThumbnails = () => thumbnailPipeline.getStats().loaded;
+
+function ThumbnailStats() {
+  const loaded = React.useSyncExternalStore(subscribeThumbnails, loadedThumbnails);
+  return <>Thumbnails: .falx ({loaded} cached)</>;
+}
+
 interface WorkbenchShellProps {
   header: React.ReactNode;
   centerStage: React.ReactNode;
-  thumbnailStatsLabel?: string;
 }
 
 export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   header,
   centerStage,
-  thumbnailStatsLabel = "Thumbnails: .falx/thumbnails",
 }) => {
   const wb = useWorkbenchStore();
   const tools = usePanelWindows();
@@ -290,7 +297,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         )}
         <span className="pill-sep" />
         <span id="thumb-cache-stat" className="status-chip">
-          {thumbnailStatsLabel}
+          <ThumbnailStats />
         </span>
         <span className="pill-sep" />
         <span className="status-chip">

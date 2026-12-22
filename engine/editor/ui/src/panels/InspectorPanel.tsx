@@ -754,13 +754,12 @@ export const InspectorPanel: React.FC = () => {
       setAssetPreviewUrl(null);
       return;
     }
-    let alive = true;
-    void thumbnailPipeline.resolve(asset, bridge).then((res) => {
-      if (alive) setAssetPreviewUrl(res.url);
+    const request = new AbortController();
+    setAssetPreviewUrl(null);
+    void thumbnailPipeline.resolve(asset, bridge, request.signal).then((res) => {
+      if (res && !request.signal.aborted) setAssetPreviewUrl(res.url);
     });
-    return () => {
-      alive = false;
-    };
+    return () => request.abort();
   }, [asset?.uid, asset?.contentHash, bridge]);
 
   const headerTitle =

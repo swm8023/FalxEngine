@@ -7,6 +7,12 @@ export interface ThumbnailResult {
   cachePath?: string;
 }
 
+interface ThumbnailJob {
+  controller: AbortController;
+  users: number;
+  promise: Promise<ThumbnailResult | undefined>;
+}
+
 const MAX_CONCURRENCY = 4;
 const MAX_LRU = 256;
 
@@ -85,8 +91,8 @@ function vectorSvgDataUrl(kind: ResourceKind): string {
  */
 export class ThumbnailPipeline {
   private readonly lru = new Map<string, ThumbnailResult>();
-  private readonly inflight = new Map<string, Promise<ThumbnailResult>>();
-  private readonly queue: Array<() => void> = [];
+  private readonly inflight = new Map<string, ThumbnailJob>();
+  private readonly queue = new Set<() => void>();
   private activeJobs = 0;
   private loadedCount = 0;
   private listeners = new Set<() => void>();
@@ -109,6 +115,7 @@ export class ThumbnailPipeline {
       if (entry.url.startsWith("blob:")) URL.revokeObjectURL(entry.url);
     }
     this.lru.clear();
+    for (const job of this.inflight.values()) job.controller.abort();
     this.inflight.clear();
     this.loadedCount = 0;
     this.emit();
@@ -130,20 +137,26 @@ export class ThumbnailPipeline {
     }
   }
 
-  private runWithLimit<T>(fn: () => Promise<T>): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
+  private runWithLimit<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T | undefined> {
+    return new Promise((resolve, reject) => {
+      const cancel = () => {
+        this.queue.delete(start);
+        resolve(undefined);
+      };
       const start = () => {
-        this.activeJobs += 1;
-        fn()
-          .then(resolve, reject)
-          .finally(() => {
-            this.activeJobs -= 1;
-            const next = this.queue.shift();
-            if (next) next();
-          });
+        signal.removeEventListener("abort", cancel);
+        this.queue.delete(start);
+        this.activeJobs++;
+        fn().then(resolve, reject).finally(() => {
+          this.activeJobs--;
+          this.queue.values().next().value?.();
+        });
       };
       if (this.activeJobs < MAX_CONCURRENCY) start();
-      else this.queue.push(start);
+      else {
+        this.queue.add(start);
+        signal.addEventListener("abort", cancel, { once: true });
+      }
     });
   }
 
@@ -157,13 +170,11 @@ export class ThumbnailPipeline {
     return hit;
   }
 
-  async resolve(asset: AssetRecord, bridge: EngineBridge): Promise<ThumbnailResult> {
+  async resolve(asset: AssetRecord, bridge: EngineBridge, signal?: AbortSignal) {
+    if (signal?.aborted) return;
     const key = this.cacheKey(asset);
     const cached = this.getCachedSync(asset);
     if (cached) return cached;
-
-    const existing = this.inflight.get(key);
-    if (existing) return existing;
 
     const usesBackendPng =
       bridge.mode !== "mock" &&
@@ -176,16 +187,47 @@ export class ThumbnailPipeline {
       return res;
     }
 
-    const promise = this.runWithLimit(async (): Promise<ThumbnailResult> => {
+    let job = this.inflight.get(key);
+    if (!job) {
+      const controller = new AbortController();
+      const promise = this.fetchThumbnail(asset, key, controller.signal).finally(() => {
+        if (this.inflight.get(key)?.controller === controller) this.inflight.delete(key);
+      });
+      job = { controller, users: 0, promise };
+      this.inflight.set(key, job);
+    }
+    // A tile and the inspector can independently hold the same read.
+    job.users++;
+    const release = () => {
+      if (--job.users === 0 && this.inflight.get(key) === job) {
+        this.inflight.delete(key);
+        job.controller.abort();
+      }
+    };
+    signal?.addEventListener("abort", release, { once: true });
+    try {
+      const result = await job.promise;
+      if (signal?.aborted) return;
+      return result;
+    } finally {
+      signal?.removeEventListener("abort", release);
+    }
+  }
+
+  private fetchThumbnail(asset: AssetRecord, key: string, signal: AbortSignal) {
+    return this.runWithLimit(signal, async (): Promise<ThumbnailResult | undefined> => {
       const cachePath = `.falx/thumbnails/${asset.uid}.png`;
       try {
         const qs = asset.contentHash ? `?v=${encodeURIComponent(asset.contentHash)}` : "";
         const resp = await fetch(`/${cachePath}${qs}`, {
+          signal,
+          priority: "low",
           credentials: "same-origin",
           cache: "no-store",
         });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const blob = await resp.blob();
+        if (signal.aborted) return;
         const url = URL.createObjectURL(blob);
         const res: ThumbnailResult = { url, source: "cache", cachePath };
         this.putLru(key, res);
@@ -193,16 +235,12 @@ export class ThumbnailPipeline {
         this.emit();
         return res;
       } catch {
+        if (signal.aborted) return;
         const res: ThumbnailResult = { url: vectorSvgDataUrl(asset.kind), source: "vector" };
         this.putLru(key, res);
         return res;
       }
-    }).finally(() => {
-      this.inflight.delete(key);
     });
-
-    this.inflight.set(key, promise);
-    return promise;
   }
 }
 

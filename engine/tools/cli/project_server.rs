@@ -63,6 +63,7 @@ pub struct ProjectServer {
     read_only: bool,
     state: RwLock<ProjectState>,
     inflight_cook: Mutex<HashMap<(CookPlatform, AssetUid), SingleflightEntry>>,
+    thumbnail_generation: Mutex<()>,
     import_lock: Mutex<()>,
     export_lock: Mutex<()>,
     #[cfg(test)]
@@ -120,6 +121,7 @@ impl ProjectServer {
             read_only,
             state: RwLock::new(state),
             inflight_cook: Mutex::new(HashMap::new()),
+            thumbnail_generation: Mutex::new(()),
             import_lock: Mutex::new(()),
             export_lock: Mutex::new(()),
             #[cfg(test)]
@@ -484,34 +486,38 @@ impl ProjectServer {
             record_rule_hash(&self.store, &record, CookPlatform::Web).unwrap_or_default()
         );
         let thumb_rel = format!(".falx/thumbnails/{uid}.png");
-        let cached_ok = {
-            let guard = self.state.read().unwrap();
-            guard.thumb_index.get(&uid.to_canonical()) == Some(&thumb_key)
-                && self.store.exists(&thumb_rel)
-        };
-        if cached_ok && let Ok(bytes) = self.store.read_file(&thumb_rel) {
-            return HttpResponse::bytes(200, "image/png", bytes)
+        let response = |bytes| {
+            HttpResponse::bytes(200, "image/png", bytes)
                 .with_header("ETag", format!("\"{thumb_key}\""))
-                .with_header("Cache-Control", "no-store");
+                .with_header("Cache-Control", "no-store")
+        };
+        let cached = || {
+            let hit = self.state.read().unwrap().thumb_index.get(&uid.to_canonical()) == Some(&thumb_key);
+            if hit { self.store.read_file(&thumb_rel).ok() } else { None }
+        };
+        if let Some(bytes) = cached() {
+            return response(bytes);
         }
 
+        // Only one cold preview may compete with scene loads. Hot PNG reads and
+        // cooked asset requests never acquire this lock. Recheck after waiting.
+        let _generation = self.thumbnail_generation.lock().unwrap();
+        if let Some(bytes) = cached() {
+            return response(bytes);
+        }
         match self.generate_thumbnail_png(&record) {
             Ok(png_bytes) => {
-                let _ = self.store.write_file_atomic(&thumb_rel, &png_bytes);
-                {
-                    let mut guard = self.state.write().unwrap();
-                    guard
-                        .thumb_index
-                        .insert(uid.to_canonical(), thumb_key.clone());
-                    if let Ok(idx_bytes) = serde_json::to_vec_pretty(&guard.thumb_index) {
-                        let _ = self
-                            .store
-                            .write_file_atomic(".falx/thumbnails/index.json", &idx_bytes);
+                if self.store.write_file_atomic(&thumb_rel, &png_bytes).is_ok() {
+                    let index = {
+                        let mut guard = self.state.write().unwrap();
+                        guard.thumb_index.insert(uid.to_canonical(), thumb_key.clone());
+                        guard.thumb_index.clone()
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&index) {
+                        let _ = self.store.write_file_atomic(".falx/thumbnails/index.json", &bytes);
                     }
                 }
-                HttpResponse::bytes(200, "image/png", png_bytes)
-                    .with_header("ETag", format!("\"{thumb_key}\""))
-                    .with_header("Cache-Control", "no-store")
+                response(png_bytes)
             }
             Err(err) => HttpResponse::text(500, format!("thumbnail generation failed: {err}")),
         }

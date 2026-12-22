@@ -664,7 +664,7 @@
 .folder-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
 .folder-count { font-size: 10px; color: var(--text-muted); font-family: var(--font-mono); }
 
-.cb-content { --cb-padding: 10px; flex: 1; min-width: 0; overflow: auto; padding: var(--cb-padding); position: relative; }
+.cb-content { overflow-anchor: none; --cb-padding: 10px; flex: 1; min-width: 0; overflow: auto; padding: var(--cb-padding); position: relative; }
 .cb-content.file-drag-over::after {
   content: "释放以导入外部资源 (.glb / .png / .jpg / .hdr) 到当前目录";
   position: absolute; inset: 8px;
@@ -698,6 +698,7 @@
   background: #1b2431; border: 1px solid #385575; border-radius: var(--radius-md);
 }
 .cb-model-heading {
+  height: 26px;
   position: sticky; top: calc(-1 * var(--cb-padding)); z-index: 1;
   width: 100%; display: flex; align-items: center; gap: 7px;
   background: #23354c; border: 0; border-radius: var(--radius-md) var(--radius-md) 0 0;
@@ -758,7 +759,8 @@
   opacity: 0; transition: opacity 120ms ease;
 }
 .asset-card:hover .thumb-cache-dot { opacity: 1; }
-.asset-card-info { padding: 6px 7px 7px; display: flex; flex-direction: column; gap: 2px; }
+.cb-model-group .asset-card-info { height: 28px; }
+.asset-card-info { height: 42px; padding: 6px 7px 7px; display: flex; flex-direction: column; gap: 2px; }
 .asset-card-name { font-size: 11.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .asset-card-sub { font-size: 10px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
 
@@ -770,6 +772,8 @@
   border-bottom: 1px solid var(--border-default);
 }
 .cb-table td { padding: 4px 8px; border-bottom: 1px solid var(--border-subtle); vertical-align: middle; }
+.cb-table tbody tr[data-uid], .cb-table .cb-clips-row { height: 34px; white-space: nowrap; }
+.cb-table .cb-clip-group { height: 24px; }
 .cb-table tbody tr { cursor: pointer; scroll-margin-top: 26px; }
 .cb-table tbody tr:hover { background: var(--surface-hover); }
 .cb-table tbody tr.selected { background: var(--accent-soft); color: #fff; }
