@@ -3,6 +3,8 @@ use super::Application;
 use crate::{fileloader::{mount::{CacheDirectoryMount, CookedAssetSource}, streamer::{AsyncAssetStreamer, LoadAllAsyncPolicy}}, render::graphics::{verify_compute, verify_textures}, foundation::log};
 #[cfg(target_arch = "wasm32")]
 use std::task::{Context, Poll, Waker};
+#[cfg(target_arch = "wasm32")]
+use crate::fileloader::cooked::BootManifest;
 use crate::fileloader::{
     cooked::{CookedAsset, SceneAsset, TEXTURE_MAGIC, TextureAssetRef},
     shader::ShaderLibrary,
@@ -11,6 +13,10 @@ use crate::fileloader::{
 #[cfg(target_arch = "wasm32")]
 use crate::filesystem::HttpFileSystem;
 use crate::foundation::{Error, Result, WorldId};
+#[cfg(target_arch = "wasm32")]
+use crate::gameplay::PlayConfig;
+use crate::gameplay::PlayStatus;
+use crate::input::{InputEvent, InputState};
 use crate::render::{
     features::{PipelineCache, ShaderIndex},
     pbr::{PbrRenderer, PbrShaders},
@@ -37,23 +43,6 @@ extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
-#[derive(Deserialize)]
-struct WebBootManifest {
-    entry_scene: String,
-    #[serde(default = "default_platform")]
-    platform: String,
-    #[serde(default)]
-    lighting_path: Option<crate::render::LightingPath>,
-    #[serde(default)]
-    shadow_map_size: Option<u32>,
-}
-
-#[cfg(target_arch = "wasm32")]
-fn default_platform() -> String {
-    "web".to_owned()
-}
-
-#[cfg(target_arch = "wasm32")]
 type AssetFetchJob = Pin<Box<dyn Future<Output = Result<CookedAsset>>>>;
 
 #[cfg(target_arch = "wasm32")]
@@ -61,6 +50,7 @@ struct StreamSession {
     source: Arc<CacheDirectoryMount<HttpFileSystem>>,
     streamer: AsyncAssetStreamer<LoadAllAsyncPolicy>,
     entry_scene_uid: AssetUid,
+    play_config: PlayConfig,
     lighting_path: Option<crate::render::LightingPath>,
     shadow_map_size: Option<u32>,
     entry_scene_loaded: bool,
@@ -193,6 +183,11 @@ impl BrowserState {
         let Some(mut stream) = self.stream.take() else {
             return Ok(());
         };
+        if let Some(next_scene_uid) = self.app.take_scene_stream_request() {
+            stream
+                .streamer
+                .enqueue(next_scene_uid, Some(ResourceKind::Scene));
+        }
         Self::spawn_stream_jobs(&mut stream);
 
         let waker = Waker::noop();
@@ -216,7 +211,14 @@ impl BrowserState {
                             self.error = format!("entry asset {uid} is not a scene");
                             return Err(Error(self.error.clone()));
                         };
-                        self.app.load_scene_asset(&scene, self.width, self.height)?;
+                        self.app.assets.upsert_scene(uid, Arc::new(scene.clone()));
+                        self.app.start_play_session(
+                            stream.play_config.clone(),
+                            Some(uid),
+                            &scene,
+                            self.width,
+                            self.height,
+                        )?;
                         if stream.lighting_path.is_none() {
                             self.pbr.set_lighting_path(scene.lighting_path);
                         }
@@ -501,15 +503,32 @@ pub fn update_transform(
 #[cfg(target_arch = "wasm32")]
 pub fn request(mount: u32, _local: u32) -> Result<()> {
     let raw = input();
-    let boot: WebBootManifest = serde_json::from_slice(&raw)
-        .map_err(|e| Error(format!("invalid boot.json manifest: {e}")))?;
-    let entry_scene_uid = AssetUid::parse(&boot.entry_scene)?;
+    let boot = BootManifest::parse_json(&raw)?;
+    let entry_scene_uid = boot.entry_scene;
     let source = Arc::new(CacheDirectoryMount::new(
         HttpFileSystem { mount },
-        boot.platform,
+        boot.platform.clone(),
     ));
     let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy { max_in_flight: 10 });
     streamer.enqueue(entry_scene_uid, Some(ResourceKind::Scene));
+    if let Some(uid) = boot.default_game_mode {
+        streamer.enqueue(uid, Some(ResourceKind::Script));
+    }
+    if let Some(uid) = boot.default_ui {
+        streamer.enqueue(uid, Some(ResourceKind::UiLayout));
+    }
+    if let Some(uid) = boot.default_font {
+        streamer.enqueue(uid, Some(ResourceKind::Font));
+    }
+    let play_config = PlayConfig {
+        world_id: WorldId(1),
+        default_game_mode: boot.default_game_mode,
+        default_ui: boot.default_ui,
+        default_font: boot.default_font,
+        scenes: boot.scenes,
+        ui_layouts: boot.ui_layouts,
+        ..Default::default()
+    };
 
     with(|s| {
         s.app = Application::default();
@@ -520,6 +539,7 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
             source,
             streamer,
             entry_scene_uid,
+            play_config,
             lighting_path: boot.lighting_path,
             shadow_map_size: boot.shadow_map_size,
             entry_scene_loaded: false,
@@ -534,6 +554,104 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
         }
     });
     Ok(())
+}
+
+pub fn push_input_json(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let events: Vec<InputEvent> = if bytes.first() == Some(&b'[') {
+        serde_json::from_slice(bytes).map_err(|e| Error(format!("invalid input batch: {e}")))?
+    } else {
+        vec![
+            serde_json::from_slice(bytes)
+                .map_err(|e| Error(format!("invalid input event: {e}")))?,
+        ]
+    };
+    with(|s| {
+        for ev in events {
+            s.app.push_input_event(ev);
+        }
+    });
+    Ok(())
+}
+
+pub fn set_dpi_scale(scale: f32) {
+    with(|s| s.app.set_dpi_scale(scale));
+}
+
+pub fn ui_captured_pointer() -> bool {
+    with(|s| {
+        s.app
+            .active_world
+            .and_then(|wid| s.app.worlds.get(&wid))
+            .and_then(|w| w.ecs.get_resource::<InputState>())
+            .is_some_and(|i| i.pointer_captured_by_ui)
+    })
+}
+
+pub fn ui_captured_keyboard() -> bool {
+    with(|s| {
+        s.app
+            .active_world
+            .and_then(|wid| s.app.worlds.get(&wid))
+            .and_then(|w| w.ecs.get_resource::<InputState>())
+            .is_some_and(|i| i.keyboard_captured_by_ui)
+    })
+}
+
+pub fn has_game_mode() -> bool {
+    with(|s| {
+        s.app
+            .play_session()
+            .is_some_and(crate::gameplay::PlaySession::has_game_mode)
+    })
+}
+
+pub fn play_state_json() -> Vec<u8> {
+    with(|s| {
+        let (ui_ptr, ui_kb) = s
+            .app
+            .active_world
+            .and_then(|wid| s.app.worlds.get(&wid))
+            .and_then(|w| w.ecs.get_resource::<InputState>())
+            .map_or((false, false), |i| {
+                (i.pointer_captured_by_ui, i.keyboard_captured_by_ui)
+            });
+        let value = if let Some(session) = s.app.play_session() {
+            let (status, fault) = match &session.status {
+                PlayStatus::Running => ("playing", None),
+                PlayStatus::Paused => ("paused", None),
+                PlayStatus::Faulted(msg) => ("faulted", Some(msg.as_str())),
+            };
+            serde_json::json!({
+                "active": true,
+                "status": status,
+                "fault": fault,
+                "active_scene": session.active_scene_uid.map(|u| u.to_canonical()),
+                "has_game_mode": session.has_game_mode(),
+                "ui_captured_pointer": ui_ptr,
+                "ui_captured_keyboard": ui_kb,
+                "stop_requested": session.stop_requested(),
+                "logs": session.logs,
+                "errors": session.errors,
+            })
+        } else {
+            serde_json::json!({
+                "active": false,
+                "status": "editing",
+                "fault": null,
+                "active_scene": null,
+                "has_game_mode": false,
+                "ui_captured_pointer": false,
+                "ui_captured_keyboard": false,
+                "stop_requested": false,
+                "logs": [],
+                "errors": [],
+            })
+        };
+        serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec())
+    })
 }
 
 pub fn tick(width: u32, height: u32) -> Result<()> {
@@ -852,6 +970,32 @@ macro_rules! export_browser_runtime {
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_orbit(yaw: f32, pitch: f32, zoom: f32) -> i32 {
             browser::result(browser::orbit(yaw, pitch, zoom))
+        }
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_push_input() -> i32 {
+            let bytes = browser::input();
+            browser::result(browser::push_input_json(&bytes))
+        }
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_set_dpi_scale(scale: f32) {
+            browser::set_dpi_scale(scale);
+        }
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_ui_captured_pointer() -> bool {
+            browser::ui_captured_pointer()
+        }
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_ui_captured_keyboard() -> bool {
+            browser::ui_captured_keyboard()
+        }
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_has_game_mode() -> bool {
+            browser::has_game_mode()
+        }
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        pub fn engine_play_state() -> i32 {
+            browser::output(browser::play_state_json());
+            0
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_camera() -> i32 {

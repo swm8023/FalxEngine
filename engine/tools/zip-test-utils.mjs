@@ -21,8 +21,8 @@ const requiredFiles = {
     "paks.json",
     webServerBinary,
   ],
-  dx12: ["FalxGame.exe", "paks.json"],
-  vulkan: ["FalxGame.exe", "paks.json"],
+  dx12: ["FalxGame.exe", "boot.json", "paks.json"],
+  vulkan: ["FalxGame.exe", "boot.json", "paks.json"],
 };
 const crcTable = Array.from({ length: 256 }, (_, value) => {
   for (let bit = 0; bit < 8; bit++) value = (value & 1) ? (value >>> 1) ^ 0xedb88320 : value >>> 1;

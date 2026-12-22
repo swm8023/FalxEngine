@@ -196,10 +196,6 @@ pub fn bundle_from_store_with_options(
             };
             fs::copy(&server_bin, player.join(out_bin))?;
             fs::write(player.join("shaders.fshader"), library.encode()?)?;
-            fs::write(
-                player.join("boot.json"),
-                project_assets::web_boot_manifest_json(manifest, settings, registry)?,
-            )?;
             if opts.profiler {
                 let toml = falx_runtime::profiler::remote::ProfilerListenConfig {
                     host: "0.0.0.0".into(),
@@ -260,6 +256,10 @@ pub fn bundle_from_store_with_options(
     for (pak_name, pak_bytes) in &paks {
         fs::write(player.join(pak_name), pak_bytes)?;
     }
+    fs::write(
+        player.join("boot.json"),
+        project_assets::boot_manifest_json(target, manifest, settings, registry, &paks)?,
+    )?;
     fs::write(
         player.join("paks.json"),
         project_assets::paks_manifest_json(&paks),

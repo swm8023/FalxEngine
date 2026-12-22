@@ -7,14 +7,16 @@ mod windows_player {
     use falx_runtime::{
         application::Application,
         fileloader::{
-            cooked::{CookedAsset, SceneAsset},
+            cooked::{BootManifest, CookedAsset, SceneAsset},
             mount::{MultiMountLoader, PakMount},
+            native_stream::{StreamMessage, stream_package_with_requests},
             shader::ShaderLibrary,
-            native_stream::{StreamMessage, stream_package},
-            uid::ResourceKind,
+            uid::{AssetUid, ResourceKind},
         },
         filesystem::{LocalFileSystem, ready},
-        foundation::{Error, Result, log},
+        foundation::{Error, Result, WorldId, log},
+        gameplay::PlayConfig,
+        input::{InputEvent, KeyCode, MouseButton},
         render::{
             Frame, LightingPath,
             graphics::{verify_compute, verify_textures},
@@ -34,9 +36,9 @@ mod windows_player {
         path::{Path, PathBuf},
         ptr::null_mut,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, AtomicU64, Ordering},
-            mpsc::{Receiver, TryRecvError, sync_channel},
+            mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel},
         },
         thread,
         time::Duration,
@@ -162,12 +164,29 @@ mod windows_player {
     }
 
     struct MountedScene {
+        entry_scene_uid: AssetUid,
         entry_scene: SceneAsset,
+        play_config: PlayConfig,
+        extra_roots: Vec<AssetUid>,
+        lighting_path: Option<LightingPath>,
+        shadow_map_size: Option<u32>,
         loader: MultiMountLoader,
     }
 
     fn open_mounted_scene(path: &Path) -> Result<MountedScene> {
-        let (directory, pak_names) = discover_paks(path)?;
+        let (directory, discovered_paks) = discover_paks(path)?;
+        let boot_path = directory.join("boot.json");
+        let boot = if boot_path.is_file() {
+            Some(BootManifest::parse_json(&fs::read(&boot_path)?)?)
+        } else {
+            None
+        };
+        let pak_names = boot
+            .as_ref()
+            .filter(|b| !b.paks.is_empty())
+            .map(|b| b.paks.clone())
+            .unwrap_or(discovered_paks);
+
         let mut loader = MultiMountLoader::default();
         let mut first_scene_uid = None;
         let fs = LocalFileSystem::new(&directory)?;
@@ -181,31 +200,86 @@ mod windows_player {
             }
             loader.mount(idx as i32, Box::new(mount));
         }
-        let scene_uid = first_scene_uid
+        let scene_uid = boot
+            .as_ref()
+            .map(|b| b.entry_scene)
+            .or(first_scene_uid)
             .ok_or_else(|| Error("no scene entry found in mounted .fpak files".into()))?;
         let scene_asset = ready(loader.load_single(scene_uid))?;
         let CookedAsset::Scene(entry_scene) = scene_asset else {
             return Err(Error("failed to decode entry scene from pak".into()));
         };
+
+        let mut extra_roots = Vec::new();
+        let (play_config, lighting_path, shadow_map_size) = if let Some(b) = boot {
+            if let Some(u) = b.default_game_mode {
+                extra_roots.push(u);
+            }
+            if let Some(u) = b.default_ui {
+                extra_roots.push(u);
+            }
+            if let Some(u) = b.default_font {
+                extra_roots.push(u);
+            }
+            (
+                PlayConfig {
+                    world_id: WorldId(1),
+                    default_game_mode: b.default_game_mode,
+                    default_ui: b.default_ui,
+                    default_font: b.default_font,
+                    scenes: b.scenes,
+                    ui_layouts: b.ui_layouts,
+                    ..Default::default()
+                },
+                b.lighting_path,
+                b.shadow_map_size,
+            )
+        } else {
+            (PlayConfig::default(), None, None)
+        };
+
         Ok(MountedScene {
+            entry_scene_uid: scene_uid,
             entry_scene,
+            play_config,
+            extra_roots,
+            lighting_path,
+            shadow_map_size,
             loader,
         })
     }
 
     fn spawn_asset_streamer(
         entry_scene: SceneAsset,
+        extra_roots: Vec<AssetUid>,
         loader: MultiMountLoader,
         stop: Arc<AtomicBool>,
+        req_rx: Option<Receiver<AssetUid>>,
     ) -> Result<(Receiver<StreamMessage>, thread::JoinHandle<Result<()>>)> {
         let (tx, rx) = sync_channel::<StreamMessage>(32);
         let handle = thread::Builder::new()
             .name("AssetIO".into())
             .spawn(move || -> Result<()> {
                 falx_runtime::profile_thread!("AssetIO");
-                stream_package(entry_scene, loader, &stop, tx)
+                stream_package_with_requests(entry_scene, extra_roots, loader, &stop, req_rx, tx)
             })?;
         Ok((rx, handle))
+    }
+
+    static INPUT_TX: Mutex<Option<Sender<InputEvent>>> = Mutex::new(None);
+
+    fn push_win32_input(ev: InputEvent) {
+        if let Ok(guard) = INPUT_TX.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(ev);
+        }
+    }
+
+    fn lparam_xy(lparam: LPARAM) -> (f32, f32) {
+        let x = (lparam & 0xFFFF) as i16 as f32;
+        let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+        (x, y)
     }
 
     fn win_error(action: &str) -> Error {
@@ -218,9 +292,93 @@ mod windows_player {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if message == WM_CLOSE {
-            unsafe { PostQuitMessage(0) };
-            return 0;
+        match message {
+            WM_CLOSE => {
+                unsafe { PostQuitMessage(0) };
+                return 0;
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if let Some(key) = KeyCode::from_win32_vk(wparam as u16) {
+                    push_win32_input(InputEvent::KeyDown { key });
+                }
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                if let Some(key) = KeyCode::from_win32_vk(wparam as u16) {
+                    push_win32_input(InputEvent::KeyUp { key });
+                }
+            }
+            WM_CHAR => {
+                if let Some(ch) = char::from_u32(wparam as u32)
+                    && !ch.is_control()
+                {
+                    push_win32_input(InputEvent::TextInput {
+                        text: ch.to_string(),
+                    });
+                }
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lparam);
+                push_win32_input(InputEvent::PointerMove { x, y });
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = lparam_xy(lparam);
+                push_win32_input(InputEvent::PointerDown {
+                    button: MouseButton::Left,
+                    x,
+                    y,
+                });
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = lparam_xy(lparam);
+                push_win32_input(InputEvent::PointerUp {
+                    button: MouseButton::Left,
+                    x,
+                    y,
+                });
+            }
+            WM_RBUTTONDOWN => {
+                let (x, y) = lparam_xy(lparam);
+                push_win32_input(InputEvent::PointerDown {
+                    button: MouseButton::Right,
+                    x,
+                    y,
+                });
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = lparam_xy(lparam);
+                push_win32_input(InputEvent::PointerUp {
+                    button: MouseButton::Right,
+                    x,
+                    y,
+                });
+            }
+            WM_MBUTTONDOWN => {
+                let (x, y) = lparam_xy(lparam);
+                push_win32_input(InputEvent::PointerDown {
+                    button: MouseButton::Middle,
+                    x,
+                    y,
+                });
+            }
+            WM_MBUTTONUP => {
+                let (x, y) = lparam_xy(lparam);
+                push_win32_input(InputEvent::PointerUp {
+                    button: MouseButton::Middle,
+                    x,
+                    y,
+                });
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) as i16 as f32) / 120.0;
+                push_win32_input(InputEvent::Wheel {
+                    dx: 0.0,
+                    dy: -delta * 36.0,
+                });
+            }
+            WM_KILLFOCUS => {
+                push_win32_input(InputEvent::FocusLost);
+            }
+            _ => {}
         }
         unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
     }
@@ -307,7 +465,9 @@ mod windows_player {
         #[cfg(feature = "profiler")] profiler_cli_port: Option<u16>,
     ) -> Result<()> {
         let mounted = open_mounted_scene(path)?;
-        let lighting_path = lighting_path_override.unwrap_or(mounted.entry_scene.lighting_path);
+        let lighting_path = lighting_path_override
+            .or(mounted.lighting_path)
+            .unwrap_or(mounted.entry_scene.lighting_path);
         #[cfg(feature = "profiler")]
         let _profiler_server = {
             let file_toml = fs::read_to_string(path.join("profiler.toml")).ok();
@@ -355,19 +515,29 @@ mod windows_player {
             ))
         })?;
         let library = ShaderLibrary::decode(bytes)?;
+        let (input_tx, input_rx) = channel::<InputEvent>();
+        if let Ok(mut guard) = INPUT_TX.lock() {
+            *guard = Some(input_tx);
+        }
         let window = Window::open()?;
         let hwnd = NonZeroIsize::new(window.0 as isize).expect("valid Win32 window");
         let size = Arc::new(AtomicU64::new(window.size()));
         let stop = Arc::new(AtomicBool::new(false));
+        let (req_tx, req_rx) = channel::<AssetUid>();
         let (asset_rx, asset_io) = spawn_asset_streamer(
             mounted.entry_scene.clone(),
+            mounted.extra_roots,
             mounted.loader,
             Arc::clone(&stop),
+            Some(req_rx),
         )?;
         let (game_tx, game_rx) = sync_channel(1);
         let (render_tx, render_rx) = sync_channel::<Frame>(1);
 
+        let entry_scene_uid = mounted.entry_scene_uid;
         let entry_scene = mounted.entry_scene;
+        let play_config = mounted.play_config;
+        let shadow_map_size = mounted.shadow_map_size;
         let game_size = Arc::clone(&size);
         let game_stop = Arc::clone(&stop);
         let game = thread::Builder::new()
@@ -375,29 +545,30 @@ mod windows_player {
             .spawn(move || -> Result<()> {
                 falx_runtime::profile_thread!("Game");
                 let mut app = Application::default();
-                app.load_scene_asset(&entry_scene, 640, 480)?;
+                if let Some(sz) = shadow_map_size {
+                    for p in app.pipelines.values_mut() {
+                        p.shadow_map_size = sz;
+                    }
+                }
+                app.assets
+                    .upsert_scene(entry_scene_uid, Arc::new(entry_scene.clone()));
+                app.start_play_session(play_config, Some(entry_scene_uid), &entry_scene, 640, 480)?;
                 let origin = std::time::Instant::now();
-                let mut stream_settled = false;
                 let mut frame_seq = 0_u64;
                 while !game_stop.load(Ordering::Acquire) {
-                    if !stream_settled {
-                        for _ in 0..8 {
-                            match asset_rx.try_recv() {
-                                Ok(StreamMessage::Asset(uid, asset)) => {
-                                    app.assets.upsert_cooked_owned(uid, *asset);
-                                }
-                                Ok(StreamMessage::Settled) => {
-                                    stream_settled = true;
-                                    log::info!(target: "falx::stream", "Native async asset streaming settled");
-                                    break;
-                                }
-                                Err(TryRecvError::Empty) => break,
-                                Err(TryRecvError::Disconnected) => {
-                                    stream_settled = true;
-                                    break;
-                                }
+                    for _ in 0..16 {
+                        match asset_rx.try_recv() {
+                            Ok(StreamMessage::Asset(uid, asset)) => {
+                                app.assets.upsert_cooked_owned(uid, *asset);
                             }
+                            Ok(StreamMessage::Settled) => {
+                                log::info!(target: "falx::stream", "Native async asset streaming settled");
+                            }
+                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                         }
+                    }
+                    while let Ok(ev) = input_rx.try_recv() {
+                        app.push_input_event(ev);
                     }
                     let dimensions = game_size.load(Ordering::Acquire);
                     if dimensions != 0 {
@@ -407,8 +578,18 @@ mod windows_player {
                         frame_seq = frame_seq.wrapping_add(1);
                         app.set_frame_number(frame_id);
                         let data = app.game(dt)?;
+                        let ui_passes = app.take_ui_passes();
+                        if let Some(next_scene) = app.take_scene_stream_request() {
+                            let _ = req_tx.send(next_scene);
+                        }
                         if game_tx
-                            .send((frame_id, data, app.pipelines.clone(), app.targets.clone()))
+                            .send((
+                                frame_id,
+                                data,
+                                ui_passes,
+                                app.pipelines.clone(),
+                                app.targets.clone(),
+                            ))
                             .is_err()
                         {
                             break;
@@ -424,9 +605,10 @@ mod windows_player {
                 .spawn(move || -> Result<()> {
                     falx_runtime::profile_thread!("Render");
                     let mut scenes = HashMap::new();
-                    for (frame_id, data, pipelines, targets) in game_rx {
-                        let frame =
+                    for (frame_id, data, ui_passes, pipelines, targets) in game_rx {
+                        let mut frame =
                             render_frame(frame_id, &mut scenes, data, &pipelines, &targets)?;
+                        frame.ui_passes = ui_passes;
                         if render_tx.send(frame).is_err() {
                             break;
                         }
@@ -505,6 +687,9 @@ mod windows_player {
             thread::sleep(Duration::from_millis(8));
         }
         stop.store(true, Ordering::Release);
+        if let Ok(mut guard) = INPUT_TX.lock() {
+            *guard = None;
+        }
         let rhi_result = rhi.join();
         let render_result = render.join();
         let game_result = game.join();
@@ -527,7 +712,9 @@ mod windows_player {
     ) -> Result<()> {
         use falx_runtime::render::{RenderTarget, TargetKind};
         let mounted = open_mounted_scene(path)?;
-        let lighting_path = lighting_path_override.unwrap_or(mounted.entry_scene.lighting_path);
+        let lighting_path = lighting_path_override
+            .or(mounted.lighting_path)
+            .unwrap_or(mounted.entry_scene.lighting_path);
         let bytes = RENDER_SHADERS.ok_or_else(|| {
             Error(format!(
                 "missing embedded {BACKEND} shader library. Build through falx-cli export"
@@ -537,7 +724,22 @@ mod windows_player {
         let mut device = unsafe { open_device(None) }?;
         log::info!(target: "falx::rhi", "Native graphics adapter: {}", device.adapter_name());
         let mut app = Application::default();
-        app.load_scene_asset(&mounted.entry_scene, 320, 240)?;
+        if let Some(sz) = mounted.shadow_map_size {
+            for p in app.pipelines.values_mut() {
+                p.shadow_map_size = sz;
+            }
+        }
+        app.assets.upsert_scene(
+            mounted.entry_scene_uid,
+            Arc::new(mounted.entry_scene.clone()),
+        );
+        app.start_play_session(
+            mounted.play_config,
+            Some(mounted.entry_scene_uid),
+            &mounted.entry_scene,
+            320,
+            240,
+        )?;
         for target in app.targets.values_mut() {
             *target = RenderTarget {
                 id: target.id,
@@ -560,8 +762,10 @@ mod windows_player {
         let stop = Arc::new(AtomicBool::new(false));
         let (asset_rx, asset_io) = spawn_asset_streamer(
             mounted.entry_scene,
+            mounted.extra_roots,
             mounted.loader,
             Arc::clone(&stop),
+            None,
         )?;
         for msg in asset_rx {
             match msg {

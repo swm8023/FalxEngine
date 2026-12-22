@@ -248,6 +248,7 @@ fn assemble_apk(
     output: &Path,
     library: &Path,
     paks: &BTreeMap<String, Vec<u8>>,
+    boot_json: &[u8],
     profiler_toml: Option<&str>,
 ) -> Result<()> {
     let mut resources = ZipArchive::new(File::open(base)?)?;
@@ -258,6 +259,8 @@ fn assemble_apk(
     let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     apk.start_file(format!("lib/arm64-v8a/lib{LIB_NAME}.so"), stored)?;
     io::copy(&mut File::open(library)?, &mut apk)?;
+    apk.start_file("assets/boot.json", stored)?;
+    apk.write_all(boot_json)?;
     apk.start_file("assets/paks.json", stored)?;
     apk.write_all(&project_assets::paks_manifest_json(paks))?;
     if let Some(toml) = profiler_toml {
@@ -344,7 +347,21 @@ pub fn bundle_from_store(
         }
         .to_toml()
     });
-    assemble_apk(&base, &raw, &library, &paks, profiler_toml.as_deref())?;
+    let boot_json = project_assets::boot_manifest_json(
+        Target::Android,
+        manifest_info,
+        settings,
+        registry,
+        &paks,
+    )?;
+    assemble_apk(
+        &base,
+        &raw,
+        &library,
+        &paks,
+        &boot_json,
+        profiler_toml.as_deref(),
+    )?;
     let zipalign = sdk.tools.join(executable("zipalign"));
     command(
         "aligning Android APK",

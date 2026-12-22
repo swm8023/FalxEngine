@@ -4,7 +4,7 @@ use crate::{
     shader_build::{self, ShaderTarget},
 };
 use falx_build::{
-    cook::{CookStats, DiskCooker},
+    cook::{CookStats, DiskCooker, collect_project_export_roots},
     meta::CookPlatform,
     pak::build_paks_v3_from_store,
     project::{MaterialToml, ProjectManifest, RenderSettings},
@@ -13,8 +13,9 @@ use falx_build::{
 };
 use falx_editor::project::DirectoryProject;
 use falx_runtime::fileloader::{
-    cooked::{AlphaMode, CookedAsset},
+    cooked::{AlphaMode, BootManifest, CookedAsset},
     shader::{ShaderArtifact, ShaderLibrary, ShaderRequest, VariantValue},
+    ui_asset::BOOT_MANIFEST_VERSION,
     uid::{AssetUid, ResourceKind, builtin_uids},
 };
 use std::{
@@ -274,7 +275,8 @@ pub fn cook_store_project(
     platform: CookPlatform,
 ) -> Result<(BTreeMap<AssetUid, CookedAsset>, CookStats)> {
     let mut cooker = DiskCooker::new(store, registry);
-    let cooked = cooker.cook_closure(&[manifest.entry_scene], platform)?;
+    let roots = collect_project_export_roots(manifest, registry);
+    let cooked = cooker.cook_closure(&roots, platform)?;
     let stats = cooker.stats;
     Ok((cooked, stats))
 }
@@ -289,12 +291,12 @@ pub fn build_paks_from_store(
 ) -> Result<(BTreeMap<String, Vec<u8>>, ShaderLibrary)> {
     let library =
         project_shader_library_from_store(root, store, registry, target.shader_target())?;
-    let entry = manifest.entry_scene;
+    let roots = collect_project_export_roots(manifest, registry);
     let web_lib = (target == Target::Web).then_some(&library);
     let paks = build_paks_v3_from_store(
         store,
         registry,
-        &[entry],
+        &roots,
         target.package_id(),
         settings,
         web_lib,
@@ -306,30 +308,83 @@ pub fn paks_manifest_json(paks: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     serde_json::to_vec(&paks.keys().collect::<Vec<_>>()).unwrap_or_else(|_| b"[]".to_vec())
 }
 
+/// Builds the unified 4-platform `boot.json` descriptor shared by Web, DX12, PC Vulkan, and Android.
+pub fn build_boot_manifest(
+    target: Target,
+    manifest: &ProjectManifest,
+    settings: &RenderSettings,
+    registry: &AssetRegistry,
+    paks: &BTreeMap<String, Vec<u8>>,
+) -> BootManifest {
+    let mut scenes = BTreeMap::new();
+    let mut ui_layouts = BTreeMap::new();
+    for rec in registry.records.values() {
+        if rec.is_builtin {
+            continue;
+        }
+        match rec.kind {
+            ResourceKind::Scene => {
+                scenes.insert(rec.package_path.as_str().to_owned(), rec.uid);
+            }
+            ResourceKind::UiLayout => {
+                ui_layouts.insert(rec.package_path.as_str().to_owned(), rec.uid);
+            }
+            _ => {}
+        }
+    }
+    BootManifest {
+        version: BOOT_MANIFEST_VERSION,
+        platform: target.name().to_owned(),
+        entry_scene: manifest.entry_scene,
+        shaders: "shaders.fshader".to_owned(),
+        lighting_path: Some(settings.lighting_path),
+        shadow_map_size: Some(settings.shadow_map_size),
+        default_game_mode: manifest.default_game_mode,
+        default_ui: manifest.default_ui,
+        default_font: manifest.default_font,
+        scenes,
+        ui_layouts,
+        paks: paks.keys().cloned().collect(),
+    }
+}
+
+/// Serializes the unified `boot.json` payload for `target` (retaining `name`, `engine_version`,
+/// and `paths` metadata alongside the typed `BootManifest` fields for backwards compatibility).
+pub fn boot_manifest_json(
+    target: Target,
+    manifest: &ProjectManifest,
+    settings: &RenderSettings,
+    registry: &AssetRegistry,
+    paks: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let boot = build_boot_manifest(target, manifest, settings, registry, paks);
+    let mut value = serde_json::to_value(&boot)?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("name".into(), serde_json::json!(manifest.name));
+        obj.insert(
+            "engine_version".into(),
+            serde_json::json!(manifest.engine_version),
+        );
+        if target == Target::Web {
+            let paths: BTreeMap<&str, String> = registry
+                .path_to_uid
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.to_canonical()))
+                .collect();
+            obj.insert("paths".into(), serde_json::json!(paths));
+        }
+    }
+    Ok(serde_json::to_vec_pretty(&value)?)
+}
+
 /// Lightweight entry manifest written to Web Release bundles (`boot.json`).
-/// Allows the Web Player to fetch `shaders.fshader` + `/.falx/cache/web/<entry_scene>.fcook`
-/// immediately and stream all remaining assets asynchronously by UID.
+#[allow(dead_code)]
 pub fn web_boot_manifest_json(
     manifest: &ProjectManifest,
     settings: &RenderSettings,
     registry: &AssetRegistry,
 ) -> Result<Vec<u8>> {
-    let paths: BTreeMap<&str, String> = registry
-        .path_to_uid
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.to_canonical()))
-        .collect();
-    let json = serde_json::json!({
-        "name": manifest.name,
-        "engine_version": manifest.engine_version,
-        "platform": "web",
-        "entry_scene": manifest.entry_scene.to_canonical(),
-        "shaders": "shaders.fshader",
-        "lighting_path": settings.lighting_path,
-        "shadow_map_size": settings.shadow_map_size,
-        "paths": paths,
-    });
-    Ok(serde_json::to_vec_pretty(&json)?)
+    boot_manifest_json(Target::Web, manifest, settings, registry, &BTreeMap::new())
 }
 
 pub fn verification_shader(root: &Path, target: ShaderTarget) -> Result<Vec<u8>> {
@@ -349,6 +404,146 @@ pub fn verification_shader(root: &Path, target: ShaderTarget) -> Result<Vec<u8>>
         ShaderArtifact::Dxil(bytes) => Ok(bytes.clone()),
         ShaderArtifact::Spirv(words) => {
             Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use falx_build::project::{SceneToml, UiLayoutToml};
+    use falx_runtime::{
+        fileloader::{cooked::SceneGameplayData, mount::PakMount},
+        filesystem::{MemoryFileSystem, ready},
+    };
+
+    #[test]
+    fn multi_scene_gameplay_ui_font_closure_and_unified_boot_manifest_work_across_targets() {
+        let title_uid = AssetUid::deterministic("test", "/assets/scenes/title");
+        let arena_uid = AssetUid::deterministic("test", "/assets/scenes/arena");
+        let ui_uid = AssetUid::deterministic("test", "/assets/ui/title");
+        let script_uid = AssetUid::deterministic("test", "/scripts/title_mode");
+        let font_uid = AssetUid::deterministic("test", "/assets/fonts/sans");
+
+        let mut files = BTreeMap::new();
+        let manifest = ProjectManifest {
+            name: "MultiMapDemo".into(),
+            engine_version: "0.2".into(),
+            entry_scene: title_uid,
+            editor_startup_scene: Some(arena_uid),
+            default_environment: None,
+            default_game_mode: Some(script_uid),
+            default_ui: Some(ui_uid),
+            default_font: Some(font_uid),
+        };
+        files.insert("project.toml".into(), manifest.to_toml_bytes().unwrap());
+        files.insert(
+            "settings/render.toml".into(),
+            RenderSettings::default().to_toml_bytes().unwrap(),
+        );
+        files.insert(
+            "assets/scenes/title.scene.toml".into(),
+            SceneToml {
+                uid: title_uid,
+                name: "Title".into(),
+                gameplay: Some(SceneGameplayData {
+                    game_mode: Some(script_uid),
+                    initial_ui: Some(ui_uid),
+                }),
+                entities: vec![],
+            }
+            .to_toml_bytes()
+            .unwrap(),
+        );
+        files.insert(
+            "assets/scenes/arena.scene.toml".into(),
+            SceneToml {
+                uid: arena_uid,
+                name: "Arena".into(),
+                gameplay: None,
+                entities: vec![],
+            }
+            .to_toml_bytes()
+            .unwrap(),
+        );
+        files.insert(
+            "assets/ui/title.ui.toml".into(),
+            UiLayoutToml {
+                uid: ui_uid,
+                name: "TitleUi".into(),
+                default_font: Some(font_uid),
+                nodes: vec![],
+            }
+            .to_toml_bytes()
+            .unwrap(),
+        );
+        files.insert(
+            "scripts/title_mode.rhai".into(),
+            b"fn on_start(ctx) { ctx.log(\"hi\"); }".to_vec(),
+        );
+        files.insert(
+            "scripts/title_mode.rhai.meta".into(),
+            format!("uid = \"{script_uid}\"\nimporter_version = 1\nkind = \"script\"\n")
+                .into_bytes(),
+        );
+        files.insert(
+            "assets/fonts/sans.ttf".into(),
+            falx_runtime::ui::FALLBACK_FONT_BYTES.to_vec(),
+        );
+        files.insert(
+            "assets/fonts/sans.ttf.meta".into(),
+            format!("uid = \"{font_uid}\"\nimporter_version = 1\nkind = \"font\"\n").into_bytes(),
+        );
+
+        let store = MemoryWorkspaceStore::from_files(files);
+        let (registry, _) = scan_store(&store).unwrap();
+        let settings = RenderSettings::default();
+
+        let (cooked, _) =
+            cook_store_project(&store, &manifest, &registry, CookPlatform::Pc).unwrap();
+        assert!(cooked.contains_key(&title_uid), "missing entry scene");
+        assert!(cooked.contains_key(&arena_uid), "missing secondary scene");
+        assert!(cooked.contains_key(&ui_uid), "missing UI layout");
+        assert!(cooked.contains_key(&script_uid), "missing Rhai script");
+        assert!(cooked.contains_key(&font_uid), "missing font");
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        for target in [Target::Web, Target::Vulkan, Target::Android] {
+            let (paks, _) =
+                build_paks_from_store(&root, &store, &manifest, &settings, &registry, target)
+                    .unwrap();
+            assert!(paks.contains_key("game.fpak"));
+            let paks_json: Vec<String> =
+                serde_json::from_slice(&paks_manifest_json(&paks)).unwrap();
+            assert_eq!(paks_json, vec!["game.fpak".to_owned()]);
+
+            let boot_bytes =
+                boot_manifest_json(target, &manifest, &settings, &registry, &paks).unwrap();
+            let boot = BootManifest::parse_json(&boot_bytes).unwrap();
+            assert_eq!(boot.platform, target.name());
+            assert_eq!(boot.entry_scene, title_uid);
+            assert_eq!(boot.default_game_mode, Some(script_uid));
+            assert_eq!(boot.default_ui, Some(ui_uid));
+            assert_eq!(boot.default_font, Some(font_uid));
+            assert_eq!(boot.resolve_scene("title"), Some(title_uid));
+            assert_eq!(boot.resolve_scene("arena"), Some(arena_uid));
+            assert_eq!(boot.resolve_ui("title"), Some(ui_uid));
+            assert_eq!(boot.paks, vec!["game.fpak".to_owned()]);
+
+            let fs = MemoryFileSystem::from_file("game.fpak", paks["game.fpak"].clone());
+            let mount = ready(PakMount::open(fs, "game.fpak", target.package_id())).unwrap();
+            assert!(mount.entries().contains_key(&title_uid));
+            assert!(mount.entries().contains_key(&arena_uid));
+            assert!(mount.entries().contains_key(&ui_uid));
+            assert!(mount.entries().contains_key(&script_uid));
+            assert!(mount.entries().contains_key(&font_uid));
         }
     }
 }
