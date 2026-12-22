@@ -4,7 +4,7 @@ use falx_runtime::{
     wgpu_backend::{SurfaceTargetUnsafe, WgpuDevice, rwh},
 };
 use serde_json::{Value, json};
-use std::{num::NonZeroIsize, sync::mpsc, thread};
+use std::{num::NonZeroIsize, sync::mpsc, thread, time::Duration};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::WindowsAndMessaging::{PostMessageW, WM_APP},
@@ -90,11 +90,23 @@ impl Session {
     }
 }
 
+// If presentation takes longer than the frame period, a fixed deadline
+// would allow just one asset batch before the next draw. Give the pump and
+// editor commands a bounded share of the session while reads are in flight.
+fn frame_period(render_time: Duration, streaming: bool) -> Duration {
+    const TARGET: Duration = Duration::from_micros(16_667);
+    if streaming {
+        TARGET.max(render_time + (render_time / 4).min(TARGET))
+    } else {
+        TARGET
+    }
+}
+
 pub fn start(hwnd: isize, project: Project, channel: Channel) -> Session {
     let (sender, receiver) = mpsc::channel::<Call>();
     let thread = thread::spawn(move || {
         falx_runtime::profile_thread!("Editor");
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
         let mut stream = match Streaming::start(project.clone(), channel.clone()) {
             Ok(s) => s,
             Err(e) => {
@@ -121,10 +133,11 @@ pub fn start(hwnd: isize, project: Project, channel: Channel) -> Session {
             let drawing = stream.opened && size.0 > 0 && size.1 > 0 && failure.is_none();
             if drawing && Instant::now() >= next {
                 // Keep presenting when WebView2 is busy rendering panels or throttled.
-                next = Instant::now() + Duration::from_micros(16_667);
+                let start = Instant::now();
                 if let Err(e) = rt::tick(size.0, size.1) {
                     failure = Some(e.0);
                 }
+                next = start + frame_period(start.elapsed(), stream.busy());
             }
             let mut wait = if drawing {
                 next.saturating_duration_since(Instant::now())
@@ -229,6 +242,20 @@ fn execute(call: Call, stream: &mut Streaming) -> Result<Vec<u8>, String> {
         _ => commands::dispatch(&name, &args, input)?,
     };
     Ok(rt::with(|s| packet(value, &s.output)))
+}
+
+#[test]
+fn slow_frames_leave_time_for_ready_assets_only_while_streaming() {
+    let fast = Duration::from_millis(5);
+    let slow = Duration::from_millis(130);
+    let target = Duration::from_micros(16_667);
+    assert_eq!(frame_period(fast, true), target);
+    assert_eq!(frame_period(slow, false), target);
+    assert_eq!(frame_period(slow, true), slow + target);
+    assert_eq!(
+        frame_period(Duration::from_millis(32), true),
+        Duration::from_millis(40)
+    );
 }
 
 #[test]
