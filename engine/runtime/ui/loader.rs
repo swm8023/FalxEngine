@@ -1,0 +1,397 @@
+//! Mounts and unmounts cooked `.ui.toml` (`UiLayoutAsset`) hierarchies inside `bevy_ecs::World`.
+
+use crate::ecs::{BevyChildren as Children, ChildOf, EcsWorld, Entity};
+use crate::fileloader::cooked::{UiLayoutAsset, UiOverflowAxis, UiWidgetDef};
+use crate::fileloader::uid::AssetUid;
+use crate::foundation::{Error, Result};
+use crate::ui::components::{
+    UiBackgroundColor, UiBorder, UiBorderRadius, UiButton, UiCheckbox, UiComputedNode, UiDropdown,
+    UiGlobalZIndex, UiId, UiIdIndex, UiImage, UiInteraction, UiModal, UiNode, UiOutline,
+    UiProgressBar, UiRadioButton, UiRadioGroup, UiRoot, UiScrollPosition, UiScrollView, UiSlider,
+    UiText, UiTextInput, UiToggle, UiVisible, UiZIndex,
+};
+use std::collections::HashMap;
+
+/// Instantiates every node of `layout` as hierarchical ECS entities inside `world`.
+/// Re-mounting the same `page_uid` cleanly despawns its prior entities first.
+pub fn mount_ui_layout(
+    world: &mut EcsWorld,
+    page_uid: AssetUid,
+    layout: &UiLayoutAsset,
+) -> Result<Vec<Entity>> {
+    layout.validate()?;
+    unmount_ui_layout(world, page_uid);
+
+    let mut id_to_entity: HashMap<&str, Entity> = HashMap::with_capacity(layout.nodes.len());
+    let mut root_entities = Vec::new();
+    let mut spawned_ids: Vec<(String, Entity)> = Vec::with_capacity(layout.nodes.len());
+
+    for def in &layout.nodes {
+        let mut node = UiNode::from(def.style.clone());
+        let is_scroll = matches!(def.widget, Some(UiWidgetDef::ScrollView { .. }));
+        if is_scroll {
+            if let Some(UiWidgetDef::ScrollView {
+                scroll_x, scroll_y, ..
+            }) = &def.widget
+            {
+                if *scroll_x && node.overflow_x == UiOverflowAxis::Visible {
+                    node.overflow_x = UiOverflowAxis::Scroll;
+                }
+                if *scroll_y && node.overflow_y == UiOverflowAxis::Visible {
+                    node.overflow_y = UiOverflowAxis::Scroll;
+                }
+            }
+        }
+
+        let mut ec = world.spawn((
+            UiId(def.id.clone()),
+            UiVisible(def.visible),
+            node,
+            UiZIndex(def.z_index),
+            UiInteraction::None,
+            UiComputedNode::default(),
+        ));
+
+        if def.parent.is_none() {
+            ec.insert(UiRoot { page_uid });
+        }
+        if let Some(gz) = def.global_z_index {
+            ec.insert(UiGlobalZIndex(gz));
+        }
+        if let Some(bg) = def.background {
+            ec.insert(UiBackgroundColor(bg));
+        }
+        if let Some(border) = def.border {
+            ec.insert(UiBorder {
+                width: border.width,
+                color: border.color,
+            });
+            ec.insert(UiBorderRadius(border.radius));
+        }
+        if let Some(outline) = def.outline {
+            ec.insert(UiOutline {
+                width: outline.width,
+                offset: outline.offset,
+                color: outline.color,
+            });
+        }
+        if let Some(img) = def.image {
+            ec.insert(UiImage {
+                texture: img.texture,
+                tint: img.tint,
+                scale_mode: img.scale_mode,
+            });
+        }
+        if let Some(txt) = &def.text {
+            ec.insert(UiText {
+                content: txt.content.clone(),
+                font: txt.font.or(layout.default_font),
+                size: txt.size,
+                line_height: txt.line_height,
+                color: txt.color,
+                align: txt.align,
+                wrap: txt.wrap,
+            });
+        }
+        if let Some(widget) = &def.widget {
+            match widget {
+                UiWidgetDef::Button {
+                    disabled,
+                    hover_color,
+                    pressed_color,
+                    disabled_color,
+                } => {
+                    ec.insert(UiButton {
+                        disabled: *disabled,
+                        hover_color: *hover_color,
+                        pressed_color: *pressed_color,
+                        disabled_color: *disabled_color,
+                    });
+                    if *disabled {
+                        ec.insert(UiInteraction::Disabled);
+                    }
+                }
+                UiWidgetDef::ProgressBar {
+                    value,
+                    fill_color,
+                    vertical,
+                } => {
+                    ec.insert(UiProgressBar {
+                        value: value.clamp(0.0, 1.0),
+                        fill_color: *fill_color,
+                        vertical: *vertical,
+                    });
+                }
+                UiWidgetDef::Slider {
+                    min,
+                    max,
+                    value,
+                    step,
+                    vertical,
+                    fill_color,
+                    thumb_color,
+                    disabled,
+                } => {
+                    let mut slider = UiSlider {
+                        min: *min,
+                        max: *max,
+                        value: *value,
+                        step: *step,
+                        vertical: *vertical,
+                        fill_color: *fill_color,
+                        thumb_color: *thumb_color,
+                        disabled: *disabled,
+                        dragging: false,
+                    };
+                    slider.value = slider.clamp_and_snap(slider.value);
+                    ec.insert(slider);
+                    if *disabled {
+                        ec.insert(UiInteraction::Disabled);
+                    }
+                }
+                UiWidgetDef::Checkbox {
+                    checked,
+                    check_color,
+                    disabled,
+                } => {
+                    ec.insert(UiCheckbox {
+                        checked: *checked,
+                        check_color: *check_color,
+                        disabled: *disabled,
+                    });
+                    if *disabled {
+                        ec.insert(UiInteraction::Disabled);
+                    }
+                }
+                UiWidgetDef::Toggle {
+                    checked,
+                    on_color,
+                    off_color,
+                    knob_color,
+                    disabled,
+                } => {
+                    ec.insert(UiToggle {
+                        checked: *checked,
+                        on_color: *on_color,
+                        off_color: *off_color,
+                        knob_color: *knob_color,
+                        disabled: *disabled,
+                    });
+                    if *disabled {
+                        ec.insert(UiInteraction::Disabled);
+                    }
+                }
+                UiWidgetDef::RadioGroup { selected } => {
+                    ec.insert(UiRadioGroup {
+                        selected: selected.clone(),
+                    });
+                }
+                UiWidgetDef::RadioButton {
+                    group,
+                    value,
+                    dot_color,
+                    disabled,
+                } => {
+                    ec.insert(UiRadioButton {
+                        group: group.clone(),
+                        value: value.clone(),
+                        dot_color: *dot_color,
+                        disabled: *disabled,
+                    });
+                    if *disabled {
+                        ec.insert(UiInteraction::Disabled);
+                    }
+                }
+                UiWidgetDef::ScrollView {
+                    scroll_x,
+                    scroll_y,
+                    show_scrollbar,
+                    scrollbar_color,
+                } => {
+                    ec.insert((
+                        UiScrollView {
+                            scroll_x: *scroll_x,
+                            scroll_y: *scroll_y,
+                            show_scrollbar: *show_scrollbar,
+                            scrollbar_color: *scrollbar_color,
+                            ..Default::default()
+                        },
+                        UiScrollPosition::default(),
+                    ));
+                }
+                UiWidgetDef::TextInput {
+                    value,
+                    placeholder,
+                    max_len,
+                    disabled,
+                    text_color,
+                    placeholder_color,
+                    font_size,
+                } => {
+                    let caret = value.chars().count();
+                    ec.insert(UiTextInput {
+                        value: value.clone(),
+                        placeholder: placeholder.clone(),
+                        max_len: *max_len,
+                        disabled: *disabled,
+                        focused: false,
+                        caret,
+                        selection_anchor: None,
+                        caret_blink: 0.0,
+                        text_color: *text_color,
+                        placeholder_color: *placeholder_color,
+                        font_size: *font_size,
+                    });
+                    if *disabled {
+                        ec.insert(UiInteraction::Disabled);
+                    }
+                }
+                UiWidgetDef::Dropdown {
+                    options,
+                    selected,
+                    disabled,
+                    menu_bg,
+                    highlight_color,
+                    text_color,
+                    font_size,
+                } => {
+                    let clamped_selected = if options.is_empty() {
+                        0
+                    } else {
+                        (*selected).min(options.len() - 1)
+                    };
+                    ec.insert(UiDropdown {
+                        options: options.clone(),
+                        selected: clamped_selected,
+                        open: false,
+                        hovered_option: None,
+                        disabled: *disabled,
+                        menu_bg: *menu_bg,
+                        highlight_color: *highlight_color,
+                        text_color: *text_color,
+                        font_size: *font_size,
+                    });
+                    if *disabled {
+                        ec.insert(UiInteraction::Disabled);
+                    }
+                }
+                UiWidgetDef::Modal {
+                    open,
+                    close_on_backdrop,
+                    close_on_escape,
+                    scrim_color,
+                } => {
+                    ec.insert(UiModal {
+                        open: *open,
+                        close_on_backdrop: *close_on_backdrop,
+                        close_on_escape: *close_on_escape,
+                        scrim_color: *scrim_color,
+                    });
+                    // Ensure modals default to an elevated global stacking context when unspecified.
+                    if def.global_z_index.is_none() {
+                        ec.insert(UiGlobalZIndex(1000));
+                    }
+                }
+            }
+        }
+
+        let entity = ec.id();
+        id_to_entity.insert(def.id.as_str(), entity);
+        spawned_ids.push((def.id.clone(), entity));
+        if def.parent.is_none() {
+            root_entities.push(entity);
+        }
+    }
+
+    // Wire hierarchy in exact definition order so Children maintains authored order.
+    for def in &layout.nodes {
+        if let Some(parent_id) = &def.parent {
+            let child = id_to_entity[def.id.as_str()];
+            let parent = *id_to_entity.get(parent_id.as_str()).ok_or_else(|| {
+                Error(format!(
+                    "UI node '{}' references missing parent '{}'",
+                    def.id, parent_id
+                ))
+            })?;
+            world.entity_mut(child).insert(ChildOf(parent));
+        }
+    }
+
+    if !world.contains_resource::<UiIdIndex>() {
+        world.insert_resource(UiIdIndex::default());
+    }
+    let mut index = world.resource_mut::<UiIdIndex>();
+    for (id, entity) in spawned_ids {
+        index.by_id.insert(id, entity);
+    }
+    index.pages.insert(page_uid, root_entities.clone());
+
+    Ok(root_entities)
+}
+
+fn collect_subtree(world: &EcsWorld, entity: Entity, out: &mut Vec<Entity>) {
+    out.push(entity);
+    if let Some(children) = world.get::<Children>(entity) {
+        let list: Vec<Entity> = children.iter().copied().collect();
+        for child in list {
+            collect_subtree(world, child, out);
+        }
+    }
+}
+
+/// Despawns all entities belonging to `page_uid` and removes their IDs from `UiIdIndex`.
+pub fn unmount_ui_layout(world: &mut EcsWorld, page_uid: AssetUid) -> usize {
+    let roots = if let Some(mut index) = world.get_resource_mut::<UiIdIndex>() {
+        index.pages.remove(&page_uid).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if roots.is_empty() {
+        return 0;
+    }
+
+    let mut all_entities = Vec::new();
+    for root in &roots {
+        if world.entities().contains(*root) {
+            collect_subtree(world, *root, &mut all_entities);
+        }
+    }
+
+    let mut ids_to_remove = Vec::with_capacity(all_entities.len());
+    for &entity in &all_entities {
+        if let Some(uid) = world.get::<UiId>(entity) {
+            ids_to_remove.push((uid.0.clone(), entity));
+        }
+    }
+
+    if let Some(mut index) = world.get_resource_mut::<UiIdIndex>() {
+        for (id, entity) in ids_to_remove {
+            if index.by_id.get(&id) == Some(&entity) {
+                index.by_id.remove(&id);
+            }
+        }
+    }
+
+    let removed_count = all_entities.len();
+    for root in roots {
+        if world.entities().contains(root) {
+            world.despawn(root);
+        }
+    }
+    removed_count
+}
+
+/// Despawns all mounted UI hierarchies and clears `UiIdIndex`.
+pub fn clear_all_ui(world: &mut EcsWorld) {
+    let page_uids: Vec<AssetUid> = world
+        .get_resource::<UiIdIndex>()
+        .map(|idx| idx.pages.keys().copied().collect())
+        .unwrap_or_default();
+    for uid in page_uids {
+        unmount_ui_layout(world, uid);
+    }
+    if let Some(mut index) = world.get_resource_mut::<UiIdIndex>() {
+        index.by_id.clear();
+        index.pages.clear();
+    }
+}

@@ -15,12 +15,14 @@ pc-vulkan = ["wgpu-backend", "wgpu/vulkan"]
 
 [dependencies]
 bevy_ecs = { workspace = true, default-features = false, features = ["std"] }
+cosmic-text.workspace = true
 falx-rg-macros = { path = "../macros/render-graph" }
 glam.workspace = true
 log = { version = "0.4", features = ["std"] }
 ruzstd = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+taffy.workspace = true
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 env_logger = { version = "0.11", default-features = false }
