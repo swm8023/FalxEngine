@@ -2,8 +2,10 @@
 //! flattening ECS-UI nodes, 9-slice images, mainstream widget visuals, and shaped glyphs
 //! in exact `UiStack` Z-order with hardware scissor clip rectangles.
 
-use crate::ecs::EcsWorld;
-use crate::fileloader::cooked::{UiImageScaleMode, UiTextAlign};
+use crate::ecs::{ChildOf, EcsWorld, Entity};
+use crate::fileloader::cooked::{
+    UiAlignItems, UiFlexDirection, UiImageScaleMode, UiJustifyContent, UiTextAlign,
+};
 use crate::fileloader::uid::AssetUid;
 use crate::foundation::TargetId;
 use crate::scene::assets::AssetStore;
@@ -111,10 +113,21 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
     let dpi_scale = surface.dpi_scale();
 
     let mut quads = Vec::new();
-    let mut scrollbars: Vec<(UiComputedNode, UiScrollView, UiScrollPosition)> = Vec::new();
+    let mut pending_scrollbars: Vec<(Entity, UiComputedNode, UiScrollView, UiScrollPosition)> =
+        Vec::new();
     let mut open_dropdowns: Vec<(UiComputedNode, UiDropdown, Option<AssetUid>)> = Vec::new();
 
     for &entity in &stack.entities {
+        // Flush any ScrollView scrollbar once traversal leaves that ScrollView's subtree so
+        // scrollbars draw above their own clipped children but strictly beneath later siblings/modals.
+        while let Some((sv_entity, _, _, _)) = pending_scrollbars.last() {
+            if is_descendant_of(world, entity, *sv_entity) {
+                break;
+            }
+            let (_, sv_comp, sv, sp) = pending_scrollbars.pop().expect("scrollbar present");
+            emit_scrollbar_quads(&mut quads, sv_comp, sv, sp);
+        }
+
         let Some(comp) = world.get::<UiComputedNode>(entity).copied() else {
             continue;
         };
@@ -131,13 +144,22 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
         // 1. Open Modal full-viewport scrim rendered behind the modal container itself.
         if let Some(modal) = world.get::<UiModal>(entity).copied()
             && modal.open
-            && modal.scrim_color[3] > 0.001
         {
-            quads.push(UiQuadCmd::solid(
-                [0.0, 0.0, viewport_size[0], viewport_size[1]],
-                modal.scrim_color,
-                None,
-            ));
+            // Any scrollbars or dropdowns belonging to layers beneath this modal must finish
+            // before the modal scrim dims the background.
+            while let Some((_, sv_comp, sv, sp)) = pending_scrollbars.pop() {
+                emit_scrollbar_quads(&mut quads, sv_comp, sv, sp);
+            }
+            if !open_dropdowns.is_empty() {
+                emit_dropdown_menus(&mut quads, &mut surface, &mut open_dropdowns, dpi_scale);
+            }
+            if modal.scrim_color[3] > 0.001 {
+                quads.push(UiQuadCmd::solid(
+                    [0.0, 0.0, viewport_size[0], viewport_size[1]],
+                    modal.scrim_color,
+                    None,
+                ));
+            }
         }
 
         // 2. Outer Outline (drawn outside border box without changing layout).
@@ -216,8 +238,8 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
             && img.tint[3] > 0.001
         {
             let tex_dims = assets
-                .and_then(|s| s.get_texture_by_uid(img.texture))
-                .map(|(_, t)| (t.width as f32, t.height as f32));
+                .and_then(|s| s.texture_dimensions(img.texture))
+                .map(|(w, h)| (w as f32, h as f32));
             emit_image_quads(&mut quads, rect, radius, img, tex_dims, clip);
         }
 
@@ -366,8 +388,16 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
 
         if let Some(rb) = world.get::<UiRadioButton>(entity).cloned() {
             let is_selected = is_radio_selected(world, &rb.group, &rb.value);
-            let side = rect[2].min(rect[3]);
-            let bx = rect[0] + (rect[2] - side) * 0.5;
+            let has_label = world
+                .get::<UiText>(entity)
+                .is_some_and(|t| !t.content.is_empty());
+            let (side, bx) = if has_label || rect[2] > rect[3] * 1.4 {
+                let d = (rect[3] - 12.0).clamp(14.0, 18.0);
+                (d, rect[0] + 8.0)
+            } else {
+                let d = rect[2].min(rect[3]);
+                (d, rect[0] + (rect[2] - d) * 0.5)
+            };
             let by = rect[1] + (rect[3] - side) * 0.5;
             let alpha = if rb.disabled { 0.5 } else { 1.0 };
             quads.push(UiQuadCmd {
@@ -531,21 +561,44 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
             }
         }
 
-        // 6. UiText shaping & glyph quads (respecting node padding + border inset).
+        // 6. UiText shaping & glyph quads (respecting node padding, border inset, and vertical centering).
         if let Some(txt) = world.get::<UiText>(entity).cloned()
             && !txt.content.is_empty()
             && txt.color[3] > 0.001
         {
-            let node_pad = world
-                .get::<UiNode>(entity)
-                .map(|n| n.padding)
-                .unwrap_or_default();
+            let node_style = world.get::<UiNode>(entity);
+            let node_pad = node_style.map(|n| n.padding).unwrap_or_default();
             let pl = resolve_pad(node_pad.left, rect[2]) + border.width[0];
             let pr = resolve_pad(node_pad.right, rect[2]) + border.width[1];
             let pt = resolve_pad(node_pad.top, rect[3]) + border.width[2];
             let pb = resolve_pad(node_pad.bottom, rect[3]) + border.width[3];
             let box_w = (rect[2] - pl - pr).max(1.0);
             let box_h = (rect[3] - pt - pb).max(1.0);
+            let center_vertically = world.get::<UiButton>(entity).is_some()
+                || world.get::<UiRadioButton>(entity).is_some()
+                || node_style.is_some_and(|n| match n.flex_direction {
+                    UiFlexDirection::Row | UiFlexDirection::RowReverse => {
+                        n.align_items == UiAlignItems::Center
+                    }
+                    UiFlexDirection::Column | UiFlexDirection::ColumnReverse => {
+                        n.justify_content == UiJustifyContent::Center
+                    }
+                });
+            let text_y = if center_vertically {
+                let (_, measured_h) = surface.text().measure_text(
+                    &txt.content,
+                    txt.font,
+                    txt.size,
+                    txt.line_height,
+                    txt.wrap,
+                    txt.align,
+                    if txt.wrap { Some(box_w) } else { None },
+                    dpi_scale,
+                );
+                rect[1] + pt + ((box_h - measured_h) * 0.5).max(0.0)
+            } else {
+                rect[1] + pt
+            };
             let glyphs = surface.text().shape_and_rasterize(
                 &txt.content,
                 txt.font,
@@ -558,60 +611,110 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
                 Some(box_h),
                 dpi_scale,
             );
-            emit_glyph_quads(&mut quads, rect[0] + pl, rect[1] + pt, &glyphs, clip);
+            emit_glyph_quads(&mut quads, rect[0] + pl, text_y, &glyphs, clip);
         }
 
-        // Collect scrollbars to draw over ScrollView contents.
+        // Queue scrollbars to flush right after this ScrollView's children finish rendering.
         if let Some(sv) = world.get::<UiScrollView>(entity).copied()
             && sv.show_scrollbar
             && let Some(sp) = world.get::<UiScrollPosition>(entity).copied()
         {
-            scrollbars.push((comp, sv, sp));
+            pending_scrollbars.push((entity, comp, sv, sp));
         }
     }
 
-    // 7. ScrollView scrollbar thumbs (drawn above clipped children).
-    for (comp, sv, sp) in scrollbars {
-        if sv.scroll_y && sp.max_y > 0.0 && comp.height > 12.0 {
-            let thumb_h = (comp.height * (comp.height / comp.content_height.max(comp.height)))
-                .clamp(18.0, comp.height - SCROLLBAR_MARGIN * 2.0);
-            let travel = (comp.height - thumb_h - SCROLLBAR_MARGIN * 2.0).max(0.0);
-            let ratio = (sp.y / sp.max_y).clamp(0.0, 1.0);
-            let mut thumb = UiQuadCmd::solid(
-                [
-                    comp.x + comp.width - SCROLLBAR_DRAW_THICKNESS - SCROLLBAR_MARGIN,
-                    comp.y + SCROLLBAR_MARGIN + ratio * travel,
-                    SCROLLBAR_DRAW_THICKNESS,
-                    thumb_h,
-                ],
-                sv.scrollbar_color,
-                comp.clip_rect,
-            );
-            thumb.radius = [SCROLLBAR_DRAW_THICKNESS * 0.5; 4];
-            quads.push(thumb);
-        }
-        if sv.scroll_x && sp.max_x > 0.0 && comp.width > 12.0 {
-            let thumb_w = (comp.width * (comp.width / comp.content_width.max(comp.width)))
-                .clamp(18.0, comp.width - SCROLLBAR_MARGIN * 2.0);
-            let travel = (comp.width - thumb_w - SCROLLBAR_MARGIN * 2.0).max(0.0);
-            let ratio = (sp.x / sp.max_x).clamp(0.0, 1.0);
-            let mut thumb = UiQuadCmd::solid(
-                [
-                    comp.x + SCROLLBAR_MARGIN + ratio * travel,
-                    comp.y + comp.height - SCROLLBAR_DRAW_THICKNESS - SCROLLBAR_MARGIN,
-                    thumb_w,
-                    SCROLLBAR_DRAW_THICKNESS,
-                ],
-                sv.scrollbar_color,
-                comp.clip_rect,
-            );
-            thumb.radius = [SCROLLBAR_DRAW_THICKNESS * 0.5; 4];
-            quads.push(thumb);
-        }
+    // 7. Flush any remaining ScrollView scrollbars still open at end of stack.
+    while let Some((_, sv_comp, sv, sp)) = pending_scrollbars.pop() {
+        emit_scrollbar_quads(&mut quads, sv_comp, sv, sp);
     }
 
     // 8. Open Dropdown floating popup menus rendered unclipped at top Z.
-    for (comp, dd, font_uid) in open_dropdowns {
+    if !open_dropdowns.is_empty() {
+        emit_dropdown_menus(&mut quads, &mut surface, &mut open_dropdowns, dpi_scale);
+    }
+
+    let atlas_generation = surface.text().atlas_generation();
+    let atlas_uploads = surface.text().drain_uploads();
+    let atlas_full_pages = if !atlas_uploads.is_empty() || quads.iter().any(|q| matches!(q.texture, UiQuadTexture::GlyphPage(_))) {
+        surface.text().full_page_uploads()
+    } else {
+        Vec::new()
+    };
+
+    world.insert_resource(surface);
+
+    Arc::new(UiDrawList {
+        viewport_size,
+        dpi_scale,
+        quads,
+        atlas_generation,
+        atlas_uploads,
+        atlas_full_pages,
+    })
+}
+
+fn is_descendant_of(world: &EcsWorld, mut entity: Entity, ancestor: Entity) -> bool {
+    while let Some(parent) = world.get::<ChildOf>(entity) {
+        let p = parent.parent();
+        if p == ancestor {
+            return true;
+        }
+        entity = p;
+    }
+    false
+}
+
+fn emit_scrollbar_quads(
+    quads: &mut Vec<UiQuadCmd>,
+    comp: UiComputedNode,
+    sv: UiScrollView,
+    sp: UiScrollPosition,
+) {
+    if sv.scroll_y && sp.max_y > 0.0 && comp.height > 12.0 {
+        let thumb_h = (comp.height * (comp.height / comp.content_height.max(comp.height)))
+            .clamp(18.0, comp.height - SCROLLBAR_MARGIN * 2.0);
+        let travel = (comp.height - thumb_h - SCROLLBAR_MARGIN * 2.0).max(0.0);
+        let ratio = (sp.y / sp.max_y).clamp(0.0, 1.0);
+        let mut thumb = UiQuadCmd::solid(
+            [
+                comp.x + comp.width - SCROLLBAR_DRAW_THICKNESS - SCROLLBAR_MARGIN,
+                comp.y + SCROLLBAR_MARGIN + ratio * travel,
+                SCROLLBAR_DRAW_THICKNESS,
+                thumb_h,
+            ],
+            sv.scrollbar_color,
+            comp.clip_rect,
+        );
+        thumb.radius = [SCROLLBAR_DRAW_THICKNESS * 0.5; 4];
+        quads.push(thumb);
+    }
+    if sv.scroll_x && sp.max_x > 0.0 && comp.width > 12.0 {
+        let thumb_w = (comp.width * (comp.width / comp.content_width.max(comp.width)))
+            .clamp(18.0, comp.width - SCROLLBAR_MARGIN * 2.0);
+        let travel = (comp.width - thumb_w - SCROLLBAR_MARGIN * 2.0).max(0.0);
+        let ratio = (sp.x / sp.max_x).clamp(0.0, 1.0);
+        let mut thumb = UiQuadCmd::solid(
+            [
+                comp.x + SCROLLBAR_MARGIN + ratio * travel,
+                comp.y + comp.height - SCROLLBAR_DRAW_THICKNESS - SCROLLBAR_MARGIN,
+                thumb_w,
+                SCROLLBAR_DRAW_THICKNESS,
+            ],
+            sv.scrollbar_color,
+            comp.clip_rect,
+        );
+        thumb.radius = [SCROLLBAR_DRAW_THICKNESS * 0.5; 4];
+        quads.push(thumb);
+    }
+}
+
+fn emit_dropdown_menus(
+    quads: &mut Vec<UiQuadCmd>,
+    surface: &mut UiSurface,
+    open_dropdowns: &mut Vec<(UiComputedNode, UiDropdown, Option<AssetUid>)>,
+    dpi_scale: f32,
+) {
+    for (comp, dd, font_uid) in open_dropdowns.drain(..) {
         let menu_rect = dd.menu_rect(&comp);
         let item_h = dd.item_height();
         quads.push(UiQuadCmd {
@@ -658,28 +761,9 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
                 Some(item_h),
                 dpi_scale,
             );
-            emit_glyph_quads(&mut quads, menu_rect[0] + 8.0, text_y, &glyphs, None);
+            emit_glyph_quads(quads, menu_rect[0] + 8.0, text_y, &glyphs, None);
         }
     }
-
-    let atlas_generation = surface.text().atlas_generation();
-    let atlas_uploads = surface.text().drain_uploads();
-    let atlas_full_pages = if !atlas_uploads.is_empty() || quads.iter().any(|q| matches!(q.texture, UiQuadTexture::GlyphPage(_))) {
-        surface.text().full_page_uploads()
-    } else {
-        Vec::new()
-    };
-
-    world.insert_resource(surface);
-
-    Arc::new(UiDrawList {
-        viewport_size,
-        dpi_scale,
-        quads,
-        atlas_generation,
-        atlas_uploads,
-        atlas_full_pages,
-    })
 }
 
 fn emit_glyph_quads(
@@ -907,6 +991,12 @@ mod tests {
         .unwrap();
         update_ui_layout(&mut world, Some(&store), [800.0, 600.0], 1.0);
 
+        // Release CPU pixel payload (simulating WebGPU upload-and-release) and verify 9-slice
+        // still preserves exact corner UV ratios via retained texture dimensions.
+        let tex_ver = store.texture_version(tex_uid).unwrap();
+        store.release_texture_payload(tex_uid, tex_ver);
+        assert!(store.get_texture_by_uid(tex_uid).is_none());
+
         let list = extract_ui_draw_list(&mut world, Some(&store));
         let textured: Vec<_> = list
             .quads
@@ -931,5 +1021,122 @@ mod tests {
             .collect();
         assert!(!glyphs.is_empty(), "expected glyph quads for UiText");
         assert!(!list.atlas_uploads.is_empty(), "expected glyph atlas uploads on first extraction");
+    }
+
+    #[test]
+    fn scrollbar_flushes_below_modal_and_radio_indicator_aligns_left_of_label() {
+        let mut world = EcsWorld::new();
+        let mut root = UiNodeDef {
+            id: "root".into(),
+            ..Default::default()
+        };
+        root.style.width = UiVal::Percent(100.0);
+        root.style.height = UiVal::Percent(100.0);
+        root.style.flex_direction = UiFlexDirection::Column;
+
+        let mut radio = UiNodeDef {
+            id: "radio_opt".into(),
+            parent: Some("root".into()),
+            text: Some(UiTextDef {
+                content: "Normal".into(),
+                font: None,
+                size: 14.0,
+                line_height: None,
+                color: [1.0; 4],
+                align: UiTextAlign::Left,
+                wrap: false,
+            }),
+            widget: Some(UiWidgetDef::RadioButton {
+                group: "grp".into(),
+                value: "normal".into(),
+                dot_color: [0.2, 0.6, 1.0, 1.0],
+                disabled: false,
+            }),
+            ..Default::default()
+        };
+        radio.style.width = UiVal::Px(150.0);
+        radio.style.height = UiVal::Px(30.0);
+
+        let mut sv = UiNodeDef {
+            id: "sv".into(),
+            parent: Some("root".into()),
+            widget: Some(UiWidgetDef::ScrollView {
+                scroll_x: false,
+                scroll_y: true,
+                show_scrollbar: true,
+                scrollbar_color: [0.9, 0.8, 0.7, 1.0],
+            }),
+            ..Default::default()
+        };
+        sv.style.width = UiVal::Px(200.0);
+        sv.style.height = UiVal::Px(50.0);
+        sv.style.overflow_y = UiOverflowAxis::Scroll;
+
+        let mut sv_child = UiNodeDef {
+            id: "sv_child".into(),
+            parent: Some("sv".into()),
+            ..Default::default()
+        };
+        sv_child.style.width = UiVal::Px(180.0);
+        sv_child.style.height = UiVal::Px(200.0);
+        sv_child.style.flex_shrink = 0.0;
+
+        let mut modal = UiNodeDef {
+            id: "modal".into(),
+            parent: Some("root".into()),
+            global_z_index: Some(100),
+            widget: Some(UiWidgetDef::Modal {
+                open: true,
+                close_on_backdrop: true,
+                close_on_escape: true,
+                scrim_color: [0.1, 0.2, 0.3, 0.75],
+            }),
+            ..Default::default()
+        };
+        modal.style.position_type = crate::fileloader::cooked::UiPositionType::Absolute;
+        modal.style.width = UiVal::Percent(100.0);
+        modal.style.height = UiVal::Percent(100.0);
+
+        let page_uid = AssetUid::deterministic("test", "/assets/ui/zorder_test");
+        mount_ui_layout(
+            &mut world,
+            page_uid,
+            &UiLayoutAsset {
+                name: "ZOrder".into(),
+                default_font: None,
+                nodes: vec![root, radio, sv, sv_child, modal],
+            },
+        )
+        .unwrap();
+        update_ui_layout(&mut world, None, [800.0, 600.0], 1.0);
+        let list = extract_ui_draw_list(&mut world, None);
+
+        // Radio indicator circle must be left-aligned (not centered over the 150px button).
+        let radio_circle = list
+            .quads
+            .iter()
+            .find(|q| q.mode == UiQuadMode::SolidRect && (q.rect[2] - q.rect[3]).abs() < 0.01 && q.radius[0] >= 7.0)
+            .expect("radio circle quad present");
+        assert!(
+            radio_circle.rect[0] < 20.0,
+            "radio indicator should be left-aligned, got x={}",
+            radio_circle.rect[0]
+        );
+
+        // Scrollbar thumb must be emitted strictly before the open modal scrim.
+        let scrollbar_idx = list
+            .quads
+            .iter()
+            .position(|q| q.fill_color == [0.9, 0.8, 0.7, 1.0])
+            .expect("scrollbar quad present");
+        let scrim_idx = list
+            .quads
+            .iter()
+            .position(|q| q.fill_color == [0.1, 0.2, 0.3, 0.75])
+            .expect("modal scrim quad present");
+        assert!(
+            scrollbar_idx < scrim_idx,
+            "scrollbar ({scrollbar_idx}) must draw beneath modal scrim ({scrim_idx})"
+        );
     }
 }

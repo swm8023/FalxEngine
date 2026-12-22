@@ -366,6 +366,9 @@ pub fn try_upload_input_texture_zero_copy(uid: AssetUid) -> Result<bool> {
         }
         let tex_ref = TextureAssetRef::decode(slice)?;
         let version = s.app.assets.bump_texture_version_only(uid);
+        s.app
+            .assets
+            .record_texture_dimensions(uid, tex_ref.width, tex_ref.height);
         s.pbr.upload_texture_ref(device, uid, version, &tex_ref)?;
         s.input_len = 0;
         if s.input.capacity() > REUSABLE_INPUT_CAP_LIMIT {
