@@ -5,16 +5,20 @@
 
 pub mod components;
 pub mod glyph_atlas;
+pub mod interaction;
 pub mod layout;
 pub mod loader;
+pub mod stack;
 
 pub use components::*;
 pub use glyph_atlas::{
     FALLBACK_FONT_BYTES, GLYPH_ATLAS_PAGE_SIZE, GlyphAtlasUpload, GlyphEntry, PositionedGlyph,
     TextShaperAndAtlas,
 };
+pub use interaction::{UiFocus, process_ui_interaction};
 pub use layout::UiSurface;
 pub use loader::{clear_all_ui, mount_ui_layout, unmount_ui_layout};
+pub use stack::{UiStack, build_ui_stack};
 
 use crate::ecs::EcsWorld;
 use crate::scene::assets::AssetStore;
@@ -29,6 +33,12 @@ pub fn ensure_ui_resources(world: &mut EcsWorld) {
     }
     if !world.contains_resource::<UiEventQueue>() {
         world.insert_resource(UiEventQueue::default());
+    }
+    if !world.contains_resource::<UiFocus>() {
+        world.insert_resource(UiFocus::default());
+    }
+    if !world.contains_resource::<UiStack>() {
+        world.insert_resource(UiStack::default());
     }
 }
 
