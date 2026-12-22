@@ -2,14 +2,14 @@ use crate::ibl::cook_hdri_to_ibl;
 use crate::import_gltf::{builtin_cube_mesh, builtin_plane_mesh, builtin_sphere_mesh, import_gltf};
 use crate::import_texture::cook_texture_2d;
 use crate::meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta};
-use crate::project::{AnimationToml, MaterialToml, SceneToml};
+use crate::project::{AnimationToml, MaterialToml, ProjectManifest, SceneToml, UiLayoutToml};
 use crate::registry::{AssetRecord, AssetRegistry};
 use crate::store::WorkspaceStore;
 #[cfg(not(target_arch = "wasm32"))]
 use falx_runtime::fileloader::cooked::{FCOOK_ZSTD_MAGIC, is_zstd_fcook};
 use falx_runtime::{
     fileloader::{
-        cooked::{CookedAsset, MaterialAsset, TextureAsset},
+        cooked::{CookedAsset, FontAsset, MaterialAsset, ScriptAsset, TextureAsset},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     foundation::{
@@ -23,7 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 // v4: single-file RFC 8878 lossless zstd `.fcook` payloads in `.falx/cache/<platform>/<uid>.fcook`
 // and `.fpak` v3 entries (decoded transparently across all platforms via `CookedAsset::decode_auto`).
 // v5: glTF materials, vertex colors and additional UV sets.
-pub const COOKER_VERSION: u32 = 6;
+// v7: Scene gameplay overrides (v7), declarative UI layouts, Rhai scripts, and fonts.
+pub const COOKER_VERSION: u32 = 7;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
 
@@ -168,6 +169,9 @@ fn cook_record_with_bytes(
             ResourceKind::AnimationClip => Ok(CookedAsset::AnimationClip(
                 AnimationToml::parse(&record.source_file, src_bytes)?.to_cooked()?,
             )),
+            ResourceKind::UiLayout => Ok(CookedAsset::UiLayout(
+                UiLayoutToml::parse(&record.source_file, src_bytes)?.to_cooked()?,
+            )),
             other => Err(Error(format!("cannot cook native asset kind {other:?}"))),
         };
     }
@@ -189,6 +193,25 @@ fn cook_record_with_bytes(
             let hdri_meta = meta.hdri.clone().unwrap_or_default();
             let ibl = cook_hdri_to_ibl(src_bytes, &hdri_meta)?;
             Ok(CookedAsset::Ibl(ibl))
+        }
+        MetaKind::Script => {
+            let source = std::str::from_utf8(src_bytes)
+                .map_err(|e| Error(format!("{}: invalid UTF-8 script: {e}", record.source_file)))?
+                .to_owned();
+            let asset = ScriptAsset {
+                name: record.package_path.as_str().to_owned(),
+                source,
+            };
+            asset.validate()?;
+            Ok(CookedAsset::Script(asset))
+        }
+        MetaKind::Font => {
+            let asset = FontAsset {
+                name: record.package_path.as_str().to_owned(),
+                bytes: src_bytes.to_vec(),
+            };
+            asset.validate()?;
+            Ok(CookedAsset::Font(asset))
         }
         MetaKind::Model => {
             let model_meta = meta.model.as_ref().cloned().unwrap_or_default();
@@ -581,6 +604,35 @@ impl<'a> LazyCooker<'a> {
     }
 }
 
+/// Collects the complete multi-map export root set for a project: all `project.toml`
+/// entry/default UIDs plus every registered non-builtin scene, script, UI layout, and font
+/// so runtime map switches and dynamic UI mounts have their full transitive closure packed.
+pub fn collect_project_export_roots(
+    manifest: &ProjectManifest,
+    registry: &AssetRegistry,
+) -> Vec<AssetUid> {
+    let mut roots = BTreeSet::new();
+    for uid in manifest.referenced_uids() {
+        if registry.get(uid).is_some() {
+            roots.insert(uid);
+        }
+    }
+    for rec in registry.records.values() {
+        if !rec.is_builtin
+            && matches!(
+                rec.kind,
+                ResourceKind::Scene
+                    | ResourceKind::Script
+                    | ResourceKind::UiLayout
+                    | ResourceKind::Font
+            )
+        {
+            roots.insert(rec.uid);
+        }
+    }
+    roots.into_iter().collect()
+}
+
 pub fn cook_builtin(uid: AssetUid) -> Result<CookedAsset> {
     if uid == builtin_uids::cube_mesh() {
         Ok(CookedAsset::Mesh(builtin_cube_mesh()))
@@ -766,5 +818,170 @@ mod tests {
             assert_eq!(CookedAsset::decode_auto(&stored).unwrap().kind(), asset.kind());
             assert_eq!(CookedAsset::decode_auto(&raw).unwrap().kind(), asset.kind());
         }
+    }
+
+    #[test]
+    fn scans_and_cooks_ui_layouts_rhai_scripts_fonts_and_multi_map_closure() {
+        use falx_runtime::fileloader::cooked::{
+            SceneGameplayData, UiImageDef, UiImageScaleMode, UiNodeDef, UiTextAlign, UiTextDef,
+            UiVal, UiWidgetDef,
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "falx-gameplay-ui-cook-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("assets/scenes")).unwrap();
+        fs::create_dir_all(root.join("assets/ui")).unwrap();
+        fs::create_dir_all(root.join("assets/textures")).unwrap();
+        fs::create_dir_all(root.join("assets/fonts")).unwrap();
+        fs::create_dir_all(root.join("scripts")).unwrap();
+
+        fs::write(
+            root.join("assets/textures/panel.png"),
+            make_png(16, 16, [255, 255, 255, 255]),
+        )
+        .unwrap();
+        fs::write(root.join("assets/fonts/ui_sans.ttf"), b"\x00\x01\x00\x00fakefont").unwrap();
+        fs::write(
+            root.join("scripts/title_mode.rhai"),
+            b"fn on_start(ctx) { ctx.log(\"boot\"); }\n",
+        )
+        .unwrap();
+        fs::write(root.join("scripts/README.txt"), b"ignored readme").unwrap();
+
+        let store = DiskWorkspaceStore::new(&root).unwrap();
+        let (reg0, created0) = scan_store(&store).unwrap();
+        assert_eq!(created0.len(), 3, "only .png, .ttf, and .rhai get .meta");
+        assert!(store.exists("assets/textures/panel.png.meta"));
+        assert!(store.exists("assets/fonts/ui_sans.ttf.meta"));
+        assert!(store.exists("scripts/title_mode.rhai.meta"));
+        assert!(!store.exists("scripts/README.txt.meta"));
+
+        let tex_uid = reg0.resolve_path("/assets/textures/panel").unwrap();
+        let font_uid = reg0.resolve_path("/assets/fonts/ui_sans").unwrap();
+        let script_uid = reg0.resolve_path("/scripts/title_mode").unwrap();
+        assert_eq!(reg0.get(font_uid).unwrap().kind, ResourceKind::Font);
+        assert_eq!(reg0.get(script_uid).unwrap().kind, ResourceKind::Script);
+
+        let ui_uid = AssetUid::deterministic("test", "/assets/ui/title");
+        let mut ui_root = UiNodeDef {
+            id: "root".into(),
+            ..Default::default()
+        };
+        ui_root.style.width = UiVal::Percent(100.0);
+        ui_root.style.height = UiVal::Percent(100.0);
+        let ui_toml = UiLayoutToml {
+            uid: ui_uid,
+            name: "TitleUI".into(),
+            default_font: Some(font_uid),
+            nodes: vec![
+                ui_root,
+                UiNodeDef {
+                    id: "btn_start".into(),
+                    parent: Some("root".into()),
+                    image: Some(UiImageDef {
+                        texture: tex_uid,
+                        tint: [1.0; 4],
+                        scale_mode: UiImageScaleMode::Sliced {
+                            left: 4.0,
+                            right: 4.0,
+                            top: 4.0,
+                            bottom: 4.0,
+                        },
+                    }),
+                    text: Some(UiTextDef {
+                        content: "Start".into(),
+                        font: None,
+                        size: 18.0,
+                        line_height: None,
+                        color: [1.0; 4],
+                        align: UiTextAlign::Center,
+                        wrap: false,
+                    }),
+                    widget: Some(UiWidgetDef::Button {
+                        disabled: false,
+                        hover_color: Some([0.3, 0.5, 0.9, 1.0]),
+                        pressed_color: None,
+                        disabled_color: None,
+                    }),
+                    ..Default::default()
+                },
+            ],
+        };
+        store
+            .write_file_atomic("assets/ui/title.ui.toml", &ui_toml.to_toml_bytes().unwrap())
+            .unwrap();
+
+        let title_scene_uid = AssetUid::deterministic("test", "/assets/scenes/title");
+        let arena_scene_uid = AssetUid::deterministic("test", "/assets/scenes/arena");
+        let title_scene = SceneToml {
+            uid: title_scene_uid,
+            name: "Title".into(),
+            gameplay: Some(SceneGameplayData {
+                game_mode: Some(script_uid),
+                initial_ui: Some(ui_uid),
+            }),
+            entities: vec![],
+        };
+        let arena_scene = SceneToml {
+            uid: arena_scene_uid,
+            name: "Arena".into(),
+            gameplay: None,
+            entities: vec![],
+        };
+        store
+            .write_file_atomic(
+                "assets/scenes/title.scene.toml",
+                &title_scene.to_toml_bytes().unwrap(),
+            )
+            .unwrap();
+        store
+            .write_file_atomic(
+                "assets/scenes/arena.scene.toml",
+                &arena_scene.to_toml_bytes().unwrap(),
+            )
+            .unwrap();
+
+        let manifest = ProjectManifest {
+            name: "MultiMap".into(),
+            engine_version: "0.2".into(),
+            entry_scene: title_scene_uid,
+            editor_startup_scene: Some(arena_scene_uid),
+            default_environment: None,
+            default_game_mode: Some(script_uid),
+            default_ui: Some(ui_uid),
+            default_font: Some(font_uid),
+        };
+        assert_eq!(manifest.effective_editor_startup_scene(), arena_scene_uid);
+        store
+            .write_file_atomic("project.toml", &manifest.to_toml_bytes().unwrap())
+            .unwrap();
+
+        let (reg, created) = scan_store(&store).unwrap();
+        assert!(created.is_empty(), ".ui.toml and .scene.toml must not create .meta");
+        assert_eq!(reg.resolve_path("/assets/ui/title"), Some(ui_uid));
+        assert_eq!(reg.get(ui_uid).unwrap().kind, ResourceKind::UiLayout);
+
+        let roots = collect_project_export_roots(&manifest, &reg);
+        assert!(roots.contains(&title_scene_uid));
+        assert!(roots.contains(&arena_scene_uid));
+        assert!(roots.contains(&script_uid));
+        assert!(roots.contains(&ui_uid));
+        assert!(roots.contains(&font_uid));
+
+        let mut cooker = DiskCooker::new(&store, &reg);
+        let closure = cooker.cook_closure(&roots, CookPlatform::Web).unwrap();
+        assert!(closure.contains_key(&title_scene_uid));
+        assert!(closure.contains_key(&arena_scene_uid));
+        assert!(closure.contains_key(&script_uid));
+        assert!(closure.contains_key(&ui_uid));
+        assert!(closure.contains_key(&font_uid));
+        assert!(closure.contains_key(&tex_uid));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

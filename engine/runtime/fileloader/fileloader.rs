@@ -6,6 +6,7 @@ pub mod native_stream;
 pub mod pbr;
 pub mod shader;
 pub mod streamer;
+pub mod ui_asset;
 pub mod uid;
 
 pub const PACKAGE_MAGIC: &[u8; 8] = b"FLXPACK1";

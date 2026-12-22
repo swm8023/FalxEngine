@@ -19,7 +19,7 @@ use std::{
 
 /// On-demand workspace file abstraction decoupling scanning and cooking from in-memory maps.
 pub trait WorkspaceStore: Send + Sync {
-    /// Lists relative forward-slash paths of project files (excluding `scripts/`, `.falx/cache/`,
+    /// Lists relative forward-slash paths of project files (excluding `.falx/cache/`,
     /// `.falx/thumbnails/`, and dotfiles/dotdirs other than `.falx/`).
     fn list_files(&self) -> Result<Vec<String>>;
     fn exists(&self, rel_path: &str) -> bool;
@@ -109,7 +109,7 @@ impl WorkspaceStore for DiskWorkspaceStore {
                     .to_str()
                     .ok_or_else(|| Error("non UTF-8 project path".into()))?
                     .replace('\\', "/");
-                if matches!(rel.as_str(), "scripts" | ".falx/cache" | ".falx/thumbnails") {
+                if matches!(rel.as_str(), ".falx/cache" | ".falx/thumbnails") {
                     continue;
                 }
                 if name_lossy.starts_with('.') && rel != ".falx" && !rel.starts_with(".falx/") {
@@ -221,10 +221,7 @@ impl WorkspaceStore for MemoryWorkspaceStore {
         let mut out: Vec<String> = guard
             .keys()
             .filter(|rel| {
-                !rel.starts_with("scripts/")
-                    && rel.as_str() != "scripts"
-                    && !rel.starts_with(".falx/cache/")
-                    && !rel.starts_with(".falx/thumbnails/")
+                !rel.starts_with(".falx/cache/") && !rel.starts_with(".falx/thumbnails/")
             })
             .cloned()
             .collect();

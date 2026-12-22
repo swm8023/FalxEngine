@@ -185,6 +185,7 @@ pub fn create_scene_asset(
     let scene = SceneToml {
         uid,
         name: name.to_owned(),
+        gameplay: None,
         entities: Vec::new(),
     };
     let bytes = scene.to_toml_bytes()?;

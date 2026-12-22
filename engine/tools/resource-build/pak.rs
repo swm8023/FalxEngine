@@ -182,6 +182,7 @@ mod tests {
             let scene = SceneToml {
                 uid,
                 name: name.into(),
+                gameplay: None,
                 entities: vec![],
             };
             files.insert(
@@ -302,6 +303,7 @@ mod tests {
         let scene_toml = SceneToml {
             uid: scene_uid,
             name: "Main".into(),
+            gameplay: None,
             entities: vec![
                 SceneEntityToml {
                     id: 1,
@@ -358,7 +360,11 @@ mod tests {
                 name: "Test".into(),
                 engine_version: "0.2".into(),
                 entry_scene: scene_uid,
+                editor_startup_scene: None,
                 default_environment: Some(ibl_uid),
+                default_game_mode: None,
+                default_ui: None,
+                default_font: None,
             }
             .to_toml_bytes()
             .unwrap(),

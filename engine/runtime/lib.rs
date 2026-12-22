@@ -11,6 +11,8 @@ pub mod fileloader;
 pub mod filesystem;
 #[path = "foundation/foundation.rs"]
 pub mod foundation;
+#[path = "input/input.rs"]
+pub mod input;
 #[path = "platform/platform.rs"]
 pub mod platform;
 #[path = "profiler/profiler.rs"]

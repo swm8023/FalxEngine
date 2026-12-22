@@ -98,6 +98,7 @@ impl DirectoryProject {
         let scene = SceneToml {
             uid: scene_uid,
             name: "Main Scene".into(),
+            gameplay: None,
             entities: vec![
                 SceneEntityToml {
                     id: 1,
@@ -219,7 +220,11 @@ impl DirectoryProject {
             name: name.to_owned(),
             engine_version: falx_build::project::ENGINE_PROJECT_VERSION.into(),
             entry_scene: scene_uid,
+            editor_startup_scene: None,
             default_environment: None,
+            default_game_mode: None,
+            default_ui: None,
+            default_font: None,
         };
         let settings = RenderSettings::default();
         let mut files = BTreeMap::new();
