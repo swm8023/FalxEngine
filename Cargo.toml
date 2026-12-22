@@ -30,6 +30,7 @@ bevy_ecs = { path = "engine/runtime/ecs/bevy_ecs", version = "=0.20.1", default-
 bevy_platform = { path = "engine/runtime/ecs/bevy_platform", version = "=0.20.1", default-features = false }
 cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash", "wasm-web"] }
 glam = { path = "engine/third_party/glam", version = "=0.34.3", default-features = false, features = ["std", "i32", "u32"] }
+rhai = { version = "1.27.0", default-features = false, features = ["std", "sync"] }
 taffy = { version = "0.17.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
 wgpu = { version = "=30.0.1", default-features = false }
 wasm-bindgen = "=0.2.127"

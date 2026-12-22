@@ -1,13 +1,19 @@
 use crate::ecs::EcsWorldExt;
 use crate::fileloader::cooked::SceneAsset;
+use crate::fileloader::uid::AssetUid;
 use crate::foundation::{
     CameraPose, Error, PipelineId, Result, TargetId, Transform, ViewId, WorldId, ensure,
 };
+use crate::gameplay::{PlayConfig, PlaySession, WORLD_PLAY};
+use crate::input::{InputEvent, InputState};
 use crate::render::{
     Frame, PostProcessSettings, RenderCamera, RenderPipeline, RenderScene, RenderTarget,
     SceneDelta, TargetKind, extract_world_delta, render_frame,
 };
 use crate::scene::{AssetStore, Camera, LocalTransform, World};
+use crate::ui::{
+    UiPass, ensure_ui_resources, extract_ui_draw_list, process_ui_interaction, update_ui_layout,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -21,6 +27,10 @@ pub struct Application {
     pub pipelines: HashMap<PipelineId, RenderPipeline>,
     pub targets: HashMap<TargetId, RenderTarget>,
     pub active_world: Option<WorldId>,
+    pub play_session: Option<PlaySession>,
+    pending_input_events: Vec<InputEvent>,
+    viewport_dpi_scale: f32,
+    pending_ui_passes: Vec<UiPass>,
     activation: u64,
     last_tick: Option<f64>,
     number: u64,
@@ -37,6 +47,10 @@ impl Default for Application {
             pipelines,
             targets: HashMap::new(),
             active_world: None,
+            play_session: None,
+            pending_input_events: Vec::new(),
+            viewport_dpi_scale: 1.0,
+            pending_ui_passes: Vec::new(),
             activation: 0,
             last_tick: None,
             number: 0,
@@ -237,10 +251,266 @@ impl Application {
         self.number = number;
     }
 
+    pub fn push_input_event(&mut self, event: InputEvent) {
+        if let InputEvent::ViewportResize { dpi_scale, .. } = event
+            && dpi_scale.is_finite()
+            && dpi_scale > 0.0
+        {
+            self.viewport_dpi_scale = dpi_scale.clamp(0.5, 4.0);
+        }
+        self.pending_input_events.push(event);
+    }
+
+    pub fn set_dpi_scale(&mut self, dpi_scale: f32) {
+        if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            self.viewport_dpi_scale = dpi_scale.clamp(0.5, 4.0);
+        }
+    }
+
+    pub fn clear_pending_input(&mut self) {
+        self.pending_input_events.clear();
+    }
+
+    pub fn play_session(&self) -> Option<&PlaySession> {
+        self.play_session.as_ref()
+    }
+
+    pub fn play_session_mut(&mut self) -> Option<&mut PlaySession> {
+        self.play_session.as_mut()
+    }
+
+    pub fn set_play_paused(&mut self, paused: bool) {
+        if let Some(session) = self.play_session.as_mut() {
+            session.set_paused(paused);
+        }
+    }
+
+    pub fn take_scene_stream_request(&mut self) -> Option<AssetUid> {
+        self.play_session
+            .as_mut()
+            .and_then(PlaySession::take_scene_stream_request)
+    }
+
+    /// Starts a new Play simulation session on `config.world_id` (e.g. `WorldId(1)` for standalone
+    /// players or `WORLD_PLAY` for isolated Editor PIE).
+    pub fn start_play_session(
+        &mut self,
+        config: PlayConfig,
+        scene_uid: Option<AssetUid>,
+        scene: &SceneAsset,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        if let Some(mut existing) = self.play_session.take()
+            && let Some(world) = self.worlds.get_mut(&existing.config.world_id)
+        {
+            existing.stop_host(world, &self.assets);
+        }
+
+        let world_id = config.world_id;
+        self.load_world_in_slot(world_id, scene, width, height)?;
+        let dpi = self.viewport_dpi_scale.clamp(0.5, 4.0);
+        if let Some(world) = self.worlds.get_mut(&world_id) {
+            let mut input = InputState::default();
+            input.set_viewport(
+                (width.max(1) as f32) / dpi,
+                (height.max(1) as f32) / dpi,
+                dpi,
+            );
+            world.ecs.insert_resource(input);
+            ensure_ui_resources(&mut world.ecs);
+        }
+
+        let mut session = PlaySession::new(config);
+        session.bind_scene(scene_uid, scene);
+        self.play_session = Some(session);
+        self.pending_input_events.clear();
+        self.pending_ui_passes.clear();
+        self.set_active_world(world_id)?;
+        self.activation = self.activation.wrapping_add(1);
+        self.last_tick = None;
+        Ok(())
+    }
+
+    /// Stops the active Play simulation session, runs `on_stop`, destroys isolated `WORLD_PLAY`,
+    /// and optionally restores `restore_world` (e.g. `WORLD_MAIN` in Editor PIE).
+    pub fn stop_play_session(&mut self, restore_world: Option<WorldId>) {
+        if let Some(mut session) = self.play_session.take() {
+            let wid = session.config.world_id;
+            if let Some(world) = self.worlds.get_mut(&wid) {
+                session.stop_host(world, &self.assets);
+            }
+            if wid == WORLD_PLAY {
+                self.worlds.remove(&wid);
+                self.render_scenes.remove(&wid);
+            }
+        }
+        self.pending_input_events.clear();
+        self.pending_ui_passes.clear();
+        if let Some(restore) = restore_world
+            && self.worlds.contains_key(&restore)
+        {
+            self.active_world = Some(restore);
+            self.activation = self.activation.wrapping_add(1);
+            self.last_tick = None;
+        }
+    }
+
+    /// Completes a queued `game.load_scene(...)` transition once the target `SceneAsset` is
+    /// resident in `AssetStore`. Preserves `GameInstance` while rebuilding the play `World`
+    /// with a fresh `WorldInstanceId`.
+    pub fn complete_pending_scene_switch(&mut self) -> Result<bool> {
+        let Some((world_id, next_uid)) = self
+            .play_session
+            .as_ref()
+            .and_then(|s| s.pending_scene_switch().map(|u| (s.config.world_id, u)))
+        else {
+            return Ok(false);
+        };
+
+        let Some((_, next_scene)) = self.assets.get_scene_by_uid(next_uid) else {
+            return Ok(false);
+        };
+
+        if let Some(session) = self.play_session.as_mut()
+            && let Some(old_world) = self.worlds.get_mut(&world_id)
+        {
+            session.stop_host(old_world, &self.assets);
+        }
+
+        let (width, height) = self
+            .targets
+            .get(&TargetId(1))
+            .map(|t| (t.width, t.height))
+            .unwrap_or((1280, 720));
+
+        self.load_world_in_slot(world_id, &next_scene, width, height)?;
+
+        let dpi = self.viewport_dpi_scale.clamp(0.5, 4.0);
+        if let Some(world) = self.worlds.get_mut(&world_id) {
+            let mut input = InputState::default();
+            input.set_viewport(
+                (width.max(1) as f32) / dpi,
+                (height.max(1) as f32) / dpi,
+                dpi,
+            );
+            world.ecs.insert_resource(input);
+            ensure_ui_resources(&mut world.ecs);
+            if let Some(session) = self.play_session.as_mut() {
+                session.bind_scene(Some(next_uid), &next_scene);
+                session.mount_initial_ui_if_ready(world, &self.assets);
+            }
+        }
+
+        self.active_world = Some(world_id);
+        self.activation = self.activation.wrapping_add(1);
+        Ok(true)
+    }
+
     pub fn game(&mut self, dt: f32) -> Result<Vec<(SceneDelta, Vec<RenderCamera>)>> {
         crate::profile_set_frame!(self.number);
         crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::Tick", self.number);
         ensure(dt.is_finite() && dt >= 0., "invalid frame interval")?;
+        self.pending_ui_passes.clear();
+
+        // Check if an active PlaySession owns the active world.
+        let play_world_id = self.play_session.as_ref().map(|s| s.config.world_id);
+        let play_is_active = play_world_id.is_some_and(|pwid| {
+            self.active_world.is_none_or(|a| a == pwid) && self.worlds.contains_key(&pwid)
+        });
+
+        let mut play_sim_dt = dt;
+        if play_is_active && let Some(pwid) = play_world_id {
+            // Complete any previously streamed async scene switch before stepping this frame.
+            self.complete_pending_scene_switch()?;
+
+            let pending_events = std::mem::take(&mut self.pending_input_events);
+            let dpi = self.viewport_dpi_scale.clamp(0.5, 4.0);
+
+            let (target_id, tw, th) = self
+                .worlds
+                .get(&pwid)
+                .and_then(|w| w.views.first())
+                .map(|v| {
+                    let t = self.targets.get(&v.viewport.target);
+                    (
+                        v.viewport.target,
+                        t.map_or(v.viewport.width.max(1), |rt| rt.width.max(1)),
+                        t.map_or(v.viewport.height.max(1), |rt| rt.height.max(1)),
+                    )
+                })
+                .unwrap_or((TargetId(1), 1280, 720));
+
+            let mut vp_size = [tw as f32 / dpi, th as f32 / dpi];
+            let mut effective_dpi = dpi;
+
+            if let Some(mut session) = self.play_session.take() {
+                if let Some(w) = self.worlds.get_mut(&pwid) {
+                    // Stage 1: Input state update
+                    if !w.ecs.contains_resource::<InputState>() {
+                        w.ecs.insert_resource(InputState::default());
+                    }
+                    {
+                        let mut input = w.ecs.resource_mut::<InputState>();
+                        input.begin_frame();
+                        input.set_viewport(vp_size[0], vp_size[1], dpi);
+                        for ev in pending_events {
+                            input.apply_event(ev);
+                        }
+                        vp_size = input.viewport_size;
+                        effective_dpi = input.dpi_scale;
+                    }
+
+                    // Stage 2: Mount initial UI + pre-layout + UI HitTest / Widget State Machines
+                    ensure_ui_resources(&mut w.ecs);
+                    session.mount_initial_ui_if_ready(w, &self.assets);
+                    update_ui_layout(&mut w.ecs, Some(&self.assets), vp_size, effective_dpi);
+                    let ui_events = if session.is_running() {
+                        process_ui_interaction(&mut w.ecs, dt)
+                    } else {
+                        Vec::new()
+                    };
+
+                    // Stage 3: GameMode Rhai / Rust hooks + deferred UI commands
+                    if session.is_running() {
+                        session.step_gameplay(w, &self.assets, &ui_events, dt);
+                    }
+                }
+                play_sim_dt = if session.is_running() { dt } else { 0.0 };
+                self.play_session = Some(session);
+            }
+
+            // Stage 4: Execute deferred scene switch if target SceneAsset is already resident.
+            if self.complete_pending_scene_switch()? {
+                play_sim_dt = 0.0;
+            }
+
+            // Stage 5: World 3D update + final incremental UI layout + 2D UiDrawList extraction
+            if let Some(w) = self.worlds.get_mut(&pwid) {
+                {
+                    crate::profile_scope!(
+                        crate::profiler::MODULE_CPU,
+                        "Game::WorldUpdate",
+                        self.number
+                    );
+                    w.update(&self.assets, play_sim_dt);
+                    w.validate()?;
+                }
+                update_ui_layout(&mut w.ecs, Some(&self.assets), vp_size, effective_dpi);
+                let draw_list = extract_ui_draw_list(&mut w.ecs, Some(&self.assets));
+                if let Some(session) = self.play_session.as_mut() {
+                    session.last_ui_draw_list = Some(draw_list.clone());
+                }
+                if !draw_list.is_empty() {
+                    self.pending_ui_passes.push(UiPass {
+                        target: target_id,
+                        draw_list,
+                        assets: self.assets.clone(),
+                    });
+                }
+            }
+        }
+
         let mut extracted = Vec::new();
         let active = self.active_world;
         for (&wid, w) in self.worlds.iter_mut() {
@@ -249,11 +519,13 @@ impl Application {
             {
                 continue;
             }
-            {
+            let is_play_world = play_is_active && play_world_id == Some(wid);
+            if !is_play_world {
                 crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::WorldUpdate", self.number);
                 w.update(&self.assets, dt);
                 w.validate()?;
             }
+            let cam_dt = if is_play_world { play_sim_dt } else { dt };
             let delta = {
                 crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::SceneSync", self.number);
                 extract_world_delta(w, &self.assets)
@@ -301,7 +573,7 @@ impl Application {
                         orthographic_height,
                         post_process,
                         view_key: hash.finish(),
-                        dt,
+                        dt: cam_dt,
                         pose: c.pose,
                         pipeline: c.pipeline,
                         target,
@@ -315,13 +587,14 @@ impl Application {
     }
 
     pub fn render(&mut self, extracted: Vec<(SceneDelta, Vec<RenderCamera>)>) -> Result<Frame> {
-        let frame = render_frame(
+        let mut frame = render_frame(
             self.number,
             &mut self.render_scenes,
             extracted,
             &self.pipelines,
             &self.targets,
         )?;
+        frame.ui_passes = std::mem::take(&mut self.pending_ui_passes);
         self.render_scenes
             .retain(|id, _| self.worlds.contains_key(id));
         self.number += 1;
