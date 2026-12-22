@@ -11,6 +11,8 @@ pub mod fileloader;
 pub mod filesystem;
 #[path = "foundation/foundation.rs"]
 pub mod foundation;
+#[path = "gameplay/gameplay.rs"]
+pub mod gameplay;
 #[path = "input/input.rs"]
 pub mod input;
 #[path = "platform/platform.rs"]
