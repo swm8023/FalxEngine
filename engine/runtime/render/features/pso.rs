@@ -56,6 +56,8 @@ pub struct ShaderIndex {
     opaque_snapshot_variant: Option<usize>,
     tone_map_linear: Option<usize>,
     tone_map_srgb: Option<usize>,
+    ui_linear: Option<usize>,
+    ui_srgb: Option<usize>,
 }
 
 impl ShaderIndex {
@@ -118,6 +120,16 @@ impl ShaderIndex {
                     }
                     Some(VariantValue::Bool(false)) if idx.tone_map_linear.is_none() => {
                         idx.tone_map_linear = Some(v_idx);
+                    }
+                    _ => {}
+                }
+            } else if v.role == "ui_2d" {
+                match v.values.get("OUTPUT_SRGB") {
+                    Some(VariantValue::Bool(true)) if idx.ui_srgb.is_none() => {
+                        idx.ui_srgb = Some(v_idx);
+                    }
+                    Some(VariantValue::Bool(false)) if idx.ui_linear.is_none() => {
+                        idx.ui_linear = Some(v_idx);
                     }
                     _ => {}
                 }
@@ -314,6 +326,25 @@ impl ShaderIndex {
             samples: 1,
             cull_override: None,
             blend: gfx::Blend::Replace,
+            reuse_depth: false,
+        })
+    }
+
+    /// Resolves the built-in 2D ECS-UI overlay shader PSO key for `color` target format.
+    pub fn ui_2d(&self, color: gfx::Format) -> Option<PipelineKey> {
+        let is_srgb = matches!(color, gfx::Format::Rgba8 | gfx::Format::Bgra8);
+        let variant = if is_srgb {
+            self.ui_srgb
+        } else {
+            self.ui_linear
+        }?;
+        Some(PipelineKey {
+            variant,
+            color: Some(color),
+            depth: None,
+            samples: 1,
+            cull_override: None,
+            blend: gfx::Blend::Alpha,
             reuse_depth: false,
         })
     }

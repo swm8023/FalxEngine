@@ -20,6 +20,7 @@ use crate::render::features::{
     SHADOW_DEPTH, SceneTextures, ShaderIndex, ViewBuildContext, ViewPreparedData, collect_lights,
     forward, post, primary_scene_color_format, shadow,
     tiles::{LightingPath, TileProgram},
+    ui,
 };
 use crate::render::graph::{RenderGraphCache, ResourceStateFlags, RgCaptureMode, RgTextureDesc};
 use crate::render::scene_draw::{
@@ -51,6 +52,7 @@ pub struct PbrRenderer {
     shader_index: ShaderIndex,
     pipeline_cache: PipelineCache,
     cache: GpuResourceCache,
+    ui_cache: ui::UiRenderCache,
     rg_cache: RenderGraphCache,
     object_storages: HashMap<u64, PersistentObjectStorage>,
     object_storage_groups: HashMap<u64, ObjectStorageBindGroupCache>,
@@ -158,6 +160,7 @@ impl PbrRenderer {
     pub(crate) fn reset_shaders(&mut self) {
         self.cache.skinning = Default::default();
         self.cache.clear_material_bind_groups();
+        self.ui_cache.clear();
         self.shader_index.clear();
         self.pipeline_cache.clear();
         self.frames.clear();
@@ -224,6 +227,7 @@ impl PbrRenderer {
         }
         if self.device != Some(device.id()) {
             self.pipeline_cache.clear();
+            self.ui_cache.clear();
             self.object_storages.clear();
             self.object_storage_groups.clear();
             self.frames.clear();
@@ -508,6 +512,19 @@ impl PbrRenderer {
                     view_ctx.prepared.planar_captures = captures;
                     view_ctx.prepared.view_pass_data = Some(view_pass_data);
                     view_ctx.set_planar_color_handles(scene.planar_colors.clone());
+                    if let Some(ui_pass) = frame.ui_pass_for(pass.target.id) {
+                        view_ctx.prepared.ui = ui::prepare_view_ui(
+                            view_ctx.device,
+                            view_ctx.shader_index,
+                            view_ctx.pipelines,
+                            view_ctx.cache,
+                            &mut self.ui_cache,
+                            view_ctx.resources,
+                            ui_pass,
+                            size,
+                            output_format,
+                        )?;
+                    }
 
                     // 3. Setup phase: features register RendererListFilters & RenderGraph passes.
                     {
@@ -673,6 +690,20 @@ impl PbrRenderer {
         if self.pipeline_cache.tiles.is_none() && features.views.iter().any(|v| v.lighting.tiled())
         {
             self.pipeline_cache.tiles = Some(TileProgram::new(device, shaders)?);
+        }
+        for ui_pass in &frame.ui_passes {
+            if ui_pass.draw_list.is_empty() {
+                continue;
+            }
+            if let Some(pbr) = frame.pbr_passes.iter().find(|p| p.target.id == ui_pass.target) {
+                let fmt = match pbr.target.kind {
+                    TargetKind::Present => present_format.unwrap_or(OFFSCREEN),
+                    TargetKind::Texture => OFFSCREEN,
+                };
+                if let Some(ui_key) = self.shader_index.ui_2d(fmt) {
+                    keys.insert(ui_key);
+                }
+            }
         }
         let empty_layout = self.cache.fallbacks().empty_layout.clone();
         let ready = self.pipeline_cache
@@ -1024,7 +1055,7 @@ mod tests {
         let frame_no_glass = Frame {
             number: 1,
             pbr_passes: vec![make_test_pass(1, 100, true, false)],
-        };
+         ui_passes: Vec::new() };
         assert!(
             renderer
                 .draw(&mut dev, PbrShaders::web(&lib), &frame_no_glass)
@@ -1058,7 +1089,7 @@ mod tests {
         let frame_glass = Frame {
             number: 2,
             pbr_passes: vec![make_test_pass(1, 100, true, true)],
-        };
+         ui_passes: Vec::new() };
         assert!(
             renderer
                 .draw(&mut dev, PbrShaders::web(&lib), &frame_glass)
@@ -1107,7 +1138,7 @@ mod tests {
         let frame = Frame {
             number: 1,
             pbr_passes: vec![pass],
-        };
+         ui_passes: Vec::new() };
         assert!(
             renderer
                 .draw(&mut dev, PbrShaders::web(&lib), &frame)
@@ -1183,7 +1214,7 @@ mod tests {
                 make_test_pass(1, 10, false, false),
                 make_test_pass(2, 100, false, false),
             ],
-        };
+         ui_passes: Vec::new() };
         for pass in &mut frame.pbr_passes {
             pass.post_process.taa = true;
             pass.post_process.exposure_mode = crate::render::ExposureMode::Auto;
@@ -1235,7 +1266,7 @@ mod tests {
                 make_test_pass(1, 10, false, false),
                 make_test_pass(2, 20, false, false),
             ],
-        };
+         ui_passes: Vec::new() };
         assert!(
             renderer
                 .draw(&mut dev, PbrShaders::web(&lib), &frame)
@@ -1248,7 +1279,7 @@ mod tests {
                 make_test_pass(1, 10, false, false),
                 make_test_pass(2, 20, false, false),
             ],
-        };
+         ui_passes: Vec::new() };
         assert!(
             renderer
                 .draw(&mut dev, PbrShaders::web(&lib), &frame_steady)
@@ -1270,7 +1301,7 @@ mod tests {
                 make_test_pass(1, 10, false, false),
                 make_test_pass(2, 20, false, false),
             ],
-        };
+         ui_passes: Vec::new() };
         assert!(
             renderer
                 .draw(&mut dev, PbrShaders::web(&lib), &frame_imm)
@@ -1287,7 +1318,7 @@ mod tests {
         let mut renderer = PbrRenderer::default();
         let shaders = PbrShaders::web(&lib);
         assert!(renderer.cache.skinning.warm(&dev, shaders).is_err());
-        let frame = Frame { number: 1, pbr_passes: vec![make_test_pass(1, 300, false, false)] };
+        let frame = Frame { number: 1, pbr_passes: vec![make_test_pass(1, 300, false, false)] , ui_passes: Vec::new() };
         assert!(renderer.draw(&mut dev, shaders, &frame).unwrap());
     }
 
@@ -1317,7 +1348,7 @@ mod tests {
             objs[0].mesh = skin_mesh;
             objs[0].skin = Some(crate::render::skinning::SkinPose(Arc::from([Mat4::IDENTITY])));
         });
-        let frame = Frame { number: 1, pbr_passes: vec![pass] };
+        let frame = Frame { number: 1, pbr_passes: vec![pass] , ui_passes: Vec::new() };
         assert!(renderer.draw(&mut dev, PbrShaders::web(&lib), &frame).unwrap());
         let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
         let id = |name: &str| snap.passes.iter().find(|p| p.name.contains(name)).unwrap().id;
@@ -1337,7 +1368,7 @@ mod tests {
         let frame_missing = Frame {
             number: 1,
             pbr_passes: vec![pass.clone()],
-        };
+         ui_passes: Vec::new() };
         assert!(
             renderer
                 .draw(&mut dev, PbrShaders::web(&lib), &frame_missing)
@@ -1358,7 +1389,7 @@ mod tests {
         let frame_ready = Frame {
             number: 2,
             pbr_passes: vec![pass.clone()],
-        };
+         ui_passes: Vec::new() };
         assert!(
             renderer
                 .draw(&mut dev, PbrShaders::web(&lib), &frame_ready)
@@ -1389,7 +1420,7 @@ mod tests {
         let frame = Frame {
             number: 1,
             pbr_passes: vec![pass],
-        };
+         ui_passes: Vec::new() };
         assert!(
             renderer
                 .draw(&mut dev, PbrShaders::web(&lib), &frame)
@@ -1435,7 +1466,7 @@ mod tests {
         let frame = Frame {
             number: 1,
             pbr_passes: vec![pass],
-        };
+         ui_passes: Vec::new() };
         assert!(
             renderer
                 .draw(&mut dev, PbrShaders::web(&lib), &frame)
@@ -1503,7 +1534,7 @@ mod tests {
                 &Frame {
                     number: 1,
                     pbr_passes: vec![pass.clone()],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         let snap1 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
@@ -1519,7 +1550,7 @@ mod tests {
                 &Frame {
                     number: 2,
                     pbr_passes: vec![pass.clone()],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         let snap2 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
@@ -1535,7 +1566,7 @@ mod tests {
                 &Frame {
                     number: 3,
                     pbr_passes: vec![pass.clone()],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         let snap3 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
@@ -1552,7 +1583,7 @@ mod tests {
                 &Frame {
                     number: 4,
                     pbr_passes: vec![pass],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         let snap4 = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
@@ -1630,7 +1661,7 @@ mod tests {
                 &Frame {
                     number: 1,
                     pbr_passes: vec![pass],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         dev.validate_last_submission_bind_groups()
@@ -1718,7 +1749,7 @@ mod tests {
                 &Frame {
                     number: 1,
                     pbr_passes: vec![pass],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         dev.validate_last_submission_bind_groups()
@@ -1781,7 +1812,7 @@ mod tests {
                 &Frame {
                     number: 1,
                     pbr_passes: vec![pass],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
 
@@ -2098,7 +2129,7 @@ mod tests {
                 &Frame {
                     number: 1,
                     pbr_passes: vec![pass.clone()],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         let base_pl_count = dev.pipeline_layout_count();
@@ -2137,7 +2168,7 @@ mod tests {
                 &Frame {
                     number: 2,
                     pbr_passes: vec![pass],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
 
@@ -2184,7 +2215,7 @@ mod tests {
                 &Frame {
                     number: 3,
                     pbr_passes: vec![pass_ao],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         dev.validate_last_submission_bind_groups().unwrap();
@@ -2257,7 +2288,7 @@ mod tests {
                 &Frame {
                     number: 1,
                     pbr_passes: vec![pass.clone()],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         dev.validate_last_submission_bind_groups().unwrap();
@@ -2271,7 +2302,7 @@ mod tests {
                 &Frame {
                     number: 2,
                     pbr_passes: vec![pass.clone()],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         let uploads_f2 = dev.buffer_uploads.borrow();
@@ -2300,7 +2331,7 @@ mod tests {
                 &Frame {
                     number: 3,
                     pbr_passes: vec![pass],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         let uploads_f3 = dev.buffer_uploads.borrow();
@@ -2351,7 +2382,7 @@ mod tests {
                 &Frame {
                     number: 1,
                     pbr_passes: vec![pass],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         dev.validate_last_submission_bind_groups().unwrap();
@@ -2407,7 +2438,7 @@ mod tests {
                 &Frame {
                     number: 1,
                     pbr_passes: vec![pure_pass],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         dev_pure.validate_last_submission_bind_groups().unwrap();
@@ -2502,7 +2533,7 @@ mod tests {
                 &Frame {
                     number: 1,
                     pbr_passes: vec![pass],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         dev.validate_last_submission_bind_groups()
@@ -2584,7 +2615,7 @@ mod tests {
         let frame = Frame {
             number: 1,
             pbr_passes: vec![pass],
-        };
+         ui_passes: Vec::new() };
         for clipped in [true, false] {
             let mut lib = storage_shader_library();
             let missing = if clipped {
@@ -2670,7 +2701,7 @@ mod tests {
                 &Frame {
                     number: 1,
                     pbr_passes: vec![pass],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         dev.validate_last_submission_bind_groups()
@@ -2715,7 +2746,7 @@ mod tests {
                 &Frame {
                     number: 2,
                     pbr_passes: vec![pass_ao],
-                },
+                 ui_passes: Vec::new() },
             )
             .unwrap();
         dev.validate_last_submission_bind_groups()
@@ -2737,5 +2768,145 @@ mod tests {
         assert_eq!(depth_draws, 2);
         assert_eq!(depth_g1_binds, 2);
         assert_eq!(depth_g2_binds, 1);
+    }
+
+    #[test]
+    fn ui_overlay_runs_after_tonemap_when_present_and_adds_zero_passes_when_empty() {
+        use crate::ui::{UiDrawList, UiPass, UiQuadCmd};
+        let mut dev = FakeDevice::default_wgpu_like();
+        let mut lib = test_shader_library();
+        let mk_stage = |kind: Stage| ShaderStage {
+            kind,
+            entry: "main".into(),
+            artifact: ShaderArtifact::Wgsl("dummy.wgsl".into()),
+            constants: Vec::new(),
+            inputs: Vec::new(),
+            workgroup_size: [0, 0, 0],
+        };
+        let mk_binding = |group: u32, binding: u32, name: &str, kind: BindingKind| Binding {
+            group,
+            binding,
+            name: name.into(),
+            kind,
+            stages: vec![Stage::Vertex, Stage::Fragment],
+            fields: Vec::new(),
+            minimum_size: None,
+        };
+        for srgb in [false, true] {
+            let mut vals = BTreeMap::new();
+            vals.insert("OUTPUT_SRGB".into(), VariantValue::Bool(srgb));
+            lib.variants.push(ShaderVariant {
+                shader: "engine/ui.shader.toml".into(),
+                pass: "ui".into(),
+                role: "ui_2d".into(),
+                values: vals,
+                property_bindings: BTreeMap::new(),
+                bindings: vec![
+                    mk_binding(0, 0, "ui_batch", BindingKind::Uniform),
+                    mk_binding(0, 1, "quads", BindingKind::Storage { read_only: true }),
+                    mk_binding(0, 2, "ui_tex", BindingKind::Texture2D),
+                    mk_binding(0, 3, "ui_sampler", BindingKind::Sampler),
+                ],
+                stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+                cull: "none".into(),
+                depth_write: false,
+                blend: "alpha".into(),
+            });
+        }
+
+        let mut renderer = PbrRenderer::with_pipeline(PipelineKind::MainPbr);
+        renderer.set_rg_capture_mode(RgCaptureMode::Live);
+        let pass = make_test_pass(1, 500, false, false);
+        let assets = pass.assets.clone();
+        // Warm up frame 1 (shadow atlas) then measure steady-state frame 2 without UI.
+        for n in 1..=2 {
+            renderer
+                .draw(
+                    &mut dev,
+                    PbrShaders::web(&lib),
+                    &Frame {
+                        number: n,
+                        pbr_passes: vec![pass.clone()],
+                        ui_passes: Vec::new(),
+                    },
+                )
+                .unwrap();
+        }
+        let base_passes = renderer.last_pass_count();
+        let snap_empty =
+            RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        assert!(
+            !snap_empty.passes.iter().any(|p| p.name.contains("UiOverlay")),
+            "empty ui_passes must add zero UiOverlay passes"
+        );
+
+        let draw_list = Arc::new(UiDrawList {
+            viewport_size: [640.0, 480.0],
+            dpi_scale: 1.0,
+            quads: vec![
+                UiQuadCmd::solid([10.0, 10.0, 100.0, 40.0], [0.2, 0.4, 0.8, 1.0], None),
+                UiQuadCmd::solid(
+                    [20.0, 60.0, 80.0, 20.0],
+                    [0.9, 0.2, 0.2, 1.0],
+                    Some([0.0, 0.0, 200.0, 100.0]),
+                ),
+            ],
+            atlas_generation: 1,
+            atlas_uploads: Vec::new(),
+            atlas_full_pages: Vec::new(),
+        });
+        renderer
+            .draw(
+                &mut dev,
+                PbrShaders::web(&lib),
+                &Frame {
+                    number: 3,
+                    pbr_passes: vec![pass],
+                    ui_passes: vec![UiPass {
+                        target: TargetId(1),
+                        draw_list,
+                        assets,
+                    }],
+                },
+            )
+            .unwrap();
+        dev.validate_last_submission_bind_groups()
+            .expect("UiOverlay bind groups must satisfy strict WebGPU validation");
+        assert_eq!(renderer.last_pass_count(), base_passes + 1);
+        let snap = RgDebugSnapshot::decode_binary(renderer.last_rg_snapshot().unwrap()).unwrap();
+        let mut executed: Vec<(u16, &str)> = snap
+            .passes
+            .iter()
+            .filter_map(|p| p.exec_order.map(|ord| (ord, p.name.as_str())))
+            .collect();
+        executed.sort_by_key(|(ord, _)| *ord);
+        let pass_names: Vec<&str> = executed.into_iter().map(|(_, n)| n).collect();
+        let tone_idx = pass_names
+            .iter()
+            .position(|n| n.contains("ToneMap"))
+            .expect("ToneMap pass present");
+        let ui_idx = pass_names
+            .iter()
+            .position(|n| n.contains("UiOverlay"))
+            .expect("UiOverlay pass present");
+        assert!(
+            ui_idx > tone_idx,
+            "UiOverlay ({ui_idx}) must execute after ToneMap ({tone_idx}): {pass_names:?}"
+        );
+        // Verify GPU draw commands include both 2D UI scissor batches after ToneMap's fullscreen triangle.
+        let cmds = dev.last_submission_commands();
+        let ui_draws: usize = cmds
+            .iter()
+            .filter_map(|c| match c {
+                gpu::Command::Render { commands, .. } => Some(
+                    commands
+                        .iter()
+                        .filter(|rc| matches!(rc, gpu::RenderCommand::Draw(v, _) if *v == (0..6)))
+                        .count(),
+                ),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(ui_draws, 2, "expected 2 scissor-separated UI quad batch draws");
     }
 }

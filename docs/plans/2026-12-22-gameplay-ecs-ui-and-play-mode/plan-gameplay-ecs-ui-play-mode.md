@@ -125,11 +125,11 @@
 
 **Acceptance:** Visible ECS-UI nodes flatten into thread-safe `UiDrawList` batches supporting rounded rects, borders, outlines, 9-slice/stretched textures, glyph quads, and hardware scissor rects; built-in `ui.wesl` compiles cleanly into WGSL, SM6 DXIL, and SPIR-V in `shaders.fshader`; `UiRenderFeature` executes inside RenderGraph at `FeaturePoint::AfterOutput` (after ToneMap/PostProcess, before present) and renders crisp UI pixels over 3D output without altering 3D passes when no UI is mounted.
 
-- [ ] **Step 1:** Write RED tests verifying `UiDrawList` extraction (Z-order, 9-slice 9-quad expansion, scissor rect propagation, glyph atlas upload chunks) and `ui.wesl` WGSL/SPIR-V/DXIL compilation via `falx-shader-build`; run tests and confirm failure before implementation.
-- [ ] **Step 2:** Implement `engine/runtime/ui/extract.rs` (`UiDrawList`, `UiQuadCmd`, `UiPass` carrying `Arc<UiDrawList>`) and author `engine/assets/shaders/ui.wesl` + `engine/assets/shaders/ui.shader.toml` (SDF rounded rect + border + texture/glyph alpha blending) wired into `builtin_uids::ui_shader()`, `falx-shader-build`, and `project_assets.rs`.
-- [ ] **Step 3:** Implement `engine/runtime/render/features/ui.rs` (`UiRenderFeature` + `UiRenderCache` for GPU glyph atlas texture upload and dynamic quad buffers) and attach it at `FeaturePoint::AfterOutput` in `MainPbrPipeline` / `PbrRenderer` consuming `Frame.ui_passes`.
-- [ ] **Step 4:** Run `cargo test -p falx-runtime -p falx-shader-build --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --locked -- -D warnings`; confirm all UI extraction, shader compilation, and RenderGraph tests pass.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 5 files only; record commit hash and subject.
+- [x] **Step 1:** Write RED tests verifying `UiDrawList` extraction (Z-order, 9-slice 9-quad expansion, scissor rect propagation, glyph atlas upload chunks) and `ui.wesl` WGSL/SPIR-V/DXIL compilation via `falx-shader-build`; run tests and confirm failure before implementation.
+- [x] **Step 2:** Implement `engine/runtime/ui/extract.rs` (`UiDrawList`, `UiQuadCmd`, `UiPass` carrying `Arc<UiDrawList>`) and author `engine/assets/shaders/ui.wesl` + `engine/assets/shaders/ui.shader.toml` (SDF rounded rect + border + texture/glyph alpha blending) wired into `builtin_uids::ui_shader()`, `falx-shader-build`, and `project_assets.rs`.
+- [x] **Step 3:** Implement `engine/runtime/render/features/ui.rs` (`UiRenderFeature` + `UiRenderCache` for GPU glyph atlas texture upload and dynamic quad buffers) and attach it at `FeaturePoint::AfterOutput` in `MainPbrPipeline` / `PbrRenderer` consuming `Frame.ui_passes`.
+- [x] **Step 4:** Run `cargo test -p falx-runtime -p falx-shader-build --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --locked -- -D warnings`; confirm all UI extraction, shader compilation, and RenderGraph tests pass.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 5 files only; record commit hash and subject.
 
 ---
 

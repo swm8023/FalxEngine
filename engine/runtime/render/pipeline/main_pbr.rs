@@ -10,6 +10,7 @@ use crate::render::features::{
     post::PostPreAoFeature,
     shadow::ShadowFeature,
     skybox::SkyboxFeature,
+    ui::UiRenderFeature,
 };
 
 pub struct MainPbrPipeline;
@@ -34,6 +35,7 @@ impl MainPbrPipeline {
             ),
             Extensions(BeforePost),
             Output,
+            Builtin(&UiRenderFeature),
             Extensions(AfterOutput),
         ],
     };

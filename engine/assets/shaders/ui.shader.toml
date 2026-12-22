@@ -1,0 +1,16 @@
+name = "Ui2D"
+source = "ui.wesl"
+
+[variants.OUTPUT_SRGB]
+source = "render_pipeline"
+values = [false, true]
+default = false
+
+[passes.ui]
+role = "ui_2d"
+vertex = "vertex_main"
+fragment = "fragment_main"
+variants = ["OUTPUT_SRGB"]
+cull = "none"
+depth_write = false
+blend = "alpha"

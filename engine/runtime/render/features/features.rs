@@ -12,6 +12,7 @@ pub mod shadow;
 pub mod skybox;
 pub mod tiles;
 pub mod tonemap;
+pub mod ui;
 
 pub use pso::{Pipeline, PipelineCache, PipelineKey, ShaderIndex};
 
@@ -205,6 +206,7 @@ pub struct ViewPreparedData {
     pub post: Option<post::ViewPostPlan>,
     pub planar_captures: planar::Captures,
     pub view_pass_data: Option<forward::ViewPassResources>,
+    pub ui: Option<ui::UiPreparedView>,
 }
 
 /// Per-view context handed sequentially to each `RenderFeature` inside a Pipeline.
