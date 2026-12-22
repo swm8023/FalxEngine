@@ -95,7 +95,6 @@ function checkApk(apk) {
 async function editorServer(executable) {
   const process = spawn(executable, ["editor", "--port", "0"], {
     windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
-    env: { ...globalThis.process.env, FALX_WHEELMAKER: "0" },
   });
   let stdout = "", stderr = "";
   process.stderr.on("data", chunk => { stderr += chunk; });

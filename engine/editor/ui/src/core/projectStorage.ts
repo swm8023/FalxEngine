@@ -359,7 +359,7 @@ export class ProjectClient {
       if (platform === "pc" && this.engine.fetchPc) {
         rawBytes = await this.engine.fetchPc(uid, signal);
       } else {
-        const resp = await fetch(`./.falx/cache/${platform}/${encodeURIComponent(uid)}.fcook`, {
+        const resp = await fetch(`/.falx/cache/${platform}/${encodeURIComponent(uid)}.fcook`, {
           credentials: "same-origin",
           cache: "no-store",
           signal,
@@ -431,7 +431,7 @@ export class ProjectClient {
     if (prefetched) {
       data = prefetched;
     } else {
-      const resp = await fetch("./api/project/bootstrap", {
+      const resp = await fetch("/api/project/bootstrap", {
         credentials: "same-origin",
         cache: "no-store",
       });
@@ -461,7 +461,7 @@ export class ProjectClient {
   }
 
   async rescan(): Promise<BootstrapResponse> {
-    const resp = await fetch("./api/project/rescan", {
+    const resp = await fetch("/api/project/rescan", {
       method: "POST",
       credentials: "same-origin",
     });
@@ -499,7 +499,7 @@ export class ProjectClient {
       this.engine.exports.editor_ack_save();
       return;
     }
-    const resp = await fetch("./api/project/files", {
+    const resp = await fetch("/api/project/files", {
       method: "PUT",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
@@ -531,7 +531,7 @@ export class ProjectClient {
     if (this.readOnly) {
       throw new Error("当前工程后端处于只读模式 (--read-only)，无法修改 .meta");
     }
-    const resp = await fetch("./api/project/files", {
+    const resp = await fetch("/api/project/files", {
       method: "PUT",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
@@ -571,7 +571,7 @@ export class ProjectClient {
     const qs = new URLSearchParams({ folder, filename });
     const bodyCopy = new Uint8Array(bytes.byteLength);
     bodyCopy.set(bytes);
-    const resp = await fetch(`./api/assets/import?${qs.toString()}`, {
+    const resp = await fetch(`/api/assets/import?${qs.toString()}`, {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/octet-stream" },
@@ -606,7 +606,7 @@ export class ProjectClient {
     if (this.readOnly) {
       throw new Error("当前工程后端处于只读模式 (--read-only)，无法移动资产");
     }
-    const resp = await fetch("./api/assets/move", {
+    const resp = await fetch("/api/assets/move", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
@@ -635,7 +635,7 @@ export class ProjectClient {
     if (this.readOnly) {
       throw new Error("当前工程后端处于只读模式 (--read-only)，无法删除资产");
     }
-    const resp = await fetch("./api/assets/delete", {
+    const resp = await fetch("/api/assets/delete", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
@@ -680,7 +680,7 @@ export class ProjectClient {
   }
 
   async inspectModel(uid: string): Promise<ModelInspection> {
-    const resp = await fetch(`./api/models/${encodeURIComponent(uid)}/inspect`, {
+    const resp = await fetch(`/api/models/${encodeURIComponent(uid)}/inspect`, {
       credentials: "same-origin",
       cache: "no-store",
     });
@@ -694,7 +694,7 @@ export class ProjectClient {
     if (this.readOnly) {
       throw new Error("当前工程后端处于只读模式 (--read-only)，无法提取子资产");
     }
-    const resp = await fetch(`./api/models/${encodeURIComponent(modelUid)}/extract`, {
+    const resp = await fetch(`/api/models/${encodeURIComponent(modelUid)}/extract`, {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
@@ -723,7 +723,7 @@ export class ProjectClient {
     const state = this.engine.state();
     const safe = (state.name || "project").replace(/[^\w.-]+/g, "_");
     const a = document.createElement("a");
-    a.href = "./api/project/archive.zip";
+    a.href = "/api/project/archive.zip";
     a.download = `${safe}.zip`;
     a.click();
   }

@@ -23,14 +23,6 @@ cargo run
 - 使用 `cargo run -- editor --port 8811` 指定端口，或传入 `--port 0` 自动选择空闲端口。以终端打印的地址为准。
 - 只调试界面时，运行 `npm run editor:dev`，在 Vite 打印的地址后加 `?mock=1`，可跳过 Wasm 编译。
 
-### 通过 Wheelmaker 访问开发编辑器
-
-`cargo run`、`falx-cli editor` 和 `.\restart_editor.ps1` 启动开发服务后，会自动向同一账号的本机 Wheelmaker Hub 注册 `falx`。目标取实际监听端口，包括 `--port 0` 分配的端口。Hub 就绪后打开终端打印的 `Wheelmaker ready` 地址，例如 `https://gateway.wheelmaker.top/falx/`。本地地址仍可直接打开。
-
-网关使用 HTTP Basic 认证，用户名为 `falx`，随机密码显示在启动终端，每次启动更换。也可在启动前设置 `FALX_WHEELMAKER_PASSWORD` 指定密码。登录者可以下载工程，并按本次启动的权限编辑工程。网关上的应用共享浏览器来源，请只在可信环境启用转发。启动前设置 `$env:FALX_WHEELMAKER = "0"` 可关闭自动注册。
-
-Hub 默认状态目录为 `~/.wheelmaker`，自定义目录可用 `FALX_WHEELMAKER_DIR` 指定。Hub 离线时编辑器会在后台重连，服务退出后撤销注册。只绑定指定局域网 IP 时没有回环入口，会跳过转发。同一时间只有一个实例能占用 `falx`。
-
 ### 一起重启 Windows 桌面端和本地服务
 
 先保存工程，再在 PowerShell 运行 `.\restart_editor.ps1`。脚本编译 Release 版桌面端，成功后强制关闭当前仓库 `dist/editor-win` 下的 Falx Editor 和指定端口上的本仓库开发服务。随后编译 Release 版服务，先打开桌面端，再在当前终端启动 Vite 开发服务。看到 `Falx Editor (Vite HMR)` 后，在桌面端连接 `localhost:8810`。按 Ctrl+C 可停止服务。
