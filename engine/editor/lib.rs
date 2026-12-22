@@ -6,6 +6,9 @@ pub mod service;
 #[cfg(any(test, target_arch = "wasm32", all(windows, feature = "native-editor")))]
 mod viewport;
 #[cfg(any(target_arch = "wasm32", all(windows, feature = "native-editor")))]
+#[path = "web/asset_stream.rs"]
+pub mod asset_stream;
+#[cfg(any(target_arch = "wasm32", all(windows, feature = "native-editor")))]
 #[path = "web/editor_web.rs"]
 pub mod session;
 

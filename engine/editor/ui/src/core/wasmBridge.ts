@@ -7,7 +7,6 @@ import {
 import {
   EMPTY_STREAM_PROGRESS,
   ProjectClient,
-  preloadZstdWorkerPool,
   triggerDownload,
   type BootstrapResponse,
   type RuntimeHandle,
@@ -79,7 +78,6 @@ export class EditorEngineBridge implements EngineBridge {
       useConsoleStore.getState().push(msg, isErr ? "error" : "info");
 
     // Overlap engine/WebGPU init, zstd worker pool prewarming, shaders fetch, and bootstrap JSON.
-    if (!isNative) preloadZstdWorkerPool();
     const hostUrl = new URL("./engine.js", window.location.href).href;
     const shaderUrl = new URL("./shaders.fshader", window.location.href).href;
     const [engine, shaderBytes, bootstrapData] = await Promise.all([

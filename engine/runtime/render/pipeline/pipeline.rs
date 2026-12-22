@@ -293,7 +293,11 @@ impl PbrRenderer {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::Prewarm", frame.number);
             self.prewarm(device, shaders, frame, present_format)?
         };
-        self.last_prewarmed = true;
+        self.last_prewarmed = features.is_some() && self.pipeline_cache.all_draws_ready();
+        let Some(features) = features else {
+            // Never acquire a surface image or wait on a worker while PSOs are pending.
+            return Ok(false);
+        };
 
         let acquired = if let Some(target) = present_target {
             match device.surface().acquire(target.width, target.height)? {
@@ -594,6 +598,7 @@ impl PbrRenderer {
         frame_slot.submission = Some(submission);
         self.atlases = atlases;
         self.post_states = pending_post_states;
+        self.last_prewarmed = self.pipeline_cache.all_draws_ready();
         self.pass_count = pass_count;
         self.last_rp_group_count = rp_group_count;
         self.last_compiled_renderer_list_count = compiled_lists;
@@ -622,13 +627,37 @@ impl PbrRenderer {
         Ok(None)
     }
 
+    /// Test a replacement against the same visible passes without retiring the
+    /// active pipelines, GPU textures or temporal history. The RHI caches the
+    /// completed driver objects independently of this candidate.
+    #[cfg(any(target_arch = "wasm32", feature = "native-editor"))]
+    pub(crate) fn prepare_replacement(
+        &mut self,
+        device: &mut dyn gpu::Device,
+        shaders: PbrShaders<'_>,
+        frame: &Frame,
+        index: &ShaderIndex,
+        pipelines: &mut PipelineCache,
+    ) -> Result<bool> {
+        self.cache.ensure_device(device)?;
+        let format = device.surface().format()?;
+        let mut keys = HashSet::new();
+        forward::FrameQueue::collect(
+            device, shaders, index, &mut self.cache, frame, Some(format),
+            self.pipeline_kind == PipelineKind::MainPbr, self.lighting_path, &mut keys,
+        )?;
+        let empty = &self.cache.fallbacks().empty_layout;
+        let passes_ready = pipelines.warm_keys(device, shaders, keys, empty, true)?;
+        Ok(passes_ready && pipelines.all_draws_ready())
+    }
+
     fn prewarm(
         &mut self,
         device: &dyn gpu::Device,
         shaders: PbrShaders<'_>,
         frame: &Frame,
         present_format: Option<gfx::Format>,
-    ) -> Result<forward::FrameQueue> {
+    ) -> Result<Option<forward::FrameQueue>> {
         let mut keys = HashSet::new();
         let features = forward::FrameQueue::collect(
             device,
@@ -646,9 +675,9 @@ impl PbrRenderer {
             self.pipeline_cache.tiles = Some(TileProgram::new(device, shaders)?);
         }
         let empty_layout = self.cache.fallbacks().empty_layout.clone();
-        self.pipeline_cache
-            .warm_keys(device, shaders, keys, &empty_layout)?;
-        Ok(features)
+        let ready = self.pipeline_cache
+            .warm_keys(device, shaders, keys, &empty_layout, present_format.is_some())?;
+        Ok(ready.then_some(features))
     }
 }
 
@@ -2507,13 +2536,31 @@ mod tests {
         let warm = |order| {
             let mut cache = PipelineCache::new();
             cache
-                .warm_keys(&device, PbrShaders::web(&lib), order, &empty)
+                .warm_keys(&device, PbrShaders::web(&lib), order, &empty, false)
                 .unwrap();
             keys.map(|k| cache[&k].pso_sort_id)
         };
         let mut reversed = keys;
         reversed.reverse();
         assert_eq!(warm(keys), warm(reversed));
+        // Defer the first key only. Later keys should start immediately without
+        // changing any of the eventual sort IDs.
+        let mut pending = PipelineCache::new();
+        device.hold_next_pipeline.set(true);
+        let passes_ready = pending.warm_keys(&device, PbrShaders::web(&lib), reversed, &empty, true).unwrap();
+        assert!(!passes_ready || !pending.all_draws_ready());
+        assert_eq!(pending.len(), keys.len() - 1);
+        assert!(pending.warm_keys(&device, PbrShaders::web(&lib), keys, &empty, true).unwrap());
+        assert_eq!(keys.map(|k| pending[&k].pso_sort_id), warm(keys));
+
+        let mut partial = PipelineCache::new();
+        device.hold_next_pipeline.set(true);
+        let shaders = PbrShaders::web(&lib);
+        assert!(partial.warm_keys(&device, shaders, [keys[0]], &empty, true).unwrap());
+        assert!(partial.prepare_draw(&device, shaders, keys[0], &empty).unwrap().is_none());
+        assert!(!partial.all_draws_ready());
+        assert!(partial.warm_keys(&device, shaders, [keys[0]], &empty, true).unwrap());
+        assert!(partial.all_draws_ready());
     }
 
     #[test]

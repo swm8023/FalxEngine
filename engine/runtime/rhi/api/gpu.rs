@@ -847,6 +847,13 @@ pub trait Device {
         entries: &[BindingEntry<'_>],
     ) -> Result<Bindings>;
     fn graphics_pipeline(&self, desc: &GraphicsPipelineDesc<'_>) -> Result<GraphicsPipeline>;
+    /// Submit or poll an on-screen PSO. None means keep the last presentation
+    /// and continue pumping uploads. Offscreen one-shot draws use graphics_pipeline.
+    fn prepare_graphics_pipeline(
+        &self, desc: &GraphicsPipelineDesc<'_>,
+    ) -> Result<Option<GraphicsPipeline>> {
+        self.graphics_pipeline(desc).map(Some)
+    }
     fn compute_pipeline(&self, desc: &ComputePipelineDesc<'_>) -> Result<ComputePipeline>;
     fn encoder(&self) -> CommandEncoder {
         CommandEncoder::new(self.id())

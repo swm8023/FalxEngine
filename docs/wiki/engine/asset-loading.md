@@ -1,4 +1,4 @@
-> 摘要：本页说明 FalxEngine 的资源标识与单文件无损压缩存储格式、三类运行模式的异步流式加载链路、面向 10 秒内收敛的核心优化点，以及 Web、Windows（DX12 / PC Vulkan）与 Android 多平台格式与运行时处理。
+> 摘要：FalxEngine 资源标识与存储格式、编辑器和发布包共用的 Rust 资源调度、图形管线异步准备、缩略图加载与各平台的测量方法。
 
 # 资源加载流程、优化与多平台处理
 
@@ -9,6 +9,22 @@ FalxEngine 的资源加载体系围绕三个核心目标设计：跨平台共用
 [Windows 编辑器](native-editor.md)在本机用工程服务器提供的注册表和轻量文本创建场景。PC 资产从 `/.falx/cache/pc/<uid>.fcook` 按需取得。[客户端缓存](../../../engine/launchers/editor-win/project.rs)按服务器、工程标识、Cook 版本与 UID 隔离。条件请求使用缓存字节的 SHA-256，响应为 304 时复用本地文件。下载成功后校验响应摘要，再通过临时文件替换缓存。
 
 [构建服务](../../../engine/tools/cli/native_project.rs)签署工程标识、目标后端、协议版本及 Shader 库摘要。客户端核对已信任的 Ed25519 公钥、目标与产物格式后才安装原生程序。HTTP 本身不提供服务器身份或传输保护。
+
+### 编辑器和发布包的职责
+
+[EditorStream](../../../engine/editor/web/asset_stream.rs) 在 Windows 和 WebAssembly 中复用 [AsyncAssetStreamer](../../../engine/runtime/fileloader/streamer.rs)。Rust 负责按 UID 分类、去重、调度、发现下游依赖和统计进度。预览可提升队列优先级或复用在途读取。重新导入只撤销受影响 UID 的请求，重扫时重置队列。旧请求的编号不再匹配时，返回的数据直接丢弃。
+
+- Windows 的 [Rust 会话](../../../engine/launchers/editor-win/streaming.rs) 同时请求工程引导数据和签名 Shader 库。8 个读取线程负责缓存校验、网络和解压，场景队列最多容纳 12 个在途请求。会话线程每轮分批安装成品，约 4 ms 后让出执行机会。单次上传可以超过该预算。WebView2 收到工程标签、保存所需的文件版本、进度和用户主动查看的预览数据。场景的压缩包、解压结果和原生 Shader 包均留在 Rust。
+- 纯 Web 编辑器将 Rust 队列编译到 Wasm。[浏览器宿主](../../../engine/launchers/web/host/engine.js) 根据读取编号执行 HTTP 和取消操作，复用 Web 播放器的 [文件适配器](../../../engine/launchers/web/host/file-system.js) 与 Rust Wasm 解压 Worker。React 接收进度，提交编辑操作。
+- Windows 和 Android 本地包从挂载的 `.fpak` 读取。两个启动器共用 [stream_package](../../../engine/runtime/fileloader/native_stream.rs)，默认并行读取和解码 6 个依赖，通过有界通道向 Game 线程移交成品所有权。此路径无需 WebView 或工程服务器。
+
+### 渲染和加载如何并行
+
+Windows 的[会话时钟](../../../engine/launchers/editor-win/session.rs)在视口可见时按约 60 Hz 尝试渲染。页面提供窗口尺寸并查询帧号、HUD 和覆盖层几何。暂停页面查询时，原生视口仍可提交帧。视口尺寸为零时停止绘制，资源队列继续运行。
+
+[图形管线队列](../../../engine/runtime/rhi/wgpu/pipeline_jobs.rs) 在原生平台使用两个专用线程，WebGPU 使用 `createRenderPipelineAsync`。Web 宿主先提交每种片元程序和常量组合的首个管线，再提交其光栅状态变体。各变体保留独立的布局、深度和混合状态。[渲染器](../../../engine/runtime/render/pipeline/pipeline.rs) 只轮询完成状态，按确定顺序分配排序 ID。依赖的深度、阴影或全屏管线未完成时保留上一帧，Forward 列表可先提交已就绪的绘制。已经出画的会话在热更新时继续使用旧库，候选库的当前绘制管线就绪后再替换。单次离屏验证使用同步创建。
+
+验收时分开记录三项数据。首帧按第一次成功提交或桌面视口帧号递增计时。资源收敛看 `assetsSettled`、加载总数和失败数。当前画面所需的图形管线看 `psoWarm`。比较材质像素前应同时等资源和管线就绪。桌面端从点击连接开始测量并注明 PC 缓存状态，浏览器从页面导航开始测量。两端的起点和资源格式不同。
 
 ## 核心不变量与边界
 
@@ -45,6 +61,8 @@ FalxEngine 的资源加载体系围绕三个核心目标设计：跨平台共用
 
 [资源浏览器](../../../engine/editor/ui/src/panels/ContentBrowserPanel.tsx) 默认折叠模型。点击缩略图右侧的箭头可展开网格、材质、贴图和动作。搜索和类型筛选也能找到折叠的子资产。主资源对应第一个网格。各网格的[缩略图](../../../engine/tools/cli/mesh_thumbnail.rs) 按需生成，缓存在 `.falx/thumbnails/<uid>.png`。
 
+[缩略图管线](../../../engine/editor/ui/src/core/thumbnailPipeline.ts) 独立于场景资源队列。大目录的网格和列表只挂载视区及其附近的行。未命中缓存的卡片在视区停留 80 ms 后才发起请求，最多并发 4 个，按 UID 和内容哈希复用，最多保留 256 个结果。卡片离开视区、检查器切换或工程重置时释放请求，最后一个消费者离开后取消读取。状态栏单独订阅计数。工程服务允许缓存命中直接返回，同一工程同时只生成一张冷缩略图，索引序列化和落盘在工程写锁之外完成。
+
 [模型元数据](../../../engine/tools/resource-build/meta.rs) 中的 `model.info` 记录蒙皮名称、关节列表、绑定网格、带权重的图元数量、是否提供逆绑定矩阵，以及动作名称、时长、轨道数和关键帧总数。模型检查器读取这些摘要，无需逐段构建动作缓存。旧版 `.meta` 缺少摘要时，[编辑器服务](../../../engine/tools/cli/project_server.rs) 在检查模型时解析源文件，重新导入后写入摘要。
 
 [构建器](../../../engine/tools/resource-build/cook.rs) 按原有 UID 分别缓存网格和动作片段。构建版本 6 会重新生成旧版缓存。网格可携带场景根、节点层级、关节表、逆绑定矩阵和顶点权重。动作目录从访问器读取时长与关键帧数，打开模型时无需解码所有动作。选中片段后，[预览控制器](../../../engine/editor/ui/src/core/motion.ts) 请求该片段的构建产物。顺序播放和全部循环会按筛选结果预取下一段。切换模型或片段后，晚到的旧请求不能改变当前姿态。
@@ -78,7 +96,7 @@ flowchart LR
 
     subgraph WebEditor["模式 1：纯 Web 单工程编辑器"]
         ProjSrv["falx-cli ProjectServer (Keep-Alive + StaticFile 流式直出)"]
-        EditorClient["ProjectClient + 4~6x zstd-worker.js"]
+        EditorClient["EditorStream (Wasm) + 4~6x zstd-worker.js"]
         Cache --> ProjSrv
         ProjSrv -- "GET /.falx/cache/web/{uid}.fcook (no-store)" --> EditorClient
     end
@@ -91,7 +109,7 @@ flowchart LR
     end
 
     subgraph NativeAndroid["模式 3：Windows DX12/Vulkan & Android"]
-        AssetIO["后台 AssetIO 线程 (MultiMountLoader + ruzstd)"]
+        AssetIO["AssetIO 线程池 (MultiMountLoader + ruzstd)"]
         Pak --> AssetIO
     end
 
@@ -104,7 +122,7 @@ flowchart LR
 
     EditorClient -- "TextureAssetRef 零拷贝直传 / hot_swap_asset_owned" --> Runtime
     WebHost -- "AsyncAssetStreamer -> upsert_cooked_owned" --> Runtime
-    AssetIO -- "sync_channel(32) -> Game 线程 upsert_cooked" --> Runtime
+    AssetIO -- "sync_channel(32) -> Game 线程 upsert_cooked_owned" --> Runtime
 ```
 
 ### 模式 1：纯 Web 单工程编辑器（`falx-cli editor` / `falx-cli serve`）
@@ -113,7 +131,7 @@ Web 编辑器由 [WasmEngineBridge](../../../engine/editor/ui/src/core/wasmBridg
 
 ```mermaid
 sequenceDiagram
-    participant UI as Browser Main Thread (ProjectClient)
+    participant UI as 浏览器宿主
     participant Pool as 4~6x zstd-worker.js
     participant Srv as ProjectServer (Keep-Alive)
     participant Wasm as falx-editor Wasm + WebGPU
@@ -126,7 +144,7 @@ sequenceDiagram
     end
 
     UI->>Wasm: editor_load_shaders + editor_open_bootstrap
-    Wasm-->>UI: 首帧激活主场景 + 返回初始待拉取 UID 列表
+    Wasm-->>UI: 激活主场景并发出首批读取任务
 
     loop 最大并发 24，按 Scene > Material > Ibl/Mesh > Texture 优先级
         UI->>Srv: GET /.falx/cache/web/{uid}.fcook (Keep-Alive, no-store)
@@ -138,14 +156,14 @@ sequenceDiagram
             Wasm-->>UI: 仅在 AssetStore 递增版本号并释放 CPU 像素
         else Mesh / IBL / Animation 等
             UI->>Wasm: editor_apply_cooked_asset -> hot_swap_asset_owned + 增量依赖发现
-            Wasm-->>UI: 返回新发现的下游 UID 列表
+            Wasm-->>UI: 按优先级发出下一批读取任务
         end
     end
 ```
 
 1. **零原图并行引导**：启动阶段并行初始化引擎、加载 `shaders.fshader`、拉取 `/api/project/bootstrap`（仅含 `AssetRegistry` 与 `.toml`/`.meta` 纯文本，不含二进制原图或模型），并预热后台 zstd Worker 池。
-2. **首帧激活与优先级流式调度**：`editor_open_bootstrap` 在本地直接 Cook 内置资产与原生 `.material.toml`，立即激活主场景进入首帧渲染，同时输出外部资产 UID 队列。`ProjectClient` 按 `Scene(0) > Material(1) > Ibl/Mesh/AnimationClip(2) > Texture(3)` 排序，通过 HTTP/1.1 Keep-Alive 以最大 `24` 并发拉取 `.fcook`。
-3. **后台并行解压与零拷贝入库**：`ProjectClient` 通过 Transferable `ArrayBuffer` 将收到的 `FLXZ0001` 缓冲零拷贝移交给 [zstd-pool.js](../../../engine/launchers/web/host/zstd-pool.js) 中的 `4~6` 个 [zstd-worker.js](../../../engine/launchers/web/host/zstd-worker.js) 并行解压。解压完成后，`FLXTEX01` 纹理经 `try_upload_input_texture_zero_copy` 直接解析借用切片并上传 WebGPU；非纹理资产经 `hot_swap_asset_owned` 写入 `AssetStore`，并由 `cook_new_deps_streaming` 仅对新到达资产的直接依赖做 O(1) 增量发现，持续向队列补充下游资产，直至 `assetsSettled === "true"`。
+2. **首帧激活与优先级流式调度**：`editor_open_bootstrap` 在本地直接 Cook 内置资产与原生 `.material.toml`，立即激活主场景进入首帧渲染，同时输出外部资产 UID 队列。`EditorStream` 按 `Scene(0) > Material(1) > Ibl/Mesh/AnimationClip(2) > Texture(3)` 排序，通过 HTTP/1.1 Keep-Alive 以最大 `24` 并发拉取 `.fcook`。
+3. **后台并行解压与零拷贝入库**：浏览器文件适配器通过 Transferable `ArrayBuffer` 将收到的 `FLXZ0001` 缓冲零拷贝移交给 [zstd-pool.js](../../../engine/launchers/web/host/zstd-pool.js) 中的 `4~6` 个 [zstd-worker.js](../../../engine/launchers/web/host/zstd-worker.js) 并行解压。解压完成后，`FLXTEX01` 纹理经 `try_upload_input_texture_zero_copy` 直接解析借用切片并上传 WebGPU；非纹理资产经 `hot_swap_asset_owned` 写入 `AssetStore`，并由 `cook_new_deps_streaming` 仅对新到达资产的直接依赖做 O(1) 增量发现，持续向队列补充下游资产，直至 `assetsSettled === "true"`。
 4. **贴图编辑器按需预览闭环**：由于场景 Web 贴图上传 GPU 后已释放 CPU 像素，双击某张贴图打开贴图编辑器时，[editor_texture_mip](../../../engine/editor/web/editor_web.rs) 依次查询 `AssetStore` 与有界工作缓冲 `TEXTURE_VARIANTS`（上限 `128 MiB`，始终保留最近打开的一张）。未命中时，`ProjectClient.inspectTexture` 以高优先级接入同一请求队列：若该贴图正在流式加载，则直接复用该请求并标记 `retainPreview`；否则单次拉取该 `.fcook` 并写入 `TEXTURE_VARIANTS`。随后切换 Mip 层级、RGBA 通道与缩放都在本地完成，不触发重复网络请求；保存 `.meta` 或重新扫描工程时，对应条目立即失效。
 
 ### 模式 2：独立 Web 发布模式（`falx-web-server` + `falx-web`）
@@ -161,8 +179,9 @@ sequenceDiagram
 
 原生与移动端启动器不走 HTTP，而是直接通过 [MultiMountLoader](../../../engine/runtime/fileloader/mount.rs) 与 [AsyncAssetStreamer](../../../engine/runtime/fileloader/streamer.rs) 从本地 `.fpak` v3 异步加载：
 
-- **Windows DX12 / PC Vulkan（[native_launcher.rs](../../../engine/launchers/native/native_launcher.rs)）**：启动时通过 `LocalFileSystem` 按 `paks.json` 挂载所有 `.fpak` v3（若该文件缺失，则按文件名排序扫描同目录 `*.fpak`），并校验目标标识（`DX12 = 2`、`PC Vulkan = 4`）。仅同步解码入口 `SceneAsset` 后即创建窗口并开始渲染；其余资产由后台 `AssetIO` 线程驱动 `AsyncAssetStreamer`（`LoadAllAsyncPolicy`，默认 `max_in_flight: 6`）读取，经 `CookedAsset::decode_auto`（内含 `ruzstd`）解压解码后，通过容量 `32` 的有界 `sync_channel` 发送至 Game 线程，由 Game 线程逐帧通过非阻塞 `try_recv()` 合入 `Application::assets`。
-- **Android ARM64 Vulkan（[android_launcher.rs](../../../engine/launchers/android/android_launcher.rs)）**：通过 `NDK AssetManager` 读取 APK `assets/` 内的 `paks.json` 与非压缩 `*.fpak` v3（目标标识 `Android = 3`），装入 `MemoryFileSystem` + `PakMount` 后，沿用与 Windows 原生完全相同的异步流式模型：同步激活入口场景，由后台 `Falx AssetIO` 线程加载并经容量 `32` 的有界通道投递至 `Falx Game` 线程。
+- [Windows DX12 和 PC Vulkan](../../../engine/launchers/native/native_launcher.rs) 按 `paks.json` 顺序挂载，缺失时按文件名排序扫描同目录 `*.fpak`。每个包只打开一次，通过 [FileSlice](../../../engine/runtime/filesystem/filesystem.rs) 复用只读句柄。同一文件的定位和读取共享游标锁，读取完成后立即释放。各条目的 SHA-256 校验、解压和解码可并行执行。
+- [Android ARM64 Vulkan](../../../engine/launchers/android/android_launcher.rs) 通过 NDK AssetManager 取得 APK 中未压缩包的文件描述符、偏移和长度。`FileSlice` 限定可读范围，工作线程使用 `read_exact_at` 读取条目。只有无法取得文件描述符时才回退到整包读入 `MemoryFileSystem`。
+- 两端同步解码入口场景，其余依赖通过 6 个后台工作线程和容量为 32 的通道交给 Game 线程。Game 线程每帧最多合入 8 项。
 
 ## 核心性能优化点与实测数据
 
@@ -199,19 +218,35 @@ sequenceDiagram
 
 ### 5. 隔离 React 流式进度状态与 O(1) 增量依赖发现
 
-- **React 渲染隔离**：新建 [streamProgressStore.ts](../../../engine/editor/ui/src/core/streamProgressStore.ts)，将高频变动的 `streamProgress` 从 [editorStore.ts](../../../engine/editor/ui/src/core/editorStore.ts) 迁出，并在 `ProjectClient.emitProgress()` 内做 `100ms` 节流（`settled` 与状态翻转瞬间直刷，`canvas.dataset` 保持同步更新）。状态栏进度标签（[WorkbenchShell.tsx](../../../engine/editor/ui/src/shell/WorkbenchShell.tsx)）与视口角标（[ViewportStage.tsx](../../../engine/editor/ui/src/panels/ViewportStage.tsx)）拆分为独立叶子订阅组件，主要工作台面板收窄 `useShallow` 订阅；同时，[ContentBrowserPanel.tsx](../../../engine/editor/ui/src/panels/ContentBrowserPanel.tsx) 全部资源卡片改为共用单实例 `IntersectionObserver`。上述改动消除了流式加载期间的全树重绘（优化前开发态下约占 24s）以及按资产卡片逐一创建观察器（`college-office` 共 682 个注册资产）的开销。
+- **React 渲染隔离**：新建 [streamProgressStore.ts](../../../engine/editor/ui/src/core/streamProgressStore.ts)，将高频变动的 `streamProgress` 从 [editorStore.ts](../../../engine/editor/ui/src/core/editorStore.ts) 迁出，并在 `ProjectClient.reportProgress()` 内做 `100ms` 节流（`settled` 与状态翻转瞬间直刷，`canvas.dataset` 保持同步更新）。状态栏进度标签（[WorkbenchShell.tsx](../../../engine/editor/ui/src/shell/WorkbenchShell.tsx)）与视口角标（[ViewportStage.tsx](../../../engine/editor/ui/src/panels/ViewportStage.tsx)）拆分为独立叶子订阅组件，主要工作台面板收窄 `useShallow` 订阅；同时，[ContentBrowserPanel.tsx](../../../engine/editor/ui/src/panels/ContentBrowserPanel.tsx) 全部资源卡片改为共用单实例 `IntersectionObserver`。上述改动消除了流式加载期间的全树重绘（优化前开发态下约占 24s）以及按资产卡片逐一创建观察器（`college-office` 共 682 个注册资产）的开销。
 - **O(1) 增量依赖发现**：[asset_ops.rs](../../../engine/editor/asset_ops.rs) 新增 `cook_new_deps_streaming`，在 `editor_apply_cooked_asset` 回调时仅扫描当前新资产返回的直接依赖，不再重复遍历全量 `loaded_keys`。
 
 ### 6. 启动阶段并行化与流式期间视口重绘节流
 
-- [WasmEngineBridge.init](../../../engine/editor/ui/src/core/wasmBridge.ts) 在 `t = 0` 并行执行 `createEngine`、`shaders.fshader` 拉取、`/api/project/bootstrap` 拉取与 `preloadZstdWorkerPool()`，使 4~6 个后台 Worker 在 WebGPU 设备初始化期间即完成 Wasm 编译预热。
-- [engine.js](../../../engine/launchers/web/host/engine.js) 在编辑器流式加载期间（`psoWarm === "true" && assetsSettled === "false"`）将 `engine_tick` 重绘节奏控制在约 `25 FPS`（`40ms` 间隔），在保持渐进渲染流畅的同时，释放主线程与 GPU 命令队列给纹理上传；全部资产收敛后立即恢复全速 `requestAnimationFrame`。
+- [WasmEngineBridge.init](../../../engine/editor/ui/src/core/wasmBridge.ts) 在 `t = 0` 并行执行 `createEngine`、`shaders.fshader` 拉取、`/api/project/bootstrap` 拉取与 `getSharedZstdPool().prewarm()`，使 4~6 个后台 Worker 在 WebGPU 设备初始化期间即完成 Wasm 编译预热。
+- [engine.js](../../../engine/launchers/web/host/engine.js) 在编辑器流式加载期间（`assetsSettled === "false"`）将 `engine_tick` 重绘节奏控制在约 `25 FPS`（`40ms` 间隔），在保持渐进渲染流畅的同时，释放主线程与 GPU 命令队列给纹理上传；全部资产收敛后立即恢复全速 `requestAnimationFrame`。
 
 ### `examples/college-office` 实测汇总
 
+#### 2026-12-22 编辑器复测
+
+本机 Windows、RTX 5070、Vite 开发服务，服务端 Cook 缓存已热。739 个实体、883 个注册资产。场景引用 469 个不同的外部资产，包括 348 张纹理（含 9 张光照图）、120 个网格和 1 份 IBL。统计截止到 `assetsSettled`，耗时包含首帧之后的渐进加载。Web 从导航开始计时，桌面端从点击连接开始计时。
+
+| 路径 | 本轮优化前 | 本轮优化后 | 成品数据量 |
+| --- | --- | --- | --- |
+| Windows DX12，客户端缓存已热 | 17.8–20.2 秒 | 3.38–3.74 秒 | 918.26 MiB 本地缓存，场景成品经过 WebView2 的字节数为 0 |
+| Windows DX12，客户端缓存为空 | 未测 | 4.26 秒（单次） | 918.26 MiB 写入客户端缓存 |
+| Edge WebGPU，无前端缓存 | 11–12.5 秒 | 6.71–6.82 秒 | 716.25 MiB，原图请求为 0 |
+
+Web 首次 GPU 提交在 1.19–1.29 秒，当前帧所需图形管线全部就绪在 5.88–6.35 秒。桌面端暂停页面帧查询 950 ms，原生帧号仍前进 31–32 帧。以上为同机样本，首次 GPU 提交不代表画面完整。
+
+独立缩略图测试使用 128 张服务端已缓存的图，耗时由约 6.0 秒降到 0.33–0.52 秒。场景默认首屏只请求几张图，不能把这项批量测试的收益加到场景耗时上。
+
+#### 2026-12-14 历史基线
+
 测试条件：Windows 本机，Edge 无头 WebGPU，服务端磁盘热缓存态（优化后使用 release `falx-cli`），全请求与响应禁用缓存（`no-store`）且零浏览器缓存，682 注册资产 / 469 场景实际引用 `.fcook`。
 
-| 场景 | 首帧 `psoWarm` | 完整收敛 `settled` | `.fcook` 传输量 | Wasm 内存峰值 | 前端缓存 / 原图请求 |
+| 场景 | 历史 `psoWarm` | 完整收敛 `settled` | `.fcook` 传输量 | Wasm 内存峰值 | 前端缓存 / 原图请求 |
 | --- | --- | --- | --- | --- | --- |
 | 优化前基准（本地开发态 `editor`，Vite 模式） | `1.15 ~ 1.94s` | `40.0 ~ 42.2s` | `1,674.98 MiB` | `1,965.5 MiB` | `0 / 0` |
 | **优化后：本地开发态 `editor`（Vite HMR）** | **`2.26s`** | **`6.44s`** | **`715.93 MiB`** | **`153.3 MiB`** | **`0 / 0`** |
@@ -247,8 +282,8 @@ sequenceDiagram
 | **资产来源** | 磁盘 `.falx/cache/<p>/<uid>.fcook`（懒 Cook） | 后端 `PakSliceVfs` 切片读取 `*.fpak` v3 | 同目录 `*.fpak` v3（`LocalFileSystem`） | APK `assets/*.fpak` v3（非压缩，`AssetManager`） |
 | **`.fpak` 目标 ID** | 不适用（导出时打包） | `1`（`WEB_PACKAGE_TARGET`） | `2`（DX12）/ `4`（PC Vulkan） | `3`（`ANDROID_PACKAGE_TARGET`） |
 | **Shader 产物** | 预编 WGSL `shaders.fshader`（自定义 Shader 经 `/api/shaders/compile` 热编） | 离线 WGSL `shaders.fshader` | 内嵌离线 SM6 DXIL / SPIR-V | 内嵌离线 SPIR-V |
-| **zstd 解压方式** | 4~6× `zstd-worker.js` 并行解压（`falx-zstd-decoder`） | 共用同一 `zstd-pool.js` 后台 Worker 池 | 后台 `AssetIO` 线程纯 Rust `ruzstd` | 后台 `Falx AssetIO` 线程纯 Rust `ruzstd` |
-| **并发与投递** | `ProjectClient` 最大 24 并发 + Keep-Alive | `AsyncAssetStreamer`（`max_in_flight: 10`） | `AsyncAssetStreamer`（`max_in_flight: 6`）+ `sync_channel(32)` | `AsyncAssetStreamer`（`max_in_flight: 6`）+ `sync_channel(32)` |
+| **zstd 解压方式** | 4~6× `zstd-worker.js` 并行解压（`falx-zstd-decoder`） | 共用同一 `zstd-pool.js` 后台 Worker 池 | 后台 `AssetIO` 线程池纯 Rust `ruzstd` | 后台 `AssetIO` 线程池纯 Rust `ruzstd` |
+| **并发与投递** | `EditorStream` 最大 24 并发 + Keep-Alive | `AsyncAssetStreamer`（`max_in_flight: 10`） | `AsyncAssetStreamer`（`max_in_flight: 6`）+ `sync_channel(32)` | `AsyncAssetStreamer`（`max_in_flight: 6`）+ `sync_channel(32)` |
 | **纹理上传与内存** | `TextureAssetRef` 零拷贝直传 WebGPU，释放 CPU 像素 | 上传后释放 CPU 像素（`release_cpu_textures_after_upload`） | 按帧由 `GpuResourceCache` 按需上传 | 按帧由 `GpuResourceCache` 按需上传（采样器各向异性上限 4x） |
 
 ### 3. 局域网与浏览器兼容性处理

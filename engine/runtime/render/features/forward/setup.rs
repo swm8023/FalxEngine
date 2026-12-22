@@ -600,8 +600,11 @@ impl FrameRendererLists {
                 else {
                     continue;
                 };
-                let pipe =
-                    pipeline_cache.get_or_create(device, shaders, pkey, &empty_layout)?;
+                let Some(pipe) =
+                    pipeline_cache.prepare_draw(device, shaders, pkey, &empty_layout)?
+                else {
+                    continue;
+                };
                 let obj_abi = pipe.object_abi;
 
                 if first_g0_pipe.is_none() {

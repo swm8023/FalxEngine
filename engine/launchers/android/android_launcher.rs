@@ -9,9 +9,9 @@ use falx_runtime::{
         mount::{MultiMountLoader, PakMount},
         shader::ShaderLibrary,
         native_stream::{StreamMessage, stream_package},
-        uid::ResourceKind,
+        uid::{AssetUid, ResourceKind},
     },
-    filesystem::{MemoryFileSystem, ready},
+    filesystem::{FileSlice, FileSystem, MemoryFileSystem, ready},
     foundation::{Error, Result, log},
     render::{
         Frame, LightingPath,
@@ -57,6 +57,20 @@ fn parse_paks_json(text: &str) -> Vec<String> {
     out
 }
 
+fn mount_package(
+    loader: &mut MultiMountLoader,
+    priority: i32,
+    name: &str,
+    fs: impl FileSystem + Send + Sync + 'static,
+) -> Result<Option<AssetUid>> {
+    let mount = ready(PakMount::open(fs, name, ANDROID_PACKAGE_TARGET))?;
+    let scene = mount.entries().iter().find_map(|(uid, meta)| {
+        (meta.kind == ResourceKind::Scene).then_some(*uid)
+    });
+    loader.mount(priority, Box::new(mount));
+    Ok(scene)
+}
+
 fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
     let pak_names = if let Some(mut manifest) = app.asset_manager().open(c"paks.json") {
         let mut text = String::new();
@@ -80,16 +94,18 @@ fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
             .asset_manager()
             .open(&c_name)
             .ok_or_else(|| Error(format!("missing APK asset {name}")))?;
-        let mut bytes = Vec::new();
-        asset.read_to_end(&mut bytes)?;
-        let filesystem = MemoryFileSystem::from_file(name, bytes);
-        let mount = ready(PakMount::open(filesystem, name, ANDROID_PACKAGE_TARGET))?;
-        for (uid, meta) in mount.entries() {
-            if meta.kind == ResourceKind::Scene && first_scene_uid.is_none() {
-                first_scene_uid = Some(*uid);
-            }
-        }
-        loader.mount(idx as i32, Box::new(mount));
+        // Our APK writer stores paks uncompressed, so the VFS can read just
+        // the requested ranges. Retain compatibility with repacked APKs.
+        let scene = if let Ok(fd) = asset.open_file_descriptor() {
+            let slice = FileSlice::new(name, fd.fd.into(), fd.offset as u64, fd.size as u64)?;
+            mount_package(&mut loader, idx as i32, name, slice)?
+        } else {
+            let mut bytes = Vec::new();
+            asset.read_to_end(&mut bytes)?;
+            let fs = MemoryFileSystem::from_file(name, bytes);
+            mount_package(&mut loader, idx as i32, name, fs)?
+        };
+        first_scene_uid = first_scene_uid.or(scene);
     }
 
     let scene_uid =
@@ -251,6 +267,7 @@ struct Surface {
     device: WgpuDevice,
     window: NativeWindow,
     presented: Option<[u32; 2]>,
+    last_warm: Option<bool>,
 }
 
 impl Surface {
@@ -273,6 +290,7 @@ impl Surface {
             device,
             window,
             presented: None,
+            last_warm: None,
         })
     }
 
@@ -314,12 +332,12 @@ impl Surface {
                 "Android Vulkan presented {}x{} using offline SPIR-V",
                 size[0], size[1]
             );
-            log::info!(
-                target: "falx::render",
-                "PBR required PSOs warmed: {}",
-                self.pbr.last_frame_prewarmed()
-            );
             self.presented = Some(size);
+        }
+        let warm = self.pbr.last_frame_prewarmed();
+        if drawn && self.last_warm != Some(warm) {
+            log::info!(target: "falx::render", "PBR required PSOs warmed: {warm}");
+            self.last_warm = Some(warm);
         }
         Ok(())
     }

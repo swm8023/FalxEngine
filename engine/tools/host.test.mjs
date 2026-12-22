@@ -4,9 +4,46 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { HttpFileSystem } from "../launchers/web/host/file-system.js";
-import { viewportSize } from "../launchers/web/host/engine.js";
+import { prepareRenderPipeline, viewportSize } from "../launchers/web/host/engine.js";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
+
+test("WebGPU lowers once, keeps the device available, and wraps only the resolved PSO", async () => {
+  const descriptor = { label: "Forward", fragment: { module: {}, constants: { USE_ALPHA_MASK: true } } };
+  const scratch = {}, compiled = {};
+  const { promise, resolve } = Promise.withResolvers();
+  let requests = 0;
+  class Device {
+    createShaderModule() { return {}; }
+    createRenderPipeline(d) {
+      assert.notEqual(d, descriptor, "the expensive pipeline must not use synchronous creation");
+      return scratch;
+    }
+    createRenderPipelineAsync(d) {
+      assert.equal(d, descriptor);
+      requests++;
+      return promise;
+    }
+  }
+  const device = new Device();
+  let raw;
+  const create = () => { raw = device.createRenderPipeline(descriptor); };
+  const ticket = prepareRenderPipeline(device, undefined, create);
+  assert.equal(Object.hasOwn(device, "createRenderPipeline"), false);
+  assert.equal(prepareRenderPipeline(device, ticket, assert.fail), ticket);
+  resolve(compiled);
+  await promise;
+  assert.equal(prepareRenderPipeline(device, ticket, create), undefined);
+  assert.equal(raw, compiled);
+  assert.equal(requests, 1);
+  assert.equal(Object.hasOwn(device, "createRenderPipeline"), false);
+  assert.throws(() => prepareRenderPipeline(device, undefined, () => { throw Error("bad layout"); }), /bad layout/);
+  assert.equal(Object.hasOwn(device, "createRenderPipeline"), false);
+  device.createRenderPipelineAsync = async () => { throw Error("compile failed"); };
+  const failed = prepareRenderPipeline(device, undefined, create);
+  await Promise.resolve();
+  assert.throws(() => prepareRenderPipeline(device, failed, create), /compile failed/);
+});
 
 test("the editor scales the backing buffer uniformly at high density", () => {
   assert.deepEqual(viewportSize(1200, 800, 1, "auto", "1.5"), [1800, 1200]);

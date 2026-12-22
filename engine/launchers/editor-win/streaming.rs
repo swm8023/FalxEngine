@@ -5,38 +5,31 @@ use crate::{
     project::Project,
     session::{Call, Channel, Event, packet},
 };
-use falx_editor::session::resource_kind;
+use falx_editor::asset_stream::EditorStream;
 use falx_runtime::{
     application::browser as rt,
-    fileloader::{
-        cooked::decompress_fcook_if_zstd,
-        native_stream::AssetWorkers,
-        shader::ShaderLibrary,
-        streamer::{AssetLoadState, AsyncAssetStreamer, LoadAllAsyncPolicy},
-        uid::{AssetUid, ResourceKind},
-    },
+    fileloader::{cooked::decompress_fcook_if_zstd, shader::ShaderLibrary, uid::AssetUid},
+    foundation::worker_pool::WorkerPool,
 };
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 type Reply = Result<Vec<u8>, String>;
 type Key = (AssetUid, String);
 
 enum Work {
-    Asset(Key, u64),
+    Asset(Key, u32),
     Library(u64),
     Open(u64, bool),
 }
 enum Completion {
-    Asset(Key, u64, Reply),
+    Asset(Key, u32, Reply),
     Library(u64, Result<ShaderLibrary, String>),
     Open(u64, Result<Value, String>, bool),
 }
 
 fn read(project: &Project, work: Work) -> Completion {
+    falx_runtime::profile_scope!(falx_runtime::profiler::MODULE_CPU, "AssetIO::Read");
     match work {
         Work::Asset(key, ticket) => {
             let bytes = project.asset(key.0, &key.1).and_then(|raw| {
@@ -64,42 +57,28 @@ fn read(project: &Project, work: Work) -> Completion {
     }
 }
 
-#[derive(Default)]
-struct Preview {
-    replies: Vec<u64>,
-    retain: bool,
-}
-
 pub struct Streaming {
     pub opened: bool,
-    pool: AssetWorkers<Work, Completion>,
+    pool: WorkerPool<Work, Completion>,
     channel: Channel,
-    stream: AsyncAssetStreamer,
-    previews: HashMap<Key, Preview>,
-    // A reimport can replace one UID without invalidating unrelated outstanding reads.
-    tickets: HashMap<Key, u64>,
-    serial: u64,
+    assets: EditorStream,
     pending: usize,
-    failure: Option<String>,
     library_ready: bool,
     latest_library: Option<u64>,
 }
 
 impl Streaming {
     pub fn start(project: Project, channel: Channel) -> Result<Self, String> {
-        let pool = AssetWorkers::start(8, move |job| read(&project, job)).map_err(|e| e.0)?;
+        let pool =
+            WorkerPool::start("AssetIO", 8, move |job| read(&project, job)).map_err(|e| e.0)?;
         Ok(Self {
             opened: false,
             pool,
             channel,
             pending: 0,
-            serial: 0,
-            failure: None,
             library_ready: false,
             latest_library: None,
-            stream: AsyncAssetStreamer::new(LoadAllAsyncPolicy { max_in_flight: 12 }),
-            previews: HashMap::new(),
-            tickets: HashMap::new(),
+            assets: EditorStream::new("pc", 12),
         })
     }
 
@@ -107,9 +86,7 @@ impl Streaming {
         self.pending != 0
     }
     pub fn status(&mut self) -> Value {
-        let p = self.stream.progress();
-        json!({"queued": p.queued, "loading": p.loading, "loaded": p.loaded, "failed": p.failed,
-               "settled": p.is_settled(), "warning": self.failure.take()})
+        self.assets.status()
     }
 
     fn submit(&mut self, job: Work) -> Result<(), String> {
@@ -118,51 +95,11 @@ impl Streaming {
         Ok(())
     }
 
-    fn start_read(&mut self, key: Key) -> Result<(), String> {
-        self.serial += 1;
-        self.submit(Work::Asset(key.clone(), self.serial))?;
-        self.tickets.insert(key, self.serial);
-        Ok(())
-    }
-
-    fn enqueue_output(&mut self) -> Result<(), String> {
-        let deps = rt::with(|s| serde_json::from_slice::<Vec<AssetUid>>(&s.output))
-            .map_err(|e| e.to_string())?;
-        for uid in deps {
-            self.stream.enqueue(uid, resource_kind(uid));
-        }
-        Ok(())
-    }
-
-    fn cancel(&mut self, uid: Option<AssetUid>) {
-        self.tickets
-            .retain(|key, _| uid.is_some_and(|u| u != key.0));
-        self.previews.retain(|key, wait| {
-            if uid.is_some_and(|u| u != key.0) {
-                return true;
-            }
-            for id in wait.replies.drain(..) {
-                self.channel
-                    .send(Event::Reply(id, Err("资源已失效".into())));
-            }
-            false
-        });
-        if let Some(uid) = uid {
-            self.stream.forget(uid);
-        } else {
-            self.stream.reset();
-            self.failure = None;
-        }
-    }
-
     fn open(&mut self, mut data: Value, rescan: bool) -> Reply {
         if !self.opened || rescan {
             let input = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
             commands::dispatch("editor_open_bootstrap", &[], input)?;
-            if self.opened {
-                self.cancel(None);
-            }
-            self.enqueue_output()?;
+            self.assets.sync(self.opened, &[])?;
             self.opened = true;
         }
         // The UI needs optimistic-save hashes and labels only.
@@ -198,34 +135,7 @@ impl Streaming {
             "preview" => {
                 let (uid, platform, retain): (AssetUid, String, bool) =
                     serde_json::from_value(Value::Array(args)).map_err(|e| e.to_string())?;
-                let kind = resource_kind(uid).ok_or("资源不存在")?;
-                if !matches!(platform.as_str(), "pc" | "web" | "android")
-                    || ((retain || platform != "pc") && kind != ResourceKind::Texture)
-                {
-                    return Err("预览资源类型或平台错误".into());
-                }
-                if matches!(kind, ResourceKind::ShaderLibrary | ResourceKind::Scene) {
-                    return Err("该资源无可加载的预览".into());
-                }
-                let key = (uid, platform);
-                if key.1 == "pc" {
-                    if matches!(self.stream.state(uid), AssetLoadState::Loaded) {
-                        if !retain {
-                            return Ok(Some(packet(json!(0), &[])));
-                        }
-                        if !self.tickets.contains_key(&key) {
-                            self.start_read(key.clone())?;
-                        }
-                    } else {
-                        self.stream.enqueue(uid, Some(kind));
-                        self.stream.promote(uid);
-                    }
-                } else if !self.tickets.contains_key(&key) {
-                    self.start_read(key.clone())?;
-                }
-                let wait = self.previews.entry(key).or_default();
-                wait.retain |= retain;
-                wait.replies.push(id);
+                self.assets.preview(id, uid, platform, retain)?;
             }
             "editor_pending_scene_deps" | "editor_sync_backend" => {
                 #[derive(serde::Deserialize)]
@@ -241,18 +151,7 @@ impl Streaming {
                     Vec::new()
                 };
                 let value = commands::dispatch(&name, &args, input)?;
-                for uid in changed {
-                    self.cancel(Some(uid));
-                    if let Some(kind) = resource_kind(uid)
-                        && matches!(
-                            kind,
-                            ResourceKind::Texture | ResourceKind::Mesh | ResourceKind::Ibl
-                        )
-                    {
-                        self.stream.enqueue(uid, Some(kind));
-                    }
-                }
-                self.enqueue_output()?;
+                self.assets.sync(false, &changed)?;
                 return Ok(Some(packet(value, b"[]")));
             }
             _ => return Err("未知加载命令".into()),
@@ -260,48 +159,9 @@ impl Streaming {
         Ok(None)
     }
 
-    fn install(&mut self, key: &Key, preview: bool, bytes: Vec<u8>) -> Result<(), String> {
-        let uid = key.0.to_canonical();
-        if preview {
-            let status = falx_editor::session::editor_cache_texture_variant(
-                uid.clone(),
-                key.1.clone(),
-                &bytes,
-            );
-            if status < 0 {
-                return Err(rt::with(|s| s.error.clone()));
-            }
-        }
-        if key.1 == "pc" && !matches!(self.stream.state(key.0), AssetLoadState::Loaded) {
-            commands::dispatch("editor_apply_cooked_asset", &[json!(uid)], bytes)?;
-            self.enqueue_output()?;
-        }
-        Ok(())
-    }
-
     fn finish(&mut self, job: Completion) {
         let (id, result) = match job {
-            Completion::Asset(key, ticket, bytes) => {
-                if self.tickets.get(&key) != Some(&ticket) {
-                    return;
-                }
-                self.tickets.remove(&key);
-                let wait = self.previews.remove(&key).unwrap_or_default();
-                let res = bytes.and_then(|b| self.install(&key, wait.retain, b));
-                if key.1 == "pc" && !matches!(self.stream.state(key.0), AssetLoadState::Loaded) {
-                    if let Err(e) = &res {
-                        self.failure = Some(format!("{} · {e}", key.0));
-                        self.stream.fail(self.stream.generation(), key.0, e.clone());
-                    } else {
-                        self.stream.mark_loaded(key.0);
-                    }
-                }
-                for id in wait.replies {
-                    self.channel
-                        .send(Event::Reply(id, res.clone().map(|_| packet(json!(0), &[]))));
-                }
-                return;
-            }
+            Completion::Asset(key, ticket, bytes) => return self.assets.finish(key, ticket, bytes),
             Completion::Open(id, data, rescan) => (id, data.and_then(|v| self.open(v, rescan))),
             Completion::Library(id, library) => {
                 if self.latest_library != Some(id) {
@@ -325,7 +185,7 @@ impl Streaming {
                 });
                 if id == 0 {
                     if let Err(e) = installed {
-                        self.failure = Some(format!("Shader 加载失败 · {e}"));
+                        self.assets.warning = Some(format!("Shader 加载失败 · {e}"));
                     }
                     return;
                 }
@@ -344,8 +204,15 @@ impl Streaming {
                 break;
             }
         }
-        for (_, uid) in self.stream.next_batch() {
-            self.start_read((uid, "pc".into()))?;
+        for (id, error) in self.assets.take_replies() {
+            let reply = match error {
+                Some(e) => Err(e),
+                None => Ok(packet(json!(0), &[])),
+            };
+            self.channel.send(Event::Reply(id, reply));
+        }
+        for (ticket, key) in self.assets.take_reads() {
+            self.submit(Work::Asset(key, ticket))?;
         }
         Ok(())
     }

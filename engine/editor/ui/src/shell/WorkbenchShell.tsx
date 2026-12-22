@@ -43,6 +43,16 @@ function NativeConnection() {
 
 const StreamProgressChip: React.FC = () => {
   const streamProgress = useStreamProgressStore((s) => s.progress);
+  const [preparing, setPreparing] = React.useState(false);
+  React.useEffect(() => {
+    const canvas = document.querySelector<HTMLCanvasElement>("#viewport");
+    if (!canvas) return;
+    const sample = () => setPreparing(canvas.dataset.psoWarm === "false");
+    const observer = new MutationObserver(sample);
+    observer.observe(canvas, { attributes: true, attributeFilter: ["data-pso-warm"] });
+    sample();
+    return () => observer.disconnect();
+  }, []);
   const streamTotal = streamProgress.loaded + streamProgress.queued + streamProgress.loading;
   return (
     <span id="stream-progress" className="status-chip">
@@ -51,6 +61,7 @@ const StreamProgressChip: React.FC = () => {
           ? `资产就绪 (${streamProgress.loaded}${streamProgress.failed > 0 ? ` · ${streamProgress.failed} 失败` : ""})`
           : "资产就绪"
         : `异步加载资产: ${streamProgress.loaded} / ${streamTotal}`}
+      {preparing && " · 正在准备图形管线"}
     </span>
   );
 };

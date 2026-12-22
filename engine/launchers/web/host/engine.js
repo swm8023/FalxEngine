@@ -1,5 +1,81 @@
-import { fileImports, installFileImports, HttpFileSystem } from "./file-system.js";
+import { fileImports, installFileImports, HttpFileSystem, readCooked } from "./file-system.js";
 import { getSharedZstdPool } from "./zstd-pool.js";
+
+// wgpu 30 exposes the browser device, but its RenderPipeline constructor is
+// synchronous and has no from-webgpu-handle API. Let wgpu lower the exact
+// descriptor (including explicit layouts and overrides), then wrap the real
+// async result on a later tick. Only this device is adapted, for one synchronous
+// call. Never leave an override installed across an await or alter a prototype.
+const scratchPipelines = new WeakMap();
+function scratchPipeline(device) {
+  let pipeline = scratchPipelines.get(device);
+  if (!pipeline) {
+    const module = device.createShaderModule({
+      code: "@vertex fn v() -> @builtin(position) vec4f { return vec4f(0., 0., 0., 1.); }",
+    });
+    pipeline = device.createRenderPipeline({
+      label: "Falx descriptor capture", layout: "auto", vertex: { module, entryPoint: "v" },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "always" },
+    });
+    scratchPipelines.set(device, pipeline);
+  }
+  return pipeline;
+}
+
+// Raster variants can race to compile the same fragment program before the
+// browser fills its shader cache. Start one per specialization first. Every
+// variant still gets its own PSO, including its exact depth and blend state.
+const compilingFragments = new WeakMap();
+function schedulePipeline(device, descriptor) {
+  const stage = descriptor.fragment;
+  const create = () => device.createRenderPipelineAsync(descriptor);
+  if (!stage) return create();
+  let programs = compilingFragments.get(stage.module);
+  if (!programs) {
+    programs = new Map();
+    compilingFragments.set(stage.module, programs);
+  }
+  const key = JSON.stringify([stage.entryPoint, stage.constants]);
+  const first = programs.get(key);
+  if (first) return first.then(create, create);
+  const job = create();
+  programs.set(key, job);
+  const release = () => programs.delete(key);
+  job.then(release, release);
+  return job;
+}
+
+export function prepareRenderPipeline(device, ticket, create) {
+  if (ticket?.error) throw ticket.error;
+  if (ticket && !ticket.pipeline) return ticket;
+  if (typeof device.createRenderPipelineAsync !== "function") {
+    create();
+    return;
+  }
+  const original = Object.getOwnPropertyDescriptor(device, "createRenderPipeline");
+  const raw = ticket?.pipeline ?? scratchPipeline(device);
+  let descriptor;
+  try {
+    Object.defineProperty(device, "createRenderPipeline", {
+      configurable: true,
+      value(desc) { descriptor = desc; return raw; },
+    });
+    create();
+  } finally {
+    if (original) Object.defineProperty(device, "createRenderPipeline", original);
+    else delete device.createRenderPipeline;
+  }
+  if (!descriptor) throw new Error("WebGPU pipeline descriptor unavailable");
+  if (ticket) return; // wgpu wrapped the completed pipeline
+  // Rust immediately drops the scratch wrapper. It never enters the cache or
+  // a render pass. The browser owns compilation, scheduling and validation.
+  const pending = {};
+  schedulePipeline(device, descriptor).then(
+    pipeline => { pending.pipeline = pipeline; },
+    error => { pending.error = String(error); },
+  );
+  return pending;
+}
 
 async function shader(name) {
   const response = await fetch(new URL(name, import.meta.url));
@@ -20,7 +96,63 @@ export function viewportSize(cssWidth, cssHeight, dpr, scale, minimumDensity) {
   return [Math.max(1, Math.round(cssWidth * ratio)), Math.max(1, Math.round(cssHeight * ratio))];
 }
 
+// Web transport for Rust's EditorStream. Each ticket owns an abortable fetch.
+// Rust controls admission, ordering, deduplication, dependent reads and previews.
+function editorTransport(core, input) {
+  const fs = new HttpFileSystem(new URL("./", import.meta.url));
+  const reads = new Map(), replies = new Map();
+  let serial = 0, disposed = false;
+  async function read(ticket, [uid, platform]) {
+    const controller = new AbortController();
+    reads.set(ticket, controller);
+    let error;
+    try {
+      const bytes = await readCooked(fs, `.falx/cache/${platform}/${uid}.fcook`, controller.signal);
+      if (!controller.signal.aborted) input(bytes);
+    } catch (e) {
+      error = String(e);
+    }
+    reads.delete(ticket);
+    if (!controller.signal.aborted) dispatch(core.finish(ticket, error));
+  }
+  function dispatch(batch) {
+    const { progress, reads: next, replies: done, cancelled } = JSON.parse(batch);
+    for (const id of cancelled) reads.get(id)?.abort();
+    for (const [id, error] of done) {
+      const waiter = replies.get(id);
+      replies.delete(id);
+      if (error) waiter?.reject(new Error(error));
+      else waiter?.resolve();
+    }
+    for (const [id, key] of next) void read(id, key);
+    stream.report?.(progress);
+  }
+  const stream = {
+    sync(reset, changed) {
+      if (!disposed) dispatch(core.sync(reset, changed));
+    },
+    preview(uid, platform, retain) {
+      return new Promise((resolve, reject) => {
+        if (disposed) throw new Error("工程已关闭");
+        const id = ++serial;
+        const batch = core.preview(id, uid, platform, retain);
+        replies.set(id, { resolve, reject });
+        dispatch(batch);
+      });
+    },
+    dispose() {
+      disposed = true;
+      for (const controller of reads.values()) controller.abort();
+      for (const waiter of replies.values()) waiter.reject(new Error("工程已关闭"));
+      replies.clear();
+      core.free();
+    },
+  };
+  return stream;
+}
+
 export async function createEngine(canvas, bindingsUrl, report = console.log) {
+  if (bindingsUrl.includes("editor-runtime")) getSharedZstdPool().prewarm();
   const exports = await import(new URL(bindingsUrl, import.meta.url));
   let wasm;
   const mounts = new Map();
@@ -53,9 +185,9 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
   let running = true, lastError = "", raf, lastStreamFrameAt = 0;
   function frame(now = performance.now()) {
     if (!running) return;
-    // While streaming initial assets after PSO warm-up, pace progressive viewport redraws to
+    // While streaming assets, including partially ready PSOs, pace viewport redraws to
     // ~25 FPS so main-thread texture uploads and network/worker completions stay uncontested.
-    if (exports.editor_open_bootstrap && canvas.dataset.psoWarm === "true" && canvas.dataset.assetsSettled === "false") {
+    if (exports.editor_open_bootstrap && canvas.dataset.assetsSettled === "false") {
       if (now - lastStreamFrameAt < 40) {
         raf = requestAnimationFrame(frame);
         return;
@@ -80,8 +212,9 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
     raf = requestAnimationFrame(frame);
   }
   raf = requestAnimationFrame(frame);
+  const assetStream = exports.WebEditorStream ? editorTransport(new exports.WebEditorStream(), input) : undefined;
   const engine = {
-    exports, mounts, call, input, output, decoder,
+    exports, mounts, call, input, output, decoder, assetStream,
     state() { exports.editor_state(); return JSON.parse(decoder.decode(output())); },
     async loadEditorShaders(urlOrBytes = "./shaders.fshader") {
       const fn = exports.editor_load_shaders ? "editor_load_shaders" : exports.engine_load_shaders ? "engine_load_shaders" : null;
@@ -115,7 +248,7 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
       input(bootBytes);
       call("engine_request_load", 1, 0);
     },
-    dispose() { if (running) { running = false; cancelAnimationFrame(raf); exports.engine_dispose(); } },
+    dispose() { if (running) { running = false; cancelAnimationFrame(raf); assetStream?.dispose(); exports.engine_dispose(); } },
   };
   addEventListener("pagehide", () => engine.dispose(), { once: true });
   return engine;

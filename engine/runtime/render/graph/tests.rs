@@ -155,6 +155,7 @@ struct FakeGraphicsPipeline {
 }
 
 pub(crate) struct FakeDevice {
+    pub(crate) hold_next_pipeline: std::cell::Cell<bool>,
     id: gfx::DeviceId,
     caps: gpu::Capabilities,
     queue: FakeQueue,
@@ -177,6 +178,7 @@ impl FakeDevice {
                 device: id,
                 submitted: RefCell::new(Vec::new()),
             },
+            hold_next_pipeline: std::cell::Cell::new(false),
             surface: FakeSurface,
             created_textures: RefCell::new(Vec::new()),
             created_buffers: RefCell::new(Vec::new()),
@@ -445,6 +447,14 @@ impl gpu::Device for FakeDevice {
         Ok(gfx::Bindings::new(self.id, layout_entries))
     }
 
+    fn prepare_graphics_pipeline(
+        &self, desc: &gpu::GraphicsPipelineDesc<'_>,
+    ) -> Result<Option<gfx::GraphicsPipeline>> {
+        if self.hold_next_pipeline.replace(false) {
+            return Ok(None);
+        }
+        self.graphics_pipeline(desc).map(Some)
+    }
     fn graphics_pipeline(&self, desc: &gpu::GraphicsPipelineDesc<'_>) -> Result<gfx::GraphicsPipeline> {
         if desc.colors.len() as u32 > self.caps.max_color_attachments {
             return Err(Error(format!(

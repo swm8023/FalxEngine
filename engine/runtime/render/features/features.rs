@@ -187,6 +187,10 @@ pub fn submit_renderer_list_with_group0(
         .env()
         .renderer_list_group0_pipe(list_id)
         .unwrap_or(fallback_pipe);
+    if ctx.env().pipelines.pending_forward(&g0_pipe) {
+        // No ready draw supplied a group-0 layout for this list yet.
+        return Ok(0);
+    }
     let pass_group = bind_group0(ctx, g0_pipe)?;
     let (rp, env) = ctx.split_raster_and_env()?;
     env.submit_renderer_list_with_group0_binding(rp, list_id, &pass_group)
