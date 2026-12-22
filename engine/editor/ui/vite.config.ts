@@ -1,9 +1,10 @@
-import { defineConfig, type ProxyOptions } from "vite";
+import { defineConfig, loadEnv, type ProxyOptions } from "vite";
 import react from "@vitejs/plugin-react";
 import { resolve } from "node:path";
 
 const uiRoot = resolve(__dirname);
 const repoRoot = resolve(__dirname, "../../..");
+const { FALX_EDITOR_ALLOWED_HOST: editorHost } = loadEnv("development", resolve(repoRoot, ".falx"), "FALX_EDITOR_");
 const editorTarget = process.env.FALX_EDITOR_API || "http://127.0.0.1:8810";
 const backend: ProxyOptions = {
   target: editorTarget,
@@ -27,6 +28,8 @@ export default defineConfig({
   },
   server: {
     host: "0.0.0.0",
+    // Only allow an exact local override. Vite treats a leading dot as a subdomain wildcard.
+    allowedHosts: editorHost && !editorHost.startsWith(".") ? [editorHost] : [],
     port: 5173,
     strictPort: false,
     cors: false,
