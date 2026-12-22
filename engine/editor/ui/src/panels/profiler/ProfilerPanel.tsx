@@ -712,13 +712,13 @@ export const ProfilerPanel: React.FC = () => {
       setNoticeBanner("已断开远端连接，设备已恢复监听待命，当前历史数据仍可浏览和保存。");
       return;
     }
-    const wsUrl = new URL("./api/profiler/ws", window.location.href);
-    wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${proto}//${window.location.host}/api/profiler/ws`;
     setRemoteState("connecting");
     try {
       await callWorker({
         type: "remoteConnect",
-        wsUrl: wsUrl.href,
+        wsUrl,
         host: remoteHost.trim() || "127.0.0.1",
         port: Math.max(1, Math.min(65535, Math.floor(remotePort || 9100))),
       });

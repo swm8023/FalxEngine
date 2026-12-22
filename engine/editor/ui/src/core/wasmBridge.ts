@@ -91,7 +91,7 @@ export class EditorEngineBridge implements EngineBridge {
         if (!resp.ok) throw new Error(`内置 Shader 库加载失败 · HTTP ${resp.status}`);
         return new Uint8Array(await resp.arrayBuffer());
       }),
-      fetch("./api/project/bootstrap", { credentials: "same-origin", cache: "no-store" }).then(
+      fetch("/api/project/bootstrap", { credentials: "same-origin", cache: "no-store" }).then(
         async (resp) => {
           if (!resp.ok) {
             throw new Error((await resp.text()) || `无法连接工程后端 (HTTP ${resp.status})`);
@@ -173,7 +173,7 @@ export class EditorEngineBridge implements EngineBridge {
       if (options.profilerPort) params.set("profilerPort", String(options.profilerPort));
     }
     const qs = params.toString();
-    const response = await fetch(`./api/export/${target}${qs ? `?${qs}` : ""}`, {
+    const response = await fetch(`/api/export/${target}${qs ? `?${qs}` : ""}`, {
       method: "POST",
       credentials: "same-origin",
       headers: options?.profiler ? { "Content-Type": "application/json" } : undefined,
@@ -206,7 +206,7 @@ export class EditorEngineBridge implements EngineBridge {
     );
     if (customShaders.length === 0) return false;
     try {
-      const response = await fetch("./api/shaders/compile", {
+      const response = await fetch("/api/shaders/compile", {
         method: "POST",
         credentials: "same-origin",
       });
