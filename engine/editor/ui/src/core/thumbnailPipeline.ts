@@ -180,7 +180,7 @@ export class ThumbnailPipeline {
       const cachePath = `.falx/thumbnails/${asset.uid}.png`;
       try {
         const qs = asset.contentHash ? `?v=${encodeURIComponent(asset.contentHash)}` : "";
-        const resp = await fetch(`/${cachePath}${qs}`, {
+        const resp = await fetch(`./${cachePath}${qs}`, {
           credentials: "same-origin",
           cache: "no-store",
         });
