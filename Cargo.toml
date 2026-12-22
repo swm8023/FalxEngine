@@ -1,7 +1,18 @@
 [workspace]
 resolver = "2"
 default-members = ["engine/tools/cli"]
-exclude = ["engine/third_party/glam"]
+exclude = [
+  "engine/third_party/glam",
+  "engine/runtime/ecs",
+  "engine/runtime/ecs/bevy_ecs",
+  "engine/runtime/ecs/bevy_ecs_macros",
+  "engine/runtime/ecs/bevy_ecs_macro_logic",
+  "engine/runtime/ecs/bevy_macro_utils",
+  "engine/runtime/ecs/bevy_platform",
+  "engine/runtime/ecs/bevy_ptr",
+  "engine/runtime/ecs/bevy_tasks",
+  "engine/runtime/ecs/bevy_utils",
+]
 members = [
   "engine/macros/render-graph",
   "engine/runtime",
@@ -15,6 +26,8 @@ version = "0.1.0"
 license = "MIT"
 
 [workspace.dependencies]
+bevy_ecs = { path = "engine/runtime/ecs/bevy_ecs", version = "=0.20.1", default-features = false, features = ["std"] }
+bevy_platform = { path = "engine/runtime/ecs/bevy_platform", version = "=0.20.1", default-features = false }
 glam = { path = "engine/third_party/glam", version = "=0.34.3", default-features = false, features = ["std", "i32", "u32"] }
 wgpu = { version = "=30.0.1", default-features = false }
 wasm-bindgen = "=0.2.127"

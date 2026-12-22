@@ -2,6 +2,9 @@
 pub mod application;
 #[path = "ecs/ecs.rs"]
 pub mod ecs;
+#[allow(dead_code)]
+#[path = "ecs_deprecated/ecs.rs"]
+pub mod ecs_deprecated;
 #[path = "fileloader/fileloader.rs"]
 pub mod fileloader;
 #[path = "filesystem/filesystem.rs"]

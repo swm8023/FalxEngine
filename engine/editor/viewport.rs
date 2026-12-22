@@ -330,30 +330,22 @@ impl Mask {
 mod tests {
     use super::*;
     use falx_runtime::{
+        ecs::{EcsWorldExt, Tick},
         fileloader::uid::AssetUid,
         foundation::{CameraPose, Transform, WorldId},
         scene::{LocalTransform, assets::fallback_cube_mesh, hierarchy::propagate_transforms},
     };
 
     fn object(world: &mut World, assets: &AssetStore, id: u32, z: f32, mesh: MeshAsset) {
-        let entity = world.ecs.spawn();
         let key = AssetUid::deterministic("test", &id.to_string());
-        world.source_id_to_entity.insert(id, entity);
-        world
+        let entity = world
             .ecs
-            .insert(
-                entity,
+            .spawn((
                 LocalTransform(Transform {
                     translation: [0., 0., z],
                     scale: [2., 1., 1.],
                     ..Default::default()
                 }),
-            )
-            .unwrap();
-        world
-            .ecs
-            .insert(
-                entity,
                 MeshRenderer {
                     mesh: assets.upsert_mesh(key, mesh.into()),
                     materials: Vec::new(),
@@ -363,9 +355,10 @@ mod tests {
                     reflection_plane: None,
                     render_layer_mask: 1,
                 },
-            )
-            .unwrap();
-        propagate_transforms(&mut world.ecs, 0);
+            ))
+            .id();
+        world.source_id_to_entity.insert(id, entity);
+        propagate_transforms(&mut world.ecs, Tick::new(0));
     }
 
     fn view<'a>(world: &'a World, assets: &'a AssetStore) -> Viewport<'a> {
@@ -397,7 +390,10 @@ mod tests {
         assert_eq!(view(&world, &assets).pick(-0.05, 0.05), 2);
         assert_eq!(view(&world, &assets).pick(0.05, -0.05), 4);
         let second = world.source_id_to_entity[&2];
-        world.ecs.insert(second, Visibility(false)).unwrap();
+        world
+            .ecs
+            .try_insert_component(second, Visibility(false))
+            .unwrap();
         let v = view(&world, &assets);
         assert_eq!(v.pick(-0.05, 0.05), 1);
         assert_eq!(v.pick(-0.95, 0.05), 0);
@@ -405,7 +401,10 @@ mod tests {
         assert_eq!(v.geometry(2)[41], 0.);
         assert!(v.outline(2, 200, 200).is_empty());
         let first = world.source_id_to_entity[&1];
-        world.ecs.insert(first, Visibility(false)).unwrap();
+        world
+            .ecs
+            .try_insert_component(first, Visibility(false))
+            .unwrap();
         assert_eq!(view(&world, &assets).pick(-0.05, 0.05), 0);
     }
 
@@ -414,21 +413,17 @@ mod tests {
         let mut world = World::new(WorldId(1));
         let assets = AssetStore::default();
         object(&mut world, &assets, 1, 1., fallback_cube_mesh());
-        let parent = world.ecs.spawn();
-        world
+        let parent = world
             .ecs
-            .insert(
-                parent,
-                LocalTransform(Transform {
-                    translation: [2., 0., 0.],
-                    ..Default::default()
-                }),
-            )
-            .unwrap();
+            .spawn(LocalTransform(Transform {
+                translation: [2., 0., 0.],
+                ..Default::default()
+            }))
+            .id();
         world
             .set_parent(world.source_id_to_entity[&1], parent)
             .unwrap();
-        propagate_transforms(&mut world.ecs, 0);
+        propagate_transforms(&mut world.ecs, Tick::new(0));
         let pose = CameraPose {
             eye: [0., 10., 0.],
             look_at: [0.; 3],
@@ -469,17 +464,11 @@ mod tests {
     fn unresident_mesh_is_skipped_safely_by_pick_geometry_and_outline() {
         let mut world = World::new(WorldId(1));
         let assets = AssetStore::default();
-        let entity = world.ecs.spawn();
         let pending_uid = AssetUid::deterministic("test", "pending_mesh");
-        world.source_id_to_entity.insert(9, entity);
-        world
+        let entity = world
             .ecs
-            .insert(entity, LocalTransform(Transform::default()))
-            .unwrap();
-        world
-            .ecs
-            .insert(
-                entity,
+            .spawn((
+                LocalTransform(Transform::default()),
                 MeshRenderer {
                     mesh: assets.mesh_handle(pending_uid),
                     materials: Vec::new(),
@@ -489,9 +478,10 @@ mod tests {
                     reflection_plane: None,
                     render_layer_mask: 1,
                 },
-            )
-            .unwrap();
-        propagate_transforms(&mut world.ecs, 0);
+            ))
+            .id();
+        world.source_id_to_entity.insert(9, entity);
+        propagate_transforms(&mut world.ecs, Tick::new(0));
 
         let v = view(&world, &assets);
         assert_eq!(v.pick(0.0, 0.0), 0);

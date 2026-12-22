@@ -1,3 +1,4 @@
+use crate::ecs::EcsWorldExt;
 use crate::fileloader::cooked::SceneAsset;
 use crate::foundation::{
     CameraPose, Error, PipelineId, Result, TargetId, Transform, ViewId, WorldId, ensure,
@@ -138,11 +139,13 @@ impl Application {
             .worlds
             .get_mut(&id)
             .ok_or_else(|| Error("world not found".into()))?;
-        let entity = world
+        let entity = *world
             .source_id_to_entity
             .get(&source)
             .ok_or_else(|| Error(format!("entity {source} not found")))?;
-        world.ecs.insert(*entity, LocalTransform(transform))
+        world
+            .ecs
+            .try_insert_component(entity, LocalTransform(transform))
     }
 
     /// Convert host monotonic seconds to a simulation step. Treat suspended
@@ -222,7 +225,7 @@ impl Application {
         {
             let cameras: Vec<_> = w.views.iter().map(|v| v.main_camera).collect();
             for e in cameras {
-                if let Some(c) = w.ecs.get_mut::<Camera>(e) {
+                if let Some(mut c) = w.ecs.get_mut::<Camera>(e) {
                     c.pose = pose;
                 }
             }
@@ -268,10 +271,10 @@ impl Application {
                     } else {
                         c.target
                     };
-                    // Entity's Hash includes its unique ECS owner (the world instance)
-                    // as well as slot and generation. WorldId alone is reused on reload.
+                    // `w.instance_id` uniquely identifies each World instance across reloads
+                    // even when `WorldId` is reused.
                     let mut hash = DefaultHasher::new();
-                    (wid, self.activation, v.id, e, target).hash(&mut hash);
+                    (wid, w.instance_id, self.activation, v.id, e, target).hash(&mut hash);
                     let orthographic_height = if *e == v.main_camera {
                         v.orthographic_height
                     } else {
@@ -519,11 +522,13 @@ mod tests {
             .get::<crate::scene::MeshRenderer>(cube_entity)
             .unwrap()
             .clone();
-        ecs.despawn(cube_entity).unwrap();
-        let replacement = ecs.spawn();
-        assert_eq!(replacement.index, cube_entity.index);
-        ecs.insert(replacement, LocalTransform(moved)).unwrap();
-        ecs.insert(replacement, mesh).unwrap();
+        let next_slot = ecs.despawn_no_free(cube_entity).unwrap();
+        let replacement = ecs
+            .spawn_at(next_slot, (LocalTransform(moved), mesh))
+            .unwrap()
+            .id();
+        assert_eq!(replacement.index(), cube_entity.index());
+        assert_ne!(replacement, cube_entity);
         let replaced = app.frame(0.).unwrap().pbr_passes.remove(0);
         assert_eq!(first.view_key, replaced.view_key);
         assert_ne!(first.objects[0].object_key, replaced.objects[0].object_key);
