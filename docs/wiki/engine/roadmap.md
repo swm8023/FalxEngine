@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 已实现的小型场景架构、项目级后处理、骨骼动画资产预览与后续短中长期目标。
+> 摘要：本页记录 FalxEngine 已实现的小型场景架构、项目级后处理、骨骼动画资产预览、基于 `bevy_ecs` 的游戏内 ECS-UI / Rhai Gameplay / Editor PIE 里程碑与后续短中长期目标。
 
 # 实施阶段
 
@@ -15,6 +15,11 @@
    - 彻底移除 `.falx/manifest.json`、浏览器本地目录读取与前端 Wasm 压缩，磁盘流式扫描与 `DiskCooker` 解除 256 MiB 工程大小上限（已通过 1.05 GiB `examples/college-office` 实景验收）。
    - `.meta` 平台默认与显式覆写分离（Web 默认 BC5/BC7 不回写 `.meta`，显式覆写如 `rgba8_unorm` 严格落盘至 `.falx/cache/<platform>/<uid>.fcook`），块压缩尺寸自动对齐。
    - 独立 Web 发布服务端 `falx-web-server`（`PakSliceVfs`）将 `*.fpak` v3 切片映射为与编辑器一致的 `/.falx/cache/web/<uid>.fcook`；Web 编辑器、Web 发布端、Windows DX12/Vulkan 与 Android 统一使用 `AsyncAssetStreamer` + `LoadPolicy` 实现首帧即显示、其余资产渐进流式加载。 [设计规格](../../scope/2026-12-14-vfs-cook-async-streaming.md)
+4. **内联 `bevy_ecs`、游戏内 ECS-UI、Rhai `GameMode` Gameplay 与双编辑器 PIE**：
+   - 将原手写 `SparseSet` ECS 归档至 `engine/runtime/ecs_deprecated/`，在 `engine/runtime/ecs/` 内联最小化 `bevy_ecs 0.20.1`（关闭 `bevy_reflect`/`backtrace`/`trace`），保持双桶增量同步与间接句柄热更新零回归。
+   - 实现 Bevy 风格屏幕空间 ECS-UI（`.ui.toml`、`taffy 0.17.0` 布局、`cosmic-text 0.19.0` + 内置 OFL 回退字体、完整主流控件与九宫格图片、`UiStack`/`UiFocus` 逆序裁剪命中与 UI 优先输入拦截、`FeaturePoint::AfterOutput` 单通道 2D WESL UI 渲染）。
+   - 实现纯 UE 风格集中式 Rhai `GameMode`（`scripts/**/*.rhai` + Rust `GameplayHost` trait）、跨地图持久化 `GameInstance`、五阶段 Play 帧循环与操作数沙箱隔离。
+   - 打通四端统一 `boot.json` 多场景打包与异步 `load_scene` 切换，以及浏览器 WebGPU 与 Windows 原生双编辑器原地 PIE（独立 `WORLD_PLAY`、热脚本重载、只读锁与无损 Undo 恢复）；多地图示例 `examples/gameplay-ui-demo/` 通过 WebGPU PIE/导出、DX12 与 PC Vulkan `--verify-offscreen` 及 Android APK 全链路验证。 [Gameplay 与 ECS-UI](gameplay-and-ui.md) · [设计规格](../../scope/2026-12-22-gameplay-ecs-ui-and-play-mode.md)
 
 ## 项目级后处理
 
@@ -27,7 +32,7 @@ Web 编辑器可在独立的[模型预览世界](architecture.md#模型预览中
 ## 后续目标
 
 - **短期**：完善透明/半透明混合排序、阴影级联（CSM）与多光源阴影、编辑器 Gizmo 与场景拾取交互、增量资源包热更工具链；在 Windows/Android 实机继续扩展设备与驱动兼容矩阵。
-- **中期**：引入玩法脚本运行时（承接根目录 `scripts/`）、场景中的骨骼网格渲染组件与动画播放、基础物理与音频子系统、iOS Metal 宿主与 Xcode 打包、macOS 原生桌面支持、原生端多线程并行命令录制。
+- **中期**：逐步清理已归档的 `ecs_deprecated`、场景中的骨骼网格渲染组件与动画播放、UI 动画曲线与可视化编辑器、基础物理与音频子系统、iOS Metal 宿主与 Xcode 打包、macOS 原生桌面支持、原生端多线程并行命令录制。
 - **长期**：探索 GPU 驱动渲染（Indirect Draw / Meshlet）、遮挡剔除、细粒度纹理/几何流送与虚拟几何方案。
 
-详细设计约束与阶段验收参见设计规格。[VFS/Cook/异步流式架构](../../scope/2026-12-14-vfs-cook-async-streaming.md) · [小型场景架构](../../scope/2026-12-10-small-scene-architecture.md) · [总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)
+详细设计约束与阶段验收参见设计规格。[Gameplay、ECS-UI 与 Play Mode](../../scope/2026-12-22-gameplay-ecs-ui-and-play-mode.md) · [VFS/Cook/异步流式架构](../../scope/2026-12-14-vfs-cook-async-streaming.md) · [小型场景架构](../../scope/2026-12-10-small-scene-architecture.md) · [总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)

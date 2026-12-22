@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线与 VFS 懒 Cook 缓存、三端统一异步流式加载、组件化场景与双桶同步、间接句柄热更新、RendererList 场景绘制调度、类 SRP Batcher 的持久化缓冲与 Canonical Layout Shader 绑定、延迟与前向 PBR 管线、项目级后处理、RHI、实时 Profiler 与四端宿主架构。
+> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线与 VFS 懒 Cook 缓存、三端统一异步流式加载、基于内联 `bevy_ecs` 的组件化场景与双桶同步、间接句柄热更新、ECS-UI 与 Rhai Gameplay/PIE 架构、RendererList 场景绘制调度、类 SRP Batcher 的持久化缓冲与 Canonical Layout Shader 绑定、延迟与前向 PBR 管线、项目级后处理、RHI、实时 Profiler 与四端宿主架构。
 
 # 公共架构与数据流
 
@@ -10,7 +10,7 @@
 
 ## Runtime、Editor 与 Tools 边界
 
-- `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`、`platform`、`filesystem`、`fileloader`、`scene`、`render`（按严格单向分层 `rhi` ← `render/graph` ← `render/scene_draw` ← `render/features` ← `render/pipeline` 组织）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml)
+- `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`（内联最小化 `bevy_ecs 0.20.1`）、`ecs_deprecated`（旧 `SparseSet` ECS 归档）、`input`、`platform`、`filesystem`、`fileloader`、`scene`、`ui`（Bevy 风格屏幕空间 ECS-UI）、`gameplay`（集中式 Rhai `GameMode` 与 `PlaySession`）、`render`（按严格单向分层 `rhi` ← `render/graph` ← `render/scene_draw` ← `render/features` ← `render/pipeline` 组织，含 `UiRenderFeature`）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml) · [Gameplay 与 ECS-UI](gameplay-and-ui.md)
 - `engine/macros/render-graph/`（`falx-rg-macros`）：轻量独立过程宏 crate，向 `falx-runtime` 提供 `#[derive(RgPassParams)]`（含 `#[rg(from_blackboard)]` 与按名绑定展开），与渲染图内核解耦。 [RenderGraph 宏清单](../../../engine/macros/render-graph/Cargo.toml)
 - `engine/tools/resource-build/`（`falx-build`）：基于磁盘 `WorkspaceStore` / `DiskCooker` 的目录工程流式扫描、`.meta` 规则管理（平台默认与显式覆写分离、块压缩尺寸对齐）、glTF/GLB 与 PNG/JPG/HDR 导入、纯 Rust BC1/3/4/5/7 与 ASTC 4x4/6x6 编码/解码、IBL 预计算、`.falx/cache/<platform>/<uid>.fcook` + `index.json` 懒构建缓存及多 `.fpak` v3 打包器。 [资源构建](../../../engine/tools/resource-build/Cargo.toml)
 - `engine/tools/shader-build/`（`falx-shader-build`）：WESL 模块链接、Naga 校验与反射、材质/管线变体笛卡尔积展开，以及 Web WGSL、DX12 SM6 DXIL（DXC）与 Vulkan SPIR-V 离线产物编译。 [Shader 构建](../../../engine/tools/shader-build/Cargo.toml)
@@ -43,7 +43,10 @@ flowchart LR
         Features --> GpuCache
         RenderGraph --> RHI["RHI gpu::Device / Queue (PipelineLayout Cache / Slot1 / Dynamic Offsets)"]
         Wgpu["WgpuDevice"] --> RHI
-        World --> ECS["SparseSet ECS (auto changed_tick)"]
+        World --> ECS["bevy_ecs 0.20.1 (vendored minimal)"]
+        App --> Play["PlaySession (Rhai GameMode / GameInstance / Input)"]
+        Play --> UI["ECS-UI (Taffy / Cosmic-Text / UiStack)"]
+        UI --> RenderGraph
         ECS --> Foundation["Foundation (glam math / log / binary)"]
     end
 ```
@@ -52,10 +55,10 @@ flowchart LR
 
 项目采用类 Unity 目录布局，彻底移除旧单文件 `project.falx`（v1/v2）：
 
-- `project.toml`：工程元信息、入口场景 `entry_scene` UID 与可选默认环境 UID。
+- `project.toml`：工程元信息、入口场景 `entry_scene` UID、可选默认环境 UID，以及可选编辑器默认打开场景 `editor_startup_scene` 与全局默认 `default_game_mode` / `default_ui` / `default_font`。
 - `settings/render.toml`：阴影分辨率、项目级后处理及多 `.fpak` 分包规则 `pak_groups`。
-- `scripts/`：根目录脚本占位目录，扫描与打包默认忽略。
-- `assets/`：工程自由目录树。原生 TOML 资产（`.scene.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`）直接内嵌 `uid`，不生成 `.meta`；外部原始资源（`.png`、`.jpg`、`.hdr`、`.glb`、`.gltf`）使用 `source + .meta` 伴生文件。
+- `scripts/`：根目录集中式 `GameMode` 脚本目录（`scripts/**/*.rhai` + 伴生 `.meta`），统一纳入资产注册、热重载、Cook（`FLXSCR01`）与多端打包。
+- `assets/`：工程自由目录树。原生 TOML 资产（`.scene.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`、`.ui.toml`）直接内嵌 `uid`，不生成 `.meta`；外部原始资源（`.png`、`.jpg`、`.hdr`、`.glb`、`.gltf`、`.ttf`、`.otf`）使用 `source + .meta` 伴生文件。
 - `.falx/`：完全可丢弃重建的派生目录，纳入 `.gitignore` 且不参与 `authoring_hashes()` 脏追踪与源码 ZIP 打包。已彻底移除旧 `.falx/manifest.json`，仅保留：
   - `registry.json`：后端启动时由磁盘流式扫描生成的资产注册表（不将超大工程全量读入内存，无 256 MiB 上限）。
   - `cache/<platform>/<uid>.fcook` 与 `cache/<platform>/index.json`：按平台与 `AssetUid` 命中的磁盘级 Cooked 缓存与哈希校验索引（`<platform>` 为 `web` / `pc` / `android`）。
@@ -113,9 +116,9 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 
 ## 组件化场景、双桶增量同步与间接句柄热更新
 
-`engine/runtime/ecs/ecs.rs` 在 `SparseSet<T>` 内置单调 `changed_tick` 与移除追踪：所有 `insert`、`get_mut` 与 `remove` 自动记录变更，业务代码无需手动维护脏标记。
+`engine/runtime/ecs/ecs.rs` 封装内联最小化 `bevy_ecs 0.20.1` 提供组件存储、层次关系（`ChildOf`/`Children`）、系统资源与变更追踪；旧手写 `SparseSet` 实现完整归档于 `engine/runtime/ecs_deprecated/ecs.rs` 供后续清理前兼容测试。
 
-`World` 采用纯组件化实体模型（`Name`、`LocalTransform`、`WorldTransform`、`Parent`/`Children`、`Visibility`、`MeshRenderer`、`Light`、`Camera`、`Environment`、`TransformAnimator`），每帧依次运行 TRS 节点动画与层级矩阵传播，随后向 `RenderScene` 提取严格的**两类增量桶**：
+`World` 采用纯组件化实体模型（`Name`、`LocalTransform`、`WorldTransform`、`ChildOf`/`Children`、`Visibility`、`MeshRenderer`、`Light`、`Camera`、`Environment`、`TransformAnimator`，以及 Play 模式下同世界共存的 ECS-UI 与 `GameplayTag`/`GameplayProps` 组件），每帧依次运行 TRS 节点动画与层级矩阵传播，随后向 `RenderScene` 提取严格的**两类增量桶**：
 
 1. **`Transform` 桶**：仅同步 `WorldTransform` 发生变化的实体矩阵（高频路径，覆盖动画与层级拖动）。
 2. **`RenderState` 桶**：粗粒度同步渲染组件增删、可见性、材质槽绑定、光源与环境参数变化。
@@ -216,5 +219,5 @@ TAA 在场景线性 HDR 空间中完成。启用新路径时，渲染器将前�
 - **纯 Web 单工程编辑器**：基于 Vite + React 19 + TypeScript + Zustand 的深炭灰可扩展工作台（`engine/editor/ui/`），已彻底移除浏览器本地目录（`showDirectoryPicker`）、本地另存、ZIP 打开、HTTP 目录打开、新建空白工程与浏览器端 Wasm 压缩 Worker；工程读写、资产导入/移动/删除、Shader 编译、模型检查器、源码 ZIP 下载与四端导出由同源后端提供，使用 `/api/*`，状态栏实时展示异步资产流式加载进度与只读态，贴图检查器明确区分「平台默认」与「显式覆写」并支持覆写后触发后端重压热更或一键恢复平台默认。底部工作台内置 **RenderGraph 可视化调试面板**（`panels/renderGraph/`，经 Wasm 线性内存直读 `FLXRG001` 快照）与 **Profiler 实时性能分析面板**（`panels/profiler/`，通过专用 Web Worker 解析 `FLXPF001` 流，支持本地内存直通、远端单连接与 `falx-web-server` 多实例中转、浏览器本机流式录制与 `File.slice()` 按需回放），场景视口右下角常驻独立性能 HUD（`panels/ViewportHud.tsx`）；默认导出包由 Cargo Feature `profiler` 在编译期彻底剔除采集与远端中转。前端仍保留 `?mock=1` `MockEngineBridge` 以便零 Wasm 毫秒级 UI 调试。 [单工程后端服务](../../../engine/tools/cli/project_server.rs) · [编辑服务](../../../engine/editor/service/editor_service.rs) · [编辑器 UI 入口](../../../engine/editor/ui/src/App.tsx) · [RenderGraph 面板](../../../engine/editor/ui/src/panels/renderGraph/RenderGraphPanel.tsx) · [实时 Profiler 与 HUD](profiler.md)
 - **贴图编辑器**优先读取场景 `AssetStore` 中的 Web 贴图；当场景 Web 贴图上传 WebGPU 后已释放 CPU 像素时，按需拉取单张 `.fcook` 并暂存于有界工作缓冲 `TEXTURE_VARIANTS`（切换工程/重新扫描/保存 `.meta` 时清空），使切换 Mip、通道或缩放均在浏览器内完成而无需重复下载。尚未加载时，预览和场景按平台与 UID 共用一次 `/.falx/cache/<platform>/<uid>.fcook` 请求；PC 和 Android 的预览同样使用该独立工作缓冲，不替换场景贴图。保存贴图 `.meta` 后，客户端清除该 UID 的旧预览并与场景共用更新后的 Web 资源。资源浏览器通过共享单实例 `IntersectionObserver` 仅为可见卡片按需获取缩略图。 [请求队列](../../../engine/editor/ui/src/core/projectStorage.ts) · [Wasm 预览](../../../engine/editor/web/editor_web.rs) · [贴图视图](../../../engine/editor/ui/src/panels/TextureEditorView.tsx)
 - **Web 播放器与独立发布服务**：发布包内含可独立启动的 `falx-web-server`（`PakSliceVfs`）与浏览器 WebGPU 播放器。播放器读取 `boot.json` 与 `shaders.fshader` 后，经 `CacheDirectoryMount<HttpFileSystem>` + `AsyncAssetStreamer` 按 `AssetUid` 异步拉取 `/.falx/cache/web/<uid>.fcook`（服务端直接从 `*.fpak` v3 切片返回），实现与编辑器一致的零原图、零 `.fpak` 全量下载渐进渲染。 [独立 Web 发布服务](../../../engine/launchers/web-server/web_server.rs) · [浏览器运行时](../../../engine/runtime/application/browser.rs)
-- **Windows DX12 / PC Vulkan 播放器**：Win32 窗口 + Game/Render/RHI 三线程与独立后台 `AssetIO` 流式线程，内嵌离线 SM6 DXIL / SPIR-V `shaders.fshader`，首帧仅同步解码入口场景即激活渲染，后台从同目录多 `.fpak` v3 异步流式解码并热投递其余资产，并支持 `--verify-gpu` 与 `--verify-offscreen` 收敛后硬件回归验证。 [原生启动器](../../../engine/launchers/native/native_launcher.rs)
-- **Android ARM64 Vulkan 播放器**：`NativeActivity` + Game/Render 与后台 `AssetIO` 线程，从 APK `assets/paks.json` 与非压缩 16 KiB 对齐 `.fpak` v3 异步流式加载 ASTC 资源，使用内嵌离线 SPIR-V `shaders.fshader` 渲染。 [Android 启动器](../../../engine/launchers/android/android_launcher.rs)
+- **Windows DX12 / PC Vulkan 播放器**：Win32 窗口 + Game/Render/RHI 三线程与独立后台 `AssetIO` 流式线程，内嵌离线 SM6 DXIL / SPIR-V `shaders.fshader`，读取 `boot.json`（兼容 `paks.json`）后首帧同步解码入口场景并在 Play 模式下激活渲染（含单通道 2D UI 叠加），后台从同目录多 `.fpak` v3 异步流式解码其余资产与运行时 `load_scene` 目标场景，支持 `--verify-gpu` 与 `--verify-offscreen` 硬件回归验证。 [原生启动器](../../../engine/launchers/native/native_launcher.rs) · [Gameplay 与 ECS-UI](gameplay-and-ui.md)
+- **Android ARM64 Vulkan 播放器**：`NativeActivity` + Game/Render 与后台 `AssetIO` 线程，从 APK `assets/boot.json`（兼容 `assets/paks.json`）与非压缩 16 KiB 对齐 `.fpak` v3 异步流式加载 ASTC、UI 与脚本资源，在 Play 模式下转发触控/按键并使用内嵌离线 SPIR-V `shaders.fshader` 渲染 3D 与 2D UI。 [Android 启动器](../../../engine/launchers/android/android_launcher.rs)
