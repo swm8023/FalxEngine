@@ -87,8 +87,8 @@ impl WgpuDevice {
     /// The returned identifier is valid only while this device is alive.
     #[cfg(all(windows, feature = "native-editor"))]
     pub(crate) fn capture_device(&self) -> Option<*mut std::ffi::c_void> {
-        use windows_core::Interface;
         use ash::vk::Handle;
+        use windows::core::Interface;
         // SAFETY: the HAL objects remain owned by this device. The Vulkan
         // loader defines the first word of a dispatchable handle as its table.
         unsafe {
@@ -105,7 +105,7 @@ impl WgpuDevice {
     fn vulkan_instance() -> wgpu::Instance {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::VULKAN;
-        #[cfg(all(windows,feature="native-editor"))]
+        #[cfg(all(windows, feature = "native-editor"))]
         desc.flags.insert(wgpu::InstanceFlags::DEBUG);
         wgpu::Instance::new(desc)
     }
@@ -146,7 +146,10 @@ impl WgpuDevice {
     #[cfg(windows)]
     /// # Safety
     /// As for dx12, the caller owns the native window through surface teardown.
-    pub async unsafe fn dx12_with_capture(surface: Option<wgpu::SurfaceTargetUnsafe>, capturing: bool) -> Result<Self> {
+    pub async unsafe fn dx12_with_capture(
+        surface: Option<wgpu::SurfaceTargetUnsafe>,
+        capturing: bool,
+    ) -> Result<Self> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::DX12;
         // RenderDoc owns the DXGI debug interface and can return a dummy
@@ -156,9 +159,10 @@ impl WgpuDevice {
             desc.flags.insert(wgpu::InstanceFlags::DEBUG);
         }
         desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromHwnd;
-        // DX12 accepts only build-time DXIL through this device.
-        desc.backend_options.dx12.force_shader_model =
-            unsafe { wgpu::ForceShaderModelToken::with_shader_model(wgpu::DxcShaderModel::V6_0) };
+        // wgpu compiles its own indirect-call validation shaders at device creation.
+        // Let system FXC target SM5.1 for those, even when DXC is on PATH.
+        // Falx shaders bypass this compiler and still require SM6 DXIL.
+        desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
         let instance = wgpu::Instance::new(desc);
         // The native host owns the window until the RHI thread has stopped.
         let surface = surface
@@ -179,11 +183,68 @@ impl WgpuDevice {
         Self::open(instance, Some(surface), wgpu::Backend::BrowserWebGpu).await
     }
 
+    #[cfg(windows)]
+    fn supports_dxil(device: &wgpu::Device) -> bool {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D_SHADER_MODEL_6_0, D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL,
+        };
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_0,
+        };
+        // SAFETY: The HAL guard keeps the device alive. The query only writes
+        // the matching feature data structure and does not change device state.
+        unsafe {
+            let Some(dx) = device.as_hal::<wgpu::hal::api::Dx12>() else {
+                return false;
+            };
+            dx.raw_device()
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL,
+                    std::ptr::from_mut(&mut model).cast(),
+                    size_of_val(&model) as u32,
+                )
+                .is_ok()
+                && model.HighestShaderModel == D3D_SHADER_MODEL_6_0
+        }
+    }
+
     async fn open(
         instance: wgpu::Instance,
         surface: Option<wgpu::Surface<'static>>,
         backend: wgpu::Backend,
     ) -> Result<Self> {
+        #[cfg(windows)]
+        if backend == wgpu::Backend::Dx12 {
+            // With FXC, wgpu also exposes SM5.1-only adapters. Preserve the
+            // default adapter order and skip those before loading any DXIL.
+            let mut first_error = None;
+            for adapter in instance.enumerate_adapters(wgpu::Backends::DX12).await {
+                if surface
+                    .as_ref()
+                    .is_some_and(|s| !adapter.is_surface_supported(s))
+                {
+                    continue;
+                }
+                // An older adapter may fail the device limits before we can
+                // query its shader model. Do not hide failures behind WARP.
+                if first_error.is_some() && adapter.get_info().device_type == wgpu::DeviceType::Cpu
+                {
+                    continue;
+                }
+                let (device, queue) = match Self::request_device(&adapter, backend).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                        continue;
+                    }
+                };
+                if Self::supports_dxil(&device) {
+                    return Self::from_device(adapter, device, queue, surface);
+                }
+            }
+            return Err(first_error
+                .unwrap_or_else(|| error("DirectX 12 需要支持 Shader Model 6.0 的显卡和驱动")));
+        }
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 compatible_surface: surface.as_ref(),
@@ -196,6 +257,14 @@ impl WgpuDevice {
             })
             .await
             .map_err(|e| error(format!("{backend:?} adapter: {e}")))?;
+        let (device, queue) = Self::request_device(&adapter, backend).await?;
+        Self::from_device(adapter, device, queue, surface)
+    }
+
+    async fn request_device(
+        adapter: &wgpu::Adapter,
+        backend: wgpu::Backend,
+    ) -> Result<(wgpu::Device, wgpu::Queue)> {
         let info = adapter.get_info();
         ensure(info.backend == backend, "unexpected graphics backend")?;
         let adapter_features = adapter.features();
@@ -215,9 +284,7 @@ impl WgpuDevice {
             required_features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
         }
         #[cfg(feature = "profiler")]
-        let timestamp_query = adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY);
-        #[cfg(feature = "profiler")]
-        if timestamp_query {
+        if adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY) {
             required_features |= wgpu::Features::TIMESTAMP_QUERY;
         }
         // Five color attachments (`SceneColor` + 4x32-bit GBuffer) use 20-24 B/px physically,
@@ -231,7 +298,7 @@ impl WgpuDevice {
         {
             required_limits.max_color_attachment_bytes_per_sample = 40;
         }
-        let (device, queue) = adapter
+        adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Falx device"),
                 required_features,
@@ -246,7 +313,18 @@ impl WgpuDevice {
                 ..Default::default()
             })
             .await
-            .map_err(error)?;
+            .map_err(|e| error(format!("{backend:?} ({}): {e}", info.name)))
+    }
+
+    fn from_device(
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        surface: Option<wgpu::Surface<'static>>,
+    ) -> Result<Self> {
+        let info = adapter.get_info();
+        #[cfg(feature = "profiler")]
+        let timestamp_query = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let timeline = gpu_device::Timeline::default();
         let failure = Arc::new(Mutex::new(None));
         let failure_on_error = Arc::clone(&failure);
@@ -315,7 +393,7 @@ impl WgpuDevice {
             #[cfg(feature = "profiler")]
             gpu_profiler,
             #[cfg(all(windows, feature = "pc-vulkan"))]
-            backend,
+            backend: info.backend,
         })
     }
 

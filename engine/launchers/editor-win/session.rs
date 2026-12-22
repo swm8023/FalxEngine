@@ -208,3 +208,35 @@ fn execute(call: Call, project: &Project, opened: &mut bool) -> Result<Vec<u8>, 
     };
     Ok(rt::with(|s| packet(value, &s.output)))
 }
+
+#[test]
+#[ignore = "requires Windows with a DX12 Shader Model 6.0 adapter"]
+fn dx12_starts_without_dxc() {
+    // Run in a fresh process so a developer tool on PATH cannot supply DXC.
+    const CHILD: &str = "FALX_TEST_DX12_NO_DXC";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                std::thread::current().name().unwrap(),
+            ])
+            .env(CHILD, "1")
+            .env_remove("PATH")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    // SAFETY: No surface handles are passed for this headless device.
+    let device = pollster::block_on(unsafe { WgpuDevice::dx12(None) }).unwrap();
+    device.check().unwrap();
+    assert!(
+        unsafe {
+            windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!(
+                "dxcompiler.dll"
+            ))
+        }
+        .is_err()
+    );
+}

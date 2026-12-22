@@ -8,9 +8,9 @@ license.workspace = true
 path = "lib.rs"
 
 [features]
-native-editor = ["pc-vulkan", "profiler", "dep:ash", "dep:windows-core"]
+native-editor = ["pc-vulkan", "profiler", "dep:ash"]
 profiler = []
-wgpu-backend = ["dep:wgpu", "dep:wasm-bindgen-futures", "web-sys/HtmlCanvasElement"]
+wgpu-backend = ["dep:wgpu", "dep:windows", "dep:wasm-bindgen-futures", "web-sys/HtmlCanvasElement"]
 pc-vulkan = ["wgpu-backend", "wgpu/vulkan"]
 
 [dependencies]
@@ -26,7 +26,7 @@ env_logger = { version = "0.11", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 ash = { version = "0.38", default-features = false, optional = true }
-windows-core = { version = "0.62", optional = true }
+windows = { version = "0.62", optional = true, features = ["Win32_Graphics_Direct3D12"] }
 wgpu = { workspace = true, optional = true, features = ["std", "dx12"] }
 
 [target.'cfg(target_os = "android")'.dependencies]

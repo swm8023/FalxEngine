@@ -516,7 +516,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "wgpu",
- "windows-core",
+ "windows",
 ]
 
 [[package]]
