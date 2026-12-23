@@ -136,6 +136,8 @@ export type EditorInputEvent =
   | { type: "pointer_down"; button: "left" | "right" | "middle"; x: number; y: number }
   | { type: "pointer_up"; button: "left" | "right" | "middle"; x: number; y: number }
   | { type: "pointer_leave" }
+  | { type: "touch_start" | "touch_move" | "touch_end"; id: number; x: number; y: number }
+  | { type: "touch_cancel"; id: number }
   | { type: "wheel"; dx: number; dy: number }
   | { type: "focus_lost" };
 

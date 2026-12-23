@@ -442,6 +442,7 @@ fn render_loop(
     let mut window_ready = false;
     let mut stopped = false;
     let mut surface: Option<Surface> = None;
+    let mut dpi = 1.0;
     while !stopped {
         let timeout = (resumed && window_ready).then_some(FRAME_TIME);
         app.poll_events(timeout, |event| {
@@ -450,8 +451,10 @@ fn render_loop(
                     MainEvent::InitWindow { .. } => {
                         surface = None;
                         window_ready = true;
+                        dpi = android_dpi(app, workers);
                     }
                     MainEvent::TerminateWindow { .. } => {
+                        workers.push_input(InputEvent::FocusLost);
                         workers.set_size([0, 0]);
                         window_ready = false;
                         surface = None;
@@ -461,16 +464,19 @@ fn render_loop(
                         log::info!(target: "falx::launcher", "Android Activity resumed");
                     }
                     MainEvent::Pause | MainEvent::Stop => {
+                        workers.push_input(InputEvent::FocusLost);
                         resumed = false;
                         workers.set_size([0, 0]);
                         surface = None;
                         log::info!(target: "falx::launcher", "Android Activity paused");
                     }
                     MainEvent::Destroy => stopped = true,
+                    MainEvent::LostFocus => workers.push_input(InputEvent::FocusLost),
+                    MainEvent::ConfigChanged { .. } => dpi = android_dpi(app, workers),
                     MainEvent::InputAvailable => {
                         if let Ok(mut input) = app.input_events_iter() {
                             while input.next(|ev| {
-                                forward_android_input(ev, workers);
+                                forward_android_input(ev, workers, dpi);
                                 InputStatus::Handled
                             }) {}
                         }
@@ -558,17 +564,38 @@ fn map_android_keycode(code: Keycode) -> Option<KeyCode> {
     }
 }
 
-fn forward_android_input(ev: &AndroidInputEvent<'_>, workers: &Workers) {
+fn android_dpi(app: &AndroidApp, workers: &Workers) -> f32 {
+    let dpi = (app.config().density().unwrap_or(160) as f32 / 160.0).clamp(0.5, 4.0);
+    if let Some(window) = app.native_window() {
+        workers.push_input(InputEvent::ViewportResize {
+            width: window.width() as f32 / dpi,
+            height: window.height() as f32 / dpi,
+            dpi_scale: dpi,
+        });
+    }
+    dpi
+}
+
+fn forward_android_input(ev: &AndroidInputEvent<'_>, workers: &Workers, dpi: f32) {
     match ev {
         AndroidInputEvent::MotionEvent(motion) => {
-            if let Some(ptr) = motion.pointers().next() {
+            let action = motion.action();
+            for (index, ptr) in motion.pointers().enumerate() {
                 let id = ptr.pointer_id().max(0) as u64;
-                let x = ptr.x();
-                let y = ptr.y();
-                match motion.action() {
-                    MotionAction::Down => workers.push_input(InputEvent::TouchStart { id, x, y }),
+                let x = ptr.x() / dpi;
+                let y = ptr.y() / dpi;
+                match action {
+                    // Move and cancel describe the entire gesture. Down/up identify one pointer.
                     MotionAction::Move => workers.push_input(InputEvent::TouchMove { id, x, y }),
-                    MotionAction::Up | MotionAction::Cancel => {
+                    MotionAction::Cancel => workers.push_input(InputEvent::TouchCancel { id }),
+                    MotionAction::Down | MotionAction::PointerDown
+                        if index == motion.pointer_index() =>
+                    {
+                        workers.push_input(InputEvent::TouchStart { id, x, y })
+                    }
+                    MotionAction::Up | MotionAction::PointerUp
+                        if index == motion.pointer_index() =>
+                    {
                         workers.push_input(InputEvent::TouchEnd { id, x, y })
                     }
                     _ => {}

@@ -2,6 +2,7 @@
 //! Falx's unified `bevy_ecs::World`.
 
 use crate::ecs::Entity;
+use crate::fileloader::cooked::UiVal;
 use crate::fileloader::uid::AssetUid;
 use crate::foundation::{CameraPose, Error, Result, Transform};
 use crate::gameplay::components::{GameplayProps, GameplayTags, GameplayValue};
@@ -9,9 +10,9 @@ use crate::gameplay::session::{DeferredGameplayCmd, GameplayContext, GameplayHos
 use crate::input::{InputState, KeyCode, MouseButton};
 use crate::scene::{Camera, Light, LocalTransform, Name, TransformAnimator, Visibility};
 use crate::ui::{
-    UiBackgroundColor, UiCheckbox, UiDropdown, UiEvent, UiIdIndex, UiImage, UiModal,
-    UiProgressBar, UiRadioGroup, UiScrollPosition, UiSlider, UiText, UiTextInput, UiToggle,
-    UiVisible,
+    UiBackgroundColor, UiCheckbox, UiComputedNode, UiDropdown, UiEvent, UiIdIndex, UiImage,
+    UiModal, UiNode, UiProgressBar, UiRadioGroup, UiScrollPosition, UiSlider, UiText, UiTextInput,
+    UiToggle, UiVisible,
 };
 use rhai::{AST, Array, CallFnOptions, Dynamic, Engine, EvalAltResult, INT, Map, Scope};
 use std::cell::Cell;
@@ -623,6 +624,35 @@ fn find_ui_entity(ctx: &GameplayContext<'_>, id: &str) -> Option<Entity> {
 }
 
 fn register_ui_api(engine: &mut Engine) {
+    engine.register_fn("get_rect", |_: &mut UiApi, id: &str| -> Array {
+        with_ctx(|ctx| {
+            find_ui_entity(ctx, id)
+                .and_then(|e| ctx.world.ecs.get::<UiComputedNode>(e))
+                .filter(|node| node.visible)
+                .map(|node| node.rect().map(|v| Dynamic::from(f64::from(v))).to_vec())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+    });
+
+    engine.register_fn(
+        "set_offset",
+        |_: &mut UiApi, id: &str, x: Dynamic, y: Dynamic| {
+            let (x, y) = (dyn_to_f32(x), dyn_to_f32(y));
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            let _ = with_ctx(|ctx| {
+                if let Some(e) = find_ui_entity(ctx, id)
+                    && let Some(mut node) = ctx.world.ecs.get_mut::<UiNode>(e)
+                {
+                    node.left = UiVal::Px(x);
+                    node.top = UiVal::Px(y);
+                }
+            });
+        },
+    );
+
     engine.register_fn("mount", |_: &mut UiApi, target: &str| {
         let _ = with_ctx(|ctx| {
             ctx.deferred
@@ -899,6 +929,35 @@ fn register_ui_api(engine: &mut Engine) {
 }
 
 fn register_input_api(engine: &mut Engine) {
+    engine.register_fn("touch_enabled", |_: &mut InputApi| -> bool {
+        with_ctx(|ctx| {
+            ctx.world
+                .ecs
+                .get_resource::<InputState>()
+                .is_some_and(|i| i.touch_enabled)
+        })
+        .unwrap_or(false)
+    });
+    engine.register_fn("touches", |_: &mut InputApi| -> Array {
+        with_ctx(|ctx| {
+            let Some(input) = ctx.world.ecs.get_resource::<InputState>() else {
+                return Array::new();
+            };
+            input
+                .touches
+                .iter()
+                .map(|touch| {
+                    let mut point = Map::new();
+                    point.insert("id".into(), Dynamic::from(touch.id as INT));
+                    point.insert("start".into(), Dynamic::from(vec2_to_array(touch.start)));
+                    point.insert("pos".into(), Dynamic::from(vec2_to_array(touch.pos)));
+                    Dynamic::from(point)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    });
+
     engine.register_fn("key_down", |_: &mut InputApi, key: &str| -> bool {
         let Some(code) = KeyCode::parse(key) else {
             return false;

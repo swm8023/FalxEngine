@@ -4,6 +4,7 @@ use falx_build::{
     registry::AssetRegistry,
     store::WorkspaceStore,
 };
+use falx_runtime::fileloader::shader::{ShaderArtifact, ShaderLibrary, Stage};
 use std::{
     collections::BTreeMap,
     env,
@@ -23,6 +24,7 @@ struct Sdk {
     android_jar: PathBuf,
     tools: PathBuf,
     clang: PathBuf,
+    spirv_opt: PathBuf,
 }
 
 impl Sdk {
@@ -64,13 +66,13 @@ impl Sdk {
                 .join("bin")
                 .join(executable("clang"))
         };
-        let clang = if let Some(path) = env::var_os("ANDROID_NDK_HOME") {
-            clang_path(&PathBuf::from(path))
+        let ndk = if let Some(path) = env::var_os("ANDROID_NDK_HOME") {
+            PathBuf::from(path)
         } else {
-            let ndk = newest_matching(&sdk.join("ndk"), |path| clang_path(path).is_file())
-                .ok_or("Android NDK not found. Install it in the SDK or set ANDROID_NDK_HOME")?;
-            clang_path(&ndk)
+            newest_matching(&sdk.join("ndk"), |path| clang_path(path).is_file())
+                .ok_or("Android NDK not found. Install it in the SDK or set ANDROID_NDK_HOME")?
         };
+        let clang = clang_path(&ndk);
         if !clang.is_file() {
             return Err(format!("Android NDK linker missing: {}", clang.display()).into());
         }
@@ -78,7 +80,56 @@ impl Sdk {
             android_jar,
             tools,
             clang,
+            spirv_opt: ndk
+                .join("shader-tools")
+                .join(host)
+                .join(executable("spirv-opt")),
         })
+    }
+
+    // Mali-G710 can crash inside vkCreateGraphicsPipelines on the unoptimized
+    // Naga lit fragment modules. Optimize offline, retaining the reflected layout.
+    fn optimize_lit(&self, dir: &Path, library: &mut ShaderLibrary) -> Result<()> {
+        if !self.spirv_opt.is_file() {
+            eprintln!("NDK spirv-opt unavailable, using unoptimized Android shaders");
+            return Ok(());
+        }
+        let file = dir.join("lit.spv");
+        for variant in &mut library.variants {
+            if variant.shader != project_assets::LIT {
+                continue;
+            }
+            for stage in &mut variant.stages {
+                if let (Stage::Fragment, ShaderArtifact::Spirv(words)) =
+                    (stage.kind, &mut stage.artifact)
+                {
+                    fs::write(
+                        &file,
+                        words
+                            .iter()
+                            .flat_map(|w| w.to_le_bytes())
+                            .collect::<Vec<_>>(),
+                    )?;
+                    command(
+                        "optimizing Android lit shader",
+                        Command::new(&self.spirv_opt)
+                            .arg("-O")
+                            .arg(&file)
+                            .arg("-o")
+                            .arg(&file),
+                    )?;
+                    let bytes = fs::read(&file)?;
+                    if !bytes.starts_with(&0x07230203_u32.to_le_bytes()) || bytes.len() % 4 != 0 {
+                        return Err("invalid spirv-opt output".into());
+                    }
+                    *words = bytes
+                        .chunks_exact(4)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                        .collect();
+                }
+            }
+        }
+        Ok(())
     }
 
     fn build_player(&self, root: &Path, shaders: &Path, enable_profiler: bool) -> Result<PathBuf> {
@@ -287,7 +338,7 @@ pub fn bundle_from_store(
     let sdk = Sdk::find()?;
     let shaders = stage.join("spirv");
     fs::create_dir_all(&shaders)?;
-    let (paks, shader_library) = project_assets::build_paks_from_store(
+    let (paks, mut shader_library) = project_assets::build_paks_from_store(
         root,
         store,
         manifest_info,
@@ -295,6 +346,7 @@ pub fn bundle_from_store(
         registry,
         Target::Android,
     )?;
+    sdk.optimize_lit(&shaders, &mut shader_library)?;
     fs::write(shaders.join("shaders.fshader"), shader_library.encode()?)?;
     let library = sdk.build_player(root, &shaders, opts.profiler)?;
     let manifest_file = stage.join("AndroidManifest.xml");

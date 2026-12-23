@@ -1,0 +1,25 @@
+uid = "a5ca53b3-0683-497a-bf3c-68c920889ee1"
+name = "Office Baked"
+source = "office.wesl"
+
+[properties.base_color]
+type = "color"
+default = [1.0, 1.0, 1.0, 1.0]
+binding = "materials.base_color"
+
+[properties.base_color_texture]
+type = "texture2d"
+binding = "base_color_texture"
+
+[variants.USE_ALPHA_MASK]
+source = "material"
+values = [false, true]
+default = false
+
+[passes.forward]
+role = "forward_opaque"
+vertex = "vs"
+fragment = "fs"
+variants = ["USE_ALPHA_MASK"]
+cull = "back"
+depth_write = true

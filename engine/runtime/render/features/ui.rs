@@ -44,7 +44,13 @@ impl UiRenderCache {
         device: &dyn gpu::Device,
         draw_list: &UiDrawList,
     ) -> Result<()> {
-        let needs_full = self.synced_atlas_generation == 0
+        // Each glyph upload advances the generation once. A skipped frame can drain
+        // deltas before the GPU sees them, so recover from the current page snapshot.
+        let missing = draw_list
+            .atlas_generation
+            .saturating_sub(self.synced_atlas_generation);
+        let needs_full = missing > draw_list.atlas_uploads.len() as u64
+            || self.synced_atlas_generation == 0
             || self.synced_atlas_generation > draw_list.atlas_generation
             || (self.glyph_pages.is_empty() && !draw_list.atlas_full_pages.is_empty());
 
@@ -176,6 +182,43 @@ fn blit_upload(page: &mut GlyphGpuPage, u: &GlyphAtlasUpload) {
         let dst = (((u.y + row) * page.width + u.x) * 4) as usize;
         page.pixels[dst..dst + row_bytes].copy_from_slice(&u.rgba[src..src + row_bytes]);
     }
+}
+
+#[test]
+fn glyph_atlas_recovers_when_the_first_frame_of_a_new_label_was_skipped() {
+    use crate::render::graph::tests::FakeDevice;
+    use crate::ui::TextShaperAndAtlas;
+
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = UiRenderCache::default();
+    let mut text = TextShaperAndAtlas::new(256);
+    let mut frame = |label: &str| {
+        text.shape_and_rasterize(
+            label,
+            None,
+            16.0,
+            None,
+            [1.0; 4],
+            false,
+            Default::default(),
+            120.0,
+            None,
+            1.0,
+        );
+        UiDrawList {
+            atlas_generation: text.atlas_generation(),
+            atlas_uploads: text.drain_uploads(),
+            atlas_full_pages: text.full_page_uploads(),
+            ..Default::default()
+        }
+    };
+    cache.sync_glyph_atlas(&device, &frame("01")).unwrap();
+    let skipped = frame("02");
+    assert!(!skipped.atlas_uploads.is_empty());
+    let next = frame("02");
+    assert!(next.atlas_uploads.is_empty());
+    cache.sync_glyph_atlas(&device, &next).unwrap();
+    assert!(cache.glyph_pages[0].pixels == next.atlas_full_pages[0].rgba);
 }
 
 fn pack_ui_quad(q: &UiQuadCmd, out: &mut Vec<u8>) {

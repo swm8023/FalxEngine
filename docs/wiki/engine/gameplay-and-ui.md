@@ -38,6 +38,33 @@ ECS-UI 全部组件作为普通 `bevy_ecs` 组件直接挂在活动 `World` 中�
   4. `Gameplay`：在 `max_operations`（默认 `200_000` 步/回调）沙箱限额内回调 `on_start` / `on_ui_event` / `on_update`，通过 `ctx.world`、`ctx.ui`、`ctx.input`、`ctx.game` 安全读写 ECS 实体（含 `GameplayTag`、`GameplayProps`、TRS、显隐、灯光与相机）与 UI 控件，脚本异常或死循环自动转入 `PlayStatus::Faulted` 冻结玩法而不崩溃宿主。
   5. `UiLayout + Extract`：吸收 Gameplay 对 UI 树的修改并提取最终 `UiRenderPassData` 交由渲染线程消费。
 
+## 触控与大学书房漫游
+
+[Rhai 接口](../../../engine/runtime/gameplay/rhai_host.rs)中的 `ctx.input.touch_enabled()` 在 Android、浏览器主指针为粗指针或收到过触摸时返回真。`ctx.input.touches()` 按按下顺序返回仍在接触屏幕的点。每个点含稳定的 `id`、按下位置 `start` 和当前位置 `pos`，位置为视口逻辑像素坐标 `[x, y]`。抬起或取消只移除对应触点，失焦清空所有触点。普通 UI 控件沿用主触点模拟的鼠标事件。
+
+`ctx.ui.get_rect(id)` 返回预布局后的 `[x, y, width, height]`，与触点坐标同单位。节点不可见或不存在时返回空数组。`ctx.ui.set_offset(id, x, y)` 设置逻辑像素单位的 `left` 和 `top`，本帧的第二次布局会应用修改。摇杆可以根据触点的按下位置确定归属，再根据当前位置计算方向和偏移。
+
+大学书房示例的[漫游脚本](../../../examples/college-office/scripts/roam.rhai)和[界面](../../../examples/college-office/assets/ui/roam.ui.toml)随仓库提供。场景模型、贴图和生成的场景文件保留在本地。[导入脚本](../../../engine/tools/ue_import_office.py)与[电影机位脚本](../../../engine/tools/ue_office_cinematic.py)重建场景时会在这两项资源存在时写入绑定。已有的 `examples/college-office/assets/scenes/main.scene.toml` 可在首个 `[[entities]]` 前加入以下配置。
+
+```toml
+[gameplay]
+game_mode = "887d3d2a-4347-5954-8e18-916bf9cce0c3"
+initial_ui = "cb29f87f-778f-5db3-926b-d1d079a70741"
+```
+
+进入 Play 后，左摇杆移动，右摇杆环视，两个触点可以独立拖动和松开。PC 用 WASD 平移，按住右键拖动环视，Q 下降、E 上升，Shift 加速，H 切换界面。顶部箭头或数字键 1–6 切换机位，复位按钮或 Home 回到启动时的场景相机。移动会从当前机位开始，脚本限制室内活动范围和俯仰角，未检测家具碰撞。[集成测试](../../../engine/tools/resource-build/tests/college_roam.rs)使用示例的实际脚本和界面，无需导入场景美术资源。
+
+### 导出书房的移动版
+
+对已烘焙光照的书房，运行[移动版生成脚本](../../../engine/tools/ue_office_mobile.py)创建独立目录，再用当前版本的 CLI 导出。生成脚本要求目标目录尚不存在。项目副本沿用相同的漫游脚本、界面、模型和贴图，通过[移动版材质](../../../examples/college-office/mobile/office.wesl)采样烘焙光照和环境探针，省去实时阴影、平面反射和玻璃折射。副本为 Android 选择 RGBA8 纹理，光照贴图最长边限制为 2048，其他贴图为 1024，原项目的平台设置保持不变。
+
+```powershell
+python engine/tools/ue_office_mobile.py --output build/college-office-mobile
+cargo run --locked --release -p falx-cli -- export --platform android --project build/college-office-mobile --output dist/college-roam.apk
+```
+
+[Android 导出器](../../../engine/tools/cli/android_build.rs)使用所选 NDK 的 `shader-tools` 中的 `spirv-opt` 离线优化内置 Lit 片元着色器。NDK 缺少该工具时会警告并沿用未优化模块，Mali-G710 可能在创建前向渲染管线时崩溃。
+
 ## 四端统一 `boot.json` 与双编辑器 PIE
 
 - **统一导出与启动清单**：`falx-cli export` 面向 Web、Windows DX12、Windows PC Vulkan 与 Android ARM64 Vulkan APK 均打包完整多场景/脚本/UI/字体依赖闭包，并同步产出 `boot.json`（保留旧 `paks.json` / `assets/paks.json` 兼容）。四端启动器（[browser.rs](../../../engine/runtime/application/browser.rs)、[native_launcher.rs](../../../engine/launchers/native/native_launcher.rs)、[android_launcher.rs](../../../engine/launchers/android/android_launcher.rs)）均从 `boot.json` 的 `entry_scene` 直接进入 Play Mode，转发输入、渲染 `frame.ui_passes`，并在运行时按需异步流式加载 `load_scene` 目标场景。

@@ -260,6 +260,85 @@ mod tests {
     }
 
     #[test]
+    fn rhai_tracks_both_contacts_and_positions_ui_in_logical_pixels() {
+        let mut app = Application::default();
+        let script_uid = AssetUid::deterministic("test", "/scripts/touch.rhai");
+        let ui_uid = AssetUid::deterministic("test", "/assets/ui/touch.ui.toml");
+        let mut layout = make_widget_ui();
+        layout.nodes[1].style.position_type = crate::fileloader::cooked::UiPositionType::Absolute;
+        app.assets.upsert_ui_layout(ui_uid, Arc::new(layout));
+        app.assets.upsert_script(script_uid, Arc::new(ScriptAsset {
+            name: "touch".into(),
+            source: r#"
+                fn on_update(ctx, dt) {
+                    let touches = ctx.input.touches();
+                    let rect = ctx.ui.get_rect("root");
+                    if touches.len() == 2 {
+                        let a = touches[0];
+                        let b = touches[1];
+                        if ctx.input.touch_enabled() && a.id == 9 && b.id == 3 {
+                            ctx.ui.set_offset("start_btn", a.pos[0] - a.start[0], rect[3] - b.pos[1]);
+                        }
+                    }
+                    ctx.game.set_state("contacts", touches.len());
+                }
+            "#.into(),
+        }));
+        let scene = make_basic_scene("Touch", Some(script_uid), Some(ui_uid));
+        app.set_dpi_scale(2.0);
+        app.start_play_session(PlayConfig::default(), None, &scene, 1600, 1200)
+            .unwrap();
+        app.push_input_event(InputEvent::TouchStart {
+            id: 9,
+            x: 10.0,
+            y: 500.0,
+        });
+        app.push_input_event(InputEvent::TouchStart {
+            id: 3,
+            x: 720.0,
+            y: 480.0,
+        });
+        app.frame(0.016).unwrap();
+        let session = app.play_session().unwrap();
+        assert!(session.is_running(), "{:?}", session.fault_message());
+        app.push_input_event(InputEvent::TouchMove {
+            id: 3,
+            x: 650.0,
+            y: 510.0,
+        });
+        app.push_input_event(InputEvent::TouchMove {
+            id: 9,
+            x: 70.0,
+            y: 440.0,
+        });
+        app.frame(0.016).unwrap();
+        let ecs = &app.worlds[&WorldId(1)].ecs;
+        let button = ecs.resource::<UiIdIndex>().get("start_btn").unwrap();
+        let rect = ecs.get::<crate::ui::UiComputedNode>(button).unwrap();
+        assert_eq!([rect.x, rect.y], [60.0, 90.0]);
+        assert_eq!(
+            ecs.resource::<crate::input::InputState>().pointer_pos,
+            [70.0, 440.0]
+        );
+        app.push_input_event(InputEvent::TouchEnd {
+            id: 9,
+            x: 70.0,
+            y: 440.0,
+        });
+        app.frame(0.016).unwrap();
+        assert_eq!(
+            app.play_session().unwrap().instance.get("contacts"),
+            Some(&GameplayValue::Int(1))
+        );
+        app.push_input_event(InputEvent::FocusLost);
+        app.frame(0.016).unwrap();
+        assert_eq!(
+            app.play_session().unwrap().instance.get("contacts"),
+            Some(&GameplayValue::Int(0))
+        );
+    }
+
+    #[test]
     fn rhai_gamemode_controls_3d_world_all_ui_widgets_and_lifecycle() {
         let mut app = Application::default();
         let clip_uid = AssetUid::deterministic("test", "/assets/anim/spin");
