@@ -1,17 +1,21 @@
-use crate::ecs::Entity;
+use crate::ecs::{Entity, Resource, bevy_ecs::entity::EntityIndex};
 use crate::fileloader::cooked::UiVal;
 use crate::fileloader::uid::AssetUid;
 use crate::foundation::{CameraPose, Transform};
 use crate::gameplay::components::{GameplayProps, GameplayTags, GameplayValue};
 use crate::gameplay::session::{DeferredGameplayCmd, GameplayContext};
 use crate::input::{InputState, KeyCode, MouseButton};
-use crate::scene::{Camera, Light, LocalTransform, Name, TransformAnimator, Visibility};
+use crate::scene::{
+    Camera, EntityHandle, Light, LocalTransform, Name, TransformAnimator, Visibility, World,
+};
 use crate::ui::{
     UiBackgroundColor, UiCheckbox, UiComputedNode, UiDropdown, UiEvent, UiIdIndex, UiImage,
     UiModal, UiNode, UiProgressBar, UiRadioGroup, UiScrollPosition, UiSlider, UiText, UiTextInput,
     UiToggle, UiVisible,
 };
 use serde_json::Value as Dynamic;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 type Array = Vec<Dynamic>;
 type Map = serde_json::Map<String, Dynamic>;
 type INT = i64;
@@ -59,15 +63,37 @@ pub(super) fn event(ev: &UiEvent) -> Map {
     m
 }
 
-fn entity_to_id(e: Entity) -> INT {
-    e.to_bits() as INT
+// Rhai's integer ABI can outlive a scene via GameInstance. Only the owning
+// world can resolve a token. Reuse a slot's entry until its generation changes.
+#[derive(Resource, Default)]
+struct ScriptEntities {
+    by_slot: HashMap<EntityIndex, INT>,
+    handles: HashMap<INT, EntityHandle>,
 }
 
-fn id_to_entity(id: INT) -> Option<Entity> {
-    if id <= 0 {
-        return None;
+fn entity_to_id(world: &mut World, e: Entity) -> INT {
+    let Some(handle) = world.entity_handle(e) else {
+        return 0;
+    };
+    let mut ids = world.ecs.get_resource_or_init::<ScriptEntities>();
+    if let Some(&id) = ids.by_slot.get(&e.index()) {
+        if ids.handles.get(&id) == Some(&handle) {
+            return id;
+        }
+        ids.handles.remove(&id);
     }
-    Entity::try_from_bits(id as u64)
+    // Never recycle a script token across worlds, even on a same-slot reload.
+    static NEXT: AtomicI64 = AtomicI64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(id > 0, "script entity IDs exhausted");
+    ids.by_slot.insert(e.index(), id);
+    ids.handles.insert(id, handle);
+    id
+}
+
+fn id_to_entity(world: &World, id: INT) -> Option<Entity> {
+    let ids = world.ecs.get_resource::<ScriptEntities>()?;
+    world.resolve_entity(*ids.handles.get(&id)?)
 }
 
 fn dyn_to_f32(v: Dynamic) -> f32 {
@@ -156,23 +182,24 @@ macro_rules! dispatch {
 gameplay_api!(dispatch);
 fn world_find_entity(ctx: &mut GameplayContext<'_>, name: &str) -> INT {
     let mut q = ctx.world.ecs.query::<(Entity, &Name)>();
-    for (e, n) in q.iter(&ctx.world.ecs) {
-        if n.0 == name {
-            return entity_to_id(e);
-        }
-    }
-    0
+    let found = q
+        .iter(&ctx.world.ecs)
+        .find(|(_, n)| n.0 == name)
+        .map(|(e, _)| e);
+    found.map_or(0, |e| entity_to_id(ctx.world, e))
 }
 
 fn world_find_by_tag(ctx: &mut GameplayContext<'_>, tag: &str) -> Array {
-    let mut out = Array::new();
     let mut q = ctx.world.ecs.query::<(Entity, &GameplayTags)>();
-    for (e, tags) in q.iter(&ctx.world.ecs) {
-        if tags.has(tag) {
-            out.push(Dynamic::from(entity_to_id(e)));
-        }
-    }
-    out
+    let found: Vec<_> = q
+        .iter(&ctx.world.ecs)
+        .filter(|(_, tags)| tags.has(tag))
+        .map(|(e, _)| e)
+        .collect();
+    found
+        .into_iter()
+        .map(|e| Dynamic::from(entity_to_id(ctx.world, e)))
+        .collect()
 }
 
 fn world_spawn_empty(ctx: &mut GameplayContext<'_>, name: &str) -> INT {
@@ -187,30 +214,25 @@ fn world_spawn_empty(ctx: &mut GameplayContext<'_>, name: &str) -> INT {
             GameplayProps::default(),
         ))
         .id();
-    entity_to_id(e)
+    entity_to_id(ctx.world, e)
 }
 
 fn world_despawn(ctx: &mut GameplayContext<'_>, id: INT) -> bool {
-    let Some(e) = id_to_entity(id) else {
+    let Some(e) = id_to_entity(ctx.world, id) else {
         return false;
     };
-    if ctx.world.ecs.entities().contains(e) {
-        ctx.world.ecs.despawn(e);
-        true
-    } else {
-        false
-    }
+    ctx.world.ecs.despawn(e)
 }
 
 fn world_get_position(ctx: &mut GameplayContext<'_>, id: INT) -> Array {
-    id_to_entity(id)
+    id_to_entity(ctx.world, id)
         .and_then(|e| ctx.world.ecs.get::<LocalTransform>(e))
         .map(|t| vec3_to_array(t.0.translation))
         .unwrap_or_else(|| vec3_to_array([0.0; 3]))
 }
 
 fn world_set_position(ctx: &mut GameplayContext<'_>, id: INT, x: Dynamic, y: Dynamic, z: Dynamic) {
-    if let Some(e) = id_to_entity(id)
+    if let Some(e) = id_to_entity(ctx.world, id)
         && let Some(mut t) = ctx.world.ecs.get_mut::<LocalTransform>(e)
     {
         t.0.translation = [dyn_to_f32(x), dyn_to_f32(y), dyn_to_f32(z)];
@@ -218,14 +240,14 @@ fn world_set_position(ctx: &mut GameplayContext<'_>, id: INT, x: Dynamic, y: Dyn
 }
 
 fn world_get_rotation(ctx: &mut GameplayContext<'_>, id: INT) -> Array {
-    id_to_entity(id)
+    id_to_entity(ctx.world, id)
         .and_then(|e| ctx.world.ecs.get::<LocalTransform>(e))
         .map(|t| vec3_to_array(t.0.rotation))
         .unwrap_or_else(|| vec3_to_array([0.0; 3]))
 }
 
 fn world_set_rotation(ctx: &mut GameplayContext<'_>, id: INT, x: Dynamic, y: Dynamic, z: Dynamic) {
-    if let Some(e) = id_to_entity(id)
+    if let Some(e) = id_to_entity(ctx.world, id)
         && let Some(mut t) = ctx.world.ecs.get_mut::<LocalTransform>(e)
     {
         t.0.rotation = [dyn_to_f32(x), dyn_to_f32(y), dyn_to_f32(z)];
@@ -233,14 +255,14 @@ fn world_set_rotation(ctx: &mut GameplayContext<'_>, id: INT, x: Dynamic, y: Dyn
 }
 
 fn world_get_scale(ctx: &mut GameplayContext<'_>, id: INT) -> Array {
-    id_to_entity(id)
+    id_to_entity(ctx.world, id)
         .and_then(|e| ctx.world.ecs.get::<LocalTransform>(e))
         .map(|t| vec3_to_array(t.0.scale))
         .unwrap_or_else(|| vec3_to_array([1.0; 3]))
 }
 
 fn world_set_scale(ctx: &mut GameplayContext<'_>, id: INT, x: Dynamic, y: Dynamic, z: Dynamic) {
-    if let Some(e) = id_to_entity(id)
+    if let Some(e) = id_to_entity(ctx.world, id)
         && let Some(mut t) = ctx.world.ecs.get_mut::<LocalTransform>(e)
     {
         t.0.scale = [dyn_to_f32(x), dyn_to_f32(y), dyn_to_f32(z)];
@@ -248,13 +270,13 @@ fn world_set_scale(ctx: &mut GameplayContext<'_>, id: INT, x: Dynamic, y: Dynami
 }
 
 fn world_get_visible(ctx: &mut GameplayContext<'_>, id: INT) -> bool {
-    id_to_entity(id)
+    id_to_entity(ctx.world, id)
         .and_then(|e| ctx.world.ecs.get::<Visibility>(e))
         .is_some_and(|v| v.0)
 }
 
 fn world_set_visible(ctx: &mut GameplayContext<'_>, id: INT, visible: bool) {
-    if let Some(e) = id_to_entity(id)
+    if let Some(e) = id_to_entity(ctx.world, id)
         && let Some(mut v) = ctx.world.ecs.get_mut::<Visibility>(e)
     {
         v.0 = visible;
@@ -263,7 +285,7 @@ fn world_set_visible(ctx: &mut GameplayContext<'_>, id: INT, visible: bool) {
 
 // Convert stable document IDs to handles only inside the active host world.
 fn context_entity(ctx: &mut GameplayContext<'_>) -> INT {
-    ctx.owner.map(entity_to_id).unwrap_or_default()
+    ctx.owner.map_or(0, |e| entity_to_id(ctx.world, e))
 }
 
 fn context_properties(ctx: &mut GameplayContext<'_>) -> Map {
@@ -272,7 +294,7 @@ fn context_properties(ctx: &mut GameplayContext<'_>) -> Map {
         .map(|(name, value)| {
             let v = if let Some(id) = value["entity"].as_u64() {
                 crate::gameplay::session::local_entity(ctx.world, ctx.owner, id as u32)
-                    .map_or(Dynamic::Null, |e| entity_to_id(e).into())
+                    .map_or(Dynamic::Null, |e| entity_to_id(ctx.world, e).into())
             } else if let Some(uid) = value["asset"].as_str() {
                 Dynamic::from(uid)
             } else {
@@ -352,7 +374,7 @@ fn world_set_camera(ctx: &mut GameplayContext<'_>, eye: Array, look_at: Array, f
 fn world_set_light_intensity(ctx: &mut GameplayContext<'_>, id: INT, intensity: Dynamic) {
     let val = dyn_to_f32(intensity).max(0.0);
 
-    if let Some(e) = id_to_entity(id)
+    if let Some(e) = id_to_entity(ctx.world, id)
         && let Some(mut light) = ctx.world.ecs.get_mut::<Light>(e)
     {
         light.0.intensity = val;
@@ -360,7 +382,7 @@ fn world_set_light_intensity(ctx: &mut GameplayContext<'_>, id: INT, intensity: 
 }
 
 fn world_set_animator_playing(ctx: &mut GameplayContext<'_>, id: INT, playing: bool) {
-    if let Some(e) = id_to_entity(id)
+    if let Some(e) = id_to_entity(ctx.world, id)
         && let Some(mut anim) = ctx.world.ecs.get_mut::<TransformAnimator>(e)
     {
         anim.playing = playing;
@@ -368,9 +390,7 @@ fn world_set_animator_playing(ctx: &mut GameplayContext<'_>, id: INT, playing: b
 }
 
 fn world_add_tag(ctx: &mut GameplayContext<'_>, id: INT, tag: &str) {
-    if let Some(e) = id_to_entity(id)
-        && ctx.world.ecs.entities().contains(e)
-    {
+    if let Some(e) = id_to_entity(ctx.world, id) {
         if let Some(mut tags) = ctx.world.ecs.get_mut::<GameplayTags>(e) {
             tags.add(tag);
         } else {
@@ -382,7 +402,7 @@ fn world_add_tag(ctx: &mut GameplayContext<'_>, id: INT, tag: &str) {
 }
 
 fn world_remove_tag(ctx: &mut GameplayContext<'_>, id: INT, tag: &str) {
-    if let Some(e) = id_to_entity(id)
+    if let Some(e) = id_to_entity(ctx.world, id)
         && let Some(mut tags) = ctx.world.ecs.get_mut::<GameplayTags>(e)
     {
         tags.remove(tag);
@@ -390,7 +410,7 @@ fn world_remove_tag(ctx: &mut GameplayContext<'_>, id: INT, tag: &str) {
 }
 
 fn world_has_tag(ctx: &mut GameplayContext<'_>, id: INT, tag: &str) -> bool {
-    id_to_entity(id)
+    id_to_entity(ctx.world, id)
         .and_then(|e| ctx.world.ecs.get::<GameplayTags>(e))
         .is_some_and(|tags| tags.has(tag))
 }
@@ -398,9 +418,7 @@ fn world_has_tag(ctx: &mut GameplayContext<'_>, id: INT, tag: &str) -> bool {
 fn world_set_prop(ctx: &mut GameplayContext<'_>, id: INT, key: &str, value: Dynamic) {
     let gv = dyn_to_gameplay_value(value);
 
-    if let Some(e) = id_to_entity(id)
-        && ctx.world.ecs.entities().contains(e)
-    {
+    if let Some(e) = id_to_entity(ctx.world, id) {
         if let Some(mut props) = ctx.world.ecs.get_mut::<GameplayProps>(e) {
             props.set(key, gv);
         } else {
@@ -412,7 +430,7 @@ fn world_set_prop(ctx: &mut GameplayContext<'_>, id: INT, key: &str, value: Dyna
 }
 
 fn world_get_prop(ctx: &mut GameplayContext<'_>, id: INT, key: &str) -> Dynamic {
-    id_to_entity(id)
+    id_to_entity(ctx.world, id)
         .and_then(|e| ctx.world.ecs.get::<GameplayProps>(e))
         .and_then(|props| props.get(key))
         .map(gameplay_value_to_dyn)
@@ -808,4 +826,30 @@ fn game_log(ctx: &mut GameplayContext<'_>, msg: &str) {
 
 fn game_stop_play(ctx: &mut GameplayContext<'_>) {
     ctx.deferred.push(DeferredGameplayCmd::StopPlay);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::foundation::WorldId;
+
+    #[test]
+    fn script_ids_are_stable_per_entity_and_expire_on_slot_reuse() {
+        let mut world = World::new(WorldId(1));
+        let first = world.ecs.spawn_empty().id();
+        let old = entity_to_id(&mut world, first);
+        assert!(old > 0);
+        assert_eq!(entity_to_id(&mut world, first), old);
+        assert_eq!(id_to_entity(&world, old), Some(first));
+
+        let slot = world.ecs.despawn_no_free(first).unwrap();
+        assert_eq!(id_to_entity(&world, old), None);
+        let next = world.ecs.spawn_at(slot, ()).unwrap().id();
+        let new = entity_to_id(&mut world, next);
+        assert_ne!(old, new);
+        assert_eq!(id_to_entity(&world, old), None);
+        assert_eq!(id_to_entity(&world, new), Some(next));
+        assert_eq!(id_to_entity(&world, 0), None);
+        assert_eq!(world.ecs.resource::<ScriptEntities>().handles.len(), 1);
+    }
 }

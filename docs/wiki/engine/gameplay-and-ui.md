@@ -8,7 +8,7 @@
 
 - **最小化内联 `bevy_ecs 0.20.1`**：位于 [engine/runtime/ecs/](../../../engine/runtime/ecs/ecs.rs)，以内联目录方式收敛 `bevy_ecs` 及其 7 个必需子 crate（`bevy_ecs_macros`、`bevy_ecs_macro_logic`、`bevy_macro_utils`、`bevy_platform`、`bevy_ptr`、`bevy_tasks`、`bevy_utils`），关闭 `bevy_reflect`、`backtrace`、`trace`、`serialize`、`multi_threaded` 等特性并加入根 `Cargo.toml` 的 `workspace.exclude`，避免与引擎其他 crate 双份编译。
 - **场景桥接与零回归**：`World`（`engine/runtime/scene/scene.rs`）以 `bevy_ecs::world::World` 持有全部场景实体、`ChildOf`/`Children` 关系与系统资源，继续向 `RenderScene` 输出严格的两桶增量（`Transform` + `RenderState`），保持间接句柄 `AssetHandle<T>` 热更新模型不变。
-- **旧 ECS 归档**：原手写 `SparseSet` ECS 完整保留在 [engine/runtime/ecs_deprecated/ecs.rs](../../../engine/runtime/ecs_deprecated/ecs.rs) 并保留原有单元测试，待后续稳定周期后统一清理，不再承担主运行路径。
+- [场景 World](../../../engine/runtime/scene/scene.rs) 里的 `Entity` 只在所属世界中使用。Rust 代码若要跨回调或换图保留引用，在来源世界调用 `entity_handle`，使用时通过 `resolve_entity` 核对实例和实体是否仍有效。
 
 ## 跨平台输入与资产管线
 
@@ -64,7 +64,7 @@ ECS-UI 全部组件作为普通 `bevy_ecs` 组件直接挂在活动 `World` 中�
 
 支持 `int`、`float`、`bool`、`string`、`vec3`、`asset`、`entity` 和 `component(...)`。引用保存为包含 `asset` 或 `entity` 字段的对象，组件引用另含 `component` 类型键。实例运行时从 `ctx.entity` 获取所属实体，从 `ctx.properties.move_speed` 读取参数。Inspector 的恢复按钮清除当前字段的覆盖值。同一脚本可以重复挂载，各自拥有独立作用域。[PlaySession](../../../engine/runtime/gameplay/session.rs)按实体和挂载顺序启动，禁用、卸载或停止时清理已启动实例。
 
-- **跨地图持久化 `GameInstance`**：`PlaySession` 在多次 `game.load_scene(...)` 切换之间持久保存 `GameInstance` 键值状态与地图路由表，重建新地图 `World`（分配全新 `WorldInstanceId`）并按序执行旧 `on_stop` → 新场景与初始 UI 加载 → 新 `on_start`。
+- **跨地图持久化 `GameInstance`**：`PlaySession` 在多次 `game.load_scene(...)` 切换之间持久保存 `GameInstance` 键值状态与地图路由表，重建新地图 `World`（分配全新 `WorldInstanceId`）并按序执行旧 `on_stop` → 新场景与初始 UI 加载 → 新 `on_start`。换图后，存入 `GameInstance` 的旧实体整数会失效。请用新世界的 `ctx.world.find_entity` 或脚本绑定重新查找。
 - **五阶段 Play 帧循环**（[application.rs](../../../engine/runtime/application/application.rs)）：
   1. `Input`：采集归一化 `InputEvent` 并更新 `InputState`。
   2. `UiLayout`（预布局）：调用 `update_ui_layout`，由 `UiSurface::sync_and_compute` 计算节点区域。

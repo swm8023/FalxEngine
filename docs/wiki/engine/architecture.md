@@ -10,7 +10,7 @@
 
 ## Runtime、Editor 与 Tools 边界
 
-- `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`（内联最小化 `bevy_ecs 0.20.1`）、`ecs_deprecated`（旧 `SparseSet` ECS 归档）、`input`、`platform`、`filesystem`、`fileloader`、`scene`、`ui`（Bevy 风格屏幕空间 ECS-UI）、`gameplay`（`PlaySession`、世界访问与玩法模块宿主）、`render`（按严格单向分层 `rhi` ← `render/graph` ← `render/scene_draw` ← `render/features` ← `render/pipeline` 组织，含 `UiRenderFeature`）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml) · [Gameplay 与 ECS-UI](gameplay-and-ui.md)
+- `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`（内联最小化 `bevy_ecs 0.20.1`）、`input`、`platform`、`filesystem`、`fileloader`、`scene`、`ui`（Bevy 风格屏幕空间 ECS-UI）、`gameplay`（`PlaySession`、世界访问与玩法模块宿主）、`render`（按严格单向分层 `rhi` ← `render/graph` ← `render/scene_draw` ← `render/features` ← `render/pipeline` 组织，含 `UiRenderFeature`）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml) · [Gameplay 与 ECS-UI](gameplay-and-ui.md)
 - [falx-gameplay](../../../engine/gameplay/lib.rs) 拥有 Rhai 解释器和脚本实例。完整包和编辑器静态链接它，云启动器通过[版本化接口](../../../engine/runtime/gameplay/bridge.rs)调用独立模块。玩法模块不依赖 `falx-runtime`。
 - `engine/macros/render-graph/`（`falx-rg-macros`）：轻量独立过程宏 crate，向 `falx-runtime` 提供 `#[derive(RgPassParams)]`（含 `#[rg(from_blackboard)]` 与按名绑定展开），与渲染图内核解耦。 [RenderGraph 宏清单](../../../engine/macros/render-graph/Cargo.toml)
 - `engine/tools/resource-build/`（`falx-build`）：基于磁盘 `WorkspaceStore` / `DiskCooker` 的目录工程流式扫描、`.meta` 规则管理（平台默认与显式覆写分离、块压缩尺寸对齐）、glTF/GLB 与 PNG/JPG/HDR 导入、纯 Rust BC1/3/4/5/7 与 ASTC 4x4/6x6 编码/解码、IBL 预计算、`.falx/cache/<platform>/<uid>.fcook` + `index.json` 懒构建缓存及多 `.fpak` v3 打包器。 [资源构建](../../../engine/tools/resource-build/Cargo.toml)
@@ -128,7 +128,7 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 
 ## 组件化场景、双桶增量同步与间接句柄热更新
 
-`engine/runtime/ecs/ecs.rs` 封装内联最小化 `bevy_ecs 0.20.1` 提供组件存储、层次关系（`ChildOf`/`Children`）、系统资源与变更追踪；旧手写 `SparseSet` 实现完整归档于 `engine/runtime/ecs_deprecated/ecs.rs` 供后续清理前兼容测试。
+[ecs 模块](../../../engine/runtime/ecs/ecs.rs)使用随引擎提供的 `bevy_ecs 0.20.1` 处理组件存储、层次关系（`ChildOf` 和 `Children`）、系统资源与变更追踪。需要跨世界保存的实体引用用 [EntityHandle](../../../engine/runtime/scene/scene.rs) 记录来源世界的实例号、实体索引和代数。
 
 `World` 采用纯组件化实体模型（`Name`、`LocalTransform`、`WorldTransform`、`ChildOf`/`Children`、`Visibility`、`MeshRenderer`、`Light`、`Camera`、`Environment`、`TransformAnimator`，以及 Play 模式下同世界共存的 ECS-UI 与 `GameplayTags`/`GameplayProps` 组件），每帧依次运行 TRS 节点动画、已注册的 `Schedule` 系统和层级矩阵传播，再向 `RenderScene` 提取两类增量。详细例子见 [ECS 入门与实现指南](ecs.md)。
 
