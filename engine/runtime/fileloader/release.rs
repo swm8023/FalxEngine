@@ -24,7 +24,7 @@ use std::{
 };
 
 pub const PROTOCOL: u32 = 2;
-pub const GAMEPLAY_ABI: u32 = 1;
+pub const GAMEPLAY_ABI: u32 = crate::gameplay::ABI;
 const MAX_MANIFEST: u64 = 32 * 1024 * 1024;
 const TARGETS: [&str; 4] = ["web", "android", "dx12", "vulkan"];
 static NEXT: AtomicU64 = AtomicU64::new(0);

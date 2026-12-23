@@ -8,6 +8,9 @@ license.workspace = true
 path = "lib.rs"
 
 [features]
+default = ["embedded-gameplay"]
+embedded-gameplay = ["dep:falx-gameplay"]
+remote-gameplay = ["dep:libloading"]
 native-editor = ["pc-vulkan", "profiler", "dep:ash"]
 profiler = []
 wgpu-backend = ["dep:wgpu", "dep:windows", "dep:wasm-bindgen-futures", "web-sys/HtmlCanvasElement"]
@@ -19,7 +22,7 @@ cosmic-text.workspace = true
 falx-rg-macros = { path = "../macros/render-graph" }
 glam.workspace = true
 log = { version = "0.4", features = ["std"] }
-rhai.workspace = true
+falx-gameplay = { path = "../gameplay", optional = true }
 ruzstd = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,6 +31,7 @@ taffy.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { version = "3", default-features = false }
 ring = "0.17.14"
+libloading = { version = "0.8.9", optional = true }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 env_logger = { version = "0.11", default-features = false }
@@ -42,7 +46,6 @@ wgpu = { workspace = true, optional = true, features = ["std", "vulkan"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 bevy_platform = { workspace = true, features = ["web"] }
-rhai = { workspace = true, features = ["wasm-bindgen"] }
 wgpu = { workspace = true, optional = true, features = ["std", "wgsl", "webgpu"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures = { workspace = true, optional = true }

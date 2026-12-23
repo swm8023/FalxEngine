@@ -29,10 +29,10 @@
 
 **Acceptance:** 现有脚本和 UI 事件测试通过，独立模块能实际驱动场景，错误接口被拒绝。
 
-- [ ] **Step 1** 检查现有行为，运行 `cargo test -p falx-runtime gameplay` 作为基线，为新增行为先补失败用例。
-- [ ] **Step 2** 隔离解释器，以值和句柄经版本化接口驱动宿主。构建 DLL、SO 和 WASM，复用内置模式的脚本实现。
-- [ ] **Step 3** 重跑 `cargo test -p falx-runtime gameplay` 并检查结果。现有脚本和 UI 事件测试通过，独立模块能实际驱动场景，错误接口被拒绝。
-- [ ] **Step 4** Git checkpoint 仅提交本单元和计划进度。
+- [x] **Step 1** 检查现有行为，运行 `cargo test -p falx-runtime gameplay` 作为基线，为新增行为先补失败用例。
+- [x] **Step 2** 隔离解释器，以值和句柄经版本化接口驱动宿主。构建 DLL、SO 和 WASM，复用内置模式的脚本实现。
+- [x] **Step 3** 重跑 `cargo test -p falx-runtime gameplay` 并检查结果。现有脚本和 UI 事件测试通过，独立模块能实际驱动场景，错误接口被拒绝。
+- [x] **Step 4** Git checkpoint 仅提交本单元和计划进度。
 
 ### Task 3: 云资源构建与各端运行
 **Files:**

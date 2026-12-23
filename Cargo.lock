@@ -814,6 +814,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "falx-gameplay"
+version = "0.1.0"
+dependencies = [
+ "rhai",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "falx-native"
 version = "0.1.0"
 dependencies = [
@@ -840,10 +849,11 @@ dependencies = [
  "bevy_platform",
  "cosmic-text",
  "env_logger",
+ "falx-gameplay",
  "falx-rg-macros",
  "glam",
+ "libloading",
  "log",
- "rhai",
  "ring",
  "ruzstd",
  "serde",
