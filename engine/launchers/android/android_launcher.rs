@@ -76,14 +76,17 @@ fn mount_package(
     fs: impl FileSystem + Send + Sync + 'static,
 ) -> Result<Option<AssetUid>> {
     let mount = ready(PakMount::open(fs, name, ANDROID_PACKAGE_TARGET))?;
-    let scene = mount.entries().iter().find_map(|(uid, meta)| {
-        (meta.kind == ResourceKind::Scene).then_some(*uid)
-    });
+    let scene = mount
+        .entries()
+        .iter()
+        .find_map(|(uid, meta)| (meta.kind == ResourceKind::Scene).then_some(*uid));
     loader.mount(priority, Box::new(mount));
     Ok(scene)
 }
 
 fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
+    #[cfg(feature = "project-gameplay")]
+    falx_runtime::gameplay::bridge::set_factory(Some(falx_gameplay::create));
     let raw = if let Some(mut boot_file) = app.asset_manager().open(c"boot.json") {
         let mut bytes = Vec::new();
         boot_file.read_to_end(&mut bytes)?;
@@ -209,19 +212,20 @@ impl Workers {
         let extra_roots = mounted.extra_roots;
         let loader = mounted.loader;
         let io_stop = Arc::clone(&stop);
-        let asset_io = thread::Builder::new()
-            .name("Falx AssetIO".into())
-            .spawn(move || -> Result<()> {
-                falx_runtime::profile_thread!("Falx AssetIO");
-                stream_package_with_requests(
-                    entry_for_io,
-                    extra_roots,
-                    loader,
-                    &io_stop,
-                    Some(req_rx),
-                    asset_tx,
-                )
-            })?;
+        let asset_io =
+            thread::Builder::new()
+                .name("Falx AssetIO".into())
+                .spawn(move || -> Result<()> {
+                    falx_runtime::profile_thread!("Falx AssetIO");
+                    stream_package_with_requests(
+                        entry_for_io,
+                        extra_roots,
+                        loader,
+                        &io_stop,
+                        Some(req_rx),
+                        asset_tx,
+                    )
+                })?;
 
         let entry_scene_uid = mounted.entry_scene_uid;
         let entry_scene = mounted.entry_scene;
@@ -308,13 +312,8 @@ impl Workers {
                     falx_runtime::profile_thread!("Falx Render");
                     let mut scenes = HashMap::new();
                     for (frame_id, extracted, ui_passes, pipelines, targets) in game_rx {
-                        let mut frame = render_frame(
-                            frame_id,
-                            &mut scenes,
-                            extracted,
-                            &pipelines,
-                            &targets,
-                        )?;
+                        let mut frame =
+                            render_frame(frame_id, &mut scenes, extracted, &pipelines, &targets)?;
                         frame.ui_passes = ui_passes;
                         if frame_tx.send(frame).is_err() {
                             break;
@@ -768,10 +767,13 @@ fn run(app: &AndroidApp) -> Result<()> {
         let external_toml = app
             .external_data_path()
             .and_then(|dir| std::fs::read_to_string(dir.join("profiler.toml")).ok());
-        let apk_toml = app.asset_manager().open(c"profiler.toml").and_then(|mut f| {
-            let mut s = String::new();
-            f.read_to_string(&mut s).ok().map(|_| s)
-        });
+        let apk_toml = app
+            .asset_manager()
+            .open(c"profiler.toml")
+            .and_then(|mut f| {
+                let mut s = String::new();
+                f.read_to_string(&mut s).ok().map(|_| s)
+            });
         let cfg = falx_runtime::profiler::remote::resolve_android_config(
             external_toml.as_deref(),
             apk_toml.as_deref(),

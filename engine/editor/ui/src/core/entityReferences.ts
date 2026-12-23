@@ -2,7 +2,7 @@ import type { SceneEntity } from "./types";
 
 // Only references from components that survive the removal need repair.
 // Entity references in the serialized component data have the same shape
-// in both hosts, including script overrides inside binding arrays.
+// in both hosts, including behavior overrides inside binding arrays.
 export function confirmRemoval(entities: SceneEntity[], id: number, component?: string): boolean {
   const removed = new Set([id]);
   if (!component) {

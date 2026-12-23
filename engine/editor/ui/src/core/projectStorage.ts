@@ -10,6 +10,7 @@ import type {
 export { EMPTY_STREAM_PROGRESS };
 
 export interface RuntimeHandle {
+  loadGameplay?(): Promise<void>;
   platform?: "pc" | "web";
   projectId?: string;
   attached?: boolean;

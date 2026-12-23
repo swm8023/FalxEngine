@@ -1,6 +1,7 @@
 mod android_build;
 mod editor_dev;
 mod export;
+mod gameplay;
 mod mesh_thumbnail;
 mod native_project;
 mod profiler_bridge;
@@ -146,6 +147,7 @@ impl Options {
                     if matches!(
                         action,
                         Action::Serve
+                            | Action::BuildEditorWin
                             | Action::ServeCloud
                             | Action::Cook
                             | Action::Pack
@@ -303,7 +305,7 @@ fn run() -> Result<()> {
     let options = Options::parse(env::args_os().skip(1))?;
     if options.help {
         println!(
-            "Falx CLI\n\n  cargo run -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Start single-project editor with Vite HMR\n  cargo run -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-editor-win [--debug]                                     Build Windows x64 Editor (Release by default)\n  cargo run -- build                                                           Build production editor files in dist/editor\n  cargo run -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-cloud --project DIR --platform <web|dx12|vulkan|android>\n  cargo run -- serve-cloud --directory DIR [--host 0.0.0.0] [--port 8810]\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk> [--cloud-server http://LAN-IP:8810]\n\nUse --port 0 to choose an available local port."
+            "Falx CLI\n\n  cargo run -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Start single-project editor with Vite HMR\n  cargo run -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-editor-win [--debug] [--directory DIR]                                     Build Windows x64 Editor (Release by default)\n  cargo run -- build                                                           Build production editor files in dist/editor\n  cargo run -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-cloud --project DIR --platform <web|dx12|vulkan|android>\n  cargo run -- serve-cloud --directory DIR [--host 0.0.0.0] [--port 8810]\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk> [--cloud-server http://LAN-IP:8810]\n\nUse --port 0 to choose an available local port."
         );
         return Ok(());
     }
@@ -469,31 +471,7 @@ fn run() -> Result<()> {
             if !cfg!(all(windows, target_arch = "x86_64")) {
                 return Err("building FalxEditor requires a Windows x64 host".into());
             }
-            let mut cmd = std::process::Command::new("cargo");
-            cmd.current_dir(&root).args([
-                "build",
-                "--locked",
-                "-p",
-                "falx-editor-win",
-                "--target-dir",
-                "target",
-            ]);
-            let profile = if options.debug_editor {
-                "debug"
-            } else {
-                cmd.arg("--release");
-                "release"
-            };
-            if !cmd.status()?.success() {
-                return Err("Windows editor build failed".into());
-            }
-            let dir = root.join("dist/editor-win");
-            fs::create_dir_all(&dir)?;
-            fs::copy(
-                root.join("target").join(profile).join("FalxEditor.exe"),
-                dir.join("FalxEditor.exe"),
-            )?;
-            println!("Built Windows editor ({profile}) at {}", dir.display());
+            gameplay::windows_editor(&root, options.debug_editor, options.directory)?;
         }
         Action::ServeCloud => {
             let dir = root;
@@ -1199,8 +1177,8 @@ mod tests {
                 RenderSettings::default().to_toml_bytes().unwrap(),
             );
             files.insert(
-                "scripts/README.txt".into(),
-                b"Reserved for future gameplay scripts.\n".to_vec(),
+                "gameplay/README.txt".into(),
+                b"Place Rust gameplay files here. Each .rs file must define a public Behavior implementing Default and GameplayHost.\n".to_vec(),
             );
 
             // Clean old flat layout in examples/pbr
@@ -1783,8 +1761,8 @@ mod tests {
                 settings.to_toml_bytes().unwrap(),
             );
             files.insert(
-                "scripts/README.txt".into(),
-                b"Reserved for future gameplay scripts. Ignored by asset scanning and packing.\n"
+                "gameplay/README.txt".into(),
+                b"Place Rust gameplay files here. Each .rs file must define a public Behavior implementing Default and GameplayHost.\n"
                     .to_vec(),
             );
 

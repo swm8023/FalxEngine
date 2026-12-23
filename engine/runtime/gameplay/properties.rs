@@ -1,13 +1,13 @@
-//! Script metadata is read without initializing a Rhai scope.
+//! Inspect // @property declarations without compiling or executing project code.
 use crate::{
     fileloader::uid::AssetUid,
     foundation::{Error, Result, ensure},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Property {
     pub name: String,
     pub kind: String,
@@ -95,7 +95,9 @@ pub fn schema(source: &str) -> Result<Vec<Property>> {
     Ok(out)
 }
 pub fn resolve(source: &str, overrides: &Values) -> Result<Values> {
-    let fields = schema(source)?;
+    resolve_fields(&schema(source)?, overrides)
+}
+pub fn resolve_fields(fields: &[Property], overrides: &Values) -> Result<Values> {
     let mut values = Values::new();
     for key in overrides.keys() {
         ensure(
@@ -125,8 +127,7 @@ mod tests {
     use super::*;
     #[test]
     fn metadata_defaults_and_overrides() {
-        let src =
-            "// @property speed float = 2.0\n// @property panel component(UiDocument)\nthrow 123;";
+        let src = "// @property speed float = 2.0\n// @property panel component(UiDocument)\n#[derive(Default)] pub struct Behavior;";
         let mut props = Values::from([(
             "panel".into(),
             serde_json::json!({"entity":4,"component":"falx.ui_document"}),

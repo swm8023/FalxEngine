@@ -1,4 +1,4 @@
-//! Cooked data models for declarative UI layouts (`.ui.toml`), Rhai scripts (`.rhai`),
+//! Cooked data models for declarative UI layouts (`.ui.toml`), Rust behaviors (`.rs`),
 //! fonts (`.ttf`/`.otf`), and unified four-platform `boot.json`.
 
 use super::uid::AssetUid;
@@ -12,14 +12,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const UI_LAYOUT_MAGIC: &[u8; 8] = b"FLXUIL01";
-pub const SCRIPT_MAGIC: &[u8; 8] = b"FLXSCR01";
+pub const BEHAVIOR_MAGIC: &[u8; 8] = b"FLXBHV01";
 pub const FONT_MAGIC: &[u8; 8] = b"FLXFNT01";
 pub const UI_ASSET_FORMAT_VERSION: u32 = 2;
-pub const SCRIPT_ASSET_FORMAT_VERSION: u32 = 2;
+pub const BEHAVIOR_ASSET_FORMAT_VERSION: u32 = 2;
 pub const FONT_ASSET_FORMAT_VERSION: u32 = 1;
 pub const BOOT_MANIFEST_VERSION: u32 = 2;
 pub const MAX_UI_NODES: usize = 8192;
-pub const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BEHAVIOR_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -713,50 +713,45 @@ impl UiLayoutAsset {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScriptAsset {
+pub struct BehaviorAsset {
     pub name: String,
-    pub source: String,
+    pub properties: Vec<crate::gameplay::properties::Property>,
 }
 
-impl ScriptAsset {
-    pub fn validate(&self) -> Result<()> {
-        crate::gameplay::properties::schema(&self.source)?;
-        ensure(
-            self.source.len() <= MAX_SCRIPT_BYTES,
-            "script exceeds size limit",
-        )?;
-        Ok(())
+impl BehaviorAsset {
+    /// Only reflection data is an asset. Executable code is linked separately.
+    pub fn from_rust(name: &str, source: &str) -> Result<Self> {
+        Ok(Self {
+            name: name.into(),
+            properties: crate::gameplay::properties::schema(source)?,
+        })
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|e| Error(e.to_string()))?;
+        ensure(
+            bytes.len() <= MAX_BEHAVIOR_BYTES,
+            "behavior metadata exceeds size limit",
+        )?;
         let mut w = Writer::default();
-        w.bytes(SCRIPT_MAGIC);
-        w.u32(SCRIPT_ASSET_FORMAT_VERSION);
-        w.string(&self.name);
-        w.u32(self.source.len() as u32);
-        w.bytes(self.source.as_bytes());
+        w.bytes(BEHAVIOR_MAGIC);
+        w.u32(BEHAVIOR_ASSET_FORMAT_VERSION);
+        w.u32(bytes.len() as u32);
+        w.bytes(&bytes);
         Ok(w.0)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(bytes);
-        ensure(r.bytes(8)? == SCRIPT_MAGIC, "invalid script signature")?;
-        let version = r.u32()?;
+        ensure(r.bytes(8)? == BEHAVIOR_MAGIC, "invalid behavior signature")?;
         ensure(
-            version == SCRIPT_ASSET_FORMAT_VERSION,
-            "unsupported script version",
+            r.u32()? == BEHAVIOR_ASSET_FORMAT_VERSION,
+            "unsupported behavior version",
         )?;
-        let name = r.string(512)?;
         let len = r.u32()? as usize;
-        ensure(len <= MAX_SCRIPT_BYTES, "script payload exceeds limit")?;
-        let src_bytes = r.bytes(len)?;
+        ensure(len <= MAX_BEHAVIOR_BYTES, "behavior metadata exceeds limit")?;
+        let asset = serde_json::from_slice(r.bytes(len)?).map_err(|e| Error(e.to_string()))?;
         r.done()?;
-        let source = std::str::from_utf8(src_bytes)
-            .map_err(|e| Error(format!("invalid UTF-8 script payload: {e}")))?
-            .to_owned();
-        let asset = Self { name, source };
-        asset.validate()?;
         Ok(asset)
     }
 }
@@ -936,7 +931,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ui_script_font_and_boot_manifest_roundtrip() {
+    fn ui_behavior_font_and_boot_manifest_roundtrip() {
         let tex_uid = AssetUid::deterministic("test", "/assets/textures/btn");
         let font_uid = AssetUid::deterministic("test", "/assets/fonts/sans");
         let ui = UiLayoutAsset {
@@ -990,13 +985,15 @@ mod tests {
         let decoded_ui = UiLayoutAsset::decode(&ui.encode().unwrap()).unwrap();
         assert_eq!(decoded_ui, ui);
 
-        let script = ScriptAsset {
-            name: "main_mode".into(),
-            source: "fn on_start(ctx) { ctx.log(\"hi\"); }".into(),
-        };
+        let behavior = BehaviorAsset::from_rust(
+            "/gameplay/main_mode",
+            "// @property speed float = 1.0\nfn private_code() {}",
+        )
+        .unwrap();
+        assert!(!String::from_utf8_lossy(&behavior.encode().unwrap()).contains("private_code"));
         assert_eq!(
-            ScriptAsset::decode(&script.encode().unwrap()).unwrap(),
-            script
+            BehaviorAsset::decode(&behavior.encode().unwrap()).unwrap(),
+            behavior
         );
 
         let font = FontAsset {

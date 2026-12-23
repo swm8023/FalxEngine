@@ -138,6 +138,7 @@ impl Sdk {
         shaders: Option<&Path>,
         enable_profiler: bool,
         binding: Option<&str>,
+        source: Option<&Path>,
     ) -> Result<PathBuf> {
         let mut flags = env::var_os("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
         if !flags.is_empty() {
@@ -176,6 +177,9 @@ impl Sdk {
                 self.clang.with_file_name(executable("llvm-ar")),
             )
             .env_remove("FALX_SPIRV_DIR");
+        if binding.is_some() || shaders.is_none() {
+            crate::gameplay::native_cloud_profile(&mut cmd);
+        }
         if let Some(dir) = shaders {
             if binding.is_some() {
                 cmd.args(["--no-default-features", "--features", "remote-gameplay"]);
@@ -183,9 +187,18 @@ impl Sdk {
                 cmd.env("FALX_SPIRV_DIR", dir);
             }
         } else {
-            cmd.args(["--features", "module"]);
+            // Include the player in the graph. android-activity and JNI enable
+            // transitive features that affect Rust type identity inside the SO.
+            cmd.args([
+                "-p",
+                "falx-android",
+                "--no-default-features",
+                "--features",
+                "falx-android/remote-gameplay,falx-gameplay/module,falx-gameplay/wgpu-backend",
+            ]);
         }
         crate::export::bind_player(&mut cmd, binding);
+        crate::gameplay::configure(&mut cmd, source);
         if enable_profiler {
             cmd.args(["--features", "profiler"]);
         }
@@ -201,10 +214,14 @@ impl Sdk {
     }
 }
 
-pub fn gameplay(root: &Path) -> Result<Vec<u8>> {
-    Ok(fs::read(
-        Sdk::find()?.build_library(root, None, false, None)?,
-    )?)
+pub fn gameplay(root: &Path, source: &Path, profiler: bool) -> Result<Vec<u8>> {
+    Ok(fs::read(Sdk::find()?.build_library(
+        root,
+        None,
+        profiler,
+        None,
+        Some(source),
+    )?)?)
 }
 
 pub fn optimize_shaders(stage: &Path, library: &mut ShaderLibrary) -> Result<()> {
@@ -402,7 +419,18 @@ pub fn bundle_from_store(
         sdk.optimize_lit(&shaders, &mut library)?;
         fs::write(shaders.join("shaders.fshader"), library.encode()?)?;
     }
-    let library = sdk.build_library(root, Some(&shaders), opts.profiler, binding.as_deref())?;
+    let source = if binding.is_none() {
+        crate::gameplay::source(root, store, registry)?
+    } else {
+        None
+    };
+    let library = sdk.build_library(
+        root,
+        Some(&shaders),
+        opts.profiler,
+        binding.as_deref(),
+        source.as_deref(),
+    )?;
     let manifest_file = stage.join("AndroidManifest.xml");
     let base = stage.join("base.apk");
     let raw = stage.join("raw.apk");

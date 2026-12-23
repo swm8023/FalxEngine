@@ -474,7 +474,7 @@ pub enum MetaKind {
     Texture,
     Hdri,
     Model,
-    Script,
+    Behavior,
     Font,
 }
 
@@ -546,11 +546,11 @@ impl AssetMeta {
         }
     }
 
-    pub fn new_script(uid: AssetUid) -> Self {
+    pub fn new_behavior(uid: AssetUid) -> Self {
         Self {
             uid,
-            importer_version: falx_runtime::fileloader::ui_asset::SCRIPT_ASSET_FORMAT_VERSION,
-            kind: MetaKind::Script,
+            importer_version: falx_runtime::fileloader::ui_asset::BEHAVIOR_ASSET_FORMAT_VERSION,
+            kind: MetaKind::Behavior,
             texture: None,
             hdri: None,
             model: None,
@@ -650,8 +650,8 @@ impl AssetMeta {
                     }
                 }
             }
-            MetaKind::Script => {
-                buf.extend_from_slice(b"script-v2");
+            MetaKind::Behavior => {
+                buf.extend_from_slice(b"behavior-v2");
             }
             MetaKind::Font => {
                 buf.extend_from_slice(b"font-v1");

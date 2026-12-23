@@ -356,7 +356,7 @@ export function SceneToolbar({
                       : "#86efac",
                 }}
               >
-                {playStatus === "faulted" ? "脚本异常" : playStatus === "paused" ? "已暂停" : "运行中"}
+                {playStatus === "faulted" ? "行为异常" : playStatus === "paused" ? "已暂停" : "运行中"}
               </span>
             </>
           )}

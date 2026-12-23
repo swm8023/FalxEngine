@@ -17,7 +17,7 @@ members = [
   "engine/macros/render-graph", "engine/macros/component",
   # A literal engine/runtime member overrides exclusions for nested path dependencies.
   "engine/[r]untime",
-  "engine/gameplay",
+  "engine/gameplay", "engine/gameplay/windows", "engine/gameplay/windows/gfx", "engine/gameplay/windows/common",
   "engine/launchers/editor-win", "engine/launchers/web", "engine/launchers/web-server", "engine/launchers/native", "engine/launchers/android",
   "engine/editor",
   "engine/tools/cli", "engine/tools/resource-build", "engine/tools/shader-build", "engine/tools/zstd-decoder",
@@ -32,7 +32,6 @@ bevy_ecs = { path = "engine/runtime/ecs/bevy_ecs", version = "=0.20.1", default-
 bevy_platform = { path = "engine/runtime/ecs/bevy_platform", version = "=0.20.1", default-features = false }
 cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash", "wasm-web"] }
 glam = { path = "engine/third_party/glam", version = "=0.34.3", default-features = false, features = ["std", "i32", "u32"] }
-rhai = { version = "1.27.0", default-features = false, features = ["std", "sync"] }
 taffy = { version = "0.17.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
 wgpu = { version = "=30.0.1", default-features = false }
 wasm-bindgen = "=0.2.127"
@@ -48,3 +47,24 @@ opt-level = 3
 
 [profile.release.package.falx-zstd-decoder]
 opt-level = 3
+
+# Keep reusable dependency objects for editor gameplay linking.
+[profile.play]
+inherits = "dev"
+debug = 0
+incremental = true
+lto = false
+panic = "abort"
+
+# The editor shares Rust dylibs. Keep unwind compatible with Rust's dynamic std.
+[profile.editor]
+inherits = "dev"
+debug = 0
+debug-assertions = false
+opt-level = 1
+lto = false
+
+[profile.editor-debug]
+inherits = "dev"
+debug = 0
+lto = false

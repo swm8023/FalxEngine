@@ -909,7 +909,7 @@ struct PlayStartPayload {
 }
 
 /// Starts Play-In-Editor (PIE) in isolated `WORLD_PLAY`: hot-cooks the live active scene
-/// (including unsaved edits), all project scenes, Rhai scripts, `.ui.toml` layouts, and fonts,
+/// (including unsaved edits), all project scenes, Rust behaviors, `.ui.toml` layouts, and fonts,
 /// switches the active render world to `WORLD_PLAY` without mutating `WORLD_MAIN`, camera, or
 /// undo history, and outputs any pending remote cooked UIDs to stream.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]

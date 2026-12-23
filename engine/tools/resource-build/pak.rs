@@ -230,8 +230,8 @@ mod tests {
     #[test]
     fn directory_scan_meta_rules_lazy_cook_uid_move_and_multi_pak() {
         let mut files = BTreeMap::new();
-        // Ignored script file at root scripts/
-        files.insert("scripts/player.rs".into(), b"// future script".to_vec());
+        // Ignored non-code file at root gameplay/
+        files.insert("gameplay/README.txt".into(), b"// future behavior".to_vec());
         // External sources in free assets/ folders
         files.insert(
             "assets/arts/albedo.png".into(),
@@ -250,7 +250,7 @@ mod tests {
         );
         files.insert("assets/props/hero.glb".into(), glb);
 
-        // First scan auto-generates .meta ONLY for external sources, ignores scripts/.
+        // First scan auto-generates .meta ONLY for external sources, ignores non-code gameplay files.
         let (reg1, created) = scan_workspace(&mut files).unwrap();
         assert_eq!(created.len(), 4);
         assert!(files.contains_key("assets/arts/albedo.png.meta"));

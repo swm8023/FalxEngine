@@ -822,7 +822,7 @@ export const InspectorPanel: React.FC = () => {
         ) : activeTab.kind === "ui" ? (
           <PropCard title="UI 只读预览" badge="UiDocument">
             <div>{activeTab.packagePath}</div>
-            <p>显示布局的初始状态。预览中不运行脚本，也不接收游戏输入。</p>
+            <p>显示布局的初始状态。预览中不运行Rust 行为，也不接收游戏输入。</p>
           </PropCard>
         ) : entity ? (
           <>

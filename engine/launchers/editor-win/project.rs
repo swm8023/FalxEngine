@@ -133,6 +133,82 @@ impl Project {
             .map_err(|e| e.to_string())
     }
 
+    /// The server signs the module for the project, host profile and pinned builder.
+    /// Never take executable bytes from the WebView command payload.
+    pub fn prepare_gameplay(&self) -> Result<(), String> {
+        use falx_runtime::{fileloader::release, gameplay::bridge};
+        let target = if cfg!(debug_assertions) {
+            "windows-debug"
+        } else {
+            "windows-release"
+        };
+        let mut response = self
+            .client
+            .post(format!(
+                "{}/api/gameplay/build?target={target}",
+                self.origin
+            ))
+            .header("Origin", &self.origin)
+            .config()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(600)))
+            .build()
+            .send_empty()
+            .map_err(|e| e.to_string())?;
+        let status = response.status();
+        let data = response
+            .body_mut()
+            .with_config()
+            .limit(256 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|e| e.to_string())?;
+        if status != 200 {
+            return Err(String::from_utf8_lossy(&data).into_owned());
+        }
+        let (signature, bytes) = data
+            .split_at_checked(64)
+            .ok_or("incomplete gameplay module")?;
+        let hash = release::digest(bytes);
+        let message = format!(
+            "FalxEditor/1/{}/gameplay-{target}/{hash}",
+            self.server.project
+        );
+        UnparsedPublicKey::new(&ED25519, self.server.builder)
+            .verify(message.as_bytes(), signature)
+            .map_err(|_| "Gameplay signature mismatch")?;
+        if bytes.is_empty() {
+            bridge::set_factory(None);
+            return Ok(());
+        }
+        if !cfg!(feature = "shared-runtime") {
+            return Err("Build the native editor with build-editor-win to use Rust gameplay".into());
+        }
+        let (expected, bytes) = bytes
+            .split_at_checked(32)
+            .ok_or("incomplete engine fingerprint")?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let actual = bridge::engine_fingerprint(exe.parent().ok_or("missing engine directory")?)
+            .map_err(|e| e.to_string())?;
+        if expected != actual {
+            return Err("工程服务器的引擎与本机不同，请使用同一构建的编辑器".into());
+        }
+        let hash = release::digest(bytes);
+        let file = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("missing local app data")?)
+            .join("FalxEngine/gameplay")
+            .join(format!("{hash}.dll"));
+        if fs::read(&file).as_deref().ok() != Some(bytes) {
+            release::atomic_write(&file, bytes).map_err(|e| e.0)?;
+        }
+        let file = file.canonicalize().map_err(|e| e.to_string())?;
+        if release::digest(&fs::read(&file).map_err(|e| e.to_string())?) != hash {
+            return Err("Gameplay file changed".into());
+        }
+        // SAFETY: the pinned project builder signed this exact local build.
+        let factory = unsafe { bridge::load(&file, &hash) }.map_err(|e| e.0)?;
+        bridge::set_factory(Some(factory));
+        Ok(())
+    }
+
     pub fn fetch_library(&self) -> Result<ShaderLibrary, String> {
         let bytes = self
             .client

@@ -27,19 +27,19 @@ def office_scene(project, uid, name, objects):
     """The generator assigns IDs when geometry is emitted. Derive local sibling order separately."""
     objects = list(objects)
     next_id = max((node["id"] for node in objects), default=0) + 1
-    script = project / "scripts/roam.rhai"
+    behavior = project / "gameplay/roam.rs"
     ui = project / "assets/ui/roam.ui.toml"
-    if script.exists() and ui.exists():
+    if behavior.exists() and ui.exists():
         camera = next(node["id"] for node in objects if node.get("camera", {}).get("is_main"))
-        script_id = tomllib.loads(script.with_suffix(".rhai.meta").read_text(encoding="utf8"))["uid"]
+        behavior_id = tomllib.loads(behavior.with_suffix(".rs.meta").read_text(encoding="utf8"))["uid"]
         ui_id = tomllib.loads(ui.read_text(encoding="utf8"))["uid"]
         objects.append(dict(id=next_id, name="Tour UI", ui_document=dict(asset=ui_id)))
-        binding = dict(key=1, enabled=True, script=script_id, overrides=dict(
+        binding = dict(key=1, enabled=True, behavior=behavior_id, overrides=dict(
             camera=dict(entity=camera, component="falx.camera"),
             tour_ui=dict(entity=next_id, component="falx.ui_document"),
             move_speed=1.65,
         ))
-        objects.append(dict(id=next_id + 1, name="Tour Controller", scripts=dict(bindings=[binding])))
+        objects.append(dict(id=next_id + 1, name="Tour Controller", behaviors=dict(bindings=[binding])))
         next_id += 2
 
     siblings = Counter()

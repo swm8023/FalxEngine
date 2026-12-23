@@ -5,7 +5,6 @@ use crate::fileloader::cooked::SceneAsset;
 use crate::fileloader::uid::AssetUid;
 use crate::foundation::{Result, WorldId};
 use crate::gameplay::components::GameplayValue;
-use crate::gameplay::rhai_host::RhaiGameplayHost;
 use crate::scene::{AssetStore, World};
 use crate::ui::{UiDrawList, UiEvent, mount_ui_layout, unmount_ui_layout};
 use std::collections::BTreeMap;
@@ -51,7 +50,7 @@ pub enum PlayStatus {
     Faulted(String),
 }
 
-/// Deferred structural commands queued by entity scripts and flushed safely after hook exit.
+/// Deferred structural commands queued by entity behaviors and flushed safely after hook exit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeferredGameplayCmd {
     LoadScene(String),
@@ -83,13 +82,24 @@ impl GameplayContext<'_> {
     }
 }
 
-/// Native Rust extensibility contract implemented by `RhaiGameplayHost` and optional Rust modes.
+/// One instance per enabled binding. Systems may also be registered on ctx.world.systems.
 pub trait GameplayHost: Send + Sync {
-    fn on_start(&mut self, ctx: &mut GameplayContext<'_>) -> Result<()>;
-    fn on_ui_event(&mut self, ctx: &mut GameplayContext<'_>, event: &UiEvent) -> Result<()>;
-    fn on_update(&mut self, ctx: &mut GameplayContext<'_>, dt: f32) -> Result<()>;
-    fn on_stop(&mut self, ctx: &mut GameplayContext<'_>) -> Result<()>;
+    fn on_start(&mut self, _ctx: &mut GameplayContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn on_ui_event(&mut self, _ctx: &mut GameplayContext<'_>, _event: &UiEvent) -> Result<()> {
+        Ok(())
+    }
+    fn on_update(&mut self, _ctx: &mut GameplayContext<'_>, _dt: f32) -> Result<()> {
+        Ok(())
+    }
+    fn on_stop(&mut self, _ctx: &mut GameplayContext<'_>) -> Result<()> {
+        Ok(())
+    }
 }
+
+/// The factory is captured at Play start. Map switches retain that exact version.
+pub type GameplayFactory = fn(&str) -> Option<Box<dyn GameplayHost>>;
 
 /// Project-level configuration bound to a `PlaySession`.
 #[derive(Clone, Debug)]
@@ -98,7 +108,7 @@ pub struct PlayConfig {
     pub default_font: Option<AssetUid>,
     pub scenes: BTreeMap<String, AssetUid>,
     pub ui_layouts: BTreeMap<String, AssetUid>,
-    pub max_operations_per_frame: u64,
+    pub factory: Option<GameplayFactory>,
 }
 
 impl Default for PlayConfig {
@@ -108,7 +118,7 @@ impl Default for PlayConfig {
             default_font: None,
             scenes: BTreeMap::new(),
             ui_layouts: BTreeMap::new(),
-            max_operations_per_frame: crate::gameplay::rhai_host::DEFAULT_MAX_OPERATIONS_PER_FRAME,
+            factory: super::bridge::factory(),
         }
     }
 }
@@ -156,7 +166,7 @@ fn resolve_asset_ref(
 
 use crate::ecs::{
     Entity,
-    fields::{Binding, Scripts, UiDocument},
+    fields::{Behaviors, Binding, UiDocument},
 };
 use crate::gameplay::properties::{self, Values};
 use crate::ui::UiInstance;
@@ -206,8 +216,8 @@ impl Instance {
     }
 }
 
-/// Active Play simulation session managing script instances,
-/// asynchronous script/UI readiness, error containment, and deferred multi-map transitions.
+/// Active Play simulation session managing behavior instances,
+/// asynchronous behavior/UI readiness, error containment, and deferred multi-map transitions.
 pub struct PlaySession {
     pub config: PlayConfig,
     pub status: PlayStatus,
@@ -216,7 +226,7 @@ pub struct PlaySession {
     order: Vec<u32>,
     instances: Vec<Instance>,
     mounts: BTreeMap<Entity, Mount>,
-    scripted: bool,
+    has_bindings: bool,
     waiting_seconds: f32,
     pending_scene_switch: Option<AssetUid>,
     scene_stream_requested: Option<AssetUid>,
@@ -236,7 +246,7 @@ impl PlaySession {
             order: vec![],
             instances: vec![],
             mounts: BTreeMap::new(),
-            scripted: false,
+            has_bindings: false,
             waiting_seconds: 0.0,
             pending_scene_switch: None,
             scene_stream_requested: None,
@@ -254,8 +264,8 @@ impl PlaySession {
         self.instances.clear();
         self.waiting_seconds = 0.;
         self.order = scene.entities.iter().map(|r| r.id).collect();
-        self.scripted = scene.entities.iter().any(|r| {
-            r.read::<Scripts>()
+        self.has_bindings = scene.entities.iter().any(|r| {
+            r.read::<Behaviors>()
                 .ok()
                 .flatten()
                 .is_some_and(|b| b.bindings.iter().any(|b| b.enabled))
@@ -290,8 +300,8 @@ impl PlaySession {
         matches!(self.status, PlayStatus::Paused)
     }
 
-    pub fn has_scripts(&self) -> bool {
-        self.scripted || !self.instances.is_empty()
+    pub fn has_behaviors(&self) -> bool {
+        self.has_bindings || !self.instances.is_empty()
     }
 
     pub fn fault_message(&self) -> Option<&str> {
@@ -421,7 +431,7 @@ impl PlaySession {
     }
     fn desired(&self, w: &mut World) -> Vec<(Entity, Binding)> {
         let mut rows = Vec::new();
-        let mut add = |e: Entity, b: &Scripts| {
+        let mut add = |e: Entity, b: &Behaviors| {
             for binding in &b.bindings {
                 if binding.enabled {
                     rows.push((e, binding.clone()));
@@ -430,14 +440,14 @@ impl PlaySession {
         };
         for id in &self.order {
             if let Some(&entity) = w.source_id_to_entity.get(id)
-                && let Some(list) = w.ecs.get::<Scripts>(entity)
+                && let Some(list) = w.ecs.get::<Behaviors>(entity)
             {
                 add(entity, list);
             }
         }
         let mut ui = w
             .ecs
-            .query::<(Entity, &UiInstance, &Scripts)>()
+            .query::<(Entity, &UiInstance, &Behaviors)>()
             .iter(&w.ecs)
             .collect::<Vec<_>>();
         ui.sort_by_key(|(_, i, _)| (i.1, i.2));
@@ -449,11 +459,11 @@ impl PlaySession {
     fn prepare(
         &self,
         w: &World,
-        asset: &crate::fileloader::cooked::ScriptAsset,
+        asset: &crate::fileloader::cooked::BehaviorAsset,
         e: Entity,
         binding: Binding,
     ) -> Result<Instance> {
-        let props = properties::resolve(&asset.source, &binding.overrides)?;
+        let props = properties::resolve_fields(&asset.properties, &binding.overrides)?;
         let mut page = w
             .ecs
             .get::<UiInstance>(e)
@@ -479,11 +489,16 @@ impl PlaySession {
                 }
             }
         }
-        let host = RhaiGameplayHost::compile(
-            &asset.name,
-            &asset.source,
-            self.config.max_operations_per_frame,
-        )?;
+        let host = self
+            .config
+            .factory
+            .and_then(|create| create(&asset.name))
+            .ok_or_else(|| {
+                crate::foundation::Error(format!(
+                    "Rust behavior '{}' is not registered in this gameplay module",
+                    asset.name
+                ))
+            })?;
         let id = w
             .ecs
             .get::<crate::ecs::document::PersistentId>(e)
@@ -496,7 +511,7 @@ impl PlaySession {
             page,
             properties: props,
             started: false,
-            host: Box::new(host),
+            host,
         })
     }
     pub(crate) fn step_gameplay(
@@ -521,7 +536,7 @@ impl PlaySession {
                 self.invoke(&mut item, Hook::Stop, w, a);
             }
         }
-        // Streaming may span frames. Do not call a script before its referenced UI has a layout.
+        // Streaming may span frames. Do not call a behavior before its referenced UI has a layout.
         let missing = self
             .order
             .iter()
@@ -535,8 +550,8 @@ impl PlaySession {
             .or_else(|| {
                 desired
                     .iter()
-                    .find(|(_, b)| a.get_script_by_uid(b.script).is_none())
-                    .map(|(_, b)| b.script)
+                    .find(|(_, b)| a.get_behavior_by_uid(b.behavior).is_none())
+                    .map(|(_, b)| b.behavior)
             });
         if let Some(uid) = missing {
             self.waiting_seconds += dt.max(0.);
@@ -553,9 +568,9 @@ impl PlaySession {
                 active.push(old.remove(i));
                 continue;
             }
-            let (_, script) = a.get_script_by_uid(b.script).unwrap();
+            let (_, behavior) = a.get_behavior_by_uid(b.behavior).unwrap();
             let key = b.key;
-            match self.prepare(w, &script, e, b) {
+            match self.prepare(w, &behavior, e, b) {
                 Ok(item) => active.push(item),
                 Err(err) => {
                     let id = w
@@ -564,8 +579,8 @@ impl PlaySession {
                         .map(|p| p.0)
                         .unwrap_or(0);
                     self.fault(
-                        "script_compile",
-                        format!("{} entity {id} binding {key}: {err}", script.name),
+                        "behavior_bind",
+                        format!("{} entity {id} binding {key}: {err}", behavior.name),
                     );
                     break;
                 }

@@ -484,7 +484,7 @@ mod tests {
         let title_uid = AssetUid::deterministic("test", "/assets/scenes/title");
         let arena_uid = AssetUid::deterministic("test", "/assets/scenes/arena");
         let ui_uid = AssetUid::deterministic("test", "/assets/ui/title");
-        let script_uid = AssetUid::deterministic("test", "/scripts/title_mode");
+        let behavior_uid = AssetUid::deterministic("test", "/gameplay/title_mode");
         let font_uid = AssetUid::deterministic("test", "/assets/fonts/sans");
 
         let excluded = AssetUid::deterministic("test", "editor_ui");
@@ -498,8 +498,8 @@ mod tests {
                     .unwrap(),
             );
         }
-        let mut preview =
-            SceneToml::new(arena_uid, "Arena".into(), vec![]).with_controller(script_uid, excluded);
+        let mut preview = SceneToml::new(arena_uid, "Arena".into(), vec![])
+            .with_controller(behavior_uid, excluded);
         preview.entities[0].put(falx_runtime::ecs::fields::EditorOnly {});
         let manifest = ProjectManifest {
             name: "MultiMapDemo".into(),
@@ -517,7 +517,7 @@ mod tests {
         files.insert(
             "assets/scenes/title.scene.toml".into(),
             SceneToml::new(title_uid, "Title".into(), vec![])
-                .with_controller(script_uid, ui_uid)
+                .with_controller(behavior_uid, ui_uid)
                 .to_toml_bytes()
                 .unwrap(),
         );
@@ -532,12 +532,13 @@ mod tests {
                 .unwrap(),
         );
         files.insert(
-            "scripts/title_mode.rhai".into(),
-            format!("// @property popup asset = {{\"asset\":\"{dynamic}\"}}\nfn on_start(ctx) {{ ctx.log(\"hi\"); }}").into_bytes(),
+            "gameplay/title_mode.rs".into(),
+            format!("// @property popup asset = {{\"asset\":\"{dynamic}\"}}\npub struct Behavior;")
+                .into_bytes(),
         );
         files.insert(
-            "scripts/title_mode.rhai.meta".into(),
-            format!("uid = \"{script_uid}\"\nimporter_version = 1\nkind = \"script\"\n")
+            "gameplay/title_mode.rs.meta".into(),
+            format!("uid = \"{behavior_uid}\"\nimporter_version = 1\nkind = \"behavior\"\n")
                 .into_bytes(),
         );
         files.insert(
@@ -563,7 +564,7 @@ mod tests {
         assert!(cooked.contains_key(&title_uid), "missing entry scene");
         assert!(cooked.contains_key(&arena_uid), "missing secondary scene");
         assert!(cooked.contains_key(&ui_uid), "missing UI layout");
-        assert!(cooked.contains_key(&script_uid), "missing Rhai script");
+        assert!(cooked.contains_key(&behavior_uid), "missing Rust behavior");
         assert!(cooked.contains_key(&font_uid), "missing font");
 
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -626,7 +627,7 @@ mod tests {
             assert!(mount.entries().contains_key(&title_uid));
             assert!(mount.entries().contains_key(&arena_uid));
             assert!(mount.entries().contains_key(&ui_uid));
-            assert!(mount.entries().contains_key(&script_uid));
+            assert!(mount.entries().contains_key(&behavior_uid));
             assert!(mount.entries().contains_key(&font_uid));
         }
     }

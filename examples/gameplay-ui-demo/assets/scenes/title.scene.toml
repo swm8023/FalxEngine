@@ -66,4 +66,4 @@ id = 7
 "falx.hierarchy" = { version = 1, order = 6 }
 "falx.visibility" = { version = 1, value = true }
 "falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.scripts" = { version = 1, bindings = [{ key = 1, script = "a1000005-0000-4000-8000-000000000001", enabled = true, overrides = { ui = { entity = 6, component = "falx.ui_document" } } }] }
+"falx.behaviors" = { version = 1, bindings = [{ key = 1, behavior = "a1000005-0000-4000-8000-000000000001", enabled = true, overrides = { ui = { entity = 6, component = "falx.ui_document" } } }] }

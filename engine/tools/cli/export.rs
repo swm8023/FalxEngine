@@ -178,6 +178,7 @@ pub fn bundle_from_store_with_options(
 ) -> Result<Vec<u8>> {
     let staging = Staging::new(root)?;
     let cloud = opts.cloud.clone();
+    let profiler = opts.profiler;
     let result = bundle(
         root, &staging, target, store, manifest, settings, registry, opts,
     )?;
@@ -191,6 +192,7 @@ pub fn bundle_from_store_with_options(
             manifest,
             settings,
             registry,
+            Some(profiler),
         )?;
     }
     Ok(result)
@@ -215,6 +217,7 @@ pub fn build_cloud(
         manifest,
         settings,
         registry,
+        None,
     )
 }
 
@@ -256,10 +259,21 @@ fn bundle(
         opts.cloud
             .map(|(addr, source)| (addr, crate::native_project::project_id(&source))),
     )?;
+    let source = if binding.is_none() {
+        crate::gameplay::source(root, store, registry)?
+    } else {
+        None
+    };
     let prof_features: &[&str] = if opts.profiler { &["profiler"] } else { &[] };
     match target {
         Target::Web => {
-            web_build::player_with_profiler(root, &player, opts.profiler, binding.is_some())?;
+            web_build::player_with_profiler(
+                root,
+                &player,
+                opts.profiler,
+                binding.is_some(),
+                source.as_deref(),
+            )?;
             let server_bin = web_build::host_binary_with_features(
                 root,
                 "falx-web-server",
@@ -322,6 +336,7 @@ fn bundle(
                 Some(natives),
                 &features,
                 binding.as_deref(),
+                source.as_deref(),
             )?;
             fs::copy(path.join("falx-native.exe"), player.join("FalxGame.exe"))?;
             if opts.profiler {

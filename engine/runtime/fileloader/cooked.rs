@@ -1,6 +1,6 @@
 use super::shader::ShaderLibrary;
 pub use super::ui_asset::{
-    BootManifest, FONT_MAGIC, FontAsset, SCRIPT_MAGIC, ScriptAsset, UI_LAYOUT_MAGIC, UiAlignItems,
+    BootManifest, FONT_MAGIC, FontAsset, BEHAVIOR_MAGIC, BehaviorAsset, UI_LAYOUT_MAGIC, UiAlignItems,
     UiBorderDef, UiDisplay, UiFlexDirection, UiFlexWrap, UiImageDef, UiImageScaleMode,
     UiJustifyContent, UiLayoutAsset, UiNodeDef, UiOutlineDef, UiOverflowAxis, UiPositionType,
     UiRectDef, UiStyleDef, UiTextAlign, UiTextDef, UiVal, UiWidgetDef,
@@ -1869,7 +1869,7 @@ pub enum CookedAsset {
     ShaderLibrary(ShaderLibrary),
     AnimationClip(AnimationClipAsset),
     UiLayout(UiLayoutAsset),
-    Script(ScriptAsset),
+    Behavior(BehaviorAsset),
     Font(FontAsset),
 }
 
@@ -1884,7 +1884,7 @@ impl CookedAsset {
             Self::ShaderLibrary(_) => ResourceKind::ShaderLibrary,
             Self::AnimationClip(_) => ResourceKind::AnimationClip,
             Self::UiLayout(_) => ResourceKind::UiLayout,
-            Self::Script(_) => ResourceKind::Script,
+            Self::Behavior(_) => ResourceKind::Behavior,
             Self::Font(_) => ResourceKind::Font,
         }
     }
@@ -1899,7 +1899,7 @@ impl CookedAsset {
             | Self::Ibl(_)
             | Self::ShaderLibrary(_)
             | Self::AnimationClip(_)
-            | Self::Script(_)
+            | Self::Behavior(_)
             | Self::Font(_) => Vec::new(),
         }
     }
@@ -1914,7 +1914,7 @@ impl CookedAsset {
             Self::ShaderLibrary(s) => s.encode(),
             Self::AnimationClip(a) => a.encode(),
             Self::UiLayout(u) => u.encode(),
-            Self::Script(s) => s.encode(),
+            Self::Behavior(s) => s.encode(),
             Self::Font(f) => f.encode(),
         }
     }
@@ -1931,7 +1931,7 @@ impl CookedAsset {
             ResourceKind::ShaderLibrary => Self::ShaderLibrary(ShaderLibrary::decode(bytes)?),
             ResourceKind::AnimationClip => Self::AnimationClip(AnimationClipAsset::decode(bytes)?),
             ResourceKind::UiLayout => Self::UiLayout(UiLayoutAsset::decode(bytes)?),
-            ResourceKind::Script => Self::Script(ScriptAsset::decode(bytes)?),
+            ResourceKind::Behavior => Self::Behavior(BehaviorAsset::decode(bytes)?),
             ResourceKind::Font => Self::Font(FontAsset::decode(bytes)?),
         })
     }
@@ -1952,7 +1952,7 @@ impl CookedAsset {
                 b if b == MATERIAL_MAGIC => return Ok(ResourceKind::Material),
                 b if b == ANIMATION_MAGIC => return Ok(ResourceKind::AnimationClip),
                 b if b == UI_LAYOUT_MAGIC => return Ok(ResourceKind::UiLayout),
-                b if b == SCRIPT_MAGIC => return Ok(ResourceKind::Script),
+                b if b == BEHAVIOR_MAGIC => return Ok(ResourceKind::Behavior),
                 b if b == FONT_MAGIC => return Ok(ResourceKind::Font),
                 _ => {}
             }
@@ -2026,9 +2026,9 @@ mod tests {
                     ..Default::default()
                 }]),
             }),
-            CookedAsset::Script(ScriptAsset {
+            CookedAsset::Behavior(BehaviorAsset {
                 name: "mode".into(),
-                source: "fn on_start(ctx) {}".into(),
+                properties: vec![],
             }),
             CookedAsset::Font(FontAsset {
                 name: "fallback".into(),

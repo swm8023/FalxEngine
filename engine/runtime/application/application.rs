@@ -492,7 +492,7 @@ impl Application {
                         Vec::new()
                     };
 
-                    // Stage 3: Entity Rhai / Rust hooks + deferred UI commands
+                    // Stage 3: Entity Rust hooks + deferred UI commands
                     if session.is_running() {
                         ecs_stage!(
                             w,

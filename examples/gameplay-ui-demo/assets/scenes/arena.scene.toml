@@ -75,4 +75,4 @@ id = 8
 "falx.hierarchy" = { version = 1, order = 7 }
 "falx.visibility" = { version = 1, value = true }
 "falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.scripts" = { version = 1, bindings = [{ key = 1, script = "a1000005-0000-4000-8000-000000000002", enabled = true, overrides = { ui = { entity = 7, component = "falx.ui_document" } } }] }
+"falx.behaviors" = { version = 1, bindings = [{ key = 1, behavior = "a1000005-0000-4000-8000-000000000002", enabled = true, overrides = { ui = { entity = 7, component = "falx.ui_document" } } }] }

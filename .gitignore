@@ -8,9 +8,9 @@
 /examples/tiengen-demo/
 # Only the authored tour is shared. The imported office and its art stay local.
 /examples/college-office/**
-!/examples/college-office/scripts/
-!/examples/college-office/scripts/roam.rhai
-!/examples/college-office/scripts/roam.rhai.meta
+!/examples/college-office/gameplay/
+!/examples/college-office/gameplay/roam.rs
+!/examples/college-office/gameplay/roam.rs.meta
 !/examples/college-office/mobile/
 !/examples/college-office/mobile/office.shader.toml
 !/examples/college-office/mobile/office.wesl

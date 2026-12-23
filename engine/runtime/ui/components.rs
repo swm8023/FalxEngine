@@ -8,7 +8,7 @@ use crate::fileloader::cooked::{
 use crate::fileloader::uid::AssetUid;
 use std::collections::HashMap;
 
-/// Stable string identifier for addressing a UI entity from Gameplay scripts and events.
+/// Stable string identifier for addressing a UI entity from Gameplay behaviors and events.
 #[derive(Component, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct UiId(pub String);
 

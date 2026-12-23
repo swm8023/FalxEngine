@@ -175,6 +175,8 @@ mod windows_player {
     }
 
     fn open_mounted_scene(path: &Path) -> Result<MountedScene> {
+        #[cfg(feature = "project-gameplay")]
+        falx_runtime::gameplay::bridge::set_factory(Some(falx_gameplay::create));
         let canonical = path.canonicalize()?;
         let directory = if canonical.is_dir() {
             canonical.as_path()
@@ -273,12 +275,20 @@ mod windows_player {
         req_rx: Option<Receiver<AssetUid>>,
     ) -> Result<(Receiver<StreamMessage>, thread::JoinHandle<Result<()>>)> {
         let (tx, rx) = sync_channel::<StreamMessage>(32);
-        let handle = thread::Builder::new()
-            .name("AssetIO".into())
-            .spawn(move || -> Result<()> {
-                falx_runtime::profile_thread!("AssetIO");
-                stream_package_with_requests(entry_scene, extra_roots, loader, &stop, req_rx, tx)
-            })?;
+        let handle =
+            thread::Builder::new()
+                .name("AssetIO".into())
+                .spawn(move || -> Result<()> {
+                    falx_runtime::profile_thread!("AssetIO");
+                    stream_package_with_requests(
+                        entry_scene,
+                        extra_roots,
+                        loader,
+                        &stop,
+                        req_rx,
+                        tx,
+                    )
+                })?;
         Ok((rx, handle))
     }
 

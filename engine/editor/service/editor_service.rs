@@ -58,12 +58,12 @@ fn renumber(scene: &mut SceneToml) {
         *order += 1;
     }
 }
-fn script_source(project: &DirectoryProject, uid: AssetUid) -> Result<&str> {
+fn behavior_source(project: &DirectoryProject, uid: AssetUid) -> Result<&str> {
     let record = project
         .registry
         .get(uid)
-        .filter(|r| r.kind == ResourceKind::Script)
-        .ok_or_else(|| Error(format!("missing script {uid}")))?;
+        .filter(|r| r.kind == ResourceKind::Behavior)
+        .ok_or_else(|| Error(format!("missing behavior {uid}")))?;
     let path = &record.source_file;
     std::str::from_utf8(
         project
@@ -90,9 +90,9 @@ fn inspector_snapshot(project: &DirectoryProject, scene: &SceneToml) -> Result<V
                 v[field] = item;
             }
         }
-        if let Some(list) = r.read::<falx_runtime::ecs::fields::Scripts>()? {
+        if let Some(list) = r.read::<falx_runtime::ecs::fields::Behaviors>()? {
             for b in list.bindings {
-                if let Err(err) = script_source(project, b.script)
+                if let Err(err) = behavior_source(project, b.behavior)
                     .and_then(|src| falx_runtime::gameplay::properties::resolve(src, &b.overrides))
                 {
                     v["bindingErrors"][b.key.to_string()] = json!(err.0);
@@ -1144,26 +1144,28 @@ impl Editor {
             let mut target = &mut *data;
             if let Some(binding) = binding {
                 ensure(
-                    key == "falx.scripts",
-                    "only script fields take binding keys",
+                    key == "falx.behaviors",
+                    "only behavior fields take binding keys",
                 )?;
                 target = target["bindings"]
                     .as_array_mut()
                     .and_then(|items| items.iter_mut().find(|b| b["key"] == binding))
-                    .ok_or_else(|| Error(format!("entity {id} has no script binding {binding}")))?;
+                    .ok_or_else(|| {
+                        Error(format!("entity {id} has no behavior binding {binding}"))
+                    })?;
                 ensure(
                     matches!(
                         path.first().map(String::as_str),
-                        Some("overrides" | "enabled" | "script")
+                        Some("overrides" | "enabled" | "behavior")
                     ),
                     "cannot change binding identity",
                 )?;
                 if parents == ["overrides"]
                     && let Some(v) = value.as_ref()
                 {
-                    let script: AssetUid = serde_json::from_value(target["script"].clone())
+                    let behavior: AssetUid = serde_json::from_value(target["behavior"].clone())
                         .map_err(|e| Error(e.to_string()))?;
-                    let source = script_source(project, script)?;
+                    let source = behavior_source(project, behavior)?;
                     let property = falx_runtime::gameplay::properties::schema(source)?
                         .into_iter()
                         .find(|p| &p.name == field)
@@ -1199,12 +1201,12 @@ impl Editor {
             .active_scene_toml()
             .and_then(|scene| inspector_snapshot(&self.project, &scene))
             .ok();
-        let scripts: BTreeMap<_, _> = self
+        let behaviors: BTreeMap<_, _> = self
             .project
             .registry
             .records
             .values()
-            .filter(|r| r.kind == ResourceKind::Script)
+            .filter(|r| r.kind == ResourceKind::Behavior)
             .filter_map(|r| {
                 let source = std::str::from_utf8(self.project.files.get(&r.source_file)?).ok()?;
                 let schema = match falx_runtime::gameplay::properties::schema(source) {
@@ -1267,7 +1269,7 @@ impl Editor {
             "postProcess": self.project.settings.post_process,
             "postProcessDefaults": PostProcessSettings::default(),
             "postProcessBypass": self.post_process_bypass,
-            "scene":scene,"componentTypes":registry().0.values().collect::<Vec<_>>(),"scripts":scripts,
+            "scene":scene,"componentTypes":registry().0.values().collect::<Vec<_>>(),"behaviors":behaviors,
             "assets": assets,
             "pendingWrites": sync.writes,
             "pendingDeletes": sync.deletes,
@@ -1290,19 +1292,19 @@ mod tests {
         let root = ed.add_entity("empty", None, None).unwrap();
         let child = ed.add_entity("empty", Some(root), None).unwrap();
         let asset = AssetUid::deterministic("test", "layout");
-        let script = AssetUid::deterministic("test", "script");
+        let behavior = AssetUid::deterministic("test", "behavior");
         ed.change_component(
             child,
             "falx.ui_document",
             Some(serde_json::json!({"version":1,"asset":asset})),
         )
         .unwrap();
-        ed.change_component(root,"falx.scripts",Some(serde_json::json!({"version":1,"bindings":[
-            {"key":1,"enabled":true,"script":script,"overrides":{"panel":{"entity":child,"component":"falx.ui_document"}}}
+        ed.change_component(root,"falx.behaviors",Some(serde_json::json!({"version":1,"bindings":[
+            {"key":1,"enabled":true,"behavior":behavior,"overrides":{"panel":{"entity":child,"component":"falx.ui_document"}}}
         ]}))).unwrap();
         ed.edit_component_field(
             root,
-            "falx.scripts",
+            "falx.behaviors",
             Some(1),
             &["enabled".into()],
             Some(json!(false)),
@@ -1311,7 +1313,7 @@ mod tests {
         assert!(
             ed.edit_component_field(
                 root,
-                "falx.scripts",
+                "falx.behaviors",
                 Some(9),
                 &["enabled".into()],
                 Some(json!(true))
@@ -1325,7 +1327,7 @@ mod tests {
         let doc = ed.project.active_scene_toml().unwrap();
         assert_eq!(doc.entities[0].id, copy);
         assert_eq!(
-            doc.entities[0].require::<Scripts>().unwrap().bindings[0].overrides["panel"]["entity"],
+            doc.entities[0].require::<Behaviors>().unwrap().bindings[0].overrides["panel"]["entity"],
             doc.entities[1].id
         );
         assert!(ed.remove_entity(child).is_err());
@@ -1441,29 +1443,28 @@ mod tests {
         assert_eq!(reopened.manifest.entry_scene, entry_uid);
         assert_eq!(reopened.active_scene, second_uid);
 
-        // Add a Rhai script and bind it to Cube via component edit + Undo/Redo.
+        // Add a Rust behavior and bind it to Cube via component edit + Undo/Redo.
         let mut editor = Editor::new(reopened);
-        let script_uid = AssetUid::deterministic("pie.test", "/scripts/move_cube");
+        let behavior_uid = AssetUid::deterministic("pie.test", "/gameplay/move_cube");
         editor.project.set_file(
-            "scripts/move_cube.rhai".into(),
-            b"fn on_update(ctx, dt) { let c = ctx.world.find_entity(\"Cube\"); if c > 0 { let p = ctx.world.get_position(c); ctx.world.set_position(c, p[0] + dt * 5.0, p[1], p[2]); } }"
-                .to_vec(),
+            "gameplay/move_cube.rs".into(),
+            b"pub struct Behavior;".to_vec(),
         );
         editor.project.set_file(
-            "scripts/move_cube.rhai.meta".into(),
-            format!("uid = \"{script_uid}\"\nimporter_version = 1\nkind = \"script\"\n")
+            "gameplay/move_cube.rs.meta".into(),
+            format!("uid = \"{behavior_uid}\"\nimporter_version = 1\nkind = \"behavior\"\n")
                 .into_bytes(),
         );
         editor.project.rescan().unwrap();
         editor.switch_scene(entry_uid).unwrap();
         editor.acknowledge_save();
 
-        let key = "falx.scripts";
+        let key = "falx.behaviors";
         editor
             .change_component(
                 4,
                 key,
-                Some(json!({"bindings":[{"key":1,"script":script_uid,"enabled":true}]})),
+                Some(json!({"bindings":[{"key":1,"behavior":behavior_uid,"enabled":true}]})),
             )
             .unwrap();
         let attached = |e: &Editor| {
@@ -1507,7 +1508,30 @@ mod tests {
             .0
             .translation;
 
+        struct Move;
+        impl falx_runtime::gameplay::GameplayHost for Move {
+            fn on_update(
+                &mut self,
+                ctx: &mut falx_runtime::gameplay::GameplayContext<'_>,
+                dt: f32,
+            ) -> falx_runtime::foundation::Result<()> {
+                ctx.world
+                    .ecs
+                    .get_mut::<LocalTransform>(ctx.owner.unwrap())
+                    .unwrap()
+                    .0
+                    .translation[0] += 5. * dt;
+                Ok(())
+            }
+        }
         let play_cfg = PlayConfig {
+            factory: Some(|name| {
+                if name == "/gameplay/move_cube" {
+                    Some(Box::new(Move))
+                } else {
+                    None
+                }
+            }),
             world_id: WORLD_PLAY,
             ..Default::default()
         };

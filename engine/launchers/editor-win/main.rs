@@ -26,3 +26,6 @@ mod win;
 fn main() {
     host::run();
 }
+
+#[cfg(all(windows, feature = "shared-runtime"))]
+extern crate falx_engine;

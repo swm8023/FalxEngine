@@ -40,7 +40,7 @@ export default defineConfig({
       "/cloud/": backend,
       "^/assets/": backend,
       "^/(project\\.toml|settings/)": backend,
-      "^/(editor-runtime\\.js|editor-runtime_bg\\.wasm|zstd-decoder\\.js|zstd-decoder_bg\\.wasm|zstd-worker\\.js|zstd-pool\\.js|engine\\.js|file-system\\.js|shaders\\.fshader|texture-check\\.wgsl|compute-check\\.wgsl)(\\?|$)": backend,
+      "^/(editor-runtime\\.js|editor-runtime_bg\\.wasm|zstd-decoder\\.js|zstd-decoder_bg\\.wasm|zstd-worker\\.js|zstd-pool\\.js|engine\\.js|gameplay\\.js|file-system\\.js|shaders\\.fshader|texture-check\\.wgsl|compute-check\\.wgsl)(\\?|$)": backend,
     },
   },
   build: {

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createServer, request } from "node:http";
 import { once } from "node:events";
 import { resolve } from "node:path";
@@ -9,7 +9,7 @@ import { chromium } from "playwright";
 import { extractExport } from "./zip-test-utils.mjs";
 
 const exe = process.platform === "win32" ? ".exe" : "";
-const arenaScript = "a1000005-0000-4000-8000-000000000002";
+const arenaBehavior = "a1000005-0000-4000-8000-000000000002";
 const manifestPath = "/cloud/web.manifest";
 const object = desc => "/cloud/objects/" + desc.hash;
 
@@ -83,7 +83,7 @@ test("signed release is lazy, persists offline and pins an open map to its initi
   const root = resolve(await mkdtemp("build/verification/cloud-"));
   const project = resolve(root, "demo");
   await cp("examples/gameplay-ui-demo", project, { recursive: true, filter: path => !path.endsWith(".falx") });
-  // Only one of these layouts is needed by the player, through a script default.
+  // Only one of these layouts is needed by the player, through a behavior default.
   const popup = "a1000002-0000-4000-8000-000000000003";
   const tools = "a1000002-0000-4000-8000-000000000004";
   for (const [name, uid] of [["popup", popup], ["tools", tools]]) {
@@ -101,10 +101,10 @@ id = 8
 "falx.editor_only" = { version = 1 }
 "falx.ui_document" = { version = 1, asset = "${tools}" }
 `);
-  const titleScript = resolve(project, "scripts/title_mode.rhai");
-  await writeFile(titleScript, `// @property popup asset = {"asset":"${popup}"}\n` +
-    (await readFile(titleScript, "utf8")).replace("fn on_start(ctx) {",
-      'fn on_start(ctx) {\n    ctx.log(ctx.properties.popup);'));
+  const titleBehavior = resolve(project, "gameplay/title_mode.rs");
+  await writeFile(titleBehavior, `// @property popup asset = {"asset":"${popup}"}\n` +
+    (await readFile(titleBehavior, "utf8")).replace('ctx.log("TITLE_STARTED");',
+      'ctx.log("TITLE_STARTED"); ctx.log(ctx.properties["popup"]["asset"].as_str().unwrap().to_owned());'));
   const dir = resolve(project, ".falx/deploy");
   const player = resolve(root, "player");
   const zip = resolve(root, "web.zip");
@@ -142,6 +142,7 @@ id = 8
   assert.deepEqual(await signed(editor), initial);
   const first = JSON.parse(initial.subarray(64));
   assert.equal(first.boot.version, 2);
+  assert.equal(first.abi, 3);
   assert.equal(first.boot.ui_layouts["/assets/ui/popup"], popup);
   assert.ok(first.assets[popup]);
   assert.ok(!first.assets[tools] && !first.boot.ui_layouts["/assets/ui/tools"]);
@@ -155,26 +156,26 @@ id = 8
   const old = await title(browser, base);
   assert.ok((await old.evaluate(() => window.__falxEngine.playState().logs)).includes(popup));
   assert.ok(requests.includes(object(first.shaders)) && requests.includes(object(first.gameplay)));
-  assert.ok(!requests.includes(object(first.assets[arenaScript])));
-  const script = resolve(project, "scripts/arena_mode.rhai");
-  await writeFile(script, (await readFile(script, "utf8")).replace("ARENA_STARTED", "ARENA_UPDATED"));
-  assert.deepEqual(await signed(editor), initial, "saving a script alone must not publish");
+  assert.ok(!requests.includes(object(first.assets[arenaBehavior])));
+  const behavior = resolve(project, "gameplay/arena_mode.rs");
+  await writeFile(behavior, (await readFile(behavior, "utf8")).replace("ARENA_STARTED", "ARENA_UPDATED"));
+  assert.deepEqual(await signed(editor), initial, "saving a behavior alone must not publish");
   command("build-cloud", "--project", project, "--platform", "web");
   const updated = await signed(upstream);
   const current = JSON.parse(updated.subarray(64));
   assert.deepEqual(current.shaders, first.shaders);
-  assert.deepEqual(current.gameplay, first.gameplay);
-  assert.notEqual(current.assets[arenaScript].hash, first.assets[arenaScript].hash);
+  assert.notEqual(current.gameplay.hash, first.gameplay.hash);
+  assert.deepEqual(current.assets[arenaBehavior], first.assets[arenaBehavior]);
 
   requests.length = 0;
   const fresh = await title(browser, base);
-  assert.deepEqual(requests, [manifestPath]);
+  assert.deepEqual(requests, [manifestPath, object(current.gameplay)]);
   await enter(old, "ARENA_STARTED:Explorer:normal");
-  assert.ok(requests.includes(object(first.assets[arenaScript])));
-  assert.ok(!requests.includes(object(current.assets[arenaScript])));
+  assert.ok(requests.includes(object(first.assets[arenaBehavior])));
+
   requests.length = 0;
   await enter(fresh, "ARENA_UPDATED:Explorer:normal");
-  assert.deepEqual(requests, [object(current.assets[arenaScript])]);
+  assert.deepEqual(requests, []);
   requests.length = 0;
   await title(browser, base);
   assert.deepEqual(requests, [manifestPath]);
@@ -186,4 +187,30 @@ id = 8
     stdio: "pipe", windowsHide: true,
   }));
   assert.deepEqual(await signed(upstream), updated, "a broken rebuild must preserve the active release");
+});
+
+test("DX12 cloud player installs the signed gameplay DLL before creating PlayConfig", {
+  skip: process.platform !== "win32", timeout: 1_500_000,
+}, async t => {
+  await mkdir("build/verification", { recursive: true });
+  const root = resolve(await mkdtemp("build/verification/cloud-dx12-"));
+  const project = resolve(root, "demo");
+  const dir = resolve(project, ".falx/deploy");
+  const player = resolve(root, "player");
+  const zip = resolve(root, "game.zip");
+  const cli = buildCli();
+  await cp("examples/gameplay-ui-demo", project, { recursive: true, filter: path => !path.endsWith(".falx") });
+  await mkdir(dir, { recursive: true });
+  const base = await start(t, cli, ["serve-cloud", "--directory", dir]);
+  execFileSync(cli, ["export", "--project", project, "--platform", "dx12", "--cloud-server", base, "--output", zip],
+    { stdio: "inherit", windowsHide: true });
+  await extractExport(zip, player, "dx12", true);
+  const result = spawnSync(resolve(player, "FalxGame.exe"),
+    ["--verify-offscreen", player, resolve(root, "frame.ppm")],
+    { windowsHide: true, timeout: 90000, encoding: "utf8", env: { ...process.env, LOCALAPPDATA: root, RUST_LOG: "info" } });
+  const output = result.stdout + result.stderr;
+  assert.equal(result.status, 0, output);
+  // A behavior fault can still leave a valid, static offscreen frame.
+  assert.doesNotMatch(output, /ERROR falx::gameplay/, output);
+  assert.match(output, /frames_differ=true/, output);
 });

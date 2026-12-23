@@ -39,7 +39,7 @@ header:not([hidden]) { display:flex; align-items:center; justify-content:space-b
 <label for="backend">本机图形后端</label>
 <select id="backend"><option value="dx12">DirectX 12</option><option value="vulkan">Vulkan</option></select>
 <p id="status" role="status"></p>
-<small>仅连接可信内网。HTTP 未加密，首次连接会记住构建公钥。默认端口 8810。</small>
+<small>仅连接可信工程。Play 会在本机运行工程的原生 Rust 代码。HTTP 未加密，首次连接会记住构建公钥。默认端口 8810。</small>
 <button id="submit" disabled>连接工程</button>
 <button id="forget" type="button">清除信任记录</button>
 </form>

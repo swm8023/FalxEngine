@@ -1,0 +1,15 @@
+[package]
+name = "falx-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+crate-type = ["dylib"]
+test = false
+doctest = false
+
+[target.'cfg(windows)'.dependencies]
+falx-common = {path="common"}
+falx-runtime = { path = "../../runtime", features = ["native-editor","ecs-monitor"] }

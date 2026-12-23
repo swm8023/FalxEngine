@@ -16,6 +16,7 @@ const requiredFiles = {
     "zstd-worker.js",
     "zstd-pool.js",
     "engine.js",
+    "gameplay.js",
     "file-system.js",
     "cloud-cache.js",
     "texture-check.wgsl",

@@ -9,7 +9,7 @@ use crate::store::WorkspaceStore;
 use falx_runtime::fileloader::cooked::{FCOOK_ZSTD_MAGIC, is_zstd_fcook};
 use falx_runtime::{
     fileloader::{
-        cooked::{CookedAsset, FontAsset, MaterialAsset, ScriptAsset, TextureAsset},
+        cooked::{BehaviorAsset, CookedAsset, FontAsset, MaterialAsset, TextureAsset},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     foundation::{
@@ -23,9 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 // v4: single-file RFC 8878 lossless zstd `.fcook` payloads in `.falx/cache/<platform>/<uid>.fcook`
 // and `.fpak` v3 entries (decoded transparently across all platforms via `CookedAsset::decode_auto`).
 // v5: glTF materials, vertex colors and additional UV sets.
-// v7: Scene gameplay overrides (v7), declarative UI layouts, Rhai scripts, and fonts.
+// v7: Scene gameplay overrides (v7), declarative UI layouts, Rust behaviors, and fonts.
 // v8: typed per-entity scene and UI documents.
-pub const COOKER_VERSION: u32 = 8;
+// v9: Rust behavior metadata replaces executable source assets.
+pub const COOKER_VERSION: u32 = 9;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
 
@@ -189,16 +190,17 @@ fn cook_record_with_bytes(
             let ibl = cook_hdri_to_ibl(src_bytes, &hdri_meta)?;
             Ok(CookedAsset::Ibl(ibl))
         }
-        MetaKind::Script => {
+        MetaKind::Behavior => {
             let source = std::str::from_utf8(src_bytes)
-                .map_err(|e| Error(format!("{}: invalid UTF-8 script: {e}", record.source_file)))?
+                .map_err(|e| {
+                    Error(format!(
+                        "{}: invalid UTF-8 behavior: {e}",
+                        record.source_file
+                    ))
+                })?
                 .to_owned();
-            let asset = ScriptAsset {
-                name: record.package_path.as_str().to_owned(),
-                source,
-            };
-            asset.validate()?;
-            Ok(CookedAsset::Script(asset))
+            let asset = BehaviorAsset::from_rust(record.package_path.as_str(), &source)?;
+            Ok(CookedAsset::Behavior(asset))
         }
         MetaKind::Font => {
             let asset = FontAsset {
@@ -582,7 +584,7 @@ impl<'a> LazyCooker<'a> {
                 self.files
                     .get(path)
                     .cloned()
-                    .ok_or_else(|| Error(format!("missing script {path}")))
+                    .ok_or_else(|| Error(format!("missing behavior {path}")))
             })?;
             for dep in cooked.dependencies() {
                 if !visited.contains(&dep) {
@@ -609,16 +611,16 @@ impl<'a> LazyCooker<'a> {
 }
 
 /// Resolve declared properties on a game snapshot only. Source overrides remain sparse.
-/// A cached scene can be reused after a script edit because this runs after the cache lookup.
+/// A cached scene can be reused after a behavior edit because this runs after the cache lookup.
 pub fn resolve_bindings(
     asset: &mut CookedAsset,
     registry: &AssetRegistry,
-    read_script: &dyn Fn(&str) -> Result<Vec<u8>>,
+    read_behavior: &dyn Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<()> {
     use falx_runtime::{
         ecs::{
             document::{Document, registry as components},
-            fields::Scripts,
+            fields::Behaviors,
         },
         gameplay::properties,
     };
@@ -658,22 +660,22 @@ pub fn resolve_bindings(
                 }
             }
         }
-        let Some(mut list) = row.read::<Scripts>()? else {
+        let Some(mut list) = row.read::<Behaviors>()? else {
             continue;
         };
         for b in &mut list.bindings {
             let location = format!("entity {} binding {}", row.id, b.key);
             let rec = registry
-                .get(b.script)
-                .filter(|r| r.kind == ResourceKind::Script)
-                .ok_or_else(|| Error(format!("{location}: missing Rhai asset {}", b.script)))?;
+                .get(b.behavior)
+                .filter(|r| r.kind == ResourceKind::Behavior)
+                .ok_or_else(|| Error(format!("{location}: missing Rust asset {}", b.behavior)))?;
             let path = &rec.source_file;
-            if let std::collections::btree_map::Entry::Vacant(e) = sources.entry(b.script) {
-                let source = String::from_utf8(read_script(path)?)
+            if let std::collections::btree_map::Entry::Vacant(e) = sources.entry(b.behavior) {
+                let source = String::from_utf8(read_behavior(path)?)
                     .map_err(|err| Error(format!("{path}: {err}")))?;
                 e.insert(source);
             }
-            let values = properties::resolve(&sources[&b.script], &b.overrides)
+            let values = properties::resolve(&sources[&b.behavior], &b.overrides)
                 .map_err(|err| Error(format!("{path} {location}: {err}")))?;
             // Include typed asset and entity defaults in the dependency graph for this instance.
             for (name, v) in values {
@@ -687,7 +689,7 @@ pub fn resolve_bindings(
     Document::check_entity_refs("play", rows)
 }
 
-/// Every scene is a possible map transition. Only live components pull in scripts and UI.
+/// Every scene is a possible map transition. Only live components pull in behaviors and UI.
 pub fn collect_project_export_roots(
     manifest: &ProjectManifest,
     registry: &AssetRegistry,
@@ -933,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn scans_and_cooks_ui_layouts_rhai_scripts_fonts_and_multi_map_closure() {
+    fn scans_and_cooks_ui_layouts_rust_behaviors_fonts_and_multi_map_closure() {
         use falx_runtime::fileloader::cooked::{
             UiImageDef, UiImageScaleMode, UiNodeDef, UiTextAlign, UiTextDef, UiVal, UiWidgetDef,
         };
@@ -949,7 +951,7 @@ mod tests {
         fs::create_dir_all(root.join("assets/ui")).unwrap();
         fs::create_dir_all(root.join("assets/textures")).unwrap();
         fs::create_dir_all(root.join("assets/fonts")).unwrap();
-        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::create_dir_all(root.join("gameplay")).unwrap();
 
         fs::write(
             root.join("assets/textures/panel.png"),
@@ -962,25 +964,25 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            root.join("scripts/title_mode.rhai"),
-            b"fn on_start(ctx) { ctx.log(\"boot\"); }\n",
+            root.join("gameplay/title_mode.rs"),
+            b"pub struct Behavior;\n",
         )
         .unwrap();
-        fs::write(root.join("scripts/README.txt"), b"ignored readme").unwrap();
+        fs::write(root.join("gameplay/README.txt"), b"ignored readme").unwrap();
 
         let store = DiskWorkspaceStore::new(&root).unwrap();
         let (reg0, created0) = scan_store(&store).unwrap();
-        assert_eq!(created0.len(), 3, "only .png, .ttf, and .rhai get .meta");
+        assert_eq!(created0.len(), 3, "only .png, .ttf, and .rs get .meta");
         assert!(store.exists("assets/textures/panel.png.meta"));
         assert!(store.exists("assets/fonts/ui_sans.ttf.meta"));
-        assert!(store.exists("scripts/title_mode.rhai.meta"));
-        assert!(!store.exists("scripts/README.txt.meta"));
+        assert!(store.exists("gameplay/title_mode.rs.meta"));
+        assert!(!store.exists("gameplay/README.txt.meta"));
 
         let tex_uid = reg0.resolve_path("/assets/textures/panel").unwrap();
         let font_uid = reg0.resolve_path("/assets/fonts/ui_sans").unwrap();
-        let script_uid = reg0.resolve_path("/scripts/title_mode").unwrap();
+        let behavior_uid = reg0.resolve_path("/gameplay/title_mode").unwrap();
         assert_eq!(reg0.get(font_uid).unwrap().kind, ResourceKind::Font);
-        assert_eq!(reg0.get(script_uid).unwrap().kind, ResourceKind::Script);
+        assert_eq!(reg0.get(behavior_uid).unwrap().kind, ResourceKind::Behavior);
 
         let ui_uid = AssetUid::deterministic("test", "/assets/ui/title");
         let mut ui_root = UiNodeDef {
@@ -1034,7 +1036,7 @@ mod tests {
         let title_scene_uid = AssetUid::deterministic("test", "/assets/scenes/title");
         let arena_scene_uid = AssetUid::deterministic("test", "/assets/scenes/arena");
         let title_scene = SceneToml::new(title_scene_uid, "Title".into(), vec![])
-            .with_controller(script_uid, ui_uid);
+            .with_controller(behavior_uid, ui_uid);
         let arena_scene = SceneToml::new(arena_scene_uid, "Arena".into(), vec![]);
         store
             .write_file_atomic(
@@ -1073,7 +1075,7 @@ mod tests {
         let roots = collect_project_export_roots(&manifest, &reg);
         assert!(roots.contains(&title_scene_uid));
         assert!(roots.contains(&arena_scene_uid));
-        assert!(!roots.contains(&script_uid));
+        assert!(!roots.contains(&behavior_uid));
         assert!(!roots.contains(&ui_uid));
         assert!(roots.contains(&font_uid));
 
@@ -1081,7 +1083,7 @@ mod tests {
         let closure = cooker.cook_closure(&roots, CookPlatform::Web).unwrap();
         assert!(closure.contains_key(&title_scene_uid));
         assert!(closure.contains_key(&arena_scene_uid));
-        assert!(closure.contains_key(&script_uid));
+        assert!(closure.contains_key(&behavior_uid));
         assert!(closure.contains_key(&ui_uid));
         assert!(closure.contains_key(&font_uid));
         assert!(closure.contains_key(&tex_uid));

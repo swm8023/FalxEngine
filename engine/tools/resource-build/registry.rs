@@ -175,7 +175,7 @@ fn record_texture_usage(mat: &MaterialToml, usages: &mut BTreeMap<AssetUid, Text
 }
 
 /// Scans a directory workspace (`files` map keyed by forward-slash relative path from `<ProjectRoot>`).
-/// - Freely traverses `assets/` (ignoring `scripts/`, `.falx/`, `settings/`, `project.toml`, dotfiles).
+/// - Scans assets/ and gameplay/**/*.rs (ignoring `.falx/`, `settings/`, `project.toml`, dotfiles).
 /// - Native TOML assets (`.scene.toml`, `.material.toml`, `.shader.toml`, `.anim.toml`) never create `.meta`.
 /// - External raw sources (`.png`, `.jpg`, `.jpeg`, `.hdr`, `.glb`, `.gltf`) auto-generate `.meta` if absent.
 /// - Returns `(AssetRegistry, newly_generated_meta_paths)`.
@@ -192,7 +192,7 @@ pub fn scan_workspace(
             !p.ends_with(".meta")
                 && !is_hidden_path(p)
                 && (p.starts_with("assets/")
-                    || (p.starts_with("scripts/") && p.to_ascii_lowercase().ends_with(".rhai")))
+                    || (p.starts_with("gameplay/") && p.to_ascii_lowercase().ends_with(".rs")))
         })
         .cloned()
         .collect();
@@ -324,7 +324,7 @@ pub fn scan_workspace(
                         meta
                     }
                     MetaKind::Hdri => AssetMeta::new_hdri(uid),
-                    MetaKind::Script => AssetMeta::new_script(uid),
+                    MetaKind::Behavior => AssetMeta::new_behavior(uid),
                     MetaKind::Font => AssetMeta::new_font(uid),
                     MetaKind::Model => {
                         let imported =
@@ -368,11 +368,11 @@ pub fn scan_workspace(
                         is_builtin: false,
                     })?;
                 }
-                MetaKind::Script => {
+                MetaKind::Behavior => {
                     registry.insert(AssetRecord {
                         uid: meta.uid,
                         package_path: pkg,
-                        kind: ResourceKind::Script,
+                        kind: ResourceKind::Behavior,
                         source_file: rel_path,
                         meta_file: Some(meta_path),
                         sub_name: None,
@@ -455,7 +455,7 @@ pub fn scan_store_with_options(
             !p.ends_with(".meta")
                 && !is_hidden_path(p)
                 && (p.starts_with("assets/")
-                    || (p.starts_with("scripts/") && p.to_ascii_lowercase().ends_with(".rhai")))
+                    || (p.starts_with("gameplay/") && p.to_ascii_lowercase().ends_with(".rs")))
         })
         .collect();
 
@@ -592,7 +592,7 @@ pub fn scan_store_with_options(
                         meta
                     }
                     MetaKind::Hdri => AssetMeta::new_hdri(uid),
-                    MetaKind::Script => AssetMeta::new_script(uid),
+                    MetaKind::Behavior => AssetMeta::new_behavior(uid),
                     MetaKind::Font => AssetMeta::new_font(uid),
                     MetaKind::Model => {
                         let source_bytes = store.read_file(&rel_path)?;
@@ -639,11 +639,11 @@ pub fn scan_store_with_options(
                         is_builtin: false,
                     })?;
                 }
-                MetaKind::Script => {
+                MetaKind::Behavior => {
                     registry.insert(AssetRecord {
                         uid: meta.uid,
                         package_path: pkg,
-                        kind: ResourceKind::Script,
+                        kind: ResourceKind::Behavior,
                         source_file: rel_path,
                         meta_file: Some(meta_path),
                         sub_name: None,
@@ -901,8 +901,8 @@ pub fn classify_external_source(lower_path: &str) -> Option<(&'static str, MetaK
         Some((".glb", MetaKind::Model))
     } else if lower_path.ends_with(".gltf") {
         Some((".gltf", MetaKind::Model))
-    } else if lower_path.ends_with(".rhai") {
-        Some((".rhai", MetaKind::Script))
+    } else if lower_path.starts_with("gameplay/") && lower_path.ends_with(".rs") {
+        Some((".rs", MetaKind::Behavior))
     } else if lower_path.ends_with(".ttf") {
         Some((".ttf", MetaKind::Font))
     } else if lower_path.ends_with(".otf") {

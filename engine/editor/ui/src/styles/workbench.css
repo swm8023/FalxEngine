@@ -853,10 +853,10 @@
 .prop-card-body { padding: 8px; display: flex; flex-direction: column; gap: 7px; }
 
 .field-grid { display: grid; grid-template-columns: 78px 1fr; align-items: center; gap: 6px; }
-.script-fields { grid-template-columns: minmax(78px, 36%) minmax(0, 1fr); }
-.script-fields .property-name { display: flex; align-items: center; gap: 3px; min-width: 0; }
-.script-fields .property-name .btn { flex: none; padding: 1px 4px; }
-.script-fields > select { width: 100%; min-width: 0; }
+.behavior-fields { grid-template-columns: minmax(78px, 36%) minmax(0, 1fr); }
+.behavior-fields .property-name { display: flex; align-items: center; gap: 3px; min-width: 0; }
+.behavior-fields .property-name .btn { flex: none; padding: 1px 4px; }
+.behavior-fields > select { width: 100%; min-width: 0; }
 .field-label { font-size: 11px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vec3-row { display: grid; grid-template-columns: 56px repeat(3, 1fr); gap: 4px; align-items: center; }
 .scrubber {

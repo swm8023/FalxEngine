@@ -7,7 +7,7 @@ export type ResourceKind =
   | "AnimationClip"
   | "ShaderLibrary"
   | "UiLayout"
-  | "Script"
+  | "Behavior"
   | "Font"
   | string;
 
@@ -121,7 +121,7 @@ export interface ComponentType {
   fields: [string, string][];
   hints?: FieldHint[];
 }
-export interface ScriptProperty {
+export interface BehaviorProperty {
   name: string;
   kind: string;
   default?: unknown;
@@ -235,7 +235,7 @@ export interface EditorStateSnapshot {
   postProcessBypass: boolean;
   scene: SceneData | null;
   componentTypes?: ComponentType[];
-  scripts?: Record<string, { properties?: ScriptProperty[]; error?: string }>;
+  behaviors?: Record<string, { properties?: BehaviorProperty[]; error?: string }>;
   assets: AssetRecord[];
   pendingWrites: string[];
   pendingDeletes: string[];
@@ -413,6 +413,6 @@ export const KIND_STYLE: Record<string, { color: string; label: string }> = {
   AnimationClip: { color: "#f472b6", label: "Anim" },
   ShaderLibrary: { color: "#fb923c", label: "Shader" },
   UiLayout: { color: "#2dd4bf", label: "UI" },
-  Script: { color: "#facc15", label: "Script" },
+  Behavior: { color: "#facc15", label: "Behavior" },
   Font: { color: "#e879f9", label: "Font" },
 };

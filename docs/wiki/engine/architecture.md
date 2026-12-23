@@ -11,7 +11,7 @@
 ## Runtime、Editor 与 Tools 边界
 
 - `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`（内联最小化 `bevy_ecs 0.20.1`）、`input`、`platform`、`filesystem`、`fileloader`、`scene`、`ui`（Bevy 风格屏幕空间 ECS-UI）、`gameplay`（`PlaySession`、世界访问与玩法模块宿主）、`render`（按严格单向分层 `rhi` ← `render/graph` ← `render/scene_draw` ← `render/features` ← `render/pipeline` 组织，含 `UiRenderFeature`）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml) · [Gameplay 与 ECS-UI](gameplay-and-ui.md)
-- [falx-gameplay](../../../engine/gameplay/lib.rs) 拥有 Rhai 解释器和脚本实例。完整包和编辑器静态链接它，云启动器通过[版本化接口](../../../engine/runtime/gameplay/bridge.rs)调用独立模块。玩法模块不依赖 `falx-runtime`。
+- [falx-gameplay](../../../engine/gameplay/lib.rs) 依赖 `falx-runtime` 和 `bevy_ecs`，将工程 Rust 行为编译为实例工厂。完整包静态链接，编辑器在进入 Play 前加载，云包按签名清单安装。详见[加载边界](gameplay-and-ui.md#编辑器和发行包怎样加载玩法)。
 - `engine/macros/render-graph/`（`falx-rg-macros`）：轻量独立过程宏 crate，向 `falx-runtime` 提供 `#[derive(RgPassParams)]`（含 `#[rg(from_blackboard)]` 与按名绑定展开），与渲染图内核解耦。 [RenderGraph 宏清单](../../../engine/macros/render-graph/Cargo.toml)
 - `engine/tools/resource-build/`（`falx-build`）：基于磁盘 `WorkspaceStore` / `DiskCooker` 的目录工程流式扫描、`.meta` 规则管理（平台默认与显式覆写分离、块压缩尺寸对齐）、glTF/GLB 与 PNG/JPG/HDR 导入、纯 Rust BC1/3/4/5/7 与 ASTC 4x4/6x6 编码/解码、IBL 预计算、`.falx/cache/<platform>/<uid>.fcook` + `index.json` 懒构建缓存及多 `.fpak` v3 打包器。 [资源构建](../../../engine/tools/resource-build/Cargo.toml)
 - `engine/tools/shader-build/`（`falx-shader-build`）：WESL 模块链接、Naga 校验与反射、材质/管线变体笛卡尔积展开，以及 Web WGSL、DX12 SM6 DXIL（DXC）与 Vulkan SPIR-V 离线产物编译。 [Shader 构建](../../../engine/tools/shader-build/Cargo.toml)
@@ -32,7 +32,7 @@ flowchart LR
     CLI --> Deploy[".falx/deploy"]
     WebSrv -- "云包按摘要读取" --> Cloud["serve-cloud / ProjectServer"]
     Cloud --> Deploy
-    Play -- "Gameplay ABI" --> Gameplay["falx-gameplay / Rhai"]
+    Play -- "Gameplay ABI" --> Gameplay["falx-gameplay / Rust"]
     subgraph Runtime["falx-runtime"]
         Streamer["AsyncAssetStreamer + LoadPolicy"] --> App["Application"]
         Vfs["VfsRouter / CacheDirectoryMount / PakMount"] --> Streamer
@@ -49,7 +49,7 @@ flowchart LR
         RenderGraph --> RHI["RHI gpu::Device / Queue (PipelineLayout Cache / Slot1 / Dynamic Offsets)"]
         Wgpu["WgpuDevice"] --> RHI
         World --> ECS["bevy_ecs 0.20.1 (vendored minimal)"]
-        App --> Play["PlaySession (Entity Scripts / GameInstance / Input)"]
+        App --> Play["PlaySession (Rust Behaviors / GameInstance / Input)"]
         Play --> UI["ECS-UI (Taffy / Cosmic-Text / UiStack)"]
         UI --> RenderGraph
         ECS --> Foundation["Foundation (glam math / log / binary)"]
@@ -60,7 +60,7 @@ flowchart LR
 
 [派生宏](../../../engine/macros/component/lib.rs)从具名字段生成 `FalxComponent` 的类型键、版本和属性描述。组件在[注册表](../../../engine/runtime/ecs/fields.rs)中显式注册。持久字段可通过 `#[falx(kind = "asset:Mesh")]` 标注资源类型，`#[falx(transient)]` 标记的临时字段加载时恢复默认值。注册表负责类型校验和组件读写，行为仍由各系统按具体类型查询。
 
-[编辑器服务](../../../engine/editor/service/editor_service.rs)从编辑态 World 读组件，在应用事务前检查变换、父链、版本和引用。渲染预览和 Play 使用独立的 World。[组件面板](../../../engine/editor/ui/src/panels/ComponentInspector.tsx)与已有的专用属性控件共享编辑事务。逐实体格式、脚本绑定和只读预览见[玩法与 UI](gameplay-and-ui.md)。
+[编辑器服务](../../../engine/editor/service/editor_service.rs)从编辑态 World 读组件，在应用事务前检查变换、父链、版本和引用。渲染预览和 Play 使用独立的 World。[组件面板](../../../engine/editor/ui/src/panels/ComponentInspector.tsx)与已有的专用属性控件共享编辑事务。逐实体格式、行为绑定和只读预览见[玩法与 UI](gameplay-and-ui.md)。
 
 ## 目录式工程与双标识资产系统
 
@@ -68,7 +68,7 @@ flowchart LR
 
 - `project.toml`：工程元信息、入口场景 `entry_scene` UID、可选默认环境 UID，以及可选编辑器默认打开场景 `editor_startup_scene` 与默认字体 `default_font`。
 - `settings/render.toml`：阴影分辨率、项目级后处理及多 `.fpak` 分包规则 `pak_groups`。
-- `scripts/`：实体可引用的脚本目录（`scripts/**/*.rhai` + 伴生 `.meta`），统一纳入资产注册、热重载、Cook（`FLXSCR01`）与多端打包。
+- `gameplay/` 存放 Rust 行为与伴生 `.rs.meta`。编辑器用 UID 挂载行为，Cook 写入 `FLXBHV01` 属性元数据，构建工具单独编译项目代码。
 - `assets/`：工程自由目录树。原生 TOML 资产（`.scene.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`、`.ui.toml`）直接内嵌 `uid`，不生成 `.meta`；外部原始资源（`.png`、`.jpg`、`.hdr`、`.glb`、`.gltf`、`.ttf`、`.otf`）使用 `source + .meta` 伴生文件。
 - `.falx/`：完全可丢弃重建的派生目录，纳入 `.gitignore` 且不参与 `authoring_hashes()` 脏追踪与源码 ZIP 打包。已彻底移除旧 `.falx/manifest.json`，仅保留：
   - `registry.json`：后端启动时由磁盘流式扫描生成的资产注册表（不将超大工程全量读入内存，无 256 MiB 上限）。

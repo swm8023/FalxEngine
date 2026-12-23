@@ -149,7 +149,7 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
         }
         "engine_ui_captured_pointer" => json!(rt::ui_captured_pointer()),
         "engine_ui_captured_keyboard" => json!(rt::ui_captured_keyboard()),
-        "engine_has_scripts" => json!(rt::has_scripts()),
+        "engine_has_behaviors" => json!(rt::has_behaviors()),
         "engine_play_state" => {
             rt::output(rt::play_state_json());
             json!(0)

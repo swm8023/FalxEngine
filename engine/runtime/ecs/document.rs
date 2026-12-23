@@ -335,12 +335,12 @@ impl Document {
                 &format!("invalid transform for entity {}", e.id),
             )?;
             e.require::<DisplayName>()?;
-            if let Some(scripts) = e.read::<Scripts>()? {
+            if let Some(behaviors) = e.read::<Behaviors>()? {
                 let mut keys = BTreeSet::new();
-                for b in scripts.bindings {
+                for b in behaviors.bindings {
                     ensure(
-                        !b.script.is_nil() && b.key != 0 && keys.insert(b.key),
-                        &format!("invalid script binding on {}", e.id),
+                        !b.behavior.is_nil() && b.key != 0 && keys.insert(b.key),
+                        &format!("invalid behavior binding on {}", e.id),
                     )?;
                 }
             }
@@ -414,9 +414,9 @@ impl Record {
     pub fn dependencies(&self) -> BTreeSet<AssetUid> {
         self.filtered_dependencies(|_| true)
     }
-    /// A mesh on the same entity must not delay script/UI startup.
+    /// A mesh on the same entity must not delay behavior/UI startup.
     pub fn startup_dependencies(&self) -> BTreeSet<AssetUid> {
-        self.filtered_dependencies(|key| matches!(key, Scripts::KEY | UiDocument::KEY))
+        self.filtered_dependencies(|key| matches!(key, Behaviors::KEY | UiDocument::KEY))
     }
     fn filtered_dependencies(&self, include: impl Fn(&str) -> bool) -> BTreeSet<AssetUid> {
         let mut ids = BTreeSet::new();
@@ -472,7 +472,7 @@ fn collect(v: &Value, asset: bool, set: &mut BTreeSet<AssetUid>) {
             for (k, x) in m {
                 collect(
                     x,
-                    asset || matches!(k.as_str(), "asset" | "script" | "texture" | "font"),
+                    asset || matches!(k.as_str(), "asset" | "behavior" | "texture" | "font"),
                     set,
                 )
             }
@@ -577,7 +577,7 @@ mod tests {
             .components
             .insert("falx.editor_only".into(), json!({"version":1}));
         assert_eq!(d.for_play().unwrap().entities.len(), 1);
-        d.entities[2].components.insert("falx.scripts".into(),json!({"version":1,"bindings":[{"key":1,"script":d.uid,"overrides":{"lamp":{"entity":7}}}]}));
+        d.entities[2].components.insert("falx.behaviors".into(),json!({"version":1,"bindings":[{"key":1,"behavior":d.uid,"overrides":{"lamp":{"entity":7}}}]}));
         assert!(d.for_play().unwrap_err().0.contains("lamp"));
     }
     #[test]

@@ -25,7 +25,7 @@ function entityIconName(e: SceneEntity) {
   if (e.environment) return { icon: "globe" as const, color: "var(--kind-ibl)", tag: "Env" };
   if (e.mesh_renderer) return { icon: "cube" as const, color: "var(--kind-mesh)", tag: "Mesh" };
   if (e.components?.["falx.ui_document"]) return { icon: "folder" as const, color: "#2dd4bf", tag: "UI" };
-  if (e.components?.["falx.scripts"]) return { icon: "folder" as const, color: "#facc15", tag: "Rhai" };
+  if (e.components?.["falx.behaviors"]) return { icon: "folder" as const, color: "#facc15", tag: "Rust" };
   return { icon: "folder" as const, color: "var(--text-secondary)", tag: "Node" };
 }
 
