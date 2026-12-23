@@ -6,6 +6,7 @@ mod native_project;
 mod profiler_bridge;
 mod project_assets;
 mod project_server;
+mod release;
 mod web_build;
 
 use export::Target;
@@ -33,6 +34,7 @@ enum Action {
     BuildEditorWin,
     Serve,
     ServeCloud,
+    BuildCloud,
     Cook,
     Pack,
     Inspect,
@@ -71,6 +73,10 @@ impl Options {
             Some("build") => {
                 args.next();
                 Action::Build
+            }
+            Some("build-cloud") => {
+                args.next();
+                Action::BuildCloud
             }
             Some("serve-cloud") => {
                 args.next();
@@ -117,11 +123,15 @@ impl Options {
             match argument.to_str() {
                 Some("--debug") if action == Action::BuildEditorWin => result.debug_editor = true,
                 Some("--help" | "-h" | "help") => result.help = true,
-                Some("--host") if matches!(action, Action::Editor | Action::Serve | Action::ServeCloud) => {
+                Some("--host")
+                    if matches!(action, Action::Editor | Action::Serve | Action::ServeCloud) =>
+                {
                     let value = args.next().ok_or("--host requires an address")?;
                     result.host = value.to_str().ok_or("invalid host")?.to_owned();
                 }
-                Some("--port") if matches!(action, Action::Editor | Action::Serve | Action::ServeCloud) => {
+                Some("--port")
+                    if matches!(action, Action::Editor | Action::Serve | Action::ServeCloud) =>
+                {
                     let value = args.next().ok_or("--port requires a number")?;
                     result.port = value
                         .to_str()
@@ -149,7 +159,11 @@ impl Options {
                 Some("--platform")
                     if matches!(
                         action,
-                        Action::Cook | Action::Pack | Action::Inspect | Action::Export
+                        Action::Cook
+                            | Action::Pack
+                            | Action::Inspect
+                            | Action::Export
+                            | Action::BuildCloud
                     ) =>
                 {
                     let target = args
@@ -164,6 +178,7 @@ impl Options {
                         action,
                         Action::Editor
                             | Action::Serve
+                            | Action::BuildCloud
                             | Action::Cook
                             | Action::Pack
                             | Action::Inspect
@@ -208,6 +223,15 @@ impl Options {
             }
         }
         let project_path = || result.project.as_ref().or(result.directory.as_ref());
+        if action == Action::BuildCloud
+            && !result.help
+            && (result.platform.is_none() || result.project.is_none())
+        {
+            return Err(
+                "build-cloud requires --project <dir|zip> --platform <web|dx12|vulkan|android>"
+                    .into(),
+            );
+        }
         if action == Action::ServeCloud && !result.help && result.directory.is_none() {
             return Err("serve-cloud requires --directory <deployment dir>".into());
         }
@@ -276,11 +300,15 @@ fn run() -> Result<()> {
     let options = Options::parse(env::args_os().skip(1))?;
     if options.help {
         println!(
-            "Falx CLI\n\n  cargo run -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Start single-project editor with Vite HMR\n  cargo run -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-editor-win [--debug]                                     Build Windows x64 Editor (Release by default)\n  cargo run -- build                                                           Build production editor files in dist/editor\n  cargo run -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- serve-cloud --directory DIR [--host 0.0.0.0] [--port 8810]\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk> [--cloud-server http://LAN-IP:8810]\n\nUse --port 0 to choose an available local port."
+            "Falx CLI\n\n  cargo run -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Start single-project editor with Vite HMR\n  cargo run -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-editor-win [--debug]                                     Build Windows x64 Editor (Release by default)\n  cargo run -- build                                                           Build production editor files in dist/editor\n  cargo run -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-cloud --project DIR --platform <web|dx12|vulkan|android>\n  cargo run -- serve-cloud --directory DIR [--host 0.0.0.0] [--port 8810]\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk> [--cloud-server http://LAN-IP:8810]\n\nUse --port 0 to choose an available local port."
         );
         return Ok(());
     }
-    let root = workspace_root();
+    // A deployment may contain only the copied CLI executable and a release directory.
+    let root = match options.action {
+        Action::ServeCloud => options.directory.as_deref().unwrap().canonicalize()?,
+        _ => workspace_root(),
+    };
     let editor_directory = root.join("dist/editor");
     match options.action {
         Action::Cook => {
@@ -385,6 +413,21 @@ fn run() -> Result<()> {
                 println!("  {} / {} {:?}", item.shader, item.pass, item.values);
             }
         }
+        Action::BuildCloud => {
+            let source = options.project_source().canonicalize()?;
+            let target = options.platform.unwrap();
+            let loaded = project_assets::load_project_store(&source)?;
+            let dir = export::build_cloud(
+                &root,
+                &source,
+                target,
+                loaded.store.as_ref(),
+                &loaded.manifest,
+                &loaded.settings,
+                &loaded.registry,
+            )?;
+            println!("Cloud resources ({}) at {}", target.name(), dir.display());
+        }
         Action::Export => {
             let source = options.project_source();
             let target = options.platform.unwrap();
@@ -401,16 +444,22 @@ fn run() -> Result<()> {
                     profiler: options.profiler,
                     profiler_port: options.profiler_port,
                     cloud: options.cloud_server.map(|addr| {
-                        let project = crate::native_project::project_id(
-                            &source.canonicalize().unwrap_or(source),
-                        );
-                        (addr, project)
+                        (
+                            addr,
+                            source.canonicalize().unwrap_or_else(|_| source.clone()),
+                        )
                     }),
                 },
             )
             .map_err(|e| format!("{} export failed: {e}", target.name()))?;
             export::save(&output, &bytes)?;
             println!("Exported {} game to {}", target.name(), output.display());
+            if options.cloud_server.is_some() {
+                println!(
+                    "Cloud resources at {}",
+                    release::directory(&source).display()
+                );
+            }
         }
         Action::Build => web_build::editor(&root)?,
         Action::BuildEditorWin => {
@@ -427,9 +476,13 @@ fn run() -> Result<()> {
             println!("Built Windows editor ({profile}) at {}", dir.display());
         }
         Action::ServeCloud => {
-            let dir = options.directory.unwrap().canonicalize()?;
+            let dir = root;
             let server = StaticServer::bind_addr(&options.host, options.port, &dir)?;
-            println!("Serving cloud objects at http://{} from {}", server.address(), dir.display());
+            println!(
+                "Serving cloud objects at http://{} from {}",
+                server.address(),
+                dir.display()
+            );
             io::stdout().flush()?;
             server.run_router(move |req| falx_runtime::fileloader::release::route(&dir, &req))?;
         }
@@ -584,6 +637,25 @@ mod tests {
         assert!(args(&["cook"]).is_err());
         assert!(args(&["pack", "--directory", "x"]).is_err());
         assert!(args(&["inspect"]).is_err());
+    }
+
+    #[test]
+    fn cloud_resource_build_is_independent_of_player_export() {
+        assert!(args(&["build-cloud", "--platform", "web", "--project", "demo"]).is_ok());
+        assert!(args(&["build-cloud", "--platform", "web"]).is_err());
+        assert!(args(&["build-cloud", "--project", "demo"]).is_err());
+        assert!(
+            args(&[
+                "build-cloud",
+                "--project",
+                "demo",
+                "--platform",
+                "web",
+                "--cloud-server",
+                "localhost"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -45,6 +45,9 @@ pub fn cargo_with_features(
         .arg(&target_dir);
     crate::export::bind_player(&mut command, binding);
     let mut features: Vec<&str> = extra_features.to_vec();
+    if features.contains(&"remote-gameplay") {
+        command.arg("--no-default-features");
+    }
     if let Some(shaders) = shaders {
         let mut flags = std::env::var_os("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
         if !flags.is_empty() {
@@ -100,7 +103,7 @@ pub fn host_binary_with_features(
     Ok(target_dir.join("release").join(exe_name))
 }
 
-fn wasm_with_features(
+pub(crate) fn wasm_with_features(
     root: &Path,
     output: &Path,
     package: &str,
@@ -232,9 +235,20 @@ pub fn editor(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn player_with_profiler(root: &Path, output: &Path, enable_profiler: bool) -> Result<()> {
-    let features: &[&str] = if enable_profiler { &["profiler"] } else { &[] };
-    wasm_with_features(root, output, "falx-web", "runtime", features)?;
+pub fn player_with_profiler(
+    root: &Path,
+    output: &Path,
+    enable_profiler: bool,
+    cloud: bool,
+) -> Result<()> {
+    let mut features = Vec::new();
+    if enable_profiler {
+        features.push("profiler");
+    }
+    if cloud {
+        features.push("remote-gameplay");
+    }
+    wasm_with_features(root, output, "falx-web", "runtime", &features)?;
     browser_host(root, output)?;
     if enable_profiler {
         copy(

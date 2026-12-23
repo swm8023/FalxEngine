@@ -19,9 +19,45 @@ use std::sync::{
 pub enum NativeSource {
     Local(MultiMountLoader),
     Cloud(Box<super::cloud::CloudSource>),
+    Release(std::sync::Arc<super::release::Session>),
 }
 
 impl NativeSource {
+    /// Resolve the release once. The same session serves the entry and every later map.
+    pub fn bootstrap(
+        config: Option<&str>,
+        bytes: Option<&[u8]>,
+        target: &str,
+        cache: Option<std::path::PathBuf>,
+    ) -> Result<(Option<super::cooked::BootManifest>, Option<Self>)> {
+        if let Some(config) = config {
+            let root = cache.ok_or_else(|| Error("no private cloud cache directory".into()))?;
+            let raw = bytes.ok_or_else(|| Error("missing bound cloud ticket".into()))?;
+            let player = super::release::Player::new(config, raw, target, root)?;
+            let session = player.start()?;
+            return Ok((
+                Some(session.manifest.boot.clone()),
+                Some(Self::Release(std::sync::Arc::new(session))),
+            ));
+        }
+        let (boot, _) = super::cloud::BoundServer::open(None, bytes, target)?;
+        Ok((boot, None))
+    }
+
+    pub fn startup_library(&self, embedded: Option<&[u8]>) -> Result<super::shader::ShaderLibrary> {
+        use super::shader::ShaderLibrary;
+        if let Self::Release(session) = self {
+            let data = session.object(&session.manifest.shaders)?;
+            let library = ShaderLibrary::decode(&data)?;
+            #[cfg(feature = "remote-gameplay")]
+            crate::gameplay::bridge::install(session)?;
+            return Ok(library);
+        }
+        ShaderLibrary::decode(
+            embedded.ok_or_else(|| Error("missing embedded shader library".into()))?,
+        )
+    }
+
     pub fn new(
         mounts: MultiMountLoader,
         server: Option<super::cloud::BoundServer>,
@@ -37,13 +73,27 @@ impl NativeSource {
         match self {
             Self::Local(mounts) => ready(mounts.load_single(uid)),
             Self::Cloud(cloud) => cloud.load(uid),
+            Self::Release(session) => {
+                let item = session
+                    .manifest
+                    .assets
+                    .get(&uid)
+                    .ok_or_else(|| Error(format!("asset {uid} absent from release")))?;
+                let mut asset = CookedAsset::decode_auto(&session.object(item)?)?;
+                if let CookedAsset::Scene(scene) = &mut asset {
+                    let boot = &session.manifest.boot;
+                    scene.post_process = boot.cloud.as_ref().unwrap().post_process;
+                    scene.lighting_path = boot.lighting_path.unwrap_or_default();
+                }
+                Ok(asset)
+            }
         }
     }
 
     pub fn entry(&self, uid: AssetUid) -> Result<CookedAsset> {
         match self {
             Self::Local(_) => self.load(uid),
-            Self::Cloud(_) => std::thread::scope(|scope| {
+            Self::Cloud(_) | Self::Release(_) => std::thread::scope(|scope| {
                 scope
                     .spawn(|| self.load(uid))
                     .join()
@@ -87,7 +137,11 @@ pub fn stream_package_with_requests(
     req_rx: Option<mpsc::Receiver<AssetUid>>,
     tx: mpsc::SyncSender<StreamMessage>,
 ) -> Result<()> {
-    let cloud = matches!(&loader, NativeSource::Cloud(_));
+    let cloud = !matches!(&loader, NativeSource::Local(_));
+    let mut pending_release = match &loader {
+        NativeSource::Release(session) => Some(session.clone()),
+        _ => None,
+    };
     let mut required: std::collections::HashSet<_> = extra_roots.iter().copied().collect();
     required.extend(scene.gameplay.game_mode);
     required.extend(scene.gameplay.initial_ui);
@@ -121,6 +175,9 @@ pub fn stream_package_with_requests(
         if pending == 0 {
             if !initial_settled {
                 initial_settled = true;
+                if let Some(session) = pending_release.take() {
+                    session.activate()?;
+                }
                 let _ = tx.send(StreamMessage::Settled);
             }
             let Some(rx) = &req_rx else {
@@ -163,6 +220,9 @@ pub fn stream_package_with_requests(
             }
             Err(e) => {
                 log::warn!(target: "falx::stream", "async asset {uid} failed: {e}");
+                if required.contains(&uid) {
+                    pending_release = None;
+                }
                 stream.fail(generation, uid, e.0);
                 if cloud
                     && required.contains(&uid)

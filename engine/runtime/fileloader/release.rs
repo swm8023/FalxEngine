@@ -133,6 +133,12 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     ));
     let mut f = fs::File::create_new(&temp)?;
     let result = (|| -> std::io::Result<()> {
+        #[cfg(target_os = "android")]
+        if path.extension().is_some_and(|ext| ext == "so") {
+            // Keep only this already-open writer. The published module is never writable.
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o400))?;
+        }
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
@@ -373,13 +379,19 @@ mod tests {
             protocol: PROTOCOL,
         };
         let data = publish_object(&deploy, b"asset").unwrap();
-        let release=Manifest{
-            protocol:PROTOCOL,abi:GAMEPLAY_ABI,
-            boot:serde_json::from_value(serde_json::json!({
-                "entry_scene":uid, "platform":"web",
-                "cloud":{"project":"demo","namespace":"","cooker":7,"post_process":crate::render::PostProcessSettings::default()}
+        let release = Manifest {
+            protocol: PROTOCOL,
+            abi: GAMEPLAY_ABI,
+            boot: serde_json::from_value(serde_json::json!({
+                "entry_scene": uid, "platform": "web",
+                "cloud": {
+                    "project": "demo", "namespace": "", "cooker": 7,
+                    "post_process": crate::render::PostProcessSettings::default()
+                }
             })).unwrap(),
-            gameplay:data.clone(), shaders:data.clone(),assets:BTreeMap::from([(uid,data.clone())])
+            gameplay: data.clone(),
+            shaders: data.clone(),
+            assets: BTreeMap::from([(uid, data.clone())]),
         };
         let signed = release.sign(&key).unwrap();
         let mut corrupt = signed.clone();
@@ -466,6 +478,7 @@ mod tests {
         shutdown.stop();
         worker.join().unwrap();
         assert_eq!(player.start().unwrap().object(&data).unwrap(), b"asset");
+        assert!(update.object(&changed).is_err(), "offline cache miss must not mix versions");
         fs::remove_dir_all(dir).unwrap();
     }
 }

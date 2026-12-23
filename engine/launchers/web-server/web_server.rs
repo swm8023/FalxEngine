@@ -137,9 +137,80 @@ fn discover_paks(dir: &Path) -> Result<Vec<String>> {
     Ok(paks)
 }
 
+/// Only the local host talks to the fixed upstream. Each tab retains its
+/// signed index, including when another tab opens after a new publication.
+struct WebReleases {
+    player: falx_runtime::fileloader::release::Player,
+    sessions: std::sync::Mutex<HashMap<String, Arc<falx_runtime::fileloader::release::Session>>>,
+}
+
+impl WebReleases {
+    fn response(&self, req: &HttpRequest) -> Result<HttpResponse> {
+        use falx_runtime::fileloader::release::digest;
+        if !matches!(req.method.as_str(), "GET" | "HEAD") {
+            return Ok(HttpResponse::text(405, "method not allowed"));
+        }
+        if req.path == "/boot.json" {
+            let session = self.player.start()?;
+            let manifest = &session.manifest;
+            let mut boot = serde_json::to_value(&manifest.boot)?;
+            let id = digest(&serde_json::to_vec(manifest)?);
+            boot["release"] = serde_json::json!({
+                "id":id,"abi":manifest.abi,"assets":manifest.assets,
+                "shaders":manifest.shaders,"gameplay":manifest.gameplay,
+            });
+            let body = serde_json::to_vec(&boot)?;
+            self.sessions
+                .lock()
+                .map_err(|_| "cloud sessions unavailable")?
+                .insert(id, Arc::new(session));
+            return Ok(HttpResponse::json(200, body));
+        }
+        let missing = || HttpResponse::text(404, "unknown cloud object");
+        let Some((id, key)) = req
+            .path
+            .strip_prefix("/cloud/")
+            .and_then(|s| s.split_once('/'))
+        else {
+            return Ok(missing());
+        };
+        let Some(session) = self
+            .sessions
+            .lock()
+            .map_err(|_| "cloud sessions unavailable")?
+            .get(id)
+            .cloned()
+        else {
+            return Ok(missing());
+        };
+        if key == "ready" {
+            session.activate()?;
+            return Ok(HttpResponse::text(200, "ok"));
+        }
+        let manifest = &session.manifest;
+        let obj = match key {
+            "gameplay" => &manifest.gameplay,
+            "shaders" => &manifest.shaders,
+            uid => {
+                let Ok(uid) = AssetUid::parse(uid) else {
+                    return Ok(missing());
+                };
+                let Some(obj) = manifest.assets.get(&uid) else {
+                    return Ok(missing());
+                };
+                obj
+            }
+        };
+        let bytes = session.object(obj)?;
+        Ok(HttpResponse::bytes(200, "application/octet-stream", bytes)
+            .with_header("ETag", format!("\"{}\"", obj.hash)))
+    }
+}
+
 /// Read-only VFS slice router mounting packed `.fpak` v3 containers and serving
 /// `/.falx/cache/web/<uid>.fcook` transparently via exact offset/length byte slices.
 pub struct PakSliceVfs {
+    releases: Option<WebReleases>,
     cloud: Option<(falx_runtime::fileloader::cloud::BoundServer, Vec<u8>)>,
     entries: HashMap<AssetUid, (PathBuf, PakV3EntryMeta, String)>,
 }
@@ -149,6 +220,25 @@ impl PakSliceVfs {
         let canonical = dir.canonicalize()?;
         let path = canonical.join("boot.json");
         let raw = path.is_file().then(|| fs::read(&path)).transpose()?;
+        if let Some(config) = option_env!("FALX_CLOUD") {
+            let home = env::var_os("LOCALAPPDATA")
+                .or_else(|| env::var_os("HOME"))
+                .ok_or("missing local cache directory")?;
+            let player = falx_runtime::fileloader::release::Player::new(
+                config,
+                raw.as_deref().ok_or("missing cloud ticket")?,
+                "web",
+                PathBuf::from(home).join("FalxEngine"),
+            )?;
+            return Ok(Self {
+                releases: Some(WebReleases {
+                    player,
+                    sessions: Default::default(),
+                }),
+                cloud: None,
+                entries: HashMap::new(),
+            });
+        }
         let (_, cloud) = falx_runtime::fileloader::cloud::BoundServer::open(
             option_env!("FALX_CLOUD"),
             raw.as_deref(),
@@ -173,6 +263,7 @@ impl PakSliceVfs {
         }
         Ok(Self {
             entries,
+            releases: None,
             cloud: cloud.zip(raw),
         })
     }
@@ -182,6 +273,14 @@ impl PakSliceVfs {
     }
 
     pub fn route(&self, req: HttpRequest) -> RouteResult {
+        if let Some(host) = &self.releases
+            && (req.path == "/boot.json" || req.path.starts_with("/cloud/"))
+        {
+            return RouteResult::Handled(host.response(&req).unwrap_or_else(|e| {
+                eprintln!("cloud read failed: {e}");
+                HttpResponse::text(502, format!("cloud read failed: {e}"))
+            }));
+        }
         // Serve the exact manifest verified at start even if the directory changes.
         if let Some((_, boot)) = &self.cloud
             && req.path == "/boot.json"
@@ -265,7 +364,7 @@ impl PakSliceVfs {
             || lower == "/paks.json"
             || lower.ends_with(".exe")
             || lower.starts_with("/.falx/")
-            || (self.cloud.is_some()
+            || ((self.cloud.is_some() || self.releases.is_some())
                 && (lower.starts_with("/api/")
                     || lower.starts_with("/assets/")
                     || lower.starts_with("/settings/")
@@ -376,6 +475,7 @@ mod tests {
     #[test]
     fn only_web_uid_reads_can_reach_the_cloud_upstream() {
         let vfs = PakSliceVfs {
+            releases: None,
             entries: HashMap::new(),
             cloud: None,
         };

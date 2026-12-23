@@ -19,7 +19,7 @@ pub fn project_id(root: &Path) -> String {
 
 // The signing key belongs to the builder account. Never store it under a served
 // project, import it from a project file, or accept an artifact from the client.
-fn builder_key() -> Result<Ed25519KeyPair> {
+pub(crate) fn builder_key() -> Result<Ed25519KeyPair> {
     let local = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("HOME"))
         .ok_or("missing local profile for shader signing")?;

@@ -151,6 +151,21 @@ function editorTransport(core, input) {
   return stream;
 }
 
+// The bound host verifies the whole generated JS+WASM object before serving it.
+async function installGameplay(bytes, abi, exports) {
+  const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true);
+  if (length === 0 || length + 4 >= bytes.length) throw new Error("Gameplay 模块不完整");
+  const url = URL.createObjectURL(new Blob([bytes.subarray(4, 4 + length)], { type: "text/javascript" }));
+  try {
+    const guest = await import(/* @vite-ignore */ url);
+    await guest.default({ module_or_path: bytes.subarray(4 + length) });
+    if (guest.falx_gameplay_abi() !== abi || typeof exports.falx_gameplay_request !== "function")
+      throw new Error("Gameplay 模块接口不兼容");
+    globalThis.falx_gameplay_request = exports.falx_gameplay_request;
+    globalThis.falx_gameplay_invoke = guest.falx_gameplay_invoke;
+  } finally { URL.revokeObjectURL(url); }
+}
+
 export async function createEngine(canvas, bindingsUrl, report = console.log) {
   if (bindingsUrl.includes("editor-runtime")) getSharedZstdPool().prewarm();
   const exports = await import(new URL(bindingsUrl, import.meta.url));
@@ -182,7 +197,7 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
     new Uint8Array(wasm.memory.buffer, pointer, bytes.length).set(bytes);
   };
   const output = () => new Uint8Array(wasm.memory.buffer, exports.engine_output_ptr(), exports.engine_output_len()).slice();
-  let running = true, lastError = "", raf, lastStreamFrameAt = 0;
+  let running = true, lastError = "", raf, lastStreamFrameAt = 0, pendingRelease;
   function frame(now = performance.now()) {
     if (!running) return;
     // While streaming assets, including partially ready PSOs, pace viewport redraws to
@@ -206,6 +221,13 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
       if (!exports.editor_open_bootstrap && typeof exports.engine_assets_settled === "function") {
         const settled = String(exports.engine_assets_settled());
         if (canvas.dataset.assetsSettled !== settled) canvas.dataset.assetsSettled = settled;
+        if (pendingRelease && settled === "true" && !lastError) {
+          const url = pendingRelease;
+          pendingRelease = null;
+          fetch(url, { cache: "no-store", redirect: "error", credentials: "omit" }).then(res => {
+            if (!res.ok) throw new Error("无法保存云版本");
+          }).catch(e => report(e.message, true));
+        }
         const pending = String(exports.engine_pending_assets());
         if (canvas.dataset.pendingAssets !== pending) canvas.dataset.pendingAssets = pending;
       }
@@ -242,18 +264,27 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
       const fs = new HttpFileSystem(base);
       const bootBytes = await fs.readAll(bootPath);
       const boot = JSON.parse(decoder.decode(bootBytes));
-      const shaderPath = boot.shaders || "shaders.fshader";
-      const shaderBytes = await fs.readAll(shaderPath);
-      input(shaderBytes);
-      call(exports.engine_load_shaders ? "engine_load_shaders" : "editor_load_shaders");
+      let source = fs;
       if (boot.cloud) {
         const { CloudFileSystem } = await import("./cloud-cache.js");
-        mounts.set(1, new CloudFileSystem(base, boot.cloud.namespace));
-      } else {
-        mounts.set(1, fs);
+        source = new CloudFileSystem(base, boot.cloud.namespace, boot.release);
       }
+      let shaderBytes;
+      if (boot.release) {
+        const [shaders, module] = await Promise.all([
+          source.readObject("", "shaders"), source.readObject("", "gameplay"),
+        ]);
+        await installGameplay(module, boot.release.abi, exports);
+        shaderBytes = shaders;
+      } else {
+        shaderBytes = await fs.readAll(boot.shaders || "shaders.fshader");
+      }
+      input(shaderBytes);
+      call(exports.engine_load_shaders ? "engine_load_shaders" : "editor_load_shaders");
+      mounts.set(1, source);
       input(bootBytes);
       call("engine_request_load", 1, 0);
+      if (boot.release) pendingRelease = source.url("cloud/" + boot.release.id + "/ready");
     },
     pushInput(events) {
       if (!exports.engine_push_input) return;

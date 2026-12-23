@@ -132,10 +132,10 @@ impl Sdk {
         Ok(())
     }
 
-    fn build_player(
+    fn build_library(
         &self,
         root: &Path,
-        shaders: &Path,
+        shaders: Option<&Path>,
         enable_profiler: bool,
         binding: Option<&str>,
     ) -> Result<PathBuf> {
@@ -156,13 +156,35 @@ impl Sdk {
                 "--target",
                 RUST_TARGET,
                 "-p",
-                "falx-android",
+                if shaders.is_some() {
+                    "falx-android"
+                } else {
+                    "falx-gameplay"
+                },
                 "--target-dir",
             ])
             .arg(&target)
             .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &self.clang)
             .env("CARGO_ENCODED_RUSTFLAGS", flags)
-            .env("FALX_SPIRV_DIR", shaders);
+            .env("CC_aarch64_linux_android", &self.clang)
+            .env(
+                "CFLAGS_aarch64_linux_android",
+                format!("--target={RUST_TARGET}{MIN_SDK}"),
+            )
+            .env(
+                "AR_aarch64_linux_android",
+                self.clang.with_file_name(executable("llvm-ar")),
+            )
+            .env_remove("FALX_SPIRV_DIR");
+        if let Some(dir) = shaders {
+            if binding.is_some() {
+                cmd.args(["--no-default-features", "--features", "remote-gameplay"]);
+            } else {
+                cmd.env("FALX_SPIRV_DIR", dir);
+            }
+        } else {
+            cmd.args(["--features", "module"]);
+        }
         crate::export::bind_player(&mut cmd, binding);
         if enable_profiler {
             cmd.args(["--features", "profiler"]);
@@ -171,8 +193,22 @@ impl Sdk {
         Ok(target
             .join(RUST_TARGET)
             .join("release")
-            .join(format!("lib{LIB_NAME}.so")))
+            .join(if shaders.is_some() {
+                "libfalx_android.so"
+            } else {
+                "libfalx_gameplay.so"
+            }))
     }
+}
+
+pub fn gameplay(root: &Path) -> Result<Vec<u8>> {
+    Ok(fs::read(
+        Sdk::find()?.build_library(root, None, false, None)?,
+    )?)
+}
+
+pub fn optimize_shaders(stage: &Path, library: &mut ShaderLibrary) -> Result<()> {
+    Sdk::find()?.optimize_lit(stage, library)
 }
 
 fn newest_matching(parent: &Path, suitable: impl Fn(&Path) -> bool) -> Option<PathBuf> {
@@ -359,11 +395,14 @@ pub fn bundle_from_store(
         settings,
         registry,
         Target::Android,
-        opts.cloud,
+        opts.cloud
+            .map(|(addr, source)| (addr, crate::native_project::project_id(&source))),
     )?;
-    sdk.optimize_lit(&shaders, &mut library)?;
-    fs::write(shaders.join("shaders.fshader"), library.encode()?)?;
-    let library = sdk.build_player(root, &shaders, opts.profiler, binding.as_deref())?;
+    if binding.is_none() {
+        sdk.optimize_lit(&shaders, &mut library)?;
+        fs::write(shaders.join("shaders.fshader"), library.encode()?)?;
+    }
+    let library = sdk.build_library(root, Some(&shaders), opts.profiler, binding.as_deref())?;
     let manifest_file = stage.join("AndroidManifest.xml");
     let base = stage.join("base.apk");
     let raw = stage.join("raw.apk");

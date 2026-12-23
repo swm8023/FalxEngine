@@ -46,20 +46,33 @@ async function digest(bytes) {
 // Only release cloud packages mount this filesystem. The host validates the
 // cooked payload before forwarding it. The browser stores the original bytes.
 export class CloudFileSystem extends HttpFileSystem {
-  constructor(base, namespace) {
+  constructor(base, namespace, release = null) {
     super(base);
     if (this.base.origin !== location.origin || !/^[0-9a-f]{64}$/.test(namespace))
       throw new Error("云包启动清单无效");
     this.namespace = namespace;
+    if (release && !/^[0-9a-f]{64}$/.test(release.id)) throw new Error("无效的云版本");
+    this.release = release;
     this.db = globalThis.crypto?.subtle ? openCache() : null;
   }
 
   async readAll(path, signal) {
     if (!cooked.test(path)) throw new Error("无效的云资源路径");
-    const key = this.namespace + "/" + path;
+    const uid = path.slice(".falx/cache/web/".length, -".fcook".length);
+    return this.readObject(path, uid, signal);
+  }
+
+  async readObject(path, name, signal) {
+    const release = this.release;
+    const item = release && (name === "gameplay" || name === "shaders" ? release[name] : release.assets[name]);
+    if (release && (!item || !/^[0-9a-f]{64}$/.test(item.hash) || !Number.isSafeInteger(item.size) ||
+        item.size < 1 || item.size > MAX_READ)) throw new Error("发布清单缺少资源 " + name);
+    if (release) path = "cloud/" + release.id + "/" + name;
+    const key = this.namespace + "/" + (item?.hash ?? path);
     const db = await this.db;
     const saved = db && await transaction(db, key, null, signal);
     if (saved?.bytes instanceof Uint8Array && saved.length === saved.bytes.length &&
+        (!item || (saved.length === item.size && saved.digest === item.hash)) &&
         saved.length > 0 && saved.length <= MAX_READ && saved.digest === await digest(saved.bytes)) {
       signal?.throwIfAborted();
       return saved.bytes;
@@ -78,6 +91,7 @@ export class CloudFileSystem extends HttpFileSystem {
         const tag = response.headers.get("etag");
         if (!response.ok || !Number.isSafeInteger(length) || length < 1 || length > MAX_READ)
           throw new Error("云资源读取失败 · HTTP " + response.status);
+        if (item && (item.size !== length || tag !== '"' + item.hash + '"')) throw new Error("云资源版本不匹配");
         const bytes = new Uint8Array(await response.arrayBuffer());
         if (bytes.length !== length) throw new Error("云资源响应截断");
         if (globalThis.crypto?.subtle) {

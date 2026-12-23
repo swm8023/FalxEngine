@@ -186,7 +186,8 @@ export class EditorEngineBridge implements EngineBridge {
     const blob = await response.blob();
     const name = (engine.state().name || "game").replace(/[^\w.-]+/g, "_");
     triggerDownload(blob, `${name}-${target}${options?.cloudServer ? "-cloud" : ""}.${ext}`, blob.type || "application/octet-stream");
-    useConsoleStore.getState().push(`导出 ${target.toUpperCase()}${profLabel} 完成`, "info");
+    const location = options?.cloudServer ? "，资源目录在工程的 .falx/deploy" : "";
+    useConsoleStore.getState().push(`导出 ${target.toUpperCase()}${profLabel} 完成${location}`, "info");
   }
 
   async compileProjectShaders(): Promise<boolean> {

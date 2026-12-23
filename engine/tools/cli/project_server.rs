@@ -182,7 +182,10 @@ impl ProjectServer {
 
     pub fn route(&self, req: HttpRequest) -> RouteResult {
         if req.path.starts_with("/cloud/") {
-            return falx_runtime::fileloader::release::route(&self.project_root.join(".falx/deploy"), &req);
+            return falx_runtime::fileloader::release::route(
+                &self.project_root.join(".falx/deploy"),
+                &req,
+            );
         }
         // 1. Unified VFS Cooked Cache Route: GET/HEAD /.falx/cache/<platform>/<uid>.fcook
         if let Some(rest) = req.path.strip_prefix("/.falx/cache/") {
@@ -674,6 +677,35 @@ impl ProjectServer {
                     && let Some(uid_str) = rest.strip_suffix("/extract")
                 {
                     return self.api_extract_model_sub(uid_str, &req.body);
+                }
+                if req.method == "POST"
+                    && let Some(name) = req.path.strip_prefix("/api/build-cloud/")
+                {
+                    if self.read_only {
+                        return HttpResponse::text(403, "read-only project");
+                    }
+                    let Ok(target) = export::Target::parse(name) else {
+                        return HttpResponse::text(400, "invalid target");
+                    };
+                    let Ok(_guard) = self.export_lock.try_lock() else {
+                        return HttpResponse::text(503, "another export is in progress");
+                    };
+                    let (manifest, settings, registry) = {
+                        let g = self.state.read().unwrap();
+                        (g.manifest.clone(), g.settings.clone(), g.registry.clone())
+                    };
+                    return match export::build_cloud(
+                        &self.workspace_root,
+                        &self.project_root,
+                        target,
+                        &self.store,
+                        &manifest,
+                        &settings,
+                        &registry,
+                    ) {
+                        Ok(dir) => HttpResponse::text(200, dir.display().to_string()),
+                        Err(err) => HttpResponse::text(500, err.to_string()),
+                    };
                 }
                 if req.method == "POST"
                     && let Some(target_str) = req.path.strip_prefix("/api/export/")
@@ -1407,7 +1439,10 @@ impl ProjectServer {
                     Ok(addr) => addr,
                     Err(err) => return HttpResponse::text(400, err),
                 };
-                opts.cloud = Some((addr, crate::native_project::project_id(&self.project_root)));
+                if self.read_only {
+                    return HttpResponse::text(403, "read-only project");
+                }
+                opts.cloud = Some((addr, self.project_root.clone()));
             }
             if let Some(p) = val.get("profiler").and_then(|v| v.as_bool()) {
                 opts.profiler = p;
