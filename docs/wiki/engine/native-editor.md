@@ -3,11 +3,13 @@
 
 ## 构建并启动
 
-1. 在有引擎开发环境的 Windows x64 机器上，从仓库根目录运行 `.\build_editor.ps1`。默认生成 Release 版 `dist/editor-win/FalxEditor.exe`。调试 Rust 时加 `-Debug`。脚本调用 `cargo run --locked -p falx-cli -- build-editor-win`。Release 和 Debug 都保留编辑器、Profiler、DX12 和 Vulkan。
+1. 在有引擎开发环境的 Windows x64 机器上，从仓库根目录运行 `.\build_editor.ps1`。默认生成优化版 `dist/editor-win/FalxEditor.exe`。调试 Rust 时加 `-Debug`。脚本调用 `cargo run --locked -p falx-cli -- build-editor-win`。Release 和 Debug 都保留编辑器、Profiler、DX12 和 Vulkan。
 2. 在可信内网的工程服务器上安装 Node.js 和 Rust。运行 `rustup target add wasm32-unknown-unknown`，在仓库根目录运行 `npm ci` 安装前端依赖。运行 `cargo run -- editor --project examples/small-scene` 启动 Vite 开发服务。使用静态工作台时，先运行 `cargo run -- build`，再运行 `cargo run -- serve --project examples/small-scene`。服务器和客户端的编辑器协议、UI 版本和 Cook 版本需要一致。服务器须支持所选图形后端。
 3. 在装有 WebView2 Runtime 的 Windows 电脑上运行 `FalxEditor.exe`。输入服务器的内部 IPv4 地址和端口，如 `192.168.1.100:8810`。如果工程服务器运行在本机，可填 `localhost`。默认端口为 8810。首次启动时，编辑器默认使用 DX12。要切换图形后端，请重启编辑器，在连接页选择 Vulkan 或 DX12。
 4. HTTP 未加密，无法验证首次收到的公钥，也无法防止远程工作台页面被篡改。确认网络和服务器地址可信后，点击「连接工程」。首次连接时，编辑器会按地址和端口自动记住构建公钥，不再弹窗确认。已有信任记录继续生效。
 5. 进入工作台后，检查视口上方的图形后端和底栏的资源状态。服务器提供 React 工作台和工程数据，本机 Rust 会话负责编辑和渲染。Release 客户端也能连接 Vite 开发服务。
+
+分发时请复制整个 `dist/editor-win/`，保留 `falx_engine.dll`、`falx_common.dll`、`falx_gfx.dll` 和 Rust 标准库 DLL。只更新工程逻辑时，保存 `gameplay/` 下的 Rust 文件并再次 Play 即可。服务器与编辑器必须使用相同的引擎构建，详见[玩法模块加载](gameplay-and-ui.md#编辑器和发行包怎样加载玩法)。
 
 工作台握手要求客户端支持 `nativeStream`。如提示更新，请使用同一版本构建的工作台与 `FalxEditor.exe`。场景资源、签名 Shader 包与渲染时钟由本机 Rust 会话管理。资源加载结束时，仍在编译的材质可能稍后才出现。状态栏同时显示资源进度和图形管线准备状态。详见[资源加载流程](asset-loading.md)。
 

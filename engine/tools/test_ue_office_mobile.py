@@ -14,13 +14,13 @@ class OfficeMobileTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.src = Path(tmp.name) / "source"
         self.out = Path(tmp.name) / "target"
-        for folder in ("scripts", "assets/scenes", "assets/materials"):
+        for folder in ("gameplay", "assets/scenes", "assets/materials"):
             (self.src / folder).mkdir(parents=True)
         shutil.copytree(mobile.PROJECT / "mobile", self.src / "mobile")
         (self.src / "project.toml").write_text('name = "office"\n', encoding="utf8")
         self.scene = Path("assets/scenes/main.scene.toml")
         from ecs_scene import office_scene
-        shutil.copytree(mobile.PROJECT / "scripts", self.src / "scripts", dirs_exist_ok=True)
+        shutil.copytree(mobile.PROJECT / "gameplay", self.src / "gameplay", dirs_exist_ok=True)
         shutil.copytree(mobile.PROJECT / "assets/ui", self.src / "assets/ui")
         mesh = dict(cast_shadow=True, reflection_plane=[0., 1., 0., 0.], lightmap=dict(scale=2.0))
         nodes = [
@@ -39,8 +39,8 @@ class OfficeMobileTest(unittest.TestCase):
         rows = [row["components"] for row in scene["entities"]]
         self.assertEqual(scene["next_id"], 8)
         self.assertEqual(rows[5]["falx.ui_document"]["asset"], "cb29f87f-778f-5db3-926b-d1d079a70741")
-        binding = rows[6]["falx.scripts"]["bindings"][0]
-        self.assertEqual(binding["script"], "887d3d2a-4347-5954-8e18-916bf9cce0c3")
+        binding = rows[6]["falx.behaviors"]["bindings"][0]
+        self.assertEqual(binding["behavior"], "887d3d2a-4347-5954-8e18-916bf9cce0c3")
         self.assertEqual(binding["overrides"]["tour_ui"]["entity"], 6)
         self.assertEqual(binding["overrides"]["camera"]["entity"], 1)
         self.assertEqual(binding["overrides"]["move_speed"], 1.65)

@@ -118,7 +118,7 @@ impl AuthoringWorld {
     }
 }
 
-/// Directory-based Falx authoring project (`project.toml` + free `assets/` + `scripts/` + `settings/` + `.falx/`).
+/// Directory-based Falx authoring project (`project.toml` + free `assets/` + `gameplay/` + `settings/` + `.falx/`).
 /// Replaces legacy single-file `project.falx` snapshots.
 #[derive(Debug)]
 pub struct DirectoryProject {
@@ -333,8 +333,8 @@ impl DirectoryProject {
             settings.to_toml_bytes().unwrap(),
         );
         files.insert(
-            "scripts/.gitkeep".into(),
-            b"# Place future gameplay scripts here.\n".to_vec(),
+            "gameplay/.gitkeep".into(),
+            b"# Place Rust gameplay files here. Each .rs file must define a public Behavior implementing Default and GameplayHost.\n".to_vec(),
         );
         files.insert(
             "assets/materials/accent.material.toml".into(),

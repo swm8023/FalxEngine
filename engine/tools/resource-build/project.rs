@@ -425,7 +425,7 @@ impl AnimationToml {
 }
 
 use falx_runtime::ecs::fields::{
-    Binding, DisplayName, Hierarchy, Pose, Scripts, UiDocument, Visible,
+    Binding, DisplayName, Hierarchy, Pose, Behaviors, UiDocument, Visible,
 };
 pub use falx_runtime::ecs::{
     document::{Document, Record},
@@ -538,7 +538,7 @@ impl Source<false> {
             .collect();
         Self(d)
     }
-    pub fn with_controller(mut self, script: AssetUid, ui: AssetUid) -> Self {
+    pub fn with_controller(mut self, behavior: AssetUid, ui: AssetUid) -> Self {
         let mut row = Record::new(self.next_id);
         row.put(DisplayName {
             value: "Controller".into(),
@@ -553,11 +553,11 @@ impl Source<false> {
             scale: [1.; 3],
         });
         row.put(UiDocument { asset: ui });
-        row.put(Scripts {
+        row.put(Behaviors {
             bindings: vec![Binding {
                 key: 1,
                 enabled: true,
-                script,
+                behavior,
                 overrides: Default::default(),
             }],
         });
@@ -706,7 +706,7 @@ mod tests {
         use falx_runtime::fileloader::cooked::{UiImageDef, UiImageScaleMode, UiVal, UiWidgetDef};
         let s1 = AssetUid::deterministic("demo", "/assets/scenes/title");
         let s2 = AssetUid::deterministic("demo", "/assets/scenes/arena");
-        let gm = AssetUid::deterministic("demo", "/scripts/title_mode");
+        let gm = AssetUid::deterministic("demo", "/gameplay/title_mode");
         let ui = AssetUid::deterministic("demo", "/assets/ui/title");
         let font = AssetUid::deterministic("demo", "/assets/fonts/sans");
         let tex = AssetUid::deterministic("demo", "/assets/textures/panel");

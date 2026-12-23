@@ -343,7 +343,7 @@ def main():
         raise ValueError(f"Incomplete UE export. Check {RAW}/scene.json")
     orders, used = model_slots(data)
     assets = PROJECT / "assets"
-    for path in (assets/"scenes", PROJECT/"settings", PROJECT/"scripts"):
+    for path in (assets/"scenes", PROJECT/"settings", PROJECT/"gameplay"):
         path.mkdir(exist_ok=True, parents=True)
     cache = RAW/"material-uids.json"
     if args.scene_only:

@@ -36,30 +36,39 @@ pub fn ticket(project: String, target: Target) -> Result<Ticket> {
     })
 }
 
-fn gameplay(root: &Path, stage: &Path, target: Target) -> Result<Vec<u8>> {
+fn gameplay(
+    root: &Path,
+    stage: &Path,
+    target: Target,
+    source: Option<&Path>,
+    profiler: bool,
+) -> Result<Vec<u8>> {
+    let Some(source) = source else {
+        return Ok(falx_runtime::gameplay::EMPTY_MODULE.to_vec());
+    };
     match target {
-        Target::Android => android_build::gameplay(root),
+        Target::Web => crate::gameplay::web_release(root, stage, source, profiler),
+        Target::Android => android_build::gameplay(root, source, profiler),
         Target::Dx12 | Target::Vulkan => {
+            let gpu = if target == Target::Vulkan {
+                "pc-vulkan"
+            } else {
+                "wgpu-backend"
+            };
+            let mut features = vec!["module", gpu];
+            if profiler {
+                features.push("profiler");
+            }
             let bin = web_build::cargo_with_features(
                 root,
                 "falx-gameplay",
                 "x86_64-pc-windows-msvc",
                 None,
-                &["module"],
+                &features,
                 None,
+                Some(source),
             )?;
             Ok(fs::read(bin.join("falx_gameplay.dll"))?)
-        }
-        Target::Web => {
-            let out = stage.join("gameplay");
-            fs::create_dir_all(&out)?;
-            web_build::wasm_with_features(root, &out, "falx-gameplay", "gameplay", &["module"])?;
-            // Keep the generated wasm-bindgen glue and its exact WASM in one signed object.
-            let js = fs::read(out.join("gameplay.js"))?;
-            let mut bytes = u32::try_from(js.len())?.to_le_bytes().to_vec();
-            bytes.extend(js);
-            bytes.extend(fs::read(out.join("gameplay_bg.wasm"))?);
-            Ok(bytes)
         }
     }
 }
@@ -73,6 +82,7 @@ pub fn build(
     project: &ProjectManifest,
     settings: &RenderSettings,
     registry: &AssetRegistry,
+    player_profiler: Option<bool>,
 ) -> Result<PathBuf> {
     let dir = directory(source);
     let ticket = ticket(native_project::project_id(source), target)?;
@@ -99,7 +109,24 @@ pub fn build(
         android_build::optimize_shaders(stage, &mut library)?;
     }
     let shaders = release::publish_object(&dir, &library.encode()?)?;
-    let gameplay = release::publish_object(&dir, &gameplay(root, stage, target)?)?;
+    // Changes published after export must use the same runtime features as that player.
+    let profile = web_build::cargo_target_dir(root)
+        .join("gameplay/cloud")
+        .join(&ticket.project)
+        .join(target.name());
+    let profiler = match player_profiler {
+        Some(enabled) => enabled,
+        None => match fs::read(&profile) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        },
+    };
+    let code = crate::gameplay::source(root, store, registry)?;
+    let gameplay = release::publish_object(
+        &dir,
+        &gameplay(root, stage, target, code.as_deref(), profiler)?,
+    )?;
     let mut assets = std::collections::BTreeMap::new();
     // Share the editor's exact cooked bytes. Large projects need not retain every decoded
     // mesh and texture until the last map has been visited.
@@ -119,7 +146,7 @@ pub fn build(
         }
         let mut asset = falx_runtime::fileloader::cooked::CookedAsset::decode(kind, &bytes)?;
         // Keep the raw cooker cache reusable. Resolve instance defaults in the
-        // published copy before collecting UI, script and font dependencies.
+        // published copy before collecting UI, behavior and font dependencies.
         let bytes = if matches!(
             kind,
             falx_runtime::fileloader::uid::ResourceKind::Scene
@@ -146,6 +173,10 @@ pub fn build(
     };
     let signed = manifest.sign(&native_project::builder_key()?)?;
     ticket.verify(&signed)?;
+    if player_profiler.is_some() {
+        fs::create_dir_all(profile.parent().unwrap())?;
+        release::atomic_write(&profile, &serde_json::to_vec(&profiler)?)?;
+    }
     release::atomic_write(&dir.join(format!("{}.manifest", target.name())), &signed)?;
     Ok(dir)
 }

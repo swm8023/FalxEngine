@@ -8,10 +8,9 @@ license.workspace = true
 path = "lib.rs"
 
 [features]
-default = ["embedded-gameplay"]
-embedded-gameplay = ["dep:falx-gameplay"]
+default = []
 remote-gameplay = ["dep:libloading"]
-native-editor = ["pc-vulkan", "profiler", "dep:ash"]
+native-editor = ["remote-gameplay", "pc-vulkan", "profiler", "dep:ash"]
 profiler = []
 ecs-monitor = ["profiler", "bevy_ecs/falx_monitor"]
 wgpu-backend = ["dep:wgpu", "dep:windows", "dep:wasm-bindgen-futures", "web-sys/HtmlCanvasElement"]
@@ -24,7 +23,6 @@ cosmic-text.workspace = true
 falx-rg-macros = { path = "../macros/render-graph" }
 glam.workspace = true
 log = { version = "0.4", features = ["std"] }
-falx-gameplay = { path = "../gameplay", optional = true }
 ruzstd = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

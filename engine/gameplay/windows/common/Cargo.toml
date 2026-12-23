@@ -1,0 +1,18 @@
+[package]
+name = "falx-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+crate-type = ["dylib"]
+test = false
+doctest = false
+
+[target.'cfg(windows)'.dependencies]
+falx-gfx = {path="../gfx"}
+bevy_ecs.workspace = true
+glam.workspace = true
+cosmic-text.workspace = true
+taffy.workspace = true

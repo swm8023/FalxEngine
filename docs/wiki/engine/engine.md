@@ -2,16 +2,16 @@
 
 # FalxEngine 引擎知识
 
-第一次读场景代码，可先看 [ECS 入门与实现指南](ecs.md)。它从示例里的小球和按钮出发，串起实体、帧更新、脚本和渲染同步。
+第一次读场景代码，可先看 [ECS 入门与实现指南](ecs.md)。它从示例里的小球和按钮出发，串起实体、帧更新、行为和渲染同步。
 
 FalxEngine 是使用 Rust 实现的跨平台 3D 引擎框架，浏览器承载四区编辑器工作台与 WebGPU 游戏，桌面端与移动端由薄启动器装配同一 `falx-runtime` 运行时。
 
-当前框架已完整支持目录式工程与双标识（UID + Package Path）资产管线、基于磁盘 `WorkspaceStore`/`DiskCooker` 的按平台 BC/ASTC 懒 Cook 缓存（零 `.falx/manifest.json`、零 HTTP 原图暴露、`.meta` 平台默认与显式覆写分离）、统一 `VfsRouter` 与三端异步流式加载（纯 Web 单工程编辑器服务端、独立 `falx-web-server` Web 发布包、以及 Native/Android 后台 `AssetIO` 线程加载多 `.fpak` v3）、内联最小化 `bevy_ecs 0.20.1` 与双桶增量同步、间接句柄热更新、Bevy 风格游戏内 ECS-UI 与可挂载的 Rhai 脚本组件、双编辑器原地 Play Mode（PIE）、延迟/前向 PBR 与项目级后处理，以及 WebGPU、Windows DX12、Windows PC Vulkan 和 Android ARM64 Vulkan APK 四端一致导出与验证（统一 `boot.json` 入口场景启动与多地图切换）。
+当前框架已完整支持目录式工程与双标识（UID + Package Path）资产管线、基于磁盘 `WorkspaceStore`/`DiskCooker` 的按平台 BC/ASTC 懒 Cook 缓存（零 `.falx/manifest.json`、零 HTTP 原图暴露、`.meta` 平台默认与显式覆写分离）、统一 `VfsRouter` 与三端异步流式加载（纯 Web 单工程编辑器服务端、独立 `falx-web-server` Web 发布包、以及 Native/Android 后台 `AssetIO` 线程加载多 `.fpak` v3）、内联最小化 `bevy_ecs 0.20.1` 与双桶增量同步、间接句柄热更新、Bevy 风格游戏内 ECS-UI 与可挂载的 Rust 行为组件、双编辑器原地 Play Mode（PIE）、延迟/前向 PBR 与项目级后处理，以及 WebGPU、Windows DX12、Windows PC Vulkan 和 Android ARM64 Vulkan APK 四端一致导出与验证（统一 `boot.json` 入口场景启动与多地图切换）。
 
 [Windows 编辑器](native-editor.md)可连接同一工程服务器，使用本机 DX12 或 Vulkan 渲染，并通过 RenderDoc 抓帧。
 
 运行 `cargo run -- editor --project <dir>`（或默认 `cargo run`）会启动单工程编辑器后端与 Vite 热更新前端；运行 `cargo run -- serve --project <dir>` 可跨机器部署生产编辑器服务；运行 `cargo run -- build` 将编辑器打包到 `dist/editor/`。`examples/small-scene/` 是全链路小型 3D 场景基准，`examples/gameplay-ui-demo/` 是多地图 Gameplay 与全量 ECS-UI 演示工程。
 
-架构页说明模块边界、资产格式、同步模型与四端宿主；Gameplay 与 ECS-UI 页记录 `bevy_ecs` 底座、UI 管线、Rhai 实例、`boot.json` 多地图切换与双编辑器 PIE；资源加载页详解单文件无损压缩流式加载链路、核心优化点与多平台处理；Profiler 页记录实时性能分析器、视口 HUD 与编译期剔除机制；路线图区分已完成基线与后续目标。[架构](architecture.md) · [Gameplay、ECS-UI 与 PIE](gameplay-and-ui.md) · [资源加载流程与多平台处理](asset-loading.md) · [实时 Profiler 与 HUD](profiler.md) · [路线图](roadmap.md)
+架构页说明模块边界、资产格式、同步模型与四端宿主；Gameplay 与 ECS-UI 页记录 `bevy_ecs` 底座、UI 管线、Rust 实例、`boot.json` 多地图切换与双编辑器 PIE；资源加载页详解单文件无损压缩流式加载链路、核心优化点与多平台处理；Profiler 页记录实时性能分析器、视口 HUD 与编译期剔除机制；路线图区分已完成基线与后续目标。[架构](architecture.md) · [Gameplay、ECS-UI 与 PIE](gameplay-and-ui.md) · [资源加载流程与多平台处理](asset-loading.md) · [实时 Profiler 与 HUD](profiler.md) · [路线图](roadmap.md)
 
 构建、启动和验证命令以仓库 README 为入口，设计约束以批准后的 spec 为依据。[README](../../../README.md) · [Gameplay、ECS-UI 与 Play Mode](../../scope/2026-12-22-gameplay-ecs-ui-and-play-mode.md) · [实时 Profiler 与视口 HUD](../../scope/2026-12-15-engine-profiler.md) · [10 秒内 zstd 流式加载优化](../../scope/2026-12-14-zstd-streaming-under-10s.md) · [VFS/Cook/异步流式架构](../../scope/2026-12-14-vfs-cook-async-streaming.md) · [小型场景架构](../../scope/2026-12-10-small-scene-architecture.md) · [总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)

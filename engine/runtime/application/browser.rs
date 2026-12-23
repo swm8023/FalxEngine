@@ -611,11 +611,11 @@ pub fn ui_captured_keyboard() -> bool {
     })
 }
 
-pub fn has_scripts() -> bool {
+pub fn has_behaviors() -> bool {
     with(|s| {
         s.app
             .play_session()
-            .is_some_and(crate::gameplay::PlaySession::has_scripts)
+            .is_some_and(crate::gameplay::PlaySession::has_behaviors)
     })
 }
 
@@ -640,7 +640,7 @@ pub fn play_state_json() -> Vec<u8> {
                 "status": status,
                 "fault": fault,
                 "active_scene": session.active_scene_uid.map(|u| u.to_canonical()),
-                "has_scripts": session.has_scripts(),
+                "has_behaviors": session.has_behaviors(),
                 "ui_captured_pointer": ui_ptr,
                 "ui_captured_keyboard": ui_kb,
                 "stop_requested": session.stop_requested(),
@@ -653,7 +653,7 @@ pub fn play_state_json() -> Vec<u8> {
                 "status": "editing",
                 "fault": null,
                 "active_scene": null,
-                "has_scripts": false,
+                "has_behaviors": false,
                 "ui_captured_pointer": false,
                 "ui_captured_keyboard": false,
                 "stop_requested": false,
@@ -1000,8 +1000,8 @@ macro_rules! export_browser_runtime {
             browser::ui_captured_keyboard()
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
-        pub fn engine_has_scripts() -> bool {
-            browser::has_scripts()
+        pub fn engine_has_behaviors() -> bool {
+            browser::has_behaviors()
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_play_state() -> i32 {

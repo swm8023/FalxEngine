@@ -24,7 +24,7 @@ fn default_scale() -> [f32; 3] {
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     pub key: u32,
-    pub script: AssetUid,
+    pub behavior: AssetUid,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -68,8 +68,8 @@ pub struct UiDocument {
     pub asset: AssetUid,
 }
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[falx(key = "falx.scripts", addable)]
-pub struct Scripts {
+#[falx(key = "falx.behaviors", addable)]
+pub struct Behaviors {
     #[serde(default)]
     pub bindings: Vec<Binding>,
 }
@@ -301,7 +301,7 @@ pub(super) fn register(r: &mut Registry) -> crate::foundation::Result<()> {
     r.register::<Visible>()?;
     r.register::<EditorOnly>()?;
     r.register::<UiDocument>()?;
-    r.register::<Scripts>()?;
+    r.register::<Behaviors>()?;
     r.register::<Layout>()?;
     r.register::<Widget>()?;
     r.register::<Text>()?;

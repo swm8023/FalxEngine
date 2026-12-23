@@ -111,7 +111,7 @@ test("ECS Monitor follows live worlds, freezes frames and separates Play from ed
   assert.deepEqual(errors, []);
 });
 
-test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map GameInstance, lossless restore, hot script edit and sandbox recovery", { timeout: 240000 }, async () => {
+test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map GameInstance, lossless restore, Rust behavior reload and compile error recovery", { timeout: 240000 }, async () => {
   await mkdir("build/verification", { recursive: true });
   const root = await mkdtemp("build/verification/gameplay-ui-pie-");
   const projectDir = resolve(root, "gameplay-ui-demo");
@@ -134,7 +134,7 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
     );
 
     // Inspect the two independently editable component bindings and open a read-only layout.
-    await page.locator('[data-folder="/scripts"]').waitFor({ timeout: 10000 });
+    await page.locator('[data-folder="/gameplay"]').waitFor({ timeout: 10000 });
     await page.locator("#objects .tree-row").filter({ hasText: "Controller" }).first().click();
     await page.locator('[data-binding="1"]').waitFor();
     assert.equal(await page.locator('[aria-label="ui"]').inputValue(), "6");
@@ -273,18 +273,27 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
       { timeout: 5000 }
     );
 
-    // 7. Hot script edit + infinite-loop sandbox containment & recovery!
-    const scriptPath = resolve(projectDir, "scripts/title_mode.rhai");
-    await writeFile(scriptPath, "// @property ui component(UiDocument)\nfn on_update(ctx, dt) { loop {} }\n");
+    // A broken edit must leave the editor idle, without executing stale code.
+    const behaviorPath = resolve(projectDir, "gameplay/title_mode.rs");
+    const source = await readFile(behaviorPath, "utf8");
+    await writeFile(behaviorPath, source + "\ncompile_error!(\"BROKEN_BEHAVIOR\");\n");
     await page.locator("#vt-play").click();
-    await page.locator('#vt-play-status[data-status="faulted"]').waitFor({ timeout: 15000 });
-    await page.locator("#vt-stop").click();
-    await page.locator("#vt-play").waitFor({ timeout: 10000 });
-
-    // Hot edit back to valid script and confirm immediate reload on next Play!
-    await writeFile(scriptPath, '// @property ui component(UiDocument)\nfn on_start(ctx) { ctx.log("HOT_RELOAD_OK"); }\n');
+    await waitForConsoleText(page, "BROKEN_BEHAVIOR");
+    assert.equal(await page.locator("#vt-play").count(), 1);
+    // A project may register its own components and systems on the engine schedule.
+    const changed = source.replace('ctx.log("TITLE_STARTED");', `
+      #[derive(bevy_ecs::prelude::Component)]
+      struct Counter(u32);
+      ctx.world.ecs.spawn(Counter(0));
+      ctx.world.systems.add_systems(|mut counters: bevy_ecs::prelude::Query<&mut Counter>| {
+          for mut value in &mut counters { value.0 += 1; }
+      });
+      ctx.world.systems.run(&mut ctx.world.ecs);
+      let value = ctx.world.ecs.query::<&Counter>().iter(&ctx.world.ecs).next().unwrap().0;
+      ctx.log(format!("HOT_RELOAD_OK:{value}"));`);
+    await writeFile(behaviorPath, changed);
     await page.locator("#vt-play").click();
-    await waitForConsoleText(page, "HOT_RELOAD_OK");
+    await waitForConsoleText(page, "HOT_RELOAD_OK:1");
     // Uncaptured Esc exits Play Mode cleanly when no Modal/TextInput has focus.
     await page.waitForTimeout(160);
     await page.keyboard.press("Escape");

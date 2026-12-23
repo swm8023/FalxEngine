@@ -1,7 +1,7 @@
 use crate::fileloader::{
     cooked::{
         AnimationClipAsset, CookedAsset, FontAsset, IblAsset, MaterialAsset, MeshAsset,
-        MeshVertex, SceneAsset, ScriptAsset, SubMesh, TextureAsset, UiLayoutAsset,
+        MeshVertex, SceneAsset, BehaviorAsset, SubMesh, TextureAsset, UiLayoutAsset,
     },
     uid::{AssetUid, builtin_uids},
 };
@@ -133,7 +133,7 @@ struct AssetStoreInner {
     animations: SlotTable<AnimationClipAsset>,
     scenes: SlotTable<SceneAsset>,
     ui_layouts: SlotTable<UiLayoutAsset>,
-    scripts: SlotTable<ScriptAsset>,
+    behaviors: SlotTable<BehaviorAsset>,
     fonts: SlotTable<FontAsset>,
 }
 
@@ -185,8 +185,8 @@ impl AssetStore {
     pub fn ui_layout_handle(&self, uid: AssetUid) -> AssetHandle<UiLayoutAsset> {
         self.inner.write().unwrap().ui_layouts.handle(uid)
     }
-    pub fn script_handle(&self, uid: AssetUid) -> AssetHandle<ScriptAsset> {
-        self.inner.write().unwrap().scripts.handle(uid)
+    pub fn behavior_handle(&self, uid: AssetUid) -> AssetHandle<BehaviorAsset> {
+        self.inner.write().unwrap().behaviors.handle(uid)
     }
     pub fn font_handle(&self, uid: AssetUid) -> AssetHandle<FontAsset> {
         self.inner.write().unwrap().fonts.handle(uid)
@@ -231,12 +231,12 @@ impl AssetStore {
     ) -> AssetHandle<UiLayoutAsset> {
         self.inner.write().unwrap().ui_layouts.upsert(uid, asset)
     }
-    pub fn upsert_script(
+    pub fn upsert_behavior(
         &self,
         uid: AssetUid,
-        asset: Arc<ScriptAsset>,
-    ) -> AssetHandle<ScriptAsset> {
-        self.inner.write().unwrap().scripts.upsert(uid, asset)
+        asset: Arc<BehaviorAsset>,
+    ) -> AssetHandle<BehaviorAsset> {
+        self.inner.write().unwrap().behaviors.upsert(uid, asset)
     }
     pub fn upsert_font(&self, uid: AssetUid, asset: Arc<FontAsset>) -> AssetHandle<FontAsset> {
         self.inner.write().unwrap().fonts.upsert(uid, asset)
@@ -271,8 +271,8 @@ impl AssetStore {
             CookedAsset::UiLayout(u) => {
                 self.upsert_ui_layout(uid, Arc::new(u));
             }
-            CookedAsset::Script(s) => {
-                self.upsert_script(uid, Arc::new(s));
+            CookedAsset::Behavior(s) => {
+                self.upsert_behavior(uid, Arc::new(s));
             }
             CookedAsset::Font(f) => {
                 self.upsert_font(uid, Arc::new(f));
@@ -384,11 +384,11 @@ impl AssetStore {
     pub fn get_ui_layout_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<UiLayoutAsset>)> {
         self.inner.read().unwrap().ui_layouts.get_by_uid(uid)
     }
-    pub fn get_script(&self, handle: AssetHandle<ScriptAsset>) -> Option<(u64, Arc<ScriptAsset>)> {
-        self.inner.read().unwrap().scripts.get(handle)
+    pub fn get_behavior(&self, handle: AssetHandle<BehaviorAsset>) -> Option<(u64, Arc<BehaviorAsset>)> {
+        self.inner.read().unwrap().behaviors.get(handle)
     }
-    pub fn get_script_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<ScriptAsset>)> {
-        self.inner.read().unwrap().scripts.get_by_uid(uid)
+    pub fn get_behavior_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<BehaviorAsset>)> {
+        self.inner.read().unwrap().behaviors.get_by_uid(uid)
     }
     pub fn get_font(&self, handle: AssetHandle<FontAsset>) -> Option<(u64, Arc<FontAsset>)> {
         self.inner.read().unwrap().fonts.get(handle)

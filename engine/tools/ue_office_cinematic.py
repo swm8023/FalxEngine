@@ -985,7 +985,7 @@ def write_views(output, scene_id, cameras):
 def assemble(args, data, orders, used, items, cams):
     output = args.output
     assets = output / "assets"
-    for path in (assets / "scenes", output / "settings", output / "scripts"):
+    for path in (assets / "scenes", output / "settings", output / "gameplay"):
         path.mkdir(exist_ok=True, parents=True)
     if not args.scene_only:
         converted = materials.convert_materials(

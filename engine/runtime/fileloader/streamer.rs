@@ -63,7 +63,7 @@ impl LoadPolicy for LoadAllAsyncPolicy {
             return None;
         }
         match hint {
-            Some(ResourceKind::Scene | ResourceKind::Script | ResourceKind::UiLayout) => {
+            Some(ResourceKind::Scene | ResourceKind::Behavior | ResourceKind::UiLayout) => {
                 Some(LoadPriority::Critical)
             }
             Some(ResourceKind::Material | ResourceKind::Font) => Some(LoadPriority::High),
@@ -201,9 +201,9 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         match asset {
             CookedAsset::Scene(scene) => {
                 for rec in &scene.entities {
-                    if let Ok(Some(scripts)) = rec.read::<crate::ecs::fields::Scripts>() {
-                        for b in scripts.bindings {
-                            push(b.script, ResourceKind::Script);
+                    if let Ok(Some(behaviors)) = rec.read::<crate::ecs::fields::Behaviors>() {
+                        for b in behaviors.bindings {
+                            push(b.behavior, ResourceKind::Behavior);
                         }
                     }
                     if let Ok(Some(ui)) = rec.read::<crate::ecs::fields::UiDocument>() {
@@ -255,7 +255,7 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
             | CookedAsset::Ibl(_)
             | CookedAsset::ShaderLibrary(_)
             | CookedAsset::AnimationClip(_)
-            | CookedAsset::Script(_)
+            | CookedAsset::Behavior(_)
             | CookedAsset::Font(_) => {}
         }
         added

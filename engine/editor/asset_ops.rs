@@ -902,8 +902,8 @@ pub fn cook_active_scene_streaming(
     Ok((scene, delta, pending_remote))
 }
 
-/// Hot-cooks the active scene (including live unsaved edits) plus all project scenes, Rhai
-/// scripts, `.ui.toml` layouts, fonts, and transitive dependencies for Play-In-Editor (`WORLD_PLAY`).
+/// Hot-cooks the active scene (including live unsaved edits) plus all project scenes, Rust
+/// behaviors, `.ui.toml` layouts, fonts, and transitive dependencies for Play-In-Editor (`WORLD_PLAY`).
 pub fn cook_play_closure_streaming(
     project: &mut DirectoryProject,
     platform: CookPlatform,
@@ -933,7 +933,7 @@ pub fn cook_play_closure_streaming(
             CookedAsset::Scene(active_scene.clone())
         } else if matches!(
             rec.kind,
-            ResourceKind::Scene | ResourceKind::UiLayout | ResourceKind::Script
+            ResourceKind::Scene | ResourceKind::UiLayout | ResourceKind::Behavior
         ) && can_cook_locally(project, rec)
         {
             LazyCooker::new(&mut project.files, &project.registry).cook_uid(uid, platform)?
@@ -946,7 +946,7 @@ pub fn cook_play_closure_streaming(
                 .files
                 .get(path)
                 .cloned()
-                .ok_or_else(|| Error(format!("missing script {path}")))
+                .ok_or_else(|| Error(format!("missing behavior {path}")))
         })?;
         if let CookedAsset::Scene(sc) = &mut asset {
             sc.lighting_path = project.settings.lighting_path;

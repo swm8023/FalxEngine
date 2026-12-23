@@ -32,7 +32,7 @@ def prepare(source, output):
 
     output.mkdir(parents=True)
     shutil.copy2(source / "project.toml", output)
-    for folder in ("scripts", "assets"):
+    for folder in ("gameplay", "assets"):
         shutil.copytree(source / folder, output / folder)
     for file in (shader, shader.with_name("office.wesl")):
         shutil.copy2(file, output / "assets")

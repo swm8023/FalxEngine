@@ -1,24 +1,17 @@
-//! Entity gameplay instances powered by sandboxed Rhai scripting
-//! and an extensible Rust `GameplayHost` trait.
-
-#[macro_use]
-#[allow(dead_code)]
-#[path = "../../gameplay/abi.rs"]
-mod abi;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use abi::ABI;
+//! Compiled project behaviors with direct access to the live ECS world.
 mod api;
 pub mod bridge;
 pub mod components;
 pub mod properties;
-pub mod rhai_host;
 pub mod session;
 
+/// ABI 3 replaces the byte-oriented callback interface with a Rust factory.
+pub const ABI: u32 = 3;
+pub const EMPTY_MODULE: &[u8] = b"FALX-NO-GAMEPLAY";
 pub use components::{GameplayProps, GameplayTags, GameplayValue};
-pub use rhai_host::{DEFAULT_MAX_OPERATIONS_PER_FRAME, RhaiGameplayHost};
 pub use session::{
-    DeferredGameplayCmd, GameInstance, GameplayContext, GameplayHost, PlayConfig, PlaySession,
-    PlayStatus, WORLD_PLAY,
+    DeferredGameplayCmd, GameInstance, GameplayContext, GameplayFactory, GameplayHost, PlayConfig,
+    PlaySession, PlayStatus, WORLD_PLAY,
 };
 
 #[cfg(test)]
@@ -26,25 +19,28 @@ mod tests {
     use super::*;
     use crate::application::Application;
     use crate::fileloader::cooked::{
-        AnimationClipAsset, AnimatorData, LightData, LightKind, RenderBundle, SceneAsset,
-        ScriptAsset, TrackProperty, TransformTrack, UiLayoutAsset, UiNodeDef, UiTextAlign,
+        AnimationClipAsset, AnimatorData, BehaviorAsset, LightData, LightKind, RenderBundle,
+        SceneAsset, TrackProperty, TransformTrack, UiLayoutAsset, UiNodeDef, UiTextAlign,
         UiTextDef, UiVal, UiWidgetDef,
     };
     use crate::fileloader::uid::AssetUid;
+    use crate::foundation::Result;
     use crate::foundation::{Transform, WorldId};
     use crate::input::{InputEvent, KeyCode, MouseButton};
     use crate::scene::{Camera, Light, LocalTransform, TransformAnimator, Visibility};
+    use crate::ui::UiEvent;
     use crate::ui::{
         UiCheckbox, UiDropdown, UiIdIndex, UiModal, UiProgressBar, UiRadioGroup, UiScrollPosition,
         UiSlider, UiText, UiTextInput, UiToggle,
     };
+    use GameplayValue as V;
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_basic_scene(
         name: &str,
-        script_uid: Option<AssetUid>,
+        behavior_uid: Option<AssetUid>,
         layout_uid: Option<AssetUid>,
     ) -> SceneAsset {
         let mut scene = SceneAsset {
@@ -89,10 +85,10 @@ mod tests {
         if let Some(asset) = layout_uid {
             scene.entities[0].put(UiDocument { asset });
         }
-        if let Some(script) = script_uid {
-            scene.entities[0].put(Scripts {
+        if let Some(behavior) = behavior_uid {
+            scene.entities[0].put(Behaviors {
                 bindings: vec![Binding {
-                    script,
+                    behavior,
                     key: 1,
                     enabled: true,
                     overrides: Default::default(),
@@ -297,9 +293,9 @@ mod tests {
     }
 
     #[test]
-    fn rhai_tracks_both_contacts_and_positions_ui_in_logical_pixels() {
+    fn rust_tracks_both_contacts_and_positions_ui_in_logical_pixels() {
         let mut app = Application::default();
-        let script_uid = AssetUid::deterministic("test", "/scripts/touch.rhai");
+        let behavior_uid = AssetUid::deterministic("test", "/gameplay/touch.rs");
         let ui_uid = AssetUid::deterministic("test", "/assets/ui/touch.ui.toml");
         let mut layout = make_widget_ui();
         let mut style = layout.nodes[1]
@@ -308,27 +304,48 @@ mod tests {
         style.value.position_type = crate::fileloader::cooked::UiPositionType::Absolute;
         layout.nodes[1].put(style);
         app.assets.upsert_ui_layout(ui_uid, Arc::new(layout));
-        app.assets.upsert_script(script_uid, Arc::new(ScriptAsset {
-            name: "touch".into(),
-            source: r#"
-                fn on_update(ctx, dt) {
-                    let touches = ctx.input.touches();
-                    let rect = ctx.ui.get_rect("root");
-                    if touches.len() == 2 {
-                        let a = touches[0];
-                        let b = touches[1];
-                        if ctx.input.touch_enabled() && a.id == 9 && b.id == 3 {
-                            ctx.ui.set_offset("start_btn", a.pos[0] - a.start[0], rect[3] - b.pos[1]);
-                        }
-                    }
-                    ctx.game.set_state("contacts", touches.len());
+        struct Touch;
+        impl GameplayHost for Touch {
+            fn on_update(&mut self, ctx: &mut GameplayContext<'_>, _: f32) -> Result<()> {
+                let touches = &ctx.input().touches;
+                let count = touches.len();
+                if let [a, b] = touches[..]
+                    && ctx.input().touch_enabled
+                    && a.id == 9
+                    && b.id == 3
+                {
+                    let height = ctx
+                        .world
+                        .ecs
+                        .get::<crate::ui::UiComputedNode>(ctx.ui_entity("root").unwrap())
+                        .unwrap()
+                        .rect()[3];
+                    let button = ctx.ui_entity("start_btn").unwrap();
+                    let mut node = ctx.world.ecs.get_mut::<crate::ui::UiNode>(button).unwrap();
+                    node.left = UiVal::Px(a.pos[0] - a.start[0]);
+                    node.top = UiVal::Px(height - b.pos[1]);
                 }
-            "#.into(),
-        }));
-        let scene = make_basic_scene("Touch", Some(script_uid), Some(ui_uid));
+                ctx.instance.set("contacts", V::Int(count as i64));
+                Ok(())
+            }
+        }
+        app.assets.upsert_behavior(
+            behavior_uid,
+            Arc::new(BehaviorAsset::from_rust("touch", "").unwrap()),
+        );
+        let scene = make_basic_scene("Touch", Some(behavior_uid), Some(ui_uid));
         app.set_dpi_scale(2.0);
-        app.start_play_session(PlayConfig::default(), None, &scene, 1600, 1200)
-            .unwrap();
+        app.start_play_session(
+            PlayConfig {
+                factory: Some(|_| Some(Box::new(Touch))),
+                ..Default::default()
+            },
+            None,
+            &scene,
+            1600,
+            1200,
+        )
+        .unwrap();
         app.push_input_event(InputEvent::TouchStart {
             id: 9,
             x: 10.0,
@@ -380,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn rhai_gamemode_controls_3d_world_all_ui_widgets_and_lifecycle() {
+    fn rust_gamemode_controls_3d_world_all_ui_widgets_and_lifecycle() {
         let mut app = Application::default();
         let clip_uid = AssetUid::deterministic("test", "/assets/anim/spin");
         app.assets.upsert_animation(
@@ -400,81 +417,114 @@ mod tests {
             }),
         );
 
-        let script_uid = AssetUid::deterministic("test", "/scripts/main_mode.rhai");
+        let behavior_uid = AssetUid::deterministic("test", "/gameplay/main_mode.rs");
         let ui_uid = AssetUid::deterministic("test", "/assets/ui/widgets.ui.toml");
         let scene_uid = AssetUid::deterministic("test", "/assets/scenes/main.scene.toml");
 
-        let source = r#"
-            let clicks = 0;
-
-            fn on_start(ctx) {
-                let hero = ctx.world.find_entity("Hero");
-                ctx.world.set_position(hero, 1.5, 2.5, 3.5);
-                ctx.world.set_rotation(hero, 0.0, 1.0, 0.0);
-                ctx.world.set_scale(hero, 2.0, 2.0, 2.0);
-                ctx.world.set_visible(hero, false);
-                ctx.world.add_tag(hero, "player");
-                ctx.world.set_prop(hero, "hp", 95);
-                ctx.world.set_animator_playing(hero, false);
-
-                let sun = ctx.world.find_entity("Sun");
-                ctx.world.set_light_intensity(sun, 7.5);
-                ctx.world.set_camera([0.0, 5.0, 10.0], [0.0, 0.0, 0.0], 0.9);
-
-                let tmp = ctx.world.spawn_empty("TempMarker");
-                ctx.world.add_tag(tmp, "temp");
-                ctx.world.despawn(tmp);
-
-                ctx.ui.set_text("start_btn", "Ready");
-                ctx.ui.set_progress("hp_bar", 0.75);
-                ctx.ui.set_slider("vol_slider", 63.0);
-                ctx.ui.set_checked("mute_cb", true);
-                ctx.ui.set_checked("vsync_tg", false);
-                ctx.ui.set_radio("diff_group", "hard");
-                ctx.ui.set_scroll("log_scroll", 0.0, 12.0);
-                ctx.ui.set_input_text("name_input", "Alice");
-                ctx.ui.set_dropdown_options("quality_dd", ["Low", "Med", "Ultra"]);
-                ctx.ui.set_dropdown_index("quality_dd", 2);
-                ctx.ui.set_modal_open("pause_modal", false);
-                ctx.game.set_state("started", true);
+        struct Mode(i64);
+        impl GameplayHost for Mode {
+            fn on_start(&mut self, ctx: &mut GameplayContext<'_>) -> Result<()> {
+                let hero = ctx.find_entity("Hero").unwrap();
+                let mut tags = GameplayTags::default();
+                tags.add("player");
+                let mut props = GameplayProps::default();
+                props.set("hp", V::Int(95));
+                ctx.world
+                    .ecs
+                    .entity_mut(hero)
+                    .insert((tags, props, Visibility(false)));
+                {
+                    let mut t = ctx.world.ecs.get_mut::<LocalTransform>(hero).unwrap();
+                    t.0.translation = [1.5, 2.5, 3.5];
+                    t.0.rotation = [0., 1., 0.];
+                    t.0.scale = [2.; 3];
+                }
+                ctx.world
+                    .ecs
+                    .get_mut::<TransformAnimator>(hero)
+                    .unwrap()
+                    .playing = false;
+                let sun = ctx.find_entity("Sun").unwrap();
+                ctx.world.ecs.get_mut::<Light>(sun).unwrap().0.intensity = 7.5;
+                let cam = ctx.world.views[0].main_camera;
+                ctx.world.ecs.get_mut::<Camera>(cam).unwrap().pose.eye = [0., 5., 10.];
+                let temp = ctx.world.ecs.spawn_empty().id();
+                ctx.world.ecs.despawn(temp);
+                ctx.set_text("start_btn", "Ready");
+                ctx.set_progress("hp_bar", 0.75);
+                macro_rules! widget {
+                    ($id:literal,$ty:ty) => {{
+                        let e = ctx.ui_entity($id).unwrap();
+                        ctx.world.ecs.get_mut::<$ty>(e).unwrap()
+                    }};
+                }
+                let mut slider = widget!("vol_slider", UiSlider);
+                slider.value = slider.clamp_and_snap(63.);
+                widget!("mute_cb", UiCheckbox).checked = true;
+                widget!("vsync_tg", UiToggle).checked = false;
+                widget!("diff_group", UiRadioGroup).selected = "hard".into();
+                widget!("log_scroll", UiScrollPosition).y = 12.;
+                widget!("name_input", UiTextInput).value = "Alice".into();
+                let mut dd = widget!("quality_dd", UiDropdown);
+                dd.options = vec!["Low".into(), "Med".into(), "Ultra".into()];
+                dd.selected = 2;
+                widget!("pause_modal", UiModal).open = false;
+                ctx.instance.set("started", V::Bool(true));
                 ctx.log("started_ok");
+                Ok(())
             }
-
-            fn on_ui_event(ctx, ev) {
-                if ev.kind == "click" && ev.id == "start_btn" {
-                    clicks += 1;
-                    ctx.ui.set_text("start_btn", "Clicked:" + clicks.to_string());
-                    ctx.game.set_state("ui_captured", ctx.input.ui_captured_pointer());
+            fn on_ui_event(&mut self, ctx: &mut GameplayContext<'_>, ev: &UiEvent) -> Result<()> {
+                if matches!(ev,UiEvent::Click{id,..} if id=="start_btn") {
+                    self.0 += 1;
+                    ctx.set_text("start_btn", format!("Clicked:{}", self.0));
+                    ctx.instance
+                        .set("ui_captured", V::Bool(ctx.input().pointer_captured_by_ui));
                 }
+                Ok(())
             }
-
-            fn on_update(ctx, dt) {
-                let hero = ctx.world.find_entity("Hero");
-                if ctx.input.key_down("KeyD") && !ctx.input.ui_captured_keyboard() {
-                    let pos = ctx.world.get_position(hero);
-                    ctx.world.set_position(hero, pos[0] + dt * 10.0, pos[1], pos[2]);
+            fn on_update(&mut self, ctx: &mut GameplayContext<'_>, dt: f32) -> Result<()> {
+                let hero = ctx.find_entity("Hero").unwrap();
+                if ctx.input().is_key_down(KeyCode::D) && !ctx.input().keyboard_captured_by_ui {
+                    ctx.world
+                        .ecs
+                        .get_mut::<LocalTransform>(hero)
+                        .unwrap()
+                        .0
+                        .translation[0] += dt * 10.;
                 }
-                let tagged = ctx.world.find_by_tag("player");
-                ctx.game.set_state("tagged_count", tagged.len());
-                ctx.game.set_state("hero_hp", ctx.world.get_prop(hero, "hp"));
+                let count = ctx
+                    .world
+                    .ecs
+                    .query::<&GameplayTags>()
+                    .iter(&ctx.world.ecs)
+                    .filter(|tags| tags.has("player"))
+                    .count();
+                ctx.instance.set("tagged_count", V::Int(count as i64));
+                ctx.instance.set(
+                    "hero_hp",
+                    ctx.world
+                        .ecs
+                        .get::<GameplayProps>(hero)
+                        .unwrap()
+                        .get("hp")
+                        .unwrap()
+                        .clone(),
+                );
+                Ok(())
             }
-
-            fn on_stop(ctx) {
-                ctx.game.set_state("stopped", true);
+            fn on_stop(&mut self, ctx: &mut GameplayContext<'_>) -> Result<()> {
+                ctx.instance.set("stopped", V::Bool(true));
+                Ok(())
             }
-        "#;
-
-        app.assets.upsert_script(
-            script_uid,
-            Arc::new(ScriptAsset {
-                name: "main_mode".into(),
-                source: source.into(),
-            }),
+        }
+        app.assets.upsert_behavior(
+            behavior_uid,
+            Arc::new(BehaviorAsset::from_rust("main_mode", "").unwrap()),
         );
         app.assets
             .upsert_ui_layout(ui_uid, Arc::new(make_widget_ui()));
 
-        let mut scene = make_basic_scene("Main", Some(script_uid), Some(ui_uid));
+        let mut scene = make_basic_scene("Main", Some(behavior_uid), Some(ui_uid));
         scene.entities[0].put(AnimatorData {
             clip: clip_uid,
             speed: 1.0,
@@ -484,6 +534,7 @@ mod tests {
         app.assets.upsert_scene(scene_uid, Arc::new(scene.clone()));
 
         let cfg = PlayConfig {
+            factory: Some(|_| Some(Box::new(Mode(0)))),
             world_id: WorldId(1),
             scenes: BTreeMap::from([("/assets/scenes/main".into(), scene_uid)]),
             ui_layouts: BTreeMap::from([("/assets/ui/widgets".into(), ui_uid)]),
@@ -662,52 +713,37 @@ mod tests {
     #[test]
     fn load_scene_switches_maps_bumps_world_instance_and_preserves_game_instance() {
         let mut app = Application::default();
-        let title_script = AssetUid::deterministic("test", "/scripts/title.rhai");
-        let arena_script = AssetUid::deterministic("test", "/scripts/arena.rhai");
+        let title_behavior = AssetUid::deterministic("test", "/gameplay/title.rs");
+        let arena_behavior = AssetUid::deterministic("test", "/gameplay/arena.rs");
         let title_uid = AssetUid::deterministic("test", "/assets/scenes/title.scene.toml");
         let arena_uid = AssetUid::deterministic("test", "/assets/scenes/arena.scene.toml");
 
-        app.assets.upsert_script(
-            title_script,
-            Arc::new(ScriptAsset {
-                name: "title".into(),
-                source: r#"
-                    fn on_start(ctx) {
-                        ctx.game.set_state("player_name", "Nova");
-                        ctx.game.set_state("score", 42);
-                        ctx.game.set_state("title_hero", ctx.world.find_entity("Hero"));
-                        ctx.game.load_scene("arena");
-                    }
-                    fn on_stop(ctx) {
-                        ctx.game.set_state("title_stopped", true);
-                    }
-                "#
-                .into(),
-            }),
-        );
-        app.assets.upsert_script(
-            arena_script,
-            Arc::new(ScriptAsset {
-                name: "arena".into(),
-                source: r#"
-                    fn on_start(ctx) {
-                        let name = ctx.game.get_state("player_name");
-                        let score = ctx.game.get_state("score");
-                        ctx.game.set_state("arena_greeting", name + ":" + score.to_string());
-                        let old = ctx.game.get_state("title_hero");
-                        let hero = ctx.world.find_entity("Hero");
-                        ctx.game.set_state("fresh_handle", old != hero && hero > 0);
-                        ctx.world.set_visible(old, false);
-                        ctx.game.set_state("hero_visible", ctx.world.get_visible(hero));
-                        ctx.game.set_state("removed_old", ctx.world.despawn(old));
-                    }
-                "#
-                .into(),
-            }),
-        );
-
-        let title_scene = make_basic_scene("Title", Some(title_script), None);
-        let arena_scene = make_basic_scene("Arena", Some(arena_script), None);
+        struct Level(bool);
+        impl GameplayHost for Level {
+            fn on_start(&mut self, ctx: &mut GameplayContext<'_>) -> Result<()> {
+                if self.0 {
+                    ctx.instance.set("player_name", V::String("Nova".into()));
+                    ctx.instance.set("score", V::Int(42));
+                    ctx.load_scene("arena");
+                } else {
+                    let name = ctx.instance.get("player_name").unwrap().as_str().unwrap();
+                    let score = ctx.instance.get("score").unwrap().as_int().unwrap();
+                    ctx.instance
+                        .set("arena_greeting", V::String(format!("{name}:{score}")));
+                }
+                Ok(())
+            }
+            fn on_stop(&mut self, ctx: &mut GameplayContext<'_>) -> Result<()> {
+                ctx.instance.set("title_stopped", V::Bool(self.0));
+                Ok(())
+            }
+        }
+        for (id, name) in [(title_behavior, "title"), (arena_behavior, "arena")] {
+            app.assets
+                .upsert_behavior(id, Arc::new(BehaviorAsset::from_rust(name, "").unwrap()));
+        }
+        let title_scene = make_basic_scene("Title", Some(title_behavior), None);
+        let arena_scene = make_basic_scene("Arena", Some(arena_behavior), None);
         app.assets
             .upsert_scene(title_uid, Arc::new(title_scene.clone()));
         app.assets.upsert_scene(arena_uid, Arc::new(arena_scene));
@@ -720,8 +756,14 @@ mod tests {
             ]),
             ..Default::default()
         };
+        let cfg = PlayConfig {
+            factory: Some(|name| Some(Box::new(Level(name == "title")))),
+            ..cfg
+        };
         app.start_play_session(cfg, Some(title_uid), &title_scene, 640, 480)
             .unwrap();
+        let old = &app.worlds[&WorldId(1)];
+        let handle = old.entity_handle(old.source_id_to_entity[&1]).unwrap();
         let inst_before = app.worlds[&WorldId(1)].instance_id;
 
         // Frame 1: title on_start queues load_scene("arena"); Stage 4 switches immediately (resident).
@@ -737,7 +779,7 @@ mod tests {
             Some(&GameplayValue::Bool(true))
         );
 
-        // Frame 2: arena script executes on_start and reads preserved GameInstance state.
+        // Frame 2: arena behavior executes on_start and reads preserved GameInstance state.
         let f2 = app.frame(0.016).unwrap();
         assert_eq!(f1.pbr_passes.len(), 1);
         assert_eq!(f2.pbr_passes.len(), 1);
@@ -745,76 +787,52 @@ mod tests {
             app.play_session().unwrap().instance.get("arena_greeting"),
             Some(&GameplayValue::String("Nova:42".into()))
         );
-        let instance = &app.play_session().unwrap().instance;
-        assert_eq!(
-            instance.get("fresh_handle"),
-            Some(&GameplayValue::Bool(true))
-        );
-        assert_eq!(
-            instance.get("hero_visible"),
-            Some(&GameplayValue::Bool(true))
-        );
-        assert_eq!(
-            instance.get("removed_old"),
-            Some(&GameplayValue::Bool(false))
+        let new = &app.worlds[&WorldId(1)];
+        assert!(new.resolve_entity(handle).is_none());
+        assert!(
+            new.ecs
+                .get::<Visibility>(new.source_id_to_entity[&1])
+                .unwrap()
+                .0
         );
     }
 
     #[test]
-    fn sandbox_contains_syntax_runtime_and_infinite_loop_errors_and_keeps_edit_world_passive() {
-        // 1. Edit world stays passive even when SceneAsset has gameplay scripts configured.
-        let mut edit_app = Application::default();
-        let bad_script = AssetUid::deterministic("test", "/scripts/bad.rhai");
-        edit_app.assets.upsert_script(
-            bad_script,
-            Arc::new(ScriptAsset {
-                name: "bad".into(),
-                source: "fn on_start(ctx) { throw \"should_not_run\"; }".into(),
-            }),
+    fn missing_or_failing_behavior_faults_only_play() {
+        struct Failing;
+        impl GameplayHost for Failing {
+            fn on_start(&mut self, _: &mut GameplayContext<'_>) -> Result<()> {
+                Err(crate::foundation::Error("start failed".into()))
+            }
+        }
+        let uid = AssetUid::deterministic("test", "error");
+        let scene = make_basic_scene("Error", Some(uid), None);
+        let mut app = Application::default();
+        app.assets.upsert_behavior(
+            uid,
+            Arc::new(BehaviorAsset::from_rust("error", "").unwrap()),
         );
-        let edit_scene = make_basic_scene("EditScene", Some(bad_script), None);
-        edit_app.load_scene_asset(&edit_scene, 640, 480).unwrap();
-        let edit_frame = edit_app.frame(0.016).unwrap();
-        assert!(edit_frame.ui_passes.is_empty());
-
-        // 2. Syntax error -> Faulted, no panic.
-        let cases = [
-            ("syntax_err", "fn on_start(ctx) { let x = ; }"),
-            ("runtime_err", "fn on_start(ctx) { throw \"boom\"; }"),
-            ("infinite_loop", "fn on_update(ctx, dt) { loop {} }"),
-        ];
-        for (name, src) in cases {
-            let mut app = Application::default();
-            let suid = AssetUid::deterministic("test", &format!("/scripts/{name}.rhai"));
-            app.assets.upsert_script(
-                suid,
-                Arc::new(ScriptAsset {
-                    name: name.into(),
-                    source: src.into(),
-                }),
-            );
-            let sc = make_basic_scene(name, Some(suid), None);
+        app.load_scene_asset(&scene, 640, 480).unwrap();
+        let initial = app.worlds[&WorldId(1)].instance_id;
+        for (registered, expected) in [(false, "not registered"), (true, "start failed")] {
             let cfg = PlayConfig {
                 world_id: WORLD_PLAY,
-                max_operations_per_frame: 5_000,
+                factory: registered.then_some(
+                    (|_| Some(Box::new(Failing) as Box<dyn GameplayHost>)) as GameplayFactory,
+                ),
                 ..Default::default()
             };
-            app.start_play_session(cfg, None, &sc, 640, 480).unwrap();
+            app.start_play_session(cfg, None, &scene, 640, 480).unwrap();
             app.frame(0.016).unwrap();
-            let session = app.play_session().unwrap();
             assert!(
-                matches!(session.status, PlayStatus::Faulted(_)),
-                "case {name} expected Faulted, got {:?}",
-                session.status
+                app.play_session()
+                    .unwrap()
+                    .fault_message()
+                    .unwrap()
+                    .contains(expected)
             );
-            assert!(
-                !session.errors.is_empty(),
-                "case {name} expected logged error"
-            );
-            // Subsequent frames remain safe and do not panic.
-            app.frame(0.016).unwrap();
-            app.stop_play_session(None);
-            assert!(!app.worlds.contains_key(&WORLD_PLAY));
+            app.stop_play_session(Some(WorldId(1)));
+            assert_eq!(app.worlds[&WorldId(1)].instance_id, initial);
         }
     }
 
@@ -868,15 +886,15 @@ mod tests {
     }
 
     #[test]
-    fn layout_preview_extracts_without_starting_scripts() {
-        use crate::ecs::fields::{Binding, Scripts};
+    fn layout_preview_extracts_without_starting_behaviors() {
+        use crate::ecs::fields::{Behaviors, Binding};
         let mut app = Application::default();
         let uid = AssetUid::deterministic("preview", "widgets");
         let mut ui = make_widget_ui();
-        ui.nodes[0].put(Scripts {
+        ui.nodes[0].put(Behaviors {
             bindings: vec![Binding {
                 key: 1,
-                script: uid,
+                behavior: uid,
                 enabled: true,
                 overrides: Default::default(),
             }],
@@ -901,36 +919,63 @@ mod tests {
     }
 
     #[test]
-    fn repeated_scripts_and_layouts_keep_local_state() {
-        use crate::ecs::fields::{Binding, Scripts, UiDocument};
+    fn repeated_behaviors_and_layouts_keep_local_state() {
+        use crate::ecs::fields::{Behaviors, Binding, UiDocument};
         use crate::ui::{UiEvent, UiId};
         let mut app = Application::default();
         let uid = AssetUid::deterministic("test", "repeat");
         let ui = AssetUid::deterministic("test", "widgets");
         app.assets.upsert_ui_layout(ui, Arc::new(make_widget_ui()));
-        app.assets.upsert_script(
+        struct Repeat(u32);
+        impl GameplayHost for Repeat {
+            fn on_start(&mut self, c: &mut GameplayContext<'_>) -> Result<()> {
+                c.log(format!(
+                    "start {}",
+                    c.properties["instance"].as_str().unwrap()
+                ));
+                Ok(())
+            }
+            fn on_update(&mut self, c: &mut GameplayContext<'_>, _: f32) -> Result<()> {
+                self.0 += 1;
+                c.log(format!(
+                    "{}={}",
+                    c.properties["instance"].as_str().unwrap(),
+                    self.0
+                ));
+                Ok(())
+            }
+            fn on_ui_event(&mut self, c: &mut GameplayContext<'_>, ev: &UiEvent) -> Result<()> {
+                if matches!(ev,UiEvent::Click{id,..} if id=="start_btn") {
+                    c.log(format!(
+                        "clicked {}",
+                        c.properties["instance"].as_str().unwrap()
+                    ));
+                }
+                Ok(())
+            }
+            fn on_stop(&mut self, c: &mut GameplayContext<'_>) -> Result<()> {
+                c.log(format!(
+                    "stop {}",
+                    c.properties["instance"].as_str().unwrap()
+                ));
+                Ok(())
+            }
+        }
+        app.assets.upsert_behavior(
             uid,
-            Arc::new(ScriptAsset {
-                name: "repeat".into(),
-                source: r#"
-// @property instance string = "default"
-let n=0;
-fn on_start(ctx){ctx.log("start "+ctx.properties.instance);}
-fn on_update(ctx,dt){n+=1;ctx.log(ctx.properties.instance+"="+n);}
-fn on_ui_event(ctx,ev){if ev.id=="start_btn"{ctx.log("clicked "+ctx.properties.instance);}}
-fn on_stop(ctx){ctx.log("stop "+ctx.properties.instance);}
-"#
-                .into(),
-            }),
+            Arc::new(
+                BehaviorAsset::from_rust("repeat", "// @property instance string = \"default\"")
+                    .unwrap(),
+            ),
         );
         let mut scene = make_basic_scene("Repeat", None, None);
         for (i, row) in scene.entities.iter_mut().enumerate() {
             row.put(UiDocument { asset: ui });
-            row.put(Scripts {
+            row.put(Behaviors {
                 bindings: (1..=if i == 0 { 2 } else { 1 })
                     .map(|key| Binding {
                         key,
-                        script: uid,
+                        behavior: uid,
                         enabled: true,
                         overrides: BTreeMap::from([(
                             "instance".into(),
@@ -940,8 +985,17 @@ fn on_stop(ctx){ctx.log("stop "+ctx.properties.instance);}
                     .collect(),
             });
         }
-        app.start_play_session(PlayConfig::default(), None, &scene, 800, 600)
-            .unwrap();
+        app.start_play_session(
+            PlayConfig {
+                factory: Some(|_| Some(Box::new(Repeat(0)))),
+                ..Default::default()
+            },
+            None,
+            &scene,
+            800,
+            600,
+        )
+        .unwrap();
         app.game(0.01).unwrap();
         let mut session = app.play_session_mut().unwrap().drain_logs();
         for name in ["0-1", "0-2", "1-1"] {
@@ -958,7 +1012,7 @@ fn on_stop(ctx){ctx.log("stop "+ctx.properties.instance);}
         assert_eq!(buttons.len(), 2);
         let target = buttons.pop().unwrap();
         let first = w.source_id_to_entity[&1];
-        w.ecs.get_mut::<Scripts>(first).unwrap().bindings[1].enabled = false;
+        w.ecs.get_mut::<Behaviors>(first).unwrap().bindings[1].enabled = false;
         app.game(0.01).unwrap();
         session = app.play_session_mut().unwrap().drain_logs();
         assert_eq!(session.iter().filter(|x| *x == "stop 0-2").count(), 1);

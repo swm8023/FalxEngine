@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 已实现的小型场景架构、项目级后处理、骨骼动画资产预览、基于 `bevy_ecs` 的游戏内 ECS-UI / Rhai Gameplay / Editor PIE 里程碑与后续短中长期目标。
+> 摘要：本页记录 FalxEngine 已实现的小型场景架构、项目级后处理、骨骼动画资产预览、基于 `bevy_ecs` 的游戏内 ECS-UI / Rust Gameplay / Editor PIE 里程碑与后续短中长期目标。
 
 # 实施阶段
 
@@ -6,7 +6,7 @@
 
 1. **核心运行时与四端发布基础**：基于 `bevy_ecs` 的公共 ECS、`glam` 数学与统一日志、跨平台 RHI（WebGPU / DX12 / PC Vulkan / Android Vulkan）、WESL + Naga Shader 反射与离线 SM6 DXIL / SPIR-V 编译、16 KiB 对齐签名 APK 导出。
 2. **小型场景与目录式资产架构（当前基线）**：
-   - 类 Unity 目录式工程（`project.toml`、`settings/`、`scripts/` 占位、`assets/` 自由目录、`.falx/` 懒构建派生缓存），彻底移除旧单文件 `project.falx`（v1/v2）与 `Legacy` 管线。
+   - 类 Unity 目录式工程（`project.toml`、`settings/`、`gameplay/`、`assets/` 自由目录、`.falx/` 懒构建派生缓存），彻底移除旧单文件 `project.falx`（v1/v2）与 `Legacy` 管线。
    - 双标识资源管线（文件内 UID 引用防断链 + 运行时 Package Path 加载），支持 glTF/GLB（多子网格/材质槽/TRS 动画）、PNG/JPG/HDR 导入、按平台 BC/ASTC 懒压缩、IBL 预计算与多 `.fpak` v3 挂载。
    - 组件化 `World`、自动变更追踪、严格两桶（`Transform` + `RenderState`）增量同步、正交间接句柄（`AssetHandle<T>`）GPU 缓存热更新，以及 4-Pass 前向 PBR（ShadowMap + 5 通道 PBR 多光源 + IBL Skybox + ACES ToneMap）。
    - 纯 Web 单工程浏览器编辑器工作台（场景层级、底部资源浏览器、上下文 Inspector、主场景与贴图/模型/材质多标签编辑器、RenderGraph 可视化面板），全托管于项目后端 `/api/*` 与 `/.falx/cache/web/<uid>.fcook` 异步流式加载。
@@ -15,11 +15,11 @@
    - 彻底移除 `.falx/manifest.json`、浏览器本地目录读取与前端 Wasm 压缩，磁盘流式扫描与 `DiskCooker` 解除 256 MiB 工程大小上限（已通过 1.05 GiB `examples/college-office` 实景验收）。
    - `.meta` 平台默认与显式覆写分离（Web 默认 BC5/BC7 不回写 `.meta`，显式覆写如 `rgba8_unorm` 严格落盘至 `.falx/cache/<platform>/<uid>.fcook`），块压缩尺寸自动对齐。
    - 独立 Web 发布服务端 `falx-web-server`（`PakSliceVfs`）将 `*.fpak` v3 切片映射为与编辑器一致的 `/.falx/cache/web/<uid>.fcook`；Web 编辑器、Web 发布端、Windows DX12/Vulkan 与 Android 统一使用 `AsyncAssetStreamer` + `LoadPolicy` 实现首帧即显示、其余资产渐进流式加载。 [设计规格](../../scope/2026-12-14-vfs-cook-async-streaming.md)
-4. **内联 `bevy_ecs`、游戏内 ECS-UI、Rhai 脚本组件与双编辑器 PIE**：
+4. **内联 `bevy_ecs`、游戏内 ECS-UI、Rust 行为组件与双编辑器 PIE**：
    - 在 `engine/runtime/ecs/` 内联最小化 `bevy_ecs 0.20.1`（关闭 `bevy_reflect`、`backtrace`、`trace`）。运行时统一使用 Bevy ECS，保留双桶增量同步和间接句柄热更新。
    - 实现 Bevy 风格屏幕空间 ECS-UI（`.ui.toml`、`taffy 0.17.0` 布局、`cosmic-text 0.19.0` + 内置 OFL 回退字体、完整主流控件与九宫格图片、`UiStack`/`UiFocus` 逆序裁剪命中与 UI 优先输入拦截、`FeaturePoint::AfterOutput` 单通道 2D WESL UI 渲染）。
-   - 场景和 UI 资产共用版本化的实体组件格式。Rhai 脚本按实体挂载，实例拥有独立的参数和生命周期。切换地图保留 `GameInstance`。编辑器支持原地试玩、组件操作、脚本执行限额以及独立的 UI 只读预览。详见[组件持久化规格](../../scope/2026-12-23-ecs-world-and-component-persistence.md)。
-   - 打通四端统一 `boot.json` 多场景打包与异步 `load_scene` 切换，以及浏览器 WebGPU 与 Windows 原生双编辑器原地 PIE（独立 `WORLD_PLAY`、热脚本重载、只读锁与无损 Undo 恢复）；多地图示例 `examples/gameplay-ui-demo/` 通过 WebGPU PIE/导出、DX12 与 PC Vulkan `--verify-offscreen` 及 Android APK 全链路验证。 [Gameplay 与 ECS-UI](gameplay-and-ui.md) · [设计规格](../../scope/2026-12-22-gameplay-ecs-ui-and-play-mode.md)
+   - 场景和 UI 资产共用版本化的实体组件格式。Rust 行为按实体挂载，实例拥有独立的参数和生命周期。切换地图保留 `GameInstance`。编辑器支持原地试玩、组件操作、编译错误恢复以及独立的 UI 只读预览。详见[组件持久化规格](../../scope/2026-12-23-ecs-world-and-component-persistence.md)。
+   - 打通四端统一 `boot.json` 多场景打包与异步 `load_scene` 切换，以及浏览器 WebGPU 与 Windows 原生双编辑器原地 PIE（独立 `WORLD_PLAY`、热行为重载、只读锁与无损 Undo 恢复）；多地图示例 `examples/gameplay-ui-demo/` 通过 WebGPU PIE/导出、DX12 与 PC Vulkan `--verify-offscreen` 及 Android APK 全链路验证。 [Gameplay 与 ECS-UI](gameplay-and-ui.md) · [设计规格](../../scope/2026-12-22-gameplay-ecs-ui-and-play-mode.md)
 
 ## 项目级后处理
 

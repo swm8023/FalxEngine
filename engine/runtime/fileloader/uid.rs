@@ -181,9 +181,9 @@ impl PackagePath {
         )?;
         ensure(
             raw.starts_with("/assets/")
-                || raw.starts_with("/scripts/")
+                || raw.starts_with("/gameplay/")
                 || raw.starts_with("/engine/"),
-            "package path must start with /assets/, /scripts/, or /engine/",
+            "package path must start with /assets/, /gameplay/, or /engine/",
         )?;
         ensure(
             !raw.contains(['\\', ':', '\0', ' ', '\t', '\r', '\n']),
@@ -225,8 +225,8 @@ impl PackagePath {
         self.0.starts_with("/assets/")
     }
 
-    pub fn is_scripts(&self) -> bool {
-        self.0.starts_with("/scripts/")
+    pub fn is_behaviors(&self) -> bool {
+        self.0.starts_with("/gameplay/")
     }
 
     pub fn main_path(&self) -> &str {
@@ -272,7 +272,7 @@ pub enum ResourceKind {
     ShaderLibrary = 6,
     AnimationClip = 7,
     UiLayout = 8,
-    Script = 9,
+    Behavior = 9,
     Font = 10,
 }
 
@@ -287,7 +287,7 @@ impl ResourceKind {
             6 => Ok(Self::ShaderLibrary),
             7 => Ok(Self::AnimationClip),
             8 => Ok(Self::UiLayout),
-            9 => Ok(Self::Script),
+            9 => Ok(Self::Behavior),
             10 => Ok(Self::Font),
             _ => Err(Error(format!("unknown resource kind {v}"))),
         }
@@ -376,9 +376,9 @@ mod tests {
                 .is_engine()
         );
         assert!(
-            PackagePath::parse("/scripts/main_mode")
+            PackagePath::parse("/gameplay/main_mode")
                 .unwrap()
-                .is_scripts()
+                .is_behaviors()
         );
         assert!(PackagePath::parse("assets/arts/hero").is_err());
         assert!(PackagePath::parse("/assets/a.b/hero").is_err());

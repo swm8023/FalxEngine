@@ -395,6 +395,9 @@ mod tests {
             shaders: data.clone(),
             assets: BTreeMap::from([(uid, data.clone())]),
         };
+        let mut old = release.clone();
+        old.abi = 2;
+        assert!(ticket.verify(&old.sign(&key).unwrap()).is_err());
         let signed = release.sign(&key).unwrap();
         let mut corrupt = signed.clone();
         corrupt[0] ^= 1;

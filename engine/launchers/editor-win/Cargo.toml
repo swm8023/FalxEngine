@@ -27,3 +27,10 @@ base64 = "0.22"
 ring = "0.17.14"
 renderdoc-sys = "1.1.0"
 ureq = { version = "3", default-features = false }
+
+[features]
+shared-runtime = ["dep:falx-engine"]
+
+[target.'cfg(windows)'.dependencies.falx-engine]
+path = "../../gameplay/windows"
+optional = true

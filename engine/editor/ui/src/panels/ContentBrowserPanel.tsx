@@ -253,7 +253,7 @@ export const ContentBrowserPanel: React.FC = () => {
   const childrenByFolder = useMemo(() => {
     const map = new Map<string, string[]>();
     for (const f of folders) {
-      const parent = f === "/assets" || f === "/scripts" ? "" : f.slice(0, f.lastIndexOf("/")) || "/assets";
+      const parent = f === "/assets" || f === "/gameplay" ? "" : f.slice(0, f.lastIndexOf("/")) || "/assets";
       const list = map.get(parent);
       if (list) list.push(f);
       else map.set(parent, [f]);
@@ -720,7 +720,7 @@ export const ContentBrowserPanel: React.FC = () => {
           aria-label="资产目录"
         >
           {renderFolderTree("/assets", 0)}
-          {folders.includes("/scripts") && renderFolderTree("/scripts", 0)}
+          {folders.includes("/gameplay") && renderFolderTree("/gameplay", 0)}
         </div>
 
         <Splitter

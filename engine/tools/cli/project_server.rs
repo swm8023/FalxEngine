@@ -34,8 +34,10 @@ use std::{
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-type SingleflightEntry =
-    Arc<(Mutex<Option<std::result::Result<CookedBytes, String>>>, Condvar)>;
+type SingleflightEntry = Arc<(
+    Mutex<Option<std::result::Result<CookedBytes, String>>>,
+    Condvar,
+)>;
 
 #[derive(Clone)]
 struct CookedBytes {
@@ -280,7 +282,7 @@ impl ProjectServer {
         }
     }
 
-    // Served documents include entity/asset defaults from the current Rhai declarations.
+    // Served documents include entity/asset defaults from the current Rust declarations.
     // Keep their cache distinct from the raw documents used by the offline cooker.
     fn served_rule_hash(
         &self,
@@ -290,14 +292,14 @@ impl ProjectServer {
         let mut rule = record_rule_hash(&self.store, record, platform)?;
         if matches!(record.kind, ResourceKind::Scene | ResourceKind::UiLayout) {
             let state = self.state.read().unwrap();
-            for script in state
+            for behavior in state
                 .registry
                 .records
                 .values()
-                .filter(|r| r.kind == ResourceKind::Script)
+                .filter(|r| r.kind == ResourceKind::Behavior)
             {
-                rule.push_str(&script.uid.to_canonical());
-                rule.push_str(&script.source_hash);
+                rule.push_str(&behavior.uid.to_canonical());
+                rule.push_str(&behavior.source_hash);
             }
             rule = format!("bindings:{}", hex_encode(&sha256(rule.as_bytes())[..16]));
         }
@@ -531,8 +533,18 @@ impl ProjectServer {
                 .with_header("Cache-Control", "no-store")
         };
         let cached = || {
-            let hit = self.state.read().unwrap().thumb_index.get(&uid.to_canonical()) == Some(&thumb_key);
-            if hit { self.store.read_file(&thumb_rel).ok() } else { None }
+            let hit = self
+                .state
+                .read()
+                .unwrap()
+                .thumb_index
+                .get(&uid.to_canonical())
+                == Some(&thumb_key);
+            if hit {
+                self.store.read_file(&thumb_rel).ok()
+            } else {
+                None
+            }
         };
         if let Some(bytes) = cached() {
             return response(bytes);
@@ -549,11 +561,15 @@ impl ProjectServer {
                 if self.store.write_file_atomic(&thumb_rel, &png_bytes).is_ok() {
                     let index = {
                         let mut guard = self.state.write().unwrap();
-                        guard.thumb_index.insert(uid.to_canonical(), thumb_key.clone());
+                        guard
+                            .thumb_index
+                            .insert(uid.to_canonical(), thumb_key.clone());
                         guard.thumb_index.clone()
                     };
                     if let Ok(bytes) = serde_json::to_vec(&index) {
-                        let _ = self.store.write_file_atomic(".falx/thumbnails/index.json", &bytes);
+                        let _ = self
+                            .store
+                            .write_file_atomic(".falx/thumbnails/index.json", &bytes);
                     }
                 }
                 response(png_bytes)
@@ -684,12 +700,13 @@ impl ProjectServer {
                 }
             }
             ("GET", "/api/project/bootstrap") => self.api_bootstrap(),
-            ("GET", "/api/project/scripts") => self.api_scripts(),
+            ("GET", "/api/project/gameplay") => self.api_behaviors(),
             ("POST", "/api/project/rescan") => self.api_rescan(),
             ("PUT", "/api/project/files") => self.api_save_files(&req.body),
             ("POST", "/api/assets/import") => self.api_import_asset(&req),
             ("POST", "/api/assets/move") => self.api_move_asset(&req.body),
             ("POST", "/api/assets/delete") => self.api_delete_asset(&req.body),
+            ("POST", "/api/gameplay/build") => self.api_gameplay_build(req.query.as_deref()),
             ("POST", "/api/shaders/compile") => self.api_compile_shaders(req.query.as_deref()),
             ("GET", "/api/project/archive.zip") => self.api_download_archive(),
             _ => {
@@ -750,7 +767,9 @@ impl ProjectServer {
         }
     }
 
-    fn collect_authoring_text_files(&self) -> std::result::Result<BTreeMap<String, String>, String> {
+    fn collect_authoring_text_files(
+        &self,
+    ) -> std::result::Result<BTreeMap<String, String>, String> {
         let mut out = BTreeMap::new();
         let files = self.store.list_files().map_err(|e| e.0)?;
         for rel in files {
@@ -766,14 +785,53 @@ impl ProjectServer {
         Ok(out)
     }
 
-    fn api_scripts(&self) -> HttpResponse {
+    fn api_gameplay_build(&self, query: Option<&str>) -> HttpResponse {
+        let params = parse_query(query);
+        let target = params.get("target").map(String::as_str).unwrap_or("");
+        if !matches!(target, "web" | "windows-debug" | "windows-release") {
+            return HttpResponse::text(400, "invalid gameplay target");
+        }
+        let result = (|| -> Result<Vec<u8>> {
+            let root = &self.workspace_root;
+            let source =
+                crate::gameplay::source(root, &self.store, &self.state.read().unwrap().registry)?;
+            let bytes = match source {
+                None => Vec::new(),
+                Some(path) if target == "web" => {
+                    crate::gameplay::web_module(root, &path, "falx-editor")?
+                }
+                Some(path) => crate::gameplay::native(root, &path, target == "windows-debug")?,
+            };
+            if target == "web" {
+                Ok(bytes)
+            } else {
+                crate::native_project::sign_library(
+                    &self.project_root,
+                    &format!("gameplay-{target}"),
+                    bytes,
+                )
+            }
+        })();
+        match result {
+            Ok(bytes) => {
+                let hash = falx_runtime::fileloader::release::digest(&bytes);
+                HttpResponse::bytes(200, "application/octet-stream", bytes)
+                    .with_header("X-Falx-Gameplay", hash)
+            }
+            Err(err) => HttpResponse::text(422, format!("Rust gameplay: {err}")),
+        }
+    }
+
+    fn api_behaviors(&self) -> HttpResponse {
         let mut out = BTreeMap::new();
         let Ok(files) = self.store.list_files() else {
             return HttpResponse::text(500, "failed listing project files");
         };
         for rel in files {
             let lower = rel.to_ascii_lowercase();
-            if !(lower.ends_with(".rhai") || lower.ends_with(".ui.toml")) {
+            if !((lower.starts_with("gameplay/") && lower.ends_with(".rs"))
+                || lower.ends_with(".ui.toml"))
+            {
                 continue;
             }
             if let Ok(bytes) = self.store.read_file(&rel)
@@ -838,6 +896,11 @@ impl ProjectServer {
             Err(e) => return HttpResponse::text(400, format!("invalid save payload: {e}")),
         };
         for path in req.writes.keys().chain(req.deletes.iter()) {
+            // The bootstrap includes code for the property inspector. Only the trusted
+            // project checkout may supply code that will be compiled and signed.
+            if path.to_ascii_lowercase().ends_with(".rs") {
+                return HttpResponse::text(403, "Edit Rust gameplay in the project checkout");
+            }
             if validate_path(path).is_err() || !is_lightweight_authoring_file(path) {
                 return HttpResponse::text(
                     400,
@@ -848,7 +911,9 @@ impl ProjectServer {
 
         let _guard = self.import_lock.lock().unwrap();
         if let Some(id) = &req.project_id
-            && (id != &crate::native_project::project_id(&self.project_root) || req.base_hashes.is_none()) {
+            && (id != &crate::native_project::project_id(&self.project_root)
+                || req.base_hashes.is_none())
+        {
             return HttpResponse::text(409, "工程已切换或缺少版本信息，请重新连接");
         }
         if let Some(base) = &req.base_hashes {
@@ -859,13 +924,18 @@ impl ProjectServer {
                         Ok(bytes) => Some(hex_encode(&sha256(&bytes))),
                         Err(e) => return HttpResponse::text(500, e.0),
                     }
-                } else { None };
+                } else {
+                    None
+                };
                 if current.as_ref() != base.get(path) {
                     conflicts.push(path);
                 }
             }
             if !conflicts.is_empty() {
-                return HttpResponse::text(409, format!("服务器文件已更改，请重新加载或保留本地修改：{conflicts:?}"));
+                return HttpResponse::text(
+                    409,
+                    format!("服务器文件已更改，请重新加载或保留本地修改：{conflicts:?}"),
+                );
             }
         }
         let mut invalidated_uids: Vec<AssetUid> = Vec::new();
@@ -877,10 +947,9 @@ impl ProjectServer {
                 }
                 let touched = req.writes.contains_key(&rec.source_file)
                     || req.deletes.iter().any(|d| d == &rec.source_file)
-                    || rec
-                        .meta_file
-                        .as_ref()
-                        .is_some_and(|m| req.writes.contains_key(m) || req.deletes.iter().any(|d| d == m));
+                    || rec.meta_file.as_ref().is_some_and(|m| {
+                        req.writes.contains_key(m) || req.deletes.iter().any(|d| d == m)
+                    });
                 if touched {
                     invalidated_uids.push(rec.uid);
                 }
@@ -922,7 +991,11 @@ impl ProjectServer {
         }
         let params = parse_query(req.query.as_deref());
         let folder = params.get("folder").map(String::as_str).unwrap_or("assets");
-        let Some(filename) = params.get("filename").map(String::as_str).filter(|s| !s.is_empty()) else {
+        let Some(filename) = params
+            .get("filename")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             return HttpResponse::text(400, "missing filename query parameter");
         };
         if filename.contains(['/', '\\', ':', '\0']) || filename == "." || filename == ".." {
@@ -1112,9 +1185,13 @@ impl ProjectServer {
             let _ = self.store.remove_file(meta);
         }
         for platform in [CookPlatform::Web, CookPlatform::Pc, CookPlatform::Android] {
-            let _ = self.store.remove_file(&cooked_cache_rel_path(platform, uid));
+            let _ = self
+                .store
+                .remove_file(&cooked_cache_rel_path(platform, uid));
         }
-        let _ = self.store.remove_file(&format!(".falx/thumbnails/{uid}.png"));
+        let _ = self
+            .store
+            .remove_file(&format!(".falx/thumbnails/{uid}.png"));
         match Self::load_state(&self.store, true) {
             Ok(next) => {
                 let registry = next.registry.clone();
@@ -1142,10 +1219,7 @@ impl ProjectServer {
             .get("platform")
             .and_then(|p| CookPlatform::parse(p).ok())
             .unwrap_or(CookPlatform::Web);
-        let mip_level: usize = params
-            .get("mip")
-            .and_then(|m| m.parse().ok())
-            .unwrap_or(0);
+        let mip_level: usize = params.get("mip").and_then(|m| m.parse().ok()).unwrap_or(0);
 
         let record = {
             let guard = self.state.read().unwrap();
@@ -1423,22 +1497,18 @@ impl ProjectServer {
         )
         .and_then(|lib| {
             let bytes = lib.encode()?;
-            if name == "web" { Ok(bytes) } else {
+            if name == "web" {
+                Ok(bytes)
+            } else {
                 crate::native_project::sign_library(&self.project_root, name, bytes)
             }
-        })
-        {
+        }) {
             Ok(body) => HttpResponse::bytes(200, "application/octet-stream", body),
             Err(err) => HttpResponse::text(400, format!("shader compile failed: {err}")),
         }
     }
 
-    fn api_export(
-        &self,
-        target_str: &str,
-        query: Option<&str>,
-        body: &[u8],
-    ) -> HttpResponse {
+    fn api_export(&self, target_str: &str, query: Option<&str>, body: &[u8]) -> HttpResponse {
         let target = match export::Target::parse(target_str) {
             Ok(t) => t,
             Err(err) => return HttpResponse::text(400, err.to_string()),
@@ -1518,7 +1588,8 @@ impl ProjectServer {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zip = ZipWriter::new(&mut cursor);
-            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
             for rel in files {
                 if rel.starts_with(".falx/") {
                     continue;
@@ -1570,7 +1641,7 @@ fn is_lightweight_authoring_file(rel: &str) -> bool {
     lower.ends_with(".toml")
         || lower.ends_with(".meta")
         || lower.ends_with(".wesl")
-        || lower.ends_with(".rhai")
+        || (lower.starts_with("gameplay/") && lower.ends_with(".rs"))
 }
 
 fn parse_query(query: Option<&str>) -> HashMap<String, String> {
@@ -1711,14 +1782,7 @@ mod tests {
     use falx_editor::project::DirectoryProject;
     use falx_runtime::fileloader::cooked::CookedPixelFormat;
     use falx_runtime::platform::http_server::StaticServer;
-    use std::{
-        fs,
-        io::Read,
-        net::TcpStream,
-        sync::atomic::Ordering,
-        thread,
-        time::UNIX_EPOCH,
-    };
+    use std::{fs, io::Read, net::TcpStream, sync::atomic::Ordering, thread, time::UNIX_EPOCH};
 
     #[test]
     fn sphere_thumbnail_keeps_unlit_parts_of_an_emission_map_dark() {
@@ -1756,7 +1820,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("falx-proj-srv-{name}-{}-{stamp}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "falx-proj-srv-{name}-{}-{stamp}",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).unwrap();
         let proj = DirectoryProject::new(name);
         for (rel, bytes) in &proj.files {
@@ -1797,19 +1864,41 @@ mod tests {
         use ring::signature::{ED25519, UnparsedPublicKey};
         let dir = create_temp_project("signed");
         let srv = ProjectServer::open(crate::workspace_root(), dir.clone(), true).unwrap();
-        let doc = crate::native_project::capabilities(&srv.project_root, &srv.state.read().unwrap().registry).unwrap();
+        let doc = crate::native_project::capabilities(
+            &srv.project_root,
+            &srv.state.read().unwrap().registry,
+        )
+        .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&doc).unwrap();
         let key: Vec<u8> = serde_json::from_value(json["builder"].clone()).unwrap();
         let verifier = UnparsedPublicKey::new(&ED25519, key);
         assert_eq!(srv.api_compile_shaders(Some("target=other")).status, 400);
         for target in ["dx12", "vulkan"] {
             let response = srv.api_compile_shaders(Some(&format!("target={target}")));
-            assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+            assert_eq!(
+                response.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&response.body)
+            );
             let (sig, data) = response.body.split_at(64);
-            let manifest = format!("FalxEditor/1/{}/{target}/{}", json["project"].as_str().unwrap(), hex_encode(&sha256(data)));
+            let manifest = format!(
+                "FalxEditor/1/{}/{target}/{}",
+                json["project"].as_str().unwrap(),
+                hex_encode(&sha256(data))
+            );
             verifier.verify(manifest.as_bytes(), sig).unwrap();
             assert!(verifier.verify(b"tampered", sig).is_err());
         }
+    }
+
+    #[test]
+    fn project_save_cannot_supply_executable_code() {
+        let dir = create_temp_project("trusted-gameplay");
+        let srv = ProjectServer::open(crate::workspace_root(), dir.clone(), false).unwrap();
+        let req = serde_json::json!({"writes":{"gameplay/upload.rs":"pub struct Behavior;"}});
+        assert_eq!(srv.api_save_files(req.to_string().as_bytes()).status, 403);
+        assert!(!dir.join("gameplay/upload.rs").exists());
     }
 
     #[test]
@@ -1824,7 +1913,10 @@ mod tests {
         assert_eq!(srv.api_save_files(req.to_string().as_bytes()).status, 409);
         assert_eq!(fs::read(dir.join("project.toml")).unwrap(), before);
         let doc: serde_json::Value = serde_json::from_slice(&srv.api_bootstrap().body).unwrap();
-        assert_eq!(doc["file_hashes"]["project.toml"], hex_encode(&sha256(&before)));
+        assert_eq!(
+            doc["file_hashes"]["project.toml"],
+            hex_encode(&sha256(&before))
+        );
     }
 
     #[test]
@@ -1884,14 +1976,14 @@ mod tests {
     }
 
     #[test]
-    fn served_scene_refreshes_script_defaults_without_editing_scene() {
+    fn served_scene_refreshes_behavior_defaults_without_editing_scene() {
         use falx_build::project::{SceneToml, UiLayoutToml};
         let dir = create_temp_project("bindings");
         let scene = AssetUid::deterministic("served", "map");
-        let script = AssetUid::deterministic("served", "script");
+        let behavior = AssetUid::deterministic("served", "behavior");
         let hud = AssetUid::deterministic("served", "hud");
         let popup = AssetUid::deterministic("served", "popup");
-        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::create_dir_all(dir.join("gameplay")).unwrap();
         fs::create_dir_all(dir.join("assets/ui")).unwrap();
         fs::create_dir_all(dir.join("assets/scenes")).unwrap();
         for (name, uid) in [("hud", hud), ("popup", popup)] {
@@ -1906,21 +1998,21 @@ mod tests {
         fs::write(
             dir.join("assets/scenes/served.scene.toml"),
             SceneToml::new(scene, "Served".into(), vec![])
-                .with_controller(script, hud)
+                .with_controller(behavior, hud)
                 .to_toml_bytes()
                 .unwrap(),
         )
         .unwrap();
         fs::write(
-            dir.join("scripts/served.rhai.meta"),
-            format!("uid = \"{script}\"\nimporter_version = 1\nkind = \"script\"\n"),
+            dir.join("gameplay/served.rs.meta"),
+            format!("uid = \"{behavior}\"\nimporter_version = 1\nkind = \"behavior\"\n"),
         )
         .unwrap();
         for target in [popup, hud] {
             fs::write(
-                dir.join("scripts/served.rhai"),
+                dir.join("gameplay/served.rs"),
                 format!(
-                    "// @property window asset = {{\"asset\":\"{target}\"}}\nfn on_start(ctx) {{}}"
+                    "// @property window asset = {{\"asset\":\"{target}\"}}\npub struct Behavior;"
                 ),
             )
             .unwrap();
@@ -1950,10 +2042,15 @@ mod tests {
         let ws_root = crate::workspace_root();
         let srv = Arc::new(ProjectServer::open(ws_root.clone(), proj_dir.clone(), false).unwrap());
         // Startup auto-generated `.meta` with empty `platforms` and `.falx/registry.json`, no `manifest.json`.
-        assert!(proj_dir.join("assets/textures/brick_albedo.png.meta").is_file());
+        assert!(
+            proj_dir
+                .join("assets/textures/brick_albedo.png.meta")
+                .is_file()
+        );
         assert!(proj_dir.join(".falx/registry.json").is_file());
         assert!(!proj_dir.join(".falx/manifest.json").exists());
-        let meta_txt = fs::read_to_string(proj_dir.join("assets/textures/brick_albedo.png.meta")).unwrap();
+        let meta_txt =
+            fs::read_to_string(proj_dir.join("assets/textures/brick_albedo.png.meta")).unwrap();
         assert!(!meta_txt.contains("[texture.platforms"));
 
         let tex_uid = srv
@@ -1993,19 +2090,32 @@ mod tests {
         for _ in 0..6 {
             let path = format!("/.falx/cache/web/{tex_uid}.fcook");
             handles.push(thread::spawn(move || {
-                http_req(addr, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))
+                http_req(
+                    addr,
+                    &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+                )
             }));
         }
         for h in handles {
             let (hdr, body) = h.join().unwrap();
             assert!(hdr.starts_with("HTTP/1.1 200"), "hdr={hdr}");
             match CookedAsset::decode_auto(&body).unwrap() {
-                CookedAsset::Texture(t) => assert_eq!(t.format, CookedPixelFormat::Bc3RgbaUnormSrgb),
+                CookedAsset::Texture(t) => {
+                    assert_eq!(t.format, CookedPixelFormat::Bc3RgbaUnormSrgb)
+                }
                 other => panic!("expected texture, got {other:?}"),
             }
         }
-        assert_eq!(srv.cook_counter.load(Ordering::SeqCst), 1, "singleflight must cook once");
-        assert!(proj_dir.join(format!(".falx/cache/web/{tex_uid}.fcook")).is_file());
+        assert_eq!(
+            srv.cook_counter.load(Ordering::SeqCst),
+            1,
+            "singleflight must cook once"
+        );
+        assert!(
+            proj_dir
+                .join(format!(".falx/cache/web/{tex_uid}.fcook"))
+                .is_file()
+        );
 
         // Subsequent request hits disk cache without re-cooking.
         let (hdr2, _) = http_req(
@@ -2022,12 +2132,18 @@ mod tests {
         );
         assert!(th_hdr.starts_with("HTTP/1.1 200"));
         assert!(th_body.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(proj_dir.join(format!(".falx/thumbnails/{tex_uid}.png")).is_file());
+        assert!(
+            proj_dir
+                .join(format!(".falx/thumbnails/{tex_uid}.png"))
+                .is_file()
+        );
 
         // Texture inspect reports `is_override: false` and default BC7.
         let (insp_hdr, insp_body) = http_req(
             addr,
-            &format!("GET /api/textures/{tex_uid}/inspect?platform=web&mip=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+            &format!(
+                "GET /api/textures/{tex_uid}/inspect?platform=web&mip=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            ),
         );
         assert!(insp_hdr.starts_with("HTTP/1.1 200"));
         let insp_json: serde_json::Value = serde_json::from_slice(&insp_body).unwrap();

@@ -367,7 +367,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
               >
                 <strong>
                   {playStatus === "faulted"
-                    ? "Play Mode · 脚本异常"
+                    ? "Play Mode · Rust 行为异常"
                     : playStatus === "paused"
                     ? "Play Mode · 已暂停"
                     : "Play Mode · 运行中"}

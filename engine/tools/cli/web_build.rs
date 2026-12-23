@@ -16,7 +16,7 @@ pub enum NativeShaders<'a> {
 pub(crate) fn cargo_target_dir(root: &Path) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+        .map(|dir| root.join(dir))
         .unwrap_or_else(|| root.join("target"))
 }
 
@@ -27,6 +27,7 @@ pub fn cargo_with_features(
     shaders: Option<NativeShaders<'_>>,
     extra_features: &[&str],
     binding: Option<&str>,
+    source: Option<&Path>,
 ) -> Result<PathBuf> {
     let target_dir = cargo_target_dir(root);
     let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
@@ -44,17 +45,23 @@ pub fn cargo_with_features(
         ])
         .arg(&target_dir);
     crate::export::bind_player(&mut command, binding);
+    crate::gameplay::configure(&mut command, source);
     let mut features: Vec<&str> = extra_features.to_vec();
     if features.contains(&"remote-gameplay") {
         command.arg("--no-default-features");
     }
-    if let Some(shaders) = shaders {
+    if target.ends_with("windows-msvc") && (binding.is_some() || package == "falx-gameplay") {
+        crate::gameplay::native_cloud_profile(&mut command);
+    }
+    if shaders.is_some() || (package == "falx-gameplay" && target.ends_with("windows-msvc")) {
         let mut flags = std::env::var_os("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
         if !flags.is_empty() {
             flags.push("\u{1f}");
         }
         flags.push("-C\u{1f}target-feature=+crt-static");
         command.env("CARGO_ENCODED_RUSTFLAGS", flags);
+    }
+    if let Some(shaders) = shaders {
         match shaders {
             NativeShaders::Dxil(directory) => {
                 command.env("FALX_DXIL_DIR", directory);
@@ -85,7 +92,14 @@ pub fn host_binary_with_features(
     let target_dir = cargo_target_dir(root);
     let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cmd.current_dir(root)
-        .args(["build", "--locked", "--release", "-p", package, "--target-dir"])
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "-p",
+            package,
+            "--target-dir",
+        ])
         .arg(&target_dir);
     crate::export::bind_player(&mut cmd, binding);
     if !extra_features.is_empty() {
@@ -109,8 +123,17 @@ pub(crate) fn wasm_with_features(
     package: &str,
     name: &str,
     extra_features: &[&str],
+    source: Option<&Path>,
 ) -> Result<()> {
-    let built = cargo_with_features(root, package, WASM_TARGET, None, extra_features, None)?;
+    let built = cargo_with_features(
+        root,
+        package,
+        WASM_TARGET,
+        None,
+        extra_features,
+        None,
+        source,
+    )?;
     let input = built.join(format!("{}.wasm", package.replace('-', "_")));
     wasm_bindgen_cli_support::Bindgen::new()
         .input_path(input)
@@ -122,7 +145,7 @@ pub(crate) fn wasm_with_features(
 }
 
 fn wasm(root: &Path, output: &Path, package: &str, name: &str) -> Result<()> {
-    wasm_with_features(root, output, package, name, &[])
+    wasm_with_features(root, output, package, name, &[], None)
 }
 
 fn copy(root: &Path, output: &Path, name: &str, from: &str) -> Result<()> {
@@ -138,6 +161,7 @@ fn browser_host(root: &Path, output: &Path) -> Result<()> {
     wasm(root, output, "falx-zstd-decoder", "zstd-decoder")?;
     for name in [
         "engine.js",
+        "gameplay.js",
         "file-system.js",
         "cloud-cache.js",
         "zstd-worker.js",
@@ -220,7 +244,7 @@ fn build_editor_ui(root: &Path, output: &Path) -> Result<()> {
 
 pub fn editor_runtime(root: &Path, output: &Path) -> Result<()> {
     fs::create_dir_all(output)?;
-    wasm(root, output, "falx-editor", "editor-runtime")?;
+    crate::gameplay::web_host(root, output, "falx-editor", "editor-runtime", &[])?;
     browser_host(root, output)?;
     let shader_lib = project_assets::editor_shader_library(root)?;
     fs::write(output.join("shaders.fshader"), shader_lib.encode()?)?;
@@ -240,6 +264,7 @@ pub fn player_with_profiler(
     output: &Path,
     enable_profiler: bool,
     cloud: bool,
+    source: Option<&Path>,
 ) -> Result<()> {
     let mut features = Vec::new();
     if enable_profiler {
@@ -248,7 +273,11 @@ pub fn player_with_profiler(
     if cloud {
         features.push("remote-gameplay");
     }
-    wasm_with_features(root, output, "falx-web", "runtime", &features)?;
+    if cloud {
+        crate::gameplay::web_host(root, output, "falx-web", "runtime", &features)?;
+    } else {
+        wasm_with_features(root, output, "falx-web", "runtime", &features, source)?;
+    }
     browser_host(root, output)?;
     if enable_profiler {
         copy(

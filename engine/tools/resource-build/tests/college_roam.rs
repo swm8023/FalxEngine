@@ -1,11 +1,13 @@
-//! Exercise the shipped script and HUD without requiring the locally imported art.
+//! Exercise the shipped behavior and HUD without requiring the locally imported art.
+#[path = "../../../../examples/college-office/gameplay/roam.rs"]
+mod roam;
 use falx_build::{
     meta::AssetMeta,
     project::{SceneToml, UiLayoutToml},
 };
 use falx_runtime::{
     application::Application,
-    fileloader::cooked::{FontAsset, ScriptAsset},
+    fileloader::cooked::{BehaviorAsset, FontAsset},
     foundation::{CameraPose, WorldId},
     input::{InputEvent::*, KeyCode, MouseButton},
     ui::{UiComputedNode, UiIdIndex},
@@ -36,16 +38,19 @@ fn start() -> Application {
     app.assets
         .upsert_ui_layout(ui.uid, Arc::new(ui.to_cooked().unwrap()));
     let mode = AssetMeta::parse(
-        "roam.rhai.meta",
-        include_bytes!("../../../../examples/college-office/scripts/roam.rhai.meta"),
+        "roam.rs.meta",
+        include_bytes!("../../../../examples/college-office/gameplay/roam.rs.meta"),
     )
     .unwrap();
-    app.assets.upsert_script(
+    app.assets.upsert_behavior(
         mode.uid,
-        Arc::new(ScriptAsset {
-            name: "roam".into(),
-            source: include_str!("../../../../examples/college-office/scripts/roam.rhai").into(),
-        }),
+        Arc::new(
+            BehaviorAsset::from_rust(
+                "/gameplay/roam",
+                include_str!("../../../../examples/college-office/gameplay/roam.rs"),
+            )
+            .unwrap(),
+        ),
     );
     let scene = SceneToml::parse(
         "office.scene.toml",
@@ -77,12 +82,12 @@ fn start() -> Application {
         "falx.name"={{version=1,value="Tour Controller"}}
         "falx.transform"={{version=1}}
         "falx.hierarchy"={{version=1,order=2}}
-        [entities.components."falx.scripts"]
+        [entities.components."falx.behaviors"]
         version=1
-        [[entities.components."falx.scripts".bindings]]
+        [[entities.components."falx.behaviors".bindings]]
         key=1
-        script="{}"
-        [entities.components."falx.scripts".bindings.overrides]
+        behavior="{}"
+        [entities.components."falx.behaviors".bindings.overrides]
         camera={{entity=1,component="falx.camera"}}
         tour_ui={{entity=2,component="falx.ui_document"}}
     "#,
@@ -94,7 +99,15 @@ fn start() -> Application {
     .to_cooked()
     .unwrap();
     app.set_dpi_scale(2.0);
-    app.start_play_session(Default::default(), None, &scene, 1600, 720)
+    let config = falx_runtime::gameplay::PlayConfig {
+        factory: Some(|name| {
+            (name == "/gameplay/roam").then(|| {
+                Box::new(roam::Behavior::default()) as Box<dyn falx_runtime::gameplay::GameplayHost>
+            })
+        }),
+        ..Default::default()
+    };
+    app.start_play_session(config, None, &scene, 1600, 720)
         .unwrap();
     tick(&mut app);
     app

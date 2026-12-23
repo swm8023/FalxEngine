@@ -491,19 +491,10 @@ export class EditorEngineBridge implements EngineBridge {
 
   async playStart(): Promise<void> {
     const engine = this.reqEngine();
-    let hotFiles: Record<string, string> = {};
-    try {
-      const resp = await fetch("/api/project/scripts", {
-        credentials: "same-origin",
-        cache: "no-store",
-      });
-      if (resp.ok) {
-        const data = (await resp.json()) as { files?: Record<string, string> };
-        if (data?.files) hotFiles = data.files;
-      }
-    } catch {
-      // Ignore if running without /api/project/scripts; local cached files will be used.
-    }
+    const resp = await fetch("/api/project/gameplay", {credentials: "same-origin",cache: "no-store"});
+    if (!resp.ok) throw new Error(await resp.text());
+    const { files: hotFiles } = await resp.json() as {files: Record<string,string>};
+    await engine.loadGameplay?.();
     engine.input(JSON.stringify({ hot_files: hotFiles }));
     engine.call("editor_play_start");
     this.client?.drainPendingDeps();

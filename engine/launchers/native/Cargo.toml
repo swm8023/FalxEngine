@@ -12,7 +12,8 @@ path = "native_launcher.rs"
 falx-runtime = { default-features = false, path = "../../runtime" }
 
 [features]
-default = ["falx-runtime/embedded-gameplay"]
+default = ["project-gameplay"]
+project-gameplay = ["dep:falx-gameplay"]
 remote-gameplay = ["falx-runtime/remote-gameplay"]
 pc-vulkan = ["falx-runtime/pc-vulkan"]
 profiler = ["falx-runtime/profiler"]
@@ -21,3 +22,7 @@ profiler = ["falx-runtime/profiler"]
 falx-runtime = { default-features = false, path = "../../runtime", features = ["wgpu-backend"] }
 pollster = "0.4.0"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+
+[dependencies.falx-gameplay]
+path = "../../gameplay"
+optional = true

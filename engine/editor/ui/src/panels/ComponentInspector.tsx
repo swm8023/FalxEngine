@@ -4,12 +4,12 @@ import { useEditorStore } from "@/core/editorStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import type { ComponentType, ComponentValue, FieldHint, SceneEntity } from "@/core/types";
 
-type Binding = { key: number; script: string; enabled: boolean; overrides?: ComponentValue };
-const SCRIPTS = "falx.scripts";
+type Binding = { key: number; behavior: string; enabled: boolean; overrides?: ComponentValue };
+const BEHAVIORS = "falx.behaviors";
 const names: Record<string, string> = {
   "falx.camera": "Camera", "falx.light": "Light", "falx.environment": "Environment",
   "falx.mesh_renderer": "MeshRenderer", "falx.animator": "Animator",
-  "falx.ui_document": "UiDocument", "falx.editor_only": "仅编辑器", [SCRIPTS]: "Rhai 脚本",
+  "falx.ui_document": "UiDocument", "falx.editor_only": "仅编辑器", [BEHAVIORS]: "Rust 行为",
 };
 const specialised = new Set(["falx.camera", "falx.light", "falx.environment", "falx.mesh_renderer", "falx.animator"]);
 const label = (key: string) => names[key] ?? key;
@@ -18,7 +18,7 @@ export function ComponentInspector({ entity }: { entity: SceneEntity }) {
   const { snapshot, bridge, syncFromBridge, openAssetTab } = useEditorStore();
   const types = (snapshot.componentTypes ?? []).filter(t => t.addable);
   const attached = entity.components ?? {};
-  const bindings = (attached[SCRIPTS]?.bindings ?? []) as Binding[];
+  const bindings = (attached[BEHAVIORS]?.bindings ?? []) as Binding[];
   const assets = (kind: string) => snapshot.assets.filter(a => !kind || a.kind === kind);
   const change = (key: string, value: ComponentValue | null) => {
     if (!bridge) return;
@@ -35,7 +35,7 @@ export function ComponentInspector({ entity }: { entity: SceneEntity }) {
       syncFromBridge();
     } catch (err) { useConsoleStore.getState().push(String(err), "error"); }
   };
-  const save = (items: Binding[]) => change(SCRIPTS, items.length ? { bindings: items } : null);
+  const save = (items: Binding[]) => change(BEHAVIORS, items.length ? { bindings: items } : null);
   function field(name: string, kind: string, value: unknown, set: (v: unknown) => void, hint?: FieldHint) {
     if (hint?.choices.length) {
       return <select aria-label={name} value={String(value)} onChange={ev => set(ev.target.value)}>
@@ -97,8 +97,8 @@ export function ComponentInspector({ entity }: { entity: SceneEntity }) {
       case "falx.mesh_renderer": return first("Mesh") ? { mesh:first("Mesh") } : undefined;
       case "falx.animator": return first("AnimationClip") ? { clip:first("AnimationClip") } : undefined;
       case "falx.ui_document": return first("UiLayout") ? { asset:first("UiLayout") } : undefined;
-      case SCRIPTS: return first("Script") ? { bindings:[...bindings, {
-        key:Math.max(0,...bindings.map(b => b.key))+1, script:first("Script"), enabled:true, overrides:{}
+      case BEHAVIORS: return first("Behavior") ? { bindings:[...bindings, {
+        key:Math.max(0,...bindings.map(b => b.key))+1, behavior:first("Behavior"), enabled:true, overrides:{}
       }] } : undefined;
     }
     const fields: ComponentValue = {};
@@ -114,10 +114,10 @@ export function ComponentInspector({ entity }: { entity: SceneEntity }) {
     }
     return fields;
   }
-  const addable = types.filter(t => (t.key === SCRIPTS || !attached[t.key]) && defaults(t));
+  const addable = types.filter(t => (t.key === BEHAVIORS || !attached[t.key]) && defaults(t));
   return <>
     {snapshot.scene?.diagnostic && <div role="alert" style={{color:"var(--warning,#faa)"}}>{snapshot.scene.diagnostic}</div>}
-    {types.filter(t => t.key !== SCRIPTS && attached[t.key]).map(type => {
+    {types.filter(t => t.key !== BEHAVIORS && attached[t.key]).map(type => {
       const item = attached[type.key];
       const ui = type.key === "falx.ui_document" && snapshot.assets.find(a => a.uid === item.asset);
       return <div key={type.key} className="field-grid">
@@ -135,23 +135,23 @@ export function ComponentInspector({ entity }: { entity: SceneEntity }) {
       </div>;
     })}
     {bindings.map((binding, i) => {
-      const schema = snapshot.scripts?.[binding.script];
+      const schema = snapshot.behaviors?.[binding.behavior];
       const overrides = binding.overrides ?? {};
-      const setProperty = (name: string, value: unknown) => edit(SCRIPTS,["overrides",name],value,binding.key);
+      const setProperty = (name: string, value: unknown) => edit(BEHAVIORS,["overrides",name],value,binding.key);
       const move = (step: number) => {
         const next = [...bindings];
         next.splice(i,1); next.splice(i+step,0,binding); save(next);
       };
       return <section key={binding.key} data-binding={binding.key} style={{marginBlock:8}}>
         <div style={{display:"flex",alignItems:"center",gap:4}}>
-          <label style={{flex:1}}><input type="checkbox" checked={binding.enabled} onChange={ev => edit(SCRIPTS,["enabled"],ev.target.checked,binding.key)} /> 脚本 #{binding.key}</label>
+          <label style={{flex:1}}><input type="checkbox" checked={binding.enabled} onChange={ev => edit(BEHAVIORS,["enabled"],ev.target.checked,binding.key)} /> 行为 #{binding.key}</label>
           <button className="btn" disabled={!i} onClick={() => move(-1)}>上移</button>
           <button className="btn" disabled={i===bindings.length-1} onClick={() => move(1)}>下移</button>
           <button className="btn" onClick={() => save(bindings.filter(b => b.key !== binding.key))}>移除</button>
         </div>
-        <div className="field-grid script-fields">
-          <span className="field-label">Rhai</span>
-          {field("脚本资产","asset:Script",binding.script,script => edit(SCRIPTS,["script"],script,binding.key))}
+        <div className="field-grid behavior-fields">
+          <span className="field-label">Rust</span>
+          {field("行为资产","asset:Behavior",binding.behavior,behavior => edit(BEHAVIORS,["behavior"],behavior,binding.key))}
           {schema?.properties?.map(p => <Fragment key={p.name}>
             <div className="property-name">
               <span className="field-label" title={p.name + " · " + p.kind}>{p.name}</span>
@@ -162,7 +162,7 @@ export function ComponentInspector({ entity }: { entity: SceneEntity }) {
           </Fragment>)}
         </div>
         {(!schema || schema.error || entity.bindingErrors?.[binding.key]) &&
-          <div role="alert">{schema?.error ?? entity.bindingErrors?.[binding.key] ?? "未加载脚本声明"}</div>}
+          <div role="alert">{schema?.error ?? entity.bindingErrors?.[binding.key] ?? "未加载行为声明"}</div>}
         {schema?.properties && Object.keys(overrides).filter(k => !schema.properties?.some(p => p.name === k)).map(k =>
           <button key={k} className="btn" onClick={() => setProperty(k,undefined)}>清除未声明的参数 {k}</button>)}
       </section>;

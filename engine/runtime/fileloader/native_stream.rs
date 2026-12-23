@@ -35,6 +35,10 @@ impl NativeSource {
             let raw = bytes.ok_or_else(|| Error("missing bound cloud ticket".into()))?;
             let player = super::release::Player::new(config, raw, target, root)?;
             let session = player.start()?;
+            // PlayConfig captures the project factory before the shader library
+            // is loaded. Install it on this thread before returning the manifest.
+            #[cfg(feature = "remote-gameplay")]
+            crate::gameplay::bridge::install(&session)?;
             return Ok((
                 Some(session.manifest.boot.clone()),
                 Some(Self::Release(std::sync::Arc::new(session))),
@@ -48,10 +52,7 @@ impl NativeSource {
         use super::shader::ShaderLibrary;
         if let Self::Release(session) = self {
             let data = session.object(&session.manifest.shaders)?;
-            let library = ShaderLibrary::decode(&data)?;
-            #[cfg(feature = "remote-gameplay")]
-            crate::gameplay::bridge::install(session)?;
-            return Ok(library);
+            return ShaderLibrary::decode(&data);
         }
         ShaderLibrary::decode(
             embedded.ok_or_else(|| Error("missing embedded shader library".into()))?,
