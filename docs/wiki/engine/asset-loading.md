@@ -1,4 +1,4 @@
-> 摘要：FalxEngine 资源标识与存储格式、编辑器和发布包共用的 Rust 资源调度、图形管线异步准备、缩略图加载与各平台的测量方法。
+> 摘要：FalxEngine 资源标识与存储格式、签名云包的部署和增量加载、编辑器和发布包共用的 Rust 资源调度、图形管线异步准备、缩略图加载与各平台的测量方法。
 
 # 资源加载流程、优化与多平台处理
 
@@ -6,25 +6,41 @@ FalxEngine 各平台共用 Rust 资源解码和异步调度。Web 编辑器与�
 
 ## 完整包和云包
 
-在编辑器「导出 → 云包与高级配置」选择目标平台和资源方式。快捷导出仍生成完整包。云包预填浏览器正在使用的工程服务地址，开发时可以使用代理转发的地址。打包者可以改成提供同一工程的局域网地址，支持 HTTP 内网 IPv4、内部 VPN 和回环地址，省略端口时使用 8810。手机上的 localhost 指向手机，Web 上游的 localhost 指向运行随包服务的机器。
+在编辑器「导出 → 云包与高级配置」选择目标平台和资源方式。快捷导出仍生成完整包。云包先填入当前工程服务地址，打包时可改为独立部署服务的地址。支持内网 IPv4、内部 VPN 和回环地址，默认 HTTP 端口为 8810。Android 上 localhost 指设备本身，Web 上指运行随包服务的机器。
 
 ```powershell
 falx-cli export --platform android --project examples/gameplay-ui-demo --output dist/demo-cloud.apk --cloud-server http://192.168.1.100:8810
+falx-cli serve-cloud --directory examples/gameplay-ui-demo/.falx/deploy --host 0.0.0.0 --port 8810
 ```
 
-CLI 可选 `web`、`dx12`、`vulkan` 或 `android`。省略 `--cloud-server` 即可导出完整包。云包保留程序、平台 Shader 和 `boot.json`，省去 `.fpak` 和 `paks.json`。打包过程不会上传资源。服务端须用编辑器的工程服务打开对应工程。若移动端使用单独的材质副本，应连接该副本对应的工程服务。
+CLI 的目标为 `web`、`dx12`、`vulkan` 或 `android`。省略 `--cloud-server` 即可导出完整包。云包保留平台启动器和通用引擎。小型 `boot.json` 只含协议、工程、平台、Cook 版本和验签公钥。[导出器](../../../engine/tools/cli/export.rs)将固定来源和该文件的摘要绑定到原生程序或 Web 随包服务。玩家无需填写服务器，修改 `boot.json`将导致校验失败。该机制不隐藏地址，内部 HTTP 链路不加密。
 
-[导出器](../../../engine/tools/cli/export.rs)在构建时把规范化地址和启动清单摘要写入原生程序或 Web 随包服务。玩家端没有修改上游的入口。改动清单会使启动校验失败，更换服务器需要重新打包。这项绑定不提供地址保密或二进制防篡改保证。服务适合可信内网，Web 随包服务的监听端口和上游工程端口各自独立。
+### 更新同一个启动器的内容
 
-| 运行目标 | 工程服务上的资源路径 | 客户端缓存 |
-| --- | --- | --- |
-| Windows DX12 与 Vulkan | `/.falx/cache/pc/<uid>.fcook` | `%LOCALAPPDATA%/FalxEngine/cloud/<namespace>/` |
-| Android ARM64 | `/.falx/cache/android/<uid>.fcook` | 应用私有数据目录下的 `cache/cloud/<namespace>/` |
-| Web | 随包服务同源只读转发 `/.falx/cache/web/<uid>.fcook` | 当前页面来源下的 IndexedDB 数据库 `falx-cloud-v1`，按命名空间和 UID 分区 |
+导出云包会在工程的 `.falx/deploy` 中生成独立部署目录。ZIP 工程使用同名的 `.deploy` 目录。此后在编辑器点「构建云资源」或在原开发机对同一工程执行下列命令，即可更新一个平台，无须重新生成客户端。
 
-[原生读取器](../../../engine/runtime/fileloader/cloud.rs)和[浏览器读取器](../../../engine/launchers/web/host/cloud-cache.js)按服务器、工程标识、导出目标和 Cook 版本隔离缓存。每条记录保存长度、内容摘要和原始 Cooked 字节。仅当本地记录缺失或损坏时才请求服务器当前内容。原生端先解码再原子替换，Web 随包服务校验并解码后向浏览器返回字节，浏览器验证摘要后用事务保存。无法使用持久存储时仍可在线加载。入口和必需资源加载失败时可以检查网络后重试。
+```powershell
+falx-cli build-cloud --platform android --project examples/gameplay-ui-demo
+```
 
-**已有缓存不会自动刷新。** 编辑器修改同一 UID 后，已缓存客户端可能继续显示旧内容，也可能同时使用新旧资源。测试最新效果时可清理对应测试包的缓存。新场景路径、默认玩法、渲染设置或新增 Shader 变体需要重新出包。离线访问只覆盖已缓存的依赖，Web 仍需能访问随包页面与服务。
+- [资源构建](../../../engine/tools/cli/release.rs)在开发机生成平台 Shader、独立 Gameplay 和多地图依赖。DX12 用 DXIL，Vulkan 和 Android 用 SPIR-V，Web 用 WGSL。Android 保留移动端光照着色器优化。运行设备创建 PSO。
+- [部署服务](../../../engine/runtime/fileloader/release.rs)仅支持 GET、HEAD 读取 `/cloud/{目标}.manifest` 和 `/cloud/objects/{摘要}`。工程服务器也映射这两条路径。保存工程不切版，旧编辑器的 `/.falx/cache/` 按需 Cook 路径继续独立工作。编辑器的 `--read-only` 仍有工程接口，公开部署只读内容应使用 `serve-cloud`。
+- 构建成功后才替换目标清单。同步到其他机器时先复制 `objects`，最后替换对应的 `.manifest`，保留正在使用的旧文件。构建工具不自动上传。部署端只需复制适用该机器的 `falx-cli` 可执行文件和部署目录，无需私钥、工程源码、编辑器或 Shader 编译器。
+- [签名密钥](../../../engine/tools/cli/native_project.rs)属于开发机构建账户，工程 ID 来自规范化工程路径。迁移部署目录不改变它们。切换绑定来源、工程标识、信任公钥或不兼容的协议和模块接口时需重新出包。
+
+### 版本选择与懒加载
+
+每个目标的清单由 64 字节 Ed25519 签名和 JSON 正文组成。正文包括入口和默认配置、场景与 UI 映射、渲染设置、模块接口版本，以及文件长度和 SHA-256 摘要。启动时校验已缓存的清单并发起一次条件读取。未变时返回 304，变化时验签并核对目标与工程。一次会话只使用这一版本。
+
+清单更新只替换索引。首次进入时取当前平台的 Shader 库、玩法模块、入口场景和所需依赖。场景切换后按需读取其他文件，未用到的地图不产生下载。缓存损坏只重新获取受影响的对象。断网时可使用已验证的清单和已缓存的内容，缺少必需项会报告错误。不会从不同版本拼接缺项。
+
+| 客户端 | 持久存储 |
+| --- | --- |
+| Windows DX12 和 Vulkan | `%LOCALAPPDATA%/FalxEngine/releases/` |
+| Android ARM64 | 应用私有目录的 `cache/releases/` |
+| Web | [随包服务](../../../engine/launchers/web-server/web_server.rs)在当前用户的 FalxEngine 目录校验和缓存内容，[浏览器](../../../engine/launchers/web/host/cloud-cache.js)按来源、命名空间和内容摘要使用 IndexedDB。离线使用时仍需启动随包服务 |
+
+缓存按来源、工程、平台、信任密钥和格式版本隔离。独立服务与客户端没有自动清理旧内容的策略。Android 宿主在应用私有目录为 SO 创建只读文件，在写入前设置只读权限，加载前重新计算摘要，参见 [Android 动态代码加载建议](https://developer.android.com/about/versions/14/behavior-changes-14#safer-dynamic-code-loading)。加载独立 SO 的云包用于内部演示和开发，受 [Google Play 可执行代码分发限制](https://support.google.com/googleplay/android-developer/answer/16559646?hl=en) 约束。
 
 ## Windows 编辑器的 PC 资源
 
@@ -297,7 +313,7 @@ Web 首次 GPU 提交在 1.19–1.29 秒，当前帧所需图形管线全部就�
 - **块尺寸对齐**：BC 压缩要求基底尺寸为 `4×4` 倍数，ASTC 4x4 / 6x6 要求为 `4×4` / `6×6` 倍数，Cook 阶段自动将非整倍原图对齐到块尺寸倍数；未压缩 `rgba8` 保留原始尺寸。
 - **运行时压缩格式软解回退**：[GpuResourceCache](../../../engine/runtime/render/cache.rs) 上传前检查当前设备能力（`compressed_bc` / `compressed_astc` 与有效块对齐尺寸）。若目标硬件不支持该压缩格式（例如在仅支持 BC 的桌面浏览器中预览 Android ASTC 贴图，或在不支持 BC 的设备上打开 Web 场景），则自动通过纯 Rust 软解器透明解码为 `RGBA8` 上传，确保始终可用。
 
-### 2. 四端运行时、容器、Shader 与解压策略对照
+### 2. 编辑器和完整包的运行时、容器、Shader 与解压策略对照
 
 | 维度 | Web 编辑器（`editor` / `serve`） | 独立 Web 发布（`falx-web-server`） | Windows 原生（DX12 / PC Vulkan） | Android（ARM64 Vulkan APK） |
 | --- | --- | --- | --- | --- |

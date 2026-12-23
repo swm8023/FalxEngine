@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线与 VFS 懒 Cook 缓存、三端统一异步流式加载、基于内联 `bevy_ecs` 的组件化场景与双桶同步、间接句柄热更新、ECS-UI 与 Rhai Gameplay/PIE 架构、RendererList 场景绘制调度、类 SRP Batcher 的持久化缓冲与 Canonical Layout Shader 绑定、延迟与前向 PBR 管线、项目级后处理、RHI、实时 Profiler 与四端宿主架构。
+> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线与 VFS 懒 Cook 缓存、三端统一异步流式加载、基于内联 `bevy_ecs` 的组件化场景与双桶同步、间接句柄热更新、ECS-UI、独立 Gameplay 模块与云启动器、RendererList 场景绘制调度、类 SRP Batcher 的持久化缓冲与 Canonical Layout Shader 绑定、延迟与前向 PBR 管线、项目级后处理、RHI、实时 Profiler 与四端宿主架构。
 
 # 公共架构与数据流
 
@@ -10,7 +10,8 @@
 
 ## Runtime、Editor 与 Tools 边界
 
-- `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`（内联最小化 `bevy_ecs 0.20.1`）、`ecs_deprecated`（旧 `SparseSet` ECS 归档）、`input`、`platform`、`filesystem`、`fileloader`、`scene`、`ui`（Bevy 风格屏幕空间 ECS-UI）、`gameplay`（集中式 Rhai `GameMode` 与 `PlaySession`）、`render`（按严格单向分层 `rhi` ← `render/graph` ← `render/scene_draw` ← `render/features` ← `render/pipeline` 组织，含 `UiRenderFeature`）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml) · [Gameplay 与 ECS-UI](gameplay-and-ui.md)
+- `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`（内联最小化 `bevy_ecs 0.20.1`）、`ecs_deprecated`（旧 `SparseSet` ECS 归档）、`input`、`platform`、`filesystem`、`fileloader`、`scene`、`ui`（Bevy 风格屏幕空间 ECS-UI）、`gameplay`（`PlaySession`、世界访问与玩法模块宿主）、`render`（按严格单向分层 `rhi` ← `render/graph` ← `render/scene_draw` ← `render/features` ← `render/pipeline` 组织，含 `UiRenderFeature`）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml) · [Gameplay 与 ECS-UI](gameplay-and-ui.md)
+- [falx-gameplay](../../../engine/gameplay/lib.rs) 拥有 Rhai 解释器和脚本实例。完整包和编辑器静态链接它，云启动器通过[版本化接口](../../../engine/runtime/gameplay/bridge.rs)调用独立模块。玩法模块不依赖 `falx-runtime`。
 - `engine/macros/render-graph/`（`falx-rg-macros`）：轻量独立过程宏 crate，向 `falx-runtime` 提供 `#[derive(RgPassParams)]`（含 `#[rg(from_blackboard)]` 与按名绑定展开），与渲染图内核解耦。 [RenderGraph 宏清单](../../../engine/macros/render-graph/Cargo.toml)
 - `engine/tools/resource-build/`（`falx-build`）：基于磁盘 `WorkspaceStore` / `DiskCooker` 的目录工程流式扫描、`.meta` 规则管理（平台默认与显式覆写分离、块压缩尺寸对齐）、glTF/GLB 与 PNG/JPG/HDR 导入、纯 Rust BC1/3/4/5/7 与 ASTC 4x4/6x6 编码/解码、IBL 预计算、`.falx/cache/<platform>/<uid>.fcook` + `index.json` 懒构建缓存及多 `.fpak` v3 打包器。 [资源构建](../../../engine/tools/resource-build/Cargo.toml)
 - `engine/tools/shader-build/`（`falx-shader-build`）：WESL 模块链接、Naga 校验与反射、材质/管线变体笛卡尔积展开，以及 Web WGSL、DX12 SM6 DXIL（DXC）与 Vulkan SPIR-V 离线产物编译。 [Shader 构建](../../../engine/tools/shader-build/Cargo.toml)
@@ -28,6 +29,10 @@ flowchart LR
     Native["DX12 / Vulkan / Android Launchers"] -- "AssetIO Thread (PakMount)" --> Runtime
     EditorUI --> Runtime
     WebPlayer --> Runtime
+    CLI --> Deploy[".falx/deploy"]
+    WebSrv -- "云包按摘要读取" --> Cloud["serve-cloud / ProjectServer"]
+    Cloud --> Deploy
+    Play -- "Gameplay ABI" --> Gameplay["falx-gameplay / Rhai"]
     subgraph Runtime["falx-runtime"]
         Streamer["AsyncAssetStreamer + LoadPolicy"] --> App["Application"]
         Vfs["VfsRouter / CacheDirectoryMount / PakMount"] --> Streamer
@@ -44,7 +49,7 @@ flowchart LR
         RenderGraph --> RHI["RHI gpu::Device / Queue (PipelineLayout Cache / Slot1 / Dynamic Offsets)"]
         Wgpu["WgpuDevice"] --> RHI
         World --> ECS["bevy_ecs 0.20.1 (vendored minimal)"]
-        App --> Play["PlaySession (Rhai GameMode / GameInstance / Input)"]
+        App --> Play["PlaySession (GameMode / GameInstance / Input)"]
         Play --> UI["ECS-UI (Taffy / Cosmic-Text / UiStack)"]
         UI --> RenderGraph
         ECS --> Foundation["Foundation (glam math / log / binary)"]
@@ -75,11 +80,12 @@ flowchart LR
 `engine/runtime/filesystem/vfs.rs` 提供统一前缀路由 `VfsRouter`，配合 `engine/runtime/fileloader/` 中的挂载与流式加载组件打通三种运行模式：
 
 - **单文件无损 zstd `.fcook` 与 `.fpak` v3 容器**：`COOKER_VERSION = 4` 起，磁盘缓存（`.falx/cache/<platform>/<uid>.fcook`）与 `.fpak` v3 条目统一只保存**单份无损 zstd 压缩文件**（16 字节 Falx 自有封装头 `FLXZ0001` + `u64 LE` 原长度 + RFC 8878 zstd level 3 帧，无冗余 `.gz` 伴生文件，且兼容旧未压缩与裸 zstd 载荷）；`CookedAsset::decode_auto` 通过纯 Rust `ruzstd` 在全平台透明解压。`engine/runtime/fileloader/mount.rs` 定义小端二进制 `.fpak` v3 容器（魔数 `FLXPACK1`，版本 `3`，目标标识 `1=Web / 2=DX12 / 3=Android / 4=PC Vulkan`），同时包含 Package Path -> `AssetUid` 表与 `AssetUid` -> 偏移/长度/类型/依赖表；`MultiMountLoader` 与 `CacheDirectoryMount<F>` 共同实现 `CookedAssetSource`。 [VFS 路由](../../../engine/runtime/filesystem/vfs.rs) · [多包与缓存目录挂载](../../../engine/runtime/fileloader/mount.rs) · [Cooked 资产格式](../../../engine/runtime/fileloader/cooked.rs)
-- **统一异步流式加载器、零前端缓存与低内存直传**：`engine/runtime/fileloader/streamer.rs` 提供 `AsyncAssetStreamer<P: LoadPolicy>`（默认 `LoadAllAsyncPolicy`），采用依赖驱动队列与 `generation` 世代号管理。服务端 `StaticServer` 支持 64 并发 HTTP/1.1 Keep-Alive 与磁盘命中零分配流式直出，全部 `.fcook` 与 `/api/*` 强制 `Cache-Control: no-store`（前端严格零 IndexedDB / Cache API / HTTP 缓存）。Web 编辑器与 Web 播放器在启动期并行拉取运行时、Shader、引导清单并预热 4~6 个 `zstd-worker.js` 后台 Worker，通过 Transferable `ArrayBuffer` 零拷贝并行解压；解压后的 `FLXTEX01` 经 `TextureAssetRef` 借用解析直传 WebGPU，并由 `release_cpu_textures_after_upload` 在上传后立即释放 CPU 像素（同时在 `AssetStore` 保留版本号供 `GpuResourceCache` 命中），将大型场景的 Wasm 线性内存峰值控制在 ~150 MiB。 [异步流式加载器](../../../engine/runtime/fileloader/streamer.rs) · [HTTP Keep-Alive 服务端](../../../engine/runtime/platform/http_server.rs) · [共享 Zstd Worker 池](../../../engine/launchers/web/host/zstd-pool.js)
-- **三种运行模式协议统一**：
+- **统一异步流式加载器与低内存直传**：`engine/runtime/fileloader/streamer.rs` 提供 `AsyncAssetStreamer<P: LoadPolicy>`（默认 `LoadAllAsyncPolicy`），采用依赖驱动队列与 `generation` 世代号管理。服务端 `StaticServer` 支持 64 并发 HTTP/1.1 Keep-Alive 与磁盘命中零分配流式直出，全部 `.fcook` 与 `/api/*` 强制 `Cache-Control: no-store`（编辑器与完整包不使用前端持久缓存）。Web 编辑器与 Web 播放器在启动期并行拉取运行时、Shader、引导清单并预热 4~6 个 `zstd-worker.js` 后台 Worker，通过 Transferable `ArrayBuffer` 零拷贝并行解压；解压后的 `FLXTEX01` 经 `TextureAssetRef` 借用解析直传 WebGPU，并由 `release_cpu_textures_after_upload` 在上传后立即释放 CPU 像素（同时在 `AssetStore` 保留版本号供 `GpuResourceCache` 命中），将大型场景的 Wasm 线性内存峰值控制在 ~150 MiB。 [异步流式加载器](../../../engine/runtime/fileloader/streamer.rs) · [HTTP Keep-Alive 服务端](../../../engine/runtime/platform/http_server.rs) · [共享 Zstd Worker 池](../../../engine/launchers/web/host/zstd-pool.js)
+- **工程和发布包的加载路径**：
   1. **纯 Web 单工程编辑器**：`falx-cli editor --project <dir>`（开发热更）与 `falx-cli serve --project <dir>`（生产，默认 `--host 0.0.0.0 --port 8810`，支持 `--read-only`）由后端 `ProjectServer` 挂载单工程 `LazyCookVfs`，支持跨机器按 `Host` 同源访问；前端仅拉取轻量 `/api/project/bootstrap`（纯文本 TOML/JSON 与 `AssetRegistry`，零二进制）后通过 `/.falx/cache/web/<uid>.fcook` 异步流式加载并渐进渲染。
-  2. **独立服务 Web 发布模式**：`falx-cli export --platform web` 产出独立包，内含可单独启动的轻量静态/切片服务端 `FalxWebServer.exe`（`engine/launchers/web-server`）、Web Player 静态文件、`boot.json`、`shaders.fshader`、`paks.json` 与 `*.fpak` v3。`FalxWebServer` 在后端以 `PakSliceVfs` 挂载所有 `.fpak` v3（拒绝直接下载 `.fpak`），并将 `GET /.falx/cache/web/<uid>.fcook` 零拷贝切片映射到对应 `.fpak` 载荷，使 Web 发布端与 Web 编辑器共用完全相同的加载协议。
-  3. **Native（Windows DX12 / PC Vulkan）与 Android 发布模式**：客户端启动时仅同步解码入口 `SceneAsset` 并立即启动渲染，独立后台 `AssetIO` 线程通过 `AsyncAssetStreamer` + `PakMount`（本地磁盘或 APK 资产）异步解码其余资产，经有界无锁通道逐帧投递至 `Application::assets`。
+  2. **Web 完整包**：`falx-cli export --platform web` 产出独立包，内含可单独启动的轻量静态/切片服务端 `FalxWebServer.exe`（`engine/launchers/web-server`）、Web Player 静态文件、`boot.json`、`shaders.fshader`、`paks.json` 与 `*.fpak` v3。`FalxWebServer` 在后端以 `PakSliceVfs` 挂载所有 `.fpak` v3（拒绝直接下载 `.fpak`），并将 `GET /.falx/cache/web/<uid>.fcook` 零拷贝切片映射到对应 `.fpak` 载荷，使 Web 发布端与 Web 编辑器共用完全相同的加载协议。
+  3. **Native（Windows DX12 / PC Vulkan）与 Android 完整包**：客户端启动时仅同步解码入口 `SceneAsset` 并立即启动渲染，独立后台 `AssetIO` 线程通过 `AsyncAssetStreamer` + `PakMount`（本地磁盘或 APK 资产）异步解码其余资产，经有界无锁通道逐帧投递至 `Application::assets`。
+  4. **[四端云包](asset-loading.md#完整包和云包)** 在开发机导出时固定上游和公钥。[构建工具](../../../engine/tools/cli/release.rs)生成平台清单与按摘要存储的内容。[独立服务](../../../engine/runtime/fileloader/release.rs)和工程服务共享只读路由，提供最近一次成功构建的版本。原生启动器直接取回已签名版本，Web 随包服务执行验签并向浏览器提供同源读取接口。设备用远端平台 Shader 库创建管线，按需加载独立玩法模块和项目内容。
 
 ### 从 UE 关卡生成大学办公室本地示例
 
@@ -218,6 +224,6 @@ TAA 在场景线性 HDR 空间中完成。启用新路径时，渲染器将前�
 
 - **纯 Web 单工程编辑器**：基于 Vite + React 19 + TypeScript + Zustand 的深炭灰可扩展工作台（`engine/editor/ui/`），已彻底移除浏览器本地目录（`showDirectoryPicker`）、本地另存、ZIP 打开、HTTP 目录打开、新建空白工程与浏览器端 Wasm 压缩 Worker；工程读写、资产导入/移动/删除、Shader 编译、模型检查器、源码 ZIP 下载与四端导出由同源后端提供，使用 `/api/*`，状态栏实时展示异步资产流式加载进度与只读态，贴图检查器明确区分「平台默认」与「显式覆写」并支持覆写后触发后端重压热更或一键恢复平台默认。底部工作台内置 **RenderGraph 可视化调试面板**（`panels/renderGraph/`，经 Wasm 线性内存直读 `FLXRG001` 快照）与 **Profiler 实时性能分析面板**（`panels/profiler/`，通过专用 Web Worker 解析 `FLXPF001` 流，支持本地内存直通、远端单连接与 `falx-web-server` 多实例中转、浏览器本机流式录制与 `File.slice()` 按需回放），场景视口右下角常驻独立性能 HUD（`panels/ViewportHud.tsx`）；默认导出包由 Cargo Feature `profiler` 在编译期彻底剔除采集与远端中转。前端仍保留 `?mock=1` `MockEngineBridge` 以便零 Wasm 毫秒级 UI 调试。 [单工程后端服务](../../../engine/tools/cli/project_server.rs) · [编辑服务](../../../engine/editor/service/editor_service.rs) · [编辑器 UI 入口](../../../engine/editor/ui/src/App.tsx) · [RenderGraph 面板](../../../engine/editor/ui/src/panels/renderGraph/RenderGraphPanel.tsx) · [实时 Profiler 与 HUD](profiler.md)
 - **贴图编辑器**优先读取场景 `AssetStore` 中的 Web 贴图；当场景 Web 贴图上传 WebGPU 后已释放 CPU 像素时，按需拉取单张 `.fcook` 并暂存于有界工作缓冲 `TEXTURE_VARIANTS`（切换工程/重新扫描/保存 `.meta` 时清空），使切换 Mip、通道或缩放均在浏览器内完成而无需重复下载。尚未加载时，预览和场景按平台与 UID 共用一次 `/.falx/cache/<platform>/<uid>.fcook` 请求；PC 和 Android 的预览同样使用该独立工作缓冲，不替换场景贴图。保存贴图 `.meta` 后，客户端清除该 UID 的旧预览并与场景共用更新后的 Web 资源。资源浏览器通过共享单实例 `IntersectionObserver` 仅为可见卡片按需获取缩略图。 [请求队列](../../../engine/editor/ui/src/core/projectStorage.ts) · [Wasm 预览](../../../engine/editor/web/editor_web.rs) · [贴图视图](../../../engine/editor/ui/src/panels/TextureEditorView.tsx)
-- **Web 播放器与独立发布服务**：发布包内含可独立启动的 `falx-web-server`（`PakSliceVfs`）与浏览器 WebGPU 播放器。播放器读取 `boot.json` 与 `shaders.fshader` 后，经 `CacheDirectoryMount<HttpFileSystem>` + `AsyncAssetStreamer` 按 `AssetUid` 异步拉取 `/.falx/cache/web/<uid>.fcook`（服务端直接从 `*.fpak` v3 切片返回），实现与编辑器一致的零原图、零 `.fpak` 全量下载渐进渲染。 [独立 Web 发布服务](../../../engine/launchers/web-server/web_server.rs) · [浏览器运行时](../../../engine/runtime/application/browser.rs)
-- **Windows DX12 / PC Vulkan 播放器**：Win32 窗口 + Game/Render/RHI 三线程与独立后台 `AssetIO` 流式线程，内嵌离线 SM6 DXIL / SPIR-V `shaders.fshader`，读取 `boot.json`（兼容 `paks.json`）后首帧同步解码入口场景并在 Play 模式下激活渲染（含单通道 2D UI 叠加），后台从同目录多 `.fpak` v3 异步流式解码其余资产与运行时 `load_scene` 目标场景，支持 `--verify-gpu` 与 `--verify-offscreen` 硬件回归验证。 [原生启动器](../../../engine/launchers/native/native_launcher.rs) · [Gameplay 与 ECS-UI](gameplay-and-ui.md)
-- **Android ARM64 Vulkan 播放器**：`NativeActivity` + Game/Render 与后台 `AssetIO` 线程，从 APK `assets/boot.json`（兼容 `assets/paks.json`）与非压缩 16 KiB 对齐 `.fpak` v3 异步流式加载 ASTC、UI 与脚本资源，在 Play 模式下转发触控/按键并使用内嵌离线 SPIR-V `shaders.fshader` 渲染 3D 与 2D UI。 [Android 启动器](../../../engine/launchers/android/android_launcher.rs)
+- **Web 完整包与独立发布服务**：发布包内含可独立启动的 `falx-web-server`（`PakSliceVfs`）与浏览器 WebGPU 播放器。播放器读取 `boot.json` 与 `shaders.fshader` 后，经 `CacheDirectoryMount<HttpFileSystem>` + `AsyncAssetStreamer` 按 `AssetUid` 异步拉取 `/.falx/cache/web/<uid>.fcook`（服务端直接从 `*.fpak` v3 切片返回），实现与编辑器一致的零原图、零 `.fpak` 全量下载渐进渲染。 [独立 Web 发布服务](../../../engine/launchers/web-server/web_server.rs) · [浏览器运行时](../../../engine/runtime/application/browser.rs)
+- **Windows DX12 / PC Vulkan 完整包**：Win32 窗口 + Game/Render/RHI 三线程与独立后台 `AssetIO` 流式线程，内嵌离线 SM6 DXIL / SPIR-V `shaders.fshader`，读取 `boot.json`（兼容 `paks.json`）后首帧同步解码入口场景并在 Play 模式下激活渲染（含单通道 2D UI 叠加），后台从同目录多 `.fpak` v3 异步流式解码其余资产与运行时 `load_scene` 目标场景，支持 `--verify-gpu` 与 `--verify-offscreen` 硬件回归验证。 [原生启动器](../../../engine/launchers/native/native_launcher.rs) · [Gameplay 与 ECS-UI](gameplay-and-ui.md)
+- **Android ARM64 Vulkan 完整包**：`NativeActivity` + Game/Render 与后台 `AssetIO` 线程，从 APK `assets/boot.json`（兼容 `assets/paks.json`）与非压缩 16 KiB 对齐 `.fpak` v3 异步流式加载 ASTC、UI 与脚本资源，在 Play 模式下转发触控/按键并使用内嵌离线 SPIR-V `shaders.fshader` 渲染 3D 与 2D UI。 [Android 启动器](../../../engine/launchers/android/android_launcher.rs)
