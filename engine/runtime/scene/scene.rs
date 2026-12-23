@@ -1,6 +1,6 @@
 use crate::ecs::{
     BevyChildren, ChildOf, Component, EcsWorld, EcsWorldExt, Entity, Schedule, Tick,
-    WorldInstanceId,
+    WorldInstanceId, ecs_stage,
 };
 use crate::fileloader::cooked::{
     AnimationClipAsset, IblAsset, LightData, Lightmap, MaterialAsset, MeshAsset, ReflectionProbe,
@@ -132,6 +132,8 @@ pub struct World {
     pub instance_id: WorldInstanceId,
     pub ecs: EcsWorld,
     pub systems: Schedule,
+    #[cfg(feature = "ecs-monitor")]
+    pub(crate) monitor: Option<Box<crate::ecs::monitor::Capture>>,
     pub views: Vec<GameView>,
     pub last_sync_tick: Tick,
     pub needs_full_sync: bool,
@@ -147,6 +149,8 @@ impl World {
             instance_id: WorldInstanceId::next(),
             ecs: EcsWorld::new(),
             systems: Schedule::default(),
+            #[cfg(feature = "ecs-monitor")]
+            monitor: None,
             views: Vec::new(),
             last_sync_tick: Tick::new(0),
             needs_full_sync: true,
@@ -192,9 +196,17 @@ impl World {
     }
 
     pub fn update(&mut self, store: &AssetStore, dt: f32) {
-        animation::step_animations(&mut self.ecs, store, dt);
-        self.systems.run(&mut self.ecs);
-        hierarchy::propagate_transforms(&mut self.ecs, self.last_sync_tick);
+        ecs_stage!(
+            self,
+            "step_animations",
+            animation::step_animations(&mut self.ecs, store, dt)
+        );
+        ecs_stage!(self, "Schedule::run", self.systems.run(&mut self.ecs));
+        ecs_stage!(
+            self,
+            "propagate_transforms",
+            hierarchy::propagate_transforms(&mut self.ecs, self.last_sync_tick)
+        );
     }
 
     pub fn set_parent(&mut self, child: Entity, parent: Entity) -> Result<()> {

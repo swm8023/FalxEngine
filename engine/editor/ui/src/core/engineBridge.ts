@@ -1,4 +1,5 @@
 import type { RgCaptureMode, RgSnapshot } from "./renderGraphBinary";
+import type { EcsSnapshot } from "./ecsMonitor";
 import type { HudFrameStats } from "@/panels/profiler/profilerBinary";
 import type {
   CameraData,
@@ -118,6 +119,9 @@ export interface EngineBridge {
   // RenderGraph v2 binary debug snapshot (`FLXRG001`)
   setRenderGraphCaptureMode(mode: RgCaptureMode): void;
   readRenderGraphSnapshot(): RgSnapshot | null;
+
+  // Local editor worlds only. A false request disarms timing and clears history.
+  readEcsMonitor?(enabled: boolean): Promise<EcsSnapshot | null>;
 
   // Local Engine Profiler & Viewport HUD (`FLXPF001`)
   readProfilerHudStats(): HudFrameStats | null;

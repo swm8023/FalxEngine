@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 native-editor = ["falx-runtime/native-editor", "profiler"]
 default = ["profiler"]
-profiler = ["falx-runtime/profiler"]
+profiler = ["falx-runtime/profiler", "falx-runtime/ecs-monitor"]
 
 [dependencies]
 falx-build = { path = "../tools/resource-build" }

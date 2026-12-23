@@ -38,9 +38,25 @@ pub struct SingleThreadedExecutor {
     unapplied_systems: FixedBitSet,
     /// Setting when true applies deferred system buffers after all systems have run
     apply_final_deferred: bool,
+    #[cfg(feature = "falx_monitor")]
+    timings: Option<alloc::vec::Vec<Option<core::time::Duration>>>,
 }
 
 impl SystemExecutor for SingleThreadedExecutor {
+    #[cfg(feature = "falx_monitor")]
+    fn set_timing_enabled(&mut self, enabled: bool) {
+        if enabled {
+            self.timings.get_or_insert_default();
+        } else {
+            self.timings = None;
+        }
+    }
+
+    #[cfg(feature = "falx_monitor")]
+    fn system_timings(&self) -> Option<&[Option<core::time::Duration>]> {
+        self.timings.as_deref()
+    }
+
     fn init(&mut self, schedule: &SystemSchedule) {
         // pre-allocate space
         let sys_count = schedule.system_ids.len();
@@ -70,6 +86,12 @@ impl SystemExecutor for SingleThreadedExecutor {
             .get_resource_ref::<HotPatchChanges>()
             .map(|r| r.last_changed())
             .unwrap_or_default();
+
+        #[cfg(feature = "falx_monitor")]
+        if let Some(samples) = &mut self.timings {
+            samples.clear();
+            samples.resize(schedule.systems.len(), None);
+        }
 
         for system_index in 0..schedule.systems.len() {
             let system = &mut schedule.systems[system_index].system;
@@ -130,14 +152,34 @@ impl SystemExecutor for SingleThreadedExecutor {
             }
 
             if is_apply_deferred(&**system) {
+                #[cfg(feature = "falx_monitor")]
+                let start = self
+                    .timings
+                    .as_ref()
+                    .map(|_| bevy_platform::time::Instant::now());
                 self.apply_deferred(schedule, world, error_handler);
+                #[cfg(feature = "falx_monitor")]
+                if let (Some(samples), Some(start)) = (&mut self.timings, start) {
+                    samples[system_index] = Some(start.elapsed());
+                }
                 continue;
             }
 
             let f = |system: &mut _| {
-                if let Err(RunSystemError::Failed(err)) =
-                    __rust_begin_short_backtrace::run_without_applying_deferred(system, world)
+                #[cfg(feature = "falx_monitor")]
+                let start = self
+                    .timings
+                    .as_ref()
+                    .map(|_| bevy_platform::time::Instant::now());
+                let result =
+                    __rust_begin_short_backtrace::run_without_applying_deferred(system, world);
+                #[cfg(feature = "falx_monitor")]
+                if let (Some(samples), Some(start)) = (&mut self.timings, start)
+                    && !matches!(result, Err(RunSystemError::Skipped(_)))
                 {
+                    samples[system_index] = Some(start.elapsed());
+                }
+                if let Err(RunSystemError::Failed(err)) = result {
                     error_handler(
                         err,
                         ErrorContext::System {
@@ -184,6 +226,8 @@ impl SingleThreadedExecutor {
             completed_systems: FixedBitSet::new(),
             unapplied_systems: FixedBitSet::new(),
             apply_final_deferred: true,
+            #[cfg(feature = "falx_monitor")]
+            timings: None,
         }
     }
 

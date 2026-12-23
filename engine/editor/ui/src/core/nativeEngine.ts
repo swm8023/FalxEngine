@@ -200,10 +200,17 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
   canvas.dataset.backend = hello.adapter;
   document.body.classList.add("native-editor");
   const attached = (await request("attached")).value;
+  // Keep stop/start ordered across rapid tab changes without blocking the UI on a sync XHR.
+  let monitorQueue = Promise.resolve();
   return {
     decoder, exports, state, platform: "pc", projectId: hello.project, attached,
     assetStream,
     pick: async (x, y, aspect) => (await request("editor_pick", [x, y, aspect])).value,
+    ecsMonitor: (enabled) => {
+      const read = monitorQueue.then(() => request("editor_ecs_monitor", [enabled]));
+      monitorQueue = read.then(() => {}, () => {});
+      return read.then(({ bytes }) => bytes);
+    },
     call: invoke,
     input: (data) => { input = typeof data === "string" ? encoder.encode(data) : data; },
     output: () => output,

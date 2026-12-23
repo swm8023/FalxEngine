@@ -8,6 +8,7 @@ import { RenderDiagnosticsPanel, WorldSettingsPanel } from "./ExtensionPanels";
 import { RenderGraphPanel } from "./renderGraph/RenderGraphPanel";
 import { ProfilerPanel } from "./profiler/ProfilerPanel";
 import { ProfilerSidebarPanel } from "./profiler/ProfilerSidebarPanel";
+import { EcsMonitorPanel } from "./EcsMonitorPanel";
 
 let registered = false;
 
@@ -103,5 +104,14 @@ export function registerDefaultPanels(): void {
     icon: "gauge",
     order: 35,
     render: ProfilerPanel,
+  });
+
+  panelRegistry.register({
+    id: "ecs-monitor",
+    region: "bottom",
+    title: "ECS Monitor",
+    icon: "cube",
+    order: 40,
+    render: EcsMonitorPanel,
   });
 }

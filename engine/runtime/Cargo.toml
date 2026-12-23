@@ -13,6 +13,7 @@ embedded-gameplay = ["dep:falx-gameplay"]
 remote-gameplay = ["dep:libloading"]
 native-editor = ["pc-vulkan", "profiler", "dep:ash"]
 profiler = []
+ecs-monitor = ["profiler", "bevy_ecs/falx_monitor"]
 wgpu-backend = ["dep:wgpu", "dep:windows", "dep:wasm-bindgen-futures", "web-sys/HtmlCanvasElement"]
 pc-vulkan = ["wgpu-backend", "wgpu/vulkan"]
 

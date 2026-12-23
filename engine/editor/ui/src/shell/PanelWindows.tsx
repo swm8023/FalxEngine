@@ -6,10 +6,11 @@ import { useConsoleStore } from "@/core/consoleStore";
 import { ProfilerPanel } from "@/panels/profiler/ProfilerPanel";
 import { ProfilerSidebarPanel } from "@/panels/profiler/ProfilerSidebarPanel";
 import { RenderGraphPanel } from "@/panels/renderGraph/RenderGraphPanel";
+import { EcsMonitorPanel } from "@/panels/EcsMonitorPanel";
 
-type Tool = "profiler" | "render-graph";
+type Tool = "profiler" | "render-graph" | "ecs-monitor";
 export function isTool(id?: string): id is Tool {
-  return id === "profiler" || id === "render-graph";
+  return id === "profiler" || id === "render-graph" || id === "ecs-monitor";
 }
 
 function windowFeatures(key: string) {
@@ -125,6 +126,7 @@ export function usePanelWindows() {
   const [bottom, bottomRef] = useState<HTMLDivElement | null>(null);
   const [right, rightRef] = useState<HTMLDivElement | null>(null);
   const active = useWorkbenchStore((s) => s.bottomPanel);
+  const dockVisible = useWorkbenchStore((s) => s.bottomOpen && !s.focusMode);
   useLayoutEffect(() => {
     history.current = [active, ...history.current.filter((p) => p !== active)];
   }, [active]);
@@ -173,6 +175,9 @@ export function usePanelWindows() {
     <Session target={target("profiler")} retain><ProfilerPanel /></Session>
     <Session target={get("profiler")?.sidebar ?? right}><ProfilerSidebarPanel /></Session>
     <Session target={target("render-graph")}><RenderGraphPanel /></Session>
+    {/* During redocking the new bottom ref can take one layout pass to attach. */}
+    {(get("ecs-monitor") || (active === "ecs-monitor" && dockVisible)) &&
+      <Session target={target("ecs-monitor")} retain><EcsMonitorPanel /></Session>}
     {[...windows].map(([id, entry]) => createPortal(<>
       <strong>{entry.title}</strong>
       <span className="panel-header-spacer" />

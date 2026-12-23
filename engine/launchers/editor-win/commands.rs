@@ -36,6 +36,7 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
         "editor_post_warning" => json!(e::editor_post_warning()),
         "editor_rg_set_capture" => json!(status(e::editor_rg_set_capture(arg(a, 0)?))?),
         "editor_rg_snapshot" => json!(status(e::editor_rg_snapshot())?),
+        "editor_ecs_monitor" => json!(status(e::editor_ecs_monitor(arg(a, 0)?))?),
         "editor_set_lighting_path" => json!(status(e::editor_set_lighting_path())?),
         "editor_set_post_process" => json!(status(e::editor_set_post_process(arg(a, 0)?))?),
         "editor_set_post_process_bypass" => {
@@ -230,4 +231,27 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
 fn rejects_unknown_commands_and_bad_arguments() {
     assert!(dispatch("exec", &[], vec![]).is_err());
     assert!(dispatch("editor_pick", &[json!("invalid")], vec![]).is_err());
+}
+
+#[test]
+fn ecs_monitor_command_samples_the_native_session_and_releases_history() {
+    rt::with(|s| {
+        s.app
+            .load_scene_asset(&Default::default(), 640, 480)
+            .unwrap()
+    });
+    let poll = || {
+        dispatch("editor_ecs_monitor", &[json!(true)], vec![]).unwrap();
+        rt::with(|s| serde_json::from_slice::<Value>(&s.output).unwrap())
+    };
+    assert_eq!(poll()["frames"], json!([]));
+    rt::with(|s| s.app.frame(0.016).unwrap());
+    let snapshot = poll();
+    assert_eq!(snapshot["world"], 1);
+    assert_eq!(snapshot["systemCount"], 0);
+    assert_eq!(snapshot["stages"][1], "Schedule::run");
+    assert_eq!(snapshot["frames"][0]["stages"].as_array().unwrap().len(), 4);
+    dispatch("editor_ecs_monitor", &[json!(false)], vec![]).unwrap();
+    rt::with(|s| assert!(s.output.is_empty()));
+    assert_eq!(poll()["frames"], json!([]));
 }
