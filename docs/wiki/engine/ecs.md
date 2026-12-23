@@ -1,0 +1,358 @@
+> 摘要：从 Arena 小球和按钮入手，解释 Falx 的 ECS 数据、场景加载、帧顺序、渲染增量、Rust 和 Rhai 操作，以及换图、暂停和删除时的边界。
+
+# Falx ECS 入门与实现指南
+
+打开 [Arena 场景](../../../examples/gameplay-ui-demo/assets/scenes/arena.scene.toml)会看到一个叫 `OrbitOrb` 的小球。文件写的是它的初始位置，运行时它会绕圈。**谁保存位置，谁修改位置，谁把结果画出来？** 理解这三个问题，就能读懂 Falx 的主流程。
+
+第一次读可以先看第 1 至 5 节。写玩法看第 6 节，接入 Rust 系统看第 7 节，排查问题看第 9 节。底层实现和阅读路径在第 8、10 节。配套的 [代码规模与简化评估](../../design/2026-12-23-ecs-review.md)记录了 Arena 连续五帧的数据和几个容易复现的问题。
+
+## 1. 从一颗球认识 ECS
+
+ECS 是 Entity、Component、System 的缩写。把场景想成几张有关联的表。每个物体有一个编号，各列记录数据，处理程序选出符合条件的行并更新它们。下面是便于理解的合并视图。真实存储会按组件组合拆表。
+
+| 示例对象 | 名字 | 局部位置 | 网格与材质 | 灯光 | 界面按钮 |
+| --- | --- | --- | --- | --- | --- |
+| 小球 | OrbitOrb | [2.4, 1.4, 0] | 有 | 无 | 无 |
+| 太阳 | Sun Light | [0, 7, 0] | 无 | 强度 3.5 | 无 |
+| 加分按钮 | 用 UiId 标识 | 用布局定位 | 无 | 无 | btn_pulse |
+
+- **实体 Entity** 是运行时编号。拿着编号才知道要改哪颗球。单独创建一个编号，屏幕上不会出现东西。
+- **组件 Component** 是挂在编号上的一种数据。`LocalTransform` 存位置、旋转和缩放，`MeshRenderer` 说明画哪个模型、用哪些材质。同一实体每种组件至多一份，脚本组件内部可以存放多个独立实例。
+- **系统 System** 是对满足条件的实体做事的函数。比如取出有动画播放器的实体，按时间采样动画，更新局部变换。Falx 有直接调用的函数，也有能注册到 Bevy 调度器的系统。脚本回调另有调用入口。
+- **查询 Query** 描述“我要哪些数据”。要求同时具备位置和网格，就能选中小球，同时跳过太阳和按钮。
+- **资源 Resource** 放一整个世界共用的数据。同一世界同一资源类型至多一份，比如本帧按下的键保存在 `InputState`，用不着给每个物体复制一份。
+- **世界 World** 划定一组实体、组件和资源的范围。编辑器里播放时修改的小球和正在编辑的小球分属不同世界。
+
+小球的运动来自 [arena_mode.rhai 的 on_update](../../../examples/gameplay-ui-demo/scripts/arena_mode.rhai)。脚本按名字找球，计算圆周上的 x、z，再调用 `ctx.world.set_position`。宿主[只写入局部坐标](../../../engine/runtime/gameplay/api.rs)。层级计算得到最终矩阵，渲染器收到矩阵才知道该把球画在哪里。小球不需要有一个继承自某个基类的 `OrbitOrb` 类。
+
+## 2. 一张图看懂谁拥有谁
+
+```text
+Application                           整个应用
+├─ assets              AssetStore     模型、动画、UI、脚本等共享资产
+├─ worlds[WorldId]     scene::World   每个槽位的场景
+│  ├─ ecs              EcsWorld       3D 实体、UI 实体、玩法数据和世界资源
+│  ├─ systems          Schedule       额外注册的 Bevy 系统
+│  ├─ views            GameView[]     视口、相机名单和主相机
+│  ├─ source_id_to_entity             资源文件编号 → 当前实体
+│  └─ instance_id / last_sync_tick / needs_full_sync
+├─ play_session        PlaySession    可选，持有玩法宿主、跨图状态和切图请求
+├─ render_scenes[id]   RenderScene    渲染端保留的矩阵、网格、灯光、环境
+└─ pipelines / targets                用哪条渲染管线，画到哪个目标
+```
+
+[Application](../../../engine/runtime/application/application.rs) 管理多个 [scene::World](../../../engine/runtime/scene/scene.rs)。最外层的 `World` 是 Falx 的场景对象。它的 `ecs` 字段才是 [Bevy World](../../../engine/runtime/ecs/bevy_ecs/src/world/mod.rs#L98)，工程里叫 `EcsWorld`。`RenderScene` 保存绘制所需的副本，玩法只改场景一侧。UI 和 3D 共用实体容器，使用各自的布局与绘制路径。
+
+这里有两种中文都叫“资源”的东西。`InputState` 属于 ECS 的单例资源，按类型拿。模型和贴图属于资产，按 `AssetUid` 或 `AssetHandle<T>` 拿，多个世界可以共用同一份内容。`GameInstance` 则由会话持有，生命周期更长。
+
+### 这些编号不能混用
+
+| 名称 | 用途 | 多久有效 |
+| --- | --- | --- |
+| `WorldId` | Falx 的逻辑槽位。编辑器 1 是主场景，2 是模型预览，3 是材质预览，4 是 Play | 槽位可以装入新场景。独立播放器默认用 1 |
+| `WorldInstanceId` | 一次新建的场景实例，由原子计数器分配 | 同槽位重载也会变化。适合检查缓存归属 |
+| `PersistentId` | [实体记录](../../../engine/runtime/ecs/document.rs)中的正整数 `id`，如小球为 5 | 只在所属资产内解释。场景用 `source_id_to_entity` 找到当前实体 |
+| `Entity` | 当前 ECS 世界中的索引和代数。代数用于区分同一位置前后两任实体 | 销毁后失效。不同世界可能产生完全相同的编号 |
+| Rhai 的实体整数 | `Entity::to_bits()` 经宿主转换的值。`find_entity` 未命中返回 0 | 只给当前世界的脚本调用用，不能直接填文件里的 5 |
+| `UiId` | 例如 `btn_pulse`，经 `UiIdIndex` 查找控件 | 在对应的挂载实例内有效。两个实例可使用相同的控件名 |
+| `AssetUid` 和 `AssetHandle<T>` | 前者标识资产，后者带类型、槽号和 UID | 持久引用用 UID。槽号由相应的 `AssetStore` 解释 |
+
+跨帧缓存可同时保存 `(world.instance_id, entity)`。先比对实例，再确认 `world.ecs.contains_entity(entity)`。后者只能判断本世界有没有这个编号，无法证明它来自哪个世界。跨图保存分数、任务标识等业务值，进入新图后重新查实体。
+
+参见[槽位定义](../../../engine/editor/web/editor_web.rs)、[实例号与扩展方法](../../../engine/runtime/ecs/ecs.rs)、[实体编码](../../../engine/runtime/ecs/bevy_ecs/src/entity/mod.rs#L560)和[脚本转换](../../../engine/runtime/gameplay/api.rs)。
+
+## 3. 从场景文件到第一帧
+
+1. 场景和 UI 都用 [falx.ecs 实体文档](../../../engine/runtime/ecs/document.rs)。每个实体用 `id` 保存身份，`components` 保存有版本的组件。场景节点有 `falx.transform`，控件用 `falx.layout`。加载时检查 ID、引用、组件版本和父子关系。Play 和构建都会剔除带 `falx.editor_only` 的子树，并检查剩余引用。每份场景资产最多 65,536 个实体，每份 [UI 布局资产](../../../engine/runtime/fileloader/ui_asset.rs)最多 8,192 个节点。这两个数是文件校验上限，不能用作帧率承诺。
+2. [World::from_scene_asset](../../../engine/runtime/scene/scene.rs) 逐条创建运行实体，安装已注册的数据组件，建立源 ID 映射，并把网格、材质等资产引用解析为运行时句柄。
+3. `falx.hierarchy` 保存父节点的持久 ID 和同级顺序 `order`，根节点也按顺序排列。原始记录可以子在前、父在后。加载时按映射调用 `set_parent`。Bevy 在子节点上保存 `ChildOf`，自动维护父节点的 `Children`。
+4. 收集相机，优先选择标为主相机的相机，未指定时取第一台，没有相机时补建 `MainCamera`。自动补建的相机不对应源 ID。创建视图，传播一次世界矩阵，校验视口、相机归属和投影。
+5. Play 模式安装输入与 UI 资源。[PlaySession](../../../engine/runtime/gameplay/session.rs) 从 `falx.ui_document` 创建 UI 实例，并按实体和挂载顺序调度 `falx.scripts` 中启用的脚本。一个实体可以多次挂载同一脚本。每次挂载有独立的参数、作用域和生命周期。
+
+| 组件 | 数据内容与常见用途 |
+| --- | --- |
+| `Name`、`Visibility` | 查询用名字、当前网格可见性。名字不保证唯一 |
+| `LocalTransform`、`WorldTransform` | 相对父节点的平移、旋转、缩放，以及由层级计算出的模型矩阵和法线矩阵 |
+| `ChildOf`、`Children` | 从子到父和从父到子。场景模块把 `ChildOf` 也导出为 `Parent` |
+| `MeshRenderer` | 网格、材质槽、投射与接收阴影、光照贴图、反射平面、渲染层掩码 |
+| `Light`、`Environment` | 光源参数、环境贴图、天空与环境强度、环境色、反射探针 |
+| `Camera` | 观察点、目标、视野、近远裁剪面、曝光、管线和目标 |
+| `TransformAnimator`、`SkinPose` | 前者驱动节点变换轨道，后者提供骨骼蒙皮矩阵。它们走不同路径 |
+| `GameplayTags`、`GameplayProps` | 运行时标签集合和键值属性。可保存布尔、整数、浮点、字符串与三维向量 |
+
+### 位置如何传给孩子
+
+假设父节点在 x=10，孩子在父节点右边 1 个单位，且两者都没有旋转、缩放。世界坐标就是 11。把父节点移动到 20，孩子局部坐标仍为 1，世界坐标变成 21。有旋转或缩放时要用矩阵相乘。
+
+[层级传播](../../../engine/runtime/scene/hierarchy.rs#L8)从有 `LocalTransform` 且无 `Parent` 的根出发，深度优先向下走。父节点本轮重算、本地变换自上次同步后写过、或自己缺少世界矩阵，三者任一满足就计算 `父世界矩阵 × 本地矩阵`。法线矩阵取逆转置，行列式非有限或过小时回退单位阵。干净节点沿用旧结果，仍继续访问子节点，以免错过单独移动的孩子。
+
+[Transform](../../../engine/runtime/foundation/math.rs#L15) 的旋转用弧度，绕固定 X、Y、Z 轴按顺序应用。90° 约为 1.5708。变换校验要求分量有限且绝对值不超过 100,000，每轴缩放绝对值大于 0.0001。脚本直接写字段时没有自动执行这套完整校验。
+
+**运行中换父节点要特别留意。** `set_parent` 会更改关系并检查环路，但上述重算条件没有检查父关系本身。已经同步过的两个静止父节点之间换挂，孩子可能沿用旧矩阵。现有调用方可以在换挂成功后显式标记孩子的本地变换，下一次 `World::update` 会传播到子树。
+
+```rust
+use falx_runtime::ecs::DetectChangesMut;
+
+// 放在返回 falx_runtime::foundation::Result<()> 的函数中
+world.set_parent(child, new_parent)?;
+if let Some(mut local) = world.ecs.get_mut::<falx_runtime::scene::LocalTransform>(child) {
+    local.set_changed();
+}
+```
+
+这段保留原来的局部坐标。若目标是保持世界位置不变，还要用新父矩阵的逆来求新的局部变换。普通 3D 层级的每一层都应有 `LocalTransform`，访问到缺失它的节点时递归会停止。编辑器的结构编辑会经场景重建预览，路径与直接操作运行中的 `World` 有区别。
+
+## 4. 一帧的先后顺序
+
+一帧就是应用推进一次状态再准备绘制的过程。`dt` 表示经过的秒数。每秒 60 帧时通常约为 0.0167 秒。入口是 [Application::game](../../../engine/runtime/application/application.rs) 和 [Application::render](../../../engine/runtime/application/application.rs)，`frame` 串起两者。
+
+| 顺序 | Play 世界执行的工作 | 为什么排在这里 |
+| --- | --- | --- |
+| 1 | 检查此前等候的切图请求，更新 `InputState`，清理上一帧的瞬时按键并应用新输入 | 区分一直按住、本帧按下和本帧松开 |
+| 2 | 资产就绪时挂初始 UI，预布局，计算层叠顺序、命中、焦点和控件事件 | 先知道按钮在哪，才能判断指针是否点中了它 |
+| 3 | 首次就绪时 `on_start`，逐条 `on_ui_event`，最后 `on_update(ctx, dt)` | 脚本能读到刚变化的控件和输入捕获标记 |
+| 4 | 成功的回调返回后处理延迟命令。目标场景已就绪时可在本帧切图 | 切图或停止请求可能提前结束本轮回调。旧世界不会在回调中途被替换 |
+| 5 | `World::update` 依次执行节点动画、`systems.run`、层级传播，之后校验视图 | 让最终局部变换参与本帧的世界矩阵计算 |
+| 6 | 再布局一次 UI，提取 `UiDrawList`，非空时形成 `UiPass` | 本帧脚本改的文字、偏移和显隐可以立即反映在画面上 |
+| 7 | 提取 `SceneDelta` 和单独的相机列表，渲染端应用变化并生成绘制帧 | 减少重复传递的 3D 状态，多个相机可以共用网格快照 |
+
+设置了 `active_world` 时，普通世界循环跳过其他槽位。没有指定活动槽位时会遍历所有世界。场景预览不执行玩法脚本。单击 UI 资产会在独立的只读预览 World 中运行布局和绘制，既不运行脚本也不处理游戏输入。
+
+**谁最后写入，谁的值生效。** [动画采样](../../../engine/runtime/scene/animation.rs#L8)在玩法脚本之后，能覆盖脚本刚写的同一位置或旋转。轨道支持平移、欧拉角、四元数和缩放。时间按 `dt × speed` 推进，循环时回绕，非循环到达边界时停止。查找会在自身和子树内按名字匹配，路径取末段，ASCII 忽略大小写，未命中回退到动画根。重名或拼错可能动错对象。可让脚本控制父节点、动画控制子节点。
+
+**暂停仍有更新工作。** 暂停或玩法故障时跳过交互处理和玩法回调，3D 更新收到的 `dt` 为 0。播放中的动画仍可能按当前时间采样，`Schedule` 仍会运行。自行注册的系统需要自己处理暂停、时间和运行条件。
+
+## 5. 从组件变化到画面
+
+### 两组增量各装什么
+
+`SceneDelta` 是发给渲染端的一次更新。可以把它理解为两张变更清单。第一帧或 `needs_full_sync` 为真时带 `reset`，渲染端先清空旧记录。后续由 [extract_world_delta](../../../engine/runtime/render/sync.rs#L94) 收集相对于上次提取的变化。
+
+| 操作 | `transforms` 矩阵清单 | `render_states` 状态清单 | 其他路径 |
+| --- | --- | --- | --- |
+| 移动一颗已有网格的小球 | 小球的模型和法线矩阵 | 空 | 有子节点时可以连带更新后代 |
+| 换材质句柄、切阴影开关、隐藏网格 | 无须改矩阵 | `UpsertMesh` | 同一网格的多项变化会合并 |
+| 改骨骼矩阵或移除 `SkinPose` | 无须改物体矩阵 | 有网格时重新提交网格状态 | 蒙皮数据随描述传递 |
+| 改灯光强度、环境亮度 | 无须改矩阵 | `UpsertLight` 或 `UpsertEnvironment` | 灯光位置由变换清单更新 |
+| 移除网格、灯光或环境组件 | 没有专门删除矩阵的条目 | 对应的 `Remove...` | 移除组件后实体可以继续存在 |
+| 换同一材质 UID 的内容 | 空 | 空 | `AssetStore` 版本和 GPU 缓存处理 |
+| 改相机观察点或 UI 文字 | 单独改这两项时为空 | 空 | `RenderCamera` 或 `UiPass` |
+
+`Upsert` 的意思是已有记录就替换，没有就新增。`Visibility` 的变化或移除会触发网格重提取。**隐藏父网格不会自动隐藏孩子，也不会关掉灯光。** 渲染端对缺少 `Visibility` 的网格按可见处理，脚本 `get_visible` 对缺少组件返回假。要隐藏，显式设置 `Visibility(false)`。
+
+### 引擎如何知道哪些数据变了
+
+1. Bevy 用 [Tick](../../../engine/runtime/ecs/bevy_ecs/src/change_detection/tick.rs#L55) 记录组件新增、最近写入的先后。它不是秒数，也不要求每帧只加一。Falx 通过 `Ref<T>.last_changed().is_newer_than(last_sync_tick, this_run)` 比较，避免直接用整数大小处理回绕。
+2. 移除之后已经查不到组件，因此另外读 `world.ecs.removed::<T>()`。对网格、蒙皮、可见性等变化，用集合去重后组装当前网格描述。
+3. [提取末尾](../../../engine/runtime/render/sync.rs#L263)记录新的 `last_sync_tick`，调用 `clear_trackers()` 推进变更跟踪并轮换移除记录。不要在业务逻辑里提前清理，也不要为了调试再提取一遍。拿到增量后要交给渲染端，丢掉一帧增量可能使两侧状态不一致。
+4. [RenderScene::apply_delta](../../../engine/runtime/render/sync.rs#L404) 先更新矩阵，再增删网格、灯光和环境。网格用连续数组保存，以实体查槽位。删除时把末尾项挪来填洞并修正索引，因此不能长期缓存数组下标。
+
+`get_mut` 产生的是可跟踪的可变访问。仅取得它与真正进行可变解引用有区别。即使最终值相同，直接写入也可能标记变化。可比较的组件可以引入 `DetectChangesMut`，使用 `set_if_neq`。只读时优先用 `get`。
+
+**增量传输仍有遍历成本。** 传播会走访层级，提取会遍历各类匹配组件再看 Tick。[绘制快照](../../../engine/runtime/render/sync.rs#L375)在静止帧可以共享同一份 `Arc`，一旦可绘制对象变化，重建时会重新遍历网格。空的两张清单也不代表没有相机、UI 或绘制工作。
+
+### 换材质和修改材质的区别
+
+给球从红材质换到蓝材质，实体的 `MeshRenderer.materials` 改了，需要一个网格状态更新。如果仍引用红材质，只把红色调深，[AssetStore](../../../engine/runtime/scene/assets.rs#L48)会原位更新对应槽位、递增版本。共享该句柄的物体都能读到新内容。[缓存](../../../engine/runtime/render/cache.rs)按版本更新，网格数据到达时还会更新世界空间包围盒。句柄存在时，实际资产仍可能在加载中。
+
+## 6. 写玩法和 UI 时能做什么
+
+[Arena 场景](../../../examples/gameplay-ui-demo/assets/scenes/arena.scene.toml)把 [HUD](../../../examples/gameplay-ui-demo/assets/ui/arena_hud.ui.toml) 挂在实体 #7 上，把 [脚本](../../../examples/gameplay-ui-demo/scripts/arena_mode.rhai) 挂在 Controller #8 上。实例的 `ui` 参数引用 #7 的 `falx.ui_document`。脚本通过 `ctx.entity` 获取自身，通过 `ctx.properties` 读取参数。可以从一个小实验开始，下面的函数放在演示脚本的副本中替换原有 `on_ui_event`。它用已有的按钮控制灯光和分数。
+
+```rhai
+fn on_ui_event(ctx, ev) {
+    if ev.kind == "click" && ev.id == "btn_pulse" {
+        let sun = ctx.world.find_entity("Sun Light");
+        if sun > 0 {
+            ctx.world.set_light_intensity(sun, 4.3);
+            ctx.game.set_state("score", 1);
+            ctx.ui.set_text("hud_player_label", "Score: 1");
+        }
+    }
+}
+```
+
+这是 Rhai 代码。`ctx` 是引擎提供的上下文，`ev` 记录发生了什么。这里用固定值，第二次点击分数仍为 1。原脚本会在旧分数上加 1。脚本由[独立玩法模块](../../../engine/gameplay/lib.rs)编译和调用，运行时通过[宿主桥接](../../../engine/runtime/gameplay/bridge.rs)和[方法实现](../../../engine/runtime/gameplay/api.rs)访问当前世界。脚本实例持有自己的作用域，运行时保有 ECS 的所有权。
+
+### 脚本接口速查
+
+下表列出 [gameplay_api! 的方法表](../../../engine/gameplay/abi.rs)。`get/set_position` 表示 `get_position`、`set_position` 两个方法，其他成对名称同理。`ctx.log(...)` 也是日志入口。
+
+| 入口 | 做什么 | 方法 |
+| --- | --- | --- |
+| `ctx.world` | 找、建、删 | `find_entity`、`find_by_tag`、`spawn_empty`、`despawn` |
+| `ctx.world` | 局部变换与可见性 | `get/set_position`、`get/set_rotation`、`get/set_scale`、`get/set_visible` |
+| `ctx.world` | 视角、灯光、动画 | `get/set_camera`、`set_light_intensity`、`set_animator_playing` |
+| `ctx.world` | 标签与自定义数据 | `add_tag`、`remove_tag`、`has_tag`、`get/set_prop` |
+| `ctx.ui` | 页面与布局 | `mount`、`unmount`、`set_visible`、`get_rect`、`set_offset` |
+| `ctx.ui` | 文本与外观 | `get/set_text`、`set_color`、`set_image` |
+| `ctx.ui` | 数值和选择 | `get/set_progress`、`get/set_slider`、`get/set_checked`、`get/set_radio` |
+| `ctx.ui` | 滚动、输入、下拉和弹窗 | `get/set_scroll`、`get/set_input_text`、`get/set_dropdown_index`、`set_dropdown_options`、`set_modal_open` |
+| `ctx.input` | 键盘与鼠标 | `key_down`、`key_pressed`、`key_released`、`mouse_pos`、`mouse_delta`、`mouse_down`、`mouse_pressed`、`wheel_delta` |
+| `ctx.input` | 触摸和 UI 捕获 | `touch_enabled`、`touches`、`ui_captured_pointer`、`ui_captured_keyboard` |
+| `ctx.game` | 会话 | `get_state`、`set_state`、`load_scene`、`log`、`stop_play` |
+
+- `find_entity` 按完全相同的名字查到第一个就返回，未命中时返回 0。`find_by_tag` 返回多个匹配。两者都会遍历相应查询结果。名字相同的对象可能选错，批量更新优先用 Rust 查询。
+- 脚本 `spawn_empty("目标")` 会自带名字、默认局部变换、可见性、空标签和属性，**没有网格**。当前方法表不提供任意组件插入、挂网格、换父级、复制子树或直接保存场景。可以在资源文件中预放网格并控制显隐，或在 Rust 中创建。
+- 给已有实体首次 `add_tag` 或 `set_prop` 会补组件。多数其他 setter 遇到无效 ID 或缺少目标组件会跳过。位置读取失败可能得到全零，缩放可能得到全一，不能靠这些值判断实体存活。
+- `set_camera(eye, look_at, fov_y)` 改视图主相机的 `Camera.pose`。只改变相机实体的 `LocalTransform` 不会自动更新这个独立字段。`get_camera` 读第一个视图的主相机。
+- 脚本的世界操作直接访问当前 ECS。挂卸 UI、切图和停止则进入 [DeferredGameplayCmd](../../../engine/runtime/gameplay/session.rs)。刚调用 `mount` 就在同一回调中找新控件，可能还找不到。显式挂载需要布局已加载。启动 UI 有独立的等待流程。
+
+### 按钮是怎样收到点击的
+
+[挂载器](../../../engine/runtime/ui/loader.rs)把布局节点变成带 `UiId`、`UiNode`、`UiVisible` 和 `UiComputedNode` 等组件的实体，再补按钮、文本、图片等组件，最后按定义顺序建立父子关系。同一布局能挂到不同实体，每个实例分别维护控件索引。卸载某个实例会使该实例的控件实体失效，其他实例仍可使用。
+
+[布局](../../../engine/runtime/ui/layout.rs)用 Taffy 计算尺寸、位置和裁剪。[UiStack](../../../engine/runtime/ui/stack.rs)综合全局层级、兄弟层级和树顺序，由后向前排列绘制项。[交互](../../../engine/runtime/ui/interaction.rs)反过来从最上层命中，处理模态遮挡、展开菜单、拖动与焦点。[绘制提取](../../../engine/runtime/ui/extract.rs)将背景、图片、控件与字形转换成绘制项，最终由 [UiRenderFeature](../../../engine/runtime/render/features/ui.rs) 叠到输出上。
+
+事件种类有 `click`、`value_changed`、`toggled`、`selection_changed`、`text_changed`、`submitted`、`modal_closed`。按钮点击通常在有效松开时发出。脚本收的是本次交互返回的事件。另一份 `UiEventQueue` 会追加副本，读取它的自定义消费者要按约定 `drain()`，不要再把同一事件发送给脚本。
+
+移动角色前先看 `!ctx.input.ui_captured_keyboard()`，操作视角前先看 `!ctx.input.ui_captured_pointer()`。这些标记告诉你 UI 是否正在用输入，底层键鼠查询仍可返回真实按键。触点和 `get_rect` 都使用逻辑像素，后者对缺失或不可见节点返回空数组。具体触控实例见[大学书房漫游](../../../examples/college-office/scripts/roam.rhai)。
+
+## 7. 用 Rust 操作 ECS
+
+以下两个例子可在依赖 `falx-runtime` 的 Rust 代码中使用。自定义派生宏的例子还需要当前 crate 能解析 `bevy_ecs`。`falx-runtime` 已有这个依赖，在本工作区另建 crate 时可以使用 `bevy_ecs.workspace = true`。`use` 是导入类型，`&` 表示只读借用，`&mut` 表示可写借用，`?` 把错误返回给调用者。
+
+### 实体和组件的增删改查
+
+```rust
+fn basic_ops() -> falx_runtime::foundation::Result<()> {
+    use falx_runtime::ecs::{EcsWorld, EcsWorldExt, Entity, With};
+    use falx_runtime::scene::{Name, Visibility};
+    let mut ecs = EcsWorld::new();
+    let e = ecs.spawn(Name("Lamp".into())).id();
+    ecs.try_insert_component(e, Visibility(true))?;
+    let mut q = ecs.query_filtered::<(Entity, &Name), With<Visibility>>();
+    assert_eq!(q.iter(&ecs).count(), 1);
+    if let Some(mut v) = ecs.get_mut::<Visibility>(e) {
+        v.0 = false;
+    }
+    assert!(!ecs.get::<Visibility>(e).unwrap().0);
+    assert!(ecs.try_remove_component::<Visibility>(e));
+    assert!(ecs.contains_entity(e));
+    assert!(ecs.despawn(e));
+    assert!(!ecs.contains_entity(e));
+    Ok(())
+}
+```
+
+`.id()` 取出实体编号，`.0` 访问只有一个数据字段的包装类型。示例中的 `unwrap` 只用于刚刚确认过的条件，业务里遇到可能被删除的实体，应使用 `if let Some(...)` 或返回错误。这个例子没有场景视图，不会画出灯。
+
+| 任务 | Rust 接口与语义 |
+| --- | --- |
+| 创建 | `spawn_empty()` 在 Bevy 层只建空实体。`spawn((A, B))` 一次放入一组组件，称为 Bundle。同构批量可用 `spawn_batch` |
+| 判断、读取 | `contains_entity`、`get_entity`、`get::<T>`。外部传入的编号优先走可失败的接口 |
+| 添加或替换 | `try_insert_component(e, bundle)?`，同类型会覆盖。`get_mut::<T>` 只改已有组件 |
+| 移除、销毁 | `try_remove_component::<T>(e)` 返回之前是否存在。`despawn(e)` 删除整个实体，默认父子关系会连同后代删除 |
+| 选取 | `query::<(Entity, &Name, Option<&Light>)>()` 允许灯光缺失。`query_filtered` 配合 `With`、`Without`、`Or` 约束组合。`With<Visibility>` 只检查有没有组件，不看组件的布尔值 |
+| 监控变化 | `Added<T>`、`Changed<T>`、`Ref<T>`、`RemovedComponents<T>`。新增也会满足 Changed。系统的比较区间和 Falx 渲染同步的比较区间可以不同 |
+| 世界级数据 | `insert_resource`、`init_resource`、`get_resource`、`get_resource_mut`、`remove_resource`。系统参数可写成 `Res<T>`、`ResMut<T>` |
+| 组织执行 | `world.systems.add_systems(...)` 注册，`.chain()` 或 `.before()`、`.after()` 声明顺序。系统内用 `Commands` 排队增删，等延迟命令应用后再依赖结果 |
+
+不要一边遍历同一世界的查询结果，一边对世界随意增删组件。可先收集要处理的编号，结束借用后统一操作，或者在系统中排队。[动画更新](../../../engine/runtime/scene/animation.rs#L8)就是先收集播放器，再改目标。对同一组件发起重叠的读写查询时，要用明确互斥的过滤条件，或分步借用。
+
+### 给带速度的对象加一个移动系统
+
+```rust
+use falx_runtime::{
+    ecs::{Component, Query, Res, Resource},
+    foundation::{Transform, WorldId},
+    scene::{AssetStore, LocalTransform, World, WorldTransform},
+};
+
+#[derive(Component)]
+struct SpeedX(f32);
+
+#[derive(Resource)]
+struct StepSeconds(f32);
+
+fn move_x(dt: Res<StepSeconds>, mut q: Query<(&SpeedX, &mut LocalTransform)>) {
+    for (speed, mut local) in &mut q {
+        let dx = speed.0 * dt.0;
+        if dx != 0.0 {
+            local.0.translation[0] += dx;
+        }
+    }
+}
+
+fn run_example() {
+    let assets = AssetStore::default();
+    let mut world = World::new(WorldId(1));
+    let e = world.ecs.spawn((LocalTransform(Transform::default()), SpeedX(3.0))).id();
+    world.ecs.insert_resource(StepSeconds(0.5));
+    world.systems.add_systems(move_x);
+    world.update(&assets, 0.5);
+    let x = world.ecs.get::<WorldTransform>(e).unwrap().model.w_axis.x;
+    assert_eq!(x, 1.5);
+}
+```
+
+`SpeedX` 只属于会动的实体。`StepSeconds` 为这个世界的所有运动实体共享。`move_x` 只拿到同时具备速度和局部变换的对象。调用 `run_example()` 后，3 × 0.5 = 1.5，断言读到的是层级传播后的世界坐标。要在画面里看到它，可以给现有网格实体加 `SpeedX`。
+
+`StepSeconds` 是这个例子自定义的资源。`World::update(store, dt)` 会把 `dt` 交给节点动画，**不会自动填充自定义系统的时间资源**。接入真实循环时要在调度前刷新时间，暂停时归零或设运行条件。系统按世界实例安装一次，切图后在新世界重新安装。
+
+### 三种“稍后处理”要分清
+
+- [Bevy Commands](../../../engine/runtime/ecs/bevy_ecs/src/system/commands/mod.rs#L40)用于系统里的结构修改。排队后不会立刻改变当前查询。
+- [Bevy Messages](../../../engine/runtime/ecs/bevy_ecs/src/message/messages.rs#L17)是带读者游标的消息缓冲。自行接入时要初始化 `Messages<T>` 并安排每帧一次更新。库另有观察者、事件触发和组件生命周期钩子。Falx 没有装配完整 Bevy App 的自动维护流程。
+- Falx 的 UI 事件和 `DeferredGameplayCmd` 由自己的帧循环传递。写脚本时不需要创建 Bevy 消息读者。
+
+## 8. 数据在内存里怎样组织
+
+从 [ecs.rs](../../../engine/runtime/ecs/ecs.rs) 可以看到，Falx 把本地 `bevy_ecs` 的常用类型重新导出，另加 `WorldInstanceId` 与 `EcsWorldExt`。根 [Cargo.toml](../../../Cargo.toml) 和 [运行时依赖](../../../engine/runtime/Cargo.toml)选择 0.20.1、关闭默认特性、启用 `std`。这里没有引入完整 Bevy 应用、窗口或渲染框架。旧 [ecs_deprecated](../../../engine/runtime/ecs_deprecated/ecs.rs) 仍由 [lib.rs](../../../engine/runtime/lib.rs) 公开，保留单测，主场景使用新实现。
+
+### 从 Entity 找到具体数据
+
+1. **登记类型。** 世界内给组件类型分配 `ComponentId`。把若干组件一次插入时，Bundle 描述这组类型。实体带有索引和代数，世界维护它当前在哪个原型、表和行。
+2. **按组合分组。** [Archetype](../../../engine/runtime/ecs/bevy_ecs/src/archetype.rs) 表示精确相同的一组组件类型。小球、地板和信标可以属于同一组，灯光属于另一组。给球加一个新类型 `SpeedX`，它就转入另一组。只改已有位置的数值不改变分组。
+3. **按列存值。** [Table](../../../engine/runtime/ecs/bevy_ecs/src/storage/table/mod.rs) 是默认存储。同一张表里，一列存一类组件，同行对应同一实体。遍历位置时可连续读同一列。如果增删了表存储组件，可能需要搬行、填洞和更新位置记录。行号不稳定。
+4. **可选稀疏存储。** [SparseSet](../../../engine/runtime/ecs/bevy_ecs/src/storage/sparse_set.rs) 通过稀疏索引定位紧凑数据，适合某些频繁增删的组件。只差稀疏组件的原型可以共用一张表。引擎自定义组件沿用默认表存储。Bevy 内部有稀疏集合，与归档的整套旧 ECS 是两件事。
+5. **查询匹配。** [QueryState](../../../engine/runtime/ecs/bevy_ecs/src/query/state.rs#L79) 记录匹配的表和原型。复用它可以省去反复构造查询状态的工作。`With` 等结构条件能排除整组实体，检查字段值或变化 Tick 通常还要看每个候选。查询顺序不应当作游戏逻辑的固定顺序。
+
+写自定义组件时要注意，当前版本的 `Component` 要求 `Send + Sync + 'static`。通俗地说，组件要能安全地在线程间传递和共享，不能借用一个即将离开作用域的临时对象。通常用自有的 `String`、数值、集合或有效的资产句柄存数据。把每帧都要变化的生命值存成 `Health(f32)` 的字段，可避免为了变更一次数值反复拆装组件。
+
+相同的道理也适用于资源。[该版本的 Resource](../../../engine/runtime/ecs/bevy_ecs/src/resource.rs#L86) 由专用实体和类型索引支持，从业务角度仍按每个世界一份使用。统计游戏对象时，按 `MeshRenderer`、`UiNode` 或自己的业务标记查询会比数 ECS 内部全部实体更准确。
+
+### 为什么有调度器还要读 Application
+
+[Schedule](../../../engine/runtime/ecs/bevy_ecs/src/schedule/schedule.rs#L441) 支持组合系统、排序和延迟命令。Falx 在 [World::update](../../../engine/runtime/scene/scene.rs) 留出调用点。仓库主路径里，输入、UI、实体脚本、动画、层级传播和提取都由 Rust 函数显式调用。要改帧顺序，优先读这两个入口。
+
+[默认执行器](../../../engine/runtime/ecs/bevy_ecs/src/schedule/executor/mod.rs#L46)在未开启 `multi_threaded` 时使用单线程。这个结论只针对 ECS 调度器。资源流送、渲染任务和图形后端有各自的并发机制。这里也没有开启 Bevy 的反射或通用序列化能力，场景能保存哪些字段由 Falx 的资源格式决定。
+
+## 9. 编辑、试玩、切图与排错
+
+[编辑态 World](../../../engine/editor/project/project.rs)持有当前场景的可编辑组件。左侧层级树可拖动排序、换父节点或点击眼睛切换可见性。右侧查看和修改变换及已挂载组件。保存时逐实体生成文档，运行时缓存、选择和预览状态不写入源文件。参见[组件注册和持久化](gameplay-and-ui.md#编辑态-world-与持久化)。
+
+[编辑器服务](../../../engine/editor/service/editor_service.rs)支持新增、重命名、复制子树、级联删除、换父节点、修改变换、撤销与重做。复制时会分配新的源 ID、改子树内部引用、取消复制相机的主相机标记。结构性修改通常经 [sync_main_preview](../../../engine/editor/web/editor_web.rs) 重新生成预览。普通变换拖动可用 [update_transform](../../../engine/runtime/application/application.rs) 在现有世界更新，保留实体身份和动画状态。相机有专门的编辑路径。
+
+[进入 Play](../../../engine/runtime/application/application.rs) 会在指定槽位加载新世界，编辑器使用独立的 `WORLD_PLAY`。停止时调用已启动宿主的 `on_stop`，删除播放世界和对应渲染场景，恢复主场景。Play 内的移动、生成和属性修改不会自动回写场景文件。
+
+[切图](../../../engine/runtime/application/application.rs)会等目标场景就绪，停止旧宿主，重建同槽位世界、输入和 UI，重新绑定脚本。新脚本就绪后调用 `on_start`。`ctx.game.set_state` 的状态在这次会话中跨图保留，停止 Play 后不再保留。需要跨进程存档时还要自己设计持久化。
+
+| 现象 | 先检查什么 |
+| --- | --- |
+| 实体存在但画面没有 | 有无网格、可用资产、可见性、有效视图、合适的相机与渲染层。`World::new` 自身不会补视图 |
+| 位置改了又跳回去 | 有没有动画或后续系统覆盖同一字段。换父节点后有没有让子树重算 |
+| 按下移动键时输入框也在打字 | 是否读取键盘捕获标记。按住用 `key_down`，一次触发用 `key_pressed` |
+| 同样的界面 ID 操作错对象 | 检查脚本实例绑定的是哪个 `UiDocument` 实体，以及控件是否仍在该实例中 |
+| 删除后出现 `Camera entity missing` | 视图仍持有被删相机。删除其祖先也会触发。先调整相机名单和主相机，再销毁 |
+| 删除过的对象还能从某处查到 | ECS 销毁、源 ID 映射、渲染矩阵缓存分开维护。确认实体仍然存活，别把索引命中当作存活证明 |
+| 游戏停住，编辑器仍能响应 | 查 [PlayStatus](../../../engine/runtime/gameplay/session.rs)、`fault_message()` 和日志。脚本编译或运行错误会进入 Faulted，默认单次回调预算为 [200,000 次 VM 操作](../../../engine/runtime/gameplay/rhai_host.rs#L8) |
+| 新加的组件保存后消失 | 核对场景 TOML、Cooked 结构与编解码、实例化和编辑器写回。仅派生 `Component` 不会接入这些步骤 |
+
+## 10. 推荐阅读顺序与小练习
+
+1. 从 [Arena 的小球和灯光](../../../examples/gameplay-ui-demo/assets/scenes/arena.scene.toml)到 [控制器脚本](../../../examples/gameplay-ui-demo/scripts/arena_mode.rhai)，先找出哪两行代码每帧改了小球和信标。
+2. 在 [api.rs](../../../engine/runtime/gameplay/api.rs) 追踪 `find_entity`、`world_set_position`，回到 [scene.rs](../../../engine/runtime/scene/scene.rs) 查看实际数据类型。
+3. 连着读 [帧循环](../../../engine/runtime/application/application.rs)、[动画](../../../engine/runtime/scene/animation.rs)、[层级](../../../engine/runtime/scene/hierarchy.rs)和[同步](../../../engine/runtime/render/sync.rs#L94)。猜一猜静止场景只改灯的强度会发出哪些变化，再看[分桶单测](../../../engine/runtime/application/application.rs)。
+4. 想给一群敌人加血量，先试 `set_prop` 保存单个对象的数值，再考虑写 `Health` 组件和批量查询。要跨图保存的是玩家分数时，用 `GameInstance`。要改血条时，用 `ctx.ui.set_progress` 传入 0 到 1 的比例。
+5. 需要进一步读引擎时，先看[架构总览](architecture.md)、[Gameplay 与 UI](gameplay-and-ui.md)、[资源加载](asset-loading.md)，最后按问题进入 Bevy 的具体模块。
+
+从仓库根目录可以运行以下聚焦测试。第一项检查变更与移除，第二项检查层级和动画，第三项验证渲染同步，后两项覆盖真实脚本和编辑器试玩隔离。
+
+```powershell
+cargo test --locked -p falx-runtime --lib ecs::tests
+cargo test --locked -p falx-runtime --lib hierarchy_propagates
+cargo test --locked -p falx-runtime --lib two_bucket_sync
+cargo test --locked -p falx-build --test college_roam
+cargo test --locked -p falx-editor --lib editor_startup_scene_gameplay_edit_and_world_play_isolation
+```

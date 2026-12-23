@@ -83,9 +83,9 @@ flowchart LR
 
 ## VFS 路由、`.fpak` v3 与三端统一异步流式加载
 
-`engine/runtime/filesystem/vfs.rs` 提供统一前缀路由 `VfsRouter`，配合 `engine/runtime/fileloader/` 中的挂载与流式加载组件打通三种运行模式：
+`engine/runtime/filesystem/filesystem.rs` 提供统一前缀路由 `VfsRouter`，配合 `engine/runtime/fileloader/` 中的挂载与流式加载组件打通三种运行模式：
 
-- **单文件无损 zstd `.fcook` 与 `.fpak` v3 容器**：`COOKER_VERSION = 4` 起，磁盘缓存（`.falx/cache/<platform>/<uid>.fcook`）与 `.fpak` v3 条目统一只保存**单份无损 zstd 压缩文件**（16 字节 Falx 自有封装头 `FLXZ0001` + `u64 LE` 原长度 + RFC 8878 zstd level 3 帧，无冗余 `.gz` 伴生文件，且兼容旧未压缩与裸 zstd 载荷）；`CookedAsset::decode_auto` 通过纯 Rust `ruzstd` 在全平台透明解压。`engine/runtime/fileloader/mount.rs` 定义小端二进制 `.fpak` v3 容器（魔数 `FLXPACK1`，版本 `3`，目标标识 `1=Web / 2=DX12 / 3=Android / 4=PC Vulkan`），同时包含 Package Path -> `AssetUid` 表与 `AssetUid` -> 偏移/长度/类型/依赖表；`MultiMountLoader` 与 `CacheDirectoryMount<F>` 共同实现 `CookedAssetSource`。 [VFS 路由](../../../engine/runtime/filesystem/vfs.rs) · [多包与缓存目录挂载](../../../engine/runtime/fileloader/mount.rs) · [Cooked 资产格式](../../../engine/runtime/fileloader/cooked.rs)
+- **单文件无损 zstd `.fcook` 与 `.fpak` v3 容器**：`COOKER_VERSION = 4` 起，磁盘缓存（`.falx/cache/<platform>/<uid>.fcook`）与 `.fpak` v3 条目统一只保存**单份无损 zstd 压缩文件**（16 字节 Falx 自有封装头 `FLXZ0001` + `u64 LE` 原长度 + RFC 8878 zstd level 3 帧，无冗余 `.gz` 伴生文件，且兼容旧未压缩与裸 zstd 载荷）；`CookedAsset::decode_auto` 通过纯 Rust `ruzstd` 在全平台透明解压。`engine/runtime/fileloader/mount.rs` 定义小端二进制 `.fpak` v3 容器（魔数 `FLXPACK1`，版本 `3`，目标标识 `1=Web / 2=DX12 / 3=Android / 4=PC Vulkan`），同时包含 Package Path -> `AssetUid` 表与 `AssetUid` -> 偏移/长度/类型/依赖表；`MultiMountLoader` 与 `CacheDirectoryMount<F>` 共同实现 `CookedAssetSource`。 [VFS 路由](../../../engine/runtime/filesystem/filesystem.rs) · [多包与缓存目录挂载](../../../engine/runtime/fileloader/mount.rs) · [Cooked 资产格式](../../../engine/runtime/fileloader/cooked.rs)
 - **统一异步流式加载器与低内存直传**：`engine/runtime/fileloader/streamer.rs` 提供 `AsyncAssetStreamer<P: LoadPolicy>`（默认 `LoadAllAsyncPolicy`），采用依赖驱动队列与 `generation` 世代号管理。服务端 `StaticServer` 支持 64 并发 HTTP/1.1 Keep-Alive 与磁盘命中零分配流式直出，全部 `.fcook` 与 `/api/*` 强制 `Cache-Control: no-store`（编辑器与完整包不使用前端持久缓存）。Web 编辑器与 Web 播放器在启动期并行拉取运行时、Shader、引导清单并预热 4~6 个 `zstd-worker.js` 后台 Worker，通过 Transferable `ArrayBuffer` 零拷贝并行解压；解压后的 `FLXTEX01` 经 `TextureAssetRef` 借用解析直传 WebGPU，并由 `release_cpu_textures_after_upload` 在上传后立即释放 CPU 像素（同时在 `AssetStore` 保留版本号供 `GpuResourceCache` 命中），将大型场景的 Wasm 线性内存峰值控制在 ~150 MiB。 [异步流式加载器](../../../engine/runtime/fileloader/streamer.rs) · [HTTP Keep-Alive 服务端](../../../engine/runtime/platform/http_server.rs) · [共享 Zstd Worker 池](../../../engine/launchers/web/host/zstd-pool.js)
 - **工程和发布包的加载路径**：
   1. **纯 Web 单工程编辑器**：`falx-cli editor --project <dir>`（开发热更）与 `falx-cli serve --project <dir>`（生产，默认 `--host 0.0.0.0 --port 8810`，支持 `--read-only`）由后端 `ProjectServer` 挂载单工程 `LazyCookVfs`，支持跨机器按 `Host` 同源访问；前端仅拉取轻量 `/api/project/bootstrap`（纯文本 TOML/JSON 与 `AssetRegistry`，零二进制）后通过 `/.falx/cache/web/<uid>.fcook` 异步流式加载并渐进渲染。
@@ -130,7 +130,7 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 
 `engine/runtime/ecs/ecs.rs` 封装内联最小化 `bevy_ecs 0.20.1` 提供组件存储、层次关系（`ChildOf`/`Children`）、系统资源与变更追踪；旧手写 `SparseSet` 实现完整归档于 `engine/runtime/ecs_deprecated/ecs.rs` 供后续清理前兼容测试。
 
-`World` 采用纯组件化实体模型（`Name`、`LocalTransform`、`WorldTransform`、`ChildOf`/`Children`、`Visibility`、`MeshRenderer`、`Light`、`Camera`、`Environment`、`TransformAnimator`，以及 Play 模式下同世界共存的 ECS-UI 与 `GameplayTag`/`GameplayProps` 组件），每帧依次运行 TRS 节点动画与层级矩阵传播，随后向 `RenderScene` 提取严格的**两类增量桶**：
+`World` 采用纯组件化实体模型（`Name`、`LocalTransform`、`WorldTransform`、`ChildOf`/`Children`、`Visibility`、`MeshRenderer`、`Light`、`Camera`、`Environment`、`TransformAnimator`，以及 Play 模式下同世界共存的 ECS-UI 与 `GameplayTags`/`GameplayProps` 组件），每帧依次运行 TRS 节点动画、已注册的 `Schedule` 系统和层级矩阵传播，再向 `RenderScene` 提取两类增量。详细例子见 [ECS 入门与实现指南](ecs.md)。
 
 1. **`Transform` 桶**：仅同步 `WorldTransform` 发生变化的实体矩阵（高频路径，覆盖动画与层级拖动）。
 2. **`RenderState` 桶**：粗粒度同步渲染组件增删、可见性、材质槽绑定、光源与环境参数变化。

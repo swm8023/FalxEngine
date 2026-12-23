@@ -2,6 +2,8 @@
 
 # FalxEngine 引擎知识
 
+第一次读场景代码，可先看 [ECS 入门与实现指南](ecs.md)。它从示例里的小球和按钮出发，串起实体、帧更新、脚本和渲染同步。
+
 FalxEngine 是使用 Rust 实现的跨平台 3D 引擎框架，浏览器承载四区编辑器工作台与 WebGPU 游戏，桌面端与移动端由薄启动器装配同一 `falx-runtime` 运行时。
 
 当前框架已完整支持目录式工程与双标识（UID + Package Path）资产管线、基于磁盘 `WorkspaceStore`/`DiskCooker` 的按平台 BC/ASTC 懒 Cook 缓存（零 `.falx/manifest.json`、零 HTTP 原图暴露、`.meta` 平台默认与显式覆写分离）、统一 `VfsRouter` 与三端异步流式加载（纯 Web 单工程编辑器服务端、独立 `falx-web-server` Web 发布包、以及 Native/Android 后台 `AssetIO` 线程加载多 `.fpak` v3）、内联最小化 `bevy_ecs 0.20.1` 与双桶增量同步、间接句柄热更新、Bevy 风格游戏内 ECS-UI 与可挂载的 Rhai 脚本组件、双编辑器原地 Play Mode（PIE）、延迟/前向 PBR 与项目级后处理，以及 WebGPU、Windows DX12、Windows PC Vulkan 和 Android ARM64 Vulkan APK 四端一致导出与验证（统一 `boot.json` 入口场景启动与多地图切换）。
