@@ -14,6 +14,7 @@ const requiredFiles = {
     "zstd-pool.js",
     "engine.js",
     "file-system.js",
+    "cloud-cache.js",
     "texture-check.wgsl",
     "compute-check.wgsl",
     "boot.json",
@@ -33,8 +34,12 @@ export function crc32(bytes) {
   for (const byte of bytes) value = (value >>> 8) ^ crcTable[(value ^ byte) & 255];
   return (value ^ 0xffffffff) >>> 0;
 }
-export function validateExport(bytes, target) {
+export function validateExport(bytes, target, cloud = false) {
   const expected = new Set(requiredFiles[target]);
+  if (cloud) {
+    expected.delete("paks.json");
+    expected.delete("shaders.fshader");
+  }
   assert.ok(expected.size, "unknown export target");
   assert.ok(bytes.length >= 22, "ZIP footer missing");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -45,7 +50,7 @@ export function validateExport(bytes, target) {
   assert.equal(view.getUint16(end + 20, true), 0, "ZIP comment");
   const count = view.getUint16(end + 10, true);
   assert.equal(view.getUint16(end + 8, true), count);
-  assert.ok(count >= expected.size + 1, "bundle is missing files or .fpak");
+  assert.ok(count >= expected.size + (cloud ? 0 : 1), "bundle is missing files");
   const directorySize = view.getUint32(end + 12, true);
   const directoryOffset = view.getUint32(end + 16, true);
   assert.equal(directoryOffset + directorySize, end, "ZIP directory bounds");
@@ -87,6 +92,14 @@ export function validateExport(bytes, target) {
   }
   assert.equal(position, end, "ZIP central directory size");
   for (const name of expected) assert.ok(entries.has(name), "missing ZIP path: " + name);
+  if (cloud) {
+    assert.ok(![...entries.keys()].some(name => /\.fpak$/.test(name)));
+    const ticket = JSON.parse(new TextDecoder().decode(entries.get("boot.json")));
+    assert.equal(ticket.target, target);
+    assert.equal(ticket.key.length, 32);
+    assert.ok(!("entry_scene" in ticket));
+    return entries;
+  }
   const pakList = JSON.parse(new TextDecoder().decode(entries.get("paks.json")));
   assert.ok(Array.isArray(pakList) && pakList.length >= 1, "paks.json must list at least one .fpak");
   const expectedTargetId = { web: 1, dx12: 2, vulkan: 4 }[target];
@@ -105,8 +118,8 @@ export function validateExport(bytes, target) {
   }
   return entries;
 }
-export async function extractExport(archive, directory, target) {
-  const entries = validateExport(await readFile(archive), target);
+export async function extractExport(archive, directory, target, cloud = false) {
+  const entries = validateExport(await readFile(archive), target, cloud);
   for (const [name, bytes] of entries) {
     const path = join(directory, name);
     await mkdir(dirname(path), { recursive: true });

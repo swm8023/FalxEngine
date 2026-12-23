@@ -209,14 +209,16 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
   }
 });
 
-test("Web Export of gameplay-ui-demo emits unified boot.json, launches entry_scene in Play mode, renders UI, and transitions to Arena", { timeout: 240000 }, async () => {
+// Switching between embedded and remote Gameplay can trigger a full release link.
+const exportTimeout = 20 * 60_000;
+test("Web Export of gameplay-ui-demo emits unified boot.json, launches entry_scene in Play mode, renders UI, and transitions to Arena", { timeout: exportTimeout + 120_000 }, async () => {
   await mkdir("build/verification", { recursive: true });
   const root = await mkdtemp("build/verification/gameplay-ui-export-");
   const cli = buildCli();
   const zipPath = resolve(root, "gameplay-ui-web.zip");
   execFileSync(cli, ["export", "--platform", "web", "--project", "examples/gameplay-ui-demo", "--output", zipPath], {
     stdio: "inherit",
-    timeout: 180000,
+    timeout: exportTimeout,
     windowsHide: true,
   });
 

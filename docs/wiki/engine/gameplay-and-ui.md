@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 迁入最小化 `bevy_ecs`（保留 `ecs_deprecated` 归档）、Bevy 风格屏幕空间 ECS-UI 系统、UE 风格集中式 Rhai `GameMode` 与持久化 `GameInstance`、四端统一 `boot.json` 与多地图切换流，以及双编辑器原地 Play Mode（PIE）的架构与约束。
+> 摘要：本页记录 FalxEngine 迁入最小化 `bevy_ecs`（保留 `ecs_deprecated` 归档）、Bevy 风格屏幕空间 ECS-UI 系统、UE 风格集中式 Rhai `GameMode` 与持久化 `GameInstance`、独立玩法模块与四端多地图切换，以及双编辑器原地 Play Mode（PIE）的架构与约束。
 
 # Gameplay、ECS-UI 与 Editor Play Mode
 
@@ -29,7 +29,7 @@ ECS-UI 全部组件作为普通 `bevy_ecs` 组件直接挂在活动 `World` 中�
 
 ## 集中式 Rhai `GameMode` 与 Play 帧循环
 
-- **纯 UE 风格集中控制**：不提供挂在单个场景实体上的脚本组件。每个场景通过 `[gameplay]` 绑定一个集中式 `GameMode` 脚本（`scripts/**/*.rhai`）与可选 `initial_ui`，并由实现 [GameplayHost](../../../engine/runtime/gameplay/session.rs) trait 的宿主驱动（内置 [RhaiGameModeHost](../../../engine/runtime/gameplay/rhai_host.rs)，基于 `rhai 1.27.0`）。
+- **纯 UE 风格集中控制**：不提供挂在单个场景实体上的脚本组件。每个场景通过 `[gameplay]` 绑定一个集中式 `GameMode` 脚本（`scripts/**/*.rhai`）与可选 `initial_ui`，并由实现 [GameplayHost](../../../engine/runtime/gameplay/session.rs) trait 的宿主驱动（[RhaiGameplayHost](../../../engine/runtime/gameplay/rhai_host.rs)）。
 - **跨地图持久化 `GameInstance`**：`PlaySession` 在多次 `game.load_scene(...)` 切换之间持久保存 `GameInstance` 键值状态与地图路由表，重建新地图 `World`（分配全新 `WorldInstanceId`）并按序执行旧 `on_stop` → 新场景与初始 UI 加载 → 新 `on_start`。
 - **五阶段 Play 帧循环**（[application.rs](../../../engine/runtime/application/application.rs)）：
   1. `Input`：采集归一化 `InputEvent` 并更新 `InputState`。
@@ -71,6 +71,8 @@ cargo run --locked --release -p falx-cli -- export --platform android --project 
 
 ## 四端统一 `boot.json` 与双编辑器 PIE
 
-- **统一导出与启动清单**：`falx-cli export` 面向 Web、Windows DX12、Windows PC Vulkan 与 Android ARM64 Vulkan APK 默认将多场景、脚本、UI 和字体的依赖打入完整包，兼容旧启动清单和 `paks.json`。选择[云包](asset-loading.md#完整包和云包)时只随包携带程序、平台 Shader 和启动文件。清单 `boot.json` 内保留入口场景、默认玩法、UI、字体与地图映射。云包对每个场景应用导出时的光照路径及后处理设置，切图时继续使用同一服务器和本地缓存。四端启动器（[browser.rs](../../../engine/runtime/application/browser.rs)、[native_launcher.rs](../../../engine/launchers/native/native_launcher.rs)、[android_launcher.rs](../../../engine/launchers/android/android_launcher.rs)）均从 `boot.json` 的 `entry_scene` 直接进入 Play Mode，转发输入、渲染 `frame.ui_passes`，并在运行时按需异步流式加载 `load_scene` 目标场景。
+- **完整包和编辑器** 静态链接 [falx-gameplay](../../../engine/gameplay/lib.rs)，由同一套脚本绑定处理启动、逐帧更新、UI 事件、停止与销毁。完整包从本地 `boot.json` 进入 Play，兼容旧包和 `paks.json`。
+- **[云包](asset-loading.md#完整包和云包)** 的入口、光照设置、默认玩法、UI、字体和地图映射来自签名清单。Windows 双后端读取 DLL，Android 内部分发读取 SO，Web 读取独立 WASM 和匹配的绑定代码。宿主先检查清单签名与对象摘要，再加载模块并校验接口版本。Rhai 解释器和脚本实例由模块管理，项目脚本与 UI 资源随场景按需加载。
+- **[宿主边界](../../../engine/runtime/gameplay/bridge.rs)** 使用[带版本的调用接口](../../../engine/gameplay/abi.rs)传递实例句柄、值和回调。引擎保有世界、输入、UI 和 `GameInstance`，模块通过[宿主方法](../../../engine/runtime/gameplay/api.rs)访问它们。一次运行只使用选定清单内的内容，`load_scene` 不切换版本。重新构建后新启动器会话才会读取新版本。断网时只能进入已经缓存了全部必要依赖的地图。
 - **双编辑器原地 Play Mode（PIE）**：浏览器 WebGPU 编辑器与 Windows 原生编辑器共享 [editor_web.rs](../../../engine/editor/web/editor_web.rs) 的 `editor_play_start` / `editor_play_pause` / `editor_play_stop` / `editor_play_state` / `editor_push_input` / `editor_set_scene_gameplay` 与前端 [ViewportStage.tsx](../../../engine/editor/ui/src/panels/ViewportStage.tsx) / [SceneToolbar.tsx](../../../engine/editor/ui/src/panels/SceneToolbar.tsx)。进入 Play 时热重载最新磁盘 `scripts/`（`GET /api/project/scripts`）并在独立 `WORLD_PLAY`（`WorldId(4)`）实例化活动场景；运行期间隐藏 Gizmo 与漫游导航、锁定 Hierarchy 与 Inspector 为只读并将脚本日志与异常转发至控制台；按 `Shift+Esc`（或未被 UI 捕获时的 `Esc`）或点击 Stop 即销毁 `WORLD_PLAY`、无损恢复 `WORLD_MAIN`、编辑相机与完整 Undo/Redo 栈。
 - **完整多地图示例**：[examples/gameplay-ui-demo/](../../../examples/gameplay-ui-demo) 提供 `title` 与 `arena` 双场景、全部主流 ECS-UI 控件、九宫格面板与 Rhai `GameMode` 剧本，可通过 `engine/tools/gameplay-ui.test.mjs` 验证编辑器 PIE、控件交互、热脚本异常恢复与独立发布包运行。
