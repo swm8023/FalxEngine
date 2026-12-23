@@ -17,6 +17,7 @@ wgpu-backend = ["dep:wgpu", "dep:windows", "dep:wasm-bindgen-futures", "web-sys/
 pc-vulkan = ["wgpu-backend", "wgpu/vulkan"]
 
 [dependencies]
+falx-component-macros = { path = "../macros/component" }
 bevy_ecs = { workspace = true, default-features = false, features = ["std"] }
 cosmic-text.workspace = true
 falx-rg-macros = { path = "../macros/render-graph" }

@@ -1,3 +1,4 @@
+extern crate self as falx_runtime;
 #[path = "application/application.rs"]
 pub mod application;
 #[path = "ecs/ecs.rs"]

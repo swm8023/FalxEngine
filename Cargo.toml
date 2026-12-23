@@ -14,7 +14,7 @@ exclude = [
   "engine/runtime/ecs/bevy_utils",
 ]
 members = [
-  "engine/macros/render-graph",
+  "engine/macros/render-graph", "engine/macros/component",
   "engine/runtime",
   "engine/gameplay",
   "engine/launchers/editor-win", "engine/launchers/web", "engine/launchers/web-server", "engine/launchers/native", "engine/launchers/android",
