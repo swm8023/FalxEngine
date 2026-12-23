@@ -313,7 +313,7 @@ export function orbitControls(canvas, engine, commit = () => {}) {
     try { const pose = engine.camera(); reset(pose.eye, pose.lookAt); } catch {}
   }
   canvas.addEventListener("pointerdown", event => {
-    if (engine.exports.engine_has_game_mode?.() || engine.exports.engine_ui_captured_pointer?.()) return;
+    if (engine.exports.engine_has_scripts?.() || engine.exports.engine_ui_captured_pointer?.()) return;
     if (event.button !== 0 && event.button !== 2) return;
     syncCamera();
     drag = [event.clientX, event.clientY];
@@ -331,7 +331,7 @@ export function orbitControls(canvas, engine, commit = () => {}) {
   canvas.addEventListener("contextmenu", event => event.preventDefault());
   let wheelTimer;
   canvas.addEventListener("wheel", event => {
-    if (engine.exports.engine_has_game_mode?.() || engine.exports.engine_ui_captured_pointer?.()) return;
+    if (engine.exports.engine_has_scripts?.() || engine.exports.engine_ui_captured_pointer?.()) return;
     event.preventDefault();
     syncCamera();
     distance = Math.max(0.3, Math.min(300, distance * Math.exp(event.deltaY * 0.001)));

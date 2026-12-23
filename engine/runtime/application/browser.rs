@@ -522,19 +522,11 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
     ));
     let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy { max_in_flight: 10 });
     streamer.enqueue(entry_scene_uid, Some(ResourceKind::Scene));
-    if let Some(uid) = boot.default_game_mode {
-        streamer.enqueue(uid, Some(ResourceKind::Script));
-    }
-    if let Some(uid) = boot.default_ui {
-        streamer.enqueue(uid, Some(ResourceKind::UiLayout));
-    }
     if let Some(uid) = boot.default_font {
         streamer.enqueue(uid, Some(ResourceKind::Font));
     }
     let play_config = PlayConfig {
         world_id: WorldId(1),
-        default_game_mode: boot.default_game_mode,
-        default_ui: boot.default_ui,
         default_font: boot.default_font,
         scenes: boot.scenes,
         ui_layouts: boot.ui_layouts,
@@ -613,11 +605,11 @@ pub fn ui_captured_keyboard() -> bool {
     })
 }
 
-pub fn has_game_mode() -> bool {
+pub fn has_scripts() -> bool {
     with(|s| {
         s.app
             .play_session()
-            .is_some_and(crate::gameplay::PlaySession::has_game_mode)
+            .is_some_and(crate::gameplay::PlaySession::has_scripts)
     })
 }
 
@@ -642,7 +634,7 @@ pub fn play_state_json() -> Vec<u8> {
                 "status": status,
                 "fault": fault,
                 "active_scene": session.active_scene_uid.map(|u| u.to_canonical()),
-                "has_game_mode": session.has_game_mode(),
+                "has_scripts": session.has_scripts(),
                 "ui_captured_pointer": ui_ptr,
                 "ui_captured_keyboard": ui_kb,
                 "stop_requested": session.stop_requested(),
@@ -655,7 +647,7 @@ pub fn play_state_json() -> Vec<u8> {
                 "status": "editing",
                 "fault": null,
                 "active_scene": null,
-                "has_game_mode": false,
+                "has_scripts": false,
                 "ui_captured_pointer": false,
                 "ui_captured_keyboard": false,
                 "stop_requested": false,
@@ -1002,8 +994,8 @@ macro_rules! export_browser_runtime {
             browser::ui_captured_keyboard()
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
-        pub fn engine_has_game_mode() -> bool {
-            browser::has_game_mode()
+        pub fn engine_has_scripts() -> bool {
+            browser::has_scripts()
         }
         #[wasm_bindgen::prelude::wasm_bindgen]
         pub fn engine_play_state() -> i32 {

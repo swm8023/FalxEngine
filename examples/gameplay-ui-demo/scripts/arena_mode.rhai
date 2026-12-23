@@ -1,3 +1,4 @@
+// @property ui component(UiDocument)
 // Arena Scene GameMode script (reads persisted GameInstance state across map switch)
 let orbit_t = 0.0;
 

@@ -41,7 +41,7 @@ pub fn build_ui_stack(world: &mut EcsWorld) -> UiStack {
             roots.push(e);
         }
     }
-    roots.sort_by_key(|e| e.to_bits());
+    roots.sort_by_key(|&e|super::root_order(world,e));
 
     // Partition subtrees into global stacking contexts keyed by `(global_z, insertion_seq)`.
     let mut contexts: BTreeMap<i32, Vec<Vec<Entity>>> = BTreeMap::new();

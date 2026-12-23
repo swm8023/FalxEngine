@@ -1,3 +1,4 @@
+// @property ui component(UiDocument)
 // Title Scene GameMode script (centralized UE-style Rhai gameplay controller)
 let spin_angle = 0.3;
 let pulse_timer = 0.0;

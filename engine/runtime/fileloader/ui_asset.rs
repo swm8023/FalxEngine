@@ -1,5 +1,5 @@
 //! Cooked data models for declarative UI layouts (`.ui.toml`), Rhai scripts (`.rhai`),
-//! fonts (`.ttf`/`.otf`), scene gameplay overrides, and unified four-platform `boot.json`.
+//! fonts (`.ttf`/`.otf`), and unified four-platform `boot.json`.
 
 use super::uid::AssetUid;
 use crate::foundation::{
@@ -15,26 +15,12 @@ pub const UI_LAYOUT_MAGIC: &[u8; 8] = b"FLXUIL01";
 pub const SCRIPT_MAGIC: &[u8; 8] = b"FLXSCR01";
 pub const FONT_MAGIC: &[u8; 8] = b"FLXFNT01";
 pub const UI_ASSET_FORMAT_VERSION: u32 = 2;
-pub const SCRIPT_ASSET_FORMAT_VERSION: u32 = 1;
+pub const SCRIPT_ASSET_FORMAT_VERSION: u32 = 2;
 pub const FONT_ASSET_FORMAT_VERSION: u32 = 1;
-pub const BOOT_MANIFEST_VERSION: u32 = 1;
+pub const BOOT_MANIFEST_VERSION: u32 = 2;
 pub const MAX_UI_NODES: usize = 8192;
 pub const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SceneGameplayData {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_mode: Option<AssetUid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_ui: Option<AssetUid>,
-}
-
-impl SceneGameplayData {
-    pub fn is_empty(&self) -> bool {
-        self.game_mode.is_none() && self.initial_ui.is_none()
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -644,6 +630,7 @@ pub struct ScriptAsset {
 
 impl ScriptAsset {
     pub fn validate(&self) -> Result<()> {
+        crate::gameplay::properties::schema(&self.source)?;
         ensure(
             self.source.len() <= MAX_SCRIPT_BYTES,
             "script exceeds size limit",
@@ -759,10 +746,6 @@ pub struct BootManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow_map_size: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_game_mode: Option<AssetUid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_ui: Option<AssetUid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_font: Option<AssetUid>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scenes: BTreeMap<String, AssetUid>,
@@ -792,6 +775,7 @@ impl BootManifest {
             !manifest.entry_scene.is_nil(),
             "boot.json entry_scene cannot be nil",
         )?;
+        ensure(manifest.version==BOOT_MANIFEST_VERSION,"unsupported boot.json version")?;
         if let Some(cloud) = &manifest.cloud {
             ensure(manifest.paks.is_empty(), "cloud boot cannot mount local paks")?;
             cloud.post_process.validate()?;
@@ -934,8 +918,6 @@ mod tests {
             shaders: "shaders.fshader".into(),
             lighting_path: Some(LightingPath::Deferred),
             shadow_map_size: Some(2048),
-            default_game_mode: None,
-            default_ui: None,
             default_font: Some(font_uid),
             scenes,
             ui_layouts: BTreeMap::new(),

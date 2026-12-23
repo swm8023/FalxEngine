@@ -1,3 +1,6 @@
+// @property camera component(Camera)
+// @property tour_ui component(UiDocument)
+// @property move_speed float = 1.65
 // Slot 1 follows the scene camera. The other shots are from cameras.json
 // (porcelain, bindings, lamplight, windowGlass, hearth), in world units and radians.
 let shots = [];
@@ -74,7 +77,7 @@ fn on_update(ctx, dt) {
     let side = 0.0;
     let ahead = 0.0;
     let rise = 0.0;
-    let speed = 1.65;
+    let speed = ctx.properties.move_speed;
     if keyboard {
         side = axis(input, "D", "A");
         ahead = axis(input, "W", "S");

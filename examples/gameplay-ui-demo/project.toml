@@ -1,5 +1,3 @@
 name = "Falx Gameplay & UI Demo"
 engine_version = "0.2"
 entry_scene = "a1000001-0000-4000-8000-000000000001"
-default_game_mode = "a1000005-0000-4000-8000-000000000001"
-default_ui = "a1000002-0000-4000-8000-000000000001"

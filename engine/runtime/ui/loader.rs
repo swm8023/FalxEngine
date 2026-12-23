@@ -23,6 +23,7 @@ pub fn mount_ui_layout(
     let nodes=layout.projected_nodes()?;
     unmount_ui_layout(world, page_uid);
 
+    let order=world.get_resource::<UiIdIndex>().map_or(0,|idx|idx.next_order);
     let mut id_to_entity: HashMap<&str, Entity> = HashMap::with_capacity(layout.nodes.len());
     let mut root_entities = Vec::new();
     let mut spawned_ids: Vec<(String, Entity)> = Vec::with_capacity(layout.nodes.len());
@@ -42,7 +43,7 @@ pub fn mount_ui_layout(
         }
 
         let mut ec = world.spawn((
-            UiId(def.id.clone()),
+            super::UiInstance(page_uid,order,spawned_ids.len() as u32),UiId(def.id.clone()),
             UiVisible(def.visible),
             node,
             UiZIndex(def.z_index),
@@ -320,9 +321,8 @@ pub fn mount_ui_layout(
         world.insert_resource(UiIdIndex::default());
     }
     let mut index = world.resource_mut::<UiIdIndex>();
-    for (id, entity) in spawned_ids {
-        index.by_id.insert(id, entity);
-    }
+    index.next_order=order+1;
+    index.by_page.insert(page_uid,spawned_ids.into_iter().collect());
     index.pages.insert(page_uid, root_entities.clone());
 
     Ok(root_entities)
@@ -356,21 +356,17 @@ pub fn unmount_ui_layout(world: &mut EcsWorld, page_uid: AssetUid) -> usize {
         }
     }
 
-    let mut ids_to_remove = Vec::with_capacity(all_entities.len());
-    for &entity in &all_entities {
-        if let Some(uid) = world.get::<UiId>(entity) {
-            ids_to_remove.push((uid.0.clone(), entity));
-        }
+    let removed:std::collections::HashSet<_>=all_entities.iter().copied().collect();
+    world.resource_mut::<UiIdIndex>().by_page.remove(&page_uid);
+    if let Some(mut queue)=world.get_resource_mut::<super::UiEventQueue>(){
+       queue.events.retain(|ev|!removed.contains(&ev.entity()));
     }
-
-    if let Some(mut index) = world.get_resource_mut::<UiIdIndex>() {
-        for (id, entity) in ids_to_remove {
-            if index.by_id.get(&id) == Some(&entity) {
-                index.by_id.remove(&id);
-            }
-        }
+    if let Some(mut focus)=world.get_resource_mut::<super::UiFocus>(){
+       let focus=&mut *focus;
+       for value in [&mut focus.focused_text_input,&mut focus.active_slider,&mut focus.active_scroll,&mut focus.pressed_entity]{
+          if value.is_some_and(|e|removed.contains(&e)){*value=None;}
+       }
     }
-
     let removed_count = all_entities.len();
     for root in roots {
         if world.entities().contains(root) {
@@ -390,7 +386,7 @@ pub fn clear_all_ui(world: &mut EcsWorld) {
         unmount_ui_layout(world, uid);
     }
     if let Some(mut index) = world.get_resource_mut::<UiIdIndex>() {
-        index.by_id.clear();
+        index.by_page.clear();
         index.pages.clear();
     }
 }

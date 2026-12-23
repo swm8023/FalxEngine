@@ -235,20 +235,12 @@ mod windows_player {
 
         let mut extra_roots = Vec::new();
         let (play_config, lighting_path, shadow_map_size) = if let Some(b) = boot {
-            if let Some(u) = b.default_game_mode {
-                extra_roots.push(u);
-            }
-            if let Some(u) = b.default_ui {
-                extra_roots.push(u);
-            }
             if let Some(u) = b.default_font {
                 extra_roots.push(u);
             }
             (
                 PlayConfig {
                     world_id: WorldId(1),
-                    default_game_mode: b.default_game_mode,
-                    default_ui: b.default_ui,
                     default_font: b.default_font,
                     scenes: b.scenes,
                     ui_layouts: b.ui_layouts,

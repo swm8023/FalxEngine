@@ -402,7 +402,7 @@ impl Application {
             ensure_ui_resources(&mut world.ecs);
             if let Some(session) = self.play_session.as_mut() {
                 session.bind_scene(Some(next_uid), &next_scene);
-                session.mount_initial_ui_if_ready(world, &self.assets);
+                session.reconcile_ui(world, &self.assets);
             }
         }
 
@@ -467,7 +467,7 @@ impl Application {
 
                     // Stage 2: Mount initial UI + pre-layout + UI HitTest / Widget State Machines
                     ensure_ui_resources(&mut w.ecs);
-                    session.mount_initial_ui_if_ready(w, &self.assets);
+                    session.reconcile_ui(w, &self.assets);
                     update_ui_layout(&mut w.ecs, Some(&self.assets), vp_size, effective_dpi);
                     let ui_events = if session.is_running() {
                         process_ui_interaction(&mut w.ecs, dt)
@@ -475,7 +475,7 @@ impl Application {
                         Vec::new()
                     };
 
-                    // Stage 3: GameMode Rhai / Rust hooks + deferred UI commands
+                    // Stage 3: Entity Rhai / Rust hooks + deferred UI commands
                     if session.is_running() {
                         session.step_gameplay(w, &self.assets, &ui_events, dt);
                     }

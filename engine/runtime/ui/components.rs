@@ -531,7 +531,7 @@ impl Default for UiModal {
     }
 }
 
-/// Typed UI events emitted by interactive widgets and consumed by `GameMode::on_ui_event`.
+/// Typed UI events emitted by interactive widgets and consumed by `on_ui_event`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiEvent {
     Click {
@@ -570,16 +570,35 @@ pub enum UiEvent {
     },
 }
 
+impl UiEvent{
+ pub fn entity(&self)->Entity{
+  match self{
+   Self::Click{entity,..}|Self::ValueChanged{entity,..}|Self::Toggled{entity,..}|Self::SelectionChanged{entity,..}|Self::TextChanged{entity,..}|Self::Submitted{entity,..}|Self::ModalClosed{entity,..}=>*entity
+  }
+ }
+}
+#[derive(Component,Clone,Copy,Debug,PartialEq,Eq)]
+pub struct UiInstance(pub AssetUid,pub u64,pub u32);
+pub(crate) fn root_order(w:&crate::ecs::EcsWorld,e:Entity)->(u64,u32,u64){
+ (w.get::<UiInstance>(e).map_or(0,|i|i.1),w.get::<crate::ecs::fields::Hierarchy>(e).map_or(0,|h|h.order),e.to_bits())
+}
+
 /// Resource indexing `UiId` strings and mounted `.ui.toml` page root entities.
 #[derive(Resource, Clone, Debug, Default)]
 pub struct UiIdIndex {
-    pub by_id: HashMap<String, Entity>,
+    pub by_page:HashMap<AssetUid,HashMap<String,Entity>>,
+    pub next_order:u64,
     pub pages: HashMap<AssetUid, Vec<Entity>>,
 }
 
 impl UiIdIndex {
     pub fn get(&self, id: &str) -> Option<Entity> {
-        self.by_id.get(id).copied()
+        let mut all=self.by_page.values().filter_map(|m|m.get(id).copied());
+        let first=all.next()?;
+        all.next().is_none().then_some(first)
+    }
+    pub fn lookup(&self, page:Option<AssetUid>,id:&str)->Option<Entity>{
+        match page{Some(p)=>self.by_page.get(&p)?.get(id).copied(),None=>self.get(id)}
     }
 }
 

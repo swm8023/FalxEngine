@@ -380,8 +380,6 @@ pub fn build_boot_manifest(
         shaders: "shaders.fshader".to_owned(),
         lighting_path: Some(settings.lighting_path),
         shadow_map_size: Some(settings.shadow_map_size),
-        default_game_mode: manifest.default_game_mode,
-        default_ui: manifest.default_ui,
         default_font: manifest.default_font,
         scenes,
         ui_layouts,
@@ -481,8 +479,6 @@ mod tests {
             entry_scene: title_uid,
             editor_startup_scene: Some(arena_uid),
             default_environment: None,
-            default_game_mode: Some(script_uid),
-            default_ui: Some(ui_uid),
             default_font: Some(font_uid),
         };
         files.insert("project.toml".into(), manifest.to_toml_bytes().unwrap());
@@ -560,8 +556,6 @@ mod tests {
             let boot = BootManifest::parse_json(&boot_bytes).unwrap();
             assert_eq!(boot.platform, target.name());
             assert_eq!(boot.entry_scene, title_uid);
-            assert_eq!(boot.default_game_mode, Some(script_uid));
-            assert_eq!(boot.default_ui, Some(ui_uid));
             assert_eq!(boot.default_font, Some(font_uid));
             assert_eq!(boot.resolve_scene("title"), Some(title_uid));
             assert_eq!(boot.resolve_scene("arena"), Some(arena_uid));

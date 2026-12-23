@@ -24,10 +24,6 @@ pub struct ProjectManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_environment: Option<AssetUid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_game_mode: Option<AssetUid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_ui: Option<AssetUid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_font: Option<AssetUid>,
 }
 
@@ -45,8 +41,6 @@ impl ProjectManifest {
         for uid in [
             self.editor_startup_scene,
             self.default_environment,
-            self.default_game_mode,
-            self.default_ui,
             self.default_font,
         ]
         .into_iter()
@@ -616,7 +610,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.effective_editor_startup_scene(), s1);
-        assert!(legacy.default_game_mode.is_none());
 
         let full = ProjectManifest {
             name: "Demo".into(),
@@ -624,8 +617,6 @@ mod tests {
             entry_scene: s1,
             editor_startup_scene: Some(s2),
             default_environment: None,
-            default_game_mode: Some(gm),
-            default_ui: Some(ui),
             default_font: Some(font),
         };
         let reparsed = ProjectManifest::parse(&full.to_toml_bytes().unwrap()).unwrap();
