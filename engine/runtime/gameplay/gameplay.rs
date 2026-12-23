@@ -1,6 +1,13 @@
 //! Centralized UE-style `GameMode` Gameplay subsystem powered by sandboxed Rhai scripting
 //! and an extensible Rust `GameplayHost` trait.
 
+#[macro_use]
+#[allow(dead_code)]
+#[path = "../../gameplay/abi.rs"]
+mod abi;
+pub(crate) use abi::ABI;
+mod api;
+pub mod bridge;
 pub mod components;
 pub mod rhai_host;
 pub mod session;
