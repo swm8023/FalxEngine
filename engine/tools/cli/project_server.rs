@@ -181,6 +181,9 @@ impl ProjectServer {
     }
 
     pub fn route(&self, req: HttpRequest) -> RouteResult {
+        if req.path.starts_with("/cloud/") {
+            return falx_runtime::fileloader::release::route(&self.project_root.join(".falx/deploy"), &req);
+        }
         // 1. Unified VFS Cooked Cache Route: GET/HEAD /.falx/cache/<platform>/<uid>.fcook
         if let Some(rest) = req.path.strip_prefix("/.falx/cache/") {
             return self.handle_cooked_route(&req, rest);
