@@ -213,8 +213,8 @@ impl UiSurface {
                 root_ui_entities.push(entity);
             }
         }
-        // Keep root order stable by Entity bits when no explicit parent ordering exists.
-        root_ui_entities.sort_by_key(|e| e.to_bits());
+        // Mount order, then authored sibling order.
+        root_ui_entities.sort_by_key(|&e|super::root_order(world,e));
 
         let root_child_nodes: Vec<NodeId> = root_ui_entities
             .iter()

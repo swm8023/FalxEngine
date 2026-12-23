@@ -387,7 +387,7 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
         }
 
         if let Some(rb) = world.get::<UiRadioButton>(entity).cloned() {
-            let is_selected = is_radio_selected(world, &rb.group, &rb.value);
+            let is_selected = is_radio_selected(world, entity,&rb.group, &rb.value);
             let has_label = world
                 .get::<UiText>(entity)
                 .is_some_and(|t| !t.content.is_empty());
@@ -888,9 +888,9 @@ fn resolve_pad(v: crate::fileloader::cooked::UiVal, basis: f32) -> f32 {
     }
 }
 
-fn is_radio_selected(world: &EcsWorld, group_name: &str, value: &str) -> bool {
+fn is_radio_selected(world: &EcsWorld, entity:Entity,group_name: &str, value: &str) -> bool {
     if let Some(idx) = world.get_resource::<UiIdIndex>()
-        && let Some(group_e) = idx.get(group_name)
+        && let Some(group_e) = idx.lookup(world.get::<super::UiInstance>(entity).map(|i|i.0),group_name)
         && let Some(group) = world.get::<UiRadioGroup>(group_e)
     {
         return group.selected == value;

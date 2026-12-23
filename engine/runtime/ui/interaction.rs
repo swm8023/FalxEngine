@@ -709,9 +709,10 @@ fn select_radio_option(
     value: &str,
 ) -> Option<(Entity, String, usize, bool)> {
     // 1. Resolve RadioGroup entity by `UiId(group_name)` first, else walk ancestors.
+    let page=world.get::<super::UiInstance>(button_entity).map(|i|i.0);
     let mut group_entity = world
         .get_resource::<UiIdIndex>()
-        .and_then(|idx| idx.get(group_name))
+        .and_then(|idx| idx.lookup(page,group_name))
         .filter(|&e| world.get::<UiRadioGroup>(e).is_some());
 
     if group_entity.is_none() {
@@ -729,9 +730,9 @@ fn select_radio_option(
     // Compute deterministic index of this option among all buttons in the same group.
     let mut group_values: Vec<String> = Vec::new();
     {
-        let mut q = world.query::<&UiRadioButton>();
-        for rb in q.iter(world) {
-            if rb.group == group_name {
+        let mut q = world.query::<(&UiRadioButton,Option<&super::UiInstance>)>();
+        for (rb,inst) in q.iter(world) {
+            if inst.map(|i|i.0)==page && rb.group == group_name {
                 group_values.push(rb.value.clone());
             }
         }

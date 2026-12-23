@@ -1,7 +1,7 @@
 use super::shader::ShaderLibrary;
 use super::uid::{AssetUid, ResourceKind};
 pub use super::ui_asset::{
-    BootManifest, FONT_MAGIC, FontAsset, SCRIPT_MAGIC, SceneGameplayData, ScriptAsset,
+    BootManifest, FONT_MAGIC, FontAsset, SCRIPT_MAGIC, ScriptAsset,
     UI_LAYOUT_MAGIC, UiAlignItems, UiBorderDef, UiDisplay, UiFlexDirection, UiFlexWrap,
     UiImageDef, UiImageScaleMode, UiJustifyContent, UiLayoutAsset, UiNodeDef, UiOutlineDef,
     UiOverflowAxis, UiPositionType, UiRectDef, UiStyleDef, UiTextAlign, UiTextDef, UiVal,

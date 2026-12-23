@@ -1,4 +1,4 @@
-//! Centralized UE-style `GameMode` Gameplay subsystem powered by sandboxed Rhai scripting
+//! Entity gameplay instances powered by sandboxed Rhai scripting
 //! and an extensible Rust `GameplayHost` trait.
 
 #[macro_use]
@@ -10,6 +10,7 @@ pub(crate) use abi::ABI;
 mod api;
 pub mod bridge;
 pub mod components;
+pub mod properties;
 pub mod rhai_host;
 pub mod session;
 
@@ -41,7 +42,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn make_basic_scene(name: &str, game_mode: Option<AssetUid>, initial_ui: Option<AssetUid>) -> SceneAsset {
+    fn make_basic_scene(name: &str, script_uid: Option<AssetUid>, layout_uid: Option<AssetUid>) -> SceneAsset {
         let mut scene=SceneAsset {
             name: name.into(),
             entities: vec![
@@ -79,8 +80,8 @@ mod tests {
             ..Default::default()
         };
         use crate::ecs::fields::*;
-        if let Some(asset)=initial_ui{scene.entities[0].put(UiDocument{asset});}
-        if let Some(script)=game_mode{scene.entities[0].put(Scripts{bindings:vec![Binding{script,key:1,enabled:true,overrides:Default::default()}]});}
+        if let Some(asset)=layout_uid{scene.entities[0].put(UiDocument{asset});}
+        if let Some(script)=script_uid{scene.entities[0].put(Scripts{bindings:vec![Binding{script,key:1,enabled:true,overrides:Default::default()}]});}
         scene
     }
 
@@ -625,7 +626,7 @@ mod tests {
             Some(&GameplayValue::Bool(true))
         );
 
-        // Frame 2: arena GameMode executes on_start and reads preserved GameInstance state.
+        // Frame 2: arena script executes on_start and reads preserved GameInstance state.
         let f2 = app.frame(0.016).unwrap();
         assert_eq!(f1.pbr_passes.len(), 1);
         assert_eq!(f2.pbr_passes.len(), 1);
@@ -738,4 +739,51 @@ mod tests {
         app.stop_play_session(None);
         assert_eq!(counter.load(Ordering::SeqCst), 111);
     }
+
+    #[test]
+    fn repeated_scripts_and_layouts_keep_local_state(){
+        use crate::ecs::fields::{Binding,Scripts,UiDocument};
+        use crate::ui::{UiId,UiEvent};
+        let mut app=Application::default();
+        let uid=AssetUid::deterministic("test","repeat");
+        let ui=AssetUid::deterministic("test","widgets");
+        app.assets.upsert_ui_layout(ui,Arc::new(make_widget_ui()));
+        app.assets.upsert_script(uid,Arc::new(ScriptAsset{name:"repeat".into(),source:r#"
+// @property instance string = "default"
+let n=0;
+fn on_start(ctx){ctx.log("start "+ctx.properties.instance);}
+fn on_update(ctx,dt){n+=1;ctx.log(ctx.properties.instance+"="+n);}
+fn on_ui_event(ctx,ev){if ev.id=="start_btn"{ctx.log("clicked "+ctx.properties.instance);}}
+fn on_stop(ctx){ctx.log("stop "+ctx.properties.instance);}
+"#.into()}));
+        let mut scene=make_basic_scene("Repeat",None,None);
+        for (i,row) in scene.entities.iter_mut().enumerate(){
+            row.put(UiDocument{asset:ui});
+            row.put(Scripts{bindings:(1..=if i==0{2}else{1}).map(|key|Binding{key,script:uid,enabled:true,
+                overrides:BTreeMap::from([("instance".into(),serde_json::json!(format!("{i}-{key}")))])}).collect()});
+        }
+        app.start_play_session(PlayConfig::default(),None,&scene,800,600).unwrap();
+        app.game(0.01).unwrap();
+        let mut session=app.play_session_mut().unwrap().drain_logs();
+        for name in ["0-1","0-2","1-1"] {assert!(session.contains(&format!("{name}=1")),"{session:?}");}
+        let w=app.worlds.get_mut(&WorldId(1)).unwrap();
+        let mut buttons=w.ecs.query::<(crate::ecs::Entity,&UiId)>().iter(&w.ecs).filter(|(_,id)|id.0=="start_btn").map(|(e,_)|e).collect::<Vec<_>>();
+        assert_eq!(buttons.len(),2);
+        let target=buttons.pop().unwrap();
+        let first=w.source_id_to_entity[&1];
+        w.ecs.get_mut::<Scripts>(first).unwrap().bindings[1].enabled=false;
+        app.game(0.01).unwrap();
+        session=app.play_session_mut().unwrap().drain_logs();
+        assert_eq!(session.iter().filter(|x|*x=="stop 0-2").count(),1);
+        assert!(!session.contains(&"0-2=2".into()));
+        assert!(session.contains(&"1-1=2".into()));
+        let mut play=app.play_session.take().unwrap();
+        let w=app.worlds.get_mut(&WorldId(1)).unwrap();
+        play.step_gameplay(w,&app.assets,&[UiEvent::Click{id:"start_btn".into(),entity:target}],0.);
+        assert_eq!(play.drain_logs().iter().filter(|l|l.starts_with("clicked")).count(),1);
+        w.ecs.entity_mut(first).remove::<UiDocument>();
+        play.reconcile_ui(w,&app.assets);
+        assert_eq!(w.ecs.query::<&UiId>().iter(&w.ecs).filter(|id|id.0=="start_btn").count(),1);
+    }
+
 }

@@ -1162,8 +1162,6 @@ mod tests {
                     entry_scene: scene_uid,
                     editor_startup_scene: None,
                     default_environment: None,
-                    default_game_mode: None,
-                    default_ui: None,
                     default_font: None,
                 }
                 .to_toml_bytes()
@@ -1739,8 +1737,6 @@ mod tests {
                     entry_scene: scene_uid,
                     editor_startup_scene: None,
                     default_environment: Some(env_uid),
-                    default_game_mode: None,
-                    default_ui: None,
                     default_font: None,
                 }
                 .to_toml_bytes()

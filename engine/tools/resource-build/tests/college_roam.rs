@@ -1,4 +1,4 @@
-//! Exercise the shipped GameMode and HUD without requiring the locally imported art.
+//! Exercise the shipped script and HUD without requiring the locally imported art.
 use falx_build::{
     meta::AssetMeta,
     project::{SceneToml, UiLayoutToml},

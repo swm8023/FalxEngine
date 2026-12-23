@@ -934,8 +934,6 @@ mod tests {
             entry_scene: title_scene_uid,
             editor_startup_scene: Some(arena_scene_uid),
             default_environment: None,
-            default_game_mode: Some(script_uid),
-            default_ui: Some(ui_uid),
             default_font: Some(font_uid),
         };
         assert_eq!(manifest.effective_editor_startup_scene(), arena_scene_uid);
