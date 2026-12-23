@@ -7,29 +7,10 @@ use falx_runtime::{
 };
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
-use std::{fs, net::Ipv4Addr, path::PathBuf, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
 
 pub fn origin(value: &str) -> Result<String, String> {
-    let value = value.trim().strip_prefix("http://").unwrap_or(value.trim());
-    let (host, port) = value.split_once(':').unwrap_or((value, "8810"));
-    let port = port
-        .parse::<u16>()
-        .ok()
-        .filter(|x| *x != 0)
-        .ok_or("端口无效")?;
-    let ip = if host == "localhost" {
-        Ipv4Addr::LOCALHOST
-    } else {
-        host.parse::<Ipv4Addr>()
-            .map_err(|_| "请输入内部 IPv4 地址或 localhost")?
-    };
-    if !(ip.is_loopback()
-        || ip.is_private()
-        || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])))
-    {
-        return Err("仅支持回环、内网和内部 VPN 地址".into());
-    }
-    Ok(format!("http://{ip}:{port}"))
+    falx_runtime::fileloader::cloud::parse_origin(value).map(|addr| format!("http://{addr}"))
 }
 
 #[derive(Deserialize, Serialize, Clone)]

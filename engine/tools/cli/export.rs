@@ -152,8 +152,17 @@ fn add_files(zip: &mut ZipWriter<Cursor<Vec<u8>>>, root: &Path, directory: &Path
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Cargo tracks option_env! values as build inputs, including switching back to a full package.
+pub fn bind_player(cmd: &mut std::process::Command, binding: Option<&str>) {
+    cmd.env_remove("FALX_CLOUD");
+    if let Some(value) = binding {
+        cmd.env("FALX_CLOUD", value);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportOptions {
+    pub cloud: Option<(std::net::SocketAddrV4, String)>,
     pub profiler: bool,
     pub profiler_port: Option<u16>,
 }
@@ -181,14 +190,24 @@ pub fn bundle_from_store_with_options(
     }
     let player = staging.directory.join("player");
     fs::create_dir(&player)?;
-    let (paks, library) =
-        project_assets::build_paks_from_store(root, store, manifest, settings, registry, target)?;
+    let project_assets::ExportAssets {
+        paks,
+        library,
+        boot_json,
+        binding,
+    } = project_assets::export_assets(
+        root, store, manifest, settings, registry, target, opts.cloud,
+    )?;
     let prof_features: &[&str] = if opts.profiler { &["profiler"] } else { &[] };
     match target {
         Target::Web => {
             web_build::player_with_profiler(root, &player, opts.profiler)?;
-            let server_bin =
-                web_build::host_binary_with_features(root, "falx-web-server", prof_features)?;
+            let server_bin = web_build::host_binary_with_features(
+                root,
+                "falx-web-server",
+                prof_features,
+                binding.as_deref(),
+            )?;
             let out_bin = if cfg!(windows) {
                 "FalxWebServer.exe"
             } else {
@@ -237,6 +256,7 @@ pub fn bundle_from_store_with_options(
                 "x86_64-pc-windows-msvc",
                 Some(natives),
                 prof_features,
+                binding.as_deref(),
             )?;
             fs::copy(path.join("falx-native.exe"), player.join("FalxGame.exe"))?;
             if opts.profiler {
@@ -256,14 +276,13 @@ pub fn bundle_from_store_with_options(
     for (pak_name, pak_bytes) in &paks {
         fs::write(player.join(pak_name), pak_bytes)?;
     }
-    fs::write(
-        player.join("boot.json"),
-        project_assets::boot_manifest_json(target, manifest, settings, registry, &paks)?,
-    )?;
-    fs::write(
-        player.join("paks.json"),
-        project_assets::paks_manifest_json(&paks),
-    )?;
+    fs::write(player.join("boot.json"), boot_json)?;
+    if binding.is_none() {
+        fs::write(
+            player.join("paks.json"),
+            project_assets::paks_manifest_json(&paks),
+        )?;
+    }
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     add_files(&mut zip, &player, &player)?;
     Ok(zip.finish()?.into_inner())

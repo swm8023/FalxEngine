@@ -1393,9 +1393,19 @@ impl ProjectServer {
                 }
             }
         }
-        if !body.is_empty()
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(body)
-        {
+        if !body.is_empty() {
+            let Ok(serde_json::Value::Object(val)) = serde_json::from_slice(body) else {
+                return HttpResponse::text(400, "invalid export options");
+            };
+            if let Some(server) = val.get("cloudServer") {
+                let addr = match falx_runtime::fileloader::cloud::parse_origin(
+                    server.as_str().unwrap_or(""),
+                ) {
+                    Ok(addr) => addr,
+                    Err(err) => return HttpResponse::text(400, err),
+                };
+                opts.cloud = Some((addr, crate::native_project::project_id(&self.project_root)));
+            }
             if let Some(p) = val.get("profiler").and_then(|v| v.as_bool()) {
                 opts.profiler = p;
             }

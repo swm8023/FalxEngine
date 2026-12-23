@@ -140,13 +140,26 @@ fn discover_paks(dir: &Path) -> Result<Vec<String>> {
 /// Read-only VFS slice router mounting packed `.fpak` v3 containers and serving
 /// `/.falx/cache/web/<uid>.fcook` transparently via exact offset/length byte slices.
 pub struct PakSliceVfs {
+    cloud: Option<(falx_runtime::fileloader::cloud::BoundServer, Vec<u8>)>,
     entries: HashMap<AssetUid, (PathBuf, PakV3EntryMeta, String)>,
 }
 
 impl PakSliceVfs {
     pub fn open(dir: &Path) -> Result<Self> {
         let canonical = dir.canonicalize()?;
-        let pak_names = discover_paks(&canonical)?;
+        let path = canonical.join("boot.json");
+        let raw = path.is_file().then(|| fs::read(&path)).transpose()?;
+        let (_, cloud) = falx_runtime::fileloader::cloud::BoundServer::open(
+            option_env!("FALX_CLOUD"),
+            raw.as_deref(),
+            "web",
+        )
+        .map_err(|e| e.0)?;
+        let pak_names = if cloud.is_some() {
+            Vec::new()
+        } else {
+            discover_paks(&canonical)?
+        };
         let mut entries = HashMap::new();
         for name in pak_names {
             let fs = LocalFileSystem::new(&canonical).map_err(|e| e.0)?;
@@ -158,7 +171,10 @@ impl PakSliceVfs {
                 entries.insert(uid, (pak_path.clone(), meta.clone(), etag));
             }
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            cloud: cloud.zip(raw),
+        })
     }
 
     pub fn entry_count(&self) -> usize {
@@ -166,6 +182,16 @@ impl PakSliceVfs {
     }
 
     pub fn route(&self, req: HttpRequest) -> RouteResult {
+        // Serve the exact manifest verified at start even if the directory changes.
+        if let Some((_, boot)) = &self.cloud
+            && req.path == "/boot.json"
+        {
+            return RouteResult::Handled(if matches!(req.method.as_str(), "GET" | "HEAD") {
+                HttpResponse::bytes(200, "application/json", boot.clone())
+            } else {
+                HttpResponse::text(405, "method not allowed")
+            });
+        }
         if let Some(rest) = req.path.strip_prefix("/.falx/cache/web/")
             && let Some(uid_str) = rest.strip_suffix(".fcook")
         {
@@ -178,6 +204,23 @@ impl PakSliceVfs {
             let Ok(uid) = AssetUid::parse(uid_str) else {
                 return RouteResult::Handled(HttpResponse::text(400, "invalid asset uid"));
             };
+            if let Some((server, _)) = &self.cloud {
+                // Reconstruct the path from a parsed UID. Never forward request headers,
+                // query parameters, credentials or arbitrary URLs to the project server.
+                if uid.is_nil() || uid_str != uid.to_canonical() {
+                    return RouteResult::Handled(HttpResponse::text(400, "invalid asset uid"));
+                }
+                let response = match server.fetch(uid) {
+                    Ok(data) => HttpResponse::bytes(200, "application/octet-stream", data.bytes)
+                        .with_header("ETag", format!("\"{}\"", hex_encode(&data.digest)))
+                        .with_header("Cache-Control", "no-store"),
+                    Err(err) => {
+                        eprintln!("cloud asset {uid} failed: {err}");
+                        HttpResponse::text(502, "could not load cloud asset")
+                    }
+                };
+                return RouteResult::Handled(response);
+            }
             let Some((pak_path, meta, etag)) = self.entries.get(&uid) else {
                 return RouteResult::Handled(HttpResponse::text(404, "cooked asset not found"));
             };
@@ -222,6 +265,11 @@ impl PakSliceVfs {
             || lower == "/paks.json"
             || lower.ends_with(".exe")
             || lower.starts_with("/.falx/")
+            || (self.cloud.is_some()
+                && (lower.starts_with("/api/")
+                    || lower.starts_with("/assets/")
+                    || lower.starts_with("/settings/")
+                    || lower == "/project.toml"))
         {
             return RouteResult::Handled(HttpResponse::text(403, "forbidden"));
         }
@@ -252,7 +300,7 @@ fn run() -> Result<()> {
     let opts = Options::parse(env::args_os().skip(1))?;
     if opts.help {
         println!(
-            "Falx Web Release Server\n\n  falx-web-server [--directory DIR] [--host 0.0.0.0] [--port 8810]\n\nMounts packed .fpak v3 containers and serves /.falx/cache/web/<uid>.fcook slices."
+            "Falx Web Release Server\n\n  falx-web-server [--directory DIR] [--host 0.0.0.0] [--port 8810]\n\nServes Web assets from local .fpak containers or the bound project server."
         );
         return Ok(());
     }
@@ -324,6 +372,38 @@ mod tests {
         uid::{PackagePath, ResourceKind},
     };
     use std::{net::TcpStream, thread, time::UNIX_EPOCH};
+
+    #[test]
+    fn only_web_uid_reads_can_reach_the_cloud_upstream() {
+        let vfs = PakSliceVfs {
+            entries: HashMap::new(),
+            cloud: None,
+        };
+        let uid = AssetUid::deterministic("test", "scene");
+        for (method, path, status) in [
+            ("POST", format!("/.falx/cache/web/{uid}.fcook"), 405),
+            ("GET", format!("/.falx/cache/android/{uid}.fcook"), 403),
+            (
+                "GET",
+                "/.falx/cache/web/http://localhost.fcook".to_owned(),
+                400,
+            ),
+            ("GET", "/.falx/cache/web/../other.fcook".to_owned(), 400),
+        ] {
+            let req = HttpRequest {
+                method: method.into(),
+                path: path.clone(),
+                target: path,
+                query: None,
+                headers: HashMap::new(),
+                body: vec![],
+            };
+            let RouteResult::Handled(res) = vfs.route(req) else {
+                panic!("escaped route")
+            };
+            assert_eq!(res.status, status);
+        }
+    }
 
     #[test]
     fn pak_slice_vfs_serves_fcook_by_uid_and_blocks_raw_pak() {

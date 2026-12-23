@@ -746,6 +746,7 @@ version = "0.1.0"
 dependencies = [
  "android-activity",
  "falx-runtime",
+ "jni",
  "pollster",
 ]
 
@@ -847,6 +848,7 @@ dependencies = [
  "serde",
  "serde_json",
  "taffy",
+ "ureq",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

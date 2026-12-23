@@ -13,7 +13,7 @@ pub enum NativeShaders<'a> {
     Spirv(&'a Path),
 }
 
-fn cargo_target_dir(root: &Path) -> PathBuf {
+pub(crate) fn cargo_target_dir(root: &Path) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -26,6 +26,7 @@ pub fn cargo_with_features(
     target: &str,
     shaders: Option<NativeShaders<'_>>,
     extra_features: &[&str],
+    binding: Option<&str>,
 ) -> Result<PathBuf> {
     let target_dir = cargo_target_dir(root);
     let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
@@ -42,6 +43,7 @@ pub fn cargo_with_features(
             "--target-dir",
         ])
         .arg(&target_dir);
+    crate::export::bind_player(&mut command, binding);
     let mut features: Vec<&str> = extra_features.to_vec();
     if let Some(shaders) = shaders {
         let mut flags = std::env::var_os("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
@@ -75,12 +77,14 @@ pub fn host_binary_with_features(
     root: &Path,
     package: &str,
     extra_features: &[&str],
+    binding: Option<&str>,
 ) -> Result<PathBuf> {
     let target_dir = cargo_target_dir(root);
     let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cmd.current_dir(root)
         .args(["build", "--locked", "--release", "-p", package, "--target-dir"])
         .arg(&target_dir);
+    crate::export::bind_player(&mut cmd, binding);
     if !extra_features.is_empty() {
         cmd.args(["--features", &extra_features.join(",")]);
     }
@@ -103,7 +107,7 @@ fn wasm_with_features(
     name: &str,
     extra_features: &[&str],
 ) -> Result<()> {
-    let built = cargo_with_features(root, package, WASM_TARGET, None, extra_features)?;
+    let built = cargo_with_features(root, package, WASM_TARGET, None, extra_features, None)?;
     let input = built.join(format!("{}.wasm", package.replace('-', "_")));
     wasm_bindgen_cli_support::Bindgen::new()
         .input_path(input)
@@ -129,7 +133,13 @@ fn copy(root: &Path, output: &Path, name: &str, from: &str) -> Result<()> {
 
 fn browser_host(root: &Path, output: &Path) -> Result<()> {
     wasm(root, output, "falx-zstd-decoder", "zstd-decoder")?;
-    for name in ["engine.js", "file-system.js", "zstd-worker.js", "zstd-pool.js"] {
+    for name in [
+        "engine.js",
+        "file-system.js",
+        "cloud-cache.js",
+        "zstd-worker.js",
+        "zstd-pool.js",
+    ] {
         copy(
             root,
             output,

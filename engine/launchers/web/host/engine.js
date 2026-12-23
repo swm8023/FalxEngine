@@ -246,7 +246,12 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
       const shaderBytes = await fs.readAll(shaderPath);
       input(shaderBytes);
       call(exports.engine_load_shaders ? "engine_load_shaders" : "editor_load_shaders");
-      mounts.set(1, fs);
+      if (boot.cloud) {
+        const { CloudFileSystem } = await import("./cloud-cache.js");
+        mounts.set(1, new CloudFileSystem(base, boot.cloud.namespace));
+      } else {
+        mounts.set(1, fs);
+      }
       input(bootBytes);
       call("engine_request_load", 1, 0);
     },

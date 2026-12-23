@@ -748,9 +748,20 @@ impl FontAsset {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudManifest {
+    pub project: String,
+    pub cooker: u32,
+    pub namespace: String,
+    pub post_process: crate::render::PostProcessSettings,
+}
+
 /// Unified four-platform release boot manifest (`boot.json`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BootManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudManifest>,
     #[serde(default = "default_boot_version")]
     pub version: u32,
     #[serde(default = "default_platform")]
@@ -796,6 +807,10 @@ impl BootManifest {
             !manifest.entry_scene.is_nil(),
             "boot.json entry_scene cannot be nil",
         )?;
+        if let Some(cloud) = &manifest.cloud {
+            ensure(manifest.paks.is_empty(), "cloud boot cannot mount local paks")?;
+            cloud.post_process.validate()?;
+        }
         Ok(manifest)
     }
 
@@ -927,6 +942,7 @@ mod tests {
         scenes.insert("/assets/scenes/title".into(), s1);
         scenes.insert("/assets/scenes/arena".into(), s2);
         let boot = BootManifest {
+            cloud: None,
             version: BOOT_MANIFEST_VERSION,
             platform: "dx12".into(),
             entry_scene: s1,

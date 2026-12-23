@@ -51,6 +51,7 @@ struct Options {
     output: Option<PathBuf>,
     profiler: bool,
     profiler_port: Option<u16>,
+    cloud_server: Option<std::net::SocketAddrV4>,
     help: bool,
 }
 
@@ -104,6 +105,7 @@ impl Options {
             output: None,
             profiler: false,
             profiler_port: None,
+            cloud_server: None,
             help: false,
         };
         while let Some(argument) = args.next() {
@@ -166,6 +168,20 @@ impl Options {
                 }
                 Some("--output") if matches!(action, Action::Export | Action::Pack) => {
                     result.output = Some(args.next().ok_or("--output requires a path")?.into())
+                }
+                Some("--cloud-server") if action == Action::Export => {
+                    let value = args
+                        .next()
+                        .ok_or("--cloud-server requires a project server")?;
+                    let addr = falx_runtime::fileloader::cloud::parse_origin(
+                        value.to_str().ok_or("invalid --cloud-server")?,
+                    )?;
+                    if addr.ip().is_loopback() {
+                        eprintln!(
+                            "Warning: loopback points to the player device or Web host. Use a LAN address for other devices."
+                        );
+                    }
+                    result.cloud_server = Some(addr);
                 }
                 Some("--profiler") if action == Action::Export => {
                     result.profiler = true;
@@ -251,7 +267,7 @@ fn run() -> Result<()> {
     let options = Options::parse(env::args_os().skip(1))?;
     if options.help {
         println!(
-            "Falx CLI\n\n  cargo run -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Start single-project editor with Vite HMR\n  cargo run -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-editor-win [--debug]                                     Build Windows x64 Editor (Release by default)\n  cargo run -- build                                                           Build production editor files in dist/editor\n  cargo run -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk>\n\nUse --port 0 to choose an available local port."
+            "Falx CLI\n\n  cargo run -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Start single-project editor with Vite HMR\n  cargo run -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-editor-win [--debug]                                     Build Windows x64 Editor (Release by default)\n  cargo run -- build                                                           Build production editor files in dist/editor\n  cargo run -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk> [--cloud-server http://LAN-IP:8810]\n\nUse --port 0 to choose an available local port."
         );
         return Ok(());
     }
@@ -375,6 +391,12 @@ fn run() -> Result<()> {
                 export::ExportOptions {
                     profiler: options.profiler,
                     profiler_port: options.profiler_port,
+                    cloud: options.cloud_server.map(|addr| {
+                        let project = crate::native_project::project_id(
+                            &source.canonicalize().unwrap_or(source),
+                        );
+                        (addr, project)
+                    }),
                 },
             )
             .map_err(|e| format!("{} export failed: {e}", target.name()))?;
@@ -546,6 +568,30 @@ mod tests {
         assert!(args(&["cook"]).is_err());
         assert!(args(&["pack", "--directory", "x"]).is_err());
         assert!(args(&["inspect"]).is_err());
+    }
+
+    #[test]
+    fn cloud_export_requires_a_valid_project_origin() {
+        for platform in ["dx12", "vulkan", "web", "android"] {
+            let parse = |address: &str| {
+                args(&[
+                    "export",
+                    "--project",
+                    "examples/small-scene",
+                    "--platform",
+                    platform,
+                    "--output",
+                    "game",
+                    "--cloud-server",
+                    address,
+                ])
+            };
+            assert!(parse("http://192.168.1.100:8810").is_ok());
+            for bad in ["", "0.0.0.0", "host/path", "127.0.0.1:0", "8.8.8.8"] {
+                assert!(parse(bad).is_err(), "{bad}");
+            }
+        }
+        assert!(args(&["editor", "--cloud-server", "localhost"]).is_err());
     }
 
     #[test]
