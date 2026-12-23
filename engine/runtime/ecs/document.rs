@@ -41,8 +41,18 @@ fn decode<T: FalxComponent>(data: &Value) -> Result<T> {
     T::init_transients(&mut map)?;
     serde_json::from_value(Value::Object(map)).map_err(|e| Error(format!("{}: {e}", T::KEY)))
 }
+// TOML has no unit value. Optional members of nested style and widget objects
+// follow the same absence rule as top-level optional fields.
+fn omit_absent_fields(value:&mut Value){
+ match value {
+   Value::Object(map)=>{map.retain(|_,item|!item.is_null());for item in map.values_mut(){omit_absent_fields(item)}}
+   Value::Array(items)=>for item in items{omit_absent_fields(item)},
+   _=>{}
+ }
+}
 pub fn encode<T: FalxComponent>(item: &T) -> Result<Value> {
     let mut value = serde_json::to_value(item).map_err(|e| Error(e.to_string()))?;
+    omit_absent_fields(&mut value);
     let map = value
         .as_object_mut()
         .ok_or_else(|| Error("component must be a table".into()))?;

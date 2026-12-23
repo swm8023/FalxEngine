@@ -147,7 +147,7 @@ mod tests {
     use crate::meta::AssetMeta;
     use crate::project::{
         EnvironmentToml, MaterialToml, MeshRendererToml, ProjectManifest, RenderSettings,
-        SceneEntityToml, SceneToml,
+        SceneTemplate, SceneToml,
     };
     use crate::registry::{find_referencers, scan_workspace};
     use falx_runtime::{
@@ -179,12 +179,7 @@ mod tests {
         let mut files = BTreeMap::new();
         let roots = ["first", "second"].map(|name| {
             let uid = AssetUid::deterministic("demo", name);
-            let scene = SceneToml {
-                uid,
-                name: name.into(),
-                gameplay: None,
-                entities: vec![],
-            };
+            let scene = SceneToml::new(uid,name.into(),vec![]);
             files.insert(
                 format!("assets/{name}.scene.toml"),
                 scene.to_toml_bytes().unwrap(),
@@ -300,12 +295,8 @@ mod tests {
         );
 
         let scene_uid = AssetUid::deterministic("test", "/assets/levels/main");
-        let scene_toml = SceneToml {
-            uid: scene_uid,
-            name: "Main".into(),
-            gameplay: None,
-            entities: vec![
-                SceneEntityToml {
+        let scene_toml = SceneToml::new(scene_uid,"Main".into(),vec![
+                SceneTemplate {
                     id: 1,
                     parent: None,
                     name: "Env".into(),
@@ -326,7 +317,7 @@ mod tests {
                     }),
                     animator: None,
                 },
-                SceneEntityToml {
+                SceneTemplate {
                     id: 2,
                     parent: None,
                     name: "Hero".into(),
@@ -348,8 +339,7 @@ mod tests {
                     environment: None,
                     animator: None,
                 },
-            ],
-        };
+            ]);
         files.insert(
             "assets/levels/main.scene.toml".into(),
             scene_toml.to_toml_bytes().unwrap(),

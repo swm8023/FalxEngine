@@ -1,7 +1,7 @@
 use falx_build::{
     project::{
         CameraToml, EnvironmentToml, LightToml, MaterialToml, MeshRendererToml, ProjectManifest,
-        RenderSettings, SceneEntityToml, SceneToml,
+        RenderSettings, SceneTemplate, SceneToml,
     },
     registry::{AssetRegistry, scan_workspace},
 };
@@ -95,12 +95,8 @@ impl DirectoryProject {
             occlusion_texture: None,
             emissive_texture: None,
         };
-        let scene = SceneToml {
-            uid: scene_uid,
-            name: "Main Scene".into(),
-            gameplay: None,
-            entities: vec![
-                SceneEntityToml {
+        let scene = SceneToml::new(scene_uid,"Main Scene".into(),vec![
+                SceneTemplate {
                     id: 1,
                     parent: None,
                     name: "Sun Light".into(),
@@ -127,7 +123,7 @@ impl DirectoryProject {
                     environment: None,
                     animator: None,
                 },
-                SceneEntityToml {
+                SceneTemplate {
                     id: 2,
                     parent: None,
                     name: "Environment".into(),
@@ -148,7 +144,7 @@ impl DirectoryProject {
                     }),
                     animator: None,
                 },
-                SceneEntityToml {
+                SceneTemplate {
                     id: 3,
                     parent: None,
                     name: "MainCamera".into(),
@@ -170,7 +166,7 @@ impl DirectoryProject {
                     environment: None,
                     animator: None,
                 },
-                SceneEntityToml {
+                SceneTemplate {
                     id: 4,
                     parent: None,
                     name: "Cube".into(),
@@ -192,7 +188,7 @@ impl DirectoryProject {
                     environment: None,
                     animator: None,
                 },
-                SceneEntityToml {
+                SceneTemplate {
                     id: 5,
                     parent: None,
                     name: "Ground".into(),
@@ -214,8 +210,7 @@ impl DirectoryProject {
                     environment: None,
                     animator: None,
                 },
-            ],
-        };
+            ]);
         let manifest = ProjectManifest {
             name: name.to_owned(),
             engine_version: falx_build::project::ENGINE_PROJECT_VERSION.into(),

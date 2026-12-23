@@ -25,8 +25,8 @@ mod tests {
     use super::*;
     use crate::application::Application;
     use crate::fileloader::cooked::{
-        AnimationClipAsset, AnimatorData, LightData, LightKind, SceneAsset, SceneEntityData,
-        SceneGameplayData, ScriptAsset, TrackProperty, TransformTrack, UiLayoutAsset, UiNodeDef,
+        AnimationClipAsset, AnimatorData, LightData, LightKind, SceneAsset, RenderBundle,
+        ScriptAsset, TrackProperty, TransformTrack, UiLayoutAsset, UiNodeDef,
         UiTextAlign, UiTextDef, UiVal, UiWidgetDef,
     };
     use crate::fileloader::uid::AssetUid;
@@ -42,14 +42,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_basic_scene(name: &str, game_mode: Option<AssetUid>, initial_ui: Option<AssetUid>) -> SceneAsset {
-        SceneAsset {
+        let mut scene=SceneAsset {
             name: name.into(),
-            gameplay: SceneGameplayData {
-                game_mode,
-                initial_ui,
-            },
             entities: vec![
-                SceneEntityData {
+                RenderBundle {
                     id: 1,
                     parent: None,
                     name: "Hero".into(),
@@ -60,8 +56,8 @@ mod tests {
                     camera: None,
                     environment: None,
                     animator: None,
-                },
-                SceneEntityData {
+                }.record(0),
+                RenderBundle {
                     id: 2,
                     parent: None,
                     name: "Sun".into(),
@@ -78,10 +74,14 @@ mod tests {
                     camera: None,
                     environment: None,
                     animator: None,
-                },
+                }.record(1),
             ],
             ..Default::default()
-        }
+        };
+        use crate::ecs::fields::*;
+        if let Some(asset)=initial_ui{scene.entities[0].put(UiDocument{asset});}
+        if let Some(script)=game_mode{scene.entities[0].put(Scripts{bindings:vec![Binding{script,key:1,enabled:true,overrides:Default::default()}]});}
+        scene
     }
 
     fn make_widget_ui() -> UiLayoutAsset {
@@ -261,9 +261,9 @@ mod tests {
         UiLayoutAsset {
             name: "Widgets".into(),
             default_font: None,
-            nodes: vec![
+            nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![
                 root, btn, bar, slider, cb, tg, rg, scroll, scroll_item, input, dd, modal,
-            ],
+            ]),
         }
     }
 
@@ -273,7 +273,7 @@ mod tests {
         let script_uid = AssetUid::deterministic("test", "/scripts/touch.rhai");
         let ui_uid = AssetUid::deterministic("test", "/assets/ui/touch.ui.toml");
         let mut layout = make_widget_ui();
-        layout.nodes[1].style.position_type = crate::fileloader::cooked::UiPositionType::Absolute;
+        let mut style=layout.nodes[1].require::<crate::ecs::fields::Layout>().unwrap();style.value.position_type=crate::fileloader::cooked::UiPositionType::Absolute;layout.nodes[1].put(style);
         app.assets.upsert_ui_layout(ui_uid, Arc::new(layout));
         app.assets.upsert_script(script_uid, Arc::new(ScriptAsset {
             name: "touch".into(),
@@ -442,7 +442,7 @@ mod tests {
             .upsert_ui_layout(ui_uid, Arc::new(make_widget_ui()));
 
         let mut scene = make_basic_scene("Main", Some(script_uid), Some(ui_uid));
-        scene.entities[0].animator = Some(AnimatorData {
+        scene.entities[0].put(AnimatorData {
             clip: clip_uid,
             speed: 1.0,
             playing: true,

@@ -76,7 +76,7 @@ mod tests {
         let layout = UiLayoutAsset {
             name: "Hud".into(),
             default_font: None,
-            nodes: vec![
+            nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![
                 UiNodeDef {
                     id: "root".into(),
                     ..Default::default()
@@ -106,7 +106,7 @@ mod tests {
                     }),
                     ..Default::default()
                 },
-            ],
+            ]),
         };
 
         let roots = mount_ui_layout(&mut world, page_uid, &layout).unwrap();
@@ -237,9 +237,9 @@ mod tests {
         let layout = UiLayoutAsset {
             name: "LayoutTest".into(),
             default_font: None,
-            nodes: vec![
+            nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![
                 root, flex_row, flex_a, flex_b, grid, g1, g2, scroll, tall_child, badge,
-            ],
+            ]),
         };
         mount_ui_layout(&mut world, page_uid, &layout).unwrap();
         update_ui_layout(&mut world, None, [800.0, 600.0], 1.0);
