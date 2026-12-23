@@ -170,6 +170,7 @@ mod windows_player {
         extra_roots: Vec<AssetUid>,
         lighting_path: Option<LightingPath>,
         shadow_map_size: Option<u32>,
+        library: ShaderLibrary,
         loader: NativeSource,
     }
 
@@ -192,10 +193,11 @@ mod windows_player {
         } else {
             "dx12"
         };
-        let (boot, server) = falx_runtime::fileloader::cloud::BoundServer::open(
+        let (boot, server) = NativeSource::bootstrap(
             option_env!("FALX_CLOUD"),
             bytes.as_deref(),
             platform,
+            std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("FalxEngine")),
         )?;
         let pak_names = if server.is_some() {
             Vec::new()
@@ -225,8 +227,7 @@ mod windows_player {
             .map(|b| b.entry_scene)
             .or(first_scene_uid)
             .ok_or_else(|| Error("no scene entry found in mounted .fpak files".into()))?;
-        let root = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("FalxEngine"));
-        let loader = NativeSource::new(loader, server, root);
+        let loader = server.unwrap_or(NativeSource::Local(loader));
         let scene_asset = loader.entry(scene_uid)?;
         let CookedAsset::Scene(entry_scene) = scene_asset else {
             return Err(Error("failed to decode entry scene from pak".into()));
@@ -261,6 +262,7 @@ mod windows_player {
         };
 
         Ok(MountedScene {
+            library: loader.startup_library(RENDER_SHADERS)?,
             entry_scene_uid: scene_uid,
             entry_scene,
             play_config,
@@ -557,12 +559,7 @@ mod windows_player {
                 None
             }
         };
-        let bytes = RENDER_SHADERS.ok_or_else(|| {
-            Error(format!(
-                "missing embedded {BACKEND} shader library. Build through falx-cli export"
-            ))
-        })?;
-        let library = ShaderLibrary::decode(bytes)?;
+        let library = mounted.library;
         let (input_tx, input_rx) = channel::<InputEvent>();
         if let Ok(mut guard) = INPUT_TX.lock() {
             *guard = Some(input_tx);
@@ -769,12 +766,7 @@ mod windows_player {
         let lighting_path = lighting_path_override
             .or(mounted.lighting_path)
             .unwrap_or(mounted.entry_scene.lighting_path);
-        let bytes = RENDER_SHADERS.ok_or_else(|| {
-            Error(format!(
-                "missing embedded {BACKEND} shader library. Build through falx-cli export"
-            ))
-        })?;
-        let library = ShaderLibrary::decode(bytes)?;
+        let library = mounted.library;
         let mut device = unsafe { open_device(None) }?;
         log::info!(target: "falx::rhi", "Native graphics adapter: {}", device.adapter_name());
         let mut app = Application::default();

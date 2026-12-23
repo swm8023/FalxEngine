@@ -47,6 +47,28 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const [platform, setPlatform] = useState<ExportPlatform>("web");
   const [busy, setBusy] = useState(false);
   const [cloud, setCloud] = useState(false);
+  const [built, setBuilt] = useState("");
+  const [building, setBuilding] = useState(false);
+
+  const buildResources = async () => {
+    setBuilding(true);
+    setBusy(true);
+    setError("");
+    setBuilt("");
+    try {
+      const response = await fetch(`/api/build-cloud/${platform}`, {
+        method: "POST", credentials: "same-origin",
+      });
+      const path = await response.text();
+      if (!response.ok) throw new Error(path || `构建失败 HTTP ${response.status}`);
+      setBuilt(`${platform.toUpperCase()} 云资源已更新到 ${path}`);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+      setBuilding(false);
+    }
+  };
   const [server, setServer] = useState(() => {
     const { protocol, hostname, origin } = window.location;
     return protocol === "http:" && /^(localhost|\d+\.\d+\.\d+\.\d+)$/.test(hostname) && hostname !== "0.0.0.0"
@@ -97,7 +119,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
             id="export-dialog-platform"
             value={platform}
             disabled={busy}
-            onChange={(ev) => setPlatform(ev.target.value as ExportPlatform)}
+            onChange={(ev) => { setBuilt(""); setError(""); setPlatform(ev.target.value as ExportPlatform); }}
           >
             {PLATFORMS.map((p) => (
               <option key={p.id} value={p.id}>
@@ -120,13 +142,24 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
         {cloud && (
           <div className="export-profiler-box">
             <label className="modal-field">
-              <span>工程服务器</span>
+              <span>资源服务器</span>
               <input id="export-dialog-server" type="text" spellCheck={false} autoComplete="off"
                 value={server} placeholder="http://192.168.1.100:8810" disabled={busy}
                 onChange={(ev) => { setServer(ev.target.value); setError(""); }} />
             </label>
             <div className="export-platform-hint">
-              填写当前工程的内网 IPv4 地址和端口。出包后地址固定。已有缓存不会自动更新。
+              可填编辑器或只读部署服务的内网地址，出包后固定。启动时检查版本，资源按需下载。
+            </div>
+            <div className="export-platform-hint">
+              导出会生成启动器和工程内的 .falx/deploy 目录。后续可单独构建云资源，部署到其他机器时需自行复制目录。
+            </div>
+            {platform === "android" && <div className="export-risk-warning">云包会加载签名的原生玩法模块，仅用于内部分发。</div>}
+            <div>
+              <button type="button" className="btn ghost" id="export-dialog-build-cloud" disabled={busy}
+                onClick={() => void buildResources()}>
+                {building ? "正在构建云资源…" : "构建云资源"}
+              </button>
+              {built && <div role="status" style={{ overflowWrap: "anywhere" }}>{built}</div>}
             </div>
             {loopback && (
               <div className="export-risk-warning" role="status">
@@ -189,7 +222,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
             disabled={busy || (cloud && !server.trim())}
             onClick={() => void handleConfirm()}
           >
-            {busy ? "正在导出…" : "开始导出"}
+            {busy && !building ? "正在导出…" : "开始导出"}
           </button>
         </div>
       </div>

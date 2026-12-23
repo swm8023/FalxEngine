@@ -49,6 +49,7 @@ struct MountedScene {
     extra_roots: Vec<AssetUid>,
     lighting_path: Option<LightingPath>,
     shadow_map_size: Option<u32>,
+    library: ShaderLibrary,
     loader: NativeSource,
 }
 
@@ -91,10 +92,11 @@ fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
         None
     };
 
-    let (boot, server) = falx_runtime::fileloader::cloud::BoundServer::open(
+    let (boot, server) = NativeSource::bootstrap(
         option_env!("FALX_CLOUD"),
         raw.as_deref(),
         "android",
+        app.internal_data_path().map(|dir| dir.join("cache")),
     )?;
     let pak_names = if server.is_some() {
         Vec::new()
@@ -145,11 +147,7 @@ fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
         .map(|b| b.entry_scene)
         .or(first_scene_uid)
         .ok_or_else(|| Error("no scene entry found in APK .fpak assets".into()))?;
-    let loader = NativeSource::new(
-        loader,
-        server,
-        app.internal_data_path().map(|dir| dir.join("cache")),
-    );
+    let loader = server.unwrap_or(NativeSource::Local(loader));
     let scene_asset = loader.entry(scene_uid)?;
     let CookedAsset::Scene(entry_scene) = scene_asset else {
         return Err(Error("failed to decode entry scene from APK pak".into()));
@@ -184,6 +182,7 @@ fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
     };
 
     Ok(MountedScene {
+        library: loader.startup_library(RENDER_SHADERS)?,
         entry_scene_uid: scene_uid,
         entry_scene,
         play_config,
@@ -812,10 +811,6 @@ fn run(app: &AndroidApp) -> Result<()> {
             None
         }
     };
-    let bytes = RENDER_SHADERS.ok_or_else(|| {
-        Error("missing embedded SPIR-V library. Build through falx-cli export".into())
-    })?;
-    let library = ShaderLibrary::decode(bytes)?;
     let mut resumed = false;
     let mounted = if option_env!("FALX_CLOUD").is_some() {
         let Some(scene) = load_cloud_scene(app, &mut resumed)? else {
@@ -828,6 +823,8 @@ fn run(app: &AndroidApp) -> Result<()> {
     let lighting_path = mounted
         .lighting_path
         .unwrap_or(mounted.entry_scene.lighting_path);
+    let mut mounted = mounted;
+    let library = std::mem::take(&mut mounted.library);
     let workers = Workers::start(mounted, app.clone())?;
     let rendered = render_loop(app, &workers, &library, lighting_path, resumed);
     let finished = workers.finish();

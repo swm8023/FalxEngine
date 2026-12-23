@@ -137,9 +137,12 @@ impl LinkedShader {
             keep_main: true,
             ..Default::default()
         };
-        let linked = Compiler::new_with_resolver(options, &resolver)
+        let mut linked = Compiler::new_with_resolver(options, &resolver)
             .compile_module(&main)
             .map_err(|error| format!("{path}: {error}"))?;
+        // Imported WESL modules can arrive in different orders across builds. Normalize
+        // before generating WGSL or native code so unchanged shaders keep their digest.
+        linked.syntax.sort_declarations();
         let text = linked.to_string();
         check_size(path, &text)?;
         let mut dependencies = Vec::new();

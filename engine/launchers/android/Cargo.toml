@@ -9,10 +9,12 @@ path = "android_launcher.rs"
 crate-type = ["cdylib", "rlib"]
 
 [features]
+default = ["falx-runtime/embedded-gameplay"]
+remote-gameplay = ["falx-runtime/remote-gameplay"]
 profiler = ["falx-runtime/profiler"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "=0.6.1", features = ["native-activity"] }
 jni = "0.22"
-falx-runtime = { path = "../../runtime", features = ["wgpu-backend"] }
+falx-runtime = { default-features = false, path = "../../runtime", features = ["wgpu-backend"] }
 pollster = "0.4.0"

@@ -42,7 +42,12 @@ mod remote {
         let path = session
             .path(o)
             .with_extension(std::env::consts::DLL_EXTENSION);
-        if !std::fs::read(&path).is_ok_and(|b| b == bytes) {
+        let reusable = std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+            meta.is_file()
+                && meta.len() == o.size
+                && (!cfg!(target_os = "android") || meta.permissions().readonly())
+        });
+        if !reusable || !std::fs::read(&path).is_ok_and(|b| b == bytes) {
             crate::fileloader::release::atomic_write(&path, &bytes)?;
         }
         let path = path.canonicalize()?;

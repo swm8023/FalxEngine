@@ -162,7 +162,7 @@ pub fn bind_player(cmd: &mut std::process::Command, binding: Option<&str>) {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportOptions {
-    pub cloud: Option<(std::net::SocketAddrV4, String)>,
+    pub cloud: Option<(std::net::SocketAddrV4, PathBuf)>,
     pub profiler: bool,
     pub profiler_port: Option<u16>,
 }
@@ -177,6 +177,57 @@ pub fn bundle_from_store_with_options(
     opts: ExportOptions,
 ) -> Result<Vec<u8>> {
     let staging = Staging::new(root)?;
+    let cloud = opts.cloud.clone();
+    let result = bundle(
+        root, &staging, target, store, manifest, settings, registry, opts,
+    )?;
+    if let Some((_, source)) = cloud {
+        crate::release::build(
+            root,
+            &staging.directory,
+            &source,
+            target,
+            store,
+            manifest,
+            settings,
+            registry,
+        )?;
+    }
+    Ok(result)
+}
+
+pub fn build_cloud(
+    root: &Path,
+    source: &Path,
+    target: Target,
+    store: &dyn WorkspaceStore,
+    manifest: &ProjectManifest,
+    settings: &RenderSettings,
+    registry: &AssetRegistry,
+) -> Result<PathBuf> {
+    let staging = Staging::new(root)?;
+    crate::release::build(
+        root,
+        &staging.directory,
+        source,
+        target,
+        store,
+        manifest,
+        settings,
+        registry,
+    )
+}
+
+fn bundle(
+    root: &Path,
+    staging: &Staging,
+    target: Target,
+    store: &dyn WorkspaceStore,
+    manifest: &ProjectManifest,
+    settings: &RenderSettings,
+    registry: &AssetRegistry,
+    opts: ExportOptions,
+) -> Result<Vec<u8>> {
     if target == Target::Android {
         return android_build::bundle_from_store(
             root,
@@ -196,12 +247,19 @@ pub fn bundle_from_store_with_options(
         boot_json,
         binding,
     } = project_assets::export_assets(
-        root, store, manifest, settings, registry, target, opts.cloud,
+        root,
+        store,
+        manifest,
+        settings,
+        registry,
+        target,
+        opts.cloud
+            .map(|(addr, source)| (addr, crate::native_project::project_id(&source))),
     )?;
     let prof_features: &[&str] = if opts.profiler { &["profiler"] } else { &[] };
     match target {
         Target::Web => {
-            web_build::player_with_profiler(root, &player, opts.profiler)?;
+            web_build::player_with_profiler(root, &player, opts.profiler, binding.is_some())?;
             let server_bin = web_build::host_binary_with_features(
                 root,
                 "falx-web-server",
@@ -214,7 +272,9 @@ pub fn bundle_from_store_with_options(
                 "falx-web-server"
             };
             fs::copy(&server_bin, player.join(out_bin))?;
-            fs::write(player.join("shaders.fshader"), library.encode()?)?;
+            if binding.is_none() {
+                fs::write(player.join("shaders.fshader"), library.encode()?)?;
+            }
             if opts.profiler {
                 let toml = falx_runtime::profiler::remote::ProfilerListenConfig {
                     host: "0.0.0.0".into(),
@@ -249,13 +309,18 @@ pub fn bundle_from_store_with_options(
                 )?;
                 web_build::NativeShaders::Spirv(&directory)
             };
-            fs::write(directory.join("shaders.fshader"), library.encode()?)?;
+            let mut features = prof_features.to_vec();
+            if binding.is_none() {
+                fs::write(directory.join("shaders.fshader"), library.encode()?)?;
+            } else {
+                features.push("remote-gameplay");
+            }
             let path = web_build::cargo_with_features(
                 root,
                 "falx-native",
                 "x86_64-pc-windows-msvc",
                 Some(natives),
-                prof_features,
+                &features,
                 binding.as_deref(),
             )?;
             fs::copy(path.join("falx-native.exe"), player.join("FalxGame.exe"))?;

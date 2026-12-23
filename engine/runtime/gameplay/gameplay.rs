@@ -5,6 +5,7 @@
 #[allow(dead_code)]
 #[path = "../../gameplay/abi.rs"]
 mod abi;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use abi::ABI;
 mod api;
 pub mod bridge;
