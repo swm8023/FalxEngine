@@ -35,10 +35,13 @@
 
 **Acceptance:** 场景与 UI 从新格式实例化，旧入口被拒，依赖按目标解析。
 
-- [ ] **Step 1:** 以源格式、Cooked 和组件数据一致性为断言。先检查原固定字段读写。
-- [ ] **Step 2:** 注册已有类型，替换场景与 UI 传输结构并更新夹具和受控示例。保留渲染和输入语义。
-- [ ] **Step 3:** 运行 `cargo test -p falx-build --test ecs_document`，检查上述结果及回归，记录实际输出。
-- [ ] **Step 4:** git-workflow checkpoint，检查差异后提交已验证单元并记录结果。
+- [x] **Step 1:** 以源格式、Cooked 和组件数据一致性为断言。先检查原固定字段读写。
+- [x] **Step 2:** 注册已有类型，替换场景与 UI 传输结构并更新夹具和受控示例。保留渲染和输入语义。
+- [x] **Step 3:** 运行 `cargo test -p falx-build --test ecs_document`，检查上述结果及回归，记录实际输出。
+- [x] **Step 4:** git-workflow checkpoint，检查差异后提交已验证单元并记录结果。
+
+
+初始用例缺少新格式字段。修正嵌套空值和浮点往返后，`cargo test --offline -p falx-runtime -p falx-build` 通过，含 7 个受控资产的往返、书房漫游和运行库 178 个单元测试。
 
 ### Task 3: 脚本实例与 UI 多挂载
 

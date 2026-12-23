@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const UI_LAYOUT_MAGIC: &[u8; 8] = b"FLXUIL01";
 pub const SCRIPT_MAGIC: &[u8; 8] = b"FLXSCR01";
 pub const FONT_MAGIC: &[u8; 8] = b"FLXFNT01";
-pub const UI_ASSET_FORMAT_VERSION: u32 = 1;
+pub const UI_ASSET_FORMAT_VERSION: u32 = 2;
 pub const SCRIPT_ASSET_FORMAT_VERSION: u32 = 1;
 pub const FONT_ASSET_FORMAT_VERSION: u32 = 1;
 pub const BOOT_MANIFEST_VERSION: u32 = 1;
@@ -527,17 +527,52 @@ pub struct UiLayoutAsset {
     #[serde(default)]
     pub default_font: Option<AssetUid>,
     #[serde(default)]
-    pub nodes: Vec<UiNodeDef>,
+    pub nodes: Vec<Record>,
 }
 
+use crate::ecs::{document::{Record,Document},fields::*};
 impl UiLayoutAsset {
+    /// Helper for in-memory widget templates. The wire representation is a component map.
+    pub fn records(nodes:Vec<UiNodeDef>)->Vec<Record>{
+        let ids:std::collections::HashMap<_,_>=nodes.iter().enumerate().map(|(i,n)|(n.id.clone(),i as u32+1)).collect();
+        nodes.into_iter().enumerate().map(|(i,n)|{
+          let mut e=Record::new(i as u32+1);
+          e.put(DisplayName{value:n.id});e.put(Hierarchy{parent:n.parent.map(|p|ids.get(&p).copied().unwrap_or(0)),order:i as u32});
+          e.put(Layout{value:n.style});e.put(Visible{value:n.visible});e.put(Stacking{z_index:n.z_index,global_z_index:n.global_z_index});
+          if let Some(value)=n.text{e.put(Text{value});}
+if let Some(value)=n.image{e.put(Image{value});}
+if let Some(value)=n.border{e.put(Border{value});}
+if let Some(value)=n.outline{e.put(Outline{value});}
+if let Some(value)=n.background{e.put(Background{value});}
+if let Some(value)=n.widget{e.put(Widget{value});}
+          e
+        }).collect()
+    }
+    pub fn projected_nodes(&self)->Result<Vec<UiNodeDef>>{
+       let ids:std::collections::BTreeMap<_,_>=self.nodes.iter().map(|e|Ok((e.id,e.require::<DisplayName>()?.value))).collect::<Result<_>>()?;
+       self.nodes.iter().map(|e|{
+          let z=e.read::<Stacking>()?.unwrap_or(Stacking{z_index:0,global_z_index:None});
+          Ok(UiNodeDef{id:ids[&e.id].clone(),parent:e.require::<Hierarchy>()?.parent.map(|id|ids.get(&id).cloned().unwrap_or_default()),
+          style:e.require::<Layout>()?.value,visible:e.read::<Visible>()?.is_none_or(|v|v.value),z_index:z.z_index,global_z_index:z.global_z_index,
+          text:e.read::<Text>()?.map(|v|v.value),
+image:e.read::<Image>()?.map(|v|v.value),
+border:e.read::<Border>()?.map(|v|v.value),
+outline:e.read::<Outline>()?.map(|v|v.value),
+background:e.read::<Background>()?.map(|v|v.value),
+widget:e.read::<Widget>()?.map(|v|v.value),
+          })
+       }).collect()
+    }
     pub fn validate(&self) -> Result<()> {
         ensure(
             self.nodes.len() <= MAX_UI_NODES,
             "UI layout exceeds maximum node limit",
         )?;
+        let mut d=Document::new("ui",AssetUid::deterministic("validate","ui"),self.name.clone());
+        d.next_id=u32::MAX;d.entities=self.nodes.clone();d.normalize()?;
+        let nodes=self.projected_nodes()?;
         let mut ids = BTreeSet::new();
-        for node in &self.nodes {
+        for node in &nodes {
             ensure(!node.id.trim().is_empty(), "UI node id cannot be empty")?;
             ensure(
                 ids.insert(node.id.as_str()),
@@ -553,7 +588,7 @@ impl UiLayoutAsset {
                 )?;
             }
         }
-        for node in &self.nodes {
+        for node in &nodes {
             if let Some(parent) = &node.parent {
                 ensure(
                     parent != &node.id && ids.contains(parent.as_str()),
@@ -564,59 +599,9 @@ impl UiLayoutAsset {
         Ok(())
     }
 
-    pub fn dependencies(&self) -> Vec<AssetUid> {
-        let mut deps = BTreeSet::new();
-        if let Some(font) = self.default_font
-            && !font.is_nil()
-        {
-            deps.insert(font);
-        }
-        for node in &self.nodes {
-            if let Some(img) = &node.image
-                && !img.texture.is_nil()
-            {
-                deps.insert(img.texture);
-            }
-            if let Some(txt) = &node.text
-                && let Some(font) = txt.font
-                && !font.is_nil()
-            {
-                deps.insert(font);
-            }
-        }
-        deps.into_iter().collect()
-    }
-
-    pub fn font_dependencies(&self) -> Vec<AssetUid> {
-        let mut deps = BTreeSet::new();
-        if let Some(font) = self.default_font
-            && !font.is_nil()
-        {
-            deps.insert(font);
-        }
-        for node in &self.nodes {
-            if let Some(txt) = &node.text
-                && let Some(font) = txt.font
-                && !font.is_nil()
-            {
-                deps.insert(font);
-            }
-        }
-        deps.into_iter().collect()
-    }
-
-    pub fn texture_dependencies(&self) -> Vec<AssetUid> {
-        let mut deps = BTreeSet::new();
-        for node in &self.nodes {
-            if let Some(img) = &node.image
-                && !img.texture.is_nil()
-            {
-                deps.insert(img.texture);
-            }
-        }
-        deps.into_iter().collect()
-    }
-
+    pub fn dependencies(&self)->Vec<AssetUid>{self.nodes.iter().flat_map(Record::dependencies).chain(self.default_font).collect::<BTreeSet<_>>().into_iter().collect()}
+    pub fn font_dependencies(&self)->Vec<AssetUid>{self.nodes.iter().filter_map(|n|n.read::<Text>().ok()??.value.font).chain(self.default_font).collect::<BTreeSet<_>>().into_iter().collect()}
+    pub fn texture_dependencies(&self)->Vec<AssetUid>{self.nodes.iter().filter_map(|n|Some(n.read::<Image>().ok()??.value.texture)).collect::<BTreeSet<_>>().into_iter().collect()}
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let json = serde_json::to_vec(self)
@@ -883,7 +868,7 @@ mod tests {
         let ui = UiLayoutAsset {
             name: "MainHud".into(),
             default_font: Some(font_uid),
-            nodes: vec![
+            nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![
                 UiNodeDef {
                     id: "root".into(),
                     ..Default::default()
@@ -918,7 +903,7 @@ mod tests {
                     }),
                     ..Default::default()
                 },
-            ],
+            ]),
         };
         assert_eq!(ui.dependencies(), vec![font_uid, tex_uid].into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>());
         let decoded_ui = UiLayoutAsset::decode(&ui.encode().unwrap()).unwrap();

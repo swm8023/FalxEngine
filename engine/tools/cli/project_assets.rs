@@ -462,7 +462,7 @@ mod tests {
     use super::*;
     use falx_build::project::{SceneToml, UiLayoutToml};
     use falx_runtime::{
-        fileloader::{cooked::SceneGameplayData, mount::PakMount},
+        fileloader::{cooked::mount::PakMount},
         filesystem::{MemoryFileSystem, ready},
     };
 
@@ -492,37 +492,19 @@ mod tests {
         );
         files.insert(
             "assets/scenes/title.scene.toml".into(),
-            SceneToml {
-                uid: title_uid,
-                name: "Title".into(),
-                gameplay: Some(SceneGameplayData {
-                    game_mode: Some(script_uid),
-                    initial_ui: Some(ui_uid),
-                }),
-                entities: vec![],
-            }
+            SceneToml::new(title_uid,"Title".into(),vec![]).with_controller(script_uid,ui_uid)
             .to_toml_bytes()
             .unwrap(),
         );
         files.insert(
             "assets/scenes/arena.scene.toml".into(),
-            SceneToml {
-                uid: arena_uid,
-                name: "Arena".into(),
-                gameplay: None,
-                entities: vec![],
-            }
+            SceneToml::new(arena_uid,"Arena".into(),vec![])
             .to_toml_bytes()
             .unwrap(),
         );
         files.insert(
             "assets/ui/title.ui.toml".into(),
-            UiLayoutToml {
-                uid: ui_uid,
-                name: "TitleUi".into(),
-                default_font: Some(font_uid),
-                nodes: vec![],
-            }
+            UiLayoutToml::new(ui_uid,"TitleUi".into(),Some(font_uid),vec![])
             .to_toml_bytes()
             .unwrap(),
         );

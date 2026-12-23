@@ -182,12 +182,7 @@ pub fn create_scene_asset(
         "scene file already exists",
     )?;
     let uid = AssetUid::generate(project.files.len() as u64 + 17, hash_str(&rel));
-    let scene = SceneToml {
-        uid,
-        name: name.to_owned(),
-        gameplay: None,
-        entities: Vec::new(),
-    };
+    let scene = SceneToml::new(uid,name.to_owned(),Vec::new());
     let bytes = scene.to_toml_bytes()?;
     let source_hash = hex_encode(&sha256(&bytes)[..16]);
     let package_path = source_to_package_path(&rel, ".scene.toml")?;

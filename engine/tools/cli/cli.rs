@@ -895,7 +895,7 @@ mod tests {
             import_gltf::{build_sample_glb, builtin_cube_mesh},
             project::{
                 AnimatorToml, CameraToml, EnvironmentToml, LightToml, MaterialToml,
-                MeshRendererToml, ProjectManifest, RenderSettings, SceneEntityToml, SceneToml,
+                MeshRendererToml, ProjectManifest, RenderSettings, SceneTemplate, SceneToml,
             },
             registry::scan_workspace,
         };
@@ -989,12 +989,8 @@ mod tests {
                     .unwrap(),
             );
 
-            let scene = SceneToml {
-                uid: scene_uid,
-                name: "Falx PBR Materials".into(),
-                gameplay: None,
-                entities: vec![
-                    SceneEntityToml {
+            let scene = SceneToml::new(scene_uid,"Falx PBR Materials".into(),vec![
+                    SceneTemplate {
                         id: 1,
                         parent: None,
                         name: "Polished Copper".into(),
@@ -1016,7 +1012,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 2,
                         parent: None,
                         name: "Rough Copper".into(),
@@ -1038,7 +1034,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 3,
                         parent: None,
                         name: "Blue Ceramic".into(),
@@ -1060,7 +1056,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 4,
                         parent: None,
                         name: "Printed Tiles".into(),
@@ -1082,7 +1078,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 5,
                         parent: None,
                         name: "Ground".into(),
@@ -1104,7 +1100,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 6,
                         parent: None,
                         name: "Sun Light".into(),
@@ -1131,7 +1127,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 7,
                         parent: None,
                         name: "Main Camera".into(),
@@ -1153,8 +1149,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                ],
-            };
+                ]);
             files.insert(
                 "assets/scenes/main.scene.toml".into(),
                 scene.to_toml_bytes().unwrap(),
@@ -1455,12 +1450,8 @@ mod tests {
             );
 
             let scene_uid = AssetUid::deterministic("falx.example.small", "/assets/scenes/main");
-            let scene = SceneToml {
-                uid: scene_uid,
-                name: "Falx Small Scene Showcase".into(),
-                gameplay: None,
-                entities: vec![
-                    SceneEntityToml {
+            let scene = SceneToml::new(scene_uid,"Falx Small Scene Showcase".into(),vec![
+                    SceneTemplate {
                         id: 1,
                         parent: None,
                         name: "Studio Environment".into(),
@@ -1481,7 +1472,7 @@ mod tests {
                         }),
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 2,
                         parent: None,
                         name: "Sun Key Light".into(),
@@ -1508,7 +1499,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 3,
                         parent: None,
                         name: "Warm Point Accent".into(),
@@ -1535,7 +1526,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 4,
                         parent: None,
                         name: "Cool Spot Rim".into(),
@@ -1562,7 +1553,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 5,
                         parent: None,
                         name: "Main Camera".into(),
@@ -1584,7 +1575,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 6,
                         parent: None,
                         name: "Courtyard Floor".into(),
@@ -1606,7 +1597,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 7,
                         parent: None,
                         name: "Stone Pedestal".into(),
@@ -1628,7 +1619,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 8,
                         parent: Some(7),
                         name: "Sculpture Pivot".into(),
@@ -1647,7 +1638,7 @@ mod tests {
                             speed: 1.0,
                         }),
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 9,
                         parent: Some(8),
                         name: "sculpture".into(),
@@ -1669,7 +1660,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 10,
                         parent: Some(9),
                         name: "Beacon Crown".into(),
@@ -1691,7 +1682,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 11,
                         parent: None,
                         name: "West Stone Column".into(),
@@ -1713,7 +1704,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                    SceneEntityToml {
+                    SceneTemplate {
                         id: 12,
                         parent: None,
                         name: "East Gold Column".into(),
@@ -1735,8 +1726,7 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                ],
-            };
+                ]);
             files.insert(
                 "assets/scenes/main.scene.toml".into(),
                 scene.to_toml_bytes().unwrap(),

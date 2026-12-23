@@ -150,7 +150,7 @@ fn is_default_render_layer_mask(mask: &u32) -> bool {
     *mask == crate::fileloader::cooked::DEFAULT_RENDER_LAYER_MASK
 }
 
-#[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Component, FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(key = "falx.light", addable)]
 pub struct LightSpec {
     pub kind: LightKind,
@@ -227,7 +227,7 @@ fn default_far() -> f32 {
     200.0
 }
 
-#[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Component, FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(key = "falx.environment", addable)]
 pub struct EnvironmentSpec {
     #[serde(default)]
@@ -252,7 +252,7 @@ fn default_ambient_intensity() -> f32 {
     0.25
 }
 
-#[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Component, FalxComponent, Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(key = "falx.animator", addable)]
 pub struct AnimatorSpec {
     #[falx(kind = "asset:AnimationClip")]

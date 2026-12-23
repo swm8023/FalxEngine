@@ -985,7 +985,7 @@ mod tests {
         let layout = UiLayoutAsset {
             name: "Widgets".into(),
             default_font: None,
-            nodes: vec![
+            nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![
                 root,
                 btn,
                 btn_disabled,
@@ -997,7 +997,7 @@ mod tests {
                 r2,
                 text_input,
                 dropdown,
-            ],
+            ]),
         };
         mount_ui_layout(&mut world, page, &layout).unwrap();
         run_frame(&mut world, &[]);
@@ -1358,7 +1358,7 @@ mod tests {
         let layout = UiLayoutAsset {
             name: "ScrollModal".into(),
             default_font: None,
-            nodes: vec![root, scroll, top_btn, clipped_btn, modal],
+            nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![root, scroll, top_btn, clipped_btn, modal]),
         };
         mount_ui_layout(&mut world, page, &layout).unwrap();
         run_frame(&mut world, &[]);

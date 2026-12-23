@@ -985,7 +985,7 @@ mod tests {
             &UiLayoutAsset {
                 name: "Extract".into(),
                 default_font: None,
-                nodes: vec![root, clip_box, panel],
+                nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![root, clip_box, panel]),
             },
         )
         .unwrap();
@@ -1104,7 +1104,7 @@ mod tests {
             &UiLayoutAsset {
                 name: "ZOrder".into(),
                 default_font: None,
-                nodes: vec![root, radio, sv, sv_child, modal],
+                nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![root, radio, sv, sv_child, modal]),
             },
         )
         .unwrap();

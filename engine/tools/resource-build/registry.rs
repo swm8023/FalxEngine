@@ -215,7 +215,7 @@ pub fn scan_workspace(
             for lightmap in scene
                 .entities
                 .iter()
-                .filter_map(|e| e.mesh_renderer.as_ref()?.lightmap.as_ref())
+                .filter_map(|e| e.read::<falx_runtime::ecs::fields::MeshRendererSpec>().ok()??.lightmap)
             {
                 usages.insert(lightmap.texture, TextureType::Lightmap);
             }
@@ -248,8 +248,8 @@ pub fn scan_workspace(
             })?;
         } else if lower.ends_with(".ui.toml") {
             let ui = UiLayoutToml::parse(&rel_path, source_bytes)?;
-            for node in &ui.nodes {
-                if let Some(img) = &node.image {
+            for node in &ui.entities {
+                if let Some(falx_runtime::ecs::fields::Image{value:img}) = node.read()? {
                     usages.insert(img.texture, TextureType::Ui);
                 }
             }
@@ -475,7 +475,7 @@ pub fn scan_store_with_options(
             for lightmap in scene
                 .entities
                 .iter()
-                .filter_map(|e| e.mesh_renderer.as_ref()?.lightmap.as_ref())
+                .filter_map(|e| e.read::<falx_runtime::ecs::fields::MeshRendererSpec>().ok()??.lightmap)
             {
                 usages.insert(lightmap.texture, TextureType::Lightmap);
             }
@@ -510,8 +510,8 @@ pub fn scan_store_with_options(
         } else if lower.ends_with(".ui.toml") {
             let source_bytes = store.read_file(&rel_path)?;
             let ui = UiLayoutToml::parse(&rel_path, &source_bytes)?;
-            for node in &ui.nodes {
-                if let Some(img) = &node.image {
+            for node in &ui.entities {
+                if let Some(falx_runtime::ecs::fields::Image{value:img}) = node.read()? {
                     usages.insert(img.texture, TextureType::Ui);
                 }
             }

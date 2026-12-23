@@ -1,97 +1,78 @@
+format = "falx.ecs"
+version = 1
+kind = "scene"
 uid = "a1000001-0000-4000-8000-000000000002"
 name = "Arena Scene"
-
-[gameplay]
-game_mode = "a1000005-0000-4000-8000-000000000002"
-initial_ui = "a1000002-0000-4000-8000-000000000002"
+next_id = 9
 
 [[entities]]
 id = 1
-name = "Environment"
-position = [0.0, 0.0, 0.0]
-rotation = [0.0, 0.0, 0.0]
-scale = [1.0, 1.0, 1.0]
-visible = true
-
-[entities.environment]
-skybox_intensity = 1.0
-ibl_intensity = 1.0
-ambient_color = [0.22, 0.18, 0.28]
-ambient_intensity = 0.45
+[entities.components]
+"falx.name" = { version = 1, value = "Environment" }
+"falx.hierarchy" = { version = 1, order = 0 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.environment" = { version = 1, skybox_intensity = 1.0, ibl_intensity = 1.0, ambient_color = [0.22, 0.18, 0.28], ambient_intensity = 0.45 }
 
 [[entities]]
 id = 2
-name = "Sun Light"
-position = [0.0, 7.0, 0.0]
-rotation = [-0.9, -0.45, 0.0]
-scale = [1.0, 1.0, 1.0]
-visible = true
-
-[entities.light]
-kind = "directional"
-color = [1.0, 0.92, 0.85]
-intensity = 3.5
-range = 40.0
-inner_cone = 0.4
-outer_cone = 0.6
-cast_shadow = true
-shadow_bias = 0.002
+[entities.components]
+"falx.name" = { version = 1, value = "Sun Light" }
+"falx.hierarchy" = { version = 1, order = 1 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 7.0, 0.0], rotation = [-0.9, -0.45, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.light" = { version = 1, kind = "directional", color = [1.0, 0.92, 0.85], intensity = 3.5, range = 40.0, inner_cone = 0.4, outer_cone = 0.6, cast_shadow = true, shadow_bias = 0.002 }
 
 [[entities]]
 id = 3
-name = "MainCamera"
-position = [0.0, 4.5, 8.2]
-rotation = [0.0, 0.0, 0.0]
-scale = [1.0, 1.0, 1.0]
-visible = true
-
-[entities.camera]
-eye = [0.0, 4.5, 8.2]
-look_at = [0.0, 0.8, 0.0]
-fov_y = 0.7853982
-near = 0.1
-far = 200.0
-is_main = true
-exposure = 1.05
+[entities.components]
+"falx.name" = { version = 1, value = "MainCamera" }
+"falx.hierarchy" = { version = 1, order = 2 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 4.5, 8.2], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.camera" = { version = 1, eye = [0.0, 4.5, 8.2], look_at = [0.0, 0.8, 0.0], fov_y = 0.7853982, near = 0.1, far = 200.0, is_main = true, exposure = 1.05 }
 
 [[entities]]
 id = 4
-name = "ArenaBeacon"
-position = [0.0, 0.9, 0.0]
-rotation = [0.0, 0.0, 0.0]
-scale = [1.2, 1.2, 1.2]
-visible = true
-
-[entities.mesh_renderer]
-mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49"
-materials = ["a1000003-0000-4000-8000-000000000002"]
-cast_shadow = true
-receive_shadow = true
+[entities.components]
+"falx.name" = { version = 1, value = "ArenaBeacon" }
+"falx.hierarchy" = { version = 1, order = 3 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 0.9, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.2, 1.2, 1.2] }
+"falx.mesh_renderer" = { version = 1, mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["a1000003-0000-4000-8000-000000000002"], cast_shadow = true, receive_shadow = true }
 
 [[entities]]
 id = 5
-name = "OrbitOrb"
-position = [2.4, 1.4, 0.0]
-rotation = [0.0, 0.0, 0.0]
-scale = [0.65, 0.65, 0.65]
-visible = true
-
-[entities.mesh_renderer]
-mesh = "0f49af50-face-53e6-9701-4e87a9a05912"
-materials = ["a1000003-0000-4000-8000-000000000002"]
-cast_shadow = true
-receive_shadow = true
+[entities.components]
+"falx.name" = { version = 1, value = "OrbitOrb" }
+"falx.hierarchy" = { version = 1, order = 4 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [2.4, 1.4, 0.0], rotation = [0.0, 0.0, 0.0], scale = [0.65, 0.65, 0.65] }
+"falx.mesh_renderer" = { version = 1, mesh = "0f49af50-face-53e6-9701-4e87a9a05912", materials = ["a1000003-0000-4000-8000-000000000002"], cast_shadow = true, receive_shadow = true }
 
 [[entities]]
 id = 6
-name = "ArenaFloor"
-position = [0.0, 0.0, 0.0]
-rotation = [0.0, 0.0, 0.0]
-scale = [18.0, 1.0, 18.0]
-visible = true
+[entities.components]
+"falx.name" = { version = 1, value = "ArenaFloor" }
+"falx.hierarchy" = { version = 1, order = 5 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [18.0, 1.0, 18.0] }
+"falx.mesh_renderer" = { version = 1, mesh = "348872f9-be24-5367-b82f-097f98255ae6", materials = ["a1000003-0000-4000-8000-000000000001"], cast_shadow = false, receive_shadow = true }
 
-[entities.mesh_renderer]
-mesh = "348872f9-be24-5367-b82f-097f98255ae6"
-materials = ["a1000003-0000-4000-8000-000000000001"]
-cast_shadow = false
-receive_shadow = true
+[[entities]]
+id = 7
+[entities.components]
+"falx.name" = { version = 1, value = "HUD" }
+"falx.hierarchy" = { version = 1, order = 6 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.ui_document" = { version = 1, asset = "a1000002-0000-4000-8000-000000000002" }
+
+[[entities]]
+id = 8
+[entities.components]
+"falx.name" = { version = 1, value = "Controller" }
+"falx.hierarchy" = { version = 1, order = 7 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.scripts" = { version = 1, bindings = [{ key = 1, script = "a1000005-0000-4000-8000-000000000002", enabled = true, overrides = { ui = { entity = 7, component = "falx.ui_document" } } }] }

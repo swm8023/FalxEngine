@@ -20,13 +20,14 @@ pub fn mount_ui_layout(
     layout: &UiLayoutAsset,
 ) -> Result<Vec<Entity>> {
     layout.validate()?;
+    let nodes=layout.projected_nodes()?;
     unmount_ui_layout(world, page_uid);
 
     let mut id_to_entity: HashMap<&str, Entity> = HashMap::with_capacity(layout.nodes.len());
     let mut root_entities = Vec::new();
     let mut spawned_ids: Vec<(String, Entity)> = Vec::with_capacity(layout.nodes.len());
 
-    for def in &layout.nodes {
+    for def in &nodes {
         let mut node = UiNode::from(def.style.clone());
         if let Some(UiWidgetDef::ScrollView {
             scroll_x, scroll_y, ..
@@ -293,6 +294,7 @@ pub fn mount_ui_layout(
         }
 
         let entity = ec.id();
+        layout.nodes[spawned_ids.len()].install(world,entity)?;
         id_to_entity.insert(def.id.as_str(), entity);
         spawned_ids.push((def.id.clone(), entity));
         if def.parent.is_none() {
@@ -301,7 +303,7 @@ pub fn mount_ui_layout(
     }
 
     // Wire hierarchy in exact definition order so Children maintains authored order.
-    for def in &layout.nodes {
+    for def in &nodes {
         if let Some(parent_id) = &def.parent {
             let child = id_to_entity[def.id.as_str()];
             let parent = *id_to_entity.get(parent_id.as_str()).ok_or_else(|| {

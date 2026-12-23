@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // and `.fpak` v3 entries (decoded transparently across all platforms via `CookedAsset::decode_auto`).
 // v5: glTF materials, vertex colors and additional UV sets.
 // v7: Scene gameplay overrides (v7), declarative UI layouts, Rhai scripts, and fonts.
-pub const COOKER_VERSION: u32 = 7;
+pub const COOKER_VERSION: u32 = 8;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
 
@@ -823,7 +823,7 @@ mod tests {
     #[test]
     fn scans_and_cooks_ui_layouts_rhai_scripts_fonts_and_multi_map_closure() {
         use falx_runtime::fileloader::cooked::{
-            SceneGameplayData, UiImageDef, UiImageScaleMode, UiNodeDef, UiTextAlign, UiTextDef,
+            UiImageDef, UiImageScaleMode, UiNodeDef, UiTextAlign, UiTextDef,
             UiVal, UiWidgetDef,
         };
         let stamp = std::time::SystemTime::now()
@@ -874,11 +874,7 @@ mod tests {
         };
         ui_root.style.width = UiVal::Percent(100.0);
         ui_root.style.height = UiVal::Percent(100.0);
-        let ui_toml = UiLayoutToml {
-            uid: ui_uid,
-            name: "TitleUI".into(),
-            default_font: Some(font_uid),
-            nodes: vec![
+        let ui_toml = UiLayoutToml::new(ui_uid,"TitleUI".into(),Some(font_uid),vec![
                 ui_root,
                 UiNodeDef {
                     id: "btn_start".into(),
@@ -910,29 +906,15 @@ mod tests {
                     }),
                     ..Default::default()
                 },
-            ],
-        };
+            ]);
         store
             .write_file_atomic("assets/ui/title.ui.toml", &ui_toml.to_toml_bytes().unwrap())
             .unwrap();
 
         let title_scene_uid = AssetUid::deterministic("test", "/assets/scenes/title");
         let arena_scene_uid = AssetUid::deterministic("test", "/assets/scenes/arena");
-        let title_scene = SceneToml {
-            uid: title_scene_uid,
-            name: "Title".into(),
-            gameplay: Some(SceneGameplayData {
-                game_mode: Some(script_uid),
-                initial_ui: Some(ui_uid),
-            }),
-            entities: vec![],
-        };
-        let arena_scene = SceneToml {
-            uid: arena_scene_uid,
-            name: "Arena".into(),
-            gameplay: None,
-            entities: vec![],
-        };
+        let title_scene = SceneToml::new(title_scene_uid,"Title".into(),vec![]).with_controller(script_uid,ui_uid);
+        let arena_scene = SceneToml::new(arena_scene_uid,"Arena".into(),vec![]);
         store
             .write_file_atomic(
                 "assets/scenes/title.scene.toml",

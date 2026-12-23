@@ -216,7 +216,8 @@ impl World {
         let mut cameras = Vec::new();
         let mut main_camera = None;
 
-        for e in &scene.entities {
+        for row in &scene.entities {
+            let e=crate::fileloader::cooked::RenderBundle::project(row)?;
             let entity = world
                 .ecs
                 .spawn((
@@ -226,6 +227,7 @@ impl World {
                 ))
                 .id();
             id_map.insert(e.id, entity);
+            row.install(&mut world.ecs,entity)?;
 
             if let Some(mr) = &e.mesh_renderer {
                 let mesh = store.mesh_handle(mr.mesh);
@@ -293,7 +295,7 @@ impl World {
         }
 
         for e in &scene.entities {
-            if let Some(parent_id) = e.parent {
+            if let Some(parent_id) = e.require::<crate::ecs::fields::Hierarchy>()?.parent {
                 let child = id_map[&e.id];
                 let parent = id_map[&parent_id];
                 world.set_parent(child, parent)?;
@@ -344,7 +346,7 @@ impl World {
 mod tests {
     use super::*;
     use crate::fileloader::cooked::{
-        AnimationClipAsset, AnimatorData, SceneEntityData, TrackProperty, TransformTrack,
+        AnimationClipAsset, AnimatorData, RenderBundle, TrackProperty, TransformTrack,
     };
     use crate::fileloader::uid::AssetUid;
     use std::sync::Arc;
@@ -372,10 +374,9 @@ mod tests {
         let scene = SceneAsset {
             lighting_path: Default::default(),
             post_process: Default::default(),
-            gameplay: Default::default(),
             name: "HierarchyTest".into(),
             entities: vec![
-                SceneEntityData {
+                RenderBundle {
                     id: 1,
                     parent: None,
                     name: "Parent".into(),
@@ -391,8 +392,8 @@ mod tests {
                         playing: true,
                         looping: true,
                     }),
-                },
-                SceneEntityData {
+                }.record(0),
+                RenderBundle {
                     id: 2,
                     parent: Some(1),
                     name: "Child".into(),
@@ -406,7 +407,7 @@ mod tests {
                     camera: None,
                     environment: None,
                     animator: None,
-                },
+                }.record(1),
             ],
         };
         let mut world =

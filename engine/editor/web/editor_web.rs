@@ -9,7 +9,7 @@ use falx_runtime::{
     fileloader::{
         cooked::{
             AnimatorData, CameraData, CookedAsset, EnvironmentData, LightData, LightKind,
-            MeshRendererData, SceneAsset, SceneEntityData, SceneGameplayData, TextureAsset,
+            MeshRendererData, SceneAsset, RenderBundle, SceneGameplayData, TextureAsset,
         },
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
@@ -1463,10 +1463,9 @@ fn build_asset_preview_scene(
     SceneAsset {
         lighting_path: Default::default(),
         post_process: Default::default(),
-        gameplay: Default::default(),
         name: "AssetPreview".into(),
         entities: vec![
-            SceneEntityData {
+            RenderBundle {
                 id: 1,
                 parent: None,
                 name: "KeyLight".into(),
@@ -1494,8 +1493,8 @@ fn build_asset_preview_scene(
                 camera: None,
                 environment: None,
                 animator: None,
-            },
-            SceneEntityData {
+            }.record(0),
+            RenderBundle {
                 id: 2,
                 parent: None,
                 name: "FillLight".into(),
@@ -1523,8 +1522,8 @@ fn build_asset_preview_scene(
                 camera: None,
                 environment: None,
                 animator: None,
-            },
-            SceneEntityData {
+            }.record(1),
+            RenderBundle {
                 id: 3,
                 parent: None,
                 name: "PreviewEnv".into(),
@@ -1535,8 +1534,8 @@ fn build_asset_preview_scene(
                 camera: None,
                 environment: Some(EnvironmentData::default()),
                 animator: None,
-            },
-            SceneEntityData {
+            }.record(2),
+            RenderBundle {
                 id: 4,
                 parent: None,
                 name: "PreviewCamera".into(),
@@ -1557,8 +1556,8 @@ fn build_asset_preview_scene(
                 }),
                 environment: None,
                 animator: None,
-            },
-            SceneEntityData {
+            }.record(3),
+            RenderBundle {
                 id: PREVIEW_SUBJECT,
                 parent: None,
                 name: "PreviewSubject".into(),
@@ -1582,7 +1581,7 @@ fn build_asset_preview_scene(
                     playing: true,
                     looping: true,
                 }),
-            },
+            }.record(4),
         ],
     }
 }

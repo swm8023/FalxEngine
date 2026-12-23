@@ -615,7 +615,7 @@ impl Application {
 mod tests {
     use super::*;
     use crate::fileloader::{
-        cooked::{MaterialAsset, MeshRendererData, SceneEntityData},
+        cooked::{MaterialAsset, MeshRendererData, RenderBundle},
         uid::{AssetUid, builtin_uids},
     };
     use crate::foundation::Transform;
@@ -714,9 +714,8 @@ mod tests {
         let scene = SceneAsset {
             lighting_path: Default::default(),
             post_process: Default::default(),
-            gameplay: Default::default(),
             name: "SyncTest".into(),
-            entities: vec![SceneEntityData {
+            entities: vec![RenderBundle {
                 id: 1,
                 parent: None,
                 name: "Cube".into(),
@@ -735,7 +734,7 @@ mod tests {
                 camera: None,
                 environment: None,
                 animator: None,
-            }],
+            }.record(0)],
         };
         app.load_scene_asset(&scene, 640, 480).unwrap();
 

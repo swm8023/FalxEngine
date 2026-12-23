@@ -47,25 +47,42 @@ fn start() -> Application {
             source: include_str!("../../../../examples/college-office/scripts/roam.rhai").into(),
         }),
     );
-    let mut scene = SceneToml::parse(
-        "office.scene.toml",
-        br#"
+    let scene = SceneToml::parse("office.scene.toml",format!(r#"
+        format = "falx.ecs"
+        version = 1
+        kind = "scene"
+        next_id = 4
         uid = "e8784d57-17c9-5250-b7a8-fceb614b8e20"
         name = "Office"
         [[entities]]
         id = 1
-        name = "Camera"
-        [entities.camera]
-        eye = [-6.0, 1.6, 6.0]
-        look_at = [-6.0, 1.6, 2.0]
-        fov_y = 0.85
-    "#,
-    )
-    .unwrap()
-    .to_cooked()
-    .unwrap();
-    scene.gameplay.game_mode = Some(mode.uid);
-    scene.gameplay.initial_ui = Some(ui.uid);
+        [entities.components]
+        "falx.name"={{version=1,value="Camera"}}
+        "falx.transform"={{version=1,translation=[-6.0,1.6,6.0]}}
+        "falx.hierarchy"={{version=1,order=0}}
+        "falx.camera"={{version=1,eye=[-6.0,1.6,6.0],look_at=[-6.0,1.6,2.0],fov_y=0.85}}
+        [[entities]]
+        id = 2
+        [entities.components]
+        "falx.name"={{version=1,value="Tour UI"}}
+        "falx.transform"={{version=1}}
+        "falx.hierarchy"={{version=1,order=1}}
+        "falx.ui_document"={{version=1,asset="{}"}}
+        [[entities]]
+        id = 3
+        [entities.components]
+        "falx.name"={{version=1,value="Tour Controller"}}
+        "falx.transform"={{version=1}}
+        "falx.hierarchy"={{version=1,order=2}}
+        [entities.components."falx.scripts"]
+        version=1
+        [[entities.components."falx.scripts".bindings]]
+        key=1
+        script="{}"
+        [entities.components."falx.scripts".bindings.overrides]
+        camera={{entity=1,component="falx.camera"}}
+        tour_ui={{entity=2,component="falx.ui_document"}}
+    "#,ui.uid,mode.uid).as_bytes()).unwrap().to_cooked().unwrap();
     app.set_dpi_scale(2.0);
     app.start_play_session(Default::default(), None, &scene, 1600, 720)
         .unwrap();

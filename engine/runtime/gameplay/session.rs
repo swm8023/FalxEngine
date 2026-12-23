@@ -200,8 +200,8 @@ impl PlaySession {
     /// `PlayConfig` defaults) without clearing `GameInstance`.
     pub fn bind_scene(&mut self, scene_uid: Option<AssetUid>, scene: &SceneAsset) {
         self.active_scene_uid = scene_uid;
-        self.pending_game_mode_uid = scene.gameplay.game_mode.or(self.config.default_game_mode);
-        self.pending_initial_ui_uid = scene.gameplay.initial_ui.or(self.config.default_ui);
+        self.pending_game_mode_uid = scene.entities.iter().find_map(|e|e.read::<crate::ecs::fields::Scripts>().ok()??.bindings.first().map(|b|b.script)).or(self.config.default_game_mode);
+        self.pending_initial_ui_uid = scene.entities.iter().find_map(|e|Some(e.read::<crate::ecs::fields::UiDocument>().ok()??.asset)).or(self.config.default_ui);
         self.initial_ui_mounted = false;
         self.started = false;
         self.host = None;

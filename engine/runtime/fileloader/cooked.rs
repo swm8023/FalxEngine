@@ -22,13 +22,7 @@ pub const IBL_MAGIC: &[u8; 8] = b"FLXIBL01";
 pub const MATERIAL_MAGIC: &[u8; 8] = b"FLXMAT01";
 pub const ANIMATION_MAGIC: &[u8; 8] = b"FLXANM01";
 pub const SCENE_V3_MAGIC: &[u8; 8] = b"FLXSCN03";
-const SCENE_LEGACY_VERSION: u32 = 1;
-const SCENE_POST_PROCESS_VERSION: u32 = 2;
-const SCENE_LIGHTING_VERSION: u32 = 3;
-const SCENE_AREA_VERSION: u32 = 4;
-const SCENE_LAYER_MASK_VERSION: u32 = 5;
-const SCENE_LIGHTING_PATH_VERSION: u32 = 6;
-const SCENE_GAMEPLAY_VERSION: u32 = 7;
+const ECS_SCENE_VERSION:u32=8;
 pub const DEFAULT_RENDER_LAYER_MASK: u32 = 1;
 const MESH_LIGHTMAP_VERSION: u32 = 2;
 const MATERIAL_SURFACE_VERSION: u32 = 2;
@@ -1522,18 +1516,6 @@ pub enum LightKind {
     Rect = 3,
 }
 
-impl LightKind {
-    fn from_u8(v: u8) -> Result<Self> {
-        match v {
-            0 => Ok(Self::Directional),
-            1 => Ok(Self::Point),
-            2 => Ok(Self::Spot),
-            3 => Ok(Self::Rect),
-            _ => Err(Error("invalid light kind".into())),
-        }
-    }
-}
-
 /// Baked, diffuse irradiance divided by pi. Atlas RGB stores sqrt(E/scale),
 /// independent of the surface albedo. UV1 selects the per-instance chart.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1566,75 +1548,9 @@ impl Lightmap {
         )
     }
 
-    fn write(&self, w: &mut Writer) {
-        w.bytes(self.texture.as_bytes());
-        for f in self.uv_transform {
-            w.f32(f);
-        }
-        w.f32(self.scale);
-        w.bool(self.baked_model.is_some());
-        if let Some(model) = self.baked_model {
-            for f in model {
-                w.f32(f);
-            }
-        }
-    }
-
-    fn read(r: &mut Reader<'_>) -> Result<Self> {
-        let texture = AssetUid::from_bytes(r.fixed::<16>()?);
-        let uv_transform = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
-        let scale = r.f32()?;
-        let baked_model = if r.bool()? {
-            let mut model = [0.; 16];
-            for f in &mut model {
-                *f = r.f32()?;
-            }
-            Some(model)
-        } else {
-            None
-        };
-        Ok(Self {
-            texture,
-            uv_transform,
-            scale,
-            baked_model,
-        })
-    }
 }
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct MeshRendererData {
-    pub mesh: AssetUid,
-    pub materials: Vec<Option<AssetUid>>,
-    pub cast_shadow: bool,
-    pub receive_shadow: bool,
-    pub lightmap: Option<Lightmap>,
-    /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
-    pub reflection_plane: Option<[f32; 4]>,
-    pub render_layer_mask: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LightData {
-    pub kind: LightKind,
-    pub color: [f32; 3],
-    pub intensity: f32,
-    pub range: f32,
-    pub inner_cone: f32,
-    pub outer_cone: f32,
-    pub cast_shadow: bool,
-    pub shadow_bias: f32,
-    /// Point/spot emitter radius in metres. For a directional light this
-    /// is the tangent of its angular half-width (radius at a distance of 1 m).
-    pub source_radius: f32,
-    /// Width and height of a local XY emitter, facing local -Z.
-    pub rect_size: [f32; 2],
-    /// Fraction of direct diffuse already present in a valid static bake.
-    pub baked_diffuse: f32,
-    /// Peak amplitude of deterministic temporal intensity modulation.
-    pub flicker: f32,
-}
-
+pub use crate::ecs::fields::{LightSpec as LightData, MeshRendererSpec as MeshRendererData, EnvironmentSpec as EnvironmentData, AnimatorSpec as AnimatorData};
+use crate::ecs::{document::{Record,Document},fields::{DisplayName,Pose,Visible,Hierarchy,CameraSpec}};
 impl Default for LightData {
     fn default() -> Self {
         Self {
@@ -1695,16 +1611,6 @@ impl ReflectionProbe {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EnvironmentData {
-    pub ibl: Option<AssetUid>,
-    pub skybox_intensity: f32,
-    pub ibl_intensity: f32,
-    pub ambient_color: [f32; 3],
-    pub ambient_intensity: f32,
-    pub probe: Option<ReflectionProbe>,
-}
-
 impl Default for EnvironmentData {
     fn default() -> Self {
         Self {
@@ -1718,16 +1624,9 @@ impl Default for EnvironmentData {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AnimatorData {
-    pub clip: AssetUid,
-    pub speed: f32,
-    pub playing: bool,
-    pub looping: bool,
-}
-
+/// Temporary projection for the renderer and preview templates. Never serialized.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SceneEntityData {
+pub struct RenderBundle {
     pub id: u32,
     pub parent: Option<u32>,
     pub name: String,
@@ -1740,13 +1639,41 @@ pub struct SceneEntityData {
     pub animator: Option<AnimatorData>,
 }
 
-#[derive(Clone, Debug, PartialEq, Default)]
+impl RenderBundle{
+ pub fn project(e:&Record)->Result<Self>{
+    let t=e.require::<Pose>()?;
+    Ok(Self{
+      id:e.id,name:e.require::<DisplayName>()?.value,parent:e.require::<Hierarchy>()?.parent,
+      transform:Transform{translation:t.translation,rotation:t.rotation,scale:t.scale},
+      visible:e.read::<Visible>()?.is_none_or(|v|v.value),
+      mesh_renderer:e.read()?,light:e.read()?,environment:e.read()?,animator:e.read()?,
+      camera:e.read::<CameraSpec>()?.map(|c| CameraData{
+         pose:CameraPose{eye:c.eye,look_at:c.look_at,near:c.near,far:c.far,fov_y:c.fov_y},is_main:c.is_main,exposure:c.exposure
+      })
+    })
+ }
+ pub fn record(self,order:u32)->Record{
+   let mut r=Record::new(self.id);
+   r.put(DisplayName{value:self.name});r.put(Hierarchy{parent:self.parent,order});
+   let t=self.transform;
+   r.put(Pose{translation:t.translation,rotation:t.rotation,scale:t.scale});
+   r.put(Visible{value:self.visible});
+   if let Some(v)=self.light{r.put(v);}
+   if let Some(v)=self.environment{r.put(v);}
+   if let Some(v)=self.mesh_renderer{r.put(v);}
+   if let Some(v)=self.animator{r.put(v);}
+   if let Some(c)=self.camera{r.put(CameraSpec{eye:c.pose.eye,look_at:c.pose.look_at,fov_y:c.pose.fov_y,near:c.pose.near,far:c.pose.far,is_main:c.is_main,exposure:c.exposure});}
+   r
+ }
+}
+
+#[derive(Clone, Debug, PartialEq, Default,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SceneAsset {
     pub lighting_path: LightingPath,
     pub post_process: PostProcessSettings,
-    pub gameplay: SceneGameplayData,
     pub name: String,
-    pub entities: Vec<SceneEntityData>,
+    pub entities: Vec<Record>,
 }
 
 impl SceneAsset {
@@ -1756,9 +1683,12 @@ impl SceneAsset {
             self.entities.len() <= MAX_SCENE_ENTITIES,
             "too many scene entities",
         )?;
-        let mut ids = BTreeSet::new();
-        for e in &self.entities {
-            ensure(e.id > 0 && ids.insert(e.id), "duplicate or zero entity id")?;
+        let mut doc=Document::new("scene",AssetUid::deterministic("falx","validate"),self.name.clone());
+        doc.entities=self.entities.clone();
+        doc.next_id=self.entities.iter().map(|e|e.id).max().unwrap_or(0).saturating_add(1);
+        doc.normalize()?;
+        for row in &self.entities {
+            let e=RenderBundle::project(row)?;
             ensure(e.transform.valid(), "invalid entity transform")?;
             if let Some(cam) = &e.camera {
                 ensure(cam.pose.valid(), "invalid camera pose")?;
@@ -1796,460 +1726,24 @@ impl SceneAsset {
                 )?;
             }
         }
-        for e in &self.entities {
-            if let Some(parent) = e.parent {
-                ensure(
-                    parent != e.id && ids.contains(&parent),
-                    "invalid entity parent",
-                )?;
-            }
-        }
         Ok(())
     }
-
-    pub fn dependencies(&self) -> Vec<AssetUid> {
-        let mut deps = BTreeSet::new();
-        if let Some(gm) = self.gameplay.game_mode
-            && !gm.is_nil()
-        {
-            deps.insert(gm);
-        }
-        if let Some(ui) = self.gameplay.initial_ui
-            && !ui.is_nil()
-        {
-            deps.insert(ui);
-        }
-        for e in &self.entities {
-            if let Some(mr) = &e.mesh_renderer {
-                if let Some(map) = mr.lightmap {
-                    deps.insert(map.texture);
-                }
-                if !mr.mesh.is_nil() {
-                    deps.insert(mr.mesh);
-                }
-                for mat in mr.materials.iter().flatten() {
-                    if !mat.is_nil() {
-                        deps.insert(*mat);
-                    }
-                }
-            }
-            if let Some(env) = &e.environment
-                && let Some(ibl) = env.ibl
-                && !ibl.is_nil()
-            {
-                deps.insert(ibl);
-            }
-            if let Some(anim) = &e.animator
-                && !anim.clip.is_nil()
-            {
-                deps.insert(anim.clip);
-            }
-        }
-        deps.into_iter().collect()
+    pub fn dependencies(&self)->Vec<AssetUid>{
+      self.entities.iter().flat_map(Record::dependencies).collect::<BTreeSet<_>>().into_iter().collect()
     }
-
-    pub fn encode(&self) -> Result<Vec<u8>> {
+    pub fn encode(&self)->Result<Vec<u8>>{
         self.validate()?;
-        let mut w = Writer::default();
-        w.bytes(SCENE_V3_MAGIC);
-        let with_gameplay = !self.gameplay.is_empty();
-        let with_lighting_path = with_gameplay || self.lighting_path != LightingPath::Deferred;
-        let with_layer_mask = self.entities.iter().any(|e| {
-            e.mesh_renderer
-                .as_ref()
-                .is_some_and(|m| m.render_layer_mask != DEFAULT_RENDER_LAYER_MASK)
-        });
-        let with_area = with_lighting_path
-            || with_layer_mask
-            || self.entities.iter().any(|e| {
-                e.mesh_renderer
-                    .as_ref()
-                    .is_some_and(|m| m.reflection_plane.is_some())
-                    || e.light.is_some_and(|l| {
-                        l.kind == LightKind::Rect
-                            || l.rect_size != [1., 1.]
-                            || l.baked_diffuse != 0.
-                            || l.flicker != 0.
-                    })
-            });
-        let with_lighting = with_area
-            || self.entities.iter().any(|e| {
-                e.light.is_some_and(|l| l.source_radius != 0.)
-                    || e.environment.is_some_and(|env| env.probe.is_some())
-                    || e.mesh_renderer
-                        .as_ref()
-                        .is_some_and(|m| m.lightmap.is_some())
-            });
-        let with_settings = with_lighting || self.post_process != PostProcessSettings::default();
-        w.u32(if with_gameplay {
-            SCENE_GAMEPLAY_VERSION
-        } else if with_lighting_path {
-            SCENE_LIGHTING_PATH_VERSION
-        } else if with_layer_mask {
-            SCENE_LAYER_MASK_VERSION
-        } else if with_area {
-            SCENE_AREA_VERSION
-        } else if with_lighting {
-            SCENE_LIGHTING_VERSION
-        } else if with_settings {
-            SCENE_POST_PROCESS_VERSION
-        } else {
-            SCENE_LEGACY_VERSION
-        });
-        w.string(&self.name);
-        w.u32(self.entities.len() as u32);
-        for e in &self.entities {
-            w.u32(e.id);
-            w.u32(e.parent.unwrap_or(0));
-            w.string(&e.name);
-            for f in e
-                .transform
-                .translation
-                .into_iter()
-                .chain(e.transform.rotation)
-                .chain(e.transform.scale)
-            {
-                w.f32(f);
-            }
-            w.bool(e.visible);
-            let mut flags = 0_u8;
-            if e.mesh_renderer.is_some() {
-                flags |= 1 << 0;
-            }
-            if e.light.is_some() {
-                flags |= 1 << 1;
-            }
-            if e.camera.is_some() {
-                flags |= 1 << 2;
-            }
-            if e.environment.is_some() {
-                flags |= 1 << 3;
-            }
-            if e.animator.is_some() {
-                flags |= 1 << 4;
-            }
-            if e.mesh_renderer
-                .as_ref()
-                .is_some_and(|m| m.lightmap.is_some())
-            {
-                flags |= 1 << 5;
-            }
-            if e.mesh_renderer
-                .as_ref()
-                .is_some_and(|m| m.reflection_plane.is_some())
-            {
-                flags |= 1 << 6;
-            }
-            if e.mesh_renderer
-                .as_ref()
-                .is_some_and(|m| m.render_layer_mask != DEFAULT_RENDER_LAYER_MASK)
-            {
-                flags |= 1 << 7;
-            }
-            w.u8(flags);
-            if let Some(mr) = &e.mesh_renderer {
-                w.bytes(mr.mesh.as_bytes());
-                w.u32(mr.materials.len() as u32);
-                for mat in &mr.materials {
-                    write_opt_uid(&mut w, *mat);
-                }
-                w.bool(mr.cast_shadow);
-                w.bool(mr.receive_shadow);
-                if let Some(map) = &mr.lightmap {
-                    map.write(&mut w);
-                }
-                if let Some(plane) = mr.reflection_plane {
-                    for f in plane {
-                        w.f32(f);
-                    }
-                }
-                if mr.render_layer_mask != DEFAULT_RENDER_LAYER_MASK {
-                    w.u32(mr.render_layer_mask);
-                }
-            }
-            if let Some(l) = &e.light {
-                w.u8(l.kind as u8);
-                for f in l.color {
-                    w.f32(f);
-                }
-                w.f32(l.intensity);
-                w.f32(l.range);
-                w.f32(l.inner_cone);
-                w.f32(l.outer_cone);
-                w.bool(l.cast_shadow);
-                w.f32(l.shadow_bias);
-                if with_lighting {
-                    w.f32(l.source_radius);
-                }
-                if with_area {
-                    for f in [l.rect_size[0], l.rect_size[1], l.baked_diffuse, l.flicker] {
-                        w.f32(f);
-                    }
-                }
-            }
-            if let Some(c) = &e.camera {
-                for f in c.pose.eye.into_iter().chain(c.pose.look_at) {
-                    w.f32(f);
-                }
-                w.f32(c.pose.fov_y);
-                w.f32(c.pose.near);
-                w.f32(c.pose.far);
-                w.bool(c.is_main);
-                w.f32(c.exposure);
-            }
-            if let Some(env) = &e.environment {
-                write_opt_uid(&mut w, env.ibl);
-                w.f32(env.skybox_intensity);
-                w.f32(env.ibl_intensity);
-                for f in env.ambient_color {
-                    w.f32(f);
-                }
-                w.f32(env.ambient_intensity);
-                if with_lighting {
-                    w.bool(env.probe.is_some());
-                    if let Some(probe) = env.probe {
-                        for f in probe.position.into_iter().chain(probe.min).chain(probe.max) {
-                            w.f32(f);
-                        }
-                    }
-                }
-            }
-            if let Some(anim) = &e.animator {
-                w.bytes(anim.clip.as_bytes());
-                w.f32(anim.speed);
-                w.bool(anim.playing);
-                w.bool(anim.looping);
-            }
-        }
-        if with_settings {
-            // A bounded, named record keeps the scene payload independent of
-            // Rust field order and shares the editor's serialization schema.
-            let json = serde_json::to_string(&self.post_process)
-                .map_err(|e| Error(format!("encode scene post_process: {e}")))?;
-            w.string(&json);
-        }
-        if with_lighting_path {
-            w.string(self.lighting_path.as_str());
-        }
-        if with_gameplay {
-            write_opt_uid(&mut w, self.gameplay.game_mode);
-            write_opt_uid(&mut w, self.gameplay.initial_ui);
-        }
-        Ok(w.0)
+        let data=serde_json::to_vec(self).map_err(|e|Error(e.to_string()))?;
+        let mut w=Writer::default();w.bytes(SCENE_V3_MAGIC);w.u32(ECS_SCENE_VERSION);w.u32(data.len() as u32);w.bytes(&data);Ok(w.0)
     }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(bytes);
-        ensure(r.bytes(8)? == SCENE_V3_MAGIC, "invalid scene v3 signature")?;
-        let version = r.u32()?;
-        if !matches!(
-            version,
-            SCENE_LEGACY_VERSION
-                | SCENE_POST_PROCESS_VERSION
-                | SCENE_LIGHTING_VERSION
-                | SCENE_AREA_VERSION
-                | SCENE_LAYER_MASK_VERSION
-                | SCENE_LIGHTING_PATH_VERSION
-                | SCENE_GAMEPLAY_VERSION
-        ) {
-            return Err(Error(format!(
-                "unsupported scene payload version {version}"
-            )));
-        }
-        let name = r.string(256)?;
-        let count = r.u32()? as usize;
-        ensure(count <= MAX_SCENE_ENTITIES, "too many scene entities")?;
-        let mut entities = Vec::with_capacity(count);
-        for _ in 0..count {
-            let id = r.u32()?;
-            let parent_raw = r.u32()?;
-            let parent = (parent_raw != 0).then_some(parent_raw);
-            let ename = r.string(256)?;
-            let transform = Transform {
-                translation: [r.f32()?, r.f32()?, r.f32()?],
-                rotation: [r.f32()?, r.f32()?, r.f32()?],
-                scale: [r.f32()?, r.f32()?, r.f32()?],
-            };
-            let visible = r.bool()?;
-            let flags = r.u8()?;
-            ensure(flags & 0x80 == 0, "unsupported scene component")?;
-            let has_layer_mask = flags & (1 << 7) != 0;
-            ensure(
-                !has_layer_mask || (version >= SCENE_LAYER_MASK_VERSION && flags & 1 != 0),
-                "unsupported render layer mask",
-            )?;
-            let has_plane = flags & (1 << 6) != 0;
-            ensure(
-                !has_plane || (version >= SCENE_AREA_VERSION && flags & 1 != 0),
-                "unsupported reflection plane",
-            )?;
-            let has_lightmap = flags & (1 << 5) != 0;
-            ensure(
-                !has_lightmap || (version >= SCENE_LIGHTING_VERSION && flags & 1 != 0),
-                "unsupported lightmap component",
-            )?;
-            let mesh_renderer = if flags & (1 << 0) != 0 {
-                let mesh = AssetUid::from_bytes(r.fixed::<16>()?);
-                let mcount = r.u32()? as usize;
-                ensure(mcount <= MAX_SUBMESHES, "too many material slots")?;
-                let mut materials = Vec::with_capacity(mcount);
-                for _ in 0..mcount {
-                    materials.push(read_opt_uid(&mut r)?);
-                }
-                let cast_shadow = r.bool()?;
-                let receive_shadow = r.bool()?;
-                Some(MeshRendererData {
-                    mesh,
-                    materials,
-                    cast_shadow,
-                    receive_shadow,
-                    lightmap: if has_lightmap {
-                        Some(Lightmap::read(&mut r)?)
-                    } else {
-                        None
-                    },
-                    reflection_plane: if has_plane {
-                        Some([r.f32()?, r.f32()?, r.f32()?, r.f32()?])
-                    } else {
-                        None
-                    },
-                    render_layer_mask: if has_layer_mask {
-                        r.u32()?
-                    } else {
-                        DEFAULT_RENDER_LAYER_MASK
-                    },
-                })
-            } else {
-                None
-            };
-            let light = if flags & (1 << 1) != 0 {
-                Some(LightData {
-                    kind: {
-                        let kind = LightKind::from_u8(r.u8()?)?;
-                        ensure(
-                            version >= SCENE_AREA_VERSION || kind != LightKind::Rect,
-                            "invalid legacy light kind",
-                        )?;
-                        kind
-                    },
-                    color: [r.f32()?, r.f32()?, r.f32()?],
-                    intensity: r.f32()?,
-                    range: r.f32()?,
-                    inner_cone: r.f32()?,
-                    outer_cone: r.f32()?,
-                    cast_shadow: r.bool()?,
-                    shadow_bias: r.f32()?,
-                    source_radius: if version >= SCENE_LIGHTING_VERSION {
-                        r.f32()?
-                    } else {
-                        0.
-                    },
-                    rect_size: if version >= SCENE_AREA_VERSION {
-                        [r.f32()?, r.f32()?]
-                    } else {
-                        [1., 1.]
-                    },
-                    baked_diffuse: if version >= SCENE_AREA_VERSION {
-                        r.f32()?
-                    } else {
-                        0.
-                    },
-                    flicker: if version >= SCENE_AREA_VERSION {
-                        r.f32()?
-                    } else {
-                        0.
-                    },
-                })
-            } else {
-                None
-            };
-            let camera = if flags & (1 << 2) != 0 {
-                Some(CameraData {
-                    pose: CameraPose {
-                        eye: [r.f32()?, r.f32()?, r.f32()?],
-                        look_at: [r.f32()?, r.f32()?, r.f32()?],
-                        fov_y: r.f32()?,
-                        near: r.f32()?,
-                        far: r.f32()?,
-                    },
-                    is_main: r.bool()?,
-                    exposure: r.f32()?,
-                })
-            } else {
-                None
-            };
-            let environment = if flags & (1 << 3) != 0 {
-                Some(EnvironmentData {
-                    ibl: read_opt_uid(&mut r)?,
-                    skybox_intensity: r.f32()?,
-                    ibl_intensity: r.f32()?,
-                    ambient_color: [r.f32()?, r.f32()?, r.f32()?],
-                    ambient_intensity: r.f32()?,
-                    probe: if version >= SCENE_LIGHTING_VERSION && r.bool()? {
-                        Some(ReflectionProbe {
-                            position: [r.f32()?, r.f32()?, r.f32()?],
-                            min: [r.f32()?, r.f32()?, r.f32()?],
-                            max: [r.f32()?, r.f32()?, r.f32()?],
-                        })
-                    } else {
-                        None
-                    },
-                })
-            } else {
-                None
-            };
-            let animator = if flags & (1 << 4) != 0 {
-                Some(AnimatorData {
-                    clip: AssetUid::from_bytes(r.fixed::<16>()?),
-                    speed: r.f32()?,
-                    playing: r.bool()?,
-                    looping: r.bool()?,
-                })
-            } else {
-                None
-            };
-            entities.push(SceneEntityData {
-                id,
-                parent,
-                name: ename,
-                transform,
-                visible,
-                mesh_renderer,
-                light,
-                camera,
-                environment,
-                animator,
-            });
-        }
-        let post_process = if version >= SCENE_POST_PROCESS_VERSION {
-            serde_json::from_str(&r.string(16 * 1024)?)
-                .map_err(|e| Error(format!("decode scene post_process: {e}")))?
-        } else {
-            PostProcessSettings::default()
-        };
-        let lighting_path = if version >= SCENE_LIGHTING_PATH_VERSION {
-            LightingPath::parse(&r.string(64)?)?
-        } else {
-            LightingPath::Deferred
-        };
-        let gameplay = if version >= SCENE_GAMEPLAY_VERSION {
-            SceneGameplayData {
-                game_mode: read_opt_uid(&mut r)?,
-                initial_ui: read_opt_uid(&mut r)?,
-            }
-        } else {
-            SceneGameplayData::default()
-        };
+    pub fn decode(bytes:&[u8])->Result<Self>{
+        let mut r=Reader::new(bytes);
+        ensure(r.bytes(8)?==SCENE_V3_MAGIC && r.u32()?==ECS_SCENE_VERSION,"unsupported ECS scene format")?;
+        let size=r.u32()? as usize;
+        let data=r.bytes(size)?;
         r.done()?;
-        let scene = Self {
-            lighting_path,
-            gameplay,
-            name,
-            entities,
-            post_process,
-        };
-        scene.validate()?;
-        Ok(scene)
+        let scene:Self=serde_json::from_slice(data).map_err(|e|Error(e.to_string()))?;
+        scene.validate()?; Ok(scene)
     }
 }
 
@@ -2454,10 +1948,10 @@ mod tests {
             CookedAsset::UiLayout(UiLayoutAsset {
                 name: "Hud".into(),
                 default_font: None,
-                nodes: vec![UiNodeDef {
+                nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![UiNodeDef {
                     id: "root".into(),
                     ..Default::default()
-                }],
+                }]),
             }),
             CookedAsset::Script(ScriptAsset {
                 name: "mode".into(),
@@ -2484,13 +1978,13 @@ mod tests {
     fn scene_post_process_versioned_payload() {
         // FLXSCN03, version 1, empty name, no entities.
         let legacy = b"FLXSCN03\x01\0\0\0\0\0\0\0\0\0\0\0";
-        let mut scene = SceneAsset::decode(legacy).unwrap();
-        assert_eq!(scene.encode().unwrap(), legacy);
+        assert!(SceneAsset::decode(legacy).is_err());
+        let mut scene=SceneAsset::default();
         assert!(!scene.post_process.enabled());
         // Even a disabled effect's parameters must round-trip.
         scene.post_process.bloom_intensity = 1.35;
         let mut payload = scene.encode().unwrap();
-        assert_eq!(&payload[8..12], &2u32.to_le_bytes());
+        assert_eq!(&payload[8..12], &ECS_SCENE_VERSION.to_le_bytes());
         assert_eq!(SceneAsset::decode(&payload).unwrap(), scene);
         assert!(
             SceneAsset::decode(&payload[..payload.len() - 1])
@@ -2512,9 +2006,8 @@ mod tests {
         let mut scene = SceneAsset {
             lighting_path: LightingPath::Deferred,
             post_process: Default::default(),
-            gameplay: Default::default(),
             name: "SwitchScene".into(),
-            entities: vec![SceneEntityData {
+            entities: vec![RenderBundle {
                 id: 1,
                 parent: None,
                 name: "Rig".into(),
@@ -2525,10 +2018,10 @@ mod tests {
                 camera: Some(CameraData::default()),
                 environment: Some(EnvironmentData::default()),
                 animator: None,
-            }],
+            }.record(0)],
         };
         let default_bytes = scene.encode().unwrap();
-        assert_eq!(&default_bytes[8..12], &SCENE_LEGACY_VERSION.to_le_bytes());
+        assert_eq!(&default_bytes[8..12], &ECS_SCENE_VERSION.to_le_bytes());
         assert_eq!(SceneAsset::decode(&default_bytes).unwrap(), scene);
 
         for path in [
@@ -2538,40 +2031,11 @@ mod tests {
         ] {
             scene.lighting_path = path;
             let bytes = scene.encode().unwrap();
-            assert_eq!(&bytes[8..12], &SCENE_LIGHTING_PATH_VERSION.to_le_bytes());
+            assert_eq!(&bytes[8..12], &ECS_SCENE_VERSION.to_le_bytes());
             let decoded = SceneAsset::decode(&bytes).unwrap();
             assert_eq!(decoded, scene);
             assert!(SceneAsset::decode(&bytes[..bytes.len() - 1]).is_err());
         }
-    }
-
-    #[test]
-    fn scene_gameplay_v7_roundtrip_and_v6_compatibility() {
-        let gm_uid = AssetUid::deterministic("test", "/scripts/arena_mode");
-        let ui_uid = AssetUid::deterministic("test", "/assets/ui/arena_hud");
-        let mut scene = SceneAsset {
-            lighting_path: LightingPath::Forward,
-            post_process: Default::default(),
-            gameplay: Default::default(),
-            name: "Arena".into(),
-            entities: vec![],
-        };
-        let v6_bytes = scene.encode().unwrap();
-        assert_eq!(&v6_bytes[8..12], &SCENE_LIGHTING_PATH_VERSION.to_le_bytes());
-        let decoded_v6 = SceneAsset::decode(&v6_bytes).unwrap();
-        assert!(decoded_v6.gameplay.is_empty());
-
-        scene.gameplay = SceneGameplayData {
-            game_mode: Some(gm_uid),
-            initial_ui: Some(ui_uid),
-        };
-        let v7_bytes = scene.encode().unwrap();
-        assert_eq!(&v7_bytes[8..12], &SCENE_GAMEPLAY_VERSION.to_le_bytes());
-        let decoded_v7 = SceneAsset::decode(&v7_bytes).unwrap();
-        assert_eq!(decoded_v7, scene);
-        assert!(decoded_v7.dependencies().contains(&gm_uid));
-        assert!(decoded_v7.dependencies().contains(&ui_uid));
-        assert!(SceneAsset::decode(&v7_bytes[..v7_bytes.len() - 1]).is_err());
     }
 
     #[test]
@@ -2662,13 +2126,12 @@ mod tests {
         };
         let mut scene = SceneAsset {
             lighting_path: Default::default(),
-            gameplay: Default::default(),
             name: "Study".into(),
             post_process: PostProcessSettings {
                 local_exposure: true,
                 ..Default::default()
             },
-            entities: vec![SceneEntityData {
+            entities: vec![RenderBundle {
                 id: 1,
                 parent: None,
                 name: "Desk".into(),
@@ -2689,7 +2152,7 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-            }],
+            }.record(1)],
         };
         let verify = |scene: &SceneAsset, version: u32| {
             let payload = scene.encode().unwrap();
@@ -2697,46 +2160,21 @@ mod tests {
             assert_eq!(SceneAsset::decode(&payload).unwrap(), *scene);
             assert!(scene.dependencies().contains(&tex));
         };
-        verify(&scene, SCENE_LIGHTING_VERSION);
-        scene.entities[0]
-            .mesh_renderer
-            .as_mut()
-            .unwrap()
-            .reflection_plane = Some([0., 1., 0., -0.78]);
-        verify(&scene, SCENE_AREA_VERSION);
-        let mut invalid = scene.encode().unwrap();
-        invalid[8..12].copy_from_slice(&SCENE_LIGHTING_VERSION.to_le_bytes());
+        verify(&scene,ECS_SCENE_VERSION);
+        let row=&mut scene.entities[0];
+        row.components.get_mut("falx.mesh_renderer").unwrap()["reflection_plane"]=serde_json::json!([0.,1.,0.,-0.78]);
+        row.put(LightData{kind:LightKind::Rect,rect_size:[1.8,2.9],baked_diffuse:0.75,flicker:0.04,..Default::default()});
+        verify(&scene,ECS_SCENE_VERSION);
+        let mut invalid=scene.encode().unwrap();
+        invalid[8..12].copy_from_slice(&7u32.to_le_bytes());
         assert!(SceneAsset::decode(&invalid).is_err());
-        scene.entities[0].light = Some(LightData {
-            kind: LightKind::Rect,
-            rect_size: [1.8, 2.9],
-            baked_diffuse: 0.75,
-            flicker: 0.04,
-            ..Default::default()
-        });
-        verify(&scene, SCENE_AREA_VERSION);
-        for plane in [[0., 2., 0., 0.], [0.; 4], [0., 1., 0., f32::NAN]] {
-            scene.entities[0]
-                .mesh_renderer
-                .as_mut()
-                .unwrap()
-                .reflection_plane = Some(plane);
+        for plane in [[0.,2.,0.,0.],[0.;4],[0.,1.,0.,f32::NAN]]{
+            scene.entities[0].components.get_mut("falx.mesh_renderer").unwrap()["reflection_plane"]=serde_json::json!(plane);
             assert!(scene.encode().is_err());
         }
-        scene.entities[0]
-            .mesh_renderer
-            .as_mut()
-            .unwrap()
-            .reflection_plane = None;
-        verify(&scene, SCENE_AREA_VERSION);
-        scene.entities[0]
-            .mesh_renderer
-            .as_mut()
-            .unwrap()
-            .lightmap
-            .as_mut()
-            .unwrap()
-            .uv_transform[2] = 0.9;
+        let mr=scene.entities[0].components.get_mut("falx.mesh_renderer").unwrap();
+        mr.as_object_mut().unwrap().remove("reflection_plane");
+        mr["lightmap"]["uv_transform"][2]=serde_json::json!(0.9);
         assert!(scene.encode().is_err());
     }
 
@@ -2888,10 +2326,9 @@ mod tests {
         let scene = SceneAsset {
             lighting_path: Default::default(),
             post_process: Default::default(),
-            gameplay: Default::default(),
             name: "SmallScene".into(),
             entities: vec![
-                SceneEntityData {
+                RenderBundle {
                     id: 1,
                     parent: None,
                     name: "Root".into(),
@@ -2910,8 +2347,8 @@ mod tests {
                         playing: true,
                         looping: true,
                     }),
-                },
-                SceneEntityData {
+                }.record(2),
+                RenderBundle {
                     id: 2,
                     parent: Some(1),
                     name: "Hero".into(),
@@ -2933,7 +2370,7 @@ mod tests {
                     camera: None,
                     environment: None,
                     animator: None,
-                },
+                }.record(3),
             ],
         };
         assert_eq!(SceneAsset::decode(&scene.encode().unwrap()).unwrap(), scene);
