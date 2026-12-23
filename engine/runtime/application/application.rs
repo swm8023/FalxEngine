@@ -1,4 +1,4 @@
-use crate::ecs::EcsWorldExt;
+use crate::ecs::{EcsWorldExt, ecs_stage};
 use crate::fileloader::cooked::SceneAsset;
 use crate::fileloader::uid::AssetUid;
 use crate::foundation::{
@@ -453,11 +453,15 @@ impl Application {
 
             if let Some(mut session) = self.play_session.take() {
                 if let Some(w) = self.worlds.get_mut(&pwid) {
-                    // Stage 1: Input state update
-                    if !w.ecs.contains_resource::<InputState>() {
-                        w.ecs.insert_resource(InputState::default());
+                    #[cfg(feature = "ecs-monitor")]
+                    if let Some(capture) = &mut w.monitor {
+                        capture.begin(&w.systems);
                     }
-                    {
+                    // Stage 1: Input state update
+                    ecs_stage!(w, "InputState::begin_frame", {
+                        if !w.ecs.contains_resource::<InputState>() {
+                            w.ecs.insert_resource(InputState::default());
+                        }
                         let mut input = w.ecs.resource_mut::<InputState>();
                         input.begin_frame();
                         input.set_viewport(vp_size[0], vp_size[1], dpi);
@@ -466,21 +470,35 @@ impl Application {
                         }
                         vp_size = input.viewport_size;
                         effective_dpi = input.dpi_scale;
-                    }
+                    });
 
                     // Stage 2: Mount initial UI + pre-layout + UI HitTest / Widget State Machines
-                    ensure_ui_resources(&mut w.ecs);
-                    session.reconcile_ui(w, &self.assets);
-                    update_ui_layout(&mut w.ecs, Some(&self.assets), vp_size, effective_dpi);
+                    ecs_stage!(w, "reconcile_ui", {
+                        ensure_ui_resources(&mut w.ecs);
+                        session.reconcile_ui(w, &self.assets);
+                    });
+                    ecs_stage!(
+                        w,
+                        "update_ui_layout (pre)",
+                        update_ui_layout(&mut w.ecs, Some(&self.assets), vp_size, effective_dpi)
+                    );
                     let ui_events = if session.is_running() {
-                        process_ui_interaction(&mut w.ecs, dt)
+                        ecs_stage!(
+                            w,
+                            "process_ui_interaction",
+                            process_ui_interaction(&mut w.ecs, dt)
+                        )
                     } else {
                         Vec::new()
                     };
 
                     // Stage 3: Entity Rhai / Rust hooks + deferred UI commands
                     if session.is_running() {
-                        session.step_gameplay(w, &self.assets, &ui_events, dt);
+                        ecs_stage!(
+                            w,
+                            "step_gameplay",
+                            session.step_gameplay(w, &self.assets, &ui_events, dt)
+                        );
                     }
                 }
                 play_sim_dt = if session.is_running() { dt } else { 0.0 };
@@ -503,8 +521,16 @@ impl Application {
                     w.update(&self.assets, play_sim_dt);
                     w.validate()?;
                 }
-                update_ui_layout(&mut w.ecs, Some(&self.assets), vp_size, effective_dpi);
-                let draw_list = extract_ui_draw_list(&mut w.ecs, Some(&self.assets));
+                ecs_stage!(
+                    w,
+                    "update_ui_layout",
+                    update_ui_layout(&mut w.ecs, Some(&self.assets), vp_size, effective_dpi)
+                );
+                let draw_list = ecs_stage!(
+                    w,
+                    "extract_ui_draw_list",
+                    extract_ui_draw_list(&mut w.ecs, Some(&self.assets))
+                );
                 if let Some(session) = self.play_session.as_mut() {
                     session.last_ui_draw_list = Some(draw_list.clone());
                 }
@@ -528,6 +554,10 @@ impl Application {
             }
             let is_play_world = play_is_active && play_world_id == Some(wid);
             if !is_play_world {
+                #[cfg(feature = "ecs-monitor")]
+                if let Some(capture) = &mut w.monitor {
+                    capture.begin(&w.systems);
+                }
                 crate::profile_scope!(
                     crate::profiler::MODULE_CPU,
                     "Game::WorldUpdate",
@@ -542,13 +572,21 @@ impl Application {
                     let target = view.viewport.target;
                     if let Some(rt) = self.targets.get(&target) {
                         let dpi = self.viewport_dpi_scale.clamp(0.5, 4.);
-                        update_ui_layout(
-                            &mut w.ecs,
-                            Some(&self.assets),
-                            [rt.width.max(1) as f32 / dpi, rt.height.max(1) as f32 / dpi],
-                            dpi,
+                        ecs_stage!(
+                            w,
+                            "update_ui_layout",
+                            update_ui_layout(
+                                &mut w.ecs,
+                                Some(&self.assets),
+                                [rt.width.max(1) as f32 / dpi, rt.height.max(1) as f32 / dpi],
+                                dpi,
+                            )
                         );
-                        let draw_list = extract_ui_draw_list(&mut w.ecs, Some(&self.assets));
+                        let draw_list = ecs_stage!(
+                            w,
+                            "extract_ui_draw_list",
+                            extract_ui_draw_list(&mut w.ecs, Some(&self.assets))
+                        );
                         if !draw_list.is_empty() {
                             self.pending_ui_passes.push(UiPass {
                                 target,
@@ -562,7 +600,11 @@ impl Application {
             let cam_dt = if is_play_world { play_sim_dt } else { dt };
             let delta = {
                 crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::SceneSync", self.number);
-                extract_world_delta(w, &self.assets)
+                ecs_stage!(
+                    w,
+                    "extract_world_delta",
+                    extract_world_delta(w, &self.assets)
+                )
             };
             let mut cameras = Vec::new();
             for v in &w.views {
@@ -614,6 +656,10 @@ impl Application {
                         exposure: c.exposure,
                     });
                 }
+            }
+            #[cfg(feature = "ecs-monitor")]
+            if let Some(capture) = &mut w.monitor {
+                capture.finish(self.number, &w.systems);
             }
             extracted.push((delta, cameras));
         }

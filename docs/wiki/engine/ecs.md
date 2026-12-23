@@ -1,4 +1,4 @@
-> 摘要：从 Arena 小球和按钮入手，解释 Falx 的 ECS 数据、场景加载、帧顺序、渲染增量、Rust 和 Rhai 操作，以及换图、暂停和删除时的边界。
+> 摘要：从 Arena 小球和按钮入手，解释 Falx 的 ECS 数据、场景加载、帧顺序、渲染增量、Rust 和 Rhai 操作，以及如何用 ECS Monitor 查看存储和系统耗时。
 
 # Falx ECS 入门与实现指南
 
@@ -317,7 +317,18 @@ fn run_example() {
 
 [Schedule](../../../engine/runtime/ecs/bevy_ecs/src/schedule/schedule.rs#L441) 支持组合系统、排序和延迟命令。Falx 在 [World::update](../../../engine/runtime/scene/scene.rs) 留出调用点。仓库主路径里，输入、UI、实体脚本、动画、层级传播和提取都由 Rust 函数显式调用。要改帧顺序，优先读这两个入口。
 
-[默认执行器](../../../engine/runtime/ecs/bevy_ecs/src/schedule/executor/mod.rs#L46)在未开启 `multi_threaded` 时使用单线程。这个结论只针对 ECS 调度器。资源流送、渲染任务和图形后端有各自的并发机制。这里也没有开启 Bevy 的反射或通用序列化能力，场景能保存哪些字段由 Falx 的资源格式决定。
+[默认执行器](../../../engine/runtime/ecs/bevy_ecs/src/schedule/executor/mod.rs#L58)在未开启 `multi_threaded` 时使用单线程。这个结论只针对 ECS 调度器。资源流送、渲染任务和图形后端有各自的并发机制。这里也没有开启 Bevy 的反射或通用序列化能力，场景能保存哪些字段由 Falx 的资源格式决定。
+
+### 用 ECS Monitor 看存储和耗时
+
+在 Web 或 Windows 编辑器底部打开 **ECS Monitor**，也可以点 **弹出**，边试玩边观察。面板跟随本机当前视口的运行时世界。世界名称后的数字是实例号。进入 Play、切图或重建预览后，先核对实例号，再比较读数。
+
+- **性能分析** 按实际调用顺序列出输入、UI、玩法、动画、调度、层级传播和场景同步等阶段。示例工程可以有 0 个 Bevy System，动画和脚本仍会运行。脚本与 Rust 玩法钩子合计在 `step_gameplay` 中。调度器中的系统在 `Schedule::run` 下按执行顺序展开，包含自动插入的 `apply_deferred`。阶段合计只加顶层行，覆盖已测量的 ECS 工作，不包含渲染或整个游戏帧。
+- **找慢帧** 时先按平均或峰值排序，再点某行的峰值、顶部峰值或柱形图，冻结并查看对应帧。暂停监视器不影响游戏。历史窗口最多保留 120 帧，P95 取实际执行样本升序排列后第 `ceil(0.95 × 样本数)` 项。条件跳过的帧不参与平均值和 P95。浏览器可能测得 0.000 ms，短任务建议结合多帧平均看。暂停 Play 后，执行阶段变化会重新开始统计。
+- **Archetype** 显示精确组件组合。`S` 代表 SparseSet。点表号可跳到 **Table**，点关联原型数量可反查。**组件** 页按类型合计实体数，支持按名称或 `#组件编号` 查找。总实体数包含资源实体、UI 和引擎内部实体，通常大于层级树中的对象数。
+- **Table** 是可扩容的列式存储。当前实现没有固定尺寸的 Chunk。总容量按表累加槽位，共用表只算一次。顶部 Table 和 Archetype 显示非空数与总数。勾选 **含空项** 并按空槽最多排序，可找到实体已经迁走、仍保留容量的表。列宽之和只统计密集组件每行的内联字节，不包含堆分配、实体 ID 和变更标记。
+
+[监视器](../../../engine/editor/ui/src/panels/EcsMonitorPanel.tsx)约每 250 ms 读取一次[运行时快照](../../../engine/runtime/ecs/monitor.rs)。选中历史帧只回看耗时，存储页保留冻结时最近的快照。冻结、切走或收起面板会停止计时，继续后重新积累样本。逐系统耗时由[单线程执行器](../../../engine/runtime/ecs/bevy_ecs/src/schedule/executor/single_threaded.rs)记录，未提供计时的其他执行器显示空值。编辑器默认的 `profiler` 功能启用运行时 `ecs-monitor`，普通播放器构建不带此功能。
 
 ## 9. 编辑、试玩、切图与排错
 

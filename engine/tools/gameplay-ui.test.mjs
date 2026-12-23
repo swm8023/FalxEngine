@@ -52,6 +52,65 @@ async function waitForConsoleText(page, needle, timeout = 15000) {
   );
 }
 
+test("ECS Monitor follows live worlds, freezes frames and separates Play from edit", { timeout: 180000 }, async (t) => {
+  await mkdir("build/verification", { recursive: true });
+  const project = resolve(await mkdtemp("build/verification/ecs-monitor-"));
+  await copyFreshProject("examples/gameplay-ui-demo", project);
+  const server = await start(buildCli(), ["serve", "--project", project, "--port", "0", "--host", "127.0.0.1"]);
+  t.after(() => server.process.kill());
+  const browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1680, height: 1050 } });
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  await page.goto(server.base);
+  await page.waitForSelector('#viewport[data-pso-warm="true"]', { timeout: 60000 });
+  page.setDefaultTimeout(10000);
+  await page.click('[data-dock="ecs-monitor"]');
+  const panel = page.locator("#ecs-monitor");
+  await panel.getByText("step_animations").waitFor();
+  assert.equal(await panel.getAttribute("data-world"), "1");
+  assert.ok(Number(await panel.getAttribute("data-entities")) > 0);
+  await panel.getByRole("button", { name: "冻结" }).click();
+  const frame = await panel.getAttribute("data-frame");
+  assert.match(frame, /^\d+$/);
+  await panel.getByRole("button", { name: "Archetype", exact: true }).click();
+  await panel.getByRole("searchbox").fill("LocalTransform");
+  await panel.locator("tbody tr").filter({ hasText: "LocalTransform" }).first().waitFor();
+  const [popup] = await Promise.all([page.waitForEvent("popup"), page.click("#btn-bottom-popout")]);
+  await popup.waitForSelector("#ecs-monitor");
+  assert.equal(await popup.getByRole("searchbox").inputValue(), "LocalTransform");
+  await popup.click("[data-redock]");
+  assert.equal(await panel.getAttribute("data-frame"), frame);
+  await panel.locator("tbody button").first().click();
+  assert.match(await panel.getByRole("searchbox").inputValue(), /^T\d+$/);
+  assert.equal(await panel.locator("tbody tr").count(), 1);
+  assert.match(await panel.locator("tbody").innerText(), /LocalTransform/);
+  await panel.getByRole("button", { name: "组件", exact: true }).click();
+  await panel.locator("tbody tr").filter({ hasText: "LocalTransform" }).first().getByRole("button").click();
+  assert.match(await panel.getByRole("searchbox").inputValue(), /^#\d+$/);
+  assert.ok((await panel.locator("tbody tr").allInnerTexts()).every(row => row.includes("LocalTransform")));
+  await panel.getByRole("button", { name: "性能分析" }).click();
+  await panel.getByRole("button", { name: "继续" }).click();
+  await page.click("#vt-play");
+  await panel.getByText("step_gameplay").waitFor();
+  assert.equal(await panel.getAttribute("data-world"), "4");
+  await panel.locator(".ecs-history button").click();
+  await panel.getByRole("button", { name: "继续" }).waitFor();
+  const peak = await panel.locator(".ecs-history button").innerText();
+  assert.ok((await panel.locator(".ecs-timebar b").innerText()) === peak.replace("峰值 ", ""));
+  await panel.getByRole("button", { name: "继续" }).click();
+  await panel.getByText("step_gameplay").waitFor();
+  await page.click("#vt-pause");
+  await panel.getByText("step_gameplay").waitFor({ state: "hidden" });
+  await panel.getByText("propagate_transforms").waitFor();
+  assert.equal(await panel.getAttribute("data-world"), "4");
+  await page.click("#vt-stop");
+  await page.waitForSelector('#ecs-monitor[data-world="1"]');
+  await panel.getByText("step_animations").waitFor();
+  assert.deepEqual(errors, []);
+});
+
 test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map GameInstance, lossless restore, hot script edit and sandbox recovery", { timeout: 240000 }, async () => {
   await mkdir("build/verification", { recursive: true });
   const root = await mkdtemp("build/verification/gameplay-ui-pie-");

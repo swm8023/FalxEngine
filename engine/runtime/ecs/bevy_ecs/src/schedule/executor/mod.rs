@@ -39,6 +39,16 @@ pub trait SystemExecutor: Send + Sync {
     );
     /// Sets whether deferred system buffers should be applied after all systems have run.
     fn set_apply_final_deferred(&mut self, value: bool);
+
+    /// Enable optional per-system timings. Executors without support ignore this.
+    #[cfg(feature = "falx_monitor")]
+    fn set_timing_enabled(&mut self, _enabled: bool) {}
+
+    /// Durations in executable order, with a missing sample for skipped systems.
+    #[cfg(feature = "falx_monitor")]
+    fn system_timings(&self) -> Option<&[Option<core::time::Duration>]> {
+        None
+    }
 }
 
 /// Returns the default executor for the current platform.

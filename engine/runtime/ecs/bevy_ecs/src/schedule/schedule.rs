@@ -567,6 +567,18 @@ impl Schedule {
         self
     }
 
+    /// Toggle per-system timing on the current executor without rebuilding the schedule.
+    #[cfg(feature = "falx_monitor")]
+    pub fn set_timing_enabled(&mut self, enabled: bool) {
+        self.executor.set_timing_enabled(enabled);
+    }
+
+    /// Last run's samples in the same order as [`Self::systems`], if supported and enabled.
+    #[cfg(feature = "falx_monitor")]
+    pub fn system_timings(&self) -> Option<&[Option<core::time::Duration>]> {
+        self.executor.system_timings()
+    }
+
     /// Runs all systems in this schedule on the `world`, using its current execution strategy.
     pub fn run(&mut self, world: &mut World) {
         #[cfg(feature = "trace")]

@@ -1,5 +1,6 @@
 import { createNativeEngine, isNative } from "./nativeEngine";
 import type { EngineBridge, ExportBuildOptions } from "./engineBridge";
+import type { EcsSnapshot } from "./ecsMonitor";
 import {
   decodeHudBinary,
   type HudFrameStats,
@@ -555,6 +556,22 @@ export class EditorEngineBridge implements EngineBridge {
     const bytes = engine.output();
     if (bytes.byteLength === 0) return null;
     return decodeRenderGraphBinary(bytes);
+  }
+
+  async readEcsMonitor(enabled: boolean): Promise<EcsSnapshot | null> {
+    const engine = this.engine;
+    if (!engine) return null;
+    let bytes: Uint8Array;
+    if (engine.ecsMonitor) {
+      bytes = await engine.ecsMonitor(enabled);
+    } else {
+      if (typeof engine.exports.editor_ecs_monitor !== "function") {
+        throw new Error("当前编辑器未包含 ECS Monitor，请重新构建启用 Profiler 的编辑器。");
+      }
+      engine.call("editor_ecs_monitor", enabled);
+      bytes = engine.output();
+    }
+    return bytes.length ? JSON.parse(engine.decoder.decode(bytes)) as EcsSnapshot : null;
   }
 
   readProfilerHudStats(): HudFrameStats | null {

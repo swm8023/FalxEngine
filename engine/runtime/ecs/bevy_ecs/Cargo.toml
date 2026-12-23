@@ -54,6 +54,7 @@ critical-section = [
     "bevy_platform/critical-section",
     ]
 default = ["std"]
+falx_monitor = ["std", "bevy_utils/debug"]
 multi_threaded = ["bevy_tasks/multi_threaded"]
 serialize = [
     "dep:serde",

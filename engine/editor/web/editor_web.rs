@@ -151,6 +151,19 @@ pub fn editor_rg_snapshot() -> i32 {
     0
 }
 
+#[cfg(feature = "profiler")]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_ecs_monitor(enabled: bool) -> i32 {
+    runtime::result(runtime::with(|state| {
+        state.output.clear();
+        if let Some(snapshot) = state.app.ecs_monitor(enabled) {
+            serde_json::to_writer(&mut state.output, &snapshot)
+                .map_err(|err| Error(format!("ECS snapshot: {err}")))?;
+        }
+        Ok(())
+    }))
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_set_lighting_path() -> i32 {
     runtime::result(EDITOR.with(|e| {
