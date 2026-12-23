@@ -45,9 +45,9 @@
 
 ECS-UI 全部组件作为普通 `bevy_ecs` 组件直接挂在活动 `World` 中，支持从 `.ui.toml` 实例化并与 3D 场景共享同一世界与生命周期：
 
-- **组件与布局**：[components.rs](../../../engine/runtime/ui/components.rs) 与 [loader.rs](../../../engine/runtime/ui/loader.rs) 定义 `UiId`、`UiNode`、`UiVisible`、`UiZIndex`、`UiGlobalZIndex`、`UiBackgroundColor`、`UiBorder`、`UiImageNode`（含 `Stretch` 与 `Sliced` 九宫格）、`UiText`、`UiComputedNode` 与全部主流控件（`UiButton`、`UiProgressBar`、`UiSlider`、`UiCheckbox`、`UiToggle`、`UiRadioGroup` / `UiRadioButton`、`UiScrollView` / `UiScrollPosition`、`UiTextInput`、`UiDropdown`、`UiModal`）。[layout.rs](../../../engine/runtime/ui/layout.rs) 通过 `taffy 0.17.0` 驱动 Flexbox / Grid / Block 布局并结合 DPI 缩放与滚动偏移计算绝对矩形和裁剪框。
+- **组件与布局**：[components.rs](../../../engine/runtime/ui/components.rs) 与 [loader.rs](../../../engine/runtime/ui/loader.rs) 定义 `UiId`、`UiNode`、`UiVisible`、`UiZIndex`、`UiGlobalZIndex`、`UiBackgroundColor`、`UiBorder`、`UiImage`（含 `Stretch` 与 `Sliced` 九宫格）、`UiText`、`UiComputedNode` 与全部主流控件（`UiButton`、`UiProgressBar`、`UiSlider`、`UiCheckbox`、`UiToggle`、`UiRadioGroup` / `UiRadioButton`、`UiScrollView` / `UiScrollPosition`、`UiTextInput`、`UiDropdown`、`UiModal`）。[layout.rs](../../../engine/runtime/ui/layout.rs) 通过 `taffy 0.17.0` 驱动 Flexbox / Grid / Block 布局并结合 DPI 缩放与滚动偏移计算绝对矩形和裁剪框。
 - **文本排版与字形图集**：[glyph_atlas.rs](../../../engine/runtime/ui/glyph_atlas.rs) 基于 `cosmic-text 0.19.0`（`swash` 光栅化）提供自动换行、对齐与多语种整形，内置 OFL 回退字体且零系统字体目录扫描，保证 WebGPU、Windows 与 Android 离线一致。
-- **栈序、焦点与 UI 优先拦截**：[stack.rs](../../../engine/runtime/ui/stack.rs) 按 `UiGlobalZIndex` / `UiZIndex` / 树序维护全局绘制与命中栈 `UiStack`（含活动 `UiModal` 屏障与展开的 `UiDropdown` 浮层）。[interaction.rs](../../../engine/runtime/ui/interaction.rs) 执行逆序裁剪命中测试、滚动条/滑杆拖拽、文本编辑与模态框 `Escape`/遮罩关闭，产出 `UiEvent` 并优先设置 `InputState::pointer_captured_by_ui` 与 `keyboard_captured_by_ui`，确保 UI 消费的点击与按键不穿透至 Gameplay。
+- **栈序、焦点与 UI 优先拦截**：[stack.rs](../../../engine/runtime/ui/stack.rs) 按 `UiGlobalZIndex` / `UiZIndex` / 树序维护全局绘制与命中栈 `UiStack`（含活动 `UiModal` 屏障与展开的 `UiDropdown` 浮层）。[interaction.rs](../../../engine/runtime/ui/interaction.rs) 执行逆序裁剪命中测试、滚动条/滑杆拖拽、文本编辑与模态框 `Escape`/遮罩关闭，产出 `UiEvent` 并优先设置 `InputState::pointer_captured_by_ui` 与 `keyboard_captured_by_ui`，玩法代码查询原始输入时应先判断这两个标记，以免按键或点击同时触发场景操作。
 - **单通道 2D UI 渲染**：[extract.rs](../../../engine/runtime/ui/extract.rs) 将可见节点、九宫格、控件视觉与字形合批为按纹理与裁剪矩形分段的 `UiDrawBatch`。[UiRenderFeature](../../../engine/runtime/render/features/ui.rs) 注册在 `MainPbrPipeline` 的 `FeaturePoint::AfterOutput`，使用 [ui.wesl](../../../engine/assets/shaders/ui.wesl)（离线编译为 WGSL / SM6 DXIL / SPIR-V）直接在 `DisplayOutput` 上执行 Alpha 混合与硬件 Scissor 裁剪；RenderGraph 编译器将其与紧邻的 `ToneMap` / 输出 Pass 自动合并。
 
 同一个 UI 可以挂到多个实体。每次挂载分别索引控件、焦点和事件，通过 `UiDocument` 类型的属性指向所需的挂载实体。单击资源浏览器中的 UI 资产会打开只读预览。预览独占一个 World，仅做布局和绘制。返回场景标签页即可继续编辑。
@@ -67,10 +67,10 @@ ECS-UI 全部组件作为普通 `bevy_ecs` 组件直接挂在活动 `World` 中�
 - **跨地图持久化 `GameInstance`**：`PlaySession` 在多次 `game.load_scene(...)` 切换之间持久保存 `GameInstance` 键值状态与地图路由表，重建新地图 `World`（分配全新 `WorldInstanceId`）并按序执行旧 `on_stop` → 新场景与初始 UI 加载 → 新 `on_start`。
 - **五阶段 Play 帧循环**（[application.rs](../../../engine/runtime/application/application.rs)）：
   1. `Input`：采集归一化 `InputEvent` 并更新 `InputState`。
-  2. `UiLayout`（预布局）：驱动 `UiSurface::update_layout` 与 `rebuild_ui_stack`。
-  3. `UiInteract`：命中测试、控件状态转移、产出 `UiEvent` 并更新 UI 输入拦截标志。
-  4. `Gameplay`：在 `max_operations`（默认 `200_000` 步/回调）沙箱限额内回调 `on_start` / `on_ui_event` / `on_update`，通过 `ctx.world`、`ctx.ui`、`ctx.input`、`ctx.game` 安全读写 ECS 实体（含 `GameplayTag`、`GameplayProps`、TRS、显隐、灯光与相机）与 UI 控件，脚本异常或死循环自动转入 `PlayStatus::Faulted` 冻结玩法而不崩溃宿主。
-  5. `UiLayout + Extract`：吸收 Gameplay 对 UI 树的修改并提取最终 `UiRenderPassData` 交由渲染线程消费。
+  2. `UiLayout`（预布局）：调用 `update_ui_layout`，由 `UiSurface::sync_and_compute` 计算节点区域。
+  3. `UiInteract`：调用 `build_ui_stack`，执行命中测试、控件状态转移、产出 `UiEvent` 并更新 UI 输入拦截标志。
+  4. `Gameplay`：在 `max_operations`（默认 `200_000` 步/回调）沙箱限额内回调 `on_start` / `on_ui_event` / `on_update`，通过 `ctx.world`、`ctx.ui`、`ctx.input`、`ctx.game` 安全读写 ECS 实体（含 `GameplayTags`、`GameplayProps`、TRS、显隐、灯光与相机）与 UI 控件，脚本异常或死循环自动转入 `PlayStatus::Faulted` 冻结玩法而不崩溃宿主。
+  5. 执行 `World::update` 后再布局一次，提取 `UiDrawList`，非空时产生 `UiPass`。3D 增量和相机另行提取。完整时序见 [ECS 入门与实现指南](ecs.md)。
 
 ## 触控与大学书房漫游
 
