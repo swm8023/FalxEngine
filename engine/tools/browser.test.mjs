@@ -503,6 +503,9 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     assert.equal(await page.locator(".tree-row").count(), initialObjects + 1);
 
     await page.locator(".tree-row").last().click();
+    assert.equal(await page.locator("#ins-parent, #ins-visible").count(), 0);
+    assert.equal(await page.getByText("节点层级与可见性", { exact: true }).count(), 0);
+    assert.ok(await page.locator('#objects .tree-row.selected [title="隐藏节点"]').isVisible());
     await page.locator("#px").fill("2");
     await page.locator("#px").press("Tab");
     assert.equal(await page.locator("#px").inputValue(), "2");

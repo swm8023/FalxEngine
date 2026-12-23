@@ -885,51 +885,6 @@ export const InspectorPanel: React.FC = () => {
               </button>
             </div>
 
-            <PropCard title="节点层级与可见性">
-              <div className="field-grid">
-                <span className="field-label">父节点</span>
-                <select
-                  id="ins-parent"
-                  value={entity.parent ?? 0}
-                  onChange={(ev) => {
-                    if (!bridge) return;
-                    try {
-                      bridge.reparentEntity(entity.id, Number(ev.target.value));
-                      syncFromBridge();
-                    } catch (err) {
-                      pushLog((err as Error).message, "error");
-                    }
-                  }}
-                >
-                  <option value={0}>(根节点)</option>
-                  {entities
-                    .filter((o) => o.id !== entity.id)
-                    .map((o) => (
-                      <option key={o.id} value={o.id}>
-                        {o.name}
-                      </option>
-                    ))}
-                </select>
-              </div>
-              <div className="field-grid">
-                <span className="field-label">可见性</span>
-                <input
-                  id="ins-visible"
-                  type="checkbox"
-                  checked={entity.visible}
-                  onChange={(ev) => {
-                    if (!bridge) return;
-                    try {
-                      bridge.setVisibility(entity.id, ev.target.checked);
-                      syncFromBridge();
-                    } catch (err) {
-                      pushLog((err as Error).message, "error");
-                    }
-                  }}
-                />
-              </div>
-            </PropCard>
-
             <PropCard title="Transform" badge="拖拽轴标签微调">
               <TransformControls key={`${snapshot.activeScene}-${entity.id}`} entity={entity} />
             </PropCard>
