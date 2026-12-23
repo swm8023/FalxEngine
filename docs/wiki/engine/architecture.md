@@ -124,7 +124,7 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 
 `engine/runtime/ecs/ecs.rs` 封装内联最小化 `bevy_ecs 0.20.1` 提供组件存储、层次关系（`ChildOf`/`Children`）、系统资源与变更追踪；旧手写 `SparseSet` 实现完整归档于 `engine/runtime/ecs_deprecated/ecs.rs` 供后续清理前兼容测试。
 
-`World` 采用纯组件化实体模型（`Name`、`LocalTransform`、`WorldTransform`、`ChildOf`/`Children`、`Visibility`、`MeshRenderer`、`Light`、`Camera`、`Environment`、`TransformAnimator`，以及 Play 模式下同世界共存的 ECS-UI 与 `GameplayTag`/`GameplayProps` 组件），每帧依次运行 TRS 节点动画与层级矩阵传播，随后向 `RenderScene` 提取严格的**两类增量桶**：
+`World` 采用纯组件化实体模型（`Name`、`LocalTransform`、`WorldTransform`、`ChildOf`/`Children`、`Visibility`、`MeshRenderer`、`Light`、`Camera`、`Environment`、`TransformAnimator`，以及 Play 模式下同世界共存的 ECS-UI 与 `GameplayTags`/`GameplayProps` 组件），每帧依次运行 TRS 节点动画、已注册的 `Schedule` 系统和层级矩阵传播，再向 `RenderScene` 提取两类增量。详细例子见 [ECS 入门与实现指南](ecs.md)。
 
 1. **`Transform` 桶**：仅同步 `WorldTransform` 发生变化的实体矩阵（高频路径，覆盖动画与层级拖动）。
 2. **`RenderState` 桶**：粗粒度同步渲染组件增删、可见性、材质槽绑定、光源与环境参数变化。
