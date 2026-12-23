@@ -2,7 +2,29 @@
 
 # 资源加载流程、优化与多平台处理
 
-FalxEngine 的资源加载体系围绕三个核心目标设计：跨平台共用同一套运行时解码与异步流式机制；Web 端在零前端缓存且零原图暴露的前提下，实现大型场景 10 秒内完整收敛；不同图形后端按各自硬件能力获取最优纹理与 Shader 产物。下文说明均基于当前代码库（`COOKER_VERSION = 6`、`.fpak` v3）。
+FalxEngine 各平台共用 Rust 资源解码和异步调度。Web 编辑器与完整包保持无前端持久资产缓存，云包单独启用缓存。当前 Cook 格式版本为 7，完整包沿用 `.fpak` v3。
+
+## 完整包和云包
+
+在编辑器「导出 → 云包与高级配置」选择目标平台和资源方式。快捷导出仍生成完整包。云包预填浏览器正在使用的工程服务地址，开发时可以使用代理转发的地址。打包者可以改成提供同一工程的局域网地址，支持 HTTP 内网 IPv4、内部 VPN 和回环地址，省略端口时使用 8810。手机上的 localhost 指向手机，Web 上游的 localhost 指向运行随包服务的机器。
+
+```powershell
+falx-cli export --platform android --project examples/gameplay-ui-demo --output dist/demo-cloud.apk --cloud-server http://192.168.1.100:8810
+```
+
+CLI 可选 `web`、`dx12`、`vulkan` 或 `android`。省略 `--cloud-server` 即可导出完整包。云包保留程序、平台 Shader 和 `boot.json`，省去 `.fpak` 和 `paks.json`。打包过程不会上传资源。服务端须用编辑器的工程服务打开对应工程。若移动端使用单独的材质副本，应连接该副本对应的工程服务。
+
+[导出器](../../../engine/tools/cli/export.rs)在构建时把规范化地址和启动清单摘要写入原生程序或 Web 随包服务。玩家端没有修改上游的入口。改动清单会使启动校验失败，更换服务器需要重新打包。这项绑定不提供地址保密或二进制防篡改保证。服务适合可信内网，Web 随包服务的监听端口和上游工程端口各自独立。
+
+| 运行目标 | 工程服务上的资源路径 | 客户端缓存 |
+| --- | --- | --- |
+| Windows DX12 与 Vulkan | `/.falx/cache/pc/<uid>.fcook` | `%LOCALAPPDATA%/FalxEngine/cloud/<namespace>/` |
+| Android ARM64 | `/.falx/cache/android/<uid>.fcook` | 应用私有数据目录下的 `cache/cloud/<namespace>/` |
+| Web | 随包服务同源只读转发 `/.falx/cache/web/<uid>.fcook` | 当前页面来源下的 IndexedDB 数据库 `falx-cloud-v1`，按命名空间和 UID 分区 |
+
+[原生读取器](../../../engine/runtime/fileloader/cloud.rs)和[浏览器读取器](../../../engine/launchers/web/host/cloud-cache.js)按服务器、工程标识、导出目标和 Cook 版本隔离缓存。每条记录保存长度、内容摘要和原始 Cooked 字节。仅当本地记录缺失或损坏时才请求服务器当前内容。原生端先解码再原子替换，Web 随包服务校验并解码后向浏览器返回字节，浏览器验证摘要后用事务保存。无法使用持久存储时仍可在线加载。入口和必需资源加载失败时可以检查网络后重试。
+
+**已有缓存不会自动刷新。** 编辑器修改同一 UID 后，已缓存客户端可能继续显示旧内容，也可能同时使用新旧资源。测试最新效果时可清理对应测试包的缓存。新场景路径、默认玩法、渲染设置或新增 Shader 变体需要重新出包。离线访问只覆盖已缓存的依赖，Web 仍需能访问随包页面与服务。
 
 ## Windows 编辑器的 PC 资源
 
@@ -32,7 +54,7 @@ Windows 的[会话时钟](../../../engine/launchers/editor-win/session.rs)在视
 
 1. **双标识与 UID 引用**：每个资产同时拥有稳定的 128-bit `AssetUid` 和可读的 `Package Path`。场景、材质、模型槽位等所有跨资产引用一律写入 `AssetUid`；移动或重命名源资产（同步移动伴生 `.meta`）时仅更新 `Package Path`，不产生断链。
 2. **运行时只消费 Cooked 资产**：Web 编辑器与 Web 播放器在任何情况下都不通过 HTTP 读取原始 `.png`、`.jpg`、`.hdr`、`.glb`、`.gltf` 或未拆包的 `.fpak`。`ProjectServer` 对 `/assets/*`、`/project.toml`、`/settings/*` 返回 `403`，对 `/.falx/manifest.json` 等非缓存 `/.falx/*` 返回 `404`；独立 Web 发布端 `falx-web-server`（`PakSliceVfs`）对 `*.fpak`、`/paks.json`、`*.exe` 及非白名单 `/.falx/*` 统一返回 `403`。
-3. **严格零前端资产缓存**：Web 编辑器与 Web 播放器的全部 `/.falx/cache/<platform>/<uid>.fcook` 与 `/api/*` 请求均在前端 `fetch` 中显式携带 `cache: "no-store"`，浏览器端不将资产写入 IndexedDB、Cache API、HTTP 缓存或 `localStorage`。响应侧方面，编辑器服务端（`ProjectServer` / `StaticServer`）同步强制返回 `Cache-Control: no-store`；独立 Web 发布端 `PakSliceVfs` 返回 `ETag` 与 `Cache-Control: public, max-age=31536000, immutable`，但客户端 `HttpFileSystem` 仍以 `cache: "no-store"` 拉取，不落入浏览器缓存。
+3. **Web 的缓存范围**。Web 编辑器和完整包继续使用 `fetch` 的 `cache: "no-store"`，不将资源写入持久存储。云包仅对验证通过的 Cooked 资源启用独立的 IndexedDB 缓存。
 4. **单文件无损压缩且零画质降级**：磁盘缓存与 `.fpak` v3 条目只保留单份无损 zstd 压缩文件，不生成重复 `.gz` 伴生文件。压缩优化不降低纹理分辨率、Mip 层数或像素格式精度，解压后的二进制载荷与原始 Cooked 载荷逐字节一致。
 
 ## 资产构建、封装格式与存储层
@@ -166,7 +188,7 @@ sequenceDiagram
 3. **后台并行解压与零拷贝入库**：浏览器文件适配器通过 Transferable `ArrayBuffer` 将收到的 `FLXZ0001` 缓冲零拷贝移交给 [zstd-pool.js](../../../engine/launchers/web/host/zstd-pool.js) 中的 `4~6` 个 [zstd-worker.js](../../../engine/launchers/web/host/zstd-worker.js) 并行解压。解压完成后，`FLXTEX01` 纹理经 `try_upload_input_texture_zero_copy` 直接解析借用切片并上传 WebGPU；非纹理资产经 `hot_swap_asset_owned` 写入 `AssetStore`，并由 `cook_new_deps_streaming` 仅对新到达资产的直接依赖做 O(1) 增量发现，持续向队列补充下游资产，直至 `assetsSettled === "true"`。
 4. **贴图编辑器按需预览闭环**：由于场景 Web 贴图上传 GPU 后已释放 CPU 像素，双击某张贴图打开贴图编辑器时，[editor_texture_mip](../../../engine/editor/web/editor_web.rs) 依次查询 `AssetStore` 与有界工作缓冲 `TEXTURE_VARIANTS`（上限 `128 MiB`，始终保留最近打开的一张）。未命中时，`ProjectClient.inspectTexture` 以高优先级接入同一请求队列：若该贴图正在流式加载，则直接复用该请求并标记 `retainPreview`；否则单次拉取该 `.fcook` 并写入 `TEXTURE_VARIANTS`。随后切换 Mip 层级、RGBA 通道与缩放都在本地完成，不触发重复网络请求；保存 `.meta` 或重新扫描工程时，对应条目立即失效。
 
-### 模式 2：独立 Web 发布模式（`falx-web-server` + `falx-web`）
+### 模式 2　独立 Web 完整包（`falx-web-server` + `falx-web`）
 
 `falx-cli export --platform web` 输出的独立部署包包含 `FalxWebServer.exe`（或 `falx-web-server`）、Web 播放器静态文件（含 `runtime_bg.wasm` 与共享的 `zstd-decoder_bg.wasm` / `zstd-worker.js` / `zstd-pool.js`）、`boot.json`、`shaders.fshader`、`paks.json` 与 `*.fpak` v3。运行时加载流程如下：
 

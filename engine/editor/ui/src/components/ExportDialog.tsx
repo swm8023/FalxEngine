@@ -15,23 +15,23 @@ interface ExportDialogProps {
 const PLATFORMS: Array<{ id: ExportPlatform; title: string; hint: string }> = [
   {
     id: "web",
-    title: "Web (独立服务端 + fpak ZIP)",
+    title: "Web（含独立服务端）",
     hint: "启用 Profiler 时同时打包 profiler-client.js 与 falx-web-server WebSocket 中转。",
   },
   {
     id: "dx12",
     title: "Windows DX12",
-    hint: "运行时覆盖优先级：启动参数 > 同目录 profiler.toml > 打包默认端口。",
+    hint: "Windows x64 可执行程序，使用 DirectX 12。",
   },
   {
     id: "vulkan",
     title: "PC Vulkan",
-    hint: "保留 vulkan-backend Feature；启用 Profiler 时附加控制端口监听。",
+    hint: "Windows x64 可执行程序，需要支持 Vulkan 的显卡。",
   },
   {
     id: "android",
     title: "Android APK (Vulkan)",
-    hint: "仅在启用 Profiler 时声明 INTERNET 权限并内置 assets/profiler.toml；支持 adb forward 与 external_data_path()/profiler.toml 覆盖。",
+    hint: "Android ARM64 安装包。使用云资源或启用 Profiler 时会声明网络权限。",
   },
 ];
 
@@ -46,6 +46,14 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
 }) => {
   const [platform, setPlatform] = useState<ExportPlatform>("web");
   const [busy, setBusy] = useState(false);
+  const [cloud, setCloud] = useState(false);
+  const [server, setServer] = useState(() => {
+    const { protocol, hostname, origin } = window.location;
+    return protocol === "http:" && /^(localhost|\d+\.\d+\.\d+\.\d+)$/.test(hostname) && hostname !== "0.0.0.0"
+      ? origin : "";
+  });
+  const [error, setError] = useState("");
+  const loopback = /^(?:http:\/\/)?(?:localhost|127\.\d+\.\d+\.\d+)(?::|$)/.test(server.trim());
 
   if (!open) return null;
 
@@ -53,13 +61,17 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const clampedPort = Math.max(1024, Math.min(65535, Math.floor(profilerPort || 9100)));
 
   const handleConfirm = async () => {
+    setError("");
     setBusy(true);
     try {
       await onExport(platform, {
         profiler: profilerEnabled,
         profilerPort: clampedPort,
+        cloudServer: cloud ? server.trim() : undefined,
       });
       onClose();
+    } catch (err) {
+      setError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -76,7 +88,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
         if (ev.target === ev.currentTarget && !busy) onClose();
       }}
     >
-      <div className="modal-card" style={{ width: 440 }}>
+      <div className="modal-card" style={{ width: 440, maxHeight: "90vh", overflowY: "auto" }}>
         <h2>目标平台导出配置</h2>
 
         <label className="modal-field">
@@ -96,6 +108,33 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
         </label>
 
         <div className="export-platform-hint">{selected.hint}</div>
+
+        <label className="modal-field">
+          <span>资源方式</span>
+          <select id="export-dialog-mode" value={cloud ? "cloud" : "full"} disabled={busy}
+            onChange={(ev) => { setCloud(ev.target.value === "cloud"); setError(""); }}>
+            <option value="full">完整包 · 包含全部资源</option>
+            <option value="cloud">云包 · 按需下载并缓存</option>
+          </select>
+        </label>
+        {cloud && (
+          <div className="export-profiler-box">
+            <label className="modal-field">
+              <span>工程服务器</span>
+              <input id="export-dialog-server" type="text" spellCheck={false} autoComplete="off"
+                value={server} placeholder="http://192.168.1.100:8810" disabled={busy}
+                onChange={(ev) => { setServer(ev.target.value); setError(""); }} />
+            </label>
+            <div className="export-platform-hint">
+              填写当前工程的内网 IPv4 地址和端口。出包后地址固定。已有缓存不会自动更新。
+            </div>
+            {loopback && (
+              <div className="export-risk-warning" role="status">
+                回环地址指向{platform === "web" ? "运行随包服务的电脑" : platform === "android" ? "手机或平板自身" : "玩家电脑"}。跨设备请填写服务器的局域网 IP。
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="export-profiler-box">
           <label className="modal-check">
@@ -138,6 +177,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           )}
         </div>
 
+        {error && <div role="alert" style={{ color: "var(--danger, #ff8880)", overflowWrap: "anywhere" }}>{error}</div>}
         <div className="modal-actions">
           <button type="button" className="btn ghost" disabled={busy} onClick={onClose}>
             取消
@@ -146,7 +186,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
             id="export-dialog-confirm"
             type="button"
             className="btn primary"
-            disabled={busy}
+            disabled={busy || (cloud && !server.trim())}
             onClick={() => void handleConfirm()}
           >
             {busy ? "正在导出…" : "开始导出"}

@@ -166,7 +166,7 @@ export class EditorEngineBridge implements EngineBridge {
   async exportTarget(target: ExportPlatform, options?: ExportBuildOptions): Promise<void> {
     const engine = this.reqEngine();
     const ext = target === "android" ? "apk" : "zip";
-    const profLabel = options?.profiler ? " (含 Profiler)" : "";
+    const profLabel = (options?.cloudServer ? " 云包" : " 完整包") + (options?.profiler ? " (含 Profiler)" : "");
     useConsoleStore.getState().push(`正在导出 ${target.toUpperCase()}${profLabel}…`, "info");
     const params = new URLSearchParams();
     if (options?.profiler) {
@@ -177,17 +177,15 @@ export class EditorEngineBridge implements EngineBridge {
     const response = await fetch(`/api/export/${target}${qs ? `?${qs}` : ""}`, {
       method: "POST",
       credentials: "same-origin",
-      headers: options?.profiler ? { "Content-Type": "application/json" } : undefined,
-      body: options?.profiler
-        ? JSON.stringify({ profiler: true, profilerPort: options.profilerPort })
-        : undefined,
+      headers: options ? { "Content-Type": "application/json" } : undefined,
+      body: options ? JSON.stringify(options) : undefined,
     });
     if (!response.ok) {
       throw new Error((await response.text()) || `导出失败 HTTP ${response.status}`);
     }
     const blob = await response.blob();
     const name = (engine.state().name || "game").replace(/[^\w.-]+/g, "_");
-    triggerDownload(blob, `${name}-${target}.${ext}`, blob.type || "application/octet-stream");
+    triggerDownload(blob, `${name}-${target}${options?.cloudServer ? "-cloud" : ""}.${ext}`, blob.type || "application/octet-stream");
     useConsoleStore.getState().push(`导出 ${target.toUpperCase()}${profLabel} 完成`, "info");
   }
 

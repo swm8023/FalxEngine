@@ -19,6 +19,7 @@ import type {
 } from "./types";
 
 export interface ExportBuildOptions {
+  cloudServer?: string;
   profiler?: boolean;
   profilerPort?: number;
 }
