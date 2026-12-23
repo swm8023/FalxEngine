@@ -507,7 +507,7 @@ impl WgpuDevice {
     ) -> Result<gfx::Buffer> {
         self.check()?;
         ensure(
-            size > 0 && size <= self.device.limits().max_buffer_size && !usage.is_empty(),
+            size > 0 && size <= self.limits.max_buffer_size && !usage.is_empty(),
             "invalid graphics buffer descriptor",
         )?;
         let raw = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -526,7 +526,7 @@ impl WgpuDevice {
         desc: gpu::TextureDesc,
     ) -> Result<gfx::Texture> {
         self.check()?;
-        let limits = self.device.limits();
+        let limits = &self.limits;
         let (dimension, max_size, max_depth) = match desc.dimension {
             gfx::Dimension::D2 | gfx::Dimension::Cube => (
                 wgpu::TextureDimension::D2,
@@ -944,8 +944,8 @@ impl gpu::Device for WgpuDevice {
     }
 
     fn capabilities(&self) -> gpu::Capabilities {
-        let limits = self.device.limits();
-        let features = self.device.features();
+        let limits = &self.limits;
+        let features = self.enabled_features;
         gpu::Capabilities {
             max_buffer_size: limits.max_buffer_size,
             max_texture_size_2d: limits.max_texture_dimension_2d,
@@ -974,7 +974,7 @@ impl gpu::Device for WgpuDevice {
             return false;
         }
         format(value)
-            .guaranteed_format_features(self.device.features())
+            .guaranteed_format_features(self.enabled_features)
             .allowed_usages
             .contains(texture_usage(usage))
     }
@@ -1615,17 +1615,13 @@ impl WgpuDevice {
                     pass.set_pipeline(&gp.raw)
                 }
                 gpu::RenderCommand::Binding(index, bindings, offsets) => {
-                    let align = self.device.limits().min_uniform_buffer_offset_alignment.max(1);
+                    let align = self.limits.min_uniform_buffer_offset_alignment.max(1);
                     let offsets = offsets.as_slice();
                     ensure(
                         offsets.iter().all(|offset| offset.is_multiple_of(align)),
                         "unaligned dynamic uniform buffer offset",
                     )?;
-                    pass.set_bind_group(
-                        *index,
-                        bindings.get::<wgpu::BindGroup>(self.id)?,
-                        offsets,
-                    )
+                    pass.set_bind_group(*index, bindings.get::<wgpu::BindGroup>(self.id)?, offsets)
                 }
                 gpu::RenderCommand::VertexBuffer(slot, buffer, range) => pass.set_vertex_buffer(
                     *slot,
@@ -2087,7 +2083,7 @@ impl gpu::Surface for WgpuDevice {
         if width == 0 || height == 0 || pending >= gpu::MAX_ACTIVE_FRAMES as u64 {
             return Ok(None);
         }
-        let limit = self.device.limits().max_texture_dimension_2d;
+        let limit = self.limits.max_texture_dimension_2d;
         let size = [width.min(limit), height.min(limit)];
         let surface = self
             .surface
