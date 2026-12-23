@@ -37,7 +37,20 @@
 
 **Acceptance:** 地址可预填和修改，导出后不可覆盖。跨平台验证首次、重复、缺失、损坏、断网与切换地图。
 
-- [ ] **Step 1:** 检查现有导出弹窗只提供平台和 Profiler，增加云包选项与服务器输入，执行 `npm run editor:typecheck` 和生产构建。
-- [ ] **Step 2:** 用示例工程运行四目标 `falx-cli export`，对比完整包与云包文件、请求日志、缓存与画面，验证 A/B 绑定、断网重试、脚本和地图切换。
-- [ ] **Step 3:** 更新文档，运行 `node C:/Users/suweimin/.agents/skills/wiki/scripts/wiki-tool.mjs validate docs/wiki` 及 `git diff --check`，确认无错误。
-- [ ] **Step 4:** Git checkpoint 提交交互与验证资料，按既有偏好完成同步和合入。
+- [x] **Step 1:** 检查现有导出弹窗只提供平台和 Profiler，增加云包选项与服务器输入，执行 `npm run editor:typecheck` 和生产构建。
+- [x] **Step 2:** 用示例工程运行四目标 `falx-cli export`，对比完整包与云包文件、请求日志、缓存与画面，验证 A/B 绑定、断网重试、脚本和地图切换。
+- [x] **Step 3:** 更新文档，运行 `node C:/Users/suweimin/.agents/skills/wiki/scripts/wiki-tool.mjs validate docs/wiki` 及 `git diff --check`，确认无错误。
+- [x] **Step 4:** Git checkpoint 提交交互与验证资料，按既有偏好完成同步和合入。
+
+## 验证记录
+
+2026-12-23 在 `examples/gameplay-ui-demo` 上检查了四种云包和完整包。云包均未带入 `.fpak` 或 `paks.json`。该示例的资源很小，Windows 云包的联网逻辑占用空间超过省下的资源，两个后端各增加约 33 KB。实际收益取决于工程资源量。
+
+| 项目 | 验证结果 |
+| --- | --- |
+| 导出配置 | 工程地址预填、修改、空值拦截、错误提示、与 Profiler 共用、快捷完整包不沿用云地址均通过。经编辑器 API 实际导出第二个 DX12 云包。 |
+| Windows | DX12 和 Vulkan 各首次读取 6 个资源。热启动与离线启动分别新增 0 次读取。两个后端各自的完整包、云包与离线画面逐字节一致。修改启动清单和添加地址参数都遭拒绝。 |
+| Web | 从标题进入 Arena 首次读取 9 个不同资源。断开工程服务再切图新增 0 次请求。损坏后仅补拉 1 项，离线缺失后可重试。通过存储不可用、取消、错误摘要和转发范围检查。 |
+| Android | 云包首次切图后有 9 条缓存，联网重启和断网重启均可再次进入 Arena。入口截断后显示系统对话框，恢复连接并重试只下载 1 条，标题脚本重新启动。完整包在离线且原云缓存损坏的条件下通过切图。 |
+| 同一 UID 更新 | 在工程副本修改场景并重新扫描，客户端复用旧缓存。截断后只请求该场景，收到的摘要与服务端新内容一致。 |
+| 自动检查 | Rust 213 项通过、2 项按原测试标记跳过。CLI、宿主、Web 云缓存共 10 项 Node 测试通过。编辑器类型检查、前端生产构建、Windows 原生编辑器检查、Android 交叉编译和 wiki 校验通过。 |

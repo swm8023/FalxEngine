@@ -82,7 +82,8 @@ export const HeaderBar: React.FC = () => {
     try {
       await bridge.exportTarget(platform, opts);
     } catch (err) {
-      pushLog(`导出失败: ${(err as Error).message}`, "error");
+      pushLog(`导出失败 · ${(err as Error).message}`, "error");
+      if (override) throw err;
     }
   };
 
@@ -162,7 +163,9 @@ export const HeaderBar: React.FC = () => {
             </>
           }
           items={[
-            { section: "目标发布平台" },
+            { id: "export-open-dialog", label: "云包与高级配置…", onClick: () => setExportDialogOpen(true) },
+            { divider: true },
+            { section: "快速导出完整包" },
             { id: "export-web", label: "导出 Web (独立服务端 + fpak ZIP)", onClick: () => void runExport("web") },
             { id: "export-dx12", label: "导出 Windows DX12", onClick: () => void runExport("dx12") },
             { id: "export-vulkan", label: "导出 PC Vulkan", onClick: () => void runExport("vulkan") },
@@ -205,11 +208,6 @@ export const HeaderBar: React.FC = () => {
                   )}
                 </div>
               ),
-            },
-            {
-              id: "export-open-dialog",
-              label: "高级导出配置对话框…",
-              onClick: () => setExportDialogOpen(true),
             },
           ]}
         />
