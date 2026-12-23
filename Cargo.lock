@@ -782,6 +782,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "falx-component-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "falx-editor"
 version = "0.1.0"
 dependencies = [
@@ -849,6 +858,7 @@ dependencies = [
  "bevy_platform",
  "cosmic-text",
  "env_logger",
+ "falx-component-macros",
  "falx-gameplay",
  "falx-rg-macros",
  "glam",

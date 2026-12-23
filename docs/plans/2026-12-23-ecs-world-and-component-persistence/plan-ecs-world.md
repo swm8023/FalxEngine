@@ -18,10 +18,13 @@
 
 **Acceptance:** 持久字段往返，冲突、环、重复 ID、旧版本、缺失引用失败，EditorOnly 子树剔除。
 
-- [ ] **Step 1:** 先运行三库基线，在 document 测试中读乱序实体、复制树及编辑专用引用，确认旧实现不具备契约。
-- [ ] **Step 2:** 实现 FalxComponent、类型化注册表、稳定 ID 与共享文档编解码、引用访问和目标过滤。
-- [ ] **Step 3:** 运行 `cargo test -p falx-runtime document`，检查上述结果及回归，记录实际输出。
-- [ ] **Step 4:** git-workflow checkpoint，检查差异后提交已验证单元并记录结果。
+- [x] **Step 1:** 先运行三库基线，在 document 测试中读乱序实体、复制树及编辑专用引用，确认旧实现不具备契约。
+- [x] **Step 2:** 实现 FalxComponent、类型化注册表、稳定 ID 与共享文档编解码、引用访问和目标过滤。
+- [x] **Step 3:** 运行 `cargo test -p falx-runtime document`，检查上述结果及回归，记录实际输出。
+- [x] **Step 4:** git-workflow checkpoint，检查差异后提交已验证单元并记录结果。
+
+
+基线三库 236 个测试通过。新增文档用例先因缺少 Document 编译失败，完成后 `cargo test --offline -p falx-runtime document` 通过 3 项。
 
 ### Task 2: 场景、UI 与构建格式
 

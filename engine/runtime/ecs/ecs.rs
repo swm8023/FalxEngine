@@ -3,6 +3,8 @@
 //! Legacy `SparseSet` ECS is archived under `crate::ecs_deprecated` during transition.
 
 pub use bevy_ecs;
+pub mod document;
+pub mod fields;
 pub use bevy_ecs::change_detection::{DetectChanges, DetectChangesMut, Mut, Ref, Tick};
 pub use bevy_ecs::component::Component;
 pub use bevy_ecs::entity::Entity;
