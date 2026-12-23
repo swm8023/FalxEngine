@@ -56,12 +56,16 @@ initial_ui = "cb29f87f-778f-5db3-926b-d1d079a70741"
 
 ### 导出书房的移动版
 
-对已烘焙光照的书房，运行[移动版生成脚本](../../../engine/tools/ue_office_mobile.py)创建独立目录，再用当前版本的 CLI 导出。生成脚本要求目标目录尚不存在。项目副本沿用相同的漫游脚本、界面、模型和贴图，通过[移动版材质](../../../examples/college-office/mobile/office.wesl)采样烘焙光照和环境探针，省去实时阴影、平面反射和玻璃折射。副本为 Android 选择 RGBA8 纹理，光照贴图最长边限制为 2048，其他贴图为 1024，原项目的平台设置保持不变。
+对已烘焙光照的书房，运行[移动版生成脚本](../../../engine/tools/ue_office_mobile.py)创建独立目录，再用当前版本的 CLI 导出。每次生成需指定尚不存在的目录。副本沿用原项目的漫游脚本、界面和模型，原项目的编辑器渲染设置保持不变。
 
 ```powershell
 python engine/tools/ue_office_mobile.py --output build/college-office-mobile
-cargo run --locked --release -p falx-cli -- export --platform android --project build/college-office-mobile --output dist/college-roam.apk
+cargo run --locked --release -p falx-cli -- export --platform android --project build/college-office-mobile --output dist/college-roam-lighting.apk
 ```
+
+[移动版材质](../../../examples/college-office/mobile/office.wesl)在前向渲染中叠加烘焙光、太阳光、点光源、矩形灯和房间反射探针。已有光照贴图的表面只补上局部灯尚未烘焙的漫反射分量。网格保留原有的投影和接收阴影标记，太阳使用 2048 像素阴影图，窗边光束复用同一张阴影图。法线、金属度、粗糙度、环境遮蔽和细节纹理均保留。Android 使用 RGBA8，光照贴图最长边上限为 2048 像素，颜色贴图为 1024 像素，其余为 512 像素。
+
+移动版关闭局部灯的实时阴影、平面反射与玻璃折射，用半透明混合近似玻璃。室内雾、室外雾和高光压缩在材质中近似计算。Android 兼容路径没有运行 PC 的完整后处理，泛光、时域抗锯齿和屏幕空间反射效果仍有差异。可用[生成脚本回归测试](../../../engine/tools/test_ue_office_mobile.py)检查贴图引用、阴影标记和漫游绑定。
 
 [Android 导出器](../../../engine/tools/cli/android_build.rs)使用所选 NDK 的 `shader-tools` 中的 `spirv-opt` 离线优化内置 Lit 片元着色器。NDK 缺少该工具时会警告并沿用未优化模块，Mali-G710 可能在创建前向渲染管线时崩溃。
 
