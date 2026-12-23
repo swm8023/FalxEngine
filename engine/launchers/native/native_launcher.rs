@@ -7,9 +7,9 @@ mod windows_player {
     use falx_runtime::{
         application::Application,
         fileloader::{
-            cooked::{BootManifest, CookedAsset, SceneAsset},
+            cooked::{CookedAsset, SceneAsset},
             mount::{MultiMountLoader, PakMount},
-            native_stream::{StreamMessage, stream_package_with_requests},
+            native_stream::{NativeSource, StreamMessage, stream_package_with_requests},
             shader::ShaderLibrary,
             uid::{AssetUid, ResourceKind},
         },
@@ -170,22 +170,42 @@ mod windows_player {
         extra_roots: Vec<AssetUid>,
         lighting_path: Option<LightingPath>,
         shadow_map_size: Option<u32>,
-        loader: MultiMountLoader,
+        loader: NativeSource,
     }
 
     fn open_mounted_scene(path: &Path) -> Result<MountedScene> {
-        let (directory, discovered_paks) = discover_paks(path)?;
-        let boot_path = directory.join("boot.json");
-        let boot = if boot_path.is_file() {
-            Some(BootManifest::parse_json(&fs::read(&boot_path)?)?)
+        let canonical = path.canonicalize()?;
+        let directory = if canonical.is_dir() {
+            canonical.as_path()
         } else {
-            None
+            canonical
+                .parent()
+                .ok_or_else(|| Error("invalid package path".into()))?
         };
-        let pak_names = boot
-            .as_ref()
-            .filter(|b| !b.paks.is_empty())
-            .map(|b| b.paks.clone())
-            .unwrap_or(discovered_paks);
+        let boot_path = directory.join("boot.json");
+        let bytes = boot_path
+            .is_file()
+            .then(|| fs::read(&boot_path))
+            .transpose()?;
+        let platform = if cfg!(feature = "pc-vulkan") {
+            "vulkan"
+        } else {
+            "dx12"
+        };
+        let (boot, server) = falx_runtime::fileloader::cloud::BoundServer::open(
+            option_env!("FALX_CLOUD"),
+            bytes.as_deref(),
+            platform,
+        )?;
+        let pak_names = if server.is_some() {
+            Vec::new()
+        } else {
+            let (_, discovered) = discover_paks(path)?;
+            boot.as_ref()
+                .filter(|b| !b.paks.is_empty())
+                .map(|b| b.paks.clone())
+                .unwrap_or(discovered)
+        };
 
         let mut loader = MultiMountLoader::default();
         let mut first_scene_uid = None;
@@ -205,7 +225,9 @@ mod windows_player {
             .map(|b| b.entry_scene)
             .or(first_scene_uid)
             .ok_or_else(|| Error("no scene entry found in mounted .fpak files".into()))?;
-        let scene_asset = ready(loader.load_single(scene_uid))?;
+        let root = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("FalxEngine"));
+        let loader = NativeSource::new(loader, server, root);
+        let scene_asset = loader.entry(scene_uid)?;
         let CookedAsset::Scene(entry_scene) = scene_asset else {
             return Err(Error("failed to decode entry scene from pak".into()));
         };
@@ -252,7 +274,7 @@ mod windows_player {
     fn spawn_asset_streamer(
         entry_scene: SceneAsset,
         extra_roots: Vec<AssetUid>,
-        loader: MultiMountLoader,
+        loader: NativeSource,
         stop: Arc<AtomicBool>,
         req_rx: Option<Receiver<AssetUid>>,
     ) -> Result<(Receiver<StreamMessage>, thread::JoinHandle<Result<()>>)> {
@@ -458,13 +480,39 @@ mod windows_player {
         }
     }
 
+    fn retry_cloud_load() -> bool {
+        let message = "无法加载场景所需资源。请检查网络连接后重试。\0"
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        let title = "Falx Engine\0".encode_utf16().collect::<Vec<_>>();
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                message.as_ptr(),
+                title.as_ptr(),
+                MB_RETRYCANCEL | MB_ICONERROR,
+            ) == IDRETRY
+        }
+    }
+
     fn play(
         path: &Path,
         lighting_path_override: Option<LightingPath>,
         #[cfg(feature = "profiler")] profiler_cli_bind: Option<&str>,
         #[cfg(feature = "profiler")] profiler_cli_port: Option<u16>,
     ) -> Result<()> {
-        let mounted = open_mounted_scene(path)?;
+        let mounted = loop {
+            match open_mounted_scene(path) {
+                Ok(mounted) => break mounted,
+                Err(err) if option_env!("FALX_CLOUD").is_some() => {
+                    log::error!(target: "falx::launcher", "{err}");
+                    if !retry_cloud_load() {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let lighting_path = lighting_path_override
             .or(mounted.lighting_path)
             .unwrap_or(mounted.entry_scene.lighting_path);
@@ -560,6 +608,12 @@ mod windows_player {
                         match asset_rx.try_recv() {
                             Ok(StreamMessage::Asset(uid, asset)) => {
                                 app.assets.upsert_cooked_owned(uid, *asset);
+                            }
+                            Ok(StreamMessage::RequiredFailed(uid)) => {
+                                if !retry_cloud_load() {
+                                    return Err(Error(format!("required cloud asset {uid} unavailable")));
+                                }
+                                let _ = req_tx.send(uid);
                             }
                             Ok(StreamMessage::Settled) => {
                                 log::info!(target: "falx::stream", "Native async asset streaming settled");
@@ -771,6 +825,9 @@ mod windows_player {
             match msg {
                 StreamMessage::Asset(uid, asset) => {
                     app.assets.upsert_cooked_owned(uid, *asset);
+                }
+                StreamMessage::RequiredFailed(uid) => {
+                    return Err(Error(format!("required cloud asset {uid} unavailable")));
                 }
                 StreamMessage::Settled => break,
             }

@@ -1,4 +1,6 @@
 pub mod assets;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cloud;
 pub mod cooked;
 pub mod mount;
 #[cfg(not(target_arch = "wasm32"))]

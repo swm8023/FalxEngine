@@ -9,9 +9,9 @@ use falx_runtime::{
     application::Application,
     fileloader::{
         ANDROID_PACKAGE_TARGET,
-        cooked::{BootManifest, CookedAsset, SceneAsset},
+        cooked::{CookedAsset, SceneAsset},
         mount::{MultiMountLoader, PakMount},
-        native_stream::{StreamMessage, stream_package_with_requests},
+        native_stream::{NativeSource, StreamMessage, stream_package_with_requests},
         shader::ShaderLibrary,
         uid::{AssetUid, ResourceKind},
     },
@@ -49,7 +49,7 @@ struct MountedScene {
     extra_roots: Vec<AssetUid>,
     lighting_path: Option<LightingPath>,
     shadow_map_size: Option<u32>,
-    loader: MultiMountLoader,
+    loader: NativeSource,
 }
 
 fn parse_paks_json(text: &str) -> Vec<String> {
@@ -83,15 +83,26 @@ fn mount_package(
 }
 
 fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
-    let boot = if let Some(mut boot_file) = app.asset_manager().open(c"boot.json") {
+    let raw = if let Some(mut boot_file) = app.asset_manager().open(c"boot.json") {
         let mut bytes = Vec::new();
         boot_file.read_to_end(&mut bytes)?;
-        Some(BootManifest::parse_json(&bytes)?)
+        Some(bytes)
     } else {
         None
     };
 
-    let pak_names = if let Some(paks) = boot.as_ref().filter(|b| !b.paks.is_empty()).map(|b| b.paks.clone()) {
+    let (boot, server) = falx_runtime::fileloader::cloud::BoundServer::open(
+        option_env!("FALX_CLOUD"),
+        raw.as_deref(),
+        "android",
+    )?;
+    let pak_names = if server.is_some() {
+        Vec::new()
+    } else if let Some(paks) = boot
+        .as_ref()
+        .filter(|b| !b.paks.is_empty())
+        .map(|b| b.paks.clone())
+    {
         paks
     } else if let Some(mut manifest) = app.asset_manager().open(c"paks.json") {
         let mut text = String::new();
@@ -134,7 +145,12 @@ fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
         .map(|b| b.entry_scene)
         .or(first_scene_uid)
         .ok_or_else(|| Error("no scene entry found in APK .fpak assets".into()))?;
-    let scene_asset = ready(loader.load_single(scene_uid))?;
+    let loader = NativeSource::new(
+        loader,
+        server,
+        app.internal_data_path().map(|dir| dir.join("cache")),
+    );
+    let scene_asset = loader.entry(scene_uid)?;
     let CookedAsset::Scene(entry_scene) = scene_asset else {
         return Err(Error("failed to decode entry scene from APK pak".into()));
     };
@@ -189,7 +205,7 @@ struct Workers {
 }
 
 impl Workers {
-    fn start(mounted: MountedScene) -> Result<Self> {
+    fn start(mounted: MountedScene, activity: AndroidApp) -> Result<Self> {
         let size = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (input_tx, input_rx) = channel::<InputEvent>();
@@ -244,11 +260,16 @@ impl Workers {
                     )?;
                     let origin = std::time::Instant::now();
                     let mut frame_seq = 0_u64;
+                    let mut failed = Vec::new();
                     while !game_stop.load(Ordering::Acquire) {
                         for _ in 0..16 {
                             match asset_rx.try_recv() {
                                 Ok(StreamMessage::Asset(uid, asset)) => {
                                     app.assets.upsert_cooked_owned(uid, *asset);
+                                }
+                                Ok(StreamMessage::RequiredFailed(uid)) => {
+                                    if failed.is_empty() { show_retry(&activity, false); }
+                                    failed.push(uid);
                                 }
                                 Ok(StreamMessage::Settled) => {
                                     log::info!(target: "falx::stream", "Android async asset streaming settled");
@@ -257,6 +278,10 @@ impl Workers {
                             }
                         }
                         while let Ok(ev) = input_rx.try_recv() {
+                            if matches!(ev, InputEvent::TouchStart { .. }) && !failed.is_empty() {
+                                for uid in failed.drain(..) { let _ = req_tx.send(uid); }
+                                continue;
+                            }
                             app.push_input_event(ev);
                         }
                         let dimensions = game_size.load(Ordering::Acquire);
@@ -437,12 +462,16 @@ fn render_loop(
     workers: &Workers,
     library: &ShaderLibrary,
     lighting_path: LightingPath,
+    mut resumed: bool,
 ) -> Result<()> {
-    let mut resumed = false;
-    let mut window_ready = false;
+    let mut window_ready = app.native_window().is_some();
     let mut stopped = false;
     let mut surface: Option<Surface> = None;
-    let mut dpi = 1.0;
+    let mut dpi = if window_ready {
+        android_dpi(app, workers)
+    } else {
+        1.0
+    };
     while !stopped {
         let timeout = (resumed && window_ready).then_some(FRAME_TIME);
         app.poll_events(timeout, |event| {
@@ -615,6 +644,132 @@ fn forward_android_input(ev: &AndroidInputEvent<'_>, workers: &Workers, dpi: f32
     }
 }
 
+// Android's UI thread must be available while the entry scene downloads.
+fn show_retry(app: &AndroidApp, before_first_frame: bool) {
+    use jni::{JValue, jni_sig, jni_str, objects::JObject};
+    use jni::{objects::JString, refs::Global};
+    jni::bind_java_type! { Context => "android.content.Context" }
+    jni::bind_java_type! {
+        Activity => "android.app.Activity",
+        type_map { Context => "android.content.Context" },
+        is_instance_of { context: Context },
+    }
+    jni::bind_java_type! {
+        Toast => "android.widget.Toast",
+        type_map { Context => "android.content.Context" },
+        methods {
+            static fn make_text(context: Context, text: JCharSequence, duration: i32) -> Toast,
+            fn show(),
+        }
+    }
+    let activity = app.clone();
+    app.run_on_java_main_thread(Box::new(move || {
+        // AndroidApp owns the VM and the global Activity reference through this callback.
+        let vm = unsafe { jni::JavaVM::from_raw(activity.vm_as_ptr().cast()) };
+        if let Err(err) = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let raw = activity.activity_as_ptr() as jni::sys::jobject;
+            let context = unsafe { env.as_cast_raw::<Global<Activity>>(&raw)? };
+            if before_first_frame {
+                // Until Vulkan presents, NativeActivity may have an empty touchable
+                // region. A system dialog owns a separate input window. Its sole
+                // button dismisses it and returns focus to the activity to retry.
+                let owner: &Activity = context.as_ref();
+                let builder = env.new_object(
+                    jni_str!("android/app/AlertDialog$Builder"),
+                    jni_sig!("(Landroid/content/Context;)V"),
+                    &[JValue::Object(owner.as_ref())],
+                )?;
+                let message = JString::new(env, "场景加载失败，请检查网络连接后重试。")?;
+                let retry = JString::new(env, "重试")?;
+                env.call_method(&builder, jni_str!("setMessage"),
+                    jni_sig!("(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;"),
+                    &[JValue::Object(&message)])?;
+                env.call_method(&builder, jni_str!("setCancelable"),
+                    jni_sig!("(Z)Landroid/app/AlertDialog$Builder;"), &[JValue::Bool(false)])?;
+                env.call_method(&builder, jni_str!("setPositiveButton"),
+                    jni_sig!("(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;"),
+                    &[JValue::Object(&retry), JValue::Object(&JObject::null())])?;
+                env.call_method(&builder, jni_str!("show"), jni_sig!("()Landroid/app/AlertDialog;"), &[])?;
+            } else {
+                let text = JString::new(env, "场景资源加载失败，请检查网络后轻触屏幕重试")?;
+                Toast::make_text(env, context.as_ref(), &text, 1)?.show(env)?;
+            }
+            Ok(())
+        }) {
+            log::warn!(target: "falx::launcher", "load notice: {err}");
+        }
+    }));
+}
+
+fn load_cloud_scene(app: &AndroidApp, resumed: &mut bool) -> Result<Option<MountedScene>> {
+    let mut retry = true;
+    let mut focused = false;
+    let mut dialog_open = false;
+    let mut pending = None;
+    loop {
+        if retry {
+            let handle = app.clone();
+            pending = Some(
+                thread::Builder::new()
+                    .name("Falx Entry".into())
+                    .spawn(move || open_mounted_scene(&handle))?,
+            );
+            retry = false;
+        }
+        let mut stop = false;
+        app.poll_events(pending.as_ref().map(|_| FRAME_TIME), |event| {
+            if let PollEvent::Main(event) = event {
+                match event {
+                    MainEvent::Resume { .. } => *resumed = true,
+                    MainEvent::LostFocus => focused = false,
+                    MainEvent::GainedFocus => {
+                        focused = true;
+                        if dialog_open {
+                            dialog_open = false;
+                            retry = true;
+                        }
+                    }
+                    MainEvent::Pause | MainEvent::Stop => *resumed = false,
+                    MainEvent::Destroy => stop = true,
+                    MainEvent::InputAvailable => {
+                        if let Ok(mut input) = app.input_events_iter() {
+                            while input.next(|ev| {
+                                if pending.is_none()
+                                    && matches!(ev, AndroidInputEvent::MotionEvent(_))
+                                {
+                                    retry = true;
+                                }
+                                InputStatus::Unhandled
+                            }) {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        if stop {
+            return Ok(None);
+        }
+        if pending.as_ref().is_some_and(JoinHandle::is_finished) {
+            match pending
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| Error("entry worker stopped".into()))?
+            {
+                Ok(scene) => return Ok(Some(scene)),
+                Err(err) => {
+                    log::error!(target: "falx::launcher", "cloud startup: {err}");
+                }
+            }
+        }
+        if focused && pending.is_none() && !retry && !dialog_open {
+            dialog_open = true;
+            show_retry(app, true);
+        }
+    }
+}
+
 fn run(app: &AndroidApp) -> Result<()> {
     falx_runtime::profile_thread!("Falx RHI");
     #[cfg(feature = "profiler")]
@@ -661,12 +816,20 @@ fn run(app: &AndroidApp) -> Result<()> {
         Error("missing embedded SPIR-V library. Build through falx-cli export".into())
     })?;
     let library = ShaderLibrary::decode(bytes)?;
-    let mounted = open_mounted_scene(app)?;
+    let mut resumed = false;
+    let mounted = if option_env!("FALX_CLOUD").is_some() {
+        let Some(scene) = load_cloud_scene(app, &mut resumed)? else {
+            return Ok(());
+        };
+        scene
+    } else {
+        open_mounted_scene(app)?
+    };
     let lighting_path = mounted
         .lighting_path
         .unwrap_or(mounted.entry_scene.lighting_path);
-    let workers = Workers::start(mounted)?;
-    let rendered = render_loop(app, &workers, &library, lighting_path);
+    let workers = Workers::start(mounted, app.clone())?;
+    let rendered = render_loop(app, &workers, &library, lighting_path, resumed);
     let finished = workers.finish();
     rendered.and(finished)
 }

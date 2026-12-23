@@ -132,7 +132,13 @@ impl Sdk {
         Ok(())
     }
 
-    fn build_player(&self, root: &Path, shaders: &Path, enable_profiler: bool) -> Result<PathBuf> {
+    fn build_player(
+        &self,
+        root: &Path,
+        shaders: &Path,
+        enable_profiler: bool,
+        binding: Option<&str>,
+    ) -> Result<PathBuf> {
         let mut flags = env::var_os("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
         if !flags.is_empty() {
             flags.push("\u{1f}");
@@ -140,7 +146,7 @@ impl Sdk {
         flags.push(format!(
             "-Clink-arg=--target={RUST_TARGET}{MIN_SDK}\u{1f}-Clink-arg=-Wl,-z,max-page-size=16384"
         ));
-        let target = root.join("target");
+        let target = crate::web_build::cargo_target_dir(root);
         let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         cmd.current_dir(root)
             .args([
@@ -157,6 +163,7 @@ impl Sdk {
             .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &self.clang)
             .env("CARGO_ENCODED_RUSTFLAGS", flags)
             .env("FALX_SPIRV_DIR", shaders);
+        crate::export::bind_player(&mut cmd, binding);
         if enable_profiler {
             cmd.args(["--features", "profiler"]);
         }
@@ -226,9 +233,9 @@ fn label_resource(name: &str) -> String {
     format!("<resources><string name=\"falx_app_name\">&quot;{label}&quot;</string></resources>")
 }
 
-fn manifest(name: &str, enable_profiler: bool) -> String {
+fn manifest(name: &str, network: bool) -> String {
     let id = app_id(name);
-    let internet_perm = if enable_profiler {
+    let internet_perm = if network {
         "\n    <uses-permission android:name=\"android.permission.INTERNET\"/>"
     } else {
         ""
@@ -312,8 +319,10 @@ fn assemble_apk(
     io::copy(&mut File::open(library)?, &mut apk)?;
     apk.start_file("assets/boot.json", stored)?;
     apk.write_all(boot_json)?;
-    apk.start_file("assets/paks.json", stored)?;
-    apk.write_all(&project_assets::paks_manifest_json(paks))?;
+    if !paks.is_empty() {
+        apk.start_file("assets/paks.json", stored)?;
+        apk.write_all(&project_assets::paks_manifest_json(paks))?;
+    }
     if let Some(toml) = profiler_toml {
         apk.start_file("assets/profiler.toml", stored)?;
         apk.write_all(toml.as_bytes())?;
@@ -338,17 +347,23 @@ pub fn bundle_from_store(
     let sdk = Sdk::find()?;
     let shaders = stage.join("spirv");
     fs::create_dir_all(&shaders)?;
-    let (paks, mut shader_library) = project_assets::build_paks_from_store(
+    let project_assets::ExportAssets {
+        paks,
+        mut library,
+        boot_json,
+        binding,
+    } = project_assets::export_assets(
         root,
         store,
         manifest_info,
         settings,
         registry,
         Target::Android,
+        opts.cloud,
     )?;
-    sdk.optimize_lit(&shaders, &mut shader_library)?;
-    fs::write(shaders.join("shaders.fshader"), shader_library.encode()?)?;
-    let library = sdk.build_player(root, &shaders, opts.profiler)?;
+    sdk.optimize_lit(&shaders, &mut library)?;
+    fs::write(shaders.join("shaders.fshader"), library.encode()?)?;
+    let library = sdk.build_player(root, &shaders, opts.profiler, binding.as_deref())?;
     let manifest_file = stage.join("AndroidManifest.xml");
     let base = stage.join("base.apk");
     let raw = stage.join("raw.apk");
@@ -361,7 +376,10 @@ pub fn bundle_from_store(
         resources.join("values/strings.xml"),
         label_resource(&manifest_info.name),
     )?;
-    fs::write(&manifest_file, manifest(&manifest_info.name, opts.profiler))?;
+    fs::write(
+        &manifest_file,
+        manifest(&manifest_info.name, opts.profiler || binding.is_some()),
+    )?;
     let aapt2 = sdk.tools.join(executable("aapt2"));
     command(
         "compiling Android resources",
@@ -399,13 +417,6 @@ pub fn bundle_from_store(
         }
         .to_toml()
     });
-    let boot_json = project_assets::boot_manifest_json(
-        Target::Android,
-        manifest_info,
-        settings,
-        registry,
-        &paks,
-    )?;
     assemble_apk(
         &base,
         &raw,

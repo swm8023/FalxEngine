@@ -16,8 +16,46 @@ use std::sync::{
     mpsc,
 };
 
+pub enum NativeSource {
+    Local(MultiMountLoader),
+    Cloud(Box<super::cloud::CloudSource>),
+}
+
+impl NativeSource {
+    pub fn new(
+        mounts: MultiMountLoader,
+        server: Option<super::cloud::BoundServer>,
+        root: Option<std::path::PathBuf>,
+    ) -> Self {
+        match server {
+            Some(server) => Self::Cloud(Box::new(super::cloud::CloudSource::new(server, root))),
+            None => Self::Local(mounts),
+        }
+    }
+
+    fn load(&self, uid: AssetUid) -> Result<CookedAsset> {
+        match self {
+            Self::Local(mounts) => ready(mounts.load_single(uid)),
+            Self::Cloud(cloud) => cloud.load(uid),
+        }
+    }
+
+    pub fn entry(&self, uid: AssetUid) -> Result<CookedAsset> {
+        match self {
+            Self::Local(_) => self.load(uid),
+            Self::Cloud(_) => std::thread::scope(|scope| {
+                scope
+                    .spawn(|| self.load(uid))
+                    .join()
+                    .map_err(|_| Error("entry worker stopped".into()))?
+            }),
+        }
+    }
+}
+
 pub enum StreamMessage {
     Asset(AssetUid, Box<CookedAsset>),
+    RequiredFailed(AssetUid),
     Settled,
 }
 
@@ -28,7 +66,14 @@ pub fn stream_package(
     tx: mpsc::SyncSender<StreamMessage>,
 ) -> Result<()> {
     let (_req_tx, req_rx) = mpsc::channel();
-    stream_package_with_requests(scene, Vec::new(), loader, stop, Some(req_rx), tx)
+    stream_package_with_requests(
+        scene,
+        Vec::new(),
+        NativeSource::Local(loader),
+        stop,
+        Some(req_rx),
+        tx,
+    )
 }
 
 /// Streams `scene`'s dependency closure plus `extra_roots` (such as project-default scripts,
@@ -37,15 +82,19 @@ pub fn stream_package(
 pub fn stream_package_with_requests(
     scene: SceneAsset,
     extra_roots: Vec<AssetUid>,
-    loader: MultiMountLoader,
+    loader: NativeSource,
     stop: &AtomicBool,
     req_rx: Option<mpsc::Receiver<AssetUid>>,
     tx: mpsc::SyncSender<StreamMessage>,
 ) -> Result<()> {
+    let cloud = matches!(&loader, NativeSource::Cloud(_));
+    let mut required: std::collections::HashSet<_> = extra_roots.iter().copied().collect();
+    required.extend(scene.gameplay.game_mode);
+    required.extend(scene.gameplay.initial_ui);
     let policy = LoadAllAsyncPolicy::default();
     let readers = WorkerPool::start("AssetIO", policy.max_in_flight, move |(generation, uid)| {
         crate::profile_scope!(crate::profiler::MODULE_CPU, "AssetIO::LoadSingle");
-        (generation, uid, ready(loader.load_single(uid)))
+        (generation, uid, loader.load(uid))
     })?;
     let mut stream = AsyncAssetStreamer::new(policy);
     stream.enqueue_dependencies(&CookedAsset::Scene(scene));
@@ -60,6 +109,7 @@ pub fn stream_package_with_requests(
         if let Some(rx) = &req_rx {
             while let Ok(uid) = rx.try_recv() {
                 if !uid.is_nil() {
+                    required.insert(uid);
                     stream.enqueue(uid, Some(super::uid::ResourceKind::Scene));
                 }
             }
@@ -79,6 +129,7 @@ pub fn stream_package_with_requests(
             match rx.recv_timeout(std::time::Duration::from_millis(25)) {
                 Ok(uid) => {
                     if !uid.is_nil() {
+                        required.insert(uid);
                         stream.enqueue(uid, Some(super::uid::ResourceKind::Scene));
                     }
                     continue;
@@ -87,13 +138,24 @@ pub fn stream_package_with_requests(
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        let (generation, uid, result) = readers
+        // Keep shutdown responsive even while a worker is waiting on a remote asset.
+        let (generation, uid, result) = match readers
             .ready
-            .recv()
-            .map_err(|_| Error("asset workers disconnected".into()))?;
+            .recv_timeout(std::time::Duration::from_millis(50))
+        {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Error("asset workers disconnected".into()));
+            }
+        };
         pending -= 1;
         match result {
             Ok(asset) => {
+                if let CookedAsset::Scene(scene) = &asset {
+                    required.extend(scene.gameplay.game_mode);
+                    required.extend(scene.gameplay.initial_ui);
+                }
                 stream.complete(generation, uid, &asset);
                 if tx.send(StreamMessage::Asset(uid, Box::new(asset))).is_err() {
                     break;
@@ -102,6 +164,12 @@ pub fn stream_package_with_requests(
             Err(e) => {
                 log::warn!(target: "falx::stream", "async asset {uid} failed: {e}");
                 stream.fail(generation, uid, e.0);
+                if cloud
+                    && required.contains(&uid)
+                    && tx.send(StreamMessage::RequiredFailed(uid)).is_err()
+                {
+                    break;
+                }
             }
         }
     }

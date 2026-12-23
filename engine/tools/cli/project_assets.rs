@@ -304,6 +304,54 @@ pub fn build_paks_from_store(
     Ok((paks, library))
 }
 
+pub struct ExportAssets {
+    pub paks: BTreeMap<String, Vec<u8>>,
+    pub library: ShaderLibrary,
+    pub boot_json: Vec<u8>,
+    pub binding: Option<String>,
+}
+
+pub fn export_assets(
+    root: &Path,
+    store: &dyn WorkspaceStore,
+    manifest: &ProjectManifest,
+    settings: &RenderSettings,
+    registry: &AssetRegistry,
+    target: Target,
+    source: Option<(std::net::SocketAddrV4, String)>,
+) -> Result<ExportAssets> {
+    use falx_runtime::fileloader::{cloud, ui_asset::CloudManifest};
+    let Some((addr, project)) = source else {
+        let (paks, library) =
+            build_paks_from_store(root, store, manifest, settings, registry, target)?;
+        let boot_json = boot_manifest_json(target, manifest, settings, registry, &paks)?;
+        return Ok(ExportAssets {
+            paks,
+            library,
+            boot_json,
+            binding: None,
+        });
+    };
+    let library = project_shader_library_from_store(root, store, registry, target.shader_target())?;
+    let paks = BTreeMap::new();
+    let mut boot = build_boot_manifest(target, manifest, settings, registry, &paks);
+    let cooker = falx_build::cook::COOKER_VERSION;
+    boot.cloud = Some(CloudManifest {
+        namespace: cloud::namespace(addr, &project, target.name(), cooker),
+        project,
+        cooker,
+        post_process: settings.post_process,
+    });
+    let boot_json = serialize_boot(&boot, manifest, registry)?;
+    let binding = Some(cloud::binding(addr, &boot_json));
+    Ok(ExportAssets {
+        paks,
+        library,
+        boot_json,
+        binding,
+    })
+}
+
 pub fn paks_manifest_json(paks: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     serde_json::to_vec(&paks.keys().collect::<Vec<_>>()).unwrap_or_else(|_| b"[]".to_vec())
 }
@@ -333,6 +381,7 @@ pub fn build_boot_manifest(
         }
     }
     BootManifest {
+        cloud: None,
         version: BOOT_MANIFEST_VERSION,
         platform: target.name().to_owned(),
         entry_scene: manifest.entry_scene,
@@ -358,14 +407,22 @@ pub fn boot_manifest_json(
     paks: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Vec<u8>> {
     let boot = build_boot_manifest(target, manifest, settings, registry, paks);
-    let mut value = serde_json::to_value(&boot)?;
+    serialize_boot(&boot, manifest, registry)
+}
+
+fn serialize_boot(
+    boot: &BootManifest,
+    manifest: &ProjectManifest,
+    registry: &AssetRegistry,
+) -> Result<Vec<u8>> {
+    let mut value = serde_json::to_value(boot)?;
     if let Some(obj) = value.as_object_mut() {
         obj.insert("name".into(), serde_json::json!(manifest.name));
         obj.insert(
             "engine_version".into(),
             serde_json::json!(manifest.engine_version),
         );
-        if target == Target::Web {
+        if boot.platform == "web" && boot.cloud.is_none() {
             let paths: BTreeMap<&str, String> = registry
                 .path_to_uid
                 .iter()
@@ -536,6 +593,35 @@ mod tests {
             assert_eq!(boot.resolve_scene("arena"), Some(arena_uid));
             assert_eq!(boot.resolve_ui("title"), Some(ui_uid));
             assert_eq!(boot.paks, vec!["game.fpak".to_owned()]);
+            assert!(boot.cloud.is_none());
+
+            let addr = "192.168.0.2:8810".parse().unwrap();
+            let cloud = export_assets(
+                &root,
+                &store,
+                &manifest,
+                &settings,
+                &registry,
+                target,
+                Some((addr, "fixture".into())),
+            )
+            .unwrap();
+            assert!(cloud.paks.is_empty());
+            let (loaded, server) = falx_runtime::fileloader::cloud::BoundServer::open(
+                cloud.binding.as_deref(),
+                Some(&cloud.boot_json),
+                target.name(),
+            )
+            .unwrap();
+            assert!(server.is_some());
+            let mut loaded = loaded.unwrap();
+            assert_eq!(
+                loaded.cloud.take().unwrap().post_process,
+                settings.post_process
+            );
+            assert!(loaded.paks.is_empty());
+            loaded.paks = boot.paks.clone();
+            assert_eq!(loaded, boot);
 
             let fs = MemoryFileSystem::from_file("game.fpak", paks["game.fpak"].clone());
             let mount = ready(PakMount::open(fs, "game.fpak", target.package_id())).unwrap();

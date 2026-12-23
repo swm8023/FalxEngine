@@ -7,15 +7,20 @@
   html,body { margin:0; width:100%; height:100%; background:#0e121a; color:#d6dde8; font:14px system-ui,sans-serif; }
   canvas { display:block; width:100%; height:100%; touch-action:none; }
   #status { position:fixed; bottom:20px; left:24px; white-space:pre-wrap; pointer-events:none; }
+  #retry { position:fixed; bottom:56px; left:24px; padding:8px 18px; cursor:pointer; }
 </style>
 <canvas aria-label="游戏视口"></canvas>
+<button id="retry" hidden>重新加载</button>
 <div id="status" role="status">加载场景…</div>
 <script type="module">
 import { createEngine, orbitControls, bindGameplayInput } from "./engine.js";
 const status = document.querySelector("#status");
+const retry = document.querySelector("#retry");
+retry.onclick = () => location.reload();
 try {
   const canvas = document.querySelector("canvas");
   const engine = await createEngine(canvas, "./runtime.js", (message, error) => {
+    if (error) retry.hidden = false;
     status.textContent = message; status.style.color = error ? "#ffb4ac" : "#d6dde8";
   });
   window.__falxEngine = engine;
@@ -24,7 +29,12 @@ try {
   await engine.load(new URL("./", location.href).href, "boot.json");
   const timer = setInterval(() => {
     const st = engine.exports.engine_status();
-    if (st === -1) { clearInterval(timer); return; }
+    if (st === -1) {
+      status.textContent = "场景加载失败，请检查网络后重试";
+      retry.hidden = false;
+      clearInterval(timer);
+      return;
+    }
     if (st === 2) {
       const pending = typeof engine.exports.engine_pending_assets === "function" ? engine.exports.engine_pending_assets() : 0;
       const settled = typeof engine.exports.engine_assets_settled === "function" ? engine.exports.engine_assets_settled() : true;
@@ -32,6 +42,6 @@ try {
       else { status.textContent = `异步加载资源中 (剩余 ${pending})…`; }
     }
   }, 100);
-} catch (error) { status.textContent = error.message; }
+} catch (error) { status.textContent = error.message; retry.hidden = false; }
 </script>
 </html>

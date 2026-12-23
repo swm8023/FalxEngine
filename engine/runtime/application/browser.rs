@@ -50,6 +50,8 @@ struct StreamSession {
     entry_scene_uid: AssetUid,
     play_config: PlayConfig,
     lighting_path: Option<crate::render::LightingPath>,
+    cloud_post_process: Option<crate::render::PostProcessSettings>,
+    required: std::collections::HashSet<AssetUid>,
     shadow_map_size: Option<u32>,
     entry_scene_loaded: bool,
     inflight: Vec<(u64, AssetUid, AssetFetchJob)>,
@@ -182,6 +184,7 @@ impl BrowserState {
             return Ok(());
         };
         if let Some(next_scene_uid) = self.app.take_scene_stream_request() {
+            stream.required.insert(next_scene_uid);
             stream
                 .streamer
                 .enqueue(next_scene_uid, Some(ResourceKind::Scene));
@@ -202,7 +205,13 @@ impl BrowserState {
 
         for (generation, uid, res) in completed {
             match res {
-                Ok(cooked) => {
+                Ok(mut cooked) => {
+                    if let (Some(settings), CookedAsset::Scene(scene)) = (stream.cloud_post_process, &mut cooked) {
+                        stream.required.extend(scene.gameplay.game_mode);
+                        stream.required.extend(scene.gameplay.initial_ui);
+                        scene.post_process = settings;
+                        scene.lighting_path = stream.lighting_path.unwrap_or_default();
+                    }
                     if !stream.entry_scene_loaded && uid == stream.entry_scene_uid {
                         let CookedAsset::Scene(scene) = cooked else {
                             self.status = -1;
@@ -249,7 +258,8 @@ impl BrowserState {
                     }
                 }
                 Err(err) => {
-                    if !stream.entry_scene_loaded && uid == stream.entry_scene_uid {
+                    let required = stream.cloud_post_process.is_some() && stream.required.contains(&uid);
+                    if required || (!stream.entry_scene_loaded && uid == stream.entry_scene_uid) {
                         self.status = -1;
                         self.error = err.0;
                         return Err(Error(self.error.clone()));
@@ -542,6 +552,8 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
             entry_scene_uid,
             play_config,
             lighting_path: boot.lighting_path,
+            cloud_post_process: boot.cloud.map(|c| c.post_process),
+            required: [boot.default_game_mode, boot.default_ui, boot.default_font].into_iter().flatten().collect(),
             shadow_map_size: boot.shadow_map_size,
             entry_scene_loaded: false,
             inflight: Vec::new(),

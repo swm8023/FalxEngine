@@ -24,10 +24,10 @@
 
 **Acceptance:** 完整包兼容，云端只读，服务器构建后固定。缓存命中无上游读取，损坏恢复。
 
-- [ ] **Step 1:** 添加 CLI 参数测试，运行 `cargo test -p falx-cli cloud` 确认现有解析器拒绝云选项。
-- [ ] **Step 2:** 实现构建绑定和清单，分离云包导出与本地资源打包，接入原生和 Web 宿主。用缓存损坏、并发、地址隔离和冲突测试覆盖新分支。
-- [ ] **Step 3:** 运行 `cargo test --locked -p falx-runtime -p falx-cli -p falx-web-server`，验证资源与导出用例通过并核查四端编译。
-- [ ] **Step 4:** Git checkpoint 提交加载和构建实现。
+- [x] **Step 1:** 添加 CLI 参数测试，运行 `cargo test -p falx-cli cloud` 确认现有解析器拒绝云选项。
+- [x] **Step 2:** 实现构建绑定和清单，分离云包导出与本地资源打包，接入原生和 Web 宿主。用缓存损坏、并发、地址隔离和冲突测试覆盖新分支。
+- [x] **Step 3:** 运行 `cargo test --locked -p falx-runtime -p falx-cli -p falx-web-server`，验证资源与导出用例通过并核查四端编译。
+- [x] **Step 4:** Git checkpoint 提交加载和构建实现。
 
 ### Task 2: 导出交互、端到端验证和使用说明
 **Files:**
