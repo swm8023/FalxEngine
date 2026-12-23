@@ -10,6 +10,8 @@ mod gpu_device;
 pub struct WgpuDevice {
     id: gfx::DeviceId,
     device: wgpu::Device,
+    enabled_features: wgpu::Features,
+    limits: wgpu::Limits,
     queue: wgpu::Queue,
     surface: Option<Surface>,
     cache: RefCell<gpu_device::Cache>,
@@ -323,8 +325,12 @@ impl WgpuDevice {
         surface: Option<wgpu::Surface<'static>>,
     ) -> Result<Self> {
         let info = adapter.get_info();
+        // Snapshot the features and limits actually granted to this device.
+        // WebGPU would otherwise cross into JS for each resource and draw.
+        let enabled_features = device.features();
+        let limits = device.limits();
         #[cfg(feature = "profiler")]
-        let timestamp_query = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let timestamp_query = enabled_features.contains(wgpu::Features::TIMESTAMP_QUERY);
         let timeline = gpu_device::Timeline::default();
         let failure = Arc::new(Mutex::new(None));
         let failure_on_error = Arc::clone(&failure);
@@ -382,6 +388,8 @@ impl WgpuDevice {
         Ok(Self {
             id: gfx::DeviceId::allocate(),
             device,
+            enabled_features,
+            limits,
             queue,
             surface,
             cache: RefCell::default(),

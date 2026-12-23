@@ -1112,6 +1112,30 @@ test(
   }
 );
 
+async function assertCachedDeviceCapabilities(page) {
+  const reads = await page.evaluate(async () => {
+    const counts = { features: 0, limits: 0 };
+    const prototype = GPUDevice.prototype;
+    const original = Object.getOwnPropertyDescriptors(prototype);
+    try {
+      for (const key of Object.keys(counts)) {
+        Object.defineProperty(prototype, key, {
+          ...original[key],
+          get() {
+            counts[key]++;
+            return original[key].get.call(this);
+          },
+        });
+      }
+      for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame);
+      return counts;
+    } finally {
+      for (const key of Object.keys(counts)) Object.defineProperty(prototype, key, original[key]);
+    }
+  });
+  assert.deepEqual(reads, { features: 0, limits: 0 }, "warm frames must reuse device capabilities");
+}
+
 test(
   "scene flight navigation draws no center dot while preserving guide toggles",
   { timeout: 90000 },
@@ -1143,6 +1167,7 @@ test(
         undefined,
         { timeout: 60000 }
       );
+      await assertCachedDeviceCapabilities(page);
       const waitFrames = () =>
         page.evaluate(
           () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
