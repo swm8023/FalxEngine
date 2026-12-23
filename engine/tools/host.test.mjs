@@ -4,9 +4,42 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { HttpFileSystem } from "../launchers/web/host/file-system.js";
-import { prepareRenderPipeline, viewportSize } from "../launchers/web/host/engine.js";
+import { bindGameplayInput, prepareRenderPipeline, viewportSize } from "../launchers/web/host/engine.js";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
+
+test("Gameplay forwards simultaneous touch contacts in canvas coordinates without mouse duplicates", t => {
+  const events = [], captured = [];
+  const canvas = Object.assign(new EventTarget(), {
+    focus() {},
+    getBoundingClientRect: () => ({ left: 10, top: 20 }),
+    setPointerCapture: id => captured.push(id),
+  });
+  const oldWindow = globalThis.window;
+  globalThis.window = new EventTarget();
+  t.after(() => {
+    if (oldWindow === undefined) delete globalThis.window;
+    else globalThis.window = oldWindow;
+  });
+  bindGameplayInput(canvas, { pushInput: event => events.push(event) });
+  const touch = (type, pointerId, clientX, clientY) => canvas.dispatchEvent(
+    Object.assign(new Event(type), { pointerType: "touch", pointerId, clientX, clientY, button: 0 })
+  );
+  touch("pointerdown", 9, 45, 90);
+  touch("pointerdown", 3, 260, 90);
+  touch("pointermove", 3, 290, 90);
+  touch("pointerup", 9, 45, 60);
+  touch("pointerleave", 9, 45, 60);
+  touch("pointercancel", 3, 290, 90);
+  assert.deepEqual(captured, [9, 3]);
+  assert.deepEqual(events, [
+    { type: "touch_start", id: 9, x: 35, y: 70 },
+    { type: "touch_start", id: 3, x: 250, y: 70 },
+    { type: "touch_move", id: 3, x: 280, y: 70 },
+    { type: "touch_end", id: 9, x: 35, y: 40 },
+    { type: "touch_cancel", id: 3 },
+  ]);
+});
 
 test("WebGPU lowers once, keeps the device available, and wraps only the resolved PSO", async () => {
   const descriptor = { label: "Forward", fragment: { module: {}, constants: { USE_ALPHA_MASK: true } } };

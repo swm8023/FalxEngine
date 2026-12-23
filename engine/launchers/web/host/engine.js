@@ -337,22 +337,31 @@ export function bindGameplayInput(canvas, engine) {
   const send = ev => { try { engine.pushInput(ev); } catch {} };
   canvas.addEventListener("pointermove", event => {
     const [x, y] = pos(event);
+    if (event.pointerType === "touch") return send({ type: "touch_move", id: event.pointerId, x, y });
     send({ type: "pointer_move", x, y });
   });
   canvas.addEventListener("pointerdown", event => {
     canvas.focus({ preventScroll: true });
+    const [x, y] = pos(event);
+    canvas.setPointerCapture(event.pointerId);
+    if (event.pointerType === "touch") return send({ type: "touch_start", id: event.pointerId, x, y });
     const button = mapDomMouseButton(event.button);
     if (!button) return;
-    const [x, y] = pos(event);
     send({ type: "pointer_down", button, x, y });
   });
   canvas.addEventListener("pointerup", event => {
+    const [x, y] = pos(event);
+    if (event.pointerType === "touch") return send({ type: "touch_end", id: event.pointerId, x, y });
     const button = mapDomMouseButton(event.button);
     if (!button) return;
-    const [x, y] = pos(event);
     send({ type: "pointer_up", button, x, y });
   });
-  canvas.addEventListener("pointerleave", () => send({ type: "pointer_leave" }));
+  canvas.addEventListener("pointercancel", event => {
+    send(event.pointerType === "touch" ? { type: "touch_cancel", id: event.pointerId } : { type: "focus_lost" });
+  });
+  canvas.addEventListener("pointerleave", event => {
+    if (event.pointerType !== "touch") send({ type: "pointer_leave" });
+  });
   canvas.addEventListener("wheel", event => {
     const scale = event.deltaMode === 1 ? 16 : 1;
     send({ type: "wheel", dx: event.deltaX * scale, dy: event.deltaY * scale });

@@ -146,22 +146,31 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     };
     const onMove = (ev: PointerEvent) => {
       const [x, y] = toLocal(ev);
+      if (ev.pointerType === "touch") return send({ type: "touch_move", id: ev.pointerId, x, y });
       send({ type: "pointer_move", x, y });
     };
     const onDown = (ev: PointerEvent) => {
       canvas.focus({ preventScroll: true });
+      const [x, y] = toLocal(ev);
+      canvas.setPointerCapture(ev.pointerId);
+      if (ev.pointerType === "touch") return send({ type: "touch_start", id: ev.pointerId, x, y });
       const button = mapPlayButton(ev.button);
       if (!button) return;
-      const [x, y] = toLocal(ev);
       send({ type: "pointer_down", button, x, y });
     };
     const onUp = (ev: PointerEvent) => {
+      const [x, y] = toLocal(ev);
+      if (ev.pointerType === "touch") return send({ type: "touch_end", id: ev.pointerId, x, y });
       const button = mapPlayButton(ev.button);
       if (!button) return;
-      const [x, y] = toLocal(ev);
       send({ type: "pointer_up", button, x, y });
     };
-    const onLeave = () => send({ type: "pointer_leave" });
+    const onCancel = (ev: PointerEvent) => {
+      send(ev.pointerType === "touch" ? { type: "touch_cancel", id: ev.pointerId } : { type: "focus_lost" });
+    };
+    const onLeave = (ev: PointerEvent) => {
+      if (ev.pointerType !== "touch") send({ type: "pointer_leave" });
+    };
     const onWheel = (ev: WheelEvent) => {
       ev.preventDefault();
       const scale = ev.deltaMode === 1 ? 16 : 1;
@@ -203,6 +212,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     canvas.addEventListener("pointermove", onMove);
     canvas.addEventListener("pointerdown", onDown);
     canvas.addEventListener("pointerup", onUp);
+    canvas.addEventListener("pointercancel", onCancel);
     canvas.addEventListener("pointerleave", onLeave);
     canvas.addEventListener("wheel", onWheel, { passive: false });
     window.addEventListener("keydown", onKeyDown, { capture: true });
@@ -212,6 +222,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
       canvas.removeEventListener("pointermove", onMove);
       canvas.removeEventListener("pointerdown", onDown);
       canvas.removeEventListener("pointerup", onUp);
+      canvas.removeEventListener("pointercancel", onCancel);
       canvas.removeEventListener("pointerleave", onLeave);
       canvas.removeEventListener("wheel", onWheel);
       window.removeEventListener("keydown", onKeyDown, { capture: true });

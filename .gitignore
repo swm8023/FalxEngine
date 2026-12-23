@@ -6,7 +6,20 @@
 /node_modules/
 /.worktree/
 /examples/tiengen-demo/
-/examples/college-office/
+# Only the authored tour is shared. The imported office and its art stay local.
+/examples/college-office/**
+!/examples/college-office/scripts/
+!/examples/college-office/scripts/roam.rhai
+!/examples/college-office/scripts/roam.rhai.meta
+!/examples/college-office/mobile/
+!/examples/college-office/mobile/office.shader.toml
+!/examples/college-office/mobile/office.wesl
+!/examples/college-office/assets/
+!/examples/college-office/assets/ui/
+!/examples/college-office/assets/ui/roam.ui.toml
+!/examples/college-office/assets/ui/tour_sc.ttf
+!/examples/college-office/assets/ui/tour_sc.ttf.meta
+!/examples/college-office/assets/ui/tour_sc.LICENSE.txt
 .falx/
 __pycache__/
 *.pyc

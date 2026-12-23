@@ -271,8 +271,30 @@ pub enum InputEvent {
     TouchStart { id: u64, x: f32, y: f32 },
     TouchMove { id: u64, x: f32, y: f32 },
     TouchEnd { id: u64, x: f32, y: f32 },
+    TouchCancel { id: u64 },
     ViewportResize { width: f32, height: f32, dpi_scale: f32 },
     FocusLost,
+}
+
+/// One active contact, in the same logical viewport pixels as UI rectangles.
+#[derive(Debug, Clone, Copy)]
+pub struct TouchPoint {
+    pub id: u64,
+    pub start: [f32; 2],
+    pub pos: [f32; 2],
+}
+
+fn primary_pointer_is_touch() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| w.match_media("(pointer: coarse)").ok().flatten())
+            .is_some_and(|query| query.matches())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        cfg!(target_os = "android")
+    }
 }
 
 #[derive(Resource, Debug, Clone)]
@@ -292,7 +314,10 @@ pub struct InputState {
     pub dpi_scale: f32,
     pub pointer_captured_by_ui: bool,
     pub keyboard_captured_by_ui: bool,
-    active_touch_id: Option<u64>,
+    /// All held contacts in press order. Only the primary one emulates a mouse for widgets.
+    pub touches: Vec<TouchPoint>,
+    pub touch_enabled: bool,
+    primary_touch_id: Option<u64>,
     has_pointer_pos: bool,
 }
 
@@ -314,7 +339,9 @@ impl Default for InputState {
             dpi_scale: 1.0,
             pointer_captured_by_ui: false,
             keyboard_captured_by_ui: false,
-            active_touch_id: None,
+            touches: Vec::new(),
+            touch_enabled: primary_pointer_is_touch(),
+            primary_touch_id: None,
             has_pointer_pos: false,
         }
     }
@@ -393,8 +420,17 @@ impl InputState {
                 }
             }
             InputEvent::TouchStart { id, x, y } => {
-                if self.active_touch_id.is_none() || self.active_touch_id == Some(id) {
-                    self.active_touch_id = Some(id);
+                if !x.is_finite() || !y.is_finite() || self.touches.iter().any(|t| t.id == id) {
+                    return;
+                }
+                self.touch_enabled = true;
+                self.touches.push(TouchPoint {
+                    id,
+                    start: [x, y],
+                    pos: [x, y],
+                });
+                if self.primary_touch_id.is_none() {
+                    self.primary_touch_id = Some(id);
                     self.pointer_pos = [x, y];
                     self.has_pointer_pos = true;
                     self.pointer_in_viewport = true;
@@ -406,14 +442,25 @@ impl InputState {
                 }
             }
             InputEvent::TouchMove { id, x, y } => {
-                if self.active_touch_id == Some(id) {
+                if !x.is_finite() || !y.is_finite() {
+                    return;
+                }
+                if let Some(touch) = self.touches.iter_mut().find(|t| t.id == id) {
+                    touch.pos = [x, y];
+                }
+                if self.primary_touch_id == Some(id) {
                     self.update_pointer(x, y);
                 }
             }
-            InputEvent::TouchEnd { id, x, y } => {
-                if self.active_touch_id == Some(id) {
-                    self.update_pointer(x, y);
-                    self.active_touch_id = None;
+            InputEvent::TouchEnd { id, .. } | InputEvent::TouchCancel { id } => {
+                self.touches.retain(|t| t.id != id);
+                if self.primary_touch_id == Some(id) {
+                    if let InputEvent::TouchEnd { x, y, .. } = event {
+                        self.update_pointer(x, y);
+                    } else {
+                        self.pointer_in_viewport = false;
+                    }
+                    self.primary_touch_id = None;
                     let idx = MouseButton::Left.index();
                     if self.pointer_down[idx] {
                         self.pointer_down[idx] = false;
@@ -438,7 +485,8 @@ impl InputState {
                         self.pointer_just_released[idx] = true;
                     }
                 }
-                self.active_touch_id = None;
+                self.touches.clear();
+                self.primary_touch_id = None;
                 self.pointer_in_viewport = false;
             }
         }

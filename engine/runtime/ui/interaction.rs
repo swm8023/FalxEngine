@@ -333,6 +333,7 @@ pub fn process_ui_interaction(world: &mut EcsWorld, dt: f32) -> Vec<UiEvent> {
 
     if left_released {
         if let Some(pressed) = focus.pressed_entity.take()
+            && input.pointer_in_viewport
             && active_target == Some(pressed)
             && !is_widget_disabled(world, pressed)
         {

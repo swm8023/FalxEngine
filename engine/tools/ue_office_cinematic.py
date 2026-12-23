@@ -1078,7 +1078,7 @@ def assemble(args, data, orders, used, items, cams):
     practical_reflections(scene)
     scene_id = office.uid(data["source"])
     name = "College Office - Late Afternoon"
-    header = office.fields({"uid": scene_id, "name": name})
+    header = office.scene_header(output, scene_id, name)
     (assets / "scenes/main.scene.toml").write_text("\n".join([header] + scene.rows), encoding="utf8")
     (output / "project.toml").write_text(
         office.fields({"name": name, "engine_version": "0.2", "entry_scene": scene_id}), encoding="utf8"
