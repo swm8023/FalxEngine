@@ -117,6 +117,14 @@ pub struct GameView {
     pub orthographic_height: Option<f32>,
 }
 
+/// A runtime entity captured together with its originating world instance.
+/// Use this for references that can survive a world switch or a slot reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EntityHandle {
+    instance: WorldInstanceId,
+    entity: Entity,
+}
+
 pub struct World {
     pub post_process: crate::render::PostProcessSettings,
     pub bypass_post_process: bool,
@@ -144,6 +152,19 @@ impl World {
             needs_full_sync: true,
             source_id_to_entity: HashMap::new(),
         }
+    }
+
+    /// Capture a local entity in its source world before passing it to another system.
+    pub fn entity_handle(&self, entity: Entity) -> Option<EntityHandle> {
+        self.ecs.contains_entity(entity).then_some(EntityHandle {
+            instance: self.instance_id,
+            entity,
+        })
+    }
+
+    pub fn resolve_entity(&self, handle: EntityHandle) -> Option<Entity> {
+        (handle.instance == self.instance_id && self.ecs.contains_entity(handle.entity))
+            .then_some(handle.entity)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -348,6 +369,24 @@ mod tests {
     };
     use crate::fileloader::uid::AssetUid;
     use std::sync::Arc;
+
+    #[test]
+    fn entity_handles_reject_foreign_worlds_reloads_and_reused_slots() {
+        let mut source = World::new(WorldId(1));
+        let local = source.ecs.spawn_empty().id();
+        let handle = source.entity_handle(local).unwrap();
+        assert_eq!(source.resolve_entity(handle), Some(local));
+        for id in [WorldId(2), WorldId(1)] {
+            let mut other = World::new(id);
+            assert_eq!(other.ecs.spawn_empty().id(), local);
+            assert_eq!(other.resolve_entity(handle), None);
+        }
+        let slot = source.ecs.despawn_no_free(local).unwrap();
+        let new = source.ecs.spawn_at(slot, ()).unwrap().id();
+        assert_ne!(new, local);
+        assert_eq!(source.entity_handle(local), None);
+        assert_eq!(source.resolve_entity(handle), None);
+    }
 
     #[test]
     fn hierarchy_propagates_dirty_subtrees_and_animations_step_smoothly() {

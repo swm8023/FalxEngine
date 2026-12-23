@@ -675,6 +675,7 @@ mod tests {
                     fn on_start(ctx) {
                         ctx.game.set_state("player_name", "Nova");
                         ctx.game.set_state("score", 42);
+                        ctx.game.set_state("title_hero", ctx.world.find_entity("Hero"));
                         ctx.game.load_scene("arena");
                     }
                     fn on_stop(ctx) {
@@ -693,6 +694,12 @@ mod tests {
                         let name = ctx.game.get_state("player_name");
                         let score = ctx.game.get_state("score");
                         ctx.game.set_state("arena_greeting", name + ":" + score.to_string());
+                        let old = ctx.game.get_state("title_hero");
+                        let hero = ctx.world.find_entity("Hero");
+                        ctx.game.set_state("fresh_handle", old != hero && hero > 0);
+                        ctx.world.set_visible(old, false);
+                        ctx.game.set_state("hero_visible", ctx.world.get_visible(hero));
+                        ctx.game.set_state("removed_old", ctx.world.despawn(old));
                     }
                 "#
                 .into(),
@@ -737,6 +744,19 @@ mod tests {
         assert_eq!(
             app.play_session().unwrap().instance.get("arena_greeting"),
             Some(&GameplayValue::String("Nova:42".into()))
+        );
+        let instance = &app.play_session().unwrap().instance;
+        assert_eq!(
+            instance.get("fresh_handle"),
+            Some(&GameplayValue::Bool(true))
+        );
+        assert_eq!(
+            instance.get("hero_visible"),
+            Some(&GameplayValue::Bool(true))
+        );
+        assert_eq!(
+            instance.get("removed_old"),
+            Some(&GameplayValue::Bool(false))
         );
     }
 

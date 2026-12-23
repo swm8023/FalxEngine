@@ -53,11 +53,12 @@ Application                           整个应用
 | `WorldInstanceId` | 一次新建的场景实例，由原子计数器分配 | 同槽位重载也会变化。适合检查缓存归属 |
 | `PersistentId` | [实体记录](../../../engine/runtime/ecs/document.rs)中的正整数 `id`，如小球为 5 | 只在所属资产内解释。场景用 `source_id_to_entity` 找到当前实体 |
 | `Entity` | 当前 ECS 世界中的索引和代数。代数用于区分同一位置前后两任实体 | 销毁后失效。不同世界可能产生完全相同的编号 |
-| Rhai 的实体整数 | `Entity::to_bits()` 经宿主转换的值。`find_entity` 未命中返回 0 | 只给当前世界的脚本调用用，不能直接填文件里的 5 |
+| `EntityHandle` | [来源世界的实例号和 Entity](../../../engine/runtime/scene/scene.rs) | 由来源 `World::entity_handle` 创建。用 `World::resolve_entity` 解析时，世界不匹配或实体已销毁都会返回 `None` |
+| Rhai 的实体整数 | [脚本宿主](../../../engine/runtime/gameplay/api.rs)为实体分配的临时正整数。`find_entity` 未命中返回 0 | 重复查询同一存活实体会得到同一值。实体销毁、换图或重启 Play 后需要重新查找 |
 | `UiId` | 例如 `btn_pulse`，经 `UiIdIndex` 查找控件 | 在对应的挂载实例内有效。两个实例可使用相同的控件名 |
 | `AssetUid` 和 `AssetHandle<T>` | 前者标识资产，后者带类型、槽号和 UID | 持久引用用 UID。槽号由相应的 `AssetStore` 解释 |
 
-跨帧缓存可同时保存 `(world.instance_id, entity)`。先比对实例，再确认 `world.ecs.contains_entity(entity)`。后者只能判断本世界有没有这个编号，无法证明它来自哪个世界。跨图保存分数、任务标识等业务值，进入新图后重新查实体。
+跨帧使用实体时，在来源世界调用 `world.entity_handle(entity)` 保存句柄。需要读写组件时，先在目标世界调用 `world.resolve_entity(handle)`。裸 `Entity` 只带索引和代数，两个世界的值可以恰好相同。跨图可保存分数、任务标识等业务值，进入新图后重新查找实体。
 
 参见[槽位定义](../../../engine/editor/web/editor_web.rs)、[实例号与扩展方法](../../../engine/runtime/ecs/ecs.rs)、[实体编码](../../../engine/runtime/ecs/bevy_ecs/src/entity/mod.rs#L560)和[脚本转换](../../../engine/runtime/gameplay/api.rs)。
 
@@ -298,14 +299,14 @@ fn run_example() {
 
 ## 8. 数据在内存里怎样组织
 
-从 [ecs.rs](../../../engine/runtime/ecs/ecs.rs) 可以看到，Falx 把本地 `bevy_ecs` 的常用类型重新导出，另加 `WorldInstanceId` 与 `EcsWorldExt`。根 [Cargo.toml](../../../Cargo.toml) 和 [运行时依赖](../../../engine/runtime/Cargo.toml)选择 0.20.1、关闭默认特性、启用 `std`。这里没有引入完整 Bevy 应用、窗口或渲染框架。旧 [ecs_deprecated](../../../engine/runtime/ecs_deprecated/ecs.rs) 仍由 [lib.rs](../../../engine/runtime/lib.rs) 公开，保留单测，主场景使用新实现。
+从 [ecs.rs](../../../engine/runtime/ecs/ecs.rs) 可以看到，Falx 把本地 `bevy_ecs` 的常用类型重新导出，另加 `WorldInstanceId` 与 `EcsWorldExt`。根 [Cargo.toml](../../../Cargo.toml) 和 [运行时依赖](../../../engine/runtime/Cargo.toml)选择 0.20.1、关闭默认特性、启用 `std`。这里没有引入完整 Bevy 应用、窗口或渲染框架。
 
 ### 从 Entity 找到具体数据
 
 1. **登记类型。** 世界内给组件类型分配 `ComponentId`。把若干组件一次插入时，Bundle 描述这组类型。实体带有索引和代数，世界维护它当前在哪个原型、表和行。
 2. **按组合分组。** [Archetype](../../../engine/runtime/ecs/bevy_ecs/src/archetype.rs) 表示精确相同的一组组件类型。小球、地板和信标可以属于同一组，灯光属于另一组。给球加一个新类型 `SpeedX`，它就转入另一组。只改已有位置的数值不改变分组。
 3. **按列存值。** [Table](../../../engine/runtime/ecs/bevy_ecs/src/storage/table/mod.rs) 是默认存储。同一张表里，一列存一类组件，同行对应同一实体。遍历位置时可连续读同一列。如果增删了表存储组件，可能需要搬行、填洞和更新位置记录。行号不稳定。
-4. **可选稀疏存储。** [SparseSet](../../../engine/runtime/ecs/bevy_ecs/src/storage/sparse_set.rs) 通过稀疏索引定位紧凑数据，适合某些频繁增删的组件。只差稀疏组件的原型可以共用一张表。引擎自定义组件沿用默认表存储。Bevy 内部有稀疏集合，与归档的整套旧 ECS 是两件事。
+4. **可选稀疏存储。** [SparseSet](../../../engine/runtime/ecs/bevy_ecs/src/storage/sparse_set.rs) 通过稀疏索引定位紧凑数据，适合某些频繁增删的组件。只差稀疏组件的原型可以共用一张表。引擎自定义组件沿用默认表存储。
 5. **查询匹配。** [QueryState](../../../engine/runtime/ecs/bevy_ecs/src/query/state.rs#L79) 记录匹配的表和原型。复用它可以省去反复构造查询状态的工作。`With` 等结构条件能排除整组实体，检查字段值或变化 Tick 通常还要看每个候选。查询顺序不应当作游戏逻辑的固定顺序。
 
 写自定义组件时要注意，当前版本的 `Component` 要求 `Send + Sync + 'static`。通俗地说，组件要能安全地在线程间传递和共享，不能借用一个即将离开作用域的临时对象。通常用自有的 `String`、数值、集合或有效的资产句柄存数据。把每帧都要变化的生命值存成 `Health(f32)` 的字段，可避免为了变更一次数值反复拆装组件。

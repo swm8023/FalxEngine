@@ -1,6 +1,4 @@
 //! Unified ECS facade backed by vendored minimal `bevy_ecs` (`engine/runtime/ecs/bevy_ecs`).
-//!
-//! Legacy `SparseSet` ECS is archived under `crate::ecs_deprecated` during transition.
 
 pub use bevy_ecs;
 pub mod document;
@@ -50,7 +48,7 @@ impl EcsWorldExt for EcsWorld {
     fn try_insert_component<B: Bundle>(&mut self, entity: Entity, bundle: B) -> Result<()> {
         let mut e = self
             .get_entity_mut(entity)
-            .map_err(|_| Error("stale or foreign entity".into()))?;
+            .map_err(|_| Error("stale entity".into()))?;
         e.insert(bundle);
         Ok(())
     }
@@ -76,6 +74,44 @@ mod tests {
     struct Flag(bool);
 
     #[test]
+    fn slot_reuse_invalidates_old_entities_and_clears_their_components() {
+        let mut world = EcsWorld::new();
+        let old = world.spawn((Counter(42), Flag(true))).id();
+        world.clear_trackers();
+        let slot = world.despawn_no_free(old).unwrap();
+        assert_eq!(world.removed::<Counter>().collect::<Vec<_>>(), [old]);
+
+        let new = world.spawn_at(slot, Counter(9)).unwrap().id();
+        assert_eq!(old.index(), new.index());
+        assert_ne!(old, new);
+        assert!(!world.contains_entity(old));
+        assert!(world.get::<Flag>(new).is_none());
+        assert!(world.try_insert_component(old, Counter(7)).is_err());
+        assert!(!world.try_remove_component::<Counter>(old));
+        assert_eq!(world.get::<Counter>(new), Some(&Counter(9)));
+    }
+
+    #[test]
+    fn scheduled_query_after_despawn_updates_only_matching_entities() {
+        let mut world = EcsWorld::new();
+        let first = world.spawn(Counter(0)).id();
+        let middle = world.spawn((Counter(1), Flag(true))).id();
+        let last = world.spawn((Counter(2), Flag(true))).id();
+        world.despawn(middle);
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(|mut query: Query<&mut Counter, With<Flag>>| {
+            for mut value in &mut query {
+                value.0 += 1;
+            }
+        });
+        schedule.run(&mut world);
+        assert_eq!(world.get::<Counter>(first), Some(&Counter(0)));
+        assert_eq!(world.get::<Counter>(last), Some(&Counter(3)));
+        assert_eq!(world.query::<(&Counter, &Flag)>().iter(&world).count(), 1);
+    }
+
+    #[test]
     fn bevy_ecs_world_change_ticks_and_removals_match_falx_sync_contract() {
         let mut world = EcsWorld::new();
         let a = world.spawn(Counter(10)).id();
@@ -86,8 +122,22 @@ mod tests {
 
         world.get_mut::<Counter>(b).unwrap().0 = 25;
         let this_run = world.change_tick();
-        assert!(!world.entity(a).get_ref::<Counter>().unwrap().last_changed().is_newer_than(sync0, this_run));
-        assert!(world.entity(b).get_ref::<Counter>().unwrap().last_changed().is_newer_than(sync0, this_run));
+        assert!(
+            !world
+                .entity(a)
+                .get_ref::<Counter>()
+                .unwrap()
+                .last_changed()
+                .is_newer_than(sync0, this_run)
+        );
+        assert!(
+            world
+                .entity(b)
+                .get_ref::<Counter>()
+                .unwrap()
+                .last_changed()
+                .is_newer_than(sync0, this_run)
+        );
 
         world.clear_trackers();
         assert!(world.try_remove_component::<Counter>(a));
