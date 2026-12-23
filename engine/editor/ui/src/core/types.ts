@@ -88,6 +88,8 @@ export interface AnimatorData {
 }
 
 export interface SceneEntity {
+  order?: number;
+  components?: Record<string, ComponentValue>;
   id: number;
   parent: number | null;
   name: string;
@@ -102,15 +104,23 @@ export interface SceneEntity {
   animator: AnimatorData | null;
 }
 
-export interface SceneGameplayData {
-  game_mode?: string | null;
-  initial_ui?: string | null;
+export type ComponentValue = Record<string, unknown>;
+export interface ComponentType {
+  key: string;
+  version: number;
+  addable: boolean;
+  fields: [string, string][];
+}
+export interface ScriptProperty {
+  name: string;
+  kind: string;
+  default?: unknown;
 }
 
 export interface SceneData {
   uid: string;
   name: string;
-  gameplay?: SceneGameplayData | null;
+  diagnostic?: string | null;
   entities: SceneEntity[];
 }
 
@@ -214,6 +224,8 @@ export interface EditorStateSnapshot {
   postProcessDefaults: PostProcessSettings;
   postProcessBypass: boolean;
   scene: SceneData | null;
+  componentTypes?: ComponentType[];
+  scripts?: Record<string, { properties?: ScriptProperty[]; error?: string }>;
   assets: AssetRecord[];
   pendingWrites: string[];
   pendingDeletes: string[];
@@ -370,7 +382,7 @@ export interface ModelInspection {
   animations: Array<[string, string, number]>;
 }
 
-export type EditorTabKind = "scene" | "texture" | "model" | "material";
+export type EditorTabKind = "scene" | "texture" | "model" | "material" | "ui";
 
 export interface EditorTab {
   id: string;

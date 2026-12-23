@@ -896,7 +896,7 @@ pub fn cook_active_scene_streaming(
     BTreeMap<AssetUid, CookedAsset>,
     Vec<AssetUid>,
 )> {
-    let scene = project.active_scene_toml()?.to_cooked()?;
+    let scene = project.active_scene_toml()?.editor_scene()?;
     let roots = CookedAsset::Scene(scene.clone()).dependencies();
     let (delta, pending_remote) = cook_closure_streaming(project, &roots, platform, loaded_keys)?;
     Ok((scene, delta, pending_remote))
@@ -918,12 +918,6 @@ pub fn cook_play_closure_streaming(
     active_scene.post_process = project.settings.post_process;
 
     let mut roots: Vec<AssetUid> = CookedAsset::Scene(active_scene.clone()).dependencies();
-    if let Some(u) = project.manifest.default_game_mode {
-        roots.push(u);
-    }
-    if let Some(u) = project.manifest.default_ui {
-        roots.push(u);
-    }
     if let Some(u) = project.manifest.default_font {
         roots.push(u);
     }
@@ -996,7 +990,7 @@ pub fn cook_active_scene_delta(
     falx_runtime::fileloader::cooked::SceneAsset,
     BTreeMap<AssetUid, CookedAsset>,
 )> {
-    let scene = project.active_scene_toml()?.to_cooked()?;
+    let scene = project.active_scene_toml()?.editor_scene()?;
     let roots = CookedAsset::Scene(scene.clone()).dependencies();
     let delta = cook_closure_delta(project, &roots, platform, loaded_keys)?;
     Ok((scene, delta))

@@ -1,3 +1,4 @@
+import { ComponentInspector } from "./ComponentInspector";
 import { useMotion } from "@/core/motion";
 import { MotionInspector } from "./MotionPreview";
 import { PbrControls, defaultPbr } from "./PbrControls";
@@ -817,6 +818,11 @@ export const InspectorPanel: React.FC = () => {
           <ModelInspectorSection key={modelUid} uid={modelUid} />
         ) : activeTab.kind === "texture" ? (
           <TextureMetaInspectorSection key={activeTab.uid} uid={activeTab.uid} />
+        ) : activeTab.kind === "ui" ? (
+          <PropCard title="UI 只读预览" badge="UiDocument">
+            <div>{activeTab.packagePath}</div>
+            <p>显示布局的初始状态。预览中不运行脚本，也不接收游戏输入。</p>
+          </PropCard>
         ) : entity ? (
           <>
             <div className="ins-hero">
@@ -926,6 +932,9 @@ export const InspectorPanel: React.FC = () => {
               <TransformControls key={`${snapshot.activeScene}-${entity.id}`} entity={entity} />
             </PropCard>
 
+            <PropCard title="组件" badge={"#" + entity.id}>
+              <ComponentInspector entity={entity} key={entity.id} />
+            </PropCard>
             {entity.camera && (
               <PropCard title="Camera" badge={entity.camera.is_main ? "主相机" : "相机"}>
                 <CameraControls key={`${snapshot.activeScene}-${entity.id}`} id={entity.id} camera={entity.camera} />
@@ -1154,7 +1163,7 @@ export const InspectorPanel: React.FC = () => {
               </PropCard>
             )}
 
-            <PropCard title="Transform Animator" defaultCollapsed={!entity.animator}>
+            {entity.animator && <PropCard title="Transform Animator">
               <div className="field-grid">
                 <span className="field-label">动画片段</span>
                 <select
@@ -1184,7 +1193,7 @@ export const InspectorPanel: React.FC = () => {
                     ))}
                 </select>
               </div>
-            </PropCard>
+            </PropCard>}
           </>
         ) : asset ? (
           <>
@@ -1294,64 +1303,6 @@ export const InspectorPanel: React.FC = () => {
           </>
         ) : (
           <>
-            {snapshot.scene && (
-              <PropCard title="场景 Gameplay 与 UI" badge={snapshot.scene.name}>
-                <div className="field-grid">
-                  <span className="field-label">GameMode 脚本</span>
-                  <select
-                    id="ins-scene-gamemode"
-                    value={snapshot.scene.gameplay?.game_mode || ""}
-                    onChange={(ev) => {
-                      if (!bridge) return;
-                      const gm = ev.target.value || null;
-                      const ui = snapshot.scene?.gameplay?.initial_ui || null;
-                      try {
-                        bridge.setSceneGameplay(gm || ui ? { game_mode: gm, initial_ui: ui } : null);
-                        syncFromBridge();
-                      } catch (err) {
-                        pushLog((err as Error).message, "error");
-                      }
-                    }}
-                  >
-                    <option value="">默认 / 无</option>
-                    {snapshot.assets
-                      .filter((a) => a.kind === "Script" && !a.builtin)
-                      .map((a) => (
-                        <option key={a.uid} value={a.uid}>
-                          {a.packagePath}
-                        </option>
-                      ))}
-                  </select>
-                </div>
-                <div className="field-grid">
-                  <span className="field-label">初始 UI 布局</span>
-                  <select
-                    id="ins-scene-initial-ui"
-                    value={snapshot.scene.gameplay?.initial_ui || ""}
-                    onChange={(ev) => {
-                      if (!bridge) return;
-                      const ui = ev.target.value || null;
-                      const gm = snapshot.scene?.gameplay?.game_mode || null;
-                      try {
-                        bridge.setSceneGameplay(gm || ui ? { game_mode: gm, initial_ui: ui } : null);
-                        syncFromBridge();
-                      } catch (err) {
-                        pushLog((err as Error).message, "error");
-                      }
-                    }}
-                  >
-                    <option value="">默认 / 无</option>
-                    {snapshot.assets
-                      .filter((a) => a.kind === "UiLayout" && !a.builtin)
-                      .map((a) => (
-                        <option key={a.uid} value={a.uid}>
-                          {a.packagePath}
-                        </option>
-                      ))}
-                  </select>
-                </div>
-              </PropCard>
-            )}
             <div id="empty-selection" className="empty-state">
               在左侧场景层级中选择节点，或在底部资源浏览器中选择资产以查看与编辑属性
             </div>

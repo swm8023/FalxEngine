@@ -10,7 +10,6 @@ import type {
   ModelInspection,
   PlayStateSnapshot,
   PostProcessSettings,
-  SceneGameplayData,
   StreamProgress,
   TextureInspection,
   TexturePlatform,
@@ -47,7 +46,8 @@ export interface EngineBridge {
   undo(): void;
   redo(): void;
   switchScene(sceneUid: string): void;
-  setSceneGameplay(gameplay: SceneGameplayData | null): void;
+  changeComponent(id: number, key: string, value: Record<string, unknown> | null): void;
+  moveEntity(id: number, parent: number, index: number): void;
 
   // Editor Play Mode (PIE)
   playStart(): Promise<void>;
@@ -108,7 +108,7 @@ export interface EngineBridge {
   openRig?(meshes: [number, string][]): import("./motion").RigInfo;
   sampleRig?(request: import("./motion").SampleRequest): import("./motion").PoseFrame;
   activatePreview(
-    kind: "scene" | "model" | "material",
+    kind: "scene" | "model" | "material" | "ui",
     uid?: string,
     shape?: "sphere" | "cube",
     animUid?: string

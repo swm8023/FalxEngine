@@ -26,7 +26,6 @@ import type {
   ModelInspection,
   PlayStateSnapshot,
   PostProcessSettings,
-  SceneGameplayData,
   StreamProgress,
   TextureInspection,
   TexturePlatform,
@@ -462,7 +461,7 @@ export class EditorEngineBridge implements EngineBridge {
     return JSON.parse(engine.decoder.decode(engine.output())) as import("./motion").PoseFrame;
   }
   activatePreview(
-    kind: "scene" | "model" | "material",
+    kind: "scene" | "model" | "material" | "ui",
     uid = "",
     shape: "sphere" | "cube" = "sphere",
     animUid = ""
@@ -471,11 +470,15 @@ export class EditorEngineBridge implements EngineBridge {
     this.client?.drainPendingDeps();
   }
 
-  setSceneGameplay(gameplay: SceneGameplayData | null): void {
+  changeComponent(id: number, key: string, value: Record<string, unknown> | null): void {
     const engine = this.reqEngine();
-    engine.input(JSON.stringify(gameplay));
-    engine.call("editor_set_scene_gameplay");
+    engine.input(JSON.stringify({ id, key, value }));
+    engine.call("editor_component_command");
     this.client?.drainPendingDeps();
+  }
+
+  moveEntity(id: number, parent: number, index: number): void {
+    this.reqEngine().call("editor_move_entity", id, parent, index);
   }
 
   async playStart(): Promise<void> {

@@ -23,7 +23,6 @@ import type {
   PlayStateSnapshot,
   PlayStatus,
   SceneEntity,
-  SceneGameplayData,
   StreamProgress,
   TextureInspection,
   TexturePlatform,
@@ -97,7 +96,7 @@ export class MockEngineBridge implements EngineBridge {
   private camYaw = 0.62;
   private camPitch = 0.36;
   private camDist = 7.4;
-  private previewKind: "scene" | "model" | "material" = "scene";
+  private previewKind: "scene" | "model" | "material" | "ui" = "scene";
   private previewUid = "";
   private previewShape: "sphere" | "cube" = "sphere";
 
@@ -105,7 +104,6 @@ export class MockEngineBridge implements EngineBridge {
   private dirty = false;
   private nextId = 10;
   private activeSceneUid = "00000000-0000-4000-8000-000000000001";
-  private sceneGameplay: SceneGameplayData | null = null;
   private mockPlayStatus: PlayStatus = "editing";
   private lightingPath: LightingPath = "deferred";
   private postProcess = EMPTY_POST_PROCESS;
@@ -335,7 +333,6 @@ export class MockEngineBridge implements EngineBridge {
       scene: {
         uid: this.activeSceneUid,
         name: "Main Scene",
-        gameplay: this.sceneGameplay,
         entities: JSON.parse(JSON.stringify(this.entities)),
       },
       assets: this.assets.map((a) => ({ ...a })),
@@ -740,15 +737,26 @@ export class MockEngineBridge implements EngineBridge {
     return uid;
   }
 
-  activatePreview(kind: "scene" | "model" | "material", uid = "", shape: "sphere" | "cube" = "sphere"): void {
+  activatePreview(kind: "scene" | "model" | "material" | "ui", uid = "", shape: "sphere" | "cube" = "sphere"): void {
     this.previewKind = kind;
     this.previewUid = uid;
     this.previewShape = shape;
   }
 
-  setSceneGameplay(gameplay: SceneGameplayData | null): void {
-    this.sceneGameplay = gameplay;
-    this.dirty = true;
+  changeComponent(id: number, key: string, value: Record<string, unknown> | null): void {
+    const row = this.entities.find(e => e.id === id);
+    if (!row) return;
+    this.pushUndo();
+    row.components ??= {};
+    if (value) row.components[key] = value;
+    else delete row.components[key];
+  }
+  moveEntity(id: number, parent: number, index: number): void {
+    this.reparentEntity(id, parent);
+    const siblings = this.entities.filter(e => (e.parent ?? 0) === parent && e.id !== id);
+    const row = this.entities.find(e => e.id === id);
+    if (row) siblings.splice(index, 0, row);
+    siblings.forEach((e, order) => { e.order = order; });
   }
 
   async playStart(): Promise<void> {

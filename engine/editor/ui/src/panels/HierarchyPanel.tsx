@@ -87,6 +87,7 @@ export const HierarchyPanel: React.FC = () => {
       if (list) list.push(e);
       else map.set(k, [e]);
     }
+    for (const list of map.values()) list.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
     return map;
   }, [entities]);
 
@@ -229,7 +230,14 @@ export const HierarchyPanel: React.FC = () => {
             const draggedId = Number(ev.dataTransfer.getData("application/x-falx-entity"));
             if (draggedId && draggedId !== e.id) {
               try {
-                bridge.reparentEntity(draggedId, e.id);
+                const rect = ev.currentTarget.getBoundingClientRect();
+                const y = (ev.clientY - rect.top) / rect.height;
+                if (y < 0.25 || y > 0.75) {
+                  const siblings = list.filter(node => node.id !== draggedId);
+                  bridge.moveEntity(draggedId, e.parent ?? 0, siblings.indexOf(e) + (y > 0.75 ? 1 : 0));
+                } else {
+                  bridge.reparentEntity(draggedId, e.id);
+                }
                 setCollapsed((prev) => {
                   const n = new Set(prev);
                   n.delete(e.id);
@@ -285,7 +293,7 @@ export const HierarchyPanel: React.FC = () => {
               }}
             />
           ) : (
-            <span className="tree-name">{e.name}</span>
+            <span className="tree-name" title="拖到行首或行尾排序，拖到中间设为子节点">{e.name}{e.components?.["falx.editor_only"] ? " · 仅编辑器" : ""}</span>
           )}
 
           <span className="tree-tag">{meta.tag}</span>

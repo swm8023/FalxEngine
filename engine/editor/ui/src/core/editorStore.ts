@@ -256,8 +256,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       }
       return;
     }
-    const map: Record<string, "texture" | "model" | "material"> = {
+    const map: Record<string, "texture" | "model" | "material" | "ui"> = {
       Texture: "texture",
+      UiLayout: "ui",
       Mesh: "model",
       Material: "material",
     };
@@ -268,7 +269,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     }
     const id = `${kind}:${asset.uid}`;
     const shortName = asset.packagePath.split("/").at(-1) || asset.uid;
-    const prefix = kind === "texture" ? "贴图" : kind === "model" ? "模型" : "材质";
+    const prefix = kind === "ui" ? "UI" : kind === "texture" ? "贴图" : kind === "model" ? "模型" : "材质";
     set((s) => {
       const exists = s.tabs.some((t) => t.id === id);
       return {
@@ -276,7 +277,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
           ? s.tabs
           : [...s.tabs, { id, kind, label: `${prefix}: ${shortName}`, uid: asset.uid, packagePath: asset.packagePath }],
         selectedAssetUid: asset.uid,
-        selectedEntityId: null,
+        selectedEntityId: kind === "ui" ? s.selectedEntityId : null,
       };
     });
     const wb = useWorkbenchStore.getState();
@@ -300,12 +301,18 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     try {
       if (tab.kind === "scene") {
         bridge.activatePreview("scene");
+      } else if (tab.kind === "ui") {
+        bridge.activatePreview("ui", tab.uid);
       } else if (tab.kind === "model") {
         bridge.activatePreview("model", tab.uid, "sphere", "");
       } else if (tab.kind === "material") {
         bridge.activatePreview("material", tab.uid, s.materialPreviewShape, "");
       }
     } catch (err) {
+      if (tab.kind === "ui") {
+        set({ activeTabId: "scene" });
+        bridge.activatePreview("scene");
+      }
       useConsoleStore.getState().push(`打开标签页失败: ${(err as Error).message}`, "error");
     }
   },
