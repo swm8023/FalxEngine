@@ -17,7 +17,10 @@ use crate::ui::{
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-#[cfg(any(all(target_arch = "wasm32", feature = "wgpu-backend"), all(windows, feature = "native-editor")))]
+#[cfg(any(
+    all(target_arch = "wasm32", feature = "wgpu-backend"),
+    all(windows, feature = "native-editor")
+))]
 pub mod browser;
 
 pub struct Application {
@@ -525,17 +528,34 @@ impl Application {
             }
             let is_play_world = play_is_active && play_world_id == Some(wid);
             if !is_play_world {
-                crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::WorldUpdate", self.number);
+                crate::profile_scope!(
+                    crate::profiler::MODULE_CPU,
+                    "Game::WorldUpdate",
+                    self.number
+                );
                 w.update(&self.assets, dt);
                 w.validate()?;
                 // A read-only preview has a layout but no PlaySession or input dispatch.
-                if w.ecs.contains_resource::<crate::ui::UiIdIndex>() && let Some(view)=w.views.first(){
-                    let target=view.viewport.target;
-                    if let Some(rt)=self.targets.get(&target){
-                        let dpi=self.viewport_dpi_scale.clamp(0.5,4.);
-                        update_ui_layout(&mut w.ecs,Some(&self.assets),[rt.width.max(1) as f32/dpi,rt.height.max(1) as f32/dpi],dpi);
-                        let draw_list=extract_ui_draw_list(&mut w.ecs,Some(&self.assets));
-                        if !draw_list.is_empty(){self.pending_ui_passes.push(UiPass{target,draw_list,assets:self.assets.clone()});}
+                if w.ecs.contains_resource::<crate::ui::UiIdIndex>()
+                    && let Some(view) = w.views.first()
+                {
+                    let target = view.viewport.target;
+                    if let Some(rt) = self.targets.get(&target) {
+                        let dpi = self.viewport_dpi_scale.clamp(0.5, 4.);
+                        update_ui_layout(
+                            &mut w.ecs,
+                            Some(&self.assets),
+                            [rt.width.max(1) as f32 / dpi, rt.height.max(1) as f32 / dpi],
+                            dpi,
+                        );
+                        let draw_list = extract_ui_draw_list(&mut w.ecs, Some(&self.assets));
+                        if !draw_list.is_empty() {
+                            self.pending_ui_passes.push(UiPass {
+                                target,
+                                draw_list,
+                                assets: self.assets.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -725,26 +745,29 @@ mod tests {
             lighting_path: Default::default(),
             post_process: Default::default(),
             name: "SyncTest".into(),
-            entities: vec![RenderBundle {
-                id: 1,
-                parent: None,
-                name: "Cube".into(),
-                transform: Transform::default(),
-                visible: true,
-                mesh_renderer: Some(MeshRendererData {
-                    mesh: builtin_uids::cube_mesh(),
-                    materials: vec![Some(mat_uid)],
-                    cast_shadow: true,
-                    receive_shadow: true,
-                    lightmap: None,
-                    reflection_plane: None,
-                    render_layer_mask: crate::fileloader::cooked::DEFAULT_RENDER_LAYER_MASK,
-                }),
-                light: None,
-                camera: None,
-                environment: None,
-                animator: None,
-            }.record(0)],
+            entities: vec![
+                RenderBundle {
+                    id: 1,
+                    parent: None,
+                    name: "Cube".into(),
+                    transform: Transform::default(),
+                    visible: true,
+                    mesh_renderer: Some(MeshRendererData {
+                        mesh: builtin_uids::cube_mesh(),
+                        materials: vec![Some(mat_uid)],
+                        cast_shadow: true,
+                        receive_shadow: true,
+                        lightmap: None,
+                        reflection_plane: None,
+                        render_layer_mask: crate::fileloader::cooked::DEFAULT_RENDER_LAYER_MASK,
+                    }),
+                    light: None,
+                    camera: None,
+                    environment: None,
+                    animator: None,
+                }
+                .record(0),
+            ],
         };
         app.load_scene_asset(&scene, 640, 480).unwrap();
 

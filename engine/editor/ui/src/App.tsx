@@ -1,3 +1,4 @@
+import { confirmRemoval } from "@/core/entityReferences";
 import React, { useEffect, useRef } from "react";
 import { HeaderBar } from "@/shell/HeaderBar";
 import { WorkbenchShell } from "@/shell/WorkbenchShell";
@@ -99,6 +100,7 @@ export const App: React.FC = () => {
       run: () => {
         const st = useEditorStore.getState();
         if (!st.bridge || st.selectedEntityId === null) return;
+        if (!confirmRemoval(st.snapshot.scene?.entities ?? [], st.selectedEntityId)) return;
         st.bridge.deleteEntity(st.selectedEntityId);
         st.selectEntity(null);
         st.syncFromBridge();

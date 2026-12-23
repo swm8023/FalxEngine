@@ -178,9 +178,7 @@ impl World {
 
     pub fn set_parent(&mut self, child: Entity, parent: Entity) -> Result<()> {
         ensure(
-            child != parent
-                && self.ecs.contains_entity(child)
-                && self.ecs.contains_entity(parent),
+            child != parent && self.ecs.contains_entity(child) && self.ecs.contains_entity(parent),
             "invalid hierarchy parent link",
         )?;
         // Prevent cycles when reparenting.
@@ -217,7 +215,7 @@ impl World {
         let mut main_camera = None;
 
         for row in &scene.entities {
-            let e=crate::fileloader::cooked::RenderBundle::project(row)?;
+            let e = crate::fileloader::cooked::RenderBundle::project(row)?;
             let entity = world
                 .ecs
                 .spawn((
@@ -227,7 +225,7 @@ impl World {
                 ))
                 .id();
             id_map.insert(e.id, entity);
-            row.install(&mut world.ecs,entity)?;
+            row.install(&mut world.ecs, entity)?;
 
             if let Some(mr) = &e.mesh_renderer {
                 let mesh = store.mesh_handle(mr.mesh);
@@ -392,7 +390,8 @@ mod tests {
                         playing: true,
                         looping: true,
                     }),
-                }.record(0),
+                }
+                .record(0),
                 RenderBundle {
                     id: 2,
                     parent: Some(1),
@@ -407,7 +406,8 @@ mod tests {
                     camera: None,
                     environment: None,
                     animator: None,
-                }.record(1),
+                }
+                .record(1),
             ],
         };
         let mut world =

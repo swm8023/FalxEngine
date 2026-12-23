@@ -1,5 +1,5 @@
 // @property ui component(UiDocument)
-// Arena Scene GameMode script (reads persisted GameInstance state across map switch)
+// Arena controller reads the same GameInstance after a map switch.
 let orbit_t = 0.0;
 
 fn refresh_hud(ctx) {

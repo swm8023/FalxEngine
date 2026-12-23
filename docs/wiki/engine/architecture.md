@@ -49,20 +49,26 @@ flowchart LR
         RenderGraph --> RHI["RHI gpu::Device / Queue (PipelineLayout Cache / Slot1 / Dynamic Offsets)"]
         Wgpu["WgpuDevice"] --> RHI
         World --> ECS["bevy_ecs 0.20.1 (vendored minimal)"]
-        App --> Play["PlaySession (GameMode / GameInstance / Input)"]
+        App --> Play["PlaySession (Entity Scripts / GameInstance / Input)"]
         Play --> UI["ECS-UI (Taffy / Cosmic-Text / UiStack)"]
         UI --> RenderGraph
         ECS --> Foundation["Foundation (glam math / log / binary)"]
     end
 ```
 
+## 编辑态 World 与组件注册
+
+[派生宏](../../../engine/macros/component/lib.rs)从具名字段生成 `FalxComponent` 的类型键、版本和属性描述。组件在[注册表](../../../engine/runtime/ecs/fields.rs)中显式注册。持久字段可通过 `#[falx(kind = "asset:Mesh")]` 标注资源类型，`#[falx(transient)]` 标记的临时字段加载时恢复默认值。注册表负责类型校验和组件读写，行为仍由各系统按具体类型查询。
+
+[编辑器服务](../../../engine/editor/service/editor_service.rs)从编辑态 World 读组件，在应用事务前检查变换、父链、版本和引用。渲染预览和 Play 使用独立的 World。[组件面板](../../../engine/editor/ui/src/panels/ComponentInspector.tsx)与已有的专用属性控件共享编辑事务。逐实体格式、脚本绑定和只读预览见[玩法与 UI](gameplay-and-ui.md)。
+
 ## 目录式工程与双标识资产系统
 
 项目采用类 Unity 目录布局，彻底移除旧单文件 `project.falx`（v1/v2）：
 
-- `project.toml`：工程元信息、入口场景 `entry_scene` UID、可选默认环境 UID，以及可选编辑器默认打开场景 `editor_startup_scene` 与全局默认 `default_game_mode` / `default_ui` / `default_font`。
+- `project.toml`：工程元信息、入口场景 `entry_scene` UID、可选默认环境 UID，以及可选编辑器默认打开场景 `editor_startup_scene` 与默认字体 `default_font`。
 - `settings/render.toml`：阴影分辨率、项目级后处理及多 `.fpak` 分包规则 `pak_groups`。
-- `scripts/`：根目录集中式 `GameMode` 脚本目录（`scripts/**/*.rhai` + 伴生 `.meta`），统一纳入资产注册、热重载、Cook（`FLXSCR01`）与多端打包。
+- `scripts/`：实体可引用的脚本目录（`scripts/**/*.rhai` + 伴生 `.meta`），统一纳入资产注册、热重载、Cook（`FLXSCR01`）与多端打包。
 - `assets/`：工程自由目录树。原生 TOML 资产（`.scene.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`、`.ui.toml`）直接内嵌 `uid`，不生成 `.meta`；外部原始资源（`.png`、`.jpg`、`.hdr`、`.glb`、`.gltf`、`.ttf`、`.otf`）使用 `source + .meta` 伴生文件。
 - `.falx/`：完全可丢弃重建的派生目录，纳入 `.gitignore` 且不参与 `authoring_hashes()` 脏追踪与源码 ZIP 打包。已彻底移除旧 `.falx/manifest.json`，仅保留：
   - `registry.json`：后端启动时由磁盘流式扫描生成的资产注册表（不将超大工程全量读入内存，无 256 MiB 上限）。
@@ -172,7 +178,7 @@ python -B engine/tools/ue_office_cinematic.py --bake build/studio/room --probe b
 | `@location(3) GBufferC` | `Rgba8`（4 B） | `Clear([0;4])` | `R` Metallic，`G` Specular（`F0 = 0.08 * Specular`；`SpecularTint` 复用为 `F90`），`B` ExtParam，`A` 位域（`[3:0] ShadingModelID 0..6`、`[6:4] MirrorSlot/DivergingFar`、`[7] SelectiveFlag`） |
 | `@location(4) GBufferD` | `Rgba8`（4 B） | `DontCare` | 按 `ShadingModelID` 复用的 32-bit `CustomData`（清漆参数与独立 16-bit 清漆法线、织物光泽、各向异性切线角+叠清漆+逆反射、植被透光、着色高光/薄膜 F0）；**`DefaultLit` 跳过采样** |
 
-[材质队列](../../../engine/runtime/render/features/forward/queue.rs) 仅要求设备满足 5 个颜色附件、WebGPU 40 B/sample 计费预算（物理 20/24 B/px）与 16 个片元采样纹理槽即可启用延迟路径，不再检查 `is_builtin_lit` 或 32768 槽位上限。`DefaultLit`、`Unlit`、`ClearCoat`（含逐像素清漆法线贴图）、`Cloth/Sheen`（含透光）、`Anisotropic`（含叠清漆与逆反射）、`Foliage` 与 `SpecularTint/Iridescence` 均在固定 4-RT 内着色；仅内置 `lit` 单材质同时叠加互斥多叶组合（如 `ClearCoat + Cloth`、`Anisotropic + CoatNormal` 等）或超过 4 个镜面槽的接收面按绘制回退等深度 `ForwardOpaqueExtras`。自定义 `.shader.toml` 声明 `[passes.deferred]` 并引入 `falx::gbuffer` 即可进入主 `GBuffer` Pass 共享 `TiledLighting`，未声明 `[passes.deferred]` 的自定义着色器（含独立顶点变形）继续走 `ForwardOpaqueExtras` 或 `Forward`。设备不支持延迟基线、无法复用顶点深度、缺少必要 Shader 或预览管线则降级至 `TiledForward` 或 `Forward`。除运行时 API `PbrRenderer::set_lighting_path` 外，光照路径现已打通全链路配置：可在编辑器「项目设置 → 渲染」下拉框实时切换（单文件事务支持 Undo/Redo，自动清空跨路径后处理历史并写入 `settings/render.toml` 的 `lighting_path` 字段，取值 `deferred` / `deferred_primary` / `tiled_forward` / `forward`）；打包导出时由 [pak.rs](../../../engine/tools/resource-build/pak.rs) 按需覆写为 `FLXSCN03` v6 场景载荷（默认 `deferred` 保持既有版本字节完全兼容）并写入 Web `boot.json`，Windows 原生播放器还支持 `--lighting-path <mode>` 命令行临时覆写，Android 与 Web 启动器默认继承工程设置。
+[材质队列](../../../engine/runtime/render/features/forward/queue.rs) 仅要求设备满足 5 个颜色附件、WebGPU 40 B/sample 计费预算（物理 20/24 B/px）与 16 个片元采样纹理槽即可启用延迟路径，不再检查 `is_builtin_lit` 或 32768 槽位上限。`DefaultLit`、`Unlit`、`ClearCoat`（含逐像素清漆法线贴图）、`Cloth/Sheen`（含透光）、`Anisotropic`（含叠清漆与逆反射）、`Foliage` 与 `SpecularTint/Iridescence` 均在固定 4-RT 内着色；仅内置 `lit` 单材质同时叠加互斥多叶组合（如 `ClearCoat + Cloth`、`Anisotropic + CoatNormal` 等）或超过 4 个镜面槽的接收面按绘制回退等深度 `ForwardOpaqueExtras`。自定义 `.shader.toml` 声明 `[passes.deferred]` 并引入 `falx::gbuffer` 即可进入主 `GBuffer` Pass 共享 `TiledLighting`，未声明 `[passes.deferred]` 的自定义着色器（含独立顶点变形）继续走 `ForwardOpaqueExtras` 或 `Forward`。设备不支持延迟基线、无法复用顶点深度、缺少必要 Shader 或预览管线则降级至 `TiledForward` 或 `Forward`。除运行时 API `PbrRenderer::set_lighting_path` 外，光照路径现已打通全链路配置：可在编辑器「项目设置 → 渲染」下拉框实时切换（单文件事务支持 Undo/Redo，自动清空跨路径后处理历史并写入 `settings/render.toml` 的 `lighting_path` 字段，取值 `deferred` / `deferred_primary` / `tiled_forward` / `forward`）；打包导出时由 [pak.rs](../../../engine/tools/resource-build/pak.rs) 把当前光照路径写入 `FLXSCN03` v8 场景载荷。导出器同时将其写入 `boot.json`，Windows 原生播放器还支持 `--lighting-path <mode>` 命令行临时覆写，Android 与 Web 启动器默认继承工程设置。
 
 RHI（`gpu::Device` / `WgpuDevice`）支持 BC1–BC7、ASTC 4x4/6x6、Cubemap、`Depth32Float`、`Rgb10a2Unorm`、`Rg11b10Ufloat`（按适配器能力自动请求 `RG11B10UFLOAT_RENDERABLE`）、异构 MRT `ColorTarget`、RGB 独占加性混合 `Blend::AdditiveRgb`、阴影通道硬件 `DepthBias`、比较采样器与多级 Mip 上传；硬件不支持某压缩格式时，由 `GpuResourceCache` 自动透明软解回退至 RGBA8。顶点与绑定层扩展了 `VertexStepMode::{Vertex, Instance}`、`VertexFormat::{Uint32, Uint32x2}`、双槽位顶点缓冲去重（Slot 0 网格顶点 + Slot 1 实例索引）、`InlineDynamicOffsets`（零堆分配内联动态偏移）、`BindingLayoutEntry::has_dynamic_offset`、`RenderPass::set_bind_group_with_offsets`（按组槽位 0..4 绑定与偏移去重）、`WgpuDevice` 的 `PipelineLayout` 跨 PSO 缓存复用与 `Binding::BufferSlice { buffer, offset, size }`。此外，RHI 还支持 `LoadOp::DontCare`、`TextureUsage::TRANSIENT`（对接 `wgpu::TextureUsages::TRANSIENT_ATTACHMENT`）及 `Capabilities::{min_uniform_buffer_offset_alignment, is_tile_based, load_op_dont_care, transient_attachments, native_subpasses, framebuffer_fetch, rg11b10ufloat_renderable}`。
 
@@ -180,7 +186,7 @@ RHI（`gpu::Device` / `WgpuDevice`）支持 BC1–BC7、ASTC 4x4/6x6、Cubemap�
 
 在编辑器的「项目设置 → 渲染」中调整主场景的后处理效果。拖动滑杆时可实时预览，松开后只记录一次撤销操作。临时旁路不改变工程设置。材质、模型和纹理预览不继承主视图的镜头效果。
 
-保存工程时，编辑器将设置写入 `settings/render.toml` 的 `[post_process]`。默认沿用相机曝光，关闭所有新增效果。[打包工具](../../../engine/tools/resource-build/pak.rs)从缓存中取出场景后，将当前设置写入待发布的场景副本。`.fpak` 容器仍为 v3，场景签名仍为 `FLXSCN03`。[场景解码器](../../../engine/runtime/fileloader/cooked.rs)读取 v1 载荷时采用默认值。非默认设置写入 v2 载荷，需使用支持该版本的播放器。Android Vulkan 保留工程配置，运行时沿用原有的四个渲染通道。
+保存工程时，编辑器将设置写入 `settings/render.toml` 的 `[post_process]`。默认沿用相机曝光，关闭所有新增效果。[打包工具](../../../engine/tools/resource-build/pak.rs)从缓存中取出场景后，将当前设置写入待发布的场景副本。`.fpak` 容器仍为 v3，场景签名仍为 `FLXSCN03`。[场景解码器](../../../engine/runtime/fileloader/cooked.rs)只接受 v8 的 ECS 场景载荷，需从新版源资产重新构建旧包。Android Vulkan 保留工程配置，运行时沿用原有的四个渲染通道。
 
 [后处理特性模块](../../../engine/runtime/render/features/post/post.rs)按需创建深度、速度与中间瞬态资源，全部交由 RenderGraph 瞬态资源池自动别名复用，并通过 `HistoryRegistry`（`RgHistorySlot`）托管跨帧 TAA 与自动曝光历史纹理（帧提交成功后原子提交、失败回滚，切换镜头/改变尺寸自动回退 Fallback）。GTAO 在[后处理着色器](../../../engine/assets/shaders/post.wesl)中从深度重建几何信息，并复用切片地平线角同步积分世界空间 Bent Normal。`post_ao` 将 `(ao, view_depth, oct_bent.xy)` 打包写入 `Visibility`（`Rgba16Float`）；`post_denoise` 结合深度梯度执行联合双边滤波，按 `ao_strength` 混合后向 `ScreenAo` 输出 `(ao_final, bent_world.xyz)`，保留 `.r` 通道兼容且不新增 Pass 或纹理。[内置 Lit 着色器](../../../engine/assets/shaders/lit.wesl)读取 `ScreenAo` 后，对环境光与漫反射 IBL 沿用与材质遮蔽取较小值的标量遮蔽，并对 Base IBL、Clearcoat IBL、glTF Sheen 环境高光、无阴影矩形灯以及含烘焙漫反射的无阴影点/聚光的高光计算归一化 Cone-vs-Cone 方向性 Specular Occlusion（与基于材质遮蔽和烘焙地平线的静态标量 Specular Occlusion 取较小值）。纯 SSR 命中仅作保守衰减；已解析的平面反射（`planar_reflection`）在反射命中上沿用原有标量 `visibility`，在解析光源高光上保留原有 `plane_visibility`，均不额外叠加方向性 Specular Occlusion。屏幕空间 AO 关闭（1×1 白色回退）时，回退为仅基于材质遮蔽与烘焙地平线的标量 Specular Occlusion。TAA 与运动模糊共享运动向量。向量反映相机和刚体的运动，已扣除投影抖动。当前仅内置 Lit 材质提供有效的物体运动向量。自定义着色器对应的像素不复用 TAA 历史。
 

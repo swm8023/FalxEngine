@@ -1,0 +1,37 @@
+import type { SceneEntity } from "./types";
+
+// Only references from components that survive the removal need repair.
+// Entity references in the serialized component data have the same shape
+// in both hosts, including script overrides inside binding arrays.
+export function confirmRemoval(entities: SceneEntity[], id: number, component?: string): boolean {
+  const removed = new Set([id]);
+  if (!component) {
+    // The editor snapshot is in hierarchy order (parents precede children).
+    for (const row of entities) {
+      if (row.parent != null && removed.has(row.parent)) removed.add(row.id);
+    }
+  }
+  const affected: string[] = [];
+  function visit(value: unknown, path: string) {
+    if (!value || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => visit(item, path + "[" + index + "]"));
+      return;
+    }
+    const ref = value as Record<string, unknown>;
+    if (typeof ref.entity === "number" && removed.has(ref.entity) && (!component || ref.component === component)) {
+      affected.push(path + " → #" + ref.entity + (ref.component ? " · " + ref.component : ""));
+    }
+    for (const [name, nested] of Object.entries(ref)) visit(nested, path + "." + name);
+  }
+  for (const row of entities) {
+    if (!component && removed.has(row.id)) continue;
+    for (const [key, data] of Object.entries(row.components ?? {})) {
+      if (row.id === id && component === key) continue;
+      visit(data, row.name + " (#" + row.id + ") " + key);
+    }
+  }
+  return !affected.length || window.confirm(
+    "删除后以下引用将失效，修复后才能试玩或发布。\n\n" + affected.join("\n") + "\n\n继续删除？"
+  );
+}

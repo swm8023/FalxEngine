@@ -28,6 +28,7 @@ struct GlyphGpuPage {
 #[derive(Default)]
 pub struct UiRenderCache {
     glyph_pages: Vec<GlyphGpuPage>,
+    synced_atlas_id: u32,
     synced_atlas_generation: u64,
     quad_buffer: Option<(gfx::Buffer, u64)>,
 }
@@ -35,15 +36,17 @@ pub struct UiRenderCache {
 impl UiRenderCache {
     pub fn clear(&mut self) {
         self.glyph_pages.clear();
+        self.synced_atlas_id = 0;
         self.synced_atlas_generation = 0;
         self.quad_buffer = None;
     }
 
-    fn sync_glyph_atlas(
-        &mut self,
-        device: &dyn gpu::Device,
-        draw_list: &UiDrawList,
-    ) -> Result<()> {
+    fn sync_glyph_atlas(&mut self, device: &dyn gpu::Device, draw_list: &UiDrawList) -> Result<()> {
+        if self.synced_atlas_id != draw_list.atlas_id {
+            self.glyph_pages.clear();
+            self.synced_atlas_generation = 0;
+            self.synced_atlas_id = draw_list.atlas_id;
+        }
         // Each glyph upload advances the generation once. A skipped frame can drain
         // deltas before the GPU sees them, so recover from the current page snapshot.
         let missing = draw_list
@@ -206,6 +209,7 @@ fn glyph_atlas_recovers_when_the_first_frame_of_a_new_label_was_skipped() {
             1.0,
         );
         UiDrawList {
+            atlas_id: text.atlas_id(),
             atlas_generation: text.atlas_generation(),
             atlas_uploads: text.drain_uploads(),
             atlas_full_pages: text.full_page_uploads(),
@@ -219,6 +223,44 @@ fn glyph_atlas_recovers_when_the_first_frame_of_a_new_label_was_skipped() {
     assert!(next.atlas_uploads.is_empty());
     cache.sync_glyph_atlas(&device, &next).unwrap();
     assert!(cache.glyph_pages[0].pixels == next.atlas_full_pages[0].rgba);
+}
+
+#[test]
+fn preview_and_play_atlases_with_equal_generations_do_not_share_glyphs() {
+    use crate::render::graph::tests::FakeDevice;
+    use crate::ui::TextShaperAndAtlas;
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = UiRenderCache::default();
+    let frame = |size| {
+        let mut text = TextShaperAndAtlas::new(128);
+        text.shape_and_rasterize(
+            "Play",
+            None,
+            size,
+            None,
+            [1.0; 4],
+            false,
+            Default::default(),
+            120.,
+            None,
+            1.,
+        );
+        UiDrawList {
+            atlas_id: text.atlas_id(),
+            atlas_generation: text.atlas_generation(),
+            atlas_full_pages: text.full_page_uploads(),
+            ..Default::default()
+        }
+    };
+    let preview = frame(12.);
+    let play = frame(20.);
+    assert_eq!(preview.atlas_generation, play.atlas_generation);
+    assert_ne!(preview.atlas_id, play.atlas_id);
+    assert!(preview.atlas_full_pages[0].rgba != play.atlas_full_pages[0].rgba);
+    for draw in [&preview, &play, &preview] {
+        cache.sync_glyph_atlas(&device, draw).unwrap();
+        assert!(cache.glyph_pages[0].pixels == draw.atlas_full_pages[0].rgba);
+    }
 }
 
 fn pack_ui_quad(q: &UiQuadCmd, out: &mut Vec<u8>) {

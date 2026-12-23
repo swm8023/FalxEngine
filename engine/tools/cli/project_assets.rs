@@ -52,7 +52,11 @@ pub fn open_disk_project(path: &Path) -> Result<DiskProject> {
         return Err(format!("project directory not found: {}", path.display()).into());
     }
     if !path.join("project.toml").is_file() {
-        return Err(format!("project directory {} is missing project.toml", path.display()).into());
+        return Err(format!(
+            "project directory {} is missing project.toml",
+            path.display()
+        )
+        .into());
     }
     let store = DiskWorkspaceStore::new(path)?;
     let manifest_bytes = store.read_file("project.toml")?;
@@ -289,8 +293,7 @@ pub fn build_paks_from_store(
     registry: &AssetRegistry,
     target: Target,
 ) -> Result<(BTreeMap<String, Vec<u8>>, ShaderLibrary)> {
-    let library =
-        project_shader_library_from_store(root, store, registry, target.shader_target())?;
+    let library = project_shader_library_from_store(root, store, registry, target.shader_target())?;
     let roots = collect_project_export_roots(manifest, registry);
     let web_lib = (target == Target::Web).then_some(&library);
     let paks = build_paks_v3_from_store(
@@ -355,11 +358,15 @@ pub fn build_boot_manifest(
     settings: &RenderSettings,
     registry: &AssetRegistry,
     paks: &BTreeMap<String, Vec<u8>>,
-) -> BootManifest {
+) -> Result<BootManifest> {
+    let mut included = BTreeSet::new();
+    for bytes in paks.values() {
+        included.extend(falx_runtime::fileloader::mount::packaged_paths(bytes)?.into_values());
+    }
     let mut scenes = BTreeMap::new();
     let mut ui_layouts = BTreeMap::new();
     for rec in registry.records.values() {
-        if rec.is_builtin {
+        if rec.is_builtin || (!paks.is_empty() && !included.contains(&rec.uid)) {
             continue;
         }
         match rec.kind {
@@ -372,7 +379,7 @@ pub fn build_boot_manifest(
             _ => {}
         }
     }
-    BootManifest {
+    Ok(BootManifest {
         cloud: None,
         version: BOOT_MANIFEST_VERSION,
         platform: target.name().to_owned(),
@@ -384,7 +391,7 @@ pub fn build_boot_manifest(
         scenes,
         ui_layouts,
         paks: paks.keys().cloned().collect(),
-    }
+    })
 }
 
 /// Serializes the unified `boot.json` payload for `target` (retaining `name`, `engine_version`,
@@ -396,14 +403,15 @@ pub fn boot_manifest_json(
     registry: &AssetRegistry,
     paks: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Vec<u8>> {
-    let boot = build_boot_manifest(target, manifest, settings, registry, paks);
-    serialize_boot(&boot, manifest, registry)
+    let boot = build_boot_manifest(target, manifest, settings, registry, paks)?;
+    serialize_boot(&boot, manifest, registry, paks)
 }
 
 fn serialize_boot(
     boot: &BootManifest,
     manifest: &ProjectManifest,
     registry: &AssetRegistry,
+    paks: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Vec<u8>> {
     let mut value = serde_json::to_value(boot)?;
     if let Some(obj) = value.as_object_mut() {
@@ -413,11 +421,18 @@ fn serialize_boot(
             serde_json::json!(manifest.engine_version),
         );
         if boot.platform == "web" && boot.cloud.is_none() {
-            let paths: BTreeMap<&str, String> = registry
-                .path_to_uid
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.to_canonical()))
-                .collect();
+            let mut paths = BTreeMap::new();
+            for bytes in paks.values() {
+                paths.extend(falx_runtime::fileloader::mount::packaged_paths(bytes)?);
+            }
+            if paks.is_empty() {
+                paths.extend(
+                    registry
+                        .path_to_uid
+                        .iter()
+                        .map(|(k, v)| (k.as_str().to_owned(), *v)),
+                );
+            }
             obj.insert("paths".into(), serde_json::json!(paths));
         }
     }
@@ -460,7 +475,7 @@ mod tests {
     use super::*;
     use falx_build::project::{SceneToml, UiLayoutToml};
     use falx_runtime::{
-        fileloader::{cooked::mount::PakMount},
+        fileloader::mount::PakMount,
         filesystem::{MemoryFileSystem, ready},
     };
 
@@ -472,7 +487,20 @@ mod tests {
         let script_uid = AssetUid::deterministic("test", "/scripts/title_mode");
         let font_uid = AssetUid::deterministic("test", "/assets/fonts/sans");
 
+        let excluded = AssetUid::deterministic("test", "editor_ui");
+        let dynamic = AssetUid::deterministic("test", "runtime_ui");
         let mut files = BTreeMap::new();
+        for (name, uid) in [("excluded", excluded), ("dynamic", dynamic)] {
+            files.insert(
+                format!("assets/ui/{name}.ui.toml"),
+                UiLayoutToml::new(uid, name.into(), None, vec![])
+                    .to_toml_bytes()
+                    .unwrap(),
+            );
+        }
+        let mut preview =
+            SceneToml::new(arena_uid, "Arena".into(), vec![]).with_controller(script_uid, excluded);
+        preview.entities[0].put(falx_runtime::ecs::fields::EditorOnly {});
         let manifest = ProjectManifest {
             name: "MultiMapDemo".into(),
             engine_version: "0.2".into(),
@@ -488,25 +516,24 @@ mod tests {
         );
         files.insert(
             "assets/scenes/title.scene.toml".into(),
-            SceneToml::new(title_uid,"Title".into(),vec![]).with_controller(script_uid,ui_uid)
-            .to_toml_bytes()
-            .unwrap(),
+            SceneToml::new(title_uid, "Title".into(), vec![])
+                .with_controller(script_uid, ui_uid)
+                .to_toml_bytes()
+                .unwrap(),
         );
         files.insert(
             "assets/scenes/arena.scene.toml".into(),
-            SceneToml::new(arena_uid,"Arena".into(),vec![])
-            .to_toml_bytes()
-            .unwrap(),
+            preview.to_toml_bytes().unwrap(),
         );
         files.insert(
             "assets/ui/title.ui.toml".into(),
-            UiLayoutToml::new(ui_uid,"TitleUi".into(),Some(font_uid),vec![])
-            .to_toml_bytes()
-            .unwrap(),
+            UiLayoutToml::new(ui_uid, "TitleUi".into(), Some(font_uid), vec![])
+                .to_toml_bytes()
+                .unwrap(),
         );
         files.insert(
             "scripts/title_mode.rhai".into(),
-            b"fn on_start(ctx) { ctx.log(\"hi\"); }".to_vec(),
+            format!("// @property popup asset = {{\"asset\":\"{dynamic}\"}}\nfn on_start(ctx) {{ ctx.log(\"hi\"); }}").into_bytes(),
         );
         files.insert(
             "scripts/title_mode.rhai.meta".into(),
@@ -528,6 +555,11 @@ mod tests {
 
         let (cooked, _) =
             cook_store_project(&store, &manifest, &registry, CookPlatform::Pc).unwrap();
+        assert!(
+            !cooked.contains_key(&excluded),
+            "editor-only layout leaked into release"
+        );
+        assert!(cooked.contains_key(&dynamic));
         assert!(cooked.contains_key(&title_uid), "missing entry scene");
         assert!(cooked.contains_key(&arena_uid), "missing secondary scene");
         assert!(cooked.contains_key(&ui_uid), "missing UI layout");
@@ -542,7 +574,7 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
-        for target in [Target::Web, Target::Vulkan, Target::Android] {
+        for target in [Target::Web, Target::Dx12, Target::Vulkan, Target::Android] {
             let (paks, _) =
                 build_paks_from_store(&root, &store, &manifest, &settings, &registry, target)
                     .unwrap();
@@ -555,6 +587,8 @@ mod tests {
                 boot_manifest_json(target, &manifest, &settings, &registry, &paks).unwrap();
             let boot = BootManifest::parse_json(&boot_bytes).unwrap();
             assert_eq!(boot.platform, target.name());
+            assert_eq!(boot.resolve_ui("excluded"), None);
+            assert_eq!(boot.resolve_ui("dynamic"), Some(dynamic));
             assert_eq!(boot.entry_scene, title_uid);
             assert_eq!(boot.default_font, Some(font_uid));
             assert_eq!(boot.resolve_scene("title"), Some(title_uid));
@@ -587,6 +621,8 @@ mod tests {
 
             let fs = MemoryFileSystem::from_file("game.fpak", paks["game.fpak"].clone());
             let mount = ready(PakMount::open(fs, "game.fpak", target.package_id())).unwrap();
+            assert!(!mount.entries().contains_key(&excluded));
+            assert!(mount.entries().contains_key(&dynamic));
             assert!(mount.entries().contains_key(&title_uid));
             assert!(mount.entries().contains_key(&arena_uid));
             assert!(mount.entries().contains_key(&ui_uid));

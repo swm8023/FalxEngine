@@ -126,8 +126,8 @@ pub fn stream_package(
     )
 }
 
-/// Streams `scene`'s dependency closure plus `extra_roots` (such as project-default scripts,
-/// UI layouts, and fonts), emits `StreamMessage::Settled`, and optionally remains alive to
+/// Streams `scene`'s dependency closure plus `extra_roots` (such as the project
+/// default font), emits `StreamMessage::Settled`, and optionally remains alive to
 /// serve runtime `load_scene` UIDs sent over `req_rx` until disconnected or `stop` is set.
 pub fn stream_package_with_requests(
     scene: SceneAsset,
@@ -137,14 +137,17 @@ pub fn stream_package_with_requests(
     req_rx: Option<mpsc::Receiver<AssetUid>>,
     tx: mpsc::SyncSender<StreamMessage>,
 ) -> Result<()> {
-    let cloud = !matches!(&loader, NativeSource::Local(_));
     let mut pending_release = match &loader {
         NativeSource::Release(session) => Some(session.clone()),
         _ => None,
     };
     let mut required: std::collections::HashSet<_> = extra_roots.iter().copied().collect();
-    required.extend(scene.gameplay.game_mode);
-    required.extend(scene.gameplay.initial_ui);
+    required.extend(
+        scene
+            .entities
+            .iter()
+            .flat_map(|row| row.startup_dependencies()),
+    );
     let policy = LoadAllAsyncPolicy::default();
     let readers = WorkerPool::start("AssetIO", policy.max_in_flight, move |(generation, uid)| {
         crate::profile_scope!(crate::profiler::MODULE_CPU, "AssetIO::LoadSingle");
@@ -210,8 +213,14 @@ pub fn stream_package_with_requests(
         match result {
             Ok(asset) => {
                 if let CookedAsset::Scene(scene) = &asset {
-                    required.extend(scene.gameplay.game_mode);
-                    required.extend(scene.gameplay.initial_ui);
+                    required.extend(
+                        scene
+                            .entities
+                            .iter()
+                            .flat_map(|row| row.startup_dependencies()),
+                    );
+                } else if let CookedAsset::UiLayout(layout) = &asset {
+                    required.extend(layout.dependencies());
                 }
                 stream.complete(generation, uid, &asset);
                 if tx.send(StreamMessage::Asset(uid, Box::new(asset))).is_err() {
@@ -224,10 +233,7 @@ pub fn stream_package_with_requests(
                     pending_release = None;
                 }
                 stream.fail(generation, uid, e.0);
-                if cloud
-                    && required.contains(&uid)
-                    && tx.send(StreamMessage::RequiredFailed(uid)).is_err()
-                {
+                if required.contains(&uid) && tx.send(StreamMessage::RequiredFailed(uid)).is_err() {
                     break;
                 }
             }

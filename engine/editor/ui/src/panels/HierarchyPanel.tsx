@@ -1,3 +1,4 @@
+import { confirmRemoval } from "@/core/entityReferences";
 import React, { useMemo, useState } from "react";
 import { Icon } from "@/components/Icon";
 import { Dropdown } from "@/components/Dropdown";
@@ -23,6 +24,8 @@ function entityIconName(e: SceneEntity) {
   if (e.camera) return { icon: "camera" as const, color: "var(--kind-camera)", tag: "Cam" };
   if (e.environment) return { icon: "globe" as const, color: "var(--kind-ibl)", tag: "Env" };
   if (e.mesh_renderer) return { icon: "cube" as const, color: "var(--kind-mesh)", tag: "Mesh" };
+  if (e.components?.["falx.ui_document"]) return { icon: "folder" as const, color: "#2dd4bf", tag: "UI" };
+  if (e.components?.["falx.scripts"]) return { icon: "folder" as const, color: "#facc15", tag: "Rhai" };
   return { icon: "folder" as const, color: "var(--text-secondary)", tag: "Node" };
 }
 
@@ -127,6 +130,7 @@ export const HierarchyPanel: React.FC = () => {
   const deleteEntity = (id: number) => {
     if (!bridge || playLocked) return;
     try {
+      if (!confirmRemoval(entities, id)) return;
       bridge.deleteEntity(id);
       if (selectedEntityId === id) selectEntity(null);
       syncFromBridge();

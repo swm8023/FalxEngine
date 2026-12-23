@@ -293,7 +293,10 @@ fn resolve_editor_project(root: &PathBuf, explicit: Option<PathBuf>) -> Result<P
     if sample.join("project.toml").is_file() {
         return Ok(sample);
     }
-    Err("no project found: pass --project <dir> or run inside a directory containing project.toml".into())
+    Err(
+        "no project found: pass --project <dir> or run inside a directory containing project.toml"
+            .into(),
+    )
 }
 
 fn run() -> Result<()> {
@@ -463,16 +466,33 @@ fn run() -> Result<()> {
         }
         Action::Build => web_build::editor(&root)?,
         Action::BuildEditorWin => {
-            if !cfg!(all(windows, target_arch="x86_64")) {
+            if !cfg!(all(windows, target_arch = "x86_64")) {
                 return Err("building FalxEditor requires a Windows x64 host".into());
             }
             let mut cmd = std::process::Command::new("cargo");
-            cmd.current_dir(&root).args(["build", "--locked", "-p", "falx-editor-win", "--target-dir", "target"]);
-            let profile = if options.debug_editor { "debug" } else { cmd.arg("--release"); "release" };
-            if !cmd.status()?.success() { return Err("Windows editor build failed".into()); }
+            cmd.current_dir(&root).args([
+                "build",
+                "--locked",
+                "-p",
+                "falx-editor-win",
+                "--target-dir",
+                "target",
+            ]);
+            let profile = if options.debug_editor {
+                "debug"
+            } else {
+                cmd.arg("--release");
+                "release"
+            };
+            if !cmd.status()?.success() {
+                return Err("Windows editor build failed".into());
+            }
             let dir = root.join("dist/editor-win");
             fs::create_dir_all(&dir)?;
-            fs::copy(root.join("target").join(profile).join("FalxEditor.exe"), dir.join("FalxEditor.exe"))?;
+            fs::copy(
+                root.join("target").join(profile).join("FalxEditor.exe"),
+                dir.join("FalxEditor.exe"),
+            )?;
             println!("Built Windows editor ({profile}) at {}", dir.display());
         }
         Action::ServeCloud => {
@@ -692,7 +712,10 @@ mod tests {
 
     #[test]
     fn load_project_rejects_missing_directory_and_legacy_files() {
-        assert!(project_assets::load_project_store(std::path::Path::new("no-such-project-dir")).is_err());
+        assert!(
+            project_assets::load_project_store(std::path::Path::new("no-such-project-dir"))
+                .is_err()
+        );
     }
 
     fn make_png(width: u32, height: u32, mut pixel_fn: impl FnMut(u32, u32) -> [u8; 4]) -> Vec<u8> {
@@ -989,7 +1012,10 @@ mod tests {
                     .unwrap(),
             );
 
-            let scene = SceneToml::new(scene_uid,"Falx PBR Materials".into(),vec![
+            let scene = SceneToml::new(
+                scene_uid,
+                "Falx PBR Materials".into(),
+                vec![
                     SceneTemplate {
                         id: 1,
                         parent: None,
@@ -1149,7 +1175,8 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                ]);
+                ],
+            );
             files.insert(
                 "assets/scenes/main.scene.toml".into(),
                 scene.to_toml_bytes().unwrap(),
@@ -1448,7 +1475,10 @@ mod tests {
             );
 
             let scene_uid = AssetUid::deterministic("falx.example.small", "/assets/scenes/main");
-            let scene = SceneToml::new(scene_uid,"Falx Small Scene Showcase".into(),vec![
+            let scene = SceneToml::new(
+                scene_uid,
+                "Falx Small Scene Showcase".into(),
+                vec![
                     SceneTemplate {
                         id: 1,
                         parent: None,
@@ -1724,7 +1754,8 @@ mod tests {
                         environment: None,
                         animator: None,
                     },
-                ]);
+                ],
+            );
             files.insert(
                 "assets/scenes/main.scene.toml".into(),
                 scene.to_toml_bytes().unwrap(),
@@ -1913,8 +1944,14 @@ depth_write = true
         );
         let lit_src = fs::read_to_string(root.join("engine/assets/shaders/lit.wesl")).unwrap();
         let custom_wesl = lit_src
-            .replace("import package::pbr_lighting::", "import falx::pbr_lighting::")
-            .replace("import package::scene_common::", "import falx::scene_common::")
+            .replace(
+                "import package::pbr_lighting::",
+                "import falx::pbr_lighting::",
+            )
+            .replace(
+                "import package::scene_common::",
+                "import falx::scene_common::",
+            )
             .replace("import package::gbuffer::", "import falx::gbuffer::");
 
         proj.files.insert(

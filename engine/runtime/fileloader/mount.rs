@@ -194,6 +194,31 @@ pub struct PakMount<F: FileSystem> {
     entries: HashMap<AssetUid, PakV3EntryMeta>,
 }
 
+fn read_paths(ir: &mut Reader<'_>, path_count: usize) -> Result<BTreeMap<String, AssetUid>> {
+    let mut paths = BTreeMap::new();
+    for _ in 0..path_count {
+        let p = PackagePath::parse(&ir.string(MAX_PACKAGE_PATH)?)?;
+        let uid = AssetUid::from_bytes(ir.fixed::<16>()?);
+        ensure(!uid.is_nil(), "nil uid in pak manifest")?;
+        paths.insert(p.as_str().to_owned(), uid);
+    }
+    Ok(paths)
+}
+/// Read the path table directly without copying or decompressing large packaged payloads.
+pub fn packaged_paths(bytes: &[u8]) -> Result<BTreeMap<String, AssetUid>> {
+    let mut r = Reader::new(bytes);
+    ensure(
+        r.bytes(8)? == PACKAGE_MAGIC && r.u32()? == PAK_V3_VERSION,
+        "invalid package header",
+    )?;
+    let _target = r.u32()?;
+    let count = r.u32()? as usize;
+    let _entries = r.u32()?;
+    let length = r.u32()?;
+    ensure(length <= MAX_PAK_V3_INDEX, "invalid package index length")?;
+    read_paths(&mut Reader::new(r.bytes(length as usize)?), count)
+}
+
 impl<F: FileSystem> PakMount<F> {
     pub async fn open(fs: F, path: &str, expected_target: u32) -> Result<Self> {
         let metadata = fs.metadata(path).await?;
@@ -224,13 +249,7 @@ impl<F: FileSystem> PakMount<F> {
             .read_range(path, PAK_V3_HEADER_SIZE, index_length)
             .await?;
         let mut ir = Reader::new(&index_bytes);
-        let mut paths = BTreeMap::new();
-        for _ in 0..path_count {
-            let p = PackagePath::parse(&ir.string(MAX_PACKAGE_PATH)?)?;
-            let uid = AssetUid::from_bytes(ir.fixed::<16>()?);
-            ensure(!uid.is_nil(), "nil uid in pak manifest")?;
-            paths.insert(p.as_str().to_owned(), uid);
-        }
+        let paths = read_paths(&mut ir, path_count)?;
         let mut entries = HashMap::with_capacity(entry_count);
         for _ in 0..entry_count {
             let uid = AssetUid::from_bytes(ir.fixed::<16>()?);
@@ -554,7 +573,10 @@ impl MultiMountLoader {
     }
 
     /// Loads and decodes a single UID without recursively blocking on its entire dependency tree.
-    pub fn load_single<'a>(&'a self, uid: AssetUid) -> crate::filesystem::IoFuture<'a, CookedAsset> {
+    pub fn load_single<'a>(
+        &'a self,
+        uid: AssetUid,
+    ) -> crate::filesystem::IoFuture<'a, CookedAsset> {
         Box::pin(async move {
             let (mount, meta) = self
                 .find_entry(uid)

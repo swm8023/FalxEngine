@@ -280,6 +280,30 @@ impl ProjectServer {
         }
     }
 
+    // Served documents include entity/asset defaults from the current Rhai declarations.
+    // Keep their cache distinct from the raw documents used by the offline cooker.
+    fn served_rule_hash(
+        &self,
+        record: &AssetRecord,
+        platform: CookPlatform,
+    ) -> falx_runtime::foundation::Result<String> {
+        let mut rule = record_rule_hash(&self.store, record, platform)?;
+        if matches!(record.kind, ResourceKind::Scene | ResourceKind::UiLayout) {
+            let state = self.state.read().unwrap();
+            for script in state
+                .registry
+                .records
+                .values()
+                .filter(|r| r.kind == ResourceKind::Script)
+            {
+                rule.push_str(&script.uid.to_canonical());
+                rule.push_str(&script.source_hash);
+            }
+            rule = format!("bindings:{}", hex_encode(&sha256(rule.as_bytes())[..16]));
+        }
+        Ok(rule)
+    }
+
     fn try_fresh_cache_file_path(&self, platform: CookPlatform, uid: AssetUid) -> Option<PathBuf> {
         let (record, entry) = {
             let guard = self.state.read().unwrap();
@@ -300,7 +324,7 @@ impl ProjectServer {
                 .cloned()?;
             (record, entry)
         };
-        let rule_hash = record_rule_hash(&self.store, &record, platform).ok()?;
+        let rule_hash = self.served_rule_hash(&record, platform).ok()?;
         if entry.rule_hash != rule_hash {
             return None;
         }
@@ -332,7 +356,7 @@ impl ProjectServer {
             return Ok(CookedBytes { bytes, etag });
         }
 
-        let rule_hash = record_rule_hash(&self.store, &record, platform).map_err(|e| e.0)?;
+        let rule_hash = self.served_rule_hash(&record, platform).map_err(|e| e.0)?;
         let cache_rel = cooked_cache_rel_path(platform, uid);
 
         // Fast path: check disk cache freshness without entering singleflight.
@@ -374,7 +398,16 @@ impl ProjectServer {
             self.cook_counter
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-            let cooked = cook_record_uncached(&self.store, &record, platform).map_err(|e| e.0)?;
+            let mut cooked =
+                cook_record_uncached(&self.store, &record, platform).map_err(|e| e.0)?;
+            if matches!(record.kind, ResourceKind::Scene | ResourceKind::UiLayout) {
+                falx_build::cook::resolve_bindings(
+                    &mut cooked,
+                    &self.state.read().unwrap().registry,
+                    &|path| self.store.read_file(path),
+                )
+                .map_err(|e| e.0)?;
+            }
             let bytes = encode_fcook_storage(&cooked).map_err(|e| e.0)?;
             let content_hash = hex_encode(&sha256(&bytes));
             let byte_len = bytes.len() as u64;
@@ -1847,6 +1880,63 @@ mod tests {
             serde_json::from_slice(&srv.api_inspect_model(uid).body).unwrap();
         assert_eq!(updated["sub_assets"][0]["uid"], old_mesh);
         assert_eq!(updated["animations"], serde_json::json!([]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn served_scene_refreshes_script_defaults_without_editing_scene() {
+        use falx_build::project::{SceneToml, UiLayoutToml};
+        let dir = create_temp_project("bindings");
+        let scene = AssetUid::deterministic("served", "map");
+        let script = AssetUid::deterministic("served", "script");
+        let hud = AssetUid::deterministic("served", "hud");
+        let popup = AssetUid::deterministic("served", "popup");
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        fs::create_dir_all(dir.join("assets/ui")).unwrap();
+        fs::create_dir_all(dir.join("assets/scenes")).unwrap();
+        for (name, uid) in [("hud", hud), ("popup", popup)] {
+            fs::write(
+                dir.join(format!("assets/ui/{name}.ui.toml")),
+                UiLayoutToml::new(uid, name.into(), None, vec![])
+                    .to_toml_bytes()
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+        fs::write(
+            dir.join("assets/scenes/served.scene.toml"),
+            SceneToml::new(scene, "Served".into(), vec![])
+                .with_controller(script, hud)
+                .to_toml_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("scripts/served.rhai.meta"),
+            format!("uid = \"{script}\"\nimporter_version = 1\nkind = \"script\"\n"),
+        )
+        .unwrap();
+        for target in [popup, hud] {
+            fs::write(
+                dir.join("scripts/served.rhai"),
+                format!(
+                    "// @property window asset = {{\"asset\":\"{target}\"}}\nfn on_start(ctx) {{}}"
+                ),
+            )
+            .unwrap();
+            let srv = ProjectServer::open(crate::workspace_root(), dir.clone(), false).unwrap();
+            assert!(
+                srv.try_fresh_cache_file_path(CookPlatform::Web, scene)
+                    .is_none()
+            );
+            let data = srv.get_or_cook_fcook(CookPlatform::Web, scene).unwrap();
+            let doc = CookedAsset::decode(ResourceKind::Scene, &data.bytes).unwrap();
+            assert_eq!(doc.dependencies().contains(&popup), target == popup);
+            assert!(
+                srv.try_fresh_cache_file_path(CookPlatform::Web, scene)
+                    .is_some()
+            );
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

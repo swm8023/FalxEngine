@@ -358,6 +358,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
             <div className="vp-hud-tr" style={{ pointerEvents: "none" }}>
               <div
                 id="play-mode-banner"
+                data-status={playStatus}
                 className="vp-pill"
                 style={{
                   borderColor: playStatus === "faulted" ? "rgba(239,68,68,0.6)" : "rgba(74,222,128,0.5)",
@@ -372,7 +373,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
                     : "Play Mode · 运行中"}
                 </strong>
                 <span className="pill-sep" />
-                <span>{playFault ? playFault : "Shift+Esc 随时退出"}</span>
+                <span>{playFault || <>Shift+Esc<span className="play-exit-hint"> 随时退出</span></>}</span>
               </div>
             </div>
           )}
@@ -380,7 +381,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
           {activeTab.kind==="model" && modelInfo?.uid===activeTab.uid && bridge && !isMock &&
             !!(modelInfo.binding_error || modelInfo.info?.skins.length || modelInfo.animations.length || modelInfo.sub_assets.filter(s=>s.kind==="Mesh").length>1) &&
             <MotionViewport key={activeTab.uid} model={modelInfo} bridge={bridge} />}
-          {!isPlaying && (
+          {!isPlaying && activeTab.kind !== "ui" && (
             <div className="vp-hud-bl">
               <span>{sceneNavigation
                 ? navigating ? `WASD 移动 · Q/E 升降 · 滚轮调速 · ${navigating === "held" ? "松开右键退出" : "Esc 退出"}`

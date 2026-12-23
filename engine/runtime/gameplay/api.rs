@@ -120,7 +120,7 @@ fn find_ui_entity(ctx: &GameplayContext<'_>, id: &str) -> Option<Entity> {
     ctx.world
         .ecs
         .get_resource::<UiIdIndex>()
-        .and_then(|idx| idx.get(id))
+        .and_then(|idx| idx.lookup(ctx.page, id))
 }
 
 // Host functions borrow the active world only for the duration of a single call.
@@ -261,10 +261,47 @@ fn world_set_visible(ctx: &mut GameplayContext<'_>, id: INT, visible: bool) {
     }
 }
 
+// Convert stable document IDs to handles only inside the active host world.
+fn context_entity(ctx: &mut GameplayContext<'_>) -> INT {
+    ctx.owner.map(entity_to_id).unwrap_or_default()
+}
+
+fn context_properties(ctx: &mut GameplayContext<'_>) -> Map {
+    ctx.properties
+        .iter()
+        .map(|(name, value)| {
+            let v = if let Some(id) = value["entity"].as_u64() {
+                crate::gameplay::session::local_entity(ctx.world, ctx.owner, id as u32)
+                    .map_or(Dynamic::Null, |e| entity_to_id(e).into())
+            } else if let Some(uid) = value["asset"].as_str() {
+                Dynamic::from(uid)
+            } else {
+                value.clone()
+            };
+            (name.clone(), v)
+        })
+        .collect()
+}
+
+fn bound_camera(ctx: &GameplayContext<'_>) -> Option<Entity> {
+    if let Some(v) = ctx
+        .properties
+        .values()
+        .find(|v| v["component"] == "falx.camera")
+    {
+        return crate::gameplay::session::local_entity(
+            ctx.world,
+            ctx.owner,
+            v["entity"].as_u64()? as u32,
+        );
+    }
+    ctx.world.views.first().map(|v| v.main_camera)
+}
+
 fn world_get_camera(ctx: &mut GameplayContext<'_>) -> Map {
     let mut m = Map::new();
-    if let Some(v) = ctx.world.views.first()
-        && let Some(cam) = ctx.world.ecs.get::<Camera>(v.main_camera)
+    if let Some(target) = bound_camera(ctx)
+        && let Some(cam) = ctx.world.ecs.get::<Camera>(target)
     {
         m.insert("eye".into(), Dynamic::from(vec3_to_array(cam.pose.eye)));
         m.insert(
@@ -292,8 +329,7 @@ fn world_set_camera(ctx: &mut GameplayContext<'_>, eye: Array, look_at: Array, f
     ];
     let fov = dyn_to_f32(fov_y);
 
-    let cam_entities: Vec<Entity> = ctx.world.views.iter().map(|v| v.main_camera).collect();
-    for cam_e in cam_entities {
+    if let Some(cam_e) = bound_camera(ctx) {
         if let Some(mut cam) = ctx.world.ecs.get_mut::<Camera>(cam_e) {
             let candidate = CameraPose {
                 eye: eye_v,

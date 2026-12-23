@@ -109,16 +109,9 @@ def fields(values):
                    for k, v in values.items() if v is not None)
 
 
-def scene_header(project, scene_id, name):
-    header = fields(dict(uid=scene_id, name=name))
-    mode = project / "scripts/roam.rhai"
-    ui = project / "assets/ui/roam.ui.toml"
-    if mode.is_file() and ui.is_file():
-        header += "\n[gameplay]\n" + fields(dict(
-            game_mode=tomllib.loads(mode.with_suffix(".rhai.meta").read_text(encoding="utf8"))["uid"],
-            initial_ui=tomllib.loads(ui.read_text(encoding="utf8"))["uid"],
-        ))
-    return header
+def serialize_scene(project, scene_id, name, scene):
+    from ecs_scene import office_scene
+    return office_scene(project, scene_id, name, tomllib.loads("\n".join(scene.rows))["entities"])
 
 
 class Scene:
@@ -372,8 +365,8 @@ def main():
     report = dict(instances={}, degenerate=[], effects=data["effects"], lights=data["lights"])
     place(scene, data, orders, materials, report)
     scene_id = uid(data["source"])
-    header = scene_header(PROJECT, scene_id, "College Office")
-    (assets/"scenes/main.scene.toml").write_text("\n".join([header] + scene.rows), encoding="utf8")
+    document = serialize_scene(PROJECT, scene_id, "College Office", scene)
+    (assets/"scenes/main.scene.toml").write_text(document, encoding="utf8")
     (PROJECT/"project.toml").write_text(fields(dict(name="College Office",
         engine_version="0.2", entry_scene=scene_id)), encoding="utf8")
     settings = fields(dict(shadow_map_size=2048, max_lights=8, default_exposure=1.0))

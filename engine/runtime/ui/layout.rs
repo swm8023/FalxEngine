@@ -214,7 +214,7 @@ impl UiSurface {
             }
         }
         // Mount order, then authored sibling order.
-        root_ui_entities.sort_by_key(|&e|super::root_order(world,e));
+        root_ui_entities.sort_by_key(|&e| super::root_order(world, e));
 
         let root_child_nodes: Vec<NodeId> = root_ui_entities
             .iter()
@@ -268,7 +268,11 @@ impl UiSurface {
                 width: AvailableSpace::Definite(vp_w),
                 height: AvailableSpace::Definite(vp_h),
             },
-            |inputs: LayoutInput, _node_id: NodeId, context: Option<&mut Entity>, style: &Style| -> LayoutOutput {
+            |inputs: LayoutInput,
+             _node_id: NodeId,
+             context: Option<&mut Entity>,
+             style: &Style|
+             -> LayoutOutput {
                 compute_leaf_layout(
                     inputs,
                     style,
@@ -293,11 +297,12 @@ impl UiSurface {
                                 wrap,
                                 align,
                             } => {
-                                let max_w = known_dimensions.width.or(match available_space.width {
-                                    AvailableSpace::Definite(w) => Some(w),
-                                    AvailableSpace::MinContent => Some(1.0),
-                                    AvailableSpace::MaxContent => None,
-                                });
+                                let max_w =
+                                    known_dimensions.width.or(match available_space.width {
+                                        AvailableSpace::Definite(w) => Some(w),
+                                        AvailableSpace::MinContent => Some(1.0),
+                                        AvailableSpace::MaxContent => None,
+                                    });
                                 let (w, h) = text_shaper.measure_text(
                                     content,
                                     *font,

@@ -26,9 +26,9 @@ mod tests {
     use super::*;
     use crate::application::Application;
     use crate::fileloader::cooked::{
-        AnimationClipAsset, AnimatorData, LightData, LightKind, SceneAsset, RenderBundle,
-        ScriptAsset, TrackProperty, TransformTrack, UiLayoutAsset, UiNodeDef,
-        UiTextAlign, UiTextDef, UiVal, UiWidgetDef,
+        AnimationClipAsset, AnimatorData, LightData, LightKind, RenderBundle, SceneAsset,
+        ScriptAsset, TrackProperty, TransformTrack, UiLayoutAsset, UiNodeDef, UiTextAlign,
+        UiTextDef, UiVal, UiWidgetDef,
     };
     use crate::fileloader::uid::AssetUid;
     use crate::foundation::{Transform, WorldId};
@@ -42,8 +42,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn make_basic_scene(name: &str, script_uid: Option<AssetUid>, layout_uid: Option<AssetUid>) -> SceneAsset {
-        let mut scene=SceneAsset {
+    fn make_basic_scene(
+        name: &str,
+        script_uid: Option<AssetUid>,
+        layout_uid: Option<AssetUid>,
+    ) -> SceneAsset {
+        let mut scene = SceneAsset {
             name: name.into(),
             entities: vec![
                 RenderBundle {
@@ -57,7 +61,8 @@ mod tests {
                     camera: None,
                     environment: None,
                     animator: None,
-                }.record(0),
+                }
+                .record(0),
                 RenderBundle {
                     id: 2,
                     parent: None,
@@ -75,13 +80,25 @@ mod tests {
                     camera: None,
                     environment: None,
                     animator: None,
-                }.record(1),
+                }
+                .record(1),
             ],
             ..Default::default()
         };
         use crate::ecs::fields::*;
-        if let Some(asset)=layout_uid{scene.entities[0].put(UiDocument{asset});}
-        if let Some(script)=script_uid{scene.entities[0].put(Scripts{bindings:vec![Binding{script,key:1,enabled:true,overrides:Default::default()}]});}
+        if let Some(asset) = layout_uid {
+            scene.entities[0].put(UiDocument { asset });
+        }
+        if let Some(script) = script_uid {
+            scene.entities[0].put(Scripts {
+                bindings: vec![Binding {
+                    script,
+                    key: 1,
+                    enabled: true,
+                    overrides: Default::default(),
+                }],
+            });
+        }
         scene
     }
 
@@ -263,7 +280,18 @@ mod tests {
             name: "Widgets".into(),
             default_font: None,
             nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![
-                root, btn, bar, slider, cb, tg, rg, scroll, scroll_item, input, dd, modal,
+                root,
+                btn,
+                bar,
+                slider,
+                cb,
+                tg,
+                rg,
+                scroll,
+                scroll_item,
+                input,
+                dd,
+                modal,
             ]),
         }
     }
@@ -274,7 +302,11 @@ mod tests {
         let script_uid = AssetUid::deterministic("test", "/scripts/touch.rhai");
         let ui_uid = AssetUid::deterministic("test", "/assets/ui/touch.ui.toml");
         let mut layout = make_widget_ui();
-        let mut style=layout.nodes[1].require::<crate::ecs::fields::Layout>().unwrap();style.value.position_type=crate::fileloader::cooked::UiPositionType::Absolute;layout.nodes[1].put(style);
+        let mut style = layout.nodes[1]
+            .require::<crate::ecs::fields::Layout>()
+            .unwrap();
+        style.value.position_type = crate::fileloader::cooked::UiPositionType::Absolute;
+        layout.nodes[1].put(style);
         app.assets.upsert_ui_layout(ui_uid, Arc::new(layout));
         app.assets.upsert_script(script_uid, Arc::new(ScriptAsset {
             name: "touch".into(),
@@ -470,7 +502,10 @@ mod tests {
         let hero = world.source_id_to_entity[&1];
         let sun = world.source_id_to_entity[&2];
         let hero_tf = world.ecs.get::<LocalTransform>(hero).unwrap().0;
-        assert!((hero_tf.translation[0] - 2.5).abs() < 1e-4, "tf={hero_tf:?}");
+        assert!(
+            (hero_tf.translation[0] - 2.5).abs() < 1e-4,
+            "tf={hero_tf:?}"
+        );
         assert!((hero_tf.translation[1] - 2.5).abs() < 1e-4);
         assert_eq!(hero_tf.scale, [2.0, 2.0, 2.0]);
         assert!(!world.ecs.get::<Visibility>(hero).unwrap().0);
@@ -481,41 +516,96 @@ mod tests {
 
         let idx = world.ecs.resource::<UiIdIndex>();
         assert_eq!(
-            world.ecs.get::<UiText>(idx.get("start_btn").unwrap()).unwrap().content,
+            world
+                .ecs
+                .get::<UiText>(idx.get("start_btn").unwrap())
+                .unwrap()
+                .content,
             "Ready"
         );
         assert!(
-            (world.ecs.get::<UiProgressBar>(idx.get("hp_bar").unwrap()).unwrap().value - 0.75)
+            (world
+                .ecs
+                .get::<UiProgressBar>(idx.get("hp_bar").unwrap())
+                .unwrap()
+                .value
+                - 0.75)
                 .abs()
                 < 1e-4
         );
         assert!(
-            (world.ecs.get::<UiSlider>(idx.get("vol_slider").unwrap()).unwrap().value - 65.0).abs()
+            (world
+                .ecs
+                .get::<UiSlider>(idx.get("vol_slider").unwrap())
+                .unwrap()
+                .value
+                - 65.0)
+                .abs()
                 < 1e-4
         );
-        assert!(world.ecs.get::<UiCheckbox>(idx.get("mute_cb").unwrap()).unwrap().checked);
-        assert!(!world.ecs.get::<UiToggle>(idx.get("vsync_tg").unwrap()).unwrap().checked);
+        assert!(
+            world
+                .ecs
+                .get::<UiCheckbox>(idx.get("mute_cb").unwrap())
+                .unwrap()
+                .checked
+        );
+        assert!(
+            !world
+                .ecs
+                .get::<UiToggle>(idx.get("vsync_tg").unwrap())
+                .unwrap()
+                .checked
+        );
         assert_eq!(
-            world.ecs.get::<UiRadioGroup>(idx.get("diff_group").unwrap()).unwrap().selected,
+            world
+                .ecs
+                .get::<UiRadioGroup>(idx.get("diff_group").unwrap())
+                .unwrap()
+                .selected,
             "hard"
         );
         assert!(
-            (world.ecs.get::<UiScrollPosition>(idx.get("log_scroll").unwrap()).unwrap().y - 12.0)
+            (world
+                .ecs
+                .get::<UiScrollPosition>(idx.get("log_scroll").unwrap())
+                .unwrap()
+                .y
+                - 12.0)
                 .abs()
                 < 1e-4
         );
         assert_eq!(
-            world.ecs.get::<UiTextInput>(idx.get("name_input").unwrap()).unwrap().value,
+            world
+                .ecs
+                .get::<UiTextInput>(idx.get("name_input").unwrap())
+                .unwrap()
+                .value,
             "Alice"
         );
-        let dd = world.ecs.get::<UiDropdown>(idx.get("quality_dd").unwrap()).unwrap();
+        let dd = world
+            .ecs
+            .get::<UiDropdown>(idx.get("quality_dd").unwrap())
+            .unwrap();
         assert_eq!(dd.options, vec!["Low", "Med", "Ultra"]);
         assert_eq!(dd.selected, 2);
-        assert!(!world.ecs.get::<UiModal>(idx.get("pause_modal").unwrap()).unwrap().open);
+        assert!(
+            !world
+                .ecs
+                .get::<UiModal>(idx.get("pause_modal").unwrap())
+                .unwrap()
+                .open
+        );
 
         let session = app.play_session().unwrap();
-        assert_eq!(session.instance.get("tagged_count"), Some(&GameplayValue::Int(1)));
-        assert_eq!(session.instance.get("hero_hp"), Some(&GameplayValue::Int(95)));
+        assert_eq!(
+            session.instance.get("tagged_count"),
+            Some(&GameplayValue::Int(1))
+        );
+        assert_eq!(
+            session.instance.get("hero_hp"),
+            Some(&GameplayValue::Int(95))
+        );
         assert_eq!(session.logs, vec!["started_ok"]);
 
         // Frame 2: Click start_btn at (20, 20) -> on_ui_event fires and pointer_captured_by_ui is true.
@@ -544,10 +634,20 @@ mod tests {
         // Pause freezes simulation; Stop calls on_stop cleanly.
         app.set_play_paused(true);
         app.push_input_event(InputEvent::KeyDown { key: KeyCode::D });
-        let before_x = app.worlds[&WorldId(1)].ecs.get::<LocalTransform>(hero).unwrap().0.translation[0];
+        let before_x = app.worlds[&WorldId(1)]
+            .ecs
+            .get::<LocalTransform>(hero)
+            .unwrap()
+            .0
+            .translation[0];
         let paused_frame = app.frame(0.5).unwrap();
         assert_eq!(paused_frame.ui_passes.len(), 1);
-        let after_x = app.worlds[&WorldId(1)].ecs.get::<LocalTransform>(hero).unwrap().0.translation[0];
+        let after_x = app.worlds[&WorldId(1)]
+            .ecs
+            .get::<LocalTransform>(hero)
+            .unwrap()
+            .0
+            .translation[0];
         assert!((after_x - before_x).abs() < 1e-6);
 
         let stopped_flag = {
@@ -601,7 +701,8 @@ mod tests {
 
         let title_scene = make_basic_scene("Title", Some(title_script), None);
         let arena_scene = make_basic_scene("Arena", Some(arena_script), None);
-        app.assets.upsert_scene(title_uid, Arc::new(title_scene.clone()));
+        app.assets
+            .upsert_scene(title_uid, Arc::new(title_scene.clone()));
         app.assets.upsert_scene(arena_uid, Arc::new(arena_scene));
 
         let cfg = PlayConfig {
@@ -620,7 +721,10 @@ mod tests {
         let f1 = app.frame(0.016).unwrap();
         let inst_after = app.worlds[&WorldId(1)].instance_id;
         assert_ne!(inst_before, inst_after);
-        assert_eq!(app.play_session().unwrap().active_scene_uid, Some(arena_uid));
+        assert_eq!(
+            app.play_session().unwrap().active_scene_uid,
+            Some(arena_uid)
+        );
         assert_eq!(
             app.play_session().unwrap().instance.get("title_stopped"),
             Some(&GameplayValue::Bool(true))
@@ -683,7 +787,10 @@ mod tests {
                 "case {name} expected Faulted, got {:?}",
                 session.status
             );
-            assert!(!session.errors.is_empty(), "case {name} expected logged error");
+            assert!(
+                !session.errors.is_empty(),
+                "case {name} expected logged error"
+            );
             // Subsequent frames remain safe and do not panic.
             app.frame(0.016).unwrap();
             app.stop_play_session(None);
@@ -741,49 +848,129 @@ mod tests {
     }
 
     #[test]
-    fn repeated_scripts_and_layouts_keep_local_state(){
-        use crate::ecs::fields::{Binding,Scripts,UiDocument};
-        use crate::ui::{UiId,UiEvent};
-        let mut app=Application::default();
-        let uid=AssetUid::deterministic("test","repeat");
-        let ui=AssetUid::deterministic("test","widgets");
-        app.assets.upsert_ui_layout(ui,Arc::new(make_widget_ui()));
-        app.assets.upsert_script(uid,Arc::new(ScriptAsset{name:"repeat".into(),source:r#"
+    fn layout_preview_extracts_without_starting_scripts() {
+        use crate::ecs::fields::{Binding, Scripts};
+        let mut app = Application::default();
+        let uid = AssetUid::deterministic("preview", "widgets");
+        let mut ui = make_widget_ui();
+        ui.nodes[0].put(Scripts {
+            bindings: vec![Binding {
+                key: 1,
+                script: uid,
+                enabled: true,
+                overrides: Default::default(),
+            }],
+        });
+        let preview = WorldId(5);
+        app.load_world_in_slot(preview, &SceneAsset::default(), 900, 700)
+            .unwrap();
+        app.set_active_world(preview).unwrap();
+        crate::ui::mount_ui_layout(&mut app.worlds.get_mut(&preview).unwrap().ecs, uid, &ui)
+            .unwrap();
+        app.game(0.01).unwrap();
+        let passes = app.take_ui_passes();
+        assert_eq!(passes.len(), 1);
+        assert!(!passes[0].draw_list.is_empty());
+        assert!(app.play_session().is_none());
+        assert!(
+            app.worlds[&preview]
+                .ecs
+                .get_resource::<crate::ui::UiEventQueue>()
+                .is_none_or(|q| q.events.is_empty())
+        );
+    }
+
+    #[test]
+    fn repeated_scripts_and_layouts_keep_local_state() {
+        use crate::ecs::fields::{Binding, Scripts, UiDocument};
+        use crate::ui::{UiEvent, UiId};
+        let mut app = Application::default();
+        let uid = AssetUid::deterministic("test", "repeat");
+        let ui = AssetUid::deterministic("test", "widgets");
+        app.assets.upsert_ui_layout(ui, Arc::new(make_widget_ui()));
+        app.assets.upsert_script(
+            uid,
+            Arc::new(ScriptAsset {
+                name: "repeat".into(),
+                source: r#"
 // @property instance string = "default"
 let n=0;
 fn on_start(ctx){ctx.log("start "+ctx.properties.instance);}
 fn on_update(ctx,dt){n+=1;ctx.log(ctx.properties.instance+"="+n);}
 fn on_ui_event(ctx,ev){if ev.id=="start_btn"{ctx.log("clicked "+ctx.properties.instance);}}
 fn on_stop(ctx){ctx.log("stop "+ctx.properties.instance);}
-"#.into()}));
-        let mut scene=make_basic_scene("Repeat",None,None);
-        for (i,row) in scene.entities.iter_mut().enumerate(){
-            row.put(UiDocument{asset:ui});
-            row.put(Scripts{bindings:(1..=if i==0{2}else{1}).map(|key|Binding{key,script:uid,enabled:true,
-                overrides:BTreeMap::from([("instance".into(),serde_json::json!(format!("{i}-{key}")))])}).collect()});
+"#
+                .into(),
+            }),
+        );
+        let mut scene = make_basic_scene("Repeat", None, None);
+        for (i, row) in scene.entities.iter_mut().enumerate() {
+            row.put(UiDocument { asset: ui });
+            row.put(Scripts {
+                bindings: (1..=if i == 0 { 2 } else { 1 })
+                    .map(|key| Binding {
+                        key,
+                        script: uid,
+                        enabled: true,
+                        overrides: BTreeMap::from([(
+                            "instance".into(),
+                            serde_json::json!(format!("{i}-{key}")),
+                        )]),
+                    })
+                    .collect(),
+            });
         }
-        app.start_play_session(PlayConfig::default(),None,&scene,800,600).unwrap();
+        app.start_play_session(PlayConfig::default(), None, &scene, 800, 600)
+            .unwrap();
         app.game(0.01).unwrap();
-        let mut session=app.play_session_mut().unwrap().drain_logs();
-        for name in ["0-1","0-2","1-1"] {assert!(session.contains(&format!("{name}=1")),"{session:?}");}
-        let w=app.worlds.get_mut(&WorldId(1)).unwrap();
-        let mut buttons=w.ecs.query::<(crate::ecs::Entity,&UiId)>().iter(&w.ecs).filter(|(_,id)|id.0=="start_btn").map(|(e,_)|e).collect::<Vec<_>>();
-        assert_eq!(buttons.len(),2);
-        let target=buttons.pop().unwrap();
-        let first=w.source_id_to_entity[&1];
-        w.ecs.get_mut::<Scripts>(first).unwrap().bindings[1].enabled=false;
+        let mut session = app.play_session_mut().unwrap().drain_logs();
+        for name in ["0-1", "0-2", "1-1"] {
+            assert!(session.contains(&format!("{name}=1")), "{session:?}");
+        }
+        let w = app.worlds.get_mut(&WorldId(1)).unwrap();
+        let mut buttons = w
+            .ecs
+            .query::<(crate::ecs::Entity, &UiId)>()
+            .iter(&w.ecs)
+            .filter(|(_, id)| id.0 == "start_btn")
+            .map(|(e, _)| e)
+            .collect::<Vec<_>>();
+        assert_eq!(buttons.len(), 2);
+        let target = buttons.pop().unwrap();
+        let first = w.source_id_to_entity[&1];
+        w.ecs.get_mut::<Scripts>(first).unwrap().bindings[1].enabled = false;
         app.game(0.01).unwrap();
-        session=app.play_session_mut().unwrap().drain_logs();
-        assert_eq!(session.iter().filter(|x|*x=="stop 0-2").count(),1);
+        session = app.play_session_mut().unwrap().drain_logs();
+        assert_eq!(session.iter().filter(|x| *x == "stop 0-2").count(), 1);
         assert!(!session.contains(&"0-2=2".into()));
         assert!(session.contains(&"1-1=2".into()));
-        let mut play=app.play_session.take().unwrap();
-        let w=app.worlds.get_mut(&WorldId(1)).unwrap();
-        play.step_gameplay(w,&app.assets,&[UiEvent::Click{id:"start_btn".into(),entity:target}],0.);
-        assert_eq!(play.drain_logs().iter().filter(|l|l.starts_with("clicked")).count(),1);
+        let mut play = app.play_session.take().unwrap();
+        let w = app.worlds.get_mut(&WorldId(1)).unwrap();
+        play.step_gameplay(
+            w,
+            &app.assets,
+            &[UiEvent::Click {
+                id: "start_btn".into(),
+                entity: target,
+            }],
+            0.,
+        );
+        assert_eq!(
+            play.drain_logs()
+                .iter()
+                .filter(|l| l.starts_with("clicked"))
+                .count(),
+            1
+        );
         w.ecs.entity_mut(first).remove::<UiDocument>();
-        play.reconcile_ui(w,&app.assets);
-        assert_eq!(w.ecs.query::<&UiId>().iter(&w.ecs).filter(|id|id.0=="start_btn").count(),1);
+        play.reconcile_ui(w, &app.assets);
+        assert_eq!(
+            w.ecs
+                .query::<&UiId>()
+                .iter(&w.ecs)
+                .filter(|id| id.0 == "start_btn")
+                .count(),
+            1
+        );
     }
-
 }

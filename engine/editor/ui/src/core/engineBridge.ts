@@ -46,6 +46,7 @@ export interface EngineBridge {
   undo(): void;
   redo(): void;
   switchScene(sceneUid: string): void;
+  editComponentField(id: number, key: string, path: string[], value: unknown, binding?: number): void;
   changeComponent(id: number, key: string, value: Record<string, unknown> | null): void;
   moveEntity(id: number, parent: number, index: number): void;
 

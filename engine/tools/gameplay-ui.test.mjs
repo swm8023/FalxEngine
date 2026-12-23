@@ -33,6 +33,7 @@ async function start(executable, args) {
 }
 
 function buildCli() {
+  if (process.env.FALX_CLI) return resolve(process.env.FALX_CLI);
   const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
   execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
   return resolve(targetDir, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
@@ -73,10 +74,38 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
       { timeout: 60000 }
     );
 
-    // 1. Content browser lists /scripts and scene inspector exposes [gameplay] bindings.
+    // Inspect the two independently editable component bindings and open a read-only layout.
     await page.locator('[data-folder="/scripts"]').waitFor({ timeout: 10000 });
-    await page.locator("#ins-scene-gamemode").waitFor({ timeout: 10000 });
-    await page.locator("#ins-scene-initial-ui").waitFor({ timeout: 10000 });
+    await page.locator("#objects .tree-row").filter({ hasText: "Controller" }).first().click();
+    await page.locator('[data-binding="1"]').waitFor();
+    assert.equal(await page.locator('[aria-label="ui"]').inputValue(), "6");
+    await page.locator('[aria-label="添加组件"]').selectOption("falx.editor_only");
+    await page.locator('[aria-label="移除 仅编辑器"]').waitFor();
+    await page.keyboard.press("Control+z");
+    await page.locator('[aria-label="移除 仅编辑器"]').waitFor({state:"detached"});
+    await page.locator("#objects .tree-row").filter({hasText:"HUD"}).first().click();
+    for (const button of ["#delete-object", '[aria-label="移除 UiDocument"]']) {
+      let warning;
+      page.once("dialog", async dialog => {
+        warning = dialog.message();
+        await dialog.dismiss();
+      });
+      await page.locator(button).click();
+      assert.match(warning, /Controller .*overrides\.ui.*#6/);
+      assert.equal(await page.locator("#saved-state").textContent(), "已保存");
+    }
+    await page.getByText("只读预览", {exact:true}).click();
+    await page.locator('[aria-label="UI 只读预览"]').waitFor();
+    await page.waitForFunction(() => document.querySelector("#viewport").dataset.assetsSettled === "true");
+    await page.evaluate(async () => {
+      for (let i=0; i<5; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+    });
+    await page.screenshot({path:resolve(root,"ui-readonly.png")});
+    await page.locator('[data-kind="UiLayout"][data-package-path="/assets/ui/arena_hud"]').first().click();
+    await page.locator('.tab.active[data-tab^="ui:"]').getByText(/arena_hud/).waitFor();
+    await page.locator('.tab[data-tab="scene"]').click();
+    await page.locator('[aria-label="asset"]').waitFor();
+    assert.equal(await page.locator("#saved-state").textContent(),"已保存");
 
     // 2. Make an unsaved edit in Edit mode (add a Cube) so we can prove PIE preserves edit state + undo stack.
     const countBefore = await page.locator("#objects .tree-row").count();
@@ -187,14 +216,14 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
 
     // 7. Hot script edit + infinite-loop sandbox containment & recovery!
     const scriptPath = resolve(projectDir, "scripts/title_mode.rhai");
-    await writeFile(scriptPath, "fn on_update(ctx, dt) { loop {} }\n");
+    await writeFile(scriptPath, "// @property ui component(UiDocument)\nfn on_update(ctx, dt) { loop {} }\n");
     await page.locator("#vt-play").click();
     await page.locator('#vt-play-status[data-status="faulted"]').waitFor({ timeout: 15000 });
     await page.locator("#vt-stop").click();
     await page.locator("#vt-play").waitFor({ timeout: 10000 });
 
     // Hot edit back to valid script and confirm immediate reload on next Play!
-    await writeFile(scriptPath, 'fn on_start(ctx) { ctx.log("HOT_RELOAD_OK"); }\n');
+    await writeFile(scriptPath, '// @property ui component(UiDocument)\nfn on_start(ctx) { ctx.log("HOT_RELOAD_OK"); }\n');
     await page.locator("#vt-play").click();
     await waitForConsoleText(page, "HOT_RELOAD_OK");
     // Uncaptured Esc exits Play Mode cleanly when no Modal/TextInput has focus.

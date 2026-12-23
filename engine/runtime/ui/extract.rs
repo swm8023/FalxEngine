@@ -80,6 +80,7 @@ pub struct UiDrawList {
     pub viewport_size: [f32; 2],
     pub dpi_scale: f32,
     pub quads: Vec<UiQuadCmd>,
+    pub atlas_id: u32,
     pub atlas_generation: u64,
     pub atlas_uploads: Vec<GlyphAtlasUpload>,
     pub atlas_full_pages: Vec<GlyphAtlasUpload>,
@@ -200,12 +201,18 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
             .map_or([0.0; 4], |b| b.0);
         if let Some(btn) = world.get::<UiButton>(entity).copied() {
             bg_color = match interaction {
-                UiInteraction::Disabled => btn
-                    .disabled_color
-                    .unwrap_or([bg_color[0] * 0.5, bg_color[1] * 0.5, bg_color[2] * 0.5, bg_color[3] * 0.7]),
-                UiInteraction::Pressed => btn
-                    .pressed_color
-                    .unwrap_or([bg_color[0] * 0.78, bg_color[1] * 0.78, bg_color[2] * 0.78, bg_color[3]]),
+                UiInteraction::Disabled => btn.disabled_color.unwrap_or([
+                    bg_color[0] * 0.5,
+                    bg_color[1] * 0.5,
+                    bg_color[2] * 0.5,
+                    bg_color[3] * 0.7,
+                ]),
+                UiInteraction::Pressed => btn.pressed_color.unwrap_or([
+                    bg_color[0] * 0.78,
+                    bg_color[1] * 0.78,
+                    bg_color[2] * 0.78,
+                    bg_color[3],
+                ]),
                 UiInteraction::Hovered => btn.hover_color.unwrap_or([
                     (bg_color[0] * 1.15).min(1.0),
                     (bg_color[1] * 1.15).min(1.0),
@@ -270,8 +277,11 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
             if slider.vertical {
                 let track_w = (rect[2] * 0.28).clamp(4.0, 10.0);
                 let tx = rect[0] + (rect[2] - track_w) * 0.5;
-                let mut track =
-                    UiQuadCmd::solid([tx, rect[1], track_w, rect[3]], [0.22, 0.25, 0.30, alpha], clip);
+                let mut track = UiQuadCmd::solid(
+                    [tx, rect[1], track_w, rect[3]],
+                    [0.22, 0.25, 0.30, alpha],
+                    clip,
+                );
                 track.radius = [track_w * 0.5; 4];
                 quads.push(track);
 
@@ -279,7 +289,12 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
                 if fh > 0.5 {
                     let mut fill = UiQuadCmd::solid(
                         [tx, rect[1] + rect[3] - fh, track_w, fh],
-                        [slider.fill_color[0], slider.fill_color[1], slider.fill_color[2], slider.fill_color[3] * alpha],
+                        [
+                            slider.fill_color[0],
+                            slider.fill_color[1],
+                            slider.fill_color[2],
+                            slider.fill_color[3] * alpha,
+                        ],
                         clip,
                     );
                     fill.radius = [track_w * 0.5; 4];
@@ -289,8 +304,18 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
                 let thumb_d = rect[2].clamp(12.0, 22.0);
                 let thumb_y = rect[1] + rect[3] * (1.0 - t) - thumb_d * 0.5;
                 let mut thumb = UiQuadCmd::solid(
-                    [rect[0] + (rect[2] - thumb_d) * 0.5, thumb_y, thumb_d, thumb_d],
-                    [slider.thumb_color[0], slider.thumb_color[1], slider.thumb_color[2], slider.thumb_color[3] * alpha],
+                    [
+                        rect[0] + (rect[2] - thumb_d) * 0.5,
+                        thumb_y,
+                        thumb_d,
+                        thumb_d,
+                    ],
+                    [
+                        slider.thumb_color[0],
+                        slider.thumb_color[1],
+                        slider.thumb_color[2],
+                        slider.thumb_color[3] * alpha,
+                    ],
                     clip,
                 );
                 thumb.radius = [thumb_d * 0.5; 4];
@@ -298,8 +323,11 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
             } else {
                 let track_h = (rect[3] * 0.28).clamp(4.0, 10.0);
                 let ty = rect[1] + (rect[3] - track_h) * 0.5;
-                let mut track =
-                    UiQuadCmd::solid([rect[0], ty, rect[2], track_h], [0.22, 0.25, 0.30, alpha], clip);
+                let mut track = UiQuadCmd::solid(
+                    [rect[0], ty, rect[2], track_h],
+                    [0.22, 0.25, 0.30, alpha],
+                    clip,
+                );
                 track.radius = [track_h * 0.5; 4];
                 quads.push(track);
 
@@ -307,7 +335,12 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
                 if fw > 0.5 {
                     let mut fill = UiQuadCmd::solid(
                         [rect[0], ty, fw, track_h],
-                        [slider.fill_color[0], slider.fill_color[1], slider.fill_color[2], slider.fill_color[3] * alpha],
+                        [
+                            slider.fill_color[0],
+                            slider.fill_color[1],
+                            slider.fill_color[2],
+                            slider.fill_color[3] * alpha,
+                        ],
                         clip,
                     );
                     fill.radius = [track_h * 0.5; 4];
@@ -317,8 +350,18 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
                 let thumb_d = rect[3].clamp(12.0, 22.0);
                 let thumb_x = rect[0] + rect[2] * t - thumb_d * 0.5;
                 let mut thumb = UiQuadCmd::solid(
-                    [thumb_x, rect[1] + (rect[3] - thumb_d) * 0.5, thumb_d, thumb_d],
-                    [slider.thumb_color[0], slider.thumb_color[1], slider.thumb_color[2], slider.thumb_color[3] * alpha],
+                    [
+                        thumb_x,
+                        rect[1] + (rect[3] - thumb_d) * 0.5,
+                        thumb_d,
+                        thumb_d,
+                    ],
+                    [
+                        slider.thumb_color[0],
+                        slider.thumb_color[1],
+                        slider.thumb_color[2],
+                        slider.thumb_color[3] * alpha,
+                    ],
                     clip,
                 );
                 thumb.radius = [thumb_d * 0.5; 4];
@@ -335,7 +378,12 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
                 rect: [bx, by, side, side],
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
                 fill_color: if cb.checked {
-                    [cb.check_color[0], cb.check_color[1], cb.check_color[2], cb.check_color[3] * alpha]
+                    [
+                        cb.check_color[0],
+                        cb.check_color[1],
+                        cb.check_color[2],
+                        cb.check_color[3] * alpha,
+                    ]
                 } else {
                     [0.14, 0.16, 0.20, alpha]
                 },
@@ -349,7 +397,12 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
             if cb.checked && side >= 10.0 {
                 let inset = (side * 0.26).max(3.0);
                 let mut inner = UiQuadCmd::solid(
-                    [bx + inset, by + inset, side - inset * 2.0, side - inset * 2.0],
+                    [
+                        bx + inset,
+                        by + inset,
+                        side - inset * 2.0,
+                        side - inset * 2.0,
+                    ],
                     [1.0, 1.0, 1.0, alpha],
                     clip,
                 );
@@ -361,10 +414,19 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
         if let Some(tg) = world.get::<UiToggle>(entity).copied() {
             let alpha = if tg.disabled { 0.5 } else { 1.0 };
             let pill_r = rect[3] * 0.5;
-            let track_col = if tg.checked { tg.on_color } else { tg.off_color };
+            let track_col = if tg.checked {
+                tg.on_color
+            } else {
+                tg.off_color
+            };
             let mut track = UiQuadCmd::solid(
                 rect,
-                [track_col[0], track_col[1], track_col[2], track_col[3] * alpha],
+                [
+                    track_col[0],
+                    track_col[1],
+                    track_col[2],
+                    track_col[3] * alpha,
+                ],
                 clip,
             );
             track.radius = [pill_r; 4];
@@ -379,7 +441,12 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
             };
             let mut knob = UiQuadCmd::solid(
                 [knob_x, rect[1] + pad, knob_d, knob_d],
-                [tg.knob_color[0], tg.knob_color[1], tg.knob_color[2], tg.knob_color[3] * alpha],
+                [
+                    tg.knob_color[0],
+                    tg.knob_color[1],
+                    tg.knob_color[2],
+                    tg.knob_color[3] * alpha,
+                ],
                 clip,
             );
             knob.radius = [knob_d * 0.5; 4];
@@ -387,7 +454,7 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
         }
 
         if let Some(rb) = world.get::<UiRadioButton>(entity).cloned() {
-            let is_selected = is_radio_selected(world, entity,&rb.group, &rb.value);
+            let is_selected = is_radio_selected(world, entity, &rb.group, &rb.value);
             let has_label = world
                 .get::<UiText>(entity)
                 .is_some_and(|t| !t.content.is_empty());
@@ -405,7 +472,12 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
                 fill_color: [0.14, 0.16, 0.20, alpha],
                 border_color: if is_selected {
-                    [rb.dot_color[0], rb.dot_color[1], rb.dot_color[2], rb.dot_color[3] * alpha]
+                    [
+                        rb.dot_color[0],
+                        rb.dot_color[1],
+                        rb.dot_color[2],
+                        rb.dot_color[3] * alpha,
+                    ]
                 } else {
                     [0.65, 0.70, 0.78, alpha]
                 },
@@ -420,7 +492,12 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
                 let dot_d = (side - inset * 2.0).max(4.0);
                 let mut dot = UiQuadCmd::solid(
                     [bx + inset, by + inset, dot_d, dot_d],
-                    [rb.dot_color[0], rb.dot_color[1], rb.dot_color[2], rb.dot_color[3] * alpha],
+                    [
+                        rb.dot_color[0],
+                        rb.dot_color[1],
+                        rb.dot_color[2],
+                        rb.dot_color[3] * alpha,
+                    ],
                     clip,
                 );
                 dot.radius = [dot_d * 0.5; 4];
@@ -633,9 +710,14 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
         emit_dropdown_menus(&mut quads, &mut surface, &mut open_dropdowns, dpi_scale);
     }
 
+    let atlas_id = surface.text().atlas_id();
     let atlas_generation = surface.text().atlas_generation();
     let atlas_uploads = surface.text().drain_uploads();
-    let atlas_full_pages = if !atlas_uploads.is_empty() || quads.iter().any(|q| matches!(q.texture, UiQuadTexture::GlyphPage(_))) {
+    let atlas_full_pages = if !atlas_uploads.is_empty()
+        || quads
+            .iter()
+            .any(|q| matches!(q.texture, UiQuadTexture::GlyphPage(_)))
+    {
         surface.text().full_page_uploads()
     } else {
         Vec::new()
@@ -647,6 +729,7 @@ pub fn extract_ui_draw_list(world: &mut EcsWorld, assets: Option<&AssetStore>) -
         viewport_size,
         dpi_scale,
         quads,
+        atlas_id,
         atlas_generation,
         atlas_uploads,
         atlas_full_pages,
@@ -743,7 +826,12 @@ fn emit_dropdown_menus(
                     ]
                 };
                 quads.push(UiQuadCmd::solid(
-                    [menu_rect[0] + 2.0, item_y + 1.0, menu_rect[2] - 4.0, item_h - 2.0],
+                    [
+                        menu_rect[0] + 2.0,
+                        item_y + 1.0,
+                        menu_rect[2] - 4.0,
+                        item_h - 2.0,
+                    ],
                     col,
                     None,
                 ));
@@ -848,10 +936,30 @@ fn emit_image_quads(
             let dt = st * v_scale;
             let db = sb * v_scale;
 
-            let xs = [rect[0], rect[0] + dl, rect[0] + rect[2] - dr, rect[0] + rect[2]];
-            let ys = [rect[1], rect[1] + dt, rect[1] + rect[3] - db, rect[1] + rect[3]];
-            let us = [0.0, (sl / tw).clamp(0.0, 1.0), (1.0 - sr / tw).clamp(0.0, 1.0), 1.0];
-            let vs = [0.0, (st / th).clamp(0.0, 1.0), (1.0 - sb / th).clamp(0.0, 1.0), 1.0];
+            let xs = [
+                rect[0],
+                rect[0] + dl,
+                rect[0] + rect[2] - dr,
+                rect[0] + rect[2],
+            ];
+            let ys = [
+                rect[1],
+                rect[1] + dt,
+                rect[1] + rect[3] - db,
+                rect[1] + rect[3],
+            ];
+            let us = [
+                0.0,
+                (sl / tw).clamp(0.0, 1.0),
+                (1.0 - sr / tw).clamp(0.0, 1.0),
+                1.0,
+            ];
+            let vs = [
+                0.0,
+                (st / th).clamp(0.0, 1.0),
+                (1.0 - sb / th).clamp(0.0, 1.0),
+                1.0,
+            ];
 
             for row in 0..3 {
                 let h = ys[row + 1] - ys[row];
@@ -888,9 +996,12 @@ fn resolve_pad(v: crate::fileloader::cooked::UiVal, basis: f32) -> f32 {
     }
 }
 
-fn is_radio_selected(world: &EcsWorld, entity:Entity,group_name: &str, value: &str) -> bool {
+fn is_radio_selected(world: &EcsWorld, entity: Entity, group_name: &str, value: &str) -> bool {
     if let Some(idx) = world.get_resource::<UiIdIndex>()
-        && let Some(group_e) = idx.lookup(world.get::<super::UiInstance>(entity).map(|i|i.0),group_name)
+        && let Some(group_e) = idx.lookup(
+            world.get::<super::UiInstance>(entity).map(|i| i.0),
+            group_name,
+        )
         && let Some(group) = world.get::<UiRadioGroup>(group_e)
     {
         return group.selected == value;
@@ -985,7 +1096,9 @@ mod tests {
             &UiLayoutAsset {
                 name: "Extract".into(),
                 default_font: None,
-                nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![root, clip_box, panel]),
+                nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![
+                    root, clip_box, panel,
+                ]),
             },
         )
         .unwrap();
@@ -1001,7 +1114,9 @@ mod tests {
         let textured: Vec<_> = list
             .quads
             .iter()
-            .filter(|q| q.mode == UiQuadMode::Textured && q.texture == UiQuadTexture::Asset(tex_uid))
+            .filter(|q| {
+                q.mode == UiQuadMode::Textured && q.texture == UiQuadTexture::Asset(tex_uid)
+            })
             .collect();
         assert_eq!(textured.len(), 9, "9-slice image must expand into 9 quads");
         // Verify corner UV preservation: top-left corner has 8px size and 8/64 = 0.125 UV.
@@ -1020,7 +1135,10 @@ mod tests {
             .filter(|q| matches!(q.mode, UiQuadMode::GlyphMask | UiQuadMode::GlyphColor))
             .collect();
         assert!(!glyphs.is_empty(), "expected glyph quads for UiText");
-        assert!(!list.atlas_uploads.is_empty(), "expected glyph atlas uploads on first extraction");
+        assert!(
+            !list.atlas_uploads.is_empty(),
+            "expected glyph atlas uploads on first extraction"
+        );
     }
 
     #[test]
@@ -1104,7 +1222,9 @@ mod tests {
             &UiLayoutAsset {
                 name: "ZOrder".into(),
                 default_font: None,
-                nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![root, radio, sv, sv_child, modal]),
+                nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![
+                    root, radio, sv, sv_child, modal,
+                ]),
             },
         )
         .unwrap();
@@ -1115,7 +1235,11 @@ mod tests {
         let radio_circle = list
             .quads
             .iter()
-            .find(|q| q.mode == UiQuadMode::SolidRect && (q.rect[2] - q.rect[3]).abs() < 0.01 && q.radius[0] >= 7.0)
+            .find(|q| {
+                q.mode == UiQuadMode::SolidRect
+                    && (q.rect[2] - q.rect[3]).abs() < 0.01
+                    && q.radius[0] >= 7.0
+            })
             .expect("radio circle quad present");
         assert!(
             radio_circle.rect[0] < 20.0,

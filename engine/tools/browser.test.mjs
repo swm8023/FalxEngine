@@ -4,7 +4,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { mkdir, readFile, writeFile, cp, mkdtemp, rm, unlink } from "node:fs/promises";
 import { chromium } from "playwright";
 import { resolve } from "node:path";
-import { extractExport, validateExport } from "./zip-test-utils.mjs";
+import { buildExtraMs, extractExport, validateExport } from "./zip-test-utils.mjs";
 
 async function start(executable, args) {
   const child = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
@@ -12,7 +12,7 @@ async function start(executable, args) {
   child.stderr.on("data", bytes => { errors += bytes; });
   try {
     const base = await new Promise((resolveUrl, reject) => {
-      const timer = setTimeout(() => reject(new Error("server startup timed out: " + output + "\n" + errors)), 120000);
+      const timer = setTimeout(() => reject(new Error("server startup timed out: " + output + "\n" + errors)), 120000 + (args[0] === "editor" ? buildExtraMs : 0));
       timer.unref();
       child.once("error", error => { clearTimeout(timer); reject(error); });
       child.once("exit", code => { clearTimeout(timer); reject(new Error("server stopped " + code + ": " + output + "\n" + errors)); });
@@ -34,11 +34,12 @@ async function start(executable, args) {
 
 function cliExport(executable, target, project, output) {
   execFileSync(executable, ["export", "--platform", target, "--project", project, "--output", output], {
-    stdio: "inherit", timeout: 180000, windowsHide: true,
+    stdio: "inherit", timeout: 180000 + buildExtraMs, windowsHide: true,
   });
 }
 
 function buildCli() {
+  if (process.env.FALX_CLI) return resolve(process.env.FALX_CLI);
   const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
   execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
   return resolve(targetDir, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
@@ -224,7 +225,7 @@ test("GLB layered material variants render and survive extraction, editing and r
   }
 });
 
-test("editor dev mode serves single-project backend, zero raw image exposure, same-origin APIs and HMR", { timeout: 240000 }, async () => {
+test("editor dev mode serves single-project backend, zero raw image exposure, same-origin APIs and HMR", { timeout: 240000 + buildExtraMs }, async () => {
   await mkdir("build/verification", { recursive: true });
   const root = await mkdtemp("build/verification/dev-editor-");
   const projectDir = resolve(root, "small-scene");
@@ -415,7 +416,7 @@ async function verifyTexturePreview(page, urls) {
   assert.deepEqual(urls.filter(u => /^\/(api\/textures|assets)\//.test(new URL(u).pathname)), []);
 }
 
-test("single-project editor workbench, .meta default/override, read-only mode, standalone Web server & DX12 export", { timeout: 360000 }, async () => {
+test("single-project editor workbench, .meta default/override, read-only mode, standalone Web server & DX12 export", { timeout: 360000 + 2 * buildExtraMs }, async () => {
   await mkdir("build/verification", { recursive: true });
   const root = await mkdtemp("build/verification/gfx-browser-");
   const projectDir = resolve(root, "project");
@@ -662,11 +663,11 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     // Export Web from editor (standalone falx-web-server + .fpak v3 + boot.json + shaders.fshader)
     assert.equal(await page.locator("#viewport-perf-hud").isVisible(), true, "scene Viewport HUD must be visible");
     const webZip = resolve(root, "editor-web.zip");
-    const webDownload = page.waitForEvent("download", { timeout: 180000 });
+    const webDownload = page.waitForEvent("download", { timeout: 180000 + buildExtraMs });
     await page.locator("#menu-export-btn").click();
     await page.locator("#export-web").click();
     await (await webDownload).saveAs(webZip);
-    await page.waitForFunction(() => document.querySelector("#status").textContent.includes("导出 WEB 完成"));
+    await page.waitForFunction(() => document.querySelector("#status").textContent.includes("导出 WEB 完整包 完成"));
     await page.screenshot({ path: resolve(root, "editor.png") });
     const webDirectory = resolve(root, "web");
     const web = await extractExport(webZip, webDirectory, "web");
@@ -721,11 +722,11 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     let native;
     if (process.platform === "win32") {
       const dx12Zip = resolve(root, "editor-dx12.zip");
-      const dx12Download = page.waitForEvent("download", { timeout: 180000 });
+      const dx12Download = page.waitForEvent("download", { timeout: 180000 + buildExtraMs });
       await page.locator("#menu-export-btn").click();
       await page.locator("#export-dx12").click();
       await (await dx12Download).saveAs(dx12Zip);
-      await page.waitForFunction(() => document.querySelector("#status").textContent.includes("导出 DX12 完成"));
+      await page.waitForFunction(() => document.querySelector("#status").textContent.includes("导出 DX12 完整包 完成"));
       const nativeDirectory = resolve(root, "独立 DX12 游戏");
       const dx12 = await extractExport(dx12Zip, nativeDirectory, "dx12");
       assert.ok(dx12.has("shared.fpak") && dx12.has("game.fpak"));
@@ -753,7 +754,7 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
   }
 });
 
-test("migrated examples/pbr renders on standalone Web server and DX12", { timeout: 360000 }, async () => {
+test("migrated examples/pbr renders on standalone Web server and DX12", { timeout: 360000 + 2 * buildExtraMs }, async () => {
   await mkdir("build/verification", { recursive: true });
   const root = resolve(await mkdtemp("build/verification/pbr-browser-"));
   const executable = buildCli();
@@ -955,11 +956,20 @@ test(
         // Reopen a clip from the collection and keep the paused pose while isolating a child mesh.
         await el('[data-package-path="/assets/models/Pioneer"] .cb-disclosure').click();
         await el(".cb-clip-group").click();
-        await el('.asset-card[data-uid="' + clipIds[2] + '"]').dblclick();
+        // The asset grid only mounts visible rows. Scroll through the expanded collection.
+        const walkCard = '.asset-card[data-uid="' + clipIds[2] + '"]';
+        await page.waitForFunction(selector => {
+          const grid = document.querySelector("#cb-assets");
+          if (grid.querySelector(selector)) return true;
+          grid.scrollTop += grid.clientHeight * 0.8;
+          return false;
+        }, walkCard, { polling: 80 });
+        await el(walkCard).dblclick();
         await selected("Walk_F");
         await click("暂停");
         await setTime(0.42);
         const at = await page.getByLabel("时间轴").inputValue();
+        await el("#cb-assets").evaluate(grid => { grid.scrollTop = 0; });
         await el('.asset-card.cb-child[data-kind="Mesh"]').first().dblclick();
         await el("#motion-controls button").filter({ hasText: "完整模型" }).click();
         assert.equal(await page.getByLabel("时间轴").inputValue(), at);

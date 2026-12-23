@@ -19,39 +19,38 @@ class OfficeMobileTest(unittest.TestCase):
         shutil.copytree(mobile.PROJECT / "mobile", self.src / "mobile")
         (self.src / "project.toml").write_text('name = "office"\n', encoding="utf8")
         self.scene = Path("assets/scenes/main.scene.toml")
-        (self.src / self.scene).write_text("""
-[gameplay]
-initial_ui = "hud"
-[[entities]]
-[entities.light]
-kind = "directional"
-cast_shadow = true
-[[entities]]
-[entities.light]
-kind = "point"
-cast_shadow = true
-[[entities]]
-[entities.mesh_renderer]
-cast_shadow = true
-reflection_plane = [0.0, 1.0, 0.0, 0.0]
-[entities.mesh_renderer.lightmap]
-scale = 2.0
-[[entities]]
-[entities.mesh_renderer]
-cast_shadow = false
-""", encoding="utf8")
+        from ecs_scene import office_scene
+        shutil.copytree(mobile.PROJECT / "scripts", self.src / "scripts", dirs_exist_ok=True)
+        shutil.copytree(mobile.PROJECT / "assets/ui", self.src / "assets/ui")
+        mesh = dict(cast_shadow=True, reflection_plane=[0., 1., 0., 0.], lightmap=dict(scale=2.0))
+        nodes = [
+            dict(id=1, name="Office", camera=dict(is_main=True)),
+            dict(id=2, name="Sunlight", light=dict(kind="directional", cast_shadow=True)),
+            dict(id=3, name="Lamp", light=dict(kind="point", cast_shadow=True)),
+            dict(id=4, name="Caster", mesh_renderer=mesh),
+            dict(id=5, name="Desk", mesh_renderer=dict(cast_shadow=False)),
+        ]
+        document = office_scene(self.src, "e8784d57-17c9-5250-b7a8-fceb614b8e20", "Office", nodes)
+        (self.src / self.scene).write_text(document, encoding="utf8")
 
     def test_sun_casters_and_gameplay_survive_without_point_shadow_cubes(self):
         mobile.prepare(self.src, self.out)
         scene = tomllib.loads((self.out / self.scene).read_text(encoding="utf8"))
-        self.assertEqual(scene["gameplay"], {"initial_ui": "hud"})
-        sun, point, caster, other = scene["entities"]
-        self.assertTrue(sun["light"]["cast_shadow"])
-        self.assertFalse(point["light"]["cast_shadow"])
-        self.assertTrue(caster["mesh_renderer"]["cast_shadow"])
-        self.assertFalse(other["mesh_renderer"]["cast_shadow"])
-        self.assertNotIn("reflection_plane", caster["mesh_renderer"])
-        self.assertEqual(caster["mesh_renderer"]["lightmap"]["scale"], 2.0)
+        rows = [row["components"] for row in scene["entities"]]
+        self.assertEqual(scene["next_id"], 8)
+        self.assertEqual(rows[5]["falx.ui_document"]["asset"], "cb29f87f-778f-5db3-926b-d1d079a70741")
+        binding = rows[6]["falx.scripts"]["bindings"][0]
+        self.assertEqual(binding["script"], "887d3d2a-4347-5954-8e18-916bf9cce0c3")
+        self.assertEqual(binding["overrides"]["tour_ui"]["entity"], 6)
+        self.assertEqual(binding["overrides"]["camera"]["entity"], 1)
+        self.assertEqual(binding["overrides"]["move_speed"], 1.65)
+        sun, point, caster, other = rows[1:5]
+        self.assertTrue(sun["falx.light"]["cast_shadow"])
+        self.assertFalse(point["falx.light"]["cast_shadow"])
+        self.assertTrue(caster["falx.mesh_renderer"]["cast_shadow"])
+        self.assertFalse(other["falx.mesh_renderer"]["cast_shadow"])
+        self.assertNotIn("reflection_plane", caster["falx.mesh_renderer"])
+        self.assertEqual(caster["falx.mesh_renderer"]["lightmap"]["scale"], 2.0)
 
     def test_keep_material_inputs_and_limit_only_android_texture_size(self):
         path = Path("assets/materials/wood.material.toml")

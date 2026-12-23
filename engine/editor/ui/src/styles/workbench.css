@@ -320,7 +320,17 @@
   background: #0d1016;
   overflow: hidden;
 }
-.viewport-wrap { position: absolute; inset: 0; }
+.viewport-wrap { position: absolute; inset: 0; container: viewport / inline-size; }
+/* In small Play viewports, keep shortcuts and the profiler toggle clear of game controls. */
+@container viewport (max-width: 960px) {
+  #play-mode-banner:not([data-status="faulted"]) :is(strong, .pill-sep, .play-exit-hint) { display: none; }
+  .viewport-canvas:is([data-play-status="playing"], [data-play-status="paused"]) ~ .vp-hud-br:not(.expanded) {
+    right: 4px; bottom: 3px;
+    .vp-perf-card { min-width: 0; padding: 1px; }
+    .vp-perf-item, .vp-perf-sep { display: none; }
+    .vp-perf-toggle { margin: 0; }
+  }
+}
 .viewport-canvas { width: 100%; height: 100%; display: block; cursor: grab; }
 .viewport-canvas:active { cursor: grabbing; }
 .viewport-canvas[data-scene="true"] { cursor: default; outline: none; touch-action: none; }
@@ -842,6 +852,10 @@
 .prop-card-body { padding: 8px; display: flex; flex-direction: column; gap: 7px; }
 
 .field-grid { display: grid; grid-template-columns: 78px 1fr; align-items: center; gap: 6px; }
+.script-fields { grid-template-columns: minmax(78px, 36%) minmax(0, 1fr); }
+.script-fields .property-name { display: flex; align-items: center; gap: 3px; min-width: 0; }
+.script-fields .property-name .btn { flex: none; padding: 1px 4px; }
+.script-fields > select { width: 100%; min-width: 0; }
 .field-label { font-size: 11px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vec3-row { display: grid; grid-template-columns: 56px repeat(3, 1fr); gap: 4px; align-items: center; }
 .scrubber {

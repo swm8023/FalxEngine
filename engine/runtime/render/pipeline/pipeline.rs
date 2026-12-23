@@ -2851,6 +2851,7 @@ mod tests {
                     Some([0.0, 0.0, 200.0, 100.0]),
                 ),
             ],
+            atlas_id: 1,
             atlas_generation: 1,
             atlas_uploads: Vec::new(),
             atlas_full_pages: Vec::new(),

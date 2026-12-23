@@ -1,12 +1,11 @@
 use super::shader::ShaderLibrary;
-use super::uid::{AssetUid, ResourceKind};
 pub use super::ui_asset::{
-    BootManifest, FONT_MAGIC, FontAsset, SCRIPT_MAGIC, ScriptAsset,
-    UI_LAYOUT_MAGIC, UiAlignItems, UiBorderDef, UiDisplay, UiFlexDirection, UiFlexWrap,
-    UiImageDef, UiImageScaleMode, UiJustifyContent, UiLayoutAsset, UiNodeDef, UiOutlineDef,
-    UiOverflowAxis, UiPositionType, UiRectDef, UiStyleDef, UiTextAlign, UiTextDef, UiVal,
-    UiWidgetDef,
+    BootManifest, FONT_MAGIC, FontAsset, SCRIPT_MAGIC, ScriptAsset, UI_LAYOUT_MAGIC, UiAlignItems,
+    UiBorderDef, UiDisplay, UiFlexDirection, UiFlexWrap, UiImageDef, UiImageScaleMode,
+    UiJustifyContent, UiLayoutAsset, UiNodeDef, UiOutlineDef, UiOverflowAxis, UiPositionType,
+    UiRectDef, UiStyleDef, UiTextAlign, UiTextDef, UiVal, UiWidgetDef,
 };
+use super::uid::{AssetUid, ResourceKind};
 use crate::foundation::{
     CameraPose, Error, Result, Transform,
     binary::{Reader, Writer},
@@ -22,7 +21,7 @@ pub const IBL_MAGIC: &[u8; 8] = b"FLXIBL01";
 pub const MATERIAL_MAGIC: &[u8; 8] = b"FLXMAT01";
 pub const ANIMATION_MAGIC: &[u8; 8] = b"FLXANM01";
 pub const SCENE_V3_MAGIC: &[u8; 8] = b"FLXSCN03";
-const ECS_SCENE_VERSION:u32=8;
+const ECS_SCENE_VERSION: u32 = 8;
 pub const DEFAULT_RENDER_LAYER_MASK: u32 = 1;
 const MESH_LIGHTMAP_VERSION: u32 = 2;
 const MATERIAL_SURFACE_VERSION: u32 = 2;
@@ -299,7 +298,10 @@ impl MeshAsset {
             rig.order()?;
             let count = r.u32()? as usize;
             ensure(
-                count == 0 || (!vertices.is_empty() && count.is_multiple_of(vertices.len()) && count <= bytes.len() / 32),
+                count == 0
+                    || (!vertices.is_empty()
+                        && count.is_multiple_of(vertices.len())
+                        && count <= bytes.len() / 32),
                 "skin weights count mismatch",
             )?;
             let mut weights = Vec::with_capacity(count);
@@ -1547,10 +1549,15 @@ impl Lightmap {
             "invalid lightmap",
         )
     }
-
 }
-pub use crate::ecs::fields::{LightSpec as LightData, MeshRendererSpec as MeshRendererData, EnvironmentSpec as EnvironmentData, AnimatorSpec as AnimatorData};
-use crate::ecs::{document::{Record,Document},fields::{DisplayName,Pose,Visible,Hierarchy,CameraSpec}};
+pub use crate::ecs::fields::{
+    AnimatorSpec as AnimatorData, EnvironmentSpec as EnvironmentData, LightSpec as LightData,
+    MeshRendererSpec as MeshRendererData,
+};
+use crate::ecs::{
+    document::{Document, Record},
+    fields::{CameraSpec, DisplayName, Hierarchy, Pose, Visible},
+};
 impl Default for LightData {
     fn default() -> Self {
         Self {
@@ -1639,35 +1646,80 @@ pub struct RenderBundle {
     pub animator: Option<AnimatorData>,
 }
 
-impl RenderBundle{
- pub fn project(e:&Record)->Result<Self>{
-    let t=e.require::<Pose>()?;
-    Ok(Self{
-      id:e.id,name:e.require::<DisplayName>()?.value,parent:e.require::<Hierarchy>()?.parent,
-      transform:Transform{translation:t.translation,rotation:t.rotation,scale:t.scale},
-      visible:e.read::<Visible>()?.is_none_or(|v|v.value),
-      mesh_renderer:e.read()?,light:e.read()?,environment:e.read()?,animator:e.read()?,
-      camera:e.read::<CameraSpec>()?.map(|c| CameraData{
-         pose:CameraPose{eye:c.eye,look_at:c.look_at,near:c.near,far:c.far,fov_y:c.fov_y},is_main:c.is_main,exposure:c.exposure
-      })
-    })
- }
- pub fn record(self,order:u32)->Record{
-   let mut r=Record::new(self.id);
-   r.put(DisplayName{value:self.name});r.put(Hierarchy{parent:self.parent,order});
-   let t=self.transform;
-   r.put(Pose{translation:t.translation,rotation:t.rotation,scale:t.scale});
-   r.put(Visible{value:self.visible});
-   if let Some(v)=self.light{r.put(v);}
-   if let Some(v)=self.environment{r.put(v);}
-   if let Some(v)=self.mesh_renderer{r.put(v);}
-   if let Some(v)=self.animator{r.put(v);}
-   if let Some(c)=self.camera{r.put(CameraSpec{eye:c.pose.eye,look_at:c.pose.look_at,fov_y:c.pose.fov_y,near:c.pose.near,far:c.pose.far,is_main:c.is_main,exposure:c.exposure});}
-   r
- }
+impl RenderBundle {
+    pub fn project(e: &Record) -> Result<Self> {
+        let t = e.require::<Pose>()?;
+        Ok(Self {
+            id: e.id,
+            name: e.require::<DisplayName>()?.value,
+            parent: e.require::<Hierarchy>()?.parent,
+            transform: Transform {
+                translation: t.translation,
+                rotation: t.rotation,
+                scale: t.scale,
+            },
+            visible: e.read::<Visible>()?.is_none_or(|v| v.value),
+            mesh_renderer: e.read()?,
+            light: e.read()?,
+            environment: e.read()?,
+            animator: e.read()?,
+            camera: e.read::<CameraSpec>()?.map(|c| CameraData {
+                pose: CameraPose {
+                    eye: c.eye,
+                    look_at: c.look_at,
+                    near: c.near,
+                    far: c.far,
+                    fov_y: c.fov_y,
+                },
+                is_main: c.is_main,
+                exposure: c.exposure,
+            }),
+        })
+    }
+    pub fn record(self, order: u32) -> Record {
+        let mut r = Record::new(self.id);
+        r.put(DisplayName { value: self.name });
+        r.put(Hierarchy {
+            parent: self.parent,
+            order,
+        });
+        let t = self.transform;
+        r.put(Pose {
+            translation: t.translation,
+            rotation: t.rotation,
+            scale: t.scale,
+        });
+        r.put(Visible {
+            value: self.visible,
+        });
+        if let Some(v) = self.light {
+            r.put(v);
+        }
+        if let Some(v) = self.environment {
+            r.put(v);
+        }
+        if let Some(v) = self.mesh_renderer {
+            r.put(v);
+        }
+        if let Some(v) = self.animator {
+            r.put(v);
+        }
+        if let Some(c) = self.camera {
+            r.put(CameraSpec {
+                eye: c.pose.eye,
+                look_at: c.pose.look_at,
+                fov_y: c.pose.fov_y,
+                near: c.pose.near,
+                far: c.pose.far,
+                is_main: c.is_main,
+                exposure: c.exposure,
+            });
+        }
+        r
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Default,Serialize,Deserialize)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SceneAsset {
     pub lighting_path: LightingPath,
@@ -1683,12 +1735,22 @@ impl SceneAsset {
             self.entities.len() <= MAX_SCENE_ENTITIES,
             "too many scene entities",
         )?;
-        let mut doc=Document::new("scene",AssetUid::deterministic("falx","validate"),self.name.clone());
-        doc.entities=self.entities.clone();
-        doc.next_id=self.entities.iter().map(|e|e.id).max().unwrap_or(0).saturating_add(1);
+        let mut doc = Document::new(
+            "scene",
+            AssetUid::deterministic("falx", "validate"),
+            self.name.clone(),
+        );
+        doc.entities = self.entities.clone();
+        doc.next_id = self
+            .entities
+            .iter()
+            .map(|e| e.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         doc.normalize()?;
         for row in &self.entities {
-            let e=RenderBundle::project(row)?;
+            let e = RenderBundle::project(row)?;
             ensure(e.transform.valid(), "invalid entity transform")?;
             if let Some(cam) = &e.camera {
                 ensure(cam.pose.valid(), "invalid camera pose")?;
@@ -1728,22 +1790,36 @@ impl SceneAsset {
         }
         Ok(())
     }
-    pub fn dependencies(&self)->Vec<AssetUid>{
-      self.entities.iter().flat_map(Record::dependencies).collect::<BTreeSet<_>>().into_iter().collect()
+    pub fn dependencies(&self) -> Vec<AssetUid> {
+        self.entities
+            .iter()
+            .flat_map(Record::dependencies)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
-    pub fn encode(&self)->Result<Vec<u8>>{
+    pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let data=serde_json::to_vec(self).map_err(|e|Error(e.to_string()))?;
-        let mut w=Writer::default();w.bytes(SCENE_V3_MAGIC);w.u32(ECS_SCENE_VERSION);w.u32(data.len() as u32);w.bytes(&data);Ok(w.0)
+        let data = serde_json::to_vec(self).map_err(|e| Error(e.to_string()))?;
+        let mut w = Writer::default();
+        w.bytes(SCENE_V3_MAGIC);
+        w.u32(ECS_SCENE_VERSION);
+        w.u32(data.len() as u32);
+        w.bytes(&data);
+        Ok(w.0)
     }
-    pub fn decode(bytes:&[u8])->Result<Self>{
-        let mut r=Reader::new(bytes);
-        ensure(r.bytes(8)?==SCENE_V3_MAGIC && r.u32()?==ECS_SCENE_VERSION,"unsupported ECS scene format")?;
-        let size=r.u32()? as usize;
-        let data=r.bytes(size)?;
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes);
+        ensure(
+            r.bytes(8)? == SCENE_V3_MAGIC && r.u32()? == ECS_SCENE_VERSION,
+            "unsupported ECS scene format",
+        )?;
+        let size = r.u32()? as usize;
+        let data = r.bytes(size)?;
         r.done()?;
-        let scene:Self=serde_json::from_slice(data).map_err(|e|Error(e.to_string()))?;
-        scene.validate()?; Ok(scene)
+        let scene: Self = serde_json::from_slice(data).map_err(|e| Error(e.to_string()))?;
+        scene.validate()?;
+        Ok(scene)
     }
 }
 
@@ -1771,10 +1847,7 @@ pub fn decompress_fcook_if_zstd(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8
             .min(MAX_ZSTD_PREALLOC);
         (&bytes[16..], expected)
     } else if is_zstd_frame(bytes) {
-        (
-            bytes,
-            bytes.len().saturating_mul(2).min(MAX_ZSTD_PREALLOC),
-        )
+        (bytes, bytes.len().saturating_mul(2).min(MAX_ZSTD_PREALLOC))
     } else {
         return Ok(std::borrow::Cow::Borrowed(bytes));
     };
@@ -1979,7 +2052,7 @@ mod tests {
         // FLXSCN03, version 1, empty name, no entities.
         let legacy = b"FLXSCN03\x01\0\0\0\0\0\0\0\0\0\0\0";
         assert!(SceneAsset::decode(legacy).is_err());
-        let mut scene=SceneAsset::default();
+        let mut scene = SceneAsset::default();
         assert!(!scene.post_process.enabled());
         // Even a disabled effect's parameters must round-trip.
         scene.post_process.bloom_intensity = 1.35;
@@ -2007,18 +2080,21 @@ mod tests {
             lighting_path: LightingPath::Deferred,
             post_process: Default::default(),
             name: "SwitchScene".into(),
-            entities: vec![RenderBundle {
-                id: 1,
-                parent: None,
-                name: "Rig".into(),
-                transform: Transform::default(),
-                visible: true,
-                mesh_renderer: None,
-                light: Some(LightData::default()),
-                camera: Some(CameraData::default()),
-                environment: Some(EnvironmentData::default()),
-                animator: None,
-            }.record(0)],
+            entities: vec![
+                RenderBundle {
+                    id: 1,
+                    parent: None,
+                    name: "Rig".into(),
+                    transform: Transform::default(),
+                    visible: true,
+                    mesh_renderer: None,
+                    light: Some(LightData::default()),
+                    camera: Some(CameraData::default()),
+                    environment: Some(EnvironmentData::default()),
+                    animator: None,
+                }
+                .record(0),
+            ],
         };
         let default_bytes = scene.encode().unwrap();
         assert_eq!(&default_bytes[8..12], &ECS_SCENE_VERSION.to_le_bytes());
@@ -2131,28 +2207,31 @@ mod tests {
                 local_exposure: true,
                 ..Default::default()
             },
-            entities: vec![RenderBundle {
-                id: 1,
-                parent: None,
-                name: "Desk".into(),
-                transform: Default::default(),
-                visible: true,
-                mesh_renderer: Some(renderer),
-                camera: None,
-                animator: None,
-                light: Some(LightData {
-                    source_radius: 0.015,
-                    ..Default::default()
-                }),
-                environment: Some(EnvironmentData {
-                    probe: Some(ReflectionProbe {
-                        min: [-2.; 3],
-                        max: [2.; 3],
-                        position: [0., 1., 0.5],
+            entities: vec![
+                RenderBundle {
+                    id: 1,
+                    parent: None,
+                    name: "Desk".into(),
+                    transform: Default::default(),
+                    visible: true,
+                    mesh_renderer: Some(renderer),
+                    camera: None,
+                    animator: None,
+                    light: Some(LightData {
+                        source_radius: 0.015,
+                        ..Default::default()
                     }),
-                    ..Default::default()
-                }),
-            }.record(1)],
+                    environment: Some(EnvironmentData {
+                        probe: Some(ReflectionProbe {
+                            min: [-2.; 3],
+                            max: [2.; 3],
+                            position: [0., 1., 0.5],
+                        }),
+                        ..Default::default()
+                    }),
+                }
+                .record(1),
+            ],
         };
         let verify = |scene: &SceneAsset, version: u32| {
             let payload = scene.encode().unwrap();
@@ -2160,21 +2239,34 @@ mod tests {
             assert_eq!(SceneAsset::decode(&payload).unwrap(), *scene);
             assert!(scene.dependencies().contains(&tex));
         };
-        verify(&scene,ECS_SCENE_VERSION);
-        let row=&mut scene.entities[0];
-        row.components.get_mut("falx.mesh_renderer").unwrap()["reflection_plane"]=serde_json::json!([0.,1.,0.,-0.78]);
-        row.put(LightData{kind:LightKind::Rect,rect_size:[1.8,2.9],baked_diffuse:0.75,flicker:0.04,..Default::default()});
-        verify(&scene,ECS_SCENE_VERSION);
-        let mut invalid=scene.encode().unwrap();
+        verify(&scene, ECS_SCENE_VERSION);
+        let row = &mut scene.entities[0];
+        row.components.get_mut("falx.mesh_renderer").unwrap()["reflection_plane"] =
+            serde_json::json!([0., 1., 0., -0.78]);
+        row.put(LightData {
+            kind: LightKind::Rect,
+            rect_size: [1.8, 2.9],
+            baked_diffuse: 0.75,
+            flicker: 0.04,
+            ..Default::default()
+        });
+        verify(&scene, ECS_SCENE_VERSION);
+        let mut invalid = scene.encode().unwrap();
         invalid[8..12].copy_from_slice(&7u32.to_le_bytes());
         assert!(SceneAsset::decode(&invalid).is_err());
-        for plane in [[0.,2.,0.,0.],[0.;4],[0.,1.,0.,f32::NAN]]{
-            scene.entities[0].components.get_mut("falx.mesh_renderer").unwrap()["reflection_plane"]=serde_json::json!(plane);
+        for plane in [[0., 2., 0., 0.], [0.; 4], [0., 1., 0., f32::NAN]] {
+            scene.entities[0]
+                .components
+                .get_mut("falx.mesh_renderer")
+                .unwrap()["reflection_plane"] = serde_json::json!(plane);
             assert!(scene.encode().is_err());
         }
-        let mr=scene.entities[0].components.get_mut("falx.mesh_renderer").unwrap();
+        let mr = scene.entities[0]
+            .components
+            .get_mut("falx.mesh_renderer")
+            .unwrap();
         mr.as_object_mut().unwrap().remove("reflection_plane");
-        mr["lightmap"]["uv_transform"][2]=serde_json::json!(0.9);
+        mr["lightmap"]["uv_transform"][2] = serde_json::json!(0.9);
         assert!(scene.encode().is_err());
     }
 
@@ -2347,7 +2439,8 @@ mod tests {
                         playing: true,
                         looping: true,
                     }),
-                }.record(2),
+                }
+                .record(2),
                 RenderBundle {
                     id: 2,
                     parent: Some(1),
@@ -2370,7 +2463,8 @@ mod tests {
                     camera: None,
                     environment: None,
                     animator: None,
-                }.record(3),
+                }
+                .record(3),
             ],
         };
         assert_eq!(SceneAsset::decode(&scene.encode().unwrap()).unwrap(), scene);

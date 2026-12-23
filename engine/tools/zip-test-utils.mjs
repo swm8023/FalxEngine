@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
+// Slow release builds can require extra time on shared workstations. Keep UI and GPU deadlines fixed.
+export const buildExtraMs = Number(process.env.FALX_TEST_BUILD_EXTRA_MS || 0);
+
 const webServerBinary = process.platform === "win32" ? "FalxWebServer.exe" : "falx-web-server";
 const requiredFiles = {
   web: [
@@ -100,6 +103,10 @@ export function validateExport(bytes, target, cloud = false) {
     assert.ok(!("entry_scene" in ticket));
     return entries;
   }
+  const boot = JSON.parse(new TextDecoder().decode(entries.get("boot.json")));
+  assert.equal(boot.version, 2, "expected component-based launch manifest");
+  assert.equal(boot.platform, target);
+  assert.ok(!("default_game_mode" in boot || "default_ui" in boot), "bindings belong to entities");
   const pakList = JSON.parse(new TextDecoder().decode(entries.get("paks.json")));
   assert.ok(Array.isArray(pakList) && pakList.length >= 1, "paks.json must list at least one .fpak");
   const expectedTargetId = { web: 1, dx12: 2, vulkan: 4 }[target];

@@ -32,6 +32,7 @@ pub enum UiVal {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiRectDef {
     #[serde(default = "default_zero_val")]
     pub left: UiVal,
@@ -148,6 +149,7 @@ pub enum UiTextAlign {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum UiImageScaleMode {
     #[default]
     Stretch,
@@ -160,6 +162,7 @@ pub enum UiImageScaleMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiStyleDef {
     #[serde(default)]
     pub display: UiDisplay,
@@ -271,6 +274,7 @@ impl Default for UiStyleDef {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiBorderDef {
     #[serde(default)]
     pub width: [f32; 4], // [left, right, top, bottom]
@@ -281,6 +285,7 @@ pub struct UiBorderDef {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiOutlineDef {
     #[serde(default)]
     pub width: f32,
@@ -291,6 +296,7 @@ pub struct UiOutlineDef {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiImageDef {
     pub texture: AssetUid,
     #[serde(default = "default_white")]
@@ -300,6 +306,7 @@ pub struct UiImageDef {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiTextDef {
     #[serde(default)]
     pub content: String,
@@ -319,6 +326,7 @@ pub struct UiTextDef {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum UiWidgetDef {
     Button {
         #[serde(default)]
@@ -516,47 +524,103 @@ pub struct UiLayoutAsset {
     pub nodes: Vec<Record>,
 }
 
-use crate::ecs::{document::{Record,Document},fields::*};
+use crate::ecs::{
+    document::{Document, Record},
+    fields::*,
+};
 impl UiLayoutAsset {
     /// Helper for in-memory widget templates. The wire representation is a component map.
-    pub fn records(nodes:Vec<UiNodeDef>)->Vec<Record>{
-        let ids:std::collections::HashMap<_,_>=nodes.iter().enumerate().map(|(i,n)|(n.id.clone(),i as u32+1)).collect();
-        nodes.into_iter().enumerate().map(|(i,n)|{
-          let mut e=Record::new(i as u32+1);
-          e.put(DisplayName{value:n.id});e.put(Hierarchy{parent:n.parent.map(|p|ids.get(&p).copied().unwrap_or(0)),order:i as u32});
-          e.put(Layout{value:n.style});e.put(Visible{value:n.visible});e.put(Stacking{z_index:n.z_index,global_z_index:n.global_z_index});
-          if let Some(value)=n.text{e.put(Text{value});}
-if let Some(value)=n.image{e.put(Image{value});}
-if let Some(value)=n.border{e.put(Border{value});}
-if let Some(value)=n.outline{e.put(Outline{value});}
-if let Some(value)=n.background{e.put(Background{value});}
-if let Some(value)=n.widget{e.put(Widget{value});}
-          e
-        }).collect()
+    pub fn records(nodes: Vec<UiNodeDef>) -> Vec<Record> {
+        let ids: std::collections::HashMap<_, _> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id.clone(), i as u32 + 1))
+            .collect();
+        nodes
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let mut e = Record::new(i as u32 + 1);
+                e.put(DisplayName { value: n.id });
+                e.put(Hierarchy {
+                    parent: n.parent.map(|p| ids.get(&p).copied().unwrap_or(0)),
+                    order: i as u32,
+                });
+                e.put(Layout { value: n.style });
+                e.put(Visible { value: n.visible });
+                e.put(Stacking {
+                    z_index: n.z_index,
+                    global_z_index: n.global_z_index,
+                });
+                if let Some(value) = n.text {
+                    e.put(Text { value });
+                }
+                if let Some(value) = n.image {
+                    e.put(Image { value });
+                }
+                if let Some(value) = n.border {
+                    e.put(Border { value });
+                }
+                if let Some(value) = n.outline {
+                    e.put(Outline { value });
+                }
+                if let Some(value) = n.background {
+                    e.put(Background { value });
+                }
+                if let Some(value) = n.widget {
+                    e.put(Widget { value });
+                }
+                e
+            })
+            .collect()
     }
-    pub fn projected_nodes(&self)->Result<Vec<UiNodeDef>>{
-       let ids:std::collections::BTreeMap<_,_>=self.nodes.iter().map(|e|Ok((e.id,e.require::<DisplayName>()?.value))).collect::<Result<_>>()?;
-       self.nodes.iter().map(|e|{
-          let z=e.read::<Stacking>()?.unwrap_or(Stacking{z_index:0,global_z_index:None});
-          Ok(UiNodeDef{id:ids[&e.id].clone(),parent:e.require::<Hierarchy>()?.parent.map(|id|ids.get(&id).cloned().unwrap_or_default()),
-          style:e.require::<Layout>()?.value,visible:e.read::<Visible>()?.is_none_or(|v|v.value),z_index:z.z_index,global_z_index:z.global_z_index,
-          text:e.read::<Text>()?.map(|v|v.value),
-image:e.read::<Image>()?.map(|v|v.value),
-border:e.read::<Border>()?.map(|v|v.value),
-outline:e.read::<Outline>()?.map(|v|v.value),
-background:e.read::<Background>()?.map(|v|v.value),
-widget:e.read::<Widget>()?.map(|v|v.value),
-          })
-       }).collect()
+    pub fn projected_nodes(&self) -> Result<Vec<UiNodeDef>> {
+        let ids: std::collections::BTreeMap<_, _> = self
+            .nodes
+            .iter()
+            .map(|e| Ok((e.id, e.require::<DisplayName>()?.value)))
+            .collect::<Result<_>>()?;
+        self.nodes
+            .iter()
+            .map(|e| {
+                let z = e.read::<Stacking>()?.unwrap_or(Stacking {
+                    z_index: 0,
+                    global_z_index: None,
+                });
+                Ok(UiNodeDef {
+                    id: ids[&e.id].clone(),
+                    parent: e
+                        .require::<Hierarchy>()?
+                        .parent
+                        .map(|id| ids.get(&id).cloned().unwrap_or_default()),
+                    style: e.require::<Layout>()?.value,
+                    visible: e.read::<Visible>()?.is_none_or(|v| v.value),
+                    z_index: z.z_index,
+                    global_z_index: z.global_z_index,
+                    text: e.read::<Text>()?.map(|v| v.value),
+                    image: e.read::<Image>()?.map(|v| v.value),
+                    border: e.read::<Border>()?.map(|v| v.value),
+                    outline: e.read::<Outline>()?.map(|v| v.value),
+                    background: e.read::<Background>()?.map(|v| v.value),
+                    widget: e.read::<Widget>()?.map(|v| v.value),
+                })
+            })
+            .collect()
     }
     pub fn validate(&self) -> Result<()> {
         ensure(
             self.nodes.len() <= MAX_UI_NODES,
             "UI layout exceeds maximum node limit",
         )?;
-        let mut d=Document::new("ui",AssetUid::deterministic("validate","ui"),self.name.clone());
-        d.next_id=u32::MAX;d.entities=self.nodes.clone();d.normalize()?;
-        let nodes=self.projected_nodes()?;
+        let mut d = Document::new(
+            "ui",
+            AssetUid::deterministic("validate", "ui"),
+            self.name.clone(),
+        );
+        d.next_id = u32::MAX;
+        d.entities = self.nodes.clone();
+        d.normalize()?;
+        let nodes = self.projected_nodes()?;
         let mut ids = BTreeSet::new();
         for node in &nodes {
             ensure(!node.id.trim().is_empty(), "UI node id cannot be empty")?;
@@ -578,20 +642,46 @@ widget:e.read::<Widget>()?.map(|v|v.value),
             if let Some(parent) = &node.parent {
                 ensure(
                     parent != &node.id && ids.contains(parent.as_str()),
-                    &format!("UI node '{}' references invalid parent '{}'", node.id, parent),
+                    &format!(
+                        "UI node '{}' references invalid parent '{}'",
+                        node.id, parent
+                    ),
                 )?;
             }
         }
         Ok(())
     }
 
-    pub fn dependencies(&self)->Vec<AssetUid>{self.nodes.iter().flat_map(Record::dependencies).chain(self.default_font).collect::<BTreeSet<_>>().into_iter().collect()}
-    pub fn font_dependencies(&self)->Vec<AssetUid>{self.nodes.iter().filter_map(|n|n.read::<Text>().ok()??.value.font).chain(self.default_font).collect::<BTreeSet<_>>().into_iter().collect()}
-    pub fn texture_dependencies(&self)->Vec<AssetUid>{self.nodes.iter().filter_map(|n|Some(n.read::<Image>().ok()??.value.texture)).collect::<BTreeSet<_>>().into_iter().collect()}
+    pub fn dependencies(&self) -> Vec<AssetUid> {
+        self.nodes
+            .iter()
+            .flat_map(Record::dependencies)
+            .chain(self.default_font)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+    pub fn font_dependencies(&self) -> Vec<AssetUid> {
+        self.nodes
+            .iter()
+            .filter_map(|n| n.read::<Text>().ok()??.value.font)
+            .chain(self.default_font)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+    pub fn texture_dependencies(&self) -> Vec<AssetUid> {
+        self.nodes
+            .iter()
+            .filter_map(|n| Some(n.read::<Image>().ok()??.value.texture))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let json = serde_json::to_vec(self)
-            .map_err(|e| Error(format!("encode ui layout asset: {e}")))?;
+        let json =
+            serde_json::to_vec(self).map_err(|e| Error(format!("encode ui layout asset: {e}")))?;
         let mut w = Writer::default();
         w.bytes(UI_LAYOUT_MAGIC);
         w.u32(UI_ASSET_FORMAT_VERSION);
@@ -734,7 +824,6 @@ pub struct CloudManifest {
 pub struct BootManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<CloudManifest>,
-    #[serde(default = "default_boot_version")]
     pub version: u32,
     #[serde(default = "default_platform")]
     pub platform: String,
@@ -755,10 +844,6 @@ pub struct BootManifest {
     pub paks: Vec<String>,
 }
 
-fn default_boot_version() -> u32 {
-    BOOT_MANIFEST_VERSION
-}
-
 fn default_platform() -> String {
     "web".to_owned()
 }
@@ -769,23 +854,28 @@ fn default_shaders() -> String {
 
 impl BootManifest {
     pub fn parse_json(bytes: &[u8]) -> Result<Self> {
-        let manifest: Self = serde_json::from_slice(bytes)
-            .map_err(|e| Error(format!("invalid boot.json: {e}")))?;
+        let manifest: Self =
+            serde_json::from_slice(bytes).map_err(|e| Error(format!("invalid boot.json: {e}")))?;
         ensure(
             !manifest.entry_scene.is_nil(),
             "boot.json entry_scene cannot be nil",
         )?;
-        ensure(manifest.version==BOOT_MANIFEST_VERSION,"unsupported boot.json version")?;
+        ensure(
+            manifest.version == BOOT_MANIFEST_VERSION,
+            "unsupported boot.json version",
+        )?;
         if let Some(cloud) = &manifest.cloud {
-            ensure(manifest.paks.is_empty(), "cloud boot cannot mount local paks")?;
+            ensure(
+                manifest.paks.is_empty(),
+                "cloud boot cannot mount local paks",
+            )?;
             cloud.post_process.validate()?;
         }
         Ok(manifest)
     }
 
     pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec_pretty(self)
-            .map_err(|e| Error(format!("serialize boot.json: {e}")))
+        serde_json::to_vec_pretty(self).map_err(|e| Error(format!("serialize boot.json: {e}")))
     }
 
     pub fn resolve_scene(&self, target: &str) -> Option<AssetUid> {
@@ -889,7 +979,14 @@ mod tests {
                 },
             ]),
         };
-        assert_eq!(ui.dependencies(), vec![font_uid, tex_uid].into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+        assert_eq!(
+            ui.dependencies(),
+            vec![font_uid, tex_uid]
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
         let decoded_ui = UiLayoutAsset::decode(&ui.encode().unwrap()).unwrap();
         assert_eq!(decoded_ui, ui);
 
@@ -897,7 +994,10 @@ mod tests {
             name: "main_mode".into(),
             source: "fn on_start(ctx) { ctx.log(\"hi\"); }".into(),
         };
-        assert_eq!(ScriptAsset::decode(&script.encode().unwrap()).unwrap(), script);
+        assert_eq!(
+            ScriptAsset::decode(&script.encode().unwrap()).unwrap(),
+            script
+        );
 
         let font = FontAsset {
             name: "sans".into(),
@@ -924,6 +1024,11 @@ mod tests {
             paks: vec!["shared.fpak".into(), "game.fpak".into()],
         };
         let decoded_boot = BootManifest::parse_json(&boot.to_json_bytes().unwrap()).unwrap();
+        let mut old = serde_json::to_value(&boot).unwrap();
+        old["version"] = 1.into();
+        assert!(BootManifest::parse_json(&serde_json::to_vec(&old).unwrap()).is_err());
+        old.as_object_mut().unwrap().remove("version");
+        assert!(BootManifest::parse_json(&serde_json::to_vec(&old).unwrap()).is_err());
         assert_eq!(decoded_boot, boot);
         assert_eq!(decoded_boot.resolve_scene("arena"), Some(s2));
         assert_eq!(decoded_boot.resolve_scene("/assets/scenes/title"), Some(s1));

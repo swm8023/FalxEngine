@@ -27,7 +27,7 @@ struct InputApi;
 #[derive(Clone, Copy, Debug)]
 struct GameApi;
 
-/// Rhai-backed `GameplayHost` compiling one `.rhai` `GameMode` script into a sandboxed `Engine`.
+/// Rhai-backed `GameplayHost` compiling one `.rhai` entity script into a sandboxed `Engine`.
 pub struct Script {
     name: String,
     engine: Engine,
@@ -183,6 +183,10 @@ fn build_sandboxed_engine(max_operations: u64) -> Engine {
 
     // Top-level ctx sub-API getters + convenience log()
     engine
+        .register_get("entity", |_: &mut ScriptCtx| call("context_entity", &[]))
+        .register_get("properties", |_: &mut ScriptCtx| {
+            call("context_properties", &[])
+        })
         .register_get("world", |_: &mut ScriptCtx| WorldApi)
         .register_get("ui", |_: &mut ScriptCtx| UiApi)
         .register_get("input", |_: &mut ScriptCtx| InputApi)

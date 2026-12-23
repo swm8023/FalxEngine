@@ -407,8 +407,7 @@ pub fn process_ui_interaction(world: &mut EcsWorld, dt: f32) -> Vec<UiEvent> {
     // 7. Keyboard handling: focused TextInput first, then topmost open Modal Esc close.
     if let Some(ti_entity) = focus.focused_text_input {
         keyboard_captured = true;
-        let shift =
-            input.is_key_down(KeyCode::ShiftLeft) || input.is_key_down(KeyCode::ShiftRight);
+        let shift = input.is_key_down(KeyCode::ShiftLeft) || input.is_key_down(KeyCode::ShiftRight);
         let ctrl =
             input.is_key_down(KeyCode::ControlLeft) || input.is_key_down(KeyCode::ControlRight);
 
@@ -709,10 +708,10 @@ fn select_radio_option(
     value: &str,
 ) -> Option<(Entity, String, usize, bool)> {
     // 1. Resolve RadioGroup entity by `UiId(group_name)` first, else walk ancestors.
-    let page=world.get::<super::UiInstance>(button_entity).map(|i|i.0);
+    let page = world.get::<super::UiInstance>(button_entity).map(|i| i.0);
     let mut group_entity = world
         .get_resource::<UiIdIndex>()
-        .and_then(|idx| idx.lookup(page,group_name))
+        .and_then(|idx| idx.lookup(page, group_name))
         .filter(|&e| world.get::<UiRadioGroup>(e).is_some());
 
     if group_entity.is_none() {
@@ -730,9 +729,9 @@ fn select_radio_option(
     // Compute deterministic index of this option among all buttons in the same group.
     let mut group_values: Vec<String> = Vec::new();
     {
-        let mut q = world.query::<(&UiRadioButton,Option<&super::UiInstance>)>();
-        for (rb,inst) in q.iter(world) {
-            if inst.map(|i|i.0)==page && rb.group == group_name {
+        let mut q = world.query::<(&UiRadioButton, Option<&super::UiInstance>)>();
+        for (rb, inst) in q.iter(world) {
+            if inst.map(|i| i.0) == page && rb.group == group_name {
                 group_values.push(rb.value.clone());
             }
         }
@@ -1126,7 +1125,9 @@ mod tests {
                 y: cby,
             }],
         );
-        assert!(matches!(evs.as_slice(), [UiEvent::Toggled { id, checked: true, .. }] if id == "cb"));
+        assert!(
+            matches!(evs.as_slice(), [UiEvent::Toggled { id, checked: true, .. }] if id == "cb")
+        );
 
         let (tgx, tgy) = center_of(&world, "tg");
         run_frame(
@@ -1145,7 +1146,9 @@ mod tests {
                 y: tgy,
             }],
         );
-        assert!(matches!(evs.as_slice(), [UiEvent::Toggled { id, checked: true, .. }] if id == "tg"));
+        assert!(
+            matches!(evs.as_slice(), [UiEvent::Toggled { id, checked: true, .. }] if id == "tg")
+        );
 
         // RadioGroup mutual exclusion.
         let (r2x, r2y) = center_of(&world, "r_hard");
@@ -1191,10 +1194,7 @@ mod tests {
         );
         assert!(world.resource::<InputState>().keyboard_captured_by_ui);
 
-        let evs = run_frame(
-            &mut world,
-            &[InputEvent::TextInput { text: "!!".into() }],
-        );
+        let evs = run_frame(&mut world, &[InputEvent::TextInput { text: "!!".into() }]);
         assert!(matches!(evs.as_slice(), [UiEvent::TextChanged { text, .. }] if text == "Hi!!"));
 
         // Shift+ArrowLeft selects final '!', then Backspace removes it, Enter submits.
@@ -1237,7 +1237,12 @@ mod tests {
         assert!(!world.get::<UiTextInput>(ti_e).unwrap().focused);
 
         // Next idle frame releases keyboard capture.
-        run_frame(&mut world, &[InputEvent::KeyUp { key: KeyCode::Escape }]);
+        run_frame(
+            &mut world,
+            &[InputEvent::KeyUp {
+                key: KeyCode::Escape,
+            }],
+        );
         assert!(!world.resource::<InputState>().keyboard_captured_by_ui);
 
         // Dropdown open -> select 3rd option ("High") -> auto-close.
@@ -1359,7 +1364,13 @@ mod tests {
         let layout = UiLayoutAsset {
             name: "ScrollModal".into(),
             default_font: None,
-            nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![root, scroll, top_btn, clipped_btn, modal]),
+            nodes: crate::fileloader::cooked::UiLayoutAsset::records(vec![
+                root,
+                scroll,
+                top_btn,
+                clipped_btn,
+                modal,
+            ]),
         };
         mount_ui_layout(&mut world, page, &layout).unwrap();
         run_frame(&mut world, &[]);

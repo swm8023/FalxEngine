@@ -83,6 +83,28 @@ test("signed release is lazy, persists offline and pins an open map to its initi
   const root = resolve(await mkdtemp("build/verification/cloud-"));
   const project = resolve(root, "demo");
   await cp("examples/gameplay-ui-demo", project, { recursive: true, filter: path => !path.endsWith(".falx") });
+  // Only one of these layouts is needed by the player, through a script default.
+  const popup = "a1000002-0000-4000-8000-000000000003";
+  const tools = "a1000002-0000-4000-8000-000000000004";
+  for (const [name, uid] of [["popup", popup], ["tools", tools]]) {
+    await writeFile(resolve(project, "assets/ui/" + name + ".ui.toml"),
+      `format = "falx.ecs"\nversion = 1\nkind = "ui"\nuid = "${uid}"\nname = "${name}"\nnext_id = 1\nentities = []\n`);
+  }
+  const titleScene = resolve(project, "assets/scenes/title.scene.toml");
+  await writeFile(titleScene, (await readFile(titleScene, "utf8")).replace("next_id = 8", "next_id = 9") + `
+[[entities]]
+id = 8
+[entities.components]
+"falx.name" = { version = 1, value = "Tools" }
+"falx.hierarchy" = { version = 1, order = 7 }
+"falx.transform" = { version = 1 }
+"falx.editor_only" = { version = 1 }
+"falx.ui_document" = { version = 1, asset = "${tools}" }
+`);
+  const titleScript = resolve(project, "scripts/title_mode.rhai");
+  await writeFile(titleScript, `// @property popup asset = {"asset":"${popup}"}\n` +
+    (await readFile(titleScript, "utf8")).replace("fn on_start(ctx) {",
+      'fn on_start(ctx) {\n    ctx.log(ctx.properties.popup);'));
   const dir = resolve(project, ".falx/deploy");
   const player = resolve(root, "player");
   const zip = resolve(root, "web.zip");
@@ -119,6 +141,10 @@ test("signed release is lazy, persists offline and pins an open map to its initi
   const initial = await signed(upstream);
   assert.deepEqual(await signed(editor), initial);
   const first = JSON.parse(initial.subarray(64));
+  assert.equal(first.boot.version, 2);
+  assert.equal(first.boot.ui_layouts["/assets/ui/popup"], popup);
+  assert.ok(first.assets[popup]);
+  assert.ok(!first.assets[tools] && !first.boot.ui_layouts["/assets/ui/tools"]);
   assert.equal((await fetch(upstream + "/api/project/bootstrap")).status, 404);
   assert.equal((await fetch(upstream + "/api/shaders/compile", { method: "POST" })).status, 405);
   const host = resolve(player, exe ? "FalxWebServer.exe" : "falx-web-server");
@@ -127,6 +153,7 @@ test("signed release is lazy, persists offline and pins an open map to its initi
   t.after(() => browser.close());
 
   const old = await title(browser, base);
+  assert.ok((await old.evaluate(() => window.__falxEngine.playState().logs)).includes(popup));
   assert.ok(requests.includes(object(first.shaders)) && requests.includes(object(first.gameplay)));
   assert.ok(!requests.includes(object(first.assets[arenaScript])));
   const script = resolve(project, "scripts/arena_mode.rhai");

@@ -64,7 +64,7 @@ pub struct EditorOnly {}
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(key = "falx.ui_document", addable)]
 pub struct UiDocument {
-    #[falx(kind = "asset:UiLayout")]
+    #[falx(kind = "asset:UiLayout", label = "UI 资源")]
     pub asset: AssetUid,
 }
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -122,7 +122,7 @@ pub struct Stacking {
 pub struct MeshRendererSpec {
     #[falx(kind = "asset:Mesh")]
     pub mesh: AssetUid,
-    #[serde(default)]
+    #[serde(default, with = "material_slots")]
     #[falx(kind = "asset:Material")]
     pub materials: Vec<Option<AssetUid>>,
     #[serde(default = "default_true")]
@@ -142,6 +142,34 @@ pub struct MeshRendererSpec {
     pub render_layer_mask: u32,
 }
 
+// Empty slots still occupy an index. TOML has no null literal, and an empty
+// string is never a valid asset UID.
+mod material_slots {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        slots: &[Option<AssetUid>],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            slots
+                .iter()
+                .map(|id| id.map(|uid| uid.to_canonical()).unwrap_or_default()),
+        )
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Option<AssetUid>>, D::Error> {
+        Vec::<Option<String>>::deserialize(deserializer)?
+            .into_iter()
+            .map(|s| {
+                s.filter(|id| !id.is_empty())
+                    .map(|id| AssetUid::parse(&id).map_err(serde::de::Error::custom))
+                    .transpose()
+            })
+            .collect()
+    }
+}
+
 fn default_render_layer_mask() -> u32 {
     crate::fileloader::cooked::DEFAULT_RENDER_LAYER_MASK
 }
@@ -154,6 +182,7 @@ fn is_default_render_layer_mask(mask: &u32) -> bool {
 #[falx(key = "falx.light", addable)]
 pub struct LightSpec {
     pub kind: LightKind,
+    #[falx(label = "颜色", color)]
     #[serde(default = "default_light_color")]
     pub color: [f32; 3],
     #[serde(default = "default_light_intensity")]

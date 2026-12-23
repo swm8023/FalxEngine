@@ -47,7 +47,10 @@ fn start() -> Application {
             source: include_str!("../../../../examples/college-office/scripts/roam.rhai").into(),
         }),
     );
-    let scene = SceneToml::parse("office.scene.toml",format!(r#"
+    let scene = SceneToml::parse(
+        "office.scene.toml",
+        format!(
+            r#"
         format = "falx.ecs"
         version = 1
         kind = "scene"
@@ -82,7 +85,14 @@ fn start() -> Application {
         [entities.components."falx.scripts".bindings.overrides]
         camera={{entity=1,component="falx.camera"}}
         tour_ui={{entity=2,component="falx.ui_document"}}
-    "#,ui.uid,mode.uid).as_bytes()).unwrap().to_cooked().unwrap();
+    "#,
+            ui.uid, mode.uid
+        )
+        .as_bytes(),
+    )
+    .unwrap()
+    .to_cooked()
+    .unwrap();
     app.set_dpi_scale(2.0);
     app.start_play_session(Default::default(), None, &scene, 1600, 720)
         .unwrap();
@@ -104,6 +114,34 @@ fn center(app: &Application, id: &str) -> [f32; 2] {
         .unwrap();
     assert!(node.visible, "{id}");
     [node.x + node.width * 0.5, node.y + node.height * 0.5]
+}
+
+#[test]
+fn six_shortcuts_and_visibility_toggle_use_the_mounted_tour() {
+    let mut app = start();
+    let home = app.camera_pose().unwrap();
+    for (key, expected_x) in [
+        (KeyCode::Digit2, -4.784748),
+        (KeyCode::Digit3, -6.630567),
+        (KeyCode::Digit4, -7.365493),
+        (KeyCode::Digit5, -9.675),
+        (KeyCode::Digit6, -5.539404),
+        (KeyCode::Digit1, home.eye[0]),
+    ] {
+        app.push_input_event(KeyDown { key });
+        assert!((tick(&mut app).eye[0] - expected_x).abs() < 0.001);
+        app.push_input_event(KeyUp { key });
+        tick(&mut app);
+    }
+    for visible in [false, true] {
+        app.push_input_event(KeyDown { key: KeyCode::H });
+        tick(&mut app);
+        app.push_input_event(KeyUp { key: KeyCode::H });
+        assert_eq!(tick(&mut app).eye, home.eye);
+        let ecs = &app.worlds[&WorldId(1)].ecs;
+        let bar = ecs.resource::<UiIdIndex>().get("view_bar").unwrap();
+        assert_eq!(ecs.get::<UiComputedNode>(bar).unwrap().visible, visible);
+    }
 }
 
 #[test]

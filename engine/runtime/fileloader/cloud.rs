@@ -255,6 +255,7 @@ mod tests {
         let mut post = crate::render::PostProcessSettings::default();
         post.taa = true;
         serde_json::to_vec(&serde_json::json!({
+            "version": crate::fileloader::ui_asset::BOOT_MANIFEST_VERSION,
             "entry_scene": AssetUid::deterministic("test", "first"),
             "platform": platform,
             "cloud": {

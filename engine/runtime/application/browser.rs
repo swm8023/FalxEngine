@@ -206,11 +206,17 @@ impl BrowserState {
         for (generation, uid, res) in completed {
             match res {
                 Ok(mut cooked) => {
-                    if let (Some(settings), CookedAsset::Scene(scene)) = (stream.cloud_post_process, &mut cooked) {
-                        stream.required.extend(scene.gameplay.game_mode);
-                        stream.required.extend(scene.gameplay.initial_ui);
-                        scene.post_process = settings;
-                        scene.lighting_path = stream.lighting_path.unwrap_or_default();
+                    if let CookedAsset::Scene(scene) = &mut cooked {
+                        for row in &scene.entities {
+                            stream.required.extend(row.startup_dependencies());
+                        }
+                        if let Some(settings) = stream.cloud_post_process {
+                            scene.post_process = settings;
+                            scene.lighting_path = stream.lighting_path.unwrap_or_default();
+                        }
+                    }
+                    if let CookedAsset::UiLayout(layout) = &cooked {
+                        stream.required.extend(layout.dependencies());
                     }
                     if !stream.entry_scene_loaded && uid == stream.entry_scene_uid {
                         let CookedAsset::Scene(scene) = cooked else {
@@ -258,7 +264,7 @@ impl BrowserState {
                     }
                 }
                 Err(err) => {
-                    let required = stream.cloud_post_process.is_some() && stream.required.contains(&uid);
+                    let required = stream.required.contains(&uid);
                     if required || (!stream.entry_scene_loaded && uid == stream.entry_scene_uid) {
                         self.status = -1;
                         self.error = err.0;
@@ -545,7 +551,7 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
             play_config,
             lighting_path: boot.lighting_path,
             cloud_post_process: boot.cloud.map(|c| c.post_process),
-            required: [boot.default_game_mode, boot.default_ui, boot.default_font].into_iter().flatten().collect(),
+            required: boot.default_font.into_iter().collect(),
             shadow_map_size: boot.shadow_map_size,
             entry_scene_loaded: false,
             inflight: Vec::new(),

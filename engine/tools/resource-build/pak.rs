@@ -179,7 +179,7 @@ mod tests {
         let mut files = BTreeMap::new();
         let roots = ["first", "second"].map(|name| {
             let uid = AssetUid::deterministic("demo", name);
-            let scene = SceneToml::new(uid,name.into(),vec![]);
+            let scene = SceneToml::new(uid, name.into(), vec![]);
             files.insert(
                 format!("assets/{name}.scene.toml"),
                 scene.to_toml_bytes().unwrap(),
@@ -220,7 +220,10 @@ mod tests {
         let CookedAsset::Scene(scene) = cached else {
             panic!("scene expected")
         };
-        assert_eq!(scene.lighting_path, falx_runtime::render::LightingPath::Deferred);
+        assert_eq!(
+            scene.lighting_path,
+            falx_runtime::render::LightingPath::Deferred
+        );
         assert_eq!(scene.post_process, Default::default());
     }
 
@@ -295,7 +298,10 @@ mod tests {
         );
 
         let scene_uid = AssetUid::deterministic("test", "/assets/levels/main");
-        let scene_toml = SceneToml::new(scene_uid,"Main".into(),vec![
+        let scene_toml = SceneToml::new(
+            scene_uid,
+            "Main".into(),
+            vec![
                 SceneTemplate {
                     id: 1,
                     parent: None,
@@ -339,7 +345,8 @@ mod tests {
                     environment: None,
                     animator: None,
                 },
-            ]);
+            ],
+        );
         files.insert(
             "assets/levels/main.scene.toml".into(),
             scene_toml.to_toml_bytes().unwrap(),

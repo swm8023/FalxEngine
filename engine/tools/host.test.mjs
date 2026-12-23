@@ -215,7 +215,20 @@ test("editor Wasm bindings support zero-raw-image bootstrap, async cooked stream
       "settings/render.toml": "shadow_map_size = 1024\nmax_lights = 16\ndefault_exposure = 1.0\n",
       "assets/textures/albedo.png.meta": `uid = "${texUid}"\nimporter_version = 1\nkind = "texture"\n\n[texture]\ncolor_space = "srgb"\ngenerate_mips = true\nmax_size = 2048\n`,
       "assets/materials/brick.material.toml": `uid = "${matUid}"\nshader = "${litUid}"\nbase_color = [1.0, 1.0, 1.0, 1.0]\nmetallic = 0.1\nroughness = 0.5\nbase_color_texture = "${texUid}"\n`,
-      "assets/scenes/main.scene.toml": `uid = "${sceneUid}"\nname = "Main"\n[[entities]]\nid = 1\nname = "Cube"\nposition = [0.0, 0.5, 0.0]\n[entities.mesh_renderer]\nmesh = "${cubeUid}"\nmaterials = ["${matUid}"]\n`,
+      "assets/scenes/main.scene.toml": `format = "falx.ecs"
+version = 1
+kind = "scene"
+uid = "${sceneUid}"
+name = "Main"
+next_id = 2
+[[entities]]
+id = 1
+[entities.components]
+"falx.name" = { version = 1, value = "Cube" }
+"falx.hierarchy" = { version = 1, order = 0 }
+"falx.transform" = { version = 1, translation = [0.0, 0.5, 0.0] }
+"falx.mesh_renderer" = { version = 1, mesh = "${cubeUid}", materials = ["${matUid}"] }
+`,
     },
   };
 

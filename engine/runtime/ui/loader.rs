@@ -20,10 +20,12 @@ pub fn mount_ui_layout(
     layout: &UiLayoutAsset,
 ) -> Result<Vec<Entity>> {
     layout.validate()?;
-    let nodes=layout.projected_nodes()?;
+    let nodes = layout.projected_nodes()?;
     unmount_ui_layout(world, page_uid);
 
-    let order=world.get_resource::<UiIdIndex>().map_or(0,|idx|idx.next_order);
+    let order = world
+        .get_resource::<UiIdIndex>()
+        .map_or(0, |idx| idx.next_order);
     let mut id_to_entity: HashMap<&str, Entity> = HashMap::with_capacity(layout.nodes.len());
     let mut root_entities = Vec::new();
     let mut spawned_ids: Vec<(String, Entity)> = Vec::with_capacity(layout.nodes.len());
@@ -43,7 +45,8 @@ pub fn mount_ui_layout(
         }
 
         let mut ec = world.spawn((
-            super::UiInstance(page_uid,order,spawned_ids.len() as u32),UiId(def.id.clone()),
+            super::UiInstance(page_uid, order, spawned_ids.len() as u32),
+            UiId(def.id.clone()),
             UiVisible(def.visible),
             node,
             UiZIndex(def.z_index),
@@ -295,7 +298,7 @@ pub fn mount_ui_layout(
         }
 
         let entity = ec.id();
-        layout.nodes[spawned_ids.len()].install(world,entity)?;
+        layout.nodes[spawned_ids.len()].install(world, entity)?;
         id_to_entity.insert(def.id.as_str(), entity);
         spawned_ids.push((def.id.clone(), entity));
         if def.parent.is_none() {
@@ -321,8 +324,13 @@ pub fn mount_ui_layout(
         world.insert_resource(UiIdIndex::default());
     }
     let mut index = world.resource_mut::<UiIdIndex>();
-    index.next_order=order+1;
-    index.by_page.insert(page_uid,spawned_ids.into_iter().collect());
+    index.next_order = order + 1;
+    for (row, (_, e)) in layout.nodes.iter().zip(&spawned_ids) {
+        index.by_persistent.insert((page_uid, row.id), *e);
+    }
+    index
+        .by_page
+        .insert(page_uid, spawned_ids.into_iter().collect());
     index.pages.insert(page_uid, root_entities.clone());
 
     Ok(root_entities)
@@ -356,16 +364,25 @@ pub fn unmount_ui_layout(world: &mut EcsWorld, page_uid: AssetUid) -> usize {
         }
     }
 
-    let removed:std::collections::HashSet<_>=all_entities.iter().copied().collect();
-    world.resource_mut::<UiIdIndex>().by_page.remove(&page_uid);
-    if let Some(mut queue)=world.get_resource_mut::<super::UiEventQueue>(){
-       queue.events.retain(|ev|!removed.contains(&ev.entity()));
+    let removed: std::collections::HashSet<_> = all_entities.iter().copied().collect();
+    let mut index = world.resource_mut::<UiIdIndex>();
+    index.by_page.remove(&page_uid);
+    index.by_persistent.retain(|(p, _), _| *p != page_uid);
+    if let Some(mut queue) = world.get_resource_mut::<super::UiEventQueue>() {
+        queue.events.retain(|ev| !removed.contains(&ev.entity()));
     }
-    if let Some(mut focus)=world.get_resource_mut::<super::UiFocus>(){
-       let focus=&mut *focus;
-       for value in [&mut focus.focused_text_input,&mut focus.active_slider,&mut focus.active_scroll,&mut focus.pressed_entity]{
-          if value.is_some_and(|e|removed.contains(&e)){*value=None;}
-       }
+    if let Some(mut focus) = world.get_resource_mut::<super::UiFocus>() {
+        let focus = &mut *focus;
+        for value in [
+            &mut focus.focused_text_input,
+            &mut focus.active_slider,
+            &mut focus.active_scroll,
+            &mut focus.pressed_entity,
+        ] {
+            if value.is_some_and(|e| removed.contains(&e)) {
+                *value = None;
+            }
+        }
     }
     let removed_count = all_entities.len();
     for root in roots {
