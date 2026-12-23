@@ -16,10 +16,10 @@
 
 **Acceptance:** 用真实临时目录和 HTTP 请求检查清单签名、条件请求、缓存复用、拒绝非法路径与错误摘要。
 
-- [ ] **Step 1** 检查现有行为，运行 `cargo test -p falx-runtime release` 作为基线，为新增行为先补失败用例。
-- [ ] **Step 2** 实现签名清单、内容寻址目录、校验缓存、独立服务和编辑器的只读路由。
-- [ ] **Step 3** 重跑 `cargo test -p falx-runtime release` 并检查结果。用真实临时目录和 HTTP 请求检查清单签名、条件请求、缓存复用、拒绝非法路径与错误摘要。
-- [ ] **Step 4** Git checkpoint 仅提交本单元和计划进度。
+- [x] **Step 1** 检查现有行为，运行 `cargo test -p falx-runtime release` 作为基线，为新增行为先补失败用例。
+- [x] **Step 2** 实现签名清单、内容寻址目录、校验缓存、独立服务和编辑器的只读路由。
+- [x] **Step 3** 重跑 `cargo test -p falx-runtime release` 并检查结果。用真实临时目录和 HTTP 请求检查清单签名、条件请求、缓存复用、拒绝非法路径与错误摘要。
+- [x] **Step 4** Git checkpoint 仅提交本单元和计划进度。
 
 ### Task 2: 独立玩法实现
 **Files:**
