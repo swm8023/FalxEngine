@@ -470,6 +470,13 @@ export class EditorEngineBridge implements EngineBridge {
     this.client?.drainPendingDeps();
   }
 
+  editComponentField(id: number, key: string, path: string[], value: unknown, binding?: number): void {
+    const engine = this.reqEngine();
+    engine.input(JSON.stringify({id,key,path,value,binding}));
+    engine.call("editor_component_command");
+    this.client?.drainPendingDeps();
+  }
+
   changeComponent(id: number, key: string, value: Record<string, unknown> | null): void {
     const engine = this.reqEngine();
     engine.input(JSON.stringify({ id, key, value }));

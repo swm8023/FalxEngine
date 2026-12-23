@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // and `.fpak` v3 entries (decoded transparently across all platforms via `CookedAsset::decode_auto`).
 // v5: glTF materials, vertex colors and additional UV sets.
 // v7: Scene gameplay overrides (v7), declarative UI layouts, Rhai scripts, and fonts.
+// v8: typed per-entity scene and UI documents.
 pub const COOKER_VERSION: u32 = 8;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
@@ -104,8 +105,7 @@ impl CacheIndex {
     }
 
     pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec_pretty(self)
-            .map_err(|e| Error(format!("serialize cache index: {e}")))
+        serde_json::to_vec_pretty(self).map_err(|e| Error(format!("serialize cache index: {e}")))
     }
 }
 
@@ -144,12 +144,7 @@ pub fn cook_record_uncached(
         return cook_builtin(record.uid);
     }
     let src_bytes = store.read_file(&record.source_file)?;
-    cook_record_with_bytes(
-        record,
-        &src_bytes,
-        platform,
-        &|p| store.read_file(p),
-    )
+    cook_record_with_bytes(record, &src_bytes, platform, &|p| store.read_file(p))
 }
 
 fn cook_record_with_bytes(
@@ -433,7 +428,10 @@ impl<'a> DiskCooker<'a> {
             {
                 continue;
             }
-            let cooked = self.cook_uid(uid, platform)?;
+            let mut cooked = self.cook_uid(uid, platform)?;
+            resolve_bindings(&mut cooked, self.registry, &|path| {
+                self.store.read_file(path)
+            })?;
             for dep in cooked.dependencies() {
                 if !visited.contains(&dep) {
                     queue.push(dep);
@@ -579,7 +577,13 @@ impl<'a> LazyCooker<'a> {
             {
                 continue;
             }
-            let cooked = self.cook_uid(uid, platform)?;
+            let mut cooked = self.cook_uid(uid, platform)?;
+            resolve_bindings(&mut cooked, self.registry, &|path| {
+                self.files
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| Error(format!("missing script {path}")))
+            })?;
             for dep in cooked.dependencies() {
                 if !visited.contains(&dep) {
                     queue.push(dep);
@@ -604,9 +608,86 @@ impl<'a> LazyCooker<'a> {
     }
 }
 
-/// Collects the complete multi-map export root set for a project: all `project.toml`
-/// entry/default UIDs plus every registered non-builtin scene, script, UI layout, and font
-/// so runtime map switches and dynamic UI mounts have their full transitive closure packed.
+/// Resolve declared properties on a game snapshot only. Source overrides remain sparse.
+/// A cached scene can be reused after a script edit because this runs after the cache lookup.
+pub fn resolve_bindings(
+    asset: &mut CookedAsset,
+    registry: &AssetRegistry,
+    read_script: &dyn Fn(&str) -> Result<Vec<u8>>,
+) -> Result<()> {
+    use falx_runtime::{
+        ecs::{
+            document::{Document, registry as components},
+            fields::Scripts,
+        },
+        gameplay::properties,
+    };
+    let rows = match asset {
+        CookedAsset::Scene(scene) => &mut scene.entities,
+        CookedAsset::UiLayout(ui) => &mut ui.nodes,
+        _ => return Ok(()),
+    };
+    let mut sources = BTreeMap::new();
+    for row in rows.iter_mut() {
+        for (key, value) in &row.components {
+            for (name, kind) in components().get(key)?.fields {
+                let Some(expected) = kind.strip_prefix("asset:") else {
+                    continue;
+                };
+                let field = &value[*name];
+                let values: Vec<_> = match field {
+                    serde_json::Value::Array(a) => a
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .filter(|uid| !uid.is_empty())
+                        .collect(),
+                    serde_json::Value::Object(_) => field["texture"].as_str().into_iter().collect(),
+                    _ => field.as_str().into_iter().collect(),
+                };
+                for uid in values {
+                    let target = AssetUid::parse(uid)?;
+                    if !registry
+                        .get(target)
+                        .is_some_and(|r| format!("{:?}", r.kind) == expected)
+                    {
+                        return Err(Error(format!(
+                            "entity {} {key}.{name}: expected {expected} asset {target}",
+                            row.id
+                        )));
+                    }
+                }
+            }
+        }
+        let Some(mut list) = row.read::<Scripts>()? else {
+            continue;
+        };
+        for b in &mut list.bindings {
+            let location = format!("entity {} binding {}", row.id, b.key);
+            let rec = registry
+                .get(b.script)
+                .filter(|r| r.kind == ResourceKind::Script)
+                .ok_or_else(|| Error(format!("{location}: missing Rhai asset {}", b.script)))?;
+            let path = &rec.source_file;
+            if let std::collections::btree_map::Entry::Vacant(e) = sources.entry(b.script) {
+                let source = String::from_utf8(read_script(path)?)
+                    .map_err(|err| Error(format!("{path}: {err}")))?;
+                e.insert(source);
+            }
+            let values = properties::resolve(&sources[&b.script], &b.overrides)
+                .map_err(|err| Error(format!("{path} {location}: {err}")))?;
+            // Include typed asset and entity defaults in the dependency graph for this instance.
+            for (name, v) in values {
+                if v.is_object() {
+                    b.overrides.insert(name, v);
+                }
+            }
+        }
+        row.put(list);
+    }
+    Document::check_entity_refs("play", rows)
+}
+
+/// Every scene is a possible map transition. Only live components pull in scripts and UI.
 pub fn collect_project_export_roots(
     manifest: &ProjectManifest,
     registry: &AssetRegistry,
@@ -618,15 +699,7 @@ pub fn collect_project_export_roots(
         }
     }
     for rec in registry.records.values() {
-        if !rec.is_builtin
-            && matches!(
-                rec.kind,
-                ResourceKind::Scene
-                    | ResourceKind::Script
-                    | ResourceKind::UiLayout
-                    | ResourceKind::Font
-            )
-        {
+        if !rec.is_builtin && rec.kind == ResourceKind::Scene {
             roots.insert(rec.uid);
         }
     }
@@ -678,7 +751,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("falx-disk-cook-{}-{stamp}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("falx-disk-cook-{}-{stamp}", std::process::id()));
         fs::create_dir_all(root.join("assets/textures")).unwrap();
         fs::write(
             root.join("assets/textures/wall_albedo.png"),
@@ -690,7 +764,12 @@ mod tests {
         let (reg, created) = scan_store(&store).unwrap();
         assert_eq!(created, vec!["assets/textures/wall_albedo.png.meta"]);
         assert!(store.exists(".falx/registry.json"));
-        let meta_raw = String::from_utf8(store.read_file("assets/textures/wall_albedo.png.meta").unwrap()).unwrap();
+        let meta_raw = String::from_utf8(
+            store
+                .read_file("assets/textures/wall_albedo.png.meta")
+                .unwrap(),
+        )
+        .unwrap();
         assert!(!meta_raw.contains("[texture.platforms"));
 
         let uid = reg.resolve_path("/assets/textures/wall_albedo").unwrap();
@@ -712,7 +791,12 @@ mod tests {
         assert!(store.exists(&cache_rel));
         assert!(store.exists(&cache_index_rel_path(CookPlatform::Web)));
         // Default cook must not write platform override back into `.meta`.
-        let meta_after = String::from_utf8(store.read_file("assets/textures/wall_albedo.png.meta").unwrap()).unwrap();
+        let meta_after = String::from_utf8(
+            store
+                .read_file("assets/textures/wall_albedo.png.meta")
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(meta_after, meta_raw);
 
         // Second cook hits cache on a fresh DiskCooker instance.
@@ -724,7 +808,9 @@ mod tests {
         // Explicit RGBA8 override invalidates Web cache only and atomically replaces the single `<uid>.fcook`.
         let mut meta = AssetMeta::parse(
             "assets/textures/wall_albedo.png.meta",
-            &store.read_file("assets/textures/wall_albedo.png.meta").unwrap(),
+            &store
+                .read_file("assets/textures/wall_albedo.png.meta")
+                .unwrap(),
         )
         .unwrap();
         meta.texture.as_mut().unwrap().platforms.insert(
@@ -735,7 +821,10 @@ mod tests {
             },
         );
         store
-            .write_file_atomic("assets/textures/wall_albedo.png.meta", &meta.to_toml_bytes().unwrap())
+            .write_file_atomic(
+                "assets/textures/wall_albedo.png.meta",
+                &meta.to_toml_bytes().unwrap(),
+            )
             .unwrap();
 
         let mut cooker3 = DiskCooker::new(&store, &reg);
@@ -753,7 +842,11 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".fcook"))
             .collect();
-        assert_eq!(fcook_files.len(), 1, "atomic overwrite leaves only one .fcook per UID");
+        assert_eq!(
+            fcook_files.len(),
+            1,
+            "atomic overwrite leaves only one .fcook per UID"
+        );
         let on_disk = store.read_file(&cache_rel).unwrap();
         assert!(
             on_disk.starts_with(FCOOK_ZSTD_MAGIC),
@@ -808,14 +901,33 @@ mod tests {
             let raw = asset.encode().unwrap();
             let stored = encode_fcook_storage(&asset).unwrap();
             if raw.len() >= 128 {
-                assert!(stored.starts_with(FCOOK_ZSTD_MAGIC), "expected FLXZ0001 envelope for {:?}", asset.kind());
+                assert!(
+                    stored.starts_with(FCOOK_ZSTD_MAGIC),
+                    "expected FLXZ0001 envelope for {:?}",
+                    asset.kind()
+                );
                 assert!(is_zstd_fcook(&stored));
-                assert!(is_zstd_frame(&stored[16..]), "expected inner zstd frame for {:?}", asset.kind());
-                assert!(stored.len() < raw.len(), "expected zstd shrinkage for {:?}", asset.kind());
+                assert!(
+                    is_zstd_frame(&stored[16..]),
+                    "expected inner zstd frame for {:?}",
+                    asset.kind()
+                );
+                assert!(
+                    stored.len() < raw.len(),
+                    "expected zstd shrinkage for {:?}",
+                    asset.kind()
+                );
             }
             let restored = decompress_fcook_if_zstd(&stored).unwrap();
-            assert_eq!(restored.as_ref(), raw.as_slice(), "bit-for-bit lossless identity");
-            assert_eq!(CookedAsset::decode_auto(&stored).unwrap().kind(), asset.kind());
+            assert_eq!(
+                restored.as_ref(),
+                raw.as_slice(),
+                "bit-for-bit lossless identity"
+            );
+            assert_eq!(
+                CookedAsset::decode_auto(&stored).unwrap().kind(),
+                asset.kind()
+            );
             assert_eq!(CookedAsset::decode_auto(&raw).unwrap().kind(), asset.kind());
         }
     }
@@ -823,8 +935,7 @@ mod tests {
     #[test]
     fn scans_and_cooks_ui_layouts_rhai_scripts_fonts_and_multi_map_closure() {
         use falx_runtime::fileloader::cooked::{
-            UiImageDef, UiImageScaleMode, UiNodeDef, UiTextAlign, UiTextDef,
-            UiVal, UiWidgetDef,
+            UiImageDef, UiImageScaleMode, UiNodeDef, UiTextAlign, UiTextDef, UiVal, UiWidgetDef,
         };
         let stamp = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -845,7 +956,11 @@ mod tests {
             make_png(16, 16, [255, 255, 255, 255]),
         )
         .unwrap();
-        fs::write(root.join("assets/fonts/ui_sans.ttf"), b"\x00\x01\x00\x00fakefont").unwrap();
+        fs::write(
+            root.join("assets/fonts/ui_sans.ttf"),
+            b"\x00\x01\x00\x00fakefont",
+        )
+        .unwrap();
         fs::write(
             root.join("scripts/title_mode.rhai"),
             b"fn on_start(ctx) { ctx.log(\"boot\"); }\n",
@@ -874,7 +989,11 @@ mod tests {
         };
         ui_root.style.width = UiVal::Percent(100.0);
         ui_root.style.height = UiVal::Percent(100.0);
-        let ui_toml = UiLayoutToml::new(ui_uid,"TitleUI".into(),Some(font_uid),vec![
+        let ui_toml = UiLayoutToml::new(
+            ui_uid,
+            "TitleUI".into(),
+            Some(font_uid),
+            vec![
                 ui_root,
                 UiNodeDef {
                     id: "btn_start".into(),
@@ -906,15 +1025,17 @@ mod tests {
                     }),
                     ..Default::default()
                 },
-            ]);
+            ],
+        );
         store
             .write_file_atomic("assets/ui/title.ui.toml", &ui_toml.to_toml_bytes().unwrap())
             .unwrap();
 
         let title_scene_uid = AssetUid::deterministic("test", "/assets/scenes/title");
         let arena_scene_uid = AssetUid::deterministic("test", "/assets/scenes/arena");
-        let title_scene = SceneToml::new(title_scene_uid,"Title".into(),vec![]).with_controller(script_uid,ui_uid);
-        let arena_scene = SceneToml::new(arena_scene_uid,"Arena".into(),vec![]);
+        let title_scene = SceneToml::new(title_scene_uid, "Title".into(), vec![])
+            .with_controller(script_uid, ui_uid);
+        let arena_scene = SceneToml::new(arena_scene_uid, "Arena".into(), vec![]);
         store
             .write_file_atomic(
                 "assets/scenes/title.scene.toml",
@@ -942,15 +1063,18 @@ mod tests {
             .unwrap();
 
         let (reg, created) = scan_store(&store).unwrap();
-        assert!(created.is_empty(), ".ui.toml and .scene.toml must not create .meta");
+        assert!(
+            created.is_empty(),
+            ".ui.toml and .scene.toml must not create .meta"
+        );
         assert_eq!(reg.resolve_path("/assets/ui/title"), Some(ui_uid));
         assert_eq!(reg.get(ui_uid).unwrap().kind, ResourceKind::UiLayout);
 
         let roots = collect_project_export_roots(&manifest, &reg);
         assert!(roots.contains(&title_scene_uid));
         assert!(roots.contains(&arena_scene_uid));
-        assert!(roots.contains(&script_uid));
-        assert!(roots.contains(&ui_uid));
+        assert!(!roots.contains(&script_uid));
+        assert!(!roots.contains(&ui_uid));
         assert!(roots.contains(&font_uid));
 
         let mut cooker = DiskCooker::new(&store, &reg);

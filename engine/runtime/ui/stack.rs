@@ -41,7 +41,7 @@ pub fn build_ui_stack(world: &mut EcsWorld) -> UiStack {
             roots.push(e);
         }
     }
-    roots.sort_by_key(|&e|super::root_order(world,e));
+    roots.sort_by_key(|&e| super::root_order(world, e));
 
     // Partition subtrees into global stacking contexts keyed by `(global_z, insertion_seq)`.
     let mut contexts: BTreeMap<i32, Vec<Vec<Entity>>> = BTreeMap::new();
@@ -80,7 +80,9 @@ fn collect_context(
     current_bucket: &mut Vec<Entity>,
     global_contexts: &mut BTreeMap<i32, Vec<Vec<Entity>>>,
 ) {
-    let visible = world.get::<UiComputedNode>(entity).is_some_and(|c| c.visible);
+    let visible = world
+        .get::<UiComputedNode>(entity)
+        .is_some_and(|c| c.visible);
     if !visible {
         return;
     }
@@ -107,7 +109,9 @@ fn collect_context(
 
     for (_, _, child) in children {
         if let Some(gz) = world.get::<UiGlobalZIndex>(child) {
-            let child_visible = world.get::<UiComputedNode>(child).is_some_and(|c| c.visible);
+            let child_visible = world
+                .get::<UiComputedNode>(child)
+                .is_some_and(|c| c.visible);
             if child_visible {
                 let mut sub_bucket = Vec::new();
                 collect_context(world, live_ui, child, &mut sub_bucket, global_contexts);

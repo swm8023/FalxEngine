@@ -66,7 +66,8 @@ fn open() -> Result<serde_json::Value> {
     }
     let rest = rig.sample(None, 0.)?;
     let mut scene = build_asset_preview_scene(first, None, None);
-    let template = falx_runtime::fileloader::cooked::RenderBundle::project(&scene.entities.pop().unwrap())?;
+    let template =
+        falx_runtime::fileloader::cooked::RenderBundle::project(&scene.entities.pop().unwrap())?;
     let mut parts = vec![];
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = -min;
@@ -91,7 +92,7 @@ fn open() -> Result<serde_json::Value> {
         entity.id = PREVIEW_SUBJECT + i as u32;
         entity.name = node.name.clone();
         entity.mesh_renderer.as_mut().unwrap().mesh = uid;
-        scene.entities.push(entity.record(4+i as u32));
+        scene.entities.push(entity.record(4 + i as u32));
         parts.push(i);
         // Bound the bind pose by its joint influences. No vertex readback is needed.
         let mut extend = |v: Vec3| {

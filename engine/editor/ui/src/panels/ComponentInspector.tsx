@@ -1,7 +1,8 @@
+import { confirmRemoval } from "@/core/entityReferences";
 import { Fragment } from "react";
 import { useEditorStore } from "@/core/editorStore";
 import { useConsoleStore } from "@/core/consoleStore";
-import type { ComponentType, ComponentValue, SceneEntity } from "@/core/types";
+import type { ComponentType, ComponentValue, FieldHint, SceneEntity } from "@/core/types";
 
 type Binding = { key: number; script: string; enabled: boolean; overrides?: ComponentValue };
 const SCRIPTS = "falx.scripts";
@@ -22,12 +23,30 @@ export function ComponentInspector({ entity }: { entity: SceneEntity }) {
   const change = (key: string, value: ComponentValue | null) => {
     if (!bridge) return;
     try {
+      if (value == null && !confirmRemoval(snapshot.scene?.entities ?? [], entity.id, key)) return;
       bridge.changeComponent(entity.id, key, value);
       syncFromBridge();
     } catch (err) { useConsoleStore.getState().push(String(err), "error"); }
   };
+  const edit = (key: string, path: string[], value: unknown, binding?: number) => {
+    if (!bridge) return;
+    try {
+      bridge.editComponentField(entity.id, key, path, value, binding);
+      syncFromBridge();
+    } catch (err) { useConsoleStore.getState().push(String(err), "error"); }
+  };
   const save = (items: Binding[]) => change(SCRIPTS, items.length ? { bindings: items } : null);
-  function field(name: string, kind: string, value: unknown, set: (v: unknown) => void) {
+  function field(name: string, kind: string, value: unknown, set: (v: unknown) => void, hint?: FieldHint) {
+    if (hint?.choices.length) {
+      return <select aria-label={name} value={String(value)} onChange={ev => set(ev.target.value)}>
+        {hint.choices.map(item => <option key={item} value={item}>{item}</option>)}
+      </select>;
+    }
+    if (hint?.color && Array.isArray(value) && value.length >= 3) {
+      const hex = value.slice(0, 3).map(v => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, "0")).join("");
+      return <input aria-label={name} type="color" value={"#" + hex} onChange={ev =>
+        set([1, 3, 5].map(i => parseInt(ev.target.value.slice(i, i + 2), 16) / 255).concat(value.slice(3)))} />;
+    }
     const ref = value as { entity?: number; asset?: string } | undefined;
     if (kind.startsWith("component(") || kind === "entity") {
       const key = kind === "entity" ? "" : "falx." + kind.slice(10, -1).replace(/[A-Z]/g, (c, i) => (i ? "_" : "") + c.toLowerCase());
@@ -39,7 +58,7 @@ export function ComponentInspector({ entity }: { entity: SceneEntity }) {
         {rows.map(e => <option key={e.id} value={e.id}>{e.name} · #{e.id}</option>)}
       </select>;
     }
-    if (kind.startsWith("asset")) {
+    if ((kind.startsWith("asset") || kind === "AssetUid")) {
       const current = String((kind === "asset" ? ref?.asset : value) ?? "");
       const list = assets(kind.split(":")[1] ?? "");
       return <select aria-label={name} value={current}
@@ -57,9 +76,13 @@ export function ComponentInspector({ entity }: { entity: SceneEntity }) {
     }
     const number = typeof value === "number" || /^(float|int|[ifu]\d+)$/.test(kind);
     return <input aria-label={name} key={String(value)} style={{minWidth:0,width:"100%"}} type={number ? "number" : "text"}
-      step={kind === "int" ? 1 : "any"} defaultValue={String(value ?? "")}
+      min={hint?.min ?? undefined} max={hint?.max ?? undefined} step={kind === "int" || /^[iu]\d+$/.test(kind) ? 1 : "any"} defaultValue={String(value ?? "")}
       onKeyDown={ev => { if (ev.key === "Enter") ev.currentTarget.blur(); }}
       onBlur={ev => {
+        if (!ev.currentTarget.validity.valid) {
+          ev.currentTarget.value = String(value ?? "");
+          return;
+        }
         const v = ev.currentTarget.value;
         if (v !== String(value ?? "") && (!number || v !== "")) set(number ? Number(v) : v);
       }} />;
@@ -80,11 +103,14 @@ export function ComponentInspector({ entity }: { entity: SceneEntity }) {
     }
     const fields: ComponentValue = {};
     for (const [name, kind] of type.fields) {
-      if (kind.startsWith("asset:")) {
-        const uid = first(kind.slice(6));
+      const hint = type.hints?.find(h => h.field === name);
+      if (hint?.choices.length) fields[name] = hint.choices[0];
+      else if (hint?.color) fields[name] = kind.endsWith("4]") ? [1,1,1,1] : [1,1,1];
+      else if (kind.startsWith("asset:") || kind === "AssetUid") {
+        const uid = first(kind === "AssetUid" ? "" : kind.slice(6));
         if (!uid) return undefined;
         fields[name] = uid;
-      } else fields[name] = kind === "bool" ? false : kind === "String" ? "" : 0;
+      } else fields[name] = kind === "bool" ? false : kind === "String" ? "" : Math.max(hint?.min ?? -Infinity, Math.min(hint?.max ?? Infinity, 0));
     }
     return fields;
   }
@@ -100,43 +126,43 @@ export function ComponentInspector({ entity }: { entity: SceneEntity }) {
           {ui && <button className="btn" onClick={() => openAssetTab(ui)}>只读预览</button>}
           <button className="btn" aria-label={"移除 " + label(type.key)} onClick={() => change(type.key,null)}>移除</button>
         </div>
-        {type.fields.filter(([name]) => !specialised.has(type.key) || name === "mesh").map(([name,kind]) =>
-          <Fragment key={name}><span className="field-label">{name}</span>
-            {field(name,kind,item[name],v => change(type.key,{...item,[name]:v}))}
-          </Fragment>)}
+        {type.fields.filter(([name]) => !specialised.has(type.key) || name === "mesh").map(([name,kind]) => {
+          const hint = type.hints?.find(h => h.field === name);
+          return <Fragment key={name}><span className="field-label">{hint?.label ?? name}</span>
+            {field(name,kind,item[name],v => edit(type.key,[name],v),hint)}
+          </Fragment>;
+        })}
       </div>;
     })}
     {bindings.map((binding, i) => {
       const schema = snapshot.scripts?.[binding.script];
-      const update = (patch: Partial<Binding>) => save(bindings.map(b => b.key === binding.key ? {...b,...patch} : b));
       const overrides = binding.overrides ?? {};
-      const setProperty = (name: string, value: unknown) => {
-        const next = {...overrides};
-        if (value === undefined) delete next[name]; else next[name] = value;
-        update({overrides:next});
-      };
+      const setProperty = (name: string, value: unknown) => edit(SCRIPTS,["overrides",name],value,binding.key);
       const move = (step: number) => {
         const next = [...bindings];
         next.splice(i,1); next.splice(i+step,0,binding); save(next);
       };
       return <section key={binding.key} data-binding={binding.key} style={{marginBlock:8}}>
         <div style={{display:"flex",alignItems:"center",gap:4}}>
-          <label style={{flex:1}}><input type="checkbox" checked={binding.enabled} onChange={ev => update({enabled:ev.target.checked})} /> 脚本 #{binding.key}</label>
+          <label style={{flex:1}}><input type="checkbox" checked={binding.enabled} onChange={ev => edit(SCRIPTS,["enabled"],ev.target.checked,binding.key)} /> 脚本 #{binding.key}</label>
           <button className="btn" disabled={!i} onClick={() => move(-1)}>上移</button>
           <button className="btn" disabled={i===bindings.length-1} onClick={() => move(1)}>下移</button>
           <button className="btn" onClick={() => save(bindings.filter(b => b.key !== binding.key))}>移除</button>
         </div>
-        <div className="field-grid">
+        <div className="field-grid script-fields">
           <span className="field-label">Rhai</span>
-          {field("脚本资产","asset:Script",binding.script,script => update({script:String(script)}))}
+          {field("脚本资产","asset:Script",binding.script,script => edit(SCRIPTS,["script"],script,binding.key))}
           {schema?.properties?.map(p => <Fragment key={p.name}>
-            <span className="field-label" title={p.kind}>{p.name}
-              {p.name in overrides ? <button className="btn" title="恢复默认值" onClick={() => setProperty(p.name,undefined)}>↺</button> : p.default == null ? " *" : ""}
-            </span>
+            <div className="property-name">
+              <span className="field-label" title={p.name + " · " + p.kind}>{p.name}</span>
+              {p.name in overrides ? <button className="btn" aria-label={"重置 " + p.name}
+                title={p.default == null ? "清除引用或参数" : "恢复默认值"} onClick={() => setProperty(p.name,undefined)}>↺</button> : p.default == null ? " *" : ""}
+            </div>
             {field(p.name,p.kind,overrides[p.name] ?? p.default,v => setProperty(p.name,v))}
           </Fragment>)}
         </div>
-        {(!schema || schema.error) && <div role="alert">{schema?.error ?? "未加载脚本声明"}</div>}
+        {(!schema || schema.error || entity.bindingErrors?.[binding.key]) &&
+          <div role="alert">{schema?.error ?? entity.bindingErrors?.[binding.key] ?? "未加载脚本声明"}</div>}
         {schema?.properties && Object.keys(overrides).filter(k => !schema.properties?.some(p => p.name === k)).map(k =>
           <button key={k} className="btn" onClick={() => setProperty(k,undefined)}>清除未声明的参数 {k}</button>)}
       </section>;

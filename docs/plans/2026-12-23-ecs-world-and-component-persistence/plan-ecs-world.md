@@ -80,12 +80,56 @@
 ### Task 5: 发布、生成工具与综合验证
 
 **Files:**
-- Modify: `engine/tools/cli/project_assets.rs`、`engine/tools/cli/cli.rs`、`engine/launchers/native/native_launcher.rs`、`engine/launchers/android/android_launcher.rs`、`engine/runtime/application/browser.rs`、`engine/tools/ue_import_office.py`、`engine/tools/ue_office_cinematic.py`、`engine/tools/ue_office_mobile.py`、`engine/tools/gameplay-ui.test.mjs`、`engine/tools/browser.test.mjs`、`engine/tools/host.test.mjs`、`docs/wiki/engine/architecture.md`、`docs/wiki/engine/gameplay-and-ui.md`、`docs/wiki/engine/asset-loading.md`
+- Modify: `Cargo.toml`、`Cargo.lock`、`engine/gameplay/abi.rs`、`engine/gameplay/lib.rs`、`engine/runtime/gameplay/api.rs`、`engine/runtime/fileloader/release.rs`、`engine/launchers/web/host/engine.js`、`engine/tools/cli/release.rs`、`engine/tools/cloud-player.test.mjs`、`engine/tools/pc-vulkan.test.mjs`、`engine/tools/zip-test-utils.mjs`
+- Modify: `engine/tools/cli/project_assets.rs`、`engine/tools/cli/cli.rs`、`engine/launchers/native/native_launcher.rs`、`engine/launchers/android/android_launcher.rs`、`engine/runtime/application/browser.rs`、`engine/tools/ue_import_office.py`、`engine/tools/ue_office_cinematic.py`、`engine/tools/ue_office_mobile.py`、`engine/tools/gameplay-ui.test.mjs`、`engine/tools/browser.test.mjs`、`engine/tools/host.test.mjs`、`engine/tools/android.test.mjs`、`engine/tools/optics.test.mjs`、`engine/tools/ecs_scene.py`、`engine/runtime/fileloader/native_stream.rs`、`engine/tools/cli/project_server.rs`、`docs/wiki/engine/architecture.md`、`docs/wiki/engine/gameplay-and-ui.md`、`docs/wiki/engine/asset-loading.md`
 - Test/Verify: `cargo test --workspace --locked`
 
 **Acceptance:** 示例与书房生成器输出有效，四端清单与依赖正确。按规格逐项记录证据和环境限制。
 
-- [ ] **Step 1:** 检查各启动器的旧默认值及动态资源扫描，增加过滤与共享依赖测试。
-- [ ] **Step 2:** 统一发布与 Play 筛选规则，更新启动清单、生成工具及验证夹具。运行 npm run test:host、npm run test:browser、node --test engine/tools/gameplay-ui.test.mjs 及 Python 生成器测试。核对双编辑器与四端启动，实测受限则记下缺口，同步 wiki。
-- [ ] **Step 3:** 运行 `cargo test --workspace --locked`，检查上述结果及回归，记录实际输出。
-- [ ] **Step 4:** git-workflow checkpoint，检查差异后提交已验证单元并记录结果。
+- [x] **Step 1:** 检查各启动器的旧默认值及动态资源扫描，增加过滤与共享依赖测试。
+- [x] **Step 2:** 统一发布与 Play 筛选规则，更新启动清单、生成工具及验证夹具。运行 npm run test:host、npm run test:browser、node --test engine/tools/gameplay-ui.test.mjs 及 Python 生成器测试。核对双编辑器与四端启动，实测受限则记下缺口，同步 wiki。
+- [x] **Step 3:** 运行 `cargo test --workspace --locked`，检查上述结果及回归，记录实际输出。
+- [x] **Step 4:** git-workflow checkpoint，检查差异后提交已验证单元并记录结果。
+
+原测试确认旧实现把所有 UI 和脚本作为发布根。新增四目标测试要求仅编辑器引用的 UI 不出现在包、启动清单或路由里，运行时动态引用则保留。
+
+#### 综合验收记录
+
+| 验收项 | 证据 |
+| --- | --- |
+| 注册新组件 | `document_registration` 验证字段描述、范围、可选值、临时字段和重复注册。编辑器操作覆盖添加、移除和撤销现有注册类型。 |
+| 顺序与身份 | `document_orders_and_filters`、`scene_and_ui_roundtrip` 与编辑器事务用例覆盖乱序输入、稳定 ID、同级排序及重载。 |
+| 无效数据 | `document_rejects_invalid_geometry`、`reject_obsolete_and_invalid` 和未知嵌套字段测试拒绝非法文档及旧格式。 |
+| 编辑事务 | 复制子树、内部引用重映射、延迟保存、改名和撤销测试通过。实操取消删除被引用的 HUD 实体和 UI 组件后未变脏。 |
+| 预览隔离 | 书房预览切回场景后，选中项和脚本速度保持。Play 前后对比场景文件字节。光学夹具等待 WebGPU 管线就绪再检查近景、远景与复位。 |
+| UI 多实例 | 同一布局的多个实例按各自索引、焦点和命中路由收发事件。在预览和 Play 之间切换时按图集身份刷新字形缓存。 |
+| 脚本实例 | 双实例操作、禁用、调序和撤销通过。玩法用例验证异常暂停、脚本修复后重新启动，以及切图保留会话数据。 |
+| EditorOnly | 验证编辑态保留、运行态过滤、悬空引用报错，并对比四端清单与包内的可达资产。 |
+| 大学书房 | 使用本地美术源在独立目录生成桌面和移动版。两者各有 741 个实体和 616 处光照贴图引用。相机为 #1，Tour UI 为 #740，Tour Controller 为 #741。原有本机工程未覆盖。 |
+| 端到端加载 | 标题和竞技场双向切换、停止后恢复未保存场景与撤销记录通过。各平台运行范围见下文。 |
+
+#### 与主线集成
+
+主线在本次实施期间加入了签名发布和独立的 Rhai 模块。同步后在 `engine/gameplay/abi.rs`、`engine/gameplay/lib.rs`、`engine/runtime/gameplay/api.rs` 和 Web 宿主中把接口更新到第 2 版。独立模块可以读取挂载实体、实例属性和该实例的 UI。更新 `engine/tools/cli/release.rs` 及发布清单的版本校验，按组件依赖和脚本默认值生成资源路由。编辑器服务器的场景缓存同时跟踪脚本默认值变化。
+
+#### 平台实测
+
+| 环境 | 结果与范围 |
+| --- | --- |
+| Web 编辑器 | 完整书房加载 741 个实体。读取相机、UI 和速度，重复挂载脚本，禁用、调序、撤销，修改并还原速度。预览、Play、H 隐藏和 Stop 后核对场景文件未改写。 |
+| Windows 编辑器 | DX12 和 WebView2 分别验证三实体小场景、741 实体完整书房。高负载下首次冷加载 3 个资源请求超时。缓存建立后重开，编辑态和 Play 均为 470 个资源就绪、零失败。568 像素宽视口的提示已缩短，复位按钮与操作说明完整可见。展开和收起性能面板后再 Stop，源文件未变。 |
+| Web 发布 | 玩法示例以独立服务器启动，标题 UI 可交互，切图后保留玩家名和难度。 |
+| Windows DX12 / Vulkan 发布 | 分别解压独立包，在 RTX 5070 上运行各自的可执行文件。两个后端均记录了 `TITLE_STARTED`，离屏帧包含 1042 种颜色，连续帧变化且管线预热完成。 |
+| Android 发布 | 在 PA2373 上保留已有应用，改用独立包名安装本次迭代较早的 ECS 玩法示例。核对 APK 摘要、`TITLE_STARTED` 与 Vulkan 2800×1968 出帧，卸载并确认测试包已移除。主线合并后重新导出了 APK，未重复装机。书房移动版验证资产和挂载关系，未在手机上运行。 |
+
+#### 自动验证与复测
+
+- `cargo test --workspace --offline --locked --no-fail-fast --jobs 4` 覆盖 14 个 Falx 包，307 项通过，零失败，文档测试通过。7 项默认忽略中另行运行了 5 项 DXC 和 1 项 DX12 设备测试，全部通过。唯一未运行的用例会重写仓库中的示例，改用独立目录验证生成器和实际示例。
+- 初次并发构建期间文档测试无法解析依赖。又在最小工程复现了 Cargo 把字面量成员目录下已排除的依赖重新当作工作区成员的问题。4 个内联 Bevy 示例需要裁掉的功能。保留原有排除清单，使用只匹配 runtime 的路径模式，离线更新锁文件。仅移除了不再可达的依赖，未修改内联源码。
+- `npm run editor:typecheck`、`npm run editor:build`、27 项 Python 测试、`npm run test:host` 的 9 项、`node --test engine/tools/gameplay-ui.test.mjs` 的 2 项及光学预览回归通过。单独用浏览器在书房小场景中添加、撤销、保存、重开和移除 EditorOnly。挂标记时按 H 前后机位条区域逐像素相同，移除标记后 H 隐藏机位条。两次均保留独立 UI。
+- `node --test engine/tools/cloud-player.test.mjs` 在本机通过。命中脚本默认值引用的 UI，EditorOnly 独占的 UI 未出现。独立玩法模块收到对应 UID，版本固定、增量更新、离线重开和跨地图状态均已验证。
+- 完整发布构建曾超过 3 分钟的测试时限。本机在导出验证中传入 `FALX_TEST_BUILD_EXTRA_MS=900000`。默认时限与界面、渲染断言保持不变。
+
+- `npm run test:browser` 初跑 6 项通过，1 项仍在等待旧版导出提示，另 1 项缺少模型环境变量而跳过。更新完整包提示断言后单独重跑工作台用例通过。指向独立书房中的 Pioneer-Lite-Action.glb，按虚拟列表的可见范围滚动到目标片段，补跑骨骼导入及预览通过。浏览器 8 个用例合计全部通过，包含 187 段动画、50 个关节、模型切换和暂停姿态保持。
+- `npm run test:vulkan` 验证了多包小场景和 PBR 示例的导出与原生渲染。`npm run test:android` 验证编辑器和 CLI 的资源包一致，三份 APK 的 ARM64 NativeActivity、16 KiB 对齐、签名、启动清单版本及 ECS 场景设置均通过。未覆盖已有手机应用。
+- 实施计划与 wiki 校验通过。对照本次差异逐段检查 Rust 格式，`git diff --check` 通过。仓库整体 `cargo fmt --all --check` 在嵌套工作树解析内联依赖时受外层工作区影响，按包运行仍报告已有格式差异，保留任务外代码原样。

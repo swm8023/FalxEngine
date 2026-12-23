@@ -140,6 +140,9 @@ pub struct TextShaperAndAtlas {
     page_size: u32,
     glyph_cache: HashMap<CacheKey, Option<GlyphEntry>>,
     pending_uploads: Vec<GlyphAtlasUpload>,
+    // A renderer can alternate between independently packed editor, preview
+    // and Play atlases even when they contain the same number of glyphs.
+    atlas_id: u32,
     atlas_generation: u64,
 }
 
@@ -151,6 +154,8 @@ impl Default for TextShaperAndAtlas {
 
 impl TextShaperAndAtlas {
     pub fn new(page_size: u32) -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT_ATLAS: AtomicU32 = AtomicU32::new(1);
         let mut font_system = FontSystem::new_with_fonts(std::iter::once(fontdb::Source::Binary(
             Arc::new(FALLBACK_FONT_BYTES),
         )));
@@ -174,6 +179,7 @@ impl TextShaperAndAtlas {
             page_size,
             glyph_cache: HashMap::new(),
             pending_uploads: Vec::new(),
+            atlas_id: NEXT_ATLAS.fetch_add(1, Ordering::Relaxed),
             atlas_generation: 1,
         }
     }
@@ -190,6 +196,10 @@ impl TextShaperAndAtlas {
         self.page_size
     }
 
+    pub fn atlas_id(&self) -> u32 {
+        self.atlas_id
+    }
+
     pub fn atlas_generation(&self) -> u64 {
         self.atlas_generation
     }
@@ -199,7 +209,12 @@ impl TextShaperAndAtlas {
     }
 
     /// Registers raw `.ttf`/`.otf` bytes for `uid` explicitly without touching host OS fonts.
-    pub fn register_font_bytes(&mut self, uid: AssetUid, version: u64, bytes: &[u8]) -> Option<String> {
+    pub fn register_font_bytes(
+        &mut self,
+        uid: AssetUid,
+        version: u64,
+        bytes: &[u8],
+    ) -> Option<String> {
         if let Some((prev_ver, family)) = self.loaded_fonts.get(&uid)
             && *prev_ver == version
         {
@@ -263,11 +278,7 @@ impl TextShaperAndAtlas {
 
         let metrics = Metrics::new(logical_size * dpi, logical_lh * dpi);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        buffer.set_wrap(if wrap {
-            Wrap::WordOrGlyph
-        } else {
-            Wrap::None
-        });
+        buffer.set_wrap(if wrap { Wrap::WordOrGlyph } else { Wrap::None });
         buffer.set_size(max_width.map(|w| (w * dpi).max(1.0)), None);
         let family_name = font
             .and_then(|uid| self.loaded_fonts.get(&uid))
@@ -320,11 +331,7 @@ impl TextShaperAndAtlas {
         let metrics = Metrics::new(logical_size * dpi, logical_lh * dpi);
 
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        buffer.set_wrap(if wrap {
-            Wrap::WordOrGlyph
-        } else {
-            Wrap::None
-        });
+        buffer.set_wrap(if wrap { Wrap::WordOrGlyph } else { Wrap::None });
         let phys_w = (box_width * dpi).max(1.0);
         let phys_h = box_height.map(|h| (h * dpi).max(1.0));
         buffer.set_size(Some(phys_w), phys_h);

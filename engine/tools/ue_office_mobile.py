@@ -9,17 +9,9 @@ from pathlib import Path
 import re
 import shutil
 import tomllib
+from ecs_scene import encode
 
 PROJECT = Path(__file__).resolve().parents[2] / "examples/college-office"
-
-
-def mobile_light(section):
-    # Keep the single directional shadow map. A shadowed point light would need
-    # six extra views of the room. Do not change the meshes' caster flags.
-    block = section.group()
-    if tomllib.loads(block)["entities"]["light"]["kind"] == "directional":
-        return block
-    return re.sub(r"(?m)^cast_shadow\s*=\s*true\b", "cast_shadow = false", block)
 
 
 def prepare(source, output):
@@ -32,7 +24,10 @@ def prepare(source, output):
     shader_uid = tomllib.loads(shader.read_text(encoding="utf8"))["uid"]
     scene = Path("assets/scenes/main.scene.toml")
     text = (source / scene).read_text(encoding="utf8")
-    if not any("lightmap" in row.get("mesh_renderer", {}) for row in tomllib.loads(text)["entities"]):
+    document = tomllib.loads(text)
+    if (document.get("format"), document.get("kind"), document.get("version")) != ("falx.ecs", "scene", 1):
+        raise ValueError("Expected a falx.ecs v1 scene")
+    if not any("lightmap" in row["components"].get("falx.mesh_renderer", {}) for row in document["entities"]):
         raise ValueError("This mobile material requires the lightmapped College Office scene")
 
     output.mkdir(parents=True)
@@ -60,9 +55,13 @@ def prepare(source, output):
         text_meta = re.sub(r"(?ms)^\[texture\.platforms\.android\].*?(?=^\[|\Z)", "", text_meta)
         path.write_text(text_meta + '\n[texture.platforms.android]\nformat = "rgba8_unorm"\n'
                         + f"max_size = {size}\n", encoding="utf8")
-    text = re.sub(r"(?m)^reflection_plane = .*\n", "", text)
-    text = re.sub(r"(?ms)^\[entities\.light\].*?(?=^\[|\Z)", mobile_light, text)
-    (output / scene).write_text(text, encoding="utf8")
+    for row in document["entities"]:
+        components = row["components"]
+        components.get("falx.mesh_renderer", {}).pop("reflection_plane", None)
+        light = components.get("falx.light")
+        if light is not None and light["kind"] != "directional":
+            light["cast_shadow"] = False
+    (output / scene).write_text(encode(document), encoding="utf8")
     (output / "settings").mkdir()
     (output / "settings/render.toml").write_text(
         'lighting_path = "forward"\nshadow_map_size = 2048\nmax_lights = 32\n', encoding="utf8"

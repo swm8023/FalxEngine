@@ -15,7 +15,8 @@ exclude = [
 ]
 members = [
   "engine/macros/render-graph", "engine/macros/component",
-  "engine/runtime",
+  # A literal engine/runtime member overrides exclusions for nested path dependencies.
+  "engine/[r]untime",
   "engine/gameplay",
   "engine/launchers/editor-win", "engine/launchers/web", "engine/launchers/web-server", "engine/launchers/native", "engine/launchers/android",
   "engine/editor",

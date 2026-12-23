@@ -82,7 +82,7 @@ pub fn build(
         settings,
         registry,
         &Default::default(),
-    );
+    )?;
     boot.cloud = Some(CloudManifest {
         project: ticket.project.clone(),
         cooker: ticket.cooker,
@@ -117,10 +117,25 @@ pub fn build(
         if release::digest(&bytes) != hash {
             return Err(format!("damaged build cache for {uid}").into());
         }
-        let asset = falx_runtime::fileloader::cooked::CookedAsset::decode(kind, &bytes)?;
+        let mut asset = falx_runtime::fileloader::cooked::CookedAsset::decode(kind, &bytes)?;
+        // Keep the raw cooker cache reusable. Resolve instance defaults in the
+        // published copy before collecting UI, script and font dependencies.
+        let bytes = if matches!(
+            kind,
+            falx_runtime::fileloader::uid::ResourceKind::Scene
+                | falx_runtime::fileloader::uid::ResourceKind::UiLayout
+        ) {
+            falx_build::cook::resolve_bindings(&mut asset, registry, &|path| {
+                store.read_file(path)
+            })?;
+            falx_build::cook::encode_fcook_storage(&asset)?
+        } else {
+            bytes
+        };
         roots.extend(asset.dependencies());
         assets.insert(uid, release::publish_object(&dir, &bytes)?);
     }
+    boot.ui_layouts.retain(|_, uid| assets.contains_key(uid));
     let manifest = Manifest {
         protocol: release::PROTOCOL,
         abi: release::GAMEPLAY_ABI,

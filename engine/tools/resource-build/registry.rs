@@ -212,11 +212,11 @@ pub fn scan_workspace(
 
         if lower.ends_with(".scene.toml") {
             let scene = SceneToml::parse(&rel_path, source_bytes)?;
-            for lightmap in scene
-                .entities
-                .iter()
-                .filter_map(|e| e.read::<falx_runtime::ecs::fields::MeshRendererSpec>().ok()??.lightmap)
-            {
+            for lightmap in scene.entities.iter().filter_map(|e| {
+                e.read::<falx_runtime::ecs::fields::MeshRendererSpec>()
+                    .ok()??
+                    .lightmap
+            }) {
                 usages.insert(lightmap.texture, TextureType::Lightmap);
             }
             let pkg = source_to_package_path(&rel_path, ".scene.toml")?;
@@ -249,7 +249,7 @@ pub fn scan_workspace(
         } else if lower.ends_with(".ui.toml") {
             let ui = UiLayoutToml::parse(&rel_path, source_bytes)?;
             for node in &ui.entities {
-                if let Some(falx_runtime::ecs::fields::Image{value:img}) = node.read()? {
+                if let Some(falx_runtime::ecs::fields::Image { value: img }) = node.read()? {
                     usages.insert(img.texture, TextureType::Ui);
                 }
             }
@@ -472,11 +472,11 @@ pub fn scan_store_with_options(
         if lower.ends_with(".scene.toml") {
             let source_bytes = store.read_file(&rel_path)?;
             let scene = SceneToml::parse(&rel_path, &source_bytes)?;
-            for lightmap in scene
-                .entities
-                .iter()
-                .filter_map(|e| e.read::<falx_runtime::ecs::fields::MeshRendererSpec>().ok()??.lightmap)
-            {
+            for lightmap in scene.entities.iter().filter_map(|e| {
+                e.read::<falx_runtime::ecs::fields::MeshRendererSpec>()
+                    .ok()??
+                    .lightmap
+            }) {
                 usages.insert(lightmap.texture, TextureType::Lightmap);
             }
             let pkg = source_to_package_path(&rel_path, ".scene.toml")?;
@@ -511,7 +511,7 @@ pub fn scan_store_with_options(
             let source_bytes = store.read_file(&rel_path)?;
             let ui = UiLayoutToml::parse(&rel_path, &source_bytes)?;
             for node in &ui.entities {
-                if let Some(falx_runtime::ecs::fields::Image{value:img}) = node.read()? {
+                if let Some(falx_runtime::ecs::fields::Image { value: img }) = node.read()? {
                     usages.insert(img.texture, TextureType::Ui);
                 }
             }
@@ -744,11 +744,7 @@ pub fn find_referencers_in_store(
                 .read_file(&path)
                 .ok()
                 .and_then(|b| AssetMeta::parse(&path, &b).ok())
-                .is_some_and(|m| {
-                    m.model
-                        .as_ref()
-                        .is_some_and(|mm| mm.references(target_uid))
-                })
+                .is_some_and(|m| m.model.as_ref().is_some_and(|mm| mm.references(target_uid)))
         } else {
             false
         };
@@ -779,11 +775,8 @@ pub fn find_referencers(files: &BTreeMap<String, Vec<u8>>, target_uid: AssetUid)
             MaterialToml::parse(path, bytes)
                 .is_ok_and(|m| m.referenced_uids().contains(&target_uid))
         } else if lower.ends_with(".meta") {
-            AssetMeta::parse(path, bytes).is_ok_and(|m| {
-                m.model
-                    .as_ref()
-                    .is_some_and(|mm| mm.references(target_uid))
-            })
+            AssetMeta::parse(path, bytes)
+                .is_ok_and(|m| m.model.as_ref().is_some_and(|mm| mm.references(target_uid)))
         } else {
             false
         };

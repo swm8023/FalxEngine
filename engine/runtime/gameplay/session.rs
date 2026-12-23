@@ -63,7 +63,9 @@ pub enum DeferredGameplayCmd {
 /// Mutable runtime context passed into `GameplayHost` hooks (`on_start`, `on_ui_event`,
 /// `on_update`, `on_stop`).
 pub struct GameplayContext<'a> {
-    pub owner:Option<Entity>,pub page:Option<AssetUid>,pub properties:&'a Values,
+    pub owner: Option<Entity>,
+    pub page: Option<AssetUid>,
+    pub properties: &'a Values,
     pub world: &'a mut World,
     pub assets: &'a AssetStore,
     pub instance: &'a mut GameInstance,
@@ -152,28 +154,56 @@ fn resolve_asset_ref(
         .map(|(_, &uid)| uid)
 }
 
-
-use crate::ecs::{Entity,fields::{Binding,Scripts,UiDocument}};
-use crate::gameplay::properties::{self,Values};
+use crate::ecs::{
+    Entity,
+    fields::{Binding, Scripts, UiDocument},
+};
+use crate::gameplay::properties::{self, Values};
 use crate::ui::UiInstance;
-#[derive(Clone,Copy,Debug,Eq,PartialEq)]
-struct Mount{asset:AssetUid,instance:AssetUid}
-struct Instance{
-  owner:Option<Entity>,
-  binding:Option<Binding>,
-  properties:Values,
-  page:Option<AssetUid>,
-  started:bool,
-  label:String,
-  host:Box<dyn GameplayHost>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Mount {
+    asset: AssetUid,
+    instance: AssetUid,
 }
-#[derive(Clone,Copy)]
-enum Hook<'a>{Start,Event(&'a UiEvent),Update(f32),Stop}
-impl Instance{
- fn matches(&self,owner:Entity,binding:&Binding)->bool{self.owner==Some(owner)&&self.binding.as_ref()==Some(binding)}
- fn accepts(&self,w:&World,event:&UiEvent)->bool{
-    self.owner.is_none()||self.page.is_some_and(|p|w.ecs.get::<UiInstance>(event.entity()).is_some_and(|i|p==i.0))
- }
+pub(super) fn local_entity(w: &World, owner: Option<Entity>, id: u32) -> Option<Entity> {
+    if let Some(page) = owner.and_then(|e| w.ecs.get::<UiInstance>(e)) {
+        return w
+            .ecs
+            .get_resource::<crate::ui::UiIdIndex>()?
+            .by_persistent
+            .get(&(page.0, id))
+            .copied();
+    }
+    w.source_id_to_entity.get(&id).copied()
+}
+struct Instance {
+    owner: Option<Entity>,
+    binding: Option<Binding>,
+    properties: Values,
+    page: Option<AssetUid>,
+    started: bool,
+    label: String,
+    host: Box<dyn GameplayHost>,
+}
+#[derive(Clone, Copy)]
+enum Hook<'a> {
+    Start,
+    Event(&'a UiEvent),
+    Update(f32),
+    Stop,
+}
+impl Instance {
+    fn matches(&self, owner: Entity, binding: &Binding) -> bool {
+        self.owner == Some(owner) && self.binding.as_ref() == Some(binding)
+    }
+    fn accepts(&self, w: &World, event: &UiEvent) -> bool {
+        self.owner.is_none()
+            || self.page.is_some_and(|p| {
+                w.ecs
+                    .get::<UiInstance>(event.entity())
+                    .is_some_and(|i| p == i.0)
+            })
+    }
 }
 
 /// Active Play simulation session managing script instances,
@@ -183,8 +213,11 @@ pub struct PlaySession {
     pub status: PlayStatus,
     pub instance: GameInstance,
     pub active_scene_uid: Option<AssetUid>,
-    order:Vec<u32>,instances:Vec<Instance>,mounts:BTreeMap<Entity,Mount>,
-    scripted:bool, waiting_seconds:f32,
+    order: Vec<u32>,
+    instances: Vec<Instance>,
+    mounts: BTreeMap<Entity, Mount>,
+    scripted: bool,
+    waiting_seconds: f32,
     pending_scene_switch: Option<AssetUid>,
     scene_stream_requested: Option<AssetUid>,
     stop_requested: bool,
@@ -200,7 +233,11 @@ impl PlaySession {
             status: PlayStatus::Running,
             instance: GameInstance::default(),
             active_scene_uid: None,
-            order:vec![],instances:vec![],mounts:BTreeMap::new(),scripted:false,waiting_seconds:0.0,
+            order: vec![],
+            instances: vec![],
+            mounts: BTreeMap::new(),
+            scripted: false,
+            waiting_seconds: 0.0,
             pending_scene_switch: None,
             scene_stream_requested: None,
             stop_requested: false,
@@ -211,15 +248,31 @@ impl PlaySession {
     }
 
     /// Transition after stopping old instances. GameInstance survives a change of map.
-    pub fn bind_scene(&mut self,scene_uid:Option<AssetUid>,scene:&SceneAsset){
-        self.active_scene_uid=scene_uid;
-        self.mounts.clear();self.instances.clear();self.waiting_seconds=0.;
-        self.order=scene.entities.iter().map(|r|r.id).collect();
-        self.scripted=scene.entities.iter().any(|r|r.read::<Scripts>().ok().flatten().is_some_and(|b|b.bindings.iter().any(|b|b.enabled)));
-        self.pending_scene_switch=None;self.scene_stream_requested=None;
+    pub fn bind_scene(&mut self, scene_uid: Option<AssetUid>, scene: &SceneAsset) {
+        self.active_scene_uid = scene_uid;
+        self.mounts.clear();
+        self.instances.clear();
+        self.waiting_seconds = 0.;
+        self.order = scene.entities.iter().map(|r| r.id).collect();
+        self.scripted = scene.entities.iter().any(|r| {
+            r.read::<Scripts>()
+                .ok()
+                .flatten()
+                .is_some_and(|b| b.bindings.iter().any(|b| b.enabled))
+        });
+        self.pending_scene_switch = None;
+        self.scene_stream_requested = None;
     }
-    pub fn set_rust_host(&mut self,host:Box<dyn GameplayHost>){
-       self.instances.push(Instance{host,label:"native".into(),properties:Values::new(),owner:None,page:None,binding:None,started:false});
+    pub fn set_rust_host(&mut self, host: Box<dyn GameplayHost>) {
+        self.instances.push(Instance {
+            host,
+            label: "native".into(),
+            properties: Values::new(),
+            owner: None,
+            page: None,
+            binding: None,
+            started: false,
+        });
     }
     pub fn set_paused(&mut self, paused: bool) {
         match (&self.status, paused) {
@@ -237,7 +290,9 @@ impl PlaySession {
         matches!(self.status, PlayStatus::Paused)
     }
 
-    pub fn has_scripts(&self)->bool{self.scripted||!self.instances.is_empty()}
+    pub fn has_scripts(&self) -> bool {
+        self.scripted || !self.instances.is_empty()
+    }
 
     pub fn fault_message(&self) -> Option<&str> {
         match &self.status {
@@ -272,132 +327,281 @@ impl PlaySession {
     }
 
     /// Reconcile mounts before layout and hit testing, preserving unaffected instances.
-    pub(crate) fn reconcile_ui(&mut self, world:&mut World,assets:&AssetStore){
-        if !self.is_running(){return;}
-        let mut stale=Vec::new();
-        for (&e,m) in &self.mounts{
-            if world.ecs.get::<UiDocument>(e).is_none_or(|ui|ui.asset!=m.asset){stale.push(e)}
+    pub(crate) fn reconcile_ui(&mut self, world: &mut World, assets: &AssetStore) {
+        if !self.is_running() {
+            return;
         }
-        for e in stale{
-            let m=self.mounts.remove(&e).unwrap();
-            self.stop_page(world,assets,m.instance);
-            unmount_ui_layout(&mut world.ecs,m.instance);
-        }
-        for &id in &self.order{
-            let Some(&owner)=world.source_id_to_entity.get(&id) else {continue};
-            let Some(doc)=world.ecs.get::<UiDocument>(owner) else {continue};
-            if self.mounts.contains_key(&owner){continue}
-            let asset=doc.asset;
-            let Some((_,layout))=assets.get_ui_layout_by_uid(asset) else {return};
-            let instance=AssetUid::deterministic("falx.ui.instance",&format!("{}:{id}",asset));
-            let mut page=(*layout).clone();
-            page.default_font=page.default_font.or(self.config.default_font);
-            if let Err(err)=mount_ui_layout(&mut world.ecs,instance,&page){
-                self.fault("ui_mount",format!("entity {id} layout {asset}: {err}"));return
+        let mut stale = Vec::new();
+        for (&e, m) in &self.mounts {
+            if world
+                .ecs
+                .get::<UiDocument>(e)
+                .is_none_or(|ui| ui.asset != m.asset)
+            {
+                stale.push(e)
             }
-            self.mounts.insert(owner,Mount{asset,instance});
+        }
+        for e in stale {
+            let m = self.mounts.remove(&e).unwrap();
+            self.stop_page(world, assets, m.instance);
+            unmount_ui_layout(&mut world.ecs, m.instance);
+        }
+        for &id in &self.order {
+            let Some(&owner) = world.source_id_to_entity.get(&id) else {
+                continue;
+            };
+            let Some(doc) = world.ecs.get::<UiDocument>(owner) else {
+                continue;
+            };
+            if self.mounts.contains_key(&owner) {
+                continue;
+            }
+            let asset = doc.asset;
+            let Some((_, layout)) = assets.get_ui_layout_by_uid(asset) else {
+                return;
+            };
+            let instance = AssetUid::deterministic("falx.ui.instance", &format!("{}:{id}", asset));
+            let mut page = (*layout).clone();
+            page.default_font = page.default_font.or(self.config.default_font);
+            if let Err(err) = mount_ui_layout(&mut world.ecs, instance, &page) {
+                self.fault("ui_mount", format!("entity {id} layout {asset}: {err}"));
+                return;
+            }
+            self.mounts.insert(owner, Mount { asset, instance });
         }
     }
-    fn invoke(&mut self,item:&mut Instance,hook:Hook<'_>,world:&mut World,assets:&AssetStore){
-        let mut deferred=Vec::new();
-        let mut ctx=GameplayContext{
-          world,assets,instance:&mut self.instance,deferred:&mut deferred,logs:&mut self.logs,
-          scenes:&self.config.scenes,ui_layouts:&self.config.ui_layouts,owner:item.owner,page:item.page,properties:&item.properties
+    fn invoke(
+        &mut self,
+        item: &mut Instance,
+        hook: Hook<'_>,
+        world: &mut World,
+        assets: &AssetStore,
+    ) {
+        let mut deferred = Vec::new();
+        let mut ctx = GameplayContext {
+            world,
+            assets,
+            instance: &mut self.instance,
+            deferred: &mut deferred,
+            logs: &mut self.logs,
+            scenes: &self.config.scenes,
+            ui_layouts: &self.config.ui_layouts,
+            owner: item.owner,
+            page: item.page,
+            properties: &item.properties,
         };
-        let (name,result)=match hook{
-          Hook::Start=>("on_start",item.host.on_start(&mut ctx)),
-          Hook::Event(ev)=>("on_ui_event",item.host.on_ui_event(&mut ctx,ev)),
-          Hook::Update(dt)=>("on_update",item.host.on_update(&mut ctx,dt)),
-          Hook::Stop=>("on_stop",item.host.on_stop(&mut ctx)),
+        let (name, result) = match hook {
+            Hook::Start => ("on_start", item.host.on_start(&mut ctx)),
+            Hook::Event(ev) => ("on_ui_event", item.host.on_ui_event(&mut ctx, ev)),
+            Hook::Update(dt) => ("on_update", item.host.on_update(&mut ctx, dt)),
+            Hook::Stop => ("on_stop", item.host.on_stop(&mut ctx)),
         };
-        if let Err(err)=result{self.fault(name,format!("{}: {err}",item.label));return;}
-        if matches!(hook,Hook::Start){item.started=true;}
-        if !matches!(hook,Hook::Stop){self.flush_deferred(world,assets,deferred);}
+        if let Err(err) = result {
+            self.fault(name, format!("{}: {err}", item.label));
+            return;
+        }
+        if matches!(hook, Hook::Start) {
+            item.started = true;
+        }
+        if !matches!(hook, Hook::Stop) {
+            self.flush_deferred(world, assets, deferred);
+        }
     }
-    fn stop_page(&mut self,w:&mut World,a:&AssetStore,page:AssetUid){
-        let old=std::mem::take(&mut self.instances);
+    fn stop_page(&mut self, w: &mut World, a: &AssetStore, page: AssetUid) {
+        let old = std::mem::take(&mut self.instances);
         for mut item in old {
-           if item.page==Some(page){
-              if item.started{self.invoke(&mut item,Hook::Stop,w,a);}
-           }else{self.instances.push(item)}
+            if item.page == Some(page) {
+                if item.started {
+                    self.invoke(&mut item, Hook::Stop, w, a);
+                }
+            } else {
+                self.instances.push(item)
+            }
         }
     }
-    fn desired(&self,w:&mut World)->Vec<(Entity,Binding)>{
-        let mut rows=Vec::new();
-        let mut add=|e:Entity,b:&Scripts|{
-            for binding in &b.bindings{if binding.enabled{rows.push((e,binding.clone()));}}
+    fn desired(&self, w: &mut World) -> Vec<(Entity, Binding)> {
+        let mut rows = Vec::new();
+        let mut add = |e: Entity, b: &Scripts| {
+            for binding in &b.bindings {
+                if binding.enabled {
+                    rows.push((e, binding.clone()));
+                }
+            }
         };
-        for id in &self.order{
-           if let Some(&entity)=w.source_id_to_entity.get(id)&&let Some(list)=w.ecs.get::<Scripts>(entity){add(entity,list);}
+        for id in &self.order {
+            if let Some(&entity) = w.source_id_to_entity.get(id)
+                && let Some(list) = w.ecs.get::<Scripts>(entity)
+            {
+                add(entity, list);
+            }
         }
-        let mut ui=w.ecs.query::<(Entity,&UiInstance,&Scripts)>().iter(&w.ecs).collect::<Vec<_>>();
-        ui.sort_by_key(|(_,i,_)|(i.1,i.2));
-        for(e,_,b)in ui{add(e,b);}
+        let mut ui = w
+            .ecs
+            .query::<(Entity, &UiInstance, &Scripts)>()
+            .iter(&w.ecs)
+            .collect::<Vec<_>>();
+        ui.sort_by_key(|(_, i, _)| (i.1, i.2));
+        for (e, _, b) in ui {
+            add(e, b);
+        }
         rows
     }
-    fn prepare(&self,w:&World,asset:&crate::fileloader::cooked::ScriptAsset,e:Entity,binding:Binding)->Result<Instance>{
-        let props=properties::resolve(&asset.source,&binding.overrides)?;
-        let mut page=w.ecs.get::<UiInstance>(e).map(|i|i.0).or_else(||self.mounts.get(&e).map(|m|m.instance));
-        for (name,value) in &props{
-            if let Some(id)=value["entity"].as_u64(){
-               let target=w.source_id_to_entity.get(&(id as u32)).copied().filter(|e|w.ecs.entities().contains(*e)).ok_or_else(||crate::foundation::Error(format!("{name}: missing entity {id}")))?;
-               if let Some(key)=value["component"].as_str(){
-                   let desc=crate::ecs::document::registry().get(key)?;
-                   if (desc.read)(&w.ecs,target)?.is_none(){return Err(crate::foundation::Error(format!("{name}: entity {id} has no {key}")));}
-                   if key=="falx.ui_document"{page=self.mounts.get(&target).map(|m|m.instance);}
-               }
-            }
-        }
-        let host=RhaiGameplayHost::compile(&asset.name,&asset.source,self.config.max_operations_per_frame)?;
-        let id=w.ecs.get::<crate::ecs::document::PersistentId>(e).map(|p|p.0).unwrap_or(0);
-        Ok(Instance{label:format!("{} entity {id} binding {}",asset.name,binding.key),owner:Some(e),binding:Some(binding),page,properties:props,started:false,host:Box::new(host)})
-    }
-    pub(crate) fn step_gameplay(&mut self,w:&mut World,a:&AssetStore,ui_events:&[UiEvent],dt:f32){
-        if !self.is_running(){return}
-        let desired=self.desired(w);
-        let mut active=Vec::new();
-        let mut old=Vec::new();
-        for mut item in std::mem::take(&mut self.instances){
-           if item.owner.is_none(){active.push(item);}
-           else if desired.iter().any(|(e,b)|item.matches(*e,b)){old.push(item);}
-           else if item.started{self.invoke(&mut item,Hook::Stop,w,a);}
-        }
-        // Streaming may span frames. Do not call a script before its referenced UI has a layout.
-        let missing=self.order.iter().filter_map(|id|w.source_id_to_entity.get(id)).find_map(|e|w.ecs.get::<UiDocument>(*e).filter(|_|!self.mounts.contains_key(e)).map(|ui|ui.asset))
-         .or_else(||desired.iter().find(|(_,b)|a.get_script_by_uid(b.script).is_none()).map(|(_,b)|b.script));
-        if let Some(uid)=missing{
-            self.waiting_seconds+=dt.max(0.);
-            if self.waiting_seconds>30.0{self.fault("load",format!("required asset {uid} failed to load"));}
-            active.extend(old);self.instances=active;return;
-        }
-        self.waiting_seconds=0.;
-        for (e,b) in desired{
-            if let Some(i)=old.iter().position(|x|x.matches(e,&b)){active.push(old.remove(i));continue;}
-            let (_,script)=a.get_script_by_uid(b.script).unwrap();
-            let key=b.key;
-            match self.prepare(w,&script,e,b){
-                Ok(item)=>active.push(item),
-                Err(err)=>{
-                    let id=w.ecs.get::<crate::ecs::document::PersistentId>(e).map(|p|p.0).unwrap_or(0);
-                    self.fault("script_compile",format!("{} entity {id} binding {key}: {err}",script.name));break
+    fn prepare(
+        &self,
+        w: &World,
+        asset: &crate::fileloader::cooked::ScriptAsset,
+        e: Entity,
+        binding: Binding,
+    ) -> Result<Instance> {
+        let props = properties::resolve(&asset.source, &binding.overrides)?;
+        let mut page = w
+            .ecs
+            .get::<UiInstance>(e)
+            .map(|i| i.0)
+            .or_else(|| self.mounts.get(&e).map(|m| m.instance));
+        for (name, value) in &props {
+            if let Some(id) = value["entity"].as_u64() {
+                let target = local_entity(w, Some(e), id as u32)
+                    .filter(|e| w.ecs.entities().contains(*e))
+                    .ok_or_else(|| {
+                        crate::foundation::Error(format!("{name}: missing entity {id}"))
+                    })?;
+                if let Some(key) = value["component"].as_str() {
+                    let desc = crate::ecs::document::registry().get(key)?;
+                    if (desc.read)(&w.ecs, target)?.is_none() {
+                        return Err(crate::foundation::Error(format!(
+                            "{name}: entity {id} has no {key}"
+                        )));
+                    }
+                    if key == "falx.ui_document" {
+                        page = self.mounts.get(&target).map(|m| m.instance);
+                    }
                 }
             }
         }
-        for hook in std::iter::once(Hook::Start).chain(ui_events.iter().map(Hook::Event)).chain(std::iter::once(Hook::Update(dt))){
-           for item in &mut active{
-              if !self.is_running()||self.pending_scene_switch.is_some()||self.stop_requested{break}
-              if matches!(hook,Hook::Start)==item.started{continue;}
-              if let Hook::Event(ev)=hook && !item.accepts(w,ev){continue}
-              if item.owner.is_some_and(|e|!w.ecs.entities().contains(e)){continue}
-              self.invoke(item,hook,w,a);
-           }
+        let host = RhaiGameplayHost::compile(
+            &asset.name,
+            &asset.source,
+            self.config.max_operations_per_frame,
+        )?;
+        let id = w
+            .ecs
+            .get::<crate::ecs::document::PersistentId>(e)
+            .map(|p| p.0)
+            .unwrap_or(0);
+        Ok(Instance {
+            label: format!("{} entity {id} binding {}", asset.name, binding.key),
+            owner: Some(e),
+            binding: Some(binding),
+            page,
+            properties: props,
+            started: false,
+            host: Box::new(host),
+        })
+    }
+    pub(crate) fn step_gameplay(
+        &mut self,
+        w: &mut World,
+        a: &AssetStore,
+        ui_events: &[UiEvent],
+        dt: f32,
+    ) {
+        if !self.is_running() {
+            return;
+        }
+        let desired = self.desired(w);
+        let mut active = Vec::new();
+        let mut old = Vec::new();
+        for mut item in std::mem::take(&mut self.instances) {
+            if item.owner.is_none() {
+                active.push(item);
+            } else if desired.iter().any(|(e, b)| item.matches(*e, b)) {
+                old.push(item);
+            } else if item.started {
+                self.invoke(&mut item, Hook::Stop, w, a);
+            }
+        }
+        // Streaming may span frames. Do not call a script before its referenced UI has a layout.
+        let missing = self
+            .order
+            .iter()
+            .filter_map(|id| w.source_id_to_entity.get(id))
+            .find_map(|e| {
+                w.ecs
+                    .get::<UiDocument>(*e)
+                    .filter(|_| !self.mounts.contains_key(e))
+                    .map(|ui| ui.asset)
+            })
+            .or_else(|| {
+                desired
+                    .iter()
+                    .find(|(_, b)| a.get_script_by_uid(b.script).is_none())
+                    .map(|(_, b)| b.script)
+            });
+        if let Some(uid) = missing {
+            self.waiting_seconds += dt.max(0.);
+            if self.waiting_seconds > 30.0 {
+                self.fault("load", format!("required asset {uid} failed to load"));
+            }
+            active.extend(old);
+            self.instances = active;
+            return;
+        }
+        self.waiting_seconds = 0.;
+        for (e, b) in desired {
+            if let Some(i) = old.iter().position(|x| x.matches(e, &b)) {
+                active.push(old.remove(i));
+                continue;
+            }
+            let (_, script) = a.get_script_by_uid(b.script).unwrap();
+            let key = b.key;
+            match self.prepare(w, &script, e, b) {
+                Ok(item) => active.push(item),
+                Err(err) => {
+                    let id = w
+                        .ecs
+                        .get::<crate::ecs::document::PersistentId>(e)
+                        .map(|p| p.0)
+                        .unwrap_or(0);
+                    self.fault(
+                        "script_compile",
+                        format!("{} entity {id} binding {key}: {err}", script.name),
+                    );
+                    break;
+                }
+            }
+        }
+        for hook in std::iter::once(Hook::Start)
+            .chain(ui_events.iter().map(Hook::Event))
+            .chain(std::iter::once(Hook::Update(dt)))
+        {
+            for item in &mut active {
+                if !self.is_running() || self.pending_scene_switch.is_some() || self.stop_requested
+                {
+                    break;
+                }
+                if matches!(hook, Hook::Start) == item.started {
+                    continue;
+                }
+                if let Hook::Event(ev) = hook
+                    && !item.accepts(w, ev)
+                {
+                    continue;
+                }
+                if item.owner.is_some_and(|e| !w.ecs.entities().contains(e)) {
+                    continue;
+                }
+                self.invoke(item, hook, w, a);
+            }
         }
         active.extend(old);
-        self.instances=active;
+        self.instances = active;
     }
-    pub(crate) fn stop_host(&mut self,w:&mut World,a:&AssetStore){
-        for mut item in std::mem::take(&mut self.instances){
-           if item.started{self.invoke(&mut item,Hook::Stop,w,a);}
+    pub(crate) fn stop_host(&mut self, w: &mut World, a: &AssetStore) {
+        for mut item in std::mem::take(&mut self.instances) {
+            if item.started {
+                self.invoke(&mut item, Hook::Stop, w, a);
+            }
         }
     }
     fn flush_deferred(

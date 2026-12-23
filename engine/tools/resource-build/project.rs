@@ -2,7 +2,8 @@ use falx_runtime::render::{LightingPath, PostProcessSettings};
 use falx_runtime::{
     fileloader::{
         cooked::{
-            AlphaMode,AnimationClipAsset,DetailLayer,EmissiveAnimation,MaterialAsset,SceneAsset,TrackProperty,TransformTrack,Transmission,UiLayoutAsset,UiNodeDef,
+            AlphaMode, AnimationClipAsset, DetailLayer, EmissiveAnimation, MaterialAsset,
+            SceneAsset, TrackProperty, TransformTrack, Transmission, UiLayoutAsset, UiNodeDef,
         },
         uid::{AssetUid, builtin_uids},
     },
@@ -423,8 +424,16 @@ impl AnimationToml {
     }
 }
 
-pub use falx_runtime::ecs::{document::{Document,Record},fields::{CameraSpec as CameraToml, LightSpec as LightToml, EnvironmentSpec as EnvironmentToml, MeshRendererSpec as MeshRendererToml, AnimatorSpec as AnimatorToml}};
-use falx_runtime::ecs::fields::{DisplayName, Hierarchy, Pose,Visible,UiDocument,Binding,Scripts};
+use falx_runtime::ecs::fields::{
+    Binding, DisplayName, Hierarchy, Pose, Scripts, UiDocument, Visible,
+};
+pub use falx_runtime::ecs::{
+    document::{Document, Record},
+    fields::{
+        AnimatorSpec as AnimatorToml, CameraSpec as CameraToml, EnvironmentSpec as EnvironmentToml,
+        LightSpec as LightToml, MeshRendererSpec as MeshRendererToml,
+    },
+};
 
 /// Creation defaults only. Extra registered components live in the world and never pass through a template.
 #[derive(Clone, Debug, PartialEq)]
@@ -443,81 +452,180 @@ pub struct SceneTemplate {
     pub animator: Option<AnimatorToml>,
 }
 impl SceneTemplate {
- pub fn create(self,order:u32)->Record{
- let mut row=Record::new(self.id);
- row.put(DisplayName{value:self.name});row.put(Hierarchy{parent:self.parent,order});
- row.put(Pose{translation:self.position,rotation:self.rotation,scale:self.scale});
- row.put(Visible{value:self.visible});
- if let Some(x)=self.mesh_renderer{row.put(x);}
-if let Some(x)=self.light{row.put(x);}
-if let Some(x)=self.camera{row.put(x);}
-if let Some(x)=self.environment{row.put(x);}
-if let Some(x)=self.animator{row.put(x);}
- row
- }
+    pub fn create(self, order: u32) -> Record {
+        let mut row = Record::new(self.id);
+        row.put(DisplayName { value: self.name });
+        row.put(Hierarchy {
+            parent: self.parent,
+            order,
+        });
+        row.put(Pose {
+            translation: self.position,
+            rotation: self.rotation,
+            scale: self.scale,
+        });
+        row.put(Visible {
+            value: self.visible,
+        });
+        if let Some(x) = self.mesh_renderer {
+            row.put(x);
+        }
+        if let Some(x) = self.light {
+            row.put(x);
+        }
+        if let Some(x) = self.camera {
+            row.put(x);
+        }
+        if let Some(x) = self.environment {
+            row.put(x);
+        }
+        if let Some(x) = self.animator {
+            row.put(x);
+        }
+        row
+    }
 }
-#[derive(Clone,Debug,PartialEq)]
-pub struct Source<const UI:bool>(pub Document);
-pub type SceneToml=Source<false>;
-pub type UiLayoutToml=Source<true>;
-impl<const UI:bool> std::ops::Deref for Source<UI>{type Target=Document;fn deref(&self)->&Document{&self.0}}
-impl<const UI:bool> std::ops::DerefMut for Source<UI>{fn deref_mut(&mut self)->&mut Document{&mut self.0}}
-impl<const UI:bool> Source<UI>{
- pub fn parse(path:&str,bytes:&[u8])->Result<Self>{
-   let mut d:Document=toml::from_slice(bytes).map_err(|e|Error(format!("{path}: expected falx.ecs v1: {e}")))?;
-   ensure(d.kind==if UI{"ui"}else{"scene"},&format!("{path}: incorrect asset kind"))?;
-   d.normalize().map_err(|e|Error(format!("{path}: {e}")))?;
-   Ok(Self(d))
- }
- pub fn to_toml_bytes(&self)->Result<Vec<u8>>{
-   let mut d=self.0.clone();d.normalize()?;
-   toml::to_string_pretty(&d).map(String::into_bytes).map_err(|e|Error(e.to_string()))
- }
- pub fn referenced_uids(&self)->Vec<AssetUid>{self.dependencies()}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source<const UI: bool>(pub Document);
+pub type SceneToml = Source<false>;
+pub type UiLayoutToml = Source<true>;
+impl<const UI: bool> std::ops::Deref for Source<UI> {
+    type Target = Document;
+    fn deref(&self) -> &Document {
+        &self.0
+    }
 }
-impl Source<false>{
- pub fn new(uid:AssetUid,name:String,nodes:Vec<SceneTemplate>)->Self{
-   let mut d=Document::new("scene",uid,name);
-   d.next_id=nodes.iter().map(|e|e.id).max().unwrap_or(0).saturating_add(1);
-   d.entities=nodes.into_iter().enumerate().map(|(i,n)|n.create(i as u32)).collect();
-   Self(d)
- }
- pub fn with_controller(mut self,script:AssetUid,ui:AssetUid)->Self{
-    let mut row=Record::new(self.next_id);
-    row.put(DisplayName{value:"Controller".into()});
-    row.put(Hierarchy{parent:None,order:self.entities.len() as u32});
-    row.put(Pose{translation:[0.;3],rotation:[0.;3],scale:[1.;3]});
-    row.put(UiDocument{asset:ui});
-    row.put(Scripts{bindings:vec![Binding{key:1,enabled:true,script,overrides:Default::default()}]});
-    self.next_id+=1; self.entities.push(row);self
- }
- pub fn to_cooked(&self)->Result<SceneAsset>{Self(self.for_play()?).editor_scene()}
- pub fn editor_scene(&self)->Result<SceneAsset>{
-    let scene=SceneAsset{name:self.name.clone(),entities:self.entities.clone(),..Default::default()};
-    scene.validate()?; Ok(scene)
- }
- pub fn from_cooked(uid:AssetUid,scene:&SceneAsset)->Self{
-    let mut d=Document::new("scene",uid,scene.name.clone());
-    d.entities=scene.entities.clone();
-    d.next_id=d.entities.iter().map(|e|e.id).max().unwrap_or(0).saturating_add(1);
-    Self(d)
- }
+impl<const UI: bool> std::ops::DerefMut for Source<UI> {
+    fn deref_mut(&mut self) -> &mut Document {
+        &mut self.0
+    }
 }
-impl Source<true>{
- pub fn new(uid:AssetUid,name:String,font:Option<AssetUid>,nodes:Vec<UiNodeDef>)->Self{
-    Self::from_cooked(uid,&UiLayoutAsset{name,default_font:font,nodes:UiLayoutAsset::records(nodes)})
- }
- pub fn to_cooked(&self)->Result<UiLayoutAsset>{Self(self.for_play()?).editor_layout()}
- pub fn editor_layout(&self)->Result<UiLayoutAsset>{
-    let layout=UiLayoutAsset{name:self.name.clone(),default_font:self.default_font,nodes:self.entities.clone()};
-    layout.validate()?;Ok(layout)
- }
- pub fn from_cooked(uid:AssetUid,layout:&UiLayoutAsset)->Self{
-    let mut d=Document::new("ui",uid,layout.name.clone());
-    d.default_font=layout.default_font;d.entities=layout.nodes.clone();
-    d.next_id=d.entities.iter().map(|e|e.id).max().unwrap_or(0).saturating_add(1);
-    Self(d)
- }
+impl<const UI: bool> Source<UI> {
+    pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
+        let mut d: Document = toml::from_slice(bytes)
+            .map_err(|e| Error(format!("{path}: expected falx.ecs v1: {e}")))?;
+        ensure(
+            d.kind == if UI { "ui" } else { "scene" },
+            &format!("{path}: incorrect asset kind"),
+        )?;
+        d.normalize().map_err(|e| Error(format!("{path}: {e}")))?;
+        Ok(Self(d))
+    }
+    pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
+        let mut d = self.0.clone();
+        d.normalize()?;
+        toml::to_string_pretty(&d)
+            .map(String::into_bytes)
+            .map_err(|e| Error(e.to_string()))
+    }
+    pub fn referenced_uids(&self) -> Vec<AssetUid> {
+        self.dependencies()
+    }
+}
+impl Source<false> {
+    pub fn new(uid: AssetUid, name: String, nodes: Vec<SceneTemplate>) -> Self {
+        let mut d = Document::new("scene", uid, name);
+        d.next_id = nodes
+            .iter()
+            .map(|e| e.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        d.entities = nodes
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| n.create(i as u32))
+            .collect();
+        Self(d)
+    }
+    pub fn with_controller(mut self, script: AssetUid, ui: AssetUid) -> Self {
+        let mut row = Record::new(self.next_id);
+        row.put(DisplayName {
+            value: "Controller".into(),
+        });
+        row.put(Hierarchy {
+            parent: None,
+            order: self.entities.len() as u32,
+        });
+        row.put(Pose {
+            translation: [0.; 3],
+            rotation: [0.; 3],
+            scale: [1.; 3],
+        });
+        row.put(UiDocument { asset: ui });
+        row.put(Scripts {
+            bindings: vec![Binding {
+                key: 1,
+                enabled: true,
+                script,
+                overrides: Default::default(),
+            }],
+        });
+        self.next_id += 1;
+        self.entities.push(row);
+        self
+    }
+    pub fn to_cooked(&self) -> Result<SceneAsset> {
+        Self(self.for_play()?).editor_scene()
+    }
+    pub fn editor_scene(&self) -> Result<SceneAsset> {
+        let scene = SceneAsset {
+            name: self.name.clone(),
+            entities: self.entities.clone(),
+            ..Default::default()
+        };
+        scene.validate()?;
+        Ok(scene)
+    }
+    pub fn from_cooked(uid: AssetUid, scene: &SceneAsset) -> Self {
+        let mut d = Document::new("scene", uid, scene.name.clone());
+        d.entities = scene.entities.clone();
+        d.next_id = d
+            .entities
+            .iter()
+            .map(|e| e.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        Self(d)
+    }
+}
+impl Source<true> {
+    pub fn new(uid: AssetUid, name: String, font: Option<AssetUid>, nodes: Vec<UiNodeDef>) -> Self {
+        Self::from_cooked(
+            uid,
+            &UiLayoutAsset {
+                name,
+                default_font: font,
+                nodes: UiLayoutAsset::records(nodes),
+            },
+        )
+    }
+    pub fn to_cooked(&self) -> Result<UiLayoutAsset> {
+        Self(self.for_play()?).editor_layout()
+    }
+    pub fn editor_layout(&self) -> Result<UiLayoutAsset> {
+        let layout = UiLayoutAsset {
+            name: self.name.clone(),
+            default_font: self.default_font,
+            nodes: self.entities.clone(),
+        };
+        layout.validate()?;
+        Ok(layout)
+    }
+    pub fn from_cooked(uid: AssetUid, layout: &UiLayoutAsset) -> Self {
+        let mut d = Document::new("ui", uid, layout.name.clone());
+        d.default_font = layout.default_font;
+        d.entities = layout.nodes.clone();
+        d.next_id = d
+            .entities
+            .iter()
+            .map(|e| e.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        Self(d)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -595,9 +703,7 @@ mod tests {
 
     #[test]
     fn project_manifest_scene_gameplay_and_ui_layout_toml_roundtrip() {
-        use falx_runtime::fileloader::cooked::{
-            UiImageDef, UiImageScaleMode, UiVal, UiWidgetDef,
-        };
+        use falx_runtime::fileloader::cooked::{UiImageDef, UiImageScaleMode, UiVal, UiWidgetDef};
         let s1 = AssetUid::deterministic("demo", "/assets/scenes/title");
         let s2 = AssetUid::deterministic("demo", "/assets/scenes/arena");
         let gm = AssetUid::deterministic("demo", "/scripts/title_mode");
@@ -605,10 +711,9 @@ mod tests {
         let font = AssetUid::deterministic("demo", "/assets/fonts/sans");
         let tex = AssetUid::deterministic("demo", "/assets/textures/panel");
 
-        let legacy = ProjectManifest::parse(
-            format!("name = 'Legacy'\nentry_scene = '{s1}'\n").as_bytes(),
-        )
-        .unwrap();
+        let legacy =
+            ProjectManifest::parse(format!("name = 'Legacy'\nentry_scene = '{s1}'\n").as_bytes())
+                .unwrap();
         assert_eq!(legacy.effective_editor_startup_scene(), s1);
 
         let full = ProjectManifest {
@@ -623,7 +728,7 @@ mod tests {
         assert_eq!(reparsed, full);
         assert_eq!(reparsed.effective_editor_startup_scene(), s2);
 
-        let scene = SceneToml::new(s1,"Title".into(),vec![]).with_controller(gm,ui);
+        let scene = SceneToml::new(s1, "Title".into(), vec![]).with_controller(gm, ui);
         let scene_reparsed =
             SceneToml::parse("title.scene.toml", &scene.to_toml_bytes().unwrap()).unwrap();
         assert_eq!(scene_reparsed, scene);
@@ -652,7 +757,7 @@ mod tests {
             ..Default::default()
         };
         child.style.width = UiVal::Px(120.0);
-        let layout = UiLayoutToml::new(ui,"TitleLayout".into(),Some(font),vec![root, child]);
+        let layout = UiLayoutToml::new(ui, "TitleLayout".into(), Some(font), vec![root, child]);
         let layout_reparsed =
             UiLayoutToml::parse("title.ui.toml", &layout.to_toml_bytes().unwrap()).unwrap();
         assert_eq!(layout_reparsed, layout);

@@ -182,7 +182,7 @@ pub fn create_scene_asset(
         "scene file already exists",
     )?;
     let uid = AssetUid::generate(project.files.len() as u64 + 17, hash_str(&rel));
-    let scene = SceneToml::new(uid,name.to_owned(),Vec::new());
+    let scene = SceneToml::new(uid, name.to_owned(), Vec::new());
     let bytes = scene.to_toml_bytes()?;
     let source_hash = hex_encode(&sha256(&bytes)[..16]);
     let package_path = source_to_package_path(&rel, ".scene.toml")?;
@@ -318,8 +318,8 @@ pub fn prepare_texture_meta_write(
     ensure(meta.kind == MetaKind::Texture, "asset is not a texture")?;
     meta.texture = Some(updated_tex_meta);
     let bytes = meta.to_toml_bytes()?;
-    let content = String::from_utf8(bytes.clone())
-        .map_err(|_| Error("non-UTF8 texture meta".into()))?;
+    let content =
+        String::from_utf8(bytes.clone()).map_err(|_| Error("non-UTF8 texture meta".into()))?;
     project.set_file(meta_path.clone(), bytes);
     Ok((meta_path, content))
 }
@@ -358,8 +358,8 @@ pub fn prepare_model_slot_write(
         model_meta.material_overrides.remove(slot_key);
     }
     let bytes = meta.to_toml_bytes()?;
-    let content = String::from_utf8(bytes.clone())
-        .map_err(|_| Error("non-UTF8 model meta".into()))?;
+    let content =
+        String::from_utf8(bytes.clone()).map_err(|_| Error("non-UTF8 model meta".into()))?;
     project.set_file(meta_path.clone(), bytes);
     Ok((meta_path, content))
 }
@@ -916,38 +916,52 @@ pub fn cook_play_closure_streaming(
     let mut active_scene = project.active_scene_toml()?.to_cooked()?;
     active_scene.lighting_path = project.settings.lighting_path;
     active_scene.post_process = project.settings.post_process;
-
-    let mut roots: Vec<AssetUid> = CookedAsset::Scene(active_scene.clone()).dependencies();
-    if let Some(u) = project.manifest.default_font {
-        roots.push(u);
-    }
-    for rec in project.registry.records.values() {
-        if !rec.is_builtin
-            && matches!(
-                rec.kind,
-                ResourceKind::Scene
-                    | ResourceKind::Script
-                    | ResourceKind::UiLayout
-                    | ResourceKind::Font
-            )
-        {
-            roots.push(rec.uid);
+    let mut assets = BTreeMap::new();
+    let mut roots = Vec::new();
+    let mut queue =
+        falx_build::cook::collect_project_export_roots(&project.manifest, &project.registry);
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(uid) = queue.pop() {
+        if !visited.insert(uid) {
+            continue;
         }
-    }
-
-    let (mut delta, pending_remote) =
-        cook_closure_streaming(project, &roots, platform, loaded_keys)?;
-    for asset in delta.values_mut() {
-        if let CookedAsset::Scene(sc) = asset {
+        let rec = project
+            .registry
+            .get(uid)
+            .ok_or_else(|| Error(format!("missing Play asset {uid}")))?;
+        let mut asset = if uid == project.active_scene {
+            CookedAsset::Scene(active_scene.clone())
+        } else if matches!(
+            rec.kind,
+            ResourceKind::Scene | ResourceKind::UiLayout | ResourceKind::Script
+        ) && can_cook_locally(project, rec)
+        {
+            LazyCooker::new(&mut project.files, &project.registry).cook_uid(uid, platform)?
+        } else {
+            roots.push(uid);
+            continue;
+        };
+        falx_build::cook::resolve_bindings(&mut asset, &project.registry, &|path| {
+            project
+                .files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| Error(format!("missing script {path}")))
+        })?;
+        if let CookedAsset::Scene(sc) = &mut asset {
             sc.lighting_path = project.settings.lighting_path;
             sc.post_process = project.settings.post_process;
+            if uid == project.active_scene {
+                active_scene = sc.clone();
+            }
         }
+        queue.extend(asset.dependencies());
+        assets.insert(uid, asset);
     }
-    delta.insert(
-        project.active_scene,
-        CookedAsset::Scene(active_scene.clone()),
-    );
-    Ok((active_scene, delta, pending_remote))
+    // Keep the active source and all live UI instances out of the preview residency cache.
+    let (cold, pending_remote) = cook_new_deps_streaming(project, &roots, platform, loaded_keys)?;
+    assets.extend(cold);
+    Ok((active_scene, assets, pending_remote))
 }
 
 /// Decodes a streamed `.fcook` asset via `CookedAsset::decode_auto`, records its residency key,
@@ -1004,6 +1018,7 @@ pub fn cook_active_scene_closure(
     falx_runtime::fileloader::cooked::SceneAsset,
     BTreeMap<AssetUid, CookedAsset>,
 )> {
+    project.flush_scene()?;
     let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
     let mut closure = cooker.cook_closure(&[project.active_scene], platform)?;
     let scene = match closure.remove(&project.active_scene) {

@@ -743,6 +743,18 @@ export class MockEngineBridge implements EngineBridge {
     this.previewShape = shape;
   }
 
+  editComponentField(id: number, key: string, path: string[], value: unknown, binding?: number): void {
+    const component = structuredClone(this.entities.find(e => e.id === id)?.components?.[key]);
+    if (!component) return;
+    let dest = binding === undefined ? component :
+      (component.bindings as Record<string,unknown>[]).find(b => b.key === binding);
+    if (!dest) return;
+    for (const name of path.slice(0,-1)) dest = (dest[name] ??= {}) as Record<string,unknown>;
+    if (value === undefined) delete dest[path.at(-1)!];
+    else dest[path.at(-1)!] = value;
+    this.changeComponent(id,key,component);
+  }
+
   changeComponent(id: number, key: string, value: Record<string, unknown> | null): void {
     const row = this.entities.find(e => e.id === id);
     if (!row) return;

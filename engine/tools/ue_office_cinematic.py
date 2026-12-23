@@ -1078,8 +1078,8 @@ def assemble(args, data, orders, used, items, cams):
     practical_reflections(scene)
     scene_id = office.uid(data["source"])
     name = "College Office - Late Afternoon"
-    header = office.scene_header(output, scene_id, name)
-    (assets / "scenes/main.scene.toml").write_text("\n".join([header] + scene.rows), encoding="utf8")
+    document = office.serialize_scene(output, scene_id, name, scene)
+    (assets / "scenes/main.scene.toml").write_text(document, encoding="utf8")
     (output / "project.toml").write_text(
         office.fields({"name": name, "engine_version": "0.2", "entry_scene": scene_id}), encoding="utf8"
     )

@@ -79,7 +79,7 @@ Windows 的[会话时钟](../../../engine/launchers/editor-win/session.rs)在视
 
 工程目录下的资产分为两类：
 
-- **原生 TOML 资产**（`.scene.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`）：文件内直接嵌入 `uid`，不生成 `.meta`。Web 编辑器在引导期即可直接解析并在内存中使用。
+- **原生 TOML 资产**（`.scene.toml`、`.ui.toml`、`.material.toml`、`.shader.toml`、`.anim.toml`）：文件内直接嵌入 `uid`，不生成 `.meta`。Web 编辑器在引导期即可直接解析并在内存中使用。
 - **外部原始资产**（`.png`、`.jpg`、`.hdr`、`.glb`、`.gltf`）：后端启动时流式扫描磁盘（不将整个工程读入内存），自动补齐伴生 `.meta` 文件并登记到 `.falx/registry.json`。
 
 构建与服务端通过 [DiskCooker](../../../engine/tools/resource-build/cook.rs) 维护按平台隔离的磁盘缓存 `.falx/cache/<platform>/<uid>.fcook` 与校验索引 `.falx/cache/<platform>/index.json`（`<platform>` 为 `web`、`pc` 或 `android`）：
@@ -121,6 +121,12 @@ Root Motion 默认关闭，预览会抵消运动根节点相对片段起点的�
 - 运行时 [CookedAsset::decode_auto](../../../engine/runtime/fileloader/cooked.rs) 通过 `decompress_fcook_if_zstd` 统一处理三种输入：`FLXZ0001` 封装帧、裸 RFC 8878 zstd 帧（魔数 `28 B5 2F FD`）与旧未压缩 `.fcook`；其中压缩载荷经纯 Rust `ruzstd` 透明还原，随后统一按 8 字节资产魔数分派解码。
 
 离线发布通过 [build_paks_v3](../../../engine/tools/resource-build/pak.rs) 与 [PakV3Writer](../../../engine/runtime/fileloader/mount.rs) / `PakMount` 构建并挂载 `.fpak` v3 容器（魔数 `FLXPACK1`，版本 `3`，目标标识 `1=Web`、`2=DX12`、`3=Android`、`4=PC Vulkan`）。文件内保存 `Package Path -> AssetUid` 索引表与 `AssetUid -> (偏移, 长度, 类型, 依赖列表)` 资产表，每个条目的载荷与磁盘 `.fcook` 完全同构。多包分包规则由 `settings/render.toml` 的 `pak_groups` 与输出目录 `paks.json` 驱动，按挂载优先级支持后包覆盖前包。
+
+## 组件依赖和游戏用资产
+
+场景和布局共用版本 1 的实体文档。Cooked 场景版本为 8，UI、脚本和启动清单的版本为 2。源资产与缓存格式各自校验版本。脚本和字体继续使用伴生元数据，编辑器在删除前扫描完整的源资产引用。
+
+[构建工具](../../../engine/tools/resource-build/cook.rs)从全部可切换场景及工程默认资源出发。Play 与导出先剔除仅供编辑器使用的实体子树，检查剩余引用，再沿组件、脚本参数、布局、字体与材质依赖收集资源。动态加载的资源可通过脚本的 `asset` 属性声明。发布包的 [boot.json](../../../engine/tools/cli/project_assets.rs) 根据实际包索引生成可用路径，入口由 `entry_scene` 指定。编辑器 Play 从当前场景的未保存快照启动。
 
 ## 端到端资源加载流程
 

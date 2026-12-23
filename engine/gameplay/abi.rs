@@ -1,6 +1,6 @@
 //! Both sides generate their method dispatch from this list. Changing a signature
 //! incompatibly requires a new ABI. Only byte slices and opaque IDs cross the boundary.
-pub const ABI: u32 = 1;
+pub const ABI: u32 = 2;
 #[cfg(not(target_arch = "wasm32"))]
 pub type Sink = unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, usize);
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,6 +20,8 @@ pub unsafe extern "C" fn receive(dest: *mut std::ffi::c_void, ptr: *const u8, le
 macro_rules! gameplay_api {
     ($bind:ident) => {
         $bind! {
+        ScriptCtx entity context_entity();
+        ScriptCtx properties context_properties();
         WorldApi find_entity world_find_entity(name: Text);
         WorldApi find_by_tag world_find_by_tag(tag: Text);
         WorldApi spawn_empty world_spawn_empty(name: Text);

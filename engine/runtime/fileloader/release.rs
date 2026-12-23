@@ -104,6 +104,7 @@ impl Ticket {
             self.protocol == PROTOCOL
                 && release.protocol == PROTOCOL
                 && release.abi == GAMEPLAY_ABI
+                && boot.version == super::ui_asset::BOOT_MANIFEST_VERSION
                 && boot.platform == self.target
                 && cloud.project == self.project
                 && cloud.cooker == self.cooker
@@ -383,6 +384,7 @@ mod tests {
             protocol: PROTOCOL,
             abi: GAMEPLAY_ABI,
             boot: serde_json::from_value(serde_json::json!({
+                "version": crate::fileloader::ui_asset::BOOT_MANIFEST_VERSION,
                 "entry_scene": uid, "platform": "web",
                 "cloud": {
                     "project": "demo", "namespace": "", "cooker": 7,

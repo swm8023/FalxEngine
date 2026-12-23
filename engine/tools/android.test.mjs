@@ -6,6 +6,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { chromium } from "playwright";
+import { buildExtraMs } from "./zip-test-utils.mjs";
 
 function pakV3Payloads(pak) {
   const pathCount = pak.readUInt32LE(16);
@@ -85,6 +86,8 @@ function checkApk(apk) {
   assert.ok(bootManifest, "APK must include assets/boot.json");
   assert.equal(bootManifest.method, 0);
   const bootJson = JSON.parse(bootManifest.bytes.toString("utf8"));
+  assert.equal(bootJson.version, 2);
+  assert.ok(!("default_game_mode" in bootJson || "default_ui" in bootJson), "bindings belong to entities");
   assert.ok(typeof bootJson.entry_scene === "string" && bootJson.entry_scene.length > 0, "assets/boot.json must declare entry_scene");
   const pakNames = JSON.parse(paksManifest.bytes.toString("utf8"));
   assert.ok(Array.isArray(pakNames) && pakNames.length >= 1);
@@ -147,11 +150,11 @@ async function editorServer(executable, projectDir) {
   }
 }
 
-test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including multi-fpak small-scene", { timeout: 360000 }, async () => {
+test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including multi-fpak small-scene", { timeout: 360000 + 3 * buildExtraMs }, async () => {
   await mkdir("build/verification/android", { recursive: true });
   const root = await mkdtemp("build/verification/android/export-");
   const target = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
-  run("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", target], { stdio: "inherit" });
+  run("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", target], { stdio: "inherit", timeout: 180000 + buildExtraMs });
   const executable = resolve(target, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
   const tools = sdkTools();
   const aapt2 = join(tools, process.platform === "win32" ? "aapt2.exe" : "aapt2");
@@ -182,8 +185,8 @@ test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including mu
     await page.locator("#download-zip").click();
     await (await snapshotDownload).saveAs(snapshot);
 
-    const downloadEvent = page.waitForEvent("download", { timeout: 180000 });
-    const responseEvent = page.waitForResponse(response => response.url().endsWith("/api/export/android"), { timeout: 180000 });
+    const downloadEvent = page.waitForEvent("download", { timeout: 180000 + buildExtraMs });
+    const responseEvent = page.waitForResponse(response => response.url().endsWith("/api/export/android"), { timeout: 180000 + buildExtraMs });
     await page.locator("#menu-export-btn").click();
     await page.locator("#export-android").click();
     const response = await responseEvent;
@@ -196,19 +199,19 @@ test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including mu
 
     const cliPath = join(root, "cli.apk");
     const args = ["export", "--platform", "android", "--project", snapshot, "--output", cliPath];
-    run(executable, args, { stdio: "inherit" });
+    run(executable, args, { stdio: "inherit", timeout: 180000 + buildExtraMs });
     const cliBytes = await readFile(cliPath);
     const cliPaks = checkApk(cliBytes);
     assert.deepEqual(cliPaks, checkApk(await readFile(browserPath)));
     // Android uses the legacy render path but must preserve the authored settings.
     assert.ok([...cliPaks.values()].some(pak =>
       pakV3Payloads(pak).some(payload =>
-        payload.includes(Buffer.from("FLXSCN03\x02\x00\x00\x00")) && payload.includes(Buffer.from('"taa":true')))),
-      "expected scene v2 with TAA enabled in the Android package");
+        payload.includes(Buffer.from("FLXSCN03\x08\x00\x00\x00")) && payload.includes(Buffer.from('"taa":true')))),
+      "expected ECS scene v8 with TAA enabled in the Android package");
 
     // Also export examples/small-scene directly as a multi-.fpak ASTC Android APK
     const smallApkPath = join(root, "small-scene.apk");
-    run(executable, ["export", "--platform", "android", "--project", "examples/small-scene", "--output", smallApkPath], { stdio: "inherit" });
+    run(executable, ["export", "--platform", "android", "--project", "examples/small-scene", "--output", smallApkPath], { stdio: "inherit", timeout: 180000 + buildExtraMs });
     const smallPaks = checkApk(await readFile(smallApkPath));
     assert.ok(smallPaks.has("shared.fpak") && smallPaks.has("game.fpak"), "small-scene APK must bundle shared.fpak and game.fpak");
 

@@ -549,7 +549,7 @@ impl AssetMeta {
     pub fn new_script(uid: AssetUid) -> Self {
         Self {
             uid,
-            importer_version: IMPORTER_VERSION,
+            importer_version: falx_runtime::fileloader::ui_asset::SCRIPT_ASSET_FORMAT_VERSION,
             kind: MetaKind::Script,
             texture: None,
             hdri: None,
@@ -651,7 +651,7 @@ impl AssetMeta {
                 }
             }
             MetaKind::Script => {
-                buf.extend_from_slice(b"script-v1");
+                buf.extend_from_slice(b"script-v2");
             }
             MetaKind::Font => {
                 buf.extend_from_slice(b"font-v1");

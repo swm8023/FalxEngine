@@ -201,11 +201,17 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         match asset {
             CookedAsset::Scene(scene) => {
                 for rec in &scene.entities {
-                    if let Ok(Some(scripts))=rec.read::<crate::ecs::fields::Scripts>(){
-                        for b in scripts.bindings{push(b.script,ResourceKind::Script);}
+                    if let Ok(Some(scripts)) = rec.read::<crate::ecs::fields::Scripts>() {
+                        for b in scripts.bindings {
+                            push(b.script, ResourceKind::Script);
+                        }
                     }
-                    if let Ok(Some(ui))=rec.read::<crate::ecs::fields::UiDocument>(){push(ui.asset,ResourceKind::UiLayout);}
-                    let Ok(entity)=super::cooked::RenderBundle::project(rec) else {continue};
+                    if let Ok(Some(ui)) = rec.read::<crate::ecs::fields::UiDocument>() {
+                        push(ui.asset, ResourceKind::UiLayout);
+                    }
+                    let Ok(entity) = super::cooked::RenderBundle::project(rec) else {
+                        continue;
+                    };
                     if let Some(mr) = &entity.mesh_renderer {
                         push(mr.mesh, ResourceKind::Mesh);
                         for mat in mr.materials.iter().flatten() {
@@ -334,9 +340,7 @@ fn is_builtin_uid(uid: AssetUid) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fileloader::cooked::{
-        MaterialAsset, MeshRendererData, SceneAsset, RenderBundle,
-    };
+    use crate::fileloader::cooked::{MaterialAsset, MeshRendererData, RenderBundle, SceneAsset};
 
     #[test]
     fn preview_promotes_existing_work_and_invalidation_releases_its_slot() {
@@ -363,26 +367,29 @@ mod tests {
         let tex_uid = AssetUid::deterministic("test", "/assets/tex/wood_albedo");
 
         let mut scene = SceneAsset::default();
-        scene.entities.push(RenderBundle {
-            id: 1,
-            parent: None,
-            name: "Chair".into(),
-            transform: Default::default(),
-            visible: true,
-            mesh_renderer: Some(MeshRendererData {
-                mesh: mesh_uid,
-                materials: vec![Some(mat_uid)],
-                cast_shadow: true,
-                receive_shadow: true,
-                lightmap: None,
-                reflection_plane: None,
-                render_layer_mask: crate::fileloader::cooked::DEFAULT_RENDER_LAYER_MASK,
-            }),
-            light: None,
-            camera: None,
-            environment: None,
-            animator: None,
-        }.record(0));
+        scene.entities.push(
+            RenderBundle {
+                id: 1,
+                parent: None,
+                name: "Chair".into(),
+                transform: Default::default(),
+                visible: true,
+                mesh_renderer: Some(MeshRendererData {
+                    mesh: mesh_uid,
+                    materials: vec![Some(mat_uid)],
+                    cast_shadow: true,
+                    receive_shadow: true,
+                    lightmap: None,
+                    reflection_plane: None,
+                    render_layer_mask: crate::fileloader::cooked::DEFAULT_RENDER_LAYER_MASK,
+                }),
+                light: None,
+                camera: None,
+                environment: None,
+                animator: None,
+            }
+            .record(0),
+        );
 
         let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy { max_in_flight: 1 });
         streamer.enqueue_dependencies(&CookedAsset::Scene(scene));

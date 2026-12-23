@@ -15,11 +15,40 @@ use std::{
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PersistentId(pub u32);
 
+#[derive(Serialize)]
+pub struct FieldHint {
+    pub field: &'static str,
+    pub label: &'static str,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub color: bool,
+    pub choices: &'static [&'static str],
+}
+impl FieldHint {
+    fn validate(&self, value: &Value) -> Result<()> {
+        if self.min.is_some() || self.max.is_some() {
+            ensure(
+                value.as_f64().is_some_and(|x| {
+                    self.min.is_none_or(|v| x >= v) && self.max.is_none_or(|v| x <= v)
+                }),
+                &format!("{} outside declared range", self.field),
+            )?;
+        }
+        if !self.choices.is_empty() {
+            ensure(
+                value.as_str().is_some_and(|s| self.choices.contains(&s)),
+                &format!("invalid choice for {}", self.field),
+            )?;
+        }
+        Ok(())
+    }
+}
 pub trait FalxComponent: Component + Serialize + DeserializeOwned {
     const KEY: &'static str;
     const VERSION: u32;
     const ADDABLE: bool;
     const PERSISTENT: bool;
+    const HINTS: &'static [FieldHint] = &[];
     const FIELDS: &'static [(&'static str, &'static str)];
     fn init_transients(values: &mut Map<String, Value>) -> Result<()>;
 }
@@ -38,17 +67,31 @@ fn decode<T: FalxComponent>(data: &Value) -> Result<T> {
             &format!("unknown field {k}"),
         )?;
     }
+    for hint in T::HINTS {
+        if let Some(v) = map.get(hint.field) {
+            hint.validate(v)?;
+        }
+    }
     T::init_transients(&mut map)?;
     serde_json::from_value(Value::Object(map)).map_err(|e| Error(format!("{}: {e}", T::KEY)))
 }
 // TOML has no unit value. Optional members of nested style and widget objects
 // follow the same absence rule as top-level optional fields.
-fn omit_absent_fields(value:&mut Value){
- match value {
-   Value::Object(map)=>{map.retain(|_,item|!item.is_null());for item in map.values_mut(){omit_absent_fields(item)}}
-   Value::Array(items)=>for item in items{omit_absent_fields(item)},
-   _=>{}
- }
+fn omit_absent_fields(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|_, item| !item.is_null());
+            for item in map.values_mut() {
+                omit_absent_fields(item)
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                omit_absent_fields(item)
+            }
+        }
+        _ => {}
+    }
 }
 pub fn encode<T: FalxComponent>(item: &T) -> Result<Value> {
     let mut value = serde_json::to_value(item).map_err(|e| Error(e.to_string()))?;
@@ -66,6 +109,7 @@ pub struct Descriptor {
     pub key: &'static str,
     pub version: u32,
     pub addable: bool,
+    pub hints: &'static [FieldHint],
     pub fields: &'static [(&'static str, &'static str)],
     #[serde(skip)]
     pub insert: fn(&mut EcsWorld, Entity, &Value) -> Result<()>,
@@ -91,6 +135,12 @@ impl Registry {
                 "reserved or duplicate field",
             )?;
         }
+        for hint in T::HINTS {
+            ensure(
+                hint.min.zip(hint.max).is_none_or(|(lo, hi)| lo <= hi),
+                "invalid field range",
+            )?;
+        }
         if !T::PERSISTENT {
             return Ok(());
         }
@@ -101,6 +151,7 @@ impl Registry {
                 version: T::VERSION,
                 addable: T::ADDABLE,
                 fields: T::FIELDS,
+                hints: T::HINTS,
                 insert: |w, e, v| {
                     let c = decode::<T>(v)?;
                     w.entity_mut(e).insert(c);
@@ -339,14 +390,13 @@ impl Document {
         Ok(out)
     }
     pub fn check_refs(&self) -> Result<()> {
-        let targets: BTreeMap<_, _> = self.entities.iter().map(|e| (e.id, e)).collect();
-        for e in &self.entities {
+        Self::check_entity_refs(&self.name, &self.entities)
+    }
+    pub fn check_entity_refs(name: &str, entities: &[Record]) -> Result<()> {
+        let targets: BTreeMap<_, _> = entities.iter().map(|e| (e.id, e)).collect();
+        for e in entities {
             for (k, data) in &e.components {
-                check_refs(
-                    data,
-                    &targets,
-                    &format!("{} entity {} {k}", self.name, e.id),
-                )?;
+                check_refs(data, &targets, &format!("{} entity {} {k}", name, e.id))?;
             }
         }
         Ok(())
@@ -362,8 +412,18 @@ impl Document {
 }
 impl Record {
     pub fn dependencies(&self) -> BTreeSet<AssetUid> {
+        self.filtered_dependencies(|_| true)
+    }
+    /// A mesh on the same entity must not delay script/UI startup.
+    pub fn startup_dependencies(&self) -> BTreeSet<AssetUid> {
+        self.filtered_dependencies(|key| matches!(key, Scripts::KEY | UiDocument::KEY))
+    }
+    fn filtered_dependencies(&self, include: impl Fn(&str) -> bool) -> BTreeSet<AssetUid> {
         let mut ids = BTreeSet::new();
         for (key, v) in &self.components {
+            if !include(key) {
+                continue;
+            }
             if let Ok(desc) = registry().get(key) {
                 for (f, kind) in desc.fields {
                     if kind.contains("AssetUid") || kind.starts_with("asset:") {
@@ -439,8 +499,14 @@ mod registry_tests {
     #[derive(Serialize, Deserialize, Component, FalxComponent)]
     #[falx(key = "test.sprite", addable)]
     struct Sprite {
+        #[falx(label = "Move speed", min = 0, max = 32)]
         speed: f32,
+        #[falx(kind = "asset:Texture")]
         texture: AssetUid,
+        #[falx(choices = "walk,run")]
+        state: String,
+        #[falx(color)]
+        tint: [f32; 3],
         #[falx(transient)]
         time: f32,
     }
@@ -455,12 +521,24 @@ mod registry_tests {
         let e = w
             .spawn(Sprite {
                 speed: 2.,
+                state: "walk".into(),
+                tint: [1.0, 0.5, 0.0],
                 texture: AssetUid::deterministic("test", "icon"),
                 time: 5.,
             })
             .id();
         let data = (d.read)(&w, e).unwrap().unwrap();
         assert!(data.get("time").is_none());
+        assert_eq!(d.hints[0].label, "Move speed");
+        assert!(d.hints[2].color);
+        let mut edited = data.clone();
+        edited["speed"] = json!(35);
+        assert!((d.validate)(&edited).is_err());
+        edited["speed"] = json!(7.0);
+        edited["state"] = json!("pause");
+        assert!((d.validate)(&edited).is_err());
+        edited["state"] = json!("run");
+        (d.validate)(&edited).unwrap();
         (d.remove)(&mut w, e);
         (d.insert)(&mut w, e, &data).unwrap();
         let item = w.get::<Sprite>(e).unwrap();

@@ -9,7 +9,7 @@ use falx_runtime::{
     fileloader::{
         cooked::{
             AnimatorData, CameraData, CookedAsset, EnvironmentData, LightData, LightKind,
-            MeshRendererData, SceneAsset, RenderBundle, TextureAsset,
+            MeshRendererData, RenderBundle, SceneAsset, TextureAsset,
         },
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
@@ -26,9 +26,9 @@ use std::{
     sync::Arc,
 };
 
+pub mod animation_preview;
 #[path = "projection.rs"]
 pub mod projection;
-pub mod animation_preview;
 
 #[cfg(target_arch = "wasm32")]
 const EDITOR_PLATFORM: CookPlatform = CookPlatform::Web;
@@ -39,7 +39,7 @@ type TextureError = wasm_bindgen::JsError;
 #[cfg(not(target_arch = "wasm32"))]
 type TextureError = Box<dyn std::error::Error>;
 
-const WORLD_UI_PREVIEW:WorldId=WorldId(5);
+const WORLD_UI_PREVIEW: WorldId = WorldId(5);
 const WORLD_MAIN: WorldId = WorldId(1);
 const WORLD_MODEL_PREVIEW: WorldId = WorldId(2);
 const WORLD_MATERIAL_PREVIEW: WorldId = WorldId(3);
@@ -347,7 +347,10 @@ pub fn editor_sync_backend() -> i32 {
         // Syncing metadata rebuilds the scene, but the user is still on the asset tab or Play world.
         let preview = runtime::with(|s| s.app.active_world);
         sync_main_preview()?;
-        if let Some(world @ (WORLD_MODEL_PREVIEW | WORLD_MATERIAL_PREVIEW | WORLD_UI_PREVIEW | WORLD_PLAY)) = preview {
+        if let Some(
+            world @ (WORLD_MODEL_PREVIEW | WORLD_MATERIAL_PREVIEW | WORLD_UI_PREVIEW | WORLD_PLAY),
+        ) = preview
+        {
             let _ = runtime::activate_world(world);
         }
         Ok(take_pending_remote_json())
@@ -440,9 +443,14 @@ pub fn editor_state() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_read_file(path: String) -> i32 {
     let res = EDITOR.with(|e| {
-        let mut editor=e.borrow_mut();
-        if path.ends_with(".scene.toml"){editor.project.flush_scene()?;}
-        editor.project.files.get(&path)
+        let mut editor = e.borrow_mut();
+        if path.ends_with(".scene.toml") {
+            editor.project.flush_scene()?;
+        }
+        editor
+            .project
+            .files
+            .get(&path)
             .cloned()
             .ok_or_else(|| Error(format!("file not found: {path}")))
     });
@@ -460,20 +468,24 @@ pub fn editor_ack_save() {
     EDITOR.with(|e| e.borrow_mut().acknowledge_save());
 }
 
-fn apply_history(change: fn(&mut Editor)) -> i32 {
-    let settings_changed = EDITOR.with(|e| {
+fn apply_history(change: fn(&mut Editor) -> Result<()>) -> i32 {
+    let settings_changed = EDITOR.with(|e| -> Result<bool> {
         let mut editor = e.borrow_mut();
         let before = (
             editor.project.settings.post_process,
             editor.project.settings.lighting_path,
         );
-        change(&mut editor);
-        before
+        change(&mut editor)?;
+        Ok(before
             != (
                 editor.project.settings.post_process,
                 editor.project.settings.lighting_path,
-            )
+            ))
     });
+    let settings_changed = match settings_changed {
+        Ok(v) => v,
+        Err(err) => return runtime::result(Err(err)),
+    };
     // Settings transactions never mutate scene files or the asset registry.
     runtime::result(if settings_changed {
         EDITOR.with(|e| sync_render_settings(&e.borrow()))
@@ -853,18 +865,28 @@ pub fn editor_switch_scene(scene_uid: String) -> i32 {
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn editor_component_command()->i32{
+pub fn editor_component_command() -> i32 {
     #[derive(Deserialize)]
-    struct Command{id:u32,key:String,value:Option<serde_json::Value>}
-    match serde_json::from_slice::<Command>(&runtime::input()){
-        Ok(cmd)=>execute(|e|e.change_component(cmd.id,&cmd.key,cmd.value)),
-        Err(err)=>runtime::result(Err(Error(format!("invalid component command: {err}"))))
+    struct Command {
+        id: u32,
+        key: String,
+        value: Option<serde_json::Value>,
+        binding: Option<u32>,
+        #[serde(default)]
+        path: Vec<String>,
+    }
+    match serde_json::from_slice::<Command>(&runtime::input()) {
+        Ok(cmd) if !cmd.path.is_empty() => {
+            execute(|e| e.edit_component_field(cmd.id, &cmd.key, cmd.binding, &cmd.path, cmd.value))
+        }
+        Ok(cmd) => execute(|e| e.change_component(cmd.id, &cmd.key, cmd.value)),
+        Err(err) => runtime::result(Err(Error(format!("invalid component command: {err}")))),
     }
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn editor_move_entity(id:u32,parent:u32,index:u32)->i32{
-    execute(|e|e.move_entity(id,(parent!=0).then_some(parent),index))
+pub fn editor_move_entity(id: u32, parent: u32, index: u32) -> i32 {
+    execute(|e| e.move_entity(id, (parent != 0).then_some(parent), index))
 }
 
 #[derive(Deserialize, Default)]
@@ -891,8 +913,8 @@ pub fn editor_play_start() -> i32 {
         }
     };
     let res = (|| -> Result<Vec<u8>> {
-        let (active_scene_uid, active_scene, cooked_map, pending_remote, play_config) =
-            EDITOR.with(|e| -> Result<_> {
+        let (active_scene_uid, active_scene, cooked_map, pending_remote, play_config) = EDITOR
+            .with(|e| -> Result<_> {
                 let mut ed = e.borrow_mut();
                 if !payload.hot_files.is_empty() {
                     LOADED_ASSET_KEYS.with(|keys| {
@@ -907,11 +929,8 @@ pub fn editor_play_start() -> i32 {
                             if !prev_equal {
                                 ed.project.set_file(path.clone(), bytes);
                                 ed.acknowledge_file(path);
-                                let hash = ed
-                                    .project
-                                    .file_hash(path)
-                                    .unwrap_or_default()
-                                    .to_owned();
+                                let hash =
+                                    ed.project.file_hash(path).unwrap_or_default().to_owned();
                                 for rec in ed.project.registry.records.values_mut() {
                                     if rec.source_file == *path {
                                         rec.source_hash = hash.clone();
@@ -941,7 +960,9 @@ pub fn editor_play_start() -> i32 {
                         ResourceKind::Scene => {
                             scenes.insert(rec.package_path.as_str().to_owned(), rec.uid);
                         }
-                        ResourceKind::UiLayout => {
+                        ResourceKind::UiLayout
+                            if cooked.contains_key(&rec.uid) || pending.contains(&rec.uid) =>
+                        {
                             ui_layouts.insert(rec.package_path.as_str().to_owned(), rec.uid);
                         }
                         _ => {}
@@ -1145,7 +1166,9 @@ pub fn editor_cache_texture_variant(uid_str: String, target: String, bytes: &[u8
         let uid = AssetUid::parse(&uid_str)?;
         let platform = CookPlatform::parse(&target)?;
         let CookedAsset::Texture(tex) = CookedAsset::decode_auto(bytes)? else {
-            return Err(Error("cached variant payload is not a cooked texture".into()));
+            return Err(Error(
+                "cached variant payload is not a cooked texture".into(),
+            ));
         };
         let tex_bytes: usize = tex.mips.iter().map(|m| m.data.len()).sum();
         TEXTURE_VARIANTS.with(|v| {
@@ -1233,12 +1256,14 @@ pub fn editor_prepare_texture_meta_write(uid_str: String) -> i32 {
             ensure(meta.kind == MetaKind::Texture, "asset is not a texture")?;
             meta.texture = Some(tex_meta);
             let out_bytes = meta.to_toml_bytes()?;
-            let content = String::from_utf8(out_bytes)
-                .map_err(|_| Error("non-UTF8 texture meta".into()))?;
+            let content =
+                String::from_utf8(out_bytes).map_err(|_| Error("non-UTF8 texture meta".into()))?;
             Ok((meta_path, content))
         })?;
-        Ok(serde_json::to_vec(&serde_json::json!({ "path": path, "content": content }))
-            .unwrap_or_default())
+        Ok(
+            serde_json::to_vec(&serde_json::json!({ "path": path, "content": content }))
+                .unwrap_or_default(),
+        )
     })();
     match res {
         Ok(out) => {
@@ -1316,8 +1341,10 @@ fn prepare_model_write(
                 String::from_utf8(out_bytes).map_err(|_| Error("non-UTF8 model meta".into()))?;
             Ok((meta_path, content))
         })?;
-        Ok(serde_json::to_vec(&serde_json::json!({ "path": path, "content": content }))
-            .unwrap_or_default())
+        Ok(
+            serde_json::to_vec(&serde_json::json!({ "path": path, "content": content }))
+                .unwrap_or_default(),
+        )
     })();
     match res {
         Ok(out) => {
@@ -1341,33 +1368,63 @@ pub fn editor_activate_preview(
         animation_preview::reset();
         match kind.as_str() {
             "scene" => {
-            runtime::with(|s| {
-                if s.app.play_session.is_some() {
-                    s.app.stop_play_session(Some(WORLD_MAIN));
-                }
-            });
-            runtime::activate_world(WORLD_MAIN)?;
-            Ok(())
-        }
+                runtime::with(|s| {
+                    if s.app.play_session.is_some() {
+                        s.app.stop_play_session(Some(WORLD_MAIN));
+                    }
+                });
+                runtime::activate_world(WORLD_MAIN)?;
+                Ok(())
+            }
             "ui" => {
-                let uid=AssetUid::parse(&uid_str)?;
-                let (layout,batch,pending)=EDITOR.with(|e|->Result<_>{
-                    let mut editor=e.borrow_mut();
-                    let p=&mut editor.project;
-                    let path=&p.registry.get(uid).ok_or_else(||Error(format!("UI asset {uid} missing")))?.source_file;
-                    let bytes=p.files.get(path).ok_or_else(||Error(format!("UI source {path} missing")))?;
-                    let mut layout=falx_build::project::UiLayoutToml::parse(path,bytes)?.editor_layout()?;
-                    layout.default_font=layout.default_font.or(p.manifest.default_font);
-                    let roots=layout.dependencies();
-                    for dep in &roots{ensure(p.registry.get(*dep).is_some(),&format!("{path}: unknown UI dependency {dep}"))?;}
-                    let (map,pending)=LOADED_ASSET_KEYS.with(|k|asset_ops::cook_closure_streaming(p,&roots,EDITOR_PLATFORM,&mut k.borrow_mut()))?;
-                    Ok((layout,map.into_iter().map(|(u,a)|(u,Arc::new(a))).collect::<Vec<_>>(),pending))
+                let uid = AssetUid::parse(&uid_str)?;
+                let (layout, batch, pending) = EDITOR.with(|e| -> Result<_> {
+                    let mut editor = e.borrow_mut();
+                    let p = &mut editor.project;
+                    let path = &p
+                        .registry
+                        .get(uid)
+                        .ok_or_else(|| Error(format!("UI asset {uid} missing")))?
+                        .source_file;
+                    let bytes = p
+                        .files
+                        .get(path)
+                        .ok_or_else(|| Error(format!("UI source {path} missing")))?;
+                    let mut layout =
+                        falx_build::project::UiLayoutToml::parse(path, bytes)?.editor_layout()?;
+                    layout.default_font = layout.default_font.or(p.manifest.default_font);
+                    let roots = layout.dependencies();
+                    for dep in &roots {
+                        ensure(
+                            p.registry.get(*dep).is_some(),
+                            &format!("{path}: unknown UI dependency {dep}"),
+                        )?;
+                    }
+                    let (map, pending) = LOADED_ASSET_KEYS.with(|k| {
+                        asset_ops::cook_closure_streaming(
+                            p,
+                            &roots,
+                            EDITOR_PLATFORM,
+                            &mut k.borrow_mut(),
+                        )
+                    })?;
+                    Ok((
+                        layout,
+                        map.into_iter()
+                            .map(|(u, a)| (u, Arc::new(a)))
+                            .collect::<Vec<_>>(),
+                        pending,
+                    ))
                 })?;
                 enqueue_pending_remote(&pending);
-                runtime::preview_scene(WORLD_UI_PREVIEW,&SceneAsset::default(),&batch)?;
-                runtime::with(|s|->Result<()>{
-                    let w=s.app.worlds.get_mut(&WORLD_UI_PREVIEW).ok_or_else(||Error("UI preview world unavailable".into()))?;
-                    falx_runtime::ui::mount_ui_layout(&mut w.ecs,uid,&layout)?;
+                runtime::preview_scene(WORLD_UI_PREVIEW, &SceneAsset::default(), &batch)?;
+                runtime::with(|s| -> Result<()> {
+                    let w = s
+                        .app
+                        .worlds
+                        .get_mut(&WORLD_UI_PREVIEW)
+                        .ok_or_else(|| Error("UI preview world unavailable".into()))?;
+                    falx_runtime::ui::mount_ui_layout(&mut w.ecs, uid, &layout)?;
                     Ok(())
                 })
             }
@@ -1392,7 +1449,9 @@ pub fn editor_activate_preview(
                         )
                     })?;
                     Ok((
-                        map.into_iter().map(|(u, a)| (u, Arc::new(a))).collect::<Vec<_>>(),
+                        map.into_iter()
+                            .map(|(u, a)| (u, Arc::new(a)))
+                            .collect::<Vec<_>>(),
                         pending,
                     ))
                 })?;
@@ -1419,7 +1478,9 @@ pub fn editor_activate_preview(
                         )
                     })?;
                     Ok((
-                        map.into_iter().map(|(u, a)| (u, Arc::new(a))).collect::<Vec<_>>(),
+                        map.into_iter()
+                            .map(|(u, a)| (u, Arc::new(a)))
+                            .collect::<Vec<_>>(),
                         pending,
                     ))
                 })?;
@@ -1514,7 +1575,8 @@ fn build_asset_preview_scene(
                 camera: None,
                 environment: None,
                 animator: None,
-            }.record(0),
+            }
+            .record(0),
             RenderBundle {
                 id: 2,
                 parent: None,
@@ -1543,7 +1605,8 @@ fn build_asset_preview_scene(
                 camera: None,
                 environment: None,
                 animator: None,
-            }.record(1),
+            }
+            .record(1),
             RenderBundle {
                 id: 3,
                 parent: None,
@@ -1555,7 +1618,8 @@ fn build_asset_preview_scene(
                 camera: None,
                 environment: Some(EnvironmentData::default()),
                 animator: None,
-            }.record(2),
+            }
+            .record(2),
             RenderBundle {
                 id: 4,
                 parent: None,
@@ -1577,7 +1641,8 @@ fn build_asset_preview_scene(
                 }),
                 environment: None,
                 animator: None,
-            }.record(3),
+            }
+            .record(3),
             RenderBundle {
                 id: PREVIEW_SUBJECT,
                 parent: None,
@@ -1602,7 +1667,8 @@ fn build_asset_preview_scene(
                     playing: true,
                     looping: true,
                 }),
-            }.record(4),
+            }
+            .record(4),
         ],
     }
 }

@@ -1,3 +1,4 @@
+import { confirmRemoval } from "@/core/entityReferences";
 import { ComponentInspector } from "./ComponentInspector";
 import { useMotion } from "@/core/motion";
 import { MotionInspector } from "./MotionPreview";
@@ -871,6 +872,7 @@ export const InspectorPanel: React.FC = () => {
                 onClick={() => {
                   if (!bridge) return;
                   try {
+                    if (!confirmRemoval(entities, entity.id)) return;
                     bridge.deleteEntity(entity.id);
                     selectEntity(null);
                     syncFromBridge();

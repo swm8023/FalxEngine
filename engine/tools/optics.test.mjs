@@ -92,13 +92,20 @@ attenuation_distance = 1.0
 lens_radius = 1.55
 dispersion = 0.008
 `,
-    "assets/scenes/chart.scene.toml": `uid = "${scene}"
+    "assets/scenes/chart.scene.toml": `format = "falx.ecs"
+version = 1
+kind = "scene"
+uid = "${scene}"
 name = "Optics"
+next_id = 3
 [[entities]]
 id = 1
-name = "Camera"
-position = [0,0,1.2]
-[entities.camera]
+[entities.components]
+"falx.name" = { version = 1, value = "Camera" }
+"falx.hierarchy" = { version = 1, order = 0 }
+"falx.transform" = { version = 1, translation = [0,0,1.2] }
+[entities.components."falx.camera"]
+version = 1
 eye = [0,0,1.2]
 look_at = [0,0,0]
 fov_y = 0.67
@@ -108,8 +115,12 @@ is_main = true
 exposure = 1.0
 [[entities]]
 id = 2
-name = "Lens and target"
-[entities.mesh_renderer]
+[entities.components]
+"falx.name" = { version = 1, value = "Lens and target" }
+"falx.hierarchy" = { version = 1, order = 1 }
+"falx.transform" = { version = 1 }
+[entities.components."falx.mesh_renderer"]
+version = 1
 mesh = "${model}"
 materials = ["${glass}", "${red}", "${green}"]
 `
@@ -181,7 +192,11 @@ test("WebGPU glass resolves both focal regions and camera preview stays transien
     await views.waitFor({timeout:25000}).catch(async err => {
       throw new Error(err.message + " " + errors.join(" ") + " " + (await page.locator("body").innerText()).slice(-800));
     });
-    await page.waitForFunction(() => document.querySelector("#viewport")?.dataset.assetsSettled === "true", undefined, { timeout: 25000 });
+    // The first render can settle the mesh before the transmission pipeline is ready.
+    await page.waitForFunction(() => {
+      const state = document.querySelector("#viewport")?.dataset;
+      return state?.assetsSettled === "true" && state.psoWarm === "true";
+    }, undefined, { timeout: 45000 });
     assert.match(await canvas.getAttribute("data-backend"), /BrowserWebGpu/);
     assert.equal(await views.inputValue(), "near");
     const near = await captureStripe(canvas);

@@ -90,6 +90,7 @@ export interface AnimatorData {
 export interface SceneEntity {
   order?: number;
   components?: Record<string, ComponentValue>;
+  bindingErrors?: Record<number, string>;
   id: number;
   parent: number | null;
   name: string;
@@ -105,11 +106,20 @@ export interface SceneEntity {
 }
 
 export type ComponentValue = Record<string, unknown>;
+export interface FieldHint {
+  field: string;
+  label: string;
+  min?: number | null;
+  max?: number | null;
+  color: boolean;
+  choices: string[];
+}
 export interface ComponentType {
   key: string;
   version: number;
   addable: boolean;
   fields: [string, string][];
+  hints?: FieldHint[];
 }
 export interface ScriptProperty {
   name: string;
