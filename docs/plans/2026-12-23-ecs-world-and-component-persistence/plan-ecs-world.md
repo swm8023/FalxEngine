@@ -69,10 +69,13 @@
 
 **Acceptance:** 可排序、复制、编辑组件、撤销重做、单击 UI 预览，预览不写回。
 
-- [ ] **Step 1:** 验证复制子树、迟到保存和只读 UI 的现有行为，补组件编辑与层级测试。
-- [ ] **Step 2:** 编辑态实体直接参与事务，派生界面快照并隔离预览。Web 和桌面桥接共用命令。
-- [ ] **Step 3:** 运行 `cargo test -p falx-editor && npm run editor:typecheck`，检查上述结果及回归，记录实际输出。
-- [ ] **Step 4:** git-workflow checkpoint，检查差异后提交已验证单元并记录结果。
+- [x] **Step 1:** 验证复制子树、迟到保存和只读 UI 的现有行为，补组件编辑与层级测试。
+- [x] **Step 2:** 编辑态实体直接参与事务，派生界面快照并隔离预览。Web 和桌面桥接共用命令。
+- [x] **Step 3:** 运行 `cargo test -p falx-editor && npm run editor:typecheck`，检查上述结果及回归，记录实际输出。
+- [x] **Step 4:** git-workflow checkpoint，检查差异后提交已验证单元并记录结果。
+
+
+编辑器初检有 59 个旧字段和命令错误，接入编辑态 World 后 `cargo test --offline -p falx-editor` 通过 15 项。追加了保存提交后改名、撤销及重做测试。`cargo check --offline -p falx-editor --features native-editor --tests` 与 `npm run editor:typecheck` 通过。界面实测在下一单元进行。
 
 ### Task 5: 发布、生成工具与综合验证
 

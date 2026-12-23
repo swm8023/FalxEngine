@@ -9,7 +9,7 @@ use falx_runtime::{
     fileloader::{
         cooked::{
             AnimatorData, CameraData, CookedAsset, EnvironmentData, LightData, LightKind,
-            MeshRendererData, SceneAsset, RenderBundle, SceneGameplayData, TextureAsset,
+            MeshRendererData, SceneAsset, RenderBundle, TextureAsset,
         },
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
@@ -39,6 +39,7 @@ type TextureError = wasm_bindgen::JsError;
 #[cfg(not(target_arch = "wasm32"))]
 type TextureError = Box<dyn std::error::Error>;
 
+const WORLD_UI_PREVIEW:WorldId=WorldId(5);
 const WORLD_MAIN: WorldId = WorldId(1);
 const WORLD_MODEL_PREVIEW: WorldId = WorldId(2);
 const WORLD_MATERIAL_PREVIEW: WorldId = WorldId(3);
@@ -346,7 +347,7 @@ pub fn editor_sync_backend() -> i32 {
         // Syncing metadata rebuilds the scene, but the user is still on the asset tab or Play world.
         let preview = runtime::with(|s| s.app.active_world);
         sync_main_preview()?;
-        if let Some(world @ (WORLD_MODEL_PREVIEW | WORLD_MATERIAL_PREVIEW | WORLD_PLAY)) = preview {
+        if let Some(world @ (WORLD_MODEL_PREVIEW | WORLD_MATERIAL_PREVIEW | WORLD_UI_PREVIEW | WORLD_PLAY)) = preview {
             let _ = runtime::activate_world(world);
         }
         Ok(take_pending_remote_json())
@@ -439,10 +440,9 @@ pub fn editor_state() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_read_file(path: String) -> i32 {
     let res = EDITOR.with(|e| {
-        e.borrow()
-            .project
-            .files
-            .get(&path)
+        let mut editor=e.borrow_mut();
+        if path.ends_with(".scene.toml"){editor.project.flush_scene()?;}
+        editor.project.files.get(&path)
             .cloned()
             .ok_or_else(|| Error(format!("file not found: {path}")))
     });
@@ -853,17 +853,18 @@ pub fn editor_switch_scene(scene_uid: String) -> i32 {
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn editor_set_scene_gameplay() -> i32 {
-    let bytes = runtime::input();
-    let parsed: std::result::Result<Option<SceneGameplayData>, _> = if bytes.is_empty() {
-        Ok(None)
-    } else {
-        serde_json::from_slice(&bytes)
-    };
-    match parsed {
-        Ok(gameplay) => execute(|e| e.set_scene_gameplay(gameplay)),
-        Err(err) => runtime::result(Err(Error(format!("invalid scene gameplay JSON: {err}")))),
+pub fn editor_component_command()->i32{
+    #[derive(Deserialize)]
+    struct Command{id:u32,key:String,value:Option<serde_json::Value>}
+    match serde_json::from_slice::<Command>(&runtime::input()){
+        Ok(cmd)=>execute(|e|e.change_component(cmd.id,&cmd.key,cmd.value)),
+        Err(err)=>runtime::result(Err(Error(format!("invalid component command: {err}"))))
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_move_entity(id:u32,parent:u32,index:u32)->i32{
+    execute(|e|e.move_entity(id,(parent!=0).then_some(parent),index))
 }
 
 #[derive(Deserialize, Default)]
@@ -948,8 +949,6 @@ pub fn editor_play_start() -> i32 {
                 }
                 let play_config = PlayConfig {
                     world_id: WORLD_PLAY,
-                    default_game_mode: ed.project.manifest.default_game_mode,
-                    default_ui: ed.project.manifest.default_ui,
                     default_font: ed.project.manifest.default_font,
                     scenes,
                     ui_layouts,
@@ -1350,6 +1349,28 @@ pub fn editor_activate_preview(
             runtime::activate_world(WORLD_MAIN)?;
             Ok(())
         }
+            "ui" => {
+                let uid=AssetUid::parse(&uid_str)?;
+                let (layout,batch,pending)=EDITOR.with(|e|->Result<_>{
+                    let mut editor=e.borrow_mut();
+                    let p=&mut editor.project;
+                    let path=&p.registry.get(uid).ok_or_else(||Error(format!("UI asset {uid} missing")))?.source_file;
+                    let bytes=p.files.get(path).ok_or_else(||Error(format!("UI source {path} missing")))?;
+                    let mut layout=falx_build::project::UiLayoutToml::parse(path,bytes)?.editor_layout()?;
+                    layout.default_font=layout.default_font.or(p.manifest.default_font);
+                    let roots=layout.dependencies();
+                    for dep in &roots{ensure(p.registry.get(*dep).is_some(),&format!("{path}: unknown UI dependency {dep}"))?;}
+                    let (map,pending)=LOADED_ASSET_KEYS.with(|k|asset_ops::cook_closure_streaming(p,&roots,EDITOR_PLATFORM,&mut k.borrow_mut()))?;
+                    Ok((layout,map.into_iter().map(|(u,a)|(u,Arc::new(a))).collect::<Vec<_>>(),pending))
+                })?;
+                enqueue_pending_remote(&pending);
+                runtime::preview_scene(WORLD_UI_PREVIEW,&SceneAsset::default(),&batch)?;
+                runtime::with(|s|->Result<()>{
+                    let w=s.app.worlds.get_mut(&WORLD_UI_PREVIEW).ok_or_else(||Error("UI preview world unavailable".into()))?;
+                    falx_runtime::ui::mount_ui_layout(&mut w.ecs,uid,&layout)?;
+                    Ok(())
+                })
+            }
             "model" => {
                 let uid = AssetUid::parse(&uid_str)?;
                 let anim_uid = if anim_uid_str.is_empty() {

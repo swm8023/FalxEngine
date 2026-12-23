@@ -130,7 +130,8 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
             arg(a, 3)?
         )),
         "editor_switch_scene" => json!(status(e::editor_switch_scene(arg(a, 0)?))?),
-        "editor_set_scene_gameplay" => json!(status(e::editor_set_scene_gameplay())?),
+        "editor_component_command" => json!(status(e::editor_component_command())?),
+        "editor_move_entity" => json!(status(e::editor_move_entity(arg(a,0)?,arg(a,1)?,arg(a,2)?))?),
         "editor_play_start" => json!(status(e::editor_play_start())?),
         "editor_play_pause" => json!(status(e::editor_play_pause(arg(a, 0)?))?),
         "editor_play_stop" => json!(status(e::editor_play_stop())?),

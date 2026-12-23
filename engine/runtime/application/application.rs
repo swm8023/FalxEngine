@@ -528,6 +528,16 @@ impl Application {
                 crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::WorldUpdate", self.number);
                 w.update(&self.assets, dt);
                 w.validate()?;
+                // A read-only preview has a layout but no PlaySession or input dispatch.
+                if w.ecs.contains_resource::<crate::ui::UiIdIndex>() && let Some(view)=w.views.first(){
+                    let target=view.viewport.target;
+                    if let Some(rt)=self.targets.get(&target){
+                        let dpi=self.viewport_dpi_scale.clamp(0.5,4.);
+                        update_ui_layout(&mut w.ecs,Some(&self.assets),[rt.width.max(1) as f32/dpi,rt.height.max(1) as f32/dpi],dpi);
+                        let draw_list=extract_ui_draw_list(&mut w.ecs,Some(&self.assets));
+                        if !draw_list.is_empty(){self.pending_ui_passes.push(UiPass{target,draw_list,assets:self.assets.clone()});}
+                    }
+                }
             }
             let cam_dt = if is_play_world { play_sim_dt } else { dt };
             let delta = {

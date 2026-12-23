@@ -291,7 +291,7 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
         >
           <canvas id="viewport" tabIndex={0} ref={canvasRef} className="viewport-canvas"
             data-flying={!!navigating} data-scene={sceneNavigation} data-play-status={playStatus}
-            data-render-scale={renderScale} aria-label="场景视口" />
+            data-render-scale={renderScale} aria-label={activeTab.kind === "ui" ? "UI 只读预览" : "场景视口"} style={activeTab.kind === "ui" ? { pointerEvents: "none" } : undefined} />
           {sceneNavigation && !isPlaying && bridge && <ViewportOverlay canvasRef={canvasRef} bridge={bridge} />}
           <div id="loading" className="loading-overlay" role="status" hidden={ready && !bootError}>
             {bootError ? `初始化失败: ${bootError}` : bridge?.mode === "native" ? "正在加载原生视口…" : "正在初始化 WebGPU…"}

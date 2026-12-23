@@ -4,13 +4,13 @@ use falx_build::{
     meta::{CookPlatform, TextureMeta},
     project::{
         AnimatorToml, CameraToml, EnvironmentToml, LightToml, MaterialToml, MeshRendererToml,
-        ProjectManifest, RenderSettings, SceneEntityToml,
+        ProjectManifest, RenderSettings, SceneTemplate,SceneToml,
     },
     registry::{AssetRecord, AssetRegistry},
 };
 use falx_runtime::{
     fileloader::{
-        cooked::{CookedAsset, LightKind, SceneGameplayData},
+        cooked::{CookedAsset, LightKind},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     foundation::{
@@ -21,11 +21,50 @@ use falx_runtime::{
     },
     render::{LightingPath, PostProcessSettings},
 };
+use falx_runtime::ecs::{document::{registry,Record,FalxComponent},fields::{Hierarchy,Visible,Pose,DisplayName}};
 use serde::Serialize;
+use serde_json::{Value,json};
+fn row_mut(scene:&mut SceneToml,id:u32)->Result<&mut Record>{
+    scene.entities.iter_mut().find(|e|e.id==id).ok_or_else(||Error(format!("entity {id} not found")))
+}
+fn allocate(scene:&mut SceneToml)->Result<u32>{
+    let id=scene.next_id;
+    scene.next_id=id.checked_add(1).ok_or_else(||Error("entity id exhausted".into()))?;
+    Ok(id)
+}
+fn parent_id(r:&Record)->Option<u32>{r.components[Hierarchy::KEY]["parent"].as_u64().map(|id|id as u32)}
+fn renumber(scene:&mut SceneToml){
+    let mut counts=BTreeMap::new();
+    for row in &mut scene.entities{
+        let parent=parent_id(row);
+        let order=counts.entry(parent).or_insert(0);
+        row.put(Hierarchy{parent,order:*order});
+        *order+=1;
+    }
+}
+fn inspector_snapshot(scene:&SceneToml)->Result<Value>{
+    let mut entities=vec![];
+    for r in &scene.entities{
+        let h=r.require::<Hierarchy>()?;
+        let pose=r.require::<Pose>()?;
+        let mut v=json!({"id":r.id,"parent":h.parent,"order":h.order,"name":r.require::<DisplayName>()?.value,
+            "position":pose.translation,"rotation":pose.rotation,"scale":pose.scale,"visible":r.read::<Visible>()?.is_none_or(|v|v.value),"components":r.components});
+        for (key,data) in &r.components{
+            if let Some(field)=key.strip_prefix("falx.") && !v.as_object().unwrap().contains_key(field){
+                let mut item=data.clone();
+                item.as_object_mut().unwrap().remove("version");
+                v[field]=item;
+            }
+        }
+        entities.push(v);
+    }
+    Ok(json!({"uid":scene.uid,"name":scene.name,"entities":entities,"diagnostic":scene.check_refs().err().map(|e|e.0)}))
+}
+
 use std::collections::{BTreeMap, VecDeque};
 
 // Camera poses are authored in world space, whereas gizmos edit a local TRS.
-fn parent_model(entities: &[SceneEntityToml], mut parent: Option<u32>) -> Result<Mat4> {
+fn parent_model(entities: &[Record], mut parent: Option<u32>) -> Result<Mat4> {
     let mut model = Mat4::IDENTITY;
     let mut depth = 0;
     while let Some(id) = parent {
@@ -35,13 +74,14 @@ fn parent_model(entities: &[SceneEntityToml], mut parent: Option<u32>) -> Result
             .iter()
             .find(|e| e.id == id)
             .ok_or_else(|| Error("missing camera parent".into()))?;
+        let pose=e.require::<Pose>()?;
         let local = Transform {
-            translation: e.position,
-            rotation: e.rotation,
-            scale: e.scale,
+            translation: pose.translation,
+            rotation: pose.rotation,
+            scale: pose.scale,
         };
         model = local.matrices().0 * model;
-        parent = e.parent;
+        parent = parent_id(e);
     }
     Ok(model)
 }
@@ -68,6 +108,7 @@ pub struct PendingFileSync {
 }
 
 struct UndoDelta {
+    scene:Option<(SceneToml,String)>,
     manifest: ProjectManifest,
     settings: RenderSettings,
     active_scene: AssetUid,
@@ -101,7 +142,7 @@ impl Editor {
     }
 
     pub fn acknowledge_save(&mut self) {
-        self.saved_hashes = self.project.authoring_hashes();
+        if self.project.flush_scene().is_ok(){self.saved_hashes = self.project.authoring_hashes();}
     }
 
     // A response acknowledges the bytes submitted at the start of a save.
@@ -170,6 +211,16 @@ impl Editor {
     }
 
     fn apply_delta(&mut self, delta: UndoDelta) -> UndoDelta {
+        let inverse_scene=if let Some((target,hash))=delta.scene{
+            if self.project.active_scene!=target.uid{self.project.switch_scene(target.uid).expect("undo target scene");}
+            let before=self.project.active_scene_toml().expect("valid scene before undo");
+            let previous=self.project.file_hash(&self.project.active_scene_path().unwrap()).unwrap().to_owned();
+            self.project.apply_scene(&before,&target,Some(hash)).expect("restore validated edit");
+            Some((before,previous))
+        }else{
+            if delta.active_scene!=self.project.active_scene{let _=self.project.flush_scene();}
+            None
+        };
         let prev_manifest = std::mem::replace(&mut self.project.manifest, delta.manifest);
         let prev_settings = std::mem::replace(&mut self.project.settings, delta.settings);
         let prev_active_scene =
@@ -204,6 +255,7 @@ impl Editor {
         let _ = self.project.refresh_registry_file();
 
         UndoDelta {
+            scene:inverse_scene,
             manifest: prev_manifest,
             settings: prev_settings,
             active_scene: prev_active_scene,
@@ -250,6 +302,7 @@ impl Editor {
         let after_hash = self.project.file_hash(&target_path).map(str::to_owned);
         if prev_hash != after_hash || prev_active_scene != self.project.active_scene {
             self.push_undo(UndoDelta {
+                scene:None,
                 manifest: prev_manifest,
                 settings: prev_settings,
                 active_scene: prev_active_scene,
@@ -261,19 +314,26 @@ impl Editor {
         Ok(result)
     }
 
-    fn transaction_active_scene<T>(
-        &mut self,
-        change: impl FnOnce(&mut DirectoryProject) -> Result<T>,
-    ) -> Result<T> {
-        let path = self.project.active_scene_path()?;
-        let uid = self.project.active_scene;
-        self.transaction_single_file(path, Some(uid), change)
+    fn transaction_active_scene<T>(&mut self,change:impl FnOnce(&DirectoryProject,&mut SceneToml)->Result<T>)->Result<T>{
+        let before=self.project.active_scene_toml()?;
+        let mut next=before.clone();
+        let result=change(&self.project,&mut next)?;
+        if next!=before{
+            renumber(&mut next);
+            next.normalize()?;
+            next.editor_scene()?;
+            let hash=self.project.file_hash(&self.project.active_scene_path()?).unwrap_or_default().to_owned();
+            self.project.apply_scene(&before,&next,None)?;
+            self.push_undo(UndoDelta{scene:Some((before,hash)),manifest:self.project.manifest.clone(),settings:self.project.settings.clone(),active_scene:self.project.active_scene,full_registry:None,single_record:None,file_changes:vec![]});
+        }
+        Ok(result)
     }
 
     pub fn transaction<T>(
         &mut self,
         change: impl FnOnce(&mut DirectoryProject) -> Result<T>,
     ) -> Result<T> {
+        self.project.flush_scene()?;
         // Snapshot only authoring files (never `.falx/cache/`), and record a minimal diff in UndoDelta.
         let before_hashes = self.project.authoring_hashes();
         let before_authoring: BTreeMap<String, Vec<u8>> = self
@@ -318,6 +378,7 @@ impl Editor {
                 }
             }
             self.push_undo(UndoDelta {
+                scene:None,
                 manifest: prev_manifest,
                 settings: prev_settings,
                 active_scene: prev_active_scene,
@@ -349,24 +410,15 @@ impl Editor {
         parent: Option<u32>,
         asset_uid: Option<AssetUid>,
     ) -> Result<u32> {
-        self.transaction_active_scene(|p| {
-            let mut scene = p.active_scene_toml()?;
+        self.transaction_active_scene(|p,scene| {
             if let Some(pid) = parent {
                 ensure(
                     scene.entities.iter().any(|e| e.id == pid),
                     "parent entity not found",
                 )?;
             }
-            let id = scene
-                .entities
-                .iter()
-                .map(|e| e.id)
-                .max()
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or_else(|| Error("entity id exhausted".into()))?;
-
-            let mut entity = SceneEntityToml {
+            let id=allocate(scene)?;
+            let mut entity = SceneTemplate {
                 id,
                 parent,
                 name: format!("Entity {id}"),
@@ -508,15 +560,13 @@ impl Editor {
                 other => return Err(Error(format!("unknown entity kind {other}"))),
             }
 
-            scene.entities.push(entity);
-            p.write_active_scene(&scene)?;
+            scene.entities.push(entity.create(0));
             Ok(id)
         })
     }
 
     pub fn remove_entity(&mut self, id: u32) -> Result<()> {
-        self.transaction_active_scene(|p| {
-            let mut scene = p.active_scene_toml()?;
+        self.transaction_active_scene(|_,scene| {
             ensure(
                 scene.entities.iter().any(|e| e.id == id),
                 "entity not found",
@@ -528,19 +578,19 @@ impl Editor {
                 let cur = to_remove[i];
                 i += 1;
                 for e in &scene.entities {
-                    if e.parent == Some(cur) && !to_remove.contains(&e.id) {
+                    if parent_id(e) == Some(cur) && !to_remove.contains(&e.id) {
                         to_remove.push(e.id);
                     }
                 }
             }
             scene.entities.retain(|e| !to_remove.contains(&e.id));
-            p.write_active_scene(&scene)
+            scene.check_refs()?;
+            Ok(())
         })
     }
 
     pub fn duplicate_entity(&mut self, id: u32) -> Result<u32> {
-        self.transaction_active_scene(|p| {
-            let mut scene = p.active_scene_toml()?;
+        self.transaction_active_scene(|_,scene| {
             ensure(
                 scene.entities.iter().any(|e| e.id == id),
                 "entity not found",
@@ -552,19 +602,13 @@ impl Editor {
                 let cur = order[cursor];
                 cursor += 1;
                 for e in &scene.entities {
-                    if e.parent == Some(cur) && !order.contains(&e.id) {
+                    if parent_id(e) == Some(cur) && !order.contains(&e.id) {
                         order.push(e.id);
                     }
                 }
             }
-            let mut next_id = scene.entities.iter().map(|e| e.id).max().unwrap_or(0);
-            let mut id_map = BTreeMap::new();
-            for &old_id in &order {
-                next_id = next_id
-                    .checked_add(1)
-                    .ok_or_else(|| Error("entity id exhausted".into()))?;
-                id_map.insert(old_id, next_id);
-            }
+            let mut id_map=BTreeMap::new();
+            for old in &order{id_map.insert(*old,allocate(scene)?);}
             let mut clones = Vec::with_capacity(order.len());
             for &old_id in &order {
                 let mut cloned = scene
@@ -573,79 +617,51 @@ impl Editor {
                     .find(|e| e.id == old_id)
                     .cloned()
                     .ok_or_else(|| Error("entity not found".into()))?;
-                cloned.id = id_map[&old_id];
-                if let Some(camera) = &mut cloned.camera {
-                    camera.is_main = false;
+                cloned.remap(&id_map);
+                if old_id==id{
+                    let mut name=cloned.require::<DisplayName>()?;
+                    name.value.push_str(" (Copy)");
+                    cloned.put(name);
+                    let mut pose=cloned.require::<Pose>()?;
+                    pose.translation[0]+=0.5;
+                    cloned.put(pose);
                 }
-                if old_id == id {
-                    cloned.name = format!("{} (Copy)", cloned.name);
-                    cloned.position[0] += 0.5;
-                    if let Some(camera) = &mut cloned.camera {
-                        let delta = parent_model(&scene.entities, cloned.parent)?
-                            .transform_vector3(Vec3::X * 0.5);
-                        camera.eye = (Vec3::from_array(camera.eye) + delta).to_array();
-                        camera.look_at = (Vec3::from_array(camera.look_at) + delta).to_array();
-                    }
-                } else {
-                    cloned.parent = cloned.parent.and_then(|pid| id_map.get(&pid).copied());
+                if let Some(mut camera)=cloned.read::<CameraToml>()?{
+                    camera.is_main=false;
+                    let delta=parent_model(&scene.entities,parent_id(&scene.entities.iter().find(|e|e.id==id).unwrap()))?.transform_vector3(Vec3::X*0.5);
+                    camera.eye=(Vec3::from_array(camera.eye)+delta).to_array();
+                    camera.look_at=(Vec3::from_array(camera.look_at)+delta).to_array();
+                    cloned.put(camera);
                 }
                 clones.push(cloned);
             }
             let new_root_id = id_map[&id];
             scene.entities.extend(clones);
-            p.write_active_scene(&scene)?;
             Ok(new_root_id)
         })
     }
 
-    pub fn reparent_entity(&mut self, id: u32, new_parent: Option<u32>) -> Result<()> {
-        self.transaction_active_scene(|p| {
-            let mut scene = p.active_scene_toml()?;
-            ensure(
-                scene.entities.iter().any(|e| e.id == id),
-                "entity not found",
-            )?;
-            if let Some(mut cursor) = new_parent {
-                ensure(cursor != id, "cannot parent entity to itself")?;
-                for _ in 0..scene.entities.len() {
-                    let node = scene
-                        .entities
-                        .iter()
-                        .find(|e| e.id == cursor)
-                        .ok_or_else(|| Error("parent entity not found".into()))?;
-                    if node.parent == Some(id) {
-                        return Err(Error("hierarchy cycle detected".into()));
-                    }
-                    match node.parent {
-                        Some(next) => cursor = next,
-                        None => break,
-                    }
-                }
-            }
-            let e = scene
-                .entities
-                .iter_mut()
-                .find(|e| e.id == id)
-                .ok_or_else(|| Error("entity not found".into()))?;
-            e.parent = new_parent;
-            p.write_active_scene(&scene)
+    pub fn reparent_entity(&mut self,id:u32,new_parent:Option<u32>)->Result<()>{
+        self.move_entity(id,new_parent,u32::MAX)
+    }
+    pub fn move_entity(&mut self,id:u32,parent:Option<u32>,index:u32)->Result<()>{
+        self.transaction_active_scene(|_,scene|{
+            let i=scene.entities.iter().position(|r|r.id==id).ok_or_else(||Error("missing entity".into()))?;
+            let mut row=scene.entities.remove(i);
+            row.put(Hierarchy{parent,order:index});
+            let i=scene.entities.iter().enumerate().filter(|(_,e)|parent_id(e)==parent).nth(index as usize).map_or(scene.entities.len(),|(i,_)|i);
+            scene.entities.insert(i,row);
+            Ok(())
         })
     }
-
     pub fn rename_entity(&mut self, id: u32, name: String) -> Result<()> {
-        self.transaction_active_scene(|p| {
+        self.transaction_active_scene(|_,scene| {
             ensure(
                 !name.trim().is_empty() && name.len() <= 128,
                 "invalid entity name",
             )?;
-            let mut scene = p.active_scene_toml()?;
-            scene
-                .entities
-                .iter_mut()
-                .find(|e| e.id == id)
-                .ok_or_else(|| Error("entity not found".into()))?
-                .name = name;
-            p.write_active_scene(&scene)
+            row_mut(scene,id)?.put(DisplayName{value:name});
+            Ok(())
         })
     }
 
@@ -682,22 +698,22 @@ impl Editor {
     }
 
     pub fn set_transform(&mut self, id: u32, transform: Transform) -> Result<()> {
-        self.transaction_active_scene(|p| {
+        self.transaction_active_scene(|_,scene| {
             ensure(transform.valid(), "invalid transform")?;
-            let mut scene = p.active_scene_toml()?;
             let index = scene
                 .entities
                 .iter()
                 .position(|e| e.id == id)
                 .ok_or_else(|| Error("entity not found".into()))?;
             let current = &scene.entities[index];
-            if let Some(mut camera) = current.camera.clone() {
-                let parent = parent_model(&scene.entities, current.parent)?;
+            let pose=current.require::<Pose>()?;
+            if let Some(mut camera)=current.read::<CameraToml>()?{
+                let parent = parent_model(&scene.entities, parent_id(current))?;
                 let delta =
-                    Vec3::from_array(transform.translation) - Vec3::from_array(current.position);
+                    Vec3::from_array(transform.translation) - Vec3::from_array(pose.translation);
                 let eye = Vec3::from_array(camera.eye);
                 let mut direction = Vec3::from_array(camera.look_at) - eye;
-                if current.rotation != transform.rotation {
+                if pose.rotation != transform.rotation {
                     let basis = |rotation| {
                         parent
                             * Transform {
@@ -707,177 +723,105 @@ impl Editor {
                             .matrices()
                             .0
                     };
-                    let turn = basis(transform.rotation) * basis(current.rotation).inverse();
+                    let turn = basis(transform.rotation) * basis(pose.rotation).inverse();
                     direction = turn.transform_vector3(direction).normalize() * direction.length();
                 }
                 let eye = eye + parent.transform_vector3(delta);
                 camera.eye = eye.to_array();
                 camera.look_at = (eye + direction).to_array();
                 validate_camera(&camera)?;
-                scene.entities[index].camera = Some(camera);
+                scene.entities[index].put(camera);
             }
-            let e = &mut scene.entities[index];
-            e.position = transform.translation;
-            e.rotation = transform.rotation;
-            e.scale = transform.scale;
-            p.write_active_scene(&scene)
+            scene.entities[index].put(Pose{translation:transform.translation,rotation:transform.rotation,scale:transform.scale});
+            Ok(())
         })
     }
 
-    pub fn set_visibility(&mut self, id: u32, visible: bool) -> Result<()> {
-        self.transaction_active_scene(|p| {
-            let mut scene = p.active_scene_toml()?;
-            scene
-                .entities
-                .iter_mut()
-                .find(|e| e.id == id)
-                .ok_or_else(|| Error("entity not found".into()))?
-                .visible = visible;
-            p.write_active_scene(&scene)
+    pub fn set_visibility(&mut self,id:u32,visible:bool)->Result<()>{
+        self.transaction_active_scene(|_,s|{row_mut(s,id)?.put(Visible{value:visible});Ok(())})
+    }
+    fn edit_mesh(&mut self,id:u32,edit:impl FnOnce(&mut MeshRendererToml))->Result<()>{
+        self.transaction_active_scene(|_,s|{
+            let row=row_mut(s,id)?;
+            let mut mesh=row.require::<MeshRendererToml>()?;
+            edit(&mut mesh);
+            row.put(mesh);
+            Ok(())
         })
     }
-
-    pub fn set_entity_material(
-        &mut self,
-        id: u32,
-        slot: usize,
-        material: Option<AssetUid>,
-    ) -> Result<()> {
-        self.transaction_active_scene(|p| {
-            let mut scene = p.active_scene_toml()?;
-            let e = scene
-                .entities
-                .iter_mut()
-                .find(|e| e.id == id)
-                .ok_or_else(|| Error("entity not found".into()))?;
-            let mr = e
-                .mesh_renderer
-                .as_mut()
-                .ok_or_else(|| Error("entity has no MeshRenderer".into()))?;
-            if mr.materials.len() <= slot {
-                mr.materials.resize(slot + 1, None);
-            }
-            mr.materials[slot] = material;
-            p.write_active_scene(&scene)
+    pub fn set_entity_material(&mut self,id:u32,slot:usize,material:Option<AssetUid>)->Result<()>{
+        ensure(slot<65536,"material slot out of range")?;
+        self.edit_mesh(id,|m|{
+            if m.materials.len()<=slot{m.materials.resize(slot+1,None);}
+            m.materials[slot]=material;
         })
     }
-
-    pub fn set_entity_shadows(&mut self, id: u32, cast: bool, receive: bool) -> Result<()> {
-        self.transaction_active_scene(|p| {
-            let mut scene = p.active_scene_toml()?;
-            let e = scene
-                .entities
-                .iter_mut()
-                .find(|e| e.id == id)
-                .ok_or_else(|| Error("entity not found".into()))?;
-            let mr = e
-                .mesh_renderer
-                .as_mut()
-                .ok_or_else(|| Error("entity has no MeshRenderer".into()))?;
-            mr.cast_shadow = cast;
-            mr.receive_shadow = receive;
-            p.write_active_scene(&scene)
+    pub fn set_entity_shadows(&mut self,id:u32,cast:bool,receive:bool)->Result<()>{
+        self.edit_mesh(id,|m|{m.cast_shadow=cast;m.receive_shadow=receive;})
+    }
+    pub fn set_reflection_plane(&mut self,id:u32,plane:Option<[f32;4]>)->Result<()>{
+        self.edit_mesh(id,|m|m.reflection_plane=plane)
+    }
+    pub fn set_entity_light(&mut self,id:u32,light:LightToml)->Result<()>{
+        self.transaction_active_scene(|_,s|{row_mut(s,id)?.put(light);Ok(())})
+    }
+    pub fn set_entity_environment(&mut self,id:u32,env:EnvironmentToml)->Result<()>{
+        self.transaction_active_scene(|_,s|{row_mut(s,id)?.put(env);Ok(())})
+    }
+    pub fn set_entity_animator(&mut self,id:u32,anim:Option<AnimatorToml>)->Result<()>{
+        self.transaction_active_scene(|_,s|{
+            let row=row_mut(s,id)?;
+            if let Some(a)=anim{row.put(a)}else{row.components.remove(AnimatorToml::KEY);}
+            Ok(())
         })
     }
-
-    pub fn set_reflection_plane(&mut self, id: u32, plane: Option<[f32; 4]>) -> Result<()> {
-        self.transaction_active_scene(|p| {
-            let mut scene = p.active_scene_toml()?;
-            let mesh = scene
-                .entities
-                .iter_mut()
-                .find(|e| e.id == id)
-                .and_then(|e| e.mesh_renderer.as_mut())
-                .ok_or_else(|| Error("entity has no MeshRenderer".into()))?;
-            mesh.reflection_plane = plane;
-            p.write_active_scene(&scene)
-        })
-    }
-
-    pub fn set_entity_light(&mut self, id: u32, light: LightToml) -> Result<()> {
-        self.transaction_active_scene(|p| {
-            let mut scene = p.active_scene_toml()?;
-            scene
-                .entities
-                .iter_mut()
-                .find(|e| e.id == id)
-                .ok_or_else(|| Error("entity not found".into()))?
-                .light = Some(light);
-            p.write_active_scene(&scene)
-        })
-    }
-
-    pub fn set_entity_environment(&mut self, id: u32, env: EnvironmentToml) -> Result<()> {
-        self.transaction_active_scene(|p| {
-            let mut scene = p.active_scene_toml()?;
-            scene
-                .entities
-                .iter_mut()
-                .find(|e| e.id == id)
-                .ok_or_else(|| Error("entity not found".into()))?
-                .environment = Some(env);
-            p.write_active_scene(&scene)
-        })
-    }
-
-    pub fn set_entity_animator(&mut self, id: u32, anim: Option<AnimatorToml>) -> Result<()> {
-        self.transaction_active_scene(|p| {
-            let mut scene = p.active_scene_toml()?;
-            scene
-                .entities
-                .iter_mut()
-                .find(|e| e.id == id)
-                .ok_or_else(|| Error("entity not found".into()))?
-                .animator = anim;
-            p.write_active_scene(&scene)
-        })
-    }
-
     pub fn set_entity_camera(&mut self, id: u32, mut camera: CameraToml) -> Result<()> {
         validate_camera(&camera)?;
-        self.transaction_active_scene(|p| {
-            let mut scene = p.active_scene_toml()?;
+        self.transaction_active_scene(|_,scene| {
             let index = scene
                 .entities
                 .iter()
-                .position(|e| e.id == id && e.camera.is_some())
+                .position(|e| e.id == id && e.components.contains_key(CameraToml::KEY))
                 .ok_or_else(|| Error("camera not found".into()))?;
-            let parent = parent_model(&scene.entities, scene.entities[index].parent)?;
+            let parent = parent_model(&scene.entities, parent_id(&scene.entities[index]))?;
             let e = &mut scene.entities[index];
-            camera.is_main = e.camera.as_ref().unwrap().is_main;
-            e.position = parent
+            camera.is_main=e.require::<CameraToml>()?.is_main;
+            let mut pose=e.require::<Pose>()?;
+            pose.translation=parent
                 .inverse()
                 .transform_point3(Vec3::from_array(camera.eye))
                 .to_array();
-            e.camera = Some(camera);
-            p.write_active_scene(&scene)
+            e.put(pose);e.put(camera);
+            Ok(())
         })
     }
 
     pub fn set_main_camera(&mut self, pose: CameraPose) -> Result<()> {
-        self.transaction_active_scene(|p| {
+        self.transaction_active_scene(|_,scene| {
             ensure(pose.valid(), "invalid camera pose")?;
-            let mut scene = p.active_scene_toml()?;
             let cam_idx = scene
                 .entities
                 .iter()
-                .position(|e| e.camera.as_ref().is_some_and(|c| c.is_main))
-                .or_else(|| scene.entities.iter().position(|e| e.camera.is_some()));
+                .position(|e| e.read::<CameraToml>().ok().flatten().is_some_and(|c|c.is_main))
+                .or_else(|| scene.entities.iter().position(|e| e.components.contains_key(CameraToml::KEY)));
             if let Some(idx) = cam_idx {
-                let parent = parent_model(&scene.entities, scene.entities[idx].parent)?;
-                scene.entities[idx].position = parent
+                let parent = parent_model(&scene.entities, parent_id(&scene.entities[idx]))?;
+                let mut local=scene.entities[idx].require::<Pose>()?;
+                local.translation=parent
                     .inverse()
                     .transform_point3(Vec3::from_array(pose.eye))
                     .to_array();
-                let cam = scene.entities[idx].camera.as_mut().unwrap();
+                scene.entities[idx].put(local);
+                let mut cam=scene.entities[idx].require::<CameraToml>()?;
                 cam.eye = pose.eye;
                 cam.look_at = pose.look_at;
                 cam.fov_y = pose.fov_y;
                 cam.near = pose.near;
-                cam.far = pose.far;
+                cam.far=pose.far;
+                scene.entities[idx].put(cam);
             } else {
-                let id = scene.entities.iter().map(|e| e.id).max().unwrap_or(0) + 1;
-                scene.entities.push(SceneEntityToml {
+                let id=allocate(scene)?;
+                scene.entities.push(SceneTemplate {
                     id,
                     parent: None,
                     name: "MainCamera".into(),
@@ -898,9 +842,9 @@ impl Editor {
                     }),
                     environment: None,
                     animator: None,
-                });
+                }.create(0));
             }
-            p.write_active_scene(&scene)
+            Ok(())
         })
     }
 
@@ -911,8 +855,7 @@ impl Editor {
             .get(scene_uid)
             .ok_or_else(|| Error("scene asset not found".into()))?;
         ensure(rec.kind == ResourceKind::Scene, "asset is not a scene")?;
-        self.project.active_scene = scene_uid;
-        Ok(())
+        self.project.switch_scene(scene_uid)
     }
 
     pub fn import_asset(
@@ -993,19 +936,34 @@ impl Editor {
         })
     }
 
-    pub fn set_scene_gameplay(&mut self, gameplay: Option<SceneGameplayData>) -> Result<()> {
-        let normalized = gameplay.filter(|g| !g.is_empty());
-        let path = self.project.active_scene_path()?;
-        let uid = self.project.active_scene;
-        self.transaction_single_file(path, Some(uid), |p| {
-            let mut scene = p.active_scene_toml()?;
-            scene.gameplay = normalized;
-            p.write_active_scene(&scene)
+    /// The same command is used by both hosts. Validation precedes mutation of the live ECS.
+    pub fn change_component(&mut self,id:u32,key:&str,value:Option<Value>)->Result<()>{
+        let desc=registry().get(key)?;
+        ensure(desc.addable,"component is required or not applicable to scenes")?;
+        self.transaction_active_scene(|_,scene|{
+            let row=row_mut(scene,id)?;
+            if let Some(mut v)=value{
+                ensure(v.is_object(),"expected component object")?;
+                if v.get("version").is_none(){v["version"]=json!(desc.version);}
+                (desc.validate)(&v)?;
+                row.components.insert(key.into(),v);
+            }else{
+                ensure(row.components.remove(key).is_some(),"component is absent")?;
+            }
+            Ok(())
         })
     }
 
-    pub fn state_json(&self) -> String {
-        let scene = self.project.active_scene_toml().ok();
+    pub fn state_json(&self)->String{
+        let scene=self.project.active_scene_toml().and_then(|scene|inspector_snapshot(&scene)).ok();
+        let scripts:BTreeMap<_,_>=self.project.registry.records.values().filter(|r|r.kind==ResourceKind::Script).filter_map(|r|{
+            let source=std::str::from_utf8(self.project.files.get(&r.source_file)?).ok()?;
+            let schema=match falx_runtime::gameplay::properties::schema(source){
+                Ok(properties)=>json!({"properties":properties}),
+                Err(err)=>json!({"error":err.0}),
+            };
+            Some((r.uid.to_canonical(),schema))
+        }).collect();
         let assets: Vec<serde_json::Value> = self
             .project
             .registry
@@ -1059,7 +1017,7 @@ impl Editor {
             "postProcess": self.project.settings.post_process,
             "postProcessDefaults": PostProcessSettings::default(),
             "postProcessBypass": self.post_process_bypass,
-            "scene": scene,
+            "scene":scene,"componentTypes":registry().0.values().collect::<Vec<_>>(),"scripts":scripts,
             "assets": assets,
             "pendingWrites": sync.writes,
             "pendingDeletes": sync.deletes,
@@ -1075,8 +1033,57 @@ mod tests {
     use falx_runtime::fileloader::cooked::CookedPixelFormat;
 
     #[test]
+    fn ordered_component_edits_survive_save_and_restore(){
+        use falx_runtime::ecs::{fields::*,document::FalxComponent};
+        let mut ed=Editor::new(DirectoryProject::new("Components"));
+        ed.acknowledge_save();
+        let root=ed.add_entity("empty",None,None).unwrap();
+        let child=ed.add_entity("empty",Some(root),None).unwrap();
+        let asset=AssetUid::deterministic("test","layout");
+        let script=AssetUid::deterministic("test","script");
+        ed.change_component(child,"falx.ui_document",Some(serde_json::json!({"version":1,"asset":asset}))).unwrap();
+        ed.change_component(root,"falx.scripts",Some(serde_json::json!({"version":1,"bindings":[
+            {"key":1,"enabled":true,"script":script,"overrides":{"panel":{"entity":child,"component":"falx.ui_document"}}}
+        ]}))).unwrap();
+        let copy=ed.duplicate_entity(root).unwrap();
+        ed.move_entity(copy,None,0).unwrap();
+        assert!(ed.move_entity(copy,Some(copy+1),0).is_err());
+        assert!(ed.change_component(copy,Pose::KEY,None).is_err());
+        let doc=ed.project.active_scene_toml().unwrap();
+        assert_eq!(doc.entities[0].id,copy);
+        assert_eq!(doc.entities[0].require::<Scripts>().unwrap().bindings[0].overrides["panel"]["entity"],doc.entities[1].id);
+        assert!(ed.remove_entity(child).is_err());
+        ed.change_component(copy,EditorOnly::KEY,Some(serde_json::json!({"version":1}))).unwrap();
+        let saved=ed.project.to_zip_bytes().unwrap();
+        let opened=DirectoryProject::from_zip_bytes(&saved).unwrap();
+        let doc=opened.active_scene_toml().unwrap();
+        assert!(doc.entities[0].read::<EditorOnly>().unwrap().is_some());
+        assert!(!doc.for_play().unwrap().entities.iter().any(|r|r.id==copy));
+        ed.undo();
+        assert!(ed.project.active_scene_toml().unwrap().entities[0].read::<EditorOnly>().unwrap().is_none());
+        ed.redo();
+        ed.remove_entity(copy).unwrap();
+        assert!(ed.add_entity("empty",None,None).unwrap()>copy+1);
+    }
+
+    #[test]
     fn late_save_does_not_acknowledge_newer_edits_or_undo() {
         let mut editor = Editor::new(DirectoryProject::new("Save"));
+        editor.acknowledge_save();
+        let path=editor.project.active_scene_path().unwrap();
+        let bytes=editor.project.files[&path].clone();
+        editor.rename_entity(4,"Version 1".into()).unwrap();
+        assert_eq!(editor.project.files[&path],bytes,"scene edit should not serialize the file");
+        editor.project.flush_scene().unwrap();
+        let digest=hex_encode(&sha256(&editor.project.files[&path]));
+        editor.rename_entity(4,"Version 2".into()).unwrap();
+        editor.acknowledge_batch(BTreeMap::from([(path,digest)]),vec![]);
+        assert!(editor.dirty());
+        editor.undo();
+        assert!(!editor.dirty());
+        editor.redo();
+        assert!(editor.dirty());
+        editor.project.flush_scene().unwrap();
         editor.acknowledge_save();
         let path = "settings/views.json";
         editor.project.set_file(path.into(), b"second".to_vec());
@@ -1111,7 +1118,7 @@ mod tests {
         assert_eq!(reopened.manifest.entry_scene, entry_uid);
         assert_eq!(reopened.active_scene, second_uid);
 
-        // Add a Rhai GameMode script and bind it to active scene via set_scene_gameplay + Undo/Redo.
+        // Add a Rhai script and bind it to Cube via component edit + Undo/Redo.
         let mut editor = Editor::new(reopened);
         let script_uid = AssetUid::deterministic("pie.test", "/scripts/move_cube");
         editor.project.set_file(
@@ -1128,16 +1135,12 @@ mod tests {
         editor.switch_scene(entry_uid).unwrap();
         editor.acknowledge_save();
 
-        let gp = SceneGameplayData {
-            game_mode: Some(script_uid),
-            initial_ui: None,
-        };
-        editor.set_scene_gameplay(Some(gp)).unwrap();
-        assert_eq!(editor.project.active_scene_toml().unwrap().gameplay, Some(gp));
-        editor.undo();
-        assert_eq!(editor.project.active_scene_toml().unwrap().gameplay, None);
-        editor.redo();
-        assert_eq!(editor.project.active_scene_toml().unwrap().gameplay, Some(gp));
+        let key="falx.scripts";
+        editor.change_component(4,key,Some(json!({"bindings":[{"key":1,"script":script_uid,"enabled":true}]}))).unwrap();
+        let attached=|e:&Editor|e.project.active_scene_toml().unwrap().entities.iter().find(|r|r.id==4).unwrap().components.contains_key(key);
+        assert!(attached(&editor));
+        editor.undo();assert!(!attached(&editor));
+        editor.redo();assert!(attached(&editor));
         let undo_len_before_play = editor.undo.len();
 
         // Hot-cook into Application WORLD_MAIN + isolated WORLD_PLAY.
@@ -1222,11 +1225,9 @@ mod tests {
                 .active_scene_toml()
                 .unwrap()
                 .entities
-                .into_iter()
+                .iter()
                 .find(|entry| entry.id == id)
-                .unwrap()
-                .camera
-                .unwrap()
+                .unwrap().require::<CameraToml>().unwrap()
         };
         let main = camera(&editor, 3);
         let id = editor.duplicate_entity(3).unwrap();
@@ -1531,16 +1532,16 @@ mod tests {
         assert_eq!(scene.entities.len(), before_count + 2);
 
         let cloned_root = scene.entities.iter().find(|e| e.id == dup_root).unwrap();
-        assert!(cloned_root.name.contains("PropRoot"));
-        assert_eq!(cloned_root.parent, None);
+        assert!(cloned_root.require::<DisplayName>().unwrap().value.contains("PropRoot"));
+        assert_eq!(parent_id(cloned_root), None);
 
         let cloned_child = scene
             .entities
             .iter()
-            .find(|e| e.parent == Some(dup_root))
+            .find(|e| parent_id(e) == Some(dup_root))
             .expect("duplicated subtree must contain cloned child");
         assert_ne!(cloned_child.id, child);
-        assert_eq!(cloned_child.name, "PropCube");
+        assert_eq!(cloned_child.require::<DisplayName>().unwrap().value, "PropCube");
 
         // Undo removes duplicated subtree, redo restores it
         editor.undo();
@@ -1603,7 +1604,8 @@ mod tests {
         editor.acknowledge_save();
         assert!(!editor.dirty());
 
-        let assert_hashes_match_full = |proj: &DirectoryProject| {
+        let assert_hashes_match_full = |proj: &mut DirectoryProject| {
+            proj.flush_scene().unwrap();
             let full: BTreeMap<String, String> = proj
                 .files
                 .iter()
@@ -1616,7 +1618,7 @@ mod tests {
                 "cached authoring_hashes must exactly match full SHA-256 computation"
             );
         };
-        assert_hashes_match_full(&editor.project);
+        assert_hashes_match_full(&mut editor.project);
 
         // First selective cook populates loaded_keys with all dependencies
         let mut loaded_keys: BTreeMap<AssetUid, String> = BTreeMap::new();
@@ -1643,7 +1645,7 @@ mod tests {
             .unwrap();
         editor.set_visibility(ent, false).unwrap();
         assert!(editor.dirty());
-        assert_hashes_match_full(&editor.project);
+        assert_hashes_match_full(&mut editor.project);
 
         let (scene2, batch2) = asset_ops::cook_active_scene_delta(
             &mut editor.project,
@@ -1661,15 +1663,14 @@ mod tests {
                 .entities
                 .iter()
                 .find(|e| e.id == ent)
-                .unwrap()
-                .visible
+                .unwrap().require::<Visible>().unwrap().value
         );
 
         // Editing material roughness must ONLY re-cook that material, not its texture or mesh
         let mut mat2 = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
         mat2.roughness = 0.22;
         editor.update_material(mat_uid, mat2).unwrap();
-        assert_hashes_match_full(&editor.project);
+        assert_hashes_match_full(&mut editor.project);
 
         let (_scene3, batch3) = asset_ops::cook_active_scene_delta(
             &mut editor.project,
@@ -1689,7 +1690,7 @@ mod tests {
             .count();
         assert!(cache_count_before > 0);
         editor.undo();
-        assert_hashes_match_full(&editor.project);
+        assert_hashes_match_full(&mut editor.project);
         let cache_count_after = editor
             .project
             .files
@@ -1713,7 +1714,7 @@ mod tests {
         editor.undo();
         editor.undo();
         assert!(!editor.dirty());
-        assert_hashes_match_full(&editor.project);
+        assert_hashes_match_full(&mut editor.project);
     }
 
     #[test]
@@ -1738,6 +1739,7 @@ mod tests {
         let ent = full.add_entity("mesh", None, Some(model_uid)).unwrap();
         full.set_entity_material(ent, 0, Some(mat_uid)).unwrap();
 
+        full.project.flush_scene().unwrap();
         // Bootstrap clients only have the cooked binaries and authoring text.
         let (mesh_fcook, tex_fcook) = {
             let mut cooker =

@@ -18,9 +18,64 @@ use falx_runtime::{
 };
 use std::collections::BTreeMap;
 
+use falx_runtime::ecs::{ChildOf, EcsWorld, Entity, document::{Record,FalxComponent,registry},fields::Hierarchy};
+use std::cell::RefCell;
+
+/// Only source entities are owned here. The viewport, Play and UI instances have separate worlds.
+#[derive(Debug)]
+struct AuthoringWorld {
+    ecs:EcsWorld,
+    header:SceneToml,
+    ids:BTreeMap<u32,Entity>,
+    order:Vec<u32>,
+    pending:bool,
+}
+impl AuthoringWorld {
+    fn new(scene:&SceneToml)->Result<Self>{
+        let mut header=scene.clone();
+        header.entities.clear();
+        let mut out=Self{ecs:EcsWorld::new(),header,ids:BTreeMap::new(),order:vec![],pending:false};
+        out.apply(scene,None)?;
+        Ok(out)
+    }
+    fn snapshot(&self)->Result<SceneToml>{
+        let mut scene=self.header.clone();
+        for id in &self.order {scene.entities.push(Record::capture(&self.ecs,self.ids[id])?);}
+        Ok(scene)
+    }
+    fn apply(&mut self,scene:&SceneToml,prev:Option<&SceneToml>)->Result<()>{
+        let old:BTreeMap<_,_>=prev.into_iter().flat_map(|s|s.entities.iter().map(|e|(e.id,e))).collect();
+        let incoming:BTreeMap<_,_>=scene.entities.iter().map(|e|(e.id,e)).collect();
+        let rebuild=old.len()!=incoming.len()||scene.entities.iter().any(|r|old.get(&r.id).is_none_or(|x|x.components.get(Hierarchy::KEY)!=r.components.get(Hierarchy::KEY)));
+        if rebuild{
+            for e in self.ids.values(){self.ecs.entity_mut(*e).remove::<ChildOf>();}
+            self.ids.retain(|id,e|if incoming.contains_key(id){true}else{self.ecs.despawn(*e);false});
+            for id in incoming.keys(){self.ids.entry(*id).or_insert_with(||self.ecs.spawn_empty().id());}
+        }
+        for r in &scene.entities {
+            let entity=self.ids[&r.id];
+            if let Some(previous)=old.get(&r.id){
+                for k in previous.components.keys().filter(|k|!r.components.contains_key(*k)){
+                    (registry().get(k)?.remove)(&mut self.ecs,entity);
+                }
+                for (key,data) in &r.components{
+                    if previous.components.get(key)!=Some(data){(registry().get(key)?.insert)(&mut self.ecs,entity,data)?;}
+                }
+            }else{r.install(&mut self.ecs,entity)?;}
+            if rebuild && let Some(parent)=r.require::<Hierarchy>()?.parent{
+                self.ecs.entity_mut(entity).insert(ChildOf(self.ids[&parent]));
+            }
+        }
+        self.header.next_id=scene.next_id;
+        self.header.name=scene.name.clone();
+        self.order=scene.entities.iter().map(|r|r.id).collect();
+        Ok(())
+    }
+}
+
 /// Directory-based Falx authoring project (`project.toml` + free `assets/` + `scripts/` + `settings/` + `.falx/`).
 /// Replaces legacy single-file `project.falx` snapshots.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct DirectoryProject {
     pub manifest: ProjectManifest,
     pub settings: RenderSettings,
@@ -28,6 +83,7 @@ pub struct DirectoryProject {
     pub registry: AssetRegistry,
     pub active_scene: AssetUid,
     file_hashes: BTreeMap<String, String>,
+    authoring:RefCell<Option<AuthoringWorld>>,revision:u64,
 }
 
 impl DirectoryProject {
@@ -217,8 +273,6 @@ impl DirectoryProject {
             entry_scene: scene_uid,
             editor_startup_scene: None,
             default_environment: None,
-            default_game_mode: None,
-            default_ui: None,
             default_font: None,
         };
         let settings = RenderSettings::default();
@@ -277,7 +331,7 @@ impl DirectoryProject {
             files,
             registry,
             active_scene,
-            file_hashes: BTreeMap::new(),
+            file_hashes: BTreeMap::new(),authoring:RefCell::new(None),revision:0,
         };
         proj.collect_scan_hashes();
         proj.refresh_registry_file()?;
@@ -319,7 +373,7 @@ impl DirectoryProject {
             files,
             registry,
             active_scene,
-            file_hashes: BTreeMap::new(),
+            file_hashes: BTreeMap::new(),authoring:RefCell::new(None),revision:0,
         };
         proj.refresh_file_hashes();
         proj.refresh_registry_file()?;
@@ -333,7 +387,13 @@ impl DirectoryProject {
         registry: AssetRegistry,
         files: Option<BTreeMap<String, Vec<u8>>>,
     ) -> Result<()> {
+        if files.is_none(){self.flush_scene()?;}
         if let Some(next_files) = files {
+            if let Some(r)=registry.get(self.active_scene)&&let Some(src)=next_files.get(&r.source_file){
+                let scene=SceneToml::parse(&r.source_file,src)?;
+                scene.editor_scene()?;
+            }
+            *self.authoring.get_mut()=None;
             if let Some(mb) = next_files.get("project.toml") {
                 self.manifest = ProjectManifest::parse(mb)?;
             }
@@ -354,6 +414,7 @@ impl DirectoryProject {
     }
 
     pub fn rescan(&mut self) -> Result<Vec<String>> {
+        self.flush_scene()?;
         let (registry, created) = scan_workspace(&mut self.files)?;
         self.registry = registry;
         self.collect_scan_hashes();
@@ -394,6 +455,7 @@ impl DirectoryProject {
     }
 
     pub fn set_file(&mut self, path: String, bytes: Vec<u8>) {
+        if path.ends_with(".scene.toml")&&self.active_scene_path().is_ok_and(|p|p==path){*self.authoring.get_mut()=None;}
         if !path.starts_with(".falx/") {
             let hash = hex_encode(&sha256(&bytes)[..16]);
             self.file_hashes.insert(path.clone(), hash);
@@ -447,21 +509,46 @@ impl DirectoryProject {
             })
     }
 
-    pub fn active_scene_toml(&self) -> Result<SceneToml> {
-        let path = self.active_scene_path()?;
-        let bytes = self
-            .files
-            .get(&path)
-            .ok_or_else(|| Error(format!("missing scene file {path}")))?;
-        SceneToml::parse(&path, bytes)
+    fn load_authoring(&self,uid:AssetUid)->Result<AuthoringWorld>{
+        let path=&self.registry.get(uid).ok_or_else(||Error(format!("scene {uid} missing")))?.source_file;
+        let bytes=self.files.get(path).ok_or_else(||Error(format!("missing scene file {path}")))?;
+        let scene=SceneToml::parse(path,bytes)?;
+        ensure(scene.uid==uid,"scene UID does not match registry")?;
+        scene.editor_scene()?;
+        AuthoringWorld::new(&scene)
     }
-
-    pub fn write_active_scene(&mut self, scene: &SceneToml) -> Result<()> {
-        let path = self.active_scene_path()?;
-        let bytes = scene.to_toml_bytes()?;
-        self.update_native_asset_file(self.active_scene, path, bytes)
+    pub fn switch_scene(&mut self,uid:AssetUid)->Result<()>{
+        if uid==self.active_scene{return self.active_scene_toml().map(|_|());}
+        let next=self.load_authoring(uid)?;
+        self.flush_scene()?;
+        self.active_scene=uid;
+        *self.authoring.get_mut()=Some(next);
+        Ok(())
     }
-
+    pub fn active_scene_toml(&self)->Result<SceneToml>{
+        let mut live=self.authoring.borrow_mut();
+        if live.as_ref().is_none_or(|w|w.header.uid!=self.active_scene){*live=Some(self.load_authoring(self.active_scene)?);}
+        live.as_ref().unwrap().snapshot()
+    }
+    pub(crate) fn apply_scene(&mut self,before:&SceneToml,scene:&SceneToml,revision:Option<String>)->Result<()>{
+        let path=self.active_scene_path()?;
+        ensure(scene.uid==self.active_scene,"editing inactive scene")?;
+        let live=self.authoring.get_mut().as_mut().ok_or_else(||Error("missing edit World".into()))?;
+        live.apply(scene,Some(before))?;
+        live.pending=true;
+        self.revision+=1;
+        self.file_hashes.insert(path,revision.unwrap_or_else(||format!("edited:{}",self.revision)));
+        Ok(())
+    }
+    /// Only save, export and file operations need a TOML representation.
+    pub fn flush_scene(&mut self)->Result<()>{
+        if !self.authoring.get_mut().as_ref().is_some_and(|w|w.pending){return Ok(());}
+        let path=self.active_scene_path()?;
+        let bytes=self.active_scene_toml()?.to_toml_bytes()?;
+        self.update_native_asset_file(self.active_scene,path,bytes)?;
+        self.authoring.get_mut().as_mut().unwrap().pending=false;
+        Ok(())
+    }
     /// Authoring file content hashes (excluding `.falx/` derived artifacts) used for dirty tracking
     /// and incremental backend persistence. Backed by the incremental `file_hashes` cache.
     pub fn authoring_hashes(&self) -> BTreeMap<String, String> {
@@ -469,7 +556,8 @@ impl DirectoryProject {
     }
 
     /// Encodes all authoring files (excluding `.falx/cache/` and `.falx/thumbnails/`) into a standard stored-ZIP archive.
-    pub fn to_zip_bytes(&self) -> Result<Vec<u8>> {
+    pub fn to_zip_bytes(&mut self) -> Result<Vec<u8>> {
+        self.flush_scene()?;
         let files: Vec<(&str, &[u8])> = self
             .files
             .iter()

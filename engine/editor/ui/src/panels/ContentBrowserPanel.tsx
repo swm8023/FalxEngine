@@ -568,8 +568,8 @@ export const ContentBrowserPanel: React.FC = () => {
         data-uid={a.uid}
         data-kind={a.kind}
         data-package-path={a.packagePath}
-        onClick={() => selectAsset(a.uid)}
-        onDoubleClick={() => openAssetTab(a)}
+        onClick={() => a.kind === "UiLayout" ? openAssetTab(a) : selectAsset(a.uid)}
+        onDoubleClick={() => { if (a.kind !== "UiLayout") openAssetTab(a); }}
         onContextMenu={(ev) => openAssetContextMenu(ev, a)}
         onDragStart={(ev) => {
           ev.dataTransfer.setData(
@@ -805,8 +805,8 @@ export const ContentBrowserPanel: React.FC = () => {
                       draggable
                       data-uid={a.uid}
                       data-kind={a.kind}
-                      onClick={() => selectAsset(a.uid)}
-                      onDoubleClick={() => openAssetTab(a)}
+                      onClick={() => a.kind === "UiLayout" ? openAssetTab(a) : selectAsset(a.uid)}
+                      onDoubleClick={() => { if (a.kind !== "UiLayout") openAssetTab(a); }}
                       onContextMenu={(ev) => openAssetContextMenu(ev, a)}
                       onDragStart={(ev) => {
                         ev.dataTransfer.setData(
