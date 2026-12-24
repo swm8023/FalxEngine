@@ -8,10 +8,10 @@ fragment = "motion_opaque"
 cull = "back"
 depth_write = true
 
-[passes.velocity-mask]
-role = "velocity_mask"
-vertex = "vertex_mask"
-fragment = "motion_mask"
+[passes.velocity-skinned-opaque]
+role = "velocity_skinned_opaque"
+vertex = "vertex_velocity_skinned_opaque"
+fragment = "motion_opaque"
 cull = "back"
 depth_write = true
 
@@ -21,23 +21,9 @@ vertex = "vertex_pre_depth_opaque"
 cull = "back"
 depth_write = true
 
-[passes.pre-depth-mask]
-role = "pre_depth_mask"
-vertex = "vertex_mask"
-fragment = "coverage_mask"
-cull = "back"
-depth_write = true
-
 [passes.pre-depth-planar-opaque]
 role = "pre_depth_planar_opaque"
 vertex = "vertex_planar_opaque"
 fragment = "coverage_planar_opaque"
-cull = "back"
-depth_write = true
-
-[passes.pre-depth-planar-mask]
-role = "pre_depth_planar_mask"
-vertex = "vertex_planar_mask"
-fragment = "coverage_planar_mask"
 cull = "back"
 depth_write = true

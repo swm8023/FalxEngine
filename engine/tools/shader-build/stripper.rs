@@ -41,9 +41,22 @@ impl ShaderHeaderV2 {
             AssetUid::parse(raw)
                 .map_err(|e| format!("{normalized_path}: invalid shader uid '{raw}': {e}").into())
         } else {
-            Ok(AssetUid::deterministic("falx.shader", normalized_path))
+            Ok(default_shader_uid_for_path(normalized_path))
         }
     }
+}
+
+pub fn default_shader_uid_for_path(normalized_path: &str) -> AssetUid {
+    let norm = normalized_path.replace('\\', "/");
+    if !norm.contains('/') {
+        let stem = norm.strip_suffix(".shader.toml").unwrap_or(&norm);
+        return AssetUid::deterministic("falx.engine", &format!("/engine/shaders/{stem}"));
+    }
+    if let Some(rel) = norm.strip_prefix("engine/") {
+        let stem = rel.strip_suffix(".shader.toml").unwrap_or(rel);
+        return AssetUid::deterministic("falx.engine", &format!("/engine/shaders/{stem}"));
+    }
+    AssetUid::deterministic("falx.shader", &norm)
 }
 
 impl StripperConfig {

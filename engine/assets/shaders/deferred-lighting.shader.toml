@@ -1,0 +1,9 @@
+name = "DeferredLighting"
+source = "deferred_lighting.wesl"
+
+[passes.tiled_lighting]
+role = "tiled_lighting"
+vertex = "screen_main"
+fragment = "lighting_main"
+cull = "none"
+depth_write = false

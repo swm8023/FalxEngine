@@ -1,4 +1,4 @@
-import package::pbr_lighting::aces_filmic;
+import super::shading::aces_filmic;
 
 override OUTPUT_SRGB: bool = false;
 

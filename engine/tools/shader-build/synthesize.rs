@@ -45,10 +45,11 @@ pub fn synthesize_surface_passes(
     let vertex_hook_call = if has_wpo {
         format!(
             "    let vout = {user_module_path}::eval_vertex(vin, mat);\n\
-             let world_pos = base_world + vout.world_offset;\n"
+             let world_pos = base_world + vout.world_offset;\n\
+             let final_n = select(world_n, normalize(vout.normal_override), vout.use_normal_override != 0u);\n"
         )
     } else {
-        "    let world_pos = base_world;\n".to_owned()
+        "    let world_pos = base_world;\n    let final_n = world_n;\n".to_owned()
     };
 
     let prev_vertex_hook_call = if has_wpo {
@@ -121,7 +122,7 @@ fn falx_forward_vs(
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vertex_hook_call}    let clip = view.view_projection * vec4<f32>(world_pos, 1.0);
-    return FalxForwardVarying(clip, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+    return FalxForwardVarying(clip, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
 
 @fragment
@@ -196,7 +197,7 @@ fn falx_gbuffer_vs(
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vertex_hook_call}    let clip = view.view_projection * vec4<f32>(world_pos, 1.0);
-    return FalxGBufferVarying(clip, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+    return FalxGBufferVarying(clip, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
 
 @fragment
@@ -266,7 +267,7 @@ fn falx_shadow_vs(
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vertex_hook_call}    let clip = shadow.light_view_projection * vec4<f32>(world_pos, 1.0);
-    return FalxShadowVarying(clip, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+    return FalxShadowVarying(clip, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
 
 @fragment
@@ -333,7 +334,7 @@ fn falx_pre_depth_vs(
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vertex_hook_call}    let clip = geometry.vp * vec4<f32>(world_pos, 1.0);
-    return FalxDepthVarying(clip, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+    return FalxDepthVarying(clip, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
 
 @fragment
@@ -403,7 +404,7 @@ fn falx_velocity_vs(
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vertex_hook_call}{prev_vertex_hook_call}    let now_c = geometry.vp * vec4<f32>(world_pos, 1.0);
     let old_c = geometry.previous_vp * vec4<f32>(prev_world_pos, 1.0);
-    return FalxVelocityVarying(now_c, now_c, old_c, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+    return FalxVelocityVarying(now_c, now_c, old_c, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
 
 @fragment
@@ -481,7 +482,7 @@ fn falx_planar_vs(
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vertex_hook_call}    let clip = planar_geometry.vp * vec4<f32>(world_pos, 1.0);
-    return FalxPlanarVarying(clip, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+    return FalxPlanarVarying(clip, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
 
 @fragment
@@ -519,7 +520,8 @@ fn falx_planar_fs(v: FalxPlanarVarying, @builtin(front_facing) front_facing: boo
         let vs_call = if let Some(vfn) = &extra.vertex_fn {
             format!(
                 "    let vout = {user_module_path}::{vfn}(vin, mat);\n\
-                 let world_pos = base_world + vout.world_offset;\n"
+                 let world_pos = base_world + vout.world_offset;\n\
+                 let final_n = select(world_n, normalize(vout.normal_override), vout.use_normal_override != 0u);\n"
             )
         } else {
             vertex_hook_call.clone()
@@ -562,7 +564,7 @@ fn falx_extra_vs(
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
 {vs_call}    let clip = view.view_projection * vec4<f32>(world_pos, 1.0);
-    return FalxExtraVarying(clip, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+    return FalxExtraVarying(clip, world_pos, final_n, world_t, uv0, uv1, color, draw_ids);
 }}
 
 @fragment

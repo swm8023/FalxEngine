@@ -273,6 +273,7 @@ pub struct SpecializedStageV2 {
     pub constants: Vec<(String, f64)>,
     pub bindings: Vec<Binding>,
     pub inputs: Vec<EntryInput>,
+    pub workgroup_size: [u32; 3],
 }
 
 fn naga_validator() -> naga::valid::Validator {
@@ -665,6 +666,7 @@ pub fn compile_specialized_stage(
     }
 
     let mut inputs = Vec::new();
+    let workgroup_size = module.entry_points[0].workgroup_size;
     for arg in &module.entry_points[0].function.arguments {
         collect_entry_inputs(&module, arg.ty, arg.binding.as_ref(), &mut inputs);
     }
@@ -687,6 +689,7 @@ pub fn compile_specialized_stage(
         constants,
         bindings,
         inputs,
+        workgroup_size,
     })
 }
 
@@ -773,7 +776,11 @@ fn reflect_stage_bindings(
         out.push(Binding {
             group: binding.group,
             binding: binding.binding,
-            name: var.name.clone().unwrap_or_default(),
+            name: var
+                .name
+                .as_deref()
+                .map(unmangle_wesl_ident)
+                .unwrap_or_default(),
             kind,
             stages: vec![stage],
             minimum_size,

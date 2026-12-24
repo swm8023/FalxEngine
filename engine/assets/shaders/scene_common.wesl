@@ -1,10 +1,9 @@
-// Shared Falx scene shader structs and helper functions (`falx::scene_common`).
+// Shared Falx 2.0 scene shader structs, static shared samplers, and helpers (`falx::scene_common`).
 // Standard frequency-split BindGroup ABI for all scene geometry shaders:
-//   @group(0): Pass / View (bound once per RenderPass or shadow tile)
-//   @group(1): Material (cached cross-frame per material asset version)
-//   @group(2): Object (@binding(0) dynamic-offset Object uniform + optional lightmap / planar_color)
+//   @group(0): Pass / View (bindings 0..11 view/lighting + 12 user_globals + 13..16 static samplers)
+//   @group(1): Material (auto-generated per-shader @binding(0) materials SSBO + reflected textures/samplers)
+//   @group(2): Object (@binding(0) objects SSBO + optional lightmap / planar_color)
 //   @group(3): Reserved for future Batch / Meshlet / User Extension bindings.
-import package::pbr_lighting::{map_coord, sample_map, sample_map_grad};
 
 public struct PunctualLight {
     // xyz = world position, w = kind (1.0 = point, 2.0 = spot, 3.0 = rectangle)
@@ -39,9 +38,18 @@ public struct View {
     planar_transform: vec4<f32>, // x < 0: capture (view sign, lens power, is lens), 0: primary
 };
 
-// Unified per-object uniform packed into a contiguous per-frame ObjectUniformSlab
-// and indexed via dynamic uniform buffer offset at @group(2) @binding(0).
-// Byte size: 272 bytes (16-byte aligned; slab stride aligned to device minUniformBufferOffsetAlignment).
+// Layer 1 Global / Per-View shader parameters (`@group(0) @binding(12)`).
+public struct UserGlobals {
+    // x = elapsed seconds, y = previous frame elapsed seconds, z = delta time, w = frame index
+    time: vec4<f32>,
+    // xyz = wind vector (dir * speed), w = turbulence
+    wind: vec4<f32>,
+    // User-authored global / per-view custom vec4 parameters
+    custom: array<vec4<f32>, 8>,
+};
+
+// Unified per-object storage entry (`@group(2) @binding(0)`).
+// Byte size: 304 bytes (272 B base + 32 B Layer 4 per-entity custom_data).
 public struct Object {
     model: mat4x4<f32>,
     normal_to_world: mat4x4<f32>,
@@ -52,44 +60,7 @@ public struct Object {
     flags: vec4<f32>,
     planar_receiver_plane: vec4<f32>, // mirror plane or lens (center.xyz, focal_length)
     planar_receiver_transform: vec4<f32>, // x > 0 when planar receiver active (scale.xy, shift.zw)
-};
-
-public struct Material {
-    base_color: vec4<f32>,
-    emissive_factor: vec4<f32>,
-    metallic: f32,
-    roughness: f32,
-    normal_scale: f32,
-    occlusion_strength: f32,
-    alpha_cutoff: f32,
-    // bit 0 = base_color, bit 1 = normal, bit 2 = mr, bit 3 = occlusion, bit 4 = emissive
-    // bit 5 = blend, bit 6 = additive, bit 7 = double_sided, bit 8 = alpha_mask
-    // bit 9 = occlusion shares the metallic-roughness image (packed ORM)
-    texture_flags: u32,
-    sheen: f32,
-    translucency: f32,
-    uv_transform: vec4<f32>,
-    // coat roughness, emission grid columns and rows, frames per second
-    layers: vec4<f32>,
-    detail: vec4<f32>, // tiling, base contrast, slope, roughness modulation
-    optics: vec4<f32>, // transmission, IOR, thickness (m), attenuation distance (m)
-    lens: vec4<f32>, // symmetric curvature radius (m), blue-red IOR difference
-    pbr_data: array<vec4<f32>, 6>,
-    map_uv: array<vec4<f32>, 36>,
-};
-
-// Prefix-compatible slice of Material bound at @group(1) @binding(0) in cutout depth/shadow/velocity passes.
-public struct SurfaceCutout {
-    base_color: vec4<f32>,
-    emissive: vec4<f32>,
-    pbr: vec4<f32>,
-    cutoff: f32,
-    flags: u32,
-    pad: vec2<f32>,
-    uv_transform: vec4<f32>,
-    layers: array<vec4<f32>, 4>,
-    pbr_data: array<vec4<f32>, 6>,
-    base_rows: array<vec4<f32>, 2>,
+    custom_data: array<vec4<f32>, 2>, // Layer 4 per-entity dynamic floats (8 floats = 32 B)
 };
 
 public struct ShadowView {
@@ -103,7 +74,19 @@ public struct GeometryView {
     jitter: vec4<f32>,
 };
 
-// Shared by the clipped depth prepass and forward captures that cannot reuse depth.
+public struct PlanarDepthView {
+    vp: mat4x4<f32>,
+    clip_plane: vec4<f32>,
+};
+
+// Global / Per-View user parameters and 4 engine-shared static samplers (zero per-material sampler bloat).
+@group(0) @binding(12) public var<uniform> user_globals: UserGlobals;
+@group(0) @binding(13) public var sampler_linear_repeat: sampler;
+@group(0) @binding(14) public var sampler_linear_clamp: sampler;
+@group(0) @binding(15) public var sampler_nearest_clamp: sampler;
+@group(0) @binding(16) public var sampler_aniso_repeat: sampler;
+
+// Shared by clipped depth prepass and forward captures that cannot reuse depth.
 public fn outside_planar_clip(plane: vec4<f32>, world: vec3<f32>) -> bool {
     return dot(plane, vec4<f32>(world, 1.0)) < 0.0004;
 }
@@ -124,55 +107,6 @@ public fn transform_world_tangent(obj: Object, tangent: vec4<f32>) -> vec4<f32> 
 
 public fn lightmap_uv_coord(obj: Object, uv1: vec2<f32>) -> vec2<f32> {
     return clamp(uv1, vec2<f32>(0.0), vec2<f32>(1.0)) * obj.lightmap_uv.xy + obj.lightmap_uv.zw;
-}
-
-public fn surface_cutout_uv(
-    surface: SurfaceCutout,
-    uv: vec2<f32>,
-    uv1: vec2<f32>,
-    extra: vec4<f32>,
-) -> vec2<f32> {
-    return map_coord(surface.base_rows[0], surface.base_rows[1], uv, uv1, extra)
-        * surface.uv_transform.xy + surface.uv_transform.zw;
-}
-
-public fn surface_alpha_below_cutoff(
-    surface: SurfaceCutout,
-    albedo: texture_2d<f32>,
-    linear_sampler: sampler,
-    uv: vec2<f32>,
-    vertex_alpha: f32,
-) -> bool {
-    let alpha = sample_map(albedo, linear_sampler, uv, surface.base_rows[1].w).a
-        * surface.base_color.a * vertex_alpha;
-    return alpha < surface.cutoff;
-}
-
-public fn material_cutout_uv(
-    row0: vec4<f32>,
-    row1: vec4<f32>,
-    uv_transform: vec4<f32>,
-    uv: vec2<f32>,
-    uv1: vec2<f32>,
-    extra: vec4<f32>,
-) -> vec2<f32> {
-    return map_coord(row0, row1, uv, uv1, extra) * uv_transform.xy + uv_transform.zw;
-}
-
-public fn material_alpha_below_cutoff_grad(
-    base_alpha: f32,
-    alpha_cutoff: f32,
-    map_code: f32,
-    albedo: texture_2d<f32>,
-    linear_sampler: sampler,
-    uv: vec2<f32>,
-    ddx: vec2<f32>,
-    ddy: vec2<f32>,
-    vertex_alpha: f32,
-) -> bool {
-    let alpha = sample_map_grad(albedo, linear_sampler, uv, ddx, ddy, map_code).a
-        * base_alpha * vertex_alpha;
-    return alpha < alpha_cutoff;
 }
 
 public fn sample_sun_shadow_pcf(
