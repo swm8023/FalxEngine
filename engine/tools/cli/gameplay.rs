@@ -166,7 +166,6 @@ struct WebSdk {
     js_hash: String,
     id: String,
     runtime: PathBuf,
-    ecs: PathBuf,
     host_deps: PathBuf,
     compiler: String,
 }
@@ -174,9 +173,11 @@ fn hash_bytes(bytes: &[u8]) -> String {
     hex_encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 fn sdk_path(root: &Path, package: &str) -> PathBuf {
+    // Older SDKs refer to an independent bevy_ecs rlib. Even a cached cloud
+    // export must rebuild its host before it can consume the merged runtime.
     cargo_target_dir(root)
         .join("gameplay")
-        .join(format!("{package}.json"))
+        .join(format!("{package}.v2.json"))
 }
 fn compiler() -> Result<String> {
     Ok(String::from_utf8(run(Command::new("rustc").arg("-vV"))?)?)
@@ -253,7 +254,6 @@ pub fn web_host(
         && old.input_hash == input_hash
         && old.compiler == compiler()?
         && old.runtime.is_file()
-        && old.ecs.is_file()
         && let Ok(js) = fs::read(cache.join(&js_name))
         && hash_bytes(&js) == old.js_hash
         && let Ok(wasm) = fs::read(cache.join(&wasm_name))
@@ -300,26 +300,17 @@ pub fn web_host(
     let response = dir.join(format!("{package}-{}.rsp", hash_bytes(flags.as_bytes())));
     write_changed(&response, flags.as_bytes())?;
     let messages = link(&format!("-Clink-arg=@{}", response.display()))?;
-    let mut files = Vec::new();
-    for line in messages.split(|b| *b == b'\n') {
-        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(line)
-            && let Some(names) = json["filenames"].as_array()
-        {
-            files.extend(names.iter().filter_map(|v| v.as_str()).map(PathBuf::from));
-        }
-    }
-    let rlib = |prefix: &str| {
-        files
-            .iter()
-            .find(|p| {
-                p.extension().is_some_and(|e| e == "rlib")
-                    && p.file_name().unwrap().to_string_lossy().starts_with(prefix)
-            })
-            .cloned()
-            .ok_or_else(|| format!("Missing Wasm dependency {prefix}"))
-    };
-    let runtime = rlib("libfalx_runtime-")?;
-    let ecs = rlib("libbevy_ecs-")?;
+    let runtime = messages
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .filter(|msg| msg["target"]["name"] == "falx_runtime")
+        .find_map(|msg| {
+            msg["filenames"].as_array()?.iter()
+                .filter_map(|name| name.as_str())
+                .find(|name| name.ends_with(".rlib"))
+                .map(PathBuf::from)
+        })
+        .ok_or("Missing Wasm dependency falx_runtime")?;
     wasm_bindgen_cli_support::Bindgen::new()
         .input_path(&input)
         .out_name(name)
@@ -346,7 +337,6 @@ pub fn web_host(
         js_hash: hash_bytes(&js),
         id,
         runtime,
-        ecs,
         host_deps: target.join("play/deps"),
         compiler: compiler()?,
     };
@@ -379,7 +369,7 @@ pub fn web_module(root: &Path, source: &Path, package: &str) -> Result<Vec<u8>> 
         &fs::read(sdk_path(root, package))
             .map_err(|_| format!("Build {package} before compiling its gameplay"))?,
     )?;
-    if sdk.compiler != compiler()? || !sdk.runtime.is_file() || !sdk.ecs.is_file() {
+    if sdk.compiler != compiler()? || !sdk.runtime.is_file() {
         return Err(format!("Rust SDK changed. Rebuild {package}").into());
     }
     let dir = source.parent().unwrap().join(&sdk.id);
@@ -435,8 +425,9 @@ pub fn falx_gameplay_factory(name:&str)->Option<Box<dyn falx_runtime::gameplay::
         .arg(format!("dependency={}", sdk.host_deps.display()))
         .arg("--extern")
         .arg(format!("falx_runtime={}", sdk.runtime.display()))
+        // Same alias as engine/gameplay/lib.rs for project code built by rustc.
         .arg("--extern")
-        .arg(format!("bevy_ecs={}", sdk.ecs.display()))
+        .arg(format!("bevy_ecs={}", sdk.runtime.display()))
         .arg(&input)
         .arg("-o")
         .arg(&obj))?;

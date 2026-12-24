@@ -1,3 +1,6 @@
+#[path = "bevy_platform/mod.rs"]
+pub mod base;
+pub use base::{sync, thread, time};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http_server;
 #[cfg(all(feature = "profiler", not(target_arch = "wasm32")))]
