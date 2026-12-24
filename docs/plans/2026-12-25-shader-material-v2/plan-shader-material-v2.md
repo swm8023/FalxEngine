@@ -171,11 +171,11 @@
 
 **Acceptance:** Editor backend exposes `/api/shaders/compile-one?uid=...&target=...` with file-change incremental recompilation, returns `BasicSourceMap` structured `.wesl` diagnostics (file, line, col, message) while safely falling back to `DefaultMaterial` on error, serves `ShaderUiSchema`, resolved inheritance chain + override masks, active parameter/texture bitsets, texture actual format/size/sRGB/fallback diagnostics, 1-click ghost-texture override cleanup, 1-click sRGB texture meta fix, and viewport debug view selection across both Web and Windows native editors.
 
-- [ ] **Step 1:** Write RED integration tests in `engine/editor/` and `engine/tools/cli/` verifying incremental single-shader compile API, `.wesl` syntax error line/column diagnostic response + safe fallback, parent→child cascade update on edit, ghost-texture cleanup endpoint, and sRGB meta fix endpoint.
-- [ ] **Step 2:** Implement `/api/shaders/compile-one`, shader file watcher notifications, `ShaderUiSchema` & diagnostics serialization, and incremental `ShaderLibrary` patching in `project_server.rs` and `editor_web.rs`.
-- [ ] **Step 3:** Upgrade `asset_ops.rs`, `project/project.rs`, `editor_service.rs`, and Windows native editor IPC (`launchers/editor-win/`) to edit `.material.toml` v2 (Master & Child sparse overrides, Reset-to-Parent, `lock_static_switches` check, ghost-texture cleanup, sRGB fix) and forward viewport debug view mode.
-- [ ] **Step 4:** Run `cargo test -p falx-editor && cargo test -p falx-cli`; verify all tests pass (GREEN).
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 6 files; record commit hash + subject.
+- [x] **Step 1:** Write RED integration tests in `engine/editor/` and `engine/tools/cli/` verifying incremental single-shader compile API, `.wesl` syntax error line/column diagnostic response + safe fallback, parent→child cascade update on edit, ghost-texture cleanup endpoint, and sRGB meta fix endpoint.
+- [x] **Step 2:** Implement `/api/shaders/compile-one`, shader file watcher notifications, `ShaderUiSchema` & diagnostics serialization, and incremental `ShaderLibrary` patching in `project_server.rs` and `editor_web.rs`.
+- [x] **Step 3:** Upgrade `asset_ops.rs`, `project/project.rs`, `editor_service.rs`, and Windows native editor IPC (`launchers/editor-win/`) to edit `.material.toml` v2 (Master & Child sparse overrides, Reset-to-Parent, `lock_static_switches` check, ghost-texture cleanup, sRGB fix) and forward viewport debug view mode.
+- [x] **Step 4:** Run `cargo test -p falx-editor && cargo test -p falx-cli`; verify all tests pass (GREEN).
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 6 files; record commit hash + subject.
 
 ---
 

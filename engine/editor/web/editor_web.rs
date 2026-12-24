@@ -218,6 +218,34 @@ pub fn editor_load_shaders() -> i32 {
     runtime::result(runtime::load_web_shaders(&bytes))
 }
 
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+#[cfg(target_arch = "wasm32")]
+pub fn editor_patch_shaders() -> i32 {
+    let bytes = runtime::take_input();
+    runtime::result(runtime::patch_web_shaders(&bytes))
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_get_shader_schemas() -> i32 {
+    runtime::output(runtime::shader_schemas_json());
+    0
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_set_debug_view_mode(mode_name: String) -> i32 {
+    runtime::result(
+        falx_runtime::render::DebugViewMode::parse(&mode_name).map(runtime::set_debug_view_mode),
+    )
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_get_debug_view_mode() -> String {
+    serde_json::to_string(&runtime::debug_view_mode())
+        .unwrap_or_else(|_| "\"lit\"".into())
+        .trim_matches('"')
+        .to_owned()
+}
+
 #[derive(Deserialize)]
 struct BootstrapPayload {
     registry: AssetRegistry,
@@ -1121,6 +1149,41 @@ pub fn editor_create_scene(folder: String, name: String) -> i32 {
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_create_material_instance(
+    folder: String,
+    name: String,
+    parent_uid_str: String,
+) -> i32 {
+    let res = AssetUid::parse(&parent_uid_str).and_then(|parent_uid| {
+        EDITOR.with(|e| {
+            e.borrow_mut()
+                .create_material_instance(&folder, &name, parent_uid)
+        })
+    });
+    match res {
+        Ok(uid) => {
+            runtime::output(uid.to_canonical().into_bytes());
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_inspect_material(uid_str: String) -> i32 {
+    let res = AssetUid::parse(&uid_str).and_then(|uid| {
+        EDITOR.with(|e| asset_ops::inspect_material_v2(&e.borrow().project, uid, EDITOR_PLATFORM))
+    });
+    match res {
+        Ok(insp) => {
+            runtime::output(serde_json::to_vec(&insp).unwrap_or_default());
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_get_material(uid_str: String) -> i32 {
     let res = AssetUid::parse(&uid_str)
         .and_then(|uid| EDITOR.with(|e| asset_ops::read_material_toml(&e.borrow().project, uid)));
@@ -1133,8 +1196,9 @@ pub fn editor_get_material(uid_str: String) -> i32 {
     }
 }
 
-/// Updates a `.material.toml` (v2) AND hot-swaps the cooked `ResolvedMaterialV2` in place inside `AssetStore`
-/// (zero entity dirties in World/RenderScene!), queueing any un-resident external textures for streaming.
+/// Updates a `.material.toml` (v2) AND hot-swaps the cooked `ResolvedMaterialV2` (plus every
+/// transitive child material instance!) in place inside `AssetStore` (zero entity dirties in
+/// World/RenderScene!), queueing any un-resident external textures for streaming.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_update_material(uid_str: String) -> i32 {
     let bytes = runtime::input();
@@ -1142,20 +1206,32 @@ pub fn editor_update_material(uid_str: String) -> i32 {
         let uid = AssetUid::parse(&uid_str)?;
         let updated: MaterialTomlV2 = serde_json::from_slice(&bytes)
             .map_err(|e| Error(format!("invalid material JSON: {e}")))?;
-        let cooked = EDITOR.with(|e| {
+        let (cooked, cascade) = EDITOR.with(|e| {
             let mut ed = e.borrow_mut();
-            let c = ed.update_material(uid, updated)?;
+            let (c, desc) = ed.update_material_cascade(uid, updated)?;
             record_loaded_asset(&ed.project, uid);
-            Ok::<_, Error>(c)
+            for (duid, _) in &desc {
+                record_loaded_asset(&ed.project, *duid);
+            }
+            Ok::<_, Error>((c, desc))
         })?;
         runtime::hot_swap_asset(uid, &cooked);
+        let mut all_deps = Vec::new();
         if let CookedAsset::Material(ref m) = cooked {
-            let deps = m.dependencies();
+            all_deps.extend(m.dependencies());
+        }
+        for (duid, dc) in cascade {
+            runtime::hot_swap_asset(duid, &dc);
+            if let CookedAsset::Material(ref dm) = dc {
+                all_deps.extend(dm.dependencies());
+            }
+        }
+        if !all_deps.is_empty() {
             let (local_delta, pending_remote) = EDITOR.with(|e| {
                 LOADED_ASSET_KEYS.with(|keys| {
                     asset_ops::cook_closure_streaming(
                         &mut e.borrow_mut().project,
-                        &deps,
+                        &all_deps,
                         EDITOR_PLATFORM,
                         &mut keys.borrow_mut(),
                     )
@@ -1169,6 +1245,60 @@ pub fn editor_update_material(uid_str: String) -> i32 {
         Ok(())
     })();
     runtime::result(res)
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_clean_ghost_textures(uid_str: String) -> i32 {
+    #[derive(Deserialize)]
+    struct Payload {
+        active_slots: Vec<String>,
+    }
+    let bytes = runtime::input();
+    let res = (|| -> Result<Vec<u8>> {
+        let uid = AssetUid::parse(&uid_str)?;
+        let payload: Payload = serde_json::from_slice(&bytes)
+            .map_err(|e| Error(format!("invalid ghost texture cleanup payload: {e}")))?;
+        let (removed, cooked, cascade) = EDITOR.with(|e| {
+            let mut ed = e.borrow_mut();
+            let res = ed.clean_material_ghost_textures(uid, &payload.active_slots)?;
+            record_loaded_asset(&ed.project, uid);
+            for (duid, _) in &res.2 {
+                record_loaded_asset(&ed.project, *duid);
+            }
+            Ok::<_, Error>(res)
+        })?;
+        runtime::hot_swap_asset(uid, &cooked);
+        for (duid, dc) in cascade {
+            runtime::hot_swap_asset(duid, &dc);
+        }
+        Ok(serde_json::to_vec(&serde_json::json!({ "removed": removed })).unwrap_or_default())
+    })();
+    match res {
+        Ok(out) => {
+            runtime::output(out);
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_fix_texture_srgb(uid_str: String, expect_srgb: bool) -> i32 {
+    let res = AssetUid::parse(&uid_str).and_then(|uid| {
+        EDITOR.with(|e| asset_ops::fix_texture_srgb_meta(&mut e.borrow_mut().project, uid, expect_srgb))
+    });
+    match res {
+        Ok((meta_path, meta_content)) => {
+            let out = serde_json::to_vec(&serde_json::json!({
+                "meta_path": meta_path,
+                "meta_content": meta_content,
+            }))
+            .unwrap_or_default();
+            runtime::output(out);
+            0
+        }
+        Err(err) => runtime::result(Err(err)),
+    }
 }
 
 /// Retains the active Texture Editor's compressed mip chain in a bounded working buffer (capped

@@ -21,11 +21,13 @@ type Key = (AssetUid, String);
 enum Work {
     Asset(Key, u32),
     Library(u64),
+    PatchShader(u64, String),
     Open(u64, bool),
 }
 enum Completion {
     Asset(Key, u32, Reply),
     Library(u64, Result<ShaderLibraryV2, String>),
+    PatchShader(u64, Result<ShaderLibraryV2, String>),
     Open(u64, Result<Value, String>, bool),
 }
 
@@ -44,6 +46,7 @@ fn read(project: &Project, work: Work) -> Completion {
             Completion::Asset(key, ticket, bytes)
         }
         Work::Library(id) => Completion::Library(id, project.fetch_library()),
+        Work::PatchShader(id, uid) => Completion::PatchShader(id, project.fetch_single_shader(&uid)),
         Work::Open(id, rescan) => {
             let data = project.bootstrap(rescan).and_then(|raw| {
                 let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
@@ -131,6 +134,12 @@ impl Streaming {
                 self.submit(Work::Library(id));
                 self.latest_library = Some(id);
             }
+            "patch_shader" => {
+                let uid: String =
+                    serde_json::from_value(args.first().cloned().ok_or("missing shader uid")?)
+                        .map_err(|e| e.to_string())?;
+                self.submit(Work::PatchShader(id, uid));
+            }
             "preview" => {
                 let (uid, platform, retain): (AssetUid, String, bool) =
                     serde_json::from_value(Value::Array(args)).map_err(|e| e.to_string())?;
@@ -188,6 +197,14 @@ impl Streaming {
                     }
                     return;
                 }
+                (id, installed)
+            }
+            Completion::PatchShader(id, patch) => {
+                let installed = patch.and_then(|lib| {
+                    // SAFETY: Project::fetch_single_shader verified Ed25519 signature & target bytecode.
+                    unsafe { rt::patch_native_library(lib).map_err(|e| e.0) }?;
+                    Ok(packet(json!(0), &[]))
+                });
                 (id, installed)
             }
         };

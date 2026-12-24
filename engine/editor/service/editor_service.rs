@@ -1045,11 +1045,29 @@ impl Editor {
         self.transaction(|p| asset_ops::delete_asset(p, uid, force))
     }
 
+    pub fn create_material_instance(
+        &mut self,
+        folder: &str,
+        name: &str,
+        parent_uid: AssetUid,
+    ) -> Result<AssetUid> {
+        self.transaction(|p| asset_ops::create_material_instance(p, folder, name, parent_uid))
+    }
+
     pub fn update_material(
         &mut self,
         uid: AssetUid,
         updated: MaterialTomlV2,
     ) -> Result<CookedAsset> {
+        self.update_material_cascade(uid, updated)
+            .map(|(cooked, _)| cooked)
+    }
+
+    pub fn update_material_cascade(
+        &mut self,
+        uid: AssetUid,
+        updated: MaterialTomlV2,
+    ) -> Result<(CookedAsset, Vec<(AssetUid, CookedAsset)>)> {
         let path = self
             .project
             .registry
@@ -1058,7 +1076,24 @@ impl Editor {
             .source_file
             .clone();
         self.transaction_single_file(path, Some(uid), |p| {
-            asset_ops::update_material_asset(p, uid, updated)
+            asset_ops::update_material_asset_cascade(p, uid, updated)
+        })
+    }
+
+    pub fn clean_material_ghost_textures(
+        &mut self,
+        uid: AssetUid,
+        active_slots: &[String],
+    ) -> Result<(Vec<String>, CookedAsset, Vec<(AssetUid, CookedAsset)>)> {
+        let path = self
+            .project
+            .registry
+            .get(uid)
+            .ok_or_else(|| Error("material not found".into()))?
+            .source_file
+            .clone();
+        self.transaction_single_file(path, Some(uid), |p| {
+            asset_ops::clean_material_ghost_textures(p, uid, active_slots)
         })
     }
 
@@ -2234,5 +2269,93 @@ mod tests {
             inc_remote.is_empty() || inc_remote.iter().all(|u| *u != mat_uid),
             "unrelated material must not be re-enqueued"
         );
+    }
+
+    #[test]
+    fn material_v2_inheritance_cascade_lock_switches_ghost_cleanup_and_srgb_fix() {
+        use falx_runtime::fileloader::{
+            material_v2::ParamValue,
+            shader::VariantValue,
+        };
+        let mut editor = Editor::new(DirectoryProject::new("MatV2Test"));
+        let tex_uid = editor
+            .import_asset("textures", "albedo.png", tiny_png([200, 120, 60, 255]))
+            .unwrap();
+        let ghost_tex = editor
+            .import_asset("textures", "unused_mask.png", tiny_png([128, 128, 128, 255]))
+            .unwrap();
+
+        let master_uid = editor.create_material("materials", "master").unwrap();
+        let child_uid = editor
+            .create_material_instance("materials", "child", master_uid)
+            .unwrap();
+        let grand_uid = editor
+            .create_material_instance("materials", "grand", child_uid)
+            .unwrap();
+
+        // Set master texture & roughness -> cascades to child & grandchild.
+        let mut master = asset_ops::read_material_toml(&editor.project, master_uid).unwrap();
+        master.params.insert("roughness".into(), ParamValue::F32(0.3));
+        master.textures.insert("base_color_map".into(), Some(tex_uid));
+        master
+            .keywords
+            .insert("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true));
+        let (_, cascade) = editor.update_material_cascade(master_uid, master.clone()).unwrap();
+        assert_eq!(cascade.len(), 2, "must cascade to both child and grandchild");
+        for (duid, dc) in &cascade {
+            let CookedAsset::Material(m) = dc else { panic!("expected material") };
+            assert_eq!(m.params.get("roughness"), Some(&ParamValue::F32(0.3)));
+            assert_eq!(m.textures.get("base_color_map"), Some(&Some(tex_uid)));
+            assert!(*duid == child_uid || *duid == grand_uid);
+        }
+
+        // Inspect grandchild: 3-node inheritance chain + parent_resolved + texture diagnostics.
+        let insp = asset_ops::inspect_material_v2(&editor.project, grand_uid, CookPlatform::Web).unwrap();
+        assert_eq!(insp.inheritance_chain.len(), 3);
+        assert_eq!(insp.inheritance_chain[0].uid, master_uid);
+        assert_eq!(insp.inheritance_chain[1].uid, child_uid);
+        assert_eq!(insp.inheritance_chain[2].uid, grand_uid);
+        assert!(insp.overridden_params.is_empty());
+        assert!(!insp.effective_lock_static_switches);
+        let td = insp.texture_diagnostics.get("base_color_map").unwrap();
+        assert!(td.is_srgb_meta, "albedo.png defaults to sRGB Color");
+
+        // Lock static switches on master -> child cannot override keywords.
+        master.lock_static_switches = true;
+        editor.update_material_cascade(master_uid, master).unwrap();
+        let mut child = asset_ops::read_material_toml(&editor.project, child_uid).unwrap();
+        child
+            .keywords
+            .insert("USE_NORMAL_MAP".into(), VariantValue::Bool(true));
+        assert!(
+            editor.update_material_cascade(child_uid, child.clone()).is_err(),
+            "child must be blocked from overriding keywords when ancestor locks static switches"
+        );
+
+        // Add a ghost texture override on child, then clean it while keeping active base_color_map.
+        child.keywords.clear();
+        child.textures.insert("ghost_slot".into(), Some(ghost_tex));
+        editor.update_material_cascade(child_uid, child).unwrap();
+        let (removed, _, _) = editor
+            .clean_material_ghost_textures(child_uid, &["base_color_map".into()])
+            .unwrap();
+        assert_eq!(removed, vec!["ghost_slot".to_owned()]);
+        let after = asset_ops::read_material_toml(&editor.project, child_uid).unwrap();
+        assert!(!after.textures.contains_key("ghost_slot"));
+
+        // 1-click sRGB fix flips Color (sRGB) -> Masks (Linear) and back to Color (sRGB).
+        let (_, meta_linear) =
+            asset_ops::fix_texture_srgb_meta(&mut editor.project, tex_uid, false).unwrap();
+        assert!(meta_linear.contains("masks"), "expected linear Masks type: {meta_linear}");
+        let insp_lin =
+            asset_ops::inspect_material_v2(&editor.project, grand_uid, CookPlatform::Web).unwrap();
+        assert!(!insp_lin.texture_diagnostics["base_color_map"].is_srgb_meta);
+
+        let (_, meta_srgb) =
+            asset_ops::fix_texture_srgb_meta(&mut editor.project, tex_uid, true).unwrap();
+        assert!(meta_srgb.contains("color"), "expected sRGB Color type: {meta_srgb}");
+        let insp_srgb =
+            asset_ops::inspect_material_v2(&editor.project, grand_uid, CookPlatform::Web).unwrap();
+        assert!(insp_srgb.texture_diagnostics["base_color_map"].is_srgb_meta);
     }
 }
