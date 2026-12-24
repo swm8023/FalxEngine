@@ -1,6 +1,5 @@
 use std::fmt;
 pub mod binary;
-#[allow(unexpected_cfgs)]
 pub mod collections;
 pub mod hash;
 pub mod tasks;

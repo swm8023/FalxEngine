@@ -287,6 +287,8 @@ fn run_example() {
 
 查通用容器时看 [foundation/collections](../../../engine/runtime/foundation/collections/mod.rs)。例如组件注册表使用的 `TypeIdHashMap` 根据 Rust 类型查注册信息。查某个实体的组件时，才需要下面的实体位置和存储结构。
 
+[查询访问冲突检查](../../../engine/runtime/ecs/bevy_ecs/query/access_iter.rs)在访问项上限超过 4 或上限未知时，用 [BloomFilter](../../../engine/runtime/foundation/collections/bloom_filter.rs) 初筛组件 ID。它把一个 ID 映射到 512 位中的两个位置。只要有一位没设过，就能排除重复。两位都设过时，可能只是其他 ID 占用了相同的位置，ECS 会再逐项核对读写是否冲突。
+
 ### 从 Entity 找到具体数据
 
 1. **登记类型。** 世界内给组件类型分配 `ComponentId`。把若干组件一次插入时，Bundle 描述这组类型。实体带有索引和代数，世界维护它当前在哪个原型、表和行。
