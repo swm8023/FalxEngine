@@ -7,7 +7,7 @@ use std::task::{Context, Poll, Waker};
 use crate::fileloader::cooked::BootManifest;
 use crate::fileloader::{
     cooked::{CookedAsset, SceneAsset, TEXTURE_MAGIC, TextureAssetRef},
-    shader::ShaderLibrary,
+    shader_v2::ShaderLibraryV2,
     uid::{AssetUid, ResourceKind},
 };
 #[cfg(target_arch = "wasm32")]
@@ -70,8 +70,8 @@ pub struct BrowserState {
     stream: Option<StreamSession>,
     device: Option<WgpuDevice>,
     pbr: PbrRenderer,
-    pbr_shaders: ShaderLibrary,
-    replacement: Option<Box<(ShaderLibrary, ShaderIndex, PipelineCache)>>,
+    pbr_shaders: ShaderLibraryV2,
+    replacement: Option<Box<(ShaderLibraryV2, ShaderIndex, PipelineCache)>>,
     pub frames: u32,
     #[cfg(feature = "profiler")]
     last_scene_tick_ms: Option<f64>,
@@ -94,7 +94,7 @@ impl Default for BrowserState {
             stream: None,
             device: None,
             pbr,
-            pbr_shaders: ShaderLibrary::default(),
+            pbr_shaders: ShaderLibraryV2::default(),
             replacement: None,
             frames: 0,
             #[cfg(feature = "profiler")]
@@ -110,7 +110,7 @@ fn performance_now() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
-fn render_shaders(library: &ShaderLibrary) -> PbrShaders<'_> {
+fn render_shaders(library: &ShaderLibraryV2) -> PbrShaders<'_> {
     #[cfg(target_arch = "wasm32")]
     { PbrShaders::web(library) }
     #[cfg(all(windows, feature = "native-editor"))]
@@ -128,12 +128,12 @@ pub fn attach_device(device: WgpuDevice) {
 /// The caller must authenticate the Falx builder and verify the native target
 /// and the runtime layout contract before installing compiled shader artifacts.
 #[cfg(all(windows, feature = "native-editor"))]
-pub unsafe fn install_native_library(library: ShaderLibrary) {
+pub unsafe fn install_native_library(library: ShaderLibraryV2) {
     with(|s| s.set_shaders(library));
 }
 
 impl BrowserState {
-    fn set_shaders(&mut self, shaders: ShaderLibrary) {
+    fn set_shaders(&mut self, shaders: ShaderLibraryV2) {
         if self.frames == 0 {
             self.pbr_shaders = shaders;
             self.pbr.reset_shaders();
@@ -499,6 +499,10 @@ pub fn set_lighting_path(path: crate::render::LightingPath) {
     with(|s| s.pbr.set_lighting_path(path));
 }
 
+pub fn set_debug_view_mode(mode: crate::render::DebugViewMode) {
+    with(|s| s.pbr.set_debug_view_mode(mode));
+}
+
 pub fn set_post_process(
     world_id: WorldId,
     settings: crate::render::PostProcessSettings,
@@ -684,7 +688,7 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
             s.pump_stream()?;
         }
         s.app.resize(s.width, s.height);
-        if s.app.worlds.is_empty() || s.pbr_shaders.variants.is_empty() {
+        if s.app.worlds.is_empty() || s.pbr_shaders.shaders.is_empty() {
             return Ok(());
         }
         let dt = s.app.elapsed_seconds(performance_now() * 0.001);
@@ -783,7 +787,7 @@ pub fn orbit(yaw: f32, pitch: f32, distance: f32) -> Result<()> {
 
 #[cfg(target_arch = "wasm32")]
 pub fn load_web_shaders(bytes: &[u8]) -> Result<()> {
-    let lib = ShaderLibrary::decode(bytes)?;
+    let lib = ShaderLibraryV2::decode(bytes)?;
     with(|s| {
         s.set_shaders(lib);
     });

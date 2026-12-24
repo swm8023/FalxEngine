@@ -1,11 +1,11 @@
+pub use crate::legacy_v1_toml::MaterialToml;
 use falx_runtime::render::{LightingPath, PostProcessSettings};
 use falx_runtime::{
     fileloader::{
         cooked::{
-            AlphaMode, AnimationClipAsset, DetailLayer, EmissiveAnimation, MaterialAsset,
-            SceneAsset, TrackProperty, TransformTrack, Transmission, UiLayoutAsset, UiNodeDef,
+            AnimationClipAsset, SceneAsset, TrackProperty, TransformTrack, UiLayoutAsset, UiNodeDef,
         },
-        uid::{AssetUid, builtin_uids},
+        uid::AssetUid,
     },
     foundation::{Error, Result, ensure},
 };
@@ -174,173 +174,6 @@ impl RenderSettings {
         toml::to_string_pretty(self)
             .map(String::into_bytes)
             .map_err(|e| Error(format!("serialize settings/render.toml: {e}")))
-    }
-}
-
-/// Native `.material.toml` authoring schema (no `.meta`, UID-only cross-asset references).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct MaterialToml {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pbr: Option<Box<falx_runtime::fileloader::pbr::PbrFeatures>>,
-    pub uid: AssetUid,
-    #[serde(default = "builtin_uids::lit_shader")]
-    pub shader: AssetUid,
-    #[serde(default = "default_base_color")]
-    pub base_color: [f32; 4],
-    #[serde(default)]
-    pub emissive_factor: [f32; 3],
-    #[serde(default)]
-    pub metallic: f32,
-    #[serde(default = "default_roughness")]
-    pub roughness: f32,
-    #[serde(default = "default_one")]
-    pub normal_scale: f32,
-    #[serde(default = "default_one")]
-    pub occlusion_strength: f32,
-    #[serde(default)]
-    pub alpha_mode: AlphaMode,
-    #[serde(default = "default_roughness")]
-    pub alpha_cutoff: f32,
-    #[serde(default)]
-    pub double_sided: bool,
-    #[serde(default = "default_uv_transform")]
-    pub uv_transform: [f32; 4],
-    #[serde(default)]
-    pub sheen: f32,
-    #[serde(default)]
-    pub translucency: f32,
-    #[serde(default)]
-    pub clearcoat: f32,
-    #[serde(default = "default_coat_roughness")]
-    pub coat_roughness: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub emissive_animation: Option<EmissiveAnimation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<DetailLayer>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transmission: Option<Transmission>,
-    #[serde(default)]
-    pub base_color_texture: Option<AssetUid>,
-    #[serde(default)]
-    pub normal_texture: Option<AssetUid>,
-    #[serde(default)]
-    pub metallic_roughness_texture: Option<AssetUid>,
-    #[serde(default)]
-    pub occlusion_texture: Option<AssetUid>,
-    #[serde(default)]
-    pub emissive_texture: Option<AssetUid>,
-}
-
-fn default_coat_roughness() -> f32 {
-    0.22
-}
-fn default_uv_transform() -> [f32; 4] {
-    MaterialAsset::IDENTITY_UV
-}
-fn default_base_color() -> [f32; 4] {
-    [1.0, 1.0, 1.0, 1.0]
-}
-fn default_roughness() -> f32 {
-    0.5
-}
-fn default_one() -> f32 {
-    1.0
-}
-
-impl MaterialToml {
-    pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
-        let text = std::str::from_utf8(bytes).map_err(|e| Error(format!("{path}: {e}")))?;
-        let parsed: Self = toml::from_str(text).map_err(|e| Error(format!("{path}: {e}")))?;
-        ensure(!parsed.uid.is_nil(), &format!("{path}: uid cannot be nil"))?;
-        Ok(parsed)
-    }
-
-    pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
-        toml::to_string_pretty(self)
-            .map(String::into_bytes)
-            .map_err(|e| Error(format!("serialize material.toml: {e}")))
-    }
-
-    pub fn to_cooked(&self) -> Result<MaterialAsset> {
-        let asset = MaterialAsset {
-            pbr: self.pbr.clone(),
-            shader: self.shader,
-            base_color: self.base_color,
-            emissive_factor: self.emissive_factor,
-            metallic: self.metallic,
-            roughness: self.roughness,
-            normal_scale: self.normal_scale,
-            occlusion_strength: self.occlusion_strength,
-            alpha_mode: self.alpha_mode,
-            alpha_cutoff: self.alpha_cutoff,
-            double_sided: self.double_sided,
-            uv_transform: self.uv_transform,
-            sheen: self.sheen,
-            translucency: self.translucency,
-            clearcoat: self.clearcoat,
-            coat_roughness: self.coat_roughness,
-            emissive_animation: self.emissive_animation,
-            detail: self.detail,
-            transmission: self.transmission,
-            base_color_texture: self.base_color_texture,
-            normal_texture: self.normal_texture,
-            metallic_roughness_texture: self.metallic_roughness_texture,
-            occlusion_texture: self.occlusion_texture,
-            emissive_texture: self.emissive_texture,
-        };
-        asset.validate()?;
-        Ok(asset)
-    }
-
-    pub fn from_cooked(uid: AssetUid, asset: &MaterialAsset) -> Self {
-        Self {
-            uid,
-            pbr: asset.pbr.clone(),
-            shader: asset.shader,
-            base_color: asset.base_color,
-            emissive_factor: asset.emissive_factor,
-            metallic: asset.metallic,
-            roughness: asset.roughness,
-            normal_scale: asset.normal_scale,
-            occlusion_strength: asset.occlusion_strength,
-            alpha_mode: asset.alpha_mode,
-            alpha_cutoff: asset.alpha_cutoff,
-            double_sided: asset.double_sided,
-            uv_transform: asset.uv_transform,
-            sheen: asset.sheen,
-            translucency: asset.translucency,
-            clearcoat: asset.clearcoat,
-            coat_roughness: asset.coat_roughness,
-            emissive_animation: asset.emissive_animation,
-            detail: asset.detail,
-            transmission: asset.transmission,
-            base_color_texture: asset.base_color_texture,
-            normal_texture: asset.normal_texture,
-            metallic_roughness_texture: asset.metallic_roughness_texture,
-            occlusion_texture: asset.occlusion_texture,
-            emissive_texture: asset.emissive_texture,
-        }
-    }
-
-    pub fn referenced_uids(&self) -> Vec<AssetUid> {
-        let mut out = vec![self.shader];
-        for uid in [
-            self.base_color_texture,
-            self.normal_texture,
-            self.metallic_roughness_texture,
-            self.occlusion_texture,
-            self.emissive_texture,
-            self.detail.map(|d| d.texture),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            out.push(uid);
-        }
-        if let Some(pbr) = &self.pbr {
-            out.extend(pbr.maps.values().filter_map(|m| m.texture));
-        }
-        out
     }
 }
 

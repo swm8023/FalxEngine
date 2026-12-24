@@ -355,6 +355,7 @@ impl RenderFeature for PlanarFeature {
         };
         let clip_depth = pass_data.clip_depth;
         let forward_pipe = pass_data.forward_group0_pipe;
+        let user_globals_buf = pass_data.user_globals_buf.clone();
         let planar_depth_pipe = view.shader_index.planar_depth_key();
         let ibl = pass_data.ibl.clone();
         let clear = view.pass.clear;
@@ -406,6 +407,7 @@ impl RenderFeature for PlanarFeature {
                         buf,
                     )
                 });
+                let user_globals_depth = user_globals_buf.clone();
                 p.execute(move |ctx| {
                     for (buf, tok) in std::iter::once((&near_depth_buf, near_tok))
                         .chain(far_tok.as_ref().map(|(t, b)| (b, *t)))
@@ -420,8 +422,13 @@ impl RenderFeature for PlanarFeature {
                             |ctx, g0_pipe| {
                                 ctx.build_named_bind_group(
                                     |env| env.pipelines[&g0_pipe].group0(),
-                                    |_res, _env, binder| {
+                                    |_res, env, binder| {
                                         binder.bind_external_buffer("geometry", buf);
+                                        crate::render::features::bind_v2_static_group0_tail(
+                                            binder,
+                                            Some(&user_globals_depth),
+                                            env.globals,
+                                        );
                                         Ok(())
                                     },
                                 )
@@ -534,6 +541,7 @@ impl RenderFeature for PlanarFeature {
                         buf,
                     )
                 });
+                let user_globals_opaque = user_globals_buf.clone();
                 p.execute(move |ctx| {
                     for (vbuf, tok) in std::iter::once((&near_view_buf, near_tok))
                         .chain(far_tok.as_ref().map(|(t, b)| (b, *t)))
@@ -551,6 +559,7 @@ impl RenderFeature for PlanarFeature {
                                         ctx,
                                         g0_pipe,
                                         vbuf,
+                                        Some(&user_globals_opaque),
                                         &ibl_opaque,
                                         None,
                                     );
@@ -559,6 +568,7 @@ impl RenderFeature for PlanarFeature {
                                     ctx,
                                     g0_pipe,
                                     vbuf,
+                                    Some(&user_globals_opaque),
                                     if vbuf.same_resource(&near_view_buf) {
                                         near_tiles
                                     } else {
@@ -600,6 +610,7 @@ impl RenderFeature for PlanarFeature {
                     pv.view_proj,
                     &format!("PlanarLighting_{idx}"),
                     AttachmentAccess::ReadModifyWrite,
+                    crate::render::DebugViewMode::Lit,
                 )?;
                 if let (Some(vp), Some(buf)) = (pv.far_field, res_data.far_view_buf.clone()) {
                     super::forward::schedule_lighting(
@@ -614,6 +625,7 @@ impl RenderFeature for PlanarFeature {
                         vp,
                         &format!("PlanarLightingFar_{idx}"),
                         AttachmentAccess::ReadModifyWrite,
+                        crate::render::DebugViewMode::Lit,
                     )?;
                 }
             }
@@ -660,6 +672,7 @@ impl RenderFeature for PlanarFeature {
                 let far_tok = far_reg.map(|(h, buf)| (p.use_renderer_list(h, policy), buf));
                 let near_tok = p.use_renderer_list(near_reg.handle, policy);
 
+                let user_globals_bg = user_globals_buf.clone();
                 p.execute(move |ctx| {
                     if let Some(d) = sky.as_ref() {
                         super::record_sky_draw(ctx, d)?;
@@ -684,6 +697,7 @@ impl RenderFeature for PlanarFeature {
                                     ctx,
                                     g0_pipe,
                                     vbuf,
+                                    Some(&user_globals_bg),
                                     if vbuf.same_resource(&near_view_buf) {
                                         near_tiles
                                     } else {

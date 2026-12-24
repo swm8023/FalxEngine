@@ -8,7 +8,6 @@ pub mod material_v2;
 pub mod mount;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_stream;
-pub mod pbr;
 pub mod shader;
 pub mod shader_v2;
 pub mod streamer;

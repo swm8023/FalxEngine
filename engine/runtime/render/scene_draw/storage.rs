@@ -47,6 +47,21 @@ pub const DRAW_INSTANCE_VERTEX_LAYOUT: gpu::VertexBufferLayout<'static> =
         attributes: &DRAW_INSTANCE_VERTEX_ATTRS,
     };
 
+/// Vertex Buffer Slot 2 attribute for dual-buffer skinned Velocity (`velocity_skinned_opaque`).
+/// Reads the previous frame's skinned position from offset 0 of the ping-pong `MeshVertex` buffer.
+pub const PREV_POSITION_VERTEX_ATTRS: [gpu::VertexAttribute; 1] = [gpu::VertexAttribute {
+    location: 8,
+    offset: 0,
+    format: gpu::VertexFormat::Float32x3,
+}];
+
+pub const PREV_POSITION_VERTEX_LAYOUT: gpu::VertexBufferLayout<'static> =
+    gpu::VertexBufferLayout {
+        stride: crate::fileloader::cooked::MeshVertex::STRIDE as u64,
+        step_mode: gpu::VertexStepMode::Vertex,
+        attributes: &PREV_POSITION_VERTEX_ATTRS,
+    };
+
 /// Cross-frame persistent GPU storage buffer holding 272-byte `scene_common::Object` slots.
 ///
 /// Static objects remain resident in GPU memory with 0 serialization uploads per frame.

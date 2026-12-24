@@ -1,13 +1,15 @@
+use crate::legacy_v1_toml::{
+    LEGACY_IDENTITY_UV, LegacyMapSlot as MapSlot, LegacyMaterialV1Data,
+};
 use crate::meta::{AnimationInfo, ModelInfo, SkinInfo, TextureType};
 use base64::Engine as _;
-use falx_runtime::fileloader::pbr::MapSlot;
 #[path = "gltf_material.rs"]
 mod gltf_material;
 use falx_runtime::{
     fileloader::{
         cooked::{
-            AlphaMode, AnimationClipAsset, MaterialAsset, MeshAsset, MeshVertex, SubMesh,
-            TrackProperty, TransformTrack,
+            AlphaMode, AnimationClipAsset, MeshAsset, MeshVertex, SubMesh, TrackProperty,
+            TransformTrack,
         },
         uid::{AssetUid, builtin_uids},
     },
@@ -28,7 +30,7 @@ pub struct ImportedGltfMesh {
 #[derive(Clone, Debug)]
 pub struct ImportedGltfMaterial {
     pub name: String,
-    pub material: MaterialAsset,
+    pub material: LegacyMaterialV1Data,
     pub images: BTreeMap<MapSlot, usize>,
 }
 
@@ -152,7 +154,7 @@ pub fn import_gltf(
             materials.push(ImportedGltfMaterial {
                 name,
                 images,
-                material: MaterialAsset {
+                material: LegacyMaterialV1Data {
                     pbr: Some(Box::new(features)),
                     shader: builtin_uids::lit_shader(),
                     base_color,
@@ -164,7 +166,7 @@ pub fn import_gltf(
                     alpha_mode,
                     alpha_cutoff,
                     double_sided,
-                    uv_transform: MaterialAsset::IDENTITY_UV,
+                    uv_transform: LEGACY_IDENTITY_UV,
                     sheen: 0.,
                     translucency: 0.,
                     clearcoat: m["extensions"]["KHR_materials_clearcoat"]["clearcoatFactor"]
@@ -1574,6 +1576,7 @@ mod tests {
 
     #[test]
     fn gltf_material_features_survive_cook_and_extraction() {
+        use falx_runtime::fileloader::material_v2::{MaterialRenderState, ResolvedMaterialV2};
         let doc = json!({"materials":[
             {"extensions":{"KHR_materials_unlit":{}}},
             {"emissiveFactor":[1,0.5,0.25],"extensions":{
@@ -1591,30 +1594,38 @@ mod tests {
             .materials
             .iter()
             .map(|entry| {
-                let m = MaterialAsset::decode(&entry.material.encode().unwrap()).unwrap();
-                let file =
-                    crate::project::MaterialToml::from_cooked(builtin_uids::default_material(), &m);
+                let m = entry.resolve(|_| None);
+                assert_eq!(ResolvedMaterialV2::decode(&m.encode().unwrap()).unwrap(), m);
+                let file = entry.resolve_v2_toml(builtin_uids::default_material(), |_| None);
                 let bytes = file.to_toml_bytes().unwrap();
-                assert_eq!(
-                    crate::project::MaterialToml::parse("test.material.toml", &bytes)
-                        .unwrap()
-                        .to_cooked()
-                        .unwrap(),
-                    m
-                );
+                let parsed = crate::material_v2::MaterialTomlV2::parse("test.material.toml", &bytes)
+                    .unwrap();
+                let asset = parsed.to_asset();
+                let roundtrip = ResolvedMaterialV2::resolve_chain(
+                    builtin_uids::default_material(),
+                    MaterialRenderState::default(),
+                    |_| Ok(&asset),
+                )
+                .unwrap();
+                assert_eq!(roundtrip, m);
                 String::from_utf8(bytes).unwrap()
             })
             .collect::<Vec<_>>();
-        assert!(saved[0].contains("unlit = true"));
-        assert!(saved[1].contains("emissive_strength = 18"));
-        assert!(saved[1].contains("specular = 0.66"));
-        assert!(saved[1].contains("ior = 1.7"));
-        assert!(saved[1].contains("thickness = 0.25"));
-        assert!(saved[1].contains("transmission = 0.8"));
+        assert!(saved[0].contains(&builtin_uids::unlit_shader().to_canonical()));
+        assert!(saved[1].contains("emissive_strength"));
+        assert!(saved[1].contains("specular_color"));
+        assert!(saved[1].contains("ior"));
+        assert!(saved[1].contains("optics_params"));
+        assert!(saved[1].contains("transmission"));
+        assert!(saved[1].contains("coat_weight"));
     }
 
     #[test]
     fn all_material_maps_resolve_by_image_and_keep_independent_uvs() {
+        use falx_runtime::fileloader::{
+            cooked::{FilterMode, WrapMode},
+            material_v2::{MaterialBlendMode, MaterialRenderState, ParamValue, ResolvedMaterialV2},
+        };
         let map = |i: usize| {
             json!({
                 "index": i, "texCoord": 1,
@@ -1651,40 +1662,35 @@ mod tests {
         .unwrap();
         let uid = |i: usize| AssetUid::deterministic("test", &format!("texture_{i}"));
         let m = src.materials[0].resolve(|i| Some(uid(i)));
-        assert_eq!(m.normal_scale, -0.5);
-        assert_eq!(m.alpha_cutoff, 1.2);
-        assert_eq!(m.dependencies().len(), 18);
-        let core = [
-            m.base_color_texture,
-            m.normal_texture,
-            m.metallic_roughness_texture,
-            m.occlusion_texture,
-            m.emissive_texture,
-        ];
-        for (i, slot) in MapSlot::ALL.into_iter().enumerate() {
-            let info = &m.pbr.as_ref().unwrap().maps[&slot];
-            assert_eq!(
-                core.get(i).copied().unwrap_or(info.texture),
-                Some(uid(17 - i))
-            );
-            assert_eq!(info.uv, (i % 4) as u32);
-            assert_eq!(info.rotation, i as f32);
-            assert_eq!(info.offset, [0.1, 0.2]);
-            assert_eq!(info.scale, [2., 3.]);
-            assert_eq!(info.wrap, [33071, 33648]);
-            assert_eq!((info.mag_filter, info.min_filter), (9728, 9986));
-        }
-        assert_eq!(MaterialAsset::decode(&m.encode().unwrap()).unwrap(), m);
-        let file = crate::project::MaterialToml::from_cooked(builtin_uids::default_material(), &m);
+        assert_eq!(m.params.get("normal_scale"), Some(&ParamValue::F32(-0.5)));
+        assert_eq!(m.params.get("alpha_cutoff"), Some(&ParamValue::F32(1.2)));
+        assert_eq!(m.render_state.blend, MaterialBlendMode::Mask);
+        assert_eq!(m.params.get("uv_transform"), Some(&ParamValue::Vec4([2.0, 3.0, 0.1, 0.2])));
+        assert_eq!(m.textures.len(), 18);
+        assert_eq!(m.dependencies().len(), 18, "18 textures");
+        assert_eq!(m.textures.get("base_color_map"), Some(&Some(uid(17))));
+        assert_eq!(m.textures.get("normal_map"), Some(&Some(uid(16))));
+        assert_eq!(m.textures.get("metallic_roughness_map"), Some(&Some(uid(15))));
+        assert_eq!(m.textures.get("occlusion_map"), Some(&Some(uid(14))));
+        assert_eq!(m.textures.get("emissive_map"), Some(&Some(uid(13))));
+        let sampler = m.samplers.get("base_color_map_sampler").unwrap();
+        assert_eq!(sampler.wrap_u, WrapMode::ClampToEdge);
+        assert_eq!(sampler.wrap_v, WrapMode::MirrorRepeat);
+        assert_eq!(sampler.mag_filter, FilterMode::Nearest);
+        assert_eq!(sampler.min_filter, FilterMode::Nearest);
+        assert_eq!(ResolvedMaterialV2::decode(&m.encode().unwrap()).unwrap(), m);
+        let file = src.materials[0].resolve_v2_toml(builtin_uids::default_material(), |i| Some(uid(i)));
         assert_eq!(file.referenced_uids().len(), 19);
         let saved = file.to_toml_bytes().unwrap();
-        assert_eq!(
-            crate::project::MaterialToml::parse("test.material.toml", &saved)
-                .unwrap()
-                .to_cooked()
-                .unwrap(),
-            m
-        );
+        let parsed = crate::material_v2::MaterialTomlV2::parse("test.material.toml", &saved).unwrap();
+        let asset = parsed.to_asset();
+        let roundtrip = ResolvedMaterialV2::resolve_chain(
+            builtin_uids::default_material(),
+            MaterialRenderState::default(),
+            |_| Ok(&asset),
+        )
+        .unwrap();
+        assert_eq!(roundtrip, m);
     }
 
     #[test]

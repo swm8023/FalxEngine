@@ -1,10 +1,11 @@
 use crate::asset_ops;
 use crate::project::DirectoryProject;
 use falx_build::{
+    material_v2::MaterialTomlV2,
     meta::{CookPlatform, TextureMeta},
     project::{
-        AnimatorToml, CameraToml, EnvironmentToml, LightToml, MaterialToml, MeshRendererToml,
-        ProjectManifest, RenderSettings, SceneTemplate, SceneToml,
+        AnimatorToml, CameraToml, EnvironmentToml, LightToml, MeshRendererToml, ProjectManifest,
+        RenderSettings, SceneTemplate, SceneToml,
     },
     registry::{AssetRecord, AssetRegistry},
 };
@@ -1044,7 +1045,11 @@ impl Editor {
         self.transaction(|p| asset_ops::delete_asset(p, uid, force))
     }
 
-    pub fn update_material(&mut self, uid: AssetUid, updated: MaterialToml) -> Result<CookedAsset> {
+    pub fn update_material(
+        &mut self,
+        uid: AssetUid,
+        updated: MaterialTomlV2,
+    ) -> Result<CookedAsset> {
         let path = self
             .project
             .registry
@@ -1817,8 +1822,11 @@ mod tests {
                 .contains_key("assets/looks/brick_mat.material.toml.meta")
         );
         let mut mat = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
-        mat.base_color_texture = Some(tex_uid);
-        mat.roughness = 0.72;
+        mat.textures.insert("base_color_map".into(), Some(tex_uid));
+        mat.params.insert(
+            "roughness".into(),
+            falx_runtime::fileloader::material_v2::ParamValue::F32(0.72),
+        );
         editor.update_material(mat_uid, mat).unwrap();
 
         // Move texture -> material TOML untouched, UID still resolves to new PackagePath.
@@ -1960,7 +1968,10 @@ mod tests {
         assert_eq!(h1.len(), 16, "contentHash should be 16-char hex digest");
 
         let mut mat = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
-        mat.roughness = 0.12;
+        mat.params.insert(
+            "roughness".into(),
+            falx_runtime::fileloader::material_v2::ParamValue::F32(0.12),
+        );
         editor.update_material(mat_uid, mat).unwrap();
         let h2 = hash_of(&editor);
         assert_eq!(h2.len(), 16);
@@ -1982,7 +1993,7 @@ mod tests {
         let model_uid = editor.import_asset("models", "prop.glb", glb).unwrap();
         let mat_uid = editor.create_material("materials", "prop_mat").unwrap();
         let mut mat = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
-        mat.base_color_texture = Some(tex_uid);
+        mat.textures.insert("base_color_map".into(), Some(tex_uid));
         editor.update_material(mat_uid, mat).unwrap();
         let ent = editor.add_entity("mesh", None, Some(model_uid)).unwrap();
         editor.set_entity_material(ent, 0, Some(mat_uid)).unwrap();
@@ -2056,7 +2067,10 @@ mod tests {
 
         // Editing material roughness must ONLY re-cook that material, not its texture or mesh
         let mut mat2 = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
-        mat2.roughness = 0.22;
+        mat2.params.insert(
+            "roughness".into(),
+            falx_runtime::fileloader::material_v2::ParamValue::F32(0.22),
+        );
         editor.update_material(mat_uid, mat2).unwrap();
         assert_hashes_match_full(&mut editor.project);
 
@@ -2122,7 +2136,7 @@ mod tests {
         let model_uid = full.import_asset("models", "prop.glb", glb).unwrap();
         let mat_uid = full.create_material("materials", "prop_mat").unwrap();
         let mut mat = asset_ops::read_material_toml(&full.project, mat_uid).unwrap();
-        mat.base_color_texture = Some(tex_uid);
+        mat.textures.insert("base_color_map".into(), Some(tex_uid));
         full.update_material(mat_uid, mat).unwrap();
         let ent = full.add_entity("mesh", None, Some(model_uid)).unwrap();
         full.set_entity_material(ent, 0, Some(mat_uid)).unwrap();

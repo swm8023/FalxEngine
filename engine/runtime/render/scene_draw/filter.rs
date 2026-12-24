@@ -17,6 +17,7 @@ pub enum PassTag {
     ShadowDepth,
     ShadowMask,
     PlanarDepth,
+    ExtraPass(u16),
     Custom(&'static str),
 }
 

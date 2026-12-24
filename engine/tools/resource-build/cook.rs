@@ -1,15 +1,17 @@
 use crate::ibl::cook_hdri_to_ibl;
 use crate::import_gltf::{builtin_cube_mesh, builtin_plane_mesh, builtin_sphere_mesh, import_gltf};
 use crate::import_texture::cook_texture_2d;
+use crate::material_v2::MaterialInheritanceGraph;
 use crate::meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta};
-use crate::project::{AnimationToml, MaterialToml, ProjectManifest, SceneToml, UiLayoutToml};
+use crate::project::{AnimationToml, ProjectManifest, SceneToml, UiLayoutToml};
 use crate::registry::{AssetRecord, AssetRegistry};
 use crate::store::WorkspaceStore;
 #[cfg(not(target_arch = "wasm32"))]
 use falx_runtime::fileloader::cooked::{FCOOK_ZSTD_MAGIC, is_zstd_fcook};
 use falx_runtime::{
     fileloader::{
-        cooked::{BehaviorAsset, CookedAsset, FontAsset, MaterialAsset, TextureAsset},
+        cooked::{BehaviorAsset, CookedAsset, FontAsset, TextureAsset},
+        material_v2::{MaterialRenderState, ResolvedMaterialV2},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     foundation::{
@@ -26,7 +28,8 @@ use std::collections::{BTreeMap, BTreeSet};
 // v7: Scene gameplay overrides (v7), declarative UI layouts, Rust behaviors, and fonts.
 // v8: typed per-entity scene and UI documents.
 // v9: Rust behavior metadata replaces executable source assets.
-pub const COOKER_VERSION: u32 = 9;
+// v10: Shader & Material 2.0 (FLXSHD02 / FLXMAT02) with material inheritance graph resolution.
+pub const COOKER_VERSION: u32 = 10;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
 
@@ -130,6 +133,9 @@ pub fn record_rule_hash(
         let meta_bytes = store.read_file(meta_path)?;
         Ok(AssetMeta::parse(meta_path, &meta_bytes)?
             .platform_rule_hash_for(platform, &record.source_file))
+    } else if record.kind == ResourceKind::Material && !record.is_builtin {
+        let graph = MaterialInheritanceGraph::from_store(store)?;
+        Ok(format!("mat2:{}", graph.effective_source_hash(record.uid)?))
     } else {
         Ok("native".to_owned())
     }
@@ -143,6 +149,11 @@ pub fn cook_record_uncached(
 ) -> Result<CookedAsset> {
     if record.is_builtin {
         return cook_builtin(record.uid);
+    }
+    if record.meta_file.is_none() && record.kind == ResourceKind::Material {
+        let graph = MaterialInheritanceGraph::from_store(store)?;
+        let resolved = graph.resolve(record.uid, MaterialRenderState::default(), |_| false)?;
+        return Ok(CookedAsset::Material(resolved));
     }
     let src_bytes = store.read_file(&record.source_file)?;
     cook_record_with_bytes(record, &src_bytes, platform, &|p| store.read_file(p))
@@ -159,8 +170,8 @@ fn cook_record_with_bytes(
             ResourceKind::Scene => Ok(CookedAsset::Scene(
                 SceneToml::parse(&record.source_file, src_bytes)?.to_cooked()?,
             )),
-            ResourceKind::Material => Ok(CookedAsset::Material(
-                MaterialToml::parse(&record.source_file, src_bytes)?.to_cooked()?,
+            ResourceKind::Material => Err(Error(
+                "native materials must be cooked through MaterialInheritanceGraph".into(),
             )),
             ResourceKind::AnimationClip => Ok(CookedAsset::AnimationClip(
                 AnimationToml::parse(&record.source_file, src_bytes)?.to_cooked()?,
@@ -474,6 +485,9 @@ impl<'a> LazyCooker<'a> {
                 .ok_or_else(|| Error(format!("missing meta file {meta_path}")))?;
             Ok(AssetMeta::parse(meta_path, meta_bytes)?
                 .platform_rule_hash_for(platform, &record.source_file))
+        } else if record.kind == ResourceKind::Material && !record.is_builtin {
+            let graph = MaterialInheritanceGraph::from_files(self.files)?;
+            Ok(format!("mat2:{}", graph.effective_source_hash(record.uid)?))
         } else {
             Ok("native".to_owned())
         }
@@ -597,6 +611,11 @@ impl<'a> LazyCooker<'a> {
     }
 
     fn cook_uncached(&self, record: &AssetRecord, platform: CookPlatform) -> Result<CookedAsset> {
+        if record.meta_file.is_none() && record.kind == ResourceKind::Material {
+            let graph = MaterialInheritanceGraph::from_files(self.files)?;
+            let resolved = graph.resolve(record.uid, MaterialRenderState::default(), |_| false)?;
+            return Ok(CookedAsset::Material(resolved));
+        }
         let src_bytes = self
             .files
             .get(&record.source_file)
@@ -716,15 +735,11 @@ pub fn cook_builtin(uid: AssetUid) -> Result<CookedAsset> {
     } else if uid == builtin_uids::sphere_mesh() {
         Ok(CookedAsset::Mesh(builtin_sphere_mesh(24, 32)))
     } else if uid == builtin_uids::default_material() {
-        Ok(CookedAsset::Material(MaterialAsset::default_pbr()))
+        Ok(CookedAsset::Material(
+            ResolvedMaterialV2::default_standard_lit(),
+        ))
     } else if uid == builtin_uids::default_unlit_material() {
-        let mut mat = MaterialAsset::default_pbr();
-        mat.shader = builtin_uids::unlit_shader();
-        mat.pbr = Some(Box::new(falx_runtime::fileloader::pbr::PbrFeatures {
-            unlit: true,
-            ..Default::default()
-        }));
-        Ok(CookedAsset::Material(mat))
+        Ok(CookedAsset::Material(ResolvedMaterialV2::default_unlit()))
     } else {
         Err(Error(format!("unknown builtin asset uid {uid}")))
     }
@@ -895,7 +910,7 @@ mod tests {
                     data: vec![128; 32 * 32 * 4],
                 }],
             }),
-            CookedAsset::Material(MaterialAsset::default_pbr()),
+            CookedAsset::Material(ResolvedMaterialV2::default_standard_lit()),
             CookedAsset::Scene(SceneAsset {
                 name: "LosslessScene".into(),
                 ..Default::default()

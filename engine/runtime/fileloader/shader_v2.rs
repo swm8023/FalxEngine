@@ -684,6 +684,9 @@ pub struct ShaderEntry {
     pub layout: MaterialLayout,
     /// Auto-inferred keyword names referenced per pass (`pass_name -> sorted keyword names`).
     pub inferred_pass_keywords: BTreeMap<String, Vec<String>>,
+    /// Default keyword values declared in `.wesl` (used by `ShaderIndex` for exact O(1) hash lookup).
+    #[serde(default)]
+    pub default_keywords: BTreeMap<String, VariantValue>,
     pub extra_passes: Vec<ExtraPassDesc>,
     pub variants: Vec<CompiledVariant>,
 }
@@ -1030,6 +1033,16 @@ pub fn effective_layout_groups_v2(role: &str, bindings: &[Binding]) -> Vec<Vec<E
             CANONICAL_V2_PREPASS_GROUP0,
             CANONICAL_MINIMAL_OBJECT_STORAGE_GROUP2,
         ),
+        _ if bindings
+            .iter()
+            .any(|b| b.group == 0 && b.binding == 0 && b.name == "view")
+            && bindings.iter().any(|b| b.group == 2 && b.binding == 0) =>
+        {
+            (
+                CANONICAL_V2_FORWARD_GROUP0,
+                CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2,
+            )
+        }
         _ => {
             let Some(max_group) = bindings.iter().map(|b| b.group).max() else {
                 return Vec::new();
@@ -1116,6 +1129,7 @@ mod tests {
             default_render_state: MaterialRenderState::default(),
             layout: MaterialLayout::build(&[], vec![], vec![]).unwrap(),
             inferred_pass_keywords: BTreeMap::from([("forward".into(), vec!["USE_SSS".into()])]),
+            default_keywords: BTreeMap::new(),
             extra_passes: vec![],
             variants: vec![CompiledVariant {
                 pass: "forward".into(),

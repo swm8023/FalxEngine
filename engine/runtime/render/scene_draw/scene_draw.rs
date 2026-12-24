@@ -38,7 +38,8 @@ pub use sort::{SortContext, SortKey, SortKeyInput};
 pub use storage::{
     DEFAULT_OBJECT_RETIRE_IDLE_FRAMES, DRAW_INSTANCE_BYTES, DRAW_INSTANCE_VERTEX_ATTRS,
     DRAW_INSTANCE_VERTEX_LAYOUT, DrawInstance, DrawInstanceBuffer, ObjectStorageBindGroupCache,
-    ObjectStorageKey, PersistentObjectStorage,
+    ObjectStorageKey, PREV_POSITION_VERTEX_ATTRS, PREV_POSITION_VERTEX_LAYOUT,
+    PersistentObjectStorage,
 };
 
 #[cfg(test)]
@@ -614,6 +615,7 @@ mod tests {
                     binding_mode: DrawBindingMode::LegacyUniform { object_offset: 0 },
                     geometry: DrawGeometry::IndexedMesh {
                         vertex_buffer: vb.clone(),
+                        prev_vertex_buffer: None,
                         vertex_bytes: 128,
                         index_buffer: ib.clone(),
                         index_bytes: 64,
@@ -630,6 +632,7 @@ mod tests {
                     binding_mode: DrawBindingMode::LegacyUniform { object_offset: 512 },
                     geometry: DrawGeometry::IndexedMesh {
                         vertex_buffer: vb,
+                        prev_vertex_buffer: None,
                         vertex_bytes: 128,
                         index_buffer: ib,
                         index_bytes: 64,
@@ -872,6 +875,7 @@ mod tests {
 
         let geom = DrawGeometry::IndexedMesh {
             vertex_buffer: vb,
+            prev_vertex_buffer: None,
             vertex_bytes: 128,
             index_buffer: ib,
             index_bytes: 64,

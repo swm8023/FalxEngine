@@ -1,12 +1,13 @@
 use crate::ecs::{DetectChanges, Entity, Ref};
 use crate::fileloader::cooked::{
-    DEFAULT_RENDER_LAYER_MASK, IblAsset, LightData, Lightmap, MaterialAsset, MeshAsset,
-    ReflectionProbe,
+    DEFAULT_RENDER_LAYER_MASK, IblAsset, LightData, Lightmap, MeshAsset, ReflectionProbe,
+    ResolvedMaterialV2,
 };
 use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{CameraPose, PipelineId, Result, TargetId, WorldId, ensure};
 use crate::scene::{
-    AssetHandle, AssetStore, Environment, Light, MeshRenderer, Visibility, World, WorldTransform,
+    AssetHandle, AssetStore, Environment, GlobalRenderParams, Light, MeshRenderer,
+    RenderCustomData, Visibility, World, WorldTransform,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -22,7 +23,7 @@ pub struct TransformDelta {
 pub struct MeshProxyDesc {
     pub skin: Option<super::skinning::SkinPose>,
     pub mesh: AssetHandle<MeshAsset>,
-    pub materials: Vec<Option<AssetHandle<MaterialAsset>>>,
+    pub materials: Vec<Option<AssetHandle<ResolvedMaterialV2>>>,
     pub visible: bool,
     pub cast_shadow: bool,
     pub receive_shadow: bool,
@@ -30,6 +31,7 @@ pub struct MeshProxyDesc {
     /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
     pub reflection_plane: Option<[f32; 4]>,
     pub render_layer_mask: u32,
+    pub custom_data: [[f32; 4]; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,6 +75,7 @@ pub struct SceneDelta {
     pub world: WorldId,
     pub reset: bool,
     pub assets: AssetStore,
+    pub global_params: GlobalRenderParams,
     pub transforms: Vec<TransformDelta>,
     pub render_states: Vec<RenderStateDelta>,
 }
@@ -118,6 +121,10 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
             .collect();
         for (e, mr) in mesh_entities {
             let visible = world.ecs.get::<Visibility>(e).is_none_or(|v| v.0);
+            let custom_data = world
+                .ecs
+                .get::<RenderCustomData>(e)
+                .map_or([[0.0; 4]; 2], |c| c.0);
             render_states.push(RenderStateDelta::UpsertMesh(
                 e,
                 MeshProxyDesc {
@@ -130,6 +137,7 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
                     lightmap: mr.lightmap,
                     reflection_plane: mr.reflection_plane,
                     render_layer_mask: mr.render_layer_mask,
+                    custom_data,
                 },
             ));
         }
@@ -205,9 +213,23 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
             }
         }
         dirty_meshes.extend(world.ecs.removed::<Visibility>());
+        for (e, cd) in world
+            .ecs
+            .query::<(Entity, Ref<RenderCustomData>)>()
+            .iter(&world.ecs)
+        {
+            if cd.last_changed().is_newer_than(last_run, this_run) {
+                dirty_meshes.insert(e);
+            }
+        }
+        dirty_meshes.extend(world.ecs.removed::<RenderCustomData>());
         for e in dirty_meshes {
             if let Some(mr) = world.ecs.get::<MeshRenderer>(e) {
                 let visible = world.ecs.get::<Visibility>(e).is_none_or(|v| v.0);
+                let custom_data = world
+                    .ecs
+                    .get::<RenderCustomData>(e)
+                    .map_or([[0.0; 4]; 2], |c| c.0);
                 render_states.push(RenderStateDelta::UpsertMesh(
                     e,
                     MeshProxyDesc {
@@ -220,6 +242,7 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
                         lightmap: mr.lightmap,
                         reflection_plane: mr.reflection_plane,
                         render_layer_mask: mr.render_layer_mask,
+                        custom_data,
                     },
                 ));
             }
@@ -267,6 +290,7 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
         world: world.id,
         reset,
         assets: store.clone(),
+        global_params: world.global_params,
         transforms,
         render_states,
     }
@@ -342,6 +366,7 @@ pub struct RenderScene {
     pub entity_to_slot: crate::foundation::collections::HashMap<Entity, u32>,
     pub lights: HashMap<Entity, LightProxy>,
     pub environments: HashMap<Entity, EnvironmentProxyDesc>,
+    pub global_params: GlobalRenderParams,
     pub assets: AssetStore,
     last_assets_id: usize,
     last_mesh_generation: u64,
@@ -359,6 +384,7 @@ impl RenderScene {
             entity_to_slot: Default::default(),
             lights: HashMap::new(),
             environments: HashMap::new(),
+            global_params: GlobalRenderParams::default(),
             assets,
             last_assets_id,
             last_mesh_generation: 0,
@@ -393,6 +419,7 @@ impl RenderScene {
                 lightmap: prim.desc.lightmap,
                 reflection_plane: prim.desc.reflection_plane,
                 render_layer_mask: prim.desc.render_layer_mask,
+                custom_data: prim.desc.custom_data,
                 world_center: prim.world_center,
                 world_extent: prim.world_extent,
                 bounds_valid: prim.bounds_valid,
@@ -411,6 +438,7 @@ impl RenderScene {
             self.last_mesh_generation = 0;
         }
         self.assets = delta.assets;
+        self.global_params = delta.global_params;
         if delta.reset {
             self.transforms.clear();
             self.primitives.clear();

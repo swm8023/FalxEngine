@@ -7,7 +7,7 @@ use falx_runtime::{
     fileloader::{
         cooked::CookedAsset,
         mount::{PakV3Input, PakV3Writer},
-        shader::ShaderLibrary,
+        shader_v2::ShaderLibraryV2,
         uid::{AssetUid, PackagePath, ResourceKind},
     },
     foundation::Result,
@@ -31,7 +31,7 @@ pub fn build_paks_v3(
     roots: &[AssetUid],
     pak_target: u32,
     settings: &RenderSettings,
-    web_shader_library: Option<&ShaderLibrary>,
+    web_shader_library: Option<&ShaderLibraryV2>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let platform = CookPlatform::from_pak_target(pak_target)?;
     settings.post_process.validate()?;
@@ -49,7 +49,7 @@ pub fn build_paks_v3_from_store(
     roots: &[AssetUid],
     pak_target: u32,
     settings: &RenderSettings,
-    web_shader_library: Option<&ShaderLibrary>,
+    web_shader_library: Option<&ShaderLibraryV2>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let platform = CookPlatform::from_pak_target(pak_target)?;
     settings.post_process.validate()?;
@@ -63,7 +63,7 @@ fn pack_cooked_closure(
     registry: &AssetRegistry,
     pak_target: u32,
     settings: &RenderSettings,
-    web_shader_library: Option<&ShaderLibrary>,
+    web_shader_library: Option<&ShaderLibraryV2>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     // The asset cache is independent of project settings. Overlay only the
     // copies being packaged so changing settings never requires a re-cook.

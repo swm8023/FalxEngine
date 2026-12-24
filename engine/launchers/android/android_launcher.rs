@@ -12,7 +12,7 @@ use falx_runtime::{
         cooked::{CookedAsset, SceneAsset},
         mount::{MultiMountLoader, PakMount},
         native_stream::{NativeSource, StreamMessage, stream_package_with_requests},
-        shader::ShaderLibrary,
+        shader_v2::ShaderLibraryV2,
         uid::{AssetUid, ResourceKind},
     },
     filesystem::{FileSlice, FileSystem, MemoryFileSystem, ready},
@@ -49,7 +49,7 @@ struct MountedScene {
     extra_roots: Vec<AssetUid>,
     lighting_path: Option<LightingPath>,
     shadow_map_size: Option<u32>,
-    library: ShaderLibrary,
+    library: ShaderLibraryV2,
     loader: NativeSource,
 }
 
@@ -405,7 +405,7 @@ impl Surface {
         ]
     }
 
-    fn draw(&mut self, frame: Frame, size: [u32; 2], library: &ShaderLibrary) -> Result<()> {
+    fn draw(&mut self, frame: Frame, size: [u32; 2], library: &ShaderLibraryV2) -> Result<()> {
         let matching_target = frame
             .first_target()
             .is_some_and(|target| [target.width, target.height] == size);
@@ -450,7 +450,7 @@ impl Surface {
 fn render_loop(
     app: &AndroidApp,
     workers: &Workers,
-    library: &ShaderLibrary,
+    library: &ShaderLibraryV2,
     lighting_path: LightingPath,
     mut resumed: bool,
 ) -> Result<()> {

@@ -250,7 +250,7 @@ pub fn editor_runtime(root: &Path, output: &Path) -> Result<()> {
         output.join("THIRD-PARTY-NOTICES.txt"),
         crate::export::RUNTIME_NOTICES,
     )?;
-    let shader_lib = project_assets::editor_shader_library(root)?;
+    let shader_lib = project_assets::editor_shader_library_v2(root)?;
     fs::write(output.join("shaders.fshader"), shader_lib.encode()?)?;
     Ok(())
 }

@@ -107,6 +107,26 @@ impl MaterialBlendMode {
     pub fn is_alpha_mask(self) -> bool {
         matches!(self, Self::Mask)
     }
+
+    pub fn to_alpha_mode(self) -> super::cooked::AlphaMode {
+        use super::cooked::AlphaMode;
+        match self {
+            Self::Opaque => AlphaMode::Opaque,
+            Self::Mask => AlphaMode::Mask,
+            Self::Blend | Self::Premultiply => AlphaMode::Blend,
+            Self::Additive => AlphaMode::Additive,
+        }
+    }
+
+    pub fn to_gfx_blend(self) -> crate::rhi::gfx::Blend {
+        use crate::rhi::gfx::Blend;
+        match self {
+            Self::Opaque | Self::Mask => Blend::Replace,
+            Self::Blend => Blend::Alpha,
+            Self::Additive => Blend::Additive,
+            Self::Premultiply => Blend::Premultiply,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -126,6 +146,15 @@ impl MaterialCullMode {
             1 => Ok(Self::Front),
             2 => Ok(Self::Back),
             _ => Err(Error(format!("unknown cull mode {v}"))),
+        }
+    }
+
+    pub fn to_gfx_cull(self) -> crate::rhi::gfx::CullMode {
+        use crate::rhi::gfx::CullMode;
+        match self {
+            Self::None => CullMode::None,
+            Self::Front => CullMode::Front,
+            Self::Back => CullMode::Back,
         }
     }
 }
@@ -155,6 +184,19 @@ impl DepthCompareOp {
             5 => Ok(Self::Greater),
             6 => Ok(Self::Always),
             _ => Err(Error(format!("unknown depth compare op {v}"))),
+        }
+    }
+
+    pub fn to_gfx_compare(self) -> crate::rhi::gfx::DepthCompare {
+        use crate::rhi::gfx::DepthCompare;
+        match self {
+            Self::Never => DepthCompare::Never,
+            Self::Less => DepthCompare::Less,
+            Self::LessEqual => DepthCompare::LessEqual,
+            Self::Equal => DepthCompare::Equal,
+            Self::GreaterEqual => DepthCompare::GreaterEqual,
+            Self::Greater => DepthCompare::Greater,
+            Self::Always => DepthCompare::Always,
         }
     }
 }
@@ -233,6 +275,31 @@ impl Default for MaterialSamplerDesc {
             mag_filter: FilterMode::Linear,
             mip_filter: FilterMode::Linear,
             anisotropy: 1,
+        }
+    }
+}
+
+impl MaterialSamplerDesc {
+    pub fn to_gfx_sampler_desc(self) -> crate::rhi::gfx::SamplerDesc {
+        use crate::rhi::gfx::{AddressMode, FilterMode as GfxFilter, SamplerDesc};
+        let addr = |w: WrapMode| match w {
+            WrapMode::Repeat => AddressMode::Repeat,
+            WrapMode::ClampToEdge => AddressMode::ClampToEdge,
+            WrapMode::MirrorRepeat => AddressMode::MirrorRepeat,
+        };
+        let filt = |f: FilterMode| match f {
+            FilterMode::Nearest => GfxFilter::Nearest,
+            FilterMode::Linear => GfxFilter::Linear,
+        };
+        SamplerDesc {
+            address_u: addr(self.wrap_u),
+            address_v: addr(self.wrap_v),
+            address_w: addr(self.wrap_w),
+            mag_filter: filt(self.mag_filter),
+            min_filter: filt(self.min_filter),
+            mipmap_filter: filt(self.mip_filter),
+            compare: None,
+            anisotropy: self.anisotropy.clamp(1, 16),
         }
     }
 }
@@ -654,6 +721,53 @@ impl ResolvedMaterialV2 {
         };
         mat.validate()?;
         Ok(mat)
+    }
+
+    pub fn alpha_mode(&self) -> super::cooked::AlphaMode {
+        self.render_state.blend.to_alpha_mode()
+    }
+
+    pub fn is_double_sided(&self) -> bool {
+        self.render_state.cull == MaterialCullMode::None
+    }
+
+    pub fn is_transmissive(&self) -> bool {
+        if matches!(
+            self.keywords.get("USE_TRANSMISSION"),
+            Some(VariantValue::Bool(true))
+        ) {
+            return true;
+        }
+        matches!(self.params.get("transmission"), Some(ParamValue::F32(v)) if *v > 0.0)
+    }
+
+    pub fn optical_lens(&self) -> Option<super::cooked::Transmission> {
+        let amount = match self.params.get("transmission") {
+            Some(ParamValue::F32(v)) if *v > 0.0 => *v,
+            _ => return None,
+        };
+        let ior = match self.params.get("ior") {
+            Some(ParamValue::F32(v)) => *v,
+            _ => 1.5,
+        };
+        let [thickness, attenuation_distance, lens_radius, dispersion] =
+            match self.params.get("optics_params") {
+                Some(ParamValue::Vec4(v)) => *v,
+                _ => [0.01, 1.0, 0.0, 0.0],
+            };
+        (lens_radius > 0.0).then_some(super::cooked::Transmission {
+            amount,
+            ior,
+            thickness,
+            attenuation_distance,
+            lens_radius,
+            dispersion,
+        })
+    }
+
+    pub fn recompute_compile_key(&mut self) {
+        self.effective_compile_key =
+            Self::compute_compile_key(self.shader_uid, &self.keywords, self.render_state);
     }
 }
 

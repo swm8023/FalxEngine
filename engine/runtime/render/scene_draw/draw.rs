@@ -13,6 +13,8 @@ pub enum DrawGeometry {
     IndexedMesh {
         vertex_buffer: gfx::Buffer,
         vertex_bytes: u64,
+        /// Optional Vertex Buffer Slot 2 bound for dual-buffer skinned `velocity_skinned_opaque`.
+        prev_vertex_buffer: Option<gfx::Buffer>,
         index_buffer: gfx::Buffer,
         index_bytes: u64,
         first_index: u32,
@@ -159,6 +161,7 @@ impl IndexedDrawSubmitter {
                 DrawGeometry::IndexedMesh {
                     vertex_buffer,
                     vertex_bytes,
+                    prev_vertex_buffer,
                     index_buffer,
                     index_bytes,
                     first_index,
@@ -167,6 +170,9 @@ impl IndexedDrawSubmitter {
                 } => {
                     ensure(*index_count > 0, "DrawItem index_count must be positive")?;
                     pass.set_vertex_buffer(0, vertex_buffer, 0..*vertex_bytes);
+                    if let Some(prev_vb) = prev_vertex_buffer {
+                        pass.set_vertex_buffer(2, prev_vb, 0..*vertex_bytes);
+                    }
                     pass.set_index_buffer(index_buffer, 0..*index_bytes, gpu::IndexFormat::U32);
                     pass.draw_indexed(
                         *first_index..(*first_index + *index_count),

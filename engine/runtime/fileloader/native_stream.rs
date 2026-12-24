@@ -48,13 +48,16 @@ impl NativeSource {
         Ok((boot, None))
     }
 
-    pub fn startup_library(&self, embedded: Option<&[u8]>) -> Result<super::shader::ShaderLibrary> {
-        use super::shader::ShaderLibrary;
+    pub fn startup_library(
+        &self,
+        embedded: Option<&[u8]>,
+    ) -> Result<super::shader_v2::ShaderLibraryV2> {
+        use super::shader_v2::ShaderLibraryV2;
         if let Self::Release(session) = self {
             let data = session.object(&session.manifest.shaders)?;
-            return ShaderLibrary::decode(&data);
+            return ShaderLibraryV2::decode(&data);
         }
-        ShaderLibrary::decode(
+        ShaderLibraryV2::decode(
             embedded.ok_or_else(|| Error("missing embedded shader library".into()))?,
         )
     }

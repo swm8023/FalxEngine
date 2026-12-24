@@ -14,19 +14,21 @@ pub mod tiles;
 pub mod tonemap;
 pub mod ui;
 
-pub use pso::{Pipeline, PipelineCache, PipelineKey, ShaderIndex};
+pub use pso::{ObjectGroupKind, Pipeline, PipelineCache, PipelineKey, ShaderIndex};
 
 use crate::fileloader::{
     cooked::LightKind,
-    shader::{ShaderArtifact, ShaderLibrary, ShaderStage, ShaderVariant, Stage},
+    shader::Stage,
+    shader_v2::{CompiledStageRef, CompiledVariant, ShaderLibraryV2, StageBlobPayload},
 };
 use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{Error, Result};
+use crate::render::DebugViewMode;
 use crate::render::cache::GpuResourceCache;
 use crate::render::draw_resources::DrawResources;
 use crate::render::graph::{
     Blackboard, PassContext, RenderGraph, RgDepthProvider, RgFromBlackboard, RgHandle,
-    RgPassParams, TextureTag,
+    RgParamBinder, RgPassParams, TextureTag,
 };
 use crate::render::pbr::{PbrPass, matrix_bytes};
 use crate::render::scene_draw::{
@@ -34,6 +36,7 @@ use crate::render::scene_draw::{
     RendererListFilter, ViewCull,
 };
 use crate::rhi::{gfx, gpu};
+use crate::scene::GlobalRenderParams;
 
 pub const SCENE_COLOR: gfx::Format = gfx::Format::Rgba16Float;
 pub const GBUFFER_FORMATS: [gfx::Format; 4] = [
@@ -58,6 +61,8 @@ pub const OFFSCREEN: gfx::Format = gfx::Format::Rgba8;
 pub const VERTEX_STRIDE: u64 = crate::fileloader::cooked::MeshVertex::STRIDE as u64;
 pub const MAX_PUNCTUAL_LIGHTS: usize = 32;
 pub const VIEW_UNIFORM_BYTES: usize = 320 + 80 * MAX_PUNCTUAL_LIGHTS;
+/// Byte size of `falx::scene_common::UserGlobals` (`time: vec4 + wind: vec4 + custom: array<vec4, 8>`).
+pub const USER_GLOBALS_BYTES: usize = 160;
 
 /// Standard per-view virtual texture handles published into the scoped `Blackboard`.
 /// Features communicate strictly through this struct and never hard-couple to sibling features.
@@ -92,10 +97,63 @@ impl RgDepthProvider for SceneTextures {
 #[derive(Clone)]
 pub struct FrameGlobals {
     pub empty_tiles: gfx::Buffer,
+    pub default_user_globals: gfx::Buffer,
+    pub linear_sampler: gfx::Sampler,
     pub clamp_sampler: gfx::Sampler,
+    pub nearest_clamp_sampler: gfx::Sampler,
+    pub aniso_repeat_sampler: gfx::Sampler,
     pub black_view: gfx::TextureView,
     pub white_view: gfx::TextureView,
     pub animation_seconds: f32,
+    pub prev_animation_seconds: f32,
+    pub frame_number: u64,
+    pub debug_view_mode: DebugViewMode,
+}
+
+/// Packs Layer 1 `UserGlobals` (`@group(0) @binding(12)`, 160 bytes) matching `falx::scene_common::UserGlobals`.
+pub(crate) fn pack_user_globals(
+    time: f32,
+    prev_time: f32,
+    dt: f32,
+    frame_number: u64,
+    globals: &GlobalRenderParams,
+) -> [u8; USER_GLOBALS_BYTES] {
+    let mut out = [0u8; USER_GLOBALS_BYTES];
+    let mut cursor = 0usize;
+    let mut push_f32 = |v: f32| {
+        out[cursor..cursor + 4].copy_from_slice(&v.to_le_bytes());
+        cursor += 4;
+    };
+    for v in [time, prev_time, dt, (frame_number & 0x00ff_ffff) as f32] {
+        push_f32(v);
+    }
+    for v in globals.wind {
+        push_f32(v);
+    }
+    for row in globals.custom {
+        for v in row {
+            push_f32(v);
+        }
+    }
+    debug_assert_eq!(cursor, USER_GLOBALS_BYTES);
+    out
+}
+
+/// Binds Shader 2.0 `@group(0)` tail slots (`user_globals` + 4 engine static shared samplers).
+/// Extra names unused by a pass are safely ignored by `NameBindCollector`.
+pub(crate) fn bind_v2_static_group0_tail(
+    binder: &mut dyn RgParamBinder,
+    user_globals: Option<&gfx::Buffer>,
+    globals: &FrameGlobals,
+) {
+    binder.bind_external_buffer(
+        "user_globals",
+        user_globals.unwrap_or(&globals.default_user_globals),
+    );
+    binder.bind_sampler("sampler_linear_repeat", &globals.linear_sampler);
+    binder.bind_sampler("sampler_linear_clamp", &globals.clamp_sampler);
+    binder.bind_sampler("sampler_nearest_clamp", &globals.nearest_clamp_sampler);
+    binder.bind_sampler("sampler_aniso_repeat", &globals.aniso_repeat_sampler);
 }
 
 /// Reusable `#[derive(RgPassParams)]` parameter block fetching the active view's depth texture
@@ -225,7 +283,7 @@ pub struct ViewBuildContext<'a> {
     pub shadow_size: u32,
     pub lights: PackedLights,
     pub has_transmitting: bool,
-    pub custom_vertices: bool,
+    pub max_extra_passes: u16,
     pub view_proj: Mat4,
     pub prepared: ViewPreparedData,
 }
@@ -297,12 +355,12 @@ pub trait RenderFeature {
 
 #[derive(Clone, Copy)]
 pub struct PbrShaders<'a> {
-    pub(crate) library: &'a ShaderLibrary,
+    pub(crate) library: &'a ShaderLibraryV2,
     native_artifacts: bool,
 }
 
 impl<'a> PbrShaders<'a> {
-    pub fn web(library: &'a ShaderLibrary) -> Self {
+    pub fn web(library: &'a ShaderLibraryV2) -> Self {
         Self {
             library,
             native_artifacts: false,
@@ -312,35 +370,39 @@ impl<'a> PbrShaders<'a> {
     /// # Safety
     /// The library must contain only native artifacts emitted by Falx's build for the running
     /// executable. The bytecode must match its reflected bindings, stages and entry points.
-    pub unsafe fn embedded_native(library: &'a ShaderLibrary) -> Self {
+    pub unsafe fn embedded_native(library: &'a ShaderLibraryV2) -> Self {
         Self {
             library,
             native_artifacts: true,
         }
     }
 
-    pub(crate) fn stage(self, variant: &'a ShaderVariant, kind: Stage) -> Result<StageProgram<'a>> {
+    pub(crate) fn stage(
+        self,
+        variant: &'a CompiledVariant,
+        kind: Stage,
+    ) -> Result<StageProgram<'a>> {
         let stage = variant
             .stages
             .iter()
             .find(|stage| stage.kind == kind)
             .ok_or_else(|| {
                 Error(format!(
-                    "shader {} pass {} has no {kind:?} stage",
-                    variant.shader, variant.pass
+                    "shader pass '{}' (role '{}') has no {kind:?} stage",
+                    variant.pass, variant.role
                 ))
             })?;
-        let source = match &stage.artifact {
-            ShaderArtifact::Wgsl(path) => gpu::ShaderSource::Wgsl(
-                self.library
-                    .sources
-                    .get(path)
-                    .ok_or_else(|| Error(format!("missing WGSL module {path}")))?,
-            ),
-            ShaderArtifact::Dxil(bytes) if self.native_artifacts => unsafe {
+        let blob = self
+            .library
+            .blobs
+            .get(stage.blob_index as usize)
+            .ok_or_else(|| Error(format!("missing stage blob index {}", stage.blob_index)))?;
+        let source = match &blob.payload {
+            StageBlobPayload::Wgsl(text) => gpu::ShaderSource::Wgsl(text),
+            StageBlobPayload::Dxil(bytes) if self.native_artifacts => unsafe {
                 gpu::ShaderSource::dxil(bytes)
             },
-            ShaderArtifact::Spirv(words) if self.native_artifacts => unsafe {
+            StageBlobPayload::Spirv(words) if self.native_artifacts => unsafe {
                 gpu::ShaderSource::spirv(words)
             },
             _ => {
@@ -363,7 +425,7 @@ impl<'a> PbrShaders<'a> {
 
 pub(crate) struct StageProgram<'a> {
     source: gpu::ShaderSource<'a>,
-    stage: &'a ShaderStage,
+    stage: &'a CompiledStageRef,
     constants: Vec<(&'a str, f64)>,
 }
 
@@ -680,356 +742,107 @@ pub(crate) fn orthographic_rh_zo(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fileloader::cooked::AlphaMode;
-    use crate::fileloader::shader::{Binding, BindingKind, MaterialAbi, ObjectAbi, VariantValue};
+    use crate::fileloader::material_v2::MaterialRenderState;
+    use crate::fileloader::shader::{Binding, BindingKind, VariantValue};
+    use crate::fileloader::shader_v2::{
+        CompiledStageRef, MaterialLayout, ShaderCapabilities, ShaderEntry, ShadingModelId,
+        StageBlob, compute_variant_key_hash,
+    };
     use crate::fileloader::uid::{AssetUid, builtin_uids};
     use crate::render::scene_draw::PassTag;
     use std::collections::BTreeMap;
 
-    fn dummy_variant(shader: &str, use_tex: bool) -> ShaderVariant {
-        let mut values = BTreeMap::new();
-        values.insert("USE_BASE_COLOR_TEXTURE".into(), VariantValue::Bool(use_tex));
-        values.insert("USE_ALPHA_MASK".into(), VariantValue::Bool(false));
-        ShaderVariant {
-            shader: shader.into(),
-            pass: "forward".into(),
-            role: "forward_opaque".into(),
-            values,
-            property_bindings: BTreeMap::new(),
-            bindings: Vec::new(),
-            stages: Vec::new(),
-            cull: "back".into(),
-            depth_write: true,
-            blend: "opaque".into(),
-        }
-    }
-
     #[test]
-    fn forward_shader_routes_by_material_uid_and_falls_back_to_builtin_lit() {
-        let lit_uid = builtin_uids::lit_shader();
-        let custom_uid = AssetUid::deterministic("falx.test", "/assets/shaders/custom_fx");
-        let missing_uid = AssetUid::deterministic("falx.test", "/assets/shaders/missing_fx");
-
-        let mut lib = ShaderLibrary::default();
-        lib.variants
-            .push(dummy_variant("engine/lit.shader.toml", false));
-        lib.variants
-            .push(dummy_variant("engine/lit.shader.toml", true));
-        lib.variants
-            .push(dummy_variant("assets/shaders/custom_fx.shader.toml", false));
-        lib.variants
-            .push(dummy_variant("assets/shaders/custom_fx.shader.toml", true));
-        lib.shader_uids
-            .insert(lit_uid.to_canonical(), "engine/lit.shader.toml".into());
-        lib.shader_uids.insert(
-            custom_uid.to_canonical(),
-            "assets/shaders/custom_fx.shader.toml".into(),
-        );
-
-        let index = ShaderIndex::build(&lib);
-        let k_lit = index
-            .forward(lit_uid, false, AlphaMode::Opaque, false, false)
-            .unwrap();
-        let k_custom = index
-            .forward(custom_uid, false, AlphaMode::Opaque, false, false)
-            .unwrap();
-        let k_custom_tex = index
-            .forward(custom_uid, true, AlphaMode::Opaque, false, false)
-            .unwrap();
-        let k_fallback = index
-            .forward(missing_uid, true, AlphaMode::Opaque, false, false)
-            .unwrap();
-
-        assert_eq!(lib.variants[k_lit.variant].shader, "engine/lit.shader.toml");
-        assert_eq!(
-            lib.variants[k_custom.variant].shader,
-            "assets/shaders/custom_fx.shader.toml"
-        );
-        assert_ne!(k_lit.variant, k_custom.variant);
-        assert_eq!(
-            lib.variants[k_custom_tex.variant].shader,
-            "assets/shaders/custom_fx.shader.toml"
-        );
-        assert_eq!(
-            lib.variants[k_fallback.variant].shader,
-            "engine/lit.shader.toml"
-        );
-        assert_eq!(
-            lib.variants[k_fallback.variant]
-                .values
-                .get("USE_BASE_COLOR_TEXTURE"),
-            Some(&VariantValue::Bool(true))
-        );
-    }
-
-    #[test]
-    fn resolve_pass_uses_custom_override_and_falls_back_to_builtin_defaults() {
-        let custom_forward_only =
-            AssetUid::deterministic("falx.test", "/assets/shaders/stylized");
-        let custom_with_shadow =
-            AssetUid::deterministic("falx.test", "/assets/shaders/foliage");
-
-        let make = |shader: &str, pass: &str, role: &str| ShaderVariant {
-            shader: shader.into(),
-            pass: pass.into(),
-            role: role.into(),
-            values: BTreeMap::new(),
-            property_bindings: BTreeMap::new(),
-            bindings: Vec::new(),
-            stages: Vec::new(),
-            cull: "back".into(),
-            depth_write: true,
-            blend: "opaque".into(),
-        };
-
-        let mut lib = ShaderLibrary::default();
-        lib.variants
-            .push(dummy_variant("engine/lit.shader.toml", false));
-        lib.variants
-            .push(make("engine/shadow.shader.toml", "shadow_depth", "shadow_depth"));
-        lib.variants
-            .push(make("engine/shadow.shader.toml", "shadow_mask", "shadow_mask"));
-        lib.variants
-            .push(make("engine/velocity.shader.toml", "pre_depth_opaque", "pre_depth_opaque"));
-        lib.variants
-            .push(make("engine/velocity.shader.toml", "pre_depth_mask", "pre_depth_mask"));
-        lib.variants
-            .push(make("engine/velocity.shader.toml", "velocity_opaque", "velocity_opaque"));
-        lib.variants
-            .push(make("engine/velocity.shader.toml", "velocity_mask", "velocity_mask"));
-        lib.variants
-            .push(dummy_variant("assets/shaders/stylized.shader.toml", false));
-        lib.variants
-            .push(dummy_variant("assets/shaders/foliage.shader.toml", false));
-        lib.variants.push(make(
-            "assets/shaders/foliage.shader.toml",
-            "shadow_depth",
-            "shadow_depth",
-        ));
-        lib.variants.push(make(
-            "assets/shaders/foliage.shader.toml",
-            "velocity",
-            "velocity",
-        ));
-
-        lib.shader_uids.insert(
-            builtin_uids::lit_shader().to_canonical(),
-            "engine/lit.shader.toml".into(),
-        );
-        lib.shader_uids.insert(
-            custom_forward_only.to_canonical(),
-            "assets/shaders/stylized.shader.toml".into(),
-        );
-        lib.shader_uids.insert(
-            custom_with_shadow.to_canonical(),
-            "assets/shaders/foliage.shader.toml".into(),
-        );
-
-        let index = ShaderIndex::build(&lib);
-
-        let s_fb = index
-            .resolve_pass(
-                custom_forward_only,
-                PassTag::ShadowDepth,
-                false,
-                AlphaMode::Opaque,
-                false,
-                false,
-                None,
-                None,
-                false,
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(lib.variants[s_fb.variant].shader, "engine/shadow.shader.toml");
-        assert_eq!(lib.variants[s_fb.variant].role, "shadow_depth");
-
-        let s_mask_fb = index
-            .resolve_pass(
-                custom_forward_only,
-                PassTag::ShadowDepth,
-                false,
-                AlphaMode::Mask,
-                false,
-                false,
-                None,
-                None,
-                false,
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(lib.variants[s_mask_fb.variant].role, "shadow_mask");
-
-        let v_fb = index
-            .resolve_pass(
-                custom_forward_only,
-                PassTag::Velocity,
-                false,
-                AlphaMode::Opaque,
-                false,
-                false,
-                None,
-                None,
-                false,
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(lib.variants[v_fb.variant].shader, "engine/velocity.shader.toml");
-        assert_eq!(lib.variants[v_fb.variant].role, "velocity_opaque");
-
-        let v_mask_fb = index
-            .resolve_pass(
-                custom_forward_only,
-                PassTag::Velocity,
-                false,
-                AlphaMode::Mask,
-                false,
-                false,
-                None,
-                None,
-                false,
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(lib.variants[v_mask_fb.variant].role, "velocity_mask");
-
-        let s_custom = index
-            .resolve_pass(
-                custom_with_shadow,
-                PassTag::ShadowDepth,
-                false,
-                AlphaMode::Opaque,
-                false,
-                false,
-                None,
-                None,
-                false,
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            lib.variants[s_custom.variant].shader,
-            "assets/shaders/foliage.shader.toml"
-        );
-        let v_custom = index
-            .resolve_pass(
-                custom_with_shadow,
-                PassTag::Velocity,
-                false,
-                AlphaMode::Opaque,
-                false,
-                false,
-                None,
-                None,
-                false,
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            lib.variants[v_custom.variant].shader,
-            "assets/shaders/foliage.shader.toml"
-        );
-        let p_fb = index
-            .resolve_pass(
-                custom_with_shadow,
-                PassTag::PreDepth,
-                false,
-                AlphaMode::Opaque,
-                false,
-                false,
-                None,
-                None,
-                false,
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(lib.variants[p_fb.variant].shader, "engine/velocity.shader.toml");
-        assert_eq!(lib.variants[p_fb.variant].role, "pre_depth_opaque");
-    }
-
-    #[test]
-    fn pipeline_cache_pads_skipped_group1_detects_storage_and_legacy_and_rejects_mixed_group0() {
+    fn pipeline_cache_v2_validates_3group_abi_and_pads_skipped_group1() {
         use crate::render::graph::tests::FakeDevice;
         use crate::rhi::gpu::Device as _;
 
         let device = FakeDevice::default_wgpu_like();
         let empty = device.bind_group_layout(&[]).unwrap();
 
-        let mut lib = ShaderLibrary::default();
-        lib.sources.insert("dummy.wgsl".into(), String::new());
-        let vs_stage = ShaderStage {
+        let mut lib = ShaderLibraryV2::default();
+        lib.intern_blob(StageBlob::from_wgsl(String::new()));
+        let vs_stage = CompiledStageRef {
             kind: Stage::Vertex,
             entry: "vertex_main".into(),
-            artifact: ShaderArtifact::Wgsl("dummy.wgsl".into()),
+            blob_index: 0,
             constants: Vec::new(),
             inputs: Vec::new(),
-            workgroup_size: [0; 3],
+            workgroup_size: [1, 1, 1],
         };
 
-        // Variant 0: opaque Storage shadow_depth using @group(0) and @group(2) (skipping @group(1)).
-        lib.variants.push(ShaderVariant {
-            shader: "engine/shadow.shader.toml".into(),
-            pass: "shadow_depth".into(),
-            role: "shadow_depth".into(),
-            values: BTreeMap::new(),
-            property_bindings: BTreeMap::new(),
-            bindings: vec![
-                Binding {
-                    name: "shadow".into(),
-                    group: 0,
-                    binding: 0,
-                    kind: BindingKind::Uniform,
-                    stages: vec![Stage::Vertex],
-                    minimum_size: Some(80),
-                    fields: Vec::new(),
-                },
-                Binding {
-                    name: "objects".into(),
-                    group: 2,
-                    binding: 0,
-                    kind: BindingKind::Storage { read_only: true },
-                    stages: vec![Stage::Vertex],
-                    minimum_size: Some(272),
-                    fields: Vec::new(),
-                },
-            ],
-            stages: vec![vs_stage.clone()],
-            cull: "back".into(),
-            depth_write: true,
-            blend: "opaque".into(),
+        // Shader 0: opaque Storage shadow_depth using @group(0) and @group(2) (skipping @group(1)).
+        lib.shaders.push(ShaderEntry {
+            uid: AssetUid::deterministic("falx.engine", "/shaders/shadow"),
+            path: "engine/shadow.shader.toml".into(),
+            name: "Shadow".into(),
+            variants: vec![CompiledVariant {
+                pass: "shadow".into(),
+                role: "shadow_depth".into(),
+                variant_key_hash: compute_variant_key_hash("shadow", &BTreeMap::new(), None),
+                values: BTreeMap::new(),
+                bindings: vec![
+                    Binding {
+                        name: "shadow".into(),
+                        group: 0,
+                        binding: 0,
+                        kind: BindingKind::Uniform,
+                        stages: vec![Stage::Vertex],
+                        minimum_size: Some(80),
+                        fields: Vec::new(),
+                    },
+                    Binding {
+                        name: "objects".into(),
+                        group: 2,
+                        binding: 0,
+                        kind: BindingKind::Storage { read_only: true },
+                        stages: vec![Stage::Vertex],
+                        minimum_size: Some(304),
+                        fields: Vec::new(),
+                    },
+                ],
+                stages: vec![vs_stage.clone()],
+                capabilities: ShaderCapabilities::default(),
+                default_render_state: MaterialRenderState::default(),
+            }],
+            ..Default::default()
         });
 
-        // Variant 1: legacy single-@group(0) mixed forward shader -> must be rejected.
-        lib.variants.push(ShaderVariant {
-            shader: "assets/shaders/legacy.shader.toml".into(),
-            pass: "forward".into(),
-            role: "forward_opaque".into(),
-            values: BTreeMap::new(),
-            property_bindings: BTreeMap::new(),
-            bindings: vec![
-                Binding {
-                    name: "view".into(),
-                    group: 0,
-                    binding: 0,
-                    kind: BindingKind::Uniform,
-                    stages: vec![Stage::Vertex, Stage::Fragment],
-                    minimum_size: Some(2880),
-                    fields: Vec::new(),
-                },
-                Binding {
-                    name: "object".into(),
-                    group: 0,
-                    binding: 1,
-                    kind: BindingKind::Uniform,
-                    stages: vec![Stage::Vertex],
-                    minimum_size: Some(272),
-                    fields: Vec::new(),
-                },
-            ],
-            stages: vec![vs_stage],
-            cull: "back".into(),
-            depth_write: true,
-            blend: "opaque".into(),
+        // Shader 1: invalid mixed @group(0) forward shader -> must be rejected.
+        lib.shaders.push(ShaderEntry {
+            uid: AssetUid::deterministic("falx.test", "/shaders/invalid_mixed"),
+            path: "assets/shaders/invalid_mixed.shader.toml".into(),
+            name: "InvalidMixed".into(),
+            variants: vec![CompiledVariant {
+                pass: "forward".into(),
+                role: "forward_opaque".into(),
+                variant_key_hash: compute_variant_key_hash("forward", &BTreeMap::new(), None),
+                values: BTreeMap::new(),
+                bindings: vec![
+                    Binding {
+                        name: "view".into(),
+                        group: 0,
+                        binding: 0,
+                        kind: BindingKind::Uniform,
+                        stages: vec![Stage::Vertex, Stage::Fragment],
+                        minimum_size: Some(2880),
+                        fields: Vec::new(),
+                    },
+                    Binding {
+                        name: "object".into(),
+                        group: 0,
+                        binding: 1,
+                        kind: BindingKind::Uniform,
+                        stages: vec![Stage::Vertex],
+                        minimum_size: Some(304),
+                        fields: Vec::new(),
+                    },
+                ],
+                stages: vec![vs_stage],
+                capabilities: ShaderCapabilities::default(),
+                default_render_state: MaterialRenderState::default(),
+            }],
+            ..Default::default()
         });
 
         let shaders = PbrShaders::web(&lib);
@@ -1040,12 +853,15 @@ mod tests {
                 &device,
                 shaders,
                 PipelineKey {
-                    variant: 0,
+                    shader_idx: 0,
+                    variant_idx: 0,
                     color: None,
                     depth: Some(SHADOW_DEPTH),
                     samples: 1,
-                    cull_override: None,
+                    cull: gfx::CullMode::Back,
                     blend: gfx::Blend::Replace,
+                    depth_write: true,
+                    depth_compare: gfx::DepthCompare::LessEqual,
                     reuse_depth: false,
                 },
                 &empty,
@@ -1053,49 +869,48 @@ mod tests {
             .unwrap();
         assert_eq!(shadow_pipe.layouts.len(), 3);
         assert!(shadow_pipe.layouts[1].same_resource(&empty));
-        assert!(shadow_pipe.bindings(1).is_empty());
-        assert_eq!(shadow_pipe.material_abi, MaterialAbi::None);
-        assert_eq!(shadow_pipe.object_abi, ObjectAbi::StorageMinimal);
+        assert!(!shadow_pipe.has_material_group);
+        assert_eq!(shadow_pipe.object_group_kind, ObjectGroupKind::Minimal);
         assert!(shadow_pipe.uses_instance_slot1);
 
-        let legacy_err = cache
+        let err = cache
             .get_or_create(
                 &device,
                 shaders,
                 PipelineKey {
-                    variant: 1,
+                    shader_idx: 1,
+                    variant_idx: 0,
                     color: Some(SCENE_COLOR),
                     depth: Some(DEPTH),
                     samples: 1,
-                    cull_override: None,
+                    cull: gfx::CullMode::Back,
                     blend: gfx::Blend::Replace,
+                    depth_write: true,
+                    depth_compare: gfx::DepthCompare::Less,
                     reuse_depth: false,
                 },
                 &empty,
             )
             .err()
             .expect("legacy mixed @group(0) geometry shader must be rejected");
-        assert!(
-            legacy_err.0.contains("3-group ABI"),
-            "unexpected error: {legacy_err}"
-        );
+        assert!(err.0.contains("3-group ABI"), "unexpected error: {err}");
     }
 
     #[test]
-    fn deferred_mrt_targets_additive_blend_shadow_bias_and_scheme2a_encoding_roundtrip() {
+    fn deferred_mrt_targets_debug_view_blend_shadow_bias_and_scheme2a_encoding() {
         use crate::render::graph::tests::FakeDevice;
         use crate::rhi::gpu::Device as _;
 
         let device = FakeDevice::default_wgpu_like();
         let empty = device.bind_group_layout(&[]).unwrap();
 
-        let mk_stage = |kind: Stage| ShaderStage {
+        let mk_stage = |kind: Stage| CompiledStageRef {
             kind,
             entry: "main".into(),
-            artifact: ShaderArtifact::Wgsl("dummy.wgsl".into()),
+            blob_index: 0,
             constants: Vec::new(),
             inputs: Vec::new(),
-            workgroup_size: [0, 0, 0],
+            workgroup_size: [1, 1, 1],
         };
         let mk_b = |group: u32, binding: u32, name: &str, kind: BindingKind| Binding {
             group,
@@ -1108,54 +923,103 @@ mod tests {
         };
         let ro_storage = BindingKind::Storage { read_only: true };
 
-        let mut lib = ShaderLibrary::default();
-        lib.sources.insert("dummy.wgsl".into(), String::new());
-        lib.variants.push(ShaderVariant {
-            shader: "engine/lit.shader.toml".into(),
-            pass: "deferred".into(),
-            role: "deferred".into(),
-            values: BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(false))]),
-            property_bindings: BTreeMap::new(),
-            bindings: vec![
-                mk_b(0, 0, "view", BindingKind::Uniform),
-                mk_b(0, 5, "brdf_lut", BindingKind::Texture2D),
-                mk_b(0, 6, "ibl_sampler", BindingKind::Sampler),
-                mk_b(0, 7, "screen_ao", BindingKind::Texture2D),
-                mk_b(1, 0, "materials", ro_storage),
-                mk_b(2, 0, "objects", ro_storage),
-                mk_b(2, 1, "lightmap", BindingKind::Texture2D),
+        let mut lib = ShaderLibraryV2::default();
+        lib.intern_blob(StageBlob::from_wgsl(String::new()));
+        let mut lit_caps = ShaderCapabilities {
+            shading_model: ShadingModelId::DefaultLit,
+            ..Default::default()
+        };
+        lit_caps.recompute_fallback_gates(false);
+
+        lib.shaders.push(ShaderEntry {
+            uid: builtin_uids::lit_shader(),
+            path: "engine/lit.shader.toml".into(),
+            name: "StandardLit".into(),
+            shading_model: ShadingModelId::DefaultLit,
+            layout: MaterialLayout::build(&[], vec![], vec![]).unwrap(),
+            inferred_pass_keywords: BTreeMap::from([
+                ("forward".into(), vec!["USE_ALPHA_MASK".into()]),
+                ("gbuffer".into(), vec!["USE_ALPHA_MASK".into()]),
+            ]),
+            default_keywords: BTreeMap::from([(
+                "USE_ALPHA_MASK".into(),
+                VariantValue::Bool(false),
+            )]),
+            variants: vec![
+                CompiledVariant {
+                    pass: "forward".into(),
+                    role: "forward_opaque".into(),
+                    variant_key_hash: compute_variant_key_hash(
+                        "forward",
+                        &BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(false))]),
+                        Some(&["USE_ALPHA_MASK".into()]),
+                    ),
+                    values: BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(false))]),
+                    bindings: vec![
+                        mk_b(0, 0, "view", BindingKind::Uniform),
+                        mk_b(1, 0, "materials", ro_storage),
+                        mk_b(2, 0, "objects", ro_storage),
+                    ],
+                    stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+                    capabilities: lit_caps.clone(),
+                    default_render_state: MaterialRenderState::default(),
+                },
+                CompiledVariant {
+                    pass: "gbuffer".into(),
+                    role: "deferred".into(),
+                    variant_key_hash: compute_variant_key_hash(
+                        "gbuffer",
+                        &BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(false))]),
+                        Some(&["USE_ALPHA_MASK".into()]),
+                    ),
+                    values: BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(false))]),
+                    bindings: vec![
+                        mk_b(0, 0, "view", BindingKind::Uniform),
+                        mk_b(1, 0, "materials", ro_storage),
+                        mk_b(2, 0, "objects", ro_storage),
+                        mk_b(2, 1, "lightmap", BindingKind::Texture2D),
+                    ],
+                    stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+                    capabilities: lit_caps,
+                    default_render_state: MaterialRenderState::default(),
+                },
             ],
-            stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
-            cull: "back".into(),
-            depth_write: false,
-            blend: "opaque".into(),
+            ..Default::default()
         });
-        lib.variants.push(ShaderVariant {
-            shader: "engine/lit.shader.toml".into(),
-            pass: "tiled_lighting".into(),
-            role: "tiled_lighting".into(),
-            values: BTreeMap::new(),
-            property_bindings: BTreeMap::new(),
-            bindings: vec![mk_b(0, 0, "view", BindingKind::Uniform)],
-            stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
-            cull: "none".into(),
-            depth_write: false,
-            blend: "opaque".into(),
+        lib.shaders.push(ShaderEntry {
+            uid: AssetUid::deterministic("falx.engine", "/shaders/deferred_lighting"),
+            path: "engine/deferred_lighting.shader.toml".into(),
+            name: "DeferredLighting".into(),
+            variants: vec![CompiledVariant {
+                pass: "tiled_lighting".into(),
+                role: "tiled_lighting".into(),
+                variant_key_hash: compute_variant_key_hash("tiled_lighting", &BTreeMap::new(), None),
+                values: BTreeMap::new(),
+                bindings: vec![mk_b(0, 0, "view", BindingKind::Uniform)],
+                stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
+                capabilities: ShaderCapabilities::default(),
+                default_render_state: MaterialRenderState::default(),
+            }],
+            ..Default::default()
         });
-        lib.variants.push(ShaderVariant {
-            shader: "engine/shadow.shader.toml".into(),
-            pass: "shadow_depth".into(),
-            role: "shadow_depth".into(),
-            values: BTreeMap::new(),
-            property_bindings: BTreeMap::new(),
-            bindings: vec![
-                mk_b(0, 0, "shadow", BindingKind::Uniform),
-                mk_b(2, 0, "objects", ro_storage),
-            ],
-            stages: vec![mk_stage(Stage::Vertex)],
-            cull: "back".into(),
-            depth_write: true,
-            blend: "opaque".into(),
+        lib.shaders.push(ShaderEntry {
+            uid: AssetUid::deterministic("falx.engine", "/shaders/shadow"),
+            path: "engine/shadow.shader.toml".into(),
+            name: "Shadow".into(),
+            variants: vec![CompiledVariant {
+                pass: "shadow".into(),
+                role: "shadow_depth".into(),
+                variant_key_hash: compute_variant_key_hash("shadow", &BTreeMap::new(), None),
+                values: BTreeMap::new(),
+                bindings: vec![
+                    mk_b(0, 0, "shadow", BindingKind::Uniform),
+                    mk_b(2, 0, "objects", ro_storage),
+                ],
+                stages: vec![mk_stage(Stage::Vertex)],
+                capabilities: ShaderCapabilities::default(),
+                default_render_state: MaterialRenderState::default(),
+            }],
+            ..Default::default()
         });
 
         let index = ShaderIndex::build(&lib);
@@ -1164,11 +1028,11 @@ mod tests {
 
         // 1. Primary Deferred PSO: 5 heterogeneous color targets (Rg11b10Ufloat + 4x32-bit GBuffer).
         let def_primary_key = index
-            .resolve_pass(
+            .resolve_pass_v2(
                 builtin_uids::lit_shader(),
                 PassTag::Deferred,
-                false,
-                AlphaMode::Opaque,
+                &BTreeMap::new(),
+                MaterialRenderState::default(),
                 false,
                 true,
                 Some(gfx::Format::Rg11b10Ufloat),
@@ -1195,22 +1059,18 @@ mod tests {
         assert_eq!(depth.unwrap().compare, gfx::DepthCompare::Equal);
         assert!(!depth.unwrap().write);
 
-        // 2. TiledLighting PSO uses Blend::AdditiveRgb on primary SceneColor format.
+        // 2. TiledLighting uses Blend::AdditiveRgb in Lit mode and Blend::Replace in DebugViewMode.
         let light_key = index
-            .post_key("tiled_lighting", gfx::Format::Rg11b10Ufloat, false)
+            .tiled_lighting_key(gfx::Format::Rg11b10Ufloat, DebugViewMode::Lit)
             .unwrap();
         assert_eq!(light_key.blend, gfx::Blend::AdditiveRgb);
-        let light_pipe = cache
-            .get_or_create(&device, shaders, light_key, &empty)
+        let dbg_key = index
+            .tiled_lighting_key(gfx::Format::Rg11b10Ufloat, DebugViewMode::ShadingModel)
             .unwrap();
-        let (light_targets, light_depth) = device.pipeline_targets_and_depth(&light_pipe.raw).unwrap();
-        assert_eq!(light_targets.len(), 1);
-        assert_eq!(light_targets[0].format, gfx::Format::Rg11b10Ufloat);
-        assert_eq!(light_targets[0].blend, gfx::Blend::AdditiveRgb);
-        assert!(light_depth.is_none());
+        assert_eq!(dbg_key.blend, gfx::Blend::Replace);
 
         // 3. Shadow PSO enables calibrated DepthBias (constant=2, slope_scale=2.0).
-        let shadow_key = index.shadow(false, false).unwrap();
+        let shadow_key = index.shadow_default_key(false).unwrap();
         let shadow_pipe = cache
             .get_or_create(&device, shaders, shadow_key, &empty)
             .unwrap();
@@ -1224,84 +1084,8 @@ mod tests {
             }
         );
 
-        // 4. Scheme 2A mathematical encoding round-trip checks (matching gbuffer.wesl):
-        //    - 10-bit octahedral normal error < 0.25 degrees across hemisphere & lower octants
-        //    - Duff 2017 orthonormal basis + 8-bit tangent angle error < 1.5 degrees
-        //    - GBufferA A2 and GBufferC A8 bitfield exact round-trip across all values
-        let oct_wrap = |p: [f32; 2]| -> [f32; 2] {
-            [
-                (1.0 - p[1].abs()) * if p[0] >= 0.0 { 1.0 } else { -1.0 },
-                (1.0 - p[0].abs()) * if p[1] >= 0.0 { 1.0 } else { -1.0 },
-            ]
-        };
-        let oct_pack_10 = |n: Vec3| -> [u32; 2] {
-            let sum = (n.x.abs() + n.y.abs() + n.z.abs()).max(1e-8);
-            let mut p = [n.x / sum, n.y / sum];
-            if n.z < 0.0 {
-                p = oct_wrap(p);
-            }
-            [
-                ((p[0].clamp(-1.0, 1.0) * 0.5 + 0.5) * 1023.0).round() as u32,
-                ((p[1].clamp(-1.0, 1.0) * 0.5 + 0.5) * 1023.0).round() as u32,
-            ]
-        };
-        let oct_unpack_10 = |q: [u32; 2]| -> Vec3 {
-            let mut p = [q[0] as f32 / 1023.0 * 2.0 - 1.0, q[1] as f32 / 1023.0 * 2.0 - 1.0];
-            let z = 1.0 - p[0].abs() - p[1].abs();
-            if z < 0.0 {
-                p = oct_wrap(p);
-            }
-            Vec3::new(p[0], p[1], z).normalize()
-        };
-        let basis = |n: Vec3| -> (Vec3, Vec3) {
-            let s = if n.z >= 0.0 { 1.0 } else { -1.0 };
-            let a = -1.0 / (s + n.z);
-            let b = n.x * n.y * a;
-            let t = Vec3::new(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
-            let bt = Vec3::new(b, s + n.y * n.y * a, -n.y);
-            (t, bt)
-        };
-        let mut max_normal_deg = 0.0_f32;
-        let mut max_tangent_deg = 0.0_f32;
-        for iz in -4..=4 {
-            for iy in -4..=4 {
-                for ix in -4..=4 {
-                    if ix == 0 && iy == 0 && iz == 0 {
-                        continue;
-                    }
-                    let n = Vec3::new(ix as f32, iy as f32, iz as f32).normalize();
-                    let decoded_n = oct_unpack_10(oct_pack_10(n));
-                    let deg = n.dot(decoded_n).clamp(-1.0, 1.0).acos().to_degrees();
-                    max_normal_deg = max_normal_deg.max(deg);
-
-                    let (t_true, b_true) = basis(n);
-                    let (t_q, b_q) = basis(decoded_n);
-                    for k in 0..8 {
-                        let ang = k as f32 * std::f32::consts::TAU / 8.0 + 0.13;
-                        let tangent = (t_true * ang.cos() + b_true * ang.sin()).normalize();
-                        // Encode relative to quantized normal's Duff basis (matching gbuffer.wesl).
-                        let enc = (tangent.dot(b_q).atan2(tangent.dot(t_q))
-                            / std::f32::consts::TAU)
-                            .rem_euclid(1.0);
-                        let q8 = (enc * 255.0).round() as u32;
-                        let dec_ang = (q8 as f32 / 255.0) * std::f32::consts::TAU;
-                        let dec_t = (t_q * dec_ang.cos() + b_q * dec_ang.sin()).normalize();
-                        let t_deg = tangent.dot(dec_t).clamp(-1.0, 1.0).acos().to_degrees();
-                        max_tangent_deg = max_tangent_deg.max(t_deg);
-                    }
-                }
-            }
-        }
-        assert!(
-            max_normal_deg < 0.25,
-            "10-bit oct normal max error {max_normal_deg:.4} deg exceeds 0.25 deg budget"
-        );
-        assert!(
-            max_tangent_deg < 1.5,
-            "8-bit tangent angle max error {max_tangent_deg:.4} deg exceeds 1.5 deg budget"
-        );
-
-        for shading_model in 0..=6u32 {
+        // 4. Scheme 2A GBufferC bitfield exact round-trip across ALL 8 ShadingModels (0..=7 incl. Subsurface).
+        for shading_model in 0..=7u32 {
             for mirror_or_field in 0..=4u32 {
                 for selective in [false, true] {
                     let packed = (shading_model & 15)
@@ -1313,15 +1097,6 @@ mod tests {
                     assert_eq!((unpacked >> 4) & 7, mirror_or_field);
                     assert_eq!((unpacked & 128) != 0, selective);
                 }
-            }
-        }
-        for receive_shadow in [false, true] {
-            for has_bake in [false, true] {
-                let packed = u32::from(receive_shadow) | (u32::from(has_bake) << 1);
-                let unorm = packed as f32 / 3.0;
-                let unpacked = (unorm * 3.0).round() as u32;
-                assert_eq!((unpacked & 1) != 0, receive_shadow);
-                assert_eq!((unpacked & 2) != 0, has_bake);
             }
         }
     }

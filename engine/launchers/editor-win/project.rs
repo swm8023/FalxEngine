@@ -1,6 +1,6 @@
 use falx_runtime::{
     fileloader::{
-        shader::{ShaderArtifact, ShaderLibrary},
+        shader_v2::{ShaderLibraryV2, StageBlobPayload},
         uid::AssetUid,
     },
     foundation::binary::{hex_encode, sha256},
@@ -79,7 +79,7 @@ impl Project {
         })
     }
 
-    pub fn shaders(&self, data: &[u8]) -> Result<ShaderLibrary, String> {
+    pub fn shaders(&self, data: &[u8]) -> Result<ShaderLibraryV2, String> {
         let (signature, bytes) = data.split_at_checked(64).ok_or("Shader 包不完整")?;
         let message = format!(
             "FalxEditor/1/{}/{}/{}",
@@ -90,22 +90,28 @@ impl Project {
         UnparsedPublicKey::new(&ED25519, self.server.builder)
             .verify(message.as_bytes(), signature)
             .map_err(|_| "Shader 签名不匹配，请检查构建服务和受信任密钥")?;
-        let lib = ShaderLibrary::decode(bytes).map_err(|e| e.0)?;
-        if lib.variants.is_empty()
-            || lib.variants.iter().any(|v| {
-                v.stages.is_empty()
-                    || v.stages.iter().any(|s| {
-                        s.entry.is_empty()
-                            || !match &s.artifact {
-                                ShaderArtifact::Dxil(b) => {
-                                    self.target == "dx12" && b.starts_with(b"DXBC")
-                                }
-                                ShaderArtifact::Spirv(b) => {
-                                    self.target == "vulkan" && b.first() == Some(&0x07230203)
-                                }
-                                _ => false,
-                            }
-                    })
+        let lib = ShaderLibraryV2::decode(bytes).map_err(|e| e.0)?;
+        if lib.shaders.is_empty()
+            || lib.blobs.is_empty()
+            || lib.shaders.iter().any(|entry| {
+                entry.variants.iter().any(|v| {
+                    v.stages.is_empty()
+                        || v.stages.iter().any(|s| {
+                            s.entry.is_empty()
+                                || !lib
+                                    .blobs
+                                    .get(s.blob_index as usize)
+                                    .is_some_and(|blob| match &blob.payload {
+                                        StageBlobPayload::Dxil(b) => {
+                                            self.target == "dx12" && b.starts_with(b"DXBC")
+                                        }
+                                        StageBlobPayload::Spirv(b) => {
+                                            self.target == "vulkan" && b.first() == Some(&0x07230203)
+                                        }
+                                        _ => false,
+                                    })
+                        })
+                })
             })
         {
             return Err("Shader 目标或入口与设备不匹配".into());
@@ -209,7 +215,7 @@ impl Project {
         Ok(())
     }
 
-    pub fn fetch_library(&self) -> Result<ShaderLibrary, String> {
+    pub fn fetch_library(&self) -> Result<ShaderLibraryV2, String> {
         let bytes = self
             .client
             .post(format!(

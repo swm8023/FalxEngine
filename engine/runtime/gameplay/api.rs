@@ -1,9 +1,11 @@
 //! Convenience methods for common binding lookups. The underlying World and ECS stay public.
 use crate::{
-    ecs::Entity,
+    ecs::{EcsWorldExt, Entity},
+    fileloader::{material_v2::ResolvedMaterialV2, uid::AssetUid},
+    foundation::Result,
     gameplay::{DeferredGameplayCmd, GameplayContext},
     input::InputState,
-    scene::Name,
+    scene::{AssetHandle, DynamicMaterial, MeshRenderer, Name, RenderCustomData},
     ui::{UiIdIndex, UiProgressBar, UiText, UiVisible},
 };
 
@@ -54,5 +56,44 @@ impl GameplayContext<'_> {
     pub fn load_scene(&mut self, name: impl Into<String>) {
         self.deferred
             .push(DeferredGameplayCmd::LoadScene(name.into()))
+    }
+
+    /// Updates `@group(0) @binding(12) user_globals.wind` (`dir.xyz, strength`).
+    pub fn set_global_wind(&mut self, wind: [f32; 4]) {
+        self.world.global_params.wind = wind;
+    }
+
+    /// Updates `@group(0) @binding(12) user_globals.custom[slot]` (`slot` in `0..8`).
+    pub fn set_global_param(&mut self, slot: usize, value: [f32; 4]) {
+        if let Some(dst) = self.world.global_params.custom.get_mut(slot) {
+            *dst = value;
+        }
+    }
+
+    /// Sets per-entity `Object.custom_data` without breaking material batching.
+    pub fn set_entity_custom_data(&mut self, entity: Entity, data: [[f32; 4]; 2]) -> Result<()> {
+        self.world
+            .ecs
+            .try_insert_component(entity, RenderCustomData(data))
+    }
+
+    /// Clones a loaded material into a zero-compile runtime `DynamicMaterial`.
+    pub fn create_dynamic_material(&self, source_uid: AssetUid) -> Result<DynamicMaterial> {
+        DynamicMaterial::from_asset(self.assets, source_uid)
+    }
+
+    /// Assigns a material handle to `slot` on `entity`'s `MeshRenderer`.
+    pub fn set_entity_material(
+        &mut self,
+        entity: Entity,
+        slot: usize,
+        material: AssetHandle<ResolvedMaterialV2>,
+    ) {
+        if let Some(mut mr) = self.world.ecs.get_mut::<MeshRenderer>(entity) {
+            if mr.materials.len() <= slot {
+                mr.materials.resize(slot + 1, None);
+            }
+            mr.materials[slot] = Some(material);
+        }
     }
 }

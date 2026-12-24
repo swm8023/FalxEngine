@@ -52,51 +52,42 @@ const SHADER_ROLES: &[&str] = &[
     "post_final",
 ];
 
-fn stack_library() -> ShaderLibrary {
+fn stack_library() -> ShaderLibraryV2 {
     let mut lib = test_shader_library();
+    let mut post_variants = Vec::new();
     for &role in SHADER_ROLES {
-        if lib.variants.iter().any(|v| v.role == role) {
+        if role == "velocity" {
             continue;
         }
-        let mut variant = lib.variants[0].clone();
-        variant.role = role.into();
-        variant.pass = role.into();
-        if role == "velocity" {
-            variant.shader = "engine/velocity.shader.toml".into();
-            variant.bindings = vec![
-                Binding {
-                    group: 0,
-                    binding: 0,
-                    name: "geometry".into(),
-                    kind: BindingKind::Uniform,
-                    stages: vec![Stage::Vertex, Stage::Fragment],
-                    fields: Vec::new(),
-                    minimum_size: None,
-                },
-                Binding {
-                    group: 1,
-                    binding: 0,
-                    name: "surface".into(),
-                    kind: BindingKind::Uniform,
-                    stages: vec![Stage::Vertex, Stage::Fragment],
-                    fields: Vec::new(),
-                    minimum_size: None,
-                },
-                Binding {
-                    group: 2,
-                    binding: 0,
-                    name: "object".into(),
-                    kind: BindingKind::Uniform,
-                    stages: vec![Stage::Vertex, Stage::Fragment],
-                    fields: Vec::new(),
-                    minimum_size: None,
-                },
-            ];
-        } else {
-            variant.bindings.clear();
-        }
-        lib.variants.push(variant);
+        post_variants.push(CompiledVariant {
+            pass: role.into(),
+            role: role.into(),
+            variant_key_hash: compute_variant_key_hash(role, &BTreeMap::new(), None),
+            values: BTreeMap::new(),
+            bindings: Vec::new(),
+            stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
+            capabilities: ShaderCapabilities::default(),
+            default_render_state: MaterialRenderState::default(),
+        });
     }
+    lib.shaders.push(ShaderEntry {
+        uid: AssetUid::deterministic("falx.engine", "/shaders/post"),
+        path: "engine/post.shader.toml".into(),
+        name: "Post".into(),
+        variants: post_variants,
+        ..Default::default()
+    });
+    lib.shaders.push(ShaderEntry {
+        uid: AssetUid::deterministic("falx.engine", "/shaders/velocity"),
+        path: "engine/velocity.shader.toml".into(),
+        name: "GeometryPrepass".into(),
+        variants: vec![
+            mk_vel_variant("velocity-opaque", "velocity_opaque", true),
+            mk_vel_variant("velocity-skinned-opaque", "velocity_skinned_opaque", true),
+            mk_vel_variant("pre-depth-opaque", "pre_depth_opaque", false),
+        ],
+        ..Default::default()
+    });
     lib
 }
 
@@ -271,76 +262,128 @@ fn pausing_a_feature_invalidates_only_its_own_history() {
 }
 
 // Minimal reflected subset. Real shader layouts are verified by falx-shader-build.
-fn deferred_library() -> ShaderLibrary {
+fn deferred_library() -> ShaderLibraryV2 {
     let mut lib = storage_shader_library();
     let mk_b = |group: u32, binding: u32, name: &str, kind: BindingKind| Binding {
         group,
         binding,
         name: name.into(),
         kind,
-        stages: vec![Stage::Fragment],
+        stages: vec![Stage::Vertex, Stage::Fragment],
         fields: Vec::new(),
         minimum_size: None,
     };
-    for mut geometry in lib.variants[..2].to_vec() {
-        geometry.pass = "deferred".into();
-        geometry.role = geometry.pass.clone();
-        geometry.depth_write = false;
-        geometry.bindings.retain(|b| match b.group {
-            0 => matches!(
-                b.name.as_str(),
-                "view" | "brdf_lut" | "ibl_sampler" | "screen_ao"
+    let ro_storage = BindingKind::Storage { read_only: true };
+    // Add `gbuffer` (`deferred`) variants to built-in StandardLit
+    let lit = lib
+        .shaders
+        .iter_mut()
+        .find(|s| s.uid == builtin_uids::lit_shader())
+        .unwrap();
+    lit.inferred_pass_keywords
+        .insert("gbuffer".into(), vec!["USE_ALPHA_MASK".into()]);
+    for use_mask in [false, true] {
+        let vals = BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(use_mask))]);
+        let mut caps = ShaderCapabilities {
+            shading_model: ShadingModelId::DefaultLit,
+            has_alpha_clip: use_mask,
+            ..Default::default()
+        };
+        caps.recompute_fallback_gates(false);
+        lit.variants.push(CompiledVariant {
+            pass: "gbuffer".into(),
+            role: "deferred".into(),
+            variant_key_hash: compute_variant_key_hash(
+                "gbuffer",
+                &vals,
+                Some(&["USE_ALPHA_MASK".into()]),
             ),
-            2 => b.name != "planar_color",
-            _ => true,
+            values: vals,
+            bindings: vec![
+                mk_b(0, 0, "view", BindingKind::Uniform),
+                mk_b(0, 5, "brdf_lut", BindingKind::Texture2D),
+                mk_b(0, 6, "ibl_sampler", BindingKind::Sampler),
+                mk_b(0, 7, "screen_ao", BindingKind::Texture2D),
+                mk_b(0, 12, "user_globals", BindingKind::Uniform),
+                mk_b(1, 0, "materials", ro_storage),
+                mk_b(2, 0, "objects", ro_storage),
+                mk_b(2, 1, "lightmap", BindingKind::Texture2D),
+            ],
+            stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
+            capabilities: caps,
+            default_render_state: MaterialRenderState {
+                depth_write: false,
+                ..Default::default()
+            },
         });
-        lib.variants.push(geometry);
     }
-    let mut program = lib.variants[0].clone();
-    program.values.clear();
-    program.depth_write = false;
-    program.pass = "tiled_lighting".into();
-    program.role = program.pass.clone();
-    program.bindings = vec![
-        mk_b(0, 0, "view", BindingKind::Uniform),
-        mk_b(0, 1, "shadow_map", BindingKind::DepthTexture2D),
-        mk_b(0, 2, "shadow_sampler", BindingKind::ComparisonSampler),
-        mk_b(0, 3, "irradiance_map", BindingKind::TextureCube),
-        mk_b(0, 4, "prefilter_map", BindingKind::TextureCube),
-        mk_b(0, 5, "brdf_lut", BindingKind::Texture2D),
-        mk_b(0, 6, "ibl_sampler", BindingKind::Sampler),
-        mk_b(0, 7, "screen_ao", BindingKind::Texture2D),
-        mk_b(0, 8, "reflection_depth", BindingKind::DepthTexture2D),
-        mk_b(0, 9, "reflection_velocity", BindingKind::Texture2D),
-        mk_b(0, 10, "reflection_history", BindingKind::Texture2D),
-        mk_b(0, 11, "light_tiles", BindingKind::Storage { read_only: true }),
-        mk_b(0, 12, "inverse_vp", BindingKind::Uniform),
-        mk_b(0, 13, "gb_a", BindingKind::Texture2D),
-        mk_b(0, 14, "gb_b", BindingKind::Texture2D),
-        mk_b(0, 15, "gb_c", BindingKind::Texture2D),
-        mk_b(0, 16, "gb_d", BindingKind::Texture2D),
-        mk_b(0, 17, "planar_receivers", BindingKind::Uniform),
-        mk_b(0, 18, "plane0", BindingKind::Texture2D),
-        mk_b(0, 19, "plane1", BindingKind::Texture2D),
-        mk_b(0, 20, "plane2", BindingKind::Texture2D),
-        mk_b(0, 21, "plane3", BindingKind::Texture2D),
-    ];
-    lib.variants.push(program.clone());
-    program.shader = "engine/light_tiles.shader.toml".into();
-    program.pass = "build_light_tiles".into();
-    program.role = program.pass.clone();
-    program.stages.truncate(1);
-    program.stages[0].kind = Stage::Compute;
-    program.bindings = vec![Binding {
-        group: 0,
-        binding: 0,
-        name: "view".into(),
-        kind: BindingKind::Uniform,
-        stages: vec![Stage::Compute],
-        fields: Vec::new(),
-        minimum_size: None,
-    }];
-    lib.variants.push(program);
+
+    lib.shaders.push(ShaderEntry {
+        uid: AssetUid::deterministic("falx.engine", "/shaders/deferred_lighting"),
+        path: "engine/deferred_lighting.shader.toml".into(),
+        name: "DeferredLighting".into(),
+        variants: vec![CompiledVariant {
+            pass: "tiled_lighting".into(),
+            role: "tiled_lighting".into(),
+            variant_key_hash: compute_variant_key_hash("tiled_lighting", &BTreeMap::new(), None),
+            values: BTreeMap::new(),
+            bindings: vec![
+                mk_b(0, 0, "view", BindingKind::Uniform),
+                mk_b(0, 1, "shadow_map", BindingKind::DepthTexture2D),
+                mk_b(0, 2, "shadow_sampler", BindingKind::ComparisonSampler),
+                mk_b(0, 3, "irradiance_map", BindingKind::TextureCube),
+                mk_b(0, 4, "prefilter_map", BindingKind::TextureCube),
+                mk_b(0, 5, "brdf_lut", BindingKind::Texture2D),
+                mk_b(0, 6, "ibl_sampler", BindingKind::Sampler),
+                mk_b(0, 7, "screen_ao", BindingKind::Texture2D),
+                mk_b(0, 8, "reflection_depth", BindingKind::DepthTexture2D),
+                mk_b(0, 9, "reflection_velocity", BindingKind::Texture2D),
+                mk_b(0, 10, "reflection_history", BindingKind::Texture2D),
+                mk_b(0, 11, "light_tiles", ro_storage),
+                mk_b(0, 12, "deferred_params", BindingKind::Uniform),
+                mk_b(0, 13, "gb_a", BindingKind::Texture2D),
+                mk_b(0, 14, "gb_b", BindingKind::Texture2D),
+                mk_b(0, 15, "gb_c", BindingKind::Texture2D),
+                mk_b(0, 16, "gb_d", BindingKind::Texture2D),
+                mk_b(0, 17, "planar_receivers", BindingKind::Uniform),
+                mk_b(0, 18, "plane0", BindingKind::Texture2D),
+                mk_b(0, 19, "plane1", BindingKind::Texture2D),
+                mk_b(0, 20, "plane2", BindingKind::Texture2D),
+                mk_b(0, 21, "plane3", BindingKind::Texture2D),
+            ],
+            stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
+            capabilities: ShaderCapabilities::default(),
+            default_render_state: MaterialRenderState {
+                depth_write: false,
+                ..Default::default()
+            },
+        }],
+        ..Default::default()
+    });
+    lib.shaders.push(ShaderEntry {
+        uid: AssetUid::deterministic("falx.engine", "/shaders/light_tiles"),
+        path: "engine/light_tiles.shader.toml".into(),
+        name: "LightTiles".into(),
+        variants: vec![CompiledVariant {
+            pass: "build_light_tiles".into(),
+            role: "build_light_tiles".into(),
+            variant_key_hash: compute_variant_key_hash("build_light_tiles", &BTreeMap::new(), None),
+            values: BTreeMap::new(),
+            bindings: vec![Binding {
+                group: 0,
+                binding: 0,
+                name: "view".into(),
+                kind: BindingKind::Uniform,
+                stages: vec![Stage::Compute],
+                fields: Vec::new(),
+                minimum_size: None,
+            }],
+            stages: vec![mk_stage_v2(Stage::Compute)],
+            capabilities: ShaderCapabilities::default(),
+            default_render_state: MaterialRenderState::default(),
+        }],
+        ..Default::default()
+    });
     lib
 }
 
@@ -370,10 +413,61 @@ fn resource_format<'a>(graph: &'a RgDebugSnapshot, name: &str) -> &'a str {
 #[test]
 fn deferred_without_post_keeps_velocity_and_shares_the_grid_with_glass() {
     use crate::fileloader::cooked::{LightData, LightKind};
-    use crate::fileloader::pbr::{MapInfo, MapSlot, PbrFeatures};
     use crate::render::pbr::PbrLight;
     use crate::rhi::gpu::Device;
-    let lib = deferred_library();
+    let mut lib = deferred_library();
+    let custom_fwd_uid = AssetUid::deterministic("falx.test", "/shaders/custom_forward_only");
+    let mut fwd_only_caps = ShaderCapabilities {
+        shading_model: ShadingModelId::CustomForward,
+        ..Default::default()
+    };
+    fwd_only_caps.recompute_fallback_gates(false);
+    lib.shaders.push(ShaderEntry {
+        uid: custom_fwd_uid,
+        path: "assets/shaders/custom_forward_only.shader.toml".into(),
+        name: "CustomForwardOnly".into(),
+        shading_model: ShadingModelId::CustomForward,
+        layout: MaterialLayout::build(&[], vec![], vec![]).unwrap(),
+        variants: vec![CompiledVariant {
+            pass: "forward".into(),
+            role: "forward_opaque".into(),
+            variant_key_hash: compute_variant_key_hash("forward", &BTreeMap::new(), None),
+            values: BTreeMap::new(),
+            bindings: vec![
+                Binding {
+                    group: 0,
+                    binding: 0,
+                    name: "view".into(),
+                    kind: BindingKind::Uniform,
+                    stages: vec![Stage::Vertex, Stage::Fragment],
+                    fields: Vec::new(),
+                    minimum_size: None,
+                },
+                Binding {
+                    group: 1,
+                    binding: 0,
+                    name: "materials".into(),
+                    kind: BindingKind::Storage { read_only: true },
+                    stages: vec![Stage::Fragment],
+                    fields: Vec::new(),
+                    minimum_size: None,
+                },
+                Binding {
+                    group: 2,
+                    binding: 0,
+                    name: "objects".into(),
+                    kind: BindingKind::Storage { read_only: true },
+                    stages: vec![Stage::Vertex],
+                    fields: Vec::new(),
+                    minimum_size: None,
+                },
+            ],
+            stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
+            capabilities: fwd_only_caps,
+            default_render_state: MaterialRenderState::default(),
+        }],
+        ..Default::default()
+    });
     let mut pass = make_test_pass(1, 20, true, false);
     assert!(!pass.post_process.enabled());
     let mut renderer = PbrRenderer::default();
@@ -467,41 +561,21 @@ fn deferred_without_post_keeps_velocity_and_shares_the_grid_with_glass() {
     assert!(samples(&graph, "Transparent", "LightTiles"));
     assert!(!samples(&graph, "GBuffer", "LightTiles"));
 
-    // Single-model PBR materials (Anisotropy, ClearCoat with CoatNormal map, Cloth/Sheen, Foliage, Iridescence)
-    // ALL fit in Scheme 2A's fixed 4-RT GBuffer on baseline WebGPU limits without triggering ForwardOpaqueExtras!
-    let mut aniso = MaterialAsset::default_pbr();
-    aniso.pbr = Some(Box::new(PbrFeatures {
-        anisotropy: 0.75,
-        ..Default::default()
-    }));
-    let mut clearcoat_mapped = MaterialAsset::default_pbr();
-    clearcoat_mapped.clearcoat = 1.0;
-    clearcoat_mapped.coat_roughness = 0.15;
-    let mut coat_pbr = PbrFeatures::default();
-    coat_pbr.maps.insert(
-        MapSlot::CoatNormal,
-        MapInfo {
-            texture: Some(AssetUid::deterministic("falx.test", "/tex/coat_n")),
-            ..Default::default()
-        },
-    );
-    clearcoat_mapped.pbr = Some(Box::new(coat_pbr));
-    let mut cloth = MaterialAsset::default_pbr();
-    cloth.pbr = Some(Box::new(PbrFeatures {
-        sheen_color: [0.8, 0.3, 0.4],
-        sheen_roughness: 0.4,
-        ..Default::default()
-    }));
-    let mut iridescence = MaterialAsset::default_pbr();
-    iridescence.pbr = Some(Box::new(PbrFeatures {
-        iridescence: 0.9,
-        ..Default::default()
-    }));
+    // StandardLit 2.0 materials (Anisotropy, ClearCoat, Cloth, Subsurface) ALL stay in fixed 4-RT GBuffer!
+    let mut aniso = ResolvedMaterialV2::default_standard_lit();
+    aniso.params.insert("anisotropy".into(), ParamValue::F32(0.75));
+    let mut clearcoat = ResolvedMaterialV2::default_standard_lit();
+    clearcoat.params.insert("clearcoat".into(), ParamValue::F32(1.0));
+    clearcoat.params.insert("clearcoat_roughness".into(), ParamValue::F32(0.15));
+    let mut cloth = ResolvedMaterialV2::default_standard_lit();
+    cloth.params.insert("sheen_color".into(), ParamValue::Vec3([0.8, 0.3, 0.4]));
+    let mut sss = ResolvedMaterialV2::default_standard_lit();
+    sss.params.insert("subsurface_weight".into(), ParamValue::F32(0.8));
     for (idx, (tag, mat)) in [
         ("/mat/aniso", aniso),
-        ("/mat/coat_mapped", clearcoat_mapped),
+        ("/mat/coat", clearcoat),
         ("/mat/cloth", cloth),
-        ("/mat/iridescence", iridescence),
+        ("/mat/sss", sss),
     ]
     .into_iter()
     .enumerate()
@@ -520,20 +594,15 @@ fn deferred_without_post_keeps_velocity_and_shares_the_grid_with_glass() {
     assert!(has(&graph, "GBuffer"));
     assert!(
         !has(&graph, "ForwardOpaqueExtras"),
-        "single-model PBR features must all stay in fixed 4-RT GBuffer on baseline WebGPU"
+        "StandardLit 2.0 materials must all stay in fixed 4-RT GBuffer on baseline WebGPU"
     );
 
-    // Mutually exclusive multi-lobe material (ClearCoat + Cloth Sheen) falls back per-draw to ForwardOpaqueExtras.
-    let mut multi_lobe = MaterialAsset::default_pbr();
-    multi_lobe.clearcoat = 0.9;
-    multi_lobe.pbr = Some(Box::new(PbrFeatures {
-        sheen_color: [0.9, 0.5, 0.2],
-        sheen_roughness: 0.5,
-        ..Default::default()
-    }));
+    // CustomForward shader routes per-draw to ForwardOpaqueExtras without downgrading Deferred!
+    let mut custom_fwd_mat = ResolvedMaterialV2::default_standard_lit();
+    custom_fwd_mat.shader_uid = custom_fwd_uid;
     let multi_h = pass.assets.upsert_material(
-        AssetUid::deterministic("falx.test", "/mat/multi_lobe"),
-        Arc::new(multi_lobe),
+        AssetUid::deterministic("falx.test", "/mat/custom_fwd"),
+        Arc::new(custom_fwd_mat),
     );
     mutate_objects(&mut pass, |objects| {
         let mut extra = objects[0].clone();
@@ -646,6 +715,7 @@ fn deferred_handles_over_32768_persistent_slots_without_downgrading() {
         flags: [0.0; 4],
         planar_receiver_plane: [0.0; 4],
         planar_receiver_transform: [0.0; 4],
+        custom_data: [[0.0; 4]; 2],
     };
     for i in 0..33_000u64 {
         storage.upsert((10_000 + i, None), &dummy);
@@ -672,57 +742,46 @@ fn custom_deferred_shader_shares_gbuffer_and_non_deferred_routes_to_extras() {
     let mut lib = deferred_library();
     let custom_def_uid = AssetUid::deterministic("falx.shader", "/assets/shaders/custom_def");
     let custom_fwd_uid = AssetUid::deterministic("falx.shader", "/assets/shaders/custom_fwd");
-    lib.shader_uids.insert(
-        custom_def_uid.to_canonical(),
-        "assets/shaders/custom_def.shader.toml".into(),
-    );
-    lib.shader_uids.insert(
-        custom_fwd_uid.to_canonical(),
-        "assets/shaders/custom_fwd.shader.toml".into(),
-    );
 
-    // Custom shader WITH [passes.deferred]: should join GBuffer alongside built-in lit.
-    let mut custom_def = lib
-        .variants
+    let lit_entry = lib
+        .shaders
         .iter()
-        .find(|v| v.role == "deferred" && v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(false)))
+        .find(|s| s.uid == builtin_uids::lit_shader())
         .unwrap()
         .clone();
-    custom_def.shader = "assets/shaders/custom_def.shader.toml".into();
-    custom_def.values.clear();
-    lib.variants.push(custom_def);
+    // Custom shader WITH gbuffer pass: joins GBuffer alongside built-in StandardLit.
+    let mut custom_def_entry = lit_entry.clone();
+    custom_def_entry.uid = custom_def_uid;
+    custom_def_entry.path = "assets/shaders/custom_def.shader.toml".into();
+    custom_def_entry.name = "CustomDef".into();
+    lib.shaders.push(custom_def_entry);
 
-    // Custom shader WITHOUT [passes.deferred], WITH [passes.forward] + [passes.velocity]:
-    // should route per-draw to ForwardOpaqueExtras while lit + custom_def run in GBuffer.
-    let mut custom_fwd = lib
-        .variants
-        .iter()
-        .find(|v| v.role == "forward_opaque" && v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(false)))
-        .unwrap()
-        .clone();
-    custom_fwd.shader = "assets/shaders/custom_fwd.shader.toml".into();
-    custom_fwd.values.clear();
-    lib.variants.push(custom_fwd);
-    let mut custom_vel = lib
-        .variants
-        .iter()
-        .find(|v| v.role == "velocity_opaque")
-        .unwrap()
-        .clone();
-    custom_vel.shader = "assets/shaders/custom_fwd.shader.toml".into();
-    lib.variants.push(custom_vel);
+    // Custom shader with ShadingModelId::CustomForward (no gbuffer): routes per-draw to ForwardOpaqueExtras.
+    let mut custom_fwd_entry = lit_entry;
+    custom_fwd_entry.uid = custom_fwd_uid;
+    custom_fwd_entry.path = "assets/shaders/custom_fwd.shader.toml".into();
+    custom_fwd_entry.name = "CustomFwd".into();
+    custom_fwd_entry.shading_model = ShadingModelId::CustomForward;
+    custom_fwd_entry.variants.retain(|v| v.pass != "gbuffer");
+    for v in &mut custom_fwd_entry.variants {
+        v.capabilities.shading_model = ShadingModelId::CustomForward;
+        v.capabilities.recompute_fallback_gates(false);
+    }
+    lib.shaders.push(custom_fwd_entry);
 
     let mut pass = make_test_pass(1, 23, false, false);
-    let mut def_mat = MaterialAsset::default_pbr();
-    def_mat.shader = custom_def_uid;
-    let def_h = pass
-        .assets
-        .upsert_material(AssetUid::deterministic("falx.test", "/mat/custom_def"), Arc::new(def_mat));
-    let mut fwd_mat = MaterialAsset::default_pbr();
-    fwd_mat.shader = custom_fwd_uid;
-    let fwd_h = pass
-        .assets
-        .upsert_material(AssetUid::deterministic("falx.test", "/mat/custom_fwd"), Arc::new(fwd_mat));
+    let mut def_mat = ResolvedMaterialV2::default_standard_lit();
+    def_mat.shader_uid = custom_def_uid;
+    let def_h = pass.assets.upsert_material(
+        AssetUid::deterministic("falx.test", "/mat/custom_def"),
+        Arc::new(def_mat),
+    );
+    let mut fwd_mat = ResolvedMaterialV2::default_standard_lit();
+    fwd_mat.shader_uid = custom_fwd_uid;
+    let fwd_h = pass.assets.upsert_material(
+        AssetUid::deterministic("falx.test", "/mat/custom_fwd"),
+        Arc::new(fwd_mat),
+    );
 
     mutate_objects(&mut pass, |objs| {
         let mut o_def = objs[0].clone();

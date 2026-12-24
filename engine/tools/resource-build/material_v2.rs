@@ -2,12 +2,12 @@
 //! graph with cycle detection & `lock_static_switches` enforcement, reverse parent->child dirty
 //! invalidation, ghost-texture cleanup, glTF->2.0 conversion, and lossless 1.0->2.0 migration.
 
+use crate::legacy_v1_toml::{LEGACY_IDENTITY_UV, LegacyMaterialV1Data, MaterialToml};
 use crate::meta::TextureType;
-use crate::project::MaterialToml;
 use crate::store::WorkspaceStore;
 use falx_runtime::{
     fileloader::{
-        cooked::{AlphaMode, MaterialAsset},
+        cooked::AlphaMode,
         material_v2::{
             MATERIAL_V2_VERSION, MaterialAssetV2, MaterialBlendMode, MaterialCullMode,
             MaterialRenderState, MaterialRenderStateOverrides, MaterialSamplerDesc, ParamValue,
@@ -129,6 +129,31 @@ impl MaterialTomlV2 {
             textures: asset.texture_overrides.clone(),
             samplers: asset.sampler_overrides.clone(),
             keywords: asset.keyword_overrides.clone(),
+        }
+    }
+
+    /// Converts a fully resolved Material 2.0 asset (`FLXMAT02`) into a standalone authoring document.
+    pub fn from_resolved(uid: AssetUid, resolved: &ResolvedMaterialV2) -> Self {
+        let default_rs = MaterialRenderState::default();
+        let rs = resolved.render_state;
+        let render_state = MaterialRenderStateOverrides {
+            blend: (rs.blend != default_rs.blend).then_some(rs.blend),
+            cull: (rs.cull != default_rs.cull).then_some(rs.cull),
+            depth_write: (rs.depth_write != default_rs.depth_write).then_some(rs.depth_write),
+            depth_test: (rs.depth_test != default_rs.depth_test).then_some(rs.depth_test),
+            queue_offset: (rs.queue_offset != default_rs.queue_offset).then_some(rs.queue_offset),
+        };
+        Self {
+            schema_version: MATERIAL_TOML_SCHEMA_V2,
+            uid,
+            shader: Some(resolved.shader_uid),
+            parent: None,
+            lock_static_switches: false,
+            render_state,
+            params: resolved.params.clone(),
+            textures: resolved.textures.clone(),
+            samplers: resolved.samplers.clone(),
+            keywords: resolved.keywords.clone(),
         }
     }
 
@@ -371,37 +396,11 @@ fn alpha_mode_to_blend(mode: AlphaMode) -> MaterialBlendMode {
 /// Losslessly converts a 1.0 `MaterialToml` into a 2.0 `MaterialTomlV2` targeting
 /// `StandardLit` (or `Unlit` when `pbr.unlit == true`, or preserving a custom shader UID).
 pub fn convert_v1_material_toml_to_v2(v1: &MaterialToml) -> MaterialTomlV2 {
-    let cooked = MaterialAsset {
-        pbr: v1.pbr.clone(),
-        shader: v1.shader,
-        base_color: v1.base_color,
-        emissive_factor: v1.emissive_factor,
-        metallic: v1.metallic,
-        roughness: v1.roughness,
-        normal_scale: v1.normal_scale,
-        occlusion_strength: v1.occlusion_strength,
-        alpha_mode: v1.alpha_mode,
-        alpha_cutoff: v1.alpha_cutoff,
-        double_sided: v1.double_sided,
-        uv_transform: v1.uv_transform,
-        sheen: v1.sheen,
-        translucency: v1.translucency,
-        clearcoat: v1.clearcoat,
-        coat_roughness: v1.coat_roughness,
-        emissive_animation: v1.emissive_animation,
-        detail: v1.detail,
-        transmission: v1.transmission,
-        base_color_texture: v1.base_color_texture,
-        normal_texture: v1.normal_texture,
-        metallic_roughness_texture: v1.metallic_roughness_texture,
-        occlusion_texture: v1.occlusion_texture,
-        emissive_texture: v1.emissive_texture,
-    };
-    MaterialTomlV2::from_asset(v1.uid, &convert_v1_material_asset_to_v2(&cooked))
+    MaterialTomlV2::from_asset(v1.uid, &convert_v1_material_data_to_v2(&v1.to_legacy_data()))
 }
 
-/// Converts a 1.0 `MaterialAsset` (including glTF imported materials) into a 2.0 `MaterialAssetV2`.
-pub fn convert_v1_material_asset_to_v2(v1: &MaterialAsset) -> MaterialAssetV2 {
+/// Converts 1.0 intermediate material data (from `.material.toml` v1 or glTF import) into `MaterialAssetV2`.
+pub fn convert_v1_material_data_to_v2(v1: &LegacyMaterialV1Data) -> MaterialAssetV2 {
     let pbr = v1.pbr.as_deref();
     let is_unlit = pbr.is_some_and(|p| p.unlit) && v1.shader == builtin_uids::lit_shader();
     let target_shader = if is_unlit {
@@ -429,7 +428,7 @@ pub fn convert_v1_material_asset_to_v2(v1: &MaterialAsset) -> MaterialAssetV2 {
     if v1.base_color != [1.0, 1.0, 1.0, 1.0] {
         params.insert("base_color".into(), ParamValue::Vec4(v1.base_color));
     }
-    if v1.uv_transform != MaterialAsset::IDENTITY_UV {
+    if v1.uv_transform != LEGACY_IDENTITY_UV {
         params.insert("uv_transform".into(), ParamValue::Vec4(v1.uv_transform));
     }
     if (v1.alpha_cutoff - 0.5).abs() > 1e-6 {
@@ -652,6 +651,91 @@ pub fn convert_v1_material_asset_to_v2(v1: &MaterialAsset) -> MaterialAssetV2 {
                 ]),
             );
         }
+        // Preserve extended glTF texture slots & custom sampler / UV settings losslessly.
+        let mut samplers = BTreeMap::new();
+        for (&slot, info) in &p.maps {
+            use crate::legacy_v1_toml::LegacyMapSlot as S;
+            let slot_name = match slot {
+                S::Base => "base_color_map",
+                S::Normal => "normal_map",
+                S::MetalRough => "metallic_roughness_map",
+                S::Occlusion => "occlusion_map",
+                S::Emissive => "emissive_map",
+                S::Coat => "coat_map",
+                S::CoatRoughness => "coat_roughness_map",
+                S::CoatNormal => "coat_normal_map",
+                S::Specular => "specular_map",
+                S::SpecularColor => "specular_color_map",
+                S::SheenColor => "sheen_color_map",
+                S::SheenRoughness => "sheen_roughness_map",
+                S::Transmission => "transmission_map",
+                S::Thickness => "thickness_map",
+                S::Iridescence => "iridescence_map",
+                S::IridescenceThickness => "iridescence_thickness_map",
+                S::Anisotropy => "anisotropy_map",
+                S::Retroreflection => "retroreflection_map",
+            };
+            if let Some(tex) = info.texture
+                && !textures.contains_key(slot_name)
+            {
+                textures.insert(slot_name.into(), Some(tex));
+            }
+            if slot == S::Base
+                && !params.contains_key("uv_transform")
+                && (info.scale != [1.0, 1.0] || info.offset != [0.0, 0.0])
+            {
+                params.insert(
+                    "uv_transform".into(),
+                    ParamValue::Vec4([info.scale[0], info.scale[1], info.offset[0], info.offset[1]]),
+                );
+            }
+            if info.wrap != [10497, 10497] || info.mag_filter != 9729 || info.min_filter != 9987 {
+                use falx_runtime::fileloader::cooked::{FilterMode, WrapMode};
+                let wrap = |w: u32| match w {
+                    33071 => WrapMode::ClampToEdge,
+                    33648 => WrapMode::MirrorRepeat,
+                    _ => WrapMode::Repeat,
+                };
+                let mag = if info.mag_filter == 9728 {
+                    FilterMode::Nearest
+                } else {
+                    FilterMode::Linear
+                };
+                let min = if matches!(info.min_filter, 9728 | 9984 | 9986) {
+                    FilterMode::Nearest
+                } else {
+                    FilterMode::Linear
+                };
+                let mip = if matches!(info.min_filter, 9984 | 9985) {
+                    FilterMode::Nearest
+                } else {
+                    FilterMode::Linear
+                };
+                samplers.insert(
+                    format!("{slot_name}_sampler"),
+                    MaterialSamplerDesc {
+                        wrap_u: wrap(info.wrap[0]),
+                        wrap_v: wrap(info.wrap[1]),
+                        wrap_w: WrapMode::ClampToEdge,
+                        min_filter: min,
+                        mag_filter: mag,
+                        mip_filter: mip,
+                        anisotropy: 1,
+                    },
+                );
+            }
+        }
+        return MaterialAssetV2 {
+            format_version: MATERIAL_V2_VERSION,
+            shader: Some(target_shader),
+            parent: None,
+            lock_static_switches: false,
+            render_state_overrides: render_state,
+            keyword_overrides: keywords,
+            param_overrides: params,
+            texture_overrides: textures,
+            sampler_overrides: samplers,
+        };
     }
 
     MaterialAssetV2 {
@@ -670,10 +754,8 @@ pub fn convert_v1_material_asset_to_v2(v1: &MaterialAsset) -> MaterialAssetV2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use falx_runtime::fileloader::{
-        cooked::{DetailLayer, EmissiveAnimation, Transmission},
-        pbr::PbrFeatures,
-    };
+    use crate::legacy_v1_toml::{LegacyDetailLayer, LegacyEmissiveAnimation, LegacyPbrFeatures};
+    use falx_runtime::fileloader::cooked::Transmission;
 
     #[test]
     fn three_level_inheritance_reverse_invalidation_cycle_and_switch_locks() {
@@ -834,12 +916,12 @@ mod tests {
             translucency: 0.4,
             clearcoat: 0.9,
             coat_roughness: 0.08,
-            emissive_animation: Some(EmissiveAnimation {
+            emissive_animation: Some(LegacyEmissiveAnimation {
                 columns: 4,
                 rows: 4,
                 fps: 12.0,
             }),
-            detail: Some(DetailLayer {
+            detail: Some(LegacyDetailLayer {
                 texture: tex_detail,
                 tiling: 8.0,
                 albedo: 0.2,
@@ -859,7 +941,7 @@ mod tests {
             metallic_roughness_texture: Some(tex_orm),
             occlusion_texture: Some(tex_orm), // packed ORM!
             emissive_texture: None,
-            pbr: Some(Box::new(PbrFeatures {
+            pbr: Some(Box::new(LegacyPbrFeatures {
                 anisotropy: 0.5,
                 iridescence: 0.6,
                 ..Default::default()

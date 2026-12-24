@@ -8,7 +8,7 @@ use crate::{
 use falx_editor::asset_stream::EditorStream;
 use falx_runtime::{
     application::browser as rt,
-    fileloader::{cooked::decompress_fcook_if_zstd, shader::ShaderLibrary, uid::AssetUid},
+    fileloader::{cooked::decompress_fcook_if_zstd, shader_v2::ShaderLibraryV2, uid::AssetUid},
     foundation::tasks::{IoTaskPool, Task, block_on},
 };
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ enum Work {
 }
 enum Completion {
     Asset(Key, u32, Reply),
-    Library(u64, Result<ShaderLibrary, String>),
+    Library(u64, Result<ShaderLibraryV2, String>),
     Open(u64, Result<Value, String>, bool),
 }
 

@@ -1,9 +1,10 @@
-use super::shader::ShaderLibrary;
+pub use super::material_v2::{MATERIAL_V2_MAGIC, ResolvedMaterialV2};
+pub use super::shader_v2::{SHADER_LIB_V2_MAGIC, ShaderLibraryV2};
 pub use super::ui_asset::{
-    BootManifest, FONT_MAGIC, FontAsset, BEHAVIOR_MAGIC, BehaviorAsset, UI_LAYOUT_MAGIC, UiAlignItems,
-    UiBorderDef, UiDisplay, UiFlexDirection, UiFlexWrap, UiImageDef, UiImageScaleMode,
-    UiJustifyContent, UiLayoutAsset, UiNodeDef, UiOutlineDef, UiOverflowAxis, UiPositionType,
-    UiRectDef, UiStyleDef, UiTextAlign, UiTextDef, UiVal, UiWidgetDef,
+    BEHAVIOR_MAGIC, BehaviorAsset, BootManifest, FONT_MAGIC, FontAsset, UI_LAYOUT_MAGIC,
+    UiAlignItems, UiBorderDef, UiDisplay, UiFlexDirection, UiFlexWrap, UiImageDef,
+    UiImageScaleMode, UiJustifyContent, UiLayoutAsset, UiNodeDef, UiOutlineDef, UiOverflowAxis,
+    UiPositionType, UiRectDef, UiStyleDef, UiTextAlign, UiTextDef, UiVal, UiWidgetDef,
 };
 use super::uid::{AssetUid, ResourceKind};
 use crate::foundation::{
@@ -18,18 +19,11 @@ use std::collections::BTreeSet;
 pub const MESH_MAGIC: &[u8; 8] = b"FLXMSH01";
 pub const TEXTURE_MAGIC: &[u8; 8] = b"FLXTEX01";
 pub const IBL_MAGIC: &[u8; 8] = b"FLXIBL01";
-pub const MATERIAL_MAGIC: &[u8; 8] = b"FLXMAT01";
 pub const ANIMATION_MAGIC: &[u8; 8] = b"FLXANM01";
 pub const SCENE_V3_MAGIC: &[u8; 8] = b"FLXSCN03";
 const ECS_SCENE_VERSION: u32 = 8;
 pub const DEFAULT_RENDER_LAYER_MASK: u32 = 1;
 const MESH_LIGHTMAP_VERSION: u32 = 2;
-const MATERIAL_SURFACE_VERSION: u32 = 2;
-const MATERIAL_LAYER_VERSION: u32 = 3;
-const MATERIAL_DETAIL_VERSION: u32 = 4;
-const MATERIAL_TRANSMISSION_VERSION: u32 = 5;
-const MATERIAL_LENS_VERSION: u32 = 6;
-const MATERIAL_PBR_VERSION: u32 = 7;
 const MESH_RIG_VERSION: u32 = 4;
 const MESH_COLOR_VERSION: u32 = 3;
 pub const COOKED_FORMAT_VERSION: u32 = 1;
@@ -865,57 +859,6 @@ pub enum AlphaMode {
     Additive = 3,
 }
 
-impl AlphaMode {
-    fn from_u8(v: u8) -> Result<Self> {
-        match v {
-            0 => Ok(Self::Opaque),
-            1 => Ok(Self::Mask),
-            2 => Ok(Self::Blend),
-            3 => Ok(Self::Additive),
-            _ => Err(Error("invalid alpha mode".into())),
-        }
-    }
-}
-
-/// Row-major atlas of equally sized emission frames. The shader blends
-/// consecutive cells in linear light and wraps the final cell to the first.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EmissiveAnimation {
-    pub columns: u32,
-    pub rows: u32,
-    pub fps: f32,
-}
-
-/// Tiled high-frequency layer. The linear texture stores signed slopes in
-/// RG and signed surface contrast in B, all with 128 as the neutral value.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DetailLayer {
-    pub texture: AssetUid,
-    pub tiling: f32,
-    pub albedo: f32,
-    pub normal: f32,
-    pub roughness: f32,
-}
-
-impl DetailLayer {
-    pub fn parameters(self) -> [f32; 4] {
-        [self.tiling, self.albedo, self.normal, self.roughness]
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        ensure(
-            !self.texture.is_nil()
-                && (0.001..=1024.).contains(&self.tiling)
-                && (0.0..=2.0).contains(&self.albedo)
-                && (0.0..=4.0).contains(&self.normal)
-                && (-1.0..=1.0).contains(&self.roughness),
-            "invalid material detail layer",
-        )
-    }
-}
-
 /// Dielectric sheet or symmetric biconvex lens. Distances are in world metres. Base colour
 /// is the transmitted fraction of white light at the attenuation distance.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -942,396 +885,6 @@ impl Transmission {
             self.thickness,
             self.attenuation_distance,
         ]
-    }
-
-    fn validate(self, mode: AlphaMode) -> Result<()> {
-        ensure(
-            mode == AlphaMode::Blend
-                && (0.0..=1.0).contains(&self.amount)
-                && (1.0..=3.0).contains(&self.ior)
-                && (0.0..=100.).contains(&self.thickness)
-                && (0.0001..=10000.).contains(&self.attenuation_distance)
-                && (0.0..=1000.).contains(&self.lens_radius)
-                && (0.0..=0.2).contains(&self.dispersion)
-                && (self.lens_radius == 0.
-                    || (self.thickness > 0. && self.thickness <= 2. * self.lens_radius)),
-            "transmission requires alpha blending, a valid refractive index and distances in metres",
-        )
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct MaterialAsset {
-    pub pbr: Option<Box<super::pbr::PbrFeatures>>,
-    pub shader: AssetUid,
-    pub base_color: [f32; 4],
-    pub emissive_factor: [f32; 3],
-    pub metallic: f32,
-    pub roughness: f32,
-    pub normal_scale: f32,
-    pub occlusion_strength: f32,
-    pub alpha_mode: AlphaMode,
-    pub alpha_cutoff: f32,
-    pub double_sided: bool,
-    /// Scale then translate UV0, shared by all maps including cutouts.
-    pub uv_transform: [f32; 4],
-    /// Grazing reflection of fibrous surfaces.
-    pub sheen: f32,
-    /// Diffuse backlighting through thin surfaces such as leaves.
-    pub translucency: f32,
-    pub clearcoat: f32,
-    pub coat_roughness: f32,
-    pub emissive_animation: Option<EmissiveAnimation>,
-    pub detail: Option<DetailLayer>,
-    pub transmission: Option<Transmission>,
-    pub base_color_texture: Option<AssetUid>,
-    pub normal_texture: Option<AssetUid>,
-    pub metallic_roughness_texture: Option<AssetUid>,
-    pub occlusion_texture: Option<AssetUid>,
-    pub emissive_texture: Option<AssetUid>,
-}
-
-impl MaterialAsset {
-    pub const IDENTITY_UV: [f32; 4] = [1., 1., 0., 0.];
-
-    pub fn default_pbr() -> Self {
-        Self {
-            pbr: None,
-            shader: super::uid::builtin_uids::lit_shader(),
-            base_color: [1.0, 1.0, 1.0, 1.0],
-            emissive_factor: [0.0, 0.0, 0.0],
-            metallic: 0.0,
-            roughness: 0.5,
-            normal_scale: 1.0,
-            occlusion_strength: 1.0,
-            alpha_mode: AlphaMode::Opaque,
-            alpha_cutoff: 0.5,
-            double_sided: false,
-            uv_transform: Self::IDENTITY_UV,
-            sheen: 0.,
-            translucency: 0.,
-            clearcoat: 0.,
-            coat_roughness: 0.22,
-            emissive_animation: None,
-            detail: None,
-            transmission: None,
-            base_color_texture: None,
-            normal_texture: None,
-            metallic_roughness_texture: None,
-            occlusion_texture: None,
-            emissive_texture: None,
-        }
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        ensure(!self.shader.is_nil(), "material shader uid is nil")?;
-        if let Some(layer) = self.detail {
-            layer.validate()?;
-        }
-        if let Some(layer) = self.transmission {
-            layer.validate(self.alpha_mode)?;
-        }
-        if let Some(p) = &self.pbr {
-            p.validate()?;
-        }
-        if let Some(a) = self.emissive_animation {
-            ensure(
-                (1..=256).contains(&a.columns)
-                    && (1..=256).contains(&a.rows)
-                    && (0.0..=240.0).contains(&a.fps),
-                "invalid emissive atlas",
-            )?;
-        }
-        ensure(
-            self.uv_transform
-                .into_iter()
-                .all(|x| x.is_finite() && x.abs() <= 65536.),
-            "invalid UV transform",
-        )?;
-        ensure(
-            self.base_color
-                .into_iter()
-                .chain([
-                    self.metallic,
-                    self.roughness,
-                    self.occlusion_strength,
-                    self.sheen,
-                    self.translucency,
-                    self.clearcoat,
-                    self.coat_roughness,
-                ])
-                .all(|v| v.is_finite() && (0.0..=1.0).contains(&v)),
-            "material scalar/color parameter out of [0, 1]",
-        )?;
-        ensure(
-            self.emissive_factor
-                .into_iter()
-                .chain([self.alpha_cutoff])
-                .all(|v| v.is_finite() && v >= 0.0)
-                && self.normal_scale.is_finite(),
-            "expected non-negative emissive and alpha cutoff and finite normal scale",
-        )
-    }
-
-    pub fn dependencies(&self) -> Vec<AssetUid> {
-        let mut deps = BTreeSet::new();
-        for uid in [
-            self.base_color_texture,
-            self.normal_texture,
-            self.metallic_roughness_texture,
-            self.occlusion_texture,
-            self.emissive_texture,
-            self.detail.map(|d| d.texture),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if !uid.is_nil() {
-                deps.insert(uid);
-            }
-        }
-        if let Some(p) = &self.pbr {
-            deps.extend(p.maps.values().filter_map(|m| m.texture));
-        }
-        deps.into_iter().collect()
-    }
-
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        self.validate()?;
-        let mut w = Writer::default();
-        w.bytes(MATERIAL_MAGIC);
-        let pbr = self.pbr.is_some();
-        let layered = pbr
-            || self.transmission.is_some()
-            || self.detail.is_some()
-            || self.clearcoat != 0.
-            || self.coat_roughness != 0.22
-            || self.emissive_animation.is_some();
-        let extended = layered
-            || self.uv_transform != Self::IDENTITY_UV
-            || self.sheen != 0.
-            || self.translucency != 0.
-            || matches!(self.alpha_mode, AlphaMode::Blend | AlphaMode::Additive);
-        let optical = self
-            .transmission
-            .is_some_and(|t| t.lens_radius > 0. || t.dispersion > 0.);
-        w.u32(if pbr {
-            MATERIAL_PBR_VERSION
-        } else if optical {
-            MATERIAL_LENS_VERSION
-        } else if self.transmission.is_some() {
-            MATERIAL_TRANSMISSION_VERSION
-        } else if self.detail.is_some() {
-            MATERIAL_DETAIL_VERSION
-        } else if layered {
-            MATERIAL_LAYER_VERSION
-        } else if extended {
-            MATERIAL_SURFACE_VERSION
-        } else {
-            COOKED_FORMAT_VERSION
-        });
-        w.bytes(self.shader.as_bytes());
-        for f in self
-            .base_color
-            .into_iter()
-            .chain(self.emissive_factor)
-            .chain([
-                self.metallic,
-                self.roughness,
-                self.normal_scale,
-                self.occlusion_strength,
-                self.alpha_cutoff,
-            ])
-        {
-            w.f32(f);
-        }
-        w.u8(self.alpha_mode as u8);
-        w.bool(self.double_sided);
-        for slot in [
-            self.base_color_texture,
-            self.normal_texture,
-            self.metallic_roughness_texture,
-            self.occlusion_texture,
-            self.emissive_texture,
-        ] {
-            write_opt_uid(&mut w, slot);
-        }
-        if extended {
-            for x in self
-                .uv_transform
-                .into_iter()
-                .chain([self.sheen, self.translucency])
-            {
-                w.f32(x);
-            }
-        }
-        if layered {
-            w.f32(self.clearcoat);
-            w.f32(self.coat_roughness);
-            w.bool(self.emissive_animation.is_some());
-            if let Some(a) = self.emissive_animation {
-                w.u32(a.columns);
-                w.u32(a.rows);
-                w.f32(a.fps);
-            }
-        }
-        if pbr {
-            w.bool(self.transmission.is_some());
-        }
-        if let Some(t) = self.transmission {
-            for p in t.parameters() {
-                w.f32(p);
-            }
-            if pbr || optical {
-                w.f32(t.lens_radius);
-                w.f32(t.dispersion);
-            }
-        }
-        if pbr || self.transmission.is_some() {
-            w.bool(self.detail.is_some());
-        }
-        if let Some(d) = self.detail {
-            w.bytes(d.texture.as_bytes());
-            for p in d.parameters() {
-                w.f32(p);
-            }
-        }
-        if let Some(p) = &self.pbr {
-            w.string(&serde_json::to_string(p).map_err(|e| Error(e.to_string()))?);
-        }
-        Ok(w.0)
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(bytes);
-        ensure(r.bytes(8)? == MATERIAL_MAGIC, "invalid material signature")?;
-        let version = r.u32()?;
-        ensure(
-            matches!(
-                version,
-                COOKED_FORMAT_VERSION
-                    | MATERIAL_SURFACE_VERSION
-                    | MATERIAL_LAYER_VERSION
-                    | MATERIAL_DETAIL_VERSION
-                    | MATERIAL_TRANSMISSION_VERSION
-                    | MATERIAL_LENS_VERSION
-                    | MATERIAL_PBR_VERSION
-            ),
-            "unsupported material version",
-        )?;
-        let shader = AssetUid::from_bytes(r.fixed::<16>()?);
-        let base_color = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
-        let emissive_factor = [r.f32()?, r.f32()?, r.f32()?];
-        let metallic = r.f32()?;
-        let roughness = r.f32()?;
-        let normal_scale = r.f32()?;
-        let occlusion_strength = r.f32()?;
-        let alpha_cutoff = r.f32()?;
-        let alpha_mode = AlphaMode::from_u8(r.u8()?)?;
-        let double_sided = r.bool()?;
-        let base_color_texture = read_opt_uid(&mut r)?;
-        let normal_texture = read_opt_uid(&mut r)?;
-        let metallic_roughness_texture = read_opt_uid(&mut r)?;
-        let occlusion_texture = read_opt_uid(&mut r)?;
-        let emissive_texture = read_opt_uid(&mut r)?;
-        let (uv_transform, sheen, translucency) = if version >= MATERIAL_SURFACE_VERSION {
-            ([r.f32()?, r.f32()?, r.f32()?, r.f32()?], r.f32()?, r.f32()?)
-        } else {
-            ensure(
-                matches!(alpha_mode, AlphaMode::Opaque | AlphaMode::Mask),
-                "invalid legacy alpha mode",
-            )?;
-            (Self::IDENTITY_UV, 0., 0.)
-        };
-        let (clearcoat, coat_roughness, emissive_animation) = if version >= MATERIAL_LAYER_VERSION {
-            (
-                r.f32()?,
-                r.f32()?,
-                if r.bool()? {
-                    Some(EmissiveAnimation {
-                        columns: r.u32()?,
-                        rows: r.u32()?,
-                        fps: r.f32()?,
-                    })
-                } else {
-                    None
-                },
-            )
-        } else {
-            (0., 0.22, None)
-        };
-        let pbr_version = version == MATERIAL_PBR_VERSION;
-        let transmission =
-            if version >= MATERIAL_TRANSMISSION_VERSION && (!pbr_version || r.bool()?) {
-                Some(Transmission {
-                    amount: r.f32()?,
-                    ior: r.f32()?,
-                    thickness: r.f32()?,
-                    attenuation_distance: r.f32()?,
-                    lens_radius: if version >= MATERIAL_LENS_VERSION {
-                        r.f32()?
-                    } else {
-                        0.
-                    },
-                    dispersion: if version >= MATERIAL_LENS_VERSION {
-                        r.f32()?
-                    } else {
-                        0.
-                    },
-                })
-            } else {
-                None
-            };
-        let detail = if version == MATERIAL_DETAIL_VERSION
-            || ((pbr_version || transmission.is_some()) && r.bool()?)
-        {
-            Some(DetailLayer {
-                texture: AssetUid::from_bytes(r.fixed::<16>()?),
-                tiling: r.f32()?,
-                albedo: r.f32()?,
-                normal: r.f32()?,
-                roughness: r.f32()?,
-            })
-        } else {
-            None
-        };
-        let pbr = if pbr_version {
-            Some(
-                serde_json::from_str(&r.string(65536)?)
-                    .map_err(|e| Error(format!("invalid PBR data: {e}")))?,
-            )
-        } else {
-            None
-        };
-        r.done()?;
-        let mat = Self {
-            pbr,
-            shader,
-            base_color,
-            emissive_factor,
-            metallic,
-            roughness,
-            normal_scale,
-            occlusion_strength,
-            alpha_mode,
-            alpha_cutoff,
-            double_sided,
-            uv_transform,
-            sheen,
-            translucency,
-            clearcoat,
-            coat_roughness,
-            emissive_animation,
-            detail,
-            transmission,
-            base_color_texture,
-            normal_texture,
-            metallic_roughness_texture,
-            occlusion_texture,
-            emissive_texture,
-        };
-        mat.validate()?;
-        Ok(mat)
     }
 }
 
@@ -1871,8 +1424,8 @@ pub enum CookedAsset {
     Mesh(MeshAsset),
     Texture(TextureAsset),
     Ibl(IblAsset),
-    Material(MaterialAsset),
-    ShaderLibrary(ShaderLibrary),
+    Material(ResolvedMaterialV2),
+    ShaderLibrary(ShaderLibraryV2),
     AnimationClip(AnimationClipAsset),
     UiLayout(UiLayoutAsset),
     Behavior(BehaviorAsset),
@@ -1933,8 +1486,8 @@ impl CookedAsset {
             ResourceKind::Mesh => Self::Mesh(MeshAsset::decode(bytes)?),
             ResourceKind::Texture => Self::Texture(TextureAsset::decode(bytes)?),
             ResourceKind::Ibl => Self::Ibl(IblAsset::decode(bytes)?),
-            ResourceKind::Material => Self::Material(MaterialAsset::decode(bytes)?),
-            ResourceKind::ShaderLibrary => Self::ShaderLibrary(ShaderLibrary::decode(bytes)?),
+            ResourceKind::Material => Self::Material(ResolvedMaterialV2::decode(bytes)?),
+            ResourceKind::ShaderLibrary => Self::ShaderLibrary(ShaderLibraryV2::decode(bytes)?),
             ResourceKind::AnimationClip => Self::AnimationClip(AnimationClipAsset::decode(bytes)?),
             ResourceKind::UiLayout => Self::UiLayout(UiLayoutAsset::decode(bytes)?),
             ResourceKind::Behavior => Self::Behavior(BehaviorAsset::decode(bytes)?),
@@ -1955,16 +1508,14 @@ impl CookedAsset {
                 b if b == MESH_MAGIC => return Ok(ResourceKind::Mesh),
                 b if b == TEXTURE_MAGIC => return Ok(ResourceKind::Texture),
                 b if b == IBL_MAGIC => return Ok(ResourceKind::Ibl),
-                b if b == MATERIAL_MAGIC => return Ok(ResourceKind::Material),
+                b if b == MATERIAL_V2_MAGIC => return Ok(ResourceKind::Material),
+                b if b == SHADER_LIB_V2_MAGIC => return Ok(ResourceKind::ShaderLibrary),
                 b if b == ANIMATION_MAGIC => return Ok(ResourceKind::AnimationClip),
                 b if b == UI_LAYOUT_MAGIC => return Ok(ResourceKind::UiLayout),
                 b if b == BEHAVIOR_MAGIC => return Ok(ResourceKind::Behavior),
                 b if b == FONT_MAGIC => return Ok(ResourceKind::Font),
                 _ => {}
             }
-        }
-        if bytes.first() == Some(&b'[') {
-            return Ok(ResourceKind::ShaderLibrary);
         }
         Err(Error("unrecognized cooked asset magic header".into()))
     }
@@ -1978,31 +1529,15 @@ impl CookedAsset {
     }
 }
 
-fn write_opt_uid(w: &mut Writer, uid: Option<AssetUid>) {
-    w.bool(uid.is_some());
-    if let Some(u) = uid {
-        w.bytes(u.as_bytes());
-    }
-}
-
-fn read_opt_uid(r: &mut Reader<'_>) -> Result<Option<AssetUid>> {
-    if r.bool()? {
-        Ok(Some(AssetUid::from_bytes(r.fixed::<16>()?)))
-    } else {
-        Ok(None)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fileloader::uid::builtin_uids;
 
     #[test]
     fn decode_auto_identifies_all_cooked_kinds_from_magic_headers() {
         let samples = [
             CookedAsset::Scene(SceneAsset::default()),
-            CookedAsset::Material(MaterialAsset::default_pbr()),
+            CookedAsset::Material(ResolvedMaterialV2::default_standard_lit()),
             CookedAsset::Mesh(crate::scene::assets::fallback_cube_mesh()),
             CookedAsset::Texture(TextureAsset {
                 width: 1,
@@ -2023,7 +1558,7 @@ mod tests {
                 looping: true,
                 tracks: vec![],
             }),
-            CookedAsset::ShaderLibrary(ShaderLibrary::default()),
+            CookedAsset::ShaderLibrary(ShaderLibraryV2::default()),
             CookedAsset::UiLayout(UiLayoutAsset {
                 name: "Hud".into(),
                 default_font: None,
@@ -2121,70 +1656,16 @@ mod tests {
     }
 
     #[test]
-    fn surface_layers_use_the_earliest_compatible_material_format() {
-        let roundtrip = |mat: &MaterialAsset, version: u32| {
-            let bytes = mat.encode().unwrap();
-            assert_eq!(&bytes[8..12], &version.to_le_bytes());
-            assert_eq!(MaterialAsset::decode(&bytes).unwrap(), *mat);
-            assert!(MaterialAsset::decode(&bytes[..bytes.len() - 1]).is_err());
-        };
-        let mut mat = MaterialAsset::default_pbr();
-        roundtrip(&mat, COOKED_FORMAT_VERSION);
-        mat.uv_transform = [4., 1., 0., 0.25];
-        mat.sheen = 0.33;
-        mat.translucency = 0.41;
-        mat.alpha_mode = AlphaMode::Blend;
-        roundtrip(&mat, MATERIAL_SURFACE_VERSION);
-        mat.alpha_mode = AlphaMode::Additive;
-        mat.clearcoat = 0.3;
-        mat.coat_roughness = 0.16;
-        mat.emissive_animation = Some(EmissiveAnimation {
-            columns: 8,
-            rows: 8,
-            fps: 24.,
-        });
-        roundtrip(&mat, MATERIAL_LAYER_VERSION);
-        let texture = AssetUid::deterministic("test", "detail");
-        mat.detail = Some(DetailLayer {
-            texture,
-            tiling: 6.,
-            albedo: 0.29,
-            normal: 0.35,
-            roughness: -0.1,
-        });
-        assert_eq!(mat.dependencies(), vec![texture]);
-        mat.normal_texture = Some(texture);
-        assert_eq!(mat.dependencies(), vec![texture]);
-        roundtrip(&mat, MATERIAL_DETAIL_VERSION);
-        mat.transmission = Some(Transmission {
-            amount: 0.88,
-            ior: 1.52,
-            thickness: 0.03,
-            attenuation_distance: 0.1,
-            lens_radius: 0.,
-            dispersion: 0.,
-        });
-        assert!(mat.encode().is_err());
-        mat.alpha_mode = AlphaMode::Blend;
-        roundtrip(&mat, MATERIAL_TRANSMISSION_VERSION);
-        mat.detail.as_mut().unwrap().tiling = f32::NAN;
-        assert!(mat.encode().is_err());
-        mat.detail = None;
-        roundtrip(&mat, MATERIAL_TRANSMISSION_VERSION);
-        mat.transmission.as_mut().unwrap().lens_radius = 0.28;
-        mat.transmission.as_mut().unwrap().dispersion = 0.008;
-        roundtrip(&mat, MATERIAL_LENS_VERSION);
-        mat.transmission.as_mut().unwrap().lens_radius = 0.01;
-        assert!(mat.encode().is_err());
-        mat.transmission.as_mut().unwrap().lens_radius = 0.;
-        mat.transmission.as_mut().unwrap().dispersion = f32::NAN;
-        assert!(mat.encode().is_err());
-        mat.transmission.as_mut().unwrap().dispersion = 0.;
-        mat.transmission.as_mut().unwrap().attenuation_distance = 0.;
-        assert!(mat.encode().is_err());
-        mat.transmission = None;
-        mat.emissive_animation.as_mut().unwrap().columns = 0;
-        assert!(mat.encode().is_err());
+    fn material_v2_cooked_roundtrip_and_rejects_v1_magic() {
+        let tex = AssetUid::deterministic("test", "albedo");
+        let mut mat = ResolvedMaterialV2::default_standard_lit();
+        mat.textures.insert("base_color_map".into(), Some(tex));
+        let bytes = mat.encode().unwrap();
+        assert_eq!(&bytes[..8], MATERIAL_V2_MAGIC);
+        assert_eq!(ResolvedMaterialV2::decode(&bytes).unwrap(), mat);
+        assert_eq!(mat.dependencies(), vec![tex]);
+        assert!(ResolvedMaterialV2::decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(CookedAsset::decode_auto(b"FLXMAT01\x01\0\0\0").is_err());
     }
 
     #[test]
@@ -2395,12 +1876,12 @@ mod tests {
         };
         assert_eq!(IblAsset::decode(&ibl.encode().unwrap()).unwrap(), ibl);
 
-        let mat = MaterialAsset {
-            shader: builtin_uids::lit_shader(),
-            base_color_texture: Some(tex_uid),
-            ..MaterialAsset::default_pbr()
-        };
-        assert_eq!(MaterialAsset::decode(&mat.encode().unwrap()).unwrap(), mat);
+        let mut mat = ResolvedMaterialV2::default_standard_lit();
+        mat.textures.insert("base_color_map".into(), Some(tex_uid));
+        assert_eq!(
+            ResolvedMaterialV2::decode(&mat.encode().unwrap()).unwrap(),
+            mat
+        );
         assert_eq!(mat.dependencies(), vec![tex_uid]);
 
         let anim = AnimationClipAsset {

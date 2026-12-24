@@ -118,6 +118,7 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
             builtin_uids::plane_mesh(),
             builtin_uids::sphere_mesh(),
             builtin_uids::default_material(),
+            builtin_uids::default_unlit_material(),
             builtin_uids::lit_shader(),
             builtin_uids::shadow_shader(),
             builtin_uids::skybox_shader(),
@@ -340,7 +341,9 @@ fn is_builtin_uid(uid: AssetUid) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fileloader::cooked::{MaterialAsset, MeshRendererData, RenderBundle, SceneAsset};
+    use crate::fileloader::cooked::{
+        MeshRendererData, RenderBundle, ResolvedMaterialV2, SceneAsset,
+    };
 
     #[test]
     fn preview_promotes_existing_work_and_invalidation_releases_its_slot() {
@@ -400,10 +403,9 @@ mod tests {
         assert_eq!(batch1, vec![(1, mat_uid)]);
         assert!(streamer.next_batch().is_empty(), "respects max_in_flight=1");
 
-        let mat = CookedAsset::Material(MaterialAsset {
-            base_color_texture: Some(tex_uid),
-            ..MaterialAsset::default_pbr()
-        });
+        let mut resolved_mat = ResolvedMaterialV2::default_standard_lit();
+        resolved_mat.textures.insert("albedo_map".into(), Some(tex_uid));
+        let mat = CookedAsset::Material(resolved_mat);
         assert!(streamer.complete(1, mat_uid, &mat));
         assert_eq!(streamer.state(tex_uid), &AssetLoadState::Queued(LoadPriority::Low));
 

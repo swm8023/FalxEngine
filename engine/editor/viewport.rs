@@ -103,7 +103,10 @@ impl Viewport<'_> {
                     .map(|h| h.uid)
                     .or(sub.default_material)
                     .and_then(|uid| self.assets.get_material_by_uid(uid))
-                    .is_some_and(|(_, m)| m.double_sided);
+                    .is_some_and(|(_, m)| {
+                        m.render_state.cull
+                            == falx_runtime::fileloader::material_v2::MaterialCullMode::None
+                    });
                 for tri in triangles(&mesh, sub) {
                     if let Some(t) = ray.intersect(tri, winding, both)
                         && (t < distance || (t == distance && (hit == 0 || id < hit)))

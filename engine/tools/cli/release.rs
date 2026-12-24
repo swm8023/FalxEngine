@@ -99,11 +99,12 @@ pub fn build(
         namespace: String::new(),
         post_process: settings.post_process,
     });
-    let mut library = project_assets::project_shader_library_from_store(
+    let mut library = project_assets::project_shader_library_v2_from_store(
         root,
         store,
         registry,
-        target.shader_target(),
+        target,
+        false,
     )?;
     if target == Target::Android {
         android_build::optimize_shaders(stage, &mut library)?;

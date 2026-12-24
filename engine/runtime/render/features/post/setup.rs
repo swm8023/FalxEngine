@@ -12,15 +12,8 @@ pub(crate) fn prepare_view(
 ) -> Result<()> {
     let [w, h] = view.size;
     if let Some(role) = plan.geometry {
-        scene.reuse_depth = !view.custom_vertices;
-        scene.prepass_depth = Some(if scene.reuse_depth {
-            scene.depth
-        } else {
-            graph.create_texture(
-                "PrePassDepth",
-                RgTextureDesc::d2(w, h, crate::render::features::DEPTH),
-            )
-        });
+        scene.reuse_depth = true;
+        scene.prepass_depth = Some(scene.depth);
         if role == VELOCITY {
             scene.velocity =
                 Some(graph.create_texture("Velocity", RgTextureDesc::d2(w, h, SCENE_COLOR)));

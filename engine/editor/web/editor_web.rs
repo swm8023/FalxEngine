@@ -1,7 +1,8 @@
 use crate::{Editor, asset_ops, project::DirectoryProject};
 use falx_build::{
+    material_v2::MaterialTomlV2,
     meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta},
-    project::{AnimatorToml, EnvironmentToml, LightToml, MaterialToml},
+    project::{AnimatorToml, EnvironmentToml, LightToml},
     registry::AssetRegistry,
 };
 use falx_runtime::{
@@ -1132,14 +1133,14 @@ pub fn editor_get_material(uid_str: String) -> i32 {
     }
 }
 
-/// Updates a `.material.toml` AND hot-swaps the cooked `MaterialAsset` in place inside `AssetStore`
+/// Updates a `.material.toml` (v2) AND hot-swaps the cooked `ResolvedMaterialV2` in place inside `AssetStore`
 /// (zero entity dirties in World/RenderScene!), queueing any un-resident external textures for streaming.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_update_material(uid_str: String) -> i32 {
     let bytes = runtime::input();
     let res = (|| -> Result<()> {
         let uid = AssetUid::parse(&uid_str)?;
-        let updated: MaterialToml = serde_json::from_slice(&bytes)
+        let updated: MaterialTomlV2 = serde_json::from_slice(&bytes)
             .map_err(|e| Error(format!("invalid material JSON: {e}")))?;
         let cooked = EDITOR.with(|e| {
             let mut ed = e.borrow_mut();

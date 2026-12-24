@@ -1,167 +1,183 @@
-//! O(1) `ShaderIndex` variant routing and data-driven Canonical `PipelineCache`.
+//! O(1) Shader 2.0 `ShaderIndex` variant routing and data-driven Canonical `PipelineCache`.
 //!
-//! All geometry PSOs sharing a Canonical Pass Family (`Forward`, `Shadow`, `PrePass`) and ABI
-//! (`Storage` vs `LegacyUniform`) construct identical `BindGroupLayout` sequences directly from
-//! `fileloader::shader::effective_layout_groups`, guaranteeing 100% alignment with
-//! `falx-shader-build` (WebGPU WGSL, DX12 SM6 DXIL, PC/Android Vulkan SPIR-V) and maximizing
-//! `PipelineLayout` sharing across culling/blending/depth-reuse PSO variants.
+//! All 2.0 geometry passes use the unified 3-group Storage ABI (`effective_layout_groups_v2`):
+//! - `@group(0)`: Canonical per pass family (`Forward`/`Deferred`/`Shadow`/`PrePass` + `user_globals` + 4 static samplers)
+//! - `@group(1)`: 100% reflection-driven per-variant material bindings (`materials` SSBO + active textures/samplers)
+//! - `@group(2)`: Canonical per pass family (`objects` 304B SSBO + optional `lightmap`/`planar_color`)
+//!
+//! Strict Default geometric pass fallback gating:
+//! A draw falls back to `engine/shadow.shader.toml` or `engine/velocity.shader.toml` **strictly iff**
+//! compiler IR reflection proves `!has_wpo && !has_alpha_clip && !has_pdo && !is_transparent` for its
+//! effective variant. Any active WPO, AlphaClip, or PDO runs its own auto-synthesized geometric pass.
 
 use super::{DEPTH, PbrShaders, SCENE_COLOR, SHADOW_DEPTH, StageProgram, VERTEX_STRIDE};
 use crate::fileloader::{
-    cooked::AlphaMode,
-    shader::{
-        Binding, BindingKind, CanonicalPassKind, DepthRoles, EffectiveBinding, MaterialAbi,
-        ObjectAbi, ShaderLibrary, ShaderVariant, Stage, VariantValue, detect_geometry_abi,
-        effective_layout_groups,
+    material_v2::MaterialRenderState,
+    shader::{Binding, BindingKind, DepthRoles, EffectiveBinding, Stage, VariantValue},
+    shader_v2::{
+        CompiledVariant, ExtraPassDesc, ShaderCapabilities, ShaderEntry, ShaderLibraryV2,
+        ShadingModelId, compute_variant_key_hash, effective_layout_groups_v2,
     },
-    uid::AssetUid,
+    uid::{AssetUid, builtin_uids},
 };
 use crate::foundation::{Error, Result};
-use crate::render::scene_draw::{DRAW_INSTANCE_VERTEX_LAYOUT, PassTag};
+use crate::render::DebugViewMode;
+use crate::render::scene_draw::{
+    DRAW_INSTANCE_VERTEX_LAYOUT, PREV_POSITION_VERTEX_LAYOUT, PassTag,
+};
 use crate::rhi::{gfx, gpu};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Index;
 
-#[derive(Clone, Copy, Debug)]
-struct ForwardVariantEntry {
-    variant: usize,
-    use_alpha_mask: Option<bool>,
-    planar_clip: Option<bool>,
-    use_base_color_texture: Option<bool>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ObjectGroupKind {
+    None,
+    Minimal,
+    Deferred,
+    Forward,
 }
 
 #[derive(Default)]
 struct ShaderRecord {
-    is_builtin: bool,
-    forward_variants: Vec<ForwardVariantEntry>,
-    deferred_variants: [Option<usize>; 2],
-    role_variants: HashMap<String, usize>,
-    pass_variants: HashMap<String, usize>,
+    shading_model: ShadingModelId,
+    inferred_pass_keywords: BTreeMap<String, Vec<String>>,
+    default_keywords: BTreeMap<String, VariantValue>,
+    extra_passes: Vec<ExtraPassDesc>,
+    /// O(1) lookup by `(pass_name, variant_key_hash)`.
+    by_pass_hash: HashMap<(String, u64), u16>,
+    /// Fallback first compiled variant index per `pass_name`.
+    default_by_pass: HashMap<String, u16>,
+    /// First compiled variant index per `role`.
+    by_role: HashMap<String, u16>,
+    variant_caps: Vec<ShaderCapabilities>,
+    variant_roles: Vec<String>,
 }
 
-/// Pre-indexed O(1) lookup table over a `ShaderLibrary`.
-/// Eliminates per-draw `AssetUid::to_canonical()` heap allocations and linear variant scans.
+/// Pre-indexed O(1) lookup table over a Shader 2.0 `ShaderLibraryV2` (`FLXSHD02`).
 #[derive(Default)]
 pub struct ShaderIndex {
-    library_sig: (usize, usize, usize, usize),
+    library_sig: (usize, usize, usize),
     shaders: Vec<ShaderRecord>,
-    uid_to_shader: HashMap<AssetUid, usize>,
-    builtin_lit_shader: Option<usize>,
-    builtin_shadow_shader: Option<usize>,
-    builtin_velocity_shader: Option<usize>,
-    builtin_role_variants: HashMap<String, usize>,
-    global_role_variants: HashMap<String, usize>,
-    global_pass_variants: HashMap<String, usize>,
-    skybox_variant: Option<usize>,
-    opaque_snapshot_variant: Option<usize>,
-    tone_map_linear: Option<usize>,
-    tone_map_srgb: Option<usize>,
-    ui_linear: Option<usize>,
-    ui_srgb: Option<usize>,
+    uid_to_shader: HashMap<AssetUid, u16>,
+    builtin_lit: Option<u16>,
+    builtin_unlit: Option<u16>,
+    builtin_shadow: Option<u16>,
+    builtin_velocity: Option<u16>,
+    builtin_role_variants: HashMap<String, (u16, u16)>,
+    global_role_variants: HashMap<String, (u16, u16)>,
+    global_pass_variants: HashMap<String, (u16, u16)>,
+    skybox_variant: Option<(u16, u16)>,
+    opaque_snapshot_variant: Option<(u16, u16)>,
+    tone_map_linear: Option<(u16, u16)>,
+    tone_map_srgb: Option<(u16, u16)>,
+    ui_linear: Option<(u16, u16)>,
+    ui_srgb: Option<(u16, u16)>,
 }
 
 impl ShaderIndex {
-    pub fn build(library: &ShaderLibrary) -> Self {
+    pub fn build(library: &ShaderLibraryV2) -> Self {
         let mut idx = Self {
             library_sig: Self::signature(library),
             ..Default::default()
         };
-        let mut name_to_shader: HashMap<&str, usize> = HashMap::new();
 
-        for (v_idx, v) in library.variants.iter().enumerate() {
-            let shader_id = *name_to_shader.entry(v.shader.as_str()).or_insert_with(|| {
-                let id = idx.shaders.len();
-                idx.shaders.push(ShaderRecord {
-                    is_builtin: v.shader.starts_with("engine/"),
-                    ..Default::default()
-                });
-                id
-            });
-            let rec = &mut idx.shaders[shader_id];
-            rec.role_variants.entry(v.role.clone()).or_insert(v_idx);
-            rec.pass_variants.entry(v.pass.clone()).or_insert(v_idx);
-            idx.global_role_variants
-                .entry(v.role.clone())
-                .or_insert(v_idx);
-            idx.global_pass_variants
-                .entry(v.pass.clone())
-                .or_insert(v_idx);
-            if rec.is_builtin {
-                idx.builtin_role_variants
-                    .entry(v.role.clone())
-                    .or_insert(v_idx);
-            }
+        for (s_i, shader) in library.shaders.iter().enumerate() {
+            let shader_idx = s_i as u16;
+            let is_builtin = shader.path.starts_with("engine/")
+                || shader.uid == builtin_uids::lit_shader()
+                || shader.uid == builtin_uids::unlit_shader();
+            let mut rec = ShaderRecord {
+                shading_model: shader.shading_model,
+                inferred_pass_keywords: shader.inferred_pass_keywords.clone(),
+                default_keywords: shader.default_keywords.clone(),
+                extra_passes: shader.extra_passes.clone(),
+                by_pass_hash: HashMap::with_capacity(shader.variants.len()),
+                default_by_pass: HashMap::new(),
+                by_role: HashMap::new(),
+                variant_caps: Vec::with_capacity(shader.variants.len()),
+                variant_roles: Vec::with_capacity(shader.variants.len()),
+            };
 
-            if v.role == "deferred" {
-                let masked = matches!(
-                    v.values.get("USE_ALPHA_MASK"),
-                    Some(VariantValue::Bool(true))
-                );
-                rec.deferred_variants[usize::from(masked)] = Some(v_idx);
-            } else if v.role == "forward_opaque" {
-                let flag = |name: &str| match v.values.get(name) {
-                    Some(VariantValue::Bool(b)) => Some(*b),
-                    _ => None,
-                };
-                rec.forward_variants.push(ForwardVariantEntry {
-                    variant: v_idx,
-                    use_alpha_mask: flag("USE_ALPHA_MASK"),
-                    planar_clip: flag("USE_PLANAR_CLIP"),
-                    use_base_color_texture: flag("USE_BASE_COLOR_TEXTURE"),
-                });
-            } else if v.role == "skybox" && idx.skybox_variant.is_none() {
-                idx.skybox_variant = Some(v_idx);
-            } else if v.role == "opaque_snapshot" && idx.opaque_snapshot_variant.is_none() {
-                idx.opaque_snapshot_variant = Some(v_idx);
-            } else if v.role == "tone_map" {
-                match v.values.get("OUTPUT_SRGB") {
-                    Some(VariantValue::Bool(true)) if idx.tone_map_srgb.is_none() => {
-                        idx.tone_map_srgb = Some(v_idx);
-                    }
-                    Some(VariantValue::Bool(false)) if idx.tone_map_linear.is_none() => {
-                        idx.tone_map_linear = Some(v_idx);
-                    }
-                    _ => {}
+            for (v_i, v) in shader.variants.iter().enumerate() {
+                let variant_idx = v_i as u16;
+                let pair = (shader_idx, variant_idx);
+                rec.by_pass_hash
+                    .entry((v.pass.clone(), v.variant_key_hash))
+                    .or_insert(variant_idx);
+                rec.default_by_pass
+                    .entry(v.pass.clone())
+                    .or_insert(variant_idx);
+                rec.by_role.entry(v.role.clone()).or_insert(variant_idx);
+                rec.variant_caps.push(v.capabilities.clone());
+                rec.variant_roles.push(v.role.clone());
+
+                idx.global_role_variants.entry(v.role.clone()).or_insert(pair);
+                idx.global_pass_variants.entry(v.pass.clone()).or_insert(pair);
+                if is_builtin {
+                    idx.builtin_role_variants
+                        .entry(v.role.clone())
+                        .or_insert(pair);
                 }
-            } else if v.role == "ui_2d" {
-                match v.values.get("OUTPUT_SRGB") {
-                    Some(VariantValue::Bool(true)) if idx.ui_srgb.is_none() => {
-                        idx.ui_srgb = Some(v_idx);
+
+                match v.role.as_str() {
+                    "skybox" if idx.skybox_variant.is_none() => idx.skybox_variant = Some(pair),
+                    "opaque_snapshot" if idx.opaque_snapshot_variant.is_none() => {
+                        idx.opaque_snapshot_variant = Some(pair);
                     }
-                    Some(VariantValue::Bool(false)) if idx.ui_linear.is_none() => {
-                        idx.ui_linear = Some(v_idx);
-                    }
+                    "tone_map" => match v.values.get("OUTPUT_SRGB") {
+                        Some(VariantValue::Bool(true)) if idx.tone_map_srgb.is_none() => {
+                            idx.tone_map_srgb = Some(pair);
+                        }
+                        Some(VariantValue::Bool(false)) | None if idx.tone_map_linear.is_none() => {
+                            idx.tone_map_linear = Some(pair);
+                        }
+                        _ => {}
+                    },
+                    "ui_2d" => match v.values.get("OUTPUT_SRGB") {
+                        Some(VariantValue::Bool(true)) if idx.ui_srgb.is_none() => {
+                            idx.ui_srgb = Some(pair);
+                        }
+                        Some(VariantValue::Bool(false)) | None if idx.ui_linear.is_none() => {
+                            idx.ui_linear = Some(pair);
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
             }
-        }
 
-        idx.builtin_lit_shader = name_to_shader.get("engine/lit.shader.toml").copied();
-        idx.builtin_shadow_shader = name_to_shader.get("engine/shadow.shader.toml").copied();
-        idx.builtin_velocity_shader = name_to_shader.get("engine/velocity.shader.toml").copied();
-
-        for (uid_str, shader_name) in &library.shader_uids {
-            if let Ok(uid) = AssetUid::parse(uid_str)
-                && let Some(&shader_id) = name_to_shader.get(shader_name.as_str())
+            idx.uid_to_shader.insert(shader.uid, shader_idx);
+            if shader.uid == builtin_uids::lit_shader() || shader.path == "engine/lit.shader.toml" {
+                idx.builtin_lit = Some(shader_idx);
+            }
+            if shader.uid == builtin_uids::unlit_shader()
+                || shader.path == "engine/unlit.shader.toml"
             {
-                idx.uid_to_shader.insert(uid, shader_id);
+                idx.builtin_unlit = Some(shader_idx);
             }
+            if shader.path == "engine/shadow.shader.toml" {
+                idx.builtin_shadow = Some(shader_idx);
+            }
+            if shader.path == "engine/velocity.shader.toml" {
+                idx.builtin_velocity = Some(shader_idx);
+            }
+            idx.shaders.push(rec);
         }
+
         idx
     }
 
-    fn signature(library: &ShaderLibrary) -> (usize, usize, usize, usize) {
+    fn signature(library: &ShaderLibraryV2) -> (usize, usize, usize) {
+        let total_variants: usize = library.shaders.iter().map(|s| s.variants.len()).sum();
         (
             std::ptr::from_ref(library) as usize,
-            library.variants.len(),
-            library.shader_uids.len(),
-            library.sources.len(),
+            library.shaders.len(),
+            total_variants ^ (library.blobs.len().wrapping_mul(31)),
         )
     }
 
-    /// Rebuilds the index if `library` differs from the previously indexed library.
-    /// Returns `true` when rebuilt (signaling callers to invalidate cached `Pipeline`s).
-    pub fn ensure_library(&mut self, library: &ShaderLibrary) -> bool {
+    /// Rebuilds the index if `library` changed (returns `true` so callers invalidate PSO caches).
+    pub fn ensure_library(&mut self, library: &ShaderLibraryV2) -> bool {
         let sig = Self::signature(library);
         if self.library_sig == sig && !self.shaders.is_empty() {
             return false;
@@ -174,185 +190,278 @@ impl ShaderIndex {
         *self = Self::default();
     }
 
-    fn pick_forward_in(
-        &self,
-        shader_id: usize,
-        use_base_color_texture: bool,
-        use_alpha_mask: bool,
-        planar_clip: bool,
-    ) -> Option<usize> {
-        let variants = &self.shaders.get(shader_id)?.forward_variants;
-        // Legacy libraries had only one discard switch for both features.
-        let matches_mask = |v: &ForwardVariantEntry| {
-            let mask = use_alpha_mask || (planar_clip && v.planar_clip.is_none());
-            v.use_alpha_mask.unwrap_or(false) == mask
-        };
-        let matches_texture = |v: &ForwardVariantEntry| {
-            v.use_base_color_texture
-                .is_none_or(|b| b == use_base_color_texture)
-        };
-        let candidates = variants
-            .iter()
-            .filter(|v| v.planar_clip.is_none_or(|b| b == planar_clip));
-        candidates
-            .min_by_key(|v| (!matches_texture(v), !matches_mask(v)))
-            .map(|v| v.variant)
-    }
-
-    fn find_role_for_shader(&self, shader_id: Option<usize>, role: &str) -> Option<usize> {
-        shader_id.and_then(|id| self.shaders.get(id)?.role_variants.get(role).copied())
-    }
-
-    fn find_custom_for_shader(&self, shader_id: Option<usize>, role: &str) -> Option<usize> {
-        let rec = self.shaders.get(shader_id?)?;
-        rec.role_variants
-            .get(role)
-            .copied()
-            .or_else(|| rec.pass_variants.get(role).copied())
-    }
-
-    fn pick_deferred_in(&self, shader_id: usize, alpha: AlphaMode) -> Option<usize> {
-        if !matches!(alpha, AlphaMode::Opaque | AlphaMode::Mask) {
-            return None;
-        }
-        self.shaders.get(shader_id)?.deferred_variants[usize::from(alpha == AlphaMode::Mask)]
-    }
-
-    pub(crate) fn has_deferred_for(&self, shader_uid: AssetUid, alpha: AlphaMode) -> bool {
-        let shader_id = if shader_uid == crate::fileloader::uid::builtin_uids::lit_shader() {
-            self.uid_to_shader
-                .get(&shader_uid)
-                .copied()
-                .or(self.builtin_lit_shader)
-        } else {
-            self.uid_to_shader.get(&shader_uid).copied()
-        };
-        shader_id
-            .and_then(|id| self.pick_deferred_in(id, alpha))
-            .is_some()
-    }
-
     pub(crate) fn has_builtin(&self, role: &str) -> bool {
         self.builtin_role_variants.contains_key(role)
     }
 
-    pub fn forward(
+    pub fn shader_idx(&self, uid: AssetUid) -> Option<u16> {
+        self.uid_to_shader.get(&uid).copied().or_else(|| {
+            if uid == builtin_uids::lit_shader() {
+                self.builtin_lit
+            } else if uid == builtin_uids::unlit_shader() {
+                self.builtin_unlit
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn extra_pass_count(&self, shader_uid: AssetUid) -> u16 {
+        let Some(id) = self.shader_idx(shader_uid) else {
+            return 0;
+        };
+        self.shaders
+            .get(id as usize)
+            .map_or(0, |r| r.extra_passes.len() as u16)
+    }
+
+    /// O(1) scoped variant lookup inside `shader_idx` for `pass_name`.
+    fn resolve_variant_in(
+        &self,
+        shader_idx: u16,
+        pass_name: &str,
+        keywords: &BTreeMap<String, VariantValue>,
+        overrides: &[(&str, VariantValue)],
+    ) -> Option<u16> {
+        let rec = self.shaders.get(shader_idx as usize)?;
+        let scope = rec.inferred_pass_keywords.get(pass_name);
+        let mut scoped_vals = BTreeMap::new();
+        if let Some(scope_kws) = scope {
+            for kw in scope_kws {
+                let val = overrides
+                    .iter()
+                    .find(|(k, _)| *k == kw.as_str())
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| keywords.get(kw).cloned())
+                    .or_else(|| rec.default_keywords.get(kw).cloned());
+                if let Some(v) = val {
+                    scoped_vals.insert(kw.clone(), v);
+                }
+            }
+        } else {
+            for (k, v) in &rec.default_keywords {
+                scoped_vals.insert(k.clone(), v.clone());
+            }
+            for (k, v) in keywords {
+                scoped_vals.insert(k.clone(), v.clone());
+            }
+            for (k, v) in overrides {
+                scoped_vals.insert((*k).to_owned(), v.clone());
+            }
+        }
+        let hash = compute_variant_key_hash(pass_name, &scoped_vals, scope.map(Vec::as_slice));
+        rec.by_pass_hash
+            .get(&(pass_name.to_owned(), hash))
+            .copied()
+            .or_else(|| rec.default_by_pass.get(pass_name).copied())
+    }
+
+    fn find_role_in(&self, shader_idx: Option<u16>, role: &str) -> Option<(u16, u16)> {
+        let sid = shader_idx?;
+        let vid = self.shaders.get(sid as usize)?.by_role.get(role).copied()?;
+        Some((sid, vid))
+    }
+
+    /// Computes effective compiler-reflected `ShaderCapabilities` for `(shader_uid, keywords, render_state)`.
+    pub fn capabilities_for(
         &self,
         shader_uid: AssetUid,
-        use_base_color_texture: bool,
-        alpha: AlphaMode,
-        double_sided: bool,
-        planar_clip: bool,
-    ) -> Result<PipelineKey> {
-        let use_alpha_mask = alpha == AlphaMode::Mask;
-        let pick =
-            |id| self.pick_forward_in(id, use_base_color_texture, use_alpha_mask, planar_clip);
-        let requested = self.uid_to_shader.get(&shader_uid).copied();
-        let variant = requested
-            .and_then(pick)
-            .or_else(|| self.builtin_lit_shader.and_then(pick))
-            .or_else(|| (0..self.shaders.len()).find_map(pick))
-            .ok_or_else(|| Error("shader library missing forward_opaque variant".into()))?;
+        keywords: &BTreeMap<String, VariantValue>,
+        render_state: MaterialRenderState,
+    ) -> ShaderCapabilities {
+        let sid = self.shader_idx(shader_uid).or(self.builtin_lit);
+        let Some(sid) = sid else {
+            return ShaderCapabilities::default();
+        };
+        let rec = &self.shaders[sid as usize];
+        let use_mask = render_state.blend.is_alpha_mask();
+        let fwd_vid = self.resolve_variant_in(
+            sid,
+            "forward",
+            keywords,
+            &[
+                ("USE_ALPHA_MASK", VariantValue::Bool(use_mask)),
+                ("USE_PLANAR_CLIP", VariantValue::Bool(false)),
+            ],
+        );
+        let mut caps = fwd_vid
+            .and_then(|vid| rec.variant_caps.get(vid as usize).cloned())
+            .unwrap_or_else(|| {
+                let mut c = ShaderCapabilities {
+                    shading_model: rec.shading_model,
+                    ..Default::default()
+                };
+                c.recompute_fallback_gates(false);
+                c
+            });
+        // Merge runtime MaterialRenderState blend switches (Opaque -> Mask/Blend overrides).
+        if use_mask {
+            caps.has_alpha_clip = true;
+        }
+        if render_state.blend.is_transparent() {
+            caps.is_transparent = true;
+        }
+        caps.recompute_fallback_gates(false);
+        // Verify this shader actually compiled a deferred GBuffer pass before claiming deferred support.
+        if caps.supports_deferred && !rec.default_by_pass.contains_key("gbuffer") {
+            caps.supports_deferred = false;
+        }
+        caps
+    }
+
+    /// Resolves default forward PSO for built-in or requested shader (used for Group 0 reference layout).
+    pub fn default_forward_key(&self, color: gfx::Format) -> Result<PipelineKey> {
+        let sid = self
+            .builtin_lit
+            .or_else(|| {
+                self.shaders
+                    .iter()
+                    .position(|s| s.default_by_pass.contains_key("forward"))
+                    .map(|i| i as u16)
+            })
+            .ok_or_else(|| Error("shader library missing forward shader".into()))?;
+        let vid = self
+            .resolve_variant_in(
+                sid,
+                "forward",
+                &BTreeMap::new(),
+                &[
+                    ("USE_ALPHA_MASK", VariantValue::Bool(false)),
+                    ("USE_PLANAR_CLIP", VariantValue::Bool(false)),
+                ],
+            )
+            .ok_or_else(|| Error("shader library missing forward variant".into()))?;
         Ok(PipelineKey {
-            variant,
-            color: Some(SCENE_COLOR),
+            shader_idx: sid,
+            variant_idx: vid,
+            color: Some(color),
             depth: Some(DEPTH),
             samples: 1,
-            cull_override: double_sided.then_some(gfx::CullMode::None),
-            blend: match alpha {
-                AlphaMode::Blend => gfx::Blend::Alpha,
-                AlphaMode::Additive => gfx::Blend::Additive,
-                _ => gfx::Blend::Replace,
-            },
+            cull: gfx::CullMode::Back,
+            blend: gfx::Blend::Replace,
+            depth_write: true,
+            depth_compare: gfx::DepthCompare::Less,
             reuse_depth: false,
         })
     }
 
-    pub fn shadow(&self, mask: bool, both: bool) -> Option<PipelineKey> {
-        let role = DepthRoles::SHADOW.select(mask);
-        let variant = self
-            .find_role_for_shader(self.builtin_shadow_shader, role)
-            .or_else(|| self.global_role_variants.get(role).copied())?;
+    pub fn shadow_default_key(&self, double_sided: bool) -> Option<PipelineKey> {
+        let (sid, vid) = self
+            .find_role_in(self.builtin_shadow, "shadow_depth")
+            .or_else(|| self.global_role_variants.get("shadow_depth").copied())?;
         Some(PipelineKey {
-            variant,
+            shader_idx: sid,
+            variant_idx: vid,
             color: None,
             depth: Some(SHADOW_DEPTH),
             samples: 1,
-            cull_override: both.then_some(gfx::CullMode::None),
+            cull: if double_sided {
+                gfx::CullMode::None
+            } else {
+                gfx::CullMode::Back
+            },
             blend: gfx::Blend::Replace,
+            depth_write: true,
+            depth_compare: gfx::DepthCompare::LessEqual,
             reuse_depth: false,
         })
     }
 
     pub fn skybox(&self, color: gfx::Format) -> Option<PipelineKey> {
-        self.skybox_variant.map(|variant| PipelineKey {
-            variant,
+        self.skybox_variant.map(|(shader_idx, variant_idx)| PipelineKey {
+            shader_idx,
+            variant_idx,
             color: Some(color),
             depth: Some(DEPTH),
             samples: 1,
-            cull_override: None,
+            cull: gfx::CullMode::None,
             blend: gfx::Blend::Replace,
+            depth_write: false,
+            depth_compare: gfx::DepthCompare::LessEqual,
             reuse_depth: false,
         })
     }
 
     pub fn opaque_snapshot(&self) -> Result<PipelineKey> {
-        let variant = self
+        let (shader_idx, variant_idx) = self
             .opaque_snapshot_variant
             .ok_or_else(|| Error("missing opaque_snapshot shader for glass".into()))?;
         Ok(PipelineKey {
-            variant,
+            shader_idx,
+            variant_idx,
             color: Some(SCENE_COLOR),
             depth: None,
             samples: 1,
-            cull_override: None,
+            cull: gfx::CullMode::None,
             blend: gfx::Blend::Replace,
+            depth_write: false,
+            depth_compare: gfx::DepthCompare::Always,
             reuse_depth: false,
         })
     }
 
     pub fn tone_map(&self, color: gfx::Format) -> Result<PipelineKey> {
         let is_srgb = matches!(color, gfx::Format::Rgba8 | gfx::Format::Bgra8);
-        let variant = if is_srgb {
-            self.tone_map_srgb
+        let (shader_idx, variant_idx) = if is_srgb {
+            self.tone_map_srgb.or(self.tone_map_linear)
         } else {
-            self.tone_map_linear
+            self.tone_map_linear.or(self.tone_map_srgb)
         }
         .ok_or_else(|| Error("missing tone_map shader variant".into()))?;
         Ok(PipelineKey {
-            variant,
+            shader_idx,
+            variant_idx,
             color: Some(color),
             depth: None,
             samples: 1,
-            cull_override: None,
+            cull: gfx::CullMode::None,
             blend: gfx::Blend::Replace,
+            depth_write: false,
+            depth_compare: gfx::DepthCompare::Always,
             reuse_depth: false,
         })
     }
 
-    /// Resolves the built-in 2D ECS-UI overlay shader PSO key for `color` target format.
     pub fn ui_2d(&self, color: gfx::Format) -> Option<PipelineKey> {
         let is_srgb = matches!(color, gfx::Format::Rgba8 | gfx::Format::Bgra8);
-        let variant = if is_srgb {
-            self.ui_srgb
+        let (shader_idx, variant_idx) = if is_srgb {
+            self.ui_srgb.or(self.ui_linear)
         } else {
-            self.ui_linear
+            self.ui_linear.or(self.ui_srgb)
         }?;
         Some(PipelineKey {
-            variant,
+            shader_idx,
+            variant_idx,
             color: Some(color),
             depth: None,
             samples: 1,
-            cull_override: None,
+            cull: gfx::CullMode::None,
             blend: gfx::Blend::Alpha,
+            depth_write: false,
+            depth_compare: gfx::DepthCompare::Always,
             reuse_depth: false,
         })
+    }
+
+    /// Resolves fullscreen Deferred Lighting PSO: `Blend::AdditiveRgb` in normal `Lit` mode,
+    /// `Blend::Replace` in GBuffer diagnostic `DebugViewMode`s (1..=8).
+    pub fn tiled_lighting_key(
+        &self,
+        format: gfx::Format,
+        debug_view_mode: DebugViewMode,
+    ) -> Result<PipelineKey> {
+        let mut key = self.post_key("tiled_lighting", format, false)?;
+        key.blend = if debug_view_mode == DebugViewMode::Lit {
+            gfx::Blend::AdditiveRgb
+        } else {
+            gfx::Blend::Replace
+        };
+        Ok(key)
     }
 
     /// Resolves a built-in post-processing or pre-pass shader key.
-    /// Automatically bridges `"pre_depth"` / `"velocity"` to split `*_opaque` variants when present.
     pub fn post_key(&self, role: &str, format: gfx::Format, both: bool) -> Result<PipelineKey> {
-        let variant = match role {
+        let (shader_idx, variant_idx) = match role {
             "pre_depth" => self
                 .builtin_role_variants
                 .get(DepthRoles::PRE_DEPTH.opaque)
@@ -363,7 +472,11 @@ impl ShaderIndex {
                 .get(DepthRoles::VELOCITY.opaque)
                 .or_else(|| self.builtin_role_variants.get("velocity"))
                 .copied(),
-            _ => self.builtin_role_variants.get(role).copied(),
+            _ => self
+                .builtin_role_variants
+                .get(role)
+                .or_else(|| self.global_role_variants.get(role))
+                .copied(),
         }
         .ok_or_else(|| Error(format!("missing built-in pass {role}")))?;
 
@@ -375,178 +488,310 @@ impl ShaderIndex {
             );
         let has_depth = is_depth_only
             || matches!(depth_role, Some((DepthRoles::VELOCITY, _)))
-            || matches!(role, "velocity" | "post_exterior");
+            || matches!(role, "velocity" | "velocity_skinned_opaque" | "post_exterior");
+        let is_prepass = is_depth_only
+            || matches!(depth_role, Some((DepthRoles::VELOCITY, _)))
+            || matches!(role, "velocity" | "velocity_skinned_opaque");
+
         Ok(PipelineKey {
-            variant,
+            shader_idx,
+            variant_idx,
             color: (!is_depth_only).then_some(format),
             depth: has_depth.then_some(DEPTH),
             samples: 1,
-            cull_override: both.then_some(gfx::CullMode::None),
+            cull: if both {
+                gfx::CullMode::None
+            } else if is_prepass {
+                gfx::CullMode::Back
+            } else {
+                gfx::CullMode::None
+            },
             blend: match role {
                 "tiled_lighting" => gfx::Blend::AdditiveRgb,
                 "post_dust" => gfx::Blend::Additive,
                 "post_exterior" => gfx::Blend::Alpha,
                 _ => gfx::Blend::Replace,
             },
+            depth_write: is_prepass,
+            depth_compare: if has_depth {
+                gfx::DepthCompare::LessEqual
+            } else {
+                gfx::DepthCompare::Always
+            },
             reuse_depth: false,
         })
     }
 
-    /// Resolves the canonical `@group(0)` reference `PipelineKey` for `PrePassDepth` or `PrePassVelocity`.
     pub fn prepass_group0_key(&self, is_velocity: bool) -> Result<PipelineKey> {
         let role = if is_velocity { "velocity" } else { "pre_depth" };
         self.post_key(role, SCENE_COLOR, false)
     }
 
-    /// Both clipped variants must exist before a capture can reuse its prepass.
-    /// Older libraries fall back to clipping in Forward.
     pub fn planar_depth_key(&self) -> Option<PipelineKey> {
-        self.builtin_role_variants.get(DepthRoles::PLANAR.mask)?;
         self.post_key(DepthRoles::PLANAR.opaque, SCENE_COLOR, false)
             .ok()
     }
 
-    /// Returns true if `shader_uid` explicitly declares a custom pass matching `role`
-    /// (including split `pre_depth_opaque`/`pre_depth_mask` and `velocity_opaque`/`velocity_mask`).
-    pub fn has_custom_pass(&self, shader_uid: AssetUid, role: &str) -> bool {
-        let Some(&shader_id) = self.uid_to_shader.get(&shader_uid) else {
-            return false;
-        };
-        let rec = &self.shaders[shader_id];
-        if rec.role_variants.contains_key(role) {
-            return true;
-        }
-        let roles = match role {
-            "pre_depth" => DepthRoles::PRE_DEPTH,
-            "velocity" => DepthRoles::VELOCITY,
-            _ => return false,
-        };
-        rec.role_variants.contains_key(roles.opaque) || rec.role_variants.contains_key(roles.mask)
-    }
-
-    /// Unity-style O(1) PassTag routing: resolves `pass_tag` on `shader_uid` first, falling back to
-    /// built-in engine passes (`engine/lit.shader.toml`, `engine/shadow.shader.toml`,
-    /// `engine/velocity.shader.toml`) whenever a custom shader omits that pass.
+    /// Shader 2.0 O(1) PassTag routing with strict Shadow/Depth/Velocity default fallback gating,
+    /// dual-buffer skinned velocity routing, and zero-compile runtime `MaterialRenderState`.
     #[allow(clippy::too_many_arguments)]
-    pub fn resolve_pass(
+    pub fn resolve_pass_v2(
         &self,
         shader_uid: AssetUid,
         pass_tag: PassTag,
-        use_base_color_texture: bool,
-        alpha: AlphaMode,
-        double_sided: bool,
+        keywords: &BTreeMap<String, VariantValue>,
+        render_state: MaterialRenderState,
+        is_skinned: bool,
         reuse_depth: bool,
         color_format: Option<gfx::Format>,
         depth_format: Option<gfx::Format>,
         planar_clip: bool,
     ) -> Result<Option<PipelineKey>> {
-        let requested = self.uid_to_shader.get(&shader_uid).copied();
+        let sid = self.shader_idx(shader_uid).or(self.builtin_lit);
+        let caps = self.capabilities_for(shader_uid, keywords, render_state);
+        let use_alpha_mask = render_state.blend.is_alpha_mask() || caps.has_alpha_clip;
+        let is_transparent = render_state.blend.is_transparent();
+        let cull = render_state.cull.to_gfx_cull();
+        let blend = render_state.blend.to_gfx_blend();
+        let depth_write = render_state.depth_write;
+        let depth_compare = render_state.depth_test.to_gfx_compare();
 
         match pass_tag {
             PassTag::Deferred => {
-                if !matches!(alpha, AlphaMode::Opaque | AlphaMode::Mask) || !reuse_depth {
+                if !caps.supports_deferred || is_transparent || !reuse_depth {
                     return Ok(None);
                 }
-                let shader_id = if shader_uid == crate::fileloader::uid::builtin_uids::lit_shader() {
-                    requested.or(self.builtin_lit_shader)
-                } else {
-                    requested
+                let Some(shader_idx) = sid else {
+                    return Ok(None);
                 };
-                Ok(shader_id
-                    .and_then(|id| self.pick_deferred_in(id, alpha))
-                    .map(|variant| PipelineKey {
-                        variant,
-                        color: Some(color_format.unwrap_or(SCENE_COLOR)),
-                        depth: Some(depth_format.unwrap_or(DEPTH)),
-                        samples: 1,
-                        cull_override: double_sided.then_some(gfx::CullMode::None),
-                        blend: gfx::Blend::Replace,
-                        reuse_depth: true,
-                    }))
+                let Some(variant_idx) = self.resolve_variant_in(
+                    shader_idx,
+                    "gbuffer",
+                    keywords,
+                    &[("USE_ALPHA_MASK", VariantValue::Bool(use_alpha_mask))],
+                ) else {
+                    return Ok(None);
+                };
+                Ok(Some(PipelineKey {
+                    shader_idx,
+                    variant_idx,
+                    color: Some(color_format.unwrap_or(SCENE_COLOR)),
+                    depth: Some(depth_format.unwrap_or(DEPTH)),
+                    samples: 1,
+                    cull,
+                    blend: gfx::Blend::Replace,
+                    depth_write: false,
+                    depth_compare: gfx::DepthCompare::Equal,
+                    reuse_depth: true,
+                }))
             }
             PassTag::Forward => {
-                let mut key = self.forward(
-                    shader_uid,
-                    use_base_color_texture,
-                    alpha,
-                    double_sided,
-                    planar_clip,
-                )?;
-                key.reuse_depth = reuse_depth && key.blend == gfx::Blend::Replace;
-                if let Some(fmt) = color_format {
-                    key.color = Some(fmt);
-                }
-                if let Some(dfmt) = depth_format {
-                    key.depth = Some(dfmt);
-                }
-                Ok(Some(key))
+                let shader_idx = sid
+                    .or_else(|| {
+                        self.shaders
+                            .iter()
+                            .position(|s| s.default_by_pass.contains_key("forward"))
+                            .map(|i| i as u16)
+                    })
+                    .ok_or_else(|| Error("shader library missing forward shader".into()))?;
+                let variant_idx = self
+                    .resolve_variant_in(
+                        shader_idx,
+                        "forward",
+                        keywords,
+                        &[
+                            ("USE_ALPHA_MASK", VariantValue::Bool(use_alpha_mask)),
+                            ("USE_PLANAR_CLIP", VariantValue::Bool(planar_clip)),
+                        ],
+                    )
+                    .or_else(|| {
+                        self.builtin_lit.and_then(|lit| {
+                            self.resolve_variant_in(
+                                lit,
+                                "forward",
+                                &BTreeMap::new(),
+                                &[
+                                    ("USE_ALPHA_MASK", VariantValue::Bool(use_alpha_mask)),
+                                    ("USE_PLANAR_CLIP", VariantValue::Bool(planar_clip)),
+                                ],
+                            )
+                        })
+                    })
+                    .ok_or_else(|| Error("shader library missing forward variant".into()))?;
+                let effective_reuse = reuse_depth && !is_transparent;
+                Ok(Some(PipelineKey {
+                    shader_idx,
+                    variant_idx,
+                    color: Some(color_format.unwrap_or(SCENE_COLOR)),
+                    depth: Some(depth_format.unwrap_or(DEPTH)),
+                    samples: 1,
+                    cull,
+                    blend,
+                    depth_write: if effective_reuse {
+                        false
+                    } else {
+                        depth_write && !is_transparent
+                    },
+                    depth_compare: if effective_reuse {
+                        gfx::DepthCompare::Equal
+                    } else {
+                        depth_compare
+                    },
+                    reuse_depth: effective_reuse,
+                }))
             }
             PassTag::ShadowDepth | PassTag::ShadowMask => {
-                let role = DepthRoles::SHADOW
-                    .select(pass_tag == PassTag::ShadowMask || alpha == AlphaMode::Mask);
-                let variant = self
-                    .find_role_for_shader(requested, role)
-                    .or_else(|| self.find_role_for_shader(self.builtin_shadow_shader, role))
-                    .or_else(|| self.global_role_variants.get(role).copied());
-                Ok(variant.map(|variant| PipelineKey {
-                    variant,
+                let allow_default =
+                    caps.can_fallback_default_shadow_depth && pass_tag != PassTag::ShadowMask;
+                let pair = if allow_default {
+                    self.find_role_in(self.builtin_shadow, "shadow_depth")
+                        .or_else(|| self.global_role_variants.get("shadow_depth").copied())
+                } else {
+                    // STRICT GATING: active WPO / AlphaClip / PDO MUST run its own synthesized `shadow` pass!
+                    sid.and_then(|s| {
+                        self.resolve_variant_in(
+                            s,
+                            "shadow",
+                            keywords,
+                            &[("USE_ALPHA_MASK", VariantValue::Bool(use_alpha_mask))],
+                        )
+                        .map(|v| (s, v))
+                    })
+                };
+                Ok(pair.map(|(shader_idx, variant_idx)| PipelineKey {
+                    shader_idx,
+                    variant_idx,
                     color: None,
                     depth: Some(depth_format.unwrap_or(SHADOW_DEPTH)),
                     samples: 1,
-                    cull_override: double_sided.then_some(gfx::CullMode::None),
+                    cull,
                     blend: gfx::Blend::Replace,
+                    depth_write: true,
+                    depth_compare: gfx::DepthCompare::LessEqual,
                     reuse_depth: false,
                 }))
             }
             PassTag::PreDepth | PassTag::PlanarDepth | PassTag::Velocity => {
-                let (roles, legacy_role) = match pass_tag {
-                    PassTag::PreDepth => (DepthRoles::PRE_DEPTH, Some("pre_depth")),
-                    PassTag::PlanarDepth => (DepthRoles::PLANAR, None),
-                    PassTag::Velocity => (DepthRoles::VELOCITY, Some("velocity")),
-                    _ => unreachable!(),
-                };
-                let split_role = roles.select(alpha == AlphaMode::Mask);
-                let pick = |id| {
-                    self.find_role_for_shader(id, split_role).or_else(|| {
-                        legacy_role.and_then(|role| self.find_role_for_shader(id, role))
+                let pair = if caps.can_fallback_default_shadow_depth {
+                    let default_role = match pass_tag {
+                        PassTag::PreDepth => DepthRoles::PRE_DEPTH.opaque,
+                        PassTag::PlanarDepth => DepthRoles::PLANAR.opaque,
+                        PassTag::Velocity if is_skinned => "velocity_skinned_opaque",
+                        PassTag::Velocity => DepthRoles::VELOCITY.opaque,
+                        _ => unreachable!(),
+                    };
+                    self.find_role_in(self.builtin_velocity, default_role)
+                        .or_else(|| {
+                            if pass_tag == PassTag::Velocity && is_skinned {
+                                self.find_role_in(
+                                    self.builtin_velocity,
+                                    DepthRoles::VELOCITY.opaque,
+                                )
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| self.global_role_variants.get(default_role).copied())
+                        .or_else(|| {
+                            (pass_tag == PassTag::Velocity && is_skinned)
+                                .then(|| {
+                                    self.global_role_variants
+                                        .get(DepthRoles::VELOCITY.opaque)
+                                        .copied()
+                                })
+                                .flatten()
+                        })
+                } else {
+                    // STRICT GATING: active WPO / AlphaClip / PDO MUST run its own synthesized pass!
+                    let pass_name = match pass_tag {
+                        PassTag::PreDepth => "pre_depth",
+                        PassTag::PlanarDepth => "planar",
+                        PassTag::Velocity => "velocity",
+                        _ => unreachable!(),
+                    };
+                    sid.and_then(|s| {
+                        self.resolve_variant_in(
+                            s,
+                            pass_name,
+                            keywords,
+                            &[("USE_ALPHA_MASK", VariantValue::Bool(use_alpha_mask))],
+                        )
+                        .map(|v| (s, v))
                     })
                 };
-                let variant = pick(requested)
-                    .or_else(|| pick(self.builtin_velocity_shader))
-                    .or_else(|| self.global_role_variants.get(split_role).copied())
-                    .or_else(|| {
-                        legacy_role.and_then(|role| self.global_role_variants.get(role).copied())
-                    });
                 let color = if pass_tag == PassTag::Velocity {
                     Some(color_format.unwrap_or(SCENE_COLOR))
                 } else {
                     None
                 };
-                Ok(variant.map(|variant| PipelineKey {
-                    variant,
+                Ok(pair.map(|(shader_idx, variant_idx)| PipelineKey {
+                    shader_idx,
+                    variant_idx,
                     color,
                     depth: Some(depth_format.unwrap_or(DEPTH)),
                     samples: 1,
-                    cull_override: double_sided.then_some(gfx::CullMode::None),
+                    cull,
                     blend: gfx::Blend::Replace,
+                    depth_write: true,
+                    depth_compare: gfx::DepthCompare::LessEqual,
+                    reuse_depth: false,
+                }))
+            }
+            PassTag::ExtraPass(idx) => {
+                let Some(shader_idx) = sid else {
+                    return Ok(None);
+                };
+                let Some(desc) = self
+                    .shaders
+                    .get(shader_idx as usize)
+                    .and_then(|r| r.extra_passes.get(idx as usize))
+                else {
+                    return Ok(None);
+                };
+                let Some(variant_idx) =
+                    self.resolve_variant_in(shader_idx, &desc.name, keywords, &[])
+                else {
+                    return Ok(None);
+                };
+                let rs = desc.render_state;
+                Ok(Some(PipelineKey {
+                    shader_idx,
+                    variant_idx,
+                    color: Some(color_format.unwrap_or(SCENE_COLOR)),
+                    depth: Some(depth_format.unwrap_or(DEPTH)),
+                    samples: 1,
+                    cull: rs.cull.to_gfx_cull(),
+                    blend: rs.blend.to_gfx_blend(),
+                    depth_write: rs.depth_write,
+                    depth_compare: rs.depth_test.to_gfx_compare(),
                     reuse_depth: false,
                 }))
             }
             PassTag::Custom(role) => {
-                let variant = self
-                    .find_custom_for_shader(requested, role)
+                let pair = sid
+                    .and_then(|s| {
+                        let rec = self.shaders.get(s as usize)?;
+                        rec.by_role
+                            .get(role)
+                            .or_else(|| rec.default_by_pass.get(role))
+                            .copied()
+                            .map(|v| (s, v))
+                    })
                     .or_else(|| self.global_role_variants.get(role).copied())
                     .or_else(|| self.global_pass_variants.get(role).copied());
-                Ok(variant.map(|variant| PipelineKey {
-                    variant,
+                Ok(pair.map(|(shader_idx, variant_idx)| PipelineKey {
+                    shader_idx,
+                    variant_idx,
                     color: color_format,
                     depth: depth_format.or_else(|| reuse_depth.then_some(DEPTH)),
                     samples: 1,
-                    cull_override: double_sided.then_some(gfx::CullMode::None),
-                    blend: match alpha {
-                        AlphaMode::Blend => gfx::Blend::Alpha,
-                        AlphaMode::Additive => gfx::Blend::Additive,
-                        _ => gfx::Blend::Replace,
+                    cull,
+                    blend,
+                    depth_write: !reuse_depth && depth_write && !is_transparent,
+                    depth_compare: if reuse_depth {
+                        gfx::DepthCompare::Equal
+                    } else {
+                        depth_compare
                     },
                     reuse_depth,
                 }))
@@ -555,36 +800,36 @@ impl ShaderIndex {
     }
 }
 
-/// Complete data-driven graphics pipeline cache key.
+/// Complete Shader 2.0 graphics pipeline cache key (supports zero-compile runtime render state swaps).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PipelineKey {
-    pub variant: usize,
+    pub shader_idx: u16,
+    pub variant_idx: u16,
     pub color: Option<gfx::Format>,
     pub depth: Option<gfx::Format>,
     pub samples: u32,
-    pub cull_override: Option<gfx::CullMode>,
+    pub cull: gfx::CullMode,
     pub blend: gfx::Blend,
+    pub depth_write: bool,
+    pub depth_compare: gfx::DepthCompare,
     pub reuse_depth: bool,
 }
 
-/// Compiled graphics pipeline plus pre-classified Canonical Layout / ABI / Sort metadata.
+/// Compiled graphics pipeline plus pre-classified Canonical Layout & Sort metadata.
 pub struct Pipeline {
     pub raw: gfx::GraphicsPipeline,
-    /// Positional BindGroup layouts (`layouts[g]` matches `@group(g)`).
-    /// Constructed from `effective_layout_groups` so compatible variants share one `PipelineLayout`.
     pub layouts: Vec<gpu::BindGroupLayout>,
-    /// Effective bindings per `@group(g)` matching `layouts[g]`.
     pub group_bindings: Vec<Vec<Binding>>,
-    pub pass_kind: Option<CanonicalPassKind>,
-    pub material_abi: MaterialAbi,
-    pub object_abi: ObjectAbi,
-    pub uses_lightmap: bool,
-    pub uses_planar_color: bool,
+    pub shader_idx: u16,
+    pub variant_idx: u16,
+    pub is_geometry: bool,
+    pub has_material_group: bool,
+    pub object_group_kind: ObjectGroupKind,
     pub uses_instance_slot1: bool,
+    pub uses_prev_vertex_slot2: bool,
     pub pipeline_layout_id: u16,
     pub shader_program_id: u16,
-    /// Structured 15-bit sort ID `(pipeline_layout_id << 9) | (shader_program_id << 4) | raster_id`
-    /// keeping PSOs with shared `PipelineLayout`s adjacent in `SortKey` ordering.
+    /// Structured 15-bit sort ID `(pipeline_layout_id << 9) | (shader_program_id << 4) | raster_id`.
     pub pso_sort_id: u32,
 }
 
@@ -613,8 +858,10 @@ type RasterKey = (
     Option<gfx::Format>,
     Option<gfx::Format>,
     u32,
-    Option<gfx::CullMode>,
+    gfx::CullMode,
     gfx::Blend,
+    bool,
+    gfx::DepthCompare,
     bool,
 );
 
@@ -628,7 +875,7 @@ pub struct PipelineCache {
     background: bool,
     layout_ids: HashMap<Vec<usize>, u16>,
     next_layout_id: u16,
-    program_ids: HashMap<(u16, usize), u16>,
+    program_ids: HashMap<(u16, u16, u16), u16>,
     next_program_per_layout: HashMap<u16, u16>,
     raster_ids: HashMap<(u16, u16, RasterKey), u16>,
     next_raster_per_program: HashMap<(u16, u16), u16>,
@@ -674,6 +921,31 @@ impl PipelineCache {
         self.pipelines.is_empty()
     }
 
+    fn variant_of<'a>(
+        shaders: PbrShaders<'a>,
+        key: PipelineKey,
+    ) -> Result<(&'a ShaderEntry, &'a CompiledVariant)> {
+        let shader = shaders
+            .library
+            .shaders
+            .get(key.shader_idx as usize)
+            .ok_or_else(|| Error(format!("invalid shader index {}", key.shader_idx)))?;
+        let variant = shader
+            .variants
+            .get(key.variant_idx as usize)
+            .ok_or_else(|| {
+                Error(format!(
+                    "invalid variant index {} on shader '{}'",
+                    key.variant_idx, shader.name
+                ))
+            })?;
+        Ok((shader, variant))
+    }
+
+    fn is_forward_role(role: &str) -> bool {
+        matches!(role, "forward_opaque" | "forward_transparent") || role.starts_with("extra_")
+    }
+
     /// Prewarms a set of known `PipelineKey`s ahead of render pass execution.
     pub fn warm_keys(
         &mut self,
@@ -683,8 +955,6 @@ impl PipelineCache {
         empty_layout: &gpu::BindGroupLayout,
         background: bool,
     ) -> Result<bool> {
-        // Creation order assigns PSO sort IDs. HashSet iteration can otherwise
-        // reorder equal-depth draws when a new shader variant is introduced.
         let mut missing: Vec<_> = keys
             .into_iter()
             .filter(|key| !self.pipelines.contains_key(key))
@@ -695,9 +965,13 @@ impl PipelineCache {
         self.background = background;
         let mut ready = true;
         for key in missing {
-            if let Some(built) = self.build_pipeline(device, shaders, key, empty_layout, background)? {
+            if let Some(built) =
+                self.build_pipeline(device, shaders, key, empty_layout, background)?
+            {
                 self.pipelines.insert(key, built);
-            } else if shaders.library.variants[key.variant].role == "forward_opaque" {
+            } else if Self::variant_of(shaders, key)
+                .is_ok_and(|(_, v)| Self::is_forward_role(&v.role))
+            {
                 self.pending_forward.insert(key);
             } else {
                 ready = false;
@@ -714,8 +988,6 @@ impl PipelineCache {
         self.pending_forward.is_empty()
     }
 
-    /// Forward lists can omit individual draws. A depth, shadow or fullscreen
-    /// dependency must be ready before scheduling the corresponding render graph.
     pub(crate) fn prepare_draw(
         &mut self,
         device: &dyn gpu::Device,
@@ -726,8 +998,9 @@ impl PipelineCache {
         if self.pending_forward(&key) {
             return Ok(None);
         }
-        if !self.contains_key(&key) && self.background
-            && shaders.library.variants.get(key.variant).is_some_and(|v| v.role == "forward_opaque")
+        if !self.contains_key(&key)
+            && self.background
+            && Self::variant_of(shaders, key).is_ok_and(|(_, v)| Self::is_forward_role(&v.role))
         {
             let Some(pipe) = self.build_pipeline(device, shaders, key, empty_layout, true)? else {
                 self.pending_forward.insert(key);
@@ -735,11 +1008,10 @@ impl PipelineCache {
             };
             self.pipelines.insert(key, pipe);
         }
-        self.get_or_create(device, shaders, key, empty_layout).map(Some)
+        self.get_or_create(device, shaders, key, empty_layout)
+            .map(Some)
     }
 
-    /// Looks up `key` or compiles and caches the `Pipeline` on demand (enabling `PassTag::Custom`
-    /// and dynamic render target format combinations without requiring manual prewarm).
     pub fn get_or_create(
         &mut self,
         device: &dyn gpu::Device,
@@ -748,7 +1020,8 @@ impl PipelineCache {
         empty_layout: &gpu::BindGroupLayout,
     ) -> Result<&Pipeline> {
         if !self.pipelines.contains_key(&key) {
-            let built = self.build_pipeline(device, shaders, key, empty_layout, false)?
+            let built = self
+                .build_pipeline(device, shaders, key, empty_layout, false)?
                 .ok_or_else(|| Error("synchronous graphics pipeline was not created".into()))?;
             self.pipelines.insert(key, built);
         }
@@ -763,20 +1036,13 @@ impl PipelineCache {
         empty_layout: &gpu::BindGroupLayout,
         background: bool,
     ) -> Result<Option<Pipeline>> {
-        let variant = shaders
-            .library
-            .variants
-            .get(key.variant)
-            .ok_or_else(|| Error(format!("invalid shader variant index {}", key.variant)))?;
+        let (shader, variant) = Self::variant_of(shaders, key)?;
+        let is_geometry = is_geometry_role(&variant.role)
+            || variant.bindings.iter().any(|b| b.group == 2);
+        validate_geometry_binding_groups_v2(shader, variant, is_geometry)?;
 
-        let (pass_kind, material_abi, object_abi) =
-            detect_geometry_abi(&variant.role, &variant.bindings);
-        validate_geometry_binding_groups(variant, pass_kind)?;
-
-        let mut eff_groups = effective_layout_groups(&variant.role, &variant.bindings);
+        let mut eff_groups = effective_layout_groups_v2(&variant.role, &variant.bindings);
         if eff_groups.is_empty() {
-            // Preserve at least an empty @group(0) layout so `Pipeline::group0()` works
-            // uniformly on binding-free test / fullscreen passes.
             eff_groups.push(Vec::new());
         }
 
@@ -801,20 +1067,17 @@ impl PipelineCache {
             }
         }
 
-        let is_geometry = pass_kind.is_some()
-            || eff_groups.get(2).is_some_and(|g2| !g2.is_empty());
-        let uses_instance_slot1 = is_geometry
-            && (object_abi != ObjectAbi::LegacyUniform
-                || matches!(
-                    material_abi,
-                    MaterialAbi::StorageForward | MaterialAbi::StorageCutout
-                ));
-        let uses_lightmap = eff_groups
-            .get(2)
-            .is_some_and(|g2| g2.iter().any(|b| b.name == "lightmap"));
-        let uses_planar_color = eff_groups
-            .get(2)
-            .is_some_and(|g2| g2.iter().any(|b| b.name == "planar_color"));
+        let has_material_group = eff_groups.get(1).is_some_and(|g1| !g1.is_empty());
+        let object_group_kind = classify_object_group_kind(&variant.role, eff_groups.get(2));
+        let vs_inputs = variant
+            .stages
+            .iter()
+            .find(|s| s.kind == Stage::Vertex)
+            .map(|s| s.inputs.as_slice())
+            .unwrap_or(&[]);
+        let uses_instance_slot1 = is_geometry || vs_inputs.iter().any(|i| i.location == 7);
+        let uses_prev_vertex_slot2 = variant.role == "velocity_skinned_opaque"
+            || vs_inputs.iter().any(|i| i.location == 8);
 
         let vertex = shaders.stage(variant, Stage::Vertex)?;
         let fragment = if variant.stages.iter().any(|s| s.kind == Stage::Fragment) {
@@ -866,9 +1129,14 @@ impl PipelineCache {
             format: gpu::VertexFormat::Float32x3,
         }];
 
-        let mut vb_layout = Vec::with_capacity(2);
+        let mut vb_layout = Vec::with_capacity(3);
         if is_geometry {
-            let pos_only = matches!(DepthRoles::classify(&variant.role), Some((_, false)));
+            let needs_extra_mesh_attrs = vs_inputs
+                .iter()
+                .any(|i| (1..=6).contains(&i.location));
+            let pos_only = !needs_extra_mesh_attrs
+                && (matches!(DepthRoles::classify(&variant.role), Some((_, false)))
+                    || variant.role == "velocity_skinned_opaque");
             vb_layout.push(gpu::VertexBufferLayout {
                 stride: VERTEX_STRIDE,
                 step_mode: gpu::VertexStepMode::Vertex,
@@ -880,6 +1148,9 @@ impl PipelineCache {
             });
             if uses_instance_slot1 {
                 vb_layout.push(DRAW_INSTANCE_VERTEX_LAYOUT);
+            }
+            if uses_prev_vertex_slot2 {
+                vb_layout.push(PREV_POSITION_VERTEX_LAYOUT);
             }
         }
 
@@ -902,47 +1173,19 @@ impl PipelineCache {
             DepthRoles::classify(&variant.role),
             Some((DepthRoles::SHADOW, _))
         );
-        let depth = key.depth.map(|format| match variant.role.as_str() {
-            role if DepthRoles::classify(role).is_some()
-                || matches!(role, "velocity" | "pre_depth") =>
-            {
-                gfx::DepthState {
-                    format,
-                    write: true,
-                    compare: gfx::DepthCompare::LessEqual,
-                    bias: if is_shadow {
-                        gfx::DepthBias {
-                            constant: 2,
-                            slope_scale: 2.0,
-                            clamp: 0.0,
-                        }
-                    } else {
-                        gfx::DepthBias::ZERO
-                    },
+        let depth = key.depth.map(|format| gfx::DepthState {
+            format,
+            write: key.depth_write,
+            compare: key.depth_compare,
+            bias: if is_shadow {
+                gfx::DepthBias {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
                 }
-            }
-            "skybox" | "post_exterior" => gfx::DepthState {
-                format,
-                write: false,
-                compare: gfx::DepthCompare::LessEqual,
-                bias: gfx::DepthBias::ZERO,
+            } else {
+                gfx::DepthBias::ZERO
             },
-            _ => gfx::DepthState {
-                format,
-                write: !key.reuse_depth && key.blend == gfx::Blend::Replace && variant.depth_write,
-                compare: if key.reuse_depth {
-                    gfx::DepthCompare::Equal
-                } else {
-                    gfx::DepthCompare::Less
-                },
-                bias: gfx::DepthBias::ZERO,
-            },
-        });
-
-        let cull = key.cull_override.unwrap_or(match variant.cull.as_str() {
-            "back" => gfx::CullMode::Back,
-            "front" => gfx::CullMode::Front,
-            _ => gfx::CullMode::None,
         });
 
         let desc = gpu::GraphicsPipelineDesc {
@@ -954,18 +1197,21 @@ impl PipelineCache {
             colors: &colors,
             depth,
             topology: gfx::Topology::TriangleList,
-            cull,
+            cull: key.cull,
             samples: key.samples.max(1),
         };
-        // Reserve sort IDs in key order, independent of worker completion order.
-        let layout_sig: Vec<usize> = layouts.iter().map(gpu::BindGroupLayout::resource_key).collect();
+
+        let layout_sig: Vec<usize> = layouts
+            .iter()
+            .map(gpu::BindGroupLayout::resource_key)
+            .collect();
         let pipeline_layout_id = *self.layout_ids.entry(layout_sig).or_insert_with(|| {
             self.next_layout_id = self.next_layout_id.saturating_add(1);
             self.next_layout_id
         });
         let shader_program_id = *self
             .program_ids
-            .entry((pipeline_layout_id, key.variant))
+            .entry((pipeline_layout_id, key.shader_idx, key.variant_idx))
             .or_insert_with(|| {
                 let next = self
                     .next_program_per_layout
@@ -979,8 +1225,10 @@ impl PipelineCache {
             key.color,
             key.depth,
             key.samples,
-            key.cull_override,
+            key.cull,
             key.blend,
+            key.depth_write,
+            key.depth_compare,
             key.reuse_depth,
         );
         let raster_id = *self
@@ -1000,21 +1248,25 @@ impl PipelineCache {
             | u32::from(raster_id & 0x0f);
 
         let raw = if background {
-            let Some(raw) = device.prepare_graphics_pipeline(&desc)? else { return Ok(None) };
+            let Some(raw) = device.prepare_graphics_pipeline(&desc)? else {
+                return Ok(None);
+            };
             raw
         } else {
             device.graphics_pipeline(&desc)?
         };
+
         Ok(Some(Pipeline {
             raw,
             layouts,
             group_bindings,
-            pass_kind,
-            material_abi,
-            object_abi,
-            uses_lightmap,
-            uses_planar_color,
+            shader_idx: key.shader_idx,
+            variant_idx: key.variant_idx,
+            is_geometry,
+            has_material_group,
+            object_group_kind,
             uses_instance_slot1,
+            uses_prev_vertex_slot2,
             pipeline_layout_id,
             shader_program_id,
             pso_sort_id,
@@ -1030,11 +1282,53 @@ impl Index<&PipelineKey> for PipelineCache {
     }
 }
 
-fn validate_geometry_binding_groups(
-    variant: &ShaderVariant,
-    pass_kind: Option<CanonicalPassKind>,
+fn is_geometry_role(role: &str) -> bool {
+    matches!(
+        role,
+        "forward_opaque"
+            | "forward_transparent"
+            | "deferred"
+            | "shadow_depth"
+            | "shadow_mask"
+            | "shadow_opaque"
+            | "pre_depth_opaque"
+            | "pre_depth_mask"
+            | "pre_depth_planar_opaque"
+            | "pre_depth_planar_mask"
+            | "velocity_opaque"
+            | "velocity_skinned_opaque"
+            | "velocity_mask"
+    ) || role.starts_with("extra_")
+}
+
+fn classify_object_group_kind(
+    role: &str,
+    g2: Option<&Vec<EffectiveBinding>>,
+) -> ObjectGroupKind {
+    let Some(g2) = g2 else {
+        return ObjectGroupKind::None;
+    };
+    if g2.is_empty() {
+        return ObjectGroupKind::None;
+    }
+    if role == "deferred" {
+        return ObjectGroupKind::Deferred;
+    }
+    if g2.iter().any(|b| b.name == "planar_color") {
+        ObjectGroupKind::Forward
+    } else if g2.iter().any(|b| b.name == "lightmap") {
+        ObjectGroupKind::Deferred
+    } else {
+        ObjectGroupKind::Minimal
+    }
+}
+
+fn validate_geometry_binding_groups_v2(
+    shader: &ShaderEntry,
+    variant: &CompiledVariant,
+    is_geometry: bool,
 ) -> Result<()> {
-    if pass_kind.is_none() || variant.bindings.is_empty() {
+    if !is_geometry || variant.bindings.is_empty() {
         return Ok(());
     }
     const FORBIDDEN_GROUP0: &[&str] = &[
@@ -1052,7 +1346,6 @@ fn validate_geometry_binding_groups(
         "emissive_texture",
         "detail_texture",
         "base_color_sampler",
-        "layer_texels",
         "lightmap",
         "planar_color",
         "albedo",
@@ -1060,22 +1353,19 @@ fn validate_geometry_binding_groups(
     for b in &variant.bindings {
         if b.group == 0 && FORBIDDEN_GROUP0.contains(&b.name.as_str()) {
             return Err(Error(format!(
-                "legacy single-group geometry shader '{}' pass '{}' places '{}' in @group(0); \
-                 upgrade shader to the 3-group ABI (@group(0) Pass, @group(1) Material, @group(2) Object)",
-                variant.shader, variant.pass, b.name
+                "shader '{}' pass '{}' places '{}' in @group(0); \
+                 Shader 2.0 enforces the 3-group ABI (@group(0) Pass, @group(1) Material, @group(2) Object)",
+                shader.path, variant.pass, b.name
             )));
         }
     }
     let has_group2_object = variant.bindings.iter().any(|b| {
-        b.group == 2
-            && b.binding == 0
-            && (matches!(b.kind, BindingKind::Storage { read_only: true })
-                || matches!(b.kind, BindingKind::Uniform))
+        b.group == 2 && b.binding == 0 && matches!(b.kind, BindingKind::Storage { read_only: true })
     });
     if !has_group2_object {
         return Err(Error(format!(
-            "geometry shader '{}' pass '{}' (role '{}') is missing @group(2) @binding(0) Object buffer (storage or dynamic uniform)",
-            variant.shader, variant.pass, variant.role
+            "geometry shader '{}' pass '{}' (role '{}') is missing @group(2) @binding(0) Object storage buffer",
+            shader.path, variant.pass, variant.role
         )));
     }
     Ok(())
@@ -1133,5 +1423,221 @@ fn effective_to_binding(group: u32, e: &EffectiveBinding) -> Binding {
         stages,
         minimum_size: None,
         fields: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fileloader::material_v2::{MaterialBlendMode, MaterialCullMode};
+    use crate::fileloader::shader_v2::{CompiledStageRef, MaterialLayout, StageBlob};
+
+    fn mk_variant(
+        pass: &str,
+        role: &str,
+        values: BTreeMap<String, VariantValue>,
+        scope: &[&str],
+        caps: ShaderCapabilities,
+    ) -> CompiledVariant {
+        let scope_vec: Vec<String> = scope.iter().map(|s| (*s).to_owned()).collect();
+        let hash = compute_variant_key_hash(pass, &values, Some(&scope_vec));
+        CompiledVariant {
+            pass: pass.into(),
+            role: role.into(),
+            variant_key_hash: hash,
+            values,
+            bindings: Vec::new(),
+            stages: vec![CompiledStageRef {
+                kind: Stage::Vertex,
+                entry: "vs".into(),
+                blob_index: 0,
+                constants: vec![],
+                inputs: vec![],
+                workgroup_size: [1, 1, 1],
+            }],
+            capabilities: caps,
+            default_render_state: MaterialRenderState::default(),
+        }
+    }
+
+    #[test]
+    fn strict_shadow_depth_velocity_gating_and_skinned_slot2_routing() {
+        let mut lib = ShaderLibraryV2::default();
+        lib.intern_blob(StageBlob::from_wgsl(String::new()));
+
+        let mut rigid_caps = ShaderCapabilities {
+            shading_model: ShadingModelId::DefaultLit,
+            ..Default::default()
+        };
+        rigid_caps.recompute_fallback_gates(false);
+        assert!(rigid_caps.can_fallback_default_shadow_depth);
+
+        let mut wpo_caps = ShaderCapabilities {
+            shading_model: ShadingModelId::Foliage,
+            has_wpo: true,
+            ..Default::default()
+        };
+        wpo_caps.recompute_fallback_gates(false);
+        assert!(!wpo_caps.can_fallback_default_shadow_depth);
+
+        let mut mask_caps = ShaderCapabilities {
+            shading_model: ShadingModelId::DefaultLit,
+            has_alpha_clip: true,
+            ..Default::default()
+        };
+        mask_caps.recompute_fallback_gates(false);
+        assert!(!mask_caps.can_fallback_default_shadow_depth);
+
+        let mut custom_fwd_caps = ShaderCapabilities {
+            shading_model: ShadingModelId::CustomForward,
+            ..Default::default()
+        };
+        custom_fwd_caps.recompute_fallback_gates(false);
+        assert!(!custom_fwd_caps.supports_deferred);
+
+        // Built-in shadow + velocity system shaders
+        lib.shaders.push(ShaderEntry {
+            uid: AssetUid::deterministic("falx.engine", "/shaders/shadow"),
+            path: "engine/shadow.shader.toml".into(),
+            name: "Shadow".into(),
+            variants: vec![mk_variant("shadow", "shadow_depth", BTreeMap::new(), &[], Default::default())],
+            ..Default::default()
+        });
+        lib.shaders.push(ShaderEntry {
+            uid: AssetUid::deterministic("falx.engine", "/shaders/velocity"),
+            path: "engine/velocity.shader.toml".into(),
+            name: "GeometryPrepass".into(),
+            variants: vec![
+                mk_variant("pre-depth-opaque", "pre_depth_opaque", BTreeMap::new(), &[], Default::default()),
+                mk_variant("velocity-opaque", "velocity_opaque", BTreeMap::new(), &[], Default::default()),
+                mk_variant("velocity-skinned-opaque", "velocity_skinned_opaque", BTreeMap::new(), &[], Default::default()),
+            ],
+            ..Default::default()
+        });
+
+        // Custom Foliage shader with USE_WIND switch (false => rigid, true => WPO!)
+        let wind_uid = AssetUid::deterministic("falx.test", "/shaders/wind_foliage");
+        let wind_scope = ["USE_ALPHA_MASK", "USE_WIND"];
+        let k_off = BTreeMap::from([
+            ("USE_ALPHA_MASK".into(), VariantValue::Bool(false)),
+            ("USE_WIND".into(), VariantValue::Bool(false)),
+        ]);
+        let k_on = BTreeMap::from([
+            ("USE_ALPHA_MASK".into(), VariantValue::Bool(false)),
+            ("USE_WIND".into(), VariantValue::Bool(true)),
+        ]);
+        let k_mask = BTreeMap::from([
+            ("USE_ALPHA_MASK".into(), VariantValue::Bool(true)),
+            ("USE_WIND".into(), VariantValue::Bool(false)),
+        ]);
+        lib.shaders.push(ShaderEntry {
+            uid: wind_uid,
+            path: "assets/shaders/wind_foliage.shader.toml".into(),
+            name: "WindFoliage".into(),
+            shading_model: ShadingModelId::Foliage,
+            layout: MaterialLayout::build(&[], vec![], vec![]).unwrap(),
+            inferred_pass_keywords: BTreeMap::from([
+                ("forward".into(), vec!["USE_ALPHA_MASK".into(), "USE_WIND".into()]),
+                ("gbuffer".into(), vec!["USE_ALPHA_MASK".into(), "USE_WIND".into()]),
+                ("shadow".into(), vec!["USE_ALPHA_MASK".into(), "USE_WIND".into()]),
+                ("pre_depth".into(), vec!["USE_ALPHA_MASK".into(), "USE_WIND".into()]),
+                ("velocity".into(), vec!["USE_ALPHA_MASK".into(), "USE_WIND".into()]),
+            ]),
+            default_keywords: k_off.clone(),
+            variants: vec![
+                mk_variant("forward", "forward_opaque", k_off.clone(), &wind_scope, rigid_caps.clone()),
+                mk_variant("forward", "forward_opaque", k_on.clone(), &wind_scope, wpo_caps.clone()),
+                mk_variant("forward", "forward_opaque", k_mask.clone(), &wind_scope, mask_caps.clone()),
+                mk_variant("gbuffer", "deferred", k_off.clone(), &wind_scope, rigid_caps.clone()),
+                mk_variant("shadow", "shadow_depth", k_on.clone(), &wind_scope, wpo_caps.clone()),
+                mk_variant("shadow", "shadow_mask", k_mask.clone(), &wind_scope, mask_caps.clone()),
+                mk_variant("pre_depth", "pre_depth_opaque", k_on.clone(), &wind_scope, wpo_caps.clone()),
+                mk_variant("velocity", "velocity_opaque", k_on.clone(), &wind_scope, wpo_caps.clone()),
+            ],
+            ..Default::default()
+        });
+
+        // CustomForward shader
+        let toon_uid = AssetUid::deterministic("falx.test", "/shaders/toon");
+        lib.shaders.push(ShaderEntry {
+            uid: toon_uid,
+            path: "assets/shaders/toon.shader.toml".into(),
+            name: "Toon".into(),
+            shading_model: ShadingModelId::CustomForward,
+            variants: vec![mk_variant(
+                "forward",
+                "forward_opaque",
+                BTreeMap::new(),
+                &[],
+                custom_fwd_caps,
+            )],
+            ..Default::default()
+        });
+
+        let index = ShaderIndex::build(&lib);
+        let rs_opaque = MaterialRenderState::default();
+        let rs_mask = MaterialRenderState {
+            blend: MaterialBlendMode::Mask,
+            cull: MaterialCullMode::None,
+            ..Default::default()
+        };
+
+        // 1. USE_WIND = false (opaque) -> safely falls back to engine/shadow & engine/velocity!
+        let kw_off = BTreeMap::from([("USE_WIND".into(), VariantValue::Bool(false))]);
+        let s_off = index
+            .resolve_pass_v2(wind_uid, PassTag::ShadowDepth, &kw_off, rs_opaque, false, false, None, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lib.shaders[s_off.shader_idx as usize].path, "engine/shadow.shader.toml");
+
+        let v_rigid = index
+            .resolve_pass_v2(wind_uid, PassTag::Velocity, &kw_off, rs_opaque, false, false, None, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lib.shaders[v_rigid.shader_idx as usize].path, "engine/velocity.shader.toml");
+        assert_eq!(
+            lib.shaders[v_rigid.shader_idx as usize].variants[v_rigid.variant_idx as usize].role,
+            "velocity_opaque"
+        );
+
+        // Skinned rigid opaque -> routes to velocity_skinned_opaque (Slot 2)!
+        let v_skinned = index
+            .resolve_pass_v2(wind_uid, PassTag::Velocity, &kw_off, rs_opaque, true, false, None, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lib.shaders[v_skinned.shader_idx as usize].variants[v_skinned.variant_idx as usize].role,
+            "velocity_skinned_opaque"
+        );
+
+        // 2. USE_WIND = true (active WPO) -> NEVER falls back to Default; runs WindFoliage's own passes!
+        let kw_on = BTreeMap::from([("USE_WIND".into(), VariantValue::Bool(true))]);
+        for tag in [PassTag::ShadowDepth, PassTag::PreDepth, PassTag::Velocity] {
+            let key = index
+                .resolve_pass_v2(wind_uid, tag, &kw_on, rs_opaque, false, false, None, None, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                lib.shaders[key.shader_idx as usize].uid, wind_uid,
+                "active WPO must run its own synthesized {tag:?} pass"
+            );
+        }
+
+        // 3. AlphaMask -> NEVER falls back to Default Shadow; runs WindFoliage's own shadow_mask pass!
+        let s_mask = index
+            .resolve_pass_v2(wind_uid, PassTag::ShadowDepth, &kw_off, rs_mask, false, false, None, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lib.shaders[s_mask.shader_idx as usize].uid, wind_uid);
+        assert_eq!(s_mask.cull, gfx::CullMode::None);
+
+        // 4. CustomForward never supports Deferred
+        assert!(!index.capabilities_for(toon_uid, &BTreeMap::new(), rs_opaque).supports_deferred);
+        assert!(
+            index
+                .resolve_pass_v2(toon_uid, PassTag::Deferred, &BTreeMap::new(), rs_opaque, false, true, None, None, false)
+                .unwrap()
+                .is_none()
+        );
     }
 }

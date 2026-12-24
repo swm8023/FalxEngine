@@ -691,7 +691,7 @@ impl Application {
 mod tests {
     use super::*;
     use crate::fileloader::{
-        cooked::{MaterialAsset, MeshRendererData, RenderBundle},
+        cooked::{MeshRendererData, RenderBundle, ResolvedMaterialV2},
         uid::{AssetUid, builtin_uids},
     };
     use crate::foundation::Transform;
@@ -785,7 +785,7 @@ mod tests {
         let mut app = Application::default();
         let mat_uid = AssetUid::deterministic("test", "/assets/mat/dynamic");
         app.assets
-            .upsert_material(mat_uid, Arc::new(MaterialAsset::default_pbr()));
+            .upsert_material(mat_uid, Arc::new(ResolvedMaterialV2::default_standard_lit()));
 
         let scene = SceneAsset {
             lighting_path: Default::default(),
@@ -832,15 +832,21 @@ mod tests {
         app.render(d1).unwrap();
 
         // Frame 2: hot-swap material asset in place -> ZERO entity dirties in SceneDelta!
-        let mut updated_mat = MaterialAsset::default_pbr();
-        updated_mat.roughness = 0.85;
+        let mut updated_mat = ResolvedMaterialV2::default_standard_lit();
+        updated_mat.params.insert(
+            "roughness".into(),
+            crate::fileloader::material_v2::ParamValue::F32(0.85),
+        );
         app.assets.upsert_material(mat_uid, Arc::new(updated_mat));
         let d2 = app.game(0.0).unwrap();
         assert!(d2[0].0.transforms.is_empty());
         assert!(d2[0].0.render_states.is_empty());
         let (ver, live) = app.assets.get_material_by_uid(mat_uid).unwrap();
         assert_eq!(ver, 2);
-        assert!((live.roughness - 0.85).abs() < 1e-6);
+        assert_eq!(
+            live.params.get("roughness"),
+            Some(&crate::fileloader::material_v2::ParamValue::F32(0.85))
+        );
         app.render(d2).unwrap();
 
         // Frame 3: mutate ONLY LocalTransform -> ONLY Transform bucket fires, RenderState empty!

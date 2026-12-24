@@ -1,27 +1,27 @@
 use crate::{
     Result,
     export::Target,
-    shader_build::{self, ShaderTarget},
+    shader_build::ShaderTarget,
 };
 use falx_build::{
     cook::{CookStats, DiskCooker, collect_project_export_roots},
     material_v2::MaterialInheritanceGraph,
     meta::CookPlatform,
     pak::build_paks_v3_from_store,
-    project::{MaterialToml, ProjectManifest, RenderSettings},
+    project::{ProjectManifest, RenderSettings},
     registry::{AssetRegistry, scan_store},
     store::{DiskWorkspaceStore, MemoryWorkspaceStore, WorkspaceStore},
 };
 use falx_editor::project::DirectoryProject;
 use falx_runtime::fileloader::{
-    cooked::{AlphaMode, BootManifest, CookedAsset},
+    cooked::{BootManifest, CookedAsset},
     material_v2::MaterialRenderState,
-    shader::{ShaderArtifact, ShaderLibrary, ShaderRequest, VariantValue},
-    shader_v2::ShaderLibraryV2,
+    shader::VariantValue,
+    shader_v2::{ShaderLibraryV2, StageBlobPayload},
     ui_asset::BOOT_MANIFEST_VERSION,
     uid::{AssetUid, ResourceKind, builtin_uids},
 };
-use falx_shader_build::v2::{ShaderCompileRequestV2, build_library_v2};
+use falx_shader_build::v2::{ShaderCompileRequestV2, build_library_v2, compile_single_shader_v2};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -127,155 +127,6 @@ pub fn load_project_store(path: &Path) -> Result<LoadedProject> {
     } else {
         Err(format!("project path not found: {}", path.display()).into())
     }
-}
-
-fn lit_request(use_alpha_mask: bool) -> ShaderRequest {
-    let mut req = ShaderRequest::new(LIT);
-    req.material
-        .insert("USE_ALPHA_MASK".into(), VariantValue::Bool(use_alpha_mask));
-    req
-}
-
-/// Builds the built-in Web shader library embedded alongside the browser editor (`dist/editor/shaders.fshader`).
-pub fn editor_shader_library(root: &Path) -> Result<ShaderLibrary> {
-    let requests = vec![
-        lit_request(false),
-        lit_request(true),
-        ShaderRequest::new(SHADOW),
-        ShaderRequest::new(SKYBOX),
-        ShaderRequest::new(TONE_MAP),
-        ShaderRequest::new(POST),
-        ShaderRequest::new(VELOCITY),
-        ShaderRequest::new(SKINNING),
-        ShaderRequest::new(LIGHT_TILES),
-        ShaderRequest::new(UI),
-    ];
-    let mut library =
-        shader_build::build_assets(root, &BTreeMap::new(), &requests, ShaderTarget::Web)?;
-    library
-        .shader_uids
-        .insert(builtin_uids::lit_shader().to_canonical(), LIT.into());
-    library
-        .shader_uids
-        .insert(builtin_uids::ui_shader().to_canonical(), UI.into());
-    Ok(library)
-}
-
-fn shader_declared_variants(bytes: &[u8]) -> BTreeSet<String> {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return BTreeSet::new();
-    };
-    let Ok(val) = toml::from_str::<toml::Value>(text) else {
-        return BTreeSet::new();
-    };
-    val.get("variants")
-        .and_then(|v| v.as_table())
-        .map(|tbl| tbl.keys().cloned().collect())
-        .unwrap_or_default()
-}
-
-fn custom_shader_request(
-    shader_path: &str,
-    declared: &BTreeSet<String>,
-    use_base_color_texture: bool,
-    use_alpha_mask: bool,
-) -> ShaderRequest {
-    let mut req = ShaderRequest::new(shader_path);
-    if declared.contains("USE_BASE_COLOR_TEXTURE") {
-        req.material.insert(
-            "USE_BASE_COLOR_TEXTURE".into(),
-            VariantValue::Bool(use_base_color_texture),
-        );
-    }
-    if declared.contains("USE_ALPHA_MASK") {
-        req.material
-            .insert("USE_ALPHA_MASK".into(), VariantValue::Bool(use_alpha_mask));
-    }
-    req
-}
-
-/// Builds the minimal shader library required by a project stored in `store`, reading only
-/// lightweight `.material.toml`, `.shader.toml`, and `.wesl` files (zero image reads).
-pub fn project_shader_library_from_store(
-    root: &Path,
-    store: &dyn WorkspaceStore,
-    registry: &AssetRegistry,
-    target: ShaderTarget,
-) -> Result<ShaderLibrary> {
-    let mut lit_masks = BTreeSet::new();
-    lit_masks.insert(false);
-
-    let mut custom_shaders: BTreeMap<AssetUid, String> = BTreeMap::new();
-    let mut custom_combos: BTreeMap<String, BTreeSet<(bool, bool)>> = BTreeMap::new();
-    for rec in registry.records.values() {
-        if rec.kind == ResourceKind::ShaderLibrary && !rec.is_builtin {
-            custom_shaders.insert(rec.uid, rec.source_file.clone());
-            let entry = custom_combos.entry(rec.source_file.clone()).or_default();
-            entry.insert((false, false));
-            entry.insert((true, false));
-        }
-    }
-
-    let mut shader_sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for path in store.list_files()? {
-        if path.starts_with("assets/") && path.ends_with(".material.toml") {
-            let bytes = store.read_file(&path)?;
-            let mat = MaterialToml::parse(&path, &bytes)?;
-            let is_mask = mat.alpha_mode == AlphaMode::Mask;
-            if let Some(custom_path) = custom_shaders.get(&mat.shader) {
-                custom_combos
-                    .entry(custom_path.clone())
-                    .or_default()
-                    .insert((mat.base_color_texture.is_some(), is_mask));
-            } else {
-                lit_masks.insert(is_mask);
-            }
-        } else if path.ends_with(".wesl") || path.ends_with(".shader.toml") {
-            shader_sources.insert(path.clone(), store.read_file(&path)?);
-        }
-    }
-
-    if registry
-        .records
-        .values()
-        .any(|r| r.kind == ResourceKind::Material && r.sub_name.is_some())
-    {
-        lit_masks.extend([false, true]);
-    }
-
-    let mut requests = Vec::new();
-    for mask in lit_masks {
-        requests.push(lit_request(mask));
-    }
-    for (shader_path, combos) in &custom_combos {
-        let declared = shader_sources
-            .get(shader_path)
-            .map(|b| shader_declared_variants(b))
-            .unwrap_or_default();
-        for &(tex, mask) in combos {
-            requests.push(custom_shader_request(shader_path, &declared, tex, mask));
-        }
-    }
-    requests.push(ShaderRequest::new(SHADOW));
-    requests.push(ShaderRequest::new(SKYBOX));
-    requests.push(ShaderRequest::new(TONE_MAP));
-    requests.push(ShaderRequest::new(POST));
-    requests.push(ShaderRequest::new(VELOCITY));
-    requests.push(ShaderRequest::new(SKINNING));
-    requests.push(ShaderRequest::new(LIGHT_TILES));
-    requests.push(ShaderRequest::new(UI));
-
-    let mut library = shader_build::build_assets(root, &shader_sources, &requests, target)?;
-    library
-        .shader_uids
-        .insert(builtin_uids::lit_shader().to_canonical(), LIT.into());
-    library
-        .shader_uids
-        .insert(builtin_uids::ui_shader().to_canonical(), UI.into());
-    for (uid, path) in custom_shaders {
-        library.shader_uids.insert(uid.to_canonical(), path);
-    }
-    Ok(library)
 }
 
 /// Collects all Shader 2.0 compile requests for a project by resolving every 2.0 material
@@ -407,15 +258,16 @@ pub fn project_shader_library_v2_from_store(
 
 /// Builds the built-in Web Shader 2.0 library (with `ShaderUiSchema`) for editor startup.
 pub fn editor_shader_library_v2(root: &Path) -> Result<ShaderLibraryV2> {
-    let mut lit_sets = vec![BTreeMap::new()];
-    lit_sets.push(BTreeMap::from([(
-        "USE_ALPHA_MASK".into(),
-        VariantValue::Bool(true),
-    )]));
-    lit_sets.push(BTreeMap::from([(
-        "USE_BASE_COLOR_MAP".into(),
-        VariantValue::Bool(true),
-    )]));
+    let lit_sets = vec![
+        BTreeMap::new(),
+        BTreeMap::from([("USE_ALPHA_MASK".into(), VariantValue::Bool(true))]),
+        BTreeMap::from([("USE_PLANAR_CLIP".into(), VariantValue::Bool(true))]),
+        BTreeMap::from([
+            ("USE_ALPHA_MASK".into(), VariantValue::Bool(true)),
+            ("USE_PLANAR_CLIP".into(), VariantValue::Bool(true)),
+        ]),
+        BTreeMap::from([("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true))]),
+    ];
     let mut requests = vec![
         ShaderCompileRequestV2 {
             manifest_path: LIT.to_owned(),
@@ -462,8 +314,8 @@ pub fn build_paks_from_store(
     settings: &RenderSettings,
     registry: &AssetRegistry,
     target: Target,
-) -> Result<(BTreeMap<String, Vec<u8>>, ShaderLibrary)> {
-    let library = project_shader_library_from_store(root, store, registry, target.shader_target())?;
+) -> Result<(BTreeMap<String, Vec<u8>>, ShaderLibraryV2)> {
+    let library = project_shader_library_v2_from_store(root, store, registry, target, false)?;
     let roots = collect_project_export_roots(manifest, registry);
     let web_lib = (target == Target::Web).then_some(&library);
     let paks = build_paks_v3_from_store(
@@ -479,7 +331,7 @@ pub fn build_paks_from_store(
 
 pub struct ExportAssets {
     pub paks: BTreeMap<String, Vec<u8>>,
-    pub library: ShaderLibrary,
+    pub library: ShaderLibraryV2,
     pub boot_json: Vec<u8>,
     pub binding: Option<String>,
 }
@@ -505,7 +357,7 @@ pub fn export_assets(
             binding: None,
         });
     };
-    let library = ShaderLibrary::default();
+    let library = ShaderLibraryV2::default();
     let paks = BTreeMap::new();
     let boot_json = serde_json::to_vec(&crate::release::ticket(project, target)?)?;
     let binding = Some(cloud::binding(addr, &boot_json));
@@ -620,21 +472,27 @@ pub fn web_boot_manifest_json(
 }
 
 pub fn verification_shader(root: &Path, target: ShaderTarget) -> Result<Vec<u8>> {
-    let library = shader_build::build_assets(
+    let single = compile_single_shader_v2(
         root,
         &BTreeMap::new(),
-        &[ShaderRequest::new("compute-check.shader.toml")],
+        &ShaderCompileRequestV2::default_only("compute-check.shader.toml"),
         target,
-    )?;
-    let stage = library
+    )
+    .map_err(|e| format!("compute verification shader failed: {e}"))?;
+    let stage = single
+        .entry
         .variants
         .first()
         .and_then(|variant| variant.stages.first())
         .ok_or("missing compute verification stage")?;
-    match &stage.artifact {
-        ShaderArtifact::Wgsl(source) => Ok(library.sources[source].as_bytes().to_vec()),
-        ShaderArtifact::Dxil(bytes) => Ok(bytes.clone()),
-        ShaderArtifact::Spirv(words) => {
+    let blob = single
+        .blobs
+        .get(stage.blob_index as usize)
+        .ok_or("missing compute verification blob")?;
+    match &blob.payload {
+        StageBlobPayload::Wgsl(source) => Ok(source.as_bytes().to_vec()),
+        StageBlobPayload::Dxil(bytes) => Ok(bytes.clone()),
+        StageBlobPayload::Spirv(words) => {
             Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect())
         }
     }
@@ -780,7 +638,7 @@ mod tests {
             )
             .unwrap();
             assert!(cloud.paks.is_empty());
-            assert!(cloud.library.variants.is_empty());
+            assert!(cloud.library.shaders.is_empty());
             let ticket: serde_json::Value = serde_json::from_slice(&cloud.boot_json).unwrap();
             assert!(ticket.get("entry_scene").is_none());
             assert_eq!(ticket["project"], "fixture");

@@ -466,7 +466,8 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use falx_runtime::fileloader::{
-        cooked::{CookedAsset, MaterialAsset, SceneAsset},
+        cooked::{CookedAsset, SceneAsset},
+        material_v2::ResolvedMaterialV2,
         mount::{PakV3Input, PakV3Writer},
         uid::{PackagePath, ResourceKind},
     };
@@ -519,7 +520,7 @@ mod tests {
         let scene_uid = AssetUid::deterministic("test", "/assets/scenes/main");
         let mat_uid = AssetUid::deterministic("test", "/assets/materials/body");
         let scene_bytes = CookedAsset::Scene(SceneAsset::default()).encode().unwrap();
-        let mat_bytes = CookedAsset::Material(MaterialAsset::default_pbr())
+        let mat_bytes = CookedAsset::Material(ResolvedMaterialV2::default_standard_lit())
             .encode()
             .unwrap();
         let pak_bytes = PakV3Writer::write(

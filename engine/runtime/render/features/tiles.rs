@@ -65,13 +65,15 @@ impl TileProgram {
     pub(crate) fn new(device: &dyn gpu::Device, shaders: PbrShaders<'_>) -> Result<Self> {
         let variant = shaders
             .library
-            .variants
+            .shaders
             .iter()
-            .find(|s| s.role == "build_light_tiles")
+            .flat_map(|s| s.variants.iter())
+            .find(|v| v.role == "build_light_tiles")
             .ok_or_else(|| Error("missing build_light_tiles".into()))?;
         let stage = shaders.stage(variant, Stage::Compute)?;
         let entries: Vec<_> =
-            crate::fileloader::shader::effective_layout_groups(&variant.role, &variant.bindings)[0]
+            crate::fileloader::shader_v2::effective_layout_groups_v2(&variant.role, &variant.bindings)
+                [0]
                 .iter()
                 .map(super::pso::effective_to_gpu_layout_entry)
                 .collect();

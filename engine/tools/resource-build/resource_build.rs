@@ -3,6 +3,7 @@ pub mod cook;
 pub mod ibl;
 pub mod import_gltf;
 pub mod import_texture;
+pub mod legacy_v1_toml;
 pub mod material_v2;
 pub mod meta;
 pub mod pak;

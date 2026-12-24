@@ -26,6 +26,54 @@ pub use sync::{
     SceneDelta, ScenePrimitive, TransformDelta, compute_world_aabb, extract_world_delta,
 };
 
+/// GBuffer / Material debug visualization modes (`deferred_lighting.wesl` `debug_mode.x = 0..8`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum DebugViewMode {
+    #[default]
+    Lit = 0,
+    BaseColor = 1,
+    Normal = 2,
+    Roughness = 3,
+    Metallic = 4,
+    Ao = 5,
+    Emissive = 6,
+    ShadingModel = 7,
+    Velocity = 8,
+}
+
+impl DebugViewMode {
+    pub fn parse(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "lit" | "default" | "none" => Ok(Self::Lit),
+            "base_color" | "albedo" => Ok(Self::BaseColor),
+            "normal" | "world_normal" => Ok(Self::Normal),
+            "roughness" => Ok(Self::Roughness),
+            "metallic" => Ok(Self::Metallic),
+            "ao" | "occlusion" => Ok(Self::Ao),
+            "emissive" => Ok(Self::Emissive),
+            "shading_model" => Ok(Self::ShadingModel),
+            "velocity" | "motion" => Ok(Self::Velocity),
+            other => Err(Error(format!("unknown debug view mode '{other}'"))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lit => "lit",
+            Self::BaseColor => "base_color",
+            Self::Normal => "normal",
+            Self::Roughness => "roughness",
+            Self::Metallic => "metallic",
+            Self::Ao => "ao",
+            Self::Emissive => "emissive",
+            Self::ShadingModel => "shading_model",
+            Self::Velocity => "velocity",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RenderPipeline {
     pub id: PipelineId,
@@ -98,6 +146,7 @@ pub fn render_frame(
                 exposure: camera.exposure,
                 shadow_map_size: pipeline.shadow_map_size,
                 environment: scene.active_environment(),
+                global_params: scene.global_params,
                 lights,
                 objects: std::sync::Arc::clone(&objects),
                 assets: scene.assets.clone(),

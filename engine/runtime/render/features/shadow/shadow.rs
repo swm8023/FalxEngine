@@ -18,7 +18,7 @@ use crate::render::scene_draw::{CullFrustum, CullViewId, RendererListFilter};
 use crate::rhi::{gfx, gpu};
 
 /// Exact inputs which can change depth. Camera jitter, radiance, flicker and
-/// the time of day within a flame animation do not invalidate static casters.
+/// non-WPO material edits do not invalidate static casters.
 #[derive(PartialEq)]
 pub struct Caster {
     pub skin: Option<crate::render::skinning::SkinPose>,
@@ -27,7 +27,8 @@ pub struct Caster {
     pub version: u64,
     pub submesh: usize,
     pub both: bool,
-    pub mask: Option<(AssetUid, u64, Option<u64>)>,
+    /// Dynamic hash covering WPO time/wind and AlphaClip texture versions (None for static rigid opaque).
+    pub dynamic_stamp: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -274,10 +275,12 @@ impl RenderFeature for ShadowFeature {
             return Ok(());
         };
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
-        let shadow_pipe = view
-            .shader_index
-            .shadow(false, false)
-            .or_else(|| view.shader_index.shadow(true, false));
+        let shadow_pipe = view.shader_index.shadow_default_key(false);
+        let user_globals_buf = view
+            .prepared
+            .view_pass_data
+            .as_ref()
+            .map(|p| p.user_globals_buf.clone());
 
         if update.tiles.is_empty() {
             view.prepared.shadow_had_draws = false;
@@ -339,8 +342,13 @@ impl RenderFeature for ShadowFeature {
                 submit_renderer_list_with_group0(ctx, list_id, pipe_key, |ctx, g0_pipe| {
                     ctx.build_named_bind_group(
                         |env| env.pipelines[&g0_pipe].group0(),
-                        |_res, _env, binder| {
+                        |_res, env, binder| {
                             binder.bind_external_buffer("shadow", uniform);
+                            crate::render::features::bind_v2_static_group0_tail(
+                                binder,
+                                user_globals_buf.as_ref(),
+                                env.globals,
+                            );
                             Ok(())
                         },
                     )

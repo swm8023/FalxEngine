@@ -3,8 +3,8 @@ use crate::ecs::{
     WorldInstanceId, ecs_stage,
 };
 use crate::fileloader::cooked::{
-    AnimationClipAsset, IblAsset, LightData, Lightmap, MaterialAsset, MeshAsset, ReflectionProbe,
-    SceneAsset,
+    AnimationClipAsset, IblAsset, LightData, Lightmap, MeshAsset, ReflectionProbe,
+    ResolvedMaterialV2, SceneAsset,
 };
 use crate::foundation::math::Mat4;
 use crate::foundation::{
@@ -14,9 +14,11 @@ use std::collections::HashMap;
 
 pub mod animation;
 pub mod assets;
+pub mod dynamic_material;
 pub mod hierarchy;
 
 pub use assets::{AssetHandle, AssetStore};
+pub use dynamic_material::{DynamicMaterial, ParamHandle};
 
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub struct Name(pub String);
@@ -47,13 +49,36 @@ pub struct Visibility(pub bool);
 #[derive(Component, Debug, Clone, PartialEq)]
 pub struct MeshRenderer {
     pub mesh: AssetHandle<MeshAsset>,
-    pub materials: Vec<Option<AssetHandle<MaterialAsset>>>,
+    pub materials: Vec<Option<AssetHandle<ResolvedMaterialV2>>>,
     pub cast_shadow: bool,
     pub receive_shadow: bool,
     pub lightmap: Option<Lightmap>,
     /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
     pub reflection_plane: Option<[f32; 4]>,
     pub render_layer_mask: u32,
+}
+
+/// Per-entity custom shader parameters mapped directly to `Object.custom_data` (`array<vec4<f32>, 2>`).
+/// Mutating this component never breaks material SRP batching.
+#[derive(Component, Debug, Clone, Copy, Default, PartialEq)]
+pub struct RenderCustomData(pub [[f32; 4]; 2]);
+
+/// Global/view-level shader parameters uploaded to `@group(0) @binding(12) user_globals`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlobalRenderParams {
+    /// `(dir.x, dir.y, dir.z, strength)` wind vector for WPO foliage/cloth shaders.
+    pub wind: [f32; 4],
+    /// Up to 8 user-defined `vec4<f32>` global shader slots.
+    pub custom: [[f32; 4]; 8],
+}
+
+impl Default for GlobalRenderParams {
+    fn default() -> Self {
+        Self {
+            wind: [1.0, 0.0, 0.0, 0.0],
+            custom: [[0.0; 4]; 8],
+        }
+    }
 }
 
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
@@ -128,6 +153,7 @@ pub struct EntityHandle {
 pub struct World {
     pub post_process: crate::render::PostProcessSettings,
     pub bypass_post_process: bool,
+    pub global_params: GlobalRenderParams,
     pub id: WorldId,
     pub instance_id: WorldInstanceId,
     pub ecs: EcsWorld,
@@ -145,6 +171,7 @@ impl World {
         Self {
             post_process: Default::default(),
             bypass_post_process: false,
+            global_params: GlobalRenderParams::default(),
             id,
             instance_id: WorldInstanceId::next(),
             ecs: EcsWorld::new(),

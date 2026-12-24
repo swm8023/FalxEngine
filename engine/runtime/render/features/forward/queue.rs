@@ -1,21 +1,30 @@
-//! One scene walk per view for mesh variants, shadow casters, lens apertures, and PassTag prewarming.
+//! One scene walk per view for Shader 2.0 variants, shadow casters, lens apertures, and PassTag prewarming.
 //! Prewarm and RendererList preparation consume the same view-local decisions.
 use super::*;
+use crate::fileloader::{
+    material_v2::MaterialRenderState,
+    shader::VariantValue,
+    shader_v2::ShaderCapabilities,
+};
 use crate::render::features::{
     DEPTH, OFFSCREEN, PbrShaders, SCENE_COLOR, ShaderIndex, primary_scene_color_format,
     tiles::LightingPath,
 };
 use crate::render::scene_draw::PassTag;
-use crate::render::{Frame, TargetKind};
-use std::collections::{HashMap, HashSet};
+use crate::render::{DebugViewMode, Frame, TargetKind};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct MaterialSummary {
     pub shader_uid: AssetUid,
-    pub use_base_color_texture: bool,
+    pub keywords: BTreeMap<String, VariantValue>,
+    pub render_state: MaterialRenderState,
     pub alpha_mode: AlphaMode,
     pub double_sided: bool,
     pub transmissive: bool,
+    pub capabilities: ShaderCapabilities,
+    pub extra_pass_count: u16,
 }
 
 #[derive(Default)]
@@ -25,7 +34,7 @@ pub(crate) struct ViewQueue {
     pub skinning: Vec<crate::render::skinning::Dispatch>,
     pub post: Option<post::Plan>,
     pub transmitting: bool,
-    pub custom_vertices: bool,
+    pub max_extra_passes: u16,
     pub lenses: Vec<planar::optics::Lens>,
     pub casters: Vec<shadow::Caster>,
     pub meshes: Vec<Option<PreparedMesh>>,
@@ -48,6 +57,8 @@ impl FrameQueue {
         present_format: Option<gfx::Format>,
         full: bool,
         preferred: LightingPath,
+        debug_view_mode: DebugViewMode,
+        animation_seconds: f32,
         keys: &mut HashSet<PipelineKey>,
     ) -> Result<Self> {
         let mut features = Self::default();
@@ -62,10 +73,7 @@ impl FrameQueue {
         {
             keys.insert(k);
         }
-        if let Some(k) = shader_index.shadow(false, false) {
-            keys.insert(k);
-        }
-        if let Some(k) = shader_index.shadow(true, false) {
+        if let Some(k) = shader_index.shadow_default_key(false) {
             keys.insert(k);
         }
 
@@ -73,7 +81,6 @@ impl FrameQueue {
             && preferred.tiled()
             && shader_index.has_builtin("build_light_tiles")
             && shader_index.has_builtin("velocity_opaque")
-            && shader_index.has_builtin("velocity_mask")
             && device.supports_texture(
                 DEPTH,
                 gpu::TextureUsage::RENDER_ATTACHMENT | gpu::TextureUsage::SAMPLED,
@@ -131,15 +138,9 @@ impl FrameQueue {
                     .objects
                     .iter()
                     .any(|obj| obj.reflection_plane.is_some());
-            let mut base_fwd = shader_index.forward(
-                builtin_uids::lit_shader(),
-                false,
-                AlphaMode::Opaque,
-                false,
-                false,
-            )?;
-            base_fwd.color = Some(primary_scene_fmt);
-            keys.insert(base_fwd);
+            keys.insert(shader_index.default_forward_key(primary_scene_fmt)?);
+
+            let mut skinned_materials: HashSet<AssetUid> = HashSet::new();
             let mut meshes = Vec::with_capacity(pass.objects.len());
             for (obj_idx, obj) in pass.objects.iter().enumerate() {
                 let Some(mesh) = cache
@@ -149,7 +150,8 @@ impl FrameQueue {
                     meshes.push(None);
                     continue;
                 };
-                let mut static_vertices = obj.skin.is_none();
+                let is_skinned = obj.skin.is_some();
+                let mut static_vertices = !is_skinned;
                 let mut standard_vertices = true;
                 let mesh = if let Some(pose) = &obj.skin {
                     let (geometry, job) = cache.skinning.prepare(
@@ -173,65 +175,80 @@ impl FrameQueue {
                         .map(|h| h.uid)
                         .or(sub.default_material)
                         .unwrap_or_else(builtin_uids::default_material);
-                    let mat = cache.material(device, &pass.assets, mat_uid)?;
-                    let summary = MaterialSummary {
-                        shader_uid: mat.shader_uid,
-                        use_base_color_texture: mat.use_base_color_texture,
-                        alpha_mode: mat.alpha_mode,
-                        double_sided: mat.double_sided,
-                        transmissive: mat.transmissive,
-                    };
-                    let is_builtin_lit = summary.shader_uid == builtin_uids::lit_shader();
-                    let has_deferred_pass =
-                        shader_index.has_deferred_for(summary.shader_uid, summary.alpha_mode);
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        view.materials.entry(mat_uid)
-                    {
-                        entry.insert(summary);
-                        if matches!(summary.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask) {
-                            if !is_builtin_lit
-                                && !has_deferred_pass
-                                && !pre_tag.is_some_and(|tag| {
-                                    let role = if tag == PassTag::Velocity {
-                                        "velocity"
-                                    } else {
-                                        "pre_depth"
-                                    };
-                                    shader_index.has_custom_pass(summary.shader_uid, role)
-                                })
-                            {
-                                view.custom_vertices = true;
-                            }
-                            if view.lighting.deferred() {
-                                // Route materials without a deferred entry or built-in materials with
-                                // mutually exclusive multi-lobe combinations per-draw to ForwardOpaqueExtras.
-                                if summary.transmissive
-                                    || !has_deferred_pass
-                                    || (is_builtin_lit && !mat.deferred_compatible)
-                                {
-                                    view.forward_only.insert(mat_uid);
-                                } else {
-                                    has_deferred = true;
-                                }
+                    let (_resolved_uid, mat_ver, mat) =
+                        GpuResourceCache::resolve_material_asset(&pass.assets, mat_uid)?;
+                    if is_skinned {
+                        skinned_materials.insert(mat_uid);
+                    }
+                    let summary = if let Some(existing) = view.materials.get(&mat_uid) {
+                        existing.clone()
+                    } else {
+                        let mat_caps = shader_index.capabilities_for(
+                            mat.shader_uid,
+                            &mat.keywords,
+                            mat.render_state,
+                        );
+                        let extra_pass_count = shader_index.extra_pass_count(mat.shader_uid);
+                        view.max_extra_passes = view.max_extra_passes.max(extra_pass_count);
+                        let alpha_mode = mat.alpha_mode();
+                        let transmissive = mat.is_transmissive();
+                        let s = MaterialSummary {
+                            shader_uid: mat.shader_uid,
+                            keywords: mat.keywords.clone(),
+                            render_state: mat.render_state,
+                            alpha_mode,
+                            double_sided: mat.is_double_sided(),
+                            transmissive,
+                            capabilities: mat_caps,
+                            extra_pass_count,
+                        };
+                        if matches!(alpha_mode, AlphaMode::Opaque | AlphaMode::Mask)
+                            && view.lighting.deferred()
+                        {
+                            // Route transmissive or non-deferred (e.g. CustomForward) materials
+                            // per-draw to ForwardOpaqueExtras without downgrading Deferred.
+                            if transmissive || !s.capabilities.supports_deferred {
+                                view.forward_only.insert(mat_uid);
+                            } else {
+                                has_deferred = true;
                             }
                         }
-                    }
-                    static_vertices &= is_builtin_lit;
-                    standard_vertices &= is_builtin_lit
-                        || has_deferred_pass
-                        || shader_index.has_custom_pass(summary.shader_uid, "velocity");
+                        view.materials.insert(mat_uid, s.clone());
+                        s
+                    };
 
-                    if obj.cast_shadow
-                        && !matches!(summary.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
-                    {
-                        let mask = (summary.alpha_mode == AlphaMode::Mask).then(|| {
-                            (
-                                mat_uid,
-                                mat.version,
-                                mat.base_color_tex
-                                    .and_then(|id| pass.assets.texture_version(id)),
-                            )
-                        });
+                    if summary.capabilities.has_wpo {
+                        static_vertices = false;
+                        standard_vertices = false;
+                    }
+
+                    if obj.cast_shadow && !summary.render_state.blend.is_transparent() {
+                        let dynamic_stamp = if summary.capabilities.has_wpo
+                            || summary.capabilities.has_alpha_clip
+                            || summary.capabilities.has_pdo
+                        {
+                            let mut h = DefaultHasher::new();
+                            mat_uid.hash(&mut h);
+                            mat_ver.hash(&mut h);
+                            if summary.capabilities.has_wpo {
+                                animation_seconds.to_bits().hash(&mut h);
+                                for f in pass.global_params.wind {
+                                    f.to_bits().hash(&mut h);
+                                }
+                            }
+                            if summary.capabilities.has_alpha_clip {
+                                for (name, tex_opt) in &mat.textures {
+                                    name.hash(&mut h);
+                                    tex_opt.hash(&mut h);
+                                    if let Some(tex_uid) = tex_opt {
+                                        pass.assets.texture_version(*tex_uid).hash(&mut h);
+                                    }
+                                }
+                            }
+                            Some(h.finish())
+                        } else {
+                            None
+                        };
                         view.casters.push(shadow::Caster {
                             model: obj.model,
                             mesh: obj.mesh.uid,
@@ -239,23 +256,25 @@ impl FrameQueue {
                             skin: obj.skin.clone(),
                             submesh: i,
                             both: summary.double_sided,
-                            mask,
+                            dynamic_stamp,
                         });
+                        if let Some(sk) = shader_index.resolve_pass_v2(
+                            summary.shader_uid,
+                            PassTag::ShadowDepth,
+                            &summary.keywords,
+                            summary.render_state,
+                            is_skinned,
+                            false,
+                            None,
+                            None,
+                            false,
+                        )? {
+                            keys.insert(sk);
+                        }
                     }
-                    if summary.transmissive
-                        && (full
-                            || pass
-                                .assets
-                                .get_material_by_uid(mat_uid)
-                                .is_some_and(|(_, m)| {
-                                    m.pbr.as_ref().is_some_and(|p| p.transmission > 0.)
-                                }))
-                    {
-                        if let Some((_, source)) = pass.assets.get_material_by_uid(mat_uid)
-                            && let Some(glass) = source.transmission
-                            && glass.lens_radius > 0.
-                            && is_builtin_lit
-                        {
+
+                    if summary.transmissive && full {
+                        if let Some(glass) = mat.optical_lens() {
                             view.lenses.push(planar::optics::Lens {
                                 object_index: obj_idx as u32,
                                 slot: (obj.object_key, i),
@@ -267,23 +286,6 @@ impl FrameQueue {
                         }
                         view.transmitting = true;
                         keys.insert(shader_index.opaque_snapshot()?);
-                    }
-
-                    if obj.cast_shadow
-                        && !matches!(summary.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
-                        && let Some(sk) = shader_index.resolve_pass(
-                            summary.shader_uid,
-                            PassTag::ShadowDepth,
-                            summary.use_base_color_texture,
-                            summary.alpha_mode,
-                            summary.double_sided,
-                            false,
-                            None,
-                            None,
-                            false,
-                        )?
-                    {
-                        keys.insert(sk);
                     }
                 }
                 let cached_bounds = obj.bounds_valid.then_some((
@@ -298,35 +300,26 @@ impl FrameQueue {
                     standard_vertices,
                 )));
             }
+
             let captures = full && (mirrors || !view.lenses.is_empty());
-            if view.custom_vertices {
-                view.lighting = LightingPath::Forward;
-                if !pass.post_process.enabled() {
-                    view.post = None;
-                }
-            } else if view.lighting.deferred() {
+            if view.lighting.deferred() {
                 if !has_deferred {
                     view.lighting = LightingPath::TiledForward;
                 } else {
-                    keys.insert(shader_index.post_key(
-                        "tiled_lighting",
-                        primary_scene_fmt,
-                        false,
-                    )?);
+                    keys.insert(
+                        shader_index.tiled_lighting_key(primary_scene_fmt, debug_view_mode)?,
+                    );
                     if captures
                         && view.lighting == LightingPath::Deferred
                         && primary_scene_fmt != SCENE_COLOR
                     {
-                        keys.insert(shader_index.post_key(
-                            "tiled_lighting",
-                            SCENE_COLOR,
-                            false,
-                        )?);
+                        keys.insert(
+                            shader_index.tiled_lighting_key(SCENE_COLOR, DebugViewMode::Lit)?,
+                        );
                     }
                 }
             }
-            // Select the opaque path after checking the entire view. Prewarm once
-            // per material rather than per instance and skip unused Forward PSOs.
+
             let need_forward = view.lighting != LightingPath::Deferred
                 || shader_index.planar_depth_key().is_none() && captures
                 || pass
@@ -336,15 +329,17 @@ impl FrameQueue {
                     .take(tiles::MAX_MIRRORS + 1)
                     .count()
                     > tiles::MAX_MIRRORS;
+
             for (uid, mat) in &view.materials {
-                let opaque = matches!(mat.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask);
-                let mut warm = |tag, reuse, color_fmt| -> Result<()> {
-                    if let Some(key) = shader_index.resolve_pass(
+                let opaque = !mat.render_state.blend.is_transparent();
+                let is_skinned = skinned_materials.contains(uid);
+                let mut warm = |tag, skinned, reuse, color_fmt| -> Result<()> {
+                    if let Some(key) = shader_index.resolve_pass_v2(
                         mat.shader_uid,
                         tag,
-                        mat.use_base_color_texture,
-                        mat.alpha_mode,
-                        mat.double_sided,
+                        &mat.keywords,
+                        mat.render_state,
+                        skinned,
                         reuse,
                         color_fmt,
                         None,
@@ -355,60 +350,68 @@ impl FrameQueue {
                     Ok(())
                 };
                 if !opaque {
-                    warm(PassTag::Forward, false, Some(primary_scene_fmt))?;
+                    warm(PassTag::Forward, false, false, Some(primary_scene_fmt))?;
                     if captures && primary_scene_fmt != SCENE_COLOR {
-                        warm(PassTag::Forward, false, Some(SCENE_COLOR))?;
+                        warm(PassTag::Forward, false, false, Some(SCENE_COLOR))?;
                     }
                     continue;
                 }
                 if let Some(tag) = pre_tag {
-                    warm(tag, false, None)?;
+                    warm(tag, false, false, None)?;
+                    if is_skinned {
+                        warm(tag, true, false, None)?;
+                    }
                 }
                 let forward_only = view.forward_only.contains(uid);
                 if view.lighting.deferred() && !forward_only {
-                    warm(PassTag::Deferred, true, Some(primary_scene_fmt))?;
+                    warm(PassTag::Deferred, false, true, Some(primary_scene_fmt))?;
                     if captures
                         && view.lighting == LightingPath::Deferred
                         && primary_scene_fmt != SCENE_COLOR
                     {
-                        warm(PassTag::Deferred, true, Some(SCENE_COLOR))?;
+                        warm(PassTag::Deferred, false, true, Some(SCENE_COLOR))?;
                     }
                 }
                 if need_forward || forward_only {
                     if !view.lighting.tiled() {
-                        warm(PassTag::Forward, false, Some(primary_scene_fmt))?;
+                        warm(PassTag::Forward, false, false, Some(primary_scene_fmt))?;
                         if captures && primary_scene_fmt != SCENE_COLOR {
-                            warm(PassTag::Forward, false, Some(SCENE_COLOR))?;
+                            warm(PassTag::Forward, false, false, Some(SCENE_COLOR))?;
                         }
                     }
-                    if full
-                        && (pre_tag.is_some() || mirrors)
-                        && (!view.custom_vertices || mat.shader_uid == builtin_uids::lit_shader())
-                    {
-                        warm(PassTag::Forward, true, Some(primary_scene_fmt))?;
+                    if full && (pre_tag.is_some() || mirrors) {
+                        warm(PassTag::Forward, false, true, Some(primary_scene_fmt))?;
                         if captures && primary_scene_fmt != SCENE_COLOR {
-                            warm(PassTag::Forward, true, Some(SCENE_COLOR))?;
+                            warm(PassTag::Forward, false, true, Some(SCENE_COLOR))?;
                         }
                     }
                 }
+                for extra_idx in 0..mat.extra_pass_count {
+                    warm(
+                        PassTag::ExtraPass(extra_idx),
+                        false,
+                        false,
+                        Some(primary_scene_fmt),
+                    )?;
+                }
             }
+
             if captures {
-                let planar_depth = shader_index.planar_depth_key().filter(|_| {
-                    !view.custom_vertices
-                        && (pass.post_process.enabled() || mirrors || view.lighting.tiled())
-                });
+                let planar_depth = shader_index
+                    .planar_depth_key()
+                    .filter(|_| pass.post_process.enabled() || mirrors || view.lighting.tiled());
                 if let Some(key) = planar_depth {
                     keys.insert(key);
                 }
                 for summary in view.materials.values() {
                     if planar_depth.is_some()
-                        && !matches!(summary.alpha_mode, AlphaMode::Blend | AlphaMode::Additive)
-                        && let Some(clip) = shader_index.resolve_pass(
+                        && !summary.render_state.blend.is_transparent()
+                        && let Some(clip) = shader_index.resolve_pass_v2(
                             summary.shader_uid,
                             PassTag::PlanarDepth,
-                            summary.use_base_color_texture,
-                            summary.alpha_mode,
-                            summary.double_sided,
+                            &summary.keywords,
+                            summary.render_state,
+                            false,
                             false,
                             None,
                             None,
@@ -416,8 +419,6 @@ impl FrameQueue {
                         )?
                     {
                         keys.insert(clip);
-                        // Without post-processing a lens may outlive all visible mirrors
-                        // after culling. Only that case also needs the Forward fallback.
                         if pass.post_process.enabled()
                             || view.lighting.tiled()
                             || view.lenses.is_empty()
@@ -425,13 +426,12 @@ impl FrameQueue {
                             continue;
                         }
                     }
-                    // Transparent captures and captures without a prepass clip in Forward.
-                    if let Some(planar_fwd) = shader_index.resolve_pass(
+                    if let Some(planar_fwd) = shader_index.resolve_pass_v2(
                         summary.shader_uid,
                         PassTag::Forward,
-                        summary.use_base_color_texture,
-                        summary.alpha_mode,
-                        summary.double_sided,
+                        &summary.keywords,
+                        summary.render_state,
+                        false,
                         false,
                         Some(SCENE_COLOR),
                         None,

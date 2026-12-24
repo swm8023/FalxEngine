@@ -1,7 +1,7 @@
 use crate::fileloader::{
     cooked::{
-        AnimationClipAsset, CookedAsset, FontAsset, IblAsset, MaterialAsset, MeshAsset,
-        MeshVertex, SceneAsset, BehaviorAsset, SubMesh, TextureAsset, UiLayoutAsset,
+        AnimationClipAsset, BehaviorAsset, CookedAsset, FontAsset, IblAsset, MeshAsset, MeshVertex,
+        ResolvedMaterialV2, SceneAsset, SubMesh, TextureAsset, UiLayoutAsset,
     },
     uid::{AssetUid, builtin_uids},
 };
@@ -129,7 +129,7 @@ struct AssetStoreInner {
     textures: SlotTable<TextureAsset>,
     texture_dims: HashMap<AssetUid, [u32; 2]>,
     ibls: SlotTable<IblAsset>,
-    materials: SlotTable<MaterialAsset>,
+    materials: SlotTable<ResolvedMaterialV2>,
     animations: SlotTable<AnimationClipAsset>,
     scenes: SlotTable<SceneAsset>,
     ui_layouts: SlotTable<UiLayoutAsset>,
@@ -163,7 +163,11 @@ impl AssetStore {
         );
         self.upsert_material(
             builtin_uids::default_material(),
-            Arc::new(MaterialAsset::default_pbr()),
+            Arc::new(ResolvedMaterialV2::default_standard_lit()),
+        );
+        self.upsert_material(
+            builtin_uids::default_unlit_material(),
+            Arc::new(ResolvedMaterialV2::default_unlit()),
         );
     }
 
@@ -176,7 +180,7 @@ impl AssetStore {
     pub fn ibl_handle(&self, uid: AssetUid) -> AssetHandle<IblAsset> {
         self.inner.write().unwrap().ibls.handle(uid)
     }
-    pub fn material_handle(&self, uid: AssetUid) -> AssetHandle<MaterialAsset> {
+    pub fn material_handle(&self, uid: AssetUid) -> AssetHandle<ResolvedMaterialV2> {
         self.inner.write().unwrap().materials.handle(uid)
     }
     pub fn animation_handle(&self, uid: AssetUid) -> AssetHandle<AnimationClipAsset> {
@@ -210,8 +214,8 @@ impl AssetStore {
     pub fn upsert_material(
         &self,
         uid: AssetUid,
-        asset: Arc<MaterialAsset>,
-    ) -> AssetHandle<MaterialAsset> {
+        asset: Arc<ResolvedMaterialV2>,
+    ) -> AssetHandle<ResolvedMaterialV2> {
         self.inner.write().unwrap().materials.upsert(uid, asset)
     }
     pub fn upsert_animation(
@@ -359,11 +363,11 @@ impl AssetStore {
     }
     pub fn get_material(
         &self,
-        handle: AssetHandle<MaterialAsset>,
-    ) -> Option<(u64, Arc<MaterialAsset>)> {
+        handle: AssetHandle<ResolvedMaterialV2>,
+    ) -> Option<(u64, Arc<ResolvedMaterialV2>)> {
         self.inner.read().unwrap().materials.get(handle)
     }
-    pub fn get_material_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<MaterialAsset>)> {
+    pub fn get_material_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<ResolvedMaterialV2>)> {
         self.inner.read().unwrap().materials.get_by_uid(uid)
     }
     pub fn get_animation(

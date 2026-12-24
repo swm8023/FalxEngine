@@ -521,45 +521,45 @@ fn custom_pass_tag_extension_compiles_on_demand_and_submits_draws() {
     }
 
     let mut lib = storage_shader_library();
-    let mk_stage = |kind: Stage| ShaderStage {
-        kind,
-        entry: "main".into(),
-        artifact: ShaderArtifact::Wgsl("dummy.wgsl".into()),
-        constants: Vec::new(),
-        inputs: Vec::new(),
-        workgroup_size: [0, 0, 0],
-    };
     let ro_storage = BindingKind::Storage { read_only: true };
-    lib.variants.push(ShaderVariant {
-        shader: "assets/shaders/outline.shader.toml".into(),
-        pass: "custom_outline".into(),
-        role: "custom_outline".into(),
-        values: BTreeMap::new(),
-        property_bindings: BTreeMap::new(),
-        bindings: vec![
-            Binding {
-                group: 0,
-                binding: 0,
-                name: "view".into(),
-                kind: BindingKind::Uniform,
-                stages: vec![Stage::Vertex],
-                fields: Vec::new(),
-                minimum_size: Some(2880),
+    lib.shaders.push(ShaderEntry {
+        uid: AssetUid::deterministic("falx.test", "/shaders/outline"),
+        path: "assets/shaders/outline.shader.toml".into(),
+        name: "Outline".into(),
+        variants: vec![CompiledVariant {
+            pass: "custom_outline".into(),
+            role: "custom_outline".into(),
+            variant_key_hash: compute_variant_key_hash("custom_outline", &BTreeMap::new(), None),
+            values: BTreeMap::new(),
+            bindings: vec![
+                Binding {
+                    group: 0,
+                    binding: 0,
+                    name: "view".into(),
+                    kind: BindingKind::Uniform,
+                    stages: vec![Stage::Vertex],
+                    fields: Vec::new(),
+                    minimum_size: Some(2880),
+                },
+                Binding {
+                    group: 2,
+                    binding: 0,
+                    name: "objects".into(),
+                    kind: ro_storage,
+                    stages: vec![Stage::Vertex],
+                    fields: Vec::new(),
+                    minimum_size: None,
+                },
+            ],
+            stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
+            capabilities: ShaderCapabilities::default(),
+            default_render_state: MaterialRenderState {
+                cull: MaterialCullMode::Front,
+                depth_write: false,
+                ..Default::default()
             },
-            Binding {
-                group: 2,
-                binding: 0,
-                name: "objects".into(),
-                kind: ro_storage,
-                stages: vec![Stage::Vertex],
-                fields: Vec::new(),
-                minimum_size: None,
-            },
-        ],
-        stages: vec![mk_stage(Stage::Vertex), mk_stage(Stage::Fragment)],
-        cull: "front".into(),
-        depth_write: false,
-        blend: "opaque".into(),
+        }],
+        ..Default::default()
     });
 
     let submitted = Arc::new(AtomicUsize::new(0));
