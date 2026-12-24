@@ -4,10 +4,13 @@ import type { EngineBridge } from "./engineBridge";
 import {
   EMPTY_POST_PROCESS,
   type AssetRecord,
+  type DebugViewMode,
   type EditorStateSnapshot,
   type EditorTab,
   type PlayStateSnapshot,
   type PlayStatus,
+  type ShaderCompileError,
+  type ShaderLibrarySchemaSnapshot,
 } from "./types";
 import { useConsoleStore } from "./consoleStore";
 import { useWorkbenchStore } from "./workbenchStore";
@@ -38,9 +41,17 @@ interface EditorStoreState {
   uiCapturedPointer: boolean;
   uiCapturedKeyboard: boolean;
 
+  debugViewMode: DebugViewMode;
+  shaderSchemas: ShaderLibrarySchemaSnapshot;
+  shaderErrors: Record<string, ShaderCompileError>;
+
   setBridge: (bridge: EngineBridge) => void;
   markReady: (ready: boolean, bootError?: string | null) => void;
   syncFromBridge: () => void;
+  refreshShaderSchemas: () => void;
+  setDebugViewMode: (mode: DebugViewMode) => void;
+  setShaderError: (err: ShaderCompileError) => void;
+  clearShaderError: (uid: string) => void;
 
   startPlay: () => Promise<void>;
   togglePausePlay: () => void;
@@ -109,6 +120,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
   uiCapturedPointer: false,
   uiCapturedKeyboard: false,
 
+  debugViewMode: "lit",
+  shaderSchemas: { blob_count: 0, shaders: [] },
+  shaderErrors: {},
+
   setBridge: (bridge) =>
     set({
       bridge,
@@ -118,6 +133,41 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
     }),
 
   markReady: (ready, bootError = null) => set({ ready, bootError }),
+
+  refreshShaderSchemas: () => {
+    const bridge = get().bridge;
+    if (!bridge) return;
+    try {
+      const schemas = bridge.getShaderSchemas();
+      set({ shaderSchemas: schemas });
+    } catch {
+      // Ignore transient errors before shaders are installed.
+    }
+  },
+
+  setDebugViewMode: (mode) => {
+    const bridge = get().bridge;
+    if (!bridge) return;
+    try {
+      bridge.setDebugViewMode(mode);
+      set({ debugViewMode: mode });
+    } catch (err) {
+      useConsoleStore.getState().push(`切换调试视图失败: ${(err as Error).message}`, "error");
+    }
+  },
+
+  setShaderError: (err) =>
+    set((s) => ({
+      shaderErrors: { ...s.shaderErrors, [err.uid]: err },
+    })),
+
+  clearShaderError: (uid) =>
+    set((s) => {
+      if (!(uid in s.shaderErrors)) return s;
+      const next = { ...s.shaderErrors };
+      delete next[uid];
+      return { shaderErrors: next };
+    }),
 
   syncFromBridge: () => {
     const bridge = get().bridge;

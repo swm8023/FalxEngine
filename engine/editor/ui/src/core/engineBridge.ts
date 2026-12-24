@@ -3,20 +3,29 @@ import type { EcsSnapshot } from "./ecsMonitor";
 import type { HudFrameStats } from "@/panels/profiler/profilerBinary";
 import type {
   CameraData,
+  DebugViewMode,
   EditorInputEvent,
   EditorStateSnapshot,
   ExportPlatform,
   LightingPath,
-  MaterialData,
+  MaterialInspectionV2,
+  MaterialTomlV2,
   ModelInspection,
   PlayStateSnapshot,
   PostProcessSettings,
+  ShaderCompileDiagnostic,
+  ShaderInspectionPayload,
+  ShaderLibrarySchemaSnapshot,
   StreamProgress,
   TextureInspection,
   TexturePlatform,
   TextureMetaData,
   ViewPose,
 } from "./types";
+
+export type SingleShaderCompileResult =
+  | { ok: true; compileMs?: number; variants?: number }
+  | { ok: false; uid: string; path: string; fallback: string; diagnostic: ShaderCompileDiagnostic };
 
 export interface ExportBuildOptions {
   cloudServer?: string;
@@ -42,6 +51,11 @@ export interface EngineBridge {
   downloadZip(): void;
   exportTarget(target: ExportPlatform, options?: ExportBuildOptions): Promise<void>;
   compileProjectShaders(): Promise<boolean>;
+  compileSingleShader(uid: string): Promise<SingleShaderCompileResult>;
+  getShaderSchemas(): ShaderLibrarySchemaSnapshot;
+  inspectShader(uid: string): Promise<ShaderInspectionPayload>;
+  setDebugViewMode(mode: DebugViewMode): void;
+  getDebugViewMode(): DebugViewMode;
 
   // Undo / Redo & Scenes
   undo(): void;
@@ -93,13 +107,17 @@ export interface EngineBridge {
   // Assets & Asset Editors
   importAsset(folder: string, filename: string, bytes: Uint8Array): Promise<string>;
   createMaterial(folder: string, name: string): string;
+  createMaterialInstance(folder: string, name: string, parentUid: string): string;
   createScene(folder: string, name: string): string;
   moveAsset(uid: string, newRelPath: string): Promise<string>;
   deleteAsset(uid: string, force: boolean): Promise<string[]>;
   readProjectFile(relPath: string): Uint8Array | null;
 
-  getMaterial(uid: string): MaterialData;
-  updateMaterial(uid: string, mat: MaterialData): void;
+  getMaterial(uid: string): MaterialTomlV2;
+  inspectMaterial(uid: string): MaterialInspectionV2;
+  updateMaterial(uid: string, mat: MaterialTomlV2): void;
+  cleanGhostTextures(uid: string, activeSlots: string[]): Promise<string[]>;
+  fixTextureSrgb(uid: string, expectSrgb: boolean): Promise<void>;
   inspectTexture(uid: string, platform: TexturePlatform, mipLevel: number): Promise<TextureInspection>;
   updateTextureMeta(uid: string, platform: string, meta: TextureMetaData): Promise<void>;
   inspectModel(uid: string): Promise<ModelInspection>;

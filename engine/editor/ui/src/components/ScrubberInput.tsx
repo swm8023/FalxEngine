@@ -3,7 +3,7 @@ import React, { useEffect, useRef, useState } from "react";
 interface ScrubberInputProps {
   id?: string;
   label?: string;
-  axis: "x" | "y" | "z";
+  axis: string;
   value: number;
   step?: number;
   /** A drag never writes history. Null restores the exact pre-drag value. */

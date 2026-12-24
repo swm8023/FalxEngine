@@ -1,6 +1,6 @@
 import React from "react";
 import { ScrubberInput } from "@/components/ScrubberInput";
-import type { EnvironmentData, LightData, MaterialData } from "@/core/types";
+import type { EnvironmentData, LightData } from "@/core/types";
 
 /** Preserve unrounded engine values when a field merely receives focus. */
 export function ScalarInput({ id, value, min, max, step, label, onCommit }: {
@@ -57,107 +57,6 @@ export function PlaneControls({ value, commit }: {
           min={-Number.MAX_VALUE} max={Number.MAX_VALUE}
           onCommit={d => commit([value[0], value[1], value[2], -d])} />
       </label>
-    </>}
-  </>;
-}
-
-export function SurfaceControls({ mat, commit, drag, builtinLit }: {
-  builtinLit: boolean;
-  mat: MaterialData; commit: (m: MaterialData) => void; drag: (m: MaterialData) => void;
-}) {
-  const opacity = mat.base_color[3];
-  const frames = mat.emissive_animation;
-  const intensity = Math.max(...mat.emissive_factor);
-  const slider = (id: string, label: string, value: number, onChange: (v: number) => void) =>
-    <label key={id} className="field-grid">
-      <span className="field-label">{label}</span>
-      <div className="range-row">
-        <input type="range" id={id} aria-label={label} min={0} max={1} step={0.01}
-          value={value} onChange={ev => onChange(ev.currentTarget.valueAsNumber)} />
-        <span className="range-val">{value.toFixed(2)}</span>
-      </div>
-    </label>;
-  return <>
-    <label className="field-grid">
-      <span className="field-label">混合模式</span>
-      <select id="mat-alpha" value={mat.alpha_mode}
-        onChange={ev => commit({ ...mat, alpha_mode: ev.target.value as MaterialData["alpha_mode"],
-          transmission: ev.target.value === "blend" ? mat.transmission : undefined })}>
-        <option value="opaque">不透明</option>
-        <option value="mask">遮罩</option>
-        <option value="blend">半透明</option>
-        <option value="additive">叠加发光</option>
-      </select>
-    </label>
-    {mat.alpha_mode !== "opaque" && slider("mat-opacity", "不透明度", opacity, v =>
-      drag({ ...mat, base_color: [mat.base_color[0], mat.base_color[1], mat.base_color[2], v] }))}
-    {!mat.pbr?.unlit && mat.alpha_mode === "blend" && (!mat.pbr || mat.transmission) && (
-      <label className="field-grid" title="基础色表示吸收距离上的透光颜色。不透明度控制整层玻璃的覆盖率。">
-        <span className="field-label">玻璃折射</span>
-        <input type="checkbox" id="mat-transmit" checked={!!mat.transmission}
-          onChange={ev => commit({ ...mat, transmission: ev.target.checked
-            ? { amount: 1, ior: 1.5, thickness: 0.008, attenuation_distance: 0.1 } : undefined })} />
-      </label>
-    )}
-    {!mat.pbr?.unlit && mat.transmission && <>
-      {slider("mat-transmission", "透射率", mat.transmission.amount, amount =>
-        drag({ ...mat, transmission: { ...mat.transmission!, amount } }))}
-      {([["ior", "折射率", 1, 3], ["thickness", "厚度 (m)", 0, 100],
-         ["attenuation_distance", "吸收距离 (m)", 0.0001, 10000],
-         ["lens_radius", "镜面曲率半径 (m)", 0, 1000], ["dispersion", "色散 Δn", 0, 0.2]] as const).map(([k, label, min, max]) =>
-        <label className="field-grid" key={k} title={k === "lens_radius"
-          ? "平板玻璃设为 0。双凸透镜的光轴沿模型 Z 轴，中心厚度不能超过两倍曲率半径。"
-          : k === "dispersion" ? "蓝光和红光的折射率之差，0 关闭色散" : undefined}>
-          <span className="field-label">{label}</span>
-          <ScalarInput id={"mat-" + k} value={mat.transmission![k] ?? 0} label={label}
-            min={min} max={max} step={0.001} onCommit={v =>
-              commit({ ...mat, transmission: { ...mat.transmission!, [k]: v } })} />
-        </label>)}
-    </>}
-    {mat.alpha_mode === "mask" && slider("mat-cutoff", "裁切阈值", mat.alpha_cutoff, v =>
-      drag({ ...mat, alpha_cutoff: v }))}
-    {!mat.pbr?.unlit && mat.alpha_mode !== "additive" && ([
-      ["occlusion_strength", "遮蔽强度"], ["clearcoat", "清漆强度"], ["coat_roughness", "清漆粗糙度"],
-      ["sheen", "织物光泽"], ["translucency", "薄材质透光"],
-    ] as const).filter(([k]) => !builtinLit || (k !== "clearcoat" && k !== "coat_roughness"))
-      .map(([k, name]) => k === "coat_roughness" && mat.clearcoat === 0 ? null :
-      slider("mat-" + k, name, mat[k], v => drag({ ...mat, [k]: v })))}
-    {["UV 缩放", "UV 偏移"].map((label, row) => (
-      <div className="vec3-row" key={label}>
-        <span className="field-label">{label}</span>
-        {(["x", "y"] as const).map((axis, i) => {
-          const index = 2 * row + i;
-          return <ScrubberInput key={axis} id={"mat-uv-" + index} axis={axis} value={mat.uv_transform[index]}
-            step={0.01} onChange={v => {
-              const uv: MaterialData["uv_transform"] = [...mat.uv_transform];
-              uv[index] = Math.max(-65536, Math.min(65536, v));
-              drag({ ...mat, uv_transform: uv });
-            }} />;
-        })}
-      </div>
-    ))}
-    {!mat.pbr?.unlit && <>
-    <div className="field-grid">
-      <label className="field-label" htmlFor="mat-energy">自发光强度</label>
-      <ScalarInput id="mat-energy" label="自发光强度" value={intensity} min={0} max={65504} step={0.1}
-        onCommit={v => {
-          const factor = (n: number) => intensity > 0 ? n * v / intensity : v;
-          commit({ ...mat, emissive_factor: mat.emissive_factor.map(factor) as MaterialData["emissive_factor"] });
-        }} />
-    </div>
-    <label className="field-grid">
-      <span className="field-label">发光序列图</span>
-      <input id="mat-sequence" type="checkbox" checked={!!frames}
-        onChange={ev => commit({ ...mat, emissive_animation: ev.currentTarget.checked
-          ? { columns: 4, rows: 4, fps: 24 } : undefined })} />
-    </label>
-    {frames && ([["columns", "每行帧数"], ["rows", "总行数"], ["fps", "每秒帧数"]] as const).map(([key, label]) =>
-      <div key={key} className="field-grid">
-        <span className="field-label">{label}</span>
-        <ScalarInput id={"mat-" + key} label={label} value={frames[key]} min={key === "fps" ? 0 : 1}
-          max={key === "fps" ? 240 : 256} step={key === "fps" ? 0.1 : 1}
-          onCommit={v => commit({ ...mat, emissive_animation: { ...frames, [key]: v } })} />
-      </div>)}
     </>}
   </>;
 }

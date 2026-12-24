@@ -117,7 +117,7 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
     output = result.bytes;
     if (name === "editor_geometry" || name === "editor_outline") return new Float32Array(result.value);
     if (name === "editor_texture_mip") return result.value ? new Uint8Array(result.value) : undefined;
-    if (!/^(engine_|editor_(pick|post_warning|ortho_height|rg_|read_file|state|pending_scene_deps|play_state|push_input))/.test(name)) snapshot = undefined;
+    if (!/^(engine_|editor_(pick|post_warning|ortho_height|rg_|read_file|state|pending_scene_deps|play_state|push_input|get_shader_schemas|inspect_material|get_debug_view_mode))/.test(name)) snapshot = undefined;
     return result.value;
   }
   const state = () => {
@@ -222,6 +222,9 @@ export async function createNativeEngine(canvas: HTMLCanvasElement): Promise<Run
     async loadGameplay() { await request("gameplay"); },
     async loadEditorShaders() {
       await request("library");
+    },
+    async patchEditorShader(uid: string) {
+      await request("patch_shader", [uid]);
     },
     begin: () => { sendHost("ready"); frame(); },
     dispose: () => {

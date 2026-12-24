@@ -199,11 +199,11 @@
 
 **Acceptance:** All hardcoded PBR forms (`SurfaceControls.tsx`, `PbrControls.tsx`) are deleted; `MaterialInspector2.tsx` dynamically renders the 3-section panel (Surface Options, Surface Inputs, Diagnostics) for any built-in or custom 2.0 Shader from `ShaderUiSchema` + active reflection, supporting grouped foldouts, Float/Int/Slider/Color/HDR/Enum/ChannelMask/`MIXVEC`/Texture (channel legend + sRGB 1-click fix + `BIND` keyword linkage + actual size/format/fallback badge), child-material Override checkboxes + diff highlights + Reset-to-Parent, compiler `active_params` conditional hiding + "Show Inactive" + 1-click ghost-texture cleanup; `ShaderInspector.tsx` displays `.wesl` compile errors with line numbers, inferred pass scopes, and variant stats; viewport toolbar provides GBuffer/Material debug mode switcher; single-shader incremental hot reload refreshes the viewport without full-project recompile.
 
-- [ ] **Step 1:** Write RED unit tests in `engine/editor/ui/src/core/materialSchema.test.mjs` covering schema grouping/ordering, `MIXVEC` component slicing, `BIND` texture→keyword sync, parent-child override diff & Reset-to-Parent computation, compiler `active_params` visibility filtering, and inactive ghost-texture detection.
-- [ ] **Step 2:** Implement `materialSchema.ts`, update `types.ts`, `editorStore.ts`, `engineBridge.ts`, `wasmBridge.ts`, and `nativeEngine.ts` to consume `ShaderUiSchema`, material v2 inheritance payloads, `/api/shaders/compile-one` incremental hot reload, diagnostics, and debug view switching.
-- [ ] **Step 3:** Implement `MaterialInspector2.tsx` and `ShaderInspector.tsx`, wire them into `InspectorPanel.tsx` and viewport debug switcher into `HeaderBar.tsx`, and delete `SurfaceControls.tsx` and `PbrControls.tsx`.
-- [ ] **Step 4:** Run `node --test engine/editor/ui/src/core/materialSchema.test.mjs && npm run editor:typecheck && npm run editor:build`; verify all pass (GREEN).
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 7 files; record commit hash + subject.
+- [x] **Step 1:** Write RED unit tests in `engine/editor/ui/src/core/materialSchema.test.mjs` covering schema grouping/ordering, `MIXVEC` component slicing, `BIND` texture→keyword sync, parent-child override diff & Reset-to-Parent computation, compiler `active_params` visibility filtering, and inactive ghost-texture detection.
+- [x] **Step 2:** Implement `materialSchema.ts`, update `types.ts`, `editorStore.ts`, `engineBridge.ts`, `wasmBridge.ts`, and `nativeEngine.ts` to consume `ShaderUiSchema`, material v2 inheritance payloads, `/api/shaders/compile-one` incremental hot reload, diagnostics, and debug view switching.
+- [x] **Step 3:** Implement `MaterialInspector2.tsx` and `ShaderInspector.tsx`, wire them into `InspectorPanel.tsx` and viewport debug switcher into `HeaderBar.tsx`, and delete `SurfaceControls.tsx` and `PbrControls.tsx`.
+- [x] **Step 4:** Run `node --test engine/editor/ui/src/core/materialSchema.test.mjs && npm run editor:typecheck && npm run editor:build`; verify all pass (GREEN).
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 7 files; record commit hash + subject.
 
 ---
 
