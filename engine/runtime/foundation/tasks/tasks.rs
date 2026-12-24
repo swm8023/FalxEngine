@@ -60,6 +60,7 @@ pub type BoxedFuture<'a, T> = core::pin::Pin<Box<dyn ConditionalSendFuture<Outpu
 // Modules
 mod executor;
 pub mod futures;
+#[path = "iter/iter.rs"]
 mod iter;
 mod slice;
 mod usages;
