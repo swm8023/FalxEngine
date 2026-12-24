@@ -214,6 +214,7 @@ impl Format {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dimension {
     D2,
+    D2Array,
     D3,
     Cube,
 }
@@ -288,6 +289,7 @@ impl TextureDescription {
         ensure(
             match self.dimension {
                 Dimension::D2 => self.depth == 1,
+                Dimension::D2Array => self.depth >= 1,
                 Dimension::Cube => self.depth == 6,
                 Dimension::D3 => true,
             },

@@ -78,6 +78,7 @@ impl NameBindCollector {
                     }
                 }
                 BindingKind::Texture2D
+                | BindingKind::Texture2DArray
                 | BindingKind::Texture3D
                 | BindingKind::TextureCube
                 | BindingKind::DepthTexture2D => {

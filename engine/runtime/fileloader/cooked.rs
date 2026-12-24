@@ -334,6 +334,7 @@ impl MeshAsset {
 pub enum CookedTextureDimension {
     D2 = 0,
     Cube = 1,
+    D2Array = 2,
 }
 
 impl CookedTextureDimension {
@@ -341,6 +342,7 @@ impl CookedTextureDimension {
         match v {
             0 => Ok(Self::D2),
             1 => Ok(Self::Cube),
+            2 => Ok(Self::D2Array),
             _ => Err(Error("invalid texture dimension".into())),
         }
     }
@@ -555,16 +557,16 @@ impl TextureAsset {
             self.width > 0 && self.height > 0 && self.width <= 8192 && self.height <= 8192,
             "invalid texture dimensions",
         )?;
-        let expected_layers = match self.dimension {
-            CookedTextureDimension::D2 => 1,
-            CookedTextureDimension::Cube => 6,
-        };
-        ensure(
-            self.layers == expected_layers,
-            "texture layer count mismatch for dimension",
-        )?;
-        if self.dimension == CookedTextureDimension::Cube {
-            ensure(self.width == self.height, "cubemap faces must be square")?;
+        match self.dimension {
+            CookedTextureDimension::D2 => ensure(self.layers == 1, "2D texture must have 1 layer")?,
+            CookedTextureDimension::Cube => {
+                ensure(self.layers == 6, "cubemap must have 6 layers")?;
+                ensure(self.width == self.height, "cubemap faces must be square")?;
+            }
+            CookedTextureDimension::D2Array => ensure(
+                self.layers >= 1 && self.layers <= 2048,
+                "2D texture array layer count must be in 1..=2048",
+            )?,
         }
         ensure(
             !self.mips.is_empty() && self.mips.len() <= 16,
@@ -700,6 +702,10 @@ impl<'a> TextureAssetRef<'a> {
                 ensure(self.layers == 6, "cubemap must have 6 layers")?;
                 ensure(self.width == self.height, "cubemap faces must be square")?;
             }
+            CookedTextureDimension::D2Array => ensure(
+                self.layers >= 1 && self.layers <= 2048,
+                "2D texture array layer count must be in 1..=2048",
+            )?,
         }
         ensure(
             !self.mips.is_empty() && self.mips.len() <= 16,

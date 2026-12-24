@@ -446,6 +446,11 @@ fn binding_layout(entry: gpu::BindingLayoutEntry) -> wgpu::BindGroupLayoutEntry 
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
             multisampled: false,
         },
+        gpu::BindingKind::Texture2DArray => wgpu::BindingType::Texture {
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            multisampled: false,
+        },
         kind => wgpu::BindingType::Texture {
             view_dimension: if kind == gpu::BindingKind::Texture2D {
                 wgpu::TextureViewDimension::D2
@@ -528,7 +533,7 @@ impl WgpuDevice {
         self.check()?;
         let limits = &self.limits;
         let (dimension, max_size, max_depth) = match desc.dimension {
-            gfx::Dimension::D2 | gfx::Dimension::Cube => (
+            gfx::Dimension::D2 | gfx::Dimension::D2Array | gfx::Dimension::Cube => (
                 wgpu::TextureDimension::D2,
                 limits.max_texture_dimension_2d,
                 limits.max_texture_array_layers,
@@ -1016,6 +1021,7 @@ impl gpu::Device for WgpuDevice {
         let texture = texture.get::<wgpu::Texture>(self.id)?;
         let dimension = desc.dimension.map(|d| match d {
             gpu::ViewDimension::D2 => wgpu::TextureViewDimension::D2,
+            gpu::ViewDimension::D2Array => wgpu::TextureViewDimension::D2Array,
             gpu::ViewDimension::D3 => wgpu::TextureViewDimension::D3,
             gpu::ViewDimension::Cube => wgpu::TextureViewDimension::Cube,
         });

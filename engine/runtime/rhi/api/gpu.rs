@@ -99,6 +99,7 @@ pub struct TextureDesc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ViewDimension {
     D2,
+    D2Array,
     D3,
     Cube,
 }
@@ -125,6 +126,7 @@ pub enum BindingKind {
     Uniform,
     Storage { read_only: bool },
     Texture2D,
+    Texture2DArray,
     Texture3D,
     TextureCube,
     DepthTexture2D,
