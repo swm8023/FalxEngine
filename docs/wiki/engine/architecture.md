@@ -63,6 +63,21 @@ flowchart LR
     end
 ```
 
+### Foundation 的代码放在哪里
+
+先看工具依赖什么、调用者按什么用途查找它。文件长短和调用次数只作参考。标准库能直接表达的操作优先用标准库，例如 `Default::default()`。归属还不明确的新代码先放在使用方附近，出现共同需求后再提取。
+
+| 判断顺序 | 归属 | 仓库中的例子 |
+| --- | --- | --- |
+| 依赖某个系统的具体类型或生命周期 | 放在该系统内部 | [ParallelCommands](../../../engine/runtime/ecs/bevy_ecs/system/commands/parallel_scope.rs) 需要 ECS 的世界和命令队列 |
+| 已有模块负责这类能力 | 放进对应模块 | [`Parallel<T>`](../../../engine/runtime/foundation/tasks/parallel.rs) 管理各线程的独立数据，归 `tasks`。容器归 `collections` |
+| 多个系统可以独立使用，且有一组围绕同一用途的接口 | 在 `foundation/` 下建具名模块 | [hash.rs](../../../engine/runtime/foundation/hash.rs) 提供哈希器和预哈希键，[math.rs](../../../engine/runtime/foundation/math.rs) 提供数学类型和运算 |
+| 单一用途、跨领域、没有更合适的归属 | 放进 `foundation/utils/` | [一次性执行和退出清理](../../../engine/runtime/foundation/utils/utils.rs)、[原子 ID](../../../engine/runtime/foundation/utils/atomic_id.rs)、[字节数显示](../../../engine/runtime/foundation/utils/memory_size.rs) |
+
+[foundation.rs](../../../engine/runtime/foundation/foundation.rs) 集中声明模块、导出常用类型并定义基础错误和标识。当一个小工具发展出一组相关接口时，再考虑独立成模块。例如 `MemorySize` 只负责换算和显示字节数，将来的显存预算和资源回收逻辑应由管理资源的模块负责。
+
+[DebugName](../../../engine/runtime/foundation/utils/debug_name.rs) 只处理名称和显示，保持在 `utils`。对需要拼接的名称使用 `DebugName::from_fn(|| format!(...))`，关闭 `ecs-monitor` 时会跳过闭包。
+
 ## 编辑态 World 与组件注册
 
 [派生宏](../../../engine/macros/component/lib.rs)从具名字段生成 `FalxComponent` 的类型键、版本和属性描述。组件在[注册表](../../../engine/runtime/ecs/fields.rs)中显式注册。持久字段可通过 `#[falx(kind = "asset:Mesh")]` 标注资源类型，`#[falx(transient)]` 标记的临时字段加载时恢复默认值。注册表负责类型校验和组件读写，行为仍由各系统按具体类型查询。

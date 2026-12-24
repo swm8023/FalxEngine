@@ -399,7 +399,7 @@ impl<F: FnOnce(DebugName, DebugName) -> DebugName> PipeSystemName for F {
 
 impl PipeSystemName for () {
     fn name(self, name1: DebugName, name2: DebugName) -> DebugName {
-        DebugName::owned(format!("Pipe({name1}, {name2})"))
+        DebugName::from_fn(|| format!("Pipe({name1}, {name2})"))
     }
 }
 

@@ -51,7 +51,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// use falx_runtime::foundation::utils::Parallel;
+    /// use falx_runtime::foundation::tasks::Parallel;
     /// use falx_runtime::ecs::bevy_ecs::{prelude::Component, system::Query};
     /// #[derive(Component)]
     /// struct T;
@@ -227,7 +227,7 @@ where
     /// # Example
     ///
     /// ```
-    /// use falx_runtime::foundation::utils::Parallel;
+    /// use falx_runtime::foundation::tasks::Parallel;
     /// use falx_runtime::ecs::bevy_ecs::{prelude::Component, system::Query};
     /// #[derive(Component)]
     /// struct T;
@@ -380,7 +380,7 @@ impl<'w, 's, D: ReadOnlyQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
     /// # Example
     ///
     /// ```
-    /// use falx_runtime::foundation::utils::Parallel;
+    /// use falx_runtime::foundation::tasks::Parallel;
     /// use falx_runtime::ecs::bevy_ecs::{prelude::{Component, Res, Resource, Entity}, system::Query};
     /// # use core::slice;
     /// use falx_runtime::platform::base::prelude::Vec;
@@ -542,7 +542,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
     /// # Example
     ///
     /// ```
-    /// use falx_runtime::foundation::utils::Parallel;
+    /// use falx_runtime::foundation::tasks::Parallel;
     /// use falx_runtime::ecs::bevy_ecs::{prelude::{Component, Res, Resource, Entity}, entity::UniqueEntityVec, system::Query};
     /// # use core::slice;
     /// # use falx_runtime::ecs::bevy_ecs::entity::UniqueEntityIter;

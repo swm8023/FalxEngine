@@ -62,6 +62,7 @@ mod executor;
 pub mod futures;
 #[path = "iter/iter.rs"]
 mod iter;
+mod parallel;
 mod slice;
 mod usages;
 
@@ -74,6 +75,7 @@ cfg::async_executor! {
 // Exports
 pub use async_task::Task;
 pub use iter::ParallelIterator;
+pub use parallel::Parallel;
 pub use slice::{ParallelSlice, ParallelSliceMut};
 pub use usages::{AsyncComputeTaskPool, ComputeTaskPool, IoTaskPool};
 
@@ -110,6 +112,7 @@ pub mod prelude {
     pub use crate::foundation::tasks::{
         block_on,
         iter::ParallelIterator,
+        parallel::Parallel,
         slice::{ParallelSlice, ParallelSliceMut},
         usages::{AsyncComputeTaskPool, ComputeTaskPool, IoTaskPool},
     };

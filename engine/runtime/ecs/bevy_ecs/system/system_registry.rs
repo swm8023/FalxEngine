@@ -909,8 +909,6 @@ impl<I: SystemInput, O> core::fmt::Debug for RegisteredSystemError<I, O> {
 mod tests {
     use core::cell::Cell;
 
-    use crate::foundation::utils::default;
-
     use crate::ecs::bevy_ecs::{
         prelude::*,
         system::{
@@ -1342,7 +1340,7 @@ mod tests {
     fn run_system_recursive() {
         std::thread_local! {
             static INVOCATIONS_LEFT: Cell<i32> = const { Cell::new(3) };
-            static SYSTEM_ID: Cell<Option<SystemId>> = default();
+            static SYSTEM_ID: Cell<Option<SystemId>> = Default::default();
         }
 
         fn system(mut commands: Commands) {

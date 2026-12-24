@@ -15,7 +15,7 @@ The player notice includes both texts below this inventory.
 | bevy_platform | platform/bevy_platform/, foundation/collections/, foundation/hash.rs |
 | bevy_ptr | foundation/ptr.rs |
 | bevy_tasks | foundation/tasks/ |
-| bevy_utils | foundation/utils/, foundation/collections/ |
+| bevy_utils | foundation/utils/, foundation/collections/, foundation/tasks/parallel.rs |
 
 Falx has modified module paths, feature selection, macro resolution, documentation,
 task pool initialization and schedule timing. Build manifests for the three
