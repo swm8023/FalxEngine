@@ -256,6 +256,6 @@
 
 **Acceptance:** Project wiki accurately documents Shader & Material 2.0 (single-file `.wesl` annotations, Surface/ShadingModel/GBuffer protocol, auto keyword scope & Default fallback gating, SRP Batcher 2.0, Master/Instance/Dynamic Material inheritance, `FLXSHD02`/`FLXMAT02`, and reflection-driven Editor Auto-UI) with verified code links; `git-workflow finalize` completes cleanly with commit/push/merge/cleanup status reported.
 
-- [ ] **Step 1:** Read `wiki` skill (`C:\Users\suweimin\.gemini\config\skills\wiki\SKILL.md`), write `docs/wiki/engine/shader-and-material.md`, and update `docs/wiki/engine/architecture.md` (replacing the obsolete 1.0 SRP Batcher / Legacy custom shader section) and `docs/wiki/engine/engine.md` index.
-- [ ] **Step 2:** Run link/structure verification on the updated wiki pages and confirm `git status -sb` contains only Task 10 wiki files.
-- [ ] **Step 3:** Git checkpoint via `git-workflow` for Task 10 wiki files, then run `git-workflow finalize` (`complete`) and record final branch, commit hashes, remote push SHA, merge, and cleanup status.
+- [x] **Step 1:** Read `wiki` skill (`C:\Users\suweimin\.gemini\config\skills\wiki\SKILL.md`), write `docs/wiki/engine/shader-and-material.md`, and update `docs/wiki/engine/architecture.md` (replacing the obsolete 1.0 SRP Batcher / Legacy custom shader section) and `docs/wiki/engine/engine.md` index.
+- [x] **Step 2:** Run link/structure verification on the updated wiki pages and confirm `git status -sb` contains only Task 10 wiki files.
+- [x] **Step 3:** Git checkpoint via `git-workflow` for Task 10 wiki files, then run `git-workflow finalize` (`complete`) and record final branch, commit hashes, remote push SHA, merge, and cleanup status.
