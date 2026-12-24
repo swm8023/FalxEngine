@@ -1,6 +1,4 @@
-//! Provides replacements for `std::hash` items using [`foldhash`].
-//!
-//! Also provides some additional items beyond the standard library.
+//! Fixed-seed and precomputed hashing for engine data.
 
 use core::{
     fmt::Debug,
@@ -32,12 +30,7 @@ pub fn fixed_hash_one(x: impl Hash) -> u64 {
     FixedHasher.hash_one(x)
 }
 
-/// A pre-hashed value of a specific type. Pre-hashing enables memoization of hashes that are expensive to compute.
-///
-/// It also enables faster [`PartialEq`] comparisons by short circuiting on hash equality.
-/// See [`PassHash`] and [`PassHasher`] for a "pass through" [`BuildHasher`] and [`Hasher`] implementation
-/// designed to work with [`Hashed`]
-/// See `PreHashMap` for a hashmap pre-configured to use [`Hashed`] keys.
+/// A key that caches its hash for repeated lookups.
 pub struct Hashed<V, S = FixedHasher> {
     hash: u64,
     value: V,
@@ -80,6 +73,13 @@ impl<V: Hash, H: BuildHasher + Default> From<V> for Hashed<V, H> {
     }
 }
 
+// PreHashMap::entry_ref only needs to own the key on a miss.
+impl<V: Clone, H> From<&Hashed<V, H>> for Hashed<V, H> {
+    fn from(key: &Self) -> Self {
+        key.clone()
+    }
+}
+
 impl<V, H> Deref for Hashed<V, H> {
     type Target = V;
 
@@ -90,8 +90,6 @@ impl<V, H> Deref for Hashed<V, H> {
 }
 
 impl<V: PartialEq, H> PartialEq for Hashed<V, H> {
-    /// A fast impl of [`PartialEq`] that first checks that `other`'s pre-computed hash
-    /// matches this value's pre-computed hash.
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.hash == other.hash && self.value.eq(&other.value)
@@ -172,16 +170,12 @@ impl BuildHasher for NoOpHash {
 #[doc(hidden)]
 pub struct NoOpHasher(u64);
 
-// This is for types that already contain a high-quality hash and want to skip
-// re-hashing that hash.
 impl Hasher for NoOpHasher {
     fn finish(&self) -> u64 {
         self.0
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        // This should never be called by consumers. Prefer to call `write_u64` instead.
-        // Don't break applications (slower fallback, just check in test):
         self.0 = bytes.iter().fold(self.0, |hash, b| {
             hash.rotate_left(8).wrapping_add(*b as u64)
         });

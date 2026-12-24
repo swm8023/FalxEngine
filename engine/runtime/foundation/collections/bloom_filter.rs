@@ -1,25 +1,7 @@
 use crate::foundation::hash::FixedHasher;
 use core::hash::{BuildHasher, Hash};
 
-/// A Bloom filter, parameterized by number of `u64` segments `N` and number of hash functions `K`.
-///
-/// `N` should be based on how much you plan to insert into the filter.
-/// `N * 64` should be at least the number of items you plan to insert.
-///
-/// `K` if how little you can tolerate false positives.
-/// 2, the default, should work for most uses. Increase `K` to reduce false positives,
-/// at a pretty large compute cost.
-///
-/// # Examples
-///
-/// ```
-/// use falx_runtime::foundation::collections::BloomFilter;
-///
-/// let mut filter = BloomFilter::<1>::new();
-/// filter.insert(&"hello");
-/// assert!(filter.contains(&"hello"));
-/// assert!(!filter.contains(&"world"));
-/// ```
+/// N words of 64 bits, K probes per item. A hit can be a false positive.
 #[derive(Clone, Copy, Debug)]
 pub struct BloomFilter<const N: usize, const K: usize = 2> {
     bits: [u64; N],
@@ -32,49 +14,36 @@ impl<const N: usize, const K: usize> Default for BloomFilter<N, K> {
 }
 
 impl<const N: usize, const K: usize> BloomFilter<N, K> {
-    /// Creates a new, empty filter.
     pub const fn new() -> Self {
         assert!(N > 0, "size must be at least 1");
+        assert!(K > 0, "BloomFilter needs at least one probe");
         Self { bits: [0; N] }
     }
 
-    /// Inserts a value into the filter.
-    pub fn insert(&mut self, item: &impl Hash) {
-        let (h1, h2) = self.hash(item);
-        let m = (N * 64) as u64;
-        for i in 0..K {
-            let idx = (h1.wrapping_add((i as u64).wrapping_mul(h2))) % m;
-            self.bits[idx as usize / 64] |= 1 << (idx % 64);
-        }
-    }
-
-    /// Checks if the filter might contain the value.
-    pub fn contains(&self, item: &impl Hash) -> bool {
-        let (h1, h2) = self.hash(item);
-        let m = (N * 64) as u64;
-        for i in 0..K {
-            let idx = (h1.wrapping_add((i as u64).wrapping_mul(h2))) % m;
-            if self.bits[idx as usize / 64] & (1 << (idx % 64)) == 0 {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Combined [`Self::contains`] and [`Self::insert`].
-    ///
-    /// Returns `true` if the value was already in the filter.
-    /// Adds the value to the filter if it was not already present.
-    pub fn check_insert(&mut self, item: &impl Hash) -> bool {
-        let res = self.contains(item);
-        if !res {
-            self.insert(item);
-        }
-        res
-    }
-
-    fn hash(&self, item: &impl Hash) -> (u64, u64) {
+    fn positions(item: &impl Hash) -> impl Iterator<Item = (usize, u64)> {
         let hash = FixedHasher.hash_one(item);
-        (hash as u32 as u64, hash >> 32)
+        let (start, step) = (hash as u32 as u64, hash >> 32);
+        (0..K).map(move |i| {
+            let bit = start.wrapping_add((i as u64).wrapping_mul(step)) % (N as u64 * 64);
+            ((bit / 64) as usize, 1 << (bit % 64))
+        })
+    }
+
+    pub fn contains(&self, item: &impl Hash) -> bool {
+        Self::positions(item).all(|(word, mask)| self.bits[word] & mask != 0)
+    }
+
+    pub fn insert(&mut self, item: &impl Hash) {
+        self.check_insert(item);
+    }
+
+    /// Returns whether all bits were set before inserting this item.
+    pub fn check_insert(&mut self, item: &impl Hash) -> bool {
+        let mut seen = true;
+        for (word, mask) in Self::positions(item) {
+            seen &= self.bits[word] & mask != 0;
+            self.bits[word] |= mask;
+        }
+        seen
     }
 }

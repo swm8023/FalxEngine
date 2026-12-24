@@ -149,7 +149,7 @@ mod collections_only {
     use falx_runtime::foundation::collections::{
         AlignedVec, BloomFilter, HashMap, HashSet, HashTable, PreHashMap, TypeIdIndexMap,
     };
-    use falx_runtime::foundation::hash::{Hashed, fixed_hash_one};
+    use falx_runtime::foundation::hash::{FixedHasher, Hashed, fixed_hash_one};
 
     #[test]
     fn collections_work_without_importing_ecs_or_platform() {
@@ -166,20 +166,101 @@ mod collections_only {
         filter.insert(&7_u32);
         assert!(filter.contains(&7_u32));
         let mut pre = PreHashMap::default();
-        pre.insert(Hashed::new("mesh"), 4);
-        assert_eq!(pre.get(&Hashed::new("mesh")), Some(&4));
+        let key = Hashed::new("mesh");
+        pre.entry_ref(&key).or_insert(4);
+        assert_eq!(*pre.entry_ref(&key).or_insert(5), 4);
         let mut types = TypeIdIndexMap::default();
         types.insert(std::any::TypeId::of::<u32>(), 42);
         assert_eq!(types.get_index(0).unwrap().1, &42);
     }
 
     #[test]
-    fn aligned_bytes_survive_growth() {
-        let mut bytes = AlignedVec::new(64);
-        bytes.extend_from_slice(&[1, 2, 3, 4]);
-        bytes.resize(8192, 0);
-        assert_eq!((bytes.as_ptr() as usize) % 64, 0);
-        assert_eq!(&bytes.as_slice()[..4], &[1, 2, 3, 4]);
+    fn fixed_maps_keep_borrowed_lookup_and_owned_iteration() {
+        let mut map = HashMap::<String, u32>::with_capacity(2);
+        let _: &FixedHasher = map.hasher();
+        map.entry_ref("mesh").or_insert(2);
+        map.insert("sky".into(), 5);
+        for (_, value) in &mut map {
+            *value *= 2;
+        }
+        assert_eq!(map["mesh"], 4);
+        assert_eq!(map.raw_entry().from_key("sky").unwrap().1, &10);
+        assert_eq!(map.clone().into_values().sum::<u32>(), 14);
+        let mut keys: HashSet<_> = map.into_keys().collect();
+        keys -= &HashSet::from(["sky".to_owned()]);
+        assert_eq!(keys, HashSet::from(["mesh".to_owned()]));
+    }
+
+    #[test]
+    fn bloom_check_insert_hashes_once_and_preserves_membership() {
+        use std::{
+            cell::Cell,
+            hash::{Hash, Hasher},
+        };
+        struct Key(Cell<u32>);
+        impl Hash for Key {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.0.set(self.0.get() + 1);
+                state.write_u32(42);
+            }
+        }
+        let key = Key(Cell::new(0));
+        let mut filter = BloomFilter::<8, 2>::new();
+        assert!(!filter.check_insert(&key));
+        assert_eq!(key.0.get(), 1);
+        assert!(filter.check_insert(&key));
+        assert_eq!(key.0.get(), 2);
+    }
+
+    #[test]
+    fn bloom_collisions_can_report_a_match_for_a_new_key() {
+        let mut filter = BloomFilter::<1, 3>::new();
+        let mut collisions = 0;
+        for id in 0..65 {
+            let before = filter.contains(&id);
+            assert_eq!(filter.check_insert(&id), before);
+            collisions += usize::from(before);
+        }
+        assert!(collisions > 0);
+        assert!((0..65).all(|id| filter.contains(&id)));
+    }
+
+    #[test]
+    #[should_panic(expected = "at least one probe")]
+    fn bloom_rejects_zero_probes() {
+        let _ = BloomFilter::<1, 0>::new();
+    }
+
+    #[test]
+    fn aligned_bytes_survive_growth_and_reallocation() {
+        for align in [1, 8, 64, 256, 4096] {
+            let mut bytes = AlignedVec::new(align);
+            assert_eq!(bytes.as_ptr() as usize % align, 0);
+            bytes.reserve_exact(4);
+            assert_eq!(bytes.capacity(), 4);
+            bytes.extend_from_slice(&[1, 2, 3, 4]);
+            bytes.resize(8192, 0);
+            assert_eq!(bytes.as_ptr() as usize % align, 0);
+            assert_eq!(bytes[8191], 0);
+            bytes.resize(4, 0);
+            bytes.shrink_to_fit();
+            assert_eq!(bytes.as_ptr() as usize % align, 0);
+            let copy = bytes.clone();
+            bytes.clear();
+            bytes.shrink_to_fit();
+            assert_eq!(bytes.capacity(), 0);
+            assert_eq!(copy.alignment(), align);
+            assert_eq!(copy.as_slice(), &[1, 2, 3, 4]);
+            bytes.push(7);
+            assert_eq!(bytes.as_ptr() as usize % align, 0);
+            assert_eq!(bytes.pop(), Some(7));
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn aligned_bytes_reject_non_power_of_two_alignment() {
+        let _ = AlignedVec::new(3);
     }
 }
 
