@@ -113,11 +113,11 @@
 
 **Acceptance:** `.material.toml` v2 supports arbitrary-depth `parent` inheritance with cycle detection, `lock_static_switches` enforcement, sparse overrides, reverse parent→child dirty propagation, ghost-texture override cleanup, glTF import to 2.0 `StandardLit` instances, release stripping of `ShaderUiSchema`, idempotent `falx migrate-materials`, and `falx shader-audit` reporting per-shader/per-pass inferred keyword scopes, variant counts, Default fallback eligibility, and Blake3 dedup ratio.
 
-- [ ] **Step 1:** Write RED tests in `engine/tools/resource-build/material_v2.rs` and `engine/tools/cli/` covering: 3-level parent→child→grandchild resolution, inheritance cycle rejection, `lock_static_switches` enforcement, parent edit reverse invalidation, ghost-texture cleanup on inactive branches, 1.0→2.0 migration idempotency, and `shader-audit` output assertions.
-- [ ] **Step 2:** Implement `material_v2.rs` and update `project.rs`, `cook.rs`, `registry.rs`, `store.rs`, `gltf_material.rs`, and `import_gltf.rs` to parse/resolve/cook `.material.toml` v2 into `FLXMAT02` and track parent-child dependency edges.
-- [ ] **Step 3:** Update `project_assets.rs` and `export.rs` to collect `EffectiveCompileKey`s across resolved 2.0 materials, compile `FLXSHD02` (stripping `ShaderUiSchema` on release export), and wire `migrate_materials.rs` and `shader_audit.rs` subcommands into `cli.rs`.
-- [ ] **Step 4:** Run `cargo test -p falx-build && cargo test -p falx-cli`; verify all tests pass (GREEN).
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 4 files; record commit hash + subject.
+- [x] **Step 1:** Write RED tests in `engine/tools/resource-build/material_v2.rs` and `engine/tools/cli/` covering: 3-level parent→child→grandchild resolution, inheritance cycle rejection, `lock_static_switches` enforcement, parent edit reverse invalidation, ghost-texture cleanup on inactive branches, 1.0→2.0 migration idempotency, and `shader-audit` output assertions.
+- [x] **Step 2:** Implement `material_v2.rs` and update `project.rs`, `cook.rs`, `registry.rs`, `store.rs`, `gltf_material.rs`, and `import_gltf.rs` to parse/resolve/cook `.material.toml` v2 and track parent-child dependency edges (`effective_source_hash` propagation).
+- [x] **Step 3:** Update `project_assets.rs` and `export.rs` to collect `EffectiveCompileKey`s across resolved 2.0 materials, compile `FLXSHD02` (stripping `ShaderUiSchema` on release export), and wire `migrate_materials.rs` and `shader_audit.rs` subcommands into `cli.rs`.
+- [x] **Step 4:** Run `cargo test -p falx-build && cargo test -p falx-cli`; verify all tests pass (GREEN: 37/37 `falx-build`, 2/2 `migrate_materials` + `shader_audit` end-to-end).
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 4 files; record commit hash + subject.
 
 ---
 

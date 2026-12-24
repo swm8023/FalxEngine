@@ -322,7 +322,10 @@ fn compile_system_shader_v2(
             resolver.add_module(ModulePath::new(PathOrigin::Absolute, comps), Cow::Owned(text.to_owned()));
         }
     }
-    let root_stem = source_path.strip_suffix(".wesl").unwrap_or(&source_path);
+    let root_stem = source_path
+        .strip_prefix("engine/")
+        .unwrap_or(&source_path);
+    let root_stem = root_stem.strip_suffix(".wesl").unwrap_or(root_stem);
     let root_comps: Vec<String> = root_stem.split('/').map(str::to_owned).collect();
     let root_mod = ModulePath::new(PathOrigin::Absolute, root_comps);
     resolver.add_module(root_mod.clone(), Cow::Owned(wesl_text.clone()));

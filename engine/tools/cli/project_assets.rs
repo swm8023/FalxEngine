@@ -5,6 +5,7 @@ use crate::{
 };
 use falx_build::{
     cook::{CookStats, DiskCooker, collect_project_export_roots},
+    material_v2::MaterialInheritanceGraph,
     meta::CookPlatform,
     pak::build_paks_v3_from_store,
     project::{MaterialToml, ProjectManifest, RenderSettings},
@@ -14,10 +15,13 @@ use falx_build::{
 use falx_editor::project::DirectoryProject;
 use falx_runtime::fileloader::{
     cooked::{AlphaMode, BootManifest, CookedAsset},
+    material_v2::MaterialRenderState,
     shader::{ShaderArtifact, ShaderLibrary, ShaderRequest, VariantValue},
+    shader_v2::ShaderLibraryV2,
     ui_asset::BOOT_MANIFEST_VERSION,
     uid::{AssetUid, ResourceKind, builtin_uids},
 };
+use falx_shader_build::v2::{ShaderCompileRequestV2, build_library_v2};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -25,6 +29,8 @@ use std::{
 };
 
 pub const LIT: &str = "engine/lit.shader.toml";
+pub const UNLIT: &str = "engine/unlit.shader.toml";
+pub const DEFERRED_LIGHTING: &str = "engine/deferred-lighting.shader.toml";
 pub const SHADOW: &str = "engine/shadow.shader.toml";
 pub const SKYBOX: &str = "engine/skybox.shader.toml";
 pub const TONE_MAP: &str = "engine/tone-map.shader.toml";
@@ -270,6 +276,170 @@ pub fn project_shader_library_from_store(
         library.shader_uids.insert(uid.to_canonical(), path);
     }
     Ok(library)
+}
+
+/// Collects all Shader 2.0 compile requests for a project by resolving every 2.0 material
+/// through `MaterialInheritanceGraph` and deduplicating `(shader_uid, EffectiveCompileKey)`
+/// keyword tuples alongside built-in Surface & System shaders.
+pub fn collect_project_shader_requests_v2(
+    store: &dyn WorkspaceStore,
+    registry: &AssetRegistry,
+    target: Target,
+) -> Result<(BTreeMap<String, Vec<u8>>, Vec<ShaderCompileRequestV2>)> {
+    let mut shader_sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for path in store.list_files()? {
+        if path.ends_with(".wesl") || path.ends_with(".shader.toml") {
+            shader_sources.insert(path.clone(), store.read_file(&path)?);
+        }
+    }
+
+    let mut uid_to_manifest: BTreeMap<AssetUid, String> = BTreeMap::new();
+    uid_to_manifest.insert(builtin_uids::lit_shader(), LIT.to_owned());
+    uid_to_manifest.insert(builtin_uids::unlit_shader(), UNLIT.to_owned());
+    for rec in registry.records.values() {
+        if rec.kind == ResourceKind::ShaderLibrary && !rec.is_builtin {
+            uid_to_manifest.insert(rec.uid, rec.source_file.clone());
+        }
+    }
+
+    // Collect distinct keyword maps per shader manifest from resolved 2.0 materials.
+    let mut per_shader_sets: BTreeMap<String, Vec<BTreeMap<String, VariantValue>>> = BTreeMap::new();
+    let mut push_unique = |manifest: &str, mut kws: BTreeMap<String, VariantValue>, is_mask: bool| {
+        if is_mask {
+            kws.insert("USE_ALPHA_MASK".into(), VariantValue::Bool(true));
+        }
+        let list = per_shader_sets.entry(manifest.to_owned()).or_default();
+        if !list.contains(&kws) {
+            list.push(kws);
+        }
+    };
+
+    // Always include default opaque variants for StandardLit & Unlit plus all registered project shaders.
+    push_unique(LIT, BTreeMap::new(), false);
+    push_unique(UNLIT, BTreeMap::new(), false);
+    for manifest in uid_to_manifest.values() {
+        push_unique(manifest, BTreeMap::new(), false);
+    }
+
+    let graph = MaterialInheritanceGraph::from_store(store)?;
+    for &mat_uid in graph.materials.keys() {
+        let resolved = graph.resolve(mat_uid, MaterialRenderState::default(), |_| false)?;
+        let manifest = uid_to_manifest
+            .get(&resolved.shader_uid)
+            .cloned()
+            .unwrap_or_else(|| LIT.to_owned());
+        let is_mask = resolved.render_state.blend.is_alpha_mask();
+        push_unique(&manifest, resolved.keywords.clone(), is_mask);
+        // Planar reflection clip variant for opaque/mask materials
+        let mut planar_kws = resolved.keywords.clone();
+        planar_kws.insert("USE_PLANAR_CLIP".into(), VariantValue::Bool(true));
+        push_unique(&manifest, planar_kws, is_mask);
+    }
+
+    // Embedded glTF sub-materials may use opaque or alpha-mask StandardLit with maps.
+    if registry
+        .records
+        .values()
+        .any(|r| r.kind == ResourceKind::Material && r.sub_name.is_some())
+    {
+        push_unique(LIT, BTreeMap::new(), true);
+        let mut common_pbr = BTreeMap::new();
+        common_pbr.insert("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true));
+        common_pbr.insert("USE_NORMAL_MAP".into(), VariantValue::Bool(true));
+        common_pbr.insert("USE_MR_MAP".into(), VariantValue::Bool(true));
+        push_unique(LIT, common_pbr.clone(), false);
+        push_unique(LIT, common_pbr, true);
+    }
+
+    let platform_name = Some(target.name().to_owned());
+    let mut requests = Vec::new();
+    for (manifest_path, variant_sets) in per_shader_sets {
+        requests.push(ShaderCompileRequestV2 {
+            manifest_path,
+            variant_sets,
+            platform: platform_name.clone(),
+            quality: None,
+        });
+    }
+
+    // Engine system shaders
+    for sys in [
+        DEFERRED_LIGHTING,
+        SHADOW,
+        VELOCITY,
+        SKINNING,
+        LIGHT_TILES,
+        SKYBOX,
+        POST,
+        TONE_MAP,
+        UI,
+    ] {
+        requests.push(ShaderCompileRequestV2 {
+            manifest_path: sys.to_owned(),
+            variant_sets: vec![BTreeMap::new()],
+            platform: platform_name.clone(),
+            quality: None,
+        });
+    }
+
+    Ok((shader_sources, requests))
+}
+
+/// Builds a Shader 2.0 binary library (`FLXSHD02`) for `store` and `target`.
+/// Release builds pass `include_ui_schema = false` to strip `ShaderUiSchema` cleanly.
+pub fn project_shader_library_v2_from_store(
+    root: &Path,
+    store: &dyn WorkspaceStore,
+    registry: &AssetRegistry,
+    target: Target,
+    include_ui_schema: bool,
+) -> Result<ShaderLibraryV2> {
+    let (sources, requests) = collect_project_shader_requests_v2(store, registry, target)?;
+    build_library_v2(
+        root,
+        &sources,
+        &requests,
+        target.shader_target(),
+        include_ui_schema,
+    )
+    .map_err(|e| format!("FLXSHD02 shader build failed: {e}").into())
+}
+
+/// Builds the built-in Web Shader 2.0 library (with `ShaderUiSchema`) for editor startup.
+pub fn editor_shader_library_v2(root: &Path) -> Result<ShaderLibraryV2> {
+    let mut lit_sets = vec![BTreeMap::new()];
+    lit_sets.push(BTreeMap::from([(
+        "USE_ALPHA_MASK".into(),
+        VariantValue::Bool(true),
+    )]));
+    lit_sets.push(BTreeMap::from([(
+        "USE_BASE_COLOR_MAP".into(),
+        VariantValue::Bool(true),
+    )]));
+    let mut requests = vec![
+        ShaderCompileRequestV2 {
+            manifest_path: LIT.to_owned(),
+            variant_sets: lit_sets,
+            platform: Some("web".into()),
+            quality: None,
+        },
+        ShaderCompileRequestV2::default_only(UNLIT),
+    ];
+    for sys in [
+        DEFERRED_LIGHTING,
+        SHADOW,
+        VELOCITY,
+        SKINNING,
+        LIGHT_TILES,
+        SKYBOX,
+        POST,
+        TONE_MAP,
+        UI,
+    ] {
+        requests.push(ShaderCompileRequestV2::default_only(sys));
+    }
+    build_library_v2(root, &BTreeMap::new(), &requests, ShaderTarget::Web, true)
+        .map_err(|e| format!("editor FLXSHD02 shader build failed: {e}").into())
 }
 
 pub fn cook_store_project(

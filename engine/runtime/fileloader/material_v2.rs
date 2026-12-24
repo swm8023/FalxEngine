@@ -496,11 +496,35 @@ impl ResolvedMaterialV2 {
         keywords.insert("USE_ALPHA_MASK".into(), VariantValue::Bool(false));
         let mut params = BTreeMap::new();
         params.insert("base_color".into(), ParamValue::Vec4([1.0, 1.0, 1.0, 1.0]));
-        params.insert("emissive_factor".into(), ParamValue::Vec3([0.0, 0.0, 0.0]));
+        params.insert("emissive_factor".into(), ParamValue::Vec4([0.0, 0.0, 0.0, 1.0]));
         params.insert("metallic".into(), ParamValue::F32(0.0));
         params.insert("roughness".into(), ParamValue::F32(0.5));
         params.insert("normal_scale".into(), ParamValue::F32(1.0));
         params.insert("occlusion_strength".into(), ParamValue::F32(1.0));
+        params.insert("alpha_cutoff".into(), ParamValue::F32(0.5));
+        let effective_compile_key =
+            Self::compute_compile_key(shader_uid, &keywords, render_state);
+        Self {
+            shader_uid,
+            parent_uid: None,
+            lock_static_switches: false,
+            effective_compile_key,
+            render_state,
+            keywords,
+            params,
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+        }
+    }
+
+    pub fn default_unlit() -> Self {
+        let shader_uid = builtin_uids::unlit_shader();
+        let render_state = MaterialRenderState::default();
+        let mut keywords = BTreeMap::new();
+        keywords.insert("USE_ALPHA_MASK".into(), VariantValue::Bool(false));
+        let mut params = BTreeMap::new();
+        params.insert("base_color".into(), ParamValue::Vec4([1.0, 1.0, 1.0, 1.0]));
+        params.insert("intensity".into(), ParamValue::F32(1.0));
         params.insert("alpha_cutoff".into(), ParamValue::F32(0.5));
         let effective_compile_key =
             Self::compute_compile_key(shader_uid, &keywords, render_state);

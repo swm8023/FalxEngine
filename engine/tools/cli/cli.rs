@@ -3,11 +3,13 @@ mod editor_dev;
 mod export;
 mod gameplay;
 mod mesh_thumbnail;
+mod migrate_materials;
 mod native_project;
 mod profiler_bridge;
 mod project_assets;
 mod project_server;
 mod release;
+mod shader_audit;
 mod web_build;
 
 use export::Target;
@@ -40,6 +42,8 @@ enum Action {
     Pack,
     Inspect,
     Export,
+    MigrateMaterials,
+    ShaderAudit,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -49,6 +53,8 @@ struct Options {
     port: u16,
     read_only: bool,
     debug_editor: bool,
+    dry_run: bool,
+    json: bool,
     directory: Option<PathBuf>,
     platform: Option<Target>,
     project: Option<PathBuf>,
@@ -103,6 +109,14 @@ impl Options {
                 args.next();
                 Action::Export
             }
+            Some("migrate-materials") => {
+                args.next();
+                Action::MigrateMaterials
+            }
+            Some("shader-audit") => {
+                args.next();
+                Action::ShaderAudit
+            }
             _ => Action::Editor,
         };
         let mut result = Self {
@@ -111,6 +125,8 @@ impl Options {
             port: 8810,
             read_only: false,
             debug_editor: false,
+            dry_run: false,
+            json: false,
             directory: None,
             platform: None,
             project: None,
@@ -123,6 +139,8 @@ impl Options {
         while let Some(argument) = args.next() {
             match argument.to_str() {
                 Some("--debug") if action == Action::BuildEditorWin => result.debug_editor = true,
+                Some("--dry-run") if action == Action::MigrateMaterials => result.dry_run = true,
+                Some("--json") if action == Action::ShaderAudit => result.json = true,
                 Some("--help" | "-h" | "help") => result.help = true,
                 Some("--host")
                     if matches!(action, Action::Editor | Action::Serve | Action::ServeCloud) =>
@@ -153,6 +171,8 @@ impl Options {
                             | Action::Pack
                             | Action::Inspect
                             | Action::Export
+                            | Action::MigrateMaterials
+                            | Action::ShaderAudit
                     ) =>
                 {
                     result.directory =
@@ -166,6 +186,7 @@ impl Options {
                             | Action::Inspect
                             | Action::Export
                             | Action::BuildCloud
+                            | Action::ShaderAudit
                     ) =>
                 {
                     let target = args
@@ -185,6 +206,8 @@ impl Options {
                             | Action::Pack
                             | Action::Inspect
                             | Action::Export
+                            | Action::MigrateMaterials
+                            | Action::ShaderAudit
                     ) =>
                 {
                     result.project = Some(args.next().ok_or("--project requires a path")?.into())
@@ -263,6 +286,15 @@ impl Options {
                     .into(),
             );
         }
+        if !result.help && action == Action::MigrateMaterials && project_path().is_none() {
+            return Err("migrate-materials requires --project <dir> [--dry-run]".into());
+        }
+        if !result.help && action == Action::ShaderAudit && project_path().is_none() {
+            return Err(
+                "shader-audit requires --project <dir|zip> [--platform <web|dx12|vulkan|android>] [--json]"
+                    .into(),
+            );
+        }
         Ok(result)
     }
 
@@ -305,7 +337,7 @@ fn run() -> Result<()> {
     let options = Options::parse(env::args_os().skip(1))?;
     if options.help {
         println!(
-            "Falx CLI\n\n  cargo run -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Start single-project editor with Vite HMR\n  cargo run -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-editor-win [--debug] [--directory DIR]                                     Build Windows x64 Editor (Release by default)\n  cargo run -- build                                                           Build production editor files in dist/editor\n  cargo run -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-cloud --project DIR --platform <web|dx12|vulkan|android>\n  cargo run -- serve-cloud --directory DIR [--host 0.0.0.0] [--port 8810]\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk> [--cloud-server http://LAN-IP:8810]\n\nUse --port 0 to choose an available local port."
+            "Falx CLI\n\n  cargo run -- [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]  Start single-project editor with Vite HMR\n  cargo run -- editor [--project DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-editor-win [--debug] [--directory DIR]                                     Build Windows x64 Editor (Release by default)\n  cargo run -- build                                                           Build production editor files in dist/editor\n  cargo run -- serve [--project DIR] [--directory DIR] [--host 0.0.0.0] [--port 8810] [--read-only]\n  cargo run -- build-cloud --project DIR --platform <web|dx12|vulkan|android>\n  cargo run -- serve-cloud --directory DIR [--host 0.0.0.0] [--port 8810]\n  cargo run -- cook --directory DIR [--platform <web|dx12|vulkan|android>]\n  cargo run -- pack --directory DIR --output <dir|game.fpak> [--platform <web|dx12|vulkan|android>]\n  cargo run -- inspect --project <dir|zip> [--platform <web|dx12|vulkan|android>]\n  cargo run -- export --platform <web|dx12|vulkan|android> --project <dir|zip> --output <game.zip|game.apk> [--cloud-server http://LAN-IP:8810]\n  cargo run -- migrate-materials --project DIR [--dry-run]\n  cargo run -- shader-audit --project <dir|zip> [--platform <web|dx12|vulkan|android>] [--json]\n\nUse --port 0 to choose an available local port."
         );
         return Ok(());
     }
@@ -316,6 +348,30 @@ fn run() -> Result<()> {
     };
     let editor_directory = root.join("dist/editor");
     match options.action {
+        Action::MigrateMaterials => {
+            let source = options.project_source();
+            let report = migrate_materials::migrate_project_materials(&source, options.dry_run)?;
+            let mode = if options.dry_run { " [dry-run]" } else { "" };
+            println!(
+                "Material migration{mode}: scanned={}, migrated={}, already_v2={}",
+                report.scanned, report.migrated, report.already_v2
+            );
+            for p in &report.migrated_paths {
+                println!("  migrated: {p}");
+            }
+            if !report.legacy_shaders.is_empty() {
+                println!("Legacy 1.0 custom shaders requiring single-file 2.0 .wesl upgrade:");
+                for s in &report.legacy_shaders {
+                    println!("  legacy shader: {s}");
+                }
+            }
+        }
+        Action::ShaderAudit => {
+            let source = options.project_source();
+            let target = options.platform.unwrap_or(Target::Web);
+            let audit = shader_audit::audit_project_shaders(&root, &source, target)?;
+            print!("{}", shader_audit::format_audit_report(&audit, options.json)?);
+        }
         Action::Cook => {
             let source = options.project_source();
             let target = options.platform.unwrap_or(Target::Web);

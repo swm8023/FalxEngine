@@ -1,4 +1,8 @@
 use crate::import_gltf::import_gltf;
+use crate::material_v2::{
+    MaterialInheritanceGraph, MaterialTomlV2, convert_v1_material_toml_to_v2,
+    is_v2_material_toml, record_v2_texture_usage,
+};
 use crate::meta::{AssetMeta, MetaKind, SubAssetMeta, TextureMeta, TextureType};
 use crate::project::{AnimationToml, MaterialToml, SceneToml, ShaderUidHeader, UiLayoutToml};
 use crate::store::WorkspaceStore;
@@ -89,6 +93,11 @@ impl AssetRegistry {
                 ResourceKind::ShaderLibrary,
             ),
             (
+                "/engine/shaders/unlit",
+                builtin_uids::unlit_shader(),
+                ResourceKind::ShaderLibrary,
+            ),
+            (
                 "/engine/shaders/shadow",
                 builtin_uids::shadow_shader(),
                 ResourceKind::ShaderLibrary,
@@ -111,6 +120,11 @@ impl AssetRegistry {
             (
                 "/engine/materials/default",
                 builtin_uids::default_material(),
+                ResourceKind::Material,
+            ),
+            (
+                "/engine/materials/default_unlit",
+                builtin_uids::default_unlit_material(),
                 ResourceKind::Material,
             ),
             (
@@ -201,6 +215,8 @@ pub fn scan_workspace(
     // types in existing sidecars always win, including after a move.
     asset_paths.sort_by_cached_key(|p| !p.to_ascii_lowercase().ends_with(".toml"));
     let mut usages = BTreeMap::new();
+    let mut mat_graph = MaterialInheritanceGraph::with_builtins();
+    let mut scanned_material_uids = Vec::new();
     for rel_path in asset_paths {
         let lower = rel_path.to_ascii_lowercase();
         if lower.ends_with(".wesl") || lower.ends_with(".bin") {
@@ -232,11 +248,22 @@ pub fn scan_workspace(
                 is_builtin: false,
             })?;
         } else if lower.ends_with(".material.toml") {
-            let mat = MaterialToml::parse(&rel_path, source_bytes)?;
-            record_texture_usage(&mat, &mut usages);
+            let uid = if is_v2_material_toml(source_bytes) {
+                let mat = MaterialTomlV2::parse(&rel_path, source_bytes)?;
+                record_v2_texture_usage(&mat, &mut usages);
+                mat_graph.insert(mat.uid, rel_path.clone(), mat.to_asset(), source_bytes);
+                mat.uid
+            } else {
+                let mat = MaterialToml::parse(&rel_path, source_bytes)?;
+                record_texture_usage(&mat, &mut usages);
+                let v2 = convert_v1_material_toml_to_v2(&mat);
+                mat_graph.insert(v2.uid, rel_path.clone(), v2.to_asset(), source_bytes);
+                mat.uid
+            };
+            scanned_material_uids.push(uid);
             let pkg = source_to_package_path(&rel_path, ".material.toml")?;
             registry.insert(AssetRecord {
-                uid: mat.uid,
+                uid,
                 package_path: pkg,
                 kind: ResourceKind::Material,
                 source_file: rel_path,
@@ -428,6 +455,14 @@ pub fn scan_workspace(
         }
     }
 
+    for uid in scanned_material_uids {
+        if let Ok(eff_hash) = mat_graph.effective_source_hash(uid)
+            && let Some(rec) = registry.records.get_mut(&uid)
+        {
+            rec.source_hash = eff_hash;
+        }
+    }
+
     Ok((registry, created_metas))
 }
 
@@ -462,6 +497,8 @@ pub fn scan_store_with_options(
     // Gather material/lightmap slot usage before creating any missing texture sidecars.
     asset_paths.sort_by_cached_key(|p| !p.to_ascii_lowercase().ends_with(".toml"));
     let mut usages = BTreeMap::new();
+    let mut mat_graph = MaterialInheritanceGraph::with_builtins();
+    let mut scanned_material_uids = Vec::new();
     for rel_path in asset_paths {
         let lower = rel_path.to_ascii_lowercase();
         if lower.ends_with(".wesl") || lower.ends_with(".bin") {
@@ -493,11 +530,22 @@ pub fn scan_store_with_options(
             })?;
         } else if lower.ends_with(".material.toml") {
             let source_bytes = store.read_file(&rel_path)?;
-            let mat = MaterialToml::parse(&rel_path, &source_bytes)?;
-            record_texture_usage(&mat, &mut usages);
+            let uid = if is_v2_material_toml(&source_bytes) {
+                let mat = MaterialTomlV2::parse(&rel_path, &source_bytes)?;
+                record_v2_texture_usage(&mat, &mut usages);
+                mat_graph.insert(mat.uid, rel_path.clone(), mat.to_asset(), &source_bytes);
+                mat.uid
+            } else {
+                let mat = MaterialToml::parse(&rel_path, &source_bytes)?;
+                record_texture_usage(&mat, &mut usages);
+                let v2 = convert_v1_material_toml_to_v2(&mat);
+                mat_graph.insert(v2.uid, rel_path.clone(), v2.to_asset(), &source_bytes);
+                mat.uid
+            };
+            scanned_material_uids.push(uid);
             let pkg = source_to_package_path(&rel_path, ".material.toml")?;
             registry.insert(AssetRecord {
-                uid: mat.uid,
+                uid,
                 package_path: pkg,
                 kind: ResourceKind::Material,
                 source_file: rel_path,
@@ -698,6 +746,14 @@ pub fn scan_store_with_options(
         }
     }
 
+    for uid in scanned_material_uids {
+        if let Ok(eff_hash) = mat_graph.effective_source_hash(uid)
+            && let Some(rec) = registry.records.get_mut(&uid)
+        {
+            rec.source_hash = eff_hash;
+        }
+    }
+
     if write_registry {
         store.write_file_atomic(".falx/registry.json", &registry.to_json_bytes()?)?;
     }
@@ -734,11 +790,15 @@ pub fn find_referencers_in_store(
                 .and_then(|b| UiLayoutToml::parse(&path, &b).ok())
                 .is_some_and(|u| u.referenced_uids().contains(&target_uid))
         } else if lower.ends_with(".material.toml") {
-            store
-                .read_file(&path)
-                .ok()
-                .and_then(|b| MaterialToml::parse(&path, &b).ok())
-                .is_some_and(|m| m.referenced_uids().contains(&target_uid))
+            store.read_file(&path).ok().is_some_and(|b| {
+                if is_v2_material_toml(&b) {
+                    MaterialTomlV2::parse(&path, &b)
+                        .is_ok_and(|m| m.referenced_uids().contains(&target_uid))
+                } else {
+                    MaterialToml::parse(&path, &b)
+                        .is_ok_and(|m| m.referenced_uids().contains(&target_uid))
+                }
+            })
         } else if lower.ends_with(".meta") {
             store
                 .read_file(&path)
@@ -772,8 +832,13 @@ pub fn find_referencers(files: &BTreeMap<String, Vec<u8>>, target_uid: AssetUid)
             UiLayoutToml::parse(path, bytes)
                 .is_ok_and(|u| u.referenced_uids().contains(&target_uid))
         } else if lower.ends_with(".material.toml") {
-            MaterialToml::parse(path, bytes)
-                .is_ok_and(|m| m.referenced_uids().contains(&target_uid))
+            if is_v2_material_toml(bytes) {
+                MaterialTomlV2::parse(path, bytes)
+                    .is_ok_and(|m| m.referenced_uids().contains(&target_uid))
+            } else {
+                MaterialToml::parse(path, bytes)
+                    .is_ok_and(|m| m.referenced_uids().contains(&target_uid))
+            }
         } else if lower.ends_with(".meta") {
             AssetMeta::parse(path, bytes)
                 .is_ok_and(|m| m.model.as_ref().is_some_and(|mm| mm.references(target_uid)))
