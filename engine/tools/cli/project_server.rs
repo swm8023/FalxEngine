@@ -720,8 +720,30 @@ impl ProjectServer {
             ("POST", "/api/assets/delete") => self.api_delete_asset(&req.body),
             ("POST", "/api/gameplay/build") => self.api_gameplay_build(req.query.as_deref()),
             ("POST", "/api/shaders/compile") => self.api_compile_shaders(req.query.as_deref()),
+            ("POST", "/api/shaders/compile-one") => {
+                self.api_compile_single_shader(req.query.as_deref())
+            }
+            ("GET", "/api/shaders/watch") => self.api_watch_shaders(),
             ("GET", "/api/project/archive.zip") => self.api_download_archive(),
             _ => {
+                if req.method == "GET"
+                    && let Some(rest) = req.path.strip_prefix("/api/shaders/")
+                    && let Some(uid_str) = rest.strip_suffix("/inspect")
+                {
+                    return self.api_inspect_shader(uid_str, req.query.as_deref());
+                }
+                if req.method == "POST"
+                    && let Some(rest) = req.path.strip_prefix("/api/materials/")
+                    && let Some(uid_str) = rest.strip_suffix("/clean-ghost-textures")
+                {
+                    return self.api_clean_ghost_textures(uid_str, &req.body);
+                }
+                if req.method == "POST"
+                    && let Some(rest) = req.path.strip_prefix("/api/textures/")
+                    && let Some(uid_str) = rest.strip_suffix("/fix-srgb")
+                {
+                    return self.api_fix_texture_srgb(uid_str, &req.body);
+                }
                 if req.method == "GET"
                     && let Some(rest) = req.path.strip_prefix("/api/textures/")
                     && let Some(uid_str) = rest.strip_suffix("/inspect")
@@ -983,6 +1005,17 @@ impl ProjectServer {
 
         match Self::load_state(&self.store, true) {
             Ok(next) => {
+                // Propagate Material 2.0 parent edits to all transitive child material UIDs.
+                if let Ok(graph) = falx_build::material_v2::MaterialInheritanceGraph::from_store(&self.store) {
+                    let existing: Vec<AssetUid> = invalidated_uids.clone();
+                    for uid in existing {
+                        for desc in graph.reverse_dependents(uid) {
+                            if !invalidated_uids.contains(&desc) {
+                                invalidated_uids.push(desc);
+                            }
+                        }
+                    }
+                }
                 let registry_json = next.registry.clone();
                 *self.state.write().unwrap() = next;
                 let payload = serde_json::json!({
@@ -1487,6 +1520,408 @@ impl ProjectServer {
                 HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
             }
             Err(e) => HttpResponse::text(500, format!("rescan after extract failed: {e}")),
+        }
+    }
+
+    fn resolve_shader_compile_request(
+        &self,
+        uid: AssetUid,
+        target: export::Target,
+    ) -> std::result::Result<
+        (
+            String,
+            BTreeMap<String, Vec<u8>>,
+            falx_shader_build::v2::ShaderCompileRequestV2,
+        ),
+        (u16, String),
+    > {
+        let registry = self.state.read().unwrap().registry.clone();
+        let manifest_path = if uid == falx_runtime::fileloader::uid::builtin_uids::lit_shader() {
+            project_assets::LIT.to_owned()
+        } else if uid == falx_runtime::fileloader::uid::builtin_uids::unlit_shader() {
+            project_assets::UNLIT.to_owned()
+        } else if let Some(rec) = registry
+            .get(uid)
+            .filter(|r| r.kind == ResourceKind::ShaderLibrary)
+        {
+            rec.source_file.clone()
+        } else {
+            return Err((404, format!("shader uid {uid} not found")));
+        };
+        let (sources, requests) =
+            project_assets::collect_project_shader_requests_v2(&self.store, &registry, target)
+                .map_err(|e| (500, format!("collect shader requests failed: {e}")))?;
+        let req = requests
+            .into_iter()
+            .find(|r| r.manifest_path == manifest_path)
+            .unwrap_or_else(|| falx_shader_build::v2::ShaderCompileRequestV2 {
+                manifest_path: manifest_path.clone(),
+                variant_sets: vec![BTreeMap::new()],
+                platform: Some(target.name().to_owned()),
+                quality: None,
+            });
+        Ok((manifest_path, sources, req))
+    }
+
+    fn api_compile_single_shader(&self, query: Option<&str>) -> HttpResponse {
+        let params = parse_query(query);
+        let name = params.get("target").map(String::as_str).unwrap_or("web");
+        let target = match name {
+            "web" => export::Target::Web,
+            "dx12" => export::Target::Dx12,
+            "vulkan" => export::Target::Vulkan,
+            _ => return HttpResponse::text(400, "unknown shader target"),
+        };
+        let Some(uid_str) = params.get("uid").filter(|s| !s.is_empty()) else {
+            return HttpResponse::text(400, "missing uid query parameter");
+        };
+        let Ok(uid) = AssetUid::parse(uid_str) else {
+            return HttpResponse::text(400, format!("invalid shader uid: {uid_str}"));
+        };
+        let (manifest_path, sources, req) = match self.resolve_shader_compile_request(uid, target) {
+            Ok(v) => v,
+            Err((status, msg)) => return HttpResponse::text(status, msg),
+        };
+        let started = std::time::Instant::now();
+        match falx_shader_build::compile_single_shader_v2(
+            &self.workspace_root,
+            &sources,
+            &req,
+            target.shader_target(),
+        ) {
+            Ok(single) => {
+                let variant_count = single.entry.variants.len();
+                let mut patch = falx_runtime::fileloader::shader_v2::ShaderLibraryV2 {
+                    blobs: Vec::new(),
+                    shaders: Vec::new(),
+                    ui_schemas: Some(Vec::new()),
+                };
+                if let Err(e) = patch.upsert_shader(single.entry, &single.blobs, Some(single.ui_schema)) {
+                    return HttpResponse::text(500, format!("pack single shader failed: {e}"));
+                }
+                let encoded = match patch.encode() {
+                    Ok(b) => b,
+                    Err(e) => return HttpResponse::text(500, format!("encode FLXSHD02 failed: {e}")),
+                };
+                let body = if name == "web" {
+                    encoded
+                } else {
+                    match crate::native_project::sign_library(&self.project_root, name, encoded) {
+                        Ok(signed) => signed,
+                        Err(e) => return HttpResponse::text(500, format!("sign shader failed: {e}")),
+                    }
+                };
+                let elapsed_ms = started.elapsed().as_millis();
+                HttpResponse::bytes(200, "application/octet-stream", body)
+                    .with_header("X-Falx-Shader-Compile-Ms", elapsed_ms.to_string())
+                    .with_header("X-Falx-Shader-Variants", variant_count.to_string())
+            }
+            Err(diag) => {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "uid": uid.to_canonical(),
+                    "path": manifest_path,
+                    "fallback": "default_material",
+                    "diagnostic": {
+                        "file": diag.file,
+                        "line": diag.line,
+                        "column": diag.column,
+                        "message": diag.message,
+                    },
+                });
+                HttpResponse::json(422, serde_json::to_vec(&payload).unwrap_or_default())
+            }
+        }
+    }
+
+    fn api_watch_shaders(&self) -> HttpResponse {
+        let Ok(files) = self.store.list_files() else {
+            return HttpResponse::text(500, "failed listing workspace files");
+        };
+        let registry = self.state.read().unwrap().registry.clone();
+        let mut wesl_hashes: BTreeMap<String, String> = BTreeMap::new();
+        let mut shaders = Vec::new();
+        let mut digest_input = Vec::new();
+        for rel in files {
+            if !rel.starts_with("assets/") {
+                continue;
+            }
+            let lower = rel.to_ascii_lowercase();
+            if lower.ends_with(".wesl") || lower.ends_with(".shader.toml") {
+                if let Ok(h) = self.store.file_hash_prefix(&rel) {
+                    digest_input.extend_from_slice(rel.as_bytes());
+                    digest_input.push(b'=');
+                    digest_input.extend_from_slice(h.as_bytes());
+                    digest_input.push(b'\n');
+                    wesl_hashes.insert(rel.clone(), h);
+                }
+            }
+        }
+        for rec in registry.records.values() {
+            if rec.kind == ResourceKind::ShaderLibrary && !rec.is_builtin {
+                let hash = wesl_hashes
+                    .get(&rec.source_file)
+                    .cloned()
+                    .unwrap_or_else(|| rec.source_hash.clone());
+                shaders.push(serde_json::json!({
+                    "uid": rec.uid.to_canonical(),
+                    "path": rec.source_file,
+                    "package_path": rec.package_path.as_str(),
+                    "hash": hash,
+                }));
+            }
+        }
+        let fingerprint = hex_encode(&sha256(&digest_input)[..16]);
+        let payload = serde_json::json!({
+            "fingerprint": fingerprint,
+            "shaders": shaders,
+            "wesl_hashes": wesl_hashes,
+        });
+        HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+    }
+
+    fn api_inspect_shader(&self, uid_str: &str, query: Option<&str>) -> HttpResponse {
+        let Ok(uid) = AssetUid::parse(uid_str) else {
+            return HttpResponse::text(400, format!("invalid shader uid: {uid_str}"));
+        };
+        let params = parse_query(query);
+        let name = params.get("target").map(String::as_str).unwrap_or("web");
+        let target = match name {
+            "web" => export::Target::Web,
+            "dx12" => export::Target::Dx12,
+            "vulkan" => export::Target::Vulkan,
+            _ => return HttpResponse::text(400, "unknown shader target"),
+        };
+        let (manifest_path, sources, req) = match self.resolve_shader_compile_request(uid, target) {
+            Ok(v) => v,
+            Err((status, msg)) => return HttpResponse::text(status, msg),
+        };
+        match falx_shader_build::compile_single_shader_v2(
+            &self.workspace_root,
+            &sources,
+            &req,
+            target.shader_target(),
+        ) {
+            Ok(single) => {
+                let audit = falx_shader_build::summarize_shader_audit(&single);
+                let variants: Vec<serde_json::Value> = single
+                    .entry
+                    .variants
+                    .iter()
+                    .map(|v| {
+                        serde_json::json!({
+                            "pass": v.pass,
+                            "role": v.role,
+                            "variant_key_hash": format!("{:016x}", v.variant_key_hash),
+                            "values": v.values,
+                            "capabilities": v.capabilities,
+                            "default_render_state": v.default_render_state,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "uid": single.entry.uid.to_canonical(),
+                    "path": single.entry.path,
+                    "name": single.entry.name,
+                    "shading_model": single.entry.shading_model,
+                    "lock_static_switches": single.entry.lock_static_switches,
+                    "default_render_state": single.entry.default_render_state,
+                    "layout": single.entry.layout,
+                    "inferred_pass_keywords": single.entry.inferred_pass_keywords,
+                    "default_keywords": single.entry.default_keywords,
+                    "extra_passes": single.entry.extra_passes,
+                    "ui_schema": single.ui_schema,
+                    "variants": variants,
+                    "audit": {
+                        "material_stride_bytes": audit.material_stride_bytes,
+                        "texture_count": audit.texture_count,
+                        "sampler_count": audit.sampler_count,
+                        "total_variants": audit.total_variants,
+                        "raw_stages": audit.raw_stages,
+                        "unique_blobs": audit.unique_blobs,
+                        "dedup_ratio": audit.dedup_ratio,
+                        "passes": audit.passes.iter().map(|p| serde_json::json!({
+                            "pass": p.pass,
+                            "role": p.role,
+                            "inferred_keywords": p.inferred_keywords,
+                            "variant_count": p.variant_count,
+                            "fallback_default_variants": p.fallback_default_variants,
+                            "custom_wpo_or_clip_variants": p.custom_wpo_or_clip_variants,
+                        })).collect::<Vec<_>>(),
+                    },
+                });
+                HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+            }
+            Err(diag) => {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "uid": uid.to_canonical(),
+                    "path": manifest_path,
+                    "fallback": "default_material",
+                    "diagnostic": {
+                        "file": diag.file,
+                        "line": diag.line,
+                        "column": diag.column,
+                        "message": diag.message,
+                    },
+                });
+                HttpResponse::json(422, serde_json::to_vec(&payload).unwrap_or_default())
+            }
+        }
+    }
+
+    fn api_clean_ghost_textures(&self, uid_str: &str, body: &[u8]) -> HttpResponse {
+        if self.read_only {
+            return HttpResponse::text(403, "server is running in read-only mode");
+        }
+        #[derive(Deserialize)]
+        struct CleanRequest {
+            active_slots: Vec<String>,
+        }
+        let Ok(uid) = AssetUid::parse(uid_str) else {
+            return HttpResponse::text(400, format!("invalid material uid: {uid_str}"));
+        };
+        let req: CleanRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::text(400, format!("invalid payload: {e}")),
+        };
+        let _guard = self.import_lock.lock().unwrap();
+        let rec = {
+            let guard = self.state.read().unwrap();
+            match guard.registry.get(uid).cloned() {
+                Some(r) if r.kind == ResourceKind::Material && r.meta_file.is_none() && !r.is_builtin => r,
+                _ => return HttpResponse::text(404, "native material not found"),
+            }
+        };
+        let raw = match self.store.read_file(&rec.source_file) {
+            Ok(b) => b,
+            Err(e) => return HttpResponse::text(500, e.0),
+        };
+        let mut mat = if falx_build::material_v2::is_v2_material_toml(&raw) {
+            match falx_build::material_v2::MaterialTomlV2::parse(&rec.source_file, &raw) {
+                Ok(m) => m,
+                Err(e) => return HttpResponse::text(400, e.0),
+            }
+        } else {
+            return HttpResponse::text(400, "material must be Material 2.0 format");
+        };
+        let refs: Vec<&str> = req.active_slots.iter().map(String::as_str).collect();
+        let removed = mat.clean_ghost_textures(&refs);
+        let new_bytes = match mat.to_toml_bytes() {
+            Ok(b) => b,
+            Err(e) => return HttpResponse::text(500, e.0),
+        };
+        if let Err(e) = self.store.write_file_atomic(&rec.source_file, &new_bytes) {
+            return HttpResponse::text(500, e.0);
+        }
+        let mut invalidated_uids = vec![uid];
+        if let Ok(graph) = falx_build::material_v2::MaterialInheritanceGraph::from_store(&self.store) {
+            for desc in graph.reverse_dependents(uid) {
+                if !invalidated_uids.contains(&desc) {
+                    invalidated_uids.push(desc);
+                }
+            }
+        }
+        match Self::load_state(&self.store, true) {
+            Ok(next) => {
+                let registry = next.registry.clone();
+                *self.state.write().unwrap() = next;
+                let text = String::from_utf8(new_bytes).unwrap_or_default();
+                let mut updated_files = BTreeMap::new();
+                updated_files.insert(rec.source_file.clone(), text);
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "removed": removed,
+                    "updated_files": updated_files,
+                    "file_hashes": crate::native_project::file_hashes(&updated_files),
+                    "invalidated_uids": invalidated_uids.iter().map(|u| u.to_canonical()).collect::<Vec<_>>(),
+                    "registry": registry,
+                });
+                HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+            }
+            Err(e) => HttpResponse::text(500, format!("rescan after ghost cleanup failed: {e}")),
+        }
+    }
+
+    fn api_fix_texture_srgb(&self, uid_str: &str, body: &[u8]) -> HttpResponse {
+        if self.read_only {
+            return HttpResponse::text(403, "server is running in read-only mode");
+        }
+        #[derive(Deserialize)]
+        struct FixRequest {
+            expect_srgb: bool,
+        }
+        let Ok(uid) = AssetUid::parse(uid_str) else {
+            return HttpResponse::text(400, format!("invalid texture uid: {uid_str}"));
+        };
+        let req: FixRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::text(400, format!("invalid payload: {e}")),
+        };
+        let _guard = self.import_lock.lock().unwrap();
+        let rec = {
+            let guard = self.state.read().unwrap();
+            match guard.registry.get(uid).cloned() {
+                Some(r) if r.kind == ResourceKind::Texture && r.meta_file.is_some() => r,
+                _ => return HttpResponse::text(404, "texture asset not found"),
+            }
+        };
+        let meta_path = rec.meta_file.unwrap();
+        let raw = match self.store.read_file(&meta_path) {
+            Ok(b) => b,
+            Err(e) => return HttpResponse::text(500, e.0),
+        };
+        let mut meta = match AssetMeta::parse(&meta_path, &raw) {
+            Ok(m) => m,
+            Err(e) => return HttpResponse::text(400, e.0),
+        };
+        let mut tex_meta = meta.texture.clone().unwrap_or_else(|| {
+            falx_build::meta::TextureMeta::for_type(falx_build::meta::TextureType::infer(
+                &rec.source_file,
+            ))
+        });
+        if req.expect_srgb {
+            tex_meta.texture_type = falx_build::meta::TextureType::Color;
+        } else if matches!(
+            tex_meta.texture_type,
+            falx_build::meta::TextureType::Color | falx_build::meta::TextureType::Ui
+        ) {
+            tex_meta.texture_type = falx_build::meta::TextureType::Masks;
+        }
+        for rule in tex_meta.platforms.values_mut() {
+            if let Some(fmt) = rule.format
+                && fmt.is_srgb() != req.expect_srgb
+            {
+                rule.format = None;
+            }
+        }
+        meta.texture = Some(tex_meta);
+        let new_bytes = match meta.to_toml_bytes() {
+            Ok(b) => b,
+            Err(e) => return HttpResponse::text(500, e.0),
+        };
+        if let Err(e) = self.store.write_file_atomic(&meta_path, &new_bytes) {
+            return HttpResponse::text(500, e.0);
+        }
+        match Self::load_state(&self.store, true) {
+            Ok(next) => {
+                let registry = next.registry.clone();
+                *self.state.write().unwrap() = next;
+                let text = String::from_utf8(new_bytes).unwrap_or_default();
+                let mut updated_files = BTreeMap::new();
+                updated_files.insert(meta_path.clone(), text);
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "meta_path": meta_path,
+                    "updated_files": updated_files,
+                    "file_hashes": crate::native_project::file_hashes(&updated_files),
+                    "invalidated_uids": [uid.to_canonical()],
+                    "registry": registry,
+                });
+                HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
+            }
+            Err(e) => HttpResponse::text(500, format!("rescan after sRGB fix failed: {e}")),
         }
     }
 
@@ -2186,6 +2621,184 @@ mod tests {
         assert!(ro_hdr.starts_with("HTTP/1.1 403"), "ro_hdr={ro_hdr}");
         ro_stop.stop();
         ro_worker.join().unwrap().unwrap();
+
+        let _ = fs::remove_dir_all(&proj_dir);
+    }
+
+    #[test]
+    fn single_shader_hot_reload_error_diagnostics_watch_cascade_ghost_cleanup_and_srgb_fix() {
+        use falx_build::material_v2::{MATERIAL_TOML_SCHEMA_V2, MaterialTomlV2};
+        use falx_runtime::fileloader::{
+            material_v2::{MaterialRenderStateOverrides, ParamValue},
+            shader_v2::ShaderLibraryV2,
+        };
+
+        let proj_dir = create_temp_project("shader-hot-reload");
+        let shader_uid = AssetUid::deterministic("falx.shader", "/assets/shaders/test_custom");
+        fs::create_dir_all(proj_dir.join("assets/shaders")).unwrap();
+        fs::write(
+            proj_dir.join("assets/shaders/test_custom.shader.toml"),
+            format!(
+                "uid = \"{}\"\nname = \"TestCustom\"\nsource = \"test_custom.wesl\"\n",
+                shader_uid.to_canonical()
+            ),
+        )
+        .unwrap();
+        let good_wesl = r#"
+import falx::surface::{FragmentIn, SurfaceData, default_surface};
+
+@shader(shading_model(default_lit), blend(opaque), cull(back), depth_write(true))
+@material_params
+struct MaterialParams {
+    /// 基础色 | group: 表面 | order: 10
+    @default(vec4(0.8, 0.5, 0.2, 1.0))
+    @color
+    base_color: vec4<f32>,
+};
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    s.base_color = mat.base_color.rgb;
+    s.alpha = mat.base_color.a;
+    return s;
+}
+"#;
+        fs::write(proj_dir.join("assets/shaders/test_custom.wesl"), good_wesl).unwrap();
+
+        let master_uid = AssetUid::deterministic("falx.test", "/assets/materials/m_master");
+        let child_uid = AssetUid::deterministic("falx.test", "/assets/materials/m_child");
+        let tex_uid_probe = {
+            let tmp_store = DiskWorkspaceStore::new(&proj_dir).unwrap();
+            let (tmp_reg, _) = falx_build::registry::scan_store(&tmp_store).unwrap();
+            tmp_reg.resolve_path("/assets/textures/brick_albedo").unwrap()
+        };
+        let master = MaterialTomlV2 {
+            schema_version: MATERIAL_TOML_SCHEMA_V2,
+            uid: master_uid,
+            shader: Some(shader_uid),
+            parent: None,
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::from([(
+                "base_color".into(),
+                ParamValue::Vec4([0.2, 0.4, 0.6, 1.0]),
+            )]),
+            textures: BTreeMap::from([("ghost_unused".into(), Some(tex_uid_probe))]),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::new(),
+        };
+        let child = MaterialTomlV2 {
+            schema_version: MATERIAL_TOML_SCHEMA_V2,
+            uid: child_uid,
+            shader: None,
+            parent: Some(master_uid),
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::new(),
+        };
+        fs::write(
+            proj_dir.join("assets/materials/m_master.material.toml"),
+            master.to_toml_bytes().unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("assets/materials/m_child.material.toml"),
+            child.to_toml_bytes().unwrap(),
+        )
+        .unwrap();
+
+        let srv = ProjectServer::open(crate::workspace_root(), proj_dir.clone(), false).unwrap();
+
+        // 1. Single-shader compile returns valid 1-shader FLXSHD02 with UI schema.
+        let one_res = srv.api_compile_single_shader(Some(&format!(
+            "uid={}&target=web",
+            shader_uid.to_canonical()
+        )));
+        assert_eq!(one_res.status, 200, "{}", String::from_utf8_lossy(&one_res.body));
+        let patch = ShaderLibraryV2::decode(&one_res.body).unwrap();
+        assert_eq!(patch.shaders.len(), 1);
+        assert_eq!(patch.shaders[0].uid, shader_uid);
+        assert!(patch.ui_schemas.as_ref().is_some_and(|u| u.len() == 1));
+
+        // 2. Shader inspect endpoint returns reflection + UI schema + audit.
+        let insp_res = srv.api_inspect_shader(&shader_uid.to_canonical(), Some("target=web"));
+        assert_eq!(insp_res.status, 200);
+        let insp_json: serde_json::Value = serde_json::from_slice(&insp_res.body).unwrap();
+        assert_eq!(insp_json["ok"], true);
+        assert_eq!(insp_json["name"], "TestCustom");
+        assert!(insp_json["ui_schema"]["params"].as_array().unwrap().len() == 1);
+        assert!(insp_json["audit"]["total_variants"].as_u64().unwrap() >= 1);
+
+        // 3. Watch endpoint changes fingerprint when `.wesl` is edited; broken `.wesl` returns 422 structured diagnostic.
+        let w1: serde_json::Value = serde_json::from_slice(&srv.api_watch_shaders().body).unwrap();
+        let fp1 = w1["fingerprint"].as_str().unwrap().to_owned();
+        let broken_wesl = good_wesl.replace("mat.base_color.rgb", "mat.nonexistent_field.rgb");
+        fs::write(proj_dir.join("assets/shaders/test_custom.wesl"), broken_wesl).unwrap();
+        let w2: serde_json::Value = serde_json::from_slice(&srv.api_watch_shaders().body).unwrap();
+        assert_ne!(fp1, w2["fingerprint"].as_str().unwrap());
+
+        let err_res = srv.api_compile_single_shader(Some(&format!(
+            "uid={}&target=web",
+            shader_uid.to_canonical()
+        )));
+        assert_eq!(err_res.status, 422, "expected 422 diagnostic on broken WESL");
+        let err_json: serde_json::Value = serde_json::from_slice(&err_res.body).unwrap();
+        assert_eq!(err_json["ok"], false);
+        assert_eq!(err_json["fallback"], "default_material");
+        assert!(err_json["diagnostic"]["line"].as_u64().unwrap() >= 1);
+        assert!(!err_json["diagnostic"]["message"].as_str().unwrap().is_empty());
+
+        // Restore valid `.wesl`.
+        fs::write(proj_dir.join("assets/shaders/test_custom.wesl"), good_wesl).unwrap();
+
+        // 4. Editing master material via PUT /api/project/files cascades child_uid into invalidated_uids.
+        let mut master2 = master.clone();
+        master2
+            .params
+            .insert("base_color".into(), ParamValue::Vec4([0.9, 0.1, 0.1, 1.0]));
+        let save_body = serde_json::json!({
+            "writes": {
+                "assets/materials/m_master.material.toml": String::from_utf8(master2.to_toml_bytes().unwrap()).unwrap(),
+            },
+            "deletes": [],
+        });
+        let save_res = srv.api_save_files(&serde_json::to_vec(&save_body).unwrap());
+        assert_eq!(save_res.status, 200, "{}", String::from_utf8_lossy(&save_res.body));
+        let save_json: serde_json::Value = serde_json::from_slice(&save_res.body).unwrap();
+        let inv: Vec<&str> = save_json["invalidated_uids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(inv.contains(&master_uid.to_canonical().as_str()));
+        assert!(
+            inv.contains(&child_uid.to_canonical().as_str()),
+            "parent edit must invalidate child material UID: {inv:?}"
+        );
+
+        // 5. Ghost texture cleanup endpoint removes inactive `ghost_unused`.
+        let clean_res = srv.api_clean_ghost_textures(
+            &master_uid.to_canonical(),
+            br#"{"active_slots":[]}"#,
+        );
+        assert_eq!(clean_res.status, 200);
+        let clean_json: serde_json::Value = serde_json::from_slice(&clean_res.body).unwrap();
+        assert_eq!(clean_json["removed"], serde_json::json!(["ghost_unused"]));
+
+        // 6. 1-click sRGB fix endpoint flips texture meta from Color -> Masks.
+        let fix_res = srv.api_fix_texture_srgb(
+            &tex_uid_probe.to_canonical(),
+            br#"{"expect_srgb":false}"#,
+        );
+        assert_eq!(fix_res.status, 200);
+        let fix_json: serde_json::Value = serde_json::from_slice(&fix_res.body).unwrap();
+        assert_eq!(fix_json["ok"], true);
+        let meta_txt = fs::read_to_string(proj_dir.join("assets/textures/brick_albedo.png.meta")).unwrap();
+        assert!(meta_txt.contains("masks"), "meta={meta_txt}");
 
         let _ = fs::remove_dir_all(&proj_dir);
     }

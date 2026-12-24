@@ -154,6 +154,7 @@ pub fn start(hwnd: isize, project: Project, channel: Channel) -> Session {
             let result = match call.name.as_str() {
                 "open"
                 | "library"
+                | "patch_shader"
                 | "preview"
                 | "editor_sync_backend"
                 | "editor_pending_scene_deps" => match stream.handle(call) {

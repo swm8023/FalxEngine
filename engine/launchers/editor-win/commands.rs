@@ -42,6 +42,11 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
         "editor_set_post_process_bypass" => {
             json!(status(e::editor_set_post_process_bypass(arg(a, 0)?))?)
         }
+        "editor_get_shader_schemas" => json!(status(e::editor_get_shader_schemas())?),
+        "editor_set_debug_view_mode" => {
+            json!(status(e::editor_set_debug_view_mode(arg(a, 0)?))?)
+        }
+        "editor_get_debug_view_mode" => json!(e::editor_get_debug_view_mode()),
         "editor_open_bootstrap" => json!(status(e::editor_open_bootstrap())?),
         "editor_sync_backend" => json!(status(e::editor_sync_backend())?),
         "editor_apply_cooked_asset" => json!(status(e::editor_apply_cooked_asset(arg(a, 0)?))?),
@@ -157,9 +162,21 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
         "editor_create_material" => {
             json!(status(e::editor_create_material(arg(a, 0)?, arg(a, 1)?))?)
         }
+        "editor_create_material_instance" => json!(status(e::editor_create_material_instance(
+            arg(a, 0)?,
+            arg(a, 1)?,
+            arg(a, 2)?
+        ))?),
         "editor_create_scene" => json!(status(e::editor_create_scene(arg(a, 0)?, arg(a, 1)?))?),
+        "editor_inspect_material" => json!(status(e::editor_inspect_material(arg(a, 0)?))?),
         "editor_get_material" => json!(status(e::editor_get_material(arg(a, 0)?))?),
         "editor_update_material" => json!(status(e::editor_update_material(arg(a, 0)?))?),
+        "editor_clean_ghost_textures" => {
+            json!(status(e::editor_clean_ghost_textures(arg(a, 0)?))?)
+        }
+        "editor_fix_texture_srgb" => {
+            json!(status(e::editor_fix_texture_srgb(arg(a, 0)?, arg(a, 1)?))?)
+        }
         "editor_cache_texture_variant" => json!(status(e::editor_cache_texture_variant(
             arg(a, 0)?,
             arg(a, 1)?,

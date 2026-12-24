@@ -132,6 +132,15 @@ pub unsafe fn install_native_library(library: ShaderLibraryV2) {
     with(|s| s.set_shaders(library));
 }
 
+/// Incrementally merges one or more updated shaders into the live `ShaderLibraryV2`
+/// without rebuilding untouched shaders.
+/// # Safety
+/// Caller must verify builder Ed25519 signature and target bytecode first.
+#[cfg(all(windows, feature = "native-editor"))]
+pub unsafe fn patch_native_library(patch: ShaderLibraryV2) -> Result<()> {
+    with(|s| s.patch_shaders(patch))
+}
+
 impl BrowserState {
     fn set_shaders(&mut self, shaders: ShaderLibraryV2) {
         if self.frames == 0 {
@@ -141,6 +150,27 @@ impl BrowserState {
             let index = ShaderIndex::build(&shaders);
             self.replacement = Some(Box::new((shaders, index, PipelineCache::new())));
         }
+    }
+
+    fn patch_shaders(&mut self, patch: ShaderLibraryV2) -> Result<()> {
+        let mut next = if let Some(ref rep) = self.replacement {
+            rep.0.clone()
+        } else {
+            self.pbr_shaders.clone()
+        };
+        let mut ui_by_uid: std::collections::HashMap<AssetUid, crate::fileloader::shader_v2::ShaderUiSchema> =
+            patch
+                .ui_schemas
+                .unwrap_or_default()
+                .into_iter()
+                .map(|u| (u.shader_uid, u))
+                .collect();
+        for entry in patch.shaders {
+            let ui = ui_by_uid.remove(&entry.uid);
+            next.upsert_shader(entry, &patch.blobs, ui)?;
+        }
+        self.set_shaders(next);
+        Ok(())
     }
 
     /// Check the program before replacing the working static preview world.
@@ -503,6 +533,68 @@ pub fn set_debug_view_mode(mode: crate::render::DebugViewMode) {
     with(|s| s.pbr.set_debug_view_mode(mode));
 }
 
+pub fn debug_view_mode() -> crate::render::DebugViewMode {
+    with(|s| s.pbr.debug_view_mode())
+}
+
+/// Serializes reflection + `ShaderUiSchema` + variant capabilities of the currently loaded
+/// `ShaderLibraryV2` for the reflection-driven Editor Auto-UI and Shader Inspector.
+pub fn shader_schemas_json() -> Vec<u8> {
+    with(|s| {
+        let lib = s
+            .replacement
+            .as_ref()
+            .map(|r| &r.0)
+            .unwrap_or(&s.pbr_shaders);
+        let ui_map: std::collections::HashMap<AssetUid, &crate::fileloader::shader_v2::ShaderUiSchema> =
+            lib.ui_schemas
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|u| (u.shader_uid, u))
+                .collect();
+        let entries: Vec<serde_json::Value> = lib
+            .shaders
+            .iter()
+            .map(|entry| {
+                let variants: Vec<serde_json::Value> = entry
+                    .variants
+                    .iter()
+                    .map(|v| {
+                        serde_json::json!({
+                            "pass": v.pass,
+                            "role": v.role,
+                            "variant_key_hash": format!("{:016x}", v.variant_key_hash),
+                            "values": v.values,
+                            "capabilities": v.capabilities,
+                            "default_render_state": v.default_render_state,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "uid": entry.uid,
+                    "path": entry.path,
+                    "name": entry.name,
+                    "shading_model": entry.shading_model,
+                    "lock_static_switches": entry.lock_static_switches,
+                    "default_render_state": entry.default_render_state,
+                    "layout": entry.layout,
+                    "inferred_pass_keywords": entry.inferred_pass_keywords,
+                    "default_keywords": entry.default_keywords,
+                    "extra_passes": entry.extra_passes,
+                    "ui_schema": ui_map.get(&entry.uid).copied(),
+                    "variants": variants,
+                })
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({
+            "blob_count": lib.blobs.len(),
+            "shaders": entries,
+        }))
+        .unwrap_or_else(|_| b"{\"blob_count\":0,\"shaders\":[]}".to_vec())
+    })
+}
+
 pub fn set_post_process(
     world_id: WorldId,
     settings: crate::render::PostProcessSettings,
@@ -792,6 +884,12 @@ pub fn load_web_shaders(bytes: &[u8]) -> Result<()> {
         s.set_shaders(lib);
     });
     Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn patch_web_shaders(bytes: &[u8]) -> Result<()> {
+    let patch = ShaderLibraryV2::decode(bytes)?;
+    with(|s| s.patch_shaders(patch))
 }
 
 pub fn camera() -> Result<Vec<u8>> {

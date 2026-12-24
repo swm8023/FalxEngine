@@ -233,6 +233,32 @@ impl Project {
         self.shaders(&bytes)
     }
 
+    pub fn fetch_single_shader(&self, uid: &str) -> Result<ShaderLibraryV2, String> {
+        let mut response = self
+            .client
+            .post(format!(
+                "{}/api/shaders/compile-one?uid={uid}&target={}",
+                self.origin, self.target
+            ))
+            .header("Origin", &self.origin)
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send_empty()
+            .map_err(|e| e.to_string())?;
+        let status = response.status();
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|e| e.to_string())?;
+        if status != 200 {
+            return Err(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        self.shaders(&bytes)
+    }
+
     // The cache root is built from canonical IDs only. Hash the actual cached
     // bytes before revalidation, so a truncated or replaced file never gets a 304.
     pub fn asset(&self, uid: AssetUid, platform: &str) -> Result<Vec<u8>, String> {

@@ -7,14 +7,16 @@ use falx_build::{
         MATERIAL_TOML_SCHEMA_V2, MaterialInheritanceGraph, MaterialTomlV2,
         convert_v1_material_toml_to_v2, is_v2_material_toml,
     },
-    meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta},
+    meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta, TextureType},
     project::{AnimationToml, MaterialToml, SceneToml},
     registry::{AssetRecord, find_referencers, source_to_package_path},
 };
 use falx_runtime::{
     fileloader::{
         cooked::{CookedAsset, CookedPixelFormat, TextureAsset},
-        material_v2::{MaterialRenderState, MaterialRenderStateOverrides, ParamValue},
+        material_v2::{
+            MaterialRenderState, MaterialRenderStateOverrides, ParamValue, ResolvedMaterialV2,
+        },
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     filesystem::validate_path,
@@ -268,12 +270,199 @@ pub fn delete_asset(
     Ok(Vec::new())
 }
 
-/// Updates a native `.material.toml` (v2) and returns its newly resolved `ResolvedMaterialV2` for in-place hot-swap.
-pub fn update_material_asset(
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MaterialChainNode {
+    pub uid: AssetUid,
+    pub package_path: String,
+    pub source_file: String,
+    pub lock_static_switches: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TextureSlotDiagnostic {
+    pub uid: AssetUid,
+    pub package_path: String,
+    pub source_file: String,
+    pub texture_type: TextureType,
+    pub is_srgb_meta: bool,
+    pub effective_format: CookedPixelFormat,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MaterialInspectionV2 {
+    pub uid: AssetUid,
+    pub package_path: String,
+    pub source_file: String,
+    pub authoring: MaterialTomlV2,
+    pub resolved: ResolvedMaterialV2,
+    pub parent_resolved: Option<ResolvedMaterialV2>,
+    pub inheritance_chain: Vec<MaterialChainNode>,
+    pub effective_lock_static_switches: bool,
+    pub overridden_params: Vec<String>,
+    pub overridden_textures: Vec<String>,
+    pub overridden_samplers: Vec<String>,
+    pub overridden_keywords: Vec<String>,
+    pub overridden_render_state: MaterialRenderStateOverrides,
+    pub texture_diagnostics: BTreeMap<String, TextureSlotDiagnostic>,
+}
+
+/// Creates a sparse Material 2.0 child instance inheriting from `parent_uid`.
+pub fn create_material_instance(
+    project: &mut DirectoryProject,
+    folder: &str,
+    name: &str,
+    parent_uid: AssetUid,
+) -> Result<AssetUid> {
+    let parent_rec = project
+        .registry
+        .get(parent_uid)
+        .ok_or_else(|| Error(format!("parent material {parent_uid} not found")))?;
+    ensure(
+        parent_rec.kind == ResourceKind::Material,
+        "parent asset must be a material",
+    )?;
+    let clean_name = sanitize_file_stem(name, "material_instance");
+    let rel = asset_rel_path(folder, &format!("{clean_name}.material.toml"))?;
+    ensure(
+        !project.files.contains_key(&rel),
+        "material file already exists",
+    )?;
+    let uid = AssetUid::generate(project.files.len() as u64 + 13, hash_str(&rel));
+    let mat = MaterialTomlV2 {
+        schema_version: MATERIAL_TOML_SCHEMA_V2,
+        uid,
+        shader: None,
+        parent: Some(parent_uid),
+        lock_static_switches: false,
+        render_state: MaterialRenderStateOverrides::default(),
+        params: BTreeMap::new(),
+        textures: BTreeMap::new(),
+        samplers: BTreeMap::new(),
+        keywords: BTreeMap::new(),
+    };
+    let bytes = mat.to_toml_bytes()?;
+    let source_hash = hex_encode(&sha256(&bytes)[..16]);
+    let package_path = source_to_package_path(&rel, ".material.toml")?;
+    project.set_file(rel.clone(), bytes);
+    project.registry.insert(AssetRecord {
+        uid,
+        package_path,
+        kind: ResourceKind::Material,
+        source_file: rel,
+        meta_file: None,
+        sub_name: None,
+        sub_index: None,
+        source_hash,
+        is_builtin: false,
+    })?;
+    project.refresh_registry_file()?;
+    Ok(uid)
+}
+
+/// Inspects a native `.material.toml` (v2) with its full inheritance chain, parent resolved values,
+/// sparse override masks, `lock_static_switches` status, and bound texture sRGB/format diagnostics.
+pub fn inspect_material_v2(
+    project: &DirectoryProject,
+    uid: AssetUid,
+    platform: CookPlatform,
+) -> Result<MaterialInspectionV2> {
+    let rec = project
+        .registry
+        .get(uid)
+        .ok_or_else(|| Error("material not found".into()))?;
+    ensure(
+        rec.kind == ResourceKind::Material && rec.meta_file.is_none() && !rec.is_builtin,
+        "only native .material.toml assets support Material 2.0 inspection",
+    )?;
+    let authoring = read_material_toml(project, uid)?;
+    let graph = MaterialInheritanceGraph::from_files(&project.files)?;
+    let resolved = graph.resolve(uid, MaterialRenderState::default(), |_| false)?;
+    let parent_resolved = match authoring.parent {
+        Some(puid) => Some(graph.resolve(puid, MaterialRenderState::default(), |_| false)?),
+        None => None,
+    };
+    let chain_uids = graph.inheritance_chain(uid)?;
+    let mut effective_lock = false;
+    let mut inheritance_chain = Vec::with_capacity(chain_uids.len());
+    for (idx, cid) in chain_uids.iter().copied().enumerate() {
+        let locked = graph
+            .materials
+            .get(&cid)
+            .is_some_and(|m| m.lock_static_switches);
+        if idx + 1 < chain_uids.len() && locked {
+            effective_lock = true;
+        }
+        let (pkg, src) = project
+            .registry
+            .get(cid)
+            .map(|r| (r.package_path.as_str().to_owned(), r.source_file.clone()))
+            .unwrap_or_else(|| {
+                (
+                    graph.paths.get(&cid).cloned().unwrap_or_default(),
+                    String::new(),
+                )
+            });
+        inheritance_chain.push(MaterialChainNode {
+            uid: cid,
+            package_path: pkg,
+            source_file: src,
+            lock_static_switches: locked,
+        });
+    }
+    let mut texture_diagnostics = BTreeMap::new();
+    for (slot, tex_opt) in &resolved.textures {
+        let Some(&tex_uid) = tex_opt.as_ref() else {
+            continue;
+        };
+        if let Some(trec) = project.registry.get(tex_uid) {
+            let tex_meta = trec
+                .meta_file
+                .as_ref()
+                .and_then(|mp| project.files.get(mp))
+                .and_then(|bytes| AssetMeta::parse(trec.meta_file.as_deref().unwrap_or(""), bytes).ok())
+                .and_then(|m| m.texture)
+                .unwrap_or_else(|| TextureMeta::for_type(TextureType::infer(&trec.source_file)));
+            let effective_format = tex_meta.effective_rule(platform).0;
+            let is_srgb_meta = effective_format.is_srgb();
+            texture_diagnostics.insert(
+                slot.clone(),
+                TextureSlotDiagnostic {
+                    uid: tex_uid,
+                    package_path: trec.package_path.as_str().to_owned(),
+                    source_file: trec.source_file.clone(),
+                    texture_type: tex_meta.texture_type,
+                    is_srgb_meta,
+                    effective_format,
+                },
+            );
+        }
+    }
+    Ok(MaterialInspectionV2 {
+        uid,
+        package_path: rec.package_path.as_str().to_owned(),
+        source_file: rec.source_file.clone(),
+        overridden_params: authoring.params.keys().cloned().collect(),
+        overridden_textures: authoring.textures.keys().cloned().collect(),
+        overridden_samplers: authoring.samplers.keys().cloned().collect(),
+        overridden_keywords: authoring.keywords.keys().cloned().collect(),
+        overridden_render_state: authoring.render_state,
+        authoring,
+        resolved,
+        parent_resolved,
+        inheritance_chain,
+        effective_lock_static_switches: effective_lock,
+        texture_diagnostics,
+    })
+}
+
+/// Updates a native `.material.toml` (v2), validates inheritance & `lock_static_switches`,
+/// and returns its newly resolved `ResolvedMaterialV2` PLUS every transitive child material
+/// re-resolved for immediate in-place hot-swap.
+pub fn update_material_asset_cascade(
     project: &mut DirectoryProject,
     uid: AssetUid,
     updated: MaterialTomlV2,
-) -> Result<CookedAsset> {
+) -> Result<(CookedAsset, Vec<(AssetUid, CookedAsset)>)> {
     let rec = project
         .registry
         .get(uid)
@@ -284,10 +473,95 @@ pub fn update_material_asset(
         "only native .material.toml assets can be edited directly",
     )?;
     let bytes = updated.to_toml_bytes()?;
-    project.update_native_asset_file(uid, rec.source_file, bytes)?;
-    let graph = MaterialInheritanceGraph::from_files(&project.files)?;
+    let mut trial_files = project.files.clone();
+    trial_files.insert(rec.source_file.clone(), bytes.clone());
+    let graph = MaterialInheritanceGraph::from_files(&trial_files)?;
     let cooked = graph.resolve(uid, MaterialRenderState::default(), |_| false)?;
-    Ok(CookedAsset::Material(cooked))
+    let descendants = graph.reverse_dependents(uid);
+    let mut cascade = Vec::with_capacity(descendants.len());
+    for desc_uid in &descendants {
+        let resolved_desc = graph.resolve(*desc_uid, MaterialRenderState::default(), |_| false)?;
+        cascade.push((*desc_uid, CookedAsset::Material(resolved_desc)));
+    }
+    project.update_native_asset_file(uid, rec.source_file, bytes)?;
+    // Propagate updated effective inheritance hashes into registry records for all descendants.
+    if let Ok(eff) = graph.effective_source_hash(uid)
+        && let Some(r) = project.registry.records.get_mut(&uid)
+    {
+        r.source_hash = eff;
+    }
+    for desc_uid in descendants {
+        if let Ok(eff) = graph.effective_source_hash(desc_uid)
+            && let Some(r) = project.registry.records.get_mut(&desc_uid)
+        {
+            r.source_hash = eff;
+        }
+    }
+    Ok((CookedAsset::Material(cooked), cascade))
+}
+
+/// Updates a native `.material.toml` (v2) and returns its newly resolved `ResolvedMaterialV2` for in-place hot-swap.
+pub fn update_material_asset(
+    project: &mut DirectoryProject,
+    uid: AssetUid,
+    updated: MaterialTomlV2,
+) -> Result<CookedAsset> {
+    update_material_asset_cascade(project, uid, updated).map(|(cooked, _)| cooked)
+}
+
+/// Removes inactive ("ghost") texture overrides from a native `.material.toml` v2, returning
+/// `(removed_slot_names, updated_cooked, cascaded_descendants)`.
+pub fn clean_material_ghost_textures(
+    project: &mut DirectoryProject,
+    uid: AssetUid,
+    active_slots: &[String],
+) -> Result<(Vec<String>, CookedAsset, Vec<(AssetUid, CookedAsset)>)> {
+    let mut mat = read_material_toml(project, uid)?;
+    let refs: Vec<&str> = active_slots.iter().map(String::as_str).collect();
+    let removed = mat.clean_ghost_textures(&refs);
+    let (cooked, cascade) = update_material_asset_cascade(project, uid, mat)?;
+    Ok((removed, cooked, cascade))
+}
+
+/// 1-click sRGB / Linear texture `.meta` fix: updates `texture_type` (and adjusts explicit
+/// platform format overrides if present) in memory, returning `(meta_rel_path, toml_content)`.
+pub fn fix_texture_srgb_meta(
+    project: &mut DirectoryProject,
+    tex_uid: AssetUid,
+    expect_srgb: bool,
+) -> Result<(String, String)> {
+    let rec = project
+        .registry
+        .get(tex_uid)
+        .ok_or_else(|| Error("texture not found".into()))?
+        .clone();
+    let meta_path = rec
+        .meta_file
+        .clone()
+        .ok_or_else(|| Error("texture has no .meta file".into()))?;
+    let existing = project
+        .files
+        .get(&meta_path)
+        .ok_or_else(|| Error(format!("missing meta file {meta_path}")))?;
+    let meta = AssetMeta::parse(&meta_path, existing)?;
+    ensure(meta.kind == MetaKind::Texture, "asset is not a texture")?;
+    let mut tex_meta = meta
+        .texture
+        .unwrap_or_else(|| TextureMeta::for_type(TextureType::infer(&rec.source_file)));
+    if expect_srgb {
+        tex_meta.texture_type = TextureType::Color;
+    } else if matches!(tex_meta.texture_type, TextureType::Color | TextureType::Ui) {
+        tex_meta.texture_type = TextureType::Masks;
+    }
+    // Clear any conflicting sRGB/Linear platform override so platform defaults align cleanly.
+    for rule in tex_meta.platforms.values_mut() {
+        if let Some(fmt) = rule.format
+            && fmt.is_srgb() != expect_srgb
+        {
+            rule.format = None;
+        }
+    }
+    prepare_texture_meta_write(project, tex_uid, tex_meta)
 }
 
 /// Updates a texture's `.meta` in memory and returns `(meta_rel_path, toml_content)` for
