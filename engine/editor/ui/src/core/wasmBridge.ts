@@ -271,7 +271,8 @@ export class EditorEngineBridge implements EngineBridge {
     const customShaders = (state.assets || []).filter(
       (a) => a.kind === "ShaderLibrary" && !a.builtin
     );
-    if (customShaders.length === 0) return false;
+    const hasMaterials = (state.assets || []).some((a) => a.kind === "Material" && !a.builtin);
+    if (customShaders.length === 0 && !hasMaterials) return false;
     try {
       const response = await fetch("/api/shaders/compile", {
         method: "POST",

@@ -865,6 +865,18 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
     };
     let custom_vk = compile_single_shader_v2(root, &custom_files, &custom_req, ShaderTarget::Vulkan)
         .expect("CustomWpo Vulkan build against real engine modules failed");
+    let custom_web = compile_single_shader_v2(root, &custom_files, &custom_req, ShaderTarget::Web)
+        .expect("CustomWpo Web build against real engine modules failed");
+    for v in &custom_web.entry.variants {
+        for stage in &v.stages {
+            assert!(
+                stage.constants.is_empty(),
+                "post-specialized WebGPU WGSL stage '{}' must not carry stale override constants: {:?}",
+                stage.entry,
+                stage.constants
+            );
+        }
+    }
     let custom_shadow_wave = custom_vk
         .entry
         .variants
@@ -874,9 +886,10 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
     assert!(custom_shadow_wave.capabilities.has_wpo);
     assert!(!custom_shadow_wave.capabilities.can_fallback_default_shadow_depth);
 
-    // 4. Engine system shaders (`deferred-lighting`, `shadow`, `velocity` incl. skinned, `skinning`, `post`, `tone-map`)
+    // 4. Engine system shaders (`deferred-lighting`, `shadow`, `velocity` incl. skinned, `skinning`, `post`, `tone-map`, `light_tiles`)
     for sys in [
         "deferred-lighting.shader.toml",
+        "light_tiles.shader.toml",
         "shadow.shader.toml",
         "velocity.shader.toml",
         "skinning.shader.toml",
@@ -884,8 +897,30 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
         "tone-map.shader.toml",
     ] {
         let req = ShaderCompileRequestV2::default_only(sys);
-        compile_single_shader_v2(root, &empty, &req, ShaderTarget::Web)
+        let web_out = compile_single_shader_v2(root, &empty, &req, ShaderTarget::Web)
             .unwrap_or_else(|e| panic!("system shader {sys} Web failed: {e}"));
+        if sys == "light_tiles.shader.toml" {
+            let names: Vec<&str> = web_out.entry.variants[0]
+                .bindings
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect();
+            assert!(
+                names.contains(&"inverse_vp"),
+                "root-module underscore binding 'inverse_vp' must not be corrupted by WESL unmangler: {names:?}"
+            );
+        }
+        if sys == "deferred-lighting.shader.toml" {
+            let names: Vec<&str> = web_out.entry.variants[0]
+                .bindings
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect();
+            assert!(
+                names.contains(&"deferred_params") && names.contains(&"planar_receivers"),
+                "deferred-lighting root bindings must preserve full underscore names: {names:?}"
+            );
+        }
         compile_single_shader_v2(root, &empty, &req, ShaderTarget::Vulkan)
             .unwrap_or_else(|e| panic!("system shader {sys} Vulkan failed: {e}"));
     }

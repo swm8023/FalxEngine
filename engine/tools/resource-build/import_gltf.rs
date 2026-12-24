@@ -59,6 +59,101 @@ pub struct ImportedGltf {
     pub nodes: Vec<ImportedGltfNode>,
 }
 
+/// Lightweight glTF/GLB material header parser (skips geometry & image decoding) for
+/// Shader 2.0 variant collection across embedded model sub-materials.
+pub fn import_gltf_materials_only(
+    source_path: &str,
+    bytes: &[u8],
+) -> Result<Vec<ImportedGltfMaterial>> {
+    let json = if bytes.len() >= 12 && &bytes[0..4] == b"glTF" {
+        parse_glb(bytes)?.0
+    } else {
+        serde_json::from_slice(bytes)
+            .map_err(|e| Error(format!("{source_path}: invalid glTF JSON: {e}")))?
+    };
+    parse_gltf_materials(&json)
+}
+
+fn parse_gltf_materials(json: &Value) -> Result<Vec<ImportedGltfMaterial>> {
+    let mut materials = Vec::new();
+    if let Some(mat_arr) = json["materials"].as_array() {
+        for (i, m) in mat_arr.iter().enumerate() {
+            let name = sanitize_sub_name(
+                m["name"].as_str().unwrap_or(&format!("mat_{i}")),
+                &format!("mat_{i}"),
+            );
+            let pbr = &m["pbrMetallicRoughness"];
+            let base_color =
+                read_f32_array4(&pbr["baseColorFactor"]).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let metallic = pbr["metallicFactor"]
+                .as_f64()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f32;
+            let roughness = pbr["roughnessFactor"]
+                .as_f64()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f32;
+            let emissive_factor = read_f32_array3(&m["emissiveFactor"]).unwrap_or([0.0, 0.0, 0.0]);
+            let normal_scale = m["normalTexture"]["scale"].as_f64().unwrap_or(1.0) as f32;
+            let occlusion_strength = m["occlusionTexture"]["strength"]
+                .as_f64()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f32;
+            let alpha_mode = match m["alphaMode"].as_str().unwrap_or("OPAQUE") {
+                "MASK" => AlphaMode::Mask,
+                "BLEND" => AlphaMode::Blend,
+                _ => AlphaMode::Opaque,
+            };
+            let alpha_cutoff = m["alphaCutoff"].as_f64().unwrap_or(0.5) as f32;
+            let double_sided = m["doubleSided"].as_bool().unwrap_or(false);
+
+            let (features, images) = gltf_material::features(json, m)?;
+            materials.push(ImportedGltfMaterial {
+                name,
+                images,
+                material: LegacyMaterialV1Data {
+                    pbr: Some(Box::new(features)),
+                    shader: builtin_uids::lit_shader(),
+                    base_color,
+                    emissive_factor,
+                    metallic,
+                    roughness,
+                    normal_scale,
+                    occlusion_strength,
+                    alpha_mode,
+                    alpha_cutoff,
+                    double_sided,
+                    uv_transform: LEGACY_IDENTITY_UV,
+                    sheen: 0.,
+                    translucency: 0.,
+                    clearcoat: m["extensions"]["KHR_materials_clearcoat"]["clearcoatFactor"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0) as f32,
+                    coat_roughness:
+                        m["extensions"]["KHR_materials_clearcoat"]["clearcoatRoughnessFactor"]
+                            .as_f64()
+                            .unwrap_or(if m["extensions"]["KHR_materials_clearcoat"].is_object() {
+                                0.
+                            } else {
+                                0.22
+                            })
+                            .clamp(0.0, 1.0) as f32,
+                    emissive_animation: None,
+                    detail: None,
+                    transmission: None,
+                    base_color_texture: None,
+                    normal_texture: None,
+                    metallic_roughness_texture: None,
+                    occlusion_texture: None,
+                    emissive_texture: None,
+                },
+            });
+        }
+    }
+    Ok(materials)
+}
+
 pub fn import_gltf(
     source_path: &str,
     bytes: &[u8],
@@ -118,82 +213,7 @@ pub fn import_gltf(
         .collect();
 
     // Load materials
-    let mut materials = Vec::new();
-    if let Some(mat_arr) = json["materials"].as_array() {
-        for (i, m) in mat_arr.iter().enumerate() {
-            let name = sanitize_sub_name(
-                m["name"].as_str().unwrap_or(&format!("mat_{i}")),
-                &format!("mat_{i}"),
-            );
-            let pbr = &m["pbrMetallicRoughness"];
-            let base_color =
-                read_f32_array4(&pbr["baseColorFactor"]).unwrap_or([1.0, 1.0, 1.0, 1.0]);
-            let metallic = pbr["metallicFactor"]
-                .as_f64()
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0) as f32;
-            let roughness = pbr["roughnessFactor"]
-                .as_f64()
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0) as f32;
-            let emissive_factor = read_f32_array3(&m["emissiveFactor"]).unwrap_or([0.0, 0.0, 0.0]);
-            let normal_scale = m["normalTexture"]["scale"].as_f64().unwrap_or(1.0) as f32;
-            let occlusion_strength = m["occlusionTexture"]["strength"]
-                .as_f64()
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0) as f32;
-            let alpha_mode = match m["alphaMode"].as_str().unwrap_or("OPAQUE") {
-                "MASK" => AlphaMode::Mask,
-                "BLEND" => AlphaMode::Blend,
-                _ => AlphaMode::Opaque,
-            };
-            let alpha_cutoff = m["alphaCutoff"].as_f64().unwrap_or(0.5) as f32;
-            let double_sided = m["doubleSided"].as_bool().unwrap_or(false);
-
-            let (features, images) = gltf_material::features(&json, m)?;
-            materials.push(ImportedGltfMaterial {
-                name,
-                images,
-                material: LegacyMaterialV1Data {
-                    pbr: Some(Box::new(features)),
-                    shader: builtin_uids::lit_shader(),
-                    base_color,
-                    emissive_factor,
-                    metallic,
-                    roughness,
-                    normal_scale,
-                    occlusion_strength,
-                    alpha_mode,
-                    alpha_cutoff,
-                    double_sided,
-                    uv_transform: LEGACY_IDENTITY_UV,
-                    sheen: 0.,
-                    translucency: 0.,
-                    clearcoat: m["extensions"]["KHR_materials_clearcoat"]["clearcoatFactor"]
-                        .as_f64()
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 1.0) as f32,
-                    coat_roughness:
-                        m["extensions"]["KHR_materials_clearcoat"]["clearcoatRoughnessFactor"]
-                            .as_f64()
-                            .unwrap_or(if m["extensions"]["KHR_materials_clearcoat"].is_object() {
-                                0.
-                            } else {
-                                0.22
-                            })
-                            .clamp(0.0, 1.0) as f32,
-                    emissive_animation: None,
-                    detail: None,
-                    transmission: None,
-                    base_color_texture: None,
-                    normal_texture: None,
-                    metallic_roughness_texture: None,
-                    occlusion_texture: None,
-                    emissive_texture: None,
-                },
-            });
-        }
-    }
+    let materials = parse_gltf_materials(&json)?;
 
     // Load meshes
     let mut meshes = Vec::new();

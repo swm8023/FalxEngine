@@ -214,7 +214,7 @@ test("editor Wasm bindings support zero-raw-image bootstrap, async cooked stream
       "project.toml": `name = "Bootstrap 中文"\nengine_version = "0.2"\nentry_scene = "${sceneUid}"\n`,
       "settings/render.toml": "shadow_map_size = 1024\nmax_lights = 16\ndefault_exposure = 1.0\n",
       "assets/textures/albedo.png.meta": `uid = "${texUid}"\nimporter_version = 1\nkind = "texture"\n\n[texture]\ncolor_space = "srgb"\ngenerate_mips = true\nmax_size = 2048\n`,
-      "assets/materials/brick.material.toml": `uid = "${matUid}"\nshader = "${litUid}"\nbase_color = [1.0, 1.0, 1.0, 1.0]\nmetallic = 0.1\nroughness = 0.5\nbase_color_texture = "${texUid}"\n`,
+      "assets/materials/brick.material.toml": `schema_version = 2\nuid = "${matUid}"\nshader = "${litUid}"\n\n[params.base_color]\ntype = "vec4"\nvalue = [1.0, 1.0, 1.0, 1.0]\n\n[params.metallic]\ntype = "f32"\nvalue = 0.1\n\n[params.roughness]\ntype = "f32"\nvalue = 0.5\n\n[textures]\nbase_color_map = "${texUid}"\n\n[keywords]\nUSE_BASE_COLOR_MAP = true\n`,
       "assets/scenes/main.scene.toml": `format = "falx.ecs"
 version = 1
 kind = "scene"

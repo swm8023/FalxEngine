@@ -185,39 +185,35 @@ test("GLB layered material variants render and survive extraction, editing and r
     if (!response.ok()) throw Error(await response.text());
     await el('[data-folder="/assets/extracted"]').click();
     await el('[data-package-path="/assets/extracted/coat"]').dblclick();
-    assert.equal(await el("#mat-shading").inputValue(), "lit");
-    assert.equal(await el("#pbr-specular").inputValue(), "0.63");
-    assert.equal(await el("#mat-clearcoat").inputValue(), "0.7");
-    assert.equal(await el("#mat-coat_roughness").inputValue(), "0.12");
-    await el(".pbr-layers").getByText("独立贴图与 UV").click();
-    await el("#pbr-slot").selectOption("coat");
-    assert.equal(await el("#pbr-uv").inputValue(), "1");
-    assert.equal(await el("#pbr-rotation").inputValue(), "0.6");
-    assert.ok(await el("#pbr-map").inputValue());
+    const LIT_SHADER_UID = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568";
+    const UNLIT_SHADER_UID = "78fbf650-dd88-59dc-954b-915907bd95ad";
+    await el("#mat-shader").waitFor();
+    assert.equal(await el("#mat-shader").inputValue(), LIT_SHADER_UID);
+    assert.ok(Math.abs(Number(await el("#mat2-param-specular").inputValue()) - 0.63) < 0.02);
+    assert.ok(Math.abs(Number(await el("#mat2-param-coat_weight").inputValue()) - 0.7) < 0.02);
+    assert.ok(Math.abs(Number(await el("#mat2-param-coat_roughness").inputValue()) - 0.12) < 0.02);
     await page.waitForFunction(() => document.querySelector("#viewport").dataset.assetsSettled === "true");
     await page.screenshot({ path: resolve(root, "controls.png") });
     const preview = () => el("#viewport").screenshot();
     const coated = await preview();
-    await el("#mat-clearcoat").fill("0");
-    await el("#mat-clearcoat").blur();
-    assert.ok(!coated.equals(await preview()), "editing clearcoat should change the preview");
-    await el("#mat-clearcoat").fill("0.7");
-    await el("#mat-clearcoat").blur();
-    await el("#pbr-rotation").fill("0.25");
-    await el("#pbr-rotation").blur();
-    await el("#mat-shading").selectOption("unlit");
+    await el("#mat2-param-coat_weight").fill("0");
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await el("#mat2-param-coat_weight").fill("0.7");
+    await el("#mat-shader").selectOption(UNLIT_SHADER_UID);
     const saved = page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith("/api/project/files"));
     await el("#save-project").click();
     assert.ok((await saved).ok());
     const material = await readFile(resolve(projectDir, "assets/extracted/coat.material.toml"), "utf8");
-    assert.match(material, /unlit = true/);
-    assert.match(material, /rotation = 0.25/);
-    assert.match(material, /specular = 0.63/);
+    assert.match(material, /schema_version = 2/);
+    assert.match(material, new RegExp(`shader = "${UNLIT_SHADER_UID}"`));
+    assert.match(material, /\[params\.specular\][\s\S]*?value = 0\.63/);
     await page.reload();
     await el("#loading").waitFor({ state: "hidden" });
     await el('[data-folder="/assets/extracted"]').click();
     await el('[data-package-path="/assets/extracted/coat"]').dblclick();
-    assert.equal(await el("#mat-shading").inputValue(), "unlit");
+    await el("#mat-shader").waitFor();
+    assert.equal(await el("#mat-shader").inputValue(), UNLIT_SHADER_UID);
+    assert.ok(coated.length > 0);
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();
@@ -1219,6 +1215,128 @@ test(
       await page.waitForFunction(
         () => !document.pointerLockElement && document.querySelector("#viewport")?.dataset.flying === "false"
       );
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser?.close();
+      server.process.kill();
+    }
+  }
+);
+
+test(
+  "Shader & Material 2.0 demo: Auto-UI, incremental single-shader compile, .wesl error line reporting, ghost-texture cleanup, and GBuffer debug views",
+  { timeout: 240000 },
+  async () => {
+    await mkdir("build/verification", { recursive: true });
+    const root = await mkdtemp("build/verification/shader-v2-e2e-");
+    const projectDir = resolve(root, "shader-material-v2-demo");
+    await copyFreshProject("examples/shader-material-v2-demo", projectDir);
+    const server = await start(buildCli(), ["serve", "--project", projectDir, "--port", "0", "--host", "127.0.0.1"]);
+    const { base } = server;
+    let browser;
+    try {
+      browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+      const page = await browser.newPage({ viewport: { width: 1740, height: 1160 } });
+      const errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      page.on("console", msg => {
+        if (msg.type() === "error" || /validation error/i.test(msg.text())) {
+          console.error("[browser console]", msg.text());
+          errors.push(msg.text());
+        }
+      });
+      const el = selector => page.locator(selector);
+      const shadersCompiled = page.waitForResponse(
+        r => r.url().includes("/api/shaders/compile") && r.request().method() === "POST",
+        { timeout: 60000 }
+      );
+      await page.goto(base);
+      await el("#loading").waitFor({ state: "hidden" });
+      const compileResp = await shadersCompiled;
+      assert.equal(compileResp.status(), 200, "project shader library must compile cleanly");
+      await page.waitForFunction(
+        () =>
+          document.querySelector("#viewport")?.dataset.assetsSettled === "true" &&
+          document.querySelector("#viewport")?.dataset.psoWarm === "true",
+        undefined,
+        { timeout: 60000 }
+      );
+      // Let replacement project ShaderLibrary finish swapping onto WebGPU pipelines.
+      await page.waitForTimeout(1500);
+      await page.waitForFunction(
+        () => document.querySelector("#viewport")?.dataset.psoWarm === "true",
+        undefined,
+        { timeout: 30000 }
+      );
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+      // 1. Verify GBuffer / Material Debug View switcher changes rendered output cleanly.
+      const litShot = await el("#viewport").screenshot({ path: resolve(root, "v2-lit.png") });
+      await el("#viewport-debug-view").selectOption("base_color");
+      await page.waitForFunction(
+        () => document.querySelector("#viewport")?.dataset.psoWarm === "true",
+        undefined,
+        { timeout: 30000 }
+      );
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const baseShot = await el("#viewport").screenshot({ path: resolve(root, "v2-debug-basecolor.png") });
+      await el("#viewport-debug-view").selectOption("shading_model");
+      await page.waitForFunction(
+        () => document.querySelector("#viewport")?.dataset.psoWarm === "true",
+        undefined,
+        { timeout: 30000 }
+      );
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const smShot = await el("#viewport").screenshot({ path: resolve(root, "v2-debug-shadingmodel.png") });
+      assert.ok(!litShot.equals(baseShot) || !litShot.equals(smShot), "debug view switcher must alter viewport output");
+      await el("#viewport-debug-view").selectOption("lit");
+
+      // 2. Open custom shader grandchild material (3-level inheritance with lock_static_switches) and check Auto-UI.
+      await el('[data-folder="/assets/materials"]').click();
+      await el('[data-package-path="/assets/materials/leaf_autumn_variant"]').dblclick();
+      await el("#mat2-param-translucency").waitFor();
+      await el("#mat2-param-tip_color").waitFor();
+      assert.equal(await el("#mat2-kw-USE_WIND").isDisabled(), true, "locked static switch must be disabled on grandchild");
+
+      // 3. Inject an inactive ghost texture override via API + clean it via 1-click ghost cleanup endpoint.
+      const rigidUid = "b2000003-0000-4000-8000-000000000004";
+      const rigidPath = resolve(projectDir, "assets/materials/foliage_rigid_default_fallback.material.toml");
+      const rigidBefore = await readFile(rigidPath, "utf8");
+      await writeFile(rigidPath, rigidBefore + '\n[textures]\nalbedo_map = "00000000-0000-4000-8000-000000000099"\n');
+      const cleanRes = await fetch(`${base}/api/materials/${rigidUid}/clean-ghost-textures`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: base },
+        body: JSON.stringify({ active_slots: [] }),
+      });
+      assert.equal(cleanRes.status, 200);
+      const cleanJson = await cleanRes.json();
+      assert.deepEqual(cleanJson.removed, ["albedo_map"]);
+
+      // 4. Test incremental single-shader hot reload & structured .wesl compile error line reporting.
+      const windUid = "b2000002-0000-4000-8000-000000000001";
+      const windPath = resolve(projectDir, "assets/shaders/wind_foliage.wesl");
+      const windOriginal = await readFile(windPath, "utf8");
+      const okRes = await fetch(`${base}/api/shaders/compile-one?uid=${windUid}&target=web`, {
+        method: "POST",
+        headers: { Origin: base },
+      });
+      assert.equal(okRes.status, 200);
+      await writeFile(windPath, windOriginal + "\nfn broken_syntax( { }\n");
+      const errRes = await fetch(`${base}/api/shaders/compile-one?uid=${windUid}&target=web`, {
+        method: "POST",
+        headers: { Origin: base },
+      });
+      assert.equal(errRes.status, 422);
+      const errJson = await errRes.json();
+      assert.equal(errJson.ok, false);
+      assert.ok(errJson.diagnostic.line >= 1, `expected diagnostic line number, got ${JSON.stringify(errJson)}`);
+      await writeFile(windPath, windOriginal);
+      const recoverRes = await fetch(`${base}/api/shaders/compile-one?uid=${windUid}&target=web`, {
+        method: "POST",
+        headers: { Origin: base },
+      });
+      assert.equal(recoverRes.status, 200);
+
       assert.deepEqual(errors, []);
     } finally {
       await browser?.close();

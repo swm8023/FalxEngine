@@ -187,19 +187,38 @@ pub fn collect_project_shader_requests_v2(
         push_unique(&manifest, planar_kws, is_mask);
     }
 
-    // Embedded glTF sub-materials may use opaque or alpha-mask StandardLit with maps.
-    if registry
-        .records
-        .values()
-        .any(|r| r.kind == ResourceKind::Material && r.sub_name.is_some())
-    {
+    // Collect exact Shader 2.0 keyword variants from embedded glTF/GLB sub-materials.
+    let mut gltf_sources: BTreeSet<String> = BTreeSet::new();
+    for rec in registry.records.values() {
+        if rec.kind == ResourceKind::Material
+            && rec.sub_name.is_some()
+            && (rec.source_file.to_ascii_lowercase().ends_with(".glb")
+                || rec.source_file.to_ascii_lowercase().ends_with(".gltf"))
+        {
+            gltf_sources.insert(rec.source_file.clone());
+        }
+    }
+    if !gltf_sources.is_empty() {
         push_unique(LIT, BTreeMap::new(), true);
-        let mut common_pbr = BTreeMap::new();
-        common_pbr.insert("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true));
-        common_pbr.insert("USE_NORMAL_MAP".into(), VariantValue::Bool(true));
-        common_pbr.insert("USE_MR_MAP".into(), VariantValue::Bool(true));
-        push_unique(LIT, common_pbr.clone(), false);
-        push_unique(LIT, common_pbr, true);
+        for src in gltf_sources {
+            if let Ok(bytes) = store.read_file(&src)
+                && let Ok(mats) = falx_build::import_gltf::import_gltf_materials_only(&src, &bytes)
+            {
+                for m in mats {
+                    let resolved =
+                        m.resolve(|idx| Some(AssetUid::from_bytes((idx as u128 + 1).to_le_bytes())));
+                    let manifest = uid_to_manifest
+                        .get(&resolved.shader_uid)
+                        .cloned()
+                        .unwrap_or_else(|| LIT.to_owned());
+                    let is_mask = resolved.render_state.blend.is_alpha_mask();
+                    push_unique(&manifest, resolved.keywords.clone(), is_mask);
+                    let mut planar_kws = resolved.keywords.clone();
+                    planar_kws.insert("USE_PLANAR_CLIP".into(), VariantValue::Bool(true));
+                    push_unique(&manifest, planar_kws, is_mask);
+                }
+            }
+        }
     }
 
     let platform_name = Some(target.name().to_owned());
@@ -267,6 +286,18 @@ pub fn editor_shader_library_v2(root: &Path) -> Result<ShaderLibraryV2> {
             ("USE_PLANAR_CLIP".into(), VariantValue::Bool(true)),
         ]),
         BTreeMap::from([("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true))]),
+        BTreeMap::from([("USE_TRANSMISSION".into(), VariantValue::Bool(true))]),
+        BTreeMap::from([("USE_CLEARCOAT".into(), VariantValue::Bool(true))]),
+        BTreeMap::from([("USE_CLOTH".into(), VariantValue::Bool(true))]),
+        BTreeMap::from([("USE_OCCLUSION_MAP".into(), VariantValue::Bool(true))]),
+        BTreeMap::from([
+            ("USE_NORMAL_MAP".into(), VariantValue::Bool(true)),
+            ("USE_CLOTH".into(), VariantValue::Bool(true)),
+        ]),
+        BTreeMap::from([
+            ("USE_FOLIAGE".into(), VariantValue::Bool(true)),
+            ("USE_CLOTH".into(), VariantValue::Bool(true)),
+        ]),
     ];
     let mut requests = vec![
         ShaderCompileRequestV2 {

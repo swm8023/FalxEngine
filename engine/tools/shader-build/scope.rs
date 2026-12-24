@@ -224,6 +224,13 @@ pub fn infer_pass_keyword_scope(
 }
 
 fn unmangle_wesl_ident(name: &str) -> String {
+    // WESL `EscapeMangler` only prefixes cross-module imports with their root package namespace
+    // (`falx_` or `package_`). Root-module globals with underscores (e.g. `inverse_vp`,
+    // `deferred_params`, `scene_color`, `depth_tex`, `USE_ALPHA_MASK`) are unmangled and must
+    // NOT be fed to `EscapeMangler::unmangle` (which would split `inverse_vp` -> `vp`).
+    if !(name.starts_with("falx_") || name.starts_with("package_")) {
+        return name.to_owned();
+    }
     EscapeMangler
         .unmangle(name)
         .map(|(_, item)| item)
@@ -673,12 +680,16 @@ pub fn compile_specialized_stage(
     inputs.sort_by_key(|i| i.location);
 
     // Emit canonical post-pruned WGSL string for Blake3 deduplication & WebGPU backend.
-    let canonical_wgsl = naga::back::wgsl::write_string(
+    // Because `process_overrides` + `prune_and_compact` already specialized and stripped all
+    // `override` declarations from `module`, WebGPU must receive empty pipeline `constants`.
+    let (canonical_wgsl, stage_constants) = match naga::back::wgsl::write_string(
         &module,
         &info,
         naga::back::wgsl::WriterFlags::empty(),
-    )
-    .unwrap_or(linked_wgsl);
+    ) {
+        Ok(wgsl) => (wgsl, Vec::new()),
+        Err(_) => (linked_wgsl, constants),
+    };
 
     Ok(SpecializedStageV2 {
         kind: stage,
@@ -686,7 +697,7 @@ pub fn compile_specialized_stage(
         module,
         info,
         wgsl: canonical_wgsl,
-        constants,
+        constants: stage_constants,
         bindings,
         inputs,
         workgroup_size,
