@@ -9,7 +9,7 @@
 use alloc::boxed::Box;
 use bevy_reflect::{CreateTypeData, Reflect};
 
-use crate::world::{FromWorld, World};
+use crate::ecs::bevy_ecs::world::{FromWorld, World};
 
 /// A struct used to operate on the reflected [`FromWorld`] trait of a type.
 ///

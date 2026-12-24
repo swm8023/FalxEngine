@@ -5,18 +5,18 @@ mod relationship_query;
 mod relationship_source_collection;
 
 use alloc::boxed::Box;
-use bevy_platform::sync::Arc;
-use bevy_ptr::Ptr;
+use crate::platform::sync::Arc;
+use crate::foundation::ptr::Ptr;
 use core::{any::TypeId, marker::PhantomData};
 
 use alloc::format;
 
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 pub use related_methods::*;
 pub use relationship_query::*;
 pub use relationship_source_collection::*;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     component::{Component, ComponentCloneBehavior, ComponentId, Components, Mutable},
     entity::{ComponentCloneCtx, Entity},
     lifecycle::HookContext,
@@ -35,8 +35,8 @@ use log::warn;
 /// component is inserted on an [`Entity`], the corresponding [`RelationshipTarget`] component is immediately inserted on the target component if it does
 /// not already exist, and the "source" entity is automatically added to the [`RelationshipTarget`] collection (this is done via "component hooks").
 ///
-/// A common example of a [`Relationship`] is the parent / child relationship. Bevy ECS includes a canonical form of this via the [`ChildOf`](crate::hierarchy::ChildOf)
-/// [`Relationship`] and the [`Children`](crate::hierarchy::Children) [`RelationshipTarget`].
+/// A common example of a [`Relationship`] is the parent / child relationship. Bevy ECS includes a canonical form of this via the [`ChildOf`](crate::ecs::bevy_ecs::hierarchy::ChildOf)
+/// [`Relationship`] and the [`Children`](crate::ecs::bevy_ecs::hierarchy::Children) [`RelationshipTarget`].
 ///
 /// [`Relationship`] and [`RelationshipTarget`] should always be derived via the [`Component`] trait to ensure the hooks are set up properly.
 ///
@@ -49,8 +49,8 @@ use log::warn;
 /// [`RelationshipTarget`] also requires that the relationship field is private to prevent direct mutation,
 /// ensuring the correctness of relationships.
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::entity::Entity;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::entity::Entity;
 /// #[derive(Component)]
 /// #[relationship(relationship_target = Children)]
 /// pub struct ChildOf {
@@ -68,8 +68,8 @@ use log::warn;
 /// In that case, if another entity is added to the relationship, the original entity is removed.
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::entity::Entity;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::entity::Entity;
 /// #[derive(Component)]
 /// #[relationship(relationship_target = View)]
 /// pub struct ViewOf(pub Entity);
@@ -83,8 +83,8 @@ use log::warn;
 /// automatically despawn entities stored in an entity's [`RelationshipTarget`] when that entity is despawned:
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::entity::Entity;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::entity::Entity;
 /// #[derive(Component)]
 /// #[relationship(relationship_target = Children)]
 /// pub struct ChildOf(pub Entity);
@@ -98,8 +98,8 @@ use log::warn;
 /// relationships, you can use the `allow_self_referential` attribute:
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::entity::Entity;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::entity::Entity;
 /// #[derive(Component)]
 /// #[relationship(relationship_target = PeopleILike, allow_self_referential)]
 /// pub struct LikedBy(pub Entity);
@@ -268,9 +268,9 @@ pub type SourceIter<'w, R> =
 /// A [`Component`] containing the collection of entities that relate to this [`Entity`] via the associated `Relationship` type.
 /// See the [`Relationship`] documentation for more information.
 pub trait RelationshipTarget: Component<Mutability = Mutable> + Sized {
-    /// If this is true, when despawning or cloning (when [linked cloning is enabled](crate::entity::EntityClonerBuilder::linked_cloning)), the related entities targeting this entity will also be despawned or cloned.
+    /// If this is true, when despawning or cloning (when [linked cloning is enabled](crate::ecs::bevy_ecs::entity::EntityClonerBuilder::linked_cloning)), the related entities targeting this entity will also be despawned or cloned.
     ///
-    /// For example, this is set to `true` for Bevy's built-in parent-child relation, defined by [`ChildOf`](crate::prelude::ChildOf) and [`Children`](crate::prelude::Children).
+    /// For example, this is set to `true` for Bevy's built-in parent-child relation, defined by [`ChildOf`](crate::ecs::bevy_ecs::prelude::ChildOf) and [`Children`](crate::ecs::bevy_ecs::prelude::Children).
     /// This means that when a parent is despawned, any children targeting that parent are also despawned (and the same applies to cloning).
     ///
     /// To get around this behavior, you can first break the relationship between entities, and *then* despawn or clone.
@@ -367,7 +367,7 @@ pub trait RelationshipTarget: Component<Mutability = Mutable> + Sized {
 /// when the corresponding [`Relationship`] sources of truth are inserted. Cloning the actual entities
 /// in the original [`RelationshipTarget`] would result in duplicates, so we don't do that!
 ///
-/// This will also queue up clones of the relationship sources if the [`EntityCloner`](crate::entity::EntityCloner) is configured
+/// This will also queue up clones of the relationship sources if the [`EntityCloner`](crate::ecs::bevy_ecs::entity::EntityCloner) is configured
 /// to spawn recursively.
 pub fn clone_relationship_target<T: RelationshipTarget>(
     component: &T,
@@ -512,12 +512,12 @@ pub trait RelationshipTargetCloneBehaviorHierarchy {
 }
 
 impl RelationshipTargetCloneBehaviorHierarchy
-    for &&&&&RelationshipCloneBehaviorSpecialization<crate::hierarchy::Children>
+    for &&&&&RelationshipCloneBehaviorSpecialization<crate::ecs::bevy_ecs::hierarchy::Children>
 {
     fn default_clone_behavior(&self) -> ComponentCloneBehavior {
         ComponentCloneBehavior::Custom(|source, context| {
-            if let Some(component) = source.read::<crate::hierarchy::Children>() {
-                let mut cloned = crate::hierarchy::Children::with_capacity(component.len());
+            if let Some(component) = source.read::<crate::ecs::bevy_ecs::hierarchy::Children>() {
+                let mut cloned = crate::ecs::bevy_ecs::hierarchy::Children::with_capacity(component.len());
                 clone_relationship_target(component, &mut cloned, context);
                 context.write_target_component(cloned);
             }
@@ -797,11 +797,11 @@ mod tests {
     use core::marker::PhantomData;
     use core::sync::atomic::AtomicBool;
 
-    use crate::lifecycle::HookContext;
-    use crate::prelude::{ChildOf, Children};
-    use crate::relationship::{Relationship, RelationshipAccessor};
-    use crate::world::{DeferredWorld, World};
-    use crate::{component::Component, entity::Entity};
+    use crate::ecs::bevy_ecs::lifecycle::HookContext;
+    use crate::ecs::bevy_ecs::prelude::{ChildOf, Children};
+    use crate::ecs::bevy_ecs::relationship::{Relationship, RelationshipAccessor};
+    use crate::ecs::bevy_ecs::world::{DeferredWorld, World};
+    use crate::ecs::bevy_ecs::{component::Component, entity::Entity};
     use alloc::vec::Vec;
 
     #[test]

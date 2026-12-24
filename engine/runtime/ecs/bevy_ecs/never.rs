@@ -5,7 +5,7 @@
 //!
 //! This module exists due to a change in [never type fallback inference] in the Rust 2024 edition.
 //! This caused failures in `bevy_ecs`'s traits which are implemented for functions
-//! (like [`System`](crate::system::System)) when working with panicking closures.
+//! (like [`System`](crate::ecs::bevy_ecs::system::System)) when working with panicking closures.
 //!
 //! Note that using this hack is not recommended in general;
 //! by doing so you are knowingly opting out of rustc's stability guarantees.

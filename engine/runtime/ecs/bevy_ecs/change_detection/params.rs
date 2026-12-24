@@ -1,10 +1,9 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{traits::*, AtomicTick, ComponentTickCells, MaybeLocation, Tick},
     component::Mutable,
-    ptr::PtrMut,
     resource::Resource,
 };
-use bevy_ptr::{Ptr, ThinSlicePtr, UnsafeCellDeref};
+use crate::foundation::ptr::{Ptr, PtrMut, ThinSlicePtr, UnsafeCellDeref};
 use core::{
     cell::UnsafeCell,
     ops::{Deref, DerefMut, Range},
@@ -159,7 +158,7 @@ impl<'w> ContiguousComponentTicksRef<'w> {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct A(pub i32);
@@ -186,7 +185,7 @@ impl<'w> ContiguousComponentTicksRef<'w> {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct A(pub i32);
@@ -418,7 +417,7 @@ impl<'w> ContiguousComponentTicksMut<'w> {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct A(pub i32);
@@ -445,7 +444,7 @@ impl<'w> ContiguousComponentTicksMut<'w> {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct A(pub i32);
@@ -534,9 +533,9 @@ impl<'w> From<ContiguousComponentTicksMut<'w>> for ContiguousComponentTicksRef<'
 ///
 /// If you need a unique mutable borrow, use [`ResMut`] instead.
 ///
-/// This [`SystemParam`](crate::system::SystemParam) fails validation if resource doesn't exist.
+/// This [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam) fails validation if resource doesn't exist.
 /// This will cause a panic. To skip this system without panicking when the resource
-/// is missing, use [`If<Res<T>>`](crate::system::If).
+/// is missing, use [`If<Res<T>>`](crate::ecs::bevy_ecs::system::If).
 ///
 /// Use [`Option<Res<T>>`] instead if the resource might not always exist
 /// and you want to handle that case yourself.
@@ -611,9 +610,9 @@ impl_debug!(Res<'w, T>, Resource);
 ///
 /// If you need a shared borrow, use [`Res`] instead.
 ///
-/// This [`SystemParam`](crate::system::SystemParam) fails validation if resource doesn't exist.
+/// This [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam) fails validation if resource doesn't exist.
 /// This will cause a panic. To skip this system without panicking when the resource
-/// is missing, use [`If<ResMut<T>>`](crate::system::If).
+/// is missing, use [`If<ResMut<T>>`](crate::ecs::bevy_ecs::system::If).
 ///
 /// Use [`Option<ResMut<T>>`] instead if the resource might not always exist
 /// and you want to handle that case yourself.
@@ -665,14 +664,14 @@ impl<'w, T: Resource<Mutability = Mutable>> From<ResMut<'w, T>> for Mut<'w, T> {
 
 /// Shared borrow of a non-[`Send`] resource.
 ///
-/// Only [`Send`] resources may be accessed with the [`Res`] [`SystemParam`](crate::system::SystemParam). In case that the
+/// Only [`Send`] resources may be accessed with the [`Res`] [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam). In case that the
 /// resource does not implement `Send`, this `SystemParam` wrapper can be used. This will instruct
 /// the scheduler to instead run the system on the main thread so that it doesn't send the resource
 /// over to another thread.
 ///
-/// This [`SystemParam`](crate::system::SystemParam) fails validation if the non-send resource doesn't exist.
+/// This [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam) fails validation if the non-send resource doesn't exist.
 /// This will cause a panic. To skip this system without panicking when the resource
-/// is missing, use [`If<NonSend<T>>`](crate::system::If).
+/// is missing, use [`If<NonSend<T>>`](crate::ecs::bevy_ecs::system::If).
 ///
 /// Use [`Option<NonSend<T>>`] instead if the resource might not always exist
 /// and you want to handle that case yourself.
@@ -695,14 +694,14 @@ impl<'w, T> From<NonSendMut<'w, T>> for NonSend<'w, T> {
 
 /// Unique borrow of a non-[`Send`] resource.
 ///
-/// Only [`Send`] resources may be accessed with the [`ResMut`] [`SystemParam`](crate::system::SystemParam). In case that the
+/// Only [`Send`] resources may be accessed with the [`ResMut`] [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam). In case that the
 /// resource does not implement `Send`, this `SystemParam` wrapper can be used. This will instruct
 /// the scheduler to instead run the system on the main thread so that it doesn't send the resource
 /// over to another thread.
 ///
-/// This [`SystemParam`](crate::system::SystemParam) fails validation if non-send resource doesn't exist.
+/// This [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam) fails validation if non-send resource doesn't exist.
 /// This will cause a panic. To skip this system without panicking when the resource
-/// is missing, use [`If<NonSendMut<T>>`](crate::system::If).
+/// is missing, use [`If<NonSendMut<T>>`](crate::ecs::bevy_ecs::system::If).
 ///
 /// Use [`Option<NonSendMut<T>>`] instead if the resource might not always exist
 /// and you want to handle that case yourself.
@@ -735,10 +734,10 @@ impl<'w, T: 'static> From<NonSendMut<'w, T>> for Mut<'w, T> {
 /// These two systems produce the same output.
 ///
 /// ```
-/// # use bevy_ecs::change_detection::DetectChanges;
-/// # use bevy_ecs::query::{Changed, With};
-/// # use bevy_ecs::system::Query;
-/// # use bevy_ecs::world::Ref;
+/// # use falx_runtime::ecs::bevy_ecs::change_detection::DetectChanges;
+/// # use falx_runtime::ecs::bevy_ecs::query::{Changed, With};
+/// # use falx_runtime::ecs::bevy_ecs::system::Query;
+/// # use falx_runtime::ecs::bevy_ecs::world::Ref;
 /// # use bevy_ecs_macros::Component;
 /// # #[derive(Component)]
 /// # struct MyComponent;
@@ -827,7 +826,7 @@ impl<'w, T: ?Sized> Clone for Ref<'w, T> {
 
 /// Contiguous equivalent of [`Ref<T>`].
 ///
-/// Data type returned by [`ContiguousQueryData::fetch_contiguous`](crate::query::ContiguousQueryData::fetch_contiguous) for [`Ref<T>`].
+/// Data type returned by [`ContiguousQueryData::fetch_contiguous`](crate::ecs::bevy_ecs::query::ContiguousQueryData::fetch_contiguous) for [`Ref<T>`].
 #[derive(Clone)]
 pub struct ContiguousRef<'w, T> {
     pub(in crate::ecs::bevy_ecs) value: &'w [T],
@@ -987,8 +986,8 @@ impl_debug!(Ref<'w, T>,);
 /// to `&mut T` which only provides access to change detection from mutable query methods.
 ///
 /// ```rust
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::query::QueryData;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::query::QueryData;
 /// #
 /// #[derive(Component, Clone, Debug)]
 /// struct Name(String);
@@ -1015,7 +1014,7 @@ impl_debug!(Ref<'w, T>,);
 ///     }
 /// }
 ///
-/// # bevy_ecs::system::assert_is_system(my_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system);
 /// ```
 pub struct Mut<'w, T: ?Sized> {
     pub(in crate::ecs::bevy_ecs) value: &'w mut T,
@@ -1073,7 +1072,7 @@ impl<'w, T: ?Sized> Mut<'w, T> {
     }
 }
 
-/// Data type returned by [`ContiguousQueryData::fetch_contiguous`](crate::query::ContiguousQueryData::fetch_contiguous)
+/// Data type returned by [`ContiguousQueryData::fetch_contiguous`](crate::ecs::bevy_ecs::query::ContiguousQueryData::fetch_contiguous)
 /// for [`Mut<T>`] and `&mut T`
 ///
 /// # Warning
@@ -1427,7 +1426,7 @@ impl<'w> MutUntyped<'w> {
     ///
     /// If you know the type of the value you can do
     /// ```no_run
-    /// # use bevy_ecs::change_detection::{Mut, MutUntyped};
+    /// # use falx_runtime::ecs::bevy_ecs::change_detection::{Mut, MutUntyped};
     /// # let mut_untyped: MutUntyped = unimplemented!();
     /// // SAFETY: ptr is of type `u8`
     /// mut_untyped.map_unchanged(|ptr| unsafe { ptr.deref_mut::<u8>() });
@@ -1435,7 +1434,7 @@ impl<'w> MutUntyped<'w> {
     /// If you have a [`ReflectFromPtr`](bevy_reflect::ReflectFromPtr) that you know belongs to this [`MutUntyped`],
     /// you can do
     /// ```no_run
-    /// # use bevy_ecs::change_detection::{Mut, MutUntyped};
+    /// # use falx_runtime::ecs::bevy_ecs::change_detection::{Mut, MutUntyped};
     /// # let mut_untyped: MutUntyped = unimplemented!();
     /// # let reflect_from_ptr: bevy_reflect::ReflectFromPtr = unimplemented!();
     /// // SAFETY: from the context it is known that `ReflectFromPtr` was made for the type of the `MutUntyped`

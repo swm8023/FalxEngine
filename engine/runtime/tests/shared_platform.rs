@@ -81,14 +81,36 @@ mod ecs_consumer {
     }
 
     #[test]
-    fn ecs_uses_the_same_foundation_types() {
-        let id = 17_u32;
-        let ptr: falx_runtime::ecs::bevy_ecs::ptr::Ptr<'_> = Ptr::from(&id);
-        assert_eq!(ptr.as_ptr(), std::ptr::from_ref(&id).cast::<u8>());
-        let mut index: falx_runtime::ecs::bevy_ecs::utils::TypeIdHashMap<u32> =
-            TypeIdHashMap::default();
-        index.insert(std::any::TypeId::of::<Weight>(), 42);
-        assert_eq!(index.len(), 1);
+    fn lookup_by_component_id_returns_a_foundation_pointer() {
+        let mut world = EcsWorld::new();
+        let entity = world.spawn(Weight { value: 17 }).id();
+        let mut index = TypeIdHashMap::default();
+        let key = std::any::TypeId::of::<Weight>();
+        index.insert(key, world.component_id::<Weight>().unwrap());
+
+        let ptr: Ptr<'_> = world.get_by_id(entity, index[&key]).unwrap();
+        let weight = world.get::<Weight>(entity).unwrap();
+        assert_eq!(ptr.as_ptr(), std::ptr::from_ref(weight).cast::<u8>());
+    }
+
+    #[test]
+    fn exported_macros_resolve_in_project_code() {
+        use falx_runtime::ecs::BevyChildren;
+        use falx_runtime::ecs::bevy_ecs::{bevy_error, children};
+        use falx_runtime::foundation::utils::once;
+
+        let mut world = EcsWorld::new();
+        let parent = world.spawn(children![Weight { value: 3 }, Highlight]).id();
+        let children = world.get::<BevyChildren>(parent).unwrap();
+        assert_eq!(world.get::<Weight>(children[0]).unwrap().value, 3);
+        assert!(world.get::<Highlight>(children[1]).is_some());
+        let mut calls = 0;
+        for _ in 0..2 {
+            once!(calls += 1);
+        }
+        assert_eq!(calls, 1);
+        let error = bevy_error!("children: {}", children.len());
+        assert!(error.to_string().contains("children: 2"));
     }
 }
 

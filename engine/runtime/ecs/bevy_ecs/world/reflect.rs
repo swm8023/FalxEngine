@@ -6,9 +6,9 @@ use core::any::TypeId;
 use thiserror::Error;
 
 use bevy_reflect::{PartialReflect, Reflect, ReflectFromPtr};
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 
-use crate::{prelude::*, world::ComponentId};
+use crate::ecs::bevy_ecs::{prelude::*, world::ComponentId};
 
 impl World {
     /// Retrieves a reference to the given `entity`'s [`Component`] of the given `type_id` using
@@ -30,7 +30,7 @@ impl World {
     /// # Example
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// use bevy_reflect::Reflect;
     /// use std::any::TypeId;
     ///
@@ -58,7 +58,7 @@ impl World {
     /// # Note
     /// Requires the `bevy_reflect` feature (included in the default features).
     ///
-    /// [`Components::get_id`]: crate::component::Components::get_id
+    /// [`Components::get_id`]: crate::ecs::bevy_ecs::component::Components::get_id
     /// [`ReflectFromPtr`]: bevy_reflect::ReflectFromPtr
     /// [`TypeData`]: bevy_reflect::TypeData
     /// [`Reflect`]: bevy_reflect::Reflect
@@ -123,7 +123,7 @@ impl World {
     /// This is the mutable version of [`World::get_reflect`], see its docs for more information
     /// and an example.
     ///
-    /// Just calling this method does not trigger [change detection](crate::change_detection).
+    /// Just calling this method does not trigger [change detection](crate::ecs::bevy_ecs::change_detection).
     ///
     /// # Errors
     ///
@@ -260,7 +260,7 @@ mod tests {
 
     use bevy_reflect::Reflect;
 
-    use crate::prelude::{AppTypeRegistry, Component, DetectChanges, World};
+    use crate::ecs::bevy_ecs::prelude::{AppTypeRegistry, Component, DetectChanges, World};
 
     #[derive(Component, Reflect)]
     struct RFoo(i32);

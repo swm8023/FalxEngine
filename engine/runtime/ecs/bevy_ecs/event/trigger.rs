@@ -1,5 +1,5 @@
-use crate::event::{EventPattern, SetEntityEventTarget};
-use crate::{
+use crate::ecs::bevy_ecs::event::{EventPattern, SetEntityEventTarget};
+use crate::ecs::bevy_ecs::{
     archetype::Archetype,
     component::ComponentId,
     entity::Entity,
@@ -8,11 +8,11 @@ use crate::{
     traversal::Traversal,
     world::DeferredWorld,
 };
-use bevy_ptr::PtrMut;
+use crate::foundation::ptr::PtrMut;
 use core::{fmt, marker::PhantomData};
 
-/// [`Trigger`] determines _how_ an [`Event`] is triggered when [`World::trigger`](crate::world::World::trigger) is called.
-/// This decides which [`Observer`](crate::observer::Observer)s will run, what data gets passed to them, and the order they will
+/// [`Trigger`] determines _how_ an [`Event`] is triggered when [`World::trigger`](crate::ecs::bevy_ecs::world::World::trigger) is called.
+/// This decides which [`Observer`](crate::ecs::bevy_ecs::observer::Observer)s will run, what data gets passed to them, and the order they will
 /// be executed in.
 ///
 /// Implementing [`Trigger`] is "advanced-level" territory, and is generally unnecessary unless you are developing highly specialized
@@ -22,7 +22,7 @@ use core::{fmt, marker::PhantomData};
 /// - [`GlobalTrigger`]: The [`Event`] derive defaults to using this
 /// - [`EntityTrigger`]: The [`EntityEvent`] derive defaults to using this
 /// - [`PropagateEntityTrigger`]: The [`EntityEvent`] derive uses this when propagation is enabled.
-/// - [`EntityComponentsTrigger`]: Used by Bevy's [component lifecycle events](crate::lifecycle).
+/// - [`EntityComponentsTrigger`]: Used by Bevy's [component lifecycle events](crate::ecs::bevy_ecs::lifecycle).
 ///
 /// # Safety
 ///
@@ -36,12 +36,12 @@ use core::{fmt, marker::PhantomData};
 ///   This is not expressed as an explicit type constraint,, as the `for<'a> Event::Trigger<'a>` lifetime can mismatch explicit lifetimes in
 ///   some impls.
 pub unsafe trait Trigger<E: Event> {
-    /// Trigger the given `event`, running every [`Observer`](crate::observer::Observer) that matches the `event`, as defined by this
+    /// Trigger the given `event`, running every [`Observer`](crate::ecs::bevy_ecs::observer::Observer) that matches the `event`, as defined by this
     /// [`Trigger`] and the state stored on `self`.
     ///
     /// # Safety
     /// - The [`CachedObservers`] `observers` must come from the [`DeferredWorld`] `world`
-    /// - [`TriggerContext`] must contain an [`EventKey`](crate::event::EventKey) that matches the `E` [`Event`] type
+    /// - [`TriggerContext`] must contain an [`EventKey`](crate::ecs::bevy_ecs::event::EventKey) that matches the `E` [`Event`] type
     /// - `observers` must correspond to observers compatible with the event type `E`
     /// - Read and abide by the "Safety" section defined in the top-level [`Trigger`] docs. Calling this function is
     ///   unintuitively risky. _Do not use it directly unless you know what you are doing_. Importantly, this should only
@@ -58,7 +58,7 @@ pub unsafe trait Trigger<E: Event> {
 /// Shorthand for accessing an [`EventPattern`]s [`Trigger`] via its [`Event`].
 pub type EventPatternTrigger<'a, E> = <<E as EventPattern>::Event as Event>::Trigger<'a>;
 
-/// A [`Trigger`] that runs _every_ "global" [`Observer`](crate::observer::Observer) (ex: registered via [`World::add_observer`](crate::world::World::add_observer))
+/// A [`Trigger`] that runs _every_ "global" [`Observer`](crate::ecs::bevy_ecs::observer::Observer) (ex: registered via [`World::add_observer`](crate::ecs::bevy_ecs::world::World::add_observer))
 /// that matches the given [`Event`].
 ///
 /// The [`Event`] derive defaults to using this [`Trigger`], and it is usable for any [`Event`] type.
@@ -125,13 +125,13 @@ impl GlobalTrigger {
 }
 
 /// An [`EntityEvent`] [`Trigger`] that does two things:
-/// - Runs all "global" [`Observer`] (ex: registered via [`World::add_observer`](crate::world::World::add_observer))
+/// - Runs all "global" [`Observer`] (ex: registered via [`World::add_observer`](crate::ecs::bevy_ecs::world::World::add_observer))
 ///   that matches the given [`Event`]. This is the same behavior as [`GlobalTrigger`].
 /// - Runs every "entity scoped" [`Observer`] that watches the given [`EntityEvent::event_target`] entity.
 ///
 /// The [`EntityEvent`] derive defaults to using this [`Trigger`], and it is usable for any [`EntityEvent`] type.
 ///
-/// [`Observer`]: crate::observer::Observer
+/// [`Observer`]: crate::ecs::bevy_ecs::observer::Observer
 #[derive(Default, Debug)]
 pub struct EntityTrigger;
 
@@ -338,18 +338,18 @@ unsafe impl<
 /// that watch for components that match the slice of [`ComponentId`]s referenced in [`EntityComponentsTrigger`]. This includes
 /// both _global_ observers of those components and "entity scoped" observers that watch the [`EntityEvent::event_target`].
 ///
-/// This is used by Bevy's built-in [lifecycle events](crate::lifecycle).
+/// This is used by Bevy's built-in [lifecycle events](crate::ecs::bevy_ecs::lifecycle).
 #[derive(Default)]
 pub struct EntityComponentsTrigger<'a> {
     /// All of the components whose observers were triggered together for the target entity. For example,
-    /// if components `A` and `B` are added together, producing the [`Add`](crate::lifecycle::Add) event, this will
+    /// if components `A` and `B` are added together, producing the [`Add`](crate::ecs::bevy_ecs::lifecycle::Add) event, this will
     /// contain the [`ComponentId`] for both `A` and `B`.
     pub components: &'a [ComponentId],
 
     /// The [`Archetype`] of the target entity before this change, or `None` if the entity was just spawned.
-    /// For observers that run before the change, like [`Discard`](crate::lifecycle::Discard) and [`Remove`](crate::lifecycle::Remove), this will be the current archetype.
+    /// For observers that run before the change, like [`Discard`](crate::ecs::bevy_ecs::lifecycle::Discard) and [`Remove`](crate::ecs::bevy_ecs::lifecycle::Remove), this will be the current archetype.
     ///
-    /// This can be useful in [`Insert`](crate::lifecycle::Insert) and [`Add`](crate::lifecycle::Add) observers,
+    /// This can be useful in [`Insert`](crate::ecs::bevy_ecs::lifecycle::Insert) and [`Add`](crate::ecs::bevy_ecs::lifecycle::Add) observers,
     /// since the old archetype will not include any other components added at the same time.
     ///
     /// Note that `None` should usually be treated the same as an archetype with no components,
@@ -357,7 +357,7 @@ pub struct EntityComponentsTrigger<'a> {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::{
+    /// # use falx_runtime::ecs::bevy_ecs::{
     /// #     component::ComponentIdFor, entity::EntityHashSet, entity_disabling::Disabled,
     /// #     prelude::*,
     /// # };
@@ -386,9 +386,9 @@ pub struct EntityComponentsTrigger<'a> {
     pub old_archetype: Option<&'a Archetype>,
 
     /// The [`Archetype`] of the target entity after this change, or `None` if the entity will be despawned.
-    /// For observers that run after the change, like [`Insert`](crate::lifecycle::Insert) and [`Add`](crate::lifecycle::Add), this will be the current archetype.
+    /// For observers that run after the change, like [`Insert`](crate::ecs::bevy_ecs::lifecycle::Insert) and [`Add`](crate::ecs::bevy_ecs::lifecycle::Add), this will be the current archetype.
     ///
-    /// This can be useful in [`Discard`](crate::lifecycle::Discard) and [`Remove`](crate::lifecycle::Remove) observers,
+    /// This can be useful in [`Discard`](crate::ecs::bevy_ecs::lifecycle::Discard) and [`Remove`](crate::ecs::bevy_ecs::lifecycle::Remove) observers,
     /// since the new archetype will not include any other components removed at the same time.
     ///
     /// Note that `None` should usually be treated the same as an archetype with no components,
@@ -396,7 +396,7 @@ pub struct EntityComponentsTrigger<'a> {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::{
+    /// # use falx_runtime::ecs::bevy_ecs::{
     /// #     component::ComponentIdFor, entity::EntityHashSet, entity_disabling::Disabled,
     /// #     prelude::*,
     /// # };

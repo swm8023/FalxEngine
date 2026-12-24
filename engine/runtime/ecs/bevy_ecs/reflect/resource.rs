@@ -2,15 +2,15 @@
 //!
 //! # Architecture
 //!
-//! See the module doc for [`reflect::component`](`crate::reflect::component`).
+//! See the module doc for [`reflect::component`](`crate::ecs::bevy_ecs::reflect::component`).
 
-use crate::{reflect::ReflectComponent, resource::Resource};
+use crate::ecs::bevy_ecs::{reflect::ReflectComponent, resource::Resource};
 use bevy_reflect::{CreateTypeData, FromReflect, TypePath, TypeRegistration};
 
 /// A struct that marks a reflected [`Resource`] of a type.
 ///
 /// This is struct does not provide any functionality.
-/// It implies the existence of a reflected [`Component`](crate::component::Component) of the same type,
+/// It implies the existence of a reflected [`Component`](crate::ecs::bevy_ecs::component::Component) of the same type,
 /// which is meant to be used instead.
 ///
 /// ```rust,ignore

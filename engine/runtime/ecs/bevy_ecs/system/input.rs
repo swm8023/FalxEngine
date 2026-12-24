@@ -2,7 +2,7 @@ use core::ops::{Deref, DerefMut};
 
 use variadics_please::all_tuples;
 
-use crate::{event::EventPattern, prelude::On, system::System};
+use crate::ecs::bevy_ecs::{event::EventPattern, prelude::On, system::System};
 
 /// Trait for types that can be used as input to [`System`]s.
 ///
@@ -23,7 +23,7 @@ use crate::{event::EventPattern, prelude::On, system::System};
 /// ## Tuples of [`SystemInput`]s
 ///
 /// ```
-/// use bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::prelude::*;
 ///
 /// fn add((InMut(a), In(b)): (InMut<usize>, In<usize>)) {
 ///     *a += b;
@@ -37,16 +37,16 @@ use crate::{event::EventPattern, prelude::On, system::System};
 /// # assert_eq!(a, 36);
 /// ```
 ///
-/// [`ObserverSystem`]: crate::system::ObserverSystem
+/// [`ObserverSystem`]: crate::ecs::bevy_ecs::system::ObserverSystem
 pub trait SystemInput: Sized {
     /// The wrapper input type that is defined as the first argument to [`FunctionSystem`]s.
     ///
-    /// [`FunctionSystem`]: crate::system::FunctionSystem
+    /// [`FunctionSystem`]: crate::ecs::bevy_ecs::system::FunctionSystem
     type Param<'i>: SystemInput;
     /// The inner input type that is passed to functions that run systems,
     /// such as [`System::run`].
     ///
-    /// [`System::run`]: crate::system::System::run
+    /// [`System::run`]: crate::ecs::bevy_ecs::system::System::run
     type Inner<'i>;
 
     /// Converts a [`SystemInput::Inner`] into a [`SystemInput::Param`].
@@ -95,7 +95,7 @@ impl<'a, In: SystemInput> FromInput<In> for StaticSystemInput<'a, In> {
 /// Here is a simple example of a system that takes a [`usize`] and returns the square of it.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// fn square(In(input): In<usize>) -> usize {
 ///     input * input
@@ -108,8 +108,8 @@ impl<'a, In: SystemInput> FromInput<In> for StaticSystemInput<'a, In> {
 /// assert_eq!(square_system.run(12, &mut world).unwrap(), 144);
 /// ```
 ///
-/// [`SystemParam`]: crate::system::SystemParam
-/// [`FunctionSystem`]: crate::system::FunctionSystem
+/// [`SystemParam`]: crate::ecs::bevy_ecs::system::SystemParam
+/// [`FunctionSystem`]: crate::ecs::bevy_ecs::system::FunctionSystem
 #[derive(Debug)]
 pub struct In<T>(pub T);
 
@@ -149,7 +149,7 @@ impl<T> DerefMut for In<T> {
 /// Here is a simple example of a system that logs the passed in message.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # use std::fmt::Write as _;
 /// #
 /// #[derive(Resource, Default)]
@@ -168,7 +168,7 @@ impl<T> DerefMut for In<T> {
 /// # assert_eq!(world.get_resource::<Log>().unwrap().0, "Hello, world!\n");
 /// ```
 ///
-/// [`SystemParam`]: crate::system::SystemParam
+/// [`SystemParam`]: crate::ecs::bevy_ecs::system::SystemParam
 #[derive(Debug)]
 pub struct InRef<'i, T: ?Sized>(pub &'i T);
 
@@ -202,7 +202,7 @@ impl<'i, T: ?Sized> Deref for InRef<'i, T> {
 /// Here is a simple example of a system that takes a `&mut usize` and squares it.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// fn square(InMut(input): InMut<usize>) {
 ///     *input *= *input;
@@ -217,7 +217,7 @@ impl<'i, T: ?Sized> Deref for InRef<'i, T> {
 /// assert_eq!(value, 144);
 /// ```
 ///
-/// [`SystemParam`]: crate::system::SystemParam
+/// [`SystemParam`]: crate::ecs::bevy_ecs::system::SystemParam
 #[derive(Debug)]
 pub struct InMut<'a, T: ?Sized>(pub &'a mut T);
 
@@ -246,7 +246,7 @@ impl<'i, T: ?Sized> DerefMut for InMut<'i, T> {
 
 /// Used for [`ObserverSystem`]s.
 ///
-/// [`ObserverSystem`]: crate::system::ObserverSystem
+/// [`ObserverSystem`]: crate::ecs::bevy_ecs::system::ObserverSystem
 impl<E: EventPattern> SystemInput for On<'_, '_, E> {
     // Note: the fact that we must use a shared lifetime here is
     // a key piece of the complicated safety story documented above
@@ -327,7 +327,7 @@ all_tuples!(
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         system::{assert_is_system, In, InMut, InRef, IntoSystem, StaticSystemInput, System},
         world::World,
     };

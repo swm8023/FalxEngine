@@ -2,7 +2,7 @@
 //! as well as the blanket implementation of the trait for closures.
 //!
 //! It also contains functions that return closures for use with
-//! [`EntityCommands`](crate::system::EntityCommands).
+//! [`EntityCommands`](crate::ecs::bevy_ecs::system::EntityCommands).
 
 use alloc::{string::ToString, vec::Vec};
 #[cfg(not(feature = "trace"))]
@@ -10,7 +10,7 @@ use log::info;
 #[cfg(feature = "trace")]
 use tracing::info;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     bundle::{Bundle, InsertMode},
     change_detection::MaybeLocation,
     component::{Component, ComponentId},
@@ -22,13 +22,13 @@ use crate::{
     system::Command,
     world::{error::EntityMutableFetchError, EntityWorldMut, FromWorld, World},
 };
-use bevy_ptr::{move_as_ptr, OwningPtr};
+use crate::foundation::ptr::{move_as_ptr, OwningPtr};
 
-use bevy_platform::sync::Arc;
+use crate::platform::sync::Arc;
 
 /// A command which gets executed for a given [`Entity`].
 ///
-/// Should be used with [`EntityCommands::queue`](crate::system::EntityCommands::queue).
+/// Should be used with [`EntityCommands::queue`](crate::ecs::bevy_ecs::system::EntityCommands::queue).
 ///
 /// The `Out` generic parameter is the returned "output" of the command.
 ///
@@ -36,8 +36,8 @@ use bevy_platform::sync::Arc;
 ///
 /// ```
 /// # use std::collections::HashSet;
-/// # use bevy_ecs::prelude::*;
-/// use bevy_ecs::system::EntityCommand;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::system::EntityCommand;
 /// #
 /// # #[derive(Component, PartialEq)]
 /// # struct Name(String);
@@ -270,10 +270,10 @@ pub fn retain<T: Bundle>() -> impl EntityCommand {
 ///
 /// # Note
 ///
-/// This will also despawn the entities in any [`RelationshipTarget`](crate::relationship::RelationshipTarget)
+/// This will also despawn the entities in any [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget)
 /// that is configured to despawn descendants.
 ///
-/// For example, this will recursively despawn [`Children`](crate::hierarchy::Children).
+/// For example, this will recursively despawn [`Children`](crate::ecs::bevy_ecs::hierarchy::Children).
 #[track_caller]
 pub fn despawn() -> impl EntityCommand {
     let caller = MaybeLocation::caller();
@@ -282,12 +282,12 @@ pub fn despawn() -> impl EntityCommand {
     }
 }
 
-/// An [`EntityCommand`] that creates an [`Observer`](crate::observer::Observer)
-/// watching for an [`EntityEvent`](crate::event::EntityEvent) of type `E` whose
-/// [`event_target`](crate::event::EntityEvent::event_target) targets this entity.
+/// An [`EntityCommand`] that creates an [`Observer`](crate::ecs::bevy_ecs::observer::Observer)
+/// watching for an [`EntityEvent`](crate::ecs::bevy_ecs::event::EntityEvent) of type `E` whose
+/// [`event_target`](crate::ecs::bevy_ecs::event::EntityEvent::event_target) targets this entity.
 ///
 /// Accepts any type that implements [`IntoEntityObserver`], including:
-/// - Observer systems (closures or functions implementing [`IntoObserverSystem`](crate::system::IntoObserverSystem))
+/// - Observer systems (closures or functions implementing [`IntoObserverSystem`](crate::ecs::bevy_ecs::system::IntoObserverSystem))
 /// - Observer systems with run conditions (via `.run_if()`)
 #[track_caller]
 pub fn observe<M>(observer: impl IntoEntityObserver<M>) -> impl EntityCommand {
@@ -352,8 +352,8 @@ pub fn clone_components<B: Bundle>(target: Entity) -> impl EntityCommand {
 ///
 /// The command will panic when applied if the target entity does not exist.
 ///
-/// [`Ignore`]: crate::component::ComponentCloneBehavior::Ignore
-/// [`Custom`]: crate::component::ComponentCloneBehavior::Custom
+/// [`Ignore`]: crate::ecs::bevy_ecs::component::ComponentCloneBehavior::Ignore
+/// [`Custom`]: crate::ecs::bevy_ecs::component::ComponentCloneBehavior::Custom
 pub fn move_components<B: Bundle>(target: Entity) -> impl EntityCommand {
     move |mut entity: EntityWorldMut| {
         entity.move_components::<B>(target);

@@ -49,7 +49,7 @@ impl WorldInstanceId {
     }
 }
 
-/// Convenience extension on `bevy_ecs::World` providing fallible entity component operations
+/// Convenience extension on `EcsWorld` providing fallible entity component operations
 /// aligned with `crate::foundation::Result`.
 pub trait EcsWorldExt {
     fn contains_entity(&self, entity: Entity) -> bool;

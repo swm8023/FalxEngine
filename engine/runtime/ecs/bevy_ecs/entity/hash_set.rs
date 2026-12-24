@@ -13,7 +13,7 @@ use core::{
     },
 };
 
-use bevy_platform::collections::hash_set::{self, HashSet};
+use crate::foundation::collections::hash_set::{self, HashSet};
 #[cfg(feature = "bevy_reflect")]
 use bevy_reflect::Reflect;
 

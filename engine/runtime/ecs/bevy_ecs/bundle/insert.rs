@@ -1,8 +1,8 @@
 use alloc::vec::Vec;
-use bevy_ptr::{ConstNonNull, MovingPtr};
+use crate::foundation::ptr::{ConstNonNull, MovingPtr};
 use core::ptr::NonNull;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::{
         Archetype, ArchetypeAfterBundleInsert, ArchetypeCreated, ArchetypeId, Archetypes,
         ComponentStatus, ARCHETYPE_CREATED,
@@ -360,7 +360,7 @@ impl<'w> BundleInserter<'w> {
     /// - The value pointed to by `bundle` must not be accessed for anything other than [`apply_effect`]
     ///   or dropped.
     ///
-    /// [`apply_effect`]: crate::bundle::DynamicBundle::apply_effect
+    /// [`apply_effect`]: crate::ecs::bevy_ecs::bundle::DynamicBundle::apply_effect
     #[inline]
     pub(crate) unsafe fn insert<T: DynamicBundle>(
         &mut self,
@@ -451,7 +451,7 @@ impl<'w> BundleInserter<'w> {
         archetype_after_insert: &ArchetypeAfterBundleInsert,
         old_archetype: &Archetype,
         new_archetype: &Archetype,
-        mut deferred_world: crate::world::DeferredWorld<'_>,
+        mut deferred_world: crate::ecs::bevy_ecs::world::DeferredWorld<'_>,
     ) {
         // SAFETY: All components in the bundle are guaranteed to exist in the World
         // as they must be initialized before creating the BundleInfo.

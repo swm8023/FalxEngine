@@ -10,7 +10,7 @@ use core::{
     ops::{Deref, DerefMut, Index},
 };
 
-use bevy_platform::collections::hash_map::{self, HashMap};
+use crate::foundation::collections::hash_map::{self, HashMap};
 #[cfg(feature = "bevy_reflect")]
 use bevy_reflect::Reflect;
 

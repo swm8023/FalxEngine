@@ -5,10 +5,10 @@
 //!
 //! Same as [`component`](`super::component`), but for bundles.
 use alloc::boxed::Box;
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 use core::any::{Any, TypeId};
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     bundle::BundleFromComponents,
     entity::EntityMapper,
     prelude::Bundle,

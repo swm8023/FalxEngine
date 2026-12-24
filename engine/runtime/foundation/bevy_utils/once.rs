@@ -1,4 +1,4 @@
-use bevy_platform::sync::atomic::{AtomicBool, Ordering};
+use crate::platform::sync::atomic::{AtomicBool, Ordering};
 
 /// Wrapper around an [`AtomicBool`], abstracting the backing implementation and
 /// ordering considerations.
@@ -27,7 +27,8 @@ impl Default for OnceFlag {
 #[macro_export]
 macro_rules! once {
     ($expression:expr) => {{
-        static SHOULD_FIRE: $crate::OnceFlag = $crate::OnceFlag::new();
+        static SHOULD_FIRE: $crate::foundation::utils::OnceFlag =
+            $crate::foundation::utils::OnceFlag::new();
         if SHOULD_FIRE.set() {
             $expression;
         }

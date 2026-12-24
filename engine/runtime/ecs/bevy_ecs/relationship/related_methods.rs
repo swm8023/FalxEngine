@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     bundle::Bundle,
     entity::{Entity, EntityIndexSet},
     prelude::Children,
@@ -8,7 +8,7 @@ use crate::{
     system::{Commands, EntityCommands},
     world::{DeferredWorld, EntityWorldMut, World},
 };
-use bevy_platform::prelude::{Box, Vec};
+use crate::platform::base::prelude::{Box, Vec};
 use core::{marker::PhantomData, mem};
 
 use super::OrderedRelationshipSourceCollection;
@@ -67,7 +67,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Example
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// let mut world = World::new();
     /// let e0 = world.spawn_empty().id();
@@ -224,7 +224,7 @@ impl<'w> EntityWorldMut<'w> {
     ) -> &mut Self {
         #[cfg(debug_assertions)]
         {
-            use crate::entity::hash_set::EntityHashSet;
+            use crate::ecs::bevy_ecs::entity::hash_set::EntityHashSet;
             let entities_to_relate = EntityHashSet::from_iter(entities_to_relate.iter().copied());
             let entities_to_unrelate =
                 EntityHashSet::from_iter(entities_to_unrelate.iter().copied());
@@ -672,7 +672,7 @@ impl<'w, R: Relationship> RelatedSpawnerCommands<'w, R> {
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use super::*;
-    use crate::prelude::{ChildOf, Children, Component};
+    use crate::ecs::bevy_ecs::prelude::{ChildOf, Children, Component};
 
     #[derive(Component, Clone, Copy)]
     struct TestComponent;
@@ -905,10 +905,10 @@ mod tests {
 
     #[test]
     fn despawn_related_observers_can_access_relationship_data() {
-        use crate::lifecycle::Discard;
-        use crate::observer::On;
-        use crate::prelude::Has;
-        use crate::system::Query;
+        use crate::ecs::bevy_ecs::lifecycle::Discard;
+        use crate::ecs::bevy_ecs::observer::On;
+        use crate::ecs::bevy_ecs::prelude::Has;
+        use crate::ecs::bevy_ecs::system::Query;
 
         #[derive(Component)]
         struct MyComponent;

@@ -1,7 +1,7 @@
 use core::marker::PhantomData;
 
-use crate::component::Component;
-use crate::entity::{ComponentCloneCtx, SourceComponent};
+use crate::ecs::bevy_ecs::component::Component;
+use crate::ecs::bevy_ecs::entity::{ComponentCloneCtx, SourceComponent};
 
 /// Function type that can be used to clone a component of an entity.
 pub type ComponentCloneFn = fn(&SourceComponent, &mut ComponentCloneCtx);
@@ -69,16 +69,16 @@ pub fn component_clone_via_clone<C: Clone + Component>(
 /// but only reflected components will be cloned.
 ///
 /// To clone a component using this handler, the following must be true:
-/// - World has [`AppTypeRegistry`](crate::reflect::AppTypeRegistry)
+/// - World has [`AppTypeRegistry`](crate::ecs::bevy_ecs::reflect::AppTypeRegistry)
 /// - Component has [`TypeId`](core::any::TypeId)
 /// - Component is registered
 /// - Component has [`ReflectFromPtr`](bevy_reflect::ReflectFromPtr) registered
 /// - Component can be cloned via [`PartialReflect::reflect_clone`] _or_ has one of the following registered: [`ReflectFromReflect`](bevy_reflect::ReflectFromReflect),
-///   [`ReflectDefault`](bevy_reflect::std_traits::ReflectDefault), [`ReflectFromWorld`](crate::reflect::ReflectFromWorld)
+///   [`ReflectDefault`](bevy_reflect::std_traits::ReflectDefault), [`ReflectFromWorld`](crate::ecs::bevy_ecs::reflect::ReflectFromWorld)
 ///
 /// If any of the conditions is not satisfied, the component will be skipped.
 ///
-/// See [`EntityClonerBuilder`](crate::entity::EntityClonerBuilder) for details.
+/// See [`EntityClonerBuilder`](crate::ecs::bevy_ecs::entity::EntityClonerBuilder) for details.
 ///
 /// [`PartialReflect::reflect_clone`]: bevy_reflect::PartialReflect::reflect_clone
 #[cfg(feature = "bevy_reflect")]
@@ -97,7 +97,7 @@ pub fn component_clone_via_reflect(source: &SourceComponent, ctx: &mut Component
     // Try to clone using `reflect_clone`
     if let Ok(mut component) = source_component_reflect.reflect_clone() {
         if let Some(reflect_component) =
-            registry.get_type_data::<crate::reflect::ReflectComponent>(type_id)
+            registry.get_type_data::<crate::ecs::bevy_ecs::reflect::ReflectComponent>(type_id)
         {
             reflect_component.map_entities(&mut *component, ctx.entity_mapper());
         }
@@ -114,7 +114,7 @@ pub fn component_clone_via_reflect(source: &SourceComponent, ctx: &mut Component
             reflect_from_reflect.from_reflect(source_component_reflect.as_partial_reflect())
     {
         if let Some(reflect_component) =
-            registry.get_type_data::<crate::reflect::ReflectComponent>(type_id)
+            registry.get_type_data::<crate::ecs::bevy_ecs::reflect::ReflectComponent>(type_id)
         {
             reflect_component.map_entities(&mut *component, ctx.entity_mapper());
         }
@@ -135,9 +135,9 @@ pub fn component_clone_via_reflect(source: &SourceComponent, ctx: &mut Component
     }
     // Otherwise, try to clone using ReflectFromWorld
     if let Some(reflect_from_world) =
-        registry.get_type_data::<crate::reflect::ReflectFromWorld>(type_id)
+        registry.get_type_data::<crate::ecs::bevy_ecs::reflect::ReflectFromWorld>(type_id)
     {
-        use crate::{entity::EntityMapper, world::World};
+        use crate::ecs::bevy_ecs::{entity::EntityMapper, world::World};
 
         let reflect_from_world = reflect_from_world.clone();
         let Ok(source_component_cloned) = source_component_reflect.to_dynamic() else {
@@ -159,7 +159,7 @@ pub fn component_clone_via_reflect(source: &SourceComponent, ctx: &mut Component
             component.apply(source_component_cloned.as_partial_reflect());
             if let Some(reflect_component) = app_registry
                 .read()
-                .get_type_data::<crate::reflect::ReflectComponent>(type_id)
+                .get_type_data::<crate::ecs::bevy_ecs::reflect::ReflectComponent>(type_id)
             {
                 reflect_component.map_entities(&mut *component, mapper);
             }
@@ -168,7 +168,7 @@ pub fn component_clone_via_reflect(source: &SourceComponent, ctx: &mut Component
             // - component is a valid value represented by component_id
             unsafe {
                 use alloc::boxed::Box;
-                use bevy_ptr::OwningPtr;
+                use crate::foundation::ptr::OwningPtr;
 
                 let raw_component_ptr =
                     core::ptr::NonNull::new_unchecked(Box::into_raw(component).cast::<u8>());
@@ -187,7 +187,7 @@ pub fn component_clone_via_reflect(source: &SourceComponent, ctx: &mut Component
 
 /// Noop implementation of component clone handler function.
 ///
-/// See [`EntityClonerBuilder`](crate::entity::EntityClonerBuilder) for details.
+/// See [`EntityClonerBuilder`](crate::ecs::bevy_ecs::entity::EntityClonerBuilder) for details.
 pub fn component_clone_ignore(_source: &SourceComponent, _ctx: &mut ComponentCloneCtx) {}
 
 /// Wrapper for components clone specialization using autoderef.

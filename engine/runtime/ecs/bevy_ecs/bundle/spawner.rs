@@ -1,8 +1,8 @@
 use core::ptr::NonNull;
 
-use bevy_ptr::{ConstNonNull, MovingPtr};
+use crate::foundation::ptr::{ConstNonNull, MovingPtr};
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::{Archetype, ArchetypeCreated, ArchetypeId, SpawnBundleStatus, ARCHETYPE_CREATED},
     bundle::{Bundle, BundleId, BundleInfo, DynamicBundle, InsertMode},
     change_detection::{MaybeLocation, Tick},
@@ -102,7 +102,7 @@ impl<'w> BundleSpawner<'w> {
     /// - The value pointed to by `bundle` must not be accessed for anything other than [`apply_effect`]
     ///   or dropped.
     ///
-    /// [`apply_effect`]: crate::bundle::DynamicBundle::apply_effect
+    /// [`apply_effect`]: crate::ecs::bevy_ecs::bundle::DynamicBundle::apply_effect
     #[inline]
     #[track_caller]
     pub unsafe fn spawn_at<T: DynamicBundle>(
@@ -213,7 +213,7 @@ impl<'w> BundleSpawner<'w> {
     /// - The value pointed to by `bundle` must not be accessed for anything other than [`apply_effect`]
     ///   or dropped.
     ///
-    /// [`apply_effect`]: crate::bundle::DynamicBundle::apply_effect
+    /// [`apply_effect`]: crate::ecs::bevy_ecs::bundle::DynamicBundle::apply_effect
     #[inline]
     pub unsafe fn spawn<T: Bundle>(
         &mut self,

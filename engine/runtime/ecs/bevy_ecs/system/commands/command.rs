@@ -2,11 +2,11 @@
 //! as well as the blanket implementation of the trait for closures.
 //!
 //! It also contains functions that return closures for use with
-//! [`Commands`](crate::system::Commands).
+//! [`Commands`](crate::ecs::bevy_ecs::system::Commands).
 
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     bundle::{Bundle, InsertMode, NoBundleEffect},
     change_detection::MaybeLocation,
     entity::Entity,
@@ -22,14 +22,14 @@ use crate::{
 
 /// A [`World`] mutation.
 ///
-/// Should be used with [`Commands::queue`](crate::system::Commands::queue).
+/// Should be used with [`Commands::queue`](crate::ecs::bevy_ecs::system::Commands::queue).
 ///
 /// The `Out` generic parameter is the returned "output" of the command.
 ///
 /// # Usage
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// // Our world resource
 /// #[derive(Resource, Default)]
 /// struct Counter(u64);
@@ -144,7 +144,7 @@ where
 /// A [`Command`] that consumes an iterator to add a series of [`Bundles`](Bundle) to a set of entities.
 ///
 /// If any entities do not exist in the world, this command will return a
-/// [`TryInsertBatchError`](crate::world::error::TryInsertBatchError).
+/// [`TryInsertBatchError`](crate::ecs::bevy_ecs::world::error::TryInsertBatchError).
 ///
 /// This is more efficient than inserting the bundles individually.
 #[track_caller]
@@ -211,7 +211,7 @@ where
 }
 
 /// A [`Command`] that runs the given system,
-/// caching its [`SystemId`] in a [`CachedSystemId`](crate::system::CachedSystemId) resource.
+/// caching its [`SystemId`] in a [`CachedSystemId`](crate::ecs::bevy_ecs::system::CachedSystemId) resource.
 pub fn run_system_cached<M, S>(system: S) -> impl Command
 where
     M: 'static,
@@ -224,7 +224,7 @@ where
 }
 
 /// A [`Command`] that runs the given system with the given input value,
-/// caching its [`SystemId`] in a [`CachedSystemId`](crate::system::CachedSystemId) resource.
+/// caching its [`SystemId`] in a [`CachedSystemId`](crate::ecs::bevy_ecs::system::CachedSystemId) resource.
 ///
 /// To use the supplied input, the system should have a [`SystemInput`] as the first parameter.
 pub fn run_system_cached_with<I, M, S>(system: S, input: I::Inner<'static>) -> impl Command
@@ -240,7 +240,7 @@ where
 }
 
 /// A [`Command`] that removes a system previously registered with
-/// [`Commands::register_system`](crate::system::Commands::register_system) or
+/// [`Commands::register_system`](crate::ecs::bevy_ecs::system::Commands::register_system) or
 /// [`World::register_system`].
 pub fn unregister_system<I, O>(system_id: SystemId<I, O>) -> impl Command
 where
@@ -254,7 +254,7 @@ where
 }
 
 /// A [`Command`] that removes a system previously registered with one of the following:
-/// - [`Commands::run_system_cached`](crate::system::Commands::run_system_cached)
+/// - [`Commands::run_system_cached`](crate::ecs::bevy_ecs::system::Commands::run_system_cached)
 /// - [`World::run_system_cached`]
 /// - [`World::register_system_cached`]
 pub fn unregister_system_cached<I, O, M, S>(system: S) -> impl Command
@@ -280,7 +280,7 @@ pub fn run_schedule(label: impl ScheduleLabel) -> impl Command {
 
 /// Triggers the given [`Event`], which will run any [`Observer`]s watching for it.
 ///
-/// [`Observer`]: crate::observer::Observer
+/// [`Observer`]: crate::ecs::bevy_ecs::observer::Observer
 #[track_caller]
 pub fn trigger<'a, E: Event<Trigger<'a>: Default>>(mut event: E) -> impl Command {
     let caller = MaybeLocation::caller();
@@ -295,8 +295,8 @@ pub fn trigger<'a, E: Event<Trigger<'a>: Default>>(mut event: E) -> impl Command
 
 /// Triggers the given [`Event`] using the given [`Trigger`], which will run any [`Observer`]s watching for it.
 ///
-/// [`Trigger`]: crate::event::Trigger
-/// [`Observer`]: crate::observer::Observer
+/// [`Trigger`]: crate::ecs::bevy_ecs::event::Trigger
+/// [`Observer`]: crate::ecs::bevy_ecs::observer::Observer
 #[track_caller]
 pub fn trigger_with<E: Event<Trigger<'static>: Send + Sync>>(
     mut event: E,
@@ -318,7 +318,7 @@ pub fn write_message<M: Message>(message: M) -> impl Command {
     }
 }
 
-/// A [`Command`] that [despawns](crate::system::entity_command::despawn) all entities matching a specific [`QueryFilter`].
+/// A [`Command`] that [despawns](crate::ecs::bevy_ecs::system::entity_command::despawn) all entities matching a specific [`QueryFilter`].
 #[track_caller]
 pub fn despawn_all<F: QueryFilter>() -> impl Command {
     let caller = MaybeLocation::caller();
@@ -327,7 +327,7 @@ pub fn despawn_all<F: QueryFilter>() -> impl Command {
     }
 }
 
-/// A [`Command`] that [despawns](crate::system::entity_command::despawn) all entities matching a specific [`QueryFilter`] and condition.
+/// A [`Command`] that [despawns](crate::ecs::bevy_ecs::system::entity_command::despawn) all entities matching a specific [`QueryFilter`] and condition.
 #[track_caller]
 pub fn despawn_all_where<D: QueryData, F: QueryFilter>(
     cond: impl FnMut(D::Item<'_, '_>) -> bool + Send + 'static,

@@ -16,10 +16,10 @@
 //!
 //! Archetypes can be fetched from [`Archetypes`], which is accessible via [`World::archetypes`].
 //!
-//! [`Table`]: crate::storage::Table
-//! [`World::archetypes`]: crate::world::World::archetypes
+//! [`Table`]: crate::ecs::bevy_ecs::storage::Table
+//! [`World::archetypes`]: crate::ecs::bevy_ecs::world::World::archetypes
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     bundle::BundleId,
     component::{ComponentId, Components, RequiredComponentConstructor, StorageType},
     entity::{Entity, EntityLocation},
@@ -29,7 +29,7 @@ use crate::{
     storage::{ImmutableSparseSet, SparseArray, SparseSet, TableId, TableRow},
 };
 use alloc::{boxed::Box, vec::Vec};
-use bevy_platform::collections::{hash_map::Entry, HashMap};
+use crate::foundation::collections::{hash_map::Entry, HashMap};
 use core::{
     hash::Hash,
     ops::{Index, IndexMut, RangeFrom},
@@ -43,7 +43,7 @@ use nonmax::NonMaxU32;
 )]
 pub(crate) struct ArchetypeCreated(pub ArchetypeId);
 
-pub(crate) const ARCHETYPE_CREATED: EventKey = EventKey(crate::component::ARCHETYPE_CREATED);
+pub(crate) const ARCHETYPE_CREATED: EventKey = EventKey(crate::ecs::bevy_ecs::component::ARCHETYPE_CREATED);
 
 /// An opaque location within a [`Archetype`].
 ///
@@ -51,8 +51,8 @@ pub(crate) const ARCHETYPE_CREATED: EventKey = EventKey(crate::component::ARCHET
 /// of an [`Entity`] within a [`World`]. An entity's archetype and index can be
 /// retrieved via [`Entities::get`].
 ///
-/// [`World`]: crate::world::World
-/// [`Entities::get`]: crate::entity::Entities
+/// [`World`]: crate::ecs::bevy_ecs::world::World
+/// [`Entities::get`]: crate::ecs::bevy_ecs::entity::Entities
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 // SAFETY: Must be repr(transparent) due to the safety requirements on EntityLocation
 #[repr(transparent)]
@@ -85,7 +85,7 @@ impl ArchetypeRow {
 /// not return the archetype with the same components. The only exception to this is
 /// [`EMPTY`] which is guaranteed to be identical for all Worlds.
 ///
-/// [`World`]: crate::world::World
+/// [`World`]: crate::ecs::bevy_ecs::world::World
 /// [`EMPTY`]: ArchetypeId::EMPTY
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, PartialOrd, Ord)]
 // SAFETY: Must be repr(transparent) due to the safety requirements on EntityLocation
@@ -132,7 +132,7 @@ pub(crate) enum ComponentStatus {
 pub(crate) struct ArchetypeAfterBundleInsert {
     /// The target archetype after the bundle is inserted into the source archetype.
     pub archetype_id: ArchetypeId,
-    /// For each component iterated in the same order as the source [`Bundle`](crate::bundle::Bundle),
+    /// For each component iterated in the same order as the source [`Bundle`](crate::ecs::bevy_ecs::bundle::Bundle),
     /// indicate if the component is newly added to the target archetype or if it already existed.
     bundle_status: Box<[ComponentStatus]>,
     /// The set of additional required components that must be initialized immediately when adding this Bundle.
@@ -163,9 +163,9 @@ impl ArchetypeAfterBundleInsert {
     }
 }
 
-/// This trait is used to report the status of [`Bundle`](crate::bundle::Bundle) components
+/// This trait is used to report the status of [`Bundle`](crate::ecs::bevy_ecs::bundle::Bundle) components
 /// being inserted into a given entity, relative to that entity's original archetype.
-/// See [`BundleInfo::write_components`](`crate::bundle::BundleInfo::write_components`) for more info.
+/// See [`BundleInfo::write_components`](`crate::ecs::bevy_ecs::bundle::BundleInfo::write_components`) for more info.
 pub(crate) trait BundleComponentStatus {
     /// Returns the Bundle's component status for the given "bundle index".
     ///
@@ -206,7 +206,7 @@ impl BundleComponentStatus for SpawnBundleStatus {
 /// operation that has moved an entity along that edge has not been performed
 /// yet.
 ///
-/// [`World`]: crate::world::World
+/// [`World`]: crate::ecs::bevy_ecs::world::World
 #[derive(Default)]
 pub struct Edges {
     insert_bundle: SparseArray<BundleId, ArchetypeAfterBundleInsert>,
@@ -337,7 +337,7 @@ impl ArchetypeEntity {
 
     /// The row in the [`Table`] where the entity's components are stored.
     ///
-    /// [`Table`]: crate::storage::Table
+    /// [`Table`]: crate::ecs::bevy_ecs::storage::Table
     #[inline]
     pub const fn table_row(&self) -> TableRow {
         self.table_row
@@ -355,7 +355,7 @@ pub(crate) struct ArchetypeSwapRemoveResult {
 
 /// Internal metadata for a [`Component`] within a given [`Archetype`].
 ///
-/// [`Component`]: crate::component::Component
+/// [`Component`]: crate::ecs::bevy_ecs::component::Component
 struct ArchetypeComponentInfo {
     storage_type: StorageType,
 }
@@ -383,8 +383,8 @@ bitflags::bitflags! {
 ///
 /// For more information, see the *[module level documentation]*.
 ///
-/// [`World`]: crate::world::World
-/// [module level documentation]: crate::archetype
+/// [`World`]: crate::ecs::bevy_ecs::world::World
+/// [module level documentation]: crate::ecs::bevy_ecs::archetype
 pub struct Archetype {
     id: ArchetypeId,
     table_id: TableId,
@@ -469,7 +469,7 @@ impl Archetype {
 
     /// Fetches the archetype's [`Table`] ID.
     ///
-    /// [`Table`]: crate::storage::Table
+    /// [`Table`]: crate::ecs::bevy_ecs::storage::Table
     #[inline]
     pub fn table_id(&self) -> TableId {
         self.table_id
@@ -506,7 +506,7 @@ impl Archetype {
     ///
     /// All of the IDs are unique.
     ///
-    /// [`Table`]: crate::storage::Table
+    /// [`Table`]: crate::ecs::bevy_ecs::storage::Table
     #[inline]
     pub fn table_components(&self) -> impl Iterator<Item = ComponentId> + '_ {
         self.components
@@ -519,7 +519,7 @@ impl Archetype {
     ///
     /// All of the IDs are unique.
     ///
-    /// [`ComponentSparseSet`]: crate::storage::ComponentSparseSet
+    /// [`ComponentSparseSet`]: crate::ecs::bevy_ecs::storage::ComponentSparseSet
     #[inline]
     pub fn sparse_set_components(&self) -> impl Iterator<Item = ComponentId> + '_ {
         self.components
@@ -573,9 +573,9 @@ impl Archetype {
     /// # Panics
     /// This function will panic if `index >= self.len()`.
     ///
-    /// [`Table`]: crate::storage::Table
-    /// [`EntityLocation::archetype_row`]: crate::entity::EntityLocation::archetype_row
-    /// [`Entities::get`]: crate::entity::Entities::get
+    /// [`Table`]: crate::ecs::bevy_ecs::storage::Table
+    /// [`EntityLocation::archetype_row`]: crate::ecs::bevy_ecs::entity::EntityLocation::archetype_row
+    /// [`Entities::get`]: crate::ecs::bevy_ecs::entity::Entities::get
     #[inline]
     pub fn entity_table_row(&self, row: ArchetypeRow) -> TableRow {
         self.entities[row.index()].table_row
@@ -705,7 +705,7 @@ impl Archetype {
 
     /// Returns true if any of the components in this archetype have at least one [`Add`] observer
     ///
-    /// [`Add`]: crate::lifecycle::Add
+    /// [`Add`]: crate::ecs::bevy_ecs::lifecycle::Add
     #[inline]
     pub fn has_add_observer(&self) -> bool {
         self.flags().contains(ArchetypeFlags::ON_ADD_OBSERVER)
@@ -713,7 +713,7 @@ impl Archetype {
 
     /// Returns true if any of the components in this archetype have at least one [`Insert`] observer
     ///
-    /// [`Insert`]: crate::lifecycle::Insert
+    /// [`Insert`]: crate::ecs::bevy_ecs::lifecycle::Insert
     #[inline]
     pub fn has_insert_observer(&self) -> bool {
         self.flags().contains(ArchetypeFlags::ON_INSERT_OBSERVER)
@@ -721,7 +721,7 @@ impl Archetype {
 
     /// Returns true if any of the components in this archetype have at least one [`Discard`] observer
     ///
-    /// [`Discard`]: crate::lifecycle::Discard
+    /// [`Discard`]: crate::ecs::bevy_ecs::lifecycle::Discard
     #[inline]
     pub fn has_discard_observer(&self) -> bool {
         self.flags().contains(ArchetypeFlags::ON_DISCARD_OBSERVER)
@@ -729,7 +729,7 @@ impl Archetype {
 
     /// Returns true if any of the components in this archetype have at least one [`Remove`] observer
     ///
-    /// [`Remove`]: crate::lifecycle::Remove
+    /// [`Remove`]: crate::ecs::bevy_ecs::lifecycle::Remove
     #[inline]
     pub fn has_remove_observer(&self) -> bool {
         self.flags().contains(ArchetypeFlags::ON_REMOVE_OBSERVER)
@@ -737,7 +737,7 @@ impl Archetype {
 
     /// Returns true if any of the components in this archetype have at least one [`Despawn`] observer
     ///
-    /// [`Despawn`]: crate::lifecycle::Despawn
+    /// [`Despawn`]: crate::ecs::bevy_ecs::lifecycle::Despawn
     #[inline]
     pub fn has_despawn_observer(&self) -> bool {
         self.flags().contains(ArchetypeFlags::ON_DESPAWN_OBSERVER)
@@ -765,7 +765,7 @@ struct ArchetypeComponents {
     sparse_set_components: Box<[ComponentId]>,
 }
 
-/// Maps a [`ComponentId`] to the list of [`Archetypes`]([`Archetype`]) that contain the [`Component`](crate::component::Component),
+/// Maps a [`ComponentId`] to the list of [`Archetypes`]([`Archetype`]) that contain the [`Component`](crate::ecs::bevy_ecs::component::Component),
 /// along with an [`ArchetypeRecord`] which contains some metadata about how the component is stored in the archetype.
 pub type ComponentIndex = HashMap<ComponentId, HashMap<ArchetypeId, ArchetypeRecord>>;
 
@@ -773,8 +773,8 @@ pub type ComponentIndex = HashMap<ComponentId, HashMap<ArchetypeId, ArchetypeRec
 ///
 /// For more information, see the *[module level documentation]*.
 ///
-/// [`World`]: crate::world::World
-/// [module level documentation]: crate::archetype
+/// [`World`]: crate::ecs::bevy_ecs::world::World
+/// [module level documentation]: crate::ecs::bevy_ecs::archetype
 pub struct Archetypes {
     pub(crate) archetypes: Vec<Archetype>,
     /// find the archetype id by the archetype's components
@@ -785,7 +785,7 @@ pub struct Archetypes {
 
 /// Metadata about how a component is stored in an [`Archetype`].
 pub struct ArchetypeRecord {
-    /// Index of the component in the archetype's [`Table`](crate::storage::Table),
+    /// Index of the component in the archetype's [`Table`](crate::ecs::bevy_ecs::storage::Table),
     /// or None if the component is a sparse set component.
     #[expect(
         dead_code,

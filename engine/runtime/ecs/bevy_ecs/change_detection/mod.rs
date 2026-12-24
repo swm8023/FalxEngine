@@ -28,11 +28,11 @@ pub const MAX_CHANGE_AGE: u32 = u32::MAX - (2 * CHECK_TICK_THRESHOLD - 1);
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use bevy_ecs_macros::Resource;
-    use bevy_ptr::PtrMut;
+    use crate::foundation::ptr::PtrMut;
     use bevy_reflect::{CreateTypeData, ReflectFromPtr};
     use core::ops::{Deref, DerefMut};
 
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         change_detection::{
             AtomicTick, ComponentTicks, ComponentTicksMut, MaybeLocation, Mut, NonSendMut, Ref,
             ResMut, Tick, CHECK_TICK_THRESHOLD, MAX_CHANGE_AGE,

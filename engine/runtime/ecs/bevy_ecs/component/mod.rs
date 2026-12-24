@@ -12,7 +12,7 @@ pub use info::*;
 pub use register::*;
 pub use required::*;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     entity::EntityMapper,
     lifecycle::ComponentHook,
     relationship::ComponentRelationshipAccessor,
@@ -27,7 +27,7 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// `Component` is a [derivable trait]: this means that a data type can implement it by applying a `#[derive(Component)]` attribute to it.
 /// However, components must always satisfy the `Send + Sync + 'static` trait bounds.
 ///
-/// [entity]: crate::entity
+/// [entity]: crate::ecs::bevy_ecs::entity
 /// [derivable trait]: https://doc.rust-lang.org/book/appendix-03-derivable-traits.html
 ///
 /// # Examples
@@ -36,7 +36,7 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// The following examples show how components are laid out in code.
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
 /// # struct Color;
 /// #
 /// // A component can contain data...
@@ -75,9 +75,9 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 ///
 /// See the documentation for [`Query`] to learn how to access component data from a system.
 ///
-/// [`entity`]: crate::entity#usage
-/// [`Query`]: crate::system::Query
-/// [`ComponentMutability`]: crate::component::ComponentMutability
+/// [`entity`]: crate::ecs::bevy_ecs::entity#usage
+/// [`Query`]: crate::ecs::bevy_ecs::system::Query
+/// [`ComponentMutability`]: crate::ecs::bevy_ecs::component::ComponentMutability
 ///
 /// # Choosing a storage type
 ///
@@ -88,15 +88,15 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// This is achieved by adding an additional `#[component(storage = "SparseSet")]` attribute to the derive one:
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
 /// #
 /// #[derive(Component)]
 /// #[component(storage = "SparseSet")]
 /// struct ComponentA;
 /// ```
 ///
-/// [`Table`]: crate::storage::Table
-/// [`SparseSet`]: crate::storage::SparseSet
+/// [`Table`]: crate::ecs::bevy_ecs::storage::Table
+/// [`SparseSet`]: crate::ecs::bevy_ecs::storage::SparseSet
 ///
 /// # Required Components
 ///
@@ -106,7 +106,7 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// The [`Default`] constructor will be used to initialize the component, by default:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(Component)]
 /// #[require(B)]
 /// struct A;
@@ -126,7 +126,7 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// Components can have more than one required component:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(Component)]
 /// #[require(B, C)]
 /// struct A;
@@ -147,7 +147,7 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 ///
 /// You can define inline component values that take the following forms:
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(Component)]
 /// #[require(
 ///     B(1), // tuple structs
@@ -205,7 +205,7 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// You can also define arbitrary expressions by using `=`
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(Component)]
 /// #[require(C = init_c())]
 /// struct A;
@@ -235,7 +235,7 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// those components will _also_ be inserted if they are missing:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(Component)]
 /// #[require(B)]
 /// struct A;
@@ -261,7 +261,7 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// at different levels of the inheritance tree:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(Component)]
 /// struct X(usize);
 ///
@@ -299,7 +299,7 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// for the [`Default`] and custom constructors respectively:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(Component)]
 /// struct A;
 ///
@@ -338,16 +338,16 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// parent / child relationship. Since Components are how data is stored for Entities, one might
 /// naturally think to create a Component which has a field of type [`Entity`].
 ///
-/// To facilitate this pattern, Bevy provides the [`Relationship`](`crate::relationship::Relationship`)
-/// trait. You can derive the [`Relationship`](`crate::relationship::Relationship`) and
-/// [`RelationshipTarget`](`crate::relationship::RelationshipTarget`) traits in addition to the
+/// To facilitate this pattern, Bevy provides the [`Relationship`](`crate::ecs::bevy_ecs::relationship::Relationship`)
+/// trait. You can derive the [`Relationship`](`crate::ecs::bevy_ecs::relationship::Relationship`) and
+/// [`RelationshipTarget`](`crate::ecs::bevy_ecs::relationship::RelationshipTarget`) traits in addition to the
 /// Component trait in order to implement data driven relationships between entities, see the trait
 /// docs for more details.
 ///
 /// In addition, Bevy provides canonical implementations of the parent / child relationship via the
-/// [`ChildOf`](crate::hierarchy::ChildOf) [`Relationship`](crate::relationship::Relationship) and
-/// the [`Children`](crate::hierarchy::Children)
-/// [`RelationshipTarget`](crate::relationship::RelationshipTarget).
+/// [`ChildOf`](crate::ecs::bevy_ecs::hierarchy::ChildOf) [`Relationship`](crate::ecs::bevy_ecs::relationship::Relationship) and
+/// the [`Children`](crate::ecs::bevy_ecs::hierarchy::Children)
+/// [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget).
 ///
 /// # Adding component's hooks
 ///
@@ -360,11 +360,11 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// - `#[component(on_remove = on_remove_function)]`
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::lifecycle::HookContext;
-/// # use bevy_ecs::world::DeferredWorld;
-/// # use bevy_ecs::entity::Entity;
-/// # use bevy_ecs::component::ComponentId;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::lifecycle::HookContext;
+/// # use falx_runtime::ecs::bevy_ecs::world::DeferredWorld;
+/// # use falx_runtime::ecs::bevy_ecs::entity::Entity;
+/// # use falx_runtime::ecs::bevy_ecs::component::ComponentId;
 /// # use core::panic::Location;
 /// #
 /// #[derive(Component)]
@@ -390,9 +390,9 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// This also supports function calls that yield closures
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::lifecycle::HookContext;
-/// # use bevy_ecs::world::DeferredWorld;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::lifecycle::HookContext;
+/// # use falx_runtime::ecs::bevy_ecs::world::DeferredWorld;
 /// #
 /// #[derive(Component)]
 /// #[component(on_add = my_msg_hook("hello"))]
@@ -410,9 +410,9 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 ///
 /// A hook's function path can be elided if it is `Self::on_add`, `Self::on_insert` etc.
 /// ```
-/// # use bevy_ecs::lifecycle::HookContext;
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::world::DeferredWorld;
+/// # use falx_runtime::ecs::bevy_ecs::lifecycle::HookContext;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::world::DeferredWorld;
 /// #
 /// #[derive(Component, Debug)]
 /// #[component(on_add)]
@@ -435,9 +435,9 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// You can specify how the [`Component`] is cloned when deriving it.
 ///
 /// Your options are the functions and variants of [`ComponentCloneBehavior`]
-/// See [Clone Behaviors section of `EntityCloner`](crate::entity::EntityCloner#clone-behaviors) to understand how this affects handler priority.
+/// See [Clone Behaviors section of `EntityCloner`](crate::ecs::bevy_ecs::entity::EntityCloner#clone-behaviors) to understand how this affects handler priority.
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 ///
 /// #[derive(Component)]
 /// #[component(clone_behavior = Ignore)]
@@ -455,7 +455,7 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 ///
 /// ```
 /// // `Component` is defined in the `bevy_ecs` crate.
-/// use bevy_ecs::component::Component;
+/// use falx_runtime::ecs::bevy_ecs::component::Component;
 ///
 /// // `Duration` is defined in the `std` crate.
 /// use std::time::Duration;
@@ -480,7 +480,7 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// This will fail to compile since `RefCell` is `!Sync`.
 /// ```compile_fail
 /// # use std::cell::RefCell;
-/// # use bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
 /// #[derive(Component)]
 /// struct NotSync {
 ///    counter: RefCell<usize>,
@@ -490,8 +490,8 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// This will compile since the `RefCell` is wrapped with `SyncCell`.
 /// ```
 /// # use std::cell::RefCell;
-/// # use bevy_ecs::component::Component;
-/// use bevy_platform::cell::SyncCell;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// use falx_runtime::platform::base::cell::SyncCell;
 ///
 /// // This will compile.
 /// #[derive(Component)]
@@ -503,7 +503,7 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// # Summary ticks
 /// You can request that Bevy track a *summary tick* for a component like so:
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 ///
 /// #[derive(Component)]
 /// #[component(summary_tick)]
@@ -518,10 +518,10 @@ use core::{fmt::Debug, marker::PhantomData, ops::Deref};
 /// components with table storage; components that have sparse set storage may
 /// not use summary ticks.
 ///
-/// [`SyncCell`]: bevy_platform::cell::SyncCell
+/// [`SyncCell`]: falx_runtime::platform::base::cell::SyncCell
 /// [`Exclusive`]: https://doc.rust-lang.org/nightly/std/sync/struct.Exclusive.html
-/// [`ComponentHooks`]: crate::lifecycle::ComponentHooks
-/// [contiguous iteration]: crate::system::Query::contiguous_iter
+/// [`ComponentHooks`]: crate::ecs::bevy_ecs::lifecycle::ComponentHooks
+/// [contiguous iteration]: crate::ecs::bevy_ecs::system::Query::contiguous_iter
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a `Component`",
     label = "invalid `Component`",
@@ -577,7 +577,7 @@ pub trait Component: Send + Sync + 'static {
 
     /// Called when registering this component, allowing to override clone function (or disable cloning altogether) for this component.
     ///
-    /// See [Clone Behaviors section of `EntityCloner`](crate::entity::EntityCloner#clone-behaviors) to understand how this affects handler priority.
+    /// See [Clone Behaviors section of `EntityCloner`](crate::ecs::bevy_ecs::entity::EntityCloner#clone-behaviors) to understand how this affects handler priority.
     #[inline]
     fn clone_behavior() -> ComponentCloneBehavior {
         ComponentCloneBehavior::Default
@@ -587,7 +587,7 @@ pub trait Component: Send + Sync + 'static {
     /// When deriving [`Component`], this is populated by annotating fields containing entities with `#[entities]`
     ///
     /// ```
-    /// # use bevy_ecs::{component::Component, entity::Entity};
+    /// # use falx_runtime::ecs::bevy_ecs::{component::Component, entity::Entity};
     /// #[derive(Component)]
     /// struct Inventory {
     ///     #[entities]
@@ -595,12 +595,12 @@ pub trait Component: Send + Sync + 'static {
     /// }
     /// ```
     ///
-    /// Fields with `#[entities]` must implement [`MapEntities`](crate::entity::MapEntities).
+    /// Fields with `#[entities]` must implement [`MapEntities`](crate::ecs::bevy_ecs::entity::MapEntities).
     ///
-    /// Bevy provides various implementations of [`MapEntities`](crate::entity::MapEntities), so that arbitrary combinations like these are supported with `#[entities]`:
+    /// Bevy provides various implementations of [`MapEntities`](crate::ecs::bevy_ecs::entity::MapEntities), so that arbitrary combinations like these are supported with `#[entities]`:
     ///
     /// ```rust
-    /// # use bevy_ecs::{component::Component, entity::Entity};
+    /// # use falx_runtime::ecs::bevy_ecs::{component::Component, entity::Entity};
     /// #[derive(Component)]
     /// struct Inventory {
     ///     #[entities]
@@ -609,12 +609,12 @@ pub trait Component: Send + Sync + 'static {
     /// ```
     ///
     /// You might need more specialized logic. A likely cause of this is your component contains collections of entities that
-    /// don't implement [`MapEntities`](crate::entity::MapEntities). In that case, you can annotate your component with
+    /// don't implement [`MapEntities`](crate::ecs::bevy_ecs::entity::MapEntities). In that case, you can annotate your component with
     /// `#[component(map_entities)]`. Using this attribute, you must implement `MapEntities` for the
     /// component itself, and this method will simply call that implementation.
     ///
     /// ```
-    /// # use bevy_ecs::{component::Component, entity::{Entity, MapEntities, EntityMapper, EntityHashMap}};
+    /// # use falx_runtime::ecs::bevy_ecs::{component::Component, entity::{Entity, MapEntities, EntityMapper, EntityHashMap}};
     /// #[derive(Component)]
     /// #[component(map_entities)]
     /// struct Inventory {
@@ -641,7 +641,7 @@ pub trait Component: Send + Sync + 'static {
     /// In this case, the inputs of the function should mirror the inputs to this method, with the second parameter being generic.
     ///
     /// ```
-    /// # use bevy_ecs::{component::Component, entity::{Entity, MapEntities, EntityMapper, EntityHashMap}};
+    /// # use falx_runtime::ecs::bevy_ecs::{component::Component, entity::{Entity, MapEntities, EntityMapper, EntityHashMap}};
     /// #[derive(Component)]
     /// #[component(map_entities = map_the_map)]
     /// // Also works: map_the_map::<M> or map_the_map::<_>
@@ -669,7 +669,7 @@ pub trait Component: Send + Sync + 'static {
 
     /// Returns [`ComponentRelationshipAccessor`] required for working with relationships in dynamic contexts.
     ///
-    /// If component is not a [`Relationship`](crate::relationship::Relationship) or [`RelationshipTarget`](crate::relationship::RelationshipTarget), this should return `None`.
+    /// If component is not a [`Relationship`](crate::ecs::bevy_ecs::relationship::Relationship) or [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget), this should return `None`.
     fn relationship_accessor() -> Option<ComponentRelationshipAccessor<Self>> {
         None
     }
@@ -714,7 +714,7 @@ mod private {
 /// # Examples
 ///
 /// ```rust
-/// # use bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
 /// #
 /// #[derive(Component)]
 /// #[component(immutable)]
@@ -754,7 +754,7 @@ impl ComponentMutability for Mutable {
 /// The [`StorageType`] for a component is configured via the derive attribute
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, component::*};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, component::*};
 /// #[derive(Component)]
 /// #[component(storage = "SparseSet")]
 /// struct A;
@@ -773,7 +773,7 @@ pub enum StorageType {
 ///
 /// # Example
 /// ```
-/// # use bevy_ecs::{system::Local, component::{Component, ComponentId, ComponentIdFor}};
+/// # use falx_runtime::ecs::bevy_ecs::{system::Local, component::{Component, ComponentId, ComponentIdFor}};
 /// #[derive(Component)]
 /// struct Player;
 /// fn my_system(component_id: ComponentIdFor<Player>) {

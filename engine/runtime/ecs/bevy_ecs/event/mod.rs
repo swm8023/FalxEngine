@@ -4,7 +4,7 @@ mod trigger;
 pub use bevy_ecs_macros::{EntityEvent, Event};
 pub use trigger::*;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     bundle::Bundle,
     component::{Component, ComponentId},
     entity::Entity,
@@ -14,14 +14,14 @@ use core::marker::PhantomData;
 
 /// An [`Event`] is something that "happens" at a given moment.
 ///
-/// To make an [`Event`] "happen", you "trigger" it on a [`World`] using [`World::trigger`] or via a [`Command`](crate::system::Command)
-/// using [`Commands::trigger`](crate::system::Commands::trigger). This causes any [`Observer`](crate::observer::Observer) watching for that
+/// To make an [`Event`] "happen", you "trigger" it on a [`World`] using [`World::trigger`] or via a [`Command`](crate::ecs::bevy_ecs::system::Command)
+/// using [`Commands::trigger`](crate::ecs::bevy_ecs::system::Commands::trigger). This causes any [`Observer`](crate::ecs::bevy_ecs::observer::Observer) watching for that
 /// [`Event`] to run _immediately_, as part of the [`World::trigger`] call.
 ///
 /// First, we create an [`Event`] type, typically by deriving the trait.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// #[derive(Event)]
 /// struct Speak {
@@ -29,10 +29,10 @@ use core::marker::PhantomData;
 /// }
 /// ```
 ///
-/// Then, we add an [`Observer`](crate::observer::Observer) to watch for this event type:
+/// Then, we add an [`Observer`](crate::ecs::bevy_ecs::observer::Observer) to watch for this event type:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Event)]
 /// # struct Speak {
@@ -49,7 +49,7 @@ use core::marker::PhantomData;
 /// Finally, we trigger the event by calling [`World::trigger`](World::trigger):
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Event)]
 /// # struct Speak {
@@ -104,12 +104,12 @@ pub trait Event: Send + Sync + Sized + 'static {
 /// - [`Remove`]
 /// - [`Despawn`]
 ///
-/// [`Observer`]: crate::observer::Observer
-/// [`Add`]: crate::lifecycle::Add
-/// [`Insert`]: crate::lifecycle::Insert
-/// [`Discard`]: crate::lifecycle::Discard
-/// [`Remove`]: crate::lifecycle::Remove
-/// [`Despawn`]: crate::lifecycle::Despawn
+/// [`Observer`]: crate::ecs::bevy_ecs::observer::Observer
+/// [`Add`]: crate::ecs::bevy_ecs::lifecycle::Add
+/// [`Insert`]: crate::ecs::bevy_ecs::lifecycle::Insert
+/// [`Discard`]: crate::ecs::bevy_ecs::lifecycle::Discard
+/// [`Remove`]: crate::ecs::bevy_ecs::lifecycle::Remove
+/// [`Despawn`]: crate::ecs::bevy_ecs::lifecycle::Despawn
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not an `Event` or `EventPattern`",
     label = "invalid `EventPattern`",
@@ -135,7 +135,7 @@ impl<E: Event> EventPattern for E {
 /// An [`EntityEvent`] is an [`Event`] that is triggered for a specific [`EntityEvent::event_target`] entity:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # let mut world = World::default();
 /// # let entity = world.spawn_empty().id();
 /// #[derive(EntityEvent)]
@@ -155,7 +155,7 @@ impl<E: Event> EventPattern for E {
 /// whose only field is [`Entity`]:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(EntityEvent)]
 /// struct Explode(Entity);
 /// ```
@@ -163,7 +163,7 @@ impl<E: Event> EventPattern for E {
 /// The [`EntityEvent::event_target`] can also be manually set using the `#[event_target]` field attribute:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(EntityEvent)]
 /// struct Explode {
 ///     #[event_target]
@@ -172,15 +172,15 @@ impl<E: Event> EventPattern for E {
 /// ```
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(EntityEvent)]
 /// struct Explode(#[event_target] Entity);
 /// ```
 ///
-/// You may also use any type which implements [`ContainsEntity`](crate::entity::ContainsEntity) as the event target:
+/// You may also use any type which implements [`ContainsEntity`](crate::ecs::bevy_ecs::entity::ContainsEntity) as the event target:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// struct Bomb(Entity);
 ///
 /// impl ContainsEntity for Bomb {
@@ -198,7 +198,7 @@ impl<E: Event> EventPattern for E {
 ///
 /// This trait is automatically implemented for you if you enable event propagation:
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(EntityEvent)]
 /// #[entity_event(propagate)]
 /// struct Explode(Entity);
@@ -212,7 +212,7 @@ impl<E: Event> EventPattern for E {
 /// However it will _also_ run all observers that watch _specific_ entities, which enables you to assign entity-specific logic:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # #[derive(Component, Debug)]
 /// # struct Name(String);
 /// # let mut world = World::default();
@@ -238,7 +238,7 @@ impl<E: Event> EventPattern for E {
 /// specifying the `#[entity_event(propagate)]` attribute:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(EntityEvent)]
 /// #[entity_event(propagate)]
 /// struct Click {
@@ -246,15 +246,15 @@ impl<E: Event> EventPattern for E {
 /// }
 /// ```
 ///
-/// This will default to using the [`ChildOf`](crate::hierarchy::ChildOf) component to propagate the [`Event`] "up"
+/// This will default to using the [`ChildOf`](crate::ecs::bevy_ecs::hierarchy::ChildOf) component to propagate the [`Event`] "up"
 /// the hierarchy (from child to parent).
 ///
-/// You can also specify your own [`Traversal`](crate::traversal::Traversal) implementation. A common pattern is to use
-/// [`Relationship`](crate::relationship::Relationship) components, which will follow the relationships to their root
+/// You can also specify your own [`Traversal`](crate::ecs::bevy_ecs::traversal::Traversal) implementation. A common pattern is to use
+/// [`Relationship`](crate::ecs::bevy_ecs::relationship::Relationship) components, which will follow the relationships to their root
 /// (just be sure to avoid cycles ... these aren't detected for performance reasons):
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(Component)]
 /// #[relationship(relationship_target = ClickableBy)]
 /// struct Clickable(Entity);
@@ -273,7 +273,7 @@ impl<E: Event> EventPattern for E {
 /// By default, propagation requires observers to opt-in:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(EntityEvent)]
 /// #[entity_event(propagate)]
 /// struct Click {
@@ -289,7 +289,7 @@ impl<E: Event> EventPattern for E {
 ///
 /// But you can enable auto propagation using the `#[entity_event(auto_propagate)]` attribute:
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(EntityEvent)]
 /// #[entity_event(propagate, auto_propagate)]
 /// struct Click {
@@ -299,7 +299,7 @@ impl<E: Event> EventPattern for E {
 ///
 /// You can also _stop_ propagation like this:
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # #[derive(EntityEvent)]
 /// # #[entity_event(propagate)]
 /// # struct Click {
@@ -347,7 +347,7 @@ impl<E: Event> EventPattern for E {
 /// just shorthand for spawning an [`Observer`] directly and manually watching the entity:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # let mut world = World::default();
 /// # let entity = world.spawn_empty().id();
 /// # #[derive(EntityEvent)]
@@ -362,10 +362,10 @@ impl<E: Event> EventPattern for E {
 ///
 /// You can call [`Observer::watch_entity`] more than once or [`Observer::watch_entities`] to watch multiple entities with the same [`Observer`].
 ///
-/// [`EntityWorldMut::observe`]: crate::world::EntityWorldMut::observe
-/// [`Observer`]: crate::observer::Observer
-/// [`Observer::watch_entity`]: crate::observer::Observer::watch_entity
-/// [`Observer::watch_entities`]: crate::observer::Observer::watch_entities
+/// [`EntityWorldMut::observe`]: crate::ecs::bevy_ecs::world::EntityWorldMut::observe
+/// [`Observer`]: crate::ecs::bevy_ecs::observer::Observer
+/// [`Observer::watch_entity`]: crate::ecs::bevy_ecs::observer::Observer::watch_entity
+/// [`Observer::watch_entities`]: crate::ecs::bevy_ecs::observer::Observer::watch_entities
 pub trait EntityEvent: Event {
     /// The [`Entity`] "target" of this [`EntityEvent`]. When triggered, this will run observers that watch for this specific entity.
     fn event_target(&self) -> Entity;
@@ -381,7 +381,7 @@ pub trait EntityEvent: Event {
 pub trait SetEntityEventTarget: EntityEvent {
     /// Sets the [`Entity`] "target" of this [`EntityEvent`]. When triggered, this will run observers that watch for this specific entity.
     ///
-    /// Note: In general, this should not be called from within an [`Observer`](crate::observer::Observer), as this will not "retarget"
+    /// Note: In general, this should not be called from within an [`Observer`](crate::ecs::bevy_ecs::observer::Observer), as this will not "retarget"
     /// the event in any of Bevy's built-in [`Trigger`] implementations.
     fn set_event_target(&mut self, entity: Entity);
 }
@@ -393,7 +393,7 @@ impl World {
     /// this will return the existing [`EventKey`].
     ///
     /// This is used by various dynamically typed observer APIs,
-    /// such as [`DeferredWorld::trigger_raw`](crate::world::DeferredWorld::trigger_raw).
+    /// such as [`DeferredWorld::trigger_raw`](crate::ecs::bevy_ecs::world::DeferredWorld::trigger_raw).
     pub fn register_event_key<E: Event>(&mut self) -> EventKey {
         EventKey(self.register_component::<EventWrapperComponent<E>>())
     }
@@ -402,7 +402,7 @@ impl World {
     /// if it has already been generated.
     ///
     /// This is used by various dynamically typed observer APIs,
-    /// such as [`DeferredWorld::trigger_raw`](crate::world::DeferredWorld::trigger_raw).
+    /// such as [`DeferredWorld::trigger_raw`](crate::ecs::bevy_ecs::world::DeferredWorld::trigger_raw).
     pub fn event_key<E: Event>(&self) -> Option<EventKey> {
         self.component_id::<EventWrapperComponent<E>>()
             .map(EventKey)
@@ -432,7 +432,7 @@ struct EventWrapperComponent<E: Event>(PhantomData<E>);
 /// a [`ComponentId`] using [`EventKey::new`]. Obtain a [`ComponentId`] via
 /// [`World::register_component_with_descriptor`].
 ///
-/// [observers]: crate::observer
+/// [observers]: crate::ecs::bevy_ecs::observer
 #[derive(Debug, Copy, Clone, Hash, Ord, PartialOrd, Eq, PartialEq)]
 pub struct EventKey(pub(crate) ComponentId);
 
@@ -449,7 +449,7 @@ impl EventKey {
     /// Using an unrelated [`ComponentId`] may cause observers to receive
     /// data with an unexpected layout.
     ///
-    /// [`World::register_component_with_descriptor`]: crate::world::World::register_component_with_descriptor
+    /// [`World::register_component_with_descriptor`]: crate::ecs::bevy_ecs::world::World::register_component_with_descriptor
     #[inline]
     pub const unsafe fn new(component_id: ComponentId) -> Self {
         Self(component_id)
@@ -465,7 +465,7 @@ impl EventKey {
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use alloc::{vec, vec::Vec};
-    use bevy_ecs::{message::*, system::assert_is_read_only_system};
+    use crate::ecs::bevy_ecs::{message::*, system::assert_is_read_only_system};
     use bevy_ecs_macros::Message;
 
     #[derive(Message, Copy, Clone, PartialEq, Eq, Debug)]
@@ -662,7 +662,7 @@ mod tests {
 
     #[test]
     fn test_event_registry_can_add_and_remove_events_to_world() {
-        use bevy_ecs::prelude::*;
+        use crate::ecs::bevy_ecs::prelude::*;
 
         let mut world = World::new();
         MessageRegistry::register_message::<TestEvent>(&mut world);
@@ -856,7 +856,7 @@ mod tests {
     #[cfg(feature = "multi_threaded")]
     #[test]
     fn test_event_cursor_par_read() {
-        use crate::prelude::*;
+        use crate::ecs::bevy_ecs::prelude::*;
         use core::sync::atomic::{AtomicUsize, Ordering};
 
         #[derive(Resource)]
@@ -898,7 +898,7 @@ mod tests {
     #[cfg(feature = "multi_threaded")]
     #[test]
     fn test_event_cursor_par_read_mut() {
-        use crate::prelude::*;
+        use crate::ecs::bevy_ecs::prelude::*;
         use core::sync::atomic::{AtomicUsize, Ordering};
 
         #[derive(Resource)]
@@ -945,7 +945,7 @@ mod tests {
 
     #[test]
     fn test_event_reader_iter_last() {
-        use bevy_ecs::prelude::*;
+        use crate::ecs::bevy_ecs::prelude::*;
 
         let mut world = World::new();
         world.init_resource::<Messages<TestEvent>>();
@@ -976,7 +976,7 @@ mod tests {
 
     #[test]
     fn test_event_mutator_iter_last() {
-        use bevy_ecs::prelude::*;
+        use crate::ecs::bevy_ecs::prelude::*;
 
         let mut world = World::new();
         world.init_resource::<Messages<TestEvent>>();
@@ -1007,7 +1007,7 @@ mod tests {
 
     #[test]
     fn test_event_reader_iter_nth() {
-        use bevy_ecs::prelude::*;
+        use crate::ecs::bevy_ecs::prelude::*;
 
         let mut world = World::new();
         world.init_resource::<Messages<TestEvent>>();
@@ -1033,7 +1033,7 @@ mod tests {
 
     #[test]
     fn test_event_mutator_iter_nth() {
-        use bevy_ecs::prelude::*;
+        use crate::ecs::bevy_ecs::prelude::*;
 
         let mut world = World::new();
         world.init_resource::<Messages<TestEvent>>();
@@ -1059,7 +1059,7 @@ mod tests {
 
     #[test]
     fn test_derive_entity_event() {
-        use bevy_ecs::prelude::*;
+        use crate::ecs::bevy_ecs::prelude::*;
 
         struct Entitoid(Entity);
 

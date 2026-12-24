@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{CheckChangeTicks, Tick},
     error::{BevyError, Result},
     never::Never,
@@ -12,7 +12,7 @@ use crate::{
 };
 
 use alloc::{borrow::Cow, vec, vec::Vec};
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 use core::marker::PhantomData;
 use variadics_please::all_tuples;
 
@@ -116,7 +116,7 @@ impl SystemMeta {
     }
 
     /// Marks the system as having deferred buffers like [`Commands`](`super::Commands`)
-    /// This lets the scheduler insert [`ApplyDeferred`](`crate::prelude::ApplyDeferred`) systems automatically.
+    /// This lets the scheduler insert [`ApplyDeferred`](`crate::ecs::bevy_ecs::prelude::ApplyDeferred`) systems automatically.
     #[inline]
     pub fn set_has_deferred(&mut self) {
         self.flags |= SystemStateFlags::DEFERRED;
@@ -133,7 +133,7 @@ impl SystemMeta {
 /// can be significantly simpler and ensures that change detection and command flushing work as expected.
 ///
 /// Borrow-checking is handled for you, allowing you to mutably access multiple compatible system parameters at once,
-/// and arbitrary system parameters (like [`MessageWriter`](crate::message::MessageWriter)) can be conveniently fetched.
+/// and arbitrary system parameters (like [`MessageWriter`](crate::ecs::bevy_ecs::message::MessageWriter)) can be conveniently fetched.
 ///
 /// For an alternative approach to split mutable access to the world, see [`World::resource_scope`].
 ///
@@ -142,9 +142,9 @@ impl SystemMeta {
 /// [`SystemState`] values created can be cached to improve performance,
 /// and *must* be cached and reused in order for system parameters that rely on local state to work correctly.
 /// These include:
-/// - [`Added`](crate::query::Added), [`Changed`](crate::query::Changed) and [`Spawned`](crate::query::Spawned) query filters
-/// - [`Local`](crate::system::Local) variables that hold state
-/// - [`MessageReader`](crate::message::MessageReader) system parameters, which rely on a [`Local`](crate::system::Local) to track which messages have been seen
+/// - [`Added`](crate::ecs::bevy_ecs::query::Added), [`Changed`](crate::ecs::bevy_ecs::query::Changed) and [`Spawned`](crate::ecs::bevy_ecs::query::Spawned) query filters
+/// - [`Local`](crate::ecs::bevy_ecs::system::Local) variables that hold state
+/// - [`MessageReader`](crate::ecs::bevy_ecs::message::MessageReader) system parameters, which rely on a [`Local`](crate::ecs::bevy_ecs::system::Local) to track which messages have been seen
 ///
 /// Note that this is automatically handled for you when using a [`World::run_system`](World::run_system).
 ///
@@ -152,8 +152,8 @@ impl SystemMeta {
 ///
 /// Basic usage:
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::system::SystemState;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::system::SystemState;
 /// #
 /// # #[derive(Message)]
 /// # struct MyMessage;
@@ -184,9 +184,9 @@ impl SystemMeta {
 /// ```
 /// Caching:
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::system::SystemState;
-/// # use bevy_ecs::message::Messages;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::system::SystemState;
+/// # use falx_runtime::ecs::bevy_ecs::message::Messages;
 /// #
 /// # #[derive(Message)]
 /// # struct MyMessage;
@@ -216,8 +216,8 @@ impl SystemMeta {
 /// ```
 /// Exclusive System:
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::system::SystemState;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::system::SystemState;
 /// #
 /// # #[derive(Message)]
 /// # struct MyMessage;
@@ -472,7 +472,7 @@ impl<Param: SystemParam> SystemState<Param> {
     /// Modifying the system param states may have unintended consequences.
     /// The param state is generally considered to be owned by the [`SystemParam`]. Modifications
     /// should respect any invariants as required by the [`SystemParam`].
-    /// For example, modifying the system state of [`ResMut`](crate::system::ResMut) will obviously create issues.
+    /// For example, modifying the system state of [`ResMut`](crate::ecs::bevy_ecs::system::ResMut) will obviously create issues.
     pub unsafe fn param_state_mut(&mut self) -> &mut Param::State {
         &mut self.param_state
     }
@@ -800,7 +800,7 @@ where
     }
 
     fn default_system_sets(&self) -> Vec<InternedSystemSet> {
-        let set = crate::schedule::SystemTypeSet::<F>::new();
+        let set = crate::ecs::bevy_ecs::schedule::SystemTypeSet::<F>::new();
         vec![set.intern()]
     }
 
@@ -844,8 +844,8 @@ where
 /// ```
 /// use std::num::ParseIntError;
 ///
-/// use bevy_ecs::prelude::*;
-/// use bevy_ecs::system::StaticSystemInput;
+/// use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::system::StaticSystemInput;
 ///
 /// /// Pipe creates a new system which calls `a`, then calls `b` with the output of `a`
 /// pub fn pipe<A, B, AMarker, BMarker>(
@@ -889,8 +889,8 @@ where
 ///     result.ok().filter(|&n| n < 100)
 /// }
 /// ```
-/// [`PipeSystem`]: crate::system::PipeSystem
-/// [`ParamSet`]: crate::system::ParamSet
+/// [`PipeSystem`]: crate::ecs::bevy_ecs::system::PipeSystem
+/// [`ParamSet`]: crate::ecs::bevy_ecs::system::ParamSet
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a valid system",
     label = "invalid system"

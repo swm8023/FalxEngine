@@ -5,12 +5,12 @@ use core::{
     ops::Deref,
 };
 
-use bevy_platform::{collections::HashSet, hash::FixedHasher};
-use bevy_utils::TypeIdHashMap;
+use crate::foundation::{collections::HashSet, hash::FixedHasher};
+use crate::foundation::collections::TypeIdHashMap;
 use indexmap::IndexSet;
 
 use super::{DiGraph, NodeId, ScheduleBuildError, ScheduleGraph};
-use crate::{
+use crate::ecs::bevy_ecs::{
     schedule::{
         graph::{Dag, DagAnalysis, DiGraphToposortError},
         SystemKey, SystemSetKey,

@@ -4,9 +4,9 @@ use core::{
     fmt::Debug,
 };
 
-use bevy_utils::TypeIdHashMap;
+use crate::foundation::collections::TypeIdHashMap;
 
-use crate::schedule::InternedSystemSet;
+use crate::ecs::bevy_ecs::schedule::InternedSystemSet;
 
 mod dag;
 mod graph_map;

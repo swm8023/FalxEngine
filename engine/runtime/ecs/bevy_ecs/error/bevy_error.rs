@@ -1,5 +1,5 @@
 use alloc::{borrow::Cow, boxed::Box};
-use bevy_platform::cell::SyncCell;
+use crate::platform::base::cell::SyncCell;
 use core::{
     any::Any,
     error::Error,
@@ -22,7 +22,7 @@ use core::{
 /// By default, errors without an assigned severity use [`Severity::Panic`], and will cause your application to panic.
 /// You can change the severity of an error by using [`with_severity`], or [`map_severity`] on any [`Result`] type.
 ///
-/// [`FallbackErrorHandler`]: crate::error::handler::FallbackErrorHandler
+/// [`FallbackErrorHandler`]: crate::ecs::bevy_ecs::error::handler::FallbackErrorHandler
 /// [`with_severity`]: ResultSeverityExt::with_severity
 /// [`map_severity`]: ResultSeverityExt::map_severity
 ///
@@ -52,7 +52,7 @@ use core::{
 /// # Usage
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 ///
 /// fn fallible_system() -> Result<(), BevyError> {
 ///     // This will result in Rust's built-in ParseIntError, which will automatically
@@ -77,7 +77,7 @@ impl BevyError {
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::error::{BevyError, Severity};
+    /// # use falx_runtime::ecs::bevy_ecs::error::{BevyError, Severity};
     ///
     /// fn some_function(val: i64) -> Result<(), BevyError> {
     ///     if val < 0 {
@@ -292,7 +292,7 @@ struct InnerBevyError {
 ///
 /// [`with_severity`]: ResultSeverityExt::with_severity
 /// [`map_severity`]: ResultSeverityExt::map_severity
-/// [fallback error handler]: crate::error::handler::FallbackErrorHandler
+/// [fallback error handler]: crate::ecs::bevy_ecs::error::handler::FallbackErrorHandler
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Ord, PartialOrd)]
 pub enum Severity {
     /// The error can be safely ignored, and can be completely discarded.
@@ -349,7 +349,7 @@ pub trait ResultSeverityExt<T, E>: Sized {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::error::{BevyError, ResultSeverityExt, Severity};
+    /// # use falx_runtime::ecs::bevy_ecs::error::{BevyError, ResultSeverityExt, Severity};
     /// fn fallible() -> Result<(), BevyError> {
     ///     // This failure is expected in some contexts, so we downgrade its severity.
     ///     let _parsed: usize = "I am not a number"
@@ -367,7 +367,7 @@ pub trait ResultSeverityExt<T, E>: Sized {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::error::{BevyError, ResultSeverityExt, Severity};
+    /// # use falx_runtime::ecs::bevy_ecs::error::{BevyError, ResultSeverityExt, Severity};
     /// # use thiserror::Error;
     /// # fn validate(_string: &str) -> Result<usize, ValidationError> {
     /// #     Err(ValidationError::IncorrectVersion)
@@ -460,7 +460,7 @@ pub trait ContextExt<T>: Sized {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::error::{BevyError, ContextExt};
+    /// # use falx_runtime::ecs::bevy_ecs::error::{BevyError, ContextExt};
     /// fn fallible() -> Result<(), BevyError> {
     ///     // Produces a `BevyError` with the message
     ///     // "failed to parse number: invalid digit found in string"
@@ -482,7 +482,7 @@ pub trait ContextExt<T>: Sized {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::error::{BevyError, ContextExt};
+    /// # use falx_runtime::ecs::bevy_ecs::error::{BevyError, ContextExt};
     /// # use std::fs;
     /// fn fallible() -> Result<(), BevyError> {
     ///     let path = "some_file.txt";
@@ -624,7 +624,7 @@ pub fn bevy_error_panic_hook(
 ///
 /// # Example
 /// ```
-/// use bevy_ecs::{bevy_error, error::{BevyError, Severity}};
+/// use falx_runtime::ecs::bevy_ecs::{bevy_error, error::{BevyError, Severity}};
 ///
 /// fn this_will_fail(value: u32) -> Result<(), BevyError> {
 ///     if value == 0 {
@@ -637,16 +637,25 @@ pub fn bevy_error_panic_hook(
 #[macro_export]
 macro_rules! bevy_error {
     ($fmt:literal) => {
-        $crate::error::BevyError::new($crate::error::Severity::Panic, $fmt)
+        $crate::ecs::bevy_ecs::error::BevyError::new(
+            $crate::ecs::bevy_ecs::error::Severity::Panic,
+            $fmt,
+        )
     };
     ($fmt:literal, $($arg:tt)*) => {
-        $crate::error::BevyError::new($crate::error::Severity::Panic, $crate::__macro_exports::format!($fmt, $($arg)*))
+        $crate::ecs::bevy_ecs::error::BevyError::new(
+            $crate::ecs::bevy_ecs::error::Severity::Panic,
+            $crate::ecs::bevy_ecs::__macro_exports::format!($fmt, $($arg)*),
+        )
     };
     ($severity:expr, $fmt:literal) => {
-        $crate::error::BevyError::new($severity, $fmt)
+        $crate::ecs::bevy_ecs::error::BevyError::new($severity, $fmt)
     };
     ($severity:expr, $fmt:literal, $($arg:tt)*) => {
-        $crate::error::BevyError::new($severity, $crate::__macro_exports::format!($fmt, $($arg)*))
+        $crate::ecs::bevy_ecs::error::BevyError::new(
+            $severity,
+            $crate::ecs::bevy_ecs::__macro_exports::format!($fmt, $($arg)*),
+        )
     };
     ($severity:expr) => {
         compile_error!("missing error message")
@@ -663,7 +672,7 @@ macro_rules! bevy_error {
 ///
 /// # Example
 /// ```
-/// use bevy_ecs::{bail, error::{BevyError, Severity}};
+/// use falx_runtime::ecs::bevy_ecs::{bail, error::{BevyError, Severity}};
 ///
 /// fn do_some_stuff(val: i32) -> Result<(), BevyError> {
 ///     if val < 0 {
@@ -691,7 +700,7 @@ macro_rules! bail {
 ///
 /// # Example
 /// ```
-/// use bevy_ecs::{ensure, error::{BevyError, Severity}};
+/// use falx_runtime::ecs::bevy_ecs::{ensure, error::{BevyError, Severity}};
 ///
 /// fn validate_score(score: i32) -> Result<(), BevyError> {
 ///     ensure!(score >= 0, "score must not be negative: {}", score);
@@ -710,15 +719,15 @@ macro_rules! ensure {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::error::BevyError;
-    use crate::error::ContextExt;
+    use crate::ecs::bevy_ecs::error::BevyError;
+    use crate::ecs::bevy_ecs::error::ContextExt;
     use alloc::string::ToString;
 
     #[test]
     #[cfg(not(miri))] // miri backtraces are weird
     #[cfg(not(windows))] // the windows backtrace in this context is ... unhelpful and not worth testing
     fn filtered_backtrace_test() {
-        fn i_fail() -> crate::error::Result {
+        fn i_fail() -> crate::ecs::bevy_ecs::error::Result {
             let _: usize = "I am not a number".parse()?;
             Ok(())
         }
@@ -822,7 +831,7 @@ mod tests {
         }
         impl core::error::Error for Fun {}
 
-        let new_error = BevyError::new(crate::error::Severity::Debug, Fun(1));
+        let new_error = BevyError::new(crate::ecs::bevy_ecs::error::Severity::Debug, Fun(1));
 
         assert!(new_error.is::<Fun>());
         assert_eq!(new_error.downcast_ref::<Fun>(), Some(&Fun(1)));
@@ -833,9 +842,9 @@ mod tests {
     #[test]
     fn bevy_error_macro() {
         bevy_error!("One arg");
-        bevy_error!(crate::error::Severity::Debug, "With severity");
+        bevy_error!(crate::ecs::bevy_ecs::error::Severity::Debug, "With severity");
         bevy_error!(
-            crate::error::Severity::Debug,
+            crate::ecs::bevy_ecs::error::Severity::Debug,
             "With severity and args {}",
             4 / 3
         );
@@ -854,10 +863,10 @@ mod tests {
         }
 
         t(|| bail!("One arg"));
-        t(|| bail!(crate::error::Severity::Debug, "With severity"));
+        t(|| bail!(crate::ecs::bevy_ecs::error::Severity::Debug, "With severity"));
         t(|| {
             bail!(
-                crate::error::Severity::Debug,
+                crate::ecs::bevy_ecs::error::Severity::Debug,
                 "With severity and args {}",
                 2
             )
@@ -871,7 +880,7 @@ mod tests {
             ensure!(value != 0, "value must not be zero");
             ensure!(
                 value > 0,
-                crate::error::Severity::Warning,
+                crate::ecs::bevy_ecs::error::Severity::Warning,
                 "value must be positive: {}",
                 value
             );
@@ -881,11 +890,11 @@ mod tests {
         assert!(validate(1).is_ok());
 
         let zero = validate(0).unwrap_err();
-        assert_eq!(zero.severity(), crate::error::Severity::Panic);
+        assert_eq!(zero.severity(), crate::ecs::bevy_ecs::error::Severity::Panic);
         assert!(zero.to_string().starts_with("value must not be zero"));
 
         let negative = validate(-1).unwrap_err();
-        assert_eq!(negative.severity(), crate::error::Severity::Warning);
+        assert_eq!(negative.severity(), crate::ecs::bevy_ecs::error::Severity::Warning);
         assert!(negative
             .to_string()
             .starts_with("value must be positive: -1"));
@@ -901,7 +910,7 @@ mod tests {
             .starts_with("Didn't have anything!\n"));
 
         let err: Result<i32, BevyError> =
-            Err(BevyError::new(crate::error::Severity::Debug, "Oh no!"));
+            Err(BevyError::new(crate::ecs::bevy_ecs::error::Severity::Debug, "Oh no!"));
         let mut with_context = err.context("Failed");
 
         assert!(with_context

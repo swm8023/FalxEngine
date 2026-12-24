@@ -2,7 +2,7 @@ mod column;
 
 pub use column::Column;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{AtomicTick, CheckChangeTicks, ComponentTicks, MaybeLocation, Tick},
     component::{ComponentId, ComponentInfo, Components},
     entity::Entity,
@@ -10,8 +10,8 @@ use crate::{
     storage::{AbortOnPanic, ImmutableSparseSet, SparseSet},
 };
 use alloc::{boxed::Box, vec, vec::Vec};
-use bevy_platform::collections::HashMap;
-use bevy_ptr::{OwningPtr, Ptr};
+use crate::foundation::collections::HashMap;
+use crate::foundation::ptr::{OwningPtr, Ptr};
 use core::{
     cell::UnsafeCell,
     num::NonZeroUsize,
@@ -30,9 +30,9 @@ use nonmax::NonMaxU32;
 /// stored in the table are identical, but do not share the same sparse set
 /// components.
 ///
-/// [`World`]: crate::world::World
-/// [`Archetype`]: crate::archetype::Archetype
-/// [`Archetype::table_id`]: crate::archetype::Archetype::table_id
+/// [`World`]: crate::ecs::bevy_ecs::world::World
+/// [`Archetype`]: crate::ecs::bevy_ecs::archetype::Archetype
+/// [`Archetype::table_id`]: crate::ecs::bevy_ecs::archetype::Archetype::table_id
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableId(u32);
 
@@ -42,7 +42,7 @@ impl TableId {
     /// `index` *must* be retrieved from calling [`TableId::as_u32`] on a `TableId` you got
     /// from a table of a given [`World`] or the created ID may be invalid.
     ///
-    /// [`World`]: crate::world::World
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
     #[inline]
     pub const fn from_u32(index: u32) -> Self {
         Self(index)
@@ -53,7 +53,7 @@ impl TableId {
     /// `index` *must* be retrieved from calling [`TableId::as_usize`] on a `TableId` you got
     /// from a table of a given [`World`] or the created ID may be invalid.
     ///
-    /// [`World`]: crate::world::World
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
     ///
     /// # Panics
     ///
@@ -96,9 +96,9 @@ impl TableId {
 /// should *always* fetch the appropriate row from the entity's [`Archetype`] before
 /// fetching the entity's components.
 ///
-/// [`Archetype`]: crate::archetype::Archetype
-/// [`Archetype::entity_table_row`]: crate::archetype::Archetype::entity_table_row
-/// [`Archetype::table_id`]: crate::archetype::Archetype::table_id
+/// [`Archetype`]: crate::ecs::bevy_ecs::archetype::Archetype
+/// [`Archetype::entity_table_row`]: crate::ecs::bevy_ecs::archetype::Archetype::entity_table_row
+/// [`Archetype::table_id`]: crate::ecs::bevy_ecs::archetype::Archetype::table_id
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct TableRow(NonMaxU32);
@@ -194,8 +194,8 @@ impl TableBuilder {
 /// component type (via its [`ComponentId`]), then fetching the entity's row within that column.
 ///
 /// [structure-of-arrays]: https://en.wikipedia.org/wiki/AoS_and_SoA#Structure_of_arrays
-/// [`Component`]: crate::component::Component
-/// [`World`]: crate::world::World
+/// [`Component`]: crate::ecs::bevy_ecs::component::Component
+/// [`World`]: crate::ecs::bevy_ecs::world::World
 //
 // # Safety
 // The capacity of all columns is determined by that of the `entities` Vec. This means that
@@ -370,7 +370,7 @@ impl Table {
     ///
     /// Returns `None` if the corresponding component does not belong to the table.
     ///
-    /// [`Component`]: crate::component::Component
+    /// [`Component`]: crate::ecs::bevy_ecs::component::Component
     #[inline]
     pub fn get_column(&self, component_id: ComponentId) -> Option<&Column> {
         self.columns.get(component_id)
@@ -381,7 +381,7 @@ impl Table {
     ///
     /// Returns `None` if the corresponding component does not belong to the table.
     ///
-    /// [`Component`]: crate::component::Component
+    /// [`Component`]: crate::ecs::bevy_ecs::component::Component
     #[inline]
     pub(crate) fn get_column_mut(&mut self, component_id: ComponentId) -> Option<&mut Column> {
         self.columns.get_mut(component_id)
@@ -391,7 +391,7 @@ impl Table {
     ///
     /// Returns `true` if the column is present, `false` otherwise.
     ///
-    /// [`Component`]: crate::component::Component
+    /// [`Component`]: crate::ecs::bevy_ecs::component::Component
     #[inline]
     pub fn has_column(&self, component_id: ComponentId) -> bool {
         self.columns.contains(component_id)
@@ -605,7 +605,7 @@ impl Table {
 
 /// A collection of [`Table`] storages, indexed by [`TableId`]
 ///
-/// Can be accessed via [`Storages`](crate::storage::Storages)
+/// Can be accessed via [`Storages`](crate::ecs::bevy_ecs::storage::Storages)
 pub struct Tables {
     tables: Vec<Table>,
     table_ids: HashMap<Box<[ComponentId]>, TableId>,
@@ -855,13 +855,13 @@ impl Drop for Table {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         change_detection::{MaybeLocation, Tick},
         component::{Component, ComponentIds, Components, ComponentsRegistrator},
         entity::{Entity, EntityIndex},
-        ptr::OwningPtr,
         storage::{TableBuilder, TableId, TableRow, Tables},
     };
+    use crate::foundation::ptr::OwningPtr;
     use alloc::vec::Vec;
 
     #[derive(Component)]

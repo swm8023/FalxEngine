@@ -56,9 +56,9 @@ where
 
 /// Macro to define a new label trait.
 ///
-/// Each label trait has an associated [`Interner<dyn YourLabelTraitHere>`][crate::intern::Interner]
+/// Each label trait has an associated [`Interner<dyn YourLabelTraitHere>`][crate::ecs::bevy_ecs::intern::Interner]
 /// The trait has an `intern(&self)` method which uses that interner to
-/// produce [`Interned<dyn YourLabelTraitHere>`][crate::intern::Interned] values,
+/// produce [`Interned<dyn YourLabelTraitHere>`][crate::ecs::bevy_ecs::intern::Interned] values,
 /// and a `dyn_clone(&self)` method which must be implemented for the system to work.
 ///
 /// # Examples
@@ -66,7 +66,7 @@ where
 /// Minimal working example:
 ///
 /// ```
-/// # use bevy_ecs::define_label;
+/// # use falx_runtime::ecs::bevy_ecs::define_label;
 /// // Defines `trait MyNewLabelTrait` and `static MY_NEW_LABEL_TRAIT_INTERNER`.
 /// // You don’t need to use the interner for anything; just give it a unique name.
 /// define_label!(
@@ -92,7 +92,7 @@ where
 /// A label trait defined by this macro can also be given additional methods:
 ///
 /// ```
-/// # use bevy_ecs::define_label;
+/// # use falx_runtime::ecs::bevy_ecs::define_label;
 /// define_label!(
 ///     /// Documentation of another label trait
 ///     MyNewExtendedLabelTrait,
@@ -132,7 +132,7 @@ where
 /// `macro_rules!` macro:
 ///
 /// ```
-/// # use bevy_ecs::define_label;
+/// # use falx_runtime::ecs::bevy_ecs::define_label;
 /// define_label!(Team);
 ///
 /// macro_rules! define_team {
@@ -176,31 +176,37 @@ macro_rules! define_label {
     ) => {
 
         $(#[$label_attr])*
-        pub trait $label_trait_name: ::core::marker::Send + ::core::marker::Sync + ::core::fmt::Debug + $crate::label::DynEq + $crate::label::DynHash {
+        pub trait $label_trait_name:
+            ::core::marker::Send
+            + ::core::marker::Sync
+            + ::core::fmt::Debug
+            + $crate::ecs::bevy_ecs::label::DynEq
+            + $crate::ecs::bevy_ecs::label::DynHash
+        {
 
             $($trait_extra_methods)*
 
             /// Clones this `
             #[doc = ::core::stringify!($label_trait_name)]
             ///`.
-            fn dyn_clone(&self) -> $crate::label::Box<dyn $label_trait_name>;
+            fn dyn_clone(&self) -> $crate::ecs::bevy_ecs::label::Box<dyn $label_trait_name>;
 
             /// Returns an [`Interned`] value corresponding to `self`.
-            fn intern(&self) -> $crate::intern::Interned<dyn $label_trait_name>
+            fn intern(&self) -> $crate::ecs::bevy_ecs::intern::Interned<dyn $label_trait_name>
             where Self: ::core::marker::Sized {
-                static INTERNER: $crate::intern::Interner<dyn $label_trait_name> =
-                    $crate::intern::Interner::new();
+                static INTERNER: $crate::ecs::bevy_ecs::intern::Interner<dyn $label_trait_name> =
+                    $crate::ecs::bevy_ecs::intern::Interner::new();
 
                 INTERNER.intern(self)
             }
         }
 
         #[diagnostic::do_not_recommend]
-        impl $label_trait_name for $crate::intern::Interned<dyn $label_trait_name> {
+        impl $label_trait_name for $crate::ecs::bevy_ecs::intern::Interned<dyn $label_trait_name> {
 
             $($interned_extra_methods_impl)*
 
-            fn dyn_clone(&self) -> $crate::label::Box<dyn $label_trait_name> {
+            fn dyn_clone(&self) -> $crate::ecs::bevy_ecs::label::Box<dyn $label_trait_name> {
                 (**self).dyn_clone()
             }
 
@@ -223,9 +229,9 @@ macro_rules! define_label {
             }
         }
 
-        impl $crate::intern::Internable for dyn $label_trait_name {
+        impl $crate::ecs::bevy_ecs::intern::Internable for dyn $label_trait_name {
             fn leak(&self) -> &'static Self {
-                $crate::label::Box::leak(self.dyn_clone())
+                $crate::ecs::bevy_ecs::label::Box::leak(self.dyn_clone())
             }
 
             fn ref_eq(&self, other: &Self) -> bool {

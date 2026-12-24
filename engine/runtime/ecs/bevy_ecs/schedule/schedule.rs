@@ -11,11 +11,11 @@ use alloc::{
     vec::Vec,
 };
 use bevy_ecs_macros::Event;
-use bevy_platform::{
-    collections::{HashMap, HashSet},
+use crate::foundation::{
+    collections::{HashMap, HashSet, TypeIdHashMap},
     hash::FixedHasher,
+    utils::default,
 };
-use bevy_utils::{default, TypeIdHashMap};
 use core::{
     any::{Any, TypeId},
     fmt::{Debug, Write},
@@ -30,11 +30,11 @@ use thiserror::Error;
 #[cfg(feature = "trace")]
 use tracing::info_span;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::CheckChangeTicks,
     system::{System, SystemAccess},
 };
-use crate::{
+use crate::ecs::bevy_ecs::{
     component::{ComponentId, Components},
     prelude::Component,
     resource::Resource,
@@ -158,7 +158,7 @@ impl Schedules {
     }
 
     /// Iterates the change ticks of all systems in all stored schedules and clamps any older than
-    /// [`MAX_CHANGE_AGE`](crate::change_detection::MAX_CHANGE_AGE).
+    /// [`MAX_CHANGE_AGE`](crate::ecs::bevy_ecs::change_detection::MAX_CHANGE_AGE).
     /// This prevents overflow and thus prevents false positives.
     pub(crate) fn check_change_ticks(&mut self, check: CheckChangeTicks) {
         #[cfg(feature = "trace")]
@@ -283,7 +283,7 @@ impl Schedules {
 }
 
 /// Marker stored in a [`Chain`]'s options by
-/// [`chain_weak`](crate::schedule::IntoScheduleConfigs::chain_weak) to tag its edges as weak,
+/// [`chain_weak`](crate::ecs::bevy_ecs::schedule::IntoScheduleConfigs::chain_weak) to tag its edges as weak,
 /// meaning the ordering is only kept between systems that actually conflict (access the same data in a way that is incompatible with the borrow checker). See `chain_weak`
 /// for the semantics.
 pub(crate) struct Weak;
@@ -332,7 +332,7 @@ impl Chain {
 /// Here is an example of a `Schedule` running a "Hello world" system:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// fn hello_world() { println!("Hello world!") }
 ///
 /// fn main() {
@@ -347,7 +347,7 @@ impl Chain {
 /// A schedule can also run several systems in an ordered way:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// fn system_one() { println!("System 1 works!") }
 /// fn system_two() { println!("System 2 works!") }
 /// fn system_three() { println!("System 3 works!") }
@@ -368,8 +368,8 @@ impl Chain {
 /// Schedules are often inserted into a [`World`] and identified by their [`ScheduleLabel`] only:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// use bevy_ecs::schedule::ScheduleLabel;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::schedule::ScheduleLabel;
 ///
 /// // Declare a new schedule label.
 /// #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash, Default)]
@@ -456,8 +456,8 @@ impl Schedule {
     ///
     /// ## Example
     /// ```
-    /// # use bevy_ecs::prelude::*;
-    /// # use bevy_ecs::schedule::ScheduleCleanupPolicy;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::schedule::ScheduleCleanupPolicy;
     /// #
     /// # fn my_system() {}
     /// #
@@ -673,7 +673,7 @@ impl Schedule {
     }
 
     /// Iterates the change ticks of all systems in the schedule and clamps any older than
-    /// [`MAX_CHANGE_AGE`](crate::change_detection::MAX_CHANGE_AGE).
+    /// [`MAX_CHANGE_AGE`](crate::ecs::bevy_ecs::change_detection::MAX_CHANGE_AGE).
     /// This prevents overflow and thus prevents false positives.
     pub fn check_change_ticks(&mut self, check: CheckChangeTicks) {
         for system in &mut self.executable.systems {
@@ -695,7 +695,7 @@ impl Schedule {
         }
     }
 
-    /// Directly applies any accumulated [`Deferred`](crate::system::Deferred) system parameters (like [`Commands`](crate::prelude::Commands)) to the `world`.
+    /// Directly applies any accumulated [`Deferred`](crate::ecs::bevy_ecs::system::Deferred) system parameters (like [`Commands`](crate::ecs::bevy_ecs::prelude::Commands)) to the `world`.
     ///
     /// Like always, deferred system parameters are applied in the "topological sort order" of the schedule graph.
     /// As a result, buffers from one system are only guaranteed to be applied before those of other systems
@@ -1220,7 +1220,7 @@ impl ScheduleGraph {
     }
 
     /// Initializes any newly-added systems and conditions by calling
-    /// [`System::initialize`](crate::system::System).
+    /// [`System::initialize`](crate::ecs::bevy_ecs::system::System).
     pub fn initialize(&mut self, world: &mut World) {
         self.systems.initialize(world);
         self.system_sets.initialize(world);
@@ -1862,8 +1862,8 @@ pub struct ScheduleBuildSettings {
     /// Defaults to [`LogLevel::Warn`].
     pub hierarchy_detection: LogLevel,
     /// Auto insert [`ApplyDeferred`] systems into the schedule,
-    /// when there are [`Deferred`](crate::prelude::Deferred)
-    /// in one system and there are ordering dependencies on that system. [`Commands`](crate::system::Commands) is one
+    /// when there are [`Deferred`](crate::ecs::bevy_ecs::prelude::Deferred)
+    /// in one system and there are ordering dependencies on that system. [`Commands`](crate::ecs::bevy_ecs::system::Commands) is one
     /// such deferred buffer.
     ///
     /// You may want to disable this if you only want to sync deferred params at the end of the schedule,
@@ -1959,7 +1959,7 @@ mod tests {
 
     use bevy_ecs_macros::ScheduleLabel;
 
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         error::{ignore, panic, FallbackErrorHandler, Result},
         prelude::{ApplyDeferred, IntoSystemSet, Res, Resource},
         schedule::{
@@ -2953,8 +2953,8 @@ mod tests {
             type EdgeOptions = ();
             fn add_dependency(
                 &mut self,
-                _from: crate::schedule::NodeId,
-                _to: crate::schedule::NodeId,
+                _from: crate::ecs::bevy_ecs::schedule::NodeId,
+                _to: crate::ecs::bevy_ecs::schedule::NodeId,
                 _options: Option<&Self::EdgeOptions>,
             ) {
             }
@@ -2963,18 +2963,18 @@ mod tests {
                 _world: &mut World,
                 _graph: &mut super::ScheduleGraph,
                 _dependency_flattened: FlattenedDependencies<'_>,
-            ) -> core::result::Result<(), crate::schedule::ScheduleBuildError> {
+            ) -> core::result::Result<(), crate::ecs::bevy_ecs::schedule::ScheduleBuildError> {
                 Ok(())
             }
             fn collapse_set(
                 &mut self,
-                _set: crate::schedule::SystemSetKey,
+                _set: crate::ecs::bevy_ecs::schedule::SystemSetKey,
                 _systems: &indexmap::IndexSet<
-                    crate::schedule::SystemKey,
-                    bevy_platform::hash::FixedHasher,
+                    crate::ecs::bevy_ecs::schedule::SystemKey,
+                    crate::foundation::hash::FixedHasher,
                 >,
-                _dependency_flattening: &crate::schedule::graph::DiGraph<crate::schedule::NodeId>,
-            ) -> impl Iterator<Item = (crate::schedule::NodeId, crate::schedule::NodeId)>
+                _dependency_flattening: &crate::ecs::bevy_ecs::schedule::graph::DiGraph<crate::ecs::bevy_ecs::schedule::NodeId>,
+            ) -> impl Iterator<Item = (crate::ecs::bevy_ecs::schedule::NodeId, crate::ecs::bevy_ecs::schedule::NodeId)>
             {
                 core::iter::empty()
             }
@@ -3081,7 +3081,7 @@ mod tests {
 
         // For future: if somehow these seeds become invalid, you can find new ones using:
         //
-        // let mut unique = bevy_platform::collections::HashMap::new();
+        // let mut unique = falx_runtime::foundation::collections::HashMap::new();
         // for i in 100_000_000..100_001_000 {
         //     let order = run_schedule_with_shuffler(Some(make_shuffler(i)));
         //     if !unique.contains_key(&order) {

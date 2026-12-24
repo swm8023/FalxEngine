@@ -1,8 +1,8 @@
-//! Resources are unique, singleton-like data types that can be accessed from systems and stored in the [`World`](crate::world::World).
+//! Resources are unique, singleton-like data types that can be accessed from systems and stored in the [`World`](crate::ecs::bevy_ecs::world::World).
 
 use log::warn;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     component::{Component, ComponentId},
     entity::Entity,
     lifecycle::HookContext,
@@ -10,10 +10,10 @@ use crate::{
     world::DeferredWorld,
 };
 #[cfg(feature = "bevy_reflect")]
-use {crate::reflect::ReflectComponent, bevy_reflect::Reflect};
+use {crate::ecs::bevy_ecs::reflect::ReflectComponent, bevy_reflect::Reflect};
 // The derive macro for the `Resource` trait
 pub use bevy_ecs_macros::Resource;
-use bevy_platform::cell::SyncUnsafeCell;
+use crate::platform::base::cell::SyncUnsafeCell;
 
 /// A type that can be inserted into a [`World`] as a singleton.
 ///
@@ -26,7 +26,7 @@ use bevy_platform::cell::SyncUnsafeCell;
 /// ```
 /// # let mut world = World::default();
 /// # let mut schedule = Schedule::default();
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(Resource)]
 /// struct MyResource { value: u32 }
 ///
@@ -54,7 +54,7 @@ use bevy_platform::cell::SyncUnsafeCell;
 /// This will fail to compile since `RefCell` is `!Sync`.
 /// ```compile_fail
 /// # use std::cell::RefCell;
-/// # use bevy_ecs::resource::Resource;
+/// # use falx_runtime::ecs::bevy_ecs::resource::Resource;
 ///
 /// #[derive(Resource)]
 /// struct NotSync {
@@ -65,8 +65,8 @@ use bevy_platform::cell::SyncUnsafeCell;
 /// This will compile since the `RefCell` is wrapped with `SyncCell`.
 /// ```
 /// # use std::cell::RefCell;
-/// # use bevy_ecs::resource::Resource;
-/// use bevy_platform::cell::SyncCell;
+/// # use falx_runtime::ecs::bevy_ecs::resource::Resource;
+/// use falx_runtime::platform::base::cell::SyncCell;
 ///
 /// #[derive(Resource)]
 /// struct ActuallySync {
@@ -75,10 +75,10 @@ use bevy_platform::cell::SyncUnsafeCell;
 /// ```
 ///
 /// [`Exclusive`]: https://doc.rust-lang.org/nightly/std/sync/struct.Exclusive.html
-/// [`World`]: crate::world::World
-/// [`Res`]: crate::system::Res
-/// [`ResMut`]: crate::system::ResMut
-/// [`SyncCell`]: bevy_platform::cell::SyncCell
+/// [`World`]: crate::ecs::bevy_ecs::world::World
+/// [`Res`]: crate::ecs::bevy_ecs::system::Res
+/// [`ResMut`]: crate::ecs::bevy_ecs::system::ResMut
+/// [`SyncCell`]: falx_runtime::platform::base::cell::SyncCell
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a `Resource`",
     label = "invalid `Resource`",
@@ -210,26 +210,26 @@ impl IsResource {
     }
 }
 
-pub use crate::component::IS_RESOURCE;
+pub use crate::ecs::bevy_ecs::component::IS_RESOURCE;
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         change_detection::MaybeLocation,
         component::Components,
         entity::Entity,
         lifecycle::HookContext,
         prelude::{EntityRef, Query, SystemParamBuilder},
-        ptr::OwningPtr,
         resource::{IsResource, Resource, ResourceEntities},
         system::{ParamBuilder, QueryParamBuilder, RunSystemOnce},
         world::{DeferredWorld, FilteredEntityRef, World},
     };
+    use crate::foundation::ptr::OwningPtr;
     use alloc::vec::Vec;
     use bevy_ecs_macros::Component;
-    use bevy_platform::prelude::String;
+    use crate::platform::base::prelude::String;
 
     #[test]
     fn unique_resource_entities() {

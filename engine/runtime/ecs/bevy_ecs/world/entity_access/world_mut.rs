@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::Archetype,
     bundle::{
         Bundle, BundleFromComponents, BundleInserter, BundleRemover, DynamicBundle, InsertMode,
@@ -26,7 +26,7 @@ use crate::{
 };
 
 use alloc::vec::Vec;
-use bevy_ptr::{move_as_ptr, MovingPtr, OwningPtr};
+use crate::foundation::ptr::{move_as_ptr, MovingPtr, OwningPtr};
 use core::{any::TypeId, marker::PhantomData, mem::MaybeUninit};
 
 /// A mutable reference to a particular [`Entity`], and the entire world.
@@ -122,7 +122,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Safety
     ///
     ///  The `location` must be sourced from `world`'s `Entities` and must exactly match the location for `entity`.
-    ///  If the `entity` is not spawned for any reason (See [`EntityNotSpawnedError`](crate::entity::EntityNotSpawnedError)), the location should be `None`.
+    ///  If the `entity` is not spawned for any reason (See [`EntityNotSpawnedError`](crate::ecs::bevy_ecs::entity::EntityNotSpawnedError)), the location should be `None`.
     ///
     ///  The above is trivially satisfied if `location` was sourced from `world.entities().get_spawned(entity).ok()`.
     #[inline]
@@ -322,7 +322,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Component)]
     /// struct X(usize);
@@ -356,13 +356,13 @@ impl<'w> EntityWorldMut<'w> {
     }
 
     /// Returns components for the current entity that match the query `Q`.
-    /// In the case of conflicting [`QueryData`](crate::query::QueryData), unregistered components, or missing components,
+    /// In the case of conflicting [`QueryData`](crate::ecs::bevy_ecs::query::QueryData), unregistered components, or missing components,
     /// this will return a [`QueryAccessError`]
     ///
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Component)]
     /// struct X(usize);
@@ -376,7 +376,7 @@ impl<'w> EntityWorldMut<'w> {
     /// let (mut x, mut y) = entity.get_components_mut::<(&mut X, &mut Y)>().unwrap();
     /// ```
     ///
-    /// Note that this does an O(n^2) check that the [`QueryData`](crate::query::QueryData) does not conflict. If performance is a
+    /// Note that this does an O(n^2) check that the [`QueryData`](crate::ecs::bevy_ecs::query::QueryData) does not conflict. If performance is a
     /// consideration you should use [`Self::get_components_mut_unchecked`] instead.
     pub fn get_components_mut<Q: ReleaseStateQueryData + SingleEntityQueryData>(
         &mut self,
@@ -390,7 +390,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Component)]
     /// struct X(usize);
@@ -440,7 +440,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Component)]
     /// struct X(usize);
@@ -456,7 +456,7 @@ impl<'w> EntityWorldMut<'w> {
     /// ```
     ///
     /// ```should_panic
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct X(usize);
@@ -538,7 +538,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Component, PartialEq, Eq, Debug)]
     /// #[component(immutable)]
@@ -1013,7 +1013,7 @@ impl<'w> EntityWorldMut<'w> {
     }
 
     /// Adds a [`Bundle`] of components to the entity.
-    /// [`Relationship`](crate::relationship::Relationship) components in the bundle will follow the configuration
+    /// [`Relationship`](crate::ecs::bevy_ecs::relationship::Relationship) components in the bundle will follow the configuration
     /// in `relationship_hook_mode`.
     ///
     /// This will overwrite any previous value(s) of the same component type.
@@ -1329,7 +1329,7 @@ impl<'w> EntityWorldMut<'w> {
 
     /// Removes any components in the [`Bundle`] from the entity.
     ///
-    /// See [`EntityCommands::remove`](crate::system::EntityCommands::remove) for more details.
+    /// See [`EntityCommands::remove`](crate::ecs::bevy_ecs::system::EntityCommands::remove) for more details.
     ///
     /// # Panics
     ///
@@ -1420,7 +1420,7 @@ impl<'w> EntityWorldMut<'w> {
 
     /// Removes any components except those in the [`Bundle`] (and its Required Components) from the entity.
     ///
-    /// See [`EntityCommands::retain`](crate::system::EntityCommands::retain) for more details.
+    /// See [`EntityCommands::retain`](crate::ecs::bevy_ecs::system::EntityCommands::retain) for more details.
     ///
     /// # Panics
     ///
@@ -1684,19 +1684,19 @@ impl<'w> EntityWorldMut<'w> {
     /// Creates a new [`TemplateContext`] for this entity and passes it into the given `func`.
     pub fn template_context<T>(
         &mut self,
-        func: impl FnOnce(&mut TemplateContext) -> crate::error::Result<T>,
-    ) -> crate::error::Result<T> {
+        func: impl FnOnce(&mut TemplateContext) -> crate::ecs::bevy_ecs::error::Result<T>,
+    ) -> crate::ecs::bevy_ecs::error::Result<T> {
         let mut scene_entities = SceneEntityReferences::default();
         let mut context = TemplateContext::new(self, &mut scene_entities);
         func(&mut context)
     }
 
     /// Builds the given template using a [`TemplateContext`] generated for this entity.
-    pub fn build_template<T: Template>(&mut self, template: &T) -> crate::error::Result<T::Output> {
+    pub fn build_template<T: Template>(&mut self, template: &T) -> crate::ecs::bevy_ecs::error::Result<T::Output> {
         self.template_context(|context| template.build_template(context))
     }
 
-    /// This despawns this entity if it is currently spawned, storing the new [`EntityGeneration`](crate::entity::EntityGeneration) in [`Self::entity`] but not freeing it.
+    /// This despawns this entity if it is currently spawned, storing the new [`EntityGeneration`](crate::ecs::bevy_ecs::entity::EntityGeneration) in [`Self::entity`] but not freeing it.
     pub(crate) fn despawn_no_free_with_caller(&mut self, caller: MaybeLocation) {
         self.despawn_no_free_no_flush_with_caller(caller);
         self.world.flush();
@@ -1874,7 +1874,7 @@ impl<'w> EntityWorldMut<'w> {
     ///
     /// # Note
     ///
-    /// This will also despawn any [`Children`](crate::hierarchy::Children) entities, and any other [`RelationshipTarget`](crate::relationship::RelationshipTarget) that is configured
+    /// This will also despawn any [`Children`](crate::ecs::bevy_ecs::hierarchy::Children) entities, and any other [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget) that is configured
     /// to despawn descendants. This results in "recursive despawn" behavior.
     #[track_caller]
     pub fn despawn(self) {
@@ -1929,7 +1929,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Resource, Default, Clone, Copy)]
     /// struct R(u32);
     ///
@@ -2008,7 +2008,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component, Default, Clone, Copy, Debug, PartialEq)]
     /// struct Comp(u32);
     ///
@@ -2040,7 +2040,7 @@ impl<'w> EntityWorldMut<'w> {
         }
     }
 
-    /// Creates an [`Observer`](crate::observer::Observer) watching for an [`EntityEvent`] of type `E` whose [`EntityEvent::event_target`]
+    /// Creates an [`Observer`](crate::ecs::bevy_ecs::observer::Observer) watching for an [`EntityEvent`] of type `E` whose [`EntityEvent::event_target`]
     /// targets this entity.
     ///
     /// # Panics
@@ -2077,7 +2077,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Component, Clone, PartialEq, Debug)]
     /// # struct ComponentA;
     /// # #[derive(Component, Clone, PartialEq, Debug)]
@@ -2125,7 +2125,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Component, Clone, PartialEq, Debug)]
     /// # struct ComponentA;
     /// # #[derive(Component, Clone, PartialEq, Debug)]
@@ -2189,7 +2189,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # let mut world = World::new();
     /// # let entity = world.spawn((ComponentA, ComponentB)).id();
     /// # #[derive(Component, Clone, PartialEq, Debug)]
@@ -2235,7 +2235,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # let mut world = World::new();
     /// # let entity = world.spawn((ComponentA, ComponentB)).id();
     /// # #[derive(Component, Clone, PartialEq, Debug)]
@@ -2355,7 +2355,7 @@ impl<'w> EntityWorldMut<'w> {
     /// Passes the current entity into the given function, and triggers the [`EntityEvent`] returned by that function.
     /// See [`EntityCommands::trigger`] for usage examples
     ///
-    /// [`EntityCommands::trigger`]: crate::system::EntityCommands::trigger
+    /// [`EntityCommands::trigger`]: crate::ecs::bevy_ecs::system::EntityCommands::trigger
     #[track_caller]
     pub fn trigger<'t, E: EntityEvent<Trigger<'t>: Default>>(
         &mut self,
@@ -2435,7 +2435,7 @@ impl<'a> From<&'a mut EntityWorldMut<'_>> for FilteredEntityMut<'a, 'static> {
 /// # Safety
 ///
 /// - [`OwningPtr`] and [`StorageType`] iterators must correspond to the
-///   [`BundleInfo`](crate::bundle::BundleInfo) used to construct [`BundleInserter`]
+///   [`BundleInfo`](crate::ecs::bevy_ecs::bundle::BundleInfo) used to construct [`BundleInserter`]
 /// - [`Entity`] must correspond to [`EntityLocation`]
 unsafe fn insert_dynamic_bundle<
     'a,

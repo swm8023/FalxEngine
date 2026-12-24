@@ -17,14 +17,14 @@ pub use world_mut::*;
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use alloc::{vec, vec::Vec};
-    use bevy_ptr::{OwningPtr, Ptr};
+    use crate::foundation::ptr::{OwningPtr, Ptr};
     use core::panic::AssertUnwindSafe;
     use std::sync::OnceLock;
 
-    use crate::change_detection::Tick;
-    use crate::lifecycle::HookContext;
-    use crate::query::QueryAccessError;
-    use crate::{
+    use crate::ecs::bevy_ecs::change_detection::Tick;
+    use crate::ecs::bevy_ecs::lifecycle::HookContext;
+    use crate::ecs::bevy_ecs::query::QueryAccessError;
+    use crate::ecs::bevy_ecs::{
         change_detection::{MaybeLocation, MutUntyped},
         component::ComponentId,
         prelude::*,

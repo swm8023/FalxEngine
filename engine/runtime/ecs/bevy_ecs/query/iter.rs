@@ -1,5 +1,5 @@
 use super::{QueryData, QueryFilter, ReadOnlyQueryData};
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::{Archetype, ArchetypeEntity, Archetypes},
     bundle::Bundle,
     change_detection::Tick,
@@ -24,10 +24,10 @@ use core::{
 };
 use nonmax::NonMaxU32;
 
-/// An [`Iterator`] over query results of a [`Query`](crate::system::Query).
+/// An [`Iterator`] over query results of a [`Query`](crate::ecs::bevy_ecs::system::Query).
 ///
-/// This struct is created by the [`Query::iter`](crate::system::Query::iter) and
-/// [`Query::iter_mut`](crate::system::Query::iter_mut) methods.
+/// This struct is created by the [`Query::iter`](crate::ecs::bevy_ecs::system::Query::iter) and
+/// [`Query::iter_mut`](crate::ecs::bevy_ecs::system::Query::iter_mut) methods.
 pub struct QueryIter<'w, 's, D: QueryData, F: QueryFilter> {
     world: UnsafeWorldCell<'w>,
     tables: &'w Tables,
@@ -68,7 +68,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct ComponentA;
@@ -105,7 +105,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct ComponentA;
@@ -144,7 +144,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Component)]
     /// # struct C;
     /// fn system(mut query: Query<&mut C>) {
@@ -153,7 +153,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     ///         //
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
     /// ```
     pub fn fetch_next(&mut self) -> Option<D::Item<'_, 's>> {
         // SAFETY:
@@ -456,7 +456,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     ///
     /// This uses [`slice::sort`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -470,10 +470,10 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     /// then it is not sound to yield multiple items concurrently
     /// and the resulting [`QuerySortedIter`] will not implement [`Iterator`].
     /// To iterate over the items in that case,
-    /// use the [`QuerySortedIter::fetch_next()`](crate::query::QuerySortedIter::fetch_next) method,
+    /// use the [`QuerySortedIter::fetch_next()`](crate::ecs::bevy_ecs::query::QuerySortedIter::fetch_next) method,
     /// which ensures only one item is alive at a time.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// # Panics
     ///
@@ -481,7 +481,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     ///
     /// # Examples
     /// ```rust
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # use std::{ops::{Deref, DerefMut}, iter::Sum};
     /// #
     /// # #[derive(Component)]
@@ -594,7 +594,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     ///
     /// This uses [`slice::sort_unstable`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes]..
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -608,10 +608,10 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     /// then it is not sound to yield multiple items concurrently
     /// and the resulting [`QuerySortedIter`] will not implement [`Iterator`].
     /// To iterate over the items in that case,
-    /// use the [`QuerySortedIter::fetch_next()`](crate::query::QuerySortedIter::fetch_next) method,
+    /// use the [`QuerySortedIter::fetch_next()`](crate::ecs::bevy_ecs::query::QuerySortedIter::fetch_next) method,
     /// which ensures only one item is alive at a time.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// # Panics
     ///
@@ -619,7 +619,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # let mut world = World::new();
     /// #
@@ -662,7 +662,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     ///
     /// This uses [`slice::sort_by`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -676,10 +676,10 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     /// then it is not sound to yield multiple items concurrently
     /// and the resulting [`QuerySortedIter`] will not implement [`Iterator`].
     /// To iterate over the items in that case,
-    /// use the [`QuerySortedIter::fetch_next()`](crate::query::QuerySortedIter::fetch_next) method,
+    /// use the [`QuerySortedIter::fetch_next()`](crate::ecs::bevy_ecs::query::QuerySortedIter::fetch_next) method,
     /// which ensures only one item is alive at a time.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// # Panics
     ///
@@ -687,7 +687,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # use std::ops::Deref;
     /// #
     /// # impl Deref for PartValue {
@@ -737,7 +737,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     ///
     /// This uses [`slice::sort_unstable_by`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -751,10 +751,10 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     /// then it is not sound to yield multiple items concurrently
     /// and the resulting [`QuerySortedIter`] will not implement [`Iterator`].
     /// To iterate over the items in that case,
-    /// use the [`QuerySortedIter::fetch_next()`](crate::query::QuerySortedIter::fetch_next) method,
+    /// use the [`QuerySortedIter::fetch_next()`](crate::ecs::bevy_ecs::query::QuerySortedIter::fetch_next) method,
     /// which ensures only one item is alive at a time.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// # Panics
     ///
@@ -780,7 +780,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     ///
     /// This uses [`slice::sort_by_key`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -794,10 +794,10 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     /// then it is not sound to yield multiple items concurrently
     /// and the resulting [`QuerySortedIter`] will not implement [`Iterator`].
     /// To iterate over the items in that case,
-    /// use the [`QuerySortedIter::fetch_next()`](crate::query::QuerySortedIter::fetch_next) method,
+    /// use the [`QuerySortedIter::fetch_next()`](crate::ecs::bevy_ecs::query::QuerySortedIter::fetch_next) method,
     /// which ensures only one item is alive at a time.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// # Panics
     ///
@@ -805,7 +805,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # use std::ops::Deref;
     /// #
     /// # #[derive(Component)]
@@ -884,7 +884,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     ///
     /// This uses [`slice::sort_unstable_by_key`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -898,10 +898,10 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     /// then it is not sound to yield multiple items concurrently
     /// and the resulting [`QuerySortedIter`] will not implement [`Iterator`].
     /// To iterate over the items in that case,
-    /// use the [`QuerySortedIter::fetch_next()`](crate::query::QuerySortedIter::fetch_next) method,
+    /// use the [`QuerySortedIter::fetch_next()`](crate::ecs::bevy_ecs::query::QuerySortedIter::fetch_next) method,
     /// which ensures only one item is alive at a time.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// # Panics
     ///
@@ -930,7 +930,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     ///
     /// This uses [`slice::sort_by_cached_key`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -944,10 +944,10 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     /// then it is not sound to yield multiple items concurrently
     /// and the resulting [`QuerySortedIter`] will not implement [`Iterator`].
     /// To iterate over the items in that case,
-    /// use the [`QuerySortedIter::fetch_next()`](crate::query::QuerySortedIter::fetch_next) method,
+    /// use the [`QuerySortedIter::fetch_next()`](crate::ecs::bevy_ecs::query::QuerySortedIter::fetch_next) method,
     /// which ensures only one item is alive at a time.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// # Panics
     ///
@@ -971,7 +971,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     /// Shared implementation for the various `sort` methods.
     /// This uses the lens to collect the items for sorting, but delegates the actual sorting to the provided closure.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -985,10 +985,10 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     /// then it is not sound to yield multiple items concurrently
     /// and the resulting [`QuerySortedIter`] will not implement [`Iterator`].
     /// To iterate over the items in that case,
-    /// use the [`QuerySortedIter::fetch_next()`](crate::query::QuerySortedIter::fetch_next) method,
+    /// use the [`QuerySortedIter::fetch_next()`](crate::ecs::bevy_ecs::query::QuerySortedIter::fetch_next) method,
     /// which ensures only one item is alive at a time.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// # Panics
     ///
@@ -1223,7 +1223,7 @@ impl<'w, 's, D: ContiguousQueryData, F: ArchetypeFilter> FusedIterator
 {
 }
 
-/// An [`Iterator`] over sorted query results of a [`Query`](crate::system::Query).
+/// An [`Iterator`] over sorted query results of a [`Query`](crate::ecs::bevy_ecs::system::Query).
 ///
 /// This struct is created by the [`QueryIter::sort`], [`QueryIter::sort_unstable`],
 /// [`QueryIter::sort_by`], [`QueryIter::sort_unstable_by`], [`QueryIter::sort_by_key`],
@@ -1283,7 +1283,7 @@ where
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Component, Ord, PartialOrd, Eq, PartialEq)]
     /// # struct C;
     /// fn system(mut query: Query<&mut C>) {
@@ -1292,7 +1292,7 @@ where
     ///         //
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
     /// ```
     pub fn fetch_next(&mut self) -> Option<D::Item<'_, 's>> {
         while let Some(entity) = self.entity_iter.next() {
@@ -1462,7 +1462,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item = Entity>> Debug
 /// Items are returned in the order of the provided iterator.
 /// In case of a nonexisting entity or mismatched component, a [`QueryEntityError`] is generated instead.
 ///
-/// This struct is created by the [`Query::iter_many`](crate::system::Query::iter_many) and [`Query::iter_many_mut`](crate::system::Query::iter_many_mut) methods.
+/// This struct is created by the [`Query::iter_many`](crate::ecs::bevy_ecs::system::Query::iter_many) and [`Query::iter_many_mut`](crate::ecs::bevy_ecs::system::Query::iter_many_mut) methods.
 pub struct QueryManyIter<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
 {
     world: UnsafeWorldCell<'w>,
@@ -1627,7 +1627,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// This uses [`slice::sort`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -1637,14 +1637,14 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// The sort is not cached across system runs.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// Unlike the sort methods on [`QueryIter`], this does NOT panic if `next`/`fetch_next` has been
     /// called on [`QueryManyIter`] before.
     ///
     /// # Examples
     /// ```rust
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # use std::{ops::{Deref, DerefMut}, iter::Sum};
     /// #
     /// # #[derive(Component)]
@@ -1745,7 +1745,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// This uses [`slice::sort_unstable`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes]..
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -1755,14 +1755,14 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// The sort is not cached across system runs.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// Unlike the sort methods on [`QueryIter`], this does NOT panic if `next`/`fetch_next` has been
     /// called on [`QueryManyIter`] before.
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # let mut world = World::new();
     /// #
@@ -1810,7 +1810,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// This uses [`slice::sort_by`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -1820,14 +1820,14 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// The sort is not cached across system runs.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// Unlike the sort methods on [`QueryIter`], this does NOT panic if `next`/`fetch_next` has been
     /// called on [`QueryManyIter`] before.
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # use std::ops::Deref;
     /// #
     /// # impl Deref for PartValue {
@@ -1888,7 +1888,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// This uses [`slice::sort_unstable_by`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -1898,7 +1898,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// The sort is not cached across system runs.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// Unlike the sort methods on [`QueryIter`], this does NOT panic if `next`/`fetch_next` has been
     /// called on [`QueryManyIter`] before.
@@ -1931,7 +1931,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// This uses [`slice::sort_by_key`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -1941,14 +1941,14 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// The sort is not cached across system runs.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// Unlike the sort methods on [`QueryIter`], this does NOT panic if `next`/`fetch_next` has been
     /// called on [`QueryManyIter`] before.
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # use std::ops::Deref;
     /// #
     /// # #[derive(Component)]
@@ -2036,7 +2036,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// This uses [`slice::sort_unstable_by_key`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -2046,7 +2046,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// The sort is not cached across system runs.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// Unlike the sort methods on [`QueryIter`], this does NOT panic if `next`/`fetch_next` has been
     /// called on [`QueryManyIter`] before.
@@ -2077,7 +2077,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// This uses [`slice::sort_by_cached_key`] internally.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -2087,7 +2087,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// The sort is not cached across system runs.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// Unlike the sort methods on [`QueryIter`], this does NOT panic if `next`/`fetch_next` has been
     /// called on [`QueryManyIter`] before.
@@ -2115,7 +2115,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     /// Shared implementation for the various `sort` methods.
     /// This uses the lens to collect the items for sorting, but delegates the actual sorting to the provided closure.
     ///
-    /// Defining the lens works like [`transmute_lens`](crate::system::Query::transmute_lens).
+    /// Defining the lens works like [`transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens).
     /// This includes the allowed parameter type changes listed under [allowed transmutes].
     /// However, the lens uses the filter of the original query when present.
     ///
@@ -2125,7 +2125,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter, I: Iterator<Item: EntityEquivalent>>
     ///
     /// The sort is not cached across system runs.
     ///
-    /// [allowed transmutes]: crate::system::Query#allowed-transmutes
+    /// [allowed transmutes]: crate::ecs::bevy_ecs::system::Query#allowed-transmutes
     ///
     /// Unlike the sort methods on [`QueryIter`], this does NOT panic if `next`/`fetch_next` has been
     /// called on [`QueryManyIter`] before.
@@ -2460,9 +2460,9 @@ impl<I> Debug for QueryManyMatchedIter<I> {
 /// This struct is created by the [`iter_many_unique`] and [`iter_many_unique_mut`] methods on [`Query`].
 ///
 /// [`fetch_next`]: QueryManyIter::fetch_next
-/// [`iter_many_unique`]: crate::system::Query::iter_many
-/// [`iter_many_unique_mut`]: crate::system::Query::iter_many_mut
-/// [`Query`]: crate::system::Query
+/// [`iter_many_unique`]: crate::ecs::bevy_ecs::system::Query::iter_many
+/// [`iter_many_unique_mut`]: crate::ecs::bevy_ecs::system::Query::iter_many_mut
+/// [`Query`]: crate::ecs::bevy_ecs::system::Query
 pub struct QueryManyUniqueIter<'w, 's, D: IterQueryData, F: QueryFilter, I: EntitySetIterator>(
     QueryManyIter<'w, 's, D, F, I>,
 );
@@ -2777,7 +2777,7 @@ impl<
 /// The following example shows how to traverse the iterator when the query items are read-only.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # #[derive(Component)]
 /// # struct ComponentA;
 /// #
@@ -2791,7 +2791,7 @@ impl<
 /// The following example shows how `fetch_next` should be called with a `while let` loop to traverse the iterator when the query items are mutable.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # #[derive(Component)]
 /// # struct ComponentA;
 /// #
@@ -2805,10 +2805,10 @@ impl<
 ///
 /// [`fetch_next`]: Self::fetch_next
 /// [learn more]: Self#impl-Iterator
-/// [performance section]: crate::system::Query#performance
-/// [`Query`]: crate::system::Query
-/// [`Query::iter_combinations`]: crate::system::Query::iter_combinations
-/// [`Query::iter_combinations_mut`]: crate::system::Query::iter_combinations_mut
+/// [performance section]: crate::ecs::bevy_ecs::system::Query#performance
+/// [`Query`]: crate::ecs::bevy_ecs::system::Query
+/// [`Query::iter_combinations`]: crate::ecs::bevy_ecs::system::Query::iter_combinations
+/// [`Query::iter_combinations_mut`]: crate::ecs::bevy_ecs::system::Query::iter_combinations_mut
 pub struct QueryCombinationIter<'w, 's, D: IterQueryData, F: QueryFilter, const K: usize> {
     tables: &'w Tables,
     archetypes: &'w Archetypes,
@@ -3298,9 +3298,9 @@ mod tests {
     use alloc::vec::Vec;
     use std::println;
 
-    use crate::component::Component;
-    use crate::entity::Entity;
-    use crate::prelude::{With, World};
+    use crate::ecs::bevy_ecs::component::Component;
+    use crate::ecs::bevy_ecs::entity::Entity;
+    use crate::ecs::bevy_ecs::prelude::{With, World};
 
     #[derive(Component, Debug, PartialEq, PartialOrd, Clone, Copy)]
     struct A(f32);

@@ -5,7 +5,7 @@ pub mod entity_command;
 mod parallel_scope;
 
 use bevy_ecs_macros::SystemParam;
-use bevy_ptr::move_as_ptr;
+use crate::foundation::ptr::move_as_ptr;
 pub use command::Command;
 pub use entity_command::EntityCommand;
 
@@ -15,7 +15,7 @@ pub use parallel_scope::*;
 use alloc::boxed::Box;
 use core::marker::PhantomData;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     bundle::{Bundle, InsertMode, NoBundleEffect},
     change_detection::{MaybeLocation, Mut},
     component::{Component, ComponentId, Mutable},
@@ -48,21 +48,21 @@ use crate::{
 /// * etc.
 ///
 /// For a version of [`Commands`] that works in parallel contexts (such as
-/// within [`Query::par_iter`](crate::system::Query::par_iter)) see
+/// within [`Query::par_iter`](crate::ecs::bevy_ecs::system::Query::par_iter)) see
 /// [`ParallelCommands`]
 ///
 /// # Usage
 ///
 /// Add `mut commands: Commands` as a function argument to your system to get a
 /// copy of this struct that will be applied the next time a copy of [`ApplyDeferred`] runs.
-/// Commands are almost always used as a [`SystemParam`](crate::system::SystemParam).
+/// Commands are almost always used as a [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam).
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// fn my_system(mut commands: Commands) {
 ///    // ...
 /// }
-/// # bevy_ecs::system::assert_is_system(my_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system);
 /// ```
 ///
 /// # Implementing
@@ -75,7 +75,7 @@ use crate::{
 /// anonymous custom commands.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # fn foo(mut commands: Commands) {
 /// // NOTE: type inference fails here, so annotations are required on the closure.
 /// commands.queue(|w: &mut World| {
@@ -86,18 +86,18 @@ use crate::{
 ///
 /// # Error handling
 ///
-/// A [`Command`] can return a [`Result`](crate::error::Result),
-/// which will be passed to an [error handler](crate::error) if the `Result` is an error.
+/// A [`Command`] can return a [`Result`](crate::ecs::bevy_ecs::error::Result),
+/// which will be passed to an [error handler](crate::ecs::bevy_ecs::error) if the `Result` is an error.
 ///
 /// The fallback error handler panics. It can be configured via
-/// the [`FallbackErrorHandler`](crate::error::FallbackErrorHandler) resource.
+/// the [`FallbackErrorHandler`](crate::ecs::bevy_ecs::error::FallbackErrorHandler) resource.
 ///
 /// Alternatively, you can customize the error handler for a specific command
 /// by calling [`Commands::queue_handled`].
 ///
-/// The [`error`](crate::error) module provides some simple error handlers for convenience.
+/// The [`error`](crate::ecs::bevy_ecs::error) module provides some simple error handlers for convenience.
 ///
-/// [`ApplyDeferred`]: crate::schedule::ApplyDeferred
+/// [`ApplyDeferred`]: crate::ecs::bevy_ecs::schedule::ApplyDeferred
 #[derive(SystemParam)]
 pub struct Commands<'w, 's> {
     /// The command queue that commands will be pushed to.
@@ -155,7 +155,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// fn my_system(mut commands: Commands) {
     ///     // We do our initialization in a separate function,
     ///     // which expects an owned `Commands`.
@@ -185,7 +185,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct Label(&'static str);
     /// #[derive(Component)]
@@ -204,7 +204,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///         // Add a single component to the entity.
     ///         .insert(Label("hello world"));
     /// }
-    /// # bevy_ecs::system::assert_is_system(example_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(example_system);
     /// ```
     ///
     /// # See also
@@ -231,7 +231,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct ComponentA(u32);
     /// #[derive(Component)]
@@ -256,7 +256,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///         b: ComponentB(2),
     ///     });
     /// }
-    /// # bevy_ecs::system::assert_is_system(example_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(example_system);
     /// ```
     ///
     /// # See also
@@ -285,7 +285,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Resource)]
     /// struct PlayerEntity {
     ///     entity: Entity
@@ -298,7 +298,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///     // Get the entity and add a component.
     ///     commands.entity(player.entity).insert(Label("hello world"));
     /// }
-    /// # bevy_ecs::system::assert_is_system(example_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(example_system);
     /// ```
     ///
     /// # See also
@@ -319,7 +319,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// This also does not error when the entity has not been spawned.
     /// For that behavior, see [`get_spawned_entity`](Self::get_spawned_entity),
     /// which should be preferred for accessing entities you expect to already be spawned, like those found from a query.
-    /// For details on entity spawning vs validity, see [`entity`](crate::entity) module docs.
+    /// For details on entity spawning vs validity, see [`entity`](crate::ecs::bevy_ecs::entity) module docs.
     ///
     /// # Errors
     ///
@@ -328,7 +328,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Resource)]
     /// struct PlayerEntity {
     ///     entity: Entity
@@ -349,7 +349,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///     // Return from the system successfully.
     ///     Ok(())
     /// }
-    /// # bevy_ecs::system::assert_is_system::<(), (), _>(example_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system::<(), (), _>(example_system);
     /// ```
     ///
     /// # See also
@@ -370,7 +370,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// If that is not desired, try [`get_entity`](Self::get_entity).
     /// This should be used over [`get_entity`](Self::get_entity) when you expect the entity to already be spawned in the world.
     /// If the entity is valid but not yet spawned, this will error that information, where [`get_entity`](Self::get_entity) would succeed, leading to potentially surprising results.
-    /// For details on entity spawning vs validity, see [`entity`](crate::entity) module docs.
+    /// For details on entity spawning vs validity, see [`entity`](crate::ecs::bevy_ecs::entity) module docs.
     ///
     /// This method does not guarantee that commands queued by the returned `EntityCommands`
     /// will be successful, since the entity could be despawned before they are executed.
@@ -382,7 +382,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Resource)]
     /// struct PlayerEntity {
     ///     entity: Entity
@@ -403,7 +403,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///     // Return from the system successfully.
     ///     Ok(())
     /// }
-    /// # bevy_ecs::system::assert_is_system::<(), (), _>(example_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system::<(), (), _>(example_system);
     /// ```
     ///
     /// # See also
@@ -435,7 +435,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Example
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// #[derive(Component)]
     /// struct Score(u32);
@@ -446,7 +446,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///         (Name::new("Bob"), Score(0)),
     ///     ]);
     /// }
-    /// # bevy_ecs::system::assert_is_system(example_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(example_system);
     /// ```
     ///
     /// # See also
@@ -468,7 +468,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// and [despawning](EntityCommands::despawn) them one by one, but is faster by allocating far fewer commands.
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     ///
     /// #[derive(Component)]
@@ -478,7 +478,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///     commands.despawn_all::<With<PleaseDespawn>>();
     /// }
     ///
-    /// # bevy_ecs::system::assert_is_system(despawn_entities);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(despawn_entities);
     /// ```
     pub fn despawn_all<F: QueryFilter>(&mut self) {
         self.queue(command::despawn_all::<F>());
@@ -490,7 +490,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// and [despawning](EntityCommands::despawn) them one by one, but is faster by allocating far fewer commands.
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     ///
     /// #[derive(Component)]
@@ -500,7 +500,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///     commands.despawn_all_where::<&Health, ()>(|health| health.0 <= 0.0);
     /// }
     ///
-    /// # bevy_ecs::system::assert_is_system(despawn_dead);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(despawn_dead);
     /// ```
     pub fn despawn_all_where<D: QueryData, F: QueryFilter>(
         &mut self,
@@ -512,7 +512,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// Pushes a generic [`Command`] to the command queue.
     ///
     /// If the [`Command`] returns a [`Result`],
-    /// it will be handled using the [fallback error handler](crate::error::FallbackErrorHandler).
+    /// it will be handled using the [fallback error handler](crate::ecs::bevy_ecs::error::FallbackErrorHandler).
     ///
     /// To use a custom error handler, see [`Commands::queue_handled`].
     ///
@@ -525,7 +525,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Resource, Default)]
     /// struct Counter(u64);
     ///
@@ -552,8 +552,8 @@ impl<'w, 's> Commands<'w, 's> {
     ///         counter.0 += 25;
     ///     });
     /// }
-    /// # bevy_ecs::system::assert_is_system(add_three_to_counter_system);
-    /// # bevy_ecs::system::assert_is_system(add_twenty_five_to_counter_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(add_three_to_counter_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(add_twenty_five_to_counter_system);
     /// ```
     pub fn queue(&mut self, command: impl Command) {
         self.queue_internal(command.handle_error());
@@ -576,8 +576,8 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
-    /// use bevy_ecs::error::warn;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::error::warn;
     ///
     /// #[derive(Resource, Default)]
     /// struct Counter(u64);
@@ -605,8 +605,8 @@ impl<'w, 's> Commands<'w, 's> {
     ///         counter.0 += 25;
     ///     });
     /// }
-    /// # bevy_ecs::system::assert_is_system(add_three_to_counter_system);
-    /// # bevy_ecs::system::assert_is_system(add_twenty_five_to_counter_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(add_three_to_counter_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(add_twenty_five_to_counter_system);
     /// ```
     pub fn queue_handled(
         &mut self,
@@ -644,8 +644,8 @@ impl<'w, 's> Commands<'w, 's> {
     ///
     /// This command will fail if any of the given entities do not exist.
     ///
-    /// It will internally return a [`TryInsertBatchError`](crate::world::error::TryInsertBatchError),
-    /// which will be handled by the [fallback error handler](crate::error::FallbackErrorHandler).
+    /// It will internally return a [`TryInsertBatchError`](crate::ecs::bevy_ecs::world::error::TryInsertBatchError),
+    /// which will be handled by the [fallback error handler](crate::ecs::bevy_ecs::error::FallbackErrorHandler).
     #[track_caller]
     pub fn insert_batch<I, B>(&mut self, batch: I)
     where
@@ -675,8 +675,8 @@ impl<'w, 's> Commands<'w, 's> {
     ///
     /// This command will fail if any of the given entities do not exist.
     ///
-    /// It will internally return a [`TryInsertBatchError`](crate::world::error::TryInsertBatchError),
-    /// which will be handled by the [fallback error handler](crate::error::FallbackErrorHandler).
+    /// It will internally return a [`TryInsertBatchError`](crate::ecs::bevy_ecs::world::error::TryInsertBatchError),
+    /// which will be handled by the [fallback error handler](crate::ecs::bevy_ecs::error::FallbackErrorHandler).
     #[track_caller]
     pub fn insert_batch_if_new<I, B>(&mut self, batch: I)
     where
@@ -705,7 +705,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///
     /// This command will fail if any of the given entities do not exist.
     ///
-    /// It will internally return a [`TryInsertBatchError`](crate::world::error::TryInsertBatchError),
+    /// It will internally return a [`TryInsertBatchError`](crate::ecs::bevy_ecs::world::error::TryInsertBatchError),
     /// which will be handled by [logging the error at the `warn` level](warn).
     #[track_caller]
     pub fn try_insert_batch<I, B>(&mut self, batch: I)
@@ -736,7 +736,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///
     /// This command will fail if any of the given entities do not exist.
     ///
-    /// It will internally return a [`TryInsertBatchError`](crate::world::error::TryInsertBatchError),
+    /// It will internally return a [`TryInsertBatchError`](crate::ecs::bevy_ecs::world::error::TryInsertBatchError),
     /// which will be handled by [logging the error at the `warn` level](warn).
     #[track_caller]
     pub fn try_insert_batch_if_new<I, B>(&mut self, batch: I)
@@ -758,7 +758,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Resource, Default)]
     /// struct Scoreboard {
     ///     current_score: u32,
@@ -768,7 +768,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// fn initialize_scoreboard(mut commands: Commands) {
     ///     commands.init_resource::<Scoreboard>();
     /// }
-    /// # bevy_ecs::system::assert_is_system(initialize_scoreboard);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(initialize_scoreboard);
     /// ```
     #[track_caller]
     pub fn init_resource<R: Resource + FromWorld>(&mut self) {
@@ -782,7 +782,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Resource)]
     /// struct Scoreboard {
     ///     current_score: u32,
@@ -795,7 +795,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///         high_score: 0,
     ///     });
     /// }
-    /// # bevy_ecs::system::assert_is_system(system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
     /// ```
     #[track_caller]
     pub fn insert_resource<R: Resource>(&mut self, resource: R) {
@@ -823,7 +823,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Resource)]
     /// struct Scoreboard {
     ///     current_score: u32,
@@ -833,7 +833,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// fn system(mut commands: Commands) {
     ///     commands.remove_resource::<Scoreboard>();
     /// }
-    /// # bevy_ecs::system::assert_is_system(system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
     /// ```
     pub fn remove_resource<R: Resource>(&mut self) {
         self.queue(command::remove_resource::<R>());
@@ -853,9 +853,9 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Fallible
     ///
     /// This command will fail if the given [`SystemId`]
-    /// does not correspond to a [`System`](crate::system::System).
+    /// does not correspond to a [`System`](crate::ecs::bevy_ecs::system::System).
     ///
-    /// It will internally return a [`RegisteredSystemError`](crate::system::system_registry::RegisteredSystemError),
+    /// It will internally return a [`RegisteredSystemError`](crate::ecs::bevy_ecs::system::system_registry::RegisteredSystemError),
     /// which will be handled by [logging the error at the `warn` level](warn).
     pub fn run_system(&mut self, id: impl Into<SystemId> + Send) {
         self.queue(command::run_system(id).handle_error_with(warn));
@@ -875,9 +875,9 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Fallible
     ///
     /// This command will fail if the given [`SystemId`]
-    /// does not correspond to a [`System`](crate::system::System).
+    /// does not correspond to a [`System`](crate::ecs::bevy_ecs::system::System).
     ///
-    /// It will internally return a [`RegisteredSystemError`](crate::system::system_registry::RegisteredSystemError),
+    /// It will internally return a [`RegisteredSystemError`](crate::ecs::bevy_ecs::system::system_registry::RegisteredSystemError),
     /// which will be handled by [logging the error at the `warn` level](warn).
     pub fn run_system_with<I>(
         &mut self,
@@ -892,10 +892,10 @@ impl<'w, 's> Commands<'w, 's> {
     /// Registers a system and returns its [`SystemId`] so it can later be called by
     /// [`Commands::run_system`] or [`World::run_system`].
     ///
-    /// This is different from adding systems to a [`Schedule`](crate::schedule::Schedule),
+    /// This is different from adding systems to a [`Schedule`](crate::ecs::bevy_ecs::schedule::Schedule),
     /// because the [`SystemId`] that is returned can be used anywhere in the [`World`] to run the associated system.
     ///
-    /// Using a [`Schedule`](crate::schedule::Schedule) is still preferred for most cases
+    /// Using a [`Schedule`](crate::ecs::bevy_ecs::schedule::Schedule) is still preferred for most cases
     /// due to its better performance and ability to run non-conflicting systems simultaneously.
     ///
     /// # Note
@@ -906,12 +906,12 @@ impl<'w, 's> Commands<'w, 's> {
     ///
     /// If you want to avoid registering the same system multiple times,
     /// consider using [`Commands::run_system_cached`] or storing the [`SystemId`]
-    /// in a [`Local`](crate::system::Local).
+    /// in a [`Local`](crate::ecs::bevy_ecs::system::Local).
     ///
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, world::CommandQueue, system::SystemId};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, world::CommandQueue, system::SystemId};
     /// #[derive(Resource)]
     /// struct Counter(i32);
     ///
@@ -945,7 +945,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// # queue_1.append(&mut queue_2);
     /// # queue_1.apply(&mut world);
     /// # assert_eq!(1, world.resource::<Counter>().0);
-    /// # bevy_ecs::system::assert_is_system(register_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(register_system);
     /// ```
     pub fn register_system<I, O, M>(
         &mut self,
@@ -961,10 +961,10 @@ impl<'w, 's> Commands<'w, 's> {
     /// Registers a [`BoxedSystem`] and returns its [`SystemId`] so it can later be called by
     /// [`Commands::run_system`] or [`World::run_system`].
     ///
-    /// This is different from adding systems to a [`Schedule`](crate::schedule::Schedule),
+    /// This is different from adding systems to a [`Schedule`](crate::ecs::bevy_ecs::schedule::Schedule),
     /// because the [`SystemId`] that is returned can be used anywhere in the [`World`] to run the associated system.
     ///
-    /// Using a [`Schedule`](crate::schedule::Schedule) is still preferred for most cases
+    /// Using a [`Schedule`](crate::ecs::bevy_ecs::schedule::Schedule) is still preferred for most cases
     /// due to its better performance and ability to run non-conflicting systems simultaneously.
     ///
     /// # Note
@@ -975,12 +975,12 @@ impl<'w, 's> Commands<'w, 's> {
     ///
     /// If you want to avoid registering the same system multiple times,
     /// consider using [`Commands::run_system_cached`] or storing the [`SystemId`]
-    /// in a [`Local`](crate::system::Local).
+    /// in a [`Local`](crate::ecs::bevy_ecs::system::Local).
     ///
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, world::CommandQueue, system::SystemId};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, world::CommandQueue, system::SystemId};
     /// #[derive(Resource)]
     /// struct Counter(i32);
     ///
@@ -1016,7 +1016,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// # queue_1.append(&mut queue_2);
     /// # queue_1.apply(&mut world);
     /// # assert_eq!(1, world.resource::<Counter>().0);
-    /// # bevy_ecs::system::assert_is_system(register_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(register_system);
     /// ```
     ///
     /// # See also
@@ -1041,9 +1041,9 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Fallible
     ///
     /// This command will fail if the given [`SystemId`]
-    /// does not correspond to a [`System`](crate::system::System).
+    /// does not correspond to a [`System`](crate::ecs::bevy_ecs::system::System).
     ///
-    /// It will internally return a [`RegisteredSystemError`](crate::system::system_registry::RegisteredSystemError),
+    /// It will internally return a [`RegisteredSystemError`](crate::ecs::bevy_ecs::system::system_registry::RegisteredSystemError),
     /// which will be handled by [logging the error at the `warn` level](warn).
     pub fn unregister_system<I, O>(&mut self, system_id: SystemId<I, O>)
     where
@@ -1061,9 +1061,9 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Fallible
     ///
     /// This command will fail if the given system
-    /// is not currently cached in a [`CachedSystemId`](crate::system::CachedSystemId) resource.
+    /// is not currently cached in a [`CachedSystemId`](crate::ecs::bevy_ecs::system::CachedSystemId) resource.
     ///
-    /// It will internally return a [`RegisteredSystemError`](crate::system::system_registry::RegisteredSystemError),
+    /// It will internally return a [`RegisteredSystemError`](crate::ecs::bevy_ecs::system::system_registry::RegisteredSystemError),
     /// which will be handled by [logging the error at the `warn` level](warn).
     pub fn unregister_system_cached<I, O, M, S>(&mut self, system: S)
     where
@@ -1081,7 +1081,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///
     /// The first time this method is called for a particular system,
     /// it will register the system and store its [`SystemId`] in a
-    /// [`CachedSystemId`](crate::system::CachedSystemId) resource for later.
+    /// [`CachedSystemId`](crate::ecs::bevy_ecs::system::CachedSystemId) resource for later.
     ///
     /// If you would rather manage the [`SystemId`] yourself,
     /// or register multiple copies of the same system,
@@ -1113,7 +1113,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///
     /// The first time this method is called for a particular system,
     /// it will register the system and store its [`SystemId`] in a
-    /// [`CachedSystemId`](crate::system::CachedSystemId) resource for later.
+    /// [`CachedSystemId`](crate::ecs::bevy_ecs::system::CachedSystemId) resource for later.
     ///
     /// If you would rather manage the [`SystemId`] yourself,
     /// or register multiple copies of the same system,
@@ -1140,7 +1140,7 @@ impl<'w, 's> Commands<'w, 's> {
 
     /// Triggers the given [`Event`], which will run any [`Observer`]s watching for it.
     ///
-    /// [`Observer`]: crate::observer::Observer
+    /// [`Observer`]: crate::ecs::bevy_ecs::observer::Observer
     #[track_caller]
     pub fn trigger<'a>(&mut self, event: impl Event<Trigger<'a>: Default>) {
         self.queue(command::trigger(event));
@@ -1148,8 +1148,8 @@ impl<'w, 's> Commands<'w, 's> {
 
     /// Triggers the given [`Event`] using the given [`Trigger`], which will run any [`Observer`]s watching for it.
     ///
-    /// [`Trigger`]: crate::event::Trigger
-    /// [`Observer`]: crate::observer::Observer
+    /// [`Trigger`]: crate::ecs::bevy_ecs::event::Trigger
+    /// [`Observer`]: crate::ecs::bevy_ecs::observer::Observer
     #[track_caller]
     pub fn trigger_with<E: Event<Trigger<'static>: Send + Sync>>(
         &mut self,
@@ -1159,7 +1159,7 @@ impl<'w, 's> Commands<'w, 's> {
         self.queue(command::trigger_with(event, trigger));
     }
 
-    /// Spawns an [`Observer`](crate::observer::Observer) and returns the [`EntityCommands`] associated
+    /// Spawns an [`Observer`](crate::ecs::bevy_ecs::observer::Observer) and returns the [`EntityCommands`] associated
     /// with the entity that stores the observer.
     ///
     /// `observer` can be any system whose first parameter is [`On`].
@@ -1172,7 +1172,7 @@ impl<'w, 's> Commands<'w, 's> {
     ///
     /// Panics if the given system is an exclusive system.
     ///
-    /// [`On`]: crate::observer::On
+    /// [`On`]: crate::ecs::bevy_ecs::observer::On
     pub fn add_observer<M>(&mut self, observer: impl IntoObserver<M>) -> EntityCommands<'_> {
         self.spawn(observer.into_observer())
     }
@@ -1180,7 +1180,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// Writes an arbitrary [`Message`].
     ///
     /// This is a convenience method for writing messages
-    /// without requiring a [`MessageWriter`](crate::message::MessageWriter).
+    /// without requiring a [`MessageWriter`](crate::ecs::bevy_ecs::message::MessageWriter).
     ///
     /// # Performance
     ///
@@ -1188,7 +1188,7 @@ impl<'w, 's> Commands<'w, 's> {
     /// system-level parallelism on supported platforms.
     ///
     /// If these messages are performance-critical or very frequently sent,
-    /// consider using a [`MessageWriter`](crate::message::MessageWriter) instead.
+    /// consider using a [`MessageWriter`](crate::ecs::bevy_ecs::message::MessageWriter) instead.
     #[track_caller]
     pub fn write_message<M: Message>(&mut self, message: M) -> &mut Self {
         self.queue(command::write_message(message));
@@ -1202,16 +1202,16 @@ impl<'w, 's> Commands<'w, 's> {
     /// # Fallible
     ///
     /// This command will fail if the given [`ScheduleLabel`]
-    /// does not correspond to a [`Schedule`](crate::schedule::Schedule).
+    /// does not correspond to a [`Schedule`](crate::ecs::bevy_ecs::schedule::Schedule).
     ///
-    /// It will internally return a [`TryRunScheduleError`](crate::world::error::TryRunScheduleError),
+    /// It will internally return a [`TryRunScheduleError`](crate::ecs::bevy_ecs::world::error::TryRunScheduleError),
     /// which will be handled by [logging the error at the `warn` level](warn).
     ///
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
-    /// # use bevy_ecs::schedule::ScheduleLabel;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::schedule::ScheduleLabel;
     /// # #[derive(Default, Resource)]
     /// # struct Counter(u32);
     /// #[derive(ScheduleLabel, Hash, Debug, PartialEq, Eq, Clone, Copy)]
@@ -1253,7 +1253,7 @@ impl<'w, 's> Commands<'w, 's> {
 ///
 /// Instead, the command is added to a "command queue."
 /// The command queue is applied later
-/// when the [`ApplyDeferred`](crate::schedule::ApplyDeferred) system runs.
+/// when the [`ApplyDeferred`](crate::ecs::bevy_ecs::schedule::ApplyDeferred) system runs.
 /// Commands are executed one-by-one so that
 /// each command can have exclusive access to the `World`.
 ///
@@ -1267,16 +1267,16 @@ impl<'w, 's> Commands<'w, 's> {
 ///
 /// # Error handling
 ///
-/// An [`EntityCommand`] can return a [`Result`](crate::error::Result),
-/// which will be passed to an [error handler](crate::error) if the `Result` is an error.
+/// An [`EntityCommand`] can return a [`Result`](crate::ecs::bevy_ecs::error::Result),
+/// which will be passed to an [error handler](crate::ecs::bevy_ecs::error) if the `Result` is an error.
 ///
 /// The fallback error handler panics. It can be configured via
-/// the [`FallbackErrorHandler`](crate::error::FallbackErrorHandler) resource.
+/// the [`FallbackErrorHandler`](crate::ecs::bevy_ecs::error::FallbackErrorHandler) resource.
 ///
 /// Alternatively, you can customize the error handler for a specific command
 /// by calling [`EntityCommands::queue_handled`].
 ///
-/// The [`error`](crate::error) module provides some simple error handlers for convenience.
+/// The [`error`](crate::ecs::bevy_ecs::error) module provides some simple error handlers for convenience.
 pub struct EntityCommands<'a> {
     pub(crate) entity: Entity,
     pub(crate) commands: Commands<'a, 'a>,
@@ -1288,12 +1288,12 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// fn my_system(mut commands: Commands) {
     ///     let entity_id = commands.spawn_empty().id();
     /// }
-    /// # bevy_ecs::system::assert_is_system(my_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system);
     /// ```
     #[inline]
     #[must_use = "Omit the .id() call if you do not need to store the `Entity` identifier."]
@@ -1320,7 +1320,7 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource)]
     /// # struct PlayerEntity { entity: Entity }
     /// #[derive(Component)]
@@ -1352,7 +1352,7 @@ impl<'a> EntityCommands<'a> {
     ///     });
     /// }
     ///
-    /// # bevy_ecs::system::assert_is_system(level_up_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(level_up_system);
     /// ```
     pub fn entry<T: Component>(&mut self) -> EntityEntryCommands<'_, T> {
         EntityEntryCommands {
@@ -1369,7 +1369,7 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource)]
     /// # struct PlayerEntity { entity: Entity }
     /// #[derive(Component)]
@@ -1405,7 +1405,7 @@ impl<'a> EntityCommands<'a> {
     ///             },
     ///         ));
     /// }
-    /// # bevy_ecs::system::assert_is_system(add_combat_stats_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(add_combat_stats_system);
     /// ```
     #[track_caller]
     pub fn insert(&mut self, bundle: impl Bundle) -> &mut Self {
@@ -1419,7 +1419,7 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource)]
     /// # struct PlayerEntity { entity: Entity }
     /// # impl PlayerEntity { fn is_spectator(&self) -> bool { true } }
@@ -1434,7 +1434,7 @@ impl<'a> EntityCommands<'a> {
     ///         .insert_if(Health(10), || !player.is_spectator())
     ///         .remove::<StillLoadingStats>();
     /// }
-    /// # bevy_ecs::system::assert_is_system(add_health_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(add_health_system);
     /// ```
     #[track_caller]
     pub fn insert_if<F>(&mut self, bundle: impl Bundle, condition: F) -> &mut Self
@@ -1564,7 +1564,7 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource)]
     /// # struct PlayerEntity { entity: Entity }
     /// #[derive(Component)]
@@ -1596,7 +1596,7 @@ impl<'a> EntityCommands<'a> {
     ///     // This will not panic nor will it add the component.
     ///     commands.entity(player.entity).try_insert(Defense(5));
     /// }
-    /// # bevy_ecs::system::assert_is_system(add_combat_stats_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(add_combat_stats_system);
     /// ```
     #[track_caller]
     pub fn try_insert(&mut self, bundle: impl Bundle) -> &mut Self {
@@ -1669,7 +1669,7 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource)]
     /// # struct PlayerEntity { entity: Entity }
     /// #[derive(Component)]
@@ -1696,7 +1696,7 @@ impl<'a> EntityCommands<'a> {
     ///         // This is equivalent to the calls above:
     ///         .remove::<(Defense, CombatBundle)>();
     /// }
-    /// # bevy_ecs::system::assert_is_system(remove_combat_stats_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(remove_combat_stats_system);
     /// ```
     #[track_caller]
     pub fn remove<B: Bundle>(&mut self) -> &mut Self {
@@ -1710,7 +1710,7 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource)]
     /// # struct PlayerEntity { entity: Entity }
     /// # impl PlayerEntity { fn is_spectator(&self) -> bool { true } }
@@ -1732,7 +1732,7 @@ impl<'a> EntityCommands<'a> {
     ///         .entity(player.entity)
     ///         .remove_if::<(Defense, CombatBundle)>(|| !player.is_spectator());
     /// }
-    /// # bevy_ecs::system::assert_is_system(remove_combat_stats_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(remove_combat_stats_system);
     /// ```
     #[track_caller]
     pub fn remove_if<B: Bundle>(&mut self, condition: impl FnOnce() -> bool) -> &mut Self {
@@ -1771,7 +1771,7 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource)]
     /// # struct PlayerEntity { entity: Entity }
     /// #[derive(Component)]
@@ -1798,7 +1798,7 @@ impl<'a> EntityCommands<'a> {
     ///         // This is equivalent to the calls above:
     ///         .try_remove::<(Defense, CombatBundle)>();
     /// }
-    /// # bevy_ecs::system::assert_is_system(remove_combat_stats_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(remove_combat_stats_system);
     /// ```
     pub fn try_remove<B: Bundle>(&mut self) -> &mut Self {
         self.queue_silenced(entity_command::remove::<B>())
@@ -1813,7 +1813,7 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource)]
     /// # struct PlayerEntity { entity: Entity }
     /// #
@@ -1829,7 +1829,7 @@ impl<'a> EntityCommands<'a> {
     ///         // Removes both A and B from the entity, because B is required by A.
     ///         .remove_with_requires::<A>();
     /// }
-    /// # bevy_ecs::system::assert_is_system(remove_with_requires_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(remove_with_requires_system);
     /// ```
     #[track_caller]
     pub fn remove_with_requires<B: Bundle>(&mut self) -> &mut Self {
@@ -1858,15 +1858,15 @@ impl<'a> EntityCommands<'a> {
     ///
     /// # Note
     ///
-    /// This will also despawn the entities in any [`RelationshipTarget`](crate::relationship::RelationshipTarget)
+    /// This will also despawn the entities in any [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget)
     /// that is configured to despawn descendants.
     ///
-    /// For example, this will recursively despawn [`Children`](crate::hierarchy::Children).
+    /// For example, this will recursively despawn [`Children`](crate::ecs::bevy_ecs::hierarchy::Children).
     ///
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource)]
     /// # struct CharacterToRemove { entity: Entity }
     /// #
@@ -1876,7 +1876,7 @@ impl<'a> EntityCommands<'a> {
     /// ) {
     ///     commands.entity(character_to_remove.entity).despawn();
     /// }
-    /// # bevy_ecs::system::assert_is_system(remove_character_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(remove_character_system);
     /// ```
     #[track_caller]
     pub fn despawn(&mut self) {
@@ -1890,10 +1890,10 @@ impl<'a> EntityCommands<'a> {
     ///
     /// # Note
     ///
-    /// This will also despawn the entities in any [`RelationshipTarget`](crate::relationship::RelationshipTarget)
+    /// This will also despawn the entities in any [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget)
     /// that is configured to despawn descendants.
     ///
-    /// For example, this will recursively despawn [`Children`](crate::hierarchy::Children).
+    /// For example, this will recursively despawn [`Children`](crate::ecs::bevy_ecs::hierarchy::Children).
     pub fn try_despawn(&mut self) {
         self.queue_silenced(entity_command::despawn());
     }
@@ -1901,7 +1901,7 @@ impl<'a> EntityCommands<'a> {
     /// Pushes an [`EntityCommand`] to the queue,
     /// which will get executed for the current [`Entity`].
     ///
-    /// The [fallback error handler](crate::error::FallbackErrorHandler)
+    /// The [fallback error handler](crate::ecs::bevy_ecs::error::FallbackErrorHandler)
     /// will be used to handle error cases.
     /// Every [`EntityCommand`] checks whether the entity exists at the time of execution
     /// and returns an error if it does not.
@@ -1918,7 +1918,7 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # fn my_system(mut commands: Commands) {
     /// commands
     ///     .spawn_empty()
@@ -1927,7 +1927,7 @@ impl<'a> EntityCommands<'a> {
     ///         println!("Executed an EntityCommand for {}", entity.id());
     ///     });
     /// # }
-    /// # bevy_ecs::system::assert_is_system(my_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system);
     /// ```
     pub fn queue(&mut self, command: impl EntityCommand) -> &mut Self {
         self.commands.queue(command.with_entity(self.entity));
@@ -1953,9 +1953,9 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # fn my_system(mut commands: Commands) {
-    /// use bevy_ecs::error::warn;
+    /// use falx_runtime::ecs::bevy_ecs::error::warn;
     ///
     /// commands
     ///     .spawn_empty()
@@ -1969,7 +1969,7 @@ impl<'a> EntityCommands<'a> {
     ///         warn
     ///     );
     /// # }
-    /// # bevy_ecs::system::assert_is_system(my_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system);
     /// ```
     pub fn queue_handled(
         &mut self,
@@ -1995,7 +1995,7 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource)]
     /// # struct PlayerEntity { entity: Entity }
     /// #[derive(Component)]
@@ -2020,7 +2020,7 @@ impl<'a> EntityCommands<'a> {
     ///         // You can also retain only a single component.
     ///         .retain::<Health>();
     /// }
-    /// # bevy_ecs::system::assert_is_system(remove_combat_stats_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(remove_combat_stats_system);
     /// ```
     #[track_caller]
     pub fn retain<B: Bundle>(&mut self) -> &mut Self {
@@ -2042,7 +2042,7 @@ impl<'a> EntityCommands<'a> {
         &mut self.commands
     }
 
-    /// Creates an [`Observer`](crate::observer::Observer) watching for an [`EntityEvent`] of type `E` whose [`EntityEvent::event_target`]
+    /// Creates an [`Observer`](crate::ecs::bevy_ecs::observer::Observer) watching for an [`EntityEvent`] of type `E` whose [`EntityEvent::event_target`]
     /// targets this entity.
     pub fn observe<M>(&mut self, observer: impl IntoEntityObserver<M>) -> &mut Self {
         self.queue(entity_command::observe(observer))
@@ -2063,7 +2063,7 @@ impl<'a> EntityCommands<'a> {
     ///
     /// Configure through [`EntityClonerBuilder<OptOut>`] as follows:
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component, Clone)]
     /// struct ComponentA(u32);
     /// #[derive(Component, Clone)]
@@ -2081,7 +2081,7 @@ impl<'a> EntityCommands<'a> {
     ///         builder.deny::<ComponentB>();
     ///     });
     /// }
-    /// # bevy_ecs::system::assert_is_system(example_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(example_system);
     /// ```
     ///
     /// See [`EntityClonerBuilder`] for more options.
@@ -2108,7 +2108,7 @@ impl<'a> EntityCommands<'a> {
     ///
     /// Configure through [`EntityClonerBuilder<OptIn>`] as follows:
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component, Clone)]
     /// struct ComponentA(u32);
     /// #[derive(Component, Clone)]
@@ -2126,7 +2126,7 @@ impl<'a> EntityCommands<'a> {
     ///         builder.allow::<ComponentA>();
     ///     });
     /// }
-    /// # bevy_ecs::system::assert_is_system(example_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(example_system);
     /// ```
     ///
     /// See [`EntityClonerBuilder`] for more options.
@@ -2155,7 +2155,7 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component, Clone)]
     /// struct ComponentA(u32);
     /// #[derive(Component, Clone)]
@@ -2168,7 +2168,7 @@ impl<'a> EntityCommands<'a> {
     ///     // Create a clone of the entity.
     ///     let mut entity_clone = entity.clone_and_spawn();
     /// }
-    /// # bevy_ecs::system::assert_is_system(example_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(example_system);
     pub fn clone_and_spawn(&mut self) -> EntityCommands<'_> {
         self.clone_and_spawn_with_opt_out(|_| {})
     }
@@ -2190,7 +2190,7 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component, Clone)]
     /// struct ComponentA(u32);
     /// #[derive(Component, Clone)]
@@ -2205,7 +2205,7 @@ impl<'a> EntityCommands<'a> {
     ///         builder.deny::<ComponentB>();
     ///     });
     /// }
-    /// # bevy_ecs::system::assert_is_system(example_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(example_system);
     pub fn clone_and_spawn_with_opt_out(
         &mut self,
         config: impl FnOnce(&mut EntityClonerBuilder<OptOut>) + Send + Sync + 'static,
@@ -2235,7 +2235,7 @@ impl<'a> EntityCommands<'a> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component, Clone)]
     /// struct ComponentA(u32);
     /// #[derive(Component, Clone)]
@@ -2250,7 +2250,7 @@ impl<'a> EntityCommands<'a> {
     ///         builder.allow::<ComponentA>();
     ///     });
     /// }
-    /// # bevy_ecs::system::assert_is_system(example_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(example_system);
     pub fn clone_and_spawn_with_opt_in(
         &mut self,
         config: impl FnOnce(&mut EntityClonerBuilder<OptIn>) + Send + Sync + 'static,
@@ -2287,8 +2287,8 @@ impl<'a> EntityCommands<'a> {
     ///
     /// The command will panic when applied if the target entity does not exist.
     ///
-    /// [`Ignore`]: crate::component::ComponentCloneBehavior::Ignore
-    /// [`Custom`]: crate::component::ComponentCloneBehavior::Custom
+    /// [`Ignore`]: crate::ecs::bevy_ecs::component::ComponentCloneBehavior::Ignore
+    /// [`Custom`]: crate::ecs::bevy_ecs::component::ComponentCloneBehavior::Custom
     pub fn move_components<B: Bundle>(&mut self, target: Entity) -> &mut Self {
         self.queue(entity_command::move_components::<B>(target))
     }
@@ -2300,7 +2300,7 @@ impl<'a> EntityCommands<'a> {
     /// A surprising number of functions meet the trait bounds for `event_fn`:
     ///
     /// ```rust
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// #[derive(EntityEvent)]
     /// struct Explode(Entity);
@@ -2458,7 +2458,7 @@ impl<'a, T: Component> EntityEntryCommands<'a, T> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource)]
     /// # struct PlayerEntity { entity: Entity }
     /// #[derive(Component)]
@@ -2477,7 +2477,7 @@ impl<'a, T: Component> EntityEntryCommands<'a, T> {
     ///         // Continue chaining method calls.
     ///         .insert(Name::new("Player"));
     /// }
-    /// # bevy_ecs::system::assert_is_system(level_up_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(level_up_system);
     /// ```
     pub fn entity(&mut self) -> EntityCommands<'_> {
         self.entity_commands.reborrow()
@@ -2486,7 +2486,7 @@ impl<'a, T: Component> EntityEntryCommands<'a, T> {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         component::Component,
         query::{Or, With, Without},
         resource::Resource,
@@ -2689,7 +2689,7 @@ mod tests {
 
     #[test]
     fn insert_component_if_not_equal() {
-        use crate::query::Added;
+        use crate::ecs::bevy_ecs::query::Added;
 
         #[derive(Component, PartialEq)]
         struct P(u8);
@@ -2951,7 +2951,7 @@ mod tests {
     #[cfg(feature = "track_location")]
     #[test]
     fn insert_resource_if_not_equal_tracks_caller() {
-        use crate::change_detection::DetectChanges;
+        use crate::ecs::bevy_ecs::change_detection::DetectChanges;
         use core::panic::Location;
 
         #[derive(Resource, PartialEq)]

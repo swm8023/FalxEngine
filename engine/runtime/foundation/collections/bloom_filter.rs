@@ -13,7 +13,7 @@ use core::hash::{BuildHasher, Hash};
 /// # Examples
 ///
 /// ```
-/// use bevy_utils::BloomFilter;
+/// use falx_runtime::foundation::collections::BloomFilter;
 ///
 /// let mut filter = BloomFilter::<1>::new();
 /// filter.insert(&"hello");

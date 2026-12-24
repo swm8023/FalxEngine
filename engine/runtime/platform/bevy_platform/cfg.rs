@@ -1,5 +1,5 @@
 //! Provides helpful configuration macros, allowing detection of platform features such as
-//! [`alloc`](crate::cfg::alloc) or [`std`](crate::cfg::std) without explicit features.
+//! [`alloc`](crate::platform::base::cfg::alloc) or [`std`](crate::platform::base::cfg::std) without explicit features.
 
 /// Provides a `match`-like expression similar to [`cfg_if`] and based on the experimental
 /// [`cfg_match`].
@@ -12,13 +12,13 @@
 /// - a wildcard `_`
 /// - an alias defined using [`define_alias`]
 ///
-/// Common aliases are provided by [`cfg`](crate::cfg).
+/// Common aliases are provided by [`cfg`](crate::platform::base::cfg).
 /// Note that aliases are evaluated from the context of the defining crate, not the consumer.
 ///
 /// # Examples
 ///
 /// ```
-/// # use bevy_platform::cfg;
+/// # use falx_runtime::platform::base::cfg;
 /// # fn log(_: &str) {}
 /// # fn foo(_: &str) {}
 /// #
@@ -70,7 +70,7 @@ pub use crate::switch;
 ///
 /// 1. Evaluate with no contents to return a `bool` indicating if the alias is active.
 ///    ```
-///    # use bevy_platform::cfg;
+///    # use falx_runtime::platform::base::cfg;
 ///    if cfg::std!() {
 ///        // Have `std`!
 ///    } else {
@@ -79,7 +79,7 @@ pub use crate::switch;
 ///    ```
 /// 2. Pass a single code block which will only be compiled if the alias is active.
 ///    ```
-///    # use bevy_platform::cfg;
+///    # use falx_runtime::platform::base::cfg;
 ///    cfg::std! {
 ///        // Have `std`!
 ///    # ()
@@ -88,7 +88,7 @@ pub use crate::switch;
 /// 3. Pass a single `if { ... } else { ... }` expression to conditionally compile either the first
 ///    or the second code block.
 ///    ```
-///    # use bevy_platform::cfg;
+///    # use falx_runtime::platform::base::cfg;
 ///    cfg::std! {
 ///        if {
 ///            // Have `std`!
@@ -99,7 +99,7 @@ pub use crate::switch;
 ///    ```
 /// 4. Use in a [`switch`] arm for more complex conditional compilation.
 ///    ```
-///    # use bevy_platform::cfg;
+///    # use falx_runtime::platform::base::cfg;
 ///    cfg::switch! {
 ///        cfg::std => {
 ///            // Have `std`!

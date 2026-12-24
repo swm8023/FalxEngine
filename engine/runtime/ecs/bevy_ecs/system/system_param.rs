@@ -3,8 +3,8 @@
     reason = "See #11590. To be removed once all applicable unsafe code has an unsafe block with a safety comment."
 )]
 
-pub use crate::change_detection::{NonSend, NonSendMut, Res, ResMut};
-use crate::{
+pub use crate::ecs::bevy_ecs::change_detection::{NonSend, NonSendMut, Res, ResMut};
+use crate::ecs::bevy_ecs::{
     archetype::Archetypes,
     bundle::Bundles,
     change_detection::{ComponentTicksMut, ComponentTicksRef, Tick},
@@ -20,13 +20,13 @@ use crate::{
 };
 
 #[expect(deprecated, reason = "`FilteredResources` will be removed.")]
-use crate::world::{FilteredResources, FilteredResourcesMut};
+use crate::ecs::bevy_ecs::world::{FilteredResources, FilteredResourcesMut};
 
 use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 pub use bevy_ecs_macros::SystemParam;
-use bevy_platform::cell::SyncCell;
-use bevy_ptr::UnsafeCellDeref;
-use bevy_utils::prelude::DebugName;
+use crate::platform::base::cell::SyncCell;
+use crate::foundation::ptr::UnsafeCellDeref;
+use crate::foundation::utils::DebugName;
 use core::{
     any::Any,
     fmt::{Debug, Display},
@@ -55,7 +55,7 @@ use variadics_please::{all_tuples, all_tuples_enumerated};
 /// The following list shows the most common [`SystemParam`]s and which lifetime they require
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # #[derive(Component)]
 /// # struct SomeComponent;
 /// # #[derive(Resource)]
@@ -64,7 +64,7 @@ use variadics_please::{all_tuples, all_tuples_enumerated};
 /// # struct SomeMessage;
 /// # #[derive(Resource)]
 /// # struct SomeOtherResource;
-/// # use bevy_ecs::system::SystemParam;
+/// # use falx_runtime::ecs::bevy_ecs::system::SystemParam;
 /// # #[derive(SystemParam)]
 /// # struct ParamsExample<'w, 's> {
 /// #    query:
@@ -93,11 +93,11 @@ use variadics_please::{all_tuples, all_tuples_enumerated};
 /// # Example
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # #[derive(Resource)]
 /// # struct SomeResource;
 /// use std::marker::PhantomData;
-/// use bevy_ecs::system::SystemParam;
+/// use falx_runtime::ecs::bevy_ecs::system::SystemParam;
 ///
 /// #[derive(SystemParam)]
 /// struct MyParam<'w, Marker: 'static> {
@@ -109,7 +109,7 @@ use variadics_please::{all_tuples, all_tuples_enumerated};
 ///     // Access the resource through `param.foo`
 /// }
 ///
-/// # bevy_ecs::system::assert_is_system(my_system::<()>);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system::<()>);
 /// ```
 ///
 /// # Generic `SystemParam`s
@@ -142,10 +142,10 @@ use variadics_please::{all_tuples, all_tuples_enumerated};
 /// If you want to override the error message, add a `#[system_param(validation_message = "New message")]` attribute to the parameter.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # #[derive(Resource)]
 /// # struct SomeResource;
-/// # use bevy_ecs::system::SystemParam;
+/// # use falx_runtime::ecs::bevy_ecs::system::SystemParam;
 /// #
 /// #[derive(SystemParam)]
 /// struct MyParam<'w> {
@@ -162,14 +162,14 @@ use variadics_please::{all_tuples, all_tuples_enumerated};
 ///
 /// ## Builders
 ///
-/// If you want to use a [`SystemParamBuilder`](crate::system::SystemParamBuilder) with a derived [`SystemParam`] implementation,
+/// If you want to use a [`SystemParamBuilder`](crate::ecs::bevy_ecs::system::SystemParamBuilder) with a derived [`SystemParam`] implementation,
 /// add a `#[system_param(builder)]` attribute to the struct.
 /// This will generate a builder struct whose name is the param struct suffixed with `Builder`.
 /// The builder will not be `pub`, so you may want to expose a method that returns an `impl SystemParamBuilder<T>`.
 ///
 /// ```
 /// mod custom_param {
-/// #     use bevy_ecs::{
+/// #     use falx_runtime::ecs::bevy_ecs::{
 /// #         prelude::*,
 /// #         system::{LocalBuilder, QueryParamBuilder, SystemParam},
 /// #     };
@@ -196,7 +196,7 @@ use variadics_please::{all_tuples, all_tuples_enumerated};
 ///
 /// use custom_param::CustomParam;
 ///
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # #[derive(Component)]
 /// # struct A;
 /// #
@@ -241,9 +241,9 @@ pub unsafe trait SystemParam: Sized {
     );
 
     /// Applies any deferred mutations stored in this [`SystemParam`]'s state.
-    /// This is used to apply [`Commands`] during [`ApplyDeferred`](crate::prelude::ApplyDeferred).
+    /// This is used to apply [`Commands`] during [`ApplyDeferred`](crate::ecs::bevy_ecs::prelude::ApplyDeferred).
     ///
-    /// [`Commands`]: crate::prelude::Commands
+    /// [`Commands`]: crate::ecs::bevy_ecs::prelude::Commands
     #[inline]
     #[expect(
         unused_variables,
@@ -251,7 +251,7 @@ pub unsafe trait SystemParam: Sized {
     )]
     fn apply(state: &mut Self::State, system_meta: &SystemMeta, world: &mut World) {}
 
-    /// Queues any deferred mutations to be applied at the next [`ApplyDeferred`](crate::prelude::ApplyDeferred).
+    /// Queues any deferred mutations to be applied at the next [`ApplyDeferred`](crate::ecs::bevy_ecs::prelude::ApplyDeferred).
     #[inline]
     #[expect(
         unused_variables,
@@ -265,7 +265,7 @@ pub unsafe trait SystemParam: Sized {
     /// an appropriate [`SystemParamValidationError`] should be returned.
     /// Systems will convert this to a [`RunSystemError`](super::RunSystemError),
     /// and the built-in executors will ignore any "skipped" validation results,
-    /// but pass any "invalid" results to the fallback error handler defined in [`bevy_ecs::error`].
+    /// but pass any "invalid" results to the fallback error handler defined in [`falx_runtime::ecs::bevy_ecs::error`].
     ///
     /// For nested [`SystemParam`]s validation will fail if any
     /// delegated validation fails.
@@ -455,7 +455,7 @@ unsafe impl<'w, 's, D: ReadOnlyQueryData + 'static, F: QueryFilter + 'static> Re
 /// which is not allowed due to rust's mutability rules.
 ///
 /// ```should_panic
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct Health;
@@ -484,7 +484,7 @@ unsafe impl<'w, 's, D: ReadOnlyQueryData + 'static, F: QueryFilter + 'static> Re
 /// which leverages the borrow checker to ensure that only one of the contained parameters are accessed at a given time.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct Health;
@@ -513,13 +513,13 @@ unsafe impl<'w, 's, D: ReadOnlyQueryData + 'static, F: QueryFilter + 'static> Re
 ///         // Do even fancier stuff here...
 ///     }
 /// }
-/// # bevy_ecs::system::assert_is_system(fancy_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(fancy_system);
 /// ```
 ///
 /// Of course, `ParamSet`s can be used with any kind of `SystemParam`, not just [queries](Query).
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Message)]
 /// # struct MyMessage;
@@ -553,7 +553,7 @@ unsafe impl<'w, 's, D: ReadOnlyQueryData + 'static, F: QueryFilter + 'static> Re
 ///     // ...
 ///     # let _entities = entities;
 /// }
-/// # bevy_ecs::system::assert_is_system(message_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(message_system);
 /// ```
 pub struct ParamSet<'w, 's, T: SystemParam> {
     param_states: &'s mut T::State,
@@ -898,7 +898,7 @@ unsafe impl<'w> SystemParam for DeferredWorld<'w> {
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # let world = &mut World::default();
 /// fn counter(mut count: Local<u32>) -> u32 {
 ///     *count += 1;
@@ -916,7 +916,7 @@ unsafe impl<'w> SystemParam for DeferredWorld<'w> {
 /// A simple way to set a different default value for a local is by wrapping the value with an Option.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # let world = &mut World::default();
 /// fn counter_from_10(mut count: Local<Option<u32>>) -> u32 {
 ///     let count = count.get_or_insert(10);
@@ -935,7 +935,7 @@ unsafe impl<'w> SystemParam for DeferredWorld<'w> {
 /// A system can have multiple `Local` values with the same type, each with distinct values.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # let world = &mut World::default();
 /// fn double_counter(mut count: Local<u32>, mut double_count: Local<u32>) -> (u32, u32) {
 ///     *count += 1;
@@ -952,7 +952,7 @@ unsafe impl<'w> SystemParam for DeferredWorld<'w> {
 /// This example shows that two systems using the same type for their own `Local` get distinct locals.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # let world = &mut World::default();
 /// fn write_to_local(mut local: Local<usize>) {
 ///     *local = 42;
@@ -974,7 +974,7 @@ unsafe impl<'w> SystemParam for DeferredWorld<'w> {
 /// You can use a `Local` to avoid reallocating memory every system call.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// fn some_system(mut vec: Local<Vec<u32>>) {
 ///     // Do your regular system logic, using the vec, as normal.
 ///
@@ -988,8 +988,8 @@ unsafe impl<'w> SystemParam for DeferredWorld<'w> {
 /// To add configuration to a system, convert a capturing closure into the system instead:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::system::assert_is_system;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::system::assert_is_system;
 /// struct Config(u32);
 /// #[derive(Resource)]
 /// struct MyU32Wrapper(u32);
@@ -1085,18 +1085,18 @@ pub trait SystemBuffer: FromWorld + Send + 'static {
     fn apply(&mut self, system_meta: &SystemMeta, world: &mut World) {
         self.queue(system_meta, world.into());
     }
-    /// Queues any deferred mutations to be applied at the next [`ApplyDeferred`](crate::prelude::ApplyDeferred).
+    /// Queues any deferred mutations to be applied at the next [`ApplyDeferred`](crate::ecs::bevy_ecs::prelude::ApplyDeferred).
     ///
     /// To queue structural changes to [`DeferredWorld`], a command queue of the [`DeferredWorld`]
-    /// should be used via [`commands`](crate::world::DeferredWorld::commands).
+    /// should be used via [`commands`](crate::ecs::bevy_ecs::world::DeferredWorld::commands).
     fn queue(&mut self, _system_meta: &SystemMeta, _world: DeferredWorld);
 }
 
 /// A [`SystemParam`] that stores a buffer which gets applied to the [`World`] during
-/// [`ApplyDeferred`](crate::schedule::ApplyDeferred).
+/// [`ApplyDeferred`](crate::ecs::bevy_ecs::schedule::ApplyDeferred).
 /// This is used internally by [`Commands`] to defer `World` mutations.
 ///
-/// [`Commands`]: crate::system::Commands
+/// [`Commands`]: crate::ecs::bevy_ecs::system::Commands
 ///
 /// # Examples
 ///
@@ -1109,8 +1109,8 @@ pub trait SystemBuffer: FromWorld + Send + 'static {
 /// or which otherwise take up a small portion of a system's run-time.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::world::DeferredWorld;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::world::DeferredWorld;
 /// // Tracks whether or not there is a threat the player should be aware of.
 /// #[derive(Resource, Default)]
 /// pub struct Alarm(bool);
@@ -1130,7 +1130,7 @@ pub trait SystemBuffer: FromWorld + Send + 'static {
 ///
 /// # impl Criminal { pub fn is_threat(&self, _: &Settlement) -> bool { true } }
 ///
-/// use bevy_ecs::system::{Deferred, SystemBuffer, SystemMeta};
+/// use falx_runtime::ecs::bevy_ecs::system::{Deferred, SystemBuffer, SystemMeta};
 ///
 /// // Uses deferred mutations to allow signaling the alarm from multiple systems in parallel.
 /// #[derive(Resource, Default)]
@@ -1594,8 +1594,8 @@ unsafe impl<'a> SystemParam for &'a Bundles {
 /// - `this_run` copies the current value of [`World::read_change_tick`]
 ///
 /// Component change ticks that are more recent than `last_run` will be detected by the system.
-/// Those can be read by calling [`last_changed`](crate::change_detection::DetectChanges::last_changed)
-/// on a [`Mut<T>`](crate::change_detection::Mut) or [`ResMut<T>`](ResMut).
+/// Those can be read by calling [`last_changed`](crate::ecs::bevy_ecs::change_detection::DetectChanges::last_changed)
+/// on a [`Mut<T>`](crate::ecs::bevy_ecs::change_detection::Mut) or [`ResMut<T>`](ResMut).
 #[derive(Debug, Clone, Copy)]
 pub struct SystemChangeTick {
     last_run: Tick,
@@ -1737,7 +1737,7 @@ unsafe impl<T: ReadOnlySystemParam> ReadOnlySystemParam for Result<T, SystemPara
 /// # Example
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # #[derive(Resource)]
 /// # struct SomeResource;
 /// // This system will fail if `SomeResource` is not present.
@@ -1748,7 +1748,7 @@ unsafe impl<T: ReadOnlySystemParam> ReadOnlySystemParam for Result<T, SystemPara
 ///     // The inner parameter is available using `Deref`
 ///     let some_resource: &SomeResource = &res;
 /// }
-/// # bevy_ecs::system::assert_is_system(skips_on_missing_resource);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(skips_on_missing_resource);
 /// ```
 #[derive(Debug)]
 pub struct If<T>(pub T);
@@ -1759,13 +1759,13 @@ impl<T> If<T> {
     /// The inner value is `pub`, so you can also obtain it by destructuring the parameter:
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource)]
     /// # struct SomeResource;
     /// fn skips_on_missing_resource(If(res): If<Res<SomeResource>>) {
     ///     let some_resource: Res<SomeResource> = res;
     /// }
-    /// # bevy_ecs::system::assert_is_system(skips_on_missing_resource);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(skips_on_missing_resource);
     /// ```
     pub fn into_inner(self) -> T {
         self.0
@@ -2147,8 +2147,8 @@ pub mod lifetimeless {
     pub type SRes<T> = super::Res<'static, T>;
     /// A [`ResMut`](super::ResMut) with `'static` lifetimes.
     pub type SResMut<T> = super::ResMut<'static, T>;
-    /// [`Commands`](crate::system::Commands) with `'static` lifetimes.
-    pub type SCommands = crate::system::Commands<'static, 'static>;
+    /// [`Commands`](crate::ecs::bevy_ecs::system::Commands) with `'static` lifetimes.
+    pub type SCommands = crate::ecs::bevy_ecs::system::Commands<'static, 'static>;
 }
 
 /// A helper for using system parameters in generic contexts
@@ -2163,8 +2163,8 @@ pub mod lifetimeless {
 /// derive:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// use bevy_ecs::system::{SystemParam, StaticSystemParam};
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::system::{SystemParam, StaticSystemParam};
 /// #[derive(SystemParam)]
 /// struct GenericParam<'w,'s, T: SystemParam + 'static> {
 ///     field: StaticSystemParam<'w, 's, T>,
@@ -2172,7 +2172,7 @@ pub mod lifetimeless {
 /// fn do_thing_generically<T: SystemParam + 'static>(t: StaticSystemParam<T>) {}
 ///
 /// fn check_always_is_system<T: SystemParam + 'static>(){
-///     bevy_ecs::system::assert_is_system(do_thing_generically::<T>);
+///     falx_runtime::ecs::bevy_ecs::system::assert_is_system(do_thing_generically::<T>);
 /// }
 /// ```
 /// Note that in a real case you'd generally want
@@ -2187,8 +2187,8 @@ pub mod lifetimeless {
 ///
 /// The method which doesn't use this type will not compile:
 /// ```compile_fail
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::system::{SystemParam, StaticSystemParam};
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::system::{SystemParam, StaticSystemParam};
 ///
 /// fn do_thing_generically<T: SystemParam + 'static>(t: T) {}
 ///
@@ -2199,7 +2199,7 @@ pub mod lifetimeless {
 ///     phantom: std::marker::PhantomData<&'w &'s ()>
 /// }
 /// # fn check_always_is_system<T: SystemParam + 'static>(){
-/// #    bevy_ecs::system::assert_is_system(do_thing_generically::<T>);
+/// #    falx_runtime::ecs::bevy_ecs::system::assert_is_system(do_thing_generically::<T>);
 /// # }
 /// ```
 pub struct StaticSystemParam<'w, 's, P: SystemParam>(SystemParamItem<'w, 's, P>);
@@ -2365,12 +2365,12 @@ unsafe impl<P: SystemParam + 'static> ReadOnlySystemParam for &'_ mut SystemStat
 
 /// A [`SystemParam`] with a type that can be configured at runtime.
 ///
-/// To be useful, this must be configured using a [`DynParamBuilder`](crate::system::DynParamBuilder) to build the system using a [`SystemParamBuilder`](crate::prelude::SystemParamBuilder).
+/// To be useful, this must be configured using a [`DynParamBuilder`](crate::ecs::bevy_ecs::system::DynParamBuilder) to build the system using a [`SystemParamBuilder`](crate::ecs::bevy_ecs::prelude::SystemParamBuilder).
 ///
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, system::*};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, system::*};
 /// #
 /// # #[derive(Default, Resource)]
 /// # struct A;
@@ -2551,12 +2551,12 @@ impl DynSystemParamState {
 /// Allows a [`SystemParam::State`] to be used as a trait object for implementing [`DynSystemParam`].
 trait DynParamState: Sync + Send + Any {
     /// Applies any deferred mutations stored in this [`SystemParam`]'s state.
-    /// This is used to apply [`Commands`] during [`ApplyDeferred`](crate::prelude::ApplyDeferred).
+    /// This is used to apply [`Commands`] during [`ApplyDeferred`](crate::ecs::bevy_ecs::prelude::ApplyDeferred).
     ///
-    /// [`Commands`]: crate::prelude::Commands
+    /// [`Commands`]: crate::ecs::bevy_ecs::prelude::Commands
     fn apply(&mut self, system_meta: &SystemMeta, world: &mut World);
 
-    /// Queues any deferred mutations to be applied at the next [`ApplyDeferred`](crate::prelude::ApplyDeferred).
+    /// Queues any deferred mutations to be applied at the next [`ApplyDeferred`](crate::ecs::bevy_ecs::prelude::ApplyDeferred).
     fn queue(&mut self, system_meta: &SystemMeta, world: DeferredWorld);
 
     /// Registers any [`World`] access used by this [`SystemParam`]
@@ -2750,13 +2750,13 @@ unsafe impl SystemParam for FilteredResourcesMut<'_, '_> {
 /// used by system executors to determine what to do with a system.
 ///
 /// Returned as an error from [`SystemParam::get_param`],
-/// and handled using the unified error handling mechanisms defined in [`bevy_ecs::error`].
+/// and handled using the unified error handling mechanisms defined in [`falx_runtime::ecs::bevy_ecs::error`].
 #[derive(Debug, PartialEq, Eq, Clone, Error)]
 pub struct SystemParamValidationError {
     /// Whether the system should be skipped.
     ///
     /// If `false`, the error should be handled.
-    /// By default, this will result in a panic. See [`error`](`crate::error`) for more information.
+    /// By default, this will result in a panic. See [`error`](`crate::ecs::bevy_ecs::error`) for more information.
     ///
     /// This is the default behavior, and is suitable for system params that should *always* be valid,
     /// either because sensible fallback behavior exists (like [`Query`]) or because
@@ -2838,11 +2838,11 @@ mod tests {
     use bevy_ecs_macros::Component;
 
     use super::*;
-    use crate::query::Without;
-    use crate::resource::IsResource;
-    use crate::schedule::Schedule;
-    use crate::system::{assert_is_system, Commands, IntoSystem, System};
-    use crate::world::EntityMut;
+    use crate::ecs::bevy_ecs::query::Without;
+    use crate::ecs::bevy_ecs::resource::IsResource;
+    use crate::ecs::bevy_ecs::schedule::Schedule;
+    use crate::ecs::bevy_ecs::system::{assert_is_system, Commands, IntoSystem, System};
+    use crate::ecs::bevy_ecs::world::EntityMut;
     use core::cell::RefCell;
 
     #[test]
@@ -3144,7 +3144,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn missing_message_error() {
-        use crate::prelude::{Message, MessageReader};
+        use crate::ecs::bevy_ecs::prelude::{Message, MessageReader};
 
         #[derive(Message)]
         pub struct MissingEvent;

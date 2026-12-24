@@ -1,11 +1,12 @@
 use alloc::{format, vec::Vec};
-use bevy_platform::{hash::FixedHasher, sync::Arc};
-use bevy_ptr::OwningPtr;
+use crate::foundation::hash::FixedHasher;
+use crate::platform::sync::Arc;
+use crate::foundation::ptr::OwningPtr;
 use core::fmt::Debug;
 use indexmap::{IndexMap, IndexSet};
 use thiserror::Error;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     bundle::BundleInfo,
     change_detection::{MaybeLocation, Tick},
     component::{Component, ComponentId, Components, ComponentsRegistrator},
@@ -584,7 +585,7 @@ impl<'a, 'w> RequiredComponentsRegistrator<'a, 'w> {
         }
     }
 
-    /// Provides access to the current [`World`](crate::world::World)'s [`ComponentsRegistrator`]
+    /// Provides access to the current [`World`](crate::ecs::bevy_ecs::world::World)'s [`ComponentsRegistrator`]
     pub fn components_registrator(&mut self) -> &mut ComponentsRegistrator<'w> {
         self.components
     }
@@ -660,7 +661,7 @@ impl<'a, 'w> RequiredComponentsRegistrator<'a, 'w> {
 mod tests {
     use alloc::string::{String, ToString};
 
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         bundle::Bundle,
         component::{Component, RequiredComponentsError},
         prelude::Resource,
@@ -889,7 +890,7 @@ mod tests {
         let mut e = world.spawn_empty();
 
         // SAFETY: x_id is a valid component id
-        bevy_ptr::OwningPtr::make(X, |ptr| unsafe {
+        crate::foundation::ptr::OwningPtr::make(X, |ptr| unsafe {
             e.insert_by_id(x_id, ptr);
         });
 

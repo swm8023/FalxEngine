@@ -8,7 +8,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use crate::change_detection::{MaybeLocation, MAX_CHANGE_AGE};
+use crate::ecs::bevy_ecs::change_detection::{MaybeLocation, MAX_CHANGE_AGE};
 
 /// A value that tracks when a system ran relative to other systems.
 /// This is used to power change detection.
@@ -151,15 +151,15 @@ impl Debug for AtomicTick {
 /// # Example
 ///
 /// Here a schedule is stored in a custom resource. This way the systems in it would not have their change
-/// ticks automatically updated via [`World::check_change_ticks`](crate::world::World::check_change_ticks),
+/// ticks automatically updated via [`World::check_change_ticks`](crate::ecs::bevy_ecs::world::World::check_change_ticks),
 /// possibly causing `Tick`-related bugs on long-running apps.
 ///
 /// To fix that, add an observer for this event that calls the schedule's
-/// [`Schedule::check_change_ticks`](bevy_ecs::schedule::Schedule::check_change_ticks).
+/// [`Schedule::check_change_ticks`](falx_runtime::ecs::bevy_ecs::schedule::Schedule::check_change_ticks).
 ///
 /// ```
-/// use bevy_ecs::prelude::*;
-/// use bevy_ecs::change_detection::CheckChangeTicks;
+/// use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::change_detection::CheckChangeTicks;
 ///
 /// #[derive(Resource)]
 /// struct CustomSchedule(Schedule);
@@ -230,12 +230,12 @@ impl ComponentTicks {
     /// Manually sets the change tick.
     ///
     /// This is normally done automatically via the [`DerefMut`](core::ops::DerefMut) implementation
-    /// on [`Mut<T>`](crate::change_detection::Mut), [`ResMut<T>`](crate::change_detection::ResMut), etc.
+    /// on [`Mut<T>`](crate::ecs::bevy_ecs::change_detection::Mut), [`ResMut<T>`](crate::ecs::bevy_ecs::change_detection::ResMut), etc.
     /// However, components and resources that make use of interior mutability might require manual updates.
     ///
     /// # Example
     /// ```no_run
-    /// # use bevy_ecs::{world::World, change_detection::ComponentTicks};
+    /// # use falx_runtime::ecs::bevy_ecs::{world::World, change_detection::ComponentTicks};
     /// let world: World = unimplemented!();
     /// let component_ticks: ComponentTicks = unimplemented!();
     ///

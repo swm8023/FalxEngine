@@ -3,7 +3,7 @@ use core::{hash::BuildHasher, num::NonZeroUsize};
 
 use smallvec::SmallVec;
 
-use crate::schedule::graph::{DiGraph, GraphNodeId};
+use crate::ecs::bevy_ecs::schedule::graph::{DiGraph, GraphNodeId};
 
 /// Create an iterator over *strongly connected components* using Algorithm 3 in
 /// [A Space-Efficient Algorithm for Finding Strongly Connected Components][1] by David J. Pierce,
@@ -247,7 +247,7 @@ impl<
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use super::*;
-    use crate::schedule::graph::Direction;
+    use crate::ecs::bevy_ecs::schedule::graph::Direction;
 
     #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
     pub struct Node(i32);

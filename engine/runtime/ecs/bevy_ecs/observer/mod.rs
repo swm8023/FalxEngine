@@ -16,7 +16,7 @@ pub use distributed_storage::*;
 pub use runner::*;
 pub use system_param::*;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::MaybeLocation,
     event::Event,
     prelude::*,
@@ -32,7 +32,7 @@ impl World {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct A;
     ///
@@ -68,7 +68,7 @@ impl World {
         );
     }
 
-    /// Triggers the given [`Event`] using the given [`Trigger`](crate::event::Trigger), which will run any [`Observer`]s watching for it.
+    /// Triggers the given [`Event`] using the given [`Trigger`](crate::ecs::bevy_ecs::event::Trigger), which will run any [`Observer`]s watching for it.
     ///
     /// For a variant that borrows the `event` rather than consuming it, use [`World::trigger_ref`] instead.
     #[track_caller]
@@ -89,7 +89,7 @@ impl World {
         );
     }
 
-    /// Triggers the given mutable [`Event`] reference using the given mutable [`Trigger`](crate::event::Trigger) reference, which
+    /// Triggers the given mutable [`Event`] reference using the given mutable [`Trigger`](crate::ecs::bevy_ecs::event::Trigger) reference, which
     /// will run any [`Observer`]s watching for it.
     ///
     /// Compared to [`World::trigger`], this method is most useful when it's necessary to check
@@ -120,7 +120,7 @@ impl World {
     /// storage, as it aliases with the returned [`CachedObservers`] reference.
     unsafe fn split_for_event(
         &mut self,
-        event_key: crate::event::EventKey,
+        event_key: crate::ecs::bevy_ecs::event::EventKey,
     ) -> Option<(DeferredWorld<'_>, &CachedObservers)> {
         let world_cell = self.as_unsafe_world_cell();
         let observers = world_cell.observers();
@@ -148,9 +148,9 @@ impl World {
     #[track_caller]
     pub unsafe fn trigger_dynamic(
         &mut self,
-        event_key: crate::event::EventKey,
-        mut event_data: bevy_ptr::PtrMut,
-        mut trigger_data: bevy_ptr::PtrMut,
+        event_key: crate::ecs::bevy_ecs::event::EventKey,
+        mut event_data: crate::foundation::ptr::PtrMut,
+        mut trigger_data: crate::foundation::ptr::PtrMut,
     ) {
         // SAFETY: We have exclusive access via `&mut self` and will not
         // access observer storage through the returned `DeferredWorld`.
@@ -199,10 +199,10 @@ impl World {
     #[track_caller]
     pub unsafe fn trigger_dynamic_targets(
         &mut self,
-        event_key: crate::event::EventKey,
+        event_key: crate::ecs::bevy_ecs::event::EventKey,
         entity: Entity,
-        event_data: bevy_ptr::PtrMut,
-        trigger_data: bevy_ptr::PtrMut,
+        event_data: crate::foundation::ptr::PtrMut,
+        trigger_data: crate::foundation::ptr::PtrMut,
     ) {
         // SAFETY: We have exclusive access via `&mut self` and will not
         // access observer storage through the returned `DeferredWorld`.
@@ -220,7 +220,7 @@ impl World {
         // - caller guarantees `event_data` and `trigger_data` are valid
         // - `trigger_entity_internal` increments the trigger id
         unsafe {
-            crate::event::trigger_entity_internal(
+            crate::ecs::bevy_ecs::event::trigger_entity_internal(
                 world,
                 observers,
                 event_data,
@@ -237,7 +237,7 @@ impl World {
     /// Fires global, entity-scoped, and component-scoped observers.
     /// Dynamic equivalent of [`EntityComponentsTrigger`].
     ///
-    /// [`EntityComponentsTrigger`]: crate::event::EntityComponentsTrigger
+    /// [`EntityComponentsTrigger`]: crate::ecs::bevy_ecs::event::EntityComponentsTrigger
     ///
     /// # Safety
     ///
@@ -248,11 +248,11 @@ impl World {
     #[track_caller]
     pub unsafe fn trigger_dynamic_targets_components(
         &mut self,
-        event_key: crate::event::EventKey,
+        event_key: crate::ecs::bevy_ecs::event::EventKey,
         entity: Entity,
-        components: &[crate::component::ComponentId],
-        mut event_data: bevy_ptr::PtrMut,
-        mut trigger_data: bevy_ptr::PtrMut,
+        components: &[crate::ecs::bevy_ecs::component::ComponentId],
+        mut event_data: crate::foundation::ptr::PtrMut,
+        mut trigger_data: crate::foundation::ptr::PtrMut,
     ) {
         // SAFETY: We have exclusive access via `&mut self` and will not
         // access observer storage through the returned `DeferredWorld`.
@@ -270,7 +270,7 @@ impl World {
         // - caller guarantees `event_data` and `trigger_data` are valid
         // - `trigger_entity_internal` increments the trigger id
         unsafe {
-            crate::event::trigger_entity_internal(
+            crate::ecs::bevy_ecs::event::trigger_entity_internal(
                 world.reborrow(),
                 observers,
                 event_data.reborrow(),
@@ -471,9 +471,9 @@ mod tests {
     use alloc::{vec, vec::Vec};
     use core::{any::type_name, marker::PhantomData};
 
-    use bevy_ptr::OwningPtr;
+    use crate::foundation::ptr::OwningPtr;
 
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         archetype::{Archetype, ArchetypeId},
         change_detection::MaybeLocation,
         error::Result,
@@ -954,20 +954,20 @@ mod tests {
         let event_id = world.register_component_with_descriptor(
             // SAFETY: u32 layout with no drop
             unsafe {
-                crate::component::ComponentDescriptor::new_with_layout(
+                crate::ecs::bevy_ecs::component::ComponentDescriptor::new_with_layout(
                     "DynamicEvent",
-                    crate::component::StorageType::Table,
+                    crate::ecs::bevy_ecs::component::StorageType::Table,
                     Layout::new::<u32>(),
                     None,
                     false,
                     false,
-                    crate::component::ComponentCloneBehavior::Ignore,
+                    crate::ecs::bevy_ecs::component::ComponentCloneBehavior::Ignore,
                     None,
                 )
             },
         );
         // SAFETY: event_id was just registered for use as an event
-        let event_key = unsafe { crate::event::EventKey::new(event_id) };
+        let event_key = unsafe { crate::ecs::bevy_ecs::event::EventKey::new(event_id) };
 
         // SAFETY: event_key was just created, observer reads event_data as u32
         let observe = unsafe {
@@ -989,8 +989,8 @@ mod tests {
         unsafe {
             world.trigger_dynamic(
                 event_key,
-                bevy_ptr::PtrMut::from(&mut event_data),
-                bevy_ptr::PtrMut::from(&mut trigger_data),
+                crate::foundation::ptr::PtrMut::from(&mut event_data),
+                crate::foundation::ptr::PtrMut::from(&mut trigger_data),
             );
         }
 
@@ -1009,20 +1009,20 @@ mod tests {
         let event_id = world.register_component_with_descriptor(
             // SAFETY: u32 layout with no drop
             unsafe {
-                crate::component::ComponentDescriptor::new_with_layout(
+                crate::ecs::bevy_ecs::component::ComponentDescriptor::new_with_layout(
                     "DynamicEntityEvent",
-                    crate::component::StorageType::Table,
+                    crate::ecs::bevy_ecs::component::StorageType::Table,
                     Layout::new::<u32>(),
                     None,
                     false,
                     false,
-                    crate::component::ComponentCloneBehavior::Ignore,
+                    crate::ecs::bevy_ecs::component::ComponentCloneBehavior::Ignore,
                     None,
                 )
             },
         );
         // SAFETY: event_id was just registered for use as an event
-        let event_key = unsafe { crate::event::EventKey::new(event_id) };
+        let event_key = unsafe { crate::ecs::bevy_ecs::event::EventKey::new(event_id) };
 
         let target = world.spawn_empty().id();
         let other = world.spawn_empty().id();
@@ -1062,8 +1062,8 @@ mod tests {
             world.trigger_dynamic_targets(
                 event_key,
                 target,
-                bevy_ptr::PtrMut::from(&mut event_data),
-                bevy_ptr::PtrMut::from(&mut trigger_data),
+                crate::foundation::ptr::PtrMut::from(&mut event_data),
+                crate::foundation::ptr::PtrMut::from(&mut trigger_data),
             );
         }
 
@@ -1080,8 +1080,8 @@ mod tests {
             world.trigger_dynamic_targets(
                 event_key,
                 other,
-                bevy_ptr::PtrMut::from(&mut event_data),
-                bevy_ptr::PtrMut::from(&mut trigger_data),
+                crate::foundation::ptr::PtrMut::from(&mut event_data),
+                crate::foundation::ptr::PtrMut::from(&mut trigger_data),
             );
         }
 
@@ -1100,33 +1100,33 @@ mod tests {
         let event_id = world.register_component_with_descriptor(
             // SAFETY: u32 layout with no drop
             unsafe {
-                crate::component::ComponentDescriptor::new_with_layout(
+                crate::ecs::bevy_ecs::component::ComponentDescriptor::new_with_layout(
                     "DynamicComponentEvent",
-                    crate::component::StorageType::Table,
+                    crate::ecs::bevy_ecs::component::StorageType::Table,
                     Layout::new::<u32>(),
                     None,
                     false,
                     false,
-                    crate::component::ComponentCloneBehavior::Ignore,
+                    crate::ecs::bevy_ecs::component::ComponentCloneBehavior::Ignore,
                     None,
                 )
             },
         );
         // SAFETY: event_id was just registered for use as an event
-        let event_key = unsafe { crate::event::EventKey::new(event_id) };
+        let event_key = unsafe { crate::ecs::bevy_ecs::event::EventKey::new(event_id) };
 
         // Register a dynamic component to scope an observer to.
         let comp_id = world.register_component_with_descriptor(
             // SAFETY: ZST layout with no drop
             unsafe {
-                crate::component::ComponentDescriptor::new_with_layout(
+                crate::ecs::bevy_ecs::component::ComponentDescriptor::new_with_layout(
                     "DynamicComp",
-                    crate::component::StorageType::Table,
+                    crate::ecs::bevy_ecs::component::StorageType::Table,
                     Layout::new::<()>(),
                     None,
                     false,
                     false,
-                    crate::component::ComponentCloneBehavior::Ignore,
+                    crate::ecs::bevy_ecs::component::ComponentCloneBehavior::Ignore,
                     None,
                 )
             },
@@ -1170,8 +1170,8 @@ mod tests {
                 event_key,
                 target,
                 &[comp_id],
-                bevy_ptr::PtrMut::from(&mut event_data),
-                bevy_ptr::PtrMut::from(&mut trigger_data),
+                crate::foundation::ptr::PtrMut::from(&mut event_data),
+                crate::foundation::ptr::PtrMut::from(&mut trigger_data),
             );
         }
 
@@ -1189,8 +1189,8 @@ mod tests {
                 event_key,
                 target,
                 &[],
-                bevy_ptr::PtrMut::from(&mut event_data),
-                bevy_ptr::PtrMut::from(&mut trigger_data),
+                crate::foundation::ptr::PtrMut::from(&mut event_data),
+                crate::foundation::ptr::PtrMut::from(&mut trigger_data),
             );
         }
 
@@ -1449,7 +1449,7 @@ mod tests {
         fn on_add(add: On<Add<A>>, mut commands: Commands) {
             commands
                 .entity(add.entity)
-                .with_related_entities::<crate::hierarchy::ChildOf>(|rsc| {
+                .with_related_entities::<crate::ecs::bevy_ecs::hierarchy::ChildOf>(|rsc| {
                     rsc.spawn_empty();
                 });
         }
@@ -1931,10 +1931,10 @@ mod tests {
         let mut world = World::new();
         world.add_observer(DespawnObserversOnInit(0));
 
-        use crate::change_detection::{CheckChangeTicks, Tick};
-        use crate::system::{RunSystemError, SystemAccess, SystemStateFlags};
-        use crate::world::unsafe_world_cell::UnsafeWorldCell;
-        use bevy_utils::prelude::DebugName;
+        use crate::ecs::bevy_ecs::change_detection::{CheckChangeTicks, Tick};
+        use crate::ecs::bevy_ecs::system::{RunSystemError, SystemAccess, SystemStateFlags};
+        use crate::ecs::bevy_ecs::world::unsafe_world_cell::UnsafeWorldCell;
+        use crate::foundation::utils::DebugName;
 
         #[expect(unused, reason = "This will only trigger UB if it has nonzero size")]
         struct DespawnObserversOnInit(usize);

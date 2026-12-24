@@ -1,7 +1,7 @@
 //! Contains types that allow disjoint mutable access to a [`World`].
 
 use super::{Mut, Ref, World, WorldId};
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::{Archetype, Archetypes},
     bundle::Bundles,
     change_detection::{
@@ -21,8 +21,8 @@ use crate::{
     storage::{ComponentSparseSet, Storages, Table},
     system::Commands,
 };
-use bevy_platform::sync::atomic::Ordering;
-use bevy_ptr::{Ptr, UnsafeCellDeref};
+use crate::platform::sync::atomic::Ordering;
+use crate::foundation::ptr::{Ptr, UnsafeCellDeref};
 use core::{any::TypeId, cell::UnsafeCell, fmt::Debug, marker::PhantomData, ptr::NonNull};
 use thiserror::Error;
 
@@ -41,9 +41,9 @@ use thiserror::Error;
 ///
 /// This alone is not enough to implement bevy systems where multiple systems can access *disjoint* parts of the world concurrently. For this, bevy stores all values of
 /// resources and components (and [`ComponentTicks`]) in [`UnsafeCell`]s, and carefully validates disjoint access patterns using
-/// APIs like [`System::initialize`](crate::system::System::initialize).
+/// APIs like [`System::initialize`](crate::ecs::bevy_ecs::system::System::initialize).
 ///
-/// A system then can be executed using [`System::run_unsafe`](crate::system::System::run_unsafe) with a `&World` and use methods with interior mutability to access resource values.
+/// A system then can be executed using [`System::run_unsafe`](crate::ecs::bevy_ecs::system::System::run_unsafe) with a `&World` and use methods with interior mutability to access resource values.
 ///
 /// ### Example Usage
 ///
@@ -52,11 +52,11 @@ use thiserror::Error;
 /// safely hand out mutable references.
 ///
 /// ```
-/// use bevy_ecs::world::World;
-/// use bevy_ecs::change_detection::Mut;
-/// use bevy_ecs::resource::Resource;
-/// use bevy_ecs::component::Mutable;
-/// use bevy_ecs::world::unsafe_world_cell::UnsafeWorldCell;
+/// use falx_runtime::ecs::bevy_ecs::world::World;
+/// use falx_runtime::ecs::bevy_ecs::change_detection::Mut;
+/// use falx_runtime::ecs::bevy_ecs::resource::Resource;
+/// use falx_runtime::ecs::bevy_ecs::component::Mutable;
+/// use falx_runtime::ecs::bevy_ecs::world::unsafe_world_cell::UnsafeWorldCell;
 ///
 /// // INVARIANT: existence of this struct means that users of it are the only ones being able to access resources in the world
 /// struct OnlyResourceAccessWorld<'w>(UnsafeWorldCell<'w>);
@@ -198,8 +198,8 @@ impl<'w> UnsafeWorldCell<'w> {
     ///
     /// Calling this method implies mutable access to the *whole* world (see first point on safety section
     /// below), which includes all entities, components, and resources. Notably, calling this on
-    /// [`WorldQuery::init_fetch`](crate::query::WorldQuery::init_fetch) and
-    /// [`SystemParam::get_param`](crate::system::SystemParam::get_param) are most likely *unsound* unless
+    /// [`WorldQuery::init_fetch`](crate::ecs::bevy_ecs::query::WorldQuery::init_fetch) and
+    /// [`SystemParam::get_param`](crate::ecs::bevy_ecs::system::SystemParam::get_param) are most likely *unsound* unless
     /// you can prove that the underlying [`World`] is exclusive, which in normal circumstances is not.
     ///
     /// # Safety
@@ -220,7 +220,7 @@ impl<'w> UnsafeWorldCell<'w> {
     ///
     /// [//]: # (This test fails miri.)
     /// ```no_run
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Component)] struct Player;
     /// # fn store_but_dont_use<T>(_: T) {}
     /// # let mut world = World::new();
@@ -400,7 +400,7 @@ impl<'w> UnsafeWorldCell<'w> {
     ///
     /// See [`World::last_change_tick()`].
     ///
-    /// [`System`]: crate::system::System
+    /// [`System`]: crate::ecs::bevy_ecs::system::System
     #[inline]
     pub fn last_change_tick(self) -> Tick {
         // SAFETY:
@@ -1269,7 +1269,7 @@ impl<'w> UnsafeEntityCell<'w> {
 /// Error that may be returned when calling [`UnsafeEntityCell::get_mut_by_id`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum GetEntityMutByIdError {
-    /// The [`ComponentInfo`](crate::component::ComponentInfo) could not be found.
+    /// The [`ComponentInfo`](crate::ecs::bevy_ecs::component::ComponentInfo) could not be found.
     #[error("the `ComponentInfo` could not be found")]
     InfoNotFound,
     /// The [`Component`] is immutable. Creating a mutable reference violates its

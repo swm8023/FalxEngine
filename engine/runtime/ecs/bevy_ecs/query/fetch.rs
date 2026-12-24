@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::{Archetype, Archetypes},
     bundle::Bundle,
     change_detection::{
@@ -19,8 +19,8 @@ use crate::{
         FilteredEntityMut, FilteredEntityRef, Mut, Ref, World,
     },
 };
-use bevy_ptr::{ThinSlicePtr, UnsafeCellDeref};
-use bevy_utils::prelude::DebugName;
+use crate::foundation::ptr::{ThinSlicePtr, UnsafeCellDeref};
+use crate::foundation::utils::DebugName;
 use core::{cell::UnsafeCell, iter, marker::PhantomData, ops::Range, panic::Location};
 use variadics_please::all_tuples;
 
@@ -77,8 +77,8 @@ use variadics_please::all_tuples;
 /// This trait can only be derived for structs, if each field also implements `QueryData`.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// use bevy_ecs::query::QueryData;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::query::QueryData;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -99,7 +99,7 @@ use variadics_please::all_tuples;
 ///         q.component_a;
 ///     }
 /// }
-/// # bevy_ecs::system::assert_is_system(my_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system);
 /// ```
 ///
 /// ## Macro expansion
@@ -120,8 +120,8 @@ use variadics_please::all_tuples;
 /// Simply adding mutable references to a derived `QueryData` will result in a compilation error:
 ///
 /// ```compile_fail
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::query::QueryData;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::query::QueryData;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -136,8 +136,8 @@ use variadics_please::all_tuples;
 /// This will also create three more structs that will be used for accessing the query immutably (see table above).
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::query::QueryData;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::query::QueryData;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -156,8 +156,8 @@ use variadics_please::all_tuples;
 ///
 /// For mutable queries it may be done like this:
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::query::QueryData;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::query::QueryData;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -176,7 +176,7 @@ use variadics_please::all_tuples;
 /// will only generate a contiguous item for the (original) read only version.
 ///
 /// To understand contiguous iteration refer to
-/// [`Query::contiguous_iter`](`crate::system::Query::contiguous_iter`)
+/// [`Query::contiguous_iter`](`crate::ecs::bevy_ecs::system::Query::contiguous_iter`)
 ///
 /// ## Adding methods to query items
 ///
@@ -186,8 +186,8 @@ use variadics_please::all_tuples;
 /// generated structs.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::query::QueryData;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::query::QueryData;
 /// #
 /// #[derive(Component)]
 /// struct Health(f32);
@@ -231,7 +231,7 @@ use variadics_please::all_tuples;
 ///         println!("Total (mut): {}", health.total());
 ///     }
 /// }
-/// # bevy_ecs::system::assert_is_system(my_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system);
 /// ```
 ///
 /// ## Deriving traits for query items
@@ -241,8 +241,8 @@ use variadics_please::all_tuples;
 /// This will apply the listed derivable traits to the query item structs.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::query::QueryData;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::query::QueryData;
 /// #
 /// # #[derive(Component, Debug)]
 /// # struct ComponentA;
@@ -268,8 +268,8 @@ use variadics_please::all_tuples;
 /// This means that a `QueryData` can also be used as a subquery, potentially in multiple places.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::query::QueryData;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::query::QueryData;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -298,7 +298,7 @@ use variadics_please::all_tuples;
 /// `PhantomData<T>` types, this pattern can be used with this macro.
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, query::QueryData};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, query::QueryData};
 /// # use std::marker::PhantomData;
 /// #[derive(QueryData)]
 /// pub struct GenericQuery<T> {
@@ -306,7 +306,7 @@ use variadics_please::all_tuples;
 ///     marker: PhantomData<T>,
 /// }
 /// # fn my_system(q: Query<GenericQuery<()>>) {}
-/// # bevy_ecs::system::assert_is_system(my_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system);
 /// ```
 ///
 /// # Safety
@@ -328,7 +328,7 @@ pub unsafe trait QueryData: WorldQuery {
     /// Returns true if (and only if) this query data relies strictly on archetypes to limit which
     /// entities are accessed by the Query.
     ///
-    /// This enables optimizations for [`QueryIter`](`crate::query::QueryIter`) that rely on knowing exactly how
+    /// This enables optimizations for [`QueryIter`](`crate::ecs::bevy_ecs::query::QueryIter`) that rely on knowing exactly how
     /// many elements are being iterated (such as `Iterator::collect()`).
     ///
     /// If this is `true`, then [`QueryData::fetch`] must always return `Some`.
@@ -355,7 +355,7 @@ pub unsafe trait QueryData: WorldQuery {
     /// This is used by [`WorldQuery`] types like [`FilteredEntityRef`]
     /// and [`FilteredEntityMut`] to support dynamic access.
     ///
-    /// Called when constructing a [`QueryLens`](crate::system::QueryLens) or calling [`QueryState::from_builder`](super::QueryState::from_builder)
+    /// Called when constructing a [`QueryLens`](crate::ecs::bevy_ecs::system::QueryLens) or calling [`QueryState::from_builder`](super::QueryState::from_builder)
     fn provide_extra_access(
         _state: &mut Self::State,
         _access: &mut Access,
@@ -396,8 +396,8 @@ pub unsafe trait QueryData: WorldQuery {
 /// values, which may be used to apply simd-operations.
 ///
 /// Contiguous iteration may be done via:
-/// - [`Query::contiguous_iter`](crate::system::Query::contiguous_iter),
-/// - [`Query::contiguous_iter_mut`](crate::system::Query::contiguous_iter_mut),
+/// - [`Query::contiguous_iter`](crate::ecs::bevy_ecs::system::Query::contiguous_iter),
+/// - [`Query::contiguous_iter_mut`](crate::ecs::bevy_ecs::system::Query::contiguous_iter_mut),
 ///
 // NOTE: Even though all component references (&T, &mut T) implement this trait, it won't be executed for
 // SparseSet components because in that case the query is not dense.
@@ -439,7 +439,7 @@ pub trait ContiguousQueryData: ArchetypeQueryData + IterQueryData {
 /// It is therefore unsound to offer an [`Iterator`] for a [`QueryData`] for which only one instance may be alive concurrently.
 ///
 /// To iterate over a [`QueryData`] that does not implement [`IterQueryData`],
-/// use the [`QueryIter::fetch_next()`](crate::query::QueryIter::fetch_next) method.
+/// use the [`QueryIter::fetch_next()`](crate::ecs::bevy_ecs::query::QueryIter::fetch_next) method.
 ///
 /// For `QueryData` that implement this trait, [`QueryData::fetch`] may be called for one entity while an item is still alive for a different entity.
 ///
@@ -495,7 +495,7 @@ pub trait ReleaseStateQueryData: QueryData {
 /// A marker trait to indicate that the query data filters at an archetype level.
 ///
 /// This is needed to implement [`ExactSizeIterator`] for
-/// [`QueryIter`](crate::query::QueryIter) that contains archetype-level filters.
+/// [`QueryIter`](crate::ecs::bevy_ecs::query::QueryIter) that contains archetype-level filters.
 ///
 /// The trait must only be implemented for query data where its corresponding [`QueryData::IS_ARCHETYPAL`] is [`prim@true`].
 pub trait ArchetypeQueryData: QueryData {}
@@ -737,19 +737,19 @@ impl ArchetypeQueryData for EntityLocation {}
 /// The `SpawnDetails` query parameter fetches the [`Tick`] the entity was spawned at.
 ///
 /// To evaluate whether the spawn happened since the last time the system ran, the system
-/// param [`SystemChangeTick`](bevy_ecs::system::SystemChangeTick) needs to be used.
+/// param [`SystemChangeTick`](falx_runtime::ecs::bevy_ecs::system::SystemChangeTick) needs to be used.
 ///
 /// If the query should filter for spawned entities instead, use the
-/// [`Spawned`](bevy_ecs::query::Spawned) query filter instead.
+/// [`Spawned`](falx_runtime::ecs::bevy_ecs::query::Spawned) query filter instead.
 ///
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::entity::Entity;
-/// # use bevy_ecs::system::Query;
-/// # use bevy_ecs::query::Spawned;
-/// # use bevy_ecs::query::SpawnDetails;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::entity::Entity;
+/// # use falx_runtime::ecs::bevy_ecs::system::Query;
+/// # use falx_runtime::ecs::bevy_ecs::query::Spawned;
+/// # use falx_runtime::ecs::bevy_ecs::query::SpawnDetails;
 ///
 /// fn print_spawn_details(query: Query<(Entity, SpawnDetails)>) {
 ///     for (entity, spawn_details) in &query {
@@ -768,7 +768,7 @@ impl ArchetypeQueryData for EntityLocation {}
 ///     }
 /// }
 ///
-/// # bevy_ecs::system::assert_is_system(print_spawn_details);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(print_spawn_details);
 /// ```
 #[derive(Clone, Copy, Debug)]
 pub struct SpawnDetails {
@@ -2816,8 +2816,8 @@ impl<'__w, T: Component<Mutability = Mutable>> ContiguousQueryData for Mut<'__w,
 /// to prevent mutable aliasing.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::query::NestedQuery;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::query::NestedQuery;
 /// #
 /// # #[derive(Component)]
 /// # struct A;
@@ -2830,8 +2830,8 @@ impl<'__w, T: Component<Mutability = Mutable>> ContiguousQueryData for Mut<'__w,
 /// ```
 ///
 /// ```compile_fail
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::query::NestedQuery;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::query::NestedQuery;
 /// #
 /// # #[derive(Component)]
 /// # struct A;
@@ -2850,8 +2850,8 @@ impl<'__w, T: Component<Mutability = Mutable>> ContiguousQueryData for Mut<'__w,
 /// and we can use the query in methods on that struct.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::query::{NestedQuery, QueryData, QueryFilter, ReadOnlyQueryData};
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::query::{NestedQuery, QueryData, QueryFilter, ReadOnlyQueryData};
 /// #
 /// # #[derive(Component)]
 /// # struct Data(usize);
@@ -2893,7 +2893,7 @@ impl<'__w, T: Component<Mutability = Mutable>> ContiguousQueryData for Mut<'__w,
 /// you can implement `QueryData` manually by delegating to `NestedQuery`.
 ///
 /// ```
-/// # use bevy_ecs::{
+/// # use falx_runtime::ecs::bevy_ecs::{
 /// #     archetype::Archetype,
 /// #     change_detection::Tick,
 /// #     component::{ComponentId, Components},
@@ -3403,10 +3403,10 @@ impl<T: ContiguousQueryData> ContiguousQueryData for Option<T> {
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::query::Has;
-/// # use bevy_ecs::system::IntoSystem;
-/// # use bevy_ecs::system::Query;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::query::Has;
+/// # use falx_runtime::ecs::bevy_ecs::system::IntoSystem;
+/// # use falx_runtime::ecs::bevy_ecs::system::Query;
 /// #
 /// # #[derive(Component)]
 /// # struct IsHungry;
@@ -3422,14 +3422,14 @@ impl<T: ContiguousQueryData> ContiguousQueryData for Option<T> {
 ///         }
 ///     }
 /// }
-/// # bevy_ecs::system::assert_is_system(food_entity_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(food_entity_system);
 /// ```
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::query::Has;
-/// # use bevy_ecs::system::IntoSystem;
-/// # use bevy_ecs::system::Query;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::query::Has;
+/// # use falx_runtime::ecs::bevy_ecs::system::IntoSystem;
+/// # use falx_runtime::ecs::bevy_ecs::system::Query;
 /// #
 /// # #[derive(Component)]
 /// # struct Alpha{has_beta: bool};
@@ -3446,7 +3446,7 @@ impl<T: ContiguousQueryData> ContiguousQueryData for Option<T> {
 ///         beta.has_alpha = has_alpha;
 ///     }
 /// }
-/// # bevy_ecs::system::assert_is_system(alphabet_entity_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(alphabet_entity_system);
 /// ```
 pub struct Has<T>(PhantomData<T>);
 
@@ -4298,13 +4298,13 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::batching::BatchingStrategy;
-    use crate::change_detection::DetectChanges;
-    use crate::query::{QueryNotDenseError, Without};
-    use crate::system::{assert_is_system, Query};
+    use crate::ecs::bevy_ecs::batching::BatchingStrategy;
+    use crate::ecs::bevy_ecs::change_detection::DetectChanges;
+    use crate::ecs::bevy_ecs::query::{QueryNotDenseError, Without};
+    use crate::ecs::bevy_ecs::system::{assert_is_system, Query};
     use alloc::sync::Arc;
     use alloc::{vec, vec::Vec};
-    use bevy_ecs::prelude::Schedule;
+    use crate::ecs::bevy_ecs::prelude::Schedule;
     use bevy_ecs_macros::QueryData;
     use fixedbitset::FixedBitSet;
 
@@ -4732,7 +4732,7 @@ mod tests {
         pub struct D(i32);
 
         // Build a task pool.
-        bevy_tasks::ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        crate::foundation::tasks::ComputeTaskPool::get_or_init(crate::foundation::tasks::TaskPool::new);
 
         // Spawn a world with a couple of tables.
         let mut world = World::new();
@@ -4773,7 +4773,7 @@ mod tests {
         struct C(i32);
 
         // Build a task pool.
-        bevy_tasks::ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        crate::foundation::tasks::ComputeTaskPool::get_or_init(crate::foundation::tasks::TaskPool::new);
 
         // Spawn 1000 entities in a single table.
         let mut world = World::new();
@@ -4831,7 +4831,7 @@ mod tests {
         struct CExtra2;
 
         // Build a task pool.
-        bevy_tasks::ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        crate::foundation::tasks::ComputeTaskPool::get_or_init(crate::foundation::tasks::TaskPool::new);
 
         // We have four tables:
         // 1. Entities [0, 120): `CMain`
@@ -4958,7 +4958,7 @@ mod tests {
         struct CExtra7;
 
         // Build a task pool.
-        bevy_tasks::ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        crate::foundation::tasks::ComputeTaskPool::get_or_init(crate::foundation::tasks::TaskPool::new);
 
         // Spawn our entities. We will have 256 different entities, each of
         // which has its own table.
@@ -5057,7 +5057,7 @@ mod tests {
         struct S;
 
         // Build a task pool.
-        bevy_tasks::ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        crate::foundation::tasks::ComputeTaskPool::get_or_init(crate::foundation::tasks::TaskPool::new);
 
         // Spawn a world with those two components.
         let mut world = World::new();

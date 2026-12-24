@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::Archetype,
     bundle::{Bundle, BundleRemover, InsertMode},
     change_detection::MaybeLocation,
@@ -9,9 +9,9 @@ use crate::{
     world::World,
 };
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
-use bevy_platform::collections::{hash_map::Entry, HashMap, HashSet};
-use bevy_ptr::{Ptr, PtrMut};
-use bevy_utils::prelude::DebugName;
+use crate::foundation::collections::{hash_map::Entry, HashMap, HashSet};
+use crate::foundation::ptr::{Ptr, PtrMut};
+use crate::foundation::utils::DebugName;
 use bumpalo::Bump;
 use core::{any::TypeId, cell::LazyCell, ops::Range};
 use derive_more::From;
@@ -55,7 +55,7 @@ impl<'a> SourceComponent<'a> {
     /// Returns a reference to the component on the source entity as [`&dyn Reflect`](bevy_reflect::Reflect).
     ///
     /// Will return `None` if:
-    /// - World does not have [`AppTypeRegistry`](`crate::reflect::AppTypeRegistry`).
+    /// - World does not have [`AppTypeRegistry`](`crate::ecs::bevy_ecs::reflect::AppTypeRegistry`).
     /// - Component does not implement [`ReflectFromPtr`](bevy_reflect::ReflectFromPtr).
     /// - Component is not registered.
     /// - Component does not have [`TypeId`]
@@ -77,7 +77,7 @@ impl<'a> SourceComponent<'a> {
 
 /// Context for component clone handlers.
 ///
-/// Provides fast access to useful resources like [`AppTypeRegistry`](crate::reflect::AppTypeRegistry)
+/// Provides fast access to useful resources like [`AppTypeRegistry`](crate::ecs::bevy_ecs::reflect::AppTypeRegistry)
 /// and allows component clone handler to get information about component being cloned.
 pub struct ComponentCloneCtx<'a, 'b> {
     component_id: ComponentId,
@@ -92,7 +92,7 @@ pub struct ComponentCloneCtx<'a, 'b> {
     state: &'a mut EntityClonerState,
     mapper: &'a mut dyn EntityMapper,
     #[cfg(feature = "bevy_reflect")]
-    type_registry: Option<&'a crate::reflect::AppTypeRegistry>,
+    type_registry: Option<&'a crate::ecs::bevy_ecs::reflect::AppTypeRegistry>,
     #[cfg(not(feature = "bevy_reflect"))]
     #[expect(dead_code, reason = "type_registry is only used with bevy_reflect")]
     type_registry: Option<&'a ()>,
@@ -115,7 +115,7 @@ impl<'a, 'b> ComponentCloneCtx<'a, 'b> {
         component_info: &'a ComponentInfo,
         entity_cloner: &'a mut EntityClonerState,
         mapper: &'a mut dyn EntityMapper,
-        #[cfg(feature = "bevy_reflect")] type_registry: Option<&'a crate::reflect::AppTypeRegistry>,
+        #[cfg(feature = "bevy_reflect")] type_registry: Option<&'a crate::ecs::bevy_ecs::reflect::AppTypeRegistry>,
         #[cfg(not(feature = "bevy_reflect"))] type_registry: Option<&'a ()>,
     ) -> Self {
         Self {
@@ -165,8 +165,8 @@ impl<'a, 'b> ComponentCloneCtx<'a, 'b> {
     }
 
     /// Returns true if the [`EntityCloner`] is configured to recursively clone entities. When this is enabled,
-    /// entities stored in a cloned entity's [`RelationshipTarget`](crate::relationship::RelationshipTarget) component with
-    /// [`RelationshipTarget::LINKED_SPAWN`](crate::relationship::RelationshipTarget::LINKED_SPAWN) will also be cloned.
+    /// entities stored in a cloned entity's [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget) component with
+    /// [`RelationshipTarget::LINKED_SPAWN`](crate::ecs::bevy_ecs::relationship::RelationshipTarget::LINKED_SPAWN) will also be cloned.
     #[inline]
     pub fn linked_cloning(&self) -> bool {
         self.state.linked_cloning
@@ -235,7 +235,7 @@ impl<'a, 'b> ComponentCloneCtx<'a, 'b> {
     ///
     /// # Panics
     /// This will panic if:
-    /// - World does not have [`AppTypeRegistry`](`crate::reflect::AppTypeRegistry`).
+    /// - World does not have [`AppTypeRegistry`](`crate::ecs::bevy_ecs::reflect::AppTypeRegistry`).
     /// - Component does not implement [`ReflectFromPtr`](bevy_reflect::ReflectFromPtr).
     /// - Source component does not have [`TypeId`].
     /// - Passed component's [`TypeId`] does not match source component [`TypeId`].
@@ -279,11 +279,11 @@ impl<'a, 'b> ComponentCloneCtx<'a, 'b> {
         self.target_component_written = true;
     }
 
-    /// Returns [`AppTypeRegistry`](`crate::reflect::AppTypeRegistry`) if it exists in the world.
+    /// Returns [`AppTypeRegistry`](`crate::ecs::bevy_ecs::reflect::AppTypeRegistry`) if it exists in the world.
     ///
     /// NOTE: Prefer this method instead of manually reading the resource from the world.
     #[cfg(feature = "bevy_reflect")]
-    pub fn type_registry(&self) -> Option<&crate::reflect::AppTypeRegistry> {
+    pub fn type_registry(&self) -> Option<&crate::ecs::bevy_ecs::reflect::AppTypeRegistry> {
         self.type_registry
     }
 
@@ -295,7 +295,7 @@ impl<'a, 'b> ComponentCloneCtx<'a, 'b> {
     }
 
     /// Queues a deferred clone operation, which will run with exclusive [`World`] access immediately after calling the clone handler for each component on an entity.
-    /// This exists, despite its similarity to [`Commands`](crate::system::Commands), to provide access to the entity mapper in the current context.
+    /// This exists, despite its similarity to [`Commands`](crate::ecs::bevy_ecs::system::Commands), to provide access to the entity mapper in the current context.
     pub fn queue_deferred(
         &mut self,
         deferred: impl FnOnce(&mut World, &mut dyn EntityMapper) + 'static,
@@ -317,8 +317,8 @@ impl<'a, 'b> ComponentCloneCtx<'a, 'b> {
 /// After configuration is complete an entity can be cloned using [`Self::clone_entity`].
 ///
 ///```
-/// use bevy_ecs::prelude::*;
-/// use bevy_ecs::entity::EntityCloner;
+/// use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::entity::EntityCloner;
 ///
 /// #[derive(Component, Clone, PartialEq, Eq)]
 /// struct A {
@@ -343,14 +343,14 @@ impl<'a, 'b> ComponentCloneCtx<'a, 'b> {
 ///
 /// It should be noted that if `Component` is implemented manually or if `Clone` implementation is conditional
 /// (like when deriving `Clone` for a type with a generic parameter without `Clone` bound),
-/// the component will be cloned using the [default cloning strategy](crate::component::ComponentCloneBehavior::global_default_fn).
+/// the component will be cloned using the [default cloning strategy](crate::ecs::bevy_ecs::component::ComponentCloneBehavior::global_default_fn).
 /// To use `Clone`-based handler ([`ComponentCloneBehavior::clone`]) in this case it should be set manually using one
 /// of the methods mentioned in the [Clone Behaviors](#Clone-Behaviors) section
 ///
 /// Here's an example of how to do it using [`clone_behavior`](Component::clone_behavior):
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::component::{StorageType, ComponentCloneBehavior, Mutable};
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::component::{StorageType, ComponentCloneBehavior, Mutable};
 /// #[derive(Clone, Component)]
 /// #[component(clone_behavior = clone::<Self>())]
 /// struct SomeComponent;
@@ -479,7 +479,7 @@ impl EntityCloner {
         }
     }
 
-    /// Returns `true` if this cloner is configured to clone entities referenced in cloned components via [`RelationshipTarget::LINKED_SPAWN`](crate::relationship::RelationshipTarget::LINKED_SPAWN).
+    /// Returns `true` if this cloner is configured to clone entities referenced in cloned components via [`RelationshipTarget::LINKED_SPAWN`](crate::ecs::bevy_ecs::relationship::RelationshipTarget::LINKED_SPAWN).
     /// This will produce "deep" / recursive clones of relationship trees that have "linked spawn".
     #[inline]
     pub fn linked_cloning(&self) -> bool {
@@ -488,8 +488,8 @@ impl EntityCloner {
 
     /// Clones and inserts components from the `source` entity into `target` entity using the stored configuration.
     /// If this [`EntityCloner`] has [`EntityCloner::linked_cloning`], then it will recursively spawn entities as defined
-    /// by [`RelationshipTarget`](crate::relationship::RelationshipTarget) components with
-    /// [`RelationshipTarget::LINKED_SPAWN`](crate::relationship::RelationshipTarget::LINKED_SPAWN)
+    /// by [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget) components with
+    /// [`RelationshipTarget::LINKED_SPAWN`](crate::ecs::bevy_ecs::relationship::RelationshipTarget::LINKED_SPAWN)
     #[track_caller]
     pub fn clone_entity(&mut self, world: &mut World, source: Entity, target: Entity) {
         let mut map = EntityHashMap::<Entity>::new();
@@ -499,8 +499,8 @@ impl EntityCloner {
 
     /// Clones and inserts components from the `source` entity into a newly spawned entity using the stored configuration.
     /// If this [`EntityCloner`] has [`EntityCloner::linked_cloning`], then it will recursively spawn entities as defined
-    /// by [`RelationshipTarget`](crate::relationship::RelationshipTarget) components with
-    /// [`RelationshipTarget::LINKED_SPAWN`](crate::relationship::RelationshipTarget::LINKED_SPAWN)
+    /// by [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget) components with
+    /// [`RelationshipTarget::LINKED_SPAWN`](crate::ecs::bevy_ecs::relationship::RelationshipTarget::LINKED_SPAWN)
     #[track_caller]
     pub fn spawn_clone(&mut self, world: &mut World, source: Entity) -> Entity {
         let target = world.spawn_empty().id();
@@ -596,7 +596,7 @@ impl EntityCloner {
             // the registry, which prevents future conflicts.
             let app_registry = unsafe {
                 world
-                    .get_resource::<crate::reflect::AppTypeRegistry>()
+                    .get_resource::<crate::ecs::bevy_ecs::reflect::AppTypeRegistry>()
                     .cloned()
             };
             #[cfg(not(feature = "bevy_reflect"))]
@@ -888,7 +888,7 @@ impl<'w, Filter: CloneByFilter> EntityClonerBuilder<'w, Filter> {
         self
     }
 
-    /// When true this cloner will be configured to clone entities referenced in cloned components via [`RelationshipTarget::LINKED_SPAWN`](crate::relationship::RelationshipTarget::LINKED_SPAWN).
+    /// When true this cloner will be configured to clone entities referenced in cloned components via [`RelationshipTarget::LINKED_SPAWN`](crate::ecs::bevy_ecs::relationship::RelationshipTarget::LINKED_SPAWN).
     /// This will produce "deep" / recursive clones of relationship trees that have "linked spawn".
     pub fn linked_cloning(&mut self, linked_cloning: bool) -> &mut Self {
         self.state.linked_cloning = linked_cloning;
@@ -934,7 +934,7 @@ impl<'w> EntityClonerBuilder<'w, OptOut> {
     }
 
     /// Extends the list of components that shouldn't be cloned.
-    /// Supports filtering by [`TypeId`], [`ComponentId`], [`BundleId`](`crate::bundle::BundleId`), and [`IntoIterator`] yielding one of these.
+    /// Supports filtering by [`TypeId`], [`ComponentId`], [`BundleId`](`crate::ecs::bevy_ecs::bundle::BundleId`), and [`IntoIterator`] yielding one of these.
     ///
     /// If component `A` is denied here and component `B` requires `A`, then `A`
     /// is denied as well. See [`Self::without_required_by_components`] to alter
@@ -1002,7 +1002,7 @@ impl<'w> EntityClonerBuilder<'w, OptIn> {
     }
 
     /// Extends the list of components to clone.
-    /// Supports filtering by [`TypeId`], [`ComponentId`], [`BundleId`](`crate::bundle::BundleId`), and [`IntoIterator`] yielding one of these.
+    /// Supports filtering by [`TypeId`], [`ComponentId`], [`BundleId`](`crate::ecs::bevy_ecs::bundle::BundleId`), and [`IntoIterator`] yielding one of these.
     ///
     /// If component `A` is allowed here and requires component `B`, then `B`
     /// is allowed as well. See [`Self::without_required_components`]
@@ -1013,7 +1013,7 @@ impl<'w> EntityClonerBuilder<'w, OptIn> {
     }
 
     /// Extends the list of components to clone if the target does not contain them.
-    /// Supports filtering by [`TypeId`], [`ComponentId`], [`BundleId`](`crate::bundle::BundleId`), and [`IntoIterator`] yielding one of these.
+    /// Supports filtering by [`TypeId`], [`ComponentId`], [`BundleId`](`crate::ecs::bevy_ecs::bundle::BundleId`), and [`IntoIterator`] yielding one of these.
     ///
     /// If component `A` is allowed here and requires component `B`, then `B`
     /// is allowed as well. See [`Self::without_required_components`]
@@ -1393,7 +1393,7 @@ impl Required {
 }
 
 mod private {
-    use crate::{bundle::BundleId, component::ComponentId};
+    use crate::ecs::bevy_ecs::{bundle::BundleId, component::ComponentId};
     use core::any::TypeId;
     use derive_more::From;
 
@@ -1468,20 +1468,20 @@ use private::{FilterableId, FilterableIds, Marker};
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use super::*;
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         component::{ComponentDescriptor, StorageType},
         lifecycle::HookContext,
         prelude::{ChildOf, Children, Resource},
         world::{DeferredWorld, FromWorld, World},
     };
-    use bevy_ptr::OwningPtr;
+    use crate::foundation::ptr::OwningPtr;
     use core::marker::PhantomData;
     use core::{alloc::Layout, ops::Deref};
 
     #[cfg(feature = "bevy_reflect")]
     mod reflect {
         use super::*;
-        use crate::reflect::{AppTypeRegistry, ReflectComponent, ReflectFromWorld};
+        use crate::ecs::bevy_ecs::reflect::{AppTypeRegistry, ReflectComponent, ReflectFromWorld};
         use alloc::vec;
         use bevy_reflect::{std_traits::ReflectDefault, CreateTypeData, Reflect, ReflectFromPtr};
 

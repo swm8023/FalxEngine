@@ -1,7 +1,7 @@
 pub use bevy_ecs_macros::MapEntities;
 use indexmap::{IndexMap, IndexSet};
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     entity::{hash_map::EntityHashMap, Entity},
     world::World,
 };
@@ -10,7 +10,7 @@ use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     vec::Vec,
 };
-use bevy_platform::collections::{HashMap, HashSet};
+use crate::foundation::collections::{HashMap, HashSet};
 use core::{
     hash::{BuildHasher, Hash},
     mem,
@@ -28,15 +28,15 @@ use super::EntityIndexSet;
 /// (usually by using an [`EntityHashMap<Entity>`] between source entities and entities in the
 /// current world).
 ///
-/// Components use [`Component::map_entities`](crate::component::Component::map_entities) to map
+/// Components use [`Component::map_entities`](crate::ecs::bevy_ecs::component::Component::map_entities) to map
 /// entities in the context of scenes and entity cloning, which generally uses [`MapEntities`] internally
 /// to map each field (see those docs for usage).
 ///
 /// ## Example
 ///
 /// ```
-/// use bevy_ecs::prelude::*;
-/// use bevy_ecs::entity::MapEntities;
+/// use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::entity::MapEntities;
 ///
 /// #[derive(Component)]
 /// struct Spring {
@@ -209,8 +209,8 @@ impl MapEntities for () {
 /// ## Example
 ///
 /// ```
-/// # use bevy_ecs::entity::{Entity, EntityMapper};
-/// # use bevy_ecs::entity::EntityHashMap;
+/// # use falx_runtime::ecs::bevy_ecs::entity::{Entity, EntityMapper};
+/// # use falx_runtime::ecs::bevy_ecs::entity::EntityHashMap;
 /// #
 /// pub struct SimpleEntityMapper {
 ///   map: EntityHashMap<Entity>,
@@ -380,7 +380,7 @@ impl<'m> SceneEntityMapper<'m> {
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
 
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         entity::{Entity, EntityHashMap, EntityMapper, SceneEntityMapper},
         world::World,
     };

@@ -1,12 +1,12 @@
 //! Provides the [`Name`] [`Component`], used for identifying an [`Entity`].
 
-use crate::{component::Component, entity::Entity, query::QueryData};
+use crate::ecs::bevy_ecs::{component::Component, entity::Entity, query::QueryData};
 
 use alloc::{
     borrow::{Cow, ToOwned},
     string::String,
 };
-use bevy_platform::hash::Hashed;
+use crate::foundation::hash::Hashed;
 use core::{
     hash::{Hash, Hasher},
     ops::Deref,
@@ -23,7 +23,7 @@ use {
 
 #[cfg(feature = "bevy_reflect")]
 use {
-    crate::reflect::ReflectComponent,
+    crate::ecs::bevy_ecs::reflect::ReflectComponent,
     bevy_reflect::{std_traits::ReflectDefault, Reflect},
 };
 
@@ -111,7 +111,7 @@ impl Name {
     pub fn as_str(&self) -> &str {
         &self.0 .0
     }
-    /// Get the precomputed hash of this names string, useful for raw entry operations on [`PreHashMap`](bevy_utils::PreHashMap)
+    /// Get the precomputed hash of this names string, useful for raw entry operations on [`PreHashMap`](falx_runtime::foundation::collections::PreHashMap)
     #[inline(always)]
     pub fn pre_hash(&self) -> u64 {
         self.0 .0.hash()
@@ -135,7 +135,7 @@ impl core::fmt::Debug for Name {
 /// Convenient query for giving a human friendly name to an entity.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # #[derive(Component)] pub struct Score(f32);
 /// fn increment_score(mut scores: Query<(NameOrEntity, &mut Score)>) {
 ///     for (name, mut score) in &mut scores {
@@ -145,7 +145,7 @@ impl core::fmt::Debug for Name {
 ///         }
 ///     }
 /// }
-/// # bevy_ecs::system::assert_is_system(increment_score);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(increment_score);
 /// ```
 ///
 /// # Implementation
@@ -286,9 +286,9 @@ impl<'de> Visitor<'de> for NameVisitor {
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use super::*;
-    use crate::world::World;
+    use crate::ecs::bevy_ecs::world::World;
     use alloc::string::ToString;
-    use bevy_platform::hash::fixed_hash_one;
+    use crate::foundation::hash::fixed_hash_one;
 
     #[test]
     fn test_display_of_debug_name() {

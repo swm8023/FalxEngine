@@ -1,8 +1,11 @@
 use core::fmt::Display;
 
-use crate::{change_detection::Tick, error::BevyError, prelude::Resource};
-use bevy_ecs::error::Severity;
-use bevy_utils::prelude::DebugName;
+use crate::ecs::bevy_ecs::{
+    change_detection::Tick,
+    error::{BevyError, Severity},
+    prelude::Resource,
+};
+use crate::foundation::utils::DebugName;
 use derive_more::derive::{Deref, DerefMut};
 
 /// Context for a [`BevyError`] to aid in debugging.
@@ -112,7 +115,7 @@ pub type ErrorHandler = fn(BevyError, ErrorContext);
 /// When updated while a [`Schedule`] is running, it doesn't take effect for
 /// that schedule until it's completed.
 ///
-/// [`Schedule`]: crate::schedule::Schedule
+/// [`Schedule`]: crate::ecs::bevy_ecs::schedule::Schedule
 #[derive(Resource, Deref, DerefMut, Copy, Clone)]
 pub struct FallbackErrorHandler(pub ErrorHandler);
 

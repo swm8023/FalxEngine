@@ -173,11 +173,10 @@ fn hash_bytes(bytes: &[u8]) -> String {
     hex_encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 fn sdk_path(root: &Path, package: &str) -> PathBuf {
-    // Older SDKs refer to an independent bevy_ecs rlib. Even a cached cloud
-    // export must rebuild its host before it can consume the merged runtime.
+    // Standalone cloud exports must rebuild hosts that exposed the old root imports.
     cargo_target_dir(root)
         .join("gameplay")
-        .join(format!("{package}.v2.json"))
+        .join(format!("{package}.v3.json"))
 }
 fn compiler() -> Result<String> {
     Ok(String::from_utf8(run(Command::new("rustc").arg("-vV"))?)?)
@@ -425,9 +424,6 @@ pub fn falx_gameplay_factory(name:&str)->Option<Box<dyn falx_runtime::gameplay::
         .arg(format!("dependency={}", sdk.host_deps.display()))
         .arg("--extern")
         .arg(format!("falx_runtime={}", sdk.runtime.display()))
-        // Same alias as engine/gameplay/lib.rs for project code built by rustc.
-        .arg("--extern")
-        .arg(format!("bevy_ecs={}", sdk.runtime.display()))
         .arg(&input)
         .arg("-o")
         .arg(&obj))?;

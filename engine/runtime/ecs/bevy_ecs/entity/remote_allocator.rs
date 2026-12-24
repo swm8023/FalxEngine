@@ -31,8 +31,8 @@
 //! The interfaces [`Allocator`] and [`RemoteAllocator`] provide safe interfaces to them.
 
 use arrayvec::ArrayVec;
-use bevy_platform::{
-    prelude::{Box, Vec},
+use crate::platform::{
+    base::prelude::{Box, Vec},
     sync::{
         atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering},
         Arc,
@@ -42,7 +42,7 @@ use core::mem::ManuallyDrop;
 use log::warn;
 use nonmax::NonMaxU32;
 
-use crate::query::DebugCheckedUnwrap;
+use crate::ecs::bevy_ecs::query::DebugCheckedUnwrap;
 
 use super::{Entity, EntityIndex, EntitySetIterator};
 

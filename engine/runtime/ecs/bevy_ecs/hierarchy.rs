@@ -3,12 +3,12 @@
 //!
 //! See [`ChildOf`] for a full description of the relationship and how to use it.
 //!
-//! [`Relationship`]: crate::relationship::Relationship
-//! [`RelationshipTarget`]: crate::relationship::RelationshipTarget
+//! [`Relationship`]: crate::ecs::bevy_ecs::relationship::Relationship
+//! [`RelationshipTarget`]: crate::ecs::bevy_ecs::relationship::RelationshipTarget
 
 #[cfg(feature = "bevy_reflect")]
-use crate::reflect::{ReflectComponent, ReflectFromWorld};
-use crate::{
+use crate::ecs::bevy_ecs::reflect::{ReflectComponent, ReflectFromWorld};
+use crate::ecs::bevy_ecs::{
     bundle::Bundle,
     component::Component,
     entity::Entity,
@@ -29,7 +29,7 @@ use core::slice;
 ///
 /// This is a [`Relationship`] component, and creates the canonical
 /// "parent / child" hierarchy. This is the "source of truth" component, and it pairs with
-/// the [`Children`] [`RelationshipTarget`](crate::relationship::RelationshipTarget).
+/// the [`Children`] [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget).
 ///
 /// This relationship should be used for things like:
 ///
@@ -52,7 +52,7 @@ use core::slice;
 /// You can create parent-child relationships in a variety of ways. The most direct way is to insert a [`ChildOf`] component:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # let mut world = World::new();
 /// let root = world.spawn_empty().id();
 /// let child1 = world.spawn(ChildOf(root)).id();
@@ -74,7 +74,7 @@ use core::slice;
 /// However if you are spawning many children, you might want to use the [`EntityWorldMut::with_children`] helper instead:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # let mut world = World::new();
 /// let mut child1 = None;
 /// let mut child2 = None;
@@ -90,7 +90,7 @@ use core::slice;
 /// assert_eq!(&**world.entity(child1.unwrap()).get::<Children>().unwrap(), &[grandchild.unwrap()]);
 /// ```
 ///
-/// [`Relationship`]: crate::relationship::Relationship
+/// [`Relationship`]: crate::ecs::bevy_ecs::relationship::Relationship
 #[derive(Component, FromTemplate, Clone, PartialEq, Eq, Debug)]
 #[cfg_attr(feature = "bevy_reflect", derive(bevy_reflect::Reflect))]
 #[cfg_attr(
@@ -142,8 +142,8 @@ impl FromWorld for ChildOf {
 /// using the [`IntoIterator`] trait.
 /// For more complex access patterns, see the [`RelationshipTarget`] trait.
 ///
-/// [`Relationship`]: crate::relationship::Relationship
-/// [`RelationshipTarget`]: crate::relationship::RelationshipTarget
+/// [`Relationship`]: crate::ecs::bevy_ecs::relationship::Relationship
+/// [`RelationshipTarget`]: crate::ecs::bevy_ecs::relationship::RelationshipTarget
 #[derive(Component, Default, Debug, PartialEq, Eq)]
 #[relationship_target(relationship = ChildOf, linked_spawn)]
 #[cfg_attr(feature = "bevy_reflect", derive(bevy_reflect::Reflect))]
@@ -458,13 +458,13 @@ impl<'a> EntityCommands<'a> {
 ///
 /// Any additional arguments will be interpreted as bundles to be spawned.
 ///
-/// Also see [`related`](crate::related) for a version of this that works with any [`RelationshipTarget`] type.
+/// Also see [`related`](crate::ecs::bevy_ecs::related) for a version of this that works with any [`RelationshipTarget`] type.
 ///
 /// ```
-/// # use bevy_ecs::hierarchy::Children;
-/// # use bevy_ecs::name::Name;
-/// # use bevy_ecs::world::World;
-/// # use bevy_ecs::children;
+/// # use falx_runtime::ecs::bevy_ecs::hierarchy::Children;
+/// # use falx_runtime::ecs::bevy_ecs::name::Name;
+/// # use falx_runtime::ecs::bevy_ecs::world::World;
+/// # use falx_runtime::ecs::bevy_ecs::children;
 /// let mut world = World::new();
 /// world.spawn((
 ///     Name::new("Root"),
@@ -478,19 +478,19 @@ impl<'a> EntityCommands<'a> {
 /// ));
 /// ```
 ///
-/// [`RelationshipTarget`]: crate::relationship::RelationshipTarget
-/// [`SpawnRelatedBundle`]: crate::spawn::SpawnRelatedBundle
-/// [`SpawnableList`]: crate::spawn::SpawnableList
+/// [`RelationshipTarget`]: crate::ecs::bevy_ecs::relationship::RelationshipTarget
+/// [`SpawnRelatedBundle`]: crate::ecs::bevy_ecs::spawn::SpawnRelatedBundle
+/// [`SpawnableList`]: crate::ecs::bevy_ecs::spawn::SpawnableList
 #[macro_export]
 macro_rules! children {
     [$($child:expr),*$(,)?] => {
-        $crate::related!($crate::hierarchy::Children [$($child),*])
+        $crate::related!($crate::ecs::bevy_ecs::hierarchy::Children [$($child),*])
     };
 }
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         entity::Entity,
         hierarchy::{ChildOf, Children},
         relationship::{RelationshipHookMode, RelationshipTarget},

@@ -1,10 +1,10 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::Tick,
     storage::SparseSetIndex,
     system::{SystemAccess, SystemMeta, SystemParam, SystemParamValidationError},
     world::{unsafe_world_cell::UnsafeWorldCell, FromWorld, World},
 };
-use bevy_platform::sync::atomic::{AtomicUsize, Ordering};
+use crate::platform::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Hash)]
 // We use usize here because that is the largest `Atomic` we want to require
@@ -100,7 +100,7 @@ impl SparseSetIndex for WorldId {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::system::assert_is_system;
+    use crate::ecs::bevy_ecs::system::assert_is_system;
 
     use super::*;
     use alloc::vec::Vec;

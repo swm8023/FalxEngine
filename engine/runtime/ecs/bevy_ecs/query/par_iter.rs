@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     batching::BatchingStrategy,
     change_detection::Tick,
     entity::{EntityEquivalent, UniqueEntityEquivalentVec},
@@ -10,10 +10,10 @@ use super::{IterQueryData, QueryFilter, QueryItem, QueryState, ReadOnlyQueryData
 
 use alloc::vec::Vec;
 
-/// A parallel iterator over query results of a [`Query`](crate::system::Query).
+/// A parallel iterator over query results of a [`Query`](crate::ecs::bevy_ecs::system::Query).
 ///
-/// This struct is created by the [`Query::par_iter`](crate::system::Query::par_iter) and
-/// [`Query::par_iter_mut`](crate::system::Query::par_iter_mut) methods.
+/// This struct is created by the [`Query::par_iter`](crate::ecs::bevy_ecs::system::Query::par_iter) and
+/// [`Query::par_iter_mut`](crate::ecs::bevy_ecs::system::Query::par_iter_mut) methods.
 pub struct QueryParIter<'w, 's, D: IterQueryData, F: QueryFilter> {
     pub(crate) world: UnsafeWorldCell<'w>,
     pub(crate) state: &'s QueryState<D, F>,
@@ -38,7 +38,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
     /// If the [`ComputeTaskPool`] is not initialized. If using this from a query that is being
     /// initialized and run from the ECS scheduler, this should never panic.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
     pub fn for_each<FN: Fn(QueryItem<'w, 's, D>) + Send + Sync + Clone>(self, func: FN) {
         self.for_each_init(|| {}, |_, item| func(item));
@@ -53,8 +53,8 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// use bevy_utils::Parallel;
-    /// use crate::{bevy_ecs::prelude::Component, bevy_ecs::system::Query};
+    /// use falx_runtime::foundation::utils::Parallel;
+    /// use falx_runtime::ecs::bevy_ecs::{prelude::Component, system::Query};
     /// #[derive(Component)]
     /// struct T;
     /// fn system(query: Query<&T>){
@@ -73,7 +73,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
     /// If the [`ComputeTaskPool`] is not initialized. If using this from a query that is being
     /// initialized and run from the ECS scheduler, this should never panic.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
     pub fn for_each_init<FN, INIT, T>(self, init: INIT, func: FN)
     where
@@ -102,7 +102,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
         }
         #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
         {
-            let thread_count = bevy_tasks::ComputeTaskPool::get().thread_num();
+            let thread_count = crate::foundation::tasks::ComputeTaskPool::get().thread_num();
             if thread_count <= 1 {
                 let init = init();
                 // SAFETY: See the safety comment above.
@@ -157,12 +157,12 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
 }
 
 /// A parallel iterator over contiguous query results on a
-/// [`Query`](crate::system::Query).
+/// [`Query`](crate::ecs::bevy_ecs::system::Query).
 ///
 /// The
-/// [`Query::contiguous_par_iter`](crate::system::Query::contiguous_par_iter)
+/// [`Query::contiguous_par_iter`](crate::ecs::bevy_ecs::system::Query::contiguous_par_iter)
 /// and
-/// [`Query::contiguous_par_iter_mut`](crate::system::Query::contiguous_par_iter_mut)
+/// [`Query::contiguous_par_iter_mut`](crate::ecs::bevy_ecs::system::Query::contiguous_par_iter_mut)
 /// methods create instances of this structure.
 pub struct QueryContiguousParIter<'w, 's, D, F>
 where
@@ -219,7 +219,7 @@ where
     /// query that is being initialized and run from the ECS scheduler, this
     /// should never panic.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
     pub fn for_each(self, func: impl Fn(D::Contiguous<'w, 's>) + Send + Sync + Clone) {
         self.for_each_init(|| {}, |_, item| func(item));
@@ -234,8 +234,8 @@ where
     /// # Example
     ///
     /// ```
-    /// use bevy_utils::Parallel;
-    /// use crate::{bevy_ecs::prelude::Component, bevy_ecs::system::Query};
+    /// use falx_runtime::foundation::utils::Parallel;
+    /// use falx_runtime::ecs::bevy_ecs::{prelude::Component, system::Query};
     /// #[derive(Component)]
     /// struct T;
     /// fn system(query: Query<&T>){
@@ -258,7 +258,7 @@ where
     /// query that is being initialized and run from the ECS scheduler, this
     /// should never panic.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     pub fn for_each_init<T>(
         self,
         init: impl Fn() -> T + Sync + Send + Clone,
@@ -284,7 +284,7 @@ where
 
         #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
         {
-            let thread_count = bevy_tasks::ComputeTaskPool::get().thread_num();
+            let thread_count = crate::foundation::tasks::ComputeTaskPool::get().thread_num();
             // SAFETY: This method can only be called once per instance of
             // `QueryContiguousParIter`, which ensures that mutable queries
             // cannot be executed multiple times at once.  Mutable instances of
@@ -343,8 +343,8 @@ where
 ///
 /// This struct is created by the [`Query::par_iter_many`] method.
 ///
-/// [`Entity`]: crate::entity::Entity
-/// [`Query::par_iter_many`]: crate::system::Query::par_iter_many
+/// [`Entity`]: crate::ecs::bevy_ecs::entity::Entity
+/// [`Query::par_iter_many`]: crate::ecs::bevy_ecs::system::Query::par_iter_many
 pub struct QueryParManyIter<'w, 's, D: IterQueryData, F: QueryFilter, E: EntityEquivalent> {
     pub(crate) world: UnsafeWorldCell<'w>,
     pub(crate) state: &'s QueryState<D, F>,
@@ -372,7 +372,7 @@ impl<'w, 's, D: ReadOnlyQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
     /// If the [`ComputeTaskPool`] is not initialized. If using this from a query that is being
     /// initialized and run from the ECS scheduler, this should never panic.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
     pub fn for_each<
         FN: Fn(Result<QueryItem<'w, 's, D>, QueryEntityError>) + Send + Sync + Clone,
@@ -392,10 +392,10 @@ impl<'w, 's, D: ReadOnlyQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
     /// # Example
     ///
     /// ```
-    /// use bevy_utils::Parallel;
-    /// use crate::{bevy_ecs::prelude::{Component, Res, Resource, Entity}, bevy_ecs::system::Query};
+    /// use falx_runtime::foundation::utils::Parallel;
+    /// use falx_runtime::ecs::bevy_ecs::{prelude::{Component, Res, Resource, Entity}, system::Query};
     /// # use core::slice;
-    /// use bevy_platform::prelude::Vec;
+    /// use falx_runtime::platform::base::prelude::Vec;
     /// # fn some_expensive_operation(_item: &T) -> usize {
     /// #     0
     /// # }
@@ -426,14 +426,14 @@ impl<'w, 's, D: ReadOnlyQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
     ///     // collect value from every thread
     ///     let final_value: usize = queue.iter_mut().map(|v| *v).sum();
     /// }
-    /// # bevy_ecs::system::assert_is_system(system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
     /// ```
     ///
     /// # Panics
     /// If the [`ComputeTaskPool`] is not initialized. If using this from a query that is being
     /// initialized and run from the ECS scheduler, this should never panic.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
     pub fn for_each_init<FN, INIT, T>(self, init: INIT, func: FN)
     where
@@ -462,7 +462,7 @@ impl<'w, 's, D: ReadOnlyQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
         }
         #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
         {
-            let thread_count = bevy_tasks::ComputeTaskPool::get().thread_num();
+            let thread_count = crate::foundation::tasks::ComputeTaskPool::get().thread_num();
             if thread_count <= 1 {
                 let init = init();
                 // SAFETY: See the safety comment above.
@@ -502,9 +502,9 @@ impl<'w, 's, D: ReadOnlyQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
 ///
 /// This struct is created by the [`Query::par_iter_many_unique`] and [`Query::par_iter_many_unique_mut`] methods.
 ///
-/// [`EntitySet`]: crate::entity::EntitySet
-/// [`Query::par_iter_many_unique`]: crate::system::Query::par_iter_many_unique
-/// [`Query::par_iter_many_unique_mut`]: crate::system::Query::par_iter_many_unique_mut
+/// [`EntitySet`]: crate::ecs::bevy_ecs::entity::EntitySet
+/// [`Query::par_iter_many_unique`]: crate::ecs::bevy_ecs::system::Query::par_iter_many_unique
+/// [`Query::par_iter_many_unique_mut`]: crate::ecs::bevy_ecs::system::Query::par_iter_many_unique_mut
 pub struct QueryParManyUniqueIter<
     'w,
     's,
@@ -538,7 +538,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
     /// If the [`ComputeTaskPool`] is not initialized. If using this from a query that is being
     /// initialized and run from the ECS scheduler, this should never panic.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
     pub fn for_each<
         FN: Fn(Result<QueryItem<'w, 's, D>, QueryEntityError>) + Send + Sync + Clone,
@@ -558,10 +558,10 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
     /// # Example
     ///
     /// ```
-    /// use bevy_utils::Parallel;
-    /// use crate::{bevy_ecs::{prelude::{Component, Res, Resource, Entity}, entity::UniqueEntityVec, system::Query}};
+    /// use falx_runtime::foundation::utils::Parallel;
+    /// use falx_runtime::ecs::bevy_ecs::{prelude::{Component, Res, Resource, Entity}, entity::UniqueEntityVec, system::Query};
     /// # use core::slice;
-    /// # use crate::bevy_ecs::entity::UniqueEntityIter;
+    /// # use falx_runtime::ecs::bevy_ecs::entity::UniqueEntityIter;
     /// # fn some_expensive_operation(_item: &T) -> usize {
     /// #     0
     /// # }
@@ -592,14 +592,14 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
     ///     // collect value from every thread
     ///     let final_value: usize = queue.iter_mut().map(|v| *v).sum();
     /// }
-    /// # bevy_ecs::system::assert_is_system(system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
     /// ```
     ///
     /// # Panics
     /// If the [`ComputeTaskPool`] is not initialized. If using this from a query that is being
     /// initialized and run from the ECS scheduler, this should never panic.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
     pub fn for_each_init<FN, INIT, T>(self, init: INIT, func: FN)
     where
@@ -628,7 +628,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
         }
         #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
         {
-            let thread_count = bevy_tasks::ComputeTaskPool::get().thread_num();
+            let thread_count = crate::foundation::tasks::ComputeTaskPool::get().thread_num();
             if thread_count <= 1 {
                 let init = init();
                 // SAFETY: See the safety comment above.

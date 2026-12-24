@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     entity::Entity,
     query::{QueryData, QueryFilter},
     relationship::{Relationship, RelationshipTarget},

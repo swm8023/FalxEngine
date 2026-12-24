@@ -1,8 +1,8 @@
 use core::ops::Deref;
 
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::Archetype,
     change_detection::{MaybeLocation, MutUntyped, Tick},
     component::{ComponentId, Mutable},
@@ -258,9 +258,9 @@ impl<'w> DeferredWorld<'w> {
     ///
     /// For examples, see [`DeferredWorld::entity_mut`].
     ///
-    /// [`EntityMut`]: crate::world::EntityMut
-    /// [`&EntityHashSet`]: crate::entity::EntityHashSet
-    /// [`EntityHashMap<EntityMut>`]: crate::entity::EntityHashMap
+    /// [`EntityMut`]: crate::ecs::bevy_ecs::world::EntityMut
+    /// [`&EntityHashSet`]: crate::ecs::bevy_ecs::entity::EntityHashSet
+    /// [`EntityHashMap<EntityMut>`]: crate::ecs::bevy_ecs::entity::EntityHashMap
     /// [`Vec<EntityMut>`]: alloc::vec::Vec
     #[inline]
     pub fn get_entity_mut<F: WorldEntityFetch>(
@@ -297,7 +297,7 @@ impl<'w> DeferredWorld<'w> {
     /// ## Single [`Entity`]
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, world::DeferredWorld};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, world::DeferredWorld};
     /// #[derive(Component)]
     /// struct Position {
     ///   x: f32,
@@ -318,7 +318,7 @@ impl<'w> DeferredWorld<'w> {
     /// ## Array of [`Entity`]s
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, world::DeferredWorld};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, world::DeferredWorld};
     /// #[derive(Component)]
     /// struct Position {
     ///   x: f32,
@@ -343,7 +343,7 @@ impl<'w> DeferredWorld<'w> {
     /// ## Slice of [`Entity`]s
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, world::DeferredWorld};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, world::DeferredWorld};
     /// #[derive(Component)]
     /// struct Position {
     ///   x: f32,
@@ -368,7 +368,7 @@ impl<'w> DeferredWorld<'w> {
     /// ## [`&EntityHashSet`]
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, entity::EntityHashSet, world::DeferredWorld};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, entity::EntityHashSet, world::DeferredWorld};
     /// #[derive(Component)]
     /// struct Position {
     ///   x: f32,
@@ -390,9 +390,9 @@ impl<'w> DeferredWorld<'w> {
     /// }
     /// ```
     ///
-    /// [`EntityMut`]: crate::world::EntityMut
-    /// [`&EntityHashSet`]: crate::entity::EntityHashSet
-    /// [`EntityHashMap<EntityMut>`]: crate::entity::EntityHashMap
+    /// [`EntityMut`]: crate::ecs::bevy_ecs::world::EntityMut
+    /// [`&EntityHashSet`]: crate::ecs::bevy_ecs::entity::EntityHashSet
+    /// [`EntityHashMap<EntityMut>`]: crate::ecs::bevy_ecs::entity::EntityHashMap
     /// [`Vec<EntityMut>`]: alloc::vec::Vec
     #[inline]
     pub fn entity_mut<F: WorldEntityFetch>(&mut self, entities: F) -> F::DeferredMut<'_> {
@@ -410,7 +410,7 @@ impl<'w> DeferredWorld<'w> {
     /// # Example
     ///
     /// ```rust
-    /// # use bevy_ecs::{prelude::*, world::DeferredWorld};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, world::DeferredWorld};
     /// #[derive(Component)]
     /// struct Targets(Vec<Entity>);
     /// #[derive(Component)]
@@ -791,7 +791,7 @@ impl<'w> DeferredWorld<'w> {
     ///
     /// This will run any [`Observer`] of the given [`Event`] that isn't scoped to specific targets.
     ///
-    /// [`Observer`]: crate::observer::Observer
+    /// [`Observer`]: crate::ecs::bevy_ecs::observer::Observer
     #[track_caller]
     pub fn trigger<'a>(&mut self, event: impl Event<Trigger<'a>: Default>) {
         self.commands().trigger(event);

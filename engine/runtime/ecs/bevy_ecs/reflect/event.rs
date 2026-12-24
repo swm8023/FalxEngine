@@ -7,7 +7,7 @@
 
 use alloc::boxed::Box;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     event::{Event, EventKey},
     observer::{Observer, On},
     reflect::from_reflect_with_fallback,

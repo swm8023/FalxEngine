@@ -13,7 +13,7 @@ use core::any::Any;
 
 use core::marker::PhantomData;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     component::{ComponentCloneBehavior, ComponentId, Mutable, StorageType},
     error::{ErrorContext, ErrorHandler},
     event::{EventKey, EventPattern},
@@ -28,10 +28,10 @@ use crate::{
 };
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 
 #[cfg(feature = "bevy_reflect")]
-use crate::prelude::ReflectComponent;
+use crate::ecs::bevy_ecs::prelude::ReflectComponent;
 
 /// An [`Observer`] system. Add this [`Component`] to an [`Entity`] to turn it into an "observer".
 ///
@@ -45,7 +45,7 @@ use crate::prelude::ReflectComponent;
 /// The simplest usage of the observer pattern looks like this:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # let mut world = World::default();
 /// #[derive(Event)]
 /// struct Speak {
@@ -64,7 +64,7 @@ use crate::prelude::ReflectComponent;
 /// Notice that we used [`World::add_observer`]. This is just a shorthand for spawning an [`Entity`] with an [`Observer`] manually:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # let mut world = World::default();
 /// # #[derive(Event)]
 /// # struct Speak;
@@ -79,7 +79,7 @@ use crate::prelude::ReflectComponent;
 /// Because they are systems, they can access arbitrary [`World`] data by adding [`SystemParam`]s:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # let mut world = World::default();
 /// # #[derive(Event)]
 /// # struct PrintNames;
@@ -95,7 +95,7 @@ use crate::prelude::ReflectComponent;
 /// You can also add [`Commands`], which means you can spawn new entities, insert new components, etc:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # let mut world = World::default();
 /// # #[derive(Event)]
 /// # struct SpawnThing;
@@ -109,7 +109,7 @@ use crate::prelude::ReflectComponent;
 /// Observers can also trigger new events:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # let mut world = World::default();
 /// # #[derive(Event)]
 /// # struct A;
@@ -128,16 +128,16 @@ use crate::prelude::ReflectComponent;
 ///
 /// Each [`Event`] defines a [`Trigger`] behavior, which determines _which_ observers will run for the given [`Event`] and _how_ they will be run.
 ///
-/// [`Event`] by default (when derived) uses [`GlobalTrigger`](crate::event::GlobalTrigger). When it is triggered any [`Observer`] watching for it will be run.
+/// [`Event`] by default (when derived) uses [`GlobalTrigger`](crate::ecs::bevy_ecs::event::GlobalTrigger). When it is triggered any [`Observer`] watching for it will be run.
 ///
 /// ## Event sub-types
 ///
 /// There are some built-in specialized [`Event`] types with custom [`Trigger`] logic:
 ///
-/// - [`EntityEvent`] / [`EntityTrigger`](crate::event::EntityTrigger): An [`Event`] that targets a _specific_ entity. This also has opt-in support for
+/// - [`EntityEvent`] / [`EntityTrigger`](crate::ecs::bevy_ecs::event::EntityTrigger): An [`Event`] that targets a _specific_ entity. This also has opt-in support for
 ///   "event bubbling" behavior. See [`EntityEvent`] for details.
-/// - [`EntityComponentsTrigger`](crate::event::EntityComponentsTrigger): An [`Event`] that targets an entity _and_ one or more components on that entity.
-///   This is used for [component lifecycle events](crate::lifecycle).
+/// - [`EntityComponentsTrigger`](crate::ecs::bevy_ecs::event::EntityComponentsTrigger): An [`Event`] that targets an entity _and_ one or more components on that entity.
+///   This is used for [component lifecycle events](crate::ecs::bevy_ecs::lifecycle).
 ///
 /// You can also define your own!
 ///
@@ -177,8 +177,8 @@ use crate::prelude::ReflectComponent;
 ///
 /// ## Component lifecycle events: Observers vs Hooks
 ///
-/// It is important to note that observers, just like [hooks](crate::lifecycle::ComponentHooks),
-/// can watch for and respond to [lifecycle](crate::lifecycle) events.
+/// It is important to note that observers, just like [hooks](crate::ecs::bevy_ecs::lifecycle::ComponentHooks),
+/// can watch for and respond to [lifecycle](crate::ecs::bevy_ecs::lifecycle) events.
 /// Unlike hooks, observers are not treated as an "innate" part of component behavior:
 /// they can be added or removed at runtime, and multiple observers
 /// can be registered for the same lifecycle event for the same component.
@@ -198,12 +198,12 @@ use crate::prelude::ReflectComponent;
 ///
 /// ## Internal observer cache
 ///
-/// For more efficient observer triggering, Observers make use of the internal [`CachedObservers`](crate::observer::CachedObservers) storage.
-/// In general, this is an implementation detail developers don't need to worry about, but it can be used when implementing custom [`Trigger`](crate::event::Trigger)
+/// For more efficient observer triggering, Observers make use of the internal [`CachedObservers`](crate::ecs::bevy_ecs::observer::CachedObservers) storage.
+/// In general, this is an implementation detail developers don't need to worry about, but it can be used when implementing custom [`Trigger`](crate::ecs::bevy_ecs::event::Trigger)
 /// types, or to add "dynamic" observers for cases like scripting / modding.
 ///
-/// [`SystemParam`]: crate::system::SystemParam
-/// [`Trigger`]: crate::event::Trigger
+/// [`SystemParam`]: crate::ecs::bevy_ecs::system::SystemParam
+/// [`Trigger`]: crate::ecs::bevy_ecs::event::Trigger
 pub struct Observer {
     hook_on_add: ComponentHook,
     pub(crate) error_handler: Option<ErrorHandler>,
@@ -304,14 +304,14 @@ impl Observer {
     }
 
     /// Observes the given `component`. This will cause the [`Observer`] to run whenever the [`Event`] has
-    /// an [`EntityComponentsTrigger`](crate::event::EntityComponentsTrigger) that targets the given `component`.
+    /// an [`EntityComponentsTrigger`](crate::ecs::bevy_ecs::event::EntityComponentsTrigger) that targets the given `component`.
     pub fn with_component(mut self, component: ComponentId) -> Self {
         self.descriptor.components.push(component);
         self
     }
 
     /// Observes the given `components`. This will cause the [`Observer`] to run whenever the [`Event`] has
-    /// an [`EntityComponentsTrigger`](crate::event::EntityComponentsTrigger) that targets any of the `components`.
+    /// an [`EntityComponentsTrigger`](crate::ecs::bevy_ecs::event::EntityComponentsTrigger) that targets any of the `components`.
     pub fn with_components<I: IntoIterator<Item = ComponentId>>(mut self, components: I) -> Self {
         self.descriptor.components.extend(components);
         self
@@ -329,7 +329,7 @@ impl Observer {
 
     /// Sets the error handler to use for this observer.
     ///
-    /// See the [`error` module-level documentation](crate::error) for more information.
+    /// See the [`error` module-level documentation](crate::ecs::bevy_ecs::error) for more information.
     pub fn with_error_handler(mut self, error_handler: fn(BevyError, ErrorContext)) -> Self {
         self.error_handler = Some(error_handler);
         self
@@ -440,7 +440,7 @@ impl ObserverDescriptor {
     }
 }
 
-/// A [`ComponentHook`] used by [`Observer`] to handle its [`on-add`](`crate::lifecycle::ComponentHooks::on_add`).
+/// A [`ComponentHook`] used by [`Observer`] to handle its [`on-add`](`crate::ecs::bevy_ecs::lifecycle::ComponentHooks::on_add`).
 ///
 /// This function exists separate from [`Observer`] to allow [`Observer`] to have its type parameters
 /// erased.

@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::Mut,
     change_detection::Tick,
     message::{MessageRegistry, ShouldUpdateMessages},

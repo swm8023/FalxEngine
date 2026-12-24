@@ -5,12 +5,12 @@ use core::{
     ops::{Deref, Index, IndexMut, Range},
 };
 
-use bevy_platform::collections::{HashMap, HashSet};
-use bevy_utils::prelude::DebugName;
+use crate::foundation::collections::{HashMap, HashSet};
+use crate::foundation::utils::DebugName;
 use slotmap::{new_key_type, Key, KeyData, SecondaryMap, SlotMap};
 use thiserror::Error;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{CheckChangeTicks, Tick},
     component::{ComponentId, Components},
     prelude::{SystemIn, SystemSet},
@@ -294,7 +294,7 @@ impl TryFrom<NodeId> for SystemSetKey {
 
 /// Unique identifier for a system or system set stored in a [`ScheduleGraph`].
 ///
-/// [`ScheduleGraph`]: crate::schedule::ScheduleGraph
+/// [`ScheduleGraph`]: crate::ecs::bevy_ecs::schedule::ScheduleGraph
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NodeId {
     /// Identifier for a system.
@@ -913,7 +913,7 @@ pub struct SystemTypeSetAmbiguityError(pub SystemSetKey);
 mod tests {
     use alloc::{boxed::Box, vec};
 
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         prelude::SystemSet,
         schedule::{SystemSets, Systems},
         system::IntoSystem,

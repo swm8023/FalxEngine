@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::{Archetype, ArchetypeGeneration, ArchetypeId},
     change_detection::Tick,
     component::ComponentId,
@@ -16,10 +16,10 @@ use crate::{
 };
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
-use crate::entity::UniqueEntityEquivalentSlice;
+use crate::ecs::bevy_ecs::entity::UniqueEntityEquivalentSlice;
 
 use alloc::{format, vec::Vec};
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 use core::{fmt, ptr};
 use fixedbitset::FixedBitSet;
 use log::warn;
@@ -62,9 +62,9 @@ pub(super) union StorageId {
 ///   from a specific [`Table`] or [`Archetype`]
 /// - build iterators that can iterate over the query results
 ///
-/// [`State`]: crate::query::world_query::WorldQuery::State
-/// [`Fetch`]: crate::query::world_query::WorldQuery::Fetch
-/// [`Table`]: crate::storage::Table
+/// [`State`]: crate::ecs::bevy_ecs::query::world_query::WorldQuery::State
+/// [`Fetch`]: crate::ecs::bevy_ecs::query::world_query::WorldQuery::Fetch
+/// [`Table`]: crate::ecs::bevy_ecs::storage::Table
 ///
 /// # Safety
 ///
@@ -79,7 +79,7 @@ pub(super) union StorageId {
 pub struct QueryState<D: QueryData, F: QueryFilter = ()> {
     world_id: WorldId,
     pub(crate) archetype_generation: ArchetypeGeneration,
-    /// Metadata about the [`Table`](crate::storage::Table)s matched by this query.
+    /// Metadata about the [`Table`](crate::ecs::bevy_ecs::storage::Table)s matched by this query.
     pub(crate) matched_tables: FixedBitSet,
     /// Metadata about the [`Archetype`]s matched by this query.
     pub(crate) matched_archetypes: FixedBitSet,
@@ -493,9 +493,9 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     ///
     /// If `world` does not match the one used to call `QueryState::new` for this instance.
     ///
-    /// [`Added`]: crate::query::Added
-    /// [`Changed`]: crate::query::Changed
-    /// [`Spawned`]: crate::query::Spawned
+    /// [`Added`]: crate::ecs::bevy_ecs::query::Added
+    /// [`Changed`]: crate::ecs::bevy_ecs::query::Changed
+    /// [`Spawned`]: crate::ecs::bevy_ecs::query::Spawned
     #[inline]
     pub fn is_empty(&self, world: &World, last_run: Tick, this_run: Tick) -> bool {
         self.validate_world(world.id());
@@ -679,7 +679,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
 
     /// Use this to transform a [`QueryState`] into a more generic [`QueryState`].
     /// This can be useful for passing to another function that might take the more general form.
-    /// See [`Query::transmute_lens`](crate::system::Query::transmute_lens) for more details.
+    /// See [`Query::transmute_lens`](crate::ecs::bevy_ecs::system::Query::transmute_lens) for more details.
     ///
     /// You should not call [`update_archetypes`](Self::update_archetypes) on the returned [`QueryState`] as the result will be unpredictable.
     /// You might end up with a mix of archetypes that only matched the original query + archetypes that only match
@@ -947,8 +947,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// # Examples
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
-    /// use bevy_ecs::query::QueryEntityError;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::query::QueryEntityError;
     ///
     /// #[derive(Component, PartialEq, Debug)]
     /// struct A(usize);
@@ -986,7 +986,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// # Examples
     ///
     /// ```
-    /// use bevy_ecs::{prelude::*, query::QueryEntityError, entity::{EntitySetIterator, UniqueEntityArray, UniqueEntityVec}};
+    /// use falx_runtime::ecs::bevy_ecs::{prelude::*, query::QueryEntityError, entity::{EntitySetIterator, UniqueEntityArray, UniqueEntityVec}};
     ///
     /// #[derive(Component, PartialEq, Debug)]
     /// struct A(usize);
@@ -1034,8 +1034,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// returned instead.
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
-    /// use bevy_ecs::query::QueryEntityError;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::query::QueryEntityError;
     ///
     /// #[derive(Component, PartialEq, Debug)]
     /// struct A(usize);
@@ -1084,7 +1084,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// returned instead.
     ///
     /// ```
-    /// use bevy_ecs::{prelude::*, query::QueryEntityError, entity::{EntitySetIterator, UniqueEntityArray, UniqueEntityVec}};
+    /// use falx_runtime::ecs::bevy_ecs::{prelude::*, query::QueryEntityError, entity::{EntitySetIterator, UniqueEntityArray, UniqueEntityVec}};
     ///
     /// #[derive(Component, PartialEq, Debug)]
     /// struct A(usize);
@@ -1434,13 +1434,13 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// # Examples
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
-    /// use bevy_ecs::query::QueryEntityError;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::query::QueryEntityError;
     ///
     /// #[derive(Component, PartialEq, Debug)]
     /// struct A(usize);
     ///
-    /// # bevy_tasks::ComputeTaskPool::get_or_init(|| bevy_tasks::TaskPool::new());
+    /// # falx_runtime::foundation::tasks::ComputeTaskPool::get_or_init(|| falx_runtime::foundation::tasks::TaskPool::new());
     ///
     /// let mut world = World::new();
     ///
@@ -1470,7 +1470,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// initialized and run from the ECS scheduler, this should never panic.
     ///
     /// [`par_iter`]: Self::par_iter
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
     pub fn par_iter_mut<'w, 's>(&'s mut self, world: &'w mut World) -> QueryParIter<'w, 's, D, F>
     where
@@ -1526,7 +1526,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// that is being initialized and run from the ECS scheduler, this should
     /// never panic.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
     pub fn contiguous_par_iter<'w, 's>(
         &'s mut self,
@@ -1549,13 +1549,13 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// # Examples
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
-    /// use bevy_ecs::query::QueryEntityError;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::query::QueryEntityError;
     ///
     /// #[derive(Component, PartialEq, Debug)]
     /// struct A(usize);
     ///
-    /// # bevy_tasks::ComputeTaskPool::get_or_init(|| bevy_tasks::TaskPool::new());
+    /// # falx_runtime::foundation::tasks::ComputeTaskPool::get_or_init(|| falx_runtime::foundation::tasks::TaskPool::new());
     ///
     /// let mut world = World::new();
     ///
@@ -1587,7 +1587,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// that is being initialized and run from the ECS scheduler, this should
     /// never panic.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
     pub fn contiguous_par_iter_mut<'w, 's>(
         &'s mut self,
@@ -1615,7 +1615,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// This does not validate that `world.id()` matches `self.world_id`. Calling this on a `world`
     /// with a mismatched [`WorldId`] is unsound.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
     pub(crate) unsafe fn par_fold_init_unchecked_manual<'w, 's, T, FN, INIT>(
         &'s self,
@@ -1635,7 +1635,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         // QueryState::par_many_fold_init_unchecked_manual, QueryState::par_many_unique_fold_init_unchecked_manual, QueryContiguousIter::next
         use arrayvec::ArrayVec;
 
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
+        crate::foundation::tasks::ComputeTaskPool::get().scope(|scope| {
             // SAFETY: We only access table data that has been registered in `self.component_access`.
             let tables = unsafe { &world.storages().tables };
             let archetypes = world.archetypes();
@@ -1730,7 +1730,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// This does not validate that `world.id()` matches `self.world_id`. Calling this on a `world`
     /// with a mismatched [`WorldId`] is unsound.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
     pub(crate) unsafe fn par_many_unique_fold_init_unchecked_manual<'w, 's, T, FN, INIT, E>(
         &'s self,
@@ -1751,7 +1751,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         // QueryIter, QueryIterationCursor, QueryManyIter, QueryCombinationIter,QueryState::par_fold_init_unchecked_manual
         // QueryState::par_many_fold_init_unchecked_manual, QueryState::par_many_unique_fold_init_unchecked_manual, QueryContiguousIter::next
 
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
+        crate::foundation::tasks::ComputeTaskPool::get().scope(|scope| {
             let chunks = entity_list.chunks_exact(batch_size as usize);
             let remainder = chunks.remainder();
 
@@ -1796,7 +1796,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         // them into a batch.
         const MAX_TABLES_PER_BATCH: usize = 32;
 
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
+        crate::foundation::tasks::ComputeTaskPool::get().scope(|scope| {
             use core::ops::Range;
 
             use smallvec::SmallVec;
@@ -1897,7 +1897,7 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> QueryState<D, F> {
     /// This does not validate that `world.id()` matches `self.world_id`. Calling this on a `world`
     /// with a mismatched [`WorldId`] is unsound.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
     pub(crate) unsafe fn par_many_fold_init_unchecked_manual<'w, 's, T, FN, INIT, E>(
         &'s self,
@@ -1917,7 +1917,7 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> QueryState<D, F> {
         // QueryIter, QueryIterationCursor, QueryManyIter, QueryCombinationIter, QueryState::par_fold_init_unchecked_manual
         // QueryState::par_many_fold_init_unchecked_manual, QueryState::par_many_unique_fold_init_unchecked_manual, QueryContiguousIter::next
 
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
+        crate::foundation::tasks::ComputeTaskPool::get().scope(|scope| {
             let chunks = entity_list.chunks_exact(batch_size as usize);
             let remainder = chunks.remainder();
 
@@ -1960,8 +1960,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// generally by spawning the missing entity.
     ///
     /// ```rust
-    /// use bevy_ecs::prelude::*;
-    /// use bevy_ecs::query::QuerySingleError;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::query::QuerySingleError;
     ///
     /// #[derive(Component)]
     /// struct A(usize);
@@ -1982,7 +1982,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// However in most cases, this error can simply be handled with a graceful early return.
     /// If this is an expected failure mode, you can do this using the `let else` pattern like so:
     /// ```rust
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// #[derive(Component)]
     /// struct A(usize);
@@ -2000,7 +2000,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// in combination with Bevy's error handling apparatus.
     ///
     /// ```rust
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// #[derive(Component)]
     /// struct A(usize);
@@ -2015,7 +2015,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     ///
     /// This allows you to globally control how errors are handled in your application,
     /// by setting up a custom error handler.
-    /// See the [`bevy_ecs::error`] module docs for more information!
+    /// See the [`falx_runtime::ecs::bevy_ecs::error`] module docs for more information!
     /// Commonly, you might want to panic on an error during development, but log the error and continue
     /// execution in production.
     ///
@@ -2106,7 +2106,7 @@ impl<D: QueryData, F: QueryFilter> From<QueryBuilder<'_, D, F>> for QueryState<D
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         component::Component,
         entity_disabling::DefaultQueryFilters,
         prelude::*,

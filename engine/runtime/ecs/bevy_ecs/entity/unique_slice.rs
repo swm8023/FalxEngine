@@ -22,7 +22,7 @@ use alloc::{
     vec::Vec,
 };
 
-use bevy_platform::sync::Arc;
+use crate::platform::sync::Arc;
 
 use super::{
     unique_vec::{self, UniqueEntityEquivalentVec},

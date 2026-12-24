@@ -9,9 +9,9 @@
 
 /// Configuration information for this crate.
 pub mod cfg {
-    pub(crate) use bevy_platform::cfg::*;
+    pub(crate) use crate::platform::base::cfg::*;
 
-    pub use bevy_platform::cfg::{alloc, std, web};
+    pub use crate::platform::base::cfg::{alloc, std, web};
 
     define_alias! {
         #[cfg(feature = "async_executor")] => {
@@ -105,7 +105,7 @@ cfg::multi_threaded! {
     }
 }
 
-pub use bevy_platform::future::block_on;
+pub use crate::platform::base::future::block_on;
 
 /// The tasks prelude.
 ///

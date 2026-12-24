@@ -1,6 +1,6 @@
 #[cfg(feature = "multi_threaded")]
-use crate::message::MessageParIter;
-use crate::{
+use crate::ecs::bevy_ecs::message::MessageParIter;
+use crate::ecs::bevy_ecs::{
     message::{Message, MessageCursor, MessageIterator, MessageIteratorWithId, Messages},
     system::{Local, ReadOnlySystemParam, Res, SystemParam, SystemParamValidationError},
 };
@@ -11,7 +11,7 @@ use crate::{
 ///
 /// # Usage
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 ///
 /// #[derive(Message)]
 /// pub struct MyMessage(String); // Custom message type.
@@ -21,7 +21,7 @@ use crate::{
 ///     }
 /// }
 ///
-/// # bevy_ecs::system::assert_is_system(my_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system);
 /// ```
 ///
 /// # Concurrency
@@ -55,7 +55,7 @@ impl<'w, 's, M: Message> MessageReader<'w, 's, M> {
     ///
     /// # Example
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # use std::sync::atomic::{AtomicUsize, Ordering};
     ///
     /// #[derive(Message)]
@@ -103,7 +103,7 @@ impl<'w, 's, M: Message> MessageReader<'w, 's, M> {
     /// [`MessageReader::clear()`] is used so the same messages don't re-trigger the behavior the next time the system runs.
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Message)]
     /// struct Collision;
@@ -114,7 +114,7 @@ impl<'w, 's, M: Message> MessageReader<'w, 's, M> {
     ///         // Play a sound
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(play_collision_sound);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(play_collision_sound);
     /// ```
     pub fn is_empty(&self) -> bool {
         self.reader.is_empty(&self.messages)
@@ -136,7 +136,7 @@ impl<'w, 's, M: Message> MessageReader<'w, 's, M> {
 ///
 /// Use [`MessageReader<T>`] to run the system even if there are no messages.
 ///
-/// Use the [`on_message`](crate::prelude::on_message) run condition to skip the system based on messages that it doesn't read.
+/// Use the [`on_message`](crate::ecs::bevy_ecs::prelude::on_message) run condition to skip the system based on messages that it doesn't read.
 #[derive(Debug)]
 pub struct PopulatedMessageReader<'w, 's, M: Message>(MessageReader<'w, 's, M>);
 
@@ -159,24 +159,24 @@ unsafe impl<'w, 's, M: Message> SystemParam for PopulatedMessageReader<'w, 's, M
     type State = <MessageReader<'w, 's, M> as SystemParam>::State;
     type Item<'world, 'state> = PopulatedMessageReader<'world, 'state, M>;
 
-    fn init_state(world: &mut crate::prelude::World) -> Self::State {
+    fn init_state(world: &mut crate::ecs::bevy_ecs::prelude::World) -> Self::State {
         MessageReader::<M>::init_state(world)
     }
 
     fn init_access(
         state: &Self::State,
-        system_meta: &mut crate::system::SystemMeta,
-        system_access: &mut crate::system::SystemAccess,
-        world: &mut crate::prelude::World,
+        system_meta: &mut crate::ecs::bevy_ecs::system::SystemMeta,
+        system_access: &mut crate::ecs::bevy_ecs::system::SystemAccess,
+        world: &mut crate::ecs::bevy_ecs::prelude::World,
     ) {
         MessageReader::<M>::init_access(state, system_meta, system_access, world);
     }
 
     unsafe fn get_param<'world, 'state>(
         state: &'state mut Self::State,
-        system_meta: &crate::system::SystemMeta,
-        world: crate::world::unsafe_world_cell::UnsafeWorldCell<'world>,
-        change_tick: crate::change_detection::Tick,
+        system_meta: &crate::ecs::bevy_ecs::system::SystemMeta,
+        world: crate::ecs::bevy_ecs::world::unsafe_world_cell::UnsafeWorldCell<'world>,
+        change_tick: crate::ecs::bevy_ecs::change_detection::Tick,
     ) -> Result<Self::Item<'world, 'state>, SystemParamValidationError> {
         // SAFETY: requirements are upheld by MessageReader's implementation
         let reader = unsafe { MessageReader::get_param(state, system_meta, world, change_tick)? };
@@ -198,9 +198,9 @@ mod tests {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
-    use crate::message::MessageRegistry;
-    use crate::prelude::*;
-    use bevy_platform::sync::Arc;
+    use crate::ecs::bevy_ecs::message::MessageRegistry;
+    use crate::ecs::bevy_ecs::prelude::*;
+    use crate::platform::sync::Arc;
 
     #[test]
     fn test_populated_message_reader() {

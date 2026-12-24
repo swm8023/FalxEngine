@@ -14,10 +14,10 @@ pub use once::{Once, OnceLock, OnceState};
 pub use poison::{LockResult, PoisonError, TryLockError, TryLockResult};
 pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-crate::cfg::alloc! {
+crate::platform::base::cfg::alloc! {
     pub use arc::{Arc, Weak};
 
-    crate::cfg::arc! {
+    crate::platform::base::cfg::arc! {
         if {
             use alloc::sync as arc;
         } else {

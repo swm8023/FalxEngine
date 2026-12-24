@@ -1,7 +1,7 @@
 //! Tools for controlling behavior in an ECS application.
 //!
 //! Systems define how an ECS based application behaves.
-//! Systems are added to a [`Schedule`](crate::schedule::Schedule), which is then run.
+//! Systems are added to a [`Schedule`](crate::ecs::bevy_ecs::schedule::Schedule), which is then run.
 //! A system is usually written as a normal function, which is automatically converted into a system.
 //!
 //! System functions can have parameters, through which one can query and mutate Bevy ECS state.
@@ -11,7 +11,7 @@
 //! System functions often look like this:
 //!
 //! ```
-//! # use bevy_ecs::prelude::*;
+//! # use falx_runtime::ecs::bevy_ecs::prelude::*;
 //! #
 //! # #[derive(Component)]
 //! # struct Player { alive: bool }
@@ -31,7 +31,7 @@
 //!     }
 //!     round.0 += 1;
 //! }
-//! # bevy_ecs::system::assert_is_system(update_score_system);
+//! # falx_runtime::ecs::bevy_ecs::system::assert_is_system(update_score_system);
 //! ```
 //!
 //! # System ordering
@@ -49,12 +49,12 @@
 //! - by adding them to a [`SystemSet`], and then using `.configure_sets(ThisSet.before(ThatSet))` syntax to configure many systems at once
 //! - through the use of `.add_systems((system_a, system_b, system_c).chain())`
 //!
-//! [`SystemSet`]: crate::schedule::SystemSet
+//! [`SystemSet`]: crate::ecs::bevy_ecs::schedule::SystemSet
 //!
 //! ## Example
 //!
 //! ```
-//! # use bevy_ecs::prelude::*;
+//! # use falx_runtime::ecs::bevy_ecs::prelude::*;
 //! # let mut schedule = Schedule::default();
 //! # let mut world = World::new();
 //! // Configure these systems to run in order using `chain()`.
@@ -81,8 +81,8 @@
 //!
 //! # System return type
 //!
-//! Systems added to a schedule through [`add_systems`](crate::schedule::Schedule) may either return
-//! empty `()` or a [`Result`](crate::error::Result). Other contexts (like one shot systems) allow
+//! Systems added to a schedule through [`add_systems`](crate::ecs::bevy_ecs::schedule::Schedule) may either return
+//! empty `()` or a [`Result`](crate::ecs::bevy_ecs::error::Result). Other contexts (like one shot systems) allow
 //! systems to return arbitrary values.
 //!
 //! # System parameter list
@@ -93,17 +93,17 @@
 //! - [`ResMut`] and `Option<ResMut>`
 //! - [`Commands`]
 //! - [`Local`]
-//! - [`MessageReader`](crate::message::MessageReader)
-//! - [`MessageWriter`](crate::message::MessageWriter)
+//! - [`MessageReader`](crate::ecs::bevy_ecs::message::MessageReader)
+//! - [`MessageWriter`](crate::ecs::bevy_ecs::message::MessageWriter)
 //! - [`NonSend`] and `Option<NonSend>`
 //! - [`NonSendMut`] and `Option<NonSendMut>`
-//! - [`RemovedComponents`](crate::lifecycle::RemovedComponents)
+//! - [`RemovedComponents`](crate::ecs::bevy_ecs::lifecycle::RemovedComponents)
 //! - [`SystemName`]
 //! - [`SystemChangeTick`]
-//! - [`Archetypes`](crate::archetype::Archetypes) (Provides Archetype metadata)
-//! - [`Bundles`](crate::bundle::Bundles) (Provides Bundles metadata)
-//! - [`Components`](crate::component::Components) (Provides Components metadata)
-//! - [`Entities`](crate::entity::Entities) (Provides Entities metadata)
+//! - [`Archetypes`](crate::ecs::bevy_ecs::archetype::Archetypes) (Provides Archetype metadata)
+//! - [`Bundles`](crate::ecs::bevy_ecs::bundle::Bundles) (Provides Bundles metadata)
+//! - [`Components`](crate::ecs::bevy_ecs::component::Components) (Provides Components metadata)
+//! - [`Entities`](crate::ecs::bevy_ecs::entity::Entities) (Provides Entities metadata)
 //! - All tuples between 1 to 16 elements where each element implements [`SystemParam`]
 //! - [`ParamSet`]
 //! - [`()` (unit primitive type)](https://doc.rust-lang.org/stable/std/primitive.unit.html)
@@ -111,8 +111,8 @@
 //! In addition, the following parameters can be used when constructing a dynamic system with [`SystemParamBuilder`],
 //! but will only provide an empty value when used with an ordinary system:
 //!
-//! - [`FilteredResources`](crate::world::FilteredResources)
-//! - [`FilteredResourcesMut`](crate::world::FilteredResourcesMut)
+//! - [`FilteredResources`](crate::ecs::bevy_ecs::world::FilteredResources)
+//! - [`FilteredResourcesMut`](crate::ecs::bevy_ecs::world::FilteredResourcesMut)
 //! - [`DynSystemParam`]
 //! - [`Vec<P>`] and [`SmallVec<[P, N]>`](smallvec::SmallVec) where `P: SystemParam`
 //! - [`ParamSet<Vec<P>>`] where `P: SystemParam`
@@ -151,7 +151,7 @@ pub use system_name::*;
 pub use system_param::*;
 pub use system_registry::*;
 
-use crate::world::{FromWorld, World};
+use crate::ecs::bevy_ecs::world::{FromWorld, World};
 
 /// Conversion trait to turn something into a [`System`].
 ///
@@ -167,7 +167,7 @@ use crate::world::{FromWorld, World};
 /// # Examples
 ///
 /// ```
-/// use bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::prelude::*;
 ///
 /// fn my_system_function(a_usize_local: Local<usize>) {}
 ///
@@ -189,7 +189,7 @@ pub trait IntoSystem<In: SystemInput, Out, Marker>: Sized {
 
     /// Pass the output of this system `A` into a second system `B`, creating a new compound system.
     ///
-    /// The second system must have [`In<T>`](crate::system::In) as its first parameter,
+    /// The second system must have [`In<T>`](crate::ecs::bevy_ecs::system::In) as its first parameter,
     /// where `T` is the return type of the first system.
     ///
     /// # System Names
@@ -213,7 +213,7 @@ pub trait IntoSystem<In: SystemInput, Out, Marker>: Sized {
     /// outputs the value returned from the function.
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # let mut schedule = Schedule::default();
     /// // Ignores the output of a system that may fail.
     /// schedule.add_systems(my_system.map(drop));
@@ -244,7 +244,7 @@ pub trait IntoSystem<In: SystemInput, Out, Marker>: Sized {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// fn my_system(InMut(value): InMut<usize>) {
     ///     *value += 1;
@@ -255,7 +255,7 @@ pub trait IntoSystem<In: SystemInput, Out, Marker>: Sized {
     ///
     /// # let mut schedule = Schedule::default();
     /// schedule.add_systems(my_system.with_input(0));
-    /// # bevy_ecs::system::assert_is_system(my_system.with_input(0));
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system.with_input(0));
     /// ```
     fn with_input<T>(self, value: T) -> WithInputWrapper<Self::System, T>
     where
@@ -275,7 +275,7 @@ pub trait IntoSystem<In: SystemInput, Out, Marker>: Sized {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// struct MyData {
     ///     value: usize,
@@ -296,7 +296,7 @@ pub trait IntoSystem<In: SystemInput, Out, Marker>: Sized {
     /// }
     /// # let mut schedule = Schedule::default();
     /// schedule.add_systems(my_system.with_input_from::<MyData>());
-    /// # bevy_ecs::system::assert_is_system(my_system.with_input_from::<MyData>());
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system.with_input_from::<MyData>());
     /// ```
     fn with_input_from<T>(self) -> WithInputFromWrapper<Self::System, T>
     where
@@ -334,7 +334,7 @@ impl<T: System> IntoSystem<T::In, T::Out, ()> for T {
 /// multiple times.
 ///
 /// ```should_panic
-/// # use bevy_ecs::{prelude::*, system::assert_is_system};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, system::assert_is_system};
 /// #
 /// # #[derive(Component)]
 /// # struct Transform;
@@ -367,7 +367,7 @@ pub fn assert_is_system<In: SystemInput, Out: 'static, Marker>(
 /// since the system accesses a component mutably.
 ///
 /// ```compile_fail
-/// # use bevy_ecs::{prelude::*, system::assert_is_read_only_system};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, system::assert_is_read_only_system};
 /// #
 /// # #[derive(Component)]
 /// # struct Transform;
@@ -404,11 +404,11 @@ pub fn assert_system_does_not_conflict<Out, Params, S: IntoSystem<(), Out, Param
 #[expect(clippy::print_stdout, reason = "Allowed in tests.")]
 mod tests {
     use alloc::{vec, vec::Vec};
-    use bevy_utils::default;
+    use crate::foundation::utils::default;
     use core::any::TypeId;
     use std::println;
 
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         archetype::Archetypes,
         bundle::Bundles,
         change_detection::DetectChanges,
@@ -495,7 +495,7 @@ mod tests {
 
     #[test]
     fn get_many_is_ordered() {
-        use crate::resource::Resource;
+        use crate::ecs::bevy_ecs::resource::Resource;
         const ENTITIES_COUNT: usize = 1000;
 
         #[derive(Resource)]
@@ -576,7 +576,7 @@ mod tests {
 
     #[test]
     fn changed_resource_system() {
-        use crate::resource::Resource;
+        use crate::ecs::bevy_ecs::resource::Resource;
 
         #[derive(Resource)]
         struct Flipper(bool);
@@ -1744,7 +1744,7 @@ mod tests {
     fn assert_systems() {
         use core::str::FromStr;
 
-        use crate::{prelude::*, system::assert_is_system};
+        use crate::ecs::bevy_ecs::{prelude::*, system::assert_is_system};
 
         /// Mocks a system that returns a value of type `T`.
         fn returning<T>() -> T {

@@ -2,12 +2,12 @@
     clippy::module_inception,
     reason = "This instance of module inception is being discussed; see #17353."
 )]
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 use bitflags::bitflags;
 use core::fmt::{Debug, Display};
 use log::warn;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{CheckChangeTicks, Tick},
     error::BevyError,
     schedule::InternedSystemSet,
@@ -30,17 +30,17 @@ bitflags! {
         const DEFERRED       = 1 << 2;
     }
 }
-/// An ECS system that can be added to a [`Schedule`](crate::schedule::Schedule)
+/// An ECS system that can be added to a [`Schedule`](crate::ecs::bevy_ecs::schedule::Schedule)
 ///
 /// Systems are functions with all arguments implementing
-/// [`SystemParam`](crate::system::SystemParam).
+/// [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam).
 ///
 /// Systems are added to an application using `App::add_systems(Update, my_system)`
 /// or similar methods, and will generally run once per pass of the main loop.
 ///
 /// Systems are executed in parallel, in opportunistic order; data access is managed automatically.
 /// It's possible to specify explicit execution order between specific systems,
-/// see [`IntoScheduleConfigs`](crate::schedule::IntoScheduleConfigs).
+/// see [`IntoScheduleConfigs`](crate::ecs::bevy_ecs::schedule::IntoScheduleConfigs).
 #[diagnostic::on_unimplemented(message = "`{Self}` is not a system", label = "invalid system")]
 pub trait System: Send + Sync + 'static {
     /// The system's input.
@@ -126,12 +126,12 @@ pub trait System: Send + Sync + 'static {
         unsafe { self.run_unsafe(input, world_cell) }
     }
 
-    /// Applies any [`Deferred`](crate::system::Deferred) system parameters (or other system buffers) of this system to the world.
+    /// Applies any [`Deferred`](crate::ecs::bevy_ecs::system::Deferred) system parameters (or other system buffers) of this system to the world.
     ///
-    /// This is where [`Commands`](crate::system::Commands) get applied.
+    /// This is where [`Commands`](crate::ecs::bevy_ecs::system::Commands) get applied.
     fn apply_deferred(&mut self, world: &mut World);
 
-    /// Enqueues any [`Deferred`](crate::system::Deferred) system parameters (or other system buffers)
+    /// Enqueues any [`Deferred`](crate::ecs::bevy_ecs::system::Deferred) system parameters (or other system buffers)
     /// of this system into the world's command buffer.
     fn queue_deferred(&mut self, world: DeferredWorld);
 
@@ -146,7 +146,7 @@ pub trait System: Send + Sync + 'static {
     /// When using bevy's default configuration, this will be called for you as needed.
     fn check_change_tick(&mut self, check: CheckChangeTicks);
 
-    /// Returns the system's default [system sets](crate::schedule::SystemSet).
+    /// Returns the system's default [system sets](crate::ecs::bevy_ecs::schedule::SystemSet).
     ///
     /// Each system will create a default system set that contains the system.
     fn default_system_sets(&self) -> Vec<InternedSystemSet> {
@@ -171,8 +171,8 @@ pub trait System: Send + Sync + 'static {
 /// Note that systems which perform [deferred](System::apply_deferred) mutations (such as with [`Commands`])
 /// may implement this trait.
 ///
-/// [`ReadOnlySystemParam`]: crate::system::ReadOnlySystemParam
-/// [`Commands`]: crate::system::Commands
+/// [`ReadOnlySystemParam`]: crate::ecs::bevy_ecs::system::ReadOnlySystemParam
+/// [`Commands`]: crate::ecs::bevy_ecs::system::Commands
 ///
 /// # Safety
 ///
@@ -241,12 +241,12 @@ where
 ///
 /// Systems called through [`run_system_once`](RunSystemOnce::run_system_once) do not hold onto any state,
 /// as they are created and destroyed every time [`run_system_once`](RunSystemOnce::run_system_once) is called.
-/// Practically, this means that [`Local`](crate::system::Local) variables are
+/// Practically, this means that [`Local`](crate::ecs::bevy_ecs::system::Local) variables are
 /// reset on every run and change detection does not work.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::system::RunSystemOnce;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::system::RunSystemOnce;
 /// #[derive(Resource, Default)]
 /// struct Counter(u8);
 ///
@@ -265,7 +265,7 @@ where
 ///
 /// # Usage
 /// Typically, to test a system, or to extract specific diagnostics information from a world,
-/// you'd need a [`Schedule`](crate::schedule::Schedule) to run the system. This can create redundant boilerplate code
+/// you'd need a [`Schedule`](crate::ecs::bevy_ecs::schedule::Schedule) to run the system. This can create redundant boilerplate code
 /// when writing tests or trying to quickly iterate on debug specific systems.
 ///
 /// For these situations, this function can be useful because it allows you to execute a system
@@ -275,10 +275,10 @@ where
 ///
 /// ## Immediate Command Execution
 ///
-/// This usage is helpful when trying to test systems or functions that operate on [`Commands`](crate::system::Commands):
+/// This usage is helpful when trying to test systems or functions that operate on [`Commands`](crate::ecs::bevy_ecs::system::Commands):
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::system::RunSystemOnce;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::system::RunSystemOnce;
 /// let mut world = World::default();
 /// let entity = world.run_system_once(|mut commands: Commands| {
 ///     commands.spawn_empty().id()
@@ -290,8 +290,8 @@ where
 ///
 /// This usage is helpful when trying to run an arbitrary query on a world for testing or debugging purposes:
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::system::RunSystemOnce;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::system::RunSystemOnce;
 ///
 /// #[derive(Component)]
 /// struct T(usize);
@@ -310,8 +310,8 @@ where
 /// Note that instead of closures you can also pass in regular functions as systems:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::system::RunSystemOnce;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::system::RunSystemOnce;
 ///
 /// #[derive(Component)]
 /// struct T(usize);
@@ -408,7 +408,7 @@ where
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use super::*;
-    use crate::prelude::*;
+    use crate::ecs::bevy_ecs::prelude::*;
     use alloc::string::ToString;
 
     #[test]

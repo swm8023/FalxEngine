@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, vec, vec::Vec};
 use variadics_please::all_tuples;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     schedule::{
         auto_insert_apply_deferred::IgnoreDeferred,
         condition::{BoxedCondition, SystemCondition},
@@ -313,7 +313,7 @@ impl<T: Schedulable<Metadata = GraphInfo, GroupMetadata = Chain>> ScheduleConfig
 /// Types that can convert into a [`ScheduleConfigs`].
 ///
 /// This trait is implemented for "systems" (functions whose arguments all implement
-/// [`SystemParam`](crate::system::SystemParam)), or tuples thereof.
+/// [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam)), or tuples thereof.
 /// It is a common entry point for system configurations.
 ///
 /// # Usage notes
@@ -325,7 +325,7 @@ impl<T: Schedulable<Metadata = GraphInfo, GroupMetadata = Chain>> ScheduleConfig
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::{schedule::IntoScheduleConfigs, system::ScheduleSystem};
+/// # use falx_runtime::ecs::bevy_ecs::{schedule::IntoScheduleConfigs, system::ScheduleSystem};
 /// # struct AppMock;
 /// # struct Update;
 /// # impl AppMock {
@@ -366,10 +366,10 @@ pub trait IntoScheduleConfigs<T: Schedulable<Metadata = GraphInfo, GroupMetadata
         self.into_configs().in_set(set)
     }
 
-    /// Runs before all systems in `set`. If `self` has any systems that produce [`Commands`](crate::system::Commands)
-    /// or other [`Deferred`](crate::system::Deferred) operations, all systems in `set` will see their effect.
+    /// Runs before all systems in `set`. If `self` has any systems that produce [`Commands`](crate::ecs::bevy_ecs::system::Commands)
+    /// or other [`Deferred`](crate::ecs::bevy_ecs::system::Deferred) operations, all systems in `set` will see their effect.
     ///
-    /// If automatically inserting [`ApplyDeferred`](crate::schedule::ApplyDeferred) like
+    /// If automatically inserting [`ApplyDeferred`](crate::ecs::bevy_ecs::schedule::ApplyDeferred) like
     /// this isn't desired, use [`before_ignore_deferred`](Self::before_ignore_deferred) instead.
     ///
     /// Calling [`.chain`](Self::chain) is often more convenient and ensures that all systems are added to the schedule.
@@ -378,10 +378,10 @@ pub trait IntoScheduleConfigs<T: Schedulable<Metadata = GraphInfo, GroupMetadata
         self.into_configs().before(set)
     }
 
-    /// Run after all systems in `set`. If `set` has any systems that produce [`Commands`](crate::system::Commands)
-    /// or other [`Deferred`](crate::system::Deferred) operations, all systems in `self` will see their effect.
+    /// Run after all systems in `set`. If `set` has any systems that produce [`Commands`](crate::ecs::bevy_ecs::system::Commands)
+    /// or other [`Deferred`](crate::ecs::bevy_ecs::system::Deferred) operations, all systems in `self` will see their effect.
     ///
-    /// If automatically inserting [`ApplyDeferred`](crate::schedule::ApplyDeferred) like
+    /// If automatically inserting [`ApplyDeferred`](crate::ecs::bevy_ecs::schedule::ApplyDeferred) like
     /// this isn't desired, use [`after_ignore_deferred`](Self::after_ignore_deferred) instead.
     ///
     /// Calling [`.chain`](Self::chain) is often more convenient and ensures that all systems are added to the schedule.
@@ -431,8 +431,8 @@ pub trait IntoScheduleConfigs<T: Schedulable<Metadata = GraphInfo, GroupMetadata
     /// including in parallel. This is useful for ordering against large groups of systems (such
     /// as system sets) without serializing systems that don't actually depend on each other.
     ///
-    /// A `self` that produces deferred effects such as [`Commands`](crate::system::Commands)
-    /// (with an [`ApplyDeferred`](crate::schedule::ApplyDeferred) inserted as usual) and
+    /// A `self` that produces deferred effects such as [`Commands`](crate::ecs::bevy_ecs::system::Commands)
+    /// (with an [`ApplyDeferred`](crate::ecs::bevy_ecs::schedule::ApplyDeferred) inserted as usual) and
     /// exclusive systems are treated as always conflicting, so their ordering is always kept.
     ///
     /// Dependencies the scheduler can't see (interior mutability on read-only accesses, global state, etc.)
@@ -457,8 +457,8 @@ pub trait IntoScheduleConfigs<T: Schedulable<Metadata = GraphInfo, GroupMetadata
     /// including in parallel. This is useful for ordering against large groups of systems (such
     /// as system sets) without serializing systems that don't actually depend on each other.
     ///
-    /// A system in `set` that produces deferred effects such as [`Commands`](crate::system::Commands)
-    /// (with an [`ApplyDeferred`](crate::schedule::ApplyDeferred) inserted as usual) and exclusive
+    /// A system in `set` that produces deferred effects such as [`Commands`](crate::ecs::bevy_ecs::system::Commands)
+    /// (with an [`ApplyDeferred`](crate::ecs::bevy_ecs::schedule::ApplyDeferred) inserted as usual) and exclusive
     /// systems are treated as always conflicting, so their ordering is always kept.
     ///
     /// Dependencies the scheduler can't see (interior mutability on read-only accesses, global state, etc.)
@@ -485,7 +485,7 @@ pub trait IntoScheduleConfigs<T: Schedulable<Metadata = GraphInfo, GroupMetadata
     /// system, as shown below:
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # let mut schedule = Schedule::default();
     /// # fn a() {}
     /// # fn b() {}
@@ -521,7 +521,7 @@ pub trait IntoScheduleConfigs<T: Schedulable<Metadata = GraphInfo, GroupMetadata
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # let mut schedule = Schedule::default();
     /// # fn a() {}
     /// # fn b() {}
@@ -560,7 +560,7 @@ pub trait IntoScheduleConfigs<T: Schedulable<Metadata = GraphInfo, GroupMetadata
     ///
     /// Ordering constraints will be applied between the successive elements.
     ///
-    /// If the preceding node on an edge has deferred parameters, an [`ApplyDeferred`](crate::schedule::ApplyDeferred)
+    /// If the preceding node on an edge has deferred parameters, an [`ApplyDeferred`](crate::ecs::bevy_ecs::schedule::ApplyDeferred)
     /// will be inserted on the edge. If this behavior is not desired consider using
     /// [`chain_ignore_deferred`](Self::chain_ignore_deferred) instead.
     fn chain(self) -> ScheduleConfigs<T> {
@@ -571,7 +571,7 @@ pub trait IntoScheduleConfigs<T: Schedulable<Metadata = GraphInfo, GroupMetadata
     ///
     /// Ordering constraints will be applied between the successive elements.
     ///
-    /// Unlike [`chain`](Self::chain) this will **not** add [`ApplyDeferred`](crate::schedule::ApplyDeferred) on the edges.
+    /// Unlike [`chain`](Self::chain) this will **not** add [`ApplyDeferred`](crate::ecs::bevy_ecs::schedule::ApplyDeferred) on the edges.
     fn chain_ignore_deferred(self) -> ScheduleConfigs<T> {
         self.into_configs().chain_ignore_deferred()
     }
@@ -588,8 +588,8 @@ pub trait IntoScheduleConfigs<T: Schedulable<Metadata = GraphInfo, GroupMetadata
     /// groups of systems (such as system sets) without serializing systems that don't actually
     /// depend on each other.
     ///
-    /// An earlier system that produces deferred effects such as [`Commands`](crate::system::Commands)
-    /// (with an [`ApplyDeferred`](crate::schedule::ApplyDeferred) inserted as usual) and exclusive
+    /// An earlier system that produces deferred effects such as [`Commands`](crate::ecs::bevy_ecs::system::Commands)
+    /// (with an [`ApplyDeferred`](crate::ecs::bevy_ecs::schedule::ApplyDeferred) inserted as usual) and exclusive
     /// systems are treated as always conflicting, so their ordering is always kept.
     ///
     /// Dependencies the scheduler can't see (interior mutability on read-only accesses, global state, etc.)

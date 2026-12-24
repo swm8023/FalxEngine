@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{DetectChangesMut, MutUntyped, Tick},
     component::ComponentId,
     message::{Message, Messages},
@@ -17,13 +17,13 @@ struct RegisteredMessage {
     update: unsafe fn(MutUntyped),
 }
 
-/// A registry of all of the [`Messages`] in the [`World`], used by [`message_update_system`](crate::message::message_update_system)
+/// A registry of all of the [`Messages`] in the [`World`], used by [`message_update_system`](crate::ecs::bevy_ecs::message::message_update_system)
 /// to update all of the messages.
 #[derive(Resource, Default)]
 pub struct MessageRegistry {
     /// Should the messages be updated?
     ///
-    /// This field is generally automatically updated by the [`signal_message_update_system`](crate::message::signal_message_update_system).
+    /// This field is generally automatically updated by the [`signal_message_update_system`](crate::ecs::bevy_ecs::message::signal_message_update_system).
     pub should_update: ShouldUpdateMessages,
     message_updates: Vec<RegisteredMessage>,
 }

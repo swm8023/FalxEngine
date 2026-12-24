@@ -20,7 +20,7 @@ use indexmap::{self, set, IndexSet};
 
 use super::{Entity, EntityEquivalent, EntityHash, EntitySetIterator};
 
-use bevy_platform::prelude::Box;
+use crate::platform::base::prelude::Box;
 
 #[cfg(feature = "bevy_reflect")]
 use bevy_reflect::Reflect;
@@ -312,7 +312,7 @@ impl<K: EntityEquivalent + Hash> Slice<K> {
     ///
     /// `slice` must stem from an [`IndexSet`] using [`EntityHash`].
     ///
-    /// [`entity::index_set::Slice`]: `crate::entity::index_set::Slice`
+    /// [`entity::index_set::Slice`]: `crate::ecs::bevy_ecs::entity::index_set::Slice`
     pub const unsafe fn from_slice_unchecked(slice: &set::Slice<K>) -> &Self {
         // SAFETY: Slice is a transparent wrapper around indexmap::set::Slice.
         unsafe { &*(ptr::from_ref(slice) as *const Self) }
@@ -324,7 +324,7 @@ impl<K: EntityEquivalent + Hash> Slice<K> {
     ///
     /// `slice` must stem from an [`IndexSet`] using [`EntityHash`].
     ///
-    /// [`entity::index_set::Slice`]: `crate::entity::index_set::Slice`
+    /// [`entity::index_set::Slice`]: `crate::ecs::bevy_ecs::entity::index_set::Slice`
     pub const unsafe fn from_slice_unchecked_mut(slice: &mut set::Slice<K>) -> &mut Self {
         // SAFETY: Slice is a transparent wrapper around indexmap::set::Slice.
         unsafe { &mut *(ptr::from_mut(slice) as *mut Self) }
@@ -341,7 +341,7 @@ impl<K: EntityEquivalent + Hash> Slice<K> {
     ///
     /// `slice` must stem from an [`IndexSet`] using [`EntityHash`].
     ///
-    /// [`entity::index_set::Slice`]: `crate::entity::index_set::Slice`
+    /// [`entity::index_set::Slice`]: `crate::ecs::bevy_ecs::entity::index_set::Slice`
     pub unsafe fn from_boxed_slice_unchecked(slice: Box<set::Slice<K>>) -> Box<Self> {
         // SAFETY: Slice is a transparent wrapper around indexmap::set::Slice.
         unsafe { Box::from_raw(Box::into_raw(slice) as *mut Self) }

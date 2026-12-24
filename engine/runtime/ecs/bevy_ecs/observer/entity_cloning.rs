@@ -1,6 +1,6 @@
 //! Logic to track observers when cloning entities.
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     component::ComponentCloneBehavior,
     entity::{
         CloneByFilter, ComponentCloneCtx, EntityClonerBuilder, EntityMapper, SourceComponent,
@@ -71,7 +71,7 @@ fn component_clone_observed_by(_source: &SourceComponent, ctx: &mut ComponentClo
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         entity::{Entity, EntityCloner},
         event::EntityEvent,
         observer::On,

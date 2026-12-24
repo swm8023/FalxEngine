@@ -1,6 +1,6 @@
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     batching::BatchingStrategy,
     change_detection::Tick,
     entity::{Entity, EntityEquivalent, EntitySet, EntitySetIterator, UniqueEntityArray},
@@ -35,11 +35,11 @@ use core::{
 ///   This defaults to [`unit`], which means no additional filters will be applied.
 ///   Must implement the [`QueryFilter`] trait.
 ///
-/// [system parameter]: crate::system::SystemParam
-/// [`Component`]: crate::component::Component
-/// [`World`]: crate::world::World
+/// [system parameter]: crate::ecs::bevy_ecs::system::SystemParam
+/// [`Component`]: crate::ecs::bevy_ecs::component::Component
+/// [`World`]: crate::ecs::bevy_ecs::world::World
 /// [entity identifiers]: Entity
-/// [components]: crate::component::Component
+/// [components]: crate::ecs::bevy_ecs::component::Component
 ///
 /// # Similar parameters
 ///
@@ -51,7 +51,7 @@ use core::{
 ///
 /// These parameters will prevent systems from running if their requirements are not met.
 ///
-/// [`SystemParam`]: crate::system::system_param::SystemParam
+/// [`SystemParam`]: crate::ecs::bevy_ecs::system::system_param::SystemParam
 /// [`Option<Single>`]: Single
 ///
 /// # System parameter declaration
@@ -64,7 +64,7 @@ use core::{
 /// You can fetch an entity's component by specifying a reference to that component in the query's data parameter:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -79,14 +79,14 @@ use core::{
 ///     // ...
 /// }
 /// #
-/// # bevy_ecs::system::assert_is_system(immutable_query);
-/// # bevy_ecs::system::assert_is_system(mutable_query);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(immutable_query);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(mutable_query);
 /// ```
 ///
 /// Note that components need to be behind a reference (`&` or `&mut`), or the query will not compile:
 ///
 /// ```compile_fail,E0277
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -102,7 +102,7 @@ use core::{
 /// Setting the query filter type parameter will ensure that each query item satisfies the given condition:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -115,7 +115,7 @@ use core::{
 ///     // ...
 /// }
 /// #
-/// # bevy_ecs::system::assert_is_system(filtered_query);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(filtered_query);
 /// ```
 ///
 /// Note that the filter is `With<ComponentB>`, not `With<&ComponentB>`. Unlike query data, `With`
@@ -129,7 +129,7 @@ use core::{
 /// filtered on two conditions:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -149,14 +149,14 @@ use core::{
 ///     // ...
 /// }
 /// #
-/// # bevy_ecs::system::assert_is_system(complex_query);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(complex_query);
 /// ```
 ///
 /// Note that this currently only works on tuples with 15 or fewer items. You may nest tuples to
 /// get around this limit:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -176,7 +176,7 @@ use core::{
 ///     // ...
 /// }
 /// #
-/// # bevy_ecs::system::assert_is_system(nested_query);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(nested_query);
 /// ```
 ///
 /// ## Entity identifier access
@@ -184,7 +184,7 @@ use core::{
 /// You can access [`Entity`], the entity identifier, by including it in the query data parameter:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -193,7 +193,7 @@ use core::{
 ///     // ...
 /// }
 /// #
-/// # bevy_ecs::system::assert_is_system(entity_id_query);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(entity_id_query);
 /// ```
 ///
 /// Be aware that [`Entity`] is not a component, so it does not need to be behind a reference.
@@ -205,7 +205,7 @@ use core::{
 /// When this is the case, `Option<&ComponentB>`'s corresponding value will be `None`.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -219,7 +219,7 @@ use core::{
 ///     // ...
 /// }
 /// #
-/// # bevy_ecs::system::assert_is_system(optional_component_query);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(optional_component_query);
 /// ```
 ///
 /// Optional components can hurt performance in some cases, so please read the [performance]
@@ -227,7 +227,7 @@ use core::{
 /// components, you may be interested in using [`AnyOf`].
 ///
 /// [performance]: #performance
-/// [`AnyOf`]: crate::query::AnyOf
+/// [`AnyOf`]: crate::ecs::bevy_ecs::query::AnyOf
 ///
 /// ## Disjoint queries
 ///
@@ -240,7 +240,7 @@ use core::{
 /// however, instead of breaking Rust's mutability rules:
 ///
 /// ```should_panic
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct Health;
@@ -258,14 +258,14 @@ use core::{
 ///     // ...
 /// }
 /// #
-/// # bevy_ecs::system::assert_system_does_not_conflict(randomize_health);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_system_does_not_conflict(randomize_health);
 /// ```
 ///
 /// Adding a [`Without`] filter will disjoint the queries. In the following example, any entity
 /// that has both the `Player` and `Enemy` components will be excluded from _both_ queries:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct Health;
@@ -283,14 +283,14 @@ use core::{
 ///     // ...
 /// }
 /// #
-/// # bevy_ecs::system::assert_system_does_not_conflict(randomize_health);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_system_does_not_conflict(randomize_health);
 /// ```
 ///
 /// An alternative solution to this problem would be to wrap the conflicting queries in
 /// [`ParamSet`].
 ///
-/// [`Without`]: crate::query::Without
-/// [`ParamSet`]: crate::system::ParamSet
+/// [`Without`]: crate::ecs::bevy_ecs::query::Without
+/// [`ParamSet`]: crate::ecs::bevy_ecs::system::ParamSet
 ///
 /// ## Whole Entity Access
 ///
@@ -298,7 +298,7 @@ use core::{
 /// This is useful when dynamically fetching components instead of baking them into the query type.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -307,14 +307,14 @@ use core::{
 ///     // ...
 /// }
 /// #
-/// # bevy_ecs::system::assert_is_system(all_components_query);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(all_components_query);
 /// ```
 ///
 /// As [`EntityRef`] can read any component on an entity, a query using it will conflict with *any*
 /// mutable component access.
 ///
 /// ```should_panic
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -327,7 +327,7 @@ use core::{
 ///     // ...
 /// }
 /// #
-/// # bevy_ecs::system::assert_system_does_not_conflict(invalid_query);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_system_does_not_conflict(invalid_query);
 /// ```
 ///
 /// It is strongly advised to couple [`EntityRef`] queries with the use of either [`With`] /
@@ -336,7 +336,7 @@ use core::{
 /// components:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -354,15 +354,15 @@ use core::{
 ///     // ...
 /// }
 /// #
-/// # bevy_ecs::system::assert_system_does_not_conflict(disjoint_query);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_system_does_not_conflict(disjoint_query);
 /// ```
 ///
 /// The fundamental rule: [`EntityRef`]'s ability to read all components means it can never
 /// coexist with mutable access. [`With`] / [`Without`] filters can guarantee this by keeping the
 /// queries on completely separate entities.
 ///
-/// [`EntityRef`]: crate::world::EntityRef
-/// [`With`]: crate::query::With
+/// [`EntityRef`]: crate::ecs::bevy_ecs::world::EntityRef
+/// [`With`]: crate::ecs::bevy_ecs::query::With
 ///
 /// # Accessing query items
 ///
@@ -446,14 +446,14 @@ use core::{
 /// |Archetype-based filtering ([`With`], [`Without`], [`Or`])|O(a)|
 /// |Change detection filtering ([`Added`], [`Changed`], [`Spawned`])|O(a + n)|
 ///
-/// [component storage types]: crate::component::StorageType
-/// [`Table`]: crate::storage::Table
-/// [`SparseSet`]: crate::storage::SparseSet
+/// [component storage types]: crate::ecs::bevy_ecs::component::StorageType
+/// [`Table`]: crate::ecs::bevy_ecs::storage::Table
+/// [`SparseSet`]: crate::ecs::bevy_ecs::storage::SparseSet
 /// [binomial coefficient]: https://en.wikipedia.org/wiki/Binomial_coefficient
-/// [`Or`]: crate::query::Or
-/// [`Added`]: crate::query::Added
-/// [`Changed`]: crate::query::Changed
-/// [`Spawned`]: crate::query::Spawned
+/// [`Or`]: crate::ecs::bevy_ecs::query::Or
+/// [`Added`]: crate::ecs::bevy_ecs::query::Added
+/// [`Changed`]: crate::ecs::bevy_ecs::query::Changed
+/// [`Spawned`]: crate::ecs::bevy_ecs::query::Spawned
 ///
 /// # `Iterator::for_each`
 ///
@@ -463,7 +463,7 @@ use core::{
 /// *Always* profile or benchmark before and after the change!
 ///
 /// ```rust
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -480,7 +480,7 @@ use core::{
 ///     }
 /// }
 /// #
-/// # bevy_ecs::system::assert_is_system(system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
 /// ```
 ///
 /// [autovectorization]: https://en.wikipedia.org/wiki/Automatic_vectorization
@@ -591,7 +591,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// completely giving up ownership of it.
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct ComponentA;
@@ -658,7 +658,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// Here, the `report_names_system` iterates over the `Player` component of every entity that contains it:
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct Player { name: String }
@@ -668,7 +668,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         println!("Say hello to {}!", player.name);
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(report_names_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(report_names_system);
     /// ```
     ///
     /// # See also
@@ -688,7 +688,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// then it is not sound to yield multiple items concurrently
     /// and the resulting [`QueryIter`] will not implement [`Iterator`].
     /// To iterate over the items in that case,
-    /// use the [`QueryIter::fetch_next()`](crate::query::QueryIter::fetch_next) method,
+    /// use the [`QueryIter::fetch_next()`](crate::ecs::bevy_ecs::query::QueryIter::fetch_next) method,
     /// which ensures only one item is alive at a time.
     ///
     /// # Example
@@ -696,7 +696,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// Here, the `gravity_system` updates the `Velocity` component of every entity that contains it:
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct Velocity { x: f32, y: f32, z: f32 }
@@ -706,7 +706,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         velocity.y -= 9.8 * DELTA;
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(gravity_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(gravity_system);
     /// ```
     ///
     /// # See also
@@ -726,7 +726,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// then it is not sound to yield multiple items concurrently
     /// and the resulting [`QueryIter`] will not implement [`Iterator`].
     /// To iterate over the items in that case,
-    /// use the [`QueryIter::fetch_next()`](crate::query::QueryIter::fetch_next) method,
+    /// use the [`QueryIter::fetch_next()`](crate::ecs::bevy_ecs::query::QueryIter::fetch_next) method,
     /// which ensures only one item is alive at a time.
     ///
     /// # Example
@@ -735,7 +735,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// that contains it:
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct Player { name: String }
@@ -745,7 +745,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         println!("Say hello to {}!", player.name);
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(report_names_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(report_names_system);
     /// ```
     #[inline]
     pub fn iter_inner(self) -> QueryIter<'w, 's, D, F> {
@@ -764,7 +764,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Component)]
     /// # struct ComponentA;
     /// #
@@ -794,7 +794,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Component)]
     /// # struct ComponentA;
     /// fn some_system(mut query: Query<&mut ComponentA>) {
@@ -826,7 +826,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Component)]
     /// # struct ComponentA;
     /// fn some_system(query: Query<&mut ComponentA>) {
@@ -859,7 +859,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Component)]
     /// # struct Counter {
     /// #     value: i32
@@ -905,9 +905,9 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///     }
     ///     Ok(())
     /// }
-    /// # bevy_ecs::system::assert_is_system(matching_system);
-    /// # bevy_ecs::system::assert_is_system(unwrapping_system);
-    /// # bevy_ecs::system::assert_is_system::<(), Result<(), BevyError>, _>(error_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(matching_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(unwrapping_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system::<(), Result<(), BevyError>, _>(error_system);
     /// ```
     ///
     /// # See also
@@ -931,7 +931,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct Counter {
     ///     value: i32
@@ -954,7 +954,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         }
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
     /// ```
     /// # See also
     ///
@@ -1004,7 +1004,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, entity::{EntitySet, UniqueEntityIter}};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, entity::{EntitySet, UniqueEntityIter}};
     /// # use core::slice;
     /// # #[derive(Component)]
     /// # struct Counter {
@@ -1038,7 +1038,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         }
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
     /// ```
     ///
     /// # See also
@@ -1061,7 +1061,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, entity::{EntitySet, UniqueEntityIter}};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, entity::{EntitySet, UniqueEntityIter}};
     /// # use core::slice;
     /// #[derive(Component)]
     /// struct Counter {
@@ -1095,7 +1095,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         }
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
     /// ```
     /// # See also
     ///
@@ -1121,7 +1121,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, entity::{EntitySet, UniqueEntityIter}};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, entity::{EntitySet, UniqueEntityIter}};
     /// # use core::slice;
     /// #[derive(Component)]
     /// struct Counter {
@@ -1154,7 +1154,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         counter.value += 1;
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
     /// ```
     /// # See also
     ///
@@ -1189,7 +1189,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// then it is not sound to yield multiple items concurrently
     /// and the resulting [`QueryIter`] will not implement [`Iterator`].
     /// To iterate over the items in that case,
-    /// use the [`QueryIter::fetch_next()`](crate::query::QueryIter::fetch_next) method,
+    /// use the [`QueryIter::fetch_next()`](crate::ecs::bevy_ecs::query::QueryIter::fetch_next) method,
     /// which ensures only one item is alive at a time.
     ///
     /// # Safety
@@ -1296,7 +1296,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// results, see [`par_iter_mut`] for an example.
     ///
     /// [`par_iter_mut`]: Self::par_iter_mut
-    /// [`World`]: crate::world::World
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
     #[inline]
     pub fn par_iter(&self) -> QueryParIter<'_, 's, D::ReadOnly, F> {
         self.as_readonly().par_iter_inner()
@@ -1317,7 +1317,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// Here, the `gravity_system` updates the `Velocity` component of every entity that contains it:
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct Velocity { x: f32, y: f32, z: f32 }
@@ -1327,11 +1327,11 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         velocity.y -= 9.8 * DELTA;
     ///     });
     /// }
-    /// # bevy_ecs::system::assert_is_system(gravity_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(gravity_system);
     /// ```
     ///
     /// [`par_iter`]: Self::par_iter
-    /// [`World`]: crate::world::World
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
     #[inline]
     pub fn par_iter_mut(&mut self) -> QueryParIter<'_, 's, D, F>
     where
@@ -1340,7 +1340,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
         self.reborrow().par_iter_inner()
     }
 
-    /// Returns a parallel iterator over the query results for the given [`World`](crate::world::World).
+    /// Returns a parallel iterator over the query results for the given [`World`](crate::ecs::bevy_ecs::world::World).
     /// This consumes the [`Query`] to return results with the actual "inner" world lifetime.
     ///
     /// This parallel iterator is always guaranteed to return results from each matching entity once and
@@ -1354,7 +1354,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// Here, the `gravity_system` updates the `Velocity` component of every entity that contains it:
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct Velocity { x: f32, y: f32, z: f32 }
@@ -1364,7 +1364,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         velocity.y -= 9.8 * DELTA;
     ///     });
     /// }
-    /// # bevy_ecs::system::assert_is_system(gravity_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(gravity_system);
     /// ```
     #[inline]
     pub fn par_iter_inner(self) -> QueryParIter<'w, 's, D, F>
@@ -1475,7 +1475,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     }
 
     /// Returns a contiguous iterator over the query results for the given
-    /// [`World`](crate::world::World) or [`Err`] with [`QueryNotDenseError`] if the query is not dense hence not contiguously
+    /// [`World`](crate::ecs::bevy_ecs::world::World) or [`Err`] with [`QueryNotDenseError`] if the query is not dense hence not contiguously
     /// iterable.
     ///
     /// Contiguous iteration enables getting slices of contiguously lying components (which lie in the same table), which for example
@@ -1486,7 +1486,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// The following system despawns all entities which health is negative.
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct Health(pub f32);
@@ -1517,7 +1517,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     }
 
     /// Returns a mutable contiguous iterator over the query results for the given
-    /// [`World`](crate::world::World) or [`Err`] with [`QueryNotDenseError`] if the query is not dense hence not contiguously
+    /// [`World`](crate::ecs::bevy_ecs::world::World) or [`Err`] with [`QueryNotDenseError`] if the query is not dense hence not contiguously
     /// iterable.
     ///
     /// Contiguous iteration enables getting slices of contiguously lying components (which lie in the same table), which for example
@@ -1529,7 +1529,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// health by some fraction.
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct Health(pub f32);
@@ -1560,7 +1560,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     }
 
     /// Returns a contiguous iterator over the query results for the given
-    /// [`World`](crate::world::World) or [`Err`] with [`QueryNotDenseError`] if the query is not dense hence not contiguously
+    /// [`World`](crate::ecs::bevy_ecs::world::World) or [`Err`] with [`QueryNotDenseError`] if the query is not dense hence not contiguously
     /// iterable.
     /// This consumes the [`Query`] to return results with the actual "inner" world lifetime.
     pub fn contiguous_iter_inner(
@@ -1600,7 +1600,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// Note that you must use the `for_each` method to iterate over the
     /// results. See [`Self::contiguous_par_iter_mut`] for an example.
     ///
-    /// [`World`]: crate::world::World
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
     pub fn contiguous_par_iter(
         &self,
     ) -> Result<QueryContiguousParIter<'_, 's, D::ReadOnly, F>, QueryNotDenseError>
@@ -1633,7 +1633,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// Here, the `gravity_system` updates the `Velocity` component of every entity that contains it:
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct Velocity { x: f32, y: f32, z: f32 }
@@ -1645,11 +1645,11 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         }
     ///     });
     /// }
-    /// # bevy_ecs::system::assert_is_system(gravity_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(gravity_system);
     /// ```
     ///
     /// [`par_iter`]: Self::par_iter
-    /// [`World`]: crate::world::World
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
     pub fn contiguous_par_iter_mut(
         &mut self,
     ) -> Result<QueryContiguousParIter<'_, 's, D, F>, QueryNotDenseError>
@@ -1661,7 +1661,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     }
 
     /// Returns a parallel iterator over contiguous query results for the given
-    /// [`World`](crate::world::World). This consumes the [`Query`] to return
+    /// [`World`](crate::ecs::bevy_ecs::world::World). This consumes the [`Query`] to return
     /// results with the actual "inner" world lifetime.
     ///
     /// Contiguous iteration enables getting slices of contiguously laid out
@@ -1696,7 +1696,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// Here, `get` is used to retrieve the exact query item of the entity specified by the `SelectedCharacter` resource.
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Resource)]
     /// # struct SelectedCharacter { entity: Entity }
@@ -1712,7 +1712,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         println!("{}", selected_character.name);
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(print_selected_character_name_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(print_selected_character_name_system);
     /// ```
     ///
     /// # See also
@@ -1732,8 +1732,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Examples
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
-    /// use bevy_ecs::query::QueryEntityError;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::query::QueryEntityError;
     ///
     /// #[derive(Component, PartialEq, Debug)]
     /// struct A(usize);
@@ -1784,7 +1784,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Examples
     ///
     /// ```
-    /// use bevy_ecs::{prelude::*, query::QueryEntityError, entity::{EntitySetIterator, UniqueEntityArray, UniqueEntityVec}};
+    /// use falx_runtime::ecs::bevy_ecs::{prelude::*, query::QueryEntityError, entity::{EntitySetIterator, UniqueEntityArray, UniqueEntityVec}};
     ///
     /// #[derive(Component, PartialEq, Debug)]
     /// struct A(usize);
@@ -1836,7 +1836,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// Here, `get_mut` is used to retrieve the exact query item of the entity specified by the `PoisonedCharacter` resource.
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Resource)]
     /// # struct PoisonedCharacter { character_id: Entity }
@@ -1848,7 +1848,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         health.0 -= 1;
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(poison_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(poison_system);
     /// ```
     ///
     /// # See also
@@ -1941,8 +1941,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Examples
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
-    /// use bevy_ecs::query::QueryEntityError;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::query::QueryEntityError;
     ///
     /// #[derive(Component, PartialEq, Debug)]
     /// struct A(usize);
@@ -2019,7 +2019,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Examples
     ///
     /// ```
-    /// use bevy_ecs::{prelude::*, query::QueryEntityError, entity::{EntitySetIterator, UniqueEntityArray, UniqueEntityVec}};
+    /// use falx_runtime::ecs::bevy_ecs::{prelude::*, query::QueryEntityError, entity::{EntitySetIterator, UniqueEntityArray, UniqueEntityVec}};
     ///
     /// #[derive(Component, PartialEq, Debug)]
     /// struct A(usize);
@@ -2215,8 +2215,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
-    /// # use bevy_ecs::query::QuerySingleError;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::query::QuerySingleError;
     /// # #[derive(Component)]
     /// # struct PlayerScore(i32);
     /// fn player_scoring_system(query: Query<&PlayerScore>) {
@@ -2232,7 +2232,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         }
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(player_scoring_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(player_scoring_system);
     /// ```
     ///
     /// # See also
@@ -2250,7 +2250,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct Player;
@@ -2261,7 +2261,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///     let mut health = query.single_mut().expect("Error: Could not find a single player.");
     ///     health.0 += 1;
     /// }
-    /// # bevy_ecs::system::assert_is_system(regenerate_player_health_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(regenerate_player_health_system);
     /// ```
     ///
     /// # See also
@@ -2283,7 +2283,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct Player;
@@ -2294,7 +2294,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///     let mut health = query.single_inner().expect("Error: Could not find a single player.");
     ///     health.0 += 1;
     /// }
-    /// # bevy_ecs::system::assert_is_system(regenerate_player_health_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(regenerate_player_health_system);
     /// ```
     ///
     /// # See also
@@ -2331,7 +2331,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// Here, the score is increased only if an entity with a `Player` component is present in the world:
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct Player;
@@ -2342,12 +2342,12 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         score.0 += 1;
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(update_score_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(update_score_system);
     /// ```
     ///
-    /// [`Added`]: crate::query::Added
-    /// [`Changed`]: crate::query::Changed
-    /// [`Spawned`]: crate::query::Spawned
+    /// [`Added`]: crate::ecs::bevy_ecs::query::Added
+    /// [`Changed`]: crate::ecs::bevy_ecs::query::Changed
+    /// [`Spawned`]: crate::ecs::bevy_ecs::query::Spawned
     #[inline]
     pub fn is_empty(&self) -> bool {
         // If the query data matches every entity, then `as_nop()` can safely
@@ -2366,7 +2366,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct InRange;
@@ -2381,7 +2381,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///         println!("Bam!")
     ///     }
     /// }
-    /// # bevy_ecs::system::assert_is_system(targeting_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(targeting_system);
     /// ```
     #[inline]
     pub fn contains(&self, entity: Entity) -> bool {
@@ -2405,7 +2405,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct InRange;
@@ -2414,7 +2414,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     ///     let count = in_range_query.count();
     ///     println!("{count} targets in range!");
     /// }
-    /// # bevy_ecs::system::assert_is_system(targeting_system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(targeting_system);
     /// ```
     pub fn count(&self) -> usize {
         // If the query data matches every entity, then `as_nop()` can safely
@@ -2467,26 +2467,26 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// |[`Or<(T, ...)>`]|Read access of the subqueries, but no required access|
     /// |Tuples of query filters and `#[derive(QueryFilter)]` structs|The union of the access of their subqueries|
     ///
-    /// [`Added`]: crate::query::Added
-    /// [`Added<T>`]: crate::query::Added
-    /// [`AnyOf<(D, ...)>`]: crate::query::AnyOf
-    /// [`&Archetype`]: crate::archetype::Archetype
-    /// [`Changed`]: crate::query::Changed
-    /// [`Changed<T>`]: crate::query::Changed
-    /// [`EntityMut`]: crate::world::EntityMut
-    /// [`EntityLocation`]: crate::entity::EntityLocation
-    /// [`EntityRef`]: crate::world::EntityRef
-    /// [`FilteredEntityRef`]: crate::world::FilteredEntityRef
-    /// [`FilteredEntityMut`]: crate::world::FilteredEntityMut
-    /// [`Has<T>`]: crate::query::Has
-    /// [`Mut<T>`]: crate::world::Mut
-    /// [`Or<(T, ...)>`]: crate::query::Or
-    /// [`QueryBuilder`]: crate::query::QueryBuilder
-    /// [`Ref<T>`]: crate::world::Ref
-    /// [`SpawnDetails`]: crate::query::SpawnDetails
-    /// [`Spawned`]: crate::query::Spawned
-    /// [`With<T>`]: crate::query::With
-    /// [`Without<T>`]: crate::query::Without
+    /// [`Added`]: crate::ecs::bevy_ecs::query::Added
+    /// [`Added<T>`]: crate::ecs::bevy_ecs::query::Added
+    /// [`AnyOf<(D, ...)>`]: crate::ecs::bevy_ecs::query::AnyOf
+    /// [`&Archetype`]: crate::ecs::bevy_ecs::archetype::Archetype
+    /// [`Changed`]: crate::ecs::bevy_ecs::query::Changed
+    /// [`Changed<T>`]: crate::ecs::bevy_ecs::query::Changed
+    /// [`EntityMut`]: crate::ecs::bevy_ecs::world::EntityMut
+    /// [`EntityLocation`]: crate::ecs::bevy_ecs::entity::EntityLocation
+    /// [`EntityRef`]: crate::ecs::bevy_ecs::world::EntityRef
+    /// [`FilteredEntityRef`]: crate::ecs::bevy_ecs::world::FilteredEntityRef
+    /// [`FilteredEntityMut`]: crate::ecs::bevy_ecs::world::FilteredEntityMut
+    /// [`Has<T>`]: crate::ecs::bevy_ecs::query::Has
+    /// [`Mut<T>`]: crate::ecs::bevy_ecs::world::Mut
+    /// [`Or<(T, ...)>`]: crate::ecs::bevy_ecs::query::Or
+    /// [`QueryBuilder`]: crate::ecs::bevy_ecs::query::QueryBuilder
+    /// [`Ref<T>`]: crate::ecs::bevy_ecs::world::Ref
+    /// [`SpawnDetails`]: crate::ecs::bevy_ecs::query::SpawnDetails
+    /// [`Spawned`]: crate::ecs::bevy_ecs::query::Spawned
+    /// [`With<T>`]: crate::ecs::bevy_ecs::query::With
+    /// [`Without<T>`]: crate::ecs::bevy_ecs::query::Without
     ///
     /// ## Panics
     ///
@@ -2496,8 +2496,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// ## Example
     ///
     /// ```rust
-    /// # use bevy_ecs::prelude::*;
-    /// # use bevy_ecs::system::QueryLens;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::system::QueryLens;
     /// #
     /// # #[derive(Component)]
     /// # struct A(usize);
@@ -2533,7 +2533,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// ### Examples of valid transmutes
     ///
     /// ```rust
-    /// # use bevy_ecs::{
+    /// # use falx_runtime::ecs::bevy_ecs::{
     /// #     prelude::*,
     /// #     archetype::Archetype,
     /// #     entity::EntityLocation,
@@ -2625,8 +2625,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// ## Example
     ///
     /// ```rust
-    /// # use bevy_ecs::prelude::*;
-    /// # use bevy_ecs::system::QueryLens;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::system::QueryLens;
     /// #
     /// # #[derive(Component)]
     /// # struct A(usize);
@@ -2672,9 +2672,9 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// See [`Self::transmute_lens`] for a description of allowed transmutes.
     ///
     /// Note that the lens will iterate the same tables and archetypes as the original query. This means that
-    /// additional archetypal query terms like [`With`](crate::query::With) and [`Without`](crate::query::Without)
-    /// will not necessarily be respected and non-archetypal terms like [`Added`](crate::query::Added),
-    /// [`Changed`](crate::query::Changed) and [`Spawned`](crate::query::Spawned) will only be respected if they
+    /// additional archetypal query terms like [`With`](crate::ecs::bevy_ecs::query::With) and [`Without`](crate::ecs::bevy_ecs::query::Without)
+    /// will not necessarily be respected and non-archetypal terms like [`Added`](crate::ecs::bevy_ecs::query::Added),
+    /// [`Changed`](crate::ecs::bevy_ecs::query::Changed) and [`Spawned`](crate::ecs::bevy_ecs::query::Spawned) will only be respected if they
     /// are in the type signature.
     #[track_caller]
     pub fn transmute_lens_filtered<NewD: SingleEntityQueryData, NewF: QueryFilter>(
@@ -2689,9 +2689,9 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// See [`Self::transmute_lens`] for a description of allowed transmutes.
     ///
     /// Note that the lens will iterate the same tables and archetypes as the original query. This means that
-    /// additional archetypal query terms like [`With`](crate::query::With) and [`Without`](crate::query::Without)
-    /// will not necessarily be respected and non-archetypal terms like [`Added`](crate::query::Added),
-    /// [`Changed`](crate::query::Changed) and [`Spawned`](crate::query::Spawned) will only be respected if they
+    /// additional archetypal query terms like [`With`](crate::ecs::bevy_ecs::query::With) and [`Without`](crate::ecs::bevy_ecs::query::Without)
+    /// will not necessarily be respected and non-archetypal terms like [`Added`](crate::ecs::bevy_ecs::query::Added),
+    /// [`Changed`](crate::ecs::bevy_ecs::query::Changed) and [`Spawned`](crate::ecs::bevy_ecs::query::Spawned) will only be respected if they
     /// are in the type signature.
     ///
     /// # See also
@@ -2740,8 +2740,8 @@ impl<'w, 's, D: QueryData, F: QueryFilter> Query<'w, 's, D, F> {
     /// ## Example
     ///
     /// ```rust
-    /// # use bevy_ecs::prelude::*;
-    /// # use bevy_ecs::system::QueryLens;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::system::QueryLens;
     /// #
     /// # #[derive(Component)]
     /// # struct Transform;
@@ -2952,8 +2952,8 @@ impl<'w, 'q, Q: SingleEntityQueryData, F: QueryFilter> From<&'q mut Query<'w, '_
 
 /// [System parameter] that provides access to single entity's components, much like [`Query::single`]/[`Query::single_mut`].
 ///
-/// This [`SystemParam`](crate::system::SystemParam) fails validation if zero or more than one matching entity exists.
-/// This will cause the system to be skipped, according to the rules laid out in [`SystemParamValidationError`](crate::system::SystemParamValidationError).
+/// This [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam) fails validation if zero or more than one matching entity exists.
+/// This will cause the system to be skipped, according to the rules laid out in [`SystemParamValidationError`](crate::ecs::bevy_ecs::system::SystemParamValidationError).
 ///
 /// Use [`Option<Single<D, F>>`] instead if zero or one matching entities can exist.
 ///
@@ -2961,11 +2961,11 @@ impl<'w, 'q, Q: SingleEntityQueryData, F: QueryFilter> From<&'q mut Query<'w, '_
 ///
 /// See [`Query`] for more details.
 ///
-/// [System parameter]: crate::system::SystemParam
+/// [System parameter]: crate::ecs::bevy_ecs::system::SystemParam
 ///
 /// # Example
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #[derive(Component)]
 /// struct Hiding;
 ///
@@ -3020,20 +3020,20 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> Single<'w, 's, D, F> {
 
 /// [System parameter] that works very much like [`Query`] except it always contains at least one matching entity.
 ///
-/// This [`SystemParam`](crate::system::SystemParam) fails validation if no matching entities exist.
-/// This will cause the system to be skipped, according to the rules laid out in [`SystemParamValidationError`](crate::system::SystemParamValidationError).
+/// This [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam) fails validation if no matching entities exist.
+/// This will cause the system to be skipped, according to the rules laid out in [`SystemParamValidationError`](crate::ecs::bevy_ecs::system::SystemParamValidationError).
 ///
 /// Much like [`Query::is_empty`] the worst case runtime will be `O(n)` where `n` is the number of *potential* matches.
-/// This can be notably expensive for queries that rely on non-archetypal filters such as [`Added`](crate::query::Added),
-/// [`Changed`](crate::query::Changed) of [`Spawned`](crate::query::Spawned) which must individually check each query
+/// This can be notably expensive for queries that rely on non-archetypal filters such as [`Added`](crate::ecs::bevy_ecs::query::Added),
+/// [`Changed`](crate::ecs::bevy_ecs::query::Changed) of [`Spawned`](crate::ecs::bevy_ecs::query::Spawned) which must individually check each query
 /// result for a match.
 ///
 /// See [`Query`] for more details.
 ///
 /// If the system doesn't need to perform the query but should still be skipped if it is empty,
-/// you may use the [`any_with_component`](crate::schedule::common_conditions::any_with_component) or [`any_match_filter`](crate::schedule::common_conditions::any_match_filter) run conditions.
+/// you may use the [`any_with_component`](crate::ecs::bevy_ecs::schedule::common_conditions::any_with_component) or [`any_match_filter`](crate::ecs::bevy_ecs::schedule::common_conditions::any_match_filter) run conditions.
 ///
-/// [System parameter]: crate::system::SystemParam
+/// [System parameter]: crate::ecs::bevy_ecs::system::SystemParam
 pub struct Populated<'w, 's, D: QueryData, F: QueryFilter = ()>(pub(crate) Query<'w, 's, D, F>);
 
 impl<'w, 's, D: QueryData, F: QueryFilter> Deref for Populated<'w, 's, D, F> {
@@ -3091,7 +3091,7 @@ impl<'a, 'w, 's, D: IterQueryData, F: QueryFilter> IntoIterator
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{prelude::*, query::QueryEntityError};
+    use crate::ecs::bevy_ecs::{prelude::*, query::QueryEntityError};
     use alloc::vec::Vec;
 
     #[test]

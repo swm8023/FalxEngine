@@ -2,11 +2,11 @@
 
 pub use time::Instant;
 
-crate::cfg::switch! {
-    crate::cfg::web => {
+crate::platform::base::cfg::switch! {
+    crate::platform::base::cfg::web => {
         use web_time as time;
     }
-    crate::cfg::std => {
+    crate::platform::base::cfg::std => {
         use std::time;
     }
     _ => {

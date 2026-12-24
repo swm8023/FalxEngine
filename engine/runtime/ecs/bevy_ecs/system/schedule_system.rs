@@ -1,6 +1,6 @@
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{CheckChangeTicks, Tick},
     error::Result,
     system::{input::SystemIn, BoxedSystem, RunSystemError, System, SystemAccess, SystemInput},

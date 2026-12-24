@@ -1,11 +1,11 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     resource::Resource,
     schedule::{InternedScheduleLabel, NodeId, Schedule, ScheduleLabel, SystemKey},
     system::{IntoSystem, ResMut},
 };
 use alloc::vec::Vec;
-use bevy_platform::collections::HashMap;
-use bevy_utils::TypeIdHashMap;
+use crate::foundation::collections::HashMap;
+use crate::foundation::collections::TypeIdHashMap;
 use core::any::TypeId;
 use fixedbitset::FixedBitSet;
 use log::{info, warn};
@@ -821,7 +821,7 @@ impl ScheduleState {
 #[expect(clippy::print_stdout, reason = "Allowed in tests.")]
 mod tests {
     use super::*;
-    use crate::{prelude::*, schedule::ScheduleLabel};
+    use crate::ecs::bevy_ecs::{prelude::*, schedule::ScheduleLabel};
     use alloc::{format, vec};
     use slotmap::SlotMap;
     use std::println;

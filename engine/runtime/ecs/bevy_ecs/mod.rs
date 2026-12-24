@@ -24,9 +24,6 @@ compile_error!("bevy_ecs cannot safely compile for a 16-bit platform.");
 
 extern crate alloc;
 
-// Required to make proc macros work in bevy itself.
-extern crate self as bevy_ecs;
-
 pub mod archetype;
 pub mod batching;
 pub mod bundle;
@@ -58,8 +55,6 @@ pub mod traversal;
 pub mod world;
 
 pub use crate::{bail, bevy_error, children, define_label, ensure, recursive_spawn, related};
-pub use crate::foundation::ptr;
-pub use crate::foundation::utils;
 
 #[cfg(feature = "hotpatching")]
 use message::Message;
@@ -69,7 +64,7 @@ use message::Message;
 /// This includes the most common types in this crate, re-exported for your convenience.
 pub mod prelude {
     #[doc(hidden)]
-    pub use crate::{
+    pub use crate::ecs::bevy_ecs::{
         bundle::Bundle,
         change_detection::{
             ContiguousMut, ContiguousRef, DetectChanges, DetectChangesMut, Mut, Ref,
@@ -106,22 +101,22 @@ pub mod prelude {
     };
 
     #[expect(deprecated, reason = "`FilteredResources` will be removed.")]
-    pub use crate::world::{FilteredResources, FilteredResourcesMut};
+    pub use crate::ecs::bevy_ecs::world::{FilteredResources, FilteredResourcesMut};
 
     #[doc(hidden)]
     #[cfg(feature = "std")]
-    pub use crate::system::ParallelCommands;
+    pub use crate::ecs::bevy_ecs::system::ParallelCommands;
 
     #[doc(hidden)]
     #[cfg(feature = "bevy_reflect")]
-    pub use crate::reflect::{
+    pub use crate::ecs::bevy_ecs::reflect::{
         AppTypeRegistry, ReflectComponent, ReflectEvent, ReflectFromWorld, ReflectMessage,
         ReflectResource,
     };
 
     #[doc(hidden)]
     #[cfg(feature = "reflect_functions")]
-    pub use crate::reflect::AppFunctionRegistry;
+    pub use crate::ecs::bevy_ecs::reflect::AppFunctionRegistry;
 }
 
 /// Exports used by macros.
@@ -132,7 +127,7 @@ pub mod __macro_exports {
     // Cannot directly use `alloc::vec::Vec` in macros, as a crate may not have
     // included `extern crate alloc;`. This re-export ensures we have access
     // to `Vec` in `no_std` and `std` contexts.
-    pub use crate::query::DebugCheckedUnwrap;
+    pub use crate::ecs::bevy_ecs::query::DebugCheckedUnwrap;
     pub use alloc::format;
     pub use alloc::vec::Vec;
 }
@@ -151,14 +146,14 @@ pub struct HotPatched;
 /// miss the event.
 ///
 /// Used by Executors and other places which run systems
-/// [`System::refresh_hotpatch`](crate::system::System::refresh_hotpatch) only when necessary.
+/// [`System::refresh_hotpatch`](crate::ecs::bevy_ecs::system::System::refresh_hotpatch) only when necessary.
 #[cfg(feature = "hotpatching")]
 #[derive(resource::Resource, Default)]
 pub struct HotPatchChanges;
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         bundle::Bundle,
         change_detection::Ref,
         component::Component,
@@ -170,8 +165,8 @@ mod tests {
         world::{error::EntityDespawnError, EntityMut, EntityRef, Mut, World},
     };
     use alloc::{string::String, sync::Arc, vec, vec::Vec};
-    use bevy_platform::collections::HashSet;
-    use bevy_tasks::{ComputeTaskPool, TaskPool};
+    use crate::foundation::collections::HashSet;
+    use crate::foundation::tasks::{ComputeTaskPool, TaskPool};
     use core::{
         any::TypeId,
         sync::atomic::{AtomicUsize, Ordering},
@@ -1250,7 +1245,7 @@ mod tests {
 
     #[test]
     fn resource() {
-        use crate::resource::Resource;
+        use crate::ecs::bevy_ecs::resource::Resource;
 
         #[derive(Resource, PartialEq, Debug)]
         struct Num(i32);
@@ -2037,7 +2032,7 @@ mod tests {
 
     #[test]
     fn clone_entities() {
-        use crate::entity::{ComponentCloneCtx, SourceComponent};
+        use crate::ecs::bevy_ecs::entity::{ComponentCloneCtx, SourceComponent};
 
         #[expect(
             dead_code,

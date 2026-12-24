@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::foundation::tasks::executor::FallibleTask;
-use bevy_platform::sync::Arc;
+use crate::platform::sync::Arc;
 use concurrent_queue::ConcurrentQueue;
 use futures_lite::FutureExt;
 
@@ -242,7 +242,7 @@ impl TaskPool {
     /// # Example
     ///
     /// ```
-    /// use bevy_tasks::TaskPool;
+    /// use falx_runtime::foundation::tasks::TaskPool;
     ///
     /// let pool = TaskPool::new();
     /// let mut x = 0;
@@ -287,7 +287,7 @@ impl TaskPool {
     /// Thus this lifetime must outlive `'scope`.
     ///
     /// ```compile_fail
-    /// use bevy_tasks::TaskPool;
+    /// use falx_runtime::foundation::tasks::TaskPool;
     /// fn scope_escapes_closure() {
     ///     let pool = TaskPool::new();
     ///     let foo = Box::new(42);
@@ -303,7 +303,7 @@ impl TaskPool {
     /// ```
     ///
     /// ```compile_fail
-    /// use bevy_tasks::TaskPool;
+    /// use falx_runtime::foundation::tasks::TaskPool;
     /// fn cannot_borrow_from_closure() {
     ///     let pool = TaskPool::new();
     ///     pool.scope(|scope| {
@@ -593,7 +593,7 @@ impl TaskPool {
     /// other things.
     ///
     /// ```
-    /// use bevy_tasks::TaskPool;
+    /// use falx_runtime::foundation::tasks::TaskPool;
     ///
     /// TaskPool::new().with_local_executor(|local_executor| {
     ///     local_executor.try_tick();

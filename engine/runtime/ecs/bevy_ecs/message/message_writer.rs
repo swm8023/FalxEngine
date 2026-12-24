@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     message::{Message, MessageId, Messages, WriteBatchIds},
     system::{ResMut, SystemParam},
 };
@@ -14,7 +14,7 @@ use crate::{
 ///
 /// `MessageWriter`s are usually declared as a [`SystemParam`].
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 ///
 /// #[derive(Message)]
 /// pub struct MyMessage(String); // Custom message type.
@@ -22,7 +22,7 @@ use crate::{
 ///     writer.write(MyMessage("My custom payload!".to_string()));
 /// }
 ///
-/// # bevy_ecs::system::assert_is_system(my_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system);
 /// ```
 ///
 /// # Concurrency
@@ -37,7 +37,7 @@ use crate::{
 /// ahead of time every kind of message you'll need to write. In this case, you can use the "type-erased message" pattern.
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, message::Messages};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, message::Messages};
 /// # #[derive(Message)]
 /// # pub struct MyMessage;
 /// fn write_untyped(mut commands: Commands) {
@@ -57,7 +57,7 @@ use crate::{
 /// ```
 /// Note that this is considered *non-idiomatic*, and should only be used when `MessageWriter` will not work.
 ///
-/// [`Observer`]: crate::observer::Observer
+/// [`Observer`]: crate::ecs::bevy_ecs::observer::Observer
 #[derive(SystemParam)]
 pub struct MessageWriter<'w, M: Message> {
     #[system_param(validation_message = "Message not initialized")]

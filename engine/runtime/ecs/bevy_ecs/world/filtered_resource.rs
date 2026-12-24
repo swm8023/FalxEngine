@@ -1,11 +1,11 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{ComponentTicksMut, ComponentTicksRef, Mut, MutUntyped, Ref, Tick},
     component::ComponentId,
     query::Access,
     resource::Resource,
     world::{unsafe_world_cell::UnsafeWorldCell, World},
 };
-use bevy_ptr::Ptr;
+use crate::foundation::ptr::Ptr;
 
 use super::error::ResourceFetchError;
 
@@ -13,14 +13,14 @@ use super::error::ResourceFetchError;
 ///
 /// Use [`FilteredResourcesMut`] if you need mutable access to some resources.
 ///
-/// To be useful as a [`SystemParam`](crate::system::SystemParam),
-/// this must be configured using a [`FilteredResourcesParamBuilder`](crate::system::FilteredResourcesParamBuilder)
-/// to build the system using a [`SystemParamBuilder`](crate::prelude::SystemParamBuilder).
+/// To be useful as a [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam),
+/// this must be configured using a [`FilteredResourcesParamBuilder`](crate::ecs::bevy_ecs::system::FilteredResourcesParamBuilder)
+/// to build the system using a [`SystemParamBuilder`](crate::ecs::bevy_ecs::prelude::SystemParamBuilder).
 ///
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, system::*};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, system::*};
 /// #
 /// # #[derive(Default, Resource)]
 /// # struct A;
@@ -56,10 +56,10 @@ use super::error::ResourceFetchError;
 /// # world.run_system_once(system);
 /// ```
 ///
-/// This can be used alongside ordinary [`Res`](crate::system::Res) and [`ResMut`](crate::system::ResMut) parameters if they do not conflict.
+/// This can be used alongside ordinary [`Res`](crate::ecs::bevy_ecs::system::Res) and [`ResMut`](crate::ecs::bevy_ecs::system::ResMut) parameters if they do not conflict.
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, system::*};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, system::*};
 /// #
 /// # #[derive(Default, Resource)]
 /// # struct A;
@@ -92,7 +92,7 @@ use super::error::ResourceFetchError;
 /// But it will conflict if it tries to read the same resource that another parameter writes.
 ///
 /// ```should_panic
-/// # use bevy_ecs::{prelude::*, system::*};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, system::*};
 /// #
 /// # #[derive(Default, Resource)]
 /// # struct A;
@@ -255,14 +255,14 @@ impl<'w> From<&'w mut World> for FilteredResources<'w, 'static> {
 ///
 /// Use [`FilteredResources`] if you only need read-only access to resources.
 ///
-/// To be useful as a [`SystemParam`](crate::system::SystemParam),
-/// this must be configured using a [`FilteredResourcesMutParamBuilder`](crate::system::FilteredResourcesMutParamBuilder)
-/// to build the system using a [`SystemParamBuilder`](crate::prelude::SystemParamBuilder).
+/// To be useful as a [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam),
+/// this must be configured using a [`FilteredResourcesMutParamBuilder`](crate::ecs::bevy_ecs::system::FilteredResourcesMutParamBuilder)
+/// to build the system using a [`SystemParamBuilder`](crate::ecs::bevy_ecs::prelude::SystemParamBuilder).
 ///
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, system::*};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, system::*};
 /// #
 /// # #[derive(Default, Resource)]
 /// # struct A;
@@ -308,10 +308,10 @@ impl<'w> From<&'w mut World> for FilteredResources<'w, 'static> {
 /// # world.run_system_once(system);
 /// ```
 ///
-/// This can be used alongside ordinary [`Res`](crate::system::ResMut) and [`ResMut`](crate::system::ResMut) parameters if they do not conflict.
+/// This can be used alongside ordinary [`Res`](crate::ecs::bevy_ecs::system::ResMut) and [`ResMut`](crate::ecs::bevy_ecs::system::ResMut) parameters if they do not conflict.
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, system::*};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, system::*};
 /// #
 /// # #[derive(Default, Resource)]
 /// # struct A;
@@ -351,7 +351,7 @@ impl<'w> From<&'w mut World> for FilteredResources<'w, 'static> {
 /// or write the same resource that another parameter reads.
 ///
 /// ```should_panic
-/// # use bevy_ecs::{prelude::*, system::*};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, system::*};
 /// #
 /// # #[derive(Default, Resource)]
 /// # struct A;
@@ -542,7 +542,7 @@ impl<'w> From<&'w mut World> for FilteredResourcesMut<'w, 'static> {
 
 /// Builder struct to define the access for a [`FilteredResources`].
 ///
-/// This is passed to a callback in [`FilteredResourcesParamBuilder`](crate::system::FilteredResourcesParamBuilder).
+/// This is passed to a callback in [`FilteredResourcesParamBuilder`](crate::ecs::bevy_ecs::system::FilteredResourcesParamBuilder).
 #[deprecated(since = "0.20.0", note = "Use `QueryBuilder` instead.")]
 pub struct FilteredResourcesBuilder<'w> {
     world: &'w mut World,
@@ -593,7 +593,7 @@ impl<'w> FilteredResourcesBuilder<'w> {
 
 /// Builder struct to define the access for a [`FilteredResourcesMut`].
 ///
-/// This is passed to a callback in [`FilteredResourcesMutParamBuilder`](crate::system::FilteredResourcesMutParamBuilder).
+/// This is passed to a callback in [`FilteredResourcesMutParamBuilder`](crate::ecs::bevy_ecs::system::FilteredResourcesMutParamBuilder).
 #[deprecated(since = "0.20.0", note = "Use `QueryBuilder` instead.")]
 pub struct FilteredResourcesMutBuilder<'w> {
     world: &'w mut World,

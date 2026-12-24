@@ -8,8 +8,8 @@
 //! 3. Using the [`RemovedComponents`] system parameter, which offers an event-style interface.
 //! 4. Using the [`Added`] query filter, which checks each component to see if it has been added since the last time a system ran.
 //!
-//! [observers]: crate::observer
-//! [`Added`]: crate::query::Added
+//! [observers]: crate::ecs::bevy_ecs::observer
+//! [`Added`]: crate::ecs::bevy_ecs::query::Added
 //!
 //! # Types of lifecycle events
 //!
@@ -50,7 +50,7 @@
 //! which are assigned during [`World`] initialization.
 //! For example, [`Add`] corresponds to [`ADD`].
 //! This is used to skip [`TypeId`](core::any::TypeId) lookups in hot paths.
-use crate::{
+use crate::ecs::bevy_ecs::{
     bundle::Bundle,
     change_detection::{MaybeLocation, Tick},
     component::{Component, ComponentId, ComponentIdFor},
@@ -106,7 +106,7 @@ pub struct HookContext {
 /// to clean up resources when a component is removed,
 /// or to keep hierarchical data structures across entities in sync.
 ///
-/// This information is stored in the [`ComponentInfo`](crate::component::ComponentInfo) of the associated component.
+/// This information is stored in the [`ComponentInfo`](crate::ecs::bevy_ecs::component::ComponentInfo) of the associated component.
 ///
 /// There are two ways of configuring hooks for a component:
 /// 1. Defining the relevant hooks on the [`Component`] implementation
@@ -115,8 +115,8 @@ pub struct HookContext {
 /// # Example
 ///
 /// ```
-/// use bevy_ecs::prelude::*;
-/// use bevy_ecs::entity::EntityHashSet;
+/// use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::entity::EntityHashSet;
 ///
 /// #[derive(Component)]
 /// struct MyTrackedComponent;
@@ -319,19 +319,19 @@ impl ComponentHooks {
 }
 
 /// [`EventKey`] for [`Add`]
-pub const ADD: EventKey = EventKey(crate::component::ADD);
+pub const ADD: EventKey = EventKey(crate::ecs::bevy_ecs::component::ADD);
 /// [`EventKey`] for [`Insert`]
-pub const INSERT: EventKey = EventKey(crate::component::INSERT);
+pub const INSERT: EventKey = EventKey(crate::ecs::bevy_ecs::component::INSERT);
 /// [`EventKey`] for [`Discard`]
-pub const DISCARD: EventKey = EventKey(crate::component::DISCARD);
+pub const DISCARD: EventKey = EventKey(crate::ecs::bevy_ecs::component::DISCARD);
 /// [`EventKey`] for [`Remove`]
-pub const REMOVE: EventKey = EventKey(crate::component::REMOVE);
+pub const REMOVE: EventKey = EventKey(crate::ecs::bevy_ecs::component::REMOVE);
 /// [`EventKey`] for [`Despawn`]
-pub const DESPAWN: EventKey = EventKey(crate::component::DESPAWN);
+pub const DESPAWN: EventKey = EventKey(crate::ecs::bevy_ecs::component::DESPAWN);
 
 /// Trigger emitted when a component is inserted onto an entity that does not already have that
 /// component. Runs before `Insert`.
-/// See [`ComponentHooks::on_add`](`crate::lifecycle::ComponentHooks::on_add`) for more information.
+/// See [`ComponentHooks::on_add`](`crate::ecs::bevy_ecs::lifecycle::ComponentHooks::on_add`) for more information.
 #[derive(Debug, Clone, EntityEvent)]
 #[entity_event(trigger = EntityComponentsTrigger<'a>)]
 #[cfg_attr(feature = "bevy_reflect", derive(Reflect))]
@@ -358,7 +358,7 @@ impl<B: Bundle> EventPattern for Add<B> {
 
 /// Trigger emitted when a component is inserted, regardless of whether or not the entity already
 /// had that component. Runs after `Add`, if it ran.
-/// See [`ComponentHooks::on_insert`](`crate::lifecycle::ComponentHooks::on_insert`) for more information.
+/// See [`ComponentHooks::on_insert`](`crate::ecs::bevy_ecs::lifecycle::ComponentHooks::on_insert`) for more information.
 #[derive(Debug, Clone, EntityEvent)]
 #[entity_event(trigger = EntityComponentsTrigger<'a>)]
 #[cfg_attr(feature = "bevy_reflect", derive(Reflect))]
@@ -387,7 +387,7 @@ impl<B: Bundle> EventPattern for Insert<B> {
 /// of whether or not it is later replaced.
 ///
 /// Runs before the value is replaced, so you can still access the original component data.
-/// See [`ComponentHooks::on_discard`](`crate::lifecycle::ComponentHooks::on_discard`) for more information.
+/// See [`ComponentHooks::on_discard`](`crate::ecs::bevy_ecs::lifecycle::ComponentHooks::on_discard`) for more information.
 #[derive(Debug, Clone, EntityEvent)]
 #[entity_event(trigger = EntityComponentsTrigger<'a>)]
 #[cfg_attr(feature = "bevy_reflect", derive(Reflect))]
@@ -416,7 +416,7 @@ impl<B: Bundle> EventPattern for Discard<B> {
 
 /// Trigger emitted when a component is removed from an entity, and runs before the component is
 /// removed, so you can still access the component data.
-/// See [`ComponentHooks::on_remove`](`crate::lifecycle::ComponentHooks::on_remove`) for more information.
+/// See [`ComponentHooks::on_remove`](`crate::ecs::bevy_ecs::lifecycle::ComponentHooks::on_remove`) for more information.
 #[derive(Debug, Clone, EntityEvent)]
 #[entity_event(trigger = EntityComponentsTrigger<'a>)]
 #[cfg_attr(feature = "bevy_reflect", derive(Reflect))]
@@ -442,7 +442,7 @@ impl<B: Bundle> EventPattern for Remove<B> {
 }
 
 /// [`EntityEvent`] emitted for each component on an entity when it is despawned.
-/// See [`ComponentHooks::on_despawn`](`crate::lifecycle::ComponentHooks::on_despawn`) for more information.
+/// See [`ComponentHooks::on_despawn`](`crate::ecs::bevy_ecs::lifecycle::ComponentHooks::on_despawn`) for more information.
 #[derive(Debug, Clone, EntityEvent)]
 #[entity_event(trigger = EntityComponentsTrigger<'a>)]
 #[cfg_attr(feature = "bevy_reflect", derive(Reflect))]
@@ -551,7 +551,7 @@ impl RemovedComponentMessages {
 /// A [`SystemParam`] that yields entities that had their `T` [`Component`]
 /// removed or have been despawned with it.
 ///
-/// This acts effectively the same as a [`MessageReader`](crate::message::MessageReader).
+/// This acts effectively the same as a [`MessageReader`](crate::ecs::bevy_ecs::message::MessageReader).
 ///
 /// Unlike hooks or observers (see the [lifecycle](crate) module docs),
 /// this does not allow you to see which data existed before removal.
@@ -569,16 +569,16 @@ impl RemovedComponentMessages {
 /// Basic usage:
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::system::IntoSystem;
-/// # use bevy_ecs::lifecycle::RemovedComponents;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::system::IntoSystem;
+/// # use falx_runtime::ecs::bevy_ecs::lifecycle::RemovedComponents;
 /// #
 /// # #[derive(Component)]
 /// # struct MyComponent;
 /// fn react_on_removal(mut removed: RemovedComponents<MyComponent>) {
 ///     removed.read().for_each(|removed_entity| println!("{}", removed_entity));
 /// }
-/// # bevy_ecs::system::assert_is_system(react_on_removal);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(react_on_removal);
 /// ```
 #[derive(SystemParam)]
 pub struct RemovedComponents<'w, 's, T: Component> {

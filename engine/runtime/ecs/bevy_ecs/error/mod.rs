@@ -36,7 +36,7 @@
 //! context surrounding the error – such as the system's [`name`] – in your error messages.
 //!
 //! ```rust, ignore
-//! use bevy_ecs::error::{BevyError, ErrorContext, FallbackErrorHandler};
+//! use falx_runtime::ecs::bevy_ecs::error::{BevyError, ErrorContext, FallbackErrorHandler};
 //! use log::trace;
 //!
 //! fn my_error_handler(error: BevyError, ctx: ErrorContext) {
@@ -44,7 +44,7 @@
 //!       trace!("Nothing to see here, move along.");
 //!       return;
 //!   }
-//!   bevy_ecs::error::error(error, ctx);
+//!   falx_runtime::ecs::bevy_ecs::error::error(error, ctx);
 //! }
 //!
 //! fn main() {
@@ -60,13 +60,13 @@
 //! When working with commands, you can handle the result of each command separately
 //! using the [`Command::handle_error_with`] method.
 //!
-//! [`Schedule`]: crate::schedule::Schedule
+//! [`Schedule`]: crate::ecs::bevy_ecs::schedule::Schedule
 //! [`panic`]: panic()
-//! [`World`]: crate::world::World
-//! [`System`]: crate::system::System
-//! [`name`]: crate::system::System::name
-//! [`system piping feature`]: crate::system::In
-//! [`Command::handle_error_with`]: crate::system::Command::handle_error_with
+//! [`World`]: crate::ecs::bevy_ecs::world::World
+//! [`System`]: crate::ecs::bevy_ecs::system::System
+//! [`name`]: crate::ecs::bevy_ecs::system::System::name
+//! [`system piping feature`]: crate::ecs::bevy_ecs::system::In
+//! [`Command::handle_error_with`]: crate::ecs::bevy_ecs::system::Command::handle_error_with
 
 mod bevy_error;
 mod command_handling;

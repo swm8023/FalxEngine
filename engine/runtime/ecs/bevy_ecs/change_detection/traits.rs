@@ -1,4 +1,4 @@
-use crate::{change_detection::MaybeLocation, change_detection::Tick};
+use crate::ecs::bevy_ecs::{change_detection::MaybeLocation, change_detection::Tick};
 use alloc::borrow::ToOwned;
 use core::mem;
 
@@ -10,7 +10,7 @@ use core::mem;
 /// a way to query if a value has been mutated in another system.
 ///
 /// ```
-/// use bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::prelude::*;
 ///
 /// #[derive(Resource)]
 /// struct MyResource(u32);
@@ -22,8 +22,8 @@ use core::mem;
 /// }
 /// ```
 ///
-/// [`Res`]: crate::change_detection::params::Res
-/// [`ResMut`]: crate::change_detection::params::ResMut
+/// [`Res`]: crate::ecs::bevy_ecs::change_detection::params::Res
+/// [`ResMut`]: crate::ecs::bevy_ecs::change_detection::params::ResMut
 pub trait DetectChanges {
     /// Returns `true` if this value was added after the system last ran.
     fn is_added(&self) -> bool;
@@ -45,7 +45,7 @@ pub trait DetectChanges {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Component)]
     /// # struct Source;
     /// # #[derive(Component)]
@@ -66,7 +66,7 @@ pub trait DetectChanges {
     ///     }
     /// }
     /// #
-    /// # bevy_ecs::system::assert_is_system(system);
+    /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
     /// ```
     fn is_changed_after(&self, other: Tick) -> bool;
 
@@ -75,8 +75,8 @@ pub trait DetectChanges {
     /// Note that components and resources are also marked as changed upon insertion.
     ///
     /// For comparison, the previous change tick of a system can be read using the
-    /// [`SystemChangeTick`](crate::system::SystemChangeTick)
-    /// [`SystemParam`](crate::system::SystemParam).
+    /// [`SystemChangeTick`](crate::ecs::bevy_ecs::system::SystemChangeTick)
+    /// [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam).
     fn last_changed(&self) -> Tick;
 
     /// Returns the change tick recording the time this data was added.
@@ -108,7 +108,7 @@ pub trait DetectChanges {
 /// method for this common functionality.
 ///
 /// ```
-/// use bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::prelude::*;
 ///
 /// #[derive(Resource)]
 /// struct MyResource(u32);
@@ -122,7 +122,7 @@ pub trait DetectChanges {
 /// }
 /// ```
 ///
-/// [`ResMut`]: crate::change_detection::params::ResMut
+/// [`ResMut`]: crate::ecs::bevy_ecs::change_detection::params::ResMut
 /// [`DerefMut`]: core::ops::DerefMut
 pub trait DetectChangesMut: DetectChanges {
     /// The type contained within this smart pointer
@@ -187,7 +187,7 @@ pub trait DetectChangesMut: DetectChanges {
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, schedule::common_conditions::resource_changed};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, schedule::common_conditions::resource_changed};
     /// #[derive(Resource, PartialEq, Eq)]
     /// pub struct Score(u32);
     ///
@@ -212,10 +212,10 @@ pub trait DetectChangesMut: DetectChanges {
     /// # assert!(!score_changed.run((), &mut world).unwrap());
     /// ```
     ///
-    /// [`Mut::map_unchanged`]: crate::change_detection::params::Mut::map_unchanged
-    /// [`MutUntyped::map_unchanged`]: crate::change_detection::params::MutUntyped::map_unchanged
-    /// [`ResMut::map_unchanged`]: crate::change_detection::params::ResMut::map_unchanged
-    /// [`NonSendMut::map_unchanged`]: crate::change_detection::params::NonSendMut::map_unchanged
+    /// [`Mut::map_unchanged`]: crate::ecs::bevy_ecs::change_detection::params::Mut::map_unchanged
+    /// [`MutUntyped::map_unchanged`]: crate::ecs::bevy_ecs::change_detection::params::MutUntyped::map_unchanged
+    /// [`ResMut::map_unchanged`]: crate::ecs::bevy_ecs::change_detection::params::ResMut::map_unchanged
+    /// [`NonSendMut::map_unchanged`]: crate::ecs::bevy_ecs::change_detection::params::NonSendMut::map_unchanged
     #[inline]
     #[track_caller]
     fn set_if_neq(&mut self, value: Self::Inner) -> bool
@@ -249,7 +249,7 @@ pub trait DetectChangesMut: DetectChanges {
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, schedule::common_conditions::{resource_changed, on_message}};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, schedule::common_conditions::{resource_changed, on_message}};
     /// #[derive(Resource, PartialEq, Eq)]
     /// pub struct Score(u32);
     ///
@@ -294,10 +294,10 @@ pub trait DetectChangesMut: DetectChanges {
     /// # assert!(!score_changed_event.run((), &mut world).unwrap());
     /// ```
     ///
-    /// [`Mut::map_unchanged`]: crate::change_detection::params::Mut::map_unchanged
-    /// [`MutUntyped::map_unchanged`]: crate::change_detection::params::MutUntyped::map_unchanged
-    /// [`ResMut::map_unchanged`]: crate::change_detection::params::ResMut::map_unchanged
-    /// [`NonSendMut::map_unchanged`]: crate::change_detection::params::NonSendMut::map_unchanged
+    /// [`Mut::map_unchanged`]: crate::ecs::bevy_ecs::change_detection::params::Mut::map_unchanged
+    /// [`MutUntyped::map_unchanged`]: crate::ecs::bevy_ecs::change_detection::params::MutUntyped::map_unchanged
+    /// [`ResMut::map_unchanged`]: crate::ecs::bevy_ecs::change_detection::params::ResMut::map_unchanged
+    /// [`NonSendMut::map_unchanged`]: crate::ecs::bevy_ecs::change_detection::params::NonSendMut::map_unchanged
     #[inline]
     #[must_use = "If you don't need to handle the previous value, use `set_if_neq` instead."]
     fn replace_if_neq(&mut self, value: Self::Inner) -> Option<Self::Inner>
@@ -324,7 +324,7 @@ pub trait DetectChangesMut: DetectChanges {
     /// ```
     /// # extern crate alloc;
     /// # use alloc::borrow::ToOwned;
-    /// # use bevy_ecs::{prelude::*, schedule::common_conditions::resource_changed};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, schedule::common_conditions::resource_changed};
     /// #[derive(Resource)]
     /// pub struct Message(String);
     ///
@@ -546,7 +546,7 @@ macro_rules! impl_methods {
             /// without flagging a change, consider using [`DetectChangesMut::bypass_change_detection`] to make your intent explicit.
             ///
             /// ```
-            /// # use bevy_ecs::prelude::*;
+            /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
             /// # #[derive(PartialEq)] pub struct Vec2;
             /// # impl Vec2 { pub const ZERO: Self = Self; }
             /// # #[derive(Component)] pub struct Transform { translation: Vec2 }
@@ -560,7 +560,7 @@ macro_rules! impl_methods {
             ///         translation.set_if_neq(Vec2::ZERO);
             ///     }
             /// }
-            /// # bevy_ecs::system::assert_is_system(reset_positions);
+            /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(reset_positions);
             /// ```
             pub fn map_unchanged<U: ?Sized>(self, f: impl FnOnce(&mut $target) -> &mut U) -> Mut<'w, U> {
                 Mut {

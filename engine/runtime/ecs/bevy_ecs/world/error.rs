@@ -1,9 +1,9 @@
 //! Contains error types returned by bevy's schedule.
 
 use alloc::vec::Vec;
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     component::ComponentId,
     entity::{Entity, EntityNotSpawnedError},
     schedule::InternedScheduleLabel,
@@ -11,7 +11,7 @@ use crate::{
 
 /// The error type returned by [`World::try_run_schedule`] if the provided schedule does not exist.
 ///
-/// [`World::try_run_schedule`]: crate::world::World::try_run_schedule
+/// [`World::try_run_schedule`]: crate::ecs::bevy_ecs::world::World::try_run_schedule
 #[derive(thiserror::Error, Debug)]
 #[error("The schedule with the label {0:?} was not found.")]
 pub struct TryRunScheduleError(pub InternedScheduleLabel);
@@ -19,8 +19,8 @@ pub struct TryRunScheduleError(pub InternedScheduleLabel);
 /// The error type returned by [`World::try_insert_batch`] and [`World::try_insert_batch_if_new`]
 /// if any of the provided entities do not exist.
 ///
-/// [`World::try_insert_batch`]: crate::world::World::try_insert_batch
-/// [`World::try_insert_batch_if_new`]: crate::world::World::try_insert_batch_if_new
+/// [`World::try_insert_batch`]: crate::ecs::bevy_ecs::world::World::try_insert_batch
+/// [`World::try_insert_batch_if_new`]: crate::ecs::bevy_ecs::world::World::try_insert_batch_if_new
 #[derive(thiserror::Error, Debug, Clone)]
 #[error("Could not insert bundles of type {bundle_type} into the entities with the following IDs because they do not exist: {entities:?}")]
 pub struct TryInsertBatchError {
@@ -80,7 +80,7 @@ pub enum ResourceFetchError {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         prelude::*,
         system::{command::trigger, RunSystemOnce},
     };

@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     entity::{Entity, EntityHashMap, EntityHashSet, EntityNotSpawnedError},
     error::Result,
     world::{
@@ -17,9 +17,9 @@ use crate::{
 /// This type can be constructed via [`World::entities_and_commands`],
 /// or [`DeferredWorld::entities_and_commands`].
 ///
-/// [`World`]: crate::world::World
-/// [`World::entities_and_commands`]: crate::world::World::entities_and_commands
-/// [`DeferredWorld::entities_and_commands`]: crate::world::DeferredWorld::entities_and_commands
+/// [`World`]: crate::ecs::bevy_ecs::world::World
+/// [`World::entities_and_commands`]: crate::ecs::bevy_ecs::world::World::entities_and_commands
+/// [`DeferredWorld::entities_and_commands`]: crate::ecs::bevy_ecs::world::DeferredWorld::entities_and_commands
 pub struct EntityFetcher<'w> {
     cell: UnsafeWorldCell<'w>,
 }
@@ -39,8 +39,8 @@ impl<'w> EntityFetcher<'w> {
     /// - Pass an [`Entity`] to receive a single [`EntityRef`].
     /// - Pass a slice of [`Entity`]s to receive a [`Vec<EntityRef>`].
     /// - Pass an array of [`Entity`]s to receive an equally-sized array of [`EntityRef`]s.
-    /// - Pass a reference to a [`EntityHashSet`](crate::entity::EntityHashMap) to receive an
-    ///   [`EntityHashMap<EntityRef>`](crate::entity::EntityHashMap).
+    /// - Pass a reference to a [`EntityHashSet`](crate::ecs::bevy_ecs::entity::EntityHashMap) to receive an
+    ///   [`EntityHashMap<EntityRef>`](crate::ecs::bevy_ecs::entity::EntityHashMap).
     ///
     /// # Errors
     ///
@@ -51,7 +51,7 @@ impl<'w> EntityFetcher<'w> {
     ///
     /// For examples, see [`World::entity`].
     ///
-    /// [`World::entity`]: crate::world::World::entity
+    /// [`World::entity`]: crate::ecs::bevy_ecs::world::World::entity
     #[inline]
     pub fn get<F: WorldEntityFetch>(
         &self,
@@ -71,8 +71,8 @@ impl<'w> EntityFetcher<'w> {
     ///      such as adding or removing components, or despawning the entity.
     /// - Pass a slice of [`Entity`]s to receive a [`Vec<EntityMut>`].
     /// - Pass an array of [`Entity`]s to receive an equally-sized array of [`EntityMut`]s.
-    /// - Pass a reference to a [`EntityHashSet`](crate::entity::EntityHashMap) to receive an
-    ///   [`EntityHashMap<EntityMut>`](crate::entity::EntityHashMap).
+    /// - Pass a reference to a [`EntityHashSet`](crate::ecs::bevy_ecs::entity::EntityHashMap) to receive an
+    ///   [`EntityHashMap<EntityMut>`](crate::ecs::bevy_ecs::entity::EntityHashMap).
     /// # Errors
     ///
     /// - Returns [`EntityMutableFetchError::NotSpawned`] if any of the given `entities` do not exist in the world.
@@ -83,7 +83,7 @@ impl<'w> EntityFetcher<'w> {
     ///
     /// For examples, see [`DeferredWorld::entity_mut`].
     ///
-    /// [`DeferredWorld::entity_mut`]: crate::world::DeferredWorld::entity_mut
+    /// [`DeferredWorld::entity_mut`]: crate::ecs::bevy_ecs::world::DeferredWorld::entity_mut
     #[inline]
     pub fn get_mut<F: WorldEntityFetch>(
         &mut self,
@@ -119,7 +119,7 @@ impl<'w> EntityFetcher<'w> {
 /// - [`WorldEntityFetch::fetch_ref`] returns only read-only references.
 /// - [`WorldEntityFetch::fetch_deferred_mut`] returns only non-structurally-mutable references.
 ///
-/// [`World`]: crate::world::World
+/// [`World`]: crate::ecs::bevy_ecs::world::World
 pub unsafe trait WorldEntityFetch {
     /// The read-only reference type returned by [`WorldEntityFetch::fetch_ref`].
     type Ref<'w>;

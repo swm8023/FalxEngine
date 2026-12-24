@@ -17,7 +17,7 @@
 //!
 //! ```
 //! # use bevy_reflect::{CreateTypeData, Reflect};
-//! # use bevy_ecs::prelude::{ReflectComponent, Component};
+//! # use falx_runtime::ecs::bevy_ecs::prelude::{ReflectComponent, Component};
 //! # #[derive(Default, Reflect, Component)]
 //! # struct A;
 //! # impl A {
@@ -58,7 +58,7 @@
 //! [`get_type_registration`]: bevy_reflect::GetTypeRegistration::get_type_registration
 
 use super::from_reflect_with_fallback;
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::Mut,
     component::{ComponentId, ComponentMutability},
     entity::{Entity, EntityMapper},
@@ -71,7 +71,7 @@ use crate::{
 };
 use alloc::boxed::Box;
 use bevy_reflect::{CreateTypeData, FromReflect, PartialReflect, Reflect, TypePath, TypeRegistry};
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 
 /// A struct used to operate on reflected [`Component`] trait of a type.
 ///

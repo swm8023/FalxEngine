@@ -11,7 +11,7 @@ use core::{
 };
 use thiserror::Error;
 
-use bevy_platform::{
+use crate::foundation::{
     collections::{HashMap, HashSet},
     hash::FixedHasher,
 };
@@ -22,8 +22,8 @@ use Direction::{Incoming, Outgoing};
 
 /// Types that can be used as node identifiers in a [`DiGraph`]/[`UnGraph`].
 ///
-/// [`DiGraph`]: crate::schedule::graph::DiGraph
-/// [`UnGraph`]: crate::schedule::graph::UnGraph
+/// [`DiGraph`]: crate::ecs::bevy_ecs::schedule::graph::DiGraph
+/// [`UnGraph`]: crate::ecs::bevy_ecs::schedule::graph::UnGraph
 pub trait GraphNodeId: Copy + Eq + Hash + Ord + Debug {
     /// The type that packs and unpacks this [`GraphNodeId`] with a [`Direction`].
     /// This is used to save space in the graph's adjacency list.
@@ -550,7 +550,7 @@ impl Direction {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::schedule::{NodeId, SystemKey};
+    use crate::ecs::bevy_ecs::schedule::{NodeId, SystemKey};
 
     use super::*;
     use alloc::vec;

@@ -1,4 +1,4 @@
-//! Mounts and unmounts cooked `.ui.toml` (`UiLayoutAsset`) hierarchies inside `bevy_ecs::World`.
+//! Mounts and unmounts cooked `.ui.toml` (`UiLayoutAsset`) hierarchies inside `EcsWorld`.
 
 use crate::ecs::{BevyChildren as Children, ChildOf, EcsWorld, Entity};
 use crate::fileloader::cooked::{UiLayoutAsset, UiOverflowAxis, UiWidgetDef};

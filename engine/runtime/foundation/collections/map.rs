@@ -71,8 +71,8 @@ pub type TypeIdMap<V> = TypeIdIndexMap<V>;
 ///
 /// ```rust
 /// # use std::any::TypeId;
-/// # use bevy_utils::TypeIdIndexMap;
-/// use bevy_utils::TypeIdMapExt;
+/// # use falx_runtime::foundation::collections::TypeIdIndexMap;
+/// use falx_runtime::foundation::collections::TypeIdMapExt;
 ///
 /// struct MyType;
 ///
@@ -211,7 +211,7 @@ mod tests {
         Hash::hash(&TypeId::of::<()>(), &mut Hasher);
     }
 
-    crate::cfg::alloc! {
+    crate::platform::base::cfg::alloc! {
         #[test]
         fn stable_hash_within_same_program_execution() {
             use alloc::vec::Vec;

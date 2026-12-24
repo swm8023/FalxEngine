@@ -7,11 +7,8 @@
 use alloc::{borrow::ToOwned, boxed::Box};
 use core::{fmt::Debug, hash::Hash, ops::Deref};
 
-use bevy_platform::{
-    collections::HashSet,
-    hash::FixedHasher,
-    sync::{PoisonError, RwLock},
-};
+use crate::foundation::{collections::HashSet, hash::FixedHasher};
+use crate::platform::sync::{PoisonError, RwLock};
 #[cfg(feature = "bevy_reflect")]
 use bevy_reflect::Reflect;
 
@@ -27,7 +24,7 @@ use bevy_reflect::Reflect;
 /// the same [`Interner`] instance.
 // NOTE: This type must NEVER implement Borrow since it does not obey that trait's invariants.
 /// ```
-/// # use bevy_ecs::intern::*;
+/// # use falx_runtime::ecs::bevy_ecs::intern::*;
 /// # use std::sync::Mutex;
 /// #[derive(PartialEq, Eq, Hash, Debug)]
 /// struct Value(i32);
@@ -182,11 +179,11 @@ impl<T: ?Sized> Default for Interner<T> {
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use alloc::{string::ToString, vec::Vec};
-    use bevy_platform::hash::FixedHasher;
+    use crate::foundation::hash::FixedHasher;
     use core::hash::{BuildHasher, Hash, Hasher};
     use std::sync::Mutex;
 
-    use crate::intern::{Internable, Interned, Interner};
+    use crate::ecs::bevy_ecs::intern::{Internable, Interned, Interner};
 
     #[test]
     fn zero_sized_type() {

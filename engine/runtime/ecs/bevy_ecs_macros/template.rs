@@ -1,4 +1,4 @@
-use bevy_macro_utils::{fq_std::FQDefault, BevyManifest};
+use bevy_macro_utils::fq_std::FQDefault;
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
@@ -12,7 +12,7 @@ const BUILT_IN_ATTRIBUTE: &str = "built_in";
 
 pub(crate) fn derive_from_template(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as DeriveInput);
-    let bevy_ecs = BevyManifest::shared(|manifest| manifest.get_path("bevy_ecs"));
+    let bevy_ecs = crate::bevy_ecs_path();
 
     let type_ident = &ast.ident;
     let (impl_generics, type_generics, where_clause) = &ast.generics.split_for_impl();

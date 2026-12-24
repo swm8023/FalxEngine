@@ -3,7 +3,7 @@ use core::fmt::Write as _;
 
 use thiserror::Error;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     component::Components,
     schedule::{
         graph::{
@@ -16,7 +16,7 @@ use crate::{
     world::World,
 };
 
-/// Category of errors encountered during [`Schedule::initialize`](crate::schedule::Schedule::initialize).
+/// Category of errors encountered during [`Schedule::initialize`](crate::ecs::bevy_ecs::schedule::Schedule::initialize).
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ScheduleBuildError {
@@ -46,7 +46,7 @@ pub enum ScheduleBuildError {
     Elevated(#[from] ScheduleBuildWarning),
 }
 
-/// Category of warnings encountered during [`Schedule::initialize`](crate::schedule::Schedule::initialize).
+/// Category of warnings encountered during [`Schedule::initialize`](crate::ecs::bevy_ecs::schedule::Schedule::initialize).
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ScheduleBuildWarning {
@@ -56,9 +56,9 @@ pub enum ScheduleBuildWarning {
     /// [`ScheduleBuildSettings::hierarchy_detection`] to [`LogLevel::Ignore`]
     /// or upgraded to a [`ScheduleBuildError`] by setting it to [`LogLevel::Error`].
     ///
-    /// [`ScheduleBuildSettings::hierarchy_detection`]: crate::schedule::ScheduleBuildSettings::hierarchy_detection
-    /// [`LogLevel::Ignore`]: crate::schedule::LogLevel::Ignore
-    /// [`LogLevel::Error`]: crate::schedule::LogLevel::Error
+    /// [`ScheduleBuildSettings::hierarchy_detection`]: crate::ecs::bevy_ecs::schedule::ScheduleBuildSettings::hierarchy_detection
+    /// [`LogLevel::Ignore`]: crate::ecs::bevy_ecs::schedule::LogLevel::Ignore
+    /// [`LogLevel::Error`]: crate::ecs::bevy_ecs::schedule::LogLevel::Error
     #[error("The hierarchy of system sets contains redundant edges: {0:?}")]
     HierarchyRedundancy(#[from] DagRedundancyError<NodeId>),
     /// Systems with conflicting access have indeterminate run order.
@@ -67,9 +67,9 @@ pub enum ScheduleBuildWarning {
     /// [`ScheduleBuildSettings::ambiguity_detection`] to [`LogLevel::Warn`]
     /// or upgraded to a [`ScheduleBuildError`] by setting it to [`LogLevel::Error`].
     ///
-    /// [`ScheduleBuildSettings::ambiguity_detection`]: crate::schedule::ScheduleBuildSettings::ambiguity_detection
-    /// [`LogLevel::Warn`]: crate::schedule::LogLevel::Warn
-    /// [`LogLevel::Error`]: crate::schedule::LogLevel::Error
+    /// [`ScheduleBuildSettings::ambiguity_detection`]: crate::ecs::bevy_ecs::schedule::ScheduleBuildSettings::ambiguity_detection
+    /// [`LogLevel::Warn`]: crate::ecs::bevy_ecs::schedule::LogLevel::Warn
+    /// [`LogLevel::Error`]: crate::ecs::bevy_ecs::schedule::LogLevel::Error
     #[error(transparent)]
     Ambiguity(#[from] AmbiguousSystemConflictsWarning),
 }
@@ -83,8 +83,8 @@ impl ScheduleBuildError {
     /// should be used as those used to [`initialize`] the [`Schedule`]. Failure
     /// to do so will result in incorrect or incomplete error messages.
     ///
-    /// [`initialize`]: crate::schedule::Schedule::initialize
-    /// [`Schedule`]: crate::schedule::Schedule
+    /// [`initialize`]: crate::ecs::bevy_ecs::schedule::Schedule::initialize
+    /// [`Schedule`]: crate::ecs::bevy_ecs::schedule::Schedule
     pub fn to_string(&self, graph: &ScheduleGraph, world: &World) -> String {
         match self {
             ScheduleBuildError::HierarchySort(DiGraphToposortError::Loop(node_id)) => {

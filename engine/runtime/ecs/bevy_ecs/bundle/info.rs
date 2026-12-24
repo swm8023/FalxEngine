@@ -1,14 +1,14 @@
 use alloc::{boxed::Box, vec, vec::Vec};
-use bevy_platform::{
+use crate::foundation::{
     collections::{HashMap, HashSet},
     hash::FixedHasher,
 };
-use bevy_ptr::{MovingPtr, OwningPtr};
-use bevy_utils::TypeIdHashMap;
+use crate::foundation::ptr::{MovingPtr, OwningPtr};
+use crate::foundation::collections::TypeIdHashMap;
 use core::{any::TypeId, ptr::NonNull};
 use indexmap::{IndexMap, IndexSet};
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::{Archetype, BundleComponentStatus, ComponentStatus},
     bundle::{Bundle, DynamicBundle},
     change_detection::{MaybeLocation, Tick},
@@ -22,7 +22,7 @@ use crate::{
 
 /// For a specific [`World`], this stores a unique value identifying a type of a registered [`Bundle`].
 ///
-/// [`World`]: crate::world::World
+/// [`World`]: crate::ecs::bevy_ecs::world::World
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct BundleId(usize);
 
@@ -59,7 +59,7 @@ pub enum InsertMode {
 
 /// Stores metadata associated with a specific type of [`Bundle`] for a given [`World`].
 ///
-/// [`World`]: crate::world::World
+/// [`World`]: crate::ecs::bevy_ecs::world::World
 pub struct BundleInfo {
     pub(super) id: BundleId,
 
@@ -222,11 +222,11 @@ impl BundleInfo {
     /// For example, if the original archetype already has `ComponentA` and `T` also has `ComponentA`, the status
     /// should be `Existing`. If the original archetype does not have `ComponentA`, the status should be `Added`.
     ///
-    /// When "inserting" a bundle into an existing entity, [`ArchetypeAfterBundleInsert`](crate::archetype::SpawnBundleStatus)
+    /// When "inserting" a bundle into an existing entity, [`ArchetypeAfterBundleInsert`](crate::ecs::bevy_ecs::archetype::SpawnBundleStatus)
     /// should be used, which will report `Added` vs `Existing` status based on the current archetype's structure.
     ///
-    /// When spawning a bundle, [`SpawnBundleStatus`](crate::archetype::SpawnBundleStatus) can be used instead,
-    /// which removes the need to look up the [`ArchetypeAfterBundleInsert`](crate::archetype::ArchetypeAfterBundleInsert)
+    /// When spawning a bundle, [`SpawnBundleStatus`](crate::ecs::bevy_ecs::archetype::SpawnBundleStatus) can be used instead,
+    /// which removes the need to look up the [`ArchetypeAfterBundleInsert`](crate::ecs::bevy_ecs::archetype::ArchetypeAfterBundleInsert)
     /// in the archetype graph, which requires ownership of the entity's current archetype.
     ///
     /// Regardless of how this is used, if `T::Effect: !NoBundleEffect` then [`apply_effect`] must be called
@@ -236,7 +236,7 @@ impl BundleInfo {
     /// `table` must be the "new" table for `entity`. `table_row` must have space allocated for the
     /// `entity`, `bundle` must match this [`BundleInfo`]'s type
     ///
-    /// [`apply_effect`]: crate::bundle::DynamicBundle::apply_effect
+    /// [`apply_effect`]: crate::ecs::bevy_ecs::bundle::DynamicBundle::apply_effect
     #[inline]
     pub(super) unsafe fn write_components<'a, T: DynamicBundle, S: BundleComponentStatus>(
         &self,
@@ -454,7 +454,7 @@ impl Bundles {
     ///
     /// `components` and `storages` must be from the same [`World`] as `self`.
     ///
-    /// [`World`]: crate::world::World
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
     pub(crate) unsafe fn register_info<T: Bundle>(
         &mut self,
         components: &mut ComponentsRegistrator,
@@ -483,7 +483,7 @@ impl Bundles {
     ///
     /// `components` and `storages` must be from the same [`World`] as `self`.
     ///
-    /// [`World`]: crate::world::World
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
     pub(crate) unsafe fn register_contributed_bundle_info<T: Bundle>(
         &mut self,
         components: &mut ComponentsRegistrator,
@@ -522,7 +522,7 @@ impl Bundles {
     }
 
     /// # Safety
-    /// This [`BundleId`] must have been initialized with a single [`Component`](crate::component::Component)
+    /// This [`BundleId`] must have been initialized with a single [`Component`](crate::ecs::bevy_ecs::component::Component)
     /// via [`init_component_info`](Self::init_dynamic_info)
     pub(crate) unsafe fn get_storage_unchecked(&self, id: BundleId) -> StorageType {
         // SAFETY: Added in `init_component_info`

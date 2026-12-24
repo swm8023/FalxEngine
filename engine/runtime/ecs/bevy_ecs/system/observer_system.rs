@@ -1,4 +1,4 @@
-use crate::{event::EventPattern, prelude::On, system::System};
+use crate::ecs::bevy_ecs::{event::EventPattern, prelude::On, system::System};
 
 use super::IntoSystem;
 
@@ -48,7 +48,7 @@ where
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         event::Event,
         observer::On,
         system::{In, IntoSystem},
