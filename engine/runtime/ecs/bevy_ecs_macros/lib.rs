@@ -796,7 +796,7 @@ pub fn derive_settings_group(input: TokenStream) -> TokenStream {
 ///     // named-field structs
 ///     C {
 ///         x: 1,
-///         ..default()
+///         ..Default::default()
 ///     },
 ///     // unit structs/variants
 ///     D::One,

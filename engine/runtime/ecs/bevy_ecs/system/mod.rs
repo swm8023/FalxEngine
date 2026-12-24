@@ -404,7 +404,6 @@ pub fn assert_system_does_not_conflict<Out, Params, S: IntoSystem<(), Out, Param
 #[expect(clippy::print_stdout, reason = "Allowed in tests.")]
 mod tests {
     use alloc::{vec, vec::Vec};
-    use crate::foundation::utils::default;
     use core::any::TypeId;
     use std::println;
 
@@ -1835,14 +1834,14 @@ mod tests {
         let mut sys = IntoSystem::into_system(first.pipe(second));
         sys.initialize(&mut world);
 
-        sys.run(default(), &mut world).unwrap();
+        sys.run(Default::default(), &mut world).unwrap();
 
         // The second system should observe a change made in the first system.
         let info = sys
             .run(
                 Info {
                     do_first: true,
-                    ..default()
+                    ..Default::default()
                 },
                 &mut world,
             )
@@ -1856,12 +1855,12 @@ mod tests {
             .run(
                 Info {
                     do_second: true,
-                    ..default()
+                    ..Default::default()
                 },
                 &mut world,
             )
             .unwrap();
-        let info2 = sys.run(default(), &mut world).unwrap();
+        let info2 = sys.run(Default::default(), &mut world).unwrap();
         assert!(!info1.first_flag);
         assert!(!info1.second_flag);
         assert!(info2.first_flag);

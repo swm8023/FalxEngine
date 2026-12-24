@@ -138,8 +138,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     ) -> AndThen<Self::System, C::System> {
         let a = IntoSystem::into_system(self);
         let b = IntoSystem::into_system(then_run);
-        let name = format!("{} && {}", a.name(), b.name());
-        CombinatorSystem::new(a, b, DebugName::owned(name))
+        let name = DebugName::from_fn(|| format!("{} && {}", a.name(), b.name()));
+        CombinatorSystem::new(a, b, name)
     }
 
     /// Returns a new run condition that only returns `true`
@@ -194,8 +194,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     ) -> AndEager<Self::System, C::System> {
         let a = IntoSystem::into_system(self);
         let b = IntoSystem::into_system(other);
-        let name = format!("{} & {}", a.name(), b.name());
-        CombinatorSystem::new(a, b, DebugName::owned(name))
+        let name = DebugName::from_fn(|| format!("{} & {}", a.name(), b.name()));
+        CombinatorSystem::new(a, b, name)
     }
 
     /// Returns a new run condition that only returns `false`
@@ -309,8 +309,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     ) -> NandThen<Self::System, C::System> {
         let a = IntoSystem::into_system(self);
         let b = IntoSystem::into_system(then_run);
-        let name = format!("!({} && {})", a.name(), b.name());
-        CombinatorSystem::new(a, b, DebugName::owned(name))
+        let name = DebugName::from_fn(|| format!("!({} && {})", a.name(), b.name()));
+        CombinatorSystem::new(a, b, name)
     }
 
     /// Returns a new run condition that only returns `false`
@@ -328,8 +328,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     ) -> NandEager<Self::System, C::System> {
         let a = IntoSystem::into_system(self);
         let b = IntoSystem::into_system(other);
-        let name = format!("!({} & {})", a.name(), b.name());
-        CombinatorSystem::new(a, b, DebugName::owned(name))
+        let name = DebugName::from_fn(|| format!("!({} & {})", a.name(), b.name()));
+        CombinatorSystem::new(a, b, name)
     }
 
     /// Returns a new run condition that only returns `true`
@@ -396,8 +396,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     ) -> NorElse<Self::System, C::System> {
         let a = IntoSystem::into_system(self);
         let b = IntoSystem::into_system(else_run);
-        let name = format!("!({} || {})", a.name(), b.name());
-        CombinatorSystem::new(a, b, DebugName::owned(name))
+        let name = DebugName::from_fn(|| format!("!({} || {})", a.name(), b.name()));
+        CombinatorSystem::new(a, b, name)
     }
 
     /// Returns a new run condition that only returns `true`
@@ -415,8 +415,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     ) -> NorEager<Self::System, C::System> {
         let a = IntoSystem::into_system(self);
         let b = IntoSystem::into_system(other);
-        let name = format!("!({} | {})", a.name(), b.name());
-        CombinatorSystem::new(a, b, DebugName::owned(name))
+        let name = DebugName::from_fn(|| format!("!({} | {})", a.name(), b.name()));
+        CombinatorSystem::new(a, b, name)
     }
 
     /// Returns a new run condition that returns `true`
@@ -475,8 +475,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     fn or_else<M, C: SystemCondition<M, In>>(self, else_run: C) -> OrElse<Self::System, C::System> {
         let a = IntoSystem::into_system(self);
         let b = IntoSystem::into_system(else_run);
-        let name = format!("{} || {}", a.name(), b.name());
-        CombinatorSystem::new(a, b, DebugName::owned(name))
+        let name = DebugName::from_fn(|| format!("{} || {}", a.name(), b.name()));
+        CombinatorSystem::new(a, b, name)
     }
 
     /// Returns a new run condition that returns `true`
@@ -492,8 +492,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     fn or_eager<M, C: SystemCondition<M, In>>(self, other: C) -> OrEager<Self::System, C::System> {
         let a = IntoSystem::into_system(self);
         let b = IntoSystem::into_system(other);
-        let name = format!("{} | {}", a.name(), b.name());
-        CombinatorSystem::new(a, b, DebugName::owned(name))
+        let name = DebugName::from_fn(|| format!("{} | {}", a.name(), b.name()));
+        CombinatorSystem::new(a, b, name)
     }
 
     /// Returns a new run condition that only returns `true`
@@ -547,8 +547,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     fn xnor<M, C: SystemCondition<M, In>>(self, other: C) -> Xnor<Self::System, C::System> {
         let a = IntoSystem::into_system(self);
         let b = IntoSystem::into_system(other);
-        let name = format!("!({} ^ {})", a.name(), b.name());
-        CombinatorSystem::new(a, b, DebugName::owned(name))
+        let name = DebugName::from_fn(|| format!("!({} ^ {})", a.name(), b.name()));
+        CombinatorSystem::new(a, b, name)
     }
 
     /// Returns a new run condition that only returns `true`
@@ -592,8 +592,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     fn xor<M, C: SystemCondition<M, In>>(self, other: C) -> Xor<Self::System, C::System> {
         let a = IntoSystem::into_system(self);
         let b = IntoSystem::into_system(other);
-        let name = format!("({} ^ {})", a.name(), b.name());
-        CombinatorSystem::new(a, b, DebugName::owned(name))
+        let name = DebugName::from_fn(|| format!("({} ^ {})", a.name(), b.name()));
+        CombinatorSystem::new(a, b, name)
     }
 }
 
@@ -604,7 +604,7 @@ impl<Marker, In: SystemInput, F> SystemCondition<Marker, In> for F where
 
 /// A collection of [run conditions](SystemCondition) that may be useful in any bevy app.
 pub mod common_conditions {
-    use super::{NotSystem, SystemCondition};
+    use super::{DebugName, NotSystem, SystemCondition};
     use crate::ecs::bevy_ecs::{
         change_detection::DetectChanges,
         lifecycle::RemovedComponents,
@@ -1254,8 +1254,8 @@ pub mod common_conditions {
         T: IntoSystem<(), TOut, Marker>,
     {
         let condition = IntoSystem::into_system(condition);
-        let name = format!("!{}", condition.name());
-        NotSystem::new(super::NotMarker, condition, name.into())
+        let name = DebugName::from_fn(|| format!("!{}", condition.name()));
+        NotSystem::new(super::NotMarker, condition, name)
     }
 
     /// Generates a [`SystemCondition`] that returns true when the passed one changes.

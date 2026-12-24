@@ -145,6 +145,85 @@ mod ecs_consumer {
     }
 }
 
+mod utilities {
+    use falx_runtime::foundation::utils::{
+        DebugName, OnDrop, define_atomic_id, memory_size::MemorySize,
+    };
+    use std::{borrow::Cow, cell::Cell, num::NonZeroU32};
+
+    define_atomic_id!(MeshId);
+    define_atomic_id!(ImageId);
+
+    #[test]
+    fn ids_are_nonzero_and_count_per_type() {
+        let first = NonZeroU32::from(MeshId::new());
+        assert_eq!(first, NonZeroU32::from(ImageId::new()));
+        assert_ne!(MeshId::from(first), MeshId::new());
+    }
+
+    #[test]
+    fn memory_display_uses_binary_units() {
+        for (bytes, label) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1.00 KiB"),
+            (1536, "1.50 KiB"),
+            (1 << 20, "1.00 MiB"),
+            (1 << 30, "1.00 GiB"),
+            (1 << 40, "1.00 TiB"),
+        ] {
+            assert_eq!(MemorySize(bytes).to_string(), label);
+        }
+    }
+
+    #[test]
+    fn debug_names_follow_the_monitor_feature() {
+        const NAME: DebugName = DebugName::borrowed("mesh");
+        let name = DebugName::owned("mesh".into());
+        assert_eq!(NAME, name);
+        let mut built = false;
+        let formatted = DebugName::from_fn(|| {
+            built = true;
+            "mesh".into()
+        });
+        assert_eq!(built, cfg!(feature = "ecs-monitor"));
+        assert_eq!(formatted, NAME);
+        assert_eq!(
+            DebugName::type_name_of_val(&42_u32),
+            DebugName::type_name::<u32>()
+        );
+        let text: Cow<'static, str> = name.into();
+        #[cfg(feature = "ecs-monitor")]
+        {
+            assert_eq!(NAME.as_string(), "mesh");
+            assert!(matches!(text, Cow::Owned(_)));
+        }
+        #[cfg(not(feature = "ecs-monitor"))]
+        {
+            assert_eq!(size_of::<DebugName>(), 0);
+            assert!(text.contains("ecs-monitor"));
+        }
+    }
+
+    #[test]
+    fn cleanup_runs_once_unless_forgotten() {
+        let count = Cell::new(0);
+        let cleanup = || count.set(count.get() + 1);
+        drop(OnDrop::new(cleanup));
+        std::mem::forget(OnDrop::new(cleanup));
+        assert_eq!(count.get(), 1);
+        #[cfg(panic = "unwind")]
+        {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = OnDrop::new(cleanup);
+                panic!("drop during unwind");
+            }));
+            assert!(result.is_err());
+            assert_eq!(count.get(), 2);
+        }
+    }
+}
+
 mod hashing {
     use falx_runtime::foundation::hash::{Hashed, NoOpHash, PassHash, fixed_hash_one};
     use std::hash::{BuildHasher, Hasher};
@@ -297,7 +376,8 @@ mod collections_only {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
 mod parallel_ecs {
-    use falx_runtime::ecs::{Component, EcsWorld, Schedule};
+    use falx_runtime::ecs::bevy_ecs::system::ParallelCommands;
+    use falx_runtime::ecs::{Component, EcsWorld, Query, Schedule};
     use falx_runtime::foundation::tasks::{ComputeTaskPool, TaskPoolBuilder};
     use std::sync::{Arc, Condvar, Mutex};
     use std::{thread, time::Duration};
@@ -343,5 +423,16 @@ mod parallel_ecs {
         Schedule::default()
             .add_systems((record(), record()))
             .run(&mut world);
+
+        Schedule::default()
+            .add_systems(|scores: Query<&Score>, commands: ParallelCommands| {
+                scores.par_iter().for_each(|s| {
+                    commands.command_scope(|mut cmd| {
+                        cmd.spawn(Score(s.0));
+                    });
+                });
+            })
+            .run(&mut world);
+        assert_eq!(world.query::<&Score>().iter(&world).count(), 2048);
     }
 }

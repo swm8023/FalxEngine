@@ -1,4 +1,4 @@
-use crate::foundation::utils::Parallel;
+use crate::foundation::tasks::Parallel;
 
 use crate::ecs::bevy_ecs::{
     entity::{Entities, EntityAllocator},

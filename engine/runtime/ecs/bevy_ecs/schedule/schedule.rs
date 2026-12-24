@@ -14,7 +14,6 @@ use bevy_ecs_macros::Event;
 use crate::foundation::{
     collections::{HashMap, HashSet, TypeIdHashMap},
     hash::FixedHasher,
-    utils::default,
 };
 use core::{
     any::{Any, TypeId},
@@ -813,8 +812,8 @@ impl ScheduleGraph {
             strict_node_edges: HashSet::default(),
             anonymous_sets: 0,
             changed: false,
-            settings: default(),
-            passes: default(),
+            settings: Default::default(),
+            passes: Default::default(),
         }
     }
 
