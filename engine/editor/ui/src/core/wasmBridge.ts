@@ -1,5 +1,5 @@
 import { createNativeEngine, isNative } from "./nativeEngine";
-import type { EngineBridge, ExportBuildOptions } from "./engineBridge";
+import type { EngineBridge, ExportBuildOptions, SingleShaderCompileResult } from "./engineBridge";
 import type { EcsSnapshot } from "./ecsMonitor";
 import {
   decodeHudBinary,
@@ -19,14 +19,19 @@ import {
 } from "./renderGraphBinary";
 import type {
   CameraData,
+  DebugViewMode,
   EditorInputEvent,
   EditorStateSnapshot,
   ExportPlatform,
   LightingPath,
-  MaterialData,
+  MaterialInspectionV2,
+  MaterialTomlV2,
   ModelInspection,
   PlayStateSnapshot,
   PostProcessSettings,
+  ShaderCompileDiagnostic,
+  ShaderInspectionPayload,
+  ShaderLibrarySchemaSnapshot,
   StreamProgress,
   TextureInspection,
   TexturePlatform,
@@ -53,6 +58,10 @@ export class EditorEngineBridge implements EngineBridge {
   private engine: RuntimeHandle | null = null;
   private client: ProjectClient | null = null;
   private detachNavigation?: () => void;
+  private watchTimer?: number;
+  private lastWatchFingerprint = "";
+  private lastWeslHashes: Record<string, string> = {};
+  private watchBusy = false;
 
   get storageLabel(): string {
     return this.client?.label || "连接后端…";
@@ -121,11 +130,66 @@ export class EditorEngineBridge implements EngineBridge {
 
     this.detachNavigation = attachNavigation(canvas, engine);
     engine.begin?.();
-    if (!isNative) void this.compileProjectShaders();
+    useEditorStore.getState().refreshShaderSchemas();
+    if (!isNative) {
+      void this.compileProjectShaders().then(() => useEditorStore.getState().refreshShaderSchemas());
+    }
+    this.startShaderWatcher();
     pushLog("FalxEditor 就绪（异步资产流式加载中）", false);
   }
 
+  private startShaderWatcher(): void {
+    if (this.watchTimer) window.clearInterval(this.watchTimer);
+    this.watchTimer = window.setInterval(() => {
+      if (this.watchBusy || !this.engine) return;
+      this.watchBusy = true;
+      void this.pollShaderWatch().finally(() => {
+        this.watchBusy = false;
+      });
+    }, 1500);
+  }
+
+  private async pollShaderWatch(): Promise<void> {
+    try {
+      const resp = await fetch("/api/shaders/watch", { credentials: "same-origin", cache: "no-store" });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as {
+        fingerprint: string;
+        shaders: Array<{ uid: string; path: string; hash: string }>;
+        wesl_hashes: Record<string, string>;
+      };
+      if (!this.lastWatchFingerprint) {
+        this.lastWatchFingerprint = data.fingerprint;
+        this.lastWeslHashes = data.wesl_hashes ?? {};
+        return;
+      }
+      if (data.fingerprint === this.lastWatchFingerprint) return;
+      const changedFiles = Object.entries(data.wesl_hashes ?? {})
+        .filter(([p, h]) => this.lastWeslHashes[p] !== h)
+        .map(([p]) => p);
+      this.lastWatchFingerprint = data.fingerprint;
+      this.lastWeslHashes = data.wesl_hashes ?? {};
+      if (changedFiles.length === 0) return;
+
+      // Determine affected shaders (matching manifest or same directory `.wesl`; fallback to all custom shaders).
+      const affected = data.shaders.filter((s) => {
+        const dir = s.path.includes("/") ? s.path.slice(0, s.path.lastIndexOf("/") + 1) : "";
+        return changedFiles.some((f) => f === s.path || (dir && f.startsWith(dir)));
+      });
+      const targets = affected.length > 0 ? affected : data.shaders;
+      for (const sh of targets) {
+        await this.compileSingleShader(sh.uid);
+      }
+    } catch {
+      // Ignore transient poll errors while server restarts.
+    }
+  }
+
   dispose(): void {
+    if (this.watchTimer) {
+      window.clearInterval(this.watchTimer);
+      this.watchTimer = undefined;
+    }
     this.client?.dispose();
     this.client = null;
     useStreamProgressStore.getState().reset();
@@ -194,8 +258,11 @@ export class EditorEngineBridge implements EngineBridge {
     const engine = this.engine;
     if (!engine) return false;
     if (isNative) {
-      try { await engine.loadEditorShaders(); return true; }
-      catch (err) {
+      try {
+        await engine.loadEditorShaders();
+        useEditorStore.getState().refreshShaderSchemas();
+        return true;
+      } catch (err) {
         useConsoleStore.getState().push("Shader 热更新失败，保留原程序 · " + String(err), "error");
         return false;
       }
@@ -220,6 +287,7 @@ export class EditorEngineBridge implements EngineBridge {
       const fshader = new Uint8Array(await response.arrayBuffer());
       engine.input(fshader);
       engine.call("editor_load_shaders");
+      useEditorStore.getState().refreshShaderSchemas();
       useConsoleStore
         .getState()
         .push(`已热编译并加载工程自定义 Shader (${customShaders.length} 个)`, "info");
@@ -230,6 +298,156 @@ export class EditorEngineBridge implements EngineBridge {
         .push(`自定义 Shader 热编译不可用，已回退内置 Lit: ${(err as Error).message}`, "warn");
       return false;
     }
+  }
+
+  async compileSingleShader(uid: string): Promise<SingleShaderCompileResult> {
+    const engine = this.reqEngine();
+    const store = useEditorStore.getState();
+    if (isNative && engine.patchEditorShader) {
+      try {
+        await engine.patchEditorShader(uid);
+        store.clearShaderError(uid);
+        store.refreshShaderSchemas();
+        useConsoleStore.getState().push(`已增量热更新 Shader ${uid.slice(0, 8)}`, "info");
+        return { ok: true };
+      } catch (err) {
+        const raw = (err as Error).message || String(err);
+        try {
+          const parsed = JSON.parse(raw) as {
+            uid?: string;
+            path?: string;
+            fallback?: string;
+            diagnostic?: ShaderCompileDiagnostic;
+          };
+          if (parsed.diagnostic) {
+            store.setShaderError({
+              uid: parsed.uid || uid,
+              path: parsed.path || uid,
+              fallback: parsed.fallback || "default_material",
+              diagnostic: parsed.diagnostic,
+              timestamp: Date.now(),
+            });
+            useConsoleStore
+              .getState()
+              .push(
+                `Shader 编译错误 ${parsed.diagnostic.file}:${parsed.diagnostic.line}:${parsed.diagnostic.column} · ${parsed.diagnostic.message}`,
+                "error"
+              );
+            return {
+              ok: false,
+              uid: parsed.uid || uid,
+              path: parsed.path || uid,
+              fallback: parsed.fallback || "default_material",
+              diagnostic: parsed.diagnostic,
+            };
+          }
+        } catch {
+          // Non-JSON error below
+        }
+        const fallbackDiag: ShaderCompileDiagnostic = { file: uid, line: 1, column: 1, message: raw };
+        store.setShaderError({ uid, path: uid, fallback: "default_material", diagnostic: fallbackDiag, timestamp: Date.now() });
+        useConsoleStore.getState().push(`Shader 热更新失败 · ${raw}`, "error");
+        return { ok: false, uid, path: uid, fallback: "default_material", diagnostic: fallbackDiag };
+      }
+    }
+    const resp = await fetch(`/api/shaders/compile-one?uid=${encodeURIComponent(uid)}&target=web`, {
+      method: "POST",
+      credentials: "same-origin",
+    });
+    if (resp.status === 422) {
+      const payload = (await resp.json()) as {
+        uid: string;
+        path: string;
+        fallback: string;
+        diagnostic: ShaderCompileDiagnostic;
+      };
+      store.setShaderError({
+        uid: payload.uid || uid,
+        path: payload.path || uid,
+        fallback: payload.fallback || "default_material",
+        diagnostic: payload.diagnostic,
+        timestamp: Date.now(),
+      });
+      useConsoleStore
+        .getState()
+        .push(
+          `Shader 编译错误 ${payload.diagnostic.file}:${payload.diagnostic.line}:${payload.diagnostic.column} · ${payload.diagnostic.message}`,
+          "error"
+        );
+      return { ok: false, ...payload };
+    }
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => `HTTP ${resp.status}`);
+      const diagnostic: ShaderCompileDiagnostic = { file: uid, line: 1, column: 1, message: text };
+      store.setShaderError({ uid, path: uid, fallback: "default_material", diagnostic, timestamp: Date.now() });
+      return { ok: false, uid, path: uid, fallback: "default_material", diagnostic };
+    }
+    const fshader = new Uint8Array(await resp.arrayBuffer());
+    engine.input(fshader);
+    engine.call("editor_patch_shaders");
+    store.clearShaderError(uid);
+    store.refreshShaderSchemas();
+    const compileMs = Number(resp.headers.get("X-Falx-Shader-Compile-Ms") || "0") || undefined;
+    const variants = Number(resp.headers.get("X-Falx-Shader-Variants") || "0") || undefined;
+    useConsoleStore
+      .getState()
+      .push(
+        `已增量热重载 Shader ${uid.slice(0, 8)}${compileMs ? ` (${compileMs} ms, ${variants ?? 0} 变体)` : ""}`,
+        "info"
+      );
+    return { ok: true, compileMs, variants };
+  }
+
+  getShaderSchemas(): ShaderLibrarySchemaSnapshot {
+    const engine = this.engine;
+    if (!engine) return { blob_count: 0, shaders: [] };
+    engine.call("editor_get_shader_schemas");
+    const raw = engine.output();
+    if (!raw.length) return { blob_count: 0, shaders: [] };
+    return JSON.parse(engine.decoder.decode(raw)) as ShaderLibrarySchemaSnapshot;
+  }
+
+  async inspectShader(uid: string): Promise<ShaderInspectionPayload> {
+    const target = isNative ? "vulkan" : "web";
+    const resp = await fetch(`/api/shaders/${encodeURIComponent(uid)}/inspect?target=${target}`, {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (resp.status === 422) {
+      const errPayload = (await resp.json()) as {
+        uid: string;
+        path: string;
+        fallback: string;
+        diagnostic: ShaderCompileDiagnostic;
+      };
+      useEditorStore.getState().setShaderError({
+        uid: errPayload.uid || uid,
+        path: errPayload.path || uid,
+        fallback: errPayload.fallback || "default_material",
+        diagnostic: errPayload.diagnostic,
+        timestamp: Date.now(),
+      });
+      throw new Error(
+        `${errPayload.diagnostic.file}:${errPayload.diagnostic.line}:${errPayload.diagnostic.column} ${errPayload.diagnostic.message}`
+      );
+    }
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `Shader 检查失败 HTTP ${resp.status}`);
+    }
+    const payload = (await resp.json()) as ShaderInspectionPayload;
+    useEditorStore.getState().clearShaderError(uid);
+    return payload;
+  }
+
+  setDebugViewMode(mode: DebugViewMode): void {
+    this.reqEngine().call("editor_set_debug_view_mode", mode);
+  }
+
+  getDebugViewMode(): DebugViewMode {
+    const engine = this.engine;
+    if (!engine) return "lit";
+    const mode = engine.exports.editor_get_debug_view_mode?.();
+    return (typeof mode === "string" ? mode : "lit") as DebugViewMode;
   }
 
   undo(): void {
@@ -379,6 +597,11 @@ export class EditorEngineBridge implements EngineBridge {
     engine.call("editor_create_material", folder, name);
     return engine.decoder.decode(engine.output());
   }
+  createMaterialInstance(folder: string, name: string, parentUid: string): string {
+    const engine = this.reqEngine();
+    engine.call("editor_create_material_instance", folder, name, parentUid);
+    return engine.decoder.decode(engine.output());
+  }
   createScene(folder: string, name: string): string {
     const engine = this.reqEngine();
     engine.call("editor_create_scene", folder, name);
@@ -401,16 +624,38 @@ export class EditorEngineBridge implements EngineBridge {
     }
   }
 
-  getMaterial(uid: string): MaterialData {
+  getMaterial(uid: string): MaterialTomlV2 {
     const engine = this.reqEngine();
     engine.call("editor_get_material", uid);
-    return JSON.parse(engine.decoder.decode(engine.output())) as MaterialData;
+    return JSON.parse(engine.decoder.decode(engine.output())) as MaterialTomlV2;
   }
-  updateMaterial(uid: string, mat: MaterialData): void {
+  inspectMaterial(uid: string): MaterialInspectionV2 {
+    const engine = this.reqEngine();
+    engine.call("editor_inspect_material", uid);
+    return JSON.parse(engine.decoder.decode(engine.output())) as MaterialInspectionV2;
+  }
+  updateMaterial(uid: string, mat: MaterialTomlV2): void {
     const engine = this.reqEngine();
     engine.input(JSON.stringify(mat));
     engine.call("editor_update_material", uid);
     this.client?.drainPendingDeps();
+  }
+  async cleanGhostTextures(uid: string, activeSlots: string[]): Promise<string[]> {
+    const engine = this.reqEngine();
+    engine.input(JSON.stringify({ active_slots: activeSlots }));
+    engine.call("editor_clean_ghost_textures", uid);
+    const { removed } = JSON.parse(engine.decoder.decode(engine.output())) as { removed: string[] };
+    this.client?.drainPendingDeps();
+    return removed;
+  }
+  async fixTextureSrgb(uid: string, expectSrgb: boolean): Promise<void> {
+    const engine = this.reqEngine();
+    engine.call("editor_fix_texture_srgb", uid, expectSrgb);
+    const { meta_path, meta_content } = JSON.parse(engine.decoder.decode(engine.output())) as {
+      meta_path: string;
+      meta_content: string;
+    };
+    await this.reqClient().persistMetaAndHotSwap(uid, meta_path, meta_content);
   }
   async inspectTexture(uid: string, platform: TexturePlatform, mipLevel: number): Promise<TextureInspection> {
     return this.reqClient().inspectTexture(uid, platform, mipLevel);

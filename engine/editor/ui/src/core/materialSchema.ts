@@ -1,0 +1,449 @@
+/**
+ * Pure reflection-driven Material 2.0 UI schema engine.
+ *
+ * Zero React/DOM dependencies so unit tests execute directly under `node --test`.
+ */
+import type {
+  MaterialInspectionV2,
+  MaterialParamLayout,
+  MaterialRenderState,
+  MaterialTextureLayout,
+  MaterialTomlV2,
+  ParamValue,
+  ShaderCapabilities,
+  ShaderEntrySchema,
+  ShaderVariantSummary,
+  TextureSlotDiagnostic,
+  UiKeywordSchema,
+  UiParamSchema,
+  UiTextureSchema,
+  VariantValue,
+} from "./types.ts";
+
+export interface SchemaGroupSection {
+  name: string;
+  order: number;
+  items: SchemaControlItem[];
+}
+
+export type SchemaControlItem =
+  | {
+      kind: "param";
+      order: number;
+      schema: UiParamSchema;
+      layout: MaterialParamLayout;
+      active: boolean;
+      visible: boolean;
+    }
+  | {
+      kind: "texture";
+      order: number;
+      schema: UiTextureSchema;
+      layout: MaterialTextureLayout;
+      active: boolean;
+      visible: boolean;
+    }
+  | {
+      kind: "keyword";
+      order: number;
+      schema: UiKeywordSchema;
+      locked: boolean;
+    };
+
+export interface GhostTextureIssue {
+  slot: string;
+  textureUid: string;
+}
+
+export interface SrgbMismatchIssue {
+  slot: string;
+  textureUid: string;
+  packagePath: string;
+  expectedSrgb: boolean;
+  actualSrgb: boolean;
+  effectiveFormat: string;
+}
+
+export function cloneAuthoring(mat: MaterialTomlV2): MaterialTomlV2 {
+  return {
+    schema_version: mat.schema_version ?? 2,
+    uid: mat.uid,
+    shader: mat.shader ?? null,
+    parent: mat.parent ?? null,
+    lock_static_switches: Boolean(mat.lock_static_switches),
+    render_state: { ...(mat.render_state ?? {}) },
+    params: structuredClone(mat.params ?? {}),
+    textures: { ...(mat.textures ?? {}) },
+    samplers: structuredClone(mat.samplers ?? {}),
+    keywords: { ...(mat.keywords ?? {}) },
+  };
+}
+
+/** Evaluates simple `@visible_if` expressions like `USE_WIND`, `!USE_UNLIT`, `USE_A && USE_B`, `MODE == 1`. */
+export function evalVisibleIf(
+  expr: string | null | undefined,
+  keywords: Record<string, VariantValue>,
+  renderState?: MaterialRenderState
+): boolean {
+  if (!expr || !expr.trim()) return true;
+  const trimmed = expr.trim();
+  if (trimmed.includes("||")) {
+    return trimmed.split("||").some((part) => evalVisibleIf(part, keywords, renderState));
+  }
+  if (trimmed.includes("&&")) {
+    return trimmed.split("&&").every((part) => evalVisibleIf(part, keywords, renderState));
+  }
+  if (trimmed.startsWith("!")) {
+    return !evalVisibleIf(trimmed.slice(1), keywords, renderState);
+  }
+  const eqMatch = trimmed.match(/^([A-Za-z0-9_]+)\s*(==|!=)\s*(.+)$/);
+  if (eqMatch) {
+    const [, lhs, op, rawRhs] = eqMatch;
+    const actual = resolveSymbol(lhs, keywords, renderState);
+    const rhs = rawRhs.trim().replace(/^["']|["']$/g, "");
+    const equal = String(actual ?? false) === rhs;
+    return op === "==" ? equal : !equal;
+  }
+  const val = resolveSymbol(trimmed, keywords, renderState);
+  if (typeof val === "boolean") return val;
+  if (typeof val === "number") return val !== 0;
+  if (typeof val === "string") return val.length > 0 && val !== "false" && val !== "0";
+  return false;
+}
+
+function resolveSymbol(
+  name: string,
+  keywords: Record<string, VariantValue>,
+  renderState?: MaterialRenderState
+): VariantValue | undefined {
+  if (name in keywords) return keywords[name];
+  if (renderState && name === "USE_ALPHA_MASK") return renderState.blend === "mask";
+  return undefined;
+}
+
+/** Finds the best matching compiled forward/gbuffer variant for the material's active keywords. */
+export function matchActiveVariant(
+  shader: ShaderEntrySchema | null | undefined,
+  effectiveKeywords: Record<string, VariantValue>,
+  renderState?: MaterialRenderState
+): ShaderVariantSummary | null {
+  if (!shader || shader.variants.length === 0) return null;
+  const merged: Record<string, VariantValue> = {
+    ...(shader.default_keywords ?? {}),
+    ...effectiveKeywords,
+  };
+  if (renderState?.blend === "mask") merged.USE_ALPHA_MASK = true;
+  const primaryPasses = shader.variants.filter(
+    (v) => v.pass === "forward" || v.pass === "gbuffer" || v.role === "forward_opaque" || v.role === "deferred"
+  );
+  const pool = primaryPasses.length > 0 ? primaryPasses : shader.variants;
+  let best: ShaderVariantSummary | null = null;
+  let bestScore = -1;
+  for (const variant of pool) {
+    let score = variant.pass === "forward" ? 2 : 1;
+    let exact = true;
+    for (const [k, v] of Object.entries(variant.values)) {
+      const actual = merged[k];
+      if (actual === v) {
+        score += 10;
+      } else {
+        exact = false;
+      }
+    }
+    if (exact) score += 100;
+    if (score > bestScore) {
+      bestScore = score;
+      best = variant;
+    }
+  }
+  return best;
+}
+
+/** Computes compiler-reflected active param & texture name sets for the current variant. */
+export function resolveActiveReflection(
+  shader: ShaderEntrySchema | null | undefined,
+  effectiveKeywords: Record<string, VariantValue>,
+  renderState?: MaterialRenderState
+): {
+  variant: ShaderVariantSummary | null;
+  capabilities: ShaderCapabilities | null;
+  activeParamNames: Set<string>;
+  activeTextureNames: Set<string>;
+} {
+  if (!shader) {
+    return {
+      variant: null,
+      capabilities: null,
+      activeParamNames: new Set(),
+      activeTextureNames: new Set(),
+    };
+  }
+  const variant = matchActiveVariant(shader, effectiveKeywords, renderState);
+  const caps = variant?.capabilities ?? null;
+  const activeParamNames = new Set<string>();
+  const activeTextureNames = new Set<string>();
+  if (caps && caps.active_params.length > 0) {
+    for (const idx of caps.active_params) {
+      const p = shader.layout.params[idx];
+      if (p) activeParamNames.add(p.name);
+    }
+  } else {
+    for (const p of shader.layout.params) activeParamNames.add(p.name);
+  }
+  if (caps) {
+    for (const idx of caps.active_textures) {
+      const t = shader.layout.textures[idx];
+      if (t) activeTextureNames.add(t.name);
+    }
+  } else {
+    for (const t of shader.layout.textures) activeTextureNames.add(t.name);
+  }
+  return { variant, capabilities: caps, activeParamNames, activeTextureNames };
+}
+
+/**
+ * Groups & orders all reflected params, textures, and keywords from `ShaderUiSchema` + `MaterialLayout`.
+ * Respects `active_params`, `active_textures`, `visible_if`, and `showInactive`.
+ */
+export function buildInspectorGroups(
+  shader: ShaderEntrySchema,
+  effectiveKeywords: Record<string, VariantValue>,
+  renderState: MaterialRenderState,
+  effectiveLockStaticSwitches: boolean,
+  showInactive = false
+): SchemaGroupSection[] {
+  const ui = shader.ui_schema;
+  const { activeParamNames, activeTextureNames } = resolveActiveReflection(
+    shader,
+    effectiveKeywords,
+    renderState
+  );
+
+  const groupOrder = new Map<string, number>();
+  for (const g of ui?.groups ?? []) {
+    groupOrder.set(g.name, g.order);
+  }
+  const sections = new Map<string, SchemaGroupSection>();
+  const ensureSection = (name: string): SchemaGroupSection => {
+    const key = name || "表面输入";
+    let sec = sections.get(key);
+    if (!sec) {
+      sec = { name: key, order: groupOrder.get(key) ?? 100, items: [] };
+      sections.set(key, sec);
+    }
+    return sec;
+  };
+
+  const paramSchemaMap = new Map((ui?.params ?? []).map((p) => [p.name, p]));
+  for (let i = 0; i < shader.layout.params.length; i++) {
+    const layout = shader.layout.params[i];
+    const schema: UiParamSchema = paramSchemaMap.get(layout.name) ?? {
+      name: layout.name,
+      display_name: layout.name,
+      group: "表面输入",
+      order: i * 10,
+      tooltip: "",
+      hidden: false,
+      visible_if: null,
+      widget: "default",
+    };
+    if (schema.hidden && !showInactive) continue;
+    const condOk = evalVisibleIf(schema.visible_if, effectiveKeywords, renderState);
+    const active = activeParamNames.has(layout.name) && condOk;
+    if (!active && !showInactive) continue;
+    ensureSection(schema.group).items.push({
+      kind: "param",
+      order: schema.order,
+      schema,
+      layout,
+      active,
+      visible: active,
+    });
+  }
+
+  const texSchemaMap = new Map((ui?.textures ?? []).map((t) => [t.name, t]));
+  for (let i = 0; i < shader.layout.textures.length; i++) {
+    const layout = shader.layout.textures[i];
+    const schema: UiTextureSchema = texSchemaMap.get(layout.name) ?? {
+      name: layout.name,
+      display_name: layout.name,
+      group: "贴图",
+      order: i * 10,
+      tooltip: "",
+      channel_hints: [null, null, null, null],
+      bind_keyword: null,
+      hidden: false,
+      visible_if: null,
+    };
+    if (schema.hidden && !showInactive) continue;
+    const condOk = evalVisibleIf(schema.visible_if, effectiveKeywords, renderState);
+    // Textures with `@bind_keyword` remain visible when their keyword is off so users can assign
+    // a texture to automatically turn the keyword ON!
+    const active = activeTextureNames.has(layout.name) && condOk;
+    const shownByBind = Boolean(schema.bind_keyword) && condOk;
+    if (!active && !shownByBind && !showInactive) continue;
+    ensureSection(schema.group).items.push({
+      kind: "texture",
+      order: schema.order,
+      schema,
+      layout,
+      active,
+      visible: active || shownByBind,
+    });
+  }
+
+  for (const kw of ui?.keywords ?? []) {
+    ensureSection(kw.group || "功能开关").items.push({
+      kind: "keyword",
+      order: kw.order,
+      schema: kw,
+      locked: effectiveLockStaticSwitches || kw.locked_for_children,
+    });
+  }
+
+  const result = Array.from(sections.values()).filter((s) => s.items.length > 0);
+  result.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+  for (const sec of result) {
+    sec.items.sort((a, b) => a.order - b.order);
+  }
+  return result;
+}
+
+/** Slices a `vec2`/`vec3`/`vec4` `ParamValue` into numeric channels for `MIXVEC` widgets. */
+export function sliceMixVecChannels(val: ParamValue): number[] {
+  if (val.type === "vec2" || val.type === "vec3" || val.type === "vec4") {
+    return [...val.value];
+  }
+  if (val.type === "f32" || val.type === "i32" || val.type === "u32") {
+    return [val.value];
+  }
+  return [0];
+}
+
+/** Writes one component back into a `vec2`/`vec3`/`vec4` `ParamValue` without mutating the original. */
+export function updateMixVecChannel(val: ParamValue, channelIndex: number, nextScalar: number): ParamValue {
+  if (val.type === "vec2") {
+    const out: [number, number] = [...val.value];
+    if (channelIndex >= 0 && channelIndex < 2) out[channelIndex] = nextScalar;
+    return { type: "vec2", value: out };
+  }
+  if (val.type === "vec3") {
+    const out: [number, number, number] = [...val.value];
+    if (channelIndex >= 0 && channelIndex < 3) out[channelIndex] = nextScalar;
+    return { type: "vec3", value: out };
+  }
+  if (val.type === "vec4") {
+    const out: [number, number, number, number] = [...val.value];
+    if (channelIndex >= 0 && channelIndex < 4) out[channelIndex] = nextScalar;
+    return { type: "vec4", value: out };
+  }
+  return { type: "f32", value: nextScalar };
+}
+
+/**
+ * Sets or clears a texture slot on `authoring`, automatically syncing `@bind_keyword`
+ * when static switches are not locked.
+ */
+export function applyTextureBinding(
+  authoring: MaterialTomlV2,
+  slotName: string,
+  textureUid: string | null,
+  bindKeyword: string | null | undefined,
+  staticSwitchesLocked: boolean
+): MaterialTomlV2 {
+  const next = cloneAuthoring(authoring);
+  next.textures = next.textures ?? {};
+  next.textures[slotName] = textureUid;
+  if (bindKeyword && !staticSwitchesLocked) {
+    next.keywords = next.keywords ?? {};
+    next.keywords[bindKeyword] = textureUid !== null && textureUid !== "";
+  }
+  return next;
+}
+
+/** Resets a single sparse override field on a child material back to its parent's inherited value. */
+export function resetFieldToParent(
+  authoring: MaterialTomlV2,
+  category: "param" | "texture" | "keyword" | "sampler" | "render_state",
+  key: string
+): MaterialTomlV2 {
+  const next = cloneAuthoring(authoring);
+  if (category === "param" && next.params) {
+    delete next.params[key];
+  } else if (category === "texture" && next.textures) {
+    delete next.textures[key];
+  } else if (category === "keyword" && next.keywords) {
+    delete next.keywords[key];
+  } else if (category === "sampler" && next.samplers) {
+    delete next.samplers[key];
+  } else if (category === "render_state" && next.render_state) {
+    delete (next.render_state as Record<string, unknown>)[key];
+  }
+  return next;
+}
+
+/** Detects whether a child material's current value differs from its inherited parent value. */
+export function isFieldOverridden(
+  inspection: MaterialInspectionV2,
+  category: "param" | "texture" | "keyword" | "render_state",
+  key: string
+): boolean {
+  if (category === "param") return inspection.overridden_params.includes(key);
+  if (category === "texture") return inspection.overridden_textures.includes(key);
+  if (category === "keyword") return inspection.overridden_keywords.includes(key);
+  const rs = inspection.overridden_render_state as Record<string, unknown>;
+  return rs[key] !== undefined && rs[key] !== null;
+}
+
+/**
+ * Finds inactive ("ghost") texture overrides bound in `authoring.textures` that are no longer
+ * referenced by the active shader variant (or not declared in the current shader at all).
+ */
+export function detectGhostTextures(
+  authoring: MaterialTomlV2,
+  shader: ShaderEntrySchema | null | undefined,
+  effectiveKeywords: Record<string, VariantValue>,
+  renderState?: MaterialRenderState
+): GhostTextureIssue[] {
+  const { activeTextureNames } = resolveActiveReflection(shader, effectiveKeywords, renderState);
+  const issues: GhostTextureIssue[] = [];
+  for (const [slot, uid] of Object.entries(authoring.textures ?? {})) {
+    if (!uid) continue;
+    if (!activeTextureNames.has(slot)) {
+      issues.push({ slot, textureUid: uid });
+    }
+  }
+  return issues;
+}
+
+/** Detects sRGB vs Linear `.meta` mismatches against the shader's declared `@srgb`/`@linear` expectation. */
+export function detectSrgbMismatches(
+  shader: ShaderEntrySchema | null | undefined,
+  diagnostics: Record<string, TextureSlotDiagnostic>
+): SrgbMismatchIssue[] {
+  if (!shader) return [];
+  const issues: SrgbMismatchIssue[] = [];
+  for (const texLayout of shader.layout.textures) {
+    const diag = diagnostics[texLayout.name];
+    if (!diag) continue;
+    if (diag.is_srgb_meta !== texLayout.srgb) {
+      issues.push({
+        slot: texLayout.name,
+        textureUid: diag.uid,
+        packagePath: diag.package_path,
+        expectedSrgb: texLayout.srgb,
+        actualSrgb: diag.is_srgb_meta,
+        effectiveFormat: diag.effective_format,
+      });
+    }
+  }
+  return issues;
+}
+
+/** Computes effective parameter value (resolved override -> shader default -> type zero). */
+export function effectiveParamValue(
+  resolvedParams: Record<string, ParamValue>,
+  layout: MaterialParamLayout
+): ParamValue {
+  return resolvedParams[layout.name] ?? layout.default_value;
+}

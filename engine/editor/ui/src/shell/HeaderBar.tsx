@@ -9,7 +9,7 @@ import { useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import { thumbnailPipeline } from "@/core/thumbnailPipeline";
 import type { ExportBuildOptions } from "@/core/engineBridge";
-import type { ExportPlatform } from "@/core/types";
+import { DEBUG_VIEW_OPTIONS, type DebugViewMode, type ExportPlatform } from "@/core/types";
 
 export const HeaderBar: React.FC = () => {
   const {
@@ -17,6 +17,10 @@ export const HeaderBar: React.FC = () => {
     snapshot,
     storageLabel,
     isReadOnly,
+    debugViewMode,
+    shaderErrors,
+    setDebugViewMode,
+    selectAsset,
     syncFromBridge,
     resetForRescan,
   } = useEditorStore(
@@ -25,6 +29,10 @@ export const HeaderBar: React.FC = () => {
       snapshot: s.snapshot,
       storageLabel: s.storageLabel,
       isReadOnly: s.isReadOnly,
+      debugViewMode: s.debugViewMode,
+      shaderErrors: s.shaderErrors,
+      setDebugViewMode: s.setDebugViewMode,
+      selectAsset: s.selectAsset,
       syncFromBridge: s.syncFromBridge,
       resetForRescan: s.resetForRescan,
     }))
@@ -279,6 +287,40 @@ export const HeaderBar: React.FC = () => {
       <div className="header-spacer" />
 
       <div className="header-actions">
+        {Object.keys(shaderErrors).length > 0 && (() => {
+          const entries = Object.values(shaderErrors);
+          const first = entries[0];
+          return (
+            <button
+              id="shader-error-badge"
+              type="button"
+              className="btn danger xs"
+              title={`${first.diagnostic.file}:${first.diagnostic.line}:${first.diagnostic.column} — ${first.diagnostic.message}`}
+              onClick={() => {
+                selectAsset(first.uid);
+                useWorkbenchStore.setState({ focusMode: false, rightOpen: true });
+              }}
+            >
+              <Icon name="code" size="sm" />
+              Shader 错误 ({entries.length})
+            </button>
+          );
+        })()}
+        <select
+          id="viewport-debug-view"
+          aria-label="GBuffer / 材质调试视图"
+          title="切换视口 GBuffer / 材质属性调试视图"
+          value={debugViewMode}
+          onChange={(ev) => setDebugViewMode(ev.target.value as DebugViewMode)}
+          style={{ height: 24, fontSize: 11.5, maxWidth: 148 }}
+        >
+          {DEBUG_VIEW_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+        <div className="v-sep" />
         <button
           id="save-project"
           type="button"

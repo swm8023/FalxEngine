@@ -1,5 +1,5 @@
 import { textureSettings } from "./textureSettings";
-import type { EngineBridge, ExportBuildOptions } from "./engineBridge";
+import type { EngineBridge, ExportBuildOptions, SingleShaderCompileResult } from "./engineBridge";
 import {
   MockProfilerGenerator,
   type HudFrameStats,
@@ -14,15 +14,21 @@ import {
 import type {
   AssetRecord,
   CameraData,
+  DebugViewMode,
   EditorInputEvent,
   EditorStateSnapshot,
   ExportPlatform,
   LightingPath,
-  MaterialData,
+  MaterialInspectionV2,
+  MaterialTomlV2,
   ModelInspection,
+  ParamValue,
   PlayStateSnapshot,
   PlayStatus,
+  ResolvedMaterialV2,
   SceneEntity,
+  ShaderInspectionPayload,
+  ShaderLibrarySchemaSnapshot,
   StreamProgress,
   TextureInspection,
   TexturePlatform,
@@ -170,11 +176,159 @@ export class MockEngineBridge implements EngineBridge {
     { uid: "00000000-0000-4000-8000-000000000012", packagePath: "/assets/models/pavilion.turntable", kind: "AnimationClip", sourceFile: "assets/models/pavilion.glb", hasMeta: false, subName: "turntable", builtin: false, contentHash: shortHash("anim-turn") },
   ];
 
-  private materials = new Map<string, MaterialData>([
-    ["00000000-0000-4000-8000-000000000003", { uid: "00000000-0000-4000-8000-000000000003", shader: "lit", base_color: [0.55, 0.58, 0.62, 1], emissive_factor: [0, 0, 0], metallic: 0.08, roughness: 0.76, normal_scale: 1.0, occlusion_strength: 1.0, uv_transform: [1, 1, 0, 0], sheen: 0, translucency: 0, clearcoat: 0, coat_roughness: 0.22, alpha_mode: "opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: "00000000-0000-4000-8000-000000000007", normal_texture: "00000000-0000-4000-8000-000000000008", metallic_roughness_texture: "00000000-0000-4000-8000-000000000009", occlusion_texture: null, emissive_texture: null }],
-    ["00000000-0000-4000-8000-000000000004", { uid: "00000000-0000-4000-8000-000000000004", shader: "lit", base_color: [0.91, 0.72, 0.33, 1], emissive_factor: [0, 0, 0], metallic: 0.94, roughness: 0.18, normal_scale: 1.0, occlusion_strength: 1.0, uv_transform: [1, 1, 0, 0], sheen: 0, translucency: 0, clearcoat: 0, coat_roughness: 0.22, alpha_mode: "opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: null }],
-    ["00000000-0000-4000-8000-000000000005", { uid: "00000000-0000-4000-8000-000000000005", shader: "lit", base_color: [0.23, 0.26, 0.31, 1], emissive_factor: [0, 0, 0], metallic: 0.04, roughness: 0.82, normal_scale: 1.0, occlusion_strength: 1.0, uv_transform: [1, 1, 0, 0], sheen: 0, translucency: 0, clearcoat: 0, coat_roughness: 0.22, alpha_mode: "opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: null }],
-    ["00000000-0000-4000-8000-000000000006", { uid: "00000000-0000-4000-8000-000000000006", shader: "lit", base_color: [0.23, 0.51, 0.96, 1], emissive_factor: [0.22, 0.74, 0.97], metallic: 0.2, roughness: 0.26, normal_scale: 1.0, occlusion_strength: 1.0, uv_transform: [1, 1, 0, 0], sheen: 0, translucency: 0, clearcoat: 0, coat_roughness: 0.22, alpha_mode: "opaque", alpha_cutoff: 0.5, double_sided: false, base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: "00000000-0000-4000-8000-000000000010" }],
+  private debugViewMode: DebugViewMode = "lit";
+  private mockShaderSchemas: ShaderLibrarySchemaSnapshot = {
+    blob_count: 8,
+    shaders: [
+      {
+        uid: "builtin-standard-lit",
+        name: "StandardLit",
+        path: "engine/shaders/lit.wesl",
+        shading_model: "default_lit",
+        lock_static_switches: false,
+        default_render_state: { blend: "opaque", cull: "back", depth_write: true, depth_test: "less_equal", queue_offset: 0 },
+        layout: {
+          layout_hash: "mock-standard-lit-v2",
+          stride_bytes: 64,
+          params: [
+            { name: "base_color", ty: "vec4", offset: 0, size: 16, default_value: { type: "vec4", value: [1, 1, 1, 1] } },
+            { name: "emissive_factor", ty: "vec3", offset: 16, size: 12, default_value: { type: "vec3", value: [0, 0, 0] } },
+            { name: "metallic", ty: "f32", offset: 28, size: 4, default_value: { type: "f32", value: 0 } },
+            { name: "roughness", ty: "f32", offset: 32, size: 4, default_value: { type: "f32", value: 0.5 } },
+            { name: "normal_scale", ty: "f32", offset: 36, size: 4, default_value: { type: "f32", value: 1 } },
+            { name: "alpha_cutoff", ty: "f32", offset: 40, size: 4, default_value: { type: "f32", value: 0.5 } },
+          ],
+          textures: [
+            { name: "albedo_map", binding: 1, dim: "d2", srgb: true, fallback: "white", sampler: "linear_repeat" },
+            { name: "normal_map", binding: 2, dim: "d2", srgb: false, fallback: "flat_normal", sampler: "linear_repeat" },
+            { name: "mr_map", binding: 3, dim: "d2", srgb: false, fallback: "white", sampler: "linear_repeat" },
+            { name: "emissive_map", binding: 4, dim: "d2", srgb: true, fallback: "black", sampler: "linear_repeat" },
+          ],
+          samplers: [],
+        },
+        inferred_pass_keywords: {
+          forward: ["USE_ALBEDO", "USE_NORMAL", "USE_MR", "USE_EMISSIVE"],
+          gbuffer: ["USE_ALBEDO", "USE_NORMAL", "USE_MR", "USE_EMISSIVE"],
+          shadow: [],
+          pre_depth: [],
+          velocity: [],
+        },
+        default_keywords: {
+          USE_ALBEDO: false,
+          USE_NORMAL: false,
+          USE_MR: false,
+          USE_EMISSIVE: false,
+        },
+        extra_passes: [],
+        ui_schema: {
+          shader_uid: "builtin-standard-lit",
+          display_name: "StandardLit",
+          shading_model: "default_lit",
+          lock_static_switches: false,
+          default_render_state: { blend: "opaque", cull: "back", depth_write: true, depth_test: "less_equal", queue_offset: 0 },
+          groups: [
+            { name: "基础表面", order: 10 },
+            { name: "贴图输入", order: 20 },
+          ],
+          params: [
+            { name: "base_color", display_name: "基础颜色", group: "基础表面", order: 10, tooltip: "物体基础反照率颜色", hidden: false, widget: { color: { hdr: false } } },
+            { name: "metallic", display_name: "金属度", group: "基础表面", order: 20, tooltip: "", hidden: false, widget: { slider: { min: 0, max: 1 } } },
+            { name: "roughness", display_name: "粗糙度", group: "基础表面", order: 30, tooltip: "", hidden: false, widget: { slider: { min: 0.04, max: 1 } } },
+            { name: "normal_scale", display_name: "法线强度", group: "基础表面", order: 40, tooltip: "", hidden: false, widget: { slider: { min: -2, max: 2 } } },
+            { name: "emissive_factor", display_name: "自发光", group: "基础表面", order: 50, tooltip: "", hidden: false, widget: { color: { hdr: true } } },
+            { name: "alpha_cutoff", display_name: "透明裁剪阈值", group: "基础表面", order: 60, tooltip: "", hidden: false, widget: { slider: { min: 0, max: 1 } } },
+          ],
+          textures: [
+            { name: "albedo_map", display_name: "基础色贴图", group: "贴图输入", order: 10, tooltip: "", channel_hints: ["R", "G", "B", "Alpha"], bind_keyword: "USE_ALBEDO", hidden: false },
+            { name: "normal_map", display_name: "法线贴图", group: "贴图输入", order: 20, tooltip: "", channel_hints: ["Nx", "Ny", null, null], bind_keyword: "USE_NORMAL", hidden: false },
+            { name: "mr_map", display_name: "金属度/粗糙度", group: "贴图输入", order: 30, tooltip: "", channel_hints: [null, "Roughness", "Metallic", null], bind_keyword: "USE_MR", hidden: false },
+            { name: "emissive_map", display_name: "自发光贴图", group: "贴图输入", order: 40, tooltip: "", channel_hints: ["R", "G", "B", null], bind_keyword: "USE_EMISSIVE", hidden: false },
+          ],
+          keywords: [
+            { name: "USE_ALBEDO", display_name: "启用基础色贴图", group: "贴图输入", order: 11, tooltip: "", locked_for_children: false, default_value: false, allowed_values: [false, true] },
+            { name: "USE_NORMAL", display_name: "启用法线贴图", group: "贴图输入", order: 21, tooltip: "", locked_for_children: false, default_value: false, allowed_values: [false, true] },
+            { name: "USE_MR", display_name: "启用金粗贴图", group: "贴图输入", order: 31, tooltip: "", locked_for_children: false, default_value: false, allowed_values: [false, true] },
+            { name: "USE_EMISSIVE", display_name: "启用自发光贴图", group: "贴图输入", order: 41, tooltip: "", locked_for_children: false, default_value: false, allowed_values: [false, true] },
+          ],
+        },
+        variants: [],
+      },
+    ],
+  };
+
+  private materials = new Map<string, MaterialTomlV2>([
+    [
+      "00000000-0000-4000-8000-000000000003",
+      {
+        schema_version: 2,
+        uid: "00000000-0000-4000-8000-000000000003",
+        shader: "builtin-standard-lit",
+        params: {
+          base_color: { type: "vec4", value: [0.55, 0.58, 0.62, 1] },
+          emissive_factor: { type: "vec3", value: [0, 0, 0] },
+          metallic: { type: "f32", value: 0.08 },
+          roughness: { type: "f32", value: 0.76 },
+          normal_scale: { type: "f32", value: 1.0 },
+        },
+        textures: {
+          albedo_map: "00000000-0000-4000-8000-000000000007",
+          normal_map: "00000000-0000-4000-8000-000000000008",
+          mr_map: "00000000-0000-4000-8000-000000000009",
+        },
+        keywords: { USE_ALBEDO: true, USE_NORMAL: true, USE_MR: true },
+        render_state: { blend: "opaque", cull: "back", depth_write: true },
+      },
+    ],
+    [
+      "00000000-0000-4000-8000-000000000004",
+      {
+        schema_version: 2,
+        uid: "00000000-0000-4000-8000-000000000004",
+        shader: "builtin-standard-lit",
+        params: {
+          base_color: { type: "vec4", value: [0.91, 0.72, 0.33, 1] },
+          emissive_factor: { type: "vec3", value: [0, 0, 0] },
+          metallic: { type: "f32", value: 0.94 },
+          roughness: { type: "f32", value: 0.18 },
+        },
+        textures: {},
+        keywords: {},
+        render_state: { blend: "opaque", cull: "back", depth_write: true },
+      },
+    ],
+    [
+      "00000000-0000-4000-8000-000000000005",
+      {
+        schema_version: 2,
+        uid: "00000000-0000-4000-8000-000000000005",
+        shader: "builtin-standard-lit",
+        params: {
+          base_color: { type: "vec4", value: [0.23, 0.26, 0.31, 1] },
+          metallic: { type: "f32", value: 0.04 },
+          roughness: { type: "f32", value: 0.82 },
+        },
+        textures: {},
+        keywords: {},
+        render_state: { blend: "opaque", cull: "back", depth_write: true },
+      },
+    ],
+    [
+      "00000000-0000-4000-8000-000000000006",
+      {
+        schema_version: 2,
+        uid: "00000000-0000-4000-8000-000000000006",
+        shader: "builtin-standard-lit",
+        params: {
+          base_color: { type: "vec4", value: [0.23, 0.51, 0.96, 1] },
+          emissive_factor: { type: "vec3", value: [0.22, 0.74, 0.97] },
+          metallic: { type: "f32", value: 0.2 },
+          roughness: { type: "f32", value: 0.26 },
+        },
+        textures: { emissive_map: "00000000-0000-4000-8000-000000000010" },
+        keywords: { USE_EMISSIVE: true },
+        render_state: { blend: "opaque", cull: "back", depth_write: true },
+      },
+    ],
   ]);
 
   private texMetas = new Map<string, TextureMetaData>();
@@ -247,9 +401,11 @@ export class MockEngineBridge implements EngineBridge {
     if (this.previewKind === "material") {
       const m = this.materials.get(this.previewUid);
       const r = Math.min(w, h) * 0.25;
-      const col = m
-        ? `rgb(${Math.round(m.base_color[0] * 255)},${Math.round(m.base_color[1] * 255)},${Math.round(m.base_color[2] * 255)})`
-        : "#7c8798";
+      const bc = m?.params?.base_color;
+      const col =
+        bc && (bc.type === "vec4" || bc.type === "vec3")
+          ? `rgb(${Math.round(bc.value[0] * 255)},${Math.round(bc.value[1] * 255)},${Math.round(bc.value[2] * 255)})`
+          : "#7c8798";
       const grad = ctx.createRadialGradient(w * 0.44, h * 0.42, r * 0.1, w * 0.5, h * 0.5, r);
       grad.addColorStop(0, "#ffffff");
       grad.addColorStop(0.35, col);
@@ -349,6 +505,35 @@ export class MockEngineBridge implements EngineBridge {
     useConsoleStore.getState().push(`Mock 模式：导出 ${target.toUpperCase()}${suffix} 完成`, "info");
   }
   async compileProjectShaders(): Promise<boolean> { return false; }
+  async compileSingleShader(_uid: string): Promise<SingleShaderCompileResult> {
+    return { ok: true, compileMs: 12, variants: 1 };
+  }
+  getShaderSchemas(): ShaderLibrarySchemaSnapshot {
+    return structuredClone(this.mockShaderSchemas);
+  }
+  async inspectShader(uid: string): Promise<ShaderInspectionPayload> {
+    const found = this.mockShaderSchemas.shaders.find((s) => s.uid === uid) ?? this.mockShaderSchemas.shaders[0];
+    return {
+      ...structuredClone(found),
+      ok: true,
+      audit: {
+        material_stride_bytes: found.layout.stride_bytes,
+        texture_count: found.layout.textures.length,
+        sampler_count: found.layout.samplers.length,
+        total_variants: 4,
+        unique_blobs: 8,
+        raw_stages: 12,
+        dedup_ratio: 0.333,
+        passes: [],
+      },
+    };
+  }
+  setDebugViewMode(mode: DebugViewMode): void {
+    this.debugViewMode = mode;
+  }
+  getDebugViewMode(): DebugViewMode {
+    return this.debugViewMode;
+  }
 
   undo(): void {
     const prev = this.undoStack.pop();
@@ -592,10 +777,42 @@ export class MockEngineBridge implements EngineBridge {
       contentHash: shortHash(uid),
     });
     this.materials.set(uid, {
-      uid, shader: "lit", base_color: [0.78, 0.52, 0.34, 1], emissive_factor: [0, 0, 0],
-      metallic: 0.75, roughness: 0.3, normal_scale: 1, occlusion_strength: 1,
-      uv_transform: [1, 1, 0, 0], sheen: 0, translucency: 0, clearcoat: 0, coat_roughness: 0.22, alpha_mode: "opaque", alpha_cutoff: 0.5, double_sided: false,
-      base_color_texture: null, normal_texture: null, metallic_roughness_texture: null, occlusion_texture: null, emissive_texture: null,
+      schema_version: 2,
+      uid,
+      shader: "builtin-standard-lit",
+      params: {
+        base_color: { type: "vec4", value: [0.78, 0.52, 0.34, 1] },
+        metallic: { type: "f32", value: 0.75 },
+        roughness: { type: "f32", value: 0.3 },
+      },
+      textures: {},
+      keywords: {},
+      render_state: { blend: "opaque", cull: "back", depth_write: true },
+    });
+    this.dirty = true;
+    return uid;
+  }
+
+  createMaterialInstance(folder: string, name: string, parentUid: string): string {
+    const uid = `mat-${Date.now().toString(16)}`;
+    const clean = folder.replace(/^\/+|\/+$/g, "") || "assets";
+    this.assets.push({
+      uid,
+      packagePath: `/${clean}/${name}`,
+      kind: "Material",
+      sourceFile: `${clean}/${name}.material.toml`,
+      hasMeta: false,
+      subName: null,
+      builtin: false,
+      contentHash: shortHash(uid),
+    });
+    this.materials.set(uid, {
+      schema_version: 2,
+      uid,
+      parent: parentUid,
+      params: {},
+      textures: {},
+      keywords: {},
     });
     this.dirty = true;
     return uid;
@@ -637,16 +854,121 @@ export class MockEngineBridge implements EngineBridge {
     return null;
   }
 
-  getMaterial(uid: string): MaterialData {
+  getMaterial(uid: string): MaterialTomlV2 {
     const m = this.materials.get(uid);
     if (!m) throw new Error("material not found");
     return JSON.parse(JSON.stringify(m));
   }
 
-  updateMaterial(uid: string, mat: MaterialData): void {
+  inspectMaterial(uid: string): MaterialInspectionV2 {
+    const chainUids: string[] = [];
+    const docs: MaterialTomlV2[] = [];
+    let cur: string | undefined = uid;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const doc = this.materials.get(cur);
+      if (!doc) break;
+      chainUids.unshift(cur);
+      docs.unshift(doc);
+      cur = doc.parent ?? undefined;
+    }
+    const raw = this.materials.get(uid);
+    if (!raw) throw new Error("material not found");
+    const resolveDocs = (subset: MaterialTomlV2[]): ResolvedMaterialV2 => {
+      const params: Record<string, ParamValue> = {};
+      const textures: Record<string, string | null> = {};
+      const keywords: Record<string, boolean | number | string> = {};
+      let shader_uid = "builtin-standard-lit";
+      let lock_static_switches = false;
+      const rs: ResolvedMaterialV2["render_state"] = {
+        blend: "opaque",
+        cull: "back",
+        depth_write: true,
+        depth_test: "less_equal",
+        queue_offset: 0,
+      };
+      for (const d of subset) {
+        if (d.shader) shader_uid = d.shader;
+        if (d.lock_static_switches) lock_static_switches = true;
+        Object.assign(params, d.params ?? {});
+        Object.assign(textures, d.textures ?? {});
+        Object.assign(keywords, d.keywords ?? {});
+        if (d.render_state) {
+          if (d.render_state.blend != null) rs.blend = d.render_state.blend;
+          if (d.render_state.cull != null) rs.cull = d.render_state.cull;
+          if (d.render_state.depth_write != null) rs.depth_write = d.render_state.depth_write;
+          if (d.render_state.depth_test != null) rs.depth_test = d.render_state.depth_test;
+          if (d.render_state.queue_offset != null) rs.queue_offset = d.render_state.queue_offset;
+        }
+      }
+      return {
+        shader_uid,
+        parent_uid: subset.at(-1)?.parent ?? null,
+        lock_static_switches,
+        render_state: rs,
+        params,
+        textures,
+        samplers: {},
+        keywords,
+      };
+    };
+    const resolved = resolveDocs(docs);
+    const parent_resolved = docs.length > 1 ? resolveDocs(docs.slice(0, -1)) : null;
+    const asset = this.assets.find((a) => a.uid === uid);
+    const inheritance_chain = chainUids.map((id) => {
+      const a = this.assets.find((x) => x.uid === id);
+      const d = this.materials.get(id);
+      return {
+        uid: id,
+        package_path: a?.packagePath ?? id,
+        source_file: a?.sourceFile ?? "",
+        lock_static_switches: Boolean(d?.lock_static_switches),
+      };
+    });
+    return {
+      uid,
+      package_path: asset?.packagePath ?? uid,
+      source_file: asset?.sourceFile ?? "",
+      authoring: JSON.parse(JSON.stringify(raw)),
+      resolved,
+      parent_resolved,
+      inheritance_chain,
+      effective_lock_static_switches: Boolean(parent_resolved?.lock_static_switches),
+      overridden_params: Object.keys(raw.params ?? {}),
+      overridden_textures: Object.keys(raw.textures ?? {}),
+      overridden_samplers: Object.keys(raw.samplers ?? {}),
+      overridden_keywords: Object.keys(raw.keywords ?? {}),
+      overridden_render_state: raw.render_state ?? {},
+      texture_diagnostics: {},
+    };
+  }
+
+  updateMaterial(uid: string, mat: MaterialTomlV2): void {
     this.materials.set(uid, JSON.parse(JSON.stringify(mat)));
     const a = this.assets.find((x) => x.uid === uid);
     if (a) a.contentHash = shortHash(JSON.stringify(mat));
+    this.dirty = true;
+  }
+
+  async cleanGhostTextures(uid: string, activeSlots: string[]): Promise<string[]> {
+    const raw = this.materials.get(uid);
+    if (!raw?.textures) return [];
+    const active = new Set(activeSlots);
+    const removed: string[] = [];
+    for (const k of Object.keys(raw.textures)) {
+      if (!active.has(k)) {
+        delete raw.textures[k];
+        removed.push(k);
+      }
+    }
+    if (removed.length > 0) this.dirty = true;
+    return removed;
+  }
+
+  async fixTextureSrgb(uid: string, expectSrgb: boolean): Promise<void> {
+    const prev = this.texMetas.get(uid) ?? { texture_type: "color" };
+    this.texMetas.set(uid, { ...prev, texture_type: expectSrgb ? "color" : "masks" });
     this.dirty = true;
   }
 

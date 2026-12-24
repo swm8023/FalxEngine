@@ -2,10 +2,11 @@ import { confirmRemoval } from "@/core/entityReferences";
 import { ComponentInspector } from "./ComponentInspector";
 import { useMotion } from "@/core/motion";
 import { MotionInspector } from "./MotionPreview";
-import { PbrControls, defaultPbr } from "./PbrControls";
-import React, { useEffect, useRef, useState } from "react";
+import { MaterialInspector2 } from "./MaterialInspector2";
+import { ShaderInspector } from "./ShaderInspector";
+import React, { useEffect, useState } from "react";
 import { Icon } from "@/components/Icon";
-import { EmitterControls, PlaneControls, ProbeControls, ScalarInput, SurfaceControls } from "./SurfaceControls";
+import { EmitterControls, PlaneControls, ProbeControls, ScalarInput } from "./EntityLightingControls";
 import { ScrubberInput } from "@/components/ScrubberInput";
 import { useEditorStore } from "@/core/editorStore";
 import { useViewportTools } from "@/core/viewportTools";
@@ -15,7 +16,7 @@ import { thumbnailPipeline } from "@/core/thumbnailPipeline";
 import { asCustom, texturePlatforms, textureSettings, textureTypes } from "@/core/textureSettings";
 import type { TexturePlatform, TextureType } from "@/core/types";
 import { useTextureEditorStore } from "./TextureEditorView";
-import { KIND_STYLE, type CameraData, type MaterialData, type ModelInspection, type SceneEntity, type TextureMetaData } from "@/core/types";
+import { KIND_STYLE, type CameraData, type ModelInspection, type SceneEntity, type TextureMetaData } from "@/core/types";
 
 const TEXTURE_FORMATS = [
   "bc7_rgba_unorm_srgb",
@@ -64,278 +65,6 @@ const PropCard: React.FC<{
       </div>
       {!collapsed && <div className="prop-card-body">{children}</div>}
     </div>
-  );
-};
-
-const MaterialInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
-  const { bridge, snapshot, syncFromBridge } = useEditorStore();
-  const pushLog = useConsoleStore((s) => s.push);
-  const [mat, setMat] = useState<MaterialData | null>(null);
-
-  useEffect(() => {
-    if (!bridge) return;
-    try {
-      setMat(bridge.getMaterial(uid));
-    } catch (err) {
-      pushLog((err as Error).message, "error");
-    }
-  }, [bridge, uid, pushLog]);
-
-  const pendingMatRef = useRef<MaterialData | null>(null);
-  const rafRef = useRef<number>(0);
-  const syncTimerRef = useRef<number>(0);
-
-  useEffect(() => {
-    return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
-    };
-  }, [uid]);
-
-  if (!mat) return <div className="empty-state">无法加载材质数据</div>;
-
-  const emission = Math.max(1, ...mat.emissive_factor);
-  const textures = snapshot.assets.filter((a) => a.kind === "Texture");
-  const shaders = snapshot.assets.filter(
-    (a) => a.kind === "ShaderLibrary" && (!a.builtin || a.packagePath === "/engine/shaders/lit")
-  );
-  const asset = snapshot.assets.find((a) => a.uid === uid);
-
-  const builtinLit = shaders.some(s => s.uid === mat.shader && s.builtin);
-  const applyMaterial = (next: MaterialData, syncNow: boolean) => {
-    if (!bridge) return;
-    try {
-      bridge.updateMaterial(uid, next);
-      if (syncNow) {
-        if (syncTimerRef.current) {
-          window.clearTimeout(syncTimerRef.current);
-          syncTimerRef.current = 0;
-        }
-        syncFromBridge();
-      } else {
-        if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
-        syncTimerRef.current = window.setTimeout(() => {
-          syncTimerRef.current = 0;
-          syncFromBridge();
-        }, 150);
-      }
-    } catch (err) {
-      pushLog((err as Error).message, "error");
-    }
-  };
-
-  const commit = (next: MaterialData) => {
-    setMat(next);
-    if (rafRef.current) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = 0;
-    }
-    pendingMatRef.current = null;
-    applyMaterial(next, true);
-  };
-
-  const commitCoalesced = (next: MaterialData) => {
-    setMat(next);
-    pendingMatRef.current = next;
-    if (!rafRef.current) {
-      rafRef.current = requestAnimationFrame(() => {
-        rafRef.current = 0;
-        const latest = pendingMatRef.current;
-        pendingMatRef.current = null;
-        if (latest) applyMaterial(latest, false);
-      });
-    }
-  };
-
-  return (
-    <>
-      <div className="ins-hero">
-        <div className="ins-hero-icon" style={{ color: "var(--kind-material)" }}>
-          <Icon name="circle" />
-        </div>
-        <div className="ins-hero-main">
-          <strong>{asset?.packagePath.split("/").at(-1) || "材质"}</strong>
-          <span className="ins-hero-sub">{asset?.sourceFile || uid}</span>
-        </div>
-      </div>
-
-      <PropCard title="PBR 表面参数" badge="Hot-Swap">
-        <div className="field-grid">
-          <span className="field-label">Shader</span>
-          <select
-            id="mat-shader"
-            value={mat.shader}
-            onChange={(e) => commit({ ...mat, shader: e.target.value })}
-          >
-            {shaders.map((s) => (
-              <option key={s.uid} value={s.uid}>
-                {s.builtin ? "内置 Lit (engine/lit)" : s.packagePath}
-              </option>
-            ))}
-            {!shaders.some((s) => s.uid === mat.shader) && (
-              <option value={mat.shader}>{mat.shader.slice(0, 12)}…</option>
-            )}
-          </select>
-        </div>
-        <div className="field-grid">
-          <span className="field-label">光照模式</span>
-          <select id="mat-shading" value={mat.pbr?.unlit ? "unlit" : "lit"}
-            disabled={!builtinLit}
-            onChange={e => commit({ ...mat, pbr: { ...(mat.pbr ?? defaultPbr), unlit: e.target.value === "unlit" } })}>
-            <option value="lit">Lit · 物理光照</option>
-            <option value="unlit">Unlit · 无光照</option>
-          </select>
-        </div>
-        {mat.pbr?.unlit && <div className="model-note">仅使用底色、底色贴图、顶点色及透明设置。切回 Lit 可恢复其他材质层。</div>}
-        <div className="field-grid">
-          <span className="field-label">Base Color</span>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <input
-              id="mat-color"
-              type="color"
-              value={rgbToHex(mat.base_color)}
-              onChange={(e) => {
-                const [r, g, b] = hexToRgb(e.target.value);
-                commit({ ...mat, base_color: [r, g, b, mat.base_color[3]] });
-              }}
-            />
-            <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-secondary)" }}>
-              {rgbToHex(mat.base_color)}
-            </span>
-          </div>
-        </div>
-        {!mat.pbr?.unlit && <>
-        <div className="field-grid">
-          <span className="field-label">Emissive</span>
-          <input
-            id="mat-emissive"
-            type="color"
-            value={rgbToHex(mat.emissive_factor.map(c => c / emission))}
-            onChange={(e) => {
-              const [r, g, b] = hexToRgb(e.target.value);
-              commit({ ...mat, emissive_factor: [r * emission, g * emission, b * emission] });
-            }}
-          />
-        </div>
-        <div className="field-grid">
-          <span className="field-label">金属度</span>
-          <div className="range-row">
-            <input
-              id="mat-metal"
-              type="range"
-              min={0}
-              max={1}
-              step={0.02}
-              value={mat.metallic}
-              onChange={(e) => commitCoalesced({ ...mat, metallic: Number(e.target.value) })}
-            />
-            <span className="range-val">{mat.metallic.toFixed(2)}</span>
-          </div>
-        </div>
-        <div className="field-grid">
-          <span className="field-label">粗糙度</span>
-          <div className="range-row">
-            <input
-              id="mat-rough"
-              type="range"
-              min={0}
-              max={1}
-              step={0.02}
-              value={mat.roughness}
-              onChange={(e) => commitCoalesced({ ...mat, roughness: Number(e.target.value) })}
-            />
-            <span className="range-val">{mat.roughness.toFixed(2)}</span>
-          </div>
-        </div>
-        <div className="field-grid">
-          <span className="field-label">法线强度</span>
-          <div className="range-row">
-            <input
-              id="mat-norm"
-              type="range"
-              min={Math.min(-2, mat.normal_scale)}
-              max={Math.max(2, mat.normal_scale)}
-              step={0.05}
-              value={mat.normal_scale}
-              onChange={(e) => commitCoalesced({ ...mat, normal_scale: Number(e.target.value) })}
-            />
-            <span className="range-val">{mat.normal_scale.toFixed(2)}</span>
-          </div>
-        </div>
-        </>}
-        <div className="field-grid">
-          <span className="field-label">双面渲染</span>
-          <input
-            id="mat-ds"
-            type="checkbox"
-            checked={mat.double_sided}
-            onChange={(e) => commit({ ...mat, double_sided: e.target.checked })}
-          />
-        </div>
-      </PropCard>
-
-      {builtinLit &&
-        <PropCard title="材质层与贴图坐标" badge="glTF">
-          <PbrControls mat={mat} textures={textures} commit={commit} />
-        </PropCard>}
-      <PropCard title="表面与透光" badge={mat.pbr?.unlit ? "Unlit" : "Lit"}>
-        <SurfaceControls builtinLit={builtinLit} mat={mat} commit={commit} drag={commitCoalesced} />
-      </PropCard>
-
-      {!mat.pbr?.unlit && <PropCard title="表面细节" badge="Detail">
-        <label className="field-grid" title="可在贴图导入规则中将高度图转换为线性细节贴图。">
-          <span className="field-label">细节贴图</span>
-          <select id="mat-t-detail" value={mat.detail?.texture ?? ""}
-            onChange={ev => {
-              const texture = ev.currentTarget.value;
-              const current = mat.detail ?? { tiling: 4, albedo: 0.5, normal: 0.12, roughness: -0.1 };
-              commit({ ...mat, detail: texture ? { ...current, texture } : undefined });
-            }}>
-            <option value="">(无贴图)</option>
-            {textures.map(t => <option key={t.uid} value={t.uid}>{t.packagePath}</option>)}
-          </select>
-        </label>
-        {mat.detail && ([
-          ["tiling", "平铺次数", 0.001, 1024], ["albedo", "颜色对比", 0, 2],
-          ["normal", "凹凸强度", 0, 4], ["roughness", "粗糙度变化", -1, 1],
-        ] as const).map(([key, label, min, max]) => (
-          <label className="field-grid" key={key}>
-            <span className="field-label">{label}</span>
-            <ScalarInput id={"mat-detail-" + key} label={label} step={0.01}
-              min={min} max={max} value={mat.detail![key]} onCommit={v => {
-                if (mat.detail) commit({ ...mat, detail: { ...mat.detail, [key]: v } });
-              }} />
-          </label>
-        ))}
-      </PropCard>}
-      <PropCard title="贴图槽位" badge="UID Link">
-        {(
-          [
-            ["mat-t-base", "BaseColor", "base_color_texture"],
-            ["mat-t-norm", "Normal", "normal_texture"],
-            ["mat-t-mr", "Metal/Rough", "metallic_roughness_texture"],
-            ["mat-t-occ", "Occlusion", "occlusion_texture"],
-            ["mat-t-emi", "Emissive", "emissive_texture"],
-          ] as const
-        ).filter(([id]) => !mat.pbr?.unlit || id === "mat-t-base").map(([id, lbl, key]) => (
-          <div key={key} className="field-grid">
-            <span className="field-label">{lbl}</span>
-            <select
-              id={id}
-              value={mat[key] || ""}
-              onChange={(e) => commit({ ...mat, [key]: e.target.value || null })}
-            >
-              <option value="">(无贴图)</option>
-              {textures.map((t) => (
-                <option key={t.uid} value={t.uid}>
-                  {t.packagePath}
-                </option>
-              ))}
-            </select>
-          </div>
-        ))}
-      </PropCard>
-    </>
   );
 };
 
@@ -814,7 +543,7 @@ export const InspectorPanel: React.FC = () => {
               <strong>{activeTab.packagePath}</strong>
               <div className="model-note">如需编辑，请在模型的“网格、材质与贴图”中提取材质。</div>
             </PropCard>
-          ) : <MaterialInspectorSection key={activeTab.uid} uid={activeTab.uid} />
+          ) : <MaterialInspector2 key={activeTab.uid} uid={activeTab.uid} />
         ) : activeTab.kind === "model" ? (
           <ModelInspectorSection key={modelUid} uid={modelUid} />
         ) : activeTab.kind === "texture" ? (
@@ -1153,6 +882,9 @@ export const InspectorPanel: React.FC = () => {
             </PropCard>}
           </>
         ) : asset ? (
+          asset.kind === "ShaderLibrary" ? (
+            <ShaderInspector key={asset.uid} uid={asset.uid} />
+          ) : (
           <>
             {assetPreviewUrl && (
               <div className="ins-asset-preview">
@@ -1258,6 +990,7 @@ export const InspectorPanel: React.FC = () => {
               </div>
             </PropCard>
           </>
+          )
         ) : (
           <>
             <div id="empty-selection" className="empty-state">

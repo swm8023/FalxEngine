@@ -241,67 +241,306 @@ export interface EditorStateSnapshot {
   pendingDeletes: string[];
 }
 
-export interface PbrMap {
-  texture?: string | null;
-  uv: number;
-  offset: number[];
-  scale: number[];
-  rotation: number;
-  wrap: number[];
-  mag_filter: number;
-  min_filter: number;
+export type DebugViewMode =
+  | "lit"
+  | "base_color"
+  | "normal"
+  | "roughness"
+  | "metallic"
+  | "ao"
+  | "emissive"
+  | "shading_model"
+  | "velocity";
+
+export const DEBUG_VIEW_OPTIONS: ReadonlyArray<{
+  value: DebugViewMode;
+  label: string;
+}> = [
+  { value: "lit", label: "Lit · 完整光照" },
+  { value: "base_color", label: "BaseColor · 基础反照率" },
+  { value: "normal", label: "Normal · 世界法线" },
+  { value: "roughness", label: "Roughness · 粗糙度" },
+  { value: "metallic", label: "Metallic · 金属度" },
+  { value: "ao", label: "AO · 环境光遮蔽" },
+  { value: "emissive", label: "Emissive · 自发光" },
+  { value: "shading_model", label: "ShadingModel · 着色模型 ID" },
+  { value: "velocity", label: "Velocity · 运动向量" },
+];
+
+export type VariantValue = boolean | number | string;
+
+export type ParamValue =
+  | { type: "f32"; value: number }
+  | { type: "i32"; value: number }
+  | { type: "u32"; value: number }
+  | { type: "bool"; value: boolean }
+  | { type: "vec2"; value: [number, number] }
+  | { type: "vec3"; value: [number, number, number] }
+  | { type: "vec4"; value: [number, number, number, number] }
+  | { type: "mat4"; value: number[] };
+
+export type MaterialBlendMode = "opaque" | "mask" | "blend" | "additive" | "premultiply";
+export type MaterialCullMode = "none" | "front" | "back";
+export type MaterialDepthCompare = "always" | "never" | "less" | "less_equal" | "greater" | "greater_equal";
+
+export interface MaterialRenderState {
+  blend: MaterialBlendMode;
+  cull: MaterialCullMode;
+  depth_write: boolean;
+  depth_test: MaterialDepthCompare;
+  queue_offset: number;
 }
 
-export interface PbrFeatures {
-  unlit: boolean;
-  emissive_strength: number;
-  coat_normal_scale: number;
-  specular: number;
-  specular_color: number[];
-  ior: number;
-  transmission: number;
-  thickness: number;
-  attenuation_distance?: number | null;
-  attenuation_color: number[];
-  dispersion: number;
-  sheen_color: number[];
-  sheen_roughness: number;
-  iridescence: number;
-  iridescence_ior: number;
-  thickness_min_nm: number;
-  thickness_max_nm: number;
+export interface MaterialRenderStateOverrides {
+  blend?: MaterialBlendMode | null;
+  cull?: MaterialCullMode | null;
+  depth_write?: boolean | null;
+  depth_test?: MaterialDepthCompare | null;
+  queue_offset?: number | null;
+}
+
+export interface MaterialSamplerDesc {
+  wrap_u: "repeat" | "clamp_to_edge" | "mirror_repeat";
+  wrap_v: "repeat" | "clamp_to_edge" | "mirror_repeat";
+  wrap_w: "repeat" | "clamp_to_edge" | "mirror_repeat";
+  min_filter: "nearest" | "linear";
+  mag_filter: "nearest" | "linear";
+  mip_filter: "nearest" | "linear";
   anisotropy: number;
-  anisotropy_rotation: number;
-  retroreflection: number;
-  maps: Record<string, PbrMap>;
 }
 
-export interface MaterialData {
-  pbr?: PbrFeatures;
+export interface MaterialTomlV2 {
+  schema_version: number;
   uid: string;
-  shader: string;
-  base_color: [number, number, number, number];
-  emissive_factor: [number, number, number];
-  metallic: number;
-  roughness: number;
-  normal_scale: number;
-  occlusion_strength: number;
-  uv_transform: [number, number, number, number];
-  sheen: number;
-  translucency: number;
-  clearcoat: number;
-  coat_roughness: number;
-  transmission?: { amount: number; ior: number; thickness: number; attenuation_distance: number; lens_radius?: number; dispersion?: number };
-  detail?: { texture: string; tiling: number; albedo: number; normal: number; roughness: number };
-  emissive_animation?: { columns: number; rows: number; fps: number };
-  alpha_mode: "opaque" | "mask" | "blend" | "additive";
-  alpha_cutoff: number;
-  double_sided: boolean;
-  base_color_texture: string | null;
-  normal_texture: string | null;
-  metallic_roughness_texture: string | null;
-  occlusion_texture: string | null;
-  emissive_texture: string | null;
+  shader?: string | null;
+  parent?: string | null;
+  lock_static_switches?: boolean;
+  render_state?: MaterialRenderStateOverrides;
+  params?: Record<string, ParamValue>;
+  textures?: Record<string, string | null>;
+  samplers?: Record<string, MaterialSamplerDesc>;
+  keywords?: Record<string, VariantValue>;
+}
+
+export interface ResolvedMaterialV2 {
+  shader_uid: string;
+  parent_uid?: string | null;
+  lock_static_switches: boolean;
+  render_state: MaterialRenderState;
+  keywords: Record<string, VariantValue>;
+  params: Record<string, ParamValue>;
+  textures: Record<string, string | null>;
+  samplers: Record<string, MaterialSamplerDesc>;
+}
+
+export interface MaterialChainNode {
+  uid: string;
+  package_path: string;
+  source_file: string;
+  lock_static_switches: boolean;
+}
+
+export interface TextureSlotDiagnostic {
+  uid: string;
+  package_path: string;
+  source_file: string;
+  texture_type: TextureType;
+  is_srgb_meta: boolean;
+  effective_format: string;
+}
+
+export interface MaterialInspectionV2 {
+  uid: string;
+  package_path: string;
+  source_file: string;
+  authoring: MaterialTomlV2;
+  resolved: ResolvedMaterialV2;
+  parent_resolved: ResolvedMaterialV2 | null;
+  inheritance_chain: MaterialChainNode[];
+  effective_lock_static_switches: boolean;
+  overridden_params: string[];
+  overridden_textures: string[];
+  overridden_samplers: string[];
+  overridden_keywords: string[];
+  overridden_render_state: MaterialRenderStateOverrides;
+  texture_diagnostics: Record<string, TextureSlotDiagnostic>;
+}
+
+export interface MixVecChannel {
+  label: string;
+  min?: number | null;
+  max?: number | null;
+}
+
+export type UiWidgetKind =
+  | "default"
+  | "channel_mask"
+  | { slider: { min: number; max: number } }
+  | { color: { hdr: boolean } }
+  | { enum: { labels: string[] } }
+  | { mix_vec: { channels: MixVecChannel[] } };
+
+export interface UiGroupMeta {
+  name: string;
+  order: number;
+}
+
+export interface UiParamSchema {
+  name: string;
+  display_name: string;
+  group: string;
+  order: number;
+  tooltip: string;
+  hidden: boolean;
+  visible_if?: string | null;
+  widget: UiWidgetKind;
+}
+
+export interface UiTextureSchema {
+  name: string;
+  display_name: string;
+  group: string;
+  order: number;
+  tooltip: string;
+  channel_hints: [string | null, string | null, string | null, string | null];
+  bind_keyword?: string | null;
+  hidden: boolean;
+  visible_if?: string | null;
+}
+
+export interface UiKeywordSchema {
+  name: string;
+  display_name: string;
+  group: string;
+  order: number;
+  tooltip: string;
+  locked_for_children: boolean;
+  default_value: VariantValue;
+  allowed_values: VariantValue[];
+}
+
+export interface ShaderUiSchema {
+  shader_uid: string;
+  display_name: string;
+  shading_model: string;
+  lock_static_switches: boolean;
+  default_render_state: MaterialRenderState;
+  groups: UiGroupMeta[];
+  params: UiParamSchema[];
+  textures: UiTextureSchema[];
+  keywords: UiKeywordSchema[];
+}
+
+export interface MaterialParamLayout {
+  name: string;
+  ty: "f32" | "i32" | "u32" | "bool" | "vec2" | "vec3" | "vec4" | "mat4";
+  offset: number;
+  size: number;
+  default_value: ParamValue;
+}
+
+export interface MaterialTextureLayout {
+  name: string;
+  binding: number;
+  dim: "d2" | "cube" | "d2_array" | "d3";
+  srgb: boolean;
+  fallback: "white" | "black" | "flat_normal" | "orm" | "error_magenta";
+  sampler: string;
+}
+
+export interface MaterialSamplerLayout {
+  name: string;
+  binding: number;
+  default_desc: MaterialSamplerDesc;
+}
+
+export interface MaterialLayout {
+  layout_hash: string | number[];
+  stride_bytes: number;
+  params: MaterialParamLayout[];
+  textures: MaterialTextureLayout[];
+  samplers: MaterialSamplerLayout[];
+}
+
+export interface ShaderCapabilities {
+  shading_model: string;
+  supports_deferred: boolean;
+  has_wpo: boolean;
+  has_alpha_clip: boolean;
+  has_pdo: boolean;
+  needs_prev_frame: boolean;
+  is_transparent: boolean;
+  can_fallback_default_shadow_depth: boolean;
+  can_fallback_default_velocity: boolean;
+  active_params: number[];
+  active_textures: number[];
+}
+
+export interface ShaderVariantSummary {
+  pass: string;
+  role: string;
+  variant_key_hash: string;
+  values: Record<string, VariantValue>;
+  capabilities: ShaderCapabilities;
+  default_render_state: MaterialRenderState;
+}
+
+export interface ShaderEntrySchema {
+  uid: string;
+  path: string;
+  name: string;
+  shading_model: string;
+  lock_static_switches: boolean;
+  default_render_state: MaterialRenderState;
+  layout: MaterialLayout;
+  inferred_pass_keywords: Record<string, string[]>;
+  default_keywords: Record<string, VariantValue>;
+  extra_passes: Array<{ name: string; role: string; render_state: MaterialRenderState }>;
+  ui_schema?: ShaderUiSchema | null;
+  variants: ShaderVariantSummary[];
+}
+
+export interface ShaderLibrarySchemaSnapshot {
+  blob_count: number;
+  shaders: ShaderEntrySchema[];
+}
+
+export interface ShaderCompileDiagnostic {
+  file: string;
+  line: number;
+  column: number;
+  message: string;
+}
+
+export interface ShaderCompileError {
+  uid: string;
+  path: string;
+  fallback: string;
+  diagnostic: ShaderCompileDiagnostic;
+  timestamp: number;
+}
+
+export interface ShaderAuditPassSummary {
+  pass: string;
+  role: string;
+  inferred_keywords: string[];
+  variant_count: number;
+  fallback_default_variants: number;
+  custom_wpo_or_clip_variants: number;
+}
+
+export interface ShaderInspectionPayload extends ShaderEntrySchema {
+  ok: true;
+  audit: {
+    material_stride_bytes: number;
+    texture_count: number;
+    sampler_count: number;
+    total_variants: number;
+    raw_stages: number;
+    unique_blobs: number;
+    dedup_ratio: number;
+    passes: ShaderAuditPassSummary[];
+  };
 }
 
 export interface TextureMetaPlatform {
