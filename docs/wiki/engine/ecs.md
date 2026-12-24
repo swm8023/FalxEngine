@@ -303,7 +303,9 @@ fn run_example() {
 
 [Schedule](../../../engine/runtime/ecs/bevy_ecs/schedule/schedule.rs#L441) 支持组合系统、排序和延迟命令。Falx 在 [World::update](../../../engine/runtime/scene/scene.rs) 留出调用点。仓库主路径里，输入、UI、实体行为、动画、层级传播和提取都由 Rust 函数显式调用。要改帧顺序，优先读这两个入口。
 
-[默认执行器](../../../engine/runtime/ecs/bevy_ecs/schedule/executor/mod.rs#L58)在未开启 `multi_threaded` 时使用单线程。这个结论只针对 ECS 调度器。资源流送、渲染任务和图形后端有各自的并发机制。这里也没有开启 Bevy 的反射或通用序列化能力，场景能保存哪些字段由 Falx 的资源格式决定。
+[默认执行器](../../../engine/runtime/ecs/bevy_ecs/schedule/executor/mod.rs#L58)在原生端默认开启 `multi_threaded`。两个系统可以同时读取位置。若其中一个会写入同一批位置，调度器会错开它们。业务上必须先移动再检查碰撞时，用 `.chain()` 或 `.after(...)` 明确先后。互不冲突且没有依赖的系统可能以任意顺序完成。
+
+普通 `iter()` 仍然顺序遍历。需要在一个系统内拆分大量独立计算时可用 `par_iter()` 或 `par_iter_mut()`，共享[计算池](../../../engine/runtime/foundation/tasks/usages.rs)会在首次使用时创建。不要在并行回调里依赖实体处理顺序。Web 和关闭 `multi_threaded` 的原生 ECS 使用单线程调度。原生资源读取和图形管线编译有独立的工作线程，关闭 ECS 并行后这两类工作仍可在后台运行。场景序列化范围仍由 Falx 的资源格式决定。
 
 ### 用 ECS Monitor 看存储和耗时
 
@@ -314,7 +316,7 @@ fn run_example() {
 - **Archetype** 显示精确组件组合。`S` 代表 SparseSet。点表号可跳到 **Table**，点关联原型数量可反查。**组件** 页按类型合计实体数，支持按名称或 `#组件编号` 查找。总实体数包含资源实体、UI 和引擎内部实体，通常大于层级树中的对象数。
 - **Table** 是可扩容的列式存储。当前实现没有固定尺寸的 Chunk。总容量按表累加槽位，共用表只算一次。顶部 Table 和 Archetype 显示非空数与总数。勾选 **含空项** 并按空槽最多排序，可找到实体已经迁走、仍保留容量的表。列宽之和只统计密集组件每行的内联字节，不包含堆分配、实体 ID 和变更标记。
 
-[监视器](../../../engine/editor/ui/src/panels/EcsMonitorPanel.tsx)约每 250 ms 读取一次[运行时快照](../../../engine/runtime/ecs/monitor.rs)。选中历史帧只回看耗时，存储页保留冻结时最近的快照。冻结、切走或收起面板会停止计时，继续后重新积累样本。逐系统耗时由[单线程执行器](../../../engine/runtime/ecs/bevy_ecs/schedule/executor/single_threaded.rs)记录，未提供计时的其他执行器显示空值。编辑器默认的 `profiler` 功能启用运行时 `ecs-monitor`，普通播放器构建不带此功能。
+[监视器](../../../engine/editor/ui/src/panels/EcsMonitorPanel.tsx)约每 250 ms 读取一次[运行时快照](../../../engine/runtime/ecs/monitor.rs)。选中历史帧只回看耗时，存储页保留冻结时最近的快照。冻结、切走或收起面板会停止计时，继续后重新积累样本。[单线程执行器](../../../engine/runtime/ecs/bevy_ecs/schedule/executor/single_threaded.rs)和[多线程执行器](../../../engine/runtime/ecs/bevy_ecs/schedule/executor/multi_threaded.rs)都按调度表中的位置记录耗时。跳过的系统留空。并行系统的执行区间可能重叠，不能把各系统耗时相加当作整帧耗时。编辑器默认的 `profiler` 功能启用运行时 `ecs-monitor`，普通播放器构建不带此功能。
 
 ## 9. 编辑、试玩、切图与排错
 

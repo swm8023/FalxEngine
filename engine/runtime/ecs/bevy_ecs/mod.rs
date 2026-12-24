@@ -1,5 +1,5 @@
 #![allow(warnings, clippy::all)]
-#![doc = include_str!("README.md")]
+//! Entity storage, queries, systems and scheduling for the runtime.
 #![cfg_attr(
     any(docsrs, docsrs_dep),
     expect(

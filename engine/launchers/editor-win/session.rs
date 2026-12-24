@@ -107,13 +107,7 @@ pub fn start(hwnd: isize, project: Project, channel: Channel) -> Session {
     let thread = thread::spawn(move || {
         falx_runtime::profile_thread!("Editor");
         use std::time::Instant;
-        let mut stream = match Streaming::start(project.clone(), channel.clone()) {
-            Ok(s) => s,
-            Err(e) => {
-                channel.send(Event::Device(Err(e)));
-                return;
-            }
-        };
+        let mut stream = Streaming::new(project.clone(), channel.clone());
         let adapter = device(hwnd, &project.target);
         let ok = adapter.is_ok();
         channel.send(Event::Device(adapter));
@@ -125,10 +119,8 @@ pub fn start(hwnd: isize, project: Project, channel: Channel) -> Session {
         let mut next = Instant::now();
         let mut failure = None;
         loop {
-            if failure.is_none()
-                && let Err(e) = stream.pump()
-            {
-                failure = Some(e);
+            if failure.is_none() {
+                stream.pump();
             }
             let drawing = stream.opened && size.0 > 0 && size.1 > 0 && failure.is_none();
             if drawing && Instant::now() >= next {

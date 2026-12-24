@@ -89,7 +89,7 @@ impl Writer {
         self.u32(v.to_bits());
     }
     pub fn string(&mut self, v: &str) {
-        self.u32(v.len() as u32);
+        self.u32(u32::try_from(v.len()).expect("string exceeds the binary format limit"));
         self.bytes(v.as_bytes());
     }
 }

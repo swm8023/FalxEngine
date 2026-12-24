@@ -3,16 +3,11 @@ pub mod binary;
 #[allow(unexpected_cfgs)]
 pub mod collections;
 pub mod hash;
-#[path = "bevy_tasks/mod.rs"]
 pub mod tasks;
-#[path = "bevy_utils/mod.rs"]
 pub mod utils;
-#[path = "bevy_ptr/mod.rs"]
 pub mod ptr;
 pub mod log;
 pub mod math;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod worker_pool;
 
 pub use math::{CameraPose, Transform};
 
@@ -48,54 +43,6 @@ id!(WorldId);
 id!(ViewId);
 id!(TargetId);
 id!(PipelineId);
-
-pub type Vec3 = [f32; 3];
-pub fn add(a: Vec3, b: Vec3) -> Vec3 {
-    (math::Vec3::from_array(a) + math::Vec3::from_array(b)).to_array()
-}
-pub fn sub(a: Vec3, b: Vec3) -> Vec3 {
-    (math::Vec3::from_array(a) - math::Vec3::from_array(b)).to_array()
-}
-pub fn dot(a: Vec3, b: Vec3) -> f32 {
-    math::Vec3::from_array(a).dot(math::Vec3::from_array(b))
-}
-pub fn cross(a: Vec3, b: Vec3) -> Vec3 {
-    math::Vec3::from_array(a)
-        .cross(math::Vec3::from_array(b))
-        .to_array()
-}
-pub fn normalize(v: Vec3) -> Vec3 {
-    math::normalize(math::Vec3::from_array(v)).to_array()
-}
-#[derive(Debug, Clone)]
-pub struct LogEntry {
-    pub level: &'static str,
-    pub message: String,
-}
-pub struct Logger {
-    entries: std::collections::VecDeque<LogEntry>,
-    capacity: usize,
-}
-impl Logger {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            entries: Default::default(),
-            capacity: capacity.max(1),
-        }
-    }
-    pub fn write(&mut self, level: &'static str, message: impl Into<String>) {
-        if self.entries.len() == self.capacity {
-            self.entries.pop_front();
-        }
-        self.entries.push_back(LogEntry {
-            level,
-            message: message.into(),
-        });
-    }
-    pub fn entries(&self) -> impl Iterator<Item = &LogEntry> {
-        self.entries.iter()
-    }
-}
 
 #[cfg(test)]
 mod tests {

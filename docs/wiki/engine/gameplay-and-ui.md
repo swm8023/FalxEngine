@@ -6,7 +6,7 @@
 
 ## ECS 底座与归档策略
 
-- [Bevy ECS 0.20.1](../../../engine/runtime/ecs/bevy_ecs/mod.rs) 和共用的基础模块编入同一个 `falx-runtime` 库。组件派生宏在编译时单独构建。[过程宏清单](../../../engine/macros/bevy_ecs_macros/Cargo.toml)、[派生逻辑清单](../../../engine/macros/bevy_ecs_macro_logic/Cargo.toml)和[宏工具清单](../../../engine/macros/bevy_macro_utils/Cargo.toml)都指向 `engine/runtime/ecs` 中的源码。ECS 调度保持单线程。
+- [Bevy ECS 0.20.1](../../../engine/runtime/ecs/bevy_ecs/mod.rs) 和共用的基础模块编入同一个 `falx-runtime` 库。组件派生宏在编译时单独构建。[过程宏清单](../../../engine/macros/bevy_ecs_macros/Cargo.toml)、[派生逻辑清单](../../../engine/macros/bevy_ecs_macro_logic/Cargo.toml)和[宏工具清单](../../../engine/macros/bevy_macro_utils/Cargo.toml)都指向 `engine/runtime/ecs` 中的源码。原生端默认启用 ECS 并行调度，Web 保持单线程。系统之间有先后要求时要[声明依赖](ecs.md)。
 - [场景 World](../../../engine/runtime/scene/scene.rs) 通过 `falx_runtime::ecs::EcsWorld` 持有全部场景实体、`ChildOf`/`Children` 关系与系统资源，向 `RenderScene` 输出 `Transform` 和 `RenderState` 两类增量。资产热更新使用间接句柄 `AssetHandle<T>`。
 - [场景 World](../../../engine/runtime/scene/scene.rs) 里的 `Entity` 只在所属世界中使用。Rust 代码若要跨回调或换图保留引用，在来源世界调用 `entity_handle`，使用时通过 `resolve_entity` 核对实例和实体是否仍有效。
 

@@ -34,9 +34,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
 
     /// Runs `func` on each query result in parallel.
     ///
-    /// # Panics
-    /// If the [`ComputeTaskPool`] is not initialized. If using this from a query that is being
-    /// initialized and run from the ECS scheduler, this should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
@@ -69,9 +67,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryParIter<'w, 's, D, F> {
     /// }
     /// ```
     ///
-    /// # Panics
-    /// If the [`ComputeTaskPool`] is not initialized. If using this from a query that is being
-    /// initialized and run from the ECS scheduler, this should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
@@ -214,10 +210,7 @@ where
 
     /// Runs `func` on each contiguous chunk of query results in parallel.
     ///
-    /// # Panics
-    /// If the [`ComputeTaskPool`] is not initialized. If using this from a
-    /// query that is being initialized and run from the ECS scheduler, this
-    /// should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
@@ -253,10 +246,7 @@ where
     /// }
     /// ```
     ///
-    /// # Panics
-    /// If the [`ComputeTaskPool`] is not initialized. If using this from a
-    /// query that is being initialized and run from the ECS scheduler, this
-    /// should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     pub fn for_each_init<T>(
@@ -368,9 +358,7 @@ impl<'w, 's, D: ReadOnlyQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
 
     /// Runs `func` on each query result in parallel.
     ///
-    /// # Panics
-    /// If the [`ComputeTaskPool`] is not initialized. If using this from a query that is being
-    /// initialized and run from the ECS scheduler, this should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
@@ -429,9 +417,7 @@ impl<'w, 's, D: ReadOnlyQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
     /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
     /// ```
     ///
-    /// # Panics
-    /// If the [`ComputeTaskPool`] is not initialized. If using this from a query that is being
-    /// initialized and run from the ECS scheduler, this should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
@@ -534,9 +520,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
 
     /// Runs `func` on each query result in parallel.
     ///
-    /// # Panics
-    /// If the [`ComputeTaskPool`] is not initialized. If using this from a query that is being
-    /// initialized and run from the ECS scheduler, this should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
@@ -595,9 +579,7 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter, E: EntityEquivalent + Sync>
     /// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(system);
     /// ```
     ///
-    /// # Panics
-    /// If the [`ComputeTaskPool`] is not initialized. If using this from a query that is being
-    /// initialized and run from the ECS scheduler, this should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]

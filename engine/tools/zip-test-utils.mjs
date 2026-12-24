@@ -45,6 +45,7 @@ export function validateExport(bytes, target, cloud = false) {
     expected.delete("shaders.fshader");
   }
   assert.ok(expected.size, "unknown export target");
+  expected.add("THIRD-PARTY-NOTICES.txt");
   assert.ok(bytes.length >= 22, "ZIP footer missing");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const end = bytes.length - 22;
@@ -96,6 +97,7 @@ export function validateExport(bytes, target, cloud = false) {
   }
   assert.equal(position, end, "ZIP central directory size");
   for (const name of expected) assert.ok(entries.has(name), "missing ZIP path: " + name);
+  assert.match(new TextDecoder().decode(entries.get("THIRD-PARTY-NOTICES.txt")), /Permission is hereby granted/);
   if (cloud) {
     assert.ok(![...entries.keys()].some(name => /\.fpak$/.test(name)));
     const ticket = JSON.parse(new TextDecoder().decode(entries.get("boot.json")));

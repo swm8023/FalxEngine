@@ -11,10 +11,7 @@ use core::{
 
 pub use foldhash::fast::{FixedState, FoldHasher as DefaultHasher, RandomState};
 
-/// For when you want a deterministic hasher.
-///
-/// Seed was randomly generated with a fair dice roll. Guaranteed to be random:
-/// <https://github.com/bevyengine/bevy/pull/1268/files#r560918426>
+/// Use the same seed across all instances of the deterministic hasher.
 const FIXED_HASHER: FixedState =
     FixedState::with_seed(0b1001010111101110000001001100010000000011001001101011001001111000);
 

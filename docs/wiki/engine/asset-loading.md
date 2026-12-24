@@ -153,7 +153,7 @@ flowchart LR
     end
 
     subgraph NativeAndroid["模式 3：Windows DX12/Vulkan & Android"]
-        AssetIO["AssetIO 线程池 (MultiMountLoader + ruzstd)"]
+        AssetIO["IoTaskPool (MultiMountLoader + ruzstd)"]
         Pak --> AssetIO
     end
 
@@ -225,7 +225,8 @@ sequenceDiagram
 
 - [Windows DX12 和 PC Vulkan](../../../engine/launchers/native/native_launcher.rs) 按 `paks.json` 顺序挂载，缺失时按文件名排序扫描同目录 `*.fpak`。每个包只打开一次，通过 [FileSlice](../../../engine/runtime/filesystem/filesystem.rs) 复用只读句柄。同一文件的定位和读取共享游标锁，读取完成后立即释放。各条目的 SHA-256 校验、解压和解码可并行执行。
 - [Android ARM64 Vulkan](../../../engine/launchers/android/android_launcher.rs) 通过 NDK AssetManager 取得 APK 中未压缩包的文件描述符、偏移和长度。`FileSlice` 限定可读范围，工作线程使用 `read_exact_at` 读取条目。只有无法取得文件描述符时才回退到整包读入 `MemoryFileSystem`。
-- 两端同步解码入口场景，其余依赖通过 6 个后台工作线程和容量为 32 的通道交给 Game 线程。Game 线程每帧最多合入 8 项。
+- 两端等待入口场景就绪。[原生资源流送](../../../engine/runtime/fileloader/native_stream.rs)对本地包直接读取入口，云端入口交给 `IoTaskPool`。后续依赖由[流送策略](../../../engine/runtime/fileloader/streamer.rs)控制，每个会话默认最多 6 项同时在读。共享 I/O 池默认有 8 个工作线程。每个会话单独接收读取结果并保留请求代数，关闭后迟到的结果不会进入下个会话。Game 线程通过容量为 32 的通道接收结果，每帧最多合入 8 项。
+- [Windows 编辑器](../../../engine/launchers/editor-win/streaming.rs)用同一套 I/O API 读取项目、资源和着色器库。会话线程只取已经完成的任务，每轮处理结果的预算为 4 ms。
 
 ## 核心性能优化点与实测数据
 

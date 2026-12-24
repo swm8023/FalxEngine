@@ -8,11 +8,11 @@ use core::ops::Deref;
 use disqualified::ShortName;
 
 #[cfg(not(feature = "ecs-monitor"))]
-const FEATURE_DISABLED: &str = "<Enable the debug feature to see the name>";
+const FEATURE_DISABLED: &str = "<Enable the ecs-monitor feature to see the name>";
 
 /// Wrapper to help debugging ECS issues. This is used to display the names of systems, components, ...
 ///
-/// * If the `debug` feature is enabled, the actual name will be used
+/// * If the `ecs-monitor` feature is enabled, the actual name will be used
 /// * If it is disabled, a string mentioning the disabled feature will be used
 #[derive(Clone, PartialEq, Eq)]
 pub struct DebugName {
@@ -39,12 +39,12 @@ cfg::alloc! {
 impl DebugName {
     /// Create a new `DebugName` from a `&str`
     ///
-    /// The value will be ignored if the `debug` feature is not enabled
+    /// The value will be ignored if the `ecs-monitor` feature is not enabled
     #[cfg_attr(
         not(feature = "ecs-monitor"),
         expect(
             unused_variables,
-            reason = "The value will be ignored if the `debug` feature is not enabled"
+            reason = "The value will be ignored if the `ecs-monitor` feature is not enabled"
         )
     )]
     pub const fn borrowed(value: &'static str) -> Self {
@@ -57,12 +57,12 @@ impl DebugName {
     cfg::alloc! {
         /// Create a new `DebugName` from a `String`
         ///
-        /// The value will be ignored if the `debug` feature is not enabled
+        /// The value will be ignored if the `ecs-monitor` feature is not enabled
         #[cfg_attr(
             not(feature = "ecs-monitor"),
             expect(
                 unused_variables,
-                reason = "The value will be ignored if the `debug` feature is not enabled"
+                reason = "The value will be ignored if the `ecs-monitor` feature is not enabled"
             )
         )]
         pub fn owned(value: String) -> Self {
@@ -75,7 +75,7 @@ impl DebugName {
 
     /// Create a new `DebugName` from a type by using its [`core::any::type_name`]
     ///
-    /// The value will be ignored if the `debug` feature is not enabled
+    /// The value will be ignored if the `ecs-monitor` feature is not enabled
     pub fn type_name<T>() -> Self {
         DebugName {
             #[cfg(feature = "ecs-monitor")]
@@ -88,7 +88,7 @@ impl DebugName {
     /// This is the same as `type_name::<T>()`, but can be used where the type of a
     /// variable is not easily available.
     ///
-    /// The value will be ignored if the `debug` feature is not enabled
+    /// The value will be ignored if the `ecs-monitor` feature is not enabled
     pub fn type_name_of_val<T>(_val: &T) -> Self {
         DebugName {
             #[cfg(feature = "ecs-monitor")]
@@ -98,7 +98,7 @@ impl DebugName {
 
     /// Get the [`ShortName`] corresponding to this debug name
     ///
-    /// The value will be a static string if the `debug` feature is not enabled
+    /// The value will be a static string if the `ecs-monitor` feature is not enabled
     pub fn shortname(&self) -> ShortName<'_> {
         #[cfg(feature = "ecs-monitor")]
         return ShortName(self.name.as_ref());
@@ -108,7 +108,7 @@ impl DebugName {
 
     /// Return the string hold by this `DebugName`
     ///
-    /// This is intended for debugging purpose, and only available if the `debug` feature is enabled
+    /// This is intended for debugging purpose, and only available if the `ecs-monitor` feature is enabled
     #[cfg(feature = "ecs-monitor")]
     pub fn as_string(&self) -> String {
         self.name.clone().into_owned()
@@ -132,7 +132,7 @@ cfg::alloc! {
             not(feature = "ecs-monitor"),
             expect(
                 unused_variables,
-                reason = "The value will be ignored if the `debug` feature is not enabled"
+                reason = "The value will be ignored if the `ecs-monitor` feature is not enabled"
             )
         )]
         fn from(value: Cow<'static, str>) -> Self {
@@ -154,7 +154,7 @@ cfg::alloc! {
             not(feature = "ecs-monitor"),
             expect(
                 unused_variables,
-                reason = "The value will be ignored if the `debug` feature is not enabled"
+                reason = "The value will be ignored if the `ecs-monitor` feature is not enabled"
             )
         )]
         fn from(value: DebugName) -> Self {

@@ -1,12 +1,10 @@
+//! Type-erased shared, mutable and owning pointers.
+//!
+//! Before converting to a reference, ensure the address is non-null, aligned,
+//! and in bounds for a live, initialized value of the correct type. Uphold
+//! the borrow lifetime and Rust's aliasing rules, including for zero-sized types.
 #![allow(warnings, clippy::all)]
-#![doc = include_str!("README.md")]
-#![no_std]
-#![cfg_attr(docsrs, feature(doc_cfg))]
 #![expect(unsafe_code, reason = "Raw pointers are inherently unsafe.")]
-#![doc(
-    html_logo_url = "https://bevy.org/assets/icon.png",
-    html_favicon_url = "https://bevy.org/assets/icon.png"
-)]
 
 pub use crate::{deconstruct_moving_ptr, get_pattern, move_as_ptr};
 use core::{
@@ -206,7 +204,7 @@ impl<T: ?Sized> ConstNonNull<T> {
     /// ```rust,no_run
     /// use falx_runtime::foundation::ptr::ConstNonNull;
     ///
-    /// // NEVER DO THAT!!! This is undefined behavior. ⚠️
+    /// // NEVER DO THAT!!! This is undefined behavior. 鈿狅笍
     /// let ptr = unsafe { ConstNonNull::<u32>::new_unchecked(core::ptr::null()) };
     /// ```
     pub const unsafe fn new_unchecked(ptr: *const T) -> Self {

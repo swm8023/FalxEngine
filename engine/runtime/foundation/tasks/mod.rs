@@ -1,25 +1,19 @@
+//! Task pools and scoped parallel work. Native workers also serve blocking I/O.
 #![allow(warnings, clippy::all)]
-#![doc = include_str!("README.md")]
-#![cfg_attr(docsrs, feature(doc_cfg))]
-#![doc(
-    html_logo_url = "https://bevy.org/assets/icon.png",
-    html_favicon_url = "https://bevy.org/assets/icon.png"
-)]
-#![no_std]
 
-/// Configuration information for this crate.
+/// Configuration information for this module.
 pub mod cfg {
     pub(crate) use crate::platform::base::cfg::*;
 
     pub use crate::platform::base::cfg::{alloc, std, web};
 
     define_alias! {
-        #[cfg(feature = "async_executor")] => {
+        #[cfg(not(target_arch = "wasm32"))] => {
             /// Indicates `async_executor` is used as the future execution backend.
             async_executor
         }
 
-        #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))] => {
+        #[cfg(not(target_arch = "wasm32"))] => {
             /// Indicates multithreading support.
             multi_threaded
         }

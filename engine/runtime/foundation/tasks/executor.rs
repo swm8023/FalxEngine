@@ -1,12 +1,4 @@
-//! Provides a fundamental executor primitive appropriate for the target platform
-//! and feature set selected.
-//! By default, the `async_executor` feature will be enabled, which will rely on
-//! [`async-executor`] for the underlying implementation. This requires `std`,
-//! so is not suitable for `no_std` contexts. Instead, you must use `edge_executor`,
-//! which relies on the alternate [`edge-executor`] backend.
-//!
-//! [`async-executor`]: https://crates.io/crates/async-executor
-//! [`edge-executor`]: https://crates.io/crates/edge-executor
+//! Native workers use `async-executor`. Web uses the local edge executor.
 
 use core::{
     fmt,

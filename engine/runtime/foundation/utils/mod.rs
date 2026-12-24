@@ -1,16 +1,7 @@
+//! Shared utilities for IDs, type names and per-thread storage.
 #![allow(warnings, clippy::all)]
-#![cfg_attr(docsrs, feature(doc_cfg))]
-#![doc(
-    html_logo_url = "https://bevy.org/assets/icon.png",
-    html_favicon_url = "https://bevy.org/assets/icon.png"
-)]
-#![no_std]
 
-//! General utilities for first-party [Bevy] engine crates.
-//!
-//! [Bevy]: https://bevy.org/
-
-/// Configuration information for this crate.
+/// Configuration information for this module.
 pub mod cfg {
     pub(crate) use crate::platform::base::cfg::*;
 

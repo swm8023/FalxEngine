@@ -384,6 +384,7 @@ fn assemble_apk(
         apk.start_file(format!("assets/{pak_name}"), stored)?;
         apk.write_all(pak_bytes)?;
     }
+    crate::export::add_notices(&mut apk, "assets/")?;
     apk.finish()?;
     Ok(())
 }

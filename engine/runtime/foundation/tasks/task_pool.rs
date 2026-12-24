@@ -123,7 +123,7 @@ impl TaskPoolBuilder {
 
 /// A thread pool for executing tasks.
 ///
-/// While futures usually need to be polled to be executed, Bevy tasks are being
+/// While futures usually need to be polled to be executed, spawned tasks are
 /// automatically driven by the pool on threads owned by the pool. The [`Task`]
 /// future only needs to be polled in order to receive the result. (For that
 /// purpose, it is often stored in a component or resource, see the
@@ -143,7 +143,7 @@ pub struct TaskPool {
 
 impl TaskPool {
     thread_local! {
-        static LOCAL_EXECUTOR: crate::foundation::tasks::executor::LocalExecutor<'static> = const { crate::foundation::tasks::executor::LocalExecutor::new() };
+        pub(super) static LOCAL_EXECUTOR: crate::foundation::tasks::executor::LocalExecutor<'static> = const { crate::foundation::tasks::executor::LocalExecutor::new() };
         static THREAD_EXECUTOR: Arc<ThreadExecutor<'static>> = Arc::new(ThreadExecutor::new());
     }
 
@@ -162,16 +162,9 @@ impl TaskPool {
 
         let executor = Arc::new(crate::foundation::tasks::executor::Executor::new());
 
-        let num_requested_threads = builder
+        let num_threads = builder
             .num_threads
             .unwrap_or_else(crate::foundation::tasks::available_parallelism);
-
-        // In tests, we want there to be at least two threads so that we're
-        // actually testing multithreaded behavior.
-        #[cfg(all(test, feature = "upstream_tests", feature = "multi_threaded"))]
-        let num_threads = num_requested_threads.max(2);
-        #[cfg(not(all(test, feature = "multi_threaded")))]
-        let num_threads = num_requested_threads;
 
         let threads = (0..num_threads)
             .map(|i| {

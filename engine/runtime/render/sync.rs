@@ -338,7 +338,8 @@ pub struct RenderScene {
     pub world: WorldId,
     pub transforms: HashMap<Entity, (Mat4, Mat4)>,
     pub primitives: Vec<ScenePrimitive>,
-    pub entity_to_slot: HashMap<Entity, u32>,
+    // Keys are engine-issued entity handles. No user-controlled string keys enter this index.
+    pub entity_to_slot: crate::foundation::collections::HashMap<Entity, u32>,
     pub lights: HashMap<Entity, LightProxy>,
     pub environments: HashMap<Entity, EnvironmentProxyDesc>,
     pub assets: AssetStore,
@@ -355,7 +356,7 @@ impl RenderScene {
             world,
             transforms: HashMap::new(),
             primitives: Vec::new(),
-            entity_to_slot: HashMap::new(),
+            entity_to_slot: Default::default(),
             lights: HashMap::new(),
             environments: HashMap::new(),
             assets,
