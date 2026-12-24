@@ -6,12 +6,12 @@ use super::{
     streamer::{AsyncAssetStreamer, LoadAllAsyncPolicy},
     uid::AssetUid,
 };
-use crate::foundation::worker_pool::WorkerPool;
 use crate::{
     filesystem::ready,
-    foundation::{Error, Result, log},
+    foundation::{Error, Result, log, tasks::IoTaskPool},
 };
 use std::sync::{
+    Arc,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -19,7 +19,7 @@ use std::sync::{
 pub enum NativeSource {
     Local(MultiMountLoader),
     Cloud(Box<super::cloud::CloudSource>),
-    Release(std::sync::Arc<super::release::Session>),
+    Release(Arc<super::release::Session>),
 }
 
 impl NativeSource {
@@ -41,7 +41,7 @@ impl NativeSource {
             crate::gameplay::bridge::install(&session)?;
             return Ok((
                 Some(session.manifest.boot.clone()),
-                Some(Self::Release(std::sync::Arc::new(session))),
+                Some(Self::Release(Arc::new(session))),
             ));
         }
         let (boot, _) = super::cloud::BoundServer::open(None, bytes, target)?;
@@ -94,14 +94,31 @@ impl NativeSource {
     pub fn entry(&self, uid: AssetUid) -> Result<CookedAsset> {
         match self {
             Self::Local(_) => self.load(uid),
-            Self::Cloud(_) | Self::Release(_) => std::thread::scope(|scope| {
-                scope
-                    .spawn(|| self.load(uid))
-                    .join()
-                    .map_err(|_| Error("entry worker stopped".into()))?
-            }),
+            Self::Cloud(_) | Self::Release(_) => IoTaskPool::get()
+                .scope_with_executor(false, None, |scope| {
+                    scope.spawn(async move { self.read_asset(uid) });
+                })
+                .pop()
+                .expect("one entry read"),
         }
     }
+
+    // Always send a completion, even if decoding panics. Otherwise the stream
+    // would wait indefinitely with an occupied in-flight slot.
+    fn read_asset(&self, uid: AssetUid) -> Result<CookedAsset> {
+        crate::profile_scope!(crate::profiler::MODULE_CPU, "AssetIO::LoadSingle");
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.load(uid)))
+            .unwrap_or_else(|_| Err(Error(format!("asset worker stopped reading {uid}"))))
+    }
+}
+
+fn submit_read<T: Send + 'static>(tx: &mpsc::Sender<T>, read: impl FnOnce() -> T + Send + 'static) {
+    let tx = tx.clone();
+    IoTaskPool::get()
+        .spawn(async move {
+            let _ = tx.send(read());
+        })
+        .detach();
 }
 
 pub enum StreamMessage {
@@ -150,10 +167,10 @@ pub fn stream_package_with_requests(
             .flat_map(|row| row.startup_dependencies()),
     );
     let policy = LoadAllAsyncPolicy::default();
-    let readers = WorkerPool::start("AssetIO", policy.max_in_flight, move |(generation, uid)| {
-        crate::profile_scope!(crate::profiler::MODULE_CPU, "AssetIO::LoadSingle");
-        (generation, uid, loader.load(uid))
-    })?;
+    let loader = Arc::new(loader);
+    // Admission remains bounded by next_batch. A closed session never blocks
+    // a shared I/O worker or routes a late result to the next session.
+    let (finished, ready) = mpsc::channel();
     let mut stream = AsyncAssetStreamer::new(policy);
     stream.enqueue_dependencies(&CookedAsset::Scene(scene));
     for uid in extra_roots {
@@ -172,8 +189,9 @@ pub fn stream_package_with_requests(
                 }
             }
         }
-        for task in stream.next_batch() {
-            readers.submit(task)?;
+        for (generation, uid) in stream.next_batch() {
+            let loader = loader.clone();
+            submit_read(&finished, move || (generation, uid, loader.read_asset(uid)));
             pending += 1;
         }
         if pending == 0 {
@@ -200,16 +218,14 @@ pub fn stream_package_with_requests(
             }
         }
         // Keep shutdown responsive even while a worker is waiting on a remote asset.
-        let (generation, uid, result) = match readers
-            .ready
-            .recv_timeout(std::time::Duration::from_millis(50))
-        {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(Error("asset workers disconnected".into()));
-            }
-        };
+        let (generation, uid, result) =
+            match ready.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error("asset workers disconnected".into()));
+                }
+            };
         pending -= 1;
         match result {
             Ok(asset) => {
@@ -246,27 +262,24 @@ pub fn stream_package_with_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+
     #[test]
     fn a_blocked_read_does_not_block_the_next_asset() {
         let (release, wait) = mpsc::channel::<()>();
-        let wait = Mutex::new(wait);
-        let pool = WorkerPool::start("AssetIO", 2, move |id: u32| {
-            if id == 1 {
-                wait.lock().unwrap().recv().unwrap()
-            }
-            id
-        })
-        .unwrap();
-        pool.submit(1).unwrap();
-        pool.submit(2).unwrap();
+        let (tx, ready) = mpsc::channel();
+        submit_read(&tx, move || {
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            1
+        });
+        submit_read(&tx, || 2);
         assert_eq!(
-            pool.ready
+            ready
                 .recv_timeout(std::time::Duration::from_secs(3))
                 .unwrap(),
             2
         );
         release.send(()).unwrap();
-        assert_eq!(pool.ready.recv().unwrap(), 1);
+        assert_eq!(ready.recv().unwrap(), 1);
     }
 }

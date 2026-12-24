@@ -10,7 +10,9 @@ path = "lib.rs"
 doctest = false
 
 [features]
-default = []
+default = ["multi_threaded"]
+# Parallel ECS scheduling and queries. Native I/O and GPU jobs always need workers.
+multi_threaded = []
 remote-gameplay = ["dep:libloading"]
 native-editor = ["remote-gameplay", "pc-vulkan", "profiler", "dep:ash"]
 profiler = []
@@ -66,6 +68,9 @@ spin = { version = "0.12.2", default-features = false, features = ["portable-ato
 portable-atomic-util = { version = "0.2.4", default-features = false, features = ["alloc", "std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+async-channel = "2.3"
+async-executor = "1.11"
+futures-lite = { version = "2.0.1", default-features = false, features = ["std"] }
 ureq = { version = "3", default-features = false }
 ring = "0.17.14"
 libloading = { version = "0.8.9", optional = true }

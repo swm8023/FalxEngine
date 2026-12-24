@@ -38,8 +38,8 @@ pub type Entry<'a, K, V, S = FixedHasher> = hb::Entry<'a, K, V, S>;
 /// New-type for [`HashMap`](hb::HashMap) with [`FixedHasher`] as the default hashing provider.
 /// Can be trivially converted to and from a [hashbrown] [`HashMap`](hb::HashMap) using [`From`].
 ///
-/// A new-type is used instead of a type alias due to critical methods like [`new`](hb::HashMap::new)
-/// being incompatible with Bevy's choice of default hasher.
+/// A new-type is used instead of a type alias due to critical methods like `new`
+/// being incompatible with the runtime's choice of default hasher.
 ///
 /// Unlike [`hashbrown::HashMap`], [`HashMap`] defaults to [`FixedHasher`]
 /// instead of [`RandomState`].
@@ -306,7 +306,7 @@ where
 impl<K, V> HashMap<K, V, FixedHasher> {
     /// Creates an empty [`HashMap`].
     ///
-    /// Refer to [`new`](hb::HashMap::new) for further details.
+    /// Uses the default fixed hasher.
     ///
     /// # Examples
     ///
@@ -327,7 +327,7 @@ impl<K, V> HashMap<K, V, FixedHasher> {
 
     /// Creates an empty [`HashMap`] with the specified capacity.
     ///
-    /// Refer to [`with_capacity`](hb::HashMap::with_capacity) for further details.
+    /// Reserves space using the default fixed hasher.
     ///
     /// # Examples
     ///

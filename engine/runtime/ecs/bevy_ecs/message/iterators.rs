@@ -195,9 +195,7 @@ impl<'a, M: Message> MessageParIter<'a, M> {
     ///
     /// Unlike normal iteration, the message order is not guaranteed in any form.
     ///
-    /// # Panics
-    /// If the [`ComputeTaskPool`] is not initialized. If using this from a message reader that is being
-    /// initialized and run from the ECS scheduler, this should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     pub fn for_each<FN: Fn(&'a M) + Send + Sync + Clone>(self, func: FN) {
@@ -209,9 +207,7 @@ impl<'a, M: Message> MessageParIter<'a, M> {
     ///
     /// Note that the order of iteration is not guaranteed, but [`MessageId`]s are ordered by send order.
     ///
-    /// # Panics
-    /// If the [`ComputeTaskPool`] is not initialized. If using this from a message reader that is being
-    /// initialized and run from the ECS scheduler, this should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[cfg_attr(

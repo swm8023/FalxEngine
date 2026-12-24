@@ -26,6 +26,8 @@ use super::__rust_begin_short_backtrace;
 
 /// Borrowed data used by the [`MultiThreadedExecutor`].
 struct Environment<'env, 'sys> {
+    #[cfg(feature = "falx_monitor")]
+    timings: Option<Mutex<Vec<Option<core::time::Duration>>>>,
     executor: &'env MultiThreadedExecutor,
     systems: &'sys [SyncUnsafeCell<SystemWithAccess>],
     conditions: SyncUnsafeCell<Conditions<'sys>>,
@@ -41,11 +43,13 @@ struct Conditions<'a> {
 
 impl<'env, 'sys> Environment<'env, 'sys> {
     fn new(
-        executor: &'env MultiThreadedExecutor,
+        executor: &'env mut MultiThreadedExecutor,
         schedule: &'sys mut SystemSchedule,
         world: &'env mut World,
     ) -> Self {
         Environment {
+            #[cfg(feature = "falx_monitor")]
+            timings: executor.timings.take().map(Mutex::new),
             executor,
             systems: SyncUnsafeCell::from_mut(schedule.systems.as_mut_slice()).as_slice_of_cells(),
             conditions: SyncUnsafeCell::new(Conditions {
@@ -84,6 +88,8 @@ struct SystemResult {
 
 /// Runs the schedule using a thread pool. Non-conflicting systems can run in parallel.
 pub struct MultiThreadedExecutor {
+    #[cfg(feature = "falx_monitor")]
+    timings: Option<Vec<Option<core::time::Duration>>>,
     /// The running state, protected by a mutex so that a reference to the executor can be shared across tasks.
     state: Mutex<ExecutorState>,
     /// Queue of system completion events.
@@ -147,6 +153,20 @@ impl Default for MultiThreadedExecutor {
 }
 
 impl SystemExecutor for MultiThreadedExecutor {
+    #[cfg(feature = "falx_monitor")]
+    fn set_timing_enabled(&mut self, enabled: bool) {
+        if enabled {
+            self.timings.get_or_insert_default();
+        } else {
+            self.timings = None;
+        }
+    }
+
+    #[cfg(feature = "falx_monitor")]
+    fn system_timings(&self) -> Option<&[Option<core::time::Duration>]> {
+        self.timings.as_deref()
+    }
+
     fn init(&mut self, schedule: &SystemSchedule) {
         let state = self.state.get_mut().unwrap();
         // pre-allocate space
@@ -238,6 +258,11 @@ impl SystemExecutor for MultiThreadedExecutor {
         error_handler: ErrorHandler,
     ) {
         let state = self.state.get_mut().unwrap();
+        #[cfg(feature = "falx_monitor")]
+        if let Some(samples) = &mut self.timings {
+            samples.clear();
+            samples.resize(schedule.systems.len(), None);
+        }
         // reset counts
         if schedule.systems.is_empty() {
             return;
@@ -269,14 +294,14 @@ impl SystemExecutor for MultiThreadedExecutor {
             .map(|e| e.0.clone());
         let thread_executor = thread_executor.as_deref();
 
-        let environment = &Environment::new(self, schedule, world);
+        let environment = Environment::new(self, schedule, world);
 
-        ComputeTaskPool::get_or_init(TaskPool::default).scope_with_executor(
+        ComputeTaskPool::get().scope_with_executor(
             false,
             thread_executor,
             |scope| {
                 let context = Context {
-                    environment,
+                    environment: &environment,
                     scope,
                     error_handler,
                 };
@@ -289,6 +314,12 @@ impl SystemExecutor for MultiThreadedExecutor {
 
         // End the borrows of self and world in environment by copying out the reference to systems.
         let systems = environment.systems;
+        #[cfg(feature = "falx_monitor")]
+        {
+            self.timings = environment
+                .timings
+                .map(|samples| samples.into_inner().unwrap());
+        }
 
         let state = self.state.get_mut().unwrap();
         if self.apply_final_deferred {
@@ -321,6 +352,39 @@ impl SystemExecutor for MultiThreadedExecutor {
 }
 
 impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
+    #[cfg(feature = "falx_monitor")]
+    fn start_timer(&self) -> Option<crate::platform::time::Instant> {
+        self.environment
+            .timings
+            .as_ref()
+            .map(|_| crate::platform::time::Instant::now())
+    }
+
+    #[cfg(feature = "falx_monitor")]
+    fn record(&self, index: usize, start: Option<crate::platform::time::Instant>) {
+        if let (Some(start), Some(samples)) = (start, &self.environment.timings) {
+            // Measure only execution. Store by schedule index, independent of completion order.
+            let elapsed = start.elapsed();
+            samples.lock().unwrap()[index] = Some(elapsed);
+        }
+    }
+
+    #[inline]
+    fn run_system(
+        &self,
+        _index: usize,
+        run: impl FnOnce() -> Result<(), RunSystemError>,
+    ) -> Result<(), RunSystemError> {
+        #[cfg(feature = "falx_monitor")]
+        let start = self.start_timer();
+        let result = run();
+        #[cfg(feature = "falx_monitor")]
+        if !matches!(result, Err(RunSystemError::Skipped(_))) {
+            self.record(_index, start);
+        }
+        result
+    }
+
     fn system_completed(&self, system_index: usize, res: Result<(), Box<dyn Any + Send>>) {
         // tell the executor that the system finished
         self.environment
@@ -374,6 +438,8 @@ impl MultiThreadedExecutor {
     /// [`Schedule`]: crate::ecs::bevy_ecs::schedule::Schedule
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "falx_monitor")]
+            timings: None,
             state: Mutex::new(ExecutorState::new()),
             system_completion: ConcurrentQueue::unbounded(),
             starting_systems: FixedBitSet::new(),
@@ -649,12 +715,12 @@ impl ExecutorState {
                     // - The caller ensures that we have permission to
                     // access the world data used by the system.
                     // - `is_exclusive` returned false
-                    unsafe {
+                    context.run_system(system_index, || unsafe {
                         __rust_begin_short_backtrace::run_unsafe(
                             system,
                             context.environment.world_cell,
                         )
-                    }
+                    })
                 },
                 // SAFETY: this system is not running, no other reference exists
                 unsafe { &mut (*system.get()).system },
@@ -688,12 +754,16 @@ impl ExecutorState {
                 // SAFETY: `can_run` returned true for this system, which means
                 // that no other systems currently have access to the world.
                 let world = unsafe { context.environment.world_cell.world_mut() };
+                #[cfg(feature = "falx_monitor")]
+                let start = context.start_timer();
                 let res = apply_deferred(
                     &unapplied_systems,
                     context.environment.systems,
                     world,
                     context.error_handler,
                 );
+                #[cfg(feature = "falx_monitor")]
+                context.record(system_index, start);
                 context.system_completed(system_index, res);
             };
 
@@ -704,7 +774,9 @@ impl ExecutorState {
                 // that no other systems currently have access to the world.
                 let world = unsafe { context.environment.world_cell.world_mut() };
                 let res = handle_errors(
-                    |system| __rust_begin_short_backtrace::run(system, world),
+                    |system| context.run_system(system_index, || {
+                        __rust_begin_short_backtrace::run(system, world)
+                    }),
                     // SAFETY: this system is not running, no other reference exists
                     unsafe { &mut (*system.get()).system },
                     context.error_handler,

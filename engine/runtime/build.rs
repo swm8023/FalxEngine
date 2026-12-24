@@ -23,17 +23,19 @@ fn sources(path: &Path, h: &mut DefaultHasher) {
     }
 }
 // Keep the original cfg gates local to the runtime build. In particular,
-// bevy_utils/parallel enables thread-local queues, not multi-threaded ECS.
+// The parallel flag enables thread-local queues. Cargo controls ECS scheduling.
 fn bevy_cfg() {
     println!("cargo:rustc-check-cfg=cfg(docsrs_dep)");
     println!(
-        r#"cargo:rustc-check-cfg=cfg(feature, values("std", "alloc", "parallel", "web", "falx_monitor"))"#
+        r#"cargo:rustc-check-cfg=cfg(feature, values("std", "alloc", "parallel", "web", "falx_monitor", "futures-lite"))"#
     );
     for flag in ["std", "alloc", "parallel"] {
         println!("cargo:rustc-cfg=feature=\"{flag}\"");
     }
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
         println!("cargo:rustc-cfg=feature=\"web\"");
+    } else {
+        println!(r#"cargo:rustc-cfg=feature="futures-lite""#);
     }
     if cfg!(feature = "ecs-monitor") {
         println!(r#"cargo:rustc-cfg=feature="falx_monitor""#);
@@ -49,6 +51,9 @@ fn main() {
         .unwrap();
     assert!(compiler.status.success());
     compiler.stdout.hash(&mut h);
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32") {
+        cfg!(feature = "multi_threaded").hash(&mut h);
+    }
     for key in [
         "TARGET",
         "CARGO_CFG_TARGET_FEATURE",

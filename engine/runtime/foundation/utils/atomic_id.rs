@@ -1,14 +1,14 @@
 /// Defines a 32-bit id type which guarantees global uniqueness via atomics on a static global.
 ///
 /// Note that this means the id space is process-wide, as such it may potentially be exhausted
-/// by a combination of long-running processes and multiple bevy `World`s, at which point we panic.
+/// by a combination of long-running processes and multiple worlds, at which point we panic.
 #[macro_export]
 macro_rules! define_atomic_id {
     ($atomic_id_type:ident) => {
         /// Globally unique 32-bit id, guaranteed via atomics on a static global.
         ///
         /// Note that this means the id space is process-wide, as such it may potentially be exhausted
-        /// by a combination of long-running processes and multiple bevy `World`s, at which point we panic.
+        /// by a combination of long-running processes and multiple worlds, at which point we panic.
         #[derive(::core::marker::Copy, ::core::clone::Clone, ::core::hash::Hash, ::core::cmp::Eq, ::core::cmp::PartialEq, ::core::cmp::PartialOrd, ::core::cmp::Ord, ::core::fmt::Debug)]
         pub struct $atomic_id_type(::core::num::NonZero<u32>);
 

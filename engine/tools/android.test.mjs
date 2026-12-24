@@ -78,6 +78,10 @@ function apkEntries(apk) {
 function checkApk(apk) {
   const entries = apkEntries(apk);
   assert.ok(entries.has("AndroidManifest.xml"));
+  const notices = entries.get("assets/THIRD-PARTY-NOTICES.txt");
+  assert.ok(notices, "APK must include the runtime license notices");
+  assert.equal(notices.method, 0);
+  assert.match(notices.bytes.toString("utf8"), /Permission is hereby granted/);
   assert.ok([...entries.keys()].every(name => !name.endsWith(".wgsl")));
   const paksManifest = entries.get("assets/paks.json");
   assert.ok(paksManifest, "APK must include assets/paks.json");

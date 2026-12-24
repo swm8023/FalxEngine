@@ -246,6 +246,10 @@ pub fn editor_runtime(root: &Path, output: &Path) -> Result<()> {
     fs::create_dir_all(output)?;
     crate::gameplay::web_host(root, output, "falx-editor", "editor-runtime", &[])?;
     browser_host(root, output)?;
+    fs::write(
+        output.join("THIRD-PARTY-NOTICES.txt"),
+        crate::export::RUNTIME_NOTICES,
+    )?;
     let shader_lib = project_assets::editor_shader_library(root)?;
     fs::write(output.join("shaders.fshader"), shader_lib.encode()?)?;
     Ok(())

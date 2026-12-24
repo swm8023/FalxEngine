@@ -32,8 +32,8 @@ pub type Entry<'a, T, S = FixedHasher> = hb::Entry<'a, T, S>;
 /// New-type for [`HashSet`](hb::HashSet) with [`FixedHasher`] as the default hashing provider.
 /// Can be trivially converted to and from a [hashbrown] [`HashSet`](hb::HashSet) using [`From`].
 ///
-/// A new-type is used instead of a type alias due to critical methods like [`new`](hb::HashSet::new)
-/// being incompatible with Bevy's choice of default hasher.
+/// A new-type is used instead of a type alias due to critical methods like `new`
+/// being incompatible with the runtime's choice of default hasher.
 ///
 /// Unlike [`hashbrown::HashSet`], [`HashSet`] defaults to [`FixedHasher`]
 /// instead of [`RandomState`](crate::foundation::hash::RandomState).
@@ -282,7 +282,7 @@ where
 impl<T> HashSet<T, FixedHasher> {
     /// Creates an empty [`HashSet`].
     ///
-    /// Refer to [`new`](hb::HashSet::new) for further details.
+    /// Uses the default fixed hasher.
     ///
     /// # Examples
     ///
@@ -303,7 +303,7 @@ impl<T> HashSet<T, FixedHasher> {
 
     /// Creates an empty [`HashSet`] with the specified capacity.
     ///
-    /// Refer to [`with_capacity`](hb::HashSet::with_capacity) for further details.
+    /// Reserves space using the default fixed hasher.
     ///
     /// # Examples
     ///

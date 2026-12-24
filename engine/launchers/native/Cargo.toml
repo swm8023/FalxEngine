@@ -9,7 +9,7 @@ name = "falx-native"
 path = "native_launcher.rs"
 
 [dependencies]
-falx-runtime = { default-features = false, path = "../../runtime" }
+falx-runtime = { default-features = false, path = "../../runtime", features = ["multi_threaded"] }
 
 [features]
 default = ["project-gameplay"]

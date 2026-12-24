@@ -5,15 +5,12 @@ use crate::foundation::{Error, Result};
 use std::collections::HashMap;
 
 #[cfg(not(target_arch = "wasm32"))]
-type Job = (GraphicsKey, wgpu::PipelineLayout, String);
-#[cfg(not(target_arch = "wasm32"))]
-type Output = (GraphicsKey, Result<wgpu::RenderPipeline>);
+use crate::foundation::tasks::{AsyncComputeTaskPool, Task, block_on};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(super) struct PipelineJobs {
-    workers: Option<crate::foundation::worker_pool::WorkerPool<Job, Output>>,
-    pending: HashMap<GraphicsKey, Option<Result<wgpu::RenderPipeline>>>,
+    pending: HashMap<GraphicsKey, Task<Result<wgpu::RenderPipeline>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,39 +22,30 @@ impl PipelineJobs {
         layout: &wgpu::PipelineLayout,
         label: &str,
     ) -> Result<Option<wgpu::RenderPipeline>> {
-        use crate::foundation::worker_pool::WorkerPool;
-        if self.workers.is_none() {
-            let device = device.clone();
-            self.workers = Some(WorkerPool::start(
-                "ShaderPSO",
-                2,
-                move |(key, layout, label): Job| {
+        use std::collections::hash_map::Entry;
+
+        match self.pending.entry(key.clone()) {
+            Entry::Vacant(entry) => {
+                let device = device.clone();
+                let key = key.clone();
+                let layout = layout.clone();
+                let label = label.to_owned();
+                entry.insert(AsyncComputeTaskPool::get().spawn(async move {
                     crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::CompileGraphics");
                     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                     let pipeline = compile_graphics(&device, &key, &layout, &label);
-                    // Native wgpu resolves the error scope on the thread that popped it.
-                    let result = crate::filesystem::ready(async {
+                    // Keep both operations on the same native wgpu worker.
+                    crate::filesystem::ready(async {
                         if let Some(err) = scope.pop().await {
                             Err(Error(format!("{label}: {err}")))
                         } else {
                             Ok(pipeline)
                         }
-                    });
-                    (key, result)
-                },
-            )?);
-        }
-        let workers = self.workers.as_ref().unwrap();
-        for (finished, result) in workers.ready.try_iter() {
-            self.pending.insert(finished, Some(result));
-        }
-        match self.pending.entry(key.clone()) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                workers.submit((key.clone(), layout.clone(), label.into()))?;
-                entry.insert(None);
+                    })
+                }));
             }
-            std::collections::hash_map::Entry::Occupied(entry) if entry.get().is_some() => {
-                return entry.remove().unwrap().map(Some);
+            Entry::Occupied(entry) if entry.get().is_finished() => {
+                return block_on(entry.remove()).map(Some);
             }
             _ => {}
         }

@@ -9,9 +9,10 @@ use falx_editor::asset_stream::EditorStream;
 use falx_runtime::{
     application::browser as rt,
     fileloader::{cooked::decompress_fcook_if_zstd, shader::ShaderLibrary, uid::AssetUid},
-    foundation::worker_pool::WorkerPool,
+    foundation::tasks::{IoTaskPool, Task, block_on},
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 type Reply = Result<Vec<u8>, String>;
@@ -59,40 +60,38 @@ fn read(project: &Project, work: Work) -> Completion {
 
 pub struct Streaming {
     pub opened: bool,
-    pool: WorkerPool<Work, Completion>,
+    project: Arc<Project>,
     channel: Channel,
     assets: EditorStream,
-    pending: usize,
+    pending: Vec<Task<Completion>>,
     library_ready: bool,
     latest_library: Option<u64>,
 }
 
 impl Streaming {
-    pub fn start(project: Project, channel: Channel) -> Result<Self, String> {
-        let pool =
-            WorkerPool::start("AssetIO", 8, move |job| read(&project, job)).map_err(|e| e.0)?;
-        Ok(Self {
+    pub fn new(project: Project, channel: Channel) -> Self {
+        Self {
             opened: false,
-            pool,
+            project: Arc::new(project),
             channel,
-            pending: 0,
+            pending: Vec::new(),
             library_ready: false,
             latest_library: None,
             assets: EditorStream::new("pc", 12),
-        })
+        }
     }
 
     pub fn busy(&self) -> bool {
-        self.pending != 0
+        !self.pending.is_empty()
     }
     pub fn status(&mut self) -> Value {
         self.assets.status()
     }
 
-    fn submit(&mut self, job: Work) -> Result<(), String> {
-        self.pool.submit(job).map_err(|e| e.0)?;
-        self.pending += 1;
-        Ok(())
+    fn submit(&mut self, job: Work) {
+        let project = self.project.clone();
+        self.pending
+            .push(IoTaskPool::get().spawn(async move { read(&project, job) }));
     }
 
     fn open(&mut self, mut data: Value, rescan: bool) -> Reply {
@@ -121,15 +120,15 @@ impl Streaming {
         } = call;
         match name.as_str() {
             "open" => {
-                self.submit(Work::Open(id, args.first() == Some(&Value::Bool(true))))?;
+                self.submit(Work::Open(id, args.first() == Some(&Value::Bool(true))));
                 // Opening the editor and streaming assets do not wait for the shader server.
                 if !self.library_ready && self.latest_library.is_none() {
-                    self.submit(Work::Library(0))?;
+                    self.submit(Work::Library(0));
                     self.latest_library = Some(0);
                 }
             }
             "library" => {
-                self.submit(Work::Library(id))?;
+                self.submit(Work::Library(id));
                 self.latest_library = Some(id);
             }
             "preview" => {
@@ -195,10 +194,10 @@ impl Streaming {
         self.channel.send(Event::Reply(id, result));
     }
 
-    pub fn pump(&mut self) -> Result<(), String> {
+    pub fn pump(&mut self) {
         let deadline = Instant::now() + Duration::from_millis(4);
-        while let Ok(job) = self.pool.ready.try_recv() {
-            self.pending -= 1;
+        while let Some(index) = self.pending.iter().position(Task::is_finished) {
+            let job = block_on(self.pending.remove(index));
             self.finish(job);
             if Instant::now() >= deadline {
                 break;
@@ -212,8 +211,7 @@ impl Streaming {
             self.channel.send(Event::Reply(id, reply));
         }
         for (ticket, key) in self.assets.take_reads() {
-            self.submit(Work::Asset(key, ticket))?;
+            self.submit(Work::Asset(key, ticket));
         }
-        Ok(())
     }
 }

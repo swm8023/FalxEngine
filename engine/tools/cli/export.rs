@@ -19,6 +19,26 @@ use std::{
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+pub(crate) const RUNTIME_NOTICES: &str = concat!(
+    include_str!("../../licenses/bevy/THIRD-PARTY.md"),
+    "\n",
+    include_str!("../../licenses/bevy/LICENSE-MIT"),
+    "\n",
+    include_str!("../../licenses/bevy/LICENSE-APACHE"),
+);
+
+pub(crate) fn add_notices<W: io::Write + io::Seek>(
+    zip: &mut ZipWriter<W>,
+    prefix: &str,
+) -> Result<()> {
+    zip.start_file(
+        format!("{prefix}THIRD-PARTY-NOTICES.txt"),
+        SimpleFileOptions::default(),
+    )?;
+    zip.write_all(RUNTIME_NOTICES.as_bytes())?;
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Web,
@@ -365,6 +385,7 @@ fn bundle(
     }
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     add_files(&mut zip, &player, &player)?;
+    add_notices(&mut zip, "")?;
     Ok(zip.finish()?.into_inner())
 }
 
@@ -395,6 +416,25 @@ pub fn save(output: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_archives_carry_the_source_and_license_notices() {
+        use std::io::Read;
+        for prefix in ["", "assets/"] {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            add_notices(&mut zip, prefix).unwrap();
+            let mut archive = zip::ZipArchive::new(zip.finish().unwrap()).unwrap();
+            let mut notice = String::new();
+            archive
+                .by_name(&format!("{prefix}THIRD-PARTY-NOTICES.txt"))
+                .unwrap()
+                .read_to_string(&mut notice)
+                .unwrap();
+            assert!(notice.contains("2021 David Koloski"));
+            assert!(notice.contains("Permission is hereby granted"));
+            assert!(notice.contains("END OF TERMS AND CONDITIONS"));
+        }
+    }
 
     #[test]
     fn target_parse_accepts_known_and_rejects_unknown_targets() {

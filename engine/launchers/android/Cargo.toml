@@ -17,7 +17,7 @@ profiler = ["falx-runtime/profiler"]
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "=0.6.1", features = ["native-activity"] }
 jni = "0.22"
-falx-runtime = { default-features = false, path = "../../runtime", features = ["wgpu-backend"] }
+falx-runtime = { default-features = false, path = "../../runtime", features = ["wgpu-backend", "multi_threaded"] }
 pollster = "0.4.0"
 
 [dependencies.falx-gameplay]

@@ -1465,9 +1465,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// # assert_eq!(query_state.get_many_mut(&mut world, [entities[0], entities[0]]).unwrap_err(), QueryEntityError::AliasedMutability(entities[0]));
     /// ```
     ///
-    /// # Panics
-    /// The [`ComputeTaskPool`] is not initialized. If using this from a query that is being
-    /// initialized and run from the ECS scheduler, this should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// [`par_iter`]: Self::par_iter
     /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
@@ -1521,10 +1519,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// to iterate over the results. See [`Self::contiguous_par_iter_mut`] for
     /// an example.
     ///
-    /// # Panics
-    /// The [`ComputeTaskPool`] is not initialized. If using this from a query
-    /// that is being initialized and run from the ECS scheduler, this should
-    /// never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
@@ -1582,10 +1577,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// # assert_eq!(query_state.get_many_mut(&mut world, [entities[0], entities[0]]).unwrap_err(), QueryEntityError::AliasedMutability(entities[0]));
     /// ```
     ///
-    /// # Panics
-    /// The [`ComputeTaskPool`] is not initialized. If using this from a query
-    /// that is being initialized and run from the ECS scheduler, this should
-    /// never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[inline]
@@ -1604,9 +1596,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// the current change tick are given. This is faster than the equivalent
     /// `iter()` method, but cannot be chained like a normal [`Iterator`].
     ///
-    /// # Panics
-    /// The [`ComputeTaskPool`] is not initialized. If using this from a query that is being
-    /// initialized and run from the ECS scheduler, this should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// # Safety
     ///
@@ -1719,9 +1709,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// where the last change and the current change tick are given. This is faster than the
     /// equivalent `iter_many_unique()` method, but cannot be chained like a normal [`Iterator`].
     ///
-    /// # Panics
-    /// The [`ComputeTaskPool`] is not initialized. If using this from a query that is being
-    /// initialized and run from the ECS scheduler, this should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// # Safety
     ///
@@ -1886,9 +1874,7 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> QueryState<D, F> {
     /// where the last change and the current change tick are given. This is faster than the equivalent
     /// `iter_many()` method, but cannot be chained like a normal [`Iterator`].
     ///
-    /// # Panics
-    /// The [`ComputeTaskPool`] is not initialized. If using this from a query that is being
-    /// initialized and run from the ECS scheduler, this should never panic.
+    /// On native builds the shared [`ComputeTaskPool`] initializes on first use.
     ///
     /// # Safety
     ///
