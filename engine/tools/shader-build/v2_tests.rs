@@ -1,0 +1,740 @@
+//! Unit tests for Shader & Material 2.0 compiler frontend, pass synthesis,
+//! automatic per-pass keyword scope inference, WPO/AlphaClip/PDO fallback gating,
+//! nested keyword collapse + Blake3 IR dedup, active param/texture reflection, and WebGPU budgets.
+
+use crate::{
+    ShaderTarget,
+    frontend::parse_surface_wesl,
+    v2::{
+        ProjectSources, ShaderCompileRequestV2, build_library_v2, compile_single_shader_v2,
+        summarize_shader_audit,
+    },
+};
+use falx_runtime::fileloader::{
+    material_v2::MaterialBlendMode,
+    shader::VariantValue,
+    shader_v2::{ShaderLibraryV2, ShadingModelId, TextureDim, TextureFallback, UiWidgetKind},
+    uid::AssetUid,
+};
+use std::collections::BTreeMap;
+
+/// Minimal self-contained `falx::*` Surface 2.0 engine module stubs for isolated compiler tests.
+fn stub_engine_modules() -> ProjectSources {
+    let mut map = ProjectSources::new();
+    map.insert(
+        "engine/scene_common.wesl".into(),
+        r#"
+public struct View {
+    view_projection: mat4x4<f32>,
+    eye: vec4<f32>,
+    planar_plane: vec4<f32>,
+};
+public struct ShadowView {
+    light_view_projection: mat4x4<f32>,
+    clip_plane: vec4<f32>,
+};
+public struct GeometryView {
+    vp: mat4x4<f32>,
+    previous_vp: mat4x4<f32>,
+    jitter: vec4<f32>,
+};
+public struct UserGlobals {
+    time: vec4<f32>,
+    wind: vec4<f32>,
+    custom: array<vec4<f32>, 8>,
+};
+public struct Object {
+    model: mat4x4<f32>,
+    normal_to_world: mat4x4<f32>,
+    previous_model: mat4x4<f32>,
+    flags: vec4<f32>,
+    custom_data: array<vec4<f32>, 2>,
+};
+@group(0) @binding(12) public var<uniform> user_globals: UserGlobals;
+@group(0) @binding(13) public var sampler_linear_repeat: sampler;
+@group(0) @binding(14) public var sampler_linear_clamp: sampler;
+@group(0) @binding(15) public var sampler_nearest_clamp: sampler;
+@group(0) @binding(16) public var sampler_aniso_repeat: sampler;
+
+public fn transform_world_position(obj: Object, p: vec3<f32>) -> vec4<f32> {
+    return obj.model * vec4<f32>(p, 1.0);
+}
+public fn transform_world_normal(obj: Object, n: vec3<f32>) -> vec3<f32> {
+    return (obj.normal_to_world * vec4<f32>(n, 0.0)).xyz;
+}
+public fn transform_world_tangent(obj: Object, t: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>((obj.model * vec4<f32>(t.xyz, 0.0)).xyz, t.w);
+}
+public fn outside_planar_clip(plane: vec4<f32>, world: vec3<f32>) -> bool {
+    return dot(plane, vec4<f32>(world, 1.0)) < 0.0004;
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    map.insert(
+        "engine/surface.wesl".into(),
+        r#"
+public struct VertexIn {
+    local_pos: vec3<f32>,
+    world_pos: vec3<f32>,
+    world_normal: vec3<f32>,
+    world_tangent: vec4<f32>,
+    uv0: vec2<f32>,
+    uv1: vec2<f32>,
+    color: vec4<f32>,
+    extra: vec4<f32>,
+    object_index: u32,
+    material_index: u32,
+    custom_data: array<vec4<f32>, 2>,
+    time: f32,
+    prev_time: f32,
+};
+public struct VertexOutput {
+    world_offset: vec3<f32>,
+    normal_override: vec3<f32>,
+    use_normal_override: u32,
+};
+public struct FragmentIn {
+    world_pos: vec3<f32>,
+    world_normal: vec3<f32>,
+    world_tangent: vec4<f32>,
+    uv0: vec2<f32>,
+    uv1: vec2<f32>,
+    color: vec4<f32>,
+    clip_pos: vec4<f32>,
+    front_facing: bool,
+    view_dir: vec3<f32>,
+    object_index: u32,
+    material_index: u32,
+    custom_data: array<vec4<f32>, 2>,
+    time: f32,
+    prev_time: f32,
+};
+public struct SurfaceData {
+    base_color: vec3<f32>,
+    normal_ws: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    specular: f32,
+    ao: f32,
+    emissive: vec3<f32>,
+    alpha: f32,
+    alpha_cutoff: f32,
+};
+public struct LightingContext {
+    view_dir: vec3<f32>,
+    time: f32,
+};
+public fn default_vertex_output() -> VertexOutput {
+    return VertexOutput(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0u);
+}
+public fn default_surface(in_f: FragmentIn) -> SurfaceData {
+    return SurfaceData(vec3<f32>(1.0), normalize(in_f.world_normal), 0.0, 0.5, 0.5, 1.0, vec3<f32>(0.0), 1.0, 0.5);
+}
+public fn make_vertex_in(
+    local_pos: vec3<f32>, world_pos: vec3<f32>, world_normal: vec3<f32>, world_tangent: vec4<f32>,
+    uv0: vec2<f32>, uv1: vec2<f32>, color: vec4<f32>, extra: vec4<f32>,
+    object_index: u32, material_index: u32, custom_data: array<vec4<f32>, 2>,
+    time: f32, prev_time: f32,
+) -> VertexIn {
+    return VertexIn(local_pos, world_pos, world_normal, world_tangent, uv0, uv1, color, extra, object_index, material_index, custom_data, time, prev_time);
+}
+public fn make_fragment_in(
+    world_pos: vec3<f32>, world_normal: vec3<f32>, world_tangent: vec4<f32>,
+    uv0: vec2<f32>, uv1: vec2<f32>, color: vec4<f32>, clip_pos: vec4<f32>,
+    front_facing: bool, eye: vec3<f32>, object_index: u32, material_index: u32,
+    custom_data: array<vec4<f32>, 2>, time: f32, prev_time: f32,
+) -> FragmentIn {
+    return FragmentIn(world_pos, world_normal, world_tangent, uv0, uv1, color, clip_pos, front_facing, normalize(eye - world_pos), object_index, material_index, custom_data, time, prev_time);
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    map.insert(
+        "engine/gbuffer.wesl".into(),
+        r#"
+public struct GBufferOutputs {
+    @location(0) scene_color: vec4<f32>,
+    @location(1) gb_a: vec4<f32>,
+    @location(2) gb_b: vec4<f32>,
+    @location(3) gb_c: vec4<f32>,
+    @location(4) gb_d: vec4<f32>,
+};
+public fn pack_gbuffer(c: vec4<f32>) -> GBufferOutputs {
+    return GBufferOutputs(c, vec4<f32>(0.5), c, vec4<f32>(0.0), vec4<f32>(0.0));
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    map.insert(
+        "engine/passes.wesl".into(),
+        r#"
+import falx::scene_common::{View, Object, UserGlobals, user_globals, sampler_linear_clamp};
+import falx::surface::{FragmentIn, SurfaceData, LightingContext};
+import falx::gbuffer::{GBufferOutputs, pack_gbuffer};
+
+@group(0) @binding(0) public var<uniform> view: View;
+@group(0) @binding(1) public var shadow_map: texture_depth_2d;
+@group(0) @binding(2) public var shadow_sampler: sampler_comparison;
+@group(0) @binding(3) public var irradiance_map: texture_cube<f32>;
+@group(0) @binding(4) public var prefilter_map: texture_cube<f32>;
+@group(0) @binding(5) public var brdf_lut: texture_2d<f32>;
+@group(0) @binding(6) public var ibl_sampler: sampler;
+@group(0) @binding(7) public var screen_ao: texture_2d<f32>;
+@group(0) @binding(8) public var reflection_depth: texture_depth_2d;
+@group(0) @binding(9) public var reflection_velocity: texture_2d<f32>;
+@group(0) @binding(10) public var reflection_history: texture_2d<f32>;
+@group(0) @binding(11) public var<storage, read> light_tiles: array<vec2<u32>>;
+@group(2) @binding(0) public var<storage, read> objects: array<Object>;
+@group(2) @binding(1) public var lightmap: texture_2d<f32>;
+@group(2) @binding(2) public var planar_color: texture_2d<f32>;
+
+public fn make_lighting_context(fin: FragmentIn) -> LightingContext {
+    return LightingContext(fin.view_dir, user_globals.time.x);
+}
+
+public fn evaluate_forward_surface(
+    fin: FragmentIn,
+    surface: SurfaceData,
+    shading_model: u32,
+    obj: Object,
+) -> vec4<f32> {
+    // Reference canonical Forward Group 0 + Group 2 textures (10 textures total) so WebGPU 16-texture budget tests are realistic.
+    let s0 = textureSampleCompareLevel(shadow_map, shadow_sampler, fin.uv0, 0.5);
+    let s1 = textureSampleLevel(irradiance_map, ibl_sampler, surface.normal_ws, 0.0).rgb;
+    let s2 = textureSampleLevel(prefilter_map, ibl_sampler, surface.normal_ws, 0.0).rgb;
+    let s3 = textureSampleLevel(brdf_lut, ibl_sampler, fin.uv0, 0.0).rg;
+    let s4 = textureSampleLevel(screen_ao, ibl_sampler, fin.uv0, 0.0).r;
+    let s5 = textureLoad(reflection_depth, vec2<i32>(0, 0), 0);
+    let s6 = textureLoad(reflection_velocity, vec2<i32>(0, 0), 0).x;
+    let s7 = textureLoad(reflection_history, vec2<i32>(0, 0), 0).x;
+    let s8 = textureSampleLevel(lightmap, sampler_linear_clamp, fin.uv1, 0.0).rgb;
+    let s9 = textureSampleLevel(planar_color, sampler_linear_clamp, fin.uv0, 0.0).rgb;
+    let t_cnt = f32(light_tiles[0].x) * 0.0;
+    let ndl = max(dot(normalize(surface.normal_ws), vec3<f32>(0.0, 1.0, 0.0)), 0.1) * s0;
+    let env = (s1 + s2 + s8 + s9) * (s3.x * 0.0 + s4 * 0.0 + s5 * 0.0 + s6 * 0.0 + s7 * 0.0 + t_cnt);
+    return vec4<f32>(surface.base_color * ndl + env + surface.emissive, surface.alpha);
+}
+
+public fn pack_surface_gbuffer(
+    fin: FragmentIn,
+    surface: SurfaceData,
+    shading_model: u32,
+    obj: Object,
+) -> GBufferOutputs {
+    return pack_gbuffer(vec4<f32>(surface.base_color + surface.emissive, surface.alpha));
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    map
+}
+
+#[test]
+fn frontend_parses_single_file_annotations_and_chinese_doc_comments() {
+    let src = r#"
+import falx::surface::{FragmentIn, SurfaceData, default_surface};
+
+@shader(shading_model(subsurface), blend(opaque), cull(back))
+@lock_static_switches
+@material_params
+struct MaterialParams {
+    /// 基础粗糙度 | group: 表面属性 | order: 20 | tip: 控制高光扩散程度
+    @default(0.45)
+    @range(0.04, 1.0)
+    roughness: f32,
+
+    /// 基础颜色 | group: 表面属性 | order: 10
+    @default(vec4(0.9, 0.7, 0.6, 1.0))
+    @color
+    base_color: vec4<f32>,
+
+    /// 粗糙度区间 | group: 细节
+    @default(vec2(0.1, 0.9))
+    @mixvec(min_rough(0.0, 1.0), max_rough(0.0, 1.0))
+    rough_range: vec2<f32>,
+};
+
+/// 漫反射贴图 | group: 贴图 | channels: RGB=基础色, A=不透明度
+@material_texture
+@srgb
+@default_tex(white)
+@bind_keyword(USE_ALBEDO_MAP)
+@sampler(linear_repeat)
+var albedo_map: texture_2d<f32>;
+
+/// 地形纹理数组 | group: 贴图
+@material_texture
+@default_tex(white)
+@sampler(terrain_sampler)
+var terrain_layers: texture_2d_array<f32>;
+
+@material_sampler
+@sampler_desc(address(repeat), filtering(linear), aniso(8))
+var terrain_sampler: sampler;
+
+/// 启用漫反射贴图 | group: 功能开关
+@keyword
+override USE_ALBEDO_MAP: bool = false;
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    s.base_color = mat.base_color.rgb;
+    s.roughness = mat.roughness;
+    return s;
+}
+"#;
+    let uid = AssetUid::deterministic("test", "/assets/shaders/skin");
+    let parsed = parse_surface_wesl(uid, "皮肤2.0", "assets/shaders/skin.wesl", src).unwrap();
+    assert_eq!(parsed.shading_model, ShadingModelId::Subsurface);
+    assert!(parsed.lock_static_switches);
+    assert_eq!(parsed.default_render_state.blend, MaterialBlendMode::Opaque);
+    // Packed alignment descending: base_color (offset 0), rough_range (offset 16), roughness (offset 24)
+    assert_eq!(parsed.layout.params[0].name, "base_color");
+    assert_eq!(parsed.layout.params[0].offset, 0);
+    assert_eq!(parsed.layout.params[1].name, "rough_range");
+    assert_eq!(parsed.layout.params[1].offset, 16);
+    assert_eq!(parsed.layout.params[2].name, "roughness");
+    assert_eq!(parsed.layout.params[2].offset, 24);
+    assert_eq!(parsed.layout.stride_bytes, 32);
+
+    assert_eq!(parsed.layout.textures.len(), 2);
+    assert_eq!(parsed.layout.textures[0].binding, 1);
+    assert!(parsed.layout.textures[0].expected_srgb);
+    assert_eq!(parsed.layout.textures[0].default_fallback, TextureFallback::White);
+    assert_eq!(parsed.layout.textures[1].binding, 2);
+    assert_eq!(parsed.layout.textures[1].dim, TextureDim::D2Array);
+    assert_eq!(parsed.layout.samplers.len(), 1);
+    assert_eq!(parsed.layout.samplers[0].binding, 3);
+    assert_eq!(parsed.layout.samplers[0].default_desc.anisotropy, 8);
+
+    // Check UTF-8 Chinese UI schema extraction
+    let ui_base = parsed.ui_schema.params.iter().find(|p| p.name == "base_color").unwrap();
+    assert_eq!(ui_base.display_name, "基础颜色");
+    assert_eq!(ui_base.group, "表面属性");
+    assert_eq!(ui_base.widget, UiWidgetKind::Color { hdr: false });
+
+    let ui_rough = parsed.ui_schema.params.iter().find(|p| p.name == "roughness").unwrap();
+    assert_eq!(ui_rough.display_name, "基础粗糙度");
+    assert_eq!(ui_rough.tooltip, "控制高光扩散程度");
+    assert_eq!(ui_rough.widget, UiWidgetKind::Slider { min: 0.04, max: 1.0 });
+
+    let ui_tex = parsed.ui_schema.textures.iter().find(|t| t.name == "albedo_map").unwrap();
+    assert_eq!(ui_tex.display_name, "漫反射贴图");
+    assert_eq!(ui_tex.channel_hints[0].as_deref(), Some("基础色"));
+    assert_eq!(ui_tex.channel_hints[3].as_deref(), Some("不透明度"));
+    assert_eq!(ui_tex.bind_keyword.as_deref(), Some("USE_ALBEDO_MAP"));
+}
+
+#[test]
+fn auto_keyword_scope_wpo_fallback_gating_nested_dedup_and_active_reflection() {
+    let mut files = stub_engine_modules();
+    files.insert(
+        "assets/shaders/foliage.shader.toml".into(),
+        "name = \"WindFoliage\"\nsource = \"foliage.wesl\"\n"
+            .as_bytes()
+            .to_vec(),
+    );
+    files.insert(
+        "assets/shaders/foliage.wesl".into(),
+        r#"
+import falx::surface::{VertexIn, VertexOutput, FragmentIn, SurfaceData, default_vertex_output, default_surface};
+
+@shader(shading_model(foliage), blend(opaque), cull(none))
+@material_params
+struct MaterialParams {
+    @default(vec4(0.3, 0.7, 0.2, 1.0))
+    @color
+    base_color: vec4<f32>,
+
+    @default(0.15)
+    @range(0.0, 1.0)
+    wind_strength: f32,
+
+    @default(0.5)
+    @range(0.0, 1.0)
+    detail_strength: f32,
+};
+
+@material_texture
+@srgb
+@default_tex(white)
+var albedo_map: texture_2d<f32>;
+
+@material_texture
+@default_tex(flat_normal)
+var detail_map: texture_2d<f32>;
+
+@keyword
+override USE_WIND: bool = false;
+
+@keyword
+override USE_DETAIL: bool = false;
+
+@keyword
+override USE_DETAIL_NORMAL: bool = false;
+
+fn eval_vertex(in_v: VertexIn, mat: MaterialParams) -> VertexOutput {
+    var out = default_vertex_output();
+    if (USE_WIND) {
+        out.world_offset = vec3<f32>(sin(in_v.time + in_v.world_pos.x) * mat.wind_strength, 0.0, 0.0);
+    }
+    return out;
+}
+
+fn eval_alpha_clip(in_f: FragmentIn, mat: MaterialParams) -> f32 {
+    return textureSample(albedo_map, sampler_linear_repeat, in_f.uv0).a * mat.base_color.a;
+}
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    let tex = textureSample(albedo_map, sampler_linear_repeat, in_f.uv0);
+    s.base_color = mat.base_color.rgb * tex.rgb;
+    s.alpha = tex.a * mat.base_color.a;
+    if (USE_DETAIL) {
+        s.roughness = clamp(0.5 - mat.detail_strength * 0.2, 0.04, 1.0);
+        if (USE_DETAIL_NORMAL) {
+            let dn = textureSample(detail_map, sampler_linear_repeat, in_f.uv0 * 4.0).xyz;
+            s.normal_ws = normalize(in_f.world_normal + dn * 0.1);
+        }
+    }
+    return s;
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+
+    let mk_set = |wind: bool, detail: bool, detail_n: bool, mask: bool| {
+        BTreeMap::from([
+            ("USE_WIND".into(), VariantValue::Bool(wind)),
+            ("USE_DETAIL".into(), VariantValue::Bool(detail)),
+            ("USE_DETAIL_NORMAL".into(), VariantValue::Bool(detail_n)),
+            ("USE_ALPHA_MASK".into(), VariantValue::Bool(mask)),
+        ])
+    };
+    let req = ShaderCompileRequestV2 {
+        manifest_path: "assets/shaders/foliage.shader.toml".into(),
+        variant_sets: vec![
+            mk_set(false, false, false, false),
+            mk_set(false, false, true, false), // nested dead USE_DETAIL_NORMAL -> must dedup with above!
+            mk_set(true, true, true, false),   // WPO active -> MUST NOT fallback to default!
+            mk_set(false, false, false, true), // AlphaClip active -> MUST NOT fallback to default!
+        ],
+        platform: None,
+        quality: None,
+    };
+
+    let res = compile_single_shader_v2(crate::workspace_root(), &files, &req, ShaderTarget::Web)
+        .unwrap();
+
+    // 1. Auto keyword scope inference:
+    // Shadow / PreDepth / Velocity / Planar MUST include USE_WIND and MUST EXCLUDE shading-only USE_DETAIL / USE_DETAIL_NORMAL!
+    for geo_pass in ["shadow", "pre_depth", "velocity", "planar"] {
+        let scope = &res.entry.inferred_pass_keywords[geo_pass];
+        assert!(scope.contains(&"USE_WIND".to_owned()), "{geo_pass} missing USE_WIND: {scope:?}");
+        assert!(
+            !scope.contains(&"USE_DETAIL".to_owned()) && !scope.contains(&"USE_DETAIL_NORMAL".to_owned()),
+            "{geo_pass} leaked shading-only keywords: {scope:?}"
+        );
+    }
+    let fwd_scope = &res.entry.inferred_pass_keywords["forward"];
+    assert!(fwd_scope.contains(&"USE_WIND".to_owned()));
+    assert!(fwd_scope.contains(&"USE_DETAIL".to_owned()));
+    assert!(fwd_scope.contains(&"USE_DETAIL_NORMAL".to_owned()));
+
+    // 2. Strict WPO & AlphaClip Default-fallback gating on shadow pass!
+    let shadow_vars: Vec<_> = res.entry.variants.iter().filter(|v| v.pass == "shadow").collect();
+    let v_rigid = shadow_vars
+        .iter()
+        .find(|v| {
+            v.values.get("USE_WIND") == Some(&VariantValue::Bool(false))
+                && v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(false))
+        })
+        .unwrap();
+    assert!(!v_rigid.capabilities.has_wpo);
+    assert!(!v_rigid.capabilities.has_alpha_clip);
+    assert!(v_rigid.capabilities.can_fallback_default_shadow_depth);
+
+    let v_wind = shadow_vars
+        .iter()
+        .find(|v| {
+            v.values.get("USE_WIND") == Some(&VariantValue::Bool(true))
+                && v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(false))
+        })
+        .unwrap();
+    assert!(v_wind.capabilities.has_wpo);
+    assert!(!v_wind.capabilities.can_fallback_default_shadow_depth);
+
+    let v_mask = shadow_vars
+        .iter()
+        .find(|v| {
+            v.values.get("USE_WIND") == Some(&VariantValue::Bool(false))
+                && v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(true))
+        })
+        .unwrap();
+    assert!(v_mask.capabilities.has_alpha_clip);
+    assert!(!v_mask.capabilities.can_fallback_default_shadow_depth);
+    assert_eq!(v_mask.role, "shadow_mask");
+
+    // 3. Nested dead keyword Blake3 IR dedup + Active param/texture reflection on forward pass!
+    let fwd_vars: Vec<_> = res.entry.variants.iter().filter(|v| v.pass == "forward").collect();
+    let f_no_detail_a = fwd_vars
+        .iter()
+        .find(|v| {
+            v.values.get("USE_DETAIL") == Some(&VariantValue::Bool(false))
+                && v.values.get("USE_DETAIL_NORMAL") == Some(&VariantValue::Bool(false))
+                && v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(false))
+        })
+        .unwrap();
+    let f_no_detail_b = fwd_vars
+        .iter()
+        .find(|v| {
+            v.values.get("USE_DETAIL") == Some(&VariantValue::Bool(false))
+                && v.values.get("USE_DETAIL_NORMAL") == Some(&VariantValue::Bool(true))
+                && v.values.get("USE_ALPHA_MASK") == Some(&VariantValue::Bool(false))
+        })
+        .unwrap();
+    // Exact same fragment blob_index because USE_DETAIL=false pruned USE_DETAIL_NORMAL completely!
+    assert_eq!(f_no_detail_a.stages[1].blob_index, f_no_detail_b.stages[1].blob_index);
+
+    // Active param/texture reflection: detail_strength & detail_map absent when USE_DETAIL=false, present when true!
+    let detail_param_idx = res.entry.layout.param_index("detail_strength").unwrap() as u16;
+    let detail_tex_idx = res
+        .entry
+        .layout
+        .textures
+        .iter()
+        .position(|t| t.name == "detail_map")
+        .unwrap() as u16;
+    assert!(!f_no_detail_a.capabilities.active_params.contains(&detail_param_idx));
+    assert!(!f_no_detail_a.capabilities.active_textures.contains(&detail_tex_idx));
+
+    let f_full = fwd_vars
+        .iter()
+        .find(|v| v.values.get("USE_DETAIL") == Some(&VariantValue::Bool(true)))
+        .unwrap();
+    assert!(f_full.capabilities.active_params.contains(&detail_param_idx));
+    assert!(f_full.capabilities.active_textures.contains(&detail_tex_idx));
+
+    // 4. Audit & FLXSHD02 binary roundtrip
+    let audit = summarize_shader_audit(&res);
+    assert!(audit.dedup_ratio > 0.0, "expected Blake3 blob dedup > 0: {audit:?}");
+    let lib = build_library_v2(crate::workspace_root(), &files, &[req], ShaderTarget::Web, true).unwrap();
+    let bin = lib.encode().unwrap();
+    let dec = ShaderLibraryV2::decode(&bin).unwrap();
+    assert_eq!(dec, lib);
+}
+
+#[test]
+fn rejects_exceeding_webgpu_16_sampled_textures_per_stage() {
+    let mut files = stub_engine_modules();
+    files.insert(
+        "assets/shaders/too_many.shader.toml".into(),
+        "name = \"TooMany\"\nsource = \"too_many.wesl\"\n"
+            .as_bytes()
+            .to_vec(),
+    );
+    // Forward Group 0 already binds 8 sampled textures + Group 2 binds 2 = 10; adding 7 active material textures = 17 > 16!
+    let mut wesl = String::from(
+        "import falx::surface::{FragmentIn, SurfaceData, default_surface};\n\
+         @shader(shading_model(default_lit))\n\
+         @material_params struct MaterialParams { @default(1.0) s: f32 };\n",
+    );
+    for i in 0..7 {
+        wesl.push_str(&format!(
+            "@material_texture var t{i}: texture_2d<f32>;\n"
+        ));
+    }
+    wesl.push_str("fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {\n    var s = default_surface(in_f);\n    var acc = vec3<f32>(0.0);\n");
+    for i in 0..7 {
+        wesl.push_str(&format!(
+            "    acc += textureSample(t{i}, sampler_linear_repeat, in_f.uv0).rgb;\n"
+        ));
+    }
+    wesl.push_str("    s.base_color = acc;\n    return s;\n}\n");
+    files.insert("assets/shaders/too_many.wesl".into(), wesl.into_bytes());
+
+    let err = compile_single_shader_v2(
+        crate::workspace_root(),
+        &files,
+        &ShaderCompileRequestV2::default_only("assets/shaders/too_many.shader.toml"),
+        ShaderTarget::Web,
+    )
+    .unwrap_err();
+    assert!(
+        err.message.contains("exceeding WebGPU baseline limit of 16"),
+        "{err}"
+    );
+    assert_eq!(err.file, "assets/shaders/too_many.wesl");
+}
+
+#[test]
+fn condcomp_if_scope_extra_pass_stripper_spirv_and_line_diagnostics() {
+    let mut files = stub_engine_modules();
+    files.insert(
+        "assets/shaders/toon.shader.toml".into(),
+        r#"
+name = "ToonOutline"
+source = "toon.wesl"
+
+[stripper]
+exclude = [
+    { USE_GLOW = true, USE_RIM = true }
+]
+skip_passes = ["planar"]
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    files.insert(
+        "assets/shaders/toon.wesl".into(),
+        r#"
+import falx::surface::{VertexIn, VertexOutput, FragmentIn, SurfaceData, LightingContext, default_vertex_output, default_surface};
+
+@shader(shading_model(custom_forward), blend(opaque), cull(back))
+@material_params
+struct MaterialParams {
+    @default(vec4(0.8, 0.2, 0.2, 1.0))
+    @color
+    base_color: vec4<f32>,
+
+    @default(0.03)
+    @range(0.0, 0.2)
+    outline_width: f32,
+};
+
+@keyword
+override USE_RIM: bool = false;
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    s.base_color = mat.base_color.rgb;
+    @if(USE_GLOW) {
+        s.emissive = vec3<f32>(0.5, 0.1, 0.0);
+    }
+    return s;
+}
+
+fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) -> vec4<f32> {
+    var col = s.base_color + s.emissive;
+    if (USE_RIM) {
+        let rim = pow(1.0 - max(dot(normalize(s.normal_ws), ctx.view_dir), 0.0), 3.0);
+        col += vec3<f32>(rim);
+    }
+    return vec4<f32>(col, s.alpha);
+}
+
+@extra_pass(name(outline), stage(vertex), cull(front), blend(opaque))
+fn outline_vs(in_v: VertexIn, mat: MaterialParams) -> VertexOutput {
+    var out = default_vertex_output();
+    out.world_offset = in_v.world_normal * mat.outline_width;
+    return out;
+}
+
+@extra_pass(name(outline), stage(fragment), cull(front), blend(opaque))
+fn outline_fs(in_f: FragmentIn, mat: MaterialParams) -> vec4<f32> {
+    return vec4<f32>(0.05, 0.05, 0.05, 1.0);
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+
+    let req = ShaderCompileRequestV2 {
+        manifest_path: "assets/shaders/toon.shader.toml".into(),
+        variant_sets: vec![
+            BTreeMap::from([
+                ("USE_GLOW".into(), VariantValue::Bool(false)),
+                ("USE_RIM".into(), VariantValue::Bool(false)),
+            ]),
+            BTreeMap::from([
+                ("USE_GLOW".into(), VariantValue::Bool(true)),
+                ("USE_RIM".into(), VariantValue::Bool(false)),
+            ]),
+            BTreeMap::from([
+                ("USE_GLOW".into(), VariantValue::Bool(true)),
+                ("USE_RIM".into(), VariantValue::Bool(true)), // stripped by [stripper] exclude!
+            ]),
+        ],
+        platform: Some("mobile".into()),
+        quality: None,
+    };
+
+    let res = compile_single_shader_v2(crate::workspace_root(), &files, &req, ShaderTarget::Vulkan)
+        .unwrap();
+
+    // CustomForward does not synthesize gbuffer; `[stripper] skip_passes` skips planar; `@extra_pass` synthesizes outline
+    assert!(!res.entry.inferred_pass_keywords.contains_key("gbuffer"));
+    assert!(!res.entry.inferred_pass_keywords.contains_key("planar"));
+    assert!(res.entry.inferred_pass_keywords.contains_key("outline"));
+
+    // `@if(USE_GLOW)` AND `override USE_RIM` are inferred on forward;
+    // `eval_custom_lighting`'s `USE_RIM` never leaks into shadow, and neither leaks into `@extra_pass` outline.
+    let fwd_scope = &res.entry.inferred_pass_keywords["forward"];
+    assert!(fwd_scope.contains(&"USE_GLOW".to_owned()), "{fwd_scope:?}");
+    assert!(fwd_scope.contains(&"USE_RIM".to_owned()), "{fwd_scope:?}");
+    let shadow_scope = &res.entry.inferred_pass_keywords["shadow"];
+    assert!(!shadow_scope.contains(&"USE_RIM".to_owned()), "{shadow_scope:?}");
+    let outline_scope = &res.entry.inferred_pass_keywords["outline"];
+    assert!(!outline_scope.contains(&"USE_GLOW".to_owned()), "{outline_scope:?}");
+    assert!(!outline_scope.contains(&"USE_RIM".to_owned()), "{outline_scope:?}");
+
+    // Even without `eval_alpha_clip`, opaque shadow variants (USE_ALPHA_MASK=false) collapse to the exact same SPIR-V blob!
+    let shadow_vars: Vec<_> = res.entry.variants.iter().filter(|v| v.pass == "shadow").collect();
+    assert!(shadow_vars.len() >= 2);
+    assert_eq!(shadow_vars[0].stages[1].blob_index, shadow_vars[1].stages[1].blob_index);
+
+    // [stripper] exclude removed the (USE_GLOW=true, USE_RIM=true) tuple, leaving 2 forward variants
+    let fwd_vars: Vec<_> = res.entry.variants.iter().filter(|v| v.pass == "forward").collect();
+    assert_eq!(fwd_vars.len(), 2);
+    assert!(!fwd_vars[0].capabilities.supports_deferred);
+
+    // Extra pass outline synthesized with `extra_outline` role
+    let outline_vars: Vec<_> = res.entry.variants.iter().filter(|v| v.pass == "outline").collect();
+    assert_eq!(outline_vars.len(), 1);
+    assert_eq!(outline_vars[0].role, "extra_outline");
+
+    // Vulkan SPIR-V blobs start with valid SPIR-V magic word 0x07230203
+    assert!(!res.blobs.is_empty());
+    for blob in &res.blobs {
+        match &blob.payload {
+            falx_runtime::fileloader::shader_v2::StageBlobPayload::Spirv(words) => {
+                assert_eq!(words.first().copied(), Some(0x0723_0203));
+            }
+            other => panic!("expected Spirv artifact, got {other:?}"),
+        }
+    }
+
+    // Broken `.wesl` reports structured file + line diagnostic back-mapped into user source
+    files.insert(
+        "assets/shaders/broken.shader.toml".into(),
+        "name = \"Broken\"\nsource = \"broken.wesl\"\n".as_bytes().to_vec(),
+    );
+    files.insert(
+        "assets/shaders/broken.wesl".into(),
+        "import falx::surface::{FragmentIn, SurfaceData, default_surface};\n\
+         @shader(shading_model(default_lit))\n\
+         @material_params struct MaterialParams { @default(1.0) x: f32 };\n\
+         fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {\n\
+             var s = default_surface(in_f);\n\
+             s.roughness = undefined_symbol_here;\n\
+             return s;\n\
+         }\n"
+            .as_bytes()
+            .to_vec(),
+    );
+    let err = compile_single_shader_v2(
+        crate::workspace_root(),
+        &files,
+        &ShaderCompileRequestV2::default_only("assets/shaders/broken.shader.toml"),
+        ShaderTarget::Web,
+    )
+    .unwrap_err();
+    assert_eq!(err.file, "assets/shaders/broken.wesl");
+    assert!(err.line >= 1, "expected valid line number, got {err}");
+}

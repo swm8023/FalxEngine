@@ -1,0 +1,588 @@
+//! Standard 6-Pass + `@extra_pass` virtual WESL wrapper synthesis for Surface 2.0 shaders.
+//!
+//! Each generated pass imports the cleaned user `.wesl` module and ONLY invokes the hooks
+//! relevant to that pass so WESL stripping + Naga DCE naturally eliminate irrelevant keywords,
+//! textures, and lighting logic from Shadow / PreDepth / Velocity / Planar passes.
+
+use crate::frontend::ParsedSurfaceShader;
+use falx_runtime::fileloader::{
+    material_v2::MaterialRenderState,
+    shader_v2::ShadingModelId,
+};
+
+#[derive(Clone, Debug)]
+pub struct SynthesizedPass {
+    pub pass_name: String,
+    pub role: String,
+    pub vertex_entry: String,
+    pub fragment_entry: Option<String>,
+    pub wrapper_wesl: String,
+    pub default_render_state: MaterialRenderState,
+}
+
+/// Synthesizes all applicable passes (`forward`, `gbuffer`, `shadow`, `pre_depth`, `velocity`,
+/// `planar`, plus any `@extra_pass`) for a parsed 2.0 Surface Shader.
+///
+/// The `user_module_path` is the WESL import path of the cleaned user `.wesl` module
+/// (e.g. `package::__falx_user_surface`).
+pub fn synthesize_surface_passes(
+    parsed: &ParsedSurfaceShader,
+    user_module_path: &str,
+) -> Vec<SynthesizedPass> {
+    let mut passes = Vec::new();
+    let is_transparent = parsed.default_render_state.blend.is_transparent();
+    let has_wpo = parsed.hooks.eval_vertex;
+    let has_alpha_clip = parsed.hooks.eval_alpha_clip;
+    let is_custom_forward = parsed.shading_model == ShadingModelId::CustomForward;
+
+    let forward_role = if is_transparent {
+        "forward_transparent"
+    } else {
+        "forward_opaque"
+    };
+
+    // Common vertex transform expression invoking user's optional `eval_vertex(vin, mat)`.
+    let vertex_hook_call = if has_wpo {
+        format!(
+            "    let vout = {user_module_path}::eval_vertex(vin, mat);\n\
+             let world_pos = base_world + vout.world_offset;\n"
+        )
+    } else {
+        "    let world_pos = base_world;\n".to_owned()
+    };
+
+    let prev_vertex_hook_call = if has_wpo {
+        format!(
+            "    var prev_vin = vin;\n\
+             prev_vin.time = user_globals.time.y;\n\
+             prev_vin.prev_time = user_globals.time.y;\n\
+             let prev_vout = {user_module_path}::eval_vertex(prev_vin, mat);\n\
+             let prev_world_pos = (obj.previous_model * vec4<f32>(position, 1.0)).xyz + prev_vout.world_offset;\n"
+        )
+    } else {
+        "    let prev_world_pos = (obj.previous_model * vec4<f32>(position, 1.0)).xyz;\n".to_owned()
+    };
+
+    let cutout_eval = if has_alpha_clip {
+        format!("let alpha_val = {user_module_path}::eval_alpha_clip(fin, mat);")
+    } else {
+        format!("let alpha_val = {user_module_path}::eval_surface(fin, mat).alpha;")
+    };
+
+    let sm_u32 = parsed.shading_model as u32;
+
+    // 1. FORWARD PASS
+    let forward_lighting_body = if is_custom_forward {
+        format!(
+            "    let ctx = falx::passes::make_lighting_context(fin);\n\
+             return {user_module_path}::eval_custom_lighting(fin, surface, ctx);"
+        )
+    } else {
+        format!(
+            "    return falx::passes::evaluate_forward_surface(fin, surface, {sm_u32}u, obj);"
+        )
+    };
+
+    let forward_wesl = format!(
+        r#"import falx::scene_common::{{View, Object, UserGlobals, user_globals, sampler_linear_repeat, sampler_linear_clamp, sampler_nearest_clamp, sampler_aniso_repeat, transform_world_position, transform_world_normal, transform_world_tangent, outside_planar_clip}};
+import falx::surface::{{VertexIn, FragmentIn, SurfaceData, make_vertex_in, make_fragment_in}};
+import falx::passes::{{view, objects, evaluate_forward_surface, make_lighting_context}};
+import {user_module_path};
+
+override USE_ALPHA_MASK: bool = false;
+override USE_PLANAR_CLIP: bool = false;
+
+struct FalxForwardVarying {{
+    @invariant @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) world_tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) @interpolate(flat) draw_ids: vec2<u32>,
+}};
+
+@vertex
+fn falx_forward_vs(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) extra: vec4<f32>,
+    @location(7) draw_ids: vec2<u32>,
+) -> FalxForwardVarying {{
+    let obj = objects[draw_ids.x];
+    let mat = {user_module_path}::materials[draw_ids.y];
+    let base_world = transform_world_position(obj, position).xyz;
+    let world_n = normalize(transform_world_normal(obj, normal));
+    let world_t = transform_world_tangent(obj, tangent);
+    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+{vertex_hook_call}    let clip = view.view_projection * vec4<f32>(world_pos, 1.0);
+    return FalxForwardVarying(clip, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+}}
+
+@fragment
+fn falx_forward_fs(v: FalxForwardVarying, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {{
+    if (USE_PLANAR_CLIP) {{
+        if (outside_planar_clip(view.planar_plane, v.world_pos)) {{
+            discard;
+        }}
+    }}
+    let obj = objects[v.draw_ids.x];
+    let mat = {user_module_path}::materials[v.draw_ids.y];
+    let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, view.eye.xyz, v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+    let surface = {user_module_path}::eval_surface(fin, mat);
+    if (USE_ALPHA_MASK) {{
+        if (surface.alpha < surface.alpha_cutoff) {{
+            discard;
+        }}
+    }}
+{forward_lighting_body}
+}}
+"#
+    );
+
+    passes.push(SynthesizedPass {
+        pass_name: "forward".into(),
+        role: forward_role.into(),
+        vertex_entry: "falx_forward_vs".into(),
+        fragment_entry: Some("falx_forward_fs".into()),
+        wrapper_wesl: forward_wesl,
+        default_render_state: parsed.default_render_state,
+    });
+
+    // 2. DEFERRED GBUFFER PASS (when ShadingModel supports Deferred & not transparent)
+    if parsed.shading_model.supports_deferred() && !is_transparent {
+        let mut gbuffer_state = parsed.default_render_state;
+        gbuffer_state.depth_write = false;
+        let gbuffer_wesl = format!(
+            r#"import falx::scene_common::{{View, Object, UserGlobals, user_globals, sampler_linear_clamp, transform_world_position, transform_world_normal, transform_world_tangent}};
+import falx::surface::{{VertexIn, FragmentIn, SurfaceData, make_vertex_in, make_fragment_in}};
+import falx::gbuffer::{{GBufferOutputs}};
+import falx::passes::{{view, objects, pack_surface_gbuffer}};
+import {user_module_path};
+
+override USE_ALPHA_MASK: bool = false;
+
+struct FalxGBufferVarying {{
+    @invariant @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) world_tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) @interpolate(flat) draw_ids: vec2<u32>,
+}};
+
+@vertex
+fn falx_gbuffer_vs(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) extra: vec4<f32>,
+    @location(7) draw_ids: vec2<u32>,
+) -> FalxGBufferVarying {{
+    let obj = objects[draw_ids.x];
+    let mat = {user_module_path}::materials[draw_ids.y];
+    let base_world = transform_world_position(obj, position).xyz;
+    let world_n = normalize(transform_world_normal(obj, normal));
+    let world_t = transform_world_tangent(obj, tangent);
+    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+{vertex_hook_call}    let clip = view.view_projection * vec4<f32>(world_pos, 1.0);
+    return FalxGBufferVarying(clip, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+}}
+
+@fragment
+fn falx_gbuffer_fs(v: FalxGBufferVarying, @builtin(front_facing) front_facing: bool) -> GBufferOutputs {{
+    let obj = objects[v.draw_ids.x];
+    let mat = {user_module_path}::materials[v.draw_ids.y];
+    let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, view.eye.xyz, v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+    let surface = {user_module_path}::eval_surface(fin, mat);
+    if (USE_ALPHA_MASK) {{
+        if (surface.alpha < surface.alpha_cutoff) {{
+            discard;
+        }}
+    }}
+    return pack_surface_gbuffer(fin, surface, {sm_u32}u, obj);
+}}
+"#
+        );
+        passes.push(SynthesizedPass {
+            pass_name: "gbuffer".into(),
+            role: "deferred".into(),
+            vertex_entry: "falx_gbuffer_vs".into(),
+            fragment_entry: Some("falx_gbuffer_fs".into()),
+            wrapper_wesl: gbuffer_wesl,
+            default_render_state: gbuffer_state,
+        });
+    }
+
+    // 3. SHADOW PASS (auto-derived; only invokes eval_vertex and conditional cutout)
+    if !is_transparent {
+        let shadow_wesl = format!(
+            r#"import falx::scene_common::{{ShadowView, Object, UserGlobals, user_globals, transform_world_position, transform_world_normal, transform_world_tangent}};
+import falx::surface::{{VertexIn, FragmentIn, make_vertex_in, make_fragment_in}};
+import {user_module_path};
+
+override USE_ALPHA_MASK: bool = false;
+
+@group(0) @binding(0) var<uniform> shadow: ShadowView;
+
+@group(2) @binding(0) var<storage, read> objects: array<Object>;
+
+struct FalxShadowVarying {{
+    @invariant @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) world_tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) @interpolate(flat) draw_ids: vec2<u32>,
+}};
+
+@vertex
+fn falx_shadow_vs(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) extra: vec4<f32>,
+    @location(7) draw_ids: vec2<u32>,
+) -> FalxShadowVarying {{
+    let obj = objects[draw_ids.x];
+    let mat = {user_module_path}::materials[draw_ids.y];
+    let base_world = transform_world_position(obj, position).xyz;
+    let world_n = normalize(transform_world_normal(obj, normal));
+    let world_t = transform_world_tangent(obj, tangent);
+    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+{vertex_hook_call}    let clip = shadow.light_view_projection * vec4<f32>(world_pos, 1.0);
+    return FalxShadowVarying(clip, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+}}
+
+@fragment
+fn falx_shadow_fs(v: FalxShadowVarying, @builtin(front_facing) front_facing: bool) {{
+    if (USE_ALPHA_MASK) {{
+        let obj = objects[v.draw_ids.x];
+        let mat = {user_module_path}::materials[v.draw_ids.y];
+        let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, vec3<f32>(0.0), v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+        {cutout_eval}
+        if (alpha_val < 0.5) {{
+            discard;
+        }}
+    }}
+}}
+"#
+        );
+        passes.push(SynthesizedPass {
+            pass_name: "shadow".into(),
+            role: "shadow_depth".into(),
+            vertex_entry: "falx_shadow_vs".into(),
+            fragment_entry: Some("falx_shadow_fs".into()),
+            wrapper_wesl: shadow_wesl,
+            default_render_state: parsed.default_render_state,
+        });
+
+        // 4. PRE-DEPTH PASS
+        let pre_depth_wesl = format!(
+            r#"import falx::scene_common::{{GeometryView, Object, UserGlobals, user_globals, transform_world_position, transform_world_normal, transform_world_tangent}};
+import falx::surface::{{VertexIn, FragmentIn, make_vertex_in, make_fragment_in}};
+import {user_module_path};
+
+override USE_ALPHA_MASK: bool = false;
+
+@group(0) @binding(0) var<uniform> geometry: GeometryView;
+
+@group(2) @binding(0) var<storage, read> objects: array<Object>;
+
+struct FalxDepthVarying {{
+    @invariant @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) world_tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) @interpolate(flat) draw_ids: vec2<u32>,
+}};
+
+@vertex
+fn falx_pre_depth_vs(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) extra: vec4<f32>,
+    @location(7) draw_ids: vec2<u32>,
+) -> FalxDepthVarying {{
+    let obj = objects[draw_ids.x];
+    let mat = {user_module_path}::materials[draw_ids.y];
+    let base_world = transform_world_position(obj, position).xyz;
+    let world_n = normalize(transform_world_normal(obj, normal));
+    let world_t = transform_world_tangent(obj, tangent);
+    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+{vertex_hook_call}    let clip = geometry.vp * vec4<f32>(world_pos, 1.0);
+    return FalxDepthVarying(clip, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+}}
+
+@fragment
+fn falx_pre_depth_fs(v: FalxDepthVarying, @builtin(front_facing) front_facing: bool) {{
+    if (USE_ALPHA_MASK) {{
+        let obj = objects[v.draw_ids.x];
+        let mat = {user_module_path}::materials[v.draw_ids.y];
+        let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, vec3<f32>(0.0), v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+        {cutout_eval}
+        if (alpha_val < 0.5) {{
+            discard;
+        }}
+    }}
+}}
+"#
+        );
+        passes.push(SynthesizedPass {
+            pass_name: "pre_depth".into(),
+            role: "pre_depth_opaque".into(),
+            vertex_entry: "falx_pre_depth_vs".into(),
+            fragment_entry: Some("falx_pre_depth_fs".into()),
+            wrapper_wesl: pre_depth_wesl,
+            default_render_state: parsed.default_render_state,
+        });
+
+        // 5. VELOCITY PASS (curr + prev WPO motion vectors for TAA)
+        let velocity_wesl = format!(
+            r#"import falx::scene_common::{{GeometryView, Object, UserGlobals, user_globals, transform_world_position, transform_world_normal, transform_world_tangent}};
+import falx::surface::{{VertexIn, FragmentIn, make_vertex_in, make_fragment_in}};
+import {user_module_path};
+
+override USE_ALPHA_MASK: bool = false;
+
+@group(0) @binding(0) var<uniform> geometry: GeometryView;
+
+@group(2) @binding(0) var<storage, read> objects: array<Object>;
+
+struct FalxVelocityVarying {{
+    @invariant @builtin(position) clip_pos: vec4<f32>,
+    @location(0) now_clip: vec4<f32>,
+    @location(1) old_clip: vec4<f32>,
+    @location(2) world_pos: vec3<f32>,
+    @location(3) world_normal: vec3<f32>,
+    @location(4) world_tangent: vec4<f32>,
+    @location(5) uv0: vec2<f32>,
+    @location(6) uv1: vec2<f32>,
+    @location(7) color: vec4<f32>,
+    @location(8) @interpolate(flat) draw_ids: vec2<u32>,
+}};
+
+@vertex
+fn falx_velocity_vs(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) extra: vec4<f32>,
+    @location(7) draw_ids: vec2<u32>,
+) -> FalxVelocityVarying {{
+    let obj = objects[draw_ids.x];
+    let mat = {user_module_path}::materials[draw_ids.y];
+    let base_world = transform_world_position(obj, position).xyz;
+    let world_n = normalize(transform_world_normal(obj, normal));
+    let world_t = transform_world_tangent(obj, tangent);
+    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+{vertex_hook_call}{prev_vertex_hook_call}    let now_c = geometry.vp * vec4<f32>(world_pos, 1.0);
+    let old_c = geometry.previous_vp * vec4<f32>(prev_world_pos, 1.0);
+    return FalxVelocityVarying(now_c, now_c, old_c, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+}}
+
+@fragment
+fn falx_velocity_fs(v: FalxVelocityVarying, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {{
+    let obj = objects[v.draw_ids.x];
+    if (USE_ALPHA_MASK) {{
+        let mat = {user_module_path}::materials[v.draw_ids.y];
+        let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, vec3<f32>(0.0), v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+        {cutout_eval}
+        if (alpha_val < 0.5) {{
+            discard;
+        }}
+    }}
+    if (obj.flags.x < 0.5 || v.old_clip.w <= 0.00001) {{
+        return vec4<f32>(0.0);
+    }}
+    let s = vec2<f32>(0.5, -0.5);
+    let current = v.now_clip.xy / v.now_clip.w * s - geometry.jitter.xy;
+    let previous = v.old_clip.xy / v.old_clip.w * s - geometry.jitter.zw;
+    return vec4<f32>(current - previous, min(v.old_clip.w, 65504.0), 1.0);
+}}
+"#
+        );
+        passes.push(SynthesizedPass {
+            pass_name: "velocity".into(),
+            role: "velocity_opaque".into(),
+            vertex_entry: "falx_velocity_vs".into(),
+            fragment_entry: Some("falx_velocity_fs".into()),
+            wrapper_wesl: velocity_wesl,
+            default_render_state: parsed.default_render_state,
+        });
+
+        // 6. PLANAR DEPTH PASS
+        let planar_wesl = format!(
+            r#"import falx::scene_common::{{Object, UserGlobals, user_globals, transform_world_position, transform_world_normal, transform_world_tangent, outside_planar_clip}};
+import falx::surface::{{VertexIn, FragmentIn, make_vertex_in, make_fragment_in}};
+import {user_module_path};
+
+override USE_ALPHA_MASK: bool = false;
+
+struct PlanarDepthView {{
+    vp: mat4x4<f32>,
+    clip_plane: vec4<f32>,
+}};
+@group(0) @binding(0) var<uniform> planar_geometry: PlanarDepthView;
+
+@group(2) @binding(0) var<storage, read> objects: array<Object>;
+
+struct FalxPlanarVarying {{
+    @invariant @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) world_tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) @interpolate(flat) draw_ids: vec2<u32>,
+}};
+
+@vertex
+fn falx_planar_vs(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) extra: vec4<f32>,
+    @location(7) draw_ids: vec2<u32>,
+) -> FalxPlanarVarying {{
+    let obj = objects[draw_ids.x];
+    let mat = {user_module_path}::materials[draw_ids.y];
+    let base_world = transform_world_position(obj, position).xyz;
+    let world_n = normalize(transform_world_normal(obj, normal));
+    let world_t = transform_world_tangent(obj, tangent);
+    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+{vertex_hook_call}    let clip = planar_geometry.vp * vec4<f32>(world_pos, 1.0);
+    return FalxPlanarVarying(clip, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+}}
+
+@fragment
+fn falx_planar_fs(v: FalxPlanarVarying, @builtin(front_facing) front_facing: bool) {{
+    if (outside_planar_clip(planar_geometry.clip_plane, v.world_pos)) {{
+        discard;
+    }}
+    if (USE_ALPHA_MASK) {{
+        let obj = objects[v.draw_ids.x];
+        let mat = {user_module_path}::materials[v.draw_ids.y];
+        let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, vec3<f32>(0.0), v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+        {cutout_eval}
+        if (alpha_val < 0.5) {{
+            discard;
+        }}
+    }}
+}}
+"#
+        );
+        passes.push(SynthesizedPass {
+            pass_name: "planar".into(),
+            role: "pre_depth_planar_opaque".into(),
+            vertex_entry: "falx_planar_vs".into(),
+            fragment_entry: Some("falx_planar_fs".into()),
+            wrapper_wesl: planar_wesl,
+            default_render_state: parsed.default_render_state,
+        });
+    }
+
+    // 7. EXTRA PASSES (e.g. Toon Outline / Shield Overlay sharing `@group(1)` Material layout)
+    for extra in &parsed.extra_passes {
+        let Some(frag_fn) = &extra.fragment_fn else {
+            continue;
+        };
+        let vs_call = if let Some(vfn) = &extra.vertex_fn {
+            format!(
+                "    let vout = {user_module_path}::{vfn}(vin, mat);\n\
+                 let world_pos = base_world + vout.world_offset;\n"
+            )
+        } else {
+            vertex_hook_call.clone()
+        };
+        let extra_wesl = format!(
+            r#"import falx::scene_common::{{View, Object, UserGlobals, user_globals, transform_world_position, transform_world_normal, transform_world_tangent}};
+import falx::surface::{{VertexIn, FragmentIn, make_vertex_in, make_fragment_in}};
+import {user_module_path};
+
+@group(0) @binding(0) var<uniform> view: View;
+
+@group(2) @binding(0) var<storage, read> objects: array<Object>;
+
+struct FalxExtraVarying {{
+    @invariant @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) world_tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) @interpolate(flat) draw_ids: vec2<u32>,
+}};
+
+@vertex
+fn falx_extra_vs(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) extra: vec4<f32>,
+    @location(7) draw_ids: vec2<u32>,
+) -> FalxExtraVarying {{
+    let obj = objects[draw_ids.x];
+    let mat = {user_module_path}::materials[draw_ids.y];
+    let base_world = transform_world_position(obj, position).xyz;
+    let world_n = normalize(transform_world_normal(obj, normal));
+    let world_t = transform_world_tangent(obj, tangent);
+    let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+{vs_call}    let clip = view.view_projection * vec4<f32>(world_pos, 1.0);
+    return FalxExtraVarying(clip, world_pos, world_n, world_t, uv0, uv1, color, draw_ids);
+}}
+
+@fragment
+fn falx_extra_fs(v: FalxExtraVarying, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {{
+    let obj = objects[v.draw_ids.x];
+    let mat = {user_module_path}::materials[v.draw_ids.y];
+    let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, view.eye.xyz, v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
+    return {user_module_path}::{frag_fn}(fin, mat);
+}}
+"#
+        );
+        passes.push(SynthesizedPass {
+            pass_name: extra.desc.name.clone(),
+            role: extra.desc.role.clone(),
+            vertex_entry: "falx_extra_vs".into(),
+            fragment_entry: Some("falx_extra_fs".into()),
+            wrapper_wesl: extra_wesl,
+            default_render_state: extra.desc.render_state,
+        });
+    }
+
+    passes
+}

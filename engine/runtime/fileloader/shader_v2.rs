@@ -3,7 +3,11 @@
 
 use super::MAX_ENTRY;
 use super::material_v2::{MaterialRenderState, MaterialSamplerDesc, ParamValue};
-use super::shader::{Binding, BindingKind, CanonicalBindingSpec, EntryInput, Stage, VariantValue};
+use super::shader::{
+    Binding, BindingKind, CANONICAL_DEFERRED_OBJECT_STORAGE_GROUP2,
+    CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2, CANONICAL_MINIMAL_OBJECT_STORAGE_GROUP2,
+    CanonicalBindingSpec, EffectiveBinding, EntryInput, Stage, VariantValue,
+};
 use super::uid::AssetUid;
 use crate::foundation::{
     Error, Result,
@@ -934,10 +938,10 @@ pub const CANONICAL_V2_FORWARD_GROUP0: &[CanonicalBindingSpec] = &[
     CanonicalBindingSpec { binding: 10, name: "reflection_history", kind: BindingKind::Texture2D, vertex: false, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 11, name: "light_tiles", kind: BindingKind::Storage { read_only: true }, vertex: false, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 12, name: "user_globals", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
-    CanonicalBindingSpec { binding: 13, name: "sampler_linear_repeat", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
-    CanonicalBindingSpec { binding: 14, name: "sampler_linear_clamp", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
-    CanonicalBindingSpec { binding: 15, name: "sampler_nearest_clamp", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
-    CanonicalBindingSpec { binding: 16, name: "sampler_aniso_repeat", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 13, name: "sampler_linear_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 14, name: "sampler_linear_clamp", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 15, name: "sampler_nearest_clamp", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 16, name: "sampler_aniso_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
 ];
 
 /// Shader 2.0 Canonical Deferred BasePass `@group(0)` bindings (sparse indices match Forward).
@@ -947,11 +951,105 @@ pub const CANONICAL_V2_DEFERRED_GROUP0: &[CanonicalBindingSpec] = &[
     CanonicalBindingSpec { binding: 6, name: "ibl_sampler", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 7, name: "screen_ao", kind: BindingKind::Texture2D, vertex: false, fragment: true, has_dynamic_offset: false },
     CanonicalBindingSpec { binding: 12, name: "user_globals", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
-    CanonicalBindingSpec { binding: 13, name: "sampler_linear_repeat", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
-    CanonicalBindingSpec { binding: 14, name: "sampler_linear_clamp", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
-    CanonicalBindingSpec { binding: 15, name: "sampler_nearest_clamp", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
-    CanonicalBindingSpec { binding: 16, name: "sampler_aniso_repeat", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 13, name: "sampler_linear_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 14, name: "sampler_linear_clamp", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 15, name: "sampler_nearest_clamp", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 16, name: "sampler_aniso_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
 ];
+
+/// Shader 2.0 Canonical Shadow `@group(0)` bindings (`shadow` + `user_globals` + 4 static samplers).
+pub const CANONICAL_V2_SHADOW_GROUP0: &[CanonicalBindingSpec] = &[
+    CanonicalBindingSpec { binding: 0, name: "shadow", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 12, name: "user_globals", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 13, name: "sampler_linear_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 14, name: "sampler_linear_clamp", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 15, name: "sampler_nearest_clamp", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 16, name: "sampler_aniso_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+];
+
+/// Shader 2.0 Canonical PreDepth / Velocity / Planar `@group(0)` bindings.
+pub const CANONICAL_V2_PREPASS_GROUP0: &[CanonicalBindingSpec] = &[
+    CanonicalBindingSpec { binding: 0, name: "geometry", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 12, name: "user_globals", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 13, name: "sampler_linear_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 14, name: "sampler_linear_clamp", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 15, name: "sampler_nearest_clamp", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 16, name: "sampler_aniso_repeat", kind: BindingKind::Sampler, vertex: true, fragment: true, has_dynamic_offset: false },
+];
+
+/// Computes the exact per-group `PipelineLayout` binding sequence for Shader 2.0 passes, shared
+/// identically between `falx-shader-build` (DX12 HLSL / Vulkan SPIR-V) and `falx-runtime`
+/// (`PipelineCache` BindGroupLayout construction).
+///
+/// - `@group(0)`: Canonical per pass family (`Forward` / `Deferred` / `Shadow` / `PrePass`)
+/// - `@group(1)`: 100% reflection-driven per variant's active material bindings (never exceeds WebGPU 16-texture limit)
+/// - `@group(2)`: Canonical per pass family (`objects` + optional `lightmap`/`planar_color`)
+pub fn effective_layout_groups_v2(role: &str, bindings: &[Binding]) -> Vec<Vec<EffectiveBinding>> {
+    let reflected_group = |group: u32| -> Vec<EffectiveBinding> {
+        let mut entries: Vec<EffectiveBinding> = bindings
+            .iter()
+            .filter(|b| b.group == group)
+            .map(|b| EffectiveBinding {
+                binding: b.binding,
+                name: b.name.clone(),
+                kind: b.kind,
+                vertex: b.stages.contains(&Stage::Vertex),
+                fragment: b.stages.contains(&Stage::Fragment),
+                compute: b.stages.contains(&Stage::Compute),
+                has_dynamic_offset: false,
+            })
+            .collect();
+        entries.sort_unstable_by_key(|e| e.binding);
+        entries
+    };
+
+    let (g0_spec, g2_spec): (&[CanonicalBindingSpec], &[CanonicalBindingSpec]) = match role {
+        "forward_opaque" | "forward_transparent" => (
+            CANONICAL_V2_FORWARD_GROUP0,
+            CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2,
+        ),
+        r if r.starts_with("extra_") => (
+            CANONICAL_V2_FORWARD_GROUP0,
+            CANONICAL_FORWARD_OBJECT_STORAGE_GROUP2,
+        ),
+        "deferred" => (
+            CANONICAL_V2_DEFERRED_GROUP0,
+            CANONICAL_DEFERRED_OBJECT_STORAGE_GROUP2,
+        ),
+        "shadow_depth" | "shadow_mask" | "shadow_opaque" => (
+            CANONICAL_V2_SHADOW_GROUP0,
+            CANONICAL_MINIMAL_OBJECT_STORAGE_GROUP2,
+        ),
+        "pre_depth_opaque"
+        | "pre_depth_mask"
+        | "pre_depth_planar_opaque"
+        | "pre_depth_planar_mask"
+        | "velocity_opaque"
+        | "velocity_mask" => (
+            CANONICAL_V2_PREPASS_GROUP0,
+            CANONICAL_MINIMAL_OBJECT_STORAGE_GROUP2,
+        ),
+        _ => {
+            let Some(max_group) = bindings.iter().map(|b| b.group).max() else {
+                return Vec::new();
+            };
+            return (0..=max_group).map(reflected_group).collect();
+        }
+    };
+
+    let g0: Vec<EffectiveBinding> = g0_spec.iter().copied().map(EffectiveBinding::from).collect();
+    let g1: Vec<EffectiveBinding> = reflected_group(1);
+    let g2: Vec<EffectiveBinding> = g2_spec.iter().copied().map(EffectiveBinding::from).collect();
+    let mut groups = vec![g0, g1, g2];
+    if let Some(max_group) = bindings.iter().map(|b| b.group).max()
+        && max_group >= 3
+    {
+        for g in 3..=max_group {
+            groups.push(reflected_group(g));
+        }
+    }
+    groups
+}
 
 #[cfg(test)]
 mod tests {

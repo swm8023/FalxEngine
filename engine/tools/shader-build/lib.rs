@@ -18,7 +18,19 @@ use std::{
 };
 
 mod assets;
+pub mod frontend;
+pub mod scope;
+pub mod stripper;
+pub mod synthesize;
+pub mod v2;
+#[cfg(test)]
+mod v2_tests;
 pub use assets::{ShaderTarget, build_assets, material_defaults, material_request};
+pub use v2::{
+    PassAuditSummary, ProjectSources, ShaderAuditEntry, ShaderCompileRequestV2,
+    SingleShaderBuildResult, build_library_v2, compile_single_shader_v2, is_shader_manifest_v2,
+    summarize_shader_audit,
+};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
