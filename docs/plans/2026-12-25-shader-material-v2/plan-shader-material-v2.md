@@ -239,10 +239,10 @@
 
 **Acceptance:** Zero 1.0 residuals (`FLXMAT01`, `layer_texels`, 816 B fixed material buffer, `SurfaceControls`/`PbrControls`) exist in the repository; `cargo test --workspace` passes; all 5 migrated examples and `examples/shader-material-v2-demo` pass WebGPU (browser editor + export), Windows DX12 (`--verify-offscreen`), Windows PC Vulkan (`--verify-offscreen`), and Android ARM64 Vulkan APK export verification; editor auto-UI, single-shader hot reload, `.wesl` error line reporting, ghost-texture cleanup, and GBuffer debug view switches are verified end-to-end.
 
-- [ ] **Step 1:** Run repository-wide grep audit confirming zero residuals of `FLXMAT01`, `MATERIAL_STORAGE_BYTES`, `layer_texels`, `material_maps`, `SurfaceControls`, `PbrControls`, or legacy silent `views[0]` fallback; fix any straggling references.
-- [ ] **Step 2:** Run `cargo test --workspace`, `npm run editor:typecheck`, `npm run editor:build`, and `npm run test:host`; resolve any failures without weakening assertions.
-- [ ] **Step 3:** Run four-platform export & verification on migrated examples and `examples/shader-material-v2-demo`: WebGPU (`npm run test:browser` + interactive editor check of Auto-UI, incremental `.wesl` hot reload, compile error line display, ghost-texture cleanup, and GBuffer debug views), Windows DX12 offscreen verification, Windows PC Vulkan (`npm run test:vulkan` + offscreen verification), and Android ARM64 Vulkan APK export (`npm run test:android` / `falx export --platform android`).
-- [ ] **Step 4:** Git checkpoint via `git-workflow` for any regression fixes from Task 9; record commit hash + subject.
+- [x] **Step 1:** Run repository-wide grep audit confirming zero residuals of `FLXMAT01`, `MATERIAL_STORAGE_BYTES`, `layer_texels`, `material_maps`, `SurfaceControls`, `PbrControls`, or legacy silent `views[0]` fallback; fix any straggling references.
+- [x] **Step 2:** Run `cargo test --workspace`, `npm run editor:typecheck`, `npm run editor:build`, and `npm run test:host`; resolve any failures without weakening assertions.
+- [x] **Step 3:** Run four-platform export & verification on migrated examples and `examples/shader-material-v2-demo`: WebGPU (`npm run test:browser` + `npm run test:post` + interactive editor check of Auto-UI, incremental `.wesl` hot reload, compile error line display, ghost-texture cleanup, and GBuffer debug views), Windows DX12 offscreen verification, Windows PC Vulkan (`npm run test:vulkan` + offscreen verification), and Android ARM64 Vulkan APK export (`npm run test:android` / `falx export --platform android`).
+- [x] **Step 4:** Git checkpoint via `git-workflow` for any regression fixes from Task 9; record commit hash + subject.
 
 ---
 

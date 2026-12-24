@@ -618,6 +618,9 @@ pub fn convert_v1_material_data_to_v2(v1: &LegacyMaterialV1Data) -> MaterialAsse
         if (p.ior - 1.5).abs() > 1e-6 && !params.contains_key("ior") {
             params.insert("ior".into(), ParamValue::F32(p.ior));
         }
+        if (p.specular - 1.0).abs() > 1e-6 {
+            params.insert("specular".into(), ParamValue::F32(p.specular));
+        }
         if (p.specular - 1.0).abs() > 1e-6 || p.specular_color != [1.0, 1.0, 1.0] {
             params.insert(
                 "specular_color".into(),

@@ -123,9 +123,10 @@ function checkApk(apk) {
     if (elf.readUInt32LE(header) === 1) alignment.push(Number(elf.readBigUInt64LE(header + 48)));
   }
   assert.ok(alignment.length && alignment.every(value => value >= 16384));
-  const spirvJson = Buffer.from('"spirv":[119734787,');
-  const firstStage = elf.indexOf(spirvJson);
-  assert.ok(firstStage >= 0 && elf.indexOf(spirvJson, firstStage + spirvJson.length) >= 0, "embedded SPIR-V stages");
+  assert.ok(elf.includes(Buffer.from("FLXSHD02")), "embedded FLXSHD02 shader library");
+  const spirvMagic = Buffer.from([0x03, 0x02, 0x23, 0x07]);
+  const firstStage = elf.indexOf(spirvMagic);
+  assert.ok(firstStage >= 0 && elf.indexOf(spirvMagic, firstStage + spirvMagic.length) >= 0, "embedded SPIR-V stages");
   return pakBytes;
 }
 

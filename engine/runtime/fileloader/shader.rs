@@ -100,7 +100,7 @@ impl DepthRoles {
 pub enum MaterialAbi {
     /// No `@group(1)` bindings used (e.g. `shadow_depth`, `pre_depth_opaque`, `velocity_opaque`).
     None,
-    /// Persistent `MaterialStorageBuffer` + canonical Forward PBR textures/sampler/`layer_texels`.
+    /// Persistent `MaterialStorageBuffer` + reflected material textures/samplers.
     StorageForward,
     /// Persistent `MaterialStorageBuffer` + canonical cutout albedo/sampler.
     StorageCutout,
@@ -376,14 +376,6 @@ pub const CANONICAL_FORWARD_MATERIAL_STORAGE_GROUP1: &[CanonicalBindingSpec] = &
         fragment: true,
         has_dynamic_offset: false,
     },
-    CanonicalBindingSpec {
-        binding: 8,
-        name: "layer_texels",
-        kind: BindingKind::Storage { read_only: true },
-        vertex: false,
-        fragment: true,
-        has_dynamic_offset: false,
-    },
 ];
 
 pub const CANONICAL_CUTOUT_MATERIAL_STORAGE_GROUP1: &[CanonicalBindingSpec] = &[
@@ -547,9 +539,7 @@ pub fn detect_geometry_abi(
             pass_kind,
             Some(CanonicalPassKind::Forward | CanonicalPassKind::Deferred)
         ) || bindings.iter().any(|b| {
-            b.group == 1
-                && (b.binding > 2
-                    || matches!(b.name.as_str(), "base_color_texture" | "layer_texels"))
+            b.group == 1 && (b.binding > 2 || b.name == "base_color_texture")
         }) {
             MaterialAbi::StorageForward
         } else {

@@ -5,6 +5,7 @@ import {
   buildInspectorGroups,
   detectGhostTextures,
   detectSrgbMismatches,
+  effectiveParamValue,
   isFieldOverridden,
   resetFieldToParent,
   sliceMixVecChannels,
@@ -343,4 +344,28 @@ test("detects ghost texture overrides and sRGB meta mismatches", () => {
   assert.equal(mismatches[0].slot, "albedo_map");
   assert.equal(mismatches[0].expectedSrgb, true);
   assert.equal(mismatches[0].actualSrgb, false);
+});
+
+test("effectiveParamValue decodes Rust ReflectedParam default_bytes when no override exists", () => {
+  const f32Bytes = Array.from(new Uint8Array(new Float32Array([0.48]).buffer));
+  const val = effectiveParamValue({}, {
+    name: "roughness",
+    ty: "f32",
+    offset: 0,
+    size: 4,
+    default_bytes: f32Bytes,
+  });
+  assert.equal(val.type, "f32");
+  assert.ok(Math.abs(val.value - 0.48) < 1e-6);
+
+  const vec4Bytes = Array.from(new Uint8Array(new Float32Array([0.1, 0.2, 0.3, 1.0]).buffer));
+  const v4 = effectiveParamValue({}, {
+    name: "base_color",
+    ty: "vec4",
+    offset: 0,
+    size: 16,
+    default_bytes: vec4Bytes,
+  });
+  assert.equal(v4.type, "vec4");
+  assert.ok(Math.abs(v4.value[1] - 0.2) < 1e-6);
 });

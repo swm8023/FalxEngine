@@ -426,12 +426,13 @@ export function detectSrgbMismatches(
   for (const texLayout of shader.layout.textures) {
     const diag = diagnostics[texLayout.name];
     if (!diag) continue;
-    if (diag.is_srgb_meta !== texLayout.srgb) {
+    const expectedSrgb = Boolean(texLayout.expected_srgb ?? texLayout.srgb ?? false);
+    if (diag.is_srgb_meta !== expectedSrgb) {
       issues.push({
         slot: texLayout.name,
         textureUid: diag.uid,
         packagePath: diag.package_path,
-        expectedSrgb: texLayout.srgb,
+        expectedSrgb,
         actualSrgb: diag.is_srgb_meta,
         effectiveFormat: diag.effective_format,
       });
@@ -440,10 +441,42 @@ export function detectSrgbMismatches(
   return issues;
 }
 
-/** Computes effective parameter value (resolved override -> shader default -> type zero). */
+function decodeParamBytes(ty: MaterialParamLayout["ty"], bytes?: number[]): ParamValue {
+  const buf = new Uint8Array(64);
+  if (Array.isArray(bytes)) {
+    for (let i = 0; i < Math.min(bytes.length, buf.length); i++) {
+      buf[i] = bytes[i] & 0xff;
+    }
+  }
+  const view = new DataView(buf.buffer);
+  const f32 = (off: number) => (bytes && off + 4 <= bytes.length ? view.getFloat32(off, true) : 0);
+  switch (ty) {
+    case "f32":
+      return { type: "f32", value: f32(0) };
+    case "i32":
+      return { type: "i32", value: bytes && bytes.length >= 4 ? view.getInt32(0, true) : 0 };
+    case "u32":
+      return { type: "u32", value: bytes && bytes.length >= 4 ? view.getUint32(0, true) : 0 };
+    case "bool":
+      return { type: "bool", value: Boolean(bytes && bytes.length >= 4 ? view.getUint32(0, true) !== 0 : false) };
+    case "vec2":
+      return { type: "vec2", value: [f32(0), f32(4)] };
+    case "vec3":
+      return { type: "vec3", value: [f32(0), f32(4), f32(8)] };
+    case "vec4":
+      return { type: "vec4", value: [f32(0), f32(4), f32(8), f32(12)] };
+    case "mat4": {
+      const m = new Array<number>(16);
+      for (let i = 0; i < 16; i++) m[i] = f32(i * 4);
+      return { type: "mat4", value: m };
+    }
+  }
+}
+
+/** Computes effective parameter value (resolved override -> shader default -> default_bytes -> type zero). */
 export function effectiveParamValue(
   resolvedParams: Record<string, ParamValue>,
   layout: MaterialParamLayout
 ): ParamValue {
-  return resolvedParams[layout.name] ?? layout.default_value;
+  return resolvedParams[layout.name] ?? layout.default_value ?? decodeParamBytes(layout.ty, layout.default_bytes);
 }

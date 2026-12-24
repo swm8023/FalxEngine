@@ -503,7 +503,7 @@ export const MaterialInspector2: React.FC<{ uid: string }> = ({ uid }) => {
               commit(applyTextureBinding(authoring, layout.name, nextUid, schema.bind_keyword, switchesLocked));
             }}
           >
-            <option value="">(回退: {layout.fallback})</option>
+            <option value="">(回退: {layout.default_fallback ?? layout.fallback ?? "white"})</option>
             {textures.map((t) => (
               <option key={t.uid} value={t.uid}>
                 {t.packagePath}
@@ -512,9 +512,9 @@ export const MaterialInspector2: React.FC<{ uid: string }> = ({ uid }) => {
           </select>
         </div>
         <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginLeft: 4, display: "flex", gap: 6, flexWrap: "wrap" }}>
-          <span>{layout.srgb ? "sRGB" : "Linear"} · {layout.dim.toUpperCase()}</span>
+          <span>{(layout.expected_srgb ?? layout.srgb) ? "sRGB" : "Linear"} · {layout.dim.toUpperCase()}</span>
           {diag && <span>实际: {diag.effective_format}</span>}
-          {!currentUid && <span>Fallback: {layout.fallback}</span>}
+          {!currentUid && <span>Fallback: {layout.default_fallback ?? layout.fallback ?? "white"}</span>}
           {schema.bind_keyword && <span>BIND: {schema.bind_keyword}</span>}
           {hints && <span>[{hints}]</span>}
         </div>

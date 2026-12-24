@@ -436,16 +436,20 @@ export interface MaterialParamLayout {
   ty: "f32" | "i32" | "u32" | "bool" | "vec2" | "vec3" | "vec4" | "mat4";
   offset: number;
   size: number;
-  default_value: ParamValue;
+  default_bytes?: number[];
+  default_value?: ParamValue;
 }
 
 export interface MaterialTextureLayout {
   name: string;
   binding: number;
   dim: "d2" | "cube" | "d2_array" | "d3";
-  srgb: boolean;
-  fallback: "white" | "black" | "flat_normal" | "orm" | "error_magenta";
-  sampler: string;
+  srgb?: boolean;
+  expected_srgb?: boolean;
+  fallback?: "white" | "black" | "flat_normal" | "orm" | "error_magenta";
+  default_fallback?: "white" | "black" | "flat_normal" | "orm" | "error_magenta";
+  sampler?: string;
+  sampler_ref?: string | Record<string, string>;
 }
 
 export interface MaterialSamplerLayout {
