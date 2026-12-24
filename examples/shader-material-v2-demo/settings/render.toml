@@ -1,0 +1,3 @@
+lighting_path = "deferred"
+shadow_map_size = 2048
+max_lights = 16

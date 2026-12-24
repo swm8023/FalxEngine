@@ -1,0 +1,15 @@
+schema_version = 2
+uid = "b2000003-0000-4000-8000-000000000020"
+shader = "b2000002-0000-4000-8000-000000000003"
+
+[params.rock_tint]
+type = "vec4"
+value = [0.28, 0.30, 0.35, 1.0]
+
+[params.grass_tint]
+type = "vec4"
+value = [0.22, 0.38, 0.25, 1.0]
+
+[params.layer_params]
+type = "vec4"
+value = [8.0, 0.65, 0.18, 0.84]

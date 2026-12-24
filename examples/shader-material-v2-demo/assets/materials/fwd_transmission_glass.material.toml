@@ -1,0 +1,35 @@
+schema_version = 2
+uid = "b2000003-0000-4000-8000-000000000018"
+shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
+
+[render_state]
+blend = "blend"
+cull = "back"
+depth_write = false
+
+[params.base_color]
+type = "vec4"
+value = [0.85, 0.96, 1.0, 0.28]
+
+[params.roughness]
+type = "f32"
+value = 0.06
+
+[params.ior]
+type = "f32"
+value = 1.52
+
+[params.transmission]
+type = "f32"
+value = 0.92
+
+[params.optics_params]
+type = "vec4"
+value = [0.25, 1.2, 0.0, 0.04]
+
+[params.attenuation_color]
+type = "vec4"
+value = [0.68, 0.92, 1.0, 1.0]
+
+[keywords]
+USE_TRANSMISSION = true

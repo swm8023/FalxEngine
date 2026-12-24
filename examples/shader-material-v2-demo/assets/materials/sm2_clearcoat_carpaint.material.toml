@@ -1,0 +1,26 @@
+schema_version = 2
+uid = "b2000003-0000-4000-8000-000000000012"
+shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
+
+[params.base_color]
+type = "vec4"
+value = [0.68, 0.06, 0.08, 1.0]
+
+[params.metallic]
+type = "f32"
+value = 0.55
+
+[params.roughness]
+type = "f32"
+value = 0.38
+
+[params.coat_weight]
+type = "f32"
+value = 1.0
+
+[params.coat_roughness]
+type = "f32"
+value = 0.06
+
+[keywords]
+USE_CLEARCOAT = true

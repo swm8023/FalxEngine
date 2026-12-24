@@ -1,0 +1,19 @@
+schema_version = 2
+uid = "b2000003-0000-4000-8000-000000000016"
+shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
+
+[params.base_color]
+type = "vec4"
+value = [0.16, 0.24, 0.34, 1.0]
+
+[params.roughness]
+type = "f32"
+value = 0.14
+
+[params.specular]
+type = "f32"
+value = 0.9
+
+[params.specular_color]
+type = "vec4"
+value = [0.35, 0.92, 1.0, 1.0]

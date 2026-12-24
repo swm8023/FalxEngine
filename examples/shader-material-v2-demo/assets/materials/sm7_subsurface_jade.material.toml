@@ -1,0 +1,26 @@
+schema_version = 2
+uid = "b2000003-0000-4000-8000-000000000017"
+shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
+
+[params.base_color]
+type = "vec4"
+value = [0.36, 0.78, 0.58, 1.0]
+
+[params.roughness]
+type = "f32"
+value = 0.26
+
+[params.subsurface_color]
+type = "vec4"
+value = [0.18, 0.92, 0.54, 1.0]
+
+[params.subsurface_weight]
+type = "f32"
+value = 0.85
+
+[params.subsurface_radius]
+type = "f32"
+value = 0.9
+
+[keywords]
+USE_SUBSURFACE = true

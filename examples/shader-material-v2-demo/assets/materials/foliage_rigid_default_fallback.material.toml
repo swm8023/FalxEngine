@@ -1,0 +1,21 @@
+schema_version = 2
+uid = "b2000003-0000-4000-8000-000000000004"
+shader = "b2000002-0000-4000-8000-000000000001"
+
+[render_state]
+blend = "opaque"
+cull = "back"
+depth_write = true
+
+[params.base_color]
+type = "vec4"
+value = [0.16, 0.38, 0.24, 1.0]
+
+[params.roughness]
+type = "f32"
+value = 0.62
+
+[keywords]
+USE_WIND = false
+USE_BREEZE_GUST = false
+USE_TIP_TINT = false

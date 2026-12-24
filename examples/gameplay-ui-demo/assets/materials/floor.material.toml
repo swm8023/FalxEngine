@@ -1,11 +1,20 @@
+schema_version = 2
 uid = "a1000003-0000-4000-8000-000000000001"
 shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
-base_color = [0.18, 0.22, 0.28, 1.0]
-emissive_factor = [0.0, 0.0, 0.0]
-metallic = 0.1
-roughness = 0.72
-normal_scale = 1.0
-occlusion_strength = 1.0
-alpha_mode = "opaque"
-alpha_cutoff = 0.5
-double_sided = false
+
+[params.base_color]
+type = "vec4"
+value = [
+    0.18,
+    0.22,
+    0.28,
+    1.0,
+]
+
+[params.metallic]
+type = "f32"
+value = 0.1
+
+[params.roughness]
+type = "f32"
+value = 0.72

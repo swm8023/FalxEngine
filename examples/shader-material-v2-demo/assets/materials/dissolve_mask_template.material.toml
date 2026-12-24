@@ -1,0 +1,16 @@
+schema_version = 2
+uid = "b2000003-0000-4000-8000-000000000022"
+parent = "b2000003-0000-4000-8000-000000000021"
+
+[render_state]
+blend = "mask"
+cull = "none"
+depth_write = true
+
+[params.alpha_cutoff]
+type = "f32"
+value = 0.45
+
+[keywords]
+USE_ALPHA_MASK = true
+DOUBLE_SIDED = true

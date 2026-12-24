@@ -1,0 +1,11 @@
+schema_version = 2
+uid = "b2000003-0000-4000-8000-000000000003"
+parent = "b2000003-0000-4000-8000-000000000002"
+
+[params.translucency]
+type = "f32"
+value = 0.85
+
+[params.tip_color]
+type = "vec4"
+value = [1.0, 0.88, 0.32, 1.0]
