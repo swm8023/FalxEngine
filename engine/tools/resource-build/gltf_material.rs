@@ -1,10 +1,11 @@
-//! Resolve glTF texture indices once, then map images to project UIDs at cook/extract time.
+//! Resolve glTF texture indices once, then map images to project UIDs into Material 2.0 at cook/extract time.
 use super::{ImportedGltfMaterial, read_f32_array3};
-use MapSlot::*;
+use crate::legacy_v1_toml::{LegacyMapInfo, LegacyMapSlot, LegacyPbrFeatures};
+use crate::material_v2::{MaterialTomlV2, convert_v1_material_data_to_v2};
+use LegacyMapSlot::*;
 use falx_runtime::{
     fileloader::{
-        cooked::MaterialAsset,
-        pbr::{MapInfo, MapSlot, PbrFeatures},
+        material_v2::{MaterialRenderState, ResolvedMaterialV2},
         uid::AssetUid,
     },
     foundation::{Error, Result, ensure},
@@ -19,7 +20,10 @@ fn pair(v: &Value, default: [f32; 2]) -> [f32; 2] {
     [scalar(&v[0], default[0]), scalar(&v[1], default[1])]
 }
 
-pub(super) fn features(root: &Value, m: &Value) -> Result<(PbrFeatures, BTreeMap<MapSlot, usize>)> {
+pub(super) fn features(
+    root: &Value,
+    m: &Value,
+) -> Result<(LegacyPbrFeatures, BTreeMap<LegacyMapSlot, usize>)> {
     let e = &m["extensions"];
     let get = |name: &str| &e[format!("KHR_materials_{name}").as_str()];
     let coat = get("clearcoat");
@@ -30,7 +34,7 @@ pub(super) fn features(root: &Value, m: &Value) -> Result<(PbrFeatures, BTreeMap
     let film = get("iridescence");
     let aniso = get("anisotropy");
     let retro = get("retroreflection");
-    let mut p = PbrFeatures {
+    let mut p = LegacyPbrFeatures {
         unlit: get("unlit").is_object(),
         emissive_strength: scalar(&get("emissive_strength")["emissiveStrength"], 1.),
         coat_normal_scale: scalar(&coat["clearcoatNormalTexture"]["scale"], 1.),
@@ -100,7 +104,7 @@ pub(super) fn features(root: &Value, m: &Value) -> Result<(PbrFeatures, BTreeMap
             .or_else(|| info["texCoord"].as_u64())
             .unwrap_or(0);
         ensure(uv < 4, "material uses unsupported TEXCOORD index above 3")?;
-        let map = MapInfo {
+        let map = LegacyMapInfo {
             uv: uv as u32,
             offset: pair(&t["offset"], [0.; 2]),
             scale: pair(&t["scale"], [1.; 2]),
@@ -118,23 +122,39 @@ pub(super) fn features(root: &Value, m: &Value) -> Result<(PbrFeatures, BTreeMap
 }
 
 impl ImportedGltfMaterial {
-    pub fn resolve(&self, image: impl Fn(usize) -> Option<AssetUid>) -> MaterialAsset {
+    /// Resolves glTF image indices into a standalone Material 2.0 authoring document (`MaterialTomlV2`).
+    pub fn resolve_v2_toml(
+        &self,
+        uid: AssetUid,
+        image: impl Fn(usize) -> Option<AssetUid>,
+    ) -> MaterialTomlV2 {
         let mut m = self.material.clone();
         for (&slot, &index) in &self.images {
-            let uid = image(index);
+            let img_uid = image(index);
             match slot {
-                Base => m.base_color_texture = uid,
-                Normal => m.normal_texture = uid,
-                MetalRough => m.metallic_roughness_texture = uid,
-                Occlusion => m.occlusion_texture = uid,
-                Emissive => m.emissive_texture = uid,
+                Base => m.base_color_texture = img_uid,
+                Normal => m.normal_texture = img_uid,
+                MetalRough => m.metallic_roughness_texture = img_uid,
+                Occlusion => m.occlusion_texture = img_uid,
+                Emissive => m.emissive_texture = img_uid,
                 _ => {
                     if let Some(p) = &mut m.pbr {
-                        p.maps.entry(slot).or_default().texture = uid;
+                        p.maps.entry(slot).or_default().texture = img_uid;
                     }
                 }
             }
         }
-        m
+        let asset = convert_v1_material_data_to_v2(&m);
+        MaterialTomlV2::from_asset(uid, &asset)
+    }
+
+    /// Resolves glTF image indices directly into a cooked Shader & Material 2.0 `ResolvedMaterialV2` (`FLXMAT02`).
+    pub fn resolve(&self, image: impl Fn(usize) -> Option<AssetUid>) -> ResolvedMaterialV2 {
+        let toml = self.resolve_v2_toml(AssetUid::NIL, image);
+        let asset = toml.to_asset();
+        ResolvedMaterialV2::resolve_chain(AssetUid::NIL, MaterialRenderState::default(), |_| {
+            Ok(&asset)
+        })
+        .unwrap_or_else(|_| ResolvedMaterialV2::default_standard_lit())
     }
 }

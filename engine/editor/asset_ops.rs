@@ -3,6 +3,10 @@ use falx_build::{
     compress::decompress_to_rgba8,
     cook::LazyCooker,
     import_gltf::import_gltf,
+    material_v2::{
+        MATERIAL_TOML_SCHEMA_V2, MaterialInheritanceGraph, MaterialTomlV2,
+        convert_v1_material_toml_to_v2, is_v2_material_toml,
+    },
     meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta},
     project::{AnimationToml, MaterialToml, SceneToml},
     registry::{AssetRecord, find_referencers, source_to_package_path},
@@ -10,6 +14,7 @@ use falx_build::{
 use falx_runtime::{
     fileloader::{
         cooked::{CookedAsset, CookedPixelFormat, TextureAsset},
+        material_v2::{MaterialRenderState, MaterialRenderStateOverrides, ParamValue},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     filesystem::validate_path,
@@ -123,32 +128,21 @@ pub fn create_material_asset(
         "material file already exists",
     )?;
     let uid = AssetUid::generate(project.files.len() as u64 + 1, hash_str(&rel));
-    let mat = MaterialToml {
-        pbr: None,
+    let mat = MaterialTomlV2 {
+        schema_version: MATERIAL_TOML_SCHEMA_V2,
         uid,
-        shader: builtin_uids::lit_shader(),
-        base_color: [0.85, 0.85, 0.85, 1.0],
-        emissive_factor: [0.0; 3],
-        metallic: 0.0,
-        roughness: 0.5,
-        normal_scale: 1.0,
-        occlusion_strength: 1.0,
-        alpha_mode: Default::default(),
-        alpha_cutoff: 0.5,
-        double_sided: false,
-        uv_transform: [1., 1., 0., 0.],
-        sheen: 0.,
-        translucency: 0.,
-        clearcoat: 0.,
-        coat_roughness: 0.22,
-        emissive_animation: None,
-        detail: None,
-        transmission: None,
-        base_color_texture: None,
-        normal_texture: None,
-        metallic_roughness_texture: None,
-        occlusion_texture: None,
-        emissive_texture: None,
+        shader: Some(builtin_uids::lit_shader()),
+        parent: None,
+        lock_static_switches: false,
+        render_state: MaterialRenderStateOverrides::default(),
+        params: BTreeMap::from([
+            ("base_color".into(), ParamValue::Vec4([0.85, 0.85, 0.85, 1.0])),
+            ("metallic".into(), ParamValue::F32(0.0)),
+            ("roughness".into(), ParamValue::F32(0.5)),
+        ]),
+        textures: BTreeMap::new(),
+        samplers: BTreeMap::new(),
+        keywords: BTreeMap::new(),
     };
     let bytes = mat.to_toml_bytes()?;
     let source_hash = hex_encode(&sha256(&bytes)[..16]);
@@ -274,11 +268,11 @@ pub fn delete_asset(
     Ok(Vec::new())
 }
 
-/// Updates a native `.material.toml` and returns its newly cooked `MaterialAsset` for in-place hot-swap.
+/// Updates a native `.material.toml` (v2) and returns its newly resolved `ResolvedMaterialV2` for in-place hot-swap.
 pub fn update_material_asset(
     project: &mut DirectoryProject,
     uid: AssetUid,
-    updated: MaterialToml,
+    updated: MaterialTomlV2,
 ) -> Result<CookedAsset> {
     let rec = project
         .registry
@@ -289,8 +283,10 @@ pub fn update_material_asset(
         rec.kind == ResourceKind::Material && rec.meta_file.is_none() && !rec.is_builtin,
         "only native .material.toml assets can be edited directly",
     )?;
-    let cooked = updated.to_cooked()?;
-    project.update_native_asset_file(uid, rec.source_file, updated.to_toml_bytes()?)?;
+    let bytes = updated.to_toml_bytes()?;
+    project.update_native_asset_file(uid, rec.source_file, bytes)?;
+    let graph = MaterialInheritanceGraph::from_files(&project.files)?;
+    let cooked = graph.resolve(uid, MaterialRenderState::default(), |_| false)?;
     Ok(CookedAsset::Material(cooked))
 }
 
@@ -532,7 +528,7 @@ pub fn extract_model_sub_asset(
         CookedAsset::Material(m) => {
             let rel = asset_rel_path(target_folder, &format!("{stem}.material.toml"))?;
             let new_uid = AssetUid::generate(project.files.len() as u64 + 31, hash_str(&rel));
-            let toml = MaterialToml::from_cooked(new_uid, &m);
+            let toml = MaterialTomlV2::from_resolved(new_uid, &m);
             (rel, toml.to_toml_bytes()?, new_uid)
         }
         CookedAsset::AnimationClip(a) => {
@@ -661,7 +657,7 @@ pub fn model_inspection(
     }
 }
 
-pub fn read_material_toml(project: &DirectoryProject, uid: AssetUid) -> Result<MaterialToml> {
+pub fn read_material_toml(project: &DirectoryProject, uid: AssetUid) -> Result<MaterialTomlV2> {
     let rec = project
         .registry
         .get(uid)
@@ -670,7 +666,13 @@ pub fn read_material_toml(project: &DirectoryProject, uid: AssetUid) -> Result<M
         rec.kind == ResourceKind::Material && rec.meta_file.is_none(),
         "not a native .material.toml",
     )?;
-    MaterialToml::parse(&rec.source_file, &project.files[&rec.source_file])
+    let bytes = &project.files[&rec.source_file];
+    if is_v2_material_toml(bytes) {
+        MaterialTomlV2::parse(&rec.source_file, bytes)
+    } else {
+        let v1 = MaterialToml::parse(&rec.source_file, bytes)?;
+        Ok(convert_v1_material_toml_to_v2(&v1))
+    }
 }
 
 /// Computes a fast O(1) residency key for an asset based on its cached `source_hash` and optional

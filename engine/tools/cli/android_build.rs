@@ -4,7 +4,11 @@ use falx_build::{
     registry::AssetRegistry,
     store::WorkspaceStore,
 };
-use falx_runtime::fileloader::shader::{ShaderArtifact, ShaderLibrary, Stage};
+use falx_runtime::fileloader::{
+    shader::Stage,
+    shader_v2::{ShaderLibraryV2, StageBlob, StageBlobPayload},
+    uid::builtin_uids,
+};
 use std::{
     collections::BTreeMap,
     env,
@@ -89,44 +93,54 @@ impl Sdk {
 
     // Mali-G710 can crash inside vkCreateGraphicsPipelines on the unoptimized
     // Naga lit fragment modules. Optimize offline, retaining the reflected layout.
-    fn optimize_lit(&self, dir: &Path, library: &mut ShaderLibrary) -> Result<()> {
+    fn optimize_lit(&self, dir: &Path, library: &mut ShaderLibraryV2) -> Result<()> {
         if !self.spirv_opt.is_file() {
             eprintln!("NDK spirv-opt unavailable, using unoptimized Android shaders");
             return Ok(());
         }
         let file = dir.join("lit.spv");
-        for variant in &mut library.variants {
-            if variant.shader != project_assets::LIT {
+        let mut target_blobs = std::collections::BTreeSet::new();
+        for entry in &library.shaders {
+            if entry.uid != builtin_uids::lit_shader() && entry.path != project_assets::LIT {
                 continue;
             }
-            for stage in &mut variant.stages {
-                if let (Stage::Fragment, ShaderArtifact::Spirv(words)) =
-                    (stage.kind, &mut stage.artifact)
-                {
-                    fs::write(
-                        &file,
-                        words
-                            .iter()
-                            .flat_map(|w| w.to_le_bytes())
-                            .collect::<Vec<_>>(),
-                    )?;
-                    command(
-                        "optimizing Android lit shader",
-                        Command::new(&self.spirv_opt)
-                            .arg("-O")
-                            .arg(&file)
-                            .arg("-o")
-                            .arg(&file),
-                    )?;
-                    let bytes = fs::read(&file)?;
-                    if !bytes.starts_with(&0x07230203_u32.to_le_bytes()) || bytes.len() % 4 != 0 {
-                        return Err("invalid spirv-opt output".into());
+            for variant in &entry.variants {
+                for stage in &variant.stages {
+                    if stage.kind == Stage::Fragment {
+                        target_blobs.insert(stage.blob_index as usize);
                     }
-                    *words = bytes
-                        .chunks_exact(4)
-                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-                        .collect();
                 }
+            }
+        }
+        for blob_idx in target_blobs {
+            let Some(blob) = library.blobs.get_mut(blob_idx) else {
+                continue;
+            };
+            if let StageBlobPayload::Spirv(words) = &blob.payload {
+                fs::write(
+                    &file,
+                    words
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )?;
+                command(
+                    "optimizing Android lit shader",
+                    Command::new(&self.spirv_opt)
+                        .arg("-O")
+                        .arg(&file)
+                        .arg("-o")
+                        .arg(&file),
+                )?;
+                let bytes = fs::read(&file)?;
+                if !bytes.starts_with(&0x07230203_u32.to_le_bytes()) || bytes.len() % 4 != 0 {
+                    return Err("invalid spirv-opt output".into());
+                }
+                let optimized: Vec<u32> = bytes
+                    .chunks_exact(4)
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    .collect();
+                *blob = StageBlob::from_spirv(optimized);
             }
         }
         Ok(())
@@ -224,7 +238,7 @@ pub fn gameplay(root: &Path, source: &Path, profiler: bool) -> Result<Vec<u8>> {
     )?)?)
 }
 
-pub fn optimize_shaders(stage: &Path, library: &mut ShaderLibrary) -> Result<()> {
+pub fn optimize_shaders(stage: &Path, library: &mut ShaderLibraryV2) -> Result<()> {
     Sdk::find()?.optimize_lit(stage, library)
 }
 

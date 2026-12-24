@@ -10,7 +10,7 @@ mod windows_player {
             cooked::{CookedAsset, SceneAsset},
             mount::{MultiMountLoader, PakMount},
             native_stream::{NativeSource, StreamMessage, stream_package_with_requests},
-            shader::ShaderLibrary,
+            shader_v2::ShaderLibraryV2,
             uid::{AssetUid, ResourceKind},
         },
         filesystem::{LocalFileSystem, ready},
@@ -170,7 +170,7 @@ mod windows_player {
         extra_roots: Vec<AssetUid>,
         lighting_path: Option<LightingPath>,
         shadow_map_size: Option<u32>,
-        library: ShaderLibrary,
+        library: ShaderLibraryV2,
         loader: NativeSource,
     }
 

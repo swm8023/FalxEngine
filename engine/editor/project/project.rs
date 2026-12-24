@@ -1,13 +1,15 @@
 use falx_build::{
+    material_v2::{MATERIAL_TOML_SCHEMA_V2, MaterialTomlV2},
     project::{
-        CameraToml, EnvironmentToml, LightToml, MaterialToml, MeshRendererToml, ProjectManifest,
-        RenderSettings, SceneTemplate, SceneToml,
+        CameraToml, EnvironmentToml, LightToml, MeshRendererToml, ProjectManifest, RenderSettings,
+        SceneTemplate, SceneToml,
     },
     registry::{AssetRegistry, scan_workspace},
 };
 use falx_runtime::{
     fileloader::{
         cooked::LightKind,
+        material_v2::{MaterialRenderStateOverrides, ParamValue},
         uid::{AssetUid, builtin_uids},
     },
     foundation::{
@@ -143,59 +145,37 @@ impl DirectoryProject {
         let mat_cube_uid = AssetUid::deterministic("falx.default", "/assets/materials/accent");
         let mat_ground_uid = AssetUid::deterministic("falx.default", "/assets/materials/ground");
 
-        let mat_cube = MaterialToml {
-            pbr: None,
+        let mat_cube = MaterialTomlV2 {
+            schema_version: MATERIAL_TOML_SCHEMA_V2,
             uid: mat_cube_uid,
-            shader: builtin_uids::lit_shader(),
-            base_color: [0.33, 0.66, 0.87, 1.0],
-            emissive_factor: [0.0; 3],
-            metallic: 0.15,
-            roughness: 0.35,
-            normal_scale: 1.0,
-            occlusion_strength: 1.0,
-            alpha_mode: Default::default(),
-            alpha_cutoff: 0.5,
-            double_sided: false,
-            uv_transform: [1., 1., 0., 0.],
-            sheen: 0.,
-            translucency: 0.,
-            clearcoat: 0.,
-            coat_roughness: 0.22,
-            emissive_animation: None,
-            detail: None,
-            transmission: None,
-            base_color_texture: None,
-            normal_texture: None,
-            metallic_roughness_texture: None,
-            occlusion_texture: None,
-            emissive_texture: None,
+            shader: Some(builtin_uids::lit_shader()),
+            parent: None,
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::from([
+                ("base_color".into(), ParamValue::Vec4([0.33, 0.66, 0.87, 1.0])),
+                ("metallic".into(), ParamValue::F32(0.15)),
+                ("roughness".into(), ParamValue::F32(0.35)),
+            ]),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::new(),
         };
-        let mat_ground = MaterialToml {
-            pbr: None,
+        let mat_ground = MaterialTomlV2 {
+            schema_version: MATERIAL_TOML_SCHEMA_V2,
             uid: mat_ground_uid,
-            shader: builtin_uids::lit_shader(),
-            base_color: [0.28, 0.31, 0.36, 1.0],
-            emissive_factor: [0.0; 3],
-            metallic: 0.0,
-            roughness: 0.78,
-            normal_scale: 1.0,
-            occlusion_strength: 1.0,
-            alpha_mode: Default::default(),
-            alpha_cutoff: 0.5,
-            double_sided: false,
-            uv_transform: [1., 1., 0., 0.],
-            sheen: 0.,
-            translucency: 0.,
-            clearcoat: 0.,
-            coat_roughness: 0.22,
-            emissive_animation: None,
-            detail: None,
-            transmission: None,
-            base_color_texture: None,
-            normal_texture: None,
-            metallic_roughness_texture: None,
-            occlusion_texture: None,
-            emissive_texture: None,
+            shader: Some(builtin_uids::lit_shader()),
+            parent: None,
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::from([
+                ("base_color".into(), ParamValue::Vec4([0.28, 0.31, 0.36, 1.0])),
+                ("metallic".into(), ParamValue::F32(0.0)),
+                ("roughness".into(), ParamValue::F32(0.78)),
+            ]),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::new(),
         };
         let scene = SceneToml::new(
             scene_uid,
@@ -482,7 +462,10 @@ impl DirectoryProject {
             .registry
             .records
             .values()
-            .filter(|r| !r.is_builtin)
+            .filter(|r| {
+                !r.is_builtin
+                    && r.kind != falx_runtime::fileloader::uid::ResourceKind::Material
+            })
             .map(|r| (r.source_file.as_str(), &r.source_hash))
             .collect();
         self.file_hashes = self

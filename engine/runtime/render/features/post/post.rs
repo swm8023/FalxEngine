@@ -157,17 +157,26 @@ impl Plan {
                 crate::render::scene_draw::PassTag::PreDepth
             };
             let mut warmed_any = false;
-            for alpha in [
-                crate::fileloader::cooked::AlphaMode::Opaque,
-                crate::fileloader::cooked::AlphaMode::Mask,
+            let empty_kw = std::collections::BTreeMap::new();
+            for blend in [
+                crate::fileloader::material_v2::MaterialBlendMode::Opaque,
+                crate::fileloader::material_v2::MaterialBlendMode::Mask,
             ] {
-                for both in [false, true] {
-                    if let Some(k) = shader_index.resolve_pass(
+                for cull in [
+                    crate::fileloader::material_v2::MaterialCullMode::Back,
+                    crate::fileloader::material_v2::MaterialCullMode::None,
+                ] {
+                    let rs = crate::fileloader::material_v2::MaterialRenderState {
+                        blend,
+                        cull,
+                        ..Default::default()
+                    };
+                    if let Some(k) = shader_index.resolve_pass_v2(
                         crate::fileloader::uid::builtin_uids::lit_shader(),
                         pass_tag,
+                        &empty_kw,
+                        rs,
                         false,
-                        alpha,
-                        both,
                         false,
                         None,
                         None,

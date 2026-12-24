@@ -611,7 +611,7 @@ impl CookedAssetSource for MultiMountLoader {
 mod tests {
     use super::*;
     use crate::fileloader::cooked::{
-        CookedPixelFormat, CookedTextureDimension, MaterialAsset, SamplerConfig, TextureAsset,
+        CookedPixelFormat, CookedTextureDimension, ResolvedMaterialV2, SamplerConfig, TextureAsset,
         TextureMip,
     };
     use crate::filesystem::{MemoryFileSystem, ready};
@@ -650,10 +650,9 @@ mod tests {
         )
         .unwrap();
 
-        let mat = CookedAsset::Material(MaterialAsset {
-            base_color_texture: Some(tex_uid),
-            ..MaterialAsset::default_pbr()
-        });
+        let mut resolved_mat = ResolvedMaterialV2::default_standard_lit();
+        resolved_mat.textures.insert("albedo_map".into(), Some(tex_uid));
+        let mat = CookedAsset::Material(resolved_mat);
         let scene_pak_bytes = PakV3Writer::write(
             1,
             &[(PackagePath::parse("/assets/mat/wall").unwrap(), mat_uid)],
@@ -720,10 +719,9 @@ mod tests {
         let tex_uid = AssetUid::deterministic("test", "/assets/tex/albedo");
         let mat_uid = AssetUid::deterministic("test", "/assets/mat/body");
         let tex = CookedAsset::Texture(solid_tex([10, 20, 30, 255]));
-        let mat = CookedAsset::Material(MaterialAsset {
-            base_color_texture: Some(tex_uid),
-            ..MaterialAsset::default_pbr()
-        });
+        let mut resolved_mat = ResolvedMaterialV2::default_standard_lit();
+        resolved_mat.textures.insert("albedo_map".into(), Some(tex_uid));
+        let mat = CookedAsset::Material(resolved_mat);
         let fs = MemoryFileSystem::default();
         fs.insert(
             &format!(".falx/cache/web/{tex_uid}.fcook"),

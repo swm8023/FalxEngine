@@ -2,8 +2,9 @@
 use falx_build::import_texture::downsample_rgba8;
 use falx_runtime::{
     fileloader::{
-        cooked::{AlphaMode, MaterialAsset, MeshAsset},
-        uid::AssetUid,
+        cooked::MeshAsset,
+        material_v2::{MaterialBlendMode, ParamValue, ResolvedMaterialV2},
+        uid::{AssetUid, builtin_uids},
     },
     foundation::math::{Vec2, Vec3},
 };
@@ -28,19 +29,51 @@ impl Texture {
 }
 
 pub struct Surface {
-    pub material: MaterialAsset,
+    pub material: ResolvedMaterialV2,
     pub albedo: Option<Texture>,
     pub emissive: Option<Texture>,
 }
 
 impl Surface {
+    pub fn param_f32(&self, name: &str, default: f32) -> f32 {
+        match self.material.params.get(name) {
+            Some(ParamValue::F32(v)) => *v,
+            _ => default,
+        }
+    }
+
+    pub fn param_vec4(&self, name: &str, default: [f32; 4]) -> [f32; 4] {
+        match self.material.params.get(name) {
+            Some(ParamValue::Vec4(v)) => *v,
+            Some(ParamValue::Vec3(v)) => [v[0], v[1], v[2], default[3]],
+            _ => default,
+        }
+    }
+
+    pub fn base_color(&self) -> [f32; 4] {
+        self.param_vec4("base_color", [1.0, 1.0, 1.0, 1.0])
+    }
+
+    pub fn metallic(&self) -> f32 {
+        self.param_f32("metallic", 0.0)
+    }
+
+    pub fn roughness(&self) -> f32 {
+        self.param_f32("roughness", 0.5)
+    }
+
+    pub fn alpha_cutoff(&self) -> f32 {
+        self.param_f32("alpha_cutoff", 0.5)
+    }
+
+    pub fn is_unlit(&self) -> bool {
+        self.material.shader_uid == builtin_uids::unlit_shader()
+    }
+
     pub fn emission(&self, uv: Vec2) -> Vec3 {
-        let strength = self
-            .material
-            .pbr
-            .as_ref()
-            .map_or(1., |p| p.emissive_strength);
-        let factor = Vec3::from_array(self.material.emissive_factor) * strength;
+        let strength = self.param_f32("emissive_strength", 1.0);
+        let ef = self.param_vec4("emissive_factor", [0.0, 0.0, 0.0, 1.0]);
+        let factor = Vec3::new(ef[0], ef[1], ef[2]) * strength;
         if let Some(map) = &self.emissive {
             let (color, _) = map.sample(uv);
             // Use the same approximate sRGB decoding as thumbnail albedo.
@@ -51,34 +84,33 @@ impl Surface {
     }
 
     fn shade(&self, uv: Vec2, n: Vec3, vertex: [f32; 4]) -> Option<[u8; 4]> {
-        let mat = &self.material;
-        let mut base = Vec3::new(mat.base_color[0], mat.base_color[1], mat.base_color[2]);
+        let base_c = self.base_color();
+        let mut base = Vec3::new(base_c[0], base_c[1], base_c[2]);
         base *= Vec3::new(vertex[0], vertex[1], vertex[2]);
-        let mut alpha = mat.base_color[3] * vertex[3];
+        let mut alpha = base_c[3] * vertex[3];
         if let Some(map) = &self.albedo {
             let (color, opacity) = map.sample(uv);
             base *= color * color;
             alpha *= opacity;
         }
-        if (mat.alpha_mode == AlphaMode::Mask && alpha < mat.alpha_cutoff)
-            || (mat.alpha_mode == AlphaMode::Blend && alpha < 0.05)
+        let blend = self.material.render_state.blend;
+        if (blend == MaterialBlendMode::Mask && alpha < self.alpha_cutoff())
+            || (blend.is_transparent() && alpha < 0.05)
         {
             return None;
         }
+        let roughness = self.roughness();
+        let metallic = self.metallic();
         let key = n.dot(Vec3::new(-0.48, 0.72, 0.50)).max(0.);
         let rim = (1. - n.z.abs()).powi(3);
         let spec = n
             .dot(Vec3::new(-0.27, 0.40, 0.875))
             .max(0.)
-            .powf(6. + 72. * (1. - mat.roughness));
+            .powf(6. + 72. * (1. - roughness));
         let color = base * (0.32 + key * 0.72)
             + self.emission(uv)
-            + Vec3::splat(spec * (0.08 + 0.24 * mat.metallic) + rim * 0.09);
-        let color = if mat.pbr.as_ref().is_some_and(|p| p.unlit) {
-            base
-        } else {
-            color
-        };
+            + Vec3::splat(spec * (0.08 + 0.24 * metallic) + rim * 0.09);
+        let color = if self.is_unlit() { base } else { color };
         let [r, g, b] = color.to_array().map(|c| (c.sqrt() * 255.) as u8);
         Some([r, g, b, 255])
     }
@@ -115,11 +147,12 @@ pub fn render(
         p.x = side as f32 * 0.5 + p.x * scale;
         p.y = side as f32 * 0.5 - p.y * scale;
     }
+    let mut fallback_mat = ResolvedMaterialV2::default_standard_lit();
+    fallback_mat
+        .params
+        .insert("base_color".into(), ParamValue::Vec4([0.52, 0.56, 0.62, 1.]));
     let fallback = Surface {
-        material: MaterialAsset {
-            base_color: [0.52, 0.56, 0.62, 1.],
-            ..MaterialAsset::default_pbr()
-        },
+        material: fallback_mat,
         albedo: None,
         emissive: None,
     };
@@ -193,11 +226,13 @@ fn thumbnails_use_geometry_and_fit_the_frame() {
 
 #[test]
 fn emission_is_modulated_by_texture_and_wraps_with_mesh_uvs() {
+    let mut mat = ResolvedMaterialV2::default_standard_lit();
+    mat.params.insert(
+        "emissive_factor".into(),
+        ParamValue::Vec4([1., 0.5, 0., 1.]),
+    );
     let mut surface = Surface {
-        material: MaterialAsset {
-            emissive_factor: [1., 0.5, 0.],
-            ..MaterialAsset::default_pbr()
-        },
+        material: mat,
         albedo: None,
         emissive: None,
     };

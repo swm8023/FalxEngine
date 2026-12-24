@@ -1,4 +1,4 @@
-use crate::{Result, export, mesh_thumbnail, project_assets, shader_build};
+use crate::{Result, export, mesh_thumbnail, project_assets};
 use falx_build::{
     compress::decompress_to_rgba8,
     cook::{
@@ -8,7 +8,7 @@ use falx_build::{
     import_gltf::import_gltf,
     import_texture::{decode_hdr_rgba32f, downsample_rgba8},
     meta::{AssetMeta, CookPlatform, MetaKind},
-    project::{MaterialToml, ProjectManifest, RenderSettings},
+    project::{ProjectManifest, RenderSettings},
     registry::{
         AssetRecord, AssetRegistry, classify_external_source, find_referencers_in_store,
         scan_store_with_options, source_to_package_path, update_model_meta,
@@ -683,9 +683,21 @@ impl ProjectServer {
                 rgba,
             })
         };
+        let albedo_uid = material
+            .textures
+            .get("base_color_map")
+            .or_else(|| material.textures.get("base_color_texture"))
+            .copied()
+            .flatten();
+        let emissive_uid = material
+            .textures
+            .get("emissive_map")
+            .or_else(|| material.textures.get("emissive_texture"))
+            .copied()
+            .flatten();
         Ok(mesh_thumbnail::Surface {
-            albedo: material.base_color_texture.and_then(load_texture),
-            emissive: material.emissive_texture.and_then(load_texture),
+            albedo: albedo_uid.and_then(load_texture),
+            emissive: emissive_uid.and_then(load_texture),
             material,
         })
     }
@@ -1413,7 +1425,7 @@ impl ProjectServer {
                     Err(e) => return HttpResponse::text(400, e.0),
                 };
                 let uid = AssetUid::deterministic("falx.extracted.mat", pkg.as_str());
-                let resolved = mat_entry.resolve(|image| {
+                let m = mat_entry.resolve_v2_toml(uid, |image| {
                     let i = image as u32;
                     model_meta
                         .sub_assets
@@ -1421,7 +1433,6 @@ impl ProjectServer {
                         .find(|s| s.kind == ResourceKind::Texture && s.source_index == i)
                         .map(|s| s.extracted_to.unwrap_or(s.uid))
                 });
-                let m = MaterialToml::from_cooked(uid, &resolved);
                 let toml_bytes = match m.to_toml_bytes() {
                     Ok(b) => b,
                     Err(e) => return HttpResponse::text(500, e.0),
@@ -1483,17 +1494,18 @@ impl ProjectServer {
         let params = parse_query(query);
         let name = params.get("target").map(String::as_str).unwrap_or("web");
         let target = match name {
-            "web" => shader_build::ShaderTarget::Web,
-            "dx12" => shader_build::ShaderTarget::Dx12,
-            "vulkan" => shader_build::ShaderTarget::Vulkan,
+            "web" => export::Target::Web,
+            "dx12" => export::Target::Dx12,
+            "vulkan" => export::Target::Vulkan,
             _ => return HttpResponse::text(400, "unknown shader target"),
         };
         let registry = self.state.read().unwrap().registry.clone();
-        match project_assets::project_shader_library_from_store(
+        match project_assets::project_shader_library_v2_from_store(
             &self.workspace_root,
             &self.store,
             &registry,
             target,
+            true,
         )
         .and_then(|lib| {
             let bytes = lib.encode()?;
@@ -1697,7 +1709,6 @@ fn encode_png_rgba8(rgba: &[u8], w: u32, h: u32) -> std::result::Result<Vec<u8>,
 
 fn render_material_sphere_rgba8(surface: &mesh_thumbnail::Surface, size: u32) -> Vec<u8> {
     use falx_runtime::foundation::math::Vec2;
-    let mat = &surface.material;
     let s = size as usize;
     let mut out = vec![0_u8; s * s * 4];
     let cx = s as f32 * 0.5;
@@ -1706,14 +1717,16 @@ fn render_material_sphere_rgba8(surface: &mesh_thumbnail::Surface, size: u32) ->
     let lx = -0.45_f32;
     let ly = -0.58_f32;
     let lz = 0.68_f32;
-    let metal = mat.metallic.clamp(0.0, 1.0);
-    let rough = mat.roughness.clamp(0.05, 1.0);
+    let metal = surface.metallic().clamp(0.0, 1.0);
+    let rough = surface.roughness().clamp(0.05, 1.0);
     let shininess = 2.0_f32.powf((1.0 - rough) * 8.0 + 1.5);
+    let base_c = surface.base_color();
     let (br0, bg0, bb0) = (
-        mat.base_color[0].clamp(0.0, 1.0) * 255.0,
-        mat.base_color[1].clamp(0.0, 1.0) * 255.0,
-        mat.base_color[2].clamp(0.0, 1.0) * 255.0,
+        base_c[0].clamp(0.0, 1.0) * 255.0,
+        base_c[1].clamp(0.0, 1.0) * 255.0,
+        base_c[2].clamp(0.0, 1.0) * 255.0,
     );
+    let is_unlit = surface.is_unlit();
     for y in 0..s {
         for x in 0..s {
             let idx = (y * s + x) * 4;
@@ -1743,7 +1756,7 @@ fn render_material_sphere_rgba8(surface: &mesh_thumbnail::Surface, size: u32) ->
                 bg *= color.y;
                 bb *= color.z;
             }
-            if mat.pbr.as_ref().is_some_and(|p| p.unlit) {
+            if is_unlit {
                 let rgb = [br, bg, bb].map(|v| v as u8);
                 out[idx..idx + 3].copy_from_slice(&rgb);
                 out[idx + 3] = 255;
@@ -1786,14 +1799,16 @@ mod tests {
 
     #[test]
     fn sphere_thumbnail_keeps_unlit_parts_of_an_emission_map_dark() {
-        use falx_runtime::fileloader::cooked::MaterialAsset;
+        use falx_runtime::fileloader::material_v2::{ParamValue, ResolvedMaterialV2};
+        let mut mat = ResolvedMaterialV2::default_standard_lit();
+        mat.params
+            .insert("base_color".into(), ParamValue::Vec4([0., 0., 0., 1.]));
+        mat.params
+            .insert("metallic".into(), ParamValue::F32(1.));
+        mat.params
+            .insert("emissive_factor".into(), ParamValue::Vec4([1., 1., 1., 1.]));
         let surface = mesh_thumbnail::Surface {
-            material: MaterialAsset {
-                base_color: [0., 0., 0., 1.],
-                metallic: 1.,
-                emissive_factor: [1.; 3],
-                ..MaterialAsset::default_pbr()
-            },
+            material: mat,
             albedo: None,
             emissive: Some(mesh_thumbnail::Texture {
                 width: 2,

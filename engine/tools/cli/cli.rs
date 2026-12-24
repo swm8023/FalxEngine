@@ -434,11 +434,12 @@ fn run() -> Result<()> {
                 &loaded.registry,
                 target.cook_platform(),
             )?;
-            let library = project_assets::project_shader_library_from_store(
+            let library = project_assets::project_shader_library_v2_from_store(
                 &root,
                 loaded.store.as_ref(),
                 &loaded.registry,
-                target.shader_target(),
+                target,
+                true,
             )?;
             println!("Project: {} ({})", loaded.manifest.name, target.name());
             println!(
@@ -465,13 +466,17 @@ fn run() -> Result<()> {
                     );
                 }
             }
+            let total_variants: usize = library.shaders.iter().map(|s| s.variants.len()).sum();
             println!(
-                "{target_name}: {count} shader variants",
+                "{target_name}: {} shaders, {total_variants} variants, {} unique blobs",
+                library.shaders.len(),
+                library.blobs.len(),
                 target_name = target.name(),
-                count = library.variants.len()
             );
-            for item in &library.variants {
-                println!("  {} / {} {:?}", item.shader, item.pass, item.values);
+            for entry in &library.shaders {
+                for item in &entry.variants {
+                    println!("  {} / {} ({}) {:?}", entry.path, item.pass, item.role, item.values);
+                }
             }
         }
         Action::BuildCloud => {
@@ -1891,19 +1896,22 @@ mod tests {
         .unwrap();
         assert!(paks.contains_key("shared.fpak"));
         assert!(paks.contains_key("game.fpak"));
-        assert!(library.variants.len() >= 5);
+        let total_variants: usize = library.shaders.iter().map(|s| s.variants.len()).sum();
+        assert!(total_variants >= 5);
     }
 
     #[test]
     fn post_graph_roles_are_in_the_editor_library() {
-        let lib = project_assets::editor_shader_library(&workspace_root()).unwrap();
+        let lib = project_assets::editor_shader_library_v2(&workspace_root()).unwrap();
         for role in [
             "pre_depth_opaque",
             "pre_depth_mask",
             "pre_depth_planar_opaque",
             "pre_depth_planar_mask",
             "velocity_opaque",
+            "velocity_skinned_opaque",
             "velocity_mask",
+            "tiled_lighting",
             "post_ao",
             "post_denoise",
             "post_scatter",
@@ -1922,7 +1930,9 @@ mod tests {
             "post_final",
         ] {
             assert!(
-                lib.variants.iter().any(|v| v.role == role),
+                lib.shaders
+                    .iter()
+                    .any(|s| s.variants.iter().any(|v| v.role == role)),
                 "missing {role}"
             );
         }
@@ -1938,55 +1948,50 @@ mod tests {
         );
 
         let shader_toml = format!(
-            r#"uid = "{}"
-name = "TiengenStylized"
-source = "stylized.wesl"
-
-[properties.base_color]
-type = "color"
-default = [1.0, 1.0, 1.0, 1.0]
-binding = "materials.base_color"
-
-[properties.metallic]
-type = "float"
-default = 0.0
-binding = "materials.metallic"
-
-[properties.roughness]
-type = "float"
-default = 0.5
-binding = "materials.roughness"
-
-[properties.base_color_texture]
-type = "texture2d"
-binding = "base_color_texture"
-
-[variants.USE_ALPHA_MASK]
-source = "material"
-values = [false, true]
-default = false
-
-[passes.forward]
-role = "forward_opaque"
-vertex = "vertex_main"
-fragment = "fragment_main"
-variants = ["USE_ALPHA_MASK"]
-cull = "back"
-depth_write = true
-"#,
+            "uid = \"{}\"\nname = \"TiengenStylized\"\nsource = \"stylized.wesl\"\n",
             custom_uid.to_canonical()
         );
-        let lit_src = fs::read_to_string(root.join("engine/assets/shaders/lit.wesl")).unwrap();
-        let custom_wesl = lit_src
-            .replace(
-                "import package::pbr_lighting::",
-                "import falx::pbr_lighting::",
-            )
-            .replace(
-                "import package::scene_common::",
-                "import falx::scene_common::",
-            )
-            .replace("import package::gbuffer::", "import falx::gbuffer::");
+        let custom_wesl = r#"
+import falx::surface::{FragmentIn, SurfaceData, default_surface};
+
+@shader(shading_model(default_lit), blend(opaque), cull(back), depth_write(true))
+@material_params
+struct MaterialParams {
+    /// 基础色 | group: 表面 | order: 10
+    @default(vec4(1.0, 0.9, 0.8, 1.0))
+    @color
+    base_color: vec4<f32>,
+
+    /// 粗糙度 | group: 表面 | order: 20
+    @default(0.5)
+    @range(0.04, 1.0)
+    roughness: f32,
+};
+
+/// 反照率贴图 | group: 贴图 | order: 20
+@material_texture
+@srgb
+@default_tex(white)
+@bind_keyword(USE_ALBEDO)
+@sampler(linear_repeat)
+var albedo_map: texture_2d<f32>;
+
+/// 启用贴图 | group: 贴图 | order: 10
+@keyword
+override USE_ALBEDO: bool = false;
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    var c = mat.base_color;
+    if (USE_ALBEDO) {
+        c *= textureSample(albedo_map, sampler_linear_repeat, in_f.uv0);
+    }
+    s.base_color = c.rgb;
+    s.alpha = c.a;
+    s.roughness = mat.roughness;
+    return s;
+}
+"#;
 
         proj.files.insert(
             "assets/shaders/stylized.shader.toml".into(),
@@ -1994,7 +1999,7 @@ depth_write = true
         );
         proj.files.insert(
             "assets/shaders/stylized.wesl".into(),
-            custom_wesl.into_bytes(),
+            custom_wesl.as_bytes().to_vec(),
         );
         proj.rescan().unwrap();
 
@@ -2002,48 +2007,54 @@ depth_write = true
             falx_editor::asset_ops::create_material_asset(&mut proj, "materials", "custom_mat")
                 .unwrap();
         let mut mat = falx_editor::asset_ops::read_material_toml(&proj, mat_uid).unwrap();
-        mat.shader = custom_uid;
+        mat.shader = Some(custom_uid);
         falx_editor::asset_ops::update_material_asset(&mut proj, mat_uid, mat).unwrap();
 
         let store = falx_build::store::MemoryWorkspaceStore::from_files(proj.files.clone());
-        let web_lib = project_assets::project_shader_library_from_store(
+        let web_lib = project_assets::project_shader_library_v2_from_store(
             &root,
             &store,
             &proj.registry,
-            shader_build::ShaderTarget::Web,
+            Target::Web,
+            true,
         )
         .unwrap();
-        assert_eq!(
-            web_lib
-                .shader_uids
-                .get(&custom_uid.to_canonical())
-                .map(String::as_str),
-            Some("assets/shaders/stylized.shader.toml")
-        );
+        let web_entry = web_lib
+            .shaders
+            .iter()
+            .find(|s| s.uid == custom_uid)
+            .expect("missing custom shader entry in Web FLXSHD02");
+        assert_eq!(web_entry.path, "assets/shaders/stylized.shader.toml");
         assert!(
-            web_lib
-                .variants
-                .iter()
-                .any(|v| v.shader == "assets/shaders/stylized.shader.toml"
-                    && v.role == "forward_opaque"),
+            web_entry.variants.iter().any(|v| v.role == "forward_opaque"),
             "compiled Web library must contain custom shader forward_opaque variants"
         );
+        assert!(
+            web_entry
+                .variants
+                .iter()
+                .any(|v| v.pass == "gbuffer" && v.role == "deferred"),
+            "compiled Web library must contain auto-synthesized deferred gbuffer variants"
+        );
 
-        let vk_lib = project_assets::project_shader_library_from_store(
+        let vk_lib = project_assets::project_shader_library_v2_from_store(
             &root,
             &store,
             &proj.registry,
-            shader_build::ShaderTarget::Vulkan,
+            Target::Vulkan,
+            false,
         )
         .unwrap();
+        let vk_entry = vk_lib
+            .shaders
+            .iter()
+            .find(|s| s.uid == custom_uid)
+            .expect("missing custom shader entry in Vulkan FLXSHD02");
         assert!(
-            vk_lib
-                .variants
-                .iter()
-                .any(|v| v.shader == "assets/shaders/stylized.shader.toml"
-                    && v.role == "forward_opaque"),
+            vk_entry.variants.iter().any(|v| v.role == "forward_opaque"),
             "compiled Vulkan library must contain custom shader forward_opaque variants"
         );
+        assert!(vk_lib.ui_schemas.is_none(), "release Vulkan build must strip UI schemas");
     }
 
     #[test]
@@ -2051,20 +2062,19 @@ depth_write = true
         let root = workspace_root();
         let proj = falx_editor::project::DirectoryProject::new("SkinningShaderTest");
         let store = falx_build::store::MemoryWorkspaceStore::from_files(proj.files.clone());
-        for target in [
-            shader_build::ShaderTarget::Web,
-            shader_build::ShaderTarget::Vulkan,
-        ] {
-            let lib = project_assets::project_shader_library_from_store(
+        for target in [Target::Web, Target::Vulkan] {
+            let lib = project_assets::project_shader_library_v2_from_store(
                 &root,
                 &store,
                 &proj.registry,
                 target,
+                false,
             )
             .unwrap();
             let skin = lib
-                .variants
+                .shaders
                 .iter()
+                .flat_map(|s| s.variants.iter())
                 .find(|v| v.role == "skinning")
                 .unwrap_or_else(|| panic!("missing skinning variant for {target:?}"));
             assert!(
@@ -2082,23 +2092,25 @@ depth_write = true
         let root = workspace_root();
         let proj = falx_editor::project::DirectoryProject::new("SkinningShaderDx12Test");
         let store = falx_build::store::MemoryWorkspaceStore::from_files(proj.files.clone());
-        let lib = project_assets::project_shader_library_from_store(
+        let lib = project_assets::project_shader_library_v2_from_store(
             &root,
             &store,
             &proj.registry,
-            shader_build::ShaderTarget::Dx12,
+            Target::Dx12,
+            false,
         )
         .unwrap();
         let skin = lib
-            .variants
+            .shaders
             .iter()
+            .flat_map(|s| s.variants.iter())
             .find(|v| v.role == "skinning")
             .expect("missing skinning variant for Dx12");
         assert!(skin.stages.iter().any(|s| {
             s.kind == falx_runtime::fileloader::shader::Stage::Compute
                 && matches!(
-                    &s.artifact,
-                    falx_runtime::fileloader::shader::ShaderArtifact::Dxil(bytes)
+                    lib.blobs.get(s.blob_index as usize).map(|b| &b.payload),
+                    Some(falx_runtime::fileloader::shader_v2::StageBlobPayload::Dxil(bytes))
                         if bytes.starts_with(b"DXBC")
                 )
         }));

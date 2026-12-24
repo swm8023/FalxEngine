@@ -161,7 +161,7 @@ impl AssetRegistry {
 }
 
 fn record_texture_usage(mat: &MaterialToml, usages: &mut BTreeMap<AssetUid, TextureType>) {
-    use falx_runtime::fileloader::pbr::MapSlot;
+    use crate::legacy_v1_toml::LegacyMapSlot as MapSlot;
     let mut record = |uid: Option<AssetUid>, usage| {
         if let Some(uid) = uid {
             // Never reduce a packed multichannel texture to its occlusion channel.

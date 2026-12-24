@@ -21,9 +21,10 @@ use crate::render::cache::{GpuResourceCache, SharedGpuMesh};
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
     PackedLights, PackedPunctual, PipelineExecEnv, PipelineKey, RenderFeature, SceneDepthRead,
-    SceneTextures, SkyDraw, VIEW_UNIFORM_BYTES, ViewBuildContext, common, pack_view_uniform,
-    planar, post, shadow, submit_renderer_list_with_group0,
+    SceneTextures, SkyDraw, VIEW_UNIFORM_BYTES, ViewBuildContext, bind_v2_static_group0_tail,
+    common, pack_view_uniform, planar, post, shadow, submit_renderer_list_with_group0,
 };
+use crate::render::DebugViewMode;
 use crate::render::graph::{
     AttachmentAccess, FromBlackboard, PassContext, RenderGraph, RendererListCullPolicy,
     ResourceStateFlags, RgHandle, RgPassParams, RgRead, TextureTag,
@@ -117,6 +118,7 @@ pub fn bind_forward_group0(
         group0_pipe,
         view_buf,
         None,
+        None,
         ibl,
         shadow_tok,
         ao_tok,
@@ -131,6 +133,7 @@ pub(super) fn bind_tiled_forward_group0(
     ctx: &mut PassContext<'_, PipelineExecEnv<'_>>,
     group0_pipe: PipelineKey,
     view_buf: &gfx::Buffer,
+    user_globals_buf: Option<&gfx::Buffer>,
     tile_tok: Option<RgRead<BufferTag>>,
     ibl: &ForwardIblResources,
     shadow_tok: RgRead<TextureTag>,
@@ -175,6 +178,7 @@ pub(super) fn bind_tiled_forward_group0(
             binder.bind_texture("reflection_depth", refl_depth);
             binder.bind_texture("reflection_velocity", refl_vel);
             binder.bind_texture("reflection_history", refl_hist);
+            bind_v2_static_group0_tail(binder, user_globals_buf, env.globals);
             Ok(())
         },
     )
@@ -221,6 +225,11 @@ impl RenderFeature for PrePassFeature {
             RendererListFilter::pre_depth(CullViewId::PRIMARY, is_velocity),
         );
 
+        let user_globals_buf = view
+            .prepared
+            .view_pass_data
+            .as_ref()
+            .map(|p| p.user_globals_buf.clone());
         let mut pass = scope.add_raster_pass(pass_name);
         crate::render::skinning::read_vertices(&mut pass);
         if let Some(vel) = scene.velocity {
@@ -236,8 +245,9 @@ impl RenderFeature for PrePassFeature {
             submit_renderer_list_with_group0(ctx, list_id, group0_pipe, |ctx, g0_pipe| {
                 ctx.build_named_bind_group(
                     |env| env.pipelines[&g0_pipe].group0(),
-                    |_res, _env, binder| {
+                    |_res, env, binder| {
                         binder.bind_external_buffer("geometry", &geom_uniform);
+                        bind_v2_static_group0_tail(binder, user_globals_buf.as_ref(), env.globals);
                         Ok(())
                     },
                 )
@@ -252,6 +262,7 @@ pub(super) fn bind_gbuffer(
     ctx: &mut PassContext<'_, PipelineExecEnv<'_>>,
     pipe: PipelineKey,
     view: &gfx::Buffer,
+    user_globals_buf: Option<&gfx::Buffer>,
     ibl: &ForwardIblResources,
     ao_tok: Option<RgRead<TextureTag>>,
 ) -> Result<gfx::Bindings> {
@@ -266,6 +277,7 @@ pub(super) fn bind_gbuffer(
             binder.bind_external_texture("brdf_lut", &ibl.brdf_view);
             binder.bind_sampler("ibl_sampler", &ibl.ibl_sampler);
             binder.bind_texture("screen_ao", ao_view);
+            bind_v2_static_group0_tail(binder, user_globals_buf, env.globals);
             Ok(())
         },
     )
@@ -304,23 +316,24 @@ impl GBuffer {
     }
 }
 
-/// Shared RenderGraph pass builder for `ForwardOpaqueFeature` and `TransparentFeature`.
+/// Shared RenderGraph pass builder for `ForwardOpaqueFeature`, `ForwardExtraPass`, and `TransparentFeature`.
 #[allow(clippy::too_many_arguments)]
 fn schedule_forward_list_pass<'g, 'e>(
     graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
-    name: &'static str,
+    name: impl Into<String>,
     scene: &SceneTextures,
     pass_data: &ViewPassResources,
     reg: crate::render::scene_draw::RegisteredRendererList,
     cull_policy: RendererListCullPolicy,
     color_access: AttachmentAccess<[f32; 4]>,
-    depth_readonly: bool,
+    depth_access: Option<AttachmentAccess<f32>>,
     allow_snapshot: bool,
     gbuffer: Option<GBuffer>,
 ) -> Result<()> {
     let needs_snapshot = allow_snapshot && reg.has_transmissive;
     let group0_pipe = pass_data.forward_group0_pipe;
     let view_buf = pass_data.primary_view_buf.clone();
+    let user_globals_buf = pass_data.user_globals_buf.clone();
     let ibl = pass_data.ibl.clone();
 
     let grid = graph.blackboard().get::<PrimaryTiles>().and_then(|t| t.0);
@@ -341,7 +354,7 @@ fn schedule_forward_list_pass<'g, 'e>(
         pass.execute(move |ctx| {
             if let Some(id) = ctx.renderer_list_id(list)? {
                 submit_renderer_list_with_group0(ctx, id, group0_pipe, |ctx, pipe| {
-                    bind_gbuffer(ctx, pipe, &view_buf, &ibl, ao_tok)
+                    bind_gbuffer(ctx, pipe, &view_buf, Some(&user_globals_buf), &ibl, ao_tok)
                 })?;
             }
             Ok(())
@@ -376,10 +389,13 @@ fn schedule_forward_list_pass<'g, 'e>(
     }
 
     pass.use_color_target(0, scene.scene_color, color_access);
-    if depth_readonly {
-        pass.use_depth_readonly_from_blackboard::<SceneTextures>()?;
-    } else {
-        pass.use_depth_stencil_from_blackboard::<SceneTextures>(AttachmentAccess::WriteClear(1.0))?;
+    match depth_access {
+        None => {
+            pass.use_depth_readonly_from_blackboard::<SceneTextures>()?;
+        }
+        Some(access) => {
+            pass.use_depth_stencil_from_blackboard::<SceneTextures>(access)?;
+        }
     }
     let list_tok = pass.use_renderer_list(reg.handle, cull_policy);
 
@@ -392,6 +408,7 @@ fn schedule_forward_list_pass<'g, 'e>(
                 ctx,
                 g0_pipe,
                 &view_buf,
+                Some(&user_globals_buf),
                 tile_tok,
                 &ibl,
                 shadow_tok,
@@ -462,6 +479,10 @@ impl RenderFeature for ForwardOpaqueFeature {
             return Ok(());
         };
         let mirror_slots = std::array::from_fn(|i| reg.planar_indices.contains(&(i as u16)));
+        let debug_view_mode = graph
+            .blackboard()
+            .require::<crate::render::features::FrameGlobals>()?
+            .debug_view_mode;
         schedule_forward_list_pass(
             graph,
             name,
@@ -470,40 +491,65 @@ impl RenderFeature for ForwardOpaqueFeature {
             reg,
             RendererListCullPolicy::KeepPassIfEmpty,
             AttachmentAccess::WriteClear(view.pass.clear),
-            scene.reuse_depth,
+            (!scene.reuse_depth).then_some(AttachmentAccess::WriteClear(1.0)),
             false,
             mrt,
         )?;
-        let Some(mrt) = mrt else { return Ok(()) };
-        let ibl = pass_data.ibl.clone();
-        schedule_lighting(
-            graph,
-            view,
-            &scene,
-            mirror_slots,
-            mrt,
-            grid,
-            uniform,
-            ibl,
-            view.view_proj,
-            "TiledLighting",
-            AttachmentAccess::ReadModifyWrite,
-        )?;
-        if let Some(reg) = forward_only
-            && let Some(data) = view.prepared.view_pass_data.as_ref()
-        {
-            schedule_forward_list_pass(
+        if let Some(mrt) = mrt {
+            let ibl = pass_data.ibl.clone();
+            schedule_lighting(
                 graph,
-                "ForwardOpaqueExtras",
+                view,
                 &scene,
-                data,
-                reg,
-                RendererListCullPolicy::CullPassIfEmpty,
+                mirror_slots,
+                mrt,
+                grid,
+                uniform,
+                ibl,
+                view.view_proj,
+                "TiledLighting",
                 AttachmentAccess::ReadModifyWrite,
-                true,
-                false,
-                None,
+                debug_view_mode,
             )?;
+            if let Some(reg) = forward_only
+                && let Some(data) = view.prepared.view_pass_data.as_ref()
+            {
+                schedule_forward_list_pass(
+                    graph,
+                    "ForwardOpaqueExtras",
+                    &scene,
+                    data,
+                    reg,
+                    RendererListCullPolicy::CullPassIfEmpty,
+                    AttachmentAccess::ReadModifyWrite,
+                    None,
+                    false,
+                    None,
+                )?;
+            }
+        }
+        // Schedule Shader 2.0 `@extra_pass` multi-pass layers (e.g. Toon outline / rim overlay).
+        for extra_idx in 0..view.max_extra_passes {
+            if let Some(extra_reg) = view.frame_lists.register_extra_pass(
+                view.view_idx,
+                graph,
+                extra_idx,
+                scene.scene_color_format,
+            ) && let Some(data) = view.prepared.view_pass_data.as_ref()
+            {
+                schedule_forward_list_pass(
+                    graph,
+                    format!("ForwardExtraPass_{extra_idx}"),
+                    &scene,
+                    data,
+                    extra_reg,
+                    RendererListCullPolicy::CullPassIfEmpty,
+                    AttachmentAccess::ReadModifyWrite,
+                    Some(AttachmentAccess::ReadModifyWrite),
+                    false,
+                    None,
+                )?;
+            }
         }
         Ok(())
     }
@@ -522,10 +568,12 @@ pub(super) fn schedule_lighting<'g, 'e>(
     vp: Mat4,
     name: &str,
     access: AttachmentAccess<[f32; 4]>,
+    debug_view_mode: DebugViewMode,
 ) -> Result<()> {
-    let inverse = view
-        .resources
-        .uniform(view.device, &matrix_bytes(vp.inverse()))?;
+    let mut deferred_bytes = [0u8; 80];
+    deferred_bytes[0..64].copy_from_slice(&matrix_bytes(vp.inverse()));
+    deferred_bytes[64..68].copy_from_slice(&(debug_view_mode as u32).to_le_bytes());
+    let deferred_params = view.resources.uniform(view.device, &deferred_bytes)?;
     let receivers = view.frame_lists.planar_receivers(view.view_idx);
     let mut receiver_bytes = [0u8; tiles::MAX_MIRRORS * 32];
     for (i, &active) in mirror_slots.iter().enumerate() {
@@ -542,7 +590,7 @@ pub(super) fn schedule_lighting<'g, 'e>(
     let planar_receivers_buf = view.resources.uniform(view.device, &receiver_bytes)?;
     let key = view
         .shader_index
-        .post_key("tiled_lighting", scene.scene_color_format, false)?;
+        .tiled_lighting_key(scene.scene_color_format, debug_view_mode)?;
     let mut pass = graph.add_raster_pass(name);
     let ps = ResourceStateFlags::SHADER_READ_PS;
     let shadow = pass.read_texture(scene.shadow_atlas, ps);
@@ -550,7 +598,7 @@ pub(super) fn schedule_lighting<'g, 'e>(
     let history = scene.ssr_history.map(|t| pass.read_texture(t, ps));
     let velocity = scene
         .velocity
-        .filter(|_| history.is_some())
+        .filter(|_| history.is_some() || debug_view_mode == DebugViewMode::Velocity)
         .map(|t| pass.read_texture(t, ps));
     let depth = pass.read_texture(scene.depth, ps);
     let planes = std::array::from_fn::<_, { tiles::MAX_MIRRORS }, _>(|i| {
@@ -568,7 +616,7 @@ pub(super) fn schedule_lighting<'g, 'e>(
             |env| env.pipelines[&key].group0(),
             |res, env, binder| {
                 binder.bind_external_buffer("view", &uniform);
-                binder.bind_external_buffer("inverse_vp", &inverse);
+                binder.bind_external_buffer("deferred_params", &deferred_params);
                 binder.bind_external_buffer("planar_receivers", &planar_receivers_buf);
                 if let Some(t) = grid {
                     binder.bind_buffer_slice("light_tiles", res.buffer_read(t)?);
@@ -733,7 +781,7 @@ impl RenderFeature for TransparentFeature {
             reg,
             RendererListCullPolicy::CullPassIfEmpty,
             AttachmentAccess::ReadModifyWrite,
-            true,
+            None,
             true,
             None,
         )

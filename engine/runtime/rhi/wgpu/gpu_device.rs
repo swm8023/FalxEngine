@@ -802,6 +802,7 @@ fn compile_graphics(
                             operation: wgpu::BlendOperation::Add,
                         },
                     }),
+                    gfx::Blend::Premultiply => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 },
                 write_mask: match color.blend {
                     gfx::Blend::AdditiveRgb => wgpu::ColorWrites::COLOR,
@@ -853,9 +854,12 @@ fn compile_graphics(
             format: format(depth.format),
             depth_write_enabled: Some(depth.write),
             depth_compare: Some(match depth.compare {
+                gfx::DepthCompare::Never => wgpu::CompareFunction::Never,
                 gfx::DepthCompare::Less => wgpu::CompareFunction::Less,
                 gfx::DepthCompare::LessEqual => wgpu::CompareFunction::LessEqual,
                 gfx::DepthCompare::Equal => wgpu::CompareFunction::Equal,
+                gfx::DepthCompare::GreaterEqual => wgpu::CompareFunction::GreaterEqual,
+                gfx::DepthCompare::Greater => wgpu::CompareFunction::Greater,
                 gfx::DepthCompare::Always => wgpu::CompareFunction::Always,
             }),
             stencil: Default::default(),
@@ -1169,9 +1173,12 @@ impl gpu::Device for WgpuDevice {
             mipmap_filter: mip_filt(desc.mipmap_filter),
             anisotropy_clamp: desc.anisotropy,
             compare: desc.compare.map(|c| match c {
+                gfx::DepthCompare::Never => wgpu::CompareFunction::Never,
                 gfx::DepthCompare::Less => wgpu::CompareFunction::Less,
                 gfx::DepthCompare::LessEqual => wgpu::CompareFunction::LessEqual,
                 gfx::DepthCompare::Equal => wgpu::CompareFunction::Equal,
+                gfx::DepthCompare::GreaterEqual => wgpu::CompareFunction::GreaterEqual,
+                gfx::DepthCompare::Greater => wgpu::CompareFunction::Greater,
                 gfx::DepthCompare::Always => wgpu::CompareFunction::Always,
             }),
             ..Default::default()

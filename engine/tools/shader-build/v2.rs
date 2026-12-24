@@ -488,6 +488,10 @@ fn compile_system_shader_v2(
     }
 
     let unique_blob_count = blobs.len();
+    let mut default_keywords = BTreeMap::new();
+    for (name, decl) in &manifest.variants {
+        default_keywords.insert(name.clone(), decl.default.clone());
+    }
     Ok(SingleShaderBuildResult {
         entry: ShaderEntry {
             uid,
@@ -498,6 +502,7 @@ fn compile_system_shader_v2(
             default_render_state: falx_runtime::fileloader::material_v2::MaterialRenderState::default(),
             layout: falx_runtime::fileloader::shader_v2::MaterialLayout::default(),
             inferred_pass_keywords,
+            default_keywords,
             extra_passes: Vec::new(),
             variants,
         },
@@ -768,6 +773,7 @@ pub fn compile_single_shader_v2(
         default_render_state: parsed.default_render_state,
         layout: parsed.layout,
         inferred_pass_keywords,
+        default_keywords: default_kw_values,
         extra_passes: parsed.extra_passes.into_iter().map(|e| e.desc).collect(),
         variants,
     };

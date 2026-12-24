@@ -29,6 +29,7 @@ pub struct PlanarCaptureResources {
 pub struct ViewPassResources {
     pub forward_group0_pipe: PipelineKey,
     pub primary_view_buf: gfx::Buffer,
+    pub user_globals_buf: gfx::Buffer,
     pub ibl: ForwardIblResources,
     pub primary_sky: Option<SkyDraw>,
     pub planar_views: Vec<PlanarCaptureResources>,
@@ -53,6 +54,8 @@ pub(crate) fn build_view_pass_resources(
     captures: &planar::Captures,
     clip_depth: bool,
     animation_seconds: f32,
+    prev_animation_seconds: f32,
+    frame_number: u64,
     scene_color_format: gfx::Format,
 ) -> Result<(ViewPassResources, Vec<([f32; 4], [f32; 4])>)> {
     let (sky_view, irr_view, pre_view, pre_max_mip, brdf_view, ibl_sampler, has_ibl) =
@@ -269,19 +272,21 @@ pub(crate) fn build_view_pass_resources(
         });
     }
 
-    let mut forward_group0_pipe = shader_index.forward(
-        builtin_uids::lit_shader(),
-        false,
-        AlphaMode::Opaque,
-        false,
-        false,
-    )?;
-    forward_group0_pipe.color = Some(scene_color_format);
+    let user_globals_bytes = crate::render::features::pack_user_globals(
+        animation_seconds,
+        prev_animation_seconds,
+        pass.dt,
+        frame_number,
+        &pass.global_params,
+    );
+    let user_globals_buf = resources.uniform(device, &user_globals_bytes)?;
+    let forward_group0_pipe = shader_index.default_forward_key(scene_color_format)?;
 
     Ok((
         ViewPassResources {
             forward_group0_pipe,
             primary_view_buf,
+            user_globals_buf,
             ibl,
             primary_sky,
             planar_views,

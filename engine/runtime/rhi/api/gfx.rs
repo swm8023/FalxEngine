@@ -435,6 +435,7 @@ pub enum Blend {
     Additive,
     /// Adds RGB (`Src=One, Dst=One`) with `ColorWrites::COLOR`, leaving destination alpha untouched.
     AdditiveRgb,
+    Premultiply,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -443,12 +444,15 @@ pub enum Topology {
     TriangleStrip,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DepthCompare {
+    Never,
     Less,
     LessEqual,
-    Always,
     Equal,
+    GreaterEqual,
+    Greater,
+    Always,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

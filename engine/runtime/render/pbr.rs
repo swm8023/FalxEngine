@@ -1,9 +1,9 @@
 use super::RenderTarget;
 use super::sync::EnvironmentProxyDesc;
-use crate::fileloader::cooked::{LightData, Lightmap, MaterialAsset, MeshAsset};
+use crate::fileloader::cooked::{LightData, Lightmap, MeshAsset, ResolvedMaterialV2};
 use crate::foundation::math::Mat4;
 use crate::foundation::{CameraPose, Result, ensure};
-use crate::scene::{AssetHandle, AssetStore};
+use crate::scene::{AssetHandle, AssetStore, GlobalRenderParams};
 
 pub use crate::render::features::tiles::LightingPath;
 pub use crate::render::features::{MAX_PUNCTUAL_LIGHTS, PbrShaders, VIEW_UNIFORM_BYTES};
@@ -17,13 +17,14 @@ pub struct PbrDrawItem {
     pub model: Mat4,
     pub normal_to_world: Mat4,
     pub mesh: AssetHandle<MeshAsset>,
-    pub materials: Vec<Option<AssetHandle<MaterialAsset>>>,
+    pub materials: Vec<Option<AssetHandle<ResolvedMaterialV2>>>,
     pub cast_shadow: bool,
     pub receive_shadow: bool,
     pub lightmap: Option<Lightmap>,
     /// Local plane (normal.xyz, signed offset). Only coplanar fragments receive the reflection.
     pub reflection_plane: Option<[f32; 4]>,
     pub render_layer_mask: u32,
+    pub custom_data: [[f32; 4]; 2],
     pub world_center: [f32; 3],
     pub world_extent: [f32; 3],
     pub bounds_valid: bool,
@@ -47,6 +48,7 @@ pub struct PbrPass {
     pub exposure: f32,
     pub shadow_map_size: u32,
     pub environment: EnvironmentProxyDesc,
+    pub global_params: GlobalRenderParams,
     pub lights: Vec<PbrLight>,
     pub objects: std::sync::Arc<[PbrDrawItem]>,
     pub assets: AssetStore,

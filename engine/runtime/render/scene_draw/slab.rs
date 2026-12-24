@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 /// Exact WGSL byte size of `falx::scene_common::Object`:
 /// `model(64) + normal_to_world(64) + lightmap_uv(16) + lighting(16) + previous_model(64) +
-///  flags(16) + planar_receiver_plane(16) + planar_receiver_transform(16) = 272`.
-pub const OBJECT_UNIFORM_BYTES: usize = 272;
+///  flags(16) + planar_receiver_plane(16) + planar_receiver_transform(16) + custom_data(32) = 304`.
+pub const OBJECT_UNIFORM_BYTES: usize = 304;
 
 const INITIAL_SLAB_SLOTS: usize = 64;
 const MAX_OBJECT_GROUP_CACHE_ENTRIES: usize = 512;
@@ -27,6 +27,7 @@ pub struct ObjectUniformData {
     pub flags: [f32; 4],
     pub planar_receiver_plane: [f32; 4],
     pub planar_receiver_transform: [f32; 4],
+    pub custom_data: [[f32; 4]; 2],
 }
 
 impl Default for ObjectUniformData {
@@ -40,6 +41,7 @@ impl Default for ObjectUniformData {
             flags: [0.0, 1.0, 0.0, 0.0],
             planar_receiver_plane: [0.0; 4],
             planar_receiver_transform: [0.0; 4],
+            custom_data: [[0.0; 4]; 2],
         }
     }
 }
@@ -56,6 +58,8 @@ impl ObjectUniformData {
         write_vec4(self.flags, &mut out[224..240]);
         write_vec4(self.planar_receiver_plane, &mut out[240..256]);
         write_vec4(self.planar_receiver_transform, &mut out[256..272]);
+        write_vec4(self.custom_data[0], &mut out[272..288]);
+        write_vec4(self.custom_data[1], &mut out[288..304]);
     }
 }
 
