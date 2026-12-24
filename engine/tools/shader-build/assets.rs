@@ -1,4 +1,4 @@
-mod native;
+pub(crate) mod native;
 mod reflection;
 mod source;
 #[cfg(test)]

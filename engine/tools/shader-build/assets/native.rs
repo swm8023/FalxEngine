@@ -3,7 +3,10 @@ use super::super::{
     ShaderModel, compiler,
 };
 use crate::Result;
-use falx_runtime::fileloader::shader::{Binding, BindingKind, Stage, effective_layout_groups};
+use falx_runtime::fileloader::{
+    shader::{Binding, BindingKind, EffectiveBinding, Stage, effective_layout_groups},
+    shader_v2::effective_layout_groups_v2,
+};
 use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
@@ -12,7 +15,15 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub(super) fn dx12_options(role: &str, bindings: &[Binding]) -> Options {
+pub(crate) fn dx12_options(role: &str, bindings: &[Binding]) -> Options {
+    dx12_options_for_groups(&effective_layout_groups(role, bindings))
+}
+
+pub(crate) fn dx12_options_v2(role: &str, bindings: &[Binding]) -> Options {
+    dx12_options_for_groups(&effective_layout_groups_v2(role, bindings))
+}
+
+fn dx12_options_for_groups(groups: &[Vec<EffectiveBinding>]) -> Options {
     // Keep this in sync with wgpu-hal 30.0.1 dx12/device.rs::create_pipeline_layout.
     // Walk the exact same canonical/effective per-group PipelineLayout sequence that
     // runtime PipelineCache passes to wgpu::Device::create_pipeline_layout.
@@ -30,7 +41,6 @@ pub(super) fn dx12_options(role: &str, bindings: &[Binding]) -> Options {
         },
         ..Default::default()
     };
-    let groups = effective_layout_groups(role, bindings);
     let (mut cbv, mut srv, mut uav) = (0, 0, 0);
     for (group_idx, group) in groups.iter().enumerate() {
         if group.is_empty() {
@@ -83,10 +93,17 @@ pub(super) fn dx12_options(role: &str, bindings: &[Binding]) -> Options {
     options
 }
 
-pub(super) fn spirv_options(role: &str, bindings: &[Binding]) -> naga::back::spv::Options<'static> {
+pub(crate) fn spirv_options(role: &str, bindings: &[Binding]) -> naga::back::spv::Options<'static> {
+    spirv_options_for_groups(&effective_layout_groups(role, bindings))
+}
+
+pub(crate) fn spirv_options_v2(role: &str, bindings: &[Binding]) -> naga::back::spv::Options<'static> {
+    spirv_options_for_groups(&effective_layout_groups_v2(role, bindings))
+}
+
+fn spirv_options_for_groups(groups: &[Vec<EffectiveBinding>]) -> naga::back::spv::Options<'static> {
     use naga::back::spv;
     let mut binding_map = spv::BindingMap::default();
-    let groups = effective_layout_groups(role, bindings);
     for (group_idx, group) in groups.iter().enumerate() {
         for (index, binding) in group.iter().enumerate() {
             binding_map.insert(
@@ -111,7 +128,7 @@ pub(super) fn spirv_options(role: &str, bindings: &[Binding]) -> naga::back::spv
     }
 }
 
-pub(super) fn compile_dxil(
+pub(crate) fn compile_dxil(
     root: &Path,
     path: &str,
     hlsl: &str,
