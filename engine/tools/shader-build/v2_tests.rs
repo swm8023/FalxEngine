@@ -738,3 +738,167 @@ fn outline_fs(in_f: FragmentIn, mat: MaterialParams) -> vec4<f32> {
     assert_eq!(err.file, "assets/shaders/broken.wesl");
     assert!(err.line >= 1, "expected valid line number, got {err}");
 }
+
+#[test]
+fn builtin_shaders_compile_v2_surface_and_system_across_backends() {
+    let root = crate::workspace_root();
+    let empty = ProjectSources::new();
+
+    // 1. Built-in StandardLit (`lit.shader.toml`) across default, mask, clearcoat, cloth,
+    //    anisotropic, foliage, subsurface, transmission, and all 6 textures enabled simultaneously.
+    let all_tex_on = BTreeMap::from([
+        ("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true)),
+        ("USE_NORMAL_MAP".into(), VariantValue::Bool(true)),
+        ("USE_MR_MAP".into(), VariantValue::Bool(true)),
+        ("USE_OCCLUSION_MAP".into(), VariantValue::Bool(true)),
+        ("USE_EMISSIVE_MAP".into(), VariantValue::Bool(true)),
+        ("USE_DETAIL_MAP".into(), VariantValue::Bool(true)),
+        ("USE_ALPHA_MASK".into(), VariantValue::Bool(true)),
+    ]);
+    let sss_on = BTreeMap::from([
+        ("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true)),
+        ("USE_SUBSURFACE".into(), VariantValue::Bool(true)),
+    ]);
+    let glass_on = BTreeMap::from([
+        ("USE_TRANSMISSION".into(), VariantValue::Bool(true)),
+        ("USE_CLEARCOAT".into(), VariantValue::Bool(true)),
+    ]);
+    let lit_req = ShaderCompileRequestV2 {
+        manifest_path: "lit.shader.toml".into(),
+        variant_sets: vec![BTreeMap::new(), all_tex_on, sss_on, glass_on],
+        platform: None,
+        quality: None,
+    };
+    let lit_web = compile_single_shader_v2(root, &empty, &lit_req, ShaderTarget::Web)
+        .expect("StandardLit WebGPU WGSL build failed");
+    assert_eq!(lit_web.entry.name, "StandardLit");
+    assert!(lit_web.entry.inferred_pass_keywords.contains_key("forward"));
+    assert!(lit_web.entry.inferred_pass_keywords.contains_key("gbuffer"));
+    assert!(lit_web.entry.inferred_pass_keywords.contains_key("shadow"));
+    assert!(lit_web.entry.inferred_pass_keywords.contains_key("pre_depth"));
+    assert!(lit_web.entry.inferred_pass_keywords.contains_key("velocity"));
+    assert!(lit_web.entry.inferred_pass_keywords.contains_key("planar"));
+    assert!(lit_web.ui_schema.params.iter().any(|p| p.name == "base_color"));
+    assert!(lit_web.ui_schema.params.iter().any(|p| p.name == "subsurface_color"));
+
+    let lit_vk = compile_single_shader_v2(root, &empty, &lit_req, ShaderTarget::Vulkan)
+        .expect("StandardLit Vulkan SPIR-V build failed");
+    assert!(!lit_vk.blobs.is_empty());
+
+    // 2. Built-in Unlit (`unlit.shader.toml`)
+    let unlit_req = ShaderCompileRequestV2 {
+        manifest_path: "unlit.shader.toml".into(),
+        variant_sets: vec![
+            BTreeMap::new(),
+            BTreeMap::from([
+                ("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true)),
+                ("USE_ALPHA_MASK".into(), VariantValue::Bool(true)),
+            ]),
+        ],
+        platform: None,
+        quality: None,
+    };
+    let unlit_web = compile_single_shader_v2(root, &empty, &unlit_req, ShaderTarget::Web)
+        .expect("Unlit WebGPU WGSL build failed");
+    assert_eq!(unlit_web.entry.shading_model, ShadingModelId::Unlit);
+    let _unlit_vk = compile_single_shader_v2(root, &empty, &unlit_req, ShaderTarget::Vulkan)
+        .expect("Unlit Vulkan SPIR-V build failed");
+
+    // 3. Real engine `falx::*` Surface 2.0 custom WPO + CustomForward shader
+    let mut custom_files = ProjectSources::new();
+    custom_files.insert(
+        "assets/shaders/custom_wpo.shader.toml".into(),
+        "name = \"CustomWpo\"\nsource = \"custom_wpo.wesl\"\n"
+            .as_bytes()
+            .to_vec(),
+    );
+    custom_files.insert(
+        "assets/shaders/custom_wpo.wesl".into(),
+        r#"
+import falx::surface::{VertexIn, VertexOutput, FragmentIn, SurfaceData, LightingContext, default_vertex_output, default_surface};
+
+@shader(shading_model(custom_forward), blend(opaque), cull(back))
+@material_params
+struct MaterialParams {
+    @default(vec4(0.2, 0.8, 0.9, 1.0))
+    @color
+    tint: vec4<f32>,
+
+    @default(0.1)
+    @range(0.0, 1.0)
+    wave_amp: f32,
+};
+
+@keyword
+override USE_WAVE: bool = false;
+
+fn eval_vertex(in_v: VertexIn, mat: MaterialParams) -> VertexOutput {
+    var out = default_vertex_output();
+    if (USE_WAVE) {
+        out.world_offset = vec3<f32>(0.0, sin(in_v.time * 2.0 + in_v.world_pos.x) * mat.wave_amp, 0.0);
+    }
+    return out;
+}
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    s.base_color = mat.tint.rgb;
+    return s;
+}
+
+fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) -> vec4<f32> {
+    let ndl = max(dot(normalize(s.normal_ws), ctx.sun_dir), 0.15);
+    return vec4<f32>(s.base_color * ndl * ctx.exposure, s.alpha);
+}
+"#
+        .as_bytes()
+        .to_vec(),
+    );
+    let custom_req = ShaderCompileRequestV2 {
+        manifest_path: "assets/shaders/custom_wpo.shader.toml".into(),
+        variant_sets: vec![
+            BTreeMap::from([("USE_WAVE".into(), VariantValue::Bool(false))]),
+            BTreeMap::from([("USE_WAVE".into(), VariantValue::Bool(true))]),
+        ],
+        platform: None,
+        quality: None,
+    };
+    let custom_vk = compile_single_shader_v2(root, &custom_files, &custom_req, ShaderTarget::Vulkan)
+        .expect("CustomWpo Vulkan build against real engine modules failed");
+    let custom_shadow_wave = custom_vk
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "shadow" && v.values.get("USE_WAVE") == Some(&VariantValue::Bool(true)))
+        .unwrap();
+    assert!(custom_shadow_wave.capabilities.has_wpo);
+    assert!(!custom_shadow_wave.capabilities.can_fallback_default_shadow_depth);
+
+    // 4. Engine system shaders (`deferred-lighting`, `shadow`, `velocity` incl. skinned, `skinning`, `post`, `tone-map`)
+    for sys in [
+        "deferred-lighting.shader.toml",
+        "shadow.shader.toml",
+        "velocity.shader.toml",
+        "skinning.shader.toml",
+        "post.shader.toml",
+        "tone-map.shader.toml",
+    ] {
+        let req = ShaderCompileRequestV2::default_only(sys);
+        compile_single_shader_v2(root, &empty, &req, ShaderTarget::Web)
+            .unwrap_or_else(|e| panic!("system shader {sys} Web failed: {e}"));
+        compile_single_shader_v2(root, &empty, &req, ShaderTarget::Vulkan)
+            .unwrap_or_else(|e| panic!("system shader {sys} Vulkan failed: {e}"));
+    }
+
+    // 5. DX12 SM6 DXIL compilation when DXC is present in Windows SDK or FALX_DXC
+    if crate::compiler().is_file() || std::env::var_os("FALX_DXC").is_some() {
+        compile_single_shader_v2(root, &empty, &lit_req, ShaderTarget::Dx12)
+            .expect("StandardLit DX12 DXIL build failed");
+        compile_single_shader_v2(root, &empty, &unlit_req, ShaderTarget::Dx12)
+            .expect("Unlit DX12 DXIL build failed");
+        compile_single_shader_v2(root, &empty, &ShaderCompileRequestV2::default_only("deferred-lighting.shader.toml"), ShaderTarget::Dx12)
+            .expect("DeferredLighting DX12 DXIL build failed");
+        compile_single_shader_v2(root, &empty, &ShaderCompileRequestV2::default_only("velocity.shader.toml"), ShaderTarget::Dx12)
+            .expect("Velocity DX12 DXIL build failed");
+    }
+}

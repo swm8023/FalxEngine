@@ -1,6 +1,6 @@
 // Shared Falx compact 4x32-bit GBuffer protocol (`falx::gbuffer`).
 //
-// MRT layout (BasePass outputs 5 attachments; LightingPass accumulates RGB onto SceneColor):
+// MRT layout (BasePass outputs 5 attachments; Deferred LightingPass accumulates RGB onto SceneColor):
 //   @location(0) scene_color : Rg11b10Ufloat (primary) / Rgba16Float (fallback & planar)
 //                              RGB = HDR (Emissive + BakedDiffuse + Unlit) * exposure
 //                              A   = planar opaque_alpha (depth / lens signed distance)
@@ -10,10 +10,10 @@
 //   @location(2) gb_b        : Rgba8UnormSrgb (4 B)
 //                              RGB  = BaseColor (hardware sRGB), A = MaterialAO / StaticAO (linear)
 //   @location(3) gb_c        : Rgba8Unorm (4 B)
-//                              R    = Metallic (Curvature on Foliage/SSS)
+//                              R    = Metallic (or Curvature on Subsurface)
 //                              G    = Specular (F0 = 0.08 * Specular; F90 on SpecularTint)
-//                              B    = ExtParam (BakedContactAO on DefaultLit, CoatWeight, etc.)
-//                              A    = [3:0] ShadingModelID | [6:4] MirrorSlot/DivergingFar | [7] SelectiveFlag
+//                              B    = ExtParam (Horizon on DefaultLit, CoatWeight, Translucency, Anisotropy, SubsurfaceWeight)
+//                              A    = [3:0] ShadingModelID (0..7) | [6:4] MirrorSlot/DivergingFar | [7] SelectiveFlag
 //   @location(4) gb_d        : Rgba8Unorm (4 B)
 //                              RGBA = 32-bit CustomData multiplexed by ShadingModelID (skipped on DefaultLit)
 
@@ -24,6 +24,9 @@ public const SHADING_MODEL_CLOTH: u32 = 3u;
 public const SHADING_MODEL_ANISOTROPIC: u32 = 4u;
 public const SHADING_MODEL_FOLIAGE: u32 = 5u;
 public const SHADING_MODEL_SPECULAR_TINT: u32 = 6u;
+public const SHADING_MODEL_SUBSURFACE: u32 = 7u;
+public const SHADING_MODEL_AUTO: u32 = 254u;
+public const SHADING_MODEL_CUSTOM_FORWARD: u32 = 255u;
 
 public struct GBufferOutputs {
     @location(0) scene_color: vec4<f32>,
@@ -117,8 +120,6 @@ public fn build_orthonormal_basis(n: vec3<f32>) -> TangentBasis {
 }
 
 public fn encode_tangent_angle(n: vec3<f32>, tangent: vec3<f32>) -> f32 {
-    // Match LightingPass's 10-bit octahedral normal quantization so Duff's z-sign
-    // branch is bit-identical across the z = 0 equator (1023 is odd, so z != 0).
     let qn = oct_unpack_unorm(round(oct_pack_unorm(safe_unit(n)) * 1023.0) / 1023.0);
     let basis = build_orthonormal_basis(qn);
     let x = dot(tangent, basis.t);
@@ -200,8 +201,7 @@ fn unproject_pixel(pixel_center: vec2<f32>, depth: f32, inv_size: vec2<f32>, inv
 }
 
 // Reconstruct a silhouette-guarded geometric face normal from Depth32Float using
-// 3-tap minimum depth difference along X and Y. Falls back cleanly toward the
-// shading normal at 1-pixel silhouettes, sky borders, or extreme grazing discontinuities.
+// 3-tap minimum depth difference along X and Y.
 public fn reconstruct_geom_normal(
     depth_tex: texture_depth_2d,
     coord: vec2<i32>,

@@ -1,4 +1,4 @@
-import package::scene_common::View;
+import super::scene_common::View;
 
 @group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var<uniform> inverse_vp: mat4x4<f32>;
