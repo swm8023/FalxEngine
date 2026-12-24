@@ -1,6 +1,6 @@
 //! Provides [`HashSet`] based on [hashbrown]'s implementation.
 //! Unlike [`hashbrown::HashSet`], [`HashSet`] defaults to [`FixedHasher`]
-//! instead of [`RandomState`](crate::hash::RandomState).
+//! instead of [`RandomState`](crate::foundation::hash::RandomState).
 //! This provides determinism by default with an acceptable compromise to denial
 //! of service resistance in the context of a game engine.
 
@@ -15,7 +15,7 @@ use core::{
 
 use hashbrown::{hash_set as hb, Equivalent};
 
-use crate::hash::FixedHasher;
+use crate::foundation::hash::FixedHasher;
 
 #[cfg(feature = "rayon")]
 use rayon::prelude::{FromParallelIterator, IntoParallelIterator, ParallelExtend};
@@ -36,7 +36,7 @@ pub type Entry<'a, T, S = FixedHasher> = hb::Entry<'a, T, S>;
 /// being incompatible with Bevy's choice of default hasher.
 ///
 /// Unlike [`hashbrown::HashSet`], [`HashSet`] defaults to [`FixedHasher`]
-/// instead of [`RandomState`](crate::hash::RandomState).
+/// instead of [`RandomState`](crate::foundation::hash::RandomState).
 /// This provides determinism by default with an acceptable compromise to denial
 /// of service resistance in the context of a game engine.
 #[repr(transparent)]
@@ -160,9 +160,9 @@ where
     }
 }
 
-impl<T, S> From<crate::collections::HashMap<T, (), S>> for HashSet<T, S> {
+impl<T, S> From<crate::foundation::collections::HashMap<T, (), S>> for HashSet<T, S> {
     #[inline]
-    fn from(value: crate::collections::HashMap<T, (), S>) -> Self {
+    fn from(value: crate::foundation::collections::HashMap<T, (), S>) -> Self {
         Self(hb::HashSet::from(hashbrown::HashMap::from(value)))
     }
 }
@@ -287,7 +287,7 @@ impl<T> HashSet<T, FixedHasher> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// #
     /// // Creates a HashSet with zero capacity.
     /// let map = HashSet::new();
@@ -308,7 +308,7 @@ impl<T> HashSet<T, FixedHasher> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// #
     /// // Creates a HashSet with capacity for at least 5 entries.
     /// let map = HashSet::with_capacity(5);
@@ -331,7 +331,7 @@ impl<T, S> HashSet<T, S> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let map = HashSet::with_capacity(5);
     ///
     /// # let map: HashSet<()> = map;
@@ -351,7 +351,7 @@ impl<T, S> HashSet<T, S> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// #
     /// let mut map = HashSet::new();
     ///
@@ -378,7 +378,7 @@ impl<T, S> HashSet<T, S> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::new();
     ///
     /// assert_eq!(map.len(), 0);
@@ -399,7 +399,7 @@ impl<T, S> HashSet<T, S> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::new();
     ///
     /// assert!(map.is_empty());
@@ -420,7 +420,7 @@ impl<T, S> HashSet<T, S> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// #
     /// let mut map = HashSet::new();
     ///
@@ -447,7 +447,7 @@ impl<T, S> HashSet<T, S> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// #
     /// let mut map = HashSet::new();
     ///
@@ -475,7 +475,7 @@ impl<T, S> HashSet<T, S> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// #
     /// let mut map = HashSet::new();
     ///
@@ -505,7 +505,7 @@ impl<T, S> HashSet<T, S> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// #
     /// let mut map = HashSet::new();
     ///
@@ -530,8 +530,8 @@ impl<T, S> HashSet<T, S> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
-    /// # use bevy_platform::hash::FixedHasher as SomeHasher;
+    /// # use falx_runtime::foundation::collections::HashSet;
+    /// # use falx_runtime::foundation::hash::FixedHasher as SomeHasher;
     /// // Creates a HashSet with the provided hasher.
     /// let map = HashSet::with_hasher(SomeHasher);
     /// #
@@ -552,8 +552,8 @@ impl<T, S> HashSet<T, S> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
-    /// # use bevy_platform::hash::FixedHasher as SomeHasher;
+    /// # use falx_runtime::foundation::collections::HashSet;
+    /// # use falx_runtime::foundation::hash::FixedHasher as SomeHasher;
     /// // Creates a HashSet with capacity for 5 entries and the provided hasher.
     /// let map = HashSet::with_capacity_and_hasher(5, SomeHasher);
     /// #
@@ -579,7 +579,7 @@ impl<T, S> HashSet<T, S> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let map: HashSet<&'static str> = HashSet::new();
     /// let map: hashbrown::HashSet<&'static str, _> = map.into_inner();
     /// ```
@@ -603,7 +603,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::with_capacity(5);
     ///
     /// # let mut map: HashSet<()> = map;
@@ -628,7 +628,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::with_capacity(5);
     ///
     /// # let mut map: HashSet<()> = map;
@@ -653,7 +653,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::with_capacity(5);
     ///
     /// map.insert("foo");
@@ -724,7 +724,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::new();
     ///
     /// map.insert("foo");
@@ -746,7 +746,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::new();
     ///
     /// map.insert("foo");
@@ -769,7 +769,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::new();
     ///
     /// assert_eq!(map.get_or_insert("foo"), &"foo");
@@ -787,7 +787,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::new();
     ///
     /// assert_eq!(map.get_or_insert_with(&"foo", |_| "foo"), &"foo");
@@ -808,7 +808,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::new();
     ///
     /// let value = map.entry("foo").or_insert();
@@ -854,7 +854,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::new();
     ///
     /// map.insert("foo");
@@ -874,7 +874,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::new();
     ///
     /// map.insert("foo");
@@ -894,7 +894,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::new();
     ///
     /// map.insert("foo");
@@ -918,7 +918,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::new();
     ///
     /// map.insert("foo");
@@ -943,7 +943,7 @@ where
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_platform::collections::HashSet;
+    /// # use falx_runtime::foundation::collections::HashSet;
     /// let mut map = HashSet::new();
     ///
     /// assert_eq!(map.allocation_size(), 0);

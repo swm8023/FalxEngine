@@ -1,12 +1,12 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::MutUntyped,
     component::ComponentId,
     world::{error::EntityComponentError, unsafe_world_cell::UnsafeEntityCell},
 };
 
 use alloc::vec::Vec;
-use bevy_platform::collections::{HashMap, HashSet};
-use bevy_ptr::Ptr;
+use crate::foundation::collections::{HashMap, HashSet};
+use crate::foundation::ptr::Ptr;
 use core::mem::MaybeUninit;
 
 /// Types that can be used to fetch components from an entity dynamically by

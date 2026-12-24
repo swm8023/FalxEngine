@@ -112,7 +112,7 @@ impl<T> DebugCheckedUnwrap for Option<T> {
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 #[expect(clippy::print_stdout, reason = "Allowed in tests.")]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         change_detection::ContiguousRef,
         component::Component,
         prelude::{AnyOf, Changed, Entity, Or, QueryState, With, Without},
@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn query_filtered_iter_combinations() {
-        use bevy_ecs::query::{Added, Or, With, Without};
+        use crate::ecs::bevy_ecs::query::{Added, Or, With, Without};
 
         let mut world = World::new();
 
@@ -820,10 +820,10 @@ mod tests {
 
     #[test]
     fn par_iter_many_unique_visits_each_listed_entity_once() {
-        use crate::entity::UniqueEntityVec;
+        use crate::ecs::bevy_ecs::entity::UniqueEntityVec;
         use core::sync::atomic::{AtomicUsize, Ordering};
 
-        bevy_tasks::ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+        crate::foundation::tasks::ComputeTaskPool::get_or_init(crate::foundation::tasks::TaskPool::new);
 
         let mut world = World::new();
         let entities: Vec<Entity> = world.spawn_batch((0..1000).map(|i| (A(i), B(0)))).collect();

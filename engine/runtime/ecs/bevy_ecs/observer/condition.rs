@@ -6,7 +6,7 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::marker::PhantomData;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     event::EventPattern,
     schedule::{BoxedCondition, SystemCondition},
     system::{IntoObserverSystem, IntoSystem},
@@ -50,7 +50,7 @@ pub struct ObserverWithConditionMarker;
 ///
 /// This type is returned by [`ObserverSystemExt::run_if`](super::ObserverSystemExt::run_if)
 /// and allows `entity.observe(system.run_if(cond))` to work with compile-time
-/// verification that the event implements [`EntityEvent`](crate::event::EntityEvent).
+/// verification that the event implements [`EntityEvent`](crate::ecs::bevy_ecs::event::EntityEvent).
 pub struct ObserverWithCondition<E: EventPattern, M, S: IntoObserverSystem<E, M>> {
     pub(crate) system: S,
     pub(crate) conditions: Vec<BoxedCondition>,
@@ -70,7 +70,7 @@ impl<E: EventPattern, M, S: IntoObserverSystem<E, M>> ObserverWithCondition<E, M
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Event)]
     /// # struct MyEvent;
     /// # #[derive(Resource)]

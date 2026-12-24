@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::MaybeLocation,
     message::{Message, MessageCursor, MessageId, MessageInstance},
     resource::Resource,
@@ -10,7 +10,7 @@ use core::{
 };
 #[cfg(feature = "bevy_reflect")]
 use {
-    crate::reflect::ReflectResource,
+    crate::ecs::bevy_ecs::reflect::ReflectResource,
     bevy_reflect::{std_traits::ReflectDefault, Reflect},
 };
 
@@ -40,7 +40,7 @@ use {
 /// # Example
 ///
 /// ```
-/// use bevy_ecs::message::{Message, Messages};
+/// use falx_runtime::ecs::bevy_ecs::message::{Message, Messages};
 ///
 /// #[derive(Message)]
 /// struct MyMessage {
@@ -397,7 +397,7 @@ impl<M: Message> ExactSizeIterator for WriteBatchIds<M> {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::message::{Message, Messages};
+    use crate::ecs::bevy_ecs::message::{Message, Messages};
 
     #[test]
     fn iter_current_update_messages_iterates_over_current_messages() {

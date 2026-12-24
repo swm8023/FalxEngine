@@ -1,8 +1,8 @@
 use alloc::vec::Vec;
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 
 use super::{IntoSystem, ReadOnlySystem, RunSystemError, System};
-use crate::{
+use crate::ecs::bevy_ecs::{
     schedule::InternedSystemSet,
     system::{input::SystemInput, SystemIn},
     world::unsafe_world_cell::UnsafeWorldCell,
@@ -13,11 +13,11 @@ use crate::{
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// use bevy_ecs::system::{Adapt, AdapterSystem, RunSystemError};
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::system::{Adapt, AdapterSystem, RunSystemError};
 ///
 /// // A system adapter that inverts the result of a system.
-/// // NOTE: Instead of manually implementing this, you can just use `bevy_ecs::schedule::common_conditions::not`.
+/// // NOTE: Instead of manually implementing this, you can just use `falx_runtime::ecs::bevy_ecs::schedule::common_conditions::not`.
 /// pub type NotSystem<S> = AdapterSystem<NotMarker, S>;
 ///
 /// // This struct is used to customize the behavior of our adapter.
@@ -153,20 +153,20 @@ where
     }
 
     #[inline]
-    fn apply_deferred(&mut self, world: &mut crate::prelude::World) {
+    fn apply_deferred(&mut self, world: &mut crate::ecs::bevy_ecs::prelude::World) {
         self.system.apply_deferred(world);
     }
 
     #[inline]
-    fn queue_deferred(&mut self, world: crate::world::DeferredWorld) {
+    fn queue_deferred(&mut self, world: crate::ecs::bevy_ecs::world::DeferredWorld) {
         self.system.queue_deferred(world);
     }
 
-    fn initialize(&mut self, world: &mut crate::prelude::World) -> crate::system::SystemAccess {
+    fn initialize(&mut self, world: &mut crate::ecs::bevy_ecs::prelude::World) -> crate::ecs::bevy_ecs::system::SystemAccess {
         self.system.initialize(world)
     }
 
-    fn check_change_tick(&mut self, check: crate::change_detection::CheckChangeTicks) {
+    fn check_change_tick(&mut self, check: crate::ecs::bevy_ecs::change_detection::CheckChangeTicks) {
         self.system.check_change_tick(check);
     }
 
@@ -174,11 +174,11 @@ where
         self.system.default_system_sets()
     }
 
-    fn get_last_run(&self) -> crate::change_detection::Tick {
+    fn get_last_run(&self) -> crate::ecs::bevy_ecs::change_detection::Tick {
         self.system.get_last_run()
     }
 
-    fn set_last_run(&mut self, last_run: crate::change_detection::Tick) {
+    fn set_last_run(&mut self, last_run: crate::ecs::bevy_ecs::change_detection::Tick) {
         self.system.set_last_run(last_run);
     }
 }

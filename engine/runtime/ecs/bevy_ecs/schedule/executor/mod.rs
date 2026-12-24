@@ -3,7 +3,7 @@ mod multi_threaded;
 mod single_threaded;
 
 use alloc::{boxed::Box, vec, vec::Vec};
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 use core::any::TypeId;
 
 pub use self::single_threaded::SingleThreadedExecutor;
@@ -13,7 +13,7 @@ pub use self::multi_threaded::{MainThreadExecutor, MultiThreadedExecutor};
 
 pub use fixedbitset::FixedBitSet;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{CheckChangeTicks, Tick},
     error::{BevyError, ErrorContext, Result},
     prelude::{IntoSystemSet, SystemSet},
@@ -159,11 +159,11 @@ impl SystemSchedule {
 ///   inside a [`PipeSystem`].
 /// - Modifying a [`Schedule`] may change the order buffers are applied.
 ///
-/// [`System::apply_deferred`]: crate::system::System::apply_deferred
-/// [`Deferred`]: crate::system::Deferred
-/// [`Commands`]: crate::prelude::Commands
-/// [has deferred buffers]: crate::system::System::has_deferred
-/// [`PipeSystem`]: crate::system::PipeSystem
+/// [`System::apply_deferred`]: crate::ecs::bevy_ecs::system::System::apply_deferred
+/// [`Deferred`]: crate::ecs::bevy_ecs::system::Deferred
+/// [`Commands`]: crate::ecs::bevy_ecs::prelude::Commands
+/// [has deferred buffers]: crate::ecs::bevy_ecs::system::System::has_deferred
+/// [`PipeSystem`]: crate::ecs::bevy_ecs::system::PipeSystem
 /// [`Schedule`]: super::Schedule
 #[doc(alias = "apply_system_buffers")]
 pub struct ApplyDeferred;
@@ -254,8 +254,8 @@ mod __rust_begin_short_backtrace {
     use core::hint::black_box;
 
     #[cfg(feature = "std")]
-    use crate::world::unsafe_world_cell::UnsafeWorldCell;
-    use crate::{
+    use crate::ecs::bevy_ecs::world::unsafe_world_cell::UnsafeWorldCell;
+    use crate::ecs::bevy_ecs::{
         error::Result,
         system::{ReadOnlySystem, RunSystemError, ScheduleSystem},
         world::World,
@@ -326,9 +326,9 @@ mod __rust_begin_short_backtrace {
     #[inline(never)]
     #[cfg(feature = "std")]
     pub(super) fn error_handler(
-        error_handler: crate::error::ErrorHandler,
-        err: crate::error::BevyError,
-        err_context: crate::error::ErrorContext,
+        error_handler: crate::ecs::bevy_ecs::error::ErrorHandler,
+        err: crate::ecs::bevy_ecs::error::BevyError,
+        err_context: crate::ecs::bevy_ecs::error::ErrorContext,
     ) {
         error_handler(err, err_context);
         black_box(());
@@ -337,7 +337,7 @@ mod __rust_begin_short_backtrace {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         prelude::{Component, In, IntoSystem, Resource, Schedule},
         schedule::{MultiThreadedExecutor, SingleThreadedExecutor},
         system::{Populated, Res, ResMut, Single},
@@ -591,7 +591,7 @@ mod tests {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod validation_tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         prelude::{Component, In, IntoSystem, Resource, Schedule},
         schedule::{MultiThreadedExecutor, SingleThreadedExecutor},
         system::{
@@ -633,8 +633,8 @@ mod validation_tests {
         unsafe fn get_param<'world, 'state>(
             _state: &'state mut Self::State,
             _system_meta: &SystemMeta,
-            _world: crate::world::unsafe_world_cell::UnsafeWorldCell<'world>,
-            _change_tick: crate::change_detection::Tick,
+            _world: crate::ecs::bevy_ecs::world::unsafe_world_cell::UnsafeWorldCell<'world>,
+            _change_tick: crate::ecs::bevy_ecs::change_detection::Tick,
         ) -> Result<Self::Item<'world, 'state>, SystemParamValidationError> {
             Err(SystemParamValidationError::invalid::<Self>(
                 "always invalid",

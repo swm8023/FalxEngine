@@ -15,7 +15,7 @@ pub(crate) use insert::BundleInserter;
 pub(crate) use remove::BundleRemover;
 pub(crate) use spawner::BundleSpawner;
 
-use bevy_ptr::MovingPtr;
+use crate::foundation::ptr::MovingPtr;
 use core::mem::MaybeUninit;
 pub use info::*;
 pub use writer::*;
@@ -23,7 +23,7 @@ pub use writer::*;
 /// Derive the [`Bundle`] trait
 ///
 /// You can apply this derive macro to structs that are
-/// composed of [`Component`](crate::component::Component)s or
+/// composed of [`Component`](crate::ecs::bevy_ecs::component::Component)s or
 /// other [`Bundle`]s.
 ///
 /// ## Attributes
@@ -34,7 +34,7 @@ pub use writer::*;
 /// the [`BundleFromComponents`] implementation.
 ///
 /// ```rust
-/// # use bevy_ecs::prelude::{Component, Bundle};
+/// # use falx_runtime::ecs::bevy_ecs::prelude::{Component, Bundle};
 /// # #[derive(Component)]
 /// # struct Hitpoint;
 /// #
@@ -49,20 +49,20 @@ pub use writer::*;
 ///
 /// Some fields may be bundles that do not implement
 /// [`BundleFromComponents`]. This happens for bundles that cannot be extracted.
-/// For example with [`SpawnRelatedBundle`](bevy_ecs::spawn::SpawnRelatedBundle), see below for an
+/// For example with [`SpawnRelatedBundle`](falx_runtime::ecs::bevy_ecs::spawn::SpawnRelatedBundle), see below for an
 /// example usage.
 /// In those cases you can either ignore it as above,
 /// or you can opt out the whole Struct by marking it as ignored with
 /// `#[bundle(ignore_from_components)]`.
 ///
 /// ```rust
-/// # use bevy_ecs::prelude::{Component, Bundle, ChildOf, Spawn};
+/// # use falx_runtime::ecs::bevy_ecs::prelude::{Component, Bundle, ChildOf, Spawn};
 /// # #[derive(Component)]
 /// # struct Hitpoint;
 /// # #[derive(Component)]
 /// # struct Marker;
 /// #
-/// use bevy_ecs::spawn::SpawnRelatedBundle;
+/// use falx_runtime::ecs::bevy_ecs::spawn::SpawnRelatedBundle;
 ///
 /// #[derive(Bundle)]
 /// #[bundle(ignore_from_components)]
@@ -73,11 +73,11 @@ pub use writer::*;
 /// ```
 pub use bevy_ecs_macros::Bundle;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     component::{ComponentId, Components, ComponentsRegistrator, StorageType},
     world::EntityWorldMut,
 };
-use bevy_ptr::OwningPtr;
+use crate::foundation::ptr::OwningPtr;
 
 /// The `Bundle` trait enables insertion and removal of [`Component`]s from an entity.
 ///
@@ -134,7 +134,7 @@ use bevy_ptr::OwningPtr;
 /// [`unit`], otherwise known as [`()`](`unit`), is a [`Bundle`] containing no components (since it
 /// can also be considered as the empty tuple).
 /// This can be useful for spawning large numbers of empty entities using
-/// [`World::spawn_batch`](crate::world::World::spawn_batch).
+/// [`World::spawn_batch`](crate::ecs::bevy_ecs::world::World::spawn_batch).
 ///
 /// Tuple bundles can be nested, which can be used to create an anonymous bundle with more than
 /// 15 items.
@@ -147,7 +147,7 @@ use bevy_ptr::OwningPtr;
 /// If you want to add `PhantomData` to your `Bundle` you have to mark it with `#[bundle(ignore)]`.
 /// ```
 /// # use std::marker::PhantomData;
-/// use bevy_ecs::{component::Component, bundle::Bundle};
+/// use falx_runtime::ecs::bevy_ecs::{component::Component, bundle::Bundle};
 ///
 /// #[derive(Component)]
 /// struct XPosition(i32);
@@ -187,8 +187,8 @@ use bevy_ptr::OwningPtr;
 /// That is, there is no safe way to implement this trait, and you must not do so.
 /// If you want a type to implement [`Bundle`], you must use [`derive@Bundle`](derive@Bundle).
 ///
-/// [`Component`]: crate::component::Component
-/// [`Query`]: crate::system::Query
+/// [`Component`]: crate::ecs::bevy_ecs::component::Component
+/// [`Query`]: crate::ecs::bevy_ecs::system::Query
 // Some safety points:
 // - [`Bundle::component_ids`] must return the [`ComponentId`] for each component type in the
 // bundle, in the _exact_ order that [`DynamicBundle::get_components`] is called.
@@ -219,7 +219,7 @@ pub unsafe trait Bundle: DynamicBundle + Send + Sync + 'static {
 /// That is, there is no safe way to implement this trait, and you must not do so.
 /// If you want a type to implement [`Bundle`], you must use [`derive@Bundle`](derive@Bundle).
 ///
-/// [`Query`]: crate::system::Query
+/// [`Query`]: crate::ecs::bevy_ecs::system::Query
 // Some safety points:
 // - [`Bundle::component_ids`] must return the [`ComponentId`] for each component type in the
 // bundle, in the _exact_ order that [`DynamicBundle::get_components`] is called.
@@ -258,9 +258,9 @@ pub trait DynamicBundle: Sized {
     ///    `Self` and call `func` on each of them in exactly the same order as [`Bundle::get_component_ids`] and
     ///    [`BundleFromComponents::from_components`].
     ///  - If any part of `ptr` is to be accessed in `apply_effect`, it must *not* be dropped at any point in this
-    ///    function. Calling [`bevy_ptr::deconstruct_moving_ptr`] in this function automatically ensures this.
+    ///    function. Calling [`falx_runtime::foundation::ptr::deconstruct_moving_ptr`] in this function automatically ensures this.
     ///
-    /// [`Component`]: crate::component::Component
+    /// [`Component`]: crate::ecs::bevy_ecs::component::Component
     // This function explicitly uses `MovingPtr` to avoid potentially large stack copies of the bundle
     // when inserting into ECS storage. See https://github.com/bevyengine/bevy/issues/20571 for more
     // information.
@@ -282,12 +282,12 @@ pub trait DynamicBundle: Sized {
     ///
     /// For implementors:
     ///  - If any part of `ptr` is to be accessed in this function, it must *not* be dropped at any point in
-    ///    `get_components`. Calling [`bevy_ptr::deconstruct_moving_ptr`] in `get_components` automatically
+    ///    `get_components`. Calling [`falx_runtime::foundation::ptr::deconstruct_moving_ptr`] in `get_components` automatically
     ///    ensures this is the case.
     ///  - Note that `entity` may already have been despawned by hooks or observers at this point,
     ///    so check [`EntityWorldMut::is_spawned`] before trusting it.
     ///
-    /// [`World`]: crate::world::World
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
     // This function explicitly uses `MovingPtr` to avoid potentially large stack copies of the bundle
     // when inserting into ECS storage. See https://github.com/bevyengine/bevy/issues/20571 for more
     // information.

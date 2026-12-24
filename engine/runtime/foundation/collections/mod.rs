@@ -17,5 +17,5 @@ pub mod hash_table;
 
 mod bloom_filter;
 pub use bloom_filter::BloomFilter;
-pub(crate) mod map;
+mod map;
 pub use map::*;

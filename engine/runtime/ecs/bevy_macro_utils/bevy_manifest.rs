@@ -119,10 +119,6 @@ impl BevyManifest {
 
     /// Returns the path for the crate with the given name.
     pub fn get_path(&self, name: &str) -> syn::Path {
-        // All derives, including those in a project crate, must see the runtime's ECS types.
-        if name == "bevy_ecs" {
-            return Self::parse_str("::falx_runtime::ecs::bevy_ecs");
-        }
         self.maybe_get_path(name)
             .unwrap_or_else(|| Self::parse_str(&name.replace('-', "_")))
     }

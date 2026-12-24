@@ -1,9 +1,10 @@
 use alloc::{borrow::Cow, vec::Vec};
-use bevy_platform::{hash::FixedHasher, sync::PoisonError};
-use bevy_ptr::OwningPtr;
 #[cfg(feature = "bevy_reflect")]
 use bevy_reflect::Reflect;
-use bevy_utils::{prelude::DebugName, TypeIdHashMap};
+use crate::foundation::{
+    collections::TypeIdHashMap, hash::FixedHasher, ptr::OwningPtr, utils::DebugName,
+};
+use crate::platform::sync::PoisonError;
 use core::{
     alloc::Layout,
     any::{Any, TypeId},
@@ -12,7 +13,7 @@ use core::{
 };
 use indexmap::IndexSet;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::ArchetypeFlags,
     component::{
         Component, ComponentCloneBehavior, ComponentMutability, QueuedComponents,
@@ -26,7 +27,7 @@ use crate::{
     storage::SparseSetIndex,
 };
 
-/// Stores metadata for a type of component or resource stored in a specific [`World`](crate::world::World).
+/// Stores metadata for a type of component or resource stored in a specific [`World`](crate::ecs::bevy_ecs::world::World).
 #[derive(Debug, Clone)]
 pub struct ComponentInfo {
     pub(super) descriptor: ComponentDescriptor,
@@ -112,7 +113,7 @@ impl ComponentInfo {
         }
     }
 
-    /// Update the given flags to include any [`ComponentHook`](crate::component::ComponentHook) registered to self
+    /// Update the given flags to include any [`ComponentHook`](crate::ecs::bevy_ecs::component::ComponentHook) registered to self
     #[inline]
     pub(crate) fn update_archetype_flags(&self, flags: &mut ArchetypeFlags) {
         if self.hooks().on_add.is_some() {
@@ -143,20 +144,20 @@ impl ComponentInfo {
         &self.required_components
     }
 
-    /// Returns [`RelationshipAccessor`] for this component if it is a [`Relationship`](crate::relationship::Relationship) or [`RelationshipTarget`](crate::relationship::RelationshipTarget).
+    /// Returns [`RelationshipAccessor`] for this component if it is a [`Relationship`](crate::ecs::bevy_ecs::relationship::Relationship) or [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget).
     /// This will also return `None` if the relationship isn't fully initialized yet, which requires both components to be registered and won't work for components queued for registration.
     pub fn relationship_accessor(&self) -> Option<&RelationshipAccessor> {
         self.descriptor.relationship_accessor.accessor()
     }
 }
 
-/// A value which uniquely identifies the type of a [`Component`] or [`Resource`](crate::resource::Resource) within a
-/// [`World`](crate::world::World).
+/// A value which uniquely identifies the type of a [`Component`] or [`Resource`](crate::ecs::bevy_ecs::resource::Resource) within a
+/// [`World`](crate::ecs::bevy_ecs::world::World).
 ///
 /// Each time a new `Component` type is registered within a `World` using
-/// e.g. [`World::register_component`](crate::world::World::register_component) or
-/// [`World::register_component_with_descriptor`](crate::world::World::register_component_with_descriptor)
-/// or a Resource with e.g. [`World::init_resource`](crate::world::World::init_resource),
+/// e.g. [`World::register_component`](crate::ecs::bevy_ecs::world::World::register_component) or
+/// [`World::register_component_with_descriptor`](crate::ecs::bevy_ecs::world::World::register_component_with_descriptor)
+/// or a Resource with e.g. [`World::init_resource`](crate::ecs::bevy_ecs::world::World::init_resource),
 /// a corresponding `ComponentId` is created to track it.
 ///
 /// While the distinction between `ComponentId` and [`TypeId`] may seem superficial, breaking them
@@ -169,8 +170,8 @@ impl ComponentInfo {
 /// one `World` to access the metadata of a `Component` in a different `World` is undefined behavior
 /// and must not be attempted.
 ///
-/// Given a type `T` which implements [`Component`] (including [`Resource`](crate::resource::Resource)), the `ComponentId` for `T` can be retrieved
-/// from a `World` using [`World::component_id()`](crate::world::World::component_id) or via [`Components::component_id()`].
+/// Given a type `T` which implements [`Component`] (including [`Resource`](crate::ecs::bevy_ecs::resource::Resource)), the `ComponentId` for `T` can be retrieved
+/// from a `World` using [`World::component_id()`](crate::ecs::bevy_ecs::world::World::component_id) or via [`Components::component_id()`].
 #[derive(Debug, Copy, Clone, Hash, Ord, PartialOrd, Eq, PartialEq)]
 #[cfg_attr(
     feature = "bevy_reflect",
@@ -381,13 +382,13 @@ impl ComponentDescriptor {
     }
 }
 
-/// Stores metadata associated with each kind of [`Component`] in a given [`World`](crate::world::World).
+/// Stores metadata associated with each kind of [`Component`] in a given [`World`](crate::ecs::bevy_ecs::world::World).
 #[derive(Debug, Default)]
 pub struct Components {
     pub(super) components: Vec<Option<ComponentInfo>>,
     pub(super) indices: TypeIdHashMap<ComponentId>,
     // This is kept internal and local to verify that no deadlocks can occur.
-    pub(super) queued: bevy_platform::sync::RwLock<QueuedComponents>,
+    pub(super) queued: crate::platform::sync::RwLock<QueuedComponents>,
 }
 
 impl Components {
@@ -599,7 +600,7 @@ impl Components {
     /// If you want to include queued registration, see [`Components::component_id()`].
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// let mut world = World::new();
     ///
@@ -614,7 +615,7 @@ impl Components {
     /// # See also
     ///
     /// * [`Components::get_valid_id()`]
-    /// * [`World::component_id()`](crate::world::World::component_id)
+    /// * [`World::component_id()`](crate::ecs::bevy_ecs::world::World::component_id)
     #[inline]
     pub fn valid_component_id<T: Component>(&self) -> Option<ComponentId> {
         self.get_valid_id(TypeId::of::<T>())
@@ -644,7 +645,7 @@ impl Components {
     /// [`ComponentsQueuedRegistrator::queue_register_component()`](super::ComponentsQueuedRegistrator::queue_register_component).
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// let mut world = World::new();
     ///
@@ -660,7 +661,7 @@ impl Components {
     ///
     /// * [`ComponentIdFor`](super::ComponentIdFor)
     /// * [`Components::get_id()`]
-    /// * [`World::component_id()`](crate::world::World::component_id)
+    /// * [`World::component_id()`](crate::ecs::bevy_ecs::world::World::component_id)
     #[inline]
     pub fn component_id<T: Component>(&self) -> Option<ComponentId> {
         self.get_id(TypeId::of::<T>())

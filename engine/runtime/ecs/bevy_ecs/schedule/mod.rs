@@ -1,4 +1,4 @@
-//! Contains APIs for ordering systems and executing them on a [`World`](crate::world::World)
+//! Contains APIs for ordering systems and executing them on a [`World`](crate::ecs::bevy_ecs::world::World)
 
 mod auto_insert_apply_deferred;
 mod condition;
@@ -20,7 +20,7 @@ pub mod graph;
 
 /// Included optional schedule build passes.
 pub mod passes {
-    pub use crate::schedule::auto_insert_apply_deferred::*;
+    pub use crate::ecs::bevy_ecs::schedule::auto_insert_apply_deferred::*;
 }
 
 use self::graph::*;
@@ -33,7 +33,7 @@ mod tests {
     use alloc::{vec, vec::Vec};
     use core::sync::atomic::{AtomicU32, Ordering};
 
-    pub use crate::{
+    pub use crate::ecs::bevy_ecs::{
         prelude::World,
         resource::IsResource,
         resource::Resource,
@@ -80,7 +80,7 @@ mod tests {
     }
 
     mod system_execution {
-        use crate::{
+        use crate::ecs::bevy_ecs::{
             change_detection::DetectChanges,
             error::BevyError,
             system::{IntoSystem, System},
@@ -172,7 +172,7 @@ mod tests {
         #[cfg(not(miri))]
         fn parallel_execution() {
             use alloc::sync::Arc;
-            use bevy_tasks::{ComputeTaskPool, TaskPool};
+            use crate::foundation::tasks::{ComputeTaskPool, TaskPool};
             use std::sync::Barrier;
 
             let mut world = World::default();
@@ -318,7 +318,7 @@ mod tests {
 
     mod conditions {
 
-        use crate::{
+        use crate::ecs::bevy_ecs::{
             change_detection::DetectChanges,
             error::{ignore, FallbackErrorHandler, Result},
         };
@@ -866,7 +866,7 @@ mod tests {
         use alloc::collections::BTreeSet;
 
         use super::*;
-        use crate::prelude::*;
+        use crate::ecs::bevy_ecs::prelude::*;
 
         #[derive(Resource)]
         struct R;
@@ -1339,7 +1339,7 @@ mod tests {
     #[cfg(feature = "bevy_debug_stepping")]
     mod stepping {
         use super::*;
-        use bevy_ecs::system::SystemState;
+        use crate::ecs::bevy_ecs::system::SystemState;
 
         #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
         pub struct TestSchedule;

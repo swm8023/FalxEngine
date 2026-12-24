@@ -18,7 +18,7 @@ use alloc::{
     vec::{self, Vec},
 };
 
-use bevy_platform::sync::Arc;
+use crate::platform::sync::Arc;
 
 use super::{
     unique_slice::{self, UniqueEntityEquivalentSlice},

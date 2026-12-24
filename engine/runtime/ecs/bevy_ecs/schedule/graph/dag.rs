@@ -5,7 +5,7 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-use bevy_platform::{
+use crate::foundation::{
     collections::{HashMap, HashSet},
     hash::FixedHasher,
 };
@@ -13,7 +13,7 @@ use fixedbitset::FixedBitSet;
 use indexmap::IndexSet;
 use thiserror::Error;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     error::Result,
     schedule::graph::{
         index, row_col, DiGraph, DiGraphToposortError,
@@ -728,7 +728,7 @@ pub struct DagOverlappingGroupError<K>(pub K, pub K);
 mod tests {
     use core::ops::DerefMut;
 
-    use crate::schedule::graph::{index, Dag, Direction, GraphNodeId, UnGraph};
+    use crate::ecs::bevy_ecs::schedule::graph::{index, Dag, Direction, GraphNodeId, UnGraph};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     struct TestNode(u32);

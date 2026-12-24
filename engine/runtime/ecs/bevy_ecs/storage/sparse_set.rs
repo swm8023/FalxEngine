@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{CheckChangeTicks, ComponentTickCells, ComponentTicks, MaybeLocation, Tick},
     component::{ComponentId, ComponentInfo},
     entity::{Entity, EntityIndex},
@@ -6,7 +6,7 @@ use crate::{
     storage::{AbortOnPanic, Column, TableRow, VecExtensions},
 };
 use alloc::{boxed::Box, vec::Vec};
-use bevy_ptr::{OwningPtr, Ptr};
+use crate::foundation::ptr::{OwningPtr, Ptr};
 use core::{cell::UnsafeCell, hash::Hash, marker::PhantomData, num::NonZero, panic::Location};
 use nonmax::{NonMaxU32, NonMaxUsize};
 
@@ -150,7 +150,7 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
     }
 }
 
-/// A sparse data structure of [`Component`](crate::component::Component)s.
+/// A sparse data structure of [`Component`](crate::ecs::bevy_ecs::component::Component)s.
 ///
 /// Designed for relatively fast insertions and deletions.
 #[derive(Debug)]
@@ -776,7 +776,7 @@ impl_sparse_set_index!(u8, u16, u32, u64, usize);
 
 /// A collection of [`ComponentSparseSet`] storages, indexed by [`ComponentId`]
 ///
-/// Can be accessed via [`Storages`](crate::storage::Storages)
+/// Can be accessed via [`Storages`](crate::ecs::bevy_ecs::storage::Storages)
 #[derive(Default)]
 pub struct SparseSets {
     sets: SparseSet<ComponentId, ComponentSparseSet>,
@@ -851,7 +851,7 @@ impl SparseSets {
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use super::SparseSets;
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         component::{Component, ComponentDescriptor, ComponentId, ComponentIds, ComponentInfo},
         entity::{Entity, EntityIndex},
         storage::SparseSet,

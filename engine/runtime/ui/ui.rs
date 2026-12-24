@@ -1,5 +1,5 @@
 //! Bevy-style screen-space ECS-UI subsystem:
-//! - Declarative `.ui.toml` mounting directly into `bevy_ecs::World`
+//! - Declarative `.ui.toml` mounting directly into `EcsWorld`
 //! - Incremental `taffy` Flexbox / CSS Grid / Absolute layout + scissor clip propagation
 //! - `cosmic-text` multilingual shaping & shelf-packed RGBA8 glyph atlas (zero OS font scan)
 

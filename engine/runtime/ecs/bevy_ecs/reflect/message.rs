@@ -5,7 +5,7 @@
 //!
 //! Same as [`component`](`super::component`), but for messages.
 
-use crate::{message::Message, reflect::from_reflect_with_fallback, world::World};
+use crate::ecs::bevy_ecs::{message::Message, reflect::from_reflect_with_fallback, world::World};
 use bevy_reflect::{CreateTypeData, FromReflect, PartialReflect, Reflect, TypePath, TypeRegistry};
 
 /// A struct used to operate on reflected [`Message`] trait of a type.

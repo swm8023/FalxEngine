@@ -1,6 +1,6 @@
-use bevy_ptr::move_as_ptr;
+use crate::foundation::ptr::move_as_ptr;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     bundle::{Bundle, BundleSpawner, NoBundleEffect},
     change_detection::MaybeLocation,
     entity::{AllocEntitiesIterator, Entity, EntitySetIterator},

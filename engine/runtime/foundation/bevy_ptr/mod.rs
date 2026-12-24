@@ -8,6 +8,7 @@
     html_favicon_url = "https://bevy.org/assets/icon.png"
 )]
 
+pub use crate::{deconstruct_moving_ptr, get_pattern, move_as_ptr};
 use core::{
     cell::UnsafeCell,
     fmt::{self, Debug, Formatter, Pointer},
@@ -172,7 +173,7 @@ impl<T: ?Sized> ConstNonNull<T> {
     /// # Examples
     ///
     /// ```
-    /// use bevy_ptr::ConstNonNull;
+    /// use falx_runtime::foundation::ptr::ConstNonNull;
     ///
     /// let x = 0u32;
     /// let ptr = ConstNonNull::<u32>::new(&x as *const _).expect("ptr is null!");
@@ -194,7 +195,7 @@ impl<T: ?Sized> ConstNonNull<T> {
     /// # Examples
     ///
     /// ```
-    /// use bevy_ptr::ConstNonNull;
+    /// use falx_runtime::foundation::ptr::ConstNonNull;
     ///
     /// let x = 0u32;
     /// let ptr = unsafe { ConstNonNull::new_unchecked(&x as *const _) };
@@ -203,7 +204,7 @@ impl<T: ?Sized> ConstNonNull<T> {
     /// *Incorrect* usage of this function:
     ///
     /// ```rust,no_run
-    /// use bevy_ptr::ConstNonNull;
+    /// use falx_runtime::foundation::ptr::ConstNonNull;
     ///
     /// // NEVER DO THAT!!! This is undefined behavior. ⚠️
     /// let ptr = unsafe { ConstNonNull::<u32>::new_unchecked(core::ptr::null()) };
@@ -238,7 +239,7 @@ impl<T: ?Sized> ConstNonNull<T> {
     /// # Examples
     ///
     /// ```
-    /// use bevy_ptr::ConstNonNull;
+    /// use falx_runtime::foundation::ptr::ConstNonNull;
     ///
     /// let mut x = 0u32;
     /// let ptr = ConstNonNull::new(&mut x as *mut _).expect("ptr is null!");
@@ -496,7 +497,7 @@ impl<'a, T, A: IsAligned> MovingPtr<'a, T, A> {
     ///
     /// ```
     /// use core::mem::{offset_of, MaybeUninit, forget};
-    /// use bevy_ptr::{MovingPtr, move_as_ptr};
+    /// use falx_runtime::foundation::ptr::{MovingPtr, move_as_ptr};
     /// # struct FieldAType(usize);
     /// # struct FieldBType(usize);
     /// # struct FieldCType(usize);
@@ -520,7 +521,7 @@ impl<'a, T, A: IsAligned> MovingPtr<'a, T, A> {
     /// // SAFETY:
     /// // - `field_a` and `field_b` are both unique.
     /// let (partial_parent, ()) = MovingPtr::partial_move(parent, |parent_ptr| unsafe {
-    ///   bevy_ptr::deconstruct_moving_ptr!({
+    ///   falx_runtime::foundation::ptr::deconstruct_moving_ptr!({
     ///     let Parent { field_a, field_b, field_c } = parent_ptr;
     ///   });
     ///
@@ -534,7 +535,7 @@ impl<'a, T, A: IsAligned> MovingPtr<'a, T, A> {
     /// // - `field_c` is by itself unique and does not conflict with the previous accesses
     /// //   inside `partial_move`.
     /// unsafe {
-    ///   bevy_ptr::deconstruct_moving_ptr!({
+    ///   falx_runtime::foundation::ptr::deconstruct_moving_ptr!({
     ///     let MaybeUninit::<Parent> { field_a: _, field_b: _, field_c } = partial_parent;
     ///   });
     ///
@@ -664,7 +665,7 @@ impl<'a, T, A: IsAligned> MovingPtr<'a, T, A> {
     ///
     /// ```
     /// use core::mem::offset_of;
-    /// use bevy_ptr::{MovingPtr, move_as_ptr};
+    /// use falx_runtime::foundation::ptr::{MovingPtr, move_as_ptr};
     /// # struct FieldAType(usize);
     /// # struct FieldBType(usize);
     /// # struct FieldCType(usize);
@@ -1103,7 +1104,7 @@ impl<'a> OwningPtr<'a, Unaligned> {
 ///
 /// ```
 /// # use core::mem::size_of;
-/// # use bevy_ptr::ThinSlicePtr;
+/// # use falx_runtime::foundation::ptr::ThinSlicePtr;
 /// #
 /// let slice: &[u32] = &[2, 4, 8];
 /// let thin_slice = ThinSlicePtr::from(slice);
@@ -1351,7 +1352,7 @@ macro_rules! move_as_ptr {
         //   it is impossible to refer to the original value, preventing further access after
         //   the `MovingPtr` has been used. `MaybeUninit` also prevents the compiler from
         //   dropping the original value.
-        let $value = unsafe { $crate::MovingPtr::from_value(&mut $value) };
+        let $value = unsafe { $crate::foundation::ptr::MovingPtr::from_value(&mut $value) };
     };
 }
 
@@ -1391,8 +1392,8 @@ macro_rules! get_pattern {
 ///
 /// ```
 /// use core::mem::{offset_of, MaybeUninit};
-/// use bevy_ptr::{MovingPtr, move_as_ptr};
-/// # use bevy_ptr::Unaligned;
+/// use falx_runtime::foundation::ptr::{MovingPtr, move_as_ptr};
+/// # use falx_runtime::foundation::ptr::Unaligned;
 /// # struct FieldAType(usize);
 /// # struct FieldBType(usize);
 /// # struct FieldCType(usize);
@@ -1418,7 +1419,7 @@ macro_rules! get_pattern {
 ///
 /// // The field names must match the name used in the type definition.
 /// // Each one will be a `MovingPtr` of the field's type.
-/// bevy_ptr::deconstruct_moving_ptr!({
+/// falx_runtime::foundation::ptr::deconstruct_moving_ptr!({
 ///   let Parent { field_a, field_b, field_c } = parent;
 /// });
 ///
@@ -1435,8 +1436,8 @@ macro_rules! get_pattern {
 ///
 /// ```
 /// use core::mem::{offset_of, MaybeUninit};
-/// use bevy_ptr::{MovingPtr, move_as_ptr};
-/// # use bevy_ptr::Unaligned;
+/// use falx_runtime::foundation::ptr::{MovingPtr, move_as_ptr};
+/// # use falx_runtime::foundation::ptr::Unaligned;
 /// # struct FieldAType(usize);
 /// # struct FieldBType(usize);
 /// # struct FieldCType(usize);
@@ -1462,7 +1463,7 @@ macro_rules! get_pattern {
 ///
 /// // The field names must match the name used in the type definition.
 /// // Each one will be a `MovingPtr` of the field's type.
-/// bevy_ptr::deconstruct_moving_ptr!({
+/// falx_runtime::foundation::ptr::deconstruct_moving_ptr!({
 ///   let tuple { 0: field_a, 1: field_b, 2: field_c } = parent;
 /// });
 ///
@@ -1479,8 +1480,8 @@ macro_rules! get_pattern {
 ///
 /// ```
 /// use core::mem::{offset_of, MaybeUninit};
-/// use bevy_ptr::{MovingPtr, move_as_ptr};
-/// # use bevy_ptr::Unaligned;
+/// use falx_runtime::foundation::ptr::{MovingPtr, move_as_ptr};
+/// # use falx_runtime::foundation::ptr::Unaligned;
 /// # struct FieldAType(usize);
 /// # struct FieldBType(usize);
 /// # struct FieldCType(usize);
@@ -1506,7 +1507,7 @@ macro_rules! get_pattern {
 ///
 /// // The field names must match the name used in the type definition.
 /// // Each one will be a `MovingPtr` of the field's type.
-/// bevy_ptr::deconstruct_moving_ptr!({
+/// falx_runtime::foundation::ptr::deconstruct_moving_ptr!({
 ///   let MaybeUninit::<Parent> { field_a, field_b, field_c } = parent;
 /// });
 ///
@@ -1526,7 +1527,7 @@ macro_rules! get_pattern {
 macro_rules! deconstruct_moving_ptr {
     ({ let tuple { $($field_index:tt: $pattern:pat),* $(,)? } = $ptr:expr ;}) => {
         // Specify the type to make sure the `mem::forget` doesn't forget a mere `&mut MovingPtr`
-        let mut ptr: $crate::MovingPtr<_, _> = $ptr;
+        let mut ptr: $crate::foundation::ptr::MovingPtr<_, _> = $ptr;
         let _ = || {
             let value = &mut *ptr;
             // Ensure that each field index exists and is mentioned only once
@@ -1550,7 +1551,7 @@ macro_rules! deconstruct_moving_ptr {
     };
     ({ let MaybeUninit::<tuple> { $($field_index:tt: $pattern:pat),* $(,)? } = $ptr:expr ;}) => {
         // Specify the type to make sure the `mem::forget` doesn't forget a mere `&mut MovingPtr`
-        let mut ptr: $crate::MovingPtr<::core::mem::MaybeUninit<_>, _> = $ptr;
+        let mut ptr: $crate::foundation::ptr::MovingPtr<::core::mem::MaybeUninit<_>, _> = $ptr;
         let _ = || {
             // SAFETY: This closure is never called
             let value = unsafe { ptr.assume_init_mut() };
@@ -1575,7 +1576,7 @@ macro_rules! deconstruct_moving_ptr {
     };
     ({ let $struct_name:ident { $($field_index:tt$(: $pattern:pat)?),* $(,)? } = $ptr:expr ;}) => {
         // Specify the type to make sure the `mem::forget` doesn't forget a mere `&mut MovingPtr`
-        let mut ptr: $crate::MovingPtr<_, _> = $ptr;
+        let mut ptr: $crate::foundation::ptr::MovingPtr<_, _> = $ptr;
         let _ = || {
             let value = &mut *ptr;
             // Ensure that each field index exists is mentioned only once
@@ -1599,7 +1600,7 @@ macro_rules! deconstruct_moving_ptr {
     };
     ({ let MaybeUninit::<$struct_name:ident> { $($field_index:tt$(: $pattern:pat)?),* $(,)? } = $ptr:expr ;}) => {
         // Specify the type to make sure the `mem::forget` doesn't forget a mere `&mut MovingPtr`
-        let mut ptr: $crate::MovingPtr<::core::mem::MaybeUninit<_>, _> = $ptr;
+        let mut ptr: $crate::foundation::ptr::MovingPtr<::core::mem::MaybeUninit<_>, _> = $ptr;
         let _ = || {
             // SAFETY: This closure is never called
             let value = unsafe { ptr.assume_init_mut() };

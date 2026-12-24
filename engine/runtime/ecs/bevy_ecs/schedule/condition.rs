@@ -1,8 +1,8 @@
 use alloc::{boxed::Box, format};
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 use core::ops::Not;
 
-use crate::system::{
+use crate::ecs::bevy_ecs::system::{
     Adapt, AdapterSystem, CombinatorSystem, Combine, IntoSystem, ReadOnlySystem, RunSystemError,
     System, SystemIn, SystemInput,
 };
@@ -13,7 +13,7 @@ pub type BoxedCondition<In = ()> = Box<dyn ReadOnlySystem<In = In, Out = bool>>;
 /// A system that determines if one or more scheduled systems should run.
 ///
 /// Implemented for functions and closures that convert into [`System<Out=bool>`](System)
-/// with [read-only](crate::system::ReadOnlySystemParam) parameters.
+/// with [read-only](crate::ecs::bevy_ecs::system::ReadOnlySystemParam) parameters.
 ///
 /// # Marker type parameter
 ///
@@ -24,8 +24,8 @@ pub type BoxedCondition<In = ()> = Box<dyn ReadOnlySystem<In = In, Out = bool>>;
 /// but usually have to be specified when passing a condition to a function.
 ///
 /// ```
-/// # use bevy_ecs::schedule::SystemCondition;
-/// # use bevy_ecs::system::IntoSystem;
+/// # use falx_runtime::ecs::bevy_ecs::schedule::SystemCondition;
+/// # use falx_runtime::ecs::bevy_ecs::system::IntoSystem;
 /// fn not_condition<Marker>(a: impl SystemCondition<Marker>) -> impl SystemCondition<()> {
 ///    IntoSystem::into_system(a.map(|x| !x))
 /// }
@@ -34,7 +34,7 @@ pub type BoxedCondition<In = ()> = Box<dyn ReadOnlySystem<In = In, Out = bool>>;
 /// # Examples
 /// A condition that returns true every other time it's called.
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// fn every_other_time() -> impl SystemCondition<()> {
 ///     IntoSystem::into_system(|mut flag: Local<bool>| {
 ///         *flag = !*flag;
@@ -58,7 +58,7 @@ pub type BoxedCondition<In = ()> = Box<dyn ReadOnlySystem<In = In, Out = bool>>;
 /// A condition that takes a bool as an input and returns it unchanged.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// fn identity() -> impl SystemCondition<(), In<bool>> {
 ///     IntoSystem::into_system(|In(x): In<bool>| x)
 /// }
@@ -87,8 +87,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     /// may arise for run conditions that rely on internal state, such as those using [`Local<T>`] parameters
     /// or [`MessageReader<T>`], as they may not be updated every time the combined condition is evaluated.
     ///
-    /// [`Local<T>`]: crate::system::Local
-    /// [`MessageReader<T>`]: crate::message::MessageReader
+    /// [`Local<T>`]: crate::ecs::bevy_ecs::system::Local
+    /// [`MessageReader<T>`]: crate::ecs::bevy_ecs::message::MessageReader
     ///
     /// See also [`and_eager`], which always evaluates both conditions.
     ///
@@ -97,7 +97,7 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     /// # Examples
     ///
     /// ```should_panic
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// #[derive(Resource, PartialEq)]
     /// struct R(u32);
@@ -116,7 +116,7 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     /// Use `.and_then()` to avoid checking the condition.
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, PartialEq)]
     /// # struct R(u32);
     /// # let mut schedule = Schedule::default();
@@ -156,13 +156,13 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     ///
     /// See also [`and_then`], which short-circuits if `self` returns `false`.
     ///
-    /// [`run_if`]: crate::schedule::IntoScheduleConfigs::run_if
+    /// [`run_if`]: crate::ecs::bevy_ecs::schedule::IntoScheduleConfigs::run_if
     /// [`and_then`]: SystemCondition::and_then
     ///
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # use std::sync::atomic::AtomicBool;
     /// # use std::sync::atomic::Ordering;
     /// # #[derive(Resource, PartialEq)]
@@ -210,8 +210,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     /// may arise for run conditions that rely on internal state, such as those using [`Local<T>`] parameters
     /// or [`MessageReader<T>`], as they may not be updated every time the combined condition is evaluated.
     ///
-    /// [`Local<T>`]: crate::system::Local
-    /// [`MessageReader<T>`]: crate::message::MessageReader
+    /// [`Local<T>`]: crate::ecs::bevy_ecs::system::Local
+    /// [`MessageReader<T>`]: crate::ecs::bevy_ecs::message::MessageReader
     ///
     /// See also [`nand_eager`], which always evaluates both conditions.
     ///
@@ -220,7 +220,7 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Resource, Debug, Clone, PartialEq, Eq, Hash)]
     /// # pub enum PlayerState {
@@ -277,7 +277,7 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     /// Equivalent logic can be achieved by using `not` in concert with `and_then`:
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Debug, Clone, PartialEq, Eq, Hash)]
     /// # pub enum PlayerState {
     /// #     Alive,
@@ -344,8 +344,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     /// may arise for run conditions that rely on internal state, such as those using [`Local<T>`] parameters
     /// or [`MessageReader<T>`], as they may not be updated every time the combined condition is evaluated.
     ///
-    /// [`Local<T>`]: crate::system::Local
-    /// [`MessageReader<T>`]: crate::message::MessageReader
+    /// [`Local<T>`]: crate::ecs::bevy_ecs::system::Local
+    /// [`MessageReader<T>`]: crate::ecs::bevy_ecs::message::MessageReader
     ///
     /// See also [`nor_eager`], which always evaluates both conditions.
     ///
@@ -431,8 +431,8 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     /// may arise for run conditions that rely on internal state, such as those using [`Local<T>`] parameters
     /// or [`MessageReader<T>`], as they may not be updated every time the combined condition is evaluated.
     ///
-    /// [`Local<T>`]: crate::system::Local
-    /// [`MessageReader<T>`]: crate::message::MessageReader
+    /// [`Local<T>`]: crate::ecs::bevy_ecs::system::Local
+    /// [`MessageReader<T>`]: crate::ecs::bevy_ecs::message::MessageReader
     ///
     /// See also [`or_eager`], which always evaluates both conditions.
     ///
@@ -441,7 +441,7 @@ pub trait SystemCondition<Marker, In: SystemInput = ()>:
     /// # Examples
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// #[derive(Resource, PartialEq)]
     /// struct A(u32);
@@ -605,7 +605,7 @@ impl<Marker, In: SystemInput, F> SystemCondition<Marker, In> for F where
 /// A collection of [run conditions](SystemCondition) that may be useful in any bevy app.
 pub mod common_conditions {
     use super::{NotSystem, SystemCondition};
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         change_detection::DetectChanges,
         lifecycle::RemovedComponents,
         message::{Message, MessageReader},
@@ -622,7 +622,7 @@ pub mod common_conditions {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
@@ -657,13 +657,13 @@ pub mod common_conditions {
     /// A [`SystemCondition`]-satisfying system that returns `true`
     /// if the resource exists.
     ///
-    /// To skip a system with a [`Res`] or [`ResMut`](crate::prelude::ResMut) parameter if the resource does not exist,
-    /// you may instead wrap the parameter in [`If`](crate::prelude::If), like `If<Res<T>>` or `If<ResMut<T>>`.
+    /// To skip a system with a [`Res`] or [`ResMut`](crate::ecs::bevy_ecs::prelude::ResMut) parameter if the resource does not exist,
+    /// you may instead wrap the parameter in [`If`](crate::ecs::bevy_ecs::prelude::If), like `If<Res<T>>` or `If<ResMut<T>>`.
     ///
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
@@ -702,7 +702,7 @@ pub mod common_conditions {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default, PartialEq)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
@@ -740,7 +740,7 @@ pub mod common_conditions {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default, PartialEq)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
@@ -785,7 +785,7 @@ pub mod common_conditions {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, PartialEq)]
     /// # struct Counter(i16);
     /// # #[derive(Resource)]
@@ -837,7 +837,7 @@ pub mod common_conditions {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
@@ -886,7 +886,7 @@ pub mod common_conditions {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
@@ -937,7 +937,7 @@ pub mod common_conditions {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
@@ -994,7 +994,7 @@ pub mod common_conditions {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
@@ -1061,7 +1061,7 @@ pub mod common_conditions {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
@@ -1110,19 +1110,19 @@ pub mod common_conditions {
     /// A [`SystemCondition`]-satisfying system that returns `true`
     /// if there are any new messages of the given type since it was last called.
     ///
-    /// To skip a system based on messages that it reads, use [`PopulatedMessageReader`](crate::prelude::PopulatedMessageReader) instead.
+    /// To skip a system based on messages that it reads, use [`PopulatedMessageReader`](crate::ecs::bevy_ecs::prelude::PopulatedMessageReader) instead.
     ///
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
     /// # let mut world = World::new();
     /// # world.init_resource::<Counter>();
     /// # world.init_resource::<Messages<MyMessage>>();
-    /// # schedule.add_systems(bevy_ecs::message::message_update_system.before(my_system));
+    /// # schedule.add_systems(falx_runtime::ecs::bevy_ecs::message::message_update_system.before(my_system));
     ///
     /// schedule.add_systems(
     ///     my_system.run_if(on_message::<MyMessage>),
@@ -1159,13 +1159,13 @@ pub mod common_conditions {
     /// This is equivalent to [`any_match_filter::<With<T>>()`]
     ///
     /// To skip a system with a [`Query`] parameter if the query is empty,
-    /// you may instead use [`Populated`](crate::prelude::Populated), if the query may match multiple entities,
-    /// or [`Single`](crate::prelude::Single), if it will only match one.
+    /// you may instead use [`Populated`](crate::ecs::bevy_ecs::prelude::Populated), if the query may match multiple entities,
+    /// or [`Single`](crate::ecs::bevy_ecs::prelude::Single), if it will only match one.
     ///
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
@@ -1213,8 +1213,8 @@ pub mod common_conditions {
     /// For a simple `With<T>` filter, this is equivalent to [`any_with_component::<T>()`].
     ///
     /// To skip a system with a [`Query`] parameter if the query is empty,
-    /// you may instead use [`Populated`](crate::prelude::Populated), if the query may match multiple entities,
-    /// or [`Single`](crate::prelude::Single), if it will only match one.
+    /// you may instead use [`Populated`](crate::ecs::bevy_ecs::prelude::Populated), if the query may match multiple entities,
+    /// or [`Single`](crate::ecs::bevy_ecs::prelude::Single), if it will only match one.
     pub fn any_match_filter<F: QueryFilter>(query: Query<(), F>) -> bool {
         !query.is_empty()
     }
@@ -1224,7 +1224,7 @@ pub mod common_conditions {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
@@ -1265,7 +1265,7 @@ pub mod common_conditions {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
@@ -1316,7 +1316,7 @@ pub mod common_conditions {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource, Default)]
     /// # struct Counter(u8);
     /// # let mut schedule = Schedule::default();
@@ -1646,8 +1646,8 @@ where
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use super::{common_conditions::*, SystemCondition};
-    use crate::error::{BevyError, ErrorContext, FallbackErrorHandler};
-    use crate::{
+    use crate::ecs::bevy_ecs::error::{BevyError, ErrorContext, FallbackErrorHandler};
+    use crate::ecs::bevy_ecs::{
         change_detection::{Res, ResMut},
         component::Component,
         message::Message,
@@ -1709,7 +1709,7 @@ mod tests {
             reason = "Trailing `|| false` and `&& true` are used in this test to visually remain consistent with the combinators"
         )]
 
-        use crate::system::RunSystemOnce;
+        use crate::ecs::bevy_ecs::system::RunSystemOnce;
         use alloc::sync::Arc;
         use std::sync::Mutex;
 
@@ -1742,7 +1742,7 @@ mod tests {
         }
 
         // This condition will always yield `false`, because `Vacant` is never present.
-        fn vacant(_: crate::system::Single<&Vacant>) -> bool {
+        fn vacant(_: crate::ecs::bevy_ecs::system::Single<&Vacant>) -> bool {
             true
         }
 
@@ -1796,7 +1796,7 @@ mod tests {
             system: impl IntoSystem<(), bool, Marker>,
             equivalent_to: impl FnOnce(&Counter) -> bool,
         ) {
-            use crate::system::System;
+            use crate::ecs::bevy_ecs::system::System;
 
             *world.resource::<Counter>().0.lock().unwrap() = 1;
 

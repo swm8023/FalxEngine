@@ -1,6 +1,6 @@
-use bevy_utils::Parallel;
+use crate::foundation::utils::Parallel;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     entity::{Entities, EntityAllocator},
     prelude::World,
     system::{Deferred, SystemBuffer, SystemMeta, SystemParam},
@@ -15,10 +15,10 @@ struct ParallelCommandQueue {
 }
 
 /// An alternative to [`Commands`] that can be used in parallel contexts, such as those
-/// in [`Query::par_iter`](crate::system::Query::par_iter).
+/// in [`Query::par_iter`](crate::ecs::bevy_ecs::system::Query::par_iter).
 ///
 /// For cases where multiple non-computation-heavy (lightweight) bundles of the same
-/// [`Bundle`](crate::prelude::Bundle) type need to be spawned, consider using
+/// [`Bundle`](crate::ecs::bevy_ecs::prelude::Bundle) type need to be spawned, consider using
 /// [`Commands::spawn_batch`] for better performance.
 ///
 /// # Note
@@ -29,8 +29,8 @@ struct ParallelCommandQueue {
 /// # Example
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_tasks::ComputeTaskPool;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::foundation::tasks::ComputeTaskPool;
 /// #
 /// # #[derive(Component)]
 /// # struct Velocity;
@@ -47,7 +47,7 @@ struct ParallelCommandQueue {
 ///         }
 ///     });
 /// }
-/// # bevy_ecs::system::assert_is_system(parallel_command_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(parallel_command_system);
 /// ```
 #[derive(SystemParam)]
 pub struct ParallelCommands<'w, 's> {

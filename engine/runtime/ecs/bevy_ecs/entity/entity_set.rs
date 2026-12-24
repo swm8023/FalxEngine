@@ -3,7 +3,7 @@ use alloc::{
     collections::{btree_map, btree_set},
     rc::Rc,
 };
-use bevy_platform::collections::HashSet;
+use crate::foundation::collections::HashSet;
 
 use core::{
     array,
@@ -16,7 +16,7 @@ use core::{
 
 use super::{Entity, UniqueEntityEquivalentSlice};
 
-use bevy_platform::sync::Arc;
+use crate::platform::sync::Arc;
 
 /// A trait for types that contain an [`Entity`].
 ///
@@ -153,8 +153,8 @@ unsafe impl<T: EntityEquivalent> EntityEquivalent for Arc<T> {}
 ///
 /// [`Self::IntoIter`]: IntoIterator::IntoIter
 /// [`into_iter()`]: IntoIterator::into_iter
-/// [`iter_many_unique`]: crate::system::Query::iter_many_unique
-/// [`iter_many_unique_mut`]: crate::system::Query::iter_many_unique_mut
+/// [`iter_many_unique`]: crate::ecs::bevy_ecs::system::Query::iter_many_unique
+/// [`iter_many_unique_mut`]: crate::ecs::bevy_ecs::system::Query::iter_many_unique_mut
 /// [`Vec`]: alloc::vec::Vec
 pub trait EntitySet: IntoIterator<IntoIter: EntitySetIterator> {}
 
@@ -787,7 +787,7 @@ impl<I: Iterator<Item: EntityEquivalent> + Debug> Debug for UniqueEntityIter<I> 
 mod tests {
     use alloc::{vec, vec::Vec};
 
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         component::Component,
         entity::{Entity, EntityEquivalentHashMap, EntityEquivalentHashSet},
         prelude::{Schedule, World},

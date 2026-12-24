@@ -164,12 +164,12 @@ pub fn derive_bundle(input: TokenStream) -> TokenStream {
             #[allow(non_snake_case, reason = "deconstruct_moving_ptr uses #active_field_locals as a local binding name")]
             #[inline]
             unsafe fn get_components(
-                ptr: #ecs_path::ptr::MovingPtr<'_, Self>,
-                func: &mut impl ::core::ops::FnMut(#ecs_path::component::StorageType, #ecs_path::ptr::OwningPtr<'_>)
+                ptr: ::falx_runtime::foundation::ptr::MovingPtr<'_, Self>,
+                func: &mut impl ::core::ops::FnMut(#ecs_path::component::StorageType, ::falx_runtime::foundation::ptr::OwningPtr<'_>)
             ) {
                 use #ecs_path::__macro_exports::DebugCheckedUnwrap;
 
-                #ecs_path::ptr::deconstruct_moving_ptr!({
+                ::falx_runtime::foundation::ptr::deconstruct_moving_ptr!({
                     let #struct_name { #(#active_field_members: #active_field_locals,)* #(#inactive_field_members: _,)* } = ptr;
                 });
                 #(
@@ -183,7 +183,7 @@ pub fn derive_bundle(input: TokenStream) -> TokenStream {
             #[allow(unused_variables)]
             #[inline]
             unsafe fn apply_effect(
-                ptr: #ecs_path::ptr::MovingPtr<'_, ::core::mem::MaybeUninit<Self>>,
+                ptr: ::falx_runtime::foundation::ptr::MovingPtr<'_, ::core::mem::MaybeUninit<Self>>,
                 func: &mut #ecs_path::world::EntityWorldMut<'_>,
             ) {
             }
@@ -198,7 +198,7 @@ pub fn derive_bundle(input: TokenStream) -> TokenStream {
             #[allow(unused_variables, non_snake_case)]
             unsafe fn from_components<__T, __F>(ctx: &mut __T, func: &mut __F) -> Self
             where
-                __F: ::core::ops::FnMut(&mut __T) -> #ecs_path::ptr::OwningPtr<'_>
+                __F: ::core::ops::FnMut(&mut __T) -> ::falx_runtime::foundation::ptr::OwningPtr<'_>
             {
                 Self {
                     #(#active_field_members: <#active_field_types as #ecs_path::bundle::BundleFromComponents>::from_components(ctx, &mut *func),)*
@@ -545,7 +545,7 @@ pub fn derive_system_set(input: TokenStream) -> TokenStream {
 }
 
 pub(crate) fn bevy_ecs_path() -> syn::Path {
-    BevyManifest::shared(|manifest| manifest.get_path("bevy_ecs"))
+    syn::parse_quote!(::falx_runtime::ecs::bevy_ecs)
 }
 
 pub(crate) fn bevy_settings_path() -> syn::Path {

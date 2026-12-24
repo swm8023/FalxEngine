@@ -2,7 +2,7 @@
 ///
 /// This is especially helpful when combined with ["struct update syntax"](https://doc.rust-lang.org/book/ch05-01-defining-structs.html#creating-instances-from-other-instances-with-struct-update-syntax).
 /// ```
-/// use bevy_utils::default;
+/// use falx_runtime::foundation::utils::default;
 ///
 /// #[derive(Default)]
 /// struct Foo {

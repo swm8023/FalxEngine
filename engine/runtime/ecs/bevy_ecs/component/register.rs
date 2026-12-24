@@ -1,12 +1,12 @@
 use alloc::vec::Vec;
-use bevy_platform::sync::PoisonError;
-use bevy_utils::TypeIdHashMap;
+use crate::platform::sync::PoisonError;
+use crate::foundation::collections::TypeIdHashMap;
 use core::any::Any;
 use core::{any::TypeId, fmt::Debug, ops::Deref};
 
-use crate::component::{enforce_no_required_components_recursion, RequiredComponentsRegistrator};
-use crate::lifecycle::ComponentHooks;
-use crate::{
+use crate::ecs::bevy_ecs::component::{enforce_no_required_components_recursion, RequiredComponentsRegistrator};
+use crate::ecs::bevy_ecs::lifecycle::ComponentHooks;
+use crate::ecs::bevy_ecs::{
     component::{
         Component, ComponentDescriptor, ComponentId, Components, RequiredComponents, StorageType,
     },
@@ -16,7 +16,7 @@ use crate::{
 /// Generates [`ComponentId`]s.
 #[derive(Debug, Default)]
 pub struct ComponentIds {
-    next: bevy_platform::sync::atomic::AtomicUsize,
+    next: crate::platform::sync::atomic::AtomicUsize,
 }
 
 impl ComponentIds {
@@ -24,7 +24,7 @@ impl ComponentIds {
     pub fn peek(&self) -> ComponentId {
         ComponentId::new(
             self.next
-                .load(bevy_platform::sync::atomic::Ordering::Relaxed),
+                .load(crate::platform::sync::atomic::Ordering::Relaxed),
         )
     }
 
@@ -32,7 +32,7 @@ impl ComponentIds {
     pub fn next(&self) -> ComponentId {
         ComponentId::new(
             self.next
-                .fetch_add(1, bevy_platform::sync::atomic::Ordering::Relaxed),
+                .fetch_add(1, crate::platform::sync::atomic::Ordering::Relaxed),
         )
     }
 
@@ -271,7 +271,7 @@ impl<'w> ComponentsRegistrator<'w> {
     ///
     /// # Warning
     ///
-    /// When registering a custom resource be sure to add [`crate::resource::IsResource`] as a required component,
+    /// When registering a custom resource be sure to add [`crate::ecs::bevy_ecs::resource::IsResource`] as a required component,
     ///
     /// # See also
     ///
@@ -290,7 +290,7 @@ impl<'w> ComponentsRegistrator<'w> {
         id
     }
 
-    /// Registers a [non-send resource](crate::system::NonSend) of type `T` with this instance.
+    /// Registers a [non-send resource](crate::ecs::bevy_ecs::system::NonSend) of type `T` with this instance.
     /// If a resource of this type has already been registered, this will return
     /// the ID of the pre-existing resource.
     #[inline]
@@ -543,7 +543,7 @@ impl<'w> ComponentsQueuedRegistrator<'w> {
     ///
     /// # Warning
     ///
-    /// When registering a custom resource be sure to add [`crate::resource::IsResource`] as a required component,
+    /// When registering a custom resource be sure to add [`crate::ecs::bevy_ecs::resource::IsResource`] as a required component,
     /// Otherwise it will not function as a resource.
     #[inline]
     pub fn queue_register_component_with_descriptor(

@@ -1,4 +1,4 @@
-use crate::query::DebugCheckedUnwrap;
+use crate::ecs::bevy_ecs::query::DebugCheckedUnwrap;
 use alloc::alloc::{alloc, handle_alloc_error, realloc};
 use core::{
     alloc::Layout,

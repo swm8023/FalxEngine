@@ -1,9 +1,9 @@
 use alloc::alloc::handle_alloc_error;
-use bevy_ptr::{OwningPtr, Ptr, PtrMut};
-use bevy_utils::OnDrop;
+use crate::foundation::ptr::{OwningPtr, Ptr, PtrMut};
+use crate::foundation::utils::OnDrop;
 use core::{alloc::Layout, cell::UnsafeCell, num::NonZeroUsize, ptr::NonNull};
 
-use crate::query::DebugCheckedUnwrap;
+use crate::ecs::bevy_ecs::query::DebugCheckedUnwrap;
 
 /// A flat, type-erased data storage type.
 ///
@@ -553,7 +553,7 @@ impl BlobArray {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use bevy_ecs::prelude::*;
+    use crate::ecs::bevy_ecs::prelude::*;
 
     #[derive(Component)]
     struct PanicOnDrop;

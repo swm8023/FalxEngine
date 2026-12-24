@@ -1,5 +1,5 @@
 use alloc::{string::String, vec::Vec};
-use bevy_platform::sync::Arc;
+use crate::platform::sync::Arc;
 use core::{cell::{RefCell, Cell}, future::Future, marker::PhantomData, mem};
 
 use crate::foundation::tasks::executor::LocalExecutor;
@@ -229,7 +229,7 @@ impl TaskPool {
     /// other things.
     ///
     /// ```
-    /// use bevy_tasks::TaskPool;
+    /// use falx_runtime::foundation::tasks::TaskPool;
     ///
     /// TaskPool::new().with_local_executor(|local_executor| {
     ///     local_executor.try_tick();

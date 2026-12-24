@@ -3,13 +3,13 @@
 //! Entities which are disabled in this way are not removed from the [`World`],
 //! and their relationships remain intact.
 //! In many cases, you may want to disable entire trees of entities at once,
-//! using [`EntityCommands::insert_recursive`](crate::prelude::EntityCommands::insert_recursive).
+//! using [`EntityCommands::insert_recursive`](crate::ecs::bevy_ecs::prelude::EntityCommands::insert_recursive).
 //!
 //! While Bevy ships with a built-in [`Disabled`] component, you can also create your own
 //! disabling components, which will operate in the same way but can have distinct semantics.
 //!
 //! ```
-//! use bevy_ecs::prelude::*;
+//! use falx_runtime::ecs::bevy_ecs::prelude::*;
 //!
 //! // Our custom disabling component!
 //! #[derive(Component, Clone)]
@@ -44,18 +44,18 @@
 //! even if they have a `Position` component,
 //! but `Query<&Position, With<Disabled>>` or `Query<(&Position, Has<Disabled>)>` will see them.
 //!
-//! The [`Allow`](crate::query::Allow) query filter is designed to be used with default query filters,
+//! The [`Allow`](crate::ecs::bevy_ecs::query::Allow) query filter is designed to be used with default query filters,
 //! and ensures that the query will include entities both with and without the specified disabling component.
 //!
 //! Entities with disabling components are still present in the [`World`] and can be accessed directly,
-//! using methods on [`World`] or [`Commands`](crate::prelude::Commands).
+//! using methods on [`World`] or [`Commands`](crate::ecs::bevy_ecs::prelude::Commands).
 //!
 //! As default query filters are implemented through a resource,
-//! it's possible to temporarily ignore any default filters by using [`World::resource_scope`](crate::prelude::World).
+//! it's possible to temporarily ignore any default filters by using [`World::resource_scope`](crate::ecs::bevy_ecs::prelude::World).
 //!
 //! ```
-//! use bevy_ecs::prelude::*;
-//! use bevy_ecs::entity_disabling::{DefaultQueryFilters, Disabled};
+//! use falx_runtime::ecs::bevy_ecs::prelude::*;
+//! use falx_runtime::ecs::bevy_ecs::entity_disabling::{DefaultQueryFilters, Disabled};
 //!
 //! let mut world = World::default();
 //!
@@ -91,12 +91,12 @@
 //! Libraries should think carefully about whether they need to use a new disabling component,
 //! and clearly communicate their presence to their users to avoid the new for library compatibility flags.
 //!
-//! [`With`]: crate::prelude::With
-//! [`Has`]: crate::prelude::Has
-//! [`World`]: crate::prelude::World
-//! [`Query` performance]: crate::prelude::Query#performance
+//! [`With`]: crate::ecs::bevy_ecs::prelude::With
+//! [`Has`]: crate::ecs::bevy_ecs::prelude::Has
+//! [`World`]: crate::ecs::bevy_ecs::prelude::World
+//! [`Query` performance]: crate::ecs::bevy_ecs::prelude::Query#performance
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     component::{ComponentId, Components, StorageType},
     query::FilteredAccess,
     world::{FromWorld, World},
@@ -106,7 +106,7 @@ use smallvec::SmallVec;
 
 #[cfg(feature = "bevy_reflect")]
 use {
-    crate::reflect::{ReflectComponent, ReflectResource},
+    crate::ecs::bevy_ecs::reflect::{ReflectComponent, ReflectResource},
     bevy_reflect::std_traits::ReflectDefault,
     bevy_reflect::Reflect,
 };
@@ -118,13 +118,13 @@ use {
 ///
 /// Like all disabling components, this only disables the entity itself,
 /// not its children or other entities that reference it.
-/// To disable an entire tree of entities, use [`EntityCommands::insert_recursive`](crate::prelude::EntityCommands::insert_recursive).
+/// To disable an entire tree of entities, use [`EntityCommands::insert_recursive`](crate::ecs::bevy_ecs::prelude::EntityCommands::insert_recursive).
 ///
 /// Every [`World`] has a default query filter that excludes entities with this component,
 /// registered in the [`DefaultQueryFilters`] resource.
 /// See [the module docs] for more info.
 ///
-/// [the module docs]: crate::entity_disabling
+/// [the module docs]: crate::ecs::bevy_ecs::entity_disabling
 #[derive(Component, Clone, Debug, Default)]
 #[cfg_attr(
     feature = "bevy_reflect",
@@ -139,12 +139,12 @@ pub struct Disabled;
 ///
 /// If a query does not explicitly mention a given disabling component, it will not include entities with that component.
 /// To be more precise, this checks if the query's [`FilteredAccess`] contains the component,
-/// and if it does not, adds a [`Without`](crate::prelude::Without) filter for that component to the query.
+/// and if it does not, adds a [`Without`](crate::ecs::bevy_ecs::prelude::Without) filter for that component to the query.
 ///
-/// [`Allow`](crate::query::Allow) and [`Has`](crate::prelude::Has) can be used to include entities
+/// [`Allow`](crate::ecs::bevy_ecs::query::Allow) and [`Has`](crate::ecs::bevy_ecs::prelude::Has) can be used to include entities
 /// with and without the disabling component.
-/// [`Allow`](crate::query::Allow) is a [`QueryFilter`](crate::query::QueryFilter) and will simply change
-/// the list of shown entities, while [`Has`](crate::prelude::Has) is a [`QueryData`](crate::query::QueryData)
+/// [`Allow`](crate::ecs::bevy_ecs::query::Allow) is a [`QueryFilter`](crate::ecs::bevy_ecs::query::QueryFilter) and will simply change
+/// the list of shown entities, while [`Has`](crate::ecs::bevy_ecs::prelude::Has) is a [`QueryData`](crate::ecs::bevy_ecs::query::QueryData)
 /// and will allow you to see if each entity has the disabling component or not.
 ///
 /// This resource is initialized in the [`World`] whenever a new world is created,
@@ -153,7 +153,7 @@ pub struct Disabled;
 /// Note that you can remove default query filters by overwriting the [`DefaultQueryFilters`] resource.
 /// This can be useful as a last resort escape hatch, but is liable to break compatibility with other libraries.
 ///
-/// See the [module docs](crate::entity_disabling) for more info.
+/// See the [module docs](crate::ecs::bevy_ecs::entity_disabling) for more info.
 ///
 ///
 /// # Warning
@@ -209,7 +209,7 @@ impl DefaultQueryFilters {
     /// This method should only be called before the app starts, as it will not affect queries
     /// initialized before it is called.
     ///
-    /// As discussed in the [module docs](crate::entity_disabling), this can have performance implications,
+    /// As discussed in the [module docs](crate::ecs::bevy_ecs::entity_disabling), this can have performance implications,
     /// as well as create interoperability issues, and should be used with caution.
     pub fn register_disabling_component(&mut self, component_id: ComponentId) {
         if !self.disabling.contains(&component_id) {
@@ -244,7 +244,7 @@ impl DefaultQueryFilters {
 mod tests {
 
     use super::*;
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         component::ComponentIds,
         prelude::{EntityMut, EntityRef, World},
         query::{Has, With},

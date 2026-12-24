@@ -1,6 +1,6 @@
 #[cfg(feature = "multi_threaded")]
-use crate::batching::BatchingStrategy;
-use crate::message::{Message, MessageCursor, MessageId, MessageInstance, Messages};
+use crate::ecs::bevy_ecs::batching::BatchingStrategy;
+use crate::ecs::bevy_ecs::message::{Message, MessageCursor, MessageId, MessageInstance, Messages};
 use core::{iter::Chain, slice::IterMut};
 
 /// An iterator that yields any unread messages from an [`MessageMutator`] or [`MessageCursor`].
@@ -200,7 +200,7 @@ impl<'a, M: Message> MessageMutParIter<'a, M> {
     /// If the [`ComputeTaskPool`] is not initialized. If using this from a message reader that is being
     /// initialized and run from the ECS scheduler, this should never panic.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     pub fn for_each<FN: Fn(&'a mut M) + Send + Sync + Clone>(self, func: FN) {
         self.for_each_with_id(move |e, _| func(e));
     }
@@ -214,7 +214,7 @@ impl<'a, M: Message> MessageMutParIter<'a, M> {
     /// If the [`ComputeTaskPool`] is not initialized. If using this from a message reader that is being
     /// initialized and run from the ECS scheduler, this should never panic.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     #[cfg_attr(
         target_arch = "wasm32",
         expect(unused_mut, reason = "not mutated on this target")
@@ -230,7 +230,7 @@ impl<'a, M: Message> MessageMutParIter<'a, M> {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let pool = bevy_tasks::ComputeTaskPool::get();
+            let pool = crate::foundation::tasks::ComputeTaskPool::get();
             let thread_count = pool.thread_num();
             if thread_count <= 1 {
                 return self.into_iter().for_each(|(e, i)| func(e, i));

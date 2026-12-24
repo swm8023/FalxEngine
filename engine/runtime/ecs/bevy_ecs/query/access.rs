@@ -1,5 +1,5 @@
-use crate::world::unsafe_world_cell::UnsafeWorldCell;
-use crate::{component::ComponentId, resource::IS_RESOURCE};
+use crate::ecs::bevy_ecs::world::unsafe_world_cell::UnsafeWorldCell;
+use crate::ecs::bevy_ecs::{component::ComponentId, resource::IS_RESOURCE};
 use alloc::{format, string::String, vec, vec::Vec};
 use core::iter::FusedIterator;
 use core::mem;
@@ -334,8 +334,8 @@ impl Access {
     ///
     /// Currently, this is only used for [`Has<T>`] and [`Allow<T>`].
     ///
-    /// [`Has<T>`]: crate::query::Has
-    /// [`Allow<T>`]: crate::query::filter::Allow
+    /// [`Has<T>`]: crate::ecs::bevy_ecs::query::Has
+    /// [`Allow<T>`]: crate::ecs::bevy_ecs::query::filter::Allow
     pub fn add_archetypal(&mut self, index: ComponentId) {
         self.archetypal.insert(index);
     }
@@ -367,7 +367,7 @@ impl Access {
     ///
     /// Currently, this is only used for [`Has<T>`].
     ///
-    /// [`Has<T>`]: crate::query::Has
+    /// [`Has<T>`]: crate::ecs::bevy_ecs::query::Has
     pub fn has_archetypal(&self, index: ComponentId) -> bool {
         self.archetypal.contains(index)
     }
@@ -458,7 +458,7 @@ impl Access {
     ///
     /// Currently, this is only used for [`Has<T>`].
     ///
-    /// [`Has<T>`]: crate::query::Has
+    /// [`Has<T>`]: crate::ecs::bevy_ecs::query::Has
     pub fn archetypal(&self) -> &ComponentIdSet {
         &self.archetypal
     }
@@ -508,8 +508,8 @@ impl Access {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_ecs::query::{Access, ComponentAccessKind};
-    /// # use bevy_ecs::component::ComponentId;
+    /// # use falx_runtime::ecs::bevy_ecs::query::{Access, ComponentAccessKind};
+    /// # use falx_runtime::ecs::bevy_ecs::component::ComponentId;
     /// let mut access = Access::default();
     ///
     /// access.add_read(ComponentId::new(1));
@@ -870,7 +870,7 @@ impl FilteredAccess {
     /// These components will also be included in the [`AccessFilters::with`] collection
     /// for every filter in [`Self::filter_sets`].
     ///
-    /// This is used by [query transmutes](crate::system::Query::transmute_lens) to ensure that
+    /// This is used by [query transmutes](crate::ecs::bevy_ecs::system::Query::transmute_lens) to ensure that
     /// components read by the query are present.
     /// This will include components from query types like `&C`,
     /// but not from filters like [`With<C>`](super::With),
@@ -1356,7 +1356,7 @@ impl<I: FusedIterator<Item = usize>> FusedIterator for ComponentIdIter<I> {}
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         component::ComponentIds,
         query::{
             access::{AccessFilters, InvertibleComponentIdSet},

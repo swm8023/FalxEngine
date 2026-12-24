@@ -282,10 +282,10 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
     assert.equal(await page.locator("#vt-play").count(), 1);
     // A project may register its own components and systems on the engine schedule.
     const changed = source.replace('ctx.log("TITLE_STARTED");', `
-      #[derive(bevy_ecs::prelude::Component)]
+      #[derive(falx_runtime::ecs::Component)]
       struct Counter(u32);
       ctx.world.ecs.spawn(Counter(0));
-      ctx.world.systems.add_systems(|mut counters: bevy_ecs::prelude::Query<&mut Counter>| {
+      ctx.world.systems.add_systems(|mut counters: falx_runtime::ecs::Query<&mut Counter>| {
           for mut value in &mut counters { value.0 += 1; }
       });
       ctx.world.systems.run(&mut ctx.world.ecs);

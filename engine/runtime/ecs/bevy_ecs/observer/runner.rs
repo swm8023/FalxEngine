@@ -2,7 +2,7 @@
 
 use core::any::Any;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     error::ErrorContext,
     event::{EventPattern, EventPatternTrigger},
     observer::TriggerContext,
@@ -11,7 +11,7 @@ use crate::{
     system::{ObserverSystem, RunSystemError},
     world::DeferredWorld,
 };
-use bevy_ptr::PtrMut;
+use crate::foundation::ptr::PtrMut;
 
 /// Type for function that is run when an observer is triggered.
 ///
@@ -101,7 +101,7 @@ pub(super) unsafe fn observer_system_runner<E: EventPattern, S: ObserverSystem<E
     unsafe {
         #[cfg(feature = "hotpatching")]
         if world
-            .get_resource_ref::<crate::HotPatchChanges>()
+            .get_resource_ref::<crate::ecs::bevy_ecs::HotPatchChanges>()
             .is_none_or(|r| r.is_changed_after((*system).get_last_run()))
         {
             (*system).refresh_hotpatch();
@@ -126,7 +126,7 @@ pub(super) unsafe fn observer_system_runner<E: EventPattern, S: ObserverSystem<E
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use super::*;
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         error::{ignore, FallbackErrorHandler},
         event::Event,
         observer::On,

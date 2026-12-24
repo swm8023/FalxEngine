@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::Archetype,
     change_detection::Tick,
     component::{ComponentId, Components},
@@ -32,20 +32,20 @@ use variadics_please::all_tuples;
 ///
 /// When implementing [`update_component_access`], note that `add_read` and `add_write` both also add a `With` filter, whereas `extend_access` does not change the filters.
 ///
-/// [`QueryData::provide_extra_access`]: crate::query::QueryData::provide_extra_access
-/// [`QueryData::fetch`]: crate::query::QueryData::fetch
-/// [`QueryFilter::filter_fetch`]: crate::query::QueryFilter::filter_fetch
+/// [`QueryData::provide_extra_access`]: crate::ecs::bevy_ecs::query::QueryData::provide_extra_access
+/// [`QueryData::fetch`]: crate::ecs::bevy_ecs::query::QueryData::fetch
+/// [`QueryFilter::filter_fetch`]: crate::ecs::bevy_ecs::query::QueryFilter::filter_fetch
 /// [`init_fetch`]: Self::init_fetch
 /// [`matches_component_set`]: Self::matches_component_set
-/// [`Query`]: crate::system::Query
+/// [`Query`]: crate::ecs::bevy_ecs::system::Query
 /// [`update_component_access`]: Self::update_component_access
-/// [`QueryData`]: crate::query::QueryData
-/// [`QueryFilter`]: crate::query::QueryFilter
+/// [`QueryData`]: crate::ecs::bevy_ecs::query::QueryData
+/// [`QueryFilter`]: crate::ecs::bevy_ecs::query::QueryFilter
 pub unsafe trait WorldQuery {
-    /// Per archetype/table state retrieved by this [`WorldQuery`] to compute [`Self::Item`](crate::query::QueryData::Item) for each entity.
+    /// Per archetype/table state retrieved by this [`WorldQuery`] to compute [`Self::Item`](crate::ecs::bevy_ecs::query::QueryData::Item) for each entity.
     type Fetch<'w>: Clone;
 
-    /// State used to construct a [`Self::Fetch`](WorldQuery::Fetch). This will be cached inside [`QueryState`](crate::query::QueryState),
+    /// State used to construct a [`Self::Fetch`](WorldQuery::Fetch). This will be cached inside [`QueryState`](crate::ecs::bevy_ecs::query::QueryState),
     /// so it is best to move as much data / computation here as possible to reduce the cost of
     /// constructing [`Self::Fetch`](WorldQuery::Fetch).
     type State: Send + Sync + Sized;
@@ -67,8 +67,8 @@ pub unsafe trait WorldQuery {
     ///   If `Self` is `ReadOnlyQueryData` or `QueryFilter`, the access is read-only and can never conflict.
     ///   Otherwise, [`WorldQuery::update_component_access`] must be called to ensure it does not panic.
     /// - [`WorldQuery::init_nested_access`] must not request conflicting access.
-    ///   If `Self` is [`ReadOnlyQueryData`](crate::query::ReadOnlyQueryData) or [`QueryFilter`](crate::query::QueryFilter), the access is read-only and can never conflict.
-    ///   If `Self` is [`SingleEntityQueryData`](crate::query::SingleEntityQueryData), there is no external access and it cannot conflict.
+    ///   If `Self` is [`ReadOnlyQueryData`](crate::ecs::bevy_ecs::query::ReadOnlyQueryData) or [`QueryFilter`](crate::ecs::bevy_ecs::query::QueryFilter), the access is read-only and can never conflict.
+    ///   If `Self` is [`SingleEntityQueryData`](crate::ecs::bevy_ecs::query::SingleEntityQueryData), there is no external access and it cannot conflict.
     ///   Otherwise, [`WorldQuery::init_nested_access`] must be called to ensure it does not panic.
     unsafe fn init_fetch<'w, 's>(
         world: UnsafeWorldCell<'w>,
@@ -82,8 +82,8 @@ pub unsafe trait WorldQuery {
     ///
     /// This is used to select a more efficient "table iterator"
     /// for "dense" queries. If this returns true, [`WorldQuery::set_table`] must be used before
-    /// [`QueryData::fetch`](crate::query::QueryData::fetch) can be called for iterators. If this returns false,
-    /// [`WorldQuery::set_archetype`] must be used before [`QueryData::fetch`](crate::query::QueryData::fetch) can be called for
+    /// [`QueryData::fetch`](crate::ecs::bevy_ecs::query::QueryData::fetch) can be called for iterators. If this returns false,
+    /// [`WorldQuery::set_archetype`] must be used before [`QueryData::fetch`](crate::ecs::bevy_ecs::query::QueryData::fetch) can be called for
     /// iterators.
     const IS_DENSE: bool;
 
@@ -145,7 +145,7 @@ pub unsafe trait WorldQuery {
     /// Returns `true` if this query matches a set of components. Otherwise, returns `false`.
     ///
     /// Used to check which [`Archetype`]s can be skipped by the query
-    /// (if none of the [`Component`](crate::component::Component)s match).
+    /// (if none of the [`Component`](crate::ecs::bevy_ecs::component::Component)s match).
     /// This is how archetypal query filters like `With` work.
     fn matches_component_set(
         state: &Self::State,

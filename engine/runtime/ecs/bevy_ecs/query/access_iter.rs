@@ -1,10 +1,10 @@
 use core::fmt::Display;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     component::{ComponentId, Components},
     query::{Access, QueryData},
 };
-use bevy_utils::BloomFilter;
+use crate::foundation::collections::BloomFilter;
 
 // found by benchmarking
 // too low, and smaller queries do unnecessary work
@@ -79,9 +79,9 @@ fn has_conflicts_large<'a, Q: QueryData>(
                     let mut needs_check = false;
                     for kind in component_iter {
                         let index = match kind {
-                            crate::query::ComponentAccessKind::Shared(id)
-                            | crate::query::ComponentAccessKind::Exclusive(id)
-                            | crate::query::ComponentAccessKind::Archetypal(id) => id.index(),
+                            crate::ecs::bevy_ecs::query::ComponentAccessKind::Shared(id)
+                            | crate::ecs::bevy_ecs::query::ComponentAccessKind::Exclusive(id)
+                            | crate::ecs::bevy_ecs::query::ComponentAccessKind::Archetypal(id) => id.index(),
                         };
                         if filter.check_insert(&index) {
                             needs_check = true;
@@ -112,9 +112,9 @@ fn has_conflicts_large<'a, Q: QueryData>(
 /// The data storage type that is being accessed.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum EcsAccessType<'a> {
-    /// Accesses [`Component`](crate::prelude::Component) data
+    /// Accesses [`Component`](crate::ecs::bevy_ecs::prelude::Component) data
     Component(EcsAccessLevel),
-    /// borrowed access from [`WorldQuery::State`](crate::query::WorldQuery)
+    /// borrowed access from [`WorldQuery::State`](crate::ecs::bevy_ecs::query::WorldQuery)
     Access(&'a Access),
     /// Does not access any data that can conflict.
     Empty,
@@ -195,13 +195,13 @@ impl<'a> EcsAccessType<'a> {
 /// an entity or just one component.
 #[derive(Clone, Copy, Debug, PartialEq, Hash)]
 pub enum EcsAccessLevel {
-    /// Reads [`Component`](crate::prelude::Component) with [`ComponentId`]
+    /// Reads [`Component`](crate::ecs::bevy_ecs::prelude::Component) with [`ComponentId`]
     Read(ComponentId),
-    /// Writes [`Component`](crate::prelude::Component) with [`ComponentId`]
+    /// Writes [`Component`](crate::ecs::bevy_ecs::prelude::Component) with [`ComponentId`]
     Write(ComponentId),
-    /// Potentially reads all [`Component`](crate::prelude::Component)'s in the [`World`](crate::prelude::World)
+    /// Potentially reads all [`Component`](crate::ecs::bevy_ecs::prelude::Component)'s in the [`World`](crate::ecs::bevy_ecs::prelude::World)
     ReadAll,
-    /// Potentially writes all [`Component`](crate::prelude::Component)'s in the [`World`](crate::prelude::World)
+    /// Potentially writes all [`Component`](crate::ecs::bevy_ecs::prelude::Component)'s in the [`World`](crate::ecs::bevy_ecs::prelude::World)
     WriteAll,
 }
 
@@ -313,7 +313,7 @@ impl Display for QueryAccessError {
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use super::*;
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         prelude::Component,
         query::WorldQuery,
         world::{EntityMut, EntityMutExcept, EntityRef, EntityRefExcept, World},

@@ -1,4 +1,4 @@
-use crate::entity::{EntityMapper, MapEntities};
+use crate::ecs::bevy_ecs::entity::{EntityMapper, MapEntities};
 use bevy_reflect::{CreateTypeData, FromReflect, PartialReflect};
 
 /// For a specific type of value, this maps any fields with values of type [`Entity`] to a new world.
@@ -8,8 +8,8 @@ use bevy_reflect::{CreateTypeData, FromReflect, PartialReflect};
 ///
 /// See [`EntityMapper`] and [`MapEntities`] for more information.
 ///
-/// [`Entity`]: crate::entity::Entity
-/// [`EntityMapper`]: crate::entity::EntityMapper
+/// [`Entity`]: crate::ecs::bevy_ecs::entity::Entity
+/// [`EntityMapper`]: crate::ecs::bevy_ecs::entity::EntityMapper
 #[derive(Clone)]
 pub struct ReflectMapEntities {
     map_entities: fn(&mut dyn PartialReflect, &mut dyn EntityMapper),

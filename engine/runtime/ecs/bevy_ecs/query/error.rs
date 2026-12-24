@@ -1,11 +1,11 @@
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::ArchetypeId,
     entity::{Entity, EntityNotSpawnedError},
 };
 
-/// An error that occurs when retrieving a specific [`Entity`]'s query result from [`Query`](crate::system::Query) or [`QueryState`](crate::query::QueryState).
+/// An error that occurs when retrieving a specific [`Entity`]'s query result from [`Query`](crate::ecs::bevy_ecs::system::Query) or [`QueryState`](crate::ecs::bevy_ecs::query::QueryState).
 // TODO: return the type_name as part of this error
 #[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryEntityError {
@@ -19,13 +19,13 @@ pub enum QueryEntityError {
     NotSpawned(#[from] EntityNotSpawnedError),
     /// The [`Entity`] was requested mutably more than once.
     ///
-    /// See [`Query::get_many_mut`](crate::system::Query::get_many_mut) for an example.
+    /// See [`Query::get_many_mut`](crate::ecs::bevy_ecs::system::Query::get_many_mut) for an example.
     #[error("The entity with ID {0} was requested mutably more than once")]
     AliasedMutability(Entity),
 }
 
-/// An error that occurs when evaluating a [`Query`](crate::system::Query) or [`QueryState`](crate::query::QueryState) as a single expected result via
-/// [`single`](crate::system::Query::single) or [`single_mut`](crate::system::Query::single_mut).
+/// An error that occurs when evaluating a [`Query`](crate::ecs::bevy_ecs::system::Query) or [`QueryState`](crate::ecs::bevy_ecs::query::QueryState) as a single expected result via
+/// [`single`](crate::ecs::bevy_ecs::system::Query::single) or [`single_mut`](crate::ecs::bevy_ecs::system::Query::single_mut).
 #[derive(Debug, thiserror::Error)]
 pub enum QuerySingleError {
     /// No entity fits the query.
@@ -36,15 +36,15 @@ pub enum QuerySingleError {
     MultipleEntities(DebugName),
 }
 
-/// An error that occurs when creating a contiguous iterator from a non-dense [`Query`](crate::system::Query) or [`QueryState`](crate::query::QueryState) via
-/// [`contiguous_iter`](crate::system::Query::contiguous_iter) or [`contiguous_iter_mut`](crate::system::Query::contiguous_iter_mut).
+/// An error that occurs when creating a contiguous iterator from a non-dense [`Query`](crate::ecs::bevy_ecs::system::Query) or [`QueryState`](crate::ecs::bevy_ecs::query::QueryState) via
+/// [`contiguous_iter`](crate::ecs::bevy_ecs::system::Query::contiguous_iter) or [`contiguous_iter_mut`](crate::ecs::bevy_ecs::system::Query::contiguous_iter_mut).
 #[derive(Debug, thiserror::Error)]
 #[error("Cannot contiguously iterate non-dense query {0}")]
 pub struct QueryNotDenseError(pub DebugName);
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod test {
-    use crate::{prelude::World, query::QueryEntityError};
+    use crate::ecs::bevy_ecs::{prelude::World, query::QueryEntityError};
     use bevy_ecs_macros::Component;
 
     #[test]

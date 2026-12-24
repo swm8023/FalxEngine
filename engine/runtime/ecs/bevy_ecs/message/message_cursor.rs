@@ -1,9 +1,9 @@
-use crate::message::{
+use crate::ecs::bevy_ecs::message::{
     Message, MessageIterator, MessageIteratorWithId, MessageMutIterator, MessageMutIteratorWithId,
     Messages,
 };
 #[cfg(feature = "multi_threaded")]
-use crate::message::{MessageMutParIter, MessageParIter};
+use crate::ecs::bevy_ecs::message::{MessageMutParIter, MessageParIter};
 use core::marker::PhantomData;
 
 /// Stores the state for a [`MessageReader`] or [`MessageMutator`].
@@ -19,8 +19,8 @@ use core::marker::PhantomData;
 /// # Example
 ///
 /// ```
-/// use bevy_ecs::prelude::*;
-/// use bevy_ecs::message::{Message, MessageCursor};
+/// use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::message::{Message, MessageCursor};
 ///
 /// #[derive(Message, Clone, Debug)]
 /// struct MyMessage;
@@ -45,7 +45,7 @@ use core::marker::PhantomData;
 ///     }
 /// }
 ///
-/// # bevy_ecs::system::assert_is_system(send_and_receive_messages);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(send_and_receive_messages);
 /// ```
 ///
 /// [`MessageReader`]: super::MessageReader

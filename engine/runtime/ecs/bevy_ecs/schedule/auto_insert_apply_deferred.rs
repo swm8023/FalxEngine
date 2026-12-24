@@ -1,9 +1,9 @@
 use alloc::{borrow::ToOwned, boxed::Box, collections::BTreeSet, vec::Vec};
 
-use bevy_platform::{collections::HashMap, hash::FixedHasher};
+use crate::foundation::{collections::HashMap, hash::FixedHasher};
 use indexmap::IndexSet;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     schedule::{FlattenedDependencies, SystemKey, SystemSetKey},
     system::{IntoSystem, System},
     world::World,
@@ -15,12 +15,12 @@ use super::{
 };
 
 /// A [`ScheduleBuildPass`] that inserts [`ApplyDeferred`] systems into the schedule graph
-/// when there are [`Deferred`](crate::prelude::Deferred)
-/// in one system and there are ordering dependencies on that system. [`Commands`](crate::system::Commands) is one
+/// when there are [`Deferred`](crate::ecs::bevy_ecs::prelude::Deferred)
+/// in one system and there are ordering dependencies on that system. [`Commands`](crate::ecs::bevy_ecs::system::Commands) is one
 /// such deferred buffer.
 ///
 /// This pass is typically automatically added to the schedule. You can disable this by setting
-/// [`ScheduleBuildSettings::auto_insert_apply_deferred`](crate::schedule::ScheduleBuildSettings::auto_insert_apply_deferred)
+/// [`ScheduleBuildSettings::auto_insert_apply_deferred`](crate::ecs::bevy_ecs::schedule::ScheduleBuildSettings::auto_insert_apply_deferred)
 /// to `false`. You may want to disable this if you only want to sync deferred params at the end of the schedule,
 /// or want to manually insert all your sync points.
 #[derive(Debug, Default)]

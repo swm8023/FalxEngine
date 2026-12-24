@@ -22,8 +22,8 @@
 //! To avoid trivially unsound use of the APIs in this module, it is explicitly impossible to get a mutable
 //! reference to [`Storages`] from [`World`], and none of the types publicly expose a mutable interface.
 //!
-//! [`World`]: crate::world::World
-//! [`World::storages`]: crate::world::World::storages
+//! [`World`]: crate::ecs::bevy_ecs::world::World
+//! [`World::storages`]: crate::ecs::bevy_ecs::world::World::storages
 
 mod blob_array;
 mod non_send;
@@ -35,10 +35,10 @@ pub use non_send::*;
 pub use sparse_set::*;
 pub use table::*;
 
-use crate::component::{ComponentId, ComponentInfo, StorageType};
+use crate::ecs::bevy_ecs::component::{ComponentId, ComponentInfo, StorageType};
 use alloc::vec::Vec;
 
-/// The raw data stores of a [`World`](crate::world::World)
+/// The raw data stores of a [`World`](crate::ecs::bevy_ecs::world::World)
 #[derive(Default)]
 pub struct Storages {
     /// Backing storage for [`SparseSet`] components.

@@ -1,9 +1,9 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{AtomicTick, CheckChangeTicks, ComponentTicks, MaybeLocation, Tick},
     component::ComponentInfo,
     storage::{blob_array::BlobArray, thin_array_ptr::ThinArrayPtr, TableRow},
 };
-use bevy_ptr::{OwningPtr, Ptr, UnsafeCellDeref};
+use crate::foundation::ptr::{OwningPtr, Ptr, UnsafeCellDeref};
 use core::{cell::UnsafeCell, mem::needs_drop, num::NonZeroUsize, panic::Location};
 
 /// A type-erased contiguous container for data of a homogeneous type.
@@ -21,8 +21,8 @@ use core::{cell::UnsafeCell, mem::needs_drop, num::NonZeroUsize, panic::Location
 /// This type is used by [`Table`] and [`ComponentSparseSet`], where the corresponding capacity
 /// and length can be found.
 ///
-/// [`Table`]: crate::storage::Table
-/// [`ComponentSparseSet`]: crate::storage::ComponentSparseSet
+/// [`Table`]: crate::ecs::bevy_ecs::storage::Table
+/// [`ComponentSparseSet`]: crate::ecs::bevy_ecs::storage::ComponentSparseSet
 #[derive(Debug)]
 pub struct Column {
     data: BlobArray,

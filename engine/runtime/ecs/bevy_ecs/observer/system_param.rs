@@ -1,12 +1,12 @@
 //! System parameters for working with observers.
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::MaybeLocation,
     event::{Event, EventKey, EventPattern, EventPatternTrigger, PropagateEntityTrigger},
     prelude::*,
     traversal::Traversal,
 };
-use bevy_ptr::Ptr;
+use crate::foundation::ptr::Ptr;
 use core::{
     fmt::Debug,
     ops::{Deref, DerefMut},
@@ -15,10 +15,10 @@ use core::{
 /// A [system parameter] used by an observer to process events. See [`Observer`] and [`Event`] for examples.
 ///
 /// `On` contains the triggered [`Event`] data for a given run of an `Observer`. It also provides access to the
-/// [`Trigger`](crate::event::Trigger), which for things like [`EntityEvent`] with a [`PropagateEntityTrigger`],
+/// [`Trigger`](crate::ecs::bevy_ecs::event::Trigger), which for things like [`EntityEvent`] with a [`PropagateEntityTrigger`],
 /// includes control over event propagation.
 ///
-/// [system parameter]: crate::system::SystemParam
+/// [system parameter]: crate::ecs::bevy_ecs::system::SystemParam
 // SAFETY WARNING!
 // this type must _never_ expose anything with the 'w lifetime
 // See the safety discussion on `Trigger` for more details.
@@ -68,12 +68,12 @@ impl<'w, 't, E: EventPattern> On<'w, 't, E> {
         Ptr::from(&self.event)
     }
 
-    /// Returns the [`Trigger`](crate::event::Trigger) context for this event.
+    /// Returns the [`Trigger`](crate::ecs::bevy_ecs::event::Trigger) context for this event.
     pub fn trigger(&self) -> &EventPatternTrigger<'t, E> {
         self.trigger
     }
 
-    /// Returns the mutable [`Trigger`](crate::event::Trigger) context for this event.
+    /// Returns the mutable [`Trigger`](crate::ecs::bevy_ecs::event::Trigger) context for this event.
     pub fn trigger_mut(&mut self) -> &mut EventPatternTrigger<'t, E> {
         self.trigger
     }
@@ -84,7 +84,7 @@ impl<'w, 't, E: EventPattern> On<'w, 't, E> {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// #[derive(EntityEvent)]  
     /// struct AssertEvent {
@@ -135,7 +135,7 @@ where
     /// [`Entity`] in the [`Traversal`], but note that all remaining observers for the _current_ entity will still run.
     ///
     ///
-    /// [`Traversal`]: crate::traversal::Traversal
+    /// [`Traversal`]: crate::ecs::bevy_ecs::traversal::Traversal
     pub fn propagate(&mut self, should_propagate: bool) {
         self.trigger.propagate = should_propagate;
     }

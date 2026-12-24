@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::Tick,
     prelude::World,
     system::{
@@ -6,7 +6,7 @@ use crate::{
     },
     world::unsafe_world_cell::UnsafeWorldCell,
 };
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 use derive_more::derive::{Display, Into};
 
 /// [`SystemParam`] that returns the name of the system which it is used in.
@@ -16,8 +16,8 @@ use derive_more::derive::{Display, Into};
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::system::SystemName;
-/// # use bevy_ecs::system::SystemParam;
+/// # use falx_runtime::ecs::bevy_ecs::system::SystemName;
+/// # use falx_runtime::ecs::bevy_ecs::system::SystemParam;
 ///
 /// #[derive(SystemParam)]
 /// struct Logger {
@@ -82,7 +82,7 @@ unsafe impl ReadOnlySystemParam for SystemName {}
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 #[cfg(all(feature = "trace", feature = "debug"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         system::{IntoSystem, RunSystemOnce, SystemName},
         world::World,
     };

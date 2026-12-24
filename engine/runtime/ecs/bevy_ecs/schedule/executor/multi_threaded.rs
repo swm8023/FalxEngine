@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, vec::Vec};
-use bevy_platform::cell::SyncUnsafeCell;
-use bevy_platform::sync::Arc;
-use bevy_tasks::{ComputeTaskPool, Scope, TaskPool, ThreadExecutor};
+use crate::platform::base::cell::SyncUnsafeCell;
+use crate::platform::sync::Arc;
+use crate::foundation::tasks::{ComputeTaskPool, Scope, TaskPool, ThreadExecutor};
 use concurrent_queue::ConcurrentQueue;
 use core::{any::Any, panic::AssertUnwindSafe};
 use fixedbitset::FixedBitSet;
@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard};
 #[cfg(feature = "trace")]
 use tracing::{info_span, Span};
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     error::{BevyError, ErrorContext, ErrorHandler, Result},
     prelude::Resource,
     schedule::{
@@ -20,7 +20,7 @@ use crate::{
     world::{unsafe_world_cell::UnsafeWorldCell, World},
 };
 #[cfg(feature = "hotpatching")]
-use crate::{prelude::DetectChanges, HotPatchChanges};
+use crate::ecs::bevy_ecs::{prelude::DetectChanges, HotPatchChanges};
 
 use super::__rust_begin_short_backtrace;
 
@@ -371,7 +371,7 @@ impl<'scope, 'env: 'scope, 'sys> Context<'scope, 'env, 'sys> {
 impl MultiThreadedExecutor {
     /// Creates a new `multi_threaded` executor for use with a [`Schedule`].
     ///
-    /// [`Schedule`]: crate::schedule::Schedule
+    /// [`Schedule`]: crate::ecs::bevy_ecs::schedule::Schedule
     pub fn new() -> Self {
         Self {
             state: Mutex::new(ExecutorState::new()),
@@ -905,7 +905,7 @@ mod tests {
     };
     use std::panic::catch_unwind;
 
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         change_detection::Tick,
         error::{BevyError, ErrorContext, FallbackErrorHandler},
         prelude::Resource,

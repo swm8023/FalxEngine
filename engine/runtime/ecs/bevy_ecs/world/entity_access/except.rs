@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     bundle::Bundle,
     change_detection::{ComponentTicks, MaybeLocation, MutUntyped, Tick},
     component::{Component, ComponentId, Components, Mutable},
@@ -10,7 +10,7 @@ use crate::{
     },
 };
 
-use bevy_ptr::Ptr;
+use crate::foundation::ptr::Ptr;
 use core::{
     any::TypeId,
     cmp::Ordering,
@@ -265,7 +265,7 @@ unsafe impl<B: Bundle> EntityEquivalent for EntityRefExcept<'_, '_, B> {}
 /// *all* components of an entity, while still allowing you to consult other
 /// queries that might match entities that this query also matches. If you don't
 /// need access to all components, prefer a standard query with a
-/// [`Without`](`crate::query::Without`) filter.
+/// [`Without`](`crate::ecs::bevy_ecs::query::Without`) filter.
 pub struct EntityMutExcept<'w, 's, B>
 where
     B: Bundle,

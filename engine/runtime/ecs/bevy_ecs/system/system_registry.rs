@@ -1,6 +1,6 @@
 #[cfg(feature = "hotpatching")]
-use crate::{change_detection::DetectChanges, HotPatchChanges};
-use crate::{
+use crate::ecs::bevy_ecs::{change_detection::DetectChanges, HotPatchChanges};
+use crate::ecs::bevy_ecs::{
     change_detection::Mut,
     entity::Entity,
     error::BevyError,
@@ -14,8 +14,8 @@ use crate::{
 };
 use alloc::boxed::Box;
 use bevy_ecs_macros::{Component, Resource};
-use bevy_platform::sync::{Arc, Mutex};
-use bevy_utils::prelude::DebugName;
+use crate::platform::sync::{Arc, Mutex};
+use crate::foundation::utils::DebugName;
 use concurrent_queue::ConcurrentQueue;
 use core::{any::TypeId, marker::PhantomData};
 use thiserror::Error;
@@ -62,7 +62,7 @@ impl Default for TypeIdAndName {
     }
 }
 
-/// Marker [`Component`](bevy_ecs::component::Component) for identifying [`SystemId`] [`Entity`]s.
+/// Marker [`Component`](falx_runtime::ecs::bevy_ecs::component::Component) for identifying [`SystemId`] [`Entity`]s.
 #[derive(Debug, Default, Clone, Component)]
 pub struct SystemIdMarker {
     input_type_id: TypeIdAndName,
@@ -356,7 +356,7 @@ impl<I: SystemInput + 'static, O: 'static> Template for SystemHandleTemplate<I, 
     fn build_template(
         &self,
         context: &mut TemplateContext,
-    ) -> crate::prelude::Result<Self::Output> {
+    ) -> crate::ecs::bevy_ecs::prelude::Result<Self::Output> {
         match self {
             Self::Handle(handle) => Ok(handle.clone()),
             Self::Value(value) => {
@@ -448,10 +448,10 @@ impl World {
     /// multiple times. If that's not what you want, consider using [`World::register_system_cached`]
     /// instead.
     ///
-    /// This is different from adding systems to a [`Schedule`](crate::schedule::Schedule),
+    /// This is different from adding systems to a [`Schedule`](crate::ecs::bevy_ecs::schedule::Schedule),
     /// because the [`SystemId`] that is returned can be used anywhere in the [`World`] to run the associated system.
     /// This allows for running systems in a pushed-based fashion.
-    /// Using a [`Schedule`](crate::schedule::Schedule) is still preferred for most cases
+    /// Using a [`Schedule`](crate::ecs::bevy_ecs::schedule::Schedule) is still preferred for most cases
     /// due to its better performance and ability to run non-conflicting systems simultaneously.
     pub fn register_system<I, O, M>(
         &mut self,
@@ -467,7 +467,7 @@ impl World {
     /// Similar to [`Self::register_system`], but allows passing in a [`BoxedSystem`].
     ///
     ///  This is useful if the [`IntoSystem`] implementor has already been turned into a
-    /// [`System`](crate::system::System) trait object and put in a [`Box`].
+    /// [`System`](crate::ecs::bevy_ecs::system::System) trait object and put in a [`Box`].
     pub fn register_boxed_system<I, O>(&mut self, system: BoxedSystem<I, O>) -> SystemId<I, O>
     where
         I: SystemInput + 'static,
@@ -504,7 +504,7 @@ impl World {
     /// [`BoxedSystem`].
     ///
     /// This is useful if the [`IntoSystem`] implementor has already been turned
-    /// into a [`System`](crate::system::System) trait object and put in a [`Box`].
+    /// into a [`System`](crate::ecs::bevy_ecs::system::System) trait object and put in a [`Box`].
     pub fn register_tracked_boxed_system<I, O>(
         &mut self,
         system: BoxedSystem<I, O>,
@@ -556,7 +556,7 @@ impl World {
     /// Run stored systems by their [`SystemId`].
     /// Before running a system, it must first be registered.
     /// The method [`World::register_system`] stores a given system and returns a [`SystemId`].
-    /// This is different from [`RunSystemOnce::run_system_once`](crate::system::RunSystemOnce::run_system_once),
+    /// This is different from [`RunSystemOnce::run_system_once`](crate::ecs::bevy_ecs::system::RunSystemOnce::run_system_once),
     /// because it keeps local state between calls and change detection works correctly.
     ///
     /// Also runs any queued-up commands.
@@ -568,7 +568,7 @@ impl World {
     /// ## Running a system
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// fn increment(mut counter: Local<u8>) {
     ///    *counter += 1;
     ///    println!("{}", *counter);
@@ -585,7 +585,7 @@ impl World {
     /// ## Change detection
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Resource, Default)]
     /// struct ChangeDetector;
     ///
@@ -609,7 +609,7 @@ impl World {
     /// ## Getting system output
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// #[derive(Resource)]
     /// struct PlayerScore(i32);
@@ -655,7 +655,7 @@ impl World {
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// fn increment(In(increment_by): In<u8>, mut counter: Local<u8>) -> u8 {
     ///   *counter += increment_by;
     ///   *counter
@@ -909,9 +909,9 @@ impl<I: SystemInput, O> core::fmt::Debug for RegisteredSystemError<I, O> {
 mod tests {
     use core::cell::Cell;
 
-    use bevy_utils::default;
+    use crate::foundation::utils::default;
 
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         prelude::*,
         system::{
             despawn_unused_registered_systems, system_value, RegisteredSystemError, SystemHandle,
@@ -1067,7 +1067,7 @@ mod tests {
 
     #[test]
     fn nested_systems() {
-        use crate::system::SystemId;
+        use crate::ecs::bevy_ecs::system::SystemId;
 
         #[derive(Component)]
         struct Callback(SystemId);
@@ -1097,7 +1097,7 @@ mod tests {
 
     #[test]
     fn nested_systems_with_inputs() {
-        use crate::system::SystemId;
+        use crate::ecs::bevy_ecs::system::SystemId;
 
         #[derive(Component)]
         struct Callback(SystemId<In<u8>>, u8);
@@ -1125,7 +1125,7 @@ mod tests {
 
     #[test]
     fn cached_system() {
-        use crate::system::RegisteredSystemError;
+        use crate::ecs::bevy_ecs::system::RegisteredSystemError;
 
         fn four() -> i32 {
             4
@@ -1207,7 +1207,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "This system always fails")]
     fn cached_fallible_system_commands_can_fail() {
-        use crate::system::command;
+        use crate::ecs::bevy_ecs::system::command;
         fn sys() -> Result {
             Err("This system always fails".into())
         }
@@ -1313,7 +1313,7 @@ mod tests {
 
     #[test]
     fn run_system_invalid_params() {
-        use crate::system::RegisteredSystemError;
+        use crate::ecs::bevy_ecs::system::RegisteredSystemError;
         use alloc::string::ToString;
 
         #[derive(Resource)]

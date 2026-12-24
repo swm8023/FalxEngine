@@ -18,8 +18,8 @@ use core::ops::Range;
 ///
 /// See [`Query::par_iter`], [`MessageReader::par_read`] for more information.
 ///
-/// [`Query::par_iter`]: crate::system::Query::par_iter
-/// [`MessageReader::par_read`]: crate::message::MessageReader::par_read
+/// [`Query::par_iter`]: crate::ecs::bevy_ecs::system::Query::par_iter
+/// [`MessageReader::par_read`]: crate::ecs::bevy_ecs::message::MessageReader::par_read
 #[derive(Clone, Debug)]
 pub struct BatchingStrategy {
     /// The upper and lower limits for a batch of items.
@@ -35,7 +35,7 @@ pub struct BatchingStrategy {
     ///
     /// Defaults to 1.
     ///
-    /// [`ComputeTaskPool`]: bevy_tasks::ComputeTaskPool
+    /// [`ComputeTaskPool`]: falx_runtime::foundation::tasks::ComputeTaskPool
     pub batches_per_thread: usize,
 }
 

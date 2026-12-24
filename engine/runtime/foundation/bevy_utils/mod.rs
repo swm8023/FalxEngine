@@ -12,9 +12,9 @@
 
 /// Configuration information for this crate.
 pub mod cfg {
-    pub(crate) use bevy_platform::cfg::*;
+    pub(crate) use crate::platform::base::cfg::*;
 
-    pub use bevy_platform::cfg::{alloc, std};
+    pub use crate::platform::base::cfg::{alloc, std};
 
     define_alias! {
         #[cfg(feature = "parallel")] => {
@@ -34,8 +34,6 @@ cfg::std! {
 
 cfg::alloc! {
     extern crate alloc;
-
-    pub use crate::foundation::collections::map::*;
 }
 
 cfg::parallel! {
@@ -58,7 +56,6 @@ pub mod prelude {
 }
 
 mod atomic_id;
-pub use crate::foundation::collections::BloomFilter;
 mod debug_info;
 mod default;
 pub mod memory_size;
@@ -83,7 +80,7 @@ use core::mem::ManuallyDrop;
 /// # Examples
 ///
 /// ```
-/// # use bevy_utils::OnDrop;
+/// # use falx_runtime::foundation::utils::OnDrop;
 /// # fn test_panic(do_panic: bool, log: impl FnOnce(&str)) {
 /// // This will print a message when the variable `_catch` gets dropped,
 /// // even if a panic occurs before we reach the end of this scope.

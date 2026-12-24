@@ -1,6 +1,6 @@
 use core::marker::PhantomData;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     component::{ComponentId, StorageType},
     prelude::*,
 };
@@ -10,7 +10,7 @@ use super::{FilteredAccess, QueryData, QueryFilter};
 /// Builder struct to create [`QueryState`] instances at runtime.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct A;
@@ -206,7 +206,7 @@ impl<'w, D: QueryData, F: QueryFilter> QueryBuilder<'w, D, F> {
     /// on an empty builder, all accesses added to that builder will become terms in an or expression.
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct A;
@@ -275,7 +275,7 @@ impl<'w, D: QueryData, F: QueryFilter> QueryBuilder<'w, D, F> {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         prelude::*,
         world::{EntityMutExcept, EntityRefExcept, FilteredEntityMut, FilteredEntityRef},
     };

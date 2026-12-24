@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     prelude::Mut,
     reflect::{AppTypeRegistry, ReflectBundle, ReflectComponent},
     resource::Resource,
@@ -19,9 +19,9 @@ pub trait ReflectCommandExt {
     ///
     /// - If the entity doesn't exist.
     /// - If [`AppTypeRegistry`] does not have the reflection data for the given
-    ///   [`Component`](crate::component::Component) or [`Bundle`](crate::bundle::Bundle).
+    ///   [`Component`](crate::ecs::bevy_ecs::component::Component) or [`Bundle`](crate::ecs::bevy_ecs::bundle::Bundle).
     /// - If the component or bundle data is invalid. See [`PartialReflect::apply`] for further details.
-    /// - If [`AppTypeRegistry`] is not present in the [`World`](crate::world::World).
+    /// - If [`AppTypeRegistry`] is not present in the [`World`](crate::ecs::bevy_ecs::world::World).
     ///
     /// # Note
     ///
@@ -35,8 +35,8 @@ pub trait ReflectCommandExt {
     /// // reflection. You can use the helpers on the App with `app.register_type::<ComponentA>()`
     /// // or write to the TypeRegistry directly to register all your components
     ///
-    /// # use bevy_ecs::prelude::*;
-    /// # use bevy_ecs::reflect::{ReflectCommandExt, ReflectBundle};
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::reflect::{ReflectCommandExt, ReflectBundle};
     /// # use bevy_reflect::{FromReflect, CreateTypeData, Reflect, TypeRegistry};
     /// // A resource that can hold any component that implements reflect as a boxed reflect component
     /// #[derive(Resource)]
@@ -91,11 +91,11 @@ pub trait ReflectCommandExt {
     ///
     /// # Panics
     ///
-    /// - If the given [`Resource`] is not present in the [`World`](crate::world::World).
+    /// - If the given [`Resource`] is not present in the [`World`](crate::ecs::bevy_ecs::world::World).
     ///
     /// # Note
     ///
-    /// - The given [`Resource`] is removed from the [`World`](crate::world::World) before the command is applied.
+    /// - The given [`Resource`] is removed from the [`World`](crate::ecs::bevy_ecs::world::World) before the command is applied.
     fn insert_reflect_with_registry<T: Resource + AsRef<TypeRegistry>>(
         &mut self,
         component: Box<dyn PartialReflect>,
@@ -123,8 +123,8 @@ pub trait ReflectCommandExt {
     /// // reflection. You can use the helpers on the App with `app.register_type::<ComponentA>()`
     /// // or write to the TypeRegistry directly to register all your components and bundles
     ///
-    /// # use bevy_ecs::prelude::*;
-    /// # use bevy_ecs::reflect::{ReflectCommandExt, ReflectBundle};
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::reflect::{ReflectCommandExt, ReflectBundle};
     /// # use bevy_reflect::{FromReflect, CreateTypeData, Reflect, TypeRegistry};
     ///
     /// // A resource that can hold any component or bundle that implements reflect as a boxed reflect
@@ -211,9 +211,9 @@ impl<'w> EntityWorldMut<'w> {
     ///
     /// - If the entity has been despawned while this `EntityWorldMut` is still alive.
     /// - If [`AppTypeRegistry`] does not have the reflection data for the given
-    ///   [`Component`](crate::component::Component) or [`Bundle`](crate::bundle::Bundle).
+    ///   [`Component`](crate::ecs::bevy_ecs::component::Component) or [`Bundle`](crate::ecs::bevy_ecs::bundle::Bundle).
     /// - If the component or bundle data is invalid. See [`PartialReflect::apply`] for further details.
-    /// - If [`AppTypeRegistry`] is not present in the [`World`](crate::world::World).
+    /// - If [`AppTypeRegistry`] is not present in the [`World`](crate::ecs::bevy_ecs::world::World).
     ///
     /// # Note
     ///
@@ -237,9 +237,9 @@ impl<'w> EntityWorldMut<'w> {
     ///
     /// - If the entity has been despawned while this `EntityWorldMut` is still alive.
     /// - If the given [`Resource`] does not have the reflection data for the given
-    ///   [`Component`](crate::component::Component) or [`Bundle`](crate::bundle::Bundle).
+    ///   [`Component`](crate::ecs::bevy_ecs::component::Component) or [`Bundle`](crate::ecs::bevy_ecs::bundle::Bundle).
     /// - If the component or bundle data is invalid. See [`PartialReflect::apply`] for further details.
-    /// - If the given [`Resource`] is not present in the [`World`](crate::world::World).
+    /// - If the given [`Resource`] is not present in the [`World`](crate::ecs::bevy_ecs::world::World).
     pub fn insert_reflect_with_registry<T: Resource + AsRef<TypeRegistry>>(
         &mut self,
         component: Box<dyn PartialReflect>,
@@ -264,7 +264,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Panics
     ///
     /// - If the entity has been despawned while this `EntityWorldMut` is still alive.
-    /// - If [`AppTypeRegistry`] is not present in the [`World`](crate::world::World).
+    /// - If [`AppTypeRegistry`] is not present in the [`World`](crate::ecs::bevy_ecs::world::World).
     ///
     /// # Note
     ///
@@ -292,7 +292,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Panics
     ///
     /// - If the entity has been despawned while this `EntityWorldMut` is still alive.
-    /// - If [`AppTypeRegistry`] is not present in the [`World`](crate::world::World).
+    /// - If [`AppTypeRegistry`] is not present in the [`World`](crate::ecs::bevy_ecs::world::World).
     pub fn remove_reflect_with_registry<T: Resource + AsRef<TypeRegistry>>(
         &mut self,
         component_type_path: Cow<'static, str>,
@@ -314,7 +314,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Panics
     ///
     /// - If the entity has been despawned while this `EntityWorldMut` is still alive.
-    /// - If [`AppTypeRegistry`] is not present in the [`World`](crate::world::World).
+    /// - If [`AppTypeRegistry`] is not present in the [`World`](crate::ecs::bevy_ecs::world::World).
     ///
     /// # Note
     ///
@@ -341,7 +341,7 @@ impl<'w> EntityWorldMut<'w> {
     /// # Panics
     ///
     /// - If the entity has been despawned while this `EntityWorldMut` is still alive.
-    /// - If [`AppTypeRegistry`] is not present in the [`World`](crate::world::World).
+    /// - If [`AppTypeRegistry`] is not present in the [`World`](crate::ecs::bevy_ecs::world::World).
     pub fn take_reflect_with_registry<T: Resource + AsRef<TypeRegistry>>(
         &mut self,
         component_type_path: Cow<'static, str>,
@@ -411,7 +411,7 @@ fn take_reflect_with_registry_ref(
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         bundle::Bundle,
         component::Component,
         prelude::{AppTypeRegistry, ReflectComponent},

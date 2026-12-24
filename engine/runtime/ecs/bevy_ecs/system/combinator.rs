@@ -1,8 +1,8 @@
 use alloc::{format, vec::Vec};
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 use core::marker::PhantomData;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{CheckChangeTicks, Tick},
     error::ErrorContext,
     prelude::World,
@@ -19,8 +19,8 @@ use super::{IntoSystem, ReadOnlySystem, RunSystemError, System};
 /// # Examples
 ///
 /// ```
-/// use bevy_ecs::prelude::*;
-/// use bevy_ecs::system::{CombinatorSystem, Combine, RunSystemError};
+/// use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::system::{CombinatorSystem, Combine, RunSystemError};
 ///
 /// // A system combinator that performs an exclusive-or (XOR)
 /// // operation on the output of two systems.
@@ -225,7 +225,7 @@ where
     }
 
     #[inline]
-    fn queue_deferred(&mut self, mut world: crate::world::DeferredWorld) {
+    fn queue_deferred(&mut self, mut world: crate::ecs::bevy_ecs::world::DeferredWorld) {
         self.a.queue_deferred(world.reborrow());
         self.b.queue_deferred(world);
     }
@@ -237,7 +237,7 @@ where
 
         // We might need to read the fallback error handler after the component
         // systems have run to report failures.
-        let error_resource = world.register_component::<crate::error::FallbackErrorHandler>();
+        let error_resource = world.register_component::<crate::ecs::bevy_ecs::error::FallbackErrorHandler>();
         let mut error_resource_access = FilteredAccess::default();
         error_resource_access.add_read(error_resource);
         a_access.ensure_filtered_access(error_resource_access);
@@ -342,7 +342,7 @@ impl<A, B> IntoPipeSystem<A, B> {
     /// When piping multiple systems, that may itself by another [`PipeSystem`]!
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # let a = IntoSystem::into_system(|| {}).with_name("a");
     /// # let b = IntoSystem::into_system(|| {}).with_name("b");
     /// # let c = IntoSystem::into_system(|| {}).with_name("c");
@@ -364,7 +364,7 @@ impl<A, B> IntoPipeSystem<A, B> {
     /// When piping multiple systems, that may itself by another [`PipeSystem`]!
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # let a = IntoSystem::into_system(|| {}).with_name("a");
     /// # let b = IntoSystem::into_system(|| {}).with_name("b");
     /// # let c = IntoSystem::into_system(|| {}).with_name("c");
@@ -435,16 +435,16 @@ where
 /// Given two systems `A` and `B`, A may be piped into `B` as `A.pipe(B)` if the output type of `A` is
 /// equal to the input type of `B`.
 ///
-/// Note that for [`FunctionSystem`](crate::system::FunctionSystem)s the output is the return value
-/// of the function and the input is the first [`SystemParam`](crate::system::SystemParam) if it is
-/// tagged with [`In`](crate::system::In) or `()` if the function has no designated input parameter.
+/// Note that for [`FunctionSystem`](crate::ecs::bevy_ecs::system::FunctionSystem)s the output is the return value
+/// of the function and the input is the first [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam) if it is
+/// tagged with [`In`](crate::ecs::bevy_ecs::system::In) or `()` if the function has no designated input parameter.
 ///
 /// # Examples
 ///
 /// ```
 /// use std::num::ParseIntError;
 ///
-/// use bevy_ecs::prelude::*;
+/// use falx_runtime::ecs::bevy_ecs::prelude::*;
 ///
 /// fn main() {
 ///     let mut world = World::default();
@@ -527,7 +527,7 @@ where
         self.b.apply_deferred(world);
     }
 
-    fn queue_deferred(&mut self, mut world: crate::world::DeferredWorld) {
+    fn queue_deferred(&mut self, mut world: crate::ecs::bevy_ecs::world::DeferredWorld) {
         self.a.queue_deferred(world.reborrow());
         self.b.queue_deferred(world);
     }
@@ -571,11 +571,11 @@ where
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::error::FallbackErrorHandler;
-    use crate::prelude::*;
-    use bevy_utils::prelude::DebugName;
+    use crate::ecs::bevy_ecs::error::FallbackErrorHandler;
+    use crate::ecs::bevy_ecs::prelude::*;
+    use crate::foundation::utils::DebugName;
 
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         schedule::OrElseMarker,
         system::{assert_system_does_not_conflict, CombinatorSystem},
     };

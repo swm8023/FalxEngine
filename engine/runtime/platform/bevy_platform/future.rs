@@ -1,6 +1,6 @@
 //! Platform-aware future utilities.
 
-crate::cfg::switch! {
+crate::platform::base::cfg::switch! {
     #[cfg(feature = "async-io")] => {
         pub use async_io::block_on;
     }

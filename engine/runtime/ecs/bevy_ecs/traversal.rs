@@ -1,6 +1,6 @@
 //! A trait for components that let you traverse the ECS.
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     entity::Entity,
     query::{ReadOnlyQueryData, ReleaseStateQueryData, SingleEntityQueryData},
     relationship::Relationship,
@@ -21,10 +21,10 @@ use crate::{
 /// parameter `D` is the event type given in `On<E>`. This allows traversal to differ depending on event
 /// data.
 ///
-/// [specify the direction]: crate::event::PropagateEntityTrigger
-/// [event propagation]: crate::observer::On::propagate
-/// [observers]: crate::observer::Observer
-/// [`EntityEvent`]: crate::event::EntityEvent
+/// [specify the direction]: crate::ecs::bevy_ecs::event::PropagateEntityTrigger
+/// [event propagation]: crate::ecs::bevy_ecs::observer::On::propagate
+/// [observers]: crate::ecs::bevy_ecs::observer::Observer
+/// [`EntityEvent`]: crate::ecs::bevy_ecs::event::EntityEvent
 pub trait Traversal<D: ?Sized>:
     ReadOnlyQueryData + ReleaseStateQueryData + SingleEntityQueryData
 {
@@ -44,7 +44,7 @@ impl<D> Traversal<D> for () {
 ///
 /// Traversing in a loop could result in infinite loops for relationship graphs with loops.
 ///
-/// [event propagation]: crate::observer::On::propagate
+/// [event propagation]: crate::ecs::bevy_ecs::observer::On::propagate
 impl<R: Relationship, D> Traversal<D> for &R {
     fn traverse(item: Self::Item<'_, '_>, _data: &D) -> Option<Entity> {
         Some(item.get())

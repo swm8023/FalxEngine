@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::Archetype,
     change_detection::Tick,
     component::{Component, ComponentId, Components, StorageType},
@@ -7,8 +7,8 @@ use crate::{
     storage::{ComponentSparseSet, Table, TableRow},
     world::{unsafe_world_cell::UnsafeWorldCell, World},
 };
-use bevy_ptr::{ThinSlicePtr, UnsafeCellDeref};
-use bevy_utils::prelude::DebugName;
+use crate::foundation::ptr::{ThinSlicePtr, UnsafeCellDeref};
+use crate::foundation::utils::DebugName;
 use core::{cell::UnsafeCell, marker::PhantomData};
 use variadics_please::all_tuples;
 
@@ -42,8 +42,8 @@ use variadics_please::all_tuples;
 /// This trait can only be derived for structs if each field also implements `QueryFilter`.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
-/// # use bevy_ecs::{query::QueryFilter, component::Component};
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::{query::QueryFilter, component::Component};
 /// #
 /// # #[derive(Component)]
 /// # struct ComponentA;
@@ -67,15 +67,15 @@ use variadics_please::all_tuples;
 /// fn my_system(query: Query<Entity, MyFilter<ComponentD, ComponentE>>) {
 ///     // ...
 /// }
-/// # bevy_ecs::system::assert_is_system(my_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(my_system);
 /// ```
 ///
-/// [`Query`]: crate::system::Query
+/// [`Query`]: crate::ecs::bevy_ecs::system::Query
 ///
 /// # Safety
 ///
 /// The [`WorldQuery`] implementation must not take any mutable access.
-/// This is the same safety requirement as [`ReadOnlyQueryData`](crate::query::ReadOnlyQueryData).
+/// This is the same safety requirement as [`ReadOnlyQueryData`](crate::ecs::bevy_ecs::query::ReadOnlyQueryData).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a valid `Query` filter",
     label = "invalid `Query` filter",
@@ -85,7 +85,7 @@ pub unsafe trait QueryFilter: WorldQuery {
     /// Returns true if (and only if) this Filter relies strictly on archetypes to limit which
     /// components are accessed by the Query.
     ///
-    /// This enables optimizations for [`QueryIter`](`crate::query::QueryIter`) that rely on knowing exactly how
+    /// This enables optimizations for [`QueryIter`](`crate::ecs::bevy_ecs::query::QueryIter`) that rely on knowing exactly how
     /// many elements are being iterated (such as `Iterator::collect()`).
     ///
     /// If this is `true`, then [`QueryFilter::filter_fetch`] must always return true.
@@ -114,7 +114,7 @@ pub unsafe trait QueryFilter: WorldQuery {
 
 /// Filter that selects entities with a component `T`.
 ///
-/// This can be used in a [`Query`](crate::system::Query) if entities are required to have the
+/// This can be used in a [`Query`](crate::ecs::bevy_ecs::system::Query) if entities are required to have the
 /// component `T` but you don't actually care about components value.
 ///
 /// This is the negation of [`Without`].
@@ -122,10 +122,10 @@ pub unsafe trait QueryFilter: WorldQuery {
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::query::With;
-/// # use bevy_ecs::system::IntoSystem;
-/// # use bevy_ecs::system::Query;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::query::With;
+/// # use falx_runtime::ecs::bevy_ecs::system::IntoSystem;
+/// # use falx_runtime::ecs::bevy_ecs::system::Query;
 /// #
 /// # #[derive(Component)]
 /// # struct IsBeautiful;
@@ -137,7 +137,7 @@ pub unsafe trait QueryFilter: WorldQuery {
 ///         println!("{} is looking lovely today!", name.name);
 ///     }
 /// }
-/// # bevy_ecs::system::assert_is_system(compliment_entity_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(compliment_entity_system);
 /// ```
 pub struct With<T>(PhantomData<T>);
 
@@ -233,10 +233,10 @@ unsafe impl<T: Component> QueryFilter for With<T> {
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::query::Without;
-/// # use bevy_ecs::system::IntoSystem;
-/// # use bevy_ecs::system::Query;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::query::Without;
+/// # use falx_runtime::ecs::bevy_ecs::system::IntoSystem;
+/// # use falx_runtime::ecs::bevy_ecs::system::Query;
 /// #
 /// # #[derive(Component)]
 /// # struct Permit;
@@ -248,7 +248,7 @@ unsafe impl<T: Component> QueryFilter for With<T> {
 ///         println!("{} has no permit!", name.name);
 ///     }
 /// }
-/// # bevy_ecs::system::assert_is_system(no_permit_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(no_permit_system);
 /// ```
 pub struct Without<T>(PhantomData<T>);
 
@@ -348,12 +348,12 @@ unsafe impl<T: Component> QueryFilter for Without<T> {
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::entity::Entity;
-/// # use bevy_ecs::query::Changed;
-/// # use bevy_ecs::query::Or;
-/// # use bevy_ecs::system::IntoSystem;
-/// # use bevy_ecs::system::Query;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::entity::Entity;
+/// # use falx_runtime::ecs::bevy_ecs::query::Changed;
+/// # use falx_runtime::ecs::bevy_ecs::query::Or;
+/// # use falx_runtime::ecs::bevy_ecs::system::IntoSystem;
+/// # use falx_runtime::ecs::bevy_ecs::system::Query;
 /// #
 /// # #[derive(Component, Debug)]
 /// # struct Color {};
@@ -365,7 +365,7 @@ unsafe impl<T: Component> QueryFilter for Without<T> {
 ///         println!("Entity {} got a new style or color", entity);
 ///     }
 /// }
-/// # bevy_ecs::system::assert_is_system(print_cool_entity_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(print_cool_entity_system);
 /// ```
 pub struct Or<T>(PhantomData<T>);
 
@@ -620,7 +620,7 @@ all_tuples!(
 
 /// Allows a query to contain entities with the component `T`, bypassing [`DefaultQueryFilters`].
 ///
-/// [`DefaultQueryFilters`]: crate::entity_disabling::DefaultQueryFilters
+/// [`DefaultQueryFilters`]: crate::ecs::bevy_ecs::entity_disabling::DefaultQueryFilters
 pub struct Allow<T>(PhantomData<T>);
 
 // SAFETY:
@@ -695,13 +695,13 @@ unsafe impl<T: Component> QueryFilter for Allow<T> {
 /// A common use for this filter is one-time initialization.
 ///
 /// To retain all results without filtering but still check whether they were added after the
-/// system last ran, use [`Ref<T>`](crate::change_detection::Ref).
+/// system last ran, use [`Ref<T>`](crate::ecs::bevy_ecs::change_detection::Ref).
 ///
 /// **Note** that this includes changes that happened before the first time this `Query` was run.
 ///
 /// # Deferred
 ///
-/// Note, that entity modifications issued with [`Commands`](crate::system::Commands)
+/// Note, that entity modifications issued with [`Commands`](crate::ecs::bevy_ecs::system::Commands)
 /// are visible only after deferred operations are applied, typically after the system
 /// that queued them.
 ///
@@ -714,10 +714,10 @@ unsafe impl<T: Component> QueryFilter for Allow<T> {
 /// For example, these two systems are roughly equivalent in terms of performance:
 ///
 /// ```
-/// # use bevy_ecs::change_detection::{DetectChanges, Ref};
-/// # use bevy_ecs::entity::Entity;
-/// # use bevy_ecs::query::Added;
-/// # use bevy_ecs::system::Query;
+/// # use falx_runtime::ecs::bevy_ecs::change_detection::{DetectChanges, Ref};
+/// # use falx_runtime::ecs::bevy_ecs::entity::Entity;
+/// # use falx_runtime::ecs::bevy_ecs::query::Added;
+/// # use falx_runtime::ecs::bevy_ecs::system::Query;
 /// # use bevy_ecs_macros::Component;
 /// # #[derive(Component)]
 /// # struct MyComponent;
@@ -738,10 +738,10 @@ unsafe impl<T: Component> QueryFilter for Allow<T> {
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::query::Added;
-/// # use bevy_ecs::system::IntoSystem;
-/// # use bevy_ecs::system::Query;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::query::Added;
+/// # use falx_runtime::ecs::bevy_ecs::system::IntoSystem;
+/// # use falx_runtime::ecs::bevy_ecs::system::Query;
 /// #
 /// # #[derive(Component, Debug)]
 /// # struct Name {};
@@ -752,7 +752,7 @@ unsafe impl<T: Component> QueryFilter for Allow<T> {
 ///     }
 /// }
 ///
-/// # bevy_ecs::system::assert_is_system(print_add_name_component);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(print_add_name_component);
 /// ```
 pub struct Added<T>(PhantomData<T>);
 
@@ -931,13 +931,13 @@ unsafe impl<T: Component> QueryFilter for Added<T> {
 /// Bevy does not compare components to their previous values.
 ///
 /// To retain all results without filtering but still check whether they were changed after the
-/// system last ran, use [`Ref<T>`](crate::change_detection::Ref).
+/// system last ran, use [`Ref<T>`](crate::ecs::bevy_ecs::change_detection::Ref).
 ///
 /// **Note** that this includes changes that happened before the first time this `Query` was run.
 ///
 /// # Deferred
 ///
-/// Note, that entity modifications issued with [`Commands`](crate::system::Commands)
+/// Note, that entity modifications issued with [`Commands`](crate::ecs::bevy_ecs::system::Commands)
 /// (like entity creation or entity component addition or removal) are visible only
 /// after deferred operations are applied, typically after the system that queued them.
 ///
@@ -950,11 +950,11 @@ unsafe impl<T: Component> QueryFilter for Added<T> {
 /// For example, these two systems are roughly equivalent in terms of performance:
 ///
 /// ```
-/// # use bevy_ecs::change_detection::DetectChanges;
-/// # use bevy_ecs::entity::Entity;
-/// # use bevy_ecs::query::Changed;
-/// # use bevy_ecs::system::Query;
-/// # use bevy_ecs::world::Ref;
+/// # use falx_runtime::ecs::bevy_ecs::change_detection::DetectChanges;
+/// # use falx_runtime::ecs::bevy_ecs::entity::Entity;
+/// # use falx_runtime::ecs::bevy_ecs::query::Changed;
+/// # use falx_runtime::ecs::bevy_ecs::system::Query;
+/// # use falx_runtime::ecs::bevy_ecs::world::Ref;
 /// # use bevy_ecs_macros::Component;
 /// # #[derive(Component)]
 /// # struct MyComponent;
@@ -975,10 +975,10 @@ unsafe impl<T: Component> QueryFilter for Added<T> {
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::query::Changed;
-/// # use bevy_ecs::system::IntoSystem;
-/// # use bevy_ecs::system::Query;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::query::Changed;
+/// # use falx_runtime::ecs::bevy_ecs::system::IntoSystem;
+/// # use falx_runtime::ecs::bevy_ecs::system::Query;
 /// #
 /// # #[derive(Component, Debug)]
 /// # struct Name {};
@@ -991,7 +991,7 @@ unsafe impl<T: Component> QueryFilter for Added<T> {
 ///     }
 /// }
 ///
-/// # bevy_ecs::system::assert_is_system(print_moving_objects_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(print_moving_objects_system);
 /// ```
 pub struct Changed<T>(PhantomData<T>);
 
@@ -1166,13 +1166,13 @@ unsafe impl<T: Component> QueryFilter for Changed<T> {
 /// A common use for this filter is one-time initialization.
 ///
 /// To retain all results without filtering but still check whether they were spawned after the
-/// system last ran, use [`SpawnDetails`](crate::query::SpawnDetails) instead.
+/// system last ran, use [`SpawnDetails`](crate::ecs::bevy_ecs::query::SpawnDetails) instead.
 ///
 /// **Note** that this includes entities that spawned before the first time this Query was run.
 ///
 /// # Deferred
 ///
-/// Note, that entity spawns issued with [`Commands`](crate::system::Commands)
+/// Note, that entity spawns issued with [`Commands`](crate::ecs::bevy_ecs::system::Commands)
 /// are visible only after deferred operations are applied, typically after the
 /// system that queued them.
 ///
@@ -1184,10 +1184,10 @@ unsafe impl<T: Component> QueryFilter for Changed<T> {
 /// For example, these two systems are roughly equivalent in terms of performance:
 ///
 /// ```
-/// # use bevy_ecs::entity::Entity;
-/// # use bevy_ecs::system::Query;
-/// # use bevy_ecs::query::Spawned;
-/// # use bevy_ecs::query::SpawnDetails;
+/// # use falx_runtime::ecs::bevy_ecs::entity::Entity;
+/// # use falx_runtime::ecs::bevy_ecs::system::Query;
+/// # use falx_runtime::ecs::bevy_ecs::query::Spawned;
+/// # use falx_runtime::ecs::bevy_ecs::query::SpawnDetails;
 ///
 /// fn system1(query: Query<Entity, Spawned>) {
 ///     for entity in &query { /* entity spawned */ }
@@ -1203,10 +1203,10 @@ unsafe impl<T: Component> QueryFilter for Changed<T> {
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::component::Component;
-/// # use bevy_ecs::query::Spawned;
-/// # use bevy_ecs::system::IntoSystem;
-/// # use bevy_ecs::system::Query;
+/// # use falx_runtime::ecs::bevy_ecs::component::Component;
+/// # use falx_runtime::ecs::bevy_ecs::query::Spawned;
+/// # use falx_runtime::ecs::bevy_ecs::system::IntoSystem;
+/// # use falx_runtime::ecs::bevy_ecs::system::Query;
 /// #
 /// # #[derive(Component, Debug)]
 /// # struct Name {};
@@ -1217,7 +1217,7 @@ unsafe impl<T: Component> QueryFilter for Changed<T> {
 ///     }
 /// }
 ///
-/// # bevy_ecs::system::assert_is_system(print_spawning_entities);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(print_spawning_entities);
 /// ```
 pub struct Spawned;
 
@@ -1315,8 +1315,8 @@ unsafe impl QueryFilter for Spawned {
 /// A marker trait to indicate that the filter works at an archetype level.
 ///
 /// This is needed to:
-/// - implement [`ExactSizeIterator`] for [`QueryIter`](crate::query::QueryIter) that contains archetype-level filters.
-/// - ensure table filtering for [`QueryContiguousIter`](crate::query::QueryContiguousIter).
+/// - implement [`ExactSizeIterator`] for [`QueryIter`](crate::ecs::bevy_ecs::query::QueryIter) that contains archetype-level filters.
+/// - ensure table filtering for [`QueryContiguousIter`](crate::ecs::bevy_ecs::query::QueryContiguousIter).
 ///
 /// The trait must only be implemented for filters where its corresponding [`QueryFilter::IS_ARCHETYPAL`]
 /// is [`prim@true`]. As such, only the [`With`] and [`Without`] filters can implement the trait.

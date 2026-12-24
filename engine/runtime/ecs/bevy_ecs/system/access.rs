@@ -1,15 +1,15 @@
 use alloc::borrow::Cow;
-use bevy_utils::prelude::ShortName;
+use crate::foundation::utils::prelude::ShortName;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     query::{AccessConflicts, FilteredAccess, FilteredAccessSet},
     system::SystemMeta,
 };
 
 /// Represents the access a [`System`] requires to the [`World`].
 ///
-/// [`System`]: crate::system::System
-/// [`World`]: crate::world::World
+/// [`System`]: crate::ecs::bevy_ecs::system::System
+/// [`World`]: crate::ecs::bevy_ecs::world::World
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SystemAccess {
     /// The system does not access the world at all.
@@ -139,9 +139,9 @@ impl SystemAccess {
     /// returned [`FilteredAccessSet`]:
     ///
     /// ```rust,no_run
-    /// # use bevy_ecs::system::{SystemAccess, SystemMeta, SystemParam, SystemParamValidationError};
-    /// # use bevy_ecs::world::{unsafe_world_cell::UnsafeWorldCell, World, WorldId};
-    /// # use bevy_ecs::change_detection::Tick;
+    /// # use falx_runtime::ecs::bevy_ecs::system::{SystemAccess, SystemMeta, SystemParam, SystemParamValidationError};
+    /// # use falx_runtime::ecs::bevy_ecs::world::{unsafe_world_cell::UnsafeWorldCell, World, WorldId};
+    /// # use falx_runtime::ecs::bevy_ecs::change_detection::Tick;
     /// pub struct MyWorldId(WorldId);
     ///
     /// // SAFETY: World metadata is registered and accessed.
@@ -245,7 +245,7 @@ impl SystemAccess {
     /// Marks the system as requiring access to certain or all components or
     /// resources in the [`World`].
     ///
-    /// [`World`]: crate::world::World
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
     pub fn ensure_filtered_access(&mut self, filtered_access: FilteredAccess) {
         self.ensure_metadata_access();
         // If the system is `Exclusive` then we already have access to everything,
@@ -258,9 +258,9 @@ impl SystemAccess {
     /// Marks the system as requiring access to [`World`] metadata
     /// (e.g. [`Archetypes`], [`Components`], etc.).
     ///
-    /// [`World`]: crate::world::World
-    /// [`Archetypes`]: crate::archetype::Archetypes
-    /// [`Components`]: crate::component::Components
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
+    /// [`Archetypes`]: crate::ecs::bevy_ecs::archetype::Archetypes
+    /// [`Components`]: crate::ecs::bevy_ecs::component::Components
     pub fn ensure_metadata_access(&mut self) {
         // If the system is `Shared` or `Exclusive` then we already have access
         // to metadata, so we don't need to add anything.
@@ -293,7 +293,7 @@ impl SystemAccess {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         component::ComponentIds,
         query::{FilteredAccess, FilteredAccessSet},
         system::{SystemAccess, SystemMeta},
@@ -397,17 +397,17 @@ mod tests {
         assert!(access_shared.get_conflicts(&access_shared).is_empty());
         assert_eq!(
             access_shared.get_conflicts(&access_exclusive),
-            crate::query::AccessConflicts::All
+            crate::ecs::bevy_ecs::query::AccessConflicts::All
         );
 
         assert!(access_exclusive.get_conflicts(&access_none).is_empty());
         assert_eq!(
             access_exclusive.get_conflicts(&access_shared),
-            crate::query::AccessConflicts::All
+            crate::ecs::bevy_ecs::query::AccessConflicts::All
         );
         assert_eq!(
             access_exclusive.get_conflicts(&access_exclusive),
-            crate::query::AccessConflicts::All
+            crate::ecs::bevy_ecs::query::AccessConflicts::All
         );
     }
 

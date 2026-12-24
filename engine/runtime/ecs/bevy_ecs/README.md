@@ -29,7 +29,7 @@ Bevy ECS is Bevy's implementation of the ECS pattern. Unlike other Rust ECS impl
 Components are normal Rust structs. They are data stored in a `World` and specific instances of Components correlate to Entities.
 
 ```rust
-use bevy_ecs::prelude::*;
+use falx_runtime::ecs::bevy_ecs::prelude::*;
 
 #[derive(Component)]
 struct Position { x: f32, y: f32 }
@@ -40,7 +40,7 @@ struct Position { x: f32, y: f32 }
 Entities, Components, and Resources are stored in a `World`. Worlds, much like `std::collections`'s `HashSet` and `Vec`, expose operations to insert, read, write, and remove the data they store.
 
 ```rust
-use bevy_ecs::world::World;
+use falx_runtime::ecs::bevy_ecs::world::World;
 
 let world = World::default();
 ```
@@ -50,7 +50,7 @@ let world = World::default();
 Entities are unique identifiers that correlate to zero or more Components.
 
 ```rust
-use bevy_ecs::prelude::*;
+use falx_runtime::ecs::bevy_ecs::prelude::*;
 
 #[derive(Component)]
 struct Position { x: f32, y: f32 }
@@ -73,7 +73,7 @@ let velocity = entity_ref.get::<Velocity>().unwrap();
 Systems are normal Rust functions. Thanks to the Rust type system, Bevy ECS can use function parameter types to determine what data needs to be sent to the system. It also uses this "data access" information to determine what Systems can run in parallel with each other.
 
 ```rust
-use bevy_ecs::prelude::*;
+use falx_runtime::ecs::bevy_ecs::prelude::*;
 
 #[derive(Component)]
 struct Position { x: f32, y: f32 }
@@ -90,7 +90,7 @@ fn print_position(query: Query<(Entity, &Position)>) {
 Apps often require unique resources, such as asset collections, renderers, audio servers, time, etc. Bevy ECS makes this pattern a first class citizen. `Resource` is a special kind of component that does not belong to any entity. Instead, it is identified uniquely by its type:
 
 ```rust
-use bevy_ecs::prelude::*;
+use falx_runtime::ecs::bevy_ecs::prelude::*;
 
 #[derive(Resource, Default)]
 struct Time {
@@ -121,7 +121,7 @@ The built in "parallel executor" considers dependencies between systems and (by 
 Bevy ECS should feel very natural for those familiar with Rust syntax:
 
 ```rust
-use bevy_ecs::prelude::*;
+use falx_runtime::ecs::bevy_ecs::prelude::*;
 
 #[derive(Component)]
 struct Position { x: f32, y: f32 }
@@ -162,7 +162,7 @@ fn main() {
 ### Query Filters
 
 ```rust
-use bevy_ecs::prelude::*;
+use falx_runtime::ecs::bevy_ecs::prelude::*;
 
 #[derive(Component)]
 struct Position { x: f32, y: f32 }
@@ -186,7 +186,7 @@ Bevy ECS tracks _all_ changes to Components and Resources.
 Queries can filter for changed Components:
 
 ```rust
-use bevy_ecs::prelude::*;
+use falx_runtime::ecs::bevy_ecs::prelude::*;
 
 #[derive(Component)]
 struct Position { x: f32, y: f32 }
@@ -209,7 +209,7 @@ fn system_added(query: Query<&Position, Added<Velocity>>) {
 Resources also expose change state:
 
 ```rust
-use bevy_ecs::prelude::*;
+use falx_runtime::ecs::bevy_ecs::prelude::*;
 
 #[derive(Resource)]
 struct Time(f32);
@@ -234,7 +234,7 @@ Components can be stored in:
 Component storage types are configurable, and they default to table storage if the storage is not manually defined.
 
 ```rust
-use bevy_ecs::prelude::*;
+use falx_runtime::ecs::bevy_ecs::prelude::*;
 
 #[derive(Component)]
 struct TableStoredComponent;
@@ -249,7 +249,7 @@ struct SparseStoredComponent;
 Define sets of Components that should be added together.
 
 ```rust
-use bevy_ecs::prelude::*;
+use falx_runtime::ecs::bevy_ecs::prelude::*;
 
 #[derive(Default, Component)]
 struct Player;
@@ -283,7 +283,7 @@ Messages offer a communication channel between one or more systems.
 They can be sent using the `MessageWriter` system parameter and received with `MessageReader`.
 
 ```rust
-use bevy_ecs::prelude::*;
+use falx_runtime::ecs::bevy_ecs::prelude::*;
 
 #[derive(Message)]
 struct Message(String);
@@ -304,7 +304,7 @@ fn reader(mut reader: MessageReader<Message>) {
 Observers are systems that watch for a "trigger" of a specific `Event`:
 
 ```rust
-use bevy_ecs::prelude::*;
+use falx_runtime::ecs::bevy_ecs::prelude::*;
 
 #[derive(Event)]
 struct Speak {
@@ -329,7 +329,7 @@ Triggers can trigger other triggers, and they all will be evaluated at the same 
 If the event is an `EntityEvent`, it can also be triggered to target specific entities:
 
 ```rust
-use bevy_ecs::prelude::*;
+use falx_runtime::ecs::bevy_ecs::prelude::*;
 
 #[derive(EntityEvent)]
 struct Explode {

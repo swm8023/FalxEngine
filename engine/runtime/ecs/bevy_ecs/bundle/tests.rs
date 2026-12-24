@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::{Archetype, ArchetypeCreated, ArchetypeId},
     lifecycle::HookContext,
     prelude::*,
@@ -56,7 +56,7 @@ impl R {
 #[bundle(ignore_from_components)]
 struct BundleNoExtract {
     b: B,
-    no_from_comp: crate::spawn::SpawnRelatedBundle<ChildOf, Spawn<C>>,
+    no_from_comp: crate::ecs::bevy_ecs::spawn::SpawnRelatedBundle<ChildOf, Spawn<C>>,
 }
 
 #[test]

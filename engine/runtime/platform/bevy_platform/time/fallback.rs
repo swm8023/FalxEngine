@@ -5,7 +5,7 @@
     reason = "Instant fallback requires unsafe to allow users to update the internal value"
 )]
 
-use crate::sync::atomic::{AtomicPtr, Ordering};
+use crate::platform::sync::atomic::{AtomicPtr, Ordering};
 
 use core::{
     fmt,
@@ -149,7 +149,7 @@ impl fmt::Debug for Instant {
 }
 
 fn unset_getter() -> Duration {
-    crate::cfg::switch! {
+    crate::platform::base::cfg::switch! {
         #[cfg(target_arch = "x86")] => {
             // SAFETY: standard technique for getting a nanosecond counter on x86
             let nanos = unsafe {

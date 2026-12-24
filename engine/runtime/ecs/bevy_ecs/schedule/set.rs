@@ -1,5 +1,5 @@
 use alloc::boxed::Box;
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 use core::{
     any::TypeId,
     fmt::Debug,
@@ -7,10 +7,10 @@ use core::{
     marker::PhantomData,
 };
 
-pub use crate::label::DynEq;
+pub use crate::ecs::bevy_ecs::label::DynEq;
 pub use bevy_ecs_macros::{ScheduleLabel, SystemSet};
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     define_label,
     intern::Interned,
     system::{FromInput, IntoResult, IsFunctionSystem, SystemParamFunction},
@@ -30,8 +30,8 @@ define_label!(
     /// `#[derive(ScheduleLabel)]`.
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
-    /// use bevy_ecs::schedule::ScheduleLabel;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::schedule::ScheduleLabel;
     ///
     /// // Declare a new schedule label.
     /// #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash, Default)]
@@ -47,9 +47,9 @@ define_label!(
     /// world.run_schedule(Update);
     /// ```
     ///
-    /// [`Schedule`]: crate::schedule::Schedule
-    /// [`Schedules::add_systems()`]: crate::schedule::Schedules::add_systems
-    /// [`World`]: crate::world::World
+    /// [`Schedule`]: crate::ecs::bevy_ecs::schedule::Schedule
+    /// [`Schedules::add_systems()`]: crate::ecs::bevy_ecs::schedule::Schedules::add_systems
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
     #[diagnostic::on_unimplemented(
         note = "consider annotating `{Self}` with `#[derive(ScheduleLabel)]`"
     )]
@@ -61,7 +61,7 @@ define_label!(
     ///
     /// This allows you to share configuration (like run conditions) across multiple systems,
     /// and order systems or system sets relative to conceptual groups of systems.
-    /// To control the behavior of a system set as a whole, use [`Schedule::configure_sets`](crate::prelude::Schedule::configure_sets),
+    /// To control the behavior of a system set as a whole, use [`Schedule::configure_sets`](crate::ecs::bevy_ecs::prelude::Schedule::configure_sets),
     /// or the method of the same name on `App`.
     ///
     /// Systems can belong to any number of system sets, reflecting multiple roles or facets that they might have.
@@ -84,7 +84,7 @@ define_label!(
     /// Unit structs are a good choice for one-off sets.
     ///
     /// ```rust
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
     /// struct PhysicsSystems;
@@ -95,7 +95,7 @@ define_label!(
     /// Each variant will be treated as a separate system set.
     ///
     /// ```rust
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
     /// enum CombatSystems {
@@ -112,14 +112,14 @@ define_label!(
     ///
     /// ### Adding systems to system sets
     ///
-    /// To add systems to a system set, call [`in_set`](crate::prelude::IntoScheduleConfigs::in_set) on the system function
+    /// To add systems to a system set, call [`in_set`](crate::ecs::bevy_ecs::prelude::IntoScheduleConfigs::in_set) on the system function
     /// while adding it to your app or schedule.
     ///
-    /// Like usual, these methods can be chained with other configuration methods like [`before`](crate::prelude::IntoScheduleConfigs::before),
+    /// Like usual, these methods can be chained with other configuration methods like [`before`](crate::ecs::bevy_ecs::prelude::IntoScheduleConfigs::before),
     /// or repeated to add systems to multiple sets.
     ///
     /// ```rust
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
     /// enum CombatSystems {
@@ -296,7 +296,7 @@ where
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         resource::Resource,
         schedule::{tests::ResMut, Schedule},
         system::{IntoSystem, System},
@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn test_schedule_label() {
-        use crate::world::World;
+        use crate::ecs::bevy_ecs::world::World;
 
         #[derive(Resource)]
         struct Flag(bool);
@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn system_set_matches_default_system_set_exclusive() {
-        fn system(_: &mut crate::world::World) {}
+        fn system(_: &mut crate::ecs::bevy_ecs::world::World) {}
         let set_from_into_system_set = IntoSystemSet::into_system_set(system).intern();
         let system = IntoSystem::into_system(system);
         let set_from_system = system.default_system_sets()[0];

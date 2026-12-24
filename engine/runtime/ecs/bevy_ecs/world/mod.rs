@@ -13,7 +13,7 @@ pub mod error;
 pub mod reflect;
 pub mod unsafe_world_cell;
 
-pub use crate::{
+pub use crate::ecs::bevy_ecs::{
     change_detection::{Mut, Ref, CHECK_TICK_THRESHOLD},
     world::command_queue::CommandQueue,
 };
@@ -29,7 +29,7 @@ pub use filtered_resource::*;
 pub use identifier::WorldId;
 pub use spawn_batch::*;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::{ArchetypeCreated, ArchetypeId, Archetypes, ARCHETYPE_CREATED},
     bundle::{
         Bundle, BundleId, BundleInfo, BundleInserter, BundleSpawner, Bundles, DynamicBundle,
@@ -66,12 +66,12 @@ use crate::{
     },
 };
 use alloc::{collections::VecDeque, vec::Vec};
-use bevy_platform::{
-    cell::SyncUnsafeCell,
+use crate::platform::{
+    base::cell::SyncUnsafeCell,
     sync::atomic::{AtomicU32, Ordering},
 };
-use bevy_ptr::{move_as_ptr, MovingPtr, OwningPtr, Ptr};
-use bevy_utils::prelude::DebugName;
+use crate::foundation::ptr::{move_as_ptr, MovingPtr, OwningPtr, Ptr};
+use crate::foundation::utils::DebugName;
 use core::{any::TypeId, fmt, mem::ManuallyDrop};
 use log::warn;
 use unsafe_world_cell::{UnsafeEntityCell, UnsafeWorldCell};
@@ -82,11 +82,11 @@ use unsafe_world_cell::{UnsafeEntityCell, UnsafeWorldCell};
 /// Each [`Entity`] has a set of unique components, based on their type.
 /// Entity components can be created, updated, removed, and queried using a given [`World`].
 ///
-/// For complex access patterns involving [`SystemParam`](crate::system::SystemParam),
-/// consider using [`SystemState`](crate::system::SystemState).
+/// For complex access patterns involving [`SystemParam`](crate::ecs::bevy_ecs::system::SystemParam),
+/// consider using [`SystemState`](crate::ecs::bevy_ecs::system::SystemState).
 ///
 /// To mutate different parts of the world simultaneously,
-/// use [`World::resource_scope`] or [`SystemState`](crate::system::SystemState).
+/// use [`World::resource_scope`] or [`SystemState`](crate::ecs::bevy_ecs::system::SystemState).
 ///
 /// ## Resources
 ///
@@ -388,7 +388,7 @@ impl World {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct A;
     ///
@@ -436,7 +436,7 @@ impl World {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct A;
     ///
@@ -491,7 +491,7 @@ impl World {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct A;
     ///
@@ -544,7 +544,7 @@ impl World {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct A;
     ///
@@ -629,7 +629,7 @@ impl World {
     /// the `World` using [`World::register_component`].
     ///
     /// ```
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     ///
     /// let mut world = World::new();
     ///
@@ -643,7 +643,7 @@ impl World {
     ///
     /// # See also
     ///
-    /// * [`ComponentIdFor`](crate::component::ComponentIdFor)
+    /// * [`ComponentIdFor`](crate::ecs::bevy_ecs::component::ComponentIdFor)
     /// * [`Components::component_id()`]
     /// * [`Components::get_id()`]
     #[inline]
@@ -670,7 +670,7 @@ impl World {
     /// ## Single [`Entity`]
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct Position {
     ///   x: f32,
@@ -687,7 +687,7 @@ impl World {
     /// ## Array of [`Entity`]s
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct Position {
     ///   x: f32,
@@ -708,7 +708,7 @@ impl World {
     /// ## Slice of [`Entity`]s
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct Position {
     ///   x: f32,
@@ -726,10 +726,10 @@ impl World {
     /// }
     /// ```
     ///
-    /// ## [`EntityHashSet`](crate::entity::EntityHashSet)
+    /// ## [`EntityHashSet`](crate::ecs::bevy_ecs::entity::EntityHashSet)
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, entity::EntityHashSet};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, entity::EntityHashSet};
     /// #[derive(Component)]
     /// struct Position {
     ///   x: f32,
@@ -747,7 +747,7 @@ impl World {
     /// }
     /// ```
     ///
-    /// [`EntityHashSet`]: crate::entity::EntityHashSet
+    /// [`EntityHashSet`]: crate::ecs::bevy_ecs::entity::EntityHashSet
     #[inline]
     #[track_caller]
     pub fn entity<F: WorldEntityFetch>(&self, entities: F) -> F::Ref<'_> {
@@ -768,8 +768,8 @@ impl World {
     ///      such as adding or removing components, or despawning the entity.
     /// - Pass a slice of [`Entity`]s to receive a [`Vec<EntityMut>`].
     /// - Pass an array of [`Entity`]s to receive an equally-sized array of [`EntityMut`]s.
-    /// - Pass a reference to a [`EntityHashSet`](crate::entity::EntityHashMap) to receive an
-    ///   [`EntityHashMap<EntityMut>`](crate::entity::EntityHashMap).
+    /// - Pass a reference to a [`EntityHashSet`](crate::ecs::bevy_ecs::entity::EntityHashMap) to receive an
+    ///   [`EntityHashMap<EntityMut>`](crate::ecs::bevy_ecs::entity::EntityHashMap).
     ///
     /// In order to perform structural changes on the returned entity reference,
     /// such as adding or removing components, or despawning the entity, only a
@@ -786,7 +786,7 @@ impl World {
     /// ## Single [`Entity`]
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct Position {
     ///   x: f32,
@@ -807,7 +807,7 @@ impl World {
     /// ## Array of [`Entity`]s
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct Position {
     ///   x: f32,
@@ -830,7 +830,7 @@ impl World {
     /// ## Slice of [`Entity`]s
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Component)]
     /// struct Position {
     ///   x: f32,
@@ -850,10 +850,10 @@ impl World {
     /// }
     /// ```
     ///
-    /// ## [`EntityHashSet`](crate::entity::EntityHashSet)
+    /// ## [`EntityHashSet`](crate::ecs::bevy_ecs::entity::EntityHashSet)
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, entity::EntityHashSet};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, entity::EntityHashSet};
     /// #[derive(Component)]
     /// struct Position {
     ///   x: f32,
@@ -873,7 +873,7 @@ impl World {
     /// }
     /// ```
     ///
-    /// [`EntityHashSet`]: crate::entity::EntityHashSet
+    /// [`EntityHashSet`]: crate::ecs::bevy_ecs::entity::EntityHashSet
     #[inline]
     #[track_caller]
     pub fn entity_mut<F: WorldEntityFetch>(&mut self, entities: F) -> F::Mut<'_> {
@@ -917,8 +917,8 @@ impl World {
     /// - Pass an [`Entity`] to receive a single [`EntityRef`].
     /// - Pass a slice of [`Entity`]s to receive a [`Vec<EntityRef>`].
     /// - Pass an array of [`Entity`]s to receive an equally-sized array of [`EntityRef`]s.
-    /// - Pass a reference to a [`EntityHashSet`](crate::entity::EntityHashMap) to receive an
-    ///   [`EntityHashMap<EntityRef>`](crate::entity::EntityHashMap).
+    /// - Pass a reference to a [`EntityHashSet`](crate::ecs::bevy_ecs::entity::EntityHashMap) to receive an
+    ///   [`EntityHashMap<EntityRef>`](crate::ecs::bevy_ecs::entity::EntityHashMap).
     ///
     /// # Errors
     ///
@@ -929,7 +929,7 @@ impl World {
     ///
     /// For examples, see [`World::entity`].
     ///
-    /// [`EntityHashSet`]: crate::entity::EntityHashSet
+    /// [`EntityHashSet`]: crate::ecs::bevy_ecs::entity::EntityHashSet
     #[inline]
     pub fn get_entity<F: WorldEntityFetch>(
         &self,
@@ -951,8 +951,8 @@ impl World {
     ///      such as adding or removing components, or despawning the entity.
     /// - Pass a slice of [`Entity`]s to receive a [`Vec<EntityMut>`].
     /// - Pass an array of [`Entity`]s to receive an equally-sized array of [`EntityMut`]s.
-    /// - Pass a reference to a [`EntityHashSet`](crate::entity::EntityHashMap) to receive an
-    ///   [`EntityHashMap<EntityMut>`](crate::entity::EntityHashMap).
+    /// - Pass a reference to a [`EntityHashSet`](crate::ecs::bevy_ecs::entity::EntityHashMap) to receive an
+    ///   [`EntityHashMap<EntityMut>`](crate::ecs::bevy_ecs::entity::EntityHashMap).
     ///
     /// In order to perform structural changes on the returned entity reference,
     /// such as adding or removing components, or despawning the entity, only a
@@ -970,7 +970,7 @@ impl World {
     ///
     /// For examples, see [`World::entity_mut`].
     ///
-    /// [`EntityHashSet`]: crate::entity::EntityHashSet
+    /// [`EntityHashSet`]: crate::ecs::bevy_ecs::entity::EntityHashSet
     #[inline]
     pub fn get_entity_mut<F: WorldEntityFetch>(
         &mut self,
@@ -1020,7 +1020,7 @@ impl World {
     /// # Example
     ///
     /// ```rust
-    /// # use bevy_ecs::{prelude::*, world::DeferredWorld};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, world::DeferredWorld};
     /// #[derive(Component)]
     /// struct Targets(Vec<Entity>);
     /// #[derive(Component)]
@@ -1187,7 +1187,7 @@ impl World {
     /// [`World::spawn_batch`] instead.
     ///
     /// ```
-    /// use bevy_ecs::{bundle::Bundle, component::Component, world::World};
+    /// use falx_runtime::ecs::bevy_ecs::{bundle::Bundle, component::Component, world::World};
     ///
     /// #[derive(Component)]
     /// struct Position {
@@ -1261,7 +1261,7 @@ impl World {
     /// to add components to the entity or retrieve its id.
     ///
     /// ```
-    /// use bevy_ecs::{component::Component, world::World};
+    /// use falx_runtime::ecs::bevy_ecs::{component::Component, world::World};
     ///
     /// #[derive(Component)]
     /// struct Position {
@@ -1300,7 +1300,7 @@ impl World {
     /// type, whereas spawning individually is more flexible.
     ///
     /// ```
-    /// use bevy_ecs::{component::Component, entity::Entity, world::World};
+    /// use falx_runtime::ecs::bevy_ecs::{component::Component, entity::Entity, world::World};
     ///
     /// #[derive(Component)]
     /// struct Str(&'static str);
@@ -1327,7 +1327,7 @@ impl World {
     /// Retrieves a reference to the given `entity`'s [`Component`] of the given type.
     /// Returns `None` if the `entity` does not have a [`Component`] of the given type.
     /// ```
-    /// use bevy_ecs::{component::Component, world::World};
+    /// use falx_runtime::ecs::bevy_ecs::{component::Component, world::World};
     ///
     /// #[derive(Component)]
     /// struct Position {
@@ -1348,7 +1348,7 @@ impl World {
     /// Retrieves a mutable reference to the given `entity`'s [`Component`] of the given type.
     /// Returns `None` if the `entity` does not have a [`Component`] of the given type.
     /// ```
-    /// use bevy_ecs::{component::Component, world::World};
+    /// use falx_runtime::ecs::bevy_ecs::{component::Component, world::World};
     ///
     /// #[derive(Component)]
     /// struct Position {
@@ -1383,7 +1383,7 @@ impl World {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Component, PartialEq, Eq, Debug)]
     /// #[component(immutable)]
@@ -1468,7 +1468,7 @@ impl World {
     /// # Examples
     ///
     /// ```rust
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Resource, PartialEq, Eq, Debug)]
     /// #[component(immutable)]
@@ -1549,15 +1549,15 @@ impl World {
     /// Returns `true` if the entity is successfully despawned and `false` if
     /// the entity does not exist.
     /// This counts despawning a not constructed entity as a success, and frees it to the allocator.
-    /// See [entity](crate::entity) module docs for more about construction.
+    /// See [entity](crate::ecs::bevy_ecs::entity) module docs for more about construction.
     ///
     /// # Note
     ///
-    /// This will also despawn the entities in any [`RelationshipTarget`](crate::relationship::RelationshipTarget) that is configured
-    /// to despawn descendants. For example, this will recursively despawn [`Children`](crate::hierarchy::Children).
+    /// This will also despawn the entities in any [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget) that is configured
+    /// to despawn descendants. For example, this will recursively despawn [`Children`](crate::ecs::bevy_ecs::hierarchy::Children).
     ///
     /// ```
-    /// use bevy_ecs::{component::Component, world::World};
+    /// use falx_runtime::ecs::bevy_ecs::{component::Component, world::World};
     ///
     /// #[derive(Component)]
     /// struct Position {
@@ -1589,8 +1589,8 @@ impl World {
     ///
     /// # Note
     ///
-    /// This will also despawn the entities in any [`RelationshipTarget`](crate::relationship::RelationshipTarget) that is configured
-    /// to despawn descendants. For example, this will recursively despawn [`Children`](crate::hierarchy::Children).
+    /// This will also despawn the entities in any [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget) that is configured
+    /// to despawn descendants. For example, this will recursively despawn [`Children`](crate::ecs::bevy_ecs::hierarchy::Children).
     #[track_caller]
     #[inline]
     pub fn try_despawn(&mut self, entity: Entity) -> Result<(), EntityDespawnError> {
@@ -1632,23 +1632,23 @@ impl World {
     /// This will also remove all of the entity's [`Component`]s.
     ///
     /// The *only* difference between this and [despawning](Self::despawn) an entity is that this does not release the `entity` to be reused.
-    /// It is up to the caller to either re-spawn or free the `entity`; otherwise, the [`EntityIndex`](crate::entity::EntityIndex) will not be able to be reused.
+    /// It is up to the caller to either re-spawn or free the `entity`; otherwise, the [`EntityIndex`](crate::ecs::bevy_ecs::entity::EntityIndex) will not be able to be reused.
     /// In general, [`despawn`](Self::despawn) should be used instead, which automatically allows the row to be reused.
     ///
-    /// Returns the new [`Entity`] if of the despawned [`EntityIndex`](crate::entity::EntityIndex), which should eventually either be re-spawned or freed to the allocator.
+    /// Returns the new [`Entity`] if of the despawned [`EntityIndex`](crate::ecs::bevy_ecs::entity::EntityIndex), which should eventually either be re-spawned or freed to the allocator.
     /// Returns an [`EntityDespawnError`] if the entity is not spawned.
     ///
     /// # Note
     ///
-    /// This will also *despawn* the entities in any [`RelationshipTarget`](crate::relationship::RelationshipTarget) that is configured
-    /// to despawn descendants. For example, this will recursively despawn [`Children`](crate::hierarchy::Children).
+    /// This will also *despawn* the entities in any [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget) that is configured
+    /// to despawn descendants. For example, this will recursively despawn [`Children`](crate::ecs::bevy_ecs::hierarchy::Children).
     ///
     /// # Example
     ///
     /// There is no simple example in which this would be practical, but one use for this is a custom entity allocator.
     /// Despawning internally calls this and frees the entity id to Bevy's default entity allocator.
     /// The same principal can be used to create custom allocators with additional properties.
-    /// For example, this could be used to make an allocator that yields groups of consecutive [`EntityIndex`](crate::entity::EntityIndex)s, etc.
+    /// For example, this could be used to make an allocator that yields groups of consecutive [`EntityIndex`](crate::ecs::bevy_ecs::entity::EntityIndex)s, etc.
     /// See [`EntityAllocator::alloc`] for more on this.
     #[track_caller]
     #[inline]
@@ -1771,7 +1771,7 @@ impl World {
     /// When using `bevy_ecs` as a separate standalone crate however, you do need to call this manually.
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Component, Default)]
     /// # struct Transform;
     /// // a whole new world
@@ -1792,7 +1792,7 @@ impl World {
     /// assert!(!transform.is_changed());
     /// ```
     ///
-    /// [`RemovedComponents`]: crate::lifecycle::RemovedComponents
+    /// [`RemovedComponents`]: crate::ecs::bevy_ecs::lifecycle::RemovedComponents
     pub fn clear_trackers(&mut self) {
         self.removed_components.update();
         self.last_change_tick = self.increment_change_tick();
@@ -1801,7 +1801,7 @@ impl World {
     /// Returns [`QueryState`] for the given [`QueryData`], which is used to efficiently
     /// run queries on the [`World`] by storing and reusing the [`QueryState`].
     /// ```
-    /// use bevy_ecs::{component::Component, entity::Entity, world::World};
+    /// use falx_runtime::ecs::bevy_ecs::{component::Component, entity::Entity, world::World};
     ///
     /// #[derive(Component, Debug, PartialEq)]
     /// struct Position {
@@ -1837,7 +1837,7 @@ impl World {
     /// and allocation of a [`Vec`] to store it.
     ///
     /// ```
-    /// use bevy_ecs::{component::Component, entity::Entity, world::World};
+    /// use falx_runtime::ecs::bevy_ecs::{component::Component, entity::Entity, world::World};
     ///
     /// #[derive(Component, PartialEq, Eq, PartialOrd, Ord, Debug)]
     /// struct Order(i32);
@@ -1868,7 +1868,7 @@ impl World {
     /// Returns [`QueryState`] for the given filtered [`QueryData`], which is used to efficiently
     /// run queries on the [`World`] by storing and reusing the [`QueryState`].
     /// ```
-    /// use bevy_ecs::{component::Component, entity::Entity, world::World, query::With};
+    /// use falx_runtime::ecs::bevy_ecs::{component::Component, entity::Entity, world::World, query::With};
     ///
     /// #[derive(Component)]
     /// struct A;
@@ -1892,7 +1892,7 @@ impl World {
     /// Returns [`QueryState`] for the given [`QueryData`], which is used to efficiently
     /// run queries on the [`World`] by storing and reusing the [`QueryState`].
     /// ```
-    /// use bevy_ecs::{component::Component, entity::Entity, world::World};
+    /// use falx_runtime::ecs::bevy_ecs::{component::Component, entity::Entity, world::World};
     ///
     /// #[derive(Component, Debug, PartialEq)]
     /// struct Position {
@@ -1920,7 +1920,7 @@ impl World {
     /// Requires only an immutable world reference, but may fail if, for example,
     /// the components that make up this query have not been registered into the world.
     /// ```
-    /// use bevy_ecs::{component::Component, entity::Entity, world::World};
+    /// use falx_runtime::ecs::bevy_ecs::{component::Component, entity::Entity, world::World};
     ///
     /// #[derive(Component)]
     /// struct A;
@@ -1943,7 +1943,7 @@ impl World {
     /// Returns [`QueryState`] for the given filtered [`QueryData`], which is used to efficiently
     /// run queries on the [`World`] by storing and reusing the [`QueryState`].
     /// ```
-    /// use bevy_ecs::{component::Component, entity::Entity, world::World, query::With};
+    /// use falx_runtime::ecs::bevy_ecs::{component::Component, entity::Entity, world::World, query::With};
     ///
     /// #[derive(Component)]
     /// struct A;
@@ -2373,7 +2373,7 @@ impl World {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Resource)]
     /// struct MyResource(i32);
@@ -2405,7 +2405,7 @@ impl World {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Resource)]
     /// struct Foo(i32);
@@ -2842,7 +2842,7 @@ impl World {
     /// then re-adds the resource before returning.
     ///
     /// This enables safe simultaneous mutable access to both a resource and the rest of the [`World`].
-    /// For more complex access patterns, consider using [`SystemState`](crate::system::SystemState).
+    /// For more complex access patterns, consider using [`SystemState`](crate::ecs::bevy_ecs::system::SystemState).
     ///
     /// # Panics
     ///
@@ -2851,7 +2851,7 @@ impl World {
     ///
     /// # Example
     /// ```
-    /// use bevy_ecs::prelude::*;
+    /// use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #[derive(Resource)]
     /// struct A(u32);
     /// #[derive(Component)]
@@ -2882,7 +2882,7 @@ impl World {
     /// then re-adds the resource before returning. Returns `None` if the resource does not exist in this [`World`].
     ///
     /// This enables safe simultaneous mutable access to both a resource and the rest of the [`World`].
-    /// For more complex access patterns, consider using [`SystemState`](crate::system::SystemState).
+    /// For more complex access patterns, consider using [`SystemState`](crate::ecs::bevy_ecs::system::SystemState).
     ///
     /// See also [`resource_scope`](Self::resource_scope).
     ///
@@ -3258,7 +3258,7 @@ impl World {
     ///
     /// Otherwise, this returns the `Tick` indicating the last time that [`World::clear_trackers`] was called.
     ///
-    /// [`System`]: crate::system::System
+    /// [`System`]: crate::ecs::bevy_ecs::system::System
     #[inline]
     pub fn last_change_tick(&self) -> Tick {
         self.last_change_tick
@@ -3279,7 +3279,7 @@ impl World {
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// // This function runs an update loop repeatedly, allowing each iteration of the loop
     /// // to react to changes made in the previous loop iteration.
     /// fn update_loop(
@@ -3382,7 +3382,7 @@ impl World {
         f(guard.world)
     }
 
-    /// Iterates all component change ticks and clamps any older than [`MAX_CHANGE_AGE`](crate::change_detection::MAX_CHANGE_AGE).
+    /// Iterates all component change ticks and clamps any older than [`MAX_CHANGE_AGE`](crate::ecs::bevy_ecs::change_detection::MAX_CHANGE_AGE).
     /// This also triggers [`CheckChangeTicks`] observers and returns the same event here.
     ///
     /// Calling this method prevents [`Tick`]s overflowing and thus prevents false positives when comparing them.
@@ -3424,8 +3424,8 @@ impl World {
     }
 
     /// Clears all entities, resources, and non-send data.
-    /// This invalidates all [`Entity`] and resource fetches such as [`Res`](crate::system::Res),
-    /// [`ResMut`](crate::system::ResMut)
+    /// This invalidates all [`Entity`] and resource fetches such as [`Res`](crate::ecs::bevy_ecs::system::Res),
+    /// [`ResMut`](crate::ecs::bevy_ecs::system::ResMut)
     pub fn clear_all(&mut self) {
         self.clear_entities();
         self.clear_non_send();
@@ -3588,14 +3588,14 @@ impl World {
     /// ## Printing the size of all resources
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # #[derive(Resource)]
     /// # struct A(u32);
     /// # #[derive(Resource)]
     /// # struct B(u32);
     /// #
     /// # let mut world = World::new();
-    /// # world.remove_resource::<bevy_ecs::entity_disabling::DefaultQueryFilters>();
+    /// # world.remove_resource::<falx_runtime::ecs::bevy_ecs::entity_disabling::DefaultQueryFilters>();
     /// # world.insert_resource(A(1));
     /// # world.insert_resource(B(2));
     /// let mut total = 0;
@@ -3611,10 +3611,10 @@ impl World {
     /// ## Dynamically running closures for resources matching specific `TypeId`s
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// # use std::collections::HashMap;
     /// # use std::any::TypeId;
-    /// # use bevy_ptr::Ptr;
+    /// # use falx_runtime::foundation::ptr::Ptr;
     /// # #[derive(Resource)]
     /// # struct A(u32);
     /// # #[derive(Resource)]
@@ -3684,8 +3684,8 @@ impl World {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
-    /// # use bevy_ecs::change_detection::MutUntyped;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::change_detection::MutUntyped;
     /// # use std::collections::HashMap;
     /// # use std::any::TypeId;
     /// # #[derive(Resource)]
@@ -3936,7 +3936,7 @@ impl World {
     /// # Examples
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, schedule::ScheduleLabel};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, schedule::ScheduleLabel};
     /// # #[derive(ScheduleLabel, Debug, Clone, Copy, PartialEq, Eq, Hash)]
     /// # pub struct MySchedule;
     /// # #[derive(Resource)]
@@ -4088,7 +4088,7 @@ impl<T: Default> FromWorld for T {
 #[expect(clippy::print_stdout, reason = "Allowed in tests.")]
 mod tests {
     use super::{FromWorld, World};
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         change_detection::{DetectChangesMut, MaybeLocation},
         component::{
             ComponentCloneBehavior, ComponentDescriptor, ComponentId, ComponentInfo, StorageType,
@@ -4096,10 +4096,10 @@ mod tests {
         entity::EntityHashSet,
         entity_disabling::{DefaultQueryFilters, Disabled},
         prelude::{DetectChanges, Event, Mut, On, Res},
-        ptr::OwningPtr,
         resource::Resource,
         world::{error::EntityMutableFetchError, DeferredWorld},
     };
+    use crate::foundation::ptr::OwningPtr;
     use alloc::{
         borrow::ToOwned,
         string::{String, ToString},
@@ -4108,8 +4108,8 @@ mod tests {
         vec::Vec,
     };
     use bevy_ecs_macros::Component;
-    use bevy_platform::collections::{HashMap, HashSet};
-    use bevy_utils::prelude::DebugName;
+    use crate::foundation::collections::{HashMap, HashSet};
+    use crate::foundation::utils::DebugName;
     use core::{
         any::TypeId,
         panic,

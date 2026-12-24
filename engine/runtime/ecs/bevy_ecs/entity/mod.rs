@@ -24,18 +24,18 @@
 //!
 //! **Spawn:** An entity is created.
 //! In bevy, this is called spawning.
-//! Most commonly, this is done through [`World::spawn`](crate::world::World::spawn) or [`Commands::spawn`](crate::system::Commands::spawn).
+//! Most commonly, this is done through [`World::spawn`](crate::ecs::bevy_ecs::world::World::spawn) or [`Commands::spawn`](crate::ecs::bevy_ecs::system::Commands::spawn).
 //! This creates a fresh entity in the world and returns its [`Entity`] id, which can be used to interact with the entity it identifies.
-//! These methods initialize the entity with a [`Bundle`], a group of [components](crate::component::Component) that it starts with.
-//! It is also possible to use [`World::spawn_empty`](crate::world::World::spawn_empty) or [`Commands::spawn_empty`](crate::system::Commands::spawn_empty), which are similar but do not add any components to the entity.
+//! These methods initialize the entity with a [`Bundle`], a group of [components](crate::ecs::bevy_ecs::component::Component) that it starts with.
+//! It is also possible to use [`World::spawn_empty`](crate::ecs::bevy_ecs::world::World::spawn_empty) or [`Commands::spawn_empty`](crate::ecs::bevy_ecs::system::Commands::spawn_empty), which are similar but do not add any components to the entity.
 //! In either case, the returned [`Entity`] id is used to further interact with the entity.
 //!
 //! **Update:** Once an entity is created, you will need its [`Entity`] id to perform further actions on it.
-//! This can be done through [`World::entity_mut`](crate::world::World::entity_mut) and [`Commands::entity`](crate::system::Commands::entity).
+//! This can be done through [`World::entity_mut`](crate::ecs::bevy_ecs::world::World::entity_mut) and [`Commands::entity`](crate::ecs::bevy_ecs::system::Commands::entity).
 //! Even if you don't store the id, you can still find the entity you spawned by searching for it in a [`Query`].
 //! Queries are also the primary way of interacting with an entity's components.
-//! You can use [`EntityWorldMut::remove`](crate::world::EntityWorldMut::remove) and [`EntityCommands::remove`](crate::system::EntityCommands::remove) to remove components,
-//! and you can use [`EntityWorldMut::insert`](crate::world::EntityWorldMut::insert) and [`EntityCommands::insert`](crate::system::EntityCommands::insert) to insert more components.
+//! You can use [`EntityWorldMut::remove`](crate::ecs::bevy_ecs::world::EntityWorldMut::remove) and [`EntityCommands::remove`](crate::ecs::bevy_ecs::system::EntityCommands::remove) to remove components,
+//! and you can use [`EntityWorldMut::insert`](crate::ecs::bevy_ecs::world::EntityWorldMut::insert) and [`EntityCommands::insert`](crate::ecs::bevy_ecs::system::EntityCommands::insert) to insert more components.
 //! Be aware that each entity can only have 0 or 1 values for each kind of component, so inserting a bundle may overwrite existing component values.
 //! This can also be further configured based on the insert method.
 //!
@@ -45,15 +45,15 @@
 //! Note that this means an [`Entity`] id may refer to an entity that has since been despawned!
 //! Not all [`Entity`] ids refer to active entities.
 //! If an [`Entity`] id is used when its entity has been despawned, an [`EntityNotSpawnedError`] is emitted.
-//! Any [`System`](crate::system) could despawn any entity; even if you never share its id, it could still be despawned unexpectedly.
+//! Any [`System`](crate::ecs::bevy_ecs::system) could despawn any entity; even if you never share its id, it could still be despawned unexpectedly.
 //! Your code should do its best to handle these errors gracefully.
 //!
 //! In short:
 //!
-//! - Entities are spawned through methods like [`World::spawn`](crate::world::World::spawn), which return an [`Entity`] id for the new entity.
+//! - Entities are spawned through methods like [`World::spawn`](crate::ecs::bevy_ecs::world::World::spawn), which return an [`Entity`] id for the new entity.
 //! - Once spawned, they can be accessed and modified through [`Query`]s and other apis.
 //! - You can get the [`Entity`] id of an entity through [`Query`]s, so losing an [`Entity`] id is not a problem.
-//! - Entities can have components inserted and removed via [`World::entity_mut`](crate::world::World::entity_mut) and [`Commands::entity`](crate::system::Commands::entity).
+//! - Entities can have components inserted and removed via [`World::entity_mut`](crate::ecs::bevy_ecs::world::World::entity_mut) and [`Commands::entity`](crate::ecs::bevy_ecs::system::Commands::entity).
 //! - Entities are eventually despawned, destroying the entity and causing its [`Entity`] id to no longer refer to an entity.
 //! - Not all [`Entity`] ids point to actual entities, which makes many entity methods fallible.
 //!
@@ -75,11 +75,11 @@
 //!
 //! Note that by default, most spawn and despawn APIs handle the [`Entity`] allocation and freeing process for developers.
 //!
-//! [`World`]: crate::world::World
-//! [`Query`]: crate::system::Query
-//! [`Bundle`]: crate::bundle::Bundle
-//! [`Component`]: crate::component::Component
-//! [`Commands`]: crate::system::Commands
+//! [`World`]: crate::ecs::bevy_ecs::world::World
+//! [`Query`]: crate::ecs::bevy_ecs::system::Query
+//! [`Bundle`]: crate::ecs::bevy_ecs::bundle::Bundle
+//! [`Component`]: crate::ecs::bevy_ecs::component::Component
+//! [`Commands`]: crate::ecs::bevy_ecs::system::Commands
 
 mod clone_entities;
 mod entity_set;
@@ -115,7 +115,7 @@ pub use unique_array::{UniqueEntityArray, UniqueEntityEquivalentArray};
 pub use unique_slice::{UniqueEntityEquivalentSlice, UniqueEntitySlice};
 pub use unique_vec::{UniqueEntityEquivalentVec, UniqueEntityVec};
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::{ArchetypeId, ArchetypeRow},
     change_detection::{CheckChangeTicks, MaybeLocation, Tick},
     storage::{SparseSetIndex, TableId, TableRow},
@@ -236,7 +236,7 @@ impl SparseSetIndex for EntityIndex {
 /// This can cause some surprising behavior:
 ///
 /// ```
-/// # use bevy_ecs::entity::EntityGeneration;
+/// # use falx_runtime::ecs::bevy_ecs::entity::EntityGeneration;
 /// let (aliased, did_alias) = EntityGeneration::FIRST.after_versions(1u32 << 31).after_versions_and_could_alias(1u32 << 31);
 /// assert!(did_alias);
 /// assert!(EntityGeneration::FIRST == aliased);
@@ -295,7 +295,7 @@ impl EntityGeneration {
     /// Generations that are later will be [`Greater`](core::cmp::Ordering::Greater) than earlier ones.
     ///
     /// ```
-    /// # use bevy_ecs::entity::EntityGeneration;
+    /// # use falx_runtime::ecs::bevy_ecs::entity::EntityGeneration;
     /// # use core::cmp::Ordering;
     /// let later_generation = EntityGeneration::FIRST.after_versions(400);
     /// assert_eq!(EntityGeneration::FIRST.cmp_approx(&later_generation), Ordering::Less);
@@ -309,7 +309,7 @@ impl EntityGeneration {
     /// for distant generations:
     ///
     /// ```should_panic
-    /// # use bevy_ecs::entity::EntityGeneration;
+    /// # use falx_runtime::ecs::bevy_ecs::entity::EntityGeneration;
     /// # use core::cmp::Ordering;
     /// let later_generation = EntityGeneration::FIRST.after_versions(3u32 << 31);
     /// let much_later_generation = later_generation.after_versions(3u32 << 31);
@@ -337,7 +337,7 @@ impl EntityGeneration {
 /// Unique identifier for an entity in a [`World`].
 /// Note that this is just an id, not the entity itself.
 /// Further, the entity this id refers to may no longer exist in the [`World`].
-/// For more information about entities, their ids, and how to use them, see the module [docs](crate::entity).
+/// For more information about entities, their ids, and how to use them, see the module [docs](crate::ecs::bevy_ecs::entity).
 ///
 /// # Aliasing
 ///
@@ -369,7 +369,7 @@ impl EntityGeneration {
 /// It can also be obtained by calling [`EntityCommands::id`] or [`EntityWorldMut::id`].
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # #[derive(Component)]
 /// # struct SomeComponent;
 /// fn setup(mut commands: Commands) {
@@ -382,14 +382,14 @@ impl EntityGeneration {
 ///     let entity = world.spawn(SomeComponent).id();
 /// }
 /// #
-/// # bevy_ecs::system::assert_is_system(setup);
-/// # bevy_ecs::system::assert_is_system(exclusive_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(setup);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(exclusive_system);
 /// ```
 ///
 /// It can be used to refer to a specific entity to apply [`EntityCommands`], or to call [`Query::get`] (or similar methods) to access its components.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Component)]
 /// # struct Expired;
@@ -400,15 +400,15 @@ impl EntityGeneration {
 ///     }
 /// }
 /// #
-/// # bevy_ecs::system::assert_is_system(dispose_expired_food);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(dispose_expired_food);
 /// ```
 ///
-/// [learn more]: crate::system::Query#entity-id-access
-/// [`EntityCommands::id`]: crate::system::EntityCommands::id
-/// [`EntityWorldMut::id`]: crate::world::EntityWorldMut::id
-/// [`EntityCommands`]: crate::system::EntityCommands
-/// [`Query::get`]: crate::system::Query::get
-/// [`World`]: crate::world::World
+/// [learn more]: crate::ecs::bevy_ecs::system::Query#entity-id-access
+/// [`EntityCommands::id`]: crate::ecs::bevy_ecs::system::EntityCommands::id
+/// [`EntityWorldMut::id`]: crate::ecs::bevy_ecs::world::EntityWorldMut::id
+/// [`EntityCommands`]: crate::ecs::bevy_ecs::system::EntityCommands
+/// [`Query::get`]: crate::ecs::bevy_ecs::system::Query::get
+/// [`World`]: crate::ecs::bevy_ecs::world::World
 /// [SemVer]: https://semver.org/
 #[derive(Clone, Copy)]
 #[cfg_attr(feature = "bevy_reflect", derive(Reflect))]
@@ -500,7 +500,7 @@ impl Entity {
     /// Initializing a collection (e.g. `array` or `Vec`) with a known size:
     ///
     /// ```no_run
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// // Create a new array of size 10 filled with invalid entity ids.
     /// let mut entities: [Entity; 10] = [Entity::PLACEHOLDER; 10];
     ///
@@ -510,7 +510,7 @@ impl Entity {
     /// Deriving [`Reflect`] for a component that has an `Entity` field:
     ///
     /// ```no_run
-    /// # use bevy_ecs::{prelude::*, component::*};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, component::*};
     /// # use bevy_reflect::Reflect;
     /// #[derive(Reflect, Component)]
     /// #[reflect(Component)]
@@ -533,7 +533,7 @@ impl Entity {
     /// # Note
     ///
     /// Spawning a specific `entity` value is __rarely the right choice__. Most apps should favor
-    /// [`Commands::spawn`](crate::system::Commands::spawn). This method should generally
+    /// [`Commands::spawn`](crate::ecs::bevy_ecs::system::Commands::spawn). This method should generally
     /// only be used for sharing entities across apps, and only when they have a scheme
     /// worked out to share an index space (which doesn't happen by default).
     ///
@@ -697,7 +697,7 @@ impl SparseSetIndex for Entity {
 }
 
 /// Allocates [`Entity`] ids uniquely.
-/// This is used in [`World::spawn_at`](crate::world::World::spawn_at) and [`World::despawn_no_free`](crate::world::World::despawn_no_free) to track entity ids no longer in use.
+/// This is used in [`World::spawn_at`](crate::ecs::bevy_ecs::world::World::spawn_at) and [`World::despawn_no_free`](crate::ecs::bevy_ecs::world::World::despawn_no_free) to track entity ids no longer in use.
 /// Allocating is fully concurrent and can be done from multiple threads.
 ///
 /// Conceptually, this is a collection of [`Entity`] ids who's [`EntityIndex`] is despawned and who's [`EntityGeneration`] is the most recent.
@@ -747,7 +747,7 @@ impl EntityAllocator {
     /// The returned entity is valid and unique, but it is not yet spawned.
     /// Using the id as if it were spawned may produce errors.
     /// It can not be queried, and it has no [`EntityLocation`].
-    /// See module [docs](crate::entity) for more information about entity validity vs spawning.
+    /// See module [docs](crate::ecs::bevy_ecs::entity) for more information about entity validity vs spawning.
     ///
     /// This is different from empty entities, which are spawned and
     /// just happen to have no components.
@@ -763,11 +763,11 @@ impl EntityAllocator {
     /// # Example
     ///
     /// This is particularly useful when spawning entities in special ways.
-    /// For example, [`Commands`](crate::system::Commands) uses this to allocate an entity and [`spawn_at`](crate::world::World::spawn_at) it later.
+    /// For example, [`Commands`](crate::ecs::bevy_ecs::system::Commands) uses this to allocate an entity and [`spawn_at`](crate::ecs::bevy_ecs::world::World::spawn_at) it later.
     /// But remember, since this entity is not queryable and is not discoverable, losing the returned [`Entity`] effectively leaks it, never to be used again!
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*};
     /// let mut world = World::new();
     /// let entity = world.entity_allocator().alloc();
     /// // wait as long as you like
@@ -776,7 +776,7 @@ impl EntityAllocator {
     /// entity_access.despawn();
     /// ```
     ///
-    /// More generally, manually spawning and [`despawn_no_free`](crate::world::World::despawn_no_free)ing entities allows you to skip Bevy's default entity allocator.
+    /// More generally, manually spawning and [`despawn_no_free`](crate::ecs::bevy_ecs::world::World::despawn_no_free)ing entities allows you to skip Bevy's default entity allocator.
     /// This is useful if you want to enforce properties about the [`EntityIndex`]s of a group of entities, make a custom allocator, etc.
     pub fn alloc(&self) -> Entity {
         self.inner.alloc()
@@ -841,7 +841,7 @@ impl Entities {
     /// Returns the [`EntityLocation`] of an [`Entity`] if it is valid and spawned.
     /// This will return an error if the [`EntityGeneration`] of this entity has passed or if the [`EntityIndex`] is not spawned.
     ///
-    /// See the module [docs](crate::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
+    /// See the module [docs](crate::ecs::bevy_ecs::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
     #[inline]
     pub fn get_spawned(&self, entity: Entity) -> Result<EntityLocation, EntityNotSpawnedError> {
         let meta = self.meta.get(entity.index_u32() as usize);
@@ -867,7 +867,7 @@ impl Entities {
     ///
     /// This will fail if the [`Entity`] is not valid (ex: the generation is mismatched).
     ///
-    /// See the module [docs](crate::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
+    /// See the module [docs](crate::ecs::bevy_ecs::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
     #[inline]
     pub fn get(&self, entity: Entity) -> Result<Option<EntityLocation>, InvalidEntityError> {
         match self.get_spawned(entity) {
@@ -880,7 +880,7 @@ impl Entities {
     /// Get the [`Entity`] for the given [`EntityIndex`].
     /// Note that this entity may not be spawned yet.
     ///
-    /// See the module [docs](crate::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
+    /// See the module [docs](crate::ecs::bevy_ecs::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
     #[inline]
     pub fn resolve_from_index(&self, index: EntityIndex) -> Entity {
         self.meta
@@ -891,7 +891,7 @@ impl Entities {
 
     /// Returns whether the entity at this `index` is spawned or not.
     ///
-    /// See the module [docs](crate::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
+    /// See the module [docs](crate::ecs::bevy_ecs::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
     #[inline]
     pub fn is_index_spawned(&self, index: EntityIndex) -> bool {
         self.meta
@@ -902,14 +902,14 @@ impl Entities {
     /// Returns true if the entity is valid.
     /// This will return true for entities that are valid but have not been spawned.
     ///
-    /// See the module [docs](crate::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
+    /// See the module [docs](crate::ecs::bevy_ecs::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
     pub fn contains(&self, entity: Entity) -> bool {
         self.resolve_from_index(entity.index()).generation() == entity.generation()
     }
 
     /// Returns true if the entity is valid and is spawned.
     ///
-    /// See the module [docs](crate::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
+    /// See the module [docs](crate::ecs::bevy_ecs::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
     pub fn contains_spawned(&self, entity: Entity) -> bool {
         self.get_spawned(entity).is_ok()
     }
@@ -917,7 +917,7 @@ impl Entities {
     /// Provides information regarding if `entity` may be safely spawned.
     /// This can error if the entity is invalid or is already spawned.
     ///
-    /// See the module [docs](crate::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
+    /// See the module [docs](crate::ecs::bevy_ecs::entity) for a full explanation of these ids, entity life cycles, and the meaning of this result.
     #[inline]
     pub fn check_can_spawn_at(&self, entity: Entity) -> Result<(), SpawnError> {
         match self.get(entity) {
@@ -1120,7 +1120,7 @@ pub enum SpawnError {
 }
 
 /// An error that occurs when a specified [`Entity`] does not exist in the entity id space.
-/// See [module](crate::entity) docs for more about entity validity.
+/// See [module](crate::ecs::bevy_ecs::entity) docs for more about entity validity.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 #[error(
     "The entity with ID {entity} is invalid; its index now has generation {current_generation}."
@@ -1212,22 +1212,22 @@ impl EntityMeta {
 pub struct EntityLocation {
     /// The ID of the [`Archetype`] the [`Entity`] belongs to.
     ///
-    /// [`Archetype`]: crate::archetype::Archetype
+    /// [`Archetype`]: crate::ecs::bevy_ecs::archetype::Archetype
     pub archetype_id: ArchetypeId,
 
     /// The index of the [`Entity`] within its [`Archetype`].
     ///
-    /// [`Archetype`]: crate::archetype::Archetype
+    /// [`Archetype`]: crate::ecs::bevy_ecs::archetype::Archetype
     pub archetype_row: ArchetypeRow,
 
     /// The ID of the [`Table`] the [`Entity`] belongs to.
     ///
-    /// [`Table`]: crate::storage::Table
+    /// [`Table`]: crate::ecs::bevy_ecs::storage::Table
     pub table_id: TableId,
 
     /// The index of the [`Entity`] within its [`Table`].
     ///
-    /// [`Table`]: crate::storage::Table
+    /// [`Table`]: crate::ecs::bevy_ecs::storage::Table
     pub table_row: TableRow,
 }
 

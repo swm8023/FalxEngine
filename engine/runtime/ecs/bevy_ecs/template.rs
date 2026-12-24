@@ -3,7 +3,7 @@ pub use bevy_ecs_macros::FromTemplate;
 
 use core::{hash::Hash, ops::Deref};
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     component::Mutable,
     entity::Entity,
     error::{BevyError, Result},
@@ -11,8 +11,8 @@ use crate::{
     world::{EntityWorldMut, Mut, World},
 };
 use alloc::vec::Vec;
-use bevy_platform::{collections::hash_map::RawEntryMut, hash::Hashed};
-use bevy_utils::PreHashMap;
+use crate::foundation::{collections::hash_map::RawEntryMut, hash::Hashed};
+use crate::foundation::collections::PreHashMap;
 use indexmap::Equivalent;
 use variadics_please::all_tuples;
 
@@ -208,7 +208,7 @@ impl Equivalent<Hashed<InnerSceneEntityReference>> for SceneEntityReference {
 ///
 /// [`FromTemplate`] can be derived for types whose fields _also_ implement [`FromTemplate`]:
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # #[derive(Default, Clone)]
 /// # struct Handle<T>(core::marker::PhantomData<T>);
 /// # #[derive(Default, Clone)]
@@ -221,7 +221,7 @@ impl Equivalent<Hashed<InnerSceneEntityReference>> for SceneEntityReference {
 ///
 /// Deriving [`FromTemplate`] will generate a [`Template`] type for the deriving type. The example above would generate a `PlayerTemplate` like this:
 /// ```
-/// # use bevy_ecs::{prelude::*, template::TemplateContext};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, template::TemplateContext};
 /// # #[derive(FromTemplate)]
 /// # struct Handle<T: core::marker::Unpin>(core::marker::PhantomData<T>);
 /// # #[derive(Default, Clone)]
@@ -256,7 +256,7 @@ impl Equivalent<Hashed<InnerSceneEntityReference>> for SceneEntityReference {
 ///
 /// [`FromTemplate`] derives can specify custom templates to use instead of a canonical [`FromTemplate`]:
 /// ```
-/// # use bevy_ecs::{prelude::*, template::TemplateContext};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, template::TemplateContext};
 /// # struct Image;
 /// #[derive(FromTemplate)]
 /// struct Counter {
@@ -290,7 +290,7 @@ impl Equivalent<Hashed<InnerSceneEntityReference>> for SceneEntityReference {
 /// the template manually:
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, template::{TemplateContext, OptionTemplate}};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, template::{TemplateContext, OptionTemplate}};
 /// # use core::marker::PhantomData;
 /// # struct Handle<T>(PhantomData<T>);
 /// # struct HandleTemplate<T>(PhantomData<T>);
@@ -322,7 +322,7 @@ impl Equivalent<Hashed<InnerSceneEntityReference>> for SceneEntityReference {
 /// annotate it with the `template(built_in)` attribute to use [`BuiltInTemplate`] instead of [`FromTemplate`]:
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, template::TemplateContext};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, template::TemplateContext};
 /// # use core::marker::PhantomData;
 /// # struct Handle<T>(PhantomData<T>);
 /// # struct HandleTemplate<T>(PhantomData<T>);
@@ -417,7 +417,7 @@ pub trait SpecializeFromTemplate: Sized {}
 
 /// A [`Template`] reference to an [`Entity`].
 ///
-/// This is only valid during scene spawning and should **never** be used as a [`Component`](bevy_ecs::prelude::Component) field.
+/// This is only valid during scene spawning and should **never** be used as a [`Component`](falx_runtime::ecs::bevy_ecs::prelude::Component) field.
 #[derive(Copy, Clone, Default, Debug)]
 pub enum EntityTemplate {
     /// A reference to a specific [`Entity`]
@@ -587,7 +587,7 @@ impl<T: Template> Template for VecTemplate<T> {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::prelude::*;
+    use crate::ecs::bevy_ecs::prelude::*;
     use alloc::string::{String, ToString};
 
     #[test]

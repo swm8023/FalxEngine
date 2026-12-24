@@ -1,10 +1,10 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{CheckChangeTicks, ComponentTickCells, ComponentTicks, MaybeLocation, Tick},
     component::{ComponentId, Components},
     storage::{blob_array::BlobArray, SparseSet},
 };
-use bevy_ptr::{OwningPtr, Ptr, UnsafeCellDeref};
-use bevy_utils::prelude::DebugName;
+use crate::foundation::ptr::{OwningPtr, Ptr, UnsafeCellDeref};
+use crate::foundation::utils::DebugName;
 use core::{cell::UnsafeCell, panic::Location};
 
 #[cfg(feature = "std")]
@@ -14,7 +14,7 @@ use std::thread::ThreadId;
 ///
 /// Values of this type will panic if dropped from a different thread.
 ///
-/// [`World`]: crate::world::World
+/// [`World`]: crate::ecs::bevy_ecs::world::World
 pub struct NonSendData {
     /// Capacity is 1, length is 1 if `is_present` and 0 otherwise.
     data: BlobArray,
@@ -247,7 +247,7 @@ impl NonSendData {
 
 /// The backing store for all non send data stored in the [`World`].
 ///
-/// [`World`]: crate::world::World
+/// [`World`]: crate::ecs::bevy_ecs::world::World
 #[derive(Default)]
 pub struct NonSends {
     non_sends: SparseSet<ComponentId, NonSendData>,
@@ -256,7 +256,7 @@ pub struct NonSends {
 impl NonSends {
     /// The total amount of `!Send` data stored in the [`World`]
     ///
-    /// [`World`]: crate::world::World
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
     #[inline]
     pub fn len(&self) -> usize {
         self.non_sends.len()
@@ -270,7 +270,7 @@ impl NonSends {
     /// Returns true if there is no `!Send` data stored in the [`World`],
     /// false otherwise.
     ///
-    /// [`World`]: crate::world::World
+    /// [`World`]: crate::ecs::bevy_ecs::world::World
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.non_sends.is_empty()

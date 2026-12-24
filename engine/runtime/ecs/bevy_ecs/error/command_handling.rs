@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     error::BevyError, never::Never, system::entity_command::EntityCommandError,
     world::error::EntityMutableFetchError,
 };
@@ -6,7 +6,7 @@ use core::fmt::{Debug, Display};
 
 /// A trait implemented for types that can be used as the output of a [`Command`].
 ///
-/// [`Command`]: crate::system::Command
+/// [`Command`]: crate::ecs::bevy_ecs::system::Command
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a valid `Command` output type",
     label = "invalid `Command` output type",
@@ -43,7 +43,7 @@ impl CommandOutput for () {
 
 /// A trait implemented for types that can be used as the output of an [`EntityCommand`].
 ///
-/// [`EntityCommand`]: crate::system::EntityCommand
+/// [`EntityCommand`]: crate::ecs::bevy_ecs::system::EntityCommand
 pub trait EntityCommandOutput {
     /// The type returned when the command is successfully applied.
     type Out;

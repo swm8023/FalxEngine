@@ -5,7 +5,7 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-use crate::{resource::Resource, world::World};
+use crate::ecs::bevy_ecs::{resource::Resource, world::World};
 use bevy_reflect::{
     std_traits::ReflectDefault, PartialReflect, Reflect, ReflectFromReflect, TypePath,
     TypeRegistry, TypeRegistryArc,
@@ -20,7 +20,7 @@ mod map_entities;
 mod message;
 mod resource;
 
-use bevy_utils::prelude::DebugName;
+use crate::foundation::utils::DebugName;
 pub use bundle::{ReflectBundle, ReflectBundleFns};
 pub use component::{ReflectComponent, ReflectComponentFns};
 pub use entity_commands::ReflectCommandExt;

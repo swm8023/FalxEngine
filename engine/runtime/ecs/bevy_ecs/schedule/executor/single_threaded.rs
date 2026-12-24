@@ -9,8 +9,8 @@ use alloc::string::ToString as _;
 use tracing::info_span;
 
 #[cfg(feature = "std")]
-use crate::{error::BevyError, system::BoxedSystem};
-use crate::{
+use crate::ecs::bevy_ecs::{error::BevyError, system::BoxedSystem};
+use crate::ecs::bevy_ecs::{
     error::{ErrorContext, ErrorHandler},
     schedule::{
         is_apply_deferred, BoxedCondition, ConditionWithAccess, SystemExecutor, SystemSchedule,
@@ -20,7 +20,7 @@ use crate::{
 };
 
 #[cfg(feature = "hotpatching")]
-use crate::{change_detection::DetectChanges, HotPatchChanges};
+use crate::ecs::bevy_ecs::{change_detection::DetectChanges, HotPatchChanges};
 
 use super::__rust_begin_short_backtrace;
 
@@ -156,7 +156,7 @@ impl SystemExecutor for SingleThreadedExecutor {
                 let start = self
                     .timings
                     .as_ref()
-                    .map(|_| bevy_platform::time::Instant::now());
+                    .map(|_| crate::platform::time::Instant::now());
                 self.apply_deferred(schedule, world, error_handler);
                 #[cfg(feature = "falx_monitor")]
                 if let (Some(samples), Some(start)) = (&mut self.timings, start) {
@@ -170,7 +170,7 @@ impl SystemExecutor for SingleThreadedExecutor {
                 let start = self
                     .timings
                     .as_ref()
-                    .map(|_| bevy_platform::time::Instant::now());
+                    .map(|_| crate::platform::time::Instant::now());
                 let result =
                     __rust_begin_short_backtrace::run_without_applying_deferred(system, world);
                 #[cfg(feature = "falx_monitor")]
@@ -219,7 +219,7 @@ impl SystemExecutor for SingleThreadedExecutor {
 impl SingleThreadedExecutor {
     /// Creates a new single-threaded executor for use in a [`Schedule`].
     ///
-    /// [`Schedule`]: crate::schedule::Schedule
+    /// [`Schedule`]: crate::ecs::bevy_ecs::schedule::Schedule
     pub const fn new() -> Self {
         Self {
             evaluated_sets: FixedBitSet::new(),

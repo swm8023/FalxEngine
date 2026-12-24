@@ -22,7 +22,7 @@ pub use update::*;
 
 pub use bevy_ecs_macros::Message;
 
-use crate::change_detection::MaybeLocation;
+use crate::ecs::bevy_ecs::change_detection::MaybeLocation;
 #[cfg(feature = "bevy_reflect")]
 use bevy_reflect::Reflect;
 use core::{
@@ -55,7 +55,7 @@ use core::{
 /// The [`Message`] trait can be derived:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// #[derive(Message)]
 /// struct Greeting(String);
@@ -64,7 +64,7 @@ use core::{
 /// The message can then be written to the message buffer using a [`MessageWriter`]:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Message)]
 /// # struct Greeting(String);
@@ -77,7 +77,7 @@ use core::{
 /// Messages can be efficiently read using a [`MessageReader`]:
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// #
 /// # #[derive(Message)]
 /// # struct Greeting(String);
@@ -89,9 +89,9 @@ use core::{
 ///     }
 /// }
 /// ```
-/// [`Event`]: crate::event::Event
-/// [`Observer`]: crate::observer::Observer
-/// [`Local<MessageCursor>`]: crate::system::Local
+/// [`Event`]: crate::ecs::bevy_ecs::event::Event
+/// [`Observer`]: crate::ecs::bevy_ecs::observer::Observer
+/// [`Local<MessageCursor>`]: crate::ecs::bevy_ecs::system::Local
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not an `Message`",
     label = "invalid `Message`",
@@ -111,7 +111,7 @@ pub(crate) struct MessageInstance<M: Message> {
 /// A [`MessageId`] can, among other things, be used to trace the flow of a [`Message`] from the point it was
 /// sent to the point it was processed. [`MessageId`]s increase monotonically by write order.
 ///
-/// [`World`]: crate::world::World
+/// [`World`]: crate::ecs::bevy_ecs::world::World
 #[cfg_attr(
     feature = "bevy_reflect",
     derive(Reflect),

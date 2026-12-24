@@ -4,12 +4,12 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-use crate::entity::{Entity, EntityHashSet, EntityIndexSet};
+use crate::ecs::bevy_ecs::entity::{Entity, EntityHashSet, EntityIndexSet};
 use alloc::vec::Vec;
 use indexmap::IndexSet;
 use smallvec::SmallVec;
 
-/// The internal [`Entity`] collection used by a [`RelationshipTarget`](crate::relationship::RelationshipTarget) component.
+/// The internal [`Entity`] collection used by a [`RelationshipTarget`](crate::ecs::bevy_ecs::relationship::RelationshipTarget) component.
 /// This is not intended to be modified directly by users, as it could invalidate the correctness of relationships.
 pub trait RelationshipSourceCollection {
     /// The type of iterator returned by the `iter` method.
@@ -237,7 +237,7 @@ impl OrderedRelationshipSourceCollection for Vec<Entity> {
 }
 
 impl RelationshipSourceCollection for EntityHashSet {
-    type SourceIter<'a> = core::iter::Copied<crate::entity::hash_set::Iter<'a, Entity>>;
+    type SourceIter<'a> = core::iter::Copied<crate::ecs::bevy_ecs::entity::hash_set::Iter<'a, Entity>>;
 
     fn new() -> Self {
         EntityHashSet::new()
@@ -493,7 +493,7 @@ impl<S: BuildHasher + Default> RelationshipSourceCollection for IndexSet<Entity,
 }
 
 impl RelationshipSourceCollection for EntityIndexSet {
-    type SourceIter<'a> = core::iter::Copied<crate::entity::index_set::Iter<'a, Entity>>;
+    type SourceIter<'a> = core::iter::Copied<crate::ecs::bevy_ecs::entity::index_set::Iter<'a, Entity>>;
 
     fn new() -> Self {
         EntityIndexSet::new()
@@ -584,8 +584,8 @@ impl RelationshipSourceCollection for BTreeSet<Entity> {
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
     use super::*;
-    use crate::prelude::{Component, World};
-    use crate::relationship::RelationshipTarget;
+    use crate::ecs::bevy_ecs::prelude::{Component, World};
+    use crate::ecs::bevy_ecs::relationship::RelationshipTarget;
     use alloc::vec;
 
     #[test]

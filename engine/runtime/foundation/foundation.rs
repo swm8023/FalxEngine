@@ -8,11 +8,7 @@ pub mod tasks;
 #[path = "bevy_utils/mod.rs"]
 pub mod utils;
 #[path = "bevy_ptr/mod.rs"]
-mod ptr_impl;
-pub mod ptr {
-    pub use super::ptr_impl::*;
-    pub use crate::{deconstruct_moving_ptr, get_pattern, move_as_ptr};
-}
+pub mod ptr;
 pub mod log;
 pub mod math;
 #[cfg(not(target_arch = "wasm32"))]

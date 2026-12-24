@@ -1,6 +1,4 @@
 //! Statically linked project code for players, or a loadable native gameplay module.
-// Existing project modules import Bevy types directly. They must share the host's World.
-extern crate falx_runtime as bevy_ecs;
 
 include!(env!("FALX_GAMEPLAY_GENERATED"));
 const _: falx_runtime::gameplay::GameplayFactory = create;
@@ -28,16 +26,17 @@ extern crate falx_engine;
 
 #[cfg(test)]
 mod tests {
-    // A behavior compiled as a child module may still use the original crate path.
-    #[derive(bevy_ecs::prelude::Component)]
+    use falx_runtime::ecs::{Component, EcsWorld, Query, Schedule};
+
+    #[derive(Component)]
     struct Counter(u32);
 
     #[test]
     fn project_component_and_system_run_on_the_runtime_world() {
-        let mut world = falx_runtime::ecs::EcsWorld::new();
+        let mut world = EcsWorld::new();
         let id = world.spawn(Counter(0)).id();
-        let mut schedule = falx_runtime::ecs::Schedule::default();
-        schedule.add_systems(|mut counters: bevy_ecs::prelude::Query<&mut Counter>| {
+        let mut schedule = Schedule::default();
+        schedule.add_systems(|mut counters: Query<&mut Counter>| {
             for mut counter in &mut counters {
                 counter.0 += 1;
             }

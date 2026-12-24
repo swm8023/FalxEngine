@@ -1,7 +1,7 @@
-//! Entity spawning abstractions, largely focused on spawning related hierarchies of entities. See [`related`](crate::related) and [`SpawnRelated`]
+//! Entity spawning abstractions, largely focused on spawning related hierarchies of entities. See [`related`](crate::ecs::bevy_ecs::related) and [`SpawnRelated`]
 //! for the best entry points into these APIs and examples of how to use them.
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     bundle::{Bundle, DynamicBundle, InsertMode, NoBundleEffect},
     change_detection::MaybeLocation,
     entity::Entity,
@@ -9,7 +9,7 @@ use crate::{
     world::{EntityWorldMut, World},
 };
 use alloc::vec::Vec;
-use bevy_ptr::{move_as_ptr, MovingPtr};
+use crate::foundation::ptr::{move_as_ptr, MovingPtr};
 use core::{
     marker::PhantomData,
     mem::{self, MaybeUninit},
@@ -19,13 +19,13 @@ use variadics_please::all_tuples_enumerated;
 /// A wrapper over a [`Bundle`] indicating that an entity should be spawned with that [`Bundle`].
 /// This is intended to be used for hierarchical spawning via traits like [`SpawnableList`] and [`SpawnRelated`].
 ///
-/// Also see the [`children`](crate::children) and [`related`](crate::related) macros that abstract over the [`Spawn`] API.
+/// Also see the [`children`](crate::ecs::bevy_ecs::children) and [`related`](crate::ecs::bevy_ecs::related) macros that abstract over the [`Spawn`] API.
 ///
 /// ```
-/// # use bevy_ecs::hierarchy::Children;
-/// # use bevy_ecs::spawn::{Spawn, SpawnRelated};
-/// # use bevy_ecs::name::Name;
-/// # use bevy_ecs::world::World;
+/// # use falx_runtime::ecs::bevy_ecs::hierarchy::Children;
+/// # use falx_runtime::ecs::bevy_ecs::spawn::{Spawn, SpawnRelated};
+/// # use falx_runtime::ecs::bevy_ecs::name::Name;
+/// # use falx_runtime::ecs::bevy_ecs::world::World;
 /// let mut world = World::new();
 /// world.spawn((
 ///     Name::new("Root"),
@@ -76,7 +76,7 @@ impl<R: Relationship, B: Bundle> SpawnableList<R> for Spawn<B> {
         ) {
             let caller = MaybeLocation::caller();
 
-            bevy_ptr::deconstruct_moving_ptr!({
+            crate::foundation::ptr::deconstruct_moving_ptr!({
                 let Spawn { 0: bundle } = this;
             });
 
@@ -103,10 +103,10 @@ impl<R: Relationship, B: Bundle> SpawnableList<R> for Spawn<B> {
 /// A [`SpawnableList`] that spawns entities using an iterator of a given [`Bundle`]:
 ///
 /// ```
-/// # use bevy_ecs::hierarchy::Children;
-/// # use bevy_ecs::spawn::{Spawn, SpawnIter, SpawnRelated};
-/// # use bevy_ecs::name::Name;
-/// # use bevy_ecs::world::World;
+/// # use falx_runtime::ecs::bevy_ecs::hierarchy::Children;
+/// # use falx_runtime::ecs::bevy_ecs::spawn::{Spawn, SpawnIter, SpawnRelated};
+/// # use falx_runtime::ecs::bevy_ecs::name::Name;
+/// # use falx_runtime::ecs::bevy_ecs::world::World;
 /// let mut world = World::new();
 /// world.spawn((
 ///     Name::new("Root"),
@@ -135,11 +135,11 @@ impl<R: Relationship, I: Iterator<Item = B> + Send + Sync + 'static, B: Bundle> 
 /// A [`SpawnableList`] that spawns entities using a [`FnOnce`] with a [`RelatedSpawner`] as an argument:
 ///
 /// ```
-/// # use bevy_ecs::hierarchy::{Children, ChildOf};
-/// # use bevy_ecs::spawn::{Spawn, SpawnWith, SpawnRelated};
-/// # use bevy_ecs::name::Name;
-/// # use bevy_ecs::relationship::RelatedSpawner;
-/// # use bevy_ecs::world::World;
+/// # use falx_runtime::ecs::bevy_ecs::hierarchy::{Children, ChildOf};
+/// # use falx_runtime::ecs::bevy_ecs::spawn::{Spawn, SpawnWith, SpawnRelated};
+/// # use falx_runtime::ecs::bevy_ecs::name::Name;
+/// # use falx_runtime::ecs::bevy_ecs::relationship::RelatedSpawner;
+/// # use falx_runtime::ecs::bevy_ecs::world::World;
 /// let mut world = World::new();
 /// world.spawn((
 ///     Name::new("Root"),
@@ -174,10 +174,10 @@ impl<R: Relationship, F: FnOnce(&mut RelatedSpawner<R>) + Send + Sync + 'static>
 /// If you only need to do this for a single entity, consider using [`WithOneRelated`].
 ///
 /// ```
-/// # use bevy_ecs::hierarchy::Children;
-/// # use bevy_ecs::spawn::{Spawn, WithRelated, SpawnRelated};
-/// # use bevy_ecs::name::Name;
-/// # use bevy_ecs::world::World;
+/// # use falx_runtime::ecs::bevy_ecs::hierarchy::Children;
+/// # use falx_runtime::ecs::bevy_ecs::spawn::{Spawn, WithRelated, SpawnRelated};
+/// # use falx_runtime::ecs::bevy_ecs::name::Name;
+/// # use falx_runtime::ecs::bevy_ecs::world::World;
 /// let mut world = World::new();
 ///
 /// let child2 = world.spawn(Name::new("Child2")).id();
@@ -217,13 +217,13 @@ impl<R: Relationship, I: Iterator<Item = Entity>> SpawnableList<R> for WithRelat
 ///
 /// Unlike [`WithRelated`] this only adds one entity.
 ///
-/// Also see the [`children`](crate::children) and [`related`](crate::related) macros that abstract over the [`Spawn`] API.
+/// Also see the [`children`](crate::ecs::bevy_ecs::children) and [`related`](crate::ecs::bevy_ecs::related) macros that abstract over the [`Spawn`] API.
 ///
 /// ```
-/// # use bevy_ecs::hierarchy::Children;
-/// # use bevy_ecs::spawn::{Spawn, WithOneRelated, SpawnRelated};
-/// # use bevy_ecs::name::Name;
-/// # use bevy_ecs::world::World;
+/// # use falx_runtime::ecs::bevy_ecs::hierarchy::Children;
+/// # use falx_runtime::ecs::bevy_ecs::spawn::{Spawn, WithOneRelated, SpawnRelated};
+/// # use falx_runtime::ecs::bevy_ecs::name::Name;
+/// # use falx_runtime::ecs::bevy_ecs::world::World;
 /// let mut world = World::new();
 ///
 /// let child1 = world.spawn(Name::new("Child1")).id();
@@ -261,7 +261,7 @@ macro_rules! spawnable_list_impl {
             where
                 Self: Sized,
             {
-                bevy_ptr::deconstruct_moving_ptr!({
+                crate::foundation::ptr::deconstruct_moving_ptr!({
                     let tuple { $($index: $alias),* } = _this;
                 });
                 $( SpawnableList::<R>::spawn($alias, _world, _entity); )*
@@ -299,14 +299,14 @@ unsafe impl<R: Relationship, L: SpawnableList<R> + Send + Sync + 'static> Bundle
     for SpawnRelatedBundle<R, L>
 {
     fn component_ids(
-        components: &mut crate::component::ComponentsRegistrator,
-    ) -> impl Iterator<Item = crate::component::ComponentId> + use<R, L> {
+        components: &mut crate::ecs::bevy_ecs::component::ComponentsRegistrator,
+    ) -> impl Iterator<Item = crate::ecs::bevy_ecs::component::ComponentId> + use<R, L> {
         <R::RelationshipTarget as Bundle>::component_ids(components)
     }
 
     fn get_component_ids(
-        components: &crate::component::Components,
-    ) -> impl Iterator<Item = Option<crate::component::ComponentId>> {
+        components: &crate::ecs::bevy_ecs::component::Components,
+    ) -> impl Iterator<Item = Option<crate::ecs::bevy_ecs::component::ComponentId>> {
         <R::RelationshipTarget as Bundle>::get_component_ids(components)
     }
 }
@@ -316,7 +316,7 @@ impl<R: Relationship, L: SpawnableList<R>> DynamicBundle for SpawnRelatedBundle<
 
     unsafe fn get_components(
         ptr: MovingPtr<'_, Self>,
-        func: &mut impl FnMut(crate::component::StorageType, bevy_ptr::OwningPtr<'_>),
+        func: &mut impl FnMut(crate::ecs::bevy_ecs::component::StorageType, crate::foundation::ptr::OwningPtr<'_>),
     ) {
         let target =
             <R::RelationshipTarget as RelationshipTarget>::with_capacity(ptr.list.size_hint());
@@ -336,7 +336,7 @@ impl<R: Relationship, L: SpawnableList<R>> DynamicBundle for SpawnRelatedBundle<
         // SAFETY: The value was not moved out in `get_components`, only borrowed, and thus should still
         // be valid and initialized.
         let effect = unsafe { ptr.assume_init() };
-        bevy_ptr::deconstruct_moving_ptr!({
+        crate::foundation::ptr::deconstruct_moving_ptr!({
             let Self { list, marker: _ } = effect;
         });
         let id = entity.id();
@@ -366,7 +366,7 @@ impl<R: Relationship, B: Bundle> DynamicBundle for SpawnOneRelated<R, B> {
 
     unsafe fn get_components(
         ptr: MovingPtr<'_, Self>,
-        func: &mut impl FnMut(crate::component::StorageType, bevy_ptr::OwningPtr<'_>),
+        func: &mut impl FnMut(crate::ecs::bevy_ecs::component::StorageType, crate::foundation::ptr::OwningPtr<'_>),
     ) {
         let target = <R::RelationshipTarget as RelationshipTarget>::with_capacity(1);
         move_as_ptr!(target);
@@ -397,14 +397,14 @@ impl<R: Relationship, B: Bundle> DynamicBundle for SpawnOneRelated<R, B> {
 // SAFETY: This internally relies on the RelationshipTarget's Bundle implementation, which is sound.
 unsafe impl<R: Relationship, B: Bundle> Bundle for SpawnOneRelated<R, B> {
     fn component_ids(
-        components: &mut crate::component::ComponentsRegistrator,
-    ) -> impl Iterator<Item = crate::component::ComponentId> + use<R, B> {
+        components: &mut crate::ecs::bevy_ecs::component::ComponentsRegistrator,
+    ) -> impl Iterator<Item = crate::ecs::bevy_ecs::component::ComponentId> + use<R, B> {
         <R::RelationshipTarget as Bundle>::component_ids(components)
     }
 
     fn get_component_ids(
-        components: &crate::component::Components,
-    ) -> impl Iterator<Item = Option<crate::component::ComponentId>> {
+        components: &crate::ecs::bevy_ecs::component::Components,
+    ) -> impl Iterator<Item = Option<crate::ecs::bevy_ecs::component::ComponentId>> {
         <R::RelationshipTarget as Bundle>::get_component_ids(components)
     }
 }
@@ -426,10 +426,10 @@ pub trait SpawnRelated: RelationshipTarget {
     /// via [`RelationshipTarget::Relationship`].
     ///
     /// ```
-    /// # use bevy_ecs::hierarchy::Children;
-    /// # use bevy_ecs::spawn::SpawnRelated;
-    /// # use bevy_ecs::name::Name;
-    /// # use bevy_ecs::world::World;
+    /// # use falx_runtime::ecs::bevy_ecs::hierarchy::Children;
+    /// # use falx_runtime::ecs::bevy_ecs::spawn::SpawnRelated;
+    /// # use falx_runtime::ecs::bevy_ecs::name::Name;
+    /// # use falx_runtime::ecs::bevy_ecs::world::World;
     /// let mut world = World::new();
     /// world.spawn((
     ///     Name::new("Root"),
@@ -462,13 +462,13 @@ impl<T: RelationshipTarget> SpawnRelated for T {
 ///
 /// The first argument is the [`RelationshipTarget`] type. Any additional arguments will be interpreted as bundles to be spawned.
 ///
-/// Also see [`children`](crate::children) for a [`Children`](crate::hierarchy::Children)-specific equivalent.
+/// Also see [`children`](crate::ecs::bevy_ecs::children) for a [`Children`](crate::ecs::bevy_ecs::hierarchy::Children)-specific equivalent.
 ///
 /// ```
-/// # use bevy_ecs::hierarchy::Children;
-/// # use bevy_ecs::name::Name;
-/// # use bevy_ecs::world::World;
-/// # use bevy_ecs::related;
+/// # use falx_runtime::ecs::bevy_ecs::hierarchy::Children;
+/// # use falx_runtime::ecs::bevy_ecs::name::Name;
+/// # use falx_runtime::ecs::bevy_ecs::world::World;
+/// # use falx_runtime::ecs::bevy_ecs::related;
 /// let mut world = World::new();
 /// world.spawn((
 ///     Name::new("Root"),
@@ -486,7 +486,7 @@ impl<T: RelationshipTarget> SpawnRelated for T {
 #[macro_export]
 macro_rules! related {
     ($relationship_target:ty [$($child:expr),*$(,)?]) => {
-       <$relationship_target as $crate::spawn::SpawnRelated>::spawn($crate::recursive_spawn!($($child),*))
+       <$relationship_target as $crate::ecs::bevy_ecs::spawn::SpawnRelated>::spawn($crate::recursive_spawn!($($child),*))
     };
 }
 
@@ -506,111 +506,111 @@ macro_rules! recursive_spawn {
     // direct expansion
     () => { () };
     ($a:expr) => {
-        $crate::spawn::Spawn($a)
+        $crate::ecs::bevy_ecs::spawn::Spawn($a)
     };
     ($a:expr, $b:expr) => {
         (
-            $crate::spawn::Spawn($a),
-            $crate::spawn::Spawn($b),
+            $crate::ecs::bevy_ecs::spawn::Spawn($a),
+            $crate::ecs::bevy_ecs::spawn::Spawn($b),
         )
     };
     ($a:expr, $b:expr, $c:expr) => {
         (
-            $crate::spawn::Spawn($a),
-            $crate::spawn::Spawn($b),
-            $crate::spawn::Spawn($c),
+            $crate::ecs::bevy_ecs::spawn::Spawn($a),
+            $crate::ecs::bevy_ecs::spawn::Spawn($b),
+            $crate::ecs::bevy_ecs::spawn::Spawn($c),
         )
     };
     ($a:expr, $b:expr, $c:expr, $d:expr) => {
         (
-            $crate::spawn::Spawn($a),
-            $crate::spawn::Spawn($b),
-            $crate::spawn::Spawn($c),
-            $crate::spawn::Spawn($d),
+            $crate::ecs::bevy_ecs::spawn::Spawn($a),
+            $crate::ecs::bevy_ecs::spawn::Spawn($b),
+            $crate::ecs::bevy_ecs::spawn::Spawn($c),
+            $crate::ecs::bevy_ecs::spawn::Spawn($d),
         )
     };
     ($a:expr, $b:expr, $c:expr, $d:expr, $e:expr) => {
         (
-            $crate::spawn::Spawn($a),
-            $crate::spawn::Spawn($b),
-            $crate::spawn::Spawn($c),
-            $crate::spawn::Spawn($d),
-            $crate::spawn::Spawn($e),
+            $crate::ecs::bevy_ecs::spawn::Spawn($a),
+            $crate::ecs::bevy_ecs::spawn::Spawn($b),
+            $crate::ecs::bevy_ecs::spawn::Spawn($c),
+            $crate::ecs::bevy_ecs::spawn::Spawn($d),
+            $crate::ecs::bevy_ecs::spawn::Spawn($e),
         )
     };
     ($a:expr, $b:expr, $c:expr, $d:expr, $e:expr, $f:expr) => {
         (
-            $crate::spawn::Spawn($a),
-            $crate::spawn::Spawn($b),
-            $crate::spawn::Spawn($c),
-            $crate::spawn::Spawn($d),
-            $crate::spawn::Spawn($e),
-            $crate::spawn::Spawn($f),
+            $crate::ecs::bevy_ecs::spawn::Spawn($a),
+            $crate::ecs::bevy_ecs::spawn::Spawn($b),
+            $crate::ecs::bevy_ecs::spawn::Spawn($c),
+            $crate::ecs::bevy_ecs::spawn::Spawn($d),
+            $crate::ecs::bevy_ecs::spawn::Spawn($e),
+            $crate::ecs::bevy_ecs::spawn::Spawn($f),
         )
     };
     ($a:expr, $b:expr, $c:expr, $d:expr, $e:expr, $f:expr, $g:expr) => {
         (
-            $crate::spawn::Spawn($a),
-            $crate::spawn::Spawn($b),
-            $crate::spawn::Spawn($c),
-            $crate::spawn::Spawn($d),
-            $crate::spawn::Spawn($e),
-            $crate::spawn::Spawn($f),
-            $crate::spawn::Spawn($g),
+            $crate::ecs::bevy_ecs::spawn::Spawn($a),
+            $crate::ecs::bevy_ecs::spawn::Spawn($b),
+            $crate::ecs::bevy_ecs::spawn::Spawn($c),
+            $crate::ecs::bevy_ecs::spawn::Spawn($d),
+            $crate::ecs::bevy_ecs::spawn::Spawn($e),
+            $crate::ecs::bevy_ecs::spawn::Spawn($f),
+            $crate::ecs::bevy_ecs::spawn::Spawn($g),
         )
     };
     ($a:expr, $b:expr, $c:expr, $d:expr, $e:expr, $f:expr, $g:expr, $h:expr) => {
         (
-            $crate::spawn::Spawn($a),
-            $crate::spawn::Spawn($b),
-            $crate::spawn::Spawn($c),
-            $crate::spawn::Spawn($d),
-            $crate::spawn::Spawn($e),
-            $crate::spawn::Spawn($f),
-            $crate::spawn::Spawn($g),
-            $crate::spawn::Spawn($h),
+            $crate::ecs::bevy_ecs::spawn::Spawn($a),
+            $crate::ecs::bevy_ecs::spawn::Spawn($b),
+            $crate::ecs::bevy_ecs::spawn::Spawn($c),
+            $crate::ecs::bevy_ecs::spawn::Spawn($d),
+            $crate::ecs::bevy_ecs::spawn::Spawn($e),
+            $crate::ecs::bevy_ecs::spawn::Spawn($f),
+            $crate::ecs::bevy_ecs::spawn::Spawn($g),
+            $crate::ecs::bevy_ecs::spawn::Spawn($h),
         )
     };
     ($a:expr, $b:expr, $c:expr, $d:expr, $e:expr, $f:expr, $g:expr, $h:expr, $i:expr) => {
         (
-            $crate::spawn::Spawn($a),
-            $crate::spawn::Spawn($b),
-            $crate::spawn::Spawn($c),
-            $crate::spawn::Spawn($d),
-            $crate::spawn::Spawn($e),
-            $crate::spawn::Spawn($f),
-            $crate::spawn::Spawn($g),
-            $crate::spawn::Spawn($h),
-            $crate::spawn::Spawn($i),
+            $crate::ecs::bevy_ecs::spawn::Spawn($a),
+            $crate::ecs::bevy_ecs::spawn::Spawn($b),
+            $crate::ecs::bevy_ecs::spawn::Spawn($c),
+            $crate::ecs::bevy_ecs::spawn::Spawn($d),
+            $crate::ecs::bevy_ecs::spawn::Spawn($e),
+            $crate::ecs::bevy_ecs::spawn::Spawn($f),
+            $crate::ecs::bevy_ecs::spawn::Spawn($g),
+            $crate::ecs::bevy_ecs::spawn::Spawn($h),
+            $crate::ecs::bevy_ecs::spawn::Spawn($i),
         )
     };
     ($a:expr, $b:expr, $c:expr, $d:expr, $e:expr, $f:expr, $g:expr, $h:expr, $i:expr, $j:expr) => {
         (
-            $crate::spawn::Spawn($a),
-            $crate::spawn::Spawn($b),
-            $crate::spawn::Spawn($c),
-            $crate::spawn::Spawn($d),
-            $crate::spawn::Spawn($e),
-            $crate::spawn::Spawn($f),
-            $crate::spawn::Spawn($g),
-            $crate::spawn::Spawn($h),
-            $crate::spawn::Spawn($i),
-            $crate::spawn::Spawn($j),
+            $crate::ecs::bevy_ecs::spawn::Spawn($a),
+            $crate::ecs::bevy_ecs::spawn::Spawn($b),
+            $crate::ecs::bevy_ecs::spawn::Spawn($c),
+            $crate::ecs::bevy_ecs::spawn::Spawn($d),
+            $crate::ecs::bevy_ecs::spawn::Spawn($e),
+            $crate::ecs::bevy_ecs::spawn::Spawn($f),
+            $crate::ecs::bevy_ecs::spawn::Spawn($g),
+            $crate::ecs::bevy_ecs::spawn::Spawn($h),
+            $crate::ecs::bevy_ecs::spawn::Spawn($i),
+            $crate::ecs::bevy_ecs::spawn::Spawn($j),
         )
     };
     ($a:expr, $b:expr, $c:expr, $d:expr, $e:expr, $f:expr, $g:expr, $h:expr, $i:expr, $j:expr, $k:expr) => {
         (
-            $crate::spawn::Spawn($a),
-            $crate::spawn::Spawn($b),
-            $crate::spawn::Spawn($c),
-            $crate::spawn::Spawn($d),
-            $crate::spawn::Spawn($e),
-            $crate::spawn::Spawn($f),
-            $crate::spawn::Spawn($g),
-            $crate::spawn::Spawn($h),
-            $crate::spawn::Spawn($i),
-            $crate::spawn::Spawn($j),
-            $crate::spawn::Spawn($k),
+            $crate::ecs::bevy_ecs::spawn::Spawn($a),
+            $crate::ecs::bevy_ecs::spawn::Spawn($b),
+            $crate::ecs::bevy_ecs::spawn::Spawn($c),
+            $crate::ecs::bevy_ecs::spawn::Spawn($d),
+            $crate::ecs::bevy_ecs::spawn::Spawn($e),
+            $crate::ecs::bevy_ecs::spawn::Spawn($f),
+            $crate::ecs::bevy_ecs::spawn::Spawn($g),
+            $crate::ecs::bevy_ecs::spawn::Spawn($h),
+            $crate::ecs::bevy_ecs::spawn::Spawn($i),
+            $crate::ecs::bevy_ecs::spawn::Spawn($j),
+            $crate::ecs::bevy_ecs::spawn::Spawn($k),
         )
     };
 
@@ -620,17 +620,17 @@ macro_rules! recursive_spawn {
         $g:expr, $h:expr, $i:expr, $j:expr, $k:expr, $($rest:expr),*
     ) => {
         (
-            $crate::spawn::Spawn($a),
-            $crate::spawn::Spawn($b),
-            $crate::spawn::Spawn($c),
-            $crate::spawn::Spawn($d),
-            $crate::spawn::Spawn($e),
-            $crate::spawn::Spawn($f),
-            $crate::spawn::Spawn($g),
-            $crate::spawn::Spawn($h),
-            $crate::spawn::Spawn($i),
-            $crate::spawn::Spawn($j),
-            $crate::spawn::Spawn($k),
+            $crate::ecs::bevy_ecs::spawn::Spawn($a),
+            $crate::ecs::bevy_ecs::spawn::Spawn($b),
+            $crate::ecs::bevy_ecs::spawn::Spawn($c),
+            $crate::ecs::bevy_ecs::spawn::Spawn($d),
+            $crate::ecs::bevy_ecs::spawn::Spawn($e),
+            $crate::ecs::bevy_ecs::spawn::Spawn($f),
+            $crate::ecs::bevy_ecs::spawn::Spawn($g),
+            $crate::ecs::bevy_ecs::spawn::Spawn($h),
+            $crate::ecs::bevy_ecs::spawn::Spawn($i),
+            $crate::ecs::bevy_ecs::spawn::Spawn($j),
+            $crate::ecs::bevy_ecs::spawn::Spawn($k),
             $crate::recursive_spawn!($($rest),*)
         )
     };
@@ -639,7 +639,7 @@ macro_rules! recursive_spawn {
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
 
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         name::Name,
         prelude::{ChildOf, Children, RelationshipTarget},
         relationship::RelatedSpawner,

@@ -1,16 +1,6 @@
 extern crate self as falx_runtime;
 extern crate alloc;
 
-// Keep the vendored modules' original paths without building extra runtime crates.
-extern crate self as bevy_ecs;
-extern crate self as bevy_platform;
-extern crate self as bevy_utils;
-extern crate self as bevy_tasks;
-extern crate self as bevy_ptr;
-mod bevy_imports;
-#[doc(hidden)]
-pub use bevy_imports::*;
-
 #[path = "application/application.rs"]
 pub mod application;
 #[path = "ecs/ecs.rs"]

@@ -1,10 +1,10 @@
 use core::{any::TypeId, iter};
 
-use bevy_ptr::{MovingPtr, OwningPtr};
+use crate::foundation::ptr::{MovingPtr, OwningPtr};
 use core::mem::MaybeUninit;
 use variadics_please::all_tuples_enumerated;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     bundle::{Bundle, BundleFromComponents, DynamicBundle, NoBundleEffect},
     component::{Component, ComponentId, Components, ComponentsRegistrator, StorageType},
     world::EntityWorldMut,
@@ -135,7 +135,7 @@ macro_rules! tuple_impl {
             )]
             #[inline(always)]
             unsafe fn get_components(ptr: MovingPtr<'_, Self>, func: &mut impl FnMut(StorageType, OwningPtr<'_>)) {
-                bevy_ptr::deconstruct_moving_ptr!({
+                crate::foundation::ptr::deconstruct_moving_ptr!({
                     let tuple { $($index: $alias,)* } = ptr;
                 });
                 #[allow(
@@ -154,7 +154,7 @@ macro_rules! tuple_impl {
             )]
             #[inline(always)]
             unsafe fn apply_effect(ptr: MovingPtr<'_, MaybeUninit<Self>>, entity: &mut EntityWorldMut) {
-                bevy_ptr::deconstruct_moving_ptr!({
+                crate::foundation::ptr::deconstruct_moving_ptr!({
                     let MaybeUninit::<tuple> { $($index: $alias,)* } = ptr;
                 });
                 #[allow(

@@ -22,7 +22,7 @@ use core::{
 
 use async_task::{Runnable, Task};
 use atomic_waker::AtomicWaker;
-use bevy_platform::sync::{Arc, LazyLock};
+use crate::platform::sync::{Arc, LazyLock};
 use futures_lite::FutureExt;
 
 /// An async executor.
@@ -482,7 +482,7 @@ impl<const C: usize> State<C> {
 mod different_executor_tests {
     use core::cell::Cell;
 
-    use bevy_tasks::{
+    use crate::foundation::tasks::{
         block_on,
         futures_lite::{pending, poll_once},
     };
@@ -529,7 +529,7 @@ mod drop_tests {
     use core::task::{Poll, Waker};
     use std::sync::Mutex;
 
-    use bevy_platform::sync::LazyLock;
+    use crate::platform::sync::LazyLock;
     use futures_lite::future;
 
     use super::{Executor, Task};

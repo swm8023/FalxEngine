@@ -1,8 +1,8 @@
 use alloc::vec::Vec;
-use bevy_ptr::ConstNonNull;
+use crate::foundation::ptr::ConstNonNull;
 use core::ptr::NonNull;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::{Archetype, ArchetypeCreated, ArchetypeId, Archetypes, ARCHETYPE_CREATED},
     bundle::{Bundle, BundleId, BundleInfo},
     change_detection::{MaybeLocation, Tick},

@@ -1,10 +1,10 @@
 use alloc::{boxed::Box, vec::Vec};
-use bevy_platform::cell::SyncCell;
-use bevy_utils::prelude::DebugName;
+use crate::platform::base::cell::SyncCell;
+use crate::foundation::utils::DebugName;
 use smallvec::SmallVec;
 use variadics_please::all_tuples;
 
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::{CheckChangeTicks, Tick},
     component::Mutable,
     prelude::QueryBuilder,
@@ -19,7 +19,7 @@ use crate::{
 };
 
 #[expect(deprecated, reason = "`FilteredResources` will be removed.")]
-use crate::world::{
+use crate::ecs::bevy_ecs::world::{
     FilteredResources, FilteredResourcesBuilder, FilteredResourcesMut, FilteredResourcesMutBuilder,
 };
 
@@ -30,7 +30,7 @@ use super::{Res, ResMut, RunSystemError, SystemState, SystemStateFlags};
 /// A builder that can create a [`SystemParam`].
 ///
 /// ```
-/// # use bevy_ecs::{
+/// # use falx_runtime::ecs::bevy_ecs::{
 /// #     prelude::*,
 /// #     system::{SystemParam, ParamBuilder},
 /// # };
@@ -47,7 +47,7 @@ use super::{Res, ResMut, RunSystemError, SystemState, SystemStateFlags};
 ///     // with a builder for each parameter.
 ///     // Note that the builder for a system must be a tuple,
 ///     // even if there is only one parameter.
-/// #   let _system: bevy_ecs::system::IntoBuilderSystem<fn(MyParam), (), (), _, _> =
+/// #   let _system: falx_runtime::ecs::bevy_ecs::system::IntoBuilderSystem<fn(MyParam), (), (), _, _> =
 ///     (builder,)
 ///         .build_system(some_system);
 /// }
@@ -101,7 +101,7 @@ use super::{Res, ResMut, RunSystemError, SystemState, SystemStateFlags};
 /// for common system parameters that can be used to guide closure parameter inference.
 ///
 /// [`QueryParamBuilder`] can build a [`Query`] to add additional filters,
-/// or to configure the components available to [`FilteredEntityRef`](crate::world::FilteredEntityRef) or [`FilteredEntityMut`](crate::world::FilteredEntityMut).
+/// or to configure the components available to [`FilteredEntityRef`](crate::ecs::bevy_ecs::world::FilteredEntityRef) or [`FilteredEntityMut`](crate::ecs::bevy_ecs::world::FilteredEntityMut).
 /// You can also use a [`QueryState`] to build a [`Query`].
 ///
 /// [`LocalBuilder`] can build a [`Local`] to supply the initial value for the `Local`.
@@ -174,7 +174,7 @@ pub unsafe trait SystemParamBuilder<P: SystemParam>: Sized {
 /// ## Example
 ///
 /// ```
-/// # use bevy_ecs::{
+/// # use falx_runtime::ecs::bevy_ecs::{
 /// #     prelude::*,
 /// #     system::{SystemParam, ParamBuilder},
 /// # };
@@ -500,12 +500,12 @@ unsafe impl<'w, 's, D: QueryData + 'static, F: QueryFilter + 'static>
 /// A [`SystemParamBuilder`] for a [`Query`].
 /// This takes a closure accepting an `&mut` [`QueryBuilder`] and uses the builder to construct the query's state.
 /// This can be used to add additional filters,
-/// or to configure the components available to [`FilteredEntityRef`](crate::world::FilteredEntityRef) or [`FilteredEntityMut`](crate::world::FilteredEntityMut).
+/// or to configure the components available to [`FilteredEntityRef`](crate::ecs::bevy_ecs::world::FilteredEntityRef) or [`FilteredEntityMut`](crate::ecs::bevy_ecs::world::FilteredEntityMut).
 ///
 /// ## Example
 ///
 /// ```
-/// # use bevy_ecs::{
+/// # use falx_runtime::ecs::bevy_ecs::{
 /// #     prelude::*,
 /// #     system::{SystemParam, QueryParamBuilder},
 /// # };
@@ -643,7 +643,7 @@ unsafe impl<P: SystemParam, B: SystemParamBuilder<P>, const N: usize>
 /// # Examples
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, system::*};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, system::*};
 /// #
 /// # #[derive(Component)]
 /// # struct Health;
@@ -776,7 +776,7 @@ unsafe impl<'a, 'w, 's> SystemParamBuilder<DynSystemParam<'w, 's>> for DynParamB
 /// ## Example
 ///
 /// ```
-/// # use bevy_ecs::{
+/// # use falx_runtime::ecs::bevy_ecs::{
 /// #     prelude::*,
 /// #     system::{SystemParam, LocalBuilder, RunSystemOnce},
 /// # };
@@ -937,7 +937,7 @@ unsafe impl<P: SystemParam, B: SystemParamBuilder<P>> SystemParamBuilder<If<P>> 
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         entity::Entities,
         error::Result,
         prelude::{Component, Query},

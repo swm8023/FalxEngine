@@ -1,11 +1,11 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     change_detection::MaybeLocation,
     system::{Command, SystemBuffer, SystemMeta},
     world::{DeferredWorld, World},
 };
 
 use alloc::vec::Vec;
-use bevy_ptr::{OwningPtr, Unaligned};
+use crate::foundation::ptr::{OwningPtr, Unaligned};
 use core::{
     fmt::Debug,
     mem::{size_of, MaybeUninit},
@@ -14,11 +14,11 @@ use core::{
 use log::warn;
 
 #[cfg(feature = "std")]
-use crate::error::{BevyError, ErrorContext};
+use crate::ecs::bevy_ecs::error::{BevyError, ErrorContext};
 #[cfg(feature = "std")]
 use alloc::boxed::Box;
 #[cfg(feature = "std")]
-use bevy_utils::DebugName;
+use crate::foundation::utils::DebugName;
 #[cfg(feature = "std")]
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
@@ -379,7 +379,7 @@ where
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod test {
     use super::*;
-    use crate::{
+    use crate::ecs::bevy_ecs::{
         component::Component,
         error::{BevyError, ErrorContext, FallbackErrorHandler},
         resource::Resource,

@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::Archetype,
     change_detection::{ComponentTicks, MaybeLocation, Tick},
     component::{Component, ComponentId, Mutable},
@@ -30,7 +30,7 @@ use core::{
 /// Disjoint mutable access.
 ///
 /// ```
-/// # use bevy_ecs::prelude::*;
+/// # use falx_runtime::ecs::bevy_ecs::prelude::*;
 /// # #[derive(Component)] pub struct A;
 /// fn disjoint_system(
 ///     query1: Query<EntityMut, With<A>>,
@@ -38,10 +38,10 @@ use core::{
 /// ) {
 ///     // ...
 /// }
-/// # bevy_ecs::system::assert_is_system(disjoint_system);
+/// # falx_runtime::ecs::bevy_ecs::system::assert_is_system(disjoint_system);
 /// ```
 ///
-/// [`EntityWorldMut`]: crate::world::EntityWorldMut
+/// [`EntityWorldMut`]: crate::ecs::bevy_ecs::world::EntityWorldMut
 pub struct EntityMut<'w> {
     cell: UnsafeEntityCell<'w>,
 }
@@ -193,7 +193,7 @@ impl<'w> EntityMut<'w> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Component)]
     /// struct X(usize);
@@ -223,13 +223,13 @@ impl<'w> EntityMut<'w> {
     }
 
     /// Returns components for the current entity that match the query `Q`.
-    /// In the case of conflicting [`QueryData`](crate::query::QueryData), unregistered components, or missing components,
+    /// In the case of conflicting [`QueryData`](crate::ecs::bevy_ecs::query::QueryData), unregistered components, or missing components,
     /// this will return a [`QueryAccessError`]
     ///
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Component)]
     /// struct X(usize);
@@ -243,7 +243,7 @@ impl<'w> EntityMut<'w> {
     /// let (mut x, mut y) = entity.get_components_mut::<(&mut X, &mut Y)>().unwrap();
     /// ```
     ///
-    /// Note that this does an O(n^2) check that the [`QueryData`](crate::query::QueryData) does not conflict. If performance is a
+    /// Note that this does an O(n^2) check that the [`QueryData`](crate::ecs::bevy_ecs::query::QueryData) does not conflict. If performance is a
     /// consideration you should use [`Self::get_components_mut_unchecked`] instead.
     pub fn get_components_mut<Q: ReleaseStateQueryData + SingleEntityQueryData>(
         &mut self,
@@ -261,7 +261,7 @@ impl<'w> EntityMut<'w> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Component)]
     /// struct X(usize);
@@ -308,7 +308,7 @@ impl<'w> EntityMut<'w> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// #[derive(Component)]
     /// struct X(usize);
@@ -324,7 +324,7 @@ impl<'w> EntityMut<'w> {
     /// ```
     ///
     /// ```should_panic
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component)]
     /// # struct X(usize);
@@ -430,7 +430,7 @@ impl<'w> EntityMut<'w> {
     /// use this in cases where the actual component types are not known at
     /// compile time.**
     ///
-    /// [`EntityWorldMut::get_change_ticks`]: crate::world::EntityWorldMut::get_change_ticks
+    /// [`EntityWorldMut::get_change_ticks`]: crate::ecs::bevy_ecs::world::EntityWorldMut::get_change_ticks
     #[inline]
     pub fn get_change_ticks_by_id(&self, component_id: ComponentId) -> Option<ComponentTicks> {
         self.as_readonly().get_change_ticks_by_id(component_id)
@@ -514,7 +514,7 @@ impl<'w> EntityMut<'w> {
     /// ## Single [`ComponentId`]
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component, PartialEq, Debug)]
     /// # pub struct Foo(i32);
@@ -534,7 +534,7 @@ impl<'w> EntityMut<'w> {
     /// ## Array of [`ComponentId`]s
     ///
     /// ```
-    /// # use bevy_ecs::prelude::*;
+    /// # use falx_runtime::ecs::bevy_ecs::prelude::*;
     /// #
     /// # #[derive(Component, PartialEq, Debug)]
     /// # pub struct X(i32);
@@ -559,7 +559,7 @@ impl<'w> EntityMut<'w> {
     /// ## Slice of [`ComponentId`]s
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, component::ComponentId, change_detection::MutUntyped};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, component::ComponentId, change_detection::MutUntyped};
     /// #
     /// # #[derive(Component, PartialEq, Debug)]
     /// # pub struct X(i32);
@@ -583,8 +583,8 @@ impl<'w> EntityMut<'w> {
     /// ## `HashSet` of [`ComponentId`]s
     ///
     /// ```
-    /// # use bevy_platform::collections::HashSet;
-    /// # use bevy_ecs::{prelude::*, component::ComponentId};
+    /// # use falx_runtime::foundation::collections::HashSet;
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, component::ComponentId};
     /// #
     /// # #[derive(Component, PartialEq, Debug)]
     /// # pub struct X(i32);

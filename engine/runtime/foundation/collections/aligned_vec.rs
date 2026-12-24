@@ -19,7 +19,7 @@ use core::{
 /// A vector of bytes that dynamically aligns its memory to the specified alignment.
 ///
 /// ```
-/// # use bevy_platform::collections::AlignedVec;
+/// # use falx_runtime::foundation::collections::AlignedVec;
 /// let bytes = AlignedVec::with_capacity(4096, 1);
 /// assert_eq!(bytes.as_ptr().align_offset(4096), 0);
 /// ```
@@ -69,7 +69,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     /// let mut vec = AlignedVec::new(16);
     /// ```
     #[inline]
@@ -84,7 +84,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     /// let mut vec = AlignedVec::with_capacity(16, 10);
     ///
     /// // The vector contains no items, even though it has capacity for more
@@ -164,7 +164,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     /// let mut v = AlignedVec::new(16);
     /// v.extend_from_slice(&[1, 2, 3, 4]);
     ///
@@ -259,7 +259,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     /// let mut vec = AlignedVec::with_capacity(16, 10);
     /// vec.extend_from_slice(&[1, 2, 3]);
     /// assert_eq!(vec.capacity(), 10);
@@ -287,7 +287,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     /// // Allocate 1-aligned vector big enough for 4 bytes.
     /// let size = 4;
     /// let mut x = AlignedVec::with_capacity(1, size);
@@ -313,7 +313,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     /// let mut vec = AlignedVec::new(16);
     /// vec.extend_from_slice(&[1, 2, 3, 4, 5]);
     /// assert_eq!(vec.as_mut_slice().len(), 5);
@@ -344,7 +344,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     /// let mut x = AlignedVec::new(16);
     /// x.extend_from_slice(&[1, 2, 4]);
     /// let x_ptr = x.as_ptr();
@@ -366,7 +366,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     /// let mut vec = AlignedVec::new(16);
     /// vec.extend_from_slice(&[1, 2, 3, 4, 5]);
     /// assert_eq!(vec.as_slice().len(), 5);
@@ -384,7 +384,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     /// let vec = AlignedVec::with_capacity(16, 10);
     /// assert_eq!(vec.capacity(), 10);
     /// ```
@@ -405,7 +405,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     ///
     /// let mut vec = AlignedVec::new(16);
     /// vec.push(1);
@@ -466,7 +466,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     ///
     /// let mut vec = AlignedVec::new(16);
     /// vec.push(1);
@@ -511,7 +511,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     ///
     /// let mut vec = AlignedVec::new(16);
     /// vec.push(3);
@@ -542,7 +542,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     ///
     /// let mut v = Vec::new();
     /// assert!(v.is_empty());
@@ -560,7 +560,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     ///
     /// let mut a = AlignedVec::new(16);
     /// a.extend_from_slice(&[1, 2, 3]);
@@ -588,7 +588,7 @@ impl AlignedVec {
     ///
     /// ```
     /// # use std::alloc::{Layout, dealloc};
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     ///
     /// let mut x = AlignedVec::new(16);
     /// x.extend_from_slice(&[1, 2, 3]);
@@ -613,7 +613,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     ///
     /// let mut vec = AlignedVec::new(16);
     /// vec.push(1);
@@ -638,7 +638,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     ///
     /// let mut vec = AlignedVec::new(16);
     /// vec.extend_from_slice(&[1, 2, 3]);
@@ -664,7 +664,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     ///
     /// let mut vec = AlignedVec::new(16);
     /// vec.extend_from_slice(&[1, 2]);
@@ -717,7 +717,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     ///
     /// let mut vec = AlignedVec::new(16);
     /// vec.push(1);
@@ -756,7 +756,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     /// let mut vec = AlignedVec::with_capacity(16, 3);
     /// vec.extend_from_slice(&[1, 2, 3]);
     ///
@@ -784,7 +784,7 @@ impl AlignedVec {
     ///
     /// # Examples
     /// ```
-    /// # use bevy_platform::collections::AlignedVec;
+    /// # use falx_runtime::foundation::collections::AlignedVec;
     /// let mut v = AlignedVec::new(2);
     /// v.extend_from_slice(&[1, 2, 3, 4]);
     ///
@@ -848,7 +848,7 @@ impl AlignedVec {
     /// # Example
     ///
     /// ```
-    /// use bevy_platform::collections::AlignedVec;
+    /// use falx_runtime::foundation::collections::AlignedVec;
     ///
     /// let mut v: AlignedVec = AlignedVec::new(16);
     /// for i in 1..=5 {
@@ -892,7 +892,7 @@ impl AlignedVec {
     /// # Example
     ///
     /// ```
-    /// use bevy_platform::collections::AlignedVec;
+    /// use falx_runtime::foundation::collections::AlignedVec;
     ///
     /// let mut v: AlignedVec = AlignedVec::new(16);
     /// for i in 1..=5 {

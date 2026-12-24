@@ -2,17 +2,17 @@
 
 pub use thread::sleep;
 
-crate::cfg::switch! {
+crate::platform::base::cfg::switch! {
     // TODO: use browser timeouts based on ScheduleRunnerPlugin::build
-    // crate::cfg::web => { ... }
-    crate::cfg::std => {
+    // crate::platform::base::cfg::web => { ... }
+    crate::platform::base::cfg::std => {
         use std::thread;
     }
     _ => {
         mod fallback {
             use core::{hint::spin_loop, time::Duration};
 
-            use crate::time::Instant;
+            use crate::platform::time::Instant;
 
             /// Puts the current thread to sleep for at least the specified amount of time.
             ///

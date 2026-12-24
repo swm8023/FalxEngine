@@ -1,4 +1,4 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     archetype::Archetype,
     change_detection::{ComponentTicks, MaybeLocation, MutUntyped, Tick},
     component::{Component, ComponentId, Mutable},
@@ -7,7 +7,7 @@ use crate::{
     world::{unsafe_world_cell::UnsafeEntityCell, EntityMut, EntityRef, Mut, Ref},
 };
 
-use bevy_ptr::Ptr;
+use crate::foundation::ptr::Ptr;
 use core::{
     any::TypeId,
     cmp::Ordering,
@@ -17,12 +17,12 @@ use thiserror::Error;
 
 /// Provides read-only access to a single entity and some of its components defined by the contained [`Access`].
 ///
-/// To define the access when used as a [`QueryData`](crate::query::QueryData),
-/// use a [`QueryBuilder`](crate::query::QueryBuilder) or [`QueryParamBuilder`](crate::system::QueryParamBuilder).
-/// The [`FilteredEntityRef`] must be the entire [`QueryData`](crate::query::QueryData), and not nested inside a tuple with other data.
+/// To define the access when used as a [`QueryData`](crate::ecs::bevy_ecs::query::QueryData),
+/// use a [`QueryBuilder`](crate::ecs::bevy_ecs::query::QueryBuilder) or [`QueryParamBuilder`](crate::ecs::bevy_ecs::system::QueryParamBuilder).
+/// The [`FilteredEntityRef`] must be the entire [`QueryData`](crate::ecs::bevy_ecs::query::QueryData), and not nested inside a tuple with other data.
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, world::FilteredEntityRef};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, world::FilteredEntityRef};
 /// #
 /// # #[derive(Component)]
 /// # struct A;
@@ -288,7 +288,7 @@ unsafe impl EntityEquivalent for FilteredEntityRef<'_, '_> {}
 /// ### Example Usage
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, world::{FilteredEntityMut, UnsafeFilteredEntityMut}};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, world::{FilteredEntityMut, UnsafeFilteredEntityMut}};
 /// #
 /// # #[derive(Component)]
 /// # struct A;
@@ -339,12 +339,12 @@ impl<'w, 's> UnsafeFilteredEntityMut<'w, 's> {
 
 /// Provides mutable access to a single entity and some of its components defined by the contained [`Access`].
 ///
-/// To define the access when used as a [`QueryData`](crate::query::QueryData),
-/// use a [`QueryBuilder`](crate::query::QueryBuilder) or [`QueryParamBuilder`](crate::system::QueryParamBuilder).
+/// To define the access when used as a [`QueryData`](crate::ecs::bevy_ecs::query::QueryData),
+/// use a [`QueryBuilder`](crate::ecs::bevy_ecs::query::QueryBuilder) or [`QueryParamBuilder`](crate::ecs::bevy_ecs::system::QueryParamBuilder).
 /// The `FilteredEntityMut` must be the entire `QueryData`, and not nested inside a tuple with other data.
 ///
 /// ```
-/// # use bevy_ecs::{prelude::*, world::FilteredEntityMut};
+/// # use falx_runtime::ecs::bevy_ecs::{prelude::*, world::FilteredEntityMut};
 /// #
 /// # #[derive(Component)]
 /// # struct A;
@@ -532,7 +532,7 @@ impl<'w, 's> FilteredEntityMut<'w, 's> {
     /// # Example
     ///
     /// ```
-    /// # use bevy_ecs::{prelude::*, world::FilteredEntityMut};
+    /// # use falx_runtime::ecs::bevy_ecs::{prelude::*, world::FilteredEntityMut};
     /// #
     /// #[derive(Component)]
     /// struct X(usize);

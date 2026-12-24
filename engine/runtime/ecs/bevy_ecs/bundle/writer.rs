@@ -1,10 +1,10 @@
-use crate::{
+use crate::ecs::bevy_ecs::{
     component::{Component, ComponentId, Components, ComponentsRegistrator},
     relationship::RelationshipHookMode,
     world::EntityWorldMut,
 };
 use alloc::vec::Vec;
-use bevy_ptr::OwningPtr;
+use crate::foundation::ptr::OwningPtr;
 use bumpalo::Bump;
 use core::{alloc::Layout, ptr::NonNull};
 
@@ -180,7 +180,7 @@ impl<'a> BundleWriter<'a> {
 
 #[cfg(all(test, feature = "upstream_tests", feature = "upstream_tests"))]
 mod tests {
-    use crate::{bundle::BundleScratch, component::Component, name::Name, world::World};
+    use crate::ecs::bevy_ecs::{bundle::BundleScratch, component::Component, name::Name, world::World};
 
     #[test]
     fn write_component() {
