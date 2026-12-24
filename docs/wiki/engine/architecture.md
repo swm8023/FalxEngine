@@ -11,7 +11,10 @@
 ## Runtime、Editor 与 Tools 边界
 
 - `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`（内联最小化 `bevy_ecs 0.20.1`）、`input`、`platform`、`filesystem`、`fileloader`、`scene`、`ui`（Bevy 风格屏幕空间 ECS-UI）、`gameplay`（`PlaySession`、世界访问与玩法模块宿主）、`render`（按严格单向分层 `rhi` ← `render/graph` ← `render/scene_draw` ← `render/features` ← `render/pipeline` 组织，含 `UiRenderFeature`）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml) · [Gameplay 与 ECS-UI](gameplay-and-ui.md)
-- [falx-gameplay](../../../engine/gameplay/lib.rs) 依赖 `falx-runtime` 和 `bevy_ecs`，将工程 Rust 行为编译为实例工厂。完整包静态链接，编辑器在进入 Play 前加载，云包按签名清单安装。详见[加载边界](gameplay-and-ui.md#编辑器和发行包怎样加载玩法)。
+  - [Foundation](../../../engine/runtime/foundation/foundation.rs) 提供 [容器和类型索引](../../../engine/runtime/foundation/collections/mod.rs)、哈希、指针、任务执行、数学、二进制读写和日志。这里的 `HashMap` 默认使用固定哈希器。使用方按需选择容器，现有标准库映射保持原有行为。
+  - [Platform](../../../engine/runtime/platform/platform.rs) 处理时钟、线程、同步、系统目录和宿主服务。原生和 Web 通过同一入口读取 [Instant](../../../engine/runtime/platform/bevy_platform/time/mod.rs)。
+  - [ECS](../../../engine/runtime/ecs/ecs.rs) 管理实体、存储、查询和系统调度。Runtime 只有一份包清单，原有 `bevy_*` 目录直接存放源码。[兼容导入](../../../engine/runtime/bevy_imports.rs)让本地 Bevy 继续使用原有路径，Falx 新代码通过 `crate::foundation`、`crate::platform` 和 `crate::ecs` 访问对应模块。
+- [falx-gameplay](../../../engine/gameplay/lib.rs) 依赖 `falx-runtime`，将工程 Rust 行为编译为实例工厂。工程中的 `bevy_ecs` 导入名指向同一个运行时。完整包静态链接，编辑器在进入 Play 前加载，云包按签名清单安装。详见[加载边界](gameplay-and-ui.md#编辑器和发行包怎样加载玩法)。
 - `engine/macros/render-graph/`（`falx-rg-macros`）：轻量独立过程宏 crate，向 `falx-runtime` 提供 `#[derive(RgPassParams)]`（含 `#[rg(from_blackboard)]` 与按名绑定展开），与渲染图内核解耦。 [RenderGraph 宏清单](../../../engine/macros/render-graph/Cargo.toml)
 - `engine/tools/resource-build/`（`falx-build`）：基于磁盘 `WorkspaceStore` / `DiskCooker` 的目录工程流式扫描、`.meta` 规则管理（平台默认与显式覆写分离、块压缩尺寸对齐）、glTF/GLB 与 PNG/JPG/HDR 导入、纯 Rust BC1/3/4/5/7 与 ASTC 4x4/6x6 编码/解码、IBL 预计算、`.falx/cache/<platform>/<uid>.fcook` + `index.json` 懒构建缓存及多 `.fpak` v3 打包器。 [资源构建](../../../engine/tools/resource-build/Cargo.toml)
 - `engine/tools/shader-build/`（`falx-shader-build`）：WESL 模块链接、Naga 校验与反射、材质/管线变体笛卡尔积展开，以及 Web WGSL、DX12 SM6 DXIL（DXC）与 Vulkan SPIR-V 离线产物编译。 [Shader 构建](../../../engine/tools/shader-build/Cargo.toml)

@@ -22,7 +22,26 @@ fn sources(path: &Path, h: &mut DefaultHasher) {
         }
     }
 }
+// Keep the original cfg gates local to the runtime build. In particular,
+// bevy_utils/parallel enables thread-local queues, not multi-threaded ECS.
+fn bevy_cfg() {
+    println!("cargo:rustc-check-cfg=cfg(docsrs_dep)");
+    println!(
+        r#"cargo:rustc-check-cfg=cfg(feature, values("std", "alloc", "parallel", "web", "falx_monitor"))"#
+    );
+    for flag in ["std", "alloc", "parallel"] {
+        println!("cargo:rustc-cfg=feature=\"{flag}\"");
+    }
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
+        println!("cargo:rustc-cfg=feature=\"web\"");
+    }
+    if cfg!(feature = "ecs-monitor") {
+        println!(r#"cargo:rustc-cfg=feature="falx_monitor""#);
+    }
+}
+
 fn main() {
+    bevy_cfg();
     let mut h = DefaultHasher::new();
     let compiler = Command::new(env::var_os("RUSTC").unwrap())
         .arg("-vV")
@@ -40,9 +59,20 @@ fn main() {
     ] {
         env::var_os(key).hash(&mut h);
     }
-    for path in [".", "../macros/component", "../third_party/glam/src"] {
+    for path in [
+        ".",
+        "../macros/component",
+        "../macros/bevy_ecs_macros/Cargo.toml",
+        "../macros/bevy_ecs_macro_logic/Cargo.toml",
+        "../macros/bevy_macro_utils/Cargo.toml",
+        "../third_party/glam/src",
+    ] {
         println!("cargo:rerun-if-changed={path}");
-        sources(Path::new(path), &mut h);
+        if Path::new(path).is_dir() {
+            sources(Path::new(path), &mut h);
+        } else {
+            fs::read(path).unwrap().hash(&mut h);
+        }
     }
     println!("cargo:rerun-if-changed=../../Cargo.lock");
     fs::read("../../Cargo.lock").unwrap().hash(&mut h);

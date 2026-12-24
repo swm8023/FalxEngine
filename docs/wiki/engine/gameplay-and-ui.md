@@ -6,7 +6,7 @@
 
 ## ECS 底座与归档策略
 
-- **最小化内联 `bevy_ecs 0.20.1`**：位于 [engine/runtime/ecs/](../../../engine/runtime/ecs/ecs.rs)，以内联目录方式收敛 `bevy_ecs` 及其 7 个必需子 crate（`bevy_ecs_macros`、`bevy_ecs_macro_logic`、`bevy_macro_utils`、`bevy_platform`、`bevy_ptr`、`bevy_tasks`、`bevy_utils`），关闭 `bevy_reflect`、`backtrace`、`trace`、`serialize`、`multi_threaded` 等特性并加入根 `Cargo.toml` 的 `workspace.exclude`，避免与引擎其他 crate 双份编译。
+- [Bevy ECS 0.20.1](../../../engine/runtime/ecs/bevy_ecs/mod.rs) 和共用的基础模块编入同一个 `falx-runtime` 库。组件派生宏在编译时单独构建。[过程宏清单](../../../engine/macros/bevy_ecs_macros/Cargo.toml)、[派生逻辑清单](../../../engine/macros/bevy_ecs_macro_logic/Cargo.toml)和[宏工具清单](../../../engine/macros/bevy_macro_utils/Cargo.toml)都指向 `engine/runtime/ecs` 中的源码。ECS 调度保持单线程。
 - **场景桥接与零回归**：`World`（`engine/runtime/scene/scene.rs`）以 `bevy_ecs::world::World` 持有全部场景实体、`ChildOf`/`Children` 关系与系统资源，继续向 `RenderScene` 输出严格的两桶增量（`Transform` + `RenderState`），保持间接句柄 `AssetHandle<T>` 热更新模型不变。
 - [场景 World](../../../engine/runtime/scene/scene.rs) 里的 `Entity` 只在所属世界中使用。Rust 代码若要跨回调或换图保留引用，在来源世界调用 `entity_handle`，使用时通过 `resolve_entity` 核对实例和实体是否仍有效。
 
@@ -54,7 +54,7 @@ ECS-UI 全部组件作为普通 `bevy_ecs` 组件直接挂在活动 `World` 中�
 
 ## 编写 Rust 行为
 
-直接在工程目录中编辑 Rust 文件。普通工程保存接口拒绝写入 `.rs`，避免把网页提交的代码签名后交给本机执行。每个 `gameplay/**/*.rs` 文件提供一个公开的 `Behavior`，实现 `Default` 和 [GameplayHost](../../../engine/runtime/gameplay/session.rs)。[构建工具](../../../engine/tools/cli/gameplay.rs)读取工程快照，按包路径生成工厂。每次挂载都创建新实例。可以使用 `falx_runtime` 和 `bevy_ecs`，包括 Rust 数学类型、组件派生宏、资源、查询和系统。下面的文件给所属实体增加一个旋转行为。
+直接在工程目录中编辑 Rust 文件。普通工程保存接口拒绝写入 `.rs`，避免把网页提交的代码签名后交给本机执行。每个 `gameplay/**/*.rs` 文件提供一个公开的 `Behavior`，实现 `Default` 和 [GameplayHost](../../../engine/runtime/gameplay/session.rs)。[构建工具](../../../engine/tools/cli/gameplay.rs)读取工程快照，按包路径生成工厂。每次挂载都创建新实例。[原生玩法入口](../../../engine/gameplay/lib.rs)和 Web 的 Rust 编译命令都将 `bevy_ecs` 作为 `falx_runtime` 的别名。旧行为可继续使用 `bevy_ecs::prelude`。新代码可直接导入 `falx_runtime::ecs`。下面的文件给所属实体增加一个旋转行为。
 
 ```rust
 // @property speed float = 0.5

@@ -6,27 +6,64 @@ license.workspace = true
 
 [lib]
 path = "lib.rs"
+# The vendored examples target the upstream standalone crates.
+doctest = false
 
 [features]
 default = []
 remote-gameplay = ["dep:libloading"]
 native-editor = ["remote-gameplay", "pc-vulkan", "profiler", "dep:ash"]
 profiler = []
-ecs-monitor = ["profiler", "bevy_ecs/falx_monitor"]
-wgpu-backend = ["dep:wgpu", "dep:windows", "dep:wasm-bindgen-futures", "web-sys/HtmlCanvasElement"]
+ecs-monitor = ["profiler"]
+wgpu-backend = ["dep:wgpu", "dep:windows", "web-sys/HtmlCanvasElement"]
 pc-vulkan = ["wgpu-backend", "wgpu/vulkan"]
 
 [dependencies]
 falx-component-macros = { path = "../macros/component" }
-bevy_ecs = { workspace = true, default-features = false, features = ["std"] }
-cosmic-text.workspace = true
 falx-rg-macros = { path = "../macros/render-graph" }
+cosmic-text.workspace = true
 glam.workspace = true
 log = { version = "0.4", features = ["std"] }
 ruzstd = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 taffy.workspace = true
+
+# Bevy ECS 0.20.1 and its shared modules compile into this library.
+bevy_ecs_macros = { path = "../macros/bevy_ecs_macros" }
+arrayvec = { version = "0.7.4", default-features = false }
+async-task = { version = "4.4.0", default-features = false }
+atomic-waker = { version = "1", default-features = false }
+bitflags = { version = "2.3", default-features = false, features = ["std"] }
+bumpalo = "3"
+concurrent-queue = { version = "2.5.0", default-features = false, features = ["std"] }
+crossbeam-queue = { version = "0.3", default-features = false, features = ["alloc"] }
+derive_more = { version = "2", default-features = false, features = ["from", "display", "into", "as_ref", "deref", "deref_mut"] }
+disqualified = { version = "1.0", default-features = false, features = ["alloc"] }
+fixedbitset = { version = "0.5", default-features = false, features = ["std"] }
+foldhash = { version = "0.2.0", default-features = false, features = ["std"] }
+futures-lite = { version = "2.0.1", default-features = false, features = ["alloc"] }
+hashbrown = { version = "0.16.1", default-features = false, features = ["equivalent", "raw-entry"] }
+indexmap = { version = "2.5", default-features = false, features = ["std"] }
+nonmax = { version = "0.5.4", default-features = false, features = ["std"] }
+slotmap = { version = "1.0.7", default-features = false }
+smallvec = { version = "1", default-features = false, features = ["union", "const_generics"] }
+spin = { version = "0.12.2", default-features = false, features = ["mutex", "spin_mutex", "rwlock", "once", "lazy", "barrier", "std"] }
+thiserror = { version = "2", default-features = false }
+thread_local = { version = "1.0", default-features = false }
+variadics_please = "2.0"
+
+# Preserve the task queue and synchronization fallbacks on targets without all atomics.
+[target.'cfg(not(all(target_has_atomic = "8", target_has_atomic = "16", target_has_atomic = "32", target_has_atomic = "64", target_has_atomic = "ptr")))'.dependencies]
+async-task = { version = "4.4.0", default-features = false, features = ["portable-atomic"] }
+atomic-waker = { version = "1", default-features = false, features = ["portable-atomic"] }
+concurrent-queue = { version = "2.5.0", default-features = false, features = ["portable-atomic"] }
+heapless = { version = "0.9", default-features = false, features = ["portable-atomic"] }
+portable-atomic = { version = "1", default-features = false, features = ["fallback", "std"] }
+spin = { version = "0.12.2", default-features = false, features = ["portable-atomic"] }
+
+[target.'cfg(not(target_has_atomic = "ptr"))'.dependencies]
+portable-atomic-util = { version = "0.2.4", default-features = false, features = ["alloc", "std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { version = "3", default-features = false }
@@ -37,6 +74,7 @@ libloading = { version = "0.8.9", optional = true }
 env_logger = { version = "0.11", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_UI_Shell", "Win32_Foundation", "Win32_Globalization", "Win32_System_Com"] }
 ash = { version = "0.38", default-features = false, optional = true }
 windows = { version = "0.62", optional = true, features = ["Win32_Graphics_Direct3D12"] }
 wgpu = { workspace = true, optional = true, features = ["std", "dx12"] }
@@ -45,8 +83,11 @@ wgpu = { workspace = true, optional = true, features = ["std", "dx12"] }
 wgpu = { workspace = true, optional = true, features = ["std", "vulkan"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-bevy_platform = { workspace = true, features = ["web"] }
+futures-channel = { version = "0.3", features = ["std"], default-features = false}
+js-sys = "0.3"
+web-time = { version = "1.1", default-features = false}
+web-task = "1"
 wgpu = { workspace = true, optional = true, features = ["std", "wgsl", "webgpu"] }
 wasm-bindgen.workspace = true
-wasm-bindgen-futures = { workspace = true, optional = true }
+wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = ["console", "Window", "MediaQueryList"] }

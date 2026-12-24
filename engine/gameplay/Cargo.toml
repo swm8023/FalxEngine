@@ -18,7 +18,6 @@ profiler = ["falx-runtime/profiler"]
 
 [dependencies]
 falx-runtime = { path = "../runtime", default-features = false }
-bevy_ecs.workspace = true
 
 [target.'cfg(windows)'.dependencies.falx-engine]
 path = "windows"

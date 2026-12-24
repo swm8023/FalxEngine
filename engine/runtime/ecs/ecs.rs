@@ -1,6 +1,6 @@
 //! Unified ECS facade backed by vendored minimal `bevy_ecs` (`engine/runtime/ecs/bevy_ecs`).
 
-pub use bevy_ecs;
+pub mod bevy_ecs;
 pub mod document;
 pub mod fields;
 #[cfg(feature = "ecs-monitor")]
@@ -19,17 +19,17 @@ macro_rules! ecs_stage {
         value
     }};
 }
-pub use bevy_ecs::change_detection::{DetectChanges, DetectChangesMut, Mut, Ref, Tick};
-pub use bevy_ecs::component::Component;
-pub use bevy_ecs::entity::Entity;
-pub use bevy_ecs::hierarchy::{ChildOf, Children as BevyChildren};
-pub use bevy_ecs::lifecycle::RemovedComponents;
-pub use bevy_ecs::message::{Message, MessageReader, MessageWriter, Messages};
-pub use bevy_ecs::prelude::{
+pub use self::bevy_ecs::change_detection::{DetectChanges, DetectChangesMut, Mut, Ref, Tick};
+pub use self::bevy_ecs::component::Component;
+pub use self::bevy_ecs::entity::Entity;
+pub use self::bevy_ecs::hierarchy::{ChildOf, Children as BevyChildren};
+pub use self::bevy_ecs::lifecycle::RemovedComponents;
+pub use self::bevy_ecs::message::{Message, MessageReader, MessageWriter, Messages};
+pub use self::bevy_ecs::prelude::{
     Added, Bundle, Changed, Commands, IntoScheduleConfigs, Or, Query, Res, ResMut, Resource,
     Schedule, With, Without,
 };
-pub use bevy_ecs::world::World as EcsWorld;
+pub use self::bevy_ecs::world::World as EcsWorld;
 pub(crate) use ecs_stage;
 
 use crate::foundation::{Error, Result};

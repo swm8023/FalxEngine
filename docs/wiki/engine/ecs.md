@@ -41,7 +41,7 @@ Application                           整个应用
 └─ pipelines / targets                用哪条渲染管线，画到哪个目标
 ```
 
-[Application](../../../engine/runtime/application/application.rs) 管理多个 [scene::World](../../../engine/runtime/scene/scene.rs)。最外层的 `World` 是 Falx 的场景对象。它的 `ecs` 字段才是 [Bevy World](../../../engine/runtime/ecs/bevy_ecs/src/world/mod.rs#L98)，工程里叫 `EcsWorld`。`RenderScene` 保存绘制所需的副本，玩法只改场景一侧。UI 和 3D 共用实体容器，使用各自的布局与绘制路径。
+[Application](../../../engine/runtime/application/application.rs) 管理多个 [scene::World](../../../engine/runtime/scene/scene.rs)。最外层的 `World` 是 Falx 的场景对象。它的 `ecs` 字段才是 [Bevy World](../../../engine/runtime/ecs/bevy_ecs/world/mod.rs#L98)，工程里叫 `EcsWorld`。`RenderScene` 保存绘制所需的副本，玩法只改场景一侧。UI 和 3D 共用实体容器，使用各自的布局与绘制路径。
 
 这里有两种中文都叫“资源”的东西。`InputState` 属于 ECS 的单例资源，按类型拿。模型和贴图属于资产，按 `AssetUid` 或 `AssetHandle<T>` 拿，多个世界可以共用同一份内容。`GameInstance` 则由会话持有，生命周期更长。
 
@@ -60,7 +60,7 @@ Application                           整个应用
 
 跨帧使用实体时，在来源世界调用 `world.entity_handle(entity)` 保存句柄。需要读写组件时，先在目标世界调用 `world.resolve_entity(handle)`。裸 `Entity` 只带索引和代数，两个世界的值可以恰好相同。跨图可保存分数、任务标识等业务值，进入新图后重新查找实体。
 
-参见[槽位定义](../../../engine/editor/web/editor_web.rs)、[实例号与扩展方法](../../../engine/runtime/ecs/ecs.rs)、[实体编码](../../../engine/runtime/ecs/bevy_ecs/src/entity/mod.rs#L560)和[行为绑定](../../../engine/runtime/gameplay/api.rs)。
+参见[槽位定义](../../../engine/editor/web/editor_web.rs)、[实例号与扩展方法](../../../engine/runtime/ecs/ecs.rs)、[实体编码](../../../engine/runtime/ecs/bevy_ecs/entity/mod.rs#L560)和[行为绑定](../../../engine/runtime/gameplay/api.rs)。
 
 ## 3. 从场景文件到第一帧
 
@@ -143,7 +143,7 @@ if let Some(mut local) = world.ecs.get_mut::<falx_runtime::scene::LocalTransform
 
 ### 引擎如何知道哪些数据变了
 
-1. Bevy 用 [Tick](../../../engine/runtime/ecs/bevy_ecs/src/change_detection/tick.rs#L55) 记录组件新增、最近写入的先后。它不是秒数，也不要求每帧只加一。Falx 通过 `Ref<T>.last_changed().is_newer_than(last_sync_tick, this_run)` 比较，避免直接用整数大小处理回绕。
+1. Bevy 用 [Tick](../../../engine/runtime/ecs/bevy_ecs/change_detection/tick.rs#L55) 记录组件新增、最近写入的先后。它不是秒数，也不要求每帧只加一。Falx 通过 `Ref<T>.last_changed().is_newer_than(last_sync_tick, this_run)` 比较，避免直接用整数大小处理回绕。
 2. 移除之后已经查不到组件，因此另外读 `world.ecs.removed::<T>()`。对网格、蒙皮、可见性等变化，用集合去重后组装当前网格描述。
 3. [提取末尾](../../../engine/runtime/render/sync.rs#L263)记录新的 `last_sync_tick`，调用 `clear_trackers()` 推进变更跟踪并轮换移除记录。不要在业务逻辑里提前清理，也不要为了调试再提取一遍。拿到增量后要交给渲染端，丢掉一帧增量可能使两侧状态不一致。
 4. [RenderScene::apply_delta](../../../engine/runtime/render/sync.rs#L404) 先更新矩阵，再增删网格、灯光和环境。网格用连续数组保存，以实体查槽位。删除时把末尾项挪来填洞并修正索引，因此不能长期缓存数组下标。
@@ -195,7 +195,7 @@ fn on_ui_event(&mut self, ctx: &mut GameplayContext<'_>, event: &UiEvent) -> Res
 
 ## 7. 用 Rust 操作 ECS
 
-以下两个例子可在依赖 `falx-runtime` 的 Rust 代码中使用。自定义派生宏的例子还需要当前 crate 能解析 `bevy_ecs`。`falx-runtime` 已有这个依赖，在本工作区另建 crate 时可以使用 `bevy_ecs.workspace = true`。`use` 是导入类型，`&` 表示只读借用，`&mut` 表示可写借用，`?` 把错误返回给调用者。
+以下两个例子可在依赖 `falx-runtime` 的 Rust 代码中使用。用 `falx_runtime::ecs::Component` 派生自定义组件即可。[派生宏](../../../engine/runtime/ecs/bevy_macro_utils/bevy_manifest.rs)会找到运行时内置的 ECS 类型。`use` 是导入类型，`&` 表示只读借用，`&mut` 表示可写借用，`?` 把错误返回给调用者。
 
 ### 实体和组件的增删改查
 
@@ -277,31 +277,33 @@ fn run_example() {
 
 ### 三种“稍后处理”要分清
 
-- [Bevy Commands](../../../engine/runtime/ecs/bevy_ecs/src/system/commands/mod.rs#L40)用于系统里的结构修改。排队后不会立刻改变当前查询。
-- [Bevy Messages](../../../engine/runtime/ecs/bevy_ecs/src/message/messages.rs#L17)是带读者游标的消息缓冲。自行接入时要初始化 `Messages<T>` 并安排每帧一次更新。库另有观察者、事件触发和组件生命周期钩子。Falx 没有装配完整 Bevy App 的自动维护流程。
+- [Bevy Commands](../../../engine/runtime/ecs/bevy_ecs/system/commands/mod.rs#L40)用于系统里的结构修改。排队后不会立刻改变当前查询。
+- [Bevy Messages](../../../engine/runtime/ecs/bevy_ecs/message/messages.rs#L17)是带读者游标的消息缓冲。自行接入时要初始化 `Messages<T>` 并安排每帧一次更新。库另有观察者、事件触发和组件生命周期钩子。Falx 没有装配完整 Bevy App 的自动维护流程。
 - Falx 的 UI 事件和 `DeferredGameplayCmd` 由自己的帧循环传递。写行为时不需要创建 Bevy 消息读者。
 
 ## 8. 数据在内存里怎样组织
 
-从 [ecs.rs](../../../engine/runtime/ecs/ecs.rs) 可以看到，Falx 把本地 `bevy_ecs` 的常用类型重新导出，另加 `WorldInstanceId` 与 `EcsWorldExt`。根 [Cargo.toml](../../../Cargo.toml) 和 [运行时依赖](../../../engine/runtime/Cargo.toml)选择 0.20.1、关闭默认特性、启用 `std`。这里没有引入完整 Bevy 应用、窗口或渲染框架。
+从 [ecs.rs](../../../engine/runtime/ecs/ecs.rs) 可以看到，Falx 把本地 `bevy_ecs` 的常用类型重新导出，另加 `WorldInstanceId` 与 `EcsWorldExt`。[内核入口](../../../engine/runtime/ecs/bevy_ecs/mod.rs)以模块形式编入 [falx-runtime](../../../engine/runtime/Cargo.toml)。变更检测、世界、存储和调度沿用随仓库维护的 Bevy ECS 0.20.1 源码。[构建脚本](../../../engine/runtime/build.rs)保留原有条件编译选项。
+
+查通用容器时看 [foundation/collections](../../../engine/runtime/foundation/collections/mod.rs)。例如组件注册表使用的 `TypeIdHashMap` 根据 Rust 类型查注册信息。查某个实体的组件时，才需要下面的实体位置和存储结构。
 
 ### 从 Entity 找到具体数据
 
 1. **登记类型。** 世界内给组件类型分配 `ComponentId`。把若干组件一次插入时，Bundle 描述这组类型。实体带有索引和代数，世界维护它当前在哪个原型、表和行。
-2. **按组合分组。** [Archetype](../../../engine/runtime/ecs/bevy_ecs/src/archetype.rs) 表示精确相同的一组组件类型。小球、地板和信标可以属于同一组，灯光属于另一组。给球加一个新类型 `SpeedX`，它就转入另一组。只改已有位置的数值不改变分组。
-3. **按列存值。** [Table](../../../engine/runtime/ecs/bevy_ecs/src/storage/table/mod.rs) 是默认存储。同一张表里，一列存一类组件，同行对应同一实体。遍历位置时可连续读同一列。如果增删了表存储组件，可能需要搬行、填洞和更新位置记录。行号不稳定。
-4. **可选稀疏存储。** [SparseSet](../../../engine/runtime/ecs/bevy_ecs/src/storage/sparse_set.rs) 通过稀疏索引定位紧凑数据，适合某些频繁增删的组件。只差稀疏组件的原型可以共用一张表。引擎自定义组件沿用默认表存储。
-5. **查询匹配。** [QueryState](../../../engine/runtime/ecs/bevy_ecs/src/query/state.rs#L79) 记录匹配的表和原型。复用它可以省去反复构造查询状态的工作。`With` 等结构条件能排除整组实体，检查字段值或变化 Tick 通常还要看每个候选。查询顺序不应当作游戏逻辑的固定顺序。
+2. **按组合分组。** [Archetype](../../../engine/runtime/ecs/bevy_ecs/archetype.rs) 表示精确相同的一组组件类型。小球、地板和信标可以属于同一组，灯光属于另一组。给球加一个新类型 `SpeedX`，它就转入另一组。只改已有位置的数值不改变分组。
+3. **按列存值。** [Table](../../../engine/runtime/ecs/bevy_ecs/storage/table/mod.rs) 是默认存储。同一张表里，一列存一类组件，同行对应同一实体。遍历位置时可连续读同一列。如果增删了表存储组件，可能需要搬行、填洞和更新位置记录。行号不稳定。
+4. **可选稀疏存储。** [SparseSet](../../../engine/runtime/ecs/bevy_ecs/storage/sparse_set.rs) 通过稀疏索引定位紧凑数据，适合某些频繁增删的组件。只差稀疏组件的原型可以共用一张表。引擎自定义组件沿用默认表存储。
+5. **查询匹配。** [QueryState](../../../engine/runtime/ecs/bevy_ecs/query/state.rs#L79) 记录匹配的表和原型。复用它可以省去反复构造查询状态的工作。`With` 等结构条件能排除整组实体，检查字段值或变化 Tick 通常还要看每个候选。查询顺序不应当作游戏逻辑的固定顺序。
 
 写自定义组件时要注意，当前版本的 `Component` 要求 `Send + Sync + 'static`。通俗地说，组件要能安全地在线程间传递和共享，不能借用一个即将离开作用域的临时对象。通常用自有的 `String`、数值、集合或有效的资产句柄存数据。把每帧都要变化的生命值存成 `Health(f32)` 的字段，可避免为了变更一次数值反复拆装组件。
 
-相同的道理也适用于资源。[该版本的 Resource](../../../engine/runtime/ecs/bevy_ecs/src/resource.rs#L86) 由专用实体和类型索引支持，从业务角度仍按每个世界一份使用。统计游戏对象时，按 `MeshRenderer`、`UiNode` 或自己的业务标记查询会比数 ECS 内部全部实体更准确。
+相同的道理也适用于资源。[该版本的 Resource](../../../engine/runtime/ecs/bevy_ecs/resource.rs#L86) 由专用实体和类型索引支持，从业务角度仍按每个世界一份使用。统计游戏对象时，按 `MeshRenderer`、`UiNode` 或自己的业务标记查询会比数 ECS 内部全部实体更准确。
 
 ### 为什么有调度器还要读 Application
 
-[Schedule](../../../engine/runtime/ecs/bevy_ecs/src/schedule/schedule.rs#L441) 支持组合系统、排序和延迟命令。Falx 在 [World::update](../../../engine/runtime/scene/scene.rs) 留出调用点。仓库主路径里，输入、UI、实体行为、动画、层级传播和提取都由 Rust 函数显式调用。要改帧顺序，优先读这两个入口。
+[Schedule](../../../engine/runtime/ecs/bevy_ecs/schedule/schedule.rs#L441) 支持组合系统、排序和延迟命令。Falx 在 [World::update](../../../engine/runtime/scene/scene.rs) 留出调用点。仓库主路径里，输入、UI、实体行为、动画、层级传播和提取都由 Rust 函数显式调用。要改帧顺序，优先读这两个入口。
 
-[默认执行器](../../../engine/runtime/ecs/bevy_ecs/src/schedule/executor/mod.rs#L58)在未开启 `multi_threaded` 时使用单线程。这个结论只针对 ECS 调度器。资源流送、渲染任务和图形后端有各自的并发机制。这里也没有开启 Bevy 的反射或通用序列化能力，场景能保存哪些字段由 Falx 的资源格式决定。
+[默认执行器](../../../engine/runtime/ecs/bevy_ecs/schedule/executor/mod.rs#L58)在未开启 `multi_threaded` 时使用单线程。这个结论只针对 ECS 调度器。资源流送、渲染任务和图形后端有各自的并发机制。这里也没有开启 Bevy 的反射或通用序列化能力，场景能保存哪些字段由 Falx 的资源格式决定。
 
 ### 用 ECS Monitor 看存储和耗时
 
@@ -312,7 +314,7 @@ fn run_example() {
 - **Archetype** 显示精确组件组合。`S` 代表 SparseSet。点表号可跳到 **Table**，点关联原型数量可反查。**组件** 页按类型合计实体数，支持按名称或 `#组件编号` 查找。总实体数包含资源实体、UI 和引擎内部实体，通常大于层级树中的对象数。
 - **Table** 是可扩容的列式存储。当前实现没有固定尺寸的 Chunk。总容量按表累加槽位，共用表只算一次。顶部 Table 和 Archetype 显示非空数与总数。勾选 **含空项** 并按空槽最多排序，可找到实体已经迁走、仍保留容量的表。列宽之和只统计密集组件每行的内联字节，不包含堆分配、实体 ID 和变更标记。
 
-[监视器](../../../engine/editor/ui/src/panels/EcsMonitorPanel.tsx)约每 250 ms 读取一次[运行时快照](../../../engine/runtime/ecs/monitor.rs)。选中历史帧只回看耗时，存储页保留冻结时最近的快照。冻结、切走或收起面板会停止计时，继续后重新积累样本。逐系统耗时由[单线程执行器](../../../engine/runtime/ecs/bevy_ecs/src/schedule/executor/single_threaded.rs)记录，未提供计时的其他执行器显示空值。编辑器默认的 `profiler` 功能启用运行时 `ecs-monitor`，普通播放器构建不带此功能。
+[监视器](../../../engine/editor/ui/src/panels/EcsMonitorPanel.tsx)约每 250 ms 读取一次[运行时快照](../../../engine/runtime/ecs/monitor.rs)。选中历史帧只回看耗时，存储页保留冻结时最近的快照。冻结、切走或收起面板会停止计时，继续后重新积累样本。逐系统耗时由[单线程执行器](../../../engine/runtime/ecs/bevy_ecs/schedule/executor/single_threaded.rs)记录，未提供计时的其他执行器显示空值。编辑器默认的 `profiler` 功能启用运行时 `ecs-monitor`，普通播放器构建不带此功能。
 
 ## 9. 编辑、试玩、切图与排错
 
