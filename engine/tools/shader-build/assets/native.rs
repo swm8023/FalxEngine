@@ -47,6 +47,7 @@ pub(super) fn dx12_options(role: &str, bindings: &[Binding]) -> Options {
                 BindingKind::Storage { read_only: false } => &mut uav,
                 BindingKind::Storage { read_only: true }
                 | BindingKind::Texture2D
+                | BindingKind::Texture2DArray
                 | BindingKind::Texture3D
                 | BindingKind::TextureCube
                 | BindingKind::DepthTexture2D => &mut srv,

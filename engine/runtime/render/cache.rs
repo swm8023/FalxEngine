@@ -844,6 +844,7 @@ impl GpuResourceCache {
                     _ => gpu::Binding::Buffer(&mat_buf),
                 },
                 BindingKind::Texture2D
+                | BindingKind::Texture2DArray
                 | BindingKind::Texture3D
                 | BindingKind::TextureCube
                 | BindingKind::DepthTexture2D => match b.name.as_str() {
@@ -941,6 +942,7 @@ impl GpuResourceCache {
                     gpu::Binding::Buffer(&mat_buf)
                 }
                 BindingKind::Texture2D
+                | BindingKind::Texture2DArray
                 | BindingKind::Texture3D
                 | BindingKind::TextureCube
                 | BindingKind::DepthTexture2D => gpu::Binding::Texture(&albedo_view),
@@ -1145,6 +1147,7 @@ fn upload_texture(
 
     let dim = match asset.dimension {
         CookedTextureDimension::D2 => gfx::Dimension::D2,
+        CookedTextureDimension::D2Array => gfx::Dimension::D2Array,
         CookedTextureDimension::Cube => gfx::Dimension::Cube,
     };
     let (bw, bh) = actual_fmt.block_dimensions();
@@ -1205,6 +1208,7 @@ fn upload_texture(
         gpu::ViewDesc {
             dimension: Some(match asset.dimension {
                 CookedTextureDimension::D2 => gpu::ViewDimension::D2,
+                CookedTextureDimension::D2Array => gpu::ViewDimension::D2Array,
                 CookedTextureDimension::Cube => gpu::ViewDimension::Cube,
             }),
             layer_count: Some(asset.layers),
@@ -2058,6 +2062,7 @@ mod tests {
                     BindingKind::Uniform => gpu::BindingKind::Uniform,
                     BindingKind::Storage { read_only } => gpu::BindingKind::Storage { read_only },
                     BindingKind::Texture2D => gpu::BindingKind::Texture2D,
+                    BindingKind::Texture2DArray => gpu::BindingKind::Texture2DArray,
                     BindingKind::Texture3D => gpu::BindingKind::Texture3D,
                     BindingKind::TextureCube => gpu::BindingKind::TextureCube,
                     BindingKind::DepthTexture2D => gpu::BindingKind::DepthTexture2D,

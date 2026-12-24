@@ -1,0 +1,1057 @@
+//! Shader 2.0 binary library (`FLXSHD02`), end-to-end reflection layout,
+//! capability flags, and separated editor UI schema.
+
+use super::MAX_ENTRY;
+use super::material_v2::{MaterialRenderState, MaterialSamplerDesc, ParamValue};
+use super::shader::{Binding, BindingKind, CanonicalBindingSpec, EntryInput, Stage, VariantValue};
+use super::uid::AssetUid;
+use crate::foundation::{
+    Error, Result,
+    binary::{Blake3, Reader, Writer, blake3_256, blake3_u64},
+    ensure,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
+pub const SHADER_LIB_V2_MAGIC: &[u8; 8] = b"FLXSHD02";
+pub const SHADER_LIB_V2_VERSION: u32 = 2;
+pub const MAX_SHADER_NAME: usize = 512;
+pub const MAX_TEXT_FIELD: usize = 4096;
+
+/// Shading Model ID matching `falx::gbuffer` 4-bit GBuffer encoding + Forward-only `CustomForward`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum ShadingModelId {
+    Unlit = 0,
+    #[default]
+    DefaultLit = 1,
+    ClearCoat = 2,
+    Cloth = 3,
+    Anisotropic = 4,
+    Foliage = 5,
+    SpecularTint = 6,
+    Subsurface = 7,
+    /// Custom Forward lighting hook (`eval_custom_lighting`); never writes GBuffer.
+    CustomForward = 255,
+}
+
+impl ShadingModelId {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Unlit),
+            1 => Ok(Self::DefaultLit),
+            2 => Ok(Self::ClearCoat),
+            3 => Ok(Self::Cloth),
+            4 => Ok(Self::Anisotropic),
+            5 => Ok(Self::Foliage),
+            6 => Ok(Self::SpecularTint),
+            7 => Ok(Self::Subsurface),
+            255 => Ok(Self::CustomForward),
+            _ => Err(Error(format!("unknown shading model id {v}"))),
+        }
+    }
+
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "unlit" => Some(Self::Unlit),
+            "default_lit" | "lit" | "standard_lit" => Some(Self::DefaultLit),
+            "clear_coat" | "clearcoat" => Some(Self::ClearCoat),
+            "cloth" => Some(Self::Cloth),
+            "anisotropic" | "aniso" => Some(Self::Anisotropic),
+            "foliage" => Some(Self::Foliage),
+            "specular_tint" | "speculartint" => Some(Self::SpecularTint),
+            "subsurface" | "sss" | "skin" => Some(Self::Subsurface),
+            "custom_forward" | "custom" => Some(Self::CustomForward),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unlit => "unlit",
+            Self::DefaultLit => "default_lit",
+            Self::ClearCoat => "clear_coat",
+            Self::Cloth => "cloth",
+            Self::Anisotropic => "anisotropic",
+            Self::Foliage => "foliage",
+            Self::SpecularTint => "specular_tint",
+            Self::Subsurface => "subsurface",
+            Self::CustomForward => "custom_forward",
+        }
+    }
+
+    pub fn supports_deferred(self) -> bool {
+        !matches!(self, Self::CustomForward)
+    }
+}
+
+/// Reflected WGSL parameter scalar/vector/matrix type for `MaterialParams` packing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum ParamType {
+    F32 = 0,
+    I32 = 1,
+    U32 = 2,
+    Bool = 3,
+    Vec2 = 4,
+    Vec3 = 5,
+    Vec4 = 6,
+    Mat4 = 7,
+}
+
+impl ParamType {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::F32),
+            1 => Ok(Self::I32),
+            2 => Ok(Self::U32),
+            3 => Ok(Self::Bool),
+            4 => Ok(Self::Vec2),
+            5 => Ok(Self::Vec3),
+            6 => Ok(Self::Vec4),
+            7 => Ok(Self::Mat4),
+            _ => Err(Error(format!("unknown param type {v}"))),
+        }
+    }
+
+    /// WGSL storage buffer alignment in bytes (`Bool` is stored as `u32` in GPU storage buffers).
+    pub const fn wgsl_align(self) -> u32 {
+        match self {
+            Self::F32 | Self::I32 | Self::U32 | Self::Bool => 4,
+            Self::Vec2 => 8,
+            Self::Vec3 | Self::Vec4 | Self::Mat4 => 16,
+        }
+    }
+
+    /// WGSL storage buffer byte size (`Bool` is stored as 4-byte `u32`).
+    pub const fn wgsl_size(self) -> u32 {
+        match self {
+            Self::F32 | Self::I32 | Self::U32 | Self::Bool => 4,
+            Self::Vec2 => 8,
+            Self::Vec3 => 12,
+            Self::Vec4 => 16,
+            Self::Mat4 => 64,
+        }
+    }
+
+    pub const fn wgsl_storage_type(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::I32 => "i32",
+            Self::U32 | Self::Bool => "u32",
+            Self::Vec2 => "vec2<f32>",
+            Self::Vec3 => "vec3<f32>",
+            Self::Vec4 => "vec4<f32>",
+            Self::Mat4 => "mat4x4<f32>",
+        }
+    }
+
+    pub fn parse_wgsl_type(ty: &str) -> Option<Self> {
+        match ty.trim() {
+            "f32" => Some(Self::F32),
+            "i32" => Some(Self::I32),
+            "u32" => Some(Self::U32),
+            "bool" => Some(Self::Bool),
+            "vec2<f32>" | "vec2f" => Some(Self::Vec2),
+            "vec3<f32>" | "vec3f" => Some(Self::Vec3),
+            "vec4<f32>" | "vec4f" => Some(Self::Vec4),
+            "mat4x4<f32>" | "mat4x4f" => Some(Self::Mat4),
+            _ => None,
+        }
+    }
+
+    pub fn default_value(self) -> ParamValue {
+        match self {
+            Self::F32 => ParamValue::F32(0.0),
+            Self::I32 => ParamValue::I32(0),
+            Self::U32 => ParamValue::U32(0),
+            Self::Bool => ParamValue::Bool(false),
+            Self::Vec2 => ParamValue::Vec2([0.0; 2]),
+            Self::Vec3 => ParamValue::Vec3([0.0; 3]),
+            Self::Vec4 => ParamValue::Vec4([0.0; 4]),
+            Self::Mat4 => ParamValue::Mat4([
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum TextureDim {
+    #[default]
+    D2 = 0,
+    Cube = 1,
+    D2Array = 2,
+    D3 = 3,
+}
+
+impl TextureDim {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::D2),
+            1 => Ok(Self::Cube),
+            2 => Ok(Self::D2Array),
+            3 => Ok(Self::D3),
+            _ => Err(Error(format!("unknown texture dim {v}"))),
+        }
+    }
+
+    pub fn to_binding_kind(self) -> BindingKind {
+        match self {
+            Self::D2 => BindingKind::Texture2D,
+            Self::Cube => BindingKind::TextureCube,
+            Self::D2Array => BindingKind::Texture2DArray,
+            Self::D3 => BindingKind::Texture3D,
+        }
+    }
+
+    pub fn wgsl_type(self) -> &'static str {
+        match self {
+            Self::D2 => "texture_2d<f32>",
+            Self::Cube => "texture_cube<f32>",
+            Self::D2Array => "texture_2d_array<f32>",
+            Self::D3 => "texture_3d<f32>",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum TextureFallback {
+    #[default]
+    White = 0,
+    Black = 1,
+    FlatNormal = 2,
+    Orm = 3,
+    ErrorMagenta = 4,
+}
+
+impl TextureFallback {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::White),
+            1 => Ok(Self::Black),
+            2 => Ok(Self::FlatNormal),
+            3 => Ok(Self::Orm),
+            4 => Ok(Self::ErrorMagenta),
+            _ => Err(Error(format!("unknown texture fallback {v}"))),
+        }
+    }
+
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "white" => Some(Self::White),
+            "black" => Some(Self::Black),
+            "flat_normal" | "normal" => Some(Self::FlatNormal),
+            "orm" | "metal_rough" => Some(Self::Orm),
+            "error" | "error_magenta" | "magenta" => Some(Self::ErrorMagenta),
+            _ => None,
+        }
+    }
+}
+
+/// Engine-provided static shared samplers bound once in `@group(0)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum StaticSamplerKind {
+    #[default]
+    LinearRepeat = 0,
+    LinearClamp = 1,
+    NearestClamp = 2,
+    AnisoRepeat = 3,
+}
+
+impl StaticSamplerKind {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::LinearRepeat),
+            1 => Ok(Self::LinearClamp),
+            2 => Ok(Self::NearestClamp),
+            3 => Ok(Self::AnisoRepeat),
+            _ => Err(Error(format!("unknown static sampler kind {v}"))),
+        }
+    }
+
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "linear_repeat" | "sampler_linear_repeat" => Some(Self::LinearRepeat),
+            "linear_clamp" | "sampler_linear_clamp" => Some(Self::LinearClamp),
+            "nearest_clamp" | "sampler_nearest_clamp" => Some(Self::NearestClamp),
+            "aniso_repeat" | "sampler_aniso_repeat" => Some(Self::AnisoRepeat),
+            _ => None,
+        }
+    }
+
+    pub fn wgsl_name(self) -> &'static str {
+        match self {
+            Self::LinearRepeat => "sampler_linear_repeat",
+            Self::LinearClamp => "sampler_linear_clamp",
+            Self::NearestClamp => "sampler_nearest_clamp",
+            Self::AnisoRepeat => "sampler_aniso_repeat",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SamplerRef {
+    Static(StaticSamplerKind),
+    Custom(String),
+}
+
+impl Default for SamplerRef {
+    fn default() -> Self {
+        Self::Static(StaticSamplerKind::LinearRepeat)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflectedParam {
+    pub name: String,
+    pub ty: ParamType,
+    pub offset: u32,
+    pub size: u32,
+    pub default_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflectedTexture {
+    pub name: String,
+    pub binding: u32,
+    pub dim: TextureDim,
+    pub default_fallback: TextureFallback,
+    pub expected_srgb: bool,
+    pub sampler_ref: SamplerRef,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflectedSampler {
+    pub name: String,
+    pub binding: u32,
+    pub default_desc: MaterialSamplerDesc,
+}
+
+/// Complete `@group(1)` GPU layout contract shared identically by `falx-shader-build`,
+/// `GpuResourceCache::MaterialLayoutPool`, and `falx-editor`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterialLayout {
+    pub layout_hash: u64,
+    pub stride_bytes: u32,
+    pub params: Vec<ReflectedParam>,
+    pub textures: Vec<ReflectedTexture>,
+    pub samplers: Vec<ReflectedSampler>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParamDeclInput {
+    pub name: String,
+    pub ty: ParamType,
+    pub default_value: ParamValue,
+}
+
+impl MaterialLayout {
+    /// Packs material parameters by WGSL alignment & size descending (with deterministic name tie-break),
+    /// eliminating std140/storage padding holes and rounding stride up to 16-byte alignment.
+    pub fn build(
+        decls: &[ParamDeclInput],
+        textures: Vec<ReflectedTexture>,
+        samplers: Vec<ReflectedSampler>,
+    ) -> Result<Self> {
+        let mut sorted: Vec<&ParamDeclInput> = decls.iter().collect();
+        sorted.sort_by(|a, b| {
+            b.ty.wgsl_align()
+                .cmp(&a.ty.wgsl_align())
+                .then_with(|| b.ty.wgsl_size().cmp(&a.ty.wgsl_size()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let mut params = Vec::with_capacity(sorted.len());
+        let mut cursor = 0u32;
+        for decl in sorted {
+            ensure(
+                decl.default_value.param_type() == decl.ty,
+                "parameter default value type mismatch",
+            )?;
+            let align = decl.ty.wgsl_align();
+            let size = decl.ty.wgsl_size();
+            cursor = (cursor + align - 1) & !(align - 1);
+            let default_bytes = decl.default_value.to_gpu_bytes();
+            ensure(default_bytes.len() == size as usize, "invalid packed byte size")?;
+            params.push(ReflectedParam {
+                name: decl.name.clone(),
+                ty: decl.ty,
+                offset: cursor,
+                size,
+                default_bytes,
+            });
+            cursor += size;
+        }
+        // Minimum 16 bytes so storage buffer struct is always non-empty and 16-byte aligned.
+        let stride_bytes = ((cursor.max(16) + 15) & !15).max(16);
+
+        let mut layout = Self {
+            layout_hash: 0,
+            stride_bytes,
+            params,
+            textures,
+            samplers,
+        };
+        layout.layout_hash = layout.compute_hash();
+        Ok(layout)
+    }
+
+    pub fn compute_hash(&self) -> u64 {
+        let mut w = Writer::default();
+        w.u32(self.stride_bytes);
+        w.u32(self.params.len() as u32);
+        for p in &self.params {
+            w.string(&p.name);
+            w.u8(p.ty as u8);
+            w.u32(p.offset);
+            w.u32(p.size);
+        }
+        w.u32(self.textures.len() as u32);
+        for t in &self.textures {
+            w.string(&t.name);
+            w.u32(t.binding);
+            w.u8(t.dim as u8);
+        }
+        w.u32(self.samplers.len() as u32);
+        for s in &self.samplers {
+            w.string(&s.name);
+            w.u32(s.binding);
+        }
+        blake3_u64(&w.0)
+    }
+
+    pub fn default_gpu_bytes(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; self.stride_bytes as usize];
+        for p in &self.params {
+            let start = p.offset as usize;
+            let end = start + p.size as usize;
+            if end <= buf.len() && p.default_bytes.len() == p.size as usize {
+                buf[start..end].copy_from_slice(&p.default_bytes);
+            }
+        }
+        buf
+    }
+
+    /// Reflection-driven generic CPU-to-GPU parameter packer (zero hardcoded parameter names).
+    pub fn pack_material_bytes(&self, values: &BTreeMap<String, ParamValue>) -> Vec<u8> {
+        let mut buf = self.default_gpu_bytes();
+        for p in &self.params {
+            if let Some(val) = values.get(&p.name)
+                && val.param_type() == p.ty
+            {
+                let raw = val.to_gpu_bytes();
+                let start = p.offset as usize;
+                let end = start + p.size as usize;
+                if end <= buf.len() && raw.len() == p.size as usize {
+                    buf[start..end].copy_from_slice(&raw);
+                }
+            }
+        }
+        buf
+    }
+
+    pub fn param_index(&self, name: &str) -> Option<usize> {
+        self.params.iter().position(|p| p.name == name)
+    }
+}
+
+/// Bitmask of reflected vertex attribute streams consumed by a shader variant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VertexStreamMask(pub u32);
+
+impl VertexStreamMask {
+    pub const POSITION: u32 = 1 << 0;
+    pub const NORMAL: u32 = 1 << 1;
+    pub const TANGENT: u32 = 1 << 2;
+    pub const UV0: u32 = 1 << 3;
+    pub const UV1: u32 = 1 << 4;
+    pub const COLOR: u32 = 1 << 5;
+    pub const EXTRA: u32 = 1 << 6;
+    pub const DRAW_IDS: u32 = 1 << 7;
+    pub const PREV_POSITION: u32 = 1 << 8;
+
+    pub fn contains(self, bit: u32) -> bool {
+        (self.0 & bit) == bit
+    }
+}
+
+/// Compiler-reflected per-variant capability flags driving zero-hardcoded RenderGraph routing
+/// and safe Default geometric pass fallback.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShaderCapabilities {
+    pub shading_model: ShadingModelId,
+    pub supports_deferred: bool,
+    pub has_wpo: bool,
+    pub has_alpha_clip: bool,
+    pub has_pdo: bool,
+    pub needs_prev_frame: bool,
+    pub is_transparent: bool,
+    /// Strictly true iff `!has_wpo && !has_alpha_clip && !has_pdo && !is_transparent`.
+    pub can_fallback_default_shadow_depth: bool,
+    /// Strictly true iff `can_fallback_default_shadow_depth && !is_skinned`.
+    pub can_fallback_default_velocity: bool,
+    pub vertex_streams: VertexStreamMask,
+    /// Indices into `MaterialLayout::params` that survived dead-branch pruning.
+    pub active_params: Vec<u16>,
+    /// Indices into `MaterialLayout::textures` that survived dead-branch pruning.
+    pub active_textures: Vec<u16>,
+}
+
+impl ShaderCapabilities {
+    pub fn recompute_fallback_gates(&mut self, is_skinned: bool) {
+        self.can_fallback_default_shadow_depth =
+            !self.has_wpo && !self.has_alpha_clip && !self.has_pdo && !self.is_transparent;
+        self.can_fallback_default_velocity = self.can_fallback_default_shadow_depth && !is_skinned;
+        self.supports_deferred = self.shading_model.supports_deferred() && !self.is_transparent;
+    }
+}
+
+/// Separated editor-only UI metadata block (stripped from release cooks).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiWidgetKind {
+    Default,
+    Slider { min: f32, max: f32 },
+    Color { hdr: bool },
+    Enum { labels: Vec<String> },
+    ChannelMask,
+    MixVec { channels: Vec<MixVecChannel> },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MixVecChannel {
+    pub label: String,
+    pub min: Option<f32>,
+    pub max: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiParamSchema {
+    pub name: String,
+    pub display_name: String,
+    pub group: String,
+    pub order: i32,
+    pub tooltip: String,
+    pub hidden: bool,
+    pub visible_if: Option<String>,
+    pub widget: UiWidgetKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiTextureSchema {
+    pub name: String,
+    pub display_name: String,
+    pub group: String,
+    pub order: i32,
+    pub tooltip: String,
+    pub channel_hints: [Option<String>; 4],
+    pub bind_keyword: Option<String>,
+    pub hidden: bool,
+    pub visible_if: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiKeywordSchema {
+    pub name: String,
+    pub display_name: String,
+    pub group: String,
+    pub order: i32,
+    pub tooltip: String,
+    pub locked_for_children: bool,
+    pub default_value: VariantValue,
+    pub allowed_values: Vec<VariantValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiGroupMeta {
+    pub name: String,
+    pub order: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ShaderUiSchema {
+    pub shader_uid: AssetUid,
+    pub display_name: String,
+    pub shading_model: ShadingModelId,
+    pub lock_static_switches: bool,
+    pub default_render_state: MaterialRenderState,
+    pub groups: Vec<UiGroupMeta>,
+    pub params: Vec<UiParamSchema>,
+    pub textures: Vec<UiTextureSchema>,
+    pub keywords: Vec<UiKeywordSchema>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StageBlobPayload {
+    Wgsl(String),
+    Dxil(Vec<u8>),
+    Spirv(Vec<u32>),
+}
+
+/// Blake3-deduplicated compiled stage bytecode/WGSL blob.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageBlob {
+    pub hash: [u8; 32],
+    pub payload: StageBlobPayload,
+}
+
+impl StageBlob {
+    pub fn from_wgsl(wgsl: String) -> Self {
+        let mut h = Blake3::new();
+        h.update(b"WGSL\0");
+        h.update(wgsl.as_bytes());
+        Self {
+            hash: h.finalize(),
+            payload: StageBlobPayload::Wgsl(wgsl),
+        }
+    }
+
+    pub fn from_dxil(bytes: Vec<u8>) -> Self {
+        let mut h = Blake3::new();
+        h.update(b"DXIL\0");
+        h.update(&bytes);
+        Self {
+            hash: h.finalize(),
+            payload: StageBlobPayload::Dxil(bytes),
+        }
+    }
+
+    pub fn from_spirv(words: Vec<u32>) -> Self {
+        let mut h = Blake3::new();
+        h.update(b"SPV0\0");
+        for &w in &words {
+            h.update(&w.to_le_bytes());
+        }
+        Self {
+            hash: h.finalize(),
+            payload: StageBlobPayload::Spirv(words),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompiledStageRef {
+    pub kind: Stage,
+    pub entry: String,
+    pub blob_index: u32,
+    pub constants: Vec<(String, f64)>,
+    pub inputs: Vec<EntryInput>,
+    pub workgroup_size: [u32; 3],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompiledVariant {
+    pub pass: String,
+    pub role: String,
+    /// Canonical hash of `(pass, sorted_effective_values_for_inferred_scope)`.
+    pub variant_key_hash: u64,
+    pub values: BTreeMap<String, VariantValue>,
+    pub bindings: Vec<Binding>,
+    pub stages: Vec<CompiledStageRef>,
+    pub capabilities: ShaderCapabilities,
+    pub default_render_state: MaterialRenderState,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraPassDesc {
+    pub name: String,
+    pub role: String,
+    pub render_state: MaterialRenderState,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ShaderEntry {
+    pub uid: AssetUid,
+    pub path: String,
+    pub name: String,
+    pub shading_model: ShadingModelId,
+    pub lock_static_switches: bool,
+    pub default_render_state: MaterialRenderState,
+    pub layout: MaterialLayout,
+    /// Auto-inferred keyword names referenced per pass (`pass_name -> sorted keyword names`).
+    pub inferred_pass_keywords: BTreeMap<String, Vec<String>>,
+    pub extra_passes: Vec<ExtraPassDesc>,
+    pub variants: Vec<CompiledVariant>,
+}
+
+/// Computes canonical 64-bit lookup hash for `(pass_role, keyword_values)` filtered by inferred scope.
+pub fn compute_variant_key_hash(
+    pass: &str,
+    values: &BTreeMap<String, VariantValue>,
+    scope: Option<&[String]>,
+) -> u64 {
+    let mut w = Writer::default();
+    w.string(pass);
+    for (k, v) in values {
+        if let Some(allowed) = scope
+            && !allowed.iter().any(|name| name == k)
+        {
+            continue;
+        }
+        w.string(k);
+        match v {
+            VariantValue::Bool(b) => {
+                w.u8(0);
+                w.bool(*b);
+            }
+            VariantValue::Int(i) => {
+                w.u8(1);
+                w.i32(*i);
+            }
+            VariantValue::Enum(s) => {
+                w.u8(2);
+                w.string(s);
+            }
+        }
+    }
+    blake3_u64(&w.0)
+}
+
+/// Compact binary Shader 2.0 library (`FLXSHD02`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ShaderLibraryV2 {
+    pub blobs: Vec<StageBlob>,
+    pub shaders: Vec<ShaderEntry>,
+    pub ui_schemas: Option<Vec<ShaderUiSchema>>,
+}
+
+impl ShaderLibraryV2 {
+    pub fn intern_blob(&mut self, blob: StageBlob) -> u32 {
+        if let Some(idx) = self.blobs.iter().position(|b| b.hash == blob.hash) {
+            return idx as u32;
+        }
+        let idx = self.blobs.len() as u32;
+        self.blobs.push(blob);
+        idx
+    }
+
+    pub fn strip_ui_schemas(&mut self) {
+        self.ui_schemas = None;
+    }
+
+    pub fn shader_by_uid(&self, uid: AssetUid) -> Option<&ShaderEntry> {
+        self.shaders.iter().find(|s| s.uid == uid)
+    }
+
+    pub fn ui_schema_by_uid(&self, uid: AssetUid) -> Option<&ShaderUiSchema> {
+        self.ui_schemas
+            .as_ref()
+            .and_then(|list| list.iter().find(|s| s.shader_uid == uid))
+    }
+
+    /// Inserts or replaces a single shader entry and its UI schema (incremental editor hot reload).
+    pub fn upsert_shader(
+        &mut self,
+        mut incoming: ShaderEntry,
+        incoming_blobs: &[StageBlob],
+        incoming_ui: Option<ShaderUiSchema>,
+    ) -> Result<()> {
+        let mut remap: HashMap<u32, u32> = HashMap::new();
+        for variant in &mut incoming.variants {
+            for stage in &mut variant.stages {
+                let old_idx = stage.blob_index;
+                let new_idx = if let Some(&mapped) = remap.get(&old_idx) {
+                    mapped
+                } else {
+                    let blob = incoming_blobs
+                        .get(old_idx as usize)
+                        .ok_or_else(|| Error("invalid incoming blob index".into()))?
+                        .clone();
+                    let idx = self.intern_blob(blob);
+                    remap.insert(old_idx, idx);
+                    idx
+                };
+                stage.blob_index = new_idx;
+            }
+        }
+        if let Some(existing) = self.shaders.iter_mut().find(|s| s.uid == incoming.uid) {
+            *existing = incoming;
+        } else {
+            self.shaders.push(incoming);
+        }
+        if let Some(ui) = incoming_ui {
+            let list = self.ui_schemas.get_or_insert_with(Vec::new);
+            if let Some(existing) = list.iter_mut().find(|s| s.shader_uid == ui.shader_uid) {
+                *existing = ui;
+            } else {
+                list.push(ui);
+            }
+        }
+        Ok(())
+    }
+
+    /// Compact binary `FLXSHD02` encoder (deduplicated raw stage blobs + structured metadata).
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut w = Writer::default();
+        w.bytes(SHADER_LIB_V2_MAGIC);
+        w.u32(SHADER_LIB_V2_VERSION);
+        w.u32(self.blobs.len() as u32);
+        for blob in &self.blobs {
+            w.bytes(&blob.hash);
+            match &blob.payload {
+                StageBlobPayload::Wgsl(text) => {
+                    w.u8(0);
+                    w.u32(text.len() as u32);
+                    w.bytes(text.as_bytes());
+                }
+                StageBlobPayload::Dxil(bytes) => {
+                    w.u8(1);
+                    w.u32(bytes.len() as u32);
+                    w.bytes(bytes);
+                }
+                StageBlobPayload::Spirv(words) => {
+                    w.u8(2);
+                    w.u32(words.len() as u32);
+                    for &word in words {
+                        w.u32(word);
+                    }
+                }
+            }
+        }
+        // Encode shader metadata table in compact binary envelope (JSON-encoded metadata chunk
+        // keeps schema evolution lightweight while heavy WGSL/DXIL/SPIR-V blobs stay raw binary).
+        let meta_bytes =
+            serde_json::to_vec(&self.shaders).map_err(|e| Error(format!("encode shaders: {e}")))?;
+        w.u32(meta_bytes.len() as u32);
+        w.bytes(&meta_bytes);
+        match &self.ui_schemas {
+            Some(schemas) => {
+                w.bool(true);
+                let ui_bytes = serde_json::to_vec(schemas)
+                    .map_err(|e| Error(format!("encode ui schemas: {e}")))?;
+                w.u32(ui_bytes.len() as u32);
+                w.bytes(&ui_bytes);
+            }
+            None => w.bool(false),
+        }
+        let content_hash = blake3_256(&w.0);
+        w.bytes(&content_hash);
+        ensure(
+            w.0.len() as u64 <= MAX_ENTRY,
+            "FLXSHD02 shader library exceeds resource limit",
+        )?;
+        Ok(w.0)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        ensure(
+            bytes.len() >= 44 && bytes.len() as u64 <= MAX_ENTRY,
+            "invalid FLXSHD02 library size",
+        )?;
+        let (payload, checksum) = bytes.split_at(bytes.len() - 32);
+        ensure(
+            blake3_256(payload) == checksum,
+            "FLXSHD02 checksum mismatch",
+        )?;
+        let mut r = Reader::new(payload);
+        ensure(
+            r.bytes(8)? == SHADER_LIB_V2_MAGIC,
+            "invalid FLXSHD02 magic",
+        )?;
+        ensure(
+            r.u32()? == SHADER_LIB_V2_VERSION,
+            "unsupported FLXSHD02 version",
+        )?;
+        let blob_count = r.u32()? as usize;
+        let mut blobs = Vec::with_capacity(blob_count);
+        for _ in 0..blob_count {
+            let hash = r.fixed::<32>()?;
+            let kind = r.u8()?;
+            let len = r.u32()? as usize;
+            let payload = match kind {
+                0 => {
+                    let s = std::str::from_utf8(r.bytes(len)?)
+                        .map_err(|_| Error("invalid UTF-8 WGSL blob".into()))?
+                        .to_owned();
+                    StageBlobPayload::Wgsl(s)
+                }
+                1 => StageBlobPayload::Dxil(r.bytes(len)?.to_vec()),
+                2 => {
+                    let raw = r.bytes(len.checked_mul(4).ok_or_else(|| Error("spirv len overflow".into()))?)?;
+                    let words: Vec<u32> = raw
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    StageBlobPayload::Spirv(words)
+                }
+                _ => return Err(Error(format!("unknown stage blob kind {kind}"))),
+            };
+            blobs.push(StageBlob { hash, payload });
+        }
+        let meta_len = r.u32()? as usize;
+        let shaders: Vec<ShaderEntry> = serde_json::from_slice(r.bytes(meta_len)?)
+            .map_err(|e| Error(format!("invalid FLXSHD02 shader table: {e}")))?;
+        let ui_schemas = if r.bool()? {
+            let ui_len = r.u32()? as usize;
+            let schemas: Vec<ShaderUiSchema> = serde_json::from_slice(r.bytes(ui_len)?)
+                .map_err(|e| Error(format!("invalid FLXSHD02 ui schema table: {e}")))?;
+            Some(schemas)
+        } else {
+            None
+        };
+        r.done()?;
+        for shader in &shaders {
+            for variant in &shader.variants {
+                for stage in &variant.stages {
+                    ensure(
+                        (stage.blob_index as usize) < blobs.len(),
+                        "FLXSHD02 stage blob index out of range",
+                    )?;
+                }
+            }
+        }
+        Ok(Self {
+            blobs,
+            shaders,
+            ui_schemas,
+        })
+    }
+}
+
+/// Shader 2.0 Canonical Forward `@group(0)` bindings:
+/// extends 1.0 bindings (0..11) with `user_globals` (12) and 4 engine static samplers (13..16).
+pub const CANONICAL_V2_FORWARD_GROUP0: &[CanonicalBindingSpec] = &[
+    CanonicalBindingSpec { binding: 0, name: "view", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 1, name: "shadow_map", kind: BindingKind::DepthTexture2D, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 2, name: "shadow_sampler", kind: BindingKind::ComparisonSampler, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 3, name: "irradiance_map", kind: BindingKind::TextureCube, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 4, name: "prefilter_map", kind: BindingKind::TextureCube, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 5, name: "brdf_lut", kind: BindingKind::Texture2D, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 6, name: "ibl_sampler", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 7, name: "screen_ao", kind: BindingKind::Texture2D, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 8, name: "reflection_depth", kind: BindingKind::DepthTexture2D, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 9, name: "reflection_velocity", kind: BindingKind::Texture2D, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 10, name: "reflection_history", kind: BindingKind::Texture2D, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 11, name: "light_tiles", kind: BindingKind::Storage { read_only: true }, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 12, name: "user_globals", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 13, name: "sampler_linear_repeat", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 14, name: "sampler_linear_clamp", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 15, name: "sampler_nearest_clamp", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 16, name: "sampler_aniso_repeat", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
+];
+
+/// Shader 2.0 Canonical Deferred BasePass `@group(0)` bindings (sparse indices match Forward).
+pub const CANONICAL_V2_DEFERRED_GROUP0: &[CanonicalBindingSpec] = &[
+    CanonicalBindingSpec { binding: 0, name: "view", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 5, name: "brdf_lut", kind: BindingKind::Texture2D, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 6, name: "ibl_sampler", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 7, name: "screen_ao", kind: BindingKind::Texture2D, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 12, name: "user_globals", kind: BindingKind::Uniform, vertex: true, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 13, name: "sampler_linear_repeat", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 14, name: "sampler_linear_clamp", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 15, name: "sampler_nearest_clamp", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
+    CanonicalBindingSpec { binding: 16, name: "sampler_aniso_repeat", kind: BindingKind::Sampler, vertex: false, fragment: true, has_dynamic_offset: false },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn material_layout_packs_alignment_descending_and_serializes_bytes() {
+        let decls = vec![
+            ParamDeclInput { name: "roughness".into(), ty: ParamType::F32, default_value: ParamValue::F32(0.5) },
+            ParamDeclInput { name: "uv_scale".into(), ty: ParamType::Vec2, default_value: ParamValue::Vec2([2.0, 3.0]) },
+            ParamDeclInput { name: "base_color".into(), ty: ParamType::Vec4, default_value: ParamValue::Vec4([1.0, 0.5, 0.25, 1.0]) },
+            ParamDeclInput { name: "metallic".into(), ty: ParamType::F32, default_value: ParamValue::F32(0.1) },
+            ParamDeclInput { name: "enabled".into(), ty: ParamType::Bool, default_value: ParamValue::Bool(true) },
+        ];
+        let layout = MaterialLayout::build(&decls, vec![], vec![]).unwrap();
+        // Order: base_color (align 16, offset 0..16), uv_scale (align 8, offset 16..24),
+        // enabled (align 4, offset 24..28), metallic (28..32), roughness (32..36) -> stride 48.
+        assert_eq!(layout.params[0].name, "base_color");
+        assert_eq!(layout.params[0].offset, 0);
+        assert_eq!(layout.params[1].name, "uv_scale");
+        assert_eq!(layout.params[1].offset, 16);
+        assert_eq!(layout.params[2].name, "enabled");
+        assert_eq!(layout.params[2].offset, 24);
+        assert_eq!(layout.stride_bytes, 48);
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("roughness".into(), ParamValue::F32(0.8));
+        let packed = layout.pack_material_bytes(&overrides);
+        assert_eq!(packed.len(), 48);
+        let rough_off = layout.params.iter().find(|p| p.name == "roughness").unwrap().offset as usize;
+        assert_eq!(f32::from_le_bytes(packed[rough_off..rough_off + 4].try_into().unwrap()), 0.8);
+    }
+
+    #[test]
+    fn flxshd02_binary_roundtrip_and_ui_strip_and_blob_dedup() {
+        let mut lib = ShaderLibraryV2::default();
+        let b0 = lib.intern_blob(StageBlob::from_wgsl("fn vs() {}".into()));
+        let b1 = lib.intern_blob(StageBlob::from_wgsl("fn vs() {}".into()));
+        let b2 = lib.intern_blob(StageBlob::from_spirv(vec![0x0723_0203, 0x0001_0500]));
+        assert_eq!(b0, b1);
+        assert_ne!(b0, b2);
+        assert_eq!(lib.blobs.len(), 2);
+
+        let mut caps = ShaderCapabilities {
+            shading_model: ShadingModelId::Subsurface,
+            has_wpo: false,
+            has_alpha_clip: false,
+            has_pdo: false,
+            is_transparent: false,
+            ..Default::default()
+        };
+        caps.recompute_fallback_gates(false);
+        assert!(caps.can_fallback_default_shadow_depth);
+        assert!(caps.supports_deferred);
+
+        let uid = AssetUid::deterministic("test", "/assets/shaders/skin");
+        lib.shaders.push(ShaderEntry {
+            uid,
+            path: "assets/shaders/skin.shader.toml".into(),
+            name: "Skin".into(),
+            shading_model: ShadingModelId::Subsurface,
+            lock_static_switches: true,
+            default_render_state: MaterialRenderState::default(),
+            layout: MaterialLayout::build(&[], vec![], vec![]).unwrap(),
+            inferred_pass_keywords: BTreeMap::from([("forward".into(), vec!["USE_SSS".into()])]),
+            extra_passes: vec![],
+            variants: vec![CompiledVariant {
+                pass: "forward".into(),
+                role: "forward_opaque".into(),
+                variant_key_hash: compute_variant_key_hash("forward", &BTreeMap::new(), None),
+                values: BTreeMap::new(),
+                bindings: vec![],
+                stages: vec![CompiledStageRef {
+                    kind: Stage::Vertex,
+                    entry: "vs".into(),
+                    blob_index: b0,
+                    constants: vec![],
+                    inputs: vec![],
+                    workgroup_size: [1, 1, 1],
+                }],
+                capabilities: caps,
+                default_render_state: MaterialRenderState::default(),
+            }],
+        });
+        lib.ui_schemas = Some(vec![ShaderUiSchema {
+            shader_uid: uid,
+            display_name: "皮肤材质".into(),
+            shading_model: ShadingModelId::Subsurface,
+            ..Default::default()
+        }]);
+
+        let bytes = lib.encode().unwrap();
+        let decoded = ShaderLibraryV2::decode(&bytes).unwrap();
+        assert_eq!(decoded, lib);
+        assert_eq!(decoded.ui_schema_by_uid(uid).unwrap().display_name, "皮肤材质");
+
+        let mut release_lib = decoded;
+        release_lib.strip_ui_schemas();
+        let rel_bytes = release_lib.encode().unwrap();
+        let rel_decoded = ShaderLibraryV2::decode(&rel_bytes).unwrap();
+        assert!(rel_decoded.ui_schemas.is_none());
+    }
+}

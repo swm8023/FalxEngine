@@ -144,6 +144,18 @@ impl Specialized {
                 (
                     AddressSpace::Handle,
                     TypeInner::Image {
+                        dim: ImageDimension::D2,
+                        arrayed: true,
+                        class:
+                            ImageClass::Sampled {
+                                kind: ScalarKind::Float,
+                                multi: false,
+                            },
+                    },
+                ) => BindingKind::Texture2DArray,
+                (
+                    AddressSpace::Handle,
+                    TypeInner::Image {
                         dim: ImageDimension::D3,
                         arrayed: false,
                         class:

@@ -1099,6 +1099,7 @@ pub(super) fn effective_to_gpu_layout_entry(e: &EffectiveBinding) -> gpu::Bindin
         BindingKind::Uniform => gpu::BindingKind::Uniform,
         BindingKind::Storage { read_only } => gpu::BindingKind::Storage { read_only },
         BindingKind::Texture2D => gpu::BindingKind::Texture2D,
+        BindingKind::Texture2DArray => gpu::BindingKind::Texture2DArray,
         BindingKind::Texture3D => gpu::BindingKind::Texture3D,
         BindingKind::TextureCube => gpu::BindingKind::TextureCube,
         BindingKind::DepthTexture2D => gpu::BindingKind::DepthTexture2D,

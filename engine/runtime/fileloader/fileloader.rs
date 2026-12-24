@@ -4,11 +4,13 @@ pub mod cloud;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod release;
 pub mod cooked;
+pub mod material_v2;
 pub mod mount;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_stream;
 pub mod pbr;
 pub mod shader;
+pub mod shader_v2;
 pub mod streamer;
 pub mod ui_asset;
 pub mod uid;

@@ -143,6 +143,9 @@ pub mod builtin_uids {
     pub fn lit_shader() -> AssetUid {
         AssetUid::deterministic("falx.engine", "/engine/shaders/lit")
     }
+    pub fn unlit_shader() -> AssetUid {
+        AssetUid::deterministic("falx.engine", "/engine/shaders/unlit")
+    }
     pub fn shadow_shader() -> AssetUid {
         AssetUid::deterministic("falx.engine", "/engine/shaders/shadow")
     }
@@ -157,6 +160,9 @@ pub mod builtin_uids {
     }
     pub fn default_material() -> AssetUid {
         AssetUid::deterministic("falx.engine", "/engine/materials/default")
+    }
+    pub fn default_unlit_material() -> AssetUid {
+        AssetUid::deterministic("falx.engine", "/engine/materials/default_unlit")
     }
     pub fn cube_mesh() -> AssetUid {
         AssetUid::deterministic("falx.engine", "/engine/meshes/cube")
