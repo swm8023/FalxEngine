@@ -285,7 +285,7 @@ fn run_example() {
 
 从 [ecs.rs](../../../engine/runtime/ecs/ecs.rs) 可以看到，Falx 把本地 `bevy_ecs` 的常用类型重新导出，另加 `WorldInstanceId` 与 `EcsWorldExt`。[内核入口](../../../engine/runtime/ecs/bevy_ecs/mod.rs)以模块形式编入 [falx-runtime](../../../engine/runtime/Cargo.toml)。变更检测、世界、存储和调度沿用随仓库维护的 Bevy ECS 0.20.1 源码。[构建脚本](../../../engine/runtime/build.rs)保留原有条件编译选项。
 
-查通用容器时看 [foundation/collections](../../../engine/runtime/foundation/collections/mod.rs)。例如组件注册表使用的 `TypeIdHashMap` 根据 Rust 类型查注册信息。查某个实体的组件时，才需要下面的实体位置和存储结构。
+查通用容器时看 [foundation/collections](../../../engine/runtime/foundation/collections/collections.rs)。例如组件注册表使用的 `TypeIdHashMap` 根据 Rust 类型查注册信息。查某个实体的组件时，才需要下面的实体位置和存储结构。
 
 [查询访问冲突检查](../../../engine/runtime/ecs/bevy_ecs/query/access_iter.rs)在访问项上限超过 4 或上限未知时，用 [BloomFilter](../../../engine/runtime/foundation/collections/bloom_filter.rs) 初筛组件 ID。它把一个 ID 映射到 512 位中的两个位置。只要有一位没设过，就能排除重复。两位都设过时，可能只是其他 ID 占用了相同的位置，ECS 会再逐项核对读写是否冲突。
 

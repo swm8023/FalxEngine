@@ -1,8 +1,11 @@
 use std::fmt;
 pub mod binary;
+#[path = "collections/collections.rs"]
 pub mod collections;
 pub mod hash;
+#[path = "tasks/tasks.rs"]
 pub mod tasks;
+#[path = "utils/utils.rs"]
 pub mod utils;
 pub mod ptr;
 pub mod log;
