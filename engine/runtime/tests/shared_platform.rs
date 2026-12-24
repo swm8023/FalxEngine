@@ -145,6 +145,37 @@ mod ecs_consumer {
     }
 }
 
+mod hashing {
+    use falx_runtime::foundation::hash::{Hashed, NoOpHash, PassHash, fixed_hash_one};
+    use std::hash::{BuildHasher, Hasher};
+
+    #[test]
+    fn prehashed_keys_refresh_after_mutation() {
+        let mut key = Hashed::<String>::new("mesh".into());
+        let original = key.clone();
+        key.mutate(|s| s.push_str(".bin"));
+        assert_eq!(original.hash(), fixed_hash_one("mesh"));
+        assert_eq!(key.hash(), fixed_hash_one("mesh.bin"));
+        assert_eq!(PassHash.hash_one(&key), key.hash());
+    }
+
+    #[test]
+    fn type_id_hasher_accepts_bytes_and_prehashed_words() {
+        let mut state = NoOpHash.build_hasher();
+        state.write_u64(1 << 56);
+        state.write(&[1, 2]);
+        assert_eq!(state.finish(), 0x0202);
+        state.write_u64(u64::MAX);
+        assert_eq!(state.finish(), u64::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "can only hash u64")]
+    fn prehashed_keys_reject_raw_bytes() {
+        PassHash.build_hasher().write(b"mesh");
+    }
+}
+
 mod collections_only {
     use falx_runtime::foundation::collections::{
         AlignedVec, BloomFilter, HashMap, HashSet, HashTable, PreHashMap, TypeIdIndexMap,

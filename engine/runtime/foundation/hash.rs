@@ -2,43 +2,41 @@
 
 use core::{
     fmt::Debug,
-    hash::{BuildHasher, Hash, Hasher},
+    hash::{BuildHasher, BuildHasherDefault, Hash, Hasher},
     marker::PhantomData,
-    ops::Deref,
 };
+use derive_more::Deref;
 
 pub use foldhash::fast::{FixedState, FoldHasher as DefaultHasher, RandomState};
 
-/// Use the same seed across all instances of the deterministic hasher.
-const FIXED_HASHER: FixedState =
-    FixedState::with_seed(0b1001010111101110000001001100010000000011001001101011001001111000);
-
-/// Deterministic hasher based upon a random but fixed state.
+/// Fixed seed for trusted engine data.
 #[derive(Copy, Clone, Default, Debug)]
 pub struct FixedHasher;
+
 impl BuildHasher for FixedHasher {
     type Hasher = DefaultHasher<'static>;
 
     #[inline]
     fn build_hasher(&self) -> Self::Hasher {
-        FIXED_HASHER.build_hasher()
+        const STATE: FixedState = FixedState::with_seed(0x95ee_04c4_0326_b278);
+        STATE.build_hasher()
     }
 }
 
-/// Hashes one value with the deterministic [`FixedHasher`].
 pub fn fixed_hash_one(x: impl Hash) -> u64 {
     FixedHasher.hash_one(x)
 }
 
-/// A key that caches its hash for repeated lookups.
-pub struct Hashed<V, S = FixedHasher> {
+/// A cached key. Each default instance of H must use the same seed.
+#[derive(Deref)]
+pub struct Hashed<V, H = FixedHasher> {
     hash: u64,
+    #[deref]
     value: V,
-    marker: PhantomData<S>,
+    marker: PhantomData<H>,
 }
 
 impl<V: Hash, H: BuildHasher + Default> Hashed<V, H> {
-    /// Pre-hashes the given value using the [`BuildHasher`] configured in the [`Hashed`] type.
     pub fn new(value: V) -> Self {
         Self {
             hash: H::default().hash_one(&value),
@@ -53,7 +51,6 @@ impl<V: Hash, H: BuildHasher + Default> Hashed<V, H> {
         self.hash = H::default().hash_one(&self.value);
     }
 
-    /// The pre-computed hash.
     #[inline]
     pub fn hash(&self) -> u64 {
         self.hash
@@ -80,15 +77,6 @@ impl<V: Clone, H> From<&Hashed<V, H>> for Hashed<V, H> {
     }
 }
 
-impl<V, H> Deref for Hashed<V, H> {
-    type Target = V;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.value
-    }
-}
-
 impl<V: PartialEq, H> PartialEq for Hashed<V, H> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -109,9 +97,8 @@ impl<V: Clone, H> Clone for Hashed<V, H> {
     #[inline]
     fn clone(&self) -> Self {
         Self {
-            hash: self.hash,
             value: self.value.clone(),
-            marker: PhantomData,
+            ..*self
         }
     }
 }
@@ -120,62 +107,32 @@ impl<V: Copy, H> Copy for Hashed<V, H> {}
 
 impl<V: Eq, H> Eq for Hashed<V, H> {}
 
-/// A [`BuildHasher`] that results in a [`PassHasher`].
-#[derive(Default, Clone)]
-pub struct PassHash;
+/// Accepts only the cached u64 written by [`Hashed`].
+pub type PassHash = BuildHasherDefault<PassHasher>;
+pub type PassHasher = U64Hasher<false>;
 
-impl BuildHasher for PassHash {
-    type Hasher = PassHasher;
+/// Type IDs can also arrive as bytes.
+pub type NoOpHash = BuildHasherDefault<NoOpHasher>;
+#[doc(hidden)]
+pub type NoOpHasher = U64Hasher<true>;
 
-    fn build_hasher(&self) -> Self::Hasher {
-        PassHasher::default()
-    }
-}
-
-/// A no-op hash that only works on `u64`s. Will panic if attempting to
-/// hash a type containing non-u64 fields.
-#[derive(Debug, Default)]
-pub struct PassHasher {
-    hash: u64,
-}
-
-impl Hasher for PassHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.hash
-    }
-
-    fn write(&mut self, _bytes: &[u8]) {
-        panic!("can only hash u64 using PassHasher");
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.hash = i;
-    }
-}
-
-/// [`BuildHasher`] for types that already contain a high-quality hash.
-#[derive(Clone, Default)]
-pub struct NoOpHash;
-
-impl BuildHasher for NoOpHash {
-    type Hasher = NoOpHasher;
-
-    fn build_hasher(&self) -> Self::Hasher {
-        NoOpHasher(0)
-    }
-}
+// Keep both builders usable as values, e.g. HashMap::with_hasher(PassHash).
+#[allow(non_upper_case_globals)]
+pub const PassHash: PassHash = PassHash::new();
+#[allow(non_upper_case_globals)]
+pub const NoOpHash: NoOpHash = NoOpHash::new();
 
 #[doc(hidden)]
-pub struct NoOpHasher(u64);
+#[derive(Default, Debug)]
+pub struct U64Hasher<const ALLOW_BYTES: bool>(u64);
 
-impl Hasher for NoOpHasher {
+impl<const ALLOW_BYTES: bool> Hasher for U64Hasher<ALLOW_BYTES> {
     fn finish(&self) -> u64 {
         self.0
     }
 
     fn write(&mut self, bytes: &[u8]) {
+        assert!(ALLOW_BYTES, "can only hash u64 using PassHasher");
         self.0 = bytes.iter().fold(self.0, |hash, b| {
             hash.rotate_left(8).wrapping_add(*b as u64)
         });
