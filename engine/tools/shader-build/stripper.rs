@@ -56,7 +56,13 @@ pub fn default_shader_uid_for_path(normalized_path: &str) -> AssetUid {
         let stem = rel.strip_suffix(".shader.toml").unwrap_or(rel);
         return AssetUid::deterministic("falx.engine", &format!("/engine/shaders/{stem}"));
     }
-    AssetUid::deterministic("falx.shader", &norm)
+    let stem = norm.strip_suffix(".shader.toml").unwrap_or(&norm);
+    let pkg = if stem.starts_with('/') {
+        stem.to_owned()
+    } else {
+        format!("/{stem}")
+    };
+    AssetUid::deterministic("falx.shader", &pkg)
 }
 
 impl StripperConfig {

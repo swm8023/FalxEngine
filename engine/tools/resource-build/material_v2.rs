@@ -1,0 +1,899 @@
+//! Material 2.0 authoring schema (`.material.toml` v2), arbitrary-depth `parent` inheritance
+//! graph with cycle detection & `lock_static_switches` enforcement, reverse parent->child dirty
+//! invalidation, ghost-texture cleanup, glTF->2.0 conversion, and lossless 1.0->2.0 migration.
+
+use crate::meta::TextureType;
+use crate::project::MaterialToml;
+use crate::store::WorkspaceStore;
+use falx_runtime::{
+    fileloader::{
+        cooked::{AlphaMode, MaterialAsset},
+        material_v2::{
+            MATERIAL_V2_VERSION, MaterialAssetV2, MaterialBlendMode, MaterialCullMode,
+            MaterialRenderState, MaterialRenderStateOverrides, MaterialSamplerDesc, ParamValue,
+            ResolvedMaterialV2,
+        },
+        shader::VariantValue,
+        uid::{AssetUid, builtin_uids},
+    },
+    foundation::{
+        Error, Result,
+        binary::{Blake3, hex_encode},
+        ensure,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+pub const MATERIAL_TOML_SCHEMA_V2: u32 = MATERIAL_V2_VERSION;
+
+fn default_schema_v2() -> u32 {
+    MATERIAL_TOML_SCHEMA_V2
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Native `.material.toml` 2.0 authoring schema (`schema_version = 2`).
+///
+/// Sparse by design: child materials declare `parent = "<uid>"` and only write overridden
+/// `params`, `textures`, `samplers`, `keywords`, and `render_state`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaterialTomlV2 {
+    #[serde(default = "default_schema_v2")]
+    pub schema_version: u32,
+    pub uid: AssetUid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader: Option<AssetUid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<AssetUid>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lock_static_switches: bool,
+    #[serde(default, skip_serializing_if = "MaterialRenderStateOverrides::is_empty")]
+    pub render_state: MaterialRenderStateOverrides,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, ParamValue>,
+    /// Map of texture slot name -> `Some(uid)` (bound) or `None` (explicitly unbound override).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub textures: BTreeMap<String, Option<AssetUid>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub samplers: BTreeMap<String, MaterialSamplerDesc>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keywords: BTreeMap<String, VariantValue>,
+}
+
+/// Returns `true` if raw `.material.toml` bytes represent a 2.0 material document.
+pub fn is_v2_material_toml(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(text) else {
+        return false;
+    };
+    let Some(tbl) = val.as_table() else {
+        return false;
+    };
+    tbl.get("schema_version").and_then(|v| v.as_integer()) == Some(2)
+        || tbl.contains_key("parent")
+        || tbl.contains_key("params")
+        || tbl.contains_key("textures")
+        || tbl.contains_key("keywords")
+}
+
+impl MaterialTomlV2 {
+    pub fn parse(path: &str, bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes).map_err(|e| Error(format!("{path}: {e}")))?;
+        let parsed: Self = toml::from_str(text).map_err(|e| Error(format!("{path}: {e}")))?;
+        ensure(
+            parsed.schema_version == MATERIAL_TOML_SCHEMA_V2,
+            &format!("{path}: expected schema_version = 2"),
+        )?;
+        ensure(!parsed.uid.is_nil(), &format!("{path}: uid cannot be nil"))?;
+        parsed
+            .to_asset()
+            .validate_authoring()
+            .map_err(|e| Error(format!("{path}: {e}")))?;
+        Ok(parsed)
+    }
+
+    pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
+        toml::to_string_pretty(self)
+            .map(String::into_bytes)
+            .map_err(|e| Error(format!("serialize material v2 toml: {e}")))
+    }
+
+    pub fn to_asset(&self) -> MaterialAssetV2 {
+        MaterialAssetV2 {
+            format_version: self.schema_version,
+            shader: self.shader,
+            parent: self.parent,
+            lock_static_switches: self.lock_static_switches,
+            render_state_overrides: self.render_state,
+            keyword_overrides: self.keywords.clone(),
+            param_overrides: self.params.clone(),
+            texture_overrides: self.textures.clone(),
+            sampler_overrides: self.samplers.clone(),
+        }
+    }
+
+    pub fn from_asset(uid: AssetUid, asset: &MaterialAssetV2) -> Self {
+        Self {
+            schema_version: asset.format_version,
+            uid,
+            shader: asset.shader,
+            parent: asset.parent,
+            lock_static_switches: asset.lock_static_switches,
+            render_state: asset.render_state_overrides,
+            params: asset.param_overrides.clone(),
+            textures: asset.texture_overrides.clone(),
+            samplers: asset.sampler_overrides.clone(),
+            keywords: asset.keyword_overrides.clone(),
+        }
+    }
+
+    pub fn referenced_uids(&self) -> Vec<AssetUid> {
+        let mut out = Vec::new();
+        if let Some(s) = self.shader {
+            out.push(s);
+        }
+        if let Some(p) = self.parent {
+            out.push(p);
+        }
+        out.extend(self.textures.values().flatten().copied());
+        out
+    }
+
+    /// Removes texture overrides whose binding slot is inactive under the resolved shader variant.
+    pub fn clean_ghost_textures(&mut self, active_texture_names: &[&str]) -> Vec<String> {
+        let active: HashSet<String> = active_texture_names.iter().map(|s| (*s).to_owned()).collect();
+        let mut asset = self.to_asset();
+        let removed = asset.clean_inactive_texture_overrides(&active);
+        self.textures = asset.texture_overrides;
+        removed
+    }
+}
+
+/// Infers `TextureType` from Material 2.0 texture slot naming conventions before `.meta` creation.
+pub fn record_v2_texture_usage(mat: &MaterialTomlV2, usages: &mut BTreeMap<AssetUid, TextureType>) {
+    let mut record = |uid: AssetUid, usage: TextureType| {
+        let existing = usages.entry(uid).or_insert(usage);
+        if *existing == TextureType::Grayscale {
+            *existing = usage;
+        }
+    };
+    for (slot, uid_opt) in &mat.textures {
+        let Some(&uid) = uid_opt.as_ref() else {
+            continue;
+        };
+        let lower = slot.to_ascii_lowercase();
+        let usage = if lower.contains("normal") || lower.contains("detail") {
+            TextureType::Normal
+        } else if lower.contains("metallic")
+            || lower.contains("roughness")
+            || lower.contains("mr_")
+            || lower.contains("orm")
+            || lower.contains("mask")
+        {
+            TextureType::Masks
+        } else if lower.contains("occlusion") || lower == "ao" || lower.ends_with("_ao") {
+            TextureType::Grayscale
+        } else {
+            TextureType::Color
+        };
+        record(uid, usage);
+    }
+}
+
+/// Material 2.0 inheritance resolver & reverse parent->child dependency graph.
+#[derive(Clone, Debug, Default)]
+pub struct MaterialInheritanceGraph {
+    pub materials: BTreeMap<AssetUid, MaterialAssetV2>,
+    pub raw_hashes: BTreeMap<AssetUid, String>,
+    pub paths: BTreeMap<AssetUid, String>,
+    /// Reverse edges: `parent_uid -> direct child UIDs`.
+    pub children: BTreeMap<AssetUid, BTreeSet<AssetUid>>,
+}
+
+impl MaterialInheritanceGraph {
+    /// Seeds built-in master materials (`/engine/materials/default` and `/engine/materials/default_unlit`)
+    /// so user materials can inherit directly from built-in masters.
+    pub fn with_builtins() -> Self {
+        let mut g = Self::default();
+        g.register_builtins();
+        g
+    }
+
+    pub fn register_builtins(&mut self) {
+        let std_lit = MaterialAssetV2::master(builtin_uids::lit_shader());
+        self.insert(
+            builtin_uids::default_material(),
+            "/engine/materials/default".to_owned(),
+            std_lit,
+            b"builtin-default-standard-lit-v2",
+        );
+        let unlit = MaterialAssetV2::master(builtin_uids::unlit_shader());
+        self.insert(
+            builtin_uids::default_unlit_material(),
+            "/engine/materials/default_unlit".to_owned(),
+            unlit,
+            b"builtin-default-unlit-v2",
+        );
+    }
+
+    pub fn insert(&mut self, uid: AssetUid, path: String, asset: MaterialAssetV2, raw_bytes: &[u8]) {
+        if let Some(parent) = asset.parent {
+            self.children.entry(parent).or_default().insert(uid);
+        }
+        let mut h = Blake3::new();
+        h.update(raw_bytes);
+        self.raw_hashes.insert(uid, hex_encode(&h.finalize()[..16]));
+        self.paths.insert(uid, path);
+        self.materials.insert(uid, asset);
+    }
+
+    /// Loads all `.material.toml` files (both v2 and auto-converted v1) from an in-memory workspace.
+    pub fn from_files(files: &BTreeMap<String, Vec<u8>>) -> Result<Self> {
+        let mut graph = Self::with_builtins();
+        for (path, bytes) in files {
+            if path.starts_with("assets/") && path.to_ascii_lowercase().ends_with(".material.toml") {
+                if is_v2_material_toml(bytes) {
+                    let parsed = MaterialTomlV2::parse(path, bytes)?;
+                    graph.insert(parsed.uid, path.clone(), parsed.to_asset(), bytes);
+                } else {
+                    let v1 = MaterialToml::parse(path, bytes)?;
+                    let v2 = convert_v1_material_toml_to_v2(&v1);
+                    graph.insert(v2.uid, path.clone(), v2.to_asset(), bytes);
+                }
+            }
+        }
+        Ok(graph)
+    }
+
+    /// Loads all `.material.toml` files from any `WorkspaceStore` (disk or memory).
+    pub fn from_store(store: &dyn WorkspaceStore) -> Result<Self> {
+        let mut graph = Self::with_builtins();
+        for path in store.list_files()? {
+            if path.starts_with("assets/") && path.to_ascii_lowercase().ends_with(".material.toml") {
+                let bytes = store.read_file(&path)?;
+                if is_v2_material_toml(&bytes) {
+                    let parsed = MaterialTomlV2::parse(&path, &bytes)?;
+                    graph.insert(parsed.uid, path, parsed.to_asset(), &bytes);
+                } else {
+                    let v1 = MaterialToml::parse(&path, &bytes)?;
+                    let v2 = convert_v1_material_toml_to_v2(&v1);
+                    graph.insert(v2.uid, path, v2.to_asset(), &bytes);
+                }
+            }
+        }
+        Ok(graph)
+    }
+
+    /// Resolves `uid` through its full `parent` inheritance chain, rejecting cycles and enforcing
+    /// `lock_static_switches` (from both the root shader and any ancestor material).
+    pub fn resolve(
+        &self,
+        uid: AssetUid,
+        default_render_state: MaterialRenderState,
+        shader_locks_switches: impl Fn(AssetUid) -> bool,
+    ) -> Result<ResolvedMaterialV2> {
+        let resolved = ResolvedMaterialV2::resolve_chain(uid, default_render_state, |id| {
+            self.materials
+                .get(&id)
+                .ok_or_else(|| Error(format!("missing material {id} in inheritance chain")))
+        })?;
+        // Enforce shader-level `@lock_static_switches` on any child instance too.
+        if resolved.parent_uid.is_some()
+            && shader_locks_switches(resolved.shader_uid)
+            && let Some(leaf) = self.materials.get(&uid)
+            && !leaf.keyword_overrides.is_empty()
+        {
+            return Err(Error(format!(
+                "material {uid} cannot override static keywords: shader {} declares @lock_static_switches",
+                resolved.shader_uid
+            )));
+        }
+        Ok(resolved)
+    }
+
+    /// Returns the inheritance chain `[root_master, ..., leaf]` for diagnostics & editor UI.
+    pub fn inheritance_chain(&self, uid: AssetUid) -> Result<Vec<AssetUid>> {
+        let mut visited = BTreeSet::new();
+        let mut chain = Vec::new();
+        let mut cur = Some(uid);
+        while let Some(id) = cur {
+            ensure(
+                visited.insert(id),
+                &format!("material inheritance cycle detected at {id}"),
+            )?;
+            chain.push(id);
+            cur = self.materials.get(&id).and_then(|m| m.parent);
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    /// Returns the transitive set of all descendant materials (children, grandchildren, ...)
+    /// that must be invalidated and recooked whenever `parent_uid` is modified.
+    pub fn reverse_dependents(&self, parent_uid: AssetUid) -> BTreeSet<AssetUid> {
+        let mut affected = BTreeSet::new();
+        let mut stack = vec![parent_uid];
+        while let Some(cur) = stack.pop() {
+            if let Some(kids) = self.children.get(&cur) {
+                for &kid in kids {
+                    if affected.insert(kid) {
+                        stack.push(kid);
+                    }
+                }
+            }
+        }
+        affected
+    }
+
+    /// Computes a deterministic hash covering `uid` AND every ancestor in its `parent` chain
+    /// (with cycle detection) so editing any parent automatically changes every descendant's
+    /// cache freshness key in `DiskCooker` / `LazyCooker`.
+    pub fn effective_source_hash(&self, uid: AssetUid) -> Result<String> {
+        let chain = self.inheritance_chain(uid)?;
+        let mut h = Blake3::new();
+        h.update(b"FLXMAT02-CHAIN\0");
+        for id in chain {
+            let hash = self
+                .raw_hashes
+                .get(&id)
+                .ok_or_else(|| Error(format!("missing parent material {id} in inheritance graph")))?;
+            h.update(id.as_bytes());
+            h.update(hash.as_bytes());
+        }
+        Ok(hex_encode(&h.finalize()[..16]))
+    }
+
+    pub fn validate_all(
+        &self,
+        shader_locks_switches: impl Fn(AssetUid) -> bool,
+    ) -> Result<()> {
+        for &uid in self.materials.keys() {
+            self.resolve(uid, MaterialRenderState::default(), &shader_locks_switches)?;
+        }
+        Ok(())
+    }
+}
+
+fn alpha_mode_to_blend(mode: AlphaMode) -> MaterialBlendMode {
+    match mode {
+        AlphaMode::Opaque => MaterialBlendMode::Opaque,
+        AlphaMode::Mask => MaterialBlendMode::Mask,
+        AlphaMode::Blend => MaterialBlendMode::Blend,
+        AlphaMode::Additive => MaterialBlendMode::Additive,
+    }
+}
+
+/// Losslessly converts a 1.0 `MaterialToml` into a 2.0 `MaterialTomlV2` targeting
+/// `StandardLit` (or `Unlit` when `pbr.unlit == true`, or preserving a custom shader UID).
+pub fn convert_v1_material_toml_to_v2(v1: &MaterialToml) -> MaterialTomlV2 {
+    let cooked = MaterialAsset {
+        pbr: v1.pbr.clone(),
+        shader: v1.shader,
+        base_color: v1.base_color,
+        emissive_factor: v1.emissive_factor,
+        metallic: v1.metallic,
+        roughness: v1.roughness,
+        normal_scale: v1.normal_scale,
+        occlusion_strength: v1.occlusion_strength,
+        alpha_mode: v1.alpha_mode,
+        alpha_cutoff: v1.alpha_cutoff,
+        double_sided: v1.double_sided,
+        uv_transform: v1.uv_transform,
+        sheen: v1.sheen,
+        translucency: v1.translucency,
+        clearcoat: v1.clearcoat,
+        coat_roughness: v1.coat_roughness,
+        emissive_animation: v1.emissive_animation,
+        detail: v1.detail,
+        transmission: v1.transmission,
+        base_color_texture: v1.base_color_texture,
+        normal_texture: v1.normal_texture,
+        metallic_roughness_texture: v1.metallic_roughness_texture,
+        occlusion_texture: v1.occlusion_texture,
+        emissive_texture: v1.emissive_texture,
+    };
+    MaterialTomlV2::from_asset(v1.uid, &convert_v1_material_asset_to_v2(&cooked))
+}
+
+/// Converts a 1.0 `MaterialAsset` (including glTF imported materials) into a 2.0 `MaterialAssetV2`.
+pub fn convert_v1_material_asset_to_v2(v1: &MaterialAsset) -> MaterialAssetV2 {
+    let pbr = v1.pbr.as_deref();
+    let is_unlit = pbr.is_some_and(|p| p.unlit) && v1.shader == builtin_uids::lit_shader();
+    let target_shader = if is_unlit {
+        builtin_uids::unlit_shader()
+    } else {
+        v1.shader
+    };
+
+    let mut params = BTreeMap::new();
+    let mut textures: BTreeMap<String, Option<AssetUid>> = BTreeMap::new();
+    let mut keywords = BTreeMap::new();
+    let mut render_state = MaterialRenderStateOverrides::default();
+
+    let blend = alpha_mode_to_blend(v1.alpha_mode);
+    if blend != MaterialBlendMode::Opaque {
+        render_state.blend = Some(blend);
+        if blend.is_transparent() {
+            render_state.depth_write = Some(false);
+        }
+    }
+    if v1.double_sided {
+        render_state.cull = Some(MaterialCullMode::None);
+    }
+
+    if v1.base_color != [1.0, 1.0, 1.0, 1.0] {
+        params.insert("base_color".into(), ParamValue::Vec4(v1.base_color));
+    }
+    if v1.uv_transform != MaterialAsset::IDENTITY_UV {
+        params.insert("uv_transform".into(), ParamValue::Vec4(v1.uv_transform));
+    }
+    if (v1.alpha_cutoff - 0.5).abs() > 1e-6 {
+        params.insert("alpha_cutoff".into(), ParamValue::F32(v1.alpha_cutoff));
+    }
+    if v1.alpha_mode == AlphaMode::Mask {
+        keywords.insert("USE_ALPHA_MASK".into(), VariantValue::Bool(true));
+    }
+    if let Some(tex) = v1.base_color_texture {
+        textures.insert("base_color_map".into(), Some(tex));
+        keywords.insert("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true));
+    }
+
+    if is_unlit {
+        if let Some(p) = pbr
+            && (p.emissive_strength - 1.0).abs() > 1e-6
+        {
+            params.insert("intensity".into(), ParamValue::F32(p.emissive_strength));
+        }
+        return MaterialAssetV2 {
+            format_version: MATERIAL_V2_VERSION,
+            shader: Some(target_shader),
+            parent: None,
+            lock_static_switches: false,
+            render_state_overrides: render_state,
+            keyword_overrides: keywords,
+            param_overrides: params,
+            texture_overrides: textures,
+            sampler_overrides: BTreeMap::new(),
+        };
+    }
+
+    // StandardLit (or custom surface shader)
+    if v1.double_sided {
+        keywords.insert("DOUBLE_SIDED".into(), VariantValue::Bool(true));
+    }
+    if v1.metallic != 0.0 {
+        params.insert("metallic".into(), ParamValue::F32(v1.metallic));
+    }
+    if (v1.roughness - 0.5).abs() > 1e-6 {
+        params.insert("roughness".into(), ParamValue::F32(v1.roughness));
+    }
+    if (v1.normal_scale - 1.0).abs() > 1e-6 {
+        params.insert("normal_scale".into(), ParamValue::F32(v1.normal_scale));
+    }
+    if (v1.occlusion_strength - 1.0).abs() > 1e-6 {
+        params.insert(
+            "occlusion_strength".into(),
+            ParamValue::F32(v1.occlusion_strength),
+        );
+    }
+    if v1.emissive_factor != [0.0, 0.0, 0.0] {
+        params.insert(
+            "emissive_factor".into(),
+            ParamValue::Vec4([
+                v1.emissive_factor[0],
+                v1.emissive_factor[1],
+                v1.emissive_factor[2],
+                1.0,
+            ]),
+        );
+    }
+
+    if let Some(tex) = v1.normal_texture {
+        textures.insert("normal_map".into(), Some(tex));
+        keywords.insert("USE_NORMAL_MAP".into(), VariantValue::Bool(true));
+    }
+    if let Some(tex) = v1.metallic_roughness_texture {
+        textures.insert("metallic_roughness_map".into(), Some(tex));
+        keywords.insert("USE_MR_MAP".into(), VariantValue::Bool(true));
+    }
+    if let Some(occ_tex) = v1.occlusion_texture {
+        if v1.metallic_roughness_texture == Some(occ_tex) {
+            keywords.insert("USE_PACKED_ORM".into(), VariantValue::Bool(true));
+        } else {
+            textures.insert("occlusion_map".into(), Some(occ_tex));
+            keywords.insert("USE_OCCLUSION_MAP".into(), VariantValue::Bool(true));
+        }
+    }
+    if let Some(tex) = v1.emissive_texture {
+        textures.insert("emissive_map".into(), Some(tex));
+        keywords.insert("USE_EMISSIVE_MAP".into(), VariantValue::Bool(true));
+    }
+    if let Some(anim) = v1.emissive_animation {
+        params.insert(
+            "emissive_grid_fps".into(),
+            ParamValue::Vec4([anim.columns as f32, anim.rows as f32, anim.fps, 0.0]),
+        );
+    }
+    if let Some(det) = v1.detail {
+        textures.insert("detail_map".into(), Some(det.texture));
+        keywords.insert("USE_DETAIL_MAP".into(), VariantValue::Bool(true));
+        params.insert(
+            "detail_params".into(),
+            ParamValue::Vec4([det.tiling, det.albedo, det.normal, det.roughness]),
+        );
+    }
+
+    // ClearCoat
+    if v1.clearcoat > 0.0 {
+        keywords.insert("USE_CLEARCOAT".into(), VariantValue::Bool(true));
+        params.insert("coat_weight".into(), ParamValue::F32(v1.clearcoat));
+        params.insert("coat_roughness".into(), ParamValue::F32(v1.coat_roughness));
+    }
+
+    // Cloth / Sheen
+    let sheen_color = pbr.map_or([0.0; 3], |p| p.sheen_color);
+    let sheen_rough = pbr.map_or(0.5, |p| p.sheen_roughness);
+    if v1.sheen > 0.0 || sheen_color.iter().any(|&c| c > 0.0) {
+        keywords.insert("USE_CLOTH".into(), VariantValue::Bool(true));
+        if v1.sheen > 0.0 {
+            params.insert("sheen".into(), ParamValue::F32(v1.sheen));
+        }
+        if sheen_color.iter().any(|&c| c > 0.0) {
+            params.insert(
+                "sheen_color".into(),
+                ParamValue::Vec4([sheen_color[0], sheen_color[1], sheen_color[2], 1.0]),
+            );
+            params.insert(
+                "sheen_roughness".into(),
+                ParamValue::F32(sheen_rough.clamp(0.05, 1.0)),
+            );
+        }
+    }
+
+    // Foliage translucency
+    if v1.translucency > 0.0 {
+        keywords.insert("USE_FOLIAGE".into(), VariantValue::Bool(true));
+        params.insert("translucency".into(), ParamValue::F32(v1.translucency));
+    }
+
+    // Transmission / Optics / Lens
+    let trans_factor = v1
+        .transmission
+        .map(|t| t.amount)
+        .unwrap_or_else(|| pbr.map_or(0.0, |p| p.transmission));
+    if trans_factor > 0.0 {
+        keywords.insert("USE_TRANSMISSION".into(), VariantValue::Bool(true));
+        params.insert("transmission".into(), ParamValue::F32(trans_factor));
+        let ior = v1
+            .transmission
+            .map(|t| t.ior)
+            .unwrap_or_else(|| pbr.map_or(1.5, |p| p.ior));
+        if (ior - 1.5).abs() > 1e-6 {
+            params.insert("ior".into(), ParamValue::F32(ior));
+        }
+        let thickness = v1
+            .transmission
+            .map(|t| t.thickness)
+            .unwrap_or_else(|| pbr.map_or(0.01, |p| p.thickness));
+        let atten_dist = v1
+            .transmission
+            .map(|t| t.attenuation_distance)
+            .unwrap_or_else(|| pbr.and_then(|p| p.attenuation_distance).unwrap_or(1.0));
+        let lens_radius = v1.transmission.map_or(0.0, |t| t.lens_radius);
+        let dispersion = v1
+            .transmission
+            .map(|t| t.dispersion)
+            .unwrap_or_else(|| pbr.map_or(0.0, |p| p.dispersion));
+        params.insert(
+            "optics_params".into(),
+            ParamValue::Vec4([thickness, atten_dist, lens_radius, dispersion]),
+        );
+        if let Some(p) = pbr
+            && p.attenuation_color != [1.0, 1.0, 1.0]
+        {
+            params.insert(
+                "attenuation_color".into(),
+                ParamValue::Vec4([
+                    p.attenuation_color[0],
+                    p.attenuation_color[1],
+                    p.attenuation_color[2],
+                    1.0,
+                ]),
+            );
+        }
+    }
+
+    // Extended PBR features (`KHR_materials_*`)
+    if let Some(p) = pbr {
+        if (p.emissive_strength - 1.0).abs() > 1e-6 {
+            params.insert(
+                "emissive_strength".into(),
+                ParamValue::F32(p.emissive_strength),
+            );
+        }
+        if (p.ior - 1.5).abs() > 1e-6 && !params.contains_key("ior") {
+            params.insert("ior".into(), ParamValue::F32(p.ior));
+        }
+        if (p.specular - 1.0).abs() > 1e-6 || p.specular_color != [1.0, 1.0, 1.0] {
+            params.insert(
+                "specular_color".into(),
+                ParamValue::Vec4([
+                    p.specular_color[0],
+                    p.specular_color[1],
+                    p.specular_color[2],
+                    p.specular,
+                ]),
+            );
+        }
+        if p.anisotropy > 0.0 {
+            keywords.insert("USE_ANISOTROPY".into(), VariantValue::Bool(true));
+            params.insert("anisotropy".into(), ParamValue::F32(p.anisotropy));
+            if p.anisotropy_rotation != 0.0 {
+                params.insert(
+                    "anisotropy_rotation".into(),
+                    ParamValue::F32(p.anisotropy_rotation),
+                );
+            }
+        }
+        if p.iridescence > 0.0 || p.retroreflection > 0.0 {
+            keywords.insert("USE_IRIDESCENCE".into(), VariantValue::Bool(true));
+            params.insert(
+                "iridescence_params".into(),
+                ParamValue::Vec4([
+                    p.iridescence,
+                    p.iridescence_ior,
+                    p.thickness_max_nm,
+                    p.retroreflection,
+                ]),
+            );
+        }
+    }
+
+    MaterialAssetV2 {
+        format_version: MATERIAL_V2_VERSION,
+        shader: Some(target_shader),
+        parent: None,
+        lock_static_switches: false,
+        render_state_overrides: render_state,
+        keyword_overrides: keywords,
+        param_overrides: params,
+        texture_overrides: textures,
+        sampler_overrides: BTreeMap::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use falx_runtime::fileloader::{
+        cooked::{DetailLayer, EmissiveAnimation, Transmission},
+        pbr::PbrFeatures,
+    };
+
+    #[test]
+    fn three_level_inheritance_reverse_invalidation_cycle_and_switch_locks() {
+        let master_uid = AssetUid::deterministic("test", "/assets/mat/master");
+        let mid_uid = AssetUid::deterministic("test", "/assets/mat/mid");
+        let leaf_uid = AssetUid::deterministic("test", "/assets/mat/leaf");
+        let sibling_uid = AssetUid::deterministic("test", "/assets/mat/sibling");
+        let tex_a = AssetUid::deterministic("test", "/assets/tex/a");
+        let tex_b = AssetUid::deterministic("test", "/assets/tex/b");
+
+        let master = MaterialTomlV2 {
+            schema_version: 2,
+            uid: master_uid,
+            shader: Some(builtin_uids::lit_shader()),
+            parent: None,
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::from([
+                ("roughness".into(), ParamValue::F32(0.4)),
+                ("metallic".into(), ParamValue::F32(0.2)),
+            ]),
+            textures: BTreeMap::from([("base_color_map".into(), Some(tex_a))]),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::from([("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true))]),
+        };
+        let mid = MaterialTomlV2 {
+            schema_version: 2,
+            uid: mid_uid,
+            shader: None,
+            parent: Some(master_uid),
+            lock_static_switches: true,
+            render_state: MaterialRenderStateOverrides {
+                cull: Some(MaterialCullMode::None),
+                ..Default::default()
+            },
+            params: BTreeMap::from([("roughness".into(), ParamValue::F32(0.7))]),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::from([("USE_NORMAL_MAP".into(), VariantValue::Bool(true))]),
+        };
+        let leaf = MaterialTomlV2 {
+            schema_version: 2,
+            uid: leaf_uid,
+            shader: None,
+            parent: Some(mid_uid),
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::from([("metallic".into(), ParamValue::F32(0.9))]),
+            textures: BTreeMap::from([("normal_map".into(), Some(tex_b))]),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::new(),
+        };
+        let sibling = MaterialTomlV2 {
+            schema_version: 2,
+            uid: sibling_uid,
+            shader: Some(builtin_uids::unlit_shader()),
+            parent: None,
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::new(),
+        };
+
+        let mut files = BTreeMap::from([
+            ("assets/mat/master.material.toml".into(), master.to_toml_bytes().unwrap()),
+            ("assets/mat/mid.material.toml".into(), mid.to_toml_bytes().unwrap()),
+            ("assets/mat/leaf.material.toml".into(), leaf.to_toml_bytes().unwrap()),
+            ("assets/mat/sibling.material.toml".into(), sibling.to_toml_bytes().unwrap()),
+        ]);
+        let graph = MaterialInheritanceGraph::from_files(&files).unwrap();
+
+        // 1. 3-level resolution: leaf inherits shader, base_color_map, roughness=0.7, cull=None, metallic=0.9
+        let resolved = graph
+            .resolve(leaf_uid, MaterialRenderState::default(), |_| false)
+            .unwrap();
+        assert_eq!(resolved.shader_uid, builtin_uids::lit_shader());
+        assert_eq!(
+            graph.inheritance_chain(leaf_uid).unwrap(),
+            vec![master_uid, mid_uid, leaf_uid]
+        );
+        assert_eq!(resolved.params.get("roughness"), Some(&ParamValue::F32(0.7)));
+        assert_eq!(resolved.params.get("metallic"), Some(&ParamValue::F32(0.9)));
+        assert_eq!(resolved.textures.get("base_color_map"), Some(&Some(tex_a)));
+        assert_eq!(resolved.textures.get("normal_map"), Some(&Some(tex_b)));
+        assert_eq!(resolved.render_state.cull, MaterialCullMode::None);
+        assert_eq!(resolved.keywords.get("USE_NORMAL_MAP"), Some(&VariantValue::Bool(true)));
+
+        // 2. Reverse parent->child dirty propagation & cache hash invalidation
+        let deps = graph.reverse_dependents(master_uid);
+        assert!(deps.contains(&mid_uid));
+        assert!(deps.contains(&leaf_uid));
+        assert!(!deps.contains(&sibling_uid));
+
+        let leaf_hash_before = graph.effective_source_hash(leaf_uid).unwrap();
+        let sib_hash_before = graph.effective_source_hash(sibling_uid).unwrap();
+        let mut master_edited = master.clone();
+        master_edited.params.insert("roughness".into(), ParamValue::F32(0.25));
+        files.insert(
+            "assets/mat/master.material.toml".into(),
+            master_edited.to_toml_bytes().unwrap(),
+        );
+        let graph2 = MaterialInheritanceGraph::from_files(&files).unwrap();
+        assert_ne!(graph2.effective_source_hash(leaf_uid).unwrap(), leaf_hash_before);
+        assert_eq!(graph2.effective_source_hash(sibling_uid).unwrap(), sib_hash_before);
+
+        // 3. `lock_static_switches` enforcement: child trying to override keywords under locked `mid` fails!
+        let mut illegal_leaf = leaf.clone();
+        illegal_leaf
+            .keywords
+            .insert("USE_NORMAL_MAP".into(), VariantValue::Bool(false));
+        files.insert(
+            "assets/mat/leaf.material.toml".into(),
+            illegal_leaf.to_toml_bytes().unwrap(),
+        );
+        let graph_locked = MaterialInheritanceGraph::from_files(&files).unwrap();
+        let err = graph_locked
+            .resolve(leaf_uid, MaterialRenderState::default(), |_| false)
+            .unwrap_err();
+        assert!(err.to_string().contains("locked static switches"), "{err}");
+
+        // 4. Inheritance cycle detection (A -> B -> A)
+        let mut cyc_a = master.clone();
+        cyc_a.shader = None;
+        cyc_a.parent = Some(mid_uid);
+        files.insert("assets/mat/master.material.toml".into(), cyc_a.to_toml_bytes().unwrap());
+        let graph_cyc = MaterialInheritanceGraph::from_files(&files).unwrap();
+        assert!(
+            graph_cyc
+                .resolve(mid_uid, MaterialRenderState::default(), |_| false)
+                .is_err()
+        );
+        assert!(graph_cyc.effective_source_hash(mid_uid).is_err());
+    }
+
+    #[test]
+    fn ghost_texture_cleanup_and_v1_to_v2_conversion() {
+        let uid = AssetUid::deterministic("test", "/assets/mat/glass");
+        let tex_albedo = AssetUid::deterministic("test", "/assets/tex/albedo");
+        let tex_orm = AssetUid::deterministic("test", "/assets/tex/orm");
+        let tex_detail = AssetUid::deterministic("test", "/assets/tex/detail");
+
+        let v1 = MaterialToml {
+            uid,
+            shader: builtin_uids::lit_shader(),
+            base_color: [0.9, 0.95, 1.0, 0.8],
+            emissive_factor: [0.2, 0.1, 0.0],
+            metallic: 0.1,
+            roughness: 0.15,
+            normal_scale: 1.2,
+            occlusion_strength: 0.8,
+            alpha_mode: AlphaMode::Mask,
+            alpha_cutoff: 0.35,
+            double_sided: true,
+            uv_transform: [2.0, 2.0, 0.1, 0.2],
+            sheen: 0.3,
+            translucency: 0.4,
+            clearcoat: 0.9,
+            coat_roughness: 0.08,
+            emissive_animation: Some(EmissiveAnimation {
+                columns: 4,
+                rows: 4,
+                fps: 12.0,
+            }),
+            detail: Some(DetailLayer {
+                texture: tex_detail,
+                tiling: 8.0,
+                albedo: 0.2,
+                normal: 0.5,
+                roughness: 0.1,
+            }),
+            transmission: Some(Transmission {
+                amount: 0.85,
+                ior: 1.52,
+                thickness: 0.02,
+                attenuation_distance: 2.0,
+                lens_radius: 0.5,
+                dispersion: 0.04,
+            }),
+            base_color_texture: Some(tex_albedo),
+            normal_texture: None,
+            metallic_roughness_texture: Some(tex_orm),
+            occlusion_texture: Some(tex_orm), // packed ORM!
+            emissive_texture: None,
+            pbr: Some(Box::new(PbrFeatures {
+                anisotropy: 0.5,
+                iridescence: 0.6,
+                ..Default::default()
+            })),
+        };
+
+        let mut v2 = convert_v1_material_toml_to_v2(&v1);
+        assert_eq!(v2.schema_version, 2);
+        assert_eq!(v2.render_state.blend, Some(MaterialBlendMode::Mask));
+        assert_eq!(v2.render_state.cull, Some(MaterialCullMode::None));
+        assert_eq!(v2.keywords.get("USE_ALPHA_MASK"), Some(&VariantValue::Bool(true)));
+        assert_eq!(v2.keywords.get("USE_PACKED_ORM"), Some(&VariantValue::Bool(true)));
+        assert_eq!(v2.keywords.get("USE_CLEARCOAT"), Some(&VariantValue::Bool(true)));
+        assert_eq!(v2.keywords.get("USE_TRANSMISSION"), Some(&VariantValue::Bool(true)));
+        assert_eq!(v2.keywords.get("USE_DETAIL_MAP"), Some(&VariantValue::Bool(true)));
+        assert!(!v2.textures.contains_key("occlusion_map"));
+
+        // TOML roundtrip & FLXMAT02 resolved binary roundtrip
+        let toml_bytes = v2.to_toml_bytes().unwrap();
+        assert!(is_v2_material_toml(&toml_bytes));
+        let parsed = MaterialTomlV2::parse("assets/mat/glass.material.toml", &toml_bytes).unwrap();
+        assert_eq!(parsed, v2);
+        let asset = parsed.to_asset();
+        let resolved = ResolvedMaterialV2::resolve_chain(uid, MaterialRenderState::default(), |_| {
+            Ok(&asset)
+        })
+        .unwrap();
+        let bin = resolved.encode().unwrap();
+        let dec = ResolvedMaterialV2::decode(&bin).unwrap();
+        assert_eq!(dec, resolved);
+
+        // Ghost texture cleanup removes inactive `detail_map`
+        let removed = v2.clean_ghost_textures(&["base_color_map", "metallic_roughness_map"]);
+        assert_eq!(removed, vec!["detail_map"]);
+        assert!(!v2.textures.contains_key("detail_map"));
+    }
+}

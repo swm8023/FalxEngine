@@ -717,6 +717,14 @@ pub fn cook_builtin(uid: AssetUid) -> Result<CookedAsset> {
         Ok(CookedAsset::Mesh(builtin_sphere_mesh(24, 32)))
     } else if uid == builtin_uids::default_material() {
         Ok(CookedAsset::Material(MaterialAsset::default_pbr()))
+    } else if uid == builtin_uids::default_unlit_material() {
+        let mut mat = MaterialAsset::default_pbr();
+        mat.shader = builtin_uids::unlit_shader();
+        mat.pbr = Some(Box::new(falx_runtime::fileloader::pbr::PbrFeatures {
+            unlit: true,
+            ..Default::default()
+        }));
+        Ok(CookedAsset::Material(mat))
     } else {
         Err(Error(format!("unknown builtin asset uid {uid}")))
     }
@@ -1087,6 +1095,113 @@ mod tests {
         assert!(closure.contains_key(&ui_uid));
         assert!(closure.contains_key(&font_uid));
         assert!(closure.contains_key(&tex_uid));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parent_material_edit_propagates_effective_hash_to_descendants_only() {
+        use crate::material_v2::{MaterialInheritanceGraph, MaterialTomlV2};
+        use falx_runtime::fileloader::material_v2::{
+            MaterialRenderStateOverrides, ParamValue,
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "falx-mat-inherit-hash-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("assets/materials")).unwrap();
+
+        let master_uid = AssetUid::deterministic("test", "/assets/materials/master");
+        let child_uid = AssetUid::deterministic("test", "/assets/materials/child");
+        let sibling_uid = AssetUid::deterministic("test", "/assets/materials/unrelated");
+
+        let mut master = MaterialTomlV2 {
+            schema_version: 2,
+            uid: master_uid,
+            shader: Some(builtin_uids::lit_shader()),
+            parent: None,
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::from([("roughness".into(), ParamValue::F32(0.4))]),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::new(),
+        };
+        let child = MaterialTomlV2 {
+            schema_version: 2,
+            uid: child_uid,
+            shader: None,
+            parent: Some(master_uid),
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::from([("metallic".into(), ParamValue::F32(0.8))]),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::new(),
+        };
+        let sibling = MaterialTomlV2 {
+            schema_version: 2,
+            uid: sibling_uid,
+            shader: Some(builtin_uids::lit_shader()),
+            parent: None,
+            lock_static_switches: false,
+            render_state: MaterialRenderStateOverrides::default(),
+            params: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            keywords: BTreeMap::new(),
+        };
+        fs::write(
+            root.join("assets/materials/master.material.toml"),
+            master.to_toml_bytes().unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("assets/materials/child.material.toml"),
+            child.to_toml_bytes().unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("assets/materials/unrelated.material.toml"),
+            sibling.to_toml_bytes().unwrap(),
+        )
+        .unwrap();
+
+        let store = DiskWorkspaceStore::new(&root).unwrap();
+        let (reg1, _) = scan_store(&store).unwrap();
+        let child_hash_before = reg1.get(child_uid).unwrap().source_hash.clone();
+        let sibling_hash_before = reg1.get(sibling_uid).unwrap().source_hash.clone();
+
+        // Verify find_referencers tracks parent edge in v2 .material.toml.
+        let refs = crate::registry::find_referencers_in_store(&store, master_uid).unwrap();
+        assert_eq!(refs, vec!["assets/materials/child.material.toml"]);
+
+        // Edit master parameter -> child's effective source_hash MUST change while sibling stays identical!
+        master
+            .params
+            .insert("roughness".into(), ParamValue::F32(0.75));
+        store
+            .write_file_atomic(
+                "assets/materials/master.material.toml",
+                &master.to_toml_bytes().unwrap(),
+            )
+            .unwrap();
+        let (reg2, _) = scan_store(&store).unwrap();
+        let child_hash_after = reg2.get(child_uid).unwrap().source_hash.clone();
+        let sibling_hash_after = reg2.get(sibling_uid).unwrap().source_hash.clone();
+        assert_ne!(child_hash_before, child_hash_after);
+        assert_eq!(sibling_hash_before, sibling_hash_after);
+
+        let graph = MaterialInheritanceGraph::from_store(&store).unwrap();
+        let resolved = graph
+            .resolve(child_uid, Default::default(), |_| false)
+            .unwrap();
+        assert_eq!(resolved.params.get("roughness"), Some(&ParamValue::F32(0.75)));
+        assert_eq!(resolved.params.get("metallic"), Some(&ParamValue::F32(0.8)));
 
         let _ = fs::remove_dir_all(&root);
     }
