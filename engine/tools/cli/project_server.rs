@@ -1548,9 +1548,13 @@ impl ProjectServer {
         } else {
             return Err((404, format!("shader uid {uid} not found")));
         };
-        let (sources, requests) =
-            project_assets::collect_project_shader_requests_v2(&self.store, &registry, target)
-                .map_err(|e| (500, format!("collect shader requests failed: {e}")))?;
+        let (sources, requests) = project_assets::collect_project_shader_requests_v2(
+            &self.store,
+            &registry,
+            target,
+            None,
+        )
+        .map_err(|e| (500, format!("collect shader requests failed: {e}")))?;
         let req = requests
             .into_iter()
             .find(|r| r.manifest_path == manifest_path)
@@ -1943,7 +1947,7 @@ impl ProjectServer {
             &self.store,
             &registry,
             target,
-            true,
+            None,
         )
         .and_then(|lib| {
             let bytes = lib.encode()?;

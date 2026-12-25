@@ -104,7 +104,7 @@ pub fn build(
         store,
         registry,
         target,
-        false,
+        Some(settings.lighting_path),
     )?;
     if target == Target::Android {
         android_build::optimize_shaders(stage, &mut library)?;

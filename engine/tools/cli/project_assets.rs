@@ -15,12 +15,13 @@ use falx_build::{
 use falx_editor::project::DirectoryProject;
 use falx_runtime::fileloader::{
     cooked::{BootManifest, CookedAsset},
-    material_v2::MaterialRenderState,
+    material_v2::{MaterialRenderState, ResolvedMaterialV2},
     shader::VariantValue,
     shader_v2::{ShaderLibraryV2, StageBlobPayload},
     ui_asset::BOOT_MANIFEST_VERSION,
     uid::{AssetUid, ResourceKind, builtin_uids},
 };
+use falx_runtime::render::LightingPath;
 use falx_shader_build::v2::{ShaderCompileRequestV2, build_library_v2, compile_single_shader_v2};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -136,6 +137,7 @@ pub fn collect_project_shader_requests_v2(
     store: &dyn WorkspaceStore,
     registry: &AssetRegistry,
     target: Target,
+    export_path: Option<LightingPath>,
 ) -> Result<(BTreeMap<String, Vec<u8>>, Vec<ShaderCompileRequestV2>)> {
     let mut shader_sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for path in store.list_files()? {
@@ -172,21 +174,6 @@ pub fn collect_project_shader_requests_v2(
         push_unique(manifest, BTreeMap::new(), false);
     }
 
-    let graph = MaterialInheritanceGraph::from_store(store)?;
-    for &mat_uid in graph.materials.keys() {
-        let resolved = graph.resolve(mat_uid, MaterialRenderState::default(), |_| false)?;
-        let manifest = uid_to_manifest
-            .get(&resolved.shader_uid)
-            .cloned()
-            .unwrap_or_else(|| LIT.to_owned());
-        let is_mask = resolved.render_state.blend.is_alpha_mask();
-        push_unique(&manifest, resolved.keywords.clone(), is_mask);
-        // Planar reflection clip variant for opaque/mask materials
-        let mut planar_kws = resolved.keywords.clone();
-        planar_kws.insert("USE_PLANAR_CLIP".into(), VariantValue::Bool(true));
-        push_unique(&manifest, planar_kws, is_mask);
-    }
-
     // Collect exact Shader 2.0 keyword variants from embedded glTF/GLB sub-materials.
     let mut gltf_sources: BTreeSet<String> = BTreeSet::new();
     for rec in registry.records.values() {
@@ -200,23 +187,40 @@ pub fn collect_project_shader_requests_v2(
     }
     if !gltf_sources.is_empty() {
         push_unique(LIT, BTreeMap::new(), true);
-        for src in gltf_sources {
-            if let Ok(bytes) = store.read_file(&src)
-                && let Ok(mats) = falx_build::import_gltf::import_gltf_materials_only(&src, &bytes)
-            {
-                for m in mats {
-                    let resolved =
-                        m.resolve(|idx| Some(AssetUid::from_bytes((idx as u128 + 1).to_le_bytes())));
-                    let manifest = uid_to_manifest
-                        .get(&resolved.shader_uid)
-                        .cloned()
-                        .unwrap_or_else(|| LIT.to_owned());
-                    let is_mask = resolved.render_state.blend.is_alpha_mask();
-                    push_unique(&manifest, resolved.keywords.clone(), is_mask);
-                    let mut planar_kws = resolved.keywords.clone();
-                    planar_kws.insert("USE_PLANAR_CLIP".into(), VariantValue::Bool(true));
-                    push_unique(&manifest, planar_kws, is_mask);
-                }
+    }
+
+    // Opaque planar captures use clipped depth and depth-equal shading. Keep
+    // unclipped Forward for device fallbacks and player lighting overrides.
+    let mut push_material = |resolved: ResolvedMaterialV2| {
+        let manifest = uid_to_manifest
+            .get(&resolved.shader_uid)
+            .map(String::as_str)
+            .unwrap_or(LIT);
+        let blend = resolved.render_state.blend;
+        let needs_clip = export_path != Some(LightingPath::Deferred)
+            || blend.is_transparent()
+            || resolved.is_transmissive()
+            || !matches!(manifest, LIT | UNLIT);
+        let mut keywords = resolved.keywords;
+        push_unique(manifest, keywords.clone(), blend.is_alpha_mask());
+        if needs_clip {
+            keywords.insert("USE_PLANAR_CLIP".into(), VariantValue::Bool(true));
+            push_unique(manifest, keywords, blend.is_alpha_mask());
+        }
+    };
+
+    let graph = MaterialInheritanceGraph::from_store(store)?;
+    for &mat_uid in graph.materials.keys() {
+        push_material(graph.resolve(mat_uid, MaterialRenderState::default(), |_| false)?);
+    }
+    for src in gltf_sources {
+        if let Ok(bytes) = store.read_file(&src)
+            && let Ok(mats) = falx_build::import_gltf::import_gltf_materials_only(&src, &bytes)
+        {
+            for m in mats {
+                push_material(
+                    m.resolve(|idx| Some(AssetUid::from_bytes((idx as u128 + 1).to_le_bytes()))),
+                );
             }
         }
     }
@@ -256,21 +260,23 @@ pub fn collect_project_shader_requests_v2(
 }
 
 /// Builds a Shader 2.0 binary library (`FLXSHD02`) for `store` and `target`.
-/// Release builds pass `include_ui_schema = false` to strip `ShaderUiSchema` cleanly.
+/// Pass the exported lighting path to strip UI schemas and unreachable variants.
+/// Editor builds pass None so a project can change paths without recompiling.
 pub fn project_shader_library_v2_from_store(
     root: &Path,
     store: &dyn WorkspaceStore,
     registry: &AssetRegistry,
     target: Target,
-    include_ui_schema: bool,
+    export_path: Option<LightingPath>,
 ) -> Result<ShaderLibraryV2> {
-    let (sources, requests) = collect_project_shader_requests_v2(store, registry, target)?;
+    let (sources, requests) =
+        collect_project_shader_requests_v2(store, registry, target, export_path)?;
     build_library_v2(
         root,
         &sources,
         &requests,
         target.shader_target(),
-        include_ui_schema,
+        export_path.is_none(),
     )
     .map_err(|e| format!("FLXSHD02 shader build failed: {e}").into())
 }
@@ -346,7 +352,13 @@ pub fn build_paks_from_store(
     registry: &AssetRegistry,
     target: Target,
 ) -> Result<(BTreeMap<String, Vec<u8>>, ShaderLibraryV2)> {
-    let library = project_shader_library_v2_from_store(root, store, registry, target, false)?;
+    let library = project_shader_library_v2_from_store(
+        root,
+        store,
+        registry,
+        target,
+        Some(settings.lighting_path),
+    )?;
     let roots = collect_project_export_roots(manifest, registry);
     let web_lib = (target == Target::Web).then_some(&library);
     let paks = build_paks_v3_from_store(
@@ -537,6 +549,67 @@ mod tests {
         fileloader::mount::PakMount,
         filesystem::{MemoryFileSystem, ready},
     };
+
+    #[test]
+    fn deferred_package_strips_opaque_clip_but_keeps_transparent_and_fallback_programs() {
+        let project = DirectoryProject::new("DeferredVariants");
+        let mut files = project.files.clone();
+        let shader = builtin_uids::lit_shader();
+        for (name, blend, keyword) in [
+            ("opaque", "opaque", "USE_NORMAL_MAP"),
+            ("mask", "mask", "USE_BASE_COLOR_MAP"),
+            ("glass", "blend", "USE_TRANSMISSION"),
+            ("add", "additive", "USE_EMISSIVE_MAP"),
+        ] {
+            let uid = AssetUid::deterministic("test", name);
+            files.insert(format!("assets/{name}.material.toml"), format!(
+                "schema_version = 2\nuid = '{uid}'\nshader = '{shader}'\n[render_state]\nblend = '{blend}'\n[keywords]\n{keyword} = true\n"
+            ).into_bytes());
+        }
+        let root = crate::workspace_root();
+        let store = MemoryWorkspaceStore::from_files(files);
+        let registry = &project.registry;
+        let release = project_shader_library_v2_from_store(
+            &root,
+            &store,
+            registry,
+            Target::Web,
+            Some(LightingPath::Deferred),
+        )
+        .unwrap();
+        let has = |lib: &ShaderLibraryV2, kw: &str, clip: bool| {
+            lib.shader_by_uid(shader).unwrap().variants.iter().any(|v| {
+                v.pass == "forward"
+                    && v.values.get(kw) == Some(&VariantValue::Bool(true))
+                    && v.values.get("USE_PLANAR_CLIP") == Some(&VariantValue::Bool(clip))
+            })
+        };
+        assert!(!has(&release, "USE_NORMAL_MAP", true));
+        assert!(!has(&release, "USE_BASE_COLOR_MAP", true));
+        assert!(has(&release, "USE_NORMAL_MAP", false));
+        for clip in [false, true] {
+            assert!(has(&release, "USE_TRANSMISSION", clip));
+            assert!(has(&release, "USE_EMISSIVE_MAP", clip));
+        }
+        let editor =
+            project_shader_library_v2_from_store(&root, &store, registry, Target::Web, None)
+                .unwrap();
+        assert!(has(&editor, "USE_NORMAL_MAP", true));
+        assert!(release.blobs.len() < editor.blobs.len());
+        let (_, requests) = collect_project_shader_requests_v2(
+            &store,
+            registry,
+            Target::Web,
+            Some(LightingPath::Forward),
+        )
+        .unwrap();
+        let lit = requests.iter().find(|r| r.manifest_path == LIT).unwrap();
+        assert!(
+            lit.variant_sets
+                .iter()
+                .any(|k| k.contains_key("USE_NORMAL_MAP") && k.contains_key("USE_PLANAR_CLIP"))
+        );
+    }
 
     #[test]
     fn multi_scene_gameplay_ui_font_closure_and_unified_boot_manifest_work_across_targets() {

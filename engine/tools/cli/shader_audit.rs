@@ -89,6 +89,7 @@ pub fn audit_project_shaders(
         loaded.store.as_ref(),
         &loaded.registry,
         target,
+        None,
     )?;
 
     let mut shader_audits = Vec::new();
@@ -322,7 +323,7 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
             loaded.store.as_ref(),
             &loaded.registry,
             Target::Web,
-            false,
+            Some(loaded.settings.lighting_path),
         )
         .unwrap();
         assert!(rel_lib.ui_schemas.is_none());
@@ -334,7 +335,7 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
             loaded.store.as_ref(),
             &loaded.registry,
             Target::Web,
-            true,
+            None,
         )
         .unwrap();
         assert!(ed_lib.ui_schemas.is_some());
