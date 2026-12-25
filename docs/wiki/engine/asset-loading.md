@@ -93,9 +93,9 @@ Windows 的[会话时钟](../../../engine/launchers/editor-win/session.rs)在视
 
 [材质导入器](../../../engine/tools/resource-build/gltf_material.rs) 按 glTF 的贴图索引查找图像，再把图像转换为项目 UID。底色与自发光使用 sRGB。金属度取 B 通道，粗糙度取 G 通道，遮蔽取 R 通道。顶点色 `COLOR_0` 与底色因子、底色贴图逐分量相乘。18 个贴图槽各自保存坐标集（`TEXCOORD_0` 到 `TEXCOORD_3`）、缩放、旋转、偏移、寻址和过滤方式。`KHR_texture_transform.texCoord` 优先于贴图原有的坐标集。
 
-[内置 Lit](../../../engine/assets/shaders/lit.wesl) 处理金属度与粗糙度、清漆、镜面反射、织物光泽、各向异性、虹彩、逆反射、自发光倍率、折射率、透射、体积衰减和色散。Unlit 模式只使用底色、顶点色和透明设置。五个核心贴图槽直接采样平台纹理。为适配 WebGPU 的采样纹理数量限制，[扩展贴图](../../../engine/runtime/render/material_maps.rs) 共享一个只读缓冲，每张图最长边为 512 像素，同一材质内重复引用的图像只存一份。透射读取屏幕内的不透明物体，虹彩采用三个代表波长近似计算。
+[内置 Lit](../../../engine/assets/shaders/surface/lit.wesl) 处理金属度与粗糙度、清漆、镜面反射、织物光泽、各向异性、虹彩、逆反射、自发光倍率、折射率、透射、体积衰减和色散。Unlit 模式只使用底色、顶点色和透明设置。材质贴图由编译器反射按实际激活变体直接绑定至 `@group(1)`（详见 [Shader 与材质 2.0](shader-and-material.md)）。透射读取屏幕内的不透明物体，虹彩采用三个代表波长近似计算。
 
-模型检查器的“材质变体”把选择写到 `model.active_variant`，影响整个模型。[构建器](../../../engine/tools/resource-build/cook.rs) 优先应用单独指定的材质槽，其次查找所选变体的映射。未映射的图元沿用原始材质。内嵌材质只读，点击“提取”后，编辑器生成独立的 `.material.toml`，并在模型的 `.meta` 中用 `extracted_to` 记录新 UID。双击提取的材质即可在[材质面板](../../../engine/editor/ui/src/panels/PbrControls.tsx) 编辑。源模型和已有 UID 保持不变。
+模型检查器的“材质变体”把选择写到 `model.active_variant`，影响整个模型。[构建器](../../../engine/tools/resource-build/cook.rs) 优先应用单独指定的材质槽，其次查找所选变体的映射。未映射的图元沿用原始材质。内嵌材质只读，点击“提取”后，编辑器生成独立的 `.material.toml`，并在模型的 `.meta` 中用 `extracted_to` 记录新 UID。双击提取的材质即可在[材质面板](../../../engine/editor/ui/src/panels/MaterialInspector2.tsx) 编辑。源模型和已有 UID 保持不变。
 
 [资源浏览器](../../../engine/editor/ui/src/panels/ContentBrowserPanel.tsx) 默认折叠模型。点击缩略图右侧的箭头可展开网格、材质、贴图和动作。搜索和类型筛选也能找到折叠的子资产。主资源对应第一个网格。各网格的[缩略图](../../../engine/tools/cli/mesh_thumbnail.rs) 按需生成，缓存在 `.falx/thumbnails/<uid>.png`。
 
@@ -257,7 +257,7 @@ sequenceDiagram
 - 此前每张纹理需经历 `engine_input` 零填充分配 → JS 写入 Wasm 内存 → `TextureAsset::decode` 二次 `.to_vec()` 拷贝 → 长期驻留 `AssetStore` 等待下一帧 `rAF` 上传且永不释放，造成主线程多拷贝 `1,617 MiB` 且 Wasm 线性内存膨胀至 `1,965.5 MiB`。
 - 优化后：
   1. [TextureAssetRef](../../../engine/runtime/fileloader/cooked.rs) 直接借用输入切片校验并解析 Mip 布局，零 `.to_vec()` 分配。
-  2. `try_upload_input_texture_zero_copy`（[browser.rs](../../../engine/runtime/application/browser.rs)）在纹理到达 `editor_apply_cooked_asset` 时立即直传 WebGPU，[AssetStore](../../../engine/runtime/scene/assets.rs) 仅递增并保留版本号供 [GpuResourceCache](../../../engine/runtime/render/cache.rs) 命中，上传后释放完整 CPU 载荷。为支持后续绑定扩展贴图，GPU 资源缓存对每张适用的二维纹理保留一层最长边不超过 512 像素的 Mip。非直传路径（如 IBL 与 Web 播放器）也启用 `release_cpu_textures_after_upload`。
+  2. `try_upload_input_texture_zero_copy`（[browser.rs](../../../engine/runtime/application/browser.rs)）在纹理到达 `editor_apply_cooked_asset` 时立即直传 WebGPU，[AssetStore](../../../engine/runtime/scene/assets.rs) 仅递增并保留版本号供 [GpuResourceCache](../../../engine/runtime/render/resource/resource.rs) 命中，上传后释放完整 CPU 载荷。为支持后续绑定扩展贴图，GPU 资源缓存对每张适用的二维纹理保留一层最长边不超过 512 像素的 Mip。非直传路径（如 IBL 与 Web 播放器）也启用 `release_cpu_textures_after_upload`。
   3. `BrowserState::input` 对 `<= 8 MiB` 输入复用同一切片高水位缓冲，避免重复 `dlmalloc` 与零填充；遇到超大 4K 光照图时，在上传后立即归还内存。
 - **收益**：主线程 Wasm 线性内存峰值由 `1,965.5 MiB` 降至 **`151.2 ~ 166.3 MiB`**（下降 92%）。
 
@@ -318,7 +318,7 @@ Web 首次 GPU 提交在 1.19–1.29 秒，当前帧所需图形管线全部就�
 为保证跨 GPU 架构兼容，管线额外处理两项边界条件：
 
 - **块尺寸对齐**：BC 压缩要求基底尺寸为 `4×4` 倍数，ASTC 4x4 / 6x6 要求为 `4×4` / `6×6` 倍数，Cook 阶段自动将非整倍原图对齐到块尺寸倍数；未压缩 `rgba8` 保留原始尺寸。
-- **运行时压缩格式软解回退**：[GpuResourceCache](../../../engine/runtime/render/cache.rs) 上传前检查当前设备能力（`compressed_bc` / `compressed_astc` 与有效块对齐尺寸）。若目标硬件不支持该压缩格式（例如在仅支持 BC 的桌面浏览器中预览 Android ASTC 贴图，或在不支持 BC 的设备上打开 Web 场景），则自动通过纯 Rust 软解器透明解码为 `RGBA8` 上传，确保始终可用。
+- **运行时压缩格式软解回退**：[GpuResourceCache](../../../engine/runtime/render/resource/resource.rs)（软解实现见 [decode.rs](../../../engine/runtime/render/resource/decode.rs)）上传前检查当前设备能力（`compressed_bc` / `compressed_astc` 与有效块对齐尺寸）。若目标硬件不支持该压缩格式（例如在仅支持 BC 的桌面浏览器中预览 Android ASTC 贴图，或在不支持 BC 的设备上打开 Web 场景），则自动通过纯 Rust 软解器透明解码为 `RGBA8` 上传，确保始终可用。
 
 ### 2. 编辑器和完整包的运行时、容器、Shader 与解压策略对照
 
