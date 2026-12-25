@@ -2,36 +2,16 @@ schema_version = 2
 uid = "de7e4123-8ab4-5f7a-90bb-d7352d6271fb"
 shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
 
-[params.base_color]
-type = "vec4"
-value = [
-    0.85,
-    0.94,
-    1.0,
-    1.0,
-]
+[keywords]
+USE_BASE_COLOR_MAP = true
+USE_EMISSIVE_MAP = true
 
-[params.emissive_factor]
-type = "vec4"
-value = [
-    1.8,
-    2.2,
-    2.6,
-    1.0,
-]
-
-[params.metallic]
-type = "f32"
-value = 0.25
-
-[params.roughness]
-type = "f32"
-value = 0.32
+[params]
+base_color = { type = "vec4", value = [0.85, 0.94, 1.0, 1.0] }
+emissive_factor = { type = "vec4", value = [1.8, 2.2, 2.6, 1.0] }
+metallic = { type = "f32", value = 0.25 }
+roughness = { type = "f32", value = 0.32 }
 
 [textures]
 base_color_map = "923034cc-b7ae-5d89-856b-d0e809f878ee"
 emissive_map = "e75c270b-fc12-5c5e-b21e-cbc9227420ec"
-
-[keywords]
-USE_BASE_COLOR_MAP = true
-USE_EMISSIVE_MAP = true

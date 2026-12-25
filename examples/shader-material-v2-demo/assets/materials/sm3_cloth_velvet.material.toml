@@ -2,25 +2,12 @@ schema_version = 2
 uid = "b2000003-0000-4000-8000-000000000013"
 shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
 
-[params.base_color]
-type = "vec4"
-value = [0.22, 0.12, 0.42, 1.0]
-
-[params.roughness]
-type = "f32"
-value = 0.84
-
-[params.sheen]
-type = "f32"
-value = 0.9
-
-[params.sheen_color]
-type = "vec4"
-value = [0.76, 0.58, 0.96, 1.0]
-
-[params.sheen_roughness]
-type = "f32"
-value = 0.32
-
 [keywords]
 USE_CLOTH = true
+
+[params]
+base_color = { type = "vec4", value = [0.22, 0.12, 0.42, 1.0] }
+roughness = { type = "f32", value = 0.84 }
+sheen = { type = "f32", value = 0.9 }
+sheen_color = { type = "vec4", value = [0.76, 0.58, 0.96, 1.0] }
+sheen_roughness = { type = "f32", value = 0.32 }

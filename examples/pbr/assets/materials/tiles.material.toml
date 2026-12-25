@@ -2,12 +2,11 @@ schema_version = 2
 uid = "ecd81726-ce20-5d44-94c5-57a99c609296"
 shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
 
-[params.roughness]
-type = "f32"
-value = 0.58
+[keywords]
+USE_BASE_COLOR_MAP = true
+
+[params]
+roughness = { type = "f32", value = 0.58 }
 
 [textures]
 base_color_map = "f76f0d67-299e-55a0-a69c-218a391fa0b5"
-
-[keywords]
-USE_BASE_COLOR_MAP = true

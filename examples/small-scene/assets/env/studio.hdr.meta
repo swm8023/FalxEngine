@@ -3,7 +3,3 @@ importer_version = 1
 kind = "hdri"
 
 [hdri]
-skybox_size = 128
-irradiance_size = 16
-prefilter_size = 64
-brdf_lut_size = 64

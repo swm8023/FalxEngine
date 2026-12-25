@@ -2,14 +2,7 @@ schema_version = 2
 uid = "c3000003-0000-4000-8000-000000000010"
 shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
 
-[params.base_color]
-type = "vec4"
-value = [0.92, 0.18, 0.72, 1.0]
-
-[params.metallic]
-type = "f32"
-value = 0.50
-
-[params.roughness]
-type = "f32"
-value = 0.30
+[params]
+base_color = { type = "vec4", value = [0.92, 0.18, 0.72, 1.0] }
+metallic = { type = "f32", value = 0.5 }
+roughness = { type = "f32", value = 0.3 }

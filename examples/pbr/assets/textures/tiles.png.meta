@@ -3,23 +3,12 @@ importer_version = 1
 kind = "texture"
 
 [texture]
-texture_type = "color"
 color_space = "srgb"
 generate_mips = true
 max_size = 2048
+texture_type = "color"
 
-[texture.sampler]
-wrap_u = "repeat"
-wrap_v = "repeat"
-min_filter = "linear"
-mag_filter = "linear"
-mip_filter = "linear"
-
-[texture.platforms.android]
-format = "astc4x4_unorm_srgb"
-
-[texture.platforms.pc]
-format = "bc7_rgba_unorm_srgb"
-
-[texture.platforms.web]
-format = "bc3_rgba_unorm_srgb"
+[texture.platforms]
+android = { format = "astc4x4_unorm_srgb" }
+pc = { format = "bc7_rgba_unorm_srgb" }
+web = { format = "bc3_rgba_unorm_srgb" }

@@ -2,22 +2,18 @@ schema_version = 2
 uid = "e431e7a3-4f68-59dc-b1e1-d860d1624613"
 shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
 
-[params.metallic]
-type = "f32"
-value = 1.0
+[keywords]
+USE_BASE_COLOR_MAP = true
+USE_MR_MAP = true
+USE_NORMAL_MAP = true
+USE_OCCLUSION_MAP = true
 
-[params.roughness]
-type = "f32"
-value = 1.0
+[params]
+metallic = { type = "f32", value = 1.0 }
+roughness = { type = "f32", value = 1.0 }
 
 [textures]
 base_color_map = "923034cc-b7ae-5d89-856b-d0e809f878ee"
 metallic_roughness_map = "e351c75c-3361-5168-81e4-103d5463fd43"
 normal_map = "bd638c7c-08ed-523c-a135-0af35e41cbe5"
 occlusion_map = "a0952b14-16ab-515b-801b-d8385eafef7a"
-
-[keywords]
-USE_BASE_COLOR_MAP = true
-USE_MR_MAP = true
-USE_NORMAL_MAP = true
-USE_OCCLUSION_MAP = true

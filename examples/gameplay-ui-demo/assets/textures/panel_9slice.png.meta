@@ -3,7 +3,7 @@ importer_version = 1
 kind = "texture"
 
 [texture]
-texture_type = "ui"
 color_space = "srgb"
 generate_mips = false
 max_size = 512
+texture_type = "ui"

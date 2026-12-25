@@ -3,13 +3,9 @@ uid = "b2000003-0000-4000-8000-000000000002"
 parent = "b2000003-0000-4000-8000-000000000001"
 lock_static_switches = true
 
-[params.base_color]
-type = "vec4"
-value = [0.76, 0.34, 0.12, 1.0]
-
-[params.tip_color]
-type = "vec4"
-value = [0.98, 0.72, 0.18, 1.0]
-
 [keywords]
 USE_BREEZE_GUST = true
+
+[params]
+base_color = { type = "vec4", value = [0.76, 0.34, 0.12, 1.0] }
+tip_color = { type = "vec4", value = [0.98, 0.72, 0.18, 1.0] }

@@ -333,3 +333,158 @@ fn unified_compact_toml_covers_all_seven_asset_types_and_prunes_defaults() {
     assert!(anim_text.contains("times = [0.0, 0.5, 1.0]\n"), "{anim_text}");
     assert_eq!(AnimationToml::parse("spin.anim.toml", &anim_bytes).unwrap(), anim);
 }
+
+#[test]
+fn tracked_examples_match_compact_toml_and_preserve_cooked_semantics() {
+    use falx_build::{
+        material_v2::MaterialTomlV2,
+        meta::{AssetMeta, CookPlatform},
+        project::{ProjectManifest, RenderSettings},
+    };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../");
+    let tracked = [
+        "examples/college-office/assets/ui/roam.ui.toml",
+        "examples/college-office/assets/ui/tour_sc.ttf.meta",
+        "examples/college-office/gameplay/roam.rs.meta",
+        "examples/gameplay-ui-demo/assets/materials/beacon.material.toml",
+        "examples/gameplay-ui-demo/assets/materials/floor.material.toml",
+        "examples/gameplay-ui-demo/assets/scenes/arena.scene.toml",
+        "examples/gameplay-ui-demo/assets/scenes/title.scene.toml",
+        "examples/gameplay-ui-demo/assets/textures/panel_9slice.png.meta",
+        "examples/gameplay-ui-demo/assets/ui/arena_hud.ui.toml",
+        "examples/gameplay-ui-demo/assets/ui/title.ui.toml",
+        "examples/gameplay-ui-demo/gameplay/arena_mode.rs.meta",
+        "examples/gameplay-ui-demo/gameplay/title_mode.rs.meta",
+        "examples/gameplay-ui-demo/project.toml",
+        "examples/gameplay-ui-demo/settings/render.toml",
+        "examples/pbr/assets/materials/ceramic.material.toml",
+        "examples/pbr/assets/materials/ground.material.toml",
+        "examples/pbr/assets/materials/polished-copper.material.toml",
+        "examples/pbr/assets/materials/rough-copper.material.toml",
+        "examples/pbr/assets/materials/tiles.material.toml",
+        "examples/pbr/assets/scenes/main.scene.toml",
+        "examples/pbr/assets/textures/tiles.png.meta",
+        "examples/pbr/project.toml",
+        "examples/pbr/settings/render.toml",
+        "examples/shader-material-v2-demo/assets/materials/custom_toon_hero.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/dissolve_mask_template.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/dynamic_hero_opaque.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/foliage_rigid_default_fallback.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/fwd_transmission_glass.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/leaf_autumn_variant.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/master_wind_foliage.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/mid_autumn_foliage.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/sm0_unlit_beacon.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/sm1_default_lit_metal.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/sm2_clearcoat_carpaint.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/sm3_cloth_velvet.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/sm4_aniso_brushed.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/sm5_foliage_leaf.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/sm6_specular_tint_gem.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/sm7_subsurface_jade.material.toml",
+        "examples/shader-material-v2-demo/assets/materials/terrain_array_ground.material.toml",
+        "examples/shader-material-v2-demo/assets/scenes/main.scene.toml",
+        "examples/shader-material-v2-demo/gameplay/v2_showcase.rs.meta",
+        "examples/shader-material-v2-demo/project.toml",
+        "examples/shader-material-v2-demo/settings/render.toml",
+        "examples/small-scene/assets/env/studio.hdr.meta",
+        "examples/small-scene/assets/materials/carved_stone.material.toml",
+        "examples/small-scene/assets/materials/emissive_beacon.material.toml",
+        "examples/small-scene/assets/materials/floor_slate.material.toml",
+        "examples/small-scene/assets/materials/polished_gold.material.toml",
+        "examples/small-scene/assets/models/pavilion.glb.meta",
+        "examples/small-scene/assets/scenes/main.scene.toml",
+        "examples/small-scene/assets/textures/accent_emissive.png.meta",
+        "examples/small-scene/assets/textures/stone_albedo.png.meta",
+        "examples/small-scene/assets/textures/stone_ao.png.meta",
+        "examples/small-scene/assets/textures/stone_mr.png.meta",
+        "examples/small-scene/assets/textures/stone_normal.png.meta",
+        "examples/small-scene/project.toml",
+        "examples/small-scene/settings/render.toml",
+        "examples/world-streaming-demo/assets/materials/codex_hidden.material.toml",
+        "examples/world-streaming-demo/assets/materials/ground.material.toml",
+        "examples/world-streaming-demo/assets/materials/night_beacon.material.toml",
+        "examples/world-streaming-demo/assets/materials/prewarm_always.material.toml",
+        "examples/world-streaming-demo/assets/materials/prop_64m.material.toml",
+        "examples/world-streaming-demo/assets/materials/proxy_distant.material.toml",
+        "examples/world-streaming-demo/assets/materials/sublevel_east.material.toml",
+        "examples/world-streaming-demo/assets/materials/sublevel_west.material.toml",
+        "examples/world-streaming-demo/assets/materials/tower_lod0.material.toml",
+        "examples/world-streaming-demo/assets/materials/tower_lod1.material.toml",
+        "examples/world-streaming-demo/assets/materials/tower_lod2.material.toml",
+        "examples/world-streaming-demo/assets/scenes/sublevels/outpost_east.scene.toml",
+        "examples/world-streaming-demo/assets/scenes/sublevels/outpost_west.scene.toml",
+        "examples/world-streaming-demo/assets/scenes/world.scene.toml",
+        "examples/world-streaming-demo/gameplay/world_tour.rs.meta",
+        "examples/world-streaming-demo/project.toml",
+        "examples/world-streaming-demo/settings/render.toml",
+    ];
+
+    for rel in tracked {
+        let full = root.join(rel);
+        let raw = std::fs::read(&full).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let raw_lf = String::from_utf8(raw.clone())
+            .unwrap()
+            .replace("\r\n", "\n")
+            .into_bytes();
+
+        let compact = if rel.ends_with(".scene.toml") {
+            let parsed = SceneToml::parse(rel, &raw).unwrap();
+            let cooked_before = parsed.to_cooked().unwrap();
+            let out = parsed.to_toml_bytes().unwrap();
+            let reparsed = SceneToml::parse(rel, &out).unwrap();
+            assert_eq!(reparsed.to_cooked().unwrap(), cooked_before, "cooked scene mismatch: {rel}");
+            assert_eq!(reparsed.world_partition, parsed.world_partition, "world_partition mismatch: {rel}");
+            assert_eq!(reparsed.to_toml_bytes().unwrap(), out, "non-idempotent scene: {rel}");
+            out
+        } else if rel.ends_with(".ui.toml") {
+            let parsed = UiLayoutToml::parse(rel, &raw).unwrap();
+            let cooked_before = parsed.to_cooked().unwrap();
+            let out = parsed.to_toml_bytes().unwrap();
+            let reparsed = UiLayoutToml::parse(rel, &out).unwrap();
+            assert_eq!(reparsed.to_cooked().unwrap(), cooked_before, "cooked ui mismatch: {rel}");
+            assert_eq!(reparsed.to_toml_bytes().unwrap(), out, "non-idempotent ui: {rel}");
+            out
+        } else if rel.ends_with(".material.toml") {
+            let parsed = MaterialTomlV2::parse(rel, &raw).unwrap();
+            let asset_before = parsed.to_asset();
+            let out = parsed.to_toml_bytes().unwrap();
+            let reparsed = MaterialTomlV2::parse(rel, &out).unwrap();
+            assert_eq!(reparsed.to_asset(), asset_before, "material asset mismatch: {rel}");
+            assert_eq!(reparsed.to_toml_bytes().unwrap(), out, "non-idempotent material: {rel}");
+            out
+        } else if rel.ends_with(".meta") {
+            let parsed = AssetMeta::parse(rel, &raw).unwrap();
+            let out = parsed.to_toml_bytes().unwrap();
+            let reparsed = AssetMeta::parse(rel, &out).unwrap();
+            assert_eq!(reparsed, parsed, "meta mismatch: {rel}");
+            for p in [CookPlatform::Pc, CookPlatform::Web, CookPlatform::Android] {
+                assert_eq!(reparsed.platform_rule_hash(p), parsed.platform_rule_hash(p), "rule hash mismatch: {rel}");
+            }
+            assert_eq!(reparsed.to_toml_bytes().unwrap(), out, "non-idempotent meta: {rel}");
+            out
+        } else if rel.ends_with("/project.toml") {
+            let parsed = ProjectManifest::parse(&raw).unwrap();
+            let out = parsed.to_toml_bytes().unwrap();
+            let reparsed = ProjectManifest::parse(&out).unwrap();
+            assert_eq!(reparsed, parsed, "project manifest mismatch: {rel}");
+            assert_eq!(reparsed.to_toml_bytes().unwrap(), out, "non-idempotent project: {rel}");
+            out
+        } else if rel.ends_with("/settings/render.toml") {
+            let parsed = RenderSettings::parse(&raw).unwrap();
+            let out = parsed.to_toml_bytes().unwrap();
+            let reparsed = RenderSettings::parse(&out).unwrap();
+            assert_eq!(reparsed, parsed, "render settings mismatch: {rel}");
+            assert_eq!(reparsed.to_toml_bytes().unwrap(), out, "non-idempotent render settings: {rel}");
+            out
+        } else {
+            panic!("unexpected tracked file kind: {rel}");
+        };
+
+        assert_eq!(
+            String::from_utf8(raw_lf).unwrap(),
+            String::from_utf8(compact).unwrap(),
+            "{rel} is not in canonical compact TOML format"
+        );
+    }
+}

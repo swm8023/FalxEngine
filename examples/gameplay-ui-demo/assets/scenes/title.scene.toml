@@ -1,69 +1,62 @@
 format = "falx.ecs"
 version = 1
-kind = "scene"
 uid = "a1000001-0000-4000-8000-000000000001"
+kind = "scene"
 name = "Title Scene"
 next_id = 8
 
 [[entities]]
 id = 1
 [entities.components]
-"falx.name" = { version = 1, value = "Environment" }
-"falx.hierarchy" = { version = 1, order = 0 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.environment" = { version = 1, skybox_intensity = 1.0, ibl_intensity = 1.0, ambient_color = [0.16, 0.22, 0.32], ambient_intensity = 0.45 }
+"falx.environment" = { ambient_color = [0.16, 0.22, 0.32], ambient_intensity = 0.45 }
+"falx.hierarchy" = {}
+"falx.name" = { value = "Environment" }
+"falx.transform" = {}
 
 [[entities]]
 id = 2
 [entities.components]
-"falx.name" = { version = 1, value = "Sun Light" }
-"falx.hierarchy" = { version = 1, order = 1 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [0.0, 6.0, 0.0], rotation = [-0.85, 0.55, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.light" = { version = 1, kind = "directional", color = [1.0, 0.96, 0.9], intensity = 3.2, range = 40.0, inner_cone = 0.4, outer_cone = 0.6, cast_shadow = true, shadow_bias = 0.002 }
+"falx.hierarchy" = { order = 1 }
+"falx.light" = { kind = "directional", intensity = 3.2, range = 40.0 }
+"falx.name" = { value = "Sun Light" }
+"falx.transform" = { rotation = [-0.85, 0.55, 0.0], translation = [0.0, 6.0, 0.0] }
 
 [[entities]]
 id = 3
 [entities.components]
-"falx.name" = { version = 1, value = "MainCamera" }
-"falx.hierarchy" = { version = 1, order = 2 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [3.6, 2.8, 5.8], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.camera" = { version = 1, eye = [3.6, 2.8, 5.8], look_at = [0.6, 0.8, 0.0], fov_y = 0.7853982, near = 0.1, far = 200.0, is_main = true, exposure = 1.0 }
+"falx.camera" = { eye = [3.6, 2.8, 5.8], look_at = [0.6, 0.8, 0.0] }
+"falx.hierarchy" = { order = 2 }
+"falx.name" = { value = "MainCamera" }
+"falx.transform" = { translation = [3.6, 2.8, 5.8] }
 
 [[entities]]
 id = 4
 [entities.components]
-"falx.name" = { version = 1, value = "BeaconCube" }
-"falx.hierarchy" = { version = 1, order = 3 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [1.2, 1.0, 0.0], rotation = [0.0, 0.3, 0.0], scale = [1.1, 1.1, 1.1] }
-"falx.mesh_renderer" = { version = 1, mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["a1000003-0000-4000-8000-000000000002"], cast_shadow = true, receive_shadow = true }
+"falx.hierarchy" = { order = 3 }
+"falx.mesh_renderer" = { materials = ["a1000003-0000-4000-8000-000000000002"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49" }
+"falx.name" = { value = "BeaconCube" }
+"falx.transform" = { rotation = [0.0, 0.3, 0.0], scale = [1.1, 1.1, 1.1], translation = [1.2, 1.0, 0.0] }
 
 [[entities]]
 id = 5
 [entities.components]
-"falx.name" = { version = 1, value = "Ground" }
-"falx.hierarchy" = { version = 1, order = 4 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [14.0, 1.0, 14.0] }
-"falx.mesh_renderer" = { version = 1, mesh = "348872f9-be24-5367-b82f-097f98255ae6", materials = ["a1000003-0000-4000-8000-000000000001"], cast_shadow = false, receive_shadow = true }
+"falx.hierarchy" = { order = 4 }
+"falx.mesh_renderer" = { cast_shadow = false, materials = ["a1000003-0000-4000-8000-000000000001"], mesh = "348872f9-be24-5367-b82f-097f98255ae6" }
+"falx.name" = { value = "Ground" }
+"falx.transform" = { scale = [14.0, 1.0, 14.0] }
 
 [[entities]]
 id = 6
 [entities.components]
-"falx.name" = { version = 1, value = "HUD" }
-"falx.hierarchy" = { version = 1, order = 5 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.ui_document" = { version = 1, asset = "a1000002-0000-4000-8000-000000000001" }
+"falx.hierarchy" = { order = 5 }
+"falx.name" = { value = "HUD" }
+"falx.transform" = {}
+"falx.ui_document" = { asset = "a1000002-0000-4000-8000-000000000001" }
 
 [[entities]]
 id = 7
 [entities.components]
-"falx.name" = { version = 1, value = "Controller" }
-"falx.hierarchy" = { version = 1, order = 6 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.behaviors" = { version = 1, bindings = [{ key = 1, behavior = "a1000005-0000-4000-8000-000000000001", enabled = true, overrides = { ui = { entity = 6, component = "falx.ui_document" } } }] }
+"falx.behaviors" = { bindings = [{ key = 1, behavior = "a1000005-0000-4000-8000-000000000001", overrides = { ui = { component = "falx.ui_document", entity = 6 } } }] }
+"falx.hierarchy" = { order = 6 }
+"falx.name" = { value = "Controller" }
+"falx.transform" = {}

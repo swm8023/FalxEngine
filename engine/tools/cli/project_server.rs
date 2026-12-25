@@ -2487,7 +2487,14 @@ mod tests {
         let data: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
         let uid = data["uid"].as_str().unwrap();
         let meta = fs::read(dir.join("assets/prop.glb.meta")).unwrap();
-        assert!(String::from_utf8_lossy(&meta).contains("model.info.animations"));
+        let parsed_meta = AssetMeta::parse("assets/prop.glb.meta", &meta).unwrap();
+        assert!(
+            !parsed_meta
+                .model
+                .as_ref()
+                .and_then(|m| m.info.as_ref())
+                .map_or(true, |info| info.animations.is_empty())
+        );
         req.body = vec![0];
         assert_eq!(srv.api_import_asset(&req).status, 400);
         assert_eq!(fs::read(&path).unwrap(), glb);

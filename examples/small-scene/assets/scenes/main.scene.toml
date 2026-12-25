@@ -1,114 +1,102 @@
 format = "falx.ecs"
 version = 1
-kind = "scene"
 uid = "66f6a102-569a-5a83-a8ec-7a50aeb9fc45"
+kind = "scene"
 name = "Falx Small Scene Showcase"
 next_id = 13
 
 [[entities]]
 id = 1
 [entities.components]
-"falx.name" = { version = 1, value = "Studio Environment" }
-"falx.hierarchy" = { version = 1, order = 0 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.environment" = { version = 1, ibl = "6d0f764c-22ae-5222-86f2-161dbd961e0a", skybox_intensity = 1.0, ibl_intensity = 1.15, ambient_color = [0.12, 0.14, 0.18], ambient_intensity = 0.18 }
+"falx.environment" = { ambient_color = [0.12, 0.14, 0.18], ambient_intensity = 0.18, ibl = "6d0f764c-22ae-5222-86f2-161dbd961e0a", ibl_intensity = 1.15 }
+"falx.hierarchy" = {}
+"falx.name" = { value = "Studio Environment" }
+"falx.transform" = {}
 
 [[entities]]
 id = 2
 [entities.components]
-"falx.name" = { version = 1, value = "Sun Key Light" }
-"falx.hierarchy" = { version = 1, order = 1 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [0.0, 7.0, 0.0], rotation = [-0.95, -0.58, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.light" = { version = 1, kind = "directional", color = [1.0, 0.95, 0.88], intensity = 3.2, range = 40.0, inner_cone = 0.3, outer_cone = 0.6, cast_shadow = true, shadow_bias = 0.002 }
+"falx.hierarchy" = { order = 1 }
+"falx.light" = { kind = "directional", color = [1.0, 0.95, 0.88], inner_cone = 0.3, intensity = 3.2, range = 40.0 }
+"falx.name" = { value = "Sun Key Light" }
+"falx.transform" = { rotation = [-0.95, -0.58, 0.0], translation = [0.0, 7.0, 0.0] }
 
 [[entities]]
 id = 3
 [entities.components]
-"falx.name" = { version = 1, value = "Warm Point Accent" }
-"falx.hierarchy" = { version = 1, order = 2 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [2.4, 2.1, 1.9], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.light" = { version = 1, kind = "point", color = [1.0, 0.62, 0.28], intensity = 6.5, range = 9.0, inner_cone = 0.3, outer_cone = 0.6, cast_shadow = false, shadow_bias = 0.002 }
+"falx.hierarchy" = { order = 2 }
+"falx.light" = { kind = "point", cast_shadow = false, color = [1.0, 0.62, 0.28], inner_cone = 0.3, intensity = 6.5, range = 9.0 }
+"falx.name" = { value = "Warm Point Accent" }
+"falx.transform" = { translation = [2.4, 2.1, 1.9] }
 
 [[entities]]
 id = 4
 [entities.components]
-"falx.name" = { version = 1, value = "Cool Spot Rim" }
-"falx.hierarchy" = { version = 1, order = 3 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [-2.8, 3.2, 2.2], rotation = [-0.65, 0.72, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.light" = { version = 1, kind = "spot", color = [0.35, 0.74, 1.0], intensity = 8.0, range = 12.0, inner_cone = 0.25, outer_cone = 0.62, cast_shadow = false, shadow_bias = 0.002 }
+"falx.hierarchy" = { order = 3 }
+"falx.light" = { kind = "spot", cast_shadow = false, color = [0.35, 0.74, 1.0], inner_cone = 0.25, intensity = 8.0, outer_cone = 0.62, range = 12.0 }
+"falx.name" = { value = "Cool Spot Rim" }
+"falx.transform" = { rotation = [-0.65, 0.72, 0.0], translation = [-2.8, 3.2, 2.2] }
 
 [[entities]]
 id = 5
 [entities.components]
-"falx.name" = { version = 1, value = "Main Camera" }
-"falx.hierarchy" = { version = 1, order = 4 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [4.2, 3.3, 6.4], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.camera" = { version = 1, eye = [4.2, 3.3, 6.4], look_at = [0.0, 1.1, 0.0], fov_y = 0.72, near = 0.1, far = 150.0, is_main = true, exposure = 1.05 }
+"falx.camera" = { exposure = 1.05, eye = [4.2, 3.3, 6.4], far = 150.0, fov_y = 0.72, look_at = [0.0, 1.1, 0.0] }
+"falx.hierarchy" = { order = 4 }
+"falx.name" = { value = "Main Camera" }
+"falx.transform" = { translation = [4.2, 3.3, 6.4] }
 
 [[entities]]
 id = 6
 [entities.components]
-"falx.name" = { version = 1, value = "Courtyard Floor" }
-"falx.hierarchy" = { version = 1, order = 5 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [12.0, 1.0, 12.0] }
-"falx.mesh_renderer" = { version = 1, mesh = "348872f9-be24-5367-b82f-097f98255ae6", materials = ["c18c4ab2-9eb2-56a5-936f-8ae9ccf44751"], cast_shadow = false, receive_shadow = true }
+"falx.hierarchy" = { order = 5 }
+"falx.mesh_renderer" = { cast_shadow = false, materials = ["c18c4ab2-9eb2-56a5-936f-8ae9ccf44751"], mesh = "348872f9-be24-5367-b82f-097f98255ae6" }
+"falx.name" = { value = "Courtyard Floor" }
+"falx.transform" = { scale = [12.0, 1.0, 12.0] }
 
 [[entities]]
 id = 7
 [entities.components]
-"falx.name" = { version = 1, value = "Stone Pedestal" }
-"falx.hierarchy" = { version = 1, order = 6 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [0.0, 0.5, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.mesh_renderer" = { version = 1, mesh = "43283304-2681-5fde-a99b-582ff2877446", materials = ["e431e7a3-4f68-59dc-b1e1-d860d1624613"], cast_shadow = true, receive_shadow = true }
+"falx.hierarchy" = { order = 6 }
+"falx.mesh_renderer" = { materials = ["e431e7a3-4f68-59dc-b1e1-d860d1624613"], mesh = "43283304-2681-5fde-a99b-582ff2877446" }
+"falx.name" = { value = "Stone Pedestal" }
+"falx.transform" = { translation = [0.0, 0.5, 0.0] }
 
 [[entities]]
 id = 8
 [entities.components]
-"falx.name" = { version = 1, value = "Sculpture Pivot" }
-"falx.hierarchy" = { version = 1, parent = 7, order = 0 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [0.0, 1.25, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.animator" = { version = 1, clip = "7683eb90-05c9-5e7b-ab65-6d173f14225b", speed = 1.0, playing = true, looping = true }
+"falx.animator" = { clip = "7683eb90-05c9-5e7b-ab65-6d173f14225b" }
+"falx.hierarchy" = { parent = 7 }
+"falx.name" = { value = "Sculpture Pivot" }
+"falx.transform" = { translation = [0.0, 1.25, 0.0] }
 
 [[entities]]
 id = 9
 [entities.components]
-"falx.name" = { version = 1, value = "sculpture" }
-"falx.hierarchy" = { version = 1, parent = 8, order = 0 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
-"falx.mesh_renderer" = { version = 1, mesh = "88d97275-e9e4-54c2-b648-1d651f54425c", materials = ["2a111695-6e0c-5835-83a9-acace804d8ba"], cast_shadow = true, receive_shadow = true }
+"falx.hierarchy" = { parent = 8 }
+"falx.mesh_renderer" = { materials = ["2a111695-6e0c-5835-83a9-acace804d8ba"], mesh = "88d97275-e9e4-54c2-b648-1d651f54425c" }
+"falx.name" = { value = "sculpture" }
+"falx.transform" = {}
 
 [[entities]]
 id = 10
 [entities.components]
-"falx.name" = { version = 1, value = "Beacon Crown" }
-"falx.hierarchy" = { version = 1, parent = 9, order = 0 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [0.85, 0.35, 0.0], rotation = [0.0, 0.4, 0.35], scale = [0.36, 0.36, 0.36] }
-"falx.mesh_renderer" = { version = 1, mesh = "9c788474-5448-51a2-bcf2-82f3c931576f", materials = ["de7e4123-8ab4-5f7a-90bb-d7352d6271fb"], cast_shadow = true, receive_shadow = false }
+"falx.hierarchy" = { parent = 9 }
+"falx.mesh_renderer" = { materials = ["de7e4123-8ab4-5f7a-90bb-d7352d6271fb"], mesh = "9c788474-5448-51a2-bcf2-82f3c931576f", receive_shadow = false }
+"falx.name" = { value = "Beacon Crown" }
+"falx.transform" = { rotation = [0.0, 0.4, 0.35], scale = [0.36, 0.36, 0.36], translation = [0.85, 0.35, 0.0] }
 
 [[entities]]
 id = 11
 [entities.components]
-"falx.name" = { version = 1, value = "West Stone Column" }
-"falx.hierarchy" = { version = 1, order = 7 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [-2.4, 0.9, -1.1], rotation = [0.0, 0.25, 0.0], scale = [0.65, 1.8, 0.65] }
-"falx.mesh_renderer" = { version = 1, mesh = "43283304-2681-5fde-a99b-582ff2877446", materials = ["e431e7a3-4f68-59dc-b1e1-d860d1624613"], cast_shadow = true, receive_shadow = true }
+"falx.hierarchy" = { order = 7 }
+"falx.mesh_renderer" = { materials = ["e431e7a3-4f68-59dc-b1e1-d860d1624613"], mesh = "43283304-2681-5fde-a99b-582ff2877446" }
+"falx.name" = { value = "West Stone Column" }
+"falx.transform" = { rotation = [0.0, 0.25, 0.0], scale = [0.65, 1.8, 0.65], translation = [-2.4, 0.9, -1.1] }
 
 [[entities]]
 id = 12
 [entities.components]
-"falx.name" = { version = 1, value = "East Gold Column" }
-"falx.hierarchy" = { version = 1, order = 8 }
-"falx.visibility" = { version = 1, value = true }
-"falx.transform" = { version = 1, translation = [2.4, 0.9, -1.1], rotation = [0.0, -0.25, 0.0], scale = [0.65, 1.8, 0.65] }
-"falx.mesh_renderer" = { version = 1, mesh = "43283304-2681-5fde-a99b-582ff2877446", materials = ["2a111695-6e0c-5835-83a9-acace804d8ba"], cast_shadow = true, receive_shadow = true }
+"falx.hierarchy" = { order = 8 }
+"falx.mesh_renderer" = { materials = ["2a111695-6e0c-5835-83a9-acace804d8ba"], mesh = "43283304-2681-5fde-a99b-582ff2877446" }
+"falx.name" = { value = "East Gold Column" }
+"falx.transform" = { rotation = [0.0, -0.25, 0.0], scale = [0.65, 1.8, 0.65], translation = [2.4, 0.9, -1.1] }

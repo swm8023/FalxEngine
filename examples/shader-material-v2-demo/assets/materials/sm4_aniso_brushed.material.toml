@@ -2,25 +2,12 @@ schema_version = 2
 uid = "b2000003-0000-4000-8000-000000000014"
 shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
 
-[params.base_color]
-type = "vec4"
-value = [0.82, 0.84, 0.88, 1.0]
-
-[params.metallic]
-type = "f32"
-value = 0.95
-
-[params.roughness]
-type = "f32"
-value = 0.32
-
-[params.anisotropy]
-type = "f32"
-value = 0.85
-
-[params.anisotropy_rotation]
-type = "f32"
-value = 0.785
-
 [keywords]
 USE_ANISOTROPY = true
+
+[params]
+anisotropy = { type = "f32", value = 0.85 }
+anisotropy_rotation = { type = "f32", value = 0.785 }
+base_color = { type = "vec4", value = [0.82, 0.84, 0.88, 1.0] }
+metallic = { type = "f32", value = 0.95 }
+roughness = { type = "f32", value = 0.32 }

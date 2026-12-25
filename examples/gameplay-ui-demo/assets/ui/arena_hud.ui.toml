@@ -1,68 +1,62 @@
 format = "falx.ecs"
 version = 1
-kind = "ui"
 uid = "a1000002-0000-4000-8000-000000000002"
+kind = "ui"
 name = "ArenaHudUi"
 next_id = 7
 
 [[entities]]
 id = 1
 [entities.components]
-"falx.name" = { version = 1, value = "arena_root" }
-"falx.hierarchy" = { version = 1, order = 0 }
-"falx.visibility" = { version = 1, value = true }
-"falx.layout" = { version = 1, value = { width = { percent = 100.0 }, height = { percent = 100.0 }, flex_direction = "column", row_gap = 10.0, padding = { left = { px = 20.0 }, right = { px = 20.0 }, top = { px = 20.0 }, bottom = { px = 20.0 } } } }
+"falx.hierarchy" = {}
+"falx.layout" = { value = { flex_direction = "column", height = { percent = 100.0 }, padding = { bottom = { px = 20.0 }, left = { px = 20.0 }, right = { px = 20.0 }, top = { px = 20.0 } }, row_gap = 10.0, width = { percent = 100.0 } } }
+"falx.name" = { value = "arena_root" }
 
 [[entities]]
 id = 2
 [entities.components]
-"falx.name" = { version = 1, value = "hud_bar" }
-"falx.hierarchy" = { version = 1, parent = 1, order = 0 }
-"falx.visibility" = { version = 1, value = true }
-"falx.layout" = { version = 1, value = { width = { px = 560.0 }, height = { px = 50.0 }, flex_direction = "row", align_items = "center", column_gap = 12.0, padding = { left = { px = 14.0 }, right = { px = 14.0 }, top = { px = 8.0 }, bottom = { px = 8.0 } } } }
-"falx.background" = { version = 1, value = [0.08, 0.12, 0.18, 0.92] }
-"falx.border" = { version = 1, value = { width = [1.0, 1.0, 1.0, 1.0], color = [0.32, 0.58, 0.92, 0.85], radius = [8.0, 8.0, 8.0, 8.0] } }
+"falx.background" = { value = [0.08, 0.12, 0.18, 0.92] }
+"falx.border" = { value = { color = [0.32, 0.58, 0.92, 0.85], radius = [8.0, 8.0, 8.0, 8.0], width = [1.0, 1.0, 1.0, 1.0] } }
+"falx.hierarchy" = { parent = 1 }
+"falx.layout" = { value = { align_items = "center", column_gap = 12.0, height = { px = 50.0 }, padding = { bottom = { px = 8.0 }, left = { px = 14.0 }, right = { px = 14.0 }, top = { px = 8.0 } }, width = { px = 560.0 } } }
+"falx.name" = { value = "hud_bar" }
 
 [[entities]]
 id = 3
 [entities.components]
-"falx.name" = { version = 1, value = "hud_player_label" }
-"falx.hierarchy" = { version = 1, parent = 2, order = 0 }
-"falx.visibility" = { version = 1, value = true }
-"falx.layout" = { version = 1, value = { flex_grow = 1.0, height = { px = 32.0 }, align_items = "center" } }
-"falx.text" = { version = 1, value = { content = "Arena HUD Loading...", size = 14.0, color = [0.95, 0.97, 1.0, 1.0], wrap = false } }
+"falx.hierarchy" = { parent = 2 }
+"falx.layout" = { value = { align_items = "center", flex_grow = 1.0, height = { px = 32.0 } } }
+"falx.name" = { value = "hud_player_label" }
+"falx.text" = { value = { color = [0.95, 0.97, 1.0, 1.0], content = "Arena HUD Loading...", size = 14.0, wrap = false } }
 
 [[entities]]
 id = 4
 [entities.components]
-"falx.name" = { version = 1, value = "btn_pulse" }
-"falx.hierarchy" = { version = 1, parent = 2, order = 1 }
-"falx.visibility" = { version = 1, value = true }
-"falx.layout" = { version = 1, value = { width = { px = 96.0 }, height = { px = 32.0 }, align_items = "center", justify_content = "center" } }
-"falx.background" = { version = 1, value = [0.22, 0.62, 0.44, 1.0] }
-"falx.border" = { version = 1, value = { width = [1.0, 1.0, 1.0, 1.0], color = [0.46, 0.88, 0.66, 0.9], radius = [6.0, 6.0, 6.0, 6.0] } }
-"falx.text" = { version = 1, value = { content = "Pulse +1", size = 13.0, color = [1.0, 1.0, 1.0, 1.0], align = "center", wrap = false } }
-"falx.widget" = { version = 1, value = { kind = "button", hover_color = [0.28, 0.72, 0.52, 1.0] } }
+"falx.background" = { value = [0.22, 0.62, 0.44, 1.0] }
+"falx.border" = { value = { color = [0.46, 0.88, 0.66, 0.9], radius = [6.0, 6.0, 6.0, 6.0], width = [1.0, 1.0, 1.0, 1.0] } }
+"falx.hierarchy" = { order = 1, parent = 2 }
+"falx.layout" = { value = { align_items = "center", height = { px = 32.0 }, justify_content = "center", width = { px = 96.0 } } }
+"falx.name" = { value = "btn_pulse" }
+"falx.text" = { value = { align = "center", content = "Pulse +1", size = 13.0, wrap = false } }
+"falx.widget" = { value = { kind = "button", hover_color = [0.28, 0.72, 0.52, 1.0] } }
 
 [[entities]]
 id = 5
 [entities.components]
-"falx.name" = { version = 1, value = "btn_back_title" }
-"falx.hierarchy" = { version = 1, parent = 2, order = 2 }
-"falx.visibility" = { version = 1, value = true }
-"falx.layout" = { version = 1, value = { width = { px = 96.0 }, height = { px = 32.0 }, align_items = "center", justify_content = "center" } }
-"falx.background" = { version = 1, value = [0.26, 0.3, 0.4, 1.0] }
-"falx.border" = { version = 1, value = { width = [1.0, 1.0, 1.0, 1.0], color = [0.5, 0.58, 0.72, 0.85], radius = [6.0, 6.0, 6.0, 6.0] } }
-"falx.text" = { version = 1, value = { content = "Back Title", size = 13.0, color = [1.0, 1.0, 1.0, 1.0], align = "center", wrap = false } }
-"falx.widget" = { version = 1, value = { kind = "button", hover_color = [0.34, 0.4, 0.52, 1.0] } }
+"falx.background" = { value = [0.26, 0.3, 0.4, 1.0] }
+"falx.border" = { value = { color = [0.5, 0.58, 0.72, 0.85], radius = [6.0, 6.0, 6.0, 6.0], width = [1.0, 1.0, 1.0, 1.0] } }
+"falx.hierarchy" = { order = 2, parent = 2 }
+"falx.layout" = { value = { align_items = "center", height = { px = 32.0 }, justify_content = "center", width = { px = 96.0 } } }
+"falx.name" = { value = "btn_back_title" }
+"falx.text" = { value = { align = "center", content = "Back Title", size = 13.0, wrap = false } }
+"falx.widget" = { value = { kind = "button", hover_color = [0.34, 0.4, 0.52, 1.0] } }
 
 [[entities]]
 id = 6
 [entities.components]
-"falx.name" = { version = 1, value = "hud_energy_bar" }
-"falx.hierarchy" = { version = 1, parent = 1, order = 1 }
-"falx.visibility" = { version = 1, value = true }
-"falx.layout" = { version = 1, value = { width = { px = 560.0 }, height = { px = 14.0 } } }
-"falx.background" = { version = 1, value = [0.09, 0.13, 0.2, 0.9] }
-"falx.border" = { version = 1, value = { width = [1.0, 1.0, 1.0, 1.0], color = [0.28, 0.4, 0.56, 0.8], radius = [4.0, 4.0, 4.0, 4.0] } }
-"falx.widget" = { version = 1, value = { kind = "progress_bar", value = 0.5, fill_color = [0.24, 0.62, 0.96, 1.0] } }
+"falx.background" = { value = [0.09, 0.13, 0.2, 0.9] }
+"falx.border" = { value = { color = [0.28, 0.4, 0.56, 0.8], radius = [4.0, 4.0, 4.0, 4.0], width = [1.0, 1.0, 1.0, 1.0] } }
+"falx.hierarchy" = { order = 1, parent = 1 }
+"falx.layout" = { value = { height = { px = 14.0 }, width = { px = 560.0 } } }
+"falx.name" = { value = "hud_energy_bar" }
+"falx.widget" = { value = { kind = "progress_bar", fill_color = [0.24, 0.62, 0.96, 1.0], value = 0.5 } }

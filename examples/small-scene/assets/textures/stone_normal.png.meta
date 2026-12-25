@@ -3,23 +3,12 @@ importer_version = 1
 kind = "texture"
 
 [texture]
-texture_type = "normal"
 color_space = "linear"
 generate_mips = true
 max_size = 2048
+texture_type = "normal"
 
-[texture.sampler]
-wrap_u = "repeat"
-wrap_v = "repeat"
-min_filter = "linear"
-mag_filter = "linear"
-mip_filter = "linear"
-
-[texture.platforms.android]
-format = "astc4x4_unorm"
-
-[texture.platforms.pc]
-format = "bc5_rg_unorm"
-
-[texture.platforms.web]
-format = "bc5_rg_unorm"
+[texture.platforms]
+android = { format = "astc4x4_unorm" }
+pc = { format = "bc5_rg_unorm" }
+web = { format = "bc5_rg_unorm" }
