@@ -1,10 +1,10 @@
-> 摘要：本页记录 FalxEngine Shader 与材质 2.0 架构，涵盖 `engine/assets/shaders/` 四分区与 `ShaderDomain`（`FLXSHD02` v3）、单文件 WESL 2.0 标注语法、Surface/ShadingModel 封装、自动 Keyword 作用域推算、几何 Pass 回退、按需匹配变体与创建 PSO、RHI 一等 `gpu::ShaderModule`、全局单缓冲 `MaterialHeap` 与 192 B `Object` 四级拆频 SRP Batcher 2.0、母材质/多层继承与零重编 `DynamicMaterial`、`FLXMAT02` 二进制协议、CLI 工具链与全反射驱动编辑器 Auto-UI。
+> 摘要：本页记录 FalxEngine Shader 与材质 2.0 架构，涵盖 `engine/assets/shaders/` 四分区与 `ShaderDomain`（`FLXSHD02` v4）、单文件 WESL 2.0 标注语法（含 `@enum_keyword` / `@surface_option` / `@hidden` / `@visible_if`）、收敛后的 `StandardLit` 与 3-bit Stencil 单 RenderPass 延迟着色分发（`Depth24PlusStencil8` + `DepthOnly` SRV）、自动 Keyword 作用域推算、几何 Pass 回退、按需匹配变体与创建 PSO、RHI 一等 `gpu::ShaderModule`、全局单缓冲 `MaterialHeap` 与 192 B `Object` 四级拆频 SRP Batcher 2.0、母材质/多层继承与零重编 `DynamicMaterial`、`FLXMAT02` 二进制协议、CLI 工具链与全反射驱动编辑器 Auto-UI。
 
 # Shader 与材质 2.0
 
-Shader 与材质 2.0 以「单文件 Surface 着色 + 引擎封装 PBR/ShadingModel + 编译器静态反射驱动全链路」为核心，彻底移除 1.0 固定 816 B 材质缓冲、`layer_texels`、`FLXMAT01` 与遗留 Uniform 着色器回退。设计依据见 [Shader 与材质 2.0 Spec](../../scope/2026-12-25-shader-material-v2.md) 与 [Shader/材质与渲染运行时架构重构 Spec](../../scope/2026-12-25-shader-runtime-refactor.md)，完整演练工程位于 [shader-material-v2-demo](../../../examples/shader-material-v2-demo/project.toml)。
+Shader 与材质 2.0 以「单文件 Surface 着色 + 引擎封装 PBR/ShadingModel + 编译器静态反射驱动全链路」为核心，彻底移除 1.0 固定 816 B 材质缓冲、`layer_texels`、`FLXMAT01` 与遗留 Uniform 着色器回退。设计依据见 [Shader 与材质 2.0 Spec](../../scope/2026-12-25-shader-material-v2.md)、[Shader/材质与渲染运行时架构重构 Spec](../../scope/2026-12-25-shader-runtime-refactor.md) 与 [Shader 2.0 枚举关键字与 3-Bit Stencil 延迟着色 Spec](../../scope/2026-12-25-shader-enum-keywords-and-stencil-deferred.md)，完整演练工程位于 [shader-material-v2-demo](../../../examples/shader-material-v2-demo/project.toml)。
 
-## 内置 Shader 目录四分区与 `ShaderDomain`（`FLXSHD02` v3）
+## 内置 Shader 目录四分区与 `ShaderDomain`（`FLXSHD02` v4）
 
 内置着色器源位于 `engine/assets/shaders/`，按职责拆分为四个目录，不再平铺混放：
 
@@ -15,7 +15,7 @@ Shader 与材质 2.0 以「单文件 Surface 着色 + 引擎封装 PBR/ShadingMo
 | `engine/assets/shaders/system/` | 引擎管线内部专用着色器（`System` / `PostProcess` / `Ui` / `Skybox` / `Compute`，`hidden = true`） | [shadow.wesl](../../../engine/assets/shaders/system/shadow.wesl)、[velocity.wesl](../../../engine/assets/shaders/system/velocity.wesl)、[deferred_lighting.wesl](../../../engine/assets/shaders/system/deferred_lighting.wesl)、[light_tiles.wesl](../../../engine/assets/shaders/system/light_tiles.wesl)、[post.wesl](../../../engine/assets/shaders/system/post.wesl)、[skybox.wesl](../../../engine/assets/shaders/system/skybox.wesl)、[tone_map.wesl](../../../engine/assets/shaders/system/tone_map.wesl)、[ui.wesl](../../../engine/assets/shaders/system/ui.wesl)、[skinning.wesl](../../../engine/assets/shaders/system/skinning.wesl) |
 | `engine/assets/shaders/internal/` | 自检与回归验证着色器（不面向用户） | `clear_color.wesl`、`compute_check.wesl` |
 
-编译器将 `ShaderDomain`（`surface` / `system` / `post_process` / `ui` / `skybox` / `compute`）、`hidden` 与 `category` 持久化到 `FLXSHD02` v3（[shader_v2.rs](../../../engine/runtime/fileloader/shader_v2.rs)）：单文件 Surface 着色器默认 `domain = Surface`、`hidden = false`，也支持通过 `@shader(domain(...), hidden, category("..."))` 显式覆写；多 Pass 系统清单按 Pass `role` 自动推导 `ShaderDomain` 且默认 `hidden = true`。编辑器材质面板 `#mat-shader` 仅展示 `domain === "surface" && !hidden` 的着色器（按内置 / 工程自定义分类分组），[asset_ops.rs](../../../engine/editor/asset_ops.rs) 在后端同步拦截非 `Surface` 着色器写入 3D 材质。
+编译器将 `ShaderDomain`（`surface` / `system` / `post_process` / `ui` / `skybox` / `compute`）、`hidden`、`category` 以及扩展后的 `UiKeywordSchema`（`options` 枚举名/显示标签、`surface_option`、`hidden`、`visible_if`）持久化到 `FLXSHD02` v4（[shader_v2.rs](../../../engine/runtime/fileloader/shader_v2.rs)）：单文件 Surface 着色器默认 `domain = Surface`、`hidden = false`，也支持通过 `@shader(domain(...), hidden, category("..."))` 显式覆写；多 Pass 系统清单按 Pass `role` 自动推导 `ShaderDomain` 且默认 `hidden = true`。编辑器材质面板 `#mat-shader` 仅展示 `domain === "surface" && !hidden` 的着色器（按内置 / 工程自定义分类分组），[asset_ops.rs](../../../engine/editor/asset_ops.rs) 在后端同步拦截非 `Surface` 着色器写入 3D 材质。
 
 ## 单文件 WESL 2.0 编写与自动 Pass 合成
 
@@ -25,7 +25,7 @@ Shader 与材质 2.0 以「单文件 Surface 着色 + 引擎封装 PBR/ShadingMo
   - `@shader(shading_model(...), domain(...), hidden, category("..."), blend(...), cull(...), depth_write(...), depth_test(...))` 与可选 `@lock_static_switches`：声明渲染域、面板分类、默认着色模型、渲染状态与是否锁定子材质静态开关。
   - `@material_params struct MaterialParams { ... }`：自由声明材质标量/向量/矩阵参数，支持 `@default(...)`、`@range(min, max)`、`@color`、`@hdr`、`@toggle`、`@enum(...)`、`@mixvec(...)`、`@visible_if(...)` 及 `/// 中文显示名 | group: ... | order: ... | tip: ...` 文档注释；编译器按 WGSL 对齐规则自动紧凑打包并生成 [MaterialLayout](../../../engine/runtime/fileloader/shader_v2.rs)。
   - `@material_texture`（搭配 `@srgb`/`@linear`、`@default_tex(white|black|flat_normal|gray)`、`@bind_keyword(...)`、`@sampler(...)`、`@visible_if(...)`）支持 `texture_2d<f32>` 与 `texture_2d_array<f32>`，可选 `@material_sampler` 声明自定义采样器。单阶段严格校验 `<= 16` 采样纹理（Forward 最多 6 张材质贴图，Deferred 最多 10 张材质贴图）以契合 WebGPU 基线。
-  - `@keyword override NAME: bool = false;`（同时支持 `i32` / `@enum`）声明静态编译变体开关。
+  - `@keyword override NAME: bool = false;` 与 `@enum_keyword(DefaultLit(1), ClearCoat(2), ...)` 声明布尔或整型单选静态编译变体开关；支持在 `///` 文档注释中通过 `| labels: Key=显示名, ...` 自定义各枚举项显示标签，并支持组合 `@surface_option`（归入编辑器顶部 `Surface Options` 卡片）、`@hidden`（默认隐藏，仅“显示未激活参数”可见）与 `@visible_if(...)`（支持按枚举选项名如 `SHADING_MODEL == ClearCoat`、`AO_SOURCE == SeparateMap` 以及渲染状态如 `blend == mask`、`cull == none` 控制参数、贴图与开关显隐）。
   - `@extra_pass(name = "...", blend = "...", cull = "...", depth_write = ..., queue_offset = ...)` 可附加多 Pass 效果（例如双 Pass 描边、外发光、毛发壳层），在 `Opaque` / `Transparent` 之后按 `queue_offset` 自动合批提交。
 - **用户逻辑入口**：
   - `fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData`（必需）：填写与管线无关的物理表面参数。
@@ -45,16 +45,27 @@ Shader 与材质 2.0 以「单文件 Surface 着色 + 引擎封装 PBR/ShadingMo
 | [gbuffer.wesl](../../../engine/assets/shaders/include/gbuffer.wesl) | 固定 5-MRT 紧凑 GBuffer 协议（`SceneColor` + 4×32-bit `GBufferA..D`，物理 20/24 B/px，WebGPU 计费 40 B/sample），编码 8 种 `ShadingModelID`（`0..7`）与轮廓保护几何法线重建 |
 | [shading.wesl](../../../engine/assets/shaders/include/shading.wesl) 与 [lighting.wesl](../../../engine/assets/shaders/include/lighting.wesl) | 无 `var<private>` 全局状态的统一多散射 GGX BRDF、方向性 Specular Occlusion、局部光分块与玻璃折射求值，前向与延迟共用 |
 | [passes.wesl](../../../engine/assets/shaders/include/passes.wesl) | 统一声明几何 Pass 规范 `@group(0)` / `@group(2)`，实现 `evaluate_forward_surface` 与 `pack_surface_gbuffer` |
-| [deferred_lighting.wesl](../../../engine/assets/shaders/system/deferred_lighting.wesl) | 按 `GBufferC.a[3:0]` 分发 8 种延迟 ShadingModel，并对 `DefaultLit` 跳过 `GBufferD` 采样（仅读 12 B/px）；同时支持 GBuffer/材质调试视图（`BaseColor`/`Normal`/`Roughness`/`Metallic`/`AO`/`ShadingModel`/`Velocity`） |
-| [lit.wesl](../../../engine/assets/shaders/surface/lit.wesl) 与 [unlit.wesl](../../../engine/assets/shaders/surface/unlit.wesl) | 内置 2.0 `StandardLit` 与 `Unlit` 单文件 Surface 着色器 |
+| [deferred_lighting.wesl](../../../engine/assets/shaders/system/deferred_lighting.wesl) | 通过 `override DEFERRED_SHADING_MODEL: i32 = 0` 编译 8 个变体（`0` = DebugView / 通用回退，`1..=7` = 单模型特化变体，其中 `1 = DefaultLit` 在编译期彻底剥离 `gb_d` 绑定）；单 RenderPass 内按 3-bit 硬件 Stencil 模板测试只遍历当前视图活跃着色模型；同时支持 GBuffer/材质调试视图（`BaseColor`/`Normal`/`Roughness`/`Metallic`/`AO`/`ShadingModel`/`Velocity`） |
+| [lit.wesl](../../../engine/assets/shaders/surface/lit.wesl) 与 [unlit.wesl](../../../engine/assets/shaders/surface/unlit.wesl) | 内置 2.0 `StandardLit`（已收敛为单选 `@surface_option @enum_keyword SHADING_MODEL`、`@surface_option USE_TRANSMISSION`、`@enum_keyword AO_SOURCE`、隐藏的 `@bind_keyword` 贴图开关与随 `cull == none` 自动推导的 `DOUBLE_SIDED`）与 `Unlit` 单文件 Surface 着色器 |
 
-8 种内置延迟 `ShadingModelID` 分配如下：`0 = Unlit`、`1 = DefaultLit`、`2 = ClearCoat`、`3 = Cloth`、`4 = Anisotropic`、`5 = Foliage`、`6 = SpecularTint`、`7 = Subsurface`；光学玻璃折射（`USE_TRANSMISSION`）与自定义前向光照（`CustomForward = 255`）自动路由至前向通道。
+8 种内置延迟 `ShadingModelID` 分配如下：`0 = Unlit`、`1 = DefaultLit`、`2 = ClearCoat`、`3 = Cloth`（保留 `translucency` 透光滑条）、`4 = Anisotropic`、`5 = Foliage`、`6 = SpecularTint`、`7 = Subsurface`；所有延迟模型严格单选（移除 `USE_CLEARCOAT` 与跨模型清漆叠加，前向与延迟 100% 一致，也不再隐式将 `DefaultLit` 提升为 `SpecularTint`）；光学玻璃折射（`USE_TRANSMISSION`）与自定义前向光照（`CustomForward = 255`）自动路由至前向通道且不占用 Stencil 位。
+
+### 3-Bit Stencil 单 RenderPass 延迟分发与 `Depth24PlusStencil8`
+
+主视图与平面反射深度缓冲四端统一采用 4 B/px `gfx::Format::Depth24PlusStencil8`（[features.rs](../../../engine/runtime/render/features/features.rs)，阴影图 `SHADOW_DEPTH` 保持 `Depth32Float`）：
+
+- **Stencil 位宽规划**：低 3 位（`bits [2:0]`，`read_mask = 0x07`、`write_mask = 0x07`）存储 `ShadingModelID`（`0..=7`）；高 5 位（`bits [7:3]`，`mask = 0xF8`）预留给未来描边、Decal、SSSS 等模板特性。
+- **DepthOnly SRV 自动适配**：`RenderGraph`（[execute.rs](../../../engine/runtime/render/graph/execute.rs)）对所有 `has_stencil()` 深度纹理的着色器读取自动缓存并返回 `TextureAspect::Depth`（`wgpu::TextureAspect::DepthOnly`）视图，而深度附件保持 `TextureAspect::All`，全面满足 WebGPU / Vulkan / DX12 校验规则。
+- **三阶段单 Pass 流程**：
+  1. `PrePass` 通过 `use_depth_stencil(..., WriteClear(1.0))` 同时清零 Depth = `1.0` 与 Stencil = `0`（天空与未绘制区域天然为 `0`）。
+  2. `GBuffer` BasePass（[forward.rs](../../../engine/runtime/render/features/forward/forward.rs)、[planar.rs](../../../engine/runtime/render/features/planar/planar.rs)）以 `use_depth_readonly_stencil_write` 复用 PrePass 深度做 Early-Z，启用 `StencilMode::BasePassWrite3Bit` 并由 `IndexedDrawSubmitter` 下发静态 `set_stencil_reference(sm_id)`，同时在 `CompiledRendererList.active_shading_models`（`u8` 位图）中统计裁剪后实际存活的模型集合。
+  3. `TiledLighting` 在**单个物理 RenderPass** 内以 `use_depth_readonly` 绑定只读深度模板附件并同时采样 `DepthOnly` SRV（且可与紧随其后的 `ForwardOpaqueExtras`、`Skybox` 自动合批留在移动端 TBDR 片上内存）：`Lit` 模式下仅循环 `active_shading_models` 置位的模型 `1..=7`，切换对应 `DEFERRED_SHADING_MODEL` 特化 PSO（`StencilMode::LightingTest3Bit`、`Compare::Equal`、`read_mask = 0x07`、`write_mask = 0x00`）+ `set_stencil_reference(id)` 全屏绘制；`DebugViewMode != Lit` 时走无模板测试的变体 `0`（`Blend::Replace`）直接可视化诊断通道。
 
 ## 自动 Keyword 作用域推算、默认几何 Pass 回退与变体裁剪
 
 [scope.rs](../../../engine/tools/shader-build/scope.rs) 与 [stripper.rs](../../../engine/tools/shader-build/stripper.rs) 通过编译器 IR 静态分析消除人工维护 keyword 作用域与变体爆炸的负担：
 
-1. **自动 Pass 级作用域推算**：在 WESL AST + Naga IR 层面从每个 Pass 入口点反向追踪可达依赖，自动求出该 Pass 实际引用的最小 Keyword 集合（例如着色期开关 `USE_TIP_TINT` / `USE_CLEARCOAT` 自动排除出 `ShadowDepth`/`PreDepth`/`Velocity`），并将其持久化到 `ShaderEntry.inferred_pass_keywords`。
+1. **自动 Pass 级作用域推算**：在 WESL AST + Naga IR 层面从每个 Pass 入口点反向追踪可达依赖，自动求出该 Pass 实际引用的最小 Keyword 集合（例如着色期开关 `USE_TIP_TINT` / `SHADING_MODEL` / `AO_SOURCE` 自动排除出 `ShadowDepth`/`PreDepth`/`Velocity`），并将其持久化到 `ShaderEntry.inferred_pass_keywords`。
 2. **Naga `process_overrides` + `compact` + Blake3 级联去重**：按每个材质实际生效的 `(shader_uid, EffectiveCompileKey)` 特化编译并裁剪死代码与嵌套死分支，再按 Stage 产物 Blake3 摘要去重到 `ShaderLibraryV2.blobs`；未被引用的贴图、采样器与参数自动从 `bindings` 剥离。
 3. **严格 Default 几何 Pass 回退门控**（[index.rs](../../../engine/runtime/render/shader/index.rs)）：
    - 仅当编译器 IR 静态反射证明当前生效变体满足 `!has_wpo && !has_alpha_clip && !has_pdo && !is_transparent` 时，`ShadowDepth` / `PreDepth` / `PlanarDepth` / `Velocity` 才回退复用引擎共享默认管线（[shadow.wesl](../../../engine/assets/shaders/system/shadow.wesl) 与 [velocity.wesl](../../../engine/assets/shaders/system/velocity.wesl)），零重复编译且最大化 PSO 合批。
@@ -88,14 +99,14 @@ Shader 与材质 2.0 以「单文件 Surface 着色 + 引擎封装 PBR/ShadingMo
 - **稀疏多层继承**（[material_v2.rs](../../../engine/runtime/fileloader/material_v2.rs) 与 [resource-build/material_v2.rs](../../../engine/tools/resource-build/material_v2.rs)）：`.material.toml` 采用 `schema_version = 2`，支持任意深度 `parent = "<uid>"` 继承链（母材质 → 子材质 → 孙材质，最大深度 32，强制检测环依赖）。子材质仅记录稀疏覆写项；修改母材质时通过 `MaterialInheritanceGraph::reverse_dependents` 自动增量重编全部后代材质。祖先或 Shader 声明 `lock_static_switches = true` 时禁止后代修改静态 Keyword。
 - **零编译动态实例化（`DynamicMaterial`）**（[dynamic.rs](../../../engine/runtime/render/material/dynamic.rs) 与 [gameplay/api.rs](../../../engine/runtime/gameplay/api.rs)）：`DynamicMaterial` 归属 `render/material/`，Rust 玩法脚本可在运行时通过 `create_dynamic_material` 创建轻量化材质实例，直接修改任意 Uniform 参数、贴图槽或安全渲染状态（`cull` / `depth_write` / `depth_test` / `queue_offset` / `blend` 组内切换）且零 Shader 编译；需要切换静态 Keyword（如从不透明切换为溶解 AlphaMask）时，调用 `swap_material_copying_params` 自动切换至预编译目标材质并按同名字段自动拷贝当前参数值。
 - **二进制持久化协议**：
-  - `FLXSHD02` v3（[shader_v2.rs](../../../engine/runtime/fileloader/shader_v2.rs)）：紧凑二进制 Shader 库，包含 Blake3 去重后的裸 `WGSL`/`DXIL`/`SPIR-V` Stage Blob 表、含 `ShaderDomain`/`hidden`/`category` 的 Shader 元数据/变体表、可选编辑器 `ShaderUiSchema` 与尾部 32 字节 Blake3 完整性校验。
-  - `FLXMAT02`（[material_v2.rs](../../../engine/runtime/fileloader/material_v2.rs)）：Cook 展平后的材质资产，携带 `shader_uid`、`parent_uid`、`MaterialRenderState`、`keywords`、`params`、`textures`、`samplers` 与 `EffectiveCompileKey` 哈希，`COOKER_VERSION = 10`；解码器显式拒绝遗留 `FLXMAT01`。
+  - `FLXSHD02` v4（[shader_v2.rs](../../../engine/runtime/fileloader/shader_v2.rs)）：紧凑二进制 Shader 库，包含 Blake3 去重后的裸 `WGSL`/`DXIL`/`SPIR-V` Stage Blob 表、含 `ShaderDomain`/`hidden`/`category` 的 Shader 元数据/变体表（含逐变体静态 `ShaderCapabilities.shading_model`）、可选编辑器 `ShaderUiSchema`（含 `UiKeywordOption`、`surface_option`、关键字 `hidden`/`visible_if`）与尾部 32 字节 Blake3 完整性校验。
+  - `FLXMAT02`（[material_v2.rs](../../../engine/runtime/fileloader/material_v2.rs)）：Cook 展平后的材质资产，携带 `shader_uid`、`parent_uid`、`MaterialRenderState`、`keywords`（含由 `cull == none` 自动推导的 `DOUBLE_SIDED`）、`params`、`textures`、`samplers` 与 `EffectiveCompileKey` 哈希，`COOKER_VERSION = 11`；解码器显式拒绝遗留 `FLXMAT01`。
 - **CLI 工具链**：
   - `falx migrate-materials --project <dir>`（[migrate_materials.rs](../../../engine/tools/cli/migrate_materials.rs)）：将 1.0 `.material.toml` 无损离线迁移为 2.0 `.material.toml`。
   - `falx shader-audit --project <dir>`（[shader_audit.rs](../../../engine/tools/cli/shader_audit.rs)）：输出全工程 Shader 变体数、Blake3 去重率、各 Pass 自动推算作用域、静态 Default 回退 vs 自定义 WPO/AlphaClip 路由清单，以及 `FLXSHD02` 体积统计。
 
 ## 全反射驱动编辑器工作台与单 Shader 增量热重载
 
-- **零硬编码 Auto-UI**：编辑器彻底删除旧 `SurfaceControls` 与 `PbrControls`，改由 [MaterialInspector2.tsx](../../../engine/editor/ui/src/panels/MaterialInspector2.tsx)、[ShaderInspector.tsx](../../../engine/editor/ui/src/panels/ShaderInspector.tsx) 与 [materialSchema.ts](../../../engine/editor/ui/src/core/materialSchema.ts) 读取 `FLXSHD02` 内嵌的 `ShaderUiSchema` 动态渲染参数分组、中文名称与提示、控件类型、条件显隐（`@visible_if`）、母/子材质覆写高亮与单字段重置、继承链锁态禁用、`RenderState` 覆写面板、非活跃幽灵贴图一键清理以及贴图 sRGB/Linear 色彩空间不匹配一键修复。
+- **零硬编码 Auto-UI**：编辑器彻底删除旧 `SurfaceControls`、`PbrControls` 与底部杂烩“功能开关”卡片，改由 [MaterialInspector2.tsx](../../../engine/editor/ui/src/panels/MaterialInspector2.tsx)、[ShaderInspector.tsx](../../../engine/editor/ui/src/panels/ShaderInspector.tsx)、[materialSchema.ts](../../../engine/editor/ui/src/core/materialSchema.ts) 与 [propertySchema.ts](../../../engine/editor/ui/src/core/propertySchema.ts) 读取 `FLXSHD02` v4 内嵌的 `ShaderUiSchema` 动态渲染：标注 `@surface_option` 的核心枚举/开关（如 `SHADING_MODEL`、`USE_TRANSMISSION`）自动归入顶部 `Surface Options` 卡片并以中文枚举标签渲染；`@hidden` 贴图开关与自动派生的 `DOUBLE_SIDED` 默认隐藏并由贴图绑定/`cull == none` 自动联动；支持按枚举选项名与渲染状态（`blend == mask`、`cull == none`）求值的 `@visible_if` 条件显隐、母/子材质覆写高亮与单字段重置、继承链锁态禁用、非活跃幽灵贴图一键清理以及贴图 sRGB/Linear 色彩空间不匹配一键修复。
 - **单 Shader 增量热重载与精准报错**（[project_server.rs](../../../engine/tools/cli/project_server.rs)）：服务端提供 `POST /api/shaders/compile-one?uid=<uid>&target=web|dx12|vulkan`、`GET /api/shaders/watch` 与 `GET /api/shaders/<uid>/inspect`。编辑任意 `.wesl` 保存后仅增量重编该 Shader 并通过 `ShaderLibraryV2::upsert_shader` 热替换运行时与编辑器 UI Schema；编译失败时保留上一版可用管线，并返回精确 `.wesl` 文件路径与行列号诊断展示在工具栏与检查器中。
 - **视口 GBuffer / 材质调试模式**：主工具栏内置调试视图下拉框，可一键切换 `Lit` / `BaseColor` / `Normal` / `Roughness` / `Metallic` / `AO` / `ShadingModel` / `Overdraw` 实时排查着色与 GBuffer 打包结果。
