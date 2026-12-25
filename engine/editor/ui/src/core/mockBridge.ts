@@ -947,11 +947,16 @@ export class MockEngineBridge implements EngineBridge {
     };
   }
 
-  updateMaterial(uid: string, mat: MaterialTomlV2): void {
+  updateMaterial(
+    uid: string,
+    mat: MaterialTomlV2 | null,
+    options?: { commit?: boolean; cancelPreview?: boolean }
+  ): void {
+    if (options?.cancelPreview || !mat) return;
     this.materials.set(uid, JSON.parse(JSON.stringify(mat)));
     const a = this.assets.find((x) => x.uid === uid);
     if (a) a.contentHash = shortHash(JSON.stringify(mat));
-    this.dirty = true;
+    if (options?.commit !== false) this.dirty = true;
   }
 
   async cleanGhostTextures(uid: string, activeSlots: string[]): Promise<string[]> {
@@ -1068,7 +1073,15 @@ export class MockEngineBridge implements EngineBridge {
     this.previewShape = shape;
   }
 
-  editComponentField(id: number, key: string, path: string[], value: unknown, binding?: number): void {
+  editComponentField(
+    id: number,
+    key: string,
+    path: string[],
+    value: unknown,
+    binding?: number,
+    options?: { commit?: boolean; cancelPreview?: boolean }
+  ): void {
+    if (options?.cancelPreview) return;
     const component = structuredClone(this.entities.find(e => e.id === id)?.components?.[key]);
     if (!component) return;
     let dest = binding === undefined ? component :
@@ -1077,13 +1090,19 @@ export class MockEngineBridge implements EngineBridge {
     for (const name of path.slice(0,-1)) dest = (dest[name] ??= {}) as Record<string,unknown>;
     if (value === undefined) delete dest[path.at(-1)!];
     else dest[path.at(-1)!] = value;
-    this.changeComponent(id,key,component);
+    this.changeComponent(id, key, component, options);
   }
 
-  changeComponent(id: number, key: string, value: Record<string, unknown> | null): void {
+  changeComponent(
+    id: number,
+    key: string,
+    value: Record<string, unknown> | null,
+    options?: { commit?: boolean; cancelPreview?: boolean }
+  ): void {
+    if (options?.cancelPreview) return;
     const row = this.entities.find(e => e.id === id);
     if (!row) return;
-    this.pushUndo();
+    if (options?.commit !== false) this.pushUndo();
     row.components ??= {};
     if (value) row.components[key] = value;
     else delete row.components[key];
