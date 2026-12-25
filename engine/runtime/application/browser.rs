@@ -54,7 +54,7 @@ struct StreamSession {
     required: std::collections::HashSet<AssetUid>,
     shadow_map_size: Option<u32>,
     entry_scene_loaded: bool,
-    inflight: Vec<(u64, AssetUid, AssetFetchJob)>,
+    inflight: Vec<(u64, u64, AssetUid, AssetFetchJob)>,
 }
 
 pub struct BrowserState {
@@ -201,10 +201,10 @@ impl BrowserState {
 
     #[cfg(target_arch = "wasm32")]
     fn spawn_stream_jobs(stream: &mut StreamSession) {
-        for (generation, uid) in stream.streamer.next_batch() {
+        for (generation, ticket, uid) in stream.streamer.next_batch_with_tickets() {
             let source = Arc::clone(&stream.source);
             let job: AssetFetchJob = Box::pin(async move { source.load_cooked(uid).await });
-            stream.inflight.push((generation, uid, job));
+            stream.inflight.push((generation, ticket, uid, job));
         }
     }
 
@@ -217,7 +217,7 @@ impl BrowserState {
             stream.required.insert(next_scene_uid);
             stream
                 .streamer
-                .enqueue(next_scene_uid, Some(ResourceKind::Scene));
+                .enqueue_required(next_scene_uid, Some(ResourceKind::Scene));
         }
         Self::spawn_stream_jobs(&mut stream);
 
@@ -225,20 +225,27 @@ impl BrowserState {
         let mut cx = Context::from_waker(waker);
         let mut still_running = Vec::with_capacity(stream.inflight.len());
         let mut completed = Vec::new();
-        for (generation, uid, mut job) in stream.inflight.drain(..) {
+        for (generation, ticket, uid, mut job) in stream.inflight.drain(..) {
+            if stream.streamer.active_ticket(uid) != Some(ticket) {
+                // Dropping the cancelled future invokes `fs_close` -> `AbortController.abort()`.
+                continue;
+            }
             match job.as_mut().poll(&mut cx) {
-                Poll::Ready(res) => completed.push((generation, uid, res)),
-                Poll::Pending => still_running.push((generation, uid, job)),
+                Poll::Ready(res) => completed.push((generation, ticket, uid, res)),
+                Poll::Pending => still_running.push((generation, ticket, uid, job)),
             }
         }
         stream.inflight = still_running;
 
-        for (generation, uid, res) in completed {
+        for (generation, ticket, uid, res) in completed {
             match res {
                 Ok(mut cooked) => {
                     if let CookedAsset::Scene(scene) = &mut cooked {
                         for row in &scene.entities {
-                            stream.required.extend(row.startup_dependencies());
+                            for dep in row.startup_dependencies() {
+                                stream.required.insert(dep);
+                                stream.streamer.mark_required(dep);
+                            }
                         }
                         if let Some(settings) = stream.cloud_post_process {
                             scene.post_process = settings;
@@ -246,7 +253,10 @@ impl BrowserState {
                         }
                     }
                     if let CookedAsset::UiLayout(layout) = &cooked {
-                        stream.required.extend(layout.dependencies());
+                        for dep in layout.dependencies() {
+                            stream.required.insert(dep);
+                            stream.streamer.mark_required(dep);
+                        }
                     }
                     if !stream.entry_scene_loaded && uid == stream.entry_scene_uid {
                         let CookedAsset::Scene(scene) = cooked else {
@@ -273,20 +283,29 @@ impl BrowserState {
                         stream.entry_scene_loaded = true;
                         self.status = 2;
                         self.error.clear();
-                        stream
-                            .streamer
-                            .complete(generation, uid, &CookedAsset::Scene(scene));
+                        stream.streamer.complete_ticket(
+                            generation,
+                            ticket,
+                            uid,
+                            &CookedAsset::Scene(scene),
+                        );
                     } else {
-                        stream.streamer.complete(generation, uid, &cooked);
+                        if !stream.streamer.complete_ticket(generation, ticket, uid, &cooked) {
+                            continue;
+                        }
                         let kind = cooked.kind();
                         self.app.assets.upsert_cooked_owned(uid, cooked);
                         if let Some(device) = self.device.as_ref() {
                             match kind {
                                 ResourceKind::Texture => {
-                                    let _ = self.pbr.preupload_texture(device, &self.app.assets, uid);
+                                    if self.pbr.preupload_texture(device, &self.app.assets, uid).is_ok() {
+                                        stream.streamer.mark_gpu_ready(uid);
+                                    }
                                 }
                                 ResourceKind::Ibl => {
-                                    let _ = self.pbr.preupload_ibl(device, &self.app.assets, uid);
+                                    if self.pbr.preupload_ibl(device, &self.app.assets, uid).is_ok() {
+                                        stream.streamer.mark_gpu_ready(uid);
+                                    }
                                 }
                                 _ => {}
                             }
@@ -295,13 +314,13 @@ impl BrowserState {
                 }
                 Err(err) => {
                     let required = stream.required.contains(&uid);
+                    let _ = stream.streamer.fail_ticket(generation, ticket, uid, err.0.clone());
                     if required || (!stream.entry_scene_loaded && uid == stream.entry_scene_uid) {
                         self.status = -1;
                         self.error = err.0;
                         return Err(Error(self.error.clone()));
                     }
                     log::warn!(target: "falx::stream", "async asset {uid} failed: {}", err.0);
-                    stream.streamer.fail(generation, uid, err.0);
                 }
             }
         }

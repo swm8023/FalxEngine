@@ -130,6 +130,18 @@ pub enum StreamMessage {
     Settled,
 }
 
+/// Dynamic runtime control command accepted by native and Android asset streaming workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamCommand {
+    LoadScene(AssetUid),
+    Enqueue {
+        uid: AssetUid,
+        kind: Option<super::uid::ResourceKind>,
+        required: bool,
+    },
+    Cancel(AssetUid),
+}
+
 pub fn stream_package(
     scene: SceneAsset,
     loader: MultiMountLoader,
@@ -183,22 +195,23 @@ pub fn stream_package_with_requests(
     }
     let mut pending = 0usize;
     let mut initial_settled = false;
+    let mut had_required_failure = false;
     while !stop.load(Ordering::Acquire) {
         if let Some(rx) = &req_rx {
             while let Ok(uid) = rx.try_recv() {
                 if !uid.is_nil() {
                     required.insert(uid);
-                    stream.enqueue(uid, Some(super::uid::ResourceKind::Scene));
+                    stream.enqueue_required(uid, Some(super::uid::ResourceKind::Scene));
                 }
             }
         }
-        for (generation, uid) in stream.next_batch() {
+        for (generation, ticket, uid) in stream.next_batch_with_tickets() {
             let loader = loader.clone();
-            submit_read(&finished, move || (generation, uid, loader.read_asset(uid)));
+            submit_read(&finished, move || (generation, ticket, uid, loader.read_asset(uid)));
             pending += 1;
         }
         if pending == 0 {
-            if !initial_settled {
+            if !initial_settled && !had_required_failure && stream.progress().is_settled() {
                 initial_settled = true;
                 if let Some(session) = pending_release.take() {
                     session.activate()?;
@@ -212,7 +225,7 @@ pub fn stream_package_with_requests(
                 Ok(uid) => {
                     if !uid.is_nil() {
                         required.insert(uid);
-                        stream.enqueue(uid, Some(super::uid::ResourceKind::Scene));
+                        stream.enqueue_required(uid, Some(super::uid::ResourceKind::Scene));
                     }
                     continue;
                 }
@@ -221,7 +234,7 @@ pub fn stream_package_with_requests(
             }
         }
         // Keep shutdown responsive even while a worker is waiting on a remote asset.
-        let (generation, uid, result) =
+        let (generation, ticket, uid, result) =
             match ready.recv_timeout(std::time::Duration::from_millis(50)) {
                 Ok(result) => result,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -233,28 +246,172 @@ pub fn stream_package_with_requests(
         match result {
             Ok(asset) => {
                 if let CookedAsset::Scene(scene) = &asset {
-                    required.extend(
-                        scene
-                            .entities
-                            .iter()
-                            .flat_map(|row| row.startup_dependencies()),
-                    );
+                    for dep in scene.entities.iter().flat_map(|row| row.startup_dependencies()) {
+                        required.insert(dep);
+                        stream.mark_required(dep);
+                    }
                 } else if let CookedAsset::UiLayout(layout) = &asset {
-                    required.extend(layout.dependencies());
+                    for dep in layout.dependencies() {
+                        required.insert(dep);
+                        stream.mark_required(dep);
+                    }
                 }
-                stream.complete(generation, uid, &asset);
+                if !stream.complete_ticket(generation, ticket, uid, &asset) {
+                    continue;
+                }
                 if tx.send(StreamMessage::Asset(uid, Box::new(asset))).is_err() {
                     break;
                 }
             }
             Err(e) => {
                 log::warn!(target: "falx::stream", "async asset {uid} failed: {e}");
-                if required.contains(&uid) {
-                    pending_release = None;
+                if !stream.fail_ticket(generation, ticket, uid, e.0) {
+                    continue;
                 }
-                stream.fail(generation, uid, e.0);
-                if required.contains(&uid) && tx.send(StreamMessage::RequiredFailed(uid)).is_err() {
+                if required.contains(&uid) {
+                    had_required_failure = true;
+                    pending_release = None;
+                    if tx.send(StreamMessage::RequiredFailed(uid)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Streams initial roots and serves dynamic `StreamCommand`s (including in-flight cancellation).
+pub fn stream_package_with_commands(
+    scene: SceneAsset,
+    extra_roots: Vec<AssetUid>,
+    loader: NativeSource,
+    stop: &AtomicBool,
+    cmd_rx: mpsc::Receiver<StreamCommand>,
+    tx: mpsc::SyncSender<StreamMessage>,
+) -> Result<()> {
+    let mut pending_release = match &loader {
+        NativeSource::Release(session) => Some(session.clone()),
+        _ => None,
+    };
+    let mut required: std::collections::HashSet<_> = extra_roots.iter().copied().collect();
+    required.extend(
+        scene
+            .entities
+            .iter()
+            .flat_map(|row| row.startup_dependencies()),
+    );
+    let policy = LoadAllAsyncPolicy::default();
+    let loader = Arc::new(loader);
+    let (finished, ready) = mpsc::channel();
+    let mut stream = AsyncAssetStreamer::new(policy);
+    for &u in &required {
+        stream.mark_required(u);
+    }
+    stream.enqueue_dependencies(&CookedAsset::Scene(scene));
+    for uid in extra_roots {
+        if !uid.is_nil() {
+            stream.enqueue_required(uid, None);
+        }
+    }
+    let mut pending = 0usize;
+    let mut initial_settled = false;
+    let mut had_required_failure = false;
+
+    let apply_cmd = |cmd: StreamCommand,
+                     stream: &mut AsyncAssetStreamer<LoadAllAsyncPolicy>,
+                     required: &mut std::collections::HashSet<AssetUid>| {
+        match cmd {
+            StreamCommand::LoadScene(uid) if !uid.is_nil() => {
+                required.insert(uid);
+                stream.enqueue_required(uid, Some(super::uid::ResourceKind::Scene));
+            }
+            StreamCommand::Enqueue {
+                uid,
+                kind,
+                required: is_req,
+            } if !uid.is_nil() => {
+                if is_req {
+                    required.insert(uid);
+                    stream.enqueue_required(uid, kind);
+                } else {
+                    stream.enqueue(uid, kind);
+                }
+            }
+            StreamCommand::Cancel(uid) => {
+                required.remove(&uid);
+                let _ = stream.cancel(uid);
+            }
+            _ => {}
+        }
+    };
+
+    while !stop.load(Ordering::Acquire) {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            apply_cmd(cmd, &mut stream, &mut required);
+        }
+        for (generation, ticket, uid) in stream.next_batch_with_tickets() {
+            let loader = loader.clone();
+            submit_read(&finished, move || (generation, ticket, uid, loader.read_asset(uid)));
+            pending += 1;
+        }
+        if pending == 0 {
+            if !initial_settled && !had_required_failure && stream.progress().is_settled() {
+                initial_settled = true;
+                if let Some(session) = pending_release.take() {
+                    session.activate()?;
+                }
+                let _ = tx.send(StreamMessage::Settled);
+            }
+            match cmd_rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                Ok(cmd) => {
+                    apply_cmd(cmd, &mut stream, &mut required);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let (generation, ticket, uid, result) =
+            match ready.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error("asset workers disconnected".into()));
+                }
+            };
+        pending -= 1;
+        match result {
+            Ok(asset) => {
+                if let CookedAsset::Scene(scene) = &asset {
+                    for dep in scene.entities.iter().flat_map(|row| row.startup_dependencies()) {
+                        required.insert(dep);
+                        stream.mark_required(dep);
+                    }
+                } else if let CookedAsset::UiLayout(layout) = &asset {
+                    for dep in layout.dependencies() {
+                        required.insert(dep);
+                        stream.mark_required(dep);
+                    }
+                }
+                if !stream.complete_ticket(generation, ticket, uid, &asset) {
+                    continue;
+                }
+                if tx.send(StreamMessage::Asset(uid, Box::new(asset))).is_err() {
                     break;
+                }
+            }
+            Err(e) => {
+                log::warn!(target: "falx::stream", "async asset {uid} failed: {e}");
+                if !stream.fail_ticket(generation, ticket, uid, e.0) {
+                    continue;
+                }
+                if required.contains(&uid) {
+                    had_required_failure = true;
+                    pending_release = None;
+                    if tx.send(StreamMessage::RequiredFailed(uid)).is_err() {
+                        break;
+                    }
                 }
             }
         }

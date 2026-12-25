@@ -51,7 +51,9 @@ impl EditorStream {
 
     pub fn status(&mut self) -> Value {
         let p = self.stream.progress();
-        json!({"queued": p.queued, "loading": p.loading, "loaded": p.loaded, "failed": p.failed,
+        json!({"queued": p.queued, "loading": p.loading, "loaded": p.loaded,
+               "gpu_ready": p.gpu_ready, "failed": p.failed,
+               "required_failed": p.required_failed,
                "settled": p.is_settled(), "warning": self.warning.take()})
     }
 
@@ -143,7 +145,10 @@ impl EditorStream {
             return Err("预览资源类型或平台错误".into());
         }
         let key = (uid, platform);
-        let resident = matches!(self.stream.state(uid), AssetLoadState::Loaded);
+        let resident = matches!(
+            self.stream.state(uid),
+            AssetLoadState::Loaded | AssetLoadState::GpuReady
+        );
         if key.1 == self.platform && !resident {
             self.stream.enqueue(uid, Some(kind));
             self.stream.promote(uid);
@@ -167,7 +172,11 @@ impl EditorStream {
         self.tickets.remove(&key);
         let wait = self.previews.remove(&key).unwrap_or_default();
         let install =
-            key.1 == self.platform && !matches!(self.stream.state(key.0), AssetLoadState::Loaded);
+            key.1 == self.platform
+                && !matches!(
+                    self.stream.state(key.0),
+                    AssetLoadState::Loaded | AssetLoadState::GpuReady
+                );
         let result = bytes.and_then(|bytes| {
             let uid = key.0.to_canonical();
             if wait.retain && editor_cache_texture_variant(uid.clone(), key.1, &bytes) < 0 {
