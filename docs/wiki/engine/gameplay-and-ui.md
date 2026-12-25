@@ -21,9 +21,11 @@
 
 打开场景时，[工程服务](../../../engine/editor/project/project.rs)用组件注册表把资产装入独立的编辑态 World。用户在层级树选择实体，Inspector 按实际组件显示字段。“添加组件”可将网格、灯光、相机和行为组合到同一实体。网格可独立存在。层级树行上、下边缘用于同级排序，行中间用于建立父子关系。复制子树时内部引用随新 ID 重映射，主相机的副本不会抢占主机位。
 
-场景和 UI 共用 [Document](../../../engine/runtime/ecs/document.rs)。文档头含 `format = "falx.ecs"`、版本 1、种类、UID、名称和 `next_id`。每条实体记录以 `id` 保存持久身份，`components` 以类型键索引版本化字段。名称允许重复。层级由 `falx.hierarchy` 的 `parent` 和 `order` 恢复，根节点省略父 ID。场景实体保存 `falx.transform`，UI 控件保存 `falx.layout`。示例见[标题场景](../../../examples/gameplay-ui-demo/assets/scenes/title.scene.toml)和[标题界面](../../../examples/gameplay-ui-demo/assets/ui/title.ui.toml)。
+场景和 UI 共用 [Document](../../../engine/runtime/ecs/document.rs)。文档头含 `format = "falx.ecs"`、版本 1、种类、UID、名称和 `next_id`。每条实体记录以 `id` 保存持久身份，`components` 以类型键索引组件字段（组件内 `version` 解析时缺省按 `1` 处理，仅 `version != 1` 显式落盘）。名称允许重复。层级由 `falx.hierarchy` 的 `parent` 和 `order`（默认 `0`）恢复，根节点省略父 ID；默认可见性 `falx.visibility = true` 落盘省略，仅 `false` 写出。场景实体保留 `falx.transform`，UI 控件保留 `falx.layout`（全默认字段时缩为 `{}`）。示例见[标题场景](../../../examples/gameplay-ui-demo/assets/scenes/title.scene.toml)和[标题界面](../../../examples/gameplay-ui-demo/assets/ui/title.ui.toml)。
 
-编辑器保存时从原始组件生成 TOML。运行中的姿态、临时相机、UI 实例、焦点和行为实例都留在各自的运行 World。挂上 `falx.editor_only` 会保留源实体，Play 与发布时剔除它及所有后代。可见性和行为启用开关独立生效。如果其余组件仍引用剔除的目标，修复引用后才能运行。
+全引擎所有源资产与工程配置 TOML（`.scene.toml`、`.ui.toml`、`.material.toml`、`*.meta`、`settings/render.toml`、`project.toml`、`.anim.toml`）统一经 [compact_toml.rs](../../../engine/tools/resource-build/compact_toml.rs) 与 `prune_serde_defaults` 落盘：以各类型的 `serde` 反序列化默认值为基准递归裁剪所有默认字段（含 `UiStyleDef`、`UiWidgetDef`、`PostProcessSettings`、`WorldPartitionSettings` 与 `.meta` 默认项），输出标准 TOML 1.0 紧凑格式（标量数组与 `[entities.components]` / `[params]` / `[texture.platforms]` 条目保持单行内联表，顶层文件头键保持显式），并 100% 兼容读取历史显式默认值与多行写法。内存中 `Document::normalize()` 与 `Record::capture()` 仍自动补齐完整规范字段，确保编辑态 World 与 Inspector 始终读取完整属性。
+
+编辑器保存时从原始组件生成紧凑 TOML。运行中的姿态、临时相机、UI 实例、焦点和行为实例都留在各自的运行 World。挂上 `falx.editor_only` 会保留源实体，Play 与发布时剔除它及所有后代。可见性和行为启用开关独立生效。如果其余组件仍引用剔除的目标，修复引用后才能运行。
 
 ### 注册一个可保存的组件
 
