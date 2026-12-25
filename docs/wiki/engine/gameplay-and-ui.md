@@ -1,4 +1,4 @@
-> 摘要：场景与 UI 的 ECS 资产格式、实体行为的公开属性和生命周期、独立 UI 预览、书房漫游、跨地图状态和双编辑器 Play。
+> 摘要：场景与 UI 的 ECS 资产格式、多源反射驱动的属性检查器（Inspector）框架、实体行为的公开属性与 `// @ui` 元数据、独立 UI 预览、书房漫游、跨地图状态和双编辑器 Play。
 
 # Gameplay、ECS-UI 与 Editor Play Mode
 
@@ -27,19 +27,30 @@
 
 ### 注册一个可保存的组件
 
-在[组件定义与注册表](../../../engine/runtime/ecs/fields.rs)里为普通数据结构派生 `Component`、`FalxComponent`、`Serialize` 和 `Deserialize`。声明 `#[falx(key = "game.example", version = 1, addable)]`，再在 `register` 里调用 `r.register::<Example>()?`。稳定键一旦写入资产就要保持一致。注册时会拒绝重复键和保留字段名 `version`。
+在[组件定义与注册表](../../../engine/runtime/ecs/fields.rs)里为普通数据结构派生 `Component`、`FalxComponent`、`Serialize` 和 `Deserialize`。声明 `#[falx(key = "game.example", version = 1, addable, label = "示例组件", category = "通用", icon = "sparkles", order = 50)]`，再在 `register` 里调用 `r.register::<Example>()?`。稳定键一旦写入资产就要保持一致。注册时会拒绝重复键和保留字段名 `version`。
 
-[组件派生宏](../../../engine/macros/component/lib.rs)支持以下字段声明。Inspector 在 Web 和 Windows 上读取同一份描述。
+[属性元数据结构](../../../engine/runtime/foundation/property_meta.rs)与[组件派生宏](../../../engine/macros/component/lib.rs)支持结构体级与字段级声明，并自动提取 `///` 文档注释作为组件 `description` 或字段 `tooltip`（显式 `description`/`tooltip` 优先）。Inspector 在 Web 和 Windows 上读取同一份描述。
 
-| 声明 | 用途 |
+| 声明 | 作用范围与用途 |
 | --- | --- |
-| `#[falx(label = "速度", min = 0, max = 32)]` | 数值控件和取值校验 |
-| `#[falx(choices = "walk,run")]` | 字符串或序列化枚举的候选项 |
-| `#[falx(color)]` | 三或四通道颜色，修改 RGB 时保留透明度 |
-| `#[falx(kind = "asset:Texture")]` | 按资产类型筛选、收集和校验 UID |
+| `#[falx(label = "...", category = "渲染", icon = "cube", order = 10, description = "...")]` | 结构体级显示名、添加面板分类、图标、排序与说明 |
+| `#[falx(label = "速度", group = "运动", group_order = 10, order = 20, tooltip = "...", unit = "m/s")]` | 字段展示标签、分组、排序、悬停/内联说明与单位后缀 |
+| `#[falx(widget = "slider", min = 0, max = 32, step = 0.1, speed = 0.05, logarithmic)]` | 控件类型（`slider`/`drag`/`int`/`angle`/`vector`/`color`/`color_hdr`/`toggle`/`segmented`/`select`/`bitflags`/`asset_ref`/`entity_ref`/`text`/`multiline` 或自定义键）、数值边界、步长与拖拽速度 |
+| `#[falx(choices = "walk,run")]` / `#[falx(flags = "默认层,角色,特效")]` | 枚举候选项（≤4 短项自动分段控件，否则可搜索下拉）或 32 位位掩码标签 |
+| `#[falx(color)]` / `#[falx(color, hdr)]` | 三或四通道颜色选择器（支持 HDR 强度滑杆），修改 RGB 时保留透明度 |
+| `#[falx(kind = "asset:Texture", nullable)]` | 按资产类型筛选、收集、拖放校验与允许清空的 UID 引用 |
+| `#[falx(visible_if = "kind == spot", read_only, hidden)]` | 条件显隐表达式、只读展示与界面隐藏 |
 | `#[falx(transient)]` | 临时字段在加载时恢复默认值。标到结构体上时整种组件都跳过持久化 |
 
 网格的材质槽按索引保存。中间没有覆盖材质的槽位用空字符串占位，读回时恢复为 `None`。新建和组织实体仍使用同一套层级操作，新增数据组件无需改动场景实体的文件结构。
+
+### 统一反射属性检查器（Inspector）
+
+编辑器右侧检查器采用「多源前端 → 统一属性 IR → 单一渲染管线与注册表」架构，详见[属性检查器框架规格](../../scope/2026-12-25-properties-inspector-framework.md)：
+
+- **三源归一化 IR**：ECS 组件（`ComponentMeta` + `FieldHint`）、Rust 行为（`// @property` + `// @ui {...}`）与 Shader/Material 2.0（`UiParamSchema` + 可选 `ui_meta`）在 [propertySchema.ts](../../../engine/editor/ui/src/core/propertySchema.ts) 统一适配为带 `source` 标签的 `PropertyFieldSpec`，无需更改 `.scene.toml`、`.ui.toml` 或 `.wesl` 持久化格式。
+- **双层可扩展注册表**：[propertyRegistry.ts](../../../engine/editor/ui/src/core/propertyRegistry.ts) 提供字段级 `PropertyWidgetRegistry` 与组件/材质级 `CustomizationRegistry`；内置基础控件位于 [components/properties/](../../../engine/editor/ui/src/components/properties/registerDefaultWidgets.tsx)，仅对耦合交互（`MeshRenderer` 多材质槽与就地材质编辑、`Light` 锥角联动、`Camera` 裁剪面校验、`Environment` 反射探针与 `UiDocument` 快捷预览）在 [registerBuiltinCustomizations.tsx](../../../engine/editor/ui/src/panels/inspector/registerBuiltinCustomizations.tsx) 注册定制绘制器。
+- **平铺卡片与交互约定**：实体属性页平铺展示 `Transform`、各已挂载内置/自定义组件及每条 Rust 行为卡片，底部通过分类可搜索的 `+ 添加组件` 浮层挂载组件；顶部提供实时搜索过滤与一键 `"说明"` 开关（切换全局内联说明行，默认悬停标签显示 `RichTooltip`）。资产/实体引用统一使用 `AssetRefInput` / `EntityRefInput`（缩略图、搜索选择器、从资源浏览器 `application/x-falx-asset` 拖放与定位/打开）；数值滑杆、拖拽数值与颜色编辑在拖拽期间仅走实时预览，松手提交合并为单步 Undo，按 `Esc` 回滚。
 
 ## Bevy 风格屏幕空间 ECS-UI
 
@@ -58,9 +69,10 @@ ECS-UI 全部组件作为普通 `bevy_ecs` 组件直接挂在活动 `World` 中�
 
 [原生玩法](../../../engine/gameplay/lib.rs) 和 Web 玩法统一从 `falx_runtime` 导入。旧工程使用 `bevy_ecs::prelude::Component` 和 `bevy_ecs::prelude::Query` 时，可改成 `use falx_runtime::ecs::{Component, Query};`，再直接写 `#[derive(Component)]` 和 `Query<&mut T>`。需要完整的 Bevy 预导入集合时可用 `use falx_runtime::ecs::bevy_ecs::prelude::*;`。Falx 在 `falx_runtime::ecs` 中把内核的 `World` 命名为 `EcsWorld`。
 
-下面的文件给所属实体增加一个旋转行为。
+下面的文件给所属实体增加一个旋转行为，并通过 `// @ui` 为属性提供滑杆范围、单位与说明。
 
 ```rust
+// @ui { "label": "旋转速度", "widget": "slider", "min": 0, "max": 6.28, "unit": "rad/s", "tooltip": "每秒绕 Y 轴旋转的弧度" }
 // @property speed float = 0.5
 use falx_runtime::{
     foundation::Result,
@@ -86,7 +98,7 @@ impl GameplayHost for Behavior {
 
 [行为组件](../../../engine/runtime/ecs/fields.rs) `falx.behaviors` 保存有序的 `bindings`。每条记录的 `behavior` 指向 `.rs.meta` 的 UID，`key` 在实体内唯一，调序时保持不变。`enabled` 和 `overrides` 控制启用状态和覆盖值。迁移已有项目时保留 UID 和挂载顺序，在场景及 UI 文档中同步修改组件键和绑定字段，并把逻辑改写成 Rust。旧代码没有运行时兼容入口。
 
-[属性解析器](../../../engine/runtime/gameplay/properties.rs)从 `// @property` 声明提取类型和 JSON 默认值，支持 `int`、`float`、`bool`、`string`、`vec3`、`asset`、`entity` 和 `component(...)`。Inspector 重置会清除覆盖值。`ctx.owner` 是当前 World 内的可选实体，`ctx.bound_entity("camera")` 把文档中的引用解析到当前实例。Cook 产物包含属性定义和包路径，逻辑编译进代码模块。
+[属性解析器](../../../engine/runtime/gameplay/properties.rs)从 `// @property` 声明提取类型和 JSON 默认值，支持 `int`、`float`、`bool`、`string`、`vec2`、`vec3`、`vec4`、`color`、`asset`、`asset:<Kind>`、`entity` 和 `component(...)`。紧邻 `// @property` 上方可选写单行或多行 `// @ui { ... }` 严格 JSON（`serde_json` + `deny_unknown_fields`），支持 `label`、`group`、`group_order`、`order`、`tooltip`、`unit`、`widget`、`min`、`max`、`step`、`speed`、`logarithmic`、`choices`、`flags`、`color`、`hdr`、`nullable`、`read_only`、`hidden`、`visible_if` 与 `custom_props`；普通 `//` 与 `///` 注释自动忽略，孤立/重复/非法 JSON 或未知字段会带精确 1-based 行号报错。Inspector 重置会清除覆盖值。`ctx.owner` 是当前 World 内的可选实体，`ctx.bound_entity("camera")` 把文档中的引用解析到当前实例。Cook 产物包含属性定义（含可选 `ui` 元数据）和包路径，逻辑编译进代码模块。
 
 ## Play 的启动和帧循环
 

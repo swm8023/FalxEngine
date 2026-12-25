@@ -172,7 +172,7 @@ export const DragNumberInput: React.FC<DragNumberInputProps> = ({
   return (
     <div className={`drag-num${dragging ? " dragging" : ""}${disabled ? " disabled" : ""}`}>
       <span
-        className={`drag-num-handle${axisClass}`}
+        className={`drag-num-handle scrubber-axis${axisClass}`}
         title="左右拖动 · Shift 精细 · Alt 加速 · Esc 取消"
         onPointerDown={startDrag}
       >

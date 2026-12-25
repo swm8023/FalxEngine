@@ -668,6 +668,7 @@ export const InspectorPanel: React.FC = () => {
         <div className="panel-title">{headerTitle}</div>
         <div className="panel-header-spacer" />
         <button
+          id="inspector-toggle-descriptions"
           type="button"
           className={`btn ghost xs${inspectorShowDescriptions ? " active" : ""}`}
           title={inspectorShowDescriptions ? "收起内联属性说明" : "在属性行下展开全部字段说明"}

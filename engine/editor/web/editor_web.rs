@@ -1220,38 +1220,41 @@ pub fn editor_get_material(uid_str: String) -> i32 {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WrappedMaterialUpdate {
+    material: Option<MaterialTomlV2>,
+    #[serde(default = "default_commit_true")]
+    commit: bool,
+    #[serde(default)]
+    cancel_preview: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MaterialUpdatePayload {
+    Wrapped(WrappedMaterialUpdate),
+    Plain(MaterialTomlV2),
+}
+
+fn parse_material_update_payload(bytes: &[u8]) -> Result<(Option<MaterialTomlV2>, bool, bool)> {
+    match serde_json::from_slice::<MaterialUpdatePayload>(bytes)
+        .map_err(|e| Error(format!("invalid material JSON: {e}")))?
+    {
+        MaterialUpdatePayload::Wrapped(w) => Ok((w.material, w.commit, w.cancel_preview)),
+        MaterialUpdatePayload::Plain(mat) => Ok((Some(mat), true, false)),
+    }
+}
+
 /// Updates a `.material.toml` (v2) AND hot-swaps the cooked `ResolvedMaterialV2` (plus every
 /// transitive child material instance!) in place inside `AssetStore` (zero entity dirties in
 /// World/RenderScene!), queueing any un-resident external textures for streaming.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_update_material(uid_str: String) -> i32 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum MaterialUpdatePayload {
-        Wrapped {
-            material: Option<MaterialTomlV2>,
-            #[serde(default = "default_commit_true")]
-            commit: bool,
-            #[serde(default)]
-            cancel_preview: bool,
-        },
-        Plain(MaterialTomlV2),
-    }
-
     let bytes = runtime::input();
     let res = (|| -> Result<()> {
         let uid = AssetUid::parse(&uid_str)?;
-        let (updated, commit, cancel_preview) =
-            match serde_json::from_slice::<MaterialUpdatePayload>(&bytes)
-                .map_err(|e| Error(format!("invalid material JSON: {e}")))?
-            {
-                MaterialUpdatePayload::Wrapped {
-                    material,
-                    commit,
-                    cancel_preview,
-                } => (material, commit, cancel_preview),
-                MaterialUpdatePayload::Plain(mat) => (Some(mat), true, false),
-            };
+        let (updated, commit, cancel_preview) = parse_material_update_payload(&bytes)?;
         let (cooked, cascade) = EDITOR.with(|e| {
             let mut ed = e.borrow_mut();
             let (c, desc) =
@@ -1861,5 +1864,55 @@ fn build_asset_preview_scene(
             }
             .record(4),
         ],
+    }
+}
+
+#[cfg(test)]
+mod payload_tests {
+    use super::*;
+
+    #[test]
+    fn material_update_payload_distinguishes_plain_and_wrapped() {
+        let uid = AssetUid::deterministic("mat", "test");
+        let shader = AssetUid::deterministic("shader", "lit");
+        let mat = MaterialTomlV2 {
+            schema_version: 2,
+            uid,
+            shader: Some(shader),
+            parent: None,
+            lock_static_switches: false,
+            keywords: Default::default(),
+            params: Default::default(),
+            textures: Default::default(),
+            samplers: Default::default(),
+            render_state: Default::default(),
+        };
+        let plain_bytes = serde_json::to_vec(&mat).unwrap();
+        let (parsed, commit, cancel) = parse_material_update_payload(&plain_bytes).unwrap();
+        assert_eq!(parsed.as_ref().map(|m| m.uid), Some(uid));
+        assert!(commit);
+        assert!(!cancel);
+
+        let preview_bytes = serde_json::to_vec(&serde_json::json!({
+            "material": mat,
+            "commit": false,
+            "cancel_preview": false,
+        }))
+        .unwrap();
+        let (parsed, commit, cancel) = parse_material_update_payload(&preview_bytes).unwrap();
+        assert_eq!(parsed.as_ref().map(|m| m.uid), Some(uid));
+        assert!(!commit);
+        assert!(!cancel);
+
+        let cancel_bytes = serde_json::to_vec(&serde_json::json!({
+            "material": null,
+            "commit": false,
+            "cancel_preview": true,
+        }))
+        .unwrap();
+        let (parsed, commit, cancel) = parse_material_update_payload(&cancel_bytes).unwrap();
+        assert!(parsed.is_none());
+        assert!(!commit);
+        assert!(cancel);
     }
 }

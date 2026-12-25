@@ -351,6 +351,7 @@ export const AssetRefInput: React.FC<AssetRefInputProps> = ({
                     <button
                       key={a.uid}
                       type="button"
+                      data-asset-option={a.uid}
                       className={`prop-picker-item${active ? " active" : ""}`}
                       onClick={() => {
                         setOpen(false);
