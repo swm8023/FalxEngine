@@ -97,7 +97,8 @@ pub(crate) fn build_view_pass_resources(
                          cam_eye: Vec3,
                          is_capture: bool,
                          plane: [f32; 4],
-                         transform: [f32; 4]|
+                         transform: [f32; 4],
+                         receivers: &[([f32; 4], [f32; 4])]|
      -> Result<gfx::Buffer> {
         let exposure = if pass.post_process.enabled() && post_plan.is_some() || is_capture {
             1.0
@@ -145,6 +146,12 @@ pub(crate) fn build_view_pass_resources(
         );
         for x in plane.into_iter().chain(transform) {
             bytes.extend_from_slice(&x.to_le_bytes());
+        }
+        for i in 0..crate::render::features::MAX_PLANAR_RECEIVERS {
+            let (rec_plane, rec_tr) = receivers.get(i).copied().unwrap_or(([0.0; 4], [0.0; 4]));
+            for x in rec_plane.into_iter().chain(rec_tr) {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
         }
         debug_assert_eq!(bytes.len(), VIEW_UNIFORM_BYTES);
         resources.uniform(device, &bytes)
@@ -205,7 +212,20 @@ pub(crate) fn build_view_pass_resources(
         resources.uniform(device, &bytes)
     };
 
-    let primary_view_buf = make_view_buf(resources, view_proj, eye, false, [0.0; 4], [0.0; 4])?;
+    let planar_receivers: Vec<([f32; 4], [f32; 4])> = captures
+        .views
+        .iter()
+        .map(|pv| (pv.receiver.to_array(), pv.transform.to_array()))
+        .collect();
+    let primary_view_buf = make_view_buf(
+        resources,
+        view_proj,
+        eye,
+        false,
+        [0.0; 4],
+        [0.0; 4],
+        &planar_receivers,
+    )?;
     let primary_exposure = if pass.post_process.enabled() && post_plan.is_some() {
         1.0
     } else {
@@ -220,9 +240,7 @@ pub(crate) fn build_view_pass_resources(
     )?;
 
     let mut planar_views = Vec::with_capacity(captures.views.len());
-    let mut planar_receivers = Vec::with_capacity(captures.views.len());
     for pv in &captures.views {
-        planar_receivers.push((pv.receiver.to_array(), pv.transform.to_array()));
         let near_view_buf = make_view_buf(
             resources,
             pv.view_proj,
@@ -230,6 +248,7 @@ pub(crate) fn build_view_pass_resources(
             true,
             pv.plane.to_array(),
             pv.capture.to_array(),
+            &[],
         )?;
         let near_depth_buf = if clip_depth {
             Some(make_clip_depth_buf(
@@ -248,6 +267,7 @@ pub(crate) fn build_view_pass_resources(
                 true,
                 far.plane.to_array(),
                 far.capture.to_array(),
+                &[],
             )?;
             let fdb = if clip_depth {
                 Some(make_clip_depth_buf(

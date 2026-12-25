@@ -4,11 +4,11 @@
 // Supports all 8 Deferred Shading Models (0..7 including Subsurface) plus 8 diagnostic
 // GBuffer/Material Debug View modes (`debug_mode.x` = 1..8).
 
-import falx::scene_common::View;
+import falx::scene_common::{View, PlanarReceiver};
 import falx::gbuffer::{
     SHADING_MODEL_UNLIT, SHADING_MODEL_DEFAULT_LIT, SHADING_MODEL_CLEAR_COAT,
     SHADING_MODEL_CLOTH, SHADING_MODEL_ANISOTROPIC, SHADING_MODEL_FOLIAGE,
-    SHADING_MODEL_SPECULAR_TINT, SHADING_MODEL_SUBSURFACE, PlanarReceiver,
+    SHADING_MODEL_SPECULAR_TINT, SHADING_MODEL_SUBSURFACE,
     unpack_gbuffer_c, unpack_gbuffer_ab, unpack_gbuffer_d,
     oct_unpack_unorm, decode_tangent_angle, reconstruct_geom_normal,
 };

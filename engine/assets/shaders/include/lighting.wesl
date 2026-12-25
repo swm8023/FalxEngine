@@ -3,7 +3,7 @@
 // Zero `var<private>` globals and zero `@group(...)` declarations so Forward (`falx::passes`),
 // Deferred (`deferred_lighting.wesl`), and `CustomForward` shaders share one exact lighting path.
 
-import super::scene_common::{View, PunctualLight, Object};
+import super::scene_common::{View, PunctualLight, Object, object_planar_receiver};
 import super::shading::{
     ShadingParams, AoState, unit_vector, fresnel_schlick_roughness, coat_fresnel,
     fabric_brdf, evaluate_direct_brdf, scalar_specular_occlusion,
@@ -554,7 +554,7 @@ public fn capture_fog_transmittance(view: View, world: vec3<f32>, v: vec3<f32>) 
 fn optical_uv_for(view: View, obj: Object, point: vec3<f32>) -> vec2<f32> {
     let homogeneous = view.view_projection * vec4<f32>(point, 1.0);
     let projected = 0.5 + homogeneous.xy * (0.5 / max(1e-5, homogeneous.w));
-    let tr = obj.planar_receiver_transform;
+    let tr = object_planar_receiver(view, obj).transform;
     let q = projected * tr.xy + tr.zw;
     return vec2<f32>(q.x, 1.0 - q.y);
 }
@@ -575,9 +575,10 @@ fn crown_ray_eval(
     lens_radius: f32,
     ray: vec3<f32>,
 ) -> vec3<f32> {
-    let center = obj.planar_receiver_plane.xyz;
-    let focal = obj.planar_receiver_plane.w;
-    let local_z = unit_vector(obj.normal_to_world[2].xyz);
+    let pr = object_planar_receiver(view, obj);
+    let center = pr.plane.xyz;
+    let focal = pr.plane.w;
+    let local_z = unit_vector(obj.normal_meta[2].xyz);
     let axis = select(-local_z, local_z, dot(local_z, eye) >= 0.0);
     let offset = lens_radius * normal - axis * (2.0 * lens_radius - thickness);
     let b = dot(offset, ray);
@@ -646,7 +647,7 @@ public fn evaluate_transmitted_glass(
         let eta = max(1.0, base_ior + dispersion * (0.5 * f32(i) - 0.5));
         let ray = refract(-eye, normal, 1.0 / eta);
         var sample_col: vec3<f32>;
-        if (view.planar_transform.x >= 0.0 && lens_radius > 0.0 && obj.planar_receiver_transform.x > 0.0) {
+        if (view.planar_transform.x >= 0.0 && lens_radius > 0.0 && object_planar_receiver(view, obj).transform.x > 0.0) {
             sample_col = crown_ray_eval(
                 view, obj, planar_color, ibl_sampler, world_pos, normal, eye,
                 tint, rough, eta, thickness, attenuation_distance, lens_radius, ray,

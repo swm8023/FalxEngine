@@ -6,10 +6,43 @@ use crate::foundation::{Error, Result, ensure};
 use crate::rhi::{gfx, gpu};
 use std::collections::HashMap;
 
-/// Exact WGSL byte size of `falx::scene_common::Object`:
-/// `model(64) + normal_to_world(64) + lightmap_uv(16) + lighting(16) + previous_model(64) +
-///  flags(16) + planar_receiver_plane(16) + planar_receiver_transform(16) + custom_data(32) = 304`.
-pub const OBJECT_UNIFORM_BYTES: usize = 304;
+/// Exact WGSL byte size of `falx::scene_common::Object` (3 x 64 B cache lines):
+/// `model_rows(48) + normal_meta(48) + prev_model_rows(48) + lightmap_uv(16) + custom_data(32) = 192`.
+pub const OBJECT_UNIFORM_BYTES: usize = 192;
+const _: () = assert!(OBJECT_UNIFORM_BYTES == 192);
+
+/// Bitfield flags packed into `Object.normal_meta[1].w` (`u32`).
+pub const OBJECT_FLAG_PREV_TRANSFORM_VALID: u32 = 1 << 0;
+pub const OBJECT_FLAG_STANDARD_VERTEX_PATH: u32 = 1 << 1;
+pub const OBJECT_FLAG_RECEIVE_SHADOW: u32 = 1 << 2;
+
+/// Packs object boolean flags and optional 0-based planar receiver index (`0..8`) into `u32`
+/// (`bits 15:8` store `idx + 1`, where `0` means no planar receiver).
+#[inline]
+pub const fn pack_object_flags(
+    prev_transform_valid: bool,
+    standard_vertex_path: bool,
+    receive_shadow: bool,
+    planar_index: Option<u16>,
+) -> u32 {
+    let mut bits = 0u32;
+    if prev_transform_valid {
+        bits |= OBJECT_FLAG_PREV_TRANSFORM_VALID;
+    }
+    if standard_vertex_path {
+        bits |= OBJECT_FLAG_STANDARD_VERTEX_PATH;
+    }
+    if receive_shadow {
+        bits |= OBJECT_FLAG_RECEIVE_SHADOW;
+    }
+    if let Some(idx) = planar_index {
+        let p = (idx as u32).saturating_add(1);
+        if p <= 8 {
+            bits |= p << 8;
+        }
+    }
+    bits
+}
 
 const INITIAL_SLAB_SLOTS: usize = 64;
 const MAX_OBJECT_GROUP_CACHE_ENTRIES: usize = 512;
@@ -19,14 +52,11 @@ const MAX_OBJECT_GROUP_CACHE_ENTRIES: usize = 512;
 pub struct ObjectUniformData {
     pub model: Mat4,
     pub normal_to_world: Mat4,
-    pub lightmap_uv: [f32; 4],
-    pub lighting: [f32; 4],
     pub previous_model: Mat4,
-    /// `x`: valid previous transform (0/1), `y`: standard vertex path (0/1),
-    /// `z`: alpha mask cutout (0/1), `w`: reserved.
-    pub flags: [f32; 4],
-    pub planar_receiver_plane: [f32; 4],
-    pub planar_receiver_transform: [f32; 4],
+    pub lightmap_uv: [f32; 4],
+    pub baked_scale: f32,
+    pub flags_bits: u32,
+    pub excluded_lights: u32,
     pub custom_data: [[f32; 4]; 2],
 }
 
@@ -35,37 +65,48 @@ impl Default for ObjectUniformData {
         Self {
             model: Mat4::IDENTITY,
             normal_to_world: Mat4::IDENTITY,
-            lightmap_uv: [0.0; 4],
-            lighting: [0.0, 1.0, 0.0, 0.0],
             previous_model: Mat4::IDENTITY,
-            flags: [0.0, 1.0, 0.0, 0.0],
-            planar_receiver_plane: [0.0; 4],
-            planar_receiver_transform: [0.0; 4],
+            lightmap_uv: [0.0; 4],
+            baked_scale: 0.0,
+            flags_bits: pack_object_flags(false, true, true, None),
+            excluded_lights: 0,
             custom_data: [[0.0; 4]; 2],
         }
     }
 }
 
 impl ObjectUniformData {
-    /// Serializes `self` into `out[..OBJECT_UNIFORM_BYTES]` matching `scene_common::Object`.
+    /// Serializes `self` into `out[..OBJECT_UNIFORM_BYTES]` matching 192 B `scene_common::Object`.
     pub fn write_bytes(&self, out: &mut [u8]) {
         debug_assert!(out.len() >= OBJECT_UNIFORM_BYTES);
-        write_mat4(self.model, &mut out[0..64]);
-        write_mat4(self.normal_to_world, &mut out[64..128]);
-        write_vec4(self.lightmap_uv, &mut out[128..144]);
-        write_vec4(self.lighting, &mut out[144..160]);
-        write_mat4(self.previous_model, &mut out[160..224]);
-        write_vec4(self.flags, &mut out[224..240]);
-        write_vec4(self.planar_receiver_plane, &mut out[240..256]);
-        write_vec4(self.planar_receiver_transform, &mut out[256..272]);
-        write_vec4(self.custom_data[0], &mut out[272..288]);
-        write_vec4(self.custom_data[1], &mut out[288..304]);
+        write_mat3x4_rows(self.model, &mut out[0..48]);
+        // normal_meta: 3 columns of normal_to_world in .xyz, with baked_scale / flags_bits / excluded_lights in .w.
+        write_vec3(self.normal_to_world.x_axis.truncate().to_array(), &mut out[48..60]);
+        out[60..64].copy_from_slice(&self.baked_scale.to_le_bytes());
+        write_vec3(self.normal_to_world.y_axis.truncate().to_array(), &mut out[64..76]);
+        out[76..80].copy_from_slice(&self.flags_bits.to_le_bytes());
+        write_vec3(self.normal_to_world.z_axis.truncate().to_array(), &mut out[80..92]);
+        out[92..96].copy_from_slice(&self.excluded_lights.to_le_bytes());
+        write_mat3x4_rows(self.previous_model, &mut out[96..144]);
+        write_vec4(self.lightmap_uv, &mut out[144..160]);
+        write_vec4(self.custom_data[0], &mut out[160..176]);
+        write_vec4(self.custom_data[1], &mut out[176..192]);
     }
 }
 
 #[inline]
-fn write_mat4(m: Mat4, dst: &mut [u8]) {
-    for (i, f) in m.to_cols_array().into_iter().enumerate() {
+fn write_mat3x4_rows(m: Mat4, dst: &mut [u8]) {
+    let row0 = [m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x];
+    let row1 = [m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y];
+    let row2 = [m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z];
+    write_vec4(row0, &mut dst[0..16]);
+    write_vec4(row1, &mut dst[16..32]);
+    write_vec4(row2, &mut dst[32..48]);
+}
+
+#[inline]
+fn write_vec3(v: [f32; 3], dst: &mut [u8]) {
+    for (i, f) in v.into_iter().enumerate() {
         dst[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
     }
 }

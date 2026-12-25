@@ -76,11 +76,6 @@ public struct TangentBasis {
     b: vec3<f32>,
 };
 
-public struct PlanarReceiver {
-    plane: vec4<f32>,
-    transform: vec4<f32>,
-};
-
 fn safe_unit(v: vec3<f32>) -> vec3<f32> {
     let len2 = dot(v, v);
     return select(vec3<f32>(0.0, 1.0, 0.0), v * inverseSqrt(len2), len2 > 1e-18);

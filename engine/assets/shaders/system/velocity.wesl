@@ -6,7 +6,8 @@
 // Materials with active WPO, AlphaClip, or PDO run their own auto-synthesized `pre_depth`/`velocity`/`planar` passes.
 
 import falx::scene_common::{
-    GeometryView, PlanarDepthView, Object, transform_world_position, outside_planar_clip,
+    GeometryView, PlanarDepthView, Object, transform_world_position,
+    transform_prev_world_position, object_has_prev_transform, outside_planar_clip,
 };
 
 @group(0) @binding(0) var<uniform> geometry: GeometryView;
@@ -38,10 +39,9 @@ fn vertex_velocity_opaque(
     @location(0) position: vec3<f32>,
     @location(7) draw_ids: vec2<u32>,
 ) -> VelocityOpaqueOutput {
-    let p = vec4<f32>(position, 1.0);
     let obj = objects[draw_ids.x];
     let now = geometry.vp * transform_world_position(obj, position);
-    let old = geometry.previous_vp * (obj.previous_model * p);
+    let old = geometry.previous_vp * transform_prev_world_position(obj, position);
     return VelocityOpaqueOutput(now, now, old, draw_ids.x);
 }
 
@@ -54,14 +54,13 @@ fn vertex_velocity_skinned_opaque(
 ) -> VelocityOpaqueOutput {
     let obj = objects[draw_ids.x];
     let now = geometry.vp * transform_world_position(obj, position);
-    let old = geometry.previous_vp * (obj.previous_model * vec4<f32>(prev_position, 1.0));
+    let old = geometry.previous_vp * transform_prev_world_position(obj, prev_position);
     return VelocityOpaqueOutput(now, now, old, draw_ids.x);
 }
 
 @fragment
 fn motion_opaque(input: VelocityOpaqueOutput) -> @location(0) vec4<f32> {
-    let flags = objects[input.object_index].flags;
-    if (flags.x < 0.5 || input.old.w <= 0.00001) {
+    if (!object_has_prev_transform(objects[input.object_index]) || input.old.w <= 0.00001) {
         return vec4<f32>(0.0);
     }
     let s = vec2<f32>(0.5, -0.5);

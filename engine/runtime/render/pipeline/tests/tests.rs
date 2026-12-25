@@ -870,7 +870,7 @@ fn shadow_map_with_opaque_and_mask_across_multiple_tiles_passes_strict_webgpu_va
 }
 
 #[test]
-fn static_scene_uploads_zero_object_and_material_pool_and_dirty_object_uploads_304_bytes() {
+fn static_scene_uploads_zero_object_and_material_heap_and_dirty_object_uploads_192_bytes() {
     let lib = storage_shader_library();
     let mut dev = FakeDevice::default_wgpu_like();
     let mut renderer = PbrRenderer::default();
@@ -952,7 +952,7 @@ fn static_scene_uploads_zero_object_and_material_pool_and_dirty_object_uploads_3
         obj_uploads_f3[0].2,
         crate::render::scene_draw::OBJECT_UNIFORM_BYTES
     );
-    assert_eq!(crate::render::scene_draw::OBJECT_UNIFORM_BYTES, 304);
+    assert_eq!(crate::render::scene_draw::OBJECT_UNIFORM_BYTES, 192);
 }
 
 #[test]

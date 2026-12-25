@@ -706,17 +706,7 @@ fn deferred_handles_over_32768_persistent_slots_without_downgrading() {
     // Seed persistent object storage with 33_000 slots (> legacy 15-bit 32768 INDEX_LIMIT).
     let storage = renderer.object_storages.entry(pass.view_key).or_default();
     storage.begin_frame();
-    let dummy = ObjectUniformData {
-        model: Mat4::IDENTITY,
-        normal_to_world: Mat4::IDENTITY,
-        lightmap_uv: [0.0; 4],
-        lighting: [0.0; 4],
-        previous_model: Mat4::IDENTITY,
-        flags: [0.0; 4],
-        planar_receiver_plane: [0.0; 4],
-        planar_receiver_transform: [0.0; 4],
-        custom_data: [[0.0; 4]; 2],
-    };
+    let dummy = ObjectUniformData::default();
     for i in 0..33_000u64 {
         storage.upsert((10_000 + i, None), &dummy);
     }

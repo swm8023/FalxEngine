@@ -31,8 +31,9 @@ pub use registry::{
     RendererListSystem,
 };
 pub use slab::{
-    OBJECT_UNIFORM_BYTES, ObjectBindGroupCache, ObjectUniformData, ObjectUniformSlab,
-    align_object_stride,
+    OBJECT_FLAG_PREV_TRANSFORM_VALID, OBJECT_FLAG_RECEIVE_SHADOW,
+    OBJECT_FLAG_STANDARD_VERTEX_PATH, OBJECT_UNIFORM_BYTES, ObjectBindGroupCache,
+    ObjectUniformData, ObjectUniformSlab, align_object_stride, pack_object_flags,
 };
 pub use sort::{SortContext, SortKey, SortKeyInput};
 pub use storage::{
@@ -343,20 +344,20 @@ mod tests {
         let device = FakeDevice::default_wgpu_like();
         let align = device.capabilities().min_uniform_buffer_offset_alignment;
         let mut slab = ObjectUniformSlab::new(align);
-        assert_eq!(slab.stride(), 512);
+        assert_eq!(slab.stride(), 256);
 
         slab.begin_frame(align);
         let mut offsets = Vec::new();
         for i in 0..80 {
             let mut data = ObjectUniformData::default();
-            data.flags = [i as f32, 1.0, 0.0, 0.0];
+            data.flags_bits = i as u32;
             let off = slab.push(&data).unwrap();
             assert_eq!(off % align, 0);
             offsets.push(off);
         }
         assert_eq!(offsets[0], 0);
-        assert_eq!(offsets[1], 512);
-        assert_eq!(offsets[79], 79 * 512);
+        assert_eq!(offsets[1], 256);
+        assert_eq!(offsets[79], 79 * 256);
 
         let buf = slab.flush(&device).unwrap().expect("slab gpu buffer");
         assert!(slab.capacity_slots() >= 80);
@@ -693,7 +694,7 @@ mod tests {
         let mut slots = Vec::new();
         for i in 0..10u64 {
             let mut data = ObjectUniformData::default();
-            data.flags = [i as f32, 1.0, 0.0, 0.0];
+            data.flags_bits = i as u32;
             slots.push(storage.upsert((i + 1, None), &data));
         }
         assert_eq!(slots, (0..10u32).collect::<Vec<_>>());
@@ -707,7 +708,7 @@ mod tests {
         storage.begin_frame();
         for i in 0..10u64 {
             let mut data = ObjectUniformData::default();
-            data.flags = [i as f32, 1.0, 0.0, 0.0];
+            data.flags_bits = i as u32;
             let s = storage.upsert((i + 1, None), &data);
             assert_eq!(s, i as u32);
         }
@@ -718,10 +719,10 @@ mod tests {
         assert_eq!(storage.last_flush_uploaded_bytes(), 0);
         assert!(device.buffer_uploads.borrow().is_empty());
 
-        // Frame 3: single dirty object at slot 3 -> 1 upload of 272B at offset 3*272.
+        // Frame 3: single dirty object at slot 3 -> 1 upload of 192B at offset 3*192.
         storage.begin_frame();
         let mut moved = ObjectUniformData::default();
-        moved.flags = [99.0, 1.0, 0.0, 0.0];
+        moved.flags_bits = 99;
         assert_eq!(storage.upsert((4, None), &moved), 3);
         device.clear_buffer_uploads();
         storage.flush(&device).unwrap();
@@ -740,7 +741,7 @@ mod tests {
         storage.begin_frame();
         for s in [1u64, 2, 3, 7, 8] {
             let mut d = ObjectUniformData::default();
-            d.flags = [200.0 + s as f32, 1.0, 0.0, 0.0];
+            d.flags_bits = 200 + s as u32;
             storage.upsert((s + 1, None), &d);
         }
         device.clear_buffer_uploads();
@@ -757,7 +758,7 @@ mod tests {
         storage.begin_frame();
         for i in 10..70u64 {
             let mut d = ObjectUniformData::default();
-            d.flags = [i as f32, 1.0, 0.0, 0.0];
+            d.flags_bits = i as u32;
             storage.upsert((i + 1, None), &d);
         }
         let buf_grown = storage.flush(&device).unwrap().expect("grown buffer");
@@ -769,7 +770,7 @@ mod tests {
             storage.begin_frame();
             for i in 1..70u64 {
                 let mut d = ObjectUniformData::default();
-                d.flags = [i as f32, 1.0, 0.0, 0.0];
+                d.flags_bits = i as u32;
                 storage.upsert((i + 1, None), &d);
             }
         }
@@ -778,6 +779,54 @@ mod tests {
         assert_eq!(storage.slot_of((1, None)), None);
         let reused = storage.upsert((9999, None), &ObjectUniformData::default());
         assert_eq!(reused, 0);
+    }
+
+    #[test]
+    fn object_uniform_192b_packs_affine_rows_and_normal_meta_bitfields() {
+        assert_eq!(OBJECT_UNIFORM_BYTES, 192);
+        assert_eq!(crate::render::features::VIEW_UNIFORM_BYTES, 3136);
+
+        let model = Mat4::from_translation(Vec3::new(10.0, 20.0, 30.0))
+            * Mat4::from_scale(Vec3::new(2.0, 3.0, 4.0));
+        let prev = Mat4::from_translation(Vec3::new(-1.0, -2.0, -3.0));
+        let flags = pack_object_flags(true, true, false, Some(3));
+        assert_eq!(flags & 1, 1);
+        assert_eq!((flags >> 1) & 1, 1);
+        assert_eq!((flags >> 2) & 1, 0);
+        assert_eq!((flags >> 8) & 0xff, 4, "0-based receiver 3 stores as 1-based 4");
+
+        let obj = ObjectUniformData {
+            model,
+            normal_to_world: Mat4::from_scale(Vec3::new(0.5, 0.25, 0.125)),
+            previous_model: prev,
+            lightmap_uv: [0.5, 0.5, 0.25, 0.75],
+            baked_scale: 1.75,
+            flags_bits: flags,
+            excluded_lights: 0xDEAD_BEEF,
+            custom_data: [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]],
+        };
+        let mut bytes = [0u8; OBJECT_UNIFORM_BYTES];
+        obj.write_bytes(&mut bytes);
+        let f32_at = |off: usize| f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let u32_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+
+        // Row-major 3x4 model_rows at 0..48
+        assert_eq!([f32_at(0), f32_at(4), f32_at(8), f32_at(12)], [2.0, 0.0, 0.0, 10.0]);
+        assert_eq!([f32_at(16), f32_at(20), f32_at(24), f32_at(28)], [0.0, 3.0, 0.0, 20.0]);
+        assert_eq!([f32_at(32), f32_at(36), f32_at(40), f32_at(44)], [0.0, 0.0, 4.0, 30.0]);
+        // normal_meta at 48..96 (columns in .xyz, metadata in .w)
+        assert_eq!(f32_at(48), 0.5);
+        assert_eq!(f32_at(60), 1.75); // baked_scale
+        assert_eq!(f32_at(68), 0.25);
+        assert_eq!(u32_at(76), flags); // flags_bits
+        assert_eq!(f32_at(88), 0.125);
+        assert_eq!(u32_at(92), 0xDEAD_BEEF); // excluded_lights
+        // prev_model_rows translation at row[i].w
+        assert_eq!([f32_at(108), f32_at(124), f32_at(140)], [-1.0, -2.0, -3.0]);
+        // lightmap_uv at 144..160 & custom_data at 160..192
+        assert_eq!([f32_at(144), f32_at(148), f32_at(152), f32_at(156)], [0.5, 0.5, 0.25, 0.75]);
+        assert_eq!(f32_at(160), 1.0);
+        assert_eq!(f32_at(188), 8.0);
     }
 
     #[test]

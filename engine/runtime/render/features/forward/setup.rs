@@ -16,6 +16,7 @@ use crate::render::scene_draw::{
     ObjectStorageBindGroupCache, ObjectUniformData, ParallelRunner, PassTag,
     PersistentObjectStorage, RegisteredRendererList, RendererListFilter, RendererListSystem,
     SortContext, SortKey, SortKeyInput, SortMode, ViewCull, filter_visible_draws,
+    pack_object_flags,
 };
 use crate::scene::AssetStore;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,7 +29,9 @@ struct ViewObjectRecord {
     previous_model: Mat4,
     has_previous: bool,
     lightmap_uv: [f32; 4],
-    lighting: [f32; 4],
+    baked_scale: f32,
+    receive_shadow: bool,
+    excluded_lights: u32,
     custom_data: [[f32; 4]; 2],
     lightmap_view: gfx::TextureView,
     mesh_sort_id: u32,
@@ -316,12 +319,9 @@ impl FrameRendererLists {
                 previous_model: prev_model.unwrap_or(obj.model),
                 has_previous: prev_model.is_some(),
                 lightmap_uv: map.map_or([0.0; 4], |m| m.uv_transform),
-                lighting: [
-                    scale,
-                    u8::from(obj.receive_shadow) as f32,
-                    (excluded & 0xffff) as f32,
-                    (excluded >> 16) as f32,
-                ],
+                baked_scale: scale,
+                receive_shadow: obj.receive_shadow,
+                excluded_lights: excluded,
                 custom_data: obj.custom_data,
                 lightmap_view,
                 mesh_sort_id,
@@ -541,24 +541,20 @@ impl FrameRendererLists {
             };
 
         let make_object_data =
-            |view: &ViewSceneContext, rec: &ViewObjectRecord, receiver_idx: Option<u16>| {
-                let (planar_plane, planar_tr) = receiver_idx
-                    .and_then(|pi| view.planar_receivers.get(pi as usize).copied())
-                    .unwrap_or(([0.0; 4], [0.0; 4]));
+            |_view: &ViewSceneContext, rec: &ViewObjectRecord, receiver_idx: Option<u16>| {
                 ObjectUniformData {
                     model: rec.model,
                     normal_to_world: rec.normal_to_world,
-                    lightmap_uv: rec.lightmap_uv,
-                    lighting: rec.lighting,
                     previous_model: rec.previous_model,
-                    flags: [
-                        u8::from(rec.has_previous) as f32,
-                        u8::from(rec.standard_vertices) as f32,
-                        0.0,
-                        receiver_idx.unwrap_or_default() as f32,
-                    ],
-                    planar_receiver_plane: planar_plane,
-                    planar_receiver_transform: planar_tr,
+                    lightmap_uv: rec.lightmap_uv,
+                    baked_scale: rec.baked_scale,
+                    flags_bits: pack_object_flags(
+                        rec.has_previous,
+                        rec.standard_vertices,
+                        rec.receive_shadow,
+                        receiver_idx,
+                    ),
+                    excluded_lights: rec.excluded_lights,
                     custom_data: rec.custom_data,
                 }
             };

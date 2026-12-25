@@ -60,7 +60,10 @@ pub fn primary_scene_color_format(caps: &gpu::Capabilities) -> gfx::Format {
 pub const OFFSCREEN: gfx::Format = gfx::Format::Rgba8;
 pub const VERTEX_STRIDE: u64 = crate::fileloader::cooked::MeshVertex::STRIDE as u64;
 pub const MAX_PUNCTUAL_LIGHTS: usize = 32;
-pub const VIEW_UNIFORM_BYTES: usize = 320 + 80 * MAX_PUNCTUAL_LIGHTS;
+pub const MAX_PLANAR_RECEIVERS: usize = 8;
+pub const VIEW_UNIFORM_BYTES: usize =
+    320 + 80 * MAX_PUNCTUAL_LIGHTS + 32 * MAX_PLANAR_RECEIVERS;
+const _: () = assert!(VIEW_UNIFORM_BYTES == 3136);
 /// Byte size of `falx::scene_common::UserGlobals` (`time: vec4 + wind: vec4 + custom: array<vec4, 8>`).
 pub const USER_GLOBALS_BYTES: usize = 160;
 
@@ -727,7 +730,10 @@ pub(crate) fn pack_view_uniform(
     for f in reflection {
         out.extend_from_slice(&f.to_le_bytes());
     }
-    debug_assert_eq!(out.len(), VIEW_UNIFORM_BYTES - 32);
+    debug_assert_eq!(
+        out.len(),
+        VIEW_UNIFORM_BYTES - 32 - 32 * MAX_PLANAR_RECEIVERS
+    );
     out
 }
 

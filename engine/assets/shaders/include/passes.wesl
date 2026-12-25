@@ -4,7 +4,11 @@
 // once so synthesized Forward & GBuffer wrappers import them cleanly, and dispatches both
 // Forward Shading and Deferred GBuffer Packing over the exact same `SurfaceData` contract.
 
-import super::scene_common::{View, Object, user_globals, lightmap_uv_coord};
+import super::scene_common::{
+    View, Object, user_globals, lightmap_uv_coord,
+    object_baked_scale, object_receive_shadow, object_excluded_lights,
+    object_planar_index_plus_1, object_planar_receiver,
+};
 import super::surface::{FragmentIn, SurfaceData, LightingContext};
 import super::gbuffer::{
     SHADING_MODEL_UNLIT, SHADING_MODEL_DEFAULT_LIT, SHADING_MODEL_CLEAR_COAT,
@@ -107,7 +111,8 @@ public fn evaluate_forward_surface(
 
     let sp = surface_to_shading_params(surface, geom_n, v, filtered_rough, transmission);
 
-    let has_bake = obj.lighting.x > 0.0 && !is_trans;
+    let baked_scale = object_baked_scale(obj);
+    let has_bake = baked_scale > 0.0 && !is_trans;
     var baked = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (has_bake) {
         let lm_uv = lightmap_uv_coord(obj, fin.uv1);
@@ -123,12 +128,13 @@ public fn evaluate_forward_surface(
         ray_roughness * ray_roughness,
         sp.coat_weight / (1.0 + sp.coat_weight),
     ));
+    let pr = object_planar_receiver(view, obj);
     let mirror = sample_plane_tex(
         view, planar_color, ibl_sampler,
-        obj.planar_receiver_transform, obj.planar_receiver_plane,
+        pr.transform, pr.plane,
         trans_raw, fin.world_pos, geom_n, reflected, width,
     );
-    let excluded = u32(obj.lighting.z) | (u32(obj.lighting.w) << 16u);
+    let excluded = object_excluded_lights(obj);
     let t_mask = tile_mask_pass(fin.clip_pos.xy, is_trans);
 
     let lit = shade_full_surface(
@@ -136,8 +142,8 @@ public fn evaluate_forward_surface(
         irradiance_map, prefilter_map, brdf_lut, ibl_sampler,
         screen_ao, reflection_depth, reflection_velocity, reflection_history,
         sp, fin.world_pos, fin.clip_pos.xy, v, surface.ao,
-        surface.emissive, baked.rgb, obj.lighting.x, baked.a,
-        obj.lighting.y > 0.5, t_mask, excluded, has_bake, capture, false,
+        surface.emissive, baked.rgb, baked_scale, baked.a,
+        object_receive_shadow(obj), t_mask, excluded, has_bake, capture, false,
         mirror, reflected, ray_roughness,
     );
 
@@ -182,9 +188,10 @@ public fn pack_surface_gbuffer(
     out.roughness = filtered_rough;
     out.ao = clamp(surface.ao, 0.0, 1.0);
     out.ext_param = 1.0;
+    let baked_scale = object_baked_scale(obj);
     out.shading_model = requested_sm;
-    out.receive_shadow = obj.lighting.y > 0.5;
-    out.has_bake = obj.lighting.x > 0.0;
+    out.receive_shadow = object_receive_shadow(obj);
+    out.has_bake = baked_scale > 0.0;
     out.mirror_or_field = 0u;
     out.selective_flag = false;
     out.custom_data = vec4<f32>(0.0);
@@ -227,7 +234,7 @@ public fn pack_surface_gbuffer(
         let multiple = single * mean_f * missing / max(vec3<f32>(1e-5), 1.0 - mean_f * missing);
         let k_d = max(vec3<f32>(0.0), 1.0 - single - multiple) * (1.0 - sp.metallic);
         let response = sp.base_color * k_d + multiple;
-        var baked_diff = baked.rgb * baked.rgb * obj.lighting.x * response * mix(1.0, visibility, 0.32);
+        var baked_diff = baked.rgb * baked.rgb * baked_scale * response * mix(1.0, visibility, 0.32);
         if (sp.coat_weight > 0.0) {
             let coat_nv = max(dot(sp.coat_n, v), 0.0);
             baked_diff *= (1.0 - sp.coat_weight * coat_fresnel(coat_nv));
@@ -244,14 +251,13 @@ public fn pack_surface_gbuffer(
     if (capture) {
         out.mirror_or_field = select(0u, 1u, view.planar_transform.y < 0.0);
     } else {
-        let tr = obj.planar_receiver_transform;
-        let plane = obj.planar_receiver_plane;
-        if (tr.x > 0.0) {
-            let h = abs(dot(vec4<f32>(fin.world_pos, 1.0), plane));
-            if (h <= 0.009 && dot(geom_n, plane.xyz) >= 0.95) {
-                let slot = u32(obj.flags.w);
-                if (slot < 4u) {
-                    out.mirror_or_field = slot + 1u;
+        let p_idx = object_planar_index_plus_1(obj);
+        if (p_idx > 0u && p_idx <= 4u) {
+            let rec = view.planar_receivers[p_idx - 1u];
+            if (rec.transform.x > 0.0) {
+                let h = abs(dot(vec4<f32>(fin.world_pos, 1.0), rec.plane));
+                if (h <= 0.009 && dot(geom_n, rec.plane.xyz) >= 0.95) {
+                    out.mirror_or_field = p_idx;
                 }
             }
         }
