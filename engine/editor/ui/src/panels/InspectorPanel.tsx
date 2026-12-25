@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { Icon } from "@/components/Icon";
+import { AssetRefInput } from "@/components/properties/AssetRefInput";
 import { ComponentCard } from "@/components/properties/ComponentCard";
 import { PropertyRow } from "@/components/properties/PropertySheet";
+import { ToggleSwitch } from "@/components/properties/SelectAndFlags";
 import { VectorInput } from "@/components/properties/VectorInput";
 import { confirmRemoval } from "@/core/entityReferences";
 import { ComponentInspector } from "./ComponentInspector";
@@ -57,8 +59,11 @@ const PropCard: React.FC<{
   );
 };
 
-const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
-  const { bridge, snapshot, stateVersion, syncFromBridge } = useEditorStore();
+const ModelInspectorSection: React.FC<{ uid: string; showDescriptions?: boolean }> = ({
+  uid,
+  showDescriptions = false,
+}) => {
+  const { bridge, stateVersion, syncFromBridge } = useEditorStore();
   const pushLog = useConsoleStore((s) => s.push);
   const [info, setInfo] = useState<ModelInspection | null>(null);
   const [error, setError] = useState("");
@@ -89,7 +94,6 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
   const skins = info.info?.skins ?? [];
   const clips = info.info?.animations ?? [];
   const assets = info.sub_assets.filter((a) => a.kind !== "AnimationClip");
-  const materials = snapshot.assets.filter((a) => a.kind === "Material");
 
   return (
     <>
@@ -109,49 +113,64 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
         <MotionInspector model={info} />
       )}
 
-      <PropCard title="材质槽重定向 (.meta)" badge={`${info.material_slots.length} slots`}>
+      <ComponentCard
+        title="材质槽重定向 (.meta)"
+        icon="circle"
+        accentColor="var(--kind-material)"
+        badge={`${info.material_slots.length} slots`}
+        description="修改模型资产的默认材质绑定，写入 .meta 并影响所有未覆写该槽的场景实体。"
+        showDescription={showDescriptions}
+      >
         {!!info.info?.variants?.length && (
-          <>
-            <label className="field-grid">
-              <span className="field-label">材质变体</span>
-              <select
-                id="me-variant"
-                value={info.active_variant ?? -1}
-                onChange={async (e) => {
-                  if (!bridge) return;
-                  try {
-                    await bridge.setModelVariant(uid, Number(e.target.value));
-                    syncFromBridge();
-                  } catch (err) {
-                    pushLog((err as Error).message, "error");
-                  }
-                }}
-              >
-                <option value={-1}>原始材质</option>
-                {info.info.variants.map((name, i) => (
-                  <option key={i} value={i}>
-                    {name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <div className="model-note">变体作用于整个模型，单独指定的槽位优先。</div>
-          </>
+          <PropertyRow
+            label="材质变体"
+            description="变体作用于整个模型，单独指定的槽位优先。"
+            showDescription={showDescriptions}
+          >
+            <select
+              id="me-variant"
+              style={{ width: "100%", height: 24 }}
+              value={info.active_variant ?? -1}
+              onChange={async (e) => {
+                if (!bridge) return;
+                try {
+                  await bridge.setModelVariant(uid, Number(e.target.value));
+                  syncFromBridge();
+                } catch (err) {
+                  pushLog((err as Error).message, "error");
+                }
+              }}
+            >
+              <option value={-1}>原始材质</option>
+              {info.info.variants.map((name, i) => (
+                <option key={i} value={i}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </PropertyRow>
         )}
         {info.material_slots.map((slot, idx) => (
-          <div key={slot.slot_key} className="field-grid">
-            <span className="field-label" title={slot.slot_key}>
-              槽位 {idx} ({slot.submesh_name || slot.mesh_name})
-            </span>
-            <select
+          <PropertyRow
+            key={slot.slot_key}
+            label={`槽位 ${idx}`}
+            fieldKey={slot.slot_key}
+            description={`子网格 ${slot.submesh_name || slot.mesh_name} 的模型级默认材质槽位。`}
+            showDescription={showDescriptions}
+          >
+            <AssetRefInput
               id={idx === 0 ? "me-slot-mat" : undefined}
-              value={slot.current_material || ""}
-              onChange={(e) => {
+              label={`槽位 ${idx} (${slot.submesh_name || slot.mesh_name})`}
+              value={slot.current_material || null}
+              assetKind="Material"
+              nullable
+              emptyLabel="恢复模型原绑定"
+              ownerSourceFile={info.source_file}
+              onChange={(nextUid) => {
                 if (!bridge) return;
-                const val = e.target.value;
                 void (async () => {
                   try {
-                    await bridge.overrideModelSlot(uid, slot.slot_key, val);
+                    await bridge.overrideModelSlot(uid, slot.slot_key, nextUid ?? "");
                     pushLog("已重定向模型材质槽并触发后端重压热更新", "info");
                     syncFromBridge();
                   } catch (err) {
@@ -159,23 +178,17 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
                   }
                 })();
               }}
-            >
-              <option value="">恢复模型原绑定</option>
-              {materials.map((m) => (
-                <option key={m.uid} value={m.uid} title={m.packagePath}>
-                  {m.builtin && m.packagePath === "/engine/materials/default"
-                    ? "引擎默认材质"
-                    : m.subName
-                    ? "内嵌 · " + (m.sourceFile === info.source_file ? m.subName : m.packagePath)
-                    : m.packagePath}
-                </option>
-              ))}
-            </select>
-          </div>
+            />
+          </PropertyRow>
         ))}
-      </PropCard>
+      </ComponentCard>
 
-      <PropCard title="网格、材质与贴图" badge={String(assets.length)}>
+      <ComponentCard
+        title="网格、材质与贴图"
+        icon="layers"
+        accentColor="var(--kind-mesh)"
+        badge={String(assets.length)}
+      >
         {assets.length === 0 ? (
           <div style={{ color: "var(--text-muted)", fontSize: 11 }}>无内嵌子资产</div>
         ) : (
@@ -210,12 +223,15 @@ const ModelInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
             </div>
           ))
         )}
-      </PropCard>
+      </ComponentCard>
     </>
   );
 };
 
-const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
+const TextureMetaInspectorSection: React.FC<{ uid: string; showDescriptions?: boolean }> = ({
+  uid,
+  showDescriptions = false,
+}) => {
   const { bridge, isReadOnly: projectReadOnly, syncFromBridge, snapshot } = useEditorStore();
   const embedded = !!snapshot.assets.find((a) => a.uid === uid)?.subName;
   const isReadOnly = projectReadOnly || embedded;
@@ -267,41 +283,57 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
   };
 
   return (
-    <div id="tex-meta-form" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      <PropCard title="当前生效格式" badge={inspection.is_override ? "显式覆写" : "平台默认"}>
-        <div className="field-grid">
-          <span className="field-label">查看平台</span>
+    <div id="tex-meta-form" style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+      <ComponentCard
+        title="当前生效格式"
+        icon="grid"
+        accentColor="var(--kind-texture)"
+        badge={inspection.is_override ? "显式覆写" : "平台默认"}
+      >
+        <PropertyRow label="查看平台">
           <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>{platform.toUpperCase()}</span>
-        </div>
-        <div className="field-grid">
-          <span className="field-label">生效格式</span>
+        </PropertyRow>
+        <PropertyRow label="生效格式">
           <span id="tm-effective-format" style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--ok)" }}>
             {inspection.effective_format || inspection.cooked_format}
           </span>
-        </div>
-        <div className="field-grid">
-          <span className="field-label">规则来源</span>
+        </PropertyRow>
+        <PropertyRow label="规则来源">
           <span id="tm-rule-source" style={{ fontSize: 11, color: inspection.is_override ? "#fbbf24" : "#93c5fd" }}>
             {inspection.is_override ? "显式覆写 (.meta)" : "继承平台默认（未写入 .meta）"}
           </span>
-        </div>
-      </PropCard>
+        </PropertyRow>
+      </ComponentCard>
 
-      <PropCard title="贴图导入设置" badge={embedded ? "内嵌 · 只读" : ".meta"}>
-        <label className="field-grid">
-          <span className="field-label">贴图类型</span>
-          <select id="tm-type" disabled={isReadOnly} value={meta.texture_type} onChange={(e) => changeType(e.target.value as TextureType)}>
+      <ComponentCard
+        title="贴图导入设置"
+        icon="sliders"
+        accentColor="var(--kind-texture)"
+        badge={embedded ? "内嵌 · 只读" : ".meta"}
+      >
+        <PropertyRow
+          label="贴图类型"
+          fieldKey="texture_type"
+          description="决定默认色彩空间、Mipmap 与各平台推荐块压缩格式。"
+          showDescription={showDescriptions}
+        >
+          <select id="tm-type" style={{ width: "100%", height: 24 }} disabled={isReadOnly} value={meta.texture_type} onChange={(e) => changeType(e.target.value as TextureType)}>
             {Object.entries(textureTypes).map(([k, label]) => (
               <option key={k} value={k}>
                 {label}
               </option>
             ))}
           </select>
-        </label>
-        <label className="field-grid">
-          <span className="field-label">色彩空间</span>
+        </PropertyRow>
+        <PropertyRow
+          label="色彩空间"
+          fieldKey="color_space"
+          description="反照率/颜色图通常为 sRGB，法线/金属粗糙度/遮罩须使用 Linear。"
+          showDescription={showDescriptions}
+        >
           <select
             id="tm-cs"
+            style={{ width: "100%", height: 24 }}
             disabled={isReadOnly || meta.detail_from_height}
             value={meta.color_space ?? ""}
             onChange={(e) => update({ color_space: (e.target.value || undefined) as TextureMetaData["color_space"] })}
@@ -310,11 +342,16 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
             <option value="srgb">sRGB</option>
             <option value="linear">Linear</option>
           </select>
-        </label>
-        <label className="field-grid">
-          <span className="field-label">生成 Mipmap</span>
+        </PropertyRow>
+        <PropertyRow
+          label="生成 Mipmap"
+          fieldKey="generate_mips"
+          description="3D 贴图开启 Mipmap 可减少远处摩尔纹并提升缓存命中率。"
+          showDescription={showDescriptions}
+        >
           <select
             id="tm-mips"
+            style={{ width: "100%", height: 24 }}
             disabled={isReadOnly}
             value={meta.generate_mips?.toString() ?? ""}
             onChange={(e) => update({ generate_mips: e.target.value ? e.target.value === "true" : undefined })}
@@ -323,45 +360,67 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
             <option value="true">开</option>
             <option value="false">关</option>
           </select>
-        </label>
-        <label className="field-grid" title="留空继承默认尺寸，0 表示不限制">
-          <span className="field-label">最大尺寸</span>
+        </PropertyRow>
+        <PropertyRow
+          label="最大尺寸"
+          fieldKey="max_size"
+          unit="px"
+          description="留空继承类型默认上限，填 0 表示不限制分辨率。"
+          showDescription={showDescriptions}
+        >
           <input
             id="tm-max"
             type="number"
             min={0}
             step={1}
+            style={{ width: "100%", height: 24 }}
             disabled={isReadOnly}
             value={meta.max_size ?? ""}
             placeholder={custom ? "请输入尺寸" : "Default (" + defaults.max_size + ")"}
             onChange={(e) => update({ max_size: e.target.value === "" ? undefined : Number(e.target.value) })}
           />
-        </label>
-        <label className="field-grid" title="将高度图打包为线性 RGB 细节贴图">
-          <span className="field-label">高度转细节</span>
-          <input
+        </PropertyRow>
+        <PropertyRow
+          label="高度转细节"
+          fieldKey="detail_from_height"
+          description="将灰度高度图离线打包为线性 RGB 细节贴图（自动切换线性空间）。"
+          showDescription={showDescriptions}
+        >
+          <ToggleSwitch
             id="tm-detail"
-            type="checkbox"
+            label="高度转细节"
             disabled={isReadOnly}
             checked={!!meta.detail_from_height}
-            onChange={(e) =>
+            onChange={(checked) =>
               update({
-                detail_from_height: e.target.checked,
-                color_space: e.target.checked && (custom || meta.color_space) ? "linear" : meta.color_space,
+                detail_from_height: checked,
+                color_space: checked && (custom || meta.color_space) ? "linear" : meta.color_space,
               })
             }
           />
-        </label>
-      </PropCard>
-      <PropCard title="平台压缩格式" badge={custom ? "Custom" : "Default 可继承"}>
+        </PropertyRow>
+      </ComponentCard>
+
+      <ComponentCard
+        title="平台压缩格式"
+        icon="layers"
+        accentColor="var(--kind-texture)"
+        badge={custom ? "Custom" : "Default 可继承"}
+      >
         {texturePlatforms.map((p) => {
           const rule = meta.platforms?.[p];
           const allowed = TEXTURE_FORMATS.filter((f) => f === align(f) && validFormat(f));
           return (
-            <label className="field-grid" key={p}>
-              <span className="field-label">{p === "pc" ? "PC" : p === "web" ? "Web" : "Android"}</span>
+            <PropertyRow
+              key={p}
+              label={p === "pc" ? "PC" : p === "web" ? "Web" : "Android"}
+              fieldKey={`platforms.${p}.format`}
+              description={`目标 ${p.toUpperCase()} 平台的 GPU 块压缩格式覆写。`}
+              showDescription={showDescriptions}
+            >
               <select
                 id={"tm-" + p}
+                style={{ width: "100%", height: 24 }}
                 disabled={isReadOnly}
                 value={rule?.format ? format(p) : ""}
                 title={format(p)}
@@ -379,10 +438,14 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
                   </option>
                 ))}
               </select>
-            </label>
+            </PropertyRow>
           );
         })}
-        {incompatible && <small role="alert">BC4 / BC5 仅支持线性数据，不能用于高度转细节。请更换格式。</small>}
+        {incompatible && (
+          <div role="alert" className="prop-diagnostic warn">
+            <span>BC4 / BC5 仅支持线性数据，不能用于 sRGB 或高度转细节，请更换格式。</span>
+          </div>
+        )}
         <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
           <button
             type="button"
@@ -410,7 +473,7 @@ const TextureMetaInspectorSection: React.FC<{ uid: string }> = ({ uid }) => {
             应用
           </button>
         </div>
-      </PropCard>
+      </ComponentCard>
     </div>
   );
 };
@@ -667,13 +730,14 @@ export const InspectorPanel: React.FC = () => {
               <MaterialInspector2
                 key={activeTab.uid}
                 uid={activeTab.uid}
+                searchQuery={searchQuery}
                 showDescriptions={inspectorShowDescriptions}
               />
             )
           ) : activeTab.kind === "model" ? (
-            <ModelInspectorSection key={modelUid} uid={modelUid} />
+            <ModelInspectorSection key={modelUid} uid={modelUid} showDescriptions={inspectorShowDescriptions} />
           ) : activeTab.kind === "texture" ? (
-            <TextureMetaInspectorSection key={activeTab.uid} uid={activeTab.uid} />
+            <TextureMetaInspectorSection key={activeTab.uid} uid={activeTab.uid} showDescriptions={inspectorShowDescriptions} />
           ) : activeTab.kind === "ui" ? (
             <PropCard title="UI 只读预览" badge="UiDocument">
               <div>{activeTab.packagePath}</div>
