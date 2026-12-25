@@ -1,8 +1,9 @@
 //! A record is a wire representation. The registered component on an Entity is authoritative.
 use super::{Component, EcsWorld, Entity, fields::*};
 use crate::{
-    fileloader::uid::AssetUid,
+    fileloader::uid::{AssetUid, ResourceKind},
     foundation::{Error, Result, ensure},
+    scene::lifecycle::AssetLoadMode,
 };
 pub use crate::foundation::property_meta::{ComponentMeta, FieldHint, PropertyUiMeta};
 pub use falx_component_macros::FalxComponent;
@@ -317,6 +318,19 @@ impl Document {
                     )?;
                 }
             }
+            if let Some(sub) = e.read::<SubLevelSpec>()? {
+                sub.validate()
+                    .map_err(|err| Error(format!("entity {} {}: {err}", e.id, SubLevelSpec::KEY)))?;
+            }
+            if let Some(lod) = e.read::<LodGroupSpec>()? {
+                lod.validate()
+                    .map_err(|err| Error(format!("entity {} {}: {err}", e.id, LodGroupSpec::KEY)))?;
+            }
+            if let Some(proxy) = e.read::<HlodProxySpec>()? {
+                proxy.validate().map_err(|err| {
+                    Error(format!("entity {} {}: {err}", e.id, HlodProxySpec::KEY))
+                })?;
+            }
         }
         for id in siblings.keys().flatten() {
             ensure(records.contains_key(id), &format!("missing parent {id}"))?;
@@ -375,23 +389,166 @@ impl Document {
         Ok(())
     }
     pub fn dependencies(&self) -> Vec<AssetUid> {
+        self.all_package_dependencies()
+    }
+    pub fn all_package_dependencies(&self) -> Vec<AssetUid> {
         let mut ids = BTreeSet::new();
         ids.extend(self.default_font);
         for e in &self.entities {
-            ids.extend(e.dependencies())
+            ids.extend(e.all_package_dependencies())
+        }
+        ids.into_iter().collect()
+    }
+    pub fn startup_dependencies(&self) -> Vec<AssetUid> {
+        let mut ids = BTreeSet::new();
+        ids.extend(self.default_font);
+        for e in &self.entities {
+            ids.extend(e.startup_dependencies())
         }
         ids.into_iter().collect()
     }
 }
 impl Record {
+    pub fn load_mode(&self) -> AssetLoadMode {
+        self.read::<LoadModeSpec>()
+            .ok()
+            .flatten()
+            .map_or(AssetLoadMode::Auto, |m| m.mode)
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.read::<Visible>()
+            .ok()
+            .flatten()
+            .is_none_or(|v| v.value)
+    }
+
+    /// Returns ALL assets referenced by this entity (including hidden entities, `OnDemand`,
+    /// `SoftAssetRef`, all LOD tiers, and `SubLevel` references) for packaging and analysis.
+    pub fn all_package_dependencies(&self) -> BTreeSet<AssetUid> {
+        self.filtered_dependencies(|_| true, true)
+    }
+
     pub fn dependencies(&self) -> BTreeSet<AssetUid> {
-        self.filtered_dependencies(|_| true)
+        self.all_package_dependencies()
     }
-    /// A mesh on the same entity must not delay behavior/UI startup.
+
+    /// Returns assets that MUST be ready for startup/first-frame activation:
+    /// - `Behaviors` and `UiDocument` (excluding `soft_asset` / `SoftAssetRef` fields)
+    /// - Heavy render assets ONLY when `LoadMode::AlwaysResident` is explicitly set
+    ///   (and for `LodGroupSpec`, strictly only the `entry_lod` tier).
+    /// Hidden `Auto` entities, `OnDemand` entities, `SoftAssetRef`, and non-entry LOD tiers
+    /// are excluded.
     pub fn startup_dependencies(&self) -> BTreeSet<AssetUid> {
-        self.filtered_dependencies(|key| matches!(key, Behaviors::KEY | UiDocument::KEY))
+        let mut ids = self.filtered_dependencies(
+            |key| matches!(key, Behaviors::KEY | UiDocument::KEY),
+            false,
+        );
+        if self.load_mode() == AssetLoadMode::AlwaysResident {
+            for (uid, _) in self.render_stream_dependencies(true) {
+                ids.insert(uid);
+            }
+        }
+        ids
     }
-    fn filtered_dependencies(&self, include: impl Fn(&str) -> bool) -> BTreeSet<AssetUid> {
+
+    /// Returns typed assets to enqueue when an unpartitioned `SceneAsset` or persistent `Section 0`
+    /// is loaded:
+    /// - Always enqueues `Behaviors` and `UiDocument` (excluding `SoftAssetRef`).
+    /// - Enqueues heavy render assets (`MeshRenderer`, `LodGroup` entry tier only, `Environment`,
+    ///   `Animator`) ONLY when `LoadMode::AlwaysResident` or (`LoadMode::Auto && Visible(true)`).
+    /// - Skips hidden `Auto` entities, `OnDemand` entities, non-entry LOD tiers, and `SubLevel`
+    ///   child scenes (handled by Stage 2 streaming).
+    pub fn initial_stream_dependencies(&self) -> Vec<(AssetUid, ResourceKind)> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut push = |uid: AssetUid, kind: ResourceKind| {
+            if !uid.is_nil() && seen.insert((uid, kind)) {
+                out.push((uid, kind));
+            }
+        };
+        if let Ok(Some(behaviors)) = self.read::<Behaviors>() {
+            for b in behaviors.bindings {
+                push(b.behavior, ResourceKind::Behavior);
+            }
+        }
+        if let Ok(Some(ui)) = self.read::<UiDocument>() {
+            push(ui.asset, ResourceKind::UiLayout);
+        }
+        let should_stream_render = match self.load_mode() {
+            AssetLoadMode::AlwaysResident => true,
+            AssetLoadMode::Auto => self.is_visible(),
+            AssetLoadMode::OnDemand => false,
+        };
+        if should_stream_render {
+            for (uid, kind) in self.render_stream_dependencies(true) {
+                push(uid, kind);
+            }
+        }
+        out
+    }
+
+    fn render_stream_dependencies(&self, entry_lod_only: bool) -> Vec<(AssetUid, ResourceKind)> {
+        let mut out = Vec::new();
+        if let Ok(Some(mr)) = self.read::<MeshRendererSpec>() {
+            if !mr.mesh.is_nil() {
+                out.push((mr.mesh, ResourceKind::Mesh));
+            }
+            for mat in mr.materials.into_iter().flatten() {
+                if !mat.is_nil() {
+                    out.push((mat, ResourceKind::Material));
+                }
+            }
+            if let Some(lm) = mr.lightmap
+                && !lm.texture.is_nil()
+            {
+                out.push((lm.texture, ResourceKind::Texture));
+            }
+        }
+        if let Ok(Some(lod)) = self.read::<LodGroupSpec>() {
+            if entry_lod_only {
+                if let Some(level) = lod.levels.get(lod.entry_lod as usize) {
+                    if !level.mesh.is_nil() {
+                        out.push((level.mesh, ResourceKind::Mesh));
+                    }
+                    for mat in level.materials.iter().flatten() {
+                        if !mat.is_nil() {
+                            out.push((*mat, ResourceKind::Material));
+                        }
+                    }
+                }
+            } else {
+                for level in &lod.levels {
+                    if !level.mesh.is_nil() {
+                        out.push((level.mesh, ResourceKind::Mesh));
+                    }
+                    for mat in level.materials.iter().flatten() {
+                        if !mat.is_nil() {
+                            out.push((*mat, ResourceKind::Material));
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(Some(env)) = self.read::<EnvironmentSpec>()
+            && let Some(ibl) = env.ibl
+            && !ibl.is_nil()
+        {
+            out.push((ibl, ResourceKind::Ibl));
+        }
+        if let Ok(Some(anim)) = self.read::<AnimatorSpec>()
+            && !anim.clip.is_nil()
+        {
+            out.push((anim.clip, ResourceKind::AnimationClip));
+        }
+        out
+    }
+
+    fn filtered_dependencies(
+        &self,
+        include: impl Fn(&str) -> bool,
+        include_soft: bool,
+    ) -> BTreeSet<AssetUid> {
         let mut ids = BTreeSet::new();
         for (key, v) in &self.components {
             if !include(key) {
@@ -399,12 +556,16 @@ impl Record {
             }
             if let Ok(desc) = registry().get(key) {
                 for (f, kind) in desc.fields {
-                    if kind.contains("AssetUid") || kind.starts_with("asset:") {
-                        collect(&v[*f], true, &mut ids);
+                    let is_soft = kind.contains("SoftAssetRef");
+                    if is_soft && !include_soft {
+                        continue;
+                    }
+                    if kind.contains("AssetUid") || kind.starts_with("asset:") || is_soft {
+                        collect(&v[*f], true, include_soft, &mut ids);
                     }
                 }
             }
-            collect(v, false, &mut ids);
+            collect(v, false, include_soft, &mut ids);
         }
         ids
     }
@@ -439,20 +600,42 @@ fn check_refs(v: &Value, targets: &BTreeMap<u32, &Record>, path: &str) -> Result
     }
     Ok(())
 }
-fn collect(v: &Value, asset: bool, set: &mut BTreeSet<AssetUid>) {
+fn collect(v: &Value, asset: bool, include_soft: bool, set: &mut BTreeSet<AssetUid>) {
     match v {
         Value::Object(m) => {
             for (k, x) in m {
+                if k == "soft_asset" {
+                    if include_soft {
+                        collect(x, true, include_soft, set);
+                    }
+                    continue;
+                }
                 collect(
                     x,
-                    asset || matches!(k.as_str(), "asset" | "behavior" | "texture" | "font"),
+                    asset
+                        || matches!(
+                            k.as_str(),
+                            "asset"
+                                | "behavior"
+                                | "texture"
+                                | "font"
+                                | "mesh"
+                                | "materials"
+                                | "scene"
+                                | "proxy_mesh"
+                                | "proxy_materials"
+                                | "proxy_scene"
+                                | "clip"
+                                | "ibl"
+                        ),
+                    include_soft,
                     set,
                 )
             }
         }
         Value::Array(a) => {
             for x in a {
-                collect(x, asset, set)
+                collect(x, asset, include_soft, set)
             }
         }
         Value::String(s) if asset => {
@@ -669,5 +852,224 @@ mod tests {
         let mut d = fixture();
         d.entities[2] = serde_json::from_value(node(9, Some(7), 0)).unwrap();
         assert!(d.normalize().is_err());
+    }
+
+    #[test]
+    fn streaming_components_roundtrip_and_dependency_classification() {
+        use crate::fileloader::world_streaming::LodMetric;
+
+        let sub_scene = AssetUid::deterministic("test", "outpost_east");
+        let proxy_mesh = AssetUid::deterministic("test", "outpost_proxy_mesh");
+        let proxy_mat = AssetUid::deterministic("test", "outpost_proxy_mat");
+        let lod0_mesh = AssetUid::deterministic("test", "bldg_lod0");
+        let lod1_mesh = AssetUid::deterministic("test", "bldg_lod1");
+        let lod2_mesh = AssetUid::deterministic("test", "bldg_lod2");
+        let lod2_mat = AssetUid::deterministic("test", "bldg_lod2_mat");
+        let hidden_mesh = AssetUid::deterministic("test", "codex_hidden_mesh");
+        let resident_mesh = AssetUid::deterministic("test", "hero_always_mesh");
+        let on_demand_mesh = AssetUid::deterministic("test", "boss_ondemand_mesh");
+        let soft_tex = AssetUid::deterministic("test", "soft_banner_tex");
+        let beh_uid = AssetUid::deterministic("test", "ctrl_behavior");
+
+        let mut doc = Document::new(
+            "scene",
+            AssetUid::deterministic("test", "world_root"),
+            "WorldRoot".into(),
+        );
+        doc.next_id = 10;
+
+        // 1. SubLevel + HlodProxy + DataLayers entity
+        let mut r1 = Record::new(1);
+        r1.put(DisplayName { value: "OutpostSubLevel".into() });
+        r1.put(Hierarchy { parent: None, order: 0 });
+        r1.put(Pose { translation: [100.0, 0.0, 0.0], rotation: [0.0; 3], scale: [1.0; 3] });
+        r1.put(Visible { value: true });
+        r1.put(SubLevelSpec {
+            scene: sub_scene,
+            bounds_override: Some(([-20.0; 3], [20.0; 3])),
+            max_range: 256.0,
+            data_layers: vec!["base".into()],
+            proxy_mesh: Some(proxy_mesh),
+            proxy_materials: vec![Some(proxy_mat)],
+            proxy_scene: None,
+            proxy_max_range: Some(800.0),
+            partition_buckets: true,
+        });
+        r1.put(HlodProxySpec {
+            group_id: 7,
+            own_bounds: ([100.0, 0.0, 0.0], 30.0),
+            split_threshold: 200.0,
+            max_range: 800.0,
+            next_group_id: None,
+            next_bounds: None,
+            next_threshold: None,
+        });
+        r1.put(DataLayersSpec { layers: vec!["base".into(), "day".into()] });
+
+        // 2. Hidden Auto entity (e.g. codex showcase) -> excluded from startup & initial stream
+        let mut r2 = Record::new(2);
+        r2.put(DisplayName { value: "HiddenCodex".into() });
+        r2.put(Hierarchy { parent: None, order: 1 });
+        r2.put(Pose { translation: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3] });
+        r2.put(Visible { value: false });
+        r2.put(LoadModeSpec { mode: AssetLoadMode::Auto });
+        r2.put(MeshRendererSpec {
+            mesh: hidden_mesh,
+            materials: vec![None],
+            cast_shadow: true,
+            receive_shadow: true,
+            lightmap: None,
+            reflection_plane: None,
+            render_layer_mask: 1,
+        });
+
+        // 3. Hidden AlwaysResident entity -> INCLUDED in startup & initial stream
+        let mut r3 = Record::new(3);
+        r3.put(DisplayName { value: "PrewarmedHero".into() });
+        r3.put(Hierarchy { parent: None, order: 2 });
+        r3.put(Pose { translation: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3] });
+        r3.put(Visible { value: false });
+        r3.put(LoadModeSpec { mode: AssetLoadMode::AlwaysResident });
+        r3.put(MeshRendererSpec {
+            mesh: resident_mesh,
+            materials: vec![None],
+            cast_shadow: true,
+            receive_shadow: true,
+            lightmap: None,
+            reflection_plane: None,
+            render_layer_mask: 1,
+        });
+
+        // 4. Visible OnDemand entity -> excluded from startup & initial stream
+        let mut r4 = Record::new(4);
+        r4.put(DisplayName { value: "OnDemandBoss".into() });
+        r4.put(Hierarchy { parent: None, order: 3 });
+        r4.put(Pose { translation: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3] });
+        r4.put(Visible { value: true });
+        r4.put(LoadModeSpec { mode: AssetLoadMode::OnDemand });
+        r4.put(MeshRendererSpec {
+            mesh: on_demand_mesh,
+            materials: vec![None],
+            cast_shadow: true,
+            receive_shadow: true,
+            lightmap: None,
+            reflection_plane: None,
+            render_layer_mask: 1,
+        });
+
+        // 5. Multi-LOD visible Auto entity + Behavior with soft_asset ref
+        let mut r5 = Record::new(5);
+        r5.put(DisplayName { value: "BuildingLod".into() });
+        r5.put(Hierarchy { parent: None, order: 4 });
+        r5.put(Pose { translation: [10.0, 0.0, 0.0], rotation: [0.0; 3], scale: [1.0; 3] });
+        r5.put(Visible { value: true });
+        r5.put(LodGroupSpec {
+            metric: LodMetric::Distance,
+            max_range: 200.0,
+            hysteresis_ratio: 0.1,
+            preload_margin_ratio: 0.15,
+            levels: vec![
+                LodLevelSpec { mesh: lod0_mesh, materials: vec![None], threshold: 40.0 },
+                LodLevelSpec { mesh: lod1_mesh, materials: vec![None], threshold: 100.0 },
+                LodLevelSpec { mesh: lod2_mesh, materials: vec![Some(lod2_mat)], threshold: 200.0 },
+            ],
+            replaces_group: Some(7),
+            entry_lod: 2,
+        });
+        let mut overrides = BTreeMap::new();
+        overrides.insert("soft_asset".into(), json!(soft_tex.to_canonical()));
+        r5.put(Behaviors {
+            bindings: vec![Binding {
+                key: 1,
+                behavior: beh_uid,
+                enabled: true,
+                overrides,
+            }],
+        });
+
+        doc.entities = vec![r1, r2, r3, r4, r5];
+        doc.normalize().unwrap();
+
+        // Install & capture roundtrip through EcsWorld for all 5 new persistent components.
+        let mut ecs = EcsWorld::new();
+        let e1 = ecs.spawn_empty().id();
+        doc.entities[0].install(&mut ecs, e1).unwrap();
+        assert_eq!(Record::capture(&ecs, e1).unwrap(), doc.entities[0]);
+        let e5 = ecs.spawn_empty().id();
+        doc.entities[4].install(&mut ecs, e5).unwrap();
+        assert_eq!(Record::capture(&ecs, e5).unwrap(), doc.entities[4]);
+
+        // Startup dependencies: beh_uid + resident_mesh ONLY!
+        let startup: BTreeSet<_> = doc.startup_dependencies().into_iter().collect();
+        assert!(startup.contains(&beh_uid));
+        assert!(startup.contains(&resident_mesh));
+        assert!(!startup.contains(&hidden_mesh));
+        assert!(!startup.contains(&on_demand_mesh));
+        assert!(!startup.contains(&lod0_mesh));
+        assert!(!startup.contains(&lod1_mesh));
+        assert!(!startup.contains(&soft_tex));
+
+        // Initial stream dependencies on r5 (visible LodGroup): entry_lod (LOD2) + behavior, NOT LOD0/LOD1/soft_tex.
+        let r5_stream: BTreeSet<_> = doc.entities[4]
+            .initial_stream_dependencies()
+            .into_iter()
+            .map(|(u, _)| u)
+            .collect();
+        assert!(r5_stream.contains(&beh_uid));
+        assert!(r5_stream.contains(&lod2_mesh));
+        assert!(r5_stream.contains(&lod2_mat));
+        assert!(!r5_stream.contains(&lod0_mesh));
+        assert!(!r5_stream.contains(&lod1_mesh));
+        assert!(!r5_stream.contains(&soft_tex));
+
+        // Hidden Auto & Visible OnDemand have ZERO initial stream deps.
+        assert!(doc.entities[1].initial_stream_dependencies().is_empty());
+        assert!(doc.entities[3].initial_stream_dependencies().is_empty());
+
+        // Full package discovery preserves EVERY asset (hidden, OnDemand, all LODs, SubLevel, SoftAssetRef).
+        let all_pkg: BTreeSet<_> = doc.all_package_dependencies().into_iter().collect();
+        for expected in [
+            sub_scene,
+            proxy_mesh,
+            proxy_mat,
+            lod0_mesh,
+            lod1_mesh,
+            lod2_mesh,
+            lod2_mat,
+            hidden_mesh,
+            resident_mesh,
+            on_demand_mesh,
+            soft_tex,
+            beh_uid,
+        ] {
+            assert!(all_pkg.contains(&expected), "missing {expected} from all_package_dependencies");
+        }
+
+        // Validation rejects out-of-range entry_lod and nil SubLevel scene.
+        let mut bad_lod = doc.clone();
+        bad_lod.entities[4].put(LodGroupSpec {
+            metric: LodMetric::Distance,
+            max_range: 200.0,
+            hysteresis_ratio: 0.1,
+            preload_margin_ratio: 0.15,
+            levels: vec![LodLevelSpec { mesh: lod0_mesh, materials: vec![], threshold: 50.0 }],
+            replaces_group: None,
+            entry_lod: 2,
+        });
+        assert!(bad_lod.normalize().is_err());
+
+        let mut bad_sub = doc.clone();
+        bad_sub.entities[0].put(SubLevelSpec {
+            scene: AssetUid::NIL,
+            bounds_override: None,
+            max_range: 100.0,
+            data_layers: vec![],
+            proxy_mesh: None,
+            proxy_materials: vec![],
+            proxy_scene: None,
+            proxy_max_range: None,
+            partition_buckets: true,
+        });
+        assert!(bad_sub.normalize().is_err());
     }
 }

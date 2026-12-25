@@ -81,10 +81,10 @@
 
 **Acceptance:** `falx.sub_level`, `falx.lod_group`, `falx.hlod_proxy`, `falx.data_layers`, and `falx.load_mode` serialize/deserialize cleanly in `falx.ecs` v1 documents; `WorldManifest` (`FLXWLD01`) and `SectionAsset` (`FLXSEC01`) roundtrip with `FLXZ0001` zstd compression and numeric distance bucket configs (`[64, 128, 256, 512, 1024]`m defaults); `Record::startup_dependencies` excludes hidden (`Auto && !Visible`), `OnDemand`, and non-entry LOD heavy assets while preserving full package dependency discovery.
 
-- [ ] **Step 1:** Write failing unit tests in `engine/runtime/fileloader/world_streaming.rs` and `engine/runtime/ecs/document.rs` covering `FLXWLD01`/`FLXSEC01` binary + zstd roundtrip, numeric bucket matching (`64m -> 64`, `200m -> 256`, `800m -> 1024`), new ECS component validation, hidden-entity/`LoadMode` startup dependency exclusion, and legacy `FLXSCN*` compatibility. Run `cargo test --offline --locked -p falx-runtime --lib world_streaming` to confirm RED failure.
-- [ ] **Step 2:** Implement `StreamingBucketConfig`, `WorldPartitionSettings`, `DataLayerDef`, `StreamingBoxDesc`, `GroupDesc`, `WorldManifest`, and `SectionAsset` in `world_streaming.rs`, wire `CookedAsset::WorldManifest` and `CookedAsset::Section` into `cooked.rs`, register the 5 new persistent components in `ecs/fields.rs`, and update `document.rs` dependency classification (`startup_dependencies` vs `all_package_dependencies`).
-- [ ] **Step 3:** Run `cargo test --offline --locked -p falx-runtime --lib` and verify all protocol, component, and legacy compatibility tests pass GREEN.
-- [ ] **Step 4:** Git checkpoint via `git-workflow` for Task 4 files; record commit hash and subject.
+- [x] **Step 1:** Write failing unit tests in `engine/runtime/fileloader/world_streaming.rs` and `engine/runtime/ecs/document.rs` covering `FLXWLD01`/`FLXSEC01` binary + zstd roundtrip, numeric bucket matching (`64m -> 64`, `200m -> 256`, `800m -> 1024`), new ECS component validation, hidden-entity/`LoadMode` startup dependency exclusion, and legacy `FLXSCN*` compatibility. Run `cargo test --offline --locked -p falx-runtime --lib world_streaming` to confirm RED failure.
+- [x] **Step 2:** Implement `StreamingBucketConfig`, `WorldPartitionSettings`, `DataLayerDef`, `StreamingBoxDesc`, `GroupDesc`, `WorldManifest`, and `SectionAsset` in `world_streaming.rs`, wire `CookedAsset::WorldManifest` and `CookedAsset::Section` into `cooked.rs`, register the 5 new persistent components in `ecs/fields.rs`, and update `document.rs` dependency classification (`startup_dependencies` vs `all_package_dependencies`).
+- [x] **Step 3:** Run `cargo test --offline --locked -p falx-runtime --lib` and verify all protocol, component, and legacy compatibility tests pass GREEN.
+- [x] **Step 4:** Git checkpoint via `git-workflow` for Task 4 files; record commit hash and subject.
 
 ---
 
