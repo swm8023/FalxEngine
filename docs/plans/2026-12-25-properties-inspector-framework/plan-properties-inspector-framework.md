@@ -112,11 +112,11 @@
 
 **Acceptance:** Complete shared property widget library (`DragNumberInput` with int steppers & Shift/Alt/Esc scrubbing, UE filled `SliderInput`, colored `VectorInput`, SV/Hue/Alpha/Hex/HDR `ColorInput` popover, `SegmentedControl`, dark searchable `SelectInput`, `BitflagsInput`, `ToggleSwitch`, thumbnail/drag-drop/searchable `AssetRefInput`, searchable `EntityRefInput`, `RichTooltip`, `PropertySheet`, `ComponentCard`) compiles cleanly, registers default widgets once, and `ContentBrowserPanel` responds to `revealAssetUid` locate actions.
 
-- [ ] **Step 1:** Establish baseline by running `npm run editor:typecheck` and checking existing icons/styles.
-- [ ] **Step 2:** Add required UI icons in `engine/editor/ui/src/components/Icon.tsx` and write the high-density dark engine stylesheet `engine/editor/ui/src/styles/properties.css` (imported in `main.tsx`).
-- [ ] **Step 3:** Implement all shared widgets in `engine/editor/ui/src/components/properties/` (`RichTooltip`, `DragNumberInput`, `SliderInput`, `VectorInput`, `ColorInput`, `SelectAndFlags`, `AssetRefInput`, `EntityRefInput`, `PropertySheet`, `ComponentCard`, `registerDefaultWidgets`), plus `revealAssetUid` folder-navigation and scroll-into-view in `ContentBrowserPanel.tsx`.
-- [ ] **Step 4:** Run `npm run editor:typecheck` and `npm run editor:build` and confirm zero TypeScript or Vite bundling errors.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 5; record commit hash and subject.
+- [x] **Step 1:** Establish baseline by running `npm run editor:typecheck` and checking existing icons/styles.
+- [x] **Step 2:** Add required UI icons in `engine/editor/ui/src/components/Icon.tsx` and write the high-density dark engine stylesheet `engine/editor/ui/src/styles/properties.css` (imported in `main.tsx`).
+- [x] **Step 3:** Implement all shared widgets in `engine/editor/ui/src/components/properties/` (`RichTooltip`, `DragNumberInput`, `SliderInput`, `VectorInput`, `ColorInput`, `SelectAndFlags`, `AssetRefInput`, `EntityRefInput`, `PropertySheet`, `ComponentCard`, `registerDefaultWidgets`), plus `revealAssetUid` folder-navigation and scroll-into-view in `ContentBrowserPanel.tsx`.
+- [x] **Step 4:** Run `npm run editor:typecheck` and `npm run editor:build` and confirm zero TypeScript or Vite bundling errors.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 5; record commit hash and subject.
 
 ---
 
