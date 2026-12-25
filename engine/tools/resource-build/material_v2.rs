@@ -460,10 +460,7 @@ pub fn convert_v1_material_data_to_v2(v1: &LegacyMaterialV1Data) -> MaterialAsse
         };
     }
 
-    // StandardLit (or custom surface shader)
-    if v1.double_sided {
-        keywords.insert("DOUBLE_SIDED".into(), VariantValue::Bool(true));
-    }
+    // StandardLit (or custom surface shader): DOUBLE_SIDED derives automatically from cull = none.
     if v1.metallic != 0.0 {
         params.insert("metallic".into(), ParamValue::F32(v1.metallic));
     }
@@ -501,10 +498,10 @@ pub fn convert_v1_material_data_to_v2(v1: &LegacyMaterialV1Data) -> MaterialAsse
     }
     if let Some(occ_tex) = v1.occlusion_texture {
         if v1.metallic_roughness_texture == Some(occ_tex) {
-            keywords.insert("USE_PACKED_ORM".into(), VariantValue::Bool(true));
+            keywords.insert("AO_SOURCE".into(), VariantValue::Int(1));
         } else {
             textures.insert("occlusion_map".into(), Some(occ_tex));
-            keywords.insert("USE_OCCLUSION_MAP".into(), VariantValue::Bool(true));
+            keywords.insert("AO_SOURCE".into(), VariantValue::Int(2));
         }
     }
     if let Some(tex) = v1.emissive_texture {
@@ -526,18 +523,42 @@ pub fn convert_v1_material_data_to_v2(v1: &LegacyMaterialV1Data) -> MaterialAsse
         );
     }
 
-    // ClearCoat
-    if v1.clearcoat > 0.0 {
-        keywords.insert("USE_CLEARCOAT".into(), VariantValue::Bool(true));
+    // Single-select SHADING_MODEL (Anisotropic=4 > Cloth=3 > ClearCoat=2 > SpecularTint=6 > Foliage=5 > DefaultLit=1)
+    let sheen_color = pbr.map_or([0.0; 3], |p| p.sheen_color);
+    let sheen_rough = pbr.map_or(0.5, |p| p.sheen_roughness);
+    let has_aniso = pbr.is_some_and(|p| p.anisotropy > 0.0);
+    let has_cloth = v1.sheen > 0.0 || sheen_color.iter().any(|&c| c > 0.0);
+    let has_coat = v1.clearcoat > 0.0;
+    let has_spec_tint = pbr.is_some_and(|p| {
+        p.iridescence > 0.0
+            || p.retroreflection > 0.0
+            || p.specular_color != [1.0, 1.0, 1.0]
+            || (p.specular - 1.0).abs() > 1e-6
+    });
+    let has_foliage = v1.translucency > 0.0;
+
+    let selected_sm: i32 = if has_aniso {
+        4
+    } else if has_cloth {
+        3
+    } else if has_coat {
+        2
+    } else if has_spec_tint {
+        6
+    } else if has_foliage {
+        5
+    } else {
+        1
+    };
+    if selected_sm != 1 {
+        keywords.insert("SHADING_MODEL".into(), VariantValue::Int(selected_sm));
+    }
+
+    if selected_sm == 2 {
         params.insert("coat_weight".into(), ParamValue::F32(v1.clearcoat));
         params.insert("coat_roughness".into(), ParamValue::F32(v1.coat_roughness));
     }
-
-    // Cloth / Sheen
-    let sheen_color = pbr.map_or([0.0; 3], |p| p.sheen_color);
-    let sheen_rough = pbr.map_or(0.5, |p| p.sheen_roughness);
-    if v1.sheen > 0.0 || sheen_color.iter().any(|&c| c > 0.0) {
-        keywords.insert("USE_CLOTH".into(), VariantValue::Bool(true));
+    if selected_sm == 3 {
         if v1.sheen > 0.0 {
             params.insert("sheen".into(), ParamValue::F32(v1.sheen));
         }
@@ -551,11 +572,11 @@ pub fn convert_v1_material_data_to_v2(v1: &LegacyMaterialV1Data) -> MaterialAsse
                 ParamValue::F32(sheen_rough.clamp(0.05, 1.0)),
             );
         }
+        if v1.translucency > 0.0 {
+            params.insert("translucency".into(), ParamValue::F32(v1.translucency));
+        }
     }
-
-    // Foliage translucency
-    if v1.translucency > 0.0 {
-        keywords.insert("USE_FOLIAGE".into(), VariantValue::Bool(true));
+    if selected_sm == 5 {
         params.insert("translucency".into(), ParamValue::F32(v1.translucency));
     }
 
@@ -631,8 +652,7 @@ pub fn convert_v1_material_data_to_v2(v1: &LegacyMaterialV1Data) -> MaterialAsse
                 ]),
             );
         }
-        if p.anisotropy > 0.0 {
-            keywords.insert("USE_ANISOTROPY".into(), VariantValue::Bool(true));
+        if selected_sm == 4 && p.anisotropy > 0.0 {
             params.insert("anisotropy".into(), ParamValue::F32(p.anisotropy));
             if p.anisotropy_rotation != 0.0 {
                 params.insert(
@@ -641,8 +661,7 @@ pub fn convert_v1_material_data_to_v2(v1: &LegacyMaterialV1Data) -> MaterialAsse
                 );
             }
         }
-        if p.iridescence > 0.0 || p.retroreflection > 0.0 {
-            keywords.insert("USE_IRIDESCENCE".into(), VariantValue::Bool(true));
+        if selected_sm == 6 && (p.iridescence > 0.0 || p.retroreflection > 0.0) {
             params.insert(
                 "iridescence_params".into(),
                 ParamValue::Vec4([
@@ -955,10 +974,13 @@ mod tests {
         assert_eq!(v2.render_state.blend, Some(MaterialBlendMode::Mask));
         assert_eq!(v2.render_state.cull, Some(MaterialCullMode::None));
         assert_eq!(v2.keywords.get("USE_ALPHA_MASK"), Some(&VariantValue::Bool(true)));
-        assert_eq!(v2.keywords.get("USE_PACKED_ORM"), Some(&VariantValue::Bool(true)));
-        assert_eq!(v2.keywords.get("USE_CLEARCOAT"), Some(&VariantValue::Bool(true)));
+        assert_eq!(v2.keywords.get("AO_SOURCE"), Some(&VariantValue::Int(1)));
+        assert_eq!(v2.keywords.get("SHADING_MODEL"), Some(&VariantValue::Int(4)));
         assert_eq!(v2.keywords.get("USE_TRANSMISSION"), Some(&VariantValue::Bool(true)));
         assert_eq!(v2.keywords.get("USE_DETAIL_MAP"), Some(&VariantValue::Bool(true)));
+        assert!(!v2.keywords.contains_key("USE_CLEARCOAT"));
+        assert!(!v2.keywords.contains_key("USE_PACKED_ORM"));
+        assert!(!v2.keywords.contains_key("DOUBLE_SIDED"));
         assert!(!v2.textures.contains_key("occlusion_map"));
 
         // TOML roundtrip & FLXMAT02 resolved binary roundtrip

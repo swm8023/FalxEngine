@@ -786,18 +786,18 @@ fn builtin_shaders_compile_v2_surface_and_system_across_backends() {
         ("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true)),
         ("USE_NORMAL_MAP".into(), VariantValue::Bool(true)),
         ("USE_MR_MAP".into(), VariantValue::Bool(true)),
-        ("USE_OCCLUSION_MAP".into(), VariantValue::Bool(true)),
+        ("AO_SOURCE".into(), VariantValue::Int(2)),
         ("USE_EMISSIVE_MAP".into(), VariantValue::Bool(true)),
         ("USE_DETAIL_MAP".into(), VariantValue::Bool(true)),
         ("USE_ALPHA_MASK".into(), VariantValue::Bool(true)),
     ]);
     let sss_on = BTreeMap::from([
         ("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true)),
-        ("USE_SUBSURFACE".into(), VariantValue::Bool(true)),
+        ("SHADING_MODEL".into(), VariantValue::Int(7)),
     ]);
     let glass_on = BTreeMap::from([
         ("USE_TRANSMISSION".into(), VariantValue::Bool(true)),
-        ("USE_CLEARCOAT".into(), VariantValue::Bool(true)),
+        ("SHADING_MODEL".into(), VariantValue::Int(2)),
     ]);
     let lit_req = ShaderCompileRequestV2 {
         manifest_path: "engine/surface/lit.shader.toml".into(),
@@ -825,6 +825,22 @@ fn builtin_shaders_compile_v2_surface_and_system_across_backends() {
     assert!(lit_web.entry.inferred_pass_keywords.contains_key("planar"));
     assert!(lit_web.ui_schema.params.iter().any(|p| p.name == "base_color"));
     assert!(lit_web.ui_schema.params.iter().any(|p| p.name == "subsurface_color"));
+    let sm_ui = lit_web
+        .ui_schema
+        .keywords
+        .iter()
+        .find(|k| k.name == "SHADING_MODEL")
+        .expect("StandardLit must expose SHADING_MODEL enum keyword");
+    assert!(sm_ui.surface_option);
+    assert_eq!(sm_ui.options.len(), 7);
+    assert!(!lit_web.ui_schema.keywords.iter().any(|k| k.name == "USE_CLEARCOAT"));
+    let gb_sss = lit_web
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "gbuffer" && v.values.get("SHADING_MODEL") == Some(&VariantValue::Int(7)))
+        .expect("missing StandardLit gbuffer Subsurface variant");
+    assert_eq!(gb_sss.capabilities.shading_model, ShadingModelId::Subsurface);
 
     let lit_vk = compile_single_shader_v2(root, &empty, &lit_req, ShaderTarget::Vulkan)
         .expect("StandardLit Vulkan SPIR-V build failed");
