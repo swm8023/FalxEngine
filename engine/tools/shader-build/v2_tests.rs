@@ -1111,3 +1111,149 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
         fwd_empty.bindings
     );
 }
+
+#[test]
+fn frontend_parses_enum_keyword_surface_option_hidden_visible_if_and_reflects_variant_shading_model() {
+    let uid = AssetUid::deterministic("test", "/assets/shaders/enum_surface");
+    let src = r#"
+import falx::surface::{FragmentIn, SurfaceData, default_surface};
+
+@shader(shading_model(default_lit))
+@material_params
+struct MaterialParams {
+    @default(0.5)
+    @visible_if(SHADING_MODEL == ClearCoat)
+    coat_weight: f32,
+};
+
+/// 着色模型 | order: 10 | labels: DefaultLit=标准 PBR, ClearCoat=清漆, Subsurface=次表面
+@keyword
+@surface_option
+@enum_keyword(DefaultLit(1), ClearCoat(2), Subsurface(7))
+override SHADING_MODEL: i32 = 1;
+
+/// AO 来源 | group: 贴图 | order: 5
+@keyword
+@enum_keyword(None, PackedORM, SeparateMap)
+@visible_if(SHADING_MODEL != Subsurface)
+override AO_SOURCE: i32 = 0;
+
+/// 内部隐藏开关
+@keyword
+@hidden
+override DOUBLE_SIDED: bool = false;
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    if (SHADING_MODEL == 2) {
+        s.roughness = mat.coat_weight;
+    } else if (SHADING_MODEL == 7) {
+        s.metallic = 0.0;
+    }
+    if (AO_SOURCE == 1) {
+        s.ao = 0.8;
+    }
+    return s;
+}
+"#;
+
+    let parsed = parse_surface_wesl(uid, "EnumSurface", "assets/shaders/enum_surface.wesl", src)
+        .expect("enum_keyword parse failed");
+    let sm_kw = parsed
+        .ui_schema
+        .keywords
+        .iter()
+        .find(|k| k.name == "SHADING_MODEL")
+        .expect("missing SHADING_MODEL");
+    assert!(sm_kw.surface_option);
+    assert!(!sm_kw.hidden);
+    assert_eq!(
+        sm_kw.allowed_values,
+        vec![VariantValue::Int(1), VariantValue::Int(2), VariantValue::Int(7)]
+    );
+    assert_eq!(sm_kw.options.len(), 3);
+    assert_eq!(sm_kw.options[0].name, "DefaultLit");
+    assert_eq!(sm_kw.options[0].label, "标准 PBR");
+    assert_eq!(sm_kw.options[1].name, "ClearCoat");
+    assert_eq!(sm_kw.options[1].label, "清漆");
+    assert_eq!(sm_kw.options[2].value, VariantValue::Int(7));
+
+    let ao_kw = parsed
+        .ui_schema
+        .keywords
+        .iter()
+        .find(|k| k.name == "AO_SOURCE")
+        .expect("missing AO_SOURCE");
+    assert!(!ao_kw.surface_option);
+    assert_eq!(ao_kw.visible_if.as_deref(), Some("SHADING_MODEL != Subsurface"));
+    assert_eq!(
+        ao_kw.allowed_values,
+        vec![VariantValue::Int(0), VariantValue::Int(1), VariantValue::Int(2)]
+    );
+    assert_eq!(ao_kw.options[1].name, "PackedORM");
+    assert_eq!(ao_kw.options[1].label, "PackedORM");
+
+    let ds_kw = parsed
+        .ui_schema
+        .keywords
+        .iter()
+        .find(|k| k.name == "DOUBLE_SIDED")
+        .expect("missing DOUBLE_SIDED");
+    assert!(ds_kw.hidden);
+
+    // Invalid default not in @enum_keyword must fail with accurate line diagnostic.
+    let bad_default_src = r#"
+@keyword
+@enum_keyword(DefaultLit(1), ClearCoat(2))
+override SHADING_MODEL: i32 = 9;
+@shader(shading_model(default_lit))
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData { return default_surface(in_f); }
+"#;
+    let err = parse_surface_wesl(uid, "BadEnum", "assets/shaders/bad_enum.wesl", bad_default_src)
+        .unwrap_err();
+    assert!(
+        err.message.contains("not listed in its options") && err.line >= 2,
+        "expected invalid default diagnostic, got {err}"
+    );
+
+    // Variant compilation must reflect static per-variant ShadingModelId from SHADING_MODEL.
+    let mut files = stub_engine_modules();
+    files.insert("assets/shaders/enum_surface.wesl".into(), src.as_bytes().to_vec());
+    files.insert(
+        "assets/shaders/enum_surface.shader.toml".into(),
+        b"name = \"EnumSurface\"\nsource = \"enum_surface.wesl\"\n".to_vec(),
+    );
+    let req = ShaderCompileRequestV2 {
+        manifest_path: "assets/shaders/enum_surface.shader.toml".into(),
+        variant_sets: vec![
+            BTreeMap::from([("SHADING_MODEL".into(), VariantValue::Int(1))]),
+            BTreeMap::from([("SHADING_MODEL".into(), VariantValue::Int(2))]),
+            BTreeMap::from([("SHADING_MODEL".into(), VariantValue::Int(7))]),
+        ],
+        platform: None,
+        quality: None,
+    };
+    let built = compile_single_shader_v2(std::path::Path::new("."), &files, &req, ShaderTarget::Web)
+        .expect("EnumSurface build failed");
+    let gb_default = built
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "gbuffer" && v.values.get("SHADING_MODEL") == Some(&VariantValue::Int(1)))
+        .expect("missing gbuffer default variant");
+    let gb_coat = built
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "gbuffer" && v.values.get("SHADING_MODEL") == Some(&VariantValue::Int(2)))
+        .expect("missing gbuffer coat variant");
+    let gb_sss = built
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "gbuffer" && v.values.get("SHADING_MODEL") == Some(&VariantValue::Int(7)))
+        .expect("missing gbuffer sss variant");
+    assert_eq!(gb_default.capabilities.shading_model, ShadingModelId::DefaultLit);
+    assert_eq!(gb_coat.capabilities.shading_model, ShadingModelId::ClearCoat);
+    assert_eq!(gb_sss.capabilities.shading_model, ShadingModelId::Subsurface);
+}

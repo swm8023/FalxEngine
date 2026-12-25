@@ -29,7 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 // v8: typed per-entity scene and UI documents.
 // v9: Rust behavior metadata replaces executable source assets.
 // v10: Shader & Material 2.0 (FLXSHD02 / FLXMAT02) with material inheritance graph resolution.
-pub const COOKER_VERSION: u32 = 10;
+// v11: FLXSHD02 v4 enum keyword reflection, converged StandardLit keywords, and 3-bit Stencil Deferred.
+pub const COOKER_VERSION: u32 = 11;
 pub const CACHE_INDEX_VERSION: u32 = 1;
 pub const FCOOK_ZSTD_LEVEL: i32 = 3;
 

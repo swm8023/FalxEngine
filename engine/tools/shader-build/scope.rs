@@ -6,7 +6,7 @@ use crate::frontend::{ParsedSurfaceShader, ShaderCompileDiagnostic, byte_offset_
 use crate::synthesize::SynthesizedPass;
 use falx_runtime::fileloader::{
     shader::{Binding, BindingKind, BufferField, EntryInput, Stage, VariantValue},
-    shader_v2::{MaterialLayout, ShaderCapabilities, VertexStreamMask},
+    shader_v2::{MaterialLayout, ShaderCapabilities, ShadingModelId, VertexStreamMask},
 };
 use naga::{
     AddressSpace, BuiltIn, Expression as NagaExpr, ImageClass, ImageDimension, ScalarKind,
@@ -1150,6 +1150,7 @@ pub fn reflect_variant_capabilities(
     parsed: &ParsedSurfaceShader,
     vs: &SpecializedStageV2,
     fs: Option<&SpecializedStageV2>,
+    keyword_values: &BTreeMap<String, VariantValue>,
     is_transparent: bool,
     is_skinned: bool,
 ) -> ShaderCapabilities {
@@ -1183,8 +1184,18 @@ pub fn reflect_variant_capabilities(
         }
     }
 
+    let mut shading_model = parsed.shading_model;
+    if shading_model != ShadingModelId::CustomForward
+        && let Some(VariantValue::Int(raw_id)) = keyword_values.get("SHADING_MODEL")
+        && let Ok(id_u8) = u8::try_from(*raw_id)
+        && id_u8 <= 7
+        && let Ok(resolved) = ShadingModelId::from_u8(id_u8)
+    {
+        shading_model = resolved;
+    }
+
     let mut caps = ShaderCapabilities {
-        shading_model: parsed.shading_model,
+        shading_model,
         supports_deferred: false,
         has_wpo,
         has_alpha_clip,

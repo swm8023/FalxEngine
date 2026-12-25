@@ -15,8 +15,8 @@ use falx_runtime::fileloader::{
     shader_v2::{
         ExtraPassDesc, MaterialLayout, MixVecChannel, ParamDeclInput, ParamType, ReflectedSampler,
         ReflectedTexture, SamplerRef, ShaderDomain, ShaderUiSchema, ShadingModelId,
-        StaticSamplerKind, TextureDim, TextureFallback, UiGroupMeta, UiKeywordSchema,
-        UiParamSchema, UiTextureSchema, UiWidgetKind,
+        StaticSamplerKind, TextureDim, TextureFallback, UiGroupMeta, UiKeywordOption,
+        UiKeywordSchema, UiParamSchema, UiTextureSchema, UiWidgetKind,
     },
     uid::AssetUid,
 };
@@ -105,6 +105,7 @@ struct DocMeta {
     tooltip: Option<String>,
     category: Option<String>,
     channel_hints: [Option<String>; 4],
+    option_labels: BTreeMap<String, String>,
 }
 
 fn extract_adjacent_doc_meta(source: &str, decl_byte_start: usize) -> DocMeta {
@@ -146,6 +147,17 @@ fn extract_adjacent_doc_meta(source: &str, decl_byte_start: usize) -> DocMeta {
         } else if let Some(rest) = strip_key_ci(seg, "category:") {
             if !rest.is_empty() {
                 meta.category = Some(rest.to_owned());
+            }
+        } else if let Some(rest) = strip_key_ci(seg, "labels:") {
+            for part in rest.split(',') {
+                let p = part.trim();
+                if let Some((key, label)) = p.split_once('=').or_else(|| p.split_once(':')) {
+                    let key = key.trim();
+                    let label = label.trim();
+                    if !key.is_empty() && !label.is_empty() {
+                        meta.option_labels.insert(key.to_owned(), label.to_owned());
+                    }
+                }
             }
         } else if let Some(rest) = strip_key_ci(seg, "channels:") {
             for part in rest.split(',') {
@@ -955,7 +967,10 @@ pub fn parse_surface_wesl(
                 let mut hidden = false;
                 let mut visible_if: Option<String> = None;
                 let mut lock_child = false;
+                let mut surface_option = false;
                 let mut allowed_override_vals: Vec<VariantValue> = Vec::new();
+                let mut enum_keyword_options: Vec<UiKeywordOption> = Vec::new();
+                let mut enum_keyword_span: Option<usize> = None;
 
                 for (a_start, ca) in custom_attrs(&d.attributes) {
                     match ca.name.as_str() {
@@ -1038,6 +1053,90 @@ pub fn parse_surface_wesl(
                             }
                         }
                         "lock_child" => lock_child = true,
+                        "surface_option" => surface_option = true,
+                        "enum_keyword" => {
+                            let args = ca.arguments.as_ref().ok_or_else(|| {
+                                diag(
+                                    source_path,
+                                    source,
+                                    a_start,
+                                    "@enum_keyword(...) expects at least one option",
+                                )
+                            })?;
+                            if args.is_empty() {
+                                return Err(diag(
+                                    source_path,
+                                    source,
+                                    a_start,
+                                    "@enum_keyword(...) expects at least one option",
+                                ));
+                            }
+                            enum_keyword_span = Some(a_start);
+                            enum_keyword_options.clear();
+                            allowed_override_vals.clear();
+                            let mut next_val: i32 = 0;
+                            for arg in args {
+                                let Some((opt_name, opt_vals)) = parse_named_call_arg(arg.node()) else {
+                                    return Err(diag(
+                                        source_path,
+                                        source,
+                                        arg.span().start,
+                                        "@enum_keyword option must be Ident or Ident(integer)",
+                                    ));
+                                };
+                                let opt_int = if opt_vals.is_empty() {
+                                    let v = next_val;
+                                    next_val += 1;
+                                    v
+                                } else if opt_vals.len() == 1 {
+                                    let v = expr_to_i32(opt_vals[0]).ok_or_else(|| {
+                                        diag(
+                                            source_path,
+                                            source,
+                                            arg.span().start,
+                                            format!("@enum_keyword option '{opt_name}(...)' expects integer value"),
+                                        )
+                                    })?;
+                                    next_val = v.saturating_add(1);
+                                    v
+                                } else {
+                                    return Err(diag(
+                                        source_path,
+                                        source,
+                                        arg.span().start,
+                                        format!("@enum_keyword option '{opt_name}(...)' accepts at most 1 integer argument"),
+                                    ));
+                                };
+                                if enum_keyword_options.iter().any(|o| o.name == opt_name) {
+                                    return Err(diag(
+                                        source_path,
+                                        source,
+                                        arg.span().start,
+                                        format!("duplicate @enum_keyword option name '{opt_name}'"),
+                                    ));
+                                }
+                                let variant_val = VariantValue::Int(opt_int);
+                                if allowed_override_vals.contains(&variant_val) {
+                                    return Err(diag(
+                                        source_path,
+                                        source,
+                                        arg.span().start,
+                                        format!("duplicate @enum_keyword integer value {opt_int}"),
+                                    ));
+                                }
+                                let label = doc
+                                    .option_labels
+                                    .get(&opt_name)
+                                    .cloned()
+                                    .unwrap_or_else(|| opt_name.clone());
+                                allowed_override_vals.push(variant_val.clone());
+                                enum_keyword_options.push(UiKeywordOption {
+                                    value: variant_val,
+                                    name: opt_name,
+                                    label,
+                                });
+                            }
+                        }
                         "allowed" => {
                             for arg in ca.arguments.iter().flatten() {
                                 if let Some(b) = expr_to_bool(arg.node()) {
@@ -1137,6 +1236,27 @@ pub fn parse_surface_wesl(
                                 .unwrap_or(0),
                         )
                     };
+                    if let Some(ek_span) = enum_keyword_span {
+                        if is_bool {
+                            return Err(diag(
+                                source_path,
+                                source,
+                                ek_span,
+                                "@enum_keyword can only decorate integer `override` keywords, not `bool`",
+                            ));
+                        }
+                        if !allowed_override_vals.contains(&default_value) {
+                            return Err(diag(
+                                source_path,
+                                source,
+                                decl_span.start,
+                                format!(
+                                    "default value {:?} for @enum_keyword '{}' is not listed in its options",
+                                    default_value, name
+                                ),
+                            ));
+                        }
+                    }
                     if allowed_override_vals.is_empty() {
                         if is_bool {
                             allowed_override_vals =
@@ -1146,11 +1266,13 @@ pub fn parse_surface_wesl(
                         }
                     }
                     if is_keyword {
-                        if let Some(go) = doc.group_order {
-                            group_orders.insert(group.clone(), go);
-                        } else {
-                            let next_ord = (group_orders.len() as i32) * 10;
-                            group_orders.entry(group.clone()).or_insert(next_ord);
+                        if !surface_option && !hidden {
+                            if let Some(go) = doc.group_order {
+                                group_orders.insert(group.clone(), go);
+                            } else {
+                                let next_ord = (group_orders.len() as i32) * 10;
+                                group_orders.entry(group.clone()).or_insert(next_ord);
+                            }
                         }
                         ui_keywords.push(UiKeywordSchema {
                             name: name.clone(),
@@ -1161,6 +1283,10 @@ pub fn parse_surface_wesl(
                             locked_for_children: lock_child || lock_static_switches,
                             default_value: default_value.clone(),
                             allowed_values: allowed_override_vals.clone(),
+                            options: enum_keyword_options,
+                            hidden,
+                            visible_if,
+                            surface_option,
                         });
                     }
                     keywords.push(KeywordDecl {

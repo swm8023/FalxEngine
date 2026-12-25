@@ -26,11 +26,11 @@
 
 **Acceptance:** `@enum_keyword(...)`, `@surface_option`, `@hidden`, and `@visible_if(...)` on `@keyword` parse cleanly with line/column diagnostics on invalid inputs, round-trip through `FLXSHD02` v4 (`SHADER_LIB_V2_VERSION = 4`), derive per-variant static `ShaderCapabilities.shading_model`, and `material_v2` derives `DOUBLE_SIDED` automatically from `cull == none`.
 
-- [ ] **Step 1:** Write RED unit tests in `engine/runtime/fileloader/shader_v2.rs` and `engine/tools/shader-build/v2_tests.rs` covering `UiKeywordOption`/`UiKeywordSchema` v4 round-trip, `@enum_keyword`/`@surface_option`/`@hidden`/`@visible_if` parsing, invalid enum diagnostics, and static per-variant `ShadingModelId` reflection; run `cargo test --release --locked -p falx-runtime shader_v2` and `cargo test --release --locked -p falx-shader-build` to confirm failure.
-- [ ] **Step 2:** Implement `UiKeywordOption`, `UiKeywordSchema` extensions, `SHADER_LIB_V2_VERSION = 4`, `COOKER_VERSION = 11`, and `cull == MaterialCullMode::None` -> `DOUBLE_SIDED` derivation in `shader_v2.rs` and `material_v2.rs`.
-- [ ] **Step 3:** Implement `@enum_keyword`, `@surface_option`, `@hidden`, `@visible_if` keyword parsing in `frontend.rs` and static `ShaderCapabilities.shading_model` reflection for specialized enum-switched shaders in `scope.rs` and `v2.rs`.
-- [ ] **Step 4:** Run `cargo test --release --locked -p falx-runtime fileloader` and `cargo test --release --locked -p falx-shader-build`; verify all unit tests pass cleanly.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 1 files; record commit hash and subject.
+- [x] **Step 1:** Write RED unit tests in `engine/runtime/fileloader/shader_v2.rs` and `engine/tools/shader-build/v2_tests.rs` covering `UiKeywordOption`/`UiKeywordSchema` v4 round-trip, `@enum_keyword`/`@surface_option`/`@hidden`/`@visible_if` parsing, invalid enum diagnostics, and static per-variant `ShadingModelId` reflection; run `cargo test --release --locked -p falx-runtime shader_v2` and `cargo test --release --locked -p falx-shader-build` to confirm failure.
+- [x] **Step 2:** Implement `UiKeywordOption`, `UiKeywordSchema` extensions, `SHADER_LIB_V2_VERSION = 4`, `COOKER_VERSION = 11`, and `cull == MaterialCullMode::None` -> `DOUBLE_SIDED` derivation in `shader_v2.rs` and `material_v2.rs`.
+- [x] **Step 3:** Implement `@enum_keyword`, `@surface_option`, `@hidden`, `@visible_if` keyword parsing in `frontend.rs` and static `ShaderCapabilities.shading_model` reflection for specialized enum-switched shaders in `scope.rs` and `v2.rs`.
+- [x] **Step 4:** Run `cargo test --release --locked -p falx-runtime fileloader` and `cargo test --release --locked -p falx-shader-build`; verify all unit tests pass cleanly.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 1 files; record commit hash and subject.
 
 ---
 

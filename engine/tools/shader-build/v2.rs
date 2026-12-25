@@ -721,7 +721,7 @@ pub fn compile_single_shader_v2(
             let all_bindings = merge_stage_bindings(&vs.bindings, fs.as_ref().map(|f| f.bindings.as_slice()));
             let is_transparent = pass.default_render_state.blend.is_transparent();
             let caps: ShaderCapabilities =
-                reflect_variant_capabilities(&parsed, &vs, fs.as_ref(), is_transparent, false);
+                reflect_variant_capabilities(&parsed, &vs, fs.as_ref(), &merged, is_transparent, false);
 
             // Dynamic pass role refinement for alpha-masked geometric passes
             let resolved_role = match pass.pass_name.as_str() {
