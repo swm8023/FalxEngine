@@ -4,6 +4,7 @@ import type { HudFrameStats } from "@/panels/profiler/profilerBinary";
 import type {
   CameraData,
   DebugViewMode,
+  EditModeOptions,
   EditorInputEvent,
   EditorStateSnapshot,
   ExportPlatform,
@@ -61,8 +62,20 @@ export interface EngineBridge {
   undo(): void;
   redo(): void;
   switchScene(sceneUid: string): void;
-  editComponentField(id: number, key: string, path: string[], value: unknown, binding?: number): void;
-  changeComponent(id: number, key: string, value: Record<string, unknown> | null): void;
+  editComponentField(
+    id: number,
+    key: string,
+    path: string[],
+    value: unknown,
+    binding?: number,
+    options?: EditModeOptions
+  ): void;
+  changeComponent(
+    id: number,
+    key: string,
+    value: Record<string, unknown> | null,
+    options?: EditModeOptions
+  ): void;
   moveEntity(id: number, parent: number, index: number): void;
 
   // Editor Play Mode (PIE)
@@ -115,7 +128,7 @@ export interface EngineBridge {
 
   getMaterial(uid: string): MaterialTomlV2;
   inspectMaterial(uid: string): MaterialInspectionV2;
-  updateMaterial(uid: string, mat: MaterialTomlV2): void;
+  updateMaterial(uid: string, mat: MaterialTomlV2 | null, options?: EditModeOptions): void;
   cleanGhostTextures(uid: string, activeSlots: string[]): Promise<string[]>;
   fixTextureSrgb(uid: string, expectSrgb: boolean): Promise<void>;
   inspectTexture(uid: string, platform: TexturePlatform, mipLevel: number): Promise<TextureInspection>;

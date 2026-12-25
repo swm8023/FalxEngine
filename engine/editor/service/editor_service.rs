@@ -171,6 +171,8 @@ pub struct Editor {
     undo: VecDeque<UndoDelta>,
     redo: Vec<UndoDelta>,
     saved_hashes: BTreeMap<String, String>,
+    pending_scene_preview: Option<UndoDelta>,
+    pending_material_preview: Option<(AssetUid, String, UndoDelta, Option<String>)>,
 }
 
 impl Editor {
@@ -181,6 +183,17 @@ impl Editor {
             undo: VecDeque::new(),
             redo: Vec::new(),
             saved_hashes: BTreeMap::new(),
+            pending_scene_preview: None,
+            pending_material_preview: None,
+        }
+    }
+
+    fn flush_pending_previews(&mut self) {
+        if let Some(delta) = self.pending_scene_preview.take() {
+            self.push_undo(delta);
+        }
+        if let Some((_, _, delta, _)) = self.pending_material_preview.take() {
+            self.push_undo(delta);
         }
     }
 
@@ -357,6 +370,7 @@ impl Editor {
         target_uid: Option<AssetUid>,
         change: impl FnOnce(&mut DirectoryProject) -> Result<T>,
     ) -> Result<T> {
+        self.flush_pending_previews();
         let prev_bytes = self.project.files.get(&target_path).cloned();
         let prev_hash = self.project.file_hash(&target_path).map(str::to_owned);
         let prev_record = target_uid.and_then(|u| self.project.registry.get(u).cloned());
@@ -401,6 +415,7 @@ impl Editor {
         &mut self,
         change: impl FnOnce(&DirectoryProject, &mut SceneToml) -> Result<T>,
     ) -> Result<T> {
+        self.flush_pending_previews();
         let before = self.project.active_scene_toml()?;
         let mut next = before.clone();
         let result = change(&self.project, &mut next)?;
@@ -427,10 +442,67 @@ impl Editor {
         Ok(result)
     }
 
+    fn transaction_active_scene_with_mode<T>(
+        &mut self,
+        commit: bool,
+        cancel_preview: bool,
+        change: impl FnOnce(&DirectoryProject, &mut SceneToml) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if let Some((_, _, delta, _)) = self.pending_material_preview.take() {
+            self.push_undo(delta);
+        }
+        if cancel_preview {
+            if let Some(delta) = self.pending_scene_preview.take() {
+                let _ = self.apply_delta(delta)?;
+            }
+            return Ok(None);
+        }
+        let before = self.project.active_scene_toml()?;
+        let mut next = before.clone();
+        let result = change(&self.project, &mut next)?;
+        if next != before {
+            renumber(&mut next);
+            next.normalize()?;
+            next.editor_scene()?;
+            let hash = self
+                .project
+                .file_hash(&self.project.active_scene_path()?)
+                .unwrap_or_default()
+                .to_owned();
+            let before_delta = UndoDelta {
+                scene: Some((before.clone(), hash)),
+                manifest: self.project.manifest.clone(),
+                settings: self.project.settings.clone(),
+                active_scene: self.project.active_scene,
+                full_registry: None,
+                single_record: None,
+                file_changes: vec![],
+            };
+            self.project.apply_scene(&before, &next, None)?;
+            if !commit {
+                if self.pending_scene_preview.is_none() {
+                    self.pending_scene_preview = Some(before_delta);
+                }
+            } else if let Some(initial) = self.pending_scene_preview.take() {
+                if initial.scene.as_ref().is_none_or(|(orig, _)| orig != &next) {
+                    self.push_undo(initial);
+                }
+            } else {
+                self.push_undo(before_delta);
+            }
+        } else if commit && let Some(initial) = self.pending_scene_preview.take() {
+            if initial.scene.as_ref().is_none_or(|(orig, _)| orig != &next) {
+                self.push_undo(initial);
+            }
+        }
+        Ok(Some(result))
+    }
+
     pub fn transaction<T>(
         &mut self,
         change: impl FnOnce(&mut DirectoryProject) -> Result<T>,
     ) -> Result<T> {
+        self.flush_pending_previews();
         self.project.flush_scene()?;
         // Snapshot only authoring files (never `.falx/cache/`), and record a minimal diff in UndoDelta.
         let before_hashes = self.project.authoring_hashes();
@@ -489,6 +561,7 @@ impl Editor {
     }
 
     pub fn undo(&mut self) -> Result<()> {
+        self.flush_pending_previews();
         if let Some(delta) = self.undo.back().cloned() {
             let inverse = self.apply_delta(delta)?;
             self.undo.pop_back();
@@ -498,6 +571,7 @@ impl Editor {
     }
 
     pub fn redo(&mut self) -> Result<()> {
+        self.flush_pending_previews();
         if let Some(delta) = self.redo.last().cloned() {
             let inverse = self.apply_delta(delta)?;
             self.redo.pop();
@@ -1068,6 +1142,35 @@ impl Editor {
         uid: AssetUid,
         updated: MaterialTomlV2,
     ) -> Result<(CookedAsset, Vec<(AssetUid, CookedAsset)>)> {
+        self.update_material_cascade_with_mode(uid, Some(updated), true, false)
+    }
+
+    pub fn update_material_cascade_with_mode(
+        &mut self,
+        uid: AssetUid,
+        updated: Option<MaterialTomlV2>,
+        commit: bool,
+        cancel_preview: bool,
+    ) -> Result<(CookedAsset, Vec<(AssetUid, CookedAsset)>)> {
+        if let Some(delta) = self.pending_scene_preview.take() {
+            self.push_undo(delta);
+        }
+        if let Some((prev_uid, _, _, _)) = &self.pending_material_preview
+            && *prev_uid != uid
+            && let Some((_, _, delta, _)) = self.pending_material_preview.take()
+        {
+            self.push_undo(delta);
+        }
+
+        if cancel_preview {
+            if let Some((_, _, delta, _)) = self.pending_material_preview.take() {
+                let _ = self.apply_delta(delta)?;
+            }
+            let restored = asset_ops::read_material_toml(&self.project, uid)?;
+            return asset_ops::update_material_asset_cascade(&mut self.project, uid, restored);
+        }
+
+        let updated = updated.ok_or_else(|| Error("missing material payload".into()))?;
         let path = self
             .project
             .registry
@@ -1075,9 +1178,55 @@ impl Editor {
             .ok_or_else(|| Error("material not found".into()))?
             .source_file
             .clone();
-        self.transaction_single_file(path, Some(uid), |p| {
-            asset_ops::update_material_asset_cascade(p, uid, updated)
-        })
+        let prev_bytes = self.project.files.get(&path).cloned();
+        let prev_hash = self.project.file_hash(&path).map(str::to_owned);
+        let prev_record = self.project.registry.get(uid).cloned();
+        let prev_manifest = self.project.manifest.clone();
+        let prev_settings = self.project.settings.clone();
+        let prev_active_scene = self.project.active_scene;
+
+        let result = match asset_ops::update_material_asset_cascade(&mut self.project, uid, updated) {
+            Ok(v) => v,
+            Err(err) => {
+                match prev_bytes {
+                    Some(b) => self.project.set_file(path, b),
+                    None => {
+                        self.project.remove_file(&path);
+                    }
+                }
+                if let Some(rec) = prev_record {
+                    self.project.registry.records.insert(uid, rec);
+                    let _ = self.project.refresh_registry_file();
+                }
+                return Err(err);
+            }
+        };
+
+        let after_hash = self.project.file_hash(&path).map(str::to_owned);
+        let delta = UndoDelta {
+            scene: None,
+            manifest: prev_manifest,
+            settings: prev_settings,
+            active_scene: prev_active_scene,
+            full_registry: None,
+            single_record: prev_record.map(|rec| (uid, rec)),
+            file_changes: vec![(path.clone(), prev_bytes)],
+        };
+
+        if !commit {
+            if self.pending_material_preview.is_none() && prev_hash != after_hash {
+                self.pending_material_preview = Some((uid, path, delta, prev_hash));
+            }
+        } else if let Some((_, _, initial_delta, initial_hash)) =
+            self.pending_material_preview.take()
+        {
+            if initial_hash != after_hash {
+                self.push_undo(initial_delta);
+            }
+        } else if prev_hash != after_hash || prev_active_scene != self.project.active_scene {
+            self.push_undo(delta);
+        }
+        Ok(result)
     }
 
     pub fn clean_material_ghost_textures(
@@ -1139,12 +1288,27 @@ impl Editor {
 
     /// The same command is used by both hosts. Validation precedes mutation of the live ECS.
     pub fn change_component(&mut self, id: u32, key: &str, value: Option<Value>) -> Result<()> {
+        self.change_component_with_mode(id, key, value, true, false)
+    }
+
+    pub fn change_component_with_mode(
+        &mut self,
+        id: u32,
+        key: &str,
+        value: Option<Value>,
+        commit: bool,
+        cancel_preview: bool,
+    ) -> Result<()> {
+        if cancel_preview {
+            self.transaction_active_scene_with_mode(false, true, |_, _| Ok(()))?;
+            return Ok(());
+        }
         let desc = registry().get(key)?;
         ensure(
             desc.addable,
             "component is required or not applicable to scenes",
         )?;
-        self.transaction_active_scene(|_, scene| {
+        self.transaction_active_scene_with_mode(commit, false, |_, scene| {
             let row = row_mut(scene, id)?;
             if let Some(mut v) = value {
                 ensure(v.is_object(), "expected component object")?;
@@ -1157,7 +1321,8 @@ impl Editor {
                 ensure(row.components.remove(key).is_some(), "component is absent")?;
             }
             Ok(())
-        })
+        })?;
+        Ok(())
     }
 
     pub fn edit_component_field(
@@ -1168,6 +1333,24 @@ impl Editor {
         path: &[String],
         value: Option<Value>,
     ) -> Result<()> {
+        self.edit_component_field_with_mode(id, key, binding, path, value, true, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn edit_component_field_with_mode(
+        &mut self,
+        id: u32,
+        key: &str,
+        binding: Option<u32>,
+        path: &[String],
+        value: Option<Value>,
+        commit: bool,
+        cancel_preview: bool,
+    ) -> Result<()> {
+        if cancel_preview {
+            self.transaction_active_scene_with_mode(false, true, |_, _| Ok(()))?;
+            return Ok(());
+        }
         let desc = registry().get(key)?;
         ensure(
             desc.addable,
@@ -1176,7 +1359,7 @@ impl Editor {
         let (field, parents) = path
             .split_last()
             .ok_or_else(|| Error("missing component field".into()))?;
-        self.transaction_active_scene(|project, scene| {
+        self.transaction_active_scene_with_mode(commit, false, |project, scene| {
             let data = row_mut(scene, id)?
                 .components
                 .get_mut(key)
@@ -1231,8 +1414,20 @@ impl Editor {
             } else {
                 fields.remove(field);
             }
-            (desc.validate)(data)
-        })
+            (desc.validate)(data)?;
+            if key == CameraToml::KEY && field == "is_main" && data["is_main"] == json!(true) {
+                for other in &mut scene.entities {
+                    if other.id != id
+                        && let Some(cam) = other.components.get_mut(CameraToml::KEY)
+                        && cam.get("is_main") == Some(&json!(true))
+                    {
+                        cam["is_main"] = json!(false);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub fn state_json(&self) -> String {
@@ -2436,5 +2631,124 @@ mod tests {
             ok_mat.shader = Some(good_uid);
             editor.update_material_cascade(mat_uid, ok_mat).unwrap();
         }
+    }
+
+    #[test]
+    fn drag_preview_coalesces_into_single_undo_and_cancel_restores_cleanly() {
+        use falx_runtime::fileloader::material_v2::ParamValue;
+
+        let mut editor = Editor::new(DirectoryProject::new("DragUndoTest"));
+        let light_id = editor.add_entity("point_light", None, None).unwrap();
+        editor.acknowledge_save();
+        let initial_undo_len = editor.undo.len();
+
+        // Multiple preview frames must not push to undo stack
+        for v in [4.0, 5.5, 7.2] {
+            editor
+                .edit_component_field_with_mode(
+                    light_id,
+                    "falx.light",
+                    None,
+                    &["intensity".into()],
+                    Some(serde_json::json!(v)),
+                    false,
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(editor.undo.len(), initial_undo_len, "preview must not grow undo stack");
+
+        // Cancel preview restores exact pre-drag value and clean dirty state
+        editor
+            .edit_component_field_with_mode(
+                light_id,
+                "falx.light",
+                None,
+                &["intensity".into()],
+                None,
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(editor.undo.len(), initial_undo_len);
+        assert!(!editor.dirty(), "cancelled drag must not leave project dirty");
+
+        // Drag preview followed by commit produces exactly ONE undo entry
+        editor
+            .edit_component_field_with_mode(
+                light_id,
+                "falx.light",
+                None,
+                &["intensity".into()],
+                Some(serde_json::json!(7.5)),
+                false,
+                false,
+            )
+            .unwrap();
+        editor
+            .edit_component_field_with_mode(
+                light_id,
+                "falx.light",
+                None,
+                &["intensity".into()],
+                Some(serde_json::json!(8.5)),
+                false,
+                false,
+            )
+            .unwrap();
+        editor
+            .edit_component_field_with_mode(
+                light_id,
+                "falx.light",
+                None,
+                &["intensity".into()],
+                Some(serde_json::json!(9.5)),
+                true,
+                false,
+            )
+            .unwrap();
+        assert_eq!(editor.undo.len(), initial_undo_len + 1, "committed drag must push exactly 1 undo");
+        editor.undo().unwrap();
+        let scene = editor.project.active_scene_toml().unwrap();
+        let restored = scene
+            .entities
+            .iter()
+            .find(|e| e.id == light_id)
+            .unwrap()
+            .require::<LightToml>()
+            .unwrap();
+        assert!((restored.intensity - 6.0).abs() < 1e-4, "single undo must restore pre-drag intensity, got {}", restored.intensity);
+
+        // Material 2.0 drag preview + commit coalesces into 1 undo entry and cancel restores cleanly
+        let mat_uid = editor.create_material("materials", "drag_mat").unwrap();
+        editor.acknowledge_save();
+        let mat_undo_base = editor.undo.len();
+        let orig = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
+        let mut p1 = orig.clone();
+        p1.params.insert("roughness".into(), ParamValue::F32(0.2));
+        editor
+            .update_material_cascade_with_mode(mat_uid, Some(p1), false, false)
+            .unwrap();
+        assert_eq!(editor.undo.len(), mat_undo_base);
+        editor
+            .update_material_cascade_with_mode(mat_uid, None, false, true)
+            .unwrap();
+        assert_eq!(editor.undo.len(), mat_undo_base);
+        assert!(!editor.dirty());
+
+        let mut p2 = orig.clone();
+        p2.params.insert("roughness".into(), ParamValue::F32(0.3));
+        editor
+            .update_material_cascade_with_mode(mat_uid, Some(p2), false, false)
+            .unwrap();
+        let mut p3 = orig.clone();
+        p3.params.insert("roughness".into(), ParamValue::F32(0.8));
+        editor
+            .update_material_cascade_with_mode(mat_uid, Some(p3), true, false)
+            .unwrap();
+        assert_eq!(editor.undo.len(), mat_undo_base + 1);
+        editor.undo().unwrap();
+        let after_undo = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
+        assert_eq!(after_undo.params.get("roughness"), orig.params.get("roughness"));
     }
 }

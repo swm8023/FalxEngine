@@ -611,6 +611,8 @@ pub struct UiParamSchema {
     pub hidden: bool,
     pub visible_if: Option<String>,
     pub widget: UiWidgetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_meta: Option<crate::foundation::property_meta::PropertyUiMeta>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

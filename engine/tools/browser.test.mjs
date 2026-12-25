@@ -150,7 +150,7 @@ test("GLB layered material variants render and survive extraction, editing and r
     const snapshot = async (id, material) => {
       if (await choice.inputValue() !== String(id)) await choice.selectOption(String(id));
       await page.waitForFunction(([id, name]) => document.querySelector("#me-variant")?.value === String(id) &&
-        document.querySelector("#me-slot-mat option:checked")?.textContent?.includes(name) &&
+        document.querySelector("#me-slot-mat .asset-ref-name")?.textContent?.includes(name) &&
         document.querySelector("#viewport")?.dataset.assetsSettled === "true", [id, material]);
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       // A progressive frame may have all assets and still omit the material's
@@ -188,10 +188,12 @@ test("GLB layered material variants render and survive extraction, editing and r
     const LIT_SHADER_UID = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568";
     const UNLIT_SHADER_UID = "78fbf650-dd88-59dc-954b-915907bd95ad";
     await el("#mat-shader").waitFor();
-    assert.equal(await el("#mat-shader").inputValue(), LIT_SHADER_UID);
-    const shaderOptions = await el("#mat-shader option").evaluateAll(opts =>
-      opts.map(o => ({ value: o.value, label: (o.textContent || "").toLowerCase() }))
+    assert.equal(await el("#mat-shader").getAttribute("data-value"), LIT_SHADER_UID);
+    await el("#mat-shader").click();
+    const shaderOptions = await el('.prop-popover [role="option"]').evaluateAll(opts =>
+      opts.map(o => ({ value: o.dataset.optionValue || "", label: (o.textContent || "").toLowerCase() }))
     );
+    await page.keyboard.press("Escape");
     assert.ok(shaderOptions.some(o => o.value === LIT_SHADER_UID), "#mat-shader must list StandardLit");
     assert.ok(shaderOptions.some(o => o.value === UNLIT_SHADER_UID), "#mat-shader must list Unlit");
     for (const forbidden of ["shadow", "skybox", "tone-map", "tonemap", "ui_2d", "/shaders/ui"]) {
@@ -210,7 +212,8 @@ test("GLB layered material variants render and survive extraction, editing and r
     await el("#mat2-param-coat_weight").fill("0");
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await el("#mat2-param-coat_weight").fill("0.7");
-    await el("#mat-shader").selectOption(UNLIT_SHADER_UID);
+    await el("#mat-shader").click();
+    await el(`.prop-popover [role="option"][data-option-value="${UNLIT_SHADER_UID}"]`).click();
     const saved = page.waitForResponse(r => r.request().method() === "PUT" && r.url().endsWith("/api/project/files"));
     await el("#save-project").click();
     assert.ok((await saved).ok());
@@ -223,7 +226,7 @@ test("GLB layered material variants render and survive extraction, editing and r
     await el('[data-folder="/assets/extracted"]').click();
     await el('[data-package-path="/assets/extracted/coat"]').dblclick();
     await el("#mat-shader").waitFor();
-    assert.equal(await el("#mat-shader").inputValue(), UNLIT_SHADER_UID);
+    assert.equal(await el("#mat-shader").getAttribute("data-value"), UNLIT_SHADER_UID);
     assert.ok(coated.length > 0);
     assert.deepEqual(errors, []);
   } finally {
@@ -547,6 +550,31 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     await page.locator("#undo").click();
     assert.equal(await px.inputValue(), "2", "a completed scrub is one undo step");
 
+    // Inspector flat component stack, search filter, inline descriptions & inline Material 2.0 slot editing
+    assert.equal(await page.locator('[data-component-key="falx.transform"]').count(), 1);
+    assert.equal(await page.locator('[data-component-key="falx.mesh_renderer"]').count(), 1);
+    assert.equal(await page.locator(".comp-card-title").filter({ hasText: /^组件$/ }).count(), 0);
+    await page.locator("#inspector-search").fill("投射阴影");
+    await page.locator('[data-field="cast_shadow"]').waitFor({ state: "visible" });
+    assert.equal(await page.locator('[data-component-key="falx.transform"]').count(), 0);
+    await page.locator("#inspector-search").fill("");
+    await page.locator('[data-component-key="falx.transform"]').waitFor({ state: "visible" });
+
+    assert.equal(await page.locator(".prop-inline-desc").count(), 0);
+    await page.locator("#inspector-toggle-descriptions").click();
+    assert.ok((await page.locator(".prop-inline-desc").count()) > 0);
+    await page.locator("#inspector-toggle-descriptions").click();
+    assert.equal(await page.locator(".prop-inline-desc").count(), 0);
+
+    await page.locator('#ins-mat0 [role="button"]').click();
+    await page.locator('.prop-popover input[type="search"]').fill("polished_gold");
+    await page.locator(".prop-popover .prop-picker-item").filter({ hasText: "polished_gold" }).first().click();
+    await page.locator(".mat-slot-pill.override").waitFor({ state: "visible" });
+    await page.locator('[data-component-key="falx.mesh_renderer"]').getByRole("button", { name: "调参" }).click();
+    await page.locator("[data-inline-material]").waitFor({ state: "visible" });
+    await page.locator('[aria-label="恢复槽位 0 默认材质"]').click();
+    await page.locator("[data-inline-material]").waitFor({ state: "detached" });
+
     // Backend asset upload import (PNG) + backend thumbnail serving
     const initialTexCount = await page.locator('.asset-card[data-kind="Texture"]').count();
     await page.locator("#asset-import-input").setInputFiles([
@@ -626,8 +654,10 @@ test("single-project editor workbench, .meta default/override, read-only mode, s
     await pavilion.dblclick();
     await page.locator("#model-editor-bar").waitFor({ state: "visible", timeout: 10000 });
     await page.locator("#model-clips .model-clip").first().waitFor();
-    assert.match(await page.locator("#me-slot-mat option:checked").innerText(), /^内嵌 · /);
-    assert.ok((await page.locator("#me-slot-mat option").allTextContents()).includes("引擎默认材质"));
+    assert.match(await page.locator("#me-slot-mat .asset-ref-name").innerText(), /^内嵌 · /);
+    await page.locator('#me-slot-mat [role="button"]').click();
+    assert.ok((await page.locator(".prop-popover .prop-picker-item").allTextContents()).some(t => t.includes("引擎默认材质")));
+    await page.keyboard.press("Escape");
     await page.locator('.asset-card[data-kind="Material"]').first().dblclick();
     await page.locator("#material-editor-bar").waitFor({ state: "visible", timeout: 10000 });
     await page.locator('.tab[data-tab="scene"]').click();
@@ -1308,9 +1338,13 @@ test(
       await el("#mat2-param-translucency").waitFor();
       await el("#mat2-param-tip_color").waitFor();
       assert.equal(await el("#mat2-kw-USE_WIND").isDisabled(), true, "locked static switch must be disabled on grandchild");
-      const v2ShaderOpts = await el("#mat-shader option").evaluateAll(opts =>
-        opts.map(o => ({ value: o.value, label: (o.textContent || "").toLowerCase() }))
+      await el('[data-package-path="/assets/materials/master_wind_foliage"]').dblclick();
+      await el("#mat-shader").waitFor();
+      await el("#mat-shader").click();
+      const v2ShaderOpts = await el('.prop-popover [role="option"]').evaluateAll(opts =>
+        opts.map(o => ({ value: o.dataset.optionValue || "", label: (o.textContent || "").toLowerCase() }))
       );
+      await page.keyboard.press("Escape");
       assert.ok(v2ShaderOpts.length >= 4, `expected built-in + custom surface shaders, got ${JSON.stringify(v2ShaderOpts)}`);
       for (const forbidden of ["shadow", "skybox", "tone-map", "tonemap", "ui_2d", "/shaders/ui"]) {
         assert.ok(

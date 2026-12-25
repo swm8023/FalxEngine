@@ -27,6 +27,7 @@ export interface MeshRendererData {
   materials: Array<string | null>;
   cast_shadow: boolean;
   receive_shadow: boolean;
+  render_layer_mask?: number;
   reflection_plane?: [number, number, number, number];
   lightmap?: {
     texture: string;
@@ -106,11 +107,39 @@ export interface SceneEntity {
 }
 
 export type ComponentValue = Record<string, unknown>;
-export interface FieldHint {
-  field: string;
-  label: string;
+export interface ComponentMeta {
+  label?: string;
+  category?: string;
+  icon?: string;
+  description?: string;
+  order?: number;
+}
+export interface PropertyUiMeta {
+  label?: string | null;
+  group?: string | null;
+  group_order?: number | null;
+  order?: number | null;
+  tooltip?: string | null;
+  widget?: string | null;
   min?: number | null;
   max?: number | null;
+  step?: number | null;
+  speed?: number | null;
+  logarithmic?: boolean;
+  unit?: string | null;
+  color?: boolean;
+  hdr?: boolean;
+  choices?: string[];
+  flags?: string[];
+  read_only?: boolean;
+  hidden?: boolean;
+  visible_if?: string | null;
+  nullable?: boolean;
+  custom_props?: Record<string, unknown> | null;
+}
+export interface FieldHint extends PropertyUiMeta {
+  field: string;
+  label: string;
   color: boolean;
   choices: string[];
 }
@@ -118,6 +147,7 @@ export interface ComponentType {
   key: string;
   version: number;
   addable: boolean;
+  meta?: ComponentMeta;
   fields: [string, string][];
   hints?: FieldHint[];
 }
@@ -125,6 +155,11 @@ export interface BehaviorProperty {
   name: string;
   kind: string;
   default?: unknown;
+  ui?: PropertyUiMeta | null;
+}
+export interface EditModeOptions {
+  commit?: boolean;
+  cancelPreview?: boolean;
 }
 
 export interface SceneData {
@@ -394,6 +429,7 @@ export interface UiParamSchema {
   hidden: boolean;
   visible_if?: string | null;
   widget: UiWidgetKind;
+  ui_meta?: PropertyUiMeta | null;
 }
 
 export interface UiTextureSchema {

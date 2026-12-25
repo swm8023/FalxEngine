@@ -1,181 +1,452 @@
+import React from "react";
+import { Icon, type IconName } from "@/components/Icon";
+import { AssetRefInput } from "@/components/properties/AssetRefInput";
+import { ComponentCard } from "@/components/properties/ComponentCard";
+import { PropertyRow, PropertySheet } from "@/components/properties/PropertySheet";
+import { ToggleSwitch } from "@/components/properties/SelectAndFlags";
 import { confirmRemoval } from "@/core/entityReferences";
-import { Fragment } from "react";
 import { useEditorStore } from "@/core/editorStore";
 import { useConsoleStore } from "@/core/consoleStore";
-import type { ComponentType, ComponentValue, FieldHint, SceneEntity } from "@/core/types";
+import {
+  behaviorToPropertyFields,
+  componentToPropertyFields,
+  filterPropertySections,
+  groupPropertyFields,
+  type PropertyFieldSpec,
+} from "@/core/propertySchema";
+import { customizationRegistry } from "@/core/propertyRegistry";
+import { AddComponentPopover, type AddableComponentOption } from "./inspector/AddComponentPopover";
+import type { ComponentType, ComponentValue, SceneEntity } from "@/core/types";
 
 type Binding = { key: number; behavior: string; enabled: boolean; overrides?: ComponentValue };
 const BEHAVIORS = "falx.behaviors";
-const names: Record<string, string> = {
-  "falx.camera": "Camera", "falx.light": "Light", "falx.environment": "Environment",
-  "falx.mesh_renderer": "MeshRenderer", "falx.animator": "Animator",
-  "falx.ui_document": "UiDocument", "falx.editor_only": "仅编辑器", [BEHAVIORS]: "Rust 行为",
-};
-const specialised = new Set(["falx.camera", "falx.light", "falx.environment", "falx.mesh_renderer", "falx.animator"]);
-const label = (key: string) => names[key] ?? key;
 
-export function ComponentInspector({ entity }: { entity: SceneEntity }) {
-  const { snapshot, bridge, syncFromBridge, openAssetTab } = useEditorStore();
-  const types = (snapshot.componentTypes ?? []).filter(t => t.addable);
+const FALLBACK_LABELS: Record<string, string> = {
+  "falx.camera": "Camera",
+  "falx.light": "Light",
+  "falx.environment": "Environment & IBL",
+  "falx.mesh_renderer": "MeshRenderer",
+  "falx.animator": "Animator",
+  "falx.ui_document": "UiDocument",
+  "falx.editor_only": "仅编辑器",
+  [BEHAVIORS]: "Rust 行为",
+};
+
+const COMPONENT_COLORS: Record<string, string> = {
+  "falx.mesh_renderer": "var(--kind-mesh)",
+  "falx.light": "var(--kind-light)",
+  "falx.camera": "var(--kind-camera)",
+  "falx.environment": "var(--kind-ibl)",
+  "falx.animator": "var(--kind-anim)",
+  "falx.ui_document": "#2dd4bf",
+  "falx.editor_only": "var(--text-secondary)",
+  [BEHAVIORS]: "#facc15",
+};
+
+function iconForComponent(type: ComponentType): IconName {
+  const name = type.meta?.icon as IconName | undefined;
+  if (name) return name;
+  switch (type.key) {
+    case "falx.mesh_renderer": return "cube";
+    case "falx.light": return "light";
+    case "falx.camera": return "camera";
+    case "falx.environment": return "globe";
+    case "falx.animator": return "film";
+    case "falx.ui_document": return "layout";
+    case "falx.editor_only": return "eyeOff";
+    case BEHAVIORS: return "code";
+    default: return "sparkles";
+  }
+}
+
+export function componentLabel(type: ComponentType): string {
+  return type.meta?.label?.trim() || FALLBACK_LABELS[type.key] || type.key;
+}
+
+export interface ComponentInspectorProps {
+  entity: SceneEntity;
+  searchQuery?: string;
+  showDescriptions?: boolean;
+  disabled?: boolean;
+}
+
+export const ComponentInspector: React.FC<ComponentInspectorProps> = ({
+  entity,
+  searchQuery = "",
+  showDescriptions = false,
+  disabled = false,
+}) => {
+  const { snapshot, bridge, syncFromBridge } = useEditorStore();
+  const pushLog = useConsoleStore((s) => s.push);
+  const allTypes = (snapshot.componentTypes ?? [])
+    .filter((t) => t.addable)
+    .sort((a, b) => (a.meta?.order ?? 100) - (b.meta?.order ?? 100) || a.key.localeCompare(b.key));
   const attached = entity.components ?? {};
   const bindings = (attached[BEHAVIORS]?.bindings ?? []) as Binding[];
-  const assets = (kind: string) => snapshot.assets.filter(a => !kind || a.kind === kind);
+  const assets = (kind: string) => snapshot.assets.filter((a) => !kind || a.kind === kind);
+
   const change = (key: string, value: ComponentValue | null) => {
     if (!bridge) return;
     try {
       if (value == null && !confirmRemoval(snapshot.scene?.entities ?? [], entity.id, key)) return;
       bridge.changeComponent(entity.id, key, value);
       syncFromBridge();
-    } catch (err) { useConsoleStore.getState().push(String(err), "error"); }
+    } catch (err) {
+      pushLog(String(err), "error");
+    }
   };
-  const edit = (key: string, path: string[], value: unknown, binding?: number) => {
+
+  const editField = (
+    key: string,
+    path: string[],
+    value: unknown,
+    binding?: number,
+    options?: { commit?: boolean; cancelPreview?: boolean }
+  ) => {
     if (!bridge) return;
     try {
-      bridge.editComponentField(entity.id, key, path, value, binding);
-      syncFromBridge();
-    } catch (err) { useConsoleStore.getState().push(String(err), "error"); }
+      bridge.editComponentField(entity.id, key, path, value, binding, options);
+      if (options?.commit !== false || options?.cancelPreview) syncFromBridge();
+    } catch (err) {
+      pushLog(String(err), "error");
+    }
   };
-  const save = (items: Binding[]) => change(BEHAVIORS, items.length ? { bindings: items } : null);
-  function field(name: string, kind: string, value: unknown, set: (v: unknown) => void, hint?: FieldHint) {
-    if (hint?.choices.length) {
-      return <select aria-label={name} value={String(value)} onChange={ev => set(ev.target.value)}>
-        {hint.choices.map(item => <option key={item} value={item}>{item}</option>)}
-      </select>;
-    }
-    if (hint?.color && Array.isArray(value) && value.length >= 3) {
-      const hex = value.slice(0, 3).map(v => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, "0")).join("");
-      return <input aria-label={name} type="color" value={"#" + hex} onChange={ev =>
-        set([1, 3, 5].map(i => parseInt(ev.target.value.slice(i, i + 2), 16) / 255).concat(value.slice(3)))} />;
-    }
-    const ref = value as { entity?: number; asset?: string } | undefined;
-    if (kind.startsWith("component(") || kind === "entity") {
-      const key = kind === "entity" ? "" : "falx." + kind.slice(10, -1).replace(/[A-Z]/g, (c, i) => (i ? "_" : "") + c.toLowerCase());
-      const rows = snapshot.scene?.entities.filter(e => !key || e.components?.[key]) ?? [];
-      return <select aria-label={name} value={ref?.entity ?? ""} onChange={ev => set(ev.target.value ?
-        { entity: Number(ev.target.value), ...(key ? { component: key } : {}) } : undefined)}>
-        <option value="">请选择{key ? " " + label(key) : "实体"}</option>
-        {ref?.entity && !rows.some(e => e.id === ref.entity) && <option value={ref.entity}>引用失效 #{ref.entity}</option>}
-        {rows.map(e => <option key={e.id} value={e.id}>{e.name} · #{e.id}</option>)}
-      </select>;
-    }
-    if ((kind.startsWith("asset") || kind === "AssetUid")) {
-      const current = String((kind === "asset" ? ref?.asset : value) ?? "");
-      const list = assets(kind.split(":")[1] ?? "");
-      return <select aria-label={name} value={current}
-        onChange={ev => set(kind === "asset" ? { asset: ev.target.value } : ev.target.value)}>
-        <option value="" disabled>选择资产</option>
-        {current && !list.some(a => a.uid === current) && <option value={current}>缺失 {current}</option>}
-        {list.map(a => <option key={a.uid} value={a.uid}>{a.packagePath}</option>)}
-      </select>;
-    }
-    if (kind === "bool") return <input aria-label={name} type="checkbox" checked={!!value} onChange={ev => set(ev.target.checked)} />;
-    if (kind === "vec3" || Array.isArray(value)) {
-      const array = (value as unknown[] | undefined) ?? [0, 0, 0];
-      return <div style={{display:"flex", gap:3}}>{array.map((n, i) =>
-        <Fragment key={i}>{field(name + "[" + i + "]", "float", n, x => set(array.map((prev,j) => i === j ? x : prev)))}</Fragment>)}</div>;
-    }
-    const number = typeof value === "number" || /^(float|int|[ifu]\d+)$/.test(kind);
-    return <input aria-label={name} key={String(value)} style={{minWidth:0,width:"100%"}} type={number ? "number" : "text"}
-      min={hint?.min ?? undefined} max={hint?.max ?? undefined} step={kind === "int" || /^[iu]\d+$/.test(kind) ? 1 : "any"} defaultValue={String(value ?? "")}
-      onKeyDown={ev => { if (ev.key === "Enter") ev.currentTarget.blur(); }}
-      onBlur={ev => {
-        if (!ev.currentTarget.validity.valid) {
-          ev.currentTarget.value = String(value ?? "");
-          return;
-        }
-        const v = ev.currentTarget.value;
-        if (v !== String(value ?? "") && (!number || v !== "")) set(number ? Number(v) : v);
-      }} />;
-  }
-  function defaults(type: ComponentType): ComponentValue | undefined {
-    const [x,y,z] = entity.position;
+
+  const saveBindings = (items: Binding[]) => change(BEHAVIORS, items.length ? { bindings: items } : null);
+
+  function computeDefaults(type: ComponentType): { value?: ComponentValue; missingReason?: string } {
+    const [x, y, z] = entity.position;
     const first = (kind: string) => assets(kind)[0]?.uid;
     switch (type.key) {
-      case "falx.camera": return { eye:[x,y,z], look_at:[x,y,z-1], is_main:!snapshot.scene?.entities.some(e => e.camera?.is_main) };
-      case "falx.light": return { kind:"point" };
-      case "falx.environment": return {};
-      case "falx.mesh_renderer": return first("Mesh") ? { mesh:first("Mesh") } : undefined;
-      case "falx.animator": return first("AnimationClip") ? { clip:first("AnimationClip") } : undefined;
-      case "falx.ui_document": return first("UiLayout") ? { asset:first("UiLayout") } : undefined;
-      case BEHAVIORS: return first("Behavior") ? { bindings:[...bindings, {
-        key:Math.max(0,...bindings.map(b => b.key))+1, behavior:first("Behavior"), enabled:true, overrides:{}
-      }] } : undefined;
+      case "falx.camera":
+        return {
+          value: {
+            eye: [x, y, z],
+            look_at: [x, y, z - 1],
+            is_main: !snapshot.scene?.entities.some((e) => e.camera?.is_main),
+          },
+        };
+      case "falx.light":
+        return { value: { kind: "point" } };
+      case "falx.environment":
+        return { value: {} };
+      case "falx.mesh_renderer": {
+        const uid = first("Mesh");
+        return uid ? { value: { mesh: uid } } : { missingReason: "工程中暂无网格资产" };
+      }
+      case "falx.animator": {
+        const uid = first("AnimationClip");
+        return uid ? { value: { clip: uid } } : { missingReason: "工程中暂无动画片段资产" };
+      }
+      case "falx.ui_document": {
+        const uid = first("UiLayout");
+        return uid ? { value: { asset: uid } } : { missingReason: "工程中暂无 UI 布局资产" };
+      }
+      case BEHAVIORS: {
+        const uid = first("Behavior");
+        if (!uid) return { missingReason: "工程中暂无 Rust 行为脚本" };
+        return {
+          value: {
+            bindings: [
+              ...bindings,
+              {
+                key: Math.max(0, ...bindings.map((b) => b.key)) + 1,
+                behavior: uid,
+                enabled: true,
+                overrides: {},
+              },
+            ],
+          },
+        };
+      }
     }
     const fields: ComponentValue = {};
     for (const [name, kind] of type.fields) {
-      const hint = type.hints?.find(h => h.field === name);
+      const hint = type.hints?.find((h) => h.field === name);
       if (hint?.choices.length) fields[name] = hint.choices[0];
-      else if (hint?.color) fields[name] = kind.endsWith("4]") ? [1,1,1,1] : [1,1,1];
+      else if (hint?.color) fields[name] = kind.endsWith("4]") ? [1, 1, 1, 1] : [1, 1, 1];
       else if (kind.startsWith("asset:") || kind === "AssetUid") {
-        const uid = first(kind === "AssetUid" ? "" : kind.slice(6));
-        if (!uid) return undefined;
+        const assetKind = kind === "AssetUid" ? "" : kind.slice(6);
+        const uid = first(assetKind);
+        if (!uid) return { missingReason: `缺少 ${assetKind || "必需"} 资产` };
         fields[name] = uid;
-      } else fields[name] = kind === "bool" ? false : kind === "String" ? "" : Math.max(hint?.min ?? -Infinity, Math.min(hint?.max ?? Infinity, 0));
+      } else {
+        fields[name] =
+          kind === "bool"
+            ? false
+            : kind === "String"
+            ? ""
+            : Math.max(hint?.min ?? -Infinity, Math.min(hint?.max ?? Infinity, 0));
+      }
     }
-    return fields;
+    return { value: fields };
   }
-  const addable = types.filter(t => (t.key === BEHAVIORS || !attached[t.key]) && defaults(t));
-  return <>
-    {snapshot.scene?.diagnostic && <div role="alert" style={{color:"var(--warning,#faa)"}}>{snapshot.scene.diagnostic}</div>}
-    {types.filter(t => t.key !== BEHAVIORS && attached[t.key]).map(type => {
-      const item = attached[type.key];
-      const ui = type.key === "falx.ui_document" && snapshot.assets.find(a => a.uid === item.asset);
-      return <div key={type.key} className="field-grid">
-        <span className="field-label">{label(type.key)}</span>
-        <div>
-          {ui && <button className="btn" onClick={() => openAssetTab(ui)}>只读预览</button>}
-          <button className="btn" aria-label={"移除 " + label(type.key)} onClick={() => change(type.key,null)}>移除</button>
-        </div>
-        {type.fields.filter(([name]) => !specialised.has(type.key) || name === "mesh").map(([name,kind]) => {
-          const hint = type.hints?.find(h => h.field === name);
-          return <Fragment key={name}><span className="field-label">{hint?.label ?? name}</span>
-            {field(name,kind,item[name],v => edit(type.key,[name],v),hint)}
-          </Fragment>;
-        })}
-      </div>;
-    })}
-    {bindings.map((binding, i) => {
-      const schema = snapshot.behaviors?.[binding.behavior];
-      const overrides = binding.overrides ?? {};
-      const setProperty = (name: string, value: unknown) => edit(BEHAVIORS,["overrides",name],value,binding.key);
-      const move = (step: number) => {
-        const next = [...bindings];
-        next.splice(i,1); next.splice(i+step,0,binding); save(next);
+
+  const addableOptions: AddableComponentOption[] = allTypes
+    .filter((t) => t.key === BEHAVIORS || !attached[t.key])
+    .map((t) => {
+      const def = computeDefaults(t);
+      return {
+        type: t,
+        label: componentLabel(t),
+        category: t.meta?.category || "通用",
+        icon: iconForComponent(t),
+        description: t.meta?.description || "",
+        disabledReason: def.missingReason,
       };
-      return <section key={binding.key} data-binding={binding.key} style={{marginBlock:8}}>
-        <div style={{display:"flex",alignItems:"center",gap:4}}>
-          <label style={{flex:1}}><input type="checkbox" checked={binding.enabled} onChange={ev => edit(BEHAVIORS,["enabled"],ev.target.checked,binding.key)} /> 行为 #{binding.key}</label>
-          <button className="btn" disabled={!i} onClick={() => move(-1)}>上移</button>
-          <button className="btn" disabled={i===bindings.length-1} onClick={() => move(1)}>下移</button>
-          <button className="btn" onClick={() => save(bindings.filter(b => b.key !== binding.key))}>移除</button>
+    });
+
+  const attachedTypes = allTypes.filter((t) => t.key !== BEHAVIORS && Boolean(attached[t.key]));
+  const query = searchQuery.trim();
+
+  return (
+    <>
+      {snapshot.scene?.diagnostic && (
+        <div role="alert" className="prop-diagnostic warn">
+          <span>{snapshot.scene.diagnostic}</span>
         </div>
-        <div className="field-grid behavior-fields">
-          <span className="field-label">Rust</span>
-          {field("行为资产","asset:Behavior",binding.behavior,behavior => edit(BEHAVIORS,["behavior"],behavior,binding.key))}
-          {schema?.properties?.map(p => <Fragment key={p.name}>
-            <div className="property-name">
-              <span className="field-label" title={p.name + " · " + p.kind}>{p.name}</span>
-              {p.name in overrides ? <button className="btn" aria-label={"重置 " + p.name}
-                title={p.default == null ? "清除引用或参数" : "恢复默认值"} onClick={() => setProperty(p.name,undefined)}>↺</button> : p.default == null ? " *" : ""}
-            </div>
-            {field(p.name,p.kind,overrides[p.name] ?? p.default,v => setProperty(p.name,v))}
-          </Fragment>)}
-        </div>
-        {(!schema || schema.error || entity.bindingErrors?.[binding.key]) &&
-          <div role="alert">{schema?.error ?? entity.bindingErrors?.[binding.key] ?? "未加载行为声明"}</div>}
-        {schema?.properties && Object.keys(overrides).filter(k => !schema.properties?.some(p => p.name === k)).map(k =>
-          <button key={k} className="btn" onClick={() => setProperty(k,undefined)}>清除未声明的参数 {k}</button>)}
-      </section>;
-    })}
-    <div className="field-grid">
-      <span className="field-label">添加组件</span>
-      <select aria-label="添加组件" value="" onChange={ev => {
-        const type = addable.find(t => t.key === ev.target.value);
-        if (type) change(type.key, {version:type.version,...defaults(type)});
-      }}>
-        <option value="" disabled>选择组件…</option>
-        {addable.map(t => <option key={t.key} value={t.key}>{label(t.key)}</option>)}
-      </select>
-    </div>
-  </>;
-}
+      )}
+
+      {attachedTypes.map((type) => {
+        const item = attached[type.key] ?? {};
+        const title = componentLabel(type);
+        const customization = customizationRegistry.getCustomization("component", type.key);
+        const fields = componentToPropertyFields(type, item);
+        const sectionsAll = groupPropertyFields(fields);
+        const { matchedComponent, sections } = filterPropertySections(
+          sectionsAll,
+          query,
+          title,
+          type.key
+        );
+        if (query && !matchedComponent && sections.length === 0) return null;
+
+        const customCtx = {
+          source: "component" as const,
+          targetKey: type.key,
+          entityId: entity.id,
+          data: item,
+          fields,
+          searchQuery: query,
+          showDescriptions,
+          disabled,
+        };
+
+        return (
+          <ComponentCard
+            key={type.key}
+            dataComponentKey={type.key}
+            title={title}
+            icon={iconForComponent(type)}
+            accentColor={COMPONENT_COLORS[type.key] ?? "var(--accent-hover)"}
+            badge={customization?.headerBadge?.(customCtx)}
+            description={type.meta?.description}
+            showDescription={showDescriptions}
+            forceExpanded={Boolean(query)}
+            headerActions={
+              <>
+                {customization?.headerActions?.(customCtx)}
+                <button
+                  type="button"
+                  className="btn ghost xs icon-only"
+                  disabled={disabled}
+                  title={`移除 ${title}`}
+                  aria-label={`移除 ${title}`}
+                  onClick={() => change(type.key, null)}
+                >
+                  <Icon name="trash" size="sm" />
+                </button>
+              </>
+            }
+          >
+            {fields.length === 0 ? (
+              <div className="comp-card-desc">
+                {type.meta?.description || "标记型组件，无附加可编辑字段。"}
+              </div>
+            ) : (
+              <PropertySheet
+                source="component"
+                targetKey={type.key}
+                entityId={entity.id}
+                componentLabel={title}
+                fields={fields}
+                values={item}
+                searchQuery={query}
+                showDescriptions={showDescriptions}
+                disabled={disabled}
+                customization={customization}
+                onPreview={(field: PropertyFieldSpec, next: unknown) =>
+                  editField(type.key, field.path, next, undefined, { commit: false })
+                }
+                onCommit={(field: PropertyFieldSpec, next: unknown) =>
+                  editField(type.key, field.path, next, undefined, { commit: true })
+                }
+                onCancel={(field: PropertyFieldSpec) =>
+                  editField(type.key, field.path, undefined, undefined, { cancelPreview: true })
+                }
+                onResetField={(field: PropertyFieldSpec) => {
+                  if (field.defaultValue !== undefined) {
+                    editField(type.key, field.path, field.defaultValue);
+                  }
+                }}
+              />
+            )}
+          </ComponentCard>
+        );
+      })}
+
+      {bindings.map((binding, i) => {
+        const schema = snapshot.behaviors?.[binding.behavior];
+        const overrides = binding.overrides ?? {};
+        const behaviorAsset = snapshot.assets.find((a) => a.uid === binding.behavior);
+        const bhvShortName =
+          behaviorAsset?.packagePath.split("/").at(-1) || `行为 #${binding.key}`;
+        const fields = behaviorToPropertyFields(binding.key, schema?.properties ?? [], overrides);
+        const sectionsAll = groupPropertyFields(fields);
+        const { matchedComponent, sections } = filterPropertySections(
+          sectionsAll,
+          query,
+          `${bhvShortName} Rust 行为`,
+          BEHAVIORS
+        );
+        if (query && !matchedComponent && sections.length === 0) return null;
+
+        const setProperty = (
+          name: string,
+          value: unknown,
+          options?: { commit?: boolean; cancelPreview?: boolean }
+        ) => editField(BEHAVIORS, ["overrides", name], value, binding.key, options);
+
+        const move = (step: number) => {
+          const next = [...bindings];
+          next.splice(i, 1);
+          next.splice(i + step, 0, binding);
+          saveBindings(next);
+        };
+
+        const errorMsg = schema?.error ?? entity.bindingErrors?.[binding.key] ?? (!schema ? "未加载行为声明" : "");
+        const undeclaredKeys = schema?.properties
+          ? Object.keys(overrides).filter((k) => !schema.properties?.some((p) => p.name === k))
+          : [];
+
+        return (
+          <div key={binding.key} data-binding={binding.key}>
+            <ComponentCard
+              dataComponentKey={`${BEHAVIORS}:${binding.key}`}
+              title={bhvShortName}
+              icon="code"
+              accentColor={COMPONENT_COLORS[BEHAVIORS]}
+              badge={`#${binding.key}`}
+              showDescription={showDescriptions}
+              forceExpanded={Boolean(query)}
+              headerPrefix={
+                <ToggleSwitch
+                  label={`启用行为 #${binding.key}`}
+                  checked={binding.enabled}
+                  disabled={disabled}
+                  onChange={(on) => editField(BEHAVIORS, ["enabled"], on, binding.key)}
+                />
+              }
+              headerActions={
+                <>
+                  <button
+                    type="button"
+                    className="btn ghost xs icon-only"
+                    disabled={disabled || i === 0}
+                    title="上移行为"
+                    aria-label="上移"
+                    onClick={() => move(-1)}
+                  >
+                    <Icon name="chevronUp" size="sm" />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost xs icon-only"
+                    disabled={disabled || i === bindings.length - 1}
+                    title="下移行为"
+                    aria-label="下移"
+                    onClick={() => move(1)}
+                  >
+                    <Icon name="chevronDown" size="sm" />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost xs icon-only"
+                    disabled={disabled}
+                    title="移除行为"
+                    aria-label={`移除行为 #${binding.key}`}
+                    onClick={() => saveBindings(bindings.filter((b) => b.key !== binding.key))}
+                  >
+                    <Icon name="trash" size="sm" />
+                  </button>
+                </>
+              }
+            >
+              <PropertyRow
+                label="脚本资产"
+                fieldKey="behavior"
+                typeLabel="asset:Behavior"
+                description="指向 gameplay/**/*.rs 行为脚本，属性通过 // @property 与 // @ui {...} 声明。"
+                showDescription={showDescriptions}
+              >
+                <AssetRefInput
+                  label="行为资产"
+                  value={binding.behavior}
+                  assetKind="Behavior"
+                  disabled={disabled}
+                  onChange={(uid) => uid && editField(BEHAVIORS, ["behavior"], uid, binding.key)}
+                />
+              </PropertyRow>
+
+              {fields.length > 0 && (
+                <PropertySheet
+                  source="behavior"
+                  targetKey={binding.behavior}
+                  entityId={entity.id}
+                  componentLabel={bhvShortName}
+                  fields={fields}
+                  values={Object.fromEntries(fields.map((f) => [f.name, f.value]))}
+                  searchQuery={query}
+                  showDescriptions={showDescriptions}
+                  disabled={disabled}
+                  onPreview={(field, next) => setProperty(field.name, next, { commit: false })}
+                  onCommit={(field, next) => setProperty(field.name, next, { commit: true })}
+                  onCancel={(field) => setProperty(field.name, undefined, { cancelPreview: true })}
+                  onResetField={(field) => setProperty(field.name, undefined)}
+                />
+              )}
+
+              {errorMsg && (
+                <div role="alert" className="prop-diagnostic error">
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              {undeclaredKeys.map((k) => (
+                <div key={k} className="prop-diagnostic warn">
+                  <span>脚本已移除参数：{k}</span>
+                  <button
+                    type="button"
+                    className="btn xs"
+                    onClick={() => setProperty(k, undefined)}
+                  >
+                    清除未声明的参数 {k}
+                  </button>
+                </div>
+              ))}
+            </ComponentCard>
+          </div>
+        );
+      })}
+
+      <AddComponentPopover
+        options={addableOptions}
+        disabled={disabled}
+        onSelect={(type) => {
+          const def = computeDefaults(type);
+          if (def.value) change(type.key, { version: type.version, ...def.value });
+        }}
+      />
+    </>
+  );
+};
