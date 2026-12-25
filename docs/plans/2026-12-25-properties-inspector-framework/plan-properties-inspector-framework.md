@@ -149,10 +149,10 @@
 
 **Acceptance:** `MaterialInspector2` supports both standalone tab and `embedded` inline modes, routes reflected params/textures/keywords through `materialSchemaToPropertyFields` + `PropertySheet` (using unified Slider, Color/HDR Picker, thumbnail/drag-drop `AssetRefInput`, Vector, ChannelMask, RichTooltip, inline descriptions, drag preview + single-step Undo), and preserves all inheritance/override/lock/ghost-texture/sRGB-fix features; `ModelInspectorSection` and `TextureMetaInspectorSection` use the same unified controls and `PropertyRow`.
 
-- [ ] **Step 1:** Refactor `engine/editor/ui/src/panels/MaterialInspector2.tsx` to accept `embedded?: boolean` and `showDescriptions?: boolean`, convert reflected groups via `materialSchemaToPropertyFields`, render via `PropertySheet` with unified drag preview/commit/cancel, and retain `#mat2-param-*`, `#mat2-kw-*`, inheritance breadcrumbs, static switch locking, ghost texture cleanup, and sRGB one-click fix.
-- [ ] **Step 2:** Upgrade `ModelInspectorSection` and `TextureMetaInspectorSection` in `engine/editor/ui/src/panels/InspectorPanel.tsx` to use `AssetRefInput`, `PropertyRow`, `ToggleSwitch`, `SelectInput`, `DragNumberInput`, and `RichTooltip`.
-- [ ] **Step 3:** Run `npm run editor:typecheck`, `npm run editor:build`, and `node --test engine/editor/ui/src/core/materialSchema.test.mjs` and confirm all pass.
-- [ ] **Step 4:** Git checkpoint via `git-workflow` for Task 7; record commit hash and subject.
+- [x] **Step 1:** Refactor `engine/editor/ui/src/panels/MaterialInspector2.tsx` to accept `embedded?: boolean` and `showDescriptions?: boolean`, convert reflected groups via `materialSchemaToPropertyFields`, render via `PropertySheet` with unified drag preview/commit/cancel, and retain `#mat2-param-*`, `#mat2-kw-*`, inheritance breadcrumbs, static switch locking, ghost texture cleanup, and sRGB one-click fix.
+- [x] **Step 2:** Upgrade `ModelInspectorSection` and `TextureMetaInspectorSection` in `engine/editor/ui/src/panels/InspectorPanel.tsx` to use `AssetRefInput`, `PropertyRow`, `ToggleSwitch`, `SelectInput`, `DragNumberInput`, and `RichTooltip`.
+- [x] **Step 3:** Run `npm run editor:typecheck`, `npm run editor:build`, and `node --test engine/editor/ui/src/core/materialSchema.test.mjs` and confirm all pass.
+- [x] **Step 4:** Git checkpoint via `git-workflow` for Task 7; record commit hash and subject.
 
 ---
 
