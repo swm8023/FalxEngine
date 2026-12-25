@@ -91,11 +91,11 @@
 
 **Acceptance:** `fileloader/` stays untouched as loading layer; `DynamicMaterial` lives in `render/material/dynamic.rs` (gameplay API unchanged); `render/` cleanly exposes `shader/`, `material/`, `resource/`, `view/`, and merged `scene_draw/object_storage.rs`; full workspace builds and tests green with zero behavior regressions.
 
-- [ ] **Step 1:** Move `ShaderIndex`, `PipelineCache`, and `ShaderModule` cache from `features/pso.rs` into `render/shader/`.
-- [ ] **Step 2:** Move `MaterialHeap`, `@group(1)` cache, and `DynamicMaterial` into `render/material/`, and split `GpuResourceCache` + BC/ASTC decoder into `render/resource/`.
-- [ ] **Step 3:** Move shared view preparation (`view_pass.rs`, `queue.rs`, `setup.rs`) from `features/forward/` into `render/view/`, and merge `scene_draw/{slab.rs,storage.rs}` into `scene_draw/object_storage.rs`.
-- [ ] **Step 4:** Run `cargo check --workspace --all-targets` and `cargo test --workspace`; confirm zero regressions.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 5 files; record commit hash + subject.
+- [x] **Step 1:** Move `ShaderIndex`, `PipelineCache`, and `ShaderModule` cache from `features/pso.rs` into `render/shader/`.
+- [x] **Step 2:** Move `MaterialHeap`, `@group(1)` cache, and `DynamicMaterial` into `render/material/`, and split `GpuResourceCache` + BC/ASTC decoder into `render/resource/`.
+- [x] **Step 3:** Move shared view preparation (`view_pass.rs`, `queue.rs`, `setup.rs`) from `features/forward/` into `render/view/`, and merge `scene_draw/{slab.rs,storage.rs}` into `scene_draw/object_storage.rs`.
+- [x] **Step 4:** Run `cargo check --workspace --all-targets` and `cargo test --workspace`; confirm zero regressions.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 5 files; record commit hash + subject.
 
 ---
 

@@ -6,7 +6,6 @@ pub mod forward;
 pub mod planar;
 #[path = "post/post.rs"]
 pub mod post;
-pub mod pso;
 #[path = "shadow/shadow.rs"]
 pub mod shadow;
 pub mod skybox;
@@ -14,27 +13,26 @@ pub mod tiles;
 pub mod tonemap;
 pub mod ui;
 
-pub use pso::{ObjectGroupKind, Pipeline, PipelineCache, PipelineKey, ShaderIndex};
-
-use crate::fileloader::{
-    cooked::LightKind,
-    shader::Stage,
-    shader_v2::{CompiledStageRef, CompiledVariant, ShaderLibraryV2, StageBlobPayload},
+pub use crate::render::shader::{
+    ObjectGroupKind, PbrShaders, Pipeline, PipelineCache, PipelineKey, ShaderIndex,
 };
+
+use crate::fileloader::cooked::LightKind;
+use crate::foundation::Result;
 use crate::foundation::math::{Mat4, Vec3};
-use crate::foundation::{Error, Result};
 use crate::render::DebugViewMode;
-use crate::render::cache::GpuResourceCache;
 use crate::render::draw_resources::DrawResources;
 use crate::render::graph::{
     Blackboard, PassContext, RenderGraph, RgDepthProvider, RgFromBlackboard, RgHandle,
     RgParamBinder, RgPassParams, TextureTag,
 };
 use crate::render::pbr::{PbrPass, matrix_bytes};
+use crate::render::resource::GpuResourceCache;
 use crate::render::scene_draw::{
     CompiledRendererList, CullViewId, DrawSubmitter, IndexedDrawSubmitter, RegisteredRendererList,
     RendererListFilter, ViewCull,
 };
+use crate::render::view::{FrameRendererLists, ViewPassResources};
 use crate::rhi::{gfx, gpu};
 use crate::scene::GlobalRenderParams;
 
@@ -193,7 +191,7 @@ impl RgFromBlackboard for SceneColorRead {
 /// Shared mutable execution environment passed into every RenderGraph pass callback.
 pub struct PipelineExecEnv<'a> {
     pub pipelines: &'a mut PipelineCache,
-    pub(crate) frame_lists: &'a mut forward::FrameRendererLists,
+    pub(crate) frame_lists: &'a mut FrameRendererLists,
     pub globals: &'a FrameGlobals,
 }
 
@@ -266,7 +264,7 @@ pub struct ViewPreparedData {
     pub shadow_had_draws: bool,
     pub post: Option<post::ViewPostPlan>,
     pub planar_captures: planar::Captures,
-    pub view_pass_data: Option<forward::ViewPassResources>,
+    pub view_pass_data: Option<ViewPassResources>,
     pub ui: Option<ui::UiPreparedView>,
 }
 
@@ -279,7 +277,7 @@ pub struct ViewBuildContext<'a> {
     pub pipelines: &'a PipelineCache,
     pub cache: &'a mut GpuResourceCache,
     pub(crate) resources: &'a mut DrawResources,
-    pub(crate) frame_lists: &'a mut forward::FrameRendererLists,
+    pub(crate) frame_lists: &'a mut FrameRendererLists,
     pub pass: &'a PbrPass,
     pub size: [u32; 2],
     pub output_format: gfx::Format,
@@ -329,7 +327,7 @@ impl ViewBuildContext<'_> {
 
     /// Returns the primary forward pass's Group 0 `View` uniform and IBL bindings so extensions
     /// rendering standard forward passes can reuse `@group(0)` directly.
-    pub fn primary_forward_pass_data(&self) -> Option<&forward::ViewPassResources> {
+    pub fn primary_forward_pass_data(&self) -> Option<&ViewPassResources> {
         self.prepared.view_pass_data.as_ref()
     }
 }
@@ -354,120 +352,6 @@ pub trait RenderFeature {
         graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()>;
-}
-
-#[derive(Clone, Copy)]
-pub struct PbrShaders<'a> {
-    pub(crate) library: &'a ShaderLibraryV2,
-    native_artifacts: bool,
-}
-
-impl<'a> PbrShaders<'a> {
-    pub fn web(library: &'a ShaderLibraryV2) -> Self {
-        Self {
-            library,
-            native_artifacts: false,
-        }
-    }
-
-    /// # Safety
-    /// The library must contain only native artifacts emitted by Falx's build for the running
-    /// executable. The bytecode must match its reflected bindings, stages and entry points.
-    pub unsafe fn embedded_native(library: &'a ShaderLibraryV2) -> Self {
-        Self {
-            library,
-            native_artifacts: true,
-        }
-    }
-
-    pub(crate) fn stage(
-        self,
-        variant: &'a CompiledVariant,
-        kind: Stage,
-    ) -> Result<StageProgram<'a>> {
-        let stage = variant
-            .stages
-            .iter()
-            .find(|stage| stage.kind == kind)
-            .ok_or_else(|| {
-                Error(format!(
-                    "shader pass '{}' (role '{}') has no {kind:?} stage",
-                    variant.pass, variant.role
-                ))
-            })?;
-        let blob = self
-            .library
-            .blobs
-            .get(stage.blob_index as usize)
-            .ok_or_else(|| Error(format!("missing stage blob index {}", stage.blob_index)))?;
-        let source = match &blob.payload {
-            StageBlobPayload::Wgsl(text) => gpu::ShaderSource::Wgsl(text),
-            StageBlobPayload::Dxil(bytes) if self.native_artifacts => unsafe {
-                gpu::ShaderSource::dxil(bytes)
-            },
-            StageBlobPayload::Spirv(words) if self.native_artifacts => unsafe {
-                gpu::ShaderSource::spirv(words)
-            },
-            _ => {
-                return Err(Error(
-                    "native shader artifact outside embedded shader library".into(),
-                ));
-            }
-        };
-        Ok(StageProgram {
-            blob_hash: blob.hash,
-            source,
-            stage,
-            constants: stage
-                .constants
-                .iter()
-                .map(|(name, value)| (name.as_str(), *value))
-                .collect(),
-        })
-    }
-}
-
-pub(crate) struct StageProgram<'a> {
-    blob_hash: [u8; 32],
-    source: gpu::ShaderSource<'a>,
-    stage: &'a CompiledStageRef,
-    constants: Vec<(&'a str, f64)>,
-}
-
-impl<'a> StageProgram<'a> {
-    pub(crate) fn module_key(&self, workgroup_size: [u32; 3]) -> ([u8; 32], String, [u32; 3]) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = workgroup_size;
-            (self.blob_hash, String::new(), [0; 3])
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            (self.blob_hash, self.stage.entry.clone(), workgroup_size)
-        }
-    }
-
-    pub(crate) fn create_module(
-        &self,
-        device: &dyn gpu::Device,
-        label: &str,
-        workgroup_size: [u32; 3],
-    ) -> Result<gpu::ShaderModule> {
-        device.create_shader_module(&gpu::ShaderModuleDesc {
-            label,
-            source: self.source,
-            entry: &self.stage.entry,
-            workgroup_size,
-        })
-    }
-
-    pub(crate) fn as_gpu<'m>(&'m self, module: &'m gpu::ShaderModule) -> gpu::ShaderStage<'m> {
-        gpu::ShaderStage {
-            module,
-            entry: &self.stage.entry,
-            constants: &self.constants,
-        }
-    }
 }
 
 /// Skybox draw data bound via RenderGraph's cross-frame `FrameBindGroupCache`.
@@ -777,10 +661,10 @@ pub(crate) fn orthographic_rh_zo(
 mod tests {
     use super::*;
     use crate::fileloader::material_v2::MaterialRenderState;
-    use crate::fileloader::shader::{Binding, BindingKind, VariantValue};
+    use crate::fileloader::shader::{Binding, BindingKind, Stage, VariantValue};
     use crate::fileloader::shader_v2::{
-        CompiledStageRef, MaterialLayout, ShaderCapabilities, ShaderEntry, ShadingModelId,
-        StageBlob, compute_variant_key_hash,
+        CompiledStageRef, CompiledVariant, MaterialLayout, ShaderCapabilities, ShaderEntry,
+        ShaderLibraryV2, ShadingModelId, StageBlob, compute_variant_key_hash,
     };
     use crate::fileloader::uid::{AssetUid, builtin_uids};
     use crate::render::scene_draw::PassTag;

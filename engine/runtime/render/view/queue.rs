@@ -1,17 +1,25 @@
 //! One scene walk per view for Shader 2.0 variants, shadow casters, lens apertures, and PassTag prewarming.
 //! Prewarm and RendererList preparation consume the same view-local decisions.
-use super::*;
+
+use super::PreparedMesh;
 use crate::fileloader::{
+    cooked::AlphaMode,
     material_v2::MaterialRenderState,
     shader::VariantValue,
     shader_v2::ShaderCapabilities,
+    uid::{AssetUid, builtin_uids},
 };
+use crate::foundation::Result;
+use crate::foundation::math::Vec3;
 use crate::render::features::{
-    DEPTH, OFFSCREEN, PbrShaders, SCENE_COLOR, ShaderIndex, primary_scene_color_format,
+    DEPTH, OFFSCREEN, SCENE_COLOR, planar, post, primary_scene_color_format, shadow, tiles,
     tiles::LightingPath,
 };
+use crate::render::resource::GpuResourceCache;
 use crate::render::scene_draw::PassTag;
+use crate::render::shader::{PbrShaders, PipelineKey, ShaderIndex};
 use crate::render::{DebugViewMode, Frame, TargetKind};
+use crate::rhi::{gfx, gpu};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 

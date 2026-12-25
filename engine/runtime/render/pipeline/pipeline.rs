@@ -12,20 +12,22 @@ pub use preview::PreviewPipeline;
 use crate::render::features::SCENE_COLOR;
 use crate::foundation::{Error, Result, TargetId};
 use crate::render::DebugViewMode;
-use crate::render::cache::GpuResourceCache;
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
-    DEPTH, FrameGlobals, OFFSCREEN, PbrShaders, PipelineCache, PipelineExecEnv,
-    SHADOW_DEPTH, SceneTextures, ShaderIndex, ViewBuildContext, ViewPreparedData, collect_lights,
-    forward, pack_user_globals, post, primary_scene_color_format, shadow,
+    DEPTH, FrameGlobals, OFFSCREEN, PipelineExecEnv, SHADOW_DEPTH, SceneTextures,
+    ViewBuildContext, ViewPreparedData, collect_lights, pack_user_globals, post,
+    primary_scene_color_format, shadow,
     tiles::{LightingPath, TileProgram},
     ui,
 };
 use crate::render::graph::{RenderGraphCache, ResourceStateFlags, RgCaptureMode, RgTextureDesc};
+use crate::render::resource::GpuResourceCache;
 use crate::render::scene_draw::{
     DEFAULT_OBJECT_RETIRE_IDLE_FRAMES, ObjectStorageBindGroupCache, ParallelRunner,
     PersistentObjectStorage,
 };
+use crate::render::shader::{PbrShaders, PipelineCache, ShaderIndex};
+use crate::render::view::{FrameQueue, FrameRendererLists};
 use crate::render::{Frame, RenderTarget, TargetKind};
 use crate::rhi::{gfx, gpu};
 use std::collections::{HashMap, HashSet};
@@ -357,7 +359,7 @@ impl PbrRenderer {
             PipelineKind::Preview => &PreviewPipeline::RECIPE,
         };
         let enable_planar = recipe.has_feature("PlanarFeature");
-        let mut frame_lists = forward::FrameRendererLists::new();
+        let mut frame_lists = FrameRendererLists::new();
         let mut atlases = HashMap::new();
         let mut pending_post_states = HashMap::new();
 
@@ -685,7 +687,7 @@ impl PbrRenderer {
         self.cache.ensure_device(device)?;
         let format = device.surface().format()?;
         let mut keys = HashSet::new();
-        forward::FrameQueue::collect(
+        FrameQueue::collect(
             device,
             shaders,
             index,
@@ -709,9 +711,9 @@ impl PbrRenderer {
         shaders: PbrShaders<'_>,
         frame: &Frame,
         present_format: Option<gfx::Format>,
-    ) -> Result<Option<forward::FrameQueue>> {
+    ) -> Result<Option<FrameQueue>> {
         let mut keys = HashSet::new();
-        let features = forward::FrameQueue::collect(
+        let features = FrameQueue::collect(
             device,
             shaders,
             &self.shader_index,
