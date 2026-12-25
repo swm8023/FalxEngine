@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 pub const SHADER_LIB_V2_MAGIC: &[u8; 8] = b"FLXSHD02";
-pub const SHADER_LIB_V2_VERSION: u32 = 3;
+pub const SHADER_LIB_V2_VERSION: u32 = 4;
 pub const MAX_SHADER_NAME: usize = 512;
 pub const MAX_TEXT_FIELD: usize = 4096;
 
@@ -629,6 +629,13 @@ pub struct UiTextureSchema {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiKeywordOption {
+    pub value: VariantValue,
+    pub name: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiKeywordSchema {
     pub name: String,
     pub display_name: String,
@@ -638,6 +645,14 @@ pub struct UiKeywordSchema {
     pub locked_for_children: bool,
     pub default_value: VariantValue,
     pub allowed_values: Vec<VariantValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<UiKeywordOption>,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_if: Option<String>,
+    #[serde(default)]
+    pub surface_option: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1245,18 +1260,64 @@ mod tests {
         assert_eq!(decoded.shaders[0].category.as_deref(), Some("Character/Skin"));
         assert_eq!(decoded.ui_schema_by_uid(uid).unwrap().display_name, "皮肤材质");
 
-        // Verify legacy FLXSHD02 v2 version header is explicitly rejected.
-        let mut bad_v2 = bytes.clone();
-        bad_v2[8..12].copy_from_slice(&2u32.to_le_bytes());
-        let len = bad_v2.len();
-        let new_hash = blake3_256(&bad_v2[..len - 32]);
-        bad_v2[len - 32..].copy_from_slice(&new_hash);
-        assert!(ShaderLibraryV2::decode(&bad_v2).is_err());
+        // Verify legacy FLXSHD02 v3 version header is explicitly rejected.
+        let mut bad_v3 = bytes.clone();
+        bad_v3[8..12].copy_from_slice(&3u32.to_le_bytes());
+        let len = bad_v3.len();
+        let new_hash = blake3_256(&bad_v3[..len - 32]);
+        bad_v3[len - 32..].copy_from_slice(&new_hash);
+        assert!(ShaderLibraryV2::decode(&bad_v3).is_err());
 
         let mut release_lib = decoded;
         release_lib.strip_ui_schemas();
         let rel_bytes = release_lib.encode().unwrap();
         let rel_decoded = ShaderLibraryV2::decode(&rel_bytes).unwrap();
         assert!(rel_decoded.ui_schemas.is_none());
+    }
+
+    #[test]
+    fn flxshd02_v4_keyword_enum_options_and_ui_flags_roundtrip() {
+        assert_eq!(SHADER_LIB_V2_VERSION, 4);
+        let uid = AssetUid::deterministic("test", "/assets/shaders/enum_kw");
+        let mut lib = ShaderLibraryV2::default();
+        lib.ui_schemas = Some(vec![ShaderUiSchema {
+            shader_uid: uid,
+            display_name: "EnumKw".into(),
+            keywords: vec![UiKeywordSchema {
+                name: "SHADING_MODEL".into(),
+                display_name: "着色模型".into(),
+                group: "Surface".into(),
+                order: 10,
+                tooltip: "单选模型".into(),
+                locked_for_children: false,
+                default_value: VariantValue::Int(1),
+                allowed_values: vec![VariantValue::Int(1), VariantValue::Int(2)],
+                options: vec![
+                    UiKeywordOption {
+                        value: VariantValue::Int(1),
+                        name: "DefaultLit".into(),
+                        label: "标准 PBR".into(),
+                    },
+                    UiKeywordOption {
+                        value: VariantValue::Int(2),
+                        name: "ClearCoat".into(),
+                        label: "清漆".into(),
+                    },
+                ],
+                hidden: false,
+                visible_if: Some("!USE_TRANSMISSION".into()),
+                surface_option: true,
+            }],
+            ..Default::default()
+        }]);
+        let bytes = lib.encode().unwrap();
+        let decoded = ShaderLibraryV2::decode(&bytes).unwrap();
+        let kw = &decoded.ui_schema_by_uid(uid).unwrap().keywords[0];
+        assert!(kw.surface_option);
+        assert!(!kw.hidden);
+        assert_eq!(kw.visible_if.as_deref(), Some("!USE_TRANSMISSION"));
+        assert_eq!(kw.options.len(), 2);
+        assert_eq!(kw.options[1].name, "ClearCoat");
+        assert_eq!(kw.options[1].label, "清漆");
     }
 }

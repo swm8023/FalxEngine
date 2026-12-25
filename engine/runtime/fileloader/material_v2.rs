@@ -531,7 +531,7 @@ impl ResolvedMaterialV2 {
             }
         }
 
-        // Sync standard built-in alpha mask keyword so Shader 2.0 variants match blend mode.
+        // Sync standard built-in alpha mask & double-sided keywords with render_state.
         if render_state.blend.is_alpha_mask() {
             keywords.insert("USE_ALPHA_MASK".into(), VariantValue::Bool(true));
         } else {
@@ -539,6 +539,10 @@ impl ResolvedMaterialV2 {
                 .entry("USE_ALPHA_MASK".into())
                 .or_insert(VariantValue::Bool(false));
         }
+        keywords.insert(
+            "DOUBLE_SIDED".into(),
+            VariantValue::Bool(render_state.cull == MaterialCullMode::None),
+        );
 
         let leaf = chain.last().unwrap().1;
         let effective_compile_key =
@@ -795,7 +799,7 @@ mod tests {
 
         let mut grand = MaterialAssetV2::child(child_uid);
         grand.texture_overrides.insert("albedo_map".into(), Some(tex_b));
-        grand.render_state_overrides.cull = Some(MaterialCullMode::None);
+        grand.render_state_overrides.depth_test = Some(DepthCompareOp::Less);
 
         let mut store = HashMap::new();
         store.insert(master_uid, master);
@@ -819,8 +823,8 @@ mod tests {
         assert_eq!(resolved_grand.params.get("roughness"), Some(&ParamValue::F32(0.8)));
         assert_eq!(resolved_grand.params.get("metallic"), Some(&ParamValue::F32(0.0)));
         assert_eq!(resolved_grand.textures.get("albedo_map"), Some(&Some(tex_b)));
-        assert_eq!(resolved_grand.render_state.cull, MaterialCullMode::None);
-        // Pure param/texture/raster cull overrides keep exact same EffectiveCompileKey!
+        assert_eq!(resolved_grand.render_state.depth_test, DepthCompareOp::Less);
+        // Pure param/texture/raster depth_test overrides keep exact same EffectiveCompileKey!
         assert_eq!(
             resolved_master.effective_compile_key,
             resolved_grand.effective_compile_key
@@ -829,6 +833,47 @@ mod tests {
         let bytes = resolved_grand.encode().unwrap();
         let decoded = ResolvedMaterialV2::decode(&bytes).unwrap();
         assert_eq!(decoded, resolved_grand);
+    }
+
+    #[test]
+    fn cull_none_automatically_derives_double_sided_keyword() {
+        let shader = builtin_uids::lit_shader();
+        let single_uid = AssetUid::deterministic("test", "/assets/mat/single");
+        let double_uid = AssetUid::deterministic("test", "/assets/mat/double");
+
+        let single = MaterialAssetV2::master(shader);
+        let mut double = MaterialAssetV2::master(shader);
+        double.render_state_overrides.cull = Some(MaterialCullMode::None);
+
+        let mut store = HashMap::new();
+        store.insert(single_uid, single);
+        store.insert(double_uid, double);
+
+        let res_single = ResolvedMaterialV2::resolve_chain(
+            single_uid,
+            MaterialRenderState::default(),
+            |id| store.get(&id).ok_or_else(|| Error("missing".into())),
+        )
+        .unwrap();
+        let res_double = ResolvedMaterialV2::resolve_chain(
+            double_uid,
+            MaterialRenderState::default(),
+            |id| store.get(&id).ok_or_else(|| Error("missing".into())),
+        )
+        .unwrap();
+
+        assert_eq!(
+            res_single.keywords.get("DOUBLE_SIDED"),
+            Some(&VariantValue::Bool(false))
+        );
+        assert_eq!(
+            res_double.keywords.get("DOUBLE_SIDED"),
+            Some(&VariantValue::Bool(true))
+        );
+        assert_ne!(
+            res_single.effective_compile_key,
+            res_double.effective_compile_key
+        );
     }
 
     #[test]
