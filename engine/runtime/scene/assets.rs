@@ -560,6 +560,9 @@ impl AssetStore {
     pub fn get_mesh(&self, handle: AssetHandle<MeshAsset>) -> Option<(u64, Arc<MeshAsset>)> {
         self.inner.read().unwrap().meshes.get(handle)
     }
+    pub fn get_mesh_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<MeshAsset>)> {
+        self.inner.read().unwrap().meshes.get_by_uid(uid)
+    }
     pub fn identity(&self) -> usize {
         Arc::as_ptr(&self.inner) as usize
     }

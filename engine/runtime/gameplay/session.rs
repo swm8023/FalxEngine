@@ -5,7 +5,7 @@ use crate::fileloader::cooked::SceneAsset;
 use crate::fileloader::uid::AssetUid;
 use crate::foundation::{Result, WorldId};
 use crate::gameplay::components::GameplayValue;
-use crate::scene::{AssetStore, World};
+use crate::scene::{AssetLifecycleManager, AssetStore, SectionMembership, World};
 use crate::ui::{UiDrawList, UiEvent, mount_ui_layout, unmount_ui_layout};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -67,6 +67,7 @@ pub struct GameplayContext<'a> {
     pub properties: &'a Values,
     pub world: &'a mut World,
     pub assets: &'a AssetStore,
+    pub lifecycle: &'a mut AssetLifecycleManager,
     pub instance: &'a mut GameInstance,
     pub deferred: &'a mut Vec<DeferredGameplayCmd>,
     pub logs: &'a mut Vec<String>,
@@ -183,6 +184,11 @@ pub(super) fn local_entity(w: &World, owner: Option<Entity>, id: u32) -> Option<
             .by_persistent
             .get(&(page.0, id))
             .copied();
+    }
+    if let Some(section) = owner.and_then(|e| w.ecs.get::<SectionMembership>(e))
+        && let Some(e) = w.entity_for_source_id(section.0, id)
+    {
+        return Some(e);
     }
     w.source_id_to_entity.get(&id).copied()
 }
@@ -337,7 +343,12 @@ impl PlaySession {
     }
 
     /// Reconcile mounts before layout and hit testing, preserving unaffected instances.
-    pub(crate) fn reconcile_ui(&mut self, world: &mut World, assets: &AssetStore) {
+    pub(crate) fn reconcile_ui(
+        &mut self,
+        world: &mut World,
+        assets: &AssetStore,
+        lifecycle: &mut AssetLifecycleManager,
+    ) {
         if !self.is_running() {
             return;
         }
@@ -353,7 +364,7 @@ impl PlaySession {
         }
         for e in stale {
             let m = self.mounts.remove(&e).unwrap();
-            self.stop_page(world, assets, m.instance);
+            self.stop_page(world, assets, lifecycle, m.instance);
             unmount_ui_layout(&mut world.ecs, m.instance);
         }
         for &id in &self.order {
@@ -386,11 +397,13 @@ impl PlaySession {
         hook: Hook<'_>,
         world: &mut World,
         assets: &AssetStore,
+        lifecycle: &mut AssetLifecycleManager,
     ) {
         let mut deferred = Vec::new();
         let mut ctx = GameplayContext {
             world,
             assets,
+            lifecycle,
             instance: &mut self.instance,
             deferred: &mut deferred,
             logs: &mut self.logs,
@@ -417,12 +430,18 @@ impl PlaySession {
             self.flush_deferred(world, assets, deferred);
         }
     }
-    fn stop_page(&mut self, w: &mut World, a: &AssetStore, page: AssetUid) {
+    fn stop_page(
+        &mut self,
+        w: &mut World,
+        a: &AssetStore,
+        lifecycle: &mut AssetLifecycleManager,
+        page: AssetUid,
+    ) {
         let old = std::mem::take(&mut self.instances);
         for mut item in old {
             if item.page == Some(page) {
                 if item.started {
-                    self.invoke(&mut item, Hook::Stop, w, a);
+                    self.invoke(&mut item, Hook::Stop, w, a, lifecycle);
                 }
             } else {
                 self.instances.push(item)
@@ -518,6 +537,7 @@ impl PlaySession {
         &mut self,
         w: &mut World,
         a: &AssetStore,
+        lifecycle: &mut AssetLifecycleManager,
         ui_events: &[UiEvent],
         dt: f32,
     ) {
@@ -533,7 +553,7 @@ impl PlaySession {
             } else if desired.iter().any(|(e, b)| item.matches(*e, b)) {
                 old.push(item);
             } else if item.started {
-                self.invoke(&mut item, Hook::Stop, w, a);
+                self.invoke(&mut item, Hook::Stop, w, a, lifecycle);
             }
         }
         // Streaming may span frames. Do not call a behavior before its referenced UI has a layout.
@@ -606,16 +626,21 @@ impl PlaySession {
                 if item.owner.is_some_and(|e| !w.ecs.entities().contains(e)) {
                     continue;
                 }
-                self.invoke(item, hook, w, a);
+                self.invoke(item, hook, w, a, lifecycle);
             }
         }
         active.extend(old);
         self.instances = active;
     }
-    pub(crate) fn stop_host(&mut self, w: &mut World, a: &AssetStore) {
+    pub(crate) fn stop_host(
+        &mut self,
+        w: &mut World,
+        a: &AssetStore,
+        lifecycle: &mut AssetLifecycleManager,
+    ) {
         for mut item in std::mem::take(&mut self.instances) {
             if item.started {
-                self.invoke(&mut item, Hook::Stop, w, a);
+                self.invoke(&mut item, Hook::Stop, w, a, lifecycle);
             }
         }
     }

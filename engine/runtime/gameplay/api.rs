@@ -1,12 +1,18 @@
 //! Convenience methods for common binding lookups. The underlying World and ECS stay public.
 use crate::{
     ecs::{EcsWorldExt, Entity},
-    fileloader::{material_v2::ResolvedMaterialV2, uid::AssetUid},
+    fileloader::{
+        material_v2::ResolvedMaterialV2,
+        uid::{AssetUid, ResourceKind},
+    },
     foundation::Result,
     gameplay::{DeferredGameplayCmd, GameplayContext},
     input::InputState,
     render::material::DynamicMaterial,
-    scene::{AssetHandle, MeshRenderer, Name, RenderCustomData},
+    scene::{
+        AssetGroupProgress, AssetHandle, MeshRenderer, Name, PRIORITY_HIGH, RenderCustomData,
+        StreamingSource, WorldStreamingState,
+    },
     ui::{UiIdIndex, UiProgressBar, UiText, UiVisible},
 };
 
@@ -96,5 +102,79 @@ impl GameplayContext<'_> {
             }
             mr.materials[slot] = Some(material);
         }
+    }
+
+    /// Preloads a named batch of assets via deterministic ref-counted leases.
+    pub fn preload_group(
+        &mut self,
+        name: impl Into<String>,
+        assets: &[(AssetUid, ResourceKind)],
+        required: bool,
+    ) {
+        self.lifecycle
+            .preload_group(name, assets, PRIORITY_HIGH, required);
+    }
+
+    /// Releases a previously preloaded `AssetGroup`, allowing Grace TTL / LRU eviction.
+    pub fn release_group(&mut self, name: &str) {
+        self.lifecycle.release_group(name);
+    }
+
+    /// Queries multi-stage CPU/GPU readiness and failure status for a named `AssetGroup`.
+    pub fn group_progress(&self, name: &str) -> AssetGroupProgress {
+        self.lifecycle.group_progress(name)
+    }
+
+    /// Returns `true` iff every asset in `name` is `GpuReady` with zero required failures.
+    pub fn is_group_gpu_ready(&self, name: &str) -> bool {
+        self.lifecycle.is_group_gpu_ready(name)
+    }
+
+    /// Toggles a world `DataLayer` by name (activating or unloading its boxes/groups).
+    pub fn set_data_layer(&mut self, layer: &str, active: bool) -> bool {
+        self.world
+            .ecs
+            .get_resource_mut::<WorldStreamingState>()
+            .is_some_and(|mut state| state.set_data_layer(layer, active))
+    }
+
+    /// Manually pins a `SubLevel` so all of its boxes load and distant Proxies yield.
+    pub fn pin_sub_level(&mut self, sub_level: AssetUid) {
+        if let Some(mut state) = self.world.ecs.get_resource_mut::<WorldStreamingState>() {
+            state.pin_sub_level(sub_level);
+        }
+    }
+
+    /// Releases a manual pin on a `SubLevel`.
+    pub fn unpin_sub_level(&mut self, sub_level: AssetUid) {
+        if let Some(mut state) = self.world.ecs.get_resource_mut::<WorldStreamingState>() {
+            state.unpin_sub_level(sub_level);
+        }
+    }
+
+    /// Registers or updates an entity as an active world `StreamingSource`.
+    pub fn set_streaming_source(&mut self, entity: Entity, radius_scale: f32) -> Result<()> {
+        self.world.ecs.try_insert_component(
+            entity,
+            StreamingSource {
+                radius_scale: if radius_scale.is_finite() && radius_scale > 0.0 {
+                    radius_scale
+                } else {
+                    1.0
+                },
+                priority: 1,
+                enabled: true,
+            },
+        )
+    }
+
+    /// Immediately reclaims all zero-reference, unpinned CPU assets and queues GPU evictions.
+    pub fn evict_unused_now(&mut self) -> Vec<(AssetUid, ResourceKind)> {
+        let frame = self.lifecycle.current_frame();
+        let evicted = self.lifecycle.evict_unused_now(frame);
+        for &(uid, kind) in &evicted {
+            self.assets.evict_uid(kind, uid);
+        }
+        evicted
     }
 }
