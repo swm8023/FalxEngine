@@ -10,6 +10,7 @@ pub mod utils;
 pub mod ptr;
 pub mod log;
 pub mod math;
+pub mod property_meta;
 
 pub use math::{CameraPose, Transform};
 
