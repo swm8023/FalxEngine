@@ -1,8 +1,9 @@
-// Falx Shader 2.0 Fullscreen Deferred Lighting & GBuffer Debug Visualization Pass.
+// Falx Shader 2.0 Specialized Fullscreen Deferred Lighting & GBuffer Debug Pass.
 //
-// Shares the exact same `falx::shading` BRDF and `falx::lighting` integrator as Forward.
-// Supports all 8 Deferred Shading Models (0..7 including Subsurface) plus 8 diagnostic
-// GBuffer/Material Debug View modes (`debug_mode.x` = 1..8).
+// Specializes per ShadingModel via `DEFERRED_SHADING_MODEL` (`0` = DebugView / generic,
+// `1..=7` = single-model minimal variants dispatched via 3-bit hardware Stencil inside
+// one single RenderPass). `1` (DefaultLit) strips `gb_d` and extended BRDF unpacking
+// completely at compile time.
 
 import falx::scene_common::{View, PlanarReceiver};
 import falx::gbuffer::{
@@ -14,6 +15,8 @@ import falx::gbuffer::{
 };
 import falx::shading::{unit_vector, default_shading_params};
 import falx::lighting::{empty_planar_hit, sample_plane_tex, shade_full_surface};
+
+override DEFERRED_SHADING_MODEL: i32 = 0;
 
 struct DeferredLightingParams {
     inverse_vp: mat4x4<f32>,
@@ -84,28 +87,29 @@ fn lighting_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> 
     }
 
     let c = unpack_gbuffer_c(textureLoad(gb_c, coord, 0));
-    let debug_mode = deferred_params.debug_mode.x;
-    if (debug_mode != 0u) {
-        let ab_dbg = unpack_gbuffer_ab(textureLoad(gb_a, coord, 0), textureLoad(gb_b, coord, 0));
-        switch debug_mode {
-            case 1u: { return vec4<f32>(ab_dbg.base_color, 1.0); }
-            case 2u: { return vec4<f32>(ab_dbg.normal * 0.5 + 0.5, 1.0); }
-            case 3u: { return vec4<f32>(vec3<f32>(ab_dbg.roughness), 1.0); }
-            case 4u: { return vec4<f32>(vec3<f32>(c.metallic), 1.0); }
-            case 5u: { return vec4<f32>(vec3<f32>(ab_dbg.ao), 1.0); }
-            case 6u: { discard; } // Emissive/SceneColor already present in MRT 0
-            case 7u: { return vec4<f32>(shading_model_debug_color(c.shading_model), 1.0); }
-            case 8u: {
-                let mv = textureLoad(reflection_velocity, coord, 0);
-                let vis = vec3<f32>(abs(mv.x) * 24.0, abs(mv.y) * 24.0, select(0.0, 0.15, mv.w > 0.5));
-                return vec4<f32>(vis, 1.0);
+    if (DEFERRED_SHADING_MODEL == 0) {
+        let debug_mode = deferred_params.debug_mode.x;
+        if (debug_mode != 0u) {
+            let ab_dbg = unpack_gbuffer_ab(textureLoad(gb_a, coord, 0), textureLoad(gb_b, coord, 0));
+            switch debug_mode {
+                case 1u: { return vec4<f32>(ab_dbg.base_color, 1.0); }
+                case 2u: { return vec4<f32>(ab_dbg.normal * 0.5 + 0.5, 1.0); }
+                case 3u: { return vec4<f32>(vec3<f32>(ab_dbg.roughness), 1.0); }
+                case 4u: { return vec4<f32>(vec3<f32>(c.metallic), 1.0); }
+                case 5u: { return vec4<f32>(vec3<f32>(ab_dbg.ao), 1.0); }
+                case 6u: { discard; } // Emissive/SceneColor already present in MRT 0
+                case 7u: { return vec4<f32>(shading_model_debug_color(c.shading_model), 1.0); }
+                case 8u: {
+                    let mv = textureLoad(reflection_velocity, coord, 0);
+                    let vis = vec3<f32>(abs(mv.x) * 24.0, abs(mv.y) * 24.0, select(0.0, 0.15, mv.w > 0.5));
+                    return vec4<f32>(vis, 1.0);
+                }
+                default: {}
             }
-            default: {}
         }
-    }
-
-    if (c.shading_model == SHADING_MODEL_UNLIT) {
-        discard;
+        if (c.shading_model == SHADING_MODEL_UNLIT) {
+            discard;
+        }
     }
 
     let capture = view.planar_transform.x < 0.0;
@@ -131,69 +135,105 @@ fn lighting_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> 
     var sp = default_shading_params(ab.base_color, c.metallic, ab.roughness, n, geom_n, base_f0);
     var horizon = ab.ao;
 
-    if (c.shading_model == SHADING_MODEL_DEFAULT_LIT) {
-        // DefaultLit skips GBuffer D entirely (12 B/px read).
+    if (DEFERRED_SHADING_MODEL == 1) {
+        // Specialized DefaultLit: completely skips GBuffer D (binding stripped at compile time).
         horizon = c.ext_param;
-    } else {
+    } else if (DEFERRED_SHADING_MODEL == 2) {
         let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
-        switch c.shading_model {
-            case SHADING_MODEL_CLEAR_COAT: {
-                sp.coat_weight = c.ext_param;
-                sp.coat_roughness = d.r;
-                horizon = d.g;
-                sp.coat_n = select(unit_vector(mix(geom_n, n, 0.67)), oct_unpack_unorm(d.ba), c.selective_flag);
-            }
-            case SHADING_MODEL_CLOTH: {
-                sp.cloth_translucency = c.ext_param;
-                if (c.selective_flag) {
-                    sp.cloth_sheen = d.r;
-                } else {
-                    sp.silk = vec4<f32>(d.rgb * d.rgb, d.a);
+        sp.coat_weight = c.ext_param;
+        sp.coat_roughness = d.r;
+        horizon = d.g;
+        sp.coat_n = select(unit_vector(mix(geom_n, n, 0.67)), oct_unpack_unorm(d.ba), c.selective_flag);
+    } else if (DEFERRED_SHADING_MODEL == 3) {
+        let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
+        sp.cloth_translucency = c.ext_param;
+        if (c.selective_flag) {
+            sp.cloth_sheen = d.r;
+        } else {
+            sp.silk = vec4<f32>(d.rgb * d.rgb, d.a);
+        }
+    } else if (DEFERRED_SHADING_MODEL == 4) {
+        let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
+        sp.anisotropy = c.ext_param;
+        sp.fiber_axis = decode_tangent_angle(n, d.r);
+        sp.retro = d.a;
+    } else if (DEFERRED_SHADING_MODEL == 5) {
+        let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
+        sp.cloth_translucency = c.ext_param;
+        horizon = d.r;
+    } else if (DEFERRED_SHADING_MODEL == 6) {
+        let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
+        sp.f0 = d.rgb * d.rgb;
+        sp.f90 = vec3<f32>(c.specular);
+        sp.retro = c.ext_param;
+    } else if (DEFERRED_SHADING_MODEL == 7) {
+        let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
+        sp.subsurface_weight = c.ext_param;
+        sp.subsurface_color = d.rgb * d.rgb;
+        sp.subsurface_radius = d.a * 2.0;
+    } else {
+        // Generic fallback (DEFERRED_SHADING_MODEL == 0)
+        if (c.shading_model == SHADING_MODEL_DEFAULT_LIT) {
+            horizon = c.ext_param;
+        } else {
+            let d = unpack_gbuffer_d(textureLoad(gb_d, coord, 0));
+            switch c.shading_model {
+                case SHADING_MODEL_CLEAR_COAT: {
+                    sp.coat_weight = c.ext_param;
+                    sp.coat_roughness = d.r;
+                    horizon = d.g;
+                    sp.coat_n = select(unit_vector(mix(geom_n, n, 0.67)), oct_unpack_unorm(d.ba), c.selective_flag);
                 }
-            }
-            case SHADING_MODEL_ANISOTROPIC: {
-                sp.anisotropy = c.ext_param;
-                sp.fiber_axis = decode_tangent_angle(n, d.r);
-                if (c.selective_flag) {
-                    sp.coat_weight = d.g;
-                    sp.coat_roughness = d.b;
-                    sp.coat_n = geom_n;
+                case SHADING_MODEL_CLOTH: {
+                    sp.cloth_translucency = c.ext_param;
+                    if (c.selective_flag) {
+                        sp.cloth_sheen = d.r;
+                    } else {
+                        sp.silk = vec4<f32>(d.rgb * d.rgb, d.a);
+                    }
                 }
-                sp.retro = d.a;
-            }
-            case SHADING_MODEL_FOLIAGE: {
-                sp.cloth_translucency = c.ext_param;
-                horizon = d.r;
-            }
-            case SHADING_MODEL_SPECULAR_TINT: {
-                sp.f0 = d.rgb * d.rgb;
-                sp.f90 = vec3<f32>(c.specular);
-                sp.retro = c.ext_param;
-                if (c.selective_flag) {
-                    sp.coat_weight = d.a;
-                    sp.coat_n = geom_n;
+                case SHADING_MODEL_ANISOTROPIC: {
+                    sp.anisotropy = c.ext_param;
+                    sp.fiber_axis = decode_tangent_angle(n, d.r);
+                    sp.retro = d.a;
                 }
+                case SHADING_MODEL_FOLIAGE: {
+                    sp.cloth_translucency = c.ext_param;
+                    horizon = d.r;
+                }
+                case SHADING_MODEL_SPECULAR_TINT: {
+                    sp.f0 = d.rgb * d.rgb;
+                    sp.f90 = vec3<f32>(c.specular);
+                    sp.retro = c.ext_param;
+                }
+                case SHADING_MODEL_SUBSURFACE: {
+                    sp.subsurface_weight = c.ext_param;
+                    sp.subsurface_color = d.rgb * d.rgb;
+                    sp.subsurface_radius = d.a * 2.0;
+                }
+                default: {}
             }
-            case SHADING_MODEL_SUBSURFACE: {
-                sp.subsurface_weight = c.ext_param;
-                sp.subsurface_color = d.rgb * d.rgb;
-                sp.subsurface_radius = d.a * 2.0;
-            }
-            default: {}
         }
     }
 
-    let glossy = sp.coat_weight > 0.1 && sp.coat_roughness < ab.roughness;
-    let reflected = reflect(-v, select(n, sp.coat_n, glossy));
-    let ray_roughness = select(ab.roughness, sp.coat_roughness, glossy);
+    var reflected = reflect(-v, n);
+    var ray_roughness = ab.roughness;
+    if (DEFERRED_SHADING_MODEL == 2 || DEFERRED_SHADING_MODEL == 0) {
+        let glossy = sp.coat_weight > 0.1 && sp.coat_roughness < ab.roughness;
+        reflected = reflect(-v, select(n, sp.coat_n, glossy));
+        ray_roughness = select(ab.roughness, sp.coat_roughness, glossy);
+    }
 
     var mirror = empty_planar_hit();
     if (!capture && c.mirror_or_field > 0u && c.mirror_or_field <= 4u) {
-        let width = sqrt(mix(
-            ab.roughness * ab.roughness,
-            ray_roughness * ray_roughness,
-            sp.coat_weight / (1.0 + sp.coat_weight),
-        ));
+        var width = ab.roughness;
+        if (DEFERRED_SHADING_MODEL == 2 || DEFERRED_SHADING_MODEL == 0) {
+            width = sqrt(mix(
+                ab.roughness * ab.roughness,
+                ray_roughness * ray_roughness,
+                sp.coat_weight / (1.0 + sp.coat_weight),
+            ));
+        }
         switch (c.mirror_or_field - 1u) {
             case 0u: {
                 let rec = planar_receivers[0];

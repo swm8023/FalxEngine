@@ -68,6 +68,7 @@ struct ResolvedDraw {
     mat_group: Option<(gfx::Bindings, u32)>,
     obj_group: (gfx::Bindings, u32),
     storage_instance: Option<DrawInstance>,
+    stencil_ref: Option<u8>,
 }
 
 /// Coordinates all `RendererList` instances across every view in a RenderGraph frame.
@@ -840,12 +841,18 @@ impl FrameRendererLists {
                     object_index: object_slot,
                     material_index: material_slot,
                 });
+                let stencil_ref = (filter.pass_tag == PassTag::Deferred).then(|| {
+                    view.material_summaries
+                        .get(&r.material_uid)
+                        .map_or(1u8, |s| (s.variants.capabilities.shading_model as u8) & 0x07)
+                });
 
                 out_draws[ref_idx] = Some(ResolvedDraw {
                     pkey,
                     mat_group,
                     obj_group,
                     storage_instance,
+                    stencil_ref,
                 });
             }
 
@@ -890,6 +897,7 @@ impl FrameRendererLists {
                 let mut local_obj_map: HashMap<usize, u16> = HashMap::new();
 
                 let mut items = Vec::with_capacity(matched.refs.len());
+                let mut active_shading_models = 0u8;
                 for (ref_idx, r) in matched.refs.iter().enumerate() {
                     let Some(rd) = resolved_draws.get(ref_idx).and_then(Option::as_ref) else {
                         continue;
@@ -967,12 +975,18 @@ impl FrameRendererLists {
                         instance_slot: ref_idx as u32,
                     };
 
+                    if let Some(sm_id) = rd.stencil_ref
+                        && (1..=7).contains(&sm_id)
+                    {
+                        active_shading_models |= 1u8 << sm_id;
+                    }
                     items.push(DrawItem {
                         sort_key: sort_key.0,
                         pipeline_idx,
                         material_group_idx,
                         object_group_idx,
                         binding_mode,
+                        stencil_ref: rd.stencil_ref,
                         geometry: DrawGeometry::IndexedMesh {
                             vertex_buffer: rec.mesh.vertex_buffer.clone(),
                             prev_vertex_buffer: pipe
@@ -998,6 +1012,7 @@ impl FrameRendererLists {
                     material_groups: out_mat_groups,
                     object_groups: out_obj_groups,
                     draw_instances: None,
+                    active_shading_models,
                     payload: DrawPayload::Indexed(items),
                 })
             },

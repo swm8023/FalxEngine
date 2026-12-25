@@ -4,7 +4,7 @@
 //! **strictly iff** compiler IR reflection proves `!has_wpo && !has_alpha_clip && !has_pdo && !is_transparent`
 //! for its effective variant. Any active WPO, AlphaClip, or PDO runs its own auto-synthesized geometric pass.
 
-use super::pipeline_cache::PipelineKey;
+use super::pipeline_cache::{PipelineKey, StencilMode};
 use crate::fileloader::{
     material_v2::{MaterialRenderState, ResolvedMaterialV2},
     shader::{DepthRoles, VariantValue},
@@ -79,6 +79,7 @@ pub struct ShaderIndex {
     tone_map_srgb: Option<(u16, u16)>,
     ui_linear: Option<(u16, u16)>,
     ui_srgb: Option<(u16, u16)>,
+    tiled_lighting_variants: [Option<(u16, u16)>; 8],
 }
 
 impl ShaderIndex {
@@ -146,6 +147,15 @@ impl ShaderIndex {
                         }
                         _ => {}
                     },
+                    "tiled_lighting" => {
+                        let slot = match v.values.get("DEFERRED_SHADING_MODEL") {
+                            Some(VariantValue::Int(id)) if (0..=7).contains(id) => *id as usize,
+                            _ => 0,
+                        };
+                        if idx.tiled_lighting_variants[slot].is_none() {
+                            idx.tiled_lighting_variants[slot] = Some(pair);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -412,6 +422,7 @@ impl ShaderIndex {
             depth_write: true,
             depth_compare: gfx::DepthCompare::Less,
             reuse_depth: false,
+            stencil: StencilMode::None,
         })
     }
 
@@ -434,6 +445,7 @@ impl ShaderIndex {
             depth_write: true,
             depth_compare: gfx::DepthCompare::LessEqual,
             reuse_depth: false,
+            stencil: StencilMode::None,
         })
     }
 
@@ -449,6 +461,7 @@ impl ShaderIndex {
             depth_write: false,
             depth_compare: gfx::DepthCompare::LessEqual,
             reuse_depth: false,
+            stencil: StencilMode::None,
         })
     }
 
@@ -467,6 +480,7 @@ impl ShaderIndex {
             depth_write: false,
             depth_compare: gfx::DepthCompare::Always,
             reuse_depth: false,
+            stencil: StencilMode::None,
         })
     }
 
@@ -489,6 +503,7 @@ impl ShaderIndex {
             depth_write: false,
             depth_compare: gfx::DepthCompare::Always,
             reuse_depth: false,
+            stencil: StencilMode::None,
         })
     }
 
@@ -510,23 +525,52 @@ impl ShaderIndex {
             depth_write: false,
             depth_compare: gfx::DepthCompare::Always,
             reuse_depth: false,
+            stencil: StencilMode::None,
         })
     }
 
-    /// Resolves fullscreen Deferred Lighting PSO: `Blend::AdditiveRgb` in normal `Lit` mode,
-    /// `Blend::Replace` in GBuffer diagnostic `DebugViewMode`s (1..=8).
+    /// Resolves fullscreen Deferred Lighting PSO:
+    /// - `DebugViewMode::Lit`: specialized variant `shading_model` (`1..=7`) with `Blend::AdditiveRgb`,
+    ///   read-only `DEPTH`, and 3-bit hardware Stencil `Equal` test (`mask = 0x07`).
+    /// - `DebugViewMode != Lit`: generic variant `0` with `Blend::Replace` and no Stencil test.
     pub fn tiled_lighting_key(
         &self,
         format: gfx::Format,
+        shading_model: u8,
         debug_view_mode: DebugViewMode,
     ) -> Result<PipelineKey> {
-        let mut key = self.post_key("tiled_lighting", format, false)?;
-        key.blend = if debug_view_mode == DebugViewMode::Lit {
-            gfx::Blend::AdditiveRgb
+        let is_debug = debug_view_mode != DebugViewMode::Lit;
+        let slot = if is_debug {
+            0
         } else {
-            gfx::Blend::Replace
+            usize::from(shading_model.min(7))
         };
-        Ok(key)
+        let (shader_idx, variant_idx) = self.tiled_lighting_variants[slot]
+            .or(self.tiled_lighting_variants[0])
+            .or_else(|| self.builtin_role_variants.get("tiled_lighting").copied())
+            .or_else(|| self.global_role_variants.get("tiled_lighting").copied())
+            .ok_or_else(|| Error("missing built-in pass tiled_lighting".into()))?;
+        Ok(PipelineKey {
+            shader_idx,
+            variant_idx,
+            color: Some(format),
+            depth: (!is_debug).then_some(DEPTH),
+            samples: 1,
+            cull: gfx::CullMode::None,
+            blend: if is_debug {
+                gfx::Blend::Replace
+            } else {
+                gfx::Blend::AdditiveRgb
+            },
+            depth_write: false,
+            depth_compare: gfx::DepthCompare::Always,
+            reuse_depth: false,
+            stencil: if is_debug {
+                StencilMode::None
+            } else {
+                StencilMode::LightingTest3Bit
+            },
+        })
     }
 
     /// Resolves a built-in post-processing or pre-pass shader key.
@@ -589,6 +633,7 @@ impl ShaderIndex {
                 gfx::DepthCompare::Always
             },
             reuse_depth: false,
+            stencil: StencilMode::None,
         })
     }
 
@@ -722,6 +767,7 @@ impl ShaderIndex {
                     depth_write: false,
                     depth_compare: gfx::DepthCompare::Equal,
                     reuse_depth: true,
+                    stencil: StencilMode::BasePassWrite3Bit,
                 }))
             }
             PassTag::Forward => {
@@ -765,6 +811,7 @@ impl ShaderIndex {
                         depth_compare
                     },
                     reuse_depth: effective_reuse,
+                    stencil: StencilMode::None,
                 }))
             }
             PassTag::ShadowDepth | PassTag::ShadowMask => {
@@ -795,6 +842,7 @@ impl ShaderIndex {
                     depth_write: true,
                     depth_compare: gfx::DepthCompare::LessEqual,
                     reuse_depth: false,
+                    stencil: StencilMode::None,
                 }))
             }
             PassTag::PreDepth | PassTag::PlanarDepth | PassTag::Velocity => {
@@ -860,6 +908,7 @@ impl ShaderIndex {
                     depth_write: true,
                     depth_compare: gfx::DepthCompare::LessEqual,
                     reuse_depth: false,
+                    stencil: StencilMode::None,
                 }))
             }
             PassTag::ExtraPass(idx) => {
@@ -888,6 +937,7 @@ impl ShaderIndex {
                     depth_write: rs.depth_write,
                     depth_compare: rs.depth_test.to_gfx_compare(),
                     reuse_depth: false,
+                    stencil: StencilMode::None,
                 }))
             }
             PassTag::Custom(role) => {
@@ -917,6 +967,7 @@ impl ShaderIndex {
                         depth_compare
                     },
                     reuse_depth,
+                    stencil: StencilMode::None,
                 }))
             }
         }

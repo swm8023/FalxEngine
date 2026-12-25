@@ -988,6 +988,11 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
             );
         }
         if sys.ends_with("deferred-lighting.shader.toml") {
+            assert_eq!(
+                web_out.entry.variants.len(),
+                8,
+                "deferred-lighting must compile 8 specialized DEFERRED_SHADING_MODEL variants (0..=7)"
+            );
             let names: Vec<&str> = web_out.entry.variants[0]
                 .bindings
                 .iter()
@@ -997,6 +1002,29 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
                 names.contains(&"deferred_params") && names.contains(&"planar_receivers"),
                 "deferred-lighting root bindings must preserve full underscore names: {names:?}"
             );
+            let default_lit_v = web_out
+                .entry
+                .variants
+                .iter()
+                .find(|v| v.values.get("DEFERRED_SHADING_MODEL") == Some(&VariantValue::Int(1)))
+                .expect("missing DEFERRED_SHADING_MODEL = 1 variant");
+            assert!(
+                !default_lit_v.bindings.iter().any(|b| b.name == "gb_d"),
+                "DefaultLit specialized deferred lighting variant must strip gb_d binding: {:?}",
+                default_lit_v.bindings.iter().map(|b| &b.name).collect::<Vec<_>>()
+            );
+            for sm in 2..=7i32 {
+                let v = web_out
+                    .entry
+                    .variants
+                    .iter()
+                    .find(|v| v.values.get("DEFERRED_SHADING_MODEL") == Some(&VariantValue::Int(sm)))
+                    .unwrap_or_else(|| panic!("missing DEFERRED_SHADING_MODEL = {sm} variant"));
+                assert!(
+                    v.bindings.iter().any(|b| b.name == "gb_d"),
+                    "DEFERRED_SHADING_MODEL = {sm} must retain gb_d binding"
+                );
+            }
         }
         compile_single_shader_v2(root, &empty, &req, ShaderTarget::Vulkan)
             .unwrap_or_else(|e| panic!("system shader {sys} Vulkan failed: {e}"));

@@ -25,6 +25,53 @@ pub enum ObjectGroupKind {
     Forward,
 }
 
+/// 3-bit Deferred ShadingModel stencil routing mode (`bits [2:0]`, `mask = 0x07`; `bits [7:3]` reserved).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StencilMode {
+    #[default]
+    None,
+    /// BasePass writes static `ShadingModelID` (`0..=7`) into low 3 bits on depth-pass pixels.
+    BasePassWrite3Bit,
+    /// Deferred Lighting tests low 3 bits (`(stencil & 0x07) == (ref & 0x07)`) with zero writes.
+    LightingTest3Bit,
+}
+
+impl StencilMode {
+    pub fn to_gfx_stencil(self) -> Option<gfx::StencilState> {
+        match self {
+            Self::None => None,
+            Self::BasePassWrite3Bit => {
+                let face = gfx::StencilFaceState {
+                    compare: gfx::DepthCompare::Always,
+                    fail_op: gfx::StencilOp::Keep,
+                    depth_fail_op: gfx::StencilOp::Keep,
+                    pass_op: gfx::StencilOp::Replace,
+                };
+                Some(gfx::StencilState {
+                    read_mask: 0x07,
+                    write_mask: 0x07,
+                    front: face,
+                    back: face,
+                })
+            }
+            Self::LightingTest3Bit => {
+                let face = gfx::StencilFaceState {
+                    compare: gfx::DepthCompare::Equal,
+                    fail_op: gfx::StencilOp::Keep,
+                    depth_fail_op: gfx::StencilOp::Keep,
+                    pass_op: gfx::StencilOp::Keep,
+                };
+                Some(gfx::StencilState {
+                    read_mask: 0x07,
+                    write_mask: 0x00,
+                    front: face,
+                    back: face,
+                })
+            }
+        }
+    }
+}
+
 /// Complete Shader 2.0 graphics pipeline cache key (supports zero-compile runtime render state swaps).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PipelineKey {
@@ -38,6 +85,7 @@ pub struct PipelineKey {
     pub depth_write: bool,
     pub depth_compare: gfx::DepthCompare,
     pub reuse_depth: bool,
+    pub stencil: StencilMode,
 }
 
 /// Compiled graphics pipeline plus pre-classified Canonical Layout & Sort metadata.
@@ -88,6 +136,7 @@ type RasterKey = (
     bool,
     gfx::DepthCompare,
     bool,
+    StencilMode,
 );
 
 /// On-demand + prewarmable graphics pipeline cache assigning structured `pso_sort_id`s
@@ -427,7 +476,7 @@ impl PipelineCache {
             } else {
                 gfx::DepthBias::ZERO
             },
-            stencil: None,
+            stencil: key.stencil.to_gfx_stencil(),
         });
 
         let desc = gpu::GraphicsPipelineDesc {
@@ -472,6 +521,7 @@ impl PipelineCache {
             key.depth_write,
             key.depth_compare,
             key.reuse_depth,
+            key.stencil,
         );
         let raster_id = *self
             .raster_ids
@@ -743,6 +793,7 @@ mod tests {
             depth_write: true,
             depth_compare: gfx::DepthCompare::LessEqual,
             reuse_depth: false,
+            stencil: StencilMode::None,
         };
         let key_a_cull_none = PipelineKey {
             cull: gfx::CullMode::None,
