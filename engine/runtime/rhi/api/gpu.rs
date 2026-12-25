@@ -318,6 +318,8 @@ pub struct DepthAttachment<'a> {
     pub view: &'a TextureView,
     /// None keeps the depth attachment read-only and permits sampling it in the same pass.
     pub ops: Option<(LoadOp<f32>, StoreOp)>,
+    /// None keeps stencil read-only (or unused on non-stencil depth formats).
+    pub stencil_ops: Option<(LoadOp<u32>, StoreOp)>,
 }
 
 pub struct RenderPassDesc<'a> {
@@ -348,6 +350,7 @@ pub struct RecordedColor {
 pub struct RecordedDepth {
     pub view: TextureView,
     pub ops: Option<(LoadOp<f32>, StoreOp)>,
+    pub stencil_ops: Option<(LoadOp<u32>, StoreOp)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -406,6 +409,7 @@ pub enum RenderCommand {
     IndexBuffer(Buffer, Range<u64>, IndexFormat),
     Viewport([u32; 4]),
     Scissor([u32; 4]),
+    StencilRef(u32),
     Draw(Range<u32>, Range<u32>),
     DrawIndexed(Range<u32>, i32, Range<u32>),
 }
@@ -545,6 +549,7 @@ impl CommandEncoder {
             depth: desc.depth.map(|attachment| RecordedDepth {
                 view: attachment.view.clone(),
                 ops: attachment.ops,
+                stencil_ops: attachment.stencil_ops,
             }),
             commands: Vec::new(),
             #[cfg(feature = "profiler")]
@@ -631,6 +636,7 @@ struct RenderState {
     bind_groups: [Option<usize>; 4],
     vertex_buffers: [Option<usize>; 2],
     index: Option<usize>,
+    stencil_ref: Option<u32>,
 }
 
 pub struct RenderPass<'a>(&'a mut Vec<RenderCommand>, &'a mut RenderState);
@@ -722,6 +728,14 @@ impl RenderPass<'_> {
 
     pub fn set_scissor(&mut self, rect: [u32; 4]) {
         self.0.push(RenderCommand::Scissor(rect));
+    }
+
+    pub fn set_stencil_reference(&mut self, reference: u32) {
+        if self.1.stencil_ref == Some(reference) {
+            return;
+        }
+        self.1.stencil_ref = Some(reference);
+        self.0.push(RenderCommand::StencilRef(reference));
     }
 
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
@@ -1014,6 +1028,7 @@ mod tests {
                 depth: Some(DepthAttachment {
                     view: &view,
                     ops: Some((LoadOp::DontCare, StoreOp::Discard)),
+                    stencil_ops: None,
                 }),
             });
         }

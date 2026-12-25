@@ -427,6 +427,7 @@ impl PipelineCache {
             } else {
                 gfx::DepthBias::ZERO
             },
+            stencil: None,
         });
 
         let desc = gpu::GraphicsPipelineDesc {

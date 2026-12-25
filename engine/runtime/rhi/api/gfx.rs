@@ -118,6 +118,7 @@ pub enum Format {
     Bgra8,
     Bgra8Srgb,
     Depth24,
+    Depth24PlusStencil8,
     Depth32Float,
     Rgba16Float,
     Rgb10a2Unorm,
@@ -138,7 +139,14 @@ pub enum Format {
 
 impl Format {
     pub fn is_depth(self) -> bool {
-        matches!(self, Self::Depth24 | Self::Depth32Float)
+        matches!(
+            self,
+            Self::Depth24 | Self::Depth24PlusStencil8 | Self::Depth32Float
+        )
+    }
+
+    pub fn has_stencil(self) -> bool {
+        matches!(self, Self::Depth24PlusStencil8)
     }
 
     pub fn block_dimensions(self) -> (u32, u32) {
@@ -148,6 +156,7 @@ impl Format {
             | Self::Bgra8
             | Self::Bgra8Srgb
             | Self::Depth24
+            | Self::Depth24PlusStencil8
             | Self::Depth32Float
             | Self::Rgba16Float
             | Self::Rgb10a2Unorm
@@ -173,6 +182,7 @@ impl Format {
             | Self::Bgra8
             | Self::Bgra8Srgb
             | Self::Depth24
+            | Self::Depth24PlusStencil8
             | Self::Depth32Float
             | Self::Rgb10a2Unorm
             | Self::Rg11b10Ufloat => 4,
@@ -492,12 +502,59 @@ impl std::hash::Hash for DepthBias {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StencilOp {
+    #[default]
+    Keep,
+    Zero,
+    Replace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StencilFaceState {
+    pub compare: DepthCompare,
+    pub fail_op: StencilOp,
+    pub depth_fail_op: StencilOp,
+    pub pass_op: StencilOp,
+}
+
+impl Default for StencilFaceState {
+    fn default() -> Self {
+        Self {
+            compare: DepthCompare::Always,
+            fail_op: StencilOp::Keep,
+            depth_fail_op: StencilOp::Keep,
+            pass_op: StencilOp::Keep,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StencilState {
+    pub read_mask: u32,
+    pub write_mask: u32,
+    pub front: StencilFaceState,
+    pub back: StencilFaceState,
+}
+
+impl Default for StencilState {
+    fn default() -> Self {
+        Self {
+            read_mask: 0xFF,
+            write_mask: 0xFF,
+            front: StencilFaceState::default(),
+            back: StencilFaceState::default(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DepthState {
     pub format: Format,
     pub write: bool,
     pub compare: DepthCompare,
     pub bias: DepthBias,
+    pub stencil: Option<StencilState>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -524,6 +581,7 @@ impl PipelineDescription {
                     write: true,
                     compare: DepthCompare::Less,
                     bias: DepthBias::ZERO,
+                    stencil: None,
                 }),
             ),
             Shader::TextureCheck => (VertexLayout::Generated, TEXTURE_CHECK_LAYOUT, None),
@@ -612,8 +670,56 @@ mod tests {
             write: true,
             compare: DepthCompare::LessEqual,
             bias,
+            stencil: None,
         };
         assert_eq!(state.bias, bias);
         assert_eq!(DepthBias::ZERO, DepthBias::default());
+    }
+
+    #[test]
+    fn depth24_plus_stencil8_and_stencil_state_metadata() {
+        let fmt = Format::Depth24PlusStencil8;
+        assert!(fmt.is_depth());
+        assert!(fmt.has_stencil());
+        assert!(!Format::Depth32Float.has_stencil());
+        assert!(!Format::Depth24.has_stencil());
+        assert_eq!(fmt.block_dimensions(), (1, 1));
+        assert_eq!(fmt.block_byte_size(), 4);
+
+        let write_state = StencilState {
+            read_mask: 0x07,
+            write_mask: 0x07,
+            front: StencilFaceState {
+                compare: DepthCompare::Always,
+                fail_op: StencilOp::Keep,
+                depth_fail_op: StencilOp::Keep,
+                pass_op: StencilOp::Replace,
+            },
+            back: StencilFaceState {
+                compare: DepthCompare::Always,
+                fail_op: StencilOp::Keep,
+                depth_fail_op: StencilOp::Keep,
+                pass_op: StencilOp::Replace,
+            },
+        };
+        let test_state = StencilState {
+            read_mask: 0x07,
+            write_mask: 0x00,
+            front: StencilFaceState {
+                compare: DepthCompare::Equal,
+                fail_op: StencilOp::Keep,
+                depth_fail_op: StencilOp::Keep,
+                pass_op: StencilOp::Keep,
+            },
+            back: StencilFaceState {
+                compare: DepthCompare::Equal,
+                fail_op: StencilOp::Keep,
+                depth_fail_op: StencilOp::Keep,
+                pass_op: StencilOp::Keep,
+            },
+        };
+        assert_ne!(write_state, test_state);
+        assert_eq!(write_state.read_mask, 0x07);
+        assert_eq!(write_state.write_mask, 0x07);
     }
 }
