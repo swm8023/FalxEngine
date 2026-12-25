@@ -15,11 +15,11 @@ const object = desc => "/cloud/objects/" + desc.hash;
 
 function buildCli() {
   if (process.env.FALX_CLI) return resolve(process.env.FALX_CLI);
-  const target = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
-  execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", target], {
+  const target = process.env.FALX_TEST_TARGET_DIR || "target";
+  execFileSync("cargo", ["build", "--locked", "--release", "--quiet", "-p", "falx-cli", "--target-dir", target], {
     stdio: "inherit", windowsHide: true,
   });
-  return resolve(target, "debug/falx-cli" + exe);
+  return resolve(target, "release/falx-cli" + exe);
 }
 
 function start(t, bin, args, env = process.env) {

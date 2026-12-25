@@ -12,12 +12,12 @@ import { extractExport, validateExport } from "./zip-test-utils.mjs";
 const SENTINEL = Buffer.from("FALX_PROFILER_RUNTIME_V1", "utf8");
 
 function buildCli() {
-  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
-  execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], {
+  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target";
+  execFileSync("cargo", ["build", "--locked", "--release", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], {
     stdio: "inherit",
     windowsHide: true,
   });
-  return resolve(targetDir, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
+  return resolve(targetDir, "release/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
 }
 
 async function copyFreshProject(src, dst) {
