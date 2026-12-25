@@ -154,7 +154,7 @@ if let Some(mut local) = world.ecs.get_mut::<falx_runtime::scene::LocalTransform
 
 ### 换材质和修改材质的区别
 
-给球从红材质换到蓝材质，实体的 `MeshRenderer.materials` 改了，需要一个网格状态更新。如果仍引用红材质，只把红色调深，[AssetStore](../../../engine/runtime/scene/assets.rs#L48)会原位更新对应槽位、递增版本。共享该句柄的物体都能读到新内容。[缓存](../../../engine/runtime/render/cache.rs)按版本更新，网格数据到达时还会更新世界空间包围盒。句柄存在时，实际资产仍可能在加载中。
+给球从红材质换到蓝材质，实体的 `MeshRenderer.materials` 改了，需要一个网格状态更新。如果仍引用红材质，只把红色调深，[AssetStore](../../../engine/runtime/scene/assets.rs#L48)会原位更新对应槽位、递增版本。共享该句柄的物体都能读到新内容。[缓存](../../../engine/runtime/render/resource/resource.rs)按版本更新，网格数据到达时还会更新世界空间包围盒。句柄存在时，实际资产仍可能在加载中。
 
 ## 6. 写玩法和 UI 时能做什么
 
