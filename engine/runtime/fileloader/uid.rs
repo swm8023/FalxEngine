@@ -173,6 +173,19 @@ pub mod builtin_uids {
     pub fn sphere_mesh() -> AssetUid {
         AssetUid::deterministic("falx.engine", "/engine/meshes/sphere")
     }
+    pub fn is_builtin(uid: AssetUid) -> bool {
+        uid == lit_shader()
+            || uid == unlit_shader()
+            || uid == shadow_shader()
+            || uid == skybox_shader()
+            || uid == tone_map_shader()
+            || uid == ui_shader()
+            || uid == default_material()
+            || uid == default_unlit_material()
+            || uid == cube_mesh()
+            || uid == plane_mesh()
+            || uid == sphere_mesh()
+    }
 }
 
 /// Validated logical package path: `/assets/arts/hero` or `/assets/arts/hero.body` or `/engine/...`.
@@ -280,6 +293,8 @@ pub enum ResourceKind {
     UiLayout = 8,
     Behavior = 9,
     Font = 10,
+    WorldManifest = 11,
+    Section = 12,
 }
 
 impl ResourceKind {
@@ -295,6 +310,8 @@ impl ResourceKind {
             8 => Ok(Self::UiLayout),
             9 => Ok(Self::Behavior),
             10 => Ok(Self::Font),
+            11 => Ok(Self::WorldManifest),
+            12 => Ok(Self::Section),
             _ => Err(Error(format!("unknown resource kind {v}"))),
         }
     }
@@ -425,5 +442,22 @@ mod tests {
         assert_eq!(index.resolve_path("/assets/arts/brick"), None);
         assert_eq!(index.resolve_path("/assets/env/brick_albedo"), Some(u1));
         assert_eq!(index.resolve_uid(u1), Some("/assets/env/brick_albedo"));
+    }
+
+    #[test]
+    fn world_streaming_resource_kinds_and_builtins_roundtrip() {
+        assert_eq!(
+            ResourceKind::from_u32(ResourceKind::WorldManifest as u32).unwrap(),
+            ResourceKind::WorldManifest
+        );
+        assert_eq!(
+            ResourceKind::from_u32(ResourceKind::Section as u32).unwrap(),
+            ResourceKind::Section
+        );
+        assert!(builtin_uids::is_builtin(builtin_uids::cube_mesh()));
+        assert!(builtin_uids::is_builtin(builtin_uids::default_material()));
+        assert!(!builtin_uids::is_builtin(AssetUid::deterministic(
+            "test", "custom"
+        )));
     }
 }

@@ -63,9 +63,13 @@ impl LoadPolicy for LoadAllAsyncPolicy {
             return None;
         }
         match hint {
-            Some(ResourceKind::Scene | ResourceKind::Behavior | ResourceKind::UiLayout) => {
-                Some(LoadPriority::Critical)
-            }
+            Some(
+                ResourceKind::Scene
+                | ResourceKind::WorldManifest
+                | ResourceKind::Section
+                | ResourceKind::Behavior
+                | ResourceKind::UiLayout,
+            ) => Some(LoadPriority::Critical),
             Some(ResourceKind::Material | ResourceKind::Font) => Some(LoadPriority::High),
             Some(ResourceKind::Ibl | ResourceKind::Mesh | ResourceKind::AnimationClip) => {
                 Some(LoadPriority::Normal)

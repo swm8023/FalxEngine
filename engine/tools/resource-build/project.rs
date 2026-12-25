@@ -1,5 +1,6 @@
 pub use crate::legacy_v1_toml::MaterialToml;
 use falx_runtime::render::{LightingPath, PostProcessSettings};
+use falx_runtime::scene::AssetBudgetConfig;
 use falx_runtime::{
     fileloader::{
         cooked::{
@@ -76,6 +77,65 @@ impl ProjectManifest {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct StreamingBudgetOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<AssetBudgetConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pc: Option<AssetBudgetConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web: Option<AssetBudgetConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub android: Option<AssetBudgetConfig>,
+}
+
+impl StreamingBudgetOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.default.is_none()
+            && self.pc.is_none()
+            && self.web.is_none()
+            && self.android.is_none()
+    }
+
+    pub fn resolve_for(&self, platform: &str) -> AssetBudgetConfig {
+        let specific = match platform {
+            "web" => self.web,
+            "android" => self.android,
+            "pc" | "dx12" | "vulkan" => self.pc,
+            _ => None,
+        };
+        specific.or(self.default).unwrap_or_else(|| match platform {
+            "web" => AssetBudgetConfig::web_default(),
+            "android" => AssetBudgetConfig::android_default(),
+            _ => AssetBudgetConfig::pc_default(),
+        })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for cfg in [self.default, self.pc, self.web, self.android]
+            .into_iter()
+            .flatten()
+        {
+            cfg.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct StreamingSettings {
+    #[serde(default, skip_serializing_if = "StreamingBudgetOverrides::is_empty")]
+    pub budget: StreamingBudgetOverrides,
+}
+
+impl StreamingSettings {
+    pub fn is_default(&self) -> bool {
+        self.budget.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RenderSettings {
     #[serde(default)]
@@ -90,6 +150,8 @@ pub struct RenderSettings {
     pub default_exposure: f32,
     #[serde(default)]
     pub pak_groups: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "StreamingSettings::is_default")]
+    pub streaming: StreamingSettings,
 }
 
 fn default_shadow_map_size() -> u32 {
@@ -111,6 +173,7 @@ impl Default for RenderSettings {
             max_lights: default_max_lights(),
             default_exposure: default_exposure(),
             pak_groups: BTreeMap::new(),
+            streaming: StreamingSettings::default(),
         }
     }
 }
@@ -132,6 +195,11 @@ impl RenderSettings {
         )?;
         settings
             .post_process
+            .validate()
+            .map_err(|e| Error(format!("settings/render.toml: {e}")))?;
+        settings
+            .streaming
+            .budget
             .validate()
             .map_err(|e| Error(format!("settings/render.toml: {e}")))?;
         Ok(settings)
