@@ -93,11 +93,11 @@
 
 **Acceptance:** RHI supports `Format::Depth24PlusStencil8` (4 B/px), `StencilState` (`read_mask`, `write_mask`, front/back ops), independent `DepthAttachment.ops` and `stencil_ops`, `RasterPass::set_stencil_reference(u32)`, and `RenderGraph` exposes read-only depth + stencil-write and full depth-stencil read-only attachment modes while automatically providing `TextureAspect::Depth` SRV views for depth-stencil textures.
 
-- [ ] **Step 1:** Add RED unit tests in `engine/runtime/rhi/api/gfx.rs` and `engine/runtime/render/graph/tests.rs` verifying `Depth24PlusStencil8` metadata (`is_depth`, `has_stencil`, 4 B/px), `StencilState` hashing/equality, and RenderGraph read-only depth + stencil-write / dual-readonly + `DepthOnly` SRV compilation; run `cargo test --release --locked -p falx-runtime` to confirm failures.
-- [ ] **Step 2:** Implement `Format::Depth24PlusStencil8`, `StencilOp`, `StencilFaceState`, `StencilState`, `DepthState.stencil`, `DepthAttachment.stencil_ops`, `RenderCommand::StencilRef`, and `RasterPass::set_stencil_reference` across `gfx.rs`, `gpu.rs`, `wgpu_device.rs`, and `gpu_device.rs`.
-- [ ] **Step 3:** Update `RenderGraph` (`resource.rs`, `allocator.rs`, `pass.rs`, `execute.rs`) to allocate `Depth24PlusStencil8` with cached `TextureAspect::Depth` SRV view, support independent depth/stencil attachment access (PrePass clear both, GBuffer depth-readonly + stencil-write, Lighting depth+stencil-readonly), and keep barrier tracking clean.
-- [ ] **Step 4:** Run `cargo test --release --locked -p falx-runtime rhi` and `cargo test --release --locked -p falx-runtime graph` to confirm all tests pass.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 4 files; record commit hash and subject.
+- [x] **Step 1:** Add RED unit tests in `engine/runtime/rhi/api/gfx.rs` and `engine/runtime/render/graph/tests.rs` verifying `Depth24PlusStencil8` metadata (`is_depth`, `has_stencil`, 4 B/px), `StencilState` hashing/equality, and RenderGraph read-only depth + stencil-write / dual-readonly + `DepthOnly` SRV compilation; run `cargo test --release --locked -p falx-runtime` to confirm failures.
+- [x] **Step 2:** Implement `Format::Depth24PlusStencil8`, `StencilOp`, `StencilFaceState`, `StencilState`, `DepthState.stencil`, `DepthAttachment.stencil_ops`, `RenderCommand::StencilRef`, and `RasterPass::set_stencil_reference` across `gfx.rs`, `gpu.rs`, `wgpu_device.rs`, and `gpu_device.rs`.
+- [x] **Step 3:** Update `RenderGraph` (`resource.rs`, `allocator.rs`, `pass.rs`, `execute.rs`) to allocate `Depth24PlusStencil8` with cached `TextureAspect::Depth` SRV view, support independent depth/stencil attachment access (PrePass clear both, GBuffer depth-readonly + stencil-write, Lighting depth+stencil-readonly), and keep barrier tracking clean.
+- [x] **Step 4:** Run `cargo test --release --locked -p falx-runtime rhi` and `cargo test --release --locked -p falx-runtime graph` to confirm all tests pass.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 4 files; record commit hash and subject.
 
 ---
 

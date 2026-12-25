@@ -773,10 +773,8 @@ fn compile_graphics(
             },
             ..Default::default()
         },
-        depth_stencil: key.depth.map(|depth| wgpu::DepthStencilState {
-            format: format(depth.format),
-            depth_write_enabled: Some(depth.write),
-            depth_compare: Some(match depth.compare {
+        depth_stencil: key.depth.map(|depth| {
+            let map_compare = |cmp: gfx::DepthCompare| match cmp {
                 gfx::DepthCompare::Never => wgpu::CompareFunction::Never,
                 gfx::DepthCompare::Less => wgpu::CompareFunction::Less,
                 gfx::DepthCompare::LessEqual => wgpu::CompareFunction::LessEqual,
@@ -784,13 +782,34 @@ fn compile_graphics(
                 gfx::DepthCompare::GreaterEqual => wgpu::CompareFunction::GreaterEqual,
                 gfx::DepthCompare::Greater => wgpu::CompareFunction::Greater,
                 gfx::DepthCompare::Always => wgpu::CompareFunction::Always,
-            }),
-            stencil: Default::default(),
-            bias: wgpu::DepthBiasState {
-                constant: depth.bias.constant,
-                slope_scale: depth.bias.slope_scale,
-                clamp: depth.bias.clamp,
-            },
+            };
+            let map_stencil_op = |op: gfx::StencilOp| match op {
+                gfx::StencilOp::Keep => wgpu::StencilOperation::Keep,
+                gfx::StencilOp::Zero => wgpu::StencilOperation::Zero,
+                gfx::StencilOp::Replace => wgpu::StencilOperation::Replace,
+            };
+            let map_face = |face: gfx::StencilFaceState| wgpu::StencilFaceState {
+                compare: map_compare(face.compare),
+                fail_op: map_stencil_op(face.fail_op),
+                depth_fail_op: map_stencil_op(face.depth_fail_op),
+                pass_op: map_stencil_op(face.pass_op),
+            };
+            wgpu::DepthStencilState {
+                format: format(depth.format),
+                depth_write_enabled: Some(depth.write),
+                depth_compare: Some(map_compare(depth.compare)),
+                stencil: depth.stencil.map_or_else(Default::default, |s| wgpu::StencilState {
+                    front: map_face(s.front),
+                    back: map_face(s.back),
+                    read_mask: s.read_mask,
+                    write_mask: s.write_mask,
+                }),
+                bias: wgpu::DepthBiasState {
+                    constant: depth.bias.constant,
+                    slope_scale: depth.bias.slope_scale,
+                    clamp: depth.bias.clamp,
+                },
+            }
         }),
         multisample: wgpu::MultisampleState {
             count: key.samples,
@@ -1596,7 +1615,24 @@ impl WgpuDevice {
                         },
                         store: store(op),
                     }),
-                    stencil_ops: None,
+                    stencil_ops: attachment.stencil_ops.map(|(load, op)| wgpu::Operations {
+                        load: match load {
+                            gpu::LoadOp::Load => wgpu::LoadOp::Load,
+                            gpu::LoadOp::Clear(value) => wgpu::LoadOp::Clear(value),
+                            gpu::LoadOp::DontCare => {
+                                if self.load_op_dont_care {
+                                    // SAFETY: RenderGraph guarantees DontCare is only emitted for
+                                    // full-target overwrites or discarded transient attachments.
+                                    wgpu::LoadOp::DontCare(unsafe {
+                                        wgpu::LoadOpDontCare::enabled()
+                                    })
+                                } else {
+                                    wgpu::LoadOp::Load
+                                }
+                            }
+                        },
+                        store: store(op),
+                    }),
                 })
             })
             .transpose()?;
@@ -1654,6 +1690,7 @@ impl WgpuDevice {
                 gpu::RenderCommand::Scissor([x, y, width, height]) => {
                     pass.set_scissor_rect(*x, *y, *width, *height)
                 }
+                gpu::RenderCommand::StencilRef(reference) => pass.set_stencil_reference(*reference),
                 gpu::RenderCommand::Draw(vertices, instances) => {
                     #[cfg(feature = "profiler")]
                     {

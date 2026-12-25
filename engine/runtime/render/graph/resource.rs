@@ -67,7 +67,7 @@ impl RgTextureDesc {
     }
 
     pub fn is_depth_format(self) -> bool {
-        matches!(self.format, gfx::Format::Depth24 | gfx::Format::Depth32Float)
+        self.format.is_depth()
     }
 
     pub fn estimated_bytes(self) -> u64 {
@@ -77,6 +77,7 @@ impl RgTextureDesc {
             | gfx::Format::Bgra8
             | gfx::Format::Bgra8Srgb
             | gfx::Format::Depth24
+            | gfx::Format::Depth24PlusStencil8
             | gfx::Format::Depth32Float
             | gfx::Format::Rgb10a2Unorm
             | gfx::Format::Rg11b10Ufloat => 4,

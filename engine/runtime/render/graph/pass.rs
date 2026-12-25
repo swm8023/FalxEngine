@@ -96,6 +96,9 @@ pub struct DepthStencilBinding {
     /// `None` keeps the depth attachment read-only and permits shader sampling in the same pass.
     pub access: Option<AttachmentAccess<f32>>,
     pub resolved_ops: Option<(gpu::LoadOp<f32>, gpu::StoreOp)>,
+    /// `None` keeps the stencil aspect read-only (or unused for non-stencil depth formats).
+    pub stencil_access: Option<AttachmentAccess<u32>>,
+    pub resolved_stencil_ops: Option<(gpu::LoadOp<u32>, gpu::StoreOp)>,
     pub load_opt_dont_care: bool,
     pub store_opt_discard: bool,
 }
@@ -650,11 +653,35 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
             }
             AttachmentAccess::WriteClear(_) | AttachmentAccess::WriteOverwrite => AccessMode::Write,
         };
+        let has_stencil = self.graph.cache.textures[handle.index as usize]
+            .desc()
+            .format
+            .has_stencil();
+        let (stencil_access, resolved_stencil_ops) = if has_stencil {
+            match access {
+                AttachmentAccess::WriteClear(_) => (
+                    Some(AttachmentAccess::WriteClear(0)),
+                    Some((gpu::LoadOp::Clear(0), gpu::StoreOp::Store)),
+                ),
+                AttachmentAccess::WriteOverwrite => (
+                    Some(AttachmentAccess::WriteOverwrite),
+                    Some((gpu::LoadOp::DontCare, gpu::StoreOp::Store)),
+                ),
+                AttachmentAccess::ReadModifyWrite | AttachmentAccess::FetchReadWrite(_) => (
+                    Some(AttachmentAccess::ReadModifyWrite),
+                    Some((gpu::LoadOp::Load, gpu::StoreOp::Store)),
+                ),
+            }
+        } else {
+            (None, None)
+        };
         self.depth_target = Some(DepthStencilBinding {
             texture: handle.index,
             subresource,
             access: Some(access),
             resolved_ops: Some((initial_load, gpu::StoreOp::Store)),
+            stencil_access,
+            resolved_stencil_ops,
             load_opt_dont_care: false,
             store_opt_discard: false,
         });
@@ -698,6 +725,8 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
             subresource,
             access: None,
             resolved_ops: None,
+            stencil_access: None,
+            resolved_stencil_ops: None,
             load_opt_dont_care: false,
             store_opt_discard: false,
         });
@@ -717,6 +746,68 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
         RgRead::new(handle, self.pass_id, subresource)
     }
 
+    /// Binds a depth-stencil attachment with read-only Depth (for Early-Z against PrePass)
+    /// and writable Stencil (`Load`/`Store`) to stamp per-pixel ShadingModel IDs.
+    pub fn use_depth_readonly_stencil_write(
+        &mut self,
+        handle: RgHandle<TextureTag>,
+    ) -> RgWrite<TextureTag> {
+        debug_assert_eq!(
+            self.kind_tag, 0,
+            "use_depth_readonly_stencil_write is only valid on Raster passes"
+        );
+        let subresource = SubresourceRange::ALL;
+        if !self
+            .graph
+            .validate_texture_handle(handle, "readonly depth / stencil write")
+        {
+            return RgWrite::new(handle, self.pass_id, subresource);
+        }
+        let has_stencil = self.graph.cache.textures[handle.index as usize]
+            .desc()
+            .format
+            .has_stencil();
+        let (stencil_access, resolved_stencil_ops, required_state, mode) = if has_stencil {
+            (
+                Some(AttachmentAccess::ReadModifyWrite),
+                Some((gpu::LoadOp::Load, gpu::StoreOp::Store)),
+                ResourceStateFlags::DEPTH_STENCIL_WRITE,
+                AccessMode::ReadWrite,
+            )
+        } else {
+            (
+                None,
+                None,
+                ResourceStateFlags::DEPTH_STENCIL_READ,
+                AccessMode::Read,
+            )
+        };
+        self.depth_target = Some(DepthStencilBinding {
+            texture: handle.index,
+            subresource,
+            access: None,
+            resolved_ops: None,
+            stencil_access,
+            resolved_stencil_ops,
+            load_opt_dont_care: false,
+            store_opt_discard: false,
+        });
+        self.graph.record_access(ResourceAccessRecord {
+            pass_id: self.pass_id,
+            resource: ResourceRef::Texture(handle.index),
+            subresource,
+            required_state,
+            mode,
+            is_attachment: true,
+            attachment_color_load: None,
+            attachment_depth_load: None,
+            attachment_store: has_stencil.then_some(gpu::StoreOp::Store),
+            load_opt_dont_care: false,
+            store_opt_discard: false,
+        });
+        RgWrite::new(handle, self.pass_id, subresource)
+    }
+
     pub fn use_depth_stencil_from_blackboard<T: RgDepthProvider>(
         &mut self,
         access: AttachmentAccess<f32>,
@@ -730,6 +821,13 @@ impl<'g, 'a, Env> PassBuilder<'g, 'a, Env> {
     ) -> Result<RgRead<TextureTag>> {
         let depth = self.blackboard().require::<T>()?.depth_texture();
         Ok(self.use_depth_readonly(depth))
+    }
+
+    pub fn use_depth_readonly_stencil_write_from_blackboard<T: RgDepthProvider>(
+        &mut self,
+    ) -> Result<RgWrite<TextureTag>> {
+        let depth = self.blackboard().require::<T>()?.depth_texture();
+        Ok(self.use_depth_readonly_stencil_write(depth))
     }
 
     pub fn use_renderer_list(

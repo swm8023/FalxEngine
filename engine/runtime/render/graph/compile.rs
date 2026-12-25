@@ -703,6 +703,7 @@ fn group_and_lower_render_passes<Env>(
                         // Do not merge ReadOnly-depth-first with Write-depth-second (wgpu single depth_ops),
                         // whereas Write-depth followed by ReadOnly-depth (without sampling depth as SRV) is safe!
                         && !(a.access.is_none() && b.access.is_some())
+                        && !(a.stencil_access.is_none() && b.stencil_access.is_some())
                 }
                 _ => false,
             };
@@ -711,6 +712,7 @@ fn group_and_lower_render_passes<Env>(
                 .all(|c| !matches!(c.access, AttachmentAccess::WriteClear(_)))
                 && depth_target.as_ref().is_none_or(|d| {
                     !matches!(d.access, Some(AttachmentAccess::WriteClear(_)))
+                        && !matches!(d.stencil_access, Some(AttachmentAccess::WriteClear(_)))
                 });
             let cur_has_inputs = input_attachments.start < input_attachments.end;
 
@@ -994,6 +996,42 @@ fn compute_lifetimes_and_mobile_opts<Env>(
                 tex_att_discarded[tex_idx] = discard;
             } else {
                 dt.resolved_ops = None;
+            }
+
+            if let Some(s_access) = dt.stencil_access {
+                let load = match s_access {
+                    AttachmentAccess::WriteClear(v) => gpu::LoadOp::Clear(v),
+                    AttachmentAccess::WriteOverwrite => {
+                        if allow_dont_care {
+                            gpu::LoadOp::DontCare
+                        } else {
+                            gpu::LoadOp::Load
+                        }
+                    }
+                    AttachmentAccess::ReadModifyWrite | AttachmentAccess::FetchReadWrite(_) => {
+                        if is_transient && first_group && allow_dont_care {
+                            gpu::LoadOp::DontCare
+                        } else {
+                            gpu::LoadOp::Load
+                        }
+                    }
+                };
+                let discard = is_transient && last_group;
+                let store = if discard {
+                    gpu::StoreOp::Discard
+                } else {
+                    gpu::StoreOp::Store
+                };
+                dt.resolved_stencil_ops = Some((load, store));
+                if dt.access.is_none() {
+                    tex_att_no_load[tex_idx] = !matches!(load, gpu::LoadOp::Load);
+                    tex_att_discarded[tex_idx] = discard;
+                } else {
+                    tex_att_no_load[tex_idx] &= !matches!(load, gpu::LoadOp::Load);
+                    tex_att_discarded[tex_idx] &= discard;
+                }
+            } else {
+                dt.resolved_stencil_ops = None;
             }
         }
     }

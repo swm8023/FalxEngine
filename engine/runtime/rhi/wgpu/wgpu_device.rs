@@ -43,6 +43,7 @@ fn format(value: gfx::Format) -> wgpu::TextureFormat {
         gfx::Format::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
         gfx::Format::Bgra8Srgb => wgpu::TextureFormat::Bgra8UnormSrgb,
         gfx::Format::Depth24 => wgpu::TextureFormat::Depth24Plus,
+        gfx::Format::Depth24PlusStencil8 => wgpu::TextureFormat::Depth24PlusStencil8,
         gfx::Format::Depth32Float => wgpu::TextureFormat::Depth32Float,
         gfx::Format::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
         gfx::Format::Rgb10a2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,

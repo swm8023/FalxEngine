@@ -101,15 +101,20 @@ impl<'ctx> RgPassResources<'ctx> {
     pub fn texture_srv(&self, token: RgRead<TextureTag>) -> Result<&'ctx gfx::TextureView> {
         self.check_token(token.handle.generation, token.pass_id, "texture read")?;
         let idx = self.resolve_tex_index(token.handle.index);
-        if !token.subresource.is_whole()
-            && let Some(view) = self.subresource_views.get(&(idx, token.subresource))
-        {
-            return Ok(view);
-        }
         let node = self
             .textures
             .get(usize::from(idx))
             .ok_or_else(|| Error("invalid texture handle index".into()))?;
+        let effective_sub = if token.subresource.is_whole() && node.desc().format.has_stencil() {
+            SubresourceRange::depth_only()
+        } else {
+            token.subresource
+        };
+        if !effective_sub.is_whole()
+            && let Some(view) = self.subresource_views.get(&(idx, effective_sub))
+        {
+            return Ok(view);
+        }
         node.physical_view.as_ref().ok_or_else(|| {
             Error(format!(
                 "texture '{}' has no physical view in pass {}",
@@ -515,23 +520,34 @@ impl<'a, Env> RenderGraph<'a, Env> {
 
         crate::profile_scope!(crate::profiler::MODULE_CPU, "RenderGraph::Execute");
 
-        // Pre-acquire any partial subresource TextureViews needed by alive passes or attachments.
+        // Pre-acquire any partial subresource TextureViews needed by alive passes or attachments
+        // (including automatic `DepthOnly` SRV views for shader reads of depth-stencil textures).
         let mut subresource_views: HashMap<(u16, SubresourceRange), gfx::TextureView> =
             HashMap::new();
         for &pid in &compiled.alive_passes {
             let range = self.passes[pid as usize].accesses.clone();
             for acc in &self.cache.accesses[range.start as usize..range.end as usize] {
-                if let ResourceRef::Texture(t_idx) = acc.resource
-                    && !acc.subresource.is_whole()
-                    && !subresource_views.contains_key(&(t_idx, acc.subresource))
-                {
-                    let view = self.cache.allocator.acquire_subresource_view(
-                        device,
-                        t_idx,
-                        &self.cache.textures[t_idx as usize],
-                        acc.subresource,
-                    )?;
-                    subresource_views.insert((t_idx, acc.subresource), view);
+                if let ResourceRef::Texture(t_idx) = acc.resource {
+                    let effective_sub = if acc.subresource.is_whole()
+                        && !acc.is_attachment
+                        && acc.required_state.is_shader_read()
+                        && self.cache.textures[t_idx as usize].desc().format.has_stencil()
+                    {
+                        SubresourceRange::depth_only()
+                    } else {
+                        acc.subresource
+                    };
+                    if !effective_sub.is_whole()
+                        && !subresource_views.contains_key(&(t_idx, effective_sub))
+                    {
+                        let view = self.cache.allocator.acquire_subresource_view(
+                            device,
+                            t_idx,
+                            &self.cache.textures[t_idx as usize],
+                            effective_sub,
+                        )?;
+                        subresource_views.insert((t_idx, effective_sub), view);
+                    }
                 }
             }
         }
@@ -592,6 +608,7 @@ impl<'a, Env> RenderGraph<'a, Env> {
                                     dt.subresource,
                                 )?,
                                 dt.resolved_ops,
+                                dt.resolved_stencil_ops,
                             ))
                         })
                         .transpose()?;
@@ -623,9 +640,13 @@ impl<'a, Env> RenderGraph<'a, Env> {
                                 store: *store,
                             })
                             .collect();
-                        let depth_attachment = depth_view
-                            .as_ref()
-                            .map(|(view, ops)| gpu::DepthAttachment { view, ops: *ops });
+                        let depth_attachment = depth_view.as_ref().map(
+                            |(view, ops, stencil_ops)| gpu::DepthAttachment {
+                                view,
+                                ops: *ops,
+                                stencil_ops: *stencil_ops,
+                            },
+                        );
 
                         #[cfg(feature = "profiler")]
                         let mut rp = marker_sync.encoder().render_pass(gpu::RenderPassDesc {

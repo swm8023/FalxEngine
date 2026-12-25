@@ -2721,3 +2721,145 @@ fn resolved_resources_texture_view_follows_forward_fetch_ping_pong_redirect() {
         "RgResolvedResources::texture_view must match the lowered post-fetch physical view"
     );
 }
+
+#[test]
+fn depth24_stencil8_supports_depth_readonly_stencil_write_dual_readonly_and_depth_only_srv() {
+    let device = FakeDevice::default_wgpu_like();
+    let mut cache = RenderGraphCache::default();
+    let mut encoder = device.encoder();
+
+    struct Env {
+        lighting_srv_aspect: Option<gpu::TextureAspect>,
+    }
+    let mut env = Env {
+        lighting_srv_aspect: None,
+    };
+
+    {
+        let mut graph = cache.begin_frame::<Env>();
+        let backbuffer = graph.import_texture(
+            "Backbuffer",
+            None,
+            gfx::TextureView::new(device.id(), "backbuffer"),
+            RgTextureDesc::d2(64, 64, gfx::Format::Rgba8),
+            ResourceStateFlags::UNDEFINED,
+            ResourceStateFlags::PRESENT,
+        );
+        let depth = graph.create_texture(
+            "SceneDepth",
+            RgTextureDesc::d2(64, 64, gfx::Format::Depth24PlusStencil8),
+        );
+        assert_eq!(
+            RgTextureDesc::d2(64, 64, gfx::Format::Depth24PlusStencil8).estimated_bytes(),
+            64 * 64 * 4
+        );
+        assert!(RgTextureDesc::d2(64, 64, gfx::Format::Depth24PlusStencil8).is_depth_format());
+        let color = graph.create_texture(
+            "SceneColor",
+            RgTextureDesc::d2(64, 64, gfx::Format::Rgba16Float),
+        );
+
+        // 1. PrePass clears both depth and stencil.
+        {
+            let mut p = graph.add_raster_pass("PrePass");
+            p.use_depth_stencil(depth, AttachmentAccess::WriteClear(1.0));
+            p.execute(|_| Ok(()));
+        }
+        // 2. GBuffer BasePass uses depth read-only + stencil write (stamps ShadingModelId).
+        {
+            let mut p = graph.add_raster_pass("GBuffer");
+            p.use_color_target(0, color, AttachmentAccess::WriteClear([0.0; 4]));
+            p.use_depth_readonly_stencil_write(depth);
+            p.execute(|ctx| {
+                let rp = ctx.render_pass()?;
+                rp.set_stencil_reference(2);
+                rp.set_stencil_reference(2); // deduplicated
+                rp.set_stencil_reference(4);
+                Ok(())
+            });
+        }
+        // 3. TiledLighting uses dual read-only DepthStencil AND samples depth as DepthOnly SRV.
+        {
+            let mut p = graph.add_raster_pass("TiledLighting");
+            let depth_srv = p.read_texture(depth, ResourceStateFlags::SHADER_READ_PS);
+            p.use_color_target(0, color, AttachmentAccess::ReadModifyWrite);
+            p.use_depth_readonly(depth);
+            p.execute(move |ctx| {
+                let view = ctx.texture_srv(depth_srv)?;
+                let desc = *view.get::<gpu::ViewDesc>(ctx.device().id())?;
+                ctx.env_mut().lighting_srv_aspect = Some(desc.aspect);
+                let rp = ctx.render_pass()?;
+                rp.set_stencil_reference(2);
+                Ok(())
+            });
+        }
+        // 4. Present pass consumes SceneColor.
+        {
+            let mut p = graph.add_raster_pass("Present");
+            let _ = p.read_texture(color, ResourceStateFlags::SHADER_READ_PS);
+            p.use_color_target(0, backbuffer, AttachmentAccess::WriteOverwrite);
+            p.execute(|_| Ok(()));
+        }
+
+        graph
+            .compile_and_execute(&device, &mut encoder, &mut env)
+            .unwrap();
+    }
+
+    assert_eq!(
+        env.lighting_srv_aspect,
+        Some(gpu::TextureAspect::Depth),
+        "sampling Depth24PlusStencil8 must automatically acquire a TextureAspect::Depth SRV view"
+    );
+
+    let cmds = encoder.finish().into_commands(device.id()).unwrap();
+    let render_passes: Vec<_> = cmds
+        .iter()
+        .filter_map(|c| match c {
+            gpu::Command::Render {
+                label,
+                depth,
+                commands,
+                ..
+            } => Some((label.as_str(), depth.as_ref(), commands)),
+            _ => None,
+        })
+        .collect();
+
+    let pre = render_passes.iter().find(|(l, _, _)| *l == "PrePass").unwrap();
+    let pre_d = pre.1.expect("PrePass depth");
+    assert_eq!(pre_d.ops, Some((gpu::LoadOp::Clear(1.0), gpu::StoreOp::Store)));
+    assert_eq!(
+        pre_d.stencil_ops,
+        Some((gpu::LoadOp::Clear(0), gpu::StoreOp::Store))
+    );
+
+    let gb = render_passes.iter().find(|(l, _, _)| *l == "GBuffer").unwrap();
+    let gb_d = gb.1.expect("GBuffer depth");
+    assert_eq!(gb_d.ops, None, "GBuffer depth must be read-only");
+    assert_eq!(
+        gb_d.stencil_ops,
+        Some((gpu::LoadOp::Load, gpu::StoreOp::Store)),
+        "GBuffer stencil must load and store"
+    );
+    let gb_refs: Vec<u32> = gb
+        .2
+        .iter()
+        .filter_map(|c| match c {
+            gpu::RenderCommand::StencilRef(r) => Some(*r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gb_refs, vec![2, 4], "duplicate stencil reference must be deduplicated");
+
+    let light = render_passes
+        .iter()
+        .find(|(l, _, _)| *l == "TiledLighting")
+        .unwrap();
+    let light_d = light.1.expect("TiledLighting depth");
+    assert_eq!(light_d.ops, None, "TiledLighting depth must be read-only");
+    assert_eq!(
+        light_d.stencil_ops, None,
+        "TiledLighting stencil must be read-only"
+    );
+}
