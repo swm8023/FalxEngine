@@ -71,9 +71,11 @@ impl ProjectManifest {
     }
 
     pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
-        toml::to_string_pretty(self)
-            .map(String::into_bytes)
-            .map_err(|e| Error(format!("serialize project.toml: {e}")))
+        crate::compact_toml::to_compact_toml_bytes(
+            self,
+            &["name", "engine_version", "entry_scene"],
+        )
+        .map_err(|e| Error(format!("serialize project.toml: {e}")))
     }
 }
 
@@ -212,13 +214,15 @@ impl RenderSettings {
         };
         let mut table: toml::Table =
             toml::from_slice(bytes).map_err(|e| Error(format!("settings/render.toml: {e}")))?;
-        table.insert(
-            "lighting_path".into(),
-            toml::Value::String(self.lighting_path.as_str().into()),
-        );
-        toml::to_string_pretty(&table)
-            .map(String::into_bytes)
-            .map_err(|e| Error(format!("serialize settings/render.toml: {e}")))
+        if self.lighting_path == LightingPath::default() {
+            table.remove("lighting_path");
+        } else {
+            table.insert(
+                "lighting_path".into(),
+                toml::Value::String(self.lighting_path.as_str().into()),
+            );
+        }
+        Ok(crate::compact_toml::to_compact_toml_bytes_table(&table))
     }
 
     /// Preserve other settings (including unknown tool-specific tables).
@@ -229,18 +233,21 @@ impl RenderSettings {
         self.post_process.validate()?;
         let mut table: toml::Table =
             toml::from_slice(bytes).map_err(|e| Error(format!("settings/render.toml: {e}")))?;
-        let value = toml::Value::try_from(self.post_process)
+        let pruned = falx_runtime::ecs::document::prune_serde_defaults(&self.post_process, &[])
             .map_err(|e| Error(format!("serialize post_process: {e}")))?;
-        table.insert("post_process".into(), value);
-        toml::to_string_pretty(&table)
-            .map(String::into_bytes)
-            .map_err(|e| Error(format!("serialize settings/render.toml: {e}")))
+        let pp_table = crate::compact_toml::json_to_toml_table(&pruned)
+            .map_err(|e| Error(format!("serialize post_process: {e}")))?;
+        if pp_table.is_empty() {
+            table.remove("post_process");
+        } else {
+            table.insert("post_process".into(), toml::Value::Table(pp_table));
+        }
+        Ok(crate::compact_toml::to_compact_toml_bytes_table(&table))
     }
 
     pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
         self.post_process.validate()?;
-        toml::to_string_pretty(self)
-            .map(String::into_bytes)
+        crate::compact_toml::to_compact_toml_bytes(self, &[])
             .map_err(|e| Error(format!("serialize settings/render.toml: {e}")))
     }
 }
@@ -278,8 +285,7 @@ impl AnimationToml {
     }
 
     pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
-        toml::to_string_pretty(self)
-            .map(String::into_bytes)
+        crate::compact_toml::to_compact_toml_bytes(self, &["uid", "name", "duration"])
             .map_err(|e| Error(format!("serialize anim.toml: {e}")))
     }
 
@@ -413,11 +419,9 @@ impl<const UI: bool> Source<UI> {
         Ok(Self(d))
     }
     pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
-        let mut d = self.0.clone();
-        d.normalize()?;
-        toml::to_string_pretty(&d)
-            .map(String::into_bytes)
-            .map_err(|e| Error(e.to_string()))
+        let compact = self.0.to_compact_value()?;
+        let table = crate::compact_toml::json_to_toml_table(&compact)?;
+        Ok(crate::compact_toml::to_compact_toml_bytes_table(&table))
     }
     pub fn referenced_uids(&self) -> Vec<AssetUid> {
         self.dependencies()
@@ -453,6 +457,7 @@ impl Source<false> {
             rotation: [0.; 3],
             scale: [1.; 3],
         });
+        row.put(Visible { value: true });
         row.put(UiDocument { asset: ui });
         row.put(Behaviors {
             bindings: vec![Binding {

@@ -138,3 +138,198 @@ fn preserve_sparse_material_slots_and_refuse_unknown_nested_ui_fields() {
         .unwrap();
     assert!(error.0.contains("widht"), "{error}");
 }
+
+#[test]
+fn unified_compact_toml_covers_all_seven_asset_types_and_prunes_defaults() {
+    use falx_build::{
+        material_v2::MaterialTomlV2,
+        meta::{AssetMeta, SubAssetMeta, TexturePlatformRule},
+        project::{AnimationToml, AnimationTrackToml, ProjectManifest, RenderSettings},
+    };
+    use falx_runtime::{
+        fileloader::{
+            cooked::{CookedPixelFormat, SamplerConfig, TrackProperty, WrapMode},
+            material_v2::{MaterialSamplerDesc, ParamValue},
+            uid::{AssetUid, ResourceKind},
+            world_streaming::{SpatialAxes, StreamingBucketConfig, WorldPartitionSettings},
+        },
+        render::{LightingPath, PostProcessSettings},
+    };
+    use std::collections::BTreeMap;
+
+    // 1. SceneToml: single-line components, version=1 & visible=true omitted, defaults pruned, enabled=false kept
+    let mut scene = SceneToml::parse("test.scene.toml", SCENE.as_bytes()).unwrap();
+    scene.world_partition = Some(WorldPartitionSettings {
+        enabled: false,
+        spatial_axes: SpatialAxes::Xz,
+        default_entity_range: 128.0,
+        buckets: StreamingBucketConfig::default_buckets(),
+        data_layers: vec![],
+    });
+    let scene_bytes = scene.to_toml_bytes().unwrap();
+    let scene_text = String::from_utf8(scene_bytes.clone()).unwrap();
+    assert!(!scene_text.contains("[entities.components.\"falx."), "{scene_text}");
+    assert!(!scene_text.contains("version = 1,"), "{scene_text}");
+    assert!(!scene_text.contains("\"falx.visibility\""), "{scene_text}");
+    assert!(scene_text.contains("\"falx.transform\" = {}"), "{scene_text}");
+    assert!(scene_text.contains("\"falx.hierarchy\" = {}"), "{scene_text}");
+    assert!(scene_text.contains("enabled = false"), "{scene_text}");
+    assert!(!scene_text.contains("spatial_axes"), "{scene_text}");
+    let scene2 = SceneToml::parse("again.scene.toml", &scene_bytes).unwrap();
+    assert_eq!(scene2.to_toml_bytes().unwrap(), scene_bytes);
+    assert_eq!(scene2.to_cooked().unwrap(), scene.to_cooked().unwrap());
+    assert_eq!(scene2.world_partition, scene.world_partition);
+
+    // 2. UiLayoutToml: compact single-line components + pruned UiStyleDef
+    let ui_src = SCENE
+        .replace("scene", "ui")
+        .replace("falx.transform", "falx.layout");
+    let ui = UiLayoutToml::parse("test.ui.toml", ui_src.as_bytes()).unwrap();
+    let ui_bytes = ui.to_toml_bytes().unwrap();
+    let ui_text = String::from_utf8(ui_bytes.clone()).unwrap();
+    assert!(ui_text.contains("\"falx.layout\" = {}"), "{ui_text}");
+    assert!(!ui_text.contains("[entities.components.\"falx."), "{ui_text}");
+    let ui2 = UiLayoutToml::parse("again.ui.toml", &ui_bytes).unwrap();
+    assert_eq!(ui2.to_toml_bytes().unwrap(), ui_bytes);
+    assert_eq!(ui2.to_cooked().unwrap(), ui.to_cooked().unwrap());
+
+    // 3. MaterialTomlV2: single-line params + pruned sampler defaults
+    let mut params = BTreeMap::new();
+    params.insert("base_color".into(), ParamValue::Vec4([0.85, 0.94, 1.0, 1.0]));
+    let mut samplers = BTreeMap::new();
+    samplers.insert(
+        "albedo".into(),
+        MaterialSamplerDesc {
+            wrap_u: WrapMode::ClampToEdge,
+            ..MaterialSamplerDesc::default()
+        },
+    );
+    let mat = MaterialTomlV2 {
+        schema_version: 2,
+        uid: AssetUid::deterministic("test", "mat_compact"),
+        shader: Some(AssetUid::deterministic("test", "shd")),
+        parent: None,
+        lock_static_switches: false,
+        render_state: Default::default(),
+        params,
+        textures: BTreeMap::new(),
+        samplers,
+        keywords: BTreeMap::new(),
+    };
+    let mat_bytes = mat.to_toml_bytes().unwrap();
+    let mat_text = String::from_utf8(mat_bytes.clone()).unwrap();
+    assert!(!mat_text.contains("[params.base_color]"), "{mat_text}");
+    assert!(
+        mat_text.contains("base_color = { type = \"vec4\", value = [0.85, 0.94, 1.0, 1.0] }"),
+        "{mat_text}"
+    );
+    assert!(mat_text.contains("albedo = { wrap_u = \"clamp_to_edge\" }"), "{mat_text}");
+    let mat2 = MaterialTomlV2::parse("mat.material.toml", &mat_bytes).unwrap();
+    assert_eq!(mat2, mat);
+    assert_eq!(mat2.to_toml_bytes().unwrap(), mat_bytes);
+
+    // 4. AssetMeta: texture (prunes partial sampler, keeps explicit platform), hdri (prunes default sizes), model (compact sub_assets)
+    let mut tex_meta = AssetMeta::new_texture(AssetUid::deterministic("test", "t"), "wall.png");
+    let tex = tex_meta.texture.as_mut().unwrap();
+    tex.sampler = SamplerConfig {
+        wrap_u: WrapMode::ClampToEdge,
+        ..SamplerConfig::default()
+    };
+    tex.platforms.insert(
+        "web".into(),
+        TexturePlatformRule {
+            format: Some(CookedPixelFormat::Rgba8UnormSrgb),
+            max_size: None,
+        },
+    );
+    let tex_bytes = tex_meta.to_toml_bytes().unwrap();
+    let tex_text = String::from_utf8(tex_bytes.clone()).unwrap();
+    assert!(tex_text.contains("sampler = { wrap_u = \"clamp_to_edge\" }"), "{tex_text}");
+    assert!(tex_text.contains("[texture.platforms]\nweb = { format = \"rgba8_unorm_srgb\" }"), "{tex_text}");
+    assert!(!tex_text.contains("[texture.platforms.web]"), "{tex_text}");
+    assert_eq!(AssetMeta::parse("wall.png.meta", &tex_bytes).unwrap(), tex_meta);
+
+    let hdri_meta = AssetMeta::new_hdri(AssetUid::deterministic("test", "h"));
+    let hdri_bytes = hdri_meta.to_toml_bytes().unwrap();
+    let hdri_text = String::from_utf8(hdri_bytes.clone()).unwrap();
+    assert!(!hdri_text.contains("skybox_size"), "{hdri_text}");
+    assert!(hdri_text.contains("[hdri]\n"), "{hdri_text}");
+    assert_eq!(AssetMeta::parse("sky.hdr.meta", &hdri_bytes).unwrap(), hdri_meta);
+
+    let model_meta = AssetMeta::new_model(
+        AssetUid::deterministic("test", "m"),
+        vec![SubAssetMeta {
+            sub_name: "cube".into(),
+            kind: ResourceKind::Mesh,
+            uid: AssetUid::deterministic("test", "cube_mesh"),
+            source_index: 0,
+            extracted_to: None,
+        }],
+    );
+    let model_bytes = model_meta.to_toml_bytes().unwrap();
+    let model_text = String::from_utf8(model_bytes.clone()).unwrap();
+    assert!(!model_text.contains("scale ="), "{model_text}");
+    assert!(!model_text.contains("generate_tangents"), "{model_text}");
+    assert!(!model_text.contains("[[model.sub_assets]]"), "{model_text}");
+    assert!(model_text.contains("sub_assets = ["), "{model_text}");
+    assert_eq!(AssetMeta::parse("box.glb.meta", &model_bytes).unwrap(), model_meta);
+
+    // 5. RenderSettings: prunes all defaults (incl. 75 PostProcessSettings fields) and preserves unknown tables
+    let mut rs = RenderSettings::default();
+    assert_eq!(rs.to_toml_bytes().unwrap(), b"");
+    rs.post_process.bloom = true;
+    let rs_bytes = rs.to_toml_bytes().unwrap();
+    let rs_text = String::from_utf8(rs_bytes.clone()).unwrap();
+    assert_eq!(rs_text, "[post_process]\nbloom = true\n");
+    assert_eq!(RenderSettings::parse(&rs_bytes).unwrap(), rs);
+
+    let with_custom = b"[custom_tool]\nflag = true\n";
+    rs.lighting_path = LightingPath::Forward;
+    let lp_bytes = rs.with_lighting_path_bytes(Some(with_custom)).unwrap();
+    let lp_text = String::from_utf8(lp_bytes.clone()).unwrap();
+    assert!(lp_text.contains("lighting_path = \"forward\""), "{lp_text}");
+    assert!(lp_text.contains("[custom_tool]\nflag = true"), "{lp_text}");
+    let pp_bytes = rs.with_post_process_bytes(Some(&lp_bytes)).unwrap();
+    let pp_text = String::from_utf8(pp_bytes.clone()).unwrap();
+    assert!(pp_text.contains("[post_process]\nbloom = true\n"), "{pp_text}");
+    assert!(pp_text.contains("[custom_tool]\nflag = true"), "{pp_text}");
+    // Resetting post_process back to defaults removes [post_process] while preserving [custom_tool]
+    rs.post_process = PostProcessSettings::default();
+    let pp_reset = rs.with_post_process_bytes(Some(&pp_bytes)).unwrap();
+    let pp_reset_text = String::from_utf8(pp_reset).unwrap();
+    assert!(!pp_reset_text.contains("post_process"), "{pp_reset_text}");
+    assert!(pp_reset_text.contains("[custom_tool]\nflag = true"), "{pp_reset_text}");
+
+    // 6. ProjectManifest: header keys preserved, compact output
+    let manifest = ProjectManifest {
+        name: "Demo".into(),
+        engine_version: "0.2".into(),
+        entry_scene: AssetUid::deterministic("test", "entry"),
+        editor_startup_scene: None,
+        default_environment: None,
+        default_font: None,
+    };
+    let pm_bytes = manifest.to_toml_bytes().unwrap();
+    let pm_text = String::from_utf8(pm_bytes.clone()).unwrap();
+    assert!(pm_text.contains("engine_version = \"0.2\""), "{pm_text}");
+    assert_eq!(ProjectManifest::parse(&pm_bytes).unwrap(), manifest);
+
+    // 7. AnimationToml: skips default looping=true, keeps times/values single-line
+    let anim = AnimationToml {
+        uid: AssetUid::deterministic("test", "anim"),
+        name: "Spin".into(),
+        duration: 1.0,
+        looping: true,
+        tracks: vec![AnimationTrackToml {
+            target_node: "Cube".into(),
+            property: TrackProperty::RotationQuat,
+            times: vec![0.0, 0.5, 1.0],
+            values: vec![[0.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        }],
+    };
+    let anim_bytes = anim.to_toml_bytes().unwrap();
+    let anim_text = String::from_utf8(anim_bytes.clone()).unwrap();
+    assert!(!anim_text.contains("looping"), "{anim_text}");
+    assert!(anim_text.contains("times = [0.0, 0.5, 1.0]\n"), "{anim_text}");
+    assert_eq!(AnimationToml::parse("spin.anim.toml", &anim_bytes).unwrap(), anim);
+}

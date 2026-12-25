@@ -3277,4 +3277,47 @@ mod tests {
         );
         assert!(saved_main.world_partition.is_some());
     }
+
+    #[test]
+    fn compact_scene_save_and_reload_preserves_full_inspector_fields() {
+        let mut editor = Editor::new(DirectoryProject::new("CompactInspector"));
+        editor.acknowledge_save();
+        let cam_id = editor.add_entity("empty", None, None).unwrap();
+        editor
+            .change_component(
+                cam_id,
+                "falx.camera",
+                Some(json!({"eye": [0.0, 2.0, 5.0], "look_at": [0.0, 0.0, 0.0]})),
+            )
+            .unwrap();
+        let light_id = editor.add_entity("empty", None, None).unwrap();
+        editor
+            .change_component(light_id, "falx.light", Some(json!({"kind": "directional"})))
+            .unwrap();
+        // Flush scene to compact TOML on disk, then re-open from ZIP to simulate full reload.
+        let zip = editor.project.to_zip_bytes().unwrap();
+        let main_path = editor.project.active_scene_path().unwrap();
+        let raw_toml = String::from_utf8(editor.project.files[&main_path].clone()).unwrap();
+        assert!(!raw_toml.contains("[entities.components.\"falx."), "{raw_toml}");
+        assert!(!raw_toml.contains("\"falx.visibility\""), "{raw_toml}");
+        assert!(!raw_toml.contains("version = 1,"), "{raw_toml}");
+
+        let reopened = Editor::new(DirectoryProject::from_zip_bytes(&zip).unwrap());
+        let state: Value = serde_json::from_str(&reopened.state_json()).unwrap();
+        let entities = state["scene"]["entities"].as_array().unwrap();
+        let cam = entities.iter().find(|e| e["id"] == cam_id).unwrap();
+        let cam_comp = &cam["components"]["falx.camera"];
+        assert!(cam_comp.get("is_main").is_some(), "is_main must be hydrated in inspector: {cam_comp}");
+        assert!(cam_comp.get("fov_y").is_some(), "fov_y must be hydrated in inspector: {cam_comp}");
+        assert!(cam_comp.get("near").is_some(), "near must be hydrated in inspector: {cam_comp}");
+        assert!(cam_comp.get("far").is_some(), "far must be hydrated in inspector: {cam_comp}");
+        assert!(cam_comp.get("exposure").is_some(), "exposure must be hydrated in inspector: {cam_comp}");
+        assert_eq!(cam["visible"], json!(true));
+
+        let light = entities.iter().find(|e| e["id"] == light_id).unwrap();
+        let light_comp = &light["components"]["falx.light"];
+        assert!(light_comp.get("cast_shadow").is_some(), "cast_shadow must be hydrated: {light_comp}");
+        assert!(light_comp.get("shadow_bias").is_some(), "shadow_bias must be hydrated: {light_comp}");
+        assert!(light_comp.get("intensity").is_some(), "intensity must be hydrated: {light_comp}");
+    }
 }

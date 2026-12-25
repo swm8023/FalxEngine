@@ -1,3 +1,4 @@
+pub mod compact_toml;
 pub mod compress;
 pub mod cook;
 pub mod ibl;

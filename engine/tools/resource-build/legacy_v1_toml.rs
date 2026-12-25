@@ -331,8 +331,7 @@ impl MaterialToml {
     }
 
     pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
-        toml::to_string_pretty(self)
-            .map(String::into_bytes)
+        crate::compact_toml::to_compact_toml_bytes_raw(self)
             .map_err(|e| Error(format!("serialize material.toml: {e}")))
     }
 
