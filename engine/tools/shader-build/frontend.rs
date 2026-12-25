@@ -927,6 +927,7 @@ pub fn parse_surface_wesl(
                             hidden,
                             visible_if,
                             widget,
+                            ui_meta: None,
                         });
                     }
                 } else {
