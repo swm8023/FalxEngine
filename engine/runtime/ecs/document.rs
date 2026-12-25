@@ -213,6 +213,8 @@ pub struct Descriptor {
     #[serde(skip)]
     pub validate: fn(&Value) -> Result<()>,
     #[serde(skip)]
+    pub canonicalize: fn(&Value) -> Result<Value>,
+    #[serde(skip)]
     pub compact: fn(&Value) -> Result<Value>,
 }
 #[derive(Default)]
@@ -255,6 +257,7 @@ impl Registry {
                 },
                 read: |w, e| w.get::<T>(e).map(encode).transpose(),
                 validate: |v| decode::<T>(v).map(|_| ()),
+                canonicalize: |v| encode(&decode::<T>(v)?),
                 compact: compact_component::<T>,
             },
         );
@@ -408,16 +411,19 @@ impl Document {
         let mut records = BTreeMap::new();
         let mut siblings: BTreeMap<Option<u32>, BTreeMap<u32, u32>> = BTreeMap::new();
         ensure(self.next_id > 0, "invalid next_id")?;
-        for e in &self.entities {
+        for e in &mut self.entities {
             ensure(
-                e.id > 0 && e.id < self.next_id && records.insert(e.id, e).is_none(),
+                e.id > 0 && e.id < self.next_id && !records.contains_key(&e.id),
                 &format!("invalid or duplicate entity {}", e.id),
             )?;
-            for (k, v) in &e.components {
-                registry()
+            for (k, v) in &mut e.components {
+                *v = registry()
                     .get(k)
-                    .and_then(|d| (d.validate)(v))
+                    .and_then(|d| (d.canonicalize)(v))
                     .map_err(|err| Error(format!("entity {} {k}: {err}", e.id)))?;
+            }
+            if !e.components.contains_key(Visible::KEY) {
+                e.put(Visible { value: true });
             }
             let h = e.require::<Hierarchy>()?;
             ensure(
@@ -457,6 +463,7 @@ impl Document {
                     Error(format!("entity {} {}: {err}", e.id, HlodProxySpec::KEY))
                 })?;
             }
+            records.insert(e.id, e.clone());
         }
         for id in siblings.keys().flatten() {
             ensure(records.contains_key(id), &format!("missing parent {id}"))?;
@@ -469,7 +476,7 @@ impl Document {
             .collect();
         let mut ordered = Vec::with_capacity(records.len());
         while let Some(id) = pending.pop() {
-            ordered.push(records.remove(&id).unwrap().clone());
+            ordered.push(records.remove(&id).unwrap());
             if let Some(children) = siblings.remove(&Some(id)) {
                 pending.extend(children.into_values().rev());
             }

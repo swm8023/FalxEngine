@@ -98,8 +98,7 @@ impl MaterialTomlV2 {
     }
 
     pub fn to_toml_bytes(&self) -> Result<Vec<u8>> {
-        toml::to_string_pretty(self)
-            .map(String::into_bytes)
+        crate::compact_toml::to_compact_toml_bytes(self, &["schema_version", "uid"])
             .map_err(|e| Error(format!("serialize material v2 toml: {e}")))
     }
 

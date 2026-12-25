@@ -513,6 +513,7 @@ impl FilterMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SamplerConfig {
     pub wrap_u: WrapMode,
     pub wrap_v: WrapMode,
