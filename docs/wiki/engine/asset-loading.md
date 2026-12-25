@@ -58,9 +58,9 @@ falx-cli build-cloud --platform android --project examples/gameplay-ui-demo
 
 ### 渲染和加载如何并行
 
-Windows 的[会话时钟](../../../engine/launchers/editor-win/session.rs)在视口可见时按约 60 Hz 尝试渲染。有在途读取时，下一帧前预留本帧渲染用时的四分之一，最多 16.7 ms，用于继续合入成品或响应编辑命令。若本帧原有的空闲时间足够，则沿用原定帧间隔。页面提供窗口尺寸并查询帧号、HUD 和覆盖层几何。暂停页面查询时，原生视口仍可提交帧。视口尺寸为零时停止绘制，资源队列继续运行。
+Windows 的[会话时钟](../../../engine/launchers/editor-win/session.rs)在视口可绘制时按约 60 Hz 尝试渲染。会话在绘制期间[请求 1 ms 计时精度](https://learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timebeginperiod)，停止绘制或退出后释放请求。`recv_timeout` 允许编辑命令提前唤醒会话。Profiler 中 `Frame::Tick` 只覆盖帧内工作，实际调度间隔要看相邻两次 Tick 的开始时间。有在途读取时，下一帧前预留本帧渲染用时的四分之一，最多 16.7 ms，用于继续合入成品或响应编辑命令。若本帧原有的空闲时间足够，则沿用原定帧间隔。页面提供窗口尺寸并查询帧号、HUD 和覆盖层几何。暂停页面查询时，原生视口仍可提交帧。视口尺寸为零时停止绘制，资源队列继续运行。
 
-[图形管线队列](../../../engine/runtime/rhi/wgpu/pipeline_jobs.rs) 在原生平台使用两个专用线程，WebGPU 使用 `createRenderPipelineAsync`。Web 宿主先提交每种片元程序和常量组合的首个管线，再提交其光栅状态变体。各变体保留独立的布局、深度和混合状态。[渲染器](../../../engine/runtime/render/pipeline/pipeline.rs) 只轮询完成状态，按确定顺序分配排序 ID。依赖的深度、阴影或全屏管线未完成时保留上一帧，Forward 列表可先提交已就绪的绘制。已经出画的会话在热更新时继续使用旧库，候选库的当前绘制管线就绪后再替换。单次离屏验证使用同步创建。
+[图形管线队列](../../../engine/runtime/rhi/wgpu/pipeline_jobs.rs) 在原生平台复用 `AsyncComputeTaskPool`，WebGPU 使用 `createRenderPipelineAsync`。交互帧的必要系统管线未就绪时，[渲染器](../../../engine/runtime/render/pipeline/pipeline.rs) 保留上一帧。材质管线由[实际可见的绘制列表按需请求](shader-and-material.md#从材质到绘制管线)。同一视图的子网格在深度和颜色管线都就绪后绘制，未完成的阴影图下一帧重绘。热更新时先用候选库检查必要系统管线，切换后首次使用的材质可能稍后显示。纯离屏帧同步创建管线。
 
 验收时分开记录三项数据。首帧按第一次成功提交或桌面视口帧号递增计时。资源收敛看 `assetsSettled`、加载总数和失败数。当前画面所需的图形管线看 `psoWarm`。比较材质像素前应同时等资源和管线就绪。桌面端从点击连接开始测量并注明 PC 缓存状态，浏览器从页面导航开始测量。两端的起点和资源格式不同。
 

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::{num::NonZeroIsize, sync::mpsc, thread, time::Duration};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
+    Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod},
     UI::WindowsAndMessaging::{PostMessageW, WM_APP},
 };
 
@@ -90,6 +91,25 @@ impl Session {
     }
 }
 
+// A coarse recv_timeout can stretch a 16.67 ms frame to two timer ticks.
+// Keep commands interruptible and request finer waits only while drawing.
+struct FrameTimer(bool);
+
+impl FrameTimer {
+    fn acquire() -> Self {
+        Self(unsafe { timeBeginPeriod(1) } == TIMERR_NOERROR)
+    }
+}
+
+impl Drop for FrameTimer {
+    fn drop(&mut self) {
+        if self.0 {
+            // Match each successful request even on disconnect or render failure.
+            unsafe { timeEndPeriod(1) };
+        }
+    }
+}
+
 // If presentation takes longer than the frame period, a fixed deadline
 // would allow just one asset batch before the next draw. Give the pump and
 // editor commands a bounded share of the session while reads are in flight.
@@ -117,12 +137,18 @@ pub fn start(hwnd: isize, project: Project, channel: Channel) -> Session {
         let mut latest = None;
         let mut size = (0, 0);
         let mut next = Instant::now();
+        let mut timer = None;
         let mut failure = None;
         loop {
             if failure.is_none() {
                 stream.pump();
             }
             let drawing = stream.opened && size.0 > 0 && size.1 > 0 && failure.is_none();
+            if drawing {
+                timer.get_or_insert_with(FrameTimer::acquire);
+            } else {
+                timer = None;
+            }
             if drawing && Instant::now() >= next {
                 // Keep presenting when WebView2 is busy rendering panels or throttled.
                 let start = Instant::now();
