@@ -704,7 +704,7 @@ mod tests {
         let stopped_flag = {
             let mut s = app.play_session.take().unwrap();
             let w = app.worlds.get_mut(&WorldId(1)).unwrap();
-            s.stop_host(w, &app.assets);
+            s.stop_host(w, &app.assets, &mut app.lifecycle);
             s.instance.get("stopped").cloned()
         };
         assert_eq!(stopped_flag, Some(GameplayValue::Bool(true)));
@@ -1023,6 +1023,7 @@ mod tests {
         play.step_gameplay(
             w,
             &app.assets,
+            &mut app.lifecycle,
             &[UiEvent::Click {
                 id: "start_btn".into(),
                 entity: target,
@@ -1037,7 +1038,7 @@ mod tests {
             1
         );
         w.ecs.entity_mut(first).remove::<UiDocument>();
-        play.reconcile_ui(w, &app.assets);
+        play.reconcile_ui(w, &app.assets, &mut app.lifecycle);
         assert_eq!(
             w.ecs
                 .query::<&UiId>()

@@ -73,7 +73,9 @@ impl<'de, T> Deserialize<'de> for SoftAssetRef<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    crate::ecs::Component, Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetLoadMode {
     /// Leases heavy render assets only when the entity is inside an active streaming box and visible.
@@ -382,6 +384,34 @@ impl AssetLifecycleManager {
         lease
     }
 
+    /// Re-queues an already-leased asset whose GPU/CPU residency was evicted externally.
+    pub fn request_reload(&mut self, uid: AssetUid, kind: ResourceKind, priority: u8) {
+        if uid.is_nil() || builtin_uids::is_builtin(uid) {
+            return;
+        }
+        let Some(entry) = self.entries.get_mut(&(uid, kind)) else {
+            return;
+        };
+        if matches!(
+            entry.state,
+            AssetResidencyState::Unloaded
+                | AssetResidencyState::Evicting { .. }
+                | AssetResidencyState::Failed { .. }
+        ) {
+            let required = entry.required;
+            entry.state = AssetResidencyState::Queued {
+                priority,
+                ticket: 0,
+            };
+            self.pending_actions.push(LifecycleAction::RequestLoad {
+                uid,
+                kind,
+                priority,
+                required,
+            });
+        }
+    }
+
     pub fn release_lease(&mut self, lease: AssetLease) {
         let Some((uid, kind)) = self.active_leases.remove(&lease.lease_id) else {
             return;
@@ -482,6 +512,28 @@ impl AssetLifecycleManager {
         out
     }
 
+    pub fn is_group_gpu_ready(&self, name: &str) -> bool {
+        self.group_progress(name).is_gpu_ready()
+    }
+
+    pub fn is_gpu_ready(&self, uid: AssetUid, kind: ResourceKind) -> bool {
+        if uid.is_nil() || builtin_uids::is_builtin(uid) {
+            return true;
+        }
+        self.entries
+            .get(&(uid, kind))
+            .is_some_and(|e| e.state.is_gpu_ready())
+    }
+
+    pub fn is_cpu_or_gpu_ready(&self, uid: AssetUid, kind: ResourceKind) -> bool {
+        if uid.is_nil() || builtin_uids::is_builtin(uid) {
+            return true;
+        }
+        self.entries
+            .get(&(uid, kind))
+            .is_some_and(|e| e.state.is_cpu_ready())
+    }
+
     pub fn on_queued(&mut self, uid: AssetUid, kind: ResourceKind, priority: u8, ticket: u64) {
         let entry = self.ensure_entry(uid, kind);
         entry.state = AssetResidencyState::Queued { priority, ticket };
@@ -539,7 +591,10 @@ impl AssetLifecycleManager {
             GpuResidencyEvent::Evicted { uid, kind } => {
                 if let Some(entry) = self.entries.get_mut(&(uid, kind)) {
                     entry.gpu_bytes = 0;
-                    if matches!(entry.state, AssetResidencyState::Evicting { .. }) {
+                    if matches!(
+                        entry.state,
+                        AssetResidencyState::Evicting { .. } | AssetResidencyState::GpuReady { .. }
+                    ) {
                         entry.state = AssetResidencyState::Unloaded;
                     }
                 }

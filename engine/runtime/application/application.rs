@@ -1,6 +1,6 @@
 use crate::ecs::{EcsWorldExt, ecs_stage};
-use crate::fileloader::cooked::SceneAsset;
-use crate::fileloader::uid::AssetUid;
+use crate::fileloader::cooked::{SceneAsset, SectionAsset, WorldManifest};
+use crate::fileloader::uid::{AssetUid, ResourceKind};
 use crate::foundation::{
     CameraPose, Error, PipelineId, Result, TargetId, Transform, ViewId, WorldId, ensure,
 };
@@ -10,7 +10,11 @@ use crate::render::{
     Frame, PostProcessSettings, RenderCamera, RenderPipeline, RenderScene, RenderTarget,
     SceneDelta, TargetKind, extract_world_delta, render_frame,
 };
-use crate::scene::{AssetStore, Camera, LocalTransform, World};
+use crate::scene::{
+    AssetBudgetConfig, AssetLifecycleManager, AssetStore, Camera, GpuResidencyEvent,
+    LifecycleAction, LocalTransform, StreamingStepOutput, World, step_lod_residency_and_cut,
+    step_streaming_buckets,
+};
 use crate::ui::{
     UiPass, ensure_ui_resources, extract_ui_draw_list, process_ui_interaction, update_ui_layout,
 };
@@ -25,12 +29,15 @@ pub mod browser;
 
 pub struct Application {
     pub assets: AssetStore,
+    pub lifecycle: AssetLifecycleManager,
     pub worlds: BTreeMap<WorldId, World>,
     pub render_scenes: HashMap<WorldId, RenderScene>,
     pub pipelines: HashMap<PipelineId, RenderPipeline>,
     pub targets: HashMap<TargetId, RenderTarget>,
     pub active_world: Option<WorldId>,
     pub play_session: Option<PlaySession>,
+    pending_gpu_evictions: Vec<(AssetUid, ResourceKind)>,
+    pending_streaming_outputs: Vec<(WorldId, StreamingStepOutput)>,
     pending_input_events: Vec<InputEvent>,
     viewport_dpi_scale: f32,
     pending_ui_passes: Vec<UiPass>,
@@ -45,12 +52,15 @@ impl Default for Application {
         pipelines.insert(PipelineId(2), RenderPipeline::forward_pbr(PipelineId(2)));
         Self {
             assets: AssetStore::default(),
+            lifecycle: AssetLifecycleManager::default(),
             worlds: BTreeMap::new(),
             render_scenes: HashMap::new(),
             pipelines,
             targets: HashMap::new(),
             active_world: None,
             play_session: None,
+            pending_gpu_evictions: Vec::new(),
+            pending_streaming_outputs: Vec::new(),
             pending_input_events: Vec::new(),
             viewport_dpi_scale: 1.0,
             pending_ui_passes: Vec::new(),
@@ -62,11 +72,94 @@ impl Default for Application {
 }
 
 impl Application {
+    pub fn set_asset_budget(&mut self, budget: AssetBudgetConfig) {
+        self.lifecycle.budget = budget;
+    }
+
+    pub fn apply_gpu_residency_events(&mut self, events: impl IntoIterator<Item = GpuResidencyEvent>) {
+        for ev in events {
+            self.lifecycle.on_gpu_event(ev);
+        }
+    }
+
+    pub fn drain_lifecycle_actions(&mut self) -> Vec<LifecycleAction> {
+        self.lifecycle.drain_actions()
+    }
+
+    pub fn drain_gpu_evictions(&mut self) -> Vec<(AssetUid, ResourceKind)> {
+        std::mem::take(&mut self.pending_gpu_evictions)
+    }
+
+    pub fn drain_streaming_outputs(&mut self) -> Vec<(WorldId, StreamingStepOutput)> {
+        std::mem::take(&mut self.pending_streaming_outputs)
+    }
+
+    fn apply_evicted_assets(&mut self, evicted: Vec<(AssetUid, ResourceKind)>) {
+        for (uid, kind) in evicted {
+            self.assets.evict_uid(kind, uid);
+            self.pending_gpu_evictions.push((uid, kind));
+        }
+    }
+
+    pub fn reclaim_unused_now(&mut self) -> Vec<(AssetUid, ResourceKind)> {
+        let evicted = self.lifecycle.evict_unused_now(self.number);
+        self.apply_evicted_assets(evicted.clone());
+        evicted
+    }
+
     pub fn load_scene_asset(&mut self, scene: &SceneAsset, width: u32, height: u32) -> Result<()> {
+        for world in self.worlds.values_mut() {
+            world.release_all_leases(&mut self.lifecycle);
+        }
+        self.reclaim_unused_now();
+
         let id = WorldId(1);
         let target = TargetId(1);
         let world =
             World::from_scene_asset(id, scene, &self.assets, width, height, target, ViewId(1))?;
+        self.worlds.clear();
+        self.render_scenes.clear();
+        self.targets.clear();
+        self.worlds.insert(id, world);
+        self.render_scenes.insert(id, RenderScene::new(id));
+        self.targets.insert(
+            target,
+            RenderTarget {
+                id: target,
+                width: width.max(1),
+                height: height.max(1),
+                kind: TargetKind::Present,
+            },
+        );
+        self.active_world = Some(id);
+        self.last_tick = None;
+        Ok(())
+    }
+
+    pub fn load_world_manifest(
+        &mut self,
+        manifest: WorldManifest,
+        persistent_section: &SectionAsset,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        for world in self.worlds.values_mut() {
+            world.release_all_leases(&mut self.lifecycle);
+        }
+        self.reclaim_unused_now();
+
+        let id = WorldId(1);
+        let target = TargetId(1);
+        let world = World::from_world_manifest(
+            id,
+            manifest,
+            persistent_section,
+            &self.assets,
+            width,
+            height,
+            target,
+            ViewId(1),
+        )?;
         self.worlds.clear();
         self.render_scenes.clear();
         self.targets.clear();
@@ -93,10 +186,49 @@ impl Application {
         width: u32,
         height: u32,
     ) -> Result<()> {
+        if let Some(old_world) = self.worlds.get_mut(&world_id) {
+            old_world.release_all_leases(&mut self.lifecycle);
+            self.reclaim_unused_now();
+        }
         let target = TargetId(1);
         let world = World::from_scene_asset(
             world_id,
             scene,
+            &self.assets,
+            width,
+            height,
+            target,
+            ViewId(world_id.0),
+        )?;
+        self.worlds.insert(world_id, world);
+        self.render_scenes
+            .insert(world_id, RenderScene::new(world_id));
+        self.targets.entry(target).or_insert(RenderTarget {
+            id: target,
+            width: width.max(1),
+            height: height.max(1),
+            kind: TargetKind::Present,
+        });
+        Ok(())
+    }
+
+    pub fn load_world_manifest_in_slot(
+        &mut self,
+        world_id: WorldId,
+        manifest: WorldManifest,
+        persistent_section: &SectionAsset,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        if let Some(old_world) = self.worlds.get_mut(&world_id) {
+            old_world.release_all_leases(&mut self.lifecycle);
+            self.reclaim_unused_now();
+        }
+        let target = TargetId(1);
+        let world = World::from_world_manifest(
+            world_id,
+            manifest,
+            persistent_section,
             &self.assets,
             width,
             height,
@@ -311,7 +443,7 @@ impl Application {
         if let Some(mut existing) = self.play_session.take()
             && let Some(world) = self.worlds.get_mut(&existing.config.world_id)
         {
-            existing.stop_host(world, &self.assets);
+            existing.stop_host(world, &self.assets, &mut self.lifecycle);
         }
 
         let world_id = config.world_id;
@@ -345,11 +477,15 @@ impl Application {
         if let Some(mut session) = self.play_session.take() {
             let wid = session.config.world_id;
             if let Some(world) = self.worlds.get_mut(&wid) {
-                session.stop_host(world, &self.assets);
+                session.stop_host(world, &self.assets, &mut self.lifecycle);
+                if wid == WORLD_PLAY {
+                    world.release_all_leases(&mut self.lifecycle);
+                }
             }
             if wid == WORLD_PLAY {
                 self.worlds.remove(&wid);
                 self.render_scenes.remove(&wid);
+                self.reclaim_unused_now();
             }
         }
         self.pending_input_events.clear();
@@ -382,7 +518,7 @@ impl Application {
         if let Some(session) = self.play_session.as_mut()
             && let Some(old_world) = self.worlds.get_mut(&world_id)
         {
-            session.stop_host(old_world, &self.assets);
+            session.stop_host(old_world, &self.assets, &mut self.lifecycle);
         }
 
         let (width, height) = self
@@ -405,7 +541,7 @@ impl Application {
             ensure_ui_resources(&mut world.ecs);
             if let Some(session) = self.play_session.as_mut() {
                 session.bind_scene(Some(next_uid), &next_scene);
-                session.reconcile_ui(world, &self.assets);
+                session.reconcile_ui(world, &self.assets, &mut self.lifecycle);
             }
         }
 
@@ -418,6 +554,7 @@ impl Application {
         crate::profile_set_frame!(self.number);
         crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::Tick", self.number);
         ensure(dt.is_finite() && dt >= 0., "invalid frame interval")?;
+        self.lifecycle.set_frame(self.number);
         self.pending_ui_passes.clear();
 
         // Check if an active PlaySession owns the active world.
@@ -475,7 +612,7 @@ impl Application {
                     // Stage 2: Mount initial UI + pre-layout + UI HitTest / Widget State Machines
                     ecs_stage!(w, "reconcile_ui", {
                         ensure_ui_resources(&mut w.ecs);
-                        session.reconcile_ui(w, &self.assets);
+                        session.reconcile_ui(w, &self.assets, &mut self.lifecycle);
                     });
                     ecs_stage!(
                         w,
@@ -497,7 +634,13 @@ impl Application {
                         ecs_stage!(
                             w,
                             "step_gameplay",
-                            session.step_gameplay(w, &self.assets, &ui_events, dt)
+                            session.step_gameplay(
+                                w,
+                                &self.assets,
+                                &mut self.lifecycle,
+                                &ui_events,
+                                dt
+                            )
                         );
                     }
                 }
@@ -598,6 +741,17 @@ impl Application {
                 }
             }
             let cam_dt = if is_play_world { play_sim_dt } else { dt };
+            // Layer 2 + Layer 3 ECS streaming & atomic LOD/Proxy cut evaluation prior to RenderScene sync.
+            let stream_out = step_streaming_buckets(w, &self.assets, &mut self.lifecycle);
+            if !stream_out.sections_to_request.is_empty()
+                || !stream_out.sections_to_cancel.is_empty()
+                || !stream_out.sections_mounted.is_empty()
+                || !stream_out.sections_unmounted.is_empty()
+            {
+                self.pending_streaming_outputs.push((wid, stream_out));
+            }
+            step_lod_residency_and_cut(w, &self.assets, &mut self.lifecycle);
+
             let delta = {
                 crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::SceneSync", self.number);
                 ecs_stage!(
@@ -663,6 +817,9 @@ impl Application {
             }
             extracted.push((delta, cameras));
         }
+        // Layer 1 Grace TTL + Soft/Hard CPU & VRAM LRU eviction pump.
+        let evicted = self.lifecycle.pump_evictions(self.number);
+        self.apply_evicted_assets(evicted);
         Ok(extracted)
     }
 
