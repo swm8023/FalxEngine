@@ -4,6 +4,7 @@ use crate::{
     fileloader::uid::AssetUid,
     foundation::{Error, Result, ensure},
 };
+pub use crate::foundation::property_meta::{ComponentMeta, FieldHint, PropertyUiMeta};
 pub use falx_component_macros::FalxComponent;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
@@ -15,39 +16,12 @@ use std::{
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PersistentId(pub u32);
 
-#[derive(Serialize)]
-pub struct FieldHint {
-    pub field: &'static str,
-    pub label: &'static str,
-    pub min: Option<f64>,
-    pub max: Option<f64>,
-    pub color: bool,
-    pub choices: &'static [&'static str],
-}
-impl FieldHint {
-    fn validate(&self, value: &Value) -> Result<()> {
-        if self.min.is_some() || self.max.is_some() {
-            ensure(
-                value.as_f64().is_some_and(|x| {
-                    self.min.is_none_or(|v| x >= v) && self.max.is_none_or(|v| x <= v)
-                }),
-                &format!("{} outside declared range", self.field),
-            )?;
-        }
-        if !self.choices.is_empty() {
-            ensure(
-                value.as_str().is_some_and(|s| self.choices.contains(&s)),
-                &format!("invalid choice for {}", self.field),
-            )?;
-        }
-        Ok(())
-    }
-}
 pub trait FalxComponent: Component + Serialize + DeserializeOwned {
     const KEY: &'static str;
     const VERSION: u32;
     const ADDABLE: bool;
     const PERSISTENT: bool;
+    const META: ComponentMeta = ComponentMeta::EMPTY;
     const HINTS: &'static [FieldHint] = &[];
     const FIELDS: &'static [(&'static str, &'static str)];
     fn init_transients(values: &mut Map<String, Value>) -> Result<()>;
@@ -69,7 +43,7 @@ fn decode<T: FalxComponent>(data: &Value) -> Result<T> {
     }
     for hint in T::HINTS {
         if let Some(v) = map.get(hint.field) {
-            hint.validate(v)?;
+            hint.validate_value(v)?;
         }
     }
     T::init_transients(&mut map)?;
@@ -109,6 +83,7 @@ pub struct Descriptor {
     pub key: &'static str,
     pub version: u32,
     pub addable: bool,
+    pub meta: ComponentMeta,
     pub hints: &'static [FieldHint],
     pub fields: &'static [(&'static str, &'static str)],
     #[serde(skip)]
@@ -136,10 +111,7 @@ impl Registry {
             )?;
         }
         for hint in T::HINTS {
-            ensure(
-                hint.min.zip(hint.max).is_none_or(|(lo, hi)| lo <= hi),
-                "invalid field range",
-            )?;
+            hint.validate_definition()?;
         }
         if !T::PERSISTENT {
             return Ok(());
@@ -150,6 +122,7 @@ impl Registry {
                 key: T::KEY,
                 version: T::VERSION,
                 addable: T::ADDABLE,
+                meta: T::META,
                 fields: T::FIELDS,
                 hints: T::HINTS,
                 insert: |w, e, v| {
@@ -544,6 +517,107 @@ mod registry_tests {
         let item = w.get::<Sprite>(e).unwrap();
         assert_eq!(item.time, 0.);
         assert_eq!(item.speed, 2.);
+    }
+
+    /// 演示用增强元数据组件
+    #[derive(Serialize, Deserialize, Component, FalxComponent)]
+    #[falx(
+        key = "test.rich_component",
+        version = 1,
+        addable,
+        label = "增强测试组件",
+        category = "工具",
+        icon = "sparkles",
+        order = 42
+    )]
+    struct RichComponent {
+        /// 自动提取的字段说明
+        #[falx(
+            label = "速率",
+            group = "运动",
+            group_order = 10,
+            order = 5,
+            widget = "slider",
+            min = 0.0,
+            max = 100.0,
+            step = 0.5,
+            speed = 0.25,
+            unit = "m/s"
+        )]
+        rate: f32,
+        /// 这段注释会被显式 tooltip 覆盖
+        #[falx(
+            label = "覆盖说明",
+            group = "外观",
+            tooltip = "显式优先级更高",
+            color,
+            hdr,
+            visible_if = "rate > 0"
+        )]
+        glow: [f32; 3],
+        #[falx(
+            label = "渲染层",
+            group = "渲染",
+            widget = "bitflags",
+            flags = "默认,角色,阴影"
+        )]
+        layers: u32,
+        #[falx(label = "只读标识", read_only, hidden)]
+        tag: String,
+    }
+
+    #[test]
+    fn extended_component_meta_and_hints_serialize_and_validate() {
+        let mut reg = Registry::default();
+        reg.register::<RichComponent>().unwrap();
+        let d = reg.get("test.rich_component").unwrap();
+        assert_eq!(d.meta.label, "增强测试组件");
+        assert_eq!(d.meta.category, "工具");
+        assert_eq!(d.meta.icon, "sparkles");
+        assert_eq!(d.meta.description, "演示用增强元数据组件");
+        assert_eq!(d.meta.order, 42);
+
+        let rate = d.hints.iter().find(|h| h.field == "rate").unwrap();
+        assert_eq!(rate.label, "速率");
+        assert_eq!(rate.group, "运动");
+        assert_eq!(rate.group_order, Some(10));
+        assert_eq!(rate.order, Some(5));
+        assert_eq!(rate.tooltip, "自动提取的字段说明");
+        assert_eq!(rate.widget, "slider");
+        assert_eq!(rate.step, Some(0.5));
+        assert_eq!(rate.speed, Some(0.25));
+        assert_eq!(rate.unit, "m/s");
+
+        let glow = d.hints.iter().find(|h| h.field == "glow").unwrap();
+        assert_eq!(glow.tooltip, "显式优先级更高");
+        assert!(glow.color && glow.hdr);
+        assert_eq!(glow.visible_if, "rate > 0");
+
+        let layers = d.hints.iter().find(|h| h.field == "layers").unwrap();
+        assert_eq!(layers.widget, "bitflags");
+        assert_eq!(layers.flags, &["默认", "角色", "阴影"]);
+
+        let tag = d.hints.iter().find(|h| h.field == "tag").unwrap();
+        assert!(tag.read_only && tag.hidden);
+
+        // Serialized JSON matches PropertyUiMeta shape
+        let wire = serde_json::to_value(rate).unwrap();
+        assert_eq!(wire["field"], "rate");
+        assert_eq!(wire["widget"], "slider");
+        assert_eq!(wire["unit"], "m/s");
+        assert_eq!(wire["tooltip"], "自动提取的字段说明");
+    }
+
+    #[test]
+    fn invalid_hint_metadata_is_rejected_on_register() {
+        #[derive(Serialize, Deserialize, Component, FalxComponent)]
+        #[falx(key = "test.bad_step", addable)]
+        struct BadStep {
+            #[falx(step = 0.0)]
+            x: f32,
+        }
+        let mut reg = Registry::default();
+        assert!(reg.register::<BadStep>().is_err());
     }
 }
 #[cfg(test)]

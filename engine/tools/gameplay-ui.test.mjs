@@ -116,6 +116,14 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
   const root = await mkdtemp("build/verification/gameplay-ui-pie-");
   const projectDir = resolve(root, "gameplay-ui-demo");
   await copyFreshProject("examples/gameplay-ui-demo", projectDir);
+  const titleBehaviorPath = resolve(projectDir, "gameplay/title_mode.rs");
+  const titleBehaviorOrig = await readFile(titleBehaviorPath, "utf8");
+  await writeFile(
+    titleBehaviorPath,
+    '// @ui { "label": "旋转速度", "widget": "slider", "min": 0, "max": 10, "unit": "rad/s", "tooltip": "每秒绕 Y 轴旋转速度" }\n' +
+      "// @property spin_speed float = 1.25\n" +
+      titleBehaviorOrig
+  );
   const cli = buildCli();
   const server = await start(cli, ["serve", "--project", projectDir, "--port", "0", "--host", "127.0.0.1"]);
   let browser;
@@ -137,8 +145,20 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
     await page.locator('[data-folder="/gameplay"]').waitFor({ timeout: 10000 });
     await page.locator("#objects .tree-row").filter({ hasText: "Controller" }).first().click();
     await page.locator('[data-binding="1"]').waitFor();
-    assert.equal(await page.locator('[aria-label="ui"]').inputValue(), "6");
-    await page.locator('[aria-label="添加组件"]').selectOption("falx.editor_only");
+    assert.equal(await page.locator('[aria-label="ui"]').getAttribute("data-entity-id"), "6");
+    // Verify behavior // @ui {...} rich JSON metadata renders slider, label, unit, and inline tooltip.
+    const spinField = page.locator('[data-binding="1"] [data-field="spin_speed"]');
+    await spinField.waitFor({ state: "visible" });
+    assert.match(await spinField.locator(".prop-label-text").innerText(), /旋转速度/);
+    assert.equal(await spinField.locator('input[type="range"]').inputValue(), "1.25");
+    assert.match(await spinField.locator(".drag-num-unit").innerText(), /rad\/s/);
+    await page.locator("#inspector-toggle-descriptions").click();
+    assert.match(await spinField.locator(".prop-inline-desc").innerText(), /每秒绕 Y 轴旋转速度/);
+    await page.locator("#inspector-toggle-descriptions").click();
+    assert.equal(await spinField.locator(".prop-inline-desc").count(), 0);
+    await page.locator('#ins-add-component[aria-label="添加组件"]').click();
+    await page.locator('.add-comp-popover input[type="search"]').fill("仅编辑器");
+    await page.locator('[data-component-add="falx.editor_only"]').click();
     await page.locator('[aria-label="移除 仅编辑器"]').waitFor();
     await page.keyboard.press("Control+z");
     await page.locator('[aria-label="移除 仅编辑器"]').waitFor({state:"detached"});
@@ -163,7 +183,7 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
     await page.locator('[data-kind="UiLayout"][data-package-path="/assets/ui/arena_hud"]').first().click();
     await page.locator('.tab.active[data-tab^="ui:"]').getByText(/arena_hud/).waitFor();
     await page.locator('.tab[data-tab="scene"]').click();
-    await page.locator('[aria-label="asset"]').waitFor();
+    await page.locator('[data-field="asset"]').waitFor();
     assert.equal(await page.locator("#saved-state").textContent(),"已保存");
 
     // 2. Make an unsaved edit in Edit mode (add a Cube) so we can prove PIE preserves edit state + undo stack.

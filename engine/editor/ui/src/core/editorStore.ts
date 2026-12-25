@@ -32,6 +32,8 @@ interface EditorStoreState {
 
   currentFolder: string;
   emptyFolders: string[];
+  revealAssetRequest: { uid: string; seq: number } | null;
+  inspectorShowDescriptions: boolean;
   stateVersion: number;
   projectEpoch: number;
 
@@ -67,6 +69,8 @@ interface EditorStoreState {
 
   setCurrentFolder: (folder: string) => void;
   addEmptyFolder: (folder: string) => void;
+  revealAssetInBrowser: (uid: string) => void;
+  setInspectorShowDescriptions: (show: boolean) => void;
   resetForRescan: () => void;
 }
 
@@ -111,6 +115,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
 
   currentFolder: "/assets",
   emptyFolders: [],
+  revealAssetRequest: null,
+  inspectorShowDescriptions: false,
   stateVersion: 0,
   projectEpoch: 1,
 
@@ -393,6 +399,25 @@ export const useEditorStore = create<EditorStoreState>((set, get) => ({
       emptyFolders: s.emptyFolders.includes(folder) ? s.emptyFolders : [...s.emptyFolders, folder],
       currentFolder: folder,
     })),
+
+  revealAssetInBrowser: (uid) => {
+    const asset = get().snapshot.assets.find((a) => a.uid === uid);
+    if (!asset || asset.builtin) return;
+    const owner = asset.subName
+      ? get().snapshot.assets.find((a) => !a.subName && a.sourceFile === asset.sourceFile)
+      : asset;
+    const path = (owner ?? asset).packagePath;
+    const segs = path.split("/").slice(1, -1);
+    const folder = segs.length ? "/" + segs.join("/") : "/assets";
+    const wb = useWorkbenchStore.getState();
+    wb.setBottomPanel("browser");
+    set((s) => ({
+      currentFolder: folder,
+      revealAssetRequest: { uid: asset.uid, seq: (s.revealAssetRequest?.seq ?? 0) + 1 },
+    }));
+  },
+
+  setInspectorShowDescriptions: (show) => set({ inspectorShowDescriptions: show }),
 
   resetForRescan: () => {
     if (get().playStatus !== "editing") {
