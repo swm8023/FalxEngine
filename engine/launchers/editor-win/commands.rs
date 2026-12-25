@@ -34,6 +34,27 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
     };
     Ok(match name {
         "editor_post_warning" => json!(e::editor_post_warning()),
+        "editor_streaming_snapshot" => json!(status(e::editor_streaming_snapshot())?),
+        "editor_streaming_set_mode" => json!(status(e::editor_streaming_set_mode(
+            arg(a, 0)?,
+            arg(a, 1)?,
+            arg(a, 2)?
+        ))?),
+        "editor_streaming_pin_section" => {
+            json!(status(e::editor_streaming_pin_section(arg(a, 0)?, arg(a, 1)?))?)
+        }
+        "editor_streaming_unload_section" => {
+            json!(status(e::editor_streaming_unload_section(arg(a, 0)?))?)
+        }
+        "editor_streaming_pin_sub_level" => json!(status(e::editor_streaming_pin_sub_level(
+            arg(a, 0)?,
+            arg(a, 1)?
+        ))?),
+        "editor_streaming_set_data_layer" => json!(status(e::editor_streaming_set_data_layer(
+            arg(a, 0)?,
+            arg(a, 1)?
+        ))?),
+        "editor_streaming_evict_unused" => json!(status(e::editor_streaming_evict_unused())?),
         "editor_rg_set_capture" => json!(status(e::editor_rg_set_capture(arg(a, 0)?))?),
         "editor_rg_snapshot" => json!(status(e::editor_rg_snapshot())?),
         "editor_ecs_monitor" => json!(status(e::editor_ecs_monitor(arg(a, 0)?))?),

@@ -221,6 +221,17 @@ export class ProjectClient {
     return data;
   }
 
+  async analyzeProject<T = unknown>(platform = "web"): Promise<T> {
+    const resp = await fetch(`/api/project/analyze?platform=${encodeURIComponent(platform)}`, {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `依赖分析失败 (HTTP ${resp.status})`);
+    }
+    return (await resp.json()) as T;
+  }
+
   async saveFiles(): Promise<void> {
     if (this.readOnly) {
       throw new Error("当前工程后端处于只读模式 (--read-only)，无法保存修改");

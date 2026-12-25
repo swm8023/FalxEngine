@@ -110,7 +110,16 @@ fn sync_main_preview() -> Result<()> {
         .into_iter()
         .map(|(u, a)| (u, Arc::new(a)))
         .collect();
-    runtime::preview_scene(WORLD_MAIN, &scene, &batch)?;
+    let mounted_partition = EDITOR.with(|e| {
+        let ed = e.borrow();
+        runtime::with(|s| {
+            s.app.assets.load_cooked_batch(&batch);
+            ed.mount_edit_streaming_world(&mut s.app, WORLD_MAIN, s.width, s.height)
+        })
+    })?;
+    if !mounted_partition {
+        runtime::preview_scene(WORLD_MAIN, &scene, &batch)?;
+    }
     EDITOR.with(|e| {
         let editor = e.borrow();
         if let Some((uid, pose)) = FREE_VIEW.get() {
@@ -133,6 +142,99 @@ fn sync_render_settings(editor: &Editor) -> Result<()> {
         editor.project.settings.post_process,
         editor.post_process_bypass,
     )
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_streaming_snapshot() -> i32 {
+    let snap = EDITOR.with(|e| {
+        let ed = e.borrow();
+        runtime::with(|s| ed.streaming_snapshot(&s.app, WORLD_MAIN))
+    });
+    match serde_json::to_vec(&snap) {
+        Ok(bytes) => {
+            runtime::output(bytes);
+            0
+        }
+        Err(err) => runtime::result(Err(Error(err.to_string()))),
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_streaming_set_mode(camera_enabled: bool, load_all: bool, radius_scale: f32) -> i32 {
+    EDITOR.with(|e| {
+        let ed = e.borrow();
+        runtime::with(|s| {
+            ed.streaming_set_mode(
+                &mut s.app,
+                WORLD_MAIN,
+                camera_enabled,
+                load_all,
+                radius_scale,
+            );
+        });
+    });
+    0
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_streaming_pin_section(section_id: u32, pin: bool) -> i32 {
+    EDITOR.with(|e| {
+        let ed = e.borrow();
+        runtime::with(|s| {
+            ed.streaming_pin_section(&mut s.app, WORLD_MAIN, section_id, pin);
+        });
+    });
+    0
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_streaming_unload_section(section_id: u32) -> i32 {
+    EDITOR.with(|e| {
+        let ed = e.borrow();
+        runtime::with(|s| {
+            ed.streaming_unload_section(&mut s.app, WORLD_MAIN, section_id);
+        });
+    });
+    0
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_streaming_pin_sub_level(uid_str: String, pin: bool) -> i32 {
+    let res = (|| -> Result<()> {
+        let uid = AssetUid::parse(&uid_str)?;
+        EDITOR.with(|e| {
+            let ed = e.borrow();
+            runtime::with(|s| {
+                ed.streaming_pin_sub_level(&mut s.app, WORLD_MAIN, uid, pin);
+            });
+        });
+        Ok(())
+    })();
+    runtime::result(res)
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_streaming_set_data_layer(name: String, active: bool) -> i32 {
+    EDITOR.with(|e| {
+        let ed = e.borrow();
+        runtime::with(|s| {
+            ed.streaming_set_data_layer(&mut s.app, WORLD_MAIN, &name, active);
+        });
+    });
+    0
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn editor_streaming_evict_unused() -> i32 {
+    let (count, gpu_evictions) = runtime::with(|s| {
+        let count = s.app.reclaim_unused_now().len();
+        (count, s.app.drain_gpu_evictions())
+    });
+    for (uid, kind) in gpu_evictions {
+        runtime::evict_gpu_asset(uid, kind);
+    }
+    runtime::output(count.to_string().into_bytes());
+    0
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
@@ -300,6 +402,9 @@ pub fn editor_open_bootstrap() -> i32 {
             .collect();
 
         runtime::reset_and_preview_scene(WORLD_MAIN, &scene, &batch)?;
+        let _ = runtime::with(|s| {
+            editor.mount_edit_streaming_world(&mut s.app, WORLD_MAIN, s.width, s.height)
+        })?;
         #[cfg(feature = "profiler")]
         {
             #[cfg(target_arch = "wasm32")]

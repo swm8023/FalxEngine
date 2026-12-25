@@ -1,6 +1,7 @@
 import { createNativeEngine, isNative } from "./nativeEngine";
 import type { EngineBridge, ExportBuildOptions, SingleShaderCompileResult } from "./engineBridge";
 import type { EcsSnapshot } from "./ecsMonitor";
+import type { ProjectAnalysisSummary, StreamingSnapshot } from "./streamingStore";
 import {
   decodeHudBinary,
   type HudFrameStats,
@@ -900,5 +901,60 @@ export class EditorEngineBridge implements EngineBridge {
     const engine = this.engine;
     if (!engine || typeof engine.exports.engine_profiler_reset_hud !== "function") return;
     engine.call("engine_profiler_reset_hud");
+  }
+
+  getStreamingSnapshot(): StreamingSnapshot | null {
+    const engine = this.engine;
+    if (!engine) return null;
+    try {
+      engine.call("editor_streaming_snapshot");
+      const bytes = engine.output();
+      if (bytes.byteLength === 0) return null;
+      return JSON.parse(engine.decoder.decode(bytes)) as StreamingSnapshot;
+    } catch {
+      return null;
+    }
+  }
+
+  setStreamingMode(cameraEnabled: boolean, loadAll: boolean, radiusScale: number): void {
+    const engine = this.engine;
+    if (!engine) return;
+    engine.call("editor_streaming_set_mode", cameraEnabled, loadAll, radiusScale);
+  }
+
+  pinStreamingSection(sectionId: number, pin: boolean): void {
+    const engine = this.engine;
+    if (!engine) return;
+    engine.call("editor_streaming_pin_section", sectionId, pin);
+  }
+
+  unloadStreamingSection(sectionId: number): void {
+    const engine = this.engine;
+    if (!engine) return;
+    engine.call("editor_streaming_unload_section", sectionId);
+  }
+
+  pinStreamingSubLevel(uid: string, pin: boolean): void {
+    const engine = this.engine;
+    if (!engine) return;
+    engine.call("editor_streaming_pin_sub_level", uid, pin);
+  }
+
+  setStreamingDataLayer(name: string, active: boolean): void {
+    const engine = this.engine;
+    if (!engine) return;
+    engine.call("editor_streaming_set_data_layer", name, active);
+  }
+
+  evictUnusedAssets(): number {
+    const engine = this.engine;
+    if (!engine) return 0;
+    engine.call("editor_streaming_evict_unused");
+    const text = engine.decoder.decode(engine.output());
+    return Number.parseInt(text, 10) || 0;
+  }
+
+  async analyzeProject(platform: ExportPlatform = "web"): Promise<ProjectAnalysisSummary> {
+    return this.reqClient().analyzeProject(platform);
   }
 }

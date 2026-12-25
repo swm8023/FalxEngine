@@ -946,6 +946,16 @@ pub fn set_rg_capture_mode(mode: u8) -> Result<()> {
     Ok(())
 }
 
+pub fn evict_gpu_asset(uid: AssetUid, kind: ResourceKind) {
+    with(|s| {
+        s.pbr.evict_gpu_asset(kind, uid);
+    });
+}
+
+pub fn drain_gpu_residency_events() -> Vec<crate::scene::GpuResidencyEvent> {
+    with(|s| s.pbr.drain_gpu_residency_events())
+}
+
 pub fn rg_snapshot() -> Vec<u8> {
     with(|s| s.pbr.last_rg_snapshot().unwrap_or(&[]).to_vec())
 }

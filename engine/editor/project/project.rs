@@ -115,6 +115,7 @@ impl AuthoringWorld {
         }
         self.header.next_id = scene.next_id;
         self.header.name = scene.name.clone();
+        self.header.world_partition = scene.world_partition.clone();
         self.order = scene.entities.iter().map(|r| r.id).collect();
         Ok(())
     }

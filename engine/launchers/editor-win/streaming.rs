@@ -220,6 +220,30 @@ impl Streaming {
                 break;
             }
         }
+        // Forward dynamic edit-mode lifecycle requests, cancellations, and GPU evictions.
+        let events = rt::drain_gpu_residency_events();
+        let (actions, gpu_evictions) = rt::with(|s| {
+            s.app.apply_gpu_residency_events(events);
+            (s.app.drain_lifecycle_actions(), s.app.drain_gpu_evictions())
+        });
+        for action in actions {
+            match action {
+                falx_runtime::scene::LifecycleAction::RequestLoad { uid, kind, .. } => {
+                    self.assets.enqueue_uid(uid, Some(kind));
+                }
+                falx_runtime::scene::LifecycleAction::CancelLoad { uid, .. } => {
+                    self.assets.cancel_uid(uid);
+                }
+                falx_runtime::scene::LifecycleAction::EvictAsset { uid, kind } => {
+                    self.assets.cancel_uid(uid);
+                    rt::evict_gpu_asset(uid, kind);
+                }
+            }
+        }
+        for (uid, kind) in gpu_evictions {
+            rt::evict_gpu_asset(uid, kind);
+        }
+
         for (id, error) in self.assets.take_replies() {
             let reply = match error {
                 Some(e) => Err(e),

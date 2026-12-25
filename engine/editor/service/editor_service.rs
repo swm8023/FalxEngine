@@ -153,6 +153,68 @@ pub struct PendingFileSync {
     pub deletes: Vec<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct StreamingBudgetSnapshot {
+    pub cpu_bytes: u64,
+    pub soft_cpu_bytes: u64,
+    pub hard_cpu_bytes: u64,
+    pub vram_bytes: u64,
+    pub soft_vram_bytes: u64,
+    pub hard_vram_bytes: u64,
+    pub active_leases: usize,
+    pub grace_count: usize,
+    pub failed_count: usize,
+    pub required_failed_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StreamingBoxSnapshot {
+    pub section_id: u32,
+    pub label: String,
+    pub source_sub_level: Option<AssetUid>,
+    pub bucket_range: f32,
+    pub status: falx_runtime::scene::StreamingBoxStatus,
+    pub manual_pin_count: u16,
+    pub force_unloaded: bool,
+    pub last_distance: f32,
+    pub load_range: f32,
+    pub unload_range: f32,
+    pub entity_count: u32,
+    pub estimated_gpu_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StreamingDataLayerSnapshot {
+    pub id: u16,
+    pub name: String,
+    pub active: bool,
+    pub default_active: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StreamingGroupSnapshot {
+    pub group_id: u32,
+    pub is_split: bool,
+    pub self_ready: bool,
+    pub ready_children: u16,
+    pub total_children: u16,
+    pub manual_pin_count: u16,
+    pub wants_proxy_reload: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StreamingSnapshot {
+    pub is_partitioned: bool,
+    pub camera_streaming_enabled: bool,
+    pub load_all_override: bool,
+    pub global_radius_scale: f32,
+    pub buckets: Vec<f32>,
+    pub data_layers: Vec<StreamingDataLayerSnapshot>,
+    pub boxes: Vec<StreamingBoxSnapshot>,
+    pub groups: Vec<StreamingGroupSnapshot>,
+    pub budget: StreamingBudgetSnapshot,
+}
+
 #[derive(Clone)]
 struct UndoDelta {
     scene: Option<(SceneToml, String)>,
@@ -199,6 +261,259 @@ impl Editor {
 
     pub fn dirty(&self) -> bool {
         self.project.authoring_hashes() != self.saved_hashes
+    }
+
+    /// Mounts a partitioned edit-mode streaming world onto `world_id` (e.g. `WORLD_MAIN`),
+    /// registering the viewport camera as a `StreamingSource` while keeping `WORLD_PLAY` isolated.
+    /// Returns `Ok(false)` if the active scene is not world-partitioned.
+    pub fn mount_edit_streaming_world(
+        &self,
+        app: &mut falx_runtime::application::Application,
+        world_id: falx_runtime::foundation::WorldId,
+        width: u32,
+        height: u32,
+    ) -> Result<bool> {
+        let Some(mut part) = asset_ops::partition_active_scene(&self.project)? else {
+            return Ok(false);
+        };
+        part.manifest.lighting_path = self.project.settings.lighting_path;
+        part.manifest.post_process = self.project.settings.post_process;
+        app.assets.upsert_section(
+            part.manifest.persistent_section,
+            std::sync::Arc::new(part.persistent_section.clone()),
+        );
+        for (sec_uid, sec) in &part.sections {
+            app.assets
+                .upsert_section(*sec_uid, std::sync::Arc::new(sec.clone()));
+        }
+        app.assets.upsert_world_manifest(
+            part.manifest_uid,
+            std::sync::Arc::new(part.manifest.clone()),
+        );
+        app.load_world_manifest_in_slot(
+            world_id,
+            part.manifest,
+            &part.persistent_section,
+            width,
+            height,
+        )?;
+        if let Some(world) = app.worlds.get_mut(&world_id)
+            && let Some(view) = world.views.first()
+        {
+            let cam = view.main_camera;
+            let _ = world
+                .ecs
+                .entity_mut(cam)
+                .insert(falx_runtime::scene::StreamingSource::default());
+        }
+        Ok(true)
+    }
+
+    pub fn streaming_snapshot(
+        &self,
+        app: &falx_runtime::application::Application,
+        world_id: falx_runtime::foundation::WorldId,
+    ) -> StreamingSnapshot {
+        let stats = app.lifecycle.stats();
+        let budget = StreamingBudgetSnapshot {
+            cpu_bytes: app.assets.total_cpu_bytes().max(stats.cpu_bytes),
+            soft_cpu_bytes: app.lifecycle.budget.soft_cpu_bytes,
+            hard_cpu_bytes: app.lifecycle.budget.hard_cpu_bytes,
+            vram_bytes: stats.vram_bytes,
+            soft_vram_bytes: app.lifecycle.budget.soft_vram_bytes,
+            hard_vram_bytes: app.lifecycle.budget.hard_vram_bytes,
+            active_leases: stats.active_leases,
+            grace_count: stats.grace_count,
+            failed_count: stats.failed_count,
+            required_failed_count: stats.required_failed_count,
+        };
+        let Some(world) = app.worlds.get(&world_id) else {
+            return StreamingSnapshot {
+                is_partitioned: false,
+                camera_streaming_enabled: false,
+                load_all_override: false,
+                global_radius_scale: 1.0,
+                buckets: Vec::new(),
+                data_layers: Vec::new(),
+                boxes: Vec::new(),
+                groups: Vec::new(),
+                budget,
+            };
+        };
+        let Some(state) = world.streaming_state() else {
+            return StreamingSnapshot {
+                is_partitioned: false,
+                camera_streaming_enabled: false,
+                load_all_override: false,
+                global_radius_scale: 1.0,
+                buckets: Vec::new(),
+                data_layers: Vec::new(),
+                boxes: Vec::new(),
+                groups: Vec::new(),
+                budget,
+            };
+        };
+        let data_layers = state
+            .manifest
+            .data_layers
+            .iter()
+            .map(|dl| StreamingDataLayerSnapshot {
+                id: dl.id,
+                name: dl.name.clone(),
+                active: state.active_data_layers.contains(&dl.id),
+                default_active: dl.default_active,
+            })
+            .collect();
+        let boxes = state
+            .boxes
+            .iter()
+            .map(|b| StreamingBoxSnapshot {
+                section_id: b.desc.section_id.0,
+                label: b.desc.label.clone(),
+                source_sub_level: b.desc.source_sub_level,
+                bucket_range: b.desc.bucket_range,
+                status: b.status,
+                manual_pin_count: b.manual_pin_count,
+                force_unloaded: b.force_unloaded,
+                last_distance: if b.last_distance.is_finite() {
+                    b.last_distance
+                } else {
+                    -1.0
+                },
+                load_range: b.desc.load_range,
+                unload_range: b.desc.unload_range,
+                entity_count: b.desc.entity_count,
+                estimated_gpu_bytes: b.desc.estimated_gpu_bytes,
+            })
+            .collect();
+        let groups = world
+            .group_residency()
+            .map(|table| {
+                table
+                    .states
+                    .iter()
+                    .map(|g| StreamingGroupSnapshot {
+                        group_id: g.group_id,
+                        is_split: g.is_split,
+                        self_ready: g.self_ready,
+                        ready_children: g.ready_children,
+                        total_children: g.total_children,
+                        manual_pin_count: g.manual_pin_count,
+                        wants_proxy_reload: g.wants_proxy_reload,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        StreamingSnapshot {
+            is_partitioned: true,
+            camera_streaming_enabled: state.camera_streaming_enabled,
+            load_all_override: state.load_all_override,
+            global_radius_scale: state.global_radius_scale,
+            buckets: state.manifest.buckets.iter().map(|b| b.max_range).collect(),
+            data_layers,
+            boxes,
+            groups,
+            budget,
+        }
+    }
+
+    pub fn streaming_set_mode(
+        &self,
+        app: &mut falx_runtime::application::Application,
+        world_id: falx_runtime::foundation::WorldId,
+        camera_enabled: bool,
+        load_all: bool,
+        radius_scale: f32,
+    ) -> bool {
+        let Some(world) = app.worlds.get_mut(&world_id) else {
+            return false;
+        };
+        let Some(mut state) = world.streaming_state_mut() else {
+            return false;
+        };
+        state.camera_streaming_enabled = camera_enabled;
+        state.load_all_override = load_all;
+        if radius_scale.is_finite() && radius_scale > 0.0 {
+            state.global_radius_scale = radius_scale.clamp(0.1, 10.0);
+        }
+        true
+    }
+
+    pub fn streaming_pin_section(
+        &self,
+        app: &mut falx_runtime::application::Application,
+        world_id: falx_runtime::foundation::WorldId,
+        section_id: u32,
+        pin: bool,
+    ) -> bool {
+        let Some(world) = app.worlds.get_mut(&world_id) else {
+            return false;
+        };
+        let Some(mut state) = world.streaming_state_mut() else {
+            return false;
+        };
+        let sid = falx_runtime::fileloader::cooked::SectionId(section_id);
+        if pin {
+            state.pin_section(sid)
+        } else {
+            state.unpin_section(sid)
+        }
+    }
+
+    pub fn streaming_unload_section(
+        &self,
+        app: &mut falx_runtime::application::Application,
+        world_id: falx_runtime::foundation::WorldId,
+        section_id: u32,
+    ) -> bool {
+        let Some(world) = app.worlds.get_mut(&world_id) else {
+            return false;
+        };
+        let Some(mut state) = world.streaming_state_mut() else {
+            return false;
+        };
+        state.force_unload_section(falx_runtime::fileloader::cooked::SectionId(section_id))
+    }
+
+    pub fn streaming_pin_sub_level(
+        &self,
+        app: &mut falx_runtime::application::Application,
+        world_id: falx_runtime::foundation::WorldId,
+        sub_level: AssetUid,
+        pin: bool,
+    ) -> bool {
+        let Some(world) = app.worlds.get_mut(&world_id) else {
+            return false;
+        };
+        let Some(mut state) = world.streaming_state_mut() else {
+            return false;
+        };
+        if pin {
+            state.pin_sub_level(sub_level);
+        } else {
+            state.unpin_sub_level(sub_level);
+        }
+        true
+    }
+
+    pub fn streaming_set_data_layer(
+        &self,
+        app: &mut falx_runtime::application::Application,
+        world_id: falx_runtime::foundation::WorldId,
+        name: &str,
+        active: bool,
+    ) -> bool {
+        let Some(world) = app.worlds.get_mut(&world_id) else {
+            return false;
+        };
+        let Some(mut state) = world.streaming_state_mut() else {
+            return false;
+        };
+        state.set_data_layer(name, active)
+    }
+
+    pub fn streaming_evict_unused(&self, app: &mut falx_runtime::application::Application) -> usize {
+        app.reclaim_unused_now().len()
     }
 
     pub fn acknowledge_save(&mut self) {
@@ -2750,5 +3065,216 @@ mod tests {
         editor.undo().unwrap();
         let after_undo = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
         assert_eq!(after_undo.params.get("roughness"), orig.params.get("roughness"));
+    }
+
+    #[test]
+    fn edit_mode_streaming_pin_play_isolation_and_safe_save_invariant() {
+        use falx_build::project::Source;
+        use falx_runtime::application::Application;
+        use falx_runtime::ecs::fields::{
+            DataLayersSpec, LodGroupSpec, LodLevelSpec, SubLevelSpec,
+        };
+        use falx_runtime::fileloader::cooked::{LodMetric, WorldPartitionSettings};
+        use falx_runtime::foundation::WorldId;
+        use falx_runtime::gameplay::{PlayConfig, WORLD_PLAY};
+        use falx_runtime::scene::{GpuResidencyEvent, GroupResidencyTable, StreamingBoxStatus};
+
+        let mut editor = Editor::new(DirectoryProject::new("StreamEditTest"));
+        let sub_uid = editor.create_scene("scenes/sublevels", "outpost").unwrap();
+        let sub_path = editor.project.registry.get(sub_uid).unwrap().source_file.clone();
+
+        // Populate SubLevel with a 200m tower entity.
+        let tower_mesh = AssetUid::deterministic("edit.stream", "tower_mesh");
+        let proxy_mesh = AssetUid::deterministic("edit.stream", "outpost_proxy");
+        let far_prop_mesh = AssetUid::deterministic("edit.stream", "far_prop");
+        {
+            let mut sub_doc = falx_runtime::ecs::document::Document::new(
+                "scene",
+                sub_uid,
+                "Outpost".into(),
+            );
+            sub_doc.next_id = 10;
+            let mut r = Record::new(1);
+            r.put(DisplayName { value: "OutpostTower".into() });
+            r.put(Hierarchy { parent: None, order: 0 });
+            r.put(Pose { translation: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3] });
+            r.put(Visible { value: true });
+            r.put(LodGroupSpec {
+                metric: LodMetric::Distance,
+                max_range: 200.0,
+                hysteresis_ratio: 0.1,
+                preload_margin_ratio: 0.15,
+                levels: vec![LodLevelSpec {
+                    mesh: tower_mesh,
+                    materials: vec![None],
+                    threshold: 200.0,
+                }],
+                replaces_group: None,
+                entry_lod: 0,
+            });
+            sub_doc.entities.push(r);
+            let sub_bytes = Source::<false>(sub_doc).to_toml_bytes().unwrap();
+            editor
+                .project
+                .update_native_asset_file(sub_uid, sub_path.clone(), sub_bytes)
+                .unwrap();
+        }
+        let original_sub_bytes = editor.project.files[&sub_path].clone();
+
+        // Enable [world_partition] on main scene, add a far auto-bucket entity at x=500 and a SubLevel at x=400.
+        let mut main_scene = editor.project.active_scene_toml().unwrap();
+        main_scene.world_partition = Some(WorldPartitionSettings {
+            enabled: true,
+            ..Default::default()
+        });
+        let next_base = main_scene.next_id;
+        main_scene.next_id += 3;
+        let mut far_prop = Record::new(next_base);
+        far_prop.put(DisplayName { value: "FarAutoProp".into() });
+        far_prop.put(Hierarchy { parent: None, order: main_scene.entities.len() as u32 });
+        far_prop.put(Pose { translation: [500.0, 0.0, 0.0], rotation: [0.0; 3], scale: [1.0; 3] });
+        far_prop.put(Visible { value: true });
+        far_prop.put(LodGroupSpec {
+            metric: LodMetric::Distance,
+            max_range: 64.0,
+            hysteresis_ratio: 0.1,
+            preload_margin_ratio: 0.15,
+            levels: vec![LodLevelSpec {
+                mesh: far_prop_mesh,
+                materials: vec![None],
+                threshold: 64.0,
+            }],
+            replaces_group: None,
+            entry_lod: 0,
+        });
+        let mut sub_anchor = Record::new(next_base + 1);
+        sub_anchor.put(DisplayName { value: "OutpostAnchor".into() });
+        sub_anchor.put(Hierarchy { parent: None, order: main_scene.entities.len() as u32 + 1 });
+        sub_anchor.put(Pose { translation: [400.0, 0.0, 0.0], rotation: [0.0; 3], scale: [1.0; 3] });
+        sub_anchor.put(Visible { value: true });
+        sub_anchor.put(SubLevelSpec {
+            scene: sub_uid,
+            bounds_override: None,
+            max_range: 200.0,
+            data_layers: vec!["outpost".into()],
+            proxy_mesh: Some(proxy_mesh),
+            proxy_materials: vec![None],
+            proxy_scene: None,
+            proxy_max_range: Some(800.0),
+            partition_buckets: true,
+        });
+        sub_anchor.put(DataLayersSpec { layers: vec!["outpost".into()] });
+        main_scene.entities.push(far_prop);
+        main_scene.entities.push(sub_anchor);
+        let main_path = editor.project.active_scene_path().unwrap();
+        let main_bytes = main_scene.to_toml_bytes().unwrap();
+        editor
+            .project
+            .update_native_asset_file(editor.project.active_scene, main_path.clone(), main_bytes)
+            .unwrap();
+        // Force AuthoringWorld reload from updated file.
+        editor.project.set_file(main_path.clone(), editor.project.files[&main_path].clone());
+        editor.acknowledge_save();
+
+        // Mount edit-mode partitioned world on WORLD_MAIN and isolated Play world on WORLD_PLAY.
+        let mut app = Application::default();
+        editor
+            .mount_edit_streaming_world(&mut app, WorldId(1), 640, 480)
+            .unwrap();
+        let play_scene = editor.project.active_scene_toml().unwrap().to_cooked().unwrap();
+        app.start_play_session(
+            PlayConfig {
+                world_id: WORLD_PLAY,
+                ..Default::default()
+            },
+            Some(editor.project.active_scene),
+            &play_scene,
+            640,
+            480,
+        )
+        .unwrap();
+        app.set_active_world(WorldId(1)).unwrap();
+
+        // At origin (0,0,0): Outpost SubLevel (x=400) detail box is Unloaded while its Proxy box loads!
+        app.set_camera(CameraPose {
+            eye: [0.0, 5.0, 0.0],
+            look_at: [400.0, 0.0, 0.0],
+            fov_y: 0.8,
+            near: 0.1,
+            far: 2000.0,
+        })
+        .unwrap();
+        app.frame(0.016).unwrap();
+        app.apply_gpu_residency_events([
+            GpuResidencyEvent::Ready {
+                uid: proxy_mesh,
+                kind: ResourceKind::Mesh,
+                version: 1,
+                vram_bytes: 16_000,
+            },
+            GpuResidencyEvent::Ready {
+                uid: tower_mesh,
+                kind: ResourceKind::Mesh,
+                version: 1,
+                vram_bytes: 64_000,
+            },
+        ]);
+        app.frame(0.016).unwrap();
+
+        let snap_far = editor.streaming_snapshot(&app, WorldId(1));
+        assert!(snap_far.is_partitioned);
+        let sub_detail_box = snap_far
+            .boxes
+            .iter()
+            .find(|b| b.source_sub_level == Some(sub_uid) && b.bucket_range == 256.0)
+            .unwrap();
+        assert_eq!(sub_detail_box.status, StreamingBoxStatus::Unloaded);
+        assert!(
+            !app.worlds[&WORLD_PLAY]
+                .ecs
+                .contains_resource::<GroupResidencyTable>(),
+            "WORLD_PLAY must stay isolated from WORLD_MAIN edit-mode streaming"
+        );
+
+        // Manual Pin of distant SubLevel forces its detail box to load AND flips its Proxy's is_split = true!
+        editor.streaming_pin_sub_level(&mut app, WorldId(1), sub_uid, true);
+        app.frame(0.016).unwrap();
+        app.frame(0.016).unwrap();
+        let snap_pinned = editor.streaming_snapshot(&app, WorldId(1));
+        let sub_detail_pinned = snap_pinned
+            .boxes
+            .iter()
+            .find(|b| b.source_sub_level == Some(sub_uid) && b.bucket_range == 256.0)
+            .unwrap();
+        assert_eq!(sub_detail_pinned.status, StreamingBoxStatus::Pinned);
+        assert!(
+            snap_pinned.groups.iter().any(|g| g.is_split),
+            "pinning SubLevel must cause distant Proxy to yield (is_split = true)"
+        );
+
+        // Safe-save invariant: edit a loaded entity in main scene while FarAutoProp & SubLevel are unloaded;
+        // saving MUST preserve 100% of unloaded SubLevel file and un-streamed auto-bucket entities untouched!
+        editor.rename_entity(4, "EditedCube".into()).unwrap();
+        let pending = editor.pending_file_sync();
+        assert!(pending.writes.contains(&main_path));
+        assert!(
+            !pending.writes.contains(&sub_path),
+            "unloaded SubLevel file must never be marked for overwrite on main scene save"
+        );
+        editor.project.flush_scene().unwrap();
+        assert_eq!(
+            editor.project.files[&sub_path], original_sub_bytes,
+            "unloaded SubLevel .scene.toml must stay byte-for-byte identical"
+        );
+        let saved_main =
+            SceneToml::parse(&main_path, &editor.project.files[&main_path]).unwrap();
+        assert!(
+            saved_main
+                .entities
+                .iter()
+                .any(|e| e.read::<DisplayName>().unwrap().is_some_and(|n| n.value == "FarAutoProp")),
+            "un-streamed auto-bucket entity must never be lost on save"
+        );
+        assert!(saved_main.world_partition.is_some());
     }
 }
