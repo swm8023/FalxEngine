@@ -969,14 +969,13 @@ fn sampler_desc_from(cfg: SamplerConfig) -> gfx::SamplerDesc {
 mod tests {
     use super::*;
     use crate::fileloader::cooked::{
-        CookedPixelFormat, CookedTextureDimension, MeshAsset, MeshVertex, SubMesh, TextureAsset,
-        TextureMip,
+        CookedPixelFormat, CookedTextureDimension, TextureAsset, TextureMip,
     };
-    use crate::rhi::gpu::MemoryDevice;
+    use crate::render::graph::tests::FakeDevice;
 
     #[test]
     fn material_heap_recycles_evicted_blocks_and_gpu_retire_queue_defers_vram_release() {
-        let device = MemoryDevice::default();
+        let device = FakeDevice::default_wgpu_like();
         let mut cache = GpuResourceCache::default();
         cache.ensure_device(&device).unwrap();
 
@@ -1000,31 +999,10 @@ mod tests {
         let store = AssetStore::default();
         let mesh_uid = AssetUid::deterministic("test", "stream_mesh");
         let tex_uid = AssetUid::deterministic("test", "stream_tex");
-        let mesh = MeshAsset {
-            vertices: vec![
-                MeshVertex {
-                    position: [0.0, 0.0, 0.0],
-                    normal: [0.0, 1.0, 0.0],
-                    tangent: [1.0, 0.0, 0.0, 1.0],
-                    uv: [0.0, 0.0],
-                    uv1: [0.0, 0.0],
-                    uv2: [0.0, 0.0],
-                    uv3: [0.0, 0.0],
-                    color: [1.0; 4],
-                };
-                3
-            ],
-            indices: vec![0, 1, 2],
-            submeshes: vec![SubMesh {
-                first_index: 0,
-                index_count: 3,
-                default_material: None,
-            }],
-            aabb_min: [0.0; 3],
-            aabb_max: [1.0; 3],
-            binding: None,
-        };
-        store.upsert_mesh(mesh_uid, Arc::new(mesh));
+        let m_handle = store.upsert_mesh(
+            mesh_uid,
+            Arc::new(crate::scene::assets::fallback_cube_mesh()),
+        );
         let tex = TextureAsset {
             width: 4,
             height: 4,
@@ -1040,7 +1018,6 @@ mod tests {
         };
         store.upsert_texture(tex_uid, Arc::new(tex));
 
-        let m_handle = store.mesh_handle(mesh_uid);
         assert!(cache.try_shared_mesh(&device, &store, m_handle).unwrap().is_some());
         assert!(cache.texture_by_uid(&device, &store, tex_uid).unwrap().is_some());
         let active_before = cache.active_vram_bytes();
@@ -1048,11 +1025,13 @@ mod tests {
         let ready_events = cache.drain_residency_events();
         assert!(ready_events.iter().any(|e| matches!(
             e,
-            GpuResidencyEvent::Ready { uid, kind: ResourceKind::Mesh, .. } if *uid == mesh_uid
+            GpuResidencyEvent::Ready { uid, kind: ResourceKind::Mesh, vram_bytes, .. }
+                if *uid == mesh_uid && *vram_bytes > 0
         )));
         assert!(ready_events.iter().any(|e| matches!(
             e,
-            GpuResidencyEvent::Ready { uid, kind: ResourceKind::Texture, .. } if *uid == tex_uid
+            GpuResidencyEvent::Ready { uid, kind: ResourceKind::Texture, vram_bytes: 64, .. }
+                if *uid == tex_uid
         )));
 
         cache.advance_frame(10);
@@ -1068,5 +1047,8 @@ mod tests {
         assert_eq!(cache.advance_frame(13), 2);
         assert_eq!(cache.retired_vram_bytes(), 0);
         assert_eq!(cache.retired_object_count(), 0);
+
+        // Builtin eviction is ignored.
+        assert!(!cache.evict_uid(ResourceKind::Mesh, builtin_uids::cube_mesh()));
     }
 }
