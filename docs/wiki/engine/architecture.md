@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线与 VFS 懒 Cook 缓存、三端统一异步流式加载、基于内联 `bevy_ecs` 的组件化场景与双桶同步、间接句柄热更新、ECS-UI、独立 Gameplay 模块与云启动器、`render/` 子模块拆分与 RendererList 场景绘制调度、Shader 与材质 2.0（全局 `MaterialHeap` / 192 B `Object` / RHI `ShaderModule` / `ShaderDomain`）、延迟与前向 PBR 管线、项目级后处理、RHI、实时 Profiler 与四端宿主架构。
+> 摘要：本页记录 FalxEngine 的模块依赖、目录式资产管线与 VFS 懒 Cook 缓存、三端统一异步流式加载、确定性资源生命周期与三阶段数值距离分桶世界流送、基于内联 `bevy_ecs` 的组件化场景与双桶同步、间接句柄热更新、ECS-UI、独立 Gameplay 模块与云启动器、`render/` 子模块拆分与 RendererList 场景绘制调度、Shader 与材质 2.0（全局 `MaterialHeap` / 192 B `Object` / RHI `ShaderModule` / `ShaderDomain`）、延迟与前向 PBR 管线、项目级后处理、RHI、实时 Profiler 与四端宿主架构。
 
 # 公共架构与数据流
 
@@ -115,7 +115,8 @@ flowchart LR
   1. **纯 Web 单工程编辑器**：`falx-cli editor --project <dir>`（开发热更）与 `falx-cli serve --project <dir>`（生产，默认 `--host 0.0.0.0 --port 8810`，支持 `--read-only`）由后端 `ProjectServer` 挂载单工程 `LazyCookVfs`，支持跨机器按 `Host` 同源访问；前端仅拉取轻量 `/api/project/bootstrap`（纯文本 TOML/JSON 与 `AssetRegistry`，零二进制）后通过 `/.falx/cache/web/<uid>.fcook` 异步流式加载并渐进渲染。
   2. **Web 完整包**：`falx-cli export --platform web` 产出独立包，内含可单独启动的轻量静态/切片服务端 `FalxWebServer.exe`（`engine/launchers/web-server`）、Web Player 静态文件、`boot.json`、`shaders.fshader`、`paks.json` 与 `*.fpak` v3。`FalxWebServer` 在后端以 `PakSliceVfs` 挂载所有 `.fpak` v3（拒绝直接下载 `.fpak`），并将 `GET /.falx/cache/web/<uid>.fcook` 零拷贝切片映射到对应 `.fpak` 载荷，使 Web 发布端与 Web 编辑器共用完全相同的加载协议。
   3. **Native（Windows DX12 / PC Vulkan）与 Android 完整包**：客户端启动时仅同步解码入口 `SceneAsset` 并立即启动渲染，`AsyncAssetStreamer` 控制每批读取数量，`IoTaskPool` 通过 `PakMount` 读取本地磁盘或 APK 资产并解码，再由流送线程经有界通道逐帧投递至 `Application::assets`。
-  4. **[四端云包](asset-loading.md#完整包和云包)** 在开发机导出时固定上游和公钥。[构建工具](../../../engine/tools/cli/release.rs)生成平台清单与按摘要存储的内容。[独立服务](../../../engine/runtime/fileloader/release.rs)和工程服务共享只读路由，提供最近一次成功构建的版本。原生启动器直接取回已签名版本，Web 随包服务执行验签并向浏览器提供同源读取接口。设备用远端平台 Shader 库创建管线，按需加载独立玩法模块和项目内容。
+  4. **[四端云包](asset-loading.md#完整包和云包)** 在开发机导出时固定上游和公钥。[构建工具](../../../engine/tools/cli/release.rs)生成平台清单与按摘要存储的内容（分区世界同步逐桶发布 `FLXWLD01` 与独立 `FLXSEC01` 对象）。[独立服务](../../../engine/runtime/fileloader/release.rs)和工程服务共享只读路由，提供最近一次成功构建的版本。原生启动器直接取回已签名版本，Web 随包服务执行验签并向浏览器提供同源读取接口。设备用远端平台 Shader 库创建管线，按需加载独立玩法模块和项目内容。
+- **确定性资源生命周期与世界流送分区**：[lifecycle.rs](../../../engine/runtime/scene/lifecycle.rs) 与 [streaming.rs](../../../engine/runtime/scene/streaming.rs) 统一管理 `AssetLease` 引用计数、Grace TTL / CPU-VRAM 预算 LRU 淘汰、`GpuRetireQueue` 帧安全延迟销毁、全局 `MaterialHeap` 空块复用、`FLXWLD01`/`FLXSEC01` 三阶段纯数值距离分桶挂卸载，以及扁平无树化 `LodCutNode` + `GroupResidencyTable` 原子互斥切换；Web 与 Windows 编辑器通过共享 `Streaming` 面板支持视口相机流送、手动 Pin/Unload、DataLayer 切换与 `falx-cli analyze` 依赖分析。完整设计见[资源生命周期与世界流送分区](world-streaming-and-lifecycle.md)。
 
 ### 从 UE 关卡生成大学办公室本地示例
 

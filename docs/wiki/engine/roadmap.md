@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine 已实现的小型场景架构、项目级后处理、骨骼动画资产预览、基于 `bevy_ecs` 的游戏内 ECS-UI / Rust Gameplay / Editor PIE 里程碑与后续短中长期目标。
+> 摘要：本页记录 FalxEngine 已实现的小型场景架构、项目级后处理、骨骼动画资产预览、ECS-UI / Rust Gameplay / Editor PIE、Shader 与材质 2.0、确定性资源生命周期与三阶段数值距离分桶世界流送里程碑，以及后续短中长期目标。
 
 # 实施阶段
 
@@ -20,6 +20,11 @@
    - 实现 Bevy 风格屏幕空间 ECS-UI（`.ui.toml`、`taffy 0.17.0` 布局、`cosmic-text 0.19.0` + 内置 OFL 回退字体、完整主流控件与九宫格图片、`UiStack`/`UiFocus` 逆序裁剪命中与 UI 优先输入拦截、`FeaturePoint::AfterOutput` 单通道 2D WESL UI 渲染）。
    - 场景和 UI 资产共用版本化的实体组件格式。Rust 行为按实体挂载，实例拥有独立的参数和生命周期。切换地图保留 `GameInstance`。编辑器支持原地试玩、组件操作、编译错误恢复以及独立的 UI 只读预览。详见[组件持久化规格](../../scope/2026-12-23-ecs-world-and-component-persistence.md)。
    - 打通四端统一 `boot.json` 多场景打包与异步 `load_scene` 切换，以及浏览器 WebGPU 与 Windows 原生双编辑器原地 PIE（独立 `WORLD_PLAY`、热行为重载、只读锁与无损 Undo 恢复）；多地图示例 `examples/gameplay-ui-demo/` 通过 WebGPU PIE/导出、DX12 与 PC Vulkan `--verify-offscreen` 及 Android APK 全链路验证。 [Gameplay 与 ECS-UI](gameplay-and-ui.md) · [设计规格](../../scope/2026-12-22-gameplay-ecs-ui-and-play-mode.md)
+5. **Shader 与材质 2.0**：
+   - 单文件 Surface WESL 2.0、自动多 Pass 合成与最小 Keyword 作用域推算、8 种延迟 ShadingModel、四级拆频 SRP Batcher 2.0、母材质任意深度继承、零重编 `DynamicMaterial`、`FLXSHD02`/`FLXMAT02` 二进制协议与全反射编辑器 Auto-UI。 [Shader 与材质 2.0](shader-and-material.md) · [设计规格](../../scope/2026-12-25-shader-material-v2.md)
+6. **确定性资源生命周期与三阶段数值距离分桶世界流送**：
+   - Layer 1：`AssetLifecycleManager` / `AssetLease` 引用计数、`SoftAssetRef<T>`、`AssetLoadMode`（默认 `Auto` 跳过隐藏实体重资产）、Grace TTL 与平台 CPU/VRAM 预算 LRU 淘汰、`GpuRetireQueue` 帧安全延迟释放、`MaterialHeap` 空块复用、`RenderStateDelta::RemoveEntity`、多阶段 `GpuReady` 状态机与 `RequestTicket` 取消、浏览器 `4 MiB` 分片解除 `16 MiB` 上限，以及 `falx-cli analyze` 依赖/首屏/分桶分析工具。
+   - Layer 2 & 3：`FLXWLD01`/`FLXSEC01` 三阶段按需流送、纯数值距离分桶（默认 `[64, 128, 256, 512, 1024]`m + 常驻 `Section 0`）、显式 `SubLevel` 与自动分桶双入口、扁平无树化 `LodCutNode` + `GroupResidencyTable` 零闪烁原子互斥切换，以及 Web/Windows 共用 `Streaming` 编辑态流送面板（含手动 Pin 与安全保存不变量）。`examples/world-streaming-demo` 通过四端与云包全链路验证，`examples/starfall-front` 实测首屏节省 `367.44 MiB`（93.4%）。 [资源生命周期与世界流送](world-streaming-and-lifecycle.md) · [设计规格](../../scope/2026-12-25-resource-lifecycle-and-world-streaming.md)
 
 ## 项目级后处理
 
@@ -35,4 +40,4 @@ Web 编辑器可在独立的[模型预览世界](architecture.md#模型预览中
 - **中期**：场景中的骨骼网格渲染组件与动画播放、UI 动画曲线与可视化编辑器、基础物理与音频子系统、iOS Metal 宿主与 Xcode 打包、macOS 原生桌面支持、原生端多线程并行命令录制。
 - **长期**：探索 GPU 驱动渲染（Indirect Draw / Meshlet）、遮挡剔除、细粒度纹理/几何流送与虚拟几何方案。
 
-详细设计约束与阶段验收参见设计规格。[Gameplay、ECS-UI 与 Play Mode](../../scope/2026-12-22-gameplay-ecs-ui-and-play-mode.md) · [VFS/Cook/异步流式架构](../../scope/2026-12-14-vfs-cook-async-streaming.md) · [小型场景架构](../../scope/2026-12-10-small-scene-architecture.md) · [总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)
+详细设计约束与阶段验收参见设计规格。[资源生命周期与世界流送分区](../../scope/2026-12-25-resource-lifecycle-and-world-streaming.md) · [Shader 与材质 2.0](../../scope/2026-12-25-shader-material-v2.md) · [Gameplay、ECS-UI 与 Play Mode](../../scope/2026-12-22-gameplay-ecs-ui-and-play-mode.md) · [VFS/Cook/异步流式架构](../../scope/2026-12-14-vfs-cook-async-streaming.md) · [小型场景架构](../../scope/2026-12-10-small-scene-architecture.md) · [总体设计](../../scope/2026-11-11-web-native-engine.md) · [图形接口和双端发布](../../scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 导出](../../scope/2026-11-12-android-apk-export.md)

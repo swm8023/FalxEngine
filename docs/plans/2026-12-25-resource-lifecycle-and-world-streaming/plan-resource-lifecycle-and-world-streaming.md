@@ -188,6 +188,6 @@
 
 **Acceptance:** Long-term knowledge for the three-layer resource lifecycle, numeric distance bucketing, flat `LodCutNode` + `GroupResidency` anti-flicker architecture, `FLXWLD01`/`FLXSEC01` formats, `falx-cli analyze`, and Editor `Streaming` workbench is documented in `docs/wiki/engine/world-streaming-and-lifecycle.md` with cross-references updated across index/summary pages; full workspace tests and spec acceptance matrix pass; `git-workflow` `finalize` completes cleanly.
 
-- [ ] **Step 1:** Read `wiki` skill and write `docs/wiki/engine/world-streaming-and-lifecycle.md` grounded strictly in implemented code and verified metrics; update summary/index links in `asset-loading.md`, `architecture.md`, `engine.md`, and `roadmap.md`.
-- [ ] **Step 2:** Run full workspace library tests (`cargo test --offline --locked -p falx-runtime -p falx-build -p falx-cli -p falx-editor --lib`), check all internal markdown links and spec acceptance items, and confirm zero unintended changes outside task files.
-- [ ] **Step 3:** Git checkpoint via `git-workflow` for wiki updates; record commit hash and subject, then run `git-workflow` `finalize` with `complete` and report full verification evidence.
+- [x] **Step 1:** Read `wiki` skill and write `docs/wiki/engine/world-streaming-and-lifecycle.md` grounded strictly in implemented code and verified metrics; update summary/index links in `asset-loading.md`, `architecture.md`, `engine.md`, and `roadmap.md`.
+- [x] **Step 2:** Run full workspace library tests (`cargo test --offline --locked -p falx-runtime -p falx-build -p falx-cli -p falx-editor --lib`), check all internal markdown links and spec acceptance items, and confirm zero unintended changes outside task files.
+- [x] **Step 3:** Git checkpoint via `git-workflow` for wiki updates; record commit hash and subject, then run `git-workflow` `finalize` with `complete` and report full verification evidence.
