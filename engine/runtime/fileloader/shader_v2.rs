@@ -1279,37 +1279,39 @@ mod tests {
     fn flxshd02_v4_keyword_enum_options_and_ui_flags_roundtrip() {
         assert_eq!(SHADER_LIB_V2_VERSION, 4);
         let uid = AssetUid::deterministic("test", "/assets/shaders/enum_kw");
-        let mut lib = ShaderLibraryV2::default();
-        lib.ui_schemas = Some(vec![ShaderUiSchema {
-            shader_uid: uid,
-            display_name: "EnumKw".into(),
-            keywords: vec![UiKeywordSchema {
-                name: "SHADING_MODEL".into(),
-                display_name: "着色模型".into(),
-                group: "Surface".into(),
-                order: 10,
-                tooltip: "单选模型".into(),
-                locked_for_children: false,
-                default_value: VariantValue::Int(1),
-                allowed_values: vec![VariantValue::Int(1), VariantValue::Int(2)],
-                options: vec![
-                    UiKeywordOption {
-                        value: VariantValue::Int(1),
-                        name: "DefaultLit".into(),
-                        label: "标准 PBR".into(),
-                    },
-                    UiKeywordOption {
-                        value: VariantValue::Int(2),
-                        name: "ClearCoat".into(),
-                        label: "清漆".into(),
-                    },
-                ],
-                hidden: false,
-                visible_if: Some("!USE_TRANSMISSION".into()),
-                surface_option: true,
-            }],
+        let lib = ShaderLibraryV2 {
+            ui_schemas: Some(vec![ShaderUiSchema {
+                shader_uid: uid,
+                display_name: "EnumKw".into(),
+                keywords: vec![UiKeywordSchema {
+                    name: "SHADING_MODEL".into(),
+                    display_name: "着色模型".into(),
+                    group: "Surface".into(),
+                    order: 10,
+                    tooltip: "单选模型".into(),
+                    locked_for_children: false,
+                    default_value: VariantValue::Int(1),
+                    allowed_values: vec![VariantValue::Int(1), VariantValue::Int(2)],
+                    options: vec![
+                        UiKeywordOption {
+                            value: VariantValue::Int(1),
+                            name: "DefaultLit".into(),
+                            label: "标准 PBR".into(),
+                        },
+                        UiKeywordOption {
+                            value: VariantValue::Int(2),
+                            name: "ClearCoat".into(),
+                            label: "清漆".into(),
+                        },
+                    ],
+                    hidden: false,
+                    visible_if: Some("!USE_TRANSMISSION".into()),
+                    surface_option: true,
+                }],
+                ..Default::default()
+            }]),
             ..Default::default()
-        }]);
+        };
         let bytes = lib.encode().unwrap();
         let decoded = ShaderLibraryV2::decode(&bytes).unwrap();
         let kw = &decoded.ui_schema_by_uid(uid).unwrap().keywords[0];
