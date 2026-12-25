@@ -183,7 +183,10 @@ export class MockEngineBridge implements EngineBridge {
       {
         uid: "builtin-standard-lit",
         name: "StandardLit",
-        path: "engine/shaders/lit.wesl",
+        path: "engine/surface/lit.shader.toml",
+        domain: "surface",
+        hidden: false,
+        category: "Built-in",
         shading_model: "default_lit",
         lock_static_switches: false,
         default_render_state: { blend: "opaque", cull: "back", depth_write: true, depth_test: "less_equal", queue_offset: 0 },

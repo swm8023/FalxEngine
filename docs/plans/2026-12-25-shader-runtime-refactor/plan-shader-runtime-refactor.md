@@ -109,11 +109,11 @@
 
 **Acceptance:** `#mat-shader` dropdown in `MaterialInspector2` strictly lists `domain === "surface" && !hidden` shaders grouped by 内置 / 工程自定义 (`shadow`/`skybox`/`tone-map`/`ui` excluded); backend `EditorService` rejects assigning non-`Surface` shaders to 3D materials with a clear error; `ShaderInspector` shows `domain`/`category`/`hidden`; `post-processing.test.mjs` works with `FLXSHD02` v3, `material_heap`, and 192 B `Object`.
 
-- [ ] **Step 1:** Add Rust unit test in `falx-editor` rejecting non-`Surface` shader assignment and JS unit tests in `materialSchema.test.mjs` verifying `filterSurfaceShaders` excludes `system`/`post_process`/`ui`/`skybox`/`compute`/`hidden` and groups by built-in vs category.
-- [ ] **Step 2:** Wire `domain`, `hidden`, `category` through `editor_service.rs` (including non-`Surface` rejection), `editor_web.rs`, `project_server.rs`, `types.ts`, `mockBridge.ts`, `materialSchema.ts`, `MaterialInspector2.tsx`, and `ShaderInspector.tsx`.
-- [ ] **Step 3:** Update `post-processing.test.mjs` (`FLXSHD02` v3 + `ShaderEntry.layout.params` packing into `material_heap` + 192 B `Object` + `3136 B` `View`) and add `#mat-shader` domain exclusion assertions in `browser.test.mjs`.
-- [ ] **Step 4:** Run `node --test engine/editor/ui/src/core/materialSchema.test.mjs`, `npm run editor:typecheck`, `npm run editor:build`, and `cargo test --workspace`.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 6 files; record commit hash + subject.
+- [x] **Step 1:** Add Rust unit test in `falx-editor` rejecting non-`Surface` shader assignment and JS unit tests in `materialSchema.test.mjs` verifying `filterSurfaceShaders` excludes `system`/`post_process`/`ui`/`skybox`/`compute`/`hidden` and groups by built-in vs category.
+- [x] **Step 2:** Wire `domain`, `hidden`, `category` through `editor_service.rs` (including non-`Surface` rejection), `editor_web.rs`, `project_server.rs`, `types.ts`, `mockBridge.ts`, `materialSchema.ts`, `MaterialInspector2.tsx`, and `ShaderInspector.tsx`.
+- [x] **Step 3:** Update `post-processing.test.mjs` (`FLXSHD02` v3 + `ShaderEntry.layout.params` packing into `material_heap` + 192 B `Object` + `3136 B` `View`) and add `#mat-shader` domain exclusion assertions in `browser.test.mjs`.
+- [x] **Step 4:** Run `node --test engine/editor/ui/src/core/materialSchema.test.mjs`, `npm run editor:typecheck`, `npm run editor:build`, and `cargo test --workspace`.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 6 files; record commit hash + subject.
 
 ---
 

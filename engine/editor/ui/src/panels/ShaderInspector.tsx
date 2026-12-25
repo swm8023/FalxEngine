@@ -101,7 +101,20 @@ export const ShaderInspector: React.FC<{ uid: string }> = ({ uid }) => {
             </div>
             <div className="prop-card-body">
               <div className="field-grid">
-                <span className="field-label">UBO 步长</span>
+                <span className="field-label">渲染域 (Domain)</span>
+                <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
+                  {entry.domain ?? "surface"}
+                  {entry.hidden ? " · hidden" : ""}
+                </span>
+              </div>
+              <div className="field-grid">
+                <span className="field-label">分类 (Category)</span>
+                <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
+                  {entry.category || "—"}
+                </span>
+              </div>
+              <div className="field-grid">
+                <span className="field-label">MaterialHeap 步长</span>
                 <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
                   {entry.layout.stride_bytes} B ({entry.layout.params.length} 参数)
                 </span>

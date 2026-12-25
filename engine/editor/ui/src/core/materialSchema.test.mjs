@@ -6,6 +6,8 @@ import {
   detectGhostTextures,
   detectSrgbMismatches,
   effectiveParamValue,
+  filterSurfaceShaders,
+  groupSurfaceShaders,
   isFieldOverridden,
   resetFieldToParent,
   sliceMixVecChannels,
@@ -368,4 +370,63 @@ test("effectiveParamValue decodes Rust ReflectedParam default_bytes when no over
   });
   assert.equal(v4.type, "vec4");
   assert.ok(Math.abs(v4.value[1] - 0.2) < 1e-6);
+});
+
+test("filterSurfaceShaders excludes non-surface & hidden shaders and groups built-in vs custom categories", () => {
+  const mkEntry = (uid, name, path, domain, hidden = false, category = "") => ({
+    ...sampleShader,
+    uid,
+    name,
+    path,
+    domain,
+    hidden,
+    category,
+  });
+  const schemas = [
+    mkEntry("uid-lit", "StandardLit", "engine/surface/lit.shader.toml", "surface", false, "Built-in"),
+    mkEntry("uid-unlit", "Unlit", "engine/surface/unlit.shader.toml", "surface", false, "Built-in"),
+    mkEntry("uid-shadow", "Shadow", "engine/system/shadow.shader.toml", "system", true, ""),
+    mkEntry("uid-skybox", "Skybox", "engine/system/skybox.shader.toml", "skybox", true, ""),
+    mkEntry("uid-tonemap", "ToneMap", "engine/system/tone_map.shader.toml", "post_process", true, ""),
+    mkEntry("uid-ui", "Ui2d", "engine/system/ui_2d.shader.toml", "ui", true, ""),
+    mkEntry("uid-compute", "LightTiles", "engine/system/light_tiles.shader.toml", "compute", true, ""),
+    mkEntry("uid-hidden-surf", "InternalHelper", "assets/shaders/helper.shader.toml", "surface", true, "Tools"),
+    mkEntry("uid-foliage", "WindFoliage", "assets/shaders/wind_foliage.shader.toml", "surface", false, "Foliage"),
+    mkEntry("uid-toon", "ToonOutline", "assets/shaders/toon_outline.shader.toml", "surface", false, ""),
+  ];
+  const assets = [
+    { uid: "uid-lit", packagePath: "/engine/shaders/lit", kind: "ShaderLibrary", sourceFile: "", hasMeta: false, subName: null, builtin: true, contentHash: "1" },
+    { uid: "uid-shadow", packagePath: "/engine/shaders/shadow", kind: "ShaderLibrary", sourceFile: "", hasMeta: false, subName: null, builtin: true, contentHash: "2" },
+    { uid: "uid-uncompiled-ui", packagePath: "/engine/shaders/ui", kind: "ShaderLibrary", sourceFile: "", hasMeta: false, subName: null, builtin: true, contentHash: "3" },
+    { uid: "uid-foliage", packagePath: "/assets/shaders/wind_foliage", kind: "ShaderLibrary", sourceFile: "assets/shaders/wind_foliage.shader.toml", hasMeta: false, subName: null, builtin: false, contentHash: "4" },
+  ];
+
+  const selectable = filterSurfaceShaders(schemas, assets);
+  const uids = selectable.map((s) => s.uid);
+  assert.deepEqual(uids.sort(), ["uid-foliage", "uid-lit", "uid-toon", "uid-unlit"]);
+  assert.ok(!uids.includes("uid-shadow"));
+  assert.ok(!uids.includes("uid-skybox"));
+  assert.ok(!uids.includes("uid-tonemap"));
+  assert.ok(!uids.includes("uid-ui"));
+  assert.ok(!uids.includes("uid-compute"));
+  assert.ok(!uids.includes("uid-hidden-surf"));
+  assert.ok(!uids.includes("uid-uncompiled-ui"));
+
+  const groups = groupSurfaceShaders(selectable);
+  assert.deepEqual(
+    groups.map((g) => g.groupLabel),
+    ["内置 (Built-in)", "工程自定义", "工程自定义 · Foliage"]
+  );
+  assert.deepEqual(
+    groups[0].options.map((o) => o.uid),
+    ["uid-lit", "uid-unlit"]
+  );
+  assert.deepEqual(
+    groups[1].options.map((o) => o.uid),
+    ["uid-toon"]
+  );
+  assert.deepEqual(
+    groups[2].options.map((o) => o.uid),
+    ["uid-foliage"]
+  );
 });

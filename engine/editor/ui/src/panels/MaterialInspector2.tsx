@@ -10,6 +10,8 @@ import {
   detectGhostTextures,
   detectSrgbMismatches,
   effectiveParamValue,
+  filterSurfaceShaders,
+  groupSurfaceShaders,
   isFieldOverridden,
   resetFieldToParent,
   resolveActiveReflection,
@@ -158,7 +160,14 @@ export const MaterialInspector2: React.FC<{ uid: string }> = ({ uid }) => {
   const { authoring, resolved, inheritance_chain, effective_lock_static_switches } = inspection;
   const isChild = Boolean(authoring.parent);
   const textures = snapshot.assets.filter((a) => a.kind === "Texture");
-  const allShaders = snapshot.assets.filter((a) => a.kind === "ShaderLibrary");
+  const selectableShaders = filterSurfaceShaders(shaderSchemas.shaders, snapshot.assets);
+  const shaderGroups = groupSurfaceShaders(selectableShaders);
+  const currentShaderSelectable = selectableShaders.some((s) => s.uid === resolved.shader_uid);
+  const currentShaderSchema = shaderSchemas.shaders.find((s) => s.uid === resolved.shader_uid);
+  const nonSurfaceWarning =
+    !currentShaderSelectable &&
+    Boolean(currentShaderSchema) &&
+    ((currentShaderSchema?.domain ?? "surface") !== "surface" || Boolean(currentShaderSchema?.hidden));
   const asset = snapshot.assets.find((a) => a.uid === uid);
   const activeError = shaderErrors[resolved.shader_uid];
 
@@ -659,16 +668,40 @@ export const MaterialInspector2: React.FC<{ uid: string }> = ({ uid }) => {
               commit(next);
             }}
           >
-            {allShaders.map((s) => (
-              <option key={s.uid} value={s.uid}>
-                {s.builtin ? `${s.packagePath} (内置)` : s.packagePath}
-              </option>
+            {shaderGroups.map((group) => (
+              <optgroup key={group.groupLabel} label={group.groupLabel}>
+                {group.options.map((s) => (
+                  <option key={s.uid} value={s.uid}>
+                    {s.label}
+                  </option>
+                ))}
+              </optgroup>
             ))}
-            {!allShaders.some((s) => s.uid === resolved.shader_uid) && (
-              <option value={resolved.shader_uid}>{shader?.name || resolved.shader_uid.slice(0, 12)}</option>
+            {!currentShaderSelectable && (
+              <option value={resolved.shader_uid} disabled>
+                {currentShaderSchema
+                  ? `${currentShaderSchema.name} [${currentShaderSchema.domain ?? "system"}${currentShaderSchema.hidden ? " · hidden" : ""}]`
+                  : shader?.name || resolved.shader_uid.slice(0, 12)}
+              </option>
             )}
           </select>
         </div>
+
+        {nonSurfaceWarning && (
+          <div
+            role="alert"
+            style={{
+              marginBottom: 8,
+              padding: "5px 8px",
+              borderRadius: 4,
+              background: "rgba(250, 204, 21, 0.14)",
+              border: "1px solid rgba(250, 204, 21, 0.45)",
+              fontSize: 11,
+            }}
+          >
+            当前材质引用了非 Surface 或隐藏着色器（domain={currentShaderSchema?.domain ?? "unknown"}），请从上方列表切换为合法 Surface Shader。
+          </div>
+        )}
 
         <div className="field-grid">
           <span className="field-label">继承链</span>

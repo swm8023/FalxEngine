@@ -12,7 +12,7 @@ async function loadFlxShd02(filePath) {
   assert.equal(buf.subarray(0, 8).toString("ascii"), "FLXSHD02", "expected FLXSHD02 binary shader library");
   let o = 8;
   const version = buf.readUInt32LE(o); o += 4;
-  assert.equal(version, 2, "expected FLXSHD02 version 2");
+  assert.equal(version, 3, "expected FLXSHD02 version 3");
   const blobCount = buf.readUInt32LE(o); o += 4;
   const blobs = [];
   for (let i = 0; i < blobCount; ++i) {
@@ -552,7 +552,9 @@ async function measure({ passes }) {
 
 test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, async (t) => {
   const library = await loadFlxShd02("dist/editor/shaders.fshader");
-  const litShader = library.shaders.find(s => s.name === "StandardLit" || s.path === "engine/lit.shader.toml");
+  const litShader = library.shaders.find(
+    s => s.name === "StandardLit" || s.path === "engine/surface/lit.shader.toml" || s.path === "engine/lit.shader.toml"
+  );
   assert.ok(litShader, "StandardLit must exist in FLXSHD02");
   const findLitForward = (enabledKeywords) => {
     const want = new Set(enabledKeywords);
@@ -585,7 +587,7 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
     const page = await browser.newPage();
     await page.route("http://localhost/**", route => route.fulfill({ contentType: "text/html", body: "<!doctype html>" }));
     await page.goto("http://localhost/");
-    const r = await page.evaluate(measureLitSpecularOcclusion, { variants });
+    const r = await page.evaluate(measureLitSpecularOcclusion, { variants, litLayout: litShader.layout });
     t.diagnostic("lit SO " + JSON.stringify(r));
     for (const [k, v] of Object.entries(r)) {
       assert.ok(Number.isFinite(v), k + " must be finite: " + v);
@@ -654,7 +656,7 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
   }
 });
 
-async function measureLitSpecularOcclusion({ variants }) {
+async function measureLitSpecularOcclusion({ variants, litLayout }) {
   const adapter = await navigator.gpu?.requestAdapter();
   if (!adapter) throw Error("WebGPU adapter required");
   const device = await adapter.requestDevice();
@@ -776,6 +778,58 @@ async function measureLitSpecularOcclusion({ variants }) {
     return buf;
   };
 
+  const packMaterialHeap = (layout, values) => {
+    const stride = Math.max(layout.stride_bytes || 16, 16);
+    const buf = new ArrayBuffer(stride);
+    const u8 = new Uint8Array(buf);
+    const view = new DataView(buf);
+    for (const p of layout.params) {
+      if (Array.isArray(p.default_bytes)) {
+        for (let i = 0; i < Math.min(p.default_bytes.length, p.size); ++i) {
+          u8[p.offset + i] = p.default_bytes[i] & 0xff;
+        }
+      }
+      const val = values[p.name];
+      if (val === undefined) continue;
+      if (p.ty === "u32") view.setUint32(p.offset, Number(val) >>> 0, true);
+      else if (p.ty === "i32") view.setInt32(p.offset, Number(val) | 0, true);
+      else if (p.ty === "bool") view.setUint32(p.offset, val ? 1 : 0, true);
+      else if (typeof val === "number") view.setFloat32(p.offset, val, true);
+      else if (Array.isArray(val)) {
+        const count = Math.min(val.length, Math.floor(p.size / 4));
+        for (let i = 0; i < count; ++i) view.setFloat32(p.offset + i * 4, val[i], true);
+      }
+    }
+    return buf;
+  };
+
+  const packObject192 = (obj) => {
+    const buf = new ArrayBuffer(192);
+    const f32 = new Float32Array(buf);
+    const u32 = new Uint32Array(buf);
+    const id3x4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+    f32.set(obj.model_rows ?? id3x4, 0);
+    // normal_meta: 3 columns of normal_to_world in .xyz, with baked_scale / flags_bits / excluded_lights in .w.
+    const bakedScale = obj.baked_scale ?? (obj.lighting ? obj.lighting[0] : 0);
+    const receiveShadow = obj.receive_shadow ?? (obj.lighting ? obj.lighting[1] > 0.5 : true);
+    const excludedLights = obj.excluded_lights ?? (obj.lighting ? obj.lighting[2] : 0);
+    const planarIndex = obj.planar_index ?? null;
+    let flagsBits = (1 << 1); // OBJECT_FLAG_STANDARD_VERTEX_PATH
+    if (receiveShadow) flagsBits |= (1 << 2);
+    if (planarIndex !== null && planarIndex >= 0 && planarIndex < 8) {
+      flagsBits |= ((planarIndex + 1) << 8);
+    }
+    f32.set([1, 0, 0, bakedScale], 12);
+    f32.set([0, 1, 0, 0], 16);
+    u32[19] = flagsBits >>> 0;
+    f32.set([0, 0, 1, 0], 20);
+    u32[23] = excludedLights >>> 0;
+    f32.set(obj.prev_model_rows ?? id3x4, 24);
+    f32.set(obj.lightmap_uv ?? [1, 1, 0, 0], 36);
+    f32.set(obj.custom_data ?? [0, 0, 0, 0, 0, 0, 0, 0], 40);
+    return buf;
+  };
+
   // Perspective-flagged VP that maps z=0 quad directly to NDC [-1,1]^2 with w=1.
   const vp = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 0.5, 1];
   const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
@@ -785,7 +839,6 @@ async function measureLitSpecularOcclusion({ variants }) {
     const pipeline = pipelines.get(variantKey);
     const bindingOf = name => variant.bindings.find(b => b.name === name);
     const viewMeta = bindingOf("view");
-    const matMeta = bindingOf("materials");
     const objMeta = bindingOf("objects");
 
     const viewBuf = device.createBuffer({ size: viewMeta.minimum_size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -805,8 +858,7 @@ async function measureLitSpecularOcclusion({ variants }) {
       ...view,
     }));
 
-    const matBuf = device.createBuffer({ size: matMeta.minimum_size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    queue.writeBuffer(matBuf, 0, packStruct(matMeta, {
+    const matData = packMaterialHeap(litLayout, {
       base_color: [0, 0, 0, 1],
       metallic: 0,
       roughness: 0.22,
@@ -826,20 +878,13 @@ async function measureLitSpecularOcclusion({ variants }) {
       sheen_roughness: 0.5,
       translucency: 0,
       ...material,
-    }));
+    });
+    const matBuf = device.createBuffer({ size: matData.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    queue.writeBuffer(matBuf, 0, matData);
 
-    const objBuf = device.createBuffer({ size: objMeta.minimum_size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    queue.writeBuffer(objBuf, 0, packStruct(objMeta, {
-      model: identity,
-      normal_to_world: identity,
-      lightmap_uv: [1, 1, 0, 0],
-      lighting: [0, 1, 0, 0],
-      previous_model: identity,
-      flags: [0, 1, 0, 0],
-      planar_receiver_plane: [0, 0, 1, 0],
-      planar_receiver_transform: [0, 0, 0, 0],
-      ...object,
-    }));
+    const objData = packObject192(object);
+    const objBuf = device.createBuffer({ size: Math.max(objMeta.minimum_size, objData.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    queue.writeBuffer(objBuf, 0, objData);
 
     const tMap = {
       shadow_map: dummyDepth,
@@ -864,7 +909,7 @@ async function measureLitSpecularOcclusion({ variants }) {
     const groupBindings = g => variant.bindings.filter(b => b.group === g).map(({ name, binding }) => {
       if (name === "view") return { binding, resource: { buffer: viewBuf } };
       if (name === "user_globals") return { binding, resource: { buffer: userGlobalsBuf } };
-      if (name === "materials") return { binding, resource: { buffer: matBuf } };
+      if (name === "material_heap" || name === "materials") return { binding, resource: { buffer: matBuf } };
       if (name === "objects") return { binding, resource: { buffer: objBuf } };
       if (name === "light_tiles") return { binding, resource: { buffer: emptyTiles } };
       if (name === "shadow_sampler") return { binding, resource: shadowSampler };
@@ -966,11 +1011,12 @@ async function measureLitSpecularOcclusion({ variants }) {
     textures: { lightmap: tex2d([0, 0, 0, 0.25]) },
   });
 
-  const planarObj = { planar_receiver_plane: [0, 0, 1, 0], planar_receiver_transform: [1, 1, 0, 0] };
+  const planarView = { planar_receivers: [0, 0, 1, 0, 1, 1, 0, 0] };
+  const planarObj = { planar_index: 0 };
   const planarTex = tex2d([3, 3, 3, 0], size, size);
   const planarMat = { roughness: 0.15 };
-  const planarOpen = await renderCenter({ material: planarMat, object: planarObj, textures: { screen_ao: aoOpen, planar_color: planarTex } });
-  const planarBlocked = await renderCenter({ material: planarMat, object: planarObj, textures: { screen_ao: aoBlocked, planar_color: planarTex } });
+  const planarOpen = await renderCenter({ view: planarView, material: planarMat, object: planarObj, textures: { screen_ao: aoOpen, planar_color: planarTex } });
+  const planarBlocked = await renderCenter({ view: planarView, material: planarMat, object: planarObj, textures: { screen_ao: aoBlocked, planar_color: planarTex } });
 
   // Grazing glossy bevel (12 deg elevation, roughness 0.14) with mild unbent AO = 0.88.
   const shallowEye = [-0.97815, 0, 0.20791, 0];
@@ -1102,7 +1148,7 @@ test("WebGPU deferred GBuffer bitfield and conservative transparent light tiles"
       };
       const identity = new Float32Array(16);
       for (let i = 0; i < 4; ++i) identity[i * 5] = 1;
-      const view = new Float32Array(2880 / 4);
+      const view = new Float32Array(3136 / 4);
       view.set(identity);
       view[44] = 32;
       const light = (i, x, z, r) => view.set([x, 0, z, 1, 0, 0, 1, r], 56 + i * 16);
