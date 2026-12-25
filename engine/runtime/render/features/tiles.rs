@@ -62,7 +62,11 @@ pub(crate) struct TileProgram {
     bindings: Vec<crate::fileloader::shader::Binding>,
 }
 impl TileProgram {
-    pub(crate) fn new(device: &dyn gpu::Device, shaders: PbrShaders<'_>) -> Result<Self> {
+    pub(crate) fn new(
+        device: &dyn gpu::Device,
+        shaders: PbrShaders<'_>,
+        pipelines: &mut super::PipelineCache,
+    ) -> Result<Self> {
         let variant = shaders
             .library
             .shaders
@@ -71,6 +75,12 @@ impl TileProgram {
             .find(|v| v.role == "build_light_tiles")
             .ok_or_else(|| Error("missing build_light_tiles".into()))?;
         let stage = shaders.stage(variant, Stage::Compute)?;
+        let module = pipelines.get_or_create_shader_module(
+            device,
+            "Build 16x16 light tiles",
+            &stage,
+            [TILE_SIZE, TILE_SIZE, 1],
+        )?;
         let entries: Vec<_> =
             crate::fileloader::shader_v2::effective_layout_groups_v2(&variant.role, &variant.bindings)
                 [0]
@@ -80,7 +90,7 @@ impl TileProgram {
         let layout = device.bind_group_layout(&entries)?;
         let pipeline = device.compute_pipeline(&gpu::ComputePipelineDesc {
             label: "Build 16x16 light tiles",
-            shader: stage.as_gpu(),
+            shader: stage.as_gpu(&module),
             layout: std::slice::from_ref(&layout),
             workgroup_size: [TILE_SIZE, TILE_SIZE, 1],
         })?;

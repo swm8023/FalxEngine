@@ -556,11 +556,19 @@ mod tests {
             )
             .with_dynamic_offset()])
             .unwrap();
+        let vs_mod = device
+            .create_shader_module(&gpu::ShaderModuleDesc {
+                label: "test",
+                source: gpu::ShaderSource::Wgsl(""),
+                entry: "vs",
+                workgroup_size: [0; 3],
+            })
+            .unwrap();
         let pso = device
             .graphics_pipeline(&gpu::GraphicsPipelineDesc {
                 label: "test",
                 vertex: gpu::ShaderStage {
-                    source: gpu::ShaderSource::Wgsl(""),
+                    module: &vs_mod,
                     entry: "vs",
                     constants: &[],
                 },
@@ -799,8 +807,16 @@ mod tests {
             .with_dynamic_offset()])
             .unwrap();
 
+        let vs_mod = device
+            .create_shader_module(&gpu::ShaderModuleDesc {
+                label: "test",
+                source: gpu::ShaderSource::Wgsl(""),
+                entry: "vs",
+                workgroup_size: [0; 3],
+            })
+            .unwrap();
         let stage = gpu::ShaderStage {
-            source: gpu::ShaderSource::Wgsl(""),
+            module: &vs_mod,
             entry: "vs",
             constants: &[],
         };

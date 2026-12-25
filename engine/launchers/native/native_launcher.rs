@@ -80,17 +80,18 @@ mod windows_player {
         Ok(code)
     }
 
-    fn compute_shader() -> Result<gpu::ShaderStage<'static>> {
+    fn compute_shader_module(device: &dyn gpu::Device) -> Result<gpu::ShaderModule> {
         let compute = COMPUTE_CHECK
             .ok_or_else(|| Error("missing embedded compute verification shader".into()))?;
         #[cfg(not(feature = "pc-vulkan"))]
         let source = unsafe { gpu::ShaderSource::dxil(compute) };
         #[cfg(feature = "pc-vulkan")]
         let source = unsafe { gpu::ShaderSource::spirv(compute) };
-        Ok(gpu::ShaderStage {
+        device.create_shader_module(&gpu::ShaderModuleDesc {
+            label: "Falx compute check",
             source,
             entry: "compute_main",
-            constants: &[],
+            workgroup_size: [1, 1, 1],
         })
     }
 
@@ -898,7 +899,15 @@ mod windows_player {
                 let texture_check = built_shader(Shader::TextureCheck, TEXTURE_CHECK)?;
                 let device = unsafe { open_device(None) }?;
                 pollster::block_on(verify_textures(&device, texture_check))?;
-                pollster::block_on(verify_compute(&device, compute_shader()?))?;
+                let compute_mod = compute_shader_module(&device)?;
+                pollster::block_on(verify_compute(
+                    &device,
+                    gpu::ShaderStage {
+                        module: &compute_mod,
+                        entry: "compute_main",
+                        constants: &[],
+                    },
+                ))?;
                 println!(
                     "{} verified 2D/3D texture upload and sampling and compute readback",
                     device.adapter_name()

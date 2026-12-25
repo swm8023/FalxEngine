@@ -53,47 +53,22 @@ pub(super) struct Cache {
     jobs: pipeline_jobs::PipelineJobs,
     layouts: HashMap<Vec<gpu::BindingLayoutEntry>, gpu::BindGroupLayout>,
     pipeline_layouts: HashMap<Vec<wgpu::BindGroupLayout>, wgpu::PipelineLayout>,
-    shaders: Vec<ShaderModule>,
+    legacy_shaders: HashMap<(gfx::Shader, &'static str), gpu::ShaderModule>,
     graphics: HashMap<GraphicsKey, gfx::GraphicsPipeline>,
     compute: HashMap<ComputeKey, gpu::ComputePipeline>,
 }
 
-enum ShaderCode {
-    #[cfg(target_arch = "wasm32")]
-    Wgsl(String),
-    #[cfg(windows)]
-    Dxil(Vec<u8>),
-    #[cfg(any(target_os = "android", all(windows, feature = "pc-vulkan")))]
-    Spirv(Vec<u32>),
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShaderKind {
+    Wgsl,
+    Dxil,
+    Spirv,
 }
 
-struct ShaderModule {
-    code: ShaderCode,
-    #[cfg(not(target_arch = "wasm32"))]
-    entry: String,
-    #[cfg(not(target_arch = "wasm32"))]
-    workgroup_size: [u32; 3],
+struct WgpuShaderModule {
     raw: wgpu::ShaderModule,
-}
-
-impl ShaderModule {
-    fn matches(&self, stage: gpu::ShaderStage<'_>, workgroup_size: [u32; 3]) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        let _ = workgroup_size;
-        match (&self.code, stage.source) {
-            #[cfg(target_arch = "wasm32")]
-            (ShaderCode::Wgsl(a), gpu::ShaderSource::Wgsl(b)) => a == b,
-            #[cfg(windows)]
-            (ShaderCode::Dxil(a), gpu::ShaderSource::Dxil(b)) => {
-                a == b.bytes() && self.entry == stage.entry && self.workgroup_size == workgroup_size
-            }
-            #[cfg(any(target_os = "android", all(windows, feature = "pc-vulkan")))]
-            (ShaderCode::Spirv(a), gpu::ShaderSource::Spirv(b)) => {
-                a == b.words() && self.entry == stage.entry && self.workgroup_size == workgroup_size
-            }
-            _ => false,
-        }
-    }
+    kind: ShaderKind,
 }
 
 struct GroupLayout {
@@ -331,11 +306,30 @@ impl GpuProfiler {
     }
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone)]
 struct StageKey {
+    module_key: usize,
     module: wgpu::ShaderModule,
     entry: String,
     constants: Vec<(String, u64)>,
+}
+
+impl PartialEq for StageKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.module_key == other.module_key
+            && self.entry == other.entry
+            && self.constants == other.constants
+    }
+}
+
+impl Eq for StageKey {}
+
+impl std::hash::Hash for StageKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.module_key.hash(state);
+        self.entry.hash(state);
+        self.constants.hash(state);
+    }
 }
 
 impl StageKey {
@@ -581,15 +575,11 @@ impl WgpuDevice {
         Ok(gfx::Texture::new(self.id, raw))
     }
 
-    fn stage(
-        &self,
-        stage: gpu::ShaderStage<'_>,
-        label: &str,
-        workgroup_size: [u32; 3],
-    ) -> Result<StageKey> {
+    fn stage(&self, stage: gpu::ShaderStage<'_>) -> Result<(StageKey, ShaderKind)> {
         ensure(!stage.entry.is_empty(), "missing shader entry point")?;
+        let module = stage.module.get::<WgpuShaderModule>(self.id)?;
         ensure(
-            stage.constants.is_empty() || matches!(stage.source, gpu::ShaderSource::Wgsl(_)),
+            stage.constants.is_empty() || module.kind == ShaderKind::Wgsl,
             "offline shader constants must be specialized when building the shader",
         )?;
         let mut constants: Vec<_> = stage
@@ -609,105 +599,38 @@ impl WgpuDevice {
                 .all(|(name, value)| !name.is_empty() && value.is_finite()),
             "invalid shader compilation constant",
         )?;
-        let cached = self
-            .cache
-            .borrow()
-            .shaders
-            .iter()
-            .find(|module| module.matches(stage, workgroup_size))
-            .map(|module| module.raw.clone());
-        let module = match cached {
-            Some(module) => module,
-            None => {
-                let (module, code) = self.shader_module(stage, label, workgroup_size)?;
-                self.cache.borrow_mut().shaders.push(ShaderModule {
-                    code,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    entry: stage.entry.to_owned(),
-                    #[cfg(not(target_arch = "wasm32"))]
-                    workgroup_size,
-                    raw: module.clone(),
-                });
-                module
-            }
-        };
-        Ok(StageKey {
-            module,
-            entry: stage.entry.to_owned(),
-            constants,
-        })
+        Ok((
+            StageKey {
+                module_key: stage.module.resource_key(),
+                module: module.raw.clone(),
+                entry: stage.entry.to_owned(),
+                constants,
+            },
+            module.kind,
+        ))
     }
 
-    fn shader_module(
+    fn legacy_shader_module(
         &self,
-        stage: gpu::ShaderStage<'_>,
+        shader: gfx::Shader,
         label: &str,
-        [x, y, z]: [u32; 3],
-    ) -> Result<(wgpu::ShaderModule, ShaderCode)> {
-        #[cfg(all(windows, feature = "pc-vulkan"))]
-        ensure(
-            matches!(
-                (self.backend, stage.source),
-                (wgpu::Backend::Dx12, gpu::ShaderSource::Dxil(_))
-                    | (wgpu::Backend::Vulkan, gpu::ShaderSource::Spirv(_))
-            ),
-            "shader format does not match the selected graphics backend",
-        )?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let passthrough = || wgpu::ShaderModuleDescriptorPassthrough {
-            label: Some(label),
-            entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
-                name: Cow::Borrowed(stage.entry),
-                workgroup_size: (x, y, z),
-            }]),
-            ..Default::default()
-        };
-        #[cfg(target_arch = "wasm32")]
-        let _ = (x, y, z);
-        let pair = match stage.source {
-            #[cfg(target_arch = "wasm32")]
-            gpu::ShaderSource::Wgsl(source) => (
-                self.device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(label),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
-                    }),
-                ShaderCode::Wgsl(source.to_owned()),
-            ),
-            #[cfg(windows)]
-            gpu::ShaderSource::Dxil(code) => (
-                // The offline builder verifies and specializes the shader against this layout.
-                unsafe {
-                    self.device.create_shader_module_passthrough(
-                        wgpu::ShaderModuleDescriptorPassthrough {
-                            dxil: Some(Cow::Borrowed(code.bytes())),
-                            ..passthrough()
-                        },
-                    )
-                },
-                ShaderCode::Dxil(code.bytes().to_vec()),
-            ),
-            #[cfg(any(target_os = "android", all(windows, feature = "pc-vulkan")))]
-            gpu::ShaderSource::Spirv(code) => (
-                // The offline builder verifies and specializes the shader against this layout.
-                unsafe {
-                    self.device.create_shader_module_passthrough(
-                        wgpu::ShaderModuleDescriptorPassthrough {
-                            spirv: Some(Cow::Borrowed(code.words())),
-                            ..passthrough()
-                        },
-                    )
-                },
-                ShaderCode::Spirv(code.words().to_vec()),
-            ),
-            _ => {
-                return Err(error(
-                    "shader format does not match the selected graphics backend",
-                ));
-            }
-        };
-        self.check()?;
-        Ok(pair)
+        source: gpu::ShaderSource<'_>,
+        entry: &'static str,
+    ) -> Result<gpu::ShaderModule> {
+        if let Some(cached) = self.cache.borrow().legacy_shaders.get(&(shader, entry)) {
+            return Ok(cached.clone());
+        }
+        let module = self.create_shader_module(&gpu::ShaderModuleDesc {
+            label,
+            source,
+            entry,
+            workgroup_size: [0; 3],
+        })?;
+        self.cache
+            .borrow_mut()
+            .legacy_shaders
+            .insert((shader, entry), module.clone());
+        Ok(module)
     }
 
     fn layouts(&self, layouts: &[gpu::BindGroupLayout]) -> Result<Vec<wgpu::BindGroupLayout>> {
@@ -885,12 +808,14 @@ impl WgpuDevice {
         background: bool,
     ) -> Result<Option<gfx::GraphicsPipeline>> {
         self.check()?;
+        let (vertex, vertex_kind) = self.stage(desc.vertex)?;
+        let fragment = desc
+            .fragment
+            .map(|stage| self.stage(stage).map(|(key, _)| key))
+            .transpose()?;
         let key = GraphicsKey {
-            vertex: self.stage(desc.vertex, desc.label, [0; 3])?,
-            fragment: desc
-                .fragment
-                .map(|stage| self.stage(stage, desc.label, [0; 3]))
-                .transpose()?,
+            vertex,
+            fragment,
             layouts: self.layouts(desc.layout)?,
             vertex_buffers: desc
                 .vertex_buffers
@@ -934,14 +859,14 @@ impl WgpuDevice {
             .borrow_mut()
             .graphics
             .insert(key, pipeline.clone());
-        match desc.vertex.source {
-            gpu::ShaderSource::Dxil(_) => {
+        match vertex_kind {
+            ShaderKind::Dxil => {
                 log::info!(target: "falx::rhi", "DX12 PSO created from offline SM6 DXIL: {}", desc.label);
             }
-            gpu::ShaderSource::Spirv(_) => {
+            ShaderKind::Spirv => {
                 log::info!(target: "falx::rhi", "Vulkan PSO created from offline SPIR-V: {}", desc.label);
             }
-            gpu::ShaderSource::Wgsl(_) => {}
+            ShaderKind::Wgsl => {}
         }
         Ok(Some(pipeline))
     }
@@ -1187,6 +1112,81 @@ impl gpu::Device for WgpuDevice {
         Ok(gfx::Sampler::new(self.id, raw))
     }
 
+    fn create_shader_module(
+        &self,
+        desc: &gpu::ShaderModuleDesc<'_>,
+    ) -> Result<gpu::ShaderModule> {
+        self.check()?;
+        #[cfg(all(windows, feature = "pc-vulkan"))]
+        ensure(
+            matches!(
+                (self.backend, desc.source),
+                (wgpu::Backend::Dx12, gpu::ShaderSource::Dxil(_))
+                    | (wgpu::Backend::Vulkan, gpu::ShaderSource::Spirv(_))
+            ),
+            "shader format does not match the selected graphics backend",
+        )?;
+        let [x, y, z] = desc.workgroup_size;
+        #[cfg(not(target_arch = "wasm32"))]
+        let passthrough = || wgpu::ShaderModuleDescriptorPassthrough {
+            label: Some(desc.label),
+            entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+                name: Cow::Borrowed(desc.entry),
+                workgroup_size: (x, y, z),
+            }]),
+            ..Default::default()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let _ = (x, y, z);
+        let (raw, kind) = match desc.source {
+            #[cfg(target_arch = "wasm32")]
+            gpu::ShaderSource::Wgsl(source) => (
+                self.device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(desc.label),
+                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
+                    }),
+                ShaderKind::Wgsl,
+            ),
+            #[cfg(windows)]
+            gpu::ShaderSource::Dxil(code) => (
+                // The offline builder verifies and specializes the shader against this layout.
+                unsafe {
+                    self.device.create_shader_module_passthrough(
+                        wgpu::ShaderModuleDescriptorPassthrough {
+                            dxil: Some(Cow::Borrowed(code.bytes())),
+                            ..passthrough()
+                        },
+                    )
+                },
+                ShaderKind::Dxil,
+            ),
+            #[cfg(any(target_os = "android", all(windows, feature = "pc-vulkan")))]
+            gpu::ShaderSource::Spirv(code) => (
+                // The offline builder verifies and specializes the shader against this layout.
+                unsafe {
+                    self.device.create_shader_module_passthrough(
+                        wgpu::ShaderModuleDescriptorPassthrough {
+                            spirv: Some(Cow::Borrowed(code.words())),
+                            ..passthrough()
+                        },
+                    )
+                },
+                ShaderKind::Spirv,
+            ),
+            _ => {
+                return Err(error(
+                    "shader format does not match the selected graphics backend",
+                ));
+            }
+        };
+        self.check()?;
+        Ok(gpu::ShaderModule::new(
+            self.id,
+            WgpuShaderModule { raw, kind },
+        ))
+    }
+
     fn bind_group_layout(
         &self,
         entries: &[gpu::BindingLayoutEntry],
@@ -1336,8 +1336,9 @@ impl gpu::Device for WgpuDevice {
             desc.workgroup_size.into_iter().all(|size| size > 0),
             "invalid compute workgroup size",
         )?;
+        let (shader, _) = self.stage(desc.shader)?;
         let key = ComputeKey {
-            shader: self.stage(desc.shader, desc.label, desc.workgroup_size)?,
+            shader,
             layouts: self.layouts(desc.layout)?,
         };
         if let Some(pipeline) = self.cache.borrow().compute.get(&key) {
@@ -2257,15 +2258,19 @@ impl gfx::Device for WgpuDevice {
                 },
             ],
         }];
+        let label = desc.shader.file_stem();
+        let vs_module = self.legacy_shader_module(desc.shader, label, vertex, gfx::Shader::VERTEX)?;
+        let fs_module =
+            self.legacy_shader_module(desc.shader, label, fragment, gfx::Shader::FRAGMENT)?;
         self.graphics_pipeline(&gpu::GraphicsPipelineDesc {
-            label: desc.shader.file_stem(),
+            label,
             vertex: gpu::ShaderStage {
-                source: vertex,
+                module: &vs_module,
                 entry: gfx::Shader::VERTEX,
                 constants: &[],
             },
             fragment: Some(gpu::ShaderStage {
-                source: fragment,
+                module: &fs_module,
                 entry: gfx::Shader::FRAGMENT,
                 constants: &[],
             }),

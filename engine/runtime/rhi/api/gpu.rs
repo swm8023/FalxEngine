@@ -175,6 +175,7 @@ pub struct BindingEntry<'a> {
 }
 
 resource!(BindGroupLayout);
+resource!(ShaderModule);
 resource!(ComputePipeline);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -217,8 +218,16 @@ impl<'a> ShaderSource<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub struct ShaderStage<'a> {
+pub struct ShaderModuleDesc<'a> {
+    pub label: &'a str,
     pub source: ShaderSource<'a>,
+    pub entry: &'a str,
+    pub workgroup_size: [u32; 3],
+}
+
+#[derive(Clone, Copy)]
+pub struct ShaderStage<'a> {
+    pub module: &'a ShaderModule,
     pub entry: &'a str,
     pub constants: &'a [(&'a str, f64)],
 }
@@ -842,6 +851,7 @@ pub trait Device {
     ) -> Result<()>;
     fn sampler(&self) -> Result<Sampler>;
     fn sampler_with(&self, desc: super::gfx::SamplerDesc) -> Result<Sampler>;
+    fn create_shader_module(&self, desc: &ShaderModuleDesc<'_>) -> Result<ShaderModule>;
     fn bind_group_layout(&self, entries: &[BindingLayoutEntry]) -> Result<BindGroupLayout>;
     fn bind_group(
         &self,
@@ -1247,5 +1257,21 @@ mod tests {
         }
         assert!(matches!(&commands[4], Command::PopDebugGroup));
         assert!(matches!(&commands[5], Command::PopDebugGroup));
+    }
+
+    #[test]
+    fn shader_module_handle_reports_identity_and_device_isolation() {
+        let dev_a = DeviceId::allocate();
+        let dev_b = DeviceId::allocate();
+        let mod_a = ShaderModule::new(dev_a, "vs_mod");
+        let mod_a_clone = mod_a.clone();
+        let mod_other = ShaderModule::new(dev_a, "vs_mod");
+
+        assert!(mod_a.same_resource(&mod_a_clone));
+        assert_eq!(mod_a.resource_key(), mod_a_clone.resource_key());
+        assert!(!mod_a.same_resource(&mod_other));
+        assert_ne!(mod_a.resource_key(), mod_other.resource_key());
+        assert_eq!(*mod_a.get::<&str>(dev_a).unwrap(), "vs_mod");
+        assert!(mod_a.get::<&str>(dev_b).is_err());
     }
 }

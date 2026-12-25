@@ -348,10 +348,19 @@ pub async fn init(
             .map_err(|e| JsValue::from_str(&e.0))?;
     }
     if let Some(source) = compute_verification {
+        use gpu::Device as _;
+        let module = device
+            .create_shader_module(&gpu::ShaderModuleDesc {
+                label: "Falx compute check",
+                source: gpu::ShaderSource::Wgsl(&source),
+                entry: "compute_main",
+                workgroup_size: [1, 1, 1],
+            })
+            .map_err(|e| JsValue::from_str(&e.0))?;
         verify_compute(
             &device,
             gpu::ShaderStage {
-                source: gpu::ShaderSource::Wgsl(&source),
+                module: &module,
                 entry: "compute_main",
                 constants: &[],
             },

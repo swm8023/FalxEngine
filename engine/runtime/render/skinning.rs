@@ -33,6 +33,7 @@ impl Program {
             .find(|v| v.role == "skinning")
             .ok_or_else(|| Error("missing skinning shader".into()))?;
         let stage = shaders.stage(variant, Stage::Compute)?;
+        let module = stage.create_module(device, "GLB skinning", [64, 1, 1])?;
         let layout =
             device.bind_group_layout(&[0, 1, 2, 3].map(|binding| gpu::BindingLayoutEntry {
                 binding,
@@ -44,7 +45,7 @@ impl Program {
             }))?;
         let pipeline = device.compute_pipeline(&gpu::ComputePipelineDesc {
             label: "GLB skinning",
-            shader: stage.as_gpu(),
+            shader: stage.as_gpu(&module),
             layout: std::slice::from_ref(&layout),
             workgroup_size: [64, 1, 1],
         })?;

@@ -35,11 +35,11 @@
 
 **Acceptance:** RHI exposes `gpu::ShaderModule` and `Device::create_shader_module`; `GraphicsPipelineDesc` / `ComputePipelineDesc` consume `ShaderModule` handles; `WgpuDevice` removes `Vec<ShaderModule>` linear source/bytecode matching and keys pipelines by `ShaderModule::resource_key()`; `PipelineCache` caches `gpu::ShaderModule` O(1) by 32-byte Blake3 `StageBlob::hash`.
 
-- [ ] **Step 1:** Add `ShaderModule` handle (`resource!(ShaderModule)`), `ShaderModuleDesc`, and `Device::create_shader_module` in `rhi/api/gpu.rs` & `gfx.rs`, updating `ShaderStage` to carry `&ShaderModule` (or `ShaderModule`).
-- [ ] **Step 2:** Implement `create_shader_module` in `rhi/wgpu/gpu_device.rs`, remove `WgpuCache::shaders: Vec<ShaderModule>` linear comparison, and update `StageKey` to key on `wgpu::ShaderModule` handle identity.
-- [ ] **Step 3:** Update `PipelineCache` and all RHI callers to cache `gpu::ShaderModule` by Blake3 hash (invalidated on shader library reset) and pass handles into pipeline descriptors.
-- [ ] **Step 4:** Run `cargo test --workspace`; confirm all tests pass and grep confirms zero linear shader byte matching in `gpu_device.rs`.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 2 files; record commit hash + subject.
+- [x] **Step 1:** Add `ShaderModule` handle (`resource!(ShaderModule)`), `ShaderModuleDesc`, and `Device::create_shader_module` in `rhi/api/gpu.rs` & `gfx.rs`, updating `ShaderStage` to carry `&ShaderModule` (or `ShaderModule`).
+- [x] **Step 2:** Implement `create_shader_module` in `rhi/wgpu/gpu_device.rs`, remove `WgpuCache::shaders: Vec<ShaderModule>` linear comparison, and update `StageKey` to key on `wgpu::ShaderModule` handle identity.
+- [x] **Step 3:** Update `PipelineCache` and all RHI callers to cache `gpu::ShaderModule` by Blake3 hash (invalidated on shader library reset) and pass handles into pipeline descriptors.
+- [x] **Step 4:** Run `cargo test --workspace`; confirm all tests pass and grep confirms zero linear shader byte matching in `gpu_device.rs`.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 2 files; record commit hash + subject.
 
 ---
 
