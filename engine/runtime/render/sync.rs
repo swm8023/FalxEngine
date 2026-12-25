@@ -1,4 +1,4 @@
-use crate::ecs::{DetectChanges, Entity, Ref};
+use crate::ecs::{DetectChanges, EcsWorldExt, Entity, Ref};
 use crate::fileloader::cooked::{
     DEFAULT_RENDER_LAYER_MASK, IblAsset, LightData, Lightmap, MeshAsset, ReflectionProbe,
     ResolvedMaterialV2,
@@ -68,6 +68,7 @@ pub enum RenderStateDelta {
     RemoveLight(Entity),
     UpsertEnvironment(Entity, EnvironmentProxyDesc),
     RemoveEnvironment(Entity),
+    RemoveEntity(Entity),
 }
 
 #[derive(Clone)]
@@ -179,6 +180,12 @@ pub fn extract_world_delta(world: &mut World, store: &AssetStore) -> SceneDelta 
         }
 
         // Bucket 2: RenderState changes & removals.
+        let removed_transforms: Vec<Entity> = world.ecs.removed::<WorldTransform>().collect();
+        for e in removed_transforms {
+            if !world.ecs.contains_entity(e) || world.ecs.get::<WorldTransform>(e).is_none() {
+                render_states.push(RenderStateDelta::RemoveEntity(e));
+            }
+        }
         let removed_meshes: Vec<Entity> = world.ecs.removed::<MeshRenderer>().collect();
         for e in removed_meshes {
             render_states.push(RenderStateDelta::RemoveMesh(e));
@@ -520,6 +527,19 @@ impl RenderScene {
                 RenderStateDelta::RemoveEnvironment(e) => {
                     self.environments.remove(&e);
                 }
+                RenderStateDelta::RemoveEntity(e) => {
+                    self.transforms.remove(&e);
+                    if let Some(slot) = self.entity_to_slot.remove(&e) {
+                        let slot = slot as usize;
+                        self.primitives.swap_remove(slot);
+                        if let Some(swapped) = self.primitives.get(slot) {
+                            self.entity_to_slot.insert(swapped.entity, slot as u32);
+                        }
+                        primitives_changed = true;
+                    }
+                    self.lights.remove(&e);
+                    self.environments.remove(&e);
+                }
             }
         }
         let mesh_gen = self.assets.mesh_generation();
@@ -743,5 +763,52 @@ mod tests {
         let snap3 = scene.draw_items_snapshot();
         assert!(!Arc::ptr_eq(&snap2, &snap3));
         assert_eq!(snap3[0].world_center, [3.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn despawning_entities_clears_render_scene_transforms_and_proxies() {
+        let mut world = World::new(WorldId(3));
+        let assets = AssetStore::default();
+        let mesh_h = assets.mesh_handle(crate::fileloader::uid::builtin_uids::cube_mesh());
+
+        let parent = world.ecs.spawn(LocalTransform(Transform::default())).id();
+        let child = world
+            .ecs
+            .spawn((
+                LocalTransform(Transform {
+                    translation: [1.0, 0.0, 0.0],
+                    ..Default::default()
+                }),
+                MeshRenderer {
+                    mesh: mesh_h,
+                    materials: Vec::new(),
+                    cast_shadow: true,
+                    receive_shadow: true,
+                    lightmap: None,
+                    reflection_plane: None,
+                    render_layer_mask: 1,
+                },
+            ))
+            .id();
+        world.set_parent(child, parent).unwrap();
+        propagate_transforms(&mut world.ecs, Tick::new(0));
+
+        let mut scene = RenderScene::new(WorldId(3));
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        assert_eq!(scene.transforms.len(), 2);
+        assert_eq!(scene.primitives.len(), 1);
+
+        // Despawn parent (which recursively despawns child in bevy_ecs).
+        world.ecs.despawn(parent);
+        scene
+            .apply_delta(extract_world_delta(&mut world, &assets))
+            .unwrap();
+        assert!(
+            scene.transforms.is_empty(),
+            "despawned entities must not leak RenderScene.transforms"
+        );
+        assert!(scene.primitives.is_empty());
     }
 }

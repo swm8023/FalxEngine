@@ -370,6 +370,34 @@ impl MaterialBindGroupCache {
         self.groups.len()
     }
 
+    /// Evicts `uid` from the global `MaterialHeap`, returning its qword block to the segregated
+    /// free-list for O(1) reuse without rebuilding the SSBO.
+    pub fn evict_material(&mut self, uid: AssetUid) -> bool {
+        self.heap.free(uid)
+    }
+
+    /// Removes any cached `@group(1)` BindGroups referencing `tex_uid` and returns their RHI
+    /// binding handles so the caller can retire them safely after in-flight frames complete.
+    pub fn invalidate_texture_groups(&mut self, tex_uid: AssetUid) -> Vec<gfx::Bindings> {
+        let doomed: Vec<MaterialGroupV2Key> = self
+            .groups
+            .keys()
+            .filter(|k| {
+                k.slots
+                    .iter()
+                    .any(|(_, s)| matches!(s, MaterialSlotKey::Texture(t, _) if *t == tex_uid))
+            })
+            .cloned()
+            .collect();
+        let mut retired = Vec::with_capacity(doomed.len());
+        for key in doomed {
+            if let Some(group) = self.groups.remove(&key) {
+                retired.push(group.bindings);
+            }
+        }
+        retired
+    }
+
     /// Fetches `uid` (or falls back to built-in `default_material()`) from `AssetStore`.
     pub fn resolve_material_asset(
         store: &AssetStore,

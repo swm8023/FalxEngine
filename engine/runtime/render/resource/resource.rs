@@ -10,12 +10,12 @@ use crate::fileloader::{
     },
     shader::{Binding, BindingKind},
     shader_v2::{MaterialLayout, TextureFallback},
-    uid::{AssetUid, builtin_uids},
+    uid::{AssetUid, ResourceKind, builtin_uids},
 };
 use crate::foundation::{Error, Result};
 use crate::render::material::{MaterialBindGroupCache, MaterialHeap};
 use crate::rhi::{gfx, gpu};
-use crate::scene::{AssetHandle, AssetStore};
+use crate::scene::{AssetHandle, AssetStore, GpuResidencyEvent};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -38,6 +38,7 @@ pub struct GpuMesh {
     pub submeshes: Vec<SubMesh>,
     pub aabb_min: [f32; 3],
     pub aabb_max: [f32; 3],
+    pub vram_bytes: u64,
 }
 
 pub struct GpuTexture {
@@ -47,6 +48,7 @@ pub struct GpuTexture {
     pub view: gfx::TextureView,
     pub sampler: gfx::Sampler,
     pub format: gfx::Format,
+    pub vram_bytes: u64,
 }
 
 pub struct GpuIbl {
@@ -57,7 +59,24 @@ pub struct GpuIbl {
     pub prefilter_max_mip: f32,
     pub brdf_lut_view: gfx::TextureView,
     pub sampler: gfx::Sampler,
+    pub vram_bytes: u64,
     _textures: Vec<gfx::Texture>,
+}
+
+pub const GPU_RETIRE_IN_FLIGHT_FRAMES: u64 = 3;
+
+#[allow(dead_code)]
+enum RetiredGpuObject {
+    Mesh(SharedGpuMesh),
+    Texture(GpuTexture),
+    Ibl(GpuIbl),
+    BindGroup(gfx::Bindings),
+}
+
+struct RetiredEntry {
+    retire_after_frame: u64,
+    vram_bytes: u64,
+    _object: RetiredGpuObject,
 }
 
 pub struct FallbackGpuResources {
@@ -97,6 +116,11 @@ pub struct GpuResourceCache {
     materials: MaterialBindGroupCache,
     fallbacks: Option<FallbackGpuResources>,
     pub release_cpu_textures_after_upload: bool,
+    retire_queue: Vec<RetiredEntry>,
+    current_frame: u64,
+    active_vram_bytes: u64,
+    retired_vram_bytes: u64,
+    residency_events: Vec<GpuResidencyEvent>,
 }
 
 impl GpuResourceCache {
@@ -107,10 +131,111 @@ impl GpuResourceCache {
             self.textures.clear();
             self.ibls.clear();
             self.materials.reset_device();
+            self.retire_queue.clear();
+            self.residency_events.clear();
+            self.active_vram_bytes = 0;
+            self.retired_vram_bytes = 0;
             self.fallbacks = Some(create_fallbacks(device)?);
             self.device_id = Some(device.id());
         }
         Ok(())
+    }
+
+    fn retire_object(&mut self, vram_bytes: u64, object: RetiredGpuObject) {
+        self.retired_vram_bytes = self.retired_vram_bytes.saturating_add(vram_bytes);
+        self.retire_queue.push(RetiredEntry {
+            retire_after_frame: self.current_frame.saturating_add(GPU_RETIRE_IN_FLIGHT_FRAMES),
+            vram_bytes,
+            _object: object,
+        });
+    }
+
+    /// Releases deferred GPU objects whose in-flight frame fence has elapsed.
+    pub fn advance_frame(&mut self, frame_id: u64) -> usize {
+        self.current_frame = frame_id;
+        let before = self.retire_queue.len();
+        let mut freed_bytes = 0_u64;
+        self.retire_queue.retain(|entry| {
+            if frame_id >= entry.retire_after_frame {
+                freed_bytes = freed_bytes.saturating_add(entry.vram_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.retired_vram_bytes = self.retired_vram_bytes.saturating_sub(freed_bytes);
+        before.saturating_sub(self.retire_queue.len())
+    }
+
+    /// Evicts a single non-builtin GPU asset cleanly via the frame-safe retire queue and
+    /// invalidates any dependent `@group(1)` material BindGroups.
+    pub fn evict_uid(&mut self, kind: ResourceKind, uid: AssetUid) -> bool {
+        if builtin_uids::is_builtin(uid) {
+            return false;
+        }
+        match kind {
+            ResourceKind::Mesh => {
+                let Some(old) = self.meshes.remove(&uid) else {
+                    return false;
+                };
+                let bytes = old.vram_bytes;
+                self.active_vram_bytes = self.active_vram_bytes.saturating_sub(bytes);
+                self.retire_object(bytes, RetiredGpuObject::Mesh(old));
+                self.residency_events
+                    .push(GpuResidencyEvent::Evicted { uid, kind });
+                true
+            }
+            ResourceKind::Texture => {
+                let Some(old) = self.textures.remove(&uid) else {
+                    return false;
+                };
+                let bytes = old.vram_bytes;
+                self.active_vram_bytes = self.active_vram_bytes.saturating_sub(bytes);
+                self.retire_object(bytes, RetiredGpuObject::Texture(old));
+                for bindings in self.materials.invalidate_texture_groups(uid) {
+                    self.retire_object(0, RetiredGpuObject::BindGroup(bindings));
+                }
+                self.residency_events
+                    .push(GpuResidencyEvent::Evicted { uid, kind });
+                true
+            }
+            ResourceKind::Ibl => {
+                let Some(old) = self.ibls.remove(&uid) else {
+                    return false;
+                };
+                let bytes = old.vram_bytes;
+                self.active_vram_bytes = self.active_vram_bytes.saturating_sub(bytes);
+                self.retire_object(bytes, RetiredGpuObject::Ibl(old));
+                self.residency_events
+                    .push(GpuResidencyEvent::Evicted { uid, kind });
+                true
+            }
+            ResourceKind::Material => {
+                let evicted = self.materials.evict_material(uid);
+                if evicted {
+                    self.residency_events
+                        .push(GpuResidencyEvent::Evicted { uid, kind });
+                }
+                evicted
+            }
+            _ => false,
+        }
+    }
+
+    pub fn drain_residency_events(&mut self) -> Vec<GpuResidencyEvent> {
+        std::mem::take(&mut self.residency_events)
+    }
+
+    pub fn active_vram_bytes(&self) -> u64 {
+        self.active_vram_bytes
+    }
+
+    pub fn retired_vram_bytes(&self) -> u64 {
+        self.retired_vram_bytes
+    }
+
+    pub fn retired_object_count(&self) -> usize {
+        self.retire_queue.len()
     }
 
     /// Clears all cached `@group(1)` material BindGroups. Must be called on `reset_shaders()`
@@ -165,7 +290,19 @@ impl GpuResourceCache {
         let needs_upload = self.meshes.get(&uid).is_none_or(|g| g.version != ver);
         if needs_upload {
             let gpu_mesh = upload_mesh(device, ver, &asset)?;
-            self.meshes.insert(uid, SharedGpuMesh::new(gpu_mesh));
+            let vram_bytes = gpu_mesh.vram_bytes;
+            if let Some(old) = self.meshes.insert(uid, SharedGpuMesh::new(gpu_mesh)) {
+                let old_bytes = old.vram_bytes;
+                self.active_vram_bytes = self.active_vram_bytes.saturating_sub(old_bytes);
+                self.retire_object(old_bytes, RetiredGpuObject::Mesh(old));
+            }
+            self.active_vram_bytes = self.active_vram_bytes.saturating_add(vram_bytes);
+            self.residency_events.push(GpuResidencyEvent::Ready {
+                uid,
+                kind: ResourceKind::Mesh,
+                version: ver,
+                vram_bytes,
+            });
         }
         Ok(self.meshes.get(&uid))
     }
@@ -189,7 +326,19 @@ impl GpuResourceCache {
         let needs_upload = self.meshes.get(&uid).is_none_or(|g| g.version != ver);
         if needs_upload {
             let gpu_mesh = upload_mesh(device, ver, &asset)?;
-            self.meshes.insert(uid, SharedGpuMesh::new(gpu_mesh));
+            let vram_bytes = gpu_mesh.vram_bytes;
+            if let Some(old) = self.meshes.insert(uid, SharedGpuMesh::new(gpu_mesh)) {
+                let old_bytes = old.vram_bytes;
+                self.active_vram_bytes = self.active_vram_bytes.saturating_sub(old_bytes);
+                self.retire_object(old_bytes, RetiredGpuObject::Mesh(old));
+            }
+            self.active_vram_bytes = self.active_vram_bytes.saturating_add(vram_bytes);
+            self.residency_events.push(GpuResidencyEvent::Ready {
+                uid,
+                kind: ResourceKind::Mesh,
+                version: ver,
+                vram_bytes,
+            });
         }
         Ok(&self.meshes[&uid])
     }
@@ -202,6 +351,11 @@ impl GpuResourceCache {
     ) -> Result<Option<&GpuTexture>> {
         get_or_upload_texture(
             &mut self.textures,
+            &mut self.active_vram_bytes,
+            &mut self.retired_vram_bytes,
+            &mut self.retire_queue,
+            &mut self.residency_events,
+            self.current_frame,
             self.release_cpu_textures_after_upload,
             device,
             store,
@@ -219,7 +373,19 @@ impl GpuResourceCache {
     ) -> Result<()> {
         self.ensure_device(device)?;
         let gpu_tex = upload_texture(device, version, asset)?;
-        self.textures.insert(uid, gpu_tex);
+        let vram_bytes = gpu_tex.vram_bytes;
+        if let Some(old) = self.textures.insert(uid, gpu_tex) {
+            let old_bytes = old.vram_bytes;
+            self.active_vram_bytes = self.active_vram_bytes.saturating_sub(old_bytes);
+            self.retire_object(old_bytes, RetiredGpuObject::Texture(old));
+        }
+        self.active_vram_bytes = self.active_vram_bytes.saturating_add(vram_bytes);
+        self.residency_events.push(GpuResidencyEvent::Ready {
+            uid,
+            kind: ResourceKind::Texture,
+            version,
+            vram_bytes,
+        });
         Ok(())
     }
 
@@ -239,7 +405,19 @@ impl GpuResourceCache {
                 return Ok(self.ibls.get(&uid));
             };
             let gpu_ibl = upload_ibl(device, cur_ver, &asset)?;
-            self.ibls.insert(uid, gpu_ibl);
+            let vram_bytes = gpu_ibl.vram_bytes;
+            if let Some(old) = self.ibls.insert(uid, gpu_ibl) {
+                let old_bytes = old.vram_bytes;
+                self.active_vram_bytes = self.active_vram_bytes.saturating_sub(old_bytes);
+                self.retire_object(old_bytes, RetiredGpuObject::Ibl(old));
+            }
+            self.active_vram_bytes = self.active_vram_bytes.saturating_add(vram_bytes);
+            self.residency_events.push(GpuResidencyEvent::Ready {
+                uid,
+                kind: ResourceKind::Ibl,
+                version: cur_ver,
+                vram_bytes,
+            });
             if self.release_cpu_textures_after_upload {
                 store.release_ibl_payload(uid, cur_ver);
             }
@@ -287,6 +465,11 @@ impl GpuResourceCache {
         let fb = self.fallbacks.as_ref().expect("ensure_device called");
         let empty_bind_group = fb.empty_bind_group.clone();
         let textures = &mut self.textures;
+        let active_vram_bytes = &mut self.active_vram_bytes;
+        let retired_vram_bytes = &mut self.retired_vram_bytes;
+        let retire_queue = &mut self.retire_queue;
+        let residency_events = &mut self.residency_events;
+        let current_frame = self.current_frame;
         let release_cpu = self.release_cpu_textures_after_upload;
         self.materials.build_group1(
             device,
@@ -297,7 +480,18 @@ impl GpuResourceCache {
             group1_bindings,
             &empty_bind_group,
             |tex_uid| {
-                let tex = get_or_upload_texture(textures, release_cpu, device, store, tex_uid)?;
+                let tex = get_or_upload_texture(
+                    textures,
+                    active_vram_bytes,
+                    retired_vram_bytes,
+                    retire_queue,
+                    residency_events,
+                    current_frame,
+                    release_cpu,
+                    device,
+                    store,
+                    tex_uid,
+                )?;
                 Ok(tex.map(|t| (t.view.clone(), t.dimension, t.version)))
             },
             |kind, fb_kind| fallback_view_from(fb, kind, fb_kind),
@@ -305,8 +499,14 @@ impl GpuResourceCache {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn get_or_upload_texture<'a>(
     textures: &'a mut HashMap<AssetUid, GpuTexture>,
+    active_vram_bytes: &mut u64,
+    retired_vram_bytes: &mut u64,
+    retire_queue: &mut Vec<RetiredEntry>,
+    residency_events: &mut Vec<GpuResidencyEvent>,
+    current_frame: u64,
     release_cpu_textures_after_upload: bool,
     device: &dyn gpu::Device,
     store: &AssetStore,
@@ -321,7 +521,24 @@ fn get_or_upload_texture<'a>(
             return Ok(textures.get(&uid));
         };
         let gpu_tex = upload_texture(device, cur_ver, &asset.as_borrowed())?;
-        textures.insert(uid, gpu_tex);
+        let vram_bytes = gpu_tex.vram_bytes;
+        if let Some(old) = textures.insert(uid, gpu_tex) {
+            let old_bytes = old.vram_bytes;
+            *active_vram_bytes = active_vram_bytes.saturating_sub(old_bytes);
+            *retired_vram_bytes = retired_vram_bytes.saturating_add(old_bytes);
+            retire_queue.push(RetiredEntry {
+                retire_after_frame: current_frame.saturating_add(GPU_RETIRE_IN_FLIGHT_FRAMES),
+                vram_bytes: old_bytes,
+                _object: RetiredGpuObject::Texture(old),
+            });
+        }
+        *active_vram_bytes = active_vram_bytes.saturating_add(vram_bytes);
+        residency_events.push(GpuResidencyEvent::Ready {
+            uid,
+            kind: ResourceKind::Texture,
+            version: cur_ver,
+            vram_bytes,
+        });
         if release_cpu_textures_after_upload {
             store.release_texture_payload(uid, cur_ver);
         }
@@ -545,6 +762,10 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
         gpu::BufferUsage::INDEX | gpu::BufferUsage::COPY_DST,
     )?;
     device.upload_buffer(&index_buffer, 0, &ibytes)?;
+    let weight_bytes = weights.as_ref().map_or(0, |(_, _, b)| *b);
+    let vram_bytes = (vbytes.len() as u64)
+        .saturating_add(ibytes.len() as u64)
+        .saturating_add(weight_bytes);
     Ok(GpuMesh {
         weights,
         version,
@@ -556,6 +777,7 @@ fn upload_mesh(device: &dyn gpu::Device, version: u64, asset: &MeshAsset) -> Res
         submeshes: asset.submeshes.clone(),
         aabb_min: asset.aabb_min,
         aabb_max: asset.aabb_max,
+        vram_bytes,
     })
 }
 
@@ -622,6 +844,7 @@ fn upload_texture(
         samples: 1,
     })?;
 
+    let mut vram_bytes = 0_u64;
     for (mip_idx, mip) in asset.mips.iter().enumerate() {
         let per_layer_src = asset.format.layer_byte_len(mip.width, mip.height)?;
         for layer in 0..asset.layers {
@@ -630,6 +853,7 @@ fn upload_texture(
             if decode_fallback {
                 let decoded =
                     decode::decode_compressed_fallback(slice, mip.width, mip.height, asset.format);
+                vram_bytes = vram_bytes.saturating_add(decoded.len() as u64);
                 device.upload_texture_mip(
                     &texture,
                     mip_idx as u32,
@@ -639,6 +863,7 @@ fn upload_texture(
                     &decoded,
                 )?;
             } else {
+                vram_bytes = vram_bytes.saturating_add(slice.len() as u64);
                 device.upload_texture_mip(
                     &texture,
                     mip_idx as u32,
@@ -672,6 +897,7 @@ fn upload_texture(
         view,
         sampler,
         format: upload_fmt,
+        vram_bytes,
     })
 }
 
@@ -680,6 +906,11 @@ fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Resul
     let irr = upload_texture(device, version, &asset.irradiance.as_borrowed())?;
     let pre = upload_texture(device, version, &asset.prefilter.as_borrowed())?;
     let lut = upload_texture(device, version, &asset.brdf_lut.as_borrowed())?;
+    let vram_bytes = sky
+        .vram_bytes
+        .saturating_add(irr.vram_bytes)
+        .saturating_add(pre.vram_bytes)
+        .saturating_add(lut.vram_bytes);
     let sampler = device.sampler_with(gfx::SamplerDesc {
         address_u: gfx::AddressMode::ClampToEdge,
         address_v: gfx::AddressMode::ClampToEdge,
@@ -698,6 +929,7 @@ fn upload_ibl(device: &dyn gpu::Device, version: u64, asset: &IblAsset) -> Resul
         prefilter_max_mip: asset.prefilter.mips.len().saturating_sub(1) as f32,
         brdf_lut_view: lut.view,
         sampler,
+        vram_bytes,
         _textures: vec![sky.texture, irr.texture, pre.texture, lut.texture],
     })
 }
@@ -730,5 +962,111 @@ fn sampler_desc_from(cfg: SamplerConfig) -> gfx::SamplerDesc {
             1
         },
         compare: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fileloader::cooked::{
+        CookedPixelFormat, CookedTextureDimension, MeshAsset, MeshVertex, SubMesh, TextureAsset,
+        TextureMip,
+    };
+    use crate::rhi::gpu::MemoryDevice;
+
+    #[test]
+    fn material_heap_recycles_evicted_blocks_and_gpu_retire_queue_defers_vram_release() {
+        let device = MemoryDevice::default();
+        let mut cache = GpuResourceCache::default();
+        cache.ensure_device(&device).unwrap();
+
+        // 1. MaterialHeap free-list reuse via evict_uid(ResourceKind::Material, uid).
+        let uid_a = AssetUid::deterministic("test", "mat_a");
+        let uid_b = AssetUid::deterministic("test", "mat_b");
+        let uid_c = AssetUid::deterministic("test", "mat_c");
+        let payload = vec![0xAA_u8; 64];
+        let off_a = cache.material_heap_mut().upsert(uid_a, 1, 1, &payload);
+        let _off_b = cache.material_heap_mut().upsert(uid_b, 1, 1, &payload);
+        assert!(cache.evict_uid(ResourceKind::Material, uid_a));
+        let off_c = cache.material_heap_mut().upsert(uid_c, 1, 1, &payload);
+        assert_eq!(off_c, off_a, "evicted MaterialHeap block must be reused");
+        let mat_events = cache.drain_residency_events();
+        assert!(mat_events.iter().any(|e| matches!(
+            e,
+            GpuResidencyEvent::Evicted { uid, kind } if *uid == uid_a && *kind == ResourceKind::Material
+        )));
+
+        // 2. Mesh + Texture upload -> GpuResidencyEvent::Ready -> deferred retire -> advance_frame release.
+        let store = AssetStore::default();
+        let mesh_uid = AssetUid::deterministic("test", "stream_mesh");
+        let tex_uid = AssetUid::deterministic("test", "stream_tex");
+        let mesh = MeshAsset {
+            vertices: vec![
+                MeshVertex {
+                    position: [0.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                    uv: [0.0, 0.0],
+                    uv1: [0.0, 0.0],
+                    uv2: [0.0, 0.0],
+                    uv3: [0.0, 0.0],
+                    color: [1.0; 4],
+                };
+                3
+            ],
+            indices: vec![0, 1, 2],
+            submeshes: vec![SubMesh {
+                first_index: 0,
+                index_count: 3,
+                default_material: None,
+            }],
+            aabb_min: [0.0; 3],
+            aabb_max: [1.0; 3],
+            binding: None,
+        };
+        store.upsert_mesh(mesh_uid, Arc::new(mesh));
+        let tex = TextureAsset {
+            width: 4,
+            height: 4,
+            layers: 1,
+            dimension: CookedTextureDimension::D2,
+            format: CookedPixelFormat::Rgba8Unorm,
+            sampler: SamplerConfig::default(),
+            mips: vec![TextureMip {
+                width: 4,
+                height: 4,
+                data: vec![255; 4 * 4 * 4],
+            }],
+        };
+        store.upsert_texture(tex_uid, Arc::new(tex));
+
+        let m_handle = store.mesh_handle(mesh_uid);
+        assert!(cache.try_shared_mesh(&device, &store, m_handle).unwrap().is_some());
+        assert!(cache.texture_by_uid(&device, &store, tex_uid).unwrap().is_some());
+        let active_before = cache.active_vram_bytes();
+        assert!(active_before > 0);
+        let ready_events = cache.drain_residency_events();
+        assert!(ready_events.iter().any(|e| matches!(
+            e,
+            GpuResidencyEvent::Ready { uid, kind: ResourceKind::Mesh, .. } if *uid == mesh_uid
+        )));
+        assert!(ready_events.iter().any(|e| matches!(
+            e,
+            GpuResidencyEvent::Ready { uid, kind: ResourceKind::Texture, .. } if *uid == tex_uid
+        )));
+
+        cache.advance_frame(10);
+        assert!(cache.evict_uid(ResourceKind::Mesh, mesh_uid));
+        assert!(cache.evict_uid(ResourceKind::Texture, tex_uid));
+        assert_eq!(cache.active_vram_bytes(), 0);
+        assert_eq!(cache.retired_vram_bytes(), active_before);
+        assert_eq!(cache.retired_object_count(), 2);
+
+        // Objects must stay retired until frame 10 + GPU_RETIRE_IN_FLIGHT_FRAMES (13).
+        assert_eq!(cache.advance_frame(12), 0);
+        assert_eq!(cache.retired_vram_bytes(), active_before);
+        assert_eq!(cache.advance_frame(13), 2);
+        assert_eq!(cache.retired_vram_bytes(), 0);
+        assert_eq!(cache.retired_object_count(), 0);
     }
 }
