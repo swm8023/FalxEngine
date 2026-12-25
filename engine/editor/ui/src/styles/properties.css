@@ -215,30 +215,32 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding-left: 0;
-  border-radius: 4px;
-  transition: background 100ms ease;
+  border-left: 2px solid transparent;
+  padding-left: 5px;
+  border-radius: 3px;
+  transition: background 100ms ease, border-color 100ms ease;
 }
 .prop-row-wrap.overridden {
-  border-left: 2px solid var(--accent);
-  padding-left: 5px;
+  border-left-color: var(--accent);
 }
 .prop-row-wrap.inactive {
   opacity: 0.55;
   border-left: 2px dashed var(--border-strong);
-  padding-left: 5px;
 }
 .prop-row-wrap.missing {
-  border-left: 2px solid var(--warn);
-  padding-left: 5px;
+  border-left-color: var(--warn);
 }
 
 .prop-row {
   display: grid;
-  grid-template-columns: minmax(86px, 38%) minmax(0, 1fr);
+  grid-template-columns: minmax(80px, 33%) minmax(0, 1fr);
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-height: 24px;
+}
+.prop-row.compact-label {
+  grid-template-columns: 54px minmax(0, 1fr);
+  gap: 6px;
 }
 .prop-row.full-width {
   grid-template-columns: minmax(0, 1fr);
@@ -246,7 +248,11 @@
 }
 @container (max-width: 268px) {
   .prop-row {
-    grid-template-columns: minmax(76px, 36%) minmax(0, 1fr);
+    grid-template-columns: minmax(72px, 32%) minmax(0, 1fr);
+    gap: 5px;
+  }
+  .prop-row.compact-label {
+    grid-template-columns: 48px minmax(0, 1fr);
     gap: 5px;
   }
 }
@@ -294,6 +300,33 @@
   place-items: center;
   flex: none;
 }
+.prop-inline-lock-btn {
+  width: 18px;
+  height: 18px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  cursor: pointer;
+  flex: none;
+  transition: color 100ms ease, background 100ms ease, border-color 100ms ease;
+}
+.prop-inline-lock-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+}
+.prop-inline-lock-btn.active {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(59, 130, 246, 0.45);
+  color: var(--accent-hover);
+}
+.prop-inline-lock-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
 .prop-control-cell {
   display: flex;
   align-items: center;
@@ -304,9 +337,17 @@
   flex: 1;
   min-width: 0;
 }
+.prop-reset-btn,
+.prop-reset-placeholder {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+.prop-reset-placeholder {
+  display: inline-block;
+  pointer-events: none;
+}
 .prop-reset-btn {
-  width: 19px;
-  height: 19px;
   border: 1px solid transparent;
   border-radius: 3px;
   background: transparent;
@@ -315,7 +356,6 @@
   place-items: center;
   cursor: pointer;
   padding: 0;
-  flex: none;
   font-size: 11px;
 }
 .prop-reset-btn:hover {
@@ -586,6 +626,13 @@
   display: grid;
   gap: 4px;
   align-items: center;
+}
+.prop-vec-grid .drag-num-handle {
+  width: 16px;
+}
+.prop-vec-grid .drag-num input {
+  padding: 0 4px;
+  font-size: 11px;
 }
 .prop-vec-grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .prop-vec-grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
