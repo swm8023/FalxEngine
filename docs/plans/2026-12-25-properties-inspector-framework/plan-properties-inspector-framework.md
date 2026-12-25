@@ -83,10 +83,10 @@
 
 **Acceptance:** Component, Behavior, and Material 2.0 schemas all normalize into the single `PropertyFieldSpec` IR (with `source: "component" | "behavior" | "material"`), supporting `visibleIf` evaluation, group/order sorting, search filtering, and single-point widget lookup through `PropertyWidgetRegistry` plus `(source, targetKey)` lookup through `CustomizationRegistry`.
 
-- [ ] **Step 1:** Write failing unit tests in `engine/editor/ui/src/core/propertySchema.test.mjs` covering `componentToPropertyFields`, `behaviorToPropertyFields`, `materialSchemaToPropertyFields`, registering a custom widget once and resolving it across all 3 sources, `evalPropertyVisibleIf`, and `filterPropertySections`. Run `node --test engine/editor/ui/src/core/propertySchema.test.mjs` and confirm RED.
-- [ ] **Step 2:** Implement `engine/editor/ui/src/core/propertySchema.ts` (zero DOM/React dependencies) and `engine/editor/ui/src/core/propertyRegistry.ts`.
-- [ ] **Step 3:** Run `node --test engine/editor/ui/src/core/propertySchema.test.mjs engine/editor/ui/src/core/materialSchema.test.mjs` and `npm run editor:typecheck` and confirm all tests pass (GREEN).
-- [ ] **Step 4:** Git checkpoint via `git-workflow` for Task 4; record commit hash and subject.
+- [x] **Step 1:** Write failing unit tests in `engine/editor/ui/src/core/propertySchema.test.mjs` covering `componentToPropertyFields`, `behaviorToPropertyFields`, `materialSchemaToPropertyFields`, registering a custom widget once and resolving it across all 3 sources, `evalPropertyVisibleIf`, and `filterPropertySections`. Run `node --test engine/editor/ui/src/core/propertySchema.test.mjs` and confirm RED.
+- [x] **Step 2:** Implement `engine/editor/ui/src/core/propertySchema.ts` (zero DOM/React dependencies) and `engine/editor/ui/src/core/propertyRegistry.ts`.
+- [x] **Step 3:** Run `node --test engine/editor/ui/src/core/propertySchema.test.mjs engine/editor/ui/src/core/materialSchema.test.mjs` and `npm run editor:typecheck` and confirm all tests pass (GREEN).
+- [x] **Step 4:** Git checkpoint via `git-workflow` for Task 4; record commit hash and subject.
 
 ---
 
