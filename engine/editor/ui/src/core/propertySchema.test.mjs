@@ -1,0 +1,233 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  behaviorToPropertyFields,
+  componentToPropertyFields,
+  evalPropertyVisibleIf,
+  filterPropertySections,
+  groupPropertyFields,
+  materialSchemaToPropertyFields,
+  resolveWidgetKey,
+} from "./propertySchema.ts";
+import {
+  createCustomizationRegistry,
+  createPropertyWidgetRegistry,
+} from "./propertyRegistry.ts";
+
+test("component, behavior, and material sources normalize to unified PropertyFieldSpec and share one widget registry", () => {
+  const compType = {
+    key: "game.wind_zone",
+    version: 1,
+    addable: true,
+    meta: { label: "风场", category: "环境", icon: "globe", description: "全局风场组件", order: 25 },
+    fields: [
+      ["strength", "f32"],
+      ["layers", "u32"],
+      ["curve_preset", "f32"],
+    ],
+    hints: [
+      {
+        field: "strength",
+        label: "风力",
+        group: "风场参数",
+        group_order: 10,
+        order: 10,
+        tooltip: "控制风场推力强度",
+        widget: "slider",
+        min: 0,
+        max: 20,
+        step: 0.5,
+        unit: "m/s",
+        color: false,
+        choices: [],
+      },
+      {
+        field: "layers",
+        label: "影响层",
+        group: "风场参数",
+        order: 20,
+        widget: "bitflags",
+        flags: ["草地", "树叶", "布料"],
+        color: false,
+        choices: [],
+      },
+      {
+        field: "curve_preset",
+        label: "曲线",
+        group: "风场参数",
+        order: 30,
+        widget: "custom:wind_curve",
+        color: false,
+        choices: [],
+      },
+    ],
+  };
+
+  const compFields = componentToPropertyFields(compType, { strength: 5, layers: 3, curve_preset: 1 });
+  assert.equal(compFields.length, 3);
+  assert.equal(compFields[0].source, "component");
+  assert.equal(compFields[0].widget, "slider");
+  assert.equal(compFields[0].unit, "m/s");
+  assert.equal(compFields[1].widget, "bitflags");
+  assert.deepEqual(compFields[1].flags, ["草地", "树叶", "布料"]);
+  assert.equal(compFields[2].widget, "custom:wind_curve");
+
+  const behaviorFields = behaviorToPropertyFields(
+    "bhv-1",
+    [
+      {
+        name: "speed",
+        kind: "float",
+        default: 1.65,
+        ui: { label: "移速", group: "移动", widget: "slider", min: 0.1, max: 10, unit: "m/s", tooltip: "移动速度" },
+      },
+      {
+        name: "custom_curve",
+        kind: "float",
+        default: 0.5,
+        ui: { label: "曲线", group: "移动", widget: "custom:wind_curve" },
+      },
+      {
+        name: "target_mat",
+        kind: "asset:Material",
+        ui: { label: "材质", group: "引用" },
+      },
+    ],
+    { speed: 3.0 }
+  );
+  assert.equal(behaviorFields.length, 3);
+  assert.equal(behaviorFields[0].source, "behavior");
+  assert.equal(behaviorFields[0].overrideState?.overridden, true);
+  assert.equal(behaviorFields[1].overrideState?.overridden, false);
+  assert.equal(behaviorFields[1].widget, "custom:wind_curve");
+  assert.equal(behaviorFields[2].valueKind, "asset:Material");
+  assert.equal(behaviorFields[2].assetKind, "Material");
+  assert.equal(behaviorFields[2].widget, "asset_ref");
+
+  const shader = {
+    uid: "shd-1",
+    path: "assets/shaders/test.shader.toml",
+    name: "Test",
+    shading_model: "default_lit",
+    lock_static_switches: false,
+    default_render_state: { blend: "opaque", cull: "back", depth_write: true, depth_test: "less_equal", queue_offset: 0 },
+    layout: {
+      layout_hash: "h",
+      stride_bytes: 16,
+      params: [
+        { name: "roughness", ty: "f32", offset: 0, size: 4, default_value: { type: "f32", value: 0.5 } },
+        { name: "wind_curve", ty: "f32", offset: 4, size: 4, default_value: { type: "f32", value: 1.0 } },
+      ],
+      textures: [
+        { name: "albedo_map", binding: 1, dim: "d2", srgb: true, fallback: "white" },
+      ],
+      samplers: [],
+    },
+    inferred_pass_keywords: {},
+    default_keywords: { USE_ALBEDO: false },
+    extra_passes: [],
+    variants: [],
+    ui_schema: {
+      shader_uid: "shd-1",
+      display_name: "Test",
+      shading_model: "default_lit",
+      lock_static_switches: false,
+      default_render_state: { blend: "opaque", cull: "back", depth_write: true, depth_test: "less_equal", queue_offset: 0 },
+      groups: [{ name: "表面", order: 10 }],
+      params: [
+        { name: "roughness", display_name: "粗糙度", group: "表面", order: 10, tooltip: "微表面粗糙度", hidden: false, widget: { slider: { min: 0.04, max: 1 } } },
+        { name: "wind_curve", display_name: "曲线", group: "表面", order: 20, tooltip: "", hidden: false, widget: "default", ui_meta: { widget: "custom:wind_curve" } },
+      ],
+      textures: [
+        { name: "albedo_map", display_name: "基础色贴图", group: "表面", order: 30, tooltip: "反照率贴图", channel_hints: ["R", "G", "B", "A"], bind_keyword: "USE_ALBEDO", hidden: false },
+      ],
+      keywords: [
+        { name: "USE_ALBEDO", display_name: "启用基础色贴图", group: "开关", order: 10, tooltip: "", locked_for_children: false, default_value: false, allowed_values: [false, true] },
+      ],
+    },
+  };
+  const inspection = {
+    uid: "mat-1",
+    package_path: "/assets/mat",
+    source_file: "assets/mat.material.toml",
+    authoring: { schema_version: 2, uid: "mat-1", parent: "mat-parent", params: { roughness: { type: "f32", value: 0.25 } } },
+    resolved: {
+      shader_uid: "shd-1",
+      parent_uid: "mat-parent",
+      lock_static_switches: false,
+      render_state: { blend: "opaque", cull: "back", depth_write: true, depth_test: "less_equal", queue_offset: 0 },
+      keywords: { USE_ALBEDO: false },
+      params: { roughness: { type: "f32", value: 0.25 }, wind_curve: { type: "f32", value: 1.0 } },
+      textures: { albedo_map: null },
+      samplers: {},
+    },
+    parent_resolved: null,
+    inheritance_chain: [],
+    effective_lock_static_switches: false,
+    overridden_params: ["roughness"],
+    overridden_textures: [],
+    overridden_samplers: [],
+    overridden_keywords: [],
+    overridden_render_state: {},
+    texture_diagnostics: {},
+  };
+
+  const matFields = materialSchemaToPropertyFields(shader, inspection, false);
+  assert.equal(matFields.length, 4);
+  assert.equal(matFields[0].source, "material");
+  assert.equal(matFields[0].widget, "slider");
+  assert.equal(matFields[0].overrideState?.overridden, true);
+  assert.equal(matFields[1].widget, "custom:wind_curve");
+  assert.equal(matFields[2].assetKind, "Texture");
+  assert.equal(matFields[2].widget, "asset_ref");
+  assert.equal(matFields[3].valueKind, "bool");
+
+  // Single widget registration serves Component, Behavior, AND Material identically!
+  const widgets = createPropertyWidgetRegistry();
+  const customRenderer = () => "rendered-wind-curve";
+  widgets.registerWidget("custom:wind_curve", customRenderer);
+  assert.equal(widgets.resolveWidget(compFields[2]), customRenderer);
+  assert.equal(widgets.resolveWidget(behaviorFields[1]), customRenderer);
+  assert.equal(widgets.resolveWidget(matFields[1]), customRenderer);
+  assert.equal(resolveWidgetKey(compFields[0]), "slider");
+
+  // Customization registry keys by (source, targetKey)
+  const customs = createCustomizationRegistry();
+  const lightCustom = { fieldDrawers: { kind: () => "custom-kind" } };
+  customs.registerCustomization("component", "falx.light", lightCustom);
+  assert.equal(customs.getCustomization("component", "falx.light"), lightCustom);
+  assert.equal(customs.getCustomization("behavior", "falx.light"), undefined);
+});
+
+test("evalPropertyVisibleIf handles comparisons, negation, and boolean combinations", () => {
+  const ctx = { kind: "spot", cast_shadow: true, rate: 2.5, count: 0 };
+  assert.equal(evalPropertyVisibleIf("kind == spot", ctx), true);
+  assert.equal(evalPropertyVisibleIf("kind != directional", ctx), true);
+  assert.equal(evalPropertyVisibleIf("kind == rect", ctx), false);
+  assert.equal(evalPropertyVisibleIf("cast_shadow && kind != rect", ctx), true);
+  assert.equal(evalPropertyVisibleIf("!cast_shadow || kind == spot", ctx), true);
+  assert.equal(evalPropertyVisibleIf("rate > 0", ctx), true);
+  assert.equal(evalPropertyVisibleIf("count > 0", ctx), false);
+});
+
+test("groupPropertyFields and filterPropertySections group, sort, and filter by search query", () => {
+  const fields = [
+    { id: "a", name: "intensity", path: ["intensity"], source: "component", valueKind: "float", label: "光照强度", group: "基础", groupOrder: 10, order: 20, widget: "drag" },
+    { id: "b", name: "color", path: ["color"], source: "component", valueKind: "color", label: "光照颜色", group: "基础", groupOrder: 10, order: 10, widget: "color" },
+    { id: "c", name: "shadow_bias", path: ["shadow_bias"], source: "component", valueKind: "float", label: "阴影偏移", group: "阴影", groupOrder: 30, order: 10, widget: "drag" },
+  ];
+  const sections = groupPropertyFields(fields);
+  assert.equal(sections.length, 2);
+  assert.equal(sections[0].name, "基础");
+  assert.deepEqual(sections[0].fields.map((f) => f.name), ["color", "intensity"]);
+
+  const filtered = filterPropertySections(sections, "阴影", "Light", "falx.light");
+  assert.equal(filtered.matchedComponent, false);
+  assert.equal(filtered.sections.length, 1);
+  assert.equal(filtered.sections[0].fields[0].name, "shadow_bias");
+
+  // Matching component title keeps all fields visible
+  const matchedTitle = filterPropertySections(sections, "light", "Light", "falx.light");
+  assert.equal(matchedTitle.matchedComponent, true);
+  assert.equal(matchedTitle.sections.length, 2);
+});
