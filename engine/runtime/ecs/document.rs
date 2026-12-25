@@ -255,6 +255,8 @@ pub struct Document {
     pub next_id: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_font: Option<AssetUid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_partition: Option<crate::fileloader::world_streaming::WorldPartitionSettings>,
     #[serde(default)]
     pub entities: Vec<Record>,
 }
@@ -268,6 +270,7 @@ impl Document {
             version: 1,
             next_id: 1,
             default_font: None,
+            world_partition: None,
             entities: vec![],
         }
     }
@@ -279,6 +282,9 @@ impl Document {
                 && matches!(self.kind.as_str(), "scene" | "ui"),
             "invalid ECS document header or unsupported format",
         )?;
+        if let Some(wp) = &self.world_partition {
+            wp.validate()?;
+        }
         let mut records = BTreeMap::new();
         let mut siblings: BTreeMap<Option<u32>, BTreeMap<u32, u32>> = BTreeMap::new();
         ensure(self.next_id > 0, "invalid next_id")?;

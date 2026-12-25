@@ -450,6 +450,42 @@ impl<'a> DiskCooker<'a> {
                     queue.push(dep);
                 }
             }
+            // If this is a partitioned world scene, also emit its FLXWLD01 WorldManifest and
+            // FLXSEC01 SectionAssets into the closure and disk cache.
+            if let Some(rec) = self.registry.get(uid)
+                && rec.kind == ResourceKind::Scene
+                && !rec.is_builtin
+                && let Ok(src_bytes) = self.store.read_file(&rec.source_file)
+                && let Ok(scene_toml) = SceneToml::parse(&rec.source_file, &src_bytes)
+                && let Some(part) = crate::world_partition::partition_scene_document(
+                    &scene_toml.0,
+                    self.registry,
+                    &|p| self.store.read_file(p),
+                )?
+            {
+                let mut persist = |asset_uid: AssetUid, mut asset: CookedAsset| -> Result<()> {
+                    resolve_bindings(&mut asset, self.registry, &|path| {
+                        self.store.read_file(path)
+                    })?;
+                    let encoded = encode_fcook_storage(&asset)?;
+                    let rel = cooked_cache_rel_path(platform, asset_uid);
+                    let _ = self.store.write_file_atomic(&rel, &encoded);
+                    for dep in asset.dependencies() {
+                        if !visited.contains(&dep) {
+                            queue.push(dep);
+                        }
+                    }
+                    visited.insert(asset_uid);
+                    cooked_map.insert(asset_uid, asset);
+                    Ok(())
+                };
+                let persistent_uid = part.manifest.persistent_section;
+                persist(part.manifest_uid, CookedAsset::WorldManifest(part.manifest))?;
+                persist(persistent_uid, CookedAsset::Section(part.persistent_section))?;
+                for (sec_uid, sec) in part.sections {
+                    persist(sec_uid, CookedAsset::Section(sec))?;
+                }
+            }
             cooked_map.insert(uid, cooked);
         }
         Ok(cooked_map)
@@ -605,6 +641,48 @@ impl<'a> LazyCooker<'a> {
                     queue.push(dep);
                 }
             }
+            if let Some(rec) = self.registry.get(uid)
+                && rec.kind == ResourceKind::Scene
+                && !rec.is_builtin
+                && let Some(src_bytes) = self.files.get(&rec.source_file).cloned()
+                && let Ok(scene_toml) = SceneToml::parse(&rec.source_file, &src_bytes)
+                && let Some(part) = crate::world_partition::partition_scene_document(
+                    &scene_toml.0,
+                    self.registry,
+                    &|p| {
+                        self.files
+                            .get(p)
+                            .cloned()
+                            .ok_or_else(|| Error(format!("missing workspace file {p}")))
+                    },
+                )?
+            {
+                let mut persist = |asset_uid: AssetUid, mut asset: CookedAsset| -> Result<()> {
+                    resolve_bindings(&mut asset, self.registry, &|path| {
+                        self.files
+                            .get(path)
+                            .cloned()
+                            .ok_or_else(|| Error(format!("missing behavior {path}")))
+                    })?;
+                    let encoded = encode_fcook_storage(&asset)?;
+                    let rel = cooked_cache_rel_path(platform, asset_uid);
+                    self.files.insert(rel, encoded);
+                    for dep in asset.dependencies() {
+                        if !visited.contains(&dep) {
+                            queue.push(dep);
+                        }
+                    }
+                    visited.insert(asset_uid);
+                    cooked_map.insert(asset_uid, asset);
+                    Ok(())
+                };
+                let persistent_uid = part.manifest.persistent_section;
+                persist(part.manifest_uid, CookedAsset::WorldManifest(part.manifest))?;
+                persist(persistent_uid, CookedAsset::Section(part.persistent_section))?;
+                for (sec_uid, sec) in part.sections {
+                    persist(sec_uid, CookedAsset::Section(sec))?;
+                }
+            }
             cooked_map.insert(uid, cooked);
         }
         Ok(cooked_map)
@@ -645,6 +723,7 @@ pub fn resolve_bindings(
     };
     let rows = match asset {
         CookedAsset::Scene(scene) => &mut scene.entities,
+        CookedAsset::Section(sec) => &mut sec.entities,
         CookedAsset::UiLayout(ui) => &mut ui.nodes,
         _ => return Ok(()),
     };
