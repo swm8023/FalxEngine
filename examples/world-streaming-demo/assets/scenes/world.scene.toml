@@ -1,0 +1,202 @@
+format = "falx.ecs"
+version = 1
+kind = "scene"
+uid = "c3000001-0000-4000-8000-000000000001"
+name = "World Streaming Benchmark"
+next_id = 16
+
+[world_partition]
+enabled = true
+spatial_axes = "xz"
+default_entity_range = 128.0
+
+[[world_partition.buckets]]
+max_range = 64.0
+cell_size = 64.0
+preload_margin = 16.0
+hysteresis = 16.0
+
+[[world_partition.buckets]]
+max_range = 128.0
+cell_size = 128.0
+preload_margin = 24.0
+hysteresis = 24.0
+
+[[world_partition.buckets]]
+max_range = 256.0
+cell_size = 256.0
+preload_margin = 32.0
+hysteresis = 32.0
+
+[[world_partition.buckets]]
+max_range = 512.0
+cell_size = 512.0
+preload_margin = 64.0
+hysteresis = 64.0
+
+[[world_partition.buckets]]
+max_range = 1024.0
+cell_size = 1024.0
+preload_margin = 96.0
+hysteresis = 96.0
+
+[[world_partition.data_layers]]
+id = 1
+name = "outpost_detail"
+default_active = true
+
+[[world_partition.data_layers]]
+id = 2
+name = "night_lights"
+default_active = false
+
+# Persistent Section 0: lighting, environment, camera, ground, tour controller, prewarmed & hidden codex fixtures.
+[[entities]]
+id = 1
+[entities.components]
+"falx.name" = { version = 1, value = "Environment" }
+"falx.hierarchy" = { version = 1, order = 0 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.environment" = { version = 1, skybox_intensity = 1.0, ibl_intensity = 1.0, ambient_color = [0.24, 0.28, 0.36], ambient_intensity = 0.55 }
+
+[[entities]]
+id = 2
+[entities.components]
+"falx.name" = { version = 1, value = "SunLight" }
+"falx.hierarchy" = { version = 1, order = 1 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 120.0, 0.0], rotation = [-0.85, -0.45, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.light" = { version = 1, kind = "directional", color = [1.0, 0.96, 0.90], intensity = 3.4, range = 500.0, inner_cone = 0.3, outer_cone = 0.6, cast_shadow = true, shadow_bias = 0.002 }
+
+[[entities]]
+id = 3
+[entities.components]
+"falx.name" = { version = 1, value = "MainCamera" }
+"falx.hierarchy" = { version = 1, order = 2 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 55.0, 320.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.camera" = { version = 1, eye = [0.0, 55.0, 320.0], look_at = [0.0, 14.0, 0.0], fov_y = 0.78, near = 0.5, far = 2000.0, is_main = true, exposure = 1.05 }
+
+[[entities]]
+id = 4
+[entities.components]
+"falx.name" = { version = 1, value = "WorldGround" }
+"falx.hierarchy" = { version = 1, order = 3 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1600.0, 1.0, 1600.0] }
+"falx.load_mode" = { version = 1, mode = "always_resident" }
+"falx.mesh_renderer" = { version = 1, mesh = "348872f9-be24-5367-b82f-097f98255ae6", materials = ["c3000003-0000-4000-8000-000000000001"], cast_shadow = false, receive_shadow = true }
+
+[[entities]]
+id = 5
+[entities.components]
+"falx.name" = { version = 1, value = "WorldTourController" }
+"falx.hierarchy" = { version = 1, order = 4 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 0.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.behaviors" = { version = 1, bindings = [{ key = 1, behavior = "c3000005-0000-4000-8000-000000000001", enabled = true, overrides = {} }] }
+
+[[entities]]
+id = 6
+[entities.components]
+"falx.name" = { version = 1, value = "PrewarmedHiddenBeacon" }
+"falx.hierarchy" = { version = 1, order = 5 }
+"falx.visibility" = { version = 1, value = false }
+"falx.transform" = { version = 1, translation = [0.0, 4.0, -30.0], rotation = [0.0, 0.0, 0.0], scale = [3.0, 3.0, 3.0] }
+"falx.load_mode" = { version = 1, mode = "always_resident" }
+"falx.mesh_renderer" = { version = 1, mesh = "0f49af50-face-53e6-9701-4e87a9a05912", materials = ["c3000003-0000-4000-8000-000000000011"], cast_shadow = true, receive_shadow = true }
+
+[[entities]]
+id = 7
+[entities.components]
+"falx.name" = { version = 1, value = "HiddenCodexShowcase" }
+"falx.hierarchy" = { version = 1, order = 6 }
+"falx.visibility" = { version = 1, value = false }
+"falx.transform" = { version = 1, translation = [18.0, 4.0, -18.0], rotation = [0.0, 0.0, 0.0], scale = [3.0, 3.0, 3.0] }
+"falx.load_mode" = { version = 1, mode = "auto" }
+"falx.mesh_renderer" = { version = 1, mesh = "0f49af50-face-53e6-9701-4e87a9a05912", materials = ["c3000003-0000-4000-8000-000000000010"], cast_shadow = true, receive_shadow = true }
+
+# 1024m numeric bucket: 800m distant Level Proxy / HLOD for Central Tower (group_id = 10)
+[[entities]]
+id = 8
+[entities.components]
+"falx.name" = { version = 1, value = "CentralTower_Proxy" }
+"falx.hierarchy" = { version = 1, order = 7 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 14.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [16.0, 28.0, 16.0] }
+"falx.mesh_renderer" = { version = 1, mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["c3000003-0000-4000-8000-000000000002"], cast_shadow = true, receive_shadow = true }
+"falx.hlod_proxy" = { version = 1, group_id = 10, own_bounds = [[0.0, 14.0, 0.0], 20.0], split_threshold = 200.0, max_range = 800.0 }
+
+# 256m numeric bucket: 200m 3-LOD Central Tower replacing group_id = 10 via entry_lod = 2 (LOD2)
+[[entities]]
+id = 9
+[entities.components]
+"falx.name" = { version = 1, value = "CentralTower_Detail" }
+"falx.hierarchy" = { version = 1, order = 8 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 14.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [14.0, 28.0, 14.0] }
+"falx.mesh_renderer" = { version = 1, mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["c3000003-0000-4000-8000-000000000003"], cast_shadow = true, receive_shadow = true }
+"falx.lod_group" = { version = 1, metric = "distance", max_range = 200.0, hysteresis_ratio = 0.1, preload_margin_ratio = 0.15, replaces_group = 10, entry_lod = 2, levels = [
+  { mesh = "0f49af50-face-53e6-9701-4e87a9a05912", materials = ["c3000003-0000-4000-8000-000000000005"], threshold = 40.0 },
+  { mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["c3000003-0000-4000-8000-000000000004"], threshold = 100.0 },
+  { mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["c3000003-0000-4000-8000-000000000003"], threshold = 200.0 }
+] }
+
+# 64m numeric bucket: close-range props isolated from 256m CentralTower & never blocking Proxy swap
+[[entities]]
+id = 10
+[entities.components]
+"falx.name" = { version = 1, value = "NearProp_CrateLeft" }
+"falx.hierarchy" = { version = 1, order = 9 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [-12.0, 2.0, 14.0], rotation = [0.0, 0.3, 0.0], scale = [3.5, 3.5, 3.5] }
+"falx.mesh_renderer" = { version = 1, mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["c3000003-0000-4000-8000-000000000006"], cast_shadow = true, receive_shadow = true }
+"falx.lod_group" = { version = 1, metric = "distance", max_range = 64.0, hysteresis_ratio = 0.1, preload_margin_ratio = 0.15, entry_lod = 0, levels = [
+  { mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["c3000003-0000-4000-8000-000000000006"], threshold = 64.0 }
+] }
+
+[[entities]]
+id = 11
+[entities.components]
+"falx.name" = { version = 1, value = "NearProp_CrateRight" }
+"falx.hierarchy" = { version = 1, order = 10 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [12.0, 2.0, 14.0], rotation = [0.0, -0.4, 0.0], scale = [3.5, 3.5, 3.5] }
+"falx.mesh_renderer" = { version = 1, mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["c3000003-0000-4000-8000-000000000006"], cast_shadow = true, receive_shadow = true }
+"falx.lod_group" = { version = 1, metric = "distance", max_range = 64.0, hysteresis_ratio = 0.1, preload_margin_ratio = 0.15, entry_lod = 0, levels = [
+  { mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["c3000003-0000-4000-8000-000000000006"], threshold = 64.0 }
+] }
+
+# 128m numeric bucket + DataLayer ("night_lights", default inactive)
+[[entities]]
+id = 12
+[entities.components]
+"falx.name" = { version = 1, value = "NightBeacon_Central" }
+"falx.hierarchy" = { version = 1, order = 11 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 31.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [4.0, 4.0, 4.0] }
+"falx.data_layers" = { version = 1, layers = ["night_lights"] }
+"falx.mesh_renderer" = { version = 1, mesh = "0f49af50-face-53e6-9701-4e87a9a05912", materials = ["c3000003-0000-4000-8000-000000000009"], cast_shadow = false, receive_shadow = false }
+"falx.lod_group" = { version = 1, metric = "distance", max_range = 128.0, hysteresis_ratio = 0.1, preload_margin_ratio = 0.15, entry_lod = 0, levels = [
+  { mesh = "0f49af50-face-53e6-9701-4e87a9a05912", materials = ["c3000003-0000-4000-8000-000000000009"], threshold = 128.0 }
+] }
+
+# Explicit SubLevel Anchors (each auto-partitions internal 64m props vs 200m outpost + synthesized 800m Level Proxy)
+[[entities]]
+id = 13
+[entities.components]
+"falx.name" = { version = 1, value = "SubLevel_OutpostEast" }
+"falx.hierarchy" = { version = 1, order = 12 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [180.0, 0.0, -40.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.sub_level" = { version = 1, scene = "c3000001-0000-4000-8000-000000000002", max_range = 200.0, data_layers = ["outpost_detail"], proxy_mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", proxy_materials = ["c3000003-0000-4000-8000-000000000002"], proxy_max_range = 800.0, partition_buckets = true }
+
+[[entities]]
+id = 14
+[entities.components]
+"falx.name" = { version = 1, value = "SubLevel_OutpostWest" }
+"falx.hierarchy" = { version = 1, order = 13 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [-180.0, 0.0, -40.0], rotation = [0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+"falx.sub_level" = { version = 1, scene = "c3000001-0000-4000-8000-000000000003", max_range = 200.0, data_layers = ["outpost_detail"], proxy_mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", proxy_materials = ["c3000003-0000-4000-8000-000000000002"], proxy_max_range = 800.0, partition_buckets = true }

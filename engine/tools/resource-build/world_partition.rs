@@ -37,7 +37,7 @@ pub struct PartitionedWorld {
 
 /// Deterministic `WorldManifest` UID derived from a source scene UID.
 pub fn world_manifest_uid_for_scene(scene_uid: AssetUid) -> AssetUid {
-    AssetUid::deterministic("falx.world_manifest", &scene_uid.to_canonical())
+    falx_runtime::fileloader::world_streaming::world_manifest_uid_for_scene(scene_uid)
 }
 
 /// Returns `true` when `doc` requires partitioning (`[world_partition].enabled` or any `falx.sub_level`).

@@ -430,6 +430,7 @@ pub fn build_boot_manifest(
     }
     let mut scenes = BTreeMap::new();
     let mut ui_layouts = BTreeMap::new();
+    let mut world_manifests = BTreeMap::new();
     for rec in registry.records.values() {
         if rec.is_builtin || (!paks.is_empty() && !included.contains(&rec.uid)) {
             continue;
@@ -437,6 +438,11 @@ pub fn build_boot_manifest(
         match rec.kind {
             ResourceKind::Scene => {
                 scenes.insert(rec.package_path.as_str().to_owned(), rec.uid);
+                let manifest_uid =
+                    falx_runtime::fileloader::cooked::world_manifest_uid_for_scene(rec.uid);
+                if included.contains(&manifest_uid) {
+                    world_manifests.insert(rec.uid, manifest_uid);
+                }
             }
             ResourceKind::UiLayout => {
                 ui_layouts.insert(rec.package_path.as_str().to_owned(), rec.uid);
@@ -444,6 +450,8 @@ pub fn build_boot_manifest(
             _ => {}
         }
     }
+    let streaming_budget = (!settings.streaming.budget.is_empty())
+        .then(|| settings.streaming.budget.resolve_for(target.name()));
     Ok(BootManifest {
         cloud: None,
         version: BOOT_MANIFEST_VERSION,
@@ -456,6 +464,8 @@ pub fn build_boot_manifest(
         scenes,
         ui_layouts,
         paks: paks.keys().cloned().collect(),
+        world_manifests,
+        streaming_budget,
     })
 }
 

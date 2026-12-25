@@ -1,0 +1,47 @@
+format = "falx.ecs"
+version = 1
+kind = "scene"
+uid = "c3000001-0000-4000-8000-000000000002"
+name = "Outpost East SubLevel"
+next_id = 4
+
+# Mid-range 200m structure (enters 256m bucket & binds to synthesized 800m SubLevel Proxy)
+[[entities]]
+id = 1
+[entities.components]
+"falx.name" = { version = 1, value = "EastOutpost_Tower" }
+"falx.hierarchy" = { version = 1, order = 0 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 10.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [12.0, 20.0, 12.0] }
+"falx.mesh_renderer" = { version = 1, mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["c3000003-0000-4000-8000-000000000007"], cast_shadow = true, receive_shadow = true }
+"falx.lod_group" = { version = 1, metric = "distance", max_range = 200.0, hysteresis_ratio = 0.1, preload_margin_ratio = 0.15, entry_lod = 1, levels = [
+  { mesh = "0f49af50-face-53e6-9701-4e87a9a05912", materials = ["c3000003-0000-4000-8000-000000000005"], threshold = 50.0 },
+  { mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["c3000003-0000-4000-8000-000000000007"], threshold = 200.0 }
+] }
+
+# Close-range 64m prop (isolated into 64m bucket; never downloaded at 200m and never blocks Proxy swap)
+[[entities]]
+id = 2
+[entities.components]
+"falx.name" = { version = 1, value = "EastOutpost_Crate" }
+"falx.hierarchy" = { version = 1, order = 1 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [10.0, 1.8, 8.0], rotation = [0.0, 0.25, 0.0], scale = [3.0, 3.0, 3.0] }
+"falx.mesh_renderer" = { version = 1, mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["c3000003-0000-4000-8000-000000000006"], cast_shadow = true, receive_shadow = true }
+"falx.lod_group" = { version = 1, metric = "distance", max_range = 64.0, hysteresis_ratio = 0.1, preload_margin_ratio = 0.15, entry_lod = 0, levels = [
+  { mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", materials = ["c3000003-0000-4000-8000-000000000006"], threshold = 64.0 }
+] }
+
+# Optional night_lights DataLayer beacon inside SubLevel
+[[entities]]
+id = 3
+[entities.components]
+"falx.name" = { version = 1, value = "EastOutpost_NightBeacon" }
+"falx.hierarchy" = { version = 1, order = 2 }
+"falx.visibility" = { version = 1, value = true }
+"falx.transform" = { version = 1, translation = [0.0, 23.0, 0.0], rotation = [0.0, 0.0, 0.0], scale = [3.2, 3.2, 3.2] }
+"falx.data_layers" = { version = 1, layers = ["night_lights"] }
+"falx.mesh_renderer" = { version = 1, mesh = "0f49af50-face-53e6-9701-4e87a9a05912", materials = ["c3000003-0000-4000-8000-000000000009"], cast_shadow = false, receive_shadow = false }
+"falx.lod_group" = { version = 1, metric = "distance", max_range = 128.0, hysteresis_ratio = 0.1, preload_margin_ratio = 0.15, entry_lod = 0, levels = [
+  { mesh = "0f49af50-face-53e6-9701-4e87a9a05912", materials = ["c3000003-0000-4000-8000-000000000009"], threshold = 128.0 }
+] }

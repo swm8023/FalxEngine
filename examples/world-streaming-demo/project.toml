@@ -1,0 +1,3 @@
+name = "Falx World Streaming & Lifecycle Demo"
+engine_version = "0.2"
+entry_scene = "c3000001-0000-4000-8000-000000000001"

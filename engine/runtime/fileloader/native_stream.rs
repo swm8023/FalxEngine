@@ -290,17 +290,68 @@ pub fn stream_package_with_commands(
     cmd_rx: mpsc::Receiver<StreamCommand>,
     tx: mpsc::SyncSender<StreamMessage>,
 ) -> Result<()> {
+    stream_root_asset_with_commands(
+        CookedAsset::Scene(scene),
+        extra_roots,
+        loader,
+        stop,
+        cmd_rx,
+        tx,
+    )
+}
+
+/// Streams persistent `Section 0` initial dependencies for a partitioned world and serves dynamic
+/// `StreamCommand`s for Stage-2 `SectionAsset`s and Stage-3 per-LOD heavy assets.
+pub fn stream_world_with_commands(
+    persistent_section: super::cooked::SectionAsset,
+    extra_roots: Vec<AssetUid>,
+    loader: NativeSource,
+    stop: &AtomicBool,
+    cmd_rx: mpsc::Receiver<StreamCommand>,
+    tx: mpsc::SyncSender<StreamMessage>,
+) -> Result<()> {
+    stream_root_asset_with_commands(
+        CookedAsset::Section(persistent_section),
+        extra_roots,
+        loader,
+        stop,
+        cmd_rx,
+        tx,
+    )
+}
+
+fn stream_root_asset_with_commands(
+    root_asset: CookedAsset,
+    extra_roots: Vec<AssetUid>,
+    loader: NativeSource,
+    stop: &AtomicBool,
+    cmd_rx: mpsc::Receiver<StreamCommand>,
+    tx: mpsc::SyncSender<StreamMessage>,
+) -> Result<()> {
     let mut pending_release = match &loader {
         NativeSource::Release(session) => Some(session.clone()),
         _ => None,
     };
     let mut required: std::collections::HashSet<_> = extra_roots.iter().copied().collect();
-    required.extend(
-        scene
-            .entities
-            .iter()
-            .flat_map(|row| row.startup_dependencies()),
-    );
+    match &root_asset {
+        CookedAsset::Scene(scene) => {
+            required.extend(
+                scene
+                    .entities
+                    .iter()
+                    .flat_map(|row| row.startup_dependencies()),
+            );
+        }
+        CookedAsset::Section(section) => {
+            required.extend(
+                section
+                    .entities
+                    .iter()
+                    .flat_map(|row| row.startup_dependencies()),
+            );
+        }
+        _ => {}
+    }
     let policy = LoadAllAsyncPolicy::default();
     let loader = Arc::new(loader);
     let (finished, ready) = mpsc::channel();
@@ -308,7 +359,18 @@ pub fn stream_package_with_commands(
     for &u in &required {
         stream.mark_required(u);
     }
-    stream.enqueue_dependencies(&CookedAsset::Scene(scene));
+    match &root_asset {
+        CookedAsset::Section(section) if section.section_id.is_persistent() => {
+            for row in &section.entities {
+                for (dep_uid, dep_kind) in row.initial_stream_dependencies() {
+                    stream.enqueue(dep_uid, Some(dep_kind));
+                }
+            }
+        }
+        other => {
+            let _ = stream.enqueue_dependencies(other);
+        }
+    }
     for uid in extra_roots {
         if !uid.is_nil() {
             stream.enqueue_required(uid, None);

@@ -1,0 +1,15 @@
+schema_version = 2
+uid = "c3000003-0000-4000-8000-000000000006"
+shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
+
+[params.base_color]
+type = "vec4"
+value = [0.85, 0.22, 0.24, 1.0]
+
+[params.metallic]
+type = "f32"
+value = 0.15
+
+[params.roughness]
+type = "f32"
+value = 0.55

@@ -155,6 +155,58 @@ impl PbrRenderer {
         self.cache.upload_texture_ref(device, uid, version, asset)
     }
 
+    pub fn preupload_mesh(
+        &mut self,
+        device: &dyn gpu::Device,
+        assets: &crate::scene::AssetStore,
+        uid: crate::fileloader::uid::AssetUid,
+    ) -> Result<()> {
+        self.cache.ensure_device(device)?;
+        let handle = assets.mesh_handle(uid);
+        let _ = self.cache.try_shared_mesh(device, assets, handle)?;
+        Ok(())
+    }
+
+    /// Applies queued GPU evictions, advances the frame-safe retire queue, and pre-stages
+    /// CPU-resident leased meshes/textures/IBLs to GPU ahead of atomic Proxy/LOD swaps.
+    pub fn apply_streaming_gpu_ops(
+        &mut self,
+        device: &dyn gpu::Device,
+        assets: Option<&crate::scene::AssetStore>,
+        frame_id: u64,
+        preuploads: &[(
+            crate::fileloader::uid::AssetUid,
+            crate::fileloader::uid::ResourceKind,
+        )],
+        evictions: &[(
+            crate::fileloader::uid::AssetUid,
+            crate::fileloader::uid::ResourceKind,
+        )],
+    ) -> Result<()> {
+        self.cache.ensure_device(device)?;
+        for &(uid, kind) in evictions {
+            self.cache.evict_uid(kind, uid);
+        }
+        self.advance_gpu_retire(frame_id);
+        if let Some(store) = assets {
+            for &(uid, kind) in preuploads {
+                match kind {
+                    crate::fileloader::uid::ResourceKind::Mesh => {
+                        let _ = self.preupload_mesh(device, store, uid);
+                    }
+                    crate::fileloader::uid::ResourceKind::Texture => {
+                        let _ = self.preupload_texture(device, store, uid);
+                    }
+                    crate::fileloader::uid::ResourceKind::Ibl => {
+                        let _ = self.preupload_ibl(device, store, uid);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn preupload_texture(
         &mut self,
         device: &dyn gpu::Device,

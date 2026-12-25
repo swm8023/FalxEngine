@@ -430,6 +430,32 @@ impl Application {
         std::mem::take(&mut self.pending_ui_passes)
     }
 
+    /// Installs an asynchronously streamed cooked asset into `AssetStore` and updates
+    /// `AssetLifecycleManager` residency immediately so GPU staging and section mounting proceed.
+    pub fn install_streamed_asset(
+        &mut self,
+        uid: AssetUid,
+        asset: crate::fileloader::cooked::CookedAsset,
+    ) {
+        let kind = asset.kind();
+        self.assets.upsert_cooked_owned(uid, asset);
+        let cpu_bytes = self.assets.cpu_bytes_of(kind, uid);
+        self.lifecycle.on_cpu_ready(uid, kind, 1, cpu_bytes);
+    }
+
+    /// Collects pending GPU preuploads (for staged LOD/Proxy swaps) and queued GPU evictions
+    /// to attach to the next rendered `Frame`.
+    pub fn take_frame_gpu_ops(
+        &mut self,
+    ) -> (
+        Vec<(AssetUid, crate::fileloader::uid::ResourceKind)>,
+        Vec<(AssetUid, crate::fileloader::uid::ResourceKind)>,
+    ) {
+        let preuploads = self.lifecycle.pending_gpu_uploads(&self.assets);
+        let evictions = self.drain_gpu_evictions();
+        (preuploads, evictions)
+    }
+
     /// Starts a new Play simulation session on `config.world_id` (e.g. `WorldId(1)` for standalone
     /// players or `WORLD_PLAY` for isolated Editor PIE).
     pub fn start_play_session(
@@ -462,6 +488,48 @@ impl Application {
 
         let mut session = PlaySession::new(config);
         session.bind_scene(scene_uid, scene);
+        self.play_session = Some(session);
+        self.pending_input_events.clear();
+        self.pending_ui_passes.clear();
+        self.set_active_world(world_id)?;
+        self.activation = self.activation.wrapping_add(1);
+        self.last_tick = None;
+        Ok(())
+    }
+
+    /// Starts a Play simulation session backed by a partitioned `WorldManifest` (`FLXWLD01`)
+    /// and its persistent `Section 0` (`FLXSEC01`) without loading distant buckets up front.
+    pub fn start_play_session_world_manifest(
+        &mut self,
+        config: PlayConfig,
+        scene_uid: Option<AssetUid>,
+        manifest: WorldManifest,
+        persistent_section: &SectionAsset,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        if let Some(mut existing) = self.play_session.take()
+            && let Some(world) = self.worlds.get_mut(&existing.config.world_id)
+        {
+            existing.stop_host(world, &self.assets, &mut self.lifecycle);
+        }
+
+        let world_id = config.world_id;
+        self.load_world_manifest_in_slot(world_id, manifest, persistent_section, width, height)?;
+        let dpi = self.viewport_dpi_scale.clamp(0.5, 4.0);
+        if let Some(world) = self.worlds.get_mut(&world_id) {
+            let mut input = InputState::default();
+            input.set_viewport(
+                (width.max(1) as f32) / dpi,
+                (height.max(1) as f32) / dpi,
+                dpi,
+            );
+            world.ecs.insert_resource(input);
+            ensure_ui_resources(&mut world.ecs);
+        }
+
+        let mut session = PlaySession::new(config);
+        session.bind_entities(scene_uid, &persistent_section.entities);
         self.play_session = Some(session);
         self.pending_input_events.clear();
         self.pending_ui_passes.clear();

@@ -265,12 +265,22 @@ impl PlaySession {
 
     /// Transition after stopping old instances. GameInstance survives a change of map.
     pub fn bind_scene(&mut self, scene_uid: Option<AssetUid>, scene: &SceneAsset) {
+        self.bind_entities(scene_uid, &scene.entities);
+    }
+
+    /// Binds behavior instances and entity order from a record list (used by both legacy scenes
+    /// and partitioned world persistent `Section 0`).
+    pub fn bind_entities(
+        &mut self,
+        scene_uid: Option<AssetUid>,
+        entities: &[crate::ecs::document::Record],
+    ) {
         self.active_scene_uid = scene_uid;
         self.mounts.clear();
         self.instances.clear();
         self.waiting_seconds = 0.;
-        self.order = scene.entities.iter().map(|r| r.id).collect();
-        self.has_bindings = scene.entities.iter().any(|r| {
+        self.order = entities.iter().map(|r| r.id).collect();
+        self.has_bindings = entities.iter().any(|r| {
             r.read::<Behaviors>()
                 .ok()
                 .flatten()

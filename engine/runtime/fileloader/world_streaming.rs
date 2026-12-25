@@ -19,6 +19,11 @@ pub const WORLD_STREAMING_VERSION: u32 = 1;
 pub const MAX_WORLD_SECTIONS: usize = 65_536;
 pub const MAX_WORLD_GROUPS: usize = 65_536;
 
+/// Deterministic `WorldManifest` UID derived from a source partitioned scene UID.
+pub fn world_manifest_uid_for_scene(scene_uid: AssetUid) -> AssetUid {
+    AssetUid::deterministic("falx.world_manifest", &scene_uid.to_canonical())
+}
+
 fn default_true() -> bool {
     true
 }

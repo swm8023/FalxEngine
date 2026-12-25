@@ -48,6 +48,8 @@ struct StreamSession {
     source: Arc<CacheDirectoryMount<HttpFileSystem>>,
     streamer: AsyncAssetStreamer<LoadAllAsyncPolicy>,
     entry_scene_uid: AssetUid,
+    entry_manifest_uid: Option<AssetUid>,
+    pending_manifest: Option<crate::fileloader::cooked::WorldManifest>,
     play_config: PlayConfig,
     lighting_path: Option<crate::render::LightingPath>,
     cloud_post_process: Option<crate::render::PostProcessSettings>,
@@ -213,6 +215,37 @@ impl BrowserState {
         let Some(mut stream) = self.stream.take() else {
             return Ok(());
         };
+        let gpu_events = self.pbr.drain_gpu_residency_events();
+        if !gpu_events.is_empty() {
+            for ev in &gpu_events {
+                if let crate::scene::GpuResidencyEvent::Ready { uid, .. } = ev {
+                    stream.streamer.mark_gpu_ready(*uid);
+                }
+            }
+            self.app.apply_gpu_residency_events(gpu_events);
+        }
+        for action in self.app.drain_lifecycle_actions() {
+            match action {
+                crate::scene::LifecycleAction::RequestLoad {
+                    uid,
+                    kind,
+                    required,
+                    ..
+                } => {
+                    if required {
+                        stream.required.insert(uid);
+                        stream.streamer.enqueue_required(uid, Some(kind));
+                    } else {
+                        stream.streamer.enqueue(uid, Some(kind));
+                    }
+                }
+                crate::scene::LifecycleAction::CancelLoad { uid, .. } => {
+                    stream.required.remove(&uid);
+                    let _ = stream.streamer.cancel(uid);
+                }
+                crate::scene::LifecycleAction::EvictAsset { .. } => {}
+            }
+        }
         if let Some(next_scene_uid) = self.app.take_scene_stream_request() {
             stream.required.insert(next_scene_uid);
             stream
@@ -251,14 +284,88 @@ impl BrowserState {
                             scene.post_process = settings;
                             scene.lighting_path = stream.lighting_path.unwrap_or_default();
                         }
-                    }
-                    if let CookedAsset::UiLayout(layout) = &cooked {
+                    } else if let CookedAsset::WorldManifest(wm) = &mut cooked {
+                        if let Some(settings) = stream.cloud_post_process {
+                            wm.post_process = settings;
+                            wm.lighting_path = stream.lighting_path.unwrap_or_default();
+                        }
+                    } else if let CookedAsset::UiLayout(layout) = &cooked {
                         for dep in layout.dependencies() {
                             stream.required.insert(dep);
                             stream.streamer.mark_required(dep);
                         }
                     }
-                    if !stream.entry_scene_loaded && uid == stream.entry_scene_uid {
+                    if !stream.entry_scene_loaded
+                        && stream.entry_manifest_uid == Some(uid)
+                    {
+                        let CookedAsset::WorldManifest(wm) = cooked else {
+                            self.status = -1;
+                            self.error = format!("entry manifest {uid} is not a WorldManifest");
+                            return Err(Error(self.error.clone()));
+                        };
+                        let persistent_uid = wm.persistent_section;
+                        stream.required.insert(persistent_uid);
+                        stream
+                            .streamer
+                            .enqueue_required(persistent_uid, Some(ResourceKind::Section));
+                        stream.pending_manifest = Some(wm.clone());
+                        stream.streamer.complete_ticket(
+                            generation,
+                            ticket,
+                            uid,
+                            &CookedAsset::WorldManifest(wm),
+                        );
+                    } else if !stream.entry_scene_loaded
+                        && stream
+                            .pending_manifest
+                            .as_ref()
+                            .is_some_and(|m| m.persistent_section == uid)
+                    {
+                        let CookedAsset::Section(sec0) = cooked else {
+                            self.status = -1;
+                            self.error = format!("persistent section {uid} is not a SectionAsset");
+                            return Err(Error(self.error.clone()));
+                        };
+                        let wm = stream.pending_manifest.take().unwrap();
+                        let lp = wm.lighting_path;
+                        for row in &sec0.entities {
+                            for dep in row.startup_dependencies() {
+                                stream.required.insert(dep);
+                                stream.streamer.mark_required(dep);
+                            }
+                            for (dep_uid, dep_kind) in row.initial_stream_dependencies() {
+                                stream.streamer.enqueue(dep_uid, Some(dep_kind));
+                            }
+                        }
+                        self.app
+                            .assets
+                            .upsert_section(uid, Arc::new(sec0.clone()));
+                        self.app.start_play_session_world_manifest(
+                            stream.play_config.clone(),
+                            Some(stream.entry_scene_uid),
+                            wm,
+                            &sec0,
+                            self.width,
+                            self.height,
+                        )?;
+                        if stream.lighting_path.is_none() {
+                            self.pbr.set_lighting_path(lp);
+                        }
+                        if let Some(shadow_size) = stream.shadow_map_size {
+                            for pipeline in self.app.pipelines.values_mut() {
+                                pipeline.shadow_map_size = shadow_size;
+                            }
+                        }
+                        stream.entry_scene_loaded = true;
+                        self.status = 2;
+                        self.error.clear();
+                        stream.streamer.complete_ticket(
+                            generation,
+                            ticket,
+                            uid,
+                            &CookedAsset::Section(sec0),
+                        );
+                    } else if !stream.entry_scene_loaded && uid == stream.entry_scene_uid {
                         let CookedAsset::Scene(scene) = cooked else {
                             self.status = -1;
                             self.error = format!("entry asset {uid} is not a scene");
@@ -294,9 +401,14 @@ impl BrowserState {
                             continue;
                         }
                         let kind = cooked.kind();
-                        self.app.assets.upsert_cooked_owned(uid, cooked);
+                        self.app.install_streamed_asset(uid, cooked);
                         if let Some(device) = self.device.as_ref() {
                             match kind {
+                                ResourceKind::Mesh => {
+                                    if self.pbr.preupload_mesh(device, &self.app.assets, uid).is_ok() {
+                                        stream.streamer.mark_gpu_ready(uid);
+                                    }
+                                }
                                 ResourceKind::Texture => {
                                     if self.pbr.preupload_texture(device, &self.app.assets, uid).is_ok() {
                                         stream.streamer.mark_gpu_ready(uid);
@@ -315,7 +427,11 @@ impl BrowserState {
                 Err(err) => {
                     let required = stream.required.contains(&uid);
                     let _ = stream.streamer.fail_ticket(generation, ticket, uid, err.0.clone());
-                    if required || (!stream.entry_scene_loaded && uid == stream.entry_scene_uid) {
+                    if required
+                        || (!stream.entry_scene_loaded
+                            && (uid == stream.entry_scene_uid
+                                || stream.entry_manifest_uid == Some(uid)))
+                    {
                         self.status = -1;
                         self.error = err.0;
                         return Err(Error(self.error.clone()));
@@ -649,14 +765,20 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
     let raw = input();
     let boot = BootManifest::parse_json(&raw)?;
     let entry_scene_uid = boot.entry_scene;
+    let entry_manifest_uid = boot.world_manifests.get(&entry_scene_uid).copied();
+    let streaming_budget = boot.streaming_budget;
     let source = Arc::new(CacheDirectoryMount::new(
         HttpFileSystem { mount },
         boot.platform.clone(),
     ));
     let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy { max_in_flight: 10 });
-    streamer.enqueue(entry_scene_uid, Some(ResourceKind::Scene));
+    if let Some(manifest_uid) = entry_manifest_uid {
+        streamer.enqueue_required(manifest_uid, Some(ResourceKind::WorldManifest));
+    } else {
+        streamer.enqueue_required(entry_scene_uid, Some(ResourceKind::Scene));
+    }
     if let Some(uid) = boot.default_font {
-        streamer.enqueue(uid, Some(ResourceKind::Font));
+        streamer.enqueue_required(uid, Some(ResourceKind::Font));
     }
     let play_config = PlayConfig {
         world_id: WorldId(1),
@@ -668,17 +790,27 @@ pub fn request(mount: u32, _local: u32) -> Result<()> {
 
     with(|s| {
         s.app = Application::default();
+        if let Some(budget) = streaming_budget {
+            s.app.lifecycle.set_budget(budget);
+        }
         s.pbr = PbrRenderer::default();
         s.pbr.set_release_cpu_textures_after_upload(true);
         s.pbr.set_lighting_path(boot.lighting_path.unwrap_or_default());
+        let mut required: std::collections::HashSet<AssetUid> =
+            boot.default_font.into_iter().collect();
+        if let Some(m) = entry_manifest_uid {
+            required.insert(m);
+        }
         s.stream = Some(StreamSession {
             source,
             streamer,
             entry_scene_uid,
+            entry_manifest_uid,
+            pending_manifest: None,
             play_config,
             lighting_path: boot.lighting_path,
             cloud_post_process: boot.cloud.map(|c| c.post_process),
-            required: boot.default_font.into_iter().collect(),
+            required,
             shadow_map_size: boot.shadow_map_size,
             entry_scene_loaded: false,
             inflight: Vec::new(),
@@ -821,11 +953,19 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
         #[cfg(feature = "profiler")]
         let t_game_end = performance_now();
         let frame = s.app.render(extracted)?;
+        let (preuploads, evictions) = s.app.take_frame_gpu_ops();
         #[cfg(feature = "profiler")]
         let t_render_end = performance_now();
         let Some(device) = s.device.as_mut() else {
             return Ok(());
         };
+        let _ = s.pbr.apply_streaming_gpu_ops(
+            device,
+            Some(&s.app.assets),
+            frame.number,
+            &preuploads,
+            &evictions,
+        );
         #[cfg(feature = "profiler")]
         let mut drawn = false;
         if !frame.pbr_passes.is_empty() {
