@@ -189,6 +189,17 @@ test("GLB layered material variants render and survive extraction, editing and r
     const UNLIT_SHADER_UID = "78fbf650-dd88-59dc-954b-915907bd95ad";
     await el("#mat-shader").waitFor();
     assert.equal(await el("#mat-shader").inputValue(), LIT_SHADER_UID);
+    const shaderOptions = await el("#mat-shader option").evaluateAll(opts =>
+      opts.map(o => ({ value: o.value, label: (o.textContent || "").toLowerCase() }))
+    );
+    assert.ok(shaderOptions.some(o => o.value === LIT_SHADER_UID), "#mat-shader must list StandardLit");
+    assert.ok(shaderOptions.some(o => o.value === UNLIT_SHADER_UID), "#mat-shader must list Unlit");
+    for (const forbidden of ["shadow", "skybox", "tone-map", "tonemap", "ui_2d", "/shaders/ui"]) {
+      assert.ok(
+        !shaderOptions.some(o => o.label.includes(forbidden)),
+        `#mat-shader must exclude non-Surface shader '${forbidden}', got: ${JSON.stringify(shaderOptions)}`
+      );
+    }
     assert.ok(Math.abs(Number(await el("#mat2-param-specular").inputValue()) - 0.63) < 0.02);
     assert.ok(Math.abs(Number(await el("#mat2-param-coat_weight").inputValue()) - 0.7) < 0.02);
     assert.ok(Math.abs(Number(await el("#mat2-param-coat_roughness").inputValue()) - 0.12) < 0.02);
@@ -1297,6 +1308,16 @@ test(
       await el("#mat2-param-translucency").waitFor();
       await el("#mat2-param-tip_color").waitFor();
       assert.equal(await el("#mat2-kw-USE_WIND").isDisabled(), true, "locked static switch must be disabled on grandchild");
+      const v2ShaderOpts = await el("#mat-shader option").evaluateAll(opts =>
+        opts.map(o => ({ value: o.value, label: (o.textContent || "").toLowerCase() }))
+      );
+      assert.ok(v2ShaderOpts.length >= 4, `expected built-in + custom surface shaders, got ${JSON.stringify(v2ShaderOpts)}`);
+      for (const forbidden of ["shadow", "skybox", "tone-map", "tonemap", "ui_2d", "/shaders/ui"]) {
+        assert.ok(
+          !v2ShaderOpts.some(o => o.label.includes(forbidden)),
+          `#mat-shader must exclude non-Surface shader '${forbidden}', got: ${JSON.stringify(v2ShaderOpts)}`
+        );
+      }
 
       // 3. Inject an inactive ghost texture override via API + clean it via 1-click ghost cleanup endpoint.
       const rigidUid = "b2000003-0000-4000-8000-000000000004";

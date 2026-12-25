@@ -2358,4 +2358,83 @@ mod tests {
             asset_ops::inspect_material_v2(&editor.project, grand_uid, CookPlatform::Web).unwrap();
         assert!(insp_srgb.texture_diagnostics["base_color_map"].is_srgb_meta);
     }
+
+    #[test]
+    fn material_v2_rejects_non_surface_shader_assignment() {
+        let mut editor = Editor::new(DirectoryProject::new("ShaderDomainGuardTest"));
+        let mat_uid = editor.create_material("materials", "guard_mat").unwrap();
+        let base_mat = asset_ops::read_material_toml(&editor.project, mat_uid).unwrap();
+
+        // 1. Built-in non-Surface shaders (shadow/skybox/tone-map/ui) must be rejected.
+        for (bad_uid, expected_domain) in [
+            (builtin_uids::shadow_shader(), "system"),
+            (builtin_uids::skybox_shader(), "skybox"),
+            (builtin_uids::tone_map_shader(), "post_process"),
+            (builtin_uids::ui_shader(), "ui"),
+        ] {
+            let mut bad = base_mat.clone();
+            bad.shader = Some(bad_uid);
+            let err = editor
+                .update_material_cascade(mat_uid, bad)
+                .err()
+                .expect("non-Surface built-in shader must be rejected");
+            assert!(
+                err.0.contains(expected_domain) && err.0.contains("surface"),
+                "expected clear domain error mentioning '{expected_domain}' & 'surface', got: {err}"
+            );
+        }
+
+        // 2. Project shader with @shader(domain(post_process)) must be rejected.
+        let post_uid = AssetUid::deterministic("test.domain", "/assets/shaders/custom_post");
+        editor.project.files.insert(
+            "assets/shaders/custom_post.wesl".into(),
+            b"@shader(domain(post_process), hidden)\nfn fs() {}\n".to_vec(),
+        );
+        editor.project.files.insert(
+            "assets/shaders/custom_post.shader.toml".into(),
+            format!(
+                "uid = \"{}\"\nname = \"CustomPost\"\nsource = \"custom_post.wesl\"\n",
+                post_uid.to_canonical()
+            )
+            .into_bytes(),
+        );
+        editor.project.rescan().unwrap();
+        let mut bad_proj = base_mat.clone();
+        bad_proj.shader = Some(post_uid);
+        let err = editor
+            .update_material_cascade(mat_uid, bad_proj)
+            .err()
+            .expect("project post_process shader must be rejected");
+        assert!(
+            err.0.contains("post_process"),
+            "expected post_process rejection, got: {err}"
+        );
+
+        // 3. Built-in Surface shaders (Lit / Unlit) and custom Surface shader succeed.
+        let custom_surface_uid = AssetUid::deterministic("test.domain", "/assets/shaders/custom_lit");
+        editor.project.files.insert(
+            "assets/shaders/custom_lit.wesl".into(),
+            b"@shader(shading_model(default_lit), category(\"Character\"))\nfn eval_surface() {}\n"
+                .to_vec(),
+        );
+        editor.project.files.insert(
+            "assets/shaders/custom_lit.shader.toml".into(),
+            format!(
+                "uid = \"{}\"\nname = \"CustomLit\"\nsource = \"custom_lit.wesl\"\n",
+                custom_surface_uid.to_canonical()
+            )
+            .into_bytes(),
+        );
+        editor.project.rescan().unwrap();
+
+        for good_uid in [
+            builtin_uids::lit_shader(),
+            builtin_uids::unlit_shader(),
+            custom_surface_uid,
+        ] {
+            let mut ok_mat = base_mat.clone();
+            ok_mat.shader = Some(good_uid);
+            editor.update_material_cascade(mat_uid, ok_mat).unwrap();
+        }
+    }
 }

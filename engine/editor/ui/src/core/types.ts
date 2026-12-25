@@ -419,9 +419,14 @@ export interface UiKeywordSchema {
   allowed_values: VariantValue[];
 }
 
+export type ShaderDomain = "surface" | "system" | "post_process" | "ui" | "skybox" | "compute";
+
 export interface ShaderUiSchema {
   shader_uid: string;
   display_name: string;
+  domain?: ShaderDomain;
+  hidden?: boolean;
+  category?: string;
   shading_model: string;
   lock_static_switches: boolean;
   default_render_state: MaterialRenderState;
@@ -493,6 +498,9 @@ export interface ShaderEntrySchema {
   uid: string;
   path: string;
   name: string;
+  domain?: ShaderDomain;
+  hidden?: boolean;
+  category?: string;
   shading_model: string;
   lock_static_switches: boolean;
   default_render_state: MaterialRenderState;

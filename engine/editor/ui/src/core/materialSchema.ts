@@ -4,6 +4,7 @@
  * Zero React/DOM dependencies so unit tests execute directly under `node --test`.
  */
 import type {
+  AssetRecord,
   MaterialInspectionV2,
   MaterialParamLayout,
   MaterialRenderState,
@@ -11,6 +12,7 @@ import type {
   MaterialTomlV2,
   ParamValue,
   ShaderCapabilities,
+  ShaderDomain,
   ShaderEntrySchema,
   ShaderVariantSummary,
   TextureSlotDiagnostic,
@@ -479,4 +481,120 @@ export function effectiveParamValue(
   layout: MaterialParamLayout
 ): ParamValue {
   return resolvedParams[layout.name] ?? layout.default_value ?? decodeParamBytes(layout.ty, layout.default_bytes);
+}
+
+export interface SelectableShaderOption {
+  uid: string;
+  label: string;
+  category: string;
+  builtin: boolean;
+  domain: ShaderDomain;
+  hidden: boolean;
+  path: string;
+}
+
+export interface GroupedShaderOptions {
+  groupLabel: string;
+  options: SelectableShaderOption[];
+}
+
+const BUILTIN_NON_SURFACE_PATHS = new Set([
+  "/engine/shaders/shadow",
+  "/engine/shaders/skybox",
+  "/engine/shaders/tone-map",
+  "/engine/shaders/ui",
+  "/engine/shaders/velocity",
+  "/engine/shaders/post",
+  "/engine/shaders/skinning",
+  "/engine/shaders/light_tiles",
+  "/engine/shaders/deferred_lighting",
+]);
+
+/**
+ * Filters shaders eligible for 3D Material assignment: strictly `domain === "surface" && !hidden`.
+ * Excludes system/post_process/ui/skybox/compute and hidden shaders from the material shader picker.
+ */
+export function filterSurfaceShaders(
+  shaders: ShaderEntrySchema[],
+  assets: AssetRecord[] = []
+): SelectableShaderOption[] {
+  const shaderAssets = assets.filter((a) => a.kind === "ShaderLibrary");
+  const assetByUid = new Map(shaderAssets.map((a) => [a.uid, a]));
+  const seen = new Set<string>();
+  const out: SelectableShaderOption[] = [];
+
+  for (const s of shaders) {
+    seen.add(s.uid);
+    const domain: ShaderDomain = s.domain ?? "surface";
+    const hidden = Boolean(s.hidden);
+    if (domain !== "surface" || hidden) continue;
+    const asset = assetByUid.get(s.uid);
+    const builtin = Boolean(asset?.builtin || s.path.startsWith("engine/"));
+    const rawCat = (s.category ?? "").trim();
+    const category = rawCat || (builtin ? "Built-in" : "");
+    const displayPath = asset?.packagePath ?? s.path;
+    const label = s.name ? `${s.name} (${displayPath})` : displayPath;
+    out.push({
+      uid: s.uid,
+      label,
+      category,
+      builtin,
+      domain,
+      hidden,
+      path: displayPath,
+    });
+  }
+
+  for (const asset of shaderAssets) {
+    if (seen.has(asset.uid)) continue;
+    if (
+      BUILTIN_NON_SURFACE_PATHS.has(asset.packagePath) ||
+      asset.packagePath.startsWith("/engine/shaders/system/") ||
+      asset.packagePath.startsWith("/engine/shaders/internal/")
+    ) {
+      continue;
+    }
+    out.push({
+      uid: asset.uid,
+      label: asset.builtin ? `${asset.packagePath} (内置)` : asset.packagePath,
+      category: asset.builtin ? "Built-in" : "",
+      builtin: asset.builtin,
+      domain: "surface",
+      hidden: false,
+      path: asset.packagePath,
+    });
+  }
+
+  return out;
+}
+
+/** Groups selectable Surface shaders into Built-in first, then project custom categories. */
+export function groupSurfaceShaders(options: SelectableShaderOption[]): GroupedShaderOptions[] {
+  const builtinOpts: SelectableShaderOption[] = [];
+  const customByCategory = new Map<string, SelectableShaderOption[]>();
+
+  for (const opt of options) {
+    if (opt.builtin) {
+      builtinOpts.push(opt);
+    } else {
+      const cat = opt.category && opt.category !== "Built-in" ? opt.category : "";
+      const groupLabel = cat ? `工程自定义 · ${cat}` : "工程自定义";
+      const list = customByCategory.get(groupLabel) ?? [];
+      list.push(opt);
+      customByCategory.set(groupLabel, list);
+    }
+  }
+
+  const groups: GroupedShaderOptions[] = [];
+  if (builtinOpts.length > 0) {
+    builtinOpts.sort((a, b) => a.label.localeCompare(b.label));
+    groups.push({ groupLabel: "内置 (Built-in)", options: builtinOpts });
+  }
+  const customKeys = Array.from(customByCategory.keys()).sort((a, b) => a.localeCompare(b));
+  for (const key of customKeys) {
+    const opts = customByCategory.get(key)!;
+    opts.sort((a, b) => a.label.localeCompare(b.label));
+    groups.push({ groupLabel: key, options: opts });
+  }
+  return groups;
 }

@@ -455,6 +455,151 @@ pub fn inspect_material_v2(
     })
 }
 
+/// Extracts an explicit `domain(...)` annotation from a WESL `@shader(...)` header if present.
+fn parse_wesl_shader_domain(src: &str) -> Option<falx_runtime::fileloader::shader_v2::ShaderDomain> {
+    use falx_runtime::fileloader::shader_v2::ShaderDomain;
+    let mut rest = src;
+    while let Some(idx) = rest.find("@shader") {
+        rest = &rest[idx + "@shader".len()..];
+        let trimmed = rest.trim_start();
+        let Some(after_open) = trimmed.strip_prefix('(') else {
+            continue;
+        };
+        let mut depth = 1usize;
+        let mut end = None;
+        for (i, ch) in after_open.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = end.map_or(after_open, |i| &after_open[..i]);
+        if let Some(d_idx) = body.find("domain") {
+            let after_dom = body[d_idx + "domain".len()..].trim_start();
+            if let Some(inner) = after_dom.strip_prefix('(')
+                && let Some(close) = inner.find(')')
+            {
+                let ident = inner[..close].trim().trim_matches('"').trim_matches('\'');
+                if let Some(dom) = ShaderDomain::parse_name(ident) {
+                    return Some(dom);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the `ShaderDomain` of `shader_uid` and rejects any non-`Surface` shader
+/// from being assigned to a 3D surface material.
+pub fn validate_material_shader_domain(
+    project: &DirectoryProject,
+    shader_uid: AssetUid,
+) -> Result<()> {
+    use falx_runtime::fileloader::shader_v2::ShaderDomain;
+
+    let builtin_non_surface = [
+        (
+            builtin_uids::shadow_shader(),
+            "/engine/shaders/shadow",
+            ShaderDomain::System,
+        ),
+        (
+            builtin_uids::skybox_shader(),
+            "/engine/shaders/skybox",
+            ShaderDomain::Skybox,
+        ),
+        (
+            builtin_uids::tone_map_shader(),
+            "/engine/shaders/tone-map",
+            ShaderDomain::PostProcess,
+        ),
+        (
+            builtin_uids::ui_shader(),
+            "/engine/shaders/ui",
+            ShaderDomain::Ui,
+        ),
+    ];
+    for (uid, path, domain) in builtin_non_surface {
+        if shader_uid == uid {
+            return Err(Error(format!(
+                "shader '{path}' has domain '{}' and cannot be assigned to a 3D surface material (requires domain 'surface')",
+                domain.as_str()
+            )));
+        }
+    }
+    if shader_uid == builtin_uids::lit_shader() || shader_uid == builtin_uids::unlit_shader() {
+        return Ok(());
+    }
+
+    let Some(rec) = project.registry.get(shader_uid) else {
+        return Ok(());
+    };
+    if rec.kind != ResourceKind::ShaderLibrary {
+        return Err(Error(format!(
+            "asset '{}' is {:?}, not a Surface Shader",
+            rec.package_path, rec.kind
+        )));
+    }
+
+    let mut domain = ShaderDomain::Surface;
+    if let Some(raw) = project.files.get(&rec.source_file)
+        && let Ok(text) = std::str::from_utf8(raw)
+    {
+        if rec.source_file.ends_with(".wesl") {
+            if let Some(parsed) = parse_wesl_shader_domain(text) {
+                domain = parsed;
+            }
+        } else if let Ok(val) = toml::from_str::<toml::Value>(text) {
+            if let Some(dom_str) = val.get("domain").and_then(toml::Value::as_str)
+                && let Some(parsed) = ShaderDomain::parse_name(dom_str)
+            {
+                domain = parsed;
+            } else if let Some(src_rel) = val.get("source").and_then(toml::Value::as_str) {
+                let normalized = src_rel.replace('\\', "/");
+                let resolved_wesl = if project.files.contains_key(&normalized) {
+                    Some(normalized)
+                } else if let Some((parent, _)) = rec.source_file.rsplit_once('/') {
+                    let candidate = format!("{parent}/{normalized}");
+                    project.files.contains_key(&candidate).then_some(candidate)
+                } else {
+                    None
+                };
+                if let Some(wesl_path) = resolved_wesl
+                    && let Some(wesl_bytes) = project.files.get(&wesl_path)
+                    && let Ok(wesl_text) = std::str::from_utf8(wesl_bytes)
+                    && let Some(parsed) = parse_wesl_shader_domain(wesl_text)
+                {
+                    domain = parsed;
+                }
+            } else if let Some(passes) = val.get("passes").and_then(toml::Value::as_table) {
+                let roles: Vec<&str> = passes
+                    .values()
+                    .filter_map(|p| p.get("role").and_then(toml::Value::as_str))
+                    .collect();
+                if !roles.is_empty() {
+                    domain = ShaderDomain::infer_from_roles(&roles);
+                }
+            }
+        }
+    }
+
+    if !domain.is_surface() {
+        return Err(Error(format!(
+            "shader '{}' has domain '{}' and cannot be assigned to a 3D surface material (requires domain 'surface')",
+            rec.package_path,
+            domain.as_str()
+        )));
+    }
+    Ok(())
+}
+
 /// Updates a native `.material.toml` (v2), validates inheritance & `lock_static_switches`,
 /// and returns its newly resolved `ResolvedMaterialV2` PLUS every transitive child material
 /// re-resolved for immediate in-place hot-swap.
@@ -472,11 +617,15 @@ pub fn update_material_asset_cascade(
         rec.kind == ResourceKind::Material && rec.meta_file.is_none() && !rec.is_builtin,
         "only native .material.toml assets can be edited directly",
     )?;
+    if let Some(shader_uid) = updated.shader {
+        validate_material_shader_domain(project, shader_uid)?;
+    }
     let bytes = updated.to_toml_bytes()?;
     let mut trial_files = project.files.clone();
     trial_files.insert(rec.source_file.clone(), bytes.clone());
     let graph = MaterialInheritanceGraph::from_files(&trial_files)?;
     let cooked = graph.resolve(uid, MaterialRenderState::default(), |_| false)?;
+    validate_material_shader_domain(project, cooked.shader_uid)?;
     let descendants = graph.reverse_dependents(uid);
     let mut cascade = Vec::with_capacity(descendants.len());
     for desc_uid in &descendants {
