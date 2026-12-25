@@ -15,8 +15,21 @@ pub enum AssetLoadState {
     Missing,
     Queued(LoadPriority),
     Loading,
+    Decoded,
     Loaded,
+    GpuReady,
+    Evicting,
     Failed(String),
+}
+
+impl AssetLoadState {
+    pub fn is_cpu_ready(&self) -> bool {
+        matches!(self, Self::Loaded | Self::GpuReady)
+    }
+
+    pub fn is_gpu_ready(&self) -> bool {
+        matches!(self, Self::GpuReady)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -24,7 +37,9 @@ pub struct StreamProgress {
     pub queued: usize,
     pub loading: usize,
     pub loaded: usize,
+    pub gpu_ready: usize,
     pub failed: usize,
+    pub required_failed: usize,
     pub generation: u64,
 }
 
@@ -34,7 +49,7 @@ impl StreamProgress {
     }
 
     pub fn is_settled(&self) -> bool {
-        self.pending() == 0
+        self.pending() == 0 && self.required_failed == 0
     }
 }
 
@@ -90,10 +105,13 @@ impl LoadPolicy for LoadAllAsyncPolicy {
 pub struct AsyncAssetStreamer<P: LoadPolicy = LoadAllAsyncPolicy> {
     generation: u64,
     next_seq: u64,
+    next_ticket: u64,
     policy: P,
     states: HashMap<AssetUid, AssetLoadState>,
     queue: Vec<(LoadPriority, u64, AssetUid)>,
     in_flight: HashSet<AssetUid>,
+    tickets: HashMap<AssetUid, u64>,
+    required: HashSet<AssetUid>,
 }
 
 impl Default for AsyncAssetStreamer<LoadAllAsyncPolicy> {
@@ -107,10 +125,13 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         let mut s = Self {
             generation: 1,
             next_seq: 0,
+            next_ticket: 0,
             policy,
             states: HashMap::new(),
             queue: Vec::new(),
             in_flight: HashSet::new(),
+            tickets: HashMap::new(),
+            required: HashSet::new(),
         };
         s.seed_builtins();
         s
@@ -124,11 +145,13 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
             builtin_uids::default_material(),
             builtin_uids::default_unlit_material(),
             builtin_uids::lit_shader(),
+            builtin_uids::unlit_shader(),
             builtin_uids::shadow_shader(),
             builtin_uids::skybox_shader(),
             builtin_uids::tone_map_shader(),
+            builtin_uids::ui_shader(),
         ] {
-            self.states.insert(uid, AssetLoadState::Loaded);
+            self.states.insert(uid, AssetLoadState::GpuReady);
         }
     }
 
@@ -142,6 +165,8 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         self.states.clear();
         self.queue.clear();
         self.in_flight.clear();
+        self.tickets.clear();
+        self.required.clear();
         self.seed_builtins();
         self.generation
     }
@@ -150,16 +175,71 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         self.states.get(&uid).unwrap_or(&AssetLoadState::Missing)
     }
 
+    pub fn active_ticket(&self, uid: AssetUid) -> Option<u64> {
+        self.tickets.get(&uid).copied()
+    }
+
+    pub fn mark_required(&mut self, uid: AssetUid) {
+        if !uid.is_nil() {
+            self.required.insert(uid);
+        }
+    }
+
+    pub fn is_required(&self, uid: AssetUid) -> bool {
+        self.required.contains(&uid)
+    }
+
+    pub fn mark_decoded(&mut self, uid: AssetUid) {
+        if self.in_flight.contains(&uid) {
+            self.states.insert(uid, AssetLoadState::Decoded);
+        }
+    }
+
     pub fn mark_loaded(&mut self, uid: AssetUid) {
         self.in_flight.remove(&uid);
+        self.tickets.remove(&uid);
         self.queue.retain(|(_, _, u)| *u != uid);
         self.states.insert(uid, AssetLoadState::Loaded);
+    }
+
+    pub fn mark_gpu_ready(&mut self, uid: AssetUid) {
+        self.in_flight.remove(&uid);
+        self.tickets.remove(&uid);
+        self.queue.retain(|(_, _, u)| *u != uid);
+        self.states.insert(uid, AssetLoadState::GpuReady);
+    }
+
+    pub fn mark_evicting(&mut self, uid: AssetUid) {
+        if builtin_uids::is_builtin(uid) {
+            return;
+        }
+        self.in_flight.remove(&uid);
+        self.tickets.remove(&uid);
+        self.queue.retain(|(_, _, u)| *u != uid);
+        self.states.insert(uid, AssetLoadState::Evicting);
+    }
+
+    pub fn mark_evicted(&mut self, uid: AssetUid) {
+        if builtin_uids::is_builtin(uid) {
+            return;
+        }
+        self.in_flight.remove(&uid);
+        self.tickets.remove(&uid);
+        self.queue.retain(|(_, _, u)| *u != uid);
+        self.required.remove(&uid);
+        self.states.remove(&uid);
     }
 
     pub fn enqueue(&mut self, uid: AssetUid, hint: Option<ResourceKind>) -> bool {
         if matches!(
             self.states.get(&uid),
-            Some(AssetLoadState::Queued(_) | AssetLoadState::Loading | AssetLoadState::Loaded)
+            Some(
+                AssetLoadState::Queued(_)
+                    | AssetLoadState::Loading
+                    | AssetLoadState::Decoded
+                    | AssetLoadState::Loaded
+                    | AssetLoadState::GpuReady
+            )
         ) {
             return false;
         }
@@ -173,10 +253,33 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         true
     }
 
+    pub fn enqueue_required(&mut self, uid: AssetUid, hint: Option<ResourceKind>) -> bool {
+        self.mark_required(uid);
+        self.enqueue(uid, hint)
+    }
+
+    /// Cancels a queued or in-flight asset request and returns the invalidated in-flight ticket
+    /// (if any) so platform transports can abort the underlying I/O or drop late arrivals.
+    pub fn cancel(&mut self, uid: AssetUid) -> Option<u64> {
+        let ticket = self.tickets.remove(&uid);
+        self.in_flight.remove(&uid);
+        self.queue.retain(|(_, _, u)| *u != uid);
+        self.required.remove(&uid);
+        if matches!(
+            self.states.get(&uid),
+            Some(AssetLoadState::Queued(_) | AssetLoadState::Loading | AssetLoadState::Decoded)
+        ) {
+            self.states.remove(&uid);
+        }
+        ticket
+    }
+
     /// Cancel a queued item without making a lazily inspected preview resident.
     pub fn forget(&mut self, uid: AssetUid) {
         self.in_flight.remove(&uid);
+        self.tickets.remove(&uid);
         self.queue.retain(|(_, _, u)| *u != uid);
+        self.required.remove(&uid);
         self.states.remove(&uid);
     }
 
@@ -266,8 +369,8 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         added
     }
 
-    /// Pops up to available concurrency slots in priority order and marks them `Loading`.
-    pub fn next_batch(&mut self) -> Vec<(u64, AssetUid)> {
+    /// Pops up to available concurrency slots in priority order, assigning monotonic request tickets.
+    pub fn next_batch_with_tickets(&mut self) -> Vec<(u64, u64, AssetUid)> {
         let limit = self.policy.max_in_flight();
         let slots = limit.saturating_sub(self.in_flight.len());
         if slots == 0 || self.queue.is_empty() {
@@ -282,11 +385,40 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
                 break;
             };
             if self.in_flight.insert(uid) {
+                self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+                let ticket = self.next_ticket;
+                self.tickets.insert(uid, ticket);
                 self.states.insert(uid, AssetLoadState::Loading);
-                batch.push((self.generation, uid));
+                batch.push((self.generation, ticket, uid));
             }
         }
         batch
+    }
+
+    /// Pops up to available concurrency slots in priority order and marks them `Loading`.
+    pub fn next_batch(&mut self) -> Vec<(u64, AssetUid)> {
+        self.next_batch_with_tickets()
+            .into_iter()
+            .map(|(generation, _, uid)| (generation, uid))
+            .collect()
+    }
+
+    /// Completes an in-flight load identified by `(generation, ticket)`, discarding stale or cancelled arrivals.
+    pub fn complete_ticket(
+        &mut self,
+        generation: u64,
+        ticket: u64,
+        uid: AssetUid,
+        asset: &CookedAsset,
+    ) -> bool {
+        if generation != self.generation || self.tickets.get(&uid).copied() != Some(ticket) {
+            return false;
+        }
+        self.tickets.remove(&uid);
+        self.in_flight.remove(&uid);
+        self.states.insert(uid, AssetLoadState::Loaded);
+        self.enqueue_dependencies(asset);
+        true
     }
 
     /// Completes an in-flight load, ignoring stale generations, and discovers transitive dependencies.
@@ -294,9 +426,32 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         if generation != self.generation {
             return false;
         }
-        self.in_flight.remove(&uid);
+        if !self.in_flight.remove(&uid)
+            && !matches!(self.states.get(&uid), Some(AssetLoadState::Decoded))
+            && self.states.get(&uid).is_none()
+        {
+            return false;
+        }
+        self.tickets.remove(&uid);
         self.states.insert(uid, AssetLoadState::Loaded);
         self.enqueue_dependencies(asset);
+        true
+    }
+
+    /// Marks an in-flight ticketed load as failed, discarding stale or cancelled tickets.
+    pub fn fail_ticket(
+        &mut self,
+        generation: u64,
+        ticket: u64,
+        uid: AssetUid,
+        error: String,
+    ) -> bool {
+        if generation != self.generation || self.tickets.get(&uid).copied() != Some(ticket) {
+            return false;
+        }
+        self.tickets.remove(&uid);
+        self.in_flight.remove(&uid);
+        self.states.insert(uid, AssetLoadState::Failed(error));
         true
     }
 
@@ -305,6 +460,7 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         if generation != self.generation {
             return false;
         }
+        self.tickets.remove(&uid);
         self.in_flight.remove(&uid);
         self.states.insert(uid, AssetLoadState::Failed(error));
         true
@@ -316,30 +472,28 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
             ..Default::default()
         };
         for (&uid, state) in &self.states {
-            if is_builtin_uid(uid) {
+            if builtin_uids::is_builtin(uid) {
                 continue;
             }
             match state {
                 AssetLoadState::Queued(_) => p.queued += 1,
-                AssetLoadState::Loading => p.loading += 1,
+                AssetLoadState::Loading | AssetLoadState::Decoded => p.loading += 1,
                 AssetLoadState::Loaded => p.loaded += 1,
-                AssetLoadState::Failed(_) => p.failed += 1,
-                AssetLoadState::Missing => {}
+                AssetLoadState::GpuReady => {
+                    p.loaded += 1;
+                    p.gpu_ready += 1;
+                }
+                AssetLoadState::Failed(_) => {
+                    p.failed += 1;
+                    if self.required.contains(&uid) {
+                        p.required_failed += 1;
+                    }
+                }
+                AssetLoadState::Missing | AssetLoadState::Evicting => {}
             }
         }
         p
     }
-}
-
-fn is_builtin_uid(uid: AssetUid) -> bool {
-    uid == builtin_uids::cube_mesh()
-        || uid == builtin_uids::plane_mesh()
-        || uid == builtin_uids::sphere_mesh()
-        || uid == builtin_uids::default_material()
-        || uid == builtin_uids::lit_shader()
-        || uid == builtin_uids::shadow_shader()
-        || uid == builtin_uids::skybox_shader()
-        || uid == builtin_uids::tone_map_shader()
 }
 
 #[cfg(test)]
@@ -427,5 +581,53 @@ mod tests {
         assert_eq!(gen2, 2);
         assert!(!streamer.complete(1, tex_uid, &mat));
         assert!(streamer.progress().is_settled());
+    }
+
+    #[test]
+    fn multistage_cancellation_discards_stale_ticket_and_required_failure_blocks_settled() {
+        let mut streamer = AsyncAssetStreamer::new(LoadAllAsyncPolicy { max_in_flight: 2 });
+        let a = AssetUid::deterministic("test.cancel", "a");
+        let b = AssetUid::deterministic("test.cancel", "b");
+
+        assert!(streamer.enqueue_required(a, Some(ResourceKind::Scene)));
+        assert!(streamer.enqueue(b, Some(ResourceKind::Texture)));
+        let batch = streamer.next_batch_with_tickets();
+        assert_eq!(batch.len(), 2);
+        let (gen_a, ticket_a, uid_a) = batch[0];
+        let (gen_b, ticket_b, uid_b) = batch[1];
+        assert_eq!(uid_a, a);
+        assert_eq!(uid_b, b);
+
+        // Cancel b while in-flight; late completion with cancelled ticket must be ignored.
+        assert_eq!(streamer.cancel(b), Some(ticket_b));
+        assert_eq!(streamer.state(b), &AssetLoadState::Missing);
+        let dummy = CookedAsset::Material(ResolvedMaterialV2::default_standard_lit());
+        assert!(!streamer.complete_ticket(gen_b, ticket_b, b, &dummy));
+        assert_eq!(streamer.state(b), &AssetLoadState::Missing);
+
+        // Multi-stage progression on re-enqueued b: Loading -> Decoded -> Loaded -> GpuReady -> Evicting -> Missing.
+        assert!(streamer.enqueue(b, Some(ResourceKind::Texture)));
+        let batch2 = streamer.next_batch_with_tickets();
+        let (gen_b2, ticket_b2, _) = batch2[0];
+        assert_ne!(ticket_b2, ticket_b);
+        streamer.mark_decoded(b);
+        assert_eq!(streamer.state(b), &AssetLoadState::Decoded);
+        assert!(streamer.complete_ticket(gen_b2, ticket_b2, b, &dummy));
+        assert!(streamer.state(b).is_cpu_ready());
+        assert!(!streamer.state(b).is_gpu_ready());
+        streamer.mark_gpu_ready(b);
+        assert!(streamer.state(b).is_gpu_ready());
+        assert_eq!(streamer.progress().gpu_ready, 1);
+        streamer.mark_evicting(b);
+        assert_eq!(streamer.state(b), &AssetLoadState::Evicting);
+        streamer.mark_evicted(b);
+        assert_eq!(streamer.state(b), &AssetLoadState::Missing);
+
+        // Required failure must NEVER report settled even with 0 pending work.
+        assert!(streamer.fail_ticket(gen_a, ticket_a, a, "missing scene".into()));
+        let p = streamer.progress();
+        assert_eq!(p.pending(), 0);
+        assert_eq!(p.required_failed, 1);
+        assert!(!p.is_settled());
     }
 }

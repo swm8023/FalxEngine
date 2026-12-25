@@ -137,10 +137,17 @@ export function fileImports(memory, mounts) {
       return id;
     },
     fs_status(id) { return jobs.get(id)?.status ?? -2; },
+    fs_copy_chunk(id, offset, pointer, capacity) {
+      const bytes = jobs.get(id)?.bytes || encoder.encode("文件请求已取消");
+      const start = Math.max(0, Math.min(offset >>> 0, bytes.length));
+      const size = Math.min(bytes.length - start, capacity >>> 0);
+      if (size > 0) new Uint8Array(memory().buffer, pointer, size).set(bytes.subarray(start, start + size));
+      return size;
+    },
     fs_copy(id, pointer, capacity) {
       const bytes = jobs.get(id)?.bytes || encoder.encode("文件请求已取消");
-      const size = Math.min(bytes.length, capacity);
-      new Uint8Array(memory().buffer, pointer, size).set(bytes.subarray(0, size));
+      const size = Math.min(bytes.length, capacity >>> 0);
+      if (size > 0) new Uint8Array(memory().buffer, pointer, size).set(bytes.subarray(0, size));
       return size;
     },
     fs_close(id) { jobs.get(id)?.controller.abort(); jobs.delete(id); },
@@ -152,4 +159,5 @@ export function installFileImports(next) { imports = next; }
 export function fs_start(...args) { return imports.fs_start(...args); }
 export function fs_status(...args) { return imports.fs_status(...args); }
 export function fs_copy(...args) { return imports.fs_copy(...args); }
+export function fs_copy_chunk(...args) { return imports.fs_copy_chunk(...args); }
 export function fs_close(...args) { return imports.fs_close(...args); }

@@ -62,10 +62,10 @@
 
 **Acceptance:** `AsyncAssetStreamer` enforces `Unloaded -> Queued -> Fetching -> Decoded -> CpuReady -> GpuReady -> Evicting / Failed`, drops stale cancelled tickets, never reports `is_settled() == true` when any `Required` asset failed; `native_stream.rs` accepts dynamic enqueue/cancel commands; browser `file-system.js` and `platform.rs` stream responses over `16 MiB` (up to `128 MiB`) via `4 MiB` chunked `fs_copy` with `AbortController` cancellation.
 
-- [ ] **Step 1:** Write failing unit tests in `engine/runtime/fileloader/streamer.rs` covering multi-stage transitions (`Queued -> Fetching -> Decoded -> CpuReady -> GpuReady`), ticket cancellation discarding late arrivals, `Required` failure preventing `is_settled()`, and chunk-slice copy verification in a Node script against `engine/launchers/web/host/file-system.js` for a `20 MiB` payload. Run tests to confirm RED failure.
-- [ ] **Step 2:** Upgrade `AssetLoadState`, `RequestTicket`, `StreamProgress`, `cancel`, `mark_gpu_ready`, `mark_evicted`, and `Required` failure semantics in `streamer.rs`; extend `native_stream.rs` command channel for `Enqueue` / `Cancel` / `LoadScene`; update `fs_copy` in `file-system.js` and `platform.rs` to chunked offset copy removing the `16 MiB` limit and wire `GpuReady`/cancel hooks in `browser.rs`.
-- [ ] **Step 3:** Run `cargo test --offline --locked -p falx-runtime --lib` and Node verification for `file-system.js` `20 MiB` chunked copy + abort cancellation; confirm all pass GREEN.
-- [ ] **Step 4:** Git checkpoint via `git-workflow` for Task 3 files; record commit hash and subject.
+- [x] **Step 1:** Write failing unit tests in `engine/runtime/fileloader/streamer.rs` covering multi-stage transitions (`Queued -> Fetching -> Decoded -> CpuReady -> GpuReady`), ticket cancellation discarding late arrivals, `Required` failure preventing `is_settled()`, and chunk-slice copy verification in a Node script against `engine/launchers/web/host/file-system.js` for a `20 MiB` payload. Run tests to confirm RED failure.
+- [x] **Step 2:** Upgrade `AssetLoadState`, `RequestTicket`, `StreamProgress`, `cancel`, `mark_gpu_ready`, `mark_evicted`, and `Required` failure semantics in `streamer.rs`; extend `native_stream.rs` command channel for `Enqueue` / `Cancel` / `LoadScene`; update `fs_copy` in `file-system.js` and `platform.rs` to chunked offset copy removing the `16 MiB` limit and wire `GpuReady`/cancel hooks in `browser.rs`.
+- [x] **Step 3:** Run `cargo test --offline --locked -p falx-runtime --lib` and Node verification for `file-system.js` `20 MiB` chunked copy + abort cancellation; confirm all pass GREEN.
+- [x] **Step 4:** Git checkpoint via `git-workflow` for Task 3 files; record commit hash and subject.
 
 ---
 
