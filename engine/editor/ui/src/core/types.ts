@@ -444,6 +444,12 @@ export interface UiTextureSchema {
   visible_if?: string | null;
 }
 
+export interface UiKeywordOption {
+  value: VariantValue;
+  name: string;
+  label: string;
+}
+
 export interface UiKeywordSchema {
   name: string;
   display_name: string;
@@ -453,6 +459,10 @@ export interface UiKeywordSchema {
   locked_for_children: boolean;
   default_value: VariantValue;
   allowed_values: VariantValue[];
+  options?: UiKeywordOption[];
+  hidden?: boolean;
+  visible_if?: string | null;
+  surface_option?: boolean;
 }
 
 export type ShaderDomain = "surface" | "system" | "post_process" | "ui" | "skybox" | "compute";

@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyRenderStateOverride,
   applyTextureBinding,
   buildInspectorGroups,
+  buildSurfaceOptionKeywords,
   detectGhostTextures,
   detectSrgbMismatches,
   effectiveParamValue,
+  evalVisibleIf,
   filterSurfaceShaders,
   groupSurfaceShaders,
   isFieldOverridden,
@@ -429,4 +432,240 @@ test("filterSurfaceShaders excludes non-surface & hidden shaders and groups buil
     groups[2].options.map((o) => o.uid),
     ["uid-foliage"]
   );
+});
+
+test("evalVisibleIf resolves enum keyword option names and render_state fields", () => {
+  const keywordsMeta = [
+    {
+      name: "SHADING_MODEL",
+      display_name: "着色模型",
+      group: "表面选项",
+      order: 0,
+      tooltip: "",
+      locked_for_children: false,
+      default_value: 1,
+      allowed_values: [1, 2, 3],
+      options: [
+        { value: 1, name: "DefaultLit", label: "标准 PBR" },
+        { value: 2, name: "ClearCoat", label: "清漆" },
+        { value: 3, name: "Cloth", label: "布料" },
+      ],
+      hidden: false,
+      visible_if: null,
+      surface_option: true,
+    },
+    {
+      name: "AO_SOURCE",
+      display_name: "AO 来源",
+      group: "贴图",
+      order: 15,
+      tooltip: "",
+      locked_for_children: false,
+      default_value: 0,
+      allowed_values: [0, 1, 2],
+      options: [
+        { value: 0, name: "None", label: "无 AO" },
+        { value: 1, name: "PackedORM", label: "打包 ORM" },
+        { value: 2, name: "SeparateMap", label: "独立 AO 贴图" },
+      ],
+      hidden: false,
+      visible_if: null,
+      surface_option: false,
+    },
+  ];
+  const rsMask = { ...sampleShader.default_render_state, blend: "mask", cull: "none" };
+  assert.equal(evalVisibleIf("SHADING_MODEL == ClearCoat", { SHADING_MODEL: 2 }, rsMask, keywordsMeta), true);
+  assert.equal(evalVisibleIf("SHADING_MODEL == ClearCoat", { SHADING_MODEL: 1 }, rsMask, keywordsMeta), false);
+  assert.equal(evalVisibleIf("AO_SOURCE == SeparateMap", { AO_SOURCE: 2 }, rsMask, keywordsMeta), true);
+  assert.equal(evalVisibleIf("AO_SOURCE != None", { AO_SOURCE: 1 }, rsMask, keywordsMeta), true);
+  assert.equal(evalVisibleIf("AO_SOURCE != None", { AO_SOURCE: 0 }, rsMask, keywordsMeta), false);
+  assert.equal(evalVisibleIf("blend == mask", {}, rsMask, keywordsMeta), true);
+  assert.equal(evalVisibleIf("blend == mask", {}, sampleShader.default_render_state, keywordsMeta), false);
+  assert.equal(evalVisibleIf("cull == none", {}, rsMask, keywordsMeta), true);
+  assert.equal(evalVisibleIf("DOUBLE_SIDED", {}, rsMask, keywordsMeta), true);
+});
+
+test("surface_option keywords partition out of dynamic groups and hidden/visible_if keywords are filtered", () => {
+  const enumShader = {
+    ...sampleShader,
+    layout: {
+      ...sampleShader.layout,
+      params: [
+        sampleShader.layout.params[0],
+        { name: "coat_weight", ty: "f32", offset: 16, size: 4, default_value: { type: "f32", value: 0.0 } },
+      ],
+      textures: [
+        sampleShader.layout.textures[0],
+        { name: "occlusion_map", binding: 2, dim: "d2", srgb: false, fallback: "white", sampler: "linear_repeat" },
+      ],
+    },
+    variants: [],
+    ui_schema: {
+      ...sampleShader.ui_schema,
+      groups: [
+        { name: "基础表面", order: 10 },
+        { name: "贴图", order: 20 },
+        { name: "清漆", order: 30 },
+      ],
+      params: [
+        sampleShader.ui_schema.params[0],
+        {
+          name: "coat_weight",
+          display_name: "清漆强度",
+          group: "清漆",
+          order: 10,
+          tooltip: "",
+          hidden: false,
+          visible_if: "SHADING_MODEL == ClearCoat",
+          widget: { slider: { min: 0, max: 1 } },
+        },
+      ],
+      textures: [
+        sampleShader.ui_schema.textures[0],
+        {
+          name: "occlusion_map",
+          display_name: "AO 贴图",
+          group: "贴图",
+          order: 20,
+          tooltip: "",
+          channel_hints: ["R=AO", null, null, null],
+          bind_keyword: null,
+          hidden: false,
+          visible_if: "AO_SOURCE == SeparateMap",
+        },
+      ],
+      keywords: [
+        {
+          name: "SHADING_MODEL",
+          display_name: "着色模型",
+          group: "表面选项",
+          order: 0,
+          tooltip: "",
+          locked_for_children: false,
+          default_value: 1,
+          allowed_values: [1, 2],
+          options: [
+            { value: 1, name: "DefaultLit", label: "标准 PBR" },
+            { value: 2, name: "ClearCoat", label: "清漆" },
+          ],
+          hidden: false,
+          visible_if: null,
+          surface_option: true,
+        },
+        {
+          name: "USE_TRANSMISSION",
+          display_name: "折射透射",
+          group: "表面选项",
+          order: 10,
+          tooltip: "",
+          locked_for_children: false,
+          default_value: false,
+          allowed_values: [false, true],
+          options: [],
+          hidden: false,
+          visible_if: null,
+          surface_option: true,
+        },
+        {
+          name: "AO_SOURCE",
+          display_name: "AO 来源",
+          group: "贴图",
+          order: 15,
+          tooltip: "",
+          locked_for_children: false,
+          default_value: 0,
+          allowed_values: [0, 1, 2],
+          options: [
+            { value: 0, name: "None", label: "无 AO" },
+            { value: 1, name: "PackedORM", label: "打包 ORM" },
+            { value: 2, name: "SeparateMap", label: "独立 AO 贴图" },
+          ],
+          hidden: false,
+          visible_if: null,
+          surface_option: false,
+        },
+        {
+          name: "DOUBLE_SIDED",
+          display_name: "双面法线翻转",
+          group: "功能开关",
+          order: 90,
+          tooltip: "",
+          locked_for_children: false,
+          default_value: false,
+          allowed_values: [false, true],
+          options: [],
+          hidden: true,
+          visible_if: null,
+          surface_option: false,
+        },
+        {
+          name: "CONDITIONAL_KW",
+          display_name: "仅清漆开关",
+          group: "清漆",
+          order: 5,
+          tooltip: "",
+          locked_for_children: false,
+          default_value: false,
+          allowed_values: [false, true],
+          options: [],
+          hidden: false,
+          visible_if: "SHADING_MODEL == ClearCoat",
+          surface_option: false,
+        },
+      ],
+    },
+  };
+
+  const rs = enumShader.default_render_state;
+  const surfaceOpts = buildSurfaceOptionKeywords(enumShader, { SHADING_MODEL: 1, AO_SOURCE: 0 }, rs, false, false);
+  assert.deepEqual(
+    surfaceOpts.map((k) => k.schema.name),
+    ["SHADING_MODEL", "USE_TRANSMISSION"]
+  );
+
+  const defaultGroups = buildInspectorGroups(enumShader, { SHADING_MODEL: 1, AO_SOURCE: 0 }, rs, false, false);
+  // No "表面选项", no "功能开关", no "清漆" when SHADING_MODEL == DefaultLit
+  assert.deepEqual(
+    defaultGroups.map((g) => g.name),
+    ["基础表面", "贴图"]
+  );
+  const texGroup = defaultGroups.find((g) => g.name === "贴图");
+  assert.deepEqual(
+    texGroup.items.map((i) => i.schema.name),
+    ["albedo_map", "AO_SOURCE"]
+  );
+
+  // Switching to ClearCoat + SeparateMap reveals 清漆 group (with CONDITIONAL_KW + coat_weight) and occlusion_map
+  const coatGroups = buildInspectorGroups(enumShader, { SHADING_MODEL: 2, AO_SOURCE: 2 }, rs, false, false);
+  assert.deepEqual(
+    coatGroups.map((g) => g.name),
+    ["基础表面", "贴图", "清漆"]
+  );
+  assert.deepEqual(
+    coatGroups.find((g) => g.name === "贴图").items.map((i) => i.schema.name),
+    ["albedo_map", "AO_SOURCE", "occlusion_map"]
+  );
+  assert.deepEqual(
+    coatGroups.find((g) => g.name === "清漆").items.map((i) => i.schema.name),
+    ["CONDITIONAL_KW", "coat_weight"]
+  );
+
+  // With showInactive = true, hidden DOUBLE_SIDED becomes visible
+  const allGroups = buildInspectorGroups(enumShader, { SHADING_MODEL: 1, AO_SOURCE: 0 }, rs, false, true);
+  assert.ok(allGroups.some((g) => g.items.some((i) => i.kind === "keyword" && i.schema.name === "DOUBLE_SIDED")));
+});
+
+test("applyRenderStateOverride syncs blend==mask to USE_ALPHA_MASK and cull==none to DOUBLE_SIDED", () => {
+  const base = { schema_version: 2, uid: "m1", render_state: {}, keywords: {} };
+  const mask = applyRenderStateOverride(base, "blend", "mask");
+  assert.equal(mask.render_state.blend, "mask");
+  assert.equal(mask.keywords.USE_ALPHA_MASK, true);
+
+  const dbl = applyRenderStateOverride(mask, "cull", "none");
+  assert.equal(dbl.render_state.cull, "none");
+  assert.equal(dbl.keywords.DOUBLE_SIDED, true);
+
+  const back = applyRenderStateOverride(dbl, "cull", "back");
+  assert.equal(back.render_state.cull, "back");
+  assert.equal(back.keywords.DOUBLE_SIDED, false);
 });
