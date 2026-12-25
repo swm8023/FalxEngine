@@ -951,10 +951,203 @@ fn custom_deferred_shader_shares_gbuffer_and_non_deferred_routes_to_extras() {
     assert_eq!(gb_draws, 2, "GBuffer must draw both built-in lit and custom [passes.deferred] shader");
     assert_eq!(gb_g0_binds, 1, "built-in lit and custom deferred shader must share 1 Canonical @group(0) bind");
 
-    let extras_cmds = find_pass_commands(&cmds, "ForwardOpaqueExtras");
-    let extras_draws = extras_cmds
+    // TiledLighting and ForwardOpaqueExtras share SceneColor + dual read-only Depth24PlusStencil8,
+    // so RenderGraph merges them into a single on-chip RenderPass (`TiledLighting+1passes`).
+    let lighting_pass = snap
+        .passes
+        .iter()
+        .find(|p| p.name == "TiledLighting")
+        .unwrap();
+    let extras_pass = snap
+        .passes
+        .iter()
+        .find(|p| p.name == "ForwardOpaqueExtras")
+        .unwrap();
+    assert_eq!(
+        lighting_pass.rp_group_id, extras_pass.rp_group_id,
+        "TiledLighting and ForwardOpaqueExtras should merge into one physical RenderPass"
+    );
+    let merged_cmds = find_pass_commands(&cmds, "TiledLighting");
+    let extras_draws = merged_cmds
         .iter()
         .filter(|c| matches!(c, gpu::RenderCommand::DrawIndexed(_, _, _)))
         .count();
-    assert_eq!(extras_draws, 1, "non-deferred custom shader must route to ForwardOpaqueExtras");
+    assert_eq!(
+        extras_draws, 1,
+        "non-deferred custom shader must route to ForwardOpaqueExtras inside the merged lighting pass"
+    );
+}
+
+#[test]
+fn stencil_deferred_dispatches_only_active_shading_models_in_single_render_pass() {
+    let mut lib = deferred_library();
+    let mk_b = |group: u32, binding: u32, name: &str, kind: BindingKind| Binding {
+        group,
+        binding,
+        name: name.into(),
+        kind,
+        stages: vec![Stage::Vertex, Stage::Fragment],
+        minimum_size: None,
+        fields: Vec::new(),
+    };
+    let ro_storage = BindingKind::Storage { read_only: true };
+
+    // Upgrade DeferredLighting in this test library to 8 specialized variants (0..=7),
+    // with variant 1 (DefaultLit) stripping `gb_d`.
+    let dl = lib
+        .shaders
+        .iter_mut()
+        .find(|s| s.name == "DeferredLighting")
+        .unwrap();
+    let template = dl.variants[0].clone();
+    dl.variants.clear();
+    dl.inferred_pass_keywords
+        .insert("tiled_lighting".into(), vec!["DEFERRED_SHADING_MODEL".into()]);
+    for sm in 0..=7i32 {
+        let mut v = template.clone();
+        v.values = BTreeMap::from([("DEFERRED_SHADING_MODEL".into(), VariantValue::Int(sm))]);
+        v.variant_key_hash = compute_variant_key_hash(
+            "tiled_lighting",
+            &v.values,
+            Some(&["DEFERRED_SHADING_MODEL".into()]),
+        );
+        if sm == 1 {
+            v.bindings.retain(|b| b.name != "gb_d");
+        }
+        dl.variants.push(v);
+    }
+
+    // Add a custom Subsurface deferred shader (ShadingModelId::Subsurface = 7) alongside default lit (1).
+    let sss_uid = AssetUid::deterministic("falx.shader", "/assets/shaders/custom_sss");
+    let mut sss_entry = lib
+        .shaders
+        .iter()
+        .find(|s| s.uid == builtin_uids::lit_shader())
+        .unwrap()
+        .clone();
+    sss_entry.uid = sss_uid;
+    sss_entry.name = "CustomSSS".into();
+    sss_entry.shading_model = ShadingModelId::Subsurface;
+    for v in &mut sss_entry.variants {
+        v.capabilities.shading_model = ShadingModelId::Subsurface;
+        v.capabilities.recompute_fallback_gates(false);
+    }
+    lib.shaders.push(sss_entry);
+
+    let mut pass = make_test_pass(1, 29, false, false);
+    let mut sss_mat = ResolvedMaterialV2::default_standard_lit();
+    sss_mat.shader_uid = sss_uid;
+    let sss_h = pass.assets.upsert_material(
+        AssetUid::deterministic("falx.test", "/mat/custom_sss"),
+        Arc::new(sss_mat),
+    );
+    mutate_objects(&mut pass, |objs| {
+        let mut o_sss = objs[0].clone();
+        o_sss.object_key = 99;
+        o_sss.materials = vec![Some(sss_h)];
+        objs.push(o_sss);
+    });
+
+    let mut device = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    renderer.set_rg_capture_mode(RgCaptureMode::Live);
+    let frame = Frame {
+        number: 1,
+        pbr_passes: vec![pass],
+        ui_passes: Vec::new(),
+    };
+    assert!(renderer.draw(&mut device, PbrShaders::web(&lib), &frame).unwrap());
+    device.validate_last_submission_bind_groups().unwrap();
+
+    let cmds = device.last_submission_commands();
+    // 1. BasePass stamps StencilRef 1 (DefaultLit) and 7 (Subsurface) with depth read-only + stencil write.
+    let gb_pass = cmds
+        .iter()
+        .find_map(|c| match c {
+            gpu::Command::Render {
+                label,
+                depth,
+                commands,
+                ..
+            } if label == "GBuffer" => Some((depth.as_ref(), commands)),
+            _ => None,
+        })
+        .expect("missing GBuffer RenderPass");
+    let gb_depth = gb_pass.0.expect("GBuffer depth attachment");
+    assert_eq!(gb_depth.ops, None, "GBuffer depth must be read-only");
+    assert_eq!(
+        gb_depth.stencil_ops,
+        Some((gpu::LoadOp::Load, gpu::StoreOp::Store)),
+        "GBuffer must write stencil"
+    );
+    let mut gb_refs: Vec<u32> = gb_pass
+        .1
+        .iter()
+        .filter_map(|c| match c {
+            gpu::RenderCommand::StencilRef(r) => Some(*r),
+            _ => None,
+        })
+        .collect();
+    gb_refs.sort_unstable();
+    gb_refs.dedup();
+    assert_eq!(gb_refs, vec![1, 7], "BasePass must stamp active models 1 and 7");
+
+    // 2. TiledLighting executes in ONE physical RenderPass, dual read-only DepthStencil,
+    //    and dispatches ONLY active models 1 and 7 (skipping inactive 2, 3, 4, 5, 6!).
+    let lighting_passes: Vec<_> = cmds
+        .iter()
+        .filter_map(|c| match c {
+            gpu::Command::Render {
+                label,
+                depth,
+                commands,
+                ..
+            } if label.starts_with("TiledLighting") => Some((depth.as_ref(), commands)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lighting_passes.len(),
+        1,
+        "Deferred Lighting must execute inside ONE single RenderPass"
+    );
+    let light_depth = lighting_passes[0]
+        .0
+        .expect("TiledLighting must bind read-only DepthStencil attachment");
+    assert_eq!(light_depth.ops, None);
+    assert_eq!(light_depth.stencil_ops, None);
+    let light_refs: Vec<u32> = lighting_passes[0]
+        .1
+        .iter()
+        .filter_map(|c| match c {
+            gpu::RenderCommand::StencilRef(r) => Some(*r),
+            _ => None,
+        })
+        .collect();
+    // Note: Skybox (also fullscreen Draw(0..3, 0..1) with read-only depth & no stencil ref) merges
+    // into the same on-chip RenderPass; count draws immediately paired with a StencilRef!
+    let mut stencil_paired_draws = Vec::new();
+    let mut pending_ref: Option<u32> = None;
+    for cmd in lighting_passes[0].1 {
+        match cmd {
+            gpu::RenderCommand::StencilRef(r) => pending_ref = Some(*r),
+            gpu::RenderCommand::Draw(v, i) if *v == (0..3) && *i == (0..1) => {
+                if let Some(r) = pending_ref.take() {
+                    stencil_paired_draws.push(r);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        light_refs,
+        vec![1, 7],
+        "TiledLighting must test ONLY active models [1, 7] and skip inactive models 2..=6"
+    );
+    assert_eq!(
+        stencil_paired_draws,
+        vec![1, 7],
+        "must emit exactly 2 specialized fullscreen lighting draws paired with active models [1, 7]"
+    );
+    let _ = (mk_b, ro_storage);
 }

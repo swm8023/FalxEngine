@@ -41,6 +41,8 @@ pub struct DrawItem {
     pub material_group_idx: Option<u16>,
     pub object_group_idx: u16,
     pub binding_mode: DrawBindingMode,
+    /// Optional 3-bit Stencil reference value stamped by Deferred BasePass (`ShadingModelID` `0..=7`).
+    pub stencil_ref: Option<u8>,
     pub geometry: DrawGeometry,
 }
 
@@ -77,6 +79,8 @@ pub struct CompiledRendererList {
     /// Shared per-frame Vertex Buffer Slot 1 (`DrawInstanceBuffer`) when any draw uses
     /// `DrawBindingMode::Storage`. Bound strictly once per render pass/list.
     pub draw_instances: Option<(gfx::Buffer, u64)>,
+    /// Bitmask of active Deferred ShadingModel IDs (`1u8 << id` for `id in 1..=7`) stamped by this list.
+    pub active_shading_models: u8,
     pub payload: DrawPayload,
 }
 
@@ -139,6 +143,9 @@ impl IndexedDrawSubmitter {
                 })?;
 
             pass.set_pipeline(pipeline);
+            if let Some(stencil_ref) = item.stencil_ref {
+                pass.set_stencil_reference(u32::from(stencil_ref));
+            }
             if let Some(mat_idx) = item.material_group_idx {
                 let material_group = list.material_groups.get(mat_idx as usize).ok_or_else(|| {
                     crate::foundation::Error("DrawItem material group index out of range".into())

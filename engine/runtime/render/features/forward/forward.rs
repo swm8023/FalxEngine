@@ -267,7 +267,7 @@ fn schedule_forward_list_pass<'g, 'e>(
         pass.use_color_target(2, gb_b, AttachmentAccess::WriteOverwrite);
         pass.use_color_target(3, gb_c, AttachmentAccess::WriteClear([0.; 4]));
         pass.use_color_target(4, gb_d, AttachmentAccess::WriteOverwrite);
-        pass.use_depth_readonly_from_blackboard::<SceneTextures>()?;
+        pass.use_depth_readonly_stencil_write_from_blackboard::<SceneTextures>()?;
         let list = pass.use_renderer_list(reg.handle, cull_policy);
         pass.execute(move |ctx| {
             if let Some(id) = ctx.renderer_list_id(list)? {
@@ -401,6 +401,7 @@ impl RenderFeature for ForwardOpaqueFeature {
             .blackboard()
             .require::<crate::render::features::FrameGlobals>()?
             .debug_view_mode;
+        let gbuffer_list_id = reg.list_id;
         schedule_forward_list_pass(
             graph,
             name,
@@ -428,6 +429,7 @@ impl RenderFeature for ForwardOpaqueFeature {
                 "TiledLighting",
                 AttachmentAccess::ReadModifyWrite,
                 debug_view_mode,
+                gbuffer_list_id,
             )?;
             if let Some(reg) = forward_only
                 && let Some(data) = view.prepared.view_pass_data.as_ref()
@@ -487,6 +489,7 @@ pub(super) fn schedule_lighting<'g, 'e>(
     name: &str,
     access: AttachmentAccess<[f32; 4]>,
     debug_view_mode: DebugViewMode,
+    gbuffer_list_id: u16,
 ) -> Result<()> {
     let mut deferred_bytes = [0u8; 80];
     deferred_bytes[0..64].copy_from_slice(&matrix_bytes(vp.inverse()));
@@ -506,9 +509,23 @@ pub(super) fn schedule_lighting<'g, 'e>(
         }
     }
     let planar_receivers_buf = view.resources.uniform(view.device, &receiver_bytes)?;
-    let key = view
-        .shader_index
-        .tiled_lighting_key(scene.scene_color_format, debug_view_mode)?;
+    let is_debug = debug_view_mode != DebugViewMode::Lit;
+    let debug_key = is_debug
+        .then(|| {
+            view.shader_index
+                .tiled_lighting_key(scene.scene_color_format, 0, debug_view_mode)
+        })
+        .transpose()?;
+    let mut model_keys: [Option<PipelineKey>; 8] = [None; 8];
+    if !is_debug {
+        for sm_id in 1u8..=7u8 {
+            model_keys[sm_id as usize] = Some(view.shader_index.tiled_lighting_key(
+                scene.scene_color_format,
+                sm_id,
+                DebugViewMode::Lit,
+            )?);
+        }
+    }
     let mut pass = graph.add_raster_pass(name);
     let ps = ResourceStateFlags::SHADER_READ_PS;
     let shadow = pass.read_texture(scene.shadow_atlas, ps);
@@ -529,71 +546,106 @@ pub(super) fn schedule_lighting<'g, 'e>(
     let targets = mrt.targets().map(|t| pass.read_texture(t, ps));
     let grid = grid.map(|grid| pass.read_buffer(grid, ps));
     pass.use_color_target(0, scene.scene_color, access);
+    if !is_debug {
+        // Dual read-only DepthStencil attachment for 3-bit Stencil test inside one single RenderPass,
+        // while `reflection_depth` simultaneously samples the automatic `DepthOnly` SRV view.
+        pass.use_depth_readonly(scene.depth);
+    }
     pass.execute(move |ctx| {
-        let bindings = ctx.build_named_bind_group(
-            |env| env.pipelines[&key].group0(),
-            |res, env, binder| {
-                binder.bind_external_buffer("view", &uniform);
-                binder.bind_external_buffer("deferred_params", &deferred_params);
-                binder.bind_external_buffer("planar_receivers", &planar_receivers_buf);
-                if let Some(t) = grid {
-                    binder.bind_buffer_slice("light_tiles", res.buffer_read(t)?);
-                } else {
-                    binder.bind_external_buffer("light_tiles", &env.globals.empty_tiles);
+        let draw_with_key =
+            |ctx: &mut PassContext<'_, PipelineExecEnv<'_>>,
+             key: PipelineKey,
+             stencil_ref: Option<u32>|
+             -> Result<()> {
+                if !ctx.env().pipelines.contains_key(&key) {
+                    return Ok(());
                 }
-                binder.bind_texture("reflection_depth", res.texture_srv(depth)?);
-                binder.bind_texture("shadow_map", res.texture_srv(shadow)?);
-                binder.bind_sampler("shadow_sampler", &ibl.shadow_sampler);
-                binder.bind_external_texture("irradiance_map", &ibl.irr_view);
-                binder.bind_external_texture("prefilter_map", &ibl.pre_view);
-                binder.bind_external_texture("brdf_lut", &ibl.brdf_view);
-                binder.bind_sampler("ibl_sampler", &ibl.ibl_sampler);
-                binder.bind_texture(
-                    "screen_ao",
-                    match ao {
-                        Some(t) => res.texture_srv(t)?,
-                        None => &env.globals.white_view,
+                let bindings = ctx.build_named_bind_group(
+                    |env| env.pipelines[&key].group0(),
+                    |res, env, binder| {
+                        binder.bind_external_buffer("view", &uniform);
+                        binder.bind_external_buffer("deferred_params", &deferred_params);
+                        binder.bind_external_buffer("planar_receivers", &planar_receivers_buf);
+                        if let Some(t) = grid {
+                            binder.bind_buffer_slice("light_tiles", res.buffer_read(t)?);
+                        } else {
+                            binder.bind_external_buffer("light_tiles", &env.globals.empty_tiles);
+                        }
+                        binder.bind_texture("reflection_depth", res.texture_srv(depth)?);
+                        binder.bind_texture("shadow_map", res.texture_srv(shadow)?);
+                        binder.bind_sampler("shadow_sampler", &ibl.shadow_sampler);
+                        binder.bind_external_texture("irradiance_map", &ibl.irr_view);
+                        binder.bind_external_texture("prefilter_map", &ibl.pre_view);
+                        binder.bind_external_texture("brdf_lut", &ibl.brdf_view);
+                        binder.bind_sampler("ibl_sampler", &ibl.ibl_sampler);
+                        binder.bind_texture(
+                            "screen_ao",
+                            match ao {
+                                Some(t) => res.texture_srv(t)?,
+                                None => &env.globals.white_view,
+                            },
+                        );
+                        binder.bind_texture(
+                            "reflection_velocity",
+                            match velocity {
+                                Some(t) => res.texture_srv(t)?,
+                                None => &env.globals.black_view,
+                            },
+                        );
+                        binder.bind_texture(
+                            "reflection_history",
+                            match history {
+                                Some(t) => res.texture_srv(t)?,
+                                None => &env.globals.black_view,
+                            },
+                        );
+                        for (i, name) in ["plane0", "plane1", "plane2", "plane3"]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            binder.bind_texture(
+                                name,
+                                match planes[i] {
+                                    Some(h) => res.texture_srv(h)?,
+                                    None => &env.globals.black_view,
+                                },
+                            );
+                        }
+                        for (name, t) in ["gb_a", "gb_b", "gb_c", "gb_d"]
+                            .into_iter()
+                            .zip(targets)
+                        {
+                            binder.bind_texture(name, res.texture_srv(t)?);
+                        }
+                        Ok(())
                     },
-                );
-                binder.bind_texture(
-                    "reflection_velocity",
-                    match velocity {
-                        Some(t) => res.texture_srv(t)?,
-                        None => &env.globals.black_view,
-                    },
-                );
-                binder.bind_texture(
-                    "reflection_history",
-                    match history {
-                        Some(t) => res.texture_srv(t)?,
-                        None => &env.globals.black_view,
-                    },
-                );
-                for (i, name) in ["plane0", "plane1", "plane2", "plane3"]
-                    .into_iter()
-                    .enumerate()
-                {
-                    binder.bind_texture(
-                        name,
-                        match planes[i] {
-                            Some(h) => res.texture_srv(h)?,
-                            None => &env.globals.black_view,
-                        },
-                    );
+                )?;
+                let (rp, env) = ctx.split_raster_and_env()?;
+                rp.set_pipeline(&env.pipelines[&key].raw);
+                rp.set_bind_group(0, &bindings);
+                if let Some(r) = stencil_ref {
+                    rp.set_stencil_reference(r);
                 }
-                for (name, t) in ["gb_a", "gb_b", "gb_c", "gb_d"]
-                    .into_iter()
-                    .zip(targets)
-                {
-                    binder.bind_texture(name, res.texture_srv(t)?);
-                }
+                rp.draw(0..3, 0..1);
                 Ok(())
-            },
-        )?;
-        let (rp, env) = ctx.split_raster_and_env()?;
-        rp.set_pipeline(&env.pipelines[&key].raw);
-        rp.set_bind_group(0, &bindings);
-        rp.draw(0..3, 0..1);
+            };
+
+        if let Some(key) = debug_key {
+            draw_with_key(ctx, key, None)?;
+        } else {
+            let active_models = ctx
+                .env()
+                .compiled_renderer_list(gbuffer_list_id)
+                .map_or(0u8, |l| l.active_shading_models);
+            for sm_id in 1u8..=7u8 {
+                if (active_models & (1u8 << sm_id)) == 0 {
+                    continue;
+                }
+                if let Some(key) = model_keys[sm_id as usize] {
+                    draw_with_key(ctx, key, Some(u32::from(sm_id)))?;
+                }
+            }
+        }
         Ok(())
     });
     Ok(())

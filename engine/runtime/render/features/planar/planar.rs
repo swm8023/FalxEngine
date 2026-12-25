@@ -469,6 +469,8 @@ impl RenderFeature for PlanarFeature {
                 super::forward::GBuffer::create(&mut g, pv.resolution, Some(idx))
             });
             let mut forward_only = Vec::new();
+            let near_gbuffer_list_id;
+            let far_gbuffer_list_id;
             {
                 let (near_reg, extra) = view.frame_lists.register_opaque(
                     view.view_idx,
@@ -478,6 +480,7 @@ impl RenderFeature for PlanarFeature {
                         .with_color_format(SCENE_COLOR),
                     deferred,
                 );
+                near_gbuffer_list_id = near_reg.list_id;
                 if let Some(extra) = extra {
                     forward_only.push((extra.handle, res_data.near_view_buf.clone()));
                 }
@@ -496,8 +499,9 @@ impl RenderFeature for PlanarFeature {
                         if let Some(extra) = extra {
                             forward_only.push((extra.handle, far_buf.clone()));
                         }
-                        (reg.handle, far_buf)
+                        (reg.list_id, reg.handle, far_buf)
                     });
+                far_gbuffer_list_id = far_reg.as_ref().map(|(id, _, _)| *id);
                 let near_view_buf = res_data.near_view_buf.clone();
                 let ibl_opaque = ibl.clone();
                 let mut p = g.add_raster_pass(if deferred {
@@ -524,14 +528,16 @@ impl RenderFeature for PlanarFeature {
                     p.use_color_target(0, color, AttachmentAccess::WriteClear(clear));
                     Some(p.read_texture(scene.shadow_atlas, ResourceStateFlags::SHADER_READ_PS))
                 };
-                if clip_depth {
+                if deferred {
+                    p.use_depth_readonly_stencil_write(depth_h);
+                } else if clip_depth {
                     p.use_depth_readonly(depth_h);
                 } else {
                     p.use_depth_stencil(depth_h, AttachmentAccess::WriteClear(1.0));
                 }
                 let near_tok =
                     p.use_renderer_list(near_reg.handle, RendererListCullPolicy::KeepPassIfEmpty);
-                let far_tok = far_reg.map(|(h, buf)| {
+                let far_tok = far_reg.map(|(_, h, buf)| {
                     (
                         p.use_renderer_list(h, RendererListCullPolicy::KeepPassIfEmpty),
                         buf,
@@ -606,8 +612,13 @@ impl RenderFeature for PlanarFeature {
                     &format!("PlanarLighting_{idx}"),
                     AttachmentAccess::ReadModifyWrite,
                     crate::render::DebugViewMode::Lit,
+                    near_gbuffer_list_id,
                 )?;
-                if let (Some(vp), Some(buf)) = (pv.far_field, res_data.far_view_buf.clone()) {
+                if let (Some(vp), Some(buf), Some(far_id)) = (
+                    pv.far_field,
+                    res_data.far_view_buf.clone(),
+                    far_gbuffer_list_id,
+                ) {
                     super::forward::schedule_lighting(
                         &mut g,
                         view,
@@ -621,6 +632,7 @@ impl RenderFeature for PlanarFeature {
                         &format!("PlanarLightingFar_{idx}"),
                         AttachmentAccess::ReadModifyWrite,
                         crate::render::DebugViewMode::Lit,
+                        far_id,
                     )?;
                 }
             }

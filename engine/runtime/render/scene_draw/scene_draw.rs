@@ -612,6 +612,7 @@ mod tests {
             material_groups: vec![mat_group],
             object_groups: vec![obj_group],
             draw_instances: None,
+            active_shading_models: 0,
             payload: DrawPayload::Indexed(vec![
                 DrawItem {
                     sort_key: 1,
@@ -619,6 +620,7 @@ mod tests {
                     material_group_idx: Some(0),
                     object_group_idx: 0,
                     binding_mode: DrawBindingMode::LegacyUniform { object_offset: 0 },
+                    stencil_ref: None,
                     geometry: DrawGeometry::IndexedMesh {
                         vertex_buffer: vb.clone(),
                         prev_vertex_buffer: None,
@@ -636,6 +638,7 @@ mod tests {
                     material_group_idx: Some(0),
                     object_group_idx: 0,
                     binding_mode: DrawBindingMode::LegacyUniform { object_offset: 512 },
+                    stencil_ref: None,
                     geometry: DrawGeometry::IndexedMesh {
                         vertex_buffer: vb,
                         prev_vertex_buffer: None,
@@ -950,6 +953,7 @@ mod tests {
             material_groups: vec![g1_shared],
             object_groups: vec![g2_storage, g2_legacy],
             draw_instances,
+            active_shading_models: 0,
             payload: DrawPayload::Indexed(vec![
                 DrawItem {
                     sort_key: 1,
@@ -957,6 +961,7 @@ mod tests {
                     material_group_idx: Some(0),
                     object_group_idx: 0,
                     binding_mode: DrawBindingMode::Storage { instance_slot: s0 },
+                    stencil_ref: None,
                     geometry: geom.clone(),
                 },
                 DrawItem {
@@ -965,6 +970,7 @@ mod tests {
                     material_group_idx: Some(0),
                     object_group_idx: 0,
                     binding_mode: DrawBindingMode::Storage { instance_slot: s1 },
+                    stencil_ref: None,
                     geometry: geom.clone(),
                 },
                 DrawItem {
@@ -973,6 +979,7 @@ mod tests {
                     material_group_idx: Some(0),
                     object_group_idx: 0,
                     binding_mode: DrawBindingMode::Storage { instance_slot: s2 },
+                    stencil_ref: None,
                     geometry: geom.clone(),
                 },
                 DrawItem {
@@ -981,6 +988,7 @@ mod tests {
                     material_group_idx: Some(0),
                     object_group_idx: 1,
                     binding_mode: DrawBindingMode::LegacyUniform { object_offset: 512 },
+                    stencil_ref: None,
                     geometry: geom,
                 },
             ]),

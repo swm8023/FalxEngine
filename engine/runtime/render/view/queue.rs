@@ -109,6 +109,7 @@ impl FrameQueue {
                 ..Default::default()
             };
             let mut has_deferred = false;
+            let mut active_deferred_models = 0u8;
             let format = match pass.target.kind {
                 TargetKind::Present => present_format.unwrap_or(OFFSCREEN),
                 TargetKind::Texture => OFFSCREEN,
@@ -191,6 +192,10 @@ impl FrameQueue {
                                 view.forward_only.insert(mat_uid);
                             } else {
                                 has_deferred = true;
+                                let sm_id = s.variants.capabilities.shading_model as u8;
+                                if (1..=7).contains(&sm_id) {
+                                    active_deferred_models |= 1u8 << sm_id;
+                                }
                             }
                         }
                         view.materials.entry(mat_uid).or_insert(s)
@@ -271,17 +276,32 @@ impl FrameQueue {
             if view.lighting.deferred() {
                 if !has_deferred {
                     view.lighting = LightingPath::TiledForward;
+                } else if debug_view_mode != DebugViewMode::Lit {
+                    keys.insert(shader_index.tiled_lighting_key(
+                        primary_scene_fmt,
+                        0,
+                        debug_view_mode,
+                    )?);
                 } else {
-                    keys.insert(
-                        shader_index.tiled_lighting_key(primary_scene_fmt, debug_view_mode)?,
-                    );
-                    if captures
-                        && view.lighting == LightingPath::Deferred
-                        && primary_scene_fmt != SCENE_COLOR
-                    {
-                        keys.insert(
-                            shader_index.tiled_lighting_key(SCENE_COLOR, DebugViewMode::Lit)?,
-                        );
+                    for sm_id in 1u8..=7u8 {
+                        if (active_deferred_models & (1u8 << sm_id)) == 0 {
+                            continue;
+                        }
+                        keys.insert(shader_index.tiled_lighting_key(
+                            primary_scene_fmt,
+                            sm_id,
+                            DebugViewMode::Lit,
+                        )?);
+                        if captures
+                            && view.lighting == LightingPath::Deferred
+                            && primary_scene_fmt != SCENE_COLOR
+                        {
+                            keys.insert(shader_index.tiled_lighting_key(
+                                SCENE_COLOR,
+                                sm_id,
+                                DebugViewMode::Lit,
+                            )?);
+                        }
                     }
                 }
             }

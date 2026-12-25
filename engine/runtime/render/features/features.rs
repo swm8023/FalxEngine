@@ -14,7 +14,7 @@ pub mod tonemap;
 pub mod ui;
 
 pub use crate::render::shader::{
-    ObjectGroupKind, PbrShaders, Pipeline, PipelineCache, PipelineKey, ShaderIndex,
+    ObjectGroupKind, PbrShaders, Pipeline, PipelineCache, PipelineKey, ShaderIndex, StencilMode,
 };
 
 use crate::fileloader::cooked::LightKind;
@@ -43,7 +43,7 @@ pub const GBUFFER_FORMATS: [gfx::Format; 4] = [
     gfx::Format::Rgba8,
     gfx::Format::Rgba8,
 ];
-pub const DEPTH: gfx::Format = gfx::Format::Depth32Float;
+pub const DEPTH: gfx::Format = gfx::Format::Depth24PlusStencil8;
 pub const SHADOW_DEPTH: gfx::Format = gfx::Format::Depth32Float;
 
 /// Primary view HDR scene color format: prefers 4 B/px `Rg11b10Ufloat` when renderable,
@@ -776,6 +776,7 @@ mod tests {
                     depth_write: true,
                     depth_compare: gfx::DepthCompare::LessEqual,
                     reuse_depth: false,
+                    stencil: StencilMode::None,
                 },
                 &empty,
             )
@@ -801,6 +802,7 @@ mod tests {
                     depth_write: true,
                     depth_compare: gfx::DepthCompare::Less,
                     reuse_depth: false,
+                    stencil: StencilMode::None,
                 },
                 &empty,
             )
@@ -969,18 +971,45 @@ mod tests {
             ]
         );
         assert!(targets.iter().all(|t| t.blend == gfx::Blend::Replace));
+        assert_eq!(depth.unwrap().format, gfx::Format::Depth24PlusStencil8);
         assert_eq!(depth.unwrap().compare, gfx::DepthCompare::Equal);
         assert!(!depth.unwrap().write);
+        let gb_stencil = depth
+            .unwrap()
+            .stencil
+            .expect("Deferred BasePass must enable 3-bit Stencil write");
+        assert_eq!(gb_stencil.read_mask, 0x07);
+        assert_eq!(gb_stencil.write_mask, 0x07);
+        assert_eq!(gb_stencil.front.compare, gfx::DepthCompare::Always);
+        assert_eq!(gb_stencil.front.pass_op, gfx::StencilOp::Replace);
 
-        // 2. TiledLighting uses Blend::AdditiveRgb in Lit mode and Blend::Replace in DebugViewMode.
+        // 2. TiledLighting uses Blend::AdditiveRgb + 3-bit Stencil Equal test in Lit mode,
+        //    and Blend::Replace without Stencil test in DebugViewMode.
         let light_key = index
-            .tiled_lighting_key(gfx::Format::Rg11b10Ufloat, DebugViewMode::Lit)
+            .tiled_lighting_key(gfx::Format::Rg11b10Ufloat, 1, DebugViewMode::Lit)
             .unwrap();
         assert_eq!(light_key.blend, gfx::Blend::AdditiveRgb);
+        assert_eq!(light_key.depth, Some(DEPTH));
+        assert_eq!(light_key.stencil, StencilMode::LightingTest3Bit);
+        let light_pipe = cache
+            .get_or_create(&device, shaders, light_key, &empty)
+            .unwrap();
+        let (_, light_depth) = device.pipeline_targets_and_depth(&light_pipe.raw).unwrap();
+        let light_stencil = light_depth
+            .unwrap()
+            .stencil
+            .expect("TiledLighting Lit PSO must enable 3-bit Stencil test");
+        assert_eq!(light_stencil.read_mask, 0x07);
+        assert_eq!(light_stencil.write_mask, 0x00);
+        assert_eq!(light_stencil.front.compare, gfx::DepthCompare::Equal);
+        assert_eq!(light_stencil.front.pass_op, gfx::StencilOp::Keep);
+
         let dbg_key = index
-            .tiled_lighting_key(gfx::Format::Rg11b10Ufloat, DebugViewMode::ShadingModel)
+            .tiled_lighting_key(gfx::Format::Rg11b10Ufloat, 0, DebugViewMode::ShadingModel)
             .unwrap();
         assert_eq!(dbg_key.blend, gfx::Blend::Replace);
+        assert_eq!(dbg_key.depth, None);
+        assert_eq!(dbg_key.stencil, StencilMode::None);
 
         // 3. Shadow PSO enables calibrated DepthBias (constant=2, slope_scale=2.0).
         let shadow_key = index.shadow_default_key(false).unwrap();
