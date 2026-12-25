@@ -163,6 +163,7 @@ pub(crate) struct FakeDevice {
     created_textures: RefCell<Vec<(String, gpu::TextureDesc)>>,
     pub(crate) created_buffers: RefCell<Vec<(String, u64, gpu::BufferUsage)>>,
     pub(crate) created_bind_groups: RefCell<usize>,
+    pub(crate) created_shader_modules: RefCell<usize>,
     bind_group_layouts: RefCell<std::collections::HashMap<Vec<gpu::BindingLayoutEntry>, gpu::BindGroupLayout>>,
     pipeline_layouts: RefCell<std::collections::HashMap<Vec<Vec<gpu::BindingLayoutEntry>>, usize>>,
     pub(crate) buffer_uploads: RefCell<Vec<(String, u64, usize)>>,
@@ -183,6 +184,7 @@ impl FakeDevice {
             created_textures: RefCell::new(Vec::new()),
             created_buffers: RefCell::new(Vec::new()),
             created_bind_groups: RefCell::new(0),
+            created_shader_modules: RefCell::new(0),
             bind_group_layouts: RefCell::new(std::collections::HashMap::new()),
             pipeline_layouts: RefCell::new(std::collections::HashMap::new()),
             buffer_uploads: RefCell::new(Vec::new()),
@@ -191,6 +193,10 @@ impl FakeDevice {
 
     pub(crate) fn pipeline_layout_count(&self) -> usize {
         self.pipeline_layouts.borrow().len()
+    }
+
+    pub(crate) fn created_shader_module_count(&self) -> usize {
+        *self.created_shader_modules.borrow()
     }
 
     pub(crate) fn pipeline_targets_and_depth(
@@ -424,6 +430,14 @@ impl gpu::Device for FakeDevice {
         Ok(gfx::Sampler::new(self.id, ()))
     }
 
+    fn create_shader_module(
+        &self,
+        desc: &gpu::ShaderModuleDesc<'_>,
+    ) -> Result<gpu::ShaderModule> {
+        *self.created_shader_modules.borrow_mut() += 1;
+        Ok(gpu::ShaderModule::new(self.id, desc.label.to_owned()))
+    }
+
     fn bind_group_layout(&self, entries: &[gpu::BindingLayoutEntry]) -> Result<gpu::BindGroupLayout> {
         let mut sorted = entries.to_vec();
         sorted.sort_unstable_by_key(|e| e.binding);
@@ -456,6 +470,10 @@ impl gpu::Device for FakeDevice {
         self.graphics_pipeline(desc).map(Some)
     }
     fn graphics_pipeline(&self, desc: &gpu::GraphicsPipelineDesc<'_>) -> Result<gfx::GraphicsPipeline> {
+        desc.vertex.module.get::<String>(self.id)?;
+        if let Some(frag) = desc.fragment {
+            frag.module.get::<String>(self.id)?;
+        }
         if desc.colors.len() as u32 > self.caps.max_color_attachments {
             return Err(Error(format!(
                 "pipeline '{}' uses {} color attachments > limit {}",
@@ -2452,8 +2470,16 @@ fn fake_device_deduplicates_bind_group_layouts_and_shares_pipeline_layouts() {
             attributes: &instance_attrs,
         },
     ];
+    let vs_mod = device
+        .create_shader_module(&gpu::ShaderModuleDesc {
+            label: "test_vs",
+            source: gpu::ShaderSource::Wgsl(""),
+            entry: "vs",
+            workgroup_size: [0; 3],
+        })
+        .unwrap();
     let stage = gpu::ShaderStage {
-        source: gpu::ShaderSource::Wgsl(""),
+        module: &vs_mod,
         entry: "vs",
         constants: &[],
     };

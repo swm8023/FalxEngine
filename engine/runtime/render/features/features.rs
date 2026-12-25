@@ -412,6 +412,7 @@ impl<'a> PbrShaders<'a> {
             }
         };
         Ok(StageProgram {
+            blob_hash: blob.hash,
             source,
             stage,
             constants: stage
@@ -424,15 +425,42 @@ impl<'a> PbrShaders<'a> {
 }
 
 pub(crate) struct StageProgram<'a> {
+    blob_hash: [u8; 32],
     source: gpu::ShaderSource<'a>,
     stage: &'a CompiledStageRef,
     constants: Vec<(&'a str, f64)>,
 }
 
 impl<'a> StageProgram<'a> {
-    pub(crate) fn as_gpu(&self) -> gpu::ShaderStage<'_> {
-        gpu::ShaderStage {
+    pub(crate) fn module_key(&self, workgroup_size: [u32; 3]) -> ([u8; 32], String, [u32; 3]) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = workgroup_size;
+            (self.blob_hash, String::new(), [0; 3])
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            (self.blob_hash, self.stage.entry.clone(), workgroup_size)
+        }
+    }
+
+    pub(crate) fn create_module(
+        &self,
+        device: &dyn gpu::Device,
+        label: &str,
+        workgroup_size: [u32; 3],
+    ) -> Result<gpu::ShaderModule> {
+        device.create_shader_module(&gpu::ShaderModuleDesc {
+            label,
             source: self.source,
+            entry: &self.stage.entry,
+            workgroup_size,
+        })
+    }
+
+    pub(crate) fn as_gpu<'m>(&'m self, module: &'m gpu::ShaderModule) -> gpu::ShaderStage<'m> {
+        gpu::ShaderStage {
+            module,
             entry: &self.stage.entry,
             constants: &self.constants,
         }

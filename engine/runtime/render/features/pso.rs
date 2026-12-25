@@ -875,10 +875,11 @@ type RasterKey = (
 );
 
 /// On-demand + prewarmable graphics pipeline cache assigning structured `pso_sort_id`s
-/// grouped by shared `PipelineLayout`.
+/// grouped by shared `PipelineLayout`, plus O(1) Blake3-keyed RHI `gpu::ShaderModule` reuse.
 #[derive(Default)]
 pub struct PipelineCache {
     pub(crate) tiles: Option<super::tiles::TileProgram>,
+    shader_modules: HashMap<([u8; 32], String, [u32; 3]), gpu::ShaderModule>,
     pipelines: HashMap<PipelineKey, Pipeline>,
     pending_forward: HashSet<PipelineKey>,
     background: bool,
@@ -897,6 +898,7 @@ impl PipelineCache {
 
     pub fn clear(&mut self) {
         self.tiles = None;
+        self.shader_modules.clear();
         self.pipelines.clear();
         self.pending_forward.clear();
         self.background = false;
@@ -906,6 +908,26 @@ impl PipelineCache {
         self.next_program_per_layout.clear();
         self.raster_ids.clear();
         self.next_raster_per_program.clear();
+    }
+
+    pub(crate) fn get_or_create_shader_module(
+        &mut self,
+        device: &dyn gpu::Device,
+        label: &str,
+        program: &StageProgram<'_>,
+        workgroup_size: [u32; 3],
+    ) -> Result<gpu::ShaderModule> {
+        let key = program.module_key(workgroup_size);
+        if let Some(cached) = self.shader_modules.get(&key) {
+            return Ok(cached.clone());
+        }
+        let module = program.create_module(device, label, workgroup_size)?;
+        self.shader_modules.insert(key, module.clone());
+        Ok(module)
+    }
+
+    pub fn cached_shader_module_count(&self) -> usize {
+        self.shader_modules.len()
     }
 
     pub(crate) fn tile_program(&self) -> Result<&super::tiles::TileProgram> {
@@ -1089,8 +1111,13 @@ impl PipelineCache {
             || vs_inputs.iter().any(|i| i.location == 8);
 
         let vertex = shaders.stage(variant, Stage::Vertex)?;
+        let vertex_module =
+            self.get_or_create_shader_module(device, &variant.pass, &vertex, [0; 3])?;
         let fragment = if variant.stages.iter().any(|s| s.kind == Stage::Fragment) {
-            Some(shaders.stage(variant, Stage::Fragment)?)
+            let program = shaders.stage(variant, Stage::Fragment)?;
+            let module =
+                self.get_or_create_shader_module(device, &variant.pass, &program, [0; 3])?;
+            Some((program, module))
         } else {
             None
         };
@@ -1199,8 +1226,8 @@ impl PipelineCache {
 
         let desc = gpu::GraphicsPipelineDesc {
             label: &variant.pass,
-            vertex: vertex.as_gpu(),
-            fragment: fragment.as_ref().map(StageProgram::as_gpu),
+            vertex: vertex.as_gpu(&vertex_module),
+            fragment: fragment.as_ref().map(|(prog, module)| prog.as_gpu(module)),
             layout: &layouts,
             vertex_buffers: &vb_layout,
             colors: &colors,
@@ -1648,5 +1675,107 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn pipeline_cache_reuses_shader_modules_o1_by_blake3_hash() {
+        use crate::render::graph::tests::FakeDevice;
+        use crate::rhi::gpu::Device as _;
+
+        let device = FakeDevice::default_wgpu_like();
+        let empty_layout = device.bind_group_layout(&[]).unwrap();
+
+        let mut lib = ShaderLibraryV2::default();
+        // Same WGSL source interned twice shares identical Blake3 hash & blob_index.
+        let vs_blob = lib.intern_blob(StageBlob::from_wgsl("@vertex fn vs_main() {}".into()));
+        let fs_blob_a = lib.intern_blob(StageBlob::from_wgsl("@fragment fn fs_a() {}".into()));
+        let fs_blob_b = lib.intern_blob(StageBlob::from_wgsl("@fragment fn fs_b() {}".into()));
+
+        let mk_var = |pass: &str, fs_blob: u32, fs_entry: &str| CompiledVariant {
+            pass: pass.into(),
+            role: "forward_opaque".into(),
+            variant_key_hash: 0,
+            values: BTreeMap::new(),
+            bindings: Vec::new(),
+            stages: vec![
+                CompiledStageRef {
+                    kind: Stage::Vertex,
+                    entry: "vs_main".into(),
+                    blob_index: vs_blob,
+                    constants: Vec::new(),
+                    inputs: Vec::new(),
+                    workgroup_size: [0; 3],
+                },
+                CompiledStageRef {
+                    kind: Stage::Fragment,
+                    entry: fs_entry.into(),
+                    blob_index: fs_blob,
+                    constants: Vec::new(),
+                    inputs: Vec::new(),
+                    workgroup_size: [0; 3],
+                },
+            ],
+            capabilities: Default::default(),
+            default_render_state: MaterialRenderState::default(),
+        };
+
+        lib.shaders.push(ShaderEntry {
+            uid: AssetUid::deterministic("falx.test", "/shaders/mod_cache"),
+            path: "assets/shaders/mod_cache.shader.toml".into(),
+            name: "ModCache".into(),
+            variants: vec![
+                mk_var("fwd_a", fs_blob_a, "fs_a"),
+                mk_var("fwd_b", fs_blob_b, "fs_b"),
+            ],
+            ..Default::default()
+        });
+
+        let shaders = PbrShaders::web(&lib);
+        let mut cache = PipelineCache::new();
+        let key_a = PipelineKey {
+            shader_idx: 0,
+            variant_idx: 0,
+            color: Some(gfx::Format::Rgba8),
+            depth: Some(gfx::Format::Depth32Float),
+            samples: 1,
+            cull: gfx::CullMode::Back,
+            blend: gfx::Blend::Replace,
+            depth_write: true,
+            depth_compare: gfx::DepthCompare::LessEqual,
+            reuse_depth: false,
+        };
+        let key_a_cull_none = PipelineKey {
+            cull: gfx::CullMode::None,
+            ..key_a
+        };
+        let key_b = PipelineKey {
+            variant_idx: 1,
+            ..key_a
+        };
+
+        // First pipeline creates 2 ShaderModules (vs + fs_a).
+        cache
+            .get_or_create(&device, shaders, key_a, &empty_layout)
+            .unwrap();
+        assert_eq!(device.created_shader_module_count(), 2);
+        assert_eq!(cache.cached_shader_module_count(), 2);
+
+        // Raster state change (different cull) reuses BOTH ShaderModules -> 0 new modules!
+        cache
+            .get_or_create(&device, shaders, key_a_cull_none, &empty_layout)
+            .unwrap();
+        assert_eq!(device.created_shader_module_count(), 2);
+        assert_eq!(cache.cached_shader_module_count(), 2);
+
+        // Variant B shares vs_blob (same Blake3 hash) and adds fs_b -> only 1 new module!
+        cache
+            .get_or_create(&device, shaders, key_b, &empty_layout)
+            .unwrap();
+        assert_eq!(device.created_shader_module_count(), 3);
+        assert_eq!(cache.cached_shader_module_count(), 3);
+
+        // Clearing PipelineCache invalidates the module cache cleanly (hot-reload).
+        cache.clear();
+        assert_eq!(cache.cached_shader_module_count(), 0);
     }
 }

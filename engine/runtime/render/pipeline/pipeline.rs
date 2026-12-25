@@ -726,7 +726,8 @@ impl PbrRenderer {
         )?;
         if self.pipeline_cache.tiles.is_none() && features.views.iter().any(|v| v.lighting.tiled())
         {
-            self.pipeline_cache.tiles = Some(TileProgram::new(device, shaders)?);
+            let tiles = TileProgram::new(device, shaders, &mut self.pipeline_cache)?;
+            self.pipeline_cache.tiles = Some(tiles);
         }
         for ui_pass in &frame.ui_passes {
             if ui_pass.draw_list.is_empty() {
