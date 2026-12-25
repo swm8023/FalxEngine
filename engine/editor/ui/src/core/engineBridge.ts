@@ -1,5 +1,6 @@
 import type { RgCaptureMode, RgSnapshot } from "./renderGraphBinary";
 import type { EcsSnapshot } from "./ecsMonitor";
+import type { ProjectAnalysisSummary, StreamingSnapshot } from "./streamingStore";
 import type { HudFrameStats } from "@/panels/profiler/profilerBinary";
 import type {
   CameraData,
@@ -161,4 +162,14 @@ export interface EngineBridge {
   setLocalProfilerCategories(categoryMaskLo: number, categoryMaskHi: number): void;
   drainLocalProfilerChunks(): ArrayBuffer;
   resetProfilerHud(): void;
+
+  // Edit-mode world streaming & lifecycle workbench
+  getStreamingSnapshot?(): StreamingSnapshot | null;
+  setStreamingMode?(cameraEnabled: boolean, loadAll: boolean, radiusScale: number): void;
+  pinStreamingSection?(sectionId: number, pin: boolean): void;
+  unloadStreamingSection?(sectionId: number): void;
+  pinStreamingSubLevel?(uid: string, pin: boolean): void;
+  setStreamingDataLayer?(name: string, active: boolean): void;
+  evictUnusedAssets?(): number;
+  analyzeProject?(platform?: ExportPlatform): Promise<ProjectAnalysisSummary>;
 }

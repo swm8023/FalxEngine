@@ -11,6 +11,7 @@ import { RenderGraphPanel } from "./renderGraph/RenderGraphPanel";
 import { ProfilerPanel } from "./profiler/ProfilerPanel";
 import { ProfilerSidebarPanel } from "./profiler/ProfilerSidebarPanel";
 import { EcsMonitorPanel } from "./EcsMonitorPanel";
+import { StreamingPanel } from "./StreamingPanel";
 
 let registered = false;
 
@@ -117,5 +118,14 @@ export function registerDefaultPanels(): void {
     icon: "cube",
     order: 40,
     render: EcsMonitorPanel,
+  });
+
+  panelRegistry.register({
+    id: "streaming",
+    region: "bottom",
+    title: "流送与资源 (Streaming)",
+    icon: "globe",
+    order: 45,
+    render: StreamingPanel,
   });
 }

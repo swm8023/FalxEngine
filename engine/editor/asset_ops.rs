@@ -1310,6 +1310,22 @@ pub fn cook_new_deps_streaming(
     cook_streaming_queue(project, roots.to_vec(), platform, loaded_keys)
 }
 
+/// Partitions the active scene into `WorldManifest` (`FLXWLD01`) + per-bucket `SectionAsset`s
+/// (`FLXSEC01`) when `[world_partition]` or explicit `falx.sub_level` components are present.
+/// Returns `Ok(None)` for standard single-file scenes (Section 0 zero-migration path).
+pub fn partition_active_scene(
+    project: &DirectoryProject,
+) -> Result<Option<falx_build::world_partition::PartitionedWorld>> {
+    let scene = project.active_scene_toml()?;
+    falx_build::world_partition::partition_scene_document(&scene.0, &project.registry, &|p| {
+        project
+            .files
+            .get(p)
+            .cloned()
+            .ok_or_else(|| Error(format!("missing project file {p}")))
+    })
+}
+
 /// Cooks the active `SceneAsset` from its TOML plus locally-cookable native/builtin delta,
 /// returning external dependency UIDs to stream asynchronously from backend `.fcook` cache.
 pub fn cook_active_scene_streaming(

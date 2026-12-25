@@ -105,6 +105,20 @@ impl EditorStream {
         }
     }
 
+    pub fn enqueue_uid(&mut self, uid: AssetUid, kind: Option<ResourceKind>) -> bool {
+        self.stream.enqueue(uid, kind.or_else(|| resource_kind(uid)))
+    }
+
+    /// Cancels a queued or in-flight request for `uid`, invalidating its ticket so any
+    /// late arriving bytes are discarded without uploading to CPU/GPU stores.
+    pub fn cancel_uid(&mut self, uid: AssetUid) -> bool {
+        let had = self.tickets.keys().any(|k| k.0 == uid)
+            || self.reads.iter().any(|(_, k)| k.0 == uid)
+            || !matches!(self.stream.state(uid), AssetLoadState::Missing);
+        self.cancel(Some(uid));
+        had
+    }
+
     pub fn sync(&mut self, reset: bool, changed: &[AssetUid]) -> Result<(), String> {
         if reset {
             self.cancel(None);
@@ -209,6 +223,31 @@ impl EditorStream {
     }
 }
 
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+
+    #[test]
+    fn editor_stream_cancellation_discards_late_arrival() {
+        let mut es = EditorStream::new("pc", 4);
+        let uid = AssetUid::deterministic("editor.cancel", "distant_mesh");
+        assert!(es.enqueue_uid(uid, Some(ResourceKind::Mesh)));
+        let reads = es.take_reads();
+        assert_eq!(reads.len(), 1);
+        let (ticket, key) = reads[0].clone();
+        assert_eq!(key.0, uid);
+
+        // Cancel withdrawn request while in-flight.
+        assert!(es.cancel_uid(uid));
+        assert_eq!(es.stream.state(uid), &AssetLoadState::Missing);
+
+        // Late arrival with cancelled ticket is silently dropped without error or state pollution.
+        es.finish(key, ticket, Ok(vec![0, 1, 2, 3]));
+        assert_eq!(es.stream.state(uid), &AssetLoadState::Missing);
+        assert!(es.warning.is_none());
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web {
     use super::*;
@@ -240,6 +279,12 @@ mod web {
                 .map(|uid| AssetUid::parse(uid).map_err(|e| e.0))
                 .collect::<Result<Vec<_>, _>>()?;
             self.0.sync(reset, &uids)?;
+            Ok(self.dispatch())
+        }
+
+        pub fn cancel(&mut self, uid: String) -> Result<String, String> {
+            let parsed = AssetUid::parse(&uid).map_err(|e| e.0)?;
+            self.0.cancel_uid(parsed);
             Ok(self.dispatch())
         }
 
