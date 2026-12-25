@@ -128,6 +128,7 @@ export const SelectInput: React.FC<{
         id={id}
         type="button"
         className="prop-select-trigger"
+        data-value={String(value)}
         disabled={disabled}
         aria-label={label}
         aria-haspopup="listbox"
@@ -172,6 +173,7 @@ export const SelectInput: React.FC<{
                       key={String(ch.value)}
                       type="button"
                       role="option"
+                      data-option-value={String(ch.value)}
                       aria-selected={active}
                       className={`prop-picker-item${active ? " active" : ""}`}
                       onClick={() => {

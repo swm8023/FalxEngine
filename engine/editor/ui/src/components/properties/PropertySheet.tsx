@@ -112,7 +112,7 @@ export const PropertyRow: React.FC<PropertyRowProps> = ({
   );
 
   return (
-    <div className={wrapClass}>
+    <div className={wrapClass} data-field={fieldKey}>
       <div className={`prop-row${fullWidth ? " full-width" : ""}`}>
         {labelEl}
         <div className="prop-control-cell">

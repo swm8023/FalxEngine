@@ -409,7 +409,6 @@ export const MaterialInspector2: React.FC<{
           description="点击上游母材质可快速跳转查看或编辑基准参数。"
           showDescription={showDescriptions}
         >
->>>>>>> dc003a7 (feat(ui): unify Material 2.0, Model, and Texture inspectors onto shared PropertySheet widgets)
           <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center", fontSize: 11 }}>
             {inheritance_chain.map((node, idx) => {
               const targetAsset = snapshot.assets.find((a) => a.uid === node.uid);

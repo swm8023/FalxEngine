@@ -96,6 +96,7 @@ export const EntityRefInput: React.FC<EntityRefInputProps> = ({
       <div
         ref={slotRef}
         id={id}
+        data-entity-id={value?.entity ?? ""}
         className={`asset-ref-slot${broken ? " broken" : ""}`}
       >
         <span className="asset-ref-thumb">
@@ -114,6 +115,7 @@ export const EntityRefInput: React.FC<EntityRefInputProps> = ({
           role="button"
           tabIndex={disabled ? -1 : 0}
           aria-label={label}
+          data-entity-id={value?.entity ?? ""}
           onClick={() => !disabled && setOpen((v) => !v)}
           onKeyDown={(e) => {
             if (!disabled && (e.key === "Enter" || e.key === " ")) {
@@ -211,6 +213,7 @@ export const EntityRefInput: React.FC<EntityRefInputProps> = ({
                     <button
                       key={e.id}
                       type="button"
+                      data-entity-option={e.id}
                       className={`prop-picker-item${active ? " active" : ""}`}
                       onClick={() => {
                         setOpen(false);
