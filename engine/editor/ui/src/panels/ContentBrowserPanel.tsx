@@ -221,6 +221,7 @@ export const ContentBrowserPanel: React.FC = () => {
   const importInputRef = useRef<HTMLInputElement>(null);
 
   const projectEpoch = useEditorStore((s) => s.projectEpoch);
+  const revealAssetRequest = useEditorStore((s) => s.revealAssetRequest);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   useEffect(() => setExpanded(new Set()), [projectEpoch]);
   const [search, setSearch] = useState("");
@@ -228,6 +229,39 @@ export const ContentBrowserPanel: React.FC = () => {
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [dragFolder, setDragFolder] = useState<string | null>(null);
   const [fileDragOver, setFileDragOver] = useState(false);
+
+  useEffect(() => {
+    if (!revealAssetRequest) return;
+    const asset = snapshot.assets.find((a) => a.uid === revealAssetRequest.uid);
+    if (!asset) return;
+    setSearch("");
+    setKindFilter("all");
+    if (asset.subName) {
+      const owner = snapshot.assets.find((a) => !a.subName && a.sourceFile === asset.sourceFile);
+      if (owner) {
+        setExpanded((prev) => {
+          const next = new Set(prev);
+          next.add(owner.uid);
+          if (asset.kind === "AnimationClip") next.add(owner.uid + ":clips");
+          return next;
+        });
+      }
+    }
+    let timer = 0;
+    const frame = requestAnimationFrame(() => {
+      const el = contentRef.current?.querySelector(`[data-uid="${CSS.escape(asset.uid)}"]`) as HTMLElement | null;
+      if (!el) return;
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+      el.classList.remove("cb-reveal-flash");
+      void el.offsetWidth;
+      el.classList.add("cb-reveal-flash");
+      timer = window.setTimeout(() => el.classList.remove("cb-reveal-flash"), 1500);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [revealAssetRequest, snapshot.assets]);
 
   const allAssets = useMemo(
     () => (snapshot.assets || []).filter((a) => !a.builtin),
