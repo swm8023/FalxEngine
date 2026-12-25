@@ -44,10 +44,10 @@
 
 **Acceptance:** `gameplay::properties::schema()` parses single-line and multi-line `// @ui {...}` JSON blocks strictly attached to the immediately following `// @property` line, ignores plain `//` and `///` comments, supports `vec2`/`vec4`/`color`/`asset:<Kind>`, validates defaults and runtime overrides against `PropertyUiMeta`, reports exact 1-based line numbers on orphaned/duplicate/malformed/unknown-field `@ui`, and keeps existing bare `// @property` scripts and `FLXBHV01` backward-compatible.
 
-- [ ] **Step 1:** Write failing unit tests in `engine/runtime/gameplay/properties.rs` covering single-line and multi-line `// @ui {...}`, `asset:Material` / `vec2` / `vec4` / `color`, range/choice/flag validation, plain `//`/`///` comments ignored, and exact line-numbered errors for orphaned `@ui`, duplicate `@ui`, unclosed JSON, unknown JSON keys, and out-of-range defaults. Run `cargo test -p falx-runtime gameplay::properties` and confirm RED.
-- [ ] **Step 2:** Implement `Property.ui: Option<PropertyUiMeta>`, extended `supported`/`validate` rules, and the string-escape-aware brace-depth `// @ui {...}` scanner in `engine/runtime/gameplay/properties.rs`.
-- [ ] **Step 3:** Run `cargo test -p falx-runtime gameplay::properties` and `cargo test -p falx-runtime fileloader::ui_asset` and confirm all tests pass (GREEN).
-- [ ] **Step 4:** Git checkpoint via `git-workflow` for Task 2; record commit hash and subject.
+- [x] **Step 1:** Write failing unit tests in `engine/runtime/gameplay/properties.rs` covering single-line and multi-line `// @ui {...}`, `asset:Material` / `vec2` / `vec4` / `color`, range/choice/flag validation, plain `//`/`///` comments ignored, and exact line-numbered errors for orphaned `@ui`, duplicate `@ui`, unclosed JSON, unknown JSON keys, and out-of-range defaults. Run `cargo test -p falx-runtime gameplay::properties` and confirm RED.
+- [x] **Step 2:** Implement `Property.ui: Option<PropertyUiMeta>`, extended `supported`/`validate` rules, and the string-escape-aware brace-depth `// @ui {...}` scanner in `engine/runtime/gameplay/properties.rs`.
+- [x] **Step 3:** Run `cargo test -p falx-runtime gameplay::properties` and `cargo test -p falx-runtime fileloader::ui_asset` and confirm all tests pass (GREEN).
+- [x] **Step 4:** Git checkpoint via `git-workflow` for Task 2; record commit hash and subject.
 
 ---
 
