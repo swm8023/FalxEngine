@@ -309,33 +309,24 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         match asset {
             CookedAsset::Scene(scene) => {
                 for rec in &scene.entities {
-                    if let Ok(Some(behaviors)) = rec.read::<crate::ecs::fields::Behaviors>() {
-                        for b in behaviors.bindings {
-                            push(b.behavior, ResourceKind::Behavior);
+                    for (uid, kind) in rec.initial_stream_dependencies() {
+                        push(uid, kind);
+                    }
+                }
+            }
+            CookedAsset::WorldManifest(manifest) => {
+                // Stage 1 -> Stage 2: ONLY enqueue persistent Section 0; streaming sections are
+                // pulled strictly on demand by StreamingBucketSystem.
+                push(manifest.persistent_section, ResourceKind::Section);
+            }
+            CookedAsset::Section(section) => {
+                // Stage 2 streaming sections mount lightweight ECS metadata with ZERO eager heavy
+                // mesh/texture loading; only persistent Section 0 streams initial startup assets.
+                if section.section_id.is_persistent() {
+                    for rec in &section.entities {
+                        for (uid, kind) in rec.initial_stream_dependencies() {
+                            push(uid, kind);
                         }
-                    }
-                    if let Ok(Some(ui)) = rec.read::<crate::ecs::fields::UiDocument>() {
-                        push(ui.asset, ResourceKind::UiLayout);
-                    }
-                    let Ok(entity) = super::cooked::RenderBundle::project(rec) else {
-                        continue;
-                    };
-                    if let Some(mr) = &entity.mesh_renderer {
-                        push(mr.mesh, ResourceKind::Mesh);
-                        for mat in mr.materials.iter().flatten() {
-                            push(*mat, ResourceKind::Material);
-                        }
-                        if let Some(lm) = &mr.lightmap {
-                            push(lm.texture, ResourceKind::Texture);
-                        }
-                    }
-                    if let Some(env) = &entity.environment
-                        && let Some(ibl) = env.ibl
-                    {
-                        push(ibl, ResourceKind::Ibl);
-                    }
-                    if let Some(anim) = &entity.animator {
-                        push(anim.clip, ResourceKind::AnimationClip);
                     }
                 }
             }
@@ -629,5 +620,174 @@ mod tests {
         assert_eq!(p.pending(), 0);
         assert_eq!(p.required_failed, 1);
         assert!(!p.is_settled());
+    }
+
+    #[test]
+    fn three_stage_and_hidden_auto_gating_in_streamer() {
+        use crate::ecs::fields::LoadModeSpec;
+        use crate::fileloader::world_streaming::{
+            SectionAsset, SectionId, SpatialAxes, StreamingBoxDesc, StreamingBucketConfig,
+            WorldManifest,
+        };
+        use crate::foundation::Transform;
+        use crate::scene::lifecycle::AssetLoadMode;
+
+        let mut streamer = AsyncAssetStreamer::default();
+        let persistent_uid = AssetUid::deterministic("test.s", "sec0");
+        let stream_sec_uid = AssetUid::deterministic("test.s", "sec1");
+        let hidden_mesh = AssetUid::deterministic("test.s", "hidden_mesh");
+        let visible_mesh = AssetUid::deterministic("test.s", "visible_mesh");
+        let always_mesh = AssetUid::deterministic("test.s", "always_mesh");
+
+        // Stage 1: WorldManifest ONLY enqueues persistent Section 0, never streaming boxes.
+        let wm = WorldManifest {
+            world_uid: AssetUid::deterministic("test.s", "world"),
+            name: "W".into(),
+            lighting_path: Default::default(),
+            post_process: Default::default(),
+            spatial_axes: SpatialAxes::Xz,
+            buckets: StreamingBucketConfig::default_buckets(),
+            data_layers: vec![],
+            persistent_section: persistent_uid,
+            sections: vec![StreamingBoxDesc {
+                section_id: SectionId(1),
+                label: "b256".into(),
+                source_sub_level: None,
+                bucket_range: 256.0,
+                cell_coord: [0, 0, 0],
+                aabb_min: [0.0; 3],
+                aabb_max: [10.0; 3],
+                load_range: 200.0,
+                unload_range: 232.0,
+                data_layers: vec![],
+                section_uid: stream_sec_uid,
+                entity_count: 1,
+                estimated_gpu_bytes: 0,
+            }],
+            groups: vec![],
+        };
+        let added_wm = streamer.enqueue_dependencies(&CookedAsset::WorldManifest(wm));
+        assert_eq!(added_wm, vec![persistent_uid]);
+        assert_eq!(streamer.state(stream_sec_uid), &AssetLoadState::Missing);
+
+        // Stage 2: Non-persistent SectionAsset mounts metadata with ZERO heavy mesh fetches.
+        let streamed_section = SectionAsset {
+            section_id: SectionId(1),
+            name: "b256".into(),
+            local_offset: Transform::default(),
+            entities: vec![
+                RenderBundle {
+                    id: 1,
+                    parent: None,
+                    name: "Bldg".into(),
+                    transform: Transform::default(),
+                    visible: true,
+                    mesh_renderer: Some(MeshRendererData {
+                        mesh: visible_mesh,
+                        materials: vec![None],
+                        cast_shadow: true,
+                        receive_shadow: true,
+                        lightmap: None,
+                        reflection_plane: None,
+                        render_layer_mask: 1,
+                    }),
+                    light: None,
+                    camera: None,
+                    environment: None,
+                    animator: None,
+                }
+                .record(0),
+            ],
+            asset_summary: vec![],
+        };
+        assert!(
+            streamer
+                .enqueue_dependencies(&CookedAsset::Section(streamed_section))
+                .is_empty()
+        );
+        assert_eq!(streamer.state(visible_mesh), &AssetLoadState::Missing);
+
+        // Unpartitioned Scene: skips hidden Auto mesh, enqueues visible Auto + hidden AlwaysResident.
+        let mut hidden_rec = RenderBundle {
+            id: 1,
+            parent: None,
+            name: "HiddenCodex".into(),
+            transform: Transform::default(),
+            visible: false,
+            mesh_renderer: Some(MeshRendererData {
+                mesh: hidden_mesh,
+                materials: vec![None],
+                cast_shadow: true,
+                receive_shadow: true,
+                lightmap: None,
+                reflection_plane: None,
+                render_layer_mask: 1,
+            }),
+            light: None,
+            camera: None,
+            environment: None,
+            animator: None,
+        }
+        .record(0);
+        hidden_rec.put(LoadModeSpec {
+            mode: AssetLoadMode::Auto,
+        });
+
+        let mut always_rec = RenderBundle {
+            id: 2,
+            parent: None,
+            name: "Prewarmed".into(),
+            transform: Transform::default(),
+            visible: false,
+            mesh_renderer: Some(MeshRendererData {
+                mesh: always_mesh,
+                materials: vec![None],
+                cast_shadow: true,
+                receive_shadow: true,
+                lightmap: None,
+                reflection_plane: None,
+                render_layer_mask: 1,
+            }),
+            light: None,
+            camera: None,
+            environment: None,
+            animator: None,
+        }
+        .record(1);
+        always_rec.put(LoadModeSpec {
+            mode: AssetLoadMode::AlwaysResident,
+        });
+
+        let visible_rec = RenderBundle {
+            id: 3,
+            parent: None,
+            name: "VisibleProp".into(),
+            transform: Transform::default(),
+            visible: true,
+            mesh_renderer: Some(MeshRendererData {
+                mesh: visible_mesh,
+                materials: vec![None],
+                cast_shadow: true,
+                receive_shadow: true,
+                lightmap: None,
+                reflection_plane: None,
+                render_layer_mask: 1,
+            }),
+            light: None,
+            camera: None,
+            environment: None,
+            animator: None,
+        }
+        .record(2);
+
+        let scene = SceneAsset {
+            name: "Test".into(),
+            entities: vec![hidden_rec, always_rec, visible_rec],
+            ..Default::default()
+        };
+        let added_scene = streamer.enqueue_dependencies(&CookedAsset::Scene(scene));
+        assert!(added_scene.contains(&visible_mesh));
+        assert!(added_scene.contains(&always_mesh));
+        assert!(!added_scene.contains(&hidden_mesh));
     }
 }

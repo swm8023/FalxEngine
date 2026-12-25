@@ -6,6 +6,11 @@ pub use super::ui_asset::{
     UiImageScaleMode, UiJustifyContent, UiLayoutAsset, UiNodeDef, UiOutlineDef, UiOverflowAxis,
     UiPositionType, UiRectDef, UiStyleDef, UiTextAlign, UiTextDef, UiVal, UiWidgetDef,
 };
+pub use super::world_streaming::{
+    DataLayerDef, GroupDesc, LodMetric, SECTION_ASSET_MAGIC, SectionAsset, SectionAssetSummary,
+    SectionId, SpatialAxes, StreamingBoxDesc, StreamingBucketConfig, WORLD_MANIFEST_MAGIC,
+    WorldManifest, WorldPartitionSettings, cell_coord_for_position, select_bucket_index,
+};
 use super::uid::{AssetUid, ResourceKind};
 use crate::foundation::{
     CameraPose, Error, Result, Transform,
@@ -1287,67 +1292,67 @@ pub struct SceneAsset {
     pub entities: Vec<Record>,
 }
 
+pub(super) fn validate_scene_entities(name: &str, entities: &[Record]) -> Result<()> {
+    ensure(entities.len() <= MAX_SCENE_ENTITIES, "too many scene entities")?;
+    let mut doc = Document::new(
+        "scene",
+        AssetUid::deterministic("falx", "validate"),
+        name.to_string(),
+    );
+    doc.entities = entities.to_vec();
+    doc.next_id = entities
+        .iter()
+        .map(|e| e.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    doc.normalize()?;
+    for row in entities {
+        let e = RenderBundle::project(row)?;
+        ensure(e.transform.valid(), "invalid entity transform")?;
+        if let Some(cam) = &e.camera {
+            ensure(cam.pose.valid(), "invalid camera pose")?;
+            ensure(
+                cam.exposure.is_finite() && cam.exposure > 0.0,
+                "invalid exposure",
+            )?;
+        }
+        if let Some(probe) = e.environment.and_then(|e| e.probe) {
+            probe.validate()?;
+        }
+        if let Some(map) = e.mesh_renderer.as_ref().and_then(|m| m.lightmap) {
+            map.validate()?;
+        }
+        if let Some([x, y, z, d]) = e.mesh_renderer.as_ref().and_then(|m| m.reflection_plane) {
+            ensure(
+                d.is_finite() && (x * x + y * y + z * z - 1.0).abs() < 0.001,
+                "reflection plane needs a unit normal and a finite offset",
+            )?;
+        }
+        if let Some(light) = &e.light {
+            ensure(
+                light.intensity.is_finite()
+                    && light.intensity >= 0.0
+                    && light.range.is_finite()
+                    && light.range > 0.0
+                    && (0.0..=10000.).contains(&light.source_radius)
+                    && light
+                        .rect_size
+                        .into_iter()
+                        .all(|v| (0.001..=10000.).contains(&v))
+                    && (0.0..=1.0).contains(&light.baked_diffuse)
+                    && (0.0..=1.0).contains(&light.flicker),
+                "invalid light parameters",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl SceneAsset {
     pub fn validate(&self) -> Result<()> {
         self.post_process.validate()?;
-        ensure(
-            self.entities.len() <= MAX_SCENE_ENTITIES,
-            "too many scene entities",
-        )?;
-        let mut doc = Document::new(
-            "scene",
-            AssetUid::deterministic("falx", "validate"),
-            self.name.clone(),
-        );
-        doc.entities = self.entities.clone();
-        doc.next_id = self
-            .entities
-            .iter()
-            .map(|e| e.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        doc.normalize()?;
-        for row in &self.entities {
-            let e = RenderBundle::project(row)?;
-            ensure(e.transform.valid(), "invalid entity transform")?;
-            if let Some(cam) = &e.camera {
-                ensure(cam.pose.valid(), "invalid camera pose")?;
-                ensure(
-                    cam.exposure.is_finite() && cam.exposure > 0.0,
-                    "invalid exposure",
-                )?;
-            }
-            if let Some(probe) = e.environment.and_then(|e| e.probe) {
-                probe.validate()?;
-            }
-            if let Some(map) = e.mesh_renderer.as_ref().and_then(|m| m.lightmap) {
-                map.validate()?;
-            }
-            if let Some([x, y, z, d]) = e.mesh_renderer.as_ref().and_then(|m| m.reflection_plane) {
-                ensure(
-                    d.is_finite() && (x * x + y * y + z * z - 1.0).abs() < 0.001,
-                    "reflection plane needs a unit normal and a finite offset",
-                )?;
-            }
-            if let Some(light) = &e.light {
-                ensure(
-                    light.intensity.is_finite()
-                        && light.intensity >= 0.0
-                        && light.range.is_finite()
-                        && light.range > 0.0
-                        && (0.0..=10000.).contains(&light.source_radius)
-                        && light
-                            .rect_size
-                            .into_iter()
-                            .all(|v| (0.001..=10000.).contains(&v))
-                        && (0.0..=1.0).contains(&light.baked_diffuse)
-                        && (0.0..=1.0).contains(&light.flicker),
-                    "invalid light parameters",
-                )?;
-            }
-        }
-        Ok(())
+        validate_scene_entities(&self.name, &self.entities)
     }
     pub fn dependencies(&self) -> Vec<AssetUid> {
         self.entities
@@ -1430,6 +1435,8 @@ pub enum CookedAsset {
     UiLayout(UiLayoutAsset),
     Behavior(BehaviorAsset),
     Font(FontAsset),
+    WorldManifest(WorldManifest),
+    Section(SectionAsset),
 }
 
 impl CookedAsset {
@@ -1445,6 +1452,8 @@ impl CookedAsset {
             Self::UiLayout(_) => ResourceKind::UiLayout,
             Self::Behavior(_) => ResourceKind::Behavior,
             Self::Font(_) => ResourceKind::Font,
+            Self::WorldManifest(_) => ResourceKind::WorldManifest,
+            Self::Section(_) => ResourceKind::Section,
         }
     }
 
@@ -1454,6 +1463,8 @@ impl CookedAsset {
             Self::Mesh(m) => m.dependencies(),
             Self::Material(m) => m.dependencies(),
             Self::UiLayout(u) => u.dependencies(),
+            Self::WorldManifest(w) => w.dependencies(),
+            Self::Section(s) => s.dependencies(),
             Self::Texture(_)
             | Self::Ibl(_)
             | Self::ShaderLibrary(_)
@@ -1475,6 +1486,8 @@ impl CookedAsset {
             Self::UiLayout(u) => u.encode(),
             Self::Behavior(s) => s.encode(),
             Self::Font(f) => f.encode(),
+            Self::WorldManifest(w) => w.encode(),
+            Self::Section(s) => s.encode(),
         }
     }
 
@@ -1492,9 +1505,8 @@ impl CookedAsset {
             ResourceKind::UiLayout => Self::UiLayout(UiLayoutAsset::decode(bytes)?),
             ResourceKind::Behavior => Self::Behavior(BehaviorAsset::decode(bytes)?),
             ResourceKind::Font => Self::Font(FontAsset::decode(bytes)?),
-            ResourceKind::WorldManifest | ResourceKind::Section => {
-                return Err(Error(format!("unsupported decode for {kind:?}")));
-            }
+            ResourceKind::WorldManifest => Self::WorldManifest(WorldManifest::decode(bytes)?),
+            ResourceKind::Section => Self::Section(SectionAsset::decode(bytes)?),
         })
     }
 
@@ -1517,6 +1529,8 @@ impl CookedAsset {
                 b if b == UI_LAYOUT_MAGIC => return Ok(ResourceKind::UiLayout),
                 b if b == BEHAVIOR_MAGIC => return Ok(ResourceKind::Behavior),
                 b if b == FONT_MAGIC => return Ok(ResourceKind::Font),
+                b if b == WORLD_MANIFEST_MAGIC => return Ok(ResourceKind::WorldManifest),
+                b if b == SECTION_ASSET_MAGIC => return Ok(ResourceKind::Section),
                 _ => {}
             }
         }
@@ -1577,6 +1591,25 @@ mod tests {
             CookedAsset::Font(FontAsset {
                 name: "fallback".into(),
                 bytes: vec![0, 1, 0, 0],
+            }),
+            CookedAsset::WorldManifest(WorldManifest {
+                world_uid: AssetUid::deterministic("test", "world"),
+                name: "World".into(),
+                lighting_path: LightingPath::default(),
+                post_process: PostProcessSettings::default(),
+                spatial_axes: SpatialAxes::Xz,
+                buckets: StreamingBucketConfig::default_buckets(),
+                data_layers: vec![],
+                persistent_section: AssetUid::deterministic("test", "sec0"),
+                sections: vec![],
+                groups: vec![],
+            }),
+            CookedAsset::Section(SectionAsset {
+                section_id: SectionId::PERSISTENT,
+                name: "Sec0".into(),
+                local_offset: Transform::default(),
+                entities: vec![],
+                asset_summary: vec![],
             }),
         ];
         for sample in samples {

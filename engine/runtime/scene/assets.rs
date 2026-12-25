@@ -1,7 +1,8 @@
 use crate::fileloader::{
     cooked::{
         AnimationClipAsset, BehaviorAsset, CookedAsset, FontAsset, IblAsset, MeshAsset, MeshVertex,
-        ResolvedMaterialV2, SceneAsset, SubMesh, TextureAsset, UiLayoutAsset,
+        ResolvedMaterialV2, SceneAsset, SectionAsset, SubMesh, TextureAsset, UiLayoutAsset,
+        WorldManifest,
     },
     uid::{AssetUid, ResourceKind, builtin_uids},
 };
@@ -243,6 +244,14 @@ fn estimate_font_bytes(f: &FontAsset) -> u64 {
     f.bytes.len() as u64
 }
 
+fn estimate_world_manifest_bytes(w: &WorldManifest) -> u64 {
+    256 + (w.sections.len() as u64) * 128 + (w.groups.len() as u64) * 96
+}
+
+fn estimate_section_bytes(s: &SectionAsset) -> u64 {
+    256 + (s.entities.len() as u64) * 256 + (s.asset_summary.len() as u64) * 32
+}
+
 #[derive(Default)]
 struct AssetStoreInner {
     meshes: SlotTable<MeshAsset>,
@@ -255,6 +264,8 @@ struct AssetStoreInner {
     ui_layouts: SlotTable<UiLayoutAsset>,
     behaviors: SlotTable<BehaviorAsset>,
     fonts: SlotTable<FontAsset>,
+    world_manifests: SlotTable<WorldManifest>,
+    sections: SlotTable<SectionAsset>,
 }
 
 /// Thread-safe runtime store of cooked CPU assets shared across `World`, `RenderScene`, and `GpuResourceCache`.
@@ -390,6 +401,36 @@ impl AssetStore {
         let bytes = estimate_font_bytes(&asset);
         self.inner.write().unwrap().fonts.upsert(uid, asset, bytes)
     }
+    pub fn upsert_world_manifest(
+        &self,
+        uid: AssetUid,
+        asset: Arc<WorldManifest>,
+    ) -> AssetHandle<WorldManifest> {
+        let bytes = estimate_world_manifest_bytes(&asset);
+        self.inner
+            .write()
+            .unwrap()
+            .world_manifests
+            .upsert(uid, asset, bytes)
+    }
+    pub fn upsert_section(
+        &self,
+        uid: AssetUid,
+        asset: Arc<SectionAsset>,
+    ) -> AssetHandle<SectionAsset> {
+        let bytes = estimate_section_bytes(&asset);
+        self.inner
+            .write()
+            .unwrap()
+            .sections
+            .upsert(uid, asset, bytes)
+    }
+    pub fn world_manifest_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<WorldManifest>)> {
+        self.inner.read().unwrap().world_manifests.get_by_uid(uid)
+    }
+    pub fn section_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<SectionAsset>)> {
+        self.inner.read().unwrap().sections.get_by_uid(uid)
+    }
 
     /// Evicts a single non-builtin asset's CPU payload and residency flag while keeping its
     /// slot index stable and monotonic version strictly advancing.
@@ -408,9 +449,9 @@ impl AssetStore {
             ResourceKind::UiLayout => guard.ui_layouts.evict(uid),
             ResourceKind::Behavior => guard.behaviors.evict(uid),
             ResourceKind::Font => guard.fonts.evict(uid),
-            ResourceKind::ShaderLibrary
-            | ResourceKind::WorldManifest
-            | ResourceKind::Section => false,
+            ResourceKind::WorldManifest => guard.world_manifests.evict(uid),
+            ResourceKind::Section => guard.sections.evict(uid),
+            ResourceKind::ShaderLibrary => false,
         }
     }
 
@@ -426,9 +467,9 @@ impl AssetStore {
             ResourceKind::UiLayout => guard.ui_layouts.is_resident(uid),
             ResourceKind::Behavior => guard.behaviors.is_resident(uid),
             ResourceKind::Font => guard.fonts.is_resident(uid),
-            ResourceKind::ShaderLibrary
-            | ResourceKind::WorldManifest
-            | ResourceKind::Section => false,
+            ResourceKind::WorldManifest => guard.world_manifests.is_resident(uid),
+            ResourceKind::Section => guard.sections.is_resident(uid),
+            ResourceKind::ShaderLibrary => false,
         }
     }
 
@@ -444,9 +485,9 @@ impl AssetStore {
             ResourceKind::UiLayout => guard.ui_layouts.cpu_bytes_of(uid),
             ResourceKind::Behavior => guard.behaviors.cpu_bytes_of(uid),
             ResourceKind::Font => guard.fonts.cpu_bytes_of(uid),
-            ResourceKind::ShaderLibrary
-            | ResourceKind::WorldManifest
-            | ResourceKind::Section => 0,
+            ResourceKind::WorldManifest => guard.world_manifests.cpu_bytes_of(uid),
+            ResourceKind::Section => guard.sections.cpu_bytes_of(uid),
+            ResourceKind::ShaderLibrary => 0,
         }
     }
 
@@ -461,6 +502,8 @@ impl AssetStore {
             + guard.ui_layouts.total_cpu_bytes
             + guard.behaviors.total_cpu_bytes
             + guard.fonts.total_cpu_bytes
+            + guard.world_manifests.total_cpu_bytes
+            + guard.sections.total_cpu_bytes
     }
 
     /// Inserts or hot-swaps a cooked asset in place without dirtying any scene entities.
@@ -497,6 +540,12 @@ impl AssetStore {
             }
             CookedAsset::Font(f) => {
                 self.upsert_font(uid, Arc::new(f));
+            }
+            CookedAsset::WorldManifest(w) => {
+                self.upsert_world_manifest(uid, Arc::new(w));
+            }
+            CookedAsset::Section(s) => {
+                self.upsert_section(uid, Arc::new(s));
             }
             CookedAsset::ShaderLibrary(_) => {}
         }

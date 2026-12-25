@@ -11,11 +11,18 @@ pub fn normalize(v: Vec3) -> Vec3 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+fn default_scale() -> [f32; 3] {
+    [1.; 3]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Transform {
+    #[serde(default)]
     pub translation: [f32; 3],
     /// Radians about the fixed X, Y, and Z axes, applied in that order.
+    #[serde(default)]
     pub rotation: [f32; 3],
+    #[serde(default = "default_scale")]
     pub scale: [f32; 3],
 }
 

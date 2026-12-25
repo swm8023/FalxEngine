@@ -8,7 +8,10 @@ use crate::fileloader::{
         UiTextDef, UiWidgetDef,
     },
     uid::AssetUid,
+    world_streaming::LodMetric,
 };
+use crate::foundation::{Result as FalxResult, ensure};
+use crate::scene::lifecycle::AssetLoadMode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 fn default_true() -> bool {
@@ -385,6 +388,204 @@ pub struct AnimatorSpec {
     pub looping: bool,
 }
 
+fn default_sublevel_max_range() -> f32 {
+    256.0
+}
+fn default_lod_max_range() -> f32 {
+    256.0
+}
+fn default_proxy_max_range() -> f32 {
+    1024.0
+}
+fn default_hysteresis_ratio() -> f32 {
+    0.1
+}
+fn default_preload_margin_ratio() -> f32 {
+    0.15
+}
+
+#[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[falx(key = "falx.sub_level", addable)]
+pub struct SubLevelSpec {
+    #[falx(kind = "asset:Scene", label = "子场景")]
+    pub scene: AssetUid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_override: Option<([f32; 3], [f32; 3])>,
+    #[serde(default = "default_sublevel_max_range")]
+    #[falx(min = 1)]
+    pub max_range: f32,
+    #[serde(default)]
+    pub data_layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[falx(kind = "asset:Mesh")]
+    pub proxy_mesh: Option<AssetUid>,
+    #[serde(default, with = "material_slots")]
+    #[falx(kind = "asset:Material")]
+    pub proxy_materials: Vec<Option<AssetUid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[falx(kind = "asset:Scene")]
+    pub proxy_scene: Option<AssetUid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[falx(min = 1)]
+    pub proxy_max_range: Option<f32>,
+    #[serde(default = "default_true")]
+    pub partition_buckets: bool,
+}
+
+impl SubLevelSpec {
+    pub fn validate(&self) -> FalxResult<()> {
+        ensure(!self.scene.is_nil(), "sub_level scene uid cannot be nil")?;
+        ensure(
+            self.max_range.is_finite() && self.max_range > 0.0,
+            "sub_level max_range must be finite and > 0",
+        )?;
+        if let Some((min, max)) = self.bounds_override {
+            ensure(
+                min.into_iter().chain(max).all(f32::is_finite)
+                    && (0..3).all(|i| min[i] <= max[i]),
+                "sub_level bounds_override is invalid",
+            )?;
+        }
+        if let Some(proxy_range) = self.proxy_max_range {
+            ensure(
+                proxy_range.is_finite() && proxy_range > 0.0,
+                "sub_level proxy_max_range must be finite and > 0",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LodLevelSpec {
+    pub mesh: AssetUid,
+    #[serde(default, with = "material_slots")]
+    pub materials: Vec<Option<AssetUid>>,
+    pub threshold: f32,
+}
+
+#[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[falx(key = "falx.lod_group", addable)]
+pub struct LodGroupSpec {
+    #[serde(default)]
+    pub metric: LodMetric,
+    #[serde(default = "default_lod_max_range")]
+    #[falx(min = 1)]
+    pub max_range: f32,
+    #[serde(default = "default_hysteresis_ratio")]
+    #[falx(min = 0, max = 1)]
+    pub hysteresis_ratio: f32,
+    #[serde(default = "default_preload_margin_ratio")]
+    #[falx(min = 0, max = 2)]
+    pub preload_margin_ratio: f32,
+    #[serde(default)]
+    pub levels: Vec<LodLevelSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_group: Option<u32>,
+    #[serde(default)]
+    pub entry_lod: u8,
+}
+
+impl LodGroupSpec {
+    pub fn validate(&self) -> FalxResult<()> {
+        ensure(
+            self.max_range.is_finite() && self.max_range > 0.0,
+            "lod_group max_range must be finite and > 0",
+        )?;
+        ensure(
+            self.hysteresis_ratio.is_finite() && (0.0..=1.0).contains(&self.hysteresis_ratio),
+            "lod_group hysteresis_ratio must be in [0, 1]",
+        )?;
+        ensure(
+            self.preload_margin_ratio.is_finite()
+                && (0.0..=2.0).contains(&self.preload_margin_ratio),
+            "lod_group preload_margin_ratio must be in [0, 2]",
+        )?;
+        if !self.levels.is_empty() {
+            ensure(
+                (self.entry_lod as usize) < self.levels.len(),
+                "lod_group entry_lod out of range",
+            )?;
+            for level in &self.levels {
+                ensure(!level.mesh.is_nil(), "lod_group level mesh cannot be nil")?;
+                ensure(
+                    level.threshold.is_finite() && level.threshold >= 0.0,
+                    "lod_group level threshold must be finite and >= 0",
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[falx(key = "falx.hlod_proxy", addable)]
+pub struct HlodProxySpec {
+    pub group_id: u32,
+    pub own_bounds: ([f32; 3], f32),
+    pub split_threshold: f32,
+    #[serde(default = "default_proxy_max_range")]
+    #[falx(min = 1)]
+    pub max_range: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_group_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_bounds: Option<([f32; 3], f32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_threshold: Option<f32>,
+}
+
+impl HlodProxySpec {
+    pub fn validate(&self) -> FalxResult<()> {
+        ensure(
+            self.own_bounds.0.into_iter().all(f32::is_finite)
+                && self.own_bounds.1.is_finite()
+                && self.own_bounds.1 >= 0.0,
+            "hlod_proxy own_bounds is invalid",
+        )?;
+        ensure(
+            self.split_threshold.is_finite() && self.split_threshold >= 0.0,
+            "hlod_proxy split_threshold must be finite and >= 0",
+        )?;
+        ensure(
+            self.max_range.is_finite() && self.max_range > 0.0,
+            "hlod_proxy max_range must be finite and > 0",
+        )?;
+        if let Some((center, radius)) = self.next_bounds {
+            ensure(
+                center.into_iter().all(f32::is_finite) && radius.is_finite() && radius >= 0.0,
+                "hlod_proxy next_bounds is invalid",
+            )?;
+        }
+        if let Some(t) = self.next_threshold {
+            ensure(
+                t.is_finite() && t >= 0.0,
+                "hlod_proxy next_threshold must be finite and >= 0",
+            )?;
+        }
+        ensure(
+            self.next_group_id != Some(self.group_id),
+            "hlod_proxy cannot chain to its own group_id",
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Component, FalxComponent, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[falx(key = "falx.data_layers", addable)]
+pub struct DataLayersSpec {
+    #[serde(default)]
+    pub layers: Vec<String>,
+}
+
+#[derive(Component, FalxComponent, Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[falx(key = "falx.load_mode", addable)]
+pub struct LoadModeSpec {
+    #[serde(default)]
+    pub mode: AssetLoadMode,
+}
+
 pub(super) fn register(r: &mut Registry) -> crate::foundation::Result<()> {
     r.register::<DisplayName>()?;
     r.register::<Hierarchy>()?;
@@ -406,5 +607,10 @@ pub(super) fn register(r: &mut Registry) -> crate::foundation::Result<()> {
     r.register::<EnvironmentSpec>()?;
     r.register::<AnimatorSpec>()?;
     r.register::<CameraSpec>()?;
+    r.register::<SubLevelSpec>()?;
+    r.register::<LodGroupSpec>()?;
+    r.register::<HlodProxySpec>()?;
+    r.register::<DataLayersSpec>()?;
+    r.register::<LoadModeSpec>()?;
     Ok(())
 }
