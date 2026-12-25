@@ -1373,6 +1373,7 @@ fn validate_geometry_binding_groups_v2(
         "instance",
         "material",
         "materials",
+        "material_heap",
         "surface",
         "mask",
         "base_color_texture",

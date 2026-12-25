@@ -404,7 +404,7 @@ pub struct ReflectedSampler {
 }
 
 /// Complete `@group(1)` GPU layout contract shared identically by `falx-shader-build`,
-/// `GpuResourceCache::MaterialLayoutPool`, and `falx-editor`.
+/// `MaterialHeap`, and `falx-editor`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaterialLayout {
     pub layout_hash: u64,

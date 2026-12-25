@@ -55,145 +55,240 @@ pub struct GpuIbl {
     _textures: Vec<gfx::Texture>,
 }
 
-const INITIAL_MATERIAL_POOL_SLOTS: usize = 32;
+/// Initial global `MaterialHeap` capacity in 16-byte qwords (16384 * 16 = 256 KiB).
+pub const INITIAL_MATERIAL_HEAP_QWORDS: usize = 16384;
+/// Allocation granularity of the global `MaterialHeap` (`vec4<u32>` = 16 bytes).
+pub const MATERIAL_HEAP_BLOCK_BYTES: usize = 16;
 
-/// SRP Batcher 2.0 persistent per-`MaterialLayout` GPU storage buffer pool.
+#[derive(Clone, Copy, Debug)]
+struct HeapAllocation {
+    qword_offset: u32,
+    qword_count: u32,
+    version: u64,
+    layout_hash: u64,
+}
+
+/// Global single persistent GPU `MaterialHeap` (`@group(1) @binding(0) array<vec4<u32>>`).
 ///
-/// Each distinct reflected `MaterialLayout::layout_hash` owns one dynamic-stride SSBO (`stride_bytes`,
-/// 16-byte aligned). Materials with unchanged bytes perform **zero** GPU uploads on steady frames;
-/// modified slots coalesce contiguous dirty runs into minimal `device.upload_buffer` calls.
-pub struct MaterialLayoutPool {
-    pub layout_hash: u64,
-    pub stride_bytes: usize,
-    uid_to_slot: HashMap<AssetUid, u32>,
-    slot_versions: Vec<u64>,
-    slot_count: usize,
+/// Every Surface Shader across the entire engine shares ONE persistent SSBO regardless of its
+/// `MaterialLayout::stride_bytes` (16-byte block granularity). Supports O(1) segregated free-list
+/// recycling, seamless reallocation on layout stride changes, contiguous dirty qword run coalescing,
+/// and 0-upload steady frames.
+#[derive(Default)]
+pub struct MaterialHeap {
+    allocs: HashMap<AssetUid, HeapAllocation>,
+    free_lists: HashMap<u32, Vec<u32>>,
+    used_qwords: usize,
     cpu_bytes: Vec<u8>,
-    slot_dirty: Vec<bool>,
-    dirty_slots: Vec<u32>,
+    qword_dirty: Vec<bool>,
+    dirty_qwords: Vec<u32>,
     gpu_buffer: Option<gfx::Buffer>,
-    gpu_capacity_slots: usize,
+    gpu_capacity_qwords: usize,
     buffer_generation: u64,
     pub last_flush_upload_calls: usize,
     pub last_flush_uploaded_bytes: usize,
 }
 
-impl MaterialLayoutPool {
-    pub fn new(layout_hash: u64, stride_bytes: usize) -> Self {
-        let stride = stride_bytes.max(16);
-        Self {
-            layout_hash,
-            stride_bytes: stride,
-            uid_to_slot: HashMap::new(),
-            slot_versions: Vec::new(),
-            slot_count: 0,
-            cpu_bytes: Vec::new(),
-            slot_dirty: Vec::new(),
-            dirty_slots: Vec::new(),
-            gpu_buffer: None,
-            gpu_capacity_slots: 0,
-            buffer_generation: 0,
-            last_flush_upload_calls: 0,
-            last_flush_uploaded_bytes: 0,
-        }
+impl MaterialHeap {
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn clear(&mut self) {
-        self.uid_to_slot.clear();
-        self.slot_versions.clear();
-        self.slot_count = 0;
+        self.allocs.clear();
+        self.free_lists.clear();
+        self.used_qwords = 0;
         self.cpu_bytes.clear();
-        self.slot_dirty.clear();
-        self.dirty_slots.clear();
+        self.qword_dirty.clear();
+        self.dirty_qwords.clear();
         self.gpu_buffer = None;
-        self.gpu_capacity_slots = 0;
+        self.gpu_capacity_qwords = 0;
         self.buffer_generation = self.buffer_generation.wrapping_add(1);
         self.last_flush_upload_calls = 0;
         self.last_flush_uploaded_bytes = 0;
     }
 
-    /// Returns an existing slot immediately when `version` matches the resident version.
     #[inline]
-    pub fn existing_slot_if_fresh(&self, uid: AssetUid, version: u64) -> Option<u32> {
-        let &slot = self.uid_to_slot.get(&uid)?;
-        (self.slot_versions.get(slot as usize).copied() == Some(version)).then_some(slot)
+    pub fn used_qwords(&self) -> usize {
+        self.used_qwords
     }
 
-    /// Inserts or updates `uid` with reflection-packed `bytes` (`bytes.len() == self.stride_bytes`).
-    pub fn upsert(&mut self, uid: AssetUid, version: u64, bytes: &[u8]) -> u32 {
-        debug_assert_eq!(bytes.len(), self.stride_bytes);
-        let (slot, is_new) = if let Some(&existing) = self.uid_to_slot.get(&uid) {
-            (existing, false)
-        } else {
-            let next = self.slot_count as u32;
-            self.slot_count += 1;
-            self.cpu_bytes.resize(self.cpu_bytes.len() + self.stride_bytes, 0);
-            self.slot_dirty.push(false);
-            self.slot_versions.push(0);
-            self.uid_to_slot.insert(uid, next);
-            (next, true)
+    #[inline]
+    pub fn capacity_qwords(&self) -> usize {
+        self.gpu_capacity_qwords
+    }
+
+    #[inline]
+    pub fn allocation_count(&self) -> usize {
+        self.allocs.len()
+    }
+
+    #[inline]
+    pub fn free_block_count(&self, qword_count: u32) -> usize {
+        self.free_lists.get(&qword_count).map_or(0, Vec::len)
+    }
+
+    #[inline]
+    pub fn buffer_generation(&self) -> u64 {
+        self.buffer_generation
+    }
+
+    #[inline]
+    pub fn gpu_buffer(&self) -> Option<&gfx::Buffer> {
+        self.gpu_buffer.as_ref()
+    }
+
+    /// Returns the existing `qword_offset` immediately when both `layout_hash` and `version` match.
+    #[inline]
+    pub fn existing_offset_if_fresh(
+        &self,
+        uid: AssetUid,
+        layout_hash: u64,
+        version: u64,
+    ) -> Option<u32> {
+        let alloc = self.allocs.get(&uid)?;
+        (alloc.layout_hash == layout_hash && alloc.version == version)
+            .then_some(alloc.qword_offset)
+    }
+
+    /// Releases a material's heap block back to its segregated free-list bucket for O(1) reuse.
+    pub fn free(&mut self, uid: AssetUid) -> bool {
+        let Some(old) = self.allocs.remove(&uid) else {
+            return false;
         };
-        let idx = slot as usize;
-        self.slot_versions[idx] = version;
-        let byte_start = idx * self.stride_bytes;
-        let byte_end = byte_start + self.stride_bytes;
-        if is_new || self.cpu_bytes[byte_start..byte_end] != bytes[..] {
-            self.cpu_bytes[byte_start..byte_end].copy_from_slice(bytes);
-            if !self.slot_dirty[idx] {
-                self.slot_dirty[idx] = true;
-                self.dirty_slots.push(slot);
+        self.free_lists
+            .entry(old.qword_count)
+            .or_default()
+            .push(old.qword_offset);
+        true
+    }
+
+    fn alloc_block(&mut self, qword_count: u32) -> u32 {
+        if let Some(bucket) = self.free_lists.get_mut(&qword_count)
+            && let Some(reused) = bucket.pop()
+        {
+            return reused;
+        }
+        let offset = self.used_qwords as u32;
+        self.used_qwords += qword_count as usize;
+        self.cpu_bytes
+            .resize(self.used_qwords * MATERIAL_HEAP_BLOCK_BYTES, 0);
+        self.qword_dirty.resize(self.used_qwords, false);
+        offset
+    }
+
+    /// Inserts or updates `uid` with reflection-packed 16-byte-aligned `bytes`, returning its
+    /// `qword_offset` (passed into `DrawInstance.material_index` for `falx_load_material`).
+    ///
+    /// If `uid` switches to a shader with a different `stride_bytes`, its previous block is
+    /// immediately returned to the segregated free-list and a new block is allocated.
+    pub fn upsert(
+        &mut self,
+        uid: AssetUid,
+        layout_hash: u64,
+        version: u64,
+        bytes: &[u8],
+    ) -> u32 {
+        let aligned_len = bytes.len().max(MATERIAL_HEAP_BLOCK_BYTES);
+        debug_assert!(aligned_len.is_multiple_of(MATERIAL_HEAP_BLOCK_BYTES));
+        let qword_count = (aligned_len / MATERIAL_HEAP_BLOCK_BYTES) as u32;
+
+        let (qword_offset, is_new_block) = match self.allocs.get(&uid).copied() {
+            Some(existing) if existing.qword_count == qword_count => {
+                (existing.qword_offset, false)
+            }
+            Some(existing) => {
+                self.free_lists
+                    .entry(existing.qword_count)
+                    .or_default()
+                    .push(existing.qword_offset);
+                (self.alloc_block(qword_count), true)
+            }
+            None => (self.alloc_block(qword_count), true),
+        };
+
+        self.allocs.insert(
+            uid,
+            HeapAllocation {
+                qword_offset,
+                qword_count,
+                version,
+                layout_hash,
+            },
+        );
+
+        let base_q = qword_offset as usize;
+        for dq in 0..(qword_count as usize) {
+            let src_start = dq * MATERIAL_HEAP_BLOCK_BYTES;
+            let src_slice = if src_start + MATERIAL_HEAP_BLOCK_BYTES <= bytes.len() {
+                &bytes[src_start..src_start + MATERIAL_HEAP_BLOCK_BYTES]
+            } else {
+                &[0u8; MATERIAL_HEAP_BLOCK_BYTES]
+            };
+            let dst_q = base_q + dq;
+            let dst_start = dst_q * MATERIAL_HEAP_BLOCK_BYTES;
+            let dst_end = dst_start + MATERIAL_HEAP_BLOCK_BYTES;
+            if is_new_block || self.cpu_bytes[dst_start..dst_end] != *src_slice {
+                self.cpu_bytes[dst_start..dst_end].copy_from_slice(src_slice);
+                if !self.qword_dirty[dst_q] {
+                    self.qword_dirty[dst_q] = true;
+                    self.dirty_qwords.push(dst_q as u32);
+                }
             }
         }
-        slot
+        qword_offset
     }
 
-    /// Allocates/grows the SSBO if needed and uploads strictly coalesced contiguous dirty slot runs.
+    /// Allocates/grows the single global SSBO if needed and uploads strictly coalesced contiguous
+    /// dirty qword runs. Steady frames perform zero GPU uploads.
     pub fn flush(&mut self, device: &dyn gpu::Device) -> Result<Option<(gfx::Buffer, u64)>> {
         self.last_flush_upload_calls = 0;
         self.last_flush_uploaded_bytes = 0;
 
-        if self.slot_count == 0 {
-            self.dirty_slots.clear();
+        if self.used_qwords == 0 {
+            self.dirty_qwords.clear();
             return Ok(self
                 .gpu_buffer
                 .as_ref()
                 .map(|b| (b.clone(), self.buffer_generation)));
         }
 
-        let stride = self.stride_bytes as u64;
+        let block = MATERIAL_HEAP_BLOCK_BYTES as u64;
         let max_bytes = device.capabilities().max_buffer_size;
-        let needed_bytes = (self.slot_count as u64)
-            .checked_mul(stride)
-            .ok_or_else(|| Error("MaterialLayoutPool byte overflow".into()))?;
+        let needed_bytes = (self.used_qwords as u64)
+            .checked_mul(block)
+            .ok_or_else(|| Error("MaterialHeap byte overflow".into()))?;
         if needed_bytes > max_bytes {
             return Err(Error(
-                "MaterialLayoutPool exceeds device max_buffer_size".into(),
+                "MaterialHeap exceeds device max_buffer_size".into(),
             ));
         }
 
-        let need_alloc = self.gpu_buffer.is_none() || self.gpu_capacity_slots < self.slot_count;
+        let need_alloc = self.gpu_buffer.is_none() || self.gpu_capacity_qwords < self.used_qwords;
         if need_alloc {
-            let max_slots = (max_bytes / stride) as usize;
-            let mut next_cap = self.gpu_capacity_slots.max(INITIAL_MATERIAL_POOL_SLOTS);
-            while next_cap < self.slot_count {
+            let max_qwords = (max_bytes / block) as usize;
+            let mut next_cap = self
+                .gpu_capacity_qwords
+                .max(INITIAL_MATERIAL_HEAP_QWORDS.min(max_qwords.max(1)));
+            while next_cap < self.used_qwords {
                 next_cap = next_cap.saturating_mul(2);
             }
-            next_cap = next_cap.min(max_slots).max(self.slot_count);
-            let alloc_bytes = (next_cap as u64) * stride;
+            next_cap = next_cap.min(max_qwords).max(self.used_qwords);
+            let alloc_bytes = (next_cap as u64) * block;
             let buffer = device.labeled_buffer(
-                "FalxMaterialPool",
+                "FalxMaterialHeap",
                 alloc_bytes,
                 gpu::BufferUsage::STORAGE | gpu::BufferUsage::COPY_DST,
             )?;
-            let total_bytes = self.slot_count * self.stride_bytes;
+            let total_bytes = self.used_qwords * MATERIAL_HEAP_BLOCK_BYTES;
             device.upload_buffer(&buffer, 0, &self.cpu_bytes[..total_bytes])?;
             self.gpu_buffer = Some(buffer);
-            self.gpu_capacity_slots = next_cap;
+            self.gpu_capacity_qwords = next_cap;
             self.buffer_generation = self.buffer_generation.wrapping_add(1).max(1);
-            for d in &mut self.slot_dirty {
+            for d in &mut self.qword_dirty {
                 *d = false;
             }
-            self.dirty_slots.clear();
+            self.dirty_qwords.clear();
             self.last_flush_upload_calls = 1;
             self.last_flush_uploaded_bytes = total_bytes;
             return Ok(Some((
@@ -202,34 +297,34 @@ impl MaterialLayoutPool {
             )));
         }
 
-        if self.dirty_slots.is_empty() {
+        if self.dirty_qwords.is_empty() {
             return Ok(Some((
                 self.gpu_buffer.as_ref().unwrap().clone(),
                 self.buffer_generation,
             )));
         }
 
-        let buf = self.gpu_buffer.as_ref().expect("material pool allocated");
-        self.dirty_slots.sort_unstable();
+        let buf = self.gpu_buffer.as_ref().expect("material heap allocated");
+        self.dirty_qwords.sort_unstable();
 
         let mut run_start: Option<usize> = None;
         let mut run_end: usize = 0;
 
         let mut upload_run = |start: usize, end: usize| -> Result<()> {
-            let byte_start = start * self.stride_bytes;
-            let byte_end = (end + 1) * self.stride_bytes;
+            let byte_start = start * MATERIAL_HEAP_BLOCK_BYTES;
+            let byte_end = (end + 1) * MATERIAL_HEAP_BLOCK_BYTES;
             device.upload_buffer(buf, byte_start as u64, &self.cpu_bytes[byte_start..byte_end])?;
             self.last_flush_upload_calls += 1;
             self.last_flush_uploaded_bytes += byte_end - byte_start;
             Ok(())
         };
 
-        for &slot_u32 in &self.dirty_slots {
-            let idx = slot_u32 as usize;
-            if !self.slot_dirty.get(idx).copied().unwrap_or(false) {
+        for &q_u32 in &self.dirty_qwords {
+            let idx = q_u32 as usize;
+            if !self.qword_dirty.get(idx).copied().unwrap_or(false) {
                 continue;
             }
-            self.slot_dirty[idx] = false;
+            self.qword_dirty[idx] = false;
             match run_start {
                 None => {
                     run_start = Some(idx);
@@ -248,14 +343,14 @@ impl MaterialLayoutPool {
         if let Some(start) = run_start {
             upload_run(start, run_end)?;
         }
-        self.dirty_slots.clear();
+        self.dirty_qwords.clear();
         Ok(Some((buf.clone(), self.buffer_generation)))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum MaterialSlotKey {
-    PoolBuffer(u64, u64),
+    HeapBuffer(u64),
     Texture(AssetUid, u64),
     FallbackTexture(u8, u8),
     Sampler(MaterialSamplerDesc),
@@ -264,7 +359,6 @@ enum MaterialSlotKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct MaterialGroupV2Key {
     layout_key: usize,
-    layout_hash: u64,
     slots: Vec<(u32, MaterialSlotKey)>,
 }
 
@@ -308,8 +402,8 @@ pub struct GpuResourceCache {
     meshes: HashMap<AssetUid, SharedGpuMesh>,
     textures: HashMap<AssetUid, GpuTexture>,
     ibls: HashMap<AssetUid, GpuIbl>,
-    material_pools: HashMap<u64, MaterialLayoutPool>,
-    material_pool_gens: HashMap<u64, u64>,
+    material_heap: MaterialHeap,
+    material_heap_gen: u64,
     material_groups_v2: HashMap<MaterialGroupV2Key, CachedMaterialGroupV2>,
     custom_samplers: HashMap<MaterialSamplerDesc, gfx::Sampler>,
     next_material_group_sort_id: u32,
@@ -324,8 +418,8 @@ impl GpuResourceCache {
             self.skinning = Default::default();
             self.textures.clear();
             self.ibls.clear();
-            self.material_pools.clear();
-            self.material_pool_gens.clear();
+            self.material_heap.clear();
+            self.material_heap_gen = 0;
             self.material_groups_v2.clear();
             self.custom_samplers.clear();
             self.next_material_group_sort_id = 0;
@@ -341,15 +435,19 @@ impl GpuResourceCache {
         self.material_groups_v2.clear();
     }
 
-    /// Clears material SSBO pools (e.g. when a shader's `MaterialLayout` changes on hot reload).
-    pub fn clear_material_pools(&mut self) {
-        self.material_pools.clear();
-        self.material_pool_gens.clear();
+    /// Clears the global `MaterialHeap` and cached `@group(1)` BindGroups.
+    pub fn clear_material_heap(&mut self) {
+        self.material_heap.clear();
+        self.material_heap_gen = 0;
         self.material_groups_v2.clear();
     }
 
-    pub fn material_pool(&self, layout_hash: u64) -> Option<&MaterialLayoutPool> {
-        self.material_pools.get(&layout_hash)
+    pub fn material_heap(&self) -> &MaterialHeap {
+        &self.material_heap
+    }
+
+    pub fn material_heap_mut(&mut self) -> &mut MaterialHeap {
+        &mut self.material_heap
     }
 
     #[inline]
@@ -490,8 +588,9 @@ impl GpuResourceCache {
         Ok((def, ver, mat))
     }
 
-    /// Reflection-driven sync of one Material 2.0 instance into its `MaterialLayoutPool`.
-    /// Steady frames with unchanged versions skip packing and mark zero slots dirty.
+    /// Reflection-driven sync of one Material 2.0 instance into the global `MaterialHeap`.
+    /// Returns `(resolved_uid, version, asset, qword_offset)`.
+    /// Steady frames with unchanged `(layout_hash, version)` skip packing and mark zero qwords dirty.
     pub fn sync_material_v2(
         &mut self,
         store: &AssetStore,
@@ -499,37 +598,31 @@ impl GpuResourceCache {
         layout: &MaterialLayout,
     ) -> Result<(AssetUid, u64, Arc<ResolvedMaterialV2>, u32)> {
         let (resolved_uid, ver, asset) = Self::resolve_material_asset(store, uid)?;
-        let pool = self
-            .material_pools
-            .entry(layout.layout_hash)
-            .or_insert_with(|| {
-                MaterialLayoutPool::new(layout.layout_hash, layout.stride_bytes as usize)
-            });
-        let slot = if let Some(existing) = pool.existing_slot_if_fresh(resolved_uid, ver) {
+        let qword_offset = if let Some(existing) = self
+            .material_heap
+            .existing_offset_if_fresh(resolved_uid, layout.layout_hash, ver)
+        {
             existing
         } else {
             let packed = layout.pack_material_bytes(&asset.params);
-            pool.upsert(resolved_uid, ver, &packed)
+            self.material_heap
+                .upsert(resolved_uid, layout.layout_hash, ver, &packed)
         };
-        Ok((resolved_uid, ver, asset, slot))
+        Ok((resolved_uid, ver, asset, qword_offset))
     }
 
-    /// Flushes dirty slots in `layout_hash`'s `MaterialLayoutPool`.
-    pub fn flush_material_pool(
+    /// Flushes all dirty qwords in the single global `MaterialHeap` in coalesced runs.
+    /// Automatically invalidates cached `@group(1)` BindGroups if the backing GPU buffer grew.
+    pub fn flush_material_heap(
         &mut self,
         device: &dyn gpu::Device,
-        layout_hash: u64,
     ) -> Result<Option<(gfx::Buffer, u64)>> {
-        let Some(pool) = self.material_pools.get_mut(&layout_hash) else {
-            return Ok(None);
-        };
-        let flushed = pool.flush(device)?;
-        if let Some((_, pool_gen)) = &flushed {
-            let prev = self.material_pool_gens.insert(layout_hash, *pool_gen);
-            if prev.is_some_and(|old| old != *pool_gen) {
-                self.material_groups_v2
-                    .retain(|k, _| k.layout_hash != layout_hash);
+        let flushed = self.material_heap.flush(device)?;
+        if let Some((_, heap_gen)) = &flushed {
+            if self.material_heap_gen != 0 && self.material_heap_gen != *heap_gen {
+                self.material_groups_v2.clear();
             }
+            self.material_heap_gen = *heap_gen;
         }
         Ok(flushed)
     }
@@ -565,14 +658,15 @@ impl GpuResourceCache {
 
     /// 100% reflection-driven `@group(1)` Material BindGroup builder & cache.
     ///
-    /// - `@binding(0)` (`materials` SSBO) binds the per-`layout_hash` `MaterialLayoutPool`.
+    /// - `@binding(0)` (`material_heap` SSBO) binds the single global `MaterialHeap`.
     /// - Reflected textures (`Texture2D`, `TextureCube`, `Texture2DArray`, `Texture3D`) bind the
     ///   material's assigned texture or the shader's declared `TextureFallback` (`white`/`black`/
     ///   `flat_normal`/`orm`/`error_magenta`) with dimension verification — ZERO silent `views[0]`
     ///   fallback!
     /// - Reflected custom samplers bind from `mat.samplers` or `ReflectedSampler::default_desc`.
-    /// - Materials sharing identical `(pool_gen, texture_versions, custom_samplers)` share ONE
-    ///   BindGroup and `sort_id`, indexing their uniforms via `DrawInstance.material_index`.
+    /// - Materials sharing identical `(layout_key, heap_gen, texture_versions, custom_samplers)`
+    ///   share ONE BindGroup and `sort_id`, indexing their uniforms via `DrawInstance.material_index`
+    ///   (`qword_offset`).
     #[allow(clippy::too_many_arguments)]
     pub fn material_v2_group(
         &mut self,
@@ -586,11 +680,20 @@ impl GpuResourceCache {
         if group1_bindings.is_empty() {
             return Ok((self.fallbacks().empty_bind_group.clone(), 0, 0));
         }
-        let (_resolved_uid, _ver, asset, storage_slot) =
-            self.sync_material_v2(store, uid, material_layout)?;
-        let (pool_buf, pool_gen) = self
-            .flush_material_pool(device, material_layout.layout_hash)?
-            .ok_or_else(|| Error("MaterialLayoutPool not allocated".into()))?;
+        let needs_heap = group1_bindings
+            .iter()
+            .any(|b| matches!(b.kind, BindingKind::Storage { .. } | BindingKind::Uniform));
+        let (asset, qword_offset, heap_binding) = if needs_heap {
+            let (_resolved_uid, _ver, asset, qword_offset) =
+                self.sync_material_v2(store, uid, material_layout)?;
+            let (heap_buf, heap_gen) = self
+                .flush_material_heap(device)?
+                .ok_or_else(|| Error("MaterialHeap not allocated".into()))?;
+            (asset, qword_offset, Some((heap_buf, heap_gen)))
+        } else {
+            let (_resolved_uid, _ver, asset) = Self::resolve_material_asset(store, uid)?;
+            (asset, 0u32, None)
+        };
 
         // Resolve every reflected binding slot into a typed resource + deterministic cache key.
         enum ResolvedResource {
@@ -606,11 +709,11 @@ impl GpuResourceCache {
         for b in group1_bindings {
             match b.kind {
                 BindingKind::Storage { .. } | BindingKind::Uniform => {
-                    slot_keys.push((
-                        b.binding,
-                        MaterialSlotKey::PoolBuffer(material_layout.layout_hash, pool_gen),
-                    ));
-                    resolved_entries.push((b.binding, ResolvedResource::Buffer(pool_buf.clone())));
+                    let (heap_buf, heap_gen) = heap_binding
+                        .as_ref()
+                        .expect("heap_binding resolved when needs_heap is true");
+                    slot_keys.push((b.binding, MaterialSlotKey::HeapBuffer(*heap_gen)));
+                    resolved_entries.push((b.binding, ResolvedResource::Buffer(heap_buf.clone())));
                 }
                 BindingKind::Texture2D
                 | BindingKind::TextureCube
@@ -680,11 +783,10 @@ impl GpuResourceCache {
 
         let cache_key = MaterialGroupV2Key {
             layout_key: group1_layout.resource_key(),
-            layout_hash: material_layout.layout_hash,
             slots: slot_keys,
         };
         if let Some(hit) = self.material_groups_v2.get(&cache_key) {
-            return Ok((hit.bindings.clone(), storage_slot, hit.sort_id));
+            return Ok((hit.bindings.clone(), qword_offset, hit.sort_id));
         }
 
         let gpu_entries: Vec<gpu::BindingEntry<'_>> = resolved_entries
@@ -709,7 +811,7 @@ impl GpuResourceCache {
                 _layout: group1_layout.clone(),
             },
         );
-        Ok((bindings, storage_slot, sort_id))
+        Ok((bindings, qword_offset, sort_id))
     }
 }
 
@@ -1390,97 +1492,136 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn material_layout_pool_packs_dynamic_stride_coalesces_dirty_and_zero_uploads_steady() {
-        let device = FakeDevice::default_wgpu_like();
-        let store = AssetStore::default();
-        let mut cache = GpuResourceCache::default();
-        cache.ensure_device(&device).unwrap();
-
-        let layout = sample_custom_layout();
-        assert_eq!(layout.stride_bytes, 32);
-
-        let uid_a = AssetUid::deterministic("test.pool2", "a");
-        let uid_b = AssetUid::deterministic("test.pool2", "b");
-        let mut mat_a = ResolvedMaterialV2::default_standard_lit();
-        mat_a
-            .params
-            .insert("tint".into(), ParamValue::Vec4([1.0, 0.2, 0.2, 1.0]));
-        let mut mat_b = ResolvedMaterialV2::default_standard_lit();
-        mat_b
-            .params
-            .insert("roughness".into(), ParamValue::F32(0.8));
-        store.upsert_material(uid_a, Arc::new(mat_a));
-        store.upsert_material(uid_b, Arc::new(mat_b.clone()));
-
-        device.clear_buffer_uploads();
-        let (_, _, _, slot_a) = cache.sync_material_v2(&store, uid_a, &layout).unwrap();
-        let (_, _, _, slot_b) = cache.sync_material_v2(&store, uid_b, &layout).unwrap();
-        assert_ne!(slot_a, slot_b);
-
-        let (buf1, gen1) = cache
-            .flush_material_pool(&device, layout.layout_hash)
-            .unwrap()
-            .expect("pool allocated");
-        let pool = cache.material_pool(layout.layout_hash).unwrap();
-        assert_eq!(pool.last_flush_upload_calls, 1);
-        assert_eq!(pool.last_flush_uploaded_bytes, 64);
-
-        // Steady frame: zero uploads.
-        device.clear_buffer_uploads();
-        let _ = cache.sync_material_v2(&store, uid_a, &layout).unwrap();
-        let _ = cache.sync_material_v2(&store, uid_b, &layout).unwrap();
-        let (buf2, gen2) = cache
-            .flush_material_pool(&device, layout.layout_hash)
-            .unwrap()
-            .expect("pool exists");
-        assert!(buf1.same_resource(&buf2));
-        assert_eq!(gen1, gen2);
-        assert_eq!(
-            cache
-                .material_pool(layout.layout_hash)
-                .unwrap()
-                .last_flush_upload_calls,
-            0
-        );
-        assert!(device.buffer_uploads.borrow().is_empty());
-
-        // Edit only mat_b: uploads strictly 1 dirty slot (32 bytes at slot_b * 32).
-        mat_b
-            .params
-            .insert("roughness".into(), ParamValue::F32(0.15));
-        store.upsert_material(uid_b, Arc::new(mat_b));
-        device.clear_buffer_uploads();
-        let _ = cache.sync_material_v2(&store, uid_a, &layout).unwrap();
-        let _ = cache.sync_material_v2(&store, uid_b, &layout).unwrap();
-        cache
-            .flush_material_pool(&device, layout.layout_hash)
-            .unwrap();
-        let pool = cache.material_pool(layout.layout_hash).unwrap();
-        assert_eq!(pool.last_flush_upload_calls, 1);
-        assert_eq!(pool.last_flush_uploaded_bytes, 32);
-        assert_eq!(
-            device.buffer_uploads.borrow()[0],
-            ("FalxMaterialPool".into(), (slot_b as usize * 32) as u64, 32)
-        );
+    fn layout_with_stride(name_prefix: &str, vec4_count: usize) -> MaterialLayout {
+        let decls: Vec<ParamDeclInput> = (0..vec4_count)
+            .map(|i| ParamDeclInput {
+                name: format!("{name_prefix}_v{i}"),
+                ty: ParamType::Vec4,
+                default_value: ParamValue::Vec4([i as f32, 0.0, 0.0, 1.0]),
+            })
+            .collect();
+        MaterialLayout::build(&decls, vec![], vec![]).unwrap()
     }
 
     #[test]
-    fn dynamic_group1_shares_bind_groups_uses_diagnostic_fallbacks_and_invalidates_on_tex_swap() {
+    fn material_heap_packs_multi_layout_recycles_blocks_coalesces_dirty_and_zero_uploads_steady() {
+        let device = FakeDevice::default_wgpu_like();
+        let store = AssetStore::default();
+        let mut cache = GpuResourceCache::default();
+        cache.ensure_device(&device).unwrap();
+
+        // Three distinct shader layouts: 48 B (3 qwords), 80 B (5 qwords), 256 B (16 qwords).
+        let layout_48 = layout_with_stride("a", 3);
+        let layout_80 = layout_with_stride("b", 5);
+        let layout_256 = layout_with_stride("c", 16);
+        assert_eq!(layout_48.stride_bytes, 48);
+        assert_eq!(layout_80.stride_bytes, 80);
+        assert_eq!(layout_256.stride_bytes, 256);
+
+        let uid_a = AssetUid::deterministic("test.heap", "a_48");
+        let uid_b = AssetUid::deterministic("test.heap", "b_80");
+        let uid_c = AssetUid::deterministic("test.heap", "c_256");
+        let mut mat_a = ResolvedMaterialV2::default_standard_lit();
+        mat_a.params.insert("a_v0".into(), ParamValue::Vec4([1.0, 0.2, 0.2, 1.0]));
+        let mut mat_b = ResolvedMaterialV2::default_standard_lit();
+        mat_b.params.insert("b_v0".into(), ParamValue::Vec4([0.2, 0.8, 0.2, 1.0]));
+        let mut mat_c = ResolvedMaterialV2::default_standard_lit();
+        mat_c.params.insert("c_v0".into(), ParamValue::Vec4([0.2, 0.2, 0.9, 1.0]));
+        store.upsert_material(uid_a, Arc::new(mat_a.clone()));
+        store.upsert_material(uid_b, Arc::new(mat_b.clone()));
+        store.upsert_material(uid_c, Arc::new(mat_c.clone()));
+
+        device.clear_buffer_uploads();
+        let (_, _, _, off_a) = cache.sync_material_v2(&store, uid_a, &layout_48).unwrap();
+        let (_, _, _, off_b) = cache.sync_material_v2(&store, uid_b, &layout_80).unwrap();
+        let (_, _, _, off_c) = cache.sync_material_v2(&store, uid_c, &layout_256).unwrap();
+        assert_eq!((off_a, off_b, off_c), (0, 3, 8));
+
+        let (buf1, gen1) = cache
+            .flush_material_heap(&device)
+            .unwrap()
+            .expect("heap allocated");
+        assert_eq!(cache.material_heap().last_flush_upload_calls, 1);
+        assert_eq!(cache.material_heap().last_flush_uploaded_bytes, 48 + 80 + 256);
+        let heap_buf_count = device
+            .created_buffers
+            .borrow()
+            .iter()
+            .filter(|(label, _, _)| label == "FalxMaterialHeap")
+            .count();
+        assert_eq!(heap_buf_count, 1, "all layouts must share ONE single MaterialHeap GPU buffer");
+
+        // Steady frame: zero uploads, same buffer & generation.
+        device.clear_buffer_uploads();
+        assert_eq!(cache.sync_material_v2(&store, uid_a, &layout_48).unwrap().3, off_a);
+        assert_eq!(cache.sync_material_v2(&store, uid_b, &layout_80).unwrap().3, off_b);
+        assert_eq!(cache.sync_material_v2(&store, uid_c, &layout_256).unwrap().3, off_c);
+        let (buf2, gen2) = cache
+            .flush_material_heap(&device)
+            .unwrap()
+            .expect("heap exists");
+        assert!(buf1.same_resource(&buf2));
+        assert_eq!(gen1, gen2);
+        assert_eq!(cache.material_heap().last_flush_upload_calls, 0);
+        assert!(device.buffer_uploads.borrow().is_empty());
+
+        // Edit contiguous materials A (0..3) and B (3..8): coalesces into 1 tight upload (16 B * 1 or full changed qwords).
+        mat_a.params.insert("a_v2".into(), ParamValue::Vec4([9.0, 8.0, 7.0, 6.0]));
+        mat_b.params.insert("b_v0".into(), ParamValue::Vec4([0.5, 0.5, 0.5, 1.0]));
+        store.upsert_material(uid_a, Arc::new(mat_a.clone()));
+        store.upsert_material(uid_b, Arc::new(mat_b.clone()));
+        device.clear_buffer_uploads();
+        let _ = cache.sync_material_v2(&store, uid_a, &layout_48).unwrap();
+        let _ = cache.sync_material_v2(&store, uid_b, &layout_80).unwrap();
+        let _ = cache.sync_material_v2(&store, uid_c, &layout_256).unwrap();
+        cache.flush_material_heap(&device).unwrap();
+        // qword 2 (a_v2) and qword 3 (b_v0) are contiguous -> ONE coalesced 32-byte upload at byte offset 32!
+        assert_eq!(cache.material_heap().last_flush_upload_calls, 1);
+        assert_eq!(cache.material_heap().last_flush_uploaded_bytes, 32);
+        assert_eq!(
+            device.buffer_uploads.borrow()[0],
+            ("FalxMaterialHeap".into(), 32, 32)
+        );
+
+        // Stride-change reallocation: uid_a switches from 48 B (3 qwords) to 80 B (5 qwords).
+        // Old 3-qword block at offset 0 returns immediately to free_lists[3] and is reused by uid_d!
+        let (_, _, _, off_a_switched) = cache.sync_material_v2(&store, uid_a, &layout_80).unwrap();
+        assert_eq!(off_a_switched, 24, "switched stride allocates new 5-qword block");
+        assert_eq!(cache.material_heap().free_block_count(3), 1);
+
+        let uid_d = AssetUid::deterministic("test.heap", "d_reused_48");
+        store.upsert_material(uid_d, Arc::new(ResolvedMaterialV2::default_standard_lit()));
+        let (_, _, _, off_d) = cache.sync_material_v2(&store, uid_d, &layout_48).unwrap();
+        assert_eq!(off_d, 0, "segregated free-list must immediately recycle freed 3-qword block");
+        assert_eq!(cache.material_heap().free_block_count(3), 0);
+
+        // Explicit free() + re-insert recycles exact offset without growing used_qwords.
+        let used_before = cache.material_heap().used_qwords();
+        assert!(cache.material_heap_mut().free(uid_c));
+        let uid_e = AssetUid::deterministic("test.heap", "e_reused_256");
+        store.upsert_material(uid_e, Arc::new(ResolvedMaterialV2::default_standard_lit()));
+        let (_, _, _, off_e) = cache.sync_material_v2(&store, uid_e, &layout_256).unwrap();
+        assert_eq!(off_e, off_c);
+        assert_eq!(cache.material_heap().used_qwords(), used_before);
+    }
+
+    #[test]
+    fn dynamic_group1_shares_bind_groups_across_layouts_and_invalidates_on_tex_swap() {
         let device = FakeDevice::default_wgpu_like();
         let store = AssetStore::default();
         let mut cache = GpuResourceCache::default();
         cache.ensure_device(&device).unwrap();
 
         let layout = sample_custom_layout();
+        let layout_other = layout_with_stride("other", 5);
         let group1_bindings = vec![
             Binding {
-                name: "materials".into(),
+                name: "material_heap".into(),
                 group: 1,
                 binding: 0,
                 kind: BindingKind::Storage { read_only: true },
                 stages: vec![Stage::Vertex, Stage::Fragment],
-                minimum_size: None,
+                minimum_size: Some(16),
                 fields: vec![],
             },
             Binding {
@@ -1535,6 +1676,14 @@ mod tests {
                 ),
             ])
             .unwrap();
+        let g1_heap_only_bindings = vec![group1_bindings[0].clone()];
+        let g1_heap_only_layout = device
+            .bind_group_layout(&[gpu::BindingLayoutEntry::new(
+                0,
+                gpu::ShaderStages::VERTEX | gpu::ShaderStages::FRAGMENT,
+                gpu::BindingKind::Storage { read_only: true },
+            )])
+            .unwrap();
 
         let make_tex = |rgba: [u8; 4]| {
             Arc::new(TextureAsset {
@@ -1556,6 +1705,7 @@ mod tests {
 
         let uid_a = AssetUid::deterministic("test.g1v2", "mat_a");
         let uid_b = AssetUid::deterministic("test.g1v2", "mat_b");
+        let uid_c = AssetUid::deterministic("test.g1v2", "mat_c");
         let mut mat_a = ResolvedMaterialV2::default_standard_lit();
         mat_a.textures.insert("albedo_map".into(), Some(tex_uid));
         let mut mat_b = ResolvedMaterialV2::default_standard_lit();
@@ -1565,6 +1715,7 @@ mod tests {
             .insert("roughness".into(), ParamValue::F32(0.9));
         store.upsert_material(uid_a, Arc::new(mat_a));
         store.upsert_material(uid_b, Arc::new(mat_b));
+        store.upsert_material(uid_c, Arc::new(ResolvedMaterialV2::default_standard_lit()));
 
         // Different params + identical textures share ONE @group(1) BindGroup & sort_id!
         let (ga, slot_a, sort_a) = cache
@@ -1576,6 +1727,17 @@ mod tests {
         assert!(ga.same_resource(&gb));
         assert_eq!(sort_a, sort_b);
         assert_ne!(slot_a, slot_b);
+
+        // Two DIFFERENT shader layouts (32 B vs 80 B) sharing the same heap-only BindGroupLayout
+        // share ONE @group(1) BindGroup backed by the single MaterialHeap!
+        let (gh1, _, sort_h1) = cache
+            .material_v2_group(&device, &store, uid_a, &layout, &g1_heap_only_layout, &g1_heap_only_bindings)
+            .unwrap();
+        let (gh2, _, sort_h2) = cache
+            .material_v2_group(&device, &store, uid_c, &layout_other, &g1_heap_only_layout, &g1_heap_only_bindings)
+            .unwrap();
+        assert!(gh1.same_resource(&gh2));
+        assert_eq!(sort_h1, sort_h2);
 
         // Hot-swapping texture invalidates BindGroup via monotonic version.
         store.upsert_texture(tex_uid, make_tex([0, 255, 0, 255]));

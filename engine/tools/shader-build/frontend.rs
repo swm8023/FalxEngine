@@ -290,7 +290,15 @@ fn expr_to_param_value(expr: &Expression, ty: ParamType) -> Option<ParamValue> {
             }
             _ => expr_to_f32(expr).map(|v| ParamValue::Vec4([v, v, v, v])),
         },
-        ParamType::Mat4 => None,
+        ParamType::Mat4 => match expr {
+            Expression::FunctionCall(call) => {
+                let vals: Option<Vec<f32>> =
+                    call.arguments.iter().map(|a| expr_to_f32(a.node())).collect();
+                let arr: [f32; 16] = vals?.try_into().ok()?;
+                Some(ParamValue::Mat4(arr))
+            }
+            _ => None,
+        },
     }
 }
 
@@ -1381,18 +1389,62 @@ pub fn parse_surface_wesl(
         for p in &layout.params {
             header.push_str(&format!("    {}: {},\n", p.name, p.ty.wgsl_storage_type()));
         }
-        // Pad tail to exact 16-byte stride if needed.
-        let last_end = layout
-            .params
-            .last()
-            .map_or(0, |p| p.offset + p.size);
-        let pad_words = (layout.stride_bytes.saturating_sub(last_end)) / 4;
-        for i in 0..pad_words {
-            header.push_str(&format!("    _falx_pad_{i}: u32,\n"));
-        }
     }
     header.push_str("};\n");
-    header.push_str("@group(1) @binding(0) public var<storage, read> materials: array<MaterialParams>;\n");
+    header.push_str(
+        "@group(1) @binding(0) public var<storage, read> material_heap: array<vec4<u32>>;\n",
+    );
+    header.push_str("public fn falx_load_material(base_qword: u32) -> MaterialParams {\n");
+    if layout.params.is_empty() {
+        header.push_str("    let _falx_unused_base = base_qword;\n");
+        header.push_str("    return MaterialParams(vec4<f32>(0.0));\n");
+    } else {
+        let mut needed_qwords: Vec<u32> = Vec::new();
+        for p in &layout.params {
+            let q = p.offset / 16;
+            let count = if p.ty == ParamType::Mat4 { 4 } else { 1 };
+            for dq in 0..count {
+                let qi = q + dq;
+                if !needed_qwords.contains(&qi) {
+                    needed_qwords.push(qi);
+                }
+            }
+        }
+        needed_qwords.sort_unstable();
+        for q in &needed_qwords {
+            header.push_str(&format!("    let _q{q} = material_heap[base_qword + {q}u];\n"));
+        }
+        header.push_str("    return MaterialParams(\n");
+        for p in &layout.params {
+            let q = p.offset / 16;
+            let lane = match (p.offset % 16) / 4 {
+                0 => "x",
+                1 => "y",
+                2 => "z",
+                _ => "w",
+            };
+            let expr = match p.ty {
+                ParamType::F32 => format!("bitcast<f32>(_q{q}.{lane})"),
+                ParamType::I32 => format!("bitcast<i32>(_q{q}.{lane})"),
+                ParamType::U32 | ParamType::Bool => format!("_q{q}.{lane}"),
+                ParamType::Vec2 => {
+                    let swiz = if (p.offset % 16) == 0 { "xy" } else { "zw" };
+                    format!("bitcast<vec2<f32>>(_q{q}.{swiz})")
+                }
+                ParamType::Vec3 => format!("bitcast<vec3<f32>>(_q{q}.xyz)"),
+                ParamType::Vec4 => format!("bitcast<vec4<f32>>(_q{q})"),
+                ParamType::Mat4 => format!(
+                    "mat4x4<f32>(bitcast<vec4<f32>>(_q{q}), bitcast<vec4<f32>>(_q{}), bitcast<vec4<f32>>(_q{}), bitcast<vec4<f32>>(_q{}))",
+                    q + 1,
+                    q + 2,
+                    q + 3
+                ),
+            };
+            header.push_str(&format!("        {expr},\n"));
+        }
+        header.push_str("    );\n");
+    }
+    header.push_str("}\n");
     for t in &layout.textures {
         header.push_str(&format!(
             "@group(1) @binding({}) public var {}: {};\n",

@@ -989,3 +989,116 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
             .expect("Velocity DX12 DXIL build failed");
     }
 }
+
+#[test]
+fn material_heap_codegen_covers_all_param_types_and_empty_params() {
+    use falx_runtime::fileloader::shader_v2::StageBlobPayload;
+
+    let mut files = stub_engine_modules();
+    let all_types_wesl = r#"
+import falx::surface::{FragmentIn, SurfaceData, default_surface};
+
+@shader(shading_model(default_lit))
+@material_params
+struct MaterialParams {
+    @default(mat4x4<f32>(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
+    uv_mat: mat4x4<f32>,
+    @default(vec4<f32>(1.0, 0.5, 0.25, 1.0))
+    tint: vec4<f32>,
+    @default(vec3<f32>(0.2, 0.4, 0.6))
+    emission: vec3<f32>,
+    @default(vec2<f32>(2.0, 3.0))
+    uv_scale: vec2<f32>,
+    @default(0.5)
+    roughness: f32,
+    @default(-7)
+    layer_id: i32,
+    @default(42u)
+    mask_bits: u32,
+    @default(true)
+    invert_flag: bool,
+};
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    let uv = (mat.uv_mat * vec4<f32>(in_f.uv0 * mat.uv_scale, 0.0, 1.0)).xy;
+    let sign_mul = select(1.0, -1.0, mat.invert_flag != 0u);
+    let bias = f32(mat.layer_id) * 0.001 + f32(mat.mask_bits) * 0.0001;
+    s.base_color = clamp(mat.tint.rgb + vec3<f32>(uv.x, uv.y, bias) * sign_mul, vec3<f32>(0.0), vec3<f32>(1.0));
+    s.emissive = mat.emission;
+    s.roughness = mat.roughness;
+    return s;
+}
+"#;
+    files.insert("assets/shaders/all_types.wesl".into(), all_types_wesl.as_bytes().to_vec());
+    files.insert(
+        "assets/shaders/all_types.shader.toml".into(),
+        b"name = \"AllTypes\"\nsource = \"all_types.wesl\"\n".to_vec(),
+    );
+
+    let empty_params_wesl = r#"
+import falx::surface::{FragmentIn, SurfaceData, default_surface};
+
+@shader(shading_model(unlit))
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    s.base_color = vec3<f32>(0.8, 0.2, 0.1);
+    return s;
+}
+"#;
+    files.insert("assets/shaders/empty_params.wesl".into(), empty_params_wesl.as_bytes().to_vec());
+    files.insert(
+        "assets/shaders/empty_params.shader.toml".into(),
+        b"name = \"EmptyParams\"\nsource = \"empty_params.wesl\"\n".to_vec(),
+    );
+
+    let root = std::path::Path::new(".");
+    let req_all = ShaderCompileRequestV2::default_only("assets/shaders/all_types.shader.toml");
+    let web_all = compile_single_shader_v2(root, &files, &req_all, ShaderTarget::Web)
+        .expect("AllTypes Web build failed");
+    let _vk_all = compile_single_shader_v2(root, &files, &req_all, ShaderTarget::Vulkan)
+        .expect("AllTypes Vulkan SPIR-V build failed");
+
+    let fwd = web_all
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "forward")
+        .expect("missing forward pass");
+    let heap_binding = fwd
+        .bindings
+        .iter()
+        .find(|b| b.group == 1 && b.binding == 0)
+        .expect("missing @group(1) @binding(0) material_heap");
+    assert_eq!(heap_binding.name, "material_heap");
+    assert_eq!(heap_binding.minimum_size, Some(16), "array<vec4<u32>> element stride must be 16 B");
+    assert_eq!(
+        fwd.capabilities.active_params.len(),
+        8,
+        "all 8 ParamTypes must be reflected as active: {:?}",
+        fwd.capabilities.active_params
+    );
+    let StageBlobPayload::Wgsl(fs_wgsl) = &web_all.blobs[fwd.stages[1].blob_index as usize].payload else {
+        panic!("expected WGSL");
+    };
+    assert!(fs_wgsl.contains("material_heap"), "FS WGSL must reference material_heap");
+    assert!(fs_wgsl.contains("falx_load_material"), "FS WGSL must emit falx_load_material");
+
+    // Empty MaterialParams shader must NOT bind material_heap at all!
+    let req_empty = ShaderCompileRequestV2::default_only("assets/shaders/empty_params.shader.toml");
+    let web_empty = compile_single_shader_v2(root, &files, &req_empty, ShaderTarget::Web)
+        .expect("EmptyParams Web build failed");
+    let _vk_empty = compile_single_shader_v2(root, &files, &req_empty, ShaderTarget::Vulkan)
+        .expect("EmptyParams Vulkan SPIR-V build failed");
+    let fwd_empty = web_empty
+        .entry
+        .variants
+        .iter()
+        .find(|v| v.pass == "forward")
+        .expect("missing empty forward pass");
+    assert!(
+        !fwd_empty.bindings.iter().any(|b| b.group == 1 && b.binding == 0),
+        "empty MaterialParams shader must strip unused material_heap binding: {:?}",
+        fwd_empty.bindings
+    );
+}

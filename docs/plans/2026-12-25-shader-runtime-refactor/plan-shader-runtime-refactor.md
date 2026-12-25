@@ -52,11 +52,11 @@
 
 **Acceptance:** All surface shaders bind a single global `@group(1) @binding(0) var<storage, read> material_heap: array<vec4<u32>>` and read parameters via auto-generated `falx_load_material(draw_ids.y)`; runtime replaces multi-`MaterialLayoutPool` with one `MaterialHeap` (16 B block segregated free-list, stride-change reallocation, coalesced dirty flush, 0-upload steady frames); zero `MaterialLayoutPool` references remain.
 
-- [ ] **Step 1:** Write unit tests in `shader-build/v2_tests.rs` and `render/cache.rs` covering `falx_load_material` codegen across all `ParamType`s, single-buffer multi-layout allocation (48 B / 80 B / 256 B), free-list reuse, stride reallocation, dirty range coalescing, and 0-upload steady frames.
-- [ ] **Step 2:** Update `frontend.rs` and `synthesize.rs` to emit `material_heap: array<vec4<u32>>` + `falx_load_material(base_qword: u32) -> MaterialParams` and invoke `falx_load_material(draw_ids.y)` across all synthesized passes.
-- [ ] **Step 3:** Implement global `MaterialHeap` replacing `MaterialLayoutPool`, update `sync_material_v2` / `material_v2_group` to return `qword_offset` into `DrawInstance.material_index` and cache `@group(1)` by `(heap_gen, active_textures, active_samplers)`, and perform global single `flush_material_heap` per frame.
-- [ ] **Step 4:** Run `cargo test --workspace` and grep audit confirming zero `MaterialLayoutPool` residuals.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 3 files; record commit hash + subject.
+- [x] **Step 1:** Write unit tests in `shader-build/v2_tests.rs` and `render/cache.rs` covering `falx_load_material` codegen across all `ParamType`s, single-buffer multi-layout allocation (48 B / 80 B / 256 B), free-list reuse, stride reallocation, dirty range coalescing, and 0-upload steady frames.
+- [x] **Step 2:** Update `frontend.rs` and `synthesize.rs` to emit `material_heap: array<vec4<u32>>` + `falx_load_material(base_qword: u32) -> MaterialParams` and invoke `falx_load_material(draw_ids.y)` across all synthesized passes.
+- [x] **Step 3:** Implement global `MaterialHeap` replacing `MaterialLayoutPool`, update `sync_material_v2` / `material_v2_group` to return `qword_offset` into `DrawInstance.material_index` and cache `@group(1)` by `(heap_gen, active_textures, active_samplers)`, and perform global single `flush_material_heap` per frame.
+- [x] **Step 4:** Run `cargo test --workspace` and grep audit confirming zero `MaterialLayoutPool` residuals.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 3 files; record commit hash + subject.
 
 ---
 

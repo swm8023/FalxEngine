@@ -1097,6 +1097,12 @@ fn collect_active_material_params(
         }
     };
     for (_, f) in module.functions.iter() {
+        if f.name
+            .as_deref()
+            .is_some_and(|n| unmangle_wesl_ident(n) == "falx_load_material")
+        {
+            continue;
+        }
         scan_fn(f);
     }
     for ep in &module.entry_points {
@@ -1124,6 +1130,10 @@ fn resolve_struct_type(
             }
         }
         NagaExpr::GlobalVariable(gv) => Some(unwrap_pointer(module, module.global_variables[*gv].ty)),
+        NagaExpr::CallResult(callee) => module.functions[*callee]
+            .result
+            .as_ref()
+            .map(|r| unwrap_pointer(module, r.ty)),
         _ => None,
     }
 }

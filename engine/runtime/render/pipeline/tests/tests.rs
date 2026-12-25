@@ -920,7 +920,7 @@ fn static_scene_uploads_zero_object_and_material_pool_and_dirty_object_uploads_3
         assert_eq!(
             uploads_f2
                 .iter()
-                .filter(|(label, _, _)| label == "FalxMaterialPool")
+                .filter(|(label, _, _)| label == "FalxMaterialHeap")
                 .count(),
             0
         );
