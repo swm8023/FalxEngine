@@ -135,10 +135,10 @@
 
 **Acceptance:** All workspace Rust tests, host + wasm32 strict clippy checks, Node/editor UI tests, and `falx shader-audit` pass with zero warnings and zero regressions.
 
-- [ ] **Step 1:** Update `engine/tools/post-processing.test.mjs` and any remaining integration tests referencing old `lit.wesl` boolean keywords (`USE_CLEARCOAT`, `USE_CLOTH`, etc.) to the new enum keywords.
-- [ ] **Step 2:** Run `cargo test --workspace --release --locked`, `cargo clippy --workspace --all-targets --release --locked -- -D warnings`, and `cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --release --locked -- -D warnings` reusing root `target/`; verify zero errors and zero warnings.
-- [ ] **Step 3:** Run `node --test` suites (editor UI + tool tests) and `falx shader-audit` on `examples/shader-material-v2-demo` and `examples/small-scene`; verify clean variant counts and stencil-ready deferred shader compilation.
-- [ ] **Step 4:** Git checkpoint via `git-workflow` for any test/integration updates; record commit hash and subject.
+- [x] **Step 1:** Update `engine/tools/post-processing.test.mjs` and any remaining integration tests referencing old `lit.wesl` boolean keywords (`USE_CLEARCOAT`, `USE_CLOTH`, etc.) to the new enum keywords.
+- [x] **Step 2:** Run `cargo test --workspace --release --locked`, `cargo clippy --workspace --all-targets --release --locked -- -D warnings`, and `cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --release --locked -- -D warnings` reusing root `target/`; verify zero errors and zero warnings.
+- [x] **Step 3:** Run `node --test` suites (editor UI + tool tests) and `falx shader-audit` on `examples/shader-material-v2-demo` and `examples/small-scene`; verify clean variant counts and stencil-ready deferred shader compilation.
+- [x] **Step 4:** Git checkpoint via `git-workflow` for any test/integration updates; record commit hash and subject.
 
 ---
 

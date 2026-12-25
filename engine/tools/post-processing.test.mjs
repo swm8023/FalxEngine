@@ -12,7 +12,7 @@ async function loadFlxShd02(filePath) {
   assert.equal(buf.subarray(0, 8).toString("ascii"), "FLXSHD02", "expected FLXSHD02 binary shader library");
   let o = 8;
   const version = buf.readUInt32LE(o); o += 4;
-  assert.equal(version, 3, "expected FLXSHD02 version 3");
+  assert.equal(version, 4, "expected FLXSHD02 version 4");
   const blobCount = buf.readUInt32LE(o); o += 4;
   const blobs = [];
   for (let i = 0; i < blobCount; ++i) {
@@ -556,16 +556,30 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
     s => s.name === "StandardLit" || s.path === "engine/surface/lit.shader.toml" || s.path === "engine/lit.shader.toml"
   );
   assert.ok(litShader, "StandardLit must exist in FLXSHD02");
-  const findLitForward = (enabledKeywords) => {
-    const want = new Set(enabledKeywords);
+  const unwrapVal = (val) => {
+    if (val && typeof val === "object") {
+      if ("Bool" in val) return val.Bool;
+      if ("Int" in val) return val.Int;
+      if ("Str" in val) return val.Str;
+    }
+    return val;
+  };
+  const findLitForward = (wantOverrides = {}) => {
+    const defaults = { SHADING_MODEL: 1, AO_SOURCE: 0 };
     const v = litShader.variants.find(v => {
       if (v.role !== "forward_opaque") return false;
-      const active = Object.entries(v.values || {})
-        .filter(([, val]) => val === true || (typeof val === "object" && val?.Bool === true))
-        .map(([k]) => k);
-      return active.length === want.size && active.every(k => want.has(k));
+      const vals = v.values || {};
+      for (const [k, raw] of Object.entries(vals)) {
+        const actual = unwrapVal(raw);
+        const expected = k in wantOverrides ? wantOverrides[k] : (k in defaults ? defaults[k] : false);
+        if (actual !== expected) return false;
+      }
+      for (const [k, expected] of Object.entries(wantOverrides)) {
+        if (unwrapVal(vals[k]) !== expected) return false;
+      }
+      return true;
     });
-    assert.ok(v, `StandardLit forward_opaque variant [${[...want].join(",")}] must exist in FLXSHD02`);
+    assert.ok(v, `StandardLit forward_opaque variant ${JSON.stringify(wantOverrides)} must exist in FLXSHD02`);
     return {
       ...v,
       vsCode: library.wgslOf(v, "vertex"),
@@ -575,12 +589,12 @@ test("WebGPU lit directional specular occlusion responses", { timeout: 90000 }, 
     };
   };
   const variants = {
-    base: findLitForward([]),
-    coat: findLitForward(["USE_CLEARCOAT"]),
-    cloth: findLitForward(["USE_CLOTH"]),
-    occlusion: findLitForward(["USE_OCCLUSION_MAP"]),
-    normalCloth: findLitForward(["USE_NORMAL_MAP", "USE_CLOTH"]),
-    foliageCloth: findLitForward(["USE_FOLIAGE", "USE_CLOTH"]),
+    base: findLitForward({}),
+    coat: findLitForward({ SHADING_MODEL: 2 }),
+    cloth: findLitForward({ SHADING_MODEL: 3 }),
+    occlusion: findLitForward({ AO_SOURCE: 2 }),
+    normalCloth: findLitForward({ USE_NORMAL_MAP: true, SHADING_MODEL: 3 }),
+    foliageCloth: findLitForward({ SHADING_MODEL: 3 }),
   };
   const browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
   try {
