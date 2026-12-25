@@ -498,6 +498,7 @@ function TransformSection({
   const preview = useViewportTools((s) => s.preview);
   const pose = preview?.id === entity.id ? preview : entity;
   const { projectEpoch, snapshot: { activeScene } } = useEditorStore.getState();
+  const [scaleLocked, setScaleLocked] = useState(false);
 
   const q = searchQuery.trim().toLowerCase();
   const titleMatch = !q || "transform 变换".includes(q);
@@ -507,6 +508,12 @@ function TransformSection({
         `${key} ${label} ${desc}`.toLowerCase().includes(q)
       );
   if (visibleRows.length === 0) return null;
+
+  const isRowModified = (key: (typeof transformRows)[number][0]) =>
+    key === "scale"
+      ? pose[key].some((v) => Math.abs(v - 1) > 1e-4)
+      : pose[key].some((v) => Math.abs(v) > 1e-4);
+  const anyRowModified = !disabled && visibleRows.some(([key]) => isRowModified(key));
 
   const applyVec = (
     key: (typeof transformRows)[number][0],
@@ -564,14 +571,27 @@ function TransformSection({
       {visibleRows.map(([key, prefix, label, step, speed, unit, desc, lockable]) => {
         const displayVec =
           key === "rotation" ? pose[key].map(deg) : [...pose[key]];
-        const isModified =
-          key === "scale"
-            ? pose[key].some((v) => Math.abs(v - 1) > 1e-4)
-            : pose[key].some((v) => Math.abs(v) > 1e-4);
+        const isModified = isRowModified(key);
         return (
           <PropertyRow
             key={key}
             label={label}
+            compactLabel
+            labelExtra={
+              lockable ? (
+                <button
+                  type="button"
+                  className={`prop-inline-lock-btn${scaleLocked ? " active" : ""}`}
+                  title={scaleLocked ? "已锁定等比缩放（点击解锁）" : "锁定各轴等比缩放"}
+                  aria-label={scaleLocked ? "解锁等比缩放" : "锁定等比缩放"}
+                  aria-pressed={scaleLocked}
+                  disabled={disabled}
+                  onClick={() => setScaleLocked((v) => !v)}
+                >
+                  <Icon name={scaleLocked ? "lock" : "unlock"} size="sm" />
+                </button>
+              ) : undefined
+            }
             fieldKey={key}
             typeLabel="vec3"
             description={desc}
@@ -584,6 +604,7 @@ function TransformSection({
                 ? () => applyVec(key, key === "scale" ? [1, 1, 1] : [0, 0, 0], true)
                 : undefined
             }
+            reserveResetSlot={anyRowModified}
             resetLabel={`重置${label}`}
           >
             <VectorInput
@@ -594,7 +615,7 @@ function TransformSection({
               step={step}
               speed={speed}
               disabled={disabled}
-              allowUniformLock={lockable}
+              uniformLocked={lockable ? scaleLocked : undefined}
               onPreview={(v) => applyVec(key, v, false)}
               onCommit={(v) => applyVec(key, v, true)}
               onCancel={() => applyVec(key, null, false)}

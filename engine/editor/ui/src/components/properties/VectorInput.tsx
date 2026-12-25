@@ -15,6 +15,8 @@ export interface VectorInputProps {
   unit?: string;
   disabled?: boolean;
   allowUniformLock?: boolean;
+  /** When provided, uniform lock state is controlled externally (e.g. button in label cell) and no trailing lock button is rendered. */
+  uniformLocked?: boolean;
   onPreview?: (next: number[]) => void;
   onCommit: (next: number[]) => void;
   onCancel?: () => void;
@@ -35,16 +37,19 @@ export const VectorInput: React.FC<VectorInputProps> = ({
   unit,
   disabled = false,
   allowUniformLock = false,
+  uniformLocked,
   onPreview,
   onCommit,
   onCancel,
 }) => {
-  const [locked, setLocked] = useState(false);
+  const [internalLocked, setInternalLocked] = useState(false);
+  const isControlledLock = uniformLocked !== undefined;
+  const locked = isControlledLock ? uniformLocked : internalLocked;
   const count = Math.max(2, Math.min(4, value.length || 3));
   const vec = Array.from({ length: count }, (_, i) => Number(value[i] ?? 0));
 
   const patchAxis = (idx: number, nextScalar: number): number[] => {
-    if (locked && allowUniformLock) {
+    if (locked && (allowUniformLock || isControlledLock)) {
       const prev = vec[idx];
       const next = [...vec];
       if (Math.abs(prev) > 1e-6) {
@@ -85,14 +90,14 @@ export const VectorInput: React.FC<VectorInputProps> = ({
           );
         })}
       </div>
-      {allowUniformLock && (
+      {allowUniformLock && !isControlledLock && (
         <button
           type="button"
           className={`btn ghost xs icon-only${locked ? " active" : ""}`}
           title={locked ? "已锁定等比缩放（点击解锁）" : "锁定各轴等比缩放"}
           aria-pressed={locked}
           disabled={disabled}
-          onClick={() => setLocked((v) => !v)}
+          onClick={() => setInternalLocked((v) => !v)}
         >
           <Icon name={locked ? "lock" : "unlock"} size="sm" />
         </button>

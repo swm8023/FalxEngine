@@ -17,6 +17,8 @@ import {
 
 export interface PropertyRowProps {
   label: string;
+  labelExtra?: React.ReactNode;
+  compactLabel?: boolean;
   fieldKey?: string;
   typeLabel?: string;
   description?: string;
@@ -30,6 +32,7 @@ export interface PropertyRowProps {
   canToggleOverride?: boolean;
   onToggleOverride?: (next: boolean) => void;
   onReset?: () => void;
+  reserveResetSlot?: boolean;
   resetLabel?: string;
   requiredMissing?: boolean;
   lockedReason?: string;
@@ -45,6 +48,8 @@ export interface PropertyRowProps {
 
 export const PropertyRow: React.FC<PropertyRowProps> = ({
   label,
+  labelExtra,
+  compactLabel = false,
   fieldKey,
   typeLabel,
   description,
@@ -58,6 +63,7 @@ export const PropertyRow: React.FC<PropertyRowProps> = ({
   canToggleOverride = false,
   onToggleOverride,
   onReset,
+  reserveResetSlot = false,
   resetLabel = "恢复默认值",
   requiredMissing = false,
   lockedReason,
@@ -108,16 +114,17 @@ export const PropertyRow: React.FC<PropertyRowProps> = ({
           <Icon name="lock" size="sm" />
         </span>
       )}
+      {labelExtra}
     </div>
   );
 
   return (
     <div className={wrapClass} data-field={fieldKey}>
-      <div className={`prop-row${fullWidth ? " full-width" : ""}`}>
+      <div className={`prop-row${fullWidth ? " full-width" : ""}${compactLabel ? " compact-label" : ""}`}>
         {labelEl}
         <div className="prop-control-cell">
           <div className="prop-control-main">{children}</div>
-          {overridden && onReset && (
+          {overridden && onReset ? (
             <button
               type="button"
               className="prop-reset-btn"
@@ -127,7 +134,9 @@ export const PropertyRow: React.FC<PropertyRowProps> = ({
             >
               ↺
             </button>
-          )}
+          ) : reserveResetSlot ? (
+            <span className="prop-reset-placeholder" aria-hidden="true" />
+          ) : null}
         </div>
       </div>
       {showDescription && description && <div className="prop-inline-desc">{description}</div>}
@@ -273,7 +282,9 @@ export const PropertySheet: React.FC<PropertySheetProps> = ({
 
   return (
     <>
-      {sections.map((sec) => (
+      {sections.map((sec) => {
+        const groupHasReset = Boolean(onResetField) && sec.fields.some((f) => f.overrideState?.overridden);
+        return (
         <PropertyGroup
           key={sec.name}
           name={sec.name}
@@ -330,6 +341,7 @@ export const PropertySheet: React.FC<PropertySheetProps> = ({
                   onToggleOverride ? (next) => onToggleOverride(field, next) : undefined
                 }
                 onReset={onResetField ? () => onResetField(field) : undefined}
+                reserveResetSlot={groupHasReset && !isFullWidth}
                 resetLabel={field.overrideState?.resetLabel}
                 requiredMissing={field.overrideState?.isRequiredMissing}
                 lockedReason={field.lockedReason}
@@ -353,7 +365,8 @@ export const PropertySheet: React.FC<PropertySheetProps> = ({
             );
           })}
         </PropertyGroup>
-      ))}
+        );
+      })}
       {customization?.extraSections?.(customCtx)}
     </>
   );
