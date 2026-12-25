@@ -309,9 +309,9 @@ impl PbrRenderer {
             crate::profile_scope!(crate::profiler::MODULE_CPU, "RHI::Prewarm", frame.number);
             self.prewarm(device, shaders, frame, present_format)?
         };
-        self.last_prewarmed = features.is_some() && self.pipeline_cache.all_draws_ready();
+        self.last_prewarmed = false;
         let Some(features) = features else {
-            // Never acquire a surface image or wait on a worker while PSOs are pending.
+            // Required system passes must be ready before surface acquisition.
             return Ok(false);
         };
 
@@ -641,6 +641,12 @@ impl PbrRenderer {
         self.rg_cache.commit_frame_submission(4);
         frame_slot.resources.finish();
         frame_slot.submission = Some(submission);
+        // Retry missing casters next frame without reallocating the shadow texture.
+        for key in &frame_lists.incomplete_shadows {
+            if let Some(atlas) = atlases.get_mut(key) {
+                atlas.needs_redraw = true;
+            }
+        }
         self.atlases = atlases;
         self.post_states = pending_post_states;
         self.last_prewarmed = self.pipeline_cache.all_draws_ready();
@@ -672,16 +678,15 @@ impl PbrRenderer {
         Ok(None)
     }
 
-    /// Test a replacement against the same visible passes without retiring the
-    /// active pipelines, GPU textures or temporal history. The RHI caches the
-    /// completed driver objects independently of this candidate.
+    /// Check required system passes before swapping libraries. Material pipelines
+    /// are requested from visible lists after the swap, as on first use.
     #[cfg(any(target_arch = "wasm32", feature = "native-editor"))]
     pub(crate) fn prepare_replacement(
         &mut self,
         device: &mut dyn gpu::Device,
         shaders: PbrShaders<'_>,
         frame: &Frame,
-        index: &ShaderIndex,
+        index: &mut ShaderIndex,
         pipelines: &mut PipelineCache,
     ) -> Result<bool> {
         self.cache.ensure_device(device)?;
@@ -701,8 +706,7 @@ impl PbrRenderer {
             &mut keys,
         )?;
         let empty = &self.cache.fallbacks().empty_layout;
-        let passes_ready = pipelines.warm_keys(device, shaders, keys, empty, true)?;
-        Ok(passes_ready && pipelines.all_draws_ready())
+        pipelines.warm_keys(device, shaders, keys, empty, true)
     }
 
     fn prewarm(
@@ -716,7 +720,7 @@ impl PbrRenderer {
         let features = FrameQueue::collect(
             device,
             shaders,
-            &self.shader_index,
+            &mut self.shader_index,
             &mut self.cache,
             frame,
             present_format,

@@ -6,8 +6,6 @@ use super::view_pass::{self, ViewPassResources};
 use super::{PreparedMesh, excluded_lights};
 use crate::fileloader::{
     cooked::AlphaMode,
-    material_v2::MaterialRenderState,
-    shader_v2::ShaderCapabilities,
     uid::{AssetUid, builtin_uids},
 };
 use crate::foundation::Result;
@@ -32,7 +30,7 @@ use crate::render::shader::{
 };
 use crate::rhi::{gfx, gpu};
 use crate::scene::AssetStore;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 struct ViewObjectRecord {
     mesh: SharedGpuMesh,
@@ -79,6 +77,7 @@ pub struct FrameRendererLists {
     views: Vec<Option<ViewSceneContext>>,
     list_owners: Vec<Option<usize>>,
     list_group0_pipe: Vec<Option<PipelineKey>>,
+    pub(crate) incomplete_shadows: HashSet<u64>,
 }
 
 impl FrameRendererLists {
@@ -229,10 +228,9 @@ impl FrameRendererLists {
             planar::Captures::default()
         };
 
-        let clip_depth = (pass.post_process.enabled()
-            || !captures.surfaces.is_empty()
-            || scene.reuse_depth)
-            && shader_index.planar_depth_key().is_some();
+        // Lens-only captures also clip opaque geometry in the depth pass.
+        // Only transparent captures need the clipped Forward program.
+        let clip_depth = !captures.views.is_empty() && shader_index.planar_depth_key().is_some();
 
         let mut visible_mask = vec![false; pass.objects.len()];
         for vres in view_cull.views() {
@@ -578,16 +576,8 @@ impl FrameRendererLists {
             HashMap::with_capacity(alive_list_ids.len());
         let mut touched_storage_views: HashSet<u64> = HashSet::new();
         let mut storage_object_slots: HashMap<(u64, u64, Option<u16>), u32> = HashMap::new();
-        let default_summary = MaterialSummary {
-            shader_uid: builtin_uids::lit_shader(),
-            keywords: BTreeMap::new(),
-            render_state: MaterialRenderState::default(),
-            alpha_mode: AlphaMode::Opaque,
-            double_sided: false,
-            transmissive: false,
-            capabilities: ShaderCapabilities::default(),
-            extra_pass_count: 0,
-        };
+        // A depth prepass must not occlude a surface whose color PSO is still pending.
+        let mut pending_surfaces = HashSet::new();
 
         for &list_id in alive_list_ids {
             let Some(view_idx) = self.list_owners.get(list_id as usize).copied().flatten() else {
@@ -615,18 +605,16 @@ impl FrameRendererLists {
                 else {
                     continue;
                 };
-                let summary = view
-                    .material_summaries
-                    .get(&r.material_uid)
-                    .unwrap_or(&default_summary);
+                let Some(summary) = view.material_summaries.get(&r.material_uid) else {
+                    continue;
+                };
                 let color_format = filter
                     .color_format
                     .or_else(|| primary_fwd.then_some(view.scene_color_format));
                 let is_skinned = rec.mesh.prev_vertex_buffer.is_some();
-                let Some(pkey) = shader_index.resolve_pass_v2(
-                    summary.shader_uid,
+                let Some(pkey) = shader_index.resolve_material_pass(
+                    &summary.variants,
                     filter.pass_tag,
-                    &summary.keywords,
                     summary.render_state,
                     is_skinned,
                     filter.reuse_depth,
@@ -640,6 +628,20 @@ impl FrameRendererLists {
                 let Some(pipe) =
                     pipeline_cache.prepare_draw(device, shaders, pkey, &empty_layout)?
                 else {
+                    match filter.pass_tag {
+                        PassTag::ShadowDepth | PassTag::ShadowMask => {
+                            self.incomplete_shadows.insert(view.view_key);
+                        }
+                        PassTag::ExtraPass(_) | PassTag::Custom(_) => {}
+                        _ => {
+                            pending_surfaces.insert((
+                                view_idx,
+                                filter.cull_view,
+                                r.object_index,
+                                r.submesh_index,
+                            ));
+                        }
+                    }
                     continue;
                 };
 
@@ -734,6 +736,16 @@ impl FrameRendererLists {
                 (0..matched.refs.len()).map(|_| None).collect();
 
             for (ref_idx, r) in matched.refs.iter().enumerate() {
+                if !pending_surfaces.is_empty()
+                    && pending_surfaces.contains(&(
+                        view_idx,
+                        filter.cull_view,
+                        r.object_index,
+                        r.submesh_index,
+                    ))
+                {
+                    continue;
+                }
                 let Some(pkey) = list_pkeys[ref_idx] else {
                     continue;
                 };

@@ -150,47 +150,6 @@ impl Plan {
         scene_color_format: gfx::Format,
         keys: &mut HashSet<PipelineKey>,
     ) -> Result<()> {
-        if let Some(role) = self.geometry {
-            let pass_tag = if role == VELOCITY {
-                crate::render::scene_draw::PassTag::Velocity
-            } else {
-                crate::render::scene_draw::PassTag::PreDepth
-            };
-            let mut warmed_any = false;
-            let empty_kw = std::collections::BTreeMap::new();
-            for blend in [
-                crate::fileloader::material_v2::MaterialBlendMode::Opaque,
-                crate::fileloader::material_v2::MaterialBlendMode::Mask,
-            ] {
-                for cull in [
-                    crate::fileloader::material_v2::MaterialCullMode::Back,
-                    crate::fileloader::material_v2::MaterialCullMode::None,
-                ] {
-                    let rs = crate::fileloader::material_v2::MaterialRenderState {
-                        blend,
-                        cull,
-                        ..Default::default()
-                    };
-                    if let Some(k) = shader_index.resolve_pass_v2(
-                        crate::fileloader::uid::builtin_uids::lit_shader(),
-                        pass_tag,
-                        &empty_kw,
-                        rs,
-                        false,
-                        false,
-                        None,
-                        None,
-                        false,
-                    )? {
-                        keys.insert(k);
-                        warmed_any = true;
-                    }
-                }
-            }
-            if !warmed_any {
-                return Err(Error(format!("missing built-in pass {role}")));
-            }
-        }
         if self.exterior {
             keys.insert(post_key(
                 shader_index,

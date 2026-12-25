@@ -6,7 +6,7 @@
 
 use super::pipeline_cache::PipelineKey;
 use crate::fileloader::{
-    material_v2::MaterialRenderState,
+    material_v2::{MaterialRenderState, ResolvedMaterialV2},
     shader::{DepthRoles, VariantValue},
     shader_v2::{
         ExtraPassDesc, ShaderCapabilities, ShaderLibraryV2, ShadingModelId,
@@ -20,6 +20,29 @@ use crate::render::features::{DEPTH, SCENE_COLOR, SHADOW_DEPTH};
 use crate::render::scene_draw::PassTag;
 use crate::rhi::gfx;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock};
+
+/// Indexed reflection only. No executable program or pipeline is required to
+/// decide which queues an instance belongs to.
+#[derive(Default)]
+struct SurfaceCapabilities {
+    scope: Vec<String>,
+    entries: HashMap<Vec<VariantValue>, ShaderCapabilities>,
+}
+
+/// Shared by all instances of one static configuration in this library.
+/// Cells contain program indices only. Render state stays on the instance.
+#[derive(Debug)]
+pub(crate) struct MaterialVariants {
+    shader_uid: AssetUid,
+    shader_idx: Option<u16>,
+    keywords: BTreeMap<String, VariantValue>,
+    mask: bool,
+    transparent: bool,
+    pub capabilities: ShaderCapabilities,
+    passes: HashMap<String, OnceLock<Option<u16>>>,
+    clipped_forward: OnceLock<Option<u16>>,
+}
 
 #[derive(Default)]
 struct ShaderRecord {
@@ -33,8 +56,7 @@ struct ShaderRecord {
     default_by_pass: HashMap<String, u16>,
     /// First compiled variant index per `role`.
     by_role: HashMap<String, u16>,
-    variant_caps: Vec<ShaderCapabilities>,
-    variant_roles: Vec<String>,
+    surfaces: Vec<SurfaceCapabilities>,
 }
 
 /// Pre-indexed O(1) lookup table over a Shader 2.0 `ShaderLibraryV2` (`FLXSHD02`).
@@ -42,6 +64,7 @@ struct ShaderRecord {
 pub struct ShaderIndex {
     library_sig: (usize, usize, usize),
     shaders: Vec<ShaderRecord>,
+    materials: HashMap<[u8; 32], Arc<MaterialVariants>>,
     uid_to_shader: HashMap<AssetUid, u16>,
     builtin_lit: Option<u16>,
     builtin_unlit: Option<u16>,
@@ -78,8 +101,7 @@ impl ShaderIndex {
                 by_pass_hash: HashMap::with_capacity(shader.variants.len()),
                 default_by_pass: HashMap::new(),
                 by_role: HashMap::new(),
-                variant_caps: Vec::with_capacity(shader.variants.len()),
-                variant_roles: Vec::with_capacity(shader.variants.len()),
+                surfaces: Vec::new(),
             };
 
             for (v_i, v) in shader.variants.iter().enumerate() {
@@ -92,8 +114,6 @@ impl ShaderIndex {
                     .entry(v.pass.clone())
                     .or_insert(variant_idx);
                 rec.by_role.entry(v.role.clone()).or_insert(variant_idx);
-                rec.variant_caps.push(v.capabilities.clone());
-                rec.variant_roles.push(v.role.clone());
 
                 idx.global_role_variants.entry(v.role.clone()).or_insert(pair);
                 idx.global_pass_variants.entry(v.pass.clone()).or_insert(pair);
@@ -127,6 +147,26 @@ impl ShaderIndex {
                         _ => {}
                     },
                     _ => {}
+                }
+            }
+
+            // Prefer base-pass reflection. Forward-only shaders and old libraries
+            // may have combinations not represented by a GBuffer entry.
+            for pass in ["gbuffer", "forward"] {
+                let mut surface = SurfaceCapabilities::default();
+                for v in shader.variants.iter().filter(|v| v.pass == pass) {
+                    if v.values.get("USE_PLANAR_CLIP") == Some(&VariantValue::Bool(true)) {
+                        continue;
+                    }
+                    if surface.entries.is_empty() {
+                        surface.scope = v.values.keys().cloned().collect();
+                    }
+                    surface
+                        .entries
+                        .insert(v.values.values().cloned().collect(), v.capabilities.clone());
+                }
+                if !surface.entries.is_empty() {
+                    rec.surfaces.push(surface);
                 }
             }
 
@@ -268,24 +308,28 @@ impl ShaderIndex {
         };
         let rec = &self.shaders[sid as usize];
         let use_mask = render_state.blend.is_alpha_mask();
-        let fwd_vid = self.resolve_variant_in(
-            sid,
-            "forward",
-            keywords,
-            &[
-                ("USE_ALPHA_MASK", VariantValue::Bool(use_mask)),
-                ("USE_PLANAR_CLIP", VariantValue::Bool(false)),
-            ],
-        );
-        let mut caps = fwd_vid
-            .and_then(|vid| rec.variant_caps.get(vid as usize).cloned())
-            .unwrap_or_else(|| {
-                let mut c = ShaderCapabilities {
-                    shading_model: rec.shading_model,
-                    ..Default::default()
-                };
-                c.recompute_fallback_gates(false);
-                c
+        let mut caps = rec
+            .surfaces
+            .iter()
+            .find_map(|surface| {
+                let values: Option<Vec<_>> = surface
+                    .scope
+                    .iter()
+                    .map(|k| match k.as_str() {
+                        "USE_ALPHA_MASK" => Some(VariantValue::Bool(use_mask)),
+                        "USE_PLANAR_CLIP" => Some(VariantValue::Bool(false)),
+                        _ => keywords
+                            .get(k)
+                            .or_else(|| rec.default_keywords.get(k))
+                            .cloned(),
+                    })
+                    .collect();
+                surface.entries.get(&values?)
+            })
+            .cloned()
+            .unwrap_or_else(|| ShaderCapabilities {
+                shading_model: rec.shading_model,
+                ..Default::default()
             });
         // Merge runtime MaterialRenderState blend switches (Opaque -> Mask/Blend overrides).
         if use_mask {
@@ -302,7 +346,40 @@ impl ShaderIndex {
         caps
     }
 
-    /// Resolves default forward PSO for built-in or requested shader (used for Group 0 reference layout).
+    /// Resolved once per static material, including after a shader library swap.
+    pub(crate) fn material_variants(&mut self, mat: &ResolvedMaterialV2) -> Arc<MaterialVariants> {
+        let mask = mat.render_state.blend.is_alpha_mask();
+        let transparent = mat.render_state.blend.is_transparent();
+        if let Some(cached) = self.materials.get(&mat.effective_compile_key)
+            && cached.shader_uid == mat.shader_uid
+            && cached.mask == mask
+            && cached.transparent == transparent
+            && cached.keywords == mat.keywords
+        {
+            return Arc::clone(cached);
+        }
+        let shader_idx = self.shader_idx(mat.shader_uid).or(self.builtin_lit);
+        let passes = shader_idx
+            .into_iter()
+            .flat_map(|s| self.shaders[s as usize].default_by_pass.keys())
+            .map(|name| (name.clone(), OnceLock::new()))
+            .collect();
+        let resolved = Arc::new(MaterialVariants {
+            shader_uid: mat.shader_uid,
+            shader_idx,
+            keywords: mat.keywords.clone(),
+            mask,
+            transparent,
+            capabilities: self.capabilities_for(mat.shader_uid, &mat.keywords, mat.render_state),
+            passes,
+            clipped_forward: OnceLock::new(),
+        });
+        self.materials
+            .insert(mat.effective_compile_key, Arc::clone(&resolved));
+        resolved
+    }
+
+    /// Explicit request for the default forward PSO.
     pub fn default_forward_key(&self, color: gfx::Format) -> Result<PipelineKey> {
         let sid = self
             .builtin_lit
@@ -540,8 +617,78 @@ impl ShaderIndex {
         depth_format: Option<gfx::Format>,
         planar_clip: bool,
     ) -> Result<Option<PipelineKey>> {
-        let sid = self.shader_idx(shader_uid).or(self.builtin_lit);
         let caps = self.capabilities_for(shader_uid, keywords, render_state);
+        self.resolve_program(
+            self.shader_idx(shader_uid).or(self.builtin_lit),
+            pass_tag,
+            keywords,
+            &caps,
+            None,
+            render_state,
+            is_skinned,
+            reuse_depth,
+            color_format,
+            depth_format,
+            planar_clip,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_material_pass(
+        &self,
+        mat: &MaterialVariants,
+        pass_tag: PassTag,
+        render_state: MaterialRenderState,
+        is_skinned: bool,
+        reuse_depth: bool,
+        color_format: Option<gfx::Format>,
+        depth_format: Option<gfx::Format>,
+        planar_clip: bool,
+    ) -> Result<Option<PipelineKey>> {
+        self.resolve_program(
+            mat.shader_idx,
+            pass_tag,
+            &mat.keywords,
+            &mat.capabilities,
+            Some(mat),
+            render_state,
+            is_skinned,
+            reuse_depth,
+            color_format,
+            depth_format,
+            planar_clip,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_program(
+        &self,
+        sid: Option<u16>,
+        pass_tag: PassTag,
+        keywords: &BTreeMap<String, VariantValue>,
+        caps: &ShaderCapabilities,
+        cache: Option<&MaterialVariants>,
+        render_state: MaterialRenderState,
+        is_skinned: bool,
+        reuse_depth: bool,
+        color_format: Option<gfx::Format>,
+        depth_format: Option<gfx::Format>,
+        planar_clip: bool,
+    ) -> Result<Option<PipelineKey>> {
+        let lookup = |s, pass: &str, overrides: &[(&str, VariantValue)]| {
+            let cell = cache.and_then(|m| {
+                if pass == "forward" && planar_clip {
+                    Some(&m.clipped_forward)
+                } else {
+                    m.passes.get(pass)
+                }
+            });
+            let resolve = || self.resolve_variant_in(s, pass, keywords, overrides);
+            match cell {
+                Some(slot) => *slot.get_or_init(resolve),
+                None => resolve(),
+            }
+        };
         let use_alpha_mask = render_state.blend.is_alpha_mask() || caps.has_alpha_clip;
         let is_transparent = render_state.blend.is_transparent();
         let cull = render_state.cull.to_gfx_cull();
@@ -557,10 +704,9 @@ impl ShaderIndex {
                 let Some(shader_idx) = sid else {
                     return Ok(None);
                 };
-                let Some(variant_idx) = self.resolve_variant_in(
+                let Some(variant_idx) = lookup(
                     shader_idx,
                     "gbuffer",
-                    keywords,
                     &[("USE_ALPHA_MASK", VariantValue::Bool(use_alpha_mask))],
                 ) else {
                     return Ok(None);
@@ -587,28 +733,16 @@ impl ShaderIndex {
                             .map(|i| i as u16)
                     })
                     .ok_or_else(|| Error("shader library missing forward shader".into()))?;
-                let variant_idx = self
-                    .resolve_variant_in(
-                        shader_idx,
-                        "forward",
-                        keywords,
-                        &[
-                            ("USE_ALPHA_MASK", VariantValue::Bool(use_alpha_mask)),
-                            ("USE_PLANAR_CLIP", VariantValue::Bool(planar_clip)),
-                        ],
-                    )
+                let overrides = [
+                    ("USE_ALPHA_MASK", VariantValue::Bool(use_alpha_mask)),
+                    ("USE_PLANAR_CLIP", VariantValue::Bool(planar_clip)),
+                ];
+                let (shader_idx, variant_idx) = lookup(shader_idx, "forward", &overrides)
+                    .map(|v| (shader_idx, v))
                     .or_else(|| {
-                        self.builtin_lit.and_then(|lit| {
-                            self.resolve_variant_in(
-                                lit,
-                                "forward",
-                                &BTreeMap::new(),
-                                &[
-                                    ("USE_ALPHA_MASK", VariantValue::Bool(use_alpha_mask)),
-                                    ("USE_PLANAR_CLIP", VariantValue::Bool(planar_clip)),
-                                ],
-                            )
-                        })
+                        let lit = self.builtin_lit?;
+                        self.resolve_variant_in(lit, "forward", &BTreeMap::new(), &overrides)
+                            .map(|v| (lit, v))
                     })
                     .ok_or_else(|| Error("shader library missing forward variant".into()))?;
                 let effective_reuse = reuse_depth && !is_transparent;
@@ -642,10 +776,9 @@ impl ShaderIndex {
                 } else {
                     // STRICT GATING: active WPO / AlphaClip / PDO MUST run its own synthesized `shadow` pass!
                     sid.and_then(|s| {
-                        self.resolve_variant_in(
+                        lookup(
                             s,
                             "shadow",
-                            keywords,
                             &[("USE_ALPHA_MASK", VariantValue::Bool(use_alpha_mask))],
                         )
                         .map(|v| (s, v))
@@ -703,10 +836,9 @@ impl ShaderIndex {
                         _ => unreachable!(),
                     };
                     sid.and_then(|s| {
-                        self.resolve_variant_in(
+                        lookup(
                             s,
                             pass_name,
-                            keywords,
                             &[("USE_ALPHA_MASK", VariantValue::Bool(use_alpha_mask))],
                         )
                         .map(|v| (s, v))
@@ -741,9 +873,7 @@ impl ShaderIndex {
                 else {
                     return Ok(None);
                 };
-                let Some(variant_idx) =
-                    self.resolve_variant_in(shader_idx, &desc.name, keywords, &[])
-                else {
+                let Some(variant_idx) = lookup(shader_idx, &desc.name, &[]) else {
                     return Ok(None);
                 };
                 let rs = desc.render_state;
@@ -828,6 +958,84 @@ mod tests {
             capabilities: caps,
             default_render_state: MaterialRenderState::default(),
         }
+    }
+
+    #[test]
+    fn material_variant_slots_are_lazy_and_scoped_to_the_library() {
+        let mut lib = crate::fileloader::shader_v2::ShaderLibraryV2::default();
+        let mut mat = ResolvedMaterialV2::default_standard_lit();
+        let values = BTreeMap::from([("USE_PLANAR_CLIP".into(), VariantValue::Bool(false))]);
+        let mut caps = ShaderCapabilities {
+            has_wpo: true,
+            ..Default::default()
+        };
+        caps.recompute_fallback_gates(false);
+        let base = mk_variant(
+            "forward",
+            "forward_opaque",
+            values.clone(),
+            &["USE_PLANAR_CLIP"],
+            caps.clone(),
+        );
+        let clip = mk_variant(
+            "forward",
+            "forward_opaque",
+            BTreeMap::from([("USE_PLANAR_CLIP".into(), VariantValue::Bool(true))]),
+            &["USE_PLANAR_CLIP"],
+            caps,
+        );
+        lib.shaders.push(ShaderEntry {
+            uid: mat.shader_uid,
+            inferred_pass_keywords: BTreeMap::from([(
+                "forward".into(),
+                vec!["USE_PLANAR_CLIP".into()],
+            )]),
+            default_keywords: values,
+            variants: vec![base, clip],
+            ..Default::default()
+        });
+        let mut index = ShaderIndex::build(&lib);
+        let first = index.material_variants(&mat);
+        assert!(first.capabilities.has_wpo);
+        assert!(first.passes["forward"].get().is_none());
+        let resolve = |index: &ShaderIndex, variants: &MaterialVariants, state, clip| {
+            index
+                .resolve_material_pass(
+                    variants,
+                    PassTag::Forward,
+                    state,
+                    false,
+                    false,
+                    None,
+                    None,
+                    clip,
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let a = resolve(&index, &first, mat.render_state, false);
+        assert_eq!(first.passes["forward"].get(), Some(&Some(0)));
+        assert!(first.clipped_forward.get().is_none());
+        mat.render_state.cull = MaterialCullMode::None;
+        let next = index.material_variants(&mat);
+        assert!(Arc::ptr_eq(&first, &next));
+        let b = resolve(&index, &next, mat.render_state, false);
+        assert_eq!(a.variant_idx, b.variant_idx);
+        assert_ne!(a.cull, b.cull);
+        assert_eq!(
+            resolve(&index, &next, mat.render_state, true).variant_idx,
+            1
+        );
+
+        let mut replacement = lib.clone();
+        replacement.shaders[0].variants.reverse();
+        assert!(index.ensure_library(&replacement));
+        let fresh = index.material_variants(&mat);
+        assert!(!Arc::ptr_eq(&first, &fresh));
+        assert_eq!(
+            resolve(&index, &fresh, mat.render_state, false).variant_idx,
+            1
+        );
     }
 
     #[test]

@@ -128,15 +128,20 @@ impl gpu::Queue for FakeQueue {
     }
 }
 
-struct FakeSurface;
+struct FakeSurface(gfx::DeviceId);
 
 impl gpu::Surface for FakeSurface {
     fn format(&self) -> Result<gfx::Format> {
         Ok(gfx::Format::Rgba8)
     }
 
-    fn acquire(&mut self, _w: u32, _h: u32) -> Result<Option<gfx::FrameTarget>> {
-        Ok(None)
+    fn acquire(&mut self, w: u32, h: u32) -> Result<Option<gfx::FrameTarget>> {
+        Ok(Some(gfx::FrameTarget {
+            image: gfx::SurfaceImage::new(self.0, ()),
+            color: gfx::TextureView::new(self.0, ()),
+            format: self.format()?,
+            size: [w, h],
+        }))
     }
 
     fn present(&mut self, _image: gfx::SurfaceImage) -> Result<()> {
@@ -156,6 +161,7 @@ struct FakeGraphicsPipeline {
 
 pub(crate) struct FakeDevice {
     pub(crate) hold_next_pipeline: std::cell::Cell<bool>,
+    pub(crate) hold_pipeline: std::cell::Cell<Option<&'static str>>,
     id: gfx::DeviceId,
     caps: gpu::Capabilities,
     queue: FakeQueue,
@@ -180,7 +186,8 @@ impl FakeDevice {
                 submitted: RefCell::new(Vec::new()),
             },
             hold_next_pipeline: std::cell::Cell::new(false),
-            surface: FakeSurface,
+            hold_pipeline: std::cell::Cell::new(None),
+            surface: FakeSurface(id),
             created_textures: RefCell::new(Vec::new()),
             created_buffers: RefCell::new(Vec::new()),
             created_bind_groups: RefCell::new(0),
@@ -464,7 +471,7 @@ impl gpu::Device for FakeDevice {
     fn prepare_graphics_pipeline(
         &self, desc: &gpu::GraphicsPipelineDesc<'_>,
     ) -> Result<Option<gfx::GraphicsPipeline>> {
-        if self.hold_next_pipeline.replace(false) {
+        if self.hold_next_pipeline.replace(false) || self.hold_pipeline.get() == Some(desc.label) {
             return Ok(None);
         }
         self.graphics_pipeline(desc).map(Some)

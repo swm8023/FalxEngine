@@ -287,7 +287,6 @@ fn extension_renderer_list_filters_by_layer_mask_and_participates_in_rg_culling(
             let Some(pass_data) = view.primary_forward_pass_data() else {
                 return Ok(());
             };
-            let group0_pipe = pass_data.forward_group0_pipe;
             let view_buf = pass_data.primary_view_buf.clone();
             let ibl = pass_data.ibl.clone();
             let counter = self.submitted_draws.clone();
@@ -300,6 +299,9 @@ fn extension_renderer_list_filters_by_layer_mask_and_participates_in_rg_culling(
             let list_tok = pass.use_renderer_list(reg.handle, RendererListCullPolicy::CullPassIfEmpty);
             pass.execute(move |ctx| {
                 let Some(list_id) = ctx.renderer_list_id(list_tok)? else {
+                    return Ok(());
+                };
+                let Some(group0_pipe) = ctx.env().renderer_list_group0_pipe(list_id) else {
                     return Ok(());
                 };
                 let group0 = crate::render::features::forward::bind_forward_group0(
@@ -485,7 +487,6 @@ fn custom_pass_tag_extension_compiles_on_demand_and_submits_draws() {
             let Some(pass_data) = view.primary_forward_pass_data() else {
                 return Ok(());
             };
-            let group0_pipe = pass_data.forward_group0_pipe;
             let view_buf = pass_data.primary_view_buf.clone();
             let ibl = pass_data.ibl.clone();
             let counter = self.submitted_draws.clone();
@@ -497,6 +498,9 @@ fn custom_pass_tag_extension_compiles_on_demand_and_submits_draws() {
             let list_tok = pass.use_renderer_list(reg.handle, RendererListCullPolicy::CullPassIfEmpty);
             pass.execute(move |ctx| {
                 let Some(list_id) = ctx.renderer_list_id(list_tok)? else {
+                    return Ok(());
+                };
+                let Some(group0_pipe) = ctx.env().renderer_list_group0_pipe(list_id) else {
                     return Ok(());
                 };
                 let group0 = crate::render::features::forward::bind_forward_group0(

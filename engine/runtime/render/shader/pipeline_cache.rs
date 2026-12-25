@@ -97,7 +97,7 @@ pub struct PipelineCache {
     pub(crate) tiles: Option<tiles::TileProgram>,
     shader_modules: HashMap<([u8; 32], String, [u32; 3]), gpu::ShaderModule>,
     pipelines: HashMap<PipelineKey, Pipeline>,
-    pending_forward: HashSet<PipelineKey>,
+    pending_draws: HashSet<PipelineKey>,
     background: bool,
     layout_ids: HashMap<Vec<usize>, u16>,
     next_layout_id: u16,
@@ -116,7 +116,7 @@ impl PipelineCache {
         self.tiles = None;
         self.shader_modules.clear();
         self.pipelines.clear();
-        self.pending_forward.clear();
+        self.pending_draws.clear();
         self.background = false;
         self.layout_ids.clear();
         self.next_layout_id = 0;
@@ -189,11 +189,8 @@ impl PipelineCache {
         Ok((shader, variant))
     }
 
-    fn is_forward_role(role: &str) -> bool {
-        matches!(role, "forward_opaque" | "forward_transparent") || role.starts_with("extra_")
-    }
-
-    /// Prewarms a set of known `PipelineKey`s ahead of render pass execution.
+    /// Request required system pipelines before acquiring the frame. Material
+    /// pipelines are discovered later, only in surviving renderer lists.
     pub fn warm_keys(
         &mut self,
         device: &dyn gpu::Device,
@@ -208,7 +205,7 @@ impl PipelineCache {
             .collect();
         missing.sort_unstable();
         missing.dedup();
-        self.pending_forward.clear();
+        self.pending_draws.clear();
         self.background = background;
         let mut ready = true;
         for key in missing {
@@ -216,10 +213,6 @@ impl PipelineCache {
                 self.build_pipeline(device, shaders, key, empty_layout, background)?
             {
                 self.pipelines.insert(key, built);
-            } else if Self::variant_of(shaders, key)
-                .is_ok_and(|(_, v)| Self::is_forward_role(&v.role))
-            {
-                self.pending_forward.insert(key);
             } else {
                 ready = false;
             }
@@ -227,12 +220,8 @@ impl PipelineCache {
         Ok(ready)
     }
 
-    pub(crate) fn pending_forward(&self, key: &PipelineKey) -> bool {
-        self.pending_forward.contains(key)
-    }
-
     pub(crate) fn all_draws_ready(&self) -> bool {
-        self.pending_forward.is_empty()
+        self.pending_draws.is_empty()
     }
 
     pub(crate) fn prepare_draw(
@@ -242,21 +231,21 @@ impl PipelineCache {
         key: PipelineKey,
         empty_layout: &gpu::BindGroupLayout,
     ) -> Result<Option<&Pipeline>> {
-        if self.pending_forward(&key) {
-            return Ok(None);
-        }
-        if !self.contains_key(&key)
-            && self.background
-            && Self::variant_of(shaders, key).is_ok_and(|(_, v)| Self::is_forward_role(&v.role))
-        {
-            let Some(pipe) = self.build_pipeline(device, shaders, key, empty_layout, true)? else {
-                self.pending_forward.insert(key);
+        if !self.contains_key(&key) {
+            // The RHI coalesces jobs across frames. Poll once per key per frame,
+            // even when multiple views or submeshes need the same pipeline.
+            if self.pending_draws.contains(&key) {
+                return Ok(None);
+            }
+            let Some(pipe) =
+                self.build_pipeline(device, shaders, key, empty_layout, self.background)?
+            else {
+                self.pending_draws.insert(key);
                 return Ok(None);
             };
             self.pipelines.insert(key, pipe);
         }
-        self.get_or_create(device, shaders, key, empty_layout)
-            .map(Some)
+        Ok(self.get(&key))
     }
 
     pub fn get_or_create(
