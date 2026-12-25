@@ -5,6 +5,7 @@
  */
 import {
   buildInspectorGroups,
+  buildSurfaceOptionKeywords,
   detectSrgbMismatches,
   effectiveParamValue,
   isFieldOverridden,
@@ -18,6 +19,7 @@ import type {
   ParamValue,
   PropertyUiMeta,
   ShaderEntrySchema,
+  UiKeywordSchema,
   UiWidgetKind,
   VariantValue,
 } from "./types.ts";
@@ -462,43 +464,107 @@ export function materialSchemaToPropertyFields(
           },
         });
       } else {
-        const { schema, locked } = item;
-        const val: VariantValue = resolved.keywords[schema.name] ?? schema.default_value;
-        const isBool = typeof schema.default_value === "boolean";
-        const overridden = isChild && isFieldOverridden(inspection, "keyword", schema.name);
-        const choices: PropertyChoice[] | undefined = !isBool
-          ? schema.allowed_values.map((v) => ({ value: String(v), label: String(v) }))
-          : undefined;
-        fields.push({
-          id: `mat:kw:${schema.name}`,
-          name: schema.name,
-          path: ["keywords", schema.name],
-          source: "material",
-          valueKind: isBool ? "bool" : "enum",
-          rawKind: isBool ? "bool" : "keyword",
-          label: schema.display_name,
-          group: grp.name,
-          groupOrder: grp.order,
-          order: schema.order,
-          tooltip: schema.tooltip || undefined,
-          widget: isBool ? "toggle" : choices && choices.length <= 4 ? "segmented" : "select",
-          choices,
-          readOnly: locked || undefined,
-          active: true,
-          defaultValue: schema.default_value,
-          value: isBool ? Boolean(val) : String(val),
-          domId: `mat2-kw-${schema.name}`,
-          overrideState:
-            isChild && !locked
-              ? { overridden, canToggle: true, resetLabel: "重置为父材质开关" }
-              : undefined,
-          lockedReason: locked ? "祖先材质或 Shader 已锁定静态开关" : undefined,
-          sourceMeta: { materialKind: "keyword", allowedValues: schema.allowed_values },
-        });
+        fields.push(
+          buildKeywordPropertyField(
+            item.schema,
+            item.locked,
+            item.active,
+            grp.name,
+            grp.order,
+            inspection,
+            isChild
+          )
+        );
       }
     }
   }
   return fields;
+}
+
+function buildKeywordPropertyField(
+  schema: UiKeywordSchema,
+  locked: boolean,
+  active: boolean,
+  groupName: string,
+  groupOrder: number,
+  inspection: MaterialInspectionV2,
+  isChild: boolean
+): PropertyFieldSpec {
+  const val: VariantValue = inspection.resolved.keywords[schema.name] ?? schema.default_value;
+  const isBool = typeof schema.default_value === "boolean";
+  const overridden = isChild && isFieldOverridden(inspection, "keyword", schema.name);
+  const choices: PropertyChoice[] | undefined = !isBool
+    ? schema.options && schema.options.length > 0
+      ? schema.options.map((opt) => ({ value: String(opt.value), label: opt.label || opt.name }))
+      : schema.allowed_values.map((v) => ({ value: String(v), label: String(v) }))
+    : undefined;
+  const widget = isBool
+    ? "toggle"
+    : choices && choices.length <= 4 && choices.every((c) => c.label.length <= 6)
+      ? "segmented"
+      : "select";
+  return {
+    id: `mat:kw:${schema.name}`,
+    name: schema.name,
+    path: ["keywords", schema.name],
+    source: "material",
+    valueKind: isBool ? "bool" : "enum",
+    rawKind: isBool ? "bool" : "keyword",
+    label: schema.display_name,
+    group: groupName,
+    groupOrder,
+    order: schema.order,
+    tooltip: schema.tooltip || undefined,
+    widget,
+    choices,
+    readOnly: locked || undefined,
+    hidden: schema.hidden || undefined,
+    visibleIf: schema.visible_if ?? undefined,
+    active,
+    defaultValue: schema.default_value,
+    value: isBool ? Boolean(val) : String(val),
+    domId: `mat2-kw-${schema.name}`,
+    overrideState:
+      isChild && !locked
+        ? { overridden, canToggle: true, resetLabel: "重置为父材质开关" }
+        : undefined,
+    lockedReason: locked ? "祖先材质或 Shader 已锁定静态开关" : undefined,
+    sourceMeta: {
+      materialKind: "keyword",
+      allowedValues: schema.allowed_values,
+      surfaceOption: Boolean(schema.surface_option),
+    },
+  };
+}
+
+/** Builds unified `PropertyFieldSpec[]` for `@surface_option` keywords shown inside the top Surface Options card. */
+export function materialSurfaceOptionFields(
+  shader: ShaderEntrySchema | null | undefined,
+  inspection: MaterialInspectionV2,
+  showInactive = false
+): PropertyFieldSpec[] {
+  if (!shader) return [];
+  const { authoring, resolved, effective_lock_static_switches } = inspection;
+  const isChild = Boolean(authoring.parent);
+  const switchesLocked = effective_lock_static_switches || shader.lock_static_switches;
+  const items = buildSurfaceOptionKeywords(
+    shader,
+    resolved.keywords,
+    resolved.render_state,
+    switchesLocked,
+    showInactive
+  );
+  return items.map((item) =>
+    buildKeywordPropertyField(
+      item.schema,
+      item.locked,
+      item.active,
+      "表面选项",
+      0,
+      inspection,
+      isChild
+    )
+  );
 }
 
 /** Groups fields into ordered sections, sorting groups by `groupOrder` and fields by `order`. */

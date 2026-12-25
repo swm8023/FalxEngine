@@ -50,7 +50,14 @@ export type SchemaControlItem =
       order: number;
       schema: UiKeywordSchema;
       locked: boolean;
+      active: boolean;
     };
+
+export interface SurfaceOptionKeywordItem {
+  schema: UiKeywordSchema;
+  locked: boolean;
+  active: boolean;
+}
 
 export interface GhostTextureIssue {
   slot: string;
@@ -81,29 +88,40 @@ export function cloneAuthoring(mat: MaterialTomlV2): MaterialTomlV2 {
   };
 }
 
-/** Evaluates simple `@visible_if` expressions like `USE_WIND`, `!USE_UNLIT`, `USE_A && USE_B`, `MODE == 1`. */
+/** Evaluates simple `@visible_if` expressions like `USE_WIND`, `!USE_UNLIT`, `SHADING_MODEL == ClearCoat`, `blend == mask`. */
 export function evalVisibleIf(
   expr: string | null | undefined,
   keywords: Record<string, VariantValue>,
-  renderState?: MaterialRenderState
+  renderState?: MaterialRenderState,
+  shaderKeywords?: UiKeywordSchema[]
 ): boolean {
   if (!expr || !expr.trim()) return true;
   const trimmed = expr.trim();
   if (trimmed.includes("||")) {
-    return trimmed.split("||").some((part) => evalVisibleIf(part, keywords, renderState));
+    return trimmed
+      .split("||")
+      .some((part) => evalVisibleIf(part, keywords, renderState, shaderKeywords));
   }
   if (trimmed.includes("&&")) {
-    return trimmed.split("&&").every((part) => evalVisibleIf(part, keywords, renderState));
+    return trimmed
+      .split("&&")
+      .every((part) => evalVisibleIf(part, keywords, renderState, shaderKeywords));
   }
   if (trimmed.startsWith("!")) {
-    return !evalVisibleIf(trimmed.slice(1), keywords, renderState);
+    return !evalVisibleIf(trimmed.slice(1), keywords, renderState, shaderKeywords);
   }
   const eqMatch = trimmed.match(/^([A-Za-z0-9_]+)\s*(==|!=)\s*(.+)$/);
   if (eqMatch) {
     const [, lhs, op, rawRhs] = eqMatch;
     const actual = resolveSymbol(lhs, keywords, renderState);
     const rhs = rawRhs.trim().replace(/^["']|["']$/g, "");
-    const equal = String(actual ?? false) === rhs;
+    let expected = rhs;
+    const kwSchema = shaderKeywords?.find((k) => k.name === lhs);
+    if (kwSchema?.options && kwSchema.options.length > 0) {
+      const opt = kwSchema.options.find((o) => o.name === rhs || o.label === rhs);
+      if (opt) expected = String(opt.value);
+    }
+    const equal = String(actual ?? false) === expected;
     return op === "==" ? equal : !equal;
   }
   const val = resolveSymbol(trimmed, keywords, renderState);
@@ -119,7 +137,13 @@ function resolveSymbol(
   renderState?: MaterialRenderState
 ): VariantValue | undefined {
   if (name in keywords) return keywords[name];
-  if (renderState && name === "USE_ALPHA_MASK") return renderState.blend === "mask";
+  if (renderState) {
+    if (name === "USE_ALPHA_MASK") return renderState.blend === "mask";
+    if (name === "DOUBLE_SIDED") return renderState.cull === "none";
+    if (name === "blend") return renderState.blend;
+    if (name === "cull") return renderState.cull;
+    if (name === "depth_write") return renderState.depth_write;
+  }
   return undefined;
 }
 
@@ -135,6 +159,7 @@ export function matchActiveVariant(
     ...effectiveKeywords,
   };
   if (renderState?.blend === "mask") merged.USE_ALPHA_MASK = true;
+  if (renderState) merged.DOUBLE_SIDED = renderState.cull === "none";
   const primaryPasses = shader.variants.filter(
     (v) => v.pass === "forward" || v.pass === "gbuffer" || v.role === "forward_opaque" || v.role === "deferred"
   );
@@ -236,6 +261,7 @@ export function buildInspectorGroups(
     return sec;
   };
 
+  const shaderKeywords = ui?.keywords ?? [];
   const paramSchemaMap = new Map((ui?.params ?? []).map((p) => [p.name, p]));
   for (let i = 0; i < shader.layout.params.length; i++) {
     const layout = shader.layout.params[i];
@@ -250,7 +276,7 @@ export function buildInspectorGroups(
       widget: "default",
     };
     if (schema.hidden && !showInactive) continue;
-    const condOk = evalVisibleIf(schema.visible_if, effectiveKeywords, renderState);
+    const condOk = evalVisibleIf(schema.visible_if, effectiveKeywords, renderState, shaderKeywords);
     const active = activeParamNames.has(layout.name) && condOk;
     if (!active && !showInactive) continue;
     ensureSection(schema.group).items.push({
@@ -278,7 +304,7 @@ export function buildInspectorGroups(
       visible_if: null,
     };
     if (schema.hidden && !showInactive) continue;
-    const condOk = evalVisibleIf(schema.visible_if, effectiveKeywords, renderState);
+    const condOk = evalVisibleIf(schema.visible_if, effectiveKeywords, renderState, shaderKeywords);
     // Textures with `@bind_keyword` remain visible when their keyword is off so users can assign
     // a texture to automatically turn the keyword ON!
     const active = activeTextureNames.has(layout.name) && condOk;
@@ -294,12 +320,17 @@ export function buildInspectorGroups(
     });
   }
 
-  for (const kw of ui?.keywords ?? []) {
+  for (const kw of shaderKeywords) {
+    if (kw.surface_option) continue;
+    if (kw.hidden && !showInactive) continue;
+    const condOk = evalVisibleIf(kw.visible_if, effectiveKeywords, renderState, shaderKeywords);
+    if (!condOk && !showInactive) continue;
     ensureSection(kw.group || "功能开关").items.push({
       kind: "keyword",
       order: kw.order,
       schema: kw,
       locked: effectiveLockStaticSwitches || kw.locked_for_children,
+      active: condOk,
     });
   }
 
@@ -309,6 +340,53 @@ export function buildInspectorGroups(
     sec.items.sort((a, b) => a.order - b.order);
   }
   return result;
+}
+
+/**
+ * Extracts `@surface_option` keywords destined for the top `Surface Options` card,
+ * sorted by `order` and respecting `hidden` / `visible_if` unless `showInactive` is true.
+ */
+export function buildSurfaceOptionKeywords(
+  shader: ShaderEntrySchema | null | undefined,
+  effectiveKeywords: Record<string, VariantValue>,
+  renderState: MaterialRenderState,
+  effectiveLockStaticSwitches: boolean,
+  showInactive = false
+): SurfaceOptionKeywordItem[] {
+  const shaderKeywords = shader?.ui_schema?.keywords ?? [];
+  const items: SurfaceOptionKeywordItem[] = [];
+  for (const kw of shaderKeywords) {
+    if (!kw.surface_option) continue;
+    if (kw.hidden && !showInactive) continue;
+    const condOk = evalVisibleIf(kw.visible_if, effectiveKeywords, renderState, shaderKeywords);
+    if (!condOk && !showInactive) continue;
+    items.push({
+      schema: kw,
+      locked: effectiveLockStaticSwitches || kw.locked_for_children,
+      active: condOk,
+    });
+  }
+  items.sort((a, b) => a.schema.order - b.schema.order || a.schema.name.localeCompare(b.schema.name));
+  return items;
+}
+
+/**
+ * Updates one field in `authoring.render_state`, synchronizing linked static switches
+ * (`blend == "mask"` -> `USE_ALPHA_MASK`, `cull == "none"` -> `DOUBLE_SIDED`).
+ */
+export function applyRenderStateOverride<K extends keyof NonNullable<MaterialTomlV2["render_state"]>>(
+  authoring: MaterialTomlV2,
+  key: K,
+  val: NonNullable<MaterialTomlV2["render_state"]>[K]
+): MaterialTomlV2 {
+  const next = cloneAuthoring(authoring);
+  next.render_state = { ...(next.render_state ?? {}), [key]: val };
+  if (key === "blend") {
+    next.keywords = { ...(next.keywords ?? {}), USE_ALPHA_MASK: val === "mask" };
+  } else if (key === "cull") {
+    next.keywords = { ...(next.keywords ?? {}), DOUBLE_SIDED: val === "none" };
+  }
+  return next;
 }
 
 /** Slices a `vec2`/`vec3`/`vec4` `ParamValue` into numeric channels for `MIXVEC` widgets. */

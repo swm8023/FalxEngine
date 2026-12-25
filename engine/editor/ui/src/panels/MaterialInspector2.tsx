@@ -7,6 +7,7 @@ import { SegmentedControl, SelectInput, ToggleSwitch } from "@/components/proper
 import { useEditorStore } from "@/core/editorStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import {
+  applyRenderStateOverride,
   applyTextureBinding,
   cloneAuthoring,
   detectGhostTextures,
@@ -20,6 +21,7 @@ import {
 import {
   groupPropertyFields,
   materialSchemaToPropertyFields,
+  materialSurfaceOptionFields,
   type PropertyFieldSpec,
 } from "@/core/propertySchema";
 import { customizationRegistry } from "@/core/propertyRegistry";
@@ -209,6 +211,7 @@ export const MaterialInspector2: React.FC<{
     resolved.render_state
   );
 
+  const surfaceOptionFields = materialSurfaceOptionFields(shader, inspection, showInactive);
   const unifiedFields = materialSchemaToPropertyFields(shader, inspection, showInactive);
   const groupedSections = groupPropertyFields(unifiedFields);
   const materialCustomization = shader
@@ -236,11 +239,7 @@ export const MaterialInspector2: React.FC<{
     val: NonNullable<MaterialTomlV2["render_state"]>[K],
     isPreview = false
   ) => {
-    const next = cloneAuthoring(authoring);
-    next.render_state = { ...(next.render_state ?? {}), [key]: val };
-    if (key === "blend") {
-      next.keywords = { ...(next.keywords ?? {}), USE_ALPHA_MASK: val === "mask" };
-    }
+    const next = applyRenderStateOverride(authoring, key, val);
     if (isPreview) previewCoalesced(next);
     else commit(next);
   };
@@ -293,7 +292,14 @@ export const MaterialInspector2: React.FC<{
         )
       );
     } else if (kind === "keyword") {
-      setKeyword(field.name, field.value as VariantValue);
+      const allowed = (field.sourceMeta?.allowedValues as VariantValue[] | undefined) ?? [];
+      if (field.valueKind === "bool") {
+        setKeyword(field.name, Boolean(field.value));
+      } else {
+        const raw = String(field.value);
+        const matched = allowed.find((v) => String(v) === raw);
+        setKeyword(field.name, matched ?? raw);
+      }
     }
   };
 
@@ -479,6 +485,26 @@ export const MaterialInspector2: React.FC<{
             创建子材质实例
           </button>
         </div>
+
+        {surfaceOptionFields.length > 0 && (
+          <PropertySheet
+            source="material"
+            targetKey={shader?.name || uid}
+            componentLabel="Surface Options"
+            fields={surfaceOptionFields}
+            values={Object.fromEntries(surfaceOptionFields.map((f) => [f.name, f.value]))}
+            searchQuery=""
+            showDescriptions={showDescriptions}
+            customization={materialCustomization}
+            hideSingleDefaultGroupHeader
+            onPreview={(field, next) => handleFieldChange(field, next, true)}
+            onCommit={(field, next) => handleFieldChange(field, next, false)}
+            onCancel={() => cancelPreview()}
+            onResetField={handleResetField}
+            onToggleOverride={handleToggleOverride}
+            onDiagnosticAction={handleDiagnosticAction}
+          />
+        )}
 
         <PropertyRow
           label="混合模式"

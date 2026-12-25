@@ -7,6 +7,7 @@ import {
   filterPropertySections,
   groupPropertyFields,
   materialSchemaToPropertyFields,
+  materialSurfaceOptionFields,
   resolveWidgetKey,
 } from "./propertySchema.ts";
 import {
@@ -230,4 +231,130 @@ test("groupPropertyFields and filterPropertySections group, sort, and filter by 
   const matchedTitle = filterPropertySections(sections, "light", "Light", "falx.light");
   assert.equal(matchedTitle.matchedComponent, true);
   assert.equal(matchedTitle.sections.length, 2);
+});
+
+test("materialSurfaceOptionFields and enum keyword options render human labels with numeric values", () => {
+  const shader = {
+    uid: "shd-enum",
+    path: "engine/surface/lit.shader.toml",
+    name: "StandardLit",
+    shading_model: "default_lit",
+    lock_static_switches: false,
+    default_render_state: { blend: "opaque", cull: "back", depth_write: true, depth_test: "less_equal", queue_offset: 0 },
+    layout: { layout_hash: "h", stride_bytes: 0, params: [], textures: [], samplers: [] },
+    inferred_pass_keywords: {},
+    default_keywords: { SHADING_MODEL: 1, USE_TRANSMISSION: false, AO_SOURCE: 0 },
+    extra_passes: [],
+    variants: [],
+    ui_schema: {
+      shader_uid: "shd-enum",
+      display_name: "StandardLit",
+      shading_model: "default_lit",
+      lock_static_switches: false,
+      default_render_state: { blend: "opaque", cull: "back", depth_write: true, depth_test: "less_equal", queue_offset: 0 },
+      groups: [{ name: "贴图", order: 20 }],
+      params: [],
+      textures: [],
+      keywords: [
+        {
+          name: "SHADING_MODEL",
+          display_name: "着色模型",
+          group: "表面选项",
+          order: 0,
+          tooltip: "单选延迟/前向着色模型",
+          locked_for_children: false,
+          default_value: 1,
+          allowed_values: [1, 2, 3, 4, 5, 6, 7],
+          options: [
+            { value: 1, name: "DefaultLit", label: "标准 PBR" },
+            { value: 2, name: "ClearCoat", label: "清漆" },
+            { value: 3, name: "Cloth", label: "布料" },
+            { value: 4, name: "Anisotropic", label: "各向异性" },
+            { value: 5, name: "Foliage", label: "植被" },
+            { value: 6, name: "SpecularTint", label: "高光染色" },
+            { value: 7, name: "Subsurface", label: "次表面散射" },
+          ],
+          hidden: false,
+          visible_if: null,
+          surface_option: true,
+        },
+        {
+          name: "USE_TRANSMISSION",
+          display_name: "折射透射",
+          group: "表面选项",
+          order: 10,
+          tooltip: "",
+          locked_for_children: false,
+          default_value: false,
+          allowed_values: [false, true],
+          options: [],
+          hidden: false,
+          visible_if: null,
+          surface_option: true,
+        },
+        {
+          name: "AO_SOURCE",
+          display_name: "AO 来源",
+          group: "贴图",
+          order: 15,
+          tooltip: "",
+          locked_for_children: false,
+          default_value: 0,
+          allowed_values: [0, 1, 2],
+          options: [
+            { value: 0, name: "None", label: "无 AO (None)" },
+            { value: 1, name: "PackedORM", label: "打包 ORM (G通道)" },
+            { value: 2, name: "SeparateMap", label: "独立 AO 贴图" },
+          ],
+          hidden: false,
+          visible_if: null,
+          surface_option: false,
+        },
+      ],
+    },
+  };
+  const inspection = {
+    uid: "mat-enum",
+    package_path: "/assets/mat",
+    source_file: "assets/mat.material.toml",
+    authoring: { schema_version: 2, uid: "mat-enum", keywords: { SHADING_MODEL: 2, AO_SOURCE: 1 } },
+    resolved: {
+      shader_uid: "shd-enum",
+      parent_uid: null,
+      lock_static_switches: false,
+      render_state: shader.default_render_state,
+      keywords: { SHADING_MODEL: 2, USE_TRANSMISSION: false, AO_SOURCE: 1 },
+      params: {},
+      textures: {},
+      samplers: {},
+    },
+    parent_resolved: null,
+    inheritance_chain: [],
+    effective_lock_static_switches: false,
+    overridden_params: [],
+    overridden_textures: [],
+    overridden_samplers: [],
+    overridden_keywords: [],
+    overridden_render_state: {},
+    texture_diagnostics: {},
+  };
+
+  const surfaceFields = materialSurfaceOptionFields(shader, inspection, false);
+  assert.deepEqual(
+    surfaceFields.map((f) => f.name),
+    ["SHADING_MODEL", "USE_TRANSMISSION"]
+  );
+  assert.equal(surfaceFields[0].widget, "select");
+  assert.equal(surfaceFields[0].value, "2");
+  assert.deepEqual(surfaceFields[0].choices?.[0], { value: "1", label: "标准 PBR" });
+  assert.deepEqual(surfaceFields[0].choices?.[6], { value: "7", label: "次表面散射" });
+  assert.equal(surfaceFields[1].widget, "toggle");
+
+  const bodyFields = materialSchemaToPropertyFields(shader, inspection, false);
+  assert.deepEqual(
+    bodyFields.map((f) => f.name),
+    ["AO_SOURCE"]
+  );
+  assert.equal(bodyFields[0].widget, "select");
+  assert.deepEqual(bodyFields[0].choices?.[2], { value: "2", label: "独立 AO 贴图" });
 });

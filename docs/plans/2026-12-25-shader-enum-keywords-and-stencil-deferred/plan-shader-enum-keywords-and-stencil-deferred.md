@@ -71,10 +71,10 @@
 
 **Acceptance:** Editor Material Inspector renders `@surface_option` keywords (`SHADING_MODEL`, `USE_TRANSMISSION`) inside the top `Surface Options` card, renders enum labels instead of raw integers, hides `@hidden` keywords and evaluates `@visible_if` on keywords/params/textures against enum labels and `render_state` (`blend`, `cull`), drops the bottom "功能开关" section, and keeps `cull == none` synchronized with `DOUBLE_SIDED`.
 
-- [ ] **Step 1:** Add RED unit tests in `engine/editor/ui/src/core/materialSchema.test.mjs` and `propertySchema.test.mjs` for enum keyword labels, `surface_option` partitioning, keyword `hidden`/`visible_if`, enum-label & `blend == mask` `evalVisibleIf`, and `cull == none` <-> `DOUBLE_SIDED` synchronization; run `node --test` to confirm failures.
-- [ ] **Step 2:** Update `types.ts`, `materialSchema.ts`, `propertySchema.ts`, and `MaterialInspector2.tsx` to implement all schema extensions, top `Surface Options` keyword rendering, and render-state sync.
-- [ ] **Step 3:** Run `node --test` on `engine/editor/ui/src/core/*.test.mjs` and run frontend typecheck (`npm --prefix engine/editor/ui run build` or `tsc --noEmit`) to verify all checks pass.
-- [ ] **Step 4:** Git checkpoint via `git-workflow` for Task 3 files; record commit hash and subject.
+- [x] **Step 1:** Add RED unit tests in `engine/editor/ui/src/core/materialSchema.test.mjs` and `propertySchema.test.mjs` for enum keyword labels, `surface_option` partitioning, keyword `hidden`/`visible_if`, enum-label & `blend == mask` `evalVisibleIf`, and `cull == none` <-> `DOUBLE_SIDED` synchronization; run `node --test` to confirm failures.
+- [x] **Step 2:** Update `types.ts`, `materialSchema.ts`, `propertySchema.ts`, and `MaterialInspector2.tsx` to implement all schema extensions, top `Surface Options` keyword rendering, and render-state sync.
+- [x] **Step 3:** Run `node --test` on `engine/editor/ui/src/core/*.test.mjs` and run frontend typecheck (`npm --prefix engine/editor/ui run build` or `tsc --noEmit`) to verify all checks pass.
+- [x] **Step 4:** Git checkpoint via `git-workflow` for Task 3 files; record commit hash and subject.
 
 ---
 
