@@ -1,5 +1,6 @@
 import { panelRegistry } from "@/core/panelRegistry";
 import { registerDefaultPropertyWidgets } from "@/components/properties/registerDefaultWidgets";
+import { registerBuiltinCustomizations } from "./inspector/registerBuiltinCustomizations";
 import { HierarchyPanel } from "./HierarchyPanel";
 import { ContentBrowserPanel } from "./ContentBrowserPanel";
 import { InspectorPanel } from "./InspectorPanel";
@@ -17,6 +18,7 @@ export function registerDefaultPanels(): void {
   if (registered) return;
   registered = true;
   registerDefaultPropertyWidgets();
+  registerBuiltinCustomizations();
 
   panelRegistry.register({
     id: "hierarchy",

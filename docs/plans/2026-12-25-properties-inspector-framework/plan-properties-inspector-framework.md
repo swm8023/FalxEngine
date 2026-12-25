@@ -132,11 +132,11 @@
 
 **Acceptance:** Entity Inspector renders a flat collapsible component card stack (Transform with scale lock + independent cards for every attached built-in/custom component and Rust behavior + searchable categorized `+ 添加组件` picker) with top search filter and "显示说明" toggle; no duplicate `"组件"` card remains; `MeshRenderer` lists all model material slots with default/override badges and collapsible inline Material 2.0 editing; Light/Camera/Environment/UiDocument customizations preserve all domain invariants.
 
-- [ ] **Step 1:** Implement `engine/editor/ui/src/panels/inspector/registerBuiltinCustomizations.tsx` registering modular customizations for `falx.mesh_renderer` (multi-material slots + inline `MaterialInspector2` + lightmap badge + planar reflection), `falx.light` (kind switch + angular diameter / cone degree coupling), `falx.camera` (fov degree + near/far & eye/look_at validation + main toggle), `falx.environment` (probe box invariant), and `falx.ui_document` (read-only preview header action).
-- [ ] **Step 2:** Implement `engine/editor/ui/src/panels/inspector/AddComponentPopover.tsx` with search input, `category` grouping, component descriptions, and missing-asset disabled reasons.
-- [ ] **Step 3:** Refactor `engine/editor/ui/src/panels/ComponentInspector.tsx` and `engine/editor/ui/src/panels/InspectorPanel.tsx` to render the unified Entity Hero (with visibility toggle), Inspector search + show-descriptions toolbar, Transform card with uniform scale lock, flat `ComponentCard` stack driven by `PropertySheet` + `CustomizationRegistry`, and Rust Behavior cards driven by `behaviorToPropertyFields` + `PropertySheet`.
-- [ ] **Step 4:** Run `npm run editor:typecheck` and `npm run editor:build` and confirm zero errors.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 6; record commit hash and subject.
+- [x] **Step 1:** Implement `engine/editor/ui/src/panels/inspector/registerBuiltinCustomizations.tsx` registering modular customizations for `falx.mesh_renderer` (multi-material slots + inline `MaterialInspector2` + lightmap badge + planar reflection), `falx.light` (kind switch + angular diameter / cone degree coupling), `falx.camera` (fov degree + near/far & eye/look_at validation + main toggle), `falx.environment` (probe box invariant), and `falx.ui_document` (read-only preview header action).
+- [x] **Step 2:** Implement `engine/editor/ui/src/panels/inspector/AddComponentPopover.tsx` with search input, `category` grouping, component descriptions, and missing-asset disabled reasons.
+- [x] **Step 3:** Refactor `engine/editor/ui/src/panels/ComponentInspector.tsx` and `engine/editor/ui/src/panels/InspectorPanel.tsx` to render the unified Entity Hero (with visibility toggle), Inspector search + show-descriptions toolbar, Transform card with uniform scale lock, flat `ComponentCard` stack driven by `PropertySheet` + `CustomizationRegistry`, and Rust Behavior cards driven by `behaviorToPropertyFields` + `PropertySheet`.
+- [x] **Step 4:** Run `npm run editor:typecheck` and `npm run editor:build` and confirm zero errors.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 6; record commit hash and subject.
 
 ---
 
