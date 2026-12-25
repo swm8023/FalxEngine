@@ -150,6 +150,6 @@
 
 **Acceptance:** `docs/wiki/engine/shader-and-material.md` accurately documents `@enum_keyword`, `@surface_option`, keyword `@hidden`/`@visible_if`, converged `StandardLit` switches, `FLXSHD02` v4, `Depth24PlusStencil8`, and 3-bit Stencil single-RenderPass Deferred dispatch; all changes are verified and finalized via `git-workflow`.
 
-- [ ] **Step 1:** Update `docs/wiki/engine/shader-and-material.md` following the `wiki` skill conventions to reflect all implemented architecture and syntax changes.
-- [ ] **Step 2:** Verify all markdown links and accuracy against the implemented code and spec acceptance checklist.
-- [ ] **Step 3:** Git checkpoint via `git-workflow` for wiki and plan checkbox updates, then run `git-workflow` `finalize` (`complete`) to push, merge to `main`, and clean up the worktree/branch per `docs/user/git-preferences.md`.
+- [x] **Step 1:** Update `docs/wiki/engine/shader-and-material.md` following the `wiki` skill conventions to reflect all implemented architecture and syntax changes.
+- [x] **Step 2:** Verify all markdown links and accuracy against the implemented code and spec acceptance checklist.
+- [x] **Step 3:** Git checkpoint via `git-workflow` for wiki and plan checkbox updates, then run `git-workflow` `finalize` (`complete`) to push, merge to `main`, and clean up the worktree/branch per `docs/user/git-preferences.md`.
