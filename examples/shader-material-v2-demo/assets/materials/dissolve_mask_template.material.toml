@@ -3,7 +3,6 @@ uid = "b2000003-0000-4000-8000-000000000022"
 parent = "b2000003-0000-4000-8000-000000000021"
 
 [keywords]
-DOUBLE_SIDED = true
 USE_ALPHA_MASK = true
 
 [params]

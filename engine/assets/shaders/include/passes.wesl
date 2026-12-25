@@ -268,76 +268,67 @@ public fn pack_surface_gbuffer(
     let ior_r = (surface.ior - 1.0) / max(surface.ior + 1.0, 1e-4);
     let base_dielectric = mix(0.08 * clamp(surface.specular, 0.0, 1.0), ior_r * ior_r, select(0.0, 1.0, abs(surface.ior - 1.5) > 0.001));
     let dielectric_f0 = min(vec3<f32>(1.0), surface.specular_color * base_dielectric);
-    let d_max = max(dielectric_f0.r, max(dielectric_f0.g, dielectric_f0.b));
-    let d_min = min(dielectric_f0.r, min(dielectric_f0.g, dielectric_f0.b));
     let scalar_f0 = dot(dielectric_f0, vec3<f32>(1.0 / 3.0));
     out.specular = clamp(scalar_f0 / 0.08, 0.0, 1.0);
 
-    let has_colored_spec = surface.iridescence > 0.001
-        || sp.retro > 0.001
-        || abs(sp.f90.x - 1.0) > 0.005
-        || (d_max - d_min) > 0.004
-        || d_max > 0.082;
-    let has_sss = requested_sm == SHADING_MODEL_SUBSURFACE || sp.subsurface_weight > 0.001;
-    let has_aniso = requested_sm == SHADING_MODEL_ANISOTROPIC || sp.anisotropy > 0.001;
-    let has_silk = any(sp.silk.rgb > vec3<f32>(0.0));
-    let has_cloth = requested_sm == SHADING_MODEL_CLOTH || has_silk || sp.cloth_sheen > 0.001;
-    let has_coat = requested_sm == SHADING_MODEL_CLEAR_COAT || sp.coat_weight > 0.001;
-    let has_foliage = requested_sm == SHADING_MODEL_FOLIAGE || sp.cloth_translucency > 0.001;
-
-    if (has_sss) {
-        out.shading_model = SHADING_MODEL_SUBSURFACE;
-        out.ao = static_ao;
-        out.ext_param = clamp(sp.subsurface_weight, 0.0, 1.0);
-        out.custom_data = vec4<f32>(
-            sqrt(clamp(sp.subsurface_color, vec3<f32>(0.0), vec3<f32>(1.0))),
-            clamp(sp.subsurface_radius * 0.5, 0.0, 1.0),
-        );
-    } else if (has_aniso) {
-        out.shading_model = SHADING_MODEL_ANISOTROPIC;
-        out.ao = static_ao;
-        out.ext_param = sp.anisotropy;
-        out.selective_flag = sp.coat_weight > 0.001;
-        out.custom_data = vec4<f32>(
-            encode_tangent_angle(sp.n, sp.fiber_axis),
-            sp.coat_weight,
-            sp.coat_roughness,
-            sp.retro,
-        );
-    } else if (has_cloth) {
-        out.shading_model = SHADING_MODEL_CLOTH;
-        out.ao = static_ao;
-        out.ext_param = sp.cloth_translucency;
-        if (has_silk) {
-            out.selective_flag = false;
-            out.custom_data = vec4<f32>(sqrt(clamp(sp.silk.rgb, vec3<f32>(0.0), vec3<f32>(1.0))), sp.silk.a);
-        } else {
+    // Strictly respect static `requested_sm` so GBufferC.a[3:0] matches the BasePass 3-bit Stencil ID
+    // with zero implicit per-pixel ShadingModel promotion and zero cross-model ClearCoat overlay.
+    switch requested_sm {
+        case SHADING_MODEL_CLEAR_COAT: {
+            out.shading_model = SHADING_MODEL_CLEAR_COAT;
+            out.ao = surface.ao;
+            out.ext_param = sp.coat_weight;
             out.selective_flag = true;
-            out.custom_data = vec4<f32>(clamp(sp.cloth_sheen, 0.0, 1.0), 0.0, 0.0, 0.0);
+            out.custom_data = vec4<f32>(sp.coat_roughness, horizon, oct_pack_unorm(sp.coat_n));
         }
-    } else if (has_coat && !has_colored_spec) {
-        out.shading_model = SHADING_MODEL_CLEAR_COAT;
-        out.ao = surface.ao;
-        out.ext_param = sp.coat_weight;
-        out.selective_flag = true;
-        out.custom_data = vec4<f32>(sp.coat_roughness, horizon, oct_pack_unorm(sp.coat_n));
-    } else if (has_colored_spec || requested_sm == SHADING_MODEL_SPECULAR_TINT) {
-        out.shading_model = SHADING_MODEL_SPECULAR_TINT;
-        out.ao = static_ao;
-        out.specular = sp.f90.x;
-        out.ext_param = sp.retro;
-        out.selective_flag = sp.coat_weight > 0.001;
-        out.custom_data = vec4<f32>(sqrt(clamp(sp.f0, vec3<f32>(0.0), vec3<f32>(1.0))), sp.coat_weight);
-    } else if (has_foliage) {
-        out.shading_model = SHADING_MODEL_FOLIAGE;
-        out.ao = static_ao;
-        out.ext_param = sp.cloth_translucency;
-        out.custom_data = vec4<f32>(horizon, 0.0, 0.0, 0.0);
-    } else {
-        out.shading_model = SHADING_MODEL_DEFAULT_LIT;
-        out.ao = surface.ao;
-        out.ext_param = horizon;
-        out.custom_data = vec4<f32>(0.0);
+        case SHADING_MODEL_CLOTH: {
+            out.shading_model = SHADING_MODEL_CLOTH;
+            out.ao = static_ao;
+            out.ext_param = sp.cloth_translucency;
+            if (any(sp.silk.rgb > vec3<f32>(0.0))) {
+                out.selective_flag = false;
+                out.custom_data = vec4<f32>(sqrt(clamp(sp.silk.rgb, vec3<f32>(0.0), vec3<f32>(1.0))), sp.silk.a);
+            } else {
+                out.selective_flag = true;
+                out.custom_data = vec4<f32>(clamp(sp.cloth_sheen, 0.0, 1.0), 0.0, 0.0, 0.0);
+            }
+        }
+        case SHADING_MODEL_ANISOTROPIC: {
+            out.shading_model = SHADING_MODEL_ANISOTROPIC;
+            out.ao = static_ao;
+            out.ext_param = sp.anisotropy;
+            out.selective_flag = false;
+            out.custom_data = vec4<f32>(encode_tangent_angle(sp.n, sp.fiber_axis), 0.0, 0.0, sp.retro);
+        }
+        case SHADING_MODEL_FOLIAGE: {
+            out.shading_model = SHADING_MODEL_FOLIAGE;
+            out.ao = static_ao;
+            out.ext_param = sp.cloth_translucency;
+            out.custom_data = vec4<f32>(horizon, 0.0, 0.0, 0.0);
+        }
+        case SHADING_MODEL_SPECULAR_TINT: {
+            out.shading_model = SHADING_MODEL_SPECULAR_TINT;
+            out.ao = static_ao;
+            out.specular = sp.f90.x;
+            out.ext_param = sp.retro;
+            out.selective_flag = false;
+            out.custom_data = vec4<f32>(sqrt(clamp(sp.f0, vec3<f32>(0.0), vec3<f32>(1.0))), 0.0);
+        }
+        case SHADING_MODEL_SUBSURFACE: {
+            out.shading_model = SHADING_MODEL_SUBSURFACE;
+            out.ao = static_ao;
+            out.ext_param = clamp(sp.subsurface_weight, 0.0, 1.0);
+            out.custom_data = vec4<f32>(
+                sqrt(clamp(sp.subsurface_color, vec3<f32>(0.0), vec3<f32>(1.0))),
+                clamp(sp.subsurface_radius * 0.5, 0.0, 1.0),
+            );
+        }
+        default: {
+            out.shading_model = SHADING_MODEL_DEFAULT_LIT;
+            out.ao = surface.ao;
+            out.ext_param = horizon;
+            out.custom_data = vec4<f32>(0.0);
+        }
     }
 
     return pack_gbuffer(out);

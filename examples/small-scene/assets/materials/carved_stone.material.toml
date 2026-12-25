@@ -3,10 +3,10 @@ uid = "e431e7a3-4f68-59dc-b1e1-d860d1624613"
 shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
 
 [keywords]
+AO_SOURCE = 2
 USE_BASE_COLOR_MAP = true
 USE_MR_MAP = true
 USE_NORMAL_MAP = true
-USE_OCCLUSION_MAP = true
 
 [params]
 metallic = { type = "f32", value = 1.0 }

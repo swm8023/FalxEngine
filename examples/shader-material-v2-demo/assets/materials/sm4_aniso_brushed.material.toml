@@ -3,7 +3,7 @@ uid = "b2000003-0000-4000-8000-000000000014"
 shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
 
 [keywords]
-USE_ANISOTROPY = true
+SHADING_MODEL = 4
 
 [params]
 anisotropy = { type = "f32", value = 0.85 }

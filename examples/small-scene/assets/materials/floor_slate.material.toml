@@ -3,9 +3,9 @@ uid = "c18c4ab2-9eb2-56a5-936f-8ae9ccf44751"
 shader = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
 
 [keywords]
+AO_SOURCE = 2
 USE_BASE_COLOR_MAP = true
 USE_NORMAL_MAP = true
-USE_OCCLUSION_MAP = true
 
 [params]
 base_color = { type = "vec4", value = [0.34, 0.38, 0.44, 1.0] }

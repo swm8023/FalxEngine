@@ -293,16 +293,16 @@ pub fn editor_shader_library_v2(root: &Path) -> Result<ShaderLibraryV2> {
         ]),
         BTreeMap::from([("USE_BASE_COLOR_MAP".into(), VariantValue::Bool(true))]),
         BTreeMap::from([("USE_TRANSMISSION".into(), VariantValue::Bool(true))]),
-        BTreeMap::from([("USE_CLEARCOAT".into(), VariantValue::Bool(true))]),
-        BTreeMap::from([("USE_CLOTH".into(), VariantValue::Bool(true))]),
-        BTreeMap::from([("USE_OCCLUSION_MAP".into(), VariantValue::Bool(true))]),
+        BTreeMap::from([("SHADING_MODEL".into(), VariantValue::Int(2))]),
+        BTreeMap::from([("SHADING_MODEL".into(), VariantValue::Int(3))]),
+        BTreeMap::from([("SHADING_MODEL".into(), VariantValue::Int(4))]),
+        BTreeMap::from([("SHADING_MODEL".into(), VariantValue::Int(5))]),
+        BTreeMap::from([("SHADING_MODEL".into(), VariantValue::Int(6))]),
+        BTreeMap::from([("SHADING_MODEL".into(), VariantValue::Int(7))]),
+        BTreeMap::from([("AO_SOURCE".into(), VariantValue::Int(2))]),
         BTreeMap::from([
             ("USE_NORMAL_MAP".into(), VariantValue::Bool(true)),
-            ("USE_CLOTH".into(), VariantValue::Bool(true)),
-        ]),
-        BTreeMap::from([
-            ("USE_FOLIAGE".into(), VariantValue::Bool(true)),
-            ("USE_CLOTH".into(), VariantValue::Bool(true)),
+            ("SHADING_MODEL".into(), VariantValue::Int(3)),
         ]),
     ];
     let mut requests = vec![
