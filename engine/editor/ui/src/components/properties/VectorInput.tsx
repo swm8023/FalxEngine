@@ -4,6 +4,7 @@ import { DragNumberInput } from "./DragNumberInput";
 
 export interface VectorInputProps {
   idPrefix?: string;
+  idJoiner?: string;
   label?: string;
   value: number[];
   axes?: readonly string[];
@@ -23,6 +24,7 @@ const DEFAULT_AXES = ["x", "y", "z", "w"] as const;
 
 export const VectorInput: React.FC<VectorInputProps> = ({
   idPrefix,
+  idJoiner = "-",
   label,
   value,
   axes = DEFAULT_AXES,
@@ -66,7 +68,7 @@ export const VectorInput: React.FC<VectorInputProps> = ({
           return (
             <DragNumberInput
               key={axis}
-              id={idPrefix ? `${idPrefix}-${axis}` : undefined}
+              id={idPrefix ? `${idPrefix}${idJoiner}${axis}` : undefined}
               label={`${label ?? ""} ${axis.toUpperCase()}`.trim()}
               axis={axis}
               value={n}

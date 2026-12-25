@@ -62,7 +62,11 @@ const CollapsibleCard: React.FC<{
   );
 };
 
-export const MaterialInspector2: React.FC<{ uid: string }> = ({ uid }) => {
+export const MaterialInspector2: React.FC<{
+  uid: string;
+  embedded?: boolean;
+  showDescriptions?: boolean;
+}> = ({ uid, embedded = false, showDescriptions: _showDescriptions = false }) => {
   const {
     bridge,
     snapshot,
