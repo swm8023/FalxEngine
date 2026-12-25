@@ -439,7 +439,7 @@ fn run() -> Result<()> {
                 loaded.store.as_ref(),
                 &loaded.registry,
                 target,
-                true,
+                None,
             )?;
             println!("Project: {} ({})", loaded.manifest.name, target.name());
             println!(
@@ -2016,7 +2016,7 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
             &store,
             &proj.registry,
             Target::Web,
-            true,
+            None,
         )
         .unwrap();
         let web_entry = web_lib
@@ -2042,7 +2042,7 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
             &store,
             &proj.registry,
             Target::Vulkan,
-            false,
+            Some(proj.settings.lighting_path),
         )
         .unwrap();
         let vk_entry = vk_lib
@@ -2068,7 +2068,7 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
                 &store,
                 &proj.registry,
                 target,
-                false,
+                Some(proj.settings.lighting_path),
             )
             .unwrap();
             let skin = lib
@@ -2097,7 +2097,7 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
             &store,
             &proj.registry,
             Target::Dx12,
-            false,
+            Some(proj.settings.lighting_path),
         )
         .unwrap();
         let skin = lib

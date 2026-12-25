@@ -1,4 +1,4 @@
-> 摘要：本页记录 FalxEngine Shader 与材质 2.0 架构，涵盖 `engine/assets/shaders/` 四分区与 `ShaderDomain`（`FLXSHD02` v3）、单文件 WESL 2.0 标注语法、Surface/ShadingModel 封装、自动 Keyword 作用域推算与默认几何 Pass 回退门控、RHI 一等 `gpu::ShaderModule`、全局单缓冲 `MaterialHeap` 与 192 B `Object` 四级拆频 SRP Batcher 2.0、母材质/多层继承与零重编 `DynamicMaterial`、`FLXMAT02` 二进制协议、CLI 工具链与全反射驱动编辑器 Auto-UI。
+> 摘要：本页记录 FalxEngine Shader 与材质 2.0 架构，涵盖 `engine/assets/shaders/` 四分区与 `ShaderDomain`（`FLXSHD02` v3）、单文件 WESL 2.0 标注语法、Surface/ShadingModel 封装、自动 Keyword 作用域推算、几何 Pass 回退、按需匹配变体与创建 PSO、RHI 一等 `gpu::ShaderModule`、全局单缓冲 `MaterialHeap` 与 192 B `Object` 四级拆频 SRP Batcher 2.0、母材质/多层继承与零重编 `DynamicMaterial`、`FLXMAT02` 二进制协议、CLI 工具链与全反射驱动编辑器 Auto-UI。
 
 # Shader 与材质 2.0
 
@@ -60,7 +60,19 @@ Shader 与材质 2.0 以「单文件 Surface 着色 + 引擎封装 PBR/ShadingMo
    - 仅当编译器 IR 静态反射证明当前生效变体满足 `!has_wpo && !has_alpha_clip && !has_pdo && !is_transparent` 时，`ShadowDepth` / `PreDepth` / `PlanarDepth` / `Velocity` 才回退复用引擎共享默认管线（[shadow.wesl](../../../engine/assets/shaders/system/shadow.wesl) 与 [velocity.wesl](../../../engine/assets/shaders/system/velocity.wesl)），零重复编译且最大化 PSO 合批。
    - 一旦某变体激活 WPO（如 `USE_WIND = true`）、AlphaClip（`Mask`）或 PDO，引擎自动路由至该 Shader 自身合成的对应几何 Pass，保证阴影、深度与运动向量与真实变形/镂空一致。
    - 蒙皮网格速度通道通过双缓冲（`current_skinned_vb` Slot 0 + `prev_skinned_vb` Slot 2 `@location(8)`）由 `velocity_skinned_opaque` 产出准确蒙皮运动向量。
-4. **Release 变体收集与剥离**：`falx export` / `falx cook` 通过 [project_assets.rs](../../../engine/tools/cli/project_assets.rs) 扫描全部 2.0 `.material.toml` 与嵌入式 `.glb`/`.gltf` 子材质的实际生效变体（同时支持工程配置白名单/黑名单规则），并调用 `strip_ui_schemas()` 将编辑器 `ShaderUiSchema` 从 Release 包彻底剥离。
+4. **发布包裁剪**。[本地打包](../../../engine/tools/cli/project_assets.rs)和[云发布](../../../engine/tools/cli/release.rs)从 `.material.toml` 继承链和 glTF/GLB 子材质收集实际关键词，发布时省去编辑器 UI Schema。选择 `deferred` 时，内置 Lit 和 Unlit 的普通不透明及 Mask 材质在平面捕获的深度阶段完成裁剪，因此无需额外请求 `USE_PLANAR_CLIP=true` 的 Forward。透明、透射和自定义材质仍保留裁剪组合。多个材质使用相同关键词时取需求并集。
+   - 保留常规 Forward，用于设备回退、原生播放器 `--lighting-path` 覆写和超出延迟光照支持数量的反射面等情况。编辑器、`shader-audit` 和其他光照路径保留完整请求集。裁剪按编译请求执行，最终字节码数量还受各 Pass 的关键词作用域和 Stage 去重影响。
+
+## 从材质到绘制管线
+
+| 时机 | 工作和缓存范围 |
+| --- | --- |
+| 加载或替换 Shader 库 | [ShaderIndex](../../../engine/runtime/render/shader/index.rs) 建立程序索引和独立的表面能力索引。优先读取 GBuffer 反射，缺少对应记录时读取普通 Forward 反射。替换库后重建索引并清理旧的管线缓存。 |
+| 收集材质 | [FrameQueue](../../../engine/runtime/render/view/queue.rs) 按 `effective_compile_key` 共享静态配置。这个键包含 Shader UID、静态关键词和 Mask、透明分类。反射信息用于分队列和判断默认几何 Pass 能否复用。 |
+| 首次需要某个 Pass | [FrameRendererLists](../../../engine/runtime/render/view/setup.rs) 只处理裁剪后存活的列表。材质自有程序在首次使用该 Pass 时匹配并缓存变体索引，带平面裁剪的 Forward 单独缓存。列表从已就绪的实际管线取得 `@group(0)` 布局。 |
+| 提交绘制 | [PipelineCache](../../../engine/runtime/render/shader/pipeline_cache.rs) 用程序索引、颜色与深度格式、采样数、剔除、混合和深度状态等组成的 `PipelineKey` 查表。切换剔除模式可复用程序，材质参数和贴图内容更新无需重新匹配变体。 |
+
+交互帧在获取交换链图像前检查必要的系统管线。材质 PSO 缺失时，[RHI](../../../engine/runtime/rhi/wgpu/pipeline_jobs.rs) 在原生任务池或 WebGPU 异步路径创建管线。同一帧每个等待中的键只请求一次。当前视图内对应子网格的深度和颜色一起等待，其他就绪物体继续绘制。缺少投影物时，[阴影图](../../../engine/runtime/render/features/shadow/shadow.rs)保留纹理并在下一帧重绘。纯离屏帧使用同步创建。
 
 ## 四级拆频、全局单缓冲 `MaterialHeap`、192 B `Object` 与 RHI `ShaderModule`
 
