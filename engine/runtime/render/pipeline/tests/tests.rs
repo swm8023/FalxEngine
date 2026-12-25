@@ -797,14 +797,10 @@ fn empty_transparent_culls_transparent_and_cascades_opaque_snapshot() {
     assert_eq!(renderer.last_compiled_renderer_list_count(), 1);
 }
 
-#[test]
-fn shadow_map_with_opaque_and_mask_across_multiple_tiles_passes_strict_webgpu_validation() {
+fn shadow_test_pass() -> PbrPass {
     use crate::fileloader::cooked::{LightData, LightKind};
     use crate::render::pbr::PbrLight;
 
-    let lib = test_shader_library();
-    let mut dev = FakeDevice::default_wgpu_like();
-    let mut renderer = PbrRenderer::default();
     let mut pass = make_test_pass(1, 601, false, false);
     mutate_objects(&mut pass, |objs| objs[0].cast_shadow = true);
 
@@ -854,6 +850,49 @@ fn shadow_map_with_opaque_and_mask_across_multiple_tiles_passes_strict_webgpu_va
         },
     });
 
+    pass
+}
+
+#[test]
+fn pending_shadow_retries_in_the_same_atlas_then_reuses_it() {
+    let lib = test_shader_library();
+    let mut dev = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    let mut pass = shadow_test_pass();
+    pass.target.kind = TargetKind::Present;
+    let view = pass.view_key;
+    let mut frame = Frame {
+        number: 0,
+        pbr_passes: vec![pass],
+        ui_passes: Vec::new(),
+    };
+    let mut texture = None;
+    for (pending, expect_shadow) in [(true, false), (false, true), (false, false)] {
+        frame.number += 1;
+        dev.hold_pipeline.set(pending.then_some("shadow"));
+        assert!(
+            renderer
+                .draw(&mut dev, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
+        assert_eq!(renderer.last_frame_prewarmed(), !pending);
+        let cmds = dev.last_submission_commands();
+        let shadow_drawn = find_pass_commands(&cmds, "ShadowMap")
+            .iter()
+            .any(|c| matches!(c, gpu::RenderCommand::DrawIndexed(..)));
+        assert_eq!(shadow_drawn, expect_shadow);
+        let key = renderer.atlases[&view].persistent.texture.resource_key();
+        assert_eq!(*texture.get_or_insert(key), key);
+        dev.validate_last_submission_bind_groups().unwrap();
+    }
+}
+
+#[test]
+fn shadow_map_with_opaque_and_mask_across_multiple_tiles_passes_strict_webgpu_validation() {
+    let lib = test_shader_library();
+    let mut dev = FakeDevice::default_wgpu_like();
+    let mut renderer = PbrRenderer::default();
+    let pass = shadow_test_pass();
     renderer
         .draw(
             &mut dev,

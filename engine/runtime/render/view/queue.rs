@@ -1,37 +1,34 @@
-//! One scene walk per view for Shader 2.0 variants, shadow casters, lens apertures, and PassTag prewarming.
-//! Prewarm and RendererList preparation consume the same view-local decisions.
+//! Per-view resource and visibility inputs. Only system passes are prewarmed;
+//! material programs and PSOs are requested by surviving renderer lists.
 
 use super::PreparedMesh;
 use crate::fileloader::{
     cooked::AlphaMode,
     material_v2::MaterialRenderState,
-    shader::VariantValue,
-    shader_v2::ShaderCapabilities,
     uid::{AssetUid, builtin_uids},
 };
 use crate::foundation::Result;
 use crate::foundation::math::Vec3;
 use crate::render::features::{
-    DEPTH, OFFSCREEN, SCENE_COLOR, planar, post, primary_scene_color_format, shadow, tiles,
+    DEPTH, OFFSCREEN, SCENE_COLOR, planar, post, primary_scene_color_format, shadow,
     tiles::LightingPath,
 };
 use crate::render::resource::GpuResourceCache;
-use crate::render::scene_draw::PassTag;
+use crate::render::shader::index::MaterialVariants;
 use crate::render::shader::{PbrShaders, PipelineKey, ShaderIndex};
 use crate::render::{DebugViewMode, Frame, TargetKind};
 use crate::rhi::{gfx, gpu};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(crate) struct MaterialSummary {
-    pub shader_uid: AssetUid,
-    pub keywords: BTreeMap<String, VariantValue>,
+    pub variants: Arc<MaterialVariants>,
     pub render_state: MaterialRenderState,
     pub alpha_mode: AlphaMode,
     pub double_sided: bool,
     pub transmissive: bool,
-    pub capabilities: ShaderCapabilities,
     pub extra_pass_count: u16,
 }
 
@@ -59,7 +56,7 @@ impl FrameQueue {
     pub(crate) fn collect(
         device: &dyn gpu::Device,
         shaders: PbrShaders<'_>,
-        shader_index: &ShaderIndex,
+        shader_index: &mut ShaderIndex,
         cache: &mut GpuResourceCache,
         frame: &Frame,
         present_format: Option<gfx::Format>,
@@ -79,9 +76,6 @@ impl FrameQueue {
         if primary_scene_fmt != SCENE_COLOR
             && let Some(k) = shader_index.skybox(SCENE_COLOR)
         {
-            keys.insert(k);
-        }
-        if let Some(k) = shader_index.shadow_default_key(false) {
             keys.insert(k);
         }
 
@@ -122,33 +116,20 @@ impl FrameQueue {
             if !full || !pass.post_process.enabled() {
                 keys.insert(shader_index.tone_map(format)?);
             }
-            let pre_tag = if full && (pass.post_process.enabled() || tiled) {
+            if full && (pass.post_process.enabled() || tiled) {
                 let mut plan =
                     post::Plan::new(&pass.post_process, [pass.target.width, pass.target.height]);
                 if tiled {
                     plan.geometry = Some("velocity");
                 }
                 plan.warm(shader_index, format, primary_scene_fmt, keys)?;
-                let tag = plan.geometry.map(|role| {
-                    if role == "velocity" {
-                        PassTag::Velocity
-                    } else {
-                        PassTag::PreDepth
-                    }
-                });
                 view.post = Some(plan);
-                tag
-            } else {
-                None
-            };
+            }
             let mirrors = full
                 && pass
                     .objects
                     .iter()
                     .any(|obj| obj.reflection_plane.is_some());
-            keys.insert(shader_index.default_forward_key(primary_scene_fmt)?);
-
-            let mut skinned_materials: HashSet<AssetUid> = HashSet::new();
             let mut meshes = Vec::with_capacity(pass.objects.len());
             for (obj_idx, obj) in pass.objects.iter().enumerate() {
                 let Some(mesh) = cache
@@ -185,29 +166,20 @@ impl FrameQueue {
                         .unwrap_or_else(builtin_uids::default_material);
                     let (_resolved_uid, mat_ver, mat) =
                         GpuResourceCache::resolve_material_asset(&pass.assets, mat_uid)?;
-                    if is_skinned {
-                        skinned_materials.insert(mat_uid);
-                    }
                     let summary = if let Some(existing) = view.materials.get(&mat_uid) {
-                        existing.clone()
+                        existing
                     } else {
-                        let mat_caps = shader_index.capabilities_for(
-                            mat.shader_uid,
-                            &mat.keywords,
-                            mat.render_state,
-                        );
+                        let variants = shader_index.material_variants(&mat);
                         let extra_pass_count = shader_index.extra_pass_count(mat.shader_uid);
                         view.max_extra_passes = view.max_extra_passes.max(extra_pass_count);
                         let alpha_mode = mat.alpha_mode();
                         let transmissive = mat.is_transmissive();
                         let s = MaterialSummary {
-                            shader_uid: mat.shader_uid,
-                            keywords: mat.keywords.clone(),
+                            variants,
                             render_state: mat.render_state,
                             alpha_mode,
                             double_sided: mat.is_double_sided(),
                             transmissive,
-                            capabilities: mat_caps,
                             extra_pass_count,
                         };
                         if matches!(alpha_mode, AlphaMode::Opaque | AlphaMode::Mask)
@@ -215,36 +187,35 @@ impl FrameQueue {
                         {
                             // Route transmissive or non-deferred (e.g. CustomForward) materials
                             // per-draw to ForwardOpaqueExtras without downgrading Deferred.
-                            if transmissive || !s.capabilities.supports_deferred {
+                            if transmissive || !s.variants.capabilities.supports_deferred {
                                 view.forward_only.insert(mat_uid);
                             } else {
                                 has_deferred = true;
                             }
                         }
-                        view.materials.insert(mat_uid, s.clone());
-                        s
+                        view.materials.entry(mat_uid).or_insert(s)
                     };
 
-                    if summary.capabilities.has_wpo {
+                    if summary.variants.capabilities.has_wpo {
                         static_vertices = false;
                         standard_vertices = false;
                     }
 
                     if obj.cast_shadow && !summary.render_state.blend.is_transparent() {
-                        let dynamic_stamp = if summary.capabilities.has_wpo
-                            || summary.capabilities.has_alpha_clip
-                            || summary.capabilities.has_pdo
+                        let dynamic_stamp = if summary.variants.capabilities.has_wpo
+                            || summary.variants.capabilities.has_alpha_clip
+                            || summary.variants.capabilities.has_pdo
                         {
                             let mut h = DefaultHasher::new();
                             mat_uid.hash(&mut h);
                             mat_ver.hash(&mut h);
-                            if summary.capabilities.has_wpo {
+                            if summary.variants.capabilities.has_wpo {
                                 animation_seconds.to_bits().hash(&mut h);
                                 for f in pass.global_params.wind {
                                     f.to_bits().hash(&mut h);
                                 }
                             }
-                            if summary.capabilities.has_alpha_clip {
+                            if summary.variants.capabilities.has_alpha_clip {
                                 for (name, tex_opt) in &mat.textures {
                                     name.hash(&mut h);
                                     tex_opt.hash(&mut h);
@@ -266,19 +237,6 @@ impl FrameQueue {
                             both: summary.double_sided,
                             dynamic_stamp,
                         });
-                        if let Some(sk) = shader_index.resolve_pass_v2(
-                            summary.shader_uid,
-                            PassTag::ShadowDepth,
-                            &summary.keywords,
-                            summary.render_state,
-                            is_skinned,
-                            false,
-                            None,
-                            None,
-                            false,
-                        )? {
-                            keys.insert(sk);
-                        }
                     }
 
                     if summary.transmissive && full {
@@ -328,127 +286,6 @@ impl FrameQueue {
                 }
             }
 
-            let need_forward = view.lighting != LightingPath::Deferred
-                || shader_index.planar_depth_key().is_none() && captures
-                || pass
-                    .objects
-                    .iter()
-                    .filter(|obj| obj.reflection_plane.is_some())
-                    .take(tiles::MAX_MIRRORS + 1)
-                    .count()
-                    > tiles::MAX_MIRRORS;
-
-            for (uid, mat) in &view.materials {
-                let opaque = !mat.render_state.blend.is_transparent();
-                let is_skinned = skinned_materials.contains(uid);
-                let mut warm = |tag, skinned, reuse, color_fmt| -> Result<()> {
-                    if let Some(key) = shader_index.resolve_pass_v2(
-                        mat.shader_uid,
-                        tag,
-                        &mat.keywords,
-                        mat.render_state,
-                        skinned,
-                        reuse,
-                        color_fmt,
-                        None,
-                        false,
-                    )? {
-                        keys.insert(key);
-                    }
-                    Ok(())
-                };
-                if !opaque {
-                    warm(PassTag::Forward, false, false, Some(primary_scene_fmt))?;
-                    if captures && primary_scene_fmt != SCENE_COLOR {
-                        warm(PassTag::Forward, false, false, Some(SCENE_COLOR))?;
-                    }
-                    continue;
-                }
-                if let Some(tag) = pre_tag {
-                    warm(tag, false, false, None)?;
-                    if is_skinned {
-                        warm(tag, true, false, None)?;
-                    }
-                }
-                let forward_only = view.forward_only.contains(uid);
-                if view.lighting.deferred() && !forward_only {
-                    warm(PassTag::Deferred, false, true, Some(primary_scene_fmt))?;
-                    if captures
-                        && view.lighting == LightingPath::Deferred
-                        && primary_scene_fmt != SCENE_COLOR
-                    {
-                        warm(PassTag::Deferred, false, true, Some(SCENE_COLOR))?;
-                    }
-                }
-                if need_forward || forward_only {
-                    if !view.lighting.tiled() {
-                        warm(PassTag::Forward, false, false, Some(primary_scene_fmt))?;
-                        if captures && primary_scene_fmt != SCENE_COLOR {
-                            warm(PassTag::Forward, false, false, Some(SCENE_COLOR))?;
-                        }
-                    }
-                    if full && (pre_tag.is_some() || mirrors) {
-                        warm(PassTag::Forward, false, true, Some(primary_scene_fmt))?;
-                        if captures && primary_scene_fmt != SCENE_COLOR {
-                            warm(PassTag::Forward, false, true, Some(SCENE_COLOR))?;
-                        }
-                    }
-                }
-                for extra_idx in 0..mat.extra_pass_count {
-                    warm(
-                        PassTag::ExtraPass(extra_idx),
-                        false,
-                        false,
-                        Some(primary_scene_fmt),
-                    )?;
-                }
-            }
-
-            if captures {
-                let planar_depth = shader_index
-                    .planar_depth_key()
-                    .filter(|_| pass.post_process.enabled() || mirrors || view.lighting.tiled());
-                if let Some(key) = planar_depth {
-                    keys.insert(key);
-                }
-                for summary in view.materials.values() {
-                    if planar_depth.is_some()
-                        && !summary.render_state.blend.is_transparent()
-                        && let Some(clip) = shader_index.resolve_pass_v2(
-                            summary.shader_uid,
-                            PassTag::PlanarDepth,
-                            &summary.keywords,
-                            summary.render_state,
-                            false,
-                            false,
-                            None,
-                            None,
-                            false,
-                        )?
-                    {
-                        keys.insert(clip);
-                        if pass.post_process.enabled()
-                            || view.lighting.tiled()
-                            || view.lenses.is_empty()
-                        {
-                            continue;
-                        }
-                    }
-                    if let Some(planar_fwd) = shader_index.resolve_pass_v2(
-                        summary.shader_uid,
-                        PassTag::Forward,
-                        &summary.keywords,
-                        summary.render_state,
-                        false,
-                        false,
-                        Some(SCENE_COLOR),
-                        None,
-                        true,
-                    )? {
-                        keys.insert(planar_fwd);
-                    }
-                }
-            }
             view.meshes = meshes;
             features.views.push(view);
         }

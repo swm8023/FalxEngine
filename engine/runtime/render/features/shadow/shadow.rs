@@ -128,6 +128,7 @@ pub struct Atlas {
     pub persistent: RgPersistentTexture,
     layout: Layout,
     casters: Vec<Caster>,
+    pub(crate) needs_redraw: bool,
     pub had_draws: bool,
 }
 
@@ -166,7 +167,7 @@ impl Atlas {
             if let Some(old) = old.filter(|a| a.layout.size == layout.size) {
                 (
                     old.persistent.clone(),
-                    old.layout != layout || old.casters != casters,
+                    old.needs_redraw || old.layout != layout || old.casters != casters,
                     false,
                     old.had_draws,
                 )
@@ -205,6 +206,7 @@ impl Atlas {
             persistent,
             layout,
             casters,
+            needs_redraw: false,
             had_draws: prev_had_draws,
         };
         if !changed {
@@ -275,7 +277,6 @@ impl RenderFeature for ShadowFeature {
             return Ok(());
         };
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
-        let shadow_pipe = view.shader_index.shadow_default_key(false);
         let user_globals_buf = view
             .prepared
             .view_pass_data
@@ -327,9 +328,6 @@ impl RenderFeature for ShadowFeature {
         }
 
         pass.execute(move |ctx| {
-            let Some(pipe_key) = shadow_pipe else {
-                return Ok(());
-            };
             for (viewport, uniform, tok) in &tile_tokens {
                 let Some(list_id) = ctx.renderer_list_id(*tok)? else {
                     continue;
@@ -339,7 +337,7 @@ impl RenderFeature for ShadowFeature {
                     rp.set_viewport(*viewport);
                     rp.set_scissor(*viewport);
                 }
-                submit_renderer_list_with_group0(ctx, list_id, pipe_key, |ctx, g0_pipe| {
+                submit_renderer_list_with_group0(ctx, list_id, |ctx, g0_pipe| {
                     ctx.build_named_bind_group(
                         |env| env.pipelines[&g0_pipe].group0(),
                         |_res, env, binder| {

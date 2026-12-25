@@ -119,19 +119,16 @@ impl RenderFeature for PrePassFeature {
         graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()> {
-        let Some((role, geom_uniform, group0_pipe)) = view
+        let Some(geometry) = view
             .prepared
             .post
             .as_ref()
             .and_then(|p| p.geometry.as_ref())
-            .map(|g| {
-                let pipe = g.pipeline(view.shader_index, false)?;
-                Ok::<_, crate::foundation::Error>((g.role, g.uniform.clone(), pipe))
-            })
-            .transpose()?
         else {
             return Ok(());
         };
+        let role = geometry.role;
+        let geom_uniform = geometry.uniform.clone();
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
         let depth_target = scene.prepass_depth.unwrap_or(scene.depth);
         let is_velocity = role == "velocity";
@@ -164,7 +161,7 @@ impl RenderFeature for PrePassFeature {
             let Some(list_id) = ctx.renderer_list_id(list_tok)? else {
                 return Ok(());
             };
-            submit_renderer_list_with_group0(ctx, list_id, group0_pipe, |ctx, g0_pipe| {
+            submit_renderer_list_with_group0(ctx, list_id, |ctx, g0_pipe| {
                 ctx.build_named_bind_group(
                     |env| env.pipelines[&g0_pipe].group0(),
                     |_res, env, binder| {
@@ -253,7 +250,6 @@ fn schedule_forward_list_pass<'g, 'e>(
     gbuffer: Option<GBuffer>,
 ) -> Result<()> {
     let needs_snapshot = allow_snapshot && reg.has_transmissive;
-    let group0_pipe = pass_data.forward_group0_pipe;
     let view_buf = pass_data.primary_view_buf.clone();
     let user_globals_buf = pass_data.user_globals_buf.clone();
     let ibl = pass_data.ibl.clone();
@@ -275,7 +271,7 @@ fn schedule_forward_list_pass<'g, 'e>(
         let list = pass.use_renderer_list(reg.handle, cull_policy);
         pass.execute(move |ctx| {
             if let Some(id) = ctx.renderer_list_id(list)? {
-                submit_renderer_list_with_group0(ctx, id, group0_pipe, |ctx, pipe| {
+                submit_renderer_list_with_group0(ctx, id, |ctx, pipe| {
                     bind_gbuffer(ctx, pipe, &view_buf, Some(&user_globals_buf), &ibl, ao_tok)
                 })?;
             }
@@ -325,7 +321,7 @@ fn schedule_forward_list_pass<'g, 'e>(
         let Some(list_id) = ctx.renderer_list_id(list_tok)? else {
             return Ok(());
         };
-        submit_renderer_list_with_group0(ctx, list_id, group0_pipe, |ctx, g0_pipe| {
+        submit_renderer_list_with_group0(ctx, list_id, |ctx, g0_pipe| {
             bind_tiled_forward_group0(
                 ctx,
                 g0_pipe,

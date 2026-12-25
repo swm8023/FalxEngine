@@ -11,7 +11,7 @@ use crate::render::features::{
 };
 use crate::render::pbr::{PbrPass, matrix_bytes};
 use crate::render::resource::GpuResourceCache;
-use crate::render::shader::{PipelineCache, PipelineKey, ShaderIndex};
+use crate::render::shader::{PipelineCache, ShaderIndex};
 use crate::rhi::{gfx, gpu};
 
 /// Pass-level IBL and shadow sampler resources bound once in `@group(0)`.
@@ -36,7 +36,6 @@ pub struct PlanarCaptureResources {
 
 /// Pass-level Group 0 resources prepared once per view (no per-object or per-material data).
 pub struct ViewPassResources {
-    pub forward_group0_pipe: PipelineKey,
     pub primary_view_buf: gfx::Buffer,
     pub user_globals_buf: gfx::Buffer,
     pub ibl: ForwardIblResources,
@@ -309,11 +308,9 @@ pub(crate) fn build_view_pass_resources(
         &pass.global_params,
     );
     let user_globals_buf = resources.uniform(device, &user_globals_bytes)?;
-    let forward_group0_pipe = shader_index.default_forward_key(scene_color_format)?;
 
     Ok((
         ViewPassResources {
-            forward_group0_pipe,
             primary_view_buf,
             user_globals_buf,
             ibl,

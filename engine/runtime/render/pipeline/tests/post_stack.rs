@@ -411,6 +411,145 @@ fn resource_format<'a>(graph: &'a RgDebugSnapshot, name: &str) -> &'a str {
 }
 
 #[test]
+fn deferred_opaque_draws_without_any_forward_bytecode() {
+    let mut lib = deferred_library();
+    for shader in &mut lib.shaders {
+        shader.variants.retain(|v| v.pass != "forward");
+    }
+    let mut renderer = PbrRenderer::default();
+    let mut device = FakeDevice::default_wgpu_like();
+    let frame = Frame {
+        number: 1,
+        pbr_passes: vec![make_test_pass(1, 20, false, false)],
+        ui_passes: vec![],
+    };
+    assert!(
+        renderer
+            .draw(&mut device, PbrShaders::web(&lib), &frame)
+            .unwrap()
+    );
+    device.validate_last_submission_bind_groups().unwrap();
+    let cmds = device.last_submission_commands();
+    assert!(
+        find_pass_commands(&cmds, "GBuffer")
+            .iter()
+            .any(|c| matches!(c, gpu::RenderCommand::DrawIndexed(..)))
+    );
+}
+
+#[test]
+fn deferred_only_requests_forward_for_visible_transparency() {
+    let lib = deferred_library();
+    let mut renderer = PbrRenderer::default();
+    let mut device = FakeDevice::default_wgpu_like();
+    device.hold_pipeline.set(Some("forward"));
+    let mut pass = make_test_pass(1, 20, true, false);
+    pass.target.kind = TargetKind::Present;
+    let mut frame = Frame {
+        number: 0,
+        pbr_passes: vec![pass],
+        ui_passes: vec![],
+    };
+    for (z, visible) in [(60.0, false), (1.0, true)] {
+        frame.number += 1;
+        mutate_objects(&mut frame.pbr_passes[0], |objects| {
+            objects[1].world_center = [0.0, 0.0, z];
+            objects[1].model = Mat4::from_translation(objects[1].world_center.into());
+        });
+        assert!(
+            renderer
+                .draw(&mut device, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
+        assert_eq!(renderer.last_frame_prewarmed(), !visible);
+        let cmds = device.last_submission_commands();
+        assert!(
+            find_pass_commands(&cmds, "GBuffer")
+                .iter()
+                .any(|c| matches!(c, gpu::RenderCommand::DrawIndexed(..)))
+        );
+    }
+}
+
+#[test]
+fn pending_gbuffer_skips_the_corresponding_depth_until_ready() {
+    let lib = deferred_library();
+    let mut renderer = PbrRenderer::default();
+    let mut device = FakeDevice::default_wgpu_like();
+    let mut pass = make_test_pass(1, 20, false, false);
+    pass.target.kind = TargetKind::Present;
+    let mut frame = Frame {
+        number: 1,
+        pbr_passes: vec![pass],
+        ui_passes: vec![],
+    };
+    for pending in [true, false] {
+        device.hold_pipeline.set(pending.then_some("gbuffer"));
+        assert!(
+            renderer
+                .draw(&mut device, PbrShaders::web(&lib), &frame)
+                .unwrap()
+        );
+        assert_eq!(renderer.last_frame_prewarmed(), !pending);
+        device.validate_last_submission_bind_groups().unwrap();
+        let cmds = device.last_submission_commands();
+        for name in ["PrePassVelocity", "GBuffer"] {
+            let draws = find_pass_commands(&cmds, name)
+                .iter()
+                .filter(|c| matches!(c, gpu::RenderCommand::DrawIndexed(..)))
+                .count();
+            assert_eq!(draws, usize::from(!pending), "{name}");
+        }
+        frame.number += 1;
+    }
+}
+
+#[test]
+fn material_pso_misses_are_polled_once_per_frame_including_deferred() {
+    use crate::render::scene_draw::PassTag;
+    use crate::rhi::gpu::Device;
+    let lib = deferred_library();
+    let device = FakeDevice::default_wgpu_like();
+    let shaders = PbrShaders::web(&lib);
+    let key = ShaderIndex::build(&lib)
+        .resolve_pass_v2(
+            builtin_uids::lit_shader(),
+            PassTag::Deferred,
+            &BTreeMap::new(),
+            MaterialRenderState::default(),
+            false,
+            true,
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let empty = device.bind_group_layout(&[]).unwrap();
+    let mut cache = PipelineCache::new();
+    cache.warm_keys(&device, shaders, [], &empty, true).unwrap();
+    device.hold_next_pipeline.set(true);
+    for _ in 0..2 {
+        assert!(
+            cache
+                .prepare_draw(&device, shaders, key, &empty)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(!cache.all_draws_ready());
+    cache.warm_keys(&device, shaders, [], &empty, true).unwrap();
+    assert!(
+        cache
+            .prepare_draw(&device, shaders, key, &empty)
+            .unwrap()
+            .is_some()
+    );
+    assert!(cache.all_draws_ready());
+    assert_eq!(cache.len(), 1);
+}
+
+#[test]
 fn deferred_without_post_keeps_velocity_and_shares_the_grid_with_glass() {
     use crate::fileloader::cooked::{LightData, LightKind};
     use crate::render::pbr::PbrLight;

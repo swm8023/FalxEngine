@@ -354,9 +354,7 @@ impl RenderFeature for PlanarFeature {
             return Ok(());
         };
         let clip_depth = pass_data.clip_depth;
-        let forward_pipe = pass_data.forward_group0_pipe;
         let user_globals_buf = pass_data.user_globals_buf.clone();
-        let planar_depth_pipe = view.shader_index.planar_depth_key();
         let ibl = pass_data.ibl.clone();
         let clear = view.pass.clear;
         let capture_resources: Vec<_> = pass_data.planar_views.clone();
@@ -376,7 +374,6 @@ impl RenderFeature for PlanarFeature {
             };
 
             if clip_depth
-                && let Some(depth_pipe) = planar_depth_pipe
                 && let Some(near_depth_buf) = res_data.near_depth_buf.clone()
             {
                 let near_reg = view.create_renderer_list(
@@ -418,7 +415,6 @@ impl RenderFeature for PlanarFeature {
                         submit_renderer_list_with_group0(
                             ctx,
                             list_id,
-                            depth_pipe,
                             |ctx, g0_pipe| {
                                 ctx.build_named_bind_group(
                                     |env| env.pipelines[&g0_pipe].group0(),
@@ -552,7 +548,6 @@ impl RenderFeature for PlanarFeature {
                         submit_renderer_list_with_group0(
                             ctx,
                             list_id,
-                            forward_pipe,
                             |ctx, g0_pipe| {
                                 let Some(shadow_tok) = shadow_tok else {
                                     return super::forward::bind_gbuffer(
@@ -691,7 +686,6 @@ impl RenderFeature for PlanarFeature {
                         submit_renderer_list_with_group0(
                             ctx,
                             list_id,
-                            forward_pipe,
                             |ctx, g0_pipe| {
                                 super::forward::bind_tiled_forward_group0(
                                     ctx,
