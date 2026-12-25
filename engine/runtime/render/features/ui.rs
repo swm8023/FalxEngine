@@ -3,7 +3,7 @@
 
 use crate::fileloader::shader::BindingKind;
 use crate::foundation::{Error, Result};
-use crate::render::cache::GpuResourceCache;
+use crate::render::resource::GpuResourceCache;
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
     PipelineCache, PipelineExecEnv, PipelineKey, RenderFeature, SceneTextures, ShaderIndex,

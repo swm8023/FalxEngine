@@ -85,7 +85,7 @@ impl TileProgram {
             crate::fileloader::shader_v2::effective_layout_groups_v2(&variant.role, &variant.bindings)
                 [0]
                 .iter()
-                .map(super::pso::effective_to_gpu_layout_entry)
+                .map(crate::render::shader::effective_to_gpu_layout_entry)
                 .collect();
         let layout = device.bind_group_layout(&entries)?;
         let pipeline = device.compute_pipeline(&gpu::ComputePipelineDesc {

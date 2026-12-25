@@ -2,8 +2,17 @@
 //! Extracted out of `FrameRendererLists` to isolate per-view Pass uniform assembly from
 //! coarse culling and `RendererList` compilation.
 
-use super::*;
-use crate::render::features::{PipelineCache, ShaderIndex};
+use crate::foundation::Result;
+use crate::foundation::math::{Mat4, Vec3};
+use crate::render::draw_resources::DrawResources;
+use crate::render::features::{
+    MAX_PLANAR_RECEIVERS, PackedLights, SCENE_COLOR, SkyDraw, VIEW_UNIFORM_BYTES,
+    pack_user_globals, pack_view_uniform, planar, post,
+};
+use crate::render::pbr::{PbrPass, matrix_bytes};
+use crate::render::resource::GpuResourceCache;
+use crate::render::shader::{PipelineCache, PipelineKey, ShaderIndex};
+use crate::rhi::{gfx, gpu};
 
 /// Pass-level IBL and shadow sampler resources bound once in `@group(0)`.
 #[derive(Clone)]
@@ -147,7 +156,7 @@ pub(crate) fn build_view_pass_resources(
         for x in plane.into_iter().chain(transform) {
             bytes.extend_from_slice(&x.to_le_bytes());
         }
-        for i in 0..crate::render::features::MAX_PLANAR_RECEIVERS {
+        for i in 0..MAX_PLANAR_RECEIVERS {
             let (rec_plane, rec_tr) = receivers.get(i).copied().unwrap_or(([0.0; 4], [0.0; 4]));
             for x in rec_plane.into_iter().chain(rec_tr) {
                 bytes.extend_from_slice(&x.to_le_bytes());
@@ -282,7 +291,7 @@ pub(crate) fn build_view_pass_resources(
         } else {
             (None, None, pv.view_proj, pv.eye)
         };
-        let sky = make_sky(resources, sky_vp, sky_eye, 1.0, super::super::SCENE_COLOR)?;
+        let sky = make_sky(resources, sky_vp, sky_eye, 1.0, SCENE_COLOR)?;
         planar_views.push(PlanarCaptureResources {
             near_view_buf,
             near_depth_buf,
@@ -292,7 +301,7 @@ pub(crate) fn build_view_pass_resources(
         });
     }
 
-    let user_globals_bytes = crate::render::features::pack_user_globals(
+    let user_globals_bytes = pack_user_globals(
         animation_seconds,
         prev_animation_seconds,
         pass.dt,

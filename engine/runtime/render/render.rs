@@ -1,7 +1,6 @@
 use crate::foundation::{Error, PipelineId, Result, TargetId, WorldId, ensure};
 use std::collections::HashMap;
 
-pub mod cache;
 pub(crate) mod draw_resources;
 #[path = "features/features.rs"]
 pub mod features;
@@ -9,14 +8,22 @@ mod frame;
 #[path = "graph/graph.rs"]
 pub mod graph;
 pub mod graphics;
+#[path = "material/material.rs"]
+pub mod material;
 pub mod pbr;
 #[path = "pipeline/pipeline.rs"]
 pub mod pipeline;
 mod post_process;
+#[path = "resource/resource.rs"]
+pub mod resource;
 #[path = "scene_draw/scene_draw.rs"]
 pub mod scene_draw;
+#[path = "shader/shader.rs"]
+pub mod shader;
 pub mod sync;
 pub mod skinning;
+#[path = "view/view.rs"]
+pub mod view;
 
 pub use features::tiles::LightingPath;
 pub use frame::{Frame, RenderTarget, TargetKind};

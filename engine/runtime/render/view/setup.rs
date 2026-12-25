@@ -2,22 +2,35 @@
 //! object preparation, Setup filter registration, and Post-Cull parallel SRP-Batcher 2.0 compilation.
 
 use super::queue::MaterialSummary;
-use super::view_pass;
-use super::*;
+use super::view_pass::{self, ViewPassResources};
+use super::{PreparedMesh, excluded_lights};
 use crate::fileloader::{
+    cooked::AlphaMode,
     material_v2::MaterialRenderState,
     shader_v2::ShaderCapabilities,
+    uid::{AssetUid, builtin_uids},
 };
-use crate::render::features::{ObjectGroupKind, PbrShaders, PipelineCache, ShaderIndex};
-use crate::render::graph::{RenderGraph, RgResolvedResources};
+use crate::foundation::Result;
+use crate::foundation::math::{Mat4, Vec3};
+use crate::render::draw_resources::DrawResources;
+use crate::render::features::{
+    PackedLights, PipelineExecEnv, SceneTextures, planar, post, shadow, tiles,
+};
+use crate::render::graph::{RenderGraph, RgHandle, RgResolvedResources, TextureTag};
+use crate::render::pbr::PbrPass;
+use crate::render::resource::{GpuResourceCache, SharedGpuMesh};
 use crate::render::scene_draw::{
-    CompiledRendererList, CullFrustum, CullObjectMeta, CullViewKind, DrawBindingMode, DrawGeometry,
-    DrawInstance, DrawItem, DrawPayload, FilterObjectMeta, FilterSubmeshMeta, MatchedDrawList,
-    ObjectStorageBindGroupCache, ObjectUniformData, ParallelRunner, PassTag,
+    CompiledRendererList, CullFrustum, CullObjectMeta, CullViewId, CullViewKind, DrawBindingMode,
+    DrawGeometry, DrawInstance, DrawItem, DrawPayload, FilterObjectMeta, FilterSubmeshMeta,
+    MatchedDrawList, ObjectStorageBindGroupCache, ObjectUniformData, ParallelRunner, PassTag,
     PersistentObjectStorage, RegisteredRendererList, RendererListFilter, RendererListSystem,
     SortContext, SortKey, SortKeyInput, SortMode, ViewCull, filter_visible_draws,
     pack_object_flags,
 };
+use crate::render::shader::{
+    ObjectGroupKind, PbrShaders, PipelineCache, PipelineKey, ShaderIndex,
+};
+use crate::rhi::{gfx, gpu};
 use crate::scene::AssetStore;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -80,7 +93,7 @@ impl FrameRendererLists {
             .flatten()
     }
 
-    pub(super) fn planar_receivers(&self, view_idx: usize) -> &[([f32; 4], [f32; 4])] {
+    pub(crate) fn planar_receivers(&self, view_idx: usize) -> &[([f32; 4], [f32; 4])] {
         self.views
             .get(view_idx)
             .and_then(Option::as_ref)
@@ -394,7 +407,7 @@ impl FrameRendererLists {
 
     /// Registers a Shader 2.0 `@extra_pass` RendererList strictly containing visible draws whose
     /// shader declares at least `extra_idx + 1` extra passes.
-    pub(in crate::render::features) fn register_extra_pass(
+    pub(crate) fn register_extra_pass(
         &mut self,
         view_idx: usize,
         graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
@@ -425,7 +438,7 @@ impl FrameRendererLists {
 
     /// Partition the visible opaque queue once. Each draw shades exactly once,
     /// including a receiver beyond the resolve's fixed set of mirror bindings.
-    pub(in crate::render::features) fn register_opaque(
+    pub(crate) fn register_opaque(
         &mut self,
         view_idx: usize,
         graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
@@ -436,7 +449,7 @@ impl FrameRendererLists {
         let mut matched = self.match_list(view_idx, &filter);
         let mut extra = MatchedDrawList::default();
         if deferred && let Some(view) = self.views.get(view_idx).and_then(Option::as_ref) {
-            let primary = filter.cull_view == CullViewId::PRIMARY;
+            let primary = filter.cull_view == crate::render::scene_draw::CullViewId::PRIMARY;
             if !view.forward_only.is_empty() || primary && view.excess_mirrors {
                 matched.refs.retain(|draw| {
                     let forward_only = view.forward_only.contains(&draw.material_uid)
@@ -766,21 +779,22 @@ impl FrameRendererLists {
                 let Some(g2_layout) = pipe.layout(2) else {
                     continue;
                 };
-                let planar_view: &gfx::TextureView =
-                    if primary_fwd && matches!(filter.pass_tag, PassTag::Forward | PassTag::ExtraPass(_)) {
-                        if let Some(pi) = r.planar_index
-                            && let Some(&handle) = view.planar_color_handles.get(pi as usize)
-                            && let Some(v) = resolved.texture_view(handle)
-                        {
-                            v
-                        } else if r.transmissive {
-                            snapshot_view.unwrap_or(&black_view)
-                        } else {
-                            &black_view
-                        }
+                let planar_view: &gfx::TextureView = if primary_fwd
+                    && matches!(filter.pass_tag, PassTag::Forward | PassTag::ExtraPass(_))
+                {
+                    if let Some(pi) = r.planar_index
+                        && let Some(&handle) = view.planar_color_handles.get(pi as usize)
+                        && let Some(v) = resolved.texture_view(handle)
+                    {
+                        v
+                    } else if r.transmissive {
+                        snapshot_view.unwrap_or(&black_view)
                     } else {
                         &black_view
-                    };
+                    }
+                } else {
+                    &black_view
+                };
 
                 let Some(objects_buf) = view_storage_bufs.get(&view.view_key) else {
                     continue;

@@ -1,7 +1,7 @@
 use super::{
-    cache::{GpuMesh, SharedGpuMesh},
-    features::PbrShaders,
     graph::{BufferTag, PassBuilder, RenderGraph, ResourceStateFlags as State, RgHandle},
+    resource::{GpuMesh, SharedGpuMesh},
+    shader::PbrShaders,
 };
 use crate::{
     ecs::Component,

@@ -7,11 +7,10 @@
 pub mod cull;
 pub mod draw;
 pub mod filter;
+pub mod object_storage;
 pub mod parallel;
 pub mod registry;
-pub mod slab;
 pub mod sort;
-pub mod storage;
 
 pub use cull::{
     COARSE_CULL_OBJECT_THRESHOLD, COARSE_CULL_VIEW_THRESHOLD, CoarseCuller, CullFrustum,
@@ -25,23 +24,21 @@ pub use filter::{
     FilterObjectMeta, FilterSubmeshMeta, MatchedDrawList, MatchedDrawRef, PassTag,
     RenderQueueRange, RendererListFilter, SortMode, filter_visible_draws,
 };
+pub use object_storage::{
+    DEFAULT_OBJECT_RETIRE_IDLE_FRAMES, DRAW_INSTANCE_BYTES, DRAW_INSTANCE_VERTEX_ATTRS,
+    DRAW_INSTANCE_VERTEX_LAYOUT, DrawInstance, DrawInstanceBuffer,
+    OBJECT_FLAG_PREV_TRANSFORM_VALID, OBJECT_FLAG_RECEIVE_SHADOW,
+    OBJECT_FLAG_STANDARD_VERTEX_PATH, OBJECT_UNIFORM_BYTES, ObjectBindGroupCache,
+    ObjectStorageBindGroupCache, ObjectStorageKey, ObjectUniformData, ObjectUniformSlab,
+    PREV_POSITION_VERTEX_ATTRS, PREV_POSITION_VERTEX_LAYOUT, PersistentObjectStorage,
+    align_object_stride, pack_object_flags,
+};
 pub use parallel::ParallelRunner;
 pub use registry::{
     PARALLEL_DRAW_BUILD_THRESHOLD, PARALLEL_LIST_BUILD_THRESHOLD, RegisteredRendererList,
     RendererListSystem,
 };
-pub use slab::{
-    OBJECT_FLAG_PREV_TRANSFORM_VALID, OBJECT_FLAG_RECEIVE_SHADOW,
-    OBJECT_FLAG_STANDARD_VERTEX_PATH, OBJECT_UNIFORM_BYTES, ObjectBindGroupCache,
-    ObjectUniformData, ObjectUniformSlab, align_object_stride, pack_object_flags,
-};
 pub use sort::{SortContext, SortKey, SortKeyInput};
-pub use storage::{
-    DEFAULT_OBJECT_RETIRE_IDLE_FRAMES, DRAW_INSTANCE_BYTES, DRAW_INSTANCE_VERTEX_ATTRS,
-    DRAW_INSTANCE_VERTEX_LAYOUT, DrawInstance, DrawInstanceBuffer, ObjectStorageBindGroupCache,
-    ObjectStorageKey, PREV_POSITION_VERTEX_ATTRS, PREV_POSITION_VERTEX_LAYOUT,
-    PersistentObjectStorage,
-};
 
 #[cfg(test)]
 mod tests {

@@ -14,11 +14,10 @@ use std::collections::HashMap;
 
 pub mod animation;
 pub mod assets;
-pub mod dynamic_material;
 pub mod hierarchy;
 
+pub use crate::render::material::{DynamicMaterial, ParamHandle};
 pub use assets::{AssetHandle, AssetStore};
-pub use dynamic_material::{DynamicMaterial, ParamHandle};
 
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub struct Name(pub String);

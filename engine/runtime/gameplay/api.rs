@@ -5,7 +5,8 @@ use crate::{
     foundation::Result,
     gameplay::{DeferredGameplayCmd, GameplayContext},
     input::InputState,
-    scene::{AssetHandle, DynamicMaterial, MeshRenderer, Name, RenderCustomData},
+    render::material::DynamicMaterial,
+    scene::{AssetHandle, MeshRenderer, Name, RenderCustomData},
     ui::{UiIdIndex, UiProgressBar, UiText, UiVisible},
 };
 
