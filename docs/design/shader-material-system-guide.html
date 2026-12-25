@@ -409,12 +409,16 @@
   pre code { background: none; border: none; padding: 0; color: inherit; font-size: inherit; }
 
   /* Syntax highlight helpers */
-  .kw  { color: #c084fc; }
-  .ann { color: #38bdf8; }
-  .str { color: #34d399; }
-  .cmt { color: #64748b; font-style: italic; }
-  .num { color: #fb923c; }
-  .typ { color: #fbbf24; }
+  .kw   { color: #c084fc; font-weight: 500; }
+  .ann  { color: #38bdf8; font-weight: 600; }
+  .str  { color: #34d399; }
+  .cmt  { color: #6b7a94; font-style: italic; }
+  .doc  { color: #7dd3fc; }
+  .num  { color: #fb923c; }
+  .typ  { color: #fbbf24; }
+  .fn   { color: #60a5fa; }
+  .prop { color: #93c5fd; }
+  .cnst { color: #f472b6; font-weight: 500; }
 
   /* Legend Dots for ShadingModel */
   .sm-dot {
@@ -1124,196 +1128,196 @@
           <button type="button" class="copy-btn">复制代码</button>
         </div>
         <div class="code-pane active" data-pane="min">
-<pre><code>// 1) assets/shaders/my_simple_metal.shader.toml
-uid = "a1000001-0000-4000-8000-000000000001"
-name = "MySimpleMetal"
-source = "my_simple_metal.wesl"
+<pre><code><span class="cmt">// 1) assets/shaders/my_simple_metal.shader.toml</span>
+<span class="prop">uid</span> = <span class="str">"a1000001-0000-4000-8000-000000000001"</span>
+<span class="prop">name</span> = <span class="str">"MySimpleMetal"</span>
+<span class="prop">source</span> = <span class="str">"my_simple_metal.wesl"</span>
 
-// 2) assets/shaders/my_simple_metal.wesl
-import falx::surface::{FragmentIn, SurfaceData, default_surface};
+<span class="cmt">// 2) assets/shaders/my_simple_metal.wesl</span>
+<span class="kw">import</span> falx::surface::{<span class="typ">FragmentIn</span>, <span class="typ">SurfaceData</span>, default_surface};
 
-@shader(shading_model(default_lit), category("项目自定义"), blend(opaque), cull(back), depth_write(true))
-@material_params
-struct MaterialParams {
-    /// 基础颜色 | group: 外观属性 | group_order: 10 | order: 10 | tip: 线性基础反照率
-    @default(vec4(0.85, 0.72, 0.38, 1.0))
-    @color
-    base_color: vec4&lt;f32&gt;,
+<span class="ann">@shader</span>(<span class="fn">shading_model</span>(default_lit), <span class="fn">category</span>(<span class="str">"项目自定义"</span>), <span class="fn">blend</span>(opaque), <span class="fn">cull</span>(back), <span class="fn">depth_write</span>(<span class="kw">true</span>))
+<span class="ann">@material_params</span>
+<span class="kw">struct</span> <span class="typ">MaterialParams</span> {
+    <span class="doc">/// 基础颜色 | <span class="ann">group:</span> 外观属性 | <span class="ann">group_order:</span> 10 | <span class="ann">order:</span> 10 | <span class="ann">tip:</span> 线性基础反照率</span>
+    <span class="ann">@default</span>(<span class="typ">vec4</span>(<span class="num">0.85</span>, <span class="num">0.72</span>, <span class="num">0.38</span>, <span class="num">1.0</span>))
+    <span class="ann">@color</span>
+    base_color: <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt;,
 
-    /// 金属度 | group: 外观属性 | order: 20
-    @default(0.9)
-    @range(0.0, 1.0)
-    metallic: f32,
+    <span class="doc">/// 金属度 | <span class="ann">group:</span> 外观属性 | <span class="ann">order:</span> 20</span>
+    <span class="ann">@default</span>(<span class="num">0.9</span>)
+    <span class="ann">@range</span>(<span class="num">0.0</span>, <span class="num">1.0</span>)
+    metallic: <span class="typ">f32</span>,
 
-    /// 粗糙度 | group: 外观属性 | order: 30
-    @default(0.25)
-    @range(0.04, 1.0)
-    roughness: f32,
+    <span class="doc">/// 粗糙度 | <span class="ann">group:</span> 外观属性 | <span class="ann">order:</span> 30</span>
+    <span class="ann">@default</span>(<span class="num">0.25</span>)
+    <span class="ann">@range</span>(<span class="num">0.04</span>, <span class="num">1.0</span>)
+    roughness: <span class="typ">f32</span>,
 };
 
-fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -&gt; SurfaceData {
-    var s = default_surface(in_f);
+<span class="kw">fn</span> <span class="fn">eval_surface</span>(in_f: <span class="typ">FragmentIn</span>, mat: <span class="typ">MaterialParams</span>) -&gt; <span class="typ">SurfaceData</span> {
+    <span class="kw">var</span> s = <span class="fn">default_surface</span>(in_f);
     s.base_color = mat.base_color.rgb;
     s.metallic   = mat.metallic;
     s.roughness  = mat.roughness;
-    return s;
+    <span class="kw">return</span> s;
 }</code></pre>
         </div>
         <div class="code-pane" data-pane="wind">
-<pre><code>// examples/shader-material-v2-demo/assets/shaders/wind_foliage.wesl
-import falx::scene_common::user_globals;
-import falx::surface::{
-    VertexIn, VertexOutput, FragmentIn, SurfaceData,
+<pre><code><span class="cmt">// examples/shader-material-v2-demo/assets/shaders/wind_foliage.wesl</span>
+<span class="kw">import</span> falx::scene_common::user_globals;
+<span class="kw">import</span> falx::surface::{
+    <span class="typ">VertexIn</span>, <span class="typ">VertexOutput</span>, <span class="typ">FragmentIn</span>, <span class="typ">SurfaceData</span>,
     default_vertex_output, default_surface, apply_uv_transform,
 };
 
-@shader(shading_model(foliage), blend(opaque), cull(none), depth_write(true))
-@material_params
-struct MaterialParams {
-    /// 叶片基础色 | group: 植被表面 | group_order: 10 | order: 10
-    @default(vec4(0.22, 0.56, 0.24, 1.0)) @color
-    base_color: vec4&lt;f32&gt;,
+<span class="ann">@shader</span>(<span class="fn">shading_model</span>(foliage), <span class="fn">blend</span>(opaque), <span class="fn">cull</span>(none), <span class="fn">depth_write</span>(<span class="kw">true</span>))
+<span class="ann">@material_params</span>
+<span class="kw">struct</span> <span class="typ">MaterialParams</span> {
+    <span class="doc">/// 叶片基础色 | <span class="ann">group:</span> 植被表面 | <span class="ann">group_order:</span> 10 | <span class="ann">order:</span> 10</span>
+    <span class="ann">@default</span>(<span class="typ">vec4</span>(<span class="num">0.22</span>, <span class="num">0.56</span>, <span class="num">0.24</span>, <span class="num">1.0</span>)) <span class="ann">@color</span>
+    base_color: <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt;,
 
-    /// 叶尖渐变色 | group: 植被表面 | order: 20 | tip: 仅在启用 USE_TIP_TINT 时显示并参与着色
-    @default(vec4(0.68, 0.84, 0.26, 1.0)) @color @visible_if(USE_TIP_TINT)
-    tip_color: vec4&lt;f32&gt;,
+    <span class="doc">/// 叶尖渐变色 | <span class="ann">group:</span> 植被表面 | <span class="ann">order:</span> 20 | <span class="ann">tip:</span> 仅在启用 USE_TIP_TINT 时显示并参与着色</span>
+    <span class="ann">@default</span>(<span class="typ">vec4</span>(<span class="num">0.68</span>, <span class="num">0.84</span>, <span class="num">0.26</span>, <span class="num">1.0</span>)) <span class="ann">@color</span> <span class="ann">@visible_if</span>(<span class="cnst">USE_TIP_TINT</span>)
+    tip_color: <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt;,
 
-    /// 背光透射强度 | group: 植被表面 | order: 40
-    @default(0.55) @range(0.0, 1.0)
-    translucency: f32,
+    <span class="doc">/// 背光透射强度 | <span class="ann">group:</span> 植被表面 | <span class="ann">order:</span> 40</span>
+    <span class="ann">@default</span>(<span class="num">0.55</span>) <span class="ann">@range</span>(<span class="num">0.0</span>, <span class="num">1.0</span>)
+    translucency: <span class="typ">f32</span>,
 
-    /// 风场参数 | group: 风动变形 (WPO) | group_order: 20 | order: 10
-    @default(vec4(0.18, 2.2, 0.08, 0.0))
-    @mixvec(amp(0.0, 1.0), freq(0.1, 10.0), gust(0.0, 0.5), phase(0.0, 6.283))
-    @visible_if(USE_WIND)
-    wind_params: vec4&lt;f32&gt;,
+    <span class="doc">/// 风场参数 | <span class="ann">group:</span> 风动变形 (WPO) | <span class="ann">group_order:</span> 20 | <span class="ann">order:</span> 10</span>
+    <span class="ann">@default</span>(<span class="typ">vec4</span>(<span class="num">0.18</span>, <span class="num">2.2</span>, <span class="num">0.08</span>, <span class="num">0.0</span>))
+    <span class="ann">@mixvec</span>(<span class="fn">amp</span>(<span class="num">0.0</span>, <span class="num">1.0</span>), <span class="fn">freq</span>(<span class="num">0.1</span>, <span class="num">10.0</span>), <span class="fn">gust</span>(<span class="num">0.0</span>, <span class="num">0.5</span>), <span class="fn">phase</span>(<span class="num">0.0</span>, <span class="num">6.283</span>))
+    <span class="ann">@visible_if</span>(<span class="cnst">USE_WIND</span>)
+    wind_params: <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt;,
 };
 
-/// 叶片颜色贴图 | group: 贴图输入 | group_order: 30 | channels: RGB=叶片反照率, A=裁剪蒙版
-@material_texture @srgb @default_tex(white) @bind_keyword(USE_ALBEDO_MAP) @sampler(linear_repeat)
-var albedo_map: texture_2d&lt;f32&gt;;
+<span class="doc">/// 叶片颜色贴图 | <span class="ann">group:</span> 贴图输入 | <span class="ann">group_order:</span> 30 | <span class="ann">channels:</span> RGB=叶片反照率, A=裁剪蒙版</span>
+<span class="ann">@material_texture</span> <span class="ann">@srgb</span> <span class="ann">@default_tex</span>(white) <span class="ann">@bind_keyword</span>(<span class="cnst">USE_ALBEDO_MAP</span>) <span class="ann">@sampler</span>(linear_repeat)
+<span class="kw">var</span> albedo_map: <span class="typ">texture_2d</span>&lt;<span class="typ">f32</span>&gt;;
 
-/// 启用风场顶点动画 (WPO) | group: 功能开关 | group_order: 40 | order: 10
-@keyword override USE_WIND: bool = false;
-/// 启用高频阵风扰动 | group: 功能开关 | order: 20 | tip: 嵌套在 USE_WIND 内，关闭时零变体开销
-@keyword override USE_BREEZE_GUST: bool = false;
-/// 启用叶尖染色 | group: 功能开关 | order: 30 | tip: 纯着色开关，自动从 Shadow/Depth/Velocity 剔除
-@keyword override USE_TIP_TINT: bool = false;
-@keyword override USE_ALBEDO_MAP: bool = false;
+<span class="doc">/// 启用风场顶点动画 (WPO) | <span class="ann">group:</span> 功能开关 | <span class="ann">group_order:</span> 40 | <span class="ann">order:</span> 10</span>
+<span class="ann">@keyword</span> <span class="kw">override</span> <span class="cnst">USE_WIND</span>: <span class="typ">bool</span> = <span class="kw">false</span>;
+<span class="doc">/// 启用高频阵风扰动 | <span class="ann">group:</span> 功能开关 | <span class="ann">order:</span> 20 | <span class="ann">tip:</span> 嵌套在 USE_WIND 内，关闭时零变体开销</span>
+<span class="ann">@keyword</span> <span class="kw">override</span> <span class="cnst">USE_BREEZE_GUST</span>: <span class="typ">bool</span> = <span class="kw">false</span>;
+<span class="doc">/// 启用叶尖染色 | <span class="ann">group:</span> 功能开关 | <span class="ann">order:</span> 30 | <span class="ann">tip:</span> 纯着色开关，自动从 Shadow/Depth/Velocity 剔除</span>
+<span class="ann">@keyword</span> <span class="kw">override</span> <span class="cnst">USE_TIP_TINT</span>: <span class="typ">bool</span> = <span class="kw">false</span>;
+<span class="ann">@keyword</span> <span class="kw">override</span> <span class="cnst">USE_ALBEDO_MAP</span>: <span class="typ">bool</span> = <span class="kw">false</span>;
 
-fn eval_vertex(in_v: VertexIn, mat: MaterialParams) -&gt; VertexOutput {
-    var out = default_vertex_output();
-    if (USE_WIND) {
-        let height_mask = clamp(in_v.local_pos.y + 0.5, 0.0, 1.0);
-        let entity_phase = in_v.custom_data[0].x; // Layer 4 逐实体相位，零合批打断
-        let wind_dir = user_globals.wind.xyz + vec3&lt;f32&gt;(0.6, 0.0, 0.35);
-        let phase = in_v.time * mat.wind_params.y + in_v.world_pos.x * 0.7 + entity_phase;
-        var sway = sin(phase) * mat.wind_params.x * height_mask;
-        if (USE_BREEZE_GUST) {
-            sway += sin(phase * 3.1 + in_v.world_pos.z * 1.9) * mat.wind_params.z * height_mask;
+<span class="kw">fn</span> <span class="fn">eval_vertex</span>(in_v: <span class="typ">VertexIn</span>, mat: <span class="typ">MaterialParams</span>) -&gt; <span class="typ">VertexOutput</span> {
+    <span class="kw">var</span> out = <span class="fn">default_vertex_output</span>();
+    <span class="kw">if</span> (<span class="cnst">USE_WIND</span>) {
+        <span class="kw">let</span> height_mask = <span class="fn">clamp</span>(in_v.local_pos.y + <span class="num">0.5</span>, <span class="num">0.0</span>, <span class="num">1.0</span>);
+        <span class="kw">let</span> entity_phase = in_v.custom_data[<span class="num">0</span>].x; <span class="cmt">// Layer 4 逐实体相位，零合批打断</span>
+        <span class="kw">let</span> wind_dir = user_globals.wind.xyz + <span class="typ">vec3</span>&lt;<span class="typ">f32</span>&gt;(<span class="num">0.6</span>, <span class="num">0.0</span>, <span class="num">0.35</span>);
+        <span class="kw">let</span> phase = in_v.time * mat.wind_params.y + in_v.world_pos.x * <span class="num">0.7</span> + entity_phase;
+        <span class="kw">var</span> sway = <span class="fn">sin</span>(phase) * mat.wind_params.x * height_mask;
+        <span class="kw">if</span> (<span class="cnst">USE_BREEZE_GUST</span>) {
+            sway += <span class="fn">sin</span>(phase * <span class="num">3.1</span> + in_v.world_pos.z * <span class="num">1.9</span>) * mat.wind_params.z * height_mask;
         }
         out.world_offset = wind_dir * sway;
     }
-    return out;
+    <span class="kw">return</span> out;
 }
 
-fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -&gt; SurfaceData {
-    var s = default_surface(in_f);
-    var rgb = (mat.base_color * in_f.color).rgb;
-    if (USE_TIP_TINT) {
-        rgb = mix(rgb, mat.tip_color.rgb, clamp(in_f.uv0.y, 0.0, 1.0) * 0.65);
+<span class="kw">fn</span> <span class="fn">eval_surface</span>(in_f: <span class="typ">FragmentIn</span>, mat: <span class="typ">MaterialParams</span>) -&gt; <span class="typ">SurfaceData</span> {
+    <span class="kw">var</span> s = <span class="fn">default_surface</span>(in_f);
+    <span class="kw">var</span> rgb = (mat.base_color * in_f.color).rgb;
+    <span class="kw">if</span> (<span class="cnst">USE_TIP_TINT</span>) {
+        rgb = <span class="fn">mix</span>(rgb, mat.tip_color.rgb, <span class="fn">clamp</span>(in_f.uv0.y, <span class="num">0.0</span>, <span class="num">1.0</span>) * <span class="num">0.65</span>);
     }
-    s.base_color = clamp(rgb + in_f.custom_data[1].rgb * 0.15, vec3&lt;f32&gt;(0.0), vec3&lt;f32&gt;(1.0));
+    s.base_color = <span class="fn">clamp</span>(rgb + in_f.custom_data[<span class="num">1</span>].rgb * <span class="num">0.15</span>, <span class="typ">vec3</span>&lt;<span class="typ">f32</span>&gt;(<span class="num">0.0</span>), <span class="typ">vec3</span>&lt;<span class="typ">f32</span>&gt;(<span class="num">1.0</span>));
     s.translucency = mat.translucency;
-    s.double_sided = true;
-    return s;
+    s.double_sided = <span class="kw">true</span>;
+    <span class="kw">return</span> s;
 }</code></pre>
         </div>
         <div class="code-pane" data-pane="toon">
-<pre><code>// examples/shader-material-v2-demo/assets/shaders/toon_outline.wesl
-import falx::surface::{
-    VertexIn, VertexOutput, FragmentIn, SurfaceData, LightingContext,
+<pre><code><span class="cmt">// examples/shader-material-v2-demo/assets/shaders/toon_outline.wesl</span>
+<span class="kw">import</span> falx::surface::{
+    <span class="typ">VertexIn</span>, <span class="typ">VertexOutput</span>, <span class="typ">FragmentIn</span>, <span class="typ">SurfaceData</span>, <span class="typ">LightingContext</span>,
     default_vertex_output, default_surface,
 };
 
-@shader(shading_model(custom_forward), blend(opaque), cull(back), depth_write(true))
-@material_params
-struct MaterialParams {
-    /// 主体亮部颜色 | group: 卡通着色 | group_order: 10 | order: 10
-    @default(vec4(0.95, 0.42, 0.28, 1.0)) @color base_color: vec4&lt;f32&gt;,
-    /// 暗部阴影颜色 | group: 卡通着色 | order: 20
-    @default(vec4(0.28, 0.16, 0.34, 1.0)) @color shadow_tint: vec4&lt;f32&gt;,
-    /// 边缘光颜色 | group: 卡通着色 | order: 30
-    @default(vec4(1.0, 0.85, 0.45, 1.0)) @hdr rim_color: vec4&lt;f32&gt;,
-    /// 色阶阈值 | group: 卡通着色 | order: 40
-    @default(0.32) @range(-0.5, 0.8) ramp_threshold: f32,
-    /// 描边颜色 | group: 外描边 (ExtraPass) | group_order: 20 | order: 10
-    @default(vec4(0.06, 0.04, 0.08, 1.0)) @color outline_color: vec4&lt;f32&gt;,
-    /// 描边宽度 (m) | group: 外描边 (ExtraPass) | order: 20
-    @default(0.025) @range(0.0, 0.15) outline_width: f32,
+<span class="ann">@shader</span>(<span class="fn">shading_model</span>(custom_forward), <span class="fn">blend</span>(opaque), <span class="fn">cull</span>(back), <span class="fn">depth_write</span>(<span class="kw">true</span>))
+<span class="ann">@material_params</span>
+<span class="kw">struct</span> <span class="typ">MaterialParams</span> {
+    <span class="doc">/// 主体亮部颜色 | <span class="ann">group:</span> 卡通着色 | <span class="ann">group_order:</span> 10 | <span class="ann">order:</span> 10</span>
+    <span class="ann">@default</span>(<span class="typ">vec4</span>(<span class="num">0.95</span>, <span class="num">0.42</span>, <span class="num">0.28</span>, <span class="num">1.0</span>)) <span class="ann">@color</span> base_color: <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt;,
+    <span class="doc">/// 暗部阴影颜色 | <span class="ann">group:</span> 卡通着色 | <span class="ann">order:</span> 20</span>
+    <span class="ann">@default</span>(<span class="typ">vec4</span>(<span class="num">0.28</span>, <span class="num">0.16</span>, <span class="num">0.34</span>, <span class="num">1.0</span>)) <span class="ann">@color</span> shadow_tint: <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt;,
+    <span class="doc">/// 边缘光颜色 | <span class="ann">group:</span> 卡通着色 | <span class="ann">order:</span> 30</span>
+    <span class="ann">@default</span>(<span class="typ">vec4</span>(<span class="num">1.0</span>, <span class="num">0.85</span>, <span class="num">0.45</span>, <span class="num">1.0</span>)) <span class="ann">@hdr</span> rim_color: <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt;,
+    <span class="doc">/// 色阶阈值 | <span class="ann">group:</span> 卡通着色 | <span class="ann">order:</span> 40</span>
+    <span class="ann">@default</span>(<span class="num">0.32</span>) <span class="ann">@range</span>(-<span class="num">0.5</span>, <span class="num">0.8</span>) ramp_threshold: <span class="typ">f32</span>,
+    <span class="doc">/// 描边颜色 | <span class="ann">group:</span> 外描边 (ExtraPass) | <span class="ann">group_order:</span> 20 | <span class="ann">order:</span> 10</span>
+    <span class="ann">@default</span>(<span class="typ">vec4</span>(<span class="num">0.06</span>, <span class="num">0.04</span>, <span class="num">0.08</span>, <span class="num">1.0</span>)) <span class="ann">@color</span> outline_color: <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt;,
+    <span class="doc">/// 描边宽度 (m) | <span class="ann">group:</span> 外描边 (ExtraPass) | <span class="ann">order:</span> 20</span>
+    <span class="ann">@default</span>(<span class="num">0.025</span>) <span class="ann">@range</span>(<span class="num">0.0</span>, <span class="num">0.15</span>) outline_width: <span class="typ">f32</span>,
 };
 
-fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) -&gt; vec4&lt;f32&gt; {
-    let n = normalize(s.normal_ws);
-    let l = normalize(ctx.sun_dir);
-    let v = normalize(ctx.view_dir);
-    let ndotl = dot(n, l);
-    let lit_band = smoothstep(s.roughness - 0.54, s.roughness - 0.46, ndotl);
-    let cel_diffuse = mix(s.subsurface_color, s.base_color, lit_band);
-    let rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0) * max(ndotl, 0.15);
-    let color = cel_diffuse * (ctx.sun_color * 0.65 + ctx.ambient_color + vec3&lt;f32&gt;(0.35))
-        + s.emissive * (rim * 0.6);
-    return vec4&lt;f32&gt;(color * ctx.exposure, 1.0);
+<span class="kw">fn</span> <span class="fn">eval_custom_lighting</span>(in_f: <span class="typ">FragmentIn</span>, s: <span class="typ">SurfaceData</span>, ctx: <span class="typ">LightingContext</span>) -&gt; <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt; {
+    <span class="kw">let</span> n = <span class="fn">normalize</span>(s.normal_ws);
+    <span class="kw">let</span> l = <span class="fn">normalize</span>(ctx.sun_dir);
+    <span class="kw">let</span> v = <span class="fn">normalize</span>(ctx.view_dir);
+    <span class="kw">let</span> ndotl = <span class="fn">dot</span>(n, l);
+    <span class="kw">let</span> lit_band = <span class="fn">smoothstep</span>(s.roughness - <span class="num">0.54</span>, s.roughness - <span class="num">0.46</span>, ndotl);
+    <span class="kw">let</span> cel_diffuse = <span class="fn">mix</span>(s.subsurface_color, s.base_color, lit_band);
+    <span class="kw">let</span> rim = <span class="fn">pow</span>(<span class="num">1.0</span> - <span class="fn">clamp</span>(<span class="fn">dot</span>(n, v), <span class="num">0.0</span>, <span class="num">1.0</span>), <span class="num">3.0</span>) * <span class="fn">max</span>(ndotl, <span class="num">0.15</span>);
+    <span class="kw">let</span> color = cel_diffuse * (ctx.sun_color * <span class="num">0.65</span> + ctx.ambient_color + <span class="typ">vec3</span>&lt;<span class="typ">f32</span>&gt;(<span class="num">0.35</span>))
+        + s.emissive * (rim * <span class="num">0.6</span>);
+    <span class="kw">return</span> <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt;(color * ctx.exposure, <span class="num">1.0</span>);
 }
 
-// 附加外描边 Pass：自动共享同一份 @group(1) MaterialHeap 偏移，零重复配置
-@extra_pass(name(outline), stage(vertex), cull(front), depth_write(true))
-fn outline_vs(in_v: VertexIn, mat: MaterialParams) -&gt; VertexOutput {
-    var out = default_vertex_output();
-    out.world_offset = normalize(in_v.world_normal) * mat.outline_width;
-    return out;
+<span class="cmt">// 附加外描边 Pass：自动共享同一份 @group(1) MaterialHeap 偏移，零重复配置</span>
+<span class="ann">@extra_pass</span>(<span class="fn">name</span>(outline), <span class="fn">stage</span>(vertex), <span class="fn">cull</span>(front), <span class="fn">depth_write</span>(<span class="kw">true</span>))
+<span class="kw">fn</span> <span class="fn">outline_vs</span>(in_v: <span class="typ">VertexIn</span>, mat: <span class="typ">MaterialParams</span>) -&gt; <span class="typ">VertexOutput</span> {
+    <span class="kw">var</span> out = <span class="fn">default_vertex_output</span>();
+    out.world_offset = <span class="fn">normalize</span>(in_v.world_normal) * mat.outline_width;
+    <span class="kw">return</span> out;
 }
 
-@extra_pass(name(outline), stage(fragment), cull(front), depth_write(true))
-fn outline_fs(in_f: FragmentIn, mat: MaterialParams) -&gt; vec4&lt;f32&gt; {
-    return vec4&lt;f32&gt;(mat.outline_color.rgb, 1.0);
+<span class="ann">@extra_pass</span>(<span class="fn">name</span>(outline), <span class="fn">stage</span>(fragment), <span class="fn">cull</span>(front), <span class="fn">depth_write</span>(<span class="kw">true</span>))
+<span class="kw">fn</span> <span class="fn">outline_fs</span>(in_f: <span class="typ">FragmentIn</span>, mat: <span class="typ">MaterialParams</span>) -&gt; <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt; {
+    <span class="kw">return</span> <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt;(mat.outline_color.rgb, <span class="num">1.0</span>);
 }</code></pre>
         </div>
         <div class="code-pane" data-pane="terrain">
-<pre><code>// examples/shader-material-v2-demo/assets/shaders/terrain_array.wesl
-import falx::surface::{FragmentIn, SurfaceData, default_surface};
+<pre><code><span class="cmt">// examples/shader-material-v2-demo/assets/shaders/terrain_array.wesl</span>
+<span class="kw">import</span> falx::surface::{<span class="typ">FragmentIn</span>, <span class="typ">SurfaceData</span>, default_surface};
 
-@shader(shading_model(default_lit), blend(opaque), cull(back), depth_write(true))
-@material_params
-struct MaterialParams {
-    /// 底层岩石色调 | group: 地形层 | group_order: 10 | order: 10
-    @default(vec4(0.32, 0.34, 0.38, 1.0)) @color rock_tint: vec4&lt;f32&gt;,
-    /// 上层草地色调 | group: 地形层 | order: 20
-    @default(vec4(0.24, 0.44, 0.26, 1.0)) @color grass_tint: vec4&lt;f32&gt;,
-    /// 坡度混合参数 | group: 地形层 | order: 30
-    @default(vec4(6.0, 0.65, 0.15, 0.82))
-    @mixvec(tiling(0.5, 32.0), slope_min(0.0, 1.0), blend_soft(0.01, 0.5), roughness(0.1, 1.0))
-    layer_params: vec4&lt;f32&gt;,
+<span class="ann">@shader</span>(<span class="fn">shading_model</span>(default_lit), <span class="fn">blend</span>(opaque), <span class="fn">cull</span>(back), <span class="fn">depth_write</span>(<span class="kw">true</span>))
+<span class="ann">@material_params</span>
+<span class="kw">struct</span> <span class="typ">MaterialParams</span> {
+    <span class="doc">/// 底层岩石色调 | <span class="ann">group:</span> 地形层 | <span class="ann">group_order:</span> 10 | <span class="ann">order:</span> 10</span>
+    <span class="ann">@default</span>(<span class="typ">vec4</span>(<span class="num">0.32</span>, <span class="num">0.34</span>, <span class="num">0.38</span>, <span class="num">1.0</span>)) <span class="ann">@color</span> rock_tint: <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt;,
+    <span class="doc">/// 上层草地色调 | <span class="ann">group:</span> 地形层 | <span class="ann">order:</span> 20</span>
+    <span class="ann">@default</span>(<span class="typ">vec4</span>(<span class="num">0.24</span>, <span class="num">0.44</span>, <span class="num">0.26</span>, <span class="num">1.0</span>)) <span class="ann">@color</span> grass_tint: <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt;,
+    <span class="doc">/// 坡度混合参数 | <span class="ann">group:</span> 地形层 | <span class="ann">order:</span> 30</span>
+    <span class="ann">@default</span>(<span class="typ">vec4</span>(<span class="num">6.0</span>, <span class="num">0.65</span>, <span class="num">0.15</span>, <span class="num">0.82</span>))
+    <span class="ann">@mixvec</span>(<span class="fn">tiling</span>(<span class="num">0.5</span>, <span class="num">32.0</span>), <span class="fn">slope_min</span>(<span class="num">0.0</span>, <span class="num">1.0</span>), <span class="fn">blend_soft</span>(<span class="num">0.01</span>, <span class="num">0.5</span>), <span class="fn">roughness</span>(<span class="num">0.1</span>, <span class="num">1.0</span>))
+    layer_params: <span class="typ">vec4</span>&lt;<span class="typ">f32</span>&gt;,
 };
 
-@material_sampler
-@sampler_desc(address(repeat), filtering(linear), aniso(8))
-var terrain_sampler: sampler;
+<span class="ann">@material_sampler</span>
+<span class="ann">@sampler_desc</span>(<span class="fn">address</span>(repeat), <span class="fn">filtering</span>(linear), <span class="fn">aniso</span>(<span class="num">8</span>))
+<span class="kw">var</span> terrain_sampler: <span class="typ">sampler</span>;
 
-/// 地形多层图集 (Texture2DArray) | group: 贴图阵列 | group_order: 20
-@material_texture @srgb @default_tex(white) @sampler(terrain_sampler)
-var layer_albedo_array: texture_2d_array&lt;f32&gt;;
+<span class="doc">/// 地形多层图集 (Texture2DArray) | <span class="ann">group:</span> 贴图阵列 | <span class="ann">group_order:</span> 20</span>
+<span class="ann">@material_texture</span> <span class="ann">@srgb</span> <span class="ann">@default_tex</span>(white) <span class="ann">@sampler</span>(terrain_sampler)
+<span class="kw">var</span> layer_albedo_array: <span class="typ">texture_2d_array</span>&lt;<span class="typ">f32</span>&gt;;
 
-fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -&gt; SurfaceData {
-    var s = default_surface(in_f);
-    let uv = in_f.uv0 * mat.layer_params.x;
-    let rock  = textureSample(layer_albedo_array, terrain_sampler, uv, 0).rgb * mat.rock_tint.rgb;
-    let grass = textureSample(layer_albedo_array, terrain_sampler, uv, 1).rgb * mat.grass_tint.rgb;
-    let up = clamp(dot(normalize(in_f.world_normal), vec3&lt;f32&gt;(0.0, 1.0, 0.0)), 0.0, 1.0);
-    let mask = smoothstep(mat.layer_params.y - mat.layer_params.z, mat.layer_params.y + mat.layer_params.z, up);
-    s.base_color = mix(rock, grass, mask);
+<span class="kw">fn</span> <span class="fn">eval_surface</span>(in_f: <span class="typ">FragmentIn</span>, mat: <span class="typ">MaterialParams</span>) -&gt; <span class="typ">SurfaceData</span> {
+    <span class="kw">var</span> s = <span class="fn">default_surface</span>(in_f);
+    <span class="kw">let</span> uv = in_f.uv0 * mat.layer_params.x;
+    <span class="kw">let</span> rock  = <span class="fn">textureSample</span>(layer_albedo_array, terrain_sampler, uv, <span class="num">0</span>).rgb * mat.rock_tint.rgb;
+    <span class="kw">let</span> grass = <span class="fn">textureSample</span>(layer_albedo_array, terrain_sampler, uv, <span class="num">1</span>).rgb * mat.grass_tint.rgb;
+    <span class="kw">let</span> up = <span class="fn">clamp</span>(<span class="fn">dot</span>(<span class="fn">normalize</span>(in_f.world_normal), <span class="typ">vec3</span>&lt;<span class="typ">f32</span>&gt;(<span class="num">0.0</span>, <span class="num">1.0</span>, <span class="num">0.0</span>)), <span class="num">0.0</span>, <span class="num">1.0</span>);
+    <span class="kw">let</span> mask = <span class="fn">smoothstep</span>(mat.layer_params.y - mat.layer_params.z, mat.layer_params.y + mat.layer_params.z, up);
+    s.base_color = <span class="fn">mix</span>(rock, grass, mask);
     s.roughness = mat.layer_params.w;
-    return s;
+    <span class="kw">return</span> s;
 }</code></pre>
         </div>
       </div>
@@ -1325,45 +1329,45 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -&gt; SurfaceData {
             <span style="color:#cbd5e1;font-size:12.5px;font-weight:600;">母材质（指定 Shader 与基础值）</span>
             <button type="button" class="copy-btn">复制</button>
           </div>
-          <pre><code># 母材质：master_wind_foliage.material.toml
-schema_version = 2
-uid = "b2000003-0000-4000-8000-000000000001"
-shader = "b2000002-0000-4000-8000-000000000001"   # WindFoliage
+          <pre><code><span class="cmt"># 母材质：master_wind_foliage.material.toml</span>
+<span class="prop">schema_version</span> = <span class="num">2</span>
+<span class="prop">uid</span> = <span class="str">"b2000003-0000-4000-8000-000000000001"</span>
+<span class="prop">shader</span> = <span class="str">"b2000002-0000-4000-8000-000000000001"</span>   <span class="cmt"># WindFoliage</span>
 
-[render_state]
-blend = "opaque"
-cull = "none"
-depth_write = true
+<span class="ann">[render_state]</span>
+<span class="prop">blend</span> = <span class="str">"opaque"</span>
+<span class="prop">cull</span> = <span class="str">"none"</span>
+<span class="prop">depth_write</span> = <span class="kw">true</span>
 
-[params.base_color]
-type = "vec4"
-value = [0.18, 0.54, 0.22, 1.0]
+<span class="ann">[params.base_color]</span>
+<span class="prop">type</span> = <span class="str">"vec4"</span>
+<span class="prop">value</span> = <span class="ann">[0.18, 0.54, 0.22, 1.0]</span>
 
-[params.wind_params]
-type = "vec4"
-value = [0.22, 2.4, 0.08, 0.0]
+<span class="ann">[params.wind_params]</span>
+<span class="prop">type</span> = <span class="str">"vec4"</span>
+<span class="prop">value</span> = <span class="ann">[0.22, 2.4, 0.08, 0.0]</span>
 
-[keywords]
-USE_WIND = true
-USE_TIP_TINT = true</code></pre>
+<span class="ann">[keywords]</span>
+<span class="cnst">USE_WIND</span> = <span class="kw">true</span>
+<span class="cnst">USE_TIP_TINT</span> = <span class="kw">true</span></code></pre>
         </div>
         <div class="code-panel" style="margin:0;">
           <div class="code-tabs">
             <span style="color:#cbd5e1;font-size:12.5px;font-weight:600;">孙材质（稀疏继承，只存差异）</span>
             <button type="button" class="copy-btn">复制</button>
           </div>
-          <pre><code># 孙材质：leaf_autumn_variant.material.toml（仅存稀疏覆写！）
-schema_version = 2
-uid = "b2000003-0000-4000-8000-000000000003"
-parent = "b2000003-0000-4000-8000-000000000002"   # 继承 mid_autumn_foliage
+          <pre><code><span class="cmt"># 孙材质：leaf_autumn_variant.material.toml（仅存稀疏覆写！）</span>
+<span class="prop">schema_version</span> = <span class="num">2</span>
+<span class="prop">uid</span> = <span class="str">"b2000003-0000-4000-8000-000000000003"</span>
+<span class="prop">parent</span> = <span class="str">"b2000003-0000-4000-8000-000000000002"</span>   <span class="cmt"># 继承 mid_autumn_foliage</span>
 
-[params.translucency]
-type = "f32"
-value = 0.85
+<span class="ann">[params.translucency]</span>
+<span class="prop">type</span> = <span class="str">"f32"</span>
+<span class="prop">value</span> = <span class="num">0.85</span>
 
-[params.tip_color]
-type = "vec4"
-value = [1.0, 0.88, 0.32, 1.0]</code></pre>
+<span class="ann">[params.tip_color]</span>
+<span class="prop">type</span> = <span class="str">"vec4"</span>
+<span class="prop">value</span> = <span class="ann">[1.0, 0.88, 0.32, 1.0]</span></code></pre>
         </div>
       </div>
     </section>
@@ -1396,55 +1400,55 @@ value = [1.0, 0.88, 0.32, 1.0]</code></pre>
           <span style="color:#cbd5e1;font-size:12.5px;font-weight:600;">examples/shader-material-v2-demo/gameplay/v2_showcase.rs（真实示例片段）</span>
           <button type="button" class="copy-btn">复制代码</button>
         </div>
-        <pre><code>use falx_runtime::{
+        <pre><code><span class="kw">use</span> falx_runtime::{
     fileloader::{
-        material_v2::{MaterialCullMode, MaterialRenderStateOverrides, ParamValue},
-        uid::AssetUid,
+        material_v2::{<span class="typ">MaterialCullMode</span>, <span class="typ">MaterialRenderStateOverrides</span>, <span class="typ">ParamValue</span>},
+        uid::<span class="typ">AssetUid</span>,
     },
-    foundation::Result,
-    gameplay::{GameplayContext, GameplayHost},
-    render::material::DynamicMaterial,
+    foundation::<span class="typ">Result</span>,
+    gameplay::{<span class="typ">GameplayContext</span>, <span class="typ">GameplayHost</span>},
+    render::material::<span class="typ">DynamicMaterial</span>,
 };
 
-impl GameplayHost for MyShowcase {
-    fn on_start(&amp;mut self, ctx: &amp;mut GameplayContext&lt;'_&gt;) -&gt; Result&lt;()&gt; {
-        // 1) 创建零重编动态材质实例，支持自由修改参数与安全渲染状态
-        let mut dyn_mat = ctx.create_dynamic_material(AssetUid::parse(BASE_MAT_UID)?)?;
-        dyn_mat.set_render_state(ctx.assets, MaterialRenderStateOverrides {
-            cull: Some(MaterialCullMode::None),
-            ..Default::default()
+<span class="kw">impl</span> <span class="typ">GameplayHost</span> <span class="kw">for</span> <span class="typ">MyShowcase</span> {
+    <span class="kw">fn</span> <span class="fn">on_start</span>(&amp;<span class="kw">mut</span> <span class="kw">self</span>, ctx: &amp;<span class="kw">mut</span> <span class="typ">GameplayContext</span>&lt;'_&gt;) -&gt; <span class="typ">Result</span>&lt;()&gt; {
+        <span class="cmt">// 1) 创建零重编动态材质实例，支持自由修改参数与安全渲染状态</span>
+        <span class="kw">let</span> <span class="kw">mut</span> dyn_mat = ctx.<span class="fn">create_dynamic_material</span>(<span class="typ">AssetUid</span>::<span class="fn">parse</span>(<span class="cnst">BASE_MAT_UID</span>)?)?;
+        dyn_mat.<span class="fn">set_render_state</span>(ctx.assets, <span class="typ">MaterialRenderStateOverrides</span> {
+            cull: <span class="kw">Some</span>(<span class="typ">MaterialCullMode</span>::<span class="kw">None</span>),
+            ..<span class="typ">Default</span>::<span class="fn">default</span>()
         })?;
-        if let Some(hero) = ctx.find_entity("DynamicHero") {
-            ctx.set_entity_material(hero, 0, dyn_mat.handle());
+        <span class="kw">if</span> <span class="kw">let</span> <span class="kw">Some</span>(hero) = ctx.<span class="fn">find_entity</span>(<span class="str">"DynamicHero"</span>) {
+            ctx.<span class="fn">set_entity_material</span>(hero, <span class="num">0</span>, dyn_mat.<span class="fn">handle</span>());
         }
-        self.hero_material = Some(dyn_mat);
+        <span class="kw">self</span>.hero_material = <span class="kw">Some</span>(dyn_mat);
 
-        // 2) Layer 4 逐实体 custom_data（写入 192 B Object SSBO，完全不打断合批）
-        if let Some(tree) = ctx.find_entity("FoliageLeaf") {
-            ctx.set_entity_custom_data(tree, [[3.4, 1.0, 0.0, 0.0], [0.45, 0.35, 0.05, 0.0]])?;
+        <span class="cmt">// 2) Layer 4 逐实体 custom_data（写入 192 B Object SSBO，完全不打断合批）</span>
+        <span class="kw">if</span> <span class="kw">let</span> <span class="kw">Some</span>(tree) = ctx.<span class="fn">find_entity</span>(<span class="str">"FoliageLeaf"</span>) {
+            ctx.<span class="fn">set_entity_custom_data</span>(tree, [[<span class="num">3.4</span>, <span class="num">1.0</span>, <span class="num">0.0</span>, <span class="num">0.0</span>], [<span class="num">0.45</span>, <span class="num">0.35</span>, <span class="num">0.05</span>, <span class="num">0.0</span>]])?;
         }
-        Ok(())
+        <span class="kw">Ok</span>(())
     }
 
-    fn on_update(&amp;mut self, ctx: &amp;mut GameplayContext&lt;'_&gt;, dt: f32) -&gt; Result&lt;()&gt; {
-        self.elapsed += dt;
+    <span class="kw">fn</span> <span class="fn">on_update</span>(&amp;<span class="kw">mut</span> <span class="kw">self</span>, ctx: &amp;<span class="kw">mut</span> <span class="typ">GameplayContext</span>&lt;'_&gt;, dt: <span class="typ">f32</span>) -&gt; <span class="typ">Result</span>&lt;()&gt; {
+        <span class="kw">self</span>.elapsed += dt;
 
-        // 3) Layer 1 全局风场与自定义参数（@group(0) @binding(12) user_globals）
-        let gust = 0.8 + 0.4 * (self.elapsed * 1.3).sin();
-        ctx.set_global_wind([0.75 * gust, 0.0, 0.42 * gust, 0.35]);
-        ctx.set_global_param(0, [self.elapsed, gust, 0.0, 1.0]);
+        <span class="cmt">// 3) Layer 1 全局风场与自定义参数（@group(0) @binding(12) user_globals）</span>
+        <span class="kw">let</span> gust = <span class="num">0.8</span> + <span class="num">0.4</span> * (<span class="kw">self</span>.elapsed * <span class="num">1.3</span>).<span class="fn">sin</span>();
+        ctx.<span class="fn">set_global_wind</span>([<span class="num">0.75</span> * gust, <span class="num">0.0</span>, <span class="num">0.42</span> * gust, <span class="num">0.35</span>]);
+        ctx.<span class="fn">set_global_param</span>(<span class="num">0</span>, [<span class="kw">self</span>.elapsed, gust, <span class="num">0.0</span>, <span class="num">1.0</span>]);
 
-        // 4) Layer 3 零编译修改 Uniform + 预编译模板无缝切换（如不透明 -&gt; AlphaMask 溶解）
-        if let Some(mat) = self.hero_material.as_mut() {
-            let pulse = 0.5 + 0.5 * (self.elapsed * 2.2).sin();
-            mat.set_param(ctx.assets, "base_color", ParamValue::Vec4([0.2 + 0.7 * pulse, 0.55, 1.0 - 0.5 * pulse, 1.0]))?;
-            if !self.swapped &amp;&amp; self.elapsed &gt;= 1.5 {
-                // 切换到预编译好的 Mask 材质模板，同名参数自动无损继承！
-                mat.swap_material_copying_params(ctx.assets, AssetUid::parse(DISSOLVE_UID)?)?;
-                self.swapped = true;
+        <span class="cmt">// 4) Layer 3 零编译修改 Uniform + 预编译模板无缝切换（如不透明 -&gt; AlphaMask 溶解）</span>
+        <span class="kw">if</span> <span class="kw">let</span> <span class="kw">Some</span>(mat) = <span class="kw">self</span>.hero_material.<span class="fn">as_mut</span>() {
+            <span class="kw">let</span> pulse = <span class="num">0.5</span> + <span class="num">0.5</span> * (<span class="kw">self</span>.elapsed * <span class="num">2.2</span>).<span class="fn">sin</span>();
+            mat.<span class="fn">set_param</span>(ctx.assets, <span class="str">"base_color"</span>, <span class="typ">ParamValue</span>::<span class="typ">Vec4</span>([<span class="num">0.2</span> + <span class="num">0.7</span> * pulse, <span class="num">0.55</span>, <span class="num">1.0</span> - <span class="num">0.5</span> * pulse, <span class="num">1.0</span>]))?;
+            <span class="kw">if</span> !<span class="kw">self</span>.swapped &amp;&amp; <span class="kw">self</span>.elapsed &gt;= <span class="num">1.5</span> {
+                <span class="cmt">// 切换到预编译好的 Mask 材质模板，同名参数自动无损继承！</span>
+                mat.<span class="fn">swap_material_copying_params</span>(ctx.assets, <span class="typ">AssetUid</span>::<span class="fn">parse</span>(<span class="cnst">DISSOLVE_UID</span>)?)?;
+                <span class="kw">self</span>.swapped = <span class="kw">true</span>;
             }
         }
-        Ok(())
+        <span class="kw">Ok</span>(())
     }
 }</code></pre>
       </div>
@@ -1500,19 +1504,19 @@ impl GameplayHost for MyShowcase {
           <span style="color:#34d399;font-size:12.5px;font-weight:600;">✔ 实时实测输出（14 Shaders · 108 变体 · 46.2% Blake3 去重）</span>
           <button type="button" class="copy-btn">复制输出</button>
         </div>
-        <pre><code>Falx Shader 2.0 Audit — Project: Falx Shader &amp; Material 2.0 Showcase (web)
-Summary: 14 shaders | 108 variants | 212 raw stages -&gt; 114 unique Blake3 blobs (46.2% dedup)
+        <pre><code>Falx Shader <span class="num">2.0</span> Audit — Project: Falx Shader &amp; Material <span class="num">2.0</span> Showcase (web)
+Summary: <span class="num">14</span> shaders | <span class="num">108</span> variants | <span class="num">212</span> raw stages -&gt; <span class="num">114</span> unique Blake3 blobs (<span class="num">46.2</span>% dedup)
 
-Shader: StandardLit   (engine/surface/lit.shader.toml)         Domain=surface  Stride=256 B  Textures=6  Variants=32  Blobs=38/64 (40.6% dedup)
-Shader: Unlit         (engine/surface/unlit.shader.toml)       Domain=surface  Stride= 48 B  Textures=1  Variants= 7  Blobs=13/14 ( 7.1% dedup)
-Shader: WindFoliage   (assets/shaders/wind_foliage.shader.toml)Domain=surface  Stride= 80 B  Textures=1  Variants=21  Blobs=28/42 (33.3% dedup)
-  ├─ forward   scope=[USE_ALBEDO_MAP, USE_ALPHA_MASK, USE_BREEZE_GUST, USE_PLANAR_CLIP, USE_TIP_TINT, USE_WIND]
-  ├─ gbuffer   scope=[USE_ALBEDO_MAP, USE_ALPHA_MASK, USE_BREEZE_GUST, USE_TIP_TINT, USE_WIND]
-  └─ shadow/pre_depth/velocity  scope=[USE_ALBEDO_MAP, USE_ALPHA_MASK, USE_BREEZE_GUST, USE_WIND]  ← USE_TIP_TINT 自动剔除
-Shader: ToonOutline   (assets/shaders/toon_outline.shader.toml)Domain=surface  Stride= 80 B  Textures=0  Variants= 7  (含 extra_outline Pass)
-Shader: TerrainArray  (assets/shaders/terrain_array.shader.toml)Domain=surface Stride= 48 B  Textures=1  Samplers=1  Variants=7
-Shader: DeferredLighting / Shadow / GeometryPrepass / Skinning / LightTiles / Skybox / PostProcess / ToneMap / Ui2D
-  └─ Domain=system|compute|skybox|post_process|ui (hidden=true，材质面板自动隔离)</code></pre>
+<span class="typ">Shader: StandardLit</span>   (engine/<span class="ann">surface</span>/lit.shader.toml)         <span class="prop">Domain=</span><span class="ann">surface</span>  <span class="prop">Stride=</span><span class="num">256 B</span>  <span class="prop">Textures=</span><span class="num">6</span>  <span class="prop">Variants=</span><span class="num">32</span>  <span class="prop">Blobs=</span><span class="num">38</span>/<span class="num">64</span> (<span class="num">40.6</span>% dedup)
+<span class="typ">Shader: Unlit</span>         (engine/<span class="ann">surface</span>/unlit.shader.toml)       <span class="prop">Domain=</span><span class="ann">surface</span>  <span class="prop">Stride=</span> <span class="num">48 B</span>  <span class="prop">Textures=</span><span class="num">1</span>  <span class="prop">Variants=</span> <span class="num">7</span>  <span class="prop">Blobs=</span><span class="num">13</span>/<span class="num">14</span> ( <span class="num">7.1</span>% dedup)
+<span class="typ">Shader: WindFoliage</span>   (assets/shaders/wind_foliage.shader.toml)<span class="prop">Domain=</span><span class="ann">surface</span>  <span class="prop">Stride=</span> <span class="num">80 B</span>  <span class="prop">Textures=</span><span class="num">1</span>  <span class="prop">Variants=</span><span class="num">21</span>  <span class="prop">Blobs=</span><span class="num">28</span>/<span class="num">42</span> (<span class="num">33.3</span>% dedup)
+  ├─ forward   <span class="prop">scope=</span>[<span class="cnst">USE_ALBEDO_MAP</span>, <span class="cnst">USE_ALPHA_MASK</span>, <span class="cnst">USE_BREEZE_GUST</span>, <span class="cnst">USE_PLANAR_CLIP</span>, <span class="cnst">USE_TIP_TINT</span>, <span class="cnst">USE_WIND</span>]
+  ├─ gbuffer   <span class="prop">scope=</span>[<span class="cnst">USE_ALBEDO_MAP</span>, <span class="cnst">USE_ALPHA_MASK</span>, <span class="cnst">USE_BREEZE_GUST</span>, <span class="cnst">USE_TIP_TINT</span>, <span class="cnst">USE_WIND</span>]
+  └─ shadow/pre_depth/velocity  <span class="prop">scope=</span>[<span class="cnst">USE_ALBEDO_MAP</span>, <span class="cnst">USE_ALPHA_MASK</span>, <span class="cnst">USE_BREEZE_GUST</span>, <span class="cnst">USE_WIND</span>]  <span class="str">← USE_TIP_TINT 自动剔除</span>
+<span class="typ">Shader: ToonOutline</span>   (assets/shaders/toon_outline.shader.toml)<span class="prop">Domain=</span><span class="ann">surface</span>  <span class="prop">Stride=</span> <span class="num">80 B</span>  <span class="prop">Textures=</span><span class="num">0</span>  <span class="prop">Variants=</span> <span class="num">7</span>  (含 extra_outline Pass)
+<span class="typ">Shader: TerrainArray</span>  (assets/shaders/terrain_array.shader.toml)<span class="prop">Domain=</span><span class="ann">surface</span> <span class="prop">Stride=</span> <span class="num">48 B</span>  <span class="prop">Textures=</span><span class="num">1</span>  <span class="prop">Samplers=</span><span class="num">1</span>  <span class="prop">Variants=</span><span class="num">7</span>
+<span class="typ">Shader: DeferredLighting</span> / Shadow / GeometryPrepass / Skinning / LightTiles / Skybox / PostProcess / ToneMap / Ui2D
+  └─ <span class="prop">Domain=</span><span class="ann">system</span>|<span class="ann">compute</span>|<span class="ann">skybox</span>|<span class="ann">post_process</span>|<span class="ann">ui</span> (<span class="ann">hidden=true</span>，材质面板自动隔离)</code></pre>
       </div>
 
       <h3>新手常见问题 FAQ</h3>
