@@ -32,8 +32,9 @@ fn decode<T: FalxComponent>(data: &Value) -> Result<T> {
         .as_object()
         .ok_or_else(|| Error("component must be a table".into()))?
         .clone();
+    let version = map.remove("version").unwrap_or_else(|| json!(1));
     ensure(
-        map.remove("version") == Some(json!(T::VERSION)),
+        version == json!(T::VERSION),
         "unsupported component version",
     )?;
     for k in map.keys() {
@@ -79,6 +80,122 @@ pub fn encode<T: FalxComponent>(item: &T) -> Result<Value> {
     Ok(value)
 }
 
+#[derive(Clone)]
+enum JsonStep {
+    Key(String),
+    Index(usize),
+}
+
+fn get_at_mut<'a>(mut cur: &'a mut Value, path: &[JsonStep]) -> &'a mut Value {
+    for step in path {
+        cur = match step {
+            JsonStep::Key(k) => cur.as_object_mut().unwrap().get_mut(k).unwrap(),
+            JsonStep::Index(i) => &mut cur.as_array_mut().unwrap()[*i],
+        };
+    }
+    cur
+}
+
+/// Recursively removes object keys (including nested objects and array-of-object elements)
+/// whenever `verify(root)` confirms the pruned value still deserializes identically.
+pub fn prune_json_value_with(
+    root: &mut Value,
+    protected_root_keys: &[&str],
+    verify: &dyn Fn(&Value) -> bool,
+) {
+    fn walk(
+        root: &mut Value,
+        path: &mut Vec<JsonStep>,
+        protected_root_keys: &[&str],
+        verify: &dyn Fn(&Value) -> bool,
+    ) {
+        let is_root = path.is_empty();
+        match get_at_mut(root, path) {
+            Value::Object(map) => {
+                let keys: Vec<String> = map.keys().cloned().collect();
+                for k in keys {
+                    if is_root && protected_root_keys.contains(&k.as_str()) {
+                        continue;
+                    }
+                    let saved = get_at_mut(root, path)
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(&k)
+                        .unwrap();
+                    if verify(root) {
+                        continue;
+                    }
+                    get_at_mut(root, path)
+                        .as_object_mut()
+                        .unwrap()
+                        .insert(k.clone(), saved);
+                    let recurse = matches!(
+                        get_at_mut(root, path).as_object().unwrap().get(&k),
+                        Some(Value::Object(_) | Value::Array(_))
+                    );
+                    if recurse {
+                        path.push(JsonStep::Key(k));
+                        walk(root, path, protected_root_keys, verify);
+                        path.pop();
+                    }
+                }
+            }
+            Value::Array(items) => {
+                let len = items.len();
+                for idx in 0..len {
+                    let recurse = matches!(
+                        get_at_mut(root, path).as_array().unwrap().get(idx),
+                        Some(Value::Object(_) | Value::Array(_))
+                    );
+                    if recurse {
+                        path.push(JsonStep::Index(idx));
+                        walk(root, path, protected_root_keys, verify);
+                        path.pop();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut path = Vec::new();
+    walk(root, &mut path, protected_root_keys, verify);
+}
+
+/// Serializes `value` without nulls and recursively prunes every field that `T`'s `serde`
+/// defaults restore identically on deserialization.
+pub fn prune_serde_defaults<T: Serialize + DeserializeOwned + PartialEq>(
+    value: &T,
+    protected_root_keys: &[&str],
+) -> Result<Value> {
+    let mut root = serde_json::to_value(value).map_err(|e| Error(e.to_string()))?;
+    omit_absent_fields(&mut root);
+    prune_json_value_with(&mut root, protected_root_keys, &|cand| {
+        serde_json::from_value::<T>(cand.clone())
+            .ok()
+            .is_some_and(|restored| &restored == value)
+    });
+    Ok(root)
+}
+
+fn compact_component<T: FalxComponent>(data: &Value) -> Result<Value> {
+    let item = decode::<T>(data)?;
+    let canonical = encode(&item)?;
+    let mut root = canonical.clone();
+    prune_json_value_with(&mut root, &["version"], &|cand| {
+        decode::<T>(cand)
+            .and_then(|restored| encode(&restored))
+            .ok()
+            .as_ref()
+            == Some(&canonical)
+    });
+    if T::VERSION == 1
+        && let Some(map) = root.as_object_mut()
+    {
+        map.remove("version");
+    }
+    Ok(root)
+}
+
 #[derive(Serialize)]
 pub struct Descriptor {
     pub key: &'static str,
@@ -95,6 +212,8 @@ pub struct Descriptor {
     pub read: fn(&EcsWorld, Entity) -> Result<Option<Value>>,
     #[serde(skip)]
     pub validate: fn(&Value) -> Result<()>,
+    #[serde(skip)]
+    pub compact: fn(&Value) -> Result<Value>,
 }
 #[derive(Default)]
 pub struct Registry(pub BTreeMap<&'static str, Descriptor>);
@@ -136,6 +255,7 @@ impl Registry {
                 },
                 read: |w, e| w.get::<T>(e).map(encode).transpose(),
                 validate: |v| decode::<T>(v).map(|_| ()),
+                compact: compact_component::<T>,
             },
         );
         Ok(())
@@ -359,6 +479,46 @@ impl Document {
         }
         self.entities = ordered;
         Ok(())
+    }
+    /// Produces a compact JSON document representation for TOML persistence:
+    /// prunes all serde-default component and `world_partition` fields, omits component
+    /// `version = 1`, and omits default `falx.visibility = true`.
+    pub fn to_compact_value(&self) -> Result<Value> {
+        let mut d = self.clone();
+        d.normalize()?;
+        let mut root = Map::new();
+        root.insert("format".into(), json!(d.format));
+        root.insert("version".into(), json!(d.version));
+        root.insert("kind".into(), json!(d.kind));
+        root.insert("uid".into(), json!(d.uid));
+        root.insert("name".into(), json!(d.name));
+        root.insert("next_id".into(), json!(d.next_id));
+        if let Some(font) = d.default_font {
+            root.insert("default_font".into(), json!(font));
+        }
+        if let Some(wp) = &d.world_partition {
+            root.insert("world_partition".into(), prune_serde_defaults(wp, &[])?);
+        }
+        let reg = registry();
+        let mut entities = Vec::with_capacity(d.entities.len());
+        for rec in &d.entities {
+            let mut comps = Map::new();
+            for (k, v) in &rec.components {
+                if k == Visible::KEY && decode::<Visible>(v)?.value {
+                    continue;
+                }
+                let compacted = (reg.get(k)?.compact)(v)?;
+                comps.insert(k.clone(), compacted);
+            }
+            entities.push(json!({
+                "id": rec.id,
+                "components": Value::Object(comps),
+            }));
+        }
+        if !entities.is_empty() {
+            root.insert("entities".into(), Value::Array(entities));
+        }
+        Ok(Value::Object(root))
     }
     pub fn for_play(&self) -> Result<Self> {
         let mut out = self.clone();
@@ -1086,5 +1246,181 @@ mod tests {
             partition_buckets: true,
         });
         assert!(bad_sub.normalize().is_err());
+    }
+
+    #[test]
+    fn compact_document_prunes_defaults_and_preserves_full_encode() {
+        use crate::fileloader::{
+            cooked::{LightKind, UiRectDef, UiStyleDef, UiVal, UiWidgetDef},
+            world_streaming::{
+                DataLayerDef, SpatialAxes, StreamingBucketConfig, WorldPartitionSettings,
+            },
+        };
+
+        let uid = AssetUid::deterministic("test", "compact_scene");
+        let mesh = AssetUid::deterministic("test", "mesh");
+        let beh = AssetUid::deterministic("test", "beh");
+        let mut doc = Document::new("scene", uid, "Compact".into());
+        doc.next_id = 4;
+        // enabled = false differs from serde default (true) and MUST be preserved!
+        doc.world_partition = Some(WorldPartitionSettings {
+            enabled: false,
+            spatial_axes: SpatialAxes::Xz,
+            default_entity_range: 128.0,
+            buckets: StreamingBucketConfig::default_buckets(),
+            data_layers: vec![DataLayerDef {
+                id: 1,
+                name: "Interior".into(),
+                default_active: true,
+            }],
+        });
+
+        let mut e1 = Record::new(1);
+        e1.put(DisplayName { value: "Hero".into() });
+        e1.put(Hierarchy { parent: None, order: 0 });
+        e1.put(Pose { translation: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3] });
+        e1.put(Visible { value: true });
+        e1.put(MeshRendererSpec {
+            mesh,
+            materials: vec![],
+            cast_shadow: true,
+            receive_shadow: true,
+            lightmap: None,
+            reflection_plane: None,
+            render_layer_mask: 1,
+        });
+        e1.put(LightSpec {
+            kind: LightKind::Directional,
+            color: [1.0, 0.96, 0.9],
+            intensity: 3.0,
+            range: 20.0,
+            inner_cone: 0.4,
+            outer_cone: 0.6,
+            cast_shadow: true,
+            shadow_bias: 0.002,
+            source_radius: 0.0,
+            rect_size: [1.0, 1.0],
+            baked_diffuse: 0.0,
+            flicker: 0.0,
+        });
+        e1.put(Behaviors {
+            bindings: vec![Binding {
+                key: 1,
+                behavior: beh,
+                enabled: true,
+                overrides: BTreeMap::new(),
+            }],
+        });
+
+        let mut e2 = Record::new(2);
+        e2.put(DisplayName { value: "Hidden".into() });
+        e2.put(Hierarchy { parent: Some(1), order: 0 });
+        e2.put(Pose { translation: [1.0, 2.0, 3.0], rotation: [0.0; 3], scale: [1.0; 3] });
+        e2.put(Visible { value: false });
+
+        doc.entities = vec![e1, e2];
+        // Full encode still contains version and default fields (needed by editor inspector).
+        assert_eq!(doc.entities[0].components[Pose::KEY]["scale"], json!([1.0, 1.0, 1.0]));
+        assert_eq!(doc.entities[0].components[Pose::KEY]["version"], json!(1));
+        assert_eq!(doc.entities[0].components[LightSpec::KEY]["cast_shadow"], json!(true));
+
+        let compact = doc.to_compact_value().unwrap();
+        let wp = &compact["world_partition"];
+        assert_eq!(wp["enabled"], json!(false), "enabled=false differs from serde default true");
+        assert!(wp.get("spatial_axes").is_none());
+        assert!(wp.get("default_entity_range").is_none());
+        assert!(wp.get("buckets").is_none());
+        assert!(wp["data_layers"][0].get("default_active").is_none());
+
+        let c1 = &compact["entities"][0]["components"];
+        assert!(c1.get(Visible::KEY).is_none(), "default visible=true omitted");
+        assert_eq!(c1[DisplayName::KEY], json!({ "value": "Hero" }));
+        assert_eq!(c1[Hierarchy::KEY], json!({}));
+        assert_eq!(c1[Pose::KEY], json!({}));
+        assert_eq!(c1[MeshRendererSpec::KEY], json!({ "mesh": mesh }));
+        assert_eq!(c1[LightSpec::KEY], json!({ "kind": "directional" }));
+        assert_eq!(
+            c1[Behaviors::KEY],
+            json!({ "bindings": [{ "key": 1, "behavior": beh }] })
+        );
+
+        let c2 = &compact["entities"][1]["components"];
+        assert_eq!(c2[Visible::KEY], json!({ "value": false }));
+        assert_eq!(c2[Hierarchy::KEY], json!({ "parent": 1 }));
+        assert_eq!(c2[Pose::KEY], json!({ "translation": [1.0, 2.0, 3.0] }));
+
+        // Compact value parses cleanly back into Document and roundtrips through EcsWorld identically.
+        let mut parsed: Document = serde_json::from_value(compact.clone()).unwrap();
+        parsed.normalize().unwrap();
+        assert_eq!(parsed.world_partition, doc.world_partition);
+        assert!(parsed.entities[0].is_visible());
+        assert!(!parsed.entities[1].is_visible());
+        assert_eq!(parsed.entities[0].require::<Hierarchy>().unwrap(), Hierarchy { parent: None, order: 0 });
+        assert_eq!(parsed.entities[0].require::<LightSpec>().unwrap(), doc.entities[0].require::<LightSpec>().unwrap());
+        assert_eq!(parsed.to_compact_value().unwrap(), compact);
+
+        // UI nested structs (UiStyleDef + UiRectDef + UiWidgetDef) also prune defaults recursively.
+        let mut ui = Document::new("ui", AssetUid::deterministic("test", "compact_ui"), "Hud".into());
+        ui.next_id = 2;
+        let mut u1 = Record::new(1);
+        u1.put(DisplayName { value: "Btn".into() });
+        u1.put(Hierarchy { parent: None, order: 0 });
+        u1.put(Visible { value: true });
+        u1.put(Layout {
+            value: UiStyleDef {
+                width: UiVal::Px(120.0),
+                padding: UiRectDef { top: UiVal::Px(8.0), ..UiRectDef::default() },
+                ..UiStyleDef::default()
+            },
+        });
+        u1.put(Widget {
+            value: UiWidgetDef::Button {
+                disabled: false,
+                hover_color: Some([0.2, 0.3, 0.4, 1.0]),
+                pressed_color: None,
+                disabled_color: None,
+            },
+        });
+        ui.entities = vec![u1];
+        let ui_compact = ui.to_compact_value().unwrap();
+        let uc = &ui_compact["entities"][0]["components"];
+        assert!(uc.get(Visible::KEY).is_none());
+        assert_eq!(
+            uc[Layout::KEY],
+            json!({ "value": { "width": { "px": 120.0 }, "padding": { "top": { "px": 8.0 } } } })
+        );
+        assert_eq!(
+            uc[Widget::KEY],
+            json!({ "value": { "kind": "button", "hover_color": [0.2_f32, 0.3_f32, 0.4_f32, 1.0_f32] } })
+        );
+        let mut ui_parsed: Document = serde_json::from_value(ui_compact).unwrap();
+        ui_parsed.normalize().unwrap();
+        assert_eq!(ui_parsed.entities[0].require::<Layout>().unwrap(), ui.entities[0].require::<Layout>().unwrap());
+        assert_eq!(ui_parsed.entities[0].require::<Widget>().unwrap(), ui.entities[0].require::<Widget>().unwrap());
+    }
+
+    #[test]
+    fn decode_defaults_missing_version_to_one_and_rejects_mismatched_version() {
+        let mut reg = Registry::default();
+        #[derive(Serialize, Deserialize, Component, FalxComponent)]
+        #[falx(key = "test.v2", version = 2, addable)]
+        struct V2Comp {
+            #[serde(default)]
+            flag: bool,
+        }
+        reg.register::<V2Comp>().unwrap();
+        // Version 1 component accepts missing version, rejects version = 7.
+        let pose_desc = registry().get(Pose::KEY).unwrap();
+        assert!((pose_desc.validate)(&json!({})).is_ok());
+        assert!((pose_desc.validate)(&json!({ "version": 1 })).is_ok());
+        assert!((pose_desc.validate)(&json!({ "version": 7 })).is_err());
+        // Version 2 component rejects omitted version (since default is 1 != 2) and preserves version=2 in compact.
+        let v2_desc = reg.get("test.v2").unwrap();
+        assert!((v2_desc.validate)(&json!({})).is_err());
+        assert!((v2_desc.validate)(&json!({ "version": 2 })).is_ok());
+        assert_eq!(
+            (v2_desc.compact)(&json!({ "version": 2, "flag": false })).unwrap(),
+            json!({ "version": 2 })
+        );
     }
 }

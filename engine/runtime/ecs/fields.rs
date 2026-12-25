@@ -43,6 +43,7 @@ pub struct DisplayName {
 pub struct Hierarchy {
     #[serde(default)]
     pub parent: Option<u32>,
+    #[serde(default)]
     pub order: u32,
 }
 /// 控制实体的局部空间位置、欧拉旋转与缩放
@@ -109,11 +110,13 @@ pub struct Text {
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(key = "falx.border")]
 pub struct Border {
+    #[serde(default)]
     pub value: UiBorderDef,
 }
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[falx(key = "falx.outline")]
 pub struct Outline {
+    #[serde(default)]
     pub value: UiOutlineDef,
 }
 #[derive(Component, FalxComponent, Clone, Debug, Serialize, Deserialize, PartialEq)]
