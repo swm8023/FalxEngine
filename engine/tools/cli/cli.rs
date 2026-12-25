@@ -1,3 +1,4 @@
+mod analyze;
 mod android_build;
 mod editor_dev;
 mod export;
@@ -44,6 +45,7 @@ enum Action {
     Export,
     MigrateMaterials,
     ShaderAudit,
+    Analyze,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -117,6 +119,10 @@ impl Options {
                 args.next();
                 Action::ShaderAudit
             }
+            Some("analyze") => {
+                args.next();
+                Action::Analyze
+            }
             _ => Action::Editor,
         };
         let mut result = Self {
@@ -140,7 +146,9 @@ impl Options {
             match argument.to_str() {
                 Some("--debug") if action == Action::BuildEditorWin => result.debug_editor = true,
                 Some("--dry-run") if action == Action::MigrateMaterials => result.dry_run = true,
-                Some("--json") if action == Action::ShaderAudit => result.json = true,
+                Some("--json") if matches!(action, Action::ShaderAudit | Action::Analyze) => {
+                    result.json = true
+                }
                 Some("--help" | "-h" | "help") => result.help = true,
                 Some("--host")
                     if matches!(action, Action::Editor | Action::Serve | Action::ServeCloud) =>
@@ -173,6 +181,7 @@ impl Options {
                             | Action::Export
                             | Action::MigrateMaterials
                             | Action::ShaderAudit
+                            | Action::Analyze
                     ) =>
                 {
                     result.directory =
@@ -187,6 +196,7 @@ impl Options {
                             | Action::Export
                             | Action::BuildCloud
                             | Action::ShaderAudit
+                            | Action::Analyze
                     ) =>
                 {
                     let target = args
@@ -208,6 +218,7 @@ impl Options {
                             | Action::Export
                             | Action::MigrateMaterials
                             | Action::ShaderAudit
+                            | Action::Analyze
                     ) =>
                 {
                     result.project = Some(args.next().ok_or("--project requires a path")?.into())
@@ -295,6 +306,12 @@ impl Options {
                     .into(),
             );
         }
+        if !result.help && action == Action::Analyze && project_path().is_none() {
+            return Err(
+                "analyze requires --project <dir|zip> [--platform <web|dx12|vulkan|android>] [--json]"
+                    .into(),
+            );
+        }
         Ok(result)
     }
 
@@ -371,6 +388,12 @@ fn run() -> Result<()> {
             let target = options.platform.unwrap_or(Target::Web);
             let audit = shader_audit::audit_project_shaders(&root, &source, target)?;
             print!("{}", shader_audit::format_audit_report(&audit, options.json)?);
+        }
+        Action::Analyze => {
+            let source = options.project_source();
+            let target = options.platform.unwrap_or(Target::Web);
+            let report = analyze::analyze_project_path(&source, target)?;
+            print!("{}", analyze::format_analysis_report(&report, options.json)?);
         }
         Action::Cook => {
             let source = options.project_source();

@@ -344,11 +344,13 @@ impl ProjectServer {
     ) -> std::result::Result<CookedBytes, String> {
         let record = {
             let guard = self.state.read().unwrap();
-            guard
-                .registry
-                .get(uid)
-                .cloned()
-                .ok_or_else(|| format!("unregistered asset uid {uid}"))?
+            guard.registry.get(uid).cloned()
+        };
+        let Some(record) = record else {
+            if let Some(partition_bytes) = self.try_cook_partition_asset(platform, uid)? {
+                return Ok(partition_bytes);
+            }
+            return Err(format!("unregistered asset uid {uid}"));
         };
 
         if record.is_builtin {
@@ -712,6 +714,7 @@ impl ProjectServer {
                 }
             }
             ("GET", "/api/project/bootstrap") => self.api_bootstrap(),
+            ("GET", "/api/project/analyze") => self.api_analyze(req.query.as_deref()),
             ("GET", "/api/project/gameplay") => self.api_behaviors(),
             ("POST", "/api/project/rescan") => self.api_rescan(),
             ("PUT", "/api/project/files") => self.api_save_files(&req.body),
@@ -798,6 +801,91 @@ impl ProjectServer {
                 }
                 HttpResponse::text(404, "API endpoint not found")
             }
+        }
+    }
+
+    fn try_cook_partition_asset(
+        &self,
+        platform: CookPlatform,
+        uid: AssetUid,
+    ) -> std::result::Result<Option<CookedBytes>, String> {
+        let (registry, settings) = {
+            let guard = self.state.read().unwrap();
+            (guard.registry.clone(), guard.settings.clone())
+        };
+        let scenes: Vec<_> = registry
+            .records
+            .values()
+            .filter(|r| r.kind == ResourceKind::Scene && !r.is_builtin)
+            .cloned()
+            .collect();
+        for rec in scenes {
+            let Ok(src_bytes) = self.store.read_file(&rec.source_file) else {
+                continue;
+            };
+            let Ok(scene_toml) =
+                falx_build::project::SceneToml::parse(&rec.source_file, &src_bytes)
+            else {
+                continue;
+            };
+            let part = match falx_build::world_partition::partition_scene_document(
+                &scene_toml.0,
+                &registry,
+                &|p| self.store.read_file(p),
+            ) {
+                Ok(Some(p)) => p,
+                Ok(None) => continue,
+                Err(e) => return Err(e.0),
+            };
+            let mut matched = if uid == part.manifest_uid {
+                let mut m = part.manifest;
+                m.lighting_path = settings.lighting_path;
+                m.post_process = settings.post_process;
+                Some(CookedAsset::WorldManifest(m))
+            } else if uid == part.manifest.persistent_section {
+                Some(CookedAsset::Section(part.persistent_section))
+            } else {
+                part.sections
+                    .get(&uid)
+                    .cloned()
+                    .map(CookedAsset::Section)
+            };
+            if let Some(asset) = matched.as_mut() {
+                falx_build::cook::resolve_bindings(asset, &registry, &|p| self.store.read_file(p))
+                    .map_err(|e| e.0)?;
+                let bytes = encode_fcook_storage(asset).map_err(|e| e.0)?;
+                let rel = cooked_cache_rel_path(platform, uid);
+                let _ = self.store.write_file_atomic(&rel, &bytes);
+                let etag = format!("\"{}\"", hex_encode(&sha256(&bytes)));
+                return Ok(Some(CookedBytes { bytes, etag }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn api_analyze(&self, query: Option<&str>) -> HttpResponse {
+        let params = parse_query(query);
+        let target = params
+            .get("platform")
+            .and_then(|s| export::Target::parse(s).ok())
+            .unwrap_or(export::Target::Web);
+        let (manifest, settings, registry) = {
+            let g = self.state.read().unwrap();
+            (g.manifest.clone(), g.settings.clone(), g.registry.clone())
+        };
+        match crate::analyze::analyze_project_store(
+            &self.store,
+            &manifest,
+            &settings,
+            &registry,
+            target,
+            crate::analyze::DEFAULT_LARGE_ASSET_WARN_BYTES,
+        ) {
+            Ok(report) => match serde_json::to_vec(&report) {
+                Ok(body) => HttpResponse::json(200, body),
+                Err(e) => HttpResponse::text(500, e.to_string()),
+            },
+            Err(e) => HttpResponse::text(500, e.to_string()),
         }
     }
 

@@ -68,9 +68,16 @@ fn pack_cooked_closure(
     // The asset cache is independent of project settings. Overlay only the
     // copies being packaged so changing settings never requires a re-cook.
     for asset in cooked.values_mut() {
-        if let CookedAsset::Scene(scene) = asset {
-            scene.lighting_path = settings.lighting_path;
-            scene.post_process = settings.post_process;
+        match asset {
+            CookedAsset::Scene(scene) => {
+                scene.lighting_path = settings.lighting_path;
+                scene.post_process = settings.post_process;
+            }
+            CookedAsset::WorldManifest(wm) => {
+                wm.lighting_path = settings.lighting_path;
+                wm.post_process = settings.post_process;
+            }
+            _ => {}
         }
     }
 

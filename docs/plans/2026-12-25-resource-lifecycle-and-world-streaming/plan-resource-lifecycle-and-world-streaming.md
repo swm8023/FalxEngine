@@ -124,10 +124,10 @@
 
 **Acceptance:** Cooker produces `FLXWLD01` + per-bucket `FLXSEC01` for partitioned worlds and explicit `SubLevel`s (validating `group_id` closure and `entry_lod`, keeping non-partitioned scenes on Section 0 zero-migration path); `.fpak` v3 and cloud release manifests package section assets on-demand; `falx-cli analyze --project <dir> [--platform ...] [--json]` accurately reports asset DAG, startup required list, numeric-bucket/SubLevel/DataLayer breakdown, duplicates, orphans, and `>16 MiB` large-asset warnings.
 
-- [ ] **Step 1:** Write failing unit tests in `engine/tools/resource-build/world_partition.rs` and `engine/tools/cli/analyze.rs` covering root-subtree numeric bucketing (`64m` vs `200m` vs `800m` Proxy), explicit `SubLevel` with `partition_buckets` & `proxy_mesh`/`proxy_scene`, `group_id` mismatch/cycle rejection, non-partitioned legacy scene pass-through, and `analyze` JSON report assertions (startup bytes, bucket breakdown, duplicate/orphan detection, large-asset warning). Run `cargo test --offline --locked -p falx-build -p falx-cli` to confirm RED failure.
-- [ ] **Step 2:** Implement `world_partition.rs` (bucketing, SubLevel expansion, group validation, `FLXWLD01`/`FLXSEC01` generation) and integrate into `cook.rs`, `pak.rs`, `project_assets.rs`, `release.rs`, and `project_server.rs` (serving section `.fcook` and `/api/project/analyze`); implement `analyze.rs` and wire `Action::Analyze` into `cli.rs`.
-- [ ] **Step 3:** Run `cargo test --offline --locked -p falx-build -p falx-cli` and verify all build, packaging, and analyzer tests pass GREEN.
-- [ ] **Step 4:** Git checkpoint via `git-workflow` for Task 6 files; record commit hash and subject.
+- [x] **Step 1:** Write failing unit tests in `engine/tools/resource-build/world_partition.rs` and `engine/tools/cli/analyze.rs` covering root-subtree numeric bucketing (`64m` vs `200m` vs `800m` Proxy), explicit `SubLevel` with `partition_buckets` & `proxy_mesh`/`proxy_scene`, `group_id` mismatch/cycle rejection, non-partitioned legacy scene pass-through, and `analyze` JSON report assertions (startup bytes, bucket breakdown, duplicate/orphan detection, large-asset warning). Run `cargo test --offline --locked -p falx-build -p falx-cli` to confirm RED failure.
+- [x] **Step 2:** Implement `world_partition.rs` (bucketing, SubLevel expansion, group validation, `FLXWLD01`/`FLXSEC01` generation) and integrate into `cook.rs`, `pak.rs`, `project_assets.rs`, `release.rs`, and `project_server.rs` (serving section `.fcook` and `/api/project/analyze`); implement `analyze.rs` and wire `Action::Analyze` into `cli.rs`.
+- [x] **Step 3:** Run `cargo test --offline --locked -p falx-build -p falx-cli` and verify all build, packaging, and analyzer tests pass GREEN.
+- [x] **Step 4:** Git checkpoint via `git-workflow` for Task 6 files; record commit hash and subject.
 
 ---
 

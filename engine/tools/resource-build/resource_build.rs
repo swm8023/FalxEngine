@@ -10,6 +10,7 @@ pub mod pak;
 pub mod project;
 pub mod registry;
 pub mod store;
+pub mod world_partition;
 
 #[cfg(test)]
 mod tests {

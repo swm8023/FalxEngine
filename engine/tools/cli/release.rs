@@ -162,6 +162,51 @@ pub fn build(
         };
         roots.extend(asset.dependencies());
         assets.insert(uid, release::publish_object(&dir, &bytes)?);
+
+        // If this scene is world-partitioned, publish FLXWLD01 WorldManifest and per-bucket
+        // FLXSEC01 SectionAssets individually so cloud players stream sections on demand.
+        if kind == falx_runtime::fileloader::uid::ResourceKind::Scene
+            && let Some(rec) = registry.get(uid)
+            && !rec.is_builtin
+            && let Ok(src_bytes) = store.read_file(&rec.source_file)
+            && let Ok(scene_toml) =
+                falx_build::project::SceneToml::parse(&rec.source_file, &src_bytes)
+            && let Some(mut part) = falx_build::world_partition::partition_scene_document(
+                &scene_toml.0,
+                registry,
+                &|p| store.read_file(p),
+            )?
+        {
+            part.manifest.lighting_path = settings.lighting_path;
+            part.manifest.post_process = settings.post_process;
+            let mut publish_virtual =
+                |vuid: falx_runtime::fileloader::uid::AssetUid,
+                 mut vasset: falx_runtime::fileloader::cooked::CookedAsset|
+                 -> Result<()> {
+                    falx_build::cook::resolve_bindings(&mut vasset, registry, &|path| {
+                        store.read_file(path)
+                    })?;
+                    let vbytes = falx_build::cook::encode_fcook_storage(&vasset)?;
+                    roots.extend(vasset.dependencies());
+                    assets.insert(vuid, release::publish_object(&dir, &vbytes)?);
+                    Ok(())
+                };
+            let persistent_uid = part.manifest.persistent_section;
+            publish_virtual(
+                part.manifest_uid,
+                falx_runtime::fileloader::cooked::CookedAsset::WorldManifest(part.manifest),
+            )?;
+            publish_virtual(
+                persistent_uid,
+                falx_runtime::fileloader::cooked::CookedAsset::Section(part.persistent_section),
+            )?;
+            for (sec_uid, sec) in part.sections {
+                publish_virtual(
+                    sec_uid,
+                    falx_runtime::fileloader::cooked::CookedAsset::Section(sec),
+                )?;
+            }
+        }
     }
     boot.ui_layouts.retain(|_, uid| assets.contains_key(uid));
     let manifest = Manifest {
