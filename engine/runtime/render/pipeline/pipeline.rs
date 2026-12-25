@@ -65,6 +65,7 @@ pub struct PbrRenderer {
     pass_count: usize,
     last_rp_group_count: usize,
     last_compiled_renderer_list_count: usize,
+    frame_counter: u64,
     // Advance once per frame so multiple views see the same phase.
     animation_seconds: f64,
     prev_animation_seconds: f64,
@@ -118,6 +119,30 @@ impl PbrRenderer {
 
     pub fn set_release_cpu_textures_after_upload(&mut self, enabled: bool) {
         self.cache.release_cpu_textures_after_upload = enabled;
+    }
+
+    pub fn evict_gpu_asset(
+        &mut self,
+        kind: crate::fileloader::uid::ResourceKind,
+        uid: crate::fileloader::uid::AssetUid,
+    ) -> bool {
+        self.cache.evict_uid(kind, uid)
+    }
+
+    pub fn advance_gpu_retire(&mut self, frame_id: u64) -> usize {
+        self.frame_counter = self.frame_counter.max(frame_id);
+        self.cache.advance_frame(frame_id)
+    }
+
+    pub fn drain_gpu_residency_events(&mut self) -> Vec<crate::scene::GpuResidencyEvent> {
+        self.cache.drain_residency_events()
+    }
+
+    pub fn gpu_vram_bytes(&self) -> (u64, u64) {
+        (
+            self.cache.active_vram_bytes(),
+            self.cache.retired_vram_bytes(),
+        )
     }
 
     pub fn upload_texture_ref(
@@ -639,6 +664,8 @@ impl PbrRenderer {
             groups.end_frame_gc();
         }
         self.rg_cache.commit_frame_submission(4);
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        self.cache.advance_frame(self.frame_counter);
         frame_slot.resources.finish();
         frame_slot.submission = Some(submission);
         // Retry missing casters next frame without reallocating the shadow texture.

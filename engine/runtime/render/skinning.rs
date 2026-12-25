@@ -293,6 +293,7 @@ mod tests {
             submeshes: vec![],
             aabb_min: [-1.0; 3],
             aabb_max: [1.0; 3],
+            vram_bytes: MeshVertex::STRIDE as u64 * 4 + 16 + 128,
         };
         let pose = SkinPose(Arc::from([Mat4::IDENTITY]));
         let mesh_uid = AssetUid::deterministic("test", "hero");

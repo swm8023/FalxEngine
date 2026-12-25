@@ -43,10 +43,10 @@
 
 **Acceptance:** `MaterialLayoutPool` recycles evicted slots via a free-list without rebuilding the SSBO; `GpuResourceCache` tracks per-asset VRAM bytes, defers RHI resource drops through `GpuRetireQueue` (`IN_FLIGHT_FRAMES = 3`), invalidates affected `material_groups_v2` BindGroups on eviction, and emits `GpuResidencyEvent::Ready`/`Evicted`; `RenderStateDelta::RemoveEntity` cleans `RenderScene.transforms` and all proxies with zero leaked entries.
 
-- [ ] **Step 1:** Write failing unit tests in `engine/runtime/render/cache.rs` and `engine/runtime/render/sync.rs` asserting `MaterialLayoutPool` slot eviction + reuse + coalesced upload, `GpuRetireQueue` frame-delayed release + VRAM byte accounting, BindGroup invalidation on texture eviction, and `RenderScene::apply_delta` clearing `transforms` upon entity despawn. Run `cargo test --offline --locked -p falx-runtime --lib` to confirm RED failure.
-- [ ] **Step 2:** Implement `MaterialLayoutPool::evict` + `free_slots: Vec<u32>`, `GpuRetireQueue`, VRAM byte accounting, `GpuResourceCache::evict_uid` / `advance_frame` / `drain_residency_events`, and `PbrRenderer` frame-end retire/event hooks in `cache.rs` and `pipeline.rs`; add `RenderStateDelta::RemoveEntity(Entity)` and emit it from `extract_world_delta` in `sync.rs`.
-- [ ] **Step 3:** Run `cargo test --offline --locked -p falx-runtime --lib` and verify all GPU cache, material pool, and render sync tests pass GREEN.
-- [ ] **Step 4:** Git checkpoint via `git-workflow` for Task 2 files; record commit hash and subject.
+- [x] **Step 1:** Write failing unit tests in `engine/runtime/render/cache.rs` and `engine/runtime/render/sync.rs` asserting `MaterialLayoutPool` slot eviction + reuse + coalesced upload, `GpuRetireQueue` frame-delayed release + VRAM byte accounting, BindGroup invalidation on texture eviction, and `RenderScene::apply_delta` clearing `transforms` upon entity despawn. Run `cargo test --offline --locked -p falx-runtime --lib` to confirm RED failure.
+- [x] **Step 2:** Implement `MaterialLayoutPool::evict` + `free_slots: Vec<u32>`, `GpuRetireQueue`, VRAM byte accounting, `GpuResourceCache::evict_uid` / `advance_frame` / `drain_residency_events`, and `PbrRenderer` frame-end retire/event hooks in `cache.rs` and `pipeline.rs`; add `RenderStateDelta::RemoveEntity(Entity)` and emit it from `extract_world_delta` in `sync.rs`.
+- [x] **Step 3:** Run `cargo test --offline --locked -p falx-runtime --lib` and verify all GPU cache, material pool, and render sync tests pass GREEN.
+- [x] **Step 4:** Git checkpoint via `git-workflow` for Task 2 files; record commit hash and subject.
 
 ---
 
