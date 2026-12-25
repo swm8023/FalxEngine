@@ -635,9 +635,25 @@ export class EditorEngineBridge implements EngineBridge {
     engine.call("editor_inspect_material", uid);
     return JSON.parse(engine.decoder.decode(engine.output())) as MaterialInspectionV2;
   }
-  updateMaterial(uid: string, mat: MaterialTomlV2): void {
+  updateMaterial(
+    uid: string,
+    mat: MaterialTomlV2 | null,
+    options?: { commit?: boolean; cancelPreview?: boolean }
+  ): void {
     const engine = this.reqEngine();
-    engine.input(JSON.stringify(mat));
+    if (options && (options.commit === false || options.cancelPreview)) {
+      engine.input(
+        JSON.stringify({
+          material: mat,
+          commit: options.commit ?? true,
+          cancel_preview: Boolean(options.cancelPreview),
+        })
+      );
+    } else if (mat) {
+      engine.input(JSON.stringify(mat));
+    } else {
+      return;
+    }
     engine.call("editor_update_material", uid);
     this.client?.drainPendingDeps();
   }
@@ -717,16 +733,46 @@ export class EditorEngineBridge implements EngineBridge {
     this.client?.drainPendingDeps();
   }
 
-  editComponentField(id: number, key: string, path: string[], value: unknown, binding?: number): void {
+  editComponentField(
+    id: number,
+    key: string,
+    path: string[],
+    value: unknown,
+    binding?: number,
+    options?: { commit?: boolean; cancelPreview?: boolean }
+  ): void {
     const engine = this.reqEngine();
-    engine.input(JSON.stringify({id,key,path,value,binding}));
+    engine.input(
+      JSON.stringify({
+        id,
+        key,
+        path,
+        value,
+        binding,
+        ...(options?.commit === false ? { commit: false } : {}),
+        ...(options?.cancelPreview ? { cancel_preview: true } : {}),
+      })
+    );
     engine.call("editor_component_command");
     this.client?.drainPendingDeps();
   }
 
-  changeComponent(id: number, key: string, value: Record<string, unknown> | null): void {
+  changeComponent(
+    id: number,
+    key: string,
+    value: Record<string, unknown> | null,
+    options?: { commit?: boolean; cancelPreview?: boolean }
+  ): void {
     const engine = this.reqEngine();
-    engine.input(JSON.stringify({ id, key, value }));
+    engine.input(
+      JSON.stringify({
+        id,
+        key,
+        value,
+        ...(options?.commit === false ? { commit: false } : {}),
+        ...(options?.cancelPreview ? { cancel_preview: true } : {}),
+      })
+    );
     engine.call("editor_component_command");
     this.client?.drainPendingDeps();
   }

@@ -65,11 +65,11 @@
 
 **Acceptance:** Dragging component fields or Material 2.0 parameters with `commit: false` updates live state without pushing undo entries, committing with `commit: true` pushes exactly one Undo entry reverting the whole drag, and `cancel_preview: true` restores exact pre-drag state with zero undo/dirty side effects; `state_json()` transmits `ComponentMeta` and `PropertyUiMeta`; `editorStore` exposes `revealAssetInBrowser(uid)`.
 
-- [ ] **Step 1:** Write failing unit tests in `engine/editor/service/editor_service.rs` testing component drag preview + single-step Undo commit, `cancel_preview` exact rollback, and Material 2.0 drag preview + single-step Undo commit/rollback. Run `cargo test -p falx-editor` and confirm RED.
-- [ ] **Step 2:** Implement `pending_scene_preview` / `pending_material_preview` coalescing in `engine/editor/service/editor_service.rs` with auto-flush on unrelated transactions/undo/redo, and wire optional `commit` / `cancel_preview` into `editor_component_command` and `editor_update_material` (`#[serde(untagged)]` backward-compatible payload) in `engine/editor/web/editor_web.rs`.
-- [ ] **Step 3:** Update TypeScript metadata types (`ComponentMeta`, `FieldHint`, `PropertyUiMeta`, `BehaviorProperty`), `EngineBridge` optional `{ commit?: boolean; cancelPreview?: boolean }` parameters across `wasmBridge.ts` and `mockBridge.ts`, and add `revealAssetUid` / `revealAssetInBrowser` action in `editorStore.ts`.
-- [ ] **Step 4:** Run `cargo test -p falx-editor` and `npm run editor:typecheck` and confirm all tests and typechecks pass (GREEN).
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 3; record commit hash and subject.
+- [x] **Step 1:** Write failing unit tests in `engine/editor/service/editor_service.rs` testing component drag preview + single-step Undo commit, `cancel_preview` exact rollback, and Material 2.0 drag preview + single-step Undo commit/rollback. Run `cargo test -p falx-editor` and confirm RED.
+- [x] **Step 2:** Implement `pending_scene_preview` / `pending_material_preview` coalescing in `engine/editor/service/editor_service.rs` with auto-flush on unrelated transactions/undo/redo, and wire optional `commit` / `cancel_preview` into `editor_component_command` and `editor_update_material` (`#[serde(untagged)]` backward-compatible payload) in `engine/editor/web/editor_web.rs`.
+- [x] **Step 3:** Update TypeScript metadata types (`ComponentMeta`, `FieldHint`, `PropertyUiMeta`, `BehaviorProperty`), `EngineBridge` optional `{ commit?: boolean; cancelPreview?: boolean }` parameters across `wasmBridge.ts` and `mockBridge.ts`, and add `revealAssetUid` / `revealAssetInBrowser` action in `editorStore.ts`.
+- [x] **Step 4:** Run `cargo test -p falx-editor` and `npm run editor:typecheck` and confirm all tests and typechecks pass (GREEN).
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 3; record commit hash and subject.
 
 ---
 

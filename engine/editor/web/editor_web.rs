@@ -906,6 +906,10 @@ pub fn editor_switch_scene(scene_uid: String) -> i32 {
     }
 }
 
+fn default_commit_true() -> bool {
+    true
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_component_command() -> i32 {
     #[derive(Deserialize)]
@@ -916,12 +920,32 @@ pub fn editor_component_command() -> i32 {
         binding: Option<u32>,
         #[serde(default)]
         path: Vec<String>,
+        #[serde(default = "default_commit_true")]
+        commit: bool,
+        #[serde(default)]
+        cancel_preview: bool,
     }
     match serde_json::from_slice::<Command>(&runtime::input()) {
-        Ok(cmd) if !cmd.path.is_empty() => {
-            execute(|e| e.edit_component_field(cmd.id, &cmd.key, cmd.binding, &cmd.path, cmd.value))
-        }
-        Ok(cmd) => execute(|e| e.change_component(cmd.id, &cmd.key, cmd.value)),
+        Ok(cmd) if !cmd.path.is_empty() => execute(|e| {
+            e.edit_component_field_with_mode(
+                cmd.id,
+                &cmd.key,
+                cmd.binding,
+                &cmd.path,
+                cmd.value,
+                cmd.commit,
+                cmd.cancel_preview,
+            )
+        }),
+        Ok(cmd) => execute(|e| {
+            e.change_component_with_mode(
+                cmd.id,
+                &cmd.key,
+                cmd.value,
+                cmd.commit,
+                cmd.cancel_preview,
+            )
+        }),
         Err(err) => runtime::result(Err(Error(format!("invalid component command: {err}")))),
     }
 }
@@ -1201,14 +1225,37 @@ pub fn editor_get_material(uid_str: String) -> i32 {
 /// World/RenderScene!), queueing any un-resident external textures for streaming.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_update_material(uid_str: String) -> i32 {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum MaterialUpdatePayload {
+        Wrapped {
+            material: Option<MaterialTomlV2>,
+            #[serde(default = "default_commit_true")]
+            commit: bool,
+            #[serde(default)]
+            cancel_preview: bool,
+        },
+        Plain(MaterialTomlV2),
+    }
+
     let bytes = runtime::input();
     let res = (|| -> Result<()> {
         let uid = AssetUid::parse(&uid_str)?;
-        let updated: MaterialTomlV2 = serde_json::from_slice(&bytes)
-            .map_err(|e| Error(format!("invalid material JSON: {e}")))?;
+        let (updated, commit, cancel_preview) =
+            match serde_json::from_slice::<MaterialUpdatePayload>(&bytes)
+                .map_err(|e| Error(format!("invalid material JSON: {e}")))?
+            {
+                MaterialUpdatePayload::Wrapped {
+                    material,
+                    commit,
+                    cancel_preview,
+                } => (material, commit, cancel_preview),
+                MaterialUpdatePayload::Plain(mat) => (Some(mat), true, false),
+            };
         let (cooked, cascade) = EDITOR.with(|e| {
             let mut ed = e.borrow_mut();
-            let (c, desc) = ed.update_material_cascade(uid, updated)?;
+            let (c, desc) =
+                ed.update_material_cascade_with_mode(uid, updated, commit, cancel_preview)?;
             record_loaded_asset(&ed.project, uid);
             for (duid, _) in &desc {
                 record_loaded_asset(&ed.project, *duid);
