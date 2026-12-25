@@ -628,11 +628,22 @@ impl FrameRendererLists {
                 else {
                     continue;
                 };
-                let Some(_pipe) =
+                let Some(pipe) =
                     pipeline_cache.prepare_draw(device, shaders, pkey, &empty_layout)?
                 else {
                     continue;
                 };
+
+                if pipe.has_material_group
+                    && let Some(shader_entry) = shaders.library.shaders.get(pipe.shader_idx as usize)
+                    && !shader_entry.layout.params.is_empty()
+                {
+                    let _ = cache.sync_material_v2(
+                        &view.assets,
+                        r.material_uid,
+                        &shader_entry.layout,
+                    )?;
+                }
 
                 if first_g0_pipe.is_none() {
                     first_g0_pipe = Some(pkey);
@@ -671,8 +682,9 @@ impl FrameRendererLists {
             draw_pkeys.insert(list_id, list_pkeys);
         }
 
-        // Pass 2: Flush dirty ObjectStorage buffers and resolve reflection-driven @group(1)
-        // Material & @group(2) Object BindGroups.
+        // Pass 2: Flush dirty ObjectStorage buffers and the single global MaterialHeap once per
+        // frame, then resolve reflection-driven @group(1) Material & @group(2) Object BindGroups.
+        let _ = cache.flush_material_heap(device)?;
         let mut view_storage_bufs: HashMap<u64, gfx::Buffer> =
             HashMap::with_capacity(touched_storage_views.len());
         for &view_key in &touched_storage_views {
@@ -728,7 +740,7 @@ impl FrameRendererLists {
                 };
                 let receiver_idx = if primary_fwd { r.planar_index } else { None };
 
-                // 100% reflection-driven @group(1) Material BindGroup + MaterialLayoutPool slot.
+                // 100% reflection-driven @group(1) Material BindGroup + global MaterialHeap qword offset.
                 let (mat_group, material_slot) = if !pipe.has_material_group {
                     let mg = pipe
                         .layout(1)

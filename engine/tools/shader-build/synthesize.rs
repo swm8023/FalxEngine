@@ -42,6 +42,11 @@ pub fn synthesize_surface_passes(
     };
 
     // Common vertex transform expression invoking user's optional `eval_vertex(vin, mat)`.
+    let vertex_mat_load = if has_wpo {
+        format!("    let mat = {user_module_path}::falx_load_material(draw_ids.y);\n")
+    } else {
+        String::new()
+    };
     let vertex_hook_call = if has_wpo {
         format!(
             "    let vout = {user_module_path}::eval_vertex(vin, mat);\n\
@@ -116,8 +121,7 @@ fn falx_forward_vs(
     @location(7) draw_ids: vec2<u32>,
 ) -> FalxForwardVarying {{
     let obj = objects[draw_ids.x];
-    let mat = {user_module_path}::materials[draw_ids.y];
-    let base_world = transform_world_position(obj, position).xyz;
+{vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
@@ -133,7 +137,7 @@ fn falx_forward_fs(v: FalxForwardVarying, @builtin(front_facing) front_facing: b
         }}
     }}
     let obj = objects[v.draw_ids.x];
-    let mat = {user_module_path}::materials[v.draw_ids.y];
+    let mat = {user_module_path}::falx_load_material(v.draw_ids.y);
     let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, view.eye.xyz, v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
     let surface = {user_module_path}::eval_surface(fin, mat);
     if (USE_ALPHA_MASK) {{
@@ -191,8 +195,7 @@ fn falx_gbuffer_vs(
     @location(7) draw_ids: vec2<u32>,
 ) -> FalxGBufferVarying {{
     let obj = objects[draw_ids.x];
-    let mat = {user_module_path}::materials[draw_ids.y];
-    let base_world = transform_world_position(obj, position).xyz;
+{vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
@@ -203,7 +206,7 @@ fn falx_gbuffer_vs(
 @fragment
 fn falx_gbuffer_fs(v: FalxGBufferVarying, @builtin(front_facing) front_facing: bool) -> GBufferOutputs {{
     let obj = objects[v.draw_ids.x];
-    let mat = {user_module_path}::materials[v.draw_ids.y];
+    let mat = {user_module_path}::falx_load_material(v.draw_ids.y);
     let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, view.eye.xyz, v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
     let surface = {user_module_path}::eval_surface(fin, mat);
     if (USE_ALPHA_MASK) {{
@@ -261,8 +264,7 @@ fn falx_shadow_vs(
     @location(7) draw_ids: vec2<u32>,
 ) -> FalxShadowVarying {{
     let obj = objects[draw_ids.x];
-    let mat = {user_module_path}::materials[draw_ids.y];
-    let base_world = transform_world_position(obj, position).xyz;
+{vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
@@ -274,7 +276,7 @@ fn falx_shadow_vs(
 fn falx_shadow_fs(v: FalxShadowVarying, @builtin(front_facing) front_facing: bool) {{
     if (USE_ALPHA_MASK) {{
         let obj = objects[v.draw_ids.x];
-        let mat = {user_module_path}::materials[v.draw_ids.y];
+        let mat = {user_module_path}::falx_load_material(v.draw_ids.y);
         let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, vec3<f32>(0.0), v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
         {cutout_eval}
         if (alpha_val < 0.5) {{
@@ -328,8 +330,7 @@ fn falx_pre_depth_vs(
     @location(7) draw_ids: vec2<u32>,
 ) -> FalxDepthVarying {{
     let obj = objects[draw_ids.x];
-    let mat = {user_module_path}::materials[draw_ids.y];
-    let base_world = transform_world_position(obj, position).xyz;
+{vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
@@ -341,7 +342,7 @@ fn falx_pre_depth_vs(
 fn falx_pre_depth_fs(v: FalxDepthVarying, @builtin(front_facing) front_facing: bool) {{
     if (USE_ALPHA_MASK) {{
         let obj = objects[v.draw_ids.x];
-        let mat = {user_module_path}::materials[v.draw_ids.y];
+        let mat = {user_module_path}::falx_load_material(v.draw_ids.y);
         let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, vec3<f32>(0.0), v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
         {cutout_eval}
         if (alpha_val < 0.5) {{
@@ -397,8 +398,7 @@ fn falx_velocity_vs(
     @location(7) draw_ids: vec2<u32>,
 ) -> FalxVelocityVarying {{
     let obj = objects[draw_ids.x];
-    let mat = {user_module_path}::materials[draw_ids.y];
-    let base_world = transform_world_position(obj, position).xyz;
+{vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
@@ -411,7 +411,7 @@ fn falx_velocity_vs(
 fn falx_velocity_fs(v: FalxVelocityVarying, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {{
     let obj = objects[v.draw_ids.x];
     if (USE_ALPHA_MASK) {{
-        let mat = {user_module_path}::materials[v.draw_ids.y];
+        let mat = {user_module_path}::falx_load_material(v.draw_ids.y);
         let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, vec3<f32>(0.0), v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
         {cutout_eval}
         if (alpha_val < 0.5) {{
@@ -476,8 +476,7 @@ fn falx_planar_vs(
     @location(7) draw_ids: vec2<u32>,
 ) -> FalxPlanarVarying {{
     let obj = objects[draw_ids.x];
-    let mat = {user_module_path}::materials[draw_ids.y];
-    let base_world = transform_world_position(obj, position).xyz;
+{vertex_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
@@ -492,7 +491,7 @@ fn falx_planar_fs(v: FalxPlanarVarying, @builtin(front_facing) front_facing: boo
     }}
     if (USE_ALPHA_MASK) {{
         let obj = objects[v.draw_ids.x];
-        let mat = {user_module_path}::materials[v.draw_ids.y];
+        let mat = {user_module_path}::falx_load_material(v.draw_ids.y);
         let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, vec3<f32>(0.0), v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
         {cutout_eval}
         if (alpha_val < 0.5) {{
@@ -526,6 +525,11 @@ fn falx_planar_fs(v: FalxPlanarVarying, @builtin(front_facing) front_facing: boo
         } else {
             vertex_hook_call.clone()
         };
+        let extra_vs_mat_load = if extra.vertex_fn.is_some() || has_wpo {
+            format!("    let mat = {user_module_path}::falx_load_material(draw_ids.y);\n")
+        } else {
+            String::new()
+        };
         let extra_wesl = format!(
             r#"import falx::scene_common::{{View, Object, UserGlobals, user_globals, transform_world_position, transform_world_normal, transform_world_tangent}};
 import falx::surface::{{VertexIn, FragmentIn, make_vertex_in, make_fragment_in}};
@@ -558,8 +562,7 @@ fn falx_extra_vs(
     @location(7) draw_ids: vec2<u32>,
 ) -> FalxExtraVarying {{
     let obj = objects[draw_ids.x];
-    let mat = {user_module_path}::materials[draw_ids.y];
-    let base_world = transform_world_position(obj, position).xyz;
+{extra_vs_mat_load}    let base_world = transform_world_position(obj, position).xyz;
     let world_n = normalize(transform_world_normal(obj, normal));
     let world_t = transform_world_tangent(obj, tangent);
     let vin = make_vertex_in(position, base_world, world_n, world_t, uv0, uv1, color, extra, draw_ids.x, draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
@@ -570,7 +573,7 @@ fn falx_extra_vs(
 @fragment
 fn falx_extra_fs(v: FalxExtraVarying, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {{
     let obj = objects[v.draw_ids.x];
-    let mat = {user_module_path}::materials[v.draw_ids.y];
+    let mat = {user_module_path}::falx_load_material(v.draw_ids.y);
     let fin = make_fragment_in(v.world_pos, v.world_normal, v.world_tangent, v.uv0, v.uv1, v.color, v.clip_pos, front_facing, view.eye.xyz, v.draw_ids.x, v.draw_ids.y, obj.custom_data, user_globals.time.x, user_globals.time.y);
     return {user_module_path}::{frag_fn}(fin, mat);
 }}
