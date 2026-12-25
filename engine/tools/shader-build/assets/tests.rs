@@ -234,7 +234,7 @@ compute = "main"
 }
 
 #[test]
-fn standard_lit_v2_guarantees_early_z_and_304b_object_abi() {
+fn standard_lit_v2_guarantees_early_z_and_192b_object_abi() {
     let req = ShaderCompileRequestV2 {
         manifest_path: "engine/surface/lit.shader.toml".into(),
         variant_sets: vec![
@@ -257,7 +257,7 @@ fn standard_lit_v2_guarantees_early_z_and_304b_object_abi() {
     let vk = compile_single_shader_v2(workspace_root(), &ProjectSources::new(), &req, ShaderTarget::Vulkan)
         .unwrap();
 
-    // Verify 304-byte unified Object struct (`custom_data: array<vec4<f32>, 2>`)
+    // Verify 192-byte unified Object struct (3 x 64 B cache lines)
     let fwd_opaque = vk
         .entry
         .variants
@@ -271,7 +271,7 @@ fn standard_lit_v2_guarantees_early_z_and_304b_object_abi() {
     let objects = fwd_opaque.bindings.iter().find(|b| b.name == "objects").unwrap();
     assert_eq!(objects.group, 2);
     assert_eq!(objects.binding, 0);
-    assert_eq!(objects.minimum_size, Some(304));
+    assert_eq!(objects.minimum_size, Some(192));
 
     // Verify Early-Z guarantee in SPIR-V: opaque has zero discard, mask & planar clip have discard.
     let StageBlobPayload::Spirv(opaque_words) = &vk.blobs[fwd_opaque.stages[1].blob_index as usize].payload else {

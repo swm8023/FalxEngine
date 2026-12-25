@@ -542,12 +542,14 @@ fn validate_forward_buffer_fields(
                             "vec4<f32>"
                         )
                         | ("planar_plane" | "planar_transform", "vec4<f32>")
-                ) || matches!(field.name.as_str(), "lights" | "areas")
+                ) || matches!(field.name.as_str(), "lights" | "areas" | "planar_receivers")
             }
             "object" | "objects" => {
                 matches!(
                     (field.name.as_str(), field.ty.as_str()),
                     ("model" | "normal_to_world" | "previous_model", "mat4x4<f32>")
+                        | ("model_rows" | "normal_meta" | "prev_model_rows", "array<vec4<f32>, 3>")
+                        | ("custom_data", "array<vec4<f32>, 2>")
                         | (
                             "lightmap_uv"
                                 | "lighting"

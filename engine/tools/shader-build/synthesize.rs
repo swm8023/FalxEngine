@@ -63,10 +63,10 @@ pub fn synthesize_surface_passes(
              prev_vin.time = user_globals.time.y;\n\
              prev_vin.prev_time = user_globals.time.y;\n\
              let prev_vout = {user_module_path}::eval_vertex(prev_vin, mat);\n\
-             let prev_world_pos = (obj.previous_model * vec4<f32>(position, 1.0)).xyz + prev_vout.world_offset;\n"
+             let prev_world_pos = transform_prev_world_position(obj, position).xyz + prev_vout.world_offset;\n"
         )
     } else {
-        "    let prev_world_pos = (obj.previous_model * vec4<f32>(position, 1.0)).xyz;\n".to_owned()
+        "    let prev_world_pos = transform_prev_world_position(obj, position).xyz;\n".to_owned()
     };
 
     let cutout_eval = if has_alpha_clip {
@@ -363,7 +363,7 @@ fn falx_pre_depth_fs(v: FalxDepthVarying, @builtin(front_facing) front_facing: b
 
         // 5. VELOCITY PASS (curr + prev WPO motion vectors for TAA)
         let velocity_wesl = format!(
-            r#"import falx::scene_common::{{GeometryView, Object, UserGlobals, user_globals, transform_world_position, transform_world_normal, transform_world_tangent}};
+            r#"import falx::scene_common::{{GeometryView, Object, UserGlobals, user_globals, transform_world_position, transform_prev_world_position, transform_world_normal, transform_world_tangent, object_has_prev_transform}};
 import falx::surface::{{VertexIn, FragmentIn, make_vertex_in, make_fragment_in}};
 import {user_module_path};
 
@@ -418,7 +418,7 @@ fn falx_velocity_fs(v: FalxVelocityVarying, @builtin(front_facing) front_facing:
             discard;
         }}
     }}
-    if (obj.flags.x < 0.5 || v.old_clip.w <= 0.00001) {{
+    if (!object_has_prev_transform(obj) || v.old_clip.w <= 0.00001) {{
         return vec4<f32>(0.0);
     }}
     let s = vec2<f32>(0.5, -0.5);

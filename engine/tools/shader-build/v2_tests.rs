@@ -44,10 +44,10 @@ public struct UserGlobals {
     custom: array<vec4<f32>, 8>,
 };
 public struct Object {
-    model: mat4x4<f32>,
-    normal_to_world: mat4x4<f32>,
-    previous_model: mat4x4<f32>,
-    flags: vec4<f32>,
+    model_rows: array<vec4<f32>, 3>,
+    normal_meta: array<vec4<f32>, 3>,
+    prev_model_rows: array<vec4<f32>, 3>,
+    lightmap_uv: vec4<f32>,
     custom_data: array<vec4<f32>, 2>,
 };
 @group(0) @binding(12) public var<uniform> user_globals: UserGlobals;
@@ -57,13 +57,22 @@ public struct Object {
 @group(0) @binding(16) public var sampler_aniso_repeat: sampler;
 
 public fn transform_world_position(obj: Object, p: vec3<f32>) -> vec4<f32> {
-    return obj.model * vec4<f32>(p, 1.0);
+    let q = vec4<f32>(p, 1.0);
+    return vec4<f32>(dot(obj.model_rows[0], q), dot(obj.model_rows[1], q), dot(obj.model_rows[2], q), 1.0);
+}
+public fn transform_prev_world_position(obj: Object, p: vec3<f32>) -> vec4<f32> {
+    let q = vec4<f32>(p, 1.0);
+    return vec4<f32>(dot(obj.prev_model_rows[0], q), dot(obj.prev_model_rows[1], q), dot(obj.prev_model_rows[2], q), 1.0);
 }
 public fn transform_world_normal(obj: Object, n: vec3<f32>) -> vec3<f32> {
-    return (obj.normal_to_world * vec4<f32>(n, 0.0)).xyz;
+    return obj.normal_meta[0].xyz * n.x + obj.normal_meta[1].xyz * n.y + obj.normal_meta[2].xyz * n.z;
 }
 public fn transform_world_tangent(obj: Object, t: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>((obj.model * vec4<f32>(t.xyz, 0.0)).xyz, t.w);
+    let wt = vec3<f32>(dot(obj.model_rows[0].xyz, t.xyz), dot(obj.model_rows[1].xyz, t.xyz), dot(obj.model_rows[2].xyz, t.xyz));
+    return vec4<f32>(wt, t.w);
+}
+public fn object_has_prev_transform(obj: Object) -> bool {
+    return (bitcast<u32>(obj.normal_meta[1].w) & 1u) != 0u;
 }
 public fn outside_planar_clip(plane: vec4<f32>, world: vec3<f32>) -> bool {
     return dot(plane, vec4<f32>(world, 1.0)) < 0.0004;

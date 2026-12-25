@@ -70,10 +70,10 @@
 
 **Acceptance:** `OBJECT_UNIFORM_BYTES == 192` compile-time assertion holds; `Object` packs 3×4 `model_rows` (48 B) + 3×3 `normal_meta` with `baked_scale`/`flags_bits: u32`/`excluded_lights: u32` in `.w` (48 B) + 3×4 `prev_model_rows` (48 B) + `lightmap_uv` (16 B) + `custom_data` (32 B); planar receivers live in `View.planar_receivers: array<PlanarReceiver, 8>` (`VIEW_UNIFORM_BYTES = 3136`) indexed by 8-bit `planar_idx` inside `flags_bits`.
 
-- [ ] **Step 1:** Update `scene_common.wesl` (`View.planar_receivers[8]`, 192 B `Object`, affine transform & bitfield accessors), `passes.wesl`, `lighting.wesl`, `velocity.wesl`, and `synthesize.rs`.
-- [ ] **Step 2:** Update `VIEW_UNIFORM_BYTES` (`3136`), `pack_view_uniform`, `view_pass.rs`, `OBJECT_UNIFORM_BYTES` (`192`), `ObjectUniformData::write_bytes`, and `setup.rs` (writing `planar_idx` into `flags_bits` instead of 32 B per-object plane/transform).
-- [ ] **Step 3:** Run `cargo test --workspace` and verify all shader compilation (Web/DX12/Vulkan), `scene_draw` storage tests, and runtime tests pass.
-- [ ] **Step 4:** Git checkpoint via `git-workflow` for Task 4 files; record commit hash + subject.
+- [x] **Step 1:** Update `scene_common.wesl` (`View.planar_receivers[8]`, 192 B `Object`, affine transform & bitfield accessors), `passes.wesl`, `lighting.wesl`, `velocity.wesl`, and `synthesize.rs`.
+- [x] **Step 2:** Update `VIEW_UNIFORM_BYTES` (`3136`), `pack_view_uniform`, `view_pass.rs`, `OBJECT_UNIFORM_BYTES` (`192`), `ObjectUniformData::write_bytes`, and `setup.rs` (writing `planar_idx` into `flags_bits` instead of 32 B per-object plane/transform).
+- [x] **Step 3:** Run `cargo test --workspace` and verify all shader compilation (Web/DX12/Vulkan), `scene_draw` storage tests, and runtime tests pass.
+- [x] **Step 4:** Git checkpoint via `git-workflow` for Task 4 files; record commit hash + subject.
 
 ---
 
