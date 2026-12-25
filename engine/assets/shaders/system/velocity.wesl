@@ -5,7 +5,7 @@
 // vertex buffer (`SkinCache` ping-pong slot) at `@location(8)` for accurate per-vertex TAA velocity.
 // Materials with active WPO, AlphaClip, or PDO run their own auto-synthesized `pre_depth`/`velocity`/`planar` passes.
 
-import super::scene_common::{
+import falx::scene_common::{
     GeometryView, PlanarDepthView, Object, transform_world_position, outside_planar_clip,
 };
 

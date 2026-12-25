@@ -14,9 +14,9 @@ use falx_runtime::fileloader::{
     shader::VariantValue,
     shader_v2::{
         ExtraPassDesc, MaterialLayout, MixVecChannel, ParamDeclInput, ParamType, ReflectedSampler,
-        ReflectedTexture, SamplerRef, ShaderUiSchema, ShadingModelId, StaticSamplerKind,
-        TextureDim, TextureFallback, UiGroupMeta, UiKeywordSchema, UiParamSchema, UiTextureSchema,
-        UiWidgetKind,
+        ReflectedTexture, SamplerRef, ShaderDomain, ShaderUiSchema, ShadingModelId,
+        StaticSamplerKind, TextureDim, TextureFallback, UiGroupMeta, UiKeywordSchema,
+        UiParamSchema, UiTextureSchema, UiWidgetKind,
     },
     uid::AssetUid,
 };
@@ -83,6 +83,9 @@ pub struct ParsedSurfaceShader {
     pub cleaned_wesl: String,
     /// Number of header lines prepended before original `.wesl` lines (for exact line back-mapping).
     pub header_line_offset: u32,
+    pub domain: ShaderDomain,
+    pub hidden: bool,
+    pub category: Option<String>,
     pub shading_model: ShadingModelId,
     pub lock_static_switches: bool,
     pub default_render_state: MaterialRenderState,
@@ -100,6 +103,7 @@ struct DocMeta {
     group_order: Option<i32>,
     order: Option<i32>,
     tooltip: Option<String>,
+    category: Option<String>,
     channel_hints: [Option<String>; 4],
 }
 
@@ -139,6 +143,10 @@ fn extract_adjacent_doc_meta(source: &str, decl_byte_start: usize) -> DocMeta {
             meta.order = rest.parse::<i32>().ok();
         } else if let Some(rest) = strip_key_ci(seg, "tip:") {
             meta.tooltip = Some(rest.to_owned());
+        } else if let Some(rest) = strip_key_ci(seg, "category:") {
+            if !rest.is_empty() {
+                meta.category = Some(rest.to_owned());
+            }
         } else if let Some(rest) = strip_key_ci(seg, "channels:") {
             for part in rest.split(',') {
                 let p = part.trim();
@@ -333,10 +341,17 @@ fn parse_named_call_arg(expr: &Expression) -> Option<(String, Vec<&Expression>)>
     }
 }
 
+struct ShaderHeaderAttrs {
+    domain: Option<ShaderDomain>,
+    hidden: bool,
+    category: Option<String>,
+}
+
 fn parse_render_state_from_args(
     args: &[Spanned<Expression>],
     state: &mut MaterialRenderState,
     shading_model: &mut Option<ShadingModelId>,
+    mut shader_meta: Option<&mut ShaderHeaderAttrs>,
     file: &str,
     source: &str,
     span_start: usize,
@@ -351,6 +366,47 @@ fn parse_render_state_from_args(
             ));
         };
         match key.as_str() {
+            "domain" => {
+                let Some(val_name) = vals.first().and_then(|e| expr_to_ident(e)) else {
+                    return Err(diag(
+                        file,
+                        source,
+                        span_start,
+                        "domain(...) expects surface/system/post_process/ui/skybox/compute",
+                    ));
+                };
+                let parsed = ShaderDomain::parse_name(&val_name).ok_or_else(|| {
+                    diag(
+                        file,
+                        source,
+                        arg.span().start,
+                        format!("unknown shader domain '{val_name}'"),
+                    )
+                })?;
+                if let Some(meta) = shader_meta.as_deref_mut() {
+                    meta.domain = Some(parsed);
+                }
+            }
+            "hidden" => {
+                let b = vals.first().and_then(|e| expr_to_bool(e)).unwrap_or(true);
+                if let Some(meta) = shader_meta.as_deref_mut() {
+                    meta.hidden = b;
+                }
+            }
+            "category" => {
+                let parts: Vec<String> = vals.iter().filter_map(|e| expr_to_ident(e)).collect();
+                if parts.is_empty() {
+                    return Err(diag(
+                        file,
+                        source,
+                        span_start,
+                        "category(...) expects one or more identifiers",
+                    ));
+                }
+                if let Some(meta) = shader_meta.as_deref_mut() {
+                    meta.category = Some(parts.join("/"));
+                }
+            }
             "shading_model" => {
                 let Some(val_name) = vals.first().and_then(|e| expr_to_ident(e)) else {
                     return Err(diag(file, source, span_start, "shading_model(...) expects an identifier"));
@@ -660,6 +716,11 @@ pub fn parse_surface_wesl(
     })?;
 
     let mut shading_model: Option<ShadingModelId> = None;
+    let mut shader_attrs = ShaderHeaderAttrs {
+        domain: None,
+        hidden: false,
+        category: None,
+    };
     let mut lock_static_switches = false;
     let mut default_render_state = MaterialRenderState::default();
     let mut param_decls: Vec<ParamDeclInput> = Vec::new();
@@ -686,11 +747,16 @@ pub fn parse_surface_wesl(
                 for (span_start, ca) in custom_attrs(&st.attributes) {
                     match ca.name.as_str() {
                         "shader" => {
+                            let doc = extract_adjacent_doc_meta(source, span_start);
+                            if shader_attrs.category.is_none() {
+                                shader_attrs.category = doc.category;
+                            }
                             if let Some(args) = &ca.arguments {
                                 parse_render_state_from_args(
                                     args,
                                     &mut default_render_state,
                                     &mut shading_model,
+                                    Some(&mut shader_attrs),
                                     source_path,
                                     source,
                                     span_start,
@@ -1122,11 +1188,16 @@ pub fn parse_surface_wesl(
                 for (a_start, ca) in custom_attrs(&func.attributes) {
                     match ca.name.as_str() {
                         "shader" => {
+                            let doc = extract_adjacent_doc_meta(source, a_start);
+                            if shader_attrs.category.is_none() {
+                                shader_attrs.category = doc.category;
+                            }
                             if let Some(args) = &ca.arguments {
                                 parse_render_state_from_args(
                                     args,
                                     &mut default_render_state,
                                     &mut shading_model,
+                                    Some(&mut shader_attrs),
                                     source_path,
                                     source,
                                     a_start,
@@ -1158,6 +1229,7 @@ pub fn parse_surface_wesl(
                                     args,
                                     &mut pass_state,
                                     &mut ignored_sm,
+                                    None,
                                     source_path,
                                     source,
                                     a_start,
@@ -1347,9 +1419,13 @@ pub fn parse_surface_wesl(
     ui_textures.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
     ui_keywords.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
 
+    let resolved_domain = shader_attrs.domain.unwrap_or(ShaderDomain::Surface);
     let ui_schema = ShaderUiSchema {
         shader_uid,
         display_name: display_name.to_owned(),
+        domain: resolved_domain,
+        hidden: shader_attrs.hidden,
+        category: shader_attrs.category.clone(),
         shading_model: resolved_sm,
         lock_static_switches,
         default_render_state,
@@ -1363,6 +1439,9 @@ pub fn parse_surface_wesl(
         source_path: source_path.to_owned(),
         cleaned_wesl,
         header_line_offset,
+        domain: resolved_domain,
+        hidden: shader_attrs.hidden,
+        category: shader_attrs.category,
         shading_model: resolved_sm,
         lock_static_switches,
         default_render_state,

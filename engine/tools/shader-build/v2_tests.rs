@@ -740,6 +740,33 @@ fn outline_fs(in_f: FragmentIn, mat: MaterialParams) -> vec4<f32> {
 }
 
 #[test]
+fn frontend_parses_shader_domain_hidden_and_category() {
+    use falx_runtime::fileloader::shader_v2::ShaderDomain;
+    let uid = AssetUid::deterministic("test", "/assets/shaders/hidden_helper");
+    let src = r#"
+/// 内部模板 | category: Effects/Helpers
+@shader(shading_model(unlit), domain(post_process), hidden)
+@material_params
+struct MaterialParams {
+    @default(1.0)
+    weight: f32,
+};
+
+fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
+    var s = default_surface(in_f);
+    return s;
+}
+"#;
+    let parsed = parse_surface_wesl(uid, "Helper", "assets/shaders/helper.wesl", src).unwrap();
+    assert_eq!(parsed.domain, ShaderDomain::PostProcess);
+    assert!(parsed.hidden);
+    assert_eq!(parsed.category.as_deref(), Some("Effects/Helpers"));
+    assert_eq!(parsed.ui_schema.domain, ShaderDomain::PostProcess);
+    assert!(parsed.ui_schema.hidden);
+    assert_eq!(parsed.ui_schema.category.as_deref(), Some("Effects/Helpers"));
+}
+
+#[test]
 fn builtin_shaders_compile_v2_surface_and_system_across_backends() {
     let root = crate::workspace_root();
     let empty = ProjectSources::new();
@@ -764,7 +791,7 @@ fn builtin_shaders_compile_v2_surface_and_system_across_backends() {
         ("USE_CLEARCOAT".into(), VariantValue::Bool(true)),
     ]);
     let lit_req = ShaderCompileRequestV2 {
-        manifest_path: "lit.shader.toml".into(),
+        manifest_path: "engine/surface/lit.shader.toml".into(),
         variant_sets: vec![BTreeMap::new(), all_tex_on, sss_on, glass_on],
         platform: None,
         quality: None,
@@ -772,6 +799,15 @@ fn builtin_shaders_compile_v2_surface_and_system_across_backends() {
     let lit_web = compile_single_shader_v2(root, &empty, &lit_req, ShaderTarget::Web)
         .expect("StandardLit WebGPU WGSL build failed");
     assert_eq!(lit_web.entry.name, "StandardLit");
+    assert_eq!(
+        lit_web.entry.uid,
+        falx_runtime::fileloader::uid::builtin_uids::lit_shader()
+    );
+    assert_eq!(
+        lit_web.entry.domain,
+        falx_runtime::fileloader::shader_v2::ShaderDomain::Surface
+    );
+    assert!(!lit_web.entry.hidden);
     assert!(lit_web.entry.inferred_pass_keywords.contains_key("forward"));
     assert!(lit_web.entry.inferred_pass_keywords.contains_key("gbuffer"));
     assert!(lit_web.entry.inferred_pass_keywords.contains_key("shadow"));
@@ -785,9 +821,9 @@ fn builtin_shaders_compile_v2_surface_and_system_across_backends() {
         .expect("StandardLit Vulkan SPIR-V build failed");
     assert!(!lit_vk.blobs.is_empty());
 
-    // 2. Built-in Unlit (`unlit.shader.toml`)
+    // 2. Built-in Unlit (`engine/surface/unlit.shader.toml`)
     let unlit_req = ShaderCompileRequestV2 {
-        manifest_path: "unlit.shader.toml".into(),
+        manifest_path: "engine/surface/unlit.shader.toml".into(),
         variant_sets: vec![
             BTreeMap::new(),
             BTreeMap::from([
@@ -801,6 +837,14 @@ fn builtin_shaders_compile_v2_surface_and_system_across_backends() {
     let unlit_web = compile_single_shader_v2(root, &empty, &unlit_req, ShaderTarget::Web)
         .expect("Unlit WebGPU WGSL build failed");
     assert_eq!(unlit_web.entry.shading_model, ShadingModelId::Unlit);
+    assert_eq!(
+        unlit_web.entry.uid,
+        falx_runtime::fileloader::uid::builtin_uids::unlit_shader()
+    );
+    assert_eq!(
+        unlit_web.entry.domain,
+        falx_runtime::fileloader::shader_v2::ShaderDomain::Surface
+    );
     let _unlit_vk = compile_single_shader_v2(root, &empty, &unlit_req, ShaderTarget::Vulkan)
         .expect("Unlit Vulkan SPIR-V build failed");
 
@@ -887,19 +931,27 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
     assert!(!custom_shadow_wave.capabilities.can_fallback_default_shadow_depth);
 
     // 4. Engine system shaders (`deferred-lighting`, `shadow`, `velocity` incl. skinned, `skinning`, `post`, `tone-map`, `light_tiles`)
-    for sys in [
-        "deferred-lighting.shader.toml",
-        "light_tiles.shader.toml",
-        "shadow.shader.toml",
-        "velocity.shader.toml",
-        "skinning.shader.toml",
-        "post.shader.toml",
-        "tone-map.shader.toml",
+    use falx_runtime::fileloader::shader_v2::ShaderDomain;
+    for (sys, expected_domain) in [
+        ("engine/system/deferred-lighting.shader.toml", ShaderDomain::System),
+        ("engine/system/light_tiles.shader.toml", ShaderDomain::Compute),
+        ("engine/system/shadow.shader.toml", ShaderDomain::System),
+        ("engine/system/velocity.shader.toml", ShaderDomain::System),
+        ("engine/system/skinning.shader.toml", ShaderDomain::Compute),
+        ("engine/system/post.shader.toml", ShaderDomain::PostProcess),
+        ("engine/system/tone-map.shader.toml", ShaderDomain::PostProcess),
+        ("engine/system/skybox.shader.toml", ShaderDomain::Skybox),
+        ("engine/system/ui.shader.toml", ShaderDomain::Ui),
     ] {
         let req = ShaderCompileRequestV2::default_only(sys);
         let web_out = compile_single_shader_v2(root, &empty, &req, ShaderTarget::Web)
             .unwrap_or_else(|e| panic!("system shader {sys} Web failed: {e}"));
-        if sys == "light_tiles.shader.toml" {
+        assert_eq!(
+            web_out.entry.domain, expected_domain,
+            "{sys} expected domain {expected_domain:?}"
+        );
+        assert!(web_out.entry.hidden, "system shader {sys} must be hidden from material picker");
+        if sys.ends_with("light_tiles.shader.toml") {
             let names: Vec<&str> = web_out.entry.variants[0]
                 .bindings
                 .iter()
@@ -910,7 +962,7 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
                 "root-module underscore binding 'inverse_vp' must not be corrupted by WESL unmangler: {names:?}"
             );
         }
-        if sys == "deferred-lighting.shader.toml" {
+        if sys.ends_with("deferred-lighting.shader.toml") {
             let names: Vec<&str> = web_out.entry.variants[0]
                 .bindings
                 .iter()
@@ -931,9 +983,9 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
             .expect("StandardLit DX12 DXIL build failed");
         compile_single_shader_v2(root, &empty, &unlit_req, ShaderTarget::Dx12)
             .expect("Unlit DX12 DXIL build failed");
-        compile_single_shader_v2(root, &empty, &ShaderCompileRequestV2::default_only("deferred-lighting.shader.toml"), ShaderTarget::Dx12)
+        compile_single_shader_v2(root, &empty, &ShaderCompileRequestV2::default_only("engine/system/deferred-lighting.shader.toml"), ShaderTarget::Dx12)
             .expect("DeferredLighting DX12 DXIL build failed");
-        compile_single_shader_v2(root, &empty, &ShaderCompileRequestV2::default_only("velocity.shader.toml"), ShaderTarget::Dx12)
+        compile_single_shader_v2(root, &empty, &ShaderCompileRequestV2::default_only("engine/system/velocity.shader.toml"), ShaderTarget::Dx12)
             .expect("Velocity DX12 DXIL build failed");
     }
 }

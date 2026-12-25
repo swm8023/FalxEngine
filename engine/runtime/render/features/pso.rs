@@ -147,18 +147,27 @@ impl ShaderIndex {
             }
 
             idx.uid_to_shader.insert(shader.uid, shader_idx);
-            if shader.uid == builtin_uids::lit_shader() || shader.path == "engine/lit.shader.toml" {
+            if shader.uid == builtin_uids::lit_shader()
+                || shader.path == "engine/surface/lit.shader.toml"
+                || shader.path == "engine/lit.shader.toml"
+            {
                 idx.builtin_lit = Some(shader_idx);
             }
             if shader.uid == builtin_uids::unlit_shader()
+                || shader.path == "engine/surface/unlit.shader.toml"
                 || shader.path == "engine/unlit.shader.toml"
             {
                 idx.builtin_unlit = Some(shader_idx);
             }
-            if shader.path == "engine/shadow.shader.toml" {
+            if shader.uid == builtin_uids::shadow_shader()
+                || shader.path == "engine/system/shadow.shader.toml"
+                || shader.path == "engine/shadow.shader.toml"
+            {
                 idx.builtin_shadow = Some(shader_idx);
             }
-            if shader.path == "engine/velocity.shader.toml" {
+            if shader.path == "engine/system/velocity.shader.toml"
+                || shader.path == "engine/velocity.shader.toml"
+            {
                 idx.builtin_velocity = Some(shader_idx);
             }
             idx.shaders.push(rec);

@@ -1,4 +1,4 @@
-import super::shading::aces_filmic;
+import falx::shading::aces_filmic;
 
 // One pipeline per entry point. Reflection keeps only that pass's resources.
 // size and jitter refer to the full-resolution target, even for smaller passes.

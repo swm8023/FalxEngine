@@ -1,4 +1,4 @@
-import super::shading::aces_filmic;
+import falx::shading::aces_filmic;
 
 override OUTPUT_SRGB: bool = false;
 

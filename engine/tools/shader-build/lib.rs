@@ -37,7 +37,14 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const ENGINE_SHADER_DIR: &str = "engine/assets/shaders";
 
 fn builtin_source_file(stem: &str) -> String {
-    format!("{}.wesl", stem.replace('-', "_"))
+    let base = format!("{}.wesl", stem.replace('-', "_"));
+    match stem {
+        "primitive" | "texture-check" | "compute-check" => format!("internal/{base}"),
+        "lit" | "unlit" => format!("surface/{base}"),
+        "deferred-lighting" | "shadow" | "velocity" | "skinning" | "light_tiles" | "skybox"
+        | "post" | "tone-map" | "ui" => format!("system/{base}"),
+        _ => base,
+    }
 }
 
 fn builtin_source_path(root: &Path, stem: &str) -> PathBuf {

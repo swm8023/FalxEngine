@@ -236,7 +236,7 @@ compute = "main"
 #[test]
 fn standard_lit_v2_guarantees_early_z_and_304b_object_abi() {
     let req = ShaderCompileRequestV2 {
-        manifest_path: "lit.shader.toml".into(),
+        manifest_path: "engine/surface/lit.shader.toml".into(),
         variant_sets: vec![
             BTreeMap::from([
                 ("USE_ALPHA_MASK".into(), VariantValue::Bool(false)),
@@ -321,7 +321,7 @@ fn default_shadow_and_dual_buffer_skinned_velocity_compile_cleanly() {
     let shadow = compile_single_shader_v2(
         workspace_root(),
         &empty,
-        &ShaderCompileRequestV2::default_only("shadow.shader.toml"),
+        &ShaderCompileRequestV2::default_only("engine/system/shadow.shader.toml"),
         ShaderTarget::Vulkan,
     )
     .unwrap();
@@ -332,7 +332,7 @@ fn default_shadow_and_dual_buffer_skinned_velocity_compile_cleanly() {
     let vel = compile_single_shader_v2(
         workspace_root(),
         &empty,
-        &ShaderCompileRequestV2::default_only("velocity.shader.toml"),
+        &ShaderCompileRequestV2::default_only("engine/system/velocity.shader.toml"),
         ShaderTarget::Vulkan,
     )
     .unwrap();
@@ -353,7 +353,7 @@ fn default_shadow_and_dual_buffer_skinned_velocity_compile_cleanly() {
     let deferred_lit = compile_single_shader_v2(
         workspace_root(),
         &empty,
-        &ShaderCompileRequestV2::default_only("deferred-lighting.shader.toml"),
+        &ShaderCompileRequestV2::default_only("engine/system/deferred-lighting.shader.toml"),
         ShaderTarget::Vulkan,
     )
     .unwrap();
@@ -400,7 +400,7 @@ fn skinning_library(target: ShaderTarget) {
     let library = build_assets(
         workspace_root(),
         &Sources::new(),
-        &[ShaderRequest::new("engine/skinning.shader.toml")],
+        &[ShaderRequest::new("engine/system/skinning.shader.toml")],
         target,
     )
     .unwrap();
@@ -429,7 +429,7 @@ fn post_processing_library(target: ShaderTarget) {
     let library = build_assets(
         workspace_root(),
         &Sources::new(),
-        &[ShaderRequest::new("post.shader.toml")],
+        &[ShaderRequest::new("engine/system/post.shader.toml")],
         target,
     )
     .unwrap();
@@ -470,7 +470,7 @@ fn ui_2d_shader_compiles_for_web_and_vulkan() {
         let lib = build_assets(
             workspace_root(),
             &Sources::new(),
-            &[ShaderRequest::new("engine/ui.shader.toml")],
+            &[ShaderRequest::new("engine/system/ui.shader.toml")],
             target,
         )
         .unwrap();
@@ -494,7 +494,7 @@ fn ui_2d_shader_compiles_for_dx12() {
     let lib = build_assets(
         workspace_root(),
         &Sources::new(),
-        &[ShaderRequest::new("engine/ui.shader.toml")],
+        &[ShaderRequest::new("engine/system/ui.shader.toml")],
         ShaderTarget::Dx12,
     )
     .unwrap();

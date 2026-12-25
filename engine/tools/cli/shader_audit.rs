@@ -36,6 +36,7 @@ pub struct ShaderAuditEntryJson {
     pub uid: String,
     pub path: String,
     pub name: String,
+    pub domain: String,
     pub shading_model: String,
     pub material_stride_bytes: u32,
     pub texture_count: usize,
@@ -53,6 +54,7 @@ impl From<ShaderAuditEntry> for ShaderAuditEntryJson {
             uid: s.uid.to_canonical(),
             path: s.path,
             name: s.name,
+            domain: s.domain,
             shading_model: s.shading_model,
             material_stride_bytes: s.material_stride_bytes,
             texture_count: s.texture_count,
@@ -144,10 +146,11 @@ pub fn format_audit_report(audit: &ProjectShaderAudit, as_json: bool) -> Result<
     ));
     for sh in &audit.shaders {
         out.push_str(&format!(
-            "Shader: {} ({}) [uid={}]\n  ShadingModel={} | MaterialStride={} B | Textures={} | Samplers={} | Variants={} | Blobs={}/{} ({:.1}% dedup)\n",
+            "Shader: {} ({}) [uid={}]\n  Domain={} | ShadingModel={} | MaterialStride={} B | Textures={} | Samplers={} | Variants={} | Blobs={}/{} ({:.1}% dedup)\n",
             sh.name,
             sh.path,
             sh.uid,
+            sh.domain,
             sh.shading_model,
             sh.material_stride_bytes,
             sh.texture_count,

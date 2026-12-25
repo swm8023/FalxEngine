@@ -19,10 +19,10 @@
 
 **Acceptance:** Zero `.wesl` or `.shader.toml` files remain directly under `engine/assets/shaders/`; `include/` mounts at `falx::*` root so all existing `import falx::*` statements compile unchanged; `ShaderDomain` (`Surface`/`System`/`PostProcess`/`Ui`/`Skybox`/`Compute`), `hidden`, and `category` are inferred/parsed into `FLXSHD02` v3 (`SHADER_LIB_V2_VERSION = 3`).
 
-- [ ] **Step 1:** Add `ShaderDomain`, `hidden`, `category`, and `SHADER_LIB_V2_VERSION = 3` to `engine/runtime/fileloader/shader_v2.rs` plus unit test coverage in `shader_v2.rs` and `v2_tests.rs` verifying domain inference and v2 rejection.
-- [ ] **Step 2:** Reorganize `engine/assets/shaders/` into `include/`, `surface/`, `system/`, and `internal/`, updating `falx-shader-build` (`mount_dir_wesl` mounting `include/` at `falx::*` root, manifest lookup paths, `@shader(domain(...), hidden, category("..."))` parser) and internal manifest constants in `project_assets.rs`, `pso.rs`, and build scripts.
-- [ ] **Step 3:** Run `cargo test -p falx-runtime -p falx-shader-build -p falx-cli` and `falx-cli shader-audit --project examples/shader-material-v2-demo`; verify all tests pass and zero flat shader files remain under `engine/assets/shaders/`.
-- [ ] **Step 4:** Git checkpoint via `git-workflow` for Task 1 files; record commit hash + subject.
+- [x] **Step 1:** Add `ShaderDomain`, `hidden`, `category`, and `SHADER_LIB_V2_VERSION = 3` to `engine/runtime/fileloader/shader_v2.rs` plus unit test coverage in `shader_v2.rs` and `v2_tests.rs` verifying domain inference and v2 rejection.
+- [x] **Step 2:** Reorganize `engine/assets/shaders/` into `include/`, `surface/`, `system/`, and `internal/`, updating `falx-shader-build` (`mount_dir_wesl` mounting `include/` at `falx::*` root, manifest lookup paths, `@shader(domain(...), hidden, category("..."))` parser) and internal manifest constants in `project_assets.rs`, `pso.rs`, and build scripts.
+- [x] **Step 3:** Run `cargo test -p falx-runtime -p falx-shader-build -p falx-cli` and `falx-cli shader-audit --project examples/shader-material-v2-demo`; verify all tests pass and zero flat shader files remain under `engine/assets/shaders/`.
+- [x] **Step 4:** Git checkpoint via `git-workflow` for Task 1 files; record commit hash + subject.
 
 ---
 

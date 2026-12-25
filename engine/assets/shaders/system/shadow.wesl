@@ -3,7 +3,7 @@
 // ONLY used for draws whose compiled variant proves `!has_wpo && !has_alpha_clip && !has_pdo && !is_transparent`.
 // Any material with active WPO, AlphaClip, or PDO automatically runs its own synthesized `shadow` pass!
 
-import super::scene_common::{ShadowView, Object, transform_world_position};
+import falx::scene_common::{ShadowView, Object, transform_world_position};
 
 @group(0) @binding(0) var<uniform> shadow: ShadowView;
 @group(2) @binding(0) var<storage, read> objects: array<Object>;

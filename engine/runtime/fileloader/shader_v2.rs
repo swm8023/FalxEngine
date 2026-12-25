@@ -18,9 +18,71 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 pub const SHADER_LIB_V2_MAGIC: &[u8; 8] = b"FLXSHD02";
-pub const SHADER_LIB_V2_VERSION: u32 = 2;
+pub const SHADER_LIB_V2_VERSION: u32 = 3;
 pub const MAX_SHADER_NAME: usize = 512;
 pub const MAX_TEXT_FIELD: usize = 4096;
+
+/// Reflection-driven shader usage domain separating 3D material-assignable Surface shaders
+/// from internal pipeline / post-process / UI / skybox / compute shaders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum ShaderDomain {
+    #[default]
+    Surface = 0,
+    System = 1,
+    PostProcess = 2,
+    Ui = 3,
+    Skybox = 4,
+    Compute = 5,
+}
+
+impl ShaderDomain {
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "surface" | "material" => Some(Self::Surface),
+            "system" | "internal" => Some(Self::System),
+            "post_process" | "postprocess" | "post" => Some(Self::PostProcess),
+            "ui" | "ui_2d" => Some(Self::Ui),
+            "skybox" | "sky" => Some(Self::Skybox),
+            "compute" => Some(Self::Compute),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Surface => "surface",
+            Self::System => "system",
+            Self::PostProcess => "post_process",
+            Self::Ui => "ui",
+            Self::Skybox => "skybox",
+            Self::Compute => "compute",
+        }
+    }
+
+    pub const fn is_surface(self) -> bool {
+        matches!(self, Self::Surface)
+    }
+
+    /// Infers `ShaderDomain` for explicit `[passes.*]` system manifests from their pass roles.
+    pub fn infer_from_roles(roles: &[&str]) -> Self {
+        if roles.iter().any(|r| r.starts_with("post_") || *r == "tone_map" || *r == "opaque_snapshot") {
+            Self::PostProcess
+        } else if roles.iter().any(|r| *r == "ui_2d") {
+            Self::Ui
+        } else if roles.iter().any(|r| *r == "skybox") {
+            Self::Skybox
+        } else if roles
+            .iter()
+            .any(|r| matches!(*r, "skinning" | "build_light_tiles" | "compute" | "compute_check"))
+        {
+            Self::Compute
+        } else {
+            Self::System
+        }
+    }
+}
 
 /// Shading Model ID matching `falx::gbuffer` 4-bit GBuffer encoding + Forward-only `CustomForward`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -586,6 +648,12 @@ pub struct UiGroupMeta {
 pub struct ShaderUiSchema {
     pub shader_uid: AssetUid,
     pub display_name: String,
+    #[serde(default)]
+    pub domain: ShaderDomain,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub category: Option<String>,
     pub shading_model: ShadingModelId,
     pub lock_static_switches: bool,
     pub default_render_state: MaterialRenderState,
@@ -678,6 +746,12 @@ pub struct ShaderEntry {
     pub uid: AssetUid,
     pub path: String,
     pub name: String,
+    #[serde(default)]
+    pub domain: ShaderDomain,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub category: Option<String>,
     pub shading_model: ShadingModelId,
     pub lock_static_switches: bool,
     pub default_render_state: MaterialRenderState,
@@ -1124,6 +1198,9 @@ mod tests {
             uid,
             path: "assets/shaders/skin.shader.toml".into(),
             name: "Skin".into(),
+            domain: ShaderDomain::Surface,
+            hidden: false,
+            category: Some("Character/Skin".into()),
             shading_model: ShadingModelId::Subsurface,
             lock_static_switches: true,
             default_render_state: MaterialRenderState::default(),
@@ -1152,6 +1229,9 @@ mod tests {
         lib.ui_schemas = Some(vec![ShaderUiSchema {
             shader_uid: uid,
             display_name: "皮肤材质".into(),
+            domain: ShaderDomain::Surface,
+            hidden: false,
+            category: Some("Character/Skin".into()),
             shading_model: ShadingModelId::Subsurface,
             ..Default::default()
         }]);
@@ -1159,7 +1239,17 @@ mod tests {
         let bytes = lib.encode().unwrap();
         let decoded = ShaderLibraryV2::decode(&bytes).unwrap();
         assert_eq!(decoded, lib);
+        assert_eq!(decoded.shaders[0].domain, ShaderDomain::Surface);
+        assert_eq!(decoded.shaders[0].category.as_deref(), Some("Character/Skin"));
         assert_eq!(decoded.ui_schema_by_uid(uid).unwrap().display_name, "皮肤材质");
+
+        // Verify legacy FLXSHD02 v2 version header is explicitly rejected.
+        let mut bad_v2 = bytes.clone();
+        bad_v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let len = bad_v2.len();
+        let new_hash = blake3_256(&bad_v2[..len - 32]);
+        bad_v2[len - 32..].copy_from_slice(&new_hash);
+        assert!(ShaderLibraryV2::decode(&bad_v2).is_err());
 
         let mut release_lib = decoded;
         release_lib.strip_ui_schemas();
