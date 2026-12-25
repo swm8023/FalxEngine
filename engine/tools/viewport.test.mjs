@@ -1,4 +1,4 @@
-// Run after cargo run -- build. These interact with the real canvas and read the Wasm document.
+// Run after cargo run --release -- build. These interact with the real canvas and read the Wasm document.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";

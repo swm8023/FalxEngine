@@ -11,27 +11,31 @@ rustup target add wasm32-unknown-unknown
 npm ci
 ```
 
-日常开发在仓库根目录运行一个命令。
+日常开发在仓库根目录运行一个命令（全仓统一使用 `--release` 并复用根目录 `target/`，详见 [AGENTS.md](AGENTS.md)）。
 
 ```powershell
-cargo run
+cargo run --release --locked
 ```
 
-终端显示 `Falx Editor (Vite HMR)` 后，打开 [本地编辑器](http://127.0.0.1:8810/)。`cargo run` 和 `cargo run -- editor` 都会启动 Vite 和 Rust 服务。保存 React、TypeScript 或 CSS 后，Vite 会自动更新页面。修改 Rust、内置 Shader 或宿主脚本后，按 Ctrl+C 停止服务，重新执行 `cargo run`。
+终端显示 `Falx Editor (Vite HMR)` 后，打开 [本地编辑器](http://127.0.0.1:8810/)。`cargo run --release` 和 `cargo run --release -- editor` 都会启动 Vite 和 Rust 服务。保存 React、TypeScript 或 CSS 后，Vite 会自动更新页面。修改 Rust、内置 Shader 或宿主脚本后，按 Ctrl+C 停止服务，重新执行 `cargo run --release`。
 
-- 本机已有 `examples/college-office/.falx/manifest.json` 时，打开 [Office 场景](http://127.0.0.1:8810/?preview=office)。场景以只读方式加载，修改后可另存为本地工程。
-- 使用 `cargo run -- editor --port 8811` 指定端口，或传入 `--port 0` 自动选择空闲端口。以终端打印的地址为准。
+- 本机已有 `examples/college-office/project.toml` 时，可直接双击根目录 `editor-college-office.cmd` 或运行 `cargo run --release -- editor --project examples/college-office`。
+- 使用 `cargo run --release -- editor --port 8811` 指定端口，或传入 `--port 0` 自动选择空闲端口。以终端打印的地址为准。
 - 只调试界面时，运行 `npm run editor:dev`，在 Vite 打印的地址后加 `?mock=1`，可跳过 Wasm 编译。
 
-### 一起重启 Windows 桌面端和本地服务
+### 统一启动脚本与各示例快捷入口
 
-先保存工程，再在 PowerShell 运行 `.\restart_editor.ps1`。脚本编译 Release 版桌面端，成功后强制关闭当前仓库 `dist/editor-win` 下的 Falx Editor 和指定端口上的本仓库开发服务。随后编译 Release 版服务，先打开桌面端，再在当前终端启动 Vite 开发服务。看到 `Falx Editor (Vite HMR)` 后，在桌面端连接 `localhost:8810`。按 Ctrl+C 可停止服务。
+仓库最外层提供统一的 Release 启动脚本 [restart_editor.ps1](restart_editor.ps1)，以及按 example 命名的可双击入口（`editor-small-scene.cmd`、`editor-pbr.cmd`、`editor-gameplay-ui-demo.cmd`、`editor-shader-material-v2-demo.cmd`、`editor-world-streaming-demo.cmd`、`editor-college-office.cmd`、`editor-starfall-front.cmd`）。所有示例目录内部均不再放置启动脚本。
 
-默认打开 `examples/college-office`，本机没有该工程时使用 `examples/small-scene`。可用 `.\restart_editor.ps1 -Project examples/pbr -Port 8811` 指定工程和端口。只需生成桌面程序时运行 `.\build_editor.ps1`。
+先保存工程，再双击对应 `editor-<example>.cmd` 或在 PowerShell 运行 `.\restart_editor.ps1`。默认模式在统一 `target/` 中编译 Release 版桌面端与工程服务，强制关闭当前仓库 `dist/editor-win` 下的旧 Falx Editor 和指定端口上的本仓库开发服务，随后打开桌面端并在当前终端启动 Vite 开发服务。看到 `Falx Editor (Vite HMR)` 后，在桌面端连接 `localhost:8810`。按 Ctrl+C 可停止服务。
+
+- 默认打开 `examples/college-office`，本机没有该工程时回落到 `examples/small-scene`。
+- 可用 `.\restart_editor.ps1 -Project examples/pbr -Port 8811` 指定工程和端口；传 `-Web` 切换为自动打开浏览器编辑器；传 `-NoOpen` 仅启动工程服务。
+- 只需通过 Release CLI 构建共享运行时 Windows 桌面端时运行 `.\build_editor.ps1`。
 
 ### 打包编辑器
 
-`cargo run -- build` 执行 Vite 生产构建，将前端、Wasm、宿主脚本和内置 Shader 库组装到 `dist/editor/`。开发服务使用独立的 `build/editor-dev/` 目录。静态预览可运行 `cargo run -- serve --directory dist/editor`，导出和工程 Shader 编译接口由开发服务提供。
+`cargo run --release -- build` 执行 Vite 生产构建，将前端、Wasm、宿主脚本和内置 Shader 库组装到 `dist/editor/`。开发服务使用独立的 `build/editor-dev/` 目录。静态预览可运行 `cargo run --release -- serve --directory dist/editor`，导出和工程 Shader 编译接口由开发服务提供。
 
 ### 场景视口导航
 
@@ -75,10 +79,10 @@ cargo run
 使用 CLI 执行按平台懒压缩、检查变体或打多 `.fpak` 包：
 
 ```powershell
-cargo run -- cook --directory examples/small-scene --platform vulkan
-cargo run -- inspect --project examples/small-scene --platform vulkan
-cargo run -- inspect --project examples/small-scene --platform android
-cargo run -- pack --directory examples/small-scene --output dist/small-scene-paks --platform web
+cargo run --release -- cook --directory examples/small-scene --platform vulkan
+cargo run --release -- inspect --project examples/small-scene --platform vulkan
+cargo run --release -- inspect --project examples/small-scene --platform android
+cargo run --release -- pack --directory examples/small-scene --output dist/small-scene-paks --platform web
 ```
 
 内置 Shader 位于 `engine/assets/shaders/`（`lit`、`shadow`、`skybox`、`tone-map` 与公共模块 `pbr_lighting`），由 WESL 链接并通过 Naga 反射。 [内置 Lit Shader](engine/assets/shaders/lit.shader.toml) · [WESL 配置](wesl.toml)
@@ -88,10 +92,10 @@ cargo run -- pack --directory examples/small-scene --output dist/small-scene-pak
 在本地编辑器点击 **导出 Web**、**导出 DX12**、**导出 Vulkan** 或 **导出 APK**，或直接对目录工程 / 工程 ZIP 运行 CLI：
 
 ```powershell
-cargo run -- export --platform web --project examples/small-scene --output dist/small-scene-web.zip
-cargo run -- export --platform dx12 --project examples/small-scene --output dist/small-scene-dx12.zip
-cargo run -- export --platform vulkan --project examples/small-scene --output dist/small-scene-vulkan.zip
-cargo run -- export --platform android --project examples/small-scene --output dist/small-scene-android.apk
+cargo run --release -- export --platform web --project examples/small-scene --output dist/small-scene-web.zip
+cargo run --release -- export --platform dx12 --project examples/small-scene --output dist/small-scene-dx12.zip
+cargo run --release -- export --platform vulkan --project examples/small-scene --output dist/small-scene-vulkan.zip
+cargo run --release -- export --platform android --project examples/small-scene --output dist/small-scene-android.apk
 ```
 
 | 目标 | 构建环境 | 打包产物与启动方式 |
@@ -115,12 +119,12 @@ CLI 会自动查找 `ANDROID_HOME`、`ANDROID_NDK_HOME` 或本机默认 Android 
 ## 运行检查
 
 ```powershell
-cargo test --workspace --locked
+cargo test --workspace --release --locked
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --locked -- -D warnings
+cargo clippy --workspace --all-targets --release --locked -- -D warnings
+cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --release --locked -- -D warnings
 npm ci
-cargo run -- build
+cargo run --release -- build
 npm run test:host
 node --test --test-concurrency=1 engine/tools/navigation.test.mjs engine/tools/projection.test.mjs engine/tools/viewport.test.mjs
 npm run test:browser
@@ -132,4 +136,4 @@ npm run test:android
 
 ## 查阅架构
 
-[公共架构与数据流](docs/wiki/engine/architecture.md) · [实施阶段](docs/wiki/engine/roadmap.md) · [小型场景架构规格](docs/scope/2026-12-10-small-scene-architecture.md) · [图形接口和双端发布规格](docs/scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 规格](docs/scope/2026-11-12-android-apk-export.md)
+[仓库目录与构建规范](AGENTS.md) · [公共架构与数据流](docs/wiki/engine/architecture.md) · [实施阶段](docs/wiki/engine/roadmap.md) · [小型场景架构规格](docs/scope/2026-12-10-small-scene-architecture.md) · [图形接口和双端发布规格](docs/scope/2026-11-12-gfx-pso-platform-export.md) · [Android APK 规格](docs/scope/2026-11-12-android-apk-export.md)

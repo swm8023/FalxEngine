@@ -3,8 +3,8 @@
 
 ## 构建并启动
 
-1. 在有引擎开发环境的 Windows x64 机器上，从仓库根目录运行 `.\build_editor.ps1`。默认生成优化版 `dist/editor-win/FalxEditor.exe`。调试 Rust 时加 `-Debug`。脚本调用 `cargo run --locked -p falx-cli -- build-editor-win`。Release 和 Debug 都保留编辑器、Profiler、DX12 和 Vulkan。
-2. 在可信内网的工程服务器上安装 Node.js 和 Rust。运行 `rustup target add wasm32-unknown-unknown`，在仓库根目录运行 `npm ci` 安装前端依赖。运行 `cargo run -- editor --project examples/small-scene` 启动 Vite 开发服务。使用静态工作台时，先运行 `cargo run -- build`，再运行 `cargo run -- serve --project examples/small-scene`。服务器和客户端的编辑器协议、UI 版本和 Cook 版本需要一致。服务器须支持所选图形后端。
+1. 在有引擎开发环境的 Windows x64 机器上，从仓库根目录运行 `.\build_editor.ps1`。脚本调用 `cargo run --locked --release -p falx-cli -- build-editor-win`，默认产出共享运行时的 `dist/editor-win/FalxEditor.exe` 及配套 DLL（保留编辑器、Profiler、DX12 和 Vulkan）。日常一起重启桌面端与工程服务可直接双击根目录 `editor-<example>.cmd` 或运行 `.\restart_editor.ps1`（统一使用 `--release` 与根目录 `target/`）。
+2. 在可信内网的工程服务器上安装 Node.js 和 Rust。运行 `rustup target add wasm32-unknown-unknown`，在仓库根目录运行 `npm ci` 安装前端依赖。运行 `cargo run --release -- editor --project examples/small-scene` 启动 Vite 开发服务。使用静态工作台时，先运行 `cargo run --release -- build`，再运行 `cargo run --release -- serve --project examples/small-scene`。服务器和客户端的编辑器协议、UI 版本和 Cook 版本需要一致。服务器须支持所选图形后端。
 3. 在装有 WebView2 Runtime 的 Windows 电脑上运行 `FalxEditor.exe`。输入服务器的内部 IPv4 地址和端口，如 `192.168.1.100:8810`。如果工程服务器运行在本机，可填 `localhost`。默认端口为 8810。首次启动时，编辑器默认使用 DX12。要切换图形后端，请重启编辑器，在连接页选择 Vulkan 或 DX12。
 4. HTTP 未加密，无法验证首次收到的公钥，也无法防止远程工作台页面被篡改。确认网络和服务器地址可信后，点击「连接工程」。首次连接时，编辑器会按地址和端口自动记住构建公钥，不再弹窗确认。已有信任记录继续生效。
 5. 进入工作台后，检查视口上方的图形后端和底栏的资源状态。服务器提供 React 工作台和工程数据，本机 Rust 会话负责编辑和渲染。Release 客户端也能连接 Vite 开发服务。
@@ -35,4 +35,4 @@ Windows 客户端只需分发 `FalxEditor.exe`，无需附带 `dxcompiler.dll` �
 
 ## 依据
 
-[构建脚本](../../../build_editor.ps1) · [连接页](../../../engine/launchers/editor-win/start.html) · [原生宿主](../../../engine/launchers/editor-win/host.rs) · [设备初始化](../../../engine/runtime/rhi/wgpu/wgpu_device.rs) · [无 DXC 启动测试](../../../engine/launchers/editor-win/session.rs) · [RenderDoc 接入](../../../engine/launchers/editor-win/renderdoc.rs) · [面板窗口](../../../engine/editor/ui/src/shell/PanelWindows.tsx)
+[构建脚本](../../../build_editor.ps1) · [统一启动脚本](../../../restart_editor.ps1) · [目录与构建规范](../../../AGENTS.md) · [连接页](../../../engine/launchers/editor-win/start.html) · [原生宿主](../../../engine/launchers/editor-win/host.rs) · [设备初始化](../../../engine/runtime/rhi/wgpu/wgpu_device.rs) · [无 DXC 启动测试](../../../engine/launchers/editor-win/session.rs) · [RenderDoc 接入](../../../engine/launchers/editor-win/renderdoc.rs) · [面板窗口](../../../engine/editor/ui/src/shell/PanelWindows.tsx)

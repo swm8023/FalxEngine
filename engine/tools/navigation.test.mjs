@@ -1,4 +1,4 @@
-// Run with node --test engine/tools/navigation.test.mjs after cargo run -- build.
+// Run with node --test engine/tools/navigation.test.mjs after cargo run --release -- build.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";

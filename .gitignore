@@ -5,7 +5,6 @@
 /tmp/
 /node_modules/
 /.worktree/
-/examples/tiengen-demo/
 # Only the authored tour is shared. The imported office and its art stay local.
 /examples/college-office/**
 !/examples/college-office/gameplay/

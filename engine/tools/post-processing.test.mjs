@@ -50,9 +50,9 @@ test("render settings keep one undo per drag and save the authored values during
   const projectDir = await mkdtemp("build/verification/post-");
   await cp("examples/small-scene", projectDir, { recursive: true, force: true });
   await rm(resolve(projectDir, ".falx"), { recursive: true, force: true });
-  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
-  execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
-  const exe = resolve(targetDir, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
+  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target";
+  execFileSync("cargo", ["build", "--locked", "--release", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
+  const exe = resolve(targetDir, "release/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
   const child = spawn(exe, ["serve", "--project", projectDir, "--host", "127.0.0.1", "--port", "0"], {
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
   });

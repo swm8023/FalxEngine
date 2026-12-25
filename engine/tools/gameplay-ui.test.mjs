@@ -34,9 +34,9 @@ async function start(executable, args) {
 
 function buildCli() {
   if (process.env.FALX_CLI) return resolve(process.env.FALX_CLI);
-  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
-  execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
-  return resolve(targetDir, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
+  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target";
+  execFileSync("cargo", ["build", "--locked", "--release", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
+  return resolve(targetDir, "release/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
 }
 
 async function copyFreshProject(src, dst) {

@@ -129,9 +129,9 @@ materials = ["${glass}", "${red}", "${green}"]
 }
 
 async function startServer(projectDir) {
-  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
-  execFileSync("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
-  const exe = resolve(targetDir, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
+  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target";
+  execFileSync("cargo", ["build", "--locked", "--release", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
+  const exe = resolve(targetDir, "release/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
   const child = spawn(exe, ["serve", "--project", projectDir, "--host", "127.0.0.1", "--port", "0", "--read-only"], {
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
   });

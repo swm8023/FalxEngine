@@ -158,9 +158,9 @@ async function editorServer(executable, projectDir) {
 test("CLI and editor export signed 16 KiB-aligned ARM64 Vulkan APKs including multi-fpak small-scene", { timeout: 360000 + 3 * buildExtraMs }, async () => {
   await mkdir("build/verification/android", { recursive: true });
   const root = await mkdtemp("build/verification/android/export-");
-  const target = process.env.FALX_TEST_TARGET_DIR || "target/gfx-cli";
-  run("cargo", ["build", "--locked", "--quiet", "-p", "falx-cli", "--target-dir", target], { stdio: "inherit", timeout: 180000 + buildExtraMs });
-  const executable = resolve(target, "debug/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
+  const target = process.env.FALX_TEST_TARGET_DIR || "target";
+  run("cargo", ["build", "--locked", "--release", "--quiet", "-p", "falx-cli", "--target-dir", target], { stdio: "inherit", timeout: 180000 + buildExtraMs });
+  const executable = resolve(target, "release/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
   const tools = sdkTools();
   const aapt2 = join(tools, process.platform === "win32" ? "aapt2.exe" : "aapt2");
   const zipalign = join(tools, process.platform === "win32" ? "zipalign.exe" : "zipalign");
