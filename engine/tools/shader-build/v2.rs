@@ -13,8 +13,8 @@ use crate::{
 use falx_runtime::fileloader::{
     shader::{Binding, BindingKind, Stage, VariantValue},
     shader_v2::{
-        CompiledStageRef, CompiledVariant, ShaderCapabilities, ShaderEntry, ShaderLibraryV2,
-        ShaderUiSchema, StageBlob, compute_variant_key_hash,
+        CompiledStageRef, CompiledVariant, ShaderCapabilities, ShaderDomain, ShaderEntry,
+        ShaderLibraryV2, ShaderUiSchema, StageBlob, compute_variant_key_hash,
     },
     uid::AssetUid,
 };
@@ -74,6 +74,7 @@ pub struct ShaderAuditEntry {
     pub uid: AssetUid,
     pub path: String,
     pub name: String,
+    pub domain: String,
     pub shading_model: String,
     pub material_stride_bytes: u32,
     pub texture_count: usize,
@@ -108,6 +109,13 @@ fn mount_dir_wesl(
                     .replace('\\', "/");
                 let text = fs::read_to_string(&path)?;
                 let stem = rel.strip_suffix(".wesl").unwrap_or(&rel);
+                if let Some(inc_stem) = stem.strip_prefix("include/") {
+                    let inc_comps: Vec<String> = inc_stem.split('/').map(str::to_owned).collect();
+                    resolver.add_module(
+                        ModulePath::new(origin.clone(), inc_comps),
+                        Cow::Owned(text.clone()),
+                    );
+                }
                 let comps: Vec<String> = stem.split('/').map(str::to_owned).collect();
                 resolver.add_module(ModulePath::new(origin.clone(), comps), Cow::Owned(text));
             }
@@ -120,15 +128,18 @@ fn read_text(root: &Path, sources: &ProjectSources, path: &str) -> Result<String
     if let Some(bytes) = sources.get(path) {
         return String::from_utf8(bytes.clone()).map_err(|e| format!("{path}: {e}").into());
     }
-    if let Some(rel) = path.strip_prefix("engine/") {
-        let full = root.join(crate::ENGINE_SHADER_DIR).join(rel);
-        return fs::read_to_string(&full)
-            .map_err(|e| format!("{}: {e}", full.display()).into());
+    let rel = path.strip_prefix("engine/").unwrap_or(path);
+    let direct = root.join(crate::ENGINE_SHADER_DIR).join(rel);
+    if direct.is_file() {
+        return fs::read_to_string(&direct)
+            .map_err(|e| format!("{}: {e}", direct.display()).into());
     }
-    let engine_full = root.join(crate::ENGINE_SHADER_DIR).join(path);
-    if engine_full.is_file() {
-        return fs::read_to_string(&engine_full)
-            .map_err(|e| format!("{}: {e}", engine_full.display()).into());
+    for bucket in ["surface", "system", "internal", "include"] {
+        let candidate = root.join(crate::ENGINE_SHADER_DIR).join(bucket).join(rel);
+        if candidate.is_file() {
+            return fs::read_to_string(&candidate)
+                .map_err(|e| format!("{}: {e}", candidate.display()).into());
+        }
     }
     Err(format!("missing shader file '{path}'").into())
 }
@@ -330,10 +341,15 @@ fn compile_system_shader_v2(
     let root_mod = ModulePath::new(PathOrigin::Absolute, root_comps);
     resolver.add_module(root_mod.clone(), Cow::Owned(wesl_text.clone()));
 
+    let pass_roles: Vec<&str> = manifest.passes.values().map(|p| p.role.as_str()).collect();
+    let system_domain = ShaderDomain::infer_from_roles(&pass_roles);
     let dummy_parsed = ParsedSurfaceShader {
         source_path: source_path.clone(),
         cleaned_wesl: wesl_text,
         header_line_offset: 0,
+        domain: system_domain,
+        hidden: true,
+        category: None,
         shading_model: falx_runtime::fileloader::shader_v2::ShadingModelId::Unlit,
         lock_static_switches: true,
         default_render_state: falx_runtime::fileloader::material_v2::MaterialRenderState::default(),
@@ -341,6 +357,9 @@ fn compile_system_shader_v2(
         ui_schema: ShaderUiSchema {
             shader_uid: uid,
             display_name: manifest.name.clone(),
+            domain: system_domain,
+            hidden: true,
+            category: None,
             ..Default::default()
         },
         keywords: Vec::new(),
@@ -497,6 +516,9 @@ fn compile_system_shader_v2(
             uid,
             path: req.manifest_path.clone(),
             name: manifest.name,
+            domain: system_domain,
+            hidden: true,
+            category: None,
             shading_model: falx_runtime::fileloader::shader_v2::ShadingModelId::Unlit,
             lock_static_switches: true,
             default_render_state: falx_runtime::fileloader::material_v2::MaterialRenderState::default(),
@@ -768,6 +790,9 @@ pub fn compile_single_shader_v2(
         uid,
         path: req.manifest_path.clone(),
         name: header.name,
+        domain: parsed.domain,
+        hidden: parsed.hidden,
+        category: parsed.category.clone(),
         shading_model: parsed.shading_model,
         lock_static_switches: parsed.lock_static_switches,
         default_render_state: parsed.default_render_state,
@@ -852,6 +877,7 @@ pub fn summarize_shader_audit(res: &SingleShaderBuildResult) -> ShaderAuditEntry
         uid: res.entry.uid,
         path: res.entry.path.clone(),
         name: res.entry.name.clone(),
+        domain: res.entry.domain.as_str().to_owned(),
         shading_model: res.entry.shading_model.as_str().to_owned(),
         material_stride_bytes: res.entry.layout.stride_bytes,
         texture_count: res.entry.layout.textures.len(),

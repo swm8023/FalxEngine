@@ -14,7 +14,7 @@ test("GPU skinning preserves vertex attributes and isolates two poses", async ()
       r.fulfill({ body: "<html></html>", contentType: "text/html" })
     );
     await page.goto("http://localhost/");
-    const code = await readFile("engine/assets/shaders/skinning.wesl", "utf8");
+    const code = await readFile("engine/assets/shaders/system/skinning.wesl", "utf8");
     const result = await page.evaluate(async (code) => {
       const adapter = await navigator.gpu.requestAdapter();
       const device = await adapter.requestDevice();

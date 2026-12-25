@@ -53,7 +53,13 @@ pub fn default_shader_uid_for_path(normalized_path: &str) -> AssetUid {
         return AssetUid::deterministic("falx.engine", &format!("/engine/shaders/{stem}"));
     }
     if let Some(rel) = norm.strip_prefix("engine/") {
-        let stem = rel.strip_suffix(".shader.toml").unwrap_or(rel);
+        let stripped = rel
+            .strip_prefix("surface/")
+            .or_else(|| rel.strip_prefix("system/"))
+            .or_else(|| rel.strip_prefix("internal/"))
+            .or_else(|| rel.strip_prefix("include/"))
+            .unwrap_or(rel);
+        let stem = stripped.strip_suffix(".shader.toml").unwrap_or(stripped);
         return AssetUid::deterministic("falx.engine", &format!("/engine/shaders/{stem}"));
     }
     let stem = norm.strip_suffix(".shader.toml").unwrap_or(&norm);

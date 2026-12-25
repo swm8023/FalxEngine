@@ -47,9 +47,20 @@ pub(super) fn resolve(parent: &str, path: &str) -> Result<String> {
 
 pub(super) fn read_source(root: &Path, sources: &Sources, path: &str) -> Result<String> {
     if let Some(relative) = path.strip_prefix("engine/") {
-        let path = root.join(ENGINE_SHADER_DIR).join(relative);
-        return fs::read_to_string(&path)
-            .map_err(|error| format!("{}: {error}", path.display()).into());
+        let direct = root.join(ENGINE_SHADER_DIR).join(relative);
+        if direct.is_file() {
+            return fs::read_to_string(&direct)
+                .map_err(|error| format!("{}: {error}", direct.display()).into());
+        }
+        for bucket in ["surface", "system", "internal", "include"] {
+            let candidate = root.join(ENGINE_SHADER_DIR).join(bucket).join(relative);
+            if candidate.is_file() {
+                return fs::read_to_string(&candidate)
+                    .map_err(|error| format!("{}: {error}", candidate.display()).into());
+            }
+        }
+        return fs::read_to_string(&direct)
+            .map_err(|error| format!("{}: {error}", direct.display()).into());
     }
     let bytes = sources
         .get(path)
@@ -92,6 +103,9 @@ fn mount_engine(root: &Path, origin: PathOrigin, sources: &mut VirtualResolver<'
                 let relative = relative.replace('\\', "/");
                 let text = fs::read_to_string(&path)?;
                 check_size(&relative, &text)?;
+                if let Some(inc_rel) = relative.strip_prefix("include/") {
+                    sources.add_module(module_path(inc_rel, origin.clone())?, Cow::Owned(text.clone()));
+                }
                 sources.add_module(module_path(&relative, origin.clone())?, Cow::Owned(text));
             }
         }
@@ -117,8 +131,9 @@ impl LinkedShader {
         let engine_entry = path.strip_prefix("engine/");
         let main = module_path(engine_entry.unwrap_or(path), PathOrigin::Absolute)?;
         let mut resolver = VirtualResolver::new();
-        let engine_origin = if engine_entry.is_some() {
-            PathOrigin::Absolute
+        if engine_entry.is_some() {
+            mount_engine(root, PathOrigin::Absolute, &mut resolver)?;
+            mount_engine(root, PathOrigin::Package("falx".into()), &mut resolver)?;
         } else {
             for (path, bytes) in sources.iter().filter(|(path, _)| path.ends_with(".wesl")) {
                 let text =
@@ -129,9 +144,8 @@ impl LinkedShader {
                     Cow::Borrowed(text),
                 );
             }
-            PathOrigin::Package("falx".into())
-        };
-        mount_engine(root, engine_origin, &mut resolver)?;
+            mount_engine(root, PathOrigin::Package("falx".into()), &mut resolver)?;
+        }
         let options = CompileOptions {
             // Shader descriptions refer to entry-module declarations by name.
             keep_main: true,

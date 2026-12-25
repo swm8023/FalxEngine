@@ -28,17 +28,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const LIT: &str = "engine/lit.shader.toml";
-pub const UNLIT: &str = "engine/unlit.shader.toml";
-pub const DEFERRED_LIGHTING: &str = "engine/deferred-lighting.shader.toml";
-pub const SHADOW: &str = "engine/shadow.shader.toml";
-pub const SKYBOX: &str = "engine/skybox.shader.toml";
-pub const TONE_MAP: &str = "engine/tone-map.shader.toml";
-const POST: &str = "engine/post.shader.toml";
-const VELOCITY: &str = "engine/velocity.shader.toml";
-const LIGHT_TILES: &str = "engine/light_tiles.shader.toml";
-const SKINNING: &str = "engine/skinning.shader.toml";
-pub const UI: &str = "engine/ui.shader.toml";
+pub const LIT: &str = "engine/surface/lit.shader.toml";
+pub const UNLIT: &str = "engine/surface/unlit.shader.toml";
+pub const DEFERRED_LIGHTING: &str = "engine/system/deferred-lighting.shader.toml";
+pub const SHADOW: &str = "engine/system/shadow.shader.toml";
+pub const SKYBOX: &str = "engine/system/skybox.shader.toml";
+pub const TONE_MAP: &str = "engine/system/tone-map.shader.toml";
+const POST: &str = "engine/system/post.shader.toml";
+const VELOCITY: &str = "engine/system/velocity.shader.toml";
+const LIGHT_TILES: &str = "engine/system/light_tiles.shader.toml";
+const SKINNING: &str = "engine/system/skinning.shader.toml";
+pub const UI: &str = "engine/system/ui.shader.toml";
 
 /// On-demand disk-backed project handle with zero whole-project memory cap.
 pub struct DiskProject {
@@ -506,7 +506,7 @@ pub fn verification_shader(root: &Path, target: ShaderTarget) -> Result<Vec<u8>>
     let single = compile_single_shader_v2(
         root,
         &BTreeMap::new(),
-        &ShaderCompileRequestV2::default_only("compute-check.shader.toml"),
+        &ShaderCompileRequestV2::default_only("engine/internal/compute-check.shader.toml"),
         target,
     )
     .map_err(|e| format!("compute verification shader failed: {e}"))?;
