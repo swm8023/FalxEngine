@@ -310,6 +310,10 @@ impl AssetLifecycleManager {
         self.current_frame = frame_id;
     }
 
+    pub fn set_budget(&mut self, budget: AssetBudgetConfig) {
+        self.budget = budget;
+    }
+
     fn ensure_entry(&mut self, uid: AssetUid, kind: ResourceKind) -> &mut AssetLifecycleEntry {
         let now = self.current_frame;
         self.entries
@@ -523,6 +527,42 @@ impl AssetLifecycleManager {
         self.entries
             .get(&(uid, kind))
             .is_some_and(|e| e.state.is_gpu_ready())
+    }
+
+    /// Lists actively leased GPU-backed assets (`Mesh`/`Texture`/`Ibl`) that are already
+    /// CPU-resident in `store` but have not yet reached `GpuReady`, so the renderer can stage
+    /// GPU uploads ahead of atomic Proxy/LOD swaps.
+    pub fn pending_gpu_uploads(
+        &self,
+        store: &crate::scene::AssetStore,
+    ) -> Vec<(AssetUid, ResourceKind)> {
+        let mut out = Vec::new();
+        for (&(uid, kind), entry) in &self.entries {
+            if uid.is_nil() || builtin_uids::is_builtin(uid) {
+                continue;
+            }
+            if !matches!(
+                kind,
+                ResourceKind::Mesh | ResourceKind::Texture | ResourceKind::Ibl
+            ) {
+                continue;
+            }
+            if entry.ref_count == 0 && entry.pin_count == 0 {
+                continue;
+            }
+            if entry.state.is_gpu_ready()
+                || matches!(
+                    entry.state,
+                    AssetResidencyState::Evicting { .. } | AssetResidencyState::Failed { .. }
+                )
+            {
+                continue;
+            }
+            if store.is_resident(kind, uid) {
+                out.push((uid, kind));
+            }
+        }
+        out
     }
 
     pub fn is_cpu_or_gpu_ready(&self, uid: AssetUid, kind: ResourceKind) -> bool {

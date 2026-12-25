@@ -446,10 +446,19 @@ impl Record {
     /// Hidden `Auto` entities, `OnDemand` entities, `SoftAssetRef`, and non-entry LOD tiers
     /// are excluded.
     pub fn startup_dependencies(&self) -> BTreeSet<AssetUid> {
-        let mut ids = self.filtered_dependencies(
-            |key| matches!(key, Behaviors::KEY | UiDocument::KEY),
-            false,
-        );
+        let mut ids = BTreeSet::new();
+        if let Ok(Some(behaviors)) = self.read::<Behaviors>() {
+            for b in behaviors.bindings {
+                if !b.behavior.is_nil() {
+                    ids.insert(b.behavior);
+                }
+            }
+        }
+        if let Ok(Some(ui)) = self.read::<UiDocument>()
+            && !ui.asset.is_nil()
+        {
+            ids.insert(ui.asset);
+        }
         if self.load_mode() == AssetLoadMode::AlwaysResident {
             for (uid, _) in self.render_stream_dependencies(true) {
                 ids.insert(uid);

@@ -192,6 +192,7 @@ pub fn build(
                     Ok(())
                 };
             let persistent_uid = part.manifest.persistent_section;
+            boot.world_manifests.insert(uid, part.manifest_uid);
             publish_virtual(
                 part.manifest_uid,
                 falx_runtime::fileloader::cooked::CookedAsset::WorldManifest(part.manifest),

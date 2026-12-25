@@ -10,6 +10,7 @@ pub use super::world_streaming::{
     DataLayerDef, GroupDesc, LodMetric, SECTION_ASSET_MAGIC, SectionAsset, SectionAssetSummary,
     SectionId, SpatialAxes, StreamingBoxDesc, StreamingBucketConfig, WORLD_MANIFEST_MAGIC,
     WorldManifest, WorldPartitionSettings, cell_coord_for_position, select_bucket_index,
+    world_manifest_uid_for_scene,
 };
 use super::uid::{AssetUid, ResourceKind};
 use crate::foundation::{

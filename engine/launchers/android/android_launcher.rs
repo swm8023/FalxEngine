@@ -9,9 +9,14 @@ use falx_runtime::{
     application::Application,
     fileloader::{
         ANDROID_PACKAGE_TARGET,
-        cooked::{CookedAsset, SceneAsset},
+        cooked::{
+            CookedAsset, SceneAsset, SectionAsset, WorldManifest, world_manifest_uid_for_scene,
+        },
         mount::{MultiMountLoader, PakMount},
-        native_stream::{NativeSource, StreamMessage, stream_package_with_requests},
+        native_stream::{
+            NativeSource, StreamCommand, StreamMessage, stream_package_with_commands,
+            stream_world_with_commands,
+        },
         shader_v2::ShaderLibraryV2,
         uid::{AssetUid, ResourceKind},
     },
@@ -42,13 +47,31 @@ use std::{
 include!(concat!(env!("OUT_DIR"), "/built_shaders.rs"));
 const FRAME_TIME: Duration = Duration::from_millis(16);
 
+enum EntryWorld {
+    Legacy(SceneAsset),
+    Partitioned {
+        manifest: WorldManifest,
+        persistent_section: SectionAsset,
+    },
+}
+
+impl EntryWorld {
+    fn lighting_path(&self) -> LightingPath {
+        match self {
+            Self::Legacy(scene) => scene.lighting_path,
+            Self::Partitioned { manifest, .. } => manifest.lighting_path,
+        }
+    }
+}
+
 struct MountedScene {
     entry_scene_uid: AssetUid,
-    entry_scene: SceneAsset,
+    entry: EntryWorld,
     play_config: PlayConfig,
     extra_roots: Vec<AssetUid>,
     lighting_path: Option<LightingPath>,
     shadow_map_size: Option<u32>,
+    streaming_budget: Option<falx_runtime::scene::AssetBudgetConfig>,
     library: ShaderLibraryV2,
     loader: NativeSource,
 }
@@ -151,13 +174,29 @@ fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
         .or(first_scene_uid)
         .ok_or_else(|| Error("no scene entry found in APK .fpak assets".into()))?;
     let loader = server.unwrap_or(NativeSource::Local(loader));
-    let scene_asset = loader.entry(scene_uid)?;
-    let CookedAsset::Scene(entry_scene) = scene_asset else {
-        return Err(Error("failed to decode entry scene from APK pak".into()));
+    let manifest_uid_hint = boot
+        .as_ref()
+        .and_then(|b| b.world_manifests.get(&scene_uid).copied())
+        .or_else(|| Some(world_manifest_uid_for_scene(scene_uid)));
+    let entry = if let Some(m_uid) = manifest_uid_hint
+        && let Ok(CookedAsset::WorldManifest(manifest)) = loader.entry(m_uid)
+        && let Ok(CookedAsset::Section(persistent_section)) =
+            loader.entry(manifest.persistent_section)
+    {
+        EntryWorld::Partitioned {
+            manifest,
+            persistent_section,
+        }
+    } else {
+        let scene_asset = loader.entry(scene_uid)?;
+        let CookedAsset::Scene(entry_scene) = scene_asset else {
+            return Err(Error("failed to decode entry scene from APK pak".into()));
+        };
+        EntryWorld::Legacy(entry_scene)
     };
 
     let mut extra_roots = Vec::new();
-    let (play_config, lighting_path, shadow_map_size) = if let Some(b) = boot {
+    let (play_config, lighting_path, shadow_map_size, streaming_budget) = if let Some(b) = boot {
         if let Some(u) = b.default_font {
             extra_roots.push(u);
         }
@@ -171,19 +210,21 @@ fn open_mounted_scene(app: &AndroidApp) -> Result<MountedScene> {
             },
             b.lighting_path,
             b.shadow_map_size,
+            b.streaming_budget,
         )
     } else {
-        (PlayConfig::default(), None, None)
+        (PlayConfig::default(), None, None, None)
     };
 
     Ok(MountedScene {
         library: loader.startup_library(RENDER_SHADERS)?,
         entry_scene_uid: scene_uid,
-        entry_scene,
+        entry,
         play_config,
         extra_roots,
         lighting_path,
         shadow_map_size,
+        streaming_budget,
         loader,
     })
 }
@@ -192,7 +233,12 @@ struct Workers {
     size: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     input_tx: Sender<InputEvent>,
-    frames: Receiver<Frame>,
+    gpu_ev_tx: Sender<Vec<falx_runtime::scene::GpuResidencyEvent>>,
+    frames: Receiver<(
+        Frame,
+        Vec<(AssetUid, ResourceKind)>,
+        Vec<(AssetUid, ResourceKind)>,
+    )>,
     asset_io: JoinHandle<Result<()>>,
     game: JoinHandle<Result<()>>,
     render: JoinHandle<Result<()>>,
@@ -203,12 +249,18 @@ impl Workers {
         let size = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (input_tx, input_rx) = channel::<InputEvent>();
-        let (req_tx, req_rx) = channel::<AssetUid>();
+        let (cmd_tx, cmd_rx) = channel::<StreamCommand>();
+        let (gpu_ev_tx, gpu_ev_rx) = channel::<Vec<falx_runtime::scene::GpuResidencyEvent>>();
         let (asset_tx, asset_rx) = sync_channel::<StreamMessage>(32);
         let (game_tx, game_rx) = sync_channel(1);
         let (frame_tx, frames) = sync_channel(1);
 
-        let entry_for_io = mounted.entry_scene.clone();
+        let entry_root = match &mounted.entry {
+            EntryWorld::Legacy(s) => Ok(s.clone()),
+            EntryWorld::Partitioned {
+                persistent_section, ..
+            } => Err(persistent_section.clone()),
+        };
         let extra_roots = mounted.extra_roots;
         let loader = mounted.loader;
         let io_stop = Arc::clone(&stop);
@@ -217,20 +269,31 @@ impl Workers {
                 .name("Falx AssetIO".into())
                 .spawn(move || -> Result<()> {
                     falx_runtime::profile_thread!("Falx AssetIO");
-                    stream_package_with_requests(
-                        entry_for_io,
-                        extra_roots,
-                        loader,
-                        &io_stop,
-                        Some(req_rx),
-                        asset_tx,
-                    )
+                    match entry_root {
+                        Ok(scene) => stream_package_with_commands(
+                            scene,
+                            extra_roots,
+                            loader,
+                            &io_stop,
+                            cmd_rx,
+                            asset_tx,
+                        ),
+                        Err(sec0) => stream_world_with_commands(
+                            sec0,
+                            extra_roots,
+                            loader,
+                            &io_stop,
+                            cmd_rx,
+                            asset_tx,
+                        ),
+                    }
                 })?;
 
         let entry_scene_uid = mounted.entry_scene_uid;
-        let entry_scene = mounted.entry_scene;
+        let entry = mounted.entry;
         let play_config = mounted.play_config;
         let shadow_map_size = mounted.shadow_map_size;
+        let streaming_budget = mounted.streaming_budget;
         let game_size = Arc::clone(&size);
         let game_stop = Arc::clone(&stop);
         let game =
@@ -239,28 +302,55 @@ impl Workers {
                 .spawn(move || -> Result<()> {
                     falx_runtime::profile_thread!("Falx Game");
                     let mut app = Application::default();
+                    if let Some(budget) = streaming_budget {
+                        app.lifecycle.set_budget(budget);
+                    }
                     if let Some(sz) = shadow_map_size {
                         for p in app.pipelines.values_mut() {
                             p.shadow_map_size = sz;
                         }
                     }
-                    app.assets
-                        .upsert_scene(entry_scene_uid, Arc::new(entry_scene.clone()));
-                    app.start_play_session(
-                        play_config,
-                        Some(entry_scene_uid),
-                        &entry_scene,
-                        1,
-                        1,
-                    )?;
+                    match entry {
+                        EntryWorld::Legacy(entry_scene) => {
+                            app.assets
+                                .upsert_scene(entry_scene_uid, Arc::new(entry_scene.clone()));
+                            app.start_play_session(
+                                play_config,
+                                Some(entry_scene_uid),
+                                &entry_scene,
+                                1,
+                                1,
+                            )?;
+                        }
+                        EntryWorld::Partitioned {
+                            manifest,
+                            persistent_section,
+                        } => {
+                            app.assets.upsert_section(
+                                manifest.persistent_section,
+                                Arc::new(persistent_section.clone()),
+                            );
+                            app.start_play_session_world_manifest(
+                                play_config,
+                                Some(entry_scene_uid),
+                                manifest,
+                                &persistent_section,
+                                1,
+                                1,
+                            )?;
+                        }
+                    }
                     let origin = std::time::Instant::now();
                     let mut frame_seq = 0_u64;
                     let mut failed = Vec::new();
                     while !game_stop.load(Ordering::Acquire) {
+                        while let Ok(events) = gpu_ev_rx.try_recv() {
+                            app.apply_gpu_residency_events(events);
+                        }
                         for _ in 0..16 {
                             match asset_rx.try_recv() {
                                 Ok(StreamMessage::Asset(uid, asset)) => {
-                                    app.assets.upsert_cooked_owned(uid, *asset);
+                                    app.install_streamed_asset(uid, *asset);
                                 }
                                 Ok(StreamMessage::RequiredFailed(uid)) => {
                                     if failed.is_empty() { show_retry(&activity, false); }
@@ -274,7 +364,13 @@ impl Workers {
                         }
                         while let Ok(ev) = input_rx.try_recv() {
                             if matches!(ev, InputEvent::TouchStart { .. }) && !failed.is_empty() {
-                                for uid in failed.drain(..) { let _ = req_tx.send(uid); }
+                                for uid in failed.drain(..) {
+                                    let _ = cmd_tx.send(StreamCommand::Enqueue {
+                                        uid,
+                                        kind: None,
+                                        required: true,
+                                    });
+                                }
                                 continue;
                             }
                             app.push_input_event(ev);
@@ -288,13 +384,38 @@ impl Workers {
                             app.set_frame_number(frame_id);
                             let extracted = app.game(dt)?;
                             let ui_passes = app.take_ui_passes();
+                            let (preuploads, evictions) = app.take_frame_gpu_ops();
+                            for action in app.drain_lifecycle_actions() {
+                                match action {
+                                    falx_runtime::scene::LifecycleAction::RequestLoad {
+                                        uid,
+                                        kind,
+                                        required,
+                                        ..
+                                    } => {
+                                        let _ = cmd_tx.send(StreamCommand::Enqueue {
+                                            uid,
+                                            kind: Some(kind),
+                                            required,
+                                        });
+                                    }
+                                    falx_runtime::scene::LifecycleAction::CancelLoad {
+                                        uid, ..
+                                    } => {
+                                        let _ = cmd_tx.send(StreamCommand::Cancel(uid));
+                                    }
+                                    falx_runtime::scene::LifecycleAction::EvictAsset { .. } => {}
+                                }
+                            }
                             if let Some(next_scene) = app.take_scene_stream_request() {
-                                let _ = req_tx.send(next_scene);
+                                let _ = cmd_tx.send(StreamCommand::LoadScene(next_scene));
                             }
                             if let Err(TrySendError::Disconnected(_)) = game_tx.try_send((
                                 frame_id,
                                 extracted,
                                 ui_passes,
+                                preuploads,
+                                evictions,
                                 app.pipelines.clone(),
                                 app.targets.clone(),
                             )) {
@@ -311,11 +432,20 @@ impl Workers {
                 .spawn(move || -> Result<()> {
                     falx_runtime::profile_thread!("Falx Render");
                     let mut scenes = HashMap::new();
-                    for (frame_id, extracted, ui_passes, pipelines, targets) in game_rx {
+                    for (
+                        frame_id,
+                        extracted,
+                        ui_passes,
+                        preuploads,
+                        evictions,
+                        pipelines,
+                        targets,
+                    ) in game_rx
+                    {
                         let mut frame =
                             render_frame(frame_id, &mut scenes, extracted, &pipelines, &targets)?;
                         frame.ui_passes = ui_passes;
-                        if frame_tx.send(frame).is_err() {
+                        if frame_tx.send((frame, preuploads, evictions)).is_err() {
                             break;
                         }
                     }
@@ -334,6 +464,7 @@ impl Workers {
             size,
             stop,
             input_tx,
+            gpu_ev_tx,
             frames,
             asset_io,
             game,
@@ -405,13 +536,27 @@ impl Surface {
         ]
     }
 
-    fn draw(&mut self, frame: Frame, size: [u32; 2], library: &ShaderLibraryV2) -> Result<()> {
+    fn draw(
+        &mut self,
+        frame: Frame,
+        preuploads: &[(AssetUid, ResourceKind)],
+        evictions: &[(AssetUid, ResourceKind)],
+        size: [u32; 2],
+        library: &ShaderLibraryV2,
+    ) -> Result<()> {
         let matching_target = frame
             .first_target()
             .is_some_and(|target| [target.width, target.height] == size);
         if !matching_target || frame.pbr_passes.is_empty() {
             return Ok(());
         }
+        let _ = self.pbr.apply_streaming_gpu_ops(
+            &self.device,
+            frame.pbr_passes.first().map(|p| &p.assets),
+            frame.number,
+            preuploads,
+            evictions,
+        );
         #[cfg(feature = "profiler")]
         let frame_start_ns = falx_runtime::profiler::now_ns();
         let drawn = self.pbr.draw(
@@ -519,8 +664,12 @@ fn render_loop(
             if size.contains(&0) {
                 continue;
             }
-            if let Ok(frame) = workers.frames.try_recv() {
-                surface.draw(frame, size, library)?;
+            if let Ok((frame, preuploads, evictions)) = workers.frames.try_recv() {
+                surface.draw(frame, &preuploads, &evictions, size, library)?;
+                let gpu_events = surface.pbr.drain_gpu_residency_events();
+                if !gpu_events.is_empty() {
+                    let _ = workers.gpu_ev_tx.send(gpu_events);
+                }
             }
             surface.device.check()?;
         }
@@ -816,7 +965,7 @@ fn run(app: &AndroidApp) -> Result<()> {
     };
     let lighting_path = mounted
         .lighting_path
-        .unwrap_or(mounted.entry_scene.lighting_path);
+        .unwrap_or(mounted.entry.lighting_path());
     let mut mounted = mounted;
     let library = std::mem::take(&mut mounted.library);
     let workers = Workers::start(mounted, app.clone())?;

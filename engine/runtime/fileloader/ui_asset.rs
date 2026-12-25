@@ -837,6 +837,10 @@ pub struct BootManifest {
     pub ui_layouts: BTreeMap<String, AssetUid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paks: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub world_manifests: BTreeMap<AssetUid, AssetUid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming_budget: Option<crate::scene::AssetBudgetConfig>,
 }
 
 fn default_platform() -> String {
@@ -1019,6 +1023,8 @@ mod tests {
             scenes,
             ui_layouts: BTreeMap::new(),
             paks: vec!["shared.fpak".into(), "game.fpak".into()],
+            world_manifests: BTreeMap::new(),
+            streaming_budget: None,
         };
         let decoded_boot = BootManifest::parse_json(&boot.to_json_bytes().unwrap()).unwrap();
         let mut old = serde_json::to_value(&boot).unwrap();
