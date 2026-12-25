@@ -15,9 +15,15 @@ use std::collections::HashMap;
 pub mod animation;
 pub mod assets;
 pub mod hierarchy;
+pub mod lifecycle;
 
 pub use crate::render::material::{DynamicMaterial, ParamHandle};
 pub use assets::{AssetHandle, AssetStore};
+pub use lifecycle::{
+    AssetBudgetConfig, AssetGroupProgress, AssetLease, AssetLifecycleEntry, AssetLifecycleManager,
+    AssetLoadMode, AssetResidencyState, GpuResidencyEvent, LifecycleAction, LifecycleStats,
+    SoftAssetRef,
+};
 
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub struct Name(pub String);

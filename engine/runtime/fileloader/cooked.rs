@@ -1492,6 +1492,9 @@ impl CookedAsset {
             ResourceKind::UiLayout => Self::UiLayout(UiLayoutAsset::decode(bytes)?),
             ResourceKind::Behavior => Self::Behavior(BehaviorAsset::decode(bytes)?),
             ResourceKind::Font => Self::Font(FontAsset::decode(bytes)?),
+            ResourceKind::WorldManifest | ResourceKind::Section => {
+                return Err(Error(format!("unsupported decode for {kind:?}")));
+            }
         })
     }
 

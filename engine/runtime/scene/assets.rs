@@ -3,7 +3,7 @@ use crate::fileloader::{
         AnimationClipAsset, BehaviorAsset, CookedAsset, FontAsset, IblAsset, MeshAsset, MeshVertex,
         ResolvedMaterialV2, SceneAsset, SubMesh, TextureAsset, UiLayoutAsset,
     },
-    uid::{AssetUid, builtin_uids},
+    uid::{AssetUid, ResourceKind, builtin_uids},
 };
 use std::{
     collections::HashMap,
@@ -45,10 +45,18 @@ impl<T> fmt::Debug for AssetHandle<T> {
     }
 }
 
+struct SlotEntry<T> {
+    version: u64,
+    resident: bool,
+    data: Option<Arc<T>>,
+    cpu_bytes: u64,
+}
+
 struct SlotTable<T> {
     uid_to_slot: HashMap<AssetUid, u32>,
-    slots: Vec<(AssetUid, u64, Option<Arc<T>>)>,
+    slots: Vec<SlotEntry<T>>,
     generation: u64,
+    total_cpu_bytes: u64,
 }
 
 impl<T> Default for SlotTable<T> {
@@ -57,6 +65,7 @@ impl<T> Default for SlotTable<T> {
             uid_to_slot: HashMap::new(),
             slots: Vec::new(),
             generation: 0,
+            total_cpu_bytes: 0,
         }
     }
 }
@@ -65,7 +74,12 @@ impl<T> SlotTable<T> {
     fn handle(&mut self, uid: AssetUid) -> AssetHandle<T> {
         let slot = *self.uid_to_slot.entry(uid).or_insert_with(|| {
             let idx = self.slots.len() as u32;
-            self.slots.push((uid, 0, None));
+            self.slots.push(SlotEntry {
+                version: 0,
+                resident: false,
+                data: None,
+                cpu_bytes: 0,
+            });
             idx
         });
         AssetHandle {
@@ -75,11 +89,17 @@ impl<T> SlotTable<T> {
         }
     }
 
-    fn upsert(&mut self, uid: AssetUid, asset: Arc<T>) -> AssetHandle<T> {
+    fn upsert(&mut self, uid: AssetUid, asset: Arc<T>, cpu_bytes: u64) -> AssetHandle<T> {
         let h = self.handle(uid);
         let entry = &mut self.slots[h.slot as usize];
-        entry.1 = entry.1.wrapping_add(1).max(1);
-        entry.2 = Some(asset);
+        self.total_cpu_bytes = self
+            .total_cpu_bytes
+            .saturating_sub(entry.cpu_bytes)
+            .saturating_add(cpu_bytes);
+        entry.version = entry.version.wrapping_add(1).max(1);
+        entry.resident = true;
+        entry.data = Some(asset);
+        entry.cpu_bytes = cpu_bytes;
         self.generation = self.generation.wrapping_add(1).max(1);
         h
     }
@@ -87,40 +107,140 @@ impl<T> SlotTable<T> {
     fn bump_version_without_payload(&mut self, uid: AssetUid) -> u64 {
         let h = self.handle(uid);
         let entry = &mut self.slots[h.slot as usize];
-        entry.1 = entry.1.wrapping_add(1).max(1);
-        entry.2 = None;
-        entry.1
+        self.total_cpu_bytes = self.total_cpu_bytes.saturating_sub(entry.cpu_bytes);
+        entry.version = entry.version.wrapping_add(1).max(1);
+        entry.resident = true;
+        entry.data = None;
+        entry.cpu_bytes = 0;
+        entry.version
     }
 
     fn get(&self, handle: AssetHandle<T>) -> Option<(u64, Arc<T>)> {
-        let (_, ver, data) = self.slots.get(handle.slot as usize)?;
-        data.as_ref().map(|a| (*ver, Arc::clone(a)))
+        let entry = self.slots.get(handle.slot as usize)?;
+        if !entry.resident {
+            return None;
+        }
+        entry.data.as_ref().map(|a| (entry.version, Arc::clone(a)))
     }
 
     fn get_by_uid(&self, uid: AssetUid) -> Option<(u64, Arc<T>)> {
         let &slot = self.uid_to_slot.get(&uid)?;
-        let (_, ver, data) = self.slots.get(slot as usize)?;
-        data.as_ref().map(|a| (*ver, Arc::clone(a)))
+        let entry = self.slots.get(slot as usize)?;
+        if !entry.resident {
+            return None;
+        }
+        entry.data.as_ref().map(|a| (entry.version, Arc::clone(a)))
     }
+
     fn version_by_uid(&self, uid: AssetUid) -> Option<u64> {
         let &slot = self.uid_to_slot.get(&uid)?;
-        let (_, ver, _) = self.slots.get(slot as usize)?;
-        (*ver > 0).then_some(*ver)
+        let entry = self.slots.get(slot as usize)?;
+        (entry.resident && entry.version > 0).then_some(entry.version)
     }
 
     fn version(&self, handle: AssetHandle<T>) -> Option<u64> {
-        let (_, ver, _) = self.slots.get(handle.slot as usize)?;
-        (*ver > 0).then_some(*ver)
+        let entry = self.slots.get(handle.slot as usize)?;
+        (entry.resident && entry.version > 0).then_some(entry.version)
     }
 
     fn release_payload_if_version(&mut self, uid: AssetUid, expected_version: u64) {
         if let Some(&slot) = self.uid_to_slot.get(&uid)
             && let Some(entry) = self.slots.get_mut(slot as usize)
-            && entry.1 == expected_version
+            && entry.resident
+            && entry.version == expected_version
         {
-            entry.2 = None;
+            self.total_cpu_bytes = self.total_cpu_bytes.saturating_sub(entry.cpu_bytes);
+            entry.data = None;
+            entry.cpu_bytes = 0;
         }
     }
+
+    /// Evicts a non-builtin asset slot cleanly while preserving monotonic version numbers
+    /// (preventing ABA stale GPU cache hits on subsequent reload).
+    fn evict(&mut self, uid: AssetUid) -> bool {
+        if builtin_uids::is_builtin(uid) {
+            return false;
+        }
+        let Some(&slot) = self.uid_to_slot.get(&uid) else {
+            return false;
+        };
+        let Some(entry) = self.slots.get_mut(slot as usize) else {
+            return false;
+        };
+        if !entry.resident && entry.data.is_none() {
+            return false;
+        }
+        self.total_cpu_bytes = self.total_cpu_bytes.saturating_sub(entry.cpu_bytes);
+        entry.resident = false;
+        entry.data = None;
+        entry.cpu_bytes = 0;
+        entry.version = entry.version.wrapping_add(1).max(1);
+        self.generation = self.generation.wrapping_add(1).max(1);
+        true
+    }
+
+    fn cpu_bytes_of(&self, uid: AssetUid) -> u64 {
+        self.uid_to_slot
+            .get(&uid)
+            .and_then(|&slot| self.slots.get(slot as usize))
+            .map_or(0, |e| e.cpu_bytes)
+    }
+
+    fn is_resident(&self, uid: AssetUid) -> bool {
+        self.uid_to_slot
+            .get(&uid)
+            .and_then(|&slot| self.slots.get(slot as usize))
+            .is_some_and(|e| e.resident)
+    }
+}
+
+fn estimate_mesh_bytes(m: &MeshAsset) -> u64 {
+    let verts = (m.vertices.len() as u64) * (std::mem::size_of::<MeshVertex>() as u64);
+    let idx = (m.indices.len() as u64) * 4;
+    let weights = m
+        .binding
+        .as_ref()
+        .map_or(0, |b| (b.weights.len() as u64) * 32 + (b.rig.nodes.len() as u64) * 128);
+    verts + idx + weights + (m.submeshes.len() as u64) * 96
+}
+
+fn estimate_texture_bytes(t: &TextureAsset) -> u64 {
+    t.mips.iter().map(|m| m.data.len() as u64).sum()
+}
+
+fn estimate_ibl_bytes(i: &IblAsset) -> u64 {
+    estimate_texture_bytes(&i.skybox)
+        + estimate_texture_bytes(&i.irradiance)
+        + estimate_texture_bytes(&i.prefilter)
+        + estimate_texture_bytes(&i.brdf_lut)
+}
+
+fn estimate_material_bytes(m: &ResolvedMaterialV2) -> u64 {
+    256 + (m.params.len() as u64) * 64 + (m.textures.len() as u64) * 48
+}
+
+fn estimate_animation_bytes(a: &AnimationClipAsset) -> u64 {
+    a.tracks
+        .iter()
+        .map(|t| (t.times.len() as u64) * 4 + (t.values.len() as u64) * 16 + t.target_node.len() as u64)
+        .sum::<u64>()
+        + 64
+}
+
+fn estimate_scene_bytes(s: &SceneAsset) -> u64 {
+    256 + (s.entities.len() as u64) * 256
+}
+
+fn estimate_ui_layout_bytes(u: &UiLayoutAsset) -> u64 {
+    256 + (u.nodes.len() as u64) * 256
+}
+
+fn estimate_behavior_bytes(b: &BehaviorAsset) -> u64 {
+    128 + b.name.len() as u64 + (b.properties.len() as u64) * 64
+}
+
+fn estimate_font_bytes(f: &FontAsset) -> u64 {
+    f.bytes.len() as u64
 }
 
 #[derive(Default)]
@@ -197,53 +317,150 @@ impl AssetStore {
     }
 
     pub fn upsert_mesh(&self, uid: AssetUid, asset: Arc<MeshAsset>) -> AssetHandle<MeshAsset> {
-        self.inner.write().unwrap().meshes.upsert(uid, asset)
+        let bytes = estimate_mesh_bytes(&asset);
+        self.inner.write().unwrap().meshes.upsert(uid, asset, bytes)
     }
     pub fn upsert_texture(
         &self,
         uid: AssetUid,
         asset: Arc<TextureAsset>,
     ) -> AssetHandle<TextureAsset> {
+        let bytes = estimate_texture_bytes(&asset);
         let mut guard = self.inner.write().unwrap();
         guard.texture_dims.insert(uid, [asset.width, asset.height]);
-        guard.textures.upsert(uid, asset)
+        guard.textures.upsert(uid, asset, bytes)
     }
     pub fn upsert_ibl(&self, uid: AssetUid, asset: Arc<IblAsset>) -> AssetHandle<IblAsset> {
-        self.inner.write().unwrap().ibls.upsert(uid, asset)
+        let bytes = estimate_ibl_bytes(&asset);
+        self.inner.write().unwrap().ibls.upsert(uid, asset, bytes)
     }
     pub fn upsert_material(
         &self,
         uid: AssetUid,
         asset: Arc<ResolvedMaterialV2>,
     ) -> AssetHandle<ResolvedMaterialV2> {
-        self.inner.write().unwrap().materials.upsert(uid, asset)
+        let bytes = estimate_material_bytes(&asset);
+        self.inner
+            .write()
+            .unwrap()
+            .materials
+            .upsert(uid, asset, bytes)
     }
     pub fn upsert_animation(
         &self,
         uid: AssetUid,
         asset: Arc<AnimationClipAsset>,
     ) -> AssetHandle<AnimationClipAsset> {
-        self.inner.write().unwrap().animations.upsert(uid, asset)
+        let bytes = estimate_animation_bytes(&asset);
+        self.inner
+            .write()
+            .unwrap()
+            .animations
+            .upsert(uid, asset, bytes)
     }
     pub fn upsert_scene(&self, uid: AssetUid, asset: Arc<SceneAsset>) -> AssetHandle<SceneAsset> {
-        self.inner.write().unwrap().scenes.upsert(uid, asset)
+        let bytes = estimate_scene_bytes(&asset);
+        self.inner.write().unwrap().scenes.upsert(uid, asset, bytes)
     }
     pub fn upsert_ui_layout(
         &self,
         uid: AssetUid,
         asset: Arc<UiLayoutAsset>,
     ) -> AssetHandle<UiLayoutAsset> {
-        self.inner.write().unwrap().ui_layouts.upsert(uid, asset)
+        let bytes = estimate_ui_layout_bytes(&asset);
+        self.inner
+            .write()
+            .unwrap()
+            .ui_layouts
+            .upsert(uid, asset, bytes)
     }
     pub fn upsert_behavior(
         &self,
         uid: AssetUid,
         asset: Arc<BehaviorAsset>,
     ) -> AssetHandle<BehaviorAsset> {
-        self.inner.write().unwrap().behaviors.upsert(uid, asset)
+        let bytes = estimate_behavior_bytes(&asset);
+        self.inner
+            .write()
+            .unwrap()
+            .behaviors
+            .upsert(uid, asset, bytes)
     }
     pub fn upsert_font(&self, uid: AssetUid, asset: Arc<FontAsset>) -> AssetHandle<FontAsset> {
-        self.inner.write().unwrap().fonts.upsert(uid, asset)
+        let bytes = estimate_font_bytes(&asset);
+        self.inner.write().unwrap().fonts.upsert(uid, asset, bytes)
+    }
+
+    /// Evicts a single non-builtin asset's CPU payload and residency flag while keeping its
+    /// slot index stable and monotonic version strictly advancing.
+    pub fn evict_uid(&self, kind: ResourceKind, uid: AssetUid) -> bool {
+        if builtin_uids::is_builtin(uid) {
+            return false;
+        }
+        let mut guard = self.inner.write().unwrap();
+        match kind {
+            ResourceKind::Mesh => guard.meshes.evict(uid),
+            ResourceKind::Texture => guard.textures.evict(uid),
+            ResourceKind::Ibl => guard.ibls.evict(uid),
+            ResourceKind::Material => guard.materials.evict(uid),
+            ResourceKind::AnimationClip => guard.animations.evict(uid),
+            ResourceKind::Scene => guard.scenes.evict(uid),
+            ResourceKind::UiLayout => guard.ui_layouts.evict(uid),
+            ResourceKind::Behavior => guard.behaviors.evict(uid),
+            ResourceKind::Font => guard.fonts.evict(uid),
+            ResourceKind::ShaderLibrary
+            | ResourceKind::WorldManifest
+            | ResourceKind::Section => false,
+        }
+    }
+
+    pub fn is_resident(&self, kind: ResourceKind, uid: AssetUid) -> bool {
+        let guard = self.inner.read().unwrap();
+        match kind {
+            ResourceKind::Mesh => guard.meshes.is_resident(uid),
+            ResourceKind::Texture => guard.textures.is_resident(uid),
+            ResourceKind::Ibl => guard.ibls.is_resident(uid),
+            ResourceKind::Material => guard.materials.is_resident(uid),
+            ResourceKind::AnimationClip => guard.animations.is_resident(uid),
+            ResourceKind::Scene => guard.scenes.is_resident(uid),
+            ResourceKind::UiLayout => guard.ui_layouts.is_resident(uid),
+            ResourceKind::Behavior => guard.behaviors.is_resident(uid),
+            ResourceKind::Font => guard.fonts.is_resident(uid),
+            ResourceKind::ShaderLibrary
+            | ResourceKind::WorldManifest
+            | ResourceKind::Section => false,
+        }
+    }
+
+    pub fn cpu_bytes_of(&self, kind: ResourceKind, uid: AssetUid) -> u64 {
+        let guard = self.inner.read().unwrap();
+        match kind {
+            ResourceKind::Mesh => guard.meshes.cpu_bytes_of(uid),
+            ResourceKind::Texture => guard.textures.cpu_bytes_of(uid),
+            ResourceKind::Ibl => guard.ibls.cpu_bytes_of(uid),
+            ResourceKind::Material => guard.materials.cpu_bytes_of(uid),
+            ResourceKind::AnimationClip => guard.animations.cpu_bytes_of(uid),
+            ResourceKind::Scene => guard.scenes.cpu_bytes_of(uid),
+            ResourceKind::UiLayout => guard.ui_layouts.cpu_bytes_of(uid),
+            ResourceKind::Behavior => guard.behaviors.cpu_bytes_of(uid),
+            ResourceKind::Font => guard.fonts.cpu_bytes_of(uid),
+            ResourceKind::ShaderLibrary
+            | ResourceKind::WorldManifest
+            | ResourceKind::Section => 0,
+        }
+    }
+
+    pub fn total_cpu_bytes(&self) -> u64 {
+        let guard = self.inner.read().unwrap();
+        guard.meshes.total_cpu_bytes
+            + guard.textures.total_cpu_bytes
+            + guard.ibls.total_cpu_bytes
+            + guard.materials.total_cpu_bytes
+            + guard.animations.total_cpu_bytes
+            + guard.scenes.total_cpu_bytes
+            + guard.ui_layouts.total_cpu_bytes
+            + guard.behaviors.total_cpu_bytes
+            + guard.fonts.total_cpu_bytes
     }
 
     /// Inserts or hot-swaps a cooked asset in place without dirtying any scene entities.
@@ -302,8 +519,14 @@ impl AssetStore {
     }
     pub fn mesh_bounds(&self, handle: AssetHandle<MeshAsset>) -> Option<(u64, [f32; 3], [f32; 3])> {
         let guard = self.inner.read().unwrap();
-        let (_, ver, data) = guard.meshes.slots.get(handle.slot as usize)?;
-        data.as_ref().map(|m| (*ver, m.aabb_min, m.aabb_max))
+        let entry = guard.meshes.slots.get(handle.slot as usize)?;
+        if !entry.resident {
+            return None;
+        }
+        entry
+            .data
+            .as_ref()
+            .map(|m| (entry.version, m.aabb_min, m.aabb_max))
     }
     pub fn get_texture(
         &self,
@@ -627,5 +850,34 @@ mod tests {
         assert!(v2 > v1);
         assert_eq!(store.texture_version(uid), Some(v2));
         assert_eq!(tex2.mips[0].data[0], 0xBB);
+    }
+
+    #[test]
+    fn evict_uid_clears_residency_advances_version_monotonically_and_protects_builtins() {
+        let store = AssetStore::default();
+        let base_bytes = store.total_cpu_bytes();
+        let uid = AssetUid::deterministic("test", "evict_mesh");
+        let h = store.upsert_mesh(uid, Arc::new(fallback_cube_mesh()));
+        let (v1, _) = store.get_mesh(h).expect("mesh resident");
+        assert!(store.is_resident(ResourceKind::Mesh, uid));
+        assert!(store.cpu_bytes_of(ResourceKind::Mesh, uid) > 0);
+        assert!(store.total_cpu_bytes() > base_bytes);
+
+        // Builtins cannot be evicted.
+        assert!(!store.evict_uid(ResourceKind::Mesh, builtin_uids::cube_mesh()));
+        assert!(store.is_resident(ResourceKind::Mesh, builtin_uids::cube_mesh()));
+
+        // Evicting user mesh drops CPU bytes and clears residency while keeping slot stable.
+        assert!(store.evict_uid(ResourceKind::Mesh, uid));
+        assert!(!store.is_resident(ResourceKind::Mesh, uid));
+        assert!(store.get_mesh(h).is_none());
+        assert_eq!(store.cpu_bytes_of(ResourceKind::Mesh, uid), 0);
+        assert_eq!(store.total_cpu_bytes(), base_bytes);
+
+        // Reloading into the same handle yields a strictly newer version (ABA immune).
+        let h2 = store.upsert_mesh(uid, Arc::new(fallback_sphere_mesh()));
+        assert_eq!(h2, h);
+        let (v2, _) = store.get_mesh(h2).expect("reloaded mesh resident");
+        assert!(v2 > v1 + 1);
     }
 }
