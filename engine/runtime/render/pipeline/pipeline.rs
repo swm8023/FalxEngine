@@ -15,8 +15,8 @@ use crate::render::DebugViewMode;
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
     DEPTH, FrameGlobals, OFFSCREEN, PipelineExecEnv, SHADOW_DEPTH, SceneTextures,
-    ViewBuildContext, ViewPreparedData, collect_lights, pack_user_globals, post,
-    primary_scene_color_format, shadow,
+    ViewBuildContext, ViewPreparedData, builtin_system_shader_contracts, collect_lights,
+    pack_user_globals, post, primary_scene_color_format, shadow,
     tiles::LightingPath,
     ui,
 };
@@ -244,6 +244,10 @@ impl PbrRenderer {
         if self.shader_index.ensure_library(shaders.library) {
             self.pipeline_cache.clear();
             self.cache.clear_material_bind_groups();
+            self.shader_index.validate_present_contracts(
+                shaders.library,
+                &builtin_system_shader_contracts(),
+            )?;
         }
         let key = self.shader_index.compute_key("skinning", &[])?;
         self.pipeline_cache.warm_compute_keys(device, shaders, [key])
@@ -333,6 +337,10 @@ impl PbrRenderer {
         if self.shader_index.ensure_library(shaders.library) {
             self.pipeline_cache.clear();
             self.cache.clear_material_bind_groups();
+            self.shader_index.validate_present_contracts(
+                shaders.library,
+                &builtin_system_shader_contracts(),
+            )?;
         }
         self.prev_animation_seconds = self.animation_seconds;
         self.animation_seconds += f64::from(frame.pbr_passes[0].dt);
@@ -774,6 +782,7 @@ impl PbrRenderer {
         pipelines: &mut PipelineCache,
     ) -> Result<bool> {
         self.cache.ensure_device(device)?;
+        index.validate_present_contracts(shaders.library, &builtin_system_shader_contracts())?;
         let format = device.surface().format()?;
         let mut keys = HashSet::new();
         FrameQueue::collect(

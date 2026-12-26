@@ -171,6 +171,9 @@ impl Recipe {
         // Let each feature declare its own transient resources into `scene` (e.g. ScreenAO,
         // OpaqueSnapshot, or extension targets) before publishing `SceneTextures` to Blackboard.
         self.prepare_stages(self.stages, extras, post_enabled, graph, view, &mut scene)?;
+        if let Some(post_plan) = view.prepared.post.as_ref() {
+            post::seed_chain_state(graph, &scene, post_plan);
+        }
         graph.blackboard_mut().insert(scene);
         self.add_stage_passes(self.stages, extras, post_enabled, graph, view)
     }

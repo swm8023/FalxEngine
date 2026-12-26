@@ -1,185 +1,158 @@
-//! Shared scheduling and shader bindings for screen-space features.
-//! `effects` declares the ordered steps and `setup` imports per-view history.
+//! Modular screen-space post-processing pipeline driven by `PostChainState` on the RenderGraph
+//! `Blackboard`, per-effect `#[derive(GpuUniform)]` payloads, and `#[derive(RgPassParams)]`
+//! bindings.
 mod effects;
+mod params;
 mod setup;
+
+use crate::fileloader::cooked::ReflectionProbe;
 use crate::fileloader::uid::AssetUid;
 use crate::foundation::math::{Mat4, Vec3};
-use crate::foundation::{CameraPose, Error, Result};
+use crate::foundation::{CameraPose, Result};
 use crate::render::features::{
-    FrameGlobals, PackedLights, PipelineExecEnv, PipelineKey, RenderFeature, SCENE_COLOR,
-    SceneTextures, ShaderIndex, ViewBuildContext,
+    FrameGlobals, PipelineExecEnv, PipelineKey, RenderFeature, SCENE_COLOR, SceneTextures,
+    ShaderIndex, ViewBuildContext, common,
 };
 use crate::render::graph::{
     AttachmentAccess, HistoryFallback, HistoryReuseMode, RenderGraph, ResourceStateFlags, RgHandle,
-    RgHistorySlot, RgRead, RgTextureDesc, TextureTag,
+    RgHistorySlot, RgTextureDesc, RgTextureOrExternal, TextureTag,
 };
-use crate::render::pbr::{PbrDrawItem, PbrPass, matrix_bytes};
+use crate::render::pbr::{PbrDrawItem, PbrPass};
 use crate::render::{ExposureMode, PostProcessSettings as Settings};
 use crate::rhi::gfx;
-use effects::Target;
 pub use effects::*;
+pub use params::*;
 pub(crate) use setup::prepare_view;
 use std::collections::{HashMap, HashSet};
 
-type Size = [u32; 2];
-type Name = &'static str;
-const DEPTH_NAME: Name = "depth_tex";
-const VELOCITY: Name = "velocity";
+pub type Size = [u32; 2];
+const VELOCITY: &str = "velocity";
 pub const TAA_HISTORY_KEY: &str = "post_taa";
 pub const ADAPT_HISTORY_KEY: &str = "post_adapt";
 // Two samples per world cell in the 16³ neighbourhood in dust_vertex.
 pub const DUST_INSTANCES: u32 = 2 * 16 * 16 * 16;
 
-/// Strongly typed logical resource slots shared within the screen-space post-processing chain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PostSlot {
-    Scene,
-    Shadow,
-    Depth,
-    Velocity,
-    OldTaa,
-    OldAdapt,
-    Visibility,
-    ScreenAo,
-    Scatter,
-    Fog,
-    Taa,
-    Bins,
-    Adapt,
-    Lens,
-    Bokeh,
-    Focused,
-    Motion,
-    Bright,
-    Quarter,
-    Eighth,
-    Up,
-    Glow,
-    Moments,
-    Guided,
-    Display,
-    Output,
+pub(super) fn half(size: Size) -> Size {
+    size.map(|x| x.div_ceil(2))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PostFallback {
-    Black,
-    White,
-}
-
-impl PostSlot {
-    pub fn debug_name(self) -> &'static str {
-        match self {
-            Self::Scene => "scene",
-            Self::Shadow => "shadow",
-            Self::Depth => DEPTH_NAME,
-            Self::Velocity => VELOCITY,
-            Self::OldTaa => "old_taa",
-            Self::OldAdapt => "old_adapt",
-            Self::Visibility => "visibility",
-            Self::ScreenAo => "screen_ao",
-            Self::Scatter => "scatter",
-            Self::Fog => "fog",
-            Self::Taa => "taa",
-            Self::Bins => "bins",
-            Self::Adapt => "adapt",
-            Self::Lens => "lens",
-            Self::Bokeh => "bokeh",
-            Self::Focused => "focused",
-            Self::Motion => "motion",
-            Self::Bright => "bright",
-            Self::Quarter => "quarter",
-            Self::Eighth => "eighth",
-            Self::Up => "up",
-            Self::Glow => "glow",
-            Self::Moments => "moments",
-            Self::Guided => "guided",
-            Self::Display => "display",
-            Self::Output => "output",
-        }
-    }
-
-    pub fn fallback(self) -> Option<PostFallback> {
-        match self {
-            Self::OldTaa | Self::Glow | Self::Guided => Some(PostFallback::Black),
-            Self::OldAdapt | Self::Adapt => Some(PostFallback::White),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Step {
-    pub pass_name: Name,
-    pub role: Name,
-    pub dst: PostSlot,
-    pub size: Size,
-    pub inputs: Vec<(Name, PostSlot)>,
-    target: Target,
-    draw_dust: bool,
-}
-
-impl Step {
-    fn format(&self, output: gfx::Format) -> gfx::Format {
-        if self.target == Target::Output {
-            output
-        } else {
-            SCENE_COLOR
-        }
-    }
-}
-
+/// Active screen-space post-processing plan used both for PSO prewarming before surface acquire
+/// and for per-feature pass scheduling. Inactive effects allocate zero textures and zero UBOs.
 #[derive(Default, Clone, Debug)]
 pub struct Plan {
-    pub steps: Vec<Step>,
-    pub geometry: Option<Name>,
+    pub geometry: Option<&'static str>,
+    pub enabled: bool,
+    pub ao: bool,
+    pub ao_full_res: bool,
+    pub fog: bool,
     pub dust: bool,
     pub exterior: bool,
-    ranges: effects::Ranges,
+    pub temporal: bool,
+    pub exposure: bool,
+    pub dof: bool,
+    pub motion_blur: bool,
+    pub bloom: bool,
+    pub flare: bool,
+    pub local_exposure: bool,
+    pub filmic: bool,
 }
 
 impl Plan {
-    pub fn new(s: &Settings, size: Size) -> Self {
-        effects::build(s, size)
+    pub fn new(s: &Settings, _size: Size) -> Self {
+        if !s.enabled() {
+            return Self::default();
+        }
+        let ao = s.ao;
+        let fog = s.fog;
+        let dust = fog && s.dust_intensity > 0.0 && s.fog_sun > 0.0;
+        let exterior = fog && s.exterior_density > 0.0;
+        let temporal = s.taa || s.ssr;
+        let exposure = s.exposure_mode == ExposureMode::Auto;
+        let dof = s.dof;
+        let motion_blur = s.motion_blur;
+        let bloom = s.bloom || s.flare;
+        let flare = s.flare;
+        let local_exposure = s.local_exposure;
+
+        let geometry = if temporal || motion_blur {
+            Some(VELOCITY)
+        } else if ao || fog || dof {
+            Some("pre_depth")
+        } else {
+            None
+        };
+
+        Self {
+            geometry,
+            enabled: true,
+            ao,
+            ao_full_res: s.ao_full_res,
+            fog,
+            dust,
+            exterior,
+            temporal,
+            exposure,
+            dof,
+            motion_blur,
+            bloom,
+            flare,
+            local_exposure,
+            filmic: s.filmic,
+        }
     }
 
     pub fn warm(
         &self,
         shader_index: &ShaderIndex,
-        format: gfx::Format,
+        output_format: gfx::Format,
         scene_color_format: gfx::Format,
         keys: &mut HashSet<PipelineKey>,
     ) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.ao {
+            keys.insert(shader_index.fullscreen_key("post_ao", SCENE_COLOR, &[])?);
+            keys.insert(shader_index.fullscreen_key("post_denoise", SCENE_COLOR, &[])?);
+        }
         if self.exterior {
-            keys.insert(post_key(
-                shader_index,
-                "post_exterior",
-                scene_color_format,
-                false,
-            )?);
+            keys.insert(post_exterior_key(shader_index, scene_color_format)?);
+        }
+        if self.fog {
+            keys.insert(shader_index.fullscreen_key("post_scatter", SCENE_COLOR, &[])?);
+            keys.insert(shader_index.fullscreen_key("post_fog", SCENE_COLOR, &[])?);
         }
         if self.dust {
-            keys.insert(post_key(shader_index, "post_dust", SCENE_COLOR, false)?);
+            keys.insert(post_dust_key(shader_index, SCENE_COLOR)?);
         }
-        for step in &self.steps {
-            keys.insert(post_key(
-                shader_index,
-                step.role,
-                step.format(format),
-                false,
-            )?);
+        if self.temporal {
+            keys.insert(shader_index.fullscreen_key("post_taa", SCENE_COLOR, &[])?);
         }
+        if self.exposure {
+            keys.insert(shader_index.fullscreen_key("post_histogram", SCENE_COLOR, &[])?);
+            keys.insert(shader_index.fullscreen_key("post_adapt", SCENE_COLOR, &[])?);
+        }
+        if self.dof {
+            keys.insert(shader_index.fullscreen_key("post_lens", SCENE_COLOR, &[])?);
+            keys.insert(shader_index.fullscreen_key("post_bokeh", SCENE_COLOR, &[])?);
+            keys.insert(shader_index.fullscreen_key("post_dof", SCENE_COLOR, &[])?);
+        }
+        if self.motion_blur {
+            keys.insert(shader_index.fullscreen_key("post_motion", SCENE_COLOR, &[])?);
+        }
+        if self.bloom {
+            keys.insert(post_bright_key(shader_index, self.flare)?);
+            keys.insert(shader_index.fullscreen_key("post_down", SCENE_COLOR, &[])?);
+            keys.insert(shader_index.fullscreen_key("post_up", SCENE_COLOR, &[])?);
+        }
+        if self.local_exposure {
+            keys.insert(shader_index.fullscreen_key("post_moments", SCENE_COLOR, &[])?);
+            keys.insert(shader_index.fullscreen_key("post_guided", SCENE_COLOR, &[])?);
+        }
+        keys.insert(post_color_key(shader_index, self.filmic)?);
+        keys.insert(post_final_key(shader_index, output_format)?);
         Ok(())
     }
-}
-
-pub fn post_key(
-    shader_index: &ShaderIndex,
-    role: Name,
-    format: gfx::Format,
-    both: bool,
-) -> Result<PipelineKey> {
-    shader_index.post_key(role, format, both)
 }
 
 /// Lightweight per-view temporal metadata; actual history textures are managed by
@@ -211,34 +184,283 @@ impl ViewPostState {
     }
 }
 
-pub struct GeometrySetup {
-    pub role: Name,
-    pub uniform: gfx::Buffer,
+/// RenderGraph Blackboard state carrying the active color chain and optional auxiliary
+/// screen-space targets between independent post-processing `RenderFeature`s.
+#[derive(Clone)]
+pub struct PostChainState {
+    pub color: RgHandle<TextureTag>,
+    pub depth: Option<RgHandle<TextureTag>>,
+    pub velocity: Option<RgHandle<TextureTag>>,
+    pub shadow_atlas: RgHandle<TextureTag>,
+    pub screen_ao: Option<RgHandle<TextureTag>>,
+    pub old_taa: Option<RgHandle<TextureTag>>,
+    pub old_adapt: Option<RgHandle<TextureTag>>,
+    pub auto_exposure: Option<RgHandle<TextureTag>>,
+    pub bloom_glow: Option<RgHandle<TextureTag>>,
+    pub local_guided: Option<RgHandle<TextureTag>>,
+    pub output: RgHandle<TextureTag>,
+    pub output_format: gfx::Format,
 }
 
-impl GeometrySetup {
-    pub fn pipeline(&self, shader_index: &ShaderIndex, both: bool) -> Result<PipelineKey> {
-        shader_index.post_key(self.role, SCENE_COLOR, both)
-    }
+/// Publishes the initial `PostChainState` onto the active view's RenderGraph `Blackboard`.
+pub(crate) fn seed_chain_state(
+    graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
+    scene: &SceneTextures,
+    post: &ViewPostPlan,
+) {
+    graph.blackboard_mut().insert(PostChainState {
+        color: scene.scene_color,
+        depth: scene.prepass_depth,
+        velocity: scene.velocity,
+        shadow_atlas: scene.shadow_atlas,
+        screen_ao: scene.screen_ao,
+        old_taa: post.old_taa,
+        old_adapt: post.old_adapt,
+        auto_exposure: None,
+        bloom_glow: None,
+        local_guided: None,
+        output: scene.output,
+        output_format: scene.output_format,
+    });
+}
+
+pub struct GeometrySetup {
+    pub role: &'static str,
+    pub uniform: gfx::Buffer,
 }
 
 pub struct ExteriorSetup {
     pub pipeline_key: PipelineKey,
-    pub post_uniform: gfx::Buffer,
+    pub params_buf: gfx::Buffer,
     pub depth_handle: RgHandle<TextureTag>,
+}
+
+/// Per-view CPU parameter snapshot used by individual active post features to build their
+/// small `#[derive(GpuUniform)]` payloads on demand.
+#[derive(Clone)]
+pub struct PostFrameParams {
+    pub size: Size,
+    pub vp: Mat4,
+    pub inv_vp: Mat4,
+    pub prev_vp: Mat4,
+    pub eye: [f32; 3],
+    pub near: f32,
+    pub far: f32,
+    pub jitter: [f32; 4],
+    pub dt: f32,
+    pub frame_number: u32,
+    pub valid_taa: bool,
+    pub valid_adapt: bool,
+    pub base_gain: f32,
+    pub use_auto_exposure: f32,
+    pub sun_vp: Mat4,
+    pub sun_dir: Vec3,
+    pub sun_color: Vec3,
+    pub shadow_enabled: bool,
+    pub probe: Option<ReflectionProbe>,
+    pub animation_seconds: f32,
+}
+
+impl PostFrameParams {
+    pub fn ao_uniform(&self, s: &Settings) -> AoParamsGpu {
+        AoParamsGpu {
+            inv_vp: self.inv_vp.to_cols_array_2d(),
+            eye: [self.eye[0], self.eye[1], self.eye[2], 0.0],
+            size: [self.size[0] as f32, self.size[1] as f32, self.near, self.far],
+            ao: [
+                s.ao_strength,
+                s.ao_radius,
+                f32::from(u8::from(s.ao_full_res)),
+                0.0,
+            ],
+            temporal: [
+                (self.frame_number % 65536) as f32,
+                f32::from(u8::from(s.taa)),
+                0.0,
+                0.0,
+            ],
+        }
+    }
+
+    pub fn atmosphere_uniform(&self, s: &Settings) -> AtmosphereParamsGpu {
+        let [r, g, b] = s.fog_color;
+        let [x, y, z] = s.exterior_color;
+        let [low, high] = self.probe.map_or([[0.0; 3]; 2], |p| [p.min, p.max]);
+        AtmosphereParamsGpu {
+            inv_vp: self.inv_vp.to_cols_array_2d(),
+            vp: self.vp.to_cols_array_2d(),
+            sun_vp: self.sun_vp.to_cols_array_2d(),
+            eye: [self.eye[0], self.eye[1], self.eye[2], 0.0],
+            size: [self.size[0] as f32, self.size[1] as f32, self.near, self.far],
+            sun_dir: [
+                self.sun_dir.x,
+                self.sun_dir.y,
+                self.sun_dir.z,
+                f32::from(u8::from(self.shadow_enabled)),
+            ],
+            sun_power: [self.sun_color.x, self.sun_color.y, self.sun_color.z, s.fog_sun],
+            medium: [r, g, b, s.fog_density],
+            air: [
+                s.fog_distance,
+                s.fog_anisotropy,
+                s.dust_intensity,
+                self.animation_seconds,
+            ],
+            exterior: [x, y, z, s.exterior_density],
+            room_min: [low[0], low[1], low[2], f32::from(u8::from(self.probe.is_some()))],
+            room_max: [high[0], high[1], high[2], 0.0],
+            temporal: [
+                (self.frame_number % 65536) as f32,
+                f32::from(u8::from(s.taa)),
+                0.0,
+                0.0,
+            ],
+        }
+    }
+
+    pub fn taa_uniform(&self, s: &Settings) -> TaaParamsGpu {
+        TaaParamsGpu {
+            inv_vp: self.inv_vp.to_cols_array_2d(),
+            prev_vp: self.prev_vp.to_cols_array_2d(),
+            eye: [self.eye[0], self.eye[1], self.eye[2], 0.0],
+            size: [self.size[0] as f32, self.size[1] as f32, self.near, self.far],
+            time: [
+                self.dt.min(0.25),
+                (self.frame_number % 65536) as f32,
+                f32::from(u8::from(self.valid_taa)),
+                if s.taa { s.history_weight } else { 0.0 },
+            ],
+            jitter: self.jitter,
+        }
+    }
+
+    pub fn exposure_uniform(&self, s: &Settings) -> ExposureParamsGpu {
+        ExposureParamsGpu {
+            exposure: [
+                if s.exposure_mode != ExposureMode::Camera {
+                    s.exposure_ev
+                } else {
+                    0.0
+                },
+                s.low_percent,
+                s.high_percent,
+                self.use_auto_exposure,
+            ],
+            adapt: [s.min_ev, s.max_ev, s.speed_up, s.speed_down],
+            timing: [self.dt.min(0.25), f32::from(u8::from(self.valid_adapt)), 0.0, 0.0],
+        }
+    }
+
+    pub fn dof_uniform(&self, s: &Settings) -> DofParamsGpu {
+        DofParamsGpu {
+            inv_vp: self.inv_vp.to_cols_array_2d(),
+            size: [self.size[0] as f32, self.size[1] as f32, self.near, self.far],
+            dof: [s.focal_length, s.focus_distance, s.aperture, s.max_blur],
+        }
+    }
+
+    pub fn motion_blur_uniform(&self, s: &Settings) -> MotionBlurParamsGpu {
+        MotionBlurParamsGpu {
+            inv_vp: self.inv_vp.to_cols_array_2d(),
+            prev_vp: self.prev_vp.to_cols_array_2d(),
+            eye: [self.eye[0], self.eye[1], self.eye[2], 0.0],
+            size: [self.size[0] as f32, self.size[1] as f32, self.near, self.far],
+            jitter: self.jitter,
+            motion: [s.shutter, s.max_trail, self.dt.min(0.25), 0.0],
+        }
+    }
+
+    pub fn bloom_uniform(&self, s: &Settings) -> BloomParamsGpu {
+        BloomParamsGpu {
+            size_gain: [
+                self.size[0] as f32,
+                self.size[1] as f32,
+                self.base_gain,
+                self.use_auto_exposure,
+            ],
+            bloom: [
+                if s.bloom { s.bloom_intensity } else { 0.0 },
+                s.bloom_threshold,
+                s.bloom_knee,
+                s.bloom_radius,
+            ],
+            flare: [
+                s.flare_threshold,
+                if s.flare { s.flare_intensity } else { 0.0 },
+                s.flare_size,
+                0.0,
+            ],
+            flare_tint: [s.flare_tint[0], s.flare_tint[1], s.flare_tint[2], 1.0],
+        }
+    }
+
+    pub fn local_exposure_uniform(&self, s: &Settings) -> LocalExposureParamsGpu {
+        LocalExposureParamsGpu {
+            size: [self.size[0] as f32, self.size[1] as f32, 0.0, 0.0],
+            local_ev: [
+                s.highlight_contrast,
+                s.shadow_contrast,
+                s.local_detail,
+                if s.local_exposure { s.local_radius } else { 0.0 },
+            ],
+            exposure: [self.base_gain, self.use_auto_exposure, 0.0, 0.0],
+        }
+    }
+
+    pub fn color_uniform(&self, s: &Settings) -> ColorParamsGpu {
+        ColorParamsGpu {
+            size: [self.size[0] as f32, self.size[1] as f32, 0.0, 0.0],
+            exposure: [self.base_gain, self.use_auto_exposure, 0.0, 0.0],
+            lens: [
+                if s.vignette { s.vignette_strength } else { 0.0 },
+                if s.chromatic { s.chromatic_strength } else { 0.0 },
+                s.chromatic_start,
+                0.0,
+            ],
+            wb: if s.white_balance {
+                [s.temperature, s.tint, 0.0, 0.0]
+            } else {
+                [6500.0, 0.0, 0.0, 0.0]
+            },
+            saturation: if s.grading { s.saturation } else { [1.0; 4] },
+            contrast: if s.grading { s.contrast } else { [1.0; 4] },
+            gamma: if s.grading { s.gamma } else { [1.0; 4] },
+            gain: if s.grading { s.gain } else { [1.0; 4] },
+            offset: if s.grading { s.offset } else { [0.0; 4] },
+            local_ev: [
+                s.highlight_contrast,
+                s.shadow_contrast,
+                s.local_detail,
+                if s.local_exposure { s.local_radius } else { 0.0 },
+            ],
+        }
+    }
+
+    pub fn final_uniform(&self, s: &Settings) -> FinalParamsGpu {
+        FinalParamsGpu {
+            size: [self.size[0] as f32, self.size[1] as f32, 0.0, 0.0],
+            finish: [
+                if s.grain { s.grain_strength } else { 0.0 },
+                s.grain_size,
+                if s.sharpen { s.sharpen_strength } else { 0.0 },
+                s.sharpen_limit,
+            ],
+            timing: [(self.frame_number % 65536) as f32, 0.0, 0.0, 0.0],
+        }
+    }
 }
 
 pub struct ViewPostPlan {
     pub plan: Plan,
     pub next: ViewPostState,
-    pub post_uniform: gfx::Buffer,
+    pub frame: PostFrameParams,
+    pub atmosphere_buf: Option<gfx::Buffer>,
     pub geometry: Option<GeometrySetup>,
     pub exterior: Option<ExteriorSetup>,
     pub old_taa: Option<RgHandle<TextureTag>>,
     pub old_adapt: Option<RgHandle<TextureTag>>,
     pub ssr_history: Option<RgHandle<TextureTag>>,
     pub has_shadow_sun: bool,
-    handles: Option<HashMap<PostSlot, RgHandle<TextureTag>>>,
 }
 
 impl ViewPostPlan {
@@ -273,136 +495,6 @@ pub fn jitter(n: u32, size: Size) -> [f32; 2] {
     ]
 }
 
-fn vec4(buf: &mut Vec<u8>, v: [f32; 4]) {
-    for x in v {
-        buf.extend_from_slice(&x.to_le_bytes());
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_uniforms(
-    pass: &PbrPass,
-    state: &ViewPostState,
-    old: Option<&ViewPostState>,
-    valid_taa: bool,
-    valid_adapt: bool,
-    format: gfx::Format,
-    lights: &PackedLights,
-    seconds: f32,
-) -> (Vec<u8>, Vec<u8>) {
-    let s = &pass.post_process;
-    let prev = old.unwrap_or(state);
-    let j = [
-        state.jitter[0],
-        state.jitter[1],
-        prev.jitter[0],
-        prev.jitter[1],
-    ];
-    let mut geometry = Vec::with_capacity(144);
-    geometry.extend_from_slice(&matrix_bytes(state.vp));
-    geometry.extend_from_slice(&matrix_bytes(prev.vp));
-    vec4(&mut geometry, j);
-    let mut buf = Vec::with_capacity(720);
-    buf.extend_from_slice(&matrix_bytes(state.vp.inverse()));
-    buf.extend_from_slice(&matrix_bytes(prev.vp));
-    let c = state.camera;
-    let t = s.flare_tint;
-    let srgb = matches!(format, gfx::Format::Rgba8 | gfx::Format::Bgra8);
-    let gain = |enabled, v| if enabled { v } else { 0.0 };
-    for row in [
-        [c.eye[0], c.eye[1], c.eye[2], pass.exposure],
-        [state.size[0] as f32, state.size[1] as f32, c.near, c.far],
-        [
-            pass.dt.min(0.25),
-            (state.number % 65536) as f32,
-            f32::from(u8::from(valid_taa)),
-            gain(s.taa, s.history_weight),
-        ],
-        j,
-        [s.ao_strength, s.ao_radius, s.ao_full_res as u8 as f32, 0.0],
-        [
-            gain(s.exposure_mode != ExposureMode::Camera, s.exposure_ev),
-            s.low_percent,
-            s.high_percent,
-            (s.exposure_mode == ExposureMode::Auto) as u8 as f32,
-        ],
-        [s.min_ev, s.max_ev, s.speed_up, s.speed_down],
-        [s.focal_length, s.focus_distance, s.aperture, s.max_blur],
-        [s.shutter, s.max_trail, 0.0, 0.0],
-        [
-            gain(s.bloom, s.bloom_intensity),
-            s.bloom_threshold,
-            s.bloom_knee,
-            s.bloom_radius,
-        ],
-        [
-            s.flare_threshold,
-            gain(s.flare, s.flare_intensity),
-            s.flare_size,
-            0.0,
-        ],
-        [t[0], t[1], t[2], 1.0],
-        [
-            gain(s.vignette, s.vignette_strength),
-            gain(s.chromatic, s.chromatic_strength),
-            s.chromatic_start,
-            0.0,
-        ],
-        if s.white_balance {
-            [s.temperature, s.tint, 0.0, 0.0]
-        } else {
-            [6500.0, 0.0, 0.0, 0.0]
-        },
-        if s.grading { s.saturation } else { [1.; 4] },
-        if s.grading { s.contrast } else { [1.; 4] },
-        if s.grading { s.gamma } else { [1.; 4] },
-        if s.grading { s.gain } else { [1.; 4] },
-        if s.grading { s.offset } else { [0.; 4] },
-        [
-            gain(s.grain, s.grain_strength),
-            s.grain_size,
-            gain(s.sharpen, s.sharpen_strength),
-            s.sharpen_limit,
-        ],
-        [
-            srgb as u8 as f32,
-            f32::from(u8::from(valid_adapt)),
-            s.filmic as u8 as f32,
-            s.taa as u8 as f32,
-        ],
-    ] {
-        vec4(&mut buf, row);
-    }
-    buf.extend_from_slice(&matrix_bytes(lights.shadow_vp));
-    let [r, g, b] = s.fog_color;
-    let [x, y, z] = s.exterior_color;
-    let probe = pass.environment.probe;
-    let [low, high] = probe.map_or([[0.; 3]; 2], |p| [p.min, p.max]);
-    for row in [
-        lights
-            .sun_dir
-            .extend(lights.shadow_enabled as u8 as f32)
-            .to_array(),
-        lights.sun_color.extend(s.fog_sun).to_array(),
-        [r, g, b, s.fog_density],
-        [s.fog_distance, s.fog_anisotropy, s.dust_intensity, seconds],
-        [x, y, z, s.exterior_density],
-        [low[0], low[1], low[2], probe.is_some() as u8 as f32],
-        [high[0], high[1], high[2], 0.],
-        [
-            s.highlight_contrast,
-            s.shadow_contrast,
-            s.local_detail,
-            gain(s.local_exposure, s.local_radius),
-        ],
-    ] {
-        vec4(&mut buf, row);
-    }
-    buf.extend_from_slice(&matrix_bytes(state.vp));
-    debug_assert_eq!(buf.len(), 720);
-    (buf, geometry)
-}
-
 /// Returns an object's previous-frame model matrix only when camera and mesh history are continuous.
 pub fn previous_model(
     previous: Option<&ViewPostState>,
@@ -415,184 +507,6 @@ pub fn previous_model(
         .and_then(|h| h.models.get(&obj.object_key))
         .filter(|m| m.0 == obj.mesh.uid)
         .map(|m| m.1)
-}
-
-enum StepInput {
-    Graph(Name, RgRead<TextureTag>),
-    Fallback(Name, PostFallback),
-}
-
-impl StepInput {
-    fn binding_name(&self) -> Name {
-        match self {
-            Self::Graph(name, _) | Self::Fallback(name, _) => *name,
-        }
-    }
-}
-
-fn schedule_post_step<'g, 'e>(
-    graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
-    shader_index: &ShaderIndex,
-    step: &Step,
-    handles: &mut HashMap<PostSlot, RgHandle<TextureTag>>,
-    dst_handle: RgHandle<TextureTag>,
-    dst_format: gfx::Format,
-    post_uniform: gfx::Buffer,
-    dust_key: Option<PipelineKey>,
-) -> Result<()> {
-    let pipe_key = post_key(shader_index, step.role, dst_format, false)?;
-    let mut pass = graph.add_raster_pass(step.pass_name);
-    let mut resolved_inputs = Vec::with_capacity(step.inputs.len());
-    for &(binding_name, logical_input) in &step.inputs {
-        if let Some(&handle) = handles.get(&logical_input) {
-            let tok = pass.read_texture(handle, ResourceStateFlags::SHADER_READ_PS);
-            resolved_inputs.push(StepInput::Graph(binding_name, tok));
-        } else if let Some(fb) = logical_input.fallback() {
-            resolved_inputs.push(StepInput::Fallback(binding_name, fb));
-        } else {
-            return Err(Error(format!(
-                "missing input '{}' for post step '{}'",
-                logical_input.debug_name(),
-                step.role
-            )));
-        }
-    }
-    pass.use_color_target(0, dst_handle, AttachmentAccess::WriteOverwrite);
-    pass.execute(move |ctx| {
-        let bindings = ctx.build_named_bind_group(
-            |env| {
-                let pipe = &env.pipelines[&pipe_key];
-                pipe.group0()
-            },
-            |res, env, binder| {
-                binder.bind_external_buffer("post", &post_uniform);
-                binder.bind_sampler("post_sampler", &env.globals.clamp_sampler);
-                for inp in &resolved_inputs {
-                    let view = match inp {
-                        StepInput::Graph(_, tok) => res.texture_srv(*tok)?,
-                        StepInput::Fallback(_, PostFallback::Black) => &env.globals.black_view,
-                        StepInput::Fallback(_, PostFallback::White) => &env.globals.white_view,
-                    };
-                    binder.bind_texture(inp.binding_name(), view);
-                }
-                Ok(())
-            },
-        )?;
-        let dust_bindings = if let Some(dk) = dust_key {
-            Some((
-                dk,
-                ctx.build_named_bind_group(
-                    |env| {
-                        let pipe = &env.pipelines[&dk];
-                        pipe.group0()
-                    },
-                    |res, env, binder| {
-                        binder.bind_external_buffer("post", &post_uniform);
-                        for inp in &resolved_inputs {
-                            let view = match inp {
-                                StepInput::Graph(_, tok) => res.texture_srv(*tok)?,
-                                StepInput::Fallback(_, PostFallback::Black) => {
-                                    &env.globals.black_view
-                                }
-                                StepInput::Fallback(_, PostFallback::White) => {
-                                    &env.globals.white_view
-                                }
-                            };
-                            binder.bind_texture(inp.binding_name(), view);
-                        }
-                        Ok(())
-                    },
-                )?,
-            ))
-        } else {
-            None
-        };
-        let (rp, env) = ctx.split_raster_and_env()?;
-        rp.set_pipeline(&env.pipelines[&pipe_key].raw);
-        rp.set_bind_group(0, &bindings);
-        rp.draw(0..3, 0..1);
-        if let Some((dk, dust_bg)) = dust_bindings {
-            rp.set_pipeline(&env.pipelines[&dk].raw);
-            rp.set_bind_group(0, &dust_bg);
-            rp.draw(0..6, 0..DUST_INSTANCES);
-        }
-        Ok(())
-    });
-    handles.insert(step.dst, dst_handle);
-    Ok(())
-}
-
-/// Per-view virtual textures shared across the sibling feature scopes.
-/// Seed from the scene blackboard only once, after all features have prepared their targets.
-fn post_handles(
-    scene: &SceneTextures,
-    old_taa: Option<RgHandle<TextureTag>>,
-    old_adapt: Option<RgHandle<TextureTag>>,
-) -> HashMap<PostSlot, RgHandle<TextureTag>> {
-    let mut handles = HashMap::with_capacity(24);
-    handles.insert(PostSlot::Scene, scene.scene_color);
-    handles.insert(PostSlot::Shadow, scene.shadow_atlas);
-    for (slot, handle) in [
-        (PostSlot::Depth, scene.prepass_depth),
-        (PostSlot::Velocity, scene.velocity),
-        (PostSlot::OldTaa, old_taa),
-        (PostSlot::OldAdapt, old_adapt),
-    ] {
-        if let Some(h) = handle {
-            handles.insert(slot, h);
-        }
-    }
-    handles
-}
-
-fn schedule_feature<'g, 'e>(
-    graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
-    shader_index: &ShaderIndex,
-    post: &mut ViewPostPlan,
-    range: std::ops::Range<usize>,
-) -> Result<()> {
-    let scene = graph.blackboard().require::<SceneTextures>()?;
-    let handles = post
-        .handles
-        .get_or_insert_with(|| post_handles(scene, post.old_taa, post.old_adapt));
-    let (screen_ao, output, output_format) = (scene.screen_ao, scene.output, scene.output_format);
-    for step in &post.plan.steps[range] {
-        let dst = match step.target {
-            Target::Output => output,
-            Target::ScreenAo => {
-                screen_ao.ok_or_else(|| Error("AO requires a prepared ScreenAO target".into()))?
-            }
-            _ => graph.create_texture(
-                format!("Post_{}", step.dst.debug_name()),
-                RgTextureDesc::d2(step.size[0], step.size[1], SCENE_COLOR),
-            ),
-        };
-        let history = match step.target {
-            Target::TaaHistory => Some(post.next.taa_slot),
-            Target::ExposureHistory => Some(post.next.adapt_slot),
-            _ => None,
-        };
-        if let Some(slot) = history {
-            graph.extract_history(dst, slot, ResourceStateFlags::SHADER_READ_PS)?;
-        }
-        let fmt = step.format(output_format);
-        let dust_key = if step.draw_dust && post.has_shadow_sun {
-            Some(post_key(shader_index, "post_dust", fmt, false)?)
-        } else {
-            None
-        };
-        schedule_post_step(
-            graph,
-            shader_index,
-            step,
-            handles,
-            dst,
-            fmt,
-            post.post_uniform.clone(),
-            dust_key,
-        )?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

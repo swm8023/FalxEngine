@@ -29,8 +29,8 @@ pub use handle::{
 pub use history::{HistoryRegistry, RgPersistentTexture};
 pub use params::{
     FrameBindGroupCache, GpuUniform, NameBindCollector, ParamSlotKind, ParamSlotSchema,
-    RgParamBinder, RgPassParams, SystemShaderContract, UniformFieldLayout, UniformLayout,
-    validate_pass_contract,
+    RgBoundTextureOrExternal, RgParamBinder, RgPassParams, RgTextureOrExternal,
+    SystemShaderContract, UniformFieldLayout, UniformLayout, validate_pass_contract,
 };
 pub use pass::{
     BarrierKind, ColorTargetBinding, DependencyKind, DepthStencilBinding, GraphEdge,

@@ -64,6 +64,21 @@ impl Blackboard {
         self.get::<T>()
             .ok_or_else(|| Error(format!("missing blackboard entry {}", type_name::<T>())))
     }
+
+    pub fn get_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        let id = TypeId::of::<T>();
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(entry) = scope.get_mut(&id) {
+                return entry.downcast_mut::<T>();
+            }
+        }
+        None
+    }
+
+    pub fn require_mut<T: 'static>(&mut self) -> Result<&mut T> {
+        self.get_mut::<T>()
+            .ok_or_else(|| Error(format!("missing blackboard entry {}", type_name::<T>())))
+    }
 }
 
 /// Trait implemented by reusable parameter blocks fetched automatically from the scoped Blackboard.

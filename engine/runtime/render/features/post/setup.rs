@@ -1,8 +1,8 @@
 //! Explicit per-view post-processing preparation (jittered projection, geometry targets,
 //! and keyed cross-frame histories) invoked during `ViewPrepare` before `Recipe::build_view`.
 use super::*;
+use crate::foundation::Error;
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_view(
     graph: &mut RenderGraph<'_, PipelineExecEnv<'_>>,
     view: &mut ViewBuildContext<'_>,
@@ -53,15 +53,15 @@ fn prepare_view_post(
     let continuous_prev =
         prev_post_state.filter(|last| last.size == size && continuous(last.camera, pass.camera));
     let number = continuous_prev.map_or(0, |h| h.number.wrapping_add(1));
-    let j = if s.taa { jitter(number, size) } else { [0.; 2] };
+    let j = if s.taa { jitter(number, size) } else { [0.0; 2] };
     let base = view.view_proj;
-    let vp = Mat4::from_translation(Vec3::new(j[0] * 2., -j[1] * 2., 0.)) * base;
+    let vp = Mat4::from_translation(Vec3::new(j[0] * 2.0, -j[1] * 2.0, 0.0)) * base;
 
     let mut next = ViewPostState {
         taa_slot,
         adapt_slot,
-        wrote_taa: !plan.ranges.temporal.is_empty(),
-        wrote_adapt: !plan.ranges.exposure.is_empty(),
+        wrote_taa: plan.temporal,
+        wrote_adapt: plan.exposure,
         camera: pass.camera,
         size,
         vp,
@@ -106,17 +106,38 @@ fn prepare_view_post(
             (None, false)
         };
 
-    let (post_bytes, geom_bytes) = build_uniforms(
-        pass,
-        &next,
-        continuous_prev,
+    let (prev_vp, prev_jitter) = continuous_prev.map_or((vp, j), |p| (p.vp, p.jitter));
+    let jitter_vec = [j[0], j[1], prev_jitter[0], prev_jitter[1]];
+    let ev_bias = if s.exposure_mode != ExposureMode::Camera {
+        s.exposure_ev
+    } else {
+        0.0
+    };
+    let base_gain = pass.exposure.max(0.0) * ev_bias.exp2();
+    let use_auto_exposure = f32::from(u8::from(s.exposure_mode == ExposureMode::Auto));
+
+    let frame = PostFrameParams {
+        size,
+        vp,
+        inv_vp: vp.inverse(),
+        prev_vp,
+        eye: pass.camera.eye,
+        near: pass.camera.near,
+        far: pass.camera.far,
+        jitter: jitter_vec,
+        dt: pass.dt,
+        frame_number: number,
         valid_taa,
         valid_adapt,
-        view.output_format,
-        &view.lights,
+        base_gain,
+        use_auto_exposure,
+        sun_vp: view.lights.shadow_vp,
+        sun_dir: view.lights.sun_dir,
+        sun_color: view.lights.sun_color,
+        shadow_enabled: view.lights.shadow_enabled,
+        probe: pass.environment.probe,
         animation_seconds,
-    );
-    let post_uniform = view.resources.uniform(device, &post_bytes)?;
+    };
 
     let geometry = if let Some(role) = plan.geometry {
         if role == VELOCITY {
@@ -126,8 +147,22 @@ fn prepare_view_post(
                 .map(|o| (o.object_key, (o.mesh.uid, o.model)))
                 .collect();
         }
-        let uniform = view.resources.uniform(device, &geom_bytes)?;
+        let geom_ubo = GeometryViewGpu {
+            vp: vp.to_cols_array_2d(),
+            prev_vp: prev_vp.to_cols_array_2d(),
+            jitter: jitter_vec,
+        };
+        let uniform = view.resources.uniform_pod(device, &geom_ubo)?;
         Some(GeometrySetup { role, uniform })
+    } else {
+        None
+    };
+
+    // Share one uploaded AtmosphereParamsGpu across exterior, fog scatter, fog composite, and dust.
+    let need_atmosphere = plan.fog || (plan.exterior && pass.environment.probe.is_some());
+    let atmosphere_buf = if need_atmosphere {
+        let ubo = frame.atmosphere_uniform(s);
+        Some(view.resources.uniform_pod(device, &ubo)?)
     } else {
         None
     };
@@ -135,14 +170,12 @@ fn prepare_view_post(
     let exterior = if plan.exterior && pass.environment.probe.is_some() {
         let depth_handle = prepass_depth
             .ok_or_else(|| Error("post_exterior requires prepass depth texture".into()))?;
+        let params_buf = atmosphere_buf
+            .clone()
+            .ok_or_else(|| Error("missing atmosphere uniform for post_exterior".into()))?;
         Some(ExteriorSetup {
-            pipeline_key: post_key(
-                view.shader_index,
-                "post_exterior",
-                scene_color_format,
-                false,
-            )?,
-            post_uniform: post_uniform.clone(),
+            pipeline_key: post_exterior_key(view.shader_index, scene_color_format)?,
+            params_buf,
             depth_handle,
         })
     } else {
@@ -153,13 +186,13 @@ fn prepare_view_post(
     Ok(ViewPostPlan {
         plan,
         next,
-        post_uniform,
+        frame,
+        atmosphere_buf,
         geometry,
         exterior,
         old_taa,
         old_adapt,
         ssr_history,
         has_shadow_sun: view.lights.shadow_enabled,
-        handles: None,
     })
 }

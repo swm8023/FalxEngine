@@ -10,6 +10,7 @@ use syn::{
 enum FieldKind {
     ReadVs,
     ReadPs,
+    ReadPsOrExternal,
     ReadCs,
     ReadInput,
     UavCs,
@@ -82,6 +83,8 @@ fn parse_field_attr(field: &syn::Field) -> syn::Result<ParsedField> {
                         FieldKind::ReadVs
                     } else if path.is_ident("read_ps") || path.is_ident("read_srv") {
                         FieldKind::ReadPs
+                    } else if path.is_ident("read_ps_or_external") {
+                        FieldKind::ReadPsOrExternal
                     } else if path.is_ident("read_cs") {
                         FieldKind::ReadCs
                     } else if path.is_ident("read_input") {
@@ -254,6 +257,33 @@ fn expand_rg_pass_params(input: DeriveInput) -> syn::Result<TokenStream2> {
                 write_stmts.push(quote! {
                     let view = ctx.texture_srv(bound.#ident)?;
                     binder.bind_texture(#bname, view);
+                });
+                schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::Texture }));
+            }
+            FieldKind::ReadPsOrExternal => {
+                bound_fields.push(quote! { pub #ident: #crate_path::RgBoundTextureOrExternal });
+                declare_stmts.push(quote! {
+                    #ident: match self.#ident {
+                        #crate_path::RgTextureOrExternal::Graph(handle) => {
+                            #crate_path::RgBoundTextureOrExternal::Graph(
+                                pass.read_texture(handle, #crate_path::ResourceStateFlags::SHADER_READ_PS)
+                            )
+                        }
+                        #crate_path::RgTextureOrExternal::External(view) => {
+                            #crate_path::RgBoundTextureOrExternal::External(view)
+                        }
+                    }
+                });
+                write_stmts.push(quote! {
+                    match &bound.#ident {
+                        #crate_path::RgBoundTextureOrExternal::Graph(read) => {
+                            let view = ctx.texture_srv(*read)?;
+                            binder.bind_texture(#bname, view);
+                        }
+                        #crate_path::RgBoundTextureOrExternal::External(view) => {
+                            binder.bind_external_texture(#bname, view);
+                        }
+                    }
                 });
                 schema_stmts.push(push_slot(quote! { #crate_path::ParamSlotKind::Texture }));
             }
