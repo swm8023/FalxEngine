@@ -17,7 +17,7 @@ use crate::render::features::{
     DEPTH, FrameGlobals, OFFSCREEN, PipelineExecEnv, SHADOW_DEPTH, SceneTextures,
     ViewBuildContext, ViewPreparedData, collect_lights, pack_user_globals, post,
     primary_scene_color_format, shadow,
-    tiles::{LightingPath, TileProgram},
+    tiles::LightingPath,
     ui,
 };
 use crate::render::graph::{RenderGraphCache, ResourceStateFlags, RgCaptureMode, RgTextureDesc};
@@ -241,7 +241,12 @@ impl PbrRenderer {
     #[cfg(any(target_arch = "wasm32", feature = "native-editor"))]
     pub(crate) fn warm_skinning(&mut self, device: &dyn gpu::Device, shaders: PbrShaders<'_>) -> Result<()> {
         self.cache.ensure_device(device)?;
-        self.cache.skinning.warm(device, shaders)
+        if self.shader_index.ensure_library(shaders.library) {
+            self.pipeline_cache.clear();
+            self.cache.clear_material_bind_groups();
+        }
+        let key = self.shader_index.compute_key("skinning", &[])?;
+        self.pipeline_cache.warm_compute_keys(device, shaders, [key])
     }
 
     #[cfg(any(target_arch = "wasm32", feature = "native-editor"))]
@@ -495,7 +500,7 @@ impl PbrRenderer {
                     TargetKind::Texture => format!("OffscreenView_{view_idx}"),
                 };
                 graph.with_scope(scope_name, |g| -> Result<()> {
-                    crate::render::skinning::schedule(g, queued.skinning);
+                    crate::render::skinning::schedule(g, &self.shader_index, queued.skinning)?;
                     let shadow_atlas = atlas.import(g);
                     let output_handle = g.import_texture(
                         "Output",
@@ -809,10 +814,16 @@ impl PbrRenderer {
             self.animation_seconds as f32,
             &mut keys,
         )?;
-        if self.pipeline_cache.tiles.is_none() && features.views.iter().any(|v| v.lighting.tiled())
-        {
-            let tiles = TileProgram::new(device, shaders, &mut self.pipeline_cache)?;
-            self.pipeline_cache.tiles = Some(tiles);
+        let mut compute_keys = Vec::new();
+        if features.views.iter().any(|v| v.lighting.tiled()) {
+            compute_keys.push(self.shader_index.compute_key("build_light_tiles", &[])?);
+        }
+        if features.views.iter().any(|v| !v.skinning.is_empty()) {
+            compute_keys.push(self.shader_index.compute_key("skinning", &[])?);
+        }
+        if !compute_keys.is_empty() {
+            self.pipeline_cache
+                .warm_compute_keys(device, shaders, compute_keys)?;
         }
         for ui_pass in &frame.ui_passes {
             if ui_pass.draw_list.is_empty() {

@@ -4,9 +4,11 @@
 pub mod index;
 pub mod pipeline_cache;
 
-pub use index::ShaderIndex;
-pub use pipeline_cache::{ObjectGroupKind, Pipeline, PipelineCache, PipelineKey, StencilMode};
-pub(crate) use pipeline_cache::effective_to_gpu_layout_entry;
+pub use index::{ShaderIndex, SystemPipelineState};
+pub use pipeline_cache::{
+    ComputePipelineEntry, ComputePipelineKey, ObjectGroupKind, Pipeline, PipelineCache,
+    PipelineKey, StencilMode,
+};
 
 use crate::fileloader::{
     shader::Stage,

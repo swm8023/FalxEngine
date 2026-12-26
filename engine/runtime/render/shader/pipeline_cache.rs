@@ -11,7 +11,7 @@ use crate::fileloader::{
     shader_v2::{CompiledVariant, ShaderEntry, effective_layout_groups_v2},
 };
 use crate::foundation::{Error, Result};
-use crate::render::features::{GBUFFER_FORMATS, VERTEX_STRIDE, tiles};
+use crate::render::features::{GBUFFER_FORMATS, VERTEX_STRIDE};
 use crate::render::scene_draw::{DRAW_INSTANCE_VERTEX_LAYOUT, PREV_POSITION_VERTEX_LAYOUT};
 use crate::rhi::{gfx, gpu};
 use std::collections::{HashMap, HashSet};
@@ -70,6 +70,21 @@ impl StencilMode {
             }
         }
     }
+}
+
+/// Complete Shader 2.0 compute pipeline cache key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ComputePipelineKey {
+    pub shader_idx: u16,
+    pub variant_idx: u16,
+}
+
+/// Compiled compute pipeline plus reflected `@group(0)` layout and bindings.
+pub struct ComputePipelineEntry {
+    pub raw: gpu::ComputePipeline,
+    pub layout: gpu::BindGroupLayout,
+    pub bindings: Vec<Binding>,
+    pub workgroup_size: [u32; 3],
 }
 
 /// Complete Shader 2.0 graphics pipeline cache key (supports zero-compile runtime render state swaps).
@@ -139,13 +154,14 @@ type RasterKey = (
     StencilMode,
 );
 
-/// On-demand + prewarmable graphics pipeline cache assigning structured `pso_sort_id`s
-/// grouped by shared `PipelineLayout`, plus O(1) Blake3-keyed RHI `gpu::ShaderModule` reuse.
+/// On-demand + prewarmable graphics and compute pipeline cache assigning structured
+/// `pso_sort_id`s grouped by shared `PipelineLayout`, plus O(1) Blake3-keyed RHI
+/// `gpu::ShaderModule` reuse.
 #[derive(Default)]
 pub struct PipelineCache {
-    pub(crate) tiles: Option<tiles::TileProgram>,
     shader_modules: HashMap<([u8; 32], String, [u32; 3]), gpu::ShaderModule>,
     pipelines: HashMap<PipelineKey, Pipeline>,
+    compute_pipelines: HashMap<ComputePipelineKey, ComputePipelineEntry>,
     pending_draws: HashSet<PipelineKey>,
     background: bool,
     layout_ids: HashMap<Vec<usize>, u16>,
@@ -162,9 +178,9 @@ impl PipelineCache {
     }
 
     pub fn clear(&mut self) {
-        self.tiles = None;
         self.shader_modules.clear();
         self.pipelines.clear();
+        self.compute_pipelines.clear();
         self.pending_draws.clear();
         self.background = false;
         self.layout_ids.clear();
@@ -195,10 +211,109 @@ impl PipelineCache {
         self.shader_modules.len()
     }
 
-    pub(crate) fn tile_program(&self) -> Result<&tiles::TileProgram> {
-        self.tiles
-            .as_ref()
-            .ok_or_else(|| Error("missing light grid compute pipeline".into()))
+    pub fn compute(&self, key: &ComputePipelineKey) -> Result<&ComputePipelineEntry> {
+        self.compute_pipelines.get(key).ok_or_else(|| {
+            Error(format!(
+                "missing compute pipeline ({}, {})",
+                key.shader_idx, key.variant_idx
+            ))
+        })
+    }
+
+    pub fn compute_entry(
+        &self,
+        key: &ComputePipelineKey,
+    ) -> Result<(&gpu::ComputePipeline, &gpu::BindGroupLayout, &[Binding])> {
+        let entry = self.compute(key)?;
+        Ok((&entry.raw, &entry.layout, &entry.bindings))
+    }
+
+    pub fn fullscreen_entry(
+        &self,
+        key: &PipelineKey,
+    ) -> Result<(&gfx::GraphicsPipeline, &gpu::BindGroupLayout, &[Binding])> {
+        let pipe = self.pipelines.get(key).ok_or_else(|| {
+            Error(format!(
+                "missing graphics pipeline ({}, {})",
+                key.shader_idx, key.variant_idx
+            ))
+        })?;
+        let (layout0, bindings0) = pipe.group0()?;
+        Ok((&pipe.raw, layout0, bindings0))
+    }
+
+    pub fn warm_compute_keys(
+        &mut self,
+        device: &dyn gpu::Device,
+        shaders: PbrShaders<'_>,
+        keys: impl IntoIterator<Item = ComputePipelineKey>,
+    ) -> Result<()> {
+        for key in keys {
+            self.get_or_build_compute(device, shaders, key)?;
+        }
+        Ok(())
+    }
+
+    pub fn get_or_build_compute(
+        &mut self,
+        device: &dyn gpu::Device,
+        shaders: PbrShaders<'_>,
+        key: ComputePipelineKey,
+    ) -> Result<&ComputePipelineEntry> {
+        if !self.compute_pipelines.contains_key(&key) {
+            let built = self.build_compute_pipeline(device, shaders, key)?;
+            self.compute_pipelines.insert(key, built);
+        }
+        self.compute(&key)
+    }
+
+    fn build_compute_pipeline(
+        &mut self,
+        device: &dyn gpu::Device,
+        shaders: PbrShaders<'_>,
+        key: ComputePipelineKey,
+    ) -> Result<ComputePipelineEntry> {
+        let shader = shaders
+            .library
+            .shaders
+            .get(key.shader_idx as usize)
+            .ok_or_else(|| Error(format!("invalid compute shader index {}", key.shader_idx)))?;
+        let variant = shader
+            .variants
+            .get(key.variant_idx as usize)
+            .ok_or_else(|| {
+                Error(format!(
+                    "invalid compute variant index {} on shader '{}'",
+                    key.variant_idx, shader.name
+                ))
+            })?;
+        let stage = shaders.stage(variant, Stage::Compute)?;
+        let raw_wg = variant
+            .stages
+            .iter()
+            .find(|s| s.kind == Stage::Compute)
+            .map_or([1, 1, 1], |s| s.workgroup_size);
+        let workgroup_size = [raw_wg[0].max(1), raw_wg[1].max(1), raw_wg[2].max(1)];
+        let label = format!("{}:{}", shader.name, variant.role);
+        let module = self.get_or_create_shader_module(device, &label, &stage, workgroup_size)?;
+        let groups = effective_layout_groups_v2(&variant.role, &variant.bindings);
+        let entries: Vec<_> = groups
+            .first()
+            .map(|g| g.iter().map(effective_to_gpu_layout_entry).collect())
+            .unwrap_or_default();
+        let layout = device.bind_group_layout(&entries)?;
+        let raw = device.compute_pipeline(&gpu::ComputePipelineDesc {
+            label: &label,
+            shader: stage.as_gpu(&module),
+            layout: std::slice::from_ref(&layout),
+            workgroup_size,
+        })?;
+        Ok(ComputePipelineEntry {
+            raw,
+            layout,
+            bindings: variant.bindings.clone(),
+            workgroup_size,
+        })
     }
 
     pub fn get(&self, key: &PipelineKey) -> Option<&Pipeline> {
