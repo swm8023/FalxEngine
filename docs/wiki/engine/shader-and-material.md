@@ -91,9 +91,21 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 
 [Shader Cook](../../../engine/tools/cli/shader_cook.rs) 以 Shader 为单位生成单条目 `FLXSHD02` 文件。内置 Surface 和 System 使用引擎的 `build/shader-cache/<platform>/`，工程 Shader 使用工程的 `.falx/cache/shaders/<platform>/`。索引按 UID 与请求的变体组合查找对象。命中时验证编译器版本、平台与质量、清单和源文件内容、[WESL 解析器实际读取的模块](../../../engine/tools/shader-build/v2/inputs.rs)及产物摘要。修改公共模块会使依赖它的条目失效。只有材质关键字组合变化时，Surface 可复用相同 Pass 及关键字取值的编译结果。
 
-[Web 编辑器](../../../engine/editor/ui/src/core/shaderDelivery.ts) 先加载随编辑器构建的内置库，再请求 `GET /api/shaders/manifest`。手动更新单个 Shader 时附加 `?uid=<uid>`。浏览器对比当前 Wasm 中已装入的条目，仅对缺失或有变化的对象发起 GET。服务端协商 Brotli 或 gzip。每个文件按解压后的 SHA-256 验证，完整清单装入时统一构建候选库。Web 客户端使用 `no-store`，失败批次中暂时保留已验证的部分以便重试。成功装入后释放这些下载数据。
+[Web 编辑器](../../../engine/editor/ui/src/core/shaderDelivery.ts) 启动时使用随应用构建的内置库。工程请求 `GET /api/shaders/manifest?base=1` 取得 System、Lit 和 Unlit 的项目变体清单。[编辑器流送队列](../../../engine/editor/web/asset_stream.rs) 按各世界实际持有的材质租约汇总 Surface UID。网格准备系统持有已解析材质的 CPU 租约，几何和纹理另持有 GPU 租约。材质从缓存重新启用时同样更新需求。需要新的自定义程序时按 `?uid=<uid>` 补取。热更新与整批重试用 `include` 指定仍在使用的程序。材质面板查询候选列表，只有当前检查的材质额外持有需求。Windows 编辑器通过原生宿主获取签名基础库和单程序补丁。
+
+浏览器对比当前 Wasm 中已装入的条目，仅对缺失或有变化的对象发起 GET。服务端协商 Brotli 或 gzip。浏览器按解压后的 SHA-256 核对文件。基础清单整批提交，单个程序可独立更新。Web 客户端使用 `no-store`，批量下载失败时暂时保留本批已验证的部分以便重试。成功装入后释放这些下载数据。
 
 [发布打包](../../../engine/tools/cli/project_assets.rs) 按目标平台、光照路径和材质关键字筛选变体，复用对应的 Cook 文件，去掉编辑器 UI Schema，按 Stage Blob 摘要去重并重映射索引，生成一个发布库。Web、Windows 和 Android 沿用各自的打包方式。客户端仍按设备与可见绘制列表创建 GPU 管线。
+
+## 网格档位与材质槽
+
+`MeshRenderer` 保存基础网格、后续档位的 `lod_meshes` 和 `material_overrides`。单档模型不要求额外的 LOD 组件。LOD 决定当前目标档，几何文件描述绘制段及各段使用的稳定 `slot_id`。同一网格可以使用多个材质，多个绘制段也可以共享一个槽。
+
+例如 LOD0 有 Body、Weapon 两个槽，LOD1 的绘制段顺序相反。为 Weapon 配置一次材质即可跨档复用。若只有 LOD1 需要低成本的身体材质，给 Body 增加 `lod = 1` 的覆盖。目标几何没有的槽不会产生读取，清除例外后恢复继承。
+
+[槽位解析](../../../engine/runtime/fileloader/cooked.rs)按玩法覆盖、组件覆盖、旧版位置数组、网格默认材质的顺序取值。在同一层内优先查询指定档位的覆盖。旧数组中的空位仍保留原索引。网格成品用版本 5 保存槽位，旧模型按兼容路径读取。
+
+[渲染准备](../../../engine/runtime/scene/streaming/lod_cut.rs)先读所选几何，再解析实际命中的材质。需要的贴图来自已解析材质的纹理绑定。材质继承关系用于构建，父材质 UID 不会作为贴图下载。切档时保留上一份可用的绑定，目标几何、材质和纹理满足各自阶段后再提交。只做 CPU 骨骼采样不触发这条绘制链。
 
 ## 从材质到绘制管线
 

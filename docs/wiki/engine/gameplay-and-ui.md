@@ -104,11 +104,18 @@ impl GameplayHost for Behavior {
 
 ## Play 的启动和帧循环
 
-1. 编辑器读取磁盘上的行为声明和 UI，调用 `POST /api/gameplay/build`。编译失败时保留编辑状态，修正后可再次 Play。成功时安装项目工厂，从当前未保存场景创建 `WORLD_PLAY`。
-2. 每帧更新输入，预布局 UI，处理命中测试、焦点和控件事件。就绪的行为按顺序执行 `on_start`，再接收 `on_ui_event` 和 `on_update`。回调返回的错误会进入 `PlayStatus::Faulted`。
-3. [帧循环](../../../engine/runtime/application/application.rs)运行 `World::update`，再布局并提取绘制数据。`ctx.world.ecs` 指向当前 World，`ctx.world.systems` 可注册参与帧更新的系统。
-4. `ctx.load_scene(...)` 延迟切图，旧实例收到 `on_stop`，新地图有独立的 World 和行为实例。`ctx.instance` 对应的 `GameInstance` 在同次 Play 内保留。不能跨图复用实体句柄。 [编辑器流送队列](../../../engine/editor/web/asset_stream.rs)在目标地图激活后检查资源是否仍驻留。返回已访问的地图时，仍驻留的资源可复用，被回收的资源会重新请求。
-5. 点击停止或按 `Shift+Esc` 销毁运行世界，恢复编辑场景、相机和撤销栈。会话中代码版本固定，下次 Play 才采用新编译的项目。
+1. 点击 Play 后才取路径映射并编译或复用匹配版本的玩法模块。准备期间可以停止。取消后到达的异步回调不得启动会话。
+2. 当前场景的未保存快照通过[公共分区器](../../../engine/tools/resource-build/partition/partition.rs)进入独立的 `WORLD_PLAY`。远处尚未挂载的 Cell 内部没有可供玩法查询的 Entity。另一场景作为跳转目标时只保存 UID。
+3. [PlaySession](../../../engine/runtime/gameplay/session.rs) 按生效的实体和 UI 实例查找行为。页面按放置实例生成身份。找不到某个布局时，依赖它的行为等到就绪再进入 `on_start`，其他行为继续更新。退出时执行 `on_stop`，重新挂载后可以创建新实例。
+4. 每帧处理输入、布局、控件事件、行为和延迟命令。最终布局决定当前可见图片和字体需求。渲染与动画在数据到达后更新绑定。运行时可以单独请求页面，卸载时撤回需求。
+5. `ctx.load_scene(...)` 保留现有世界直至目标入口准备好。替换时旧行为退出，新的世界实例拥有独立的实体身份，`GameInstance` 跨地图保留。停止 Play 后回到编辑世界，相机、选择和撤销历史保持独立。
+
+### 行为如何声明需求
+
+- `// @property destination asset` 和 `soft_asset:Mesh` 等属性用于保存引用。指向其他地图的属性不会自动触发切图。显式声明为 `hard_asset:Mesh` 的属性由行为持有对应的 CPU 资源。属性值仍使用 `{"asset":"…"}`。
+- 游戏通过组件决定要播放哪个动作。[准备系统](../../../engine/runtime/scene/streaming/demand.rs)申请数据并维护持有权，[动画采样](../../../engine/runtime/scene/animation.rs)只读取已经绑定的片段。需要从隐藏模型手动采样骨骼时，在采样帧调用 `ctx.prepare_pose(source, mesh_uid, clip_uid)`。该意图只申请 CPU 网格和片段。
+- `preload_group`、`preload_cpu_group` 可以提前申请一组资源。命名组按世界和请求者隔离。通过 `group_progress` 查询，通过 `release_group` 释放。在切换动作或换装时可以保留旧表现，等待目标就绪。
+- `ctx.scene_progress()` 统计当前场景准备所需的目标，排除页面图片、隐藏 Rig 采样和无关预取。确实需要阻塞的玩法可以检查 `required_failed` 并调用 `retry_scene_assets()`。单独文件可调用 `retry_asset(uid, kind)`。见[玩法接口](../../../engine/runtime/gameplay/api.rs)。
 
 ## 触控与大学书房漫游
 
