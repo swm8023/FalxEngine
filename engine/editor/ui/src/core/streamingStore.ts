@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { useEditorStore } from "./editorStore";
 
-export type StreamingBoxStatus =
+export type SectionBoxStatus =
   | "unloaded"
   | "loading_section"
   | "stage2_loaded"
@@ -24,9 +24,10 @@ export interface StreamingBudgetSnapshot {
 export interface StreamingBoxSnapshot {
   section_id: number;
   label: string;
-  source_sub_level: string | null;
   bucket_range: number;
-  status: StreamingBoxStatus;
+  always_loaded: boolean;
+  is_manual: boolean;
+  status: SectionBoxStatus;
   manual_pin_count: number;
   force_unloaded: boolean;
   last_distance: number;
@@ -45,6 +46,7 @@ export interface StreamingDataLayerSnapshot {
 
 export interface StreamingGroupSnapshot {
   group_id: number;
+  parent_group_id: number | null;
   is_split: boolean;
   self_ready: boolean;
   ready_children: number;
@@ -82,13 +84,6 @@ export interface ProjectAnalysisSummary {
     entity_count: number;
     estimated_bytes: number;
   }>;
-  sub_levels: Array<{
-    scene_uid: string;
-    path: string;
-    section_count: number;
-    entity_count: number;
-    estimated_bytes: number;
-  }>;
   large_asset_warnings: Array<{
     uid: string;
     path: string;
@@ -118,7 +113,6 @@ interface StreamingStoreState {
   setMode: (cameraEnabled: boolean, loadAll: boolean, radiusScale: number) => void;
   pinSection: (sectionId: number, pin: boolean) => void;
   unloadSection: (sectionId: number) => void;
-  pinSubLevel: (uid: string, pin: boolean) => void;
   setDataLayer: (name: string, active: boolean) => void;
   evictUnused: () => void;
   runAnalyze: (platform?: "web" | "dx12" | "vulkan" | "android") => Promise<void>;
@@ -153,12 +147,6 @@ export const useStreamingStore = create<StreamingStoreState>((set, get) => ({
   unloadSection: (sectionId) => {
     const bridge = useEditorStore.getState().bridge;
     bridge?.unloadStreamingSection?.(sectionId);
-    get().refresh();
-  },
-
-  pinSubLevel: (uid, pin) => {
-    const bridge = useEditorStore.getState().bridge;
-    bridge?.pinStreamingSubLevel?.(uid, pin);
     get().refresh();
   },
 

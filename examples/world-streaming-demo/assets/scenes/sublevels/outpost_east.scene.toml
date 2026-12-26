@@ -9,7 +9,7 @@ next_id = 4
 id = 1
 [entities.components]
 "falx.hierarchy" = {}
-"falx.lod_group" = { entry_lod = 1, levels = [{ materials = ["c3000003-0000-4000-8000-000000000005"], mesh = "0f49af50-face-53e6-9701-4e87a9a05912", threshold = 50.0 }, { materials = ["c3000003-0000-4000-8000-000000000007"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 200.0 }], max_range = 200.0 }
+"falx.lod" = { entry_lod = 1, levels = [{ materials = ["c3000003-0000-4000-8000-000000000005"], mesh = "0f49af50-face-53e6-9701-4e87a9a05912", threshold = 50.0 }, { materials = ["c3000003-0000-4000-8000-000000000007"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 200.0 }], lod_range = 200.0, parent_group = 20 }
 "falx.mesh_renderer" = { materials = ["c3000003-0000-4000-8000-000000000007"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49" }
 "falx.name" = { value = "EastOutpost_Tower" }
 "falx.transform" = { scale = [12.0, 20.0, 12.0], translation = [0.0, 10.0, 0.0] }
@@ -18,7 +18,7 @@ id = 1
 id = 2
 [entities.components]
 "falx.hierarchy" = { order = 1 }
-"falx.lod_group" = { levels = [{ materials = ["c3000003-0000-4000-8000-000000000006"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 64.0 }], max_range = 64.0 }
+"falx.lod" = { levels = [{ materials = ["c3000003-0000-4000-8000-000000000006"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 64.0 }], lod_range = 64.0 }
 "falx.mesh_renderer" = { materials = ["c3000003-0000-4000-8000-000000000006"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49" }
 "falx.name" = { value = "EastOutpost_Crate" }
 "falx.transform" = { rotation = [0.0, 0.25, 0.0], scale = [3.0, 3.0, 3.0], translation = [10.0, 1.8, 8.0] }
@@ -28,7 +28,7 @@ id = 3
 [entities.components]
 "falx.data_layers" = { layers = ["night_lights"] }
 "falx.hierarchy" = { order = 2 }
-"falx.lod_group" = { levels = [{ materials = ["c3000003-0000-4000-8000-000000000009"], mesh = "0f49af50-face-53e6-9701-4e87a9a05912", threshold = 128.0 }], max_range = 128.0 }
+"falx.lod" = { levels = [{ materials = ["c3000003-0000-4000-8000-000000000009"], mesh = "0f49af50-face-53e6-9701-4e87a9a05912", threshold = 128.0 }] }
 "falx.mesh_renderer" = { cast_shadow = false, materials = ["c3000003-0000-4000-8000-000000000009"], mesh = "0f49af50-face-53e6-9701-4e87a9a05912", receive_shadow = false }
 "falx.name" = { value = "EastOutpost_NightBeacon" }
 "falx.transform" = { scale = [3.2, 3.2, 3.2], translation = [0.0, 23.0, 0.0] }

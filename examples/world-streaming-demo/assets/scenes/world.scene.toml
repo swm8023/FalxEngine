@@ -3,7 +3,7 @@ version = 1
 uid = "c3000001-0000-4000-8000-000000000001"
 kind = "scene"
 name = "World Streaming Benchmark"
-next_id = 16
+next_id = 20
 
 [world_partition]
 data_layers = [
@@ -14,48 +14,56 @@ data_layers = [
 [[entities]]
 id = 1
 [entities.components]
-"falx.environment" = { ambient_color = [0.24, 0.28, 0.36], ambient_intensity = 0.55 }
 "falx.hierarchy" = {}
-"falx.name" = { value = "Environment" }
+"falx.name" = { value = "Persistent" }
+"falx.section_box" = { mode = "persistent" }
 "falx.transform" = {}
 
 [[entities]]
 id = 2
 [entities.components]
-"falx.hierarchy" = { order = 1 }
+"falx.environment" = { ambient_color = [0.24, 0.28, 0.36], ambient_intensity = 0.55 }
+"falx.hierarchy" = { parent = 1 }
+"falx.name" = { value = "Environment" }
+"falx.transform" = {}
+
+[[entities]]
+id = 3
+[entities.components]
+"falx.hierarchy" = { order = 1, parent = 1 }
 "falx.light" = { kind = "directional", inner_cone = 0.3, intensity = 3.4, range = 500.0 }
 "falx.name" = { value = "SunLight" }
 "falx.transform" = { rotation = [-0.85, -0.45, 0.0], translation = [0.0, 120.0, 0.0] }
 
 [[entities]]
-id = 3
+id = 4
 [entities.components]
 "falx.camera" = { exposure = 1.05, eye = [0.0, 55.0, 320.0], far = 2000.0, fov_y = 0.78, look_at = [0.0, 14.0, 0.0], near = 0.5 }
-"falx.hierarchy" = { order = 2 }
+"falx.hierarchy" = { order = 2, parent = 1 }
 "falx.name" = { value = "MainCamera" }
 "falx.transform" = { translation = [0.0, 55.0, 320.0] }
 
 [[entities]]
-id = 4
+id = 5
 [entities.components]
-"falx.hierarchy" = { order = 3 }
+"falx.hierarchy" = { order = 3, parent = 1 }
 "falx.load_mode" = { mode = "always_resident" }
 "falx.mesh_renderer" = { cast_shadow = false, materials = ["c3000003-0000-4000-8000-000000000001"], mesh = "348872f9-be24-5367-b82f-097f98255ae6" }
 "falx.name" = { value = "WorldGround" }
 "falx.transform" = { scale = [1600.0, 1.0, 1600.0] }
 
 [[entities]]
-id = 5
+id = 6
 [entities.components]
 "falx.behaviors" = { bindings = [{ key = 1, behavior = "c3000005-0000-4000-8000-000000000001" }] }
-"falx.hierarchy" = { order = 4 }
+"falx.hierarchy" = { order = 4, parent = 1 }
 "falx.name" = { value = "WorldTourController" }
 "falx.transform" = {}
 
 [[entities]]
-id = 6
+id = 7
 [entities.components]
-"falx.hierarchy" = { order = 5 }
+"falx.hierarchy" = { order = 5, parent = 1 }
 "falx.load_mode" = { mode = "always_resident" }
 "falx.mesh_renderer" = { materials = ["c3000003-0000-4000-8000-000000000011"], mesh = "0f49af50-face-53e6-9701-4e87a9a05912" }
 "falx.name" = { value = "PrewarmedHiddenBeacon" }
@@ -63,9 +71,17 @@ id = 6
 "falx.visibility" = { value = false }
 
 [[entities]]
-id = 7
+id = 8
 [entities.components]
-"falx.hierarchy" = { order = 6 }
+"falx.hierarchy" = { order = 1 }
+"falx.name" = { value = "Streaming" }
+"falx.section_box" = {}
+"falx.transform" = {}
+
+[[entities]]
+id = 9
+[entities.components]
+"falx.hierarchy" = { parent = 8 }
 "falx.load_mode" = {}
 "falx.mesh_renderer" = { materials = ["c3000003-0000-4000-8000-000000000010"], mesh = "0f49af50-face-53e6-9701-4e87a9a05912" }
 "falx.name" = { value = "HiddenCodexShowcase" }
@@ -73,63 +89,90 @@ id = 7
 "falx.visibility" = { value = false }
 
 [[entities]]
-id = 8
+id = 10
 [entities.components]
-"falx.hierarchy" = { order = 7 }
-"falx.hlod_proxy" = { group_id = 10, max_range = 800.0, own_bounds = [[0.0, 14.0, 0.0], 20.0], split_threshold = 200.0 }
+"falx.hierarchy" = { order = 1, parent = 8 }
+"falx.lod" = { bounds_override = [[0.0, 14.0, 0.0], 200.0], levels = [{ materials = ["c3000003-0000-4000-8000-000000000002"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 900.0 }], lod_range = 900.0, represents_group = 100, split_threshold = 420.0 }
 "falx.mesh_renderer" = { materials = ["c3000003-0000-4000-8000-000000000002"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49" }
-"falx.name" = { value = "CentralTower_Proxy" }
+"falx.name" = { value = "WorldDistrict_HLOD1" }
+"falx.transform" = { scale = [24.0, 32.0, 24.0], translation = [0.0, 16.0, 0.0] }
+
+[[entities]]
+id = 11
+[entities.components]
+"falx.hierarchy" = { order = 2, parent = 8 }
+"falx.lod" = { bounds_override = [[0.0, 14.0, 0.0], 20.0], levels = [{ materials = ["c3000003-0000-4000-8000-000000000002"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 420.0 }], lod_range = 420.0, parent_group = 100, represents_group = 10, split_threshold = 200.0 }
+"falx.mesh_renderer" = { materials = ["c3000003-0000-4000-8000-000000000002"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49" }
+"falx.name" = { value = "CentralTower_HLOD0" }
 "falx.transform" = { scale = [16.0, 28.0, 16.0], translation = [0.0, 14.0, 0.0] }
 
 [[entities]]
-id = 9
+id = 12
 [entities.components]
-"falx.hierarchy" = { order = 8 }
-"falx.lod_group" = { entry_lod = 2, levels = [{ materials = ["c3000003-0000-4000-8000-000000000005"], mesh = "0f49af50-face-53e6-9701-4e87a9a05912", threshold = 40.0 }, { materials = ["c3000003-0000-4000-8000-000000000004"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 100.0 }, { materials = ["c3000003-0000-4000-8000-000000000003"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 200.0 }], max_range = 200.0, replaces_group = 10 }
+"falx.hierarchy" = { order = 3, parent = 8 }
+"falx.lod" = { entry_lod = 2, levels = [{ materials = ["c3000003-0000-4000-8000-000000000005"], mesh = "0f49af50-face-53e6-9701-4e87a9a05912", threshold = 40.0 }, { materials = ["c3000003-0000-4000-8000-000000000004"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 100.0 }, { materials = ["c3000003-0000-4000-8000-000000000003"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 200.0 }], lod_range = 200.0, parent_group = 10 }
 "falx.mesh_renderer" = { materials = ["c3000003-0000-4000-8000-000000000003"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49" }
 "falx.name" = { value = "CentralTower_Detail" }
 "falx.transform" = { scale = [14.0, 28.0, 14.0], translation = [0.0, 14.0, 0.0] }
 
 [[entities]]
-id = 10
+id = 13
 [entities.components]
-"falx.hierarchy" = { order = 9 }
-"falx.lod_group" = { levels = [{ materials = ["c3000003-0000-4000-8000-000000000006"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 64.0 }], max_range = 64.0 }
+"falx.hierarchy" = { order = 4, parent = 8 }
+"falx.lod" = { bounds_override = [[180.0, 10.0, -40.0], 20.0], levels = [{ materials = ["c3000003-0000-4000-8000-000000000002"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 420.0 }], lod_range = 420.0, parent_group = 100, represents_group = 20, split_threshold = 200.0 }
+"falx.mesh_renderer" = { materials = ["c3000003-0000-4000-8000-000000000002"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49" }
+"falx.name" = { value = "OutpostEast_HLOD0" }
+"falx.transform" = { scale = [14.0, 22.0, 14.0], translation = [180.0, 10.0, -40.0] }
+
+[[entities]]
+id = 14
+[entities.components]
+"falx.hierarchy" = { order = 5, parent = 8 }
+"falx.lod" = { bounds_override = [[-180.0, 10.0, -40.0], 20.0], levels = [{ materials = ["c3000003-0000-4000-8000-000000000002"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 420.0 }], lod_range = 420.0, parent_group = 100, represents_group = 30, split_threshold = 200.0 }
+"falx.mesh_renderer" = { materials = ["c3000003-0000-4000-8000-000000000002"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49" }
+"falx.name" = { value = "OutpostWest_HLOD0" }
+"falx.transform" = { scale = [14.0, 22.0, 14.0], translation = [-180.0, 10.0, -40.0] }
+
+[[entities]]
+id = 15
+[entities.components]
+"falx.hierarchy" = { order = 6, parent = 8 }
+"falx.lod" = { levels = [{ materials = ["c3000003-0000-4000-8000-000000000006"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 64.0 }], lod_range = 64.0 }
 "falx.mesh_renderer" = { materials = ["c3000003-0000-4000-8000-000000000006"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49" }
 "falx.name" = { value = "NearProp_CrateLeft" }
 "falx.transform" = { rotation = [0.0, 0.3, 0.0], scale = [3.5, 3.5, 3.5], translation = [-12.0, 2.0, 14.0] }
 
 [[entities]]
-id = 11
+id = 16
 [entities.components]
-"falx.hierarchy" = { order = 10 }
-"falx.lod_group" = { levels = [{ materials = ["c3000003-0000-4000-8000-000000000006"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 64.0 }], max_range = 64.0 }
+"falx.hierarchy" = { order = 7, parent = 8 }
+"falx.lod" = { levels = [{ materials = ["c3000003-0000-4000-8000-000000000006"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", threshold = 64.0 }], lod_range = 64.0 }
 "falx.mesh_renderer" = { materials = ["c3000003-0000-4000-8000-000000000006"], mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49" }
 "falx.name" = { value = "NearProp_CrateRight" }
 "falx.transform" = { rotation = [0.0, -0.4, 0.0], scale = [3.5, 3.5, 3.5], translation = [12.0, 2.0, 14.0] }
 
 [[entities]]
-id = 12
+id = 17
 [entities.components]
 "falx.data_layers" = { layers = ["night_lights"] }
-"falx.hierarchy" = { order = 11 }
-"falx.lod_group" = { levels = [{ materials = ["c3000003-0000-4000-8000-000000000009"], mesh = "0f49af50-face-53e6-9701-4e87a9a05912", threshold = 128.0 }], max_range = 128.0 }
+"falx.hierarchy" = { order = 8, parent = 8 }
+"falx.lod" = { levels = [{ materials = ["c3000003-0000-4000-8000-000000000009"], mesh = "0f49af50-face-53e6-9701-4e87a9a05912", threshold = 128.0 }] }
 "falx.mesh_renderer" = { cast_shadow = false, materials = ["c3000003-0000-4000-8000-000000000009"], mesh = "0f49af50-face-53e6-9701-4e87a9a05912", receive_shadow = false }
 "falx.name" = { value = "NightBeacon_Central" }
 "falx.transform" = { scale = [4.0, 4.0, 4.0], translation = [0.0, 31.0, 0.0] }
 
 [[entities]]
-id = 13
+id = 18
 [entities.components]
-"falx.hierarchy" = { order = 12 }
-"falx.name" = { value = "SubLevel_OutpostEast" }
-"falx.sub_level" = { data_layers = ["outpost_detail"], max_range = 200.0, proxy_materials = ["c3000003-0000-4000-8000-000000000002"], proxy_max_range = 800.0, proxy_mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", scene = "c3000001-0000-4000-8000-000000000002" }
+"falx.hierarchy" = { order = 9, parent = 8 }
+"falx.level_ref" = { data_layers = ["outpost_detail"], scene = "c3000001-0000-4000-8000-000000000002" }
+"falx.name" = { value = "LevelRef_OutpostEast" }
 "falx.transform" = { translation = [180.0, 0.0, -40.0] }
 
 [[entities]]
-id = 14
+id = 19
 [entities.components]
-"falx.hierarchy" = { order = 13 }
-"falx.name" = { value = "SubLevel_OutpostWest" }
-"falx.sub_level" = { data_layers = ["outpost_detail"], max_range = 200.0, proxy_materials = ["c3000003-0000-4000-8000-000000000002"], proxy_max_range = 800.0, proxy_mesh = "d7b6e9ed-5167-5e12-8de7-6ee235e18c49", scene = "c3000001-0000-4000-8000-000000000003" }
+"falx.hierarchy" = { order = 10, parent = 8 }
+"falx.level_ref" = { data_layers = ["outpost_detail"], scene = "c3000001-0000-4000-8000-000000000003" }
+"falx.name" = { value = "LevelRef_OutpostWest" }
 "falx.transform" = { translation = [-180.0, 0.0, -40.0] }

@@ -898,12 +898,6 @@ export class EditorEngineBridge implements EngineBridge {
     engine.call("editor_streaming_unload_section", sectionId);
   }
 
-  pinStreamingSubLevel(uid: string, pin: boolean): void {
-    const engine = this.engine;
-    if (!engine) return;
-    engine.call("editor_streaming_pin_sub_level", uid, pin);
-  }
-
   setStreamingDataLayer(name: string, active: boolean): void {
     const engine = this.engine;
     if (!engine) return;

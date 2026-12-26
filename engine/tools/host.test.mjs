@@ -355,10 +355,10 @@ id = 1
   exports.editor_pending_scene_deps();
   assert.ok(JSON.parse(textOut()).includes(mesh), "opening the destination must now request its mesh");
 
-  bootstrap.files[scenePath] += `"falx.sub_level" = { scene = "${next}", max_range = 200.0 }\n`;
+  bootstrap.files[scenePath] += `"falx.level_ref" = { scene = "${next}" }\n`;
   input(JSON.stringify(bootstrap));
   assert.equal(exports.editor_open_bootstrap(), 0, error());
-  assert.ok(JSON.parse(textOut()).includes(mesh), "an explicit SubLevel must still load its mesh");
+  assert.ok(JSON.parse(textOut()).includes(mesh), "an explicit LevelRef must still load its mesh");
 });
 
 test("zstd-decoder Wasm decodes FLXZ0001 and raw RFC 8878 frames and passes uncompressed payloads through", async () => {

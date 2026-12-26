@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { useStreamingStore, type StreamingBoxStatus } from "@/core/streamingStore";
+import { useStreamingStore, type SectionBoxStatus } from "@/core/streamingStore";
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
@@ -8,7 +8,7 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-function statusBadgeStyle(status: StreamingBoxStatus): React.CSSProperties {
+function statusBadgeStyle(status: SectionBoxStatus): React.CSSProperties {
   switch (status) {
     case "pinned":
       return { background: "#2563eb33", color: "#93c5fd", border: "1px solid #3b82f688" };
@@ -63,7 +63,6 @@ export function StreamingPanel() {
   const setMode = useStreamingStore((s) => s.setMode);
   const pinSection = useStreamingStore((s) => s.pinSection);
   const unloadSection = useStreamingStore((s) => s.unloadSection);
-  const pinSubLevel = useStreamingStore((s) => s.pinSubLevel);
   const setDataLayer = useStreamingStore((s) => s.setDataLayer);
   const evictUnused = useStreamingStore((s) => s.evictUnused);
   const runAnalyze = useStreamingStore((s) => s.runAnalyze);
@@ -83,23 +82,6 @@ export function StreamingPanel() {
     const range = Number(bucketFilter);
     return snapshot.boxes.filter((b) => Math.round(b.bucket_range) === Math.round(range));
   }, [snapshot, bucketFilter]);
-
-  const subLevels = useMemo(() => {
-    if (!snapshot) return [];
-    const seen = new Map<string, { uid: string; count: number; pinned: boolean }>();
-    for (const b of snapshot.boxes) {
-      if (!b.source_sub_level) continue;
-      const cur = seen.get(b.source_sub_level) ?? {
-        uid: b.source_sub_level,
-        count: 0,
-        pinned: false,
-      };
-      cur.count += 1;
-      cur.pinned = cur.pinned || b.status === "pinned";
-      seen.set(b.source_sub_level, cur);
-    }
-    return Array.from(seen.values());
-  }, [snapshot]);
 
   return (
     <div
@@ -214,7 +196,7 @@ export function StreamingPanel() {
                 cursor: "pointer",
               }}
             >
-              {t === "sections" ? "分桶与 SubLevel" : t === "groups" ? "Proxy 切分组" : "Analyze 报告"}
+              {t === "sections" ? "Section Box" : t === "groups" ? "HLOD 切分组" : "Analyze 报告"}
             </button>
           ))}
         </div>
@@ -255,45 +237,22 @@ export function StreamingPanel() {
         </div>
       )}
 
-      {/* DataLayer & SubLevel Quick Controls */}
-      {snapshot?.is_partitioned && (snapshot.data_layers.length > 0 || subLevels.length > 0) && (
+      {/* DataLayer Quick Controls */}
+      {snapshot?.is_partitioned && snapshot.data_layers.length > 0 && (
         <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center", fontSize: 11 }}>
-          {snapshot.data_layers.length > 0 && (
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <span style={{ color: "#94a3b8" }}>DataLayers:</span>
-              {snapshot.data_layers.map((dl) => (
-                <label key={dl.id} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                  <input
-                    type="checkbox"
-                    checked={dl.active}
-                    onChange={(e) => setDataLayer(dl.name, e.target.checked)}
-                  />
-                  {dl.name}
-                </label>
-              ))}
-            </div>
-          )}
-          {subLevels.length > 0 && (
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <span style={{ color: "#94a3b8" }}>SubLevels:</span>
-              {subLevels.map((sl) => (
-                <button
-                  key={sl.uid}
-                  onClick={() => pinSubLevel(sl.uid, !sl.pinned)}
-                  style={{
-                    padding: "2px 6px",
-                    borderRadius: 4,
-                    border: "1px solid #475569",
-                    background: sl.pinned ? "#1d4ed855" : "#1e293b",
-                    color: "#e2e8f0",
-                    cursor: "pointer",
-                  }}
-                >
-                  {sl.pinned ? "Unpin" : "Pin"} SubLevel ({sl.uid.slice(0, 8)} · {sl.count}盒)
-                </button>
-              ))}
-            </div>
-          )}
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <span style={{ color: "#94a3b8" }}>DataLayers:</span>
+            {snapshot.data_layers.map((dl) => (
+              <label key={dl.id} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <input
+                  type="checkbox"
+                  checked={dl.active}
+                  onChange={(e) => setDataLayer(dl.name, e.target.checked)}
+                />
+                {dl.name}
+              </label>
+            ))}
+          </div>
         </div>
       )}
 
@@ -303,7 +262,7 @@ export function StreamingPanel() {
           {!snapshot?.is_partitioned ? (
             <div style={{ color: "#94a3b8", padding: 12 }}>
               当前场景为单文件常驻模式（Section 0 零迁移路径）。在 <code>.scene.toml</code> 中开启{" "}
-              <code>[world_partition]</code> 或添加 <code>falx.sub_level</code> 组件即可启用数值距离分桶流送。
+              <code>[world_partition]</code>，或添加 <code>Persistent / Streaming / Section Box / falx.level_ref</code> 即可启用空间流送。
             </div>
           ) : (
             <>
@@ -354,7 +313,39 @@ export function StreamingPanel() {
                 <tbody>
                   {filteredBoxes.map((b) => (
                     <tr key={b.section_id} style={{ borderBottom: "1px solid #1e293b" }}>
-                      <td style={{ padding: "4px 6px" }}>{b.label || `Section ${b.section_id}`}</td>
+                      <td style={{ padding: "4px 6px" }}>
+                        <span>{b.label || `Section ${b.section_id}`}</span>
+                        {b.always_loaded && (
+                          <span
+                            style={{
+                              marginLeft: 6,
+                              padding: "0 4px",
+                              borderRadius: 3,
+                              fontSize: 9,
+                              background: "#f59e0b33",
+                              color: "#fcd34d",
+                              border: "1px solid #f59e0b66",
+                            }}
+                          >
+                            Always
+                          </span>
+                        )}
+                        {b.is_manual && !b.always_loaded && (
+                          <span
+                            style={{
+                              marginLeft: 6,
+                              padding: "0 4px",
+                              borderRadius: 3,
+                              fontSize: 9,
+                              background: "#10b98133",
+                              color: "#6ee7b7",
+                              border: "1px solid #10b98166",
+                            }}
+                          >
+                            Manual
+                          </span>
+                        )}
+                      </td>
                       <td style={{ padding: "4px 6px" }}>{b.bucket_range}m</td>
                       <td style={{ padding: "4px 6px" }}>
                         <span
@@ -389,13 +380,15 @@ export function StreamingPanel() {
                         </button>
                         <button
                           onClick={() => unloadSection(b.section_id)}
+                          disabled={b.always_loaded}
+                          title={b.always_loaded ? "always_loaded 常驻盒不可卸载" : "卸载当前 Section Box"}
                           style={{
                             padding: "1px 6px",
                             borderRadius: 3,
                             border: "1px solid #7f1d1d",
-                            background: "#450a0a",
-                            color: "#fca5a5",
-                            cursor: "pointer",
+                            background: b.always_loaded ? "#1e293b" : "#450a0a",
+                            color: b.always_loaded ? "#64748b" : "#fca5a5",
+                            cursor: b.always_loaded ? "not-allowed" : "pointer",
                           }}
                         >
                           卸载
@@ -415,9 +408,10 @@ export function StreamingPanel() {
           <thead>
             <tr style={{ textAlign: "left", borderBottom: "1px solid #334155", color: "#94a3b8" }}>
               <th style={{ padding: "4px 6px" }}>Group ID</th>
+              <th style={{ padding: "4px 6px" }}>父级 Group</th>
               <th style={{ padding: "4px 6px" }}>切分态 (is_split)</th>
-              <th style={{ padding: "4px 6px" }}>细级就绪</th>
-              <th style={{ padding: "4px 6px" }}>Proxy 就绪</th>
+              <th style={{ padding: "4px 6px" }}>子级就绪</th>
+              <th style={{ padding: "4px 6px" }}>HLOD 就绪</th>
               <th style={{ padding: "4px 6px" }}>手动 Pin</th>
             </tr>
           </thead>
@@ -425,8 +419,11 @@ export function StreamingPanel() {
             {(snapshot?.groups ?? []).map((g) => (
               <tr key={g.group_id} style={{ borderBottom: "1px solid #1e293b" }}>
                 <td style={{ padding: "4px 6px" }}>#{g.group_id}</td>
+                <td style={{ padding: "4px 6px", color: "#94a3b8" }}>
+                  {g.parent_group_id != null ? `#${g.parent_group_id}` : "根级"}
+                </td>
                 <td style={{ padding: "4px 6px", color: g.is_split ? "#86efac" : "#93c5fd" }}>
-                  {g.is_split ? "已切分（显示精细 LOD）" : "聚合态（显示远景 Proxy）"}
+                  {g.is_split ? "已切分（显示精细子级）" : "聚合态（显示当前 HLOD）"}
                 </td>
                 <td style={{ padding: "4px 6px" }}>
                   {g.ready_children} / {g.total_children}
@@ -439,8 +436,8 @@ export function StreamingPanel() {
             ))}
             {(!snapshot || snapshot.groups.length === 0) && (
               <tr>
-                <td colSpan={5} style={{ padding: 10, color: "#94a3b8" }}>
-                  当前世界未声明 HLOD / Level Proxy 替换组。
+                <td colSpan={6} style={{ padding: 10, color: "#94a3b8" }}>
+                  当前世界未声明 <code>falx.lod</code> HLOD 替换组。
                 </td>
               </tr>
             )}

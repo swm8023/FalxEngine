@@ -20,10 +20,10 @@ use falx_runtime::{
 };
 use std::collections::BTreeMap;
 
-use falx_runtime::ecs::{
-    ChildOf, EcsWorld, Entity,
-    document::{FalxComponent, Record, registry},
-    fields::Hierarchy,
+use falx_runtime::{
+    ecs::{ChildOf, EcsWorld, Entity},
+    fileloader::ecs_asset::{FalxComponent, Record},
+    scene::components::{Hierarchy, registry},
 };
 use std::cell::RefCell;
 

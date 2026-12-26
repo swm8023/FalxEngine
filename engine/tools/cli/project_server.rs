@@ -844,7 +844,7 @@ impl ProjectServer {
             else {
                 continue;
             };
-            let part = match falx_build::world_partition::partition_scene_document(
+            let part = match falx_build::partition::partition_scene_document(
                 &scene_toml.0,
                 &registry,
                 &|p| self.store.read_file(p),

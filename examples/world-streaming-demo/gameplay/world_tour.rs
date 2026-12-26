@@ -1,11 +1,13 @@
 use falx_runtime::{
-    fileloader::uid::{AssetUid, ResourceKind},
+    fileloader::{
+        uid::{AssetUid, ResourceKind},
+        world_format::SectionId,
+    },
     foundation::Result,
     gameplay::{GameplayContext, GameplayHost},
-    scene::{Camera, GroupResidencyTable, StreamingBoxStatus, WorldStreamingState},
+    scene::{Camera, GroupResidencyTable, SectionBoxStatus, WorldStreamingState},
 };
 
-const OUTPOST_EAST_SUBLEVEL_UID: &str = "c3000001-0000-4000-8000-000000000002";
 const CODEX_HIDDEN_MAT_UID: &str = "c3000003-0000-4000-8000-000000000010";
 
 #[derive(Default)]
@@ -96,11 +98,9 @@ impl GameplayHost for Behavior {
             self.preloaded_codex = false;
         }
 
-        // Pin East Outpost briefly at close range, unpin on retreat and reclaim unused assets.
+        // Unpin any manually pinned Section Box on retreat and reclaim unused assets.
         if cycle >= 12.0 && !self.evicted_on_retreat {
-            if let Ok(east_uid) = AssetUid::parse(OUTPOST_EAST_SUBLEVEL_UID) {
-                ctx.unpin_sub_level(east_uid);
-            }
+            ctx.unpin_section(SectionId(1));
             let reclaimed = ctx.evict_unused_now();
             self.evicted_on_retreat = true;
             ctx.log(format!(
@@ -124,9 +124,9 @@ impl GameplayHost for Behavior {
                         .filter(|b| {
                             matches!(
                                 b.status,
-                                StreamingBoxStatus::Stage2Loaded
-                                    | StreamingBoxStatus::Active
-                                    | StreamingBoxStatus::Pinned
+                                SectionBoxStatus::Stage2Loaded
+                                    | SectionBoxStatus::Active
+                                    | SectionBoxStatus::Pinned
                             )
                         })
                         .count()

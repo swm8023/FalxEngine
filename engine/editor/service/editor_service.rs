@@ -9,13 +9,10 @@ use falx_build::{
     },
     registry::{AssetRecord, AssetRegistry},
 };
-use falx_runtime::ecs::{
-    document::{FalxComponent, Record, registry},
-    fields::{DisplayName, Hierarchy, Pose, Visible},
-};
 use falx_runtime::{
     fileloader::{
         cooked::{CookedAsset, LightKind},
+        ecs_asset::{FalxComponent, Record},
         uid::{AssetUid, ResourceKind, builtin_uids},
     },
     foundation::{
@@ -25,6 +22,9 @@ use falx_runtime::{
         math::{Mat4, Vec3},
     },
     render::{LightingPath, PostProcessSettings},
+    scene::components::{
+        Behaviors, DisplayName, Hierarchy, Pose, SectionBoxMode, SectionBoxSpec, Visible, registry,
+    },
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -91,7 +91,7 @@ fn inspector_snapshot(project: &DirectoryProject, scene: &SceneToml) -> Result<V
                 v[field] = item;
             }
         }
-        if let Some(list) = r.read::<falx_runtime::ecs::fields::Behaviors>()? {
+        if let Some(list) = r.read::<Behaviors>()? {
             for b in list.bindings {
                 if let Err(err) = behavior_source(project, b.behavior)
                     .and_then(|src| falx_runtime::gameplay::properties::resolve(src, &b.overrides))
@@ -171,9 +171,10 @@ pub struct StreamingBudgetSnapshot {
 pub struct StreamingBoxSnapshot {
     pub section_id: u32,
     pub label: String,
-    pub source_sub_level: Option<AssetUid>,
     pub bucket_range: f32,
-    pub status: falx_runtime::scene::StreamingBoxStatus,
+    pub always_loaded: bool,
+    pub is_manual: bool,
+    pub status: falx_runtime::scene::SectionBoxStatus,
     pub manual_pin_count: u16,
     pub force_unloaded: bool,
     pub last_distance: f32,
@@ -194,6 +195,7 @@ pub struct StreamingDataLayerSnapshot {
 #[derive(Clone, Debug, Serialize)]
 pub struct StreamingGroupSnapshot {
     pub group_id: u32,
+    pub parent_group_id: Option<u32>,
     pub is_split: bool,
     pub self_ready: bool,
     pub ready_children: u16,
@@ -370,8 +372,9 @@ impl Editor {
             .map(|b| StreamingBoxSnapshot {
                 section_id: b.desc.section_id.0,
                 label: b.desc.label.clone(),
-                source_sub_level: b.desc.source_sub_level,
                 bucket_range: b.desc.bucket_range,
+                always_loaded: b.desc.always_loaded,
+                is_manual: b.desc.is_manual,
                 status: b.status,
                 manual_pin_count: b.manual_pin_count,
                 force_unloaded: b.force_unloaded,
@@ -394,6 +397,7 @@ impl Editor {
                     .iter()
                     .map(|g| StreamingGroupSnapshot {
                         group_id: g.group_id,
+                        parent_group_id: g.parent_group_id,
                         is_split: g.is_split,
                         self_ready: g.self_ready,
                         ready_children: g.ready_children,
@@ -473,27 +477,6 @@ impl Editor {
             return false;
         };
         state.force_unload_section(falx_runtime::fileloader::cooked::SectionId(section_id))
-    }
-
-    pub fn streaming_pin_sub_level(
-        &self,
-        app: &mut falx_runtime::application::Application,
-        world_id: falx_runtime::foundation::WorldId,
-        sub_level: AssetUid,
-        pin: bool,
-    ) -> bool {
-        let Some(world) = app.worlds.get_mut(&world_id) else {
-            return false;
-        };
-        let Some(mut state) = world.streaming_state_mut() else {
-            return false;
-        };
-        if pin {
-            state.pin_sub_level(sub_level);
-        } else {
-            state.unpin_sub_level(sub_level);
-        }
-        true
     }
 
     pub fn streaming_set_data_layer(
@@ -1044,6 +1027,18 @@ impl Editor {
                         flicker: 0.,
                     });
                 }
+                "persistent_section" => {
+                    entity.name = "Persistent".into();
+                    entity.position = [0.0; 3];
+                }
+                "streaming_section" => {
+                    entity.name = "Streaming".into();
+                    entity.position = [0.0; 3];
+                }
+                "section_box" => {
+                    entity.name = format!("Section Box {id}");
+                    entity.position = [0.0; 3];
+                }
                 "empty" => {
                     entity.name = format!("Group {id}");
                     entity.position = [0.0; 3];
@@ -1051,7 +1046,23 @@ impl Editor {
                 other => return Err(Error(format!("unknown entity kind {other}"))),
             }
 
-            scene.entities.push(entity.create(0));
+            let mut row = entity.create(0);
+            match kind {
+                "persistent_section" => row.put(SectionBoxSpec {
+                    mode: SectionBoxMode::Persistent,
+                    ..Default::default()
+                }),
+                "streaming_section" => row.put(SectionBoxSpec {
+                    mode: SectionBoxMode::AutoPartition,
+                    ..Default::default()
+                }),
+                "section_box" => row.put(SectionBoxSpec {
+                    mode: SectionBoxMode::Manual,
+                    ..Default::default()
+                }),
+                _ => {}
+            }
+            scene.entities.push(row);
             Ok(id)
         })
     }
@@ -1836,7 +1847,7 @@ mod tests {
 
     #[test]
     fn ordered_component_edits_survive_save_and_restore() {
-        use falx_runtime::ecs::{document::FalxComponent, fields::*};
+        use falx_runtime::{fileloader::ecs_asset::FalxComponent, scene::components::*};
         let mut ed = Editor::new(DirectoryProject::new("Components"));
         ed.acknowledge_save();
         let root = ed.add_entity("empty", None, None).unwrap();
@@ -3095,46 +3106,82 @@ mod tests {
     fn edit_mode_streaming_pin_play_isolation_and_safe_save_invariant() {
         use falx_build::project::Source;
         use falx_runtime::application::Application;
-        use falx_runtime::ecs::fields::{
-            DataLayersSpec, LodGroupSpec, LodLevelSpec, SubLevelSpec,
-        };
-        use falx_runtime::fileloader::cooked::{LodMetric, WorldPartitionSettings};
+        use falx_runtime::fileloader::ecs_asset::Document;
+        use falx_runtime::fileloader::world_format::{LodMetric, WorldPartitionSettings};
         use falx_runtime::foundation::WorldId;
         use falx_runtime::gameplay::{PlayConfig, WORLD_PLAY};
-        use falx_runtime::scene::{GpuResidencyEvent, GroupResidencyTable, StreamingBoxStatus};
+        use falx_runtime::residency::GpuResidencyEvent;
+        use falx_runtime::scene::components::{
+            DataLayersSpec, LevelRefSpec, LodLevelSpec, LodSpec, SectionBoxMode, SectionBoxSpec,
+        };
+        use falx_runtime::scene::{GroupResidencyTable, SectionBoxStatus};
 
         let mut editor = Editor::new(DirectoryProject::new("StreamEditTest"));
+        let pers_id = editor.add_entity("persistent_section", None, None).unwrap();
+        let stream_id = editor.add_entity("streaming_section", None, None).unwrap();
+        let manual_id = editor.add_entity("section_box", None, None).unwrap();
+        {
+            let sc = editor.project.active_scene_toml().unwrap();
+            assert_eq!(
+                sc.entities
+                    .iter()
+                    .find(|e| e.id == pers_id)
+                    .unwrap()
+                    .read::<SectionBoxSpec>()
+                    .unwrap()
+                    .unwrap()
+                    .mode,
+                SectionBoxMode::Persistent
+            );
+            assert_eq!(
+                sc.entities
+                    .iter()
+                    .find(|e| e.id == stream_id)
+                    .unwrap()
+                    .read::<SectionBoxSpec>()
+                    .unwrap()
+                    .unwrap()
+                    .mode,
+                SectionBoxMode::AutoPartition
+            );
+            assert_eq!(
+                sc.entities
+                    .iter()
+                    .find(|e| e.id == manual_id)
+                    .unwrap()
+                    .read::<SectionBoxSpec>()
+                    .unwrap()
+                    .unwrap()
+                    .mode,
+                SectionBoxMode::Manual
+            );
+        }
+
         let sub_uid = editor.create_scene("scenes/sublevels", "outpost").unwrap();
         let sub_path = editor.project.registry.get(sub_uid).unwrap().source_file.clone();
 
-        // Populate SubLevel with a 200m tower entity.
+        // Populate lightless LevelRef sub-scene with a 200m tower entity belonging to HLOD group 20.
         let tower_mesh = AssetUid::deterministic("edit.stream", "tower_mesh");
         let proxy_mesh = AssetUid::deterministic("edit.stream", "outpost_proxy");
         let far_prop_mesh = AssetUid::deterministic("edit.stream", "far_prop");
         {
-            let mut sub_doc = falx_runtime::ecs::document::Document::new(
-                "scene",
-                sub_uid,
-                "Outpost".into(),
-            );
+            let mut sub_doc = Document::new("scene", sub_uid, "Outpost".into());
             sub_doc.next_id = 10;
             let mut r = Record::new(1);
             r.put(DisplayName { value: "OutpostTower".into() });
             r.put(Hierarchy { parent: None, order: 0 });
             r.put(Pose { translation: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3] });
             r.put(Visible { value: true });
-            r.put(LodGroupSpec {
+            r.put(LodSpec {
                 metric: LodMetric::Distance,
-                max_range: 200.0,
-                hysteresis_ratio: 0.1,
-                preload_margin_ratio: 0.15,
+                lod_range: 200.0,
                 levels: vec![LodLevelSpec {
                     mesh: tower_mesh,
                     materials: vec![None],
                     threshold: 200.0,
                 }],
-                replaces_group: None,
-                entry_lod: 0,
+                parent_group: Some(20),
+                ..LodSpec::default()
             });
             sub_doc.entities.push(r);
             let sub_bytes = Source::<false>(sub_doc).to_toml_bytes().unwrap();
@@ -3145,51 +3192,65 @@ mod tests {
         }
         let original_sub_bytes = editor.project.files[&sub_path].clone();
 
-        // Enable [world_partition] on main scene, add a far auto-bucket entity at x=500 and a SubLevel at x=400.
+        // Enable [world_partition] on main scene, add a far auto-bucket prop at x=500,
+        // an HLOD0 representative for group 20 at x=400, and a falx.level_ref at x=400 under Streaming.
         let mut main_scene = editor.project.active_scene_toml().unwrap();
         main_scene.world_partition = Some(WorldPartitionSettings {
             enabled: true,
             ..Default::default()
         });
         let next_base = main_scene.next_id;
-        main_scene.next_id += 3;
+        main_scene.next_id += 4;
+
         let mut far_prop = Record::new(next_base);
         far_prop.put(DisplayName { value: "FarAutoProp".into() });
-        far_prop.put(Hierarchy { parent: None, order: main_scene.entities.len() as u32 });
+        far_prop.put(Hierarchy { parent: Some(stream_id), order: 0 });
         far_prop.put(Pose { translation: [500.0, 0.0, 0.0], rotation: [0.0; 3], scale: [1.0; 3] });
         far_prop.put(Visible { value: true });
-        far_prop.put(LodGroupSpec {
+        far_prop.put(LodSpec {
             metric: LodMetric::Distance,
-            max_range: 64.0,
-            hysteresis_ratio: 0.1,
-            preload_margin_ratio: 0.15,
+            lod_range: 64.0,
             levels: vec![LodLevelSpec {
                 mesh: far_prop_mesh,
                 materials: vec![None],
                 threshold: 64.0,
             }],
-            replaces_group: None,
-            entry_lod: 0,
+            ..LodSpec::default()
         });
-        let mut sub_anchor = Record::new(next_base + 1);
-        sub_anchor.put(DisplayName { value: "OutpostAnchor".into() });
-        sub_anchor.put(Hierarchy { parent: None, order: main_scene.entities.len() as u32 + 1 });
-        sub_anchor.put(Pose { translation: [400.0, 0.0, 0.0], rotation: [0.0; 3], scale: [1.0; 3] });
-        sub_anchor.put(Visible { value: true });
-        sub_anchor.put(SubLevelSpec {
+
+        let mut outpost_hlod = Record::new(next_base + 1);
+        outpost_hlod.put(DisplayName { value: "OutpostHLOD0".into() });
+        outpost_hlod.put(Hierarchy { parent: Some(stream_id), order: 1 });
+        outpost_hlod.put(Pose { translation: [400.0, 0.0, 0.0], rotation: [0.0; 3], scale: [1.0; 3] });
+        outpost_hlod.put(Visible { value: true });
+        outpost_hlod.put(LodSpec {
+            metric: LodMetric::Distance,
+            lod_range: 800.0,
+            levels: vec![LodLevelSpec {
+                mesh: proxy_mesh,
+                materials: vec![None],
+                threshold: 800.0,
+            }],
+            represents_group: Some(20),
+            split_threshold: Some(200.0),
+            bounds_override: Some(([400.0, 0.0, 0.0], 20.0)),
+            ..LodSpec::default()
+        });
+        outpost_hlod.put(DataLayersSpec { layers: vec!["outpost".into()] });
+
+        let mut level_ref = Record::new(next_base + 2);
+        level_ref.put(DisplayName { value: "OutpostRef".into() });
+        level_ref.put(Hierarchy { parent: Some(stream_id), order: 2 });
+        level_ref.put(Pose { translation: [400.0, 0.0, 0.0], rotation: [0.0; 3], scale: [1.0; 3] });
+        level_ref.put(Visible { value: true });
+        level_ref.put(LevelRefSpec {
             scene: sub_uid,
-            bounds_override: None,
-            max_range: 200.0,
             data_layers: vec!["outpost".into()],
-            proxy_mesh: Some(proxy_mesh),
-            proxy_materials: vec![None],
-            proxy_scene: None,
-            proxy_max_range: Some(800.0),
-            partition_buckets: true,
         });
-        sub_anchor.put(DataLayersSpec { layers: vec!["outpost".into()] });
+
         main_scene.entities.push(far_prop);
-        main_scene.entities.push(sub_anchor);
+        main_scene.entities.push(outpost_hlod);
+        main_scene.entities.push(level_ref);
         let main_path = editor.project.active_scene_path().unwrap();
         let main_bytes = main_scene.to_toml_bytes().unwrap();
         editor
@@ -3219,7 +3280,7 @@ mod tests {
         .unwrap();
         app.set_active_world(WorldId(1)).unwrap();
 
-        // At origin (0,0,0): Outpost SubLevel (x=400) detail box is Unloaded while its Proxy box loads!
+        // At origin (0,0,0): Outpost 256m detail SectionBox (x=400) is Unloaded while its 1024m HLOD0 box loads!
         app.set_camera(CameraPose {
             eye: [0.0, 5.0, 0.0],
             look_at: [400.0, 0.0, 0.0],
@@ -3247,12 +3308,21 @@ mod tests {
 
         let snap_far = editor.streaming_snapshot(&app, WorldId(1));
         assert!(snap_far.is_partitioned);
-        let sub_detail_box = snap_far
+        let detail_section_id = snap_far
             .boxes
             .iter()
-            .find(|b| b.source_sub_level == Some(sub_uid) && b.bucket_range == 256.0)
-            .unwrap();
-        assert_eq!(sub_detail_box.status, StreamingBoxStatus::Unloaded);
+            .find(|b| !b.is_manual && (b.bucket_range - 256.0).abs() < 1e-3)
+            .expect("outpost 256m detail box")
+            .section_id;
+        assert_eq!(
+            snap_far
+                .boxes
+                .iter()
+                .find(|b| b.section_id == detail_section_id)
+                .unwrap()
+                .status,
+            SectionBoxStatus::Unloaded
+        );
         assert!(
             !app.worlds[&WORLD_PLAY]
                 .ecs
@@ -3260,35 +3330,35 @@ mod tests {
             "WORLD_PLAY must stay isolated from WORLD_MAIN edit-mode streaming"
         );
 
-        // Manual Pin of distant SubLevel forces its detail box to load AND flips its Proxy's is_split = true!
-        editor.streaming_pin_sub_level(&mut app, WorldId(1), sub_uid, true);
+        // Manual Pin of distant detail SectionBox forces it to load AND flips HLOD group 20 is_split = true!
+        editor.streaming_pin_section(&mut app, WorldId(1), detail_section_id, true);
         app.frame(0.016).unwrap();
         app.frame(0.016).unwrap();
         let snap_pinned = editor.streaming_snapshot(&app, WorldId(1));
-        let sub_detail_pinned = snap_pinned
+        let detail_pinned = snap_pinned
             .boxes
             .iter()
-            .find(|b| b.source_sub_level == Some(sub_uid) && b.bucket_range == 256.0)
+            .find(|b| b.section_id == detail_section_id)
             .unwrap();
-        assert_eq!(sub_detail_pinned.status, StreamingBoxStatus::Pinned);
+        assert_eq!(detail_pinned.status, SectionBoxStatus::Pinned);
         assert!(
-            snap_pinned.groups.iter().any(|g| g.is_split),
-            "pinning SubLevel must cause distant Proxy to yield (is_split = true)"
+            snap_pinned.groups.iter().any(|g| g.group_id == 20 && g.is_split),
+            "pinning detail SectionBox must cause distant HLOD to yield (is_split = true)"
         );
 
-        // Safe-save invariant: edit a loaded entity in main scene while FarAutoProp & SubLevel are unloaded;
-        // saving MUST preserve 100% of unloaded SubLevel file and un-streamed auto-bucket entities untouched!
+        // Safe-save invariant: edit a loaded entity in main scene while FarAutoProp & LevelRef are unloaded;
+        // saving MUST preserve 100% of unloaded LevelRef file and un-streamed auto-bucket entities untouched!
         editor.rename_entity(4, "EditedCube".into()).unwrap();
         let pending = editor.pending_file_sync();
         assert!(pending.writes.contains(&main_path));
         assert!(
             !pending.writes.contains(&sub_path),
-            "unloaded SubLevel file must never be marked for overwrite on main scene save"
+            "unloaded LevelRef file must never be marked for overwrite on main scene save"
         );
         editor.project.flush_scene().unwrap();
         assert_eq!(
             editor.project.files[&sub_path], original_sub_bytes,
-            "unloaded SubLevel .scene.toml must stay byte-for-byte identical"
+            "unloaded LevelRef .scene.toml must stay byte-for-byte identical"
         );
         let saved_main =
             SceneToml::parse(&main_path, &editor.project.files[&main_path]).unwrap();

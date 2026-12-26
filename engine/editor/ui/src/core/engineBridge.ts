@@ -169,7 +169,6 @@ export interface EngineBridge {
   setStreamingMode?(cameraEnabled: boolean, loadAll: boolean, radiusScale: number): void;
   pinStreamingSection?(sectionId: number, pin: boolean): void;
   unloadStreamingSection?(sectionId: number): void;
-  pinStreamingSubLevel?(uid: string, pin: boolean): void;
   setStreamingDataLayer?(name: string, active: boolean): void;
   evictUnusedAssets?(): number;
   analyzeProject?(platform?: ExportPlatform): Promise<ProjectAnalysisSummary>;

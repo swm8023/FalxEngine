@@ -7,7 +7,7 @@ use falx_build::{
     project::{ProjectManifest, RenderSettings, SceneToml},
     registry::AssetRegistry,
     store::WorkspaceStore,
-    world_partition::partition_scene_document,
+    partition::partition_scene_document,
 };
 use falx_runtime::{
     fileloader::{
@@ -37,15 +37,6 @@ pub struct AnalyzedAssetEntry {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BucketBreakdown {
     pub bucket_range_m: f32,
-    pub section_count: usize,
-    pub entity_count: u32,
-    pub estimated_bytes: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SubLevelBreakdown {
-    pub scene_uid: AssetUid,
-    pub path: String,
     pub section_count: usize,
     pub entity_count: u32,
     pub estimated_bytes: u64,
@@ -106,7 +97,6 @@ pub struct ProjectAnalysisReport {
     pub startup_required: Vec<AnalyzedAssetEntry>,
     pub hidden_deferred_assets: Vec<AnalyzedAssetEntry>,
     pub buckets: Vec<BucketBreakdown>,
-    pub sub_levels: Vec<SubLevelBreakdown>,
     pub data_layers: Vec<DataLayerBreakdown>,
     pub dag: Vec<DagNode>,
     pub top_assets: Vec<AnalyzedAssetEntry>,
@@ -154,7 +144,6 @@ pub fn analyze_project_store(
     let mut deps_map: BTreeMap<AssetUid, Vec<AssetUid>> = BTreeMap::new();
     let mut is_partitioned = false;
     let mut buckets_map: BTreeMap<u32, BucketBreakdown> = BTreeMap::new();
-    let mut sublevels_map: BTreeMap<AssetUid, SubLevelBreakdown> = BTreeMap::new();
     let mut datalayers_map: BTreeMap<String, DataLayerBreakdown> = BTreeMap::new();
 
     let mut startup_required_seeds: BTreeSet<AssetUid> = BTreeSet::new();
@@ -211,13 +200,26 @@ pub fn analyze_project_store(
                 entry_root_containers.insert(part.manifest_uid);
                 entry_root_containers.insert(part.manifest.persistent_section);
                 // When partitioned, startup only downloads manifest + persistent Section 0
-                // (not the unpartitioned full scene's streaming entities!).
+                // + explicit `always_loaded` Manual Section Boxes (not spatially streamed entities!).
                 startup_required_seeds.clear();
                 startup_initial_seeds.clear();
                 for row in &part.persistent_section.entities {
                     startup_required_seeds.extend(row.startup_dependencies());
                     for (d, _) in row.initial_stream_dependencies() {
                         startup_initial_seeds.insert(d);
+                    }
+                }
+                for box_desc in &part.manifest.sections {
+                    if box_desc.always_loaded {
+                        entry_root_containers.insert(box_desc.section_uid);
+                        if let Some(sec) = part.sections.get(&box_desc.section_uid) {
+                            for row in &sec.entities {
+                                startup_required_seeds.extend(row.startup_dependencies());
+                                for (d, _) in row.initial_stream_dependencies() {
+                                    startup_initial_seeds.insert(d);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -253,25 +255,6 @@ pub fn analyze_project_store(
                 b.estimated_bytes = b
                     .estimated_bytes
                     .saturating_add(box_desc.estimated_gpu_bytes);
-
-                if let Some(sub_uid) = box_desc.source_sub_level {
-                    let sub_path = registry
-                        .get(sub_uid)
-                        .map(|r| r.package_path.as_str().to_owned())
-                        .unwrap_or_else(|| sub_uid.to_canonical());
-                    let s = sublevels_map.entry(sub_uid).or_insert(SubLevelBreakdown {
-                        scene_uid: sub_uid,
-                        path: sub_path,
-                        section_count: 0,
-                        entity_count: 0,
-                        estimated_bytes: 0,
-                    });
-                    s.section_count += 1;
-                    s.entity_count += box_desc.entity_count;
-                    s.estimated_bytes = s
-                        .estimated_bytes
-                        .saturating_add(box_desc.estimated_gpu_bytes);
-                }
 
                 for dl_id in &box_desc.data_layers {
                     if let Some((name, default_active)) = layer_id_to_def.get(dl_id) {
@@ -480,7 +463,6 @@ pub fn analyze_project_store(
         startup_required,
         hidden_deferred_assets,
         buckets: buckets_map.into_values().collect(),
-        sub_levels: sublevels_map.into_values().collect(),
         data_layers: datalayers_map.into_values().collect(),
         dag,
         top_assets,
@@ -539,15 +521,6 @@ pub fn format_analysis_report(report: &ProjectAnalysisReport, json: bool) -> Res
             ));
         }
     }
-    if !report.sub_levels.is_empty() {
-        out.push_str("\nSubLevels:\n");
-        for s in &report.sub_levels {
-            out.push_str(&format!(
-                "  {} ({}): {} sections, {} entities\n",
-                s.path, s.scene_uid, s.section_count, s.entity_count
-            ));
-        }
-    }
     if !report.large_asset_warnings.is_empty() {
         out.push_str("\nLarge Asset Warnings:\n");
         for w in &report.large_asset_warnings {
@@ -577,10 +550,11 @@ mod tests {
         registry::scan_workspace,
         store::MemoryWorkspaceStore,
     };
-    use falx_runtime::ecs::fields::LoadModeSpec;
     use falx_runtime::fileloader::material_v2::MaterialRenderStateOverrides;
     use falx_runtime::fileloader::uid::builtin_uids;
-    use falx_runtime::scene::lifecycle::AssetLoadMode;
+    use falx_runtime::fileloader::world_format::WorldPartitionSettings;
+    use falx_runtime::residency::AssetLoadMode;
+    use falx_runtime::scene::components::{LoadModeSpec, SectionBoxMode, SectionBoxSpec};
     use std::collections::BTreeMap;
 
     fn make_mat_v2(uid: AssetUid) -> Vec<u8> {
@@ -707,5 +681,212 @@ mod tests {
         let json = format_analysis_report(&report, true).unwrap();
         let parsed: ProjectAnalysisReport = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.entry_scene, scene_uid);
+    }
+
+    #[test]
+    fn analyze_partitioned_domains_separates_persistent_always_loaded_and_streaming() {
+        let mut files = BTreeMap::new();
+        let scene_uid = AssetUid::deterministic("ana.dom", "world");
+        let mat_persistent = AssetUid::deterministic("ana.dom", "mat_persistent");
+        let mat_always_box = AssetUid::deterministic("ana.dom", "mat_always_box");
+        let mat_streaming = AssetUid::deterministic("ana.dom", "mat_streaming");
+
+        files.insert(
+            "assets/mat/persistent.material.toml".into(),
+            make_mat_v2(mat_persistent),
+        );
+        files.insert(
+            "assets/mat/always_box.material.toml".into(),
+            make_mat_v2(mat_always_box),
+        );
+        files.insert(
+            "assets/mat/streaming.material.toml".into(),
+            make_mat_v2(mat_streaming),
+        );
+
+        let mut persistent_root = SceneTemplate {
+            id: 1,
+            parent: None,
+            name: "Persistent".into(),
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            visible: true,
+            mesh_renderer: None,
+            light: None,
+            camera: None,
+            environment: None,
+            animator: None,
+        }
+        .create(0);
+        persistent_root.put(SectionBoxSpec {
+            mode: SectionBoxMode::Persistent,
+            ..Default::default()
+        });
+
+        let mut persistent_prop = SceneTemplate {
+            id: 2,
+            parent: Some(1),
+            name: "Ground".into(),
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            visible: true,
+            mesh_renderer: Some(MeshRendererToml {
+                mesh: builtin_uids::cube_mesh(),
+                materials: vec![Some(mat_persistent)],
+                cast_shadow: true,
+                receive_shadow: true,
+                lightmap: None,
+                reflection_plane: None,
+                render_layer_mask: 1,
+            }),
+            light: None,
+            camera: None,
+            environment: None,
+            animator: None,
+        }
+        .create(0);
+        persistent_prop.put(LoadModeSpec {
+            mode: AssetLoadMode::AlwaysResident,
+        });
+
+        let mut manual_box = SceneTemplate {
+            id: 3,
+            parent: None,
+            name: "AlwaysLandmarkBox".into(),
+            position: [200.0, 0.0, 0.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            visible: true,
+            mesh_renderer: None,
+            light: None,
+            camera: None,
+            environment: None,
+            animator: None,
+        }
+        .create(1);
+        manual_box.put(SectionBoxSpec {
+            mode: SectionBoxMode::Manual,
+            always_loaded: true,
+            ..Default::default()
+        });
+
+        let mut manual_prop = SceneTemplate {
+            id: 4,
+            parent: Some(3),
+            name: "Landmark".into(),
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            visible: true,
+            mesh_renderer: Some(MeshRendererToml {
+                mesh: builtin_uids::cube_mesh(),
+                materials: vec![Some(mat_always_box)],
+                cast_shadow: true,
+                receive_shadow: true,
+                lightmap: None,
+                reflection_plane: None,
+                render_layer_mask: 1,
+            }),
+            light: None,
+            camera: None,
+            environment: None,
+            animator: None,
+        }
+        .create(0);
+        manual_prop.put(LoadModeSpec {
+            mode: AssetLoadMode::AlwaysResident,
+        });
+
+        let mut streaming_root = SceneTemplate {
+            id: 5,
+            parent: None,
+            name: "Streaming".into(),
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            visible: true,
+            mesh_renderer: None,
+            light: None,
+            camera: None,
+            environment: None,
+            animator: None,
+        }
+        .create(2);
+        streaming_root.put(SectionBoxSpec {
+            mode: SectionBoxMode::AutoPartition,
+            ..Default::default()
+        });
+
+        let streaming_prop = SceneTemplate {
+            id: 6,
+            parent: Some(5),
+            name: "FarCrate".into(),
+            position: [300.0, 0.0, 0.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            visible: true,
+            mesh_renderer: Some(MeshRendererToml {
+                mesh: builtin_uids::cube_mesh(),
+                materials: vec![Some(mat_streaming)],
+                cast_shadow: true,
+                receive_shadow: true,
+                lightmap: None,
+                reflection_plane: None,
+                render_layer_mask: 1,
+            }),
+            light: None,
+            camera: None,
+            environment: None,
+            animator: None,
+        }
+        .create(0);
+
+        let mut scene = SceneToml::new(scene_uid, "PartitionedAnalyze".into(), vec![]);
+        scene.next_id = 10;
+        scene.world_partition = Some(WorldPartitionSettings {
+            enabled: true,
+            ..Default::default()
+        });
+        scene.entities = vec![
+            persistent_root,
+            persistent_prop,
+            manual_box,
+            manual_prop,
+            streaming_root,
+            streaming_prop,
+        ];
+        files.insert(
+            "assets/scenes/world.scene.toml".into(),
+            scene.to_toml_bytes().unwrap(),
+        );
+        let manifest = ProjectManifest {
+            name: "PartitionedAnalyze".into(),
+            engine_version: "0.1.0".into(),
+            entry_scene: scene_uid,
+            editor_startup_scene: None,
+            default_environment: None,
+            default_font: None,
+        };
+        files.insert("project.toml".into(), manifest.to_toml_bytes().unwrap());
+        let (registry, _) = scan_workspace(&mut files).unwrap();
+        let store = MemoryWorkspaceStore::from_files(files);
+
+        let report = analyze_project_store(
+            &store,
+            &manifest,
+            &RenderSettings::default(),
+            &registry,
+            Target::Web,
+            DEFAULT_LARGE_ASSET_WARN_BYTES,
+        )
+        .unwrap();
+
+        assert!(report.is_partitioned);
+        assert!(report.startup_required.iter().any(|a| a.uid == mat_persistent));
+        assert!(report.startup_required.iter().any(|a| a.uid == mat_always_box));
+        assert!(!report.startup_required.iter().any(|a| a.uid == mat_streaming));
+        assert!(report.hidden_deferred_assets.iter().any(|a| a.uid == mat_streaming));
     }
 }
