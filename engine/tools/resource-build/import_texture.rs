@@ -1,5 +1,5 @@
 use crate::compress::compress_rgba8;
-use crate::meta::{ColorSpace, CookPlatform, TextureMeta};
+use crate::meta::{ColorSpace, CookPlatform, TextureMeta, TextureSettings};
 use falx_runtime::{
     fileloader::cooked::{CookedPixelFormat, CookedTextureDimension, TextureAsset, TextureMip},
     foundation::{Error, Result, ensure},
@@ -769,8 +769,25 @@ pub fn cook_texture_2d(
     meta: &TextureMeta,
     platform: CookPlatform,
 ) -> Result<TextureAsset> {
+    cook_texture_with_settings(
+        path,
+        source_bytes,
+        meta,
+        platform,
+        &TextureSettings::default(),
+    )
+}
+
+pub(crate) fn cook_texture_with_settings(
+    path: &str,
+    source_bytes: &[u8],
+    meta: &TextureMeta,
+    platform: CookPlatform,
+    settings: &TextureSettings,
+) -> Result<TextureAsset> {
     meta.validate()?;
-    let (format, max_size) = meta.effective_rule(platform);
+    let rule = meta.rule_with_settings(platform, settings);
+    let (format, max_size) = (rule.format, rule.max_size);
     let srgb = meta.effective_color_space() == ColorSpace::Srgb;
     let (mut w, mut h, mut rgba) = decode_image_rgba8(path, source_bytes)?;
     if max_size > 0 && (w > max_size || h > max_size) {
@@ -800,16 +817,33 @@ pub fn cook_texture_2d(
         )?;
         pack_detail(&mut rgba, w as usize, h as usize);
     }
+    let mut base = TextureMip {
+        width: w,
+        height: h,
+        data: rgba,
+    };
+    let mut encoded_base = match rule.min_psnr_db {
+        Some(db) => crate::texture_auto_size::select(&mut base, format, srgb, db)?,
+        None => None,
+    };
+    let (w, h) = (base.width, base.height);
     let mut mips = Vec::new();
     let (mut cw, mut ch) = (w, h);
-    let mut current = rgba;
+    let mut current = base.data;
     loop {
         let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
         let next = (meta.effective_mips() && (cw > 1 || ch > 1))
             .then(|| downsample_rgba8(&current, cw, ch, nw, nh, srgb));
-        let data = match format {
-            CookedPixelFormat::Rgba8Unorm | CookedPixelFormat::Rgba8UnormSrgb => current,
-            _ => compress_rgba8(&current, cw, ch, format)?,
+        let data = match encoded_base.take() {
+            Some(data) => data,
+            None if matches!(
+                format,
+                CookedPixelFormat::Rgba8Unorm | CookedPixelFormat::Rgba8UnormSrgb
+            ) =>
+            {
+                current
+            }
+            None => compress_rgba8(&current, cw, ch, format)?,
         };
         mips.push(TextureMip {
             width: cw,
@@ -897,10 +931,44 @@ mod texture_filter_tests {
     }
 
     #[test]
+    fn texture_size_inherits_by_platform_before_mip_generation() {
+        let path = "assets/landscape.png";
+        let png = test_png(1536, 384);
+        let mut meta = TextureMeta::default_for_name(path);
+        let default = cook_texture_2d(path, &png, &meta, CookPlatform::Web).unwrap();
+        assert_eq!(
+            (default.width, default.height, default.mips.len()),
+            (64, 16, 7)
+        );
+        meta.max_size = Some(768);
+        meta.platforms.insert(
+            "web".into(),
+            crate::meta::TexturePlatformRule {
+                max_size: Some(512),
+                ..Default::default()
+            },
+        );
+        let web = cook_texture_2d(path, &png, &meta, CookPlatform::Web).unwrap();
+        assert_eq!((web.width, web.height, web.mips.len()), (512, 128, 10));
+        assert_eq!(web.format, default.format);
+        assert_eq!(meta.effective_rule(CookPlatform::Pc).1, 768);
+        assert_eq!(meta.effective_rule(CookPlatform::Android).1, 768);
+        meta.platforms.get_mut("web").unwrap().max_size = Some(0);
+        let full = cook_texture_2d(path, &png, &meta, CookPlatform::Web).unwrap();
+        assert_eq!((full.width, full.height), (1536, 384));
+    }
+
+    #[test]
     fn compressed_textures_align_to_block_multiples_and_explicit_rgba8_is_honored() {
         let png = test_png(13, 11);
         let default_meta = TextureMeta::default_for_name("assets/textures/atrium.png");
-        let cooked = cook_texture_2d("assets/textures/atrium.png", &png, &default_meta, CookPlatform::Web).unwrap();
+        let cooked = cook_texture_2d(
+            "assets/textures/atrium.png",
+            &png,
+            &default_meta,
+            CookPlatform::Web,
+        )
+        .unwrap();
         assert_eq!(cooked.format, CookedPixelFormat::Bc3RgbaUnormSrgb);
         assert_eq!(cooked.width % 4, 0);
         assert_eq!(cooked.height % 4, 0);
@@ -910,10 +978,16 @@ mod texture_filter_tests {
             "web".into(),
             crate::meta::TexturePlatformRule {
                 format: Some(CookedPixelFormat::Rgba8UnormSrgb),
-                max_size: None,
+                ..Default::default()
             },
         );
-        let rgba = cook_texture_2d("assets/textures/atrium.png", &png, &explicit, CookPlatform::Web).unwrap();
+        let rgba = cook_texture_2d(
+            "assets/textures/atrium.png",
+            &png,
+            &explicit,
+            CookPlatform::Web,
+        )
+        .unwrap();
         assert_eq!(rgba.format, CookedPixelFormat::Rgba8UnormSrgb);
         assert_eq!((rgba.width, rgba.height), (13, 11));
     }

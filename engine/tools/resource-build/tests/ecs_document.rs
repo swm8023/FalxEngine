@@ -239,7 +239,7 @@ fn unified_compact_toml_covers_all_seven_asset_types_and_prunes_defaults() {
         "web".into(),
         TexturePlatformRule {
             format: Some(CookedPixelFormat::Rgba8UnormSrgb),
-            max_size: None,
+            ..Default::default()
         },
     );
     let tex_bytes = tex_meta.to_toml_bytes().unwrap();

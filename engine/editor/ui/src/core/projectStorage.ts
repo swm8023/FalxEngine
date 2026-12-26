@@ -272,9 +272,9 @@ export class ProjectClient {
     this.engine.assetStream.sync?.(false, saved.invalidated_uids || []);
   }
 
-  async persistMetaAndHotSwap(uid: string, path: string, content: string): Promise<void> {
+  async persistMetaAndHotSwap(uid: string | null, path: string, content: string): Promise<void> {
     if (this.readOnly) {
-      throw new Error("当前工程后端处于只读模式 (--read-only)，无法修改 .meta");
+      throw new Error("当前工程后端处于只读模式，无法修改资产或项目设置");
     }
     const resp = await fetch("/api/project/files", {
       method: "PUT",
@@ -283,21 +283,22 @@ export class ProjectClient {
       body: JSON.stringify({ writes: { [path]: content }, deletes: [], project_id: this.engine.projectId, base_hashes: this.hashes }),
     });
     if (!resp.ok) {
-      throw new Error((await resp.text()) || `写入 .meta 失败 (HTTP ${resp.status})`);
+      throw new Error((await resp.text()) || `写入 ${path} 失败 (HTTP ${resp.status})`);
     }
     const saved = (await resp.json()) as SaveFilesResponse;
     this.acknowledge(saved);
+    const invalidated = [...new Set([...(uid ? [uid] : []), ...(saved.invalidated_uids || [])])];
     this.engine.input(
       JSON.stringify({
         registry: saved.registry,
         updated_files: { [path]: content },
         acknowledge_files: [path],
-        invalidated_uids: [uid, ...(saved.invalidated_uids || [])],
+        invalidated_uids: invalidated,
       })
     );
     this.engine.call("editor_sync_backend");
-    this.engine.assetStream.sync?.(false, [uid, ...(saved.invalidated_uids || [])]);
-    if (this.engine.state().assets?.some(a => a.uid === uid && a.kind === "Texture")) {
+    this.engine.assetStream.sync?.(false, invalidated);
+    if (uid && this.engine.state().assets?.some(a => a.uid === uid && a.kind === "Texture")) {
       await this.engine.assetStream.preview(uid, this.platform, true);
     }
   }

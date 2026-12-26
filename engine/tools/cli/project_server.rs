@@ -7,7 +7,7 @@ use falx_build::{
     },
     import_gltf::import_gltf,
     import_texture::{decode_hdr_rgba32f, downsample_rgba8},
-    meta::{AssetMeta, CookPlatform, MetaKind},
+    meta::{AssetMeta, CookPlatform, MetaKind, TEXTURE_SETTINGS_PATH, TextureSettings},
     project::{ProjectManifest, RenderSettings},
     registry::{
         AssetRecord, AssetRegistry, classify_external_source, find_referencers_in_store,
@@ -1060,6 +1060,18 @@ impl ProjectServer {
                 );
             }
         }
+        // Validate the complete policy before writing any part of this save.
+        let compression = if let Some(content) = req.writes.get(TEXTURE_SETTINGS_PATH) {
+            match TextureSettings::parse(content.as_bytes()) {
+                Ok(next) => Some(next),
+                Err(e) => return HttpResponse::text(400, e.0),
+            }
+        } else if req.deletes.iter().any(|path| path == TEXTURE_SETTINGS_PATH) {
+            Some(TextureSettings::default())
+        } else {
+            None
+        };
+        let changes = compression.map(|new| (TextureSettings::load(&self.store).ok(), new));
         let mut invalidated_uids: Vec<AssetUid> = Vec::new();
         {
             let guard = self.state.read().unwrap();
@@ -1072,7 +1084,30 @@ impl ProjectServer {
                     || rec.meta_file.as_ref().is_some_and(|m| {
                         req.writes.contains_key(m) || req.deletes.iter().any(|d| d == m)
                     });
-                if touched {
+                let changed_texture = rec.kind == ResourceKind::Texture
+                    && changes.as_ref().is_some_and(|(old, new)| {
+                        let Some(old) = old else { return true };
+                        let Some(path) = &rec.meta_file else {
+                            return false;
+                        };
+                        let Ok(meta) = self
+                            .store
+                            .read_file(path)
+                            .and_then(|bytes| AssetMeta::parse(path, &bytes))
+                        else {
+                            return true;
+                        };
+                        let Some(tex) = meta.texture_settings(rec.sub_index) else {
+                            return true;
+                        };
+                        [CookPlatform::Pc, CookPlatform::Web, CookPlatform::Android]
+                            .into_iter()
+                            .any(|platform| {
+                                tex.rule_with_settings(platform, old)
+                                    != tex.rule_with_settings(platform, new)
+                            })
+                    });
+                if touched || changed_texture {
                     invalidated_uids.push(rec.uid);
                 }
             }
@@ -2175,7 +2210,11 @@ fn is_lightweight_authoring_file(rel: &str) -> bool {
     }
     if matches!(
         rel,
-        "project.toml" | "settings/render.toml" | "settings/views.json" | "cameras.json"
+        "project.toml"
+            | "settings/render.toml"
+            | "settings/views.json"
+            | TEXTURE_SETTINGS_PATH
+            | "cameras.json"
     ) {
         return true;
     }

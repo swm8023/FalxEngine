@@ -1,8 +1,10 @@
 use crate::ibl::cook_hdri_to_ibl;
 use crate::import_gltf::{builtin_cube_mesh, builtin_plane_mesh, builtin_sphere_mesh, import_gltf};
-use crate::import_texture::cook_texture_2d;
+use crate::import_texture::cook_texture_with_settings;
 use crate::material_v2::MaterialInheritanceGraph;
-use crate::meta::{AssetMeta, CookPlatform, MetaKind, TextureMeta};
+use crate::meta::{
+    AssetMeta, CookPlatform, MetaKind, TEXTURE_SETTINGS_PATH, TextureMeta, TextureSettings,
+};
 use crate::project::{AnimationToml, ProjectManifest, SceneToml, UiLayoutToml};
 use crate::registry::{AssetRecord, AssetRegistry};
 use crate::store::WorkspaceStore;
@@ -132,8 +134,8 @@ pub fn record_rule_hash(
 ) -> Result<String> {
     if let Some(meta_path) = &record.meta_file {
         let meta_bytes = store.read_file(meta_path)?;
-        Ok(AssetMeta::parse(meta_path, &meta_bytes)?
-            .platform_rule_hash_for(platform, &record.source_file))
+        let meta = AssetMeta::parse(meta_path, &meta_bytes)?;
+        Ok(meta.rule_hash_with_settings(platform, &TextureSettings::load(store)?))
     } else if record.kind == ResourceKind::Material && !record.is_builtin {
         let graph = MaterialInheritanceGraph::from_store(store)?;
         Ok(format!("mat2:{}", graph.effective_source_hash(record.uid)?))
@@ -157,13 +159,21 @@ pub fn cook_record_uncached(
         return Ok(CookedAsset::Material(resolved));
     }
     let src_bytes = store.read_file(&record.source_file)?;
-    cook_record_with_bytes(record, &src_bytes, platform, &|p| store.read_file(p))
+    let settings = if record.kind == ResourceKind::Texture {
+        TextureSettings::load(store)?
+    } else {
+        TextureSettings::default()
+    };
+    cook_record_with_bytes(record, &src_bytes, platform, &settings, &|p| {
+        store.read_file(p)
+    })
 }
 
 fn cook_record_with_bytes(
     record: &AssetRecord,
     src_bytes: &[u8],
     platform: CookPlatform,
+    settings: &TextureSettings,
     read_rel: &dyn Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<CookedAsset> {
     if record.meta_file.is_none() {
@@ -194,7 +204,13 @@ fn cook_record_with_bytes(
                 .texture
                 .as_ref()
                 .ok_or_else(|| Error(format!("{meta_path}: missing [texture] settings")))?;
-            let tex = cook_texture_2d(&record.source_file, src_bytes, tex_meta, platform)?;
+            let tex = cook_texture_with_settings(
+                &record.source_file,
+                src_bytes,
+                tex_meta,
+                platform,
+                settings,
+            )?;
             Ok(CookedAsset::Texture(tex))
         }
         MetaKind::Hdri => {
@@ -307,7 +323,9 @@ fn cook_record_with_bytes(
                     } else {
                         format!("{}.png", img.name)
                     };
-                    let tex = cook_texture_2d(&ext_hint, &img.bytes, &tex_meta, platform)?;
+                    let tex = cook_texture_with_settings(
+                        &ext_hint, &img.bytes, &tex_meta, platform, settings,
+                    )?;
                     Ok(CookedAsset::Texture(tex))
                 }
                 other => Err(Error(format!("unsupported model sub-asset kind {other:?}"))),
@@ -514,6 +532,14 @@ impl<'a> LazyCooker<'a> {
         Ok(cooked_cache_rel_path(platform, record.uid))
     }
 
+    fn texture_settings(&self) -> Result<TextureSettings> {
+        self.files
+            .get(TEXTURE_SETTINGS_PATH)
+            .map(|bytes| TextureSettings::parse(bytes))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
     fn rule_hash(&self, record: &AssetRecord, platform: CookPlatform) -> Result<String> {
         if let Some(meta_path) = &record.meta_file {
             let meta_bytes = self
@@ -521,7 +547,7 @@ impl<'a> LazyCooker<'a> {
                 .get(meta_path)
                 .ok_or_else(|| Error(format!("missing meta file {meta_path}")))?;
             Ok(AssetMeta::parse(meta_path, meta_bytes)?
-                .platform_rule_hash_for(platform, &record.source_file))
+                .rule_hash_with_settings(platform, &self.texture_settings()?))
         } else if record.kind == ResourceKind::Material && !record.is_builtin {
             let graph = MaterialInheritanceGraph::from_files(self.files)?;
             Ok(format!("mat2:{}", graph.effective_source_hash(record.uid)?))
@@ -699,12 +725,18 @@ impl<'a> LazyCooker<'a> {
             .files
             .get(&record.source_file)
             .ok_or_else(|| Error(format!("missing source file {}", record.source_file)))?;
-        cook_record_with_bytes(record, src_bytes, platform, &|p| {
-            self.files
-                .get(p)
-                .cloned()
-                .ok_or_else(|| Error(format!("missing workspace file {p}")))
-        })
+        cook_record_with_bytes(
+            record,
+            src_bytes,
+            platform,
+            &self.texture_settings()?,
+            &|p| {
+                self.files
+                    .get(p)
+                    .cloned()
+                    .ok_or_else(|| Error(format!("missing workspace file {p}")))
+            },
+        )
     }
 }
 
@@ -922,7 +954,7 @@ mod tests {
             "web".into(),
             TexturePlatformRule {
                 format: Some(CookedPixelFormat::Rgba8UnormSrgb),
-                max_size: None,
+                ..Default::default()
             },
         );
         store

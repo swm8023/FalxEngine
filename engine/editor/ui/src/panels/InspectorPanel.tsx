@@ -16,8 +16,8 @@ import { useViewportTools } from "@/core/viewportTools";
 import { useWorkbenchStore } from "@/core/workbenchStore";
 import { useConsoleStore } from "@/core/consoleStore";
 import { thumbnailPipeline } from "@/core/thumbnailPipeline";
-import { asCustom, texturePlatforms, textureSettings, textureTypes } from "@/core/textureSettings";
-import { KIND_STYLE, type ModelInspection, type SceneEntity, type TextureMetaData, type TexturePlatform, type TextureType } from "@/core/types";
+import { asCustom, readCompression, texturePlatforms, textureSettings, textureTypes } from "@/core/textureSettings";
+import { KIND_STYLE, type ModelInspection, type SceneEntity, type TextureMetaData, type TextureMetaPlatform, type TexturePlatform, type TextureType } from "@/core/types";
 import { useTextureEditorStore } from "./TextureEditorView";
 
 const TEXTURE_FORMATS = [
@@ -238,29 +238,70 @@ const TextureMetaInspectorSection: React.FC<{ uid: string; showDescriptions?: bo
   const pushLog = useConsoleStore((s) => s.push);
   const { inspection, platform, error, bumpRevision } = useTextureEditorStore();
   const [draft, setDraft] = useState<TextureMetaData | null>(null);
+  const project = React.useMemo(() => readCompression(bridge), [bridge, inspection]);
   if (error) return <div className="empty-state">贴图加载失败，请在预览区重试</div>;
   if (!inspection || inspection.uid !== uid) return <div className="empty-state">加载贴图设置…</div>;
 
   const meta = draft ?? inspection.meta;
   const custom = meta.texture_type === "custom";
-  const { defaults, defaultSpace, space, defaultFormat, format, align } = textureSettings(meta);
+  const { defaults, defaultSpace, space, defaultFormat, format, align, sizeRule } = textureSettings(meta, project);
+  const effectiveSize = textureSettings(inspection.meta, project).sizeRule(platform);
+  const dimensions = inspection.width + "×" + inspection.height;
   const update = (patch: Partial<TextureMetaData>) => setDraft({ ...meta, ...patch });
   const changeType = (type: TextureType) => {
-    if (type === "custom") setDraft(asCustom(meta));
+    if (type === "custom") setDraft(asCustom(meta, project));
     else if (custom) setDraft({ texture_type: type, sampler: meta.sampler });
     else update({ texture_type: type });
   };
-  const changeFormat = (p: TexturePlatform, value: string) => {
+  const changePlatform = (p: TexturePlatform, patch: TextureMetaPlatform) => {
     const platforms = { ...meta.platforms };
-    const rule = { ...platforms[p] };
-    if (value) rule.format = value;
-    else delete rule.format;
+    const rule = { ...platforms[p], ...patch };
+    if (rule.format == null) delete rule.format;
+    if (rule.max_size == null) delete rule.max_size;
+    if (!rule.auto_size) delete rule.auto_size;
     if (Object.keys(rule).length) platforms[p] = rule;
     else delete platforms[p];
     update({ platforms: Object.keys(platforms).length ? platforms : undefined });
   };
   const validFormat = (f: string) => !(/^bc[45]_/.test(f) && (space === "srgb" || meta.detail_from_height));
   const incompatible = texturePlatforms.some((p) => !validFormat(format(p)));
+  const invalidSize = [meta.max_size, ...texturePlatforms.map((p) => meta.platforms?.[p]?.max_size)].some(
+    (size) => size != null && (!Number.isInteger(size) || size < 0 || size > 0xffffffff),
+  );
+  const sizeInput = (p?: TexturePlatform) => {
+    const rule = p ? meta.platforms?.[p] : undefined;
+    const actual = p === platform || (!p && meta.platforms?.[platform]?.max_size == null && !meta.platforms?.[platform]?.auto_size);
+    const autoLabel = !draft && actual && effectiveSize.auto ? "Auto · " + dimensions : p ? "Auto ≤ " + sizeRule(p).limit : "Auto";
+    const placeholder = p && !rule?.auto_size && meta.max_size != null
+      ? "继承 " + (meta.max_size || "不限") : autoLabel;
+    return (
+      <div style={{ display: "flex", gap: 4, width: "100%" }}>
+        <input
+          id={p ? "tm-" + p + "-max" : "tm-max"}
+          aria-label={(p?.toUpperCase() ?? "通用") + " 最大尺寸"}
+          title="输入最长边像素数可固定上限，填 0 不限。清空恢复继承。"
+          type="number"
+          min={0}
+          step={1}
+          style={{ flex: 1, minWidth: 0, height: 24 }}
+          disabled={isReadOnly}
+          value={(p ? rule?.max_size : meta.max_size) ?? ""}
+          placeholder={placeholder}
+          onChange={(e) => {
+            const max_size = e.target.value === "" ? undefined : Number(e.target.value);
+            if (p) changePlatform(p, { max_size, auto_size: undefined });
+            else update({ max_size });
+          }}
+        />
+        {p && (meta.max_size != null || rule?.auto_size) && (
+          <button type="button" className="btn xs" id={"tm-" + p + "-auto"} disabled={isReadOnly}
+            onClick={() => changePlatform(p, { max_size: undefined, auto_size: rule?.auto_size ? undefined : true })}>
+            {rule?.auto_size ? "继承" : "Auto"}
+          </button>
+        )}
+      </div>
+    );
+  };
   const applyMeta = async () => {
     if (!bridge || isReadOnly) return;
     const nextMeta: TextureMetaData = { ...meta };
@@ -285,7 +326,7 @@ const TextureMetaInspectorSection: React.FC<{ uid: string; showDescriptions?: bo
   return (
     <div id="tex-meta-form" style={{ display: "flex", flexDirection: "column", gap: 7 }}>
       <ComponentCard
-        title="当前生效格式"
+        title="当前生效设置"
         icon="grid"
         accentColor="var(--kind-texture)"
         badge={inspection.is_override ? "显式覆写" : "平台默认"}
@@ -298,9 +339,17 @@ const TextureMetaInspectorSection: React.FC<{ uid: string; showDescriptions?: bo
             {inspection.effective_format || inspection.cooked_format}
           </span>
         </PropertyRow>
-        <PropertyRow label="规则来源">
+        <PropertyRow label="最大尺寸">
+          <span id="tm-effective-max">{effectiveSize.auto ? "Auto · " + dimensions : effectiveSize.limit ? effectiveSize.limit + " px" : "不限"}</span>
+        </PropertyRow>
+        {effectiveSize.auto && (
+          <PropertyRow label="自动选档">
+            <span id="tm-auto-target">≤ {effectiveSize.limit} px · ≥ {effectiveSize.db} dB</span>
+          </PropertyRow>
+        )}
+        <PropertyRow label="平台设置">
           <span id="tm-rule-source" style={{ fontSize: 11, color: inspection.is_override ? "#fbbf24" : "#93c5fd" }}>
-            {inspection.is_override ? "显式覆写 (.meta)" : "继承平台默认（未写入 .meta）"}
+            {inspection.is_override ? "显式覆写 (.meta)" : "平台默认（继承导入设置）"}
           </span>
         </PropertyRow>
       </ComponentCard>
@@ -365,20 +414,10 @@ const TextureMetaInspectorSection: React.FC<{ uid: string; showDescriptions?: bo
           label="最大尺寸"
           fieldKey="max_size"
           unit="px"
-          description="留空继承类型默认上限，填 0 表示不限制分辨率。"
+          description="Auto 根据项目设置中的平台上限和 PSNR 选择尺寸。填入数字可手动覆盖，填 0 不限。"
           showDescription={showDescriptions}
         >
-          <input
-            id="tm-max"
-            type="number"
-            min={0}
-            step={1}
-            style={{ width: "100%", height: 24 }}
-            disabled={isReadOnly}
-            value={meta.max_size ?? ""}
-            placeholder={custom ? "请输入尺寸" : "Default (" + defaults.max_size + ")"}
-            onChange={(e) => update({ max_size: e.target.value === "" ? undefined : Number(e.target.value) })}
-          />
+          {sizeInput()}
         </PropertyRow>
         <PropertyRow
           label="高度转细节"
@@ -402,43 +441,54 @@ const TextureMetaInspectorSection: React.FC<{ uid: string; showDescriptions?: bo
       </ComponentCard>
 
       <ComponentCard
-        title="平台压缩格式"
+        title="平台格式与最大尺寸"
         icon="layers"
         accentColor="var(--kind-texture)"
         badge={custom ? "Custom" : "Default 可继承"}
       >
         {texturePlatforms.map((p) => {
           const rule = meta.platforms?.[p];
+          const platformName = p === "pc" ? "PC" : p === "web" ? "Web" : "Android";
           const allowed = TEXTURE_FORMATS.filter((f) => f === align(f) && validFormat(f));
           return (
-            <PropertyRow
-              key={p}
-              label={p === "pc" ? "PC" : p === "web" ? "Web" : "Android"}
-              fieldKey={`platforms.${p}.format`}
-              description={`目标 ${p.toUpperCase()} 平台的 GPU 块压缩格式覆写。`}
-              showDescription={showDescriptions}
-            >
-              <select
-                id={"tm-" + p}
-                style={{ width: "100%", height: 24 }}
-                disabled={isReadOnly}
-                value={rule?.format ? format(p) : ""}
-                title={format(p)}
-                onChange={(e) => changeFormat(p, e.target.value)}
+            <React.Fragment key={p}>
+              <PropertyRow
+                label={platformName + " 格式"}
+                fieldKey={`platforms.${p}.format`}
+                description={`目标 ${p.toUpperCase()} 平台的 GPU 块压缩格式覆写。`}
+                showDescription={showDescriptions}
               >
-                {!custom && <option value="">Default ({defaultFormat(p).split("_")[0].toUpperCase()})</option>}
-                {rule?.format && !validFormat(format(p)) && (
-                  <option disabled value={format(p)}>
-                    {format(p)} · 不兼容
-                  </option>
-                )}
-                {allowed.map((f) => (
-                  <option key={f} value={f}>
-                    {f}
-                  </option>
-                ))}
-              </select>
-            </PropertyRow>
+                <select
+                  id={"tm-" + p}
+                  style={{ width: "100%", height: 24 }}
+                  disabled={isReadOnly}
+                  value={rule?.format ? format(p) : ""}
+                  title={format(p)}
+                  onChange={(e) => changePlatform(p, { format: e.target.value || undefined })}
+                >
+                  {!custom && <option value="">Default ({defaultFormat(p).split("_")[0].toUpperCase()})</option>}
+                  {rule?.format && !validFormat(format(p)) && (
+                    <option disabled value={format(p)}>
+                      {format(p)} · 不兼容
+                    </option>
+                  )}
+                  {allowed.map((f) => (
+                    <option key={f} value={f}>
+                      {f}
+                    </option>
+                  ))}
+                </select>
+              </PropertyRow>
+              <PropertyRow
+                label={platformName + " 上限"}
+                fieldKey={`platforms.${p}.max_size`}
+                unit="px"
+                description="按最长边等比缩小。留空继承通用最大尺寸，填 0 取消该平台的尺寸上限。"
+                showDescription={showDescriptions}
+              >
+                {sizeInput(p)}
+              </PropertyRow>
+            </React.Fragment>
           );
         })}
         {incompatible && (
@@ -462,12 +512,7 @@ const TextureMetaInspectorSection: React.FC<{ uid: string; showDescriptions?: bo
             type="button"
             className="btn primary"
             style={{ flex: 1 }}
-            disabled={
-              isReadOnly ||
-              incompatible ||
-              (custom && meta.max_size == null) ||
-              (meta.max_size != null && (!Number.isInteger(meta.max_size) || meta.max_size < 0 || meta.max_size > 0xffffffff))
-            }
+            disabled={isReadOnly || incompatible || invalidSize}
             onClick={() => void applyMeta()}
           >
             应用

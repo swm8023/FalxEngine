@@ -1,4 +1,5 @@
 import { createNativeEngine, isNative } from "./nativeEngine";
+import { textureSettingsPath } from "./textureSettings";
 import type { EngineBridge, ExportBuildOptions, SingleShaderCompileResult } from "./engineBridge";
 import type { EcsSnapshot } from "./ecsMonitor";
 import type { ProjectAnalysisSummary, StreamingSnapshot } from "./streamingStore";
@@ -614,6 +615,9 @@ export class EditorEngineBridge implements EngineBridge {
   }
   async deleteAsset(uid: string, force: boolean): Promise<string[]> {
     return this.reqClient().deleteAsset(uid, force);
+  }
+  async saveTextureSettings(content: string): Promise<void> {
+    await this.reqClient().persistMetaAndHotSwap(null, textureSettingsPath, content);
   }
   readProjectFile(relPath: string): Uint8Array | null {
     const engine = this.engine;

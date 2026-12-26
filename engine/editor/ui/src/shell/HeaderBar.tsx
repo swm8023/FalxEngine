@@ -233,6 +233,12 @@ export const HeaderBar: React.FC = () => {
             onClick: () => useWorkbenchStore.setState({
               focusMode: false, rightOpen: true, rightPanel: "render-settings", bottomMaximized: false,
             }),
+          }, {
+            id: "texture-settings",
+            label: "贴图压缩",
+            onClick: () => useWorkbenchStore.setState({
+              focusMode: false, rightOpen: true, rightPanel: "texture-settings", bottomMaximized: false,
+            }),
           }]}
         />
 
