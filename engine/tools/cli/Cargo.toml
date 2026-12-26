@@ -9,6 +9,8 @@ name = "falx-cli"
 path = "cli.rs"
 
 [dependencies]
+brotli = "8"
+flate2 = "1"
 ring = "0.17.14"
 falx-runtime = { path = "../../runtime" }
 falx-editor = { path = "../../editor" }

@@ -1,5 +1,4 @@
-//! Select only build-generated siblings of a validated static asset. Ranges are
-//! offsets into the original representation (not into a compressed stream).
+//! Shared negotiation for static files and in-memory HTTP responses.
 use std::{fs::File, path::Path, time::SystemTime};
 
 #[derive(Default)]
@@ -62,6 +61,27 @@ pub(super) fn supported(path: &Path) -> bool {
 }
 
 /// None means no acceptable representation (406). An empty coding is identity.
+/// Range offsets refer to the uncompressed representation when allowed.
+pub(super) fn negotiate<T>(
+    original: T,
+    header: &str,
+    range: bool,
+    mut variant: impl FnMut(&'static str, &T) -> Option<T>,
+) -> Option<(T, &'static str)> {
+    let prefs = Preferences::parse(header);
+    if !range || !prefs.identity_allowed() {
+        for (coding, quality) in prefs.candidates() {
+            if quality == 0. || quality < prefs.identity.unwrap_or(0.) {
+                continue;
+            }
+            if let Some(encoded) = variant(coding, &original) {
+                return Some((encoded, coding));
+            }
+        }
+    }
+    prefs.identity_allowed().then_some((original, ""))
+}
+
 pub(super) fn select(
     path: &Path,
     original: File,
@@ -69,23 +89,14 @@ pub(super) fn select(
     header: &str,
     range: bool,
 ) -> Option<(File, &'static str)> {
-    let prefs = Preferences::parse(header);
-    if !range || !prefs.identity_allowed() {
-        for (coding, quality) in prefs.candidates() {
-            if quality == 0. || quality < prefs.identity.unwrap_or(0.) {
-                continue;
-            }
-            let variant = path.with_added_extension(if coding == "gzip" { "gz" } else { "br" });
-            // Never follow an unvalidated symlink out of the served directory.
-            if variant.symlink_metadata().is_ok_and(|m| m.is_file())
-                && let Ok(file) = File::open(&variant)
-                && let Ok(meta) = file.metadata()
-                && meta.len() > 0
-                && meta.modified().is_ok_and(|time| time >= modified)
-            {
-                return Some((file, coding));
-            }
+    negotiate(original, header, range, |coding, _| {
+        let variant = path.with_added_extension(if coding == "gzip" { "gz" } else { "br" });
+        // Never follow an unvalidated symlink out of the served directory.
+        if !variant.symlink_metadata().ok()?.is_file() {
+            return None;
         }
-    }
-    prefs.identity_allowed().then_some((original, ""))
+        let file = File::open(&variant).ok()?;
+        let meta = file.metadata().ok()?;
+        (meta.len() > 0 && meta.modified().ok()? >= modified).then_some(file)
+    })
 }
