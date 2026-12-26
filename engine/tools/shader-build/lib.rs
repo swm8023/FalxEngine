@@ -36,13 +36,37 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const ENGINE_SHADER_DIR: &str = "engine/assets/shaders";
 
+/// Canonical list of all built-in non-Surface engine system/compute/post/skybox/ui manifests.
+pub const BUILTIN_SYSTEM_SHADERS: &[&str] = &[
+    "engine/system/deferred-lighting.shader.toml",
+    "engine/system/shadow.shader.toml",
+    "engine/system/velocity.shader.toml",
+    "engine/system/skinning.shader.toml",
+    "engine/system/light_tiles.shader.toml",
+    "engine/system/skybox.shader.toml",
+    "engine/system/post-snapshot.shader.toml",
+    "engine/system/post-ao.shader.toml",
+    "engine/system/post-atmosphere.shader.toml",
+    "engine/system/post-taa.shader.toml",
+    "engine/system/post-exposure.shader.toml",
+    "engine/system/post-dof.shader.toml",
+    "engine/system/post-motion-blur.shader.toml",
+    "engine/system/post-bloom.shader.toml",
+    "engine/system/post-local-exposure.shader.toml",
+    "engine/system/post-color.shader.toml",
+    "engine/system/tone-map.shader.toml",
+    "engine/system/ui.shader.toml",
+];
+
 fn builtin_source_file(stem: &str) -> String {
     let base = format!("{}.wesl", stem.replace('-', "_"));
     match stem {
         "primitive" | "texture-check" | "compute-check" => format!("internal/{base}"),
         "lit" | "unlit" => format!("surface/{base}"),
         "deferred-lighting" | "shadow" | "velocity" | "skinning" | "light_tiles" | "skybox"
-        | "post" | "tone-map" | "ui" => format!("system/{base}"),
+        | "tone-map" | "ui" | "post-snapshot" | "post-ao" | "post-atmosphere" | "post-taa"
+        | "post-exposure" | "post-dof" | "post-motion-blur" | "post-bloom"
+        | "post-local-exposure" | "post-color" => format!("system/{base}"),
         _ => base,
     }
 }

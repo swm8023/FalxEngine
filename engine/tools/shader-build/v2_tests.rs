@@ -955,7 +955,7 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
     assert!(custom_shadow_wave.capabilities.has_wpo);
     assert!(!custom_shadow_wave.capabilities.can_fallback_default_shadow_depth);
 
-    // 4. Engine system shaders (`deferred-lighting`, `shadow`, `velocity` incl. skinned, `skinning`, `post`, `tone-map`, `light_tiles`)
+    // 4. Engine system shaders (all 18 single-file non-Surface shaders)
     use falx_runtime::fileloader::shader_v2::ShaderDomain;
     for (sys, expected_domain) in [
         ("engine/system/deferred-lighting.shader.toml", ShaderDomain::System),
@@ -963,7 +963,16 @@ fn eval_custom_lighting(in_f: FragmentIn, s: SurfaceData, ctx: LightingContext) 
         ("engine/system/shadow.shader.toml", ShaderDomain::System),
         ("engine/system/velocity.shader.toml", ShaderDomain::System),
         ("engine/system/skinning.shader.toml", ShaderDomain::Compute),
-        ("engine/system/post.shader.toml", ShaderDomain::PostProcess),
+        ("engine/system/post-snapshot.shader.toml", ShaderDomain::PostProcess),
+        ("engine/system/post-ao.shader.toml", ShaderDomain::PostProcess),
+        ("engine/system/post-atmosphere.shader.toml", ShaderDomain::PostProcess),
+        ("engine/system/post-taa.shader.toml", ShaderDomain::PostProcess),
+        ("engine/system/post-exposure.shader.toml", ShaderDomain::PostProcess),
+        ("engine/system/post-dof.shader.toml", ShaderDomain::PostProcess),
+        ("engine/system/post-motion-blur.shader.toml", ShaderDomain::PostProcess),
+        ("engine/system/post-bloom.shader.toml", ShaderDomain::PostProcess),
+        ("engine/system/post-local-exposure.shader.toml", ShaderDomain::PostProcess),
+        ("engine/system/post-color.shader.toml", ShaderDomain::PostProcess),
         ("engine/system/tone-map.shader.toml", ShaderDomain::PostProcess),
         ("engine/system/skybox.shader.toml", ShaderDomain::Skybox),
         ("engine/system/ui.shader.toml", ShaderDomain::Ui),

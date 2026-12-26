@@ -35,10 +35,6 @@ pub const DEFERRED_LIGHTING: &str = "engine/system/deferred-lighting.shader.toml
 pub const SHADOW: &str = "engine/system/shadow.shader.toml";
 pub const SKYBOX: &str = "engine/system/skybox.shader.toml";
 pub const TONE_MAP: &str = "engine/system/tone-map.shader.toml";
-const POST: &str = "engine/system/post.shader.toml";
-const VELOCITY: &str = "engine/system/velocity.shader.toml";
-const LIGHT_TILES: &str = "engine/system/light_tiles.shader.toml";
-const SKINNING: &str = "engine/system/skinning.shader.toml";
 pub const UI: &str = "engine/system/ui.shader.toml";
 
 /// On-demand disk-backed project handle with zero whole-project memory cap.
@@ -236,18 +232,8 @@ pub fn collect_project_shader_requests_v2(
         });
     }
 
-    // Engine system shaders
-    for sys in [
-        DEFERRED_LIGHTING,
-        SHADOW,
-        VELOCITY,
-        SKINNING,
-        LIGHT_TILES,
-        SKYBOX,
-        POST,
-        TONE_MAP,
-        UI,
-    ] {
+    // Engine system shaders (single source of truth from falx_shader_build)
+    for &sys in falx_shader_build::BUILTIN_SYSTEM_SHADERS {
         requests.push(ShaderCompileRequestV2 {
             manifest_path: sys.to_owned(),
             variant_sets: vec![BTreeMap::new()],
@@ -314,17 +300,7 @@ pub fn editor_shader_library_v2(root: &Path) -> Result<ShaderLibraryV2> {
         },
         ShaderCompileRequestV2::default_only(UNLIT),
     ];
-    for sys in [
-        DEFERRED_LIGHTING,
-        SHADOW,
-        VELOCITY,
-        SKINNING,
-        LIGHT_TILES,
-        SKYBOX,
-        POST,
-        TONE_MAP,
-        UI,
-    ] {
+    for &sys in falx_shader_build::BUILTIN_SYSTEM_SHADERS {
         requests.push(ShaderCompileRequestV2::default_only(sys));
     }
     build_library_v2(root, &BTreeMap::new(), &requests, ShaderTarget::Web, true)
