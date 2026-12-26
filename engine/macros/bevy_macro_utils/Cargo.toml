@@ -38,7 +38,7 @@ all-features = true
 test = false
 doctest = false
 name = "bevy_macro_utils"
-path = "../../runtime/ecs/bevy_macro_utils/lib.rs"
+path = "src/lib.rs"
 
 [dependencies.proc-macro2]
 version = "1.0"

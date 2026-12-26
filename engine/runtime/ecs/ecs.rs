@@ -1,10 +1,126 @@
-//! Unified ECS facade backed by vendored minimal `bevy_ecs` (`engine/runtime/ecs/bevy_ecs`).
+//! Pure ECS kernel (flattened vendored `bevy_ecs`) and runtime facade.
 
-pub mod bevy_ecs;
+#[cfg(target_pointer_width = "16")]
+compile_error!("falx ecs cannot safely compile for a 16-bit platform.");
+
+#[allow(warnings, clippy::all)]
+pub mod archetype;
+#[allow(warnings, clippy::all)]
+pub mod batching;
+#[allow(warnings, clippy::all)]
+pub mod bundle;
+#[allow(warnings, clippy::all)]
+pub mod change_detection;
+#[allow(warnings, clippy::all)]
+pub mod component;
+#[allow(warnings, clippy::all)]
+pub mod entity;
+#[allow(warnings, clippy::all)]
+pub mod entity_disabling;
+#[allow(warnings, clippy::all)]
+pub mod error;
+#[allow(warnings, clippy::all)]
+pub mod event;
+#[allow(warnings, clippy::all)]
+pub mod hierarchy;
+#[allow(warnings, clippy::all)]
+pub mod intern;
+#[allow(warnings, clippy::all)]
+pub mod label;
+#[allow(warnings, clippy::all)]
+pub mod lifecycle;
+#[allow(warnings, clippy::all)]
+pub mod message;
+#[allow(warnings, clippy::all)]
+pub mod name;
+#[allow(warnings, clippy::all)]
+pub mod never;
+#[allow(warnings, clippy::all)]
+pub mod observer;
+#[allow(warnings, clippy::all)]
+pub mod query;
+#[allow(warnings, clippy::all)]
+pub mod relationship;
+#[allow(warnings, clippy::all)]
+pub mod resource;
+#[allow(warnings, clippy::all)]
+pub mod schedule;
+#[allow(warnings, clippy::all)]
+pub mod spawn;
+#[allow(warnings, clippy::all)]
+pub mod storage;
+#[allow(warnings, clippy::all)]
+pub mod system;
+#[allow(warnings, clippy::all)]
+pub mod template;
+#[allow(warnings, clippy::all)]
+pub mod traversal;
+#[allow(warnings, clippy::all)]
+pub mod world;
+
 pub mod document;
 pub mod fields;
 #[cfg(feature = "ecs-monitor")]
 pub mod monitor;
+
+pub use crate::{bail, bevy_error, children, define_label, ensure, recursive_spawn, related};
+
+/// The ECS prelude.
+#[allow(warnings, clippy::all)]
+pub mod prelude {
+    #[doc(hidden)]
+    pub use crate::ecs::{
+        bundle::Bundle,
+        change_detection::{
+            ContiguousMut, ContiguousRef, DetectChanges, DetectChangesMut, Mut, Ref,
+        },
+        children,
+        component::Component,
+        entity::{ContainsEntity, Entity, EntityMapper},
+        error::{BevyError, ContextExt, Result, ResultSeverityExt, Severity},
+        event::{EntityEvent, Event, EventPattern},
+        hierarchy::{ChildOf, ChildSpawner, ChildSpawnerCommands, Children},
+        lifecycle::{Add, Despawn, Discard, Insert, Remove, RemovedComponents},
+        message::{
+            Message, MessageMutator, MessageReader, MessageWriter, Messages, PopulatedMessageReader,
+        },
+        name::{Name, NameOrEntity},
+        observer::{Observer, ObserverSystemExt, On},
+        query::{Added, Allow, AnyOf, Changed, Has, Or, QueryBuilder, QueryState, With, Without},
+        related,
+        relationship::RelationshipTarget,
+        resource::Resource,
+        schedule::{
+            common_conditions::*, ApplyDeferred, IntoScheduleConfigs, IntoSystemSet, Schedule,
+            Schedules, SystemCondition, SystemSet,
+        },
+        spawn::{Spawn, SpawnIter, SpawnRelated, SpawnWith, WithOneRelated, WithRelated},
+        system::{
+            Command, Commands, Deferred, EntityCommand, EntityCommands, If, In, InMut, InRef,
+            IntoSystem, Local, NonSend, NonSendMut, ParamSet, Populated, Query, ReadOnlySystem,
+            Res, ResMut, Single, System, SystemIn, SystemInput, SystemParamBuilder,
+            SystemParamFunction,
+        },
+        template::{template, FromTemplate, Template},
+        world::{EntityMut, EntityRef, EntityWorldMut, FromWorld, World},
+    };
+
+    #[expect(deprecated, reason = "`FilteredResources` will be removed.")]
+    pub use crate::ecs::world::{FilteredResources, FilteredResourcesMut};
+
+    #[doc(hidden)]
+    #[cfg(feature = "std")]
+    pub use crate::ecs::system::ParallelCommands;
+}
+
+/// Exports used by derive macros.
+#[doc(hidden)]
+#[allow(warnings, clippy::all)]
+pub mod __macro_exports {
+    pub use crate::ecs::query::DebugCheckedUnwrap;
+    pub use alloc::format;
+    pub use alloc::vec::Vec;
+}
 
 // Keep the call itself outside of any closure so ordinary builds only run the work.
 macro_rules! ecs_stage {
@@ -19,17 +135,17 @@ macro_rules! ecs_stage {
         value
     }};
 }
-pub use self::bevy_ecs::change_detection::{DetectChanges, DetectChangesMut, Mut, Ref, Tick};
-pub use self::bevy_ecs::component::Component;
-pub use self::bevy_ecs::entity::Entity;
-pub use self::bevy_ecs::hierarchy::{ChildOf, Children as BevyChildren};
-pub use self::bevy_ecs::lifecycle::RemovedComponents;
-pub use self::bevy_ecs::message::{Message, MessageReader, MessageWriter, Messages};
-pub use self::bevy_ecs::prelude::{
+pub use self::change_detection::{DetectChanges, DetectChangesMut, Mut, Ref, Tick};
+pub use self::component::Component;
+pub use self::entity::Entity;
+pub use self::hierarchy::{ChildOf, Children as BevyChildren};
+pub use self::lifecycle::RemovedComponents;
+pub use self::message::{Message, MessageReader, MessageWriter, Messages};
+pub use self::prelude::{
     Added, Bundle, Changed, Commands, IntoScheduleConfigs, Or, Query, Res, ResMut, Resource,
     Schedule, With, Without,
 };
-pub use self::bevy_ecs::world::World as EcsWorld;
+pub use self::world::World as EcsWorld;
 pub(crate) use ecs_stage;
 
 use crate::foundation::{Error, Result};
