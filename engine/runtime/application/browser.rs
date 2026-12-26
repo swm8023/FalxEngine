@@ -959,7 +959,7 @@ pub fn tick(width: u32, height: u32) -> Result<()> {
         let Some(device) = s.device.as_mut() else {
             return Ok(());
         };
-        let _ = s.pbr.apply_streaming_gpu_ops(
+        let _ = s.pbr.sync_gpu_residency(
             device,
             Some(&s.app.assets),
             frame.number,

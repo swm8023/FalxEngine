@@ -229,13 +229,13 @@ impl Streaming {
         });
         for action in actions {
             match action {
-                falx_runtime::scene::LifecycleAction::RequestLoad { uid, kind, .. } => {
+                falx_runtime::residency::LifecycleAction::RequestLoad { uid, kind, .. } => {
                     self.assets.enqueue_uid(uid, Some(kind));
                 }
-                falx_runtime::scene::LifecycleAction::CancelLoad { uid, .. } => {
+                falx_runtime::residency::LifecycleAction::CancelLoad { uid, .. } => {
                     self.assets.cancel_uid(uid);
                 }
-                falx_runtime::scene::LifecycleAction::EvictAsset { uid, kind } => {
+                falx_runtime::residency::LifecycleAction::EvictAsset { uid, kind } => {
                     self.assets.cancel_uid(uid);
                     rt::evict_gpu_asset(uid, kind);
                 }
