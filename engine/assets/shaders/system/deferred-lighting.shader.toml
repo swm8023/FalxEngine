@@ -1,15 +1,2 @@
 name = "DeferredLighting"
 source = "deferred_lighting.wesl"
-
-[variants.DEFERRED_SHADING_MODEL]
-source = "render_pipeline"
-values = [0, 1, 2, 3, 4, 5, 6, 7]
-default = 0
-
-[passes.tiled_lighting]
-role = "tiled_lighting"
-vertex = "screen_main"
-fragment = "lighting_main"
-variants = ["DEFERRED_SHADING_MODEL"]
-cull = "none"
-depth_write = false

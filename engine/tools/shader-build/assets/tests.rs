@@ -397,14 +397,15 @@ fn skinning_compute_shader_compiles_for_dx12() {
 }
 
 fn skinning_library(target: ShaderTarget) {
-    let library = build_assets(
+    let built = compile_single_shader_v2(
         workspace_root(),
-        &Sources::new(),
-        &[ShaderRequest::new("engine/system/skinning.shader.toml")],
+        &ProjectSources::new(),
+        &ShaderCompileRequestV2::default_only("engine/system/skinning.shader.toml"),
         target,
     )
     .unwrap();
-    let variant = library
+    let variant = built
+        .entry
         .variants
         .iter()
         .find(|v| v.role == "skinning")
@@ -415,10 +416,10 @@ fn skinning_library(target: ShaderTarget) {
     assert_eq!(stage.kind, Stage::Compute);
     assert_eq!(stage.entry, "skin_main");
     assert_eq!(stage.workgroup_size, [64, 1, 1]);
-    match &stage.artifact {
-        ShaderArtifact::Wgsl(_) if target == ShaderTarget::Web => {}
-        ShaderArtifact::Dxil(bytes) if target == ShaderTarget::Dx12 => assert!(is_dxil(bytes)),
-        ShaderArtifact::Spirv(words) if target == ShaderTarget::Vulkan => {
+    match &built.blobs[stage.blob_index as usize].payload {
+        StageBlobPayload::Wgsl(_) if target == ShaderTarget::Web => {}
+        StageBlobPayload::Dxil(bytes) if target == ShaderTarget::Dx12 => assert!(is_dxil(bytes)),
+        StageBlobPayload::Spirv(words) if target == ShaderTarget::Vulkan => {
             assert_eq!(words[0], 0x0723_0203)
         }
         other => panic!("unexpected skinning artifact for {target:?}: {other:?}"),
@@ -426,10 +427,10 @@ fn skinning_library(target: ShaderTarget) {
 }
 
 fn post_processing_library(target: ShaderTarget) {
-    let library = build_assets(
+    let built = compile_single_shader_v2(
         workspace_root(),
-        &Sources::new(),
-        &[ShaderRequest::new("engine/system/post.shader.toml")],
+        &ProjectSources::new(),
+        &ShaderCompileRequestV2::default_only("engine/system/post.shader.toml"),
         target,
     )
     .unwrap();
@@ -456,7 +457,7 @@ fn post_processing_library(target: ShaderTarget) {
         "post_color",
         "post_final",
     ] {
-        let pass = library.variants.iter().find(|v| v.role == role).unwrap();
+        let pass = built.entry.variants.iter().find(|v| v.role == role).unwrap();
         assert_eq!(pass.stages.len(), 2);
         if let Some(params) = pass.bindings.iter().find(|b| b.name == "post") {
             assert_eq!(params.minimum_size, Some(720), "{role} uniform layout");
@@ -467,17 +468,16 @@ fn post_processing_library(target: ShaderTarget) {
 #[test]
 fn ui_2d_shader_compiles_for_web_and_vulkan() {
     for target in [ShaderTarget::Web, ShaderTarget::Vulkan] {
-        let lib = build_assets(
+        let built = compile_single_shader_v2(
             workspace_root(),
-            &Sources::new(),
-            &[ShaderRequest::new("engine/system/ui.shader.toml")],
+            &ProjectSources::new(),
+            &ShaderCompileRequestV2::default_only("engine/system/ui.shader.toml"),
             target,
         )
         .unwrap();
-        assert_eq!(lib.variants.len(), 2, "expected OUTPUT_SRGB=false and true");
-        for v in &lib.variants {
+        assert_eq!(built.entry.variants.len(), 2, "expected OUTPUT_SRGB=false and true");
+        for v in &built.entry.variants {
             assert_eq!(v.role, "ui_2d");
-            assert_eq!(v.blend, "alpha");
             assert_eq!(v.bindings.len(), 4);
             assert_eq!(v.bindings[0].name, "ui_batch");
             assert_eq!(v.bindings[1].name, "quads");
@@ -491,12 +491,12 @@ fn ui_2d_shader_compiles_for_web_and_vulkan() {
 #[test]
 #[ignore = "requires DXC from the Windows SDK or FALX_DXC"]
 fn ui_2d_shader_compiles_for_dx12() {
-    let lib = build_assets(
+    let built = compile_single_shader_v2(
         workspace_root(),
-        &Sources::new(),
-        &[ShaderRequest::new("engine/system/ui.shader.toml")],
+        &ProjectSources::new(),
+        &ShaderCompileRequestV2::default_only("engine/system/ui.shader.toml"),
         ShaderTarget::Dx12,
     )
     .unwrap();
-    assert_eq!(lib.variants.len(), 2);
+    assert_eq!(built.entry.variants.len(), 2);
 }

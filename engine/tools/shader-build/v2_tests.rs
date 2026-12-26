@@ -1301,3 +1301,136 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData { return d
     assert_eq!(gb_coat.capabilities.shading_model, ShadingModelId::ClearCoat);
     assert_eq!(gb_sss.capabilities.shading_model, ShadingModelId::Subsurface);
 }
+
+#[test]
+fn single_file_non_surface_passes_and_legacy_manifest_rejection() {
+    use falx_runtime::fileloader::shader_v2::ShaderDomain;
+
+    let mut files = ProjectSources::new();
+    // 1. Multi-pass PostProcess shader with Scoped Keyword pruning:
+    //    bright uses ENABLE_FLARE (2 variants), down does NOT (1 variant).
+    let post_src = r#"
+@shader(domain(post_process), hidden)
+@keyword
+override ENABLE_FLARE: bool = false;
+
+struct BloomParams {
+    bloom: vec4<f32>,
+    flare: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> params: BloomParams;
+@group(0) @binding(1) var src: texture_2d<f32>;
+
+@vertex
+fn vertex_main(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((v << 1u) & 2u), f32(v & 2u));
+    return vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
+}
+
+@pass(role(test_bright), vertex(vertex_main), cull(none), depth_write(false))
+@fragment
+fn bright_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    var c = textureLoad(src, vec2<i32>(p.xy), 0).rgb * params.bloom.x;
+    if (ENABLE_FLARE) {
+        c += params.flare.rgb;
+    }
+    return vec4<f32>(c, 1.0);
+}
+
+@pass(role(test_down), vertex(vertex_main), cull(none), depth_write(false))
+@fragment
+fn down_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(src, vec2<i32>(p.xy), 0);
+}
+"#;
+    files.insert("assets/post_test.wesl".into(), post_src.as_bytes().to_vec());
+    files.insert(
+        "assets/post_test.shader.toml".into(),
+        b"name = \"PostTest\"\nsource = \"post_test.wesl\"\n".to_vec(),
+    );
+    let built = compile_single_shader_v2(
+        std::path::Path::new("."),
+        &files,
+        &ShaderCompileRequestV2::default_only("assets/post_test.shader.toml"),
+        ShaderTarget::Web,
+    )
+    .expect("single-file non-surface post shader should compile");
+    assert_eq!(built.entry.domain, ShaderDomain::PostProcess);
+    assert!(built.entry.hidden);
+    let bright_variants: Vec<_> = built
+        .entry
+        .variants
+        .iter()
+        .filter(|v| v.role == "test_bright")
+        .collect();
+    let down_variants: Vec<_> = built
+        .entry
+        .variants
+        .iter()
+        .filter(|v| v.role == "test_down")
+        .collect();
+    assert_eq!(bright_variants.len(), 2, "bright uses ENABLE_FLARE -> 2 variants");
+    assert_eq!(down_variants.len(), 1, "down does not use ENABLE_FLARE -> 1 variant");
+    assert_eq!(
+        built.entry.inferred_pass_keywords.get("test_bright").map(Vec::as_slice),
+        Some(&["ENABLE_FLARE".to_owned()][..])
+    );
+    assert_eq!(
+        built.entry.inferred_pass_keywords.get("test_down").map(Vec::as_slice),
+        Some(&[][..])
+    );
+    // Verify UBO reflection fields are preserved on non-surface passes
+    let ubo = bright_variants[0]
+        .bindings
+        .iter()
+        .find(|b| b.name == "params")
+        .expect("missing params UBO");
+    assert_eq!(ubo.minimum_size, Some(32));
+    assert_eq!(ubo.fields.len(), 2);
+
+    // 2. Single-file Compute shader
+    let comp_src = r#"
+@shader(domain(compute), hidden)
+@group(0) @binding(0) var<storage, read_write> out_buf: array<u32, 1>;
+
+@pass(role(my_compute))
+@compute @workgroup_size(1)
+fn main_cs() {
+    out_buf[0] = 7u;
+}
+"#;
+    files.insert("assets/comp_test.wesl".into(), comp_src.as_bytes().to_vec());
+    files.insert(
+        "assets/comp_test.shader.toml".into(),
+        b"name = \"CompTest\"\nsource = \"comp_test.wesl\"\n".to_vec(),
+    );
+    let comp = compile_single_shader_v2(
+        std::path::Path::new("."),
+        &files,
+        &ShaderCompileRequestV2::default_only("assets/comp_test.shader.toml"),
+        ShaderTarget::Web,
+    )
+    .expect("single-file compute shader should compile");
+    assert_eq!(comp.entry.domain, ShaderDomain::Compute);
+    assert_eq!(comp.entry.variants.len(), 1);
+    assert_eq!(comp.entry.variants[0].role, "my_compute");
+
+    // 3. Legacy [passes.*] manifest is rejected with clear migration diagnostic
+    files.insert(
+        "assets/legacy.shader.toml".into(),
+        b"name = \"Legacy\"\nsource = \"comp_test.wesl\"\n[passes.main]\nrole = \"my_compute\"\ncompute = \"main_cs\"\n".to_vec(),
+    );
+    let err = compile_single_shader_v2(
+        std::path::Path::new("."),
+        &files,
+        &ShaderCompileRequestV2::default_only("assets/legacy.shader.toml"),
+        ShaderTarget::Web,
+    )
+    .expect_err("legacy [passes.*] manifest must be rejected");
+    assert!(
+        err.message.contains("@pass") && err.message.contains("[passes.*]"),
+        "expected migration diagnostic, got: {}",
+        err.message
+    );
+}

@@ -10,6 +10,7 @@ import falx::scene_common::{
     transform_prev_world_position, object_has_prev_transform, outside_planar_clip,
 };
 
+@shader(domain(system), hidden)
 @group(0) @binding(0) var<uniform> geometry: GeometryView;
 @group(0) @binding(0) var<uniform> planar_geometry: PlanarDepthView;
 @group(2) @binding(0) var<storage, read> objects: array<Object>;
@@ -18,6 +19,7 @@ struct PreDepthOpaqueOutput {
     @invariant @builtin(position) pos: vec4<f32>,
 };
 
+@pass(role(pre_depth_opaque), cull(back), depth_write(true))
 @vertex
 fn vertex_pre_depth_opaque(
     @location(0) position: vec3<f32>,
@@ -58,6 +60,8 @@ fn vertex_velocity_skinned_opaque(
     return VelocityOpaqueOutput(now, now, old, draw_ids.x);
 }
 
+@pass(role(velocity_opaque), vertex(vertex_velocity_opaque), cull(back), depth_write(true))
+@pass(role(velocity_skinned_opaque), vertex(vertex_velocity_skinned_opaque), cull(back), depth_write(true))
 @fragment
 fn motion_opaque(input: VelocityOpaqueOutput) -> @location(0) vec4<f32> {
     if (!object_has_prev_transform(objects[input.object_index]) || input.old.w <= 0.00001) {
@@ -83,6 +87,7 @@ fn vertex_planar_opaque(
     return PlanarOpaqueOutput(planar_geometry.vp * world, world.xyz);
 }
 
+@pass(role(pre_depth_planar_opaque), vertex(vertex_planar_opaque), cull(back), depth_write(true))
 @fragment
 fn coverage_planar_opaque(input: PlanarOpaqueOutput) {
     if (outside_planar_clip(planar_geometry.clip_plane, input.world)) {

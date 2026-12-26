@@ -1,3 +1,4 @@
+@shader(domain(skybox), hidden)
 struct SkyView {
     inv_view_projection: mat4x4<f32>,
     eye: vec4<f32>,
@@ -25,6 +26,7 @@ fn vertex_main(@builtin(vertex_index) vertex: u32) -> VertexOutput {
     return out;
 }
 
+@pass(role(skybox), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let world_far = sky.inv_view_projection * vec4<f32>(input.ndc, 1.0, 1.0);

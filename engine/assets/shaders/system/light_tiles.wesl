@@ -1,5 +1,6 @@
 import falx::scene_common::View;
 
+@shader(domain(compute), hidden)
 @group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var<uniform> inverse_vp: mat4x4<f32>;
 @group(0) @binding(2) var depth: texture_depth_2d;
@@ -16,6 +17,7 @@ fn overlaps(plane: vec4<f32>, p: vec3<f32>, r: f32) -> bool {
     return dot(plane, vec4<f32>(p,1.)) >= -r*length(plane.xyz) - 1.e-5;
 }
 
+@pass(role(build_light_tiles))
 @compute @workgroup_size(16,16,1)
 fn tile_main(@builtin(global_invocation_id) pixel: vec3<u32>,
              @builtin(local_invocation_index) lane: u32,

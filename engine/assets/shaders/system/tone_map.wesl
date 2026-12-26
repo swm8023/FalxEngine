@@ -1,5 +1,7 @@
 import falx::shading::aces_filmic;
 
+@shader(domain(post_process), hidden)
+@keyword
 override OUTPUT_SRGB: bool = false;
 
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
@@ -18,6 +20,7 @@ fn linear_to_srgb(linear: vec3<f32>) -> vec3<f32> {
     );
 }
 
+@pass(role(tone_map), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn fragment_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let color = max(textureLoad(scene_color, vec2<i32>(position.xy), 0).rgb, vec3<f32>(0.0));

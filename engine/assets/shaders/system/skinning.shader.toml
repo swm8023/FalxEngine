@@ -1,6 +1,2 @@
 name = "Skinning"
 source = "skinning.wesl"
-
-[passes.deform]
-role = "skinning"
-compute = "skin_main"

@@ -147,10 +147,22 @@ pub fn infer_pass_keyword_scope(
     pass: &SynthesizedPass,
     parsed: &ParsedSurfaceShader,
 ) -> std::result::Result<Vec<String>, ShaderCompileDiagnostic> {
-    let mut keep = vec![pass.vertex_entry.clone()];
+    let mut stage_entries: Vec<(Stage, &str)> = vec![(Stage::Vertex, pass.vertex_entry.as_str())];
     if let Some(fs) = &pass.fragment_entry {
-        keep.push(fs.clone());
+        stage_entries.push((Stage::Fragment, fs.as_str()));
     }
+    infer_entries_keyword_scope(resolver, pass_module, &stage_entries, parsed)
+}
+
+/// Automatically infers the exact set of keywords (`@if` + `override`) reachable from an arbitrary
+/// list of `(Stage, entry_name)` entry points (used by both Surface passes and non-Surface `@pass`es).
+pub fn infer_entries_keyword_scope(
+    resolver: &VirtualResolver<'_>,
+    pass_module: &ModulePath,
+    stage_entries: &[(Stage, &str)],
+    parsed: &ParsedSurfaceShader,
+) -> std::result::Result<Vec<String>, ShaderCompileDiagnostic> {
+    let keep: Vec<String> = stage_entries.iter().map(|(_, e)| (*e).to_owned()).collect();
 
     // Step 1: WESL AST reachability with `strip: true`, `keep: Some(pass_entries)`, `condcomp: false`
     // collects every `@if(...)` / `@elif(...)` flag reachable from this pass.
@@ -194,11 +206,12 @@ pub fn infer_pass_keyword_scope(
     let wgsl = linked_probe.to_string();
 
     if let Ok(module) = naga::front::wgsl::parse_str(&wgsl) {
-        for (stage, entry) in [
-            (NagaStage::Vertex, Some(pass.vertex_entry.as_str())),
-            (NagaStage::Fragment, pass.fragment_entry.as_deref()),
-        ] {
-            let Some(entry_name) = entry else { continue };
+        for &(stage_kind, entry_name) in stage_entries {
+            let stage = match stage_kind {
+                Stage::Vertex => NagaStage::Vertex,
+                Stage::Fragment => NagaStage::Fragment,
+                Stage::Compute => NagaStage::Compute,
+            };
             let mut selected = module.clone();
             selected
                 .entry_points
@@ -212,7 +225,9 @@ pub fn infer_pass_keyword_scope(
                     // Strip WESL module-mangling prefix if present, match against declared keywords.
                     if let Some(matched) = match_declared_keyword(name, parsed) {
                         inferred.insert(matched);
-                    } else if name == "USE_ALPHA_MASK" || name == "USE_PLANAR_CLIP" {
+                    } else if parsed.domain.is_surface()
+                        && (name == "USE_ALPHA_MASK" || name == "USE_PLANAR_CLIP")
+                    {
                         inferred.insert(name.clone());
                     }
                 }
