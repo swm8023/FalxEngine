@@ -8,6 +8,27 @@ use std::{
     marker::PhantomData,
 };
 
+/// A required-on-install field. Serialization is deliberately side-effect free.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(transparent, bound = "")]
+pub struct HardAssetRef<T>(pub SoftAssetRef<T>);
+
+impl<T> HardAssetRef<T> {
+    pub const fn new(uid: AssetUid) -> Self {
+        Self(SoftAssetRef::new(uid))
+    }
+    pub fn uid(&self) -> AssetUid {
+        self.0.uid
+    }
+}
+
+impl<T> Copy for HardAssetRef<T> {}
+impl<T> Clone for HardAssetRef<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 /// Typed weak/soft reference to a cooked asset.
 /// Preserved for package discovery and analysis without forcing eager startup loading.
 pub struct SoftAssetRef<T> {
@@ -26,6 +47,15 @@ impl<T> SoftAssetRef<T> {
             uid,
             _marker: PhantomData,
         }
+    }
+
+    /// A query cannot enqueue, pin or allocate a slot.
+    pub fn status(
+        self,
+        lifecycle: &super::AssetLifecycleManager,
+        kind: ResourceKind,
+    ) -> Option<&AssetLifecycleEntry> {
+        lifecycle.entry(self.uid, kind)
     }
 
     pub fn is_nil(&self) -> bool {
@@ -139,6 +169,9 @@ pub struct AssetLifecycleEntry {
     pub uid: AssetUid,
     pub kind: ResourceKind,
     pub ref_count: u32,
+    pub gpu_refs: u32,
+    pub gpu_failure: Option<String>,
+    pub required_refs: u32,
     pub pin_count: u32,
     pub state: AssetResidencyState,
     pub cpu_bytes: u64,
@@ -150,6 +183,11 @@ pub struct AssetLifecycleEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GpuResidencyEvent {
+    Failed {
+        uid: AssetUid,
+        kind: ResourceKind,
+        message: String,
+    },
     Ready {
         uid: AssetUid,
         kind: ResourceKind,
