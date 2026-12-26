@@ -6,7 +6,7 @@
 
 ## ECS 底座与归档策略
 
-- [Bevy ECS 0.20.1](../../../engine/runtime/ecs/bevy_ecs/mod.rs) 和共用的基础模块编入同一个 `falx-runtime` 库。组件派生宏在编译时单独构建。[过程宏清单](../../../engine/macros/bevy_ecs_macros/Cargo.toml)、[派生逻辑清单](../../../engine/macros/bevy_ecs_macro_logic/Cargo.toml)和[宏工具清单](../../../engine/macros/bevy_macro_utils/Cargo.toml)都指向 `engine/runtime/ecs` 中的源码。原生端默认启用 ECS 并行调度，Web 保持单线程。系统之间有先后要求时要[声明依赖](ecs.md)。
+- [Bevy ECS 0.20.1](../../../engine/runtime/ecs/ecs.rs) 已直接扁平化进 `engine/runtime/ecs/` 并与共用基础模块编入同一个 `falx-runtime` 库（不含场景组件、序列化或流送逻辑）。组件派生宏在编译时单独构建，源码独立存放于 `engine/macros/` 下的[过程宏清单](../../../engine/macros/bevy_ecs_macros/Cargo.toml)、[派生逻辑清单](../../../engine/macros/bevy_ecs_macro_logic/Cargo.toml)和[宏工具清单](../../../engine/macros/bevy_macro_utils/Cargo.toml)。原生端默认启用 ECS 并行调度，Web 保持单线程。系统之间有先后要求时要[声明依赖](ecs.md)。
 - [场景 World](../../../engine/runtime/scene/scene.rs) 通过 `falx_runtime::ecs::EcsWorld` 持有全部场景实体、`ChildOf`/`Children` 关系与系统资源，向 `RenderScene` 输出 `Transform` 和 `RenderState` 两类增量。资产热更新使用间接句柄 `AssetHandle<T>`。
 - [场景 World](../../../engine/runtime/scene/scene.rs) 里的 `Entity` 只在所属世界中使用。Rust 代码若要跨回调或换图保留引用，在来源世界调用 `entity_handle`，使用时通过 `resolve_entity` 核对实例和实体是否仍有效。
 
@@ -21,7 +21,7 @@
 
 打开场景时，[工程服务](../../../engine/editor/project/project.rs)用组件注册表把资产装入独立的编辑态 World。用户在层级树选择实体，Inspector 按实际组件显示字段。“添加组件”可将网格、灯光、相机和行为组合到同一实体。网格可独立存在。层级树行上、下边缘用于同级排序，行中间用于建立父子关系。复制子树时内部引用随新 ID 重映射，主相机的副本不会抢占主机位。
 
-场景和 UI 共用 [Document](../../../engine/runtime/ecs/document.rs)。文档头含 `format = "falx.ecs"`、版本 1、种类、UID、名称和 `next_id`。每条实体记录以 `id` 保存持久身份，`components` 以类型键索引组件字段（组件内 `version` 解析时缺省按 `1` 处理，仅 `version != 1` 显式落盘）。名称允许重复。层级由 `falx.hierarchy` 的 `parent` 和 `order`（默认 `0`）恢复，根节点省略父 ID；默认可见性 `falx.visibility = true` 落盘省略，仅 `false` 写出。场景实体保留 `falx.transform`，UI 控件保留 `falx.layout`（全默认字段时缩为 `{}`）。示例见[标题场景](../../../examples/gameplay-ui-demo/assets/scenes/title.scene.toml)和[标题界面](../../../examples/gameplay-ui-demo/assets/ui/title.ui.toml)。
+场景和 UI 共用 [Document](../../../engine/runtime/fileloader/ecs_asset.rs)。文档头含 `format = "falx.ecs"`、版本 1、种类、UID、名称和 `next_id`。每条实体记录以 `id` 保存持久身份，`components` 以类型键索引组件字段（组件内 `version` 解析时缺省按 `1` 处理，仅 `version != 1` 显式落盘）。名称允许重复。层级由 `falx.hierarchy` 的 `parent` 和 `order`（默认 `0`）恢复，根节点省略父 ID；默认可见性 `falx.visibility = true` 落盘省略，仅 `false` 写出。场景实体保留 `falx.transform`，UI 控件保留 `falx.layout`（全默认字段时缩为 `{}`）。示例见[标题场景](../../../examples/gameplay-ui-demo/assets/scenes/title.scene.toml)和[标题界面](../../../examples/gameplay-ui-demo/assets/ui/title.ui.toml)。
 
 全引擎所有源资产与工程配置 TOML（`.scene.toml`、`.ui.toml`、`.material.toml`、`*.meta`、`settings/render.toml`、`project.toml`、`.anim.toml`）统一经 [compact_toml.rs](../../../engine/tools/resource-build/compact_toml.rs) 与 `prune_serde_defaults` 落盘：以各类型的 `serde` 反序列化默认值为基准递归裁剪所有默认字段（含 `UiStyleDef`、`UiWidgetDef`、`PostProcessSettings`、`WorldPartitionSettings` 与 `.meta` 默认项），输出标准 TOML 1.0 紧凑格式（标量数组与 `[entities.components]` / `[params]` / `[texture.platforms]` 条目保持单行内联表，顶层文件头键保持显式），并 100% 兼容读取历史显式默认值与多行写法。内存中 `Document::normalize()` 与 `Record::capture()` 仍自动补齐完整规范字段，确保编辑态 World 与 Inspector 始终读取完整属性。
 
@@ -29,7 +29,7 @@
 
 ### 注册一个可保存的组件
 
-在[组件定义与注册表](../../../engine/runtime/ecs/fields.rs)里为普通数据结构派生 `Component`、`FalxComponent`、`Serialize` 和 `Deserialize`。声明 `#[falx(key = "game.example", version = 1, addable, label = "示例组件", category = "通用", icon = "sparkles", order = 50)]`，再在 `register` 里调用 `r.register::<Example>()?`。稳定键一旦写入资产就要保持一致。注册时会拒绝重复键和保留字段名 `version`。
+在[组件定义与注册表](../../../engine/runtime/scene/components/components.rs)（核心组件位于 [core.rs](../../../engine/runtime/scene/components/core.rs)，流送与 LOD 组件位于 [streaming.rs](../../../engine/runtime/scene/components/streaming.rs)）里为普通数据结构派生 `Component`、`FalxComponent`、`Serialize` 和 `Deserialize`。声明 `#[falx(key = "game.example", version = 1, addable, label = "示例组件", category = "通用", icon = "sparkles", order = 50)]`，再在 `register` 里调用 `r.register::<Example>()?`。稳定键一旦写入资产就要保持一致。注册时会拒绝重复键和保留字段名 `version`。
 
 [属性元数据结构](../../../engine/runtime/foundation/property_meta.rs)与[组件派生宏](../../../engine/macros/component/lib.rs)支持结构体级与字段级声明，并自动提取 `///` 文档注释作为组件 `description` 或字段 `tooltip`（显式 `description`/`tooltip` 优先）。Inspector 在 Web 和 Windows 上读取同一份描述。
 
@@ -69,7 +69,7 @@ ECS-UI 全部组件作为普通 `bevy_ecs` 组件直接挂在活动 `World` 中�
 
 直接在工程目录中编辑 Rust 文件。普通工程保存接口拒绝写入 `.rs`，避免把网页提交的代码签名后交给本机执行。每个 `gameplay/**/*.rs` 文件提供一个公开的 `Behavior`，实现 `Default` 和 [GameplayHost](../../../engine/runtime/gameplay/session.rs)。[构建工具](../../../engine/tools/cli/gameplay.rs)读取工程快照，按包路径生成工厂。每次挂载都创建新实例。
 
-[原生玩法](../../../engine/gameplay/lib.rs) 和 Web 玩法统一从 `falx_runtime` 导入。旧工程使用 `bevy_ecs::prelude::Component` 和 `bevy_ecs::prelude::Query` 时，可改成 `use falx_runtime::ecs::{Component, Query};`，再直接写 `#[derive(Component)]` 和 `Query<&mut T>`。需要完整的 Bevy 预导入集合时可用 `use falx_runtime::ecs::bevy_ecs::prelude::*;`。Falx 在 `falx_runtime::ecs` 中把内核的 `World` 命名为 `EcsWorld`。
+[原生玩法](../../../engine/gameplay/lib.rs) 和 Web 玩法统一从 `falx_runtime` 导入。旧工程使用 `bevy_ecs::prelude::Component` 和 `bevy_ecs::prelude::Query` 时，可改成 `use falx_runtime::ecs::{Component, Query};`，再直接写 `#[derive(Component)]` 和 `Query<&mut T>`。需要完整的 Bevy 预导入集合时可用 `use falx_runtime::ecs::prelude::*;`。Falx 在 `falx_runtime::ecs` 中把内核的 `World` 命名为 `EcsWorld`。
 
 下面的文件给所属实体增加一个旋转行为，并通过 `// @ui` 为属性提供滑杆范围、单位与说明。
 
@@ -98,7 +98,7 @@ impl GameplayHost for Behavior {
 }
 ```
 
-[行为组件](../../../engine/runtime/ecs/fields.rs) `falx.behaviors` 保存有序的 `bindings`。每条记录的 `behavior` 指向 `.rs.meta` 的 UID，`key` 在实体内唯一，调序时保持不变。`enabled` 和 `overrides` 控制启用状态和覆盖值。迁移已有项目时保留 UID 和挂载顺序，在场景及 UI 文档中同步修改组件键和绑定字段，并把逻辑改写成 Rust。旧代码没有运行时兼容入口。
+[行为组件](../../../engine/runtime/scene/components/core.rs) `falx.behaviors` 保存有序的 `bindings`。每条记录的 `behavior` 指向 `.rs.meta` 的 UID，`key` 在实体内唯一，调序时保持不变。`enabled` 和 `overrides` 控制启用状态和覆盖值。迁移已有项目时保留 UID 和挂载顺序，在场景及 UI 文档中同步修改组件键和绑定字段，并把逻辑改写成 Rust。旧代码没有运行时兼容入口。
 
 [属性解析器](../../../engine/runtime/gameplay/properties.rs)从 `// @property` 声明提取类型和 JSON 默认值，支持 `int`、`float`、`bool`、`string`、`vec2`、`vec3`、`vec4`、`color`、`asset`、`asset:<Kind>`、`entity` 和 `component(...)`。紧邻 `// @property` 上方可选写单行或多行 `// @ui { ... }` 严格 JSON（`serde_json` + `deny_unknown_fields`），支持 `label`、`group`、`group_order`、`order`、`tooltip`、`unit`、`widget`、`min`、`max`、`step`、`speed`、`logarithmic`、`choices`、`flags`、`color`、`hdr`、`nullable`、`read_only`、`hidden`、`visible_if` 与 `custom_props`；普通 `//` 与 `///` 注释自动忽略，孤立/重复/非法 JSON 或未知字段会带精确 1-based 行号报错。Inspector 重置会清除覆盖值。`ctx.owner` 是当前 World 内的可选实体，`ctx.bound_entity("camera")` 把文档中的引用解析到当前实例。Cook 产物包含属性定义（含可选 `ui` 元数据）和包路径，逻辑编译进代码模块。
 

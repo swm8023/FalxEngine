@@ -10,16 +10,16 @@
 
 ## Runtime、Editor 与 Tools 边界
 
-- `engine/runtime/`（`falx-runtime`）：单一运行时库，包含 `foundation`、`ecs`（内联最小化 `bevy_ecs 0.20.1`）、`input`、`platform`、`filesystem`、`fileloader`、`scene`、`ui`（Bevy 风格屏幕空间 ECS-UI）、`gameplay`（`PlaySession`、世界访问与玩法模块宿主）、`render`（按严格单向分层 `rhi` ← `render/graph` ← `render/scene_draw` ← `render/features` ← `render/pipeline` 组织，含 `UiRenderFeature`）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml) · [Gameplay 与 ECS-UI](gameplay-and-ui.md)
+- `engine/runtime/`（`falx-runtime`）：单一运行时库，按严格五层无环依赖组织核心模块：`foundation`、`ecs`（扁平化纯 `bevy_ecs 0.20.1` 内核，零场景组件与序列化耦合）、`input`、`platform`、`filesystem`、`fileloader`（含纯实体文档 `ecs_asset` 与二进制世界格式 `world_format`）、`residency`（Layer 1 资产驻留租约与预算 LRU 淘汰）、`scene`（含全部持久化组件 `scene/components/` 与空间流送/统一 LOD 切分 `scene/streaming/`）、`ui`（Bevy 风格屏幕空间 ECS-UI）、`gameplay`（`PlaySession`、世界访问与玩法模块宿主）、`render`（按严格单向分层 `rhi` ← `render/graph` ← `render/scene_draw` ← `render/features` ← `render/pipeline` 组织，含 `UiRenderFeature` 与 `PbrRenderer::sync_gpu_residency()`）、`rhi`、`wgpu_backend` 与 `application`。**严格单向依赖**：`falx-runtime` 永不依赖 `falx-editor` 或 `falx-build`，仅消费 Cooked 资产格式。 [Runtime 清单](../../../engine/runtime/Cargo.toml) · [Gameplay 与 ECS-UI](gameplay-and-ui.md)
   - [Foundation](../../../engine/runtime/foundation/foundation.rs) 提供[容器](../../../engine/runtime/foundation/collections/collections.rs)、[哈希](../../../engine/runtime/foundation/hash.rs)、[指针](../../../engine/runtime/foundation/ptr.rs)、[任务](../../../engine/runtime/foundation/tasks/tasks.rs)、[通用工具](../../../engine/runtime/foundation/utils/utils.rs)、[数学](../../../engine/runtime/foundation/math.rs)、二进制读写和日志。向量运算用 `foundation::math` 导出的 glam 类型。文件和协议字段继续使用定长数组。日志走 `foundation::log`。
   - Foundation 中有独立目录的模块使用与目录同名的入口文件。父模块通过 `#[path]` 指定路径，例如 [tasks.rs](../../../engine/runtime/foundation/tasks/tasks.rs) 中的 `mod iter` 加载 [iter/iter.rs](../../../engine/runtime/foundation/tasks/iter/iter.rs)。
-  - [指针模块](../../../engine/runtime/foundation/ptr.rs)供底层存储使用。业务代码优先用 `World::get::<T>` 和 `get_mut::<T>`。按组件 ID 读取时，`Ptr` 只借用数据。转移组件时，`MovingPtr<T>` 会自动析构尚未移走的值，`OwningPtr` 擦除了类型，接收方必须移走值或调用[组件注册的析构函数](../../../engine/runtime/ecs/bevy_ecs/component/info.rs)。
-  - [批量查询](../../../engine/runtime/ecs/bevy_ecs/query/fetch.rs)使用 `ThinSlicePtr` 访问组件列。调用方必须保证切片范围满足 `start <= end <= 列长度`，写入时还要确保独占访问。仅在启用 `debug_assertions` 时，指针才保存长度并在计算偏移前检查范围。
+  - [指针模块](../../../engine/runtime/foundation/ptr.rs)供底层存储使用。业务代码优先用 `World::get::<T>` 和 `get_mut::<T>`。按组件 ID 读取时，`Ptr` 只借用数据。转移组件时，`MovingPtr<T>` 会自动析构尚未移走的值，`OwningPtr` 擦除了类型，接收方必须移走值或调用[组件注册的析构函数](../../../engine/runtime/ecs/component/info.rs)。
+  - [批量查询](../../../engine/runtime/ecs/query/fetch.rs)使用 `ThinSlicePtr` 访问组件列。调用方必须保证切片范围满足 `start <= end <= 列长度`，写入时还要确保独占访问。仅在启用 `debug_assertions` 时，指针才保存长度并在计算偏移前检查范围。
   - `HashMap` 和 `HashSet` 默认使用固定哈希种子，查找、插入和删除由 `hashbrown` 处理。`HashTable` 直接从该库导出。[渲染实体到槽位的索引](../../../engine/runtime/render/sync.rs)使用引擎分配的实体句柄。外部输入的键仍保留原有容器。[类型索引和预哈希表](../../../engine/runtime/foundation/collections/type_map.rs)集中定义在 `type_map.rs`。需要指定字节对齐时使用 [AlignedVec](../../../engine/runtime/foundation/collections/aligned_vec.rs)。
   - 原生目标按需初始化[共享任务池](../../../engine/runtime/foundation/tasks/usages.rs)。`ComputeTaskPool` 用于本帧 ECS 和绘制分块，工作线程数取可用并行度，上限为 8。`IoTaskPool` 默认有 8 个线程，负责资源读取与解压。`AsyncComputeTaskPool` 默认有 2 个线程，负责[跨帧的图形管线编译](../../../engine/runtime/rhi/wgpu/pipeline_jobs.rs)。宿主可在首次使用前通过 `get_or_init` 指定配置。Web 端的 Rust 任务在单线程执行，浏览器解压仍使用 Web Worker。
   - [第三方源码记录](../../../engine/licenses/bevy/THIRD-PARTY.md)保留版本、原始路径、改动和许可。原生及 Web 播放器 ZIP 根目录和 Android APK 的 `assets/` 目录都会带上 `THIRD-PARTY-NOTICES.txt`。
   - [Platform](../../../engine/runtime/platform/platform.rs) 处理时钟、线程、同步、系统目录和宿主服务。原生和 Web 通过同一入口读取 [Instant](../../../engine/runtime/platform/bevy_platform/time/mod.rs)。
-  - [ECS](../../../engine/runtime/ecs/ecs.rs) 管理实体、存储、查询和系统调度。Runtime 只有一份包清单。[Bevy 内核](../../../engine/runtime/ecs/bevy_ecs/mod.rs) 位于 `crate::ecs::bevy_ecs`，直接从 `crate::foundation` 引用容器、指针和任务，从 `crate::platform` 引用时间和同步接口。[Runtime 入口](../../../engine/runtime/lib.rs) 按模块组织导出。
+  - [ECS](../../../engine/runtime/ecs/ecs.rs) 保持纯净的实体、存储、查询与系统调度内核（直接扁平化在 `engine/runtime/ecs/` 即 `crate::ecs`，无两级 `bevy_ecs/` 嵌套，也无场景组件或序列化逻辑）；配套过程宏源码独立存放于 `engine/macros/bevy_ecs_*`。内核直接从 `crate::foundation` 引用容器、指针和任务，从 `crate::platform` 引用时间和同步接口。[Runtime 入口](../../../engine/runtime/lib.rs) 按模块组织导出。
 - [falx-gameplay](../../../engine/gameplay/lib.rs) 依赖 `falx-runtime`，将工程 Rust 行为编译为实例工厂。原生和 Web 玩法都从 `falx_runtime::ecs` 导入组件和系统。完整包静态链接，编辑器在进入 Play 前加载，云包按签名清单安装。详见[加载边界](gameplay-and-ui.md#编辑器和发行包怎样加载玩法)。
 - `engine/macros/render-graph/`（`falx-rg-macros`）：轻量独立过程宏 crate，向 `falx-runtime` 提供 `#[derive(GpuUniform)]`（WGSL 16 B 对齐与零填充编译期校验）与 `#[derive(RgPassParams)]`（含 `#[rg(from_blackboard)]`、`#[rg(uniform_pod = T)]`、`#[rg(read_ps_or_external)]`、按名绑定展开与双向契约 `collect_schema`），与渲染图内核解耦。 [RenderGraph 宏清单](../../../engine/macros/render-graph/Cargo.toml)
 - `engine/tools/resource-build/`（`falx-build`）：基于磁盘 `WorkspaceStore` / `DiskCooker` 的目录工程流式扫描、`.meta` 规则管理（平台默认与显式覆写分离、块压缩尺寸对齐）、glTF/GLB 与 PNG/JPG/HDR 导入、纯 Rust BC1/3/4/5/7 与 ASTC 4x4/6x6 编码/解码、IBL 预计算、`.falx/cache/<platform>/<uid>.fcook` + `index.json` 懒构建缓存及多 `.fpak` v3 打包器。 [资源构建](../../../engine/tools/resource-build/Cargo.toml)
@@ -71,7 +71,7 @@ flowchart LR
 
 | 判断顺序 | 归属 | 仓库中的例子 |
 | --- | --- | --- |
-| 依赖某个系统的具体类型或生命周期 | 放在该系统内部 | [ParallelCommands](../../../engine/runtime/ecs/bevy_ecs/system/commands/parallel_scope.rs) 需要 ECS 的世界和命令队列 |
+| 依赖某个系统的具体类型或生命周期 | 放在该系统内部 | [ParallelCommands](../../../engine/runtime/ecs/system/commands/parallel_scope.rs) 需要 ECS 的世界和命令队列 |
 | 已有模块负责这类能力 | 放进对应模块 | [`Parallel<T>`](../../../engine/runtime/foundation/tasks/parallel.rs) 管理各线程的独立数据，归 `tasks`。容器归 `collections` |
 | 多个系统可以独立使用，且有一组围绕同一用途的接口 | 在 `foundation/` 下建具名模块 | [hash.rs](../../../engine/runtime/foundation/hash.rs) 提供哈希器和预哈希键，[math.rs](../../../engine/runtime/foundation/math.rs) 提供数学类型和运算 |
 | 单一用途、跨领域、没有更合适的归属 | 放进 `foundation/utils/` | [一次性执行和退出清理](../../../engine/runtime/foundation/utils/utils.rs)、[原子 ID](../../../engine/runtime/foundation/utils/atomic_id.rs)、[字节数显示](../../../engine/runtime/foundation/utils/memory_size.rs) |
@@ -82,7 +82,7 @@ flowchart LR
 
 ## 编辑态 World 与组件注册
 
-[派生宏](../../../engine/macros/component/lib.rs)从具名字段生成 `FalxComponent` 的类型键、版本和属性描述。组件在[注册表](../../../engine/runtime/ecs/fields.rs)中显式注册。持久字段可通过 `#[falx(kind = "asset:Mesh")]` 标注资源类型，`#[falx(transient)]` 标记的临时字段加载时恢复默认值。注册表负责类型校验和组件读写，行为仍由各系统按具体类型查询。
+[派生宏](../../../engine/macros/component/lib.rs)从具名字段生成 [FalxComponent](../../../engine/runtime/fileloader/ecs_asset.rs) 的类型键、版本和属性描述。组件定义位于 `engine/runtime/scene/components/` 并在[注册表](../../../engine/runtime/scene/components/components.rs)中显式注册。持久字段可通过 `#[falx(kind = "asset:Mesh")]` 标注资源类型，`#[falx(transient)]` 标记的临时字段加载时恢复默认值。注册表负责类型校验和组件读写，行为仍由各系统按具体类型查询。
 
 [编辑器服务](../../../engine/editor/service/editor_service.rs)从编辑态 World 读组件，在应用事务前检查变换、父链、版本和引用。渲染预览和 Play 使用独立的 World。[组件面板](../../../engine/editor/ui/src/panels/ComponentInspector.tsx)与已有的专用属性控件共享编辑事务。逐实体格式、行为绑定和只读预览见[玩法与 UI](gameplay-and-ui.md)。
 
@@ -116,7 +116,7 @@ flowchart LR
   2. **Web 完整包**：`falx-cli export --platform web` 产出独立包，内含可单独启动的轻量静态/切片服务端 `FalxWebServer.exe`（`engine/launchers/web-server`）、Web Player 静态文件、`boot.json`、`shaders.fshader`、`paks.json` 与 `*.fpak` v3。`FalxWebServer` 在后端以 `PakSliceVfs` 挂载所有 `.fpak` v3（拒绝直接下载 `.fpak`），并将 `GET /.falx/cache/web/<uid>.fcook` 零拷贝切片映射到对应 `.fpak` 载荷，使 Web 发布端与 Web 编辑器共用完全相同的加载协议。
   3. **Native（Windows DX12 / PC Vulkan）与 Android 完整包**：客户端启动时仅同步解码入口 `SceneAsset` 并立即启动渲染，`AsyncAssetStreamer` 控制每批读取数量，`IoTaskPool` 通过 `PakMount` 读取本地磁盘或 APK 资产并解码，再由流送线程经有界通道逐帧投递至 `Application::assets`。
   4. **[四端云包](asset-loading.md#完整包和云包)** 在开发机导出时固定上游和公钥。[构建工具](../../../engine/tools/cli/release.rs)生成平台清单与按摘要存储的内容（分区世界同步逐桶发布 `FLXWLD01` 与独立 `FLXSEC01` 对象）。[独立服务](../../../engine/runtime/fileloader/release.rs)和工程服务共享只读路由，提供最近一次成功构建的版本。原生启动器直接取回已签名版本，Web 随包服务执行验签并向浏览器提供同源读取接口。设备用远端平台 Shader 库创建管线，按需加载独立玩法模块和项目内容。
-- **确定性资源生命周期与世界流送分区**：[lifecycle.rs](../../../engine/runtime/scene/lifecycle.rs) 与 [streaming.rs](../../../engine/runtime/scene/streaming.rs) 统一管理 `AssetLease` 引用计数、Grace TTL / CPU-VRAM 预算 LRU 淘汰、`GpuRetireQueue` 帧安全延迟销毁、全局 `MaterialHeap` 空块复用、`FLXWLD01`/`FLXSEC01` 三阶段纯数值距离分桶挂卸载，以及扁平无树化 `LodCutNode` + `GroupResidencyTable` 原子互斥切换；Web 与 Windows 编辑器通过共享 `Streaming` 面板支持视口相机流送、手动 Pin/Unload、DataLayer 切换与 `falx-cli analyze` 依赖分析。完整设计见[资源生命周期与世界流送分区](world-streaming-and-lifecycle.md)。
+- **确定性资源驻留与世界流送分区**：[residency.rs](../../../engine/runtime/residency/residency.rs)（Layer 1 资产驻留与预算淘汰）与 [streaming.rs](../../../engine/runtime/scene/streaming/streaming.rs)（Layer 2 显式 `Section Box` 空间分桶挂卸载 + Layer 3 统一 `falx.lod` / 多级 `GroupResidencyTable` 原子互斥切换）协同 `PbrRenderer::sync_gpu_residency()`、`GpuRetireQueue` 帧安全延迟销毁与全局 `MaterialHeap` 空块复用，并经由 `FLXWLD01`/`FLXSEC01` v2 协议驱动四端按需流送；Web 与 Windows 编辑器通过共享 `Hierarchy`（显式 `Persistent`/`Streaming`/`Section Box` 域节点）与 `Streaming` 面板支持视口相机流送、手动 Pin/Unload、DataLayer 切换与 `falx-cli analyze` 依赖分析。完整设计见[资源生命周期与世界流送分区](world-streaming-and-lifecycle.md)。
 
 ### 从 UE 关卡生成大学办公室本地示例
 
