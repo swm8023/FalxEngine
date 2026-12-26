@@ -10,6 +10,7 @@ mod project_assets;
 mod project_server;
 mod release;
 mod shader_audit;
+mod shader_cook;
 mod web_build;
 
 use export::Target;

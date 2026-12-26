@@ -400,6 +400,10 @@
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   pointer-events: none; z-index: 12;
 }
+#viewport-shader-status { max-width: min(360px, 65vw); height: auto; min-height: 28px; }
+#viewport-shader-status:has(button) { padding: 3px 4px 3px 9px; }
+.shader-progress-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#retry-project-shaders { min-height: 30px; min-width: 48px; }
 .vp-hud-tr {
   position: absolute; top: 10px; right: 10px;
   display: flex; align-items: center; gap: 6px; z-index: 12;

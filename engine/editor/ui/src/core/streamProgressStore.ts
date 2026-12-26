@@ -10,13 +10,17 @@ export const EMPTY_STREAM_PROGRESS: StreamProgress = {
 };
 
 interface StreamProgressStoreState {
+  startup: string;
+  shader: { message: string; failed: boolean } | null;
   progress: StreamProgress;
   setProgress: (progress: StreamProgress) => void;
   reset: () => void;
 }
 
 export const useStreamProgressStore = create<StreamProgressStoreState>((set) => ({
+  startup: "正在加载引擎…",
+  shader: null,
   progress: EMPTY_STREAM_PROGRESS,
   setProgress: (progress) => set({ progress }),
-  reset: () => set({ progress: EMPTY_STREAM_PROGRESS }),
+  reset: () => set({ progress: EMPTY_STREAM_PROGRESS, startup: "正在加载引擎…", shader: null }),
 }));

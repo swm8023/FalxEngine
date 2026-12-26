@@ -32,6 +32,10 @@ use wesl::{
     syntax::{ModulePath, PathOrigin},
 };
 
+mod inputs;
+pub use inputs::{ShaderModules, ShaderInput};
+use inputs::TrackingResolver;
+
 pub type ProjectSources = BTreeMap<String, Vec<u8>>;
 
 #[derive(Clone, Debug)]
@@ -256,7 +260,7 @@ fn expand_non_surface_variants(
 #[allow(clippy::too_many_arguments)]
 fn compile_non_surface_shader_v2(
     root: &Path,
-    sources: &ProjectSources,
+    mut resolver: TrackingResolver<'_>,
     req: &ShaderCompileRequestV2,
     header: &ShaderHeaderV2,
     uid: AssetUid,
@@ -277,24 +281,6 @@ fn compile_non_surface_shader_v2(
         });
     }
 
-    let mut resolver = VirtualResolver::new();
-    for origin in [PathOrigin::Package("falx".into()), PathOrigin::Absolute] {
-        mount_dir_wesl(&root.join(crate::ENGINE_SHADER_DIR), origin, &mut resolver).map_err(
-            |e| ShaderCompileDiagnostic {
-                file: source_path.to_owned(),
-                line: 1,
-                column: 1,
-                message: format!("failed to mount engine shaders: {e}"),
-            },
-        )?;
-    }
-    for (path, bytes) in sources.iter().filter(|(p, _)| p.ends_with(".wesl")) {
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            let stem = path.strip_suffix(".wesl").unwrap_or(path);
-            let comps: Vec<String> = stem.split('/').map(str::to_owned).collect();
-            resolver.add_module(ModulePath::new(PathOrigin::Absolute, comps), Cow::Owned(text.to_owned()));
-        }
-    }
     let root_stem = source_path.strip_prefix("engine/").unwrap_or(source_path);
     let root_stem = root_stem.strip_suffix(".wesl").unwrap_or(root_stem);
     let root_comps: Vec<String> = root_stem.split('/').map(str::to_owned).collect();
@@ -486,6 +472,18 @@ pub fn compile_single_shader_v2(
     req: &ShaderCompileRequestV2,
     target: ShaderTarget,
 ) -> std::result::Result<SingleShaderBuildResult, ShaderCompileDiagnostic> {
+    let input = prepare_shader(root, sources, req)?;
+    let modules = ShaderModules::new(root, sources)?;
+    compile_prepared_shader(root, &modules, input, req, target, None, &Default::default())
+}
+
+/// Read the header and source once so a concurrent edit cannot change the bytes
+/// between computing the cache key and invoking the compiler.
+pub fn prepare_shader(
+    root: &Path,
+    sources: &ProjectSources,
+    req: &ShaderCompileRequestV2,
+) -> std::result::Result<ShaderInput, ShaderCompileDiagnostic> {
     let manifest_text = read_text(root, sources, &req.manifest_path).map_err(|e| {
         ShaderCompileDiagnostic {
             file: req.manifest_path.clone(),
@@ -528,6 +526,19 @@ pub fn compile_single_shader_v2(
         }
     })?;
 
+    Ok(ShaderInput { manifest_text, header, uid, source_path, wesl_text })
+}
+
+pub fn compile_prepared_shader(
+    root: &Path,
+    modules: &ShaderModules,
+    input: ShaderInput,
+    req: &ShaderCompileRequestV2,
+    target: ShaderTarget,
+    previous: Option<&ShaderLibraryV2>,
+    imports: &std::cell::RefCell<BTreeSet<String>>,
+) -> std::result::Result<SingleShaderBuildResult, ShaderCompileDiagnostic> {
+    let ShaderInput { header, uid, source_path, wesl_text, .. } = input;
     let parsed: ParsedSurfaceShader =
         parse_surface_wesl(uid, &header.name, &source_path, &wesl_text)?;
     if !parsed.explicit_passes.is_empty()
@@ -535,7 +546,7 @@ pub fn compile_single_shader_v2(
     {
         return compile_non_surface_shader_v2(
             root,
-            sources,
+            modules.resolver(false, imports),
             req,
             &header,
             uid,
@@ -545,40 +556,7 @@ pub fn compile_single_shader_v2(
         );
     }
 
-    // Build virtual resolver mounting engine `falx::*`, project `.wesl`, cleaned user surface, and synthesized passes.
-    let mut resolver = VirtualResolver::new();
-    mount_dir_wesl(
-        &root.join(crate::ENGINE_SHADER_DIR),
-        PathOrigin::Package("falx".into()),
-        &mut resolver,
-    )
-    .map_err(|e| ShaderCompileDiagnostic {
-        file: source_path.clone(),
-        line: 1,
-        column: 1,
-        message: format!("failed to mount engine shaders: {e}"),
-    })?;
-
-    for (path, bytes) in sources.iter().filter(|(p, _)| p.ends_with(".wesl")) {
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            if let Some(engine_rel) = path.strip_prefix("engine/") {
-                let stem = engine_rel.strip_suffix(".wesl").unwrap_or(engine_rel);
-                let comps: Vec<String> = stem.split('/').map(str::to_owned).collect();
-                resolver.add_module(
-                    ModulePath::new(PathOrigin::Package("falx".into()), comps),
-                    Cow::Owned(text.to_owned()),
-                );
-            } else {
-                let stem = path.strip_suffix(".wesl").unwrap_or(path);
-                let comps: Vec<String> = stem.split('/').map(str::to_owned).collect();
-                resolver.add_module(
-                    ModulePath::new(PathOrigin::Absolute, comps),
-                    Cow::Owned(text.to_owned()),
-                );
-            }
-        }
-    }
-
+    let mut resolver = modules.resolver(true, imports);
     let user_mod_name = "__falx_user_surface";
     resolver.add_module(
         ModulePath::new(PathOrigin::Absolute, vec![user_mod_name.into()]),
@@ -630,7 +608,11 @@ pub fn compile_single_shader_v2(
         let pass_mod_path = ModulePath::new(PathOrigin::Absolute, vec![pass_mod_name]);
         resolver.add_module(pass_mod_path.clone(), Cow::Owned(pass.wrapper_wesl.clone()));
 
-        let scope_kws = infer_pass_keyword_scope(&resolver, &pass_mod_path, pass, &parsed)?;
+        let prior = previous.and_then(|lib| lib.shaders.first());
+        let scope_kws = match prior.and_then(|s| s.inferred_pass_keywords.get(&pass.pass_name)) {
+            Some(keywords) => keywords.clone(),
+            None => infer_pass_keyword_scope(&resolver, &pass_mod_path, pass, &parsed)?,
+        };
         inferred_pass_keywords.insert(pass.pass_name.clone(), scope_kws.clone());
 
         // Deduplicate requested tuples projected onto this pass's auto-inferred keyword scope!
@@ -657,6 +639,23 @@ pub fn compile_single_shader_v2(
             }
             let key_hash = compute_variant_key_hash(&pass.pass_name, &scoped_vals, Some(&scope_kws));
             if !seen_key_hashes.insert(key_hash) {
+                continue;
+            }
+
+            // Only reuse variants after the caller validated the compiler, target,
+            // source, stripper and transitive imports. Keep the requested order and
+            // only intern referenced stages (a release can be a strict subset).
+            if let Some(lib) = previous
+                && let Some(cached) = prior.and_then(|shader| shader.variants.iter().find(|v| {
+                    v.pass == pass.pass_name && v.variant_key_hash == key_hash && v.values == scoped_vals
+                }))
+            {
+                let mut variant = cached.clone();
+                for stage in &mut variant.stages {
+                    stage.blob_index = intern_blob(lib.blobs[stage.blob_index as usize].clone());
+                    raw_stage_count += 1;
+                }
+                variants.push(variant);
                 continue;
             }
 

@@ -1309,6 +1309,55 @@ test(
   }
 );
 
+test("Shader downloads recover from interruptions without reloading successful objects", { timeout: 150000 }, async () => {
+  await mkdir("build/verification", { recursive: true });
+  const root = await mkdtemp("build/verification/shader-delivery-");
+  const project = resolve(root, "project");
+  let server, browser;
+  try {
+    await copyFreshProject("examples/shader-material-v2-demo", project);
+    server = await start(buildCli(), ["serve", "--project", project, "--port", "0", "--host", "127.0.0.1", "--read-only"]);
+    browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
+    const page = await browser.newPage({ viewport: { width: 760, height: 730 }, hasTouch: true });
+    const requests = new Map();
+    let failed, manifestReads = 0, legacyPosts = 0;
+    const objects = "**/.falx/cache/shaders/web/*.fshader";
+    page.on("request", r => {
+      if (r.url().endsWith("/api/shaders/compile")) legacyPosts++;
+      if (r.url().endsWith("/api/shaders/manifest")) manifestReads++;
+    });
+    await page.route(objects, route => {
+      const url = route.request().url();
+      failed ??= url;
+      const attempts = (requests.get(url) || 0) + 1;
+      requests.set(url, attempts);
+      if (url === failed && attempts <= 4) return route.abort("connectionreset");
+      return route.continue();
+    });
+    await page.goto(server.base);
+    await page.locator("#retry-project-shaders").waitFor({ timeout: 60000 });
+    assert.equal(requests.get(failed), 4);
+    assert.ok(requests.size > 1);
+    const complete = page.waitForResponse(r => r.url() === failed && r.ok());
+    await page.locator("#retry-project-shaders").tap();
+    assert.match((await complete).headers()["cache-control"], /no-store/);
+    await page.locator("#viewport-shader-status").waitFor({ state: "hidden" });
+    for (const [url, count] of requests) assert.equal(count, url === failed ? 5 : 1, url);
+    assert.equal(manifestReads, 2);
+    assert.equal(legacyPosts, 0);
+    const reload = page.waitForResponse(r => r.url() === failed && r.ok());
+    await page.reload();
+    await reload;
+    await page.locator("#viewport-shader-status").waitFor({ state: "hidden" });
+    assert.equal(requests.get(failed), 6);
+    assert.equal(manifestReads, 3);
+  } finally {
+    await browser?.close();
+    server?.process.kill();
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
 test(
   "Shader & Material 2.0 demo: Auto-UI, incremental single-shader compile, .wesl error line reporting, ghost-texture cleanup, and GBuffer debug views",
   { timeout: 240000 },
@@ -1333,13 +1382,14 @@ test(
       });
       const el = selector => page.locator(selector);
       const shadersCompiled = page.waitForResponse(
-        r => r.url().includes("/api/shaders/compile") && r.request().method() === "POST",
+        r => r.url().endsWith("/api/shaders/manifest") && r.request().method() === "GET",
         { timeout: 60000 }
       );
       await page.goto(base);
       await el("#loading").waitFor({ state: "hidden" });
       const compileResp = await shadersCompiled;
       assert.equal(compileResp.status(), 200, "project shader library must compile cleanly");
+      await el("#viewport-shader-status").waitFor({ state: "hidden", timeout: 60000 });
       await page.waitForFunction(
         () =>
           document.querySelector("#viewport")?.dataset.assetsSettled === "true" &&

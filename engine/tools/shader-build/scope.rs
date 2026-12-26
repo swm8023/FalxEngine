@@ -17,7 +17,7 @@ use wesl::{
     CompileOptions, Compiler, Mangler,
     mangler::EscapeMangler,
     pass::{Feature, Features},
-    resolver::VirtualResolver,
+    resolver::Resolver,
     syntax::{Attribute, Expression as WeslExpr, GlobalDeclaration, ModulePath, Statement as WeslStmt, TranslationUnit},
 };
 
@@ -142,7 +142,7 @@ fn collect_condcomp_identifiers(tu: &TranslationUnit) -> BTreeSet<String> {
 /// Automatically infers the exact set of keywords (`@if` + `override`) reachable by a Pass's
 /// vertex and fragment entry points (zero manual `validPassNames` required).
 pub fn infer_pass_keyword_scope(
-    resolver: &VirtualResolver<'_>,
+    resolver: &impl Resolver,
     pass_module: &ModulePath,
     pass: &SynthesizedPass,
     parsed: &ParsedSurfaceShader,
@@ -157,7 +157,7 @@ pub fn infer_pass_keyword_scope(
 /// Automatically infers the exact set of keywords (`@if` + `override`) reachable from an arbitrary
 /// list of `(Stage, entry_name)` entry points (used by both Surface passes and non-Surface `@pass`es).
 pub fn infer_entries_keyword_scope(
-    resolver: &VirtualResolver<'_>,
+    resolver: &impl Resolver,
     pass_module: &ModulePath,
     stage_entries: &[(Stage, &str)],
     parsed: &ParsedSurfaceShader,
@@ -517,7 +517,7 @@ pub fn prune_and_compact(module: &mut naga::Module) {
 /// Links, specializes (`@if` + `override`), prunes dead branches, compacts, validates WebGPU
 /// texture/sampler budgets, and extracts exact bindings & inputs for one stage.
 pub fn compile_specialized_stage(
-    resolver: &VirtualResolver<'_>,
+    resolver: &impl Resolver,
     pass_module: &ModulePath,
     stage: Stage,
     entry: &str,

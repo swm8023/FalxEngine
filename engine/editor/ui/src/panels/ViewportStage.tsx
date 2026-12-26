@@ -89,6 +89,8 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
     }))
   );
   const { focusMode, setFocusMode } = useWorkbenchStore();
+  const startup = useStreamProgressStore((s) => s.startup);
+  const shader = useStreamProgressStore((s) => s.shader);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const [modelInfo, setModelInfo] = useState<ModelInspection | null>(null);
@@ -294,10 +296,10 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
             data-render-scale={renderScale} aria-label={activeTab.kind === "ui" ? "UI 只读预览" : "场景视口"} style={activeTab.kind === "ui" ? { pointerEvents: "none" } : undefined} />
           {sceneNavigation && !isPlaying && bridge && <ViewportOverlay canvasRef={canvasRef} bridge={bridge} />}
           <div id="loading" className="loading-overlay" role="status" hidden={ready && !bootError}>
-            {bootError ? `初始化失败: ${bootError}` : bridge?.mode === "native" ? "正在加载原生视口…" : "正在初始化 WebGPU…"}
-            {bootError && bridge?.mode === "native" && <>
+            {bootError ? `初始化失败: ${bootError}` : bridge?.mode === "native" ? "正在加载原生视口…" : startup}
+            {bootError && <>
               <button className="btn" onClick={() => location.reload()}>重试</button>
-              {!snapshot.dirty && <button className="btn" onClick={() => sendHost("cancel")}>返回连接页</button>}
+              {bridge?.mode === "native" && !snapshot.dirty && <button className="btn" onClick={() => sendHost("cancel")}>返回连接页</button>}
             </>}
           </div>
 
@@ -343,6 +345,18 @@ export const ViewportStage: React.FC<ViewportStageProps> = ({ canvasRef }) => {
 
           <div className="vp-hud-tr vp-focus-controls">
             <ViewportStreamBadge ready={ready} />
+            {ready && shader && (
+              <div id="viewport-shader-status" className="vp-pill" role="status"
+                style={{ color: shader.failed ? "var(--warning, #fbbf24)" : "#93c5fd" }}>
+                <span className="shader-progress-label">{shader.message}</span>
+                {shader.failed && (
+                  <button id="retry-project-shaders" className="btn xs" type="button"
+                    onClick={() => void bridge?.compileProjectShaders()}>
+                    重试
+                  </button>
+                )}
+              </div>
+            )}
             {focusMode && (
               <button
                 id="btn-exit-focus"

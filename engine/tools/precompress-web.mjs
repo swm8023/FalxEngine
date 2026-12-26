@@ -1,6 +1,7 @@
 // One build-time pass for the development backend, static editor and Web ZIPs.
 // Never change the raw files: Wasm consumers, HTTP ranges and external hosts need them.
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -67,8 +68,23 @@ export async function precompressWeb(output, cache) {
   return { files, hits };
 }
 
+// Immutable shader objects already have a content-addressed path. Reuse the same
+// encoders and atomic publication as static builds without walking old objects.
+export async function precompressShaders(paths) {
+  for (const path of paths) {
+    const bytes = await readFile(path);
+    await Promise.all(variants.map(async ([ext, compress]) => {
+      await publish(path + "." + ext, await compress(bytes));
+    }));
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (!process.argv[2]) throw new Error("missing Web output directory");
-  const { files, hits } = await precompressWeb(process.argv[2], resolve("build/web-compression/v1"));
-  console.log(`Web precompression: ${files} files, Brotli + gzip, ${hits}/${files * 2} cached`);
+  if (process.argv[2] === "--shader-objects") {
+    await precompressShaders(JSON.parse(readFileSync(0, "utf8")));
+  } else {
+    if (!process.argv[2]) throw new Error("missing Web output directory");
+    const { files, hits } = await precompressWeb(process.argv[2], resolve("build/web-compression/v1"));
+    console.log(`Web precompression: ${files} files, Brotli + gzip, ${hits}/${files * 2} cached`);
+  }
 }
