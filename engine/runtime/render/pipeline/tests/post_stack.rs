@@ -59,27 +59,63 @@ fn stack_library() -> ShaderLibraryV2 {
         if role == "velocity" {
             continue;
         }
-        post_variants.push(CompiledVariant {
-            pass: role.into(),
-            role: role.into(),
-            variant_key_hash: compute_variant_key_hash(role, &BTreeMap::new(), None),
-            values: BTreeMap::new(),
-            bindings: Vec::new(),
-            stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
-            capabilities: ShaderCapabilities::default(),
-            default_render_state: MaterialRenderState::default(),
-        });
+        let kw: Option<&str> = match role {
+            "post_bright" => Some("ENABLE_FLARE"),
+            "post_color" => Some("FILMIC"),
+            "post_final" => Some("OUTPUT_SRGB"),
+            _ => None,
+        };
+        if let Some(kw_name) = kw {
+            for val in [false, true] {
+                let vals = BTreeMap::from([(kw_name.to_owned(), VariantValue::Bool(val))]);
+                post_variants.push(CompiledVariant {
+                    pass: role.into(),
+                    role: role.into(),
+                    variant_key_hash: compute_variant_key_hash(
+                        role,
+                        &vals,
+                        Some(&[kw_name.to_owned()]),
+                    ),
+                    values: vals,
+                    bindings: Vec::new(),
+                    stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
+                    capabilities: ShaderCapabilities::default(),
+                    default_render_state: MaterialRenderState::default(),
+                });
+            }
+        } else {
+            post_variants.push(CompiledVariant {
+                pass: role.into(),
+                role: role.into(),
+                variant_key_hash: compute_variant_key_hash(role, &BTreeMap::new(), None),
+                values: BTreeMap::new(),
+                bindings: Vec::new(),
+                stages: vec![mk_stage_v2(Stage::Vertex), mk_stage_v2(Stage::Fragment)],
+                capabilities: ShaderCapabilities::default(),
+                default_render_state: MaterialRenderState::default(),
+            });
+        }
     }
     lib.shaders.push(ShaderEntry {
-        uid: AssetUid::deterministic("falx.engine", "/shaders/post"),
-        path: "engine/post.shader.toml".into(),
-        name: "Post".into(),
+        uid: AssetUid::deterministic("falx.engine", "/shaders/post_stack_mock"),
+        path: "engine/system/post-color.shader.toml".into(),
+        name: "PostStackMock".into(),
+        default_keywords: BTreeMap::from([
+            ("ENABLE_FLARE".into(), VariantValue::Bool(false)),
+            ("FILMIC".into(), VariantValue::Bool(false)),
+            ("OUTPUT_SRGB".into(), VariantValue::Bool(false)),
+        ]),
+        inferred_pass_keywords: BTreeMap::from([
+            ("post_bright".into(), vec!["ENABLE_FLARE".into()]),
+            ("post_color".into(), vec!["FILMIC".into()]),
+            ("post_final".into(), vec!["OUTPUT_SRGB".into()]),
+        ]),
         variants: post_variants,
         ..Default::default()
     });
     lib.shaders.push(ShaderEntry {
         uid: AssetUid::deterministic("falx.engine", "/shaders/velocity"),
-        path: "engine/velocity.shader.toml".into(),
+        path: "engine/system/velocity.shader.toml".into(),
         name: "GeometryPrepass".into(),
         variants: vec![
             mk_vel_variant("velocity-opaque", "velocity_opaque", true),

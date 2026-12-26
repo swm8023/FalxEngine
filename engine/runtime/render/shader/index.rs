@@ -9,7 +9,7 @@ use crate::fileloader::{
     material_v2::{MaterialRenderState, ResolvedMaterialV2},
     shader::{DepthRoles, VariantValue},
     shader_v2::{
-        ExtraPassDesc, ShaderCapabilities, ShaderLibraryV2, ShadingModelId,
+        ExtraPassDesc, ShaderCapabilities, ShaderLibraryV2, ShadingModelId, StageBlobPayload,
         compute_variant_key_hash,
     },
     uid::{AssetUid, builtin_uids},
@@ -17,6 +17,7 @@ use crate::fileloader::{
 use crate::foundation::{Error, Result};
 use crate::render::DebugViewMode;
 use crate::render::features::{DEPTH, SCENE_COLOR, SHADOW_DEPTH};
+use crate::render::graph::{SystemShaderContract, validate_pass_contract};
 use crate::render::scene_draw::PassTag;
 use crate::rhi::gfx;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -693,78 +694,81 @@ impl ShaderIndex {
         }
     }
 
-    /// Resolves a built-in post-processing or pre-pass shader key.
-    pub fn post_key(&self, role: &str, format: gfx::Format, both: bool) -> Result<PipelineKey> {
-        let (shader_idx, variant_idx) = match role {
-            "pre_depth" => self
-                .builtin_role_variants
-                .get(DepthRoles::PRE_DEPTH.opaque)
-                .or_else(|| self.builtin_role_variants.get("pre_depth"))
-                .copied(),
-            "velocity" => self
-                .builtin_role_variants
-                .get(DepthRoles::VELOCITY.opaque)
-                .or_else(|| self.builtin_role_variants.get("velocity"))
-                .copied(),
-            _ => self
-                .builtin_role_variants
-                .get(role)
-                .or_else(|| self.global_role_variants.get(role))
-                .copied(),
+    /// Validates all built-in system shader contracts whose `role` is present in `library`
+    /// with real compiled stage bytecode (skipping synthetic unit-test libraries whose stage
+    /// blobs are empty stubs).
+    pub fn validate_present_contracts(
+        &self,
+        library: &ShaderLibraryV2,
+        contracts: &[SystemShaderContract],
+    ) -> Result<()> {
+        for contract in contracts {
+            if !self.has_role(contract.role) {
+                continue;
+            }
+            let has_compiled_blob = library.shaders.iter().any(|shader| {
+                shader.variants.iter().any(|v| {
+                    v.role == contract.role
+                        && v.stages.iter().any(|st| {
+                            library.blobs.get(st.blob_index as usize).is_some_and(|blob| {
+                                match &blob.payload {
+                                    StageBlobPayload::Wgsl(s) => !s.is_empty(),
+                                    StageBlobPayload::Dxil(b) => !b.is_empty(),
+                                    StageBlobPayload::Spirv(w) => !w.is_empty(),
+                                }
+                            })
+                        })
+                })
+            });
+            if has_compiled_blob {
+                validate_pass_contract(contract, library)?;
+            }
         }
-        .ok_or_else(|| Error(format!("missing built-in pass {role}")))?;
-
-        let depth_role = DepthRoles::classify(role);
-        let is_depth_only = role == "pre_depth"
-            || matches!(
-                depth_role,
-                Some((DepthRoles::PRE_DEPTH | DepthRoles::PLANAR, _))
-            );
-        let has_depth = is_depth_only
-            || matches!(depth_role, Some((DepthRoles::VELOCITY, _)))
-            || matches!(role, "velocity" | "velocity_skinned_opaque" | "post_exterior");
-        let is_prepass = is_depth_only
-            || matches!(depth_role, Some((DepthRoles::VELOCITY, _)))
-            || matches!(role, "velocity" | "velocity_skinned_opaque");
-
-        Ok(PipelineKey {
-            shader_idx,
-            variant_idx,
-            color: (!is_depth_only).then_some(format),
-            depth: has_depth.then_some(DEPTH),
-            samples: 1,
-            cull: if both {
-                gfx::CullMode::None
-            } else if is_prepass {
-                gfx::CullMode::Back
-            } else {
-                gfx::CullMode::None
-            },
-            blend: match role {
-                "tiled_lighting" => gfx::Blend::AdditiveRgb,
-                "post_dust" => gfx::Blend::Additive,
-                "post_exterior" => gfx::Blend::Alpha,
-                _ => gfx::Blend::Replace,
-            },
-            depth_write: is_prepass,
-            depth_compare: if has_depth {
-                gfx::DepthCompare::LessEqual
-            } else {
-                gfx::DepthCompare::Always
-            },
-            reuse_depth: false,
-            stencil: StencilMode::None,
-        })
+        Ok(())
     }
 
     pub fn prepass_group0_key(&self, is_velocity: bool) -> Result<PipelineKey> {
-        let role = if is_velocity { "velocity" } else { "pre_depth" };
-        self.post_key(role, SCENE_COLOR, false)
+        let role = if is_velocity {
+            if self.has_role(DepthRoles::VELOCITY.opaque) {
+                DepthRoles::VELOCITY.opaque
+            } else {
+                "velocity"
+            }
+        } else if self.has_role(DepthRoles::PRE_DEPTH.opaque) {
+            DepthRoles::PRE_DEPTH.opaque
+        } else {
+            "pre_depth"
+        };
+        self.system_key(
+            role,
+            SystemPipelineState {
+                color: is_velocity.then_some(SCENE_COLOR),
+                depth: Some(DEPTH),
+                cull: gfx::CullMode::Back,
+                blend: gfx::Blend::Replace,
+                depth_write: true,
+                depth_compare: gfx::DepthCompare::LessEqual,
+                stencil: StencilMode::None,
+            },
+            &[],
+        )
     }
 
     pub fn planar_depth_key(&self) -> Option<PipelineKey> {
-        self.post_key(DepthRoles::PLANAR.opaque, SCENE_COLOR, false)
-            .ok()
+        self.system_key(
+            DepthRoles::PLANAR.opaque,
+            SystemPipelineState {
+                color: None,
+                depth: Some(DEPTH),
+                cull: gfx::CullMode::Back,
+                blend: gfx::Blend::Replace,
+                depth_write: true,
+                depth_compare: gfx::DepthCompare::LessEqual,
+                stencil: StencilMode::None,
+            },
+            &[],
+        )
+        .ok()
     }
 
     /// Shader 2.0 O(1) PassTag routing with strict Shadow/Depth/Velocity default fallback gating,

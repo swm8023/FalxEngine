@@ -1,9 +1,9 @@
 //! Skybox and distant exterior fog compositing over `SceneTextures::scene_color`.
 use crate::foundation::Result;
 use crate::render::features::{
-    PipelineExecEnv, RenderFeature, SceneTextures, ViewBuildContext, record_sky_draw,
+    PipelineExecEnv, RenderFeature, SceneTextures, ViewBuildContext, post, record_sky_draw,
 };
-use crate::render::graph::{AttachmentAccess, RenderGraph, ResourceStateFlags};
+use crate::render::graph::{AttachmentAccess, RenderGraph};
 
 pub struct SkyboxFeature;
 
@@ -33,10 +33,17 @@ impl RenderFeature for SkyboxFeature {
 
         let scene = graph.blackboard().require::<SceneTextures>()?.clone();
         let mut pass = graph.add_raster_pass("Skybox");
-        let ext_info = exterior.map(|ext| {
-            let depth_tok = pass.read_texture(ext.depth_handle, ResourceStateFlags::SHADER_READ_PS);
-            (ext.pipeline_key, ext.post_uniform, depth_tok)
-        });
+        let ext_bound = if let Some(ext) = exterior {
+            Some((
+                ext.pipeline_key,
+                pass.bind_params(post::PostExteriorParams {
+                    params: ext.params_buf,
+                    depth_tex: ext.depth_handle,
+                })?,
+            ))
+        } else {
+            None
+        };
         pass.use_color_target(0, scene.scene_color, AttachmentAccess::ReadModifyWrite);
         pass.use_depth_readonly_from_blackboard::<SceneTextures>()?;
 
@@ -44,20 +51,15 @@ impl RenderFeature for SkyboxFeature {
             if let Some(d) = sky.as_ref() {
                 record_sky_draw(ctx, d)?;
             }
-            if let Some((pipe_key, post_uniform, depth_tok)) = ext_info {
-                let bindings = ctx.build_named_bind_group(
-                    |env| {
-                        let pipe = &env.pipelines[&pipe_key];
-                        pipe.group0()
-                    },
-                    |res, _env, binder| {
-                        binder.bind_external_buffer("post", &post_uniform);
-                        binder.bind_texture("depth_tex", res.texture_srv(depth_tok)?);
-                        Ok(())
-                    },
-                )?;
+            if let Some((pipe_key, ref bound)) = ext_bound {
+                let bindings = ctx
+                    .build_params_bind_group_with::<post::PostExteriorParams, _>(bound, |env| {
+                        let (_, layout, reflection) = env.pipelines.fullscreen_entry(&pipe_key)?;
+                        Ok((layout, reflection))
+                    })?;
                 let (rp, env) = ctx.split_raster_and_env()?;
-                rp.set_pipeline(&env.pipelines[&pipe_key].raw);
+                let (pipeline, _, _) = env.pipelines.fullscreen_entry(&pipe_key)?;
+                rp.set_pipeline(pipeline);
                 rp.set_bind_group(0, &bindings);
                 rp.draw(0..3, 0..1);
             }

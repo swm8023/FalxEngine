@@ -356,9 +356,9 @@ pub(super) fn storage_shader_library() -> ShaderLibraryV2 {
         });
     }
     lib.shaders.push(ShaderEntry {
-        uid: AssetUid::deterministic("falx.engine", "/shaders/post"),
-        path: "engine/post.shader.toml".into(),
-        name: "Post".into(),
+        uid: AssetUid::deterministic("falx.engine", "/shaders/post_mock"),
+        path: "engine/system/post-color.shader.toml".into(),
+        name: "PostMock".into(),
         variants: post_variants,
         ..Default::default()
     });
@@ -612,7 +612,7 @@ fn history_camera_cuts_retire_only_the_departing_view() {
     let post = lib
         .shaders
         .iter_mut()
-        .find(|s| s.path == "engine/post.shader.toml")
+        .find(|s| s.path == "engine/system/post-color.shader.toml")
         .unwrap();
     for role in ["post_histogram", "post_adapt"] {
         post.variants.push(CompiledVariant {

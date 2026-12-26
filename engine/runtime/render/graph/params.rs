@@ -212,6 +212,32 @@ pub fn validate_pass_contract(
     Ok(())
 }
 
+/// Texture input that either reads a RenderGraph virtual texture (registering an RG dependency)
+/// or binds a static external fallback view without adding a graph edge.
+#[derive(Clone)]
+pub enum RgTextureOrExternal {
+    Graph(super::handle::RgHandle<super::handle::TextureTag>),
+    External(gfx::TextureView),
+}
+
+impl RgTextureOrExternal {
+    pub fn from_option(
+        handle: Option<super::handle::RgHandle<super::handle::TextureTag>>,
+        fallback: &gfx::TextureView,
+    ) -> Self {
+        match handle {
+            Some(h) => Self::Graph(h),
+            None => Self::External(fallback.clone()),
+        }
+    }
+}
+
+#[doc(hidden)]
+pub enum RgBoundTextureOrExternal {
+    Graph(super::handle::RgRead<super::handle::TextureTag>),
+    External(gfx::TextureView),
+}
+
 /// Backend-agnostic parameter binder bridging `RgPassParams` to traditional BindGroup or future Bindless.
 pub trait RgParamBinder {
     fn bind_texture(&mut self, name: &'static str, view: &gfx::TextureView);

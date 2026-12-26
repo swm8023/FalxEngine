@@ -378,6 +378,22 @@ pub const fn skybox_contract() -> SystemShaderContract {
     }
 }
 
+/// Complete bidirectional contract registry for every built-in System, Compute, Skybox,
+/// UI, and modular PostProcess shader role.
+pub fn builtin_system_shader_contracts() -> Vec<SystemShaderContract> {
+    let mut contracts = vec![
+        forward::deferred_lighting_contract(),
+        forward::opaque_snapshot_contract(),
+        tiles::contract(),
+        crate::render::skinning::contract(),
+        skybox_contract(),
+        tonemap::ToneMapFeature::contract(),
+        ui::contract(),
+    ];
+    contracts.extend_from_slice(post::POST_CONTRACTS);
+    contracts
+}
+
 /// Skybox draw data bound via RenderGraph's cross-frame `FrameBindGroupCache`.
 #[derive(Clone)]
 pub struct SkyDraw {
