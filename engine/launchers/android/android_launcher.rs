@@ -71,7 +71,7 @@ struct MountedScene {
     extra_roots: Vec<AssetUid>,
     lighting_path: Option<LightingPath>,
     shadow_map_size: Option<u32>,
-    streaming_budget: Option<falx_runtime::scene::AssetBudgetConfig>,
+    streaming_budget: Option<falx_runtime::residency::AssetBudgetConfig>,
     library: ShaderLibraryV2,
     loader: NativeSource,
 }
@@ -233,7 +233,7 @@ struct Workers {
     size: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     input_tx: Sender<InputEvent>,
-    gpu_ev_tx: Sender<Vec<falx_runtime::scene::GpuResidencyEvent>>,
+    gpu_ev_tx: Sender<Vec<falx_runtime::residency::GpuResidencyEvent>>,
     frames: Receiver<(
         Frame,
         Vec<(AssetUid, ResourceKind)>,
@@ -250,7 +250,7 @@ impl Workers {
         let stop = Arc::new(AtomicBool::new(false));
         let (input_tx, input_rx) = channel::<InputEvent>();
         let (cmd_tx, cmd_rx) = channel::<StreamCommand>();
-        let (gpu_ev_tx, gpu_ev_rx) = channel::<Vec<falx_runtime::scene::GpuResidencyEvent>>();
+        let (gpu_ev_tx, gpu_ev_rx) = channel::<Vec<falx_runtime::residency::GpuResidencyEvent>>();
         let (asset_tx, asset_rx) = sync_channel::<StreamMessage>(32);
         let (game_tx, game_rx) = sync_channel(1);
         let (frame_tx, frames) = sync_channel(1);
@@ -387,7 +387,7 @@ impl Workers {
                             let (preuploads, evictions) = app.take_frame_gpu_ops();
                             for action in app.drain_lifecycle_actions() {
                                 match action {
-                                    falx_runtime::scene::LifecycleAction::RequestLoad {
+                                    falx_runtime::residency::LifecycleAction::RequestLoad {
                                         uid,
                                         kind,
                                         required,
@@ -399,12 +399,12 @@ impl Workers {
                                             required,
                                         });
                                     }
-                                    falx_runtime::scene::LifecycleAction::CancelLoad {
+                                    falx_runtime::residency::LifecycleAction::CancelLoad {
                                         uid, ..
                                     } => {
                                         let _ = cmd_tx.send(StreamCommand::Cancel(uid));
                                     }
-                                    falx_runtime::scene::LifecycleAction::EvictAsset { .. } => {}
+                                    falx_runtime::residency::LifecycleAction::EvictAsset { .. } => {}
                                 }
                             }
                             if let Some(next_scene) = app.take_scene_stream_request() {
@@ -550,7 +550,7 @@ impl Surface {
         if !matching_target || frame.pbr_passes.is_empty() {
             return Ok(());
         }
-        let _ = self.pbr.apply_streaming_gpu_ops(
+        let _ = self.pbr.sync_gpu_residency(
             &self.device,
             frame.pbr_passes.first().map(|p| &p.assets),
             frame.number,

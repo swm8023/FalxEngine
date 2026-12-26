@@ -75,10 +75,10 @@
 
 **Acceptance:** Zero occurrences of `apply_streaming_gpu_ops` remain in `engine/`; `PbrRenderer::sync_gpu_residency()` handles GPU preupload and frame-safe retire for `residency`; `Application::game(dt)` delegates Layer 2+3 exclusively through `scene::streaming::step_world_streaming()`.
 
-- [ ] **Step 1:** Rename `PbrRenderer::apply_streaming_gpu_ops` to `sync_gpu_residency` in `engine/runtime/render/pipeline/pipeline.rs` and update internal imports in `render/resource/resource.rs` and `render/material/heap.rs` to use `crate::residency::*`.
-- [ ] **Step 2:** Update `engine/runtime/application/{application,browser}.rs` to call `scene::streaming::step_world_streaming()` and `sync_gpu_residency()`, and update all 4 launcher call sites (`native`, `android`, `web`, `editor-win`).
-- [ ] **Step 3:** Verify `rg -n "apply_streaming_gpu_ops" engine/` returns zero matches and `cargo test --release --locked -p falx-runtime` passes.
-- [ ] **Step 4:** Run `git-workflow` `checkpoint` for Task 4.
+- [x] **Step 1:** Rename `PbrRenderer::apply_streaming_gpu_ops` to `sync_gpu_residency` in `engine/runtime/render/pipeline/pipeline.rs` and update internal imports in `render/resource/resource.rs` and `render/material/heap.rs` to use `crate::residency::*`.
+- [x] **Step 2:** Update `engine/runtime/application/{application,browser}.rs` to call `scene::streaming::step_world_streaming()` and `sync_gpu_residency()`, and update all 4 launcher call sites (`native`, `android`, `web`, `editor-win`).
+- [x] **Step 3:** Verify `rg -n "apply_streaming_gpu_ops" engine/` returns zero matches and `cargo test --release --locked -p falx-runtime` passes.
+- [x] **Step 4:** Run `git-workflow` `checkpoint` for Task 4.
 
 ---
 

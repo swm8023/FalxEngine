@@ -193,7 +193,7 @@ mod windows_player {
         extra_roots: Vec<AssetUid>,
         lighting_path: Option<LightingPath>,
         shadow_map_size: Option<u32>,
-        streaming_budget: Option<falx_runtime::scene::AssetBudgetConfig>,
+        streaming_budget: Option<falx_runtime::residency::AssetBudgetConfig>,
         library: ShaderLibraryV2,
         loader: NativeSource,
     }
@@ -356,7 +356,7 @@ mod windows_player {
         let had_any = !actions.is_empty();
         for action in actions {
             match action {
-                falx_runtime::scene::LifecycleAction::RequestLoad {
+                falx_runtime::residency::LifecycleAction::RequestLoad {
                     uid,
                     kind,
                     required,
@@ -368,10 +368,10 @@ mod windows_player {
                         required,
                     });
                 }
-                falx_runtime::scene::LifecycleAction::CancelLoad { uid, .. } => {
+                falx_runtime::residency::LifecycleAction::CancelLoad { uid, .. } => {
                     let _ = cmd_tx.send(StreamCommand::Cancel(uid));
                 }
-                falx_runtime::scene::LifecycleAction::EvictAsset { .. } => {}
+                falx_runtime::residency::LifecycleAction::EvictAsset { .. } => {}
             }
         }
         had_any
@@ -656,7 +656,7 @@ mod windows_player {
         let size = Arc::new(AtomicU64::new(window.size()));
         let stop = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = channel::<StreamCommand>();
-        let (gpu_ev_tx, gpu_ev_rx) = channel::<Vec<falx_runtime::scene::GpuResidencyEvent>>();
+        let (gpu_ev_tx, gpu_ev_rx) = channel::<Vec<falx_runtime::residency::GpuResidencyEvent>>();
         let (asset_rx, asset_io) = spawn_asset_streamer(
             &mounted.entry,
             mounted.extra_roots,
@@ -830,7 +830,7 @@ mod windows_player {
                     #[cfg(feature = "profiler")]
                     let frame_start_ns = falx_runtime::profiler::now_ns();
                     let drawn = if !frame.pbr_passes.is_empty() {
-                        let _ = pbr.apply_streaming_gpu_ops(
+                        let _ = pbr.sync_gpu_residency(
                             &device,
                             frame.pbr_passes.first().map(|p| &p.assets),
                             frame.number,
@@ -980,7 +980,7 @@ mod windows_player {
         log::info!(target: "falx::render", "Lighting path: {}", lighting_path.as_str());
         let skeleton_frame = app.frame(0.0)?;
         let (pre, evict) = app.take_frame_gpu_ops();
-        let _ = pbr.apply_streaming_gpu_ops(&device, Some(&app.assets), skeleton_frame.number, &pre, &evict);
+        let _ = pbr.sync_gpu_residency(&device, Some(&app.assets), skeleton_frame.number, &pre, &evict);
         let _ = pbr.draw(
             &mut device,
             unsafe { PbrShaders::embedded_native(&library) },
@@ -1010,7 +1010,7 @@ mod windows_player {
                 }
                 let f = app.frame(0.0)?;
                 let (pre, evict) = app.take_frame_gpu_ops();
-                let _ = pbr.apply_streaming_gpu_ops(&device, Some(&app.assets), f.number, &pre, &evict);
+                let _ = pbr.sync_gpu_residency(&device, Some(&app.assets), f.number, &pre, &evict);
                 let _ = pbr.draw(
                     &mut device,
                     unsafe { PbrShaders::embedded_native(&library) },
@@ -1045,7 +1045,7 @@ mod windows_player {
 
         let frame0 = app.frame(0.0)?;
         let (pre0, evict0) = app.take_frame_gpu_ops();
-        let _ = pbr.apply_streaming_gpu_ops(&device, Some(&app.assets), frame0.number, &pre0, &evict0);
+        let _ = pbr.sync_gpu_residency(&device, Some(&app.assets), frame0.number, &pre0, &evict0);
         let drawn0 = pbr.draw(
             &mut device,
             unsafe { PbrShaders::embedded_native(&library) },
@@ -1067,7 +1067,7 @@ mod windows_player {
             for _ in 0..8 {
                 let f = app.frame(0.25)?;
                 let (pre, evict) = app.take_frame_gpu_ops();
-                let _ = pbr.apply_streaming_gpu_ops(&device, Some(&app.assets), f.number, &pre, &evict);
+                let _ = pbr.sync_gpu_residency(&device, Some(&app.assets), f.number, &pre, &evict);
                 let _ = pbr.draw(
                     &mut device,
                     unsafe { PbrShaders::embedded_native(&library) },
@@ -1084,7 +1084,7 @@ mod windows_player {
 
         let frame1 = app.frame(0.75)?;
         let (pre1, evict1) = app.take_frame_gpu_ops();
-        let _ = pbr.apply_streaming_gpu_ops(&device, Some(&app.assets), frame1.number, &pre1, &evict1);
+        let _ = pbr.sync_gpu_residency(&device, Some(&app.assets), frame1.number, &pre1, &evict1);
         let drawn1 = pbr.draw(
             &mut device,
             unsafe { PbrShaders::embedded_native(&library) },

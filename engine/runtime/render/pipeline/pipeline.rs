@@ -167,9 +167,9 @@ impl PbrRenderer {
         Ok(())
     }
 
-    /// Applies queued GPU evictions, advances the frame-safe retire queue, and pre-stages
-    /// CPU-resident leased meshes/textures/IBLs to GPU ahead of atomic Proxy/LOD swaps.
-    pub fn apply_streaming_gpu_ops(
+    /// Synchronizes GPU residency with `residency` layer decisions: enqueues retired evictions,
+    /// advances the frame-safe retire queue, and pre-stages CPU-resident meshes/textures/IBLs to GPU.
+    pub fn sync_gpu_residency(
         &mut self,
         device: &dyn gpu::Device,
         assets: Option<&crate::scene::AssetStore>,
