@@ -357,13 +357,12 @@ mod tests {
 
         let proxy_e = world.entity_for_source_id(SectionId(3), 1).unwrap();
         assert_eq!(world.ecs.get::<Visibility>(proxy_e), Some(&Visibility(true)));
-        assert_eq!(
-            world
+        assert!(
+            !world
                 .ecs
                 .get::<crate::scene::MeshRenderer>(proxy_e)
                 .unwrap()
                 .cast_shadow,
-            false,
             "MeshRenderFlags must preserve cast_shadow=false on HLOD"
         );
         assert_eq!(

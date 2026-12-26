@@ -446,6 +446,7 @@ impl Application {
 
     /// Collects pending GPU preuploads (for staged LOD/Proxy swaps) and queued GPU evictions
     /// to attach to the next rendered `Frame`.
+    #[allow(clippy::type_complexity)]
     pub fn take_frame_gpu_ops(
         &mut self,
     ) -> (

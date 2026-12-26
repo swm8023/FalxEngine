@@ -743,6 +743,7 @@ impl World {
     }
 
     /// Instantiates a Stage 1 `WorldManifest` and its persistent `Section 0` into a new `World`.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_world_manifest(
         id: WorldId,
         manifest: WorldManifest,

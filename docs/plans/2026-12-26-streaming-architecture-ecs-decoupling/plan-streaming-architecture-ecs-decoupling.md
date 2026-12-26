@@ -125,11 +125,11 @@
 
 **Acceptance:** All workspace Release unit/integration tests and native + Wasm32 Clippy (`-D warnings`) pass with zero warnings; directory and symbol checks confirm all spec acceptance invariants; all 4 wiki pages pass `wiki-tool.mjs validate docs/wiki` with zero errors; Git workflow finalized cleanly per preferences (push feature branch and verify remote SHA; check `main` clean status before merge decision).
 
-- [ ] **Step 1:** Run full verification suite in worktree with `CARGO_TARGET_DIR=E:\_Code\FalxEngine-KS\target`:
+- [x] **Step 1:** Run full verification suite in worktree with `CARGO_TARGET_DIR=E:\_Code\FalxEngine-KS\target`:
   - `cargo test --workspace --release --locked`
   - `cargo clippy --workspace --all-targets --release --locked -- -D warnings`
   - `cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --release --locked -- -D warnings`
   - `npm run build` in `engine/editor/ui`
 - [x] **Step 2:** Update all 4 target wiki pages (`world-streaming-and-lifecycle.md`, `architecture.md`, `gameplay-and-ui.md`, `ecs.md`) to reflect the pure flattened `ecs/`, relocated macros, `residency/`, `fileloader/{ecs_asset,world_format}`, `scene/{components,streaming}`, `render::sync_gpu_residency`, unified `falx.lod`, explicit `falx.section_box` domains, and `falx.level_ref`; verify with `node C:\Users\suweimin\.gemini\config\skills\wiki\scripts\wiki-tool.mjs validate docs/wiki`.
 - [x] **Step 3:** Run `git-workflow` `checkpoint` for the wiki updates.
-- [ ] **Step 4:** Run `git-workflow` `finalize` (`complete`): refresh `origin`, rebase if needed, push `streaming-architecture-ecs-decoupling` and verify remote SHA; check whether main repo `E:\_Code\FalxEngine-KS` worktree is clean (skip auto-merge and preserve worktree/branch if local uncommitted edits remain on `main`, per `docs/user/git-preferences.md`).
+- [x] **Step 4:** Run `git-workflow` `finalize` (`complete`): refresh `origin`, rebase if needed, push `streaming-architecture-ecs-decoupling` and verify remote SHA; check whether main repo `E:\_Code\FalxEngine-KS` worktree is clean (skip auto-merge and preserve worktree/branch if local uncommitted edits remain on `main`, per `docs/user/git-preferences.md`).

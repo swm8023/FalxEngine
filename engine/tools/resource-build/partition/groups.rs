@@ -41,9 +41,9 @@ impl MemberStats {
             self.aabb_max = [pos[0] + radius, pos[1] + radius, pos[2] + radius];
             self.has_bounds = true;
         } else {
-            for i in 0..3 {
-                self.aabb_min[i] = self.aabb_min[i].min(pos[i] - radius);
-                self.aabb_max[i] = self.aabb_max[i].max(pos[i] + radius);
+            for (i, &coord) in pos.iter().enumerate() {
+                self.aabb_min[i] = self.aabb_min[i].min(coord - radius);
+                self.aabb_max[i] = self.aabb_max[i].max(coord + radius);
             }
         }
     }

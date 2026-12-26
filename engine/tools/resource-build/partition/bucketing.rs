@@ -105,8 +105,8 @@ fn remap_units_into_records(units: &[CollectedUnit]) -> Result<Vec<Record>> {
     for unit in units {
         let map = by_instance.entry(unit.source_instance).or_default();
         for rec in &unit.records {
-            if !map.contains_key(&rec.id) {
-                map.insert(rec.id, next_id);
+            if let std::collections::btree_map::Entry::Vacant(e) = map.entry(rec.id) {
+                e.insert(next_id);
                 next_id = next_id
                     .checked_add(1)
                     .ok_or_else(|| Error("section entity id overflow".into()))?;

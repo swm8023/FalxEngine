@@ -412,6 +412,7 @@ impl AssetLifecycleManager {
         true
     }
 
+    #[allow(clippy::type_complexity)]
     fn evictable_candidates(&self) -> Vec<((AssetUid, ResourceKind), u64, u64, u64, u64)> {
         let mut out = Vec::new();
         for (&key, entry) in &self.entries {

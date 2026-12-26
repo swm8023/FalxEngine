@@ -557,7 +557,7 @@ pub fn step_lod_residency_and_cut(
         let authored_visible = world
             .ecs
             .get::<AuthoredVisibility>(entity)
-            .map_or(true, |v| v.0);
+            .is_none_or(|v| v.0);
         let load_mode = world
             .ecs
             .get::<AssetLoadMode>(entity)
@@ -704,7 +704,7 @@ pub fn step_lod_residency_and_cut(
         let authored_visible = world
             .ecs
             .get::<AuthoredVisibility>(entity)
-            .map_or(true, |v| v.0);
+            .is_none_or(|v| v.0);
         let load_mode = world
             .ecs
             .get::<AssetLoadMode>(entity)
@@ -713,6 +713,7 @@ pub fn step_lod_residency_and_cut(
         let data_layer_ok = layer_is_active(world.ecs.get::<DataLayerMembership>(entity));
         let section_id = world.ecs.get::<SectionMembership>(entity).map(|s| s.0);
 
+        #[allow(clippy::type_complexity)]
         let mut render_update: Option<(
             bool,
             Option<(AssetUid, Vec<Option<AssetUid>>, MeshRenderFlags)>,
@@ -853,7 +854,7 @@ pub fn step_lod_residency_and_cut(
         let visible = world
             .ecs
             .get::<Visibility>(entity)
-            .map_or(true, |v| v.0);
+            .is_none_or(|v| v.0);
         let data_layer_ok = layer_is_active(world.ecs.get::<DataLayerMembership>(entity));
 
         let should_lease = data_layer_ok
