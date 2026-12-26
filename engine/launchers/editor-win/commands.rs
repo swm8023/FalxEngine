@@ -46,10 +46,6 @@ pub fn dispatch(name: &str, a: &[Value], input: Vec<u8>) -> Result<Value, String
         "editor_streaming_unload_section" => {
             json!(status(e::editor_streaming_unload_section(arg(a, 0)?))?)
         }
-        "editor_streaming_pin_sub_level" => json!(status(e::editor_streaming_pin_sub_level(
-            arg(a, 0)?,
-            arg(a, 1)?
-        ))?),
         "editor_streaming_set_data_layer" => json!(status(e::editor_streaming_set_data_layer(
             arg(a, 0)?,
             arg(a, 1)?

@@ -1130,15 +1130,14 @@ fn preview_scene_dependencies(
     project: &DirectoryProject,
     scene: &falx_runtime::fileloader::cooked::SceneAsset,
 ) -> Vec<AssetUid> {
-    use falx_runtime::ecs::fields::SubLevelSpec;
+    use falx_runtime::scene::components::LevelRefSpec;
 
     let mut deps = scene.dependencies();
     exclude_scene_links(project, &mut deps);
-    // Explicit SubLevels and their proxies compose this map, even if a script also links them.
+    // Explicit LevelRef sub-scenes compose this map, even if a script also links them.
     for row in &scene.entities {
-        if let Ok(Some(sub)) = row.read::<SubLevelSpec>() {
-            deps.push(sub.scene);
-            deps.extend(sub.proxy_scene);
+        if let Ok(Some(lref)) = row.read::<LevelRefSpec>() {
+            deps.push(lref.scene);
         }
     }
     deps
@@ -1381,13 +1380,13 @@ pub fn cook_play_assets(
 }
 
 /// Partitions the active scene into `WorldManifest` (`FLXWLD01`) + per-bucket `SectionAsset`s
-/// (`FLXSEC01`) when `[world_partition]` or explicit `falx.sub_level` components are present.
-/// Returns `Ok(None)` for standard single-file scenes (Section 0 zero-migration path).
+/// (`FLXSEC01`) when `[world_partition]`, explicit `falx.section_box`, or `falx.level_ref`
+/// components are present. Returns `Ok(None)` for standard single-file scenes (Section 0 zero-migration path).
 pub fn partition_active_scene(
     project: &DirectoryProject,
-) -> Result<Option<falx_build::world_partition::PartitionedWorld>> {
+) -> Result<Option<falx_build::partition::PartitionedWorld>> {
     let scene = project.active_scene_toml()?;
-    falx_build::world_partition::partition_scene_document(&scene.0, &project.registry, &|p| {
+    falx_build::partition::partition_scene_document(&scene.0, &project.registry, &|p| {
         project
             .files
             .get(p)

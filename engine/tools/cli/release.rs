@@ -171,7 +171,7 @@ pub fn build(
             && let Ok(src_bytes) = store.read_file(&rec.source_file)
             && let Ok(scene_toml) =
                 falx_build::project::SceneToml::parse(&rec.source_file, &src_bytes)
-            && let Some(mut part) = falx_build::world_partition::partition_scene_document(
+            && let Some(mut part) = falx_build::partition::partition_scene_document(
                 &scene_toml.0,
                 registry,
                 &|p| store.read_file(p),

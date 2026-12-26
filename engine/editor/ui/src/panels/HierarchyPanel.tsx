@@ -20,9 +20,30 @@ function entityKindKey(e: SceneEntity): EntityFilterKind | "node" {
 }
 
 function entityIconName(e: SceneEntity) {
+  const sectionBox = e.components?.["falx.section_box"] as
+    | { mode?: string; always_loaded?: boolean }
+    | undefined;
+  if (sectionBox) {
+    if (sectionBox.mode === "persistent") {
+      return { icon: "folder" as const, color: "#38bdf8", tag: "Persistent" };
+    }
+    if (!sectionBox.mode || sectionBox.mode === "auto_partition") {
+      return { icon: "folder" as const, color: "#a78bfa", tag: "Streaming" };
+    }
+    return {
+      icon: "folder" as const,
+      color: sectionBox.always_loaded ? "#f59e0b" : "#34d399",
+      tag: sectionBox.always_loaded ? "Box·Always" : "SectionBox",
+    };
+  }
+  if (e.components?.["falx.level_ref"]) {
+    return { icon: "folder" as const, color: "#fb923c", tag: "LevelRef" };
+  }
+  const lod = e.components?.["falx.lod"] as { represents_group?: number | null } | undefined;
   if (e.light) return { icon: "light" as const, color: "var(--kind-light)", tag: e.light.kind.slice(0, 3) };
   if (e.camera) return { icon: "camera" as const, color: "var(--kind-camera)", tag: "Cam" };
   if (e.environment) return { icon: "globe" as const, color: "var(--kind-ibl)", tag: "Env" };
+  if (lod?.represents_group != null) return { icon: "cube" as const, color: "#60a5fa", tag: "HLOD" };
   if (e.mesh_renderer) return { icon: "cube" as const, color: "var(--kind-mesh)", tag: "Mesh" };
   if (e.components?.["falx.ui_document"]) return { icon: "folder" as const, color: "#2dd4bf", tag: "UI" };
   if (e.components?.["falx.behaviors"]) return { icon: "folder" as const, color: "#facc15", tag: "Rust" };
@@ -195,6 +216,7 @@ export const HierarchyPanel: React.FC = () => {
             showContextMenu(ev.clientX, ev.clientY, [
               { label: "新建子立方体", onClick: () => addEntity("cube", e.id) },
               { label: "新建空子节点", onClick: () => addEntity("empty", e.id) },
+              { label: "新建子 Section Box", onClick: () => addEntity("section_box", e.id) },
               { divider: true },
               { label: "重命名", shortcut: "F2", onClick: () => startRename(e) },
               { label: "复制节点", shortcut: "Ctrl+D", onClick: () => duplicateEntity(e.id) },
@@ -418,6 +440,11 @@ export const HierarchyPanel: React.FC = () => {
             { id: "add-point-light", label: "点光源 (Point)", onClick: () => addEntity("point_light") },
             { id: "add-spot-light", label: "聚光灯 (Spot)", onClick: () => addEntity("spot_light") },
             { id: "add-empty", label: "空节点 (Group)", onClick: () => addEntity("empty") },
+            { divider: true },
+            { section: "流送与分区域" },
+            { id: "add-persistent-section", label: "Persistent Section (常驻域)", onClick: () => addEntity("persistent_section", 0) },
+            { id: "add-streaming-section", label: "Streaming 域 (自动分桶)", onClick: () => addEntity("streaming_section", 0) },
+            { id: "add-section-box", label: "Manual Section Box (手动流送盒)", onClick: () => addEntity("section_box") },
           ]}
         />
       </div>

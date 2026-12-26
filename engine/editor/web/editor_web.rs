@@ -201,21 +201,6 @@ pub fn editor_streaming_unload_section(section_id: u32) -> i32 {
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn editor_streaming_pin_sub_level(uid_str: String, pin: bool) -> i32 {
-    let res = (|| -> Result<()> {
-        let uid = AssetUid::parse(&uid_str)?;
-        EDITOR.with(|e| {
-            let ed = e.borrow();
-            runtime::with(|s| {
-                ed.streaming_pin_sub_level(&mut s.app, WORLD_MAIN, uid, pin);
-            });
-        });
-        Ok(())
-    })();
-    runtime::result(res)
-}
-
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_streaming_set_data_layer(name: String, active: bool) -> i32 {
     EDITOR.with(|e| {
         let ed = e.borrow();

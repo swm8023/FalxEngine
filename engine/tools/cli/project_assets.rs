@@ -613,7 +613,7 @@ mod tests {
         }
         let mut preview = SceneToml::new(arena_uid, "Arena".into(), vec![])
             .with_controller(behavior_uid, excluded);
-        preview.entities[0].put(falx_runtime::ecs::fields::EditorOnly {});
+        preview.entities[0].put(falx_runtime::scene::components::EditorOnly {});
         let manifest = ProjectManifest {
             name: "MultiMapDemo".into(),
             engine_version: "0.2".into(),
