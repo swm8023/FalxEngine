@@ -2,11 +2,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { preview } from "vite";
+import { startTestEditor } from "./test-cli.mjs";
 
 test("scene navigation changes the live camera only", { timeout: 90000 }, async () => {
-  const server = await preview({ configFile: false, build: { outDir: "dist/editor" },
-    preview: { host: "127.0.0.1", port: 0, open: false } });
+  const server = await startTestEditor();
   let browser;
   try {
     browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge" });
@@ -14,7 +13,7 @@ test("scene navigation changes the live camera only", { timeout: 90000 }, async 
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
     const ready = () => page.waitForFunction(() => document.querySelector("#viewport")?.dataset.psoWarm === "true");
-    await page.goto(server.resolvedUrls.local[0]);
+    await page.goto(server.base);
     await ready();
     // Read the actual Wasm camera and document, independently of the UI.
     const read = () => page.evaluate(async () => {
@@ -102,11 +101,12 @@ test("scene navigation changes the live camera only", { timeout: 90000 }, async 
     const zoomed = await read();
     assert.notDeepEqual(zoomed.eye, orbited.eye);
     assert.deepEqual(zoomed.document, initial.document);
-    await page.click('.tree-row[data-id="4"]');
+    const pedestal = page.locator(".tree-row").filter({ hasText: "Stone Pedestal" });
+    await pedestal.click();
     await page.fill("#px", "2");
     await page.press("#px", "Tab");
     assert.deepEqual((await read()).eye, zoomed.eye);
-    await page.click('.tree-row[data-id="4"]');
+    await pedestal.click();
     await keyboard.press("f");
     const focused = await read();
     assert.deepEqual(focused.target, [2, 0.5, 0]);
@@ -155,6 +155,6 @@ test("scene navigation changes the live camera only", { timeout: 90000 }, async 
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();
-    await server.close();
+    server.process.kill();
   }
 });

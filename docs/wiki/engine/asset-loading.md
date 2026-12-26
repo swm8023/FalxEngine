@@ -249,6 +249,10 @@ sequenceDiagram
 
 ### 3. 服务端 HTTP/1.1 Keep-Alive 与磁盘缓存分块流式直出
 
+[Web 构建](../../../engine/tools/cli/web_build.rs) 与 [Web 导出](../../../engine/tools/cli/export.rs) 在宿主文件写完后执行同一个[预压缩脚本](../../../engine/tools/precompress-web.mjs)。开发服务、静态编辑器和完整或云播放器都为 Wasm、JS、CSS、`.fshader` 生成 Brotli 和 Gzip 两份副本。缓存位于 `build/web-compression/`，命中时校验原件和压缩数据的 SHA-256。开发模式中 Vite 动态转换的界面模块仍可热更新。
+
+[HTTP 协商](../../../engine/runtime/platform/http_server/encoding.rs) 按浏览器声明的优先级选取文件，优先级相同时优先 Brotli。各版本使用独立的 ETag，均返回 `Vary: Accept-Encoding`。允许原件时，Range 按原文件偏移读取。压缩副本缺失或比原件旧时可回退。签名云资源与 `.fpak` 仍走原有哈希校验和分段读取流程。
+
 - [StaticServer](../../../engine/runtime/platform/http_server.rs) 由原先的固定 8 线程 + `Connection: close` 升级为 **64 并发受限动态线程池 + HTTP/1.1 Keep-Alive**（单连接最多 512 请求、5s 空闲超时、250ms 轮询以保证 `Shutdown::stop()` 快速退出）：内存响应路径（`RouteResult::Handled`）将响应头与首块载荷合并为单次写出；文件响应路径（`RouteResult::StaticFile`）按上限 `256 KiB` 缓冲分块流式写出。
 - [ProjectServer](../../../engine/tools/cli/project_server.rs) 在缓存索引命中且请求未携带 `If-None-Match` 时，直接经 `RouteResult::StaticFile` 流式直出，避免每次请求分配 27 MiB 级整文件临时 `Vec<u8>`。在启用 HTTP/1.1 Keep-Alive 与 `FLXZ0001` 后（尚未引入 `StaticFile` 路径前），本机 6 并发拉取全盘 674 个 `.fcook`（`717.5 MiB`）已实测仅需 **`1.69s`**（**`425.6 MiB/s`**）。
 

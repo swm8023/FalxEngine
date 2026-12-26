@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { buildCli } from "./test-cli.mjs";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { buildExtraMs, extractExport } from "./zip-test-utils.mjs";
@@ -8,10 +9,8 @@ import { buildExtraMs, extractExport } from "./zip-test-utils.mjs";
 test("Windows Vulkan exports and renders examples/small-scene (multi-fpak) and examples/pbr", { skip: process.platform !== "win32", timeout: 360000 + 2 * buildExtraMs }, async () => {
   await mkdir("build/verification", { recursive: true });
   const root = resolve(await mkdtemp("build/verification/pbr-vulkan-"));
-  const target = process.env.FALX_TEST_TARGET_DIR || "target";
   const run = (command, args, timeout) => execFileSync(command, args, { encoding: "utf8", windowsHide: true, timeout });
-  run("cargo", ["build", "--locked", "--release", "-p", "falx-cli", "--target-dir", target], 120000 + buildExtraMs);
-  const cli = resolve(target, "release/falx-cli.exe");
+  const cli = buildCli();
 
   // 1. Export & render examples/small-scene (multi-.fpak: shared.fpak + game.fpak, 5-map PBR, shadows, IBL, animation)
   const smallZip = resolve(root, "small-scene-vulkan.zip");

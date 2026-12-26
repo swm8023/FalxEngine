@@ -1,3 +1,5 @@
+mod encoding;
+
 use crate::foundation::log;
 use std::{
     collections::{HashMap, VecDeque},
@@ -133,6 +135,14 @@ impl Request {
                 return ReadRequest::Error(400);
             };
             let name = name.to_ascii_lowercase();
+            if name == "accept-encoding" {
+                let combined: &mut String = headers.entry(name).or_default();
+                if !combined.is_empty() {
+                    combined.push(',');
+                }
+                combined.push_str(value.trim());
+                continue;
+            }
             if headers
                 .insert(name.clone(), value.trim().to_owned())
                 .is_some()
@@ -360,7 +370,7 @@ fn serve_file(
     path: &Path,
     keep_alive: bool,
 ) -> io::Result<bool> {
-    let mut file = match File::open(path) {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(_) => {
             error(stream, 404, keep_alive)?;
@@ -372,17 +382,37 @@ fn serve_file(
         error(stream, 404, keep_alive)?;
         return Ok(keep_alive);
     }
+    let vary = encoding::supported(path);
+    let (mut file, coding) = if vary && let Some(accept) = req_headers.get("accept-encoding") {
+        let Some(selected) = encoding::select(
+            path, file, metadata.modified()?, accept, req_headers.contains_key("range"),
+        ) else {
+            response(
+                stream,
+                406,
+                &[("Content-Length", "0".into()), ("Vary", "Accept-Encoding".into())],
+                keep_alive,
+            )?;
+            return Ok(keep_alive);
+        };
+        selected
+    } else {
+        (file, "")
+    };
+    let metadata = if coding.is_empty() { metadata } else { file.metadata()? };
     let length = metadata.len();
     let modified = metadata
         .modified()?
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let etag = format!("\"{modified:x}-{length:x}\"");
+    let etag = if coding.is_empty() {
+        format!("\"{modified:x}-{length:x}\"")
+    } else {
+        format!("\"{modified:x}-{length:x}-{coding}\"")
+    };
     let requested = req_headers.get("range").filter(|_| {
-        req_headers
-            .get("if-range")
-            .is_none_or(|value| value == &etag)
+        coding.is_empty() && req_headers.get("if-range").is_none_or(|value| value == &etag)
     });
     let (start, count) = match requested {
         Some(value) => match byte_range(value, length) {
@@ -405,10 +435,17 @@ fn serve_file(
     let mut headers = vec![
         ("Content-Type", mime(path).to_owned()),
         ("Content-Length", count.to_string()),
-        ("Accept-Ranges", "bytes".into()),
         ("ETag", etag),
         ("Cache-Control", ui_cache_control(path).into()),
     ];
+    if vary {
+        headers.push(("Vary", "Accept-Encoding".into()));
+    }
+    if coding.is_empty() {
+        headers.push(("Accept-Ranges", "bytes".into()));
+    } else {
+        headers.push(("Content-Encoding", coding.into()));
+    }
     if requested.is_some() {
         headers.push((
             "Content-Range",
@@ -489,6 +526,7 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        406 => "Not Acceptable",
         409 => "Conflict",
         412 => "Precondition Failed",
         413 => "Content Too Large",
@@ -1388,6 +1426,46 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn static_encoding_respects_preferences_and_range_offsets() {
+        let fixture = Fixture::new();
+        let get = |headers: &str| {
+            fixture.request(&format!("GET /runtime.wasm HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}\r\n\r\n"))
+        };
+        let (plain, bytes) = get("Accept-Encoding: br");
+        assert_eq!(bytes, b"0123456789");
+        assert!(plain.contains("Vary: Accept-Encoding"));
+        // Encoded "0123456789". Use valid streams even on hosts with HTTP filtering.
+        let br: &[u8] = &[139, 4, 128, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 3];
+        let gzip: &[u8] = &[
+            31, 139, 8, 0, 0, 0, 0, 0, 0, 10, 51, 48, 52, 50, 54, 49, 53, 51, 183, 176, 4, 0,
+            198, 199, 132, 166, 10, 0, 0, 0,
+        ];
+        fs::write(fixture.0.join("runtime.wasm.br"), br).unwrap();
+        fs::write(fixture.0.join("runtime.wasm.gz"), gzip).unwrap();
+        let (headers, body) = get("Accept-Encoding: gzip, BR");
+        assert_eq!(body, br);
+        assert!(headers.contains("Content-Encoding: br"));
+        assert!(headers.contains("Content-Type: application/wasm"));
+        assert!(headers.contains("Content-Length: 14"));
+        assert_eq!(get("Accept-Encoding: br;q=0.1, gzip;q=0.9").1, gzip);
+        assert_eq!(get("Accept-Encoding: br;q=0\r\nAccept-Encoding: *").1, gzip);
+        assert_eq!(get("Accept-Encoding: br;q=0, gzip;q=0").1, b"0123456789");
+        assert_eq!(get("Accept-Encoding: identity;q=1, gzip;q=0.5").1, b"0123456789");
+        assert!(get("Accept-Encoding: *;q=0").0.starts_with("HTTP/1.1 406"));
+        let (headers, body) = get("Accept-Encoding: br\r\nRange: bytes=2-4");
+        assert_eq!(body, b"234");
+        assert!(headers.contains("Content-Range: bytes 2-4/10"));
+        assert!(!headers.contains("Content-Encoding"));
+        let (head, bytes) = fixture.request("HEAD /runtime.wasm HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n");
+        assert!(head.contains("Content-Encoding: gzip"));
+        assert!(head.contains("Content-Length: 30"));
+        assert!(bytes.is_empty());
+        // A newly published original must never use a stale sibling.
+        File::options().write(true).open(fixture.0.join("runtime.wasm.br")).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        assert_eq!(get("Accept-Encoding: br").1, b"0123456789");
+    }
+
     #[test]
     fn static_get_head_etag_and_range_behavior() {
         let fixture = Fixture::new();

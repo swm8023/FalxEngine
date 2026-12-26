@@ -290,13 +290,8 @@ pub fn web_host(
                 .map(PathBuf::from)
         })
         .ok_or("Missing Wasm dependency falx_runtime")?;
-    wasm_bindgen_cli_support::Bindgen::new()
+    crate::web_build::web_bindgen(name)
         .input_bytes(name, host)
-        .demangle(false)
-        .remove_name_section(true)
-        .remove_producers_section(true)
-        .out_name(name)
-        .typescript(false)
         .keep_lld_exports(true)
         .web(true)?
         .generate(out)?;

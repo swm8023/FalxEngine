@@ -2,31 +2,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { preview } from "vite";
+import { startTestEditor } from "./test-cli.mjs";
 
 test(
   "scene picking, guides, snapped gizmo previews, cancellation and single-step history",
   { timeout: 90000 },
   async () => {
-    const server = await preview({
-      configFile: false,
-      build: { outDir: "dist/editor" },
-      preview: { host: "127.0.0.1", port: 0, open: false },
-    });
+    const server = await startTestEditor();
     let browser;
     try {
       browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge" });
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
-      await page.goto(server.resolvedUrls.local[0]);
+      await page.goto(server.base);
       await page.waitForFunction(() => document.querySelector("#viewport")?.dataset.psoWarm === "true");
       const { mouse, keyboard } = page;
       const box = await page.locator("#viewport").boundingBox();
       const x = box.x + box.width / 2,
         y = box.y + box.height / 2;
+      const pedestal = page.locator(".tree-row").filter({ hasText: "Stone Pedestal" });
+      const cubeId = Number(await pedestal.getAttribute("data-id"));
       const read = () =>
-        page.evaluate(async () => {
+        page.evaluate(async id => {
           const api = await import("./editor-runtime.js");
           const { memory } = await api.default();
           api.editor_state();
@@ -37,12 +35,12 @@ test(
           );
           const vp = document.querySelector("#viewport");
           return {
-            cube: scene.entities.find((e) => e.id === 4),
+            cube: scene.entities.find((e) => e.id === id),
             pendingWrites,
             undo,
-            world: [...api.editor_geometry(4, vp.clientWidth / vp.clientHeight)].slice(16, 32),
+            world: [...api.editor_geometry(id, vp.clientWidth / vp.clientHeight)].slice(16, 32),
           };
-        });
+        }, cubeId);
       const initial = await read();
       const wait = () =>
         page.evaluate(
@@ -61,7 +59,7 @@ test(
       };
       await mouse.click(x, y);
       await wait();
-      assert.equal(await page.locator(".tree-row.selected").getAttribute("data-id"), "4");
+      assert.equal(await page.locator(".tree-row.selected").getAttribute("data-id"), String(cubeId));
       const overlay = page.locator(".scene-overlay");
       const visible = () =>
         overlay.evaluate((c) =>
@@ -165,7 +163,7 @@ test(
       assert.deepEqual(errors, []);
     } finally {
       await browser?.close();
-      await server.close();
+      server.process.kill();
     }
   }
 );

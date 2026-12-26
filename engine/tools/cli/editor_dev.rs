@@ -25,7 +25,7 @@ pub fn run(
         .map_err(|e| format!("cannot bind editor {host}:{port}: {e}"))?;
     let port = reserved.local_addr()?.port();
     let directory = root.join("build/editor-dev");
-    web_build::editor_runtime(&root, &directory)?;
+    web_build::editor_runtime(&root, &directory, false)?;
     let project_server = Arc::new(ProjectServer::open(root.clone(), project_dir, read_only)?);
     let backend = StaticServer::bind_addr("127.0.0.1", 0, &directory)?;
 

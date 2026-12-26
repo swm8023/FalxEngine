@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { spawn, execFileSync } from "node:child_process";
+import { startTestEditor } from "./test-cli.mjs";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { chromium } from "playwright";
@@ -128,28 +128,6 @@ materials = ["${glass}", "${red}", "${green}"]
   return files;
 }
 
-async function startServer(projectDir) {
-  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target";
-  execFileSync("cargo", ["build", "--locked", "--release", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
-  const exe = resolve(targetDir, "release/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
-  const child = spawn(exe, ["serve", "--project", projectDir, "--host", "127.0.0.1", "--port", "0", "--read-only"], {
-    stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
-  });
-  let out = "", err = "";
-  child.stderr.on("data", b => { err += b; });
-  const base = await new Promise((ok, fail) => {
-    const timer = setTimeout(() => fail(new Error("server timeout: " + err)), 60000);
-    timer.unref();
-    child.once("exit", code => { clearTimeout(timer); fail(new Error("server exited " + code + ": " + err)); });
-    child.stdout.on("data", b => {
-      out += b;
-      const m = out.match(/http:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d+)/);
-      if (m) { clearTimeout(timer); ok("http://127.0.0.1:" + m[1]); }
-    });
-  });
-  return { base, close: () => child.kill() };
-}
-
 async function captureStripe(canvas) {
   await canvas.evaluate(async () => {
     for (let i=0; i<20; ++i) await new Promise(resolve => requestAnimationFrame(resolve));
@@ -179,7 +157,7 @@ test("WebGPU glass resolves both focal regions and camera preview stays transien
     await mkdir(dirname(full), { recursive: true });
     await writeFile(full, data);
   }
-  const server = await startServer(projectDir);
+  const server = await startTestEditor(projectDir);
   let browser;
   try {
     browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
@@ -218,6 +196,6 @@ test("WebGPU glass resolves both focal regions and camera preview stays transien
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();
-    server.close();
+    server.process.kill();
   }
 });

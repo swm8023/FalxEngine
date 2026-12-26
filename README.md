@@ -31,11 +31,16 @@ cargo run --release --locked
 
 - 默认打开 `examples/college-office`，本机没有该工程时回落到 `examples/small-scene`。
 - 可用 `.\restart_editor.ps1 -Project examples/pbr -Port 8811` 指定工程和端口；传 `-Web` 切换为自动打开浏览器编辑器；传 `-NoOpen` 仅启动工程服务。
+- 三种启动方式都由 Release CLI 在服务就绪前预压缩 Web 运行时。只在本机提供只读预览时，可加 `-Loopback -ReadOnly`。
 - 只需通过 Release CLI 构建共享运行时 Windows 桌面端时运行 `.\build_editor.ps1`。
 
 ### 打包编辑器
 
-`cargo run --release -- build` 执行 Vite 生产构建，将前端、Wasm、宿主脚本和内置 Shader 库组装到 `dist/editor/`。开发服务使用独立的 `build/editor-dev/` 目录。静态预览可运行 `cargo run --release -- serve --directory dist/editor`，导出和工程 Shader 编译接口由开发服务提供。
+`npm run editor:build` 和 `cargo run --release --locked -- build` 都通过 Release CLI 将 Vite 生产前端、Wasm、宿主脚本和内置 Shader 库组装到 `dist/editor/`。开发服务使用 `build/editor-dev/`，保留 Vite 热更新。静态预览可运行 `cargo run --release --locked -- serve --directory dist/editor`。
+
+开发服务、静态编辑器、Web 完整包和云播放器都在构建时用 Node.js 生成 Wasm、JS、CSS 和 Shader 库的 `.br`、`.gz` 文件。未改动的内容复用 `build/web-compression/` 缓存。开发时实时转换的界面模块继续由 Vite 处理。静态构建包含打包后的界面脚本和样式。
+
+浏览器继续请求原 URL。随包提供的 Web 服务器根据 `Accept-Encoding` 选择压缩格式并保留原始 MIME 类型。使用其他静态服务器时，请启用预压缩文件协商，返回相应的 `Content-Encoding` 和 `Vary: Accept-Encoding`。发布 ZIP 同时保留原件和压缩文件，磁盘占用会增加，每次请求只传输其中一份。
 
 ### 场景视口导航
 
@@ -124,7 +129,6 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --release --locked -- -D warnings
 cargo clippy --target wasm32-unknown-unknown -p falx-web -p falx-editor --release --locked -- -D warnings
 npm ci
-cargo run --release -- build
 npm run test:host
 node --test --test-concurrency=1 engine/tools/navigation.test.mjs engine/tools/projection.test.mjs engine/tools/viewport.test.mjs
 npm run test:browser

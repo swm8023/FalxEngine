@@ -1,48 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { buildCli, start, checkWebTransfer } from "./test-cli.mjs";
 import { mkdir, readFile, writeFile, cp, mkdtemp, rm, unlink } from "node:fs/promises";
 import { chromium } from "playwright";
 import { resolve } from "node:path";
 import { buildExtraMs, extractExport, validateExport } from "./zip-test-utils.mjs";
 
-async function start(executable, args) {
-  const child = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-  let output = "", errors = "";
-  child.stderr.on("data", bytes => { errors += bytes; });
-  try {
-    const base = await new Promise((resolveUrl, reject) => {
-      const timer = setTimeout(() => reject(new Error("server startup timed out: " + output + "\n" + errors)), 120000 + (args[0] === "editor" ? buildExtraMs : 0));
-      timer.unref();
-      child.once("error", error => { clearTimeout(timer); reject(error); });
-      child.once("exit", code => { clearTimeout(timer); reject(new Error("server stopped " + code + ": " + output + "\n" + errors)); });
-      child.stdout.on("data", bytes => {
-        output += bytes;
-        const match = output.match(/http:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d+)/);
-        if (match) {
-          clearTimeout(timer);
-          resolveUrl("http://127.0.0.1:" + match[1]);
-        }
-      });
-    });
-    return { base, process: child, errors: () => errors };
-  } catch (error) {
-    child.kill();
-    throw error;
-  }
-}
-
 function cliExport(executable, target, project, output) {
   execFileSync(executable, ["export", "--platform", target, "--project", project, "--output", output], {
     stdio: "inherit", timeout: 180000 + buildExtraMs, windowsHide: true,
   });
-}
-
-function buildCli() {
-  if (process.env.FALX_CLI) return resolve(process.env.FALX_CLI);
-  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target";
-  execFileSync("cargo", ["build", "--locked", "--release", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
-  return resolve(targetDir, "release/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
 }
 
 async function copyFreshProject(src, dst) {
@@ -245,6 +213,9 @@ test("editor dev mode serves single-project backend, zero raw image exposure, sa
   let browser;
   try {
     assert.match(await (await fetch(base)).text(), /\/@vite\/client/);
+    for (const asset of ["editor-runtime_bg.wasm", "editor-runtime.js", "engine.js"]) {
+      await checkWebTransfer(base, asset, await readFile("build/editor-dev/" + asset));
+    }
 
     // Raw source files and legacy manifest.json must never be served.
     assert.equal((await fetch(base + "/assets/textures/stone_albedo.png")).status, 403);

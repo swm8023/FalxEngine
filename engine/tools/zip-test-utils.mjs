@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 
 // Slow release builds can require extra time on shared workstations. Keep UI and GPU deadlines fixed.
 export const buildExtraMs = Number(process.env.FALX_TEST_BUILD_EXTRA_MS || 0);
@@ -38,6 +39,17 @@ export function crc32(bytes) {
   for (const byte of bytes) value = (value >>> 8) ^ crcTable[(value ^ byte) & 255];
   return (value ^ 0xffffffff) >>> 0;
 }
+export function validateWebCompression(entries) {
+  for (const [name, bytes] of entries) {
+    if (!/\.(wasm|js|css|fshader)$/.test(name)) continue;
+    for (const [suffix, decode] of [["br", brotliDecompressSync], ["gz", gunzipSync]]) {
+      const key = name + "." + suffix;
+      assert.ok(entries.has(key), "missing compressed file: " + key);
+      assert.ok(decode(entries.get(key)).equals(bytes), "incorrect compressed file: " + key);
+    }
+  }
+}
+
 export function validateExport(bytes, target, cloud = false) {
   const expected = new Set(requiredFiles[target]);
   if (cloud) {
@@ -45,6 +57,14 @@ export function validateExport(bytes, target, cloud = false) {
     expected.delete("shaders.fshader");
   }
   assert.ok(expected.size, "unknown export target");
+  if (target === "web") {
+    for (const name of [...expected]) {
+      if (/\.(wasm|js|css|fshader)$/.test(name)) {
+        expected.add(name + ".br");
+        expected.add(name + ".gz");
+      }
+    }
+  }
   expected.add("THIRD-PARTY-NOTICES.txt");
   assert.ok(bytes.length >= 22, "ZIP footer missing");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -73,7 +93,7 @@ export function validateExport(bytes, target, cloud = false) {
     const next = position + 46 + nameLength + view.getUint16(position + 30, true) + view.getUint16(position + 32, true);
     assert.ok(next <= end, "ZIP central entry truncated");
     const name = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(position + 46, position + 46 + nameLength));
-    const snippet = target === "web" && /^snippets\/(?:[\w.-]+\/)*[\w.-]+\.js$/.test(name)
+    const snippet = target === "web" && /^snippets\/(?:[\w.-]+\/)*[\w.-]+\.js(?:\.br|\.gz)?$/.test(name)
       && !name.split("/").some(part => part === "." || part === "..");
     const pak = /^[\w.-]+\.fpak$/.test(name);
     assert.ok((expected.has(name) || snippet || pak) && !entries.has(name), "unexpected or duplicate ZIP path: " + name);
@@ -97,6 +117,7 @@ export function validateExport(bytes, target, cloud = false) {
   }
   assert.equal(position, end, "ZIP central directory size");
   for (const name of expected) assert.ok(entries.has(name), "missing ZIP path: " + name);
+  if (target === "web") validateWebCompression(entries);
   assert.match(new TextDecoder().decode(entries.get("THIRD-PARTY-NOTICES.txt")), /Permission is hereby granted/);
   if (cloud) {
     assert.ok(![...entries.keys()].some(name => /\.fpak$/.test(name)));

@@ -1,12 +1,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { once } from "node:events";
 import { HttpFileSystem } from "../launchers/web/host/file-system.js";
 import { bindGameplayInput, prepareRenderPipeline, viewportSize } from "../launchers/web/host/engine.js";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
+import { validateWebCompression } from "./zip-test-utils.mjs";
+
+test("the production editor ships matching compressed runtime and UI assets", async () => {
+  const entries = new Map();
+  for (const dir of ["dist/editor", "dist/editor/ui-assets"]) {
+    for (const name of await readdir(dir)) {
+      if (!/\.(wasm|js|css|fshader)$/.test(name)) continue;
+      for (const suffix of ["", ".br", ".gz"]) {
+        const path = resolve(dir, name + suffix);
+        entries.set(path, await readFile(path));
+      }
+    }
+  }
+  assert.ok(entries.has(resolve("dist/editor/editor-runtime_bg.wasm")));
+  assert.ok([...entries.keys()].some(name => name.endsWith(".css")));
+  validateWebCompression(entries);
+});
 
 test("Gameplay forwards simultaneous touch contacts in canvas coordinates without mouse duplicates", t => {
   const events = [], captured = [];

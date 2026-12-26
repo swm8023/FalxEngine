@@ -2,24 +2,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { preview } from "vite";
+import { startTestEditor } from "./test-cli.mjs";
 
 test(
   "standard views share projection with picking and keep the editable scene intact",
   { timeout: 90000 },
   async () => {
-    const server = await preview({
-      configFile: false,
-      build: { outDir: "dist/editor" },
-      preview: { host: "127.0.0.1", port: 0, open: false },
-    });
+    const server = await startTestEditor();
     let browser;
     try {
       browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge" });
       const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
       const errors = [];
       page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(server.resolvedUrls.local[0]);
+      await page.goto(server.base);
       await page.waitForFunction(() => document.querySelector("#viewport")?.dataset.psoWarm === "true");
 
       const read = () =>
@@ -54,8 +50,13 @@ test(
       // A known edit provides a nonempty history and a pivot away from the
       // initial camera target, so the focus and undo assertions are meaningful.
       const initial = await read();
-      await page.click('.tree-row[data-id="4"]');
-      await page.fill("#px", "2");
+      // The center pedestal has an animated sculpture above it. Use the
+      // unobstructed column so a top-down pick always hits the edited mesh.
+      const column = page.locator(".tree-row").filter({ hasText: "West Stone Column" });
+      const columnId = Number(await column.getAttribute("data-id"));
+      const original = initial.document.scene.entities.find(entity => entity.id === columnId);
+      await column.click();
+      await page.fill("#px", "-2");
       await page.press("#px", "Tab");
       const edited = await read();
       assert.ok(edited.document.undo);
@@ -95,12 +96,12 @@ test(
       const zoomed = await read();
       assert.deepEqual(zoomed.pose, top.pose, "orthographic zoom must not move the eye");
       assert.ok(zoomed.height > 0 && zoomed.height < top.height);
-      await page.click('.tree-row[data-id="4"]');
+      await column.click();
       await page.keyboard.press("f");
       const focused = await read();
-      assert.deepEqual(focused.pose.slice(3, 6), [2, 0.5, 0]);
+      assert.deepEqual(focused.pose.slice(3, 6), [-2, ...original.position.slice(1)]);
       assert.ok(focused.height > 0 && focused.height < zoomed.height);
-      assert.equal(focused.picked, 4, "a parallel ray through the focused pivot hits the cube");
+      assert.equal(focused.picked, columnId, "a parallel ray through the focused pivot hits the column");
       assert.deepEqual(focused.document, edited.document);
 
       const restored = await choose(0);
@@ -113,7 +114,7 @@ test(
       assert.deepEqual(errors, []);
     } finally {
       await browser?.close();
-      await server.close();
+      server.process.kill();
     }
   }
 );
