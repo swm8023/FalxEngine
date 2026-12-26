@@ -380,7 +380,7 @@ pub fn analyze_project_store(
             hidden_deferred_assets.push(e.clone());
         }
     }
-    hidden_deferred_assets.sort_by(|a, b| b.cooked_bytes.cmp(&a.cooked_bytes));
+    hidden_deferred_assets.sort_by_key(|a| std::cmp::Reverse(a.cooked_bytes));
 
     let total_cooked_bytes: u64 = entries.values().map(|e| e.cooked_bytes).sum();
     let total_uncompressed_bytes: u64 = entries.values().map(|e| e.uncompressed_bytes).sum();
@@ -400,7 +400,7 @@ pub fn analyze_project_store(
             threshold_bytes: large_warn_bytes,
         })
         .collect();
-    large_asset_warnings.sort_by(|a, b| b.cooked_bytes.cmp(&a.cooked_bytes));
+    large_asset_warnings.sort_by_key(|a| std::cmp::Reverse(a.cooked_bytes));
 
     // Duplicate content hashes across reachable project assets.
     let mut by_hash: BTreeMap<String, (u64, Vec<(AssetUid, String)>)> = BTreeMap::new();
@@ -419,7 +419,7 @@ pub fn analyze_project_store(
             assets,
         })
         .collect();
-    duplicate_content_groups.sort_by(|a, b| b.byte_len.cmp(&a.byte_len));
+    duplicate_content_groups.sort_by_key(|a| std::cmp::Reverse(a.byte_len));
 
     // Orphan assets: non-builtin registered assets never reached from any project root.
     let mut orphan_assets: Vec<OrphanAssetEntry> = registry

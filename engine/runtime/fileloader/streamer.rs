@@ -419,7 +419,7 @@ impl<P: LoadPolicy> AsyncAssetStreamer<P> {
         }
         if !self.in_flight.remove(&uid)
             && !matches!(self.states.get(&uid), Some(AssetLoadState::Decoded))
-            && self.states.get(&uid).is_none()
+            && !self.states.contains_key(&uid)
         {
             return false;
         }
