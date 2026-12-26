@@ -135,4 +135,8 @@ impl<T: RgFromBlackboard + RgPassParams> RgPassParams for FromBlackboard<T> {
     ) -> Result<()> {
         T::write_bindings(bound, ctx, binder)
     }
+
+    fn collect_schema(out: &mut Vec<super::params::ParamSlotSchema>) {
+        T::collect_schema(out);
+    }
 }

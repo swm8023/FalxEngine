@@ -27,7 +27,11 @@ pub use handle::{
     SubresourceRange, TextureTag,
 };
 pub use history::{HistoryRegistry, RgPersistentTexture};
-pub use params::{FrameBindGroupCache, NameBindCollector, RgParamBinder, RgPassParams};
+pub use params::{
+    FrameBindGroupCache, GpuUniform, NameBindCollector, ParamSlotKind, ParamSlotSchema,
+    RgParamBinder, RgPassParams, SystemShaderContract, UniformFieldLayout, UniformLayout,
+    validate_pass_contract,
+};
 pub use pass::{
     BarrierKind, ColorTargetBinding, DependencyKind, DepthStencilBinding, GraphEdge,
     InputAttachmentBinding, PassBuilder, PassFlags, PassKind, PassNode, PassRendererListRef,

@@ -65,6 +65,14 @@ impl DrawResources {
         }
         Ok(buffer)
     }
+
+    pub(crate) fn uniform_pod<T: crate::render::graph::GpuUniform>(
+        &mut self,
+        device: &dyn gpu::Device,
+        value: &T,
+    ) -> Result<gfx::Buffer> {
+        self.uniform(device, value.as_bytes())
+    }
 }
 
 #[cfg(test)]
