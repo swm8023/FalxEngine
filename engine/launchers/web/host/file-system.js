@@ -1,4 +1,5 @@
 import { getSharedZstdPool, isZstdFrame } from "./zstd-pool.js";
+import { download } from "./download.js";
 
 export const MAX_READ = 128 * 1024 * 1024;
 const encoder = new TextEncoder();
@@ -70,11 +71,11 @@ export class HttpFileSystem {
     return boundedBody(response, offset, length);
   }
   async readAll(path, signal) {
-    const response = await fetch(this.url(path), { signal, credentials: this.credentials, cache: "no-store" });
-    if (!response.ok) throw new Error("文件读取失败 · " + path + " · HTTP " + response.status);
-    const version = versionOf(response);
-    this.versions.set(path, version);
-    return new Uint8Array(await response.arrayBuffer());
+    return download(this.url(path), async response => {
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      this.versions.set(path, versionOf(response));
+      return bytes;
+    }, { signal, credentials: this.credentials });
   }
   async write(path, bytes, expected, signal) {
     if (!this.writable) throw new Error("HTTP 存储为只读");

@@ -22,7 +22,7 @@ use falx_runtime::fileloader::{
     uid::{AssetUid, ResourceKind, builtin_uids},
 };
 use falx_runtime::render::LightingPath;
-use falx_shader_build::v2::{ShaderCompileRequestV2, build_library_v2, compile_single_shader_v2};
+use falx_shader_build::v2::{ShaderCompileRequestV2, compile_single_shader_v2};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -252,14 +252,9 @@ pub fn project_shader_library_v2_from_store(
 ) -> Result<ShaderLibraryV2> {
     let (sources, requests) =
         collect_project_shader_requests_v2(store, registry, target, export_path)?;
-    build_library_v2(
-        root,
-        &sources,
-        &requests,
-        target.shader_target(),
-        export_path.is_none(),
-    )
-    .map_err(|e| format!("FLXSHD02 shader build failed: {e}").into())
+    let cooked = crate::shader_cook::cook(root, store, &sources, &requests, target.shader_target())
+        .map_err(|e| format!("FLXSHD02 shader build failed: {e}"))?;
+    crate::shader_cook::combine(cooked, export_path.is_none())
 }
 
 /// Builds the built-in Web Shader 2.0 library (with `ShaderUiSchema`) for editor startup.
@@ -298,8 +293,13 @@ pub fn editor_shader_library_v2(root: &Path) -> Result<ShaderLibraryV2> {
     for &sys in falx_shader_build::BUILTIN_SYSTEM_SHADERS {
         requests.push(ShaderCompileRequestV2::default_only(sys));
     }
-    build_library_v2(root, &BTreeMap::new(), &requests, ShaderTarget::Web, true)
-        .map_err(|e| format!("editor FLXSHD02 shader build failed: {e}").into())
+    for req in &mut requests {
+        req.platform = Some("web".into());
+    }
+    let cooked = crate::shader_cook::cook(
+        root, &DiskWorkspaceStore::new(root)?, &BTreeMap::new(), &requests, ShaderTarget::Web,
+    ).map_err(|e| format!("editor FLXSHD02 shader build failed: {e}"))?;
+    crate::shader_cook::combine(cooked, true)
 }
 
 pub fn cook_store_project(

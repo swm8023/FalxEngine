@@ -1,6 +1,7 @@
 import { gameplayLoader } from "./gameplay.js";
 import { fileImports, installFileImports, HttpFileSystem, readCooked } from "./file-system.js";
 import { getSharedZstdPool } from "./zstd-pool.js";
+import { download } from "./download.js";
 
 // wgpu 30 exposes the browser device, but its RenderPipeline constructor is
 // synchronous and has no from-webgpu-handle API. Let wgpu lower the exact
@@ -157,14 +158,17 @@ function editorTransport(core, input) {
   return stream;
 }
 
-export async function createEngine(canvas, bindingsUrl, report = console.log) {
+export async function createEngine(canvas, bindingsUrl, report = console.log, phase, signal) {
   if (bindingsUrl.includes("editor-runtime")) getSharedZstdPool().prewarm();
   const exports = await import(new URL(bindingsUrl, import.meta.url));
   let wasm;
   const mounts = new Map();
   installFileImports(fileImports(() => wasm.memory, mounts));
   const wasmUrl = new URL(bindingsUrl.replace(/\.js$/, "_bg.wasm"), import.meta.url);
-  wasm = await exports.default({ module_or_path: wasmUrl });
+  wasm = await download(wasmUrl, response => exports.default({ module_or_path: response }), {
+    signal, onRetry: count => phase?.(`引擎下载重试 ${count}/3`),
+  });
+  phase?.("正在初始化 WebGPU");
   const installGameplay = gameplayLoader(exports,wasm);
   const verify = new URL(location.href).searchParams.get("verifyGpu") === "1";
   const verification = verify ? await shader("texture-check.wgsl") : undefined;

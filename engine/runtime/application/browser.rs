@@ -1058,6 +1058,65 @@ pub fn load_web_shaders(bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(target_arch = "wasm32")]
+impl BrowserState {
+    fn current_shaders(&self) -> &ShaderLibraryV2 {
+        self.replacement.as_ref().map(|r| &r.0).unwrap_or(&self.pbr_shaders)
+    }
+}
+
+/// Hash the same single-entry FLXSHD02 representation used by the cooker. This
+/// also recognizes system shaders loaded from the editor's built-in library.
+#[cfg(target_arch = "wasm32")]
+pub fn web_shader_hashes() -> Result<Vec<u8>> {
+    use crate::foundation::binary::{hex_encode, sha256};
+    with(|state| {
+        let lib = state.current_shaders();
+        let mut hashes = std::collections::BTreeMap::new();
+        for entry in &lib.shaders {
+            let mut single = ShaderLibraryV2::default();
+            let schema = lib.ui_schemas.iter().flatten().find(|s| s.shader_uid == entry.uid);
+            single.upsert_shader(entry.clone(), &lib.blobs, schema.cloned())?;
+            hashes.insert(entry.uid.to_canonical(), hex_encode(&sha256(&single.encode()?)));
+        }
+        serde_json::to_vec(&hashes).map_err(|e| Error(e.to_string()))
+    })
+}
+
+/// Complete manifest, in order. A zero-length entry reuses the active shader.
+/// Rebuild the blob table once; no partial updates, stale blobs or deleted shaders.
+#[cfg(target_arch = "wasm32")]
+pub fn load_web_shader_set(bytes: &[u8]) -> Result<()> {
+    use crate::foundation::{binary::Reader, ensure};
+    with(|state| {
+        let active = state.current_shaders();
+        let mut next = ShaderLibraryV2::default();
+        let mut reader = Reader::new(bytes);
+        let count = reader.u32()?;
+        ensure(count > 0, "empty shader manifest")?;
+        for _ in 0..count {
+            let uid = AssetUid::from_bytes(reader.fixed()?);
+            let len = reader.u32()? as usize;
+            let replacement;
+            let source = if len == 0 {
+                active
+            } else {
+                replacement = ShaderLibraryV2::decode(reader.bytes(len)?)?;
+                ensure(replacement.shaders.len() == 1, "expected one shader per object")?;
+                &replacement
+            };
+            let entry = source.shaders.iter().find(|s| s.uid == uid)
+                .ok_or_else(|| Error(format!("shader object missing {uid}")))?;
+            let schema = source.ui_schemas.iter().flatten().find(|s| s.shader_uid == uid);
+            next.upsert_shader(entry.clone(), &source.blobs, schema.cloned())?;
+        }
+        reader.done()?;
+        ensure(next.shaders.len() == count as usize, "duplicate shader uid")?;
+        state.set_shaders(next);
+        Ok(())
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
 pub fn patch_web_shaders(bytes: &[u8]) -> Result<()> {
     let patch = ShaderLibraryV2::decode(bytes)?;
     with(|s| s.patch_shaders(patch))

@@ -87,6 +87,14 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 4. **发布包裁剪**。[本地打包](../../../engine/tools/cli/project_assets.rs)和[云发布](../../../engine/tools/cli/release.rs)从 `.material.toml` 继承链和 glTF/GLB 子材质收集实际关键词，发布时省去编辑器 UI Schema。选择 `deferred` 时，内置 Lit 和 Unlit 的普通不透明及 Mask 材质在平面捕获的深度阶段完成裁剪，因此无需额外请求 `USE_PLANAR_CLIP=true` 的 Forward。透明、透射和自定义材质仍保留裁剪组合。多个材质使用相同关键词时取需求并集。
    - 保留常规 Forward，用于设备回退、原生播放器 `--lighting-path` 覆写和超出延迟光照支持数量的反射面等情况。编辑器、`shader-audit` 和其他光照路径保留完整请求集。裁剪按编译请求执行，最终字节码数量还受各 Pass 的关键词作用域和 Stage 去重影响。
 
+## 独立 Shader Cook 与发布合并
+
+[Shader Cook](../../../engine/tools/cli/shader_cook.rs) 以 Shader 为单位生成单条目 `FLXSHD02` 文件。内置 Surface 和 System 使用引擎的 `build/shader-cache/<platform>/`，工程 Shader 使用工程的 `.falx/cache/shaders/<platform>/`。索引按 UID 与请求的变体组合查找对象。命中时验证编译器版本、平台与质量、清单和源文件内容、[WESL 解析器实际读取的模块](../../../engine/tools/shader-build/v2/inputs.rs)及产物摘要。修改公共模块会使依赖它的条目失效。只有材质关键字组合变化时，Surface 可复用相同 Pass 及关键字取值的编译结果。
+
+[Web 编辑器](../../../engine/editor/ui/src/core/shaderDelivery.ts) 先加载随编辑器构建的内置库，再请求 `GET /api/shaders/manifest`。手动更新单个 Shader 时附加 `?uid=<uid>`。浏览器对比当前 Wasm 中已装入的条目，仅对缺失或有变化的对象发起 GET。服务端协商 Brotli 或 gzip。每个文件按解压后的 SHA-256 验证，完整清单装入时统一构建候选库。Web 客户端使用 `no-store`，失败批次中暂时保留已验证的部分以便重试。成功装入后释放这些下载数据。
+
+[发布打包](../../../engine/tools/cli/project_assets.rs) 按目标平台、光照路径和材质关键字筛选变体，复用对应的 Cook 文件，去掉编辑器 UI Schema，按 Stage Blob 摘要去重并重映射索引，生成一个发布库。Web、Windows 和 Android 沿用各自的打包方式。客户端仍按设备与可见绘制列表创建 GPU 管线。
+
 ## 从材质到绘制管线
 
 | 时机 | 工作和缓存范围 |
@@ -121,5 +129,5 @@ Shader 与材质 2.0 以「单文件 WESL 着色 + 引擎封装 PBR/ShadingModel
 ## 全反射驱动编辑器工作台与单 Shader 增量热重载
 
 - **零硬编码 Auto-UI**：编辑器彻底删除旧 `SurfaceControls`、`PbrControls` 与底部杂烩“功能开关”卡片，改由 [MaterialInspector2.tsx](../../../engine/editor/ui/src/panels/MaterialInspector2.tsx)、[ShaderInspector.tsx](../../../engine/editor/ui/src/panels/ShaderInspector.tsx)、[materialSchema.ts](../../../engine/editor/ui/src/core/materialSchema.ts) 与 [propertySchema.ts](../../../engine/editor/ui/src/core/propertySchema.ts) 读取 `FLXSHD02` v4 内嵌的 `ShaderUiSchema` 动态渲染：标注 `@surface_option` 的核心枚举/开关（如 `SHADING_MODEL`、`USE_TRANSMISSION`）自动归入顶部 `Surface Options` 卡片并以中文枚举标签渲染；`@hidden` 贴图开关与自动派生的 `DOUBLE_SIDED` 默认隐藏并由贴图绑定/`cull == none` 自动联动；支持按枚举选项名与渲染状态（`blend == mask`、`cull == none`）求值的 `@visible_if` 条件显隐、母/子材质覆写高亮与单字段重置、继承链锁态禁用、非活跃幽灵贴图一键清理以及贴图 sRGB/Linear 色彩空间不匹配一键修复。
-- **单 Shader 增量热重载与精准报错**（[project_server.rs](../../../engine/tools/cli/project_server.rs)）：服务端提供 `POST /api/shaders/compile-one?uid=<uid>&target=web|dx12|vulkan`、`GET /api/shaders/watch` 与 `GET /api/shaders/<uid>/inspect`。编辑任意 `.wesl` 保存后仅增量重编该 Shader 并通过 `ShaderLibraryV2::upsert_shader` 热替换运行时与编辑器 UI Schema；编译失败时保留上一版可用管线，并返回精确 `.wesl` 文件路径与行列号诊断展示在工具栏与检查器中。
+- **单 Shader 增量热重载与精准报错**。[工程服务](../../../engine/tools/cli/project_server.rs)提供 `GET /api/shaders/watch` 和 `GET /api/shaders/<uid>/inspect`。Web 端使用下述清单。原生编辑器和兼容调用仍可使用 `POST /api/shaders/compile` 与 `POST /api/shaders/compile-one?uid=<uid>&target=web|dx12|vulkan`。编译失败时保留当前库，诊断包含源码路径与行列号。
 - **视口 GBuffer / 材质调试模式**：主工具栏内置调试视图下拉框，可一键切换 `Lit` / `BaseColor` / `Normal` / `Roughness` / `Metallic` / `AO` / `ShadingModel` / `Overdraw` 实时排查着色与 GBuffer 打包结果。

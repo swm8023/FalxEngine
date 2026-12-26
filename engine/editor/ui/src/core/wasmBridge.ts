@@ -40,6 +40,8 @@ import type {
   TextureMetaData,
   ViewPose,
 } from "./types";
+import { download, DownloadError } from "../../../../launchers/web/host/download.js";
+import { loadProjectShaders } from "./shaderDelivery";
 import { useConsoleStore } from "./consoleStore";
 import { useEditorStore } from "./editorStore";
 import { useStreamProgressStore } from "./streamProgressStore";
@@ -50,7 +52,9 @@ interface HostEngineModule {
   createEngine: (
     canvas: HTMLCanvasElement,
     bindingsUrl: string,
-    report: (msg: string, isErr?: boolean) => void
+    report: (msg: string, isErr?: boolean) => void,
+    phase: (message: string) => void,
+    signal: AbortSignal,
   ) => Promise<RuntimeHandle>;
 }
 
@@ -64,6 +68,9 @@ export class EditorEngineBridge implements EngineBridge {
   private lastWatchFingerprint = "";
   private lastWeslHashes: Record<string, string> = {};
   private watchBusy = false;
+  private readonly lifetime = new AbortController();
+  private shaderLoad?: AbortController;
+  private pendingShaders = new Map<string, Uint8Array>();
 
   get storageLabel(): string {
     return this.client?.label || "连接后端…";
@@ -94,25 +101,31 @@ export class EditorEngineBridge implements EngineBridge {
     // Overlap engine/WebGPU init, zstd worker pool prewarming, shaders fetch, and bootstrap JSON.
     const hostUrl = new URL("./engine.js", window.location.href).href;
     const shaderUrl = new URL("./shaders.fshader", window.location.href).href;
+    const { signal } = this.lifetime;
+    const stages = ["正在下载引擎", "内置 Shader", "工程数据"];
+    const stage = (i: number, title = "") => {
+      stages[i] = title;
+      if (!isNative && !signal.aborted) {
+        useStreamProgressStore.setState({ startup: (stages.filter(Boolean).join(" · ") || "正在装入内置 Shader") + "…" });
+      }
+    };
+    stage(0, stages[0]);
     const [engine, shaderBytes, bootstrapData] = await Promise.all([
       isNative ? createNativeEngine(canvas) :
       (import(/* @vite-ignore */ hostUrl) as Promise<HostEngineModule>).then((mod) =>
-        mod.createEngine(canvas, "./editor-runtime.js", pushLog)
-      ),
-      isNative ? undefined : fetch(shaderUrl, { credentials: "same-origin", cache: "no-store" }).then(async (resp) => {
-        if (!resp.ok) throw new Error(`内置 Shader 库加载失败 · HTTP ${resp.status}`);
-        return new Uint8Array(await resp.arrayBuffer());
-      }),
-      isNative ? undefined : fetch("/api/project/bootstrap", { credentials: "same-origin", cache: "no-store" }).then(
-        async (resp) => {
-          if (!resp.ok) {
-            throw new Error((await resp.text()) || `无法连接工程后端 (HTTP ${resp.status})`);
-          }
-          return (await resp.json()) as BootstrapResponse;
-        }
-      ),
+        mod.createEngine(canvas, "./editor-runtime.js", pushLog, msg => stage(0, msg), signal)
+      ).then(value => { stage(0); return value; }),
+      isNative ? undefined : download(shaderUrl, async r => new Uint8Array(await r.arrayBuffer()), {
+        signal, onRetry: n => stage(1, `内置 Shader 重试 ${n}/3`),
+      }).then(bytes => { stage(1); return bytes; }),
+      isNative ? undefined : download<BootstrapResponse>("/api/project/bootstrap", r => r.json(), {
+        signal, onRetry: n => stage(2, `工程数据重试 ${n}/3`),
+      }).then(data => { stage(2); return data; }),
     ]);
-    if (!isNative) await engine.loadEditorShaders(shaderBytes);
+    if (!isNative) {
+      await engine.loadEditorShaders(shaderBytes);
+      stage(0, "正在解析工程与主场景");
+    }
 
     this.engine = engine;
     this.backendLabel = canvas.dataset.backend || "WebGPU";
@@ -134,7 +147,7 @@ export class EditorEngineBridge implements EngineBridge {
     engine.begin?.();
     useEditorStore.getState().refreshShaderSchemas();
     if (!isNative) {
-      void this.compileProjectShaders().then(() => useEditorStore.getState().refreshShaderSchemas());
+      void this.compileProjectShaders();
     }
     this.startShaderWatcher();
     pushLog("FalxEditor 就绪（异步资产流式加载中）", false);
@@ -166,6 +179,11 @@ export class EditorEngineBridge implements EngineBridge {
         return;
       }
       if (data.fingerprint === this.lastWatchFingerprint) return;
+      if (!isNative) {
+        this.lastWatchFingerprint = data.fingerprint;
+        await this.compileProjectShaders();
+        return;
+      }
       const changedFiles = Object.entries(data.wesl_hashes ?? {})
         .filter(([p, h]) => this.lastWeslHashes[p] !== h)
         .map(([p]) => p);
@@ -188,6 +206,9 @@ export class EditorEngineBridge implements EngineBridge {
   }
 
   dispose(): void {
+    this.lifetime.abort();
+    this.shaderLoad?.abort();
+    this.pendingShaders.clear();
     if (this.watchTimer) {
       window.clearInterval(this.watchTimer);
       this.watchTimer = undefined;
@@ -274,31 +295,29 @@ export class EditorEngineBridge implements EngineBridge {
       (a) => a.kind === "ShaderLibrary" && !a.builtin
     );
     const hasMaterials = (state.assets || []).some((a) => a.kind === "Material" && !a.builtin);
-    if (customShaders.length === 0 && !hasMaterials) return false;
+    if (customShaders.length === 0 && !hasMaterials && !this.shaderLoad) return false;
+    this.shaderLoad?.abort();
+    const controller = this.shaderLoad = new AbortController();
+    const log = useConsoleStore.getState().push;
+    const report = (message: string, retry = false) => {
+      if (controller.signal.aborted) return;
+      useStreamProgressStore.setState({ shader: { message, failed: false } });
+      if (retry) log(message, "warn");
+    };
     try {
-      const response = await fetch("/api/shaders/compile", {
-        method: "POST",
-        credentials: "same-origin",
-      });
-      if (!response.ok) {
-        const errText = await response.text().catch(() => `HTTP ${response.status}`);
-        useConsoleStore
-          .getState()
-          .push(`工程自定义 Shader 编译未成功，已回退内置 Lit: ${errText}`, "warn");
-        return false;
-      }
-      const fshader = new Uint8Array(await response.arrayBuffer());
-      engine.input(fshader);
-      engine.call("editor_load_shaders");
+      const result = await loadProjectShaders(engine, controller.signal, report, this.pendingShaders);
+      if (controller.signal.aborted) return false;
       useEditorStore.getState().refreshShaderSchemas();
-      useConsoleStore
-        .getState()
-        .push(`已热编译并加载工程自定义 Shader (${customShaders.length} 个)`, "info");
+      useStreamProgressStore.setState({ shader: null });
+      log(`工程 Shader 已装入 · 共 ${result.total} 个，编译 ${result.compiled} 个，下载 ${result.downloaded} 个`, "info");
       return true;
     } catch (err) {
-      useConsoleStore
-        .getState()
-        .push(`自定义 Shader 热编译不可用，已回退内置 Lit: ${(err as Error).message}`, "warn");
+      if (controller.signal.aborted) return false;
+      const detail = (err as Error).message;
+      const message = err instanceof DownloadError && err.status === 422
+        ? "工程 Shader 编译失败" : "工程 Shader 加载失败";
+      log(`${message}，保留当前渲染程序 · ${detail}`, "warn");
+      useStreamProgressStore.setState({ shader: { message, failed: true } });
       return false;
     }
   }
@@ -306,99 +325,40 @@ export class EditorEngineBridge implements EngineBridge {
   async compileSingleShader(uid: string): Promise<SingleShaderCompileResult> {
     const engine = this.reqEngine();
     const store = useEditorStore.getState();
-    if (isNative && engine.patchEditorShader) {
-      try {
+    const log = useConsoleStore.getState().push;
+    try {
+      let stats: { compileMs?: number; variants?: number } = {};
+      if (isNative && engine.patchEditorShader) {
         await engine.patchEditorShader(uid);
-        store.clearShaderError(uid);
-        store.refreshShaderSchemas();
-        useConsoleStore.getState().push(`已增量热更新 Shader ${uid.slice(0, 8)}`, "info");
-        return { ok: true };
-      } catch (err) {
-        const raw = (err as Error).message || String(err);
-        try {
-          const parsed = JSON.parse(raw) as {
-            uid?: string;
-            path?: string;
-            fallback?: string;
-            diagnostic?: ShaderCompileDiagnostic;
-          };
-          if (parsed.diagnostic) {
-            store.setShaderError({
-              uid: parsed.uid || uid,
-              path: parsed.path || uid,
-              fallback: parsed.fallback || "default_material",
-              diagnostic: parsed.diagnostic,
-              timestamp: Date.now(),
-            });
-            useConsoleStore
-              .getState()
-              .push(
-                `Shader 编译错误 ${parsed.diagnostic.file}:${parsed.diagnostic.line}:${parsed.diagnostic.column} · ${parsed.diagnostic.message}`,
-                "error"
-              );
-            return {
-              ok: false,
-              uid: parsed.uid || uid,
-              path: parsed.path || uid,
-              fallback: parsed.fallback || "default_material",
-              diagnostic: parsed.diagnostic,
-            };
-          }
-        } catch {
-          // Non-JSON error below
-        }
-        const fallbackDiag: ShaderCompileDiagnostic = { file: uid, line: 1, column: 1, message: raw };
-        store.setShaderError({ uid, path: uid, fallback: "default_material", diagnostic: fallbackDiag, timestamp: Date.now() });
-        useConsoleStore.getState().push(`Shader 热更新失败 · ${raw}`, "error");
-        return { ok: false, uid, path: uid, fallback: "default_material", diagnostic: fallbackDiag };
-      }
-    }
-    const resp = await fetch(`/api/shaders/compile-one?uid=${encodeURIComponent(uid)}&target=web`, {
-      method: "POST",
-      credentials: "same-origin",
-    });
-    if (resp.status === 422) {
-      const payload = (await resp.json()) as {
-        uid: string;
-        path: string;
-        fallback: string;
-        diagnostic: ShaderCompileDiagnostic;
-      };
-      store.setShaderError({
-        uid: payload.uid || uid,
-        path: payload.path || uid,
-        fallback: payload.fallback || "default_material",
-        diagnostic: payload.diagnostic,
-        timestamp: Date.now(),
-      });
-      useConsoleStore
-        .getState()
-        .push(
-          `Shader 编译错误 ${payload.diagnostic.file}:${payload.diagnostic.line}:${payload.diagnostic.column} · ${payload.diagnostic.message}`,
-          "error"
+      } else {
+        const { compileMs, variants } = await loadProjectShaders(
+          engine, this.lifetime.signal, (msg, retry) => { if (retry) log(msg, "warn"); }, new Map(), uid,
         );
-      return { ok: false, ...payload };
+        stats = { compileMs, variants };
+      }
+      store.clearShaderError(uid);
+      store.refreshShaderSchemas();
+      log(`已增量热更新 Shader ${uid.slice(0, 8)}`, "info");
+      return { ok: true, ...stats };
+    } catch (err) {
+      const raw = (err as Error).message || String(err);
+      let path = uid;
+      let fallback = "default_material";
+      let diagnostic: ShaderCompileDiagnostic = { file: uid, line: 1, column: 1, message: raw };
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed.diagnostic) {
+          path = parsed.path || uid;
+          fallback = parsed.fallback || fallback;
+          diagnostic = parsed.diagnostic;
+        }
+      } catch {
+        // Network and engine errors are plain text.
+      }
+      store.setShaderError({ uid, path, fallback, diagnostic, timestamp: Date.now() });
+      log(`Shader 热更新失败 ${diagnostic.file}:${diagnostic.line}:${diagnostic.column} · ${diagnostic.message}`, "error");
+      return { ok: false, uid, path, fallback, diagnostic };
     }
-    if (!resp.ok) {
-      const text = await resp.text().catch(() => `HTTP ${resp.status}`);
-      const diagnostic: ShaderCompileDiagnostic = { file: uid, line: 1, column: 1, message: text };
-      store.setShaderError({ uid, path: uid, fallback: "default_material", diagnostic, timestamp: Date.now() });
-      return { ok: false, uid, path: uid, fallback: "default_material", diagnostic };
-    }
-    const fshader = new Uint8Array(await resp.arrayBuffer());
-    engine.input(fshader);
-    engine.call("editor_patch_shaders");
-    store.clearShaderError(uid);
-    store.refreshShaderSchemas();
-    const compileMs = Number(resp.headers.get("X-Falx-Shader-Compile-Ms") || "0") || undefined;
-    const variants = Number(resp.headers.get("X-Falx-Shader-Variants") || "0") || undefined;
-    useConsoleStore
-      .getState()
-      .push(
-        `已增量热重载 Shader ${uid.slice(0, 8)}${compileMs ? ` (${compileMs} ms, ${variants ?? 0} 变体)` : ""}`,
-        "info"
-      );
-    return { ok: true, compileMs, variants };
   }
 
   getShaderSchemas(): ShaderLibrarySchemaSnapshot {

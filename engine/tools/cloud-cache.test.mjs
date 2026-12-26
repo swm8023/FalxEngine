@@ -21,7 +21,7 @@ test("Web cloud cache isolates projects, repairs corrupt records and discards ca
       });
       return res.end(bytes);
     }
-    if (["/file-system.js", "/cloud-cache.js", "/zstd-pool.js"].includes(req.url)) {
+    if (["/file-system.js", "/download.js", "/cloud-cache.js", "/zstd-pool.js"].includes(req.url)) {
       res.setHeader("Content-Type", "text/javascript");
       return res.end(await readFile(new URL("../launchers/web/host" + req.url, import.meta.url)));
     }

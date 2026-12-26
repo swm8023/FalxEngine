@@ -19,6 +19,7 @@ const requiredFiles = {
     "engine.js",
     "gameplay.js",
     "file-system.js",
+    "download.js",
     "cloud-cache.js",
     "texture-check.wgsl",
     "compute-check.wgsl",

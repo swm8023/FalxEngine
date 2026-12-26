@@ -322,6 +322,18 @@ pub fn editor_load_shaders() -> i32 {
     runtime::result(runtime::load_web_shaders(&bytes))
 }
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_get_shader_hashes() -> i32 {
+    runtime::result(runtime::web_shader_hashes().map(runtime::output))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn editor_load_shader_set() -> i32 {
+    runtime::result(runtime::load_web_shader_set(&runtime::take_input()))
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 #[cfg(target_arch = "wasm32")]
 pub fn editor_patch_shaders() -> i32 {

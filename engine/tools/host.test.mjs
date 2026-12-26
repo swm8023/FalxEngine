@@ -9,6 +9,32 @@ import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { validateWebCompression } from "./zip-test-utils.mjs";
 
+test("asset downloads retry transient responses and truncated bodies but never 404 or cancellation", async t => {
+  const attempts = new Map();
+  const server = createServer((req, res) => {
+    const count = (attempts.get(req.url) || 0) + 1;
+    attempts.set(req.url, count);
+    if (req.url === "/absent") return res.writeHead(404).end();
+    if (count === 1) return res.writeHead(503).end();
+    if (count === 2) return res.writeHead(200, { "Content-Length": 8, Connection: "close" }).end("cut");
+    res.end("complete");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const fs = new HttpFileSystem(`http://127.0.0.1:${server.address().port}/`);
+  assert.equal(new TextDecoder().decode(await fs.readAll("mesh.fcook")), "complete");
+  assert.equal(attempts.get("/mesh.fcook"), 3);
+  await assert.rejects(fs.readAll("absent"), /404/);
+  assert.equal(attempts.get("/absent"), 1);
+  const controller = new AbortController();
+  const pending = fs.readAll("cancelled", controller.signal);
+  await once(server, "request");
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(attempts.get("/cancelled"), 1);
+});
+
 test("the production editor ships matching compressed runtime and UI assets", async () => {
   const entries = new Map();
   for (const dir of ["dist/editor", "dist/editor/ui-assets"]) {

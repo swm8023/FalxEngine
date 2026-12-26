@@ -65,6 +65,8 @@ pub struct ProjectServer {
     read_only: bool,
     state: RwLock<ProjectState>,
     inflight_cook: Mutex<HashMap<(CookPlatform, AssetUid), SingleflightEntry>>,
+    shader_build: Mutex<()>,
+    shader_files: RwLock<HashMap<String, PathBuf>>,
     thumbnail_generation: Mutex<()>,
     import_lock: Mutex<()>,
     export_lock: Mutex<()>,
@@ -123,6 +125,8 @@ impl ProjectServer {
             read_only,
             state: RwLock::new(state),
             inflight_cook: Mutex::new(HashMap::new()),
+            shader_build: Mutex::new(()),
+            shader_files: RwLock::new(HashMap::new()),
             thumbnail_generation: Mutex::new(()),
             import_lock: Mutex::new(()),
             export_lock: Mutex::new(()),
@@ -188,6 +192,17 @@ impl ProjectServer {
                 &self.project_root.join(".falx/deploy"),
                 &req,
             );
+        }
+        // Only serve artifacts published by this project's manifest. Never join a
+        // caller-provided path to either the shared or project cache directory.
+        if req.path.starts_with("/.falx/cache/shaders/") {
+            if let Some(path) = self.shader_files.read().unwrap().get(&req.path)
+                && path.symlink_metadata().is_ok_and(|m| m.is_file())
+                && path.canonicalize().is_ok_and(|p| p == *path)
+            {
+                return RouteResult::StaticFile(path.clone());
+            }
+            return RouteResult::Handled(HttpResponse::text(404, "unknown shader object"));
         }
         // 1. Unified VFS Cooked Cache Route: GET/HEAD /.falx/cache/<platform>/<uid>.fcook
         if let Some(rest) = req.path.strip_prefix("/.falx/cache/") {
@@ -722,6 +737,7 @@ impl ProjectServer {
             ("POST", "/api/assets/move") => self.api_move_asset(&req.body),
             ("POST", "/api/assets/delete") => self.api_delete_asset(&req.body),
             ("POST", "/api/gameplay/build") => self.api_gameplay_build(req.query.as_deref()),
+            ("GET", "/api/shaders/manifest") => self.api_shader_manifest(req.query.as_deref()),
             ("POST", "/api/shaders/compile") => self.api_compile_shaders(req.query.as_deref()),
             ("POST", "/api/shaders/compile-one") => {
                 self.api_compile_single_shader(req.query.as_deref())
@@ -1710,8 +1726,9 @@ impl ProjectServer {
             Err((status, msg)) => return HttpResponse::text(status, msg),
         };
         let started = std::time::Instant::now();
-        match falx_shader_build::compile_single_shader_v2(
+        match crate::shader_cook::single(
             &self.workspace_root,
+            &self.store,
             &sources,
             &req,
             target.shader_target(),
@@ -1774,7 +1791,7 @@ impl ProjectServer {
                 continue;
             }
             let lower = rel.to_ascii_lowercase();
-            if lower.ends_with(".wesl") || lower.ends_with(".shader.toml") {
+            if lower.ends_with(".wesl") || lower.ends_with(".shader.toml") || lower.ends_with(".material.toml") {
                 if let Ok(h) = self.store.file_hash_prefix(&rel) {
                     digest_input.extend_from_slice(rel.as_bytes());
                     digest_input.push(b'=');
@@ -1796,6 +1813,19 @@ impl ProjectServer {
                     "package_path": rec.package_path.as_str(),
                     "hash": hash,
                 }));
+            }
+        }
+        // The shared include tree can change without touching project sources.
+        // Keep engine paths out of the project file list sent to the inspector.
+        if let Ok(engine) = DiskWorkspaceStore::new(self.workspace_root.join("engine/assets/shaders"))
+            && let Ok(files) = engine.list_files()
+        {
+            for rel in files {
+                if (rel.ends_with(".wesl") || rel.ends_with(".shader.toml"))
+                    && let Ok(hash) = engine.file_hash_prefix(&rel)
+                {
+                    digest_input.extend_from_slice(format!("engine/{rel}={hash}\n").as_bytes());
+                }
             }
         }
         let fingerprint = hex_encode(&sha256(&digest_input)[..16]);
@@ -1823,8 +1853,9 @@ impl ProjectServer {
             Ok(v) => v,
             Err((status, msg)) => return HttpResponse::text(status, msg),
         };
-        match falx_shader_build::compile_single_shader_v2(
+        match crate::shader_cook::single(
             &self.workspace_root,
+            &self.store,
             &sources,
             &req,
             target.shader_target(),
@@ -2052,6 +2083,88 @@ impl ProjectServer {
                 HttpResponse::json(200, serde_json::to_vec(&payload).unwrap_or_default())
             }
             Err(e) => HttpResponse::text(500, format!("rescan after sRGB fix failed: {e}")),
+        }
+    }
+
+    fn api_shader_manifest(&self, query: Option<&str>) -> HttpResponse {
+        // Concurrent page opens share the just-cooked objects. Do not hold the
+        // project lock across scans, compilation, compression or downloads.
+        let _guard = self.shader_build.lock().unwrap();
+        let started = std::time::Instant::now();
+        let params = parse_query(query);
+        let single = if let Some(uid) = params.get("uid") {
+            let Ok(uid) = AssetUid::parse(uid) else {
+                return HttpResponse::text(400, "invalid shader uid");
+            };
+            match self.resolve_shader_compile_request(uid, export::Target::Web) {
+                Ok((_, sources, req)) => Some((sources, vec![req])),
+                Err((status, message)) => return HttpResponse::text(status, message),
+            }
+        } else {
+            None
+        };
+        let result = (|| -> Result<Vec<u8>> {
+            let (sources, requests) = match single {
+                Some(inputs) => inputs,
+                None => {
+                    let registry = self.state.read().unwrap().registry.clone();
+                    project_assets::collect_project_shader_requests_v2(
+                        &self.store, &registry, export::Target::Web, None,
+                    )?
+                }
+            };
+            let cooked = crate::shader_cook::cook(
+                &self.workspace_root, &self.store, &sources, &requests,
+                falx_shader_build::ShaderTarget::Web,
+            )?;
+            let compiled = cooked.iter().filter(|shader| !shader.hit).count();
+            let engine = self.workspace_root.canonicalize()?;
+            let mut files = HashMap::new();
+            let mut objects = Vec::new();
+            let mut shaders = Vec::new();
+            for shader in cooked {
+                let entry = &shader.library.shaders[0];
+                let root = if shader.shared { &engine } else { &self.project_root };
+                let path = root.join(&shader.relative);
+                let canonical = path.canonicalize()?;
+                if canonical != path || !canonical.starts_with(root) {
+                    return Err("invalid shader cache path".into());
+                }
+                let url = format!("/.falx/cache/shaders/web/{}.fshader", shader.hash);
+                let modified = path.metadata()?.modified()?;
+                if ["br", "gz"].iter().any(|ext| {
+                    !path.with_added_extension(ext).symlink_metadata().is_ok_and(|m| {
+                        m.is_file() && m.len() > 0 && m.modified().is_ok_and(|time| time >= modified)
+                    })
+                }) {
+                    objects.push(path.clone());
+                }
+                shaders.push(serde_json::json!({
+                    "uid": entry.uid.to_canonical(), "name": entry.name,
+                    "hash": shader.hash, "url": url, "variants": entry.variants.len(),
+                }));
+                files.insert(url, path);
+            }
+            crate::web_build::precompress_shaders(&self.workspace_root, &objects)?;
+            self.shader_files.write().unwrap().extend(files);
+            Ok(serde_json::to_vec(&serde_json::json!({
+                "shaders": shaders, "compiled": compiled, "elapsed_ms": started.elapsed().as_millis(),
+            }))?)
+        })();
+        match result {
+            Ok(bytes) => HttpResponse::json(200, bytes),
+            Err(e) => {
+                if let Some(diag) = e.downcast_ref::<falx_shader_build::frontend::ShaderCompileDiagnostic>() {
+                    let body = serde_json::json!({
+                        "uid": params.get("uid"), "path": diag.file, "fallback": "default_material",
+                        "diagnostic": { "file": diag.file, "line": diag.line,
+                                        "column": diag.column, "message": diag.message },
+                    });
+                    HttpResponse::json(422, body.to_string().into_bytes())
+                } else {
+                    HttpResponse::text(500, format!("shader build failed: {e}"))
+                }
+            }
         }
     }
 
@@ -2440,6 +2553,45 @@ mod tests {
             String::from_utf8(out[..sep].to_vec()).unwrap(),
             out[sep + 4..].to_vec(),
         )
+    }
+
+    #[test]
+    fn web_shader_manifest_reuses_cooked_files_across_restarts() {
+        let dir = create_temp_project("shader-manifest");
+        let request = |path: &str| HttpRequest {
+            method: "GET".into(), target: path.into(), path: path.into(),
+            query: None, headers: HashMap::new(), body: vec![],
+        };
+        let manifest = |srv: &ProjectServer| {
+            let RouteResult::Handled(response) = srv.route(request("/api/shaders/manifest")) else {
+                panic!("missing shader manifest");
+            };
+            assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+            serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()
+        };
+        let open = || ProjectServer::open(crate::workspace_root(), dir.clone(), true).unwrap();
+        let first = manifest(&open());
+        let srv = open();
+        let next = manifest(&srv);
+        assert_eq!(next["compiled"], 0);
+        assert_eq!(first["shaders"], next["shaders"]);
+        let shaders = next["shaders"].as_array().unwrap();
+        assert!(shaders.len() >= falx_shader_build::BUILTIN_SYSTEM_SHADERS.len() + 2);
+        for shader in shaders {
+            let url = shader["url"].as_str().unwrap();
+            assert!(url.ends_with(".fshader"));
+            let RouteResult::StaticFile(path) = srv.route(request(url)) else { panic!("{url}") };
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(hex_encode(&sha256(&bytes)), shader["hash"]);
+            assert!(path.with_added_extension("br").is_file());
+            assert!(path.with_added_extension("gz").is_file());
+            let lib = falx_runtime::fileloader::shader_v2::ShaderLibraryV2::decode(&bytes).unwrap();
+            assert_eq!(lib.shaders.len(), 1);
+            assert_eq!(shader["uid"], lib.shaders[0].uid.to_canonical());
+        }
+        assert!(matches!(srv.route(request("/.falx/cache/shaders/web/../../project.toml")),
+                         RouteResult::Handled(r) if r.status >= 400));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2863,6 +3015,13 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
         assert_eq!(patch.shaders.len(), 1);
         assert_eq!(patch.shaders[0].uid, shader_uid);
         assert!(patch.ui_schemas.as_ref().is_some_and(|u| u.len() == 1));
+        let query = format!("uid={}", shader_uid.to_canonical());
+        let one_web = srv.api_shader_manifest(Some(&query));
+        assert_eq!(one_web.status, 200);
+        let one_web: serde_json::Value = serde_json::from_slice(&one_web.body).unwrap();
+        assert_eq!(one_web["compiled"], 0);
+        assert_eq!(one_web["shaders"].as_array().unwrap().len(), 1);
+        assert_eq!(one_web["shaders"][0]["hash"], hex_encode(&sha256(&one_res.body)));
 
         // 2. Shader inspect endpoint returns reflection + UI schema + audit.
         let insp_res = srv.api_inspect_shader(&shader_uid.to_canonical(), Some("target=web"));
@@ -2880,6 +3039,10 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
         fs::write(proj_dir.join("assets/shaders/test_custom.wesl"), broken_wesl).unwrap();
         let w2: serde_json::Value = serde_json::from_slice(&srv.api_watch_shaders().body).unwrap();
         assert_ne!(fp1, w2["fingerprint"].as_str().unwrap());
+        let failed = srv.api_shader_manifest(Some(&query));
+        assert_eq!(failed.status, 422);
+        let failed: serde_json::Value = serde_json::from_slice(&failed.body).unwrap();
+        assert!(failed["diagnostic"]["line"].is_number());
 
         let err_res = srv.api_compile_single_shader(Some(&format!(
             "uid={}&target=web",

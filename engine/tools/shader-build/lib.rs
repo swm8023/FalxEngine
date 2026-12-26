@@ -36,6 +36,16 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const ENGINE_SHADER_DIR: &str = "engine/assets/shaders";
 
+pub fn compiler_id(target: ShaderTarget) -> String {
+    let mut id = env!("FALX_SHADER_BUILD_ID").to_owned();
+    if target == ShaderTarget::Dx12 {
+        let dxc = compiler();
+        let info = fs::metadata(&dxc).ok().map(|m| (m.len(), m.modified().ok()));
+        id.push_str(&format!("-{dxc:?}-{info:?}"));
+    }
+    id
+}
+
 /// Canonical list of all built-in non-Surface engine system/compute/post/skybox/ui manifests.
 pub const BUILTIN_SYSTEM_SHADERS: &[&str] = &[
     "engine/system/deferred-lighting.shader.toml",

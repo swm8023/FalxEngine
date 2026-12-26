@@ -5,7 +5,7 @@
 //! fallback eligibility, custom WPO/AlphaClip/PDO passes, and Blake3 IR deduplication ratio.
 
 use crate::{Result, export::Target, project_assets};
-use falx_shader_build::v2::{ShaderAuditEntry, compile_single_shader_v2, summarize_shader_audit};
+use falx_shader_build::v2::{ShaderAuditEntry, summarize_shader_audit};
 use serde::Serialize;
 use std::path::Path;
 
@@ -97,9 +97,10 @@ pub fn audit_project_shaders(
     let mut total_raw_stages = 0usize;
     let mut unique_hashes = std::collections::BTreeSet::new();
 
-    for req in &requests {
-        let compiled = compile_single_shader_v2(root, &sources, req, target.shader_target())
-            .map_err(|e| format!("shader audit compile error: {e}"))?;
+    let cooked = crate::shader_cook::cook(root, loaded.store.as_ref(), &sources, &requests, target.shader_target())
+        .map_err(|e| format!("shader audit compile error: {e}"))?;
+    for shader in cooked {
+        let compiled = shader.into_single();
         for blob in &compiled.blobs {
             unique_hashes.insert(blob.hash);
         }

@@ -172,6 +172,7 @@ fn browser_host(root: &Path, output: &Path) -> Result<()> {
         "engine.js",
         "gameplay.js",
         "file-system.js",
+        "download.js",
         "cloud-cache.js",
         "zstd-worker.js",
         "zstd-pool.js",
@@ -260,6 +261,25 @@ pub(crate) fn precompress(root: &Path, output: &Path) -> Result<()> {
         .status()?;
     if !status.success() {
         return Err(format!("Web precompression failed ({status})").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn precompress_shaders(root: &Path, objects: &[PathBuf]) -> Result<()> {
+    use std::process::Stdio;
+    if objects.is_empty() {
+        return Ok(());
+    }
+    let mut child = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
+        .current_dir(root)
+        .args(["engine/tools/precompress-web.mjs", "--shader-objects"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let sent = serde_json::to_writer(child.stdin.take().unwrap(), objects);
+    let status = child.wait()?;
+    sent?;
+    if !status.success() {
+        return Err(format!("Shader precompression failed ({status})").into());
     }
     Ok(())
 }

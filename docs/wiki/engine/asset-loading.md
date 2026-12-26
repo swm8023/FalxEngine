@@ -53,7 +53,7 @@ falx-cli build-cloud --platform android --project examples/gameplay-ui-demo
 [EditorStream](../../../engine/editor/web/asset_stream.rs) 在 Windows 和 WebAssembly 中复用 [AsyncAssetStreamer](../../../engine/runtime/fileloader/streamer.rs)。Rust 负责按 UID 分类、去重、调度、发现下游依赖和统计进度。预览可提升队列优先级或复用在途读取。重新导入只撤销受影响 UID 的请求，重扫时重置队列。旧请求的编号不再匹配时，返回的数据直接丢弃。
 
 - Windows 的 [Rust 会话](../../../engine/launchers/editor-win/streaming.rs) 同时请求工程引导数据和签名 Shader 库。8 个读取线程负责缓存校验、网络和解压，场景队列最多容纳 12 个在途请求。会话线程每轮分批安装成品，约 4 ms 后让出执行机会。单次上传可以超过该预算。WebView2 收到工程标签、保存所需的文件版本、进度和用户主动查看的预览数据。场景的压缩包、解压结果和原生 Shader 包均留在 Rust。
-- 纯 Web 编辑器将 Rust 队列编译到 Wasm。[浏览器宿主](../../../engine/launchers/web/host/engine.js) 根据读取编号执行 HTTP 和取消操作，复用 Web 播放器的 [文件适配器](../../../engine/launchers/web/host/file-system.js) 与 Rust Wasm 解压 Worker。React 接收进度，提交编辑操作。
+- 纯 Web 编辑器将 Rust 队列编译到 Wasm。[浏览器宿主](../../../engine/launchers/web/host/engine.js) 根据读取编号执行 HTTP 和取消操作，复用 Web 播放器的 [文件适配器](../../../engine/launchers/web/host/file-system.js) 与 Rust Wasm 解压 Worker。React 接收进度，提交编辑操作。[下载器](../../../engine/launchers/web/host/download.js) 在连接中断、读取响应体失败、HTTP 408、429 或可重试的服务端错误时，分别等待 0.5、1、2 秒后重试，最多额外请求三次。取消读取和 404 不重试。[工程 Shader](shader-and-material.md#独立-shader-cook-与发布合并) 下载重试用尽时可在视口单独重试。
 - Windows 和 Android 本地包从挂载的 `.fpak` 读取。两个启动器共用 [stream_package](../../../engine/runtime/fileloader/native_stream.rs)，默认并行读取和解码 6 个依赖，通过有界通道向 Game 线程移交成品所有权。此路径无需 WebView 或工程服务器。
 
 ### 渲染和加载如何并行
