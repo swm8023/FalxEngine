@@ -299,6 +299,40 @@ id = 1
   assert.equal(exports.editor_prepare_texture_meta_write(texUid), 0);
   const defaultWrite = JSON.parse(textOut());
   assert.doesNotMatch(defaultWrite.content, /\[texture\.platforms/);
+
+  // A scene referenced by a script remains selectable, but its mesh belongs to that scene.
+  const next = "44444444-4444-4444-8444-444444444444";
+  const mesh = "55555555-5555-4555-8555-555555555555";
+  const script = "66666666-6666-4666-8666-666666666666";
+  for (const [uid, kind, path, ext] of [
+    [next, "Scene", "assets/scenes/next", ".scene.toml"],
+    [mesh, "Mesh", "assets/models/next", ".glb"],
+    [script, "Behavior", "gameplay/gate", ".rs"],
+  ]) {
+    bootstrap.registry.records[uid] = {
+      ...bootstrap.registry.records[sceneUid], uid, kind, package_path: "/" + path, source_file: path + ext,
+    };
+    bootstrap.registry.path_to_uid["/" + path] = uid;
+  }
+  const scenePath = "assets/scenes/main.scene.toml";
+  bootstrap.registry.records[script].meta_file = "gameplay/gate.rs.meta";
+  bootstrap.files["gameplay/gate.rs.meta"] = `uid = "${script}"\nimporter_version = 2\nkind = "behavior"\n`;
+  bootstrap.files["gameplay/gate.rs"] = "// @property target asset\n";
+  bootstrap.files["assets/scenes/next.scene.toml"] = bootstrap.files[scenePath]
+    .replace(sceneUid, next).replace(cubeUid, mesh).replace("Main", "Next");
+  bootstrap.files[scenePath] += `"falx.behaviors" = { bindings = [{ key = 1, behavior = "${script}", overrides = { target = { asset = "${next}" } } }] }\n`;
+  const error = () => new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, exports.engine_error_ptr(), exports.engine_error_len()));
+  input(JSON.stringify(bootstrap));
+  assert.equal(exports.editor_open_bootstrap(), 0, error());
+  assert.deepEqual(JSON.parse(textOut()), [texUid], "opening a link must not request its destination mesh");
+  assert.equal(exports.editor_switch_scene(next), 0, error());
+  exports.editor_pending_scene_deps();
+  assert.ok(JSON.parse(textOut()).includes(mesh), "opening the destination must now request its mesh");
+
+  bootstrap.files[scenePath] += `"falx.sub_level" = { scene = "${next}", max_range = 200.0 }\n`;
+  input(JSON.stringify(bootstrap));
+  assert.equal(exports.editor_open_bootstrap(), 0, error());
+  assert.ok(JSON.parse(textOut()).includes(mesh), "an explicit SubLevel must still load its mesh");
 });
 
 test("zstd-decoder Wasm decodes FLXZ0001 and raw RFC 8878 frames and passes uncompressed payloads through", async () => {

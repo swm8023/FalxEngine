@@ -53,6 +53,8 @@ thread_local! {
     static EDITOR: RefCell<Editor> = RefCell::new(Editor::new(DirectoryProject::new("Untitled")));
     static LOADED_ASSET_KEYS: RefCell<BTreeMap<AssetUid, String>> = const { RefCell::new(BTreeMap::new()) };
     static PENDING_REMOTE_DEPS: RefCell<Vec<AssetUid>> = const { RefCell::new(Vec::new()) };
+    // Only maps visited in this Play session have resolved behavior and UI dependencies.
+    static PLAY_ROOTS: RefCell<BTreeMap<AssetUid, Vec<AssetUid>>> = const { RefCell::new(BTreeMap::new()) };
     // Bounded working buffer for active Texture Editor mip/channel inspection (all platforms,
     // including Web after scene CPU texture pixels have been released post-WebGPU upload).
     static TEXTURE_VARIANTS: RefCell<VecDeque<(AssetUid, CookPlatform, Arc<TextureAsset>)>> =
@@ -1066,10 +1068,45 @@ struct PlayStartPayload {
     hot_files: BTreeMap<String, String>,
 }
 
-/// Starts Play-In-Editor (PIE) in isolated `WORLD_PLAY`: hot-cooks the live active scene
-/// (including unsaved edits), all project scenes, Rust behaviors, `.ui.toml` layouts, and fonts,
-/// switches the active render world to `WORLD_PLAY` without mutating `WORLD_MAIN`, camera, or
-/// undo history, and outputs any pending remote cooked UIDs to stream.
+/// Install the destination documents so the runtime can complete load_scene.
+pub(crate) fn prepare_play_destination(uid: AssetUid) -> Result<()> {
+    let (_, cooked, roots) = EDITOR
+        .with(|e| asset_ops::cook_play_map(&mut e.borrow_mut().project, uid, EDITOR_PLATFORM))?;
+    runtime::with(|s| {
+        for (id, asset) in cooked {
+            s.app.assets.upsert_cooked_owned(id, asset);
+        }
+    });
+    PLAY_ROOTS.with(|maps| maps.borrow_mut().insert(uid, roots));
+    Ok(())
+}
+
+/// A map can still have its scene document after the runtime reclaimed some of its data.
+pub(crate) fn stream_play_assets(uid: AssetUid) -> Result<Vec<AssetUid>> {
+    if !PLAY_ROOTS.with(|maps| maps.borrow().contains_key(&uid)) {
+        prepare_play_destination(uid)?;
+    }
+    let roots = PLAY_ROOTS.with(|maps| maps.borrow()[&uid].clone());
+    let store = runtime::with(|s| s.app.assets.clone());
+    let (delta, pending) = EDITOR.with(|e| {
+        LOADED_ASSET_KEYS.with(|keys| {
+            asset_ops::cook_play_assets(
+                &mut e.borrow_mut().project,
+                roots,
+                &store,
+                EDITOR_PLATFORM,
+                &mut keys.borrow_mut(),
+            )
+        })
+    })?;
+    for (id, asset) in delta {
+        runtime::hot_swap_asset_owned(id, asset);
+    }
+    Ok(pending)
+}
+
+/// Start the edited map in the isolated Play world. Other maps stay addressable
+/// by name and UID without streaming their dependencies until load_scene.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_play_start() -> i32 {
     let raw = runtime::take_input();
@@ -1084,8 +1121,8 @@ pub fn editor_play_start() -> i32 {
         }
     };
     let res = (|| -> Result<Vec<u8>> {
-        let (active_scene_uid, active_scene, cooked_map, pending_remote, play_config) = EDITOR
-            .with(|e| -> Result<_> {
+        let (active_scene_uid, active_scene, cooked_map, play_config) =
+            EDITOR.with(|e| -> Result<_> {
                 let mut ed = e.borrow_mut();
                 if !payload.hot_files.is_empty() {
                     LOADED_ASSET_KEYS.with(|keys| {
@@ -1113,14 +1150,10 @@ pub fn editor_play_start() -> i32 {
                     });
                 }
 
-                let (scene, cooked, pending) = LOADED_ASSET_KEYS.with(|keys| {
-                    asset_ops::cook_play_closure_streaming(
-                        &mut ed.project,
-                        EDITOR_PLATFORM,
-                        &mut keys.borrow_mut(),
-                    )
-                })?;
-
+                let target = ed.project.active_scene;
+                let (scene, cooked, roots) =
+                    asset_ops::cook_play_map(&mut ed.project, target, EDITOR_PLATFORM)?;
+                PLAY_ROOTS.with(|maps| *maps.borrow_mut() = BTreeMap::from([(target, roots)]));
                 let mut scenes = BTreeMap::new();
                 let mut ui_layouts = BTreeMap::new();
                 for rec in ed.project.registry.records.values() {
@@ -1131,9 +1164,7 @@ pub fn editor_play_start() -> i32 {
                         ResourceKind::Scene => {
                             scenes.insert(rec.package_path.as_str().to_owned(), rec.uid);
                         }
-                        ResourceKind::UiLayout
-                            if cooked.contains_key(&rec.uid) || pending.contains(&rec.uid) =>
-                        {
+                        ResourceKind::UiLayout => {
                             ui_layouts.insert(rec.package_path.as_str().to_owned(), rec.uid);
                         }
                         _ => {}
@@ -1146,16 +1177,23 @@ pub fn editor_play_start() -> i32 {
                     ui_layouts,
                     ..Default::default()
                 };
-                Ok((ed.project.active_scene, scene, cooked, pending, play_config))
+                Ok((ed.project.active_scene, scene, cooked, play_config))
             })?;
 
-        enqueue_pending_remote(&pending_remote);
+        let pending = stream_play_assets(active_scene_uid)?;
         let batch: Vec<(AssetUid, Arc<CookedAsset>)> = cooked_map
             .into_iter()
             .map(|(u, a)| (u, Arc::new(a)))
             .collect();
 
         runtime::with(|s| -> Result<()> {
+            // A previous Play session may have left a stale scene document in
+            // the store. Keep shared meshes and textures, but rebind maps on demand.
+            for &uid in play_config.scenes.values() {
+                if uid != active_scene_uid {
+                    s.app.assets.evict_uid(ResourceKind::Scene, uid);
+                }
+            }
             s.app.assets.load_cooked_batch(&batch);
             s.app.start_play_session(
                 play_config,
@@ -1169,6 +1207,7 @@ pub fn editor_play_start() -> i32 {
             Ok(())
         })?;
 
+        enqueue_pending_remote(&pending);
         Ok(take_pending_remote_json())
     })();
 
@@ -1190,6 +1229,7 @@ pub fn editor_play_pause(paused: bool) -> i32 {
 /// Destroys isolated `WORLD_PLAY` and restores `WORLD_MAIN`, edit camera, and undo stack losslessly.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn editor_play_stop() -> i32 {
+    PLAY_ROOTS.with(|maps| maps.borrow_mut().clear());
     runtime::with(|s| {
         s.app.stop_play_session(Some(WORLD_MAIN));
     });
@@ -1692,7 +1732,8 @@ pub fn editor_activate_preview(
                     let mut layout =
                         falx_build::project::UiLayoutToml::parse(path, bytes)?.editor_layout()?;
                     layout.default_font = layout.default_font.or(p.manifest.default_font);
-                    let roots = layout.dependencies();
+                    let mut roots = layout.dependencies();
+                    asset_ops::exclude_scene_links(p, &mut roots);
                     for dep in &roots {
                         ensure(
                             p.registry.get(*dep).is_some(),

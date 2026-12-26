@@ -112,6 +112,17 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
   const root = await mkdtemp("build/verification/gameplay-ui-pie-");
   const projectDir = resolve(root, "gameplay-ui-demo");
   await copyFreshProject("examples/gameplay-ui-demo", projectDir);
+  // An external texture used only by Arena makes premature map downloads observable.
+  const art = "923034cc-b7ae-5d89-856b-d0e809f878ee";
+  for (const suffix of ["", ".meta"]) {
+    await cp("examples/small-scene/assets/textures/stone_albedo.png" + suffix,
+      resolve(projectDir, "assets/textures/arena.png" + suffix));
+  }
+  const arenaScript = resolve(projectDir, "gameplay/arena_mode.rs");
+  const arenaScene = resolve(projectDir, "assets/scenes/arena.scene.toml");
+  await writeFile(arenaScript, "// @property art asset\n" + await readFile(arenaScript, "utf8"));
+  await writeFile(arenaScene, (await readFile(arenaScene, "utf8"))
+    .replace("overrides = {", `overrides = { art = { asset = "${art}" },`));
   const titleBehaviorPath = resolve(projectDir, "gameplay/title_mode.rs");
   const titleBehaviorOrig = await readFile(titleBehaviorPath, "utf8");
   await writeFile(
@@ -128,6 +139,10 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
     const page = await browser.newPage({ viewport: { width: 1680, height: 1050 } });
     const pageErrors = [];
     page.on("pageerror", err => pageErrors.push(err.message));
+    let arenaReads = 0;
+    page.on("request", req => {
+      if (req.url().includes(art + ".fcook")) arenaReads++;
+    });
 
     await page.goto(server.base);
     await page.locator("#loading").waitFor({ state: "hidden", timeout: 60000 });
@@ -260,9 +275,13 @@ test("Editor PIE: Play/Pause/Stop/Esc, all mainstream ECS-UI widgets, multi-map 
     assert.equal(await vp.getAttribute("data-play-status"), "playing", "Escape captured by open Modal must not exit PIE");
 
     // 5. Multi-map transition: Enter Arena (btn_enter_arena at x=131, y=403) & verify GameInstance persistence!
+    assert.equal(arenaReads, 0, "entering Play must not load Arena assets");
+    const arenaResponse = page.waitForResponse(res => res.url().includes(art + ".fcook"));
     await clickVp(131, 403);
     await waitForConsoleText(page, "TITLE_STOPPED");
     await waitForConsoleText(page, "ARENA_STARTED:ExploreZ:hard");
+    assert.ok((await arenaResponse).ok());
+    assert.equal(arenaReads, 1, "entering Arena must request its own texture once");
 
     // Arena HUD button Pulse +1 (x=395, y=45)
     await clickVp(395, 45);

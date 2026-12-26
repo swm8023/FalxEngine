@@ -107,7 +107,7 @@ impl GameplayHost for Behavior {
 1. 编辑器读取磁盘上的行为声明和 UI，调用 `POST /api/gameplay/build`。编译失败时保留编辑状态，修正后可再次 Play。成功时安装项目工厂，从当前未保存场景创建 `WORLD_PLAY`。
 2. 每帧更新输入，预布局 UI，处理命中测试、焦点和控件事件。就绪的行为按顺序执行 `on_start`，再接收 `on_ui_event` 和 `on_update`。回调返回的错误会进入 `PlayStatus::Faulted`。
 3. [帧循环](../../../engine/runtime/application/application.rs)运行 `World::update`，再布局并提取绘制数据。`ctx.world.ecs` 指向当前 World，`ctx.world.systems` 可注册参与帧更新的系统。
-4. `ctx.load_scene(...)` 延迟切图，旧实例收到 `on_stop`，新地图有独立的 World 和行为实例。`ctx.instance` 对应的 `GameInstance` 在同次 Play 内保留。不能跨图复用实体句柄。
+4. `ctx.load_scene(...)` 延迟切图，旧实例收到 `on_stop`，新地图有独立的 World 和行为实例。`ctx.instance` 对应的 `GameInstance` 在同次 Play 内保留。不能跨图复用实体句柄。 [编辑器流送队列](../../../engine/editor/web/asset_stream.rs)在目标地图激活后检查资源是否仍驻留。返回已访问的地图时，仍驻留的资源可复用，被回收的资源会重新请求。
 5. 点击停止或按 `Shift+Esc` 销毁运行世界，恢复编辑场景、相机和撤销栈。会话中代码版本固定，下次 Play 才采用新编译的项目。
 
 ## 触控与大学书房漫游

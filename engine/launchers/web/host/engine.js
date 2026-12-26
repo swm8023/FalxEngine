@@ -129,6 +129,11 @@ function editorTransport(core, input) {
     stream.report?.(progress);
   }
   const stream = {
+    pumpPlayScene() {
+      if (disposed) return;
+      const batch = core.pump_play_scene();
+      if (batch) dispatch(batch);
+    },
     sync(reset, changed) {
       if (!disposed) dispatch(core.sync(reset, changed));
     },
@@ -203,6 +208,7 @@ export async function createEngine(canvas, bindingsUrl, report = console.log) {
       const logicalW = Math.max(1, canvas.clientWidth || width);
       exports.engine_set_dpi_scale?.(width / logicalW);
       call("engine_tick", width, height);
+      assetStream?.pumpPlayScene();
       const warmed = String(exports.engine_pso_warm());
       if (canvas.dataset.psoWarm !== warmed) canvas.dataset.psoWarm = warmed;
       if (!exports.editor_open_bootstrap && typeof exports.engine_assets_settled === "function") {

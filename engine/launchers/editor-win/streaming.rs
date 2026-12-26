@@ -212,6 +212,7 @@ impl Streaming {
     }
 
     pub fn pump(&mut self) {
+        self.assets.pump_play_scene();
         let deadline = Instant::now() + Duration::from_millis(4);
         while let Some(index) = self.pending.iter().position(Task::is_finished) {
             let job = block_on(self.pending.remove(index));
