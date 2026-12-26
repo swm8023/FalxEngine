@@ -169,9 +169,24 @@ flowchart LR
     AssetIO -- "sync_channel(32) -> Game 线程 upsert_cooked_owned" --> Runtime
 ```
 
-### 模式 1：纯 Web 单工程编辑器（`falx-cli editor` / `falx-cli serve`）
+### 模式 1　纯 Web 单工程编辑器（`falx-cli editor` / `falx-cli serve`）
 
 Web 编辑器由 [WasmEngineBridge](../../../engine/editor/ui/src/core/wasmBridge.ts) 与 [ProjectClient](../../../engine/editor/ui/src/core/projectStorage.ts) 驱动。`editor` 先构建静态工作台，`serve` 直接复用已有构建。二者均通过内置 [StaticServer](../../../engine/runtime/platform/http_server.rs) 在同一端口提供前端和工程 API。
+
+#### 哪些内容进入 bootstrap
+
+工程服务打开工程时读取 `project.toml`、渲染设置，扫描资产并建立注册表。[ProjectServer](../../../engine/tools/cli/project_server.rs) 的 `api_bootstrap` 返回工程信息、全工程注册表 `registry`、文本文件 `files` 和各文件的 `file_hashes`。注册表描述 UID、类型和路径等信息，编辑器用它解析引用和显示资源浏览器。文本清单由 `collect_authoring_text_files` 和 `is_lightweight_authoring_file` 按路径筛选，与当前摄像机和启动场景无关。
+
+| 文件 | 收集规则 |
+| --- | --- |
+| 工程、场景、材质、布局、Shader 等文本 | 收集所有可读的 UTF-8 `.toml`、`.meta`、`.wesl`，包括其他地图的配置 |
+| 玩法脚本 | 收集 `gameplay/` 及其子目录下的 `.rs` |
+| 视图、贴图与相机设置 | 额外收集 `settings/views.json`、`settings/textures.json`、`cameras.json` |
+| 隐藏目录、派生缓存、原图和模型 | [工程文件枚举](../../../engine/tools/resource-build/store.rs)跳过常规隐藏项，文本筛选排除 `.falx/`。图片、GLB、字体等二进制源文件不在清单内 |
+
+只读模式也会返回这些创作文本，包括玩法源码。对外发布游戏使用独立播放器或云包。Web 完整包从 `boot.json` 启动，云包从签名清单定位资产，两者都不请求编辑器的 `/api/project/bootstrap`。
+
+#### 从打开链接到画面完整
 
 ```mermaid
 sequenceDiagram
@@ -180,37 +195,47 @@ sequenceDiagram
     participant Srv as ProjectServer (Keep-Alive)
     participant Wasm as falx-editor Wasm + WebGPU
 
-    par 并行冷启动引导
-        UI->>Wasm: createEngine (加载 editor-runtime_bg.wasm 与 WebGPU 设备)
-        UI->>Srv: GET /shaders.fshader (no-store)
-        UI->>Srv: GET /api/project/bootstrap (仅文本 TOML + Registry)
-        UI->>Pool: prewarm() 预热加载 zstd-decoder_bg.wasm
+    UI->>Srv: 请求首页、工作台 JS 和 CSS
+    par 引擎
+        UI->>Pool: 预热 Zstd 解码器
+        UI->>Srv: GET /editor-runtime_bg.wasm
+        UI->>Wasm: 实例化引擎并初始化 WebGPU
+    and 内置 Shader
+        UI->>Srv: GET /shaders.fshader
+    and 工程引导
+        UI->>Srv: GET /api/project/bootstrap
+        Srv-->>UI: 注册表、创作文本与版本信息
     end
 
-    UI->>Wasm: editor_load_shaders + editor_open_bootstrap
-    Wasm-->>UI: 激活主场景并发出首批读取任务
-
-    loop 最大并发 24，按 Scene > Material > Ibl/Mesh > Texture 优先级
-        UI->>Srv: GET /.falx/cache/web/{uid}.fcook (Keep-Alive, no-store)
-        Srv-->>UI: FLXZ0001 zstd 字节流 (缓存命中走 StaticFile 流式直出)
-        UI->>Pool: postMessage(ArrayBuffer 零拷贝移交)
-        Pool-->>UI: 解压后 FLX* 字节流 (Transferable 移回)
-        alt FLXTEX01 纹理
-            UI->>Wasm: editor_apply_cooked_asset -> TextureAssetRef 零拷贝直传 WebGPU
-            Wasm-->>UI: 仅在 AssetStore 递增版本号并释放 CPU 像素
-        else Mesh / IBL / Animation 等
-            UI->>Wasm: editor_apply_cooked_asset -> hot_swap_asset_owned + 增量依赖发现
-            Wasm-->>UI: 按优先级发出下一批读取任务
+    UI->>Wasm: 装入内置 Shader，再调用 editor_open_bootstrap
+    Wasm-->>UI: 激活启动场景并返回首批外部依赖 UID
+    par 场景资产
+        loop 按优先级取任务，直至队列清空
+            UI->>Srv: GET /.falx/cache/web/{uid}.fcook
+            Srv-->>UI: 读取缓存或按需 Cook
+            UI->>Pool: 解压 Zstd 数据
+            Pool-->>UI: 返回解压后的资产
+            UI->>Wasm: 上传纹理或装入模型等资产
+            Wasm-->>UI: 补充新发现的依赖
         end
+    and 工程 Shader
+        UI->>Srv: GET /api/shaders/manifest
+        UI->>Wasm: 查询当前 Shader 摘要
+        UI->>Srv: 只下载摘要不同的 .fshader
+        UI->>Wasm: 校验后整批装入
+    and 视口渲染
+        UI->>Wasm: 逐帧绘制已就绪的资源并准备图形管线
     end
 ```
 
-1. **零原图并行引导**：启动阶段并行初始化引擎、加载 `shaders.fshader`、拉取 `/api/project/bootstrap`（仅含 `AssetRegistry` 与 `.toml`/`.meta` 纯文本，不含二进制原图或模型），并预热后台 zstd Worker 池。
-2. **首帧激活与优先级流式调度**：`editor_open_bootstrap` 在本地直接 Cook 内置资产与原生 `.material.toml`，立即激活主场景进入首帧渲染，同时输出外部资产 UID 队列。`EditorStream` 按 `Scene(0) > Material(1) > Ibl/Mesh/AnimationClip(2) > Texture(3)` 排序，通过 HTTP/1.1 Keep-Alive 以最大 `24` 并发拉取 `.fcook`。
+1. **选择启动场景。** [DirectoryProject::from_bootstrap](../../../engine/editor/project/project.rs) 优先使用注册表中有效的 `editor_startup_scene`，否则使用 `entry_scene`。[editor_open_bootstrap](../../../engine/editor/web/editor_web.rs) 在 Wasm 中处理内置资产和可本地解析的文本资源，再根据当前场景的依赖收集外部资产。场景和 UI 遍历实体引用，隐藏实体及暂未显示的界面也可能带入贴图。当前相机的可见物体不决定这份队列。
+2. **资产与 Shader 共享连接。** [EditorStream](../../../engine/editor/web/asset_stream.rs) 最多同时提交 24 个读取任务。[调度器](../../../engine/runtime/fileloader/streamer.rs) 优先处理场景、分区、行为和布局，再处理材质和字体，随后是环境光、网格与动画，最后是贴图。[工程 Shader 下载器](../../../engine/editor/ui/src/core/shaderDelivery.ts) 在首批资产提交后启动，最多同时拉取 4 个有变化的对象。浏览器按同源连接数安排实际发送时间。慢网下应分别检查排队、服务器处理和传输时间。
 3. **后台并行解压与零拷贝入库**：浏览器文件适配器通过 Transferable `ArrayBuffer` 将收到的 `FLXZ0001` 缓冲零拷贝移交给 [zstd-pool.js](../../../engine/launchers/web/host/zstd-pool.js) 中的 `4~6` 个 [zstd-worker.js](../../../engine/launchers/web/host/zstd-worker.js) 并行解压。解压完成后，`FLXTEX01` 纹理经 `try_upload_input_texture_zero_copy` 直接解析借用切片并上传 WebGPU；非纹理资产经 `hot_swap_asset_owned` 写入 `AssetStore`，并由 `cook_new_deps_streaming` 仅对新到达资产的直接依赖做 O(1) 增量发现，持续向队列补充下游资产，直至 `assetsSettled === "true"`。
 4. **贴图编辑器按需预览闭环**：由于场景 Web 贴图上传 GPU 后已释放 CPU 像素，双击某张贴图打开贴图编辑器时，[editor_texture_mip](../../../engine/editor/web/editor_web.rs) 依次查询 `AssetStore` 与有界工作缓冲 `TEXTURE_VARIANTS`（上限 `128 MiB`，始终保留最近打开的一张）。未命中时，`ProjectClient.inspectTexture` 以高优先级接入同一请求队列：若该贴图正在流式加载，则直接复用该请求并标记 `retainPreview`；否则单次拉取该 `.fcook` 并写入 `TEXTURE_VARIANTS`。随后切换 Mip 层级、RGBA 通道与缩放都在本地完成，不触发重复网络请求；保存 `.meta` 或重新扫描工程时，对应条目立即失效。
 
 [编辑器收集依赖](../../../engine/editor/asset_ops.rs)时保留脚本和 UI 中的独立关卡链接。引导数据仍包含其他关卡的文本和注册信息。打开当前地图或点击 Play 时，链接目标独有的模型、贴图等不会加入下载队列。手动打开目标地图或在 Play 中调用 `ctx.load_scene(...)` 后才加载它们。显式挂载的 `falx.sub_level` 和代理场景仍参与当前地图的依赖收集。[导出流程](../../../engine/tools/resource-build/cook.rs)仍收集所有地图。
+
+**测量时分别记录工作台出现、加载遮罩消失、主体首次可见、工程 Shader 装入和画面完整。** 统计最后一项时，检查视口的 `pendingAssets=0`、`assetsSettled=true`、`psoWarm=true`，核对资产成功数、失败数、Shader 状态和最终画面。Shader 变化检查会继续轮询，不能用全部 HTTP 请求停止作为完成条件。
 
 ### 模式 2　独立 Web 完整包（`falx-web-server` + `falx-web`）
 
@@ -254,6 +279,8 @@ sequenceDiagram
 [Web 构建](../../../engine/tools/cli/web_build.rs) 与 [Web 导出](../../../engine/tools/cli/export.rs) 在宿主文件写完后执行同一个[预压缩脚本](../../../engine/tools/precompress-web.mjs)。静态编辑器和完整或云播放器都为 Wasm、JS、CSS、`.fshader` 生成 Brotli 和 Gzip 两份副本。缓存位于 `build/web-compression/`，命中时校验原件和压缩数据的 SHA-256。每次启动 `editor` 都会执行预压缩并复用未变化的文件。
 
 [HTTP 协商](../../../engine/runtime/platform/http_server/encoding.rs) 按浏览器声明的优先级选取文件，优先级相同时优先 Brotli。各版本使用独立的 ETag，均返回 `Vary: Accept-Encoding`。允许原件时，Range 按原文件偏移读取。压缩副本缺失或比原件旧时可回退。签名云资源与 `.fpak` 仍走原有哈希校验和分段读取流程。
+
+[工程 API 压缩](../../../engine/tools/cli/project_server/compression.rs)使用同一套协商规则。工程服务启动时在内存中为引导 JSON 预生成 Brotli 4 和 gzip 5 两份响应体。`GET /api/project/bootstrap` 和 `POST /api/project/rescan` 每次仍收集当前文本并序列化响应，校验完整响应摘要，仅在数据变化时重做两份压缩。其他成功的 JSON 和文本响应达到 1 KiB 时按请求协商后实时压缩。浏览器按 `Content-Encoding` 自动解压，工程 API 继续返回 `Cache-Control: no-store`。已编码的响应和 `.fcook` 二进制资源不经这条压缩路径。
 
 - [StaticServer](../../../engine/runtime/platform/http_server.rs) 由原先的固定 8 线程 + `Connection: close` 升级为 **64 并发受限动态线程池 + HTTP/1.1 Keep-Alive**（单连接最多 512 请求、5s 空闲超时、250ms 轮询以保证 `Shutdown::stop()` 快速退出）：内存响应路径（`RouteResult::Handled`）将响应头与首块载荷合并为单次写出；文件响应路径（`RouteResult::StaticFile`）按上限 `256 KiB` 缓冲分块流式写出。
 - [ProjectServer](../../../engine/tools/cli/project_server.rs) 在缓存索引命中且请求未携带 `If-None-Match` 时，直接经 `RouteResult::StaticFile` 流式直出，避免每次请求分配 27 MiB 级整文件临时 `Vec<u8>`。在启用 HTTP/1.1 Keep-Alive 与 `FLXZ0001` 后（尚未引入 `StaticFile` 路径前），本机 6 并发拉取全盘 674 个 `.fcook`（`717.5 MiB`）已实测仅需 **`1.69s`**（**`425.6 MiB/s`**）。
@@ -339,7 +366,7 @@ Web 首次 GPU 提交在 1.19–1.29 秒，当前帧所需图形管线全部就�
 | **Cook 平台** | `web`（支持按需预览 `pc`/`android`） | `web` | `pc` | `android` |
 | **资产来源** | 磁盘 `.falx/cache/<p>/<uid>.fcook`（懒 Cook） | 后端 `PakSliceVfs` 切片读取 `*.fpak` v3 | 同目录 `*.fpak` v3（`LocalFileSystem`） | APK `assets/*.fpak` v3（非压缩，`AssetManager`） |
 | **`.fpak` 目标 ID** | 不适用（导出时打包） | `1`（`WEB_PACKAGE_TARGET`） | `2`（DX12）/ `4`（PC Vulkan） | `3`（`ANDROID_PACKAGE_TARGET`） |
-| **Shader 产物** | 预编 WGSL `shaders.fshader`（自定义 Shader 经 `/api/shaders/compile` 热编） | 离线 WGSL `shaders.fshader` | 内嵌离线 SM6 DXIL / SPIR-V | 内嵌离线 SPIR-V |
+| **Shader 产物** | 内置 `shaders.fshader` 与 `/api/shaders/manifest` 指向的工程增量对象 | 离线 WGSL `shaders.fshader` | 内嵌离线 SM6 DXIL / SPIR-V | 内嵌离线 SPIR-V |
 | **zstd 解压方式** | 4~6× `zstd-worker.js` 并行解压（`falx-zstd-decoder`） | 共用同一 `zstd-pool.js` 后台 Worker 池 | 后台 `AssetIO` 线程池纯 Rust `ruzstd` | 后台 `AssetIO` 线程池纯 Rust `ruzstd` |
 | **并发与投递** | `EditorStream` 最大 24 并发 + Keep-Alive | `AsyncAssetStreamer`（`max_in_flight: 10`） | `AsyncAssetStreamer`（`max_in_flight: 6`）+ `sync_channel(32)` | `AsyncAssetStreamer`（`max_in_flight: 6`）+ `sync_channel(32)` |
 | **纹理上传与内存** | `TextureAssetRef` 零拷贝直传 WebGPU，释放 CPU 像素 | 上传后释放 CPU 像素（`release_cpu_textures_after_upload`） | 按帧由 `GpuResourceCache` 按需上传 | 按帧由 `GpuResourceCache` 按需上传（采样器各向异性上限 4x） |

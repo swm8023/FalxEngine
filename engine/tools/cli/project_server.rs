@@ -1,3 +1,5 @@
+mod compression;
+
 use crate::{Result, export, mesh_thumbnail, project_assets};
 use falx_build::{
     compress::decompress_to_rgba8,
@@ -64,6 +66,7 @@ pub struct ProjectServer {
     store: DiskWorkspaceStore,
     read_only: bool,
     state: RwLock<ProjectState>,
+    bootstrap: Mutex<compression::Bootstrap>,
     inflight_cook: Mutex<HashMap<(CookPlatform, AssetUid), SingleflightEntry>>,
     shader_build: Mutex<()>,
     shader_files: RwLock<HashMap<String, PathBuf>>,
@@ -118,12 +121,13 @@ impl ProjectServer {
         let store = DiskWorkspaceStore::new(&project_root)?;
         let project_root = store.root().to_owned();
         let state = Self::load_state(&store, !read_only)?;
-        Ok(Self {
+        let mut server = Self {
             workspace_root,
             project_root,
             store,
             read_only,
             state: RwLock::new(state),
+            bootstrap: Mutex::default(),
             inflight_cook: Mutex::new(HashMap::new()),
             shader_build: Mutex::new(()),
             shader_files: RwLock::new(HashMap::new()),
@@ -132,7 +136,10 @@ impl ProjectServer {
             export_lock: Mutex::new(()),
             #[cfg(test)]
             cook_counter: std::sync::atomic::AtomicUsize::new(0),
-        })
+        };
+        let initial = server.api_bootstrap();
+        server.bootstrap.get_mut().unwrap().prepare(&initial);
+        Ok(server)
     }
 
     fn load_state(store: &DiskWorkspaceStore, write_missing_meta: bool) -> Result<ProjectState> {
@@ -230,7 +237,8 @@ impl ProjectServer {
 
         // 4. Project API endpoints.
         if req.path.starts_with("/api/") {
-            return RouteResult::Handled(self.handle_api(req));
+            let response = self.handle_api(&req);
+            return RouteResult::Handled(compression::api_response(&req, response, &self.bootstrap));
         }
 
         RouteResult::NotHandled
@@ -719,7 +727,7 @@ impl ProjectServer {
         })
     }
 
-    fn handle_api(&self, req: HttpRequest) -> HttpResponse {
+    fn handle_api(&self, req: &HttpRequest) -> HttpResponse {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/api/editor/capabilities") => {
                 let guard = self.state.read().unwrap();
@@ -733,7 +741,7 @@ impl ProjectServer {
             ("GET", "/api/project/gameplay") => self.api_behaviors(),
             ("POST", "/api/project/rescan") => self.api_rescan(),
             ("PUT", "/api/project/files") => self.api_save_files(&req.body),
-            ("POST", "/api/assets/import") => self.api_import_asset(&req),
+            ("POST", "/api/assets/import") => self.api_import_asset(req),
             ("POST", "/api/assets/move") => self.api_move_asset(&req.body),
             ("POST", "/api/assets/delete") => self.api_delete_asset(&req.body),
             ("POST", "/api/gameplay/build") => self.api_gameplay_build(req.query.as_deref()),

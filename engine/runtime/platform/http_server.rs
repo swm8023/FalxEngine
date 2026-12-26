@@ -217,6 +217,25 @@ impl HttpResponse {
         self.headers.push((name.into(), value.into()));
         self
     }
+
+    /// Apply the same content negotiation used by static files. The router can
+    /// supply an existing representation or encode the selected format on demand.
+    pub fn with_negotiated_encoding(
+        mut self,
+        accept: &str,
+        mut encode: impl FnMut(&'static str, &[u8]) -> Option<Vec<u8>>,
+    ) -> Self {
+        let Some((body, coding)) = encoding::negotiate(self.body, accept, false, |name, bytes| {
+            encode(name, bytes)
+        }) else {
+            return Self::text(406, "").with_header("Vary", "Accept-Encoding");
+        };
+        self.body = body;
+        if !coding.is_empty() {
+            self = self.with_header("Content-Encoding", coding);
+        }
+        self.with_header("Vary", "Accept-Encoding")
+    }
 }
 
 /// Routing decision returned by `StaticServer::run_router`.
