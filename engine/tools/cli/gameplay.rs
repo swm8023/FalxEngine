@@ -11,6 +11,8 @@ use std::{
     process::Command,
     sync::Mutex,
 };
+mod web_symbols;
+
 pub(crate) const WASM: &str = "wasm32-unknown-unknown";
 
 /// Use an immutable source directory, including when exporting from an archive.
@@ -168,15 +170,29 @@ struct WebSdk {
     runtime: PathBuf,
     host_deps: PathBuf,
     compiler: String,
+    symbols: Vec<String>,
+}
+
+fn web_id(wasm: &[u8], symbols: &[String]) -> String {
+    // A symbol can change without changing its ordinal or the compact bytes.
+    // Include the private mapping so an old side module cannot bind by accident.
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(b"falx-play-v4\0");
+    digest.update(wasm);
+    for symbol in symbols {
+        digest.update(&[0]);
+        digest.update(symbol.as_bytes());
+    }
+    hex_encode(digest.finish().as_ref())
 }
 fn hash_bytes(bytes: &[u8]) -> String {
     hex_encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 fn sdk_path(root: &Path, package: &str) -> PathBuf {
-    // Standalone cloud exports must rebuild hosts that exposed the old root imports.
+    // Older SDKs predate compact Play symbols.
     cargo_target_dir(root)
         .join("gameplay")
-        .join(format!("{package}.v3.json"))
+        .join(format!("{package}.v4.json"))
 }
 fn compiler() -> Result<String> {
     Ok(String::from_utf8(run(Command::new("rustc").arg("-vV"))?)?)
@@ -202,40 +218,39 @@ pub fn web_host(
     let target = cargo_target_dir(root);
     let dir = target.join("gameplay");
     fs::create_dir_all(&dir)?;
-    let link = |flag: &str| -> Result<Vec<u8>> {
-        let mut cmd = Command::new("cargo");
-        cmd.current_dir(root)
-            .args([
-                "rustc",
-                "--locked",
-                "--profile",
-                "play",
-                "--target",
-                WASM,
-                "-p",
-                package,
-                "--lib",
-                "--message-format=json-render-diagnostics",
-                "--target-dir",
-            ])
-            .arg(&target);
-        if !features.is_empty() {
-            cmd.args(["--no-default-features", "--features", &features.join(",")]);
-        }
-        cmd.args([
-            "--",
-            "-Clink-arg=--export-table",
-            "-Clink-arg=--growable-table",
-            "-Clink-arg=--export=__stack_pointer",
-            flag,
-        ]);
-        run(&mut cmd)
-    };
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .args([
+            "rustc",
+            "--locked",
+            "--profile",
+            "play",
+            "--target",
+            WASM,
+            "-p",
+            package,
+            "--lib",
+            "--message-format=json-render-diagnostics",
+            "--target-dir",
+        ])
+        .arg(&target);
+    if !features.is_empty() {
+        cmd.args(["--no-default-features", "--features", &features.join(",")]);
+    }
+    cmd.args([
+        "--",
+        "-Clink-arg=--export-table",
+        "-Clink-arg=--growable-table",
+        "-Clink-arg=--export=__stack_pointer",
+        "-Clink-arg=--export-all",
+        // A PIC gameplay module can need i128 shifts even when the host does not.
+        "-Clink-arg=--export=__ashlti3",
+    ]);
+    let messages = run(&mut cmd)?;
     let input = target
         .join(WASM)
         .join("play")
         .join(format!("{}.wasm", package.replace('-', "_")));
-    link("-Clink-arg=--export-all")?;
     let raw = fs::read(&input)?;
     // Let Cargo decide whether the engine needs rebuilding. An unchanged linked
     // host can reuse the expensive bindgen transformation across Vite and serve.
@@ -256,49 +271,14 @@ pub fn web_host(
         && let Ok(js) = fs::read(cache.join(&js_name))
         && hash_bytes(&js) == old.js_hash
         && let Ok(wasm) = fs::read(cache.join(&wasm_name))
-        && hash_bytes(&wasm) == old.id
+        && web_id(&wasm, &old.symbols) == old.id
     {
         fs::write(out.join(&js_name), js)?;
         fs::write(out.join(&wasm_name), wasm)?;
         return Ok(());
     }
-    let mut flags = String::new();
-    for s in wasm_exports(&raw)? {
-        if (s.starts_with("_R")
-            && ![
-                "__wbindgen",
-                "_12wasm_bindgen8describe",
-                "WasmDescribe",
-                "_7web_sys",
-                "_6js_sys",
-            ]
-            .iter()
-            .any(|k| s.contains(k))
-            && (!s.contains("_12wasm_bindgen") || s.ends_with("_12wasm_bindgen")))
-            || matches!(
-                s,
-                "sinf"
-                    | "cosf"
-                    | "atan2f"
-                    | "hypotf"
-                    | "sincosf"
-                    | "fabsf"
-                    | "sqrtf"
-                    | "memcpy"
-                    | "memset"
-                    | "memmove"
-                    | "memcmp"
-            )
-        {
-            flags.push_str("--export-if-defined=");
-            flags.push_str(s);
-            flags.push('\n');
-        }
-    }
+    let (host, symbols) = web_symbols::host(&raw)?;
     drop(raw);
-    let response = dir.join(format!("{package}-{}.rsp", hash_bytes(flags.as_bytes())));
-    write_changed(&response, flags.as_bytes())?;
-    let messages = link(&format!("-Clink-arg=@{}", response.display()))?;
     let runtime = messages
         .split(|b| *b == b'\n')
         .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
@@ -311,7 +291,10 @@ pub fn web_host(
         })
         .ok_or("Missing Wasm dependency falx_runtime")?;
     wasm_bindgen_cli_support::Bindgen::new()
-        .input_path(&input)
+        .input_bytes(name, host)
+        .demangle(false)
+        .remove_name_section(true)
+        .remove_producers_section(true)
         .out_name(name)
         .typescript(false)
         .keep_lld_exports(true)
@@ -327,7 +310,7 @@ pub fn web_host(
             }
         }
     }
-    let id = hash_bytes(&wasm);
+    let id = web_id(&wasm, &symbols);
     let mut js = fs::read(out.join(&js_name))?;
     js.extend_from_slice(format!("\nexport const gameplayBuild = {id:?};\n").as_bytes());
     fs::write(out.join(&js_name), &js)?;
@@ -338,6 +321,7 @@ pub fn web_host(
         runtime,
         host_deps: target.join("play/deps"),
         compiler: compiler()?,
+        symbols,
     };
     write_changed(&cache.join(&js_name), &js)?;
     write_changed(&cache.join(&wasm_name), &wasm)?;
@@ -414,6 +398,11 @@ pub fn falx_gameplay_factory(name:&str)->Option<Box<dyn falx_runtime::gameplay::
             "-Cpanic=abort",
             "-Ctarget-feature=+simd128",
             "-Ccodegen-units=1",
+            "-Copt-level=z",
+            // Existing scripts use cfg(debug_assertions) to select the Play path.
+            // The static player path can call JS bindings absent from PIC modules.
+            "-Cdebug-assertions=yes",
+            "-Cdebuginfo=0",
         ])
         .arg("-L")
         .arg(format!(
@@ -442,7 +431,7 @@ pub fn falx_gameplay_factory(name:&str)->Option<Box<dyn falx_runtime::gameplay::
         ])
         .arg(&linked)
         .arg(&obj))?;
-    let mut bytes = fs::read(linked)?;
+    let mut bytes = web_symbols::side(&fs::read(linked)?, &sdk.symbols)?;
     // A custom section binds this module to one exact post-bindgen engine.
     bytes.extend_from_slice(&[0, 75, 10]);
     bytes.extend_from_slice(b"falx.build");

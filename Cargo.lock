@@ -608,6 +608,7 @@ dependencies = [
  "serde_json",
  "toml 0.9.8",
  "wasm-bindgen-cli-support",
+ "wasm-encoder",
  "wasmparser",
  "zip",
 ]

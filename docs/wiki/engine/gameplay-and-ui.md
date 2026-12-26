@@ -139,6 +139,8 @@ cargo run --locked --release -p falx-cli -- export --platform android --project 
 
 - Windows 编辑器与项目 DLL 共享 Rust 引擎库。工程服务用同一组 Cargo 依赖和特性生成模块并签名。编辑器核对签名、引擎 DLL 指纹和[加载接口](../../../engine/runtime/gameplay/bridge.rs)版本，再安装 Rust 工厂。更换编译器、引擎或编译特性时应整体重建。
 - Web 编辑器的[加载器](../../../engine/launchers/web/host/gameplay.js)把独立的 Wasm 模块链接到本次引擎构建，共用内存和函数表。构建产物记录引擎摘要，缺少符号或版本不符会拒绝启动。新增依赖或未导出的引擎函数可能需要重建宿主。
+  - [构建工具](../../../engine/tools/cli/gameplay.rs)为 Web 编辑器和 Web 云包宿主使用 [Play 配置](../../../Cargo.toml)，以 `opt-level = "z"` 优化体积，关闭 LTO 以保留侧模块需要的依赖对象。编译玩法脚本时保留原有的 `cfg(debug_assertions)` 分支选择。脚本可以据此避开仅供静态播放器使用的浏览器绑定。
+  - [符号转换](../../../engine/tools/cli/gameplay/web_symbols.rs)把 Rust 长符号替换为当前宿主专用的短编号，同步转换玩法模块的导入、导出和函数表引用。原名表保存在构建机的 `target/gameplay/` 中，与宿主字节一起参与版本校验。交付的 Wasm 移除 `name` 和 `producers` 段，浏览器原生堆栈会少一些可读名称。编辑器的 Profiler 和 ECS Monitor 通过引擎采集接口工作。
 - 完整发行包把工程代码和 [falx-gameplay](../../../engine/gameplay/lib.rs) 一起静态链接到播放器，从 `boot.json` 的入口场景开始。Web 播放器只需一个主玩法引擎 Wasm，资源解码器仍单独构建。
 - [云包](asset-loading.md#完整包和云包)使用签名清单和按内容寻址的独立模块。Windows 使用 DLL，Android 使用 SO，Web 使用 Wasm。一个会话固定清单版本和项目工厂。后续发布在下次启动时生效。离线时需要预先缓存所用依赖。
 
