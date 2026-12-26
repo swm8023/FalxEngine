@@ -107,7 +107,7 @@ fn sparse_post_flags_route_ssr_and_flare_cleanly() {
         assert_eq!(plan.bloom, settings.flare);
         assert_eq!(plan.flare, settings.flare);
         assert_eq!(plan.local_exposure, settings.local_exposure);
-        assert_eq!(plan.filmic, true);
+        assert!(plan.filmic);
     }
 }
 
