@@ -117,6 +117,17 @@ pub fn host_binary_with_features(
     Ok(target_dir.join("release").join(exe_name))
 }
 
+pub(crate) fn web_bindgen(name: &str) -> wasm_bindgen_cli_support::Bindgen {
+    let mut binder = wasm_bindgen_cli_support::Bindgen::new();
+    binder
+        .out_name(name)
+        .typescript(false)
+        .demangle(false)
+        .remove_name_section(true)
+        .remove_producers_section(true);
+    binder
+}
+
 pub(crate) fn wasm_with_features(
     root: &Path,
     output: &Path,
@@ -135,10 +146,8 @@ pub(crate) fn wasm_with_features(
         source,
     )?;
     let input = built.join(format!("{}.wasm", package.replace('-', "_")));
-    wasm_bindgen_cli_support::Bindgen::new()
+    web_bindgen(name)
         .input_path(input)
-        .out_name(name)
-        .typescript(false)
         .web(true)?
         .generate(output)?;
     Ok(())
@@ -217,7 +226,7 @@ fn build_editor_ui(root: &Path, output: &Path) -> Result<()> {
         let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
         Command::new(npm)
             .current_dir(root)
-            .args(["run", "editor:build"])
+            .args(["run", "editor:build-ui"])
             .status()?
     };
     if !status.success() {
@@ -242,7 +251,21 @@ fn build_editor_ui(root: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn editor_runtime(root: &Path, output: &Path) -> Result<()> {
+/// Finalize once, after all static files have their published bytes. The
+/// development backend, production editor and both Web players share this step.
+pub(crate) fn precompress(root: &Path, output: &Path) -> Result<()> {
+    let status = Command::new(std::env::var_os("NODE").unwrap_or_else(|| "node".into()))
+        .current_dir(root)
+        .arg("engine/tools/precompress-web.mjs")
+        .arg(output)
+        .status()?;
+    if !status.success() {
+        return Err(format!("Web precompression failed ({status})").into());
+    }
+    Ok(())
+}
+
+pub fn editor_runtime(root: &Path, output: &Path, bundle_ui: bool) -> Result<()> {
     fs::create_dir_all(output)?;
     crate::gameplay::web_host(root, output, "falx-editor", "editor-runtime", &[])?;
     browser_host(root, output)?;
@@ -252,13 +275,15 @@ pub fn editor_runtime(root: &Path, output: &Path) -> Result<()> {
     )?;
     let shader_lib = project_assets::editor_shader_library_v2(root)?;
     fs::write(output.join("shaders.fshader"), shader_lib.encode()?)?;
-    Ok(())
+    if bundle_ui {
+        build_editor_ui(root, output)?;
+    }
+    precompress(root, output)
 }
 
 pub fn editor(root: &Path) -> Result<()> {
     let output = root.join("dist/editor");
-    editor_runtime(root, &output)?;
-    build_editor_ui(root, &output)?;
+    editor_runtime(root, &output, true)?;
     println!("Editor built at {}", output.display());
     Ok(())
 }

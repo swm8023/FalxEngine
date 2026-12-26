@@ -1,24 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { buildCli } from "./test-cli.mjs";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { chromium } from "playwright";
-import { extractExport, validateExport } from "./zip-test-utils.mjs";
+import { extractExport, validateExport, validateWebCompression } from "./zip-test-utils.mjs";
 
 const SENTINEL = Buffer.from("FALX_PROFILER_RUNTIME_V1", "utf8");
-
-function buildCli() {
-  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target";
-  execFileSync("cargo", ["build", "--locked", "--release", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], {
-    stdio: "inherit",
-    windowsHide: true,
-  });
-  return resolve(targetDir, "release/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
-}
 
 async function copyFreshProject(src, dst) {
   await cp(src, dst, { recursive: true, force: true });
@@ -191,6 +183,7 @@ test("compile-time profiler feature stripping & zero new crate dependencies acro
   );
 
   const webProfEntries = readZipEntries(await readFile(webProfZip));
+  validateWebCompression(webProfEntries);
   assert.ok(webProfEntries.has("profiler-client.js"), "--profiler Web export must include profiler-client.js");
   assert.ok(webProfEntries.has("profiler.toml"), "--profiler Web export must include profiler.toml");
   assert.match(new TextDecoder().decode(webProfEntries.get("profiler.toml")), /port\s*=\s*9177/);

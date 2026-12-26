@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
+import { buildCli } from "./test-cli.mjs";
 import { createServer, request } from "node:http";
 import { once } from "node:events";
 import { resolve } from "node:path";
@@ -12,15 +13,6 @@ const exe = process.platform === "win32" ? ".exe" : "";
 const arenaBehavior = "a1000005-0000-4000-8000-000000000002";
 const manifestPath = "/cloud/web.manifest";
 const object = desc => "/cloud/objects/" + desc.hash;
-
-function buildCli() {
-  if (process.env.FALX_CLI) return resolve(process.env.FALX_CLI);
-  const target = process.env.FALX_TEST_TARGET_DIR || "target";
-  execFileSync("cargo", ["build", "--locked", "--release", "--quiet", "-p", "falx-cli", "--target-dir", target], {
-    stdio: "inherit", windowsHide: true,
-  });
-  return resolve(target, "release/falx-cli" + exe);
-}
 
 function start(t, bin, args, env = process.env) {
   const child = spawn(bin, [...args, "--host", "127.0.0.1", "--port", "0"], { windowsHide: true, env });
@@ -70,7 +62,12 @@ async function title(browser, base) {
 async function enter(page, marker) {
   await page.bringToFront();
   const box = await page.locator("canvas").boundingBox();
-  await page.mouse.click(box.x + 131, box.y + 403, { delay: 70 });
+  // A backgrounded player can resume at a low frame rate during a rebuild.
+  // Let it consume the press before sending the release.
+  await page.mouse.move(box.x + 131, box.y + 403);
+  await page.mouse.down();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.mouse.up();
   await page.waitForFunction(
     expected => window.__falxEngine.playState().logs.some(v => v.includes(expected)),
     marker, { timeout: 30000 },

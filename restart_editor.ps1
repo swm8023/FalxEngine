@@ -6,6 +6,8 @@ Save your work first. By default this builds and starts the Windows desktop edit
 (dist/editor-win/FalxEditor.exe) and the local Vite project dev server using Release
 artifacts in the unified root target/ directory. Pass -Web to open the browser editor
 instead, or -NoOpen to start only the project server. Press Ctrl+C to stop the server.
+Use -Loopback -ReadOnly for a local preview. The CLI precompresses Web runtime files
+on every launch and reuses cached encodings of unchanged files.
 .EXAMPLE
 .\restart_editor.ps1
 .EXAMPLE
@@ -18,7 +20,9 @@ param(
     [string]$Project,
     [ValidateRange(1, 65535)][int]$Port = 8810,
     [switch]$Web,
-    [switch]$NoOpen
+    [switch]$NoOpen,
+    [switch]$Loopback,
+    [switch]$ReadOnly
 )
 $ErrorActionPreference = 'Stop'
 
@@ -84,7 +88,7 @@ try {
     }
 
     $launchDesktop = !$Web -and !$NoOpen
-    $modeLabel = if ($launchDesktop) { 'Desktop' } elseif ($Web) { 'Web' } else { 'ServerOnly' }
+    $modeLabel = if ($NoOpen) { 'ServerOnly' } elseif ($Web) { 'Web' } else { 'Desktop' }
     $editorExe = Join-Path $PSScriptRoot 'dist/editor-win/FalxEditor.exe'
     $builtEditorExe = Join-Path $PSScriptRoot 'target/release/FalxEditor.exe'
     $serverExe = Join-Path $PSScriptRoot 'target/release/falx-cli.exe'
@@ -96,68 +100,62 @@ try {
     if (!$PSCmdlet.ShouldProcess("$Project on port $Port", $actionSummary)) { return }
 
     if ($launchDesktop) {
-        Write-Host '[1/5] Building Windows editor (Release, target/)'
+        Write-Host 'Building Windows editor (Release, target/)'
         & cargo build --locked --release -p falx-editor-win --target-dir target
         if ($LASTEXITCODE -ne 0) { throw "Windows editor build failed ($LASTEXITCODE)." }
+    }
 
-        $server = Get-FalxDevServer -ServerExe $serverExe
-        Write-Host '[2/5] Stopping the previous desktop and project server'
+    $server = Get-FalxDevServer -ServerExe $serverExe
+    Write-Host "Stopping the previous project server on port $Port"
+    if ($launchDesktop) {
         foreach ($editor in Get-Process -Name FalxEditor -ErrorAction SilentlyContinue) {
             if ($editor.Path -eq $editorExe) { Stop-FalxProcess $editor }
         }
-        if ($server) {
-            Stop-FalxProcess $server.Cli
-            if ($server.Vite -and !$server.Vite.WaitForExit(10000)) { throw "Vite did not release port $Port." }
-        }
+    }
+    if ($server) {
+        Stop-FalxProcess $server.Cli
+        if ($server.Vite -and !$server.Vite.WaitForExit(10000)) { throw "Vite did not release port $Port." }
+    }
 
-        Write-Host '[3/5] Building project server (Release, target/)'
-        & cargo build --locked --release -p falx-cli --target-dir target
-        if ($LASTEXITCODE -ne 0) { throw "Project server build failed ($LASTEXITCODE)." }
+    Write-Host 'Building project server (Release, target/)'
+    & cargo build --locked --release -p falx-cli --target-dir target
+    if ($LASTEXITCODE -ne 0) { throw "Project server build failed ($LASTEXITCODE)." }
 
-        Write-Host '[4/5] Publishing and starting Windows editor'
+    if ($launchDesktop) {
+        Write-Host 'Publishing and starting Windows editor'
         New-Item -ItemType Directory -Path (Split-Path -Parent $editorExe) -Force | Out-Null
         Copy-Item -LiteralPath $builtEditorExe -Destination $editorExe -Force
         Start-Process -FilePath $editorExe
+    }
 
-        Write-Host "[5/5] Starting project server for $Project on port $Port"
-        & $serverExe editor --project $Project --port $Port
+    # All modes run the CLI's Web build and precompression step before Vite listens.
+    $serverArgs = @('editor', '--project', $Project, '--port', "$Port")
+    if ($Loopback) { $serverArgs += @('--host', '127.0.0.1') }
+    if ($ReadOnly) { $serverArgs += '--read-only' }
+    $url = "http://127.0.0.1:$Port"
+    Write-Host "Starting project server ($modeLabel) for $Project on $url with Brotli and gzip"
+    if (!$Web -or $NoOpen) {
+        & $serverExe @serverArgs
         # Stop-Process returns -1 to this terminal when the next run replaces us.
         if ($LASTEXITCODE -eq -1) { Write-Host 'Project server stopped.' }
         elseif ($LASTEXITCODE -ne 0) { throw "Project server exited ($LASTEXITCODE)." }
     } else {
-        $server = Get-FalxDevServer -ServerExe $serverExe
-        Write-Host "[1/3] Stopping the previous project server on port $Port"
-        if ($server) {
-            Stop-FalxProcess $server.Cli
-            if ($server.Vite -and !$server.Vite.WaitForExit(10000)) { throw "Vite did not release port $Port." }
-        }
-
-        Write-Host '[2/3] Building project server (Release, target/)'
-        & cargo build --locked --release -p falx-cli --target-dir target
-        if ($LASTEXITCODE -ne 0) { throw "Project server build failed ($LASTEXITCODE)." }
-
-        $url = "http://127.0.0.1:$Port"
-        Write-Host "[3/3] Starting project server ($modeLabel) for $Project on $url"
-        if ($NoOpen) {
-            & $serverExe editor --project $Project --port $Port
-            if ($LASTEXITCODE -eq -1) { Write-Host 'Project server stopped.' }
-            elseif ($LASTEXITCODE -ne 0) { throw "Project server exited ($LASTEXITCODE)." }
-        } else {
-            $proc = Start-Process -FilePath $serverExe -ArgumentList @('editor', '--project', $Project, '--port', "$Port") -NoNewWindow -PassThru
-            $opened = $false
-            try {
-                while (!$proc.HasExited) {
-                    if (!$opened -and (Test-LocalEditorReady -Url $url)) {
-                        Start-Process -FilePath "$url/"
-                        $opened = $true
-                    }
-                    Start-Sleep -Milliseconds 350
+        # Start-Process joins ArgumentList, so quote paths containing spaces.
+        $serverArgs[2] = '"' + $Project + '"'
+        $proc = Start-Process -FilePath $serverExe -ArgumentList $serverArgs -WindowStyle Hidden -PassThru
+        $opened = $false
+        try {
+            while (!$proc.HasExited) {
+                if (!$opened -and (Test-LocalEditorReady -Url $url)) {
+                    Start-Process -FilePath "$url/"
+                    $opened = $true
                 }
-                if ($proc.ExitCode -eq -1) { Write-Host 'Project server stopped.' }
-                elseif ($proc.ExitCode -ne 0) { throw "Project server exited ($($proc.ExitCode))." }
-            } finally {
-                if (!$proc.HasExited) { Stop-FalxProcess $proc }
+                Start-Sleep -Milliseconds 350
             }
+            if ($proc.ExitCode -eq -1) { Write-Host 'Project server stopped.' }
+            elseif ($proc.ExitCode -ne 0) { throw "Project server exited ($($proc.ExitCode))." }
+        } finally {
+            if (!$proc.HasExited) { Stop-FalxProcess $proc }
         }
     }
 } finally {

@@ -2,7 +2,7 @@
 // Exercise the shipped WGSL and reflection on small, controlled HDR inputs.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { startTestEditor } from "./test-cli.mjs";
 import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { chromium } from "playwright";
@@ -50,24 +50,7 @@ test("render settings keep one undo per drag and save the authored values during
   const projectDir = await mkdtemp("build/verification/post-");
   await cp("examples/small-scene", projectDir, { recursive: true, force: true });
   await rm(resolve(projectDir, ".falx"), { recursive: true, force: true });
-  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target";
-  execFileSync("cargo", ["build", "--locked", "--release", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
-  const exe = resolve(targetDir, "release/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
-  const child = spawn(exe, ["serve", "--project", projectDir, "--host", "127.0.0.1", "--port", "0"], {
-    stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
-  });
-  let out = "", err = "";
-  child.stderr.on("data", b => { err += b; });
-  const base = await new Promise((ok, fail) => {
-    const timer = setTimeout(() => fail(new Error("server timeout: " + err)), 60000);
-    timer.unref();
-    child.once("exit", code => { clearTimeout(timer); fail(new Error("server exited " + code + ": " + err)); });
-    child.stdout.on("data", b => {
-      out += b;
-      const m = out.match(/http:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d+)/);
-      if (m) { clearTimeout(timer); ok("http://127.0.0.1:" + m[1]); }
-    });
-  });
+  const { base, process: child } = await startTestEditor(projectDir, false);
   let browser;
   try {
     browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });

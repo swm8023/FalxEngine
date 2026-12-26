@@ -320,6 +320,7 @@ fn bundle(
                 .to_toml();
                 fs::write(player.join("profiler.toml"), toml)?;
             }
+            web_build::precompress(root, &player)?;
         }
         Target::Dx12 | Target::Vulkan => {
             if !cfg!(windows) {

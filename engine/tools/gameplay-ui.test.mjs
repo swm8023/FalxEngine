@@ -1,44 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { buildCli, start, checkWebTransfer } from "./test-cli.mjs";
 import { mkdir, readFile, writeFile, cp, mkdtemp, rm } from "node:fs/promises";
 import { chromium } from "playwright";
 import { resolve } from "node:path";
 import { extractExport, validateExport } from "./zip-test-utils.mjs";
 import { missing } from "../launchers/web/host/gameplay.js";
-
-async function start(executable, args) {
-  const child = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-  let output = "", errors = "";
-  child.stderr.on("data", bytes => { errors += bytes; });
-  try {
-    const base = await new Promise((resolveUrl, reject) => {
-      const timer = setTimeout(() => reject(new Error("server startup timed out: " + output + "\n" + errors)), 120000);
-      timer.unref();
-      child.once("error", error => { clearTimeout(timer); reject(error); });
-      child.once("exit", code => { clearTimeout(timer); reject(new Error("server stopped " + code + ": " + output + "\n" + errors)); });
-      child.stdout.on("data", bytes => {
-        output += bytes;
-        const match = output.match(/http:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0):(\d+)/);
-        if (match) {
-          clearTimeout(timer);
-          resolveUrl("http://127.0.0.1:" + match[1]);
-        }
-      });
-    });
-    return { base, process: child, errors: () => errors };
-  } catch (error) {
-    child.kill();
-    throw error;
-  }
-}
-
-function buildCli() {
-  if (process.env.FALX_CLI) return resolve(process.env.FALX_CLI);
-  const targetDir = process.env.FALX_TEST_TARGET_DIR || "target";
-  execFileSync("cargo", ["build", "--locked", "--release", "--quiet", "-p", "falx-cli", "--target-dir", targetDir], { stdio: "inherit" });
-  return resolve(targetDir, "release/falx-cli" + (process.platform === "win32" ? ".exe" : ""));
-}
 
 async function copyFreshProject(src, dst) {
   await cp(src, dst, { recursive: true, force: true });
@@ -382,6 +350,7 @@ test("Web Export of gameplay-ui-demo emits unified boot.json, launches entry_sce
   const server = await start(webServerExe, ["--directory", webDir, "--port", "0", "--host", "127.0.0.1"]);
   let browser;
   try {
+    await checkWebTransfer(server.base, "runtime_bg.wasm", entries.get("runtime_bg.wasm"));
     browser = await chromium.launch({ channel: process.env.FALX_BROWSER_CHANNEL || "msedge", headless: true });
     const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
     const pageErrors = [];
