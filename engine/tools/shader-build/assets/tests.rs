@@ -427,40 +427,40 @@ fn skinning_library(target: ShaderTarget) {
 }
 
 fn post_processing_library(target: ShaderTarget) {
-    let built = compile_single_shader_v2(
-        workspace_root(),
-        &ProjectSources::new(),
-        &ShaderCompileRequestV2::default_only("engine/system/post.shader.toml"),
-        target,
-    )
-    .unwrap();
-    for role in [
-        "opaque_snapshot",
-        "post_ao",
-        "post_denoise",
-        "post_exterior",
-        "post_scatter",
-        "post_fog",
-        "post_dust",
-        "post_taa",
-        "post_histogram",
-        "post_adapt",
-        "post_lens",
-        "post_bokeh",
-        "post_dof",
-        "post_motion",
-        "post_bright",
-        "post_down",
-        "post_up",
-        "post_moments",
-        "post_guided",
-        "post_color",
-        "post_final",
-    ] {
-        let pass = built.entry.variants.iter().find(|v| v.role == role).unwrap();
-        assert_eq!(pass.stages.len(), 2);
-        if let Some(params) = pass.bindings.iter().find(|b| b.name == "post") {
-            assert_eq!(params.minimum_size, Some(720), "{role} uniform layout");
+    let cases: &[(&str, &[&str])] = &[
+        ("engine/system/post-snapshot.shader.toml", &["opaque_snapshot"]),
+        ("engine/system/post-ao.shader.toml", &["post_ao", "post_denoise"]),
+        (
+            "engine/system/post-atmosphere.shader.toml",
+            &["post_exterior", "post_scatter", "post_fog", "post_dust"],
+        ),
+        ("engine/system/post-taa.shader.toml", &["post_taa"]),
+        ("engine/system/post-exposure.shader.toml", &["post_histogram", "post_adapt"]),
+        ("engine/system/post-dof.shader.toml", &["post_lens", "post_bokeh", "post_dof"]),
+        ("engine/system/post-motion-blur.shader.toml", &["post_motion"]),
+        ("engine/system/post-bloom.shader.toml", &["post_bright", "post_down", "post_up"]),
+        (
+            "engine/system/post-local-exposure.shader.toml",
+            &["post_moments", "post_guided"],
+        ),
+        ("engine/system/post-color.shader.toml", &["post_color", "post_final"]),
+    ];
+    for &(manifest, roles) in cases {
+        let built = compile_single_shader_v2(
+            workspace_root(),
+            &ProjectSources::new(),
+            &ShaderCompileRequestV2::default_only(manifest),
+            target,
+        )
+        .unwrap_or_else(|e| panic!("{manifest} ({target:?}) failed: {e}"));
+        for &role in roles {
+            let pass = built
+                .entry
+                .variants
+                .iter()
+                .find(|v| v.role == role)
+                .unwrap_or_else(|| panic!("{manifest} missing role '{role}'"));
+            assert_eq!(pass.stages.len(), 2, "{role} must have VS + FS");
         }
     }
 }

@@ -1,0 +1,2 @@
+name = "PostLocalExposure"
+source = "post_local_exposure.wesl"

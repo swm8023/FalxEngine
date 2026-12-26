@@ -130,11 +130,11 @@
 
 **Acceptance:** All 10 modular post-process shaders and `include/post_common.wesl` compile cleanly across Web WGSL, DX12 DXIL, and Vulkan SPIR-V with independent small UBOs and static specialization keywords (`ENABLE_FLARE`, `OUTPUT_SRGB`, `FILMIC`); `falx-cli` compiles all 10 modular post shaders instead of monolithic `post.shader.toml`.
 
-- [ ] **Step 1:** Create `engine/assets/shaders/include/post_common.wesl` with shared fullscreen triangle vertex helper (`Screen`, `fullscreen_vertex`), depth linearization, world unprojection, octahedral normal pack/unpack, luminance, `linear_to_srgb`, `extract_light`, and `tent_9tap`, and update `tone_map.wesl` to import `falx::post_common`.
-- [ ] **Step 2:** Create the 10 modular post-process `.wesl` + 2-line `.shader.toml` pairs preserving exact shading math from the original `post.wesl` while replacing the 720-byte `Post` struct with focused per-effect UBO structs and static `@keyword` toggles (`ENABLE_FLARE` in `post_bloom.wesl`, `OUTPUT_SRGB` / `FILMIC` in `post_color.wesl`).
-- [ ] **Step 3:** Remove old `engine/assets/shaders/system/post.wesl` and `engine/assets/shaders/system/post.shader.toml`; update `engine/tools/cli/project_assets.rs`, `engine/tools/shader-build/lib.rs`, `engine/tools/shader-build/v2_tests.rs`, and `engine/tools/shader-build/assets/tests.rs` to reference all 10 modular post manifests.
-- [ ] **Step 4:** Run `$env:CARGO_TARGET_DIR='E:\_Code\FalxEngine-KS\target'; cargo test --manifest-path .worktree/unified-system-post-shaders/Cargo.toml --release --locked -p falx-shader-build` and verify every modular post shader compiles across Web, DX12, and Vulkan with Blake3 dedup and exact reflection fields.
-- [ ] **Step 5:** Git checkpoint via `git-workflow` for Task 4 files; record commit hash + subject.
+- [x] **Step 1:** Create `engine/assets/shaders/include/post_common.wesl` with shared fullscreen triangle vertex helper (`Screen`, `fullscreen_vertex`), depth linearization, world unprojection, octahedral normal pack/unpack, luminance, `linear_to_srgb`, `extract_light`, and `tent_9tap`, and update `tone_map.wesl` to import `falx::post_common`.
+- [x] **Step 2:** Create the 10 modular post-process `.wesl` + 2-line `.shader.toml` pairs preserving exact shading math from the original `post.wesl` while replacing the 720-byte `Post` struct with focused per-effect UBO structs and static `@keyword` toggles (`ENABLE_FLARE` in `post_bloom.wesl`, `OUTPUT_SRGB` / `FILMIC` in `post_color.wesl`).
+- [x] **Step 3:** Remove old `engine/assets/shaders/system/post.wesl` and `engine/assets/shaders/system/post.shader.toml`; update `engine/tools/cli/project_assets.rs`, `engine/tools/shader-build/lib.rs`, `engine/tools/shader-build/v2_tests.rs`, and `engine/tools/shader-build/assets/tests.rs` to reference all 10 modular post manifests.
+- [x] **Step 4:** Run `$env:CARGO_TARGET_DIR='E:\_Code\FalxEngine-KS\target'; cargo test --manifest-path .worktree/unified-system-post-shaders/Cargo.toml --release --locked -p falx-shader-build` and verify every modular post shader compiles across Web, DX12, and Vulkan with Blake3 dedup and exact reflection fields.
+- [x] **Step 5:** Git checkpoint via `git-workflow` for Task 4 files; record commit hash + subject.
 
 ---
 
