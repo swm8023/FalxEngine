@@ -22,6 +22,7 @@ struct Preview {
 pub struct EditorStream {
     platform: &'static str,
     stream: AsyncAssetStreamer,
+    play_world: Option<falx_runtime::ecs::WorldInstanceId>,
     previews: HashMap<Key, Preview>,
     // A reimport replaces a single ticket without invalidating unrelated reads.
     tickets: HashMap<Key, u32>,
@@ -38,6 +39,7 @@ impl EditorStream {
         Self {
             platform,
             stream: AsyncAssetStreamer::new(LoadAllAsyncPolicy { max_in_flight }),
+            play_world: None,
             previews: HashMap::new(),
             tickets: HashMap::new(),
             serial: 0,
@@ -47,6 +49,55 @@ impl EditorStream {
             #[cfg(target_arch = "wasm32")]
             cancelled: vec![],
         }
+    }
+
+    /// Called from the frame loop on both platforms. No batch or JSON on idle frames.
+    pub fn pump_play_scene(&mut self) -> bool {
+        let (request, active) = rt::with(|s| {
+            let request = s.app.take_scene_stream_request();
+            let active = s.app.play_session().and_then(|session| {
+                let world = s.app.worlds.get(&session.config.world_id)?;
+                Some((world.instance_id, session.active_scene_uid?))
+            });
+            (request, active)
+        });
+        let (uid, result) = if let Some(uid) = request {
+            (
+                uid,
+                super::session::prepare_play_destination(uid).map(|_| Vec::new()),
+            )
+        } else {
+            let world = active.map(|(instance, _)| instance);
+            if self.play_world == world {
+                return false;
+            }
+            self.play_world = world;
+            let Some((_, uid)) = active else {
+                return false;
+            };
+            (uid, super::session::stream_play_assets(uid))
+        };
+        match result {
+            Ok(pending) => {
+                for dep in pending {
+                    if self.stream.state(dep).is_cpu_ready() {
+                        self.stream.forget(dep);
+                    }
+                    self.enqueue_uid(dep, None);
+                }
+            }
+            Err(err) => {
+                let message = format!("load_scene {uid}: {err}");
+                rt::with(|s| {
+                    if let Some(session) = s.app.play_session_mut() {
+                        session.status =
+                            falx_runtime::gameplay::PlayStatus::Faulted(message.clone());
+                        session.errors.push(message);
+                    }
+                });
+            }
+        }
+        true
     }
 
     pub fn status(&mut self) -> Value {
@@ -280,6 +331,10 @@ mod web {
                 .collect::<Result<Vec<_>, _>>()?;
             self.0.sync(reset, &uids)?;
             Ok(self.dispatch())
+        }
+
+        pub fn pump_play_scene(&mut self) -> Option<String> {
+            self.0.pump_play_scene().then(|| self.dispatch())
         }
 
         pub fn cancel(&mut self, uid: String) -> Result<String, String> {

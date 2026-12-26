@@ -1115,6 +1115,46 @@ pub fn asset_residency_key(project: &DirectoryProject, uid: AssetUid) -> Option<
     Some(key)
 }
 
+/// Scene UIDs in script properties are links, not instructions to open another map.
+/// Keep the full dependency graph for exports.
+pub(crate) fn exclude_scene_links(project: &DirectoryProject, deps: &mut Vec<AssetUid>) {
+    deps.retain(|uid| {
+        project
+            .registry
+            .get(*uid)
+            .is_none_or(|r| r.kind != ResourceKind::Scene)
+    });
+}
+
+fn preview_scene_dependencies(
+    project: &DirectoryProject,
+    scene: &falx_runtime::fileloader::cooked::SceneAsset,
+) -> Vec<AssetUid> {
+    use falx_runtime::ecs::fields::SubLevelSpec;
+
+    let mut deps = scene.dependencies();
+    exclude_scene_links(project, &mut deps);
+    // Explicit SubLevels and their proxies compose this map, even if a script also links them.
+    for row in &scene.entities {
+        if let Ok(Some(sub)) = row.read::<SubLevelSpec>() {
+            deps.push(sub.scene);
+            deps.extend(sub.proxy_scene);
+        }
+    }
+    deps
+}
+
+fn preview_dependencies(project: &DirectoryProject, asset: &CookedAsset) -> Vec<AssetUid> {
+    match asset {
+        CookedAsset::Scene(scene) => preview_scene_dependencies(project, scene),
+        CookedAsset::UiLayout(layout) => {
+            let mut deps = layout.dependencies();
+            exclude_scene_links(project, &mut deps);
+            deps
+        }
+        _ => asset.dependencies(),
+    }
+}
 /// Cooks only missing or changed dependency assets for `roots`, skipping any asset whose cached
 /// residency key already matches `loaded_keys` (preventing redundant `.fcook` decoding and GPU re-uploads).
 pub fn cook_closure_delta(
@@ -1186,7 +1226,7 @@ pub fn cook_preview_delta(
             let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
             cooker.cook_uid(uid, platform)?
         };
-        for dep in cooked.dependencies() {
+        for dep in preview_dependencies(project, &cooked) {
             if !visited.contains(&dep) {
                 queue.push(dep);
             }
@@ -1215,6 +1255,7 @@ fn can_cook_locally(project: &DirectoryProject, rec: &AssetRecord) -> bool {
 fn cook_streaming_queue(
     project: &mut DirectoryProject,
     mut queue: Vec<AssetUid>,
+    play_store: Option<&falx_runtime::scene::AssetStore>,
     platform: CookPlatform,
     loaded_keys: &mut BTreeMap<AssetUid, String>,
 ) -> Result<(BTreeMap<AssetUid, CookedAsset>, Vec<AssetUid>)> {
@@ -1237,7 +1278,25 @@ fn cook_streaming_queue(
             continue;
         };
         if loaded_keys.get(&uid) == Some(&cur_key) {
-            continue;
+            // A world change can evict a child texture while its material stays resident.
+            let Some(store) = play_store else { continue };
+            if store.is_resident(rec.kind, uid) {
+                match rec.kind {
+                    ResourceKind::Mesh => {
+                        if let Some((_, mesh)) = store.get_mesh_by_uid(uid) {
+                            queue.extend(mesh.dependencies());
+                        }
+                    }
+                    ResourceKind::Material => {
+                        if let Some((_, mat)) = store.get_material_by_uid(uid) {
+                            queue.extend(mat.dependencies());
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            loaded_keys.remove(&uid);
         }
         if !can_cook_locally(project, &rec) {
             if pending_seen.insert(uid) {
@@ -1249,7 +1308,7 @@ fn cook_streaming_queue(
             let mut cooker = LazyCooker::new(&mut project.files, &project.registry);
             cooker.cook_uid(uid, platform)?
         };
-        for dep in cooked.dependencies() {
+        for dep in preview_dependencies(project, &cooked) {
             if !visited.contains(&dep) {
                 queue.push(dep);
             }
@@ -1292,7 +1351,7 @@ pub fn cook_closure_streaming(
         queue.push(root);
     }
 
-    cook_streaming_queue(project, queue, platform, loaded_keys)
+    cook_streaming_queue(project, queue, None, platform, loaded_keys)
 }
 
 /// Incremental O(1) streaming dependency discovery for newly arrived cooked assets.
@@ -1307,7 +1366,18 @@ pub fn cook_new_deps_streaming(
     if roots.is_empty() {
         return Ok((BTreeMap::new(), Vec::new()));
     }
-    cook_streaming_queue(project, roots.to_vec(), platform, loaded_keys)
+    cook_streaming_queue(project, roots.to_vec(), None, platform, loaded_keys)
+}
+
+/// Resolve the map's binary dependencies after its old world has released its leases.
+pub fn cook_play_assets(
+    project: &mut DirectoryProject,
+    roots: Vec<AssetUid>,
+    store: &falx_runtime::scene::AssetStore,
+    platform: CookPlatform,
+    loaded_keys: &mut BTreeMap<AssetUid, String>,
+) -> Result<(BTreeMap<AssetUid, CookedAsset>, Vec<AssetUid>)> {
+    cook_streaming_queue(project, roots, Some(store), platform, loaded_keys)
 }
 
 /// Partitions the active scene into `WorldManifest` (`FLXWLD01`) + per-bucket `SectionAsset`s
@@ -1338,29 +1408,32 @@ pub fn cook_active_scene_streaming(
     Vec<AssetUid>,
 )> {
     let scene = project.active_scene_toml()?.editor_scene()?;
-    let roots = CookedAsset::Scene(scene.clone()).dependencies();
+    let roots = preview_scene_dependencies(project, &scene);
     let (delta, pending_remote) = cook_closure_streaming(project, &roots, platform, loaded_keys)?;
     Ok((scene, delta, pending_remote))
 }
 
-/// Hot-cooks the active scene (including live unsaved edits) plus all project scenes, Rust
-/// behaviors, `.ui.toml` layouts, fonts, and transitive dependencies for Play-In-Editor (`WORLD_PLAY`).
-pub fn cook_play_closure_streaming(
+/// Prepare live scripts and documents for one Play map. Return its binary roots separately.
+pub fn cook_play_map(
     project: &mut DirectoryProject,
+    target: AssetUid,
     platform: CookPlatform,
-    loaded_keys: &mut BTreeMap<AssetUid, String>,
 ) -> Result<(
     falx_runtime::fileloader::cooked::SceneAsset,
     BTreeMap<AssetUid, CookedAsset>,
     Vec<AssetUid>,
 )> {
-    let mut active_scene = project.active_scene_toml()?.to_cooked()?;
-    active_scene.lighting_path = project.settings.lighting_path;
-    active_scene.post_process = project.settings.post_process;
+    let mut target_scene = None;
     let mut assets = BTreeMap::new();
     let mut roots = Vec::new();
-    let mut queue =
-        falx_build::cook::collect_project_export_roots(&project.manifest, &project.registry);
+    let mut queue = project.manifest.referenced_uids();
+    queue.retain(|uid| {
+        project
+            .registry
+            .get(*uid)
+            .is_some_and(|r| r.kind != ResourceKind::Scene)
+    });
+    queue.push(target);
     let mut visited = std::collections::BTreeSet::new();
     while let Some(uid) = queue.pop() {
         if !visited.insert(uid) {
@@ -1371,7 +1444,7 @@ pub fn cook_play_closure_streaming(
             .get(uid)
             .ok_or_else(|| Error(format!("missing Play asset {uid}")))?;
         let mut asset = if uid == project.active_scene {
-            CookedAsset::Scene(active_scene.clone())
+            CookedAsset::Scene(project.active_scene_toml()?.to_cooked()?)
         } else if matches!(
             rec.kind,
             ResourceKind::Scene | ResourceKind::UiLayout | ResourceKind::Behavior
@@ -1392,17 +1465,15 @@ pub fn cook_play_closure_streaming(
         if let CookedAsset::Scene(sc) = &mut asset {
             sc.lighting_path = project.settings.lighting_path;
             sc.post_process = project.settings.post_process;
-            if uid == project.active_scene {
-                active_scene = sc.clone();
+            if uid == target {
+                target_scene = Some(sc.clone());
             }
         }
-        queue.extend(asset.dependencies());
+        queue.extend(preview_dependencies(project, &asset));
         assets.insert(uid, asset);
     }
-    // Keep the active source and all live UI instances out of the preview residency cache.
-    let (cold, pending_remote) = cook_new_deps_streaming(project, &roots, platform, loaded_keys)?;
-    assets.extend(cold);
-    Ok((active_scene, assets, pending_remote))
+    let scene = target_scene.ok_or_else(|| Error(format!("missing Play scene {target}")))?;
+    Ok((scene, assets, roots))
 }
 
 /// Decodes a streamed `.fcook` asset via `CookedAsset::decode_auto`, records its residency key,
@@ -1418,7 +1489,7 @@ pub fn decode_cooked_asset_for_project(
         loaded_keys.insert(uid, key);
     }
     let mut deps = Vec::new();
-    for dep in cooked.dependencies() {
+    for dep in preview_dependencies(project, &cooked) {
         let Some(rec) = project.registry.get(dep) else {
             continue;
         };
@@ -1446,7 +1517,7 @@ pub fn cook_active_scene_delta(
     BTreeMap<AssetUid, CookedAsset>,
 )> {
     let scene = project.active_scene_toml()?.editor_scene()?;
-    let roots = CookedAsset::Scene(scene.clone()).dependencies();
+    let roots = preview_scene_dependencies(project, &scene);
     let delta = cook_closure_delta(project, &roots, platform, loaded_keys)?;
     Ok((scene, delta))
 }

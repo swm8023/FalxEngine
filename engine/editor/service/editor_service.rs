@@ -2036,13 +2036,9 @@ mod tests {
         let undo_len_before_play = editor.undo.len();
 
         // Hot-cook into Application WORLD_MAIN + isolated WORLD_PLAY.
-        let mut loaded = BTreeMap::new();
-        let (scene, cooked, _) = asset_ops::cook_play_closure_streaming(
-            &mut editor.project,
-            CookPlatform::Pc,
-            &mut loaded,
-        )
-        .unwrap();
+        let target = editor.project.active_scene;
+        let (scene, cooked, _) =
+            asset_ops::cook_play_map(&mut editor.project, target, CookPlatform::Pc).unwrap();
         let batch: Vec<_> = cooked.into_iter().map(|(u, a)| (u, Arc::new(a))).collect();
         let mut app = Application::default();
         app.assets.load_cooked_batch(&batch);
@@ -2746,6 +2742,34 @@ mod tests {
                 .get("preview_rgba")
                 .is_none()
         );
+
+        // Returning to a map must recheck textures even when their material is still resident.
+        let store = falx_runtime::scene::AssetStore::default();
+        store.upsert_cooked(mat_uid, &native_delta[&mat_uid]);
+        let (asset, _) = asset_ops::decode_cooked_asset_for_project(
+            &boot_proj,
+            tex_uid,
+            &tex_fcook,
+            &mut loaded_keys,
+        )
+        .unwrap();
+        store.upsert_cooked_owned(tex_uid, asset);
+        for evicted in [false, true] {
+            if evicted {
+                use falx_runtime::fileloader::uid::ResourceKind;
+                assert!(store.evict_uid(ResourceKind::Texture, tex_uid));
+            }
+            let (delta, pending) = asset_ops::cook_play_assets(
+                &mut boot_proj,
+                vec![mat_uid],
+                &store,
+                CookPlatform::Web,
+                &mut loaded_keys,
+            )
+            .unwrap();
+            assert!(delta.is_empty());
+            assert_eq!(pending, if evicted { vec![tex_uid] } else { vec![] });
+        }
 
         // Applying streamed cooked mesh bytes via decode_auto discovers its embedded material dep.
         let (decoded, new_deps) = asset_ops::decode_cooked_asset_for_project(

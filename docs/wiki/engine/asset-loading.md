@@ -210,6 +210,8 @@ sequenceDiagram
 3. **后台并行解压与零拷贝入库**：浏览器文件适配器通过 Transferable `ArrayBuffer` 将收到的 `FLXZ0001` 缓冲零拷贝移交给 [zstd-pool.js](../../../engine/launchers/web/host/zstd-pool.js) 中的 `4~6` 个 [zstd-worker.js](../../../engine/launchers/web/host/zstd-worker.js) 并行解压。解压完成后，`FLXTEX01` 纹理经 `try_upload_input_texture_zero_copy` 直接解析借用切片并上传 WebGPU；非纹理资产经 `hot_swap_asset_owned` 写入 `AssetStore`，并由 `cook_new_deps_streaming` 仅对新到达资产的直接依赖做 O(1) 增量发现，持续向队列补充下游资产，直至 `assetsSettled === "true"`。
 4. **贴图编辑器按需预览闭环**：由于场景 Web 贴图上传 GPU 后已释放 CPU 像素，双击某张贴图打开贴图编辑器时，[editor_texture_mip](../../../engine/editor/web/editor_web.rs) 依次查询 `AssetStore` 与有界工作缓冲 `TEXTURE_VARIANTS`（上限 `128 MiB`，始终保留最近打开的一张）。未命中时，`ProjectClient.inspectTexture` 以高优先级接入同一请求队列：若该贴图正在流式加载，则直接复用该请求并标记 `retainPreview`；否则单次拉取该 `.fcook` 并写入 `TEXTURE_VARIANTS`。随后切换 Mip 层级、RGBA 通道与缩放都在本地完成，不触发重复网络请求；保存 `.meta` 或重新扫描工程时，对应条目立即失效。
 
+[编辑器收集依赖](../../../engine/editor/asset_ops.rs)时保留脚本和 UI 中的独立关卡链接。引导数据仍包含其他关卡的文本和注册信息。打开当前地图或点击 Play 时，链接目标独有的模型、贴图等不会加入下载队列。手动打开目标地图或在 Play 中调用 `ctx.load_scene(...)` 后才加载它们。显式挂载的 `falx.sub_level` 和代理场景仍参与当前地图的依赖收集。[导出流程](../../../engine/tools/resource-build/cook.rs)仍收集所有地图。
+
 ### 模式 2　独立 Web 完整包（`falx-web-server` + `falx-web`）
 
 `falx-cli export --platform web` 输出的独立部署包包含 `FalxWebServer.exe`（或 `falx-web-server`）、Web 播放器静态文件（含 `runtime_bg.wasm` 与共享的 `zstd-decoder_bg.wasm` / `zstd-worker.js` / `zstd-pool.js`）、`boot.json`、`shaders.fshader`、`paks.json` 与 `*.fpak` v3。运行时加载流程如下：
