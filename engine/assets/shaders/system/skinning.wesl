@@ -1,4 +1,5 @@
 // The vertex stream is tightly packed, with no padding between vec3 attributes.
+@shader(domain(compute), hidden)
 struct Influence {
     joints: vec4u,
     weights: vec4f,
@@ -16,6 +17,7 @@ fn safe_unit(v: vec3f, fallback: vec3f) -> vec3f {
     return select(fallback, normalize(v), dot(v,v)>1e-16);
 }
 
+@pass(role(skinning), name(deform))
 @compute @workgroup_size(64)
 fn skin_main(@builtin(global_invocation_id) thread: vec3u) {
     let i = thread.x;

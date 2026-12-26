@@ -2,6 +2,7 @@ import falx::shading::aces_filmic;
 
 // One pipeline per entry point. Reflection keeps only that pass's resources.
 // size and jitter refer to the full-resolution target, even for smaller passes.
+@shader(domain(post_process), hidden)
 struct Post {
     inv_vp: mat4x4<f32>,
     prev_vp: mat4x4<f32>,
@@ -65,6 +66,7 @@ fn vertex_main(@builtin(vertex_index) vertex: u32) -> Screen {
 
 // Keep an opaque HDR snapshot only when there is a transmitting surface.
 // Store 1 - depth to retain precision at distance in the half float alpha.
+@pass(role(opaque_snapshot), name(transmission), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn opaque_snapshot(input: Screen) -> @location(0) vec4<f32> {
     let p = vec2<i32>(input.position.xy);
@@ -185,6 +187,7 @@ fn ao_slice(horizons: vec2<f32>, proj: vec2<f32>, v: vec3<f32>, tangent: vec3<f3
     return vec4<f32>(vis, bv * v + bt * tangent);
 }
 
+@pass(role(post_ao), name(ao), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_ao(input: Screen) -> @location(0) vec4<f32> {
     let p = pixel(input.uv);
@@ -249,6 +252,7 @@ fn post_ao(input: Screen) -> @location(0) vec4<f32> {
     return vec4<f32>(clamp(visibility / f32(slices), 0.0, 1.0), min(z, 65504.0), oct_encode(bent));
 }
 
+@pass(role(post_denoise), name(denoise), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_denoise(input: Screen) -> @location(0) vec4<f32> {
     let p = pixel(input.uv);
@@ -386,6 +390,7 @@ fn dust_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) inst
     return Dust(vec4<f32>(clip.xy + delta, clip.zw), xy, radiance);
 }
 
+@pass(role(post_dust), name(dust), vertex(dust_vertex), cull(none), depth_write(false))
 @fragment
 fn post_dust(input: Dust) -> @location(0) vec4<f32> {
     let dz = view_depth(depth_at(vec2<i32>(input.position.xy))) - view_depth(input.position.z);
@@ -408,6 +413,7 @@ fn inside_length(ray: vec3<f32>, distance: f32) -> f32 {
 
 // This draw shares the sky pass, before both refraction and translucency.
 // Keep the exterior medium behind interior glass, decals and flames.
+@pass(role(post_exterior), name(exterior), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_exterior(input: Screen) -> @location(0) vec4<f32> {
     let world = unproject(input.uv, depth_at(pixel(input.uv)));
@@ -419,6 +425,7 @@ fn post_exterior(input: Screen) -> @location(0) vec4<f32> {
 
 // Integrate sun visibility in light space. Each step is one unfiltered
 // depth fetch. Jitter the segments only when there is temporal accumulation.
+@pass(role(post_scatter), name(scatter), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_scatter(input: Screen) -> @location(0) vec4<f32> {
     let p = pixel(input.uv);
@@ -449,6 +456,7 @@ fn post_scatter(input: Screen) -> @location(0) vec4<f32> {
     return vec4<f32>(accumulated.x / accumulated.y, distance, 0.0, 1.0);
 }
 
+@pass(role(post_fog), name(fog), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_fog(input: Screen) -> @location(0) vec4<f32> {
     let p = pixel(input.uv);
@@ -508,6 +516,7 @@ fn history_color(uv: vec2<f32>, speed: f32) -> vec3<f32> {
     return (s + (x0*w0.x+x3*w3.x)*w12.y + (y0*w0.y+y3*w3.y)*w12.x) / total;
 }
 
+@pass(role(post_taa), name(taa), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_taa(input: Screen) -> @location(0) vec4<f32> {
     let p = pixel(input.uv);
@@ -586,6 +595,7 @@ fn post_taa(input: Screen) -> @location(0) vec4<f32> {
 const LOG_MIN = -15.0;
 const BIN_EV = 0.5;
 
+@pass(role(post_histogram), name(histogram), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_histogram(input: Screen) -> @location(0) vec4<f32> {
     let bin = floor(input.position.x);
@@ -604,6 +614,7 @@ fn post_histogram(input: Screen) -> @location(0) vec4<f32> {
     return vec4<f32>(count, 0.0, 0.0, 1.0);
 }
 
+@pass(role(post_adapt), name(adapt), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_adapt(input: Screen) -> @location(0) vec4<f32> {
     var total = 0.0;
@@ -650,6 +661,7 @@ fn scene_sample(uv: vec2<f32>) -> vec3<f32> {
 
 // Downsample HDR radiance with its signed circle of confusion. Preserve
 // thin foreground silhouettes instead of averaging a near and a far CoC.
+@pass(role(post_lens), name(lens), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_lens(input: Screen) -> @location(0) vec4<f32> {
     let origin = vec2<i32>(input.position.xy) * 2;
@@ -671,6 +683,7 @@ fn post_lens(input: Screen) -> @location(0) vec4<f32> {
 
 // Sample a disk in half resolution. Centre samples and bilinear taps avoid
 // the bright pinholes produced by sparse point sampling at large apertures.
+@pass(role(post_bokeh), name(bokeh), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_bokeh(input: Screen) -> @location(0) vec4<f32> {
     let p = vec2<i32>(input.position.xy);
@@ -708,6 +721,7 @@ fn post_bokeh(input: Screen) -> @location(0) vec4<f32> {
     return vec4<f32>(mix(far_color, near_color, coverage), coverage);
 }
 
+@pass(role(post_dof), name(dof), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_dof(input: Screen) -> @location(0) vec4<f32> {
     let p = pixel(input.uv);
@@ -725,6 +739,7 @@ fn post_dof(input: Screen) -> @location(0) vec4<f32> {
     return vec4<f32>(mix(focus, disk.rgb, weight), 1.0);
 }
 
+@pass(role(post_motion), name(motion), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_motion(input: Screen) -> @location(0) vec4<f32> {
     let uv = input.uv;
@@ -771,6 +786,7 @@ fn extract_light(rgb: vec3<f32>, threshold: f32, knee: f32) -> vec3<f32> {
     return rgb * (max(peak - threshold, soft) / max(peak, 1e-6));
 }
 
+@pass(role(post_bright), name(bright), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_bright(input: Screen) -> @location(0) vec4<f32> {
     let gain = scene_gain();
@@ -820,11 +836,13 @@ fn tent(uv: vec2<f32>, radius: f32) -> vec3<f32> {
     return (4.0 * scene_sample(uv) + 2.0 * edges + corners) / 16.0;
 }
 
+@pass(role(post_down), name(down), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_down(input: Screen) -> @location(0) vec4<f32> {
     return vec4<f32>(tent(input.uv, 1.0), 1.0);
 }
 
+@pass(role(post_up), name(up), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_up(input: Screen) -> @location(0) vec4<f32> {
     let fine = textureSampleLevel(aux, post_sampler, input.uv, 0.0).rgb;
@@ -876,6 +894,7 @@ fn log_luma(rgb: vec3<f32>) -> f32 {
     return clamp(log2(max(dot(rgb,LUMA), 0.000001) / 0.18), -16., 16.);
 }
 
+@pass(role(post_moments), name(moments), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_moments(input: Screen) -> @location(0) vec4<f32> {
     let gain = scene_gain();
@@ -893,6 +912,7 @@ fn post_moments(input: Screen) -> @location(0) vec4<f32> {
 // Fit an affine response in each local neighborhood. Large variance keeps
 // the original edges. Averaging the coefficients instead of pixel values
 // allows the full-resolution signal to guide the reconstruction.
+@pass(role(post_guided), name(guided), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_guided(input: Screen) -> @location(0) vec4<f32> {
     let stride = max(post.size.y*post.local_ev.w*0.0025, 3.) / post.size.xy;
@@ -972,6 +992,7 @@ fn display_at(uv: vec2<f32>, exposure: f32, balance: vec3<f32>) -> vec3<f32> {
     return aces_filmic(max(rgb, vec3<f32>(0.0)));
 }
 
+@pass(role(post_color), name(color), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_color(input: Screen) -> @location(0) vec4<f32> {
     var balance = vec3<f32>(1.0);
@@ -1009,6 +1030,7 @@ fn grain(p: vec2<f32>, frame: f32) -> f32 {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y) - 0.5;
 }
 
+@pass(role(post_final), name(final_out), vertex(vertex_main), cull(none), depth_write(false))
 @fragment
 fn post_final(input: Screen) -> @location(0) vec4<f32> {
     let uv = input.uv;

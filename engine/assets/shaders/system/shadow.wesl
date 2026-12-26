@@ -5,9 +5,11 @@
 
 import falx::scene_common::{ShadowView, Object, transform_world_position};
 
+@shader(domain(system), hidden)
 @group(0) @binding(0) var<uniform> shadow: ShadowView;
 @group(2) @binding(0) var<storage, read> objects: array<Object>;
 
+@pass(role(shadow_depth), name(shadow), cull(back), depth_write(true))
 @vertex
 fn vertex_main(
     @location(0) position: vec3<f32>,

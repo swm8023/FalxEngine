@@ -4,16 +4,19 @@
 use crate::{
     Result, ShaderTarget,
     assets::native::{compile_dxil, dx12_options_v2, spirv_options_v2},
-    frontend::{ParsedSurfaceShader, ShaderCompileDiagnostic, parse_surface_wesl},
-    scope::{compile_specialized_stage, infer_pass_keyword_scope, reflect_variant_capabilities},
-    stripper::{ShaderHeaderV2, default_shader_uid_for_path},
+    frontend::{KeywordDecl, ParsedSurfaceShader, ShaderCompileDiagnostic, parse_surface_wesl},
+    scope::{
+        compile_specialized_stage, infer_entries_keyword_scope, infer_pass_keyword_scope,
+        reflect_variant_capabilities,
+    },
+    stripper::ShaderHeaderV2,
     synthesize::synthesize_surface_passes,
     translate,
 };
 use falx_runtime::fileloader::{
     shader::{Binding, BindingKind, Stage, VariantValue},
     shader_v2::{
-        CompiledStageRef, CompiledVariant, ShaderCapabilities, ShaderDomain, ShaderEntry,
+        CompiledStageRef, CompiledVariant, ShaderCapabilities, ShaderEntry,
         ShaderLibraryV2, ShaderUiSchema, StageBlob, compute_variant_key_hash,
     },
     uid::AssetUid,
@@ -221,54 +224,21 @@ fn emit_stage_blob(
     }
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
-struct SystemVariantDecl {
-    #[serde(default)]
-    values: Vec<VariantValue>,
-    default: VariantValue,
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-struct SystemPassDecl {
-    role: String,
-    #[serde(default)]
-    vertex: Option<String>,
-    #[serde(default)]
-    fragment: Option<String>,
-    #[serde(default)]
-    compute: Option<String>,
-    #[serde(default)]
-    variants: Vec<String>,
-    #[serde(default)]
-    cull: Option<String>,
-    #[serde(default)]
-    depth_write: Option<bool>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-struct SystemShaderManifest {
-    #[serde(default)]
-    uid: Option<String>,
-    name: String,
-    source: String,
-    #[serde(default)]
-    variants: BTreeMap<String, SystemVariantDecl>,
-    passes: BTreeMap<String, SystemPassDecl>,
-}
-
-fn expand_system_variants(
-    pass: &SystemPassDecl,
-    decls: &BTreeMap<String, SystemVariantDecl>,
+fn expand_non_surface_variants(
+    scope_kws: &[String],
+    decls: &[KeywordDecl],
 ) -> Vec<BTreeMap<String, VariantValue>> {
     let mut combos = vec![BTreeMap::new()];
-    for name in &pass.variants {
-        let Some(decl) = decls.get(name) else {
+    for name in scope_kws {
+        let Some(decl) = decls.iter().find(|k| k.name == *name) else {
             continue;
         };
-        let vals = if decl.values.is_empty() {
-            vec![decl.default.clone()]
+        let vals = if !decl.allowed_values.is_empty() {
+            decl.allowed_values.clone()
+        } else if decl.is_bool {
+            vec![VariantValue::Bool(false), VariantValue::Bool(true)]
         } else {
-            decl.values.clone()
+            vec![decl.default_value.clone()]
         };
         let mut next = Vec::with_capacity(combos.len() * vals.len());
         for base in &combos {
@@ -283,43 +253,34 @@ fn expand_system_variants(
     combos
 }
 
-fn compile_system_shader_v2(
+fn compile_non_surface_shader_v2(
     root: &Path,
     sources: &ProjectSources,
     req: &ShaderCompileRequestV2,
-    manifest_text: &str,
+    header: &ShaderHeaderV2,
+    uid: AssetUid,
+    source_path: &str,
+    parsed: &ParsedSurfaceShader,
     target: ShaderTarget,
 ) -> std::result::Result<SingleShaderBuildResult, ShaderCompileDiagnostic> {
-    let manifest: SystemShaderManifest = toml::from_str(manifest_text).map_err(|e| {
-        ShaderCompileDiagnostic {
-            file: req.manifest_path.clone(),
+    if parsed.explicit_passes.is_empty() {
+        return Err(ShaderCompileDiagnostic {
+            file: source_path.to_owned(),
             line: 1,
             column: 1,
-            message: format!("invalid system shader manifest: {e}"),
-        }
-    })?;
-    let uid = match &manifest.uid {
-        Some(raw) => AssetUid::parse(raw).map_err(|e| ShaderCompileDiagnostic {
-            file: req.manifest_path.clone(),
-            line: 1,
-            column: 1,
-            message: format!("invalid uid '{raw}': {e}"),
-        })?,
-        None => default_shader_uid_for_path(&req.manifest_path),
-    };
-    let source_path = resolve_rel(&req.manifest_path, &manifest.source);
-    let wesl_text = read_text(root, sources, &source_path).map_err(|e| ShaderCompileDiagnostic {
-        file: source_path.clone(),
-        line: 1,
-        column: 1,
-        message: e.to_string(),
-    })?;
+            message: format!(
+                "non-surface shader '{}' (domain '{}') requires at least one @pass(role(...)) entry function",
+                header.name,
+                parsed.domain.as_str()
+            ),
+        });
+    }
 
     let mut resolver = VirtualResolver::new();
     for origin in [PathOrigin::Package("falx".into()), PathOrigin::Absolute] {
         mount_dir_wesl(&root.join(crate::ENGINE_SHADER_DIR), origin, &mut resolver).map_err(
             |e| ShaderCompileDiagnostic {
-                file: source_path.clone(),
+                file: source_path.to_owned(),
                 line: 1,
                 column: 1,
                 message: format!("failed to mount engine shaders: {e}"),
@@ -333,39 +294,11 @@ fn compile_system_shader_v2(
             resolver.add_module(ModulePath::new(PathOrigin::Absolute, comps), Cow::Owned(text.to_owned()));
         }
     }
-    let root_stem = source_path
-        .strip_prefix("engine/")
-        .unwrap_or(&source_path);
+    let root_stem = source_path.strip_prefix("engine/").unwrap_or(source_path);
     let root_stem = root_stem.strip_suffix(".wesl").unwrap_or(root_stem);
     let root_comps: Vec<String> = root_stem.split('/').map(str::to_owned).collect();
     let root_mod = ModulePath::new(PathOrigin::Absolute, root_comps);
-    resolver.add_module(root_mod.clone(), Cow::Owned(wesl_text.clone()));
-
-    let pass_roles: Vec<&str> = manifest.passes.values().map(|p| p.role.as_str()).collect();
-    let system_domain = ShaderDomain::infer_from_roles(&pass_roles);
-    let dummy_parsed = ParsedSurfaceShader {
-        source_path: source_path.clone(),
-        cleaned_wesl: wesl_text,
-        header_line_offset: 0,
-        domain: system_domain,
-        hidden: true,
-        category: None,
-        shading_model: falx_runtime::fileloader::shader_v2::ShadingModelId::Unlit,
-        lock_static_switches: true,
-        default_render_state: falx_runtime::fileloader::material_v2::MaterialRenderState::default(),
-        layout: falx_runtime::fileloader::shader_v2::MaterialLayout::default(),
-        ui_schema: ShaderUiSchema {
-            shader_uid: uid,
-            display_name: manifest.name.clone(),
-            domain: system_domain,
-            hidden: true,
-            category: None,
-            ..Default::default()
-        },
-        keywords: Vec::new(),
-        hooks: Default::default(),
-        extra_passes: Vec::new(),
-    };
+    resolver.add_module(root_mod.clone(), Cow::Owned(parsed.cleaned_wesl.clone()));
 
     let mut blobs: Vec<StageBlob> = Vec::new();
     let mut intern_blob = |blob: StageBlob| -> u32 {
@@ -381,39 +314,40 @@ fn compile_system_shader_v2(
     let mut inferred_pass_keywords = BTreeMap::new();
     let mut raw_stage_count = 0usize;
 
-    for (pass_name, pass) in &manifest.passes {
-        let mut scope_kws = pass.variants.clone();
+    for pass in &parsed.explicit_passes {
+        let mut stage_entries: Vec<(Stage, &str)> = Vec::new();
+        if let Some(cs) = pass.compute_entry.as_deref() {
+            stage_entries.push((Stage::Compute, cs));
+        } else {
+            if let Some(vs) = pass.vertex_entry.as_deref() {
+                stage_entries.push((Stage::Vertex, vs));
+            }
+            if let Some(fs) = pass.fragment_entry.as_deref() {
+                stage_entries.push((Stage::Fragment, fs));
+            }
+        }
+        let mut scope_kws =
+            infer_entries_keyword_scope(&resolver, &root_mod, &stage_entries, parsed)?;
         scope_kws.sort();
-        inferred_pass_keywords.insert(pass_name.clone(), scope_kws.clone());
-        let combos = expand_system_variants(pass, &manifest.variants);
-        let mut rstate = falx_runtime::fileloader::material_v2::MaterialRenderState::default();
-        if let Some(c) = &pass.cull {
-            rstate.cull = match c.to_ascii_lowercase().as_str() {
-                "none" | "off" => falx_runtime::fileloader::material_v2::MaterialCullMode::None,
-                "front" => falx_runtime::fileloader::material_v2::MaterialCullMode::Front,
-                _ => falx_runtime::fileloader::material_v2::MaterialCullMode::Back,
-            };
-        }
-        if let Some(dw) = pass.depth_write {
-            rstate.depth_write = dw;
-        }
+        inferred_pass_keywords.insert(pass.pass_name.clone(), scope_kws.clone());
+        let combos = expand_non_surface_variants(&scope_kws, &parsed.keywords);
 
         for vals in combos {
-            let key_hash = compute_variant_key_hash(pass_name, &vals, Some(&scope_kws));
+            let key_hash = compute_variant_key_hash(&pass.pass_name, &vals, Some(&scope_kws));
             let mut compiled_stages = Vec::new();
-            let all_bindings = if let Some(cs_entry) = &pass.compute {
+            let all_bindings = if let Some(cs_entry) = &pass.compute_entry {
                 let cs = compile_specialized_stage(
                     &resolver,
                     &root_mod,
                     Stage::Compute,
                     cs_entry,
                     &vals,
-                    &dummy_parsed,
+                    parsed,
                 )?;
                 let bindings = cs.bindings.clone();
-                let blob = emit_stage_blob(root, &source_path, &pass.role, &bindings, &cs, target)
+                let blob = emit_stage_blob(root, source_path, &pass.role, &bindings, &cs, target)
                     .map_err(|e| ShaderCompileDiagnostic {
-                        file: source_path.clone(),
+                        file: source_path.to_owned(),
                         line: 1,
                         column: 1,
                         message: e.to_string(),
@@ -429,11 +363,11 @@ fn compile_system_shader_v2(
                 });
                 bindings
             } else {
-                let vs_entry = pass.vertex.as_deref().ok_or_else(|| ShaderCompileDiagnostic {
-                    file: req.manifest_path.clone(),
+                let vs_entry = pass.vertex_entry.as_deref().ok_or_else(|| ShaderCompileDiagnostic {
+                    file: source_path.to_owned(),
                     line: 1,
                     column: 1,
-                    message: format!("pass '{pass_name}' requires either `compute` or `vertex`"),
+                    message: format!("pass '{}' requires either compute or vertex entry", pass.pass_name),
                 })?;
                 let vs = compile_specialized_stage(
                     &resolver,
@@ -441,27 +375,29 @@ fn compile_system_shader_v2(
                     Stage::Vertex,
                     vs_entry,
                     &vals,
-                    &dummy_parsed,
+                    parsed,
                 )?;
-                let fs = match &pass.fragment {
+                let fs = match &pass.fragment_entry {
                     Some(fs_entry) => Some(compile_specialized_stage(
                         &resolver,
                         &root_mod,
                         Stage::Fragment,
                         fs_entry,
                         &vals,
-                        &dummy_parsed,
+                        parsed,
                     )?),
                     None => None,
                 };
-                let bindings = merge_stage_bindings(&vs.bindings, fs.as_ref().map(|f| f.bindings.as_slice()));
-                let vs_blob = emit_stage_blob(root, &source_path, &pass.role, &bindings, &vs, target)
-                    .map_err(|e| ShaderCompileDiagnostic {
-                        file: source_path.clone(),
-                        line: 1,
-                        column: 1,
-                        message: e.to_string(),
-                    })?;
+                let bindings =
+                    merge_stage_bindings(&vs.bindings, fs.as_ref().map(|f| f.bindings.as_slice()));
+                let vs_blob =
+                    emit_stage_blob(root, source_path, &pass.role, &bindings, &vs, target)
+                        .map_err(|e| ShaderCompileDiagnostic {
+                            file: source_path.to_owned(),
+                            line: 1,
+                            column: 1,
+                            message: e.to_string(),
+                        })?;
                 raw_stage_count += 1;
                 compiled_stages.push(CompiledStageRef {
                     kind: Stage::Vertex,
@@ -472,14 +408,20 @@ fn compile_system_shader_v2(
                     workgroup_size: vs.workgroup_size,
                 });
                 if let Some(fs_stage) = fs {
-                    let fs_blob =
-                        emit_stage_blob(root, &source_path, &pass.role, &bindings, &fs_stage, target)
-                            .map_err(|e| ShaderCompileDiagnostic {
-                                file: source_path.clone(),
-                                line: 1,
-                                column: 1,
-                                message: e.to_string(),
-                            })?;
+                    let fs_blob = emit_stage_blob(
+                        root,
+                        source_path,
+                        &pass.role,
+                        &bindings,
+                        &fs_stage,
+                        target,
+                    )
+                    .map_err(|e| ShaderCompileDiagnostic {
+                        file: source_path.to_owned(),
+                        line: 1,
+                        column: 1,
+                        message: e.to_string(),
+                    })?;
                     raw_stage_count += 1;
                     compiled_stages.push(CompiledStageRef {
                         kind: Stage::Fragment,
@@ -494,49 +436,49 @@ fn compile_system_shader_v2(
             };
 
             variants.push(CompiledVariant {
-                pass: pass_name.clone(),
+                pass: pass.pass_name.clone(),
                 role: pass.role.clone(),
                 variant_key_hash: key_hash,
                 values: vals,
                 bindings: all_bindings,
                 stages: compiled_stages,
                 capabilities: ShaderCapabilities::default(),
-                default_render_state: rstate,
+                default_render_state: pass.render_state,
             });
         }
     }
 
     let unique_blob_count = blobs.len();
     let mut default_keywords = BTreeMap::new();
-    for (name, decl) in &manifest.variants {
-        default_keywords.insert(name.clone(), decl.default.clone());
+    for kw in &parsed.keywords {
+        default_keywords.insert(kw.name.clone(), kw.default_value.clone());
     }
     Ok(SingleShaderBuildResult {
         entry: ShaderEntry {
             uid,
             path: req.manifest_path.clone(),
-            name: manifest.name,
-            domain: system_domain,
-            hidden: true,
-            category: None,
-            shading_model: falx_runtime::fileloader::shader_v2::ShadingModelId::Unlit,
+            name: header.name.clone(),
+            domain: parsed.domain,
+            hidden: parsed.hidden,
+            category: parsed.category.clone(),
+            shading_model: parsed.shading_model,
             lock_static_switches: true,
-            default_render_state: falx_runtime::fileloader::material_v2::MaterialRenderState::default(),
-            layout: falx_runtime::fileloader::shader_v2::MaterialLayout::default(),
+            default_render_state: parsed.default_render_state,
+            layout: parsed.layout.clone(),
             inferred_pass_keywords,
             default_keywords,
             extra_passes: Vec::new(),
             variants,
         },
         blobs,
-        ui_schema: dummy_parsed.ui_schema,
+        ui_schema: parsed.ui_schema.clone(),
         raw_stage_count,
         unique_blob_count,
     })
 }
 
-/// Compiles a single 2.0 Surface Shader (or explicit `[passes.*]` engine system shader) into
-/// `FLXSHD02` format. Returns structured `ShaderCompileDiagnostic` on source/budget errors.
+/// Compiles a single 2.0 Surface or non-Surface single-file `.wesl` shader into `FLXSHD02` format.
+/// Returns structured `ShaderCompileDiagnostic` on legacy `[passes.*]`/`[variants.*]` manifests or source errors.
 pub fn compile_single_shader_v2(
     root: &Path,
     sources: &ProjectSources,
@@ -551,8 +493,13 @@ pub fn compile_single_shader_v2(
             message: e.to_string(),
         }
     })?;
-    if manifest_text.contains("[passes.") {
-        return compile_system_shader_v2(root, sources, req, &manifest_text, target);
+    if manifest_text.contains("[passes.") || manifest_text.contains("[variants.") {
+        return Err(ShaderCompileDiagnostic {
+            file: req.manifest_path.clone(),
+            line: 1,
+            column: 1,
+            message: "legacy '[passes.*]' / '[variants.*]' manifest format has been retired; use a 2-line ShaderHeaderV2 (.shader.toml) with '@shader(domain(...), hidden)', '@keyword'/'@enum_keyword', and '@pass(role(...))' in the .wesl file".into(),
+        });
     }
     let header = ShaderHeaderV2::parse(&manifest_text, &req.manifest_path).map_err(|e| {
         ShaderCompileDiagnostic {
@@ -582,6 +529,20 @@ pub fn compile_single_shader_v2(
 
     let parsed: ParsedSurfaceShader =
         parse_surface_wesl(uid, &header.name, &source_path, &wesl_text)?;
+    if !parsed.explicit_passes.is_empty()
+        || (!parsed.domain.is_surface() && !parsed.hooks.eval_surface)
+    {
+        return compile_non_surface_shader_v2(
+            root,
+            sources,
+            req,
+            &header,
+            uid,
+            &source_path,
+            &parsed,
+            target,
+        );
+    }
 
     // Build virtual resolver mounting engine `falx::*`, project `.wesl`, cleaned user surface, and synthesized passes.
     let mut resolver = VirtualResolver::new();

@@ -1,29 +1,2 @@
 name = "GeometryPrepass"
 source = "velocity.wesl"
-
-[passes.velocity-opaque]
-role = "velocity_opaque"
-vertex = "vertex_velocity_opaque"
-fragment = "motion_opaque"
-cull = "back"
-depth_write = true
-
-[passes.velocity-skinned-opaque]
-role = "velocity_skinned_opaque"
-vertex = "vertex_velocity_skinned_opaque"
-fragment = "motion_opaque"
-cull = "back"
-depth_write = true
-
-[passes.pre-depth-opaque]
-role = "pre_depth_opaque"
-vertex = "vertex_pre_depth_opaque"
-cull = "back"
-depth_write = true
-
-[passes.pre-depth-planar-opaque]
-role = "pre_depth_planar_opaque"
-vertex = "vertex_planar_opaque"
-fragment = "coverage_planar_opaque"
-cull = "back"
-depth_write = true

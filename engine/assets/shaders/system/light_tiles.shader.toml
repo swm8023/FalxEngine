@@ -1,5 +1,2 @@
 name = "LightTiles"
 source = "light_tiles.wesl"
-[passes.build_light_tiles]
-role = "build_light_tiles"
-compute = "tile_main"

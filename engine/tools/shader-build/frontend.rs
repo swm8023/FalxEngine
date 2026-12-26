@@ -77,6 +77,18 @@ pub struct ExtraPassEntry {
     pub fragment_fn: Option<String>,
 }
 
+/// Explicit non-Surface pass entry declared via `@pass(role(...), ...)` on a `@vertex`,
+/// `@fragment`, or `@compute` entry function.
+#[derive(Clone, Debug)]
+pub struct ExplicitPassDecl {
+    pub pass_name: String,
+    pub role: String,
+    pub vertex_entry: Option<String>,
+    pub fragment_entry: Option<String>,
+    pub compute_entry: Option<String>,
+    pub render_state: MaterialRenderState,
+}
+
 #[derive(Clone, Debug)]
 pub struct ParsedSurfaceShader {
     pub source_path: String,
@@ -94,6 +106,7 @@ pub struct ParsedSurfaceShader {
     pub keywords: Vec<KeywordDecl>,
     pub hooks: HookPresence,
     pub extra_passes: Vec<ExtraPassEntry>,
+    pub explicit_passes: Vec<ExplicitPassDecl>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -363,7 +376,7 @@ fn parse_named_call_arg(expr: &Expression) -> Option<(String, Vec<&Expression>)>
 
 struct ShaderHeaderAttrs {
     domain: Option<ShaderDomain>,
-    hidden: bool,
+    hidden: Option<bool>,
     category: Option<String>,
 }
 
@@ -410,7 +423,7 @@ fn parse_render_state_from_args(
             "hidden" => {
                 let b = vals.first().and_then(|e| expr_to_bool(e)).unwrap_or(true);
                 if let Some(meta) = shader_meta.as_deref_mut() {
-                    meta.hidden = b;
+                    meta.hidden = Some(b);
                 }
             }
             "category" => {
@@ -513,7 +526,7 @@ fn parse_render_state_from_args(
                 // Allow shorthand shading model name directly inside @shader(default_lit)
                 if let Some(sm) = ShadingModelId::parse_name(other) {
                     *shading_model = Some(sm);
-                } else if other != "name" && other != "stage" {
+                } else if !matches!(other, "name" | "stage" | "role" | "vertex") {
                     return Err(diag(
                         file,
                         source,
@@ -738,7 +751,7 @@ pub fn parse_surface_wesl(
     let mut shading_model: Option<ShadingModelId> = None;
     let mut shader_attrs = ShaderHeaderAttrs {
         domain: None,
-        hidden: false,
+        hidden: None,
         category: None,
     };
     let mut lock_static_switches = false;
@@ -753,6 +766,7 @@ pub fn parse_surface_wesl(
     let mut group_orders: BTreeMap<String, i32> = BTreeMap::new();
     let mut hooks = HookPresence::default();
     let mut extra_passes_map: BTreeMap<String, ExtraPassEntry> = BTreeMap::new();
+    let mut explicit_passes: Vec<ExplicitPassDecl> = Vec::new();
 
     // Byte ranges in `source` to strip (custom attributes & replaced MaterialParams/texture/sampler decls).
     let mut blank_ranges: Vec<(usize, usize)> = Vec::new();
@@ -974,6 +988,23 @@ pub fn parse_surface_wesl(
 
                 for (a_start, ca) in custom_attrs(&d.attributes) {
                     match ca.name.as_str() {
+                        "shader" => {
+                            let doc = extract_adjacent_doc_meta(source, a_start);
+                            if shader_attrs.category.is_none() {
+                                shader_attrs.category = doc.category;
+                            }
+                            if let Some(args) = &ca.arguments {
+                                parse_render_state_from_args(
+                                    args,
+                                    &mut default_render_state,
+                                    &mut shading_model,
+                                    Some(&mut shader_attrs),
+                                    source_path,
+                                    source,
+                                    a_start,
+                                )?;
+                            }
+                        }
                         "material_texture" => is_mat_tex = true,
                         "material_sampler" => is_mat_sampler = true,
                         "keyword" => {
@@ -1296,6 +1327,12 @@ pub fn parse_surface_wesl(
                         allowed_values: allowed_override_vals,
                         locked_for_children: lock_child || lock_static_switches,
                     });
+                } else {
+                    for attr in &d.attributes {
+                        if matches!(attr.node(), Attribute::Custom(_)) {
+                            blank_ranges.push((attr.span().start, attr.span().end));
+                        }
+                    }
                 }
             }
             GlobalDeclaration::Function(func) => {
@@ -1340,6 +1377,111 @@ pub fn parse_surface_wesl(
                             }
                         }
                         "lock_static_switches" => lock_static_switches = true,
+                        "pass" => {
+                            let mut role: Option<String> = None;
+                            let mut pass_name: Option<String> = None;
+                            let mut vertex_arg: Option<String> = None;
+                            let mut pass_state = MaterialRenderState::default();
+                            let mut ignored_sm = None;
+                            if let Some(args) = &ca.arguments {
+                                for arg in args {
+                                    if let Some((k, vals)) = parse_named_call_arg(arg.node()) {
+                                        if k == "role" {
+                                            if let Some(r) = vals.first().and_then(|e| expr_to_ident(e)) {
+                                                role = Some(r);
+                                            }
+                                        } else if k == "name" {
+                                            if let Some(n) = vals.first().and_then(|e| expr_to_ident(e)) {
+                                                pass_name = Some(n);
+                                            }
+                                        } else if k == "vertex"
+                                            && let Some(v) = vals.first().and_then(|e| expr_to_ident(e))
+                                        {
+                                            vertex_arg = Some(v);
+                                        }
+                                    }
+                                }
+                                parse_render_state_from_args(
+                                    args,
+                                    &mut pass_state,
+                                    &mut ignored_sm,
+                                    None,
+                                    source_path,
+                                    source,
+                                    a_start,
+                                )?;
+                            }
+                            let role = role.ok_or_else(|| {
+                                diag(
+                                    source_path,
+                                    source,
+                                    a_start,
+                                    "@pass(...) requires role(<identifier>)",
+                                )
+                            })?;
+                            let pass_name = pass_name.unwrap_or_else(|| role.clone());
+                            let is_cs = func.attributes.iter().any(|a| matches!(a.node(), Attribute::Compute));
+                            let is_fs = func.attributes.iter().any(|a| matches!(a.node(), Attribute::Fragment));
+                            let is_vs = func.attributes.iter().any(|a| matches!(a.node(), Attribute::Vertex));
+                            let (vertex_entry, fragment_entry, compute_entry) = if is_cs {
+                                if vertex_arg.is_some() {
+                                    return Err(diag(
+                                        source_path,
+                                        source,
+                                        a_start,
+                                        "@pass on @compute function cannot specify vertex(...)",
+                                    ));
+                                }
+                                (None, None, Some(fn_name.clone()))
+                            } else if is_fs {
+                                (
+                                    Some(vertex_arg.unwrap_or_else(|| "vertex_main".to_owned())),
+                                    Some(fn_name.clone()),
+                                    None,
+                                )
+                            } else if is_vs {
+                                if vertex_arg.is_some() {
+                                    return Err(diag(
+                                        source_path,
+                                        source,
+                                        a_start,
+                                        "@pass on @vertex function cannot specify vertex(...)",
+                                    ));
+                                }
+                                (Some(fn_name.clone()), None, None)
+                            } else {
+                                return Err(diag(
+                                    source_path,
+                                    source,
+                                    a_start,
+                                    "@pass(...) must decorate a @vertex, @fragment, or @compute entry function",
+                                ));
+                            };
+                            if explicit_passes.iter().any(|p| p.pass_name == pass_name) {
+                                return Err(diag(
+                                    source_path,
+                                    source,
+                                    a_start,
+                                    format!("duplicate @pass name '{pass_name}'"),
+                                ));
+                            }
+                            if explicit_passes.iter().any(|p| p.role == role) {
+                                return Err(diag(
+                                    source_path,
+                                    source,
+                                    a_start,
+                                    format!("duplicate @pass role '{role}'"),
+                                ));
+                            }
+                            explicit_passes.push(ExplicitPassDecl {
+                                pass_name,
+                                role,
+                                vertex_entry,
+                                fragment_entry,
+                                compute_entry,
+                                render_state: pass_state,
+                            });
+                        }
                         "extra_pass" => {
                             is_hook_or_extra = true;
                             let mut pass_name = fn_name.clone();
@@ -1439,8 +1581,30 @@ pub fn parse_surface_wesl(
         }
     }
 
-    let resolved_sm = shading_model.unwrap_or(ShadingModelId::DefaultLit);
-    if resolved_sm == ShadingModelId::CustomForward && !hooks.eval_custom_lighting {
+    let resolved_domain = shader_attrs.domain.unwrap_or_else(|| {
+        if !explicit_passes.is_empty() {
+            let roles: Vec<&str> = explicit_passes.iter().map(|p| p.role.as_str()).collect();
+            ShaderDomain::infer_from_roles(&roles)
+        } else {
+            ShaderDomain::Surface
+        }
+    });
+    let resolved_hidden = shader_attrs
+        .hidden
+        .unwrap_or(!resolved_domain.is_surface());
+    let is_direct_non_surface = !explicit_passes.is_empty()
+        || (!resolved_domain.is_surface()
+            && !hooks.eval_surface
+            && param_decls.is_empty()
+            && textures.is_empty()
+            && samplers.is_empty());
+
+    let resolved_sm = if is_direct_non_surface {
+        shading_model.unwrap_or(ShadingModelId::Unlit)
+    } else {
+        shading_model.unwrap_or(ShadingModelId::DefaultLit)
+    };
+    if !is_direct_non_surface && resolved_sm == ShadingModelId::CustomForward && !hooks.eval_custom_lighting {
         return Err(diag(
             source_path,
             source,
@@ -1453,141 +1617,152 @@ pub fn parse_surface_wesl(
         diag(source_path, source, 0, format!("material layout build failed: {e}"))
     })?;
 
-    // Hoist global directives and WESL imports above the auto-generated `@group(1)` Material ABI
-    // while blanking their original spans (preserving newlines) so every user declaration keeps an
-    // exact `original_line + header_line_offset` mapping.
-    let first_decl_start = tu
-        .global_declarations
-        .first()
-        .map_or(source.len(), |d| d.span().start);
-    let mut hoisted_top = String::new();
-    for (s, e) in find_top_directive_and_import_spans(source, first_decl_start) {
-        hoisted_top.push_str(source[s..e].trim());
-        hoisted_top.push('\n');
-        blank_ranges.push((s, e));
-    }
-
-    // Synthesize cleaned WESL preserving line numbers of user code!
-    let mut cleaned_body = source.as_bytes().to_vec();
-    for (s, e) in blank_ranges {
-        blank_preserving_newlines(&mut cleaned_body, s, e);
-    }
-    let mut cleaned_body = String::from_utf8(cleaned_body).map_err(|e| {
-        diag(source_path, source, 0, format!("utf-8 error: {e}"))
-    })?;
-    // Promote hook / extra_pass functions to `public fn` (in reverse offset order so offsets stay valid,
-    // without inserting any newlines so line numbers remain 1-to-1).
-    public_fn_offsets.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    for (start, end) in public_fn_offsets {
-        let slice = &cleaned_body[start..end.min(cleaned_body.len())];
-        if let Some(rel) = slice.find("fn ") {
-            let before = slice[..rel].trim_end();
-            if !before.ends_with("public") {
-                cleaned_body.insert_str(start + rel, "public ");
-            }
+    let (cleaned_wesl, header_line_offset) = if is_direct_non_surface {
+        let mut cleaned_body = source.as_bytes().to_vec();
+        for (s, e) in blank_ranges {
+            blank_preserving_newlines(&mut cleaned_body, s, e);
         }
-    }
-
-    let mut header = String::new();
-    header.push_str("// [falx-shader-build 2.0 auto-generated @group(1) Material ABI]\n");
-    header.push_str(&hoisted_top);
-    let auto_common_syms = [
-        "user_globals",
-        "sampler_linear_repeat",
-        "sampler_linear_clamp",
-        "sampler_nearest_clamp",
-        "sampler_aniso_repeat",
-    ];
-    let missing_common: Vec<&str> = auto_common_syms
-        .iter()
-        .copied()
-        .filter(|sym| !hoisted_top.contains(sym))
-        .collect();
-    if !missing_common.is_empty() {
-        header.push_str(&format!(
-            "import falx::scene_common::{{{}}};\n",
-            missing_common.join(", ")
-        ));
-    }
-    header.push_str("public struct MaterialParams {\n");
-    if layout.params.is_empty() {
-        header.push_str("    _falx_empty_pad: vec4<f32>,\n");
+        let cleaned_body = String::from_utf8(cleaned_body).map_err(|e| {
+            diag(source_path, source, 0, format!("utf-8 error: {e}"))
+        })?;
+        (cleaned_body, 0u32)
     } else {
-        for p in &layout.params {
-            header.push_str(&format!("    {}: {},\n", p.name, p.ty.wgsl_storage_type()));
+        // Hoist global directives and WESL imports above the auto-generated `@group(1)` Material ABI
+        // while blanking their original spans (preserving newlines) so every user declaration keeps an
+        // exact `original_line + header_line_offset` mapping.
+        let first_decl_start = tu
+            .global_declarations
+            .first()
+            .map_or(source.len(), |d| d.span().start);
+        let mut hoisted_top = String::new();
+        for (s, e) in find_top_directive_and_import_spans(source, first_decl_start) {
+            hoisted_top.push_str(source[s..e].trim());
+            hoisted_top.push('\n');
+            blank_ranges.push((s, e));
         }
-    }
-    header.push_str("};\n");
-    header.push_str(
-        "@group(1) @binding(0) public var<storage, read> material_heap: array<vec4<u32>>;\n",
-    );
-    header.push_str("public fn falx_load_material(base_qword: u32) -> MaterialParams {\n");
-    if layout.params.is_empty() {
-        header.push_str("    let _falx_unused_base = base_qword;\n");
-        header.push_str("    return MaterialParams(vec4<f32>(0.0));\n");
-    } else {
-        let mut needed_qwords: Vec<u32> = Vec::new();
-        for p in &layout.params {
-            let q = p.offset / 16;
-            let count = if p.ty == ParamType::Mat4 { 4 } else { 1 };
-            for dq in 0..count {
-                let qi = q + dq;
-                if !needed_qwords.contains(&qi) {
-                    needed_qwords.push(qi);
+
+        // Synthesize cleaned WESL preserving line numbers of user code!
+        let mut cleaned_body = source.as_bytes().to_vec();
+        for (s, e) in blank_ranges {
+            blank_preserving_newlines(&mut cleaned_body, s, e);
+        }
+        let mut cleaned_body = String::from_utf8(cleaned_body).map_err(|e| {
+            diag(source_path, source, 0, format!("utf-8 error: {e}"))
+        })?;
+        // Promote hook / extra_pass functions to `public fn` (in reverse offset order so offsets stay valid,
+        // without inserting any newlines so line numbers remain 1-to-1).
+        public_fn_offsets.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (start, end) in public_fn_offsets {
+            let slice = &cleaned_body[start..end.min(cleaned_body.len())];
+            if let Some(rel) = slice.find("fn ") {
+                let before = slice[..rel].trim_end();
+                if !before.ends_with("public") {
+                    cleaned_body.insert_str(start + rel, "public ");
                 }
             }
         }
-        needed_qwords.sort_unstable();
-        for q in &needed_qwords {
-            header.push_str(&format!("    let _q{q} = material_heap[base_qword + {q}u];\n"));
+
+        let mut header = String::new();
+        header.push_str("// [falx-shader-build 2.0 auto-generated @group(1) Material ABI]\n");
+        header.push_str(&hoisted_top);
+        let auto_common_syms = [
+            "user_globals",
+            "sampler_linear_repeat",
+            "sampler_linear_clamp",
+            "sampler_nearest_clamp",
+            "sampler_aniso_repeat",
+        ];
+        let missing_common: Vec<&str> = auto_common_syms
+            .iter()
+            .copied()
+            .filter(|sym| !hoisted_top.contains(sym))
+            .collect();
+        if !missing_common.is_empty() {
+            header.push_str(&format!(
+                "import falx::scene_common::{{{}}};\n",
+                missing_common.join(", ")
+            ));
         }
-        header.push_str("    return MaterialParams(\n");
-        for p in &layout.params {
-            let q = p.offset / 16;
-            let lane = match (p.offset % 16) / 4 {
-                0 => "x",
-                1 => "y",
-                2 => "z",
-                _ => "w",
-            };
-            let expr = match p.ty {
-                ParamType::F32 => format!("bitcast<f32>(_q{q}.{lane})"),
-                ParamType::I32 => format!("bitcast<i32>(_q{q}.{lane})"),
-                ParamType::U32 | ParamType::Bool => format!("_q{q}.{lane}"),
-                ParamType::Vec2 => {
-                    let swiz = if (p.offset % 16) == 0 { "xy" } else { "zw" };
-                    format!("bitcast<vec2<f32>>(_q{q}.{swiz})")
+        header.push_str("public struct MaterialParams {\n");
+        if layout.params.is_empty() {
+            header.push_str("    _falx_empty_pad: vec4<f32>,\n");
+        } else {
+            for p in &layout.params {
+                header.push_str(&format!("    {}: {},\n", p.name, p.ty.wgsl_storage_type()));
+            }
+        }
+        header.push_str("};\n");
+        header.push_str(
+            "@group(1) @binding(0) public var<storage, read> material_heap: array<vec4<u32>>;\n",
+        );
+        header.push_str("public fn falx_load_material(base_qword: u32) -> MaterialParams {\n");
+        if layout.params.is_empty() {
+            header.push_str("    let _falx_unused_base = base_qword;\n");
+            header.push_str("    return MaterialParams(vec4<f32>(0.0));\n");
+        } else {
+            let mut needed_qwords: Vec<u32> = Vec::new();
+            for p in &layout.params {
+                let q = p.offset / 16;
+                let count = if p.ty == ParamType::Mat4 { 4 } else { 1 };
+                for dq in 0..count {
+                    let qi = q + dq;
+                    if !needed_qwords.contains(&qi) {
+                        needed_qwords.push(qi);
+                    }
                 }
-                ParamType::Vec3 => format!("bitcast<vec3<f32>>(_q{q}.xyz)"),
-                ParamType::Vec4 => format!("bitcast<vec4<f32>>(_q{q})"),
-                ParamType::Mat4 => format!(
-                    "mat4x4<f32>(bitcast<vec4<f32>>(_q{q}), bitcast<vec4<f32>>(_q{}), bitcast<vec4<f32>>(_q{}), bitcast<vec4<f32>>(_q{}))",
-                    q + 1,
-                    q + 2,
-                    q + 3
-                ),
-            };
-            header.push_str(&format!("        {expr},\n"));
+            }
+            needed_qwords.sort_unstable();
+            for q in &needed_qwords {
+                header.push_str(&format!("    let _q{q} = material_heap[base_qword + {q}u];\n"));
+            }
+            header.push_str("    return MaterialParams(\n");
+            for p in &layout.params {
+                let q = p.offset / 16;
+                let lane = match (p.offset % 16) / 4 {
+                    0 => "x",
+                    1 => "y",
+                    2 => "z",
+                    _ => "w",
+                };
+                let expr = match p.ty {
+                    ParamType::F32 => format!("bitcast<f32>(_q{q}.{lane})"),
+                    ParamType::I32 => format!("bitcast<i32>(_q{q}.{lane})"),
+                    ParamType::U32 | ParamType::Bool => format!("_q{q}.{lane}"),
+                    ParamType::Vec2 => {
+                        let swiz = if (p.offset % 16) == 0 { "xy" } else { "zw" };
+                        format!("bitcast<vec2<f32>>(_q{q}.{swiz})")
+                    }
+                    ParamType::Vec3 => format!("bitcast<vec3<f32>>(_q{q}.xyz)"),
+                    ParamType::Vec4 => format!("bitcast<vec4<f32>>(_q{q})"),
+                    ParamType::Mat4 => format!(
+                        "mat4x4<f32>(bitcast<vec4<f32>>(_q{q}), bitcast<vec4<f32>>(_q{}), bitcast<vec4<f32>>(_q{}), bitcast<vec4<f32>>(_q{}))",
+                        q + 1,
+                        q + 2,
+                        q + 3
+                    ),
+                };
+                header.push_str(&format!("        {expr},\n"));
+            }
+            header.push_str("    );\n");
         }
-        header.push_str("    );\n");
-    }
-    header.push_str("}\n");
-    for t in &layout.textures {
-        header.push_str(&format!(
-            "@group(1) @binding({}) public var {}: {};\n",
-            t.binding,
-            t.name,
-            t.dim.wgsl_type()
-        ));
-    }
-    for s in &layout.samplers {
-        header.push_str(&format!(
-            "@group(1) @binding({}) public var {}: sampler;\n",
-            s.binding, s.name
-        ));
-    }
-    let header_line_offset = header.bytes().filter(|&b| b == b'\n').count() as u32;
-    let cleaned_wesl = format!("{header}{cleaned_body}");
+        header.push_str("}\n");
+        for t in &layout.textures {
+            header.push_str(&format!(
+                "@group(1) @binding({}) public var {}: {};\n",
+                t.binding,
+                t.name,
+                t.dim.wgsl_type()
+            ));
+        }
+        for s in &layout.samplers {
+            header.push_str(&format!(
+                "@group(1) @binding({}) public var {}: sampler;\n",
+                s.binding, s.name
+            ));
+        }
+        let offset = header.bytes().filter(|&b| b == b'\n').count() as u32;
+        (format!("{header}{cleaned_body}"), offset)
+    };
 
     let mut groups: Vec<UiGroupMeta> = group_orders
         .into_iter()
@@ -1598,12 +1773,11 @@ pub fn parse_surface_wesl(
     ui_textures.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
     ui_keywords.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
 
-    let resolved_domain = shader_attrs.domain.unwrap_or(ShaderDomain::Surface);
     let ui_schema = ShaderUiSchema {
         shader_uid,
         display_name: display_name.to_owned(),
         domain: resolved_domain,
-        hidden: shader_attrs.hidden,
+        hidden: resolved_hidden,
         category: shader_attrs.category.clone(),
         shading_model: resolved_sm,
         lock_static_switches,
@@ -1619,7 +1793,7 @@ pub fn parse_surface_wesl(
         cleaned_wesl,
         header_line_offset,
         domain: resolved_domain,
-        hidden: shader_attrs.hidden,
+        hidden: resolved_hidden,
         category: shader_attrs.category,
         shading_model: resolved_sm,
         lock_static_switches,
@@ -1629,5 +1803,6 @@ pub fn parse_surface_wesl(
         keywords,
         hooks,
         extra_passes: extra_passes_map.into_values().collect(),
+        explicit_passes,
     })
 }

@@ -1,3 +1,5 @@
+@shader(domain(ui), hidden)
+@keyword
 override OUTPUT_SRGB: bool = false;
 
 struct UiBatch {
@@ -92,6 +94,7 @@ fn sd_rounded_box(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32 {
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
 }
 
+@pass(role(ui_2d), name(ui), vertex(vertex_main), cull(none), blend(blend), depth_write(false))
 @fragment
 fn fragment_main(in: VsOut) -> @location(0) vec4<f32> {
     let sampled = textureSample(ui_tex, ui_sampler, in.tex_uv);
