@@ -25,16 +25,19 @@ struct MaterialParams {
     /// 法线强度 | group: 表面属性 | order: 40
     @default(1.0)
     @range(0.0, 2.0)
+    @visible_if(USE_NORMAL_MAP)
     normal_scale: f32,
 
     /// 环境光遮蔽强度 | group: 表面属性 | order: 50
     @default(1.0)
     @range(0.0, 1.0)
+    @visible_if(AO_SOURCE != None)
     occlusion_strength: f32,
 
     /// 透明度裁剪阈值 | group: 表面属性 | order: 60
     @default(0.5)
     @range(0.0, 1.0)
+    @visible_if(blend == mask)
     alpha_cutoff: f32,
 
     /// 清漆融合权重 | group: 移动优化 | group_order: 20 | order: 10 | tip: 在移动端折叠为单层高光近似
@@ -101,7 +104,7 @@ var metallic_roughness_map: texture_2d<f32>;
 @material_texture
 @linear
 @default_tex(white)
-@bind_keyword(USE_OCCLUSION_MAP)
+@visible_if(AO_SOURCE == SeparateMap)
 @sampler(linear_repeat)
 var occlusion_map: texture_2d<f32>;
 
@@ -121,35 +124,37 @@ var emissive_map: texture_2d<f32>;
 @sampler(linear_repeat)
 var detail_map: texture_2d<f32>;
 
-/// 启用基础色贴图 | group: 功能开关 | group_order: 50 | order: 10
+/// AO 来源 | group: 贴图 | order: 35 | tip: 选择环境光遮蔽通道来源 | labels: None=无 AO, PackedORM=打包 ORM (R通道), SeparateMap=独立 AO 贴图
+@enum_keyword(None(0), PackedORM(1), SeparateMap(2))
+override AO_SOURCE: i32 = 0;
+
+/// 启用基础色贴图 | group: 贴图 | order: 100
+@hidden
 @keyword
 override USE_BASE_COLOR_MAP: bool = false;
 
-/// 启用法线贴图 | group: 功能开关 | order: 20
+/// 启用法线贴图 | group: 贴图 | order: 101
+@hidden
 @keyword
 override USE_NORMAL_MAP: bool = false;
 
-/// 启用金粗贴图 | group: 功能开关 | order: 30
+/// 启用金粗贴图 | group: 贴图 | order: 102
+@hidden
 @keyword
 override USE_MR_MAP: bool = false;
 
-/// 使用打包 ORM | group: 功能开关 | order: 35
-@keyword
-override USE_PACKED_ORM: bool = false;
-
-/// 启用独立 AO 贴图 | group: 功能开关 | order: 40
-@keyword
-override USE_OCCLUSION_MAP: bool = false;
-
-/// 启用自发光贴图 | group: 功能开关 | order: 50
+/// 启用自发光贴图 | group: 贴图 | order: 103
+@hidden
 @keyword
 override USE_EMISSIVE_MAP: bool = false;
 
-/// 启用细节贴图 | group: 功能开关 | order: 60
+/// 启用细节贴图 | group: 贴图 | order: 104
+@hidden
 @keyword
 override USE_DETAIL_MAP: bool = false;
 
-/// 双面法线翻转 | group: 功能开关 | order: 70
+/// 双面法线翻转（随渲染状态 cull == none 自动派生） | group: 表面属性 | order: 110
+@hidden
 @keyword
 override DOUBLE_SIDED: bool = false;
 
@@ -219,9 +224,9 @@ fn eval_surface(in_f: FragmentIn, mat: MaterialParams) -> SurfaceData {
     s.specular = clamp(0.5 + 0.3125 * coat, 0.0, 1.0);
 
     var occ = 1.0;
-    if (USE_PACKED_ORM) {
+    if (AO_SOURCE == 1) {
         occ = mr.r;
-    } else if (USE_OCCLUSION_MAP) {
+    } else if (AO_SOURCE == 2) {
         occ = textureSampleGrad(occlusion_map, sampler_linear_repeat, uv, duv_dx, duv_dy).r;
     }
     s.ao = mix(1.0, occ, mat.occlusion_strength);

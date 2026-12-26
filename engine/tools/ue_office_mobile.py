@@ -12,6 +12,64 @@ import tomllib
 from ecs_scene import encode
 
 PROJECT = Path(__file__).resolve().parents[2] / "examples/college-office"
+BUILTIN_LIT_UID = "3ba929fa-e5f7-50bd-a23b-a75b97ac8568"
+
+
+def _rewrite_mobile_material(text: str, shader_uid: str) -> str:
+    data = tomllib.loads(text)
+    existing_shader = data.get("shader")
+    if existing_shader is not None and existing_shader != BUILTIN_LIT_UID:
+        return text
+
+    is_transmissive = bool(data.get("keywords", {}).get("USE_TRANSMISSION"))
+    if existing_shader == BUILTIN_LIT_UID:
+        text = re.sub(
+            r'(?m)^shader\s*=\s*"[^"]*"',
+            f'shader = "{shader_uid}"',
+            text,
+            count=1,
+        )
+    else:
+        text = f'shader = "{shader_uid}"\n' + text
+
+    # Strip StandardLit-only keywords not declared by office.wesl (coat folds via coat_weight).
+    text = re.sub(r"(?m)^SHADING_MODEL\s*=\s*[^\r\n]+\r?\n?", "", text)
+    text = re.sub(r"(?m)^USE_TRANSMISSION\s*=\s*[^\r\n]+\r?\n?", "", text)
+
+    if is_transmissive:
+        # Mobile profile renders transmissive glass as lightweight alpha-blended surface
+        # without an extra opaque snapshot / lens refraction pass.
+        if "base_color" in data.get("params", {}):
+            text = re.sub(
+                r'(?m)^(base_color\s*=\s*\{\s*type\s*=\s*"vec4"\s*,\s*value\s*=\s*\[[^,\]]+,[^,\]]+,[^,\]]+,\s*)[^\]\s]+(\s*\]\s*\})',
+                r"\g<1>0.16\2",
+                text,
+            )
+        elif re.search(r"(?m)^\[params\]\r?$", text):
+            text = re.sub(
+                r"(?m)^(\[params\]\r?\n)",
+                r'\1base_color = { type = "vec4", value = [1.0, 1.0, 1.0, 0.16] }\n',
+                text,
+                count=1,
+            )
+        else:
+            text = text.rstrip() + '\n\n[params]\nbase_color = { type = "vec4", value = [1.0, 1.0, 1.0, 0.16] }\n'
+        text = re.sub(r"(?m)^(?:transmission|optics_params|ior)\s*=\s*[^\r\n]+\r?\n?", "", text)
+    return text
+
+
+def _rewrite_android_texture_meta(text_meta: str, size: int) -> str:
+    text_meta = re.sub(r"(?ms)^\[texture\.platforms\.android\].*?(?=^\[|\Z)", "", text_meta)
+    text_meta = re.sub(
+        r"(?ms)(^\[texture\.platforms\]\r?\n.*?)(?=^\[|\Z)",
+        lambda m: re.sub(r"(?m)^android\s*=\s*[^\r\n]+\r?\n?", "", m.group(1)),
+        text_meta,
+    )
+    return (
+        text_meta.rstrip()
+        + '\n\n[texture.platforms.android]\nformat = "rgba8_unorm"\n'
+        + f"max_size = {size}\n"
+    )
 
 
 def prepare(source, output):
@@ -39,12 +97,9 @@ def prepare(source, output):
 
     for path in (output / "assets/materials").rglob("*.material.toml"):
         material = path.read_text(encoding="utf8")
-        if "shader" in tomllib.loads(material):
-            continue
-        if "[transmission]" in material:
-            material = re.sub(r"(?m)^(base_color = \[.*,) [0-9.]+\]", r"\1 0.16]", material)
-        material = re.sub(r"(?ms)^\[transmission\].*?(?=^\[|\Z)", "", material)
-        path.write_text(f'shader = "{shader_uid}"\n' + material, encoding="utf8")
+        updated = _rewrite_mobile_material(material, shader_uid)
+        if updated != material:
+            path.write_text(updated, encoding="utf8")
     # Use ordinary RGBA8 with bounded mip chains for this mobile profile.
     for path in (output / "assets").rglob("*.meta"):
         text_meta = path.read_text(encoding="utf8")
@@ -52,9 +107,7 @@ def prepare(source, output):
         if texture is None:
             continue
         size = {"lightmap": 2048, "color": 1024}.get(texture["texture_type"], 512)
-        text_meta = re.sub(r"(?ms)^\[texture\.platforms\.android\].*?(?=^\[|\Z)", "", text_meta)
-        path.write_text(text_meta + '\n[texture.platforms.android]\nformat = "rgba8_unorm"\n'
-                        + f"max_size = {size}\n", encoding="utf8")
+        path.write_text(_rewrite_android_texture_meta(text_meta, size), encoding="utf8")
     for row in document["entities"]:
         components = row["components"]
         components.get("falx.mesh_renderer", {}).pop("reflection_plane", None)
