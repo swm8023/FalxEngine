@@ -39,13 +39,12 @@ opt-level = 3
 [profile.release.package.falx-zstd-decoder]
 opt-level = 3
 
-# Keep reusable dependency objects for editor gameplay linking.
+# Optimize the Web Play host for size while retaining linkable dependency objects.
 [profile.play]
-inherits = "dev"
-debug = 0
-incremental = true
+inherits = "release"
+opt-level = "z"
+codegen-units = 1
 lto = false
-panic = "abort"
 
 # The editor shares Rust dylibs. Keep unwind compatible with Rust's dynamic std.
 [profile.editor]

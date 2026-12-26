@@ -5,6 +5,7 @@ import { mkdir, readFile, writeFile, cp, mkdtemp, rm } from "node:fs/promises";
 import { chromium } from "playwright";
 import { resolve } from "node:path";
 import { extractExport, validateExport } from "./zip-test-utils.mjs";
+import { missing } from "../launchers/web/host/gameplay.js";
 
 async function start(executable, args) {
   const child = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
@@ -51,6 +52,33 @@ async function waitForConsoleText(page, needle, timeout = 15000) {
     { timeout }
   );
 }
+
+test("Web Play keeps Profiler and links gameplay without shipping Rust symbol names", { timeout: 120000 }, async t => {
+  const host = new WebAssembly.Module(await readFile("dist/editor/editor-runtime_bg.wasm"));
+  const exports = Object.create(null);
+  for (const entry of WebAssembly.Module.exports(host)) exports[entry.name] = true;
+  assert.ok(exports.engine_profiler_start && exports.engine_profiler_drain);
+  assert.ok(exports.falx_gameplay_select && exports.__indirect_function_table);
+  const server = await start(buildCli(), [
+    "serve", "--project", "examples/gameplay-ui-demo", "--port", "0", "--host", "127.0.0.1", "--read-only",
+  ]);
+  t.after(() => server.process.kill());
+  const res = await fetch(server.base + "/api/gameplay/build?target=web", { method: "POST", headers: { Origin: server.base } });
+  if (!res.ok) assert.fail(await res.text());
+  const side = new WebAssembly.Module(await res.arrayBuffer());
+  assert.deepEqual(missing(exports, side), []);
+  for (const module of [host, side]) {
+    assert.equal(WebAssembly.Module.customSections(module, "name").length, 0);
+    assert.equal(WebAssembly.Module.customSections(module, "producers").length, 0);
+    const symbols = [...WebAssembly.Module.exports(module), ...WebAssembly.Module.imports(module)];
+    assert.equal(symbols.find(s => s.name.startsWith("_R")), undefined);
+  }
+  assert.equal(WebAssembly.Module.customSections(side, "dylink.0").length, 1);
+  const [version] = WebAssembly.Module.customSections(side, "falx.build");
+  const { gameplayBuild } = await import("../../dist/editor/editor-runtime.js");
+  assert.match(gameplayBuild, /^[a-f0-9]{64}$/);
+  assert.equal(new TextDecoder().decode(version), gameplayBuild);
+});
 
 test("ECS Monitor follows live worlds, freezes frames and separates Play from edit", { timeout: 180000 }, async (t) => {
   await mkdir("build/verification", { recursive: true });
