@@ -39,9 +39,9 @@ async function gltfMaterialFixture() {
   doc.buffers = [{ byteLength: blob.length }];
   doc.images = [{ bufferView: imageView, mimeType: "image/png", name: "layer_mask" }];
   doc.textures = [{ source: 0 }];
-  doc.extensions = { KHR_materials_variants: { variants: [{ name: "Unlit" }, { name: "Glass" }] } };
+  doc.extensions = { KHR_materials_variants: { variants: [{ name: "Unlit" }, { name: "Glass" }, { name: "Mixed" }] } };
   primitive.extensions = { KHR_materials_variants: { mappings: [
-    { material: 1, variants: [0] }, { material: 2, variants: [1] },
+    { material: 1, variants: [0] }, { material: 2, variants: [1] }, { material: 3, variants: [2] },
   ] } };
   const transform = { offset: [0.1, 0.2], scale: [2, 3], rotation: 0.6, texCoord: 1 };
   const map = { index: 0, extensions: { KHR_texture_transform: transform } };
@@ -65,7 +65,13 @@ async function gltfMaterialFixture() {
         KHR_materials_emissive_strength: { emissiveStrength: 3.2 },
       } },
   ];
-  doc.extensionsUsed = ["KHR_materials_variants", "KHR_texture_transform", ...doc.materials.flatMap(m => Object.keys(m.extensions))];
+  // Anisotropy and sheen take precedence over clearcoat in the single-select
+  // shading model. Exercise that combination on its own variant so that the
+  // default surface also exercises the editable ClearCoat parameters.
+  doc.materials.push({ ...structuredClone(doc.materials[0]), name: "mixed" });
+  delete doc.materials[0].extensions.KHR_materials_anisotropy;
+  delete doc.materials[0].extensions.KHR_materials_sheen;
+  doc.extensionsUsed = [...new Set(["KHR_materials_variants", "KHR_texture_transform", ...doc.materials.flatMap(m => Object.keys(m.extensions))])];
   return encodeGlb(doc,blob);
 }
 
@@ -84,9 +90,10 @@ function encodeGlb(doc,blob){
   return Buffer.concat([header, padded, bin, blob]);
 }
 
-test("GLB layered material variants render and survive extraction, editing and reload", { timeout: 240000 }, async () => {
+test("GLB layered material variants render and survive extraction, editing and reload", { timeout: 240000 }, async t => {
   await mkdir("build/verification", { recursive: true });
   const root = await mkdtemp("build/verification/gltf-layers-");
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   const projectDir = resolve(root, "small-scene");
   await copyFreshProject("examples/small-scene", projectDir);
   await writeFile(resolve(projectDir, "assets/models/layers.glb"), await gltfMaterialFixture());
@@ -138,11 +145,13 @@ test("GLB layered material variants render and survive extraction, editing and r
     };
     const original = await snapshot(-1, "coat");
     const flat = await snapshot(0, "flat");
+    const mixed = await snapshot(2, "mixed");
     const glass = await snapshot(1, "glass");
     // Unlit must show the warm vertex color on the model, even after backend sync.
     assert.ok(flat[0] > flat[1] + 10 && flat[1] > flat[2] + 15 && flat[0] > 180, String(flat));
     const distance = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));
     assert.ok(distance(original, flat) > 25);
+    assert.ok(distance(mixed, flat) > 25);
     assert.ok(distance(glass, flat) > 45);
     const meta = await readFile(resolve(projectDir, "assets/models/layers.glb.meta"), "utf8");
     assert.match(meta, /active_variant = 1/);
@@ -188,7 +197,7 @@ test("GLB layered material variants render and survive extraction, editing and r
     const material = await readFile(resolve(projectDir, "assets/extracted/coat.material.toml"), "utf8");
     assert.match(material, /schema_version = 2/);
     assert.match(material, new RegExp(`shader = "${UNLIT_SHADER_UID}"`));
-    assert.match(material, /\[params\.specular\][\s\S]*?value = 0\.63/);
+    assert.match(material, /^specular = \{ type = "f32", value = 0\.63 \}$/m);
     await page.reload();
     await el("#loading").waitFor({ state: "hidden" });
     await el('[data-folder="/assets/extracted"]').click();
