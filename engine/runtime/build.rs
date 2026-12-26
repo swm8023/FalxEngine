@@ -66,9 +66,9 @@ fn main() {
     for path in [
         ".",
         "../macros/component",
-        "../macros/bevy_ecs_macros/Cargo.toml",
-        "../macros/bevy_ecs_macro_logic/Cargo.toml",
-        "../macros/bevy_macro_utils/Cargo.toml",
+        "../macros/bevy_ecs_macros",
+        "../macros/bevy_ecs_macro_logic",
+        "../macros/bevy_macro_utils",
         "../third_party/glam/src",
     ] {
         println!("cargo:rerun-if-changed={path}");

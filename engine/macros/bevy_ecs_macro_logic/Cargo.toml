@@ -35,7 +35,7 @@ all-features = true
 test = false
 doctest = false
 name = "bevy_ecs_macro_logic"
-path = "../../runtime/ecs/bevy_ecs_macro_logic/lib.rs"
+path = "src/lib.rs"
 
 [dependencies.bevy_macro_utils]
 path = "../bevy_macro_utils"

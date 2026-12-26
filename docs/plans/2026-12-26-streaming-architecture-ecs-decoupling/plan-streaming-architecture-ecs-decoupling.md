@@ -20,11 +20,11 @@
 
 **Acceptance:** `engine/runtime/ecs/` contains no `bevy_ecs/` subdirectory and no `bevy_ecs_macro*` directories; `engine/macros/bevy_ecs_*` Cargo manifests point to local `src/lib.rs`; `bevy_ecs_path()` emits `::falx_runtime::ecs`; all `falx-runtime` ECS kernel tests compile and pass in Release mode.
 
-- [ ] **Step 1:** Establish baseline by verifying `engine/runtime/ecs/bevy_ecs` and `engine/macros/bevy_ecs_*` layout and running existing `ecs::tests` under `--release --locked` with `CARGO_TARGET_DIR=E:\_Code\FalxEngine-KS\target`.
-- [ ] **Step 2:** Move `bevy_ecs_macros`, `bevy_ecs_macro_logic`, and `bevy_macro_utils` source files from `engine/runtime/ecs/` into `engine/macros/<crate>/src/`, update their `Cargo.toml` `path = "src/lib.rs"`, and change `bevy_ecs_path()` to `::falx_runtime::ecs`.
-- [ ] **Step 3:** Flatten `engine/runtime/ecs/bevy_ecs/*` directly into `engine/runtime/ecs/`, merge `bevy_ecs/mod.rs` declarations into `engine/runtime/ecs/ecs.rs`, rewrite internal `crate::ecs::bevy_ecs::` imports to `crate::ecs::`, update any external `ecs::bevy_ecs` imports in `engine/`, and remove the empty `bevy_ecs/` directory.
-- [ ] **Step 4:** Verify with `cargo test --release --locked -p falx-runtime --lib ecs::` (expect all ECS tests pass with zero warnings).
-- [ ] **Step 5:** Run `git-workflow` `checkpoint` for Task 1.
+- [x] **Step 1:** Establish baseline by verifying `engine/runtime/ecs/bevy_ecs` and `engine/macros/bevy_ecs_*` layout and running existing `ecs::tests` under `--release --locked` with `CARGO_TARGET_DIR=E:\_Code\FalxEngine-KS\target`.
+- [x] **Step 2:** Move `bevy_ecs_macros`, `bevy_ecs_macro_logic`, and `bevy_macro_utils` source files from `engine/runtime/ecs/` into `engine/macros/<crate>/src/`, update their `Cargo.toml` `path = "src/lib.rs"`, and change `bevy_ecs_path()` to `::falx_runtime::ecs`.
+- [x] **Step 3:** Flatten `engine/runtime/ecs/bevy_ecs/*` directly into `engine/runtime/ecs/`, merge `bevy_ecs/mod.rs` declarations into `engine/runtime/ecs/ecs.rs`, rewrite internal `crate::ecs::bevy_ecs::` imports to `crate::ecs::`, update any external `ecs::bevy_ecs` imports in `engine/`, and remove the empty `bevy_ecs/` directory.
+- [x] **Step 4:** Verify with `cargo test --release --locked -p falx-runtime --lib ecs::` (expect all ECS tests pass with zero warnings).
+- [x] **Step 5:** Run `git-workflow` `checkpoint` for Task 1.
 
 ---
 

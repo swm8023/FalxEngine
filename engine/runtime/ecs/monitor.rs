@@ -1,7 +1,7 @@
 //! Local editor diagnostics. Only timings are collected in the frame loop.
 //! Storage metadata is read on demand without queries or changes to the world.
 
-use super::{Schedule, bevy_ecs::component::StorageType};
+use super::{Schedule, component::StorageType};
 use crate::{application::Application, profiler::now_ns, scene::World};
 use serde::Serialize;
 use std::collections::VecDeque;

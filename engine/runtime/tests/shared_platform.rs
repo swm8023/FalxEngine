@@ -127,7 +127,7 @@ mod ecs_consumer {
     #[test]
     fn exported_macros_resolve_in_project_code() {
         use falx_runtime::ecs::BevyChildren;
-        use falx_runtime::ecs::bevy_ecs::{bevy_error, children};
+        use falx_runtime::ecs::{bevy_error, children};
         use falx_runtime::foundation::utils::once;
 
         let mut world = EcsWorld::new();
@@ -376,7 +376,7 @@ mod collections_only {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
 mod parallel_ecs {
-    use falx_runtime::ecs::bevy_ecs::system::ParallelCommands;
+    use falx_runtime::ecs::system::ParallelCommands;
     use falx_runtime::ecs::{Component, EcsWorld, Query, Schedule};
     use falx_runtime::foundation::tasks::{ComputeTaskPool, TaskPoolBuilder};
     use std::sync::{Arc, Condvar, Mutex};
