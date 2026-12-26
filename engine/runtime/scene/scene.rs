@@ -1,37 +1,39 @@
 use crate::ecs::{
     BevyChildren, ChildOf, Component, EcsWorld, EcsWorldExt, Entity, Schedule, Tick,
     WorldInstanceId, ecs_stage,
-    fields::{DataLayersSpec, HlodProxySpec, LoadModeSpec, LodGroupSpec, MeshRendererSpec},
 };
-use crate::fileloader::cooked::{
-    AnimationClipAsset, IblAsset, LightData, Lightmap, LodMetric, MeshAsset, ReflectionProbe,
-    ResolvedMaterialV2, SceneAsset, SectionAsset, SectionId, WorldManifest,
+use crate::fileloader::{
+    cooked::{
+        AnimationClipAsset, IblAsset, LightData, Lightmap, LodMetric, MeshAsset, ReflectionProbe,
+        ResolvedMaterialV2, SceneAsset, SectionAsset, SectionId, WorldManifest,
+    },
+    ecs_asset::Record,
 };
 use crate::foundation::math::{Mat4, Vec3};
 use crate::foundation::{
     CameraPose, PipelineId, Result, TargetId, Transform, ViewId, WorldId, ensure,
 };
+use crate::residency::{AssetLifecycleManager, AssetLoadMode};
+use components::{DataLayersSpec, Hierarchy, LoadModeSpec, LodSpec, MeshRendererSpec};
 use smallvec::SmallVec;
 use std::collections::HashMap;
 
 pub mod animation;
 pub mod assets;
+#[path = "components/components.rs"]
+pub mod components;
 pub mod hierarchy;
-pub mod lifecycle;
+#[path = "streaming/streaming.rs"]
 pub mod streaming;
 
 pub use crate::render::material::{DynamicMaterial, ParamHandle};
 pub use assets::{AssetHandle, AssetStore};
-pub use lifecycle::{
-    AssetBudgetConfig, AssetGroupProgress, AssetLease, AssetLifecycleEntry, AssetLifecycleManager,
-    AssetLoadMode, AssetResidencyState, GpuResidencyEvent, LifecycleAction, LifecycleStats,
-    SoftAssetRef,
-};
 pub use streaming::{
     AuthoredVisibility, DataLayerMembership, EntityAssetLeases, GroupResidencyState,
-    GroupResidencyTable, LodCutNode, LodTierRef, PRIORITY_CRITICAL, PRIORITY_HIGH, PRIORITY_LOW,
-    PRIORITY_NORMAL, SectionMembership, StreamingBoxRuntime, StreamingBoxStatus, StreamingSource,
-    StreamingStepOutput, WorldStreamingState, step_lod_residency_and_cut, step_streaming_buckets,
+    GroupResidencyTable, LodCutNode, LodTierRef, MeshRenderFlags, PRIORITY_CRITICAL, PRIORITY_HIGH,
+    PRIORITY_LOW, PRIORITY_NORMAL, SectionBoxRuntime, SectionBoxStatus, SectionMembership,
+    StreamingSource, StreamingStepOutput, WorldStreamingState, step_lod_residency_and_cut,
+    step_section_boxes, step_world_streaming,
 };
 
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
@@ -324,108 +326,117 @@ impl World {
         }
     }
 
+    fn build_lod_tier_ref(
+        metric: LodMetric,
+        hysteresis_ratio: f32,
+        preload_margin_ratio: f32,
+        mesh: crate::fileloader::uid::AssetUid,
+        materials: Vec<Option<crate::fileloader::uid::AssetUid>>,
+        threshold: f32,
+    ) -> LodTierRef {
+        let (exit_threshold, preload_margin) = match metric {
+            LodMetric::Distance => {
+                let exit = threshold * (1.0 + hysteresis_ratio);
+                let raw_margin = threshold * preload_margin_ratio;
+                let margin = if preload_margin_ratio > 0.0 {
+                    raw_margin.max(10.0).min(threshold * 0.5)
+                } else {
+                    0.0
+                };
+                (exit, margin)
+            }
+            LodMetric::ScreenSize => {
+                let exit = (threshold * (1.0 - hysteresis_ratio)).max(0.0);
+                let margin = threshold * preload_margin_ratio;
+                (exit, margin)
+            }
+        };
+        LodTierRef {
+            mesh,
+            materials,
+            enter_threshold: threshold,
+            exit_threshold,
+            preload_margin,
+        }
+    }
+
     fn build_lod_cut_node(
-        row: &crate::ecs::document::Record,
+        row: &Record,
         world_pos: [f32; 3],
         local_offset: Transform,
     ) -> Result<Option<LodCutNode>> {
-        if let Some(proxy) = row.read::<HlodProxySpec>()? {
-            let mr = row.read::<MeshRendererSpec>()?;
-            let tiers = match mr {
-                Some(mr) => vec![LodTierRef {
-                    mesh: mr.mesh,
-                    materials: mr.materials,
-                    enter_threshold: proxy.max_range,
-                    exit_threshold: proxy.max_range,
-                    preload_margin: 0.0,
-                }],
-                None => Vec::new(),
-            };
-            let own_center = Vec3::from_array(local_offset.point(proxy.own_bounds.0));
-            let next_center = proxy
-                .next_bounds
-                .map(|(c, _)| Vec3::from_array(local_offset.point(c)));
-            return Ok(Some(LodCutNode {
-                metric: LodMetric::Distance,
-                own_center,
-                own_radius: proxy.own_bounds.1,
-                own_split_threshold: proxy.split_threshold,
-                next_center,
-                next_radius: proxy.next_bounds.map_or(0.0, |(_, r)| r),
-                next_split_threshold: proxy.next_threshold.unwrap_or(0.0),
-                max_range: proxy.max_range,
-                group_id: Some(proxy.group_id),
-                parent_group_id: proxy.next_group_id,
-                is_proxy: true,
-                entry_lod: 0,
-                tiers,
-                active_lod: None,
-                leased_lods: SmallVec::new(),
-                reported_ready_as_child: false,
-                reported_ready_as_proxy: false,
-            }));
-        }
+        let Some(lod) = row.read::<LodSpec>()? else {
+            return Ok(None);
+        };
+        let mr = row.read::<MeshRendererSpec>()?;
+        let render_flags = MeshRenderFlags::from_spec(mr.as_ref());
 
-        if let Some(lod) = row.read::<LodGroupSpec>()? {
-            let tiers = lod
-                .levels
+        let tiers: Vec<LodTierRef> = if !lod.levels.is_empty() {
+            lod.levels
                 .iter()
                 .map(|lvl| {
-                    let (exit_threshold, preload_margin) = match lod.metric {
-                        LodMetric::Distance => {
-                            let exit = lvl.threshold * (1.0 + lod.hysteresis_ratio);
-                            let raw_margin = lvl.threshold * lod.preload_margin_ratio;
-                            let margin = if lod.preload_margin_ratio > 0.0 {
-                                raw_margin.max(10.0).min(lvl.threshold * 0.5)
-                            } else {
-                                0.0
-                            };
-                            (exit, margin)
-                        }
-                        LodMetric::ScreenSize => {
-                            let exit = (lvl.threshold * (1.0 - lod.hysteresis_ratio)).max(0.0);
-                            let margin = lvl.threshold * lod.preload_margin_ratio;
-                            (exit, margin)
-                        }
-                    };
-                    LodTierRef {
-                        mesh: lvl.mesh,
-                        materials: lvl.materials.clone(),
-                        enter_threshold: lvl.threshold,
-                        exit_threshold,
-                        preload_margin,
-                    }
+                    Self::build_lod_tier_ref(
+                        lod.metric,
+                        lod.hysteresis_ratio,
+                        lod.preload_margin_ratio,
+                        lvl.mesh,
+                        lvl.materials.clone(),
+                        lvl.threshold,
+                    )
                 })
-                .collect();
-            return Ok(Some(LodCutNode {
-                metric: lod.metric,
-                own_center: Vec3::from_array(world_pos),
-                own_radius: 1.0,
-                own_split_threshold: lod.max_range,
-                next_center: None,
-                next_radius: 0.0,
-                next_split_threshold: 0.0,
-                max_range: lod.max_range,
-                group_id: None,
-                parent_group_id: lod.replaces_group,
-                is_proxy: false,
-                entry_lod: lod.entry_lod,
-                tiers,
-                active_lod: None,
-                leased_lods: SmallVec::new(),
-                reported_ready_as_child: false,
-                reported_ready_as_proxy: false,
-            }));
+                .collect()
+        } else if let Some(mr) = mr {
+            vec![Self::build_lod_tier_ref(
+                lod.metric,
+                lod.hysteresis_ratio,
+                lod.preload_margin_ratio,
+                mr.mesh,
+                mr.materials,
+                lod.lod_range,
+            )]
+        } else {
+            Vec::new()
+        };
+
+        // Non-mesh entities using `falx.lod` strictly for spatial `lod_range` bucketing
+        // (e.g. local point lights, behaviors, or UI) do not attach a renderable `LodCutNode`.
+        if tiers.is_empty() && lod.represents_group.is_none() && lod.parent_group.is_none() {
+            return Ok(None);
         }
 
-        Ok(None)
+        let (own_center, own_radius, use_live_transform) = match lod.bounds_override {
+            Some((center, radius)) => (Vec3::from_array(local_offset.point(center)), radius, false),
+            None => (Vec3::from_array(world_pos), 1.0, true),
+        };
+        let entry_lod = if tiers.is_empty() {
+            0
+        } else {
+            lod.entry_lod.min((tiers.len() - 1) as u8)
+        };
+
+        Ok(Some(LodCutNode {
+            metric: lod.metric,
+            own_center,
+            own_radius,
+            use_live_transform,
+            max_range: lod.lod_range,
+            represents_group: lod.represents_group,
+            parent_group_id: lod.parent_group,
+            entry_lod,
+            tiers,
+            render_flags,
+            active_lod: None,
+            leased_lods: SmallVec::new(),
+            reported_ready_as_child: false,
+            reported_ready_as_proxy: false,
+        }))
     }
 
     fn spawn_section_records(
         &mut self,
         section_id: SectionId,
         local_offset: Transform,
-        records: &[crate::ecs::document::Record],
+        records: &[Record],
         store: &AssetStore,
         target: TargetId,
     ) -> Result<(Vec<Entity>, Vec<Entity>, Option<Entity>)> {
@@ -547,7 +558,7 @@ impl World {
         }
 
         for row in records {
-            if let Some(parent_id) = row.require::<crate::ecs::fields::Hierarchy>()?.parent {
+            if let Some(parent_id) = row.require::<Hierarchy>()?.parent {
                 let child = id_map[&row.id];
                 let parent = id_map[&parent_id];
                 self.set_parent(child, parent)?;
@@ -580,7 +591,7 @@ impl World {
             }
             if node.reported_ready_as_proxy {
                 node.reported_ready_as_proxy = false;
-                proxy_clear = node.group_id;
+                proxy_clear = node.represents_group;
             }
         }
         if let Some(mut holder) = self.ecs.get_mut::<EntityAssetLeases>(entity) {

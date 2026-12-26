@@ -624,13 +624,13 @@ mod tests {
 
     #[test]
     fn three_stage_and_hidden_auto_gating_in_streamer() {
-        use crate::ecs::fields::LoadModeSpec;
-        use crate::fileloader::world_streaming::{
-            SectionAsset, SectionId, SpatialAxes, StreamingBoxDesc, StreamingBucketConfig,
+        use crate::fileloader::world_format::{
+            SectionAsset, SectionBoxDesc, SectionId, SpatialAxes, StreamingBucketConfig,
             WorldManifest,
         };
         use crate::foundation::Transform;
-        use crate::scene::lifecycle::AssetLoadMode;
+        use crate::residency::AssetLoadMode;
+        use crate::scene::components::LoadModeSpec;
 
         let mut streamer = AsyncAssetStreamer::default();
         let persistent_uid = AssetUid::deterministic("test.s", "sec0");
@@ -649,16 +649,17 @@ mod tests {
             buckets: StreamingBucketConfig::default_buckets(),
             data_layers: vec![],
             persistent_section: persistent_uid,
-            sections: vec![StreamingBoxDesc {
+            sections: vec![SectionBoxDesc {
                 section_id: SectionId(1),
                 label: "b256".into(),
-                source_sub_level: None,
                 bucket_range: 256.0,
                 cell_coord: [0, 0, 0],
                 aabb_min: [0.0; 3],
                 aabb_max: [10.0; 3],
                 load_range: 200.0,
                 unload_range: 232.0,
+                always_loaded: false,
+                is_manual: false,
                 data_layers: vec![],
                 section_uid: stream_sec_uid,
                 entity_count: 1,

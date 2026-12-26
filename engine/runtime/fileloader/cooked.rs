@@ -6,11 +6,10 @@ pub use super::ui_asset::{
     UiImageScaleMode, UiJustifyContent, UiLayoutAsset, UiNodeDef, UiOutlineDef, UiOverflowAxis,
     UiPositionType, UiRectDef, UiStyleDef, UiTextAlign, UiTextDef, UiVal, UiWidgetDef,
 };
-pub use super::world_streaming::{
+pub use super::world_format::{
     DataLayerDef, GroupDesc, LodMetric, SECTION_ASSET_MAGIC, SectionAsset, SectionAssetSummary,
-    SectionId, SpatialAxes, StreamingBoxDesc, StreamingBucketConfig, WORLD_MANIFEST_MAGIC,
-    WorldManifest, WorldPartitionSettings, cell_coord_for_position, select_bucket_index,
-    world_manifest_uid_for_scene,
+    SectionBoxDesc, SectionId, SpatialAxes, StreamingBucketConfig, WORLD_MANIFEST_MAGIC,
+    WorldManifest, WorldPartitionSettings, world_manifest_uid_for_scene,
 };
 use super::uid::{AssetUid, ResourceKind};
 use crate::foundation::{
@@ -1116,14 +1115,12 @@ impl Lightmap {
         )
     }
 }
-pub use crate::ecs::fields::{
+pub use crate::scene::components::{
     AnimatorSpec as AnimatorData, EnvironmentSpec as EnvironmentData, LightSpec as LightData,
     MeshRendererSpec as MeshRendererData,
 };
-use crate::ecs::{
-    document::{Document, Record},
-    fields::{CameraSpec, DisplayName, Hierarchy, Pose, Visible},
-};
+use super::ecs_asset::{Document, Record};
+use crate::scene::components::{CameraSpec, DisplayName, Hierarchy, Pose, Visible};
 impl Default for LightData {
     fn default() -> Self {
         Self {

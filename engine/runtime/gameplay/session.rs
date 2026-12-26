@@ -1,11 +1,18 @@
 //! UE-style centralized `GameInstance`, `GameplayHost` trait, deferred gameplay commands,
 //! and `PlaySession` managing active Play simulation and cross-map transitions.
 
-use crate::fileloader::cooked::SceneAsset;
-use crate::fileloader::uid::AssetUid;
+use crate::fileloader::{
+    cooked::SceneAsset,
+    ecs_asset::{PersistentId, Record},
+    uid::AssetUid,
+};
 use crate::foundation::{Result, WorldId};
 use crate::gameplay::components::GameplayValue;
-use crate::scene::{AssetLifecycleManager, AssetStore, SectionMembership, World};
+use crate::residency::AssetLifecycleManager;
+use crate::scene::{
+    AssetStore, SectionMembership, World,
+    components::{Behaviors, Binding, UiDocument, registry},
+};
 use crate::ui::{UiDrawList, UiEvent, mount_ui_layout, unmount_ui_layout};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -165,10 +172,7 @@ fn resolve_asset_ref(
         .map(|(_, &uid)| uid)
 }
 
-use crate::ecs::{
-    Entity,
-    fields::{Behaviors, Binding, UiDocument},
-};
+use crate::ecs::Entity;
 use crate::gameplay::properties::{self, Values};
 use crate::ui::UiInstance;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -273,7 +277,7 @@ impl PlaySession {
     pub fn bind_entities(
         &mut self,
         scene_uid: Option<AssetUid>,
-        entities: &[crate::ecs::document::Record],
+        entities: &[Record],
     ) {
         self.active_scene_uid = scene_uid;
         self.mounts.clear();
@@ -506,7 +510,7 @@ impl PlaySession {
                         crate::foundation::Error(format!("{name}: missing entity {id}"))
                     })?;
                 if let Some(key) = value["component"].as_str() {
-                    let desc = crate::ecs::document::registry().get(key)?;
+                    let desc = registry().get(key)?;
                     if (desc.read)(&w.ecs, target)?.is_none() {
                         return Err(crate::foundation::Error(format!(
                             "{name}: entity {id} has no {key}"
@@ -528,11 +532,7 @@ impl PlaySession {
                     asset.name
                 ))
             })?;
-        let id = w
-            .ecs
-            .get::<crate::ecs::document::PersistentId>(e)
-            .map(|p| p.0)
-            .unwrap_or(0);
+        let id = w.ecs.get::<PersistentId>(e).map(|p| p.0).unwrap_or(0);
         Ok(Instance {
             label: format!("{} entity {id} binding {}", asset.name, binding.key),
             owner: Some(e),
@@ -603,11 +603,7 @@ impl PlaySession {
             match self.prepare(w, &behavior, e, b) {
                 Ok(item) => active.push(item),
                 Err(err) => {
-                    let id = w
-                        .ecs
-                        .get::<crate::ecs::document::PersistentId>(e)
-                        .map(|p| p.0)
-                        .unwrap_or(0);
+                    let id = w.ecs.get::<PersistentId>(e).map(|p| p.0).unwrap_or(0);
                     self.fault(
                         "behavior_bind",
                         format!("{} entity {id} binding {key}: {err}", behavior.name),

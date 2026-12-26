@@ -4,14 +4,16 @@ use crate::{
     fileloader::{
         material_v2::ResolvedMaterialV2,
         uid::{AssetUid, ResourceKind},
+        world_format::SectionId,
     },
     foundation::Result,
     gameplay::{DeferredGameplayCmd, GameplayContext},
     input::InputState,
     render::material::DynamicMaterial,
+    residency::AssetGroupProgress,
     scene::{
-        AssetGroupProgress, AssetHandle, MeshRenderer, Name, PRIORITY_HIGH, RenderCustomData,
-        StreamingSource, WorldStreamingState,
+        AssetHandle, MeshRenderer, Name, PRIORITY_HIGH, RenderCustomData, StreamingSource,
+        WorldStreamingState,
     },
     ui::{UiIdIndex, UiProgressBar, UiText, UiVisible},
 };
@@ -138,18 +140,44 @@ impl GameplayContext<'_> {
             .is_some_and(|mut state| state.set_data_layer(layer, active))
     }
 
-    /// Manually pins a `SubLevel` so all of its boxes load and distant Proxies yield.
-    pub fn pin_sub_level(&mut self, sub_level: AssetUid) {
-        if let Some(mut state) = self.world.ecs.get_resource_mut::<WorldStreamingState>() {
-            state.pin_sub_level(sub_level);
-        }
+    /// Manually pins a `Section Box` so it loads and any distant HLOD covering it yields.
+    pub fn pin_section(&mut self, section_id: SectionId) -> bool {
+        self.world
+            .ecs
+            .get_resource_mut::<WorldStreamingState>()
+            .is_some_and(|mut state| state.pin_section(section_id))
     }
 
-    /// Releases a manual pin on a `SubLevel`.
-    pub fn unpin_sub_level(&mut self, sub_level: AssetUid) {
-        if let Some(mut state) = self.world.ecs.get_resource_mut::<WorldStreamingState>() {
-            state.unpin_sub_level(sub_level);
-        }
+    /// Releases a manual pin on a `Section Box`.
+    pub fn unpin_section(&mut self, section_id: SectionId) -> bool {
+        self.world
+            .ecs
+            .get_resource_mut::<WorldStreamingState>()
+            .is_some_and(|mut state| state.unpin_section(section_id))
+    }
+
+    /// Manually pins a `Section Box` looked up by label.
+    pub fn pin_section_by_label(&mut self, label: &str) -> bool {
+        self.world
+            .ecs
+            .get_resource_mut::<WorldStreamingState>()
+            .is_some_and(|mut state| {
+                state
+                    .find_section_by_label(label)
+                    .is_some_and(|sid| state.pin_section(sid))
+            })
+    }
+
+    /// Releases a manual pin on a `Section Box` looked up by label.
+    pub fn unpin_section_by_label(&mut self, label: &str) -> bool {
+        self.world
+            .ecs
+            .get_resource_mut::<WorldStreamingState>()
+            .is_some_and(|mut state| {
+                state
+                    .find_section_by_label(label)
+                    .is_some_and(|sid| state.unpin_section(sid))
+            })
     }
 
     /// Registers or updates an entity as an active world `StreamingSource`.

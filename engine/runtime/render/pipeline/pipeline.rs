@@ -134,7 +134,7 @@ impl PbrRenderer {
         self.cache.advance_frame(frame_id)
     }
 
-    pub fn drain_gpu_residency_events(&mut self) -> Vec<crate::scene::GpuResidencyEvent> {
+    pub fn drain_gpu_residency_events(&mut self) -> Vec<crate::residency::GpuResidencyEvent> {
         self.cache.drain_residency_events()
     }
 

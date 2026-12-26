@@ -1,9 +1,12 @@
-//! Layer 2 three-stage world streaming binary protocols (`FLXWLD01` / `FLXSEC01`)
-//! and pure numeric distance bucket partitioning definitions.
+//! Pure binary wire protocols for partitioned world streaming (`FLXWLD01` / `FLXSEC01`)
+//! and persisted `[world_partition]` schema types.
+//!
+//! Spatial bucketing math lives in `crate::scene::streaming::partition_math`;
+//! dependency classification lives in `crate::scene::streaming::dependency`.
 
 use super::cooked::{MAX_COOKED_ENTRY, MAX_SCENE_ENTITIES, validate_scene_entities};
+use super::ecs_asset::Record;
 use super::uid::{AssetUid, ResourceKind};
-use crate::ecs::document::Record;
 use crate::foundation::{
     Error, Result, Transform,
     binary::{Reader, Writer},
@@ -15,7 +18,7 @@ use std::collections::{BTreeSet, HashSet};
 
 pub const WORLD_MANIFEST_MAGIC: &[u8; 8] = b"FLXWLD01";
 pub const SECTION_ASSET_MAGIC: &[u8; 8] = b"FLXSEC01";
-pub const WORLD_STREAMING_VERSION: u32 = 1;
+pub const WORLD_STREAMING_VERSION: u32 = 2;
 pub const MAX_WORLD_SECTIONS: usize = 65_536;
 pub const MAX_WORLD_GROUPS: usize = 65_536;
 
@@ -37,7 +40,7 @@ fn vec3_finite(v: [f32; 3]) -> bool {
 }
 
 /// Identifies a streaming section mounted inside a persistent `World`.
-/// `SectionId(0)` is always the persistent base section (`Section 0`).
+/// `SectionId(0)` is always the persistent base section (`Persistent Section`).
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -124,15 +127,6 @@ impl StreamingBucketConfig {
         } else {
             self.max_range
         }
-    }
-
-    /// Tightens a box's streaming boundary to the actual maximum entity visibility range inside it,
-    /// clamped by the bucket ceiling plus preload margin and hysteresis.
-    pub fn tightened_ranges(&self, actual_max_entity_range: f32) -> (f32, f32) {
-        let clamped = actual_max_entity_range.max(0.0).min(self.max_range);
-        let load_range = clamped + self.preload_margin;
-        let unload_range = load_range + self.hysteresis;
-        (load_range, unload_range)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -228,62 +222,25 @@ impl WorldPartitionSettings {
         }
         Ok(())
     }
-
-    pub fn select_bucket_index(&self, max_range: f32) -> usize {
-        select_bucket_index(&self.buckets, max_range)
-    }
 }
 
-/// Selects the smallest numeric distance bucket whose `max_range >= entity_max_range`.
-/// Clamps to the largest bucket when `entity_max_range` exceeds all configured buckets.
-pub fn select_bucket_index(buckets: &[StreamingBucketConfig], entity_max_range: f32) -> usize {
-    if buckets.is_empty() {
-        return 0;
-    }
-    let range = if entity_max_range.is_finite() {
-        entity_max_range.max(0.0)
-    } else {
-        f32::MAX
-    };
-    for (idx, b) in buckets.iter().enumerate() {
-        if range <= b.max_range {
-            return idx;
-        }
-    }
-    buckets.len() - 1
-}
-
-/// Maps a world position to its sparse grid coordinate inside a bucket.
-pub fn cell_coord_for_position(pos: [f32; 3], cell_size: f32, axes: SpatialAxes) -> [i32; 3] {
-    let inv = if cell_size.is_finite() && cell_size > 0.0 {
-        1.0 / cell_size
-    } else {
-        1.0
-    };
-    let cx = (pos[0] * inv).floor() as i32;
-    let cy = match axes {
-        SpatialAxes::Xz => 0,
-        SpatialAxes::Xyz => (pos[1] * inv).floor() as i32,
-    };
-    let cz = (pos[2] * inv).floor() as i32;
-    [cx, cy, cz]
-}
-
-/// Spatial directory entry for one streamable `SectionAsset` in a `WorldManifest`.
+/// Unified runtime spatial directory entry for one streamable `SectionAsset` (`Section Box`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StreamingBoxDesc {
+pub struct SectionBoxDesc {
     pub section_id: SectionId,
     #[serde(default)]
     pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_sub_level: Option<AssetUid>,
     pub bucket_range: f32,
     pub cell_coord: [i32; 3],
     pub aabb_min: [f32; 3],
     pub aabb_max: [f32; 3],
     pub load_range: f32,
     pub unload_range: f32,
+    #[serde(default)]
+    pub always_loaded: bool,
+    #[serde(default)]
+    pub is_manual: bool,
     #[serde(default)]
     pub data_layers: Vec<u16>,
     pub section_uid: AssetUid,
@@ -292,32 +249,32 @@ pub struct StreamingBoxDesc {
     pub estimated_gpu_bytes: u64,
 }
 
-impl StreamingBoxDesc {
+impl SectionBoxDesc {
     pub fn validate(&self) -> Result<()> {
         ensure(
             !self.section_id.is_persistent(),
-            "streaming box cannot use persistent SectionId(0)",
+            "section box cannot use persistent SectionId(0)",
         )?;
         ensure(
             !self.section_uid.is_nil(),
-            "streaming box section_uid cannot be nil",
+            "section box section_uid cannot be nil",
         )?;
         ensure(
             self.bucket_range.is_finite() && self.bucket_range > 0.0,
-            "streaming box bucket_range must be finite and > 0",
+            "section box bucket_range must be finite and > 0",
         )?;
         ensure(
             vec3_finite(self.aabb_min)
                 && vec3_finite(self.aabb_max)
                 && (0..3).all(|i| self.aabb_min[i] <= self.aabb_max[i]),
-            "streaming box AABB is invalid",
+            "section box AABB is invalid",
         )?;
         ensure(
             self.load_range.is_finite()
                 && self.load_range >= 0.0
                 && self.unload_range.is_finite()
                 && self.unload_range >= self.load_range,
-            "streaming box load/unload ranges are invalid",
+            "section box load/unload ranges are invalid",
         )?;
         Ok(())
     }
@@ -355,6 +312,7 @@ impl StreamingBoxDesc {
 }
 
 /// Flat replacement-group descriptor used to initialize `GroupResidencyTable` in Stage 1.
+/// Supports arbitrary multi-level HLOD chains via `parent_group_id`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupDesc {
@@ -425,7 +383,7 @@ pub struct WorldManifest {
     pub data_layers: Vec<DataLayerDef>,
     pub persistent_section: AssetUid,
     #[serde(default)]
-    pub sections: Vec<StreamingBoxDesc>,
+    pub sections: Vec<SectionBoxDesc>,
     #[serde(default)]
     pub groups: Vec<GroupDesc>,
 }
@@ -470,7 +428,7 @@ impl WorldManifest {
             for &dl in &s.data_layers {
                 ensure(
                     layer_ids.contains(&dl),
-                    "streaming box references unknown data layer id",
+                    "section box references unknown data layer id",
                 )?;
             }
         }
@@ -488,12 +446,31 @@ impl WorldManifest {
                 )?;
             }
         }
+        let parent_map: std::collections::HashMap<u32, Option<u32>> = self
+            .groups
+            .iter()
+            .map(|g| (g.group_id, g.parent_group_id))
+            .collect();
+        for g in &self.groups {
+            let mut cursor = g.parent_group_id;
+            let mut visited = HashSet::new();
+            visited.insert(g.group_id);
+            while let Some(pg) = cursor {
+                ensure(
+                    group_ids.contains(&pg),
+                    "group references unknown parent_group_id",
+                )?;
+                ensure(
+                    visited.insert(pg),
+                    "cyclic parent_group_id chain in world manifest",
+                )?;
+                cursor = parent_map.get(&pg).copied().flatten();
+            }
+        }
         Ok(())
     }
 
-    /// Returns all section UIDs required for packaging/analysis (persistent + all streamable boxes).
-    /// Note: Stage 1 runtime streaming (`AsyncAssetStreamer::enqueue_dependencies`) ONLY enqueues
-    /// `self.persistent_section`, never all streaming sections eagerly.
+    /// Returns all section UIDs required for packaging/analysis (persistent + all section boxes).
     pub fn dependencies(&self) -> Vec<AssetUid> {
         let mut deps = BTreeSet::new();
         if !self.persistent_section.is_nil() {
@@ -587,35 +564,6 @@ impl SectionAsset {
         Ok(())
     }
 
-    /// Returns ALL referenced asset UIDs in this section for packaging and offline analysis.
-    /// Stage 2 runtime streaming MUST NOT eagerly load these for non-persistent sections.
-    pub fn dependencies(&self) -> Vec<AssetUid> {
-        let mut deps = BTreeSet::new();
-        for row in &self.entities {
-            deps.extend(row.all_package_dependencies());
-        }
-        for item in &self.asset_summary {
-            if !item.uid.is_nil() {
-                deps.insert(item.uid);
-            }
-        }
-        deps.into_iter().collect()
-    }
-
-    /// Returns required startup dependencies: populated only for persistent `Section 0`,
-    /// always empty for streamed Stage 2 sections.
-    pub fn startup_dependencies(&self) -> Vec<AssetUid> {
-        if !self.section_id.is_persistent() {
-            return Vec::new();
-        }
-        self.entities
-            .iter()
-            .flat_map(Record::startup_dependencies)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    }
-
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let data = serde_json::to_vec(self).map_err(|e| Error(e.to_string()))?;
@@ -661,11 +609,9 @@ mod tests {
         CookedAsset, FCOOK_ZSTD_MAGIC, MeshRendererData, RenderBundle, SceneAsset,
     };
 
-    /// Wraps raw bytes in a valid RFC 8878 single-segment raw-block zstd frame inside `FLXZ0001`.
     fn wrap_flxz_raw_zstd(payload: &[u8]) -> Vec<u8> {
         let mut frame = Vec::with_capacity(payload.len() + 32);
         frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
-        // Single_Segment_Flag=1 (0x20), FCS_Field_Size=2 (4-byte content size -> 0x80) => 0xA0.
         frame.push(0xA0);
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         let max_block = 128 * 1024;
@@ -689,31 +635,6 @@ mod tests {
     }
 
     #[test]
-    fn numeric_distance_bucket_selection_and_tightened_ranges() {
-        let buckets = StreamingBucketConfig::default_buckets();
-        assert_eq!(buckets.len(), 5);
-        assert_eq!(buckets[select_bucket_index(&buckets, 64.0)].max_range, 64.0);
-        assert_eq!(buckets[select_bucket_index(&buckets, 45.0)].max_range, 64.0);
-        assert_eq!(buckets[select_bucket_index(&buckets, 200.0)].max_range, 256.0);
-        assert_eq!(buckets[select_bucket_index(&buckets, 800.0)].max_range, 1024.0);
-        assert_eq!(buckets[select_bucket_index(&buckets, 2500.0)].max_range, 1024.0);
-
-        let b256 = buckets[2];
-        let (load, unload) = b256.tightened_ranges(200.0);
-        assert_eq!(load, 232.0);
-        assert_eq!(unload, 264.0);
-
-        assert_eq!(
-            cell_coord_for_position([-10.0, 500.0, 130.0], 64.0, SpatialAxes::Xz),
-            [-1, 0, 2]
-        );
-        assert_eq!(
-            cell_coord_for_position([-10.0, 128.0, 130.0], 64.0, SpatialAxes::Xyz),
-            [-1, 2, 2]
-        );
-    }
-
-    #[test]
     fn world_manifest_and_section_asset_binary_and_zstd_roundtrip() {
         let world_uid = AssetUid::deterministic("world", "demo");
         let persistent_uid = AssetUid::deterministic("section", "persistent");
@@ -733,33 +654,48 @@ mod tests {
                 default_active: false,
             }],
             persistent_section: persistent_uid,
-            sections: vec![StreamingBoxDesc {
+            sections: vec![SectionBoxDesc {
                 section_id: SectionId(1),
                 label: "bucket_256m_(0,0,0)".into(),
-                source_sub_level: None,
                 bucket_range: 256.0,
                 cell_coord: [0, 0, 0],
                 aabb_min: [0.0, 0.0, 0.0],
                 aabb_max: [20.0, 15.0, 20.0],
                 load_range: 232.0,
                 unload_range: 264.0,
+                always_loaded: true,
+                is_manual: true,
                 data_layers: vec![1],
                 section_uid: sec_uid,
                 entity_count: 1,
                 estimated_gpu_bytes: 512_000,
             }],
-            groups: vec![GroupDesc {
-                group_id: 10,
-                center: [10.0, 7.5, 10.0],
-                radius: 15.0,
-                metric: LodMetric::Distance,
-                enter_threshold: 200.0,
-                exit_threshold: 220.0,
-                total_children: 1,
-                proxy_section: Some(SectionId(2)),
-                data_layers: vec![],
-                parent_group_id: None,
-            }],
+            groups: vec![
+                GroupDesc {
+                    group_id: 20,
+                    center: [10.0, 7.5, 10.0],
+                    radius: 30.0,
+                    metric: LodMetric::Distance,
+                    enter_threshold: 500.0,
+                    exit_threshold: 550.0,
+                    total_children: 1,
+                    proxy_section: Some(SectionId(1)),
+                    data_layers: vec![],
+                    parent_group_id: None,
+                },
+                GroupDesc {
+                    group_id: 10,
+                    center: [10.0, 7.5, 10.0],
+                    radius: 15.0,
+                    metric: LodMetric::Distance,
+                    enter_threshold: 200.0,
+                    exit_threshold: 220.0,
+                    total_children: 2,
+                    proxy_section: Some(SectionId(1)),
+                    data_layers: vec![],
+                    parent_group_id: Some(20),
+                },
+            ],
         };
 
         let raw_manifest = manifest.encode().unwrap();
@@ -824,7 +760,6 @@ mod tests {
         let decoded_sec = CookedAsset::decode_auto(&zstd_sec).unwrap();
         assert_eq!(decoded_sec.kind(), ResourceKind::Section);
 
-        // Legacy FLXSCN03 compatibility remains untouched.
         let legacy_scene = SceneAsset::default();
         let legacy_bytes = legacy_scene.encode().unwrap();
         assert_eq!(
@@ -834,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn validation_rejects_unsorted_buckets_and_inverted_group_thresholds() {
+    fn validation_rejects_unsorted_buckets_inverted_thresholds_and_missing_parent_group() {
         let mut settings = WorldPartitionSettings::default();
         settings.buckets.swap(0, 1);
         assert!(settings.validate().is_err());
@@ -866,5 +801,30 @@ mod tests {
             parent_group_id: None,
         };
         assert!(bad_screen_group.validate().is_err());
+
+        let orphan_parent = WorldManifest {
+            world_uid: AssetUid::deterministic("world", "bad"),
+            name: "Bad".into(),
+            lighting_path: LightingPath::default(),
+            post_process: PostProcessSettings::default(),
+            spatial_axes: SpatialAxes::Xz,
+            buckets: StreamingBucketConfig::default_buckets(),
+            data_layers: vec![],
+            persistent_section: AssetUid::deterministic("section", "p"),
+            sections: vec![],
+            groups: vec![GroupDesc {
+                group_id: 1,
+                center: [0.0; 3],
+                radius: 5.0,
+                metric: LodMetric::Distance,
+                enter_threshold: 50.0,
+                exit_threshold: 60.0,
+                total_children: 1,
+                proxy_section: None,
+                data_layers: vec![],
+                parent_group_id: Some(999),
+            }],
+        };
+        assert!(orphan_parent.validate().is_err());
     }
 }

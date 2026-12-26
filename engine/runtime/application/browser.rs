@@ -218,7 +218,7 @@ impl BrowserState {
         let gpu_events = self.pbr.drain_gpu_residency_events();
         if !gpu_events.is_empty() {
             for ev in &gpu_events {
-                if let crate::scene::GpuResidencyEvent::Ready { uid, .. } = ev {
+                if let crate::residency::GpuResidencyEvent::Ready { uid, .. } = ev {
                     stream.streamer.mark_gpu_ready(*uid);
                 }
             }
@@ -226,7 +226,7 @@ impl BrowserState {
         }
         for action in self.app.drain_lifecycle_actions() {
             match action {
-                crate::scene::LifecycleAction::RequestLoad {
+                crate::residency::LifecycleAction::RequestLoad {
                     uid,
                     kind,
                     required,
@@ -239,11 +239,11 @@ impl BrowserState {
                         stream.streamer.enqueue(uid, Some(kind));
                     }
                 }
-                crate::scene::LifecycleAction::CancelLoad { uid, .. } => {
+                crate::residency::LifecycleAction::CancelLoad { uid, .. } => {
                     stream.required.remove(&uid);
                     let _ = stream.streamer.cancel(uid);
                 }
-                crate::scene::LifecycleAction::EvictAsset { .. } => {}
+                crate::residency::LifecycleAction::EvictAsset { .. } => {}
             }
         }
         if let Some(next_scene_uid) = self.app.take_scene_stream_request() {
@@ -1151,7 +1151,7 @@ pub fn evict_gpu_asset(uid: AssetUid, kind: ResourceKind) {
     });
 }
 
-pub fn drain_gpu_residency_events() -> Vec<crate::scene::GpuResidencyEvent> {
+pub fn drain_gpu_residency_events() -> Vec<crate::residency::GpuResidencyEvent> {
     with(|s| s.pbr.drain_gpu_residency_events())
 }
 
