@@ -21,6 +21,8 @@ pub mod platform;
 pub mod profiler;
 #[path = "render/render.rs"]
 pub mod render;
+#[path = "residency/residency.rs"]
+pub mod residency;
 #[path = "rhi/api/rhi.rs"]
 pub mod rhi;
 pub mod rig;

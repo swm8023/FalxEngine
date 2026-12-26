@@ -39,12 +39,12 @@
 
 **Acceptance:** Layer 1 asset lifecycle lives purely in `engine/runtime/residency/` (depending only on `foundation` and `fileloader::uid`); `fileloader/ecs_asset.rs` holds `FalxComponent`/`Registry`/`Descriptor`/`prune_serde_defaults`/`Document`/`Record` with zero streaming dependency logic; `fileloader/world_format.rs` holds pure `FLXWLD01` (`WorldManifest`, `SectionBoxDesc` without `source_sub_level`, `always_loaded`, `is_manual`, `GroupDesc.parent_group_id`) and `FLXSEC01` binary codecs with zero bucketing math; `ecs/` has no `document.rs`.
 
-- [ ] **Step 1:** Create `engine/runtime/residency/{residency,budget,types}.rs` from `scene/lifecycle.rs`, export `pub mod residency;` in `engine/runtime/lib.rs`, and remove `scene/lifecycle.rs`.
-- [ ] **Step 2:** Create `engine/runtime/fileloader/ecs_asset.rs` from `ecs/document.rs` (stripping out all streaming dependency classification methods) and update `engine/macros/component/lib.rs` to implement `falx_runtime::fileloader::ecs_asset::FalxComponent`.
-- [ ] **Step 3:** Create `engine/runtime/fileloader/world_format.rs` from `world_streaming.rs` keeping strictly binary `FLXWLD01` / `FLXSEC01` wire types and codecs (updating `SectionBoxDesc` with `label`, `always_loaded`, `is_manual` and removing `source_sub_level`, adding `parent_group_id` to `GroupDesc`, bumping format version to `2`), and delete `ecs/document.rs` and `fileloader/world_streaming.rs`.
-- [ ] **Step 4:** Add/update unit tests in `residency/` and `fileloader/world_format.rs` covering binary roundtrip of multi-level `GroupDesc.parent_group_id` and `SectionBoxDesc.always_loaded`/`is_manual`.
-- [ ] **Step 5:** Verify `cargo test --release --locked -p falx-runtime --lib residency::` and `cargo test --release --locked -p falx-runtime --lib fileloader::world_format::` pass (expect all residency & world_format tests pass with zero warnings).
-- [ ] **Step 6:** Run `git-workflow` `checkpoint` for Task 2.
+- [x] **Step 1:** Create `engine/runtime/residency/{residency,budget,types}.rs` from `scene/lifecycle.rs`, export `pub mod residency;` in `engine/runtime/lib.rs`, and remove `scene/lifecycle.rs`.
+- [x] **Step 2:** Create `engine/runtime/fileloader/ecs_asset.rs` from `ecs/document.rs` (stripping out all streaming dependency classification methods) and update `engine/macros/component/lib.rs` to implement `falx_runtime::fileloader::ecs_asset::FalxComponent`.
+- [x] **Step 3:** Create `engine/runtime/fileloader/world_format.rs` from `world_streaming.rs` keeping strictly binary `FLXWLD01` / `FLXSEC01` wire types and codecs (updating `SectionBoxDesc` with `label`, `always_loaded`, `is_manual` and removing `source_sub_level`, adding `parent_group_id` to `GroupDesc`, bumping format version to `2`), and delete `ecs/document.rs` and `fileloader/world_streaming.rs`.
+- [x] **Step 4:** Add/update unit tests in `residency/` and `fileloader/world_format.rs` covering binary roundtrip of multi-level `GroupDesc.parent_group_id` and `SectionBoxDesc.always_loaded`/`is_manual`.
+- [x] **Step 5:** Verify `cargo test --release --locked -p falx-runtime --lib residency::` and `cargo test --release --locked -p falx-runtime --lib fileloader::world_format::` pass (expect all residency & world_format tests pass with zero warnings).
+- [x] **Step 6:** Run `git-workflow` `checkpoint` for Task 2.
 
 ---
 
@@ -59,11 +59,11 @@
 
 **Acceptance:** `engine/runtime/ecs/` has zero component definitions (`fields.rs` deleted); `scene/components/streaming.rs` defines unified `falx.lod` (`LodSpec`), `falx.section_box` (`SectionBoxSpec`), `falx.level_ref` (`LevelRefSpec`), `falx.data_layers`, `falx.load_mode`, and `WorldPartitionSettings`; `scene/streaming/` splits `partition_math`, `dependency`, `section_box`, `lod_cut`, and unified `step_world_streaming` entry point; unit tests prove two-level chained 1→N HLOD (`fine -> HLOD0 -> HLOD1`) atomic zero-flicker split & collapse, `always_loaded` SectionBox retention, and `startup / initial_stream / all_package` dependency classification.
 
-- [ ] **Step 1:** Create `scene/components/{components,core,streaming}.rs` migrating core components from `ecs/fields.rs` and introducing `LodSpec` (`falx.lod`), `SectionBoxSpec` (`falx.section_box`), `LevelRefSpec` (`falx.level_ref`), `DataLayersSpec`, `LoadModeSpec`, and `WorldPartitionSettings`; delete `ecs/fields.rs`.
-- [ ] **Step 2:** Create `scene/streaming/{partition_math,dependency,section_box,lod_cut,streaming}.rs`: move bucketing math to `partition_math.rs`, move 3-tier dependency analysis to `dependency.rs`, refactor `WorldStreamingState` onto `SectionBoxDesc`/`always_loaded` (removing `sub_level_pins` and `SubLevel` runtime coupling) in `section_box.rs`, implement unified `LodCutNode` & multi-level parent-gated `GroupResidencyTable` atomic zero-flicker cut in `lod_cut.rs`, and expose single coordinator `step_world_streaming()` in `streaming.rs`; delete old monolith `scene/streaming.rs`.
-- [ ] **Step 3:** Update `scene/scene.rs` (`mount_section` / `unmount_section` building `LodCutNode` from `falx.lod`) and `gameplay/` references to new `residency::` and `scene::streaming::` paths.
-- [ ] **Step 4:** Write failing RED tests first for multi-level `fine -> HLOD0 -> HLOD1` zero-flicker split/collapse and explicit `Persistent` / `Manual always_loaded` dependency classification, make them GREEN, and verify with `cargo test --release --locked -p falx-runtime`.
-- [ ] **Step 5:** Run `git-workflow` `checkpoint` for Task 3.
+- [x] **Step 1:** Create `scene/components/{components,core,streaming}.rs` migrating core components from `ecs/fields.rs` and introducing `LodSpec` (`falx.lod`), `SectionBoxSpec` (`falx.section_box`), `LevelRefSpec` (`falx.level_ref`), `DataLayersSpec`, `LoadModeSpec`, and `WorldPartitionSettings`; delete `ecs/fields.rs`.
+- [x] **Step 2:** Create `scene/streaming/{partition_math,dependency,section_box,lod_cut,streaming}.rs`: move bucketing math to `partition_math.rs`, move 3-tier dependency analysis to `dependency.rs`, refactor `WorldStreamingState` onto `SectionBoxDesc`/`always_loaded` (removing `sub_level_pins` and `SubLevel` runtime coupling) in `section_box.rs`, implement unified `LodCutNode` & multi-level parent-gated `GroupResidencyTable` atomic zero-flicker cut in `lod_cut.rs`, and expose single coordinator `step_world_streaming()` in `streaming.rs`; delete old monolith `scene/streaming.rs`.
+- [x] **Step 3:** Update `scene/scene.rs` (`mount_section` / `unmount_section` building `LodCutNode` from `falx.lod`) and `gameplay/` references to new `residency::` and `scene::streaming::` paths.
+- [x] **Step 4:** Write failing RED tests first for multi-level `fine -> HLOD0 -> HLOD1` zero-flicker split/collapse and explicit `Persistent` / `Manual always_loaded` dependency classification, make them GREEN, and verify with `cargo test --release --locked -p falx-runtime`.
+- [x] **Step 5:** Run `git-workflow` `checkpoint` for Task 3.
 
 ---
 

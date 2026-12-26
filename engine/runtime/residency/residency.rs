@@ -1,280 +1,18 @@
-//! Deterministic Layer 1 asset lifecycle management: soft references, ref-counted leases,
-//! asset groups, multi-stage residency tracking, Grace TTL, and CPU/VRAM LRU budget eviction.
+//! Deterministic Layer 1 asset residency & lifecycle management: soft references,
+//! ref-counted leases, preload groups, multi-stage residency tracking, Grace TTL,
+//! and CPU/VRAM LRU budget eviction. Completely decoupled from scene/world logic.
 
-use crate::fileloader::uid::{AssetUid, ResourceKind, builtin_uids};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{
-    collections::{HashMap, HashSet},
-    fmt,
-    hash::{Hash, Hasher},
-    marker::PhantomData,
+pub mod budget;
+pub mod types;
+
+pub use budget::AssetBudgetConfig;
+pub use types::{
+    AssetGroupProgress, AssetLease, AssetLifecycleEntry, AssetLoadMode, AssetResidencyState,
+    GpuResidencyEvent, LifecycleAction, LifecycleStats, SoftAssetRef,
 };
 
-/// Typed weak/soft reference to a cooked asset.
-/// Preserved for package discovery and analysis without forcing eager startup loading.
-pub struct SoftAssetRef<T> {
-    pub uid: AssetUid,
-    _marker: PhantomData<fn() -> T>,
-}
-
-impl<T> SoftAssetRef<T> {
-    pub const NIL: Self = Self {
-        uid: AssetUid::NIL,
-        _marker: PhantomData,
-    };
-
-    pub const fn new(uid: AssetUid) -> Self {
-        Self {
-            uid,
-            _marker: PhantomData,
-        }
-    }
-
-    pub fn is_nil(&self) -> bool {
-        self.uid.is_nil()
-    }
-}
-
-impl<T> Clone for SoftAssetRef<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<T> Copy for SoftAssetRef<T> {}
-impl<T> Default for SoftAssetRef<T> {
-    fn default() -> Self {
-        Self::NIL
-    }
-}
-impl<T> PartialEq for SoftAssetRef<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.uid == other.uid
-    }
-}
-impl<T> Eq for SoftAssetRef<T> {}
-impl<T> Hash for SoftAssetRef<T> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.uid.hash(state);
-    }
-}
-impl<T> fmt::Debug for SoftAssetRef<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SoftAssetRef({})", self.uid)
-    }
-}
-impl<T> Serialize for SoftAssetRef<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.uid.serialize(serializer)
-    }
-}
-impl<'de, T> Deserialize<'de> for SoftAssetRef<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Self::new(AssetUid::deserialize(deserializer)?))
-    }
-}
-
-#[derive(
-    crate::ecs::Component, Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum AssetLoadMode {
-    /// Leases heavy render assets only when the entity is inside an active streaming box and visible.
-    #[default]
-    Auto,
-    /// Leases heavy render assets as soon as the owning section is mounted, even when hidden.
-    AlwaysResident,
-    /// Leases heavy render assets only when explicitly requested via `AssetGroup` or gameplay API.
-    OnDemand,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum AssetResidencyState {
-    #[default]
-    Unloaded,
-    Queued {
-        priority: u8,
-        ticket: u64,
-    },
-    Fetching {
-        ticket: u64,
-    },
-    Decoded,
-    CpuReady {
-        version: u64,
-    },
-    GpuReady {
-        version: u64,
-        vram_bytes: u64,
-    },
-    Evicting {
-        retire_after_frame: u64,
-    },
-    Failed {
-        message: String,
-        required: bool,
-    },
-}
-
-impl AssetResidencyState {
-    pub fn is_cpu_ready(&self) -> bool {
-        matches!(self, Self::CpuReady { .. } | Self::GpuReady { .. })
-    }
-
-    pub fn is_gpu_ready(&self) -> bool {
-        matches!(self, Self::GpuReady { .. })
-    }
-
-    pub fn is_in_flight(&self) -> bool {
-        matches!(self, Self::Queued { .. } | Self::Fetching { .. })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AssetLease {
-    pub lease_id: u64,
-    pub uid: AssetUid,
-    pub kind: ResourceKind,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AssetLifecycleEntry {
-    pub uid: AssetUid,
-    pub kind: ResourceKind,
-    pub ref_count: u32,
-    pub pin_count: u32,
-    pub state: AssetResidencyState,
-    pub cpu_bytes: u64,
-    pub gpu_bytes: u64,
-    pub last_active_frame: u64,
-    pub zero_ref_since_frame: Option<u64>,
-    pub required: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AssetBudgetConfig {
-    pub soft_vram_bytes: u64,
-    pub hard_vram_bytes: u64,
-    pub soft_cpu_bytes: u64,
-    pub hard_cpu_bytes: u64,
-    pub grace_ttl_frames: u64,
-    pub max_evictions_per_frame: usize,
-}
-
-impl Default for AssetBudgetConfig {
-    fn default() -> Self {
-        Self::pc_default()
-    }
-}
-
-impl AssetBudgetConfig {
-    pub const fn pc_default() -> Self {
-        Self {
-            soft_vram_bytes: 1536 * 1024 * 1024,
-            hard_vram_bytes: 2048 * 1024 * 1024,
-            soft_cpu_bytes: 1024 * 1024 * 1024,
-            hard_cpu_bytes: 1536 * 1024 * 1024,
-            grace_ttl_frames: 300,
-            max_evictions_per_frame: 8,
-        }
-    }
-
-    pub const fn web_default() -> Self {
-        Self {
-            soft_vram_bytes: 512 * 1024 * 1024,
-            hard_vram_bytes: 768 * 1024 * 1024,
-            soft_cpu_bytes: 256 * 1024 * 1024,
-            hard_cpu_bytes: 384 * 1024 * 1024,
-            grace_ttl_frames: 300,
-            max_evictions_per_frame: 8,
-        }
-    }
-
-    pub const fn android_default() -> Self {
-        Self {
-            soft_vram_bytes: 384 * 1024 * 1024,
-            hard_vram_bytes: 512 * 1024 * 1024,
-            soft_cpu_bytes: 256 * 1024 * 1024,
-            hard_cpu_bytes: 384 * 1024 * 1024,
-            grace_ttl_frames: 180,
-            max_evictions_per_frame: 6,
-        }
-    }
-
-    pub fn validate(&self) -> crate::foundation::Result<()> {
-        crate::foundation::ensure(
-            self.soft_vram_bytes <= self.hard_vram_bytes,
-            "soft_vram_bytes must not exceed hard_vram_bytes",
-        )?;
-        crate::foundation::ensure(
-            self.soft_cpu_bytes <= self.hard_cpu_bytes,
-            "soft_cpu_bytes must not exceed hard_cpu_bytes",
-        )?;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GpuResidencyEvent {
-    Ready {
-        uid: AssetUid,
-        kind: ResourceKind,
-        version: u64,
-        vram_bytes: u64,
-    },
-    Evicted {
-        uid: AssetUid,
-        kind: ResourceKind,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LifecycleAction {
-    RequestLoad {
-        uid: AssetUid,
-        kind: ResourceKind,
-        priority: u8,
-        required: bool,
-    },
-    CancelLoad {
-        uid: AssetUid,
-        kind: ResourceKind,
-    },
-    EvictAsset {
-        uid: AssetUid,
-        kind: ResourceKind,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AssetGroupProgress {
-    pub total: usize,
-    pub cpu_ready: usize,
-    pub gpu_ready: usize,
-    pub failed: usize,
-    pub required_failed: usize,
-}
-
-impl AssetGroupProgress {
-    pub fn is_cpu_ready(&self) -> bool {
-        self.total == self.cpu_ready && self.required_failed == 0
-    }
-
-    pub fn is_gpu_ready(&self) -> bool {
-        self.total == self.gpu_ready && self.required_failed == 0
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LifecycleStats {
-    pub total_entries: usize,
-    pub active_leases: usize,
-    pub cpu_bytes: u64,
-    pub vram_bytes: u64,
-    pub grace_count: usize,
-    pub failed_count: usize,
-    pub required_failed_count: usize,
-}
+use crate::fileloader::uid::{AssetUid, ResourceKind, builtin_uids};
+use std::collections::{HashMap, HashSet};
 
 struct ActiveAssetGroup {
     leases: Vec<AssetLease>,
@@ -530,11 +268,11 @@ impl AssetLifecycleManager {
     }
 
     /// Lists actively leased GPU-backed assets (`Mesh`/`Texture`/`Ibl`) that are already
-    /// CPU-resident in `store` but have not yet reached `GpuReady`, so the renderer can stage
-    /// GPU uploads ahead of atomic Proxy/LOD swaps.
+    /// CPU-resident (checked via `is_cpu_resident`) but have not yet reached `GpuReady`,
+    /// so the renderer can stage GPU uploads ahead of atomic LOD/HLOD swaps.
     pub fn pending_gpu_uploads(
         &self,
-        store: &crate::scene::AssetStore,
+        is_cpu_resident: impl Fn(ResourceKind, AssetUid) -> bool,
     ) -> Vec<(AssetUid, ResourceKind)> {
         let mut out = Vec::new();
         for (&(uid, kind), entry) in &self.entries {
@@ -558,7 +296,7 @@ impl AssetLifecycleManager {
             {
                 continue;
             }
-            if store.is_resident(kind, uid) {
+            if is_cpu_resident(kind, uid) {
                 out.push((uid, kind));
             }
         }
@@ -697,7 +435,6 @@ impl AssetLifecycleManager {
                 entry.gpu_bytes,
             ));
         }
-        // Strict LRU order: oldest last_active_frame first, tie-break by zero_since then UID.
         out.sort_by_key(|&(key, last_active, zero_since, _, _)| (last_active, zero_since, key));
         out
     }
@@ -731,12 +468,10 @@ impl AssetLifecycleManager {
                 || total_cpu > self.budget.soft_cpu_bytes;
             let ttl_expired = frame_id.saturating_sub(zero_since) >= self.budget.grace_ttl_frames;
 
-            if over_hard || over_soft || ttl_expired {
-                if self.apply_eviction(key, frame_id) {
-                    total_cpu = total_cpu.saturating_sub(cpu_b);
-                    total_vram = total_vram.saturating_sub(gpu_b);
-                    evicted.push(key);
-                }
+            if (over_hard || over_soft || ttl_expired) && self.apply_eviction(key, frame_id) {
+                total_cpu = total_cpu.saturating_sub(cpu_b);
+                total_vram = total_vram.saturating_sub(gpu_b);
+                evicted.push(key);
             }
         }
         evicted
@@ -856,13 +591,10 @@ mod tests {
             vram_bytes: 80,
         });
 
-        // Releasing only one of two leases keeps ref_count == 1 (never evicted).
         mgr.release_lease(la1);
         assert_eq!(mgr.entry(a, ResourceKind::Texture).unwrap().ref_count, 1);
         assert!(mgr.pump_evictions(5).is_empty());
 
-        // Release a at frame 5, then b at frame 6. Total VRAM = 240 > hard_vram (150),
-        // so hard-budget LRU evicts oldest zero-ref asset `a` first without waiting TTL.
         mgr.set_frame(5);
         mgr.release_lease(la2);
         mgr.set_frame(6);
@@ -871,7 +603,6 @@ mod tests {
         assert_eq!(evicted.first(), Some(&(a, ResourceKind::Texture)));
         assert!(!evicted.contains(&(c, ResourceKind::Texture)));
 
-        // Releasing remaining lease on c and waiting past grace TTL evicts c too.
         mgr.release_lease(lc);
         let evicted_ttl = mgr.pump_evictions(30);
         assert!(evicted_ttl.contains(&(c, ResourceKind::Texture)));
@@ -902,7 +633,6 @@ mod tests {
         assert!(!prog.is_cpu_ready());
         assert!(!prog.is_gpu_ready());
 
-        // Releasing group cancels in-flight queued texture.
         mgr.release_group("level_1");
         let cancel_actions = mgr.drain_actions();
         assert!(cancel_actions.contains(&LifecycleAction::CancelLoad {

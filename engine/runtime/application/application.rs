@@ -10,10 +10,11 @@ use crate::render::{
     Frame, PostProcessSettings, RenderCamera, RenderPipeline, RenderScene, RenderTarget,
     SceneDelta, TargetKind, extract_world_delta, render_frame,
 };
+use crate::residency::{
+    AssetBudgetConfig, AssetLifecycleManager, GpuResidencyEvent, LifecycleAction,
+};
 use crate::scene::{
-    AssetBudgetConfig, AssetLifecycleManager, AssetStore, Camera, GpuResidencyEvent,
-    LifecycleAction, LocalTransform, StreamingStepOutput, World, step_lod_residency_and_cut,
-    step_streaming_buckets,
+    AssetStore, Camera, LocalTransform, StreamingStepOutput, World, step_world_streaming,
 };
 use crate::ui::{
     UiPass, ensure_ui_resources, extract_ui_draw_list, process_ui_interaction, update_ui_layout,
@@ -451,7 +452,9 @@ impl Application {
         Vec<(AssetUid, crate::fileloader::uid::ResourceKind)>,
         Vec<(AssetUid, crate::fileloader::uid::ResourceKind)>,
     ) {
-        let preuploads = self.lifecycle.pending_gpu_uploads(&self.assets);
+        let preuploads = self
+            .lifecycle
+            .pending_gpu_uploads(|kind, uid| self.assets.is_resident(kind, uid));
         let evictions = self.drain_gpu_evictions();
         (preuploads, evictions)
     }
@@ -809,8 +812,8 @@ impl Application {
                 }
             }
             let cam_dt = if is_play_world { play_sim_dt } else { dt };
-            // Layer 2 + Layer 3 ECS streaming & atomic LOD/Proxy cut evaluation prior to RenderScene sync.
-            let stream_out = step_streaming_buckets(w, &self.assets, &mut self.lifecycle);
+            // Layer 2 + Layer 3 scene streaming & atomic LOD/HLOD cut evaluation prior to RenderScene sync.
+            let stream_out = step_world_streaming(w, &self.assets, &mut self.lifecycle);
             if !stream_out.sections_to_request.is_empty()
                 || !stream_out.sections_to_cancel.is_empty()
                 || !stream_out.sections_mounted.is_empty()
@@ -818,7 +821,6 @@ impl Application {
             {
                 self.pending_streaming_outputs.push((wid, stream_out));
             }
-            step_lod_residency_and_cut(w, &self.assets, &mut self.lifecycle);
 
             let delta = {
                 crate::profile_scope!(crate::profiler::MODULE_CPU, "Game::SceneSync", self.number);

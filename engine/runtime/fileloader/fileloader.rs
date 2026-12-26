@@ -4,6 +4,7 @@ pub mod cloud;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod release;
 pub mod cooked;
+pub mod ecs_asset;
 pub mod material_v2;
 pub mod mount;
 #[cfg(not(target_arch = "wasm32"))]
@@ -13,7 +14,7 @@ pub mod shader_v2;
 pub mod streamer;
 pub mod ui_asset;
 pub mod uid;
-pub mod world_streaming;
+pub mod world_format;
 
 pub const PACKAGE_MAGIC: &[u8; 8] = b"FLXPACK1";
 pub const WEB_PACKAGE_TARGET: u32 = 1;

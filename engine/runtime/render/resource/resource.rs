@@ -14,8 +14,9 @@ use crate::fileloader::{
 };
 use crate::foundation::{Error, Result};
 use crate::render::material::{MaterialBindGroupCache, MaterialHeap};
+use crate::residency::GpuResidencyEvent;
 use crate::rhi::{gfx, gpu};
-use crate::scene::{AssetHandle, AssetStore, GpuResidencyEvent};
+use crate::scene::{AssetHandle, AssetStore};
 use std::collections::HashMap;
 use std::sync::Arc;
 

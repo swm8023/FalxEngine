@@ -81,7 +81,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        use crate::ecs::fields::*;
+        use crate::scene::components::*;
         if let Some(asset) = layout_uid {
             scene.entities[0].put(UiDocument { asset });
         }
@@ -299,7 +299,7 @@ mod tests {
         let ui_uid = AssetUid::deterministic("test", "/assets/ui/touch.ui.toml");
         let mut layout = make_widget_ui();
         let mut style = layout.nodes[1]
-            .require::<crate::ecs::fields::Layout>()
+            .require::<crate::scene::components::Layout>()
             .unwrap();
         style.value.position_type = crate::fileloader::cooked::UiPositionType::Absolute;
         layout.nodes[1].put(style);
@@ -887,7 +887,7 @@ mod tests {
 
     #[test]
     fn layout_preview_extracts_without_starting_behaviors() {
-        use crate::ecs::fields::{Behaviors, Binding};
+        use crate::scene::components::{Behaviors, Binding};
         let mut app = Application::default();
         let uid = AssetUid::deterministic("preview", "widgets");
         let mut ui = make_widget_ui();
@@ -920,7 +920,7 @@ mod tests {
 
     #[test]
     fn repeated_behaviors_and_layouts_keep_local_state() {
-        use crate::ecs::fields::{Behaviors, Binding, UiDocument};
+        use crate::scene::components::{Behaviors, Binding, UiDocument};
         use crate::ui::{UiEvent, UiId};
         let mut app = Application::default();
         let uid = AssetUid::deterministic("test", "repeat");

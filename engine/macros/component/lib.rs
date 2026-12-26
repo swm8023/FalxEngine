@@ -245,7 +245,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             let unit_tok = unit.map_or_else(|| quote!(""), |s| quote!(#s));
             let visible_if_tok = visible_if.map_or_else(|| quote!(""), |s| quote!(#s));
             hints.push(quote! {
-                falx_runtime::ecs::document::FieldHint {
+                falx_runtime::fileloader::ecs_asset::FieldHint {
                     field: stringify!(#field),
                     label: #label_tok,
                     group: #group_tok,
@@ -285,12 +285,12 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     }
 
     Ok(quote! {
-        impl falx_runtime::ecs::document::FalxComponent for #name {
+        impl falx_runtime::fileloader::ecs_asset::FalxComponent for #name {
             const KEY: &'static str = #key;
             const VERSION: u32 = #version;
             const ADDABLE: bool = #addable;
             const PERSISTENT: bool = #persistent;
-            const META: falx_runtime::ecs::document::ComponentMeta = falx_runtime::ecs::document::ComponentMeta {
+            const META: falx_runtime::fileloader::ecs_asset::ComponentMeta = falx_runtime::fileloader::ecs_asset::ComponentMeta {
                 label: #meta_label,
                 category: #meta_category,
                 icon: #meta_icon,
@@ -298,7 +298,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 order: #comp_order,
             };
             const FIELDS: &'static [(&'static str, &'static str)] = &[#(#descriptions),*];
-            const HINTS: &'static [falx_runtime::ecs::document::FieldHint] = &[#(#hints),*];
+            const HINTS: &'static [falx_runtime::fileloader::ecs_asset::FieldHint] = &[#(#hints),*];
             fn init_transients(_map: &mut serde_json::Map<String, serde_json::Value>) -> falx_runtime::foundation::Result<()> {
                 let _ = &_map;
                 #[allow(unused_variables)]

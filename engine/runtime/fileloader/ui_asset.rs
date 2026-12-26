@@ -524,10 +524,8 @@ pub struct UiLayoutAsset {
     pub nodes: Vec<Record>,
 }
 
-use crate::ecs::{
-    document::{Document, Record},
-    fields::*,
-};
+use super::ecs_asset::{Document, Record};
+use crate::scene::components::*;
 impl UiLayoutAsset {
     /// Helper for in-memory widget templates. The wire representation is a component map.
     pub fn records(nodes: Vec<UiNodeDef>) -> Vec<Record> {
@@ -840,7 +838,7 @@ pub struct BootManifest {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub world_manifests: BTreeMap<AssetUid, AssetUid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub streaming_budget: Option<crate::scene::AssetBudgetConfig>,
+    pub streaming_budget: Option<crate::residency::AssetBudgetConfig>,
 }
 
 fn default_platform() -> String {

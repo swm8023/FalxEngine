@@ -58,8 +58,6 @@ pub mod traversal;
 #[allow(warnings, clippy::all)]
 pub mod world;
 
-pub mod document;
-pub mod fields;
 #[cfg(feature = "ecs-monitor")]
 pub mod monitor;
 

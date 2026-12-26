@@ -588,7 +588,7 @@ pub struct UiInstance(pub AssetUid, pub u64, pub u32);
 pub(crate) fn root_order(w: &crate::ecs::EcsWorld, e: Entity) -> (u64, u32, u64) {
     (
         w.get::<UiInstance>(e).map_or(0, |i| i.1),
-        w.get::<crate::ecs::fields::Hierarchy>(e)
+        w.get::<crate::scene::components::Hierarchy>(e)
             .map_or(0, |h| h.order),
         e.to_bits(),
     )
