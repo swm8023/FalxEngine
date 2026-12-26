@@ -177,29 +177,29 @@ pub(crate) fn build_view_pass_resources(
         else {
             return Ok(None);
         };
-        let mut sky_bytes = Vec::with_capacity(112);
-        sky_bytes.extend_from_slice(&matrix_bytes(vp.inverse()));
-        for f in [
-            cam_eye.x,
-            cam_eye.y,
-            cam_eye.z,
-            1.0,
-            pass.environment.skybox_intensity,
-            exposure,
-            has_ibl,
-            if pass.environment.probe.is_some() {
-                1.0
-            } else {
-                0.0
+        let sky_buf = resources.uniform_pod(
+            device,
+            &crate::render::features::SkyViewGpu {
+                inv_view_projection: vp.inverse().to_cols_array_2d(),
+                eye: [cam_eye.x, cam_eye.y, cam_eye.z, 1.0],
+                params: [
+                    pass.environment.skybox_intensity,
+                    exposure,
+                    has_ibl,
+                    if pass.environment.probe.is_some() {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ],
+                ambient_color: [
+                    pass.environment.ambient_color[0] * pass.environment.ambient_intensity,
+                    pass.environment.ambient_color[1] * pass.environment.ambient_intensity,
+                    pass.environment.ambient_color[2] * pass.environment.ambient_intensity,
+                    1.0,
+                ],
             },
-            pass.environment.ambient_color[0] * pass.environment.ambient_intensity,
-            pass.environment.ambient_color[1] * pass.environment.ambient_intensity,
-            pass.environment.ambient_color[2] * pass.environment.ambient_intensity,
-            1.0,
-        ] {
-            sky_bytes.extend_from_slice(&f.to_le_bytes());
-        }
-        let sky_buf = resources.uniform(device, &sky_bytes)?;
+        )?;
         Ok(Some(SkyDraw {
             pipeline_key: sk,
             sky_buf,

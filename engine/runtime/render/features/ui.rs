@@ -1,19 +1,49 @@
 //! Cross-platform 2D ECS-UI RenderGraph feature executing at `FeaturePoint::AfterOutput`
 //! (after ToneMap / PostProcess, directly onto the final display output target).
 
-use crate::fileloader::shader::BindingKind;
-use crate::foundation::{Error, Result};
-use crate::render::resource::GpuResourceCache;
+use crate::foundation::Result;
 use crate::render::draw_resources::DrawResources;
 use crate::render::features::{
     PipelineCache, PipelineExecEnv, PipelineKey, RenderFeature, SceneTextures, ShaderIndex,
     ViewBuildContext,
 };
-use crate::render::graph::{AttachmentAccess, RenderGraph};
+use crate::render::graph::{
+    AttachmentAccess, GpuUniform, RenderGraph, RgPassParams, SystemShaderContract,
+};
+use crate::render::resource::GpuResourceCache;
 use crate::rhi::{gfx, gpu};
 use crate::ui::{GlyphAtlasUpload, UiDrawList, UiPass, UiQuadCmd, UiQuadTexture};
 
 const UI_QUAD_GPU_STRIDE: usize = 112; // 7 * 16 bytes (6x vec4<f32> + 1x vec4<u32>)
+
+/// Strongly typed GPU uniform matching `engine/assets/shaders/system/ui.wesl::UiBatch`.
+#[repr(C)]
+#[derive(Clone, Copy, GpuUniform)]
+pub struct UiBatchGpu {
+    pub viewport: [f32; 2],
+    pub base_quad: u32,
+    pub _pad: u32,
+}
+
+#[derive(RgPassParams)]
+struct UiOverlayParams {
+    #[rg(uniform_pod = UiBatchGpu, name = "ui_batch")]
+    ui_batch: gfx::Buffer,
+    #[rg(external_storage_read, name = "quads")]
+    quads: gfx::Buffer,
+    #[rg(external_texture, name = "ui_tex")]
+    ui_tex: gfx::TextureView,
+    #[rg(sampler, name = "ui_sampler")]
+    ui_sampler: gfx::Sampler,
+}
+
+pub const fn contract() -> SystemShaderContract {
+    SystemShaderContract {
+        role: "ui_2d",
+        collect_bindings: UiOverlayParams::collect_schema,
+        keywords: &["OUTPUT_SRGB"],
+    }
+}
 
 struct GlyphGpuPage {
     width: u32,
@@ -283,7 +313,10 @@ fn pack_ui_quad(q: &UiQuadCmd, out: &mut Vec<u8>) {
 
 #[derive(Clone)]
 pub struct UiBatchDraw {
-    pub bindings: gfx::Bindings,
+    pub batch_ubo: gfx::Buffer,
+    pub quad_buf: gfx::Buffer,
+    pub tex_view: gfx::TextureView,
+    pub sampler: gfx::Sampler,
     pub scissor: [u32; 4],
     pub quad_count: u32,
 }
@@ -316,9 +349,9 @@ pub(crate) fn prepare_view_ui(
     let Some(pipeline_key) = shader_index.ui_2d(output_format) else {
         return Ok(None);
     };
-    let Some(pipe) = pipelines.get(&pipeline_key) else {
+    if !pipelines.contains_key(&pipeline_key) {
         return Ok(None);
-    };
+    }
 
     ui_cache.sync_glyph_atlas(device, &ui_pass.draw_list)?;
     let quad_buf = ui_cache.upload_quads(device, &ui_pass.draw_list.quads)?;
@@ -328,10 +361,6 @@ pub(crate) fn prepare_view_ui(
     let scale_x = target_size[0] as f32 / vp_w;
     let scale_y = target_size[1] as f32 / vp_h;
     let full_scissor = [0, 0, target_size[0], target_size[1]];
-
-    let (layout0, bindings0) = pipe.group0()?;
-    let layout0 = layout0.clone();
-    let bindings0 = bindings0.to_vec();
 
     // Group consecutive quads sharing the same physical scissor rect and texture source.
     let mut batches: Vec<UiBatchDraw> = Vec::new();
@@ -355,12 +384,14 @@ pub(crate) fn prepare_view_ui(
             continue;
         };
 
-        let mut ubo_bytes = [0u8; 16];
-        ubo_bytes[0..4].copy_from_slice(&vp_w.to_le_bytes());
-        ubo_bytes[4..8].copy_from_slice(&vp_h.to_le_bytes());
-        ubo_bytes[8..12].copy_from_slice(&(start as u32).to_le_bytes());
-        ubo_bytes[12..16].copy_from_slice(&0u32.to_le_bytes());
-        let batch_ubo = resources.uniform(device, &ubo_bytes)?;
+        let batch_ubo = resources.uniform_pod(
+            device,
+            &UiBatchGpu {
+                viewport: [vp_w, vp_h],
+                base_quad: start as u32,
+                _pad: 0,
+            },
+        )?;
 
         // Resolve texture view & sampler for this batch.
         let (tex_view, sampler) = match tex_key {
@@ -386,28 +417,11 @@ pub(crate) fn prepare_view_ui(
             }
         };
 
-        let mut entries = Vec::with_capacity(bindings0.len());
-        for b in &bindings0 {
-            let res = match (b.binding, b.kind) {
-                (0, BindingKind::Uniform) => gpu::Binding::Buffer(&batch_ubo),
-                (1, BindingKind::Storage { .. }) => gpu::Binding::Buffer(&quad_buf),
-                (2, BindingKind::Texture2D) => gpu::Binding::Texture(&tex_view),
-                (3, BindingKind::Sampler) => gpu::Binding::Sampler(&sampler),
-                _ => {
-                    return Err(Error(format!(
-                        "unexpected ui_2d binding {}:{} ({:?})",
-                        b.group, b.binding, b.kind
-                    )));
-                }
-            };
-            entries.push(gpu::BindingEntry {
-                binding: b.binding,
-                resource: res,
-            });
-        }
-        let bind_group = device.bind_group(&layout0, &entries)?;
         batches.push(UiBatchDraw {
-            bindings: bind_group,
+            batch_ubo,
+            quad_buf: quad_buf.clone(),
+            tex_view,
+            sampler,
             scissor,
             quad_count: (i - start) as u32,
         });
@@ -463,13 +477,28 @@ impl RenderFeature for UiRenderFeature {
         let mut pass = graph.add_raster_pass("UiOverlay");
         pass.use_color_target(0, scene.output, AttachmentAccess::ReadModifyWrite);
         pass.execute(move |ctx| {
+            let pipe_key = prepared.pipeline_key;
+            let mut resolved_groups = Vec::with_capacity(prepared.batches.len());
+            for batch in &prepared.batches {
+                let bg = ctx.build_named_bind_group(
+                    |env| env.pipelines[&pipe_key].group0(),
+                    |_res, _env, binder| {
+                        binder.bind_external_buffer("ui_batch", &batch.batch_ubo);
+                        binder.bind_external_buffer("quads", &batch.quad_buf);
+                        binder.bind_external_texture("ui_tex", &batch.tex_view);
+                        binder.bind_sampler("ui_sampler", &batch.sampler);
+                        Ok(())
+                    },
+                )?;
+                resolved_groups.push(bg);
+            }
             let (rp, env) = ctx.split_raster_and_env()?;
-            let pipe = &env.pipelines[&prepared.pipeline_key];
+            let pipe = &env.pipelines[&pipe_key];
             rp.set_viewport(prepared.viewport);
             rp.set_pipeline(&pipe.raw);
-            for batch in &prepared.batches {
+            for (batch, bg) in prepared.batches.iter().zip(resolved_groups.iter()) {
                 rp.set_scissor(batch.scissor);
-                rp.set_bind_group(0, &batch.bindings);
+                rp.set_bind_group(0, bg);
                 rp.draw(0..6, 0..batch.quad_count);
             }
             Ok(())

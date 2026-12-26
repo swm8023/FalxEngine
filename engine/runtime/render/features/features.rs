@@ -14,7 +14,8 @@ pub mod tonemap;
 pub mod ui;
 
 pub use crate::render::shader::{
-    ObjectGroupKind, PbrShaders, Pipeline, PipelineCache, PipelineKey, ShaderIndex, StencilMode,
+    ComputePipelineEntry, ComputePipelineKey, ObjectGroupKind, PbrShaders, Pipeline,
+    PipelineCache, PipelineKey, ShaderIndex, StencilMode, SystemPipelineState,
 };
 
 use crate::fileloader::cooked::LightKind;
@@ -23,8 +24,8 @@ use crate::foundation::math::{Mat4, Vec3};
 use crate::render::DebugViewMode;
 use crate::render::draw_resources::DrawResources;
 use crate::render::graph::{
-    Blackboard, PassContext, RenderGraph, RgDepthProvider, RgFromBlackboard, RgHandle,
-    RgParamBinder, RgPassParams, TextureTag,
+    Blackboard, GpuUniform, PassContext, RenderGraph, RgDepthProvider, RgFromBlackboard, RgHandle,
+    RgParamBinder, RgPassParams, SystemShaderContract, TextureTag,
 };
 use crate::render::pbr::{PbrPass, matrix_bytes};
 use crate::render::resource::GpuResourceCache;
@@ -347,6 +348,34 @@ pub trait RenderFeature {
         graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
         view: &mut ViewBuildContext<'v>,
     ) -> Result<()>;
+}
+
+/// Strongly typed GPU uniform matching `engine/assets/shaders/system/skybox.wesl::SkyView`.
+#[repr(C)]
+#[derive(Clone, Copy, GpuUniform)]
+pub struct SkyViewGpu {
+    pub inv_view_projection: [[f32; 4]; 4],
+    pub eye: [f32; 4],
+    pub params: [f32; 4],
+    pub ambient_color: [f32; 4],
+}
+
+#[derive(RgPassParams)]
+pub struct SkyboxParams {
+    #[rg(uniform_pod = SkyViewGpu, name = "sky")]
+    pub sky: gfx::Buffer,
+    #[rg(external_texture, name = "skybox_map")]
+    pub skybox_map: gfx::TextureView,
+    #[rg(sampler, name = "skybox_sampler")]
+    pub skybox_sampler: gfx::Sampler,
+}
+
+pub const fn skybox_contract() -> SystemShaderContract {
+    SystemShaderContract {
+        role: "skybox",
+        collect_bindings: SkyboxParams::collect_schema,
+        keywords: &[],
+    }
 }
 
 /// Skybox draw data bound via RenderGraph's cross-frame `FrameBindGroupCache`.

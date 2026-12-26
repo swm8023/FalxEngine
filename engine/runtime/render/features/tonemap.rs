@@ -4,9 +4,19 @@ use crate::foundation::Result;
 use crate::render::features::{
     PipelineExecEnv, RenderFeature, SceneColorRead, SceneTextures, ViewBuildContext, common,
 };
-use crate::render::graph::{FromBlackboard, RenderGraph};
+use crate::render::graph::{FromBlackboard, RenderGraph, RgPassParams, SystemShaderContract};
 
 pub struct ToneMapFeature;
+
+impl ToneMapFeature {
+    pub const fn contract() -> SystemShaderContract {
+        SystemShaderContract {
+            role: "tone_map",
+            collect_bindings: FromBlackboard::<SceneColorRead>::collect_schema,
+            keywords: &["OUTPUT_SRGB"],
+        }
+    }
+}
 
 impl RenderFeature for ToneMapFeature {
     fn name(&self) -> &'static str {
@@ -25,11 +35,7 @@ impl RenderFeature for ToneMapFeature {
             "ToneMap",
             scene.output,
             FromBlackboard::<SceneColorRead>::new(),
-            move |env: &PipelineExecEnv<'_>| {
-                let pipe = &env.pipelines[&tk];
-                let (layout0, bindings0) = pipe.group0()?;
-                Ok((&pipe.raw, layout0, bindings0))
-            },
+            move |env: &PipelineExecEnv<'_>| env.pipelines.fullscreen_entry(&tk),
         )
     }
 }

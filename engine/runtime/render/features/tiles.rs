@@ -1,11 +1,10 @@
-use super::{PbrShaders, PipelineExecEnv, ViewBuildContext};
-use crate::fileloader::shader::Stage;
+use super::{PipelineExecEnv, ViewBuildContext, common};
 use crate::foundation::math::Mat4;
 use crate::foundation::{Error, Result};
 use crate::render::graph::{
-    BufferTag, RenderGraph, ResourceStateFlags as State, RgBufferDesc, RgHandle, TextureTag,
+    BufferTag, GpuUniform, RenderGraph, RgBufferDesc, RgHandle, RgPassParams,
+    SystemShaderContract, TextureTag,
 };
-use crate::render::pbr::matrix_bytes;
 use crate::rhi::{gfx, gpu};
 
 /// Preferred opaque path. The renderer resolves capability and material fallbacks per view.
@@ -56,49 +55,29 @@ impl LightingPath {
 pub(crate) const MAX_MIRRORS: usize = 4;
 const TILE_SIZE: u32 = 16;
 
-pub(crate) struct TileProgram {
-    pipeline: gpu::ComputePipeline,
-    layout: gpu::BindGroupLayout,
-    bindings: Vec<crate::fileloader::shader::Binding>,
+#[repr(C)]
+#[derive(Clone, Copy, GpuUniform)]
+pub struct InverseVpGpu {
+    pub inverse_vp: [[f32; 4]; 4],
 }
-impl TileProgram {
-    pub(crate) fn new(
-        device: &dyn gpu::Device,
-        shaders: PbrShaders<'_>,
-        pipelines: &mut super::PipelineCache,
-    ) -> Result<Self> {
-        let variant = shaders
-            .library
-            .shaders
-            .iter()
-            .flat_map(|s| s.variants.iter())
-            .find(|v| v.role == "build_light_tiles")
-            .ok_or_else(|| Error("missing build_light_tiles".into()))?;
-        let stage = shaders.stage(variant, Stage::Compute)?;
-        let module = pipelines.get_or_create_shader_module(
-            device,
-            "Build 16x16 light tiles",
-            &stage,
-            [TILE_SIZE, TILE_SIZE, 1],
-        )?;
-        let entries: Vec<_> =
-            crate::fileloader::shader_v2::effective_layout_groups_v2(&variant.role, &variant.bindings)
-                [0]
-                .iter()
-                .map(crate::render::shader::effective_to_gpu_layout_entry)
-                .collect();
-        let layout = device.bind_group_layout(&entries)?;
-        let pipeline = device.compute_pipeline(&gpu::ComputePipelineDesc {
-            label: "Build 16x16 light tiles",
-            shader: stage.as_gpu(&module),
-            layout: std::slice::from_ref(&layout),
-            workgroup_size: [TILE_SIZE, TILE_SIZE, 1],
-        })?;
-        Ok(Self {
-            pipeline,
-            layout,
-            bindings: variant.bindings.clone(),
-        })
+
+#[derive(RgPassParams)]
+struct BuildLightTilesParams {
+    #[rg(external_buffer, name = "view")]
+    view: gfx::Buffer,
+    #[rg(uniform_pod = InverseVpGpu, name = "inverse_vp")]
+    inverse_vp: gfx::Buffer,
+    #[rg(read_cs, name = "depth")]
+    depth: RgHandle<TextureTag>,
+    #[rg(storage_write, name = "tiles")]
+    tiles: RgHandle<BufferTag>,
+}
+
+pub const fn contract() -> SystemShaderContract {
+    SystemShaderContract {
+        role: "build_light_tiles",
+        collect_bindings: BuildLightTilesParams::collect_schema,
+        keywords: &[],
     }
 }
 
@@ -118,37 +97,30 @@ pub(crate) fn schedule<'g, 'e>(
     if !view.prepared.lighting.tiled() || view.lights.punctual.is_empty() {
         return Ok(None);
     }
-    let inverse = view
-        .resources
-        .uniform(view.device, &matrix_bytes(vp.inverse()))?;
+    let tile_key = view.shader_index.compute_key("build_light_tiles", &[])?;
+    let inverse = view.resources.uniform_pod(
+        view.device,
+        &InverseVpGpu {
+            inverse_vp: vp.inverse().to_cols_array_2d(),
+        },
+    )?;
     let [x, y] = size.map(|v| v.div_ceil(TILE_SIZE));
     let grid = graph.create_buffer(
         name,
         RgBufferDesc::new((u64::from(x) * u64::from(y) + 1) * 8)
             .with_extra_usage(gpu::BufferUsage::STORAGE),
     );
-    let mut p = graph.add_compute_pass(name);
-    let depth = p.read_texture(depth, State::SHADER_READ_CS);
-    let dst = p.write_buffer(grid, State::STORAGE_WRITE_CS);
-    p.execute(move |ctx| {
-        let group = ctx.build_named_bind_group(
-            |env| {
-                let program = env.pipelines.tile_program()?;
-                Ok((&program.layout, &program.bindings))
-            },
-            |res, _, binder| {
-                binder.bind_external_buffer("view", &uniform);
-                binder.bind_external_buffer("inverse_vp", &inverse);
-                binder.bind_texture("depth", res.texture_srv(depth)?);
-                binder.bind_buffer_slice("tiles", res.buffer_write(dst)?);
-                Ok(())
-            },
-        )?;
-        let (cs, env) = ctx.split_compute_and_env()?;
-        cs.set_pipeline(&env.pipelines.tile_program()?.pipeline);
-        cs.set_bind_group(0, &group);
-        cs.dispatch([x, y, 1]);
-        Ok(())
-    });
+    common::add_compute_pass(
+        graph,
+        name,
+        BuildLightTilesParams {
+            view: uniform,
+            inverse_vp: inverse,
+            depth,
+            tiles: grid,
+        },
+        [x, y, 1],
+        move |env| env.pipelines.compute_entry(&tile_key),
+    )?;
     Ok(Some(grid))
 }

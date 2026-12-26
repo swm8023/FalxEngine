@@ -55,7 +55,7 @@ impl FrameQueue {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn collect(
         device: &dyn gpu::Device,
-        shaders: PbrShaders<'_>,
+        _shaders: PbrShaders<'_>,
         shader_index: &mut ShaderIndex,
         cache: &mut GpuResourceCache,
         frame: &Frame,
@@ -146,7 +146,6 @@ impl FrameQueue {
                 let mesh = if let Some(pose) = &obj.skin {
                     let (geometry, job) = cache.skinning.prepare(
                         device,
-                        shaders,
                         (pass.view_key, obj.object_key),
                         obj.mesh.uid,
                         &mesh,

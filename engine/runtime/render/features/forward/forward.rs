@@ -11,11 +11,10 @@ use crate::render::features::{
     bind_v2_static_group0_tail, common, submit_renderer_list_with_group0,
 };
 use crate::render::graph::{
-    AttachmentAccess, BufferTag, FromBlackboard, PassContext, RenderGraph,
+    AttachmentAccess, BufferTag, FromBlackboard, GpuUniform, PassContext, RenderGraph,
     RendererListCullPolicy, ResourceStateFlags, RgHandle, RgPassParams, RgRead, RgTextureDesc,
-    TextureTag,
+    SystemShaderContract, TextureTag,
 };
-use crate::render::pbr::matrix_bytes;
 use crate::render::scene_draw::{CullViewId, RendererListFilter};
 pub use crate::render::view::{
     ForwardIblResources, FrameRendererLists, PlanarCaptureResources, ViewPassResources,
@@ -475,6 +474,78 @@ impl RenderFeature for ForwardOpaqueFeature {
     }
 }
 
+/// Strongly typed GPU uniform matching `deferred_lighting.wesl::DeferredLightingParams`.
+#[repr(C)]
+#[derive(Clone, Copy, GpuUniform)]
+pub struct DeferredLightingParamsGpu {
+    pub inverse_vp: [[f32; 4]; 4],
+    pub debug_mode: [u32; 4],
+}
+
+#[derive(RgPassParams)]
+struct DeferredLightingPassParams {
+    #[rg(external_buffer, name = "view")]
+    view: gfx::Buffer,
+    #[rg(read_ps, name = "shadow_map")]
+    shadow_map: RgHandle<TextureTag>,
+    #[rg(sampler, name = "shadow_sampler")]
+    shadow_sampler: gfx::Sampler,
+    #[rg(external_texture, name = "irradiance_map")]
+    irradiance_map: gfx::TextureView,
+    #[rg(external_texture, name = "prefilter_map")]
+    prefilter_map: gfx::TextureView,
+    #[rg(external_texture, name = "brdf_lut")]
+    brdf_lut: gfx::TextureView,
+    #[rg(sampler, name = "ibl_sampler")]
+    ibl_sampler: gfx::Sampler,
+    #[rg(read_ps, name = "screen_ao")]
+    screen_ao: RgHandle<TextureTag>,
+    #[rg(read_ps, name = "reflection_depth")]
+    reflection_depth: RgHandle<TextureTag>,
+    #[rg(read_ps, name = "reflection_velocity")]
+    reflection_velocity: RgHandle<TextureTag>,
+    #[rg(read_ps, name = "reflection_history")]
+    reflection_history: RgHandle<TextureTag>,
+    #[rg(external_storage_read, name = "light_tiles")]
+    light_tiles: gfx::Buffer,
+    #[rg(uniform_pod = DeferredLightingParamsGpu, name = "deferred_params")]
+    deferred_params: gfx::Buffer,
+    #[rg(read_ps, name = "gb_a")]
+    gb_a: RgHandle<TextureTag>,
+    #[rg(read_ps, name = "gb_b")]
+    gb_b: RgHandle<TextureTag>,
+    #[rg(read_ps, name = "gb_c")]
+    gb_c: RgHandle<TextureTag>,
+    #[rg(read_ps, name = "gb_d")]
+    gb_d: RgHandle<TextureTag>,
+    #[rg(external_buffer, name = "planar_receivers")]
+    planar_receivers: gfx::Buffer,
+    #[rg(read_ps, name = "plane0")]
+    plane0: RgHandle<TextureTag>,
+    #[rg(read_ps, name = "plane1")]
+    plane1: RgHandle<TextureTag>,
+    #[rg(read_ps, name = "plane2")]
+    plane2: RgHandle<TextureTag>,
+    #[rg(read_ps, name = "plane3")]
+    plane3: RgHandle<TextureTag>,
+}
+
+pub const fn deferred_lighting_contract() -> SystemShaderContract {
+    SystemShaderContract {
+        role: "tiled_lighting",
+        collect_bindings: DeferredLightingPassParams::collect_schema,
+        keywords: &["DEFERRED_SHADING_MODEL"],
+    }
+}
+
+pub const fn opaque_snapshot_contract() -> SystemShaderContract {
+    SystemShaderContract {
+        role: "opaque_snapshot",
+        collect_bindings: OpaqueSnapshotParams::collect_schema,
+        keywords: &[],
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn schedule_lighting<'g, 'e>(
     graph: &mut RenderGraph<'g, PipelineExecEnv<'e>>,
@@ -491,10 +562,13 @@ pub(super) fn schedule_lighting<'g, 'e>(
     debug_view_mode: DebugViewMode,
     gbuffer_list_id: u16,
 ) -> Result<()> {
-    let mut deferred_bytes = [0u8; 80];
-    deferred_bytes[0..64].copy_from_slice(&matrix_bytes(vp.inverse()));
-    deferred_bytes[64..68].copy_from_slice(&(debug_view_mode as u32).to_le_bytes());
-    let deferred_params = view.resources.uniform(view.device, &deferred_bytes)?;
+    let deferred_params = view.resources.uniform_pod(
+        view.device,
+        &DeferredLightingParamsGpu {
+            inverse_vp: vp.inverse().to_cols_array_2d(),
+            debug_mode: [debug_view_mode as u32, 0, 0, 0],
+        },
+    )?;
     let receivers = view.frame_lists.planar_receivers(view.view_idx);
     let mut receiver_bytes = [0u8; tiles::MAX_MIRRORS * 32];
     for (i, &active) in mirror_slots.iter().enumerate() {

@@ -4,7 +4,7 @@
 //! **strictly iff** compiler IR reflection proves `!has_wpo && !has_alpha_clip && !has_pdo && !is_transparent`
 //! for its effective variant. Any active WPO, AlphaClip, or PDO runs its own auto-synthesized geometric pass.
 
-use super::pipeline_cache::{PipelineKey, StencilMode};
+use super::pipeline_cache::{ComputePipelineKey, PipelineKey, StencilMode};
 use crate::fileloader::{
     material_v2::{MaterialRenderState, ResolvedMaterialV2},
     shader::{DepthRoles, VariantValue},
@@ -19,8 +19,44 @@ use crate::render::DebugViewMode;
 use crate::render::features::{DEPTH, SCENE_COLOR, SHADOW_DEPTH};
 use crate::render::scene_draw::PassTag;
 use crate::rhi::gfx;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
+
+/// Explicit raster state for `ShaderIndex::system_key`.
+#[derive(Clone, Copy, Debug)]
+pub struct SystemPipelineState {
+    pub color: Option<gfx::Format>,
+    pub depth: Option<gfx::Format>,
+    pub cull: gfx::CullMode,
+    pub blend: gfx::Blend,
+    pub depth_write: bool,
+    pub depth_compare: gfx::DepthCompare,
+    pub stencil: StencilMode,
+}
+
+impl SystemPipelineState {
+    pub const fn fullscreen(color: gfx::Format) -> Self {
+        Self {
+            color: Some(color),
+            depth: None,
+            cull: gfx::CullMode::None,
+            blend: gfx::Blend::Replace,
+            depth_write: false,
+            depth_compare: gfx::DepthCompare::Always,
+            stencil: StencilMode::None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RoleVariantIndex {
+    is_builtin: bool,
+    shader_idx: u16,
+    scope_keywords: Vec<String>,
+    declared_keywords: HashSet<String>,
+    default_keywords: BTreeMap<String, VariantValue>,
+    by_values: HashMap<BTreeMap<String, VariantValue>, u16>,
+}
 
 /// Indexed reflection only. No executable program or pipeline is required to
 /// decide which queues an instance belongs to.
@@ -73,13 +109,7 @@ pub struct ShaderIndex {
     builtin_role_variants: HashMap<String, (u16, u16)>,
     global_role_variants: HashMap<String, (u16, u16)>,
     global_pass_variants: HashMap<String, (u16, u16)>,
-    skybox_variant: Option<(u16, u16)>,
-    opaque_snapshot_variant: Option<(u16, u16)>,
-    tone_map_linear: Option<(u16, u16)>,
-    tone_map_srgb: Option<(u16, u16)>,
-    ui_linear: Option<(u16, u16)>,
-    ui_srgb: Option<(u16, u16)>,
-    tiled_lighting_variants: [Option<(u16, u16)>; 8],
+    role_variants: HashMap<String, RoleVariantIndex>,
 }
 
 impl ShaderIndex {
@@ -124,39 +154,58 @@ impl ShaderIndex {
                         .or_insert(pair);
                 }
 
-                match v.role.as_str() {
-                    "skybox" if idx.skybox_variant.is_none() => idx.skybox_variant = Some(pair),
-                    "opaque_snapshot" if idx.opaque_snapshot_variant.is_none() => {
-                        idx.opaque_snapshot_variant = Some(pair);
+                let entry = idx
+                    .role_variants
+                    .entry(v.role.clone())
+                    .or_insert_with(|| RoleVariantIndex {
+                        is_builtin,
+                        shader_idx,
+                        scope_keywords: shader
+                            .inferred_pass_keywords
+                            .get(&v.pass)
+                            .cloned()
+                            .unwrap_or_default(),
+                        declared_keywords: shader
+                            .default_keywords
+                            .keys()
+                            .cloned()
+                            .collect(),
+                        default_keywords: shader.default_keywords.clone(),
+                        by_values: HashMap::new(),
+                    });
+                if is_builtin && !entry.is_builtin {
+                    *entry = RoleVariantIndex {
+                        is_builtin: true,
+                        shader_idx,
+                        scope_keywords: shader
+                            .inferred_pass_keywords
+                            .get(&v.pass)
+                            .cloned()
+                            .unwrap_or_default(),
+                        declared_keywords: shader
+                            .default_keywords
+                            .keys()
+                            .cloned()
+                            .collect(),
+                        default_keywords: shader.default_keywords.clone(),
+                        by_values: HashMap::new(),
+                    };
+                }
+                if entry.shader_idx == shader_idx {
+                    for k in v.values.keys() {
+                        entry.declared_keywords.insert(k.clone());
+                        if !entry.scope_keywords.contains(k) {
+                            entry.scope_keywords.push(k.clone());
+                        }
                     }
-                    "tone_map" => match v.values.get("OUTPUT_SRGB") {
-                        Some(VariantValue::Bool(true)) if idx.tone_map_srgb.is_none() => {
-                            idx.tone_map_srgb = Some(pair);
-                        }
-                        Some(VariantValue::Bool(false)) | None if idx.tone_map_linear.is_none() => {
-                            idx.tone_map_linear = Some(pair);
-                        }
-                        _ => {}
-                    },
-                    "ui_2d" => match v.values.get("OUTPUT_SRGB") {
-                        Some(VariantValue::Bool(true)) if idx.ui_srgb.is_none() => {
-                            idx.ui_srgb = Some(pair);
-                        }
-                        Some(VariantValue::Bool(false)) | None if idx.ui_linear.is_none() => {
-                            idx.ui_linear = Some(pair);
-                        }
-                        _ => {}
-                    },
-                    "tiled_lighting" => {
-                        let slot = match v.values.get("DEFERRED_SHADING_MODEL") {
-                            Some(VariantValue::Int(id)) if (0..=7).contains(id) => *id as usize,
-                            _ => 0,
-                        };
-                        if idx.tiled_lighting_variants[slot].is_none() {
-                            idx.tiled_lighting_variants[slot] = Some(pair);
+                    let mut scoped = BTreeMap::new();
+                    for kw in &entry.scope_keywords {
+                        if let Some(val) = v.values.get(kw).or_else(|| entry.default_keywords.get(kw))
+                        {
+                            scoped.insert(kw.clone(), val.clone());
                         }
                     }
-                    _ => {}
+                    entry.by_values.entry(scoped).or_insert(variant_idx);
                 }
             }
 
@@ -235,6 +284,108 @@ impl ShaderIndex {
 
     pub(crate) fn has_builtin(&self, role: &str) -> bool {
         self.builtin_role_variants.contains_key(role)
+    }
+
+    pub fn has_role(&self, role: &str) -> bool {
+        self.role_variants.contains_key(role)
+    }
+
+    pub fn has_role_keyword(&self, role: &str, kw: &str) -> bool {
+        self.role_variants
+            .get(role)
+            .is_some_and(|e| e.declared_keywords.contains(kw))
+    }
+
+    /// Strict O(1) lookup for System / Compute / PostProcess / Skybox / Ui roles.
+    /// Rejects unknown roles, undeclared keywords, value type mismatches, and missing variants
+    /// without silently falling back to a default variant.
+    pub fn resolve_role_strict(
+        &self,
+        role: &str,
+        variants: &[(&str, VariantValue)],
+    ) -> Result<(u16, u16)> {
+        let entry = self
+            .role_variants
+            .get(role)
+            .ok_or_else(|| Error(format!("missing system shader role '{role}'")))?;
+        for &(kw, ref val) in variants {
+            if !entry.declared_keywords.contains(kw) {
+                return Err(Error(format!(
+                    "unknown keyword '{kw}' for system shader role '{role}'"
+                )));
+            }
+            if let Some(def) = entry.default_keywords.get(kw)
+                && std::mem::discriminant(def) != std::mem::discriminant(val)
+            {
+                return Err(Error(format!(
+                    "keyword '{kw}' value type mismatch for system shader role '{role}': expected {:?}, got {:?}",
+                    def, val
+                )));
+            }
+        }
+        let mut scoped = BTreeMap::new();
+        for kw in &entry.scope_keywords {
+            let val = variants
+                .iter()
+                .find(|(k, _)| *k == kw.as_str())
+                .map(|(_, v)| v.clone())
+                .or_else(|| entry.default_keywords.get(kw).cloned());
+            if let Some(v) = val {
+                scoped.insert(kw.clone(), v);
+            }
+        }
+        let variant_idx = entry.by_values.get(&scoped).copied().ok_or_else(|| {
+            Error(format!(
+                "missing compiled variant for system shader role '{role}' with values {scoped:?}"
+            ))
+        })?;
+        Ok((entry.shader_idx, variant_idx))
+    }
+
+    /// Resolves a compute pipeline key strictly by `role` and specialization keyword overrides.
+    pub fn compute_key(
+        &self,
+        role: &str,
+        variants: &[(&str, VariantValue)],
+    ) -> Result<ComputePipelineKey> {
+        let (shader_idx, variant_idx) = self.resolve_role_strict(role, variants)?;
+        Ok(ComputePipelineKey {
+            shader_idx,
+            variant_idx,
+        })
+    }
+
+    /// Resolves a standard fullscreen graphics pipeline key strictly by `role` and keyword overrides.
+    pub fn fullscreen_key(
+        &self,
+        role: &str,
+        color: gfx::Format,
+        variants: &[(&str, VariantValue)],
+    ) -> Result<PipelineKey> {
+        self.system_key(role, SystemPipelineState::fullscreen(color), variants)
+    }
+
+    /// Resolves a system graphics pipeline key with explicit raster state strictly by `role` and keyword overrides.
+    pub fn system_key(
+        &self,
+        role: &str,
+        state: SystemPipelineState,
+        variants: &[(&str, VariantValue)],
+    ) -> Result<PipelineKey> {
+        let (shader_idx, variant_idx) = self.resolve_role_strict(role, variants)?;
+        Ok(PipelineKey {
+            shader_idx,
+            variant_idx,
+            color: state.color,
+            depth: state.depth,
+            samples: 1,
+            cull: state.cull,
+            blend: state.blend,
+            depth_write: state.depth_write,
+            depth_compare: state.depth_compare,
+            reuse_depth: false,
+            stencil: state.stencil,
+        })
     }
 
     pub fn shader_idx(&self, uid: AssetUid) -> Option<u16> {
@@ -450,83 +601,52 @@ impl ShaderIndex {
     }
 
     pub fn skybox(&self, color: gfx::Format) -> Option<PipelineKey> {
-        self.skybox_variant.map(|(shader_idx, variant_idx)| PipelineKey {
-            shader_idx,
-            variant_idx,
-            color: Some(color),
-            depth: Some(DEPTH),
-            samples: 1,
-            cull: gfx::CullMode::None,
-            blend: gfx::Blend::Replace,
-            depth_write: false,
-            depth_compare: gfx::DepthCompare::LessEqual,
-            reuse_depth: false,
-            stencil: StencilMode::None,
-        })
+        self.system_key(
+            "skybox",
+            SystemPipelineState {
+                color: Some(color),
+                depth: Some(DEPTH),
+                cull: gfx::CullMode::None,
+                blend: gfx::Blend::Replace,
+                depth_write: false,
+                depth_compare: gfx::DepthCompare::LessEqual,
+                stencil: StencilMode::None,
+            },
+            &[],
+        )
+        .ok()
     }
 
     pub fn opaque_snapshot(&self) -> Result<PipelineKey> {
-        let (shader_idx, variant_idx) = self
-            .opaque_snapshot_variant
-            .ok_or_else(|| Error("missing opaque_snapshot shader for glass".into()))?;
-        Ok(PipelineKey {
-            shader_idx,
-            variant_idx,
-            color: Some(SCENE_COLOR),
-            depth: None,
-            samples: 1,
-            cull: gfx::CullMode::None,
-            blend: gfx::Blend::Replace,
-            depth_write: false,
-            depth_compare: gfx::DepthCompare::Always,
-            reuse_depth: false,
-            stencil: StencilMode::None,
-        })
+        self.fullscreen_key("opaque_snapshot", SCENE_COLOR, &[])
     }
 
     pub fn tone_map(&self, color: gfx::Format) -> Result<PipelineKey> {
         let is_srgb = matches!(color, gfx::Format::Rgba8 | gfx::Format::Bgra8);
-        let (shader_idx, variant_idx) = if is_srgb {
-            self.tone_map_srgb.or(self.tone_map_linear)
+        if self.has_role_keyword("tone_map", "OUTPUT_SRGB") {
+            self.fullscreen_key("tone_map", color, &[("OUTPUT_SRGB", VariantValue::Bool(is_srgb))])
         } else {
-            self.tone_map_linear.or(self.tone_map_srgb)
+            self.fullscreen_key("tone_map", color, &[])
         }
-        .ok_or_else(|| Error("missing tone_map shader variant".into()))?;
-        Ok(PipelineKey {
-            shader_idx,
-            variant_idx,
-            color: Some(color),
-            depth: None,
-            samples: 1,
-            cull: gfx::CullMode::None,
-            blend: gfx::Blend::Replace,
-            depth_write: false,
-            depth_compare: gfx::DepthCompare::Always,
-            reuse_depth: false,
-            stencil: StencilMode::None,
-        })
     }
 
     pub fn ui_2d(&self, color: gfx::Format) -> Option<PipelineKey> {
         let is_srgb = matches!(color, gfx::Format::Rgba8 | gfx::Format::Bgra8);
-        let (shader_idx, variant_idx) = if is_srgb {
-            self.ui_srgb.or(self.ui_linear)
-        } else {
-            self.ui_linear.or(self.ui_srgb)
-        }?;
-        Some(PipelineKey {
-            shader_idx,
-            variant_idx,
+        let state = SystemPipelineState {
             color: Some(color),
             depth: None,
-            samples: 1,
             cull: gfx::CullMode::None,
             blend: gfx::Blend::Alpha,
             depth_write: false,
             depth_compare: gfx::DepthCompare::Always,
-            reuse_depth: false,
             stencil: StencilMode::None,
-        })
+        };
+        if self.has_role_keyword("ui_2d", "OUTPUT_SRGB") {
+            self.system_key("ui_2d", state, &[("OUTPUT_SRGB", VariantValue::Bool(is_srgb))])
+                .ok()
+        } else {
+            self.system_key("ui_2d", state, &[]).ok()
+        }
     }
 
     /// Resolves fullscreen Deferred Lighting PSO:
@@ -541,21 +661,13 @@ impl ShaderIndex {
     ) -> Result<PipelineKey> {
         let is_debug = debug_view_mode != DebugViewMode::Lit;
         let slot = if is_debug {
-            0
+            0i32
         } else {
-            usize::from(shading_model.min(7))
+            i32::from(shading_model.min(7))
         };
-        let (shader_idx, variant_idx) = self.tiled_lighting_variants[slot]
-            .or(self.tiled_lighting_variants[0])
-            .or_else(|| self.builtin_role_variants.get("tiled_lighting").copied())
-            .or_else(|| self.global_role_variants.get("tiled_lighting").copied())
-            .ok_or_else(|| Error("missing built-in pass tiled_lighting".into()))?;
-        Ok(PipelineKey {
-            shader_idx,
-            variant_idx,
+        let state = SystemPipelineState {
             color: Some(format),
             depth: (!is_debug).then_some(DEPTH),
-            samples: 1,
             cull: gfx::CullMode::None,
             blend: if is_debug {
                 gfx::Blend::Replace
@@ -564,13 +676,21 @@ impl ShaderIndex {
             },
             depth_write: false,
             depth_compare: gfx::DepthCompare::Always,
-            reuse_depth: false,
             stencil: if is_debug {
                 StencilMode::None
             } else {
                 StencilMode::LightingTest3Bit
             },
-        })
+        };
+        if self.has_role_keyword("tiled_lighting", "DEFERRED_SHADING_MODEL") {
+            self.system_key(
+                "tiled_lighting",
+                state,
+                &[("DEFERRED_SHADING_MODEL", VariantValue::Int(slot))],
+            )
+        } else {
+            self.system_key("tiled_lighting", state, &[])
+        }
     }
 
     /// Resolves a built-in post-processing or pre-pass shader key.
@@ -1418,5 +1538,90 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn strict_system_and_compute_lookup_rejects_unknown_role_keyword_and_type() {
+        use crate::fileloader::shader_v2::ShaderDomain;
+
+        let mut lib = ShaderLibraryV2::default();
+        let make_variant = |pass: &str, role: &str, vals: BTreeMap<String, VariantValue>, scope: &[String]| CompiledVariant {
+            pass: pass.into(),
+            role: role.into(),
+            variant_key_hash: compute_variant_key_hash(pass, &vals, Some(scope)),
+            values: vals,
+            bindings: Vec::new(),
+            stages: Vec::new(),
+            capabilities: ShaderCapabilities::default(),
+            default_render_state: MaterialRenderState::default(),
+        };
+        let scope = vec!["OUTPUT_SRGB".to_owned()];
+        lib.shaders.push(ShaderEntry {
+            uid: AssetUid::deterministic("falx.test", "/tone_map"),
+            path: "engine/system/tone-map.shader.toml".into(),
+            name: "ToneMap".into(),
+            domain: ShaderDomain::PostProcess,
+            hidden: true,
+            inferred_pass_keywords: BTreeMap::from([("tone_map".into(), scope.clone())]),
+            default_keywords: BTreeMap::from([("OUTPUT_SRGB".into(), VariantValue::Bool(false))]),
+            variants: vec![
+                make_variant(
+                    "tone_map",
+                    "tone_map",
+                    BTreeMap::from([("OUTPUT_SRGB".into(), VariantValue::Bool(false))]),
+                    &scope,
+                ),
+                make_variant(
+                    "tone_map",
+                    "tone_map",
+                    BTreeMap::from([("OUTPUT_SRGB".into(), VariantValue::Bool(true))]),
+                    &scope,
+                ),
+            ],
+            ..Default::default()
+        });
+        lib.shaders.push(ShaderEntry {
+            uid: AssetUid::deterministic("falx.test", "/light_tiles"),
+            path: "engine/system/light_tiles.shader.toml".into(),
+            name: "LightTiles".into(),
+            domain: ShaderDomain::Compute,
+            hidden: true,
+            inferred_pass_keywords: BTreeMap::from([("build_light_tiles".into(), Vec::new())]),
+            variants: vec![make_variant(
+                "build_light_tiles",
+                "build_light_tiles",
+                BTreeMap::new(),
+                &[],
+            )],
+            ..Default::default()
+        });
+
+        let index = ShaderIndex::build(&lib);
+        let k_lin = index
+            .fullscreen_key("tone_map", gfx::Format::Rgba16Float, &[("OUTPUT_SRGB", VariantValue::Bool(false))])
+            .unwrap();
+        let k_srgb = index
+            .fullscreen_key("tone_map", gfx::Format::Rgba8, &[("OUTPUT_SRGB", VariantValue::Bool(true))])
+            .unwrap();
+        assert_ne!(k_lin.variant_idx, k_srgb.variant_idx);
+
+        let comp = index.compute_key("build_light_tiles", &[]).unwrap();
+        assert_eq!(comp.shader_idx, 1);
+
+        // Unknown role -> Err
+        assert!(index.fullscreen_key("nonexistent_role", gfx::Format::Rgba8, &[]).is_err());
+        assert!(index.compute_key("nonexistent_cs", &[]).is_err());
+
+        // Unknown keyword -> Err (must NOT silently fall back)
+        let err = index
+            .fullscreen_key("tone_map", gfx::Format::Rgba8, &[("OUTPUT_SRGBS", VariantValue::Bool(true))])
+            .unwrap_err();
+        assert!(err.0.contains("OUTPUT_SRGBS"), "got: {}", err.0);
+
+        // Wrong keyword value type -> Err
+        let err = index
+            .fullscreen_key("tone_map", gfx::Format::Rgba8, &[("OUTPUT_SRGB", VariantValue::Int(1))])
+            .unwrap_err();
+        assert!(err.0.contains("type mismatch") || err.0.contains("OUTPUT_SRGB"), "got: {}", err.0);
     }
 }

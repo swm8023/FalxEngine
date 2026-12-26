@@ -90,12 +90,12 @@
 
 **Acceptance:** `PipelineCache` caches `ComputePipeline` via `ComputePipelineKey`; `ShaderIndex` provides strict O(1) `fullscreen_key`, `system_key`, and `compute_key` returning `Err` on unknown role or keyword (removing `tone_map_linear/srgb`, `ui_linear/srgb`, `tiled_lighting_variants` fields); `common` provides `add_compute_pass` and `add_fullscreen_pass_with_state`; `ToneMap`, `LightTiles`, `Skinning`, `Skybox`, `Ui`, and `DeferredLighting` all use `RgPassParams` + `GpuUniform` + `PipelineCache` + `FrameBindGroupCache`.
 
-- [ ] **Step 1:** Add failing unit tests in `engine/runtime/render/shader/index.rs` verifying `fullscreen_key`, `system_key`, `compute_key` strict error behavior on unknown role/keyword/type mismatch and `ComputePipelineKey` lookup. Run `cargo test --release --locked -p falx-runtime render::shader` and confirm RED.
-- [ ] **Step 2:** Add `ComputePipelineKey` / `ComputePipelineEntry` to `engine/runtime/render/shader/pipeline_cache.rs` (retiring `tile_program` ad-hoc cache) and refactor `engine/runtime/render/shader/index.rs` to unified strict `(role, scoped_variant_hash)` lookup plus contract validation helper.
-- [ ] **Step 3:** Add `add_compute_pass` and `add_fullscreen_pass_with_state` to `engine/runtime/render/features/common/common.rs`.
-- [ ] **Step 4:** Migrate `tonemap.rs`, `tiles.rs`, `skinning.rs`, `skybox.rs`, `ui.rs`, and `forward.rs` (`DeferredLighting` & `OpaqueSnapshot`) to `GpuUniform` + `RgPassParams` + unified `PipelineCache` / `ShaderIndex` / `FrameBindGroupCache`, and expose each pass's `SystemShaderContract`.
-- [ ] **Step 5:** Run `$env:CARGO_TARGET_DIR='E:\_Code\FalxEngine-KS\target'; cargo test --manifest-path .worktree/unified-system-post-shaders/Cargo.toml --release --locked -p falx-runtime` and verify all runtime render, skinning, deferred, and UI tests pass (GREEN).
-- [ ] **Step 6:** Git checkpoint via `git-workflow` for Task 3 files; record commit hash + subject.
+- [x] **Step 1:** Add failing unit tests in `engine/runtime/render/shader/index.rs` verifying `fullscreen_key`, `system_key`, `compute_key` strict error behavior on unknown role/keyword/type mismatch and `ComputePipelineKey` lookup. Run `cargo test --release --locked -p falx-runtime render::shader` and confirm RED.
+- [x] **Step 2:** Add `ComputePipelineKey` / `ComputePipelineEntry` to `engine/runtime/render/shader/pipeline_cache.rs` (retiring `tile_program` ad-hoc cache) and refactor `engine/runtime/render/shader/index.rs` to unified strict `(role, scoped_variant_hash)` lookup plus contract validation helper.
+- [x] **Step 3:** Add `add_compute_pass` and `add_fullscreen_pass_with_state` to `engine/runtime/render/features/common/common.rs`.
+- [x] **Step 4:** Migrate `tonemap.rs`, `tiles.rs`, `skinning.rs`, `skybox.rs`, `ui.rs`, and `forward.rs` (`DeferredLighting` & `OpaqueSnapshot`) to `GpuUniform` + `RgPassParams` + unified `PipelineCache` / `ShaderIndex` / `FrameBindGroupCache`, and expose each pass's `SystemShaderContract`.
+- [x] **Step 5:** Run `$env:CARGO_TARGET_DIR='E:\_Code\FalxEngine-KS\target'; cargo test --manifest-path .worktree/unified-system-post-shaders/Cargo.toml --release --locked -p falx-runtime` and verify all runtime render, skinning, deferred, and UI tests pass (GREEN).
+- [x] **Step 6:** Git checkpoint via `git-workflow` for Task 3 files; record commit hash + subject.
 
 ---
 
