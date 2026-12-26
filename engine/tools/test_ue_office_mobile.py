@@ -53,15 +53,72 @@ class OfficeMobileTest(unittest.TestCase):
         self.assertEqual(caster["falx.mesh_renderer"]["lightmap"]["scale"], 2.0)
 
     def test_keep_material_inputs_and_limit_only_android_texture_size(self):
-        path = Path("assets/materials/wood.material.toml")
-        (self.src / path).write_text("""
-normal_texture = "grain"
-metallic_roughness_texture = "orm"
-occlusion_texture = "orm"
-clearcoat = 0.17
-[detail]
-texture = "fine"
-""", encoding="utf8")
+        wood = Path("assets/materials/wood.material.toml")
+        (self.src / wood).write_text(
+            f'''schema_version = 2
+uid = "11111111-1111-4111-8111-111111111111"
+shader = "{mobile.BUILTIN_LIT_UID}"
+
+[keywords]
+AO_SOURCE = 1
+SHADING_MODEL = 2
+USE_DETAIL_MAP = true
+USE_MR_MAP = true
+USE_NORMAL_MAP = true
+
+[params]
+coat_weight = {{ type = "f32", value = 0.17 }}
+
+[textures]
+detail_map = "fine"
+metallic_roughness_map = "orm"
+normal_map = "grain"
+''',
+            encoding="utf8",
+        )
+        glass = Path("assets/materials/glass.material.toml")
+        (self.src / glass).write_text(
+            f'''schema_version = 2
+uid = "22222222-2222-4222-8222-222222222222"
+shader = "{mobile.BUILTIN_LIT_UID}"
+
+[keywords]
+USE_TRANSMISSION = true
+
+[params]
+base_color = {{ type = "vec4", value = [0.9, 0.95, 0.96, 1.0] }}
+ior = {{ type = "f32", value = 1.52 }}
+optics_params = {{ type = "vec4", value = [0.02, 0.03, 0.5, 0.01] }}
+transmission = {{ type = "f32", value = 1.0 }}
+
+[render_state]
+blend = "blend"
+depth_write = false
+''',
+            encoding="utf8",
+        )
+        textured_glass = Path("assets/materials/textured_glass.material.toml")
+        (self.src / textured_glass).write_text(
+            f'''schema_version = 2
+uid = "33333333-3333-4333-8333-333333333333"
+shader = "{mobile.BUILTIN_LIT_UID}"
+
+[keywords]
+AO_SOURCE = 1
+USE_BASE_COLOR_MAP = true
+USE_TRANSMISSION = true
+
+[params]
+ior = {{ type = "f32", value = 1.52 }}
+roughness = {{ type = "f32", value = 0.4 }}
+transmission = {{ type = "f32", value = 0.81 }}
+
+[render_state]
+blend = "blend"
+depth_write = false
+''',
+            encoding="utf8",
+        )
         meta = Path("assets/grain.png.meta")
         (self.src / meta).write_text("""
 [texture]
@@ -71,12 +128,47 @@ format = "bc5_rg_unorm"
 [texture.platforms.android]
 format = "astc4x4_unorm"
 """, encoding="utf8")
+        inline_meta = Path("assets/emissive.png.meta")
+        (self.src / inline_meta).write_text("""
+[texture]
+texture_type = "grayscale"
+[texture.platforms]
+android = { format = "astc4x4_unorm" }
+pc = { format = "bc7_rgba_unorm" }
+web = { format = "rgba8_unorm" }
+""", encoding="utf8")
         mobile.prepare(self.src, self.out)
-        material = tomllib.loads((self.out / path).read_text(encoding="utf8"))
         shader = tomllib.loads((self.out / "assets/office.shader.toml").read_text(encoding="utf8"))
-        self.assertEqual(material.pop("shader"), shader["uid"])
-        self.assertEqual(material, tomllib.loads((self.src / path).read_text(encoding="utf8")))
+
+        wood_mat = tomllib.loads((self.out / wood).read_text(encoding="utf8"))
+        self.assertEqual(wood_mat["shader"], shader["uid"])
+        self.assertEqual(wood_mat["keywords"]["AO_SOURCE"], 1)
+        self.assertNotIn("SHADING_MODEL", wood_mat["keywords"])
+        self.assertEqual(wood_mat["params"]["coat_weight"]["value"], 0.17)
+        self.assertEqual(wood_mat["textures"]["normal_map"], "grain")
+
+        glass_mat = tomllib.loads((self.out / glass).read_text(encoding="utf8"))
+        self.assertEqual(glass_mat["shader"], shader["uid"])
+        self.assertNotIn("USE_TRANSMISSION", glass_mat.get("keywords", {}))
+        self.assertNotIn("transmission", glass_mat["params"])
+        self.assertNotIn("optics_params", glass_mat["params"])
+        self.assertNotIn("ior", glass_mat["params"])
+        self.assertAlmostEqual(glass_mat["params"]["base_color"]["value"][3], 0.16)
+
+        tglass_mat = tomllib.loads((self.out / textured_glass).read_text(encoding="utf8"))
+        self.assertEqual(tglass_mat["shader"], shader["uid"])
+        self.assertEqual(tglass_mat["keywords"]["AO_SOURCE"], 1)
+        self.assertNotIn("USE_TRANSMISSION", tglass_mat.get("keywords", {}))
+        self.assertNotIn("transmission", tglass_mat["params"])
+        self.assertNotIn("ior", tglass_mat["params"])
+        self.assertEqual(tglass_mat["params"]["base_color"]["value"], [1.0, 1.0, 1.0, 0.16])
+
         platforms = tomllib.loads((self.out / meta).read_text(encoding="utf8"))["texture"]["platforms"]
         self.assertEqual(platforms["pc"], {"format": "bc5_rg_unorm"})
         self.assertEqual(platforms["android"]["format"], "rgba8_unorm")
         self.assertLessEqual(platforms["android"]["max_size"], 512)
+
+        inline_platforms = tomllib.loads((self.out / inline_meta).read_text(encoding="utf8"))["texture"]["platforms"]
+        self.assertEqual(inline_platforms["pc"], {"format": "bc7_rgba_unorm"})
+        self.assertEqual(inline_platforms["web"], {"format": "rgba8_unorm"})
+        self.assertEqual(inline_platforms["android"], {"format": "rgba8_unorm", "max_size": 512})
