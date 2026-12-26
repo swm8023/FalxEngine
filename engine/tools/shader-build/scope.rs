@@ -889,10 +889,10 @@ fn block_has_kill(block: &naga::Block) -> bool {
                     return true;
                 }
             }
-            NagaStmt::Loop { body, continuing, .. } => {
-                if block_has_kill(body) || block_has_kill(continuing) {
-                    return true;
-                }
+            NagaStmt::Loop {
+                body, continuing, ..
+            } if block_has_kill(body) || block_has_kill(continuing) => {
+                return true;
             }
             _ => {}
         }
@@ -1050,12 +1050,12 @@ fn stmt_block_has_nonzero_wpo(
                     return true;
                 }
             }
-            NagaStmt::Loop { body, continuing, .. } => {
-                if stmt_block_has_nonzero_wpo(body, func, module)
-                    || stmt_block_has_nonzero_wpo(continuing, func, module)
-                {
-                    return true;
-                }
+            NagaStmt::Loop {
+                body, continuing, ..
+            } if stmt_block_has_nonzero_wpo(body, func, module)
+                || stmt_block_has_nonzero_wpo(continuing, func, module) =>
+            {
+                return true;
             }
             _ => {}
         }

@@ -352,7 +352,7 @@ fn type_expr_to_texture_dim(ty: &TypeExpression) -> Option<TextureDim> {
     }
 }
 
-fn custom_attrs<'a>(attrs: &'a [Spanned<Attribute>]) -> Vec<(usize, &'a CustomAttribute)> {
+fn custom_attrs(attrs: &[Spanned<Attribute>]) -> Vec<(usize, &CustomAttribute)> {
     attrs
         .iter()
         .filter_map(|a| match a.node() {
@@ -1526,12 +1526,8 @@ pub fn parse_surface_wesl(
                             entry.desc.render_state = pass_state;
                             let is_vs = stage_hint.as_deref() == Some("vertex")
                                 || func.attributes.iter().any(|a| matches!(a.node(), Attribute::Vertex));
-                            let is_fs = stage_hint.as_deref() == Some("fragment")
-                                || func.attributes.iter().any(|a| matches!(a.node(), Attribute::Fragment));
                             if is_vs {
                                 entry.vertex_fn = Some(fn_name.clone());
-                            } else if is_fs {
-                                entry.fragment_fn = Some(fn_name.clone());
                             } else {
                                 entry.fragment_fn = Some(fn_name.clone());
                             }
@@ -1651,7 +1647,7 @@ pub fn parse_surface_wesl(
         })?;
         // Promote hook / extra_pass functions to `public fn` (in reverse offset order so offsets stay valid,
         // without inserting any newlines so line numbers remain 1-to-1).
-        public_fn_offsets.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        public_fn_offsets.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         for (start, end) in public_fn_offsets {
             let slice = &cleaned_body[start..end.min(cleaned_body.len())];
             if let Some(rel) = slice.find("fn ") {

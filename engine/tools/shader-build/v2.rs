@@ -253,6 +253,7 @@ fn expand_non_surface_variants(
     combos
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_non_surface_shader_v2(
     root: &Path,
     sources: &ProjectSources,

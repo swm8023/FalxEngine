@@ -31,11 +31,6 @@ use std::{
 
 pub const LIT: &str = "engine/surface/lit.shader.toml";
 pub const UNLIT: &str = "engine/surface/unlit.shader.toml";
-pub const DEFERRED_LIGHTING: &str = "engine/system/deferred-lighting.shader.toml";
-pub const SHADOW: &str = "engine/system/shadow.shader.toml";
-pub const SKYBOX: &str = "engine/system/skybox.shader.toml";
-pub const TONE_MAP: &str = "engine/system/tone-map.shader.toml";
-pub const UI: &str = "engine/system/ui.shader.toml";
 
 /// On-demand disk-backed project handle with zero whole-project memory cap.
 pub struct DiskProject {
