@@ -107,8 +107,21 @@ test("WebGPU post-processing pixel responses", { timeout: 90000 }, async (t) => 
     vsCode: library.wgslOf(v, "vertex"),
     fsCode: library.wgslOf(v, "fragment"),
   });
-  const passes = Object.fromEntries(library.variants.filter(v => v.role.startsWith("post_"))
-    .map(v => [v.role.slice(5), packPass(v)]));
+  const isTrue = (v, k) => v.values?.[k] === true || v.values?.[k]?.Bool === true;
+  const passes = {};
+  for (const v of library.variants) {
+    if (!v.role.startsWith("post_")) continue;
+    const short = v.role.slice(5);
+    if (short === "bright") {
+      passes[isTrue(v, "ENABLE_FLARE") ? "bright_flare" : "bright"] = packPass(v);
+    } else if (short === "color") {
+      passes[isTrue(v, "FILMIC") ? "color_filmic" : "color"] = packPass(v);
+    } else if (short === "final") {
+      passes[isTrue(v, "OUTPUT_SRGB") ? "final_srgb" : "final"] = packPass(v);
+    } else {
+      passes[short] = packPass(v);
+    }
+  }
   const snapshotVariant = library.variants.find(v => v.role === "opaque_snapshot");
   assert.ok(snapshotVariant, "opaque_snapshot variant must exist in FLXSHD02");
   passes.snapshot = packPass(snapshotVariant);
@@ -265,7 +278,9 @@ async function measure({ passes }) {
   const unit = [1, 1, 1, 1];
   const defaults = {
     inv_vp: identity, prev_vp: identity, eye: [0, 0, 100, 1], size: [width, height, 1, 10],
-    time: [0.25, 0, 0, 0.9], exposure: [0, 10, 90, 0], adapt: [-2, 2, 3, 1],
+    size_gain: [width, height, 1, 0],
+    time: [0.25, 0, 0, 0.9], exposure: [1, 0, 0, 0], adapt: [-2, 2, 3, 1],
+    timing: [0.25, 0, 0, 0], temporal: [0, 0, 0, 0],
     saturation: unit, contrast: unit, gamma: unit, gain: unit, wb: [6500, 0], flare_tint: unit,
   };
   function texture(w, h) {
@@ -305,9 +320,11 @@ async function measure({ passes }) {
     }
     const pipeline = pipelines.get(name);
     const textures = { src, glow: black, auto_tex: white, aux: black, ...inputs };
-    const entries = bindings.map(({ name, binding, minimum_size, fields }) => {
-      if (name === "post_sampler") return { binding, resource: sampler };
-      if (name !== "post") return { binding, resource: textures[name].createView() };
+    const entries = bindings.map(({ name: bname, kind, binding, minimum_size, fields }) => {
+      if (bname === "post_sampler") return { binding, resource: sampler };
+      if (kind !== "Uniform" && bname !== "params" && bname !== "color_params" && bname !== "final_params") {
+        return { binding, resource: textures[bname].createView() };
+      }
       const buffer = device.createBuffer({ size: minimum_size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       const data = new Float32Array(minimum_size / 4);
       for (const field of fields) data.set(options[field.name] ?? defaults[field.name] ?? [], field.offset / 4);
@@ -345,11 +362,11 @@ async function measure({ passes }) {
   const out = {};
   const gray = image(0.18);
   const color = (opts, src = gray, inputs) => draw("color", src, opts, inputs);
-  out.gray = await Promise.all([color(), color({ exposure: [1] }), color({}, image(0.36)),
-    color({ exposure: [-1] }), color({ exposure: [0, 10, 90, 1] }, gray, { auto_tex: image(2, 1, 1) })].map(t => red(t)));
+  out.gray = await Promise.all([color(), color({ exposure: [2, 0] }), color({}, image(0.36)),
+    color({ exposure: [0.5, 0] }), color({ exposure: [1, 1] }, gray, { auto_tex: image(2, 1, 1) })].map(t => red(t)));
   const adapt = async (source, old, low = 0, high = 100) => {
     const histogram = draw("histogram", source, {}, {}, 64, 1);
-    const gain = draw("adapt", histogram, { exposure: [0, low, high, 1], options: [0, old ? 1 : 0] },
+    const gain = draw("adapt", histogram, { exposure: [0, low, high, 1], timing: [0.25, old ? 1 : 0] },
       { aux: image(old ?? 0, 1, 1) }, 1, 1);
     return Math.log2(await red(gain));
   };
@@ -376,11 +393,11 @@ async function measure({ passes }) {
   out.lens = [vignette(32, 16), vignette(), fringe(32), fringe(7)];
 
   const lamp = image((x, y) => x >= 12 && x < 20 && y >= 12 && y < 20 ? 8 : 0);
-  const extract = opts => draw("bright", lamp, opts, {}, 32, 16);
+  const extract = (opts, flare = false) => draw(flare ? "bright_flare" : "bright", lamp, opts, {}, 32, 16);
   const light = extract({ bloom: [1, 1, 0, 1] });
   const down = draw("down", light, {}, {}, 16, 8);
   const spread = draw("up", down, { bloom: [1, 1, 0, 1] }, { aux: light }, 32, 16);
-  const ghosts = extract({ flare: [1, 1, 0.5], flare_tint: [1, 0, 0] });
+  const ghosts = extract({ flare: [1, 1, 0.5], flare_tint: [1, 0, 0] }, true);
   out.glow = [await red(light, 8, 8), await red(extract({ bloom: [1, 9, 0, 1] }), 8, 8),
     await red(spread, 10, 8), await red(light, 10, 8), await red(ghosts, 27, 8),
     await red(ghosts, 8, 8), (await read(ghosts))(27, 8, 1)];
@@ -395,7 +412,7 @@ async function measure({ passes }) {
     const aux = draw("bokeh", lens, options, {}, ...size);
     return center(draw("dof", point, options, { depth_tex: d, aux }));
   };
-  const motion = speed => center(draw("motion", point, { motion: [1, 50], time: [1 / 60] },
+  const motion = speed => center(draw("motion", point, { motion: [1, 50, 1 / 60] },
     { depth_tex, velocity: image([speed, 0, 1, 1]) }));
   const taa = (valid, z) => center(draw("taa", point, { time: [1 / 60, 1, valid, 0.9] },
     { depth_tex, velocity: image([0, 0, 1, 1]), history: image([0.25, 0.25, 0.25, z]) }));
@@ -459,8 +476,7 @@ async function measure({ passes }) {
     const tex = draw("ao", null, {
       ...orthoBase,
       ao: [1, 0.5, 1],
-      time: [0.016, frame, 1, 0.9],
-      options: [0, 0, 0, taaEnabled ? 1 : 0],
+      temporal: [frame, taaEnabled ? 1 : 0, 0, 0],
     }, { depth_tex: leftWallDepth }, width, height);
     const at = await read(tex);
     const vals = [];
@@ -521,12 +537,12 @@ async function measure({ passes }) {
     await local(2, 1, 1), await local(2, 0.5, 1), await local(2, 1, 0.5)];
 
   const mid = image(0.5);
-  const grain = frame => read(draw("final", mid, { finish: [1, 1], time: [0, frame] }));
+  const grain = frame => read(draw("final", mid, { finish: [1, 1], timing: [frame] }));
   const a = await grain(1), b = await grain(2), c = await grain(1);
   const delta = fn => Array.from({ length: width }, (_, x) => Math.abs(a(x) - fn(x))).reduce((s, d) => s + d) / width;
   const edge = image(x => x === 32 ? 0.5 : 0);
   out.finish = [delta(b), delta(c), await center(draw("final", edge, { finish: [0, 1, 3, 0.05] })),
-    await red(draw("final", mid, { options: [1] }))];
+    await red(draw("final_srgb", mid, {}))];
   const error = await device.popErrorScope();
   device.destroy();
   if (error) throw Error(error.message);
